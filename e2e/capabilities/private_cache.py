@@ -293,8 +293,10 @@ class Fixture:
                 end = time.monotonic() + 120
                 while child.poll() is None and time.monotonic() < end:
                     for line in log.read_bytes()[offset:].decode(errors="replace").splitlines():
-                        if "development device enrollment code" in line:
-                            code = json.loads(line)["code"]
+                        if "development device enrollment code" in line or "authkit: message (development log sender)" in line:
+                            found = str(json.loads(line).get("code") or "")
+                            if found:
+                                code = found
                     if code:
                         break
                     time.sleep(0.2)

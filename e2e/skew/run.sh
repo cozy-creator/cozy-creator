@@ -234,6 +234,9 @@ hub=("$WORK/tensorhub$EXE" --config "$(native "$CONFIG")"
   ${SOFTWARE:+--set software.cozy=$(cut -s -d, -f3 <<< "$SOFTWARE")})
 (umask 077; printf '%s\0' "${hub[@]}" > "$WORK/hub-command.argv")
 export COZY_TEST_HUB_COMMAND_FILE=$WORK/hub-command.argv
+# AuthKit requires keys.json inside auth.keys_path (tensorhub v0.44+ / AuthKit v1.65+); keys.go writes
+# a fresh ES256 signing key (0600 on Unix, read-only 0444 on Windows, where Go reads writable files as 0666).
+go run "$(native "$E2E/skew/keys.go")" "$(native "$WORK/authkit")" > authkit-keys.log 2>&1 || die hub "AuthKit keys.json: $(tail -c 300 authkit-keys.log)"
 "${hub[@]}" migrate > hub-migrate.log 2>&1 || die hub "migrate: $(tail -c 300 hub-migrate.log)"
 # AuthKit refuses a TOTP key that is group or world writable, and Go reads every writable Windows file as 0666: the
 # development key it would write is written here, read-only (0444; readable is a warning only).
@@ -319,14 +322,14 @@ bound=$(command -v timeout || command -v gtimeout || true)
 # question this harness doesn't answer can't hang the job.
 {
   for _ in $(seq 120); do
-    code=$(grep -h 'development device enrollment code' hub.log | grep -o '"code":"[^"]*"' | tail -1 | cut -d'"' -f4)
+    code=$(grep -hE 'development device enrollment code|authkit: message \(development log sender\)' hub.log | grep -oE '"code":"[^"]+"' | tail -1 | cut -d'"' -f4)
     [ -z "$code" ] || { printf '%s\nciskew%s\n' "$code" "$RANDOM"; break; }
     grep -q '"error"' login.out 2>/dev/null && break  # refused before a code: nothing to type
     sleep 1
   done
 } | { [ -z "$PUBLICATION_LOG" ] || { printf '%s\x1f' --json login ci@skew.test; printf '\x1e'; } >> "$PUBLICATION_LOG"; ${bound:+$bound 600} "$COZY_BIN" --json login ci@skew.test; } > login.out 2>&1
 login=${PIPESTATUS[1]}
-code=$(grep -h 'development device enrollment code' hub.log | grep -o '"code":"[^"]*"' | tail -1 | cut -d'"' -f4)
+code=$(grep -hE 'development device enrollment code|authkit: message \(development log sender\)' hub.log | grep -oE '"code":"[^"]+"' | tail -1 | cut -d'"' -f4)
 if [ -n "$REFUSE" ]; then
   [ "$login" != 0 ] && grep -q '"client_too_old"' login.out && grep -q 'cozy update' login.out &&
     expect "skew login" PASS "cozy $CLIENT < clients.cozy_min $MIN: login refused, client_too_old" ||
