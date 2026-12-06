@@ -6007,6 +6007,29 @@ impl Walk {
                 }
                 return self.folder().update_walk(|walk| settle(&mut walk.walk));
             }
+            // Canceled meanwhile: not sent. `submit` asks again as it records its run on its way, in the same write a cancel makes.
+            let stands = |owed: &folder::Owed| owed.asks.iter().find(|mine| mine.id == ask.id).is_some_and(|mine| match &next.take {
+                Some(take) => mine.takes.iter().any(|still| still.key == take.key),
+                None => !mine.sent.contains(&name_key(&name)),
+            });
+            let now = self.folder().lock()?;
+            let mine = now.walk.asks.iter().find(|mine| mine.id == ask.id);
+            if !stands(&now.walk) {
+                return Ok(());
+            }
+            // Renamed or another take landed meanwhile: what this read says what was, so its turn comes again.
+            // Checked before side effects (draft seed, warnings, clearing failed) so a retry starts cleanly.
+            if mine.is_some_and(|mine| mine.digest != ask.digest) {
+                self.project.walker.lock().expect("walker lock").again.insert(key.clone());
+                return Ok(());
+            }
+            // Its machines stopped while it was on its way.
+            let mut send_target = target.clone();
+            send_target.on = self.sending(&ask.id, &self.wider(&send_target));
+            if send_target.on.is_empty() {
+                self.not_sent(&name);
+                return self.folder().update_walk(|walk| settle(&mut walk.walk));
+            }
             warnings.iter().for_each(|message| self.say(Told::Warning { message: message.clone(), name: None }));
             // What it can't use is struck through on its box, and said once here: a note, not a warning.
             unused.iter().for_each(|unused| self.say(Told::Said { message: unused.line(&name), name: Some(name.clone()) }));
@@ -6024,17 +6047,8 @@ impl Walk {
                 }));
             }
             version.pickup = pickup;
-            // Its number now, whichever of several lands first.
-            let listed = now.listed_number(&name);
-            let number = std::cell::Cell::new(0);
-            self.folder().update_walk(|walk| {
-                let last = walk.walk.numbered.entry(name_key(&name)).or_default();
-                *last = (*last).max(listed) + 1;
-                number.set(*last);
-            })?;
-            version.number = number.get();
             let words = (asset.kind == format::TEXT).then(|| api::calcifer::tool::text_field(&callable).map(str::to_owned)).flatten();
-            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, approve, words, target: target.clone() };
+            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, approve, words, target: send_target };
             let settling = |walk: &mut folder::WalkFile| settle(&mut walk.walk);
             if now.asset(&name).is_some_and(|held| held.failed.is_some()) {
                 self.folder().update_lock(|lock| {
@@ -6042,28 +6056,6 @@ impl Walk {
                         held.failed = None;
                     }
                 })?;
-            }
-            // Canceled meanwhile: not sent. `submit` asks again as it records its run on its way, in the same write a cancel makes.
-            let stands = |owed: &folder::Owed| owed.asks.iter().find(|mine| mine.id == ask.id).is_some_and(|mine| match &next.take {
-                Some(take) => mine.takes.iter().any(|still| still.key == take.key),
-                None => !mine.sent.contains(&name_key(&name)),
-            });
-            let now = self.folder().lock()?;
-            let mine = now.walk.asks.iter().find(|mine| mine.id == ask.id);
-            if !stands(&now.walk) {
-                return Ok(());
-            }
-            // Renamed meanwhile: what this read says what was, so its turn comes again.
-            if mine.is_some_and(|mine| mine.digest != ask.digest) {
-                self.project.walker.lock().expect("walker lock").again.insert(key.clone());
-                return Ok(());
-            }
-            // Its machines stopped while it was on its way.
-            let mut pending = pending;
-            pending.target.on = self.sending(&ask.id, &self.wider(&pending.target));
-            if pending.target.on.is_empty() {
-                self.not_sent(&name);
-                return self.folder().update_walk(|walk| settle(&mut walk.walk));
             }
             self.submit(&key, input, &package, asset, pending, &settling, &stands, member, &unused).await
         };
@@ -6302,10 +6294,15 @@ impl Walk {
             placed: pending.target.any,
         };
         let _on_the_way = OnTheWay::new(&self.on_the_way, key);
-        // Canceled while it was made ready: nothing is sent.
+        // Canceled while it was made ready: nothing is sent and no version number is burned.
+        // Its number now, whichever of several lands first, in the same write that records it pending.
+        let listed = self.folder().lock()?.listed_number(&name);
         let mut stopped = false;
         self.folder().update_walk(|walk| match stands(&walk.walk) {
             true => {
+                let last = walk.walk.numbered.entry(name_key(&name)).or_default();
+                *last = (*last).max(listed) + 1;
+                pending.version.number = *last;
                 walk.pending.insert(key.into(), pending.clone());
                 settle(walk);
             }
