@@ -537,13 +537,21 @@ async fn drop_old_measurements(calcifer: Arc<Calcifer>) {
     loop {
         let began = Instant::now();
         let before_ms = crate::store::now_ms() - MEASURED_FOR.as_millis() as i64;
-        let dropped = {
-            let _took = crate::took::Took::new("drop_measurements");
-            calcifer.store().drop_measurements(before_ms)
-        };
+        let dropped = tokio::task::spawn_blocking({
+            let calcifer = calcifer.clone();
+            move || {
+                let _took = crate::took::Took::new("drop_measurements");
+                calcifer.store().drop_measurements(before_ms)
+            }
+        })
+        .await;
         match dropped {
-            Ok(true) => tokio::time::sleep(began.elapsed()).await,
-            Ok(false) => tokio::time::sleep(Duration::from_secs(24 * 3600)).await,
+            Ok(Ok(true)) => tokio::time::sleep(began.elapsed()).await,
+            Ok(Ok(false)) => tokio::time::sleep(Duration::from_secs(24 * 3600)).await,
+            Ok(Err(e)) => {
+                warn!("dropping old measurements: {e}");
+                tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+            }
             Err(e) => {
                 warn!("dropping old measurements: {e}");
                 tokio::time::sleep(Duration::from_secs(24 * 3600)).await;

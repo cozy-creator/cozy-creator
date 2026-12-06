@@ -2794,11 +2794,18 @@ impl Calcifer {
             return self.sent(machine, self.answered(&run.id, machine, link.update(id, spec)).await).map(|state| Some((state, None)));
         }
         // Its events come on the admission's answer (cl-1172): one round trip sends it and follows it.
+        let count = runs.len();
         let own = runs[at].0.clone();
         let answers = self.answered(&run.id, machine, link.admit(runs, &own, carried)).await;
         unpin(self.machines());
         match answers {
-            Ok((answers, events)) => self.sent(machine, answers.into_iter().nth(at).expect("an answer a run")).map(|state| Some((state, events))),
+            Ok((answers, events)) => {
+                let got = answers.len();
+                let answer = answers.into_iter().nth(at).ok_or_else(|| {
+                    Stop::Unanswered(format!("the machine answered {got} runs of {count} sent"))
+                })?;
+                self.sent(machine, answer).map(|state| Some((state, events)))
+            }
             Err(error) => self.sent(machine, Err(error)).map(|state| Some((state, None))),
         }
     }
