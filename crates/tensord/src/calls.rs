@@ -639,7 +639,7 @@ const STAGE_CHARS: usize = 1000;
 
 /// One progress frame of run `id`'s executor: a package log line, or its stage, with its steady
 /// step time (the child call's it relays, when it is one, and that call's download bytes).
-pub(crate) fn observe(engine: &Engine, id: &str, seen: &mut Seen, frame: &Frame, caller: Option<&Caller>) {
+pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str, seen: &mut Seen, frame: &Frame, caller: Option<&Caller>) {
     if !(frame.request_id.is_empty() || frame.request_id == id) {
         return;
     }
@@ -683,6 +683,11 @@ pub(crate) fn observe(engine: &Engine, id: &str, seen: &mut Seen, frame: &Frame,
             }
         }
         (None, Some(position), Some(ms)) => {
+            // A step of its loop, or a token (not a load's bytes, which come timed too): past its loads, so a stage may read beside
+            // it now (cl-1318: a load's frame let one restart during SDXL's construction, 44652269206).
+            if frame.total.is_some() && (frame.unit.is_empty() || frame.unit == api::calcifer::TOKENS) {
+                pool.stepped(engine, id, frame);
+            }
             if seen.steps.0 != frame.stage {
                 seen.steps = (frame.stage.clone(), 0, vec![]);
             }
