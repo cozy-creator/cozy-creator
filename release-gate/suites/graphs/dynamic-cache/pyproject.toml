@@ -1,0 +1,26 @@
+[build-system]
+requires = ["uv_build>=0.12.7,<0.13"]
+build-backend = "uv_build"
+
+[project]
+name = "dynamic-cache-check"
+version = "0.1.0"
+description = "var-039 release-gate cell: Transformers plain DynamicCache token-by-token decode vs one-pass forward"
+requires-python = ">=3.12"
+dependencies = [
+    "cozy-runtime[media]>=0.49.0.dev0,<0.50",
+    "msgspec>=0.19",
+    "numpy>=1.26",
+    "pillow>=12",
+    "tokenizers>=0.23",
+    "torch>=2.6",
+    "torchvision>=0.21",
+    "transformers>=5.17",
+]
+
+[project.entry-points."cozy.application"]
+default = "dynamic_cache_check:app"
+
+[tool.uv.build-backend]
+module-name = "dynamic_cache_check"
+module-root = ""

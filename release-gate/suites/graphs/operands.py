@@ -1,18 +1,23 @@
-"""Suite graphs' `graphs-operands` (var-034), run as root on the pod with an executor environment's Python: the machine's own
-torch and TensorFS. A package can't run this: the package contract refuses `import tensorfs` and CUDA graphs.
+"""Suite graphs' `graphs-operands` (var-034, var-039), run as root on the pod with an executor environment's Python:
+the machine's own torch, Runtime and TensorFS. A package can't run this: the package contract refuses `import tensorfs`
+and CUDA graphs.
 
     python operands.py <device> <case>
 
-Records `a + b` (256 MiB each, float32) under `tensorfs.varena.torch.graph`, drops what `case` names, returns the working
-allocator's free pages (`torch.cuda.empty_cache`), then replays raw, as a bench does (`graph.replay()`):
-  outputs   the output dropped, the operands kept: the graph writes its own pool, which its reference keeps mapped
-  operands  the operands dropped, the output kept: the graph reads pages that went back
-Prints one JSON line: replayed (and the output's value), refused (varena's one line), or fault (the device's error).
+Cases:
+  outputs   records `a + b` under `vt.graph`, drops the output, keeps operands, empties cache, replays raw
+  operands  drops the operands, keeps the output, empties cache, replays raw: refuses with var-034's line
+  escape    var-039 invariants: (1) a live eager block is never reused/overwritten across empty_cache + pressure,
+            (2) `vt.pool_capture_live` detects an escaped capture-pool tensor and clears to (0, 0) once freed,
+            (3) `cozy_runtime.graphs` preserves a nested mutable cache (clonable & non-clonable outputs) and fails
+                loudly on an opaque capture-pool escape.
+Prints one JSON line.
 """
 
 import gc
 import json
 import sys
+from typing import cast
 
 import tensorfs
 import tensorfs.varena.torch as vt
@@ -24,6 +29,103 @@ report: dict[str, object] = {"case": case, "tensorfs": getattr(tensorfs, "__vers
 try:
     vt.install(device)
     torch.cuda.set_device(device)
+    if case == "escape":
+        from cozy_runtime import graphs
+
+        # (1) Live eager working tensor is never reused or overwritten across empty_cache + allocations.
+        kept = torch.arange(1 << 20, dtype=torch.float32, device="cuda")
+        expected = kept.clone()
+        scratch = [torch.full((1 << 20,), 7.0, device="cuda") for _ in range(4)]
+        scratch.clear()
+        gc.collect()
+        torch.cuda.empty_cache()
+        churn = [torch.full((1 << 20,), -3.0, device="cuda") for _ in range(4)]
+        torch.cuda.synchronize()
+        eager_ok = bool(torch.equal(kept, expected))
+        del churn, kept, expected
+
+        # (2) varena `pool_capture_live` detects an escaped capture-pool tensor and clears once freed.
+        pool = cast(vt.PoolId, tuple(torch.cuda.graph_pool_handle()))
+        escaped: list[torch.Tensor] = []
+        base = torch.ones((1 << 18,), device="cuda")
+        _ = base + 1.0
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with vt.graph(graph, pool=pool, reserve_bytes=16 << 20):
+            escaped.append(base + 1.0)
+        graph.reset()
+        live_during = vt.pool_capture_live(pool, (), device)
+        escaped.clear()
+        gc.collect()
+        live_after = vt.pool_capture_live(pool, (), device)
+        vt.pool_close(pool, device)
+        pool_live_ok = live_during[0] >= 1 and live_during[1] > 0 and live_after == (0, 0)
+
+        # (3) cozy_runtime.graphs preserves a nested mutable cache (clonable tensor output) and fails
+        # loudly on an opaque capture-pool escape.
+        class _Layer:
+            def __init__(self, t: torch.Tensor) -> None:
+                self.keys = t
+
+        class _Cache:
+            def __init__(self, t: torch.Tensor) -> None:
+                self.layers = [_Layer(t)]
+
+        class _CachedNet(torch.nn.Module):
+            def forward(self, x: torch.Tensor, cache: _Cache) -> torch.Tensor:
+                cache.layers[0].keys = torch.cat([cache.layers[0].keys, x], dim=0)
+                return cache.layers[0].keys.sum()
+
+        net = _CachedNet()
+        graphs.install(torch, object(), {"net": net})
+        cache = _Cache(torch.ones((4, 16), device="cuda"))
+        outs: list[float] = []
+        with torch.inference_mode():
+            for step in range(4):
+                outs.append(float(net(torch.ones((1, 16), device="cuda"), cache).item()))
+        # Prompt rows (0..4) must stay 1.0, never zeroed by an aborted capture.
+        nested_ok = outs == [80.0, 96.0, 112.0, 128.0] and bool(
+            torch.all(cache.layers[0].keys[:4] == 1.0)
+        )
+        graphs.release(torch, net)
+
+        stashed: list[torch.Tensor] = []
+
+        class _OpaqueEscapeNet(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                y = x + 1.0
+                # Overwrites a module-external global cache with a newly allocated tensor every
+                # call: inside CUDA graph capture this escapes an uninitialized pool tensor.
+                stashed[:] = [y.clone()]
+                return y
+
+        escape_net = _OpaqueEscapeNet()
+        graphs.install(torch, object(), {"escape_net": escape_net})
+        escape_refused = ""
+        try:
+            with torch.inference_mode():
+                x = torch.ones((16,), device="cuda")
+                _ = escape_net(x)
+                _ = escape_net(x)
+        except RuntimeError as exc:
+            escape_refused = str(exc).splitlines()[0][:300]
+        finally:
+            stashed.clear()
+            gc.collect()
+            graphs.release(torch, escape_net)
+
+        report.update(
+            eager_ok=eager_ok,
+            pool_live_ok=pool_live_ok,
+            live_during=list(live_during),
+            live_after=list(live_after),
+            nested_ok=nested_ok,
+            outs=outs,
+            escape_refused=escape_refused,
+        )
+        print(json.dumps(report), flush=True)
+        sys.exit(0)
+
     n = 64 << 20
     operands = [torch.full((n,), 1.0, device="cuda"), torch.full((n,), 2.0, device="cuda")]
 
