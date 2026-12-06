@@ -457,6 +457,7 @@ export class CanvasStore {
   private seen = false
   private selected: Set<string>
   private named = new Set<() => void>()
+  private readonly lifecycle = new AbortController()
   /** The project was read for the first time; whether it held anything. */
   onFirstRead?: (held: boolean) => void
   /** Elements with no row were just placed. */
@@ -470,12 +471,13 @@ export class CanvasStore {
     this.selected = new Set(selected)
     // What's typed goes as the tab is hidden, as the page is about to go (`beforeunload`: Firefox ends what's in flight as soon as it starts to
     // navigate, before `pagehide`), and once more as it goes, which is its last word (cl-904, cl-973). Back from the browser's cache, it goes on.
-    document.addEventListener("visibilitychange", () => document.visibilityState === "hidden" && this.flush(true))
-    addEventListener("beforeunload", () => this.flush(true))
-    addEventListener("pagehide", () => this.leaving())
+    const { signal } = this.lifecycle
+    document.addEventListener("visibilitychange", () => document.visibilityState === "hidden" && this.flush(true), { signal })
+    addEventListener("beforeunload", () => this.flush(true), { signal })
+    addEventListener("pagehide", () => this.leaving(), { signal })
     addEventListener("pageshow", (event) => {
       if (event.persisted) this.gone = false
-    })
+    }, { signal })
   }
 
   get active() { return !this.retired }
@@ -529,6 +531,7 @@ export class CanvasStore {
   retire() {
     if (this.retired) return
     this.retired = true
+    this.lifecycle.abort()
     for (const pause of this.pauses.values()) clearTimeout(pause)
     this.pauses.clear()
     for (const view of this.views.values()) {

@@ -57,6 +57,19 @@ fn query(query: Option<&str>) -> String {
     if result.is_empty() { result } else { format!("?{result}") }
 }
 
+fn client() -> Result<&'static reqwest::Client, Refusal> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| unavailable())?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
 pub(super) async fn http(api: &Arc<Api>, address: SocketAddr, request: Request, client_route: bool) -> Result<Response, Refusal> {
     let peer = request.extensions().get::<ConnectInfo<Peer>>().map(|info| info.0.clone()).ok_or_else(unavailable)?;
     crate::loopback::own_user(&peer).await?;
@@ -64,7 +77,7 @@ pub(super) async fn http(api: &Arc<Api>, address: SocketAddr, request: Request, 
         return Err(api::refuse(::api::error::Kind::NotFound, "unknown_route", "Calcifer does not serve this development resource"));
     }
     let target = if client_route { "/".to_owned() } else { format!("{}{}", request.uri().path(), query(request.uri().query())) };
-    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().map_err(|_| unavailable())?;
+    let client = client()?;
     // Start with no caller headers. In particular no bearer, media/session secret, cookie,
     // project header, Origin or Referer can enter this development-code stream.
     let css = request.headers().get(header::ACCEPT).and_then(|value| value.to_str().ok()).is_some_and(|value| value.contains("text/css"));

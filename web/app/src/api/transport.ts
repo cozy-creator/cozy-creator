@@ -106,9 +106,27 @@ export function sameOrigin(): Transport {
     const status = answer.ok ? await answer.json().catch(() => null) : null
     return typeof status?.os_user === "string" && status.os_user ? status.os_user : null
   }
-  let opened: string | null = null
-  account().then((own) => { opened ??= own }, () => {})
-  const secret = (body: RequestInit["body"]) => typeof body === "string" && /"(passphrase|recovery_secret)"\s*:\s*"/.test(body)
+  // Captured once when the page opens; a secret-carrying request waits for it and fails closed if it never resolved to an account.
+  const opened = account().catch(() => null)
+  const carriesSecret = (path: string, method = "GET", body?: RequestInit["body"]) => {
+    if (body == null) return false
+    const { pathname } = resolve(path), segments = pathname.split("/")
+    const vaultRoute = (method === "POST" && pathname === "/v1/projects")
+      || (segments[2] === "projects" && segments[4] === "vault" && (method === "POST" || method === "PUT"))
+    if (typeof body === "string") {
+      try {
+        const parsed: unknown = JSON.parse(body)
+        if (typeof parsed === "object" && parsed !== null) {
+          const obj = parsed as Record<string, unknown>
+          return typeof obj.passphrase === "string" || typeof obj.recovery_secret === "string"
+        }
+        return false
+      } catch {
+        return vaultRoute || /"(passphrase|recovery_secret)"\s*:\s*"/.test(body)
+      }
+    }
+    return vaultRoute
+  }
   return {
     channel: false,
     retireProject(project) {
@@ -123,9 +141,10 @@ export function sameOrigin(): Transport {
     async fetch(path, init = {}) {
       const project = guard(path, init.method)
       const signal = project ? (init.signal ? AbortSignal.any([init.signal, project.signal]) : project.signal) : init.signal
-      if (secret(init.body)) {
-        const now = await account(signal)
-        if (!now || now !== (opened ??= now)) {
+      if (carriesSecret(path, init.method, init.body)) {
+        const expected = await opened
+        const now = expected ? await account(signal) : null
+        if (!expected || !now || now !== expected) {
           return refusal(403, "forbidden", "secret_other_account", "The Cozy answering this page runs as another account on this computer, so nothing secret was sent to it.")
         }
       }

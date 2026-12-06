@@ -1245,7 +1245,7 @@ impl Calcifer {
             named = machines.admit(&submit).await.map_err(Error::Refused)?;
         }
         let (machine, pinned, wants) = match &submit.on {
-            On::Machine(name) => (Some(named.unwrap_or_else(|| name.clone())), true, None),
+            On::Machine(name) => (Some(named.unwrap_or_else(|| name.clone())), !submit.placed, None),
             on => (None, false, Some(on.to_string())),
         };
         // A run lands in its project; a job of Calcifer's lands nothing here (cl-1028).
@@ -1561,8 +1561,8 @@ impl Calcifer {
     }
 
     /// Records the machine as gone for good: what it held returns to Calcifer's queue (`Store::requeue_machine`, cl-1132). A project's
-    /// run held under a name it had before returns as its driver finds that name is this machine.
-    pub(crate) fn machine_ended(&self, name: &str, reason: &str) -> Result<(), Error> {
+    /// run held under a name it had before returns as its driver finds that name is this machine. Answers the runs it moved.
+    pub(crate) fn machine_ended(&self, name: &str, reason: &str) -> Result<HashSet<RunId>, Error> {
         let events = self.store.machine_ended(name, reason)?;
         self.requeued(name, events, &store::ended_why(name, reason))
     }
@@ -1571,16 +1571,21 @@ impl Calcifer {
     /// lost, saying `why`. The rental stays, booting.
     pub(crate) fn machine_replaced(&self, name: &str, why: &str) -> Result<(), Error> {
         let events = self.store.requeue_machine(name, why)?;
-        self.requeued(name, events, why)
+        self.requeued(name, events, why)?;
+        Ok(())
     }
 
     /// `events` of the runs `name` held in Calcifer's own journal, and every project's the same (`why`): each is told and woken,
-    /// and nothing dials the address it had.
-    fn requeued(&self, name: &str, mut events: Vec<(RunId, Event)>, why: &str) -> Result<(), Error> {
+    /// and nothing dials the address it had. A project whose requeue errs is said and passed over: its runs' drivers, woken by the
+    /// machine's change, settle them (`drive`'s ended machine).
+    fn requeued(&self, name: &str, mut events: Vec<(RunId, Event)>, why: &str) -> Result<HashSet<RunId>, Error> {
         for owner in self.owners() {
             // Tried, as every project is: one under a lock keeps its runs as they were.
             if let Ok(store) = owner.try_store() {
-                events.extend(store.requeue_machine(name, why)?);
+                match store.requeue_machine(name, why) {
+                    Ok(left) => events.extend(left),
+                    Err(e) => warn!(machine = name, "a project's runs on it, back to the queue: {e}"),
+                }
             }
         }
         let mut woken = HashSet::new();
@@ -1596,7 +1601,7 @@ impl Calcifer {
             entry.changed.send_replace(());
         }
         self.machine_changed();
-        Ok(())
+        Ok(woken)
     }
 
     /// Renames a machine that has not served (its Hub named it); its runs move with it, and the
@@ -2319,9 +2324,39 @@ impl Calcifer {
             };
             if machine.state == ::api::calcifer::MachineState::Ended {
                 let reason = machine.reason.unwrap_or_else(|| "the machine ended".into());
-                if let Err(e) = self.machine_ended(&name, &reason) {
-                    warn!(run = %id, "{e}");
-                    pause.wait(wake, None).await;
+                let handled = match self.machine_ended(&name, &reason) {
+                    Ok(requeued) => requeued.contains(id),
+                    Err(e) => {
+                        warn!(run = %id, "{e}");
+                        false
+                    }
+                };
+                if handled {
+                    continue;
+                }
+                // This run's own store, again: a run whose machine ended never stays on it. A requeue that errs fails it at once in one
+                // line naming the machine (cl-1316: a project's requeue erred, and its run sat on a destroyed pod for 5 min).
+                let why = store::ended_why(&name, &reason);
+                match self.with_run_store(id.as_str(), |store| store.requeue_machine(&name, &why)) {
+                    Ok(left) if left.is_empty() => pause.wait(wake, None).await,
+                    Ok(left) => {
+                        for (run, event) in left {
+                            self.publish(&run, vec![event]);
+                            self.wake(&run);
+                        }
+                    }
+                    Err(e) => {
+                        warn!(run = %id, machine = %name, "back to the queue: {e}");
+                        let message = format!("{why}, and Calcifer couldn't place it again: {e}");
+                        let reason = Reason { code: ::api::calcifer::MACHINE_LOST.into(), message, ..Default::default() };
+                        match self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason)) {
+                            Ok(events) => self.publish(id, events),
+                            Err(e) => {
+                                warn!(run = %id, "{e}");
+                                pause.wait(wake, None).await;
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -2794,11 +2829,18 @@ impl Calcifer {
             return self.sent(machine, self.answered(&run.id, machine, link.update(id, spec)).await).map(|state| Some((state, None)));
         }
         // Its events come on the admission's answer (cl-1172): one round trip sends it and follows it.
+        let count = runs.len();
         let own = runs[at].0.clone();
         let answers = self.answered(&run.id, machine, link.admit(runs, &own, carried)).await;
         unpin(self.machines());
         match answers {
-            Ok((answers, events)) => self.sent(machine, answers.into_iter().nth(at).expect("an answer a run")).map(|state| Some((state, events))),
+            Ok((answers, events)) => {
+                let got = answers.len();
+                let answer = answers.into_iter().nth(at).ok_or_else(|| {
+                    Stop::Unanswered(format!("the machine answered {got} runs of {count} sent"))
+                })?;
+                self.sent(machine, answer).map(|state| Some((state, events)))
+            }
             Err(error) => self.sent(machine, Err(error)).map(|state| Some((state, None))),
         }
     }
