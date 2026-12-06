@@ -24,38 +24,17 @@
 use super::*;
 use std::collections::BTreeSet;
 
-/// The calls on a GPU that reported a step, by run (`stepped`): past their loads. Until its first step a call reads its weights,
-/// and a stage shares the disk with none (cl-1318: a stage that went on beside a call's cold load slowed the load it was for).
-static STEPPED: std::sync::LazyLock<Mutex<BTreeSet<String>>> = std::sync::LazyLock::new(Mutex::default);
-
-/// The calls on a GPU whose function TensorD has invoked (`invoked`): built, and into their own code. A construction's legs come
-/// timed and counted like steps (a stage restarted 0.4 s into SDXL's, 44655831537), so a step is only one of an invoked call's.
-static INVOKED: std::sync::LazyLock<Mutex<BTreeSet<String>>> = std::sync::LazyLock::new(Mutex::default);
-
-/// Run `id`'s function is invoked now.
-pub(crate) fn invoked(id: &str) {
-    INVOKED.lock().unwrap().insert(id.to_owned());
-}
-
-/// Run `id` reported a step (`calls::observe`): once invoked, it is past its loads, a stage may read beside it now, and the load
-/// step looks again.
-pub(crate) fn stepped(engine: &Engine, id: &str, frame: &crate::device_executor::Frame) {
-    if !INVOKED.lock().unwrap().contains(id) {
-        return;
-    }
-    let mut stepped = STEPPED.lock().unwrap();
-    if !stepped.contains(id) {
-        stepped.insert(id.to_owned());
-        drop(stepped);
-        tracing::info!(run = %id, "its first step: {} {:?}/{:?}, {:?} ms: a stage may read beside it", frame.stage, frame.position, frame.total, frame.step_ms);
-        engine.notify_activity();
-    }
-}
-
-/// Run `id` left its GPU.
-pub(crate) fn unstepped(id: &str) {
-    INVOKED.lock().unwrap().remove(id);
-    STEPPED.lock().unwrap().remove(id);
+/// Calls on a GPU whose function TensorD has invoked (built, and into their own code) and those
+/// that have reported a step (past their loads). Kept in one lock on `Ahead` so there is no
+/// process-global state or lock-order inversion.
+#[derive(Default)]
+struct ActiveCalls {
+    /// The calls on a GPU whose function TensorD has invoked (`invoked`): built, and into their own code. A construction's legs
+    /// come timed and counted like steps (a stage restarted 0.4 s into SDXL's, 44655831537), so a step is only one of an invoked call's.
+    invoked: BTreeSet<String>,
+    /// The calls on a GPU that reported a step, by run (`stepped`): past their loads. Until its first step a call reads its weights,
+    /// and a stage shares the disk with none (cl-1318: a stage that went on beside a call's cold load slowed the load it was for).
+    stepped: BTreeSet<String>,
 }
 
 /// Whom an executor served last: an actor, and its local private project.
@@ -81,6 +60,8 @@ pub(super) struct Ahead {
     /// Each item planned (by actor and caller id) since this machine started, or since its list last named it.
     planned: Mutex<BTreeSet<(String, String)>>,
     loading: Mutex<Option<Loading>>,
+    /// Calls on a GPU whose function was invoked and which have reported their first step.
+    calls: Mutex<ActiveCalls>,
     /// Its thread, started with the first item.
     serving: std::sync::OnceLock<()>,
 }
@@ -333,6 +314,30 @@ impl Pool {
         self.stage_next(engine, &items) || changed
     }
 
+    /// Run `id`'s function is invoked now.
+    pub(super) fn invoked(&self, id: &str) {
+        self.ahead.calls.lock().unwrap().invoked.insert(id.to_owned());
+    }
+
+    /// Run `id` reported a step (`calls::observe`): once invoked, it is past its loads, a stage may read beside it now, and the load
+    /// step looks again.
+    pub(crate) fn stepped(&self, engine: &Engine, id: &str, frame: &crate::device_executor::Frame) {
+        let mut calls = self.ahead.calls.lock().unwrap();
+        if !calls.invoked.contains(id) || !calls.stepped.insert(id.to_owned()) {
+            return;
+        }
+        drop(calls);
+        tracing::info!(run = %id, "its first step: {} {:?}/{:?}, {:?} ms: a stage may read beside it", frame.stage, frame.position, frame.total, frame.step_ms);
+        engine.notify_activity();
+    }
+
+    /// Run `id` left its GPU.
+    pub(super) fn unstepped(&self, id: &str) {
+        let mut calls = self.ahead.calls.lock().unwrap();
+        calls.invoked.remove(id);
+        calls.stepped.remove(id);
+    }
+
     /// A real call reads its weights now: one waits for a GPU (it reads ahead meanwhile), or one is on a GPU and hasn't reported a
     /// step. A stage reads only when none does, by construction: an idle I/O class is no order under the `none` scheduler most NVMe
     /// disks use. It still reads beside another call's steps.
@@ -340,12 +345,12 @@ impl Pool {
         if gpu_request_queued(engine, None) {
             return true;
         }
-        let mut stepped = STEPPED.lock().unwrap();
         let lanes = self.lanes.lock().unwrap();
+        let mut calls = self.ahead.calls.lock().unwrap();
         // A run off any GPU here (a CPU call's) is no one's to keep.
-        stepped.retain(|id| lanes.contains_key(id));
-        INVOKED.lock().unwrap().retain(|id| lanes.contains_key(id));
-        lanes.keys().any(|id| !stepped.contains(id))
+        calls.stepped.retain(|id| lanes.contains_key(id));
+        calls.invoked.retain(|id| lanes.contains_key(id));
+        lanes.keys().any(|id| !calls.stepped.contains(id))
     }
 
     /// The first listed item no GPU has taken, whose weights are here, read into RAM (`crate::stage`), one at a time and never while
@@ -565,23 +570,14 @@ impl Pool {
     /// merges their LoRAs. Its executor's pid, or why not.
     fn load_item(self: &Arc<Self>, engine: &Arc<Engine>, item: &Item, start: usize, stop: &Stoppable, level: Level) -> Result<u32, String> {
         let plan = &item.predicted.plan;
-        let key = session_key(&plan.construction, start);
-        // Loaded and then evicted: its executor holds it still, and maps it again.
-        if let Some(entry) = self.levels.lock().unwrap().get_mut(&key) {
-            entry.1 = entry.1.min(Level::Host);
-        }
         self.prewarm(engine, &item.predicted.held, plan.clone(), start, None, Some(stop)).map_err(|error| error.to_string())?;
         if stop.stop.is_cancelled() {
             return Err("ended".into());
         }
-        // Built, its construction stands at `Host`; its map at level `ram` is sent still, as that is where its LoRAs merge.
-        if level == Level::Host {
-            if let Some(entry) = self.levels.lock().unwrap().get_mut(&key) {
-                entry.1 = entry.1.min(Level::Imported);
-            }
-        }
+        // Always send the map (`force = true`): an item loaded and evicted still shows its old level until re-mapped,
+        // and a `Host` build still sends its `ram` map so the Runtime merges its LoRAs.
         let member = Member::new(item.predicted.held.clone(), Some(plan.clone()), level, None, None);
-        match self.map_member(engine, plan, start, &member, Some(stop), &item.predicted.build).map_err(|error| error.to_string())? {
+        match self.map_member(engine, plan, start, &member, Some(stop), &item.predicted.build, true).map_err(|error| error.to_string())? {
             "mapped" => {}
             why => return Err(why.into()),
         }

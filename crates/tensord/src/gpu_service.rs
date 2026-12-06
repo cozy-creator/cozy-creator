@@ -35,7 +35,7 @@ use std::{
 use crate::storage::Store;
 
 mod load_ahead;
-pub(crate) use load_ahead::{stepped, Predicted};
+pub(crate) use load_ahead::Predicted;
 
 /// `binding`'s snapshot when it is a view this process keeps (`storage::view`), as the executor
 /// opens it: its bytes, which no store holds.
@@ -2156,7 +2156,7 @@ impl Pool {
             return "its warm preparation was canceled";
         }
         if let (Ok("loaded" | "already loaded"), Level::Gpu | Level::Host) = (&result, level) {
-            result = self.map_member(engine, plan, start, member, preparation, &[]);
+            result = self.map_member(engine, plan, start, member, preparation, &[], false);
         }
         match result {
             Ok("loaded" | "already loaded" | "mapped") => "",
@@ -2171,11 +2171,11 @@ impl Pool {
     /// `level` (`gpu`, or `host` in RAM; Runtime places them), its on-demand ones `build` names built
     /// first (cl-1123): "mapped", or why not.
     fn map_member(&self, engine: &Arc<Engine>, plan: &Plan, start: usize, member: &Member,
-        preparation: Option<&Stoppable>, build: &[String]) -> io::Result<&'static str> {
+        preparation: Option<&Stoppable>, build: &[String], force: bool) -> io::Result<&'static str> {
         let level = member.level;
         let key = session_key(&plan.construction, start);
         let holds = self.levels.lock().unwrap().get(&key).map(|(_, level, _)| *level);
-        if holds == Some(level) && member.payload.is_none() && build.is_empty() {
+        if !force && holds == Some(level) && member.payload.is_none() && build.is_empty() {
             return Ok("mapped");
         }
         let Some(mut session) = self.sessions.lock().unwrap().remove(&session_key(&plan.executor, start)) else {
@@ -2207,7 +2207,7 @@ impl Pool {
         // dies. Repeating a keeper pass must never create a capture/OOM/crash loop.
         if member.payload.is_some() { *member.prepared.lock().unwrap() = Some(false); }
         let mut callbacks = Callbacks {
-            engine, id: preparation.map_or("", Stoppable::id), seen: Default::default(),
+            engine, pool: self, id: preparation.map_or("", Stoppable::id), seen: Default::default(),
             generation: &member.held.record, spool: None, caller: None, calls: None,
             formation: None, host: self.host.as_deref(),
         };
@@ -3729,7 +3729,7 @@ impl Pool {
         }
         let mut result = self.run_on(engine, id, held, plan, start, calls, &mut disposition);
         let lane = self.lanes.lock().unwrap().remove(id);
-        load_ahead::unstepped(id);
+        self.unstepped(id);
         if let (Ok(Some(post)), Some(lane)) = (&mut result, lane) {
             self.report_faults(lane, post);
         }
@@ -4133,6 +4133,7 @@ impl Pool {
         let lane = self.lane_devices(start, degree)?;
         let mut callbacks = Callbacks {
             engine,
+            pool: self,
             id,
             seen: Default::default(),
             generation: &held.record,
@@ -4372,7 +4373,7 @@ impl Pool {
         let stoppable = session.followers.is_empty().then(|| session.executor.stoppable(id));
         engine.watch_previews(id, session.executor.previews(id));
         engine.notify_activity(); // Queued work may have arrived before this executor became ready.
-        load_ahead::invoked(id);
+        self.invoked(id);
         let reply = session.executor.command(
             &Command::Invoke(Box::new(Invoke {
                 tensorfs: calls.and_then(|calls| calls.tensorfs(id)),
@@ -5249,6 +5250,7 @@ impl Formation {
 
 struct Callbacks<'a> {
     engine: &'a Arc<Engine>,
+    pool: &'a Pool,
     id: &'a str,
     seen: crate::calls::Seen,
     /// The environment the executor runs: its App's declarations name the products it publishes.
@@ -5289,7 +5291,7 @@ impl Services for Callbacks<'_> {
             }
             return;
         }
-        crate::calls::observe(self.engine, self.id, &mut self.seen, frame, self.caller);
+        crate::calls::observe(self.engine, self.pool, self.id, &mut self.seen, frame, self.caller);
     }
     fn request(
         &mut self,

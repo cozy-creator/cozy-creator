@@ -119,7 +119,7 @@ pub(crate) fn ordered(store: &Store, selected: &[(String, Vec<String>)]) -> Vec<
 }
 
 /// `chunks` read into the page cache on threads of their own, those it holds already skipped. What it reads from disk stays within
-/// `room` of what the cache held as it began: past it, it ends short. `live` is asked before each chunk; false ends it, as `stop` does.
+/// `room` of what the cache held as it began: past it, it ends short. `live` is asked before each chunk and between pieces; false ends it, as `stop` does.
 /// `background`: at the lowest CPU and I/O priority, for a load not yet asked for. `ended` hears once its readers end.
 pub(crate) fn start(
     store: &Store,
@@ -175,10 +175,14 @@ pub(crate) fn start(
                 }
                 let Ok(mut file) = File::open(path) else { continue };
                 while let Ok(n) = file.read(&mut buf) {
-                    if n == 0 || stage.stopped() {
+                    if n == 0 {
                         break;
                     }
                     stage.read.fetch_add(n as u64, Ordering::Relaxed);
+                    if stage.stopped() || !live() {
+                        stage.stop();
+                        return;
+                    }
                 }
             }
         };
