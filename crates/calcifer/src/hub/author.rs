@@ -108,7 +108,12 @@ impl Stage {
                     .is_some_and(|rest| rest.is_empty() || rest.trim_start().starts_with(['<', '>', '=', '!', '~', ';', '[']))
             })
         };
-        let capped: Vec<String> = (doc["project"]["dependencies"].as_array().into_iter().flatten())
+        let capped: Vec<String> = doc
+            .get("project")
+            .and_then(|project| project.get("dependencies"))
+            .and_then(toml_edit::Item::as_array)
+            .into_iter()
+            .flatten()
             .filter_map(|spec| spec.as_str())
             .filter(|spec| on_layer(spec) && (spec.contains('<') || spec.contains("==") || spec.contains("~=")))
             .map(str::to_owned)
@@ -169,7 +174,15 @@ impl Stage {
             sources.insert("tensorfs", toml_edit::value(source));
             // uv reads a source only for a dependency the project names itself.
             let named = |spec: &str| spec.trim_start().strip_prefix("tensorfs").is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || "-_.".contains(c)));
-            let dependencies = doc["project"]["dependencies"].as_array_mut()
+            let project = doc.as_table_mut().entry("project").or_insert(toml_edit::table());
+            *project = std::mem::take(project).into_table().map_or_else(|item| item, toml_edit::Item::Table);
+            let project = project
+                .as_table_mut()
+                .ok_or_else(|| refuse("project_invalid", "project in pyproject.toml is not a table"))?;
+            let dependencies = project
+                .entry("dependencies")
+                .or_insert(toml_edit::value(toml_edit::Array::new()))
+                .as_array_mut()
                 .ok_or_else(|| refuse("project_invalid", "project.dependencies is not a list"))?;
             if !dependencies.iter().any(|spec| spec.as_str().is_some_and(named)) {
                 dependencies.push("tensorfs");

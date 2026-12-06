@@ -349,6 +349,22 @@ impl reqwest::dns::Resolve for Checked {
     }
 }
 
+/// A fresh-resolving reqwest DNS resolver enforcing the one address predicate on every resolved IP,
+/// suitable for long-lived HTTP clients (such as Hub clients) that must not cache DNS indefinitely.
+pub fn checked_dns() -> Arc<dyn reqwest::dns::Resolve> {
+    struct LiveChecked;
+    impl reqwest::dns::Resolve for LiveChecked {
+        fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let host = name.as_str().to_owned();
+            Box::pin(async move {
+                let addrs = tokio::task::spawn_blocking(move || super::policy::resolve_checked(&host)).await??;
+                Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+            })
+        }
+    }
+    Arc::new(LiveChecked)
+}
+
 /// A response's `Cache-Control: max-age`.
 fn max_age(headers: &HeaderMap) -> Option<Duration> {
     let control = headers.get("cache-control")?.to_str().ok()?;

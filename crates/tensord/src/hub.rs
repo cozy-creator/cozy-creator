@@ -39,13 +39,11 @@ pub(crate) fn origin_key(origin: &str) -> Option<String> {
     Some(format!("{scheme}://{}:{port}", host.to_ascii_lowercase()))
 }
 
-/// An HTTPS origin, or plaintext HTTP to one this machine's operator declared local (`local_origins`):
-/// never a loopback one a request names on its own.
+/// A public HTTPS origin, or an origin this machine's operator explicitly declared local
+/// (`local_origins`, `hub_url`, or `TENSORHUB_ORIGIN`): never a loopback, private, link-local, or
+/// metadata origin a request names on its own.
 pub(crate) fn valid_origin(origin: &str) -> bool {
-    match origin_key(origin) {
-        Some(key) => key.starts_with("https://") || key.starts_with("http://") && tensorfs::fetch::is_local(&key),
-        None => false,
-    }
+    origin_key(origin).is_some() && tensorfs::fetch::check_origin(origin).is_ok()
 }
 
 /// The origin of an absolute URL: everything before its path.
@@ -133,12 +131,23 @@ pub(crate) fn gateway_http(ca_der: Option<&[u8]>) -> Result<reqwest::Client, Ref
 
 type Pool = Mutex<Vec<(Option<Vec<u8>>, reqwest::Client)>>;
 
+/// Upper bound on distinct CA-keyed clients held per runtime pool (LRU eviction).
+const MAX_POOLED_CLIENTS: usize = 16;
+
 fn pooled(pool: &Pool, ca_der: Option<&[u8]>) -> Result<reqwest::Client, Refusal> {
     let mut clients = pool.lock().unwrap();
-    if let Some((_, client)) = clients.iter().find(|(ca, _)| ca.as_deref() == ca_der) {
-        return Ok(client.clone());
+    if let Some(index) = clients.iter().position(|(ca, _)| ca.as_deref() == ca_der) {
+        let entry = clients.remove(index);
+        let client = entry.1.clone();
+        clients.push(entry);
+        return Ok(client);
     }
     let client = ::api::hub::http(ca_der).map_err(Refusal)?;
+    if clients.len() >= MAX_POOLED_CLIENTS {
+        // Evict the least-recently-used custom-CA entry first so the default public-roots client stays pooled.
+        let evict = clients.iter().position(|(ca, _)| ca.is_some()).unwrap_or(0);
+        clients.remove(evict);
+    }
     clients.push((ca_der.map(<[u8]>::to_vec), client.clone()));
     Ok(client)
 }
@@ -161,6 +170,8 @@ pub(crate) struct Capability {
     ca_der: Option<Vec<u8>>,
     /// What the signer's executors present at the gateway for it.
     secret: String,
+    /// SHA-256 of `secret`, for constant-time gateway lookup (`by_secret`).
+    secret_digest: [u8; 32],
     held: Mutex<Held>,
     /// Its Hub's token endpoint, once found.
     endpoint: Mutex<Option<String>>,
@@ -267,6 +278,9 @@ impl Capability {
     /// capability signed for another workload key (this machine's TensorD started again since) is
     /// refused: its computer signs one for this key.
     pub(crate) fn offer(actor: &str, hub: &api::machine::HubAccess) -> Result<Option<Arc<Capability>>, (&'static str, String)> {
+        if !valid_origin(&hub.origin) {
+            return Err(("hub_access_invalid", format!("{} is not an allowed Hub origin", hub.origin)));
+        }
         let Some(origin) = origin_key(&hub.origin).filter(|_| !hub.capability.is_empty()) else {
             return Ok(None);
         };
@@ -275,13 +289,17 @@ impl Capability {
             return Err(("workload_key_changed", "the run capability binds another workload key: this machine's TensorD started again since".into()));
         }
         let capability = HELD.lock().unwrap().entry((actor.to_string(), origin)).or_insert_with(|| {
-            let mut secret = [0u8; 32];
-            aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut secret).expect("random bytes");
+            let mut raw = [0u8; 32];
+            aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut raw).expect("random bytes");
+            let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+            let mut secret_digest = [0u8; 32];
+            secret_digest.copy_from_slice(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, secret.as_bytes()).as_ref());
             Arc::new(Capability {
                 actor: actor.into(),
                 origin: hub.origin.trim_end_matches('/').into(),
                 ca_der: Some(hub.ca_der.clone()).filter(|der| !der.is_empty()),
-                secret: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret),
+                secret,
+                secret_digest,
                 held: Mutex::default(),
                 endpoint: Mutex::default(),
                 changed: Condvar::new(),
@@ -306,10 +324,26 @@ impl Capability {
         Ok(Some(capability))
     }
 
-    /// The one the gateway's `secret` names.
+    /// The one the gateway's `secret` names, compared by digest in constant time so timing says nothing about the secret.
     pub(crate) fn by_secret(secret: &str) -> Option<Arc<Capability>> {
+        if secret.is_empty() {
+            return None;
+        }
+        let presented = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, secret.as_bytes());
         let held = HELD.lock().unwrap();
-        held.values().find(|capability| !secret.is_empty() && capability.secret == secret).cloned()
+        let mut matched = None;
+        for capability in held.values() {
+            let equal = presented
+                .as_ref()
+                .iter()
+                .zip(&capability.secret_digest)
+                .fold(0u8, |differ, (a, b)| differ | (a ^ b))
+                == 0;
+            if equal {
+                matched = Some(capability.clone());
+            }
+        }
+        matched
     }
 
     pub(crate) fn origin(&self) -> &str {
