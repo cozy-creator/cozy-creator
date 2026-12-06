@@ -486,8 +486,9 @@ fn keep_room(device: i32, protect: Protect<'_>, ask: bool) -> Result<bool> {
 }
 
 /// The card's free bytes made `want` for what the driver allocates on its own, by `keep_room`'s order:
-/// as a request begins with its room (`cooperative::request_boundary`), or after a library's own
-/// allocation was refused, before the Runtime runs that op again. Whether anything came free.
+/// as a request begins with its room (`cooperative::request_boundary`) or a plan reveals a larger
+/// learned first-run growth (`cooperative::plan_seen`). Whether anything came free.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn free_for_driver(device: i32, want: usize) -> Result<bool> {
     if want == 0 || working::existing(device)?.is_none() {
         return Ok(false);
@@ -497,6 +498,16 @@ pub(crate) fn free_for_driver(device: i32, want: usize) -> Result<bool> {
         return Ok(false);
     }
     keep(device, Protect::default(), false, short)
+}
+
+/// Evicts up to `want` additional bytes for a library or driver allocation that was just refused
+/// (`make_driver_room`): unlike `free_for_driver`, never subtracts `free_now`, because the refused
+/// allocation already needed more than whatever was free on the card. Whether anything came free.
+pub(crate) fn evict_for_driver(device: i32, want: usize) -> Result<bool> {
+    if want == 0 || working::existing(device)?.is_none() {
+        return Ok(false);
+    }
+    keep(device, Protect::default(), false, want)
 }
 
 fn keep(device: i32, protect: Protect<'_>, ask: bool, want: usize) -> Result<bool> {

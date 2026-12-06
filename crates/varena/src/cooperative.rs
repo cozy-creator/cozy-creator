@@ -166,11 +166,20 @@ fn came_up(device: i32, uuid: [u8; 16], context: usize) {
 }
 
 /// A plan running model set `set` became active on `device`: its learned figure now applies.
+/// When a running request's learned first-run growth exceeds `context` (its begin ran before
+/// `set` was known), make that room now (`free_for_driver`).
 pub(crate) fn plan_seen(device: i32, set: u64) {
-    let changed = EXPECTED.lock().unwrap_or_else(|error| error.into_inner()).get_mut(&device)
-        .is_some_and(|expected| expected.set.replace(set) != Some(set));
-    if changed {
-        expect(device, Boundary::None);
+    let (running, context) = {
+        let mut table = EXPECTED.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(expected) = table.get_mut(&device) else { return };
+        if expected.set.replace(set) == Some(set) {
+            return;
+        }
+        (!expected.running.is_empty(), expected.context)
+    };
+    let (room, _) = expect(device, Boundary::None);
+    if running && room > context {
+        let _ = crate::reclaim::free_for_driver(device, room);
     }
 }
 
@@ -233,7 +242,9 @@ fn expect(device: i32, boundary: Boundary) -> (usize, usize) {
     };
     if let Boundary::End(..) = boundary && let Some(set) = set {
         let _ = varena_ledger::held_out_of_books(&uuid, set, own as u64);
-        if let Some((work, growth)) = learned {
+        // Never record 0-byte growth: another path in this process may have already loaded the shared
+        // library, and writing "0" would suppress cold-process room when this path runs first.
+        if let Some((work, growth)) = learned && growth > 0 {
             let _ = varena_ledger::grew_first(&uuid, first_key(set, work), growth as u64);
         }
     }

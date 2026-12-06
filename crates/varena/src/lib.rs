@@ -656,7 +656,7 @@ pub fn request_boundary(device: i32, begin: bool, work: Option<&str>, completed:
 pub fn make_driver_room(device: i32) -> Result<bool> {
     let gpu = gpu(device)?;
     let want = gpu.driver_room().max(gpu.context_cost.load(Ordering::Acquire));
-    reclaim::free_for_driver(device, want)
+    reclaim::evict_for_driver(device, want)
 }
 
 /// The active plan phase. One that ran through last time with no region coming back is a single
