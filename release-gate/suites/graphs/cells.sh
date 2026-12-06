@@ -201,12 +201,42 @@ if gwant graphs-operands; then
   elif ! timeout 60 "$CLI" machine ssh "$M" -- "cat > /tmp/graphs-operands.py" < "$HERE/suites/graphs/operands.py" > /dev/null 2>&1; then
     expect graphs-operands FAIL "operands.py did not reach $M"
   else
-    for c in outputs operands; do  # one process a case: a fault ends its context
+    for c in outputs operands escape; do  # one process a case: a fault ends its context
       timeout 300 "$CLI" machine ssh "$M" -- "$gopy /tmp/graphs-operands.py 0 $c" < /dev/null > "graphs-operands-$c.txt" 2> "graphs-operands-$c.err"
       log "graphs-operands $c: $(gop_said "$c" tojson | head -c 500)"
     done
     gout=$(gop_said outputs 'select(.replayed == true) | .tensorfs') gops=$(gop_said operands '.refused // empty')
-    [ -n "$gout" ] && [ -n "$gops" ] && expect graphs-operands PASS "TensorFS $gout: a dropped output replays; freed operands refuse: $gops" ||
-      expect graphs-operands FAIL "outputs: $(gop_said outputs tojson | grep . || echo 'no report'); operands: $(gop_said operands tojson | grep . || echo 'no report')"
+    gesc=$(gop_said escape 'select(.eager_ok == true and .pool_live_ok == true and .nested_ok == true and ((.escape_refused // "") | contains("escaped into external state"))) | .escape_refused')
+    [ -n "$gout" ] && [ -n "$gops" ] && [ -n "$gesc" ] && expect graphs-operands PASS "TensorFS $gout: dropped output replays; freed operands refuse ($gops); escape invariants pass ($gesc)" ||
+      expect graphs-operands FAIL "outputs: $(gop_said outputs tojson | grep . || echo 'no report'); operands: $(gop_said operands tojson | grep . || echo 'no report'); escape: $(gop_said escape tojson | grep . || echo 'no report')"
+  fi
+fi
+if gwant graphs-dynamic-cache; then
+  # var-039 regression (escaped.tsv `graphs-dynamic-cache`): Transformers' token-by-token decode of bf16 Qwen3.5-9B with
+  # a plain DynamicCache (outside author.retained) must match the one-pass forward, cold and warm, while varena still
+  # tallies the escaped working bytes. Before the fix, automatic graph capture ran on step 1 and overwrote DynamicCache's
+  # keys/values with uninitialized capture-pool tensors (19.3 logit gap, 1.0 relative prompt K/V diff, Xid 13).
+  rm -rf "${G:?}/dynamic-cache" && cp -R "$HERE/suites/graphs/dynamic-cache" "$G/dynamic-cache"
+  grun graphs-dynamic-cache dynamic-cache check \
+    --model model=qwen/qwen3.5-9b@sha256:f33bb62d3a36d385a3812bda4064b7e2881fcdc316e3d07ff5e7d86b66d10bdd
+  dc_status=$(run_get "$OUT" graphs-dynamic-cache .status)
+  dc_detail=$(jq -r '.result.detail // ""' graphs-dynamic-cache.json 2>/dev/null)
+  dc_escaped=$(jq '[.. | objects | .escaped? // empty | .[] | .escaped_peak_bytes // 0] | max // 0' graphs-dynamic-cache.json 2>/dev/null)
+  dc_ok=$(jq -rn --argjson d "${dc_detail:-null}" '
+    $d != null
+    and ($d.cold.max <= 2.0) and ($d.cold.kl_mean <= 0.01) and ($d.cold.tops_agree == $d.cold.positions)
+    and (($d.cold.kv["3"].k[0] // 1.0) < 0.5) and (($d.cold.kv["3"].v[0] // 1.0) < 0.5)
+    and ($d.warm.max <= 2.0) and ($d.warm.kl_mean <= 0.01) and ($d.warm.tops_agree == $d.warm.positions)
+    and (($d.warm.kv["3"].k[0] // 1.0) < 0.5) and (($d.warm.kv["3"].v[0] // 1.0) < 0.5)
+  ' 2>/dev/null || echo false)
+  dc_summary=$(jq -rn --argjson d "${dc_detail:-null}" '
+    if $d == null then "no detail"
+    else "cold max=\($d.cold.max) kl=\($d.cold.kl_mean) tops=\($d.cold.tops_agree)/\($d.cold.positions) kv3=\($d.cold.kv["3"].k[0]); warm max=\($d.warm.max) kl=\($d.warm.kl_mean) tops=\($d.warm.tops_agree)/\($d.warm.positions) kv3=\($d.warm.kv["3"].k[0])"
+    end
+  ' 2>/dev/null || echo "no detail")
+  if [ "$dc_status" = completed ] && [ "$dc_ok" = true ] && [ "${dc_escaped:-0}" -gt 0 ]; then
+    expect graphs-dynamic-cache PASS "$dc_summary; escaped_peak_bytes=$dc_escaped"
+  else
+    expect graphs-dynamic-cache FAIL "status=${dc_status:-missing}; $dc_summary; escaped_peak_bytes=${dc_escaped:-0}"
   fi
 fi

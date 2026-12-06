@@ -679,6 +679,20 @@ fn _varena_working_pool_scratch(py: Python<'_>, device: i32, pool: (u64, u64), h
 }
 
 #[pyfunction]
+fn _varena_working_pool_capture_live(
+    py: Python<'_>,
+    device: i32,
+    pool: (u64, u64),
+    held: Vec<u64>,
+) -> PyResult<(usize, usize)> {
+    py.detach(|| {
+        check()?;
+        varena::working::pool_capture_live(device, pool, &held)
+    })
+    .map_err(|e| super::raise(py, e))
+}
+
+#[pyfunction]
 fn _varena_working_eager_blocks(py: Python<'_>, device: i32, ptrs: Vec<u64>) -> PyResult<Vec<u64>> {
     py.detach(|| {
         check()?;
@@ -984,6 +998,7 @@ pub(super) fn install(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_varena_working_pool_short, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_working_pool_close, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_working_pool_scratch, module)?)?;
+    module.add_function(wrap_pyfunction!(_varena_working_pool_capture_live, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_working_eager_blocks, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_working_library_workspaces, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_working_pool_retain, module)?)?;

@@ -12,3 +12,4 @@ rental-stop-closes	cpu	th-404: vast stopped hougetsu and it sat "offline" at lis
 edit-chain-hold	*	se-153: chained Qwen Image 2 edits lost the detail and colour of what none of them touched (Paul 11-17; suite edit)	packages=qwen-image-2
 edit-chain-crisp	*	se-153: what a Qwen Image 2 edit drew sharpened into crackle as later edits re-rendered it (Paul 11-17; suite edit)	packages=qwen-image-2
 ltx-u2-t2v-video	*	se-177: every 2-GPU LTX-2.5 text-to-video failed at its first transformer call, a planned input it left out read by position (ltx-2.5 0.4.0rc2-rc3, pod-session 44650415423; fixed in 0.4.0rc6; suite multi-gpu)	packages=ltx-2.5
+graphs-dynamic-cache	rtx-3090|rtx-4090|rtx-5090	var-039: Transformers token-by-token decode with a plain DynamicCache entered CUDA graph capture on step 1, overwriting cached K/V with uninitialized capture-pool tensors (19.3 logit gap, 1.0 relative prompt K/V diff, Xid 13; runs 44653603021, 44654637279; suite graphs)
