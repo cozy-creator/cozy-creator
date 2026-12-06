@@ -240,7 +240,7 @@ fn tls(key_pem: &str, cert_der: &[u8]) -> std::io::Result<rustls::ServerConfig> 
     let leaf = rustls::pki_types::CertificateDer::from(cert_der.to_vec());
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .and_then(|config| config.with_no_client_auth().with_single_cert(vec![leaf], key))
         .map_err(std::io::Error::other)?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
