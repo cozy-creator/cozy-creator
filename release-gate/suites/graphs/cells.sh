@@ -24,9 +24,11 @@
 #   graphs-operands     var-034, the coordinator's rule (11-18): "a replay never writes to or reads memory its graph doesn't
 #                       hold … a replay refuses in one line when that is gone. Never a GPU fault from dropping a reference."
 #                       operands.py under the machine's own TensorFS, one process a case: a graph whose output was dropped
-#                       replays, one whose operands were freed refuses in one line. Last: without the guard that replay
-#                       faults the GPU (Xid 31; pod-session 44430279106). A fault cell: judged by its outcome, its verdict in
-#                       expect.tsv; no ledger row, as it times no workload (coordinator 11-19)
+#                       replays, one whose operands were freed refuses in one line, and var-039's escape invariants hold.
+#                       Last: without the guard that replay faults the GPU (Xid 31; pod-session 44430279106). A fault cell:
+#                       judged by its outcome, its verdict in expect.tsv; no ledger row, as it times no workload (coordinator 11-19)
+#   graphs-dynamic-cache var-039 (escaped.tsv): bf16 Qwen3.5-9B Transformers token-by-token decode with a plain DynamicCache
+#                       (outside author.retained) matches one-pass forward, cold and warm, while escaped_peak_bytes stays > 0.
 G=$OUT/graphs
 mkdir -p "$G"
 pod_dev "$CLI" "$M" > /dev/null && expect graphs-dev PASS "the pod's config.toml says dev = true" ||
@@ -206,7 +208,7 @@ if gwant graphs-operands; then
       log "graphs-operands $c: $(gop_said "$c" tojson | head -c 500)"
     done
     gout=$(gop_said outputs 'select(.replayed == true) | .tensorfs') gops=$(gop_said operands '.refused // empty')
-    gesc=$(gop_said escape 'select(.eager_ok == true and .pool_live_ok == true and .nested_ok == true and ((.escape_refused // "") | contains("escaped into external state"))) | .escape_refused')
+    gesc=$(gop_said escape 'select(.eager_ok == true and .pool_live_ok == true and .nested_ok == true and .nonclonable_ok == true and ((.escape_refused // "") | contains("escaped into external state"))) | .escape_refused')
     [ -n "$gout" ] && [ -n "$gops" ] && [ -n "$gesc" ] && expect graphs-operands PASS "TensorFS $gout: dropped output replays; freed operands refuse ($gops); escape invariants pass ($gesc)" ||
       expect graphs-operands FAIL "outputs: $(gop_said outputs tojson | grep . || echo 'no report'); operands: $(gop_said operands tojson | grep . || echo 'no report'); escape: $(gop_said escape tojson | grep . || echo 'no report')"
   fi
@@ -216,12 +218,14 @@ if gwant graphs-dynamic-cache; then
   # a plain DynamicCache (outside author.retained) must match the one-pass forward, cold and warm, while varena still
   # tallies the escaped working bytes. Before the fix, automatic graph capture ran on step 1 and overwrote DynamicCache's
   # keys/values with uninitialized capture-pool tensors (19.3 logit gap, 1.0 relative prompt K/V diff, Xid 13).
-  rm -rf "${G:?}/dynamic-cache" && cp -R "$HERE/suites/graphs/dynamic-cache" "$G/dynamic-cache"
+  rm -rf "${G:?}/dynamic-cache" && mkdir -p "$G/dynamic-cache" &&
+    tar -C "$HERE/suites/graphs/dynamic-cache" --exclude=.venv --exclude=__pycache__ --exclude=.mypy_cache --exclude=.ruff_cache -cf - . |
+    tar -C "$G/dynamic-cache" -xf -
   grun graphs-dynamic-cache dynamic-cache check \
     --model model=qwen/qwen3.5-9b@sha256:f33bb62d3a36d385a3812bda4064b7e2881fcdc316e3d07ff5e7d86b66d10bdd
   dc_status=$(run_get "$OUT" graphs-dynamic-cache .status)
   dc_detail=$(jq -r '.result.detail // ""' graphs-dynamic-cache.json 2>/dev/null)
-  dc_escaped=$(jq '[.. | objects | .escaped? // empty | .[] | .escaped_peak_bytes // 0] | max // 0' graphs-dynamic-cache.json 2>/dev/null)
+  dc_escaped=$(jq '[.. | objects | .escaped? | arrays | .[] | objects | .escaped_peak_bytes // 0] | max // 0' graphs-dynamic-cache.json 2>/dev/null)
   dc_ok=$(jq -rn --argjson d "${dc_detail:-null}" '
     $d != null
     and ($d.cold.max <= 2.0) and ($d.cold.kl_mean <= 0.01) and ($d.cold.tops_agree == $d.cold.positions)

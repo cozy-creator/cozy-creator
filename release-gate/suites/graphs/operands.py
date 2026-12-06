@@ -61,8 +61,10 @@ try:
         vt.pool_close(pool, device)
         pool_live_ok = live_during[0] >= 1 and live_during[1] > 0 and live_after == (0, 0)
 
-        # (3) cozy_runtime.graphs preserves a nested mutable cache (clonable tensor output) and fails
-        # loudly on an opaque capture-pool escape.
+        # (3) cozy_runtime.graphs preserves a nested mutable cache (clonable & non-clonable outputs)
+        # and fails loudly on an opaque capture-pool escape. Standalone graphs.install has no
+        # execution.catch wrapper, so each forward reports a working peak via graphs.passed_at to
+        # arm call 1 for capture just like a real placed component pass.
         class _Layer:
             def __init__(self, t: torch.Tensor) -> None:
                 self.keys = t
@@ -74,6 +76,8 @@ try:
         class _CachedNet(torch.nn.Module):
             def forward(self, x: torch.Tensor, cache: _Cache) -> torch.Tensor:
                 cache.layers[0].keys = torch.cat([cache.layers[0].keys, x], dim=0)
+                if not torch.cuda.is_current_stream_capturing():
+                    graphs.passed_at(0.1, 1 << 20)
                 return cache.layers[0].keys.sum()
 
         net = _CachedNet()
@@ -89,6 +93,25 @@ try:
         )
         graphs.release(torch, net)
 
+        class _WrappedOut:
+            def __init__(self, y: torch.Tensor) -> None:
+                self.y = y
+
+        class _NonClonableNet(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> _WrappedOut:
+                if not torch.cuda.is_current_stream_capturing():
+                    graphs.passed_at(0.1, 1 << 20)
+                return _WrappedOut(x + 1.0)
+
+        nc_net = _NonClonableNet()
+        graphs.install(torch, object(), {"nc_net": nc_net})
+        with torch.inference_mode():
+            x_nc = torch.ones((16,), device="cuda")
+            _ = nc_net(x_nc)
+            _ = nc_net(x_nc)
+        nonclonable_ok = graphs.describe(nc_net)["capture_attempts"] == 0
+        graphs.release(torch, nc_net)
+
         stashed: list[torch.Tensor] = []
 
         class _OpaqueEscapeNet(torch.nn.Module):
@@ -97,6 +120,8 @@ try:
                 # Overwrites a module-external global cache with a newly allocated tensor every
                 # call: inside CUDA graph capture this escapes an uninitialized pool tensor.
                 stashed[:] = [y.clone()]
+                if not torch.cuda.is_current_stream_capturing():
+                    graphs.passed_at(0.1, 1 << 20)
                 return y
 
         escape_net = _OpaqueEscapeNet()
@@ -120,6 +145,7 @@ try:
             live_during=list(live_during),
             live_after=list(live_after),
             nested_ok=nested_ok,
+            nonclonable_ok=nonclonable_ok,
             outs=outs,
             escape_refused=escape_refused,
         )
