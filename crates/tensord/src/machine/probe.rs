@@ -84,7 +84,7 @@ async fn status(port: u16, leaf: &[u8], authorization: Option<&str>) -> Option<(
 async fn connect(port: u16, leaf: &[u8]) -> Option<TlsStream<TcpStream>> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .ok()?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Leaf { leaf: leaf.to_vec(), provider }))

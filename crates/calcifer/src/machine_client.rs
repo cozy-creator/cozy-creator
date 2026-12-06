@@ -758,8 +758,8 @@ pub(crate) async fn presented_leaf(address: &str) -> Result<Vec<u8>, Error> {
 /// TLS that admits exactly the leaf whose sha256 is the pin, whatever its name or dates say.
 fn tls(pinned: Arc<Pinned>) -> rustls::ClientConfig {
     rustls::ClientConfig::builder_with_provider(pinned.provider.clone())
-        .with_safe_default_protocol_versions()
-        .expect("aws-lc-rs offers the default protocol versions")
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("aws-lc-rs offers TLS 1.3")
         .dangerous()
         .with_custom_certificate_verifier(pinned)
         .with_no_client_auth()

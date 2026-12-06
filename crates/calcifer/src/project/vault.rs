@@ -898,17 +898,41 @@ fn timer(idle: u64, maximum: u64) -> SessionTimer {
     SessionTimer::new(SessionPolicy { idle_seconds: (idle > 0).then_some(idle), maximum_seconds: (maximum > 0).then_some(maximum) })
 }
 
+/// Zeroizes any remaining `passphrase` or `recovery_secret` in a `VaultAsk` on drop by moving
+/// them through `SecretString`, covering early errors and rejected/duplicate requests.
+pub(super) struct ScrubAsk(pub(super) VaultAsk);
+
+impl std::ops::Deref for ScrubAsk {
+    type Target = VaultAsk;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+impl std::ops::DerefMut for ScrubAsk {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+}
+
+impl Drop for ScrubAsk {
+    fn drop(&mut self) {
+        drop(self.0.passphrase.take().map(SecretString::from));
+        drop(self.0.recovery_secret.take().map(SecretString::from));
+    }
+}
+
 fn credential(ask: &mut VaultAsk) -> Result<Credential, Error> {
-    match (ask.passphrase.take(), ask.recovery_secret.take()) {
-        (Some(pass), None) if !pass.is_empty() => Ok(Credential::Passphrase(SecretString::from(pass))),
-        (None, Some(recovery)) if !recovery.is_empty() => Ok(Credential::Recovery(SecretString::from(recovery))),
+    let pass = ask.passphrase.take().map(|s| (!s.is_empty(), SecretString::from(s)));
+    let recovery = ask.recovery_secret.take().map(|s| (!s.is_empty(), SecretString::from(s)));
+    match (pass, recovery) {
+        (Some((true, pass)), None) => Ok(Credential::Passphrase(pass)),
+        (None, Some((true, recovery))) => Ok(Credential::Recovery(recovery)),
         _ => Err(Error::new(Kind::Usage, "vault_credential", "supply exactly one passphrase or recovery secret")),
     }
 }
 
 fn new_passphrase(ask: &mut VaultAsk) -> Result<SecretString, Error> {
-    ask.passphrase.take().filter(|pass| !pass.is_empty()).map(SecretString::from)
-        .ok_or_else(|| Error::new(Kind::Usage, "vault_credential", "a new passphrase is required"))
+    match ask.passphrase.take().map(|s| (!s.is_empty(), SecretString::from(s))) {
+        Some((true, pass)) => Ok(pass),
+        _ => Err(Error::new(Kind::Usage, "vault_credential", "a new passphrase is required")),
+    }
 }
 
 /// Mount bookkeeping is part of this project, not a second project index under
@@ -1813,7 +1837,7 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path(named): Path<String>)
 }
 
 pub(super) async fn write(State(api): State<Arc<Api>>, Path(named): Path<String>, body: Result<Bytes, BytesRejection>) -> Result<Response, Refusal> {
-    let mut ask: VaultAsk = parse(&body?)?;
+    let mut ask = ScrubAsk(parse(&body?)?);
     let root = location(&api, &named).map_err(Refusal)?;
     let changed = tokio::task::block_in_place(|| operate(&api, &root, &mut ask, &mut Progress::quiet())).map_err(Refusal)?;
     Ok(private(axum::Json(changed).into_response()))

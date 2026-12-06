@@ -27,10 +27,10 @@ use futures_util::stream::{FuturesUnordered, TryStreamExt};
 
 pub(crate) use endpoint::streaming_writer;
 pub use endpoint::{upload_checkpoint, Endpoint, Hardware, Payload, Resolved, Stream, UploadControl, Uploaded};
-pub use net::{http, pem_roots, shown, Client, STALL};
+pub use net::{checked_dns, http, pem_roots, shown, Client, STALL};
 pub(crate) use net::GetError;
 pub use origin::{Boxed, Location, Origin};
-pub use policy::{declare_local, is_local, local_origins, SourcePolicy};
+pub use policy::{check_origin, declare_local, is_local, local_origins, SourcePolicy};
 pub use token::{bearer, HeaderMap, Request, SigV4, TokenProvider};
 pub use volume::VolumeOrigin;
 
@@ -39,6 +39,16 @@ use crate::format::{self, Header, ObjectRef, Tree};
 pub use ask::{Backoff, ATTEMPTS};
 pub use download::{install_received, installing, starting, sustained, Fetching, Installing, Phase, Starting, Sustained, BACKGROUND, EMERGENCY, SOFTWARE};
 use download::{Shared, Task};
+
+/// Checks `url` against the one address predicate (scheme, shape, DNS resolution, IP classes),
+/// admitting plaintext http and non-public addresses only for origins declared local.
+pub async fn check_url(url: &str) -> Result<()> {
+    let checking = url.to_owned();
+    let policy = SourcePolicy { any_host: true, ..Default::default() };
+    tokio::task::spawn_blocking(move || policy.check(&checking))
+        .await
+        .map_err(|error| Refusal { code: Code::TRANSFER_FAILED, detail: format!("name resolution: {error}") })?
+}
 
 /// GET `url` from byte `from` into `sink`, for bytes the caller holds to a digest: any public host
 /// (or a declared local origin), redirects followed and each hop checked again. A weather answer or a transport failure is asked again from the byte reached,
