@@ -185,17 +185,18 @@ struct Held {
 /// The runs a capability serves: renewed while one of them is not over.
 #[derive(Default)]
 struct Served {
-    /// Each with the private scope it was sent in: a project's run is journaled under it, and found only within it.
-    runs: BTreeMap<String, Option<api::machine::LocalPrivateStorage>>,
+    /// Each keyed by `(project_id, caller_id)` with the private scope it was sent in: two projects can share a
+    /// caller run key (`PRO-1`), and a project's run is journaled and found only within its own scope.
+    runs: BTreeMap<(Option<String>, String), Option<api::machine::LocalPrivateStorage>>,
     /// Runs being accepted, which the engine knows of only once they are: live meanwhile.
-    accepting: BTreeSet<String>,
+    accepting: BTreeSet<(Option<String>, String)>,
     /// A renewal runs for them.
     renewing: bool,
 }
 
 /// A run being accepted under a capability: live to its renewal until it is dropped, once the
 /// engine holds the run (or refused it).
-pub(crate) struct Accepting(Arc<Capability>, String);
+pub(crate) struct Accepting(Arc<Capability>, (Option<String>, String));
 
 impl Drop for Accepting {
     fn drop(&mut self) {
@@ -295,13 +296,14 @@ impl Capability {
         // to arrive is the newer.
         if offered.issued >= held.issued && hub.capability != held.signed {
             // One that grants otherwise, or follows a refused one, is redeemed before anything reads
-            // again: the token held is for the old grant, and reads wait for the new one.
+            // again: the token held is for the old grant, and reads wait for the new one once `serves`
+            // starts or wakes the renewal (never flipping `renewing` true before a thread runs or
+            // waking an idle renewal before the new run is registered).
             if offered.grants != held.redeemed || capability.token.borrow().refused.is_some() {
                 held.renew_at = 0;
-                capability.token.send_modify(|token| *token = Token { renewing: true, ..Token::default() });
+                capability.token.send_modify(|token| *token = Token { renewing: token.renewing, ..Token::default() });
             }
             (held.signed, held.issued, held.grants) = (hub.capability.clone(), offered.issued, offered.grants);
-            capability.changed.notify_all();
         }
         drop(held);
         Ok(Some(capability))
@@ -335,11 +337,21 @@ impl Capability {
     /// It serves run `run` of `engine` too, from before the run is accepted (its preparation reads
     /// at once): it is renewed until every run it serves is over.
     pub(crate) fn serves(self: &Arc<Self>, run: &str, engine: &Arc<crate::execution::Engine>) -> Accepting {
+        let scope = crate::private_io::current();
+        let key = (scope.as_ref().map(|s| s.project_id.clone()), run.to_string());
         let mut runs = self.runs.lock().unwrap();
-        runs.runs.insert(run.to_string(), crate::private_io::current());
-        runs.accepting.insert(run.to_string());
-        let accepting = Accepting(self.clone(), run.to_string());
+        runs.runs.insert(key.clone(), scope);
+        runs.accepting.insert(key.clone());
+        let accepting = Accepting(self.clone(), key);
         if runs.renewing {
+            self.token.send_modify(|token| {
+                token.renewing = true;
+                token.spent = None;
+            });
+            drop(runs);
+            // Synchronize with `renew`'s `held` check so `notify_all` cannot land between it and `wait_timeout`.
+            let _held = self.held.lock().unwrap();
+            self.changed.notify_all();
             return accepting;
         }
         runs.renewing = true;
@@ -373,10 +385,10 @@ impl Capability {
                 // A run by its caller's id, as its signer named it, read in the scope it was sent in: this thread has none, and a
                 // project's run read outside its own was never found, so a renewal that first looked once its run was accepted ended
                 // unredeemed and its reads went anonymous (44636417703).
-                runs.retain(|id, scope| {
-                    accepting.contains(id)
+                runs.retain(|key, scope| {
+                    accepting.contains(key)
                         || engine.as_ref().is_some_and(|engine| {
-                            crate::private_io::within(scope.clone(), || engine.get_public(Some(&self.actor), id)).is_ok_and(|run| !run.state.terminal())
+                            crate::private_io::within(scope.clone(), || engine.get_public(Some(&self.actor), &key.1)).is_ok_and(|run| !run.state.terminal())
                         })
                 });
                 if served.runs.is_empty() {
@@ -422,8 +434,12 @@ impl Capability {
                 Err(_) if self.held.lock().unwrap().signed != signed => continue,
                 // It stands until a newer capability comes, whose run starts another renewal.
                 Err(error) if !error.retry() => {
+                    let mut served = self.runs.lock().unwrap();
+                    if self.held.lock().unwrap().signed != signed {
+                        continue;
+                    }
                     tracing::warn!(origin = %self.origin, "the Hub refused the run capability: {error}");
-                    self.runs.lock().unwrap().renewing = false;
+                    served.renewing = false;
                     self.token.send_modify(|token| (token.refused, token.renewing) = (Some(error.to_string()), false));
                     return;
                 }
