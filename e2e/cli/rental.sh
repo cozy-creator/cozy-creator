@@ -13,13 +13,13 @@
 # signin <cozy login args...>: `cozy login`, answered with the newest code the Hub logs after it starts. The Hub spaces
 # enrollments to one email 30 s apart: refused that, it waits as told and asks again.
 signin() {
-  local out=$OUT/signin.json seen wait try
+  local out=$OUT/signin.json seen wait try pat='development device enrollment code|authkit: message \(development log sender\)'
   for try in 1 2 3; do
-    seen=$(grep -c 'development device enrollment code' "$E2E_HUB_LOG" || true)
+    seen=$(grep -E "$pat" "$E2E_HUB_LOG" | grep -cE '"code":"[^"]+"' || true)
     : > "$out"
     {
       for _ in $(seq 90); do
-        code=$(grep 'development device enrollment code' "$E2E_HUB_LOG" | tail -n +$((seen + 1)) | grep -o '"code":"[^"]*"' | tail -1 | cut -d'"' -f4 || true)
+        code=$(grep -E "$pat" "$E2E_HUB_LOG" | grep -E '"code":"[^"]+"' | tail -n +$((seen + 1)) | grep -oE '"code":"[^"]+"' | tail -1 | cut -d'"' -f4 || true)
         [ -z "$code" ] || { printf '%s\n' "$code"; break; }
         grep -q '"error"' "$out" 2> /dev/null && break
         sleep 1
