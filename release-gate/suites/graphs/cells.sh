@@ -189,30 +189,6 @@ elif [ "$audited" -gt 0 ] && [ "${#mismatched[@]}" = 0 ]; then
 else
   expect graphs-audit FAIL "$audited replays audited; ${#mismatched[@]} records with a replay_mismatch: ${mismatched[*]:0:2}"
 fi
-if gwant graphs-operands; then
-  # The machine's executor environment: an earlier cell's, else the SDXL copy's install makes one.
-  gop_py() { timeout 60 "$CLI" machine ssh "$M" -- "ls -t /var/lib/cozy/tensord/generations/*/env/bin/python 2> /dev/null | head -1" < /dev/null 2> /dev/null | tail -n 1; }
-  gopy=$(gop_py)
-  if [[ $gopy != /var/lib/cozy/* ]] && gcopy sdxl; then
-    "$CLI" package install ./graphs/sdxl --on "$M" > graphs-operands-install.log 2>&1; gopy=$(gop_py)
-  fi
-  # gop_said <case> <jq>: that case's report, read by the filter.
-  gop_said() { grep -E '^[{]' "graphs-operands-$1.txt" 2> /dev/null | tail -n 1 | jq -r "$2" 2> /dev/null; }
-  if [[ $gopy != /var/lib/cozy/* ]]; then
-    expect graphs-operands FAIL "no executor environment on $M: ${gopy:-none}"
-  elif ! timeout 60 "$CLI" machine ssh "$M" -- "cat > /tmp/graphs-operands.py" < "$HERE/suites/graphs/operands.py" > /dev/null 2>&1; then
-    expect graphs-operands FAIL "operands.py did not reach $M"
-  else
-    for c in outputs operands escape; do  # one process a case: a fault ends its context
-      timeout 300 "$CLI" machine ssh "$M" -- "$gopy /tmp/graphs-operands.py 0 $c" < /dev/null > "graphs-operands-$c.txt" 2> "graphs-operands-$c.err"
-      log "graphs-operands $c: $(gop_said "$c" tojson | head -c 500)"
-    done
-    gout=$(gop_said outputs 'select(.replayed == true) | .tensorfs') gops=$(gop_said operands '.refused // empty')
-    gesc=$(gop_said escape 'select(.eager_ok == true and .pool_live_ok == true and .nested_ok == true and .nonclonable_ok == true and ((.escape_refused // "") | contains("escaped into external state"))) | .escape_refused')
-    [ -n "$gout" ] && [ -n "$gops" ] && [ -n "$gesc" ] && expect graphs-operands PASS "TensorFS $gout: dropped output replays; freed operands refuse ($gops); escape invariants pass ($gesc)" ||
-      expect graphs-operands FAIL "outputs: $(gop_said outputs tojson | grep . || echo 'no report'); operands: $(gop_said operands tojson | grep . || echo 'no report'); escape: $(gop_said escape tojson | grep . || echo 'no report')"
-  fi
-fi
 if gwant graphs-dynamic-cache; then
   # var-039 regression (escaped.tsv `graphs-dynamic-cache`): Transformers' token-by-token decode of bf16 Qwen3.5-9B with
   # a plain DynamicCache (outside author.retained) must match the one-pass forward, cold and warm, while varena still
@@ -242,5 +218,29 @@ if gwant graphs-dynamic-cache; then
     expect graphs-dynamic-cache PASS "$dc_summary; escaped_peak_bytes=$dc_escaped"
   else
     expect graphs-dynamic-cache FAIL "status=${dc_status:-missing}; $dc_summary; escaped_peak_bytes=${dc_escaped:-0}"
+  fi
+fi
+if gwant graphs-operands; then
+  # The machine's executor environment: an earlier cell's, else the SDXL copy's install makes one.
+  gop_py() { timeout 60 "$CLI" machine ssh "$M" -- "ls -t /var/lib/cozy/tensord/generations/*/env/bin/python 2> /dev/null | head -1" < /dev/null 2> /dev/null | tail -n 1; }
+  gopy=$(gop_py)
+  if [[ $gopy != /var/lib/cozy/* ]] && [ -n "$PKGS" ] && gcopy sdxl; then
+    "$CLI" package install ./graphs/sdxl --on "$M" > graphs-operands-install.log 2>&1; gopy=$(gop_py)
+  fi
+  # gop_said <case> <jq>: that case's report, read by the filter.
+  gop_said() { grep -E '^[{]' "graphs-operands-$1.txt" 2> /dev/null | tail -n 1 | jq -r "$2" 2> /dev/null; }
+  if [[ $gopy != /var/lib/cozy/* ]]; then
+    expect graphs-operands FAIL "no executor environment on $M: ${gopy:-none}"
+  elif ! timeout 60 "$CLI" machine ssh "$M" -- "cat > /tmp/graphs-operands.py" < "$HERE/suites/graphs/operands.py" > /dev/null 2>&1; then
+    expect graphs-operands FAIL "operands.py did not reach $M"
+  else
+    for c in outputs operands escape; do  # one process a case: a fault ends its context
+      timeout 300 "$CLI" machine ssh "$M" -- "$gopy /tmp/graphs-operands.py 0 $c" < /dev/null > "graphs-operands-$c.txt" 2> "graphs-operands-$c.err"
+      log "graphs-operands $c: $(gop_said "$c" tojson | head -c 500)"
+    done
+    gout=$(gop_said outputs 'select(.replayed == true) | .tensorfs') gops=$(gop_said operands '.refused // empty')
+    gesc=$(gop_said escape 'select(.eager_ok == true and .pool_live_ok == true and .nested_ok == true and .nonclonable_ok == true and ((.escape_refused // "") | contains("escaped into external state"))) | .escape_refused')
+    [ -n "$gout" ] && [ -n "$gops" ] && [ -n "$gesc" ] && expect graphs-operands PASS "TensorFS $gout: dropped output replays; freed operands refuse ($gops); escape invariants pass ($gesc)" ||
+      expect graphs-operands FAIL "outputs: $(gop_said outputs tojson | grep . || echo 'no report'); operands: $(gop_said operands tojson | grep . || echo 'no report'); escape: $(gop_said escape tojson | grep . || echo 'no report')"
   fi
 fi
