@@ -110,9 +110,9 @@ function standIn(upstream) {
   })));
 }
 
-/** Each code the isolated Hub logged for `email`, oldest first: what it would have mailed (tensorhub internal/authn/email.go). */
+/** Each code the isolated Hub logged for `email`, oldest first: what it would have mailed (AuthKit logsender / legacy email.go). */
 const codesFor = (email) => readFileSync(need('E2E_HUB_LOG'), 'utf8').split('\n')
-  .filter((line) => line.includes('development device enrollment code') && line.includes(`"email":${JSON.stringify(email)}`))
+  .filter((line) => (line.includes('development device enrollment code') || line.includes('authkit: message (development log sender)')) && line.includes(`"email":${JSON.stringify(email)}`))
   .map((line) => /"code":"([^"]+)"/.exec(line)?.[1])
   .filter(Boolean);
 
