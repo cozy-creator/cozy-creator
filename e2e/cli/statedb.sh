@@ -93,11 +93,11 @@ stores=$(cd "$dir" && find . -maxdepth 1 -name '*.json' ! -name refused.json | s
 [ -z "$stores" ] || check "state: JSON stores in $dir: $stores"
 [ ! -e "$dir/after" ] || check "state: $dir/after is still there: $(ls -A "$dir/after" | head -5 | paste -sd' ')"
 [ "$(stat -c %a "$dir/state.db")" = 600 ] || check "state: state.db is $(stat -c %a "$dir/state.db"), not 600"
-for table in projects tool_list tools_off headers after_steps; do
+for table in projects tool_list tools_off after_steps; do
   [ "$(state1 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '$table'")" = 1 ] || check "state: state.db has no $table"
 done
-# Nothing signs a page in (cl-985): a Calcifer that kept sessions has them dropped at its next start.
-for table in sessions session_codes; do
+# Retired tables dropped at start: sessions (cl-985), headers (in-memory only), vault_operations (cl-1034).
+for table in sessions session_codes headers vault_operations; do
   [ "$(state1 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '$table'")" = 0 ] || check "state: state.db still has $table"
 done
 # What a project's page has not seen is the project's own, in its project.db: state.db holds none.
@@ -154,10 +154,8 @@ if [ -f "$OLD/sessions.json" ]; then
   echo "state import: sessions.json's $(jq length "$OLD/sessions.json") sessions deleted, none kept"
 fi
 if [ -f "$OLD/checkpoints.json" ]; then
-  want=$(jq -c '[.facts | to_entries[] | [(.key | split(" ") | .[0]), (.key | split(" ") | .[1]), .value.lora, .value.family]] | sort' "$OLD/checkpoints.json")
-  got=$(state 'SELECT hub, sha256, lora = 1, family FROM headers' | jq -sc 'map(.[2] |= (. == 1)) | sort')
-  [ "$want" = "$got" ] || check "state import: headers $(jq length <<< "$got"), not $(jq length <<< "$want")"
-  echo "state import: $(jq length <<< "$got") headers"
+  # Header facts live in memory only now (state_files: no headers table): checkpoints.json is deleted, none kept in state.db.
+  echo "state import: checkpoints.json deleted, no headers table kept"
 fi
 if [ -d "$OLD/after" ]; then
   # Each a row until its run settles, which does it and forgets it.

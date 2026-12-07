@@ -1,5 +1,5 @@
 //! Calcifer's own state beside its runs, as tables of `state.db` (cl-818): the project folders it opened, your tool
-//! list, Render here, model header caches and independent asks. Project activity belongs to project.db. Each change is one
+//! list, Render here and independent asks. Project activity belongs to project.db. Each change is one
 //! transaction; nothing is rewritten whole.
 use std::path::{Path, PathBuf};
 
