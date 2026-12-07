@@ -608,7 +608,7 @@ pub mod gpu {
     use crate::{Error, Result};
 
     const NORM_EPS: f32 = 1e-6;
-    const CUBLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
+    const CUBLAS_WORKSPACE_BYTES: usize = 64 * 1024 * 1024;
 
     /// Pre-allocated activation and workspace buffers whose device addresses stay 100% invariant
     /// across all denoising steps so per-block `CUgraphExec` graphs capture once and replay cleanly.
@@ -784,9 +784,11 @@ pub mod gpu {
             if let Some(ref plan) = self.varena_plan {
                 let _ = plan.deactivate();
             }
+            let _ = self.runtime.sync_compute();
             if let Some(ref upload) = self.varena_upload {
                 let _ = upload.sync_copy_stream();
             }
+            self.varena_plan = None;
             // Destroy captured CUgraphExec handles while `ops` (`libember_kernels_*.so`),
             // `cublas`, `blocks`, `scratch`, and the primary CUDA context are all still live.
             self.runtime.destroy_block_graphs();
@@ -987,7 +989,23 @@ pub mod gpu {
                 // Protect pinned shared weights (`embedders`, `modulations`, `proj_out`) from eviction
                 // and register the exact cyclic block execution order with `varena::plan::Plan` so
                 // `varena-ahead` prefetches block `k+1` (and `k+2`) in parallel on `copy_stream`!
-                pinned.set_high(true)?;
+                let max_block_bytes = blocks
+                    .iter()
+                    .map(|b| b.layout.aligned_bytes)
+                    .max()
+                    .unwrap_or(0);
+                let tight_vram = config.vram_limit_bytes.is_some_and(|lim| {
+                    let needed = pinned
+                        .layout
+                        .aligned_bytes
+                        .saturating_add(max_block_bytes.saturating_mul(2))
+                        .saturating_add(scratch.total_bytes())
+                        .saturating_add(2 * 1024 * 1024 * 1024);
+                    needed > lim
+                });
+                if !tight_vram {
+                    pinned.set_high(true)?;
+                }
                 let plan_regions: Vec<Arc<varena::Region>> = blocks
                     .iter()
                     .filter_map(BoundBlockRegion::varena_region)
