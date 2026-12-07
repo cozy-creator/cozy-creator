@@ -179,7 +179,7 @@ impl Cache {
                 let handle = match owner.driver().create(self.page) {
                     Ok(handle) => handle,
                     Err(failure) => {
-                        // Every earlier page reached a successful map/access operation.
+                        // Every earlier page reached a successful map operation.
                         // Roll back before the allocator may request any outside help.
                         rollback(owner, &mut state, self.id, range.start..at)?;
                         return Err(match failure {
@@ -204,8 +204,9 @@ impl Cache {
                         },
                     );
                 owner.working.fetch_add(self.page, Ordering::AcqRel);
-                owner.driver().map(self.base + at as u64, self.page, handle)?;
+                owner.driver().map_only(self.base + at as u64, self.page, handle)?;
             }
+            owner.driver().grant(self.base + range.start as u64, bytes)?;
             let held = state
                 .caches
                 .get_mut(&self.id)

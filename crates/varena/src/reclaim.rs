@@ -288,6 +288,27 @@ impl<'a> Sequence<'a> {
         gate.not_capturing()?;
         let mut state = self.gpu.lock()?;
         self.gpu.poll_fences(&mut state)?;
+        let start = self.released;
+        // Release any stranded packed spare handles not needed by this fill target.
+        let keep_spares = self.protect.into
+            .and_then(|to| state.entries.get(&to))
+            .filter(|to| to.handle.is_none())
+            .and_then(|to| to.packed.map(|at| state.packs.missing(at, to.bytes) / self.gpu.granularity()))
+            .unwrap_or(0);
+        if state.packs.spare_len() > keep_spares {
+            let granularity = self.gpu.granularity();
+            let budget = self.maximum.saturating_sub(self.released) / granularity;
+            let target = keep_spares.max(state.packs.spare_len().saturating_sub(budget));
+            if target < state.packs.spare_len() {
+                let _context = self.gpu.driver().enter()?;
+                let freed = state.packs.release_spare_to(self.gpu, target)
+                    .map_err(|error| crate::poison(&mut state, error))?;
+                self.released += freed;
+            }
+        }
+        if self.released - start >= want {
+            return Ok(Pass::default());
+        }
         let prefix = state.prefix(&order);
         let mut candidates: Vec<_> = state.entries.iter()
             .filter(|(id, entry)| entry.idle() && !self.protect.regions.is_some_and(|ids| ids.contains(id)))
@@ -295,7 +316,6 @@ impl<'a> Sequence<'a> {
             .filter(|(rank, ..)| classes.contains(&rank.0))
             .collect();
         candidates.sort_unstable();
-        let start = self.released;
         let mut pass = Pass::default();
         let mut pending: Vec<(u64, u8, u64, usize)> = Vec::new();
         for ((class, _), id, bytes) in candidates {
@@ -359,6 +379,18 @@ pub(crate) fn acquire<T>(
     mut try_map: impl FnMut() -> AllocationResult<T>,
 ) -> Result<T> {
     let mut sequence = Sequence::new(device, usize::MAX, wait, protect, ReclaimReason::Allocator)?;
+    struct SpareGuard {
+        gpu: &'static Device,
+        armed: bool,
+    }
+    impl Drop for SpareGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.gpu.drain_spare();
+            }
+        }
+    }
+    let mut spare_guard = SpareGuard { gpu: sequence.gpu, armed: false };
     let mut floor = 2usize << 20;
     let mut waiting: Option<Instant> = None;
     loop {
@@ -367,6 +399,9 @@ pub(crate) fn acquire<T>(
             Err(AllocationFailure::RoomShort(_)) => {
                 // The pages fit, not beside the driver's room: it is kept from what is idle and
                 // finished, with no wait on our own work and no owner; short of that, the demand takes it.
+                if protect.into.is_some() {
+                    spare_guard.armed = true;
+                }
                 if keep_room(device, protect, wait != Wait::No)? {
                     continue;
                 }
@@ -389,6 +424,9 @@ pub(crate) fn acquire<T>(
         sequence.released = 0;
         let physical = !sequence.gpu.capped() || failure.physical_bytes().is_some()
             || sequence.gpu.peers_can_lift(want);
+        if protect.into.is_some() {
+            spare_guard.armed = true;
+        }
         if !sequence.advance(want, physical)? {
             // Nothing of ours is left to give. What came onto the card outside this process since
             // its quietest sample (a game's, a peer's) may go again: wait for it, and once the card
@@ -698,20 +736,33 @@ pub(crate) fn wait_outside(gpu: &Device, events: &[usize], join: bool) -> Result
 }
 
 /// Owner caches and peers: the only steps that wait on other threads or processes.
+/// Each step owns an independent `RECOVERY_BUDGET` deadline so a slow owner callback
+/// cannot starve peer recovery to 0 ms.
 #[derive(Default)]
 struct Recovery {
-    deadline: Option<Instant>,
+    cache_deadline: Option<Instant>,
+    peers_deadline: Option<Instant>,
     cache_request: Option<cache_owner::ShrinkRequest>,
     peers_done: bool,
 }
 
 impl Recovery {
+    fn cache_limit(&mut self, now: Instant) -> Instant {
+        *self.cache_deadline.get_or_insert_with(|| now + RECOVERY_BUDGET)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn peers_limit(&mut self, now: Instant) -> Instant {
+        *self.peers_deadline.get_or_insert_with(|| now + RECOVERY_BUDGET)
+    }
+
     /// Queue owner shrinks and wait for a release, for the shrink to finish, or for the last
     /// resort bound, on a physical card as under a local cap. No wait where owner callbacks
     /// cannot run: this thread is the dispatcher (no request) or holds the host lock.
     fn owner_caches(&mut self, device: i32, bytes: usize) -> Result<bool> {
-        let limit = *self.deadline.get_or_insert_with(|| Instant::now() + RECOVERY_BUDGET);
-        if Instant::now() >= limit || cache_owner::requestable(device)? == 0 {
+        let now = Instant::now();
+        let limit = self.cache_limit(now);
+        if now >= limit || cache_owner::requestable(device)? == 0 {
             return Ok(false);
         }
         let before = crate::released_bytes(device)?;
@@ -736,9 +787,9 @@ impl Recovery {
         }
         #[cfg(target_os = "linux")]
         {
-            let limit = *self.deadline.get_or_insert_with(|| Instant::now() + RECOVERY_BUDGET);
+            let limit = self.peers_limit(Instant::now());
             if crate::cooperative::recover(device, bytes, limit) == crate::ledger::Recovery::Retry {
-                self.deadline = None;
+                self.peers_deadline = None;
             } else {
                 self.peers_done = true;
             }
@@ -749,6 +800,37 @@ impl Recovery {
             let _ = (device, bytes);
             Ok(false)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_peers_deadline_is_independent_of_expired_cache_deadline() {
+        let mut recovery = Recovery::default();
+        let t0 = Instant::now();
+        let cache_limit = recovery.cache_limit(t0);
+        assert_eq!(cache_limit, t0 + RECOVERY_BUDGET);
+
+        // Simulate Step::OwnerCaches exhausting its full RECOVERY_BUDGET (e.g. a slow GIL callback).
+        let after_cache_timeout = cache_limit + Duration::from_millis(50);
+        assert!(after_cache_timeout >= recovery.cache_limit(after_cache_timeout));
+
+        // Entering Step::Peers must receive a fresh RECOVERY_BUDGET, never the expired cache deadline.
+        let peers_limit = recovery.peers_limit(after_cache_timeout);
+        assert_eq!(peers_limit, after_cache_timeout + RECOVERY_BUDGET);
+        assert!(peers_limit > after_cache_timeout);
+    }
+
+    #[test]
+    fn recovery_cache_deadline_persists_across_retries() {
+        let mut recovery = Recovery::default();
+        let t0 = Instant::now();
+        let first = recovery.cache_limit(t0);
+        let second = recovery.cache_limit(t0 + Duration::from_millis(250));
+        assert_eq!(first, second);
     }
 }
 

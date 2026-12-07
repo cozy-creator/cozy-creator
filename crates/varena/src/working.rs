@@ -870,6 +870,7 @@ impl Device {
         for (ptr, ..) in ready {
             Self::merge_run(state, ptr);
         }
+        self.reap_retired_unmapped(state)?;
         Ok(())
     }
 
@@ -2587,6 +2588,55 @@ pub fn pool_close(device: i32, id: PoolId) -> Result<()> {
     Ok(())
 }
 
+fn begin_pool_reserve(
+    state: &mut State,
+    pool: PoolId,
+    bytes: usize,
+    wanted: usize,
+    now: u64,
+) -> Result<(bool, bool, usize, usize)> {
+    let session = state.pools.entry(pool).or_default();
+    let next_generation = if bytes != 0 {
+        Some(
+            session
+                .capture_generation
+                .checked_add(1)
+                .ok_or(Error::Invalid("graph capture generation overflow"))?,
+        )
+    } else {
+        None
+    };
+    let prior_in_use = session.in_use;
+    let prior_prepared = session.prepared;
+    session.in_use = true;
+    session.last_use = now;
+    if session.references == 0 {
+        session.prepared = true;
+    }
+    if let Some(generation) = next_generation {
+        session.capture_generation = generation;
+    }
+    let unbacked: usize = state
+        .segments
+        .values()
+        .filter(|s| s.pool == Some(pool))
+        .map(Segment::unbacked)
+        .sum();
+    let grow = if wanted != 0 && Device::pool_room(state, pool) < wanted {
+        wanted
+    } else {
+        0
+    };
+    Ok((prior_in_use, prior_prepared, unbacked, grow))
+}
+
+fn rollback_pool_reserve(state: &mut State, pool: PoolId, prior_in_use: bool, prior_prepared: bool) {
+    if let Some(session) = state.pools.get_mut(&pool) {
+        session.in_use = prior_in_use;
+        session.prepared = prior_prepared;
+    }
+}
+
 /// The pool mapped, with one free run of at least `bytes` for a capture: a block never spans two
 /// segments (`fit_pool`), so a pool that has no such run gets a whole new segment of `bytes`, never
 /// just the difference from its total (Klein's upsampler LM on a 4090, var-017: a 22 MiB pool grown
@@ -2599,22 +2649,9 @@ pub fn pool_reserve(device: i32, pool: PoolId, bytes: usize) -> Result<usize> {
     let wanted = rounded(bytes, owner.page())?;
     let keep = Protect { pool: Some(pool), ..Default::default() };
     let scramble = bytes == 0 && checks::before_use(owner, device, pool)?;
-    let (unbacked, grow) = {
+    let (prior_in_use, prior_prepared, unbacked, grow) = {
         let mut state = owner.lock()?;
-        let session = state.pools.entry(pool).or_default();
-        session.in_use = true;
-        session.last_use = owner.next_use();
-        if session.references == 0 {
-            session.prepared = true;
-        }
-        if bytes != 0 {
-            session.capture_generation = session
-                .capture_generation
-                .checked_add(1)
-                .ok_or(Error::Invalid("graph capture generation overflow"))?;
-        }
-        let unbacked: usize = state.segments.values().filter(|s| s.pool == Some(pool)).map(Segment::unbacked).sum();
-        (unbacked, if wanted != 0 && Device::pool_room(&state, pool) < wanted { wanted } else { 0 })
+        begin_pool_reserve(&mut state, pool, bytes, wanted, owner.next_use())?
     };
     let need = grow + unbacked;
     // A recording in no request, an idle period's, is a guess: it takes only room already free,
@@ -2623,48 +2660,56 @@ pub fn pool_reserve(device: i32, pool: PoolId, bytes: usize) -> Result<usize> {
     let guess = crate::cooperative::in_request(device) == Some(false);
     #[cfg(not(target_os = "linux"))]
     let guess = false;
-    // Its new pages take completed free working pages' place first, whatever the card has free: a
-    // recorded program is what runs from now on, and mapped beside them its pool summed with
-    // them (SDXL uncapped on a 4090: a 2.7 GiB pool beside 3.7 GiB of eager pages, 11.6 GiB). At
-    // idle no call is running that would reuse any of them, so they all go.
-    if bytes != 0 && need != 0 {
-        release_completed(device, if guess { usize::MAX } else { need }, usize::MAX, Some(pool))?;
-    }
-    let reserve = || {
-        let gate = crate::gate(device)?;
-        gate.not_capturing()?;
-        let mut state = owner.lock()?;
-        let _context = owner.driver().enter()?;
-        let result = (|| -> crate::AllocationResult<usize> {
-            let have = pool_back(owner, &mut state, pool)?;
-            if wanted == 0 {  // a replay's or a token's use: nothing to make room for
-                return Ok(have);
-            }
-            owner.poll(&mut state)?;  // a settled free joins its run
-            if Device::pool_room(&state, pool) >= wanted {
-                return Ok(have);
-            }
-            owner.map(&mut state, wanted, Some(pool), 0)?;
-            Ok(have + wanted)
-        })();
-        result.map_err(|failure| owner.fail_allocation(&mut state, failure))
-    };
-    let mapped = if guess {
-        match reserve() {
-            Ok(mapped) => mapped,
-            Err(failure) if failure.is_oom() => {
-                release_completed(device, need, usize::MAX, Some(pool))?;
-                reserve()?
-            }
-            Err(failure) => return Err(failure.into()),
+    let result: Result<usize> = (|| {
+        // Its new pages take completed free working pages' place first, whatever the card has free: a
+        // recorded program is what runs from now on, and mapped beside them its pool summed with
+        // them (SDXL uncapped on a 4090: a 2.7 GiB pool beside 3.7 GiB of eager pages, 11.6 GiB). At
+        // idle no call is running that would reuse any of them, so they all go.
+        if bytes != 0 && need != 0 {
+            release_completed(device, if guess { usize::MAX } else { need }, usize::MAX, Some(pool))?;
         }
-    } else {
-        reclaim::acquire(device, need, Wait::Yes, keep, reserve)?
-    };
-    if scramble {
-        checks::scramble(owner, pool)?;
+        let reserve = || {
+            let gate = crate::gate(device)?;
+            gate.not_capturing()?;
+            let mut state = owner.lock()?;
+            let _context = owner.driver().enter()?;
+            let result = (|| -> crate::AllocationResult<usize> {
+                let have = pool_back(owner, &mut state, pool)?;
+                if wanted == 0 {  // a replay's or a token's use: nothing to make room for
+                    return Ok(have);
+                }
+                owner.poll(&mut state)?;  // a settled free joins its run
+                if Device::pool_room(&state, pool) >= wanted {
+                    return Ok(have);
+                }
+                owner.map(&mut state, wanted, Some(pool), 0)?;
+                Ok(have + wanted)
+            })();
+            result.map_err(|failure| owner.fail_allocation(&mut state, failure))
+        };
+        let mapped = if guess {
+            match reserve() {
+                Ok(mapped) => mapped,
+                Err(failure) if failure.is_oom() => {
+                    release_completed(device, need, usize::MAX, Some(pool))?;
+                    reserve()?
+                }
+                Err(failure) => return Err(failure.into()),
+            }
+        } else {
+            reclaim::acquire(device, need, Wait::Yes, keep, reserve)?
+        };
+        if scramble {
+            checks::scramble(owner, pool)?;
+        }
+        Ok(mapped)
+    })();
+    if result.is_err()
+        && let Ok(mut state) = owner.lock()
+    {
+        rollback_pool_reserve(&mut state, pool, prior_in_use, prior_prepared);
     }
-    Ok(mapped)
+    result
 }
 
 /// The next capture on this pool is this module's own. Torch's lazily created RNG tensors,
@@ -2996,4 +3041,79 @@ pub fn pool_release(device: i32, id: PoolId) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_reserve_rollback_restores_fresh_pool_flags() {
+        let mut state = State::default();
+        let pool: PoolId = (1, 2);
+
+        let (prior_in_use, prior_prepared, unbacked, grow) =
+            begin_pool_reserve(&mut state, pool, 4 << 20, 4 << 20, 10).expect("begin");
+        assert!(!prior_in_use);
+        assert!(!prior_prepared);
+        assert_eq!(unbacked, 0);
+        assert_eq!(grow, 4 << 20);
+        assert!(state.pools[&pool].in_use);
+        assert!(state.pools[&pool].prepared);
+
+        // Simulate OOM rollback.
+        rollback_pool_reserve(&mut state, pool, prior_in_use, prior_prepared);
+        assert!(!state.pools[&pool].in_use);
+        assert!(!state.pools[&pool].prepared);
+    }
+
+    #[test]
+    fn pool_reserve_rollback_restores_idle_scratch_pool_reclaimability() {
+        let mut state = State::default();
+        let pool: PoolId = (3, 4);
+        state.pools.insert(
+            pool,
+            Pool {
+                scratch: true,
+                references: 1,
+                in_use: false,
+                prepared: false,
+                ..Pool::default()
+            },
+        );
+
+        let (prior_in_use, prior_prepared, ..) =
+            begin_pool_reserve(&mut state, pool, 0, 0, 20).expect("begin");
+        assert!(!prior_in_use);
+        assert!(!prior_prepared);
+        assert!(state.pools[&pool].in_use);
+        assert!(!state.pools[&pool].prepared);
+
+        // On OOM rollback, scratch pool returns to idle (!in_use && !prepared).
+        rollback_pool_reserve(&mut state, pool, prior_in_use, prior_prepared);
+        let restored = &state.pools[&pool];
+        assert!(!restored.in_use);
+        assert!(!restored.prepared);
+        assert!(restored.scratch && !restored.in_use && !restored.unmapped && !restored.prepared && restored.capture.is_none());
+    }
+
+    #[test]
+    fn pool_reserve_generation_overflow_does_not_mutate_flags() {
+        let mut state = State::default();
+        let pool: PoolId = (5, 6);
+        state.pools.insert(
+            pool,
+            Pool {
+                capture_generation: u64::MAX,
+                in_use: false,
+                prepared: false,
+                ..Pool::default()
+            },
+        );
+
+        let err = begin_pool_reserve(&mut state, pool, 2 << 20, 2 << 20, 30);
+        assert!(err.is_err());
+        assert!(!state.pools[&pool].in_use);
+        assert!(!state.pools[&pool].prepared);
+    }
 }

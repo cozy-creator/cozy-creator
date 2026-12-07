@@ -312,8 +312,8 @@ pub(crate) fn others_came(device: i32) -> usize {
 pub(crate) fn driver_reservation(device: i32, cuda_total: usize) -> usize {
     let measured = (|| {
         let uuid = cuda::device_uuid(device).ok()?;
-        let nvml = Nvml::init().ok()?;
-        let total = nvml_device(&nvml, &uuid)?.memory_info().ok()?.total as usize;
+        let nvml = NVML.get_or_init(|| Nvml::init().ok()).as_ref()?;
+        let total = nvml_device(nvml, &uuid)?.memory_info().ok()?.total as usize;
         total.checked_sub(cuda_total)
     })();
     measured.unwrap_or(0)
