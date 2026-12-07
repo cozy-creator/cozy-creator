@@ -1208,7 +1208,7 @@ mod tests {
     #[test]
     fn slice_rejects_null_and_unaligned_pointers() {
         // SAFETY: n == 0 returns an empty slice without inspecting the pointer.
-        assert_eq!(unsafe { slice::<u64>(std::ptr::null(), 0) }.expect("empty slice"), &[]);
+        assert_eq!(unsafe { slice::<u64>(std::ptr::null(), 0) }.expect("empty slice"), &[] as &[u64]);
         // SAFETY: null pointer with n > 0 is rejected before `from_raw_parts`.
         assert_eq!(unsafe { slice::<u64>(std::ptr::null(), 1) }.unwrap_err().0, INVALID);
 
