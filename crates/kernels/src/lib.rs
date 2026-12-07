@@ -1,14 +1,16 @@
-//! Per-SM sidecar `.fatbin` CUDA kernel catalog, loader, and C-ABI dispatch signatures
+//! Per-SM C-ABI sidecar CUDA kernel catalog, dynamic loader, and dispatch signatures
 //! (`crates/kernels`, Cargo package `ember-kernels`).
 //!
 //! Architecture invariants (Owner decisions 2026-12-06 & 2026-12-07):
 //! - Reuses Cozy's precompiled CUDA kernels from `cozy-runtime/kernels/csrc/` (`int8.convrot`,
-//!   `fp8.rowwise`, `w4a8.convrot`, `svdq.nvfp4`, `fa3`, `attn4`, `sage3`, fused `rms_rope`,
-//!   `conv8`, `ggml`, graph loop helpers) with zero Python, PyTorch, or Triton dependency.
-//! - Ships **per-SM sidecar `.fatbin` files** (`ember_kernels_sm86.fatbin`,
-//!   `ember_kernels_sm89.fatbin`, `ember_kernels_sm90.fatbin`, `ember_kernels_sm120.fatbin`;
+//!   `fp8.rowwise`, `w4a8.convrot`, `svdq.nvfp4`, `fa3`, `fa2`/`cuDNN SDPA`, `attn4`, `sage3`,
+//!   fused `rms_rope`, `conv8`) with zero Python, PyTorch, or Triton dependency.
+//! - Ships **per-SM C-ABI sidecar shared libraries** (`libember_kernels_sm86.so`,
+//!   `libember_kernels_sm89.so`, `libember_kernels_sm90.so`, `libember_kernels_sm120.so`;
 //!   ~40–60 MiB per user GPU, ~150–250 MiB total across all SM targets) loaded at runtime via
-//!   `cuModuleLoad` — never embedded into Rust `.rodata` via `include_bytes!`.
+//!   `libloading` with thin `extern "C"` wrappers around `cozy-runtime/kernels/csrc/` C++ host
+//!   launchers — never embedded into Rust `.rodata` via `include_bytes!`.
+//! - Raw `.fatbin` + `cuModuleLoad` is reserved for pure device elementwise kernels.
 
 #![deny(unsafe_code)]
 #![deny(unreachable_pub)]

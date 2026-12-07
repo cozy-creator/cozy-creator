@@ -134,7 +134,10 @@ pub enum ScheduleOp {
     },
 }
 
-/// Complete ordered execution schedule for one denoising step across all DiT blocks.
+/// Complete ordered execution schedule for denoising steps across all DiT blocks.
+///
+/// - `warmup_ops` executes **once** before step `0` (e.g. `FullResident` one-time weight upload).
+/// - `ops` executes **once per denoising step** `0..S` without redundant prefetches or VRAM leaks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockStreamSchedule {
     pub mode: ResidencyMode,
@@ -142,6 +145,8 @@ pub struct BlockStreamSchedule {
     pub max_concurrent_blocks: usize,
     pub peak_resident_block_bytes: u64,
     pub peak_total_vram_bytes: u64,
+    #[serde(default)]
+    pub warmup_ops: Vec<ScheduleOp>,
     pub ops: Vec<ScheduleOp>,
 }
 
@@ -153,6 +158,7 @@ pub struct StreamingPlanSummary {
     pub max_concurrent_blocks: usize,
     pub peak_resident_block_bytes: u64,
     pub peak_total_vram_bytes: u64,
+    pub warmup_prefetch_ops: usize,
     pub prefetch_ops: usize,
     pub launch_ops: usize,
     pub evict_ops: usize,
@@ -161,6 +167,12 @@ pub struct StreamingPlanSummary {
 
 impl BlockStreamSchedule {
     pub fn summary(&self) -> StreamingPlanSummary {
+        let mut warmup_prefetch_ops = 0;
+        for op in &self.warmup_ops {
+            if matches!(op, ScheduleOp::PrefetchBlock { .. }) {
+                warmup_prefetch_ops += 1;
+            }
+        }
         let mut prefetch_ops = 0;
         let mut launch_ops = 0;
         let mut evict_ops = 0;
@@ -180,6 +192,7 @@ impl BlockStreamSchedule {
             max_concurrent_blocks: self.max_concurrent_blocks,
             peak_resident_block_bytes: self.peak_resident_block_bytes,
             peak_total_vram_bytes: self.peak_total_vram_bytes,
+            warmup_prefetch_ops,
             prefetch_ops,
             launch_ops,
             evict_ops,
@@ -239,6 +252,7 @@ pub fn build_block_stream_schedule(
         ResidencyMode::SingleSlotStreaming
     };
 
+    let mut warmup_ops = Vec::new();
     let mut ops = Vec::with_capacity(blocks.len() * 6);
     let mut resident: BTreeMap<usize, u64> = BTreeMap::new();
     let mut resident_bytes = 0u64;
@@ -259,9 +273,11 @@ pub fn build_block_stream_schedule(
 
     match mode {
         ResidencyMode::FullResident => {
-            // Prefetch all blocks once; stay resident with zero evictions across steps.
+            // One-time warm-load: prefetch all blocks into stable VAs and synchronize compute_stream
+            // once before step 0 so steps 0..S replay `ops` with zero redundant prefetches or evictions.
+            warmup_ops.reserve(blocks.len() * 2);
             for b in blocks {
-                ops.push(ScheduleOp::PrefetchBlock {
+                warmup_ops.push(ScheduleOp::PrefetchBlock {
                     block: b.block_index,
                     bytes: b.region_bytes,
                     signal_event: StreamEventId::CopyDone {
@@ -278,14 +294,17 @@ pub fn build_block_stream_schedule(
                 );
             }
             for b in blocks {
-                ops.push(ScheduleOp::CancelCheck {
-                    block: b.block_index,
-                });
-                ops.push(ScheduleOp::WaitPrefetchReady {
+                warmup_ops.push(ScheduleOp::WaitPrefetchReady {
                     block: b.block_index,
                     wait_event: StreamEventId::CopyDone {
                         block: b.block_index,
                     },
+                });
+            }
+            // Per-step replay schedule: blocks remain permanently resident across all denoising steps.
+            for b in blocks {
+                ops.push(ScheduleOp::CancelCheck {
+                    block: b.block_index,
                 });
                 ops.push(ScheduleOp::LaunchBlockGraph {
                     block: b.block_index,
@@ -309,7 +328,8 @@ pub fn build_block_stream_schedule(
             //      - PrefetchBlock(i+1) on copy_stream (overlaps with LaunchBlockGraph(i)!)
             //      - LaunchBlockGraph(i) on compute_stream
             //      - RecordComputeDone(i)
-            //      - If i > 0 and block[i-1] is still resident and window is tight, evict block[i-1]
+            //   3. At step end, drain/evict all remaining resident blocks behind their ComputeDone
+            //      events so step `t+1` starts from a clean VMM window without overflowing VRAM.
             let mut completed_fifo: Vec<usize> = Vec::new();
             let first = &blocks[0];
             ops.push(ScheduleOp::PrefetchBlock {
@@ -388,6 +408,24 @@ pub fn build_block_stream_schedule(
                 });
                 completed_fifo.push(cur.block_index);
             }
+
+            // Explicitly evict all remaining resident blocks at step end so consecutive denoising
+            // steps wrap cleanly back to block[0] without exceeding the VRAM budget.
+            for evict_idx in completed_fifo.drain(..) {
+                if let Some(evicted_bytes) = resident.remove(&evict_idx) {
+                    resident_bytes -= evicted_bytes;
+                    ops.push(ScheduleOp::EvictBlock {
+                        block: evict_idx,
+                        bytes: evicted_bytes,
+                        wait_event: StreamEventId::ComputeDone { block: evict_idx },
+                    });
+                }
+            }
+            if resident_bytes != 0 || !resident.is_empty() {
+                return Err(Error::Schedule(format!(
+                    "internal error: {resident_bytes} B remained resident at end of DoubleBufferedStreaming step"
+                )));
+            }
         }
         ResidencyMode::SingleSlotStreaming => {
             // Ultra-tight window (only 1 block fits at a time): prefetch -> wait -> launch -> evict.
@@ -445,23 +483,43 @@ pub fn build_block_stream_schedule(
         max_concurrent_blocks,
         peak_resident_block_bytes,
         peak_total_vram_bytes: budget.fixed_bytes() + peak_resident_block_bytes,
+        warmup_ops,
         ops,
     })
 }
 
 /// Deterministically verify every safety, synchronization, and memory-cap invariant of a
-/// [`BlockStreamSchedule`]:
-/// - Zero use-before-ready (every `LaunchBlockGraph(i)` is preceded by `PrefetchBlock(i)` and
-///   `WaitPrefetchReady(i)` while `i` remains resident).
-/// - Zero premature eviction (every `EvictBlock(i)` waits on an already-recorded `ComputeDone(i)`).
-/// - Memory cap never exceeded (`fixed_bytes + sum(resident_blocks) <= capacity_bytes` at every op).
-/// - Every block `0..N` is launched exactly once.
-/// - Every block's estimated runtime stays under `WDDM_TDR_GUARD_MS`.
+/// [`BlockStreamSchedule`] for a single denoising step (one-time `warmup_ops` + one `ops` pass).
 pub fn verify_schedule(
     schedule: &BlockStreamSchedule,
     blocks: &[BlockGraphSpec],
     budget: &VmmBudget,
 ) -> Result<ScheduleVerification> {
+    verify_multi_step_schedule(schedule, blocks, budget, 1)
+}
+
+/// Deterministically verify every safety, synchronization, and memory-cap invariant of a
+/// [`BlockStreamSchedule`] across `steps` consecutive denoising steps (`warmup_ops` once,
+/// followed by `steps` consecutive executions of `ops`):
+/// - Zero use-before-ready (every `LaunchBlockGraph(i)` is preceded by `PrefetchBlock(i)` and
+///   `WaitPrefetchReady(i)` while `i` remains resident).
+/// - Zero premature eviction (every `EvictBlock(i)` waits on a `ComputeDone(i)` recorded in the
+///   same step).
+/// - Memory cap never exceeded (`fixed_bytes + sum(resident_blocks) <= capacity_bytes` at every op
+///   across all `steps` including step-to-step wraparound).
+/// - Every block `0..N` is launched exactly once per step.
+/// - Every block's estimated runtime stays under `WDDM_TDR_GUARD_MS`.
+pub fn verify_multi_step_schedule(
+    schedule: &BlockStreamSchedule,
+    blocks: &[BlockGraphSpec],
+    budget: &VmmBudget,
+    steps: usize,
+) -> Result<ScheduleVerification> {
+    if steps == 0 {
+        return Err(Error::Schedule(
+            "must verify at least one denoising step".into(),
+        ));
+    }
     let block_sizes: BTreeMap<usize, u64> = blocks
         .iter()
         .map(|b| (b.block_index, b.region_bytes))
@@ -478,20 +536,13 @@ pub fn verify_schedule(
     let mut peak_total = budget.fixed_bytes();
     let mut signaled_events: BTreeSet<StreamEventId> = BTreeSet::new();
     let mut waited_ready: BTreeSet<usize> = BTreeSet::new();
-    let mut launched: BTreeSet<usize> = BTreeSet::new();
+    let mut total_blocks_launched = 0usize;
     let mut overlapped_prefetches = 0usize;
-    let mut pending_next_launch_idx: usize = 0;
 
-    for op in &schedule.ops {
-        match *op {
-            ScheduleOp::CancelCheck { block } => {
-                if !block_sizes.contains_key(&block) {
-                    return Err(Error::Schedule(format!(
-                        "CancelCheck references unknown block {block}"
-                    )));
-                }
-            }
-            ScheduleOp::PrefetchBlock {
+    // 1. Execute one-time warmup ops (must only warm-load/synchronize, never launch graphs).
+    for op in &schedule.warmup_ops {
+        match op {
+            &ScheduleOp::PrefetchBlock {
                 block,
                 bytes,
                 signal_event,
@@ -501,26 +552,20 @@ pub fn verify_schedule(
                     .ok_or_else(|| Error::Schedule(format!("unknown block {block}")))?;
                 if bytes != expected {
                     return Err(Error::Schedule(format!(
-                        "PrefetchBlock({block}) size {bytes} != {expected}"
+                        "warmup PrefetchBlock({block}) size {bytes} != {expected}"
                     )));
                 }
                 if resident.contains_key(&block) {
                     return Err(Error::Schedule(format!(
-                        "double prefetch of already-resident block {block}"
+                        "warmup double prefetch of already-resident block {block}"
                     )));
-                }
-                if block > pending_next_launch_idx
-                    && resident.contains_key(&pending_next_launch_idx)
-                    && !launched.contains(&pending_next_launch_idx)
-                {
-                    overlapped_prefetches += 1;
                 }
                 resident.insert(block, bytes);
                 resident_bytes += bytes;
                 let total = budget.fixed_bytes() + resident_bytes;
                 if total > budget.capacity_bytes {
                     return Err(Error::Schedule(format!(
-                        "VRAM cap exceeded at PrefetchBlock({block}): {total} > {}",
+                        "VRAM cap exceeded at warmup PrefetchBlock({block}): {total} > {}",
                         budget.capacity_bytes
                     )));
                 }
@@ -529,87 +574,167 @@ pub fn verify_schedule(
                 }
                 signaled_events.insert(signal_event);
             }
-            ScheduleOp::WaitPrefetchReady { block, wait_event } => {
+            &ScheduleOp::WaitPrefetchReady { block, wait_event } => {
                 if !resident.contains_key(&block) {
                     return Err(Error::Schedule(format!(
-                        "WaitPrefetchReady({block}) while block is not resident"
+                        "warmup WaitPrefetchReady({block}) while block is not resident"
                     )));
                 }
                 if !signaled_events.contains(&wait_event) {
                     return Err(Error::Schedule(format!(
-                        "WaitPrefetchReady({block}) waiting on unsignaled event {wait_event:?}"
+                        "warmup WaitPrefetchReady({block}) waiting on unsignaled event {wait_event:?}"
                     )));
                 }
                 waited_ready.insert(block);
             }
-            ScheduleOp::LaunchBlockGraph { block, .. } => {
-                if !resident.contains_key(&block) {
-                    return Err(Error::Schedule(format!(
-                        "use-before-ready: LaunchBlockGraph({block}) while not resident"
-                    )));
-                }
-                if !waited_ready.contains(&block) {
-                    return Err(Error::Schedule(format!(
-                        "use-before-ready: LaunchBlockGraph({block}) without WaitPrefetchReady"
-                    )));
-                }
-                if !launched.insert(block) {
-                    return Err(Error::Schedule(format!(
-                        "block {block} launched more than once in one step"
-                    )));
-                }
-                pending_next_launch_idx = block + 1;
-            }
-            ScheduleOp::RecordComputeDone {
-                block,
-                signal_event,
-            } => {
-                if !launched.contains(&block) {
-                    return Err(Error::Schedule(format!(
-                        "RecordComputeDone({block}) before LaunchBlockGraph({block})"
-                    )));
-                }
-                signaled_events.insert(signal_event);
-            }
-            ScheduleOp::EvictBlock {
-                block,
-                bytes,
-                wait_event,
-            } => {
-                if !launched.contains(&block) {
-                    return Err(Error::Schedule(format!(
-                        "premature eviction of unlaunched block {block}"
-                    )));
-                }
-                if !signaled_events.contains(&wait_event) {
-                    return Err(Error::Schedule(format!(
-                        "EvictBlock({block}) waiting on unsignaled compute event {wait_event:?}"
-                    )));
-                }
-                let removed = resident.remove(&block).ok_or_else(|| {
-                    Error::Schedule(format!("EvictBlock({block}) on non-resident block"))
-                })?;
-                if removed != bytes {
-                    return Err(Error::Schedule(format!(
-                        "EvictBlock({block}) size {bytes} != {removed}"
-                    )));
-                }
-                resident_bytes -= removed;
-                waited_ready.remove(&block);
+            other => {
+                return Err(Error::Schedule(format!(
+                    "unexpected op {other:?} inside warmup_ops"
+                )));
             }
         }
     }
 
-    if launched.len() != blocks.len() {
-        return Err(Error::Schedule(format!(
-            "launched {} blocks, expected {}",
-            launched.len(),
-            blocks.len()
-        )));
+    // 2. Execute `steps` consecutive per-step replay passes, carrying residency across boundaries.
+    for step in 0..steps {
+        // ComputeDone events are strictly per-step so step `t` cannot evict on step `t-1`'s event.
+        signaled_events.retain(|ev| !matches!(ev, StreamEventId::ComputeDone { .. }));
+        let mut launched: BTreeSet<usize> = BTreeSet::new();
+        let mut pending_next_launch_idx: usize = 0;
+
+        for op in &schedule.ops {
+            match *op {
+                ScheduleOp::CancelCheck { block } => {
+                    if !block_sizes.contains_key(&block) {
+                        return Err(Error::Schedule(format!(
+                            "step {step}: CancelCheck references unknown block {block}"
+                        )));
+                    }
+                }
+                ScheduleOp::PrefetchBlock {
+                    block,
+                    bytes,
+                    signal_event,
+                } => {
+                    let expected = *block_sizes
+                        .get(&block)
+                        .ok_or_else(|| Error::Schedule(format!("unknown block {block}")))?;
+                    if bytes != expected {
+                        return Err(Error::Schedule(format!(
+                            "step {step}: PrefetchBlock({block}) size {bytes} != {expected}"
+                        )));
+                    }
+                    if resident.contains_key(&block) {
+                        return Err(Error::Schedule(format!(
+                            "step {step}: double prefetch of already-resident block {block}"
+                        )));
+                    }
+                    if block > pending_next_launch_idx
+                        && resident.contains_key(&pending_next_launch_idx)
+                        && !launched.contains(&pending_next_launch_idx)
+                    {
+                        overlapped_prefetches += 1;
+                    }
+                    resident.insert(block, bytes);
+                    resident_bytes += bytes;
+                    let total = budget.fixed_bytes() + resident_bytes;
+                    if total > budget.capacity_bytes {
+                        return Err(Error::Schedule(format!(
+                            "step {step}: VRAM cap exceeded at PrefetchBlock({block}): {total} > {}",
+                            budget.capacity_bytes
+                        )));
+                    }
+                    if total > peak_total {
+                        peak_total = total;
+                    }
+                    signaled_events.insert(signal_event);
+                }
+                ScheduleOp::WaitPrefetchReady { block, wait_event } => {
+                    if !resident.contains_key(&block) {
+                        return Err(Error::Schedule(format!(
+                            "step {step}: WaitPrefetchReady({block}) while block is not resident"
+                        )));
+                    }
+                    if !signaled_events.contains(&wait_event) {
+                        return Err(Error::Schedule(format!(
+                            "step {step}: WaitPrefetchReady({block}) waiting on unsignaled event {wait_event:?}"
+                        )));
+                    }
+                    waited_ready.insert(block);
+                }
+                ScheduleOp::LaunchBlockGraph { block, .. } => {
+                    if !resident.contains_key(&block) {
+                        return Err(Error::Schedule(format!(
+                            "step {step}: use-before-ready: LaunchBlockGraph({block}) while not resident"
+                        )));
+                    }
+                    if !waited_ready.contains(&block) {
+                        return Err(Error::Schedule(format!(
+                            "step {step}: use-before-ready: LaunchBlockGraph({block}) without WaitPrefetchReady"
+                        )));
+                    }
+                    if !launched.insert(block) {
+                        return Err(Error::Schedule(format!(
+                            "step {step}: block {block} launched more than once in one step"
+                        )));
+                    }
+                    pending_next_launch_idx = block + 1;
+                }
+                ScheduleOp::RecordComputeDone {
+                    block,
+                    signal_event,
+                } => {
+                    if !launched.contains(&block) {
+                        return Err(Error::Schedule(format!(
+                            "step {step}: RecordComputeDone({block}) before LaunchBlockGraph({block})"
+                        )));
+                    }
+                    signaled_events.insert(signal_event);
+                }
+                ScheduleOp::EvictBlock {
+                    block,
+                    bytes,
+                    wait_event,
+                } => {
+                    if !launched.contains(&block) {
+                        return Err(Error::Schedule(format!(
+                            "step {step}: premature eviction of unlaunched block {block}"
+                        )));
+                    }
+                    if !signaled_events.contains(&wait_event) {
+                        return Err(Error::Schedule(format!(
+                            "step {step}: EvictBlock({block}) waiting on unsignaled compute event {wait_event:?}"
+                        )));
+                    }
+                    let removed = resident.remove(&block).ok_or_else(|| {
+                        Error::Schedule(format!(
+                            "step {step}: EvictBlock({block}) on non-resident block"
+                        ))
+                    })?;
+                    if removed != bytes {
+                        return Err(Error::Schedule(format!(
+                            "step {step}: EvictBlock({block}) size {bytes} != {removed}"
+                        )));
+                    }
+                    resident_bytes -= removed;
+                    waited_ready.remove(&block);
+                    signaled_events.remove(&StreamEventId::CopyDone { block });
+                }
+            }
+        }
+
+        if launched.len() != blocks.len() {
+            return Err(Error::Schedule(format!(
+                "step {step}: launched {} blocks, expected {}",
+                launched.len(),
+                blocks.len()
+            )));
+        }
+        total_blocks_launched += launched.len();
     }
 
     Ok(ScheduleVerification {
-        blocks_launched: launched.len(),
+        blocks_launched: total_blocks_launched,
         overlapped_prefetches,
         peak_total_vram_bytes: peak_total,
         capacity_bytes: budget.capacity_bytes,
@@ -621,86 +746,10 @@ pub fn verify_schedule(
 
 #[cfg(feature = "cuda")]
 pub mod cuda_runtime {
-    //! Live CUDA Driver `CUgraphExec` capture/launch + `copy_stream`/`compute_stream` holder.
+    //! Live CUDA Driver `CUgraphExec` capture/launch + `copy_stream`/`compute_stream` holder
+    //! (implemented in `cuda_ffi` so all `unsafe` CUDA FFI remains strictly isolated there).
 
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use crate::cuda_ffi::{
-        CU_EVENT_DISABLE_TIMING, CU_STREAM_NON_BLOCKING, CuEvent, CuGraphExec, CuStream,
-        CudaDriver,
-    };
-    use crate::{Error, Result};
-
-    /// Owns the two non-blocking CUDA streams (`compute_stream` + `copy_stream`) and
-    /// instantiated per-block `CUgraphExec` handles for zero-overhead `cuGraphLaunch` replay.
-    pub struct CudaBlockGraphRuntime {
-        driver: CudaDriver,
-        compute_stream: CuStream,
-        copy_stream: CuStream,
-        copy_done_events: Vec<CuEvent>,
-        compute_done_events: Vec<CuEvent>,
-        block_graphs: Vec<Option<CuGraphExec>>,
-    }
-
-    impl CudaBlockGraphRuntime {
-        pub fn new(block_count: usize) -> Result<Self> {
-            let driver = CudaDriver::load()?;
-            let compute_stream = driver.stream_create(CU_STREAM_NON_BLOCKING)?;
-            let copy_stream = driver.stream_create(CU_STREAM_NON_BLOCKING)?;
-            let mut copy_done_events = Vec::with_capacity(block_count);
-            let mut compute_done_events = Vec::with_capacity(block_count);
-            for _ in 0..block_count {
-                copy_done_events.push(driver.event_create(CU_EVENT_DISABLE_TIMING)?);
-                compute_done_events.push(driver.event_create(CU_EVENT_DISABLE_TIMING)?);
-            }
-            Ok(Self {
-                driver,
-                compute_stream,
-                copy_stream,
-                copy_done_events,
-                compute_done_events,
-                block_graphs: vec![None; block_count],
-            })
-        }
-
-        pub fn compute_stream(&self) -> CuStream {
-            self.compute_stream
-        }
-
-        pub fn copy_stream(&self) -> CuStream {
-            self.copy_stream
-        }
-
-        pub fn driver(&self) -> &CudaDriver {
-            &self.driver
-        }
-
-        pub fn block_count(&self) -> usize {
-            self.block_graphs.len()
-        }
-
-        pub fn copy_done_event(&self, block: usize) -> Option<CuEvent> {
-            self.copy_done_events.get(block).copied()
-        }
-
-        pub fn compute_done_event(&self, block: usize) -> Option<CuEvent> {
-            self.compute_done_events.get(block).copied()
-        }
-
-        pub fn block_graph(&self, block: usize) -> Option<CuGraphExec> {
-            self.block_graphs.get(block).copied().flatten()
-        }
-
-        pub fn check_cancelled(cancel: &AtomicBool, block: usize) -> Result<()> {
-            if cancel.load(Ordering::Acquire) {
-                Err(Error::Schedule(format!(
-                    "cancelled cleanly at block boundary {block}"
-                )))
-            } else {
-                Ok(())
-            }
-        }
-    }
+    pub use crate::cuda_ffi::CudaBlockGraphRuntime;
 }
 
 #[cfg(test)]
@@ -768,10 +817,99 @@ mod tests {
 
         let sched = build_block_stream_schedule(&blocks, &budget).unwrap();
         assert_eq!(sched.mode, ResidencyMode::FullResident);
-        assert_eq!(sched.summary().evict_ops, 0);
+        let summary = sched.summary();
+        assert_eq!(summary.evict_ops, 0);
+        assert_eq!(summary.warmup_prefetch_ops, 12);
+        assert_eq!(summary.prefetch_ops, 0);
         let receipt = verify_schedule(&sched, &blocks, &budget).unwrap();
         assert_eq!(receipt.blocks_launched, 12);
         assert!(receipt.zero_budget_overflow);
+    }
+
+    #[test]
+    fn multi_step_double_buffered_streaming_three_steps_never_overflows() {
+        let mib = 1024 * 1024_u64;
+
+        // Case 1: 56 blocks * 550 MiB inside a 6 GiB GPU (~7-block sliding window).
+        let blocks_56 = synthetic_blocks(56, 550 * mib);
+        let budget_6g = VmmBudget::new(6 * 1024 * mib, 700 * mib, 1200 * mib).unwrap();
+        let sched_56 = build_block_stream_schedule(&blocks_56, &budget_6g).unwrap();
+        assert_eq!(sched_56.mode, ResidencyMode::DoubleBufferedStreaming);
+        assert_eq!(sched_56.summary().evict_ops, 56);
+        let receipt_56 = verify_multi_step_schedule(&sched_56, &blocks_56, &budget_6g, 3).unwrap();
+        assert_eq!(receipt_56.blocks_launched, 56 * 3);
+        assert_eq!(receipt_56.overlapped_prefetches, 55 * 3);
+        assert!(receipt_56.zero_use_before_ready);
+        assert!(receipt_56.zero_budget_overflow);
+        assert!(receipt_56.peak_total_vram_bytes <= budget_6g.capacity_bytes);
+
+        // Case 2: tight 2-slot double-buffered window (16 blocks * 1.5 GiB inside 6 GiB GPU).
+        let blocks_16 = synthetic_blocks(16, 1536 * mib);
+        let budget_tight = VmmBudget::new(6 * 1024 * mib, 1024 * mib, 1536 * mib).unwrap();
+        let sched_16 = build_block_stream_schedule(&blocks_16, &budget_tight).unwrap();
+        assert_eq!(sched_16.mode, ResidencyMode::DoubleBufferedStreaming);
+        assert_eq!(sched_16.max_concurrent_blocks, 2);
+        assert_eq!(sched_16.summary().evict_ops, 16);
+        let receipt_16 =
+            verify_multi_step_schedule(&sched_16, &blocks_16, &budget_tight, 3).unwrap();
+        assert_eq!(receipt_16.blocks_launched, 16 * 3);
+        assert_eq!(receipt_16.overlapped_prefetches, 15 * 3);
+        assert_eq!(receipt_16.peak_total_vram_bytes, 5632 * mib);
+        assert!(receipt_16.zero_use_before_ready);
+        assert!(receipt_16.zero_budget_overflow);
+    }
+
+    #[test]
+    fn multi_step_full_residency_three_steps_zero_redundant_prefetches() {
+        let mib = 1024 * 1024_u64;
+        let blocks = synthetic_blocks(12, 512 * mib);
+        let budget = VmmBudget::new(24 * 1024 * mib, 1024 * mib, 2048 * mib).unwrap();
+
+        let sched = build_block_stream_schedule(&blocks, &budget).unwrap();
+        assert_eq!(sched.mode, ResidencyMode::FullResident);
+        assert_eq!(sched.summary().warmup_prefetch_ops, 12);
+        assert_eq!(sched.summary().prefetch_ops, 0);
+        assert_eq!(sched.summary().evict_ops, 0);
+
+        let receipt = verify_multi_step_schedule(&sched, &blocks, &budget, 3).unwrap();
+        assert_eq!(receipt.blocks_launched, 36);
+        assert!(receipt.zero_use_before_ready);
+        assert!(receipt.zero_budget_overflow);
+        assert!(receipt.peak_total_vram_bytes <= budget.capacity_bytes);
+    }
+
+    #[test]
+    fn multi_step_single_slot_streaming_three_steps_preserves_invariants() {
+        let mib = 1024 * 1024_u64;
+        // 4 blocks * 2 GiB each, 4 GiB GPU with 1.5 GiB fixed -> 2.5 GiB window (1 slot only).
+        let blocks = synthetic_blocks(4, 2048 * mib);
+        let budget = VmmBudget::new(4 * 1024 * mib, 512 * mib, 1024 * mib).unwrap();
+
+        let sched = build_block_stream_schedule(&blocks, &budget).unwrap();
+        assert_eq!(sched.mode, ResidencyMode::SingleSlotStreaming);
+        assert_eq!(sched.max_concurrent_blocks, 1);
+
+        let receipt = verify_multi_step_schedule(&sched, &blocks, &budget, 3).unwrap();
+        assert_eq!(receipt.blocks_launched, 12);
+        assert!(receipt.zero_use_before_ready);
+        assert!(receipt.zero_budget_overflow);
+        assert!(receipt.peak_total_vram_bytes <= budget.capacity_bytes);
+    }
+
+    #[test]
+    fn multi_step_verifier_catches_missing_step_end_eviction_wraparound() {
+        let mib = 1024 * 1024_u64;
+        let blocks = synthetic_blocks(4, 1536 * mib);
+        let budget = VmmBudget::new(6 * 1024 * mib, 1024 * mib, 1536 * mib).unwrap();
+
+        let mut leaky = build_block_stream_schedule(&blocks, &budget).unwrap();
+        // Drop the trailing step-end evictions to simulate the wraparound bug.
+        while matches!(leaky.ops.last(), Some(ScheduleOp::EvictBlock { .. })) {
+            leaky.ops.pop();
+        }
+        // Single step still passes, but consecutive step wraparound MUST fail!
+        assert!(verify_schedule(&leaky, &blocks, &budget).is_ok());
+        assert!(verify_multi_step_schedule(&leaky, &blocks, &budget, 2).is_err());
     }
 
     #[test]
@@ -787,6 +925,7 @@ mod tests {
             max_concurrent_blocks: 1,
             peak_resident_block_bytes: 1024 * mib,
             peak_total_vram_bytes: 2048 * mib,
+            warmup_ops: vec![],
             ops: vec![
                 ScheduleOp::PrefetchBlock {
                     block: 0,
@@ -810,6 +949,7 @@ mod tests {
             max_concurrent_blocks: 2,
             peak_resident_block_bytes: 2048 * mib,
             peak_total_vram_bytes: 3072 * mib,
+            warmup_ops: vec![],
             ops: vec![
                 ScheduleOp::PrefetchBlock {
                     block: 0,

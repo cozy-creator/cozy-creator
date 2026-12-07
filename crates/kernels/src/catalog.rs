@@ -1,32 +1,34 @@
 //! Native CUDA kernel registry & exact inventory reused from `cozy-runtime/kernels/csrc/`.
 //!
-//! `ember-kernels` never ships naive fallback CUDA kernels, never embeds `.fatbin` blobs via
+//! `ember-kernels` never ships naive fallback CUDA kernels, never embeds kernel blobs via
 //! `include_bytes!`, and never requires Python, PyTorch, Triton, or `uv`. Instead, it loads
-//! Cozy's top-tier precompiled CUDA kernels as **per-SM sidecar `.fatbin` files** via
-//! `cuModuleLoad` (`ember_kernels_sm86.fatbin`, `ember_kernels_sm89.fatbin`,
-//! `ember_kernels_sm90.fatbin`, `ember_kernels_sm120.fatbin`; ~40–60 MiB per user GPU,
-//! ~150–250 MiB total across all SM targets):
+//! Cozy's top-tier precompiled CUDA kernels as **per-SM C-ABI sidecar shared libraries** via
+//! `libloading` (`libember_kernels_sm86.so`, `libember_kernels_sm89.so`,
+//! `libember_kernels_sm90.so`, `libember_kernels_sm120.so`; ~40–60 MiB per user GPU,
+//! ~150–250 MiB total across all SM targets), exposing thin `extern "C"` wrappers around the
+//! C++ host launchers in `cozy-runtime/kernels/csrc/`. Raw `.fatbin` modules loaded via
+//! `cuModuleLoad` are reserved exclusively for pure device elementwise kernels:
 //!
 //! - `gemm/`: `int8.convrot` (`rotate.cu`, `gemm_sm80.cu`, `gemm_tma.cu`), `fp8.rowwise`
 //!   (`gemm_fp8.cu`), `w4a8.convrot` (`w4a8.cu`), `svdq.nvfp4` (`svdq.cu`), plus fused
 //!   AdaLN/LayerNorm/RMSNorm/SwiGLU/SiTU/GELU prologues (`int8.h`).
 //! - `fa3.cpp`: FlashAttention-3 for Hopper SM90 (`bf16`/`fp16`, head_dim 64/128).
+//! - FlashAttention-2 / cuDNN SDPA: lossless BF16/FP16 attention for Ampere/Ada SM80–SM89
+//!   (including RTX 4090) and lossless fallback across all SM targets.
 //! - `attn4/`: INT4 Q/K + INT8 V quantized attention (`fwd.cu`, `quant.cu`, head_dim 128).
 //! - `sage3/`: Blackwell SM120 FP4 SageAttention3 (`fwd.cu`, `quant.cu`).
 //! - `norm/`: Fused Q/K RMSNorm + Split-Half / Interleaved RoPE (`rms_rope.cu`, `rope_device.cuh`).
 //! - `conv/`: 2D/3D VAE `conv8`, `norm_pad`, `conv8_stats`, `conv8_quant`, `conv8_temporal`.
-//! - `ggml/`: Quantized `mmq` / `mmvq` kernels (`Q4_K`..`Q8_0`) for GGUF/GGML lanes.
-//! - `engine/`: CUDA Graph conditional loop helpers (`loop.cu`: `again`, `fill_rows`, `copy_rows`).
 
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, QuantLane, Result};
 
-/// Target footprint for the complete multi-SM precompiled `.fatbin` catalog (~150–250 MiB total).
+/// Target footprint for the complete multi-SM precompiled sidecar catalog (~150–250 MiB total).
 pub const TARGET_BUNDLE_FOOTPRINT_MIN_MIB: u64 = 150;
 pub const TARGET_BUNDLE_FOOTPRINT_MAX_MIB: u64 = 250;
-/// Target footprint for a single user GPU's per-SM `.fatbin` sidecar loaded via `cuModuleLoad`
-/// (owner decision 2026-12-06: ~40–60 MiB per SM, never baked via `include_bytes!`).
+/// Target footprint for a single user GPU's per-SM C-ABI sidecar shared library loaded via
+/// `libloading` (owner decision 2026-12-06: ~40–60 MiB per SM, never baked via `include_bytes!`).
 pub const TARGET_PER_SM_SIDECAR_MIN_MIB: u64 = 40;
 pub const TARGET_PER_SM_SIDECAR_MAX_MIB: u64 = 60;
 
@@ -88,9 +90,19 @@ impl SmArch {
         matches!(self, Self::Sm120 | Self::Sm121)
     }
 
-    /// Canonical per-SM sidecar `.fatbin` file name loaded at runtime via `cuModuleLoad`.
+    /// Canonical per-SM C-ABI sidecar shared library file name loaded at runtime via `libloading`
+    /// (`libember_kernels_sm{86,89,90,120}.so` on Unix, `ember_kernels_sm{...}.dll` on Windows).
     pub fn sidecar_filename(self) -> String {
-        format!("ember_kernels_sm{}.fatbin", self.sm_code())
+        if cfg!(target_os = "windows") {
+            format!("ember_kernels_sm{}.dll", self.sm_code())
+        } else {
+            format!("libember_kernels_sm{}.so", self.sm_code())
+        }
+    }
+
+    /// Optional pure-device elementwise `.fatbin` module file name loaded via `cuModuleLoad`.
+    pub fn elementwise_fatbin_filename(self) -> String {
+        format!("ember_elementwise_sm{}.fatbin", self.sm_code())
     }
 }
 
@@ -102,8 +114,6 @@ pub enum KernelCategory {
     Attention,
     NormRope,
     ConvVae,
-    GgmlQuant,
-    GraphEngine,
 }
 
 /// Metadata for one precompiled native kernel family reused from `cozy-runtime/kernels/csrc/`.
@@ -111,7 +121,7 @@ pub enum KernelCategory {
 pub struct KernelDescriptor {
     pub id: &'static str,
     pub category: KernelCategory,
-    /// Exact upstream source files under `cozy-runtime/kernels/csrc/`.
+    /// Exact upstream source files under `cozy-runtime/kernels/csrc/` (or runtime NVIDIA shared lib).
     pub csrc_files: &'static [&'static str],
     /// Exported C-ABI entrypoint symbol(s) called by `ember-dit`.
     pub entrypoints: &'static [&'static str],
@@ -119,9 +129,9 @@ pub struct KernelDescriptor {
     pub supported_arches: &'static [SmArch],
     /// Quantization lanes served by this kernel.
     pub lanes: &'static [QuantLane],
-    /// Estimated multi-SM `.fatbin` catalog contribution in MiB across all compiled SM targets.
+    /// Estimated multi-SM sidecar catalog contribution in MiB across all compiled SM targets.
     pub estimated_fatbin_mib: u32,
-    /// Estimated single-SM sidecar `.fatbin` contribution in MiB for one user GPU.
+    /// Estimated single-SM C-ABI sidecar `.so` contribution in MiB for one user GPU.
     pub estimated_per_sm_mib: u32,
     pub notes: &'static str,
 }
@@ -251,10 +261,15 @@ pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
         csrc_files: &["libcublasLt (runtime dynamic load)"],
         entrypoints: &["cublasLtMatmul"],
         supported_arches: ALL_ARCHES,
-        lanes: &[QuantLane::Bf16, QuantLane::Fp16, QuantLane::Fp8Rowwise],
+        lanes: &[
+            QuantLane::Bf16,
+            QuantLane::Fp16,
+            QuantLane::Fp8Rowwise,
+            QuantLane::Fp8Tensorwise,
+        ],
         estimated_fatbin_mib: 0,
         estimated_per_sm_mib: 0,
-        notes: "Dense BF16/FP16/FP8 cuBLASLt GEMM for unquantized embedders, modulation heads, and BF16 lane",
+        notes: "Dense BF16/FP16/FP8 (rowwise & tensorwise) cuBLASLt GEMM for unquantized heads, BF16 lane, and SM89 FP8",
     },
     KernelDescriptor {
         id: "attn.sage3_fp4",
@@ -292,6 +307,23 @@ pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
         estimated_fatbin_mib: 20,
         estimated_per_sm_mib: 12,
         notes: "FlashAttention-3 WGMMA attention for Hopper SM90 (BF16/FP16, head_dim 64/128)",
+    },
+    KernelDescriptor {
+        id: "attn.fa2_cudnn_sdpa",
+        category: KernelCategory::Attention,
+        csrc_files: &["libcudnn (cuDNN SDPA) / FlashAttention-2 C-ABI wrapper"],
+        entrypoints: &["cozy_fa2_sdpa_fwd"],
+        supported_arches: ALL_ARCHES,
+        lanes: &[
+            QuantLane::Bf16,
+            QuantLane::Fp16,
+            QuantLane::Fp8Rowwise,
+            QuantLane::Fp8Tensorwise,
+            QuantLane::Int8ConvRot,
+        ],
+        estimated_fatbin_mib: 12,
+        estimated_per_sm_mib: 4,
+        notes: "Lossless BF16/FP16 FlashAttention-2 / cuDNN SDPA for SM80–SM89 (RTX 30/40) and lossless fallback on SM90+",
     },
     KernelDescriptor {
         id: "attn.attn4_int4",
@@ -360,45 +392,6 @@ pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
         estimated_per_sm_mib: 5,
         notes: "2D/3D VAE GroupNorm+SiLU+Pad, Conv2d/3d, and INT8 ConvRot-256 VAE convolutions",
     },
-    KernelDescriptor {
-        id: "ggml.mmq_mmvq",
-        category: KernelCategory::GgmlQuant,
-        csrc_files: &[
-            "kernels/csrc/ggml/matmul.cu",
-            "kernels/csrc/ggml/matmul.h",
-            "kernels/csrc/ggml/shim.cu",
-        ],
-        entrypoints: &["cozy_ggml_matmul"],
-        supported_arches: ALL_ARCHES,
-        lanes: &[QuantLane::W4A8ConvRot],
-        estimated_fatbin_mib: 8,
-        estimated_per_sm_mib: 4,
-        notes: "GGML MMQ/MMVQ K-quant matmuls (Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0)",
-    },
-    KernelDescriptor {
-        id: "engine.graph_loop",
-        category: KernelCategory::GraphEngine,
-        csrc_files: &["kernels/csrc/engine/loop.cu", "kernels/csrc/engine/loop.h"],
-        entrypoints: &[
-            "cozy_engine_again_kernel",
-            "cozy_engine_fill_rows_kernel",
-            "cozy_engine_copy_rows_kernel",
-            "cozy_engine_report",
-        ],
-        supported_arches: ALL_ARCHES,
-        lanes: &[
-            QuantLane::Bf16,
-            QuantLane::Fp16,
-            QuantLane::Fp8Rowwise,
-            QuantLane::Int8ConvRot,
-            QuantLane::Nvfp4,
-            QuantLane::SvdqNvfp4,
-            QuantLane::W4A8ConvRot,
-        ],
-        estimated_fatbin_mib: 2,
-        estimated_per_sm_mib: 1,
-        notes: "Driver-safe CUDA Graph memset/memcpy lowering kernels (xs-213) and ring-buffer telemetry",
-    },
 ];
 
 /// Registry of native CUDA kernels with architecture/lane selection and footprint accounting.
@@ -419,7 +412,7 @@ impl KernelRegistry {
         self.descriptors
     }
 
-    /// Total estimated multi-SM precompiled `.fatbin` catalog size in MiB (target: 150–250 MiB).
+    /// Total estimated multi-SM precompiled sidecar catalog size in MiB (target: 150–250 MiB).
     pub fn total_estimated_fatbin_mib(&self) -> u64 {
         self.descriptors
             .iter()
@@ -427,7 +420,7 @@ impl KernelRegistry {
             .sum()
     }
 
-    /// Estimated single-GPU per-SM sidecar `.fatbin` size in MiB loaded via `cuModuleLoad`
+    /// Estimated single-GPU per-SM C-ABI sidecar `.so` size in MiB loaded via `libloading`
     /// (target: ~40–60 MiB per user GPU, never baked via `include_bytes!`).
     pub fn estimated_sidecar_mib(&self, arch: SmArch) -> u64 {
         self.descriptors
@@ -481,11 +474,18 @@ impl KernelRegistry {
         lane: QuantLane,
     ) -> Result<&'static KernelDescriptor> {
         let preferred_ids: &[&str] = if arch.supports_blackwell_fp4() {
-            &["attn.sage3_fp4", "attn.attn4_int4"]
+            &["attn.sage3_fp4", "attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
         } else if arch.supports_wgmma() {
-            &["attn.fa3_hopper", "attn.attn4_int4"]
+            &["attn.fa3_hopper", "attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
+        } else if matches!(
+            lane,
+            QuantLane::Bf16 | QuantLane::Fp16 | QuantLane::Fp8Tensorwise
+        ) {
+            // Lossless BF16/FP16 FlashAttention-2 / cuDNN SDPA on Ampere/Ada (SM80/SM86/SM89)
+            // instead of lossy INT4 attention fallback.
+            &["attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
         } else {
-            &["attn.attn4_int4"]
+            &["attn.attn4_int4", "attn.fa2_cudnn_sdpa"]
         };
         for id in preferred_ids {
             if let Some(desc) = self
@@ -536,7 +536,22 @@ mod tests {
                 arch.sidecar_filename()
             );
         }
-        assert_eq!(SmArch::Sm120.sidecar_filename(), "ember_kernels_sm120.fatbin");
+        let expected_sm120 = if cfg!(target_os = "windows") {
+            "ember_kernels_sm120.dll"
+        } else {
+            "libember_kernels_sm120.so"
+        };
+        let expected_sm89 = if cfg!(target_os = "windows") {
+            "ember_kernels_sm89.dll"
+        } else {
+            "libember_kernels_sm89.so"
+        };
+        assert_eq!(SmArch::Sm120.sidecar_filename(), expected_sm120);
+        assert_eq!(SmArch::Sm89.sidecar_filename(), expected_sm89);
+        assert_eq!(
+            SmArch::Sm89.elementwise_fatbin_filename(),
+            "ember_elementwise_sm89.fatbin"
+        );
     }
 
     #[test]
@@ -577,6 +592,29 @@ mod tests {
                 .unwrap()
                 .id,
             "attn.attn4_int4"
+        );
+    }
+
+    #[test]
+    fn sm89_rtx4090_selects_cublaslt_fp8_tensorwise_and_lossless_bf16_attention() {
+        let reg = KernelRegistry::native_inventory();
+        assert_eq!(
+            reg.select_linear(SmArch::Sm89, QuantLane::Fp8Tensorwise)
+                .unwrap()
+                .id,
+            "gemm.cublaslt_dense"
+        );
+        assert_eq!(
+            reg.select_attention(SmArch::Sm89, QuantLane::Bf16)
+                .unwrap()
+                .id,
+            "attn.fa2_cudnn_sdpa"
+        );
+        assert_eq!(
+            reg.select_attention(SmArch::Sm89, QuantLane::Fp16)
+                .unwrap()
+                .id,
+            "attn.fa2_cudnn_sdpa"
         );
     }
 }

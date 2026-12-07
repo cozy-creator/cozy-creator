@@ -87,7 +87,7 @@ fn run(cli: Cli) -> ember_dit::Result<()> {
             println!("{}", serde_json::to_string_pretty(reg.descriptors())?);
         } else {
             println!(
-                "ember-dit native CUDA kernel inventory ({} units; per-SM sidecar {} ~{} MiB via cuModuleLoad, multi-SM catalog ~{} MiB [target {}–{} MiB], zero Python/PyTorch):",
+                "ember-dit native CUDA kernel inventory ({} units; per-SM C-ABI sidecar {} ~{} MiB via libloading, multi-SM catalog ~{} MiB [target {}–{} MiB], zero Python/PyTorch):",
                 reg.descriptors().len(),
                 arch.sidecar_filename(),
                 reg.estimated_sidecar_mib(arch),

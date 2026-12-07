@@ -6,11 +6,13 @@
 //! async copy-stream VMM prefetch and eviction behind the standard `executor-api` seam.
 //!
 //! Architecture invariants (Owner decisions 2026-12-06 & 2026-12-07):
-//! - Zero Python, PyTorch, Triton, or `uv` runtime dependency. Precompiled CUDA `.fatbin`
-//!   kernels reused from `cozy-runtime/kernels/csrc/` are catalogued and loaded via
-//!   `ember-kernels` (`crates/kernels`) from **per-SM sidecar files**
-//!   (`ember_kernels_sm{86,89,90,120}.fatbin`, ~40–60 MiB per user GPU, ~150–250 MiB total
-//!   across all SM targets) via `cuModuleLoad` — never baked into the Rust binary via `include_bytes!`.
+//! - Zero Python, PyTorch, Triton, or `uv` runtime dependency. Precompiled CUDA kernels reused
+//!   from `cozy-runtime/kernels/csrc/` are catalogued and loaded via `ember-kernels`
+//!   (`crates/kernels`) from **per-SM C-ABI sidecar shared libraries**
+//!   (`libember_kernels_sm{86,89,90,120}.so`, ~40–60 MiB per user GPU, ~150–250 MiB total across
+//!   all SM targets) via `libloading` with thin `extern "C"` wrappers around the C++ host
+//!   launchers — never baked into the Rust binary via `include_bytes!`. Raw `.fatbin` +
+//!   `cuModuleLoad` is reserved for pure device elementwise kernels.
 //! - Separate native executor binary from `ember-llm` (`crates/llm`, `libllama`, C++/CMake,
 //!   Day-1 macOS Metal/Windows/Linux), both sharing the exact same `executor-api` wire seam
 //!   inside the single `cozy-creator` Cargo workspace monorepo (where `varena-ledger` folds into

@@ -1,6 +1,6 @@
 [package]
 name = "ember-kernels"
-description = "Per-SM sidecar .fatbin CUDA kernel catalog, cuModuleLoad loader, and C-ABI dispatch signatures for Ember native executors"
+description = "Per-SM C-ABI sidecar CUDA kernel catalog, libloading dynamic loader, and dispatch signatures for Ember native executors"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

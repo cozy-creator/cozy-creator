@@ -175,6 +175,20 @@ impl Flux2Config {
         self.num_layers + self.num_single_layers
     }
 
+    /// Compare all structural hyperparameters, ignoring the derived `variant` tag.
+    fn matches_architecture(&self, other: &Self) -> bool {
+        self.in_channels == other.in_channels
+            && self.out_channels == other.out_channels
+            && self.num_attention_heads == other.num_attention_heads
+            && self.attention_head_dim == other.attention_head_dim
+            && self.num_layers == other.num_layers
+            && self.num_single_layers == other.num_single_layers
+            && self.joint_attention_dim == other.joint_attention_dim
+            && self.timestep_embed_dim == other.timestep_embed_dim
+            && self.mlp_ratio == other.mlp_ratio
+            && self.guidance_embeds == other.guidance_embeds
+    }
+
     /// Infer exact `Flux2Config` from a real `tensorfs::format::Component` (reads Diffusers
     /// JSON `config` when present and falls back to exact tensor shapes in the header).
     pub fn from_component(component: &Component) -> Result<Self> {
@@ -190,6 +204,8 @@ impl Flux2Config {
         let mut max_double: Option<usize> = None;
         let mut max_single: Option<usize> = None;
         let mut has_guidance = false;
+        let mut x_embedder_hidden_dim: Option<u64> = None;
+        let mut proj_out_channels: Option<u64> = None;
         for t in &component.tensors {
             if let Some(rest) = t.key.strip_prefix("transformer_blocks.")
                 && let Some((idx_str, _)) = rest.split_once('.')
@@ -208,11 +224,15 @@ impl Flux2Config {
             if t.key == "x_embedder.weight" && t.shape.len() == 2 {
                 cfg.in_channels = t.shape[1];
                 cfg.out_channels = t.shape[1];
-                if let Some(heads) = t.shape[0].checked_div(cfg.attention_head_dim) {
-                    cfg.num_attention_heads = heads;
-                }
+                x_embedder_hidden_dim = Some(t.shape[0]);
+            } else if t.key == "proj_out.weight" && t.shape.len() == 2 {
+                proj_out_channels = Some(t.shape[0]);
             } else if t.key == "context_embedder.weight" && t.shape.len() == 2 {
                 cfg.joint_attention_dim = t.shape[1];
+            } else if t.key == "time_guidance_embed.timestep_embedder.linear_1.weight"
+                && t.shape.len() == 2
+            {
+                cfg.timestep_embed_dim = t.shape[1];
             } else if t.key == "transformer_blocks.0.attn.norm_q.weight" && t.shape.len() == 1 {
                 cfg.attention_head_dim = t.shape[0];
             } else if t.key == "transformer_blocks.0.ff.linear_out.weight"
@@ -229,15 +249,31 @@ impl Flux2Config {
         }
         if let Some(v) = get_u64("out_channels") {
             cfg.out_channels = v;
-        }
-        if let Some(v) = get_u64("num_attention_heads") {
-            cfg.num_attention_heads = v;
+        } else if let Some(v) = proj_out_channels {
+            cfg.out_channels = v;
         }
         if let Some(v) = get_u64("attention_head_dim") {
             cfg.attention_head_dim = v;
         }
+        if let Some(v) = get_u64("num_attention_heads") {
+            cfg.num_attention_heads = v;
+        } else if let Some(hidden) = x_embedder_hidden_dim {
+            if cfg.attention_head_dim == 0 || hidden % cfg.attention_head_dim != 0 {
+                return Err(Flux2Error::Config(format!(
+                    "x_embedder hidden_dim ({hidden}) is not divisible by attention_head_dim ({})",
+                    cfg.attention_head_dim
+                )));
+            }
+            cfg.num_attention_heads = hidden / cfg.attention_head_dim;
+        }
         if let Some(v) = get_u64("joint_attention_dim") {
             cfg.joint_attention_dim = v;
+        }
+        if let Some(v) = get_u64("timestep_embed_dim") {
+            cfg.timestep_embed_dim = v;
+        }
+        if let Some(v) = get_u64("mlp_ratio") {
+            cfg.mlp_ratio = v;
         }
         if let Some(v) = get_u64("num_layers") {
             cfg.num_layers = v as usize;
@@ -261,11 +297,11 @@ impl Flux2Config {
             ));
         }
 
-        cfg.variant = if cfg == Self::dev() {
+        cfg.variant = if cfg.matches_architecture(&Self::dev()) {
             Flux2Variant::Dev
-        } else if cfg == Self::klein_9b() {
+        } else if cfg.matches_architecture(&Self::klein_9b()) {
             Flux2Variant::Klein9B
-        } else if cfg == Self::klein_4b() {
+        } else if cfg.matches_architecture(&Self::klein_4b()) {
             Flux2Variant::Klein4B
         } else {
             Flux2Variant::Custom
@@ -974,5 +1010,117 @@ mod tests {
         assert_eq!(ref_grid, vec![[10, 0, 0, 0], [10, 0, 1, 0]]);
         assert_eq!(reference_time_index(1), 20);
         assert_eq!(text_position_ids(3), vec![[0, 0, 0, 0], [0, 0, 0, 1], [0, 0, 0, 2]]);
+    }
+
+    fn component_from_config(cfg: &Flux2Config, reverse_tensors: bool) -> Component {
+        use tensorfs::format::{Body, ClassRef, Config, Dtype, Location, Tensor};
+
+        let model = Flux2Model::new(cfg.clone());
+        let mut tensors: Vec<Tensor> = model
+            .expected_tensors()
+            .into_iter()
+            .map(|exp| {
+                let len = Dtype::BF16.byte_len(&exp.shape).unwrap();
+                Tensor {
+                    key: exp.key,
+                    dtype: Dtype::BF16,
+                    shape: exp.shape,
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: len,
+                    }),
+                }
+            })
+            .collect();
+        if reverse_tensors {
+            tensors.reverse();
+        }
+        Component {
+            name: "transformer".into(),
+            class: ClassRef::new("diffusers", "0.36.0", "Flux2Transformer2DModel"),
+            config: Config::new(),
+            tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        }
+    }
+
+    #[test]
+    fn from_component_classifies_all_variants_regardless_of_tensor_order() {
+        let custom = Flux2Config {
+            variant: Flux2Variant::Custom,
+            in_channels: 128,
+            out_channels: 128,
+            num_attention_heads: 32,
+            attention_head_dim: 64, // Non-128 head_dim proves order-independent head count inference
+            num_layers: 4,
+            num_single_layers: 12,
+            joint_attention_dim: 4096,
+            timestep_embed_dim: 256,
+            mlp_ratio: 4,
+            guidance_embeds: true,
+        };
+
+        for expected in [
+            Flux2Config::dev(),
+            Flux2Config::klein_9b(),
+            Flux2Config::klein_4b(),
+            custom,
+        ] {
+            for reversed in [false, true] {
+                let comp = component_from_config(&expected, reversed);
+                let inferred = Flux2Config::from_component(&comp).unwrap();
+                assert_eq!(
+                    inferred, expected,
+                    "mismatch for {:?} (reversed={reversed})",
+                    expected.variant
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn from_component_resolves_heads_after_attention_head_dim_in_both_orders() {
+        use tensorfs::format::{Body, ClassRef, Config, Dtype, Location, Tensor};
+
+        let make_tensor = |key: &str, shape: Vec<u64>| Tensor {
+            key: key.into(),
+            dtype: Dtype::BF16,
+            shape,
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 0,
+                length: 0,
+            }),
+        };
+
+        // x_embedder.weight [2048, 128] with attention_head_dim = 64 -> must yield 32 heads
+        // whether x_embedder appears before or after norm_q!
+        let base_tensors = vec![
+            make_tensor("x_embedder.weight", vec![2048, 128]),
+            make_tensor("transformer_blocks.0.attn.norm_q.weight", vec![64]),
+            make_tensor("single_transformer_blocks.0.attn.norm_q.weight", vec![64]),
+        ];
+
+        for reversed in [false, true] {
+            let mut tensors = base_tensors.clone();
+            if reversed {
+                tensors.reverse();
+            }
+            let comp = Component {
+                name: "transformer".into(),
+                class: ClassRef::new("diffusers", "0.36.0", "Flux2Transformer2DModel"),
+                config: Config::new(),
+                tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
+            };
+            let inferred = Flux2Config::from_component(&comp).unwrap();
+            assert_eq!(inferred.attention_head_dim, 64);
+            assert_eq!(inferred.num_attention_heads, 32);
+            assert_eq!(inferred.hidden_dim(), 2048);
+            assert_eq!(inferred.variant, Flux2Variant::Custom);
+        }
     }
 }

@@ -193,7 +193,9 @@ pub type FnCozyRmsRope = unsafe extern "C" fn(
     stream: CuStream,
 );
 
-/// Dynamically loaded handle to the standalone C-ABI kernel library (`libember_kernels`).
+/// Dynamically loaded handle to a per-SM C-ABI kernel sidecar shared library
+/// (`libember_kernels_sm{86,89,90,120}.so`, wrapping `cozy-runtime/kernels/csrc/` C++ host
+/// launchers via thin `extern "C"` shims — zero Python/PyTorch, zero `include_bytes!`).
 #[cfg(feature = "cuda")]
 pub struct KernelSidecarBundle {
     _lib: Library,

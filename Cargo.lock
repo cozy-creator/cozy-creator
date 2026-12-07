@@ -1290,17 +1290,14 @@ dependencies = [
  "executor-api",
  "flux-2",
  "libloading 0.9.0",
- "platform",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "tensorfs",
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
  "varena",
- "varena-ledger",
 ]
 
 [[package]]
