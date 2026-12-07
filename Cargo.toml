@@ -13,6 +13,7 @@ members = [
     "crates/executor-api",
     "crates/kernels",
     "crates/models/flux-2",
+    "crates/models/minimax-h3",
     "crates/needs",
     "crates/platform",
     "crates/project-vault",
