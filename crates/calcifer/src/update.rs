@@ -160,7 +160,7 @@ impl Machines {
             let upgrade = crate::floor::Upgrade { machine: name.to_owned(), from: frame.runtime.clone(), to, release: format!("cozy {own}") };
             return match self.upgrade(&upgrade).await {
                 Ok(run) => Ok(run),
-                Err(e) => as_is(e.message),
+                Err(e) => as_is(e.into_message()),
             };
         }
         // What it takes to run this build: `local`, the cozy installed here; else this release, or a dev build's own binary.

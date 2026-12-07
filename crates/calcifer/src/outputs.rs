@@ -348,7 +348,7 @@ impl Calcifer {
         if run.machine.as_deref() == Some("local")
             && let Some(machines) = self.machines()
         {
-            machines.local_up().await.map_err(|e| e.message)?;
+            machines.local_up().await.map_err(|e| e.into_message())?;
         }
         let mut backoff = tensorfs::fetch::Backoff::background();
         loop {
@@ -528,7 +528,7 @@ impl Calcifer {
             if run.owner!=owner.project_id() { return Err(Failure::Refused("it was copied from another project's history".into())); }
             // Not proven yet (a new view after an unlock, a machine restarting, its namespace sealed by a lock): asked again,
             // proven afresh, never a loss (cl-1060).
-            return crate::private_io::execution_link(owner.project_id(),owner.root(),name,&link).await.map_err(|error|Failure::Again(error.code));
+            return crate::private_io::execution_link(owner.project_id(),owner.root(),name,&link).await.map_err(|error|Failure::Again(error.into_code()));
         }
         Ok(link)
     }
@@ -554,7 +554,7 @@ impl Calcifer {
         if !private_run(run) { info!(run = %run.id, output = %item.name, index = item.index, rev = item.rev,
             bytes = item.length, phase = "output_export", state = "begin"); }
         let name = file_name(run.number, &item.name, item.index, &item.media_type);
-        let out_dir = crate::project::vault::resolve_path(&run.out_dir).map_err(|error| Failure::Again(error.message))?;
+        let out_dir = crate::project::vault::resolve_path(&run.out_dir).map_err(|error| Failure::Again(error.into_message()))?;
         let dest = out_dir.join(name);
         // Read by the id its machine knows this attempt by: a run sent again (moved, retried) is `<id>~<attempt>` there (cl-1116).
         let target = machine_client::OutputAt {
@@ -1018,7 +1018,7 @@ pub(crate) fn drop_partials(run: &RunRow, owed: &[OutputRow]) {
 /// has. None for Calcifer's own runs, which write into no project.
 async fn batch(gate: &Option<crate::project::RunOwner>) -> Result<Option<crate::project::vault::Read>, String> {
     match gate {
-        Some(owner) => owner.writing().await.map(Some).map_err(|e| e.message),
+        Some(owner) => owner.writing().await.map(Some).map_err(|e| e.into_message()),
         None => Ok(None),
     }
 }

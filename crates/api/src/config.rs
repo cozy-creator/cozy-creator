@@ -346,7 +346,7 @@ impl Default for Origin {
 
 impl<'de> Deserialize<'de> for Origin {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Self::parse(&String::deserialize(d)?).map_err(|e| serde::de::Error::custom(e.message))
+        Self::parse(&String::deserialize(d)?).map_err(|e| serde::de::Error::custom(&e.message))
     }
 }
 

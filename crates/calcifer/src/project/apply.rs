@@ -214,7 +214,7 @@ impl Planning<'_> {
     fn new_node(&mut self, wrote: &Wrote) -> Option<Planned> {
         let name = &wrote.name;
         if let Err(why) = format::new_name(name) {
-            self.told.error(name.as_str(), why.message);
+            self.told.error(name.as_str(), why.into_message());
             return None;
         }
         if let Some(rev) = &wrote.rev
@@ -758,7 +758,7 @@ impl Planning<'_> {
         match self.document.typed(id, at, heads, &splices) {
             Ok(words) => Some(words),
             Err(why) => {
-                self.told.error(path, why.message);
+                self.told.error(path, why.into_message());
                 None
             }
         }
@@ -1027,7 +1027,7 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
         };
         match read {
             Ok(field) => drop(fields.insert(source.clone(), field)),
-            Err(why) => told.error(format!("takes.{source}"), why.message),
+            Err(why) => told.error(format!("takes.{source}"), why.into_message()),
         }
     }
     let names = written.boxes.iter().map(|held| name_key(&held.name)).chain(asked.nodes.keys().map(|name| name_key(name))).collect();

@@ -2366,7 +2366,7 @@ impl Folder {
         if let Some(kept) = self.own(&sha256).filter(|kept| self.path(&kept.file.path).is_file()) {
             return Ok(kept);
         }
-        let already = !self.store(&path, write).map_err(|e| e.message)?;
+        let already = !self.store(&path, write).map_err(|e| e.into_message())?;
         Ok(Kept { file: File { path, sha256, ..Default::default() }, field, already })
     }
 

@@ -143,9 +143,9 @@ pub(crate) async fn execution_link(
     let selected = base.with_private(scope);
     if PROVED.lock().unwrap().contains(&proved) { return Ok(selected); }
     selected.probe_private().await.map_err(|failure| match failure {
-        crate::link::LinkError::Refused { code, message, remedy, next } => Error {
-            remedy, next, ..Error::new(Kind::Conflict, code, message)
-        },
+        crate::link::LinkError::Refused { code, message, remedy, next } => Error::new(Kind::Conflict, code, message)
+            .with_remedy(remedy)
+            .with_next(next),
         crate::link::LinkError::NotFound => Error::new(Kind::Conflict, "project_worker_upgrade_required",
             "This machine is too old to run a project's work. Update it, then try again.").next("cozy doctor"),
         _ => Error::new(Kind::Unavailable, "project_worker_unavailable",
@@ -380,7 +380,7 @@ pub(crate) async fn close_private_project(
     let sealed = match api.machines.while_answering("local", link.with_private(scope.clone()).close_private()).await {
         Some(closed) => {
             closed.map_err(|failure| match failure {
-                crate::link::LinkError::Refused { code, message, remedy, next } => Error { remedy, next, ..Error::new(Kind::Conflict, code, message) },
+                crate::link::LinkError::Refused { code, message, remedy, next } => Error::new(Kind::Conflict, code, message).with_remedy(remedy).with_next(next),
                 _ => error("This computer's machine couldn't confirm the project's work has stopped, so the project isn't locked yet. Try again in a moment."),
             })?;
             descriptor_for_mounted(&scope.storage.view_root, &scope.storage.project_id, scope.storage.generation)?;

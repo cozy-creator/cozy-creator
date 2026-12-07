@@ -504,13 +504,13 @@ async fn admit(State(api): State<Arc<Api>>, ConnectInfo(peer): ConnectInfo<Peer>
     request.extensions_mut().insert(client);
     let process = request.headers().get(PROCESS_HEADER).and_then(|value| value.to_str().ok()).unwrap_or_default();
     api.activity.note(if page { "page" } else { process });
-    // Served until its answer is made (a stream's body is the open page's, not this); `/v1/activity` counts no one.
+    // Served until its answer is made (an SSE stream's body is counted via `held_open`, not `requests`); `/v1/activity` counts no one.
     let _serving = (request.uri().path() != "/v1/activity").then(|| Counted::of(&api.activity.requests));
     // A read is answered while Calcifer stops: a HEAD's refusal would lose its body.
     if matches!(*request.method(), Method::GET | Method::HEAD) || request.uri().path() == "/v1/down" {
         let response = next.run(request).await;
         let stream = response.headers().get(header::CONTENT_TYPE).is_some_and(|kind| kind.as_bytes().starts_with(b"text/event-stream"));
-        return match page && stream {
+        return match stream {
             true => api.activity.held_open(response),
             false => response,
         };
@@ -525,7 +525,11 @@ async fn admit(State(api): State<Arc<Api>>, ConnectInfo(peer): ConnectInfo<Peer>
     request.extensions_mut().insert(lease.clone());
     let response = next.run(request).await;
     drop(lease);
-    response
+    let stream = response.headers().get(header::CONTENT_TYPE).is_some_and(|kind| kind.as_bytes().starts_with(b"text/event-stream"));
+    match stream {
+        true => api.activity.held_open(response),
+        false => response,
+    }
 }
 
 /// The `Idempotency-Key` a durable ask is recorded under; required.
@@ -862,7 +866,8 @@ impl Activity {
         seen.iter().filter(|(client, _)| asker.is_empty() || client.as_str() != asker).map(|(_, at)| *at).max()
     }
 
-    /// `response`, a page's stream, counted among the open pages while its body lives.
+    /// `response`, an open SSE stream (page or CLI), counted while its body lives so another
+    /// cozy version will not auto-restart Calcifer mid-stream.
     fn held_open(&self, response: Response) -> Response {
         let open = Counted::of(&self.pages);
         let (parts, body) = response.into_parts();

@@ -865,7 +865,7 @@ fn model_choices(
         }
         choices.push(choice);
     }
-    crate::runs::choices(choices).map_err(|error| refuse(error.message))
+    crate::runs::choices(choices).map_err(|error| refuse(error.into_message()))
 }
 
 /// The child's file inputs: every string of its request naming a file the parent holds (its
