@@ -20,12 +20,10 @@ from ._facts import EscapeRecord, PhaseMode, PhaseObservation, Refusal, Room, Sp
 PhaseOverlapError = _ext.PhaseOverlapError
 
 if TYPE_CHECKING:
-    from torch import Tensor, UntypedStorage, nn
+    from torch import Tensor, UntypedStorage
     from torch import device as TorchDevice
     from torch.cuda import _POOL_HANDLE, CUDAGraph, Stream
     from torch.multiprocessing.reductions import StorageWeakRef
-
-    from ._offload import GraphsMode, Offload, Pipeline
 
 DeviceLike: TypeAlias = "int | str | TorchDevice | None"
 _ExplicitDevice: TypeAlias = "int | str | TorchDevice"
@@ -317,11 +315,6 @@ def replay_differs(eager: object, replayed: object) -> str:
     return ""
 
 
-def unit_bytes() -> int:
-    """How large a block a whole module may be before its children bind instead."""
-    return _ext._varena_unit_bytes()
-
-
 def pool_bytes(peak: int) -> int:
     """A pool's size for a capture from an eager pass's measured peak."""
     return _ext._varena_pool_bytes(peak)
@@ -509,21 +502,6 @@ def retire_stream(stream: Stream, device: DeviceLike = None) -> None:
     _ext._varena_working_retire_stream(index, stream.cuda_stream)
 
 
-@contextmanager
-def external_callback(device: DeviceLike) -> Iterator[None]:
-    """Mark only actual callback-interval alloc/free as unrepresented execution demand.
-
-    This per-device interval conservatively includes concurrent worker allocations.
-    Detached work after callback return is outside the callback's owned lifetime.
-    """
-    _installed()
-    scope = _ext._VarenaCallbackScope(_device(device))
-    try:
-        yield
-    finally:
-        scope.close()
-
-
 def _blocking_stream(device: int) -> Stream:
     """Everything that executes or captures runs on a blocking stream. A library's kernel launched
     with no stream argument keeps order only with one: on a non-blocking stream it races (Xid 31,
@@ -696,16 +674,6 @@ def _replayed(base: type) -> type:
 
 
 @contextmanager
-def replay_scope(device: int) -> Iterator[None]:
-    """Exclude recovery around host launch only; acquire weight owners beforehand."""
-    guard = _ext._VarenaAllocatorCapture(device, replay=True)
-    try:
-        yield
-    finally:
-        guard.close()
-
-
-@contextmanager
 def launching(cuda_graph: CUDAGraph, *, stream: Stream | None = None) -> Iterator[Stream]:
     """The pool of a graph `graph` captured, mapped and held for the block's launches on `stream`
     (yielded, and current in the block) of any executable that runs it: its own replay, or a
@@ -740,13 +708,3 @@ def replay(cuda_graph: CUDAGraph, *, stream: Stream | None = None) -> None:
     A scratch pool's contents are undefined between replays: copy every input in first."""
     with launching(cuda_graph, stream=stream):
         getattr(type(cuda_graph), "_varena_base", type(cuda_graph)).replay(cuda_graph)  # the graph's own, not `_replayed`'s
-
-
-def offload(model_or_pipeline: nn.Module | Pipeline, device: DeviceLike = 0, *, graphs: GraphsMode = "auto") -> Offload:
-    """Adopt immutable CPU weights: blocks bind real tensors, and loops become graphs.
-
-    The modules keep the handle alive. See crates/varena/TORCH-OFFLOAD.md.
-    """
-    from ._offload import offload as adopt
-
-    return adopt(model_or_pipeline, device, graphs=graphs)
