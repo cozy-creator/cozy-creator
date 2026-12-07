@@ -80,7 +80,7 @@ pub(crate) async fn status(ctx: &Context, _args: Status) -> Result<ExitCode, Err
     if !project.notes.is_empty() {
         document["notes"] = json!(project.notes.iter().map(|note| &note.message).collect::<Vec<_>>());
     }
-    output::view(ctx, &document, &["project", "health", "counts", "warnings", "errors", "notes", "next"]);
+    output::view(ctx, &document, &["project", "health", "counts", "warnings", "errors", "notes", "next"])?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -231,7 +231,7 @@ async fn calcifer_log(ctx: &Context, q: &LogQuery) -> Result<ExitCode, Error> {
                 }
                 cutoff = None;
             }
-            print_line(ctx, line);
+            print_log_line(ctx, "local", LogName::Calcifer, line);
         }
     };
     if !q.follow {
@@ -266,13 +266,5 @@ async fn calcifer_log(ctx: &Context, q: &LogQuery) -> Result<ExitCode, Error> {
                 }
             },
         }
-    }
-}
-
-fn print_line(ctx: &Context, line: &str) {
-    if ctx.json {
-        output::ndjson(&json!({ "text": line }));
-    } else {
-        println!("{line}");
     }
 }

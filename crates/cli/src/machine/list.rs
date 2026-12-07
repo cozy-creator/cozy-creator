@@ -44,7 +44,7 @@ pub(crate) async fn list(ctx: &Context) -> Result<ExitCode, Error> {
         ExitCode::FAILURE
     };
     if ctx.json {
-        output::view(ctx, &list, FIELDS);
+        output::view(ctx, &list, FIELDS)?;
         return Ok(code);
     }
     print(ctx, &list);

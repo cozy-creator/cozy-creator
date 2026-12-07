@@ -54,7 +54,7 @@ pub(crate) async fn exec(ctx: &Context, mut query: Query) -> Result<ExitCode, Er
     }
     let list = runs(ctx, &query).await?;
     if ctx.json {
-        output::view(ctx, &list, FIELDS);
+        output::view(ctx, &list, FIELDS)?;
         return Ok(ExitCode::SUCCESS);
     }
     for run in &list.unreadable {

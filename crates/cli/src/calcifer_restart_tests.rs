@@ -459,3 +459,168 @@ fn vault_sse_decoder_retains_fragmented_lines_and_ignores_keepalives() {
     assert!(matches!(serde_json::from_str::<VaultEvent>(&decoded[0]).unwrap(),
         VaultEvent::Progress { files_done: 1, bytes_done: 9, .. }));
 }
+
+#[tokio::test]
+async fn wait_times_out_cleanly_after_deadline() {
+    let fixture = Fixture::new(|_, _, _| Some(Reply::json(serde_json::json!({}))));
+    let error = fixture
+        .client
+        .wait("Calcifer to stop", Duration::from_millis(30), || async { false })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "calcifer_stop_timeout");
+}
+
+#[tokio::test]
+async fn download_progress_writes_atomically_and_cleans_up_on_truncated_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_server = done.clone();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut blob_attempt = 0;
+        while !done_server.load(Ordering::Acquire) {
+            let (mut socket, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(e) => panic!("accept: {e}"),
+            };
+            socket.set_nonblocking(false).unwrap();
+            let req = read(&mut socket);
+            if req.path == "/v1/status" {
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{}}"
+                );
+                let _ = socket.flush();
+                continue;
+            }
+            blob_attempt += 1;
+            if blob_attempt == 1 {
+                // Advertise 100 bytes, send 5 bytes, then close — forces chunk error on client.
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\nhello"
+                );
+                let _ = socket.flush();
+            } else {
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\nfinaldata"
+                );
+                let _ = socket.flush();
+            }
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Home::under(dir.path());
+    paths.open().unwrap();
+    std::fs::create_dir_all(paths.calcifer()).unwrap();
+    let holder = Holder {
+        address,
+        token: "tok".into(),
+        pid: std::process::id(),
+        version: ::api::VERSION.into(),
+        started_at_ms: 1,
+    };
+    let claim = LockFile::new(paths.calcifer_lock()).lock(LockKind::Exclusive).unwrap();
+    claim.publish(&serde_json::to_vec(&holder).unwrap()).unwrap();
+    let client = Client(Arc::new(Inner {
+        http: tensorfs::fetch::http(&[]).unwrap().no_proxy().build().unwrap(),
+        home: paths,
+        user_home: dir.path().into(),
+        json: true,
+        holder: Mutex::new(Some(holder)),
+    }));
+
+    let dest_dir = tempfile::tempdir().unwrap();
+    let dest = dest_dir.path().join("output.bin");
+    std::fs::write(&dest, b"original").unwrap();
+    let written = client.download_progress("/v1/blob", &dest, &|_, _| {}).await.unwrap();
+    assert_eq!(written, 9);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"finaldata");
+    // No leftover temp files in dest_dir.
+    let entries: Vec<_> = std::fs::read_dir(dest_dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("output.bin")]);
+    done.store(true, Ordering::Release);
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn events_times_out_and_reconnects_when_stream_wedges() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let release = Arc::new(AtomicBool::new(false));
+    let release_server = release.clone();
+    let server = std::thread::spawn(move || {
+        // First connection sends headers then stalls (never sends body bytes or closes).
+        let (mut first, _) = listener.accept().unwrap();
+        let req1 = read(&mut first);
+        assert_eq!(req1.path, "/v1/runs/wedged/events?starting_after=0");
+        write!(
+            first,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        .unwrap();
+        first.flush().unwrap();
+
+        // Second connection (after client timeout + reconnect) delivers the terminal event.
+        let (mut second, _) = listener.accept().unwrap();
+        let req2 = read(&mut second);
+        assert_eq!(req2.path, "/v1/runs/wedged/events?starting_after=0");
+        let body = format!(
+            "data: {}\n\n",
+            serde_json::json!({
+                "type": "run.completed",
+                "sequence_number": 1,
+                "run": {
+                    "id": "wedged", "number": 1, "kind": "call", "target": "test/echo",
+                    "hub": "https://example.test", "machine": null, "status": "completed", "created_at_ms": 0
+                }
+            })
+        );
+        write!(
+            second,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        second.flush().unwrap();
+
+        while !release_server.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(first);
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let client = Client(Arc::new(Inner {
+        http: tensorfs::fetch::http(&[]).unwrap().no_proxy().build().unwrap(),
+        home: Home::under(dir.path()),
+        user_home: dir.path().into(),
+        json: true,
+        holder: Mutex::new(Some(Holder {
+            address,
+            token: "tok".into(),
+            pid: std::process::id(),
+            version: ::api::VERSION.into(),
+            started_at_ms: 1,
+        })),
+    }));
+    let mut events = client.events(
+        &RunAddress { project: None, run: "wedged".into() },
+        0,
+    );
+    events.stream_timeout = Duration::from_millis(80);
+    let event = events.next().await.unwrap().unwrap();
+    assert!(matches!(event, Event::Completed { sequence_number: 1, .. }));
+    assert!(events.next().await.is_none());
+    release.store(true, Ordering::Release);
+    server.join().unwrap();
+}

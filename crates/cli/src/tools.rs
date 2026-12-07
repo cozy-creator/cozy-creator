@@ -102,7 +102,7 @@ pub(crate) async fn fix(ctx: &Context) {
     };
     let wanted = missing();
     if !wanted.is_empty() {
-        system(&wanted, &path, &say).await;
+        system(ctx, &wanted, &path, &say).await;
         for tool in missing() {
             say(&format!("{} is still missing: {}; {}", tool.name, tool.cost, install_hint(tool, &path)));
         }
@@ -133,15 +133,15 @@ fn nvidia() -> bool {
 }
 
 /// The system packages `tools` come in, installed through this computer's package manager in one command.
-async fn system(wanted: &[&'static Tool], path: &[PathBuf], say: &(dyn Fn(&str) + Sync)) {
+async fn system(ctx: &Context, wanted: &[&'static Tool], path: &[PathBuf], say: &(dyn Fn(&str) + Sync)) {
     let package = |tool: &Tool| match tool.install {
         Install::System(package) => package,
         _ => tool.name,
     };
     let listed = wanted.iter().map(|tool| format!("  {}: {}", tool.name, why(tool))).collect::<Vec<_>>().join("\n");
     match std::env::consts::OS {
-        "linux" => linux(wanted, path, &listed, say),
-        "windows" => windows(wanted, path, &listed, say).await,
+        "linux" => linux(ctx, wanted, path, &listed, say),
+        "windows" => windows(ctx, wanted, path, &listed, say).await,
         // hdiutil is built in; git comes with Apple's command line tools.
         _ => {
             for tool in wanted {
@@ -156,10 +156,10 @@ async fn system(wanted: &[&'static Tool], path: &[PathBuf], say: &(dyn Fn(&str) 
 }
 
 #[cfg(not(target_os = "linux"))]
-fn linux(_: &[&'static Tool], _: &[PathBuf], _: &str, _: &(dyn Fn(&str) + Sync)) {}
+fn linux(_: &Context, _: &[&'static Tool], _: &[PathBuf], _: &str, _: &(dyn Fn(&str) + Sync)) {}
 
 #[cfg(target_os = "linux")]
-fn linux(wanted: &[&'static Tool], path: &[PathBuf], listed: &str, say: &(dyn Fn(&str) + Sync)) {
+fn linux(ctx: &Context, wanted: &[&'static Tool], path: &[PathBuf], listed: &str, say: &(dyn Fn(&str) + Sync)) {
     use std::process::{Command, Stdio};
     let Some(manager) = tools::package_manager(path) else {
         say(&format!("cozy needs these, and this computer has no package manager cozy knows (apt-get, dnf, pacman, zypper):\n{listed}"));
@@ -190,28 +190,59 @@ fn linux(wanted: &[&'static Tool], path: &[PathBuf], listed: &str, say: &(dyn Fn
         command.args(["-c", &script]).stdin(Stdio::null());
         command
     } else {
-        // Asked once, on the terminal itself: an installer's stdin is the script it's read from.
-        let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty");
         let sudo = tools::on_path("sudo", path).is_some();
-        let (Ok(mut tty), true) = (tty, sudo) else {
+        if !sudo {
             say(&format!("cozy needs these on this computer:\n{listed}\nTo install them, run:\n  {said}"));
             return;
-        };
-        use std::io::{BufRead as _, Write as _};
-        let _ = write!(tty, "cozy needs these on this computer:\n{listed}\nInstall them now with sudo {manager}? [Y/n] ");
-        let mut answer = String::new();
-        let _ = std::io::BufReader::new(&tty).read_line(&mut answer);
-        if matches!(answer.trim().to_ascii_lowercase().as_str(), "n" | "no") {
-            say(&format!("Not installed. To install them later, run:\n  {said}"));
-            return;
         }
-        let mut command = Command::new("sudo");
-        command.args(["sh", "-c", &script]);
-        if let Ok(input) = tty.try_clone() {
-            command.stdin(input);
+        if ctx.json {
+            // Never open /dev/tty or prompt interactively under `--json`.
+            if !ctx.yes {
+                say(&format!("cozy needs these on this computer:\n{listed}\nTo install them, run:\n  {said}"));
+                return;
+            }
+            say(&format!("installing what cozy needs with sudo {manager}:\n{listed}"));
+            let mut command = Command::new("sudo");
+            command.args(["-n", "sh", "-c", &script]).stdin(Stdio::null());
+            command
+        } else if ctx.yes {
+            say(&format!("installing what cozy needs with sudo {manager}:\n{listed}"));
+            let mut command = Command::new("sudo");
+            match std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") {
+                Ok(tty) => {
+                    command.args(["sh", "-c", &script]).stdin(tty);
+                }
+                Err(_) => {
+                    command.args(["-n", "sh", "-c", &script]).stdin(Stdio::null());
+                }
+            }
+            command
+        } else {
+            // Asked once, on the terminal itself: an installer's stdin is the script it's read from.
+            let Ok(mut tty) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") else {
+                say(&format!("cozy needs these on this computer:\n{listed}\nTo install them, run:\n  {said}"));
+                return;
+            };
+            use std::io::{BufRead as _, Write as _};
+            let _ = write!(tty, "cozy needs these on this computer:\n{listed}\nInstall them now with sudo {manager}? [Y/n] ");
+            let mut answer = String::new();
+            let _ = std::io::BufReader::new(&tty).read_line(&mut answer);
+            if matches!(answer.trim().to_ascii_lowercase().as_str(), "n" | "no") {
+                say(&format!("Not installed. To install them later, run:\n  {said}"));
+                return;
+            }
+            let mut command = Command::new("sudo");
+            command.args(["sh", "-c", &script]);
+            if let Ok(input) = tty.try_clone() {
+                command.stdin(input);
+            }
+            command
         }
-        command
     };
+    if ctx.json {
+        // Keep stdout clean for the final JSON document.
+        command.stdout(Stdio::null());
+    }
     match command.status() {
         Ok(status) if status.success() => say("installed"),
         Ok(status) => say(&format!("{manager} said no ({status}). To install them, run:\n  {said}")),
@@ -220,13 +251,13 @@ fn linux(wanted: &[&'static Tool], path: &[PathBuf], listed: &str, say: &(dyn Fn
 }
 
 #[cfg(not(windows))]
-async fn windows(_: &[&'static Tool], _: &[PathBuf], _: &str, _: &(dyn Fn(&str) + Sync)) {}
+async fn windows(_: &Context, _: &[&'static Tool], _: &[PathBuf], _: &str, _: &(dyn Fn(&str) + Sync)) {}
 
 /// Through winget, but WinFsp through its own pinned installer with every feature, as the vault provider's proof installs it
 /// (dev-build.yaml); as an administrator without asking, else asked once on the console.
 #[cfg(windows)]
-async fn windows(wanted: &[&'static Tool], path: &[PathBuf], listed: &str, say: &(dyn Fn(&str) + Sync)) {
-    use std::{io::IsTerminal as _, process::Command};
+async fn windows(ctx: &Context, wanted: &[&'static Tool], path: &[PathBuf], listed: &str, say: &(dyn Fn(&str) + Sync)) {
+    use std::{io::IsTerminal as _, process::{Command, Stdio}};
     let winget = tools::package_manager(path).is_some();
     let package = |tool: &Tool| match tool.install {
         Install::System(package) => package,
@@ -247,17 +278,25 @@ async fn windows(wanted: &[&'static Tool], path: &[PathBuf], listed: &str, say: 
         .output()
         .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "True");
     if !admin {
-        if !std::io::stdin().is_terminal() {
+        if ctx.json && !ctx.yes {
             say(&format!("cozy needs these on this computer:\n{listed}\nTo install them:\n  {}", said.join("\n  ")));
             return;
         }
-        print!("cozy needs these on this computer:\n{listed}\nInstall them now? [Y/n] ");
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-        let mut answer = String::new();
-        let _ = std::io::stdin().read_line(&mut answer);
-        if matches!(answer.trim().to_ascii_lowercase().as_str(), "n" | "no") {
-            say(&format!("Not installed. To install them later:\n  {}", said.join("\n  ")));
-            return;
+        if !ctx.yes {
+            if !std::io::stdin().is_terminal() {
+                say(&format!("cozy needs these on this computer:\n{listed}\nTo install them:\n  {}", said.join("\n  ")));
+                return;
+            }
+            eprint!("cozy needs these on this computer:\n{listed}\nInstall them now? [Y/n] ");
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+            let mut answer = String::new();
+            let _ = std::io::stdin().read_line(&mut answer);
+            if matches!(answer.trim().to_ascii_lowercase().as_str(), "n" | "no") {
+                say(&format!("Not installed. To install them later:\n  {}", said.join("\n  ")));
+                return;
+            }
+        } else {
+            say(&format!("installing what cozy needs:\n{listed}"));
         }
     } else {
         say(&format!("installing what cozy needs:\n{listed}"));
@@ -265,11 +304,16 @@ async fn windows(wanted: &[&'static Tool], path: &[PathBuf], listed: &str, say: 
     for (tool, said) in wanted.iter().zip(&said) {
         let done = match (winget, package(tool)) {
             (_, "winfsp") => winfsp(admin).await,
-            (true, name) => Command::new("winget")
-                .args(["install", "--exact", "--id", tools::package_name("winget", name), "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"])
-                .status()
-                .map(|status| status.success() || matches!(status.code(), Some(-1978335189 | -1978335135)))
-                .unwrap_or(false),
+            (true, name) => {
+                let mut cmd = Command::new("winget");
+                cmd.args(["install", "--exact", "--id", tools::package_name("winget", name), "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"]);
+                if ctx.json {
+                    cmd.stdout(Stdio::null());
+                }
+                cmd.status()
+                    .map(|status| status.success() || matches!(status.code(), Some(-1978335189 | -1978335135)))
+                    .unwrap_or(false)
+            }
             _ => false,
         };
         if !done {

@@ -279,11 +279,7 @@ async fn ssh(ctx: &Context, name: &str, command: &[String]) -> Result<ExitCode, 
     let Some(login) = &m.ssh else {
         return Err(no_login(ctx, &m).await);
     };
-    let mut ssh = std::process::Command::new(&login.args[0]);
-    ssh.args(&login.args[1..]);
-    if !command.is_empty() {
-        ssh.arg("--").args(command);
-    }
+    let mut ssh = ssh_command(&login.args, command)?;
     let unstarted = |e: std::io::Error| {
         Error::new(Kind::Unavailable, "ssh_unavailable", format!("ssh: {e}"))
             .remedy("install an OpenSSH client")
@@ -298,6 +294,22 @@ async fn ssh(ctx: &Context, name: &str, command: &[String]) -> Result<ExitCode, 
         let status = ssh.status().map_err(unstarted)?;
         Ok(ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8))
     }
+}
+
+fn ssh_command(login_args: &[String], command: &[String]) -> Result<std::process::Command, Error> {
+    let Some((program, rest)) = login_args.split_first() else {
+        return Err(Error::new(
+            Kind::Unavailable,
+            "ssh_unavailable",
+            "machine SSH login has no command to run",
+        ));
+    };
+    let mut ssh = std::process::Command::new(program);
+    ssh.args(rest);
+    if !command.is_empty() {
+        ssh.arg("--").args(command);
+    }
+    Ok(ssh)
 }
 
 /// Why `machine ssh` has no login for `m`: not a rental, this computer signed out of its Hub (whose
@@ -359,4 +371,20 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ssh_command;
+
+    #[test]
+    fn ssh_command_rejects_empty_login_args_without_panicking() {
+        let error = ssh_command(&[], &[]).unwrap_err();
+        assert_eq!(error.code, "ssh_unavailable");
+
+        let cmd = ssh_command(&["ssh".into(), "root@example".into()], &["uptime".into()]).unwrap();
+        assert_eq!(cmd.get_program(), "ssh");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["root@example", "--", "uptime"]);
+    }
 }
