@@ -88,7 +88,6 @@ nvml-wrapper = "0.13"
 nvml-wrapper-sys = "0.10"
 pep440_rs = { version = "0.7.3", default-features = false }
 percent-encoding = "2.3"
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.13", default-features = false, features = ["form", "http2", "json", "query", "rustls", "stream"] }
 # No prepared-statement cache: nothing calls `prepare_cached`.

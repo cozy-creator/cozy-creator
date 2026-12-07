@@ -23,10 +23,13 @@ use api::{
     machine::{Basis, JobSize},
 };
 use serde::Deserialize as _;
-use cel::extractors::Arguments;
 use serde_json::{json, Map, Value};
 
-use crate::{compiled, first_line, named, value};
+use crate::{
+    compiled,
+    expr::{Context, Value as ExprValue},
+    first_line, named, value,
+};
 
 /// What an `estimate` may say of a request beside its size.
 pub const OUTPUTS: [&str; 4] = ["ms", "cold_ms", "peak_device_bytes", "peak_host_bytes"];
@@ -283,72 +286,68 @@ fn row(pick: &Pick) -> Value {
 
 /// An estimate's context: `request`; with a machine, `size`, `machine` and `measured`'s rows by function (`""`: its own; none: nothing
 /// measured relates to it).
-fn context(request: &Value, machine: Option<(&JobSize, &Card)>, rows: HashMap<String, Option<Value>>) -> cel::Context<'static, 'static> {
-    let mut context = cel::Context::default();
-    context.add_variable_from_value(crate::REQUEST, value(request));
+fn context(request: &Value, machine: Option<(&JobSize, &Card)>, rows: HashMap<String, Option<Value>>) -> Context {
+    let mut context = Context::default();
+    context.add_var(crate::REQUEST, value(request));
     if let Some((size, card)) = machine {
-        context.add_variable_from_value("size", value(&json!(size.values)));
-        context.add_variable_from_value("machine", value(&card.value()));
+        context.add_var("size", value(&json!(size.values)));
+        context.add_var("machine", value(&card.value()));
     }
-    let _ = context.add_function("pow", |Arguments(args): Arguments| -> Result<cel::Value, cel::ExecutionError> {
-        match (args.first().and_then(real), args.get(1).and_then(real)) {
-            (Some(x), Some(y)) => Ok(cel::Value::Float(x.powf(y))),
-            _ => Err(cel::ExecutionError::function_error("pow", "pow(x, y) takes two numbers")),
-        }
+    context.add_fn("pow", |args| match (args.first().and_then(real), args.get(1).and_then(real)) {
+        (Some(x), Some(y)) => Ok(ExprValue::Float(x.powf(y))),
+        _ => Err("pow(x, y) takes two numbers".into()),
     });
     for (name, pick) in [("min", f64::min as fn(f64, f64) -> f64), ("max", f64::max)] {
-        let _ = context.add_function(name, move |Arguments(args): Arguments| -> Result<cel::Value, cel::ExecutionError> {
+        context.add_fn(name, move |args| {
             let numbers: Option<Vec<f64>> = args.iter().map(real).collect();
             match numbers.and_then(|numbers| numbers.into_iter().reduce(pick)) {
-                Some(n) => Ok(cel::Value::Float(n)),
-                None => Err(cel::ExecutionError::function_error(name, format!("{name}(x, y, …) takes numbers"))),
+                Some(n) => Ok(ExprValue::Float(n)),
+                None => Err(format!("{name}(x, y, …) takes numbers")),
             }
         });
     }
-    let _ = context.add_function("sum", |Arguments(args): Arguments| -> Result<cel::Value, cel::ExecutionError> {
-        let Some(cel::Value::List(items)) = args.first() else { return Err(cel::ExecutionError::function_error("sum", "sum(list) adds a list")) };
-        items.iter().map(real).sum::<Option<f64>>().map(cel::Value::Float).ok_or_else(|| cel::ExecutionError::function_error("sum", "sum(list) adds numbers"))
+    context.add_fn("sum", |args| {
+        let Some(ExprValue::List(items)) = args.first() else {
+            return Err("sum(list) adds a list".into());
+        };
+        items.iter().map(real).sum::<Option<f64>>().map(ExprValue::Float).ok_or_else(|| "sum(list) adds numbers".into())
     });
-    let _ = context.add_function("words", |Arguments(args): Arguments| -> Result<cel::Value, cel::ExecutionError> {
-        match args.first() {
-            Some(cel::Value::String(text)) => Ok(cel::Value::Float(text.split_whitespace().count() as f64)),
-            _ => Err(cel::ExecutionError::function_error("words", "words(text) counts a text's words")),
-        }
+    context.add_fn("words", |args| match args.first() {
+        Some(ExprValue::String(text)) => Ok(ExprValue::Float(text.split_whitespace().count() as f64)),
+        _ => Err("words(text) counts a text's words".into()),
     });
-    let _ = context.add_function("measured", move |Arguments(args): Arguments| -> Result<cel::Value, cel::ExecutionError> {
+    context.add_fn("measured", move |args| {
         let function = match args.get(1) {
-            Some(cel::Value::String(name)) => name.to_string(),
+            Some(ExprValue::String(name)) => name.clone(),
             _ => String::new(),
         };
         match (rows.get(&function), args.get(2)) {
             (Some(Some(row)), _) => Ok(value(row)),
-            (_, Some(placeholder @ cel::Value::Map(_))) => Ok(placeholder.clone()),
-            _ => Err(cel::ExecutionError::function_error("measured", "nothing measured relates to this machine")),
+            (_, Some(placeholder @ ExprValue::Map(_))) => Ok(placeholder.clone()),
+            _ => Err("nothing measured relates to this machine".into()),
         }
     });
     context
 }
 
-fn real(held: &cel::Value) -> Option<f64> {
+fn real(held: &ExprValue) -> Option<f64> {
     match held {
-        cel::Value::Int(n) => Some(*n as f64),
-        cel::Value::UInt(n) => Some(*n as f64),
-        cel::Value::Float(n) => Some(*n),
+        ExprValue::Int(n) => Some(*n as f64),
+        ExprValue::UInt(n) => Some(*n as f64),
+        ExprValue::Float(n) => Some(*n),
         _ => None,
     }
 }
 
 /// `expression`'s number in `context`; why not, in words.
-fn number(expression: &str, context: &cel::Context) -> Result<f64, String> {
+fn number(expression: &str, context: &Context) -> Result<f64, String> {
     let program = compiled(expression)?;
-    let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| program.execute(context)));
-    match answer {
-        Ok(Ok(held)) => match real(&held) {
+    match program.eval(context) {
+        Ok(held) => match real(&held) {
             Some(n) if n.is_finite() => Ok(n),
             Some(_) => Err("it gives no finite number".into()),
             None => Err(format!("it gives {}, not a number", named(&held))),
         },
-        Ok(Err(error)) => Err(first_line(&error.to_string())),
-        Err(_) => Err("it can't be evaluated".into()),
+        Err(error) => Err(first_line(&error)),
     }
 }
