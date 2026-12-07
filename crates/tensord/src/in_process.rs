@@ -101,6 +101,8 @@ pub struct InProcessMachine {
 }
 
 const READ_CHUNK: usize = 64 << 10;
+/// Largest per-object size accepted by `put_objects` (matches `api::http::BATCHED_EACH`).
+const BATCHED_EACH: u64 = 64 << 20;
 
 impl InProcessMachine {
     /// Wraps a running TensorD's identity and runs table for the local owner controller whose
@@ -185,7 +187,9 @@ impl InProcessMachine {
             )
             .into());
         }
-        self.ensure_private().await?;
+        self.ensure_private().await?.ok_or_else(|| {
+            Error::forbidden("private_storage_scope", "no private workspace was selected")
+        })?;
         Ok(())
     }
 
@@ -672,6 +676,13 @@ impl InProcessMachine {
             let actor = actor_id(self.actor);
             let mut held = Vec::with_capacity(objects.len());
             for (digest, length, path) in objects {
+                if length > BATCHED_EACH {
+                    return Err(Error::validation(
+                        "object_too_large",
+                        format!("{digest} is {length} bytes: one this large goes by PUT /v1/objects/{{digest}}"),
+                    )
+                    .into());
+                }
                 let data = tokio::fs::read(&path).await.map_err(|e| {
                     Error::validation("input_unreadable", format!("{}: {e}", path.display()))
                 })?;
@@ -1050,5 +1061,22 @@ mod tests {
         let err = machine.read_log("no-such-log", 10, None).await.unwrap_err();
         assert_eq!(err.status, 404);
         assert_eq!(err.error.code, "log_not_found");
+
+        // Unscoped probe_private refuses fail-closed with 403 private_storage_scope.
+        let err = machine.probe_private().await.unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.error.code, "private_storage_scope");
+
+        // Oversized object in put_objects refuses before reading with 400 object_too_large.
+        let err = machine
+            .put_objects(vec![(
+                small_digest,
+                BATCHED_EACH + 1,
+                dir.path().join("does-not-exist.bin"),
+            )])
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.error.code, "object_too_large");
     }
 }
