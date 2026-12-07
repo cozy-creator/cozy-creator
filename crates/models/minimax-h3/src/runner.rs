@@ -672,10 +672,12 @@ pub mod gpu {
         v_buf: DeviceBuf,
         /// `[attn_chunk, 7168]` BF16 attention output (chunked for 15s 6–8 GiB runs).
         attn_out: DeviceBuf,
-        /// `[ff_chunk, 28672]` BF16 chunked SwiGLU gate+up intermediate.
-        ff_gate_up: DeviceBuf,
-        /// `[ff_chunk, 14336]` BF16 chunked SwiGLU activated intermediate.
-        ff_mid: DeviceBuf,
+        /// `[ff_chunk, 28672]` BF16 chunked SwiGLU gate+up intermediate (or `None` when aliased into `k_buf`).
+        ff_gate_up: Option<DeviceBuf>,
+        /// `[ff_chunk, 14336]` BF16 chunked SwiGLU activated intermediate (or `None` when aliased into `k_buf`).
+        ff_mid: Option<DeviceBuf>,
+        /// Byte offset inside `k_buf` for `ff_mid` when aliased (`ff_gate_up` is at offset 0).
+        ff_mid_alias_off: u64,
         /// `[num_t_slots, 2688]` BF16 activated timestep embeddings (`silu(time_embedder(t))`).
         temb_silu: DeviceBuf,
         /// `[num_t_slots, 96768]` BF16 per-block AdaLN modulation parameters.
@@ -721,6 +723,21 @@ pub mod gpu {
                 None
             };
 
+            let k_buf = runtime.alloc_buf(s * inner * 2)?;
+            let ff_gate_up_bytes = ff_chunk * 2 * ff * 2;
+            let ff_mid_bytes = ff_chunk * ff * 2;
+            let ff_mid_alias_off = (ff_gate_up_bytes.div_ceil(256) * 256) as u64;
+            let (ff_gate_up, ff_mid) = if k_buf.bytes() >= (ff_mid_alias_off as usize) + ff_mid_bytes
+            {
+                // `k_buf` is 100% dead during SwiGLU FFN; aliasing saves ~168 MiB on 15s 6 GiB runs!
+                (None, None)
+            } else {
+                (
+                    Some(runtime.alloc_buf(ff_gate_up_bytes)?),
+                    Some(runtime.alloc_buf(ff_mid_bytes)?),
+                )
+            };
+
             Ok(Self {
                 video_latent: runtime.alloc_buf(geom.target_video_tokens * v_dim * 2)?,
                 video_pred: runtime.alloc_buf(geom.target_video_tokens * v_dim * 2)?,
@@ -732,11 +749,12 @@ pub mod gpu {
                 packed_hidden: runtime.alloc_buf(s * h * 2)?,
                 work_buf: runtime.alloc_buf(attn_chunk * h * 2)?,
                 q_buf: runtime.alloc_buf(attn_chunk * inner * 2)?,
-                k_buf: runtime.alloc_buf(s * inner * 2)?,
+                k_buf,
                 v_buf: runtime.alloc_buf(s * inner * 2)?,
                 attn_out: runtime.alloc_buf(attn_chunk * inner * 2)?,
-                ff_gate_up: runtime.alloc_buf(ff_chunk * 2 * ff * 2)?,
-                ff_mid: runtime.alloc_buf(ff_chunk * ff * 2)?,
+                ff_gate_up,
+                ff_mid,
+                ff_mid_alias_off,
                 temb_silu: runtime.alloc_buf(num_t_slots * te_dim * 2)?,
                 adaln_mod: runtime.alloc_buf(num_t_slots * adaln_dim * 2)?,
                 norm_out_mod: runtime.alloc_buf(num_t_slots * 2 * h * 2)?,
@@ -749,8 +767,22 @@ pub mod gpu {
             })
         }
 
+        fn ff_gate_up_ptr(&self) -> CuDevicePtr {
+            self.ff_gate_up
+                .as_ref()
+                .map_or_else(|| self.k_buf.ptr(), DeviceBuf::ptr)
+        }
+
+        fn ff_mid_ptr(&self) -> CuDevicePtr {
+            self.ff_mid
+                .as_ref()
+                .map_or_else(|| self.k_buf.ptr() + self.ff_mid_alias_off, DeviceBuf::ptr)
+        }
+
         fn total_bytes(&self) -> u64 {
             let cond = self.cond_video_latent.as_ref().map_or(0, DeviceBuf::bytes);
+            let ff_gu = self.ff_gate_up.as_ref().map_or(0, DeviceBuf::bytes);
+            let ff_m = self.ff_mid.as_ref().map_or(0, DeviceBuf::bytes);
             (self.video_latent.bytes()
                 + self.video_pred.bytes()
                 + cond
@@ -764,8 +796,8 @@ pub mod gpu {
                 + self.k_buf.bytes()
                 + self.v_buf.bytes()
                 + self.attn_out.bytes()
-                + self.ff_gate_up.bytes()
-                + self.ff_mid.bytes()
+                + ff_gu
+                + ff_m
                 + self.temb_silu.bytes()
                 + self.adaln_mod.bytes()
                 + self.norm_out_mod.bytes()
@@ -815,18 +847,63 @@ pub mod gpu {
         segs
     }
 
+    /// Re-pack a subset of `BoundTensor`s into a standalone `varena` `BlockRegionLayout`
+    /// starting at offset 0 (256 B tensor alignment, 2 MiB region alignment).
+    fn repack_sub_layout(
+        base: &BlockRegionLayout,
+        name: String,
+        mut tensors: Vec<BoundTensor>,
+    ) -> BlockRegionLayout {
+        const TENSOR_ALIGN: u64 = 256;
+        const REGION_ALIGN: u64 = 2 * 1024 * 1024;
+        let mut cursor = 0u64;
+        let mut raw_stored_bytes = 0u64;
+        let mut logical_bytes = 0u64;
+        for tensor in &mut tensors {
+            logical_bytes = logical_bytes.saturating_add(tensor.logical_bytes);
+            for part in &mut tensor.parts {
+                cursor = cursor.div_ceil(TENSOR_ALIGN) * TENSOR_ALIGN;
+                part.region_offset = cursor;
+                cursor = cursor.saturating_add(part.length);
+                raw_stored_bytes = raw_stored_bytes.saturating_add(part.length);
+            }
+        }
+        let aligned_bytes = (cursor.max(TENSOR_ALIGN)).div_ceil(REGION_ALIGN) * REGION_ALIGN;
+        BlockRegionLayout {
+            name,
+            kind: base.kind,
+            aligned_bytes,
+            raw_stored_bytes,
+            logical_bytes,
+            dominant_lane: base.dominant_lane,
+            tensors,
+        }
+    }
+
+    /// Three-phase split of one 1.29 GB H3 transformer block (`adaln` 496 MiB / `attn` 294 MiB /
+    /// `ffn` 441 MiB) used under tight 6 GiB 15s 109k-token streaming so peak single-region weight
+    /// residency stays `< 500 MiB` (`total VRAM < 6.0 GiB`).
+    struct H3SplitBlock {
+        adaln: H3BoundRegion,
+        attn: H3BoundRegion,
+        ffn: H3BoundRegion,
+    }
+
     /// End-to-end MiniMax-H3 GPU executor (`cuBLASLt` + `EmberKernelOps` + `H3PtxOps` +
     /// `varena` VMM + per-block `CUgraphExec`).
     ///
-    /// Field declaration order guarantees GPU resources (`scratch`, `blocks`, `pinned`, `ptx`,
-    /// `cublas`, `ops`) drop BEFORE `runtime` releases the primary CUDA context, and `Drop`
-    /// destroys all `CUgraphExec` handles first while every fatbin/module is still loaded.
+    /// Field declaration order guarantees GPU resources (`scratch`, `blocks`, `split_blocks`,
+    /// `refiner_phases`, `pinned`, `ptx`, `cublas`, `ops`) drop BEFORE `runtime` releases the
+    /// primary CUDA context, and `Drop` destroys all `CUgraphExec` handles first while every
+    /// fatbin/module is still loaded.
     pub struct MinimaxH3GpuRunner {
         model: MinimaxH3Model,
         geom: H3SequenceGeometry,
         time_embedder: HostTimeEmbedder,
         scratch: H3Scratch,
         blocks: Vec<H3BoundRegion>,
+        split_blocks: Vec<H3SplitBlock>,
+        refiner_phases: Vec<(H3BoundRegion, H3BoundRegion)>,
         pinned: H3BoundRegion,
         ptx: H3PtxOps,
         cublas: CublasLt,
@@ -975,9 +1052,60 @@ pub mod gpu {
             let process_init_ms = init_t0.elapsed().as_secs_f64() * 1000.0;
             let upload_t0 = Instant::now();
 
-            // 4. Bind pinned shared (+ refiner) region & 50 streamed transformer block regions.
+            // 4. Split refiner layers out of `pinned` (`1.69 GB -> 148 MiB` core pinned + per-layer
+            //    `attn`/`ffn` refiner phases), and under tight `<= 6.5 GiB` chunked 15s mode also
+            //    split each 1.29 GB main block into 3 sub-regions (`adaln` 496 MiB / `attn` 294 MiB
+            //    / `ffn` 441 MiB) so peak VRAM stays strictly `< 6.0 GiB`.
+            let eff_chunk = config.chunk_tokens.or_else(|| {
+                MinimaxH3Model::recommended_chunk_tokens(config.vram_limit_bytes, geom.total_tokens)
+            });
+            let tight_split = varena_device.is_some()
+                && config
+                    .vram_limit_bytes
+                    .is_some_and(|lim| lim <= 6_979_321_856) // <= 6.5 GiB
+                && eff_chunk.is_some_and(|c| c < geom.total_tokens);
+
+            let num_refiner = model.config.num_refiner_layers;
+            let mut core_pinned_tensors = Vec::new();
+            let mut refiner_attn_tensors: Vec<Vec<BoundTensor>> = vec![Vec::new(); num_refiner];
+            let mut refiner_ffn_tensors: Vec<Vec<BoundTensor>> = vec![Vec::new(); num_refiner];
+            for tensor in &resolved.pinned.tensors {
+                if let Some(rest) = tensor.key.strip_prefix("token_refiner.refiner_blocks.")
+                    && let Some((idx_str, suffix)) = rest.split_once('.')
+                    && let Ok(r_idx) = idx_str.parse::<usize>()
+                    && r_idx < num_refiner
+                {
+                    if suffix.starts_with("ff.") || suffix.starts_with("norm2.") {
+                        refiner_ffn_tensors[r_idx].push(tensor.clone());
+                    } else {
+                        refiner_attn_tensors[r_idx].push(tensor.clone());
+                    }
+                    continue;
+                }
+                core_pinned_tensors.push(tensor.clone());
+            }
+            let pinned_core_layout = repack_sub_layout(
+                &resolved.pinned,
+                "pinned_core".to_owned(),
+                core_pinned_tensors,
+            );
+            let mut refiner_layouts = Vec::with_capacity(num_refiner);
+            for r_idx in 0..num_refiner {
+                let attn_l = repack_sub_layout(
+                    &resolved.pinned,
+                    format!("refiner_{r_idx}_attn"),
+                    std::mem::take(&mut refiner_attn_tensors[r_idx]),
+                );
+                let ffn_l = repack_sub_layout(
+                    &resolved.pinned,
+                    format!("refiner_{r_idx}_ffn"),
+                    std::mem::take(&mut refiner_ffn_tensors[r_idx]),
+                );
+                refiner_layouts.push((attn_l, ffn_l));
+            }
+
             let set_name = model.variant_name();
-            let (pinned, blocks) = if let Some(vdev) = varena_device {
+            let (pinned, refiner_phases, blocks, split_blocks) = if let Some(vdev) = varena_device {
                 let upload = Arc::new(VarenaUploadContext::from_runtime(&runtime)?);
                 let bind_varena =
                     |layout: BlockRegionLayout, seed: u64| -> Result<H3BoundRegion> {
@@ -1014,15 +1142,60 @@ pub mod gpu {
                             backing: H3RegionBacking::Varena(region),
                         })
                     };
-                let pinned = bind_varena(resolved.pinned.clone(), config.seed)?;
-                let mut blocks = Vec::with_capacity(block_count);
-                for (i, layout) in resolved.blocks.iter().enumerate() {
-                    blocks.push(bind_varena(
-                        layout.clone(),
-                        config.seed.wrapping_add((i as u64 + 1) * 1009),
-                    )?);
+                let pinned = bind_varena(pinned_core_layout, config.seed)?;
+                let mut refiner_phases = Vec::with_capacity(num_refiner);
+                for (r_idx, (attn_l, ffn_l)) in refiner_layouts.into_iter().enumerate() {
+                    let attn = bind_varena(
+                        attn_l,
+                        config.seed.wrapping_add(((r_idx * 2 + 1) as u64) * 3571),
+                    )?;
+                    let ffn = bind_varena(
+                        ffn_l,
+                        config.seed.wrapping_add(((r_idx * 2 + 2) as u64) * 3571),
+                    )?;
+                    refiner_phases.push((attn, ffn));
                 }
-                (pinned, blocks)
+                if tight_split {
+                    let mut split_blocks = Vec::with_capacity(block_count);
+                    for (i, layout) in resolved.blocks.iter().enumerate() {
+                        let mut adaln_t = Vec::new();
+                        let mut attn_t = Vec::new();
+                        let mut ffn_t = Vec::new();
+                        for t in &layout.tensors {
+                            if t.key.contains(".adaln_proj.") {
+                                adaln_t.push(t.clone());
+                            } else if t.key.contains(".ff.") || t.key.contains(".norm2.") {
+                                ffn_t.push(t.clone());
+                            } else {
+                                attn_t.push(t.clone());
+                            }
+                        }
+                        let base_seed = config.seed.wrapping_add((i as u64 + 1) * 1009);
+                        let adaln = bind_varena(
+                            repack_sub_layout(layout, format!("block_{i}_adaln"), adaln_t),
+                            base_seed,
+                        )?;
+                        let attn = bind_varena(
+                            repack_sub_layout(layout, format!("block_{i}_attn"), attn_t),
+                            base_seed.wrapping_add(17),
+                        )?;
+                        let ffn = bind_varena(
+                            repack_sub_layout(layout, format!("block_{i}_ffn"), ffn_t),
+                            base_seed.wrapping_add(31),
+                        )?;
+                        split_blocks.push(H3SplitBlock { adaln, attn, ffn });
+                    }
+                    (pinned, refiner_phases, Vec::new(), split_blocks)
+                } else {
+                    let mut blocks = Vec::with_capacity(block_count);
+                    for (i, layout) in resolved.blocks.iter().enumerate() {
+                        blocks.push(bind_varena(
+                            layout.clone(),
+                            config.seed.wrapping_add((i as u64 + 1) * 1009),
+                        )?);
+                    }
+                    (pinned, refiner_phases, blocks, Vec::new())
+                }
             } else {
                 let bind_standalone =
                     |layout: BlockRegionLayout, seed: u64| -> Result<H3BoundRegion> {
@@ -1096,7 +1269,19 @@ pub mod gpu {
                             backing: H3RegionBacking::Standalone(buf),
                         })
                     };
-                let pinned = bind_standalone(resolved.pinned.clone(), config.seed)?;
+                let pinned = bind_standalone(pinned_core_layout, config.seed)?;
+                let mut refiner_phases = Vec::with_capacity(num_refiner);
+                for (r_idx, (attn_l, ffn_l)) in refiner_layouts.into_iter().enumerate() {
+                    let attn = bind_standalone(
+                        attn_l,
+                        config.seed.wrapping_add(((r_idx * 2 + 1) as u64) * 3571),
+                    )?;
+                    let ffn = bind_standalone(
+                        ffn_l,
+                        config.seed.wrapping_add(((r_idx * 2 + 2) as u64) * 3571),
+                    )?;
+                    refiner_phases.push((attn, ffn));
+                }
                 let mut blocks = Vec::with_capacity(block_count);
                 for (i, layout) in resolved.blocks.iter().enumerate() {
                     blocks.push(bind_standalone(
@@ -1104,14 +1289,11 @@ pub mod gpu {
                         config.seed.wrapping_add((i as u64 + 1) * 1009),
                     )?);
                 }
-                (pinned, blocks)
+                (pinned, refiner_phases, blocks, Vec::new())
             };
 
             // 5. Allocate fixed-VA activation scratch (auto-chunking for 15s on 6–8 GiB caps)
             //    & upload 3D RoPE tables + initial latents/text.
-            let eff_chunk = config.chunk_tokens.or_else(|| {
-                MinimaxH3Model::recommended_chunk_tokens(config.vram_limit_bytes, geom.total_tokens)
-            });
             let scratch = H3Scratch::allocate(&runtime, &model.config, &geom, eff_chunk)?;
             let pos_ids = build_h3_position_ids(&geom);
             let (cos_host, sin_host) =
@@ -1168,6 +1350,8 @@ pub mod gpu {
                 time_embedder,
                 scratch,
                 blocks,
+                split_blocks,
+                refiner_phases,
                 pinned,
                 ptx,
                 cublas,
@@ -1203,8 +1387,9 @@ pub mod gpu {
             let mut peak_vram_bytes = 0u64;
             let mut total_vram_bytes = 0u64;
 
-            let mut block_events = Vec::with_capacity(self.blocks.len());
-            for _ in 0..self.blocks.len() {
+            let block_count = self.model.config.num_layers;
+            let mut block_events = Vec::with_capacity(block_count);
+            for _ in 0..block_count {
                 block_events.push((self.runtime.timing_event()?, self.runtime.timing_event()?));
             }
 
@@ -1226,82 +1411,162 @@ pub mod gpu {
                 // 2. Upload step timestep embeddings + pack [text | cond_video | audio | target_video].
                 prefetch_stall_ms += self.run_step_prefix(t_video, t_audio)?;
 
-                // 3. Execute all 50 main transformer blocks with varena VMM streaming + CUgraphExec.
-                for (block_idx, (ev_start, ev_end)) in block_events.iter().enumerate() {
-                    let compute_stream = self.runtime.compute_stream_handle();
-                    let (_pin, stall_ms) = self.blocks[block_idx].acquire_pin(compute_stream)?;
-                    prefetch_stall_ms += stall_ms;
-
-                    if self.use_graphs {
-                        if self.runtime.block_graph(block_idx).is_none() {
-                            let cap_guard = if self.use_varena {
-                                Some(
-                                    varena::enter_capture(self.runtime.device())
-                                        .map_err(map_varena_err)?,
-                                )
-                            } else {
-                                None
-                            };
-                            let cap_t0 = Instant::now();
-                            let block = &self.blocks[block_idx];
-                            let cfg = &self.model.config;
-                            let geom = &self.geom;
-                            let scratch = &self.scratch;
-                            let cublas = &self.cublas;
-                            let ops = &self.ops;
-                            let ptx = &self.ptx;
-                            self.runtime.capture_block_graph(block_idx, || {
-                                record_h3_transformer_block(
-                                    block_idx,
-                                    cfg,
-                                    geom,
-                                    &segments,
-                                    block,
-                                    scratch,
-                                    cublas,
-                                    ops,
-                                    ptx,
-                                    compute_stream,
-                                )
-                                .map_err(|e| ember_dit::Error::Kernel(e.to_string()))
-                            })?;
-                            graph_capture_ms += cap_t0.elapsed().as_secs_f64() * 1000.0;
-                            drop(cap_guard);
-                        }
-
+                // 3. Execute all 50 main transformer blocks with varena VMM streaming (+ 3-phase
+                //    sub-region streaming under tight <= 6.5 GiB 15s 109k-token mode).
+                if !self.split_blocks.is_empty() {
+                    self.runtime.sync_compute()?;
+                    for (block_idx, (ev_start, ev_end)) in block_events.iter().enumerate() {
+                        let compute_stream = self.runtime.compute_stream_handle();
+                        let sb = &self.split_blocks[block_idx];
                         if measure_block {
                             ev_start.record(compute_stream)?;
                         }
-                        self.runtime.launch_block_graph(block_idx)?;
+                        {
+                            let (_pin, stall_ms) = sb.adaln.acquire_pin(compute_stream)?;
+                            prefetch_stall_ms += stall_ms;
+                            record_h3_block_adaln(
+                                block_idx,
+                                &self.model.config,
+                                &sb.adaln,
+                                &self.scratch,
+                                &self.cublas,
+                                &self.ptx,
+                                compute_stream,
+                            )?;
+                            drop(_pin);
+                            self.runtime.sync_compute()?;
+                        }
+                        if sample_vram && let Ok((free, total)) = self.runtime.mem_info() {
+                            total_vram_bytes = total as u64;
+                            let used = total.saturating_sub(free) as u64;
+                            if used > peak_vram_bytes {
+                                peak_vram_bytes = used;
+                            }
+                        }
+                        {
+                            let (_pin, stall_ms) = sb.attn.acquire_pin(compute_stream)?;
+                            prefetch_stall_ms += stall_ms;
+                            record_h3_block_chunked_attn(
+                                block_idx,
+                                &self.model.config,
+                                &self.geom,
+                                &segments,
+                                &sb.attn,
+                                &self.scratch,
+                                &self.cublas,
+                                &self.ops,
+                                &self.ptx,
+                                compute_stream,
+                            )?;
+                            drop(_pin);
+                            self.runtime.sync_compute()?;
+                        }
+                        {
+                            let (_pin, stall_ms) = sb.ffn.acquire_pin(compute_stream)?;
+                            prefetch_stall_ms += stall_ms;
+                            record_h3_block_chunked_ffn(
+                                block_idx,
+                                &self.model.config,
+                                &self.geom,
+                                &segments,
+                                &sb.ffn,
+                                &self.scratch,
+                                &self.cublas,
+                                &self.ops,
+                                &self.ptx,
+                                compute_stream,
+                            )?;
+                            drop(_pin);
+                            self.runtime.sync_compute()?;
+                        }
                         if measure_block {
                             ev_end.record(compute_stream)?;
                         }
-                    } else {
-                        if measure_block {
-                            ev_start.record(compute_stream)?;
-                        }
-                        record_h3_transformer_block(
-                            block_idx,
-                            &self.model.config,
-                            &self.geom,
-                            &segments,
-                            &self.blocks[block_idx],
-                            &self.scratch,
-                            &self.cublas,
-                            &self.ops,
-                            &self.ptx,
-                            compute_stream,
-                        )?;
-                        if measure_block {
-                            ev_end.record(compute_stream)?;
+                        if sample_vram && let Ok((free, total)) = self.runtime.mem_info() {
+                            total_vram_bytes = total as u64;
+                            let used = total.saturating_sub(free) as u64;
+                            if used > peak_vram_bytes {
+                                peak_vram_bytes = used;
+                            }
                         }
                     }
+                } else {
+                    for (block_idx, (ev_start, ev_end)) in block_events.iter().enumerate() {
+                        let compute_stream = self.runtime.compute_stream_handle();
+                        let (_pin, stall_ms) = self.blocks[block_idx].acquire_pin(compute_stream)?;
+                        prefetch_stall_ms += stall_ms;
 
-                    if sample_vram && let Ok((free, total)) = self.runtime.mem_info() {
-                        total_vram_bytes = total as u64;
-                        let used = total.saturating_sub(free) as u64;
-                        if used > peak_vram_bytes {
-                            peak_vram_bytes = used;
+                        if self.use_graphs {
+                            if self.runtime.block_graph(block_idx).is_none() {
+                                let cap_guard = if self.use_varena {
+                                    Some(
+                                        varena::enter_capture(self.runtime.device())
+                                            .map_err(map_varena_err)?,
+                                    )
+                                } else {
+                                    None
+                                };
+                                let cap_t0 = Instant::now();
+                                let block = &self.blocks[block_idx];
+                                let cfg = &self.model.config;
+                                let geom = &self.geom;
+                                let scratch = &self.scratch;
+                                let cublas = &self.cublas;
+                                let ops = &self.ops;
+                                let ptx = &self.ptx;
+                                self.runtime.capture_block_graph(block_idx, || {
+                                    record_h3_transformer_block(
+                                        block_idx,
+                                        cfg,
+                                        geom,
+                                        &segments,
+                                        block,
+                                        scratch,
+                                        cublas,
+                                        ops,
+                                        ptx,
+                                        compute_stream,
+                                    )
+                                    .map_err(|e| ember_dit::Error::Kernel(e.to_string()))
+                                })?;
+                                graph_capture_ms += cap_t0.elapsed().as_secs_f64() * 1000.0;
+                                drop(cap_guard);
+                            }
+
+                            if measure_block {
+                                ev_start.record(compute_stream)?;
+                            }
+                            self.runtime.launch_block_graph(block_idx)?;
+                            if measure_block {
+                                ev_end.record(compute_stream)?;
+                            }
+                        } else {
+                            if measure_block {
+                                ev_start.record(compute_stream)?;
+                            }
+                            record_h3_transformer_block(
+                                block_idx,
+                                &self.model.config,
+                                &self.geom,
+                                &segments,
+                                &self.blocks[block_idx],
+                                &self.scratch,
+                                &self.cublas,
+                                &self.ops,
+                                &self.ptx,
+                                compute_stream,
+                            )?;
+                            if measure_block {
+                                ev_end.record(compute_stream)?;
+                            }
+                        }
+
+                        if sample_vram && let Ok((free, total)) = self.runtime.mem_info() {
+                            total_vram_bytes = total as u64;
+                            let used = total.saturating_sub(free) as u64;
+                            if used > peak_vram_bytes {
+                                peak_vram_bytes = used;
+                            }
                         }
                     }
                 }
@@ -1448,10 +1713,11 @@ pub mod gpu {
             })
         }
 
-        /// Run `context_embedder` + 2 `token_refiner` blocks + `token_refiner.final_norm` once.
+        /// Run `context_embedder` + 2 `token_refiner` blocks (streamed in `attn`/`ffn` phases) +
+        /// `token_refiner.final_norm` once.
         fn run_text_refiner(&self) -> Result<f64> {
             let stream = self.runtime.compute_stream_handle();
-            let (_pin, stall_ms) = self.pinned.acquire_pin(stream)?;
+            let mut stall_ms = 0.0_f64;
             let cfg = &self.model.config;
             let h = cfg.hidden_size as usize;
             let inner = cfg.attn_inner_dim() as usize;
@@ -1461,174 +1727,200 @@ pub mod gpu {
             let t_len = self.geom.text_tokens;
 
             // 1. context_embedder: [T, 5120] -> [T, 5376] + bias
-            self.cublas.linear_bf16(
-                self.scratch.prompt_embeds.ptr(),
-                self.pinned.tensor_va("context_embedder.weight")?,
-                self.scratch.refined_text.ptr(),
-                t_len,
-                h,
-                cfg.text_dim as usize,
-                &self.scratch.cublas_ws,
-                stream,
-            )?;
-            self.ptx.add_bias_bf16(
-                self.scratch.refined_text.ptr(),
-                self.pinned.tensor_va("context_embedder.bias")?,
-                t_len as i64,
-                h as i32,
-                stream,
-            )?;
+            {
+                let (_pin, s_ms) = self.pinned.acquire_pin(stream)?;
+                stall_ms += s_ms;
+                self.cublas.linear_bf16(
+                    self.scratch.prompt_embeds.ptr(),
+                    self.pinned.tensor_va("context_embedder.weight")?,
+                    self.scratch.refined_text.ptr(),
+                    t_len,
+                    h,
+                    cfg.text_dim as usize,
+                    &self.scratch.cublas_ws,
+                    stream,
+                )?;
+                self.ptx.add_bias_bf16(
+                    self.scratch.refined_text.ptr(),
+                    self.pinned.tensor_va("context_embedder.bias")?,
+                    t_len as i64,
+                    h as i32,
+                    stream,
+                )?;
+                drop(_pin);
+                if !self.split_blocks.is_empty() {
+                    self.runtime.sync_compute()?;
+                }
+            }
 
-            // 2. Token refiner blocks (plain pre-norm self-attention + SwiGLU FFN; no AdaLN, no RoPE).
-            for r_idx in 0..cfg.num_refiner_layers {
+            // 2. Token refiner blocks (streamed in attn / ffn phases so peak VRAM stays < 500 MiB).
+            for (r_idx, (ref_attn, ref_ffn)) in self.refiner_phases.iter().enumerate() {
                 let p = format!("token_refiner.refiner_blocks.{r_idx}");
-                self.ops.rms_norm_bf16(
-                    self.scratch.refined_text.ptr(),
-                    Some(self.pinned.tensor_va(&format!("{p}.norm1.weight"))?),
-                    self.scratch.work_buf.ptr(),
-                    t_len as i64,
-                    h as i32,
-                    cfg.norm_eps,
-                    stream,
-                )?;
-                self.cublas.linear_bf16(
-                    self.scratch.work_buf.ptr(),
-                    self.pinned.tensor_va(&format!("{p}.attn.to_q.weight"))?,
-                    self.scratch.q_buf.ptr(),
-                    t_len,
-                    inner,
-                    h,
-                    &self.scratch.cublas_ws,
-                    stream,
-                )?;
-                self.cublas.linear_bf16(
-                    self.scratch.work_buf.ptr(),
-                    self.pinned.tensor_va(&format!("{p}.attn.to_k.weight"))?,
-                    self.scratch.k_buf.ptr(),
-                    t_len,
-                    inner,
-                    h,
-                    &self.scratch.cublas_ws,
-                    stream,
-                )?;
-                self.cublas.linear_bf16(
-                    self.scratch.work_buf.ptr(),
-                    self.pinned.tensor_va(&format!("{p}.attn.to_v.weight"))?,
-                    self.scratch.v_buf.ptr(),
-                    t_len,
-                    inner,
-                    h,
-                    &self.scratch.cublas_ws,
-                    stream,
-                )?;
-                self.ops.qk_rms_norm_bf16(
-                    self.scratch.q_buf.ptr(),
-                    self.pinned.tensor_va(&format!("{p}.attn.norm_q.weight"))?,
-                    self.scratch.q_buf.ptr(),
-                    t_len as i64,
-                    heads,
-                    head_dim,
-                    inner as i64,
-                    cfg.qk_norm_eps,
-                    stream,
-                )?;
-                self.ops.qk_rms_norm_bf16(
-                    self.scratch.k_buf.ptr(),
-                    self.pinned.tensor_va(&format!("{p}.attn.norm_k.weight"))?,
-                    self.scratch.k_buf.ptr(),
-                    t_len as i64,
-                    heads,
-                    head_dim,
-                    inner as i64,
-                    cfg.qk_norm_eps,
-                    stream,
-                )?;
-                self.ops.flash_sdpa_bf16(
-                    self.scratch.q_buf.ptr(),
-                    self.scratch.k_buf.ptr(),
-                    self.scratch.v_buf.ptr(),
-                    self.scratch.attn_out.ptr(),
-                    1,
-                    heads,
-                    t_len as i32,
-                    t_len as i32,
-                    head_dim,
-                    inner as i64,
-                    inner as i64,
-                    inner as i64,
-                    inner as i64,
-                    0.0,
-                    stream,
-                )?;
-                self.cublas.linear_bf16(
-                    self.scratch.attn_out.ptr(),
-                    self.pinned.tensor_va(&format!("{p}.attn.to_out.0.weight"))?,
-                    self.scratch.work_buf.ptr(),
-                    t_len,
-                    h,
-                    inner,
-                    &self.scratch.cublas_ws,
-                    stream,
-                )?;
-                self.ops.gated_residual_bf16(
-                    self.scratch.refined_text.ptr(),
-                    self.scratch.work_buf.ptr(),
-                    None,
-                    t_len as i64,
-                    h as i32,
-                    0,
-                    stream,
-                )?;
+                {
+                    let (_pin, s_ms) = ref_attn.acquire_pin(stream)?;
+                    stall_ms += s_ms;
+                    self.ops.rms_norm_bf16(
+                        self.scratch.refined_text.ptr(),
+                        Some(ref_attn.tensor_va(&format!("{p}.norm1.weight"))?),
+                        self.scratch.work_buf.ptr(),
+                        t_len as i64,
+                        h as i32,
+                        cfg.norm_eps,
+                        stream,
+                    )?;
+                    self.cublas.linear_bf16(
+                        self.scratch.work_buf.ptr(),
+                        ref_attn.tensor_va(&format!("{p}.attn.to_q.weight"))?,
+                        self.scratch.q_buf.ptr(),
+                        t_len,
+                        inner,
+                        h,
+                        &self.scratch.cublas_ws,
+                        stream,
+                    )?;
+                    self.cublas.linear_bf16(
+                        self.scratch.work_buf.ptr(),
+                        ref_attn.tensor_va(&format!("{p}.attn.to_k.weight"))?,
+                        self.scratch.k_buf.ptr(),
+                        t_len,
+                        inner,
+                        h,
+                        &self.scratch.cublas_ws,
+                        stream,
+                    )?;
+                    self.cublas.linear_bf16(
+                        self.scratch.work_buf.ptr(),
+                        ref_attn.tensor_va(&format!("{p}.attn.to_v.weight"))?,
+                        self.scratch.v_buf.ptr(),
+                        t_len,
+                        inner,
+                        h,
+                        &self.scratch.cublas_ws,
+                        stream,
+                    )?;
+                    self.ops.qk_rms_norm_bf16(
+                        self.scratch.q_buf.ptr(),
+                        ref_attn.tensor_va(&format!("{p}.attn.norm_q.weight"))?,
+                        self.scratch.q_buf.ptr(),
+                        t_len as i64,
+                        heads,
+                        head_dim,
+                        inner as i64,
+                        cfg.qk_norm_eps,
+                        stream,
+                    )?;
+                    self.ops.qk_rms_norm_bf16(
+                        self.scratch.k_buf.ptr(),
+                        ref_attn.tensor_va(&format!("{p}.attn.norm_k.weight"))?,
+                        self.scratch.k_buf.ptr(),
+                        t_len as i64,
+                        heads,
+                        head_dim,
+                        inner as i64,
+                        cfg.qk_norm_eps,
+                        stream,
+                    )?;
+                    self.ops.flash_sdpa_bf16(
+                        self.scratch.q_buf.ptr(),
+                        self.scratch.k_buf.ptr(),
+                        self.scratch.v_buf.ptr(),
+                        self.scratch.attn_out.ptr(),
+                        1,
+                        heads,
+                        t_len as i32,
+                        t_len as i32,
+                        head_dim,
+                        inner as i64,
+                        inner as i64,
+                        inner as i64,
+                        inner as i64,
+                        0.0,
+                        stream,
+                    )?;
+                    self.cublas.linear_bf16(
+                        self.scratch.attn_out.ptr(),
+                        ref_attn.tensor_va(&format!("{p}.attn.to_out.0.weight"))?,
+                        self.scratch.work_buf.ptr(),
+                        t_len,
+                        h,
+                        inner,
+                        &self.scratch.cublas_ws,
+                        stream,
+                    )?;
+                    self.ops.gated_residual_bf16(
+                        self.scratch.refined_text.ptr(),
+                        self.scratch.work_buf.ptr(),
+                        None,
+                        t_len as i64,
+                        h as i32,
+                        0,
+                        stream,
+                    )?;
+                    drop(_pin);
+                    if !self.split_blocks.is_empty() {
+                        self.runtime.sync_compute()?;
+                    }
+                }
 
                 // Refiner SwiGLU FFN (chunked in case text_tokens > ff_chunk).
-                self.ops.rms_norm_bf16(
-                    self.scratch.refined_text.ptr(),
-                    Some(self.pinned.tensor_va(&format!("{p}.norm2.weight"))?),
-                    self.scratch.work_buf.ptr(),
-                    t_len as i64,
-                    h as i32,
-                    cfg.norm_eps,
-                    stream,
-                )?;
-                let w_ff0 = self
-                    .pinned
-                    .tensor_va(&format!("{p}.ff.net.0.proj.weight"))?;
-                let w_ff2 = self.pinned.tensor_va(&format!("{p}.ff.net.2.weight"))?;
-                run_chunked_swiglu_ffn(
-                    self.scratch.work_buf.ptr(),
-                    self.scratch.work_buf.ptr(),
-                    w_ff0,
-                    w_ff2,
-                    t_len,
-                    h,
-                    ff,
-                    self.scratch.ff_chunk,
-                    &self.scratch,
-                    &self.cublas,
-                    &self.ops,
-                    stream,
-                )?;
-                self.ops.gated_residual_bf16(
-                    self.scratch.refined_text.ptr(),
-                    self.scratch.work_buf.ptr(),
-                    None,
-                    t_len as i64,
-                    h as i32,
-                    0,
-                    stream,
-                )?;
+                {
+                    let (_pin, s_ms) = ref_ffn.acquire_pin(stream)?;
+                    stall_ms += s_ms;
+                    self.ops.rms_norm_bf16(
+                        self.scratch.refined_text.ptr(),
+                        Some(ref_ffn.tensor_va(&format!("{p}.norm2.weight"))?),
+                        self.scratch.work_buf.ptr(),
+                        t_len as i64,
+                        h as i32,
+                        cfg.norm_eps,
+                        stream,
+                    )?;
+                    let w_ff0 = ref_ffn.tensor_va(&format!("{p}.ff.net.0.proj.weight"))?;
+                    let w_ff2 = ref_ffn.tensor_va(&format!("{p}.ff.net.2.weight"))?;
+                    run_chunked_swiglu_ffn(
+                        self.scratch.work_buf.ptr(),
+                        self.scratch.work_buf.ptr(),
+                        w_ff0,
+                        w_ff2,
+                        t_len,
+                        h,
+                        ff,
+                        self.scratch.ff_chunk,
+                        &self.scratch,
+                        &self.cublas,
+                        &self.ops,
+                        stream,
+                    )?;
+                    self.ops.gated_residual_bf16(
+                        self.scratch.refined_text.ptr(),
+                        self.scratch.work_buf.ptr(),
+                        None,
+                        t_len as i64,
+                        h as i32,
+                        0,
+                        stream,
+                    )?;
+                    drop(_pin);
+                    if !self.split_blocks.is_empty() {
+                        self.runtime.sync_compute()?;
+                    }
+                }
             }
 
             // 3. token_refiner.final_norm (in-place RMSNorm).
-            self.ops.rms_norm_bf16(
-                self.scratch.refined_text.ptr(),
-                Some(self.pinned.tensor_va("token_refiner.final_norm.weight")?),
-                self.scratch.refined_text.ptr(),
-                t_len as i64,
-                h as i32,
-                cfg.final_norm_eps,
-                stream,
-            )?;
+            {
+                let (_pin, s_ms) = self.pinned.acquire_pin(stream)?;
+                stall_ms += s_ms;
+                self.ops.rms_norm_bf16(
+                    self.scratch.refined_text.ptr(),
+                    Some(self.pinned.tensor_va("token_refiner.final_norm.weight")?),
+                    self.scratch.refined_text.ptr(),
+                    t_len as i64,
+                    h as i32,
+                    cfg.final_norm_eps,
+                    stream,
+                )?;
+            }
             Ok(stall_ms)
         }
 
@@ -1892,6 +2184,361 @@ pub mod gpu {
 
             Ok(stall_ms)
         }
+    }
+
+    /// Phase 1 of a split H3 transformer block: AdaLN projection (`496 MiB`).
+    #[allow(clippy::too_many_arguments)]
+    fn record_h3_block_adaln(
+        idx: usize,
+        cfg: &MinimaxH3Config,
+        adaln_reg: &H3BoundRegion,
+        scratch: &H3Scratch,
+        cublas: &CublasLt,
+        ptx: &H3PtxOps,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let p = format!("transformer_blocks.{idx}");
+        let te_dim = cfg.time_embed_dim as usize;
+        let adaln_dim = cfg.adaln_out_dim() as usize;
+        cublas.linear_bf16(
+            scratch.temb_silu.ptr(),
+            adaln_reg.tensor_va(&format!("{p}.adaln_proj.linear.weight"))?,
+            scratch.adaln_mod.ptr(),
+            scratch.num_t_slots,
+            adaln_dim,
+            te_dim,
+            &scratch.cublas_ws,
+            stream,
+        )?;
+        ptx.add_bias_bf16(
+            scratch.adaln_mod.ptr(),
+            adaln_reg.tensor_va(&format!("{p}.adaln_proj.linear.bias"))?,
+            scratch.num_t_slots as i64,
+            adaln_dim as i32,
+            stream,
+        )?;
+        Ok(())
+    }
+
+    /// Phase 2 of a split H3 transformer block: chunked Q/K/V + exact full-sequence SDPA (`294 MiB`).
+    #[allow(clippy::too_many_arguments)]
+    fn record_h3_block_chunked_attn(
+        idx: usize,
+        cfg: &MinimaxH3Config,
+        geom: &H3SequenceGeometry,
+        segments: &[PackedSegment],
+        attn_reg: &H3BoundRegion,
+        scratch: &H3Scratch,
+        cublas: &CublasLt,
+        ops: &EmberKernelOps,
+        ptx: &H3PtxOps,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let p = format!("transformer_blocks.{idx}");
+        let h = cfg.hidden_size as usize;
+        let inner = cfg.attn_inner_dim() as usize;
+        let heads = cfg.num_attention_heads as i32;
+        let head_dim = cfg.attention_head_dim as i32;
+        let s = geom.total_tokens;
+        let h_bytes = (h * 2) as u64;
+        let inner_bytes = (inner * 2) as u64;
+        let rope_row_bytes = (H3_ROPE_HALF_ROTARY_DIM * 4) as u64;
+        let half_rotary = (3 * cfg.rope_freq_dim) as i32;
+        let adaln_row_ptr = |t_slot: usize, tag: u8| -> CuDevicePtr {
+            let row = (t_slot * 3 + usize::from(tag)) as u64;
+            scratch.adaln_mod.ptr() + row * 6 * h_bytes
+        };
+        let norm1_w = attn_reg.tensor_va(&format!("{p}.norm1.weight"))?;
+        let w_q = attn_reg.tensor_va(&format!("{p}.attn.to_q.weight"))?;
+        let w_k = attn_reg.tensor_va(&format!("{p}.attn.to_k.weight"))?;
+        let w_v = attn_reg.tensor_va(&format!("{p}.attn.to_v.weight"))?;
+        let norm_q_w = attn_reg.tensor_va(&format!("{p}.attn.norm_q.weight"))?;
+        let norm_k_w = attn_reg.tensor_va(&format!("{p}.attn.norm_k.weight"))?;
+        let w_out = attn_reg.tensor_va(&format!("{p}.attn.to_out.0.weight"))?;
+
+        let mut start = 0usize;
+        while start < s {
+            let n = (s - start).min(scratch.attn_chunk);
+            let end = start + n;
+            let h_src = scratch.packed_hidden.ptr() + (start as u64) * h_bytes;
+            ops.rms_norm_bf16(
+                h_src,
+                Some(norm1_w),
+                scratch.work_buf.ptr(),
+                n as i64,
+                h as i32,
+                cfg.norm_eps,
+                stream,
+            )?;
+            for seg in segments {
+                let lo = seg.start.max(start);
+                let hi = (seg.start + seg.len).min(end);
+                if lo < hi {
+                    let buf_off = ((lo - start) as u64) * h_bytes;
+                    let row_ptr = adaln_row_ptr(seg.t_slot, seg.tag);
+                    ptx.affine_modulate_bf16(
+                        scratch.work_buf.ptr() + buf_off,
+                        row_ptr + h_bytes,
+                        row_ptr,
+                        (hi - lo) as i64,
+                        h as i32,
+                        stream,
+                    )?;
+                }
+            }
+            let k_dst = scratch.k_buf.ptr() + (start as u64) * inner_bytes;
+            let v_dst = scratch.v_buf.ptr() + (start as u64) * inner_bytes;
+            cublas.linear_bf16(
+                scratch.work_buf.ptr(),
+                w_k,
+                k_dst,
+                n,
+                inner,
+                h,
+                &scratch.cublas_ws,
+                stream,
+            )?;
+            cublas.linear_bf16(
+                scratch.work_buf.ptr(),
+                w_v,
+                v_dst,
+                n,
+                inner,
+                h,
+                &scratch.cublas_ws,
+                stream,
+            )?;
+            ops.qk_rms_norm_bf16(
+                k_dst,
+                norm_k_w,
+                k_dst,
+                n as i64,
+                heads,
+                head_dim,
+                inner as i64,
+                cfg.qk_norm_eps,
+                stream,
+            )?;
+            ptx.partial_rope_bf16(
+                k_dst,
+                None,
+                scratch.cos_table.ptr() + (start as u64) * rope_row_bytes,
+                scratch.sin_table.ptr() + (start as u64) * rope_row_bytes,
+                n as i32,
+                heads,
+                head_dim,
+                half_rotary,
+                inner as i64,
+                stream,
+            )?;
+            start = end;
+        }
+
+        let mut start = 0usize;
+        while start < s {
+            let n = (s - start).min(scratch.attn_chunk);
+            let end = start + n;
+            let h_src = scratch.packed_hidden.ptr() + (start as u64) * h_bytes;
+            ops.rms_norm_bf16(
+                h_src,
+                Some(norm1_w),
+                scratch.work_buf.ptr(),
+                n as i64,
+                h as i32,
+                cfg.norm_eps,
+                stream,
+            )?;
+            for seg in segments {
+                let lo = seg.start.max(start);
+                let hi = (seg.start + seg.len).min(end);
+                if lo < hi {
+                    let buf_off = ((lo - start) as u64) * h_bytes;
+                    let row_ptr = adaln_row_ptr(seg.t_slot, seg.tag);
+                    ptx.affine_modulate_bf16(
+                        scratch.work_buf.ptr() + buf_off,
+                        row_ptr + h_bytes,
+                        row_ptr,
+                        (hi - lo) as i64,
+                        h as i32,
+                        stream,
+                    )?;
+                }
+            }
+            cublas.linear_bf16(
+                scratch.work_buf.ptr(),
+                w_q,
+                scratch.q_buf.ptr(),
+                n,
+                inner,
+                h,
+                &scratch.cublas_ws,
+                stream,
+            )?;
+            ops.qk_rms_norm_bf16(
+                scratch.q_buf.ptr(),
+                norm_q_w,
+                scratch.q_buf.ptr(),
+                n as i64,
+                heads,
+                head_dim,
+                inner as i64,
+                cfg.qk_norm_eps,
+                stream,
+            )?;
+            ptx.partial_rope_bf16(
+                scratch.q_buf.ptr(),
+                None,
+                scratch.cos_table.ptr() + (start as u64) * rope_row_bytes,
+                scratch.sin_table.ptr() + (start as u64) * rope_row_bytes,
+                n as i32,
+                heads,
+                head_dim,
+                half_rotary,
+                inner as i64,
+                stream,
+            )?;
+            ops.flash_sdpa_bf16(
+                scratch.q_buf.ptr(),
+                scratch.k_buf.ptr(),
+                scratch.v_buf.ptr(),
+                scratch.attn_out.ptr(),
+                1,
+                heads,
+                n as i32,
+                s as i32,
+                head_dim,
+                inner as i64,
+                inner as i64,
+                inner as i64,
+                inner as i64,
+                0.0,
+                stream,
+            )?;
+            cublas.linear_bf16(
+                scratch.attn_out.ptr(),
+                w_out,
+                scratch.work_buf.ptr(),
+                n,
+                h,
+                inner,
+                &scratch.cublas_ws,
+                stream,
+            )?;
+            for seg in segments {
+                let lo = seg.start.max(start);
+                let hi = (seg.start + seg.len).min(end);
+                if lo < hi {
+                    let x_ptr = scratch.packed_hidden.ptr() + (lo as u64) * h_bytes;
+                    let sub_ptr = scratch.work_buf.ptr() + ((lo - start) as u64) * h_bytes;
+                    let gate_msa = adaln_row_ptr(seg.t_slot, seg.tag) + 2 * h_bytes;
+                    ops.gated_residual_bf16(
+                        x_ptr,
+                        sub_ptr,
+                        Some(gate_msa),
+                        (hi - lo) as i64,
+                        h as i32,
+                        0,
+                        stream,
+                    )?;
+                }
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
+    /// Phase 3 of a split H3 transformer block: chunked SwiGLU FFN (`441 MiB`).
+    #[allow(clippy::too_many_arguments)]
+    fn record_h3_block_chunked_ffn(
+        idx: usize,
+        cfg: &MinimaxH3Config,
+        geom: &H3SequenceGeometry,
+        segments: &[PackedSegment],
+        ffn_reg: &H3BoundRegion,
+        scratch: &H3Scratch,
+        cublas: &CublasLt,
+        ops: &EmberKernelOps,
+        ptx: &H3PtxOps,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let p = format!("transformer_blocks.{idx}");
+        let h = cfg.hidden_size as usize;
+        let ff = cfg.ffn_dim as usize;
+        let s = geom.total_tokens;
+        let h_bytes = (h * 2) as u64;
+        let adaln_row_ptr = |t_slot: usize, tag: u8| -> CuDevicePtr {
+            let row = (t_slot * 3 + usize::from(tag)) as u64;
+            scratch.adaln_mod.ptr() + row * 6 * h_bytes
+        };
+        let norm2_w = ffn_reg.tensor_va(&format!("{p}.norm2.weight"))?;
+        let w_ff0 = ffn_reg.tensor_va(&format!("{p}.ff.net.0.proj.weight"))?;
+        let w_ff2 = ffn_reg.tensor_va(&format!("{p}.ff.net.2.weight"))?;
+
+        let mut start = 0usize;
+        while start < s {
+            let n = (s - start).min(scratch.ff_chunk);
+            let end = start + n;
+            let h_src = scratch.packed_hidden.ptr() + (start as u64) * h_bytes;
+            ops.rms_norm_bf16(
+                h_src,
+                Some(norm2_w),
+                scratch.work_buf.ptr(),
+                n as i64,
+                h as i32,
+                cfg.norm_eps,
+                stream,
+            )?;
+            for seg in segments {
+                let lo = seg.start.max(start);
+                let hi = (seg.start + seg.len).min(end);
+                if lo < hi {
+                    let buf_off = ((lo - start) as u64) * h_bytes;
+                    let row_ptr = adaln_row_ptr(seg.t_slot, seg.tag);
+                    ptx.affine_modulate_bf16(
+                        scratch.work_buf.ptr() + buf_off,
+                        row_ptr + 4 * h_bytes,
+                        row_ptr + 3 * h_bytes,
+                        (hi - lo) as i64,
+                        h as i32,
+                        stream,
+                    )?;
+                }
+            }
+            run_chunked_swiglu_ffn(
+                scratch.work_buf.ptr(),
+                scratch.work_buf.ptr(),
+                w_ff0,
+                w_ff2,
+                n,
+                h,
+                ff,
+                scratch.ff_chunk,
+                scratch,
+                cublas,
+                ops,
+                stream,
+            )?;
+            for seg in segments {
+                let lo = seg.start.max(start);
+                let hi = (seg.start + seg.len).min(end);
+                if lo < hi {
+                    let x_ptr = scratch.packed_hidden.ptr() + (lo as u64) * h_bytes;
+                    let sub_ptr = scratch.work_buf.ptr() + ((lo - start) as u64) * h_bytes;
+                    let gate_mlp = adaln_row_ptr(seg.t_slot, seg.tag) + 5 * h_bytes;
+                    ops.gated_residual_bf16(
+                        x_ptr,
+                        sub_ptr,
+                        Some(gate_mlp),
+                        (hi - lo) as i64,
+                        h as i32,
+                        0,
+                        stream,
+                    )?;
+                }
+            }
+            start = end;
+        }
+        Ok(())
     }
 
     /// Record all GPU kernel/cuBLASLt operations for one MiniMax-H3 `MiniMaxH3TransformerBlock`
@@ -2449,7 +3096,7 @@ pub mod gpu {
             cublas.linear_bf16(
                 input_base + row_off,
                 w_ff0,
-                scratch.ff_gate_up.ptr(),
+                scratch.ff_gate_up_ptr(),
                 n,
                 2 * ff,
                 h,
@@ -2458,9 +3105,9 @@ pub mod gpu {
             )?;
             // Diffusers SwiGLU: `x1, gate = proj(x).chunk(2, dim=-1); return x1 * silu(gate)` (`gate_first = false`).
             ops.silu_mul_bf16(
-                scratch.ff_gate_up.ptr(),
+                scratch.ff_gate_up_ptr(),
                 None,
-                scratch.ff_mid.ptr(),
+                scratch.ff_mid_ptr(),
                 n as i64,
                 ff as i32,
                 (2 * ff) as i64,
@@ -2469,7 +3116,7 @@ pub mod gpu {
                 stream,
             )?;
             cublas.linear_bf16(
-                scratch.ff_mid.ptr(),
+                scratch.ff_mid_ptr(),
                 w_ff2,
                 output_base + row_off,
                 n,
