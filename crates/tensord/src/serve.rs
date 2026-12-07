@@ -565,13 +565,13 @@ fn reach(listener: &std::net::TcpListener, port: Option<u16>, provider: Option<&
 }
 
 /// A shared machine and its executors under one memory limit the kernel keeps: varena's host
-/// number (`varena_ledger::host::machine`), below what this computer's other programs need;
+/// number (`varena::ledger::host::machine`), below what this computer's other programs need;
 /// the host rule follows it from here. Where the host gives no such cgroup: one warning, and only
 /// the in-process limits hold.
 fn contain(engine: &std::path::Path) {
     use platform::contain;
     let contained = contain::contain(&contain::namespace(engine))
-        .and_then(|root| match contain::follow(varena_ledger::host::machine) {
+        .and_then(|root| match contain::follow(varena::ledger::host::machine) {
             Some(Ok(budget)) => Ok((root, budget)),
             Some(Err(error)) => Err(format!("its limit was not written: {error}")),
             None => Err("not contained".into()),

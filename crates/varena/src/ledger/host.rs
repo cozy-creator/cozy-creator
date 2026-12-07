@@ -44,8 +44,8 @@ pub fn machine(facts: &MachineFacts) -> (u64, u64) {
 fn cozy_held() -> u64 {
     #[cfg(target_os = "linux")]
     {
-        static TABLE: std::sync::OnceLock<Option<crate::Table>> = std::sync::OnceLock::new();
-        TABLE.get_or_init(|| crate::Table::open_host().ok()).as_ref().map_or(0, crate::Table::held)
+        static TABLE: std::sync::OnceLock<Option<super::Table>> = std::sync::OnceLock::new();
+        TABLE.get_or_init(|| super::Table::open_host().ok()).as_ref().map_or(0, super::Table::held)
     }
     #[cfg(not(target_os = "linux"))]
     0
@@ -111,4 +111,76 @@ pub fn budget() -> Budget {
         (computer - reserve, 0)
     };
     Budget { total, held, charged: memory.charged, headroom, reserve }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_room_and_cache() {
+        let b = Budget {
+            total: 32 * GIB as i64,
+            held: 10 * GIB as i64,
+            charged: 14 * GIB as i64,
+            headroom: 2 * GIB as i64,
+            reserve: 4 * GIB as i64,
+        };
+        assert_eq!(b.room(), 20 * GIB as i64);
+        assert_eq!(b.cache(), 18 * GIB as i64);
+
+        let over = Budget { total: 8 * GIB as i64, held: 9 * GIB as i64, charged: 10 * GIB as i64, headroom: GIB as i64, reserve: 0 };
+        assert_eq!(over.room(), -2 * GIB as i64);
+        assert_eq!(over.cache(), -2 * GIB as i64);
+    }
+
+    #[test]
+    fn admission_unbounded_when_unreadable() {
+        assert_eq!(admission(&Budget::default()), i64::MAX);
+        assert_eq!(admission(&Budget { total: -1, held: 100, charged: 100, headroom: 10, reserve: 0 }), i64::MAX);
+    }
+
+    #[test]
+    fn admission_respects_held_and_headroom() {
+        let now = Budget {
+            total: 64 * GIB as i64,
+            held: 50 * GIB as i64,
+            charged: 52 * GIB as i64,
+            headroom: 2 * GIB as i64,
+            reserve: 4 * GIB as i64,
+        };
+        assert!(admission(&now) <= 12 * GIB as i64);
+    }
+
+    #[test]
+    fn reserve_has_expected_clamp_bounds() {
+        let low = reserve(0);
+        let high = reserve(1024 * GIB);
+        assert!(low >= 4 * GIB);
+        assert!(high >= 16 * GIB);
+        assert_eq!(high - low, 12 * GIB);
+    }
+
+    #[test]
+    fn machine_honors_computer_cap_and_own_floor() {
+        let tight = MachineFacts {
+            computer: 8 * GIB,
+            outside: 2 * GIB,
+            held: 1 * GIB,
+            own: 6 * GIB,
+        };
+        let (max, res) = machine(&tight);
+        assert!(res >= 4 * GIB);
+        assert_eq!(max, tight.own + MACHINE_ROOM);
+
+        let roomy = MachineFacts {
+            computer: 64 * GIB,
+            outside: 50 * GIB,
+            held: 10 * GIB,
+            own: 512 << 20,
+        };
+        let (max, res) = machine(&roomy);
+        assert!(max <= roomy.computer.saturating_sub(res));
+        assert!(max >= roomy.own + MACHINE_ROOM);
+    }
 }

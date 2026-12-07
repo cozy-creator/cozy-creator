@@ -661,7 +661,7 @@ impl PyNoCapture {
 #[pyfunction]
 fn _varena_host_room(py: Python<'_>) -> i64 {
     #[cfg(feature = "store")]
-    return py.detach(|| host::room(&varena_ledger::host::budget()));
+    return py.detach(|| host::room(&varena::ledger::host::budget()));
     #[cfg(not(feature = "store"))]
     {
         let _ = py;

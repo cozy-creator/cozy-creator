@@ -8,7 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use varena_ledger::{Donor, Look, Recovery, Row, Table};
+use crate::ledger::{Donor, Look, Recovery, Row, Table};
 
 /// How long an ask waits on peers that have stopped answering.
 const PEER_WAIT: Duration = Duration::from_secs(2);
@@ -241,17 +241,17 @@ fn expect(device: i32, boundary: Boundary) -> (usize, usize) {
         (expected.uuid, expected.context, expected.set, own, first, learned)
     };
     if let Boundary::End(..) = boundary && let Some(set) = set {
-        let _ = varena_ledger::held_out_of_books(&uuid, set, own as u64);
+        let _ = crate::ledger::held_out_of_books(&uuid, set, own as u64);
         // Never record 0-byte growth: another path in this process may have already loaded the shared
         // library, and writing "0" would suppress cold-process room when this path runs first.
         if let Some((work, growth)) = learned && growth > 0 {
-            let _ = varena_ledger::grew_first(&uuid, first_key(set, work), growth as u64);
+            let _ = crate::ledger::grew_first(&uuid, first_key(set, work), growth as u64);
         }
     }
-    let most = set.and_then(|set| varena_ledger::out_of_books(&uuid, set));
+    let most = set.and_then(|set| crate::ledger::out_of_books(&uuid, set));
     let held = most.map_or(context, |most| (most as usize).saturating_sub(own));
     let loading = first.iter()
-        .map(|work| set.and_then(|set| varena_ledger::first_growth(&uuid, first_key(set, *work))).map_or(context, |grew| grew as usize))
+        .map(|work| set.and_then(|set| crate::ledger::first_growth(&uuid, first_key(set, *work))).map_or(context, |grew| grew as usize))
         .max().unwrap_or(0);
     let room = held.max(loading);
     gpu.expect_driver(room, measured.unwrap_or(0), context, most.map_or(0, |most| most as usize));

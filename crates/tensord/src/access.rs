@@ -544,7 +544,7 @@ impl Fetch {
         }
         let call = Arc::downgrade(self);
         let live = move || call.upgrade().is_some_and(|call| !call.stop.is_cancelled());
-        crate::stage::start(self.store(), chunks, |_| varena_ledger::host::budget().cache(), live, false, |_| {});
+        crate::stage::start(self.store(), chunks, |_| varena::ledger::host::budget().cache(), live, false, |_| {});
     }
 
     pub(crate) fn ready(&self) -> Ready {

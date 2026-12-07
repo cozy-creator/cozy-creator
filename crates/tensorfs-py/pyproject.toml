@@ -41,6 +41,10 @@ Issues = "https://github.com/cozy-creator/cozy-creator/issues"
 manifest-path = "Cargo.toml"
 module-name = "tensorfs._ext"
 python-source = "python"
+# `varena` emits both `dylib` and `rlib` so standalone CPU binaries (`cozy`, `tfs`) can statically
+# link `varena::ledger`. The Python extension MUST dynamically link `libvarena.so` so every
+# frontend in the process (Python + C/Rust ABI clients) shares one device registry.
+rustc-args = ["-C", "prefer-dynamic"]
 # Dependencies are included explicitly with their canonical SONAME. Automatic repair
 # must not rename the process-wide allocator and create a second instance.
 auditwheel = "skip"

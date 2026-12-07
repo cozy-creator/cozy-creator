@@ -6,14 +6,14 @@
 //!
 //! The workspace's FFI lives here: only its boundary files allow `unsafe`.
 //!
-//! Every seam is behind the default `seams` feature but [`signal`], which varena links alone.
+//! Every seam is behind the default `seams` feature except [`signal`] and [`contain::host_memory`] /
+//! [`contain::MachineFacts`], which varena links without pulling in NVML or other OS seams.
 #![deny(unsafe_code, clippy::undocumented_unsafe_blocks)]
 #![deny(unreachable_pub)]
 use std::{fmt, io, path::PathBuf};
 
 #[cfg(feature = "seams")]
 pub mod alarm;
-#[cfg(feature = "seams")]
 pub mod contain;
 #[cfg(feature = "seams")]
 pub mod durable;

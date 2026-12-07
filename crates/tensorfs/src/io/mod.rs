@@ -517,7 +517,7 @@ impl Cold {
 /// How each copy reads (`Cold`, O_DIRECT only where `opts.direct` allows), judged once a read,
 /// never per piece. Every copy reads through the page cache while it could hold this read's
 /// missing bytes once the clean cache it holds now gives way, within what the machine's one host
-/// admission leaves (`varena_ledger::host::admission`: never what it has promised to pins), so
+/// admission leaves (`varena::ledger::host::admission`: never what it has promised to pins), so
 /// weights read again (a fresh executor, a paged step) or staged ahead come from memory. Judged by memory nothing holds, a cache full of older bytes sent every
 /// later read past it: H3's text encoder in a fresh executor read 9.6 GB of 26.4 again from disk
 /// (cl-1318). Past the room, memory pinned and held leaves the cache nowhere to keep them: a copy
@@ -553,7 +553,7 @@ fn cold(copies: &[Copy], opts: &ReadOpts) -> Vec<Cold> {
         None => copies[i].dst.len() as u64,
     };
     let need: u64 = (0..copies.len()).map(missing).sum();
-    let past = need > 0 && varena_ledger::host::admission(&varena_ledger::host::budget()) < i64::try_from(need).unwrap_or(i64::MAX);
+    let past = need > 0 && varena::ledger::host::admission(&varena::ledger::host::budget()) < i64::try_from(need).unwrap_or(i64::MAX);
     if !past {
         return vec![Cold::Cached; copies.len()];
     }

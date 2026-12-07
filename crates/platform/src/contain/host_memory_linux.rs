@@ -55,6 +55,7 @@ pub(super) fn stall() -> super::Stall {
 }
 
 /// The sum of `names`' counts in a `memory.events`.
+#[cfg(feature = "seams")]
 pub(crate) fn events(text: &str, names: &[&str]) -> u64 {
     text.lines()
         .filter_map(|line| line.split_once(' '))

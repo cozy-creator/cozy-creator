@@ -737,7 +737,7 @@ impl Recovery {
         #[cfg(target_os = "linux")]
         {
             let limit = *self.deadline.get_or_insert_with(|| Instant::now() + RECOVERY_BUDGET);
-            if crate::cooperative::recover(device, bytes, limit) == varena_ledger::Recovery::Retry {
+            if crate::cooperative::recover(device, bytes, limit) == crate::ledger::Recovery::Retry {
                 self.deadline = None;
             } else {
                 self.peers_done = true;

@@ -8,7 +8,7 @@
 //! first fill reads onto the card alone (nothing says it is read again), and is pinned at idle.
 //!
 //! Pinned pages are memory the kernel cannot take back. The tier is a client of varena's host
-//! number (`varena_ledger::host`): its room is what that number leaves, clean page cache counted
+//! number (`varena::ledger::host`): its room is what that number leaves, clean page cache counted
 //! as reclaimable. Every executor's tiers share the host through its ledger page (`host`): idle
 //! ones give pages back to a call that is short. On a person's computer nothing pins while the
 //! host stalls on memory, and the headroom doubles.
@@ -25,7 +25,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use platform::contain::host_memory;
-use varena_ledger::host::{Budget, budget};
+use varena::ledger::host::{Budget, budget};
 use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyDict};
 use tensorfs::io::cuda::HostPin;
 use tensorfs::io::source::{Item, ItemSource, Source as Store};

@@ -1,4 +1,5 @@
 //! Containment scopes exist only on Linux so far (cgroup v2 or a process-tree token).
+use super::MachineFacts;
 use crate::{Error, Result, Seam};
 
 #[derive(Debug)]
@@ -76,15 +77,6 @@ pub struct Budget {
 /// Only Linux contains a machine in a cgroup of its own.
 pub fn contain(_: &str) -> std::result::Result<std::path::PathBuf, String> {
     Err("no cgroup v2 on this system".into())
-}
-
-/// What the kernel accounts for a contained machine; never read here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MachineFacts {
-    pub computer: u64,
-    pub outside: u64,
-    pub held: u64,
-    pub own: u64,
 }
 
 pub fn follow(_: impl FnOnce(&MachineFacts) -> (u64, u64)) -> Option<std::io::Result<Budget>> {

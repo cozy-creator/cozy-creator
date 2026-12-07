@@ -1,4 +1,4 @@
-//! This process's row in the host's ledger page (`varena_ledger::Table::open_host`): one owner of
+//! This process's row in the host's ledger page (`varena::ledger::Table::open_host`): one owner of
 //! host bytes across every executor of the machine, by the GPU page's protocol. What a process
 //! holds there is its tiers' pinned pages. In no request all of it is idle: a process in a request
 //! that is short asks, idle tiers give pages back, and TensorD ends an idle process when that is
@@ -12,7 +12,7 @@ mod imp {
     use platform::contain::host_pressure::{HostMode, Pressure};
     use std::sync::{Arc, Condvar, Mutex, Once};
     use std::time::{Duration, Instant};
-    use varena_ledger::{Donor, Look, Recovery, Row, Table};
+    use varena::ledger::{Donor, Look, Recovery, Row, Table};
 
     /// How long an ask waits on peers that have stopped answering.
     const PEER_WAIT: Duration = Duration::from_secs(2);
@@ -259,22 +259,22 @@ pub(super) fn ask_idle(bytes: u64) -> bool {
     }
 }
 
-/// What `admit` asks against, for one reading of the number: `varena_ledger::host::admission`, the
+/// What `admit` asks against, for one reading of the number: `varena::ledger::host::admission`, the
 /// number TensorFS's reads keep their page cache within too. A CPU executor's weights draw on the
 /// same room (`varena.host_room`, var-027).
-pub(super) fn room(now: &varena_ledger::host::Budget) -> i64 {
-    varena_ledger::host::admission(now)
+pub(super) fn room(now: &varena::ledger::host::Budget) -> i64 {
+    varena::ledger::host::admission(now)
 }
 
 /// The machine's one host admission (var-030 W5), for `bytes` more host memory this process will pin
 /// (varena's last resort, the Runtime's pinned wholes, a shared result mapping): what the number leaves
-/// (`varena_ledger::host::budget`: the tightest limit on this process's path, as TensorD enforces it)
+/// (`varena::ledger::host::budget`: the tightest limit on this process's path, as TensorD enforces it)
 /// past every executor's holdings (the kernel's charge, or the host page's sum where that is more) and
 /// the headroom. Short of it, idle executors give pages back, then this process's own tiers, whose
 /// pages the store fills again; still short, what it lacked, before the kernel would end anything.
 /// Unreadable figures admit it: only the pin itself can refuse then.
 pub(super) fn admit(bytes: u64) -> Result<(), varena::HostShort> {
-    use varena_ledger::host::{Budget, budget};
+    use varena::ledger::host::{Budget, budget};
     let want = i64::try_from(bytes).unwrap_or(i64::MAX);
     let short = |now: &Budget| u64::try_from(want - room(now)).unwrap_or(0);
     let mut now = budget();

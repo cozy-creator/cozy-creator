@@ -6,7 +6,7 @@
 //! A shared machine is also contained ([`contain`]): it and its executors in one cgroup with a
 //! memory limit the kernel enforces, so a run that outgrows the computer is killed inside it. The
 //! limit is varena's number ([`follow`]); this only applies it.
-use super::{Stuck, TOKEN_ENV};
+use super::{MachineFacts, Stuck, TOKEN_ENV};
 use super::host_memory::{available_outside, computer, events, number};
 use crate::process::{Birth, Exact, State, gone, in_kernel};
 use rustix::{
@@ -38,7 +38,7 @@ struct Contained {
 const MOVED: u64 = 64 << 20;
 
 /// What a contained machine and its executors may use, as last written to their cgroup: varena's
-/// number (`varena_ledger::host::machine`).
+/// number (`varena::ledger::host::machine`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Budget {
     /// `memory.max`: past it, the kernel takes the machine's page cache back, then kills inside
@@ -237,20 +237,6 @@ pub fn contain(namespace: &str) -> std::result::Result<PathBuf, String> {
     }
     let _ = CONTAINED.set(Contained { root: root.clone(), written: Mutex::new(None) });
     Ok(root)
-}
-
-/// What the kernel accounts for a contained machine, for varena to size its limit from
-/// (`varena_ledger::host::machine`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MachineFacts {
-    /// The computer: physical memory, or less where a limit above the machine's own is.
-    pub computer: u64,
-    /// What it has available outside the machine's cgroups.
-    pub outside: u64,
-    /// What the machine and its executors hold that the kernel cannot take back (page cache aside).
-    pub held: u64,
-    /// What the machine's own processes use (`machine/memory.current`).
-    pub own: u64,
 }
 
 /// Applies varena's number to a contained machine's cgroup: `size` turns what the kernel accounts

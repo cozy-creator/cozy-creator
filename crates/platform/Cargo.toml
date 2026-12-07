@@ -45,6 +45,9 @@ libc = { workspace = true, optional = true }
 # use-libc-auxv: page size and clock ticks from getauxval, so they need no /proc.
 rustix = { workspace = true, features = ["event", "fs", "net", "param", "process", "thread", "time", "use-libc-auxv"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Wdk_System_SystemInformation",
