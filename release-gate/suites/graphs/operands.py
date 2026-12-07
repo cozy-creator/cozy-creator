@@ -31,6 +31,11 @@ try:
     torch.cuda.set_device(device)
     if case == "escape":
         from cozy_runtime import graphs
+        from cozy_runtime.author._context import Device, place
+
+        # Standalone operands.py runs outside Executor, so place the CUDA device explicitly;
+        # otherwise cozy_runtime.graphs bypasses every call with guard="off CUDA".
+        place(Device("cuda", device))
 
         # (1) Live eager working tensor is never reused or overwritten across empty_cache + allocations.
         kept = torch.arange(1 << 20, dtype=torch.float32, device="cuda")
@@ -87,9 +92,15 @@ try:
         with torch.inference_mode():
             for step in range(4):
                 outs.append(float(net(torch.ones((1, 16), device="cuda"), cache).item()))
-        # Prompt rows (0..4) must stay 1.0, never zeroed by an aborted capture.
-        nested_ok = outs == [80.0, 96.0, 112.0, 128.0] and bool(
-            torch.all(cache.layers[0].keys[:4] == 1.0)
+        # Prompt rows (0..4) must stay 1.0, never zeroed by an aborted capture, and the call
+        # must actually enter graphs (never silently bypassed via guard="off CUDA").
+        net_desc = graphs.describe(net)
+        net_calls = cast(dict[str, int], net_desc.get("calls", {}))
+        nested_ok = (
+            outs == [80.0, 96.0, 112.0, 128.0]
+            and bool(torch.all(cache.layers[0].keys[:4] == 1.0))
+            and "guard" not in net_calls
+            and net_desc.get("capture_attempts") == 0
         )
         graphs.release(torch, net)
 
@@ -109,7 +120,14 @@ try:
             x_nc = torch.ones((16,), device="cuda")
             _ = nc_net(x_nc)
             _ = nc_net(x_nc)
-        nonclonable_ok = graphs.describe(nc_net)["capture_attempts"] == 0
+        nc_desc = graphs.describe(nc_net)
+        nc_calls = cast(dict[str, int], nc_desc.get("calls", {}))
+        nc_why = cast(dict[str, str], nc_desc.get("why", {}))
+        nonclonable_ok = (
+            "guard" not in nc_calls
+            and nc_desc.get("capture_attempts") == 0
+            and any("output is not a tensor tree" in reason for reason in nc_why.values())
+        )
         graphs.release(torch, nc_net)
 
         stashed: list[torch.Tensor] = []
