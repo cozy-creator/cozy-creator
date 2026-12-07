@@ -849,7 +849,7 @@ impl Zygote {
     }
     /// Atomically takes the parent out for termination if it is `Ready` and has no live child,
     /// transitioning directly to `Off` while holding `self.state` so no concurrent `fork()` can
-    /// attach a child whose `PR_SET_PDEATHSIG(SIGKILL)` would fire on teardown.
+    /// attach a child whose parent-death `SIGKILL` (`platform::process::die_with_parent`) would fire on teardown.
     fn take_if_childless(&self) -> Option<Box<DeviceExecutor>> {
         let mut state = self.state.lock().unwrap();
         if !matches!(*state, ZygoteState::Ready(_)) {
