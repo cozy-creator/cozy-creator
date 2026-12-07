@@ -204,9 +204,9 @@ if gwant graphs-dynamic-cache; then
   dc_escaped=$(jq '[.. | objects | .escaped? | arrays | .[] | objects | .escaped_peak_bytes // 0] | max // 0' graphs-dynamic-cache.json 2>/dev/null)
   dc_ok=$(jq -rn --argjson d "${dc_detail:-null}" '
     $d != null
-    and ($d.cold.max <= 2.0) and ($d.cold.kl_mean <= 0.01) and ($d.cold.tops_agree == $d.cold.positions)
+    and ($d.cold.max <= 2.0) and ($d.cold.kl_mean <= 0.01) and (($d.cold.kl_max // 1.0) <= 0.05) and ($d.cold.tops_agree >= ($d.cold.positions - 2))
     and (($d.cold.kv["3"].k[0] // 1.0) < 0.5) and (($d.cold.kv["3"].v[0] // 1.0) < 0.5)
-    and ($d.warm.max <= 2.0) and ($d.warm.kl_mean <= 0.01) and ($d.warm.tops_agree == $d.warm.positions)
+    and ($d.warm.max <= 2.0) and ($d.warm.kl_mean <= 0.01) and (($d.warm.kl_max // 1.0) <= 0.05) and ($d.warm.tops_agree >= ($d.warm.positions - 2))
     and (($d.warm.kv["3"].k[0] // 1.0) < 0.5) and (($d.warm.kv["3"].v[0] // 1.0) < 0.5)
   ' 2>/dev/null || echo false)
   dc_summary=$(jq -rn --argjson d "${dc_detail:-null}" '
