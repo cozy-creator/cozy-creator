@@ -890,6 +890,25 @@ __global__ void euler_step_bf16_kernel(
     x[idx] = f32_to_bf16(xv + delta);
 }
 
+// ============================================================================
+// 10. In-place row-broadcast bias add: y[r, c] = bf16(float(y[r, c]) + float(bias[c]))
+// ============================================================================
+
+__global__ void add_bias_bf16_kernel(
+    __nv_bfloat16* __restrict__ y,
+    const __nv_bfloat16* __restrict__ bias,
+    int64_t rows,
+    int dim) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = rows * static_cast<int64_t>(dim);
+    if (idx >= total) {
+        return;
+    }
+    const int col = static_cast<int>(idx % dim);
+    const float v = bf16_to_f32(y[idx]) + bf16_to_f32(bias[col]);
+    y[idx] = f32_to_bf16(v);
+}
+
 }  // namespace
 }  // namespace ember
 
@@ -1236,6 +1255,26 @@ int ember_euler_step_bf16(
         static_cast<const __nv_bfloat16*>(pred),
         dt,
         count);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ember_add_bias_bf16(
+    void* y,
+    const void* bias,
+    int64_t rows,
+    int dim,
+    cudaStream_t stream) {
+    if (rows <= 0 || dim <= 0 || bias == nullptr) {
+        return static_cast<int>(cudaSuccess);
+    }
+    const int64_t total = rows * static_cast<int64_t>(dim);
+    constexpr int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
+    ember::add_bias_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+        static_cast<__nv_bfloat16*>(y),
+        static_cast<const __nv_bfloat16*>(bias),
+        rows,
+        dim);
     return static_cast<int>(cudaGetLastError());
 }
 

@@ -78,6 +78,21 @@ impl SmArch {
         }
     }
 
+    /// Map a numeric CUDA compute capability (`major * 10 + minor`) to [`SmArch`].
+    pub fn from_sm_code(code: u32) -> Option<Self> {
+        match code {
+            80 => Some(Self::Sm80),
+            86 => Some(Self::Sm86),
+            89 => Some(Self::Sm89),
+            90 => Some(Self::Sm90),
+            100 => Some(Self::Sm100),
+            103 => Some(Self::Sm103),
+            120 => Some(Self::Sm120),
+            121 => Some(Self::Sm121),
+            _ => None,
+        }
+    }
+
     pub fn supports_wgmma(self) -> bool {
         matches!(self, Self::Sm90)
     }
@@ -88,6 +103,35 @@ impl SmArch {
 
     pub fn supports_blackwell_fp4(self) -> bool {
         matches!(self, Self::Sm120 | Self::Sm121)
+    }
+
+    /// Whether `--attn-backend auto` should prefer runtime-loaded cuDNN 9 Flash SDPA
+    /// (Hopper `sm_90` WGMMA FA3: 3.4x faster; Blackwell `sm_100`/`sm_103` `tcgen05` UMMA:
+    /// 5.8x–6.0x faster) over Ember's portable SM80 PTX MMA FA2 kernel (which already beats
+    /// PyTorch/cuDNN on RTX 5090 `sm_120`).
+    pub fn prefers_cudnn_sdpa(self) -> bool {
+        matches!(self, Self::Sm90 | Self::Sm100 | Self::Sm103)
+    }
+
+    /// Whether `--lane auto` should enable SM80 `int8.convrot` (`mma.sync`) linear GEMMs.
+    ///
+    /// Real-silicon findings:
+    /// - On RTX 4090 (`sm_89`) and RTX 5090 (`sm_120`), `int8.convrot` is 2.02x–2.85x faster than BF16.
+    /// - On datacenter Blackwell B200/B300 (`sm_100`/`sm_103`), legacy SM80 `int8.convrot` is 1.73x
+    ///   SLOWER than dense `tcgen05` UMMA BF16 cuBLASLt, so `--lane auto` prefers dense BF16.
+    pub fn prefers_sm80_int8_convrot(self) -> bool {
+        !self.supports_tcgen05()
+    }
+
+    /// Preferred default quantization lane for `--lane auto` on this GPU architecture.
+    pub fn preferred_auto_lane(self, int8_available: bool) -> QuantLane {
+        if self.supports_tcgen05() {
+            QuantLane::Bf16
+        } else if int8_available {
+            QuantLane::Int8ConvRot
+        } else {
+            QuantLane::Bf16
+        }
     }
 
     /// Canonical per-SM C-ABI sidecar shared library file name loaded at runtime via `libloading`
@@ -431,10 +475,23 @@ impl KernelRegistry {
     }
 
     /// Select the fastest supported linear GEMM kernel for `(arch, lane)`.
+    ///
+    /// Real-silicon policy: on datacenter Blackwell (`Sm100`/`Sm103`, `tcgen05` UMMA),
+    /// dense BF16 cuBLASLt (`gemm.cublaslt_dense`) is preferred over legacy SM80 `int8.convrot`
+    /// (which measured 1.73x slower on B200), whereas `Sm89`/`Sm120` prefer `int8.convrot` / NVFP4.
     pub fn select_linear(&self, arch: SmArch, lane: QuantLane) -> Result<&'static KernelDescriptor> {
+        if arch.supports_tcgen05()
+            && lane == QuantLane::Int8ConvRot
+            && let Some(desc) = self
+                .descriptors
+                .iter()
+                .find(|d| d.id == "gemm.cublaslt_dense" && d.supports_arch(arch))
+        {
+            return Ok(desc);
+        }
         let preferred_ids: &[&str] = match lane {
             QuantLane::Int8ConvRot => {
-                if arch.supports_wgmma() || arch.supports_tcgen05() {
+                if arch.supports_wgmma() {
                     &["gemm.int8_convrot_tma", "gemm.int8_convrot_mma_sync"]
                 } else {
                     &["gemm.int8_convrot_mma_sync", "gemm.int8_convrot_tma"]
@@ -477,6 +534,9 @@ impl KernelRegistry {
             &["attn.sage3_fp4", "attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
         } else if arch.supports_wgmma() {
             &["attn.fa3_hopper", "attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
+        } else if arch.supports_tcgen05() {
+            // Datacenter Blackwell B200/B300: cuDNN 9 tcgen05 UMMA SDPA (~1,450–1,505 TF).
+            &["attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
         } else if matches!(
             lane,
             QuantLane::Bf16 | QuantLane::Fp16 | QuantLane::Fp8Tensorwise
@@ -639,5 +699,52 @@ mod tests {
         }
         assert!(SmArch::Sm100.supports_tcgen05());
         assert!(SmArch::Sm103.supports_tcgen05());
+    }
+
+    #[test]
+    fn sm100_b200_vs_sm120_rtx5090_lane_and_attention_preferences() {
+        let reg = KernelRegistry::native_inventory();
+
+        // B200 / B300 (tcgen05 UMMA): prefer dense BF16 cuBLASLt over legacy SM80 int8.convrot,
+        // and prefer cuDNN 9 tcgen05 UMMA SDPA.
+        for arch in [SmArch::Sm100, SmArch::Sm103] {
+            assert!(!arch.prefers_sm80_int8_convrot());
+            assert_eq!(arch.preferred_auto_lane(true), QuantLane::Bf16);
+            assert!(arch.prefers_cudnn_sdpa());
+            assert_eq!(
+                reg.select_linear(arch, QuantLane::Int8ConvRot).unwrap().id,
+                "gemm.cublaslt_dense"
+            );
+            assert_eq!(
+                reg.select_linear(arch, QuantLane::Fp8Rowwise).unwrap().id,
+                "gemm.fp8_rowwise"
+            );
+            assert_eq!(
+                reg.select_attention(arch, QuantLane::Bf16).unwrap().id,
+                "attn.fa2_cudnn_sdpa"
+            );
+        }
+
+        // RTX 4090 (sm_89) & RTX 5090 (sm_120): prefer int8.convrot / NVFP4, and keep portable
+        // PTX MMA FA2 (non-cuDNN) in auto mode.
+        for arch in [SmArch::Sm89, SmArch::Sm120] {
+            assert!(arch.prefers_sm80_int8_convrot());
+            assert_eq!(arch.preferred_auto_lane(true), QuantLane::Int8ConvRot);
+            assert!(!arch.prefers_cudnn_sdpa());
+            assert_eq!(
+                reg.select_linear(arch, QuantLane::Int8ConvRot).unwrap().id,
+                "gemm.int8_convrot_mma_sync"
+            );
+        }
+        assert_eq!(
+            reg.select_linear(SmArch::Sm120, QuantLane::Nvfp4)
+                .unwrap()
+                .id,
+            "gemm.svdq_nvfp4"
+        );
+        // Hopper H200 (sm_90): prefers cuDNN 9 WGMMA FA3 SDPA.
+        assert!(SmArch::Sm90.prefers_cudnn_sdpa());
+        assert_eq!(SmArch::from_sm_code(100), Some(SmArch::Sm100));
+        assert_eq!(SmArch::from_sm_code(120), Some(SmArch::Sm120));
     }
 }

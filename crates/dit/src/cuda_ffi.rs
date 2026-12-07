@@ -1054,6 +1054,15 @@ impl CudaBlockGraphRuntime {
         self.driver.mem_info()
     }
 
+    /// Query CUDA SM compute capability (`major * 10 + minor`) for `device_ordinal`
+    /// without creating or retaining a primary CUDA context (safe before `varena::activate`).
+    pub fn query_device_sm_code(device_ordinal: c_int) -> Result<u32> {
+        let driver = CudaDriver::load()?;
+        let device = driver.device_get(device_ordinal)?;
+        let (major, minor) = driver.device_compute_capability(device)?;
+        Ok((major * 10 + minor) as u32)
+    }
+
     /// Query compute capability as `major * 10 + minor` (e.g. `89` for RTX 4090).
     pub fn sm_code(&self) -> Result<u32> {
         let (major, minor) = self.driver.device_compute_capability(self.device)?;
@@ -2155,6 +2164,200 @@ impl EmberKernelOps {
         self.sidecar.int8_rotate_quantize.is_some() && self.sidecar.int8_mma_sync_gemm.is_some()
     }
 
+    /// Whether runtime-loaded cuDNN 9 Flash SDPA is available on the current CUDA device.
+    pub fn cudnn_sdpa_available(&self) -> bool {
+        self.sidecar.cudnn.is_some_and(|c| {
+            // SAFETY: Zero-arg pure C probe in `ember_cudnn.cu` (`dlopen("libcudnn.so.9")`).
+            unsafe { (c.sdpa_available)() != 0 }
+        })
+    }
+
+    /// Whether runtime-loaded cuDNN 9 Tensor Core BF16 Conv2d is available on the current CUDA device.
+    pub fn cudnn_conv2d_available(&self) -> bool {
+        self.sidecar.cudnn.and_then(|c| c.conv2d_available).is_some_and(|f| {
+            // SAFETY: Zero-arg pure C probe in `ember_cudnn.cu`.
+            unsafe { f() != 0 }
+        })
+    }
+
+    /// Pre-build and cache a cuDNN 9 Composite SDPA execution plan OUTSIDE CUDA Graph capture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cudnn_sdpa_prepare(
+        &self,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+    ) -> Result<()> {
+        let cudnn = self.sidecar.cudnn.ok_or_else(|| {
+            Error::Kernel("loaded sidecar does not export ember_cudnn_sdpa_* symbols".into())
+        })?;
+        // SAFETY: Validated positive shape/stride metadata for plan caching outside capture.
+        check_cu("ember_cudnn_sdpa_prepare", unsafe {
+            (cudnn.sdpa_prepare)(
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+            )
+        })
+    }
+
+    /// Run cuDNN 9 Flash SDPA (`sm_90` WGMMA FA3 / `sm_100`/`sm_103` `tcgen05` UMMA),
+    /// falling back seamlessly to `ember_flash_sdpa_bf16` whenever cuDNN 9 is unavailable
+    /// or declines the shape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cudnn_sdpa_bf16(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if let Some(cudnn) = self.sidecar.cudnn {
+            // SAFETY: Caller supplies valid Q/K/V/O device buffers matching sequence lengths & strides.
+            let rc = unsafe {
+                (cudnn.sdpa_bf16)(
+                    q as *const c_void,
+                    k as *const c_void,
+                    v as *const c_void,
+                    out as *mut c_void,
+                    batch,
+                    heads,
+                    seq_q,
+                    seq_k,
+                    head_dim,
+                    q_seq_stride,
+                    k_seq_stride,
+                    v_seq_stride,
+                    o_seq_stride,
+                    scale,
+                    stream.raw(),
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+        }
+        self.flash_sdpa_bf16(
+            q,
+            k,
+            v,
+            out,
+            batch,
+            heads,
+            seq_q,
+            seq_k,
+            head_dim,
+            q_seq_stride,
+            k_seq_stride,
+            v_seq_stride,
+            o_seq_stride,
+            scale,
+            stream,
+        )
+    }
+
+    /// Run cuDNN 9 Tensor Core BF16 NCHW Conv2d (`CUDNN_TENSOR_OP_MATH` / `IMPLICIT_PRECOMP_GEMM`).
+    /// Returns `Err` if cuDNN 9 CNN is unavailable or declines the shape so callers fall back
+    /// cleanly to strip-tiled `im2col + CublasLt`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cudnn_conv2d_bf16(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        n: i32,
+        c_in: i32,
+        h_in: i32,
+        w_in: i32,
+        c_out: i32,
+        kh: i32,
+        kw: i32,
+        stride_h: i32,
+        stride_w: i32,
+        pad_h: i32,
+        pad_w: i32,
+        dilation_h: i32,
+        dilation_w: i32,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self
+            .sidecar
+            .cudnn
+            .and_then(|c| c.conv2d_bf16)
+            .ok_or_else(|| {
+                Error::Kernel("loaded sidecar does not export ember_cudnn_conv2d_bf16".into())
+            })?;
+        // SAFETY: Caller supplies valid NCHW BF16 `x`, `w`, `y` and scratch `workspace` on `stream`.
+        check_cu("ember_cudnn_conv2d_bf16", unsafe {
+            func(
+                x as *const c_void,
+                w as *const c_void,
+                y as *mut c_void,
+                n,
+                c_in,
+                h_in,
+                w_in,
+                c_out,
+                kh,
+                kw,
+                stride_h,
+                stride_w,
+                pad_h,
+                pad_w,
+                dilation_h,
+                dilation_w,
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// In-place row-broadcast BF16 bias add: `y[r, c] += bias[c]`.
+    pub fn add_bias_bf16(
+        &self,
+        y: CuDevicePtr,
+        bias: CuDevicePtr,
+        rows: i64,
+        dim: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew.add_bias_bf16.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export ember_add_bias_bf16; rebuild with crates/kernels/scripts/build_sidecar.sh"
+                    .into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid BF16 device buffers `y[rows, dim]` and `bias[dim]`.
+        check_cu("ember_add_bias_bf16", unsafe {
+            func(y as *mut c_void, bias as *const c_void, rows, dim, stream.raw())
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn rms_norm_bf16(
         &self,
@@ -2578,6 +2781,7 @@ pub mod varena_bridge {
         lock: Mutex<()>,
         staging: Mutex<Option<PinnedHostBuf>>,
         async_enabled: AtomicBool,
+        ahead_enabled: AtomicBool,
         h2d_bytes_moved: AtomicU64,
     }
 
@@ -2602,6 +2806,7 @@ pub mod varena_bridge {
                 lock: Mutex::new(()),
                 staging: Mutex::new(staging),
                 async_enabled: AtomicBool::new(false),
+                ahead_enabled: AtomicBool::new(false),
                 h2d_bytes_moved: AtomicU64::new(0),
             })
         }
@@ -2615,6 +2820,19 @@ pub mod varena_bridge {
 
         pub fn is_async_enabled(&self) -> bool {
             self.async_enabled.load(Ordering::Acquire)
+        }
+
+        /// Toggle background `varena-ahead` lookahead prefetching (`Source::ahead`).
+        ///
+        /// Keep `false` during step-0 CUDA graph capture (preventing background producer threads
+        /// from racing with `varena::enter_capture` on large blocks) and under strict single-slot
+        /// streaming (`<= 6.25 GiB` cap with `> 512 MiB` blocks).
+        pub fn set_ahead_enabled(&self, enabled: bool) {
+            self.ahead_enabled.store(enabled, Ordering::Release);
+        }
+
+        pub fn is_ahead_enabled(&self) -> bool {
+            self.ahead_enabled.load(Ordering::Acquire)
         }
 
         /// Total H2D bytes transferred through this upload context.

@@ -57,8 +57,8 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     sidecar: Option<PathBuf>,
 
-    /// Attention backend for `--bench-flux2` (`fa2` SM80+ PTX MMA FlashAttention-2, or `scalar` FP32 reference).
-    #[arg(long = "attn-backend", default_value = "fa2")]
+    /// Attention backend for `--bench-flux2` (`auto` = cuDNN 9 on sm_90/100/103 & FA2 on sm_80/86/89/120, `fa2`, `cudnn`, or `scalar`).
+    #[arg(long = "attn-backend", default_value = "auto")]
     attn_backend: String,
 
     /// Weight quantization lane for `--bench-flux2` (`auto`, `bf16`, or `int8`).

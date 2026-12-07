@@ -333,6 +333,53 @@ pub type FnEmberEulerStepBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+pub type FnEmberAddBiasBf16 = unsafe extern "C" fn(
+    y: *mut c_void,
+    bias: *const c_void,
+    rows: i64,
+    dim: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Runtime-loaded cuDNN 9 Flash SDPA / Conv2d availability probe (`1` = ready, `0` = unavailable).
+pub type FnEmberCudnnAvailable = unsafe extern "C" fn() -> c_int;
+
+/// Pre-build and cache a cuDNN 9 Composite SDPA execution plan outside CUDA Graph capture.
+pub type FnEmberCudnnSdpaPrepare = unsafe extern "C" fn(
+    batch: c_int,
+    heads: c_int,
+    seq_q: c_int,
+    seq_k: c_int,
+    head_dim: c_int,
+    q_seq_stride: i64,
+    k_seq_stride: i64,
+    v_seq_stride: i64,
+    o_seq_stride: i64,
+) -> CuResult;
+
+/// Classic cuDNN 9 Tensor Core BF16 NCHW Conv2d forward (`ember_cudnn.cu`).
+pub type FnEmberCudnnConv2dBf16 = unsafe extern "C" fn(
+    x: *const c_void,
+    w: *const c_void,
+    y: *mut c_void,
+    n: c_int,
+    c_in: c_int,
+    h_in: c_int,
+    w_in: c_int,
+    c_out: c_int,
+    kh: c_int,
+    kw: c_int,
+    stride_h: c_int,
+    stride_w: c_int,
+    pad_h: c_int,
+    pad_w: c_int,
+    dilation_h: c_int,
+    dilation_w: c_int,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    stream: CuStream,
+) -> CuResult;
+
 /// Resolved function-pointer table for the BF16 elementwise / norm / RoPE / SDPA / Euler
 /// kernels compiled from `crates/kernels/csrc/ember_elementwise.cu`.
 #[derive(Clone, Copy)]
@@ -347,6 +394,7 @@ pub struct EmberElementwiseBundle {
     pub flash_sdpa_bf16: FnEmberFlashSdpaBf16,
     pub flash_sdpa_bf16_scalar: Option<FnEmberFlashSdpaBf16>,
     pub euler_step_bf16: FnEmberEulerStepBf16,
+    pub add_bias_bf16: Option<FnEmberAddBiasBf16>,
 }
 
 #[cfg(feature = "cuda")]
@@ -382,6 +430,49 @@ impl EmberElementwiseBundle {
                 euler_step_bf16: *lib
                     .get::<FnEmberEulerStepBf16>(b"ember_euler_step_bf16\0")
                     .ok()?,
+                add_bias_bf16: lib
+                    .get::<FnEmberAddBiasBf16>(b"ember_add_bias_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+            })
+        }
+    }
+}
+
+/// Optional runtime-loaded cuDNN 9 Flash SDPA & Tensor Core Conv2d function table
+/// exported by `crates/kernels/csrc/ember_cudnn.cu`.
+#[derive(Clone, Copy)]
+pub struct EmberCudnnBundle {
+    pub sdpa_available: FnEmberCudnnAvailable,
+    pub sdpa_prepare: FnEmberCudnnSdpaPrepare,
+    pub sdpa_bf16: FnEmberFlashSdpaBf16,
+    pub conv2d_available: Option<FnEmberCudnnAvailable>,
+    pub conv2d_bf16: Option<FnEmberCudnnConv2dBf16>,
+}
+
+#[cfg(feature = "cuda")]
+impl EmberCudnnBundle {
+    fn try_from_library(lib: &Library) -> Option<Self> {
+        // SAFETY: All symbols match the exact `extern "C"` signatures in `ember_cudnn.cu`.
+        unsafe {
+            Some(Self {
+                sdpa_available: *lib
+                    .get::<FnEmberCudnnAvailable>(b"ember_cudnn_sdpa_available\0")
+                    .ok()?,
+                sdpa_prepare: *lib
+                    .get::<FnEmberCudnnSdpaPrepare>(b"ember_cudnn_sdpa_prepare\0")
+                    .ok()?,
+                sdpa_bf16: *lib
+                    .get::<FnEmberFlashSdpaBf16>(b"ember_cudnn_sdpa_bf16\0")
+                    .ok()?,
+                conv2d_available: lib
+                    .get::<FnEmberCudnnAvailable>(b"ember_cudnn_conv2d_available\0")
+                    .ok()
+                    .map(|s| *s),
+                conv2d_bf16: lib
+                    .get::<FnEmberCudnnConv2dBf16>(b"ember_cudnn_conv2d_bf16\0")
+                    .ok()
+                    .map(|s| *s),
             })
         }
     }
@@ -395,6 +486,7 @@ impl EmberElementwiseBundle {
 pub struct KernelSidecarBundle {
     _lib: Library,
     pub elementwise: Option<EmberElementwiseBundle>,
+    pub cudnn: Option<EmberCudnnBundle>,
     pub rms_rope: Option<FnCozyRmsRope>,
     pub int8_rotate_quantize: Option<FnCozyInt8RotateQuantize>,
     pub int8_mma_sync_gemm: Option<FnCozyInt8MmaSyncGemm>,
@@ -417,6 +509,7 @@ impl KernelSidecarBundle {
             ))
         })?;
         let elementwise = EmberElementwiseBundle::try_from_library(&lib);
+        let cudnn = EmberCudnnBundle::try_from_library(&lib);
         // SAFETY: Optional symbol lookups matching C-ABI signatures exported from `ember-kernels`.
         let rms_rope = unsafe { lib.get::<FnCozyRmsRope>(b"launch_rms_rope_kernel\0") }
             .ok()
@@ -450,6 +543,7 @@ impl KernelSidecarBundle {
         Ok(Self {
             _lib: lib,
             elementwise,
+            cudnn,
             rms_rope,
             int8_rotate_quantize,
             int8_mma_sync_gemm,

@@ -1133,7 +1133,7 @@ pub mod varena_bind {
         }
 
         fn ahead(&self) -> bool {
-            true
+            self.upload.is_ahead_enabled()
         }
     }
 
@@ -1158,7 +1158,7 @@ pub mod varena_bind {
         }
 
         fn ahead(&self) -> bool {
-            true
+            self.upload.is_ahead_enabled()
         }
     }
 }

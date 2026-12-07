@@ -24,6 +24,35 @@ use crate::{Error, Result};
 /// Windows WDDM TDR safety budget per single `CUgraphExec` launch (well below 2,000 ms TDR).
 pub const WDDM_TDR_GUARD_MS: f64 = 250.0;
 
+/// VRAM cap threshold (`6.25 GiB`) below which large DiT blocks (`> 512 MiB`, e.g., FLUX.2
+/// `klein-9b`'s 910 MiB double blocks) automatically switch to strict single-slot demand
+/// eviction (`lookahead_depth = 1`) so exact `--vram-gib 6.0` runs stay strictly under cap.
+pub const STRICT_SINGLE_SLOT_VRAM_CAP_BYTES: u64 = 6_710_886_400; // 6.25 GiB
+
+/// Largest-block threshold (`512 MiB`) paired with [`STRICT_SINGLE_SLOT_VRAM_CAP_BYTES`].
+pub const STRICT_SINGLE_SLOT_BLOCK_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Recommended `varena` lookahead/prefetch depth for live GPU streaming given an optional
+/// VRAM cap and the largest DiT block size.
+///
+/// Returns `1` (strict single-slot demand eviction; background `varena-ahead` lookahead
+/// disabled) when `vram_limit_bytes <= 6.25 GiB` and `max_block_bytes > 512 MiB`, otherwise
+/// `2` (overlapped double-buffered lookahead).
+pub fn recommended_varena_lookahead_depth(
+    vram_limit_bytes: Option<u64>,
+    max_block_bytes: u64,
+) -> usize {
+    match vram_limit_bytes {
+        Some(limit)
+            if limit <= STRICT_SINGLE_SLOT_VRAM_CAP_BYTES
+                && max_block_bytes > STRICT_SINGLE_SLOT_BLOCK_BYTES =>
+        {
+            1
+        }
+        _ => 2,
+    }
+}
+
 /// Complete capture specification for one per-block `CUgraphExec` (`graph_block[i]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockGraphSpec {
@@ -219,6 +248,17 @@ pub fn build_block_stream_schedule(
     blocks: &[BlockGraphSpec],
     budget: &VmmBudget,
 ) -> Result<BlockStreamSchedule> {
+    build_block_stream_schedule_with_lookahead(blocks, budget, 2)
+}
+
+/// Variant of [`build_block_stream_schedule`] with an explicit lookahead depth cap
+/// (`<= 1` forces [`ResidencyMode::SingleSlotStreaming`] whenever the model does not fit
+/// fully resident in `budget.stream_window_bytes`).
+pub fn build_block_stream_schedule_with_lookahead(
+    blocks: &[BlockGraphSpec],
+    budget: &VmmBudget,
+    max_lookahead_depth: usize,
+) -> Result<BlockStreamSchedule> {
     if blocks.is_empty() {
         return Err(Error::Schedule("cannot schedule zero DiT blocks".into()));
     }
@@ -246,7 +286,7 @@ pub fn build_block_stream_schedule(
 
     let mode = if total_block_bytes <= budget.stream_window_bytes {
         ResidencyMode::FullResident
-    } else if max_two_adjacent <= budget.stream_window_bytes {
+    } else if max_lookahead_depth > 1 && max_two_adjacent <= budget.stream_window_bytes {
         ResidencyMode::DoubleBufferedStreaming
     } else {
         ResidencyMode::SingleSlotStreaming
@@ -964,5 +1004,39 @@ mod tests {
             ],
         };
         assert!(verify_schedule(&overflow, &blocks, &tight).is_err());
+    }
+
+    #[test]
+    fn klein_9b_at_exact_6gib_selects_strict_single_slot_lookahead_depth_1() {
+        let mib = 1024 * 1024_u64;
+        let gib = 1024 * mib;
+        // klein-9b double blocks (~910 MiB) at exact 6.0 GiB cap -> depth 1 (strict demand eviction).
+        assert_eq!(recommended_varena_lookahead_depth(Some(6 * gib), 910 * mib), 1);
+        // At 6.25 GiB boundary -> still depth 1.
+        assert_eq!(
+            recommended_varena_lookahead_depth(Some(STRICT_SINGLE_SLOT_VRAM_CAP_BYTES), 910 * mib),
+            1
+        );
+        // At 6.5 GiB or 8.0 GiB -> depth 2 (overlapped double-buffered lookahead).
+        assert_eq!(
+            recommended_varena_lookahead_depth(Some(6 * gib + 512 * mib), 910 * mib),
+            2
+        );
+        assert_eq!(recommended_varena_lookahead_depth(Some(8 * gib), 910 * mib), 2);
+        // Smaller blocks (<= 512 MiB, e.g. klein-4b ~350 MiB) at 6.0 GiB -> depth 2.
+        assert_eq!(recommended_varena_lookahead_depth(Some(6 * gib), 512 * mib), 2);
+        // Uncapped -> depth 2.
+        assert_eq!(recommended_varena_lookahead_depth(None, 910 * mib), 2);
+
+        // Schedule builder respects lookahead depth 1 by enforcing single-slot streaming.
+        let blocks = synthetic_blocks(8, 910 * mib);
+        let budget = VmmBudget::new(6 * gib, 500 * mib, 600 * mib).unwrap();
+        let depth = recommended_varena_lookahead_depth(Some(budget.capacity_bytes), 910 * mib);
+        assert_eq!(depth, 1);
+        let sched = build_block_stream_schedule_with_lookahead(&blocks, &budget, depth).unwrap();
+        assert_eq!(sched.mode, ResidencyMode::SingleSlotStreaming);
+        assert_eq!(sched.max_concurrent_blocks, 1);
+        let receipt = verify_multi_step_schedule(&sched, &blocks, &budget, 2).unwrap();
+        assert!(receipt.zero_budget_overflow);
     }
 }

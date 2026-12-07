@@ -23,9 +23,15 @@ use crate::{Error, Result};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AttnBackend {
-    /// High-occupancy SM80+ PTX MMA FlashAttention-2 (`ember_flash_sdpa_bf16`).
+    /// Automatic per-SM selection: cuDNN 9 Flash SDPA on `sm_90`/`sm_100`/`sm_103` when
+    /// available (WGMMA FA3 on H200, `tcgen05` UMMA on B200/B300), and portable PTX MMA
+    /// FlashAttention-2 (`fa2`) on `sm_80`/`sm_86`/`sm_89`/`sm_120`.
     #[default]
+    Auto,
+    /// High-occupancy SM80+ PTX MMA FlashAttention-2 (`ember_flash_sdpa_bf16`).
     Fa2,
+    /// Runtime-loaded cuDNN 9 Flash SDPA (`ember_cudnn_sdpa_bf16`, falls back to `fa2` if unavailable).
+    Cudnn,
     /// Exact FP32 online-softmax scalar reference (`ember_flash_sdpa_bf16_scalar`).
     Scalar,
 }
@@ -33,17 +39,45 @@ pub enum AttnBackend {
 impl AttnBackend {
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
             "fa2" | "mma" | "flash" => Ok(Self::Fa2),
+            "cudnn" | "cudnn9" => Ok(Self::Cudnn),
             "scalar" | "ref" => Ok(Self::Scalar),
             other => Err(Error::Config(format!(
-                "unknown --attn-backend {other:?}; expected fa2|scalar"
+                "unknown --attn-backend {other:?}; expected auto|fa2|cudnn|scalar"
             ))),
+        }
+    }
+
+    /// Resolve `Auto` / `Cudnn` to the concrete kernel backend for `(sm_code, cudnn_available)`.
+    pub fn resolve(self, sm_code: u32, cudnn_available: bool) -> Self {
+        match self {
+            Self::Auto => {
+                let prefers_cudnn = ember_kernels::SmArch::from_sm_code(sm_code)
+                    .is_some_and(ember_kernels::SmArch::prefers_cudnn_sdpa);
+                if prefers_cudnn && cudnn_available {
+                    Self::Cudnn
+                } else {
+                    Self::Fa2
+                }
+            }
+            Self::Cudnn => {
+                if cudnn_available {
+                    Self::Cudnn
+                } else {
+                    Self::Fa2
+                }
+            }
+            Self::Fa2 => Self::Fa2,
+            Self::Scalar => Self::Scalar,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Fa2 => "fa2",
+            Self::Cudnn => "cudnn",
             Self::Scalar => "scalar",
         }
     }
@@ -53,7 +87,9 @@ impl AttnBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BenchWeightLane {
-    /// Use native `int8.convrot` if checkpoint is `int8.convrot` and sidecar supports it, else BF16.
+    /// Architecture-aware default: native `int8.convrot` on `sm_80`/`sm_86`/`sm_89`/`sm_90`/`sm_120`
+    /// when checkpoint & sidecar support it; dense BF16 on `sm_100`/`sm_103` (`tcgen05` UMMA)
+    /// where legacy SM80 `int8.convrot` is slower than dense BF16.
     #[default]
     Auto,
     /// Dense BF16 weights (`cuBLASLt` BF16 Tensor Cores).
@@ -71,6 +107,19 @@ impl BenchWeightLane {
             other => Err(Error::Config(format!(
                 "unknown --lane {other:?}; expected auto|bf16|int8"
             ))),
+        }
+    }
+
+    /// Whether `int8.convrot` execution should be enabled for `(sm_code, sidecar_has_int8)`.
+    pub fn resolve_allow_int8(self, sm_code: u32, sidecar_has_int8: bool) -> bool {
+        match self {
+            Self::Bf16 => false,
+            Self::Int8 => sidecar_has_int8,
+            Self::Auto => {
+                let arch_prefers_int8 = ember_kernels::SmArch::from_sm_code(sm_code)
+                    .is_none_or(ember_kernels::SmArch::prefers_sm80_int8_convrot);
+                sidecar_has_int8 && arch_prefers_int8
+            }
         }
     }
 }
@@ -762,6 +811,7 @@ pub mod gpu {
         weight_lane: QuantLane,
         attn_backend: AttnBackend,
         streaming_mode: &'static str,
+        strict_single_slot: bool,
         weight_bytes: u64,
         process_init_ms: f64,
         disk_load_ms: f64,
@@ -818,7 +868,8 @@ pub mod gpu {
 
             let total_t0 = Instant::now();
 
-            // 1. Load precompiled sidecar early so we know whether `int8.convrot` kernels exist.
+            // 1. Load precompiled sidecar and probe target SM compute capability early so
+            // `--lane auto` respects B200/B300 (tcgen05 BF16) vs RTX 4090/5090 (int8.convrot).
             let init_t0 = Instant::now();
             let ops = EmberKernelOps::load(&config.sidecar_path)?;
             let sidecar_has_int8 = ops.has_int8_convrot();
@@ -828,11 +879,10 @@ pub mod gpu {
                         .into(),
                 ));
             }
-            let allow_int8 = match config.weight_lane {
-                BenchWeightLane::Bf16 => false,
-                BenchWeightLane::Int8 => true,
-                BenchWeightLane::Auto => sidecar_has_int8,
-            };
+            let probed_sm_code = CudaBlockGraphRuntime::query_device_sm_code(config.device)?;
+            let allow_int8 = config
+                .weight_lane
+                .resolve_allow_int8(probed_sm_code, sidecar_has_int8);
             let mut process_init_ms = init_t0.elapsed().as_secs_f64() * 1000.0;
 
             // 2. Resolve FLUX.2 architecture & weight layout from TensorFS or synthetic generator.
@@ -883,6 +933,7 @@ pub mod gpu {
             };
 
             let runtime = CudaBlockGraphRuntime::new_on_device(config.device, block_count)?;
+            let sm_code = runtime.sm_code()?;
             let sm_count = runtime.sm_count()?;
             let cublas = CublasLt::load()?;
 
@@ -910,6 +961,32 @@ pub mod gpu {
                 .as_ref()
                 .map_or(config.text_tokens.max(1) as usize, |li| li.txt_tokens);
 
+            // Resolve `--attn-backend auto|fa2|cudnn|scalar` and pre-build cuDNN 9 SDPA plans
+            // outside CUDA Graph capture (falling back cleanly to `fa2` if unsupported).
+            let cudnn_avail = ops.cudnn_sdpa_available();
+            let mut attn_backend = config.attn_backend.resolve(sm_code, cudnn_avail);
+            if attn_backend == AttnBackend::Cudnn {
+                let d = model.config.hidden_dim() as i64;
+                let ff = model.config.ff_inner_dim() as i64;
+                let heads = model.config.num_attention_heads as i32;
+                let head_dim = model.config.attention_head_dim as i32;
+                let seq_total = (img_tokens + txt_tokens) as i32;
+                let double_ok = ops
+                    .cudnn_sdpa_prepare(1, heads, seq_total, seq_total, head_dim, d, d, d, d)
+                    .is_ok();
+                let single_in = 3 * d + 2 * ff;
+                let single_out = d + ff;
+                let single_ok = ops
+                    .cudnn_sdpa_prepare(
+                        1, heads, seq_total, seq_total, head_dim, single_in, single_in, single_in,
+                        single_out,
+                    )
+                    .is_ok();
+                if !(double_ok && single_ok) {
+                    attn_backend = AttnBackend::Fa2;
+                }
+            }
+
             let scratch = Flux2Scratch::allocate(
                 &runtime,
                 &model.config,
@@ -925,7 +1002,8 @@ pub mod gpu {
             let mut initial_h2d_bytes = 0u64;
             let mut initial_upload_ms: f64;
 
-            let (pinned, blocks, varena_upload, varena_plan) = if let Some(vdev) = varena_device {
+            let (pinned, blocks, varena_upload, varena_plan, strict_single_slot) =
+                if let Some(vdev) = varena_device {
                 let upload = Arc::new(VarenaUploadContext::from_runtime(&runtime)?);
                 let mut pinned_budget = DEFAULT_PINNED_HOST_BUDGET_BYTES;
 
@@ -987,22 +1065,32 @@ pub mod gpu {
                 }
 
                 // Protect pinned shared weights (`embedders`, `modulations`, `proj_out`) from eviction
-                // and register the exact cyclic block execution order with `varena::plan::Plan` so
-                // `varena-ahead` prefetches block `k+1` (and `k+2`) in parallel on `copy_stream`!
+                // when VRAM has headroom, and compute the safe `varena` lookahead depth:
+                // - Under `<= 6.25 GiB` with `> 512 MiB` blocks (e.g. `klein-9b` 910 MiB double blocks
+                //   at exact `--vram-gib 6.0`), drop to strict single-slot demand eviction (depth 1).
+                // - Otherwise prepare `varena::plan::Plan` here, but DEFER `plan.activate("denoise")`
+                //   until immediately AFTER step-0 CUDA Graph capture so background `varena-ahead`
+                //   producers NEVER race with `varena::enter_capture` (fixes H200 64 GB capture race).
                 let max_block_bytes = blocks
                     .iter()
                     .map(|b| b.layout.aligned_bytes)
                     .max()
                     .unwrap_or(0);
-                let tight_vram = config.vram_limit_bytes.is_some_and(|lim| {
-                    let needed = pinned
-                        .layout
-                        .aligned_bytes
-                        .saturating_add(max_block_bytes.saturating_mul(2))
-                        .saturating_add(scratch.total_bytes())
-                        .saturating_add(2 * 1024 * 1024 * 1024);
-                    needed > lim
-                });
+                let lookahead_depth = crate::graph::recommended_varena_lookahead_depth(
+                    config.vram_limit_bytes,
+                    max_block_bytes,
+                );
+                let strict_single_slot = lookahead_depth <= 1;
+                let tight_vram = strict_single_slot
+                    || config.vram_limit_bytes.is_some_and(|lim| {
+                        let needed = pinned
+                            .layout
+                            .aligned_bytes
+                            .saturating_add(max_block_bytes.saturating_mul(2))
+                            .saturating_add(scratch.total_bytes())
+                            .saturating_add(2 * 1024 * 1024 * 1024);
+                        needed > lim
+                    });
                 if !tight_vram {
                     pinned.set_high(true)?;
                 }
@@ -1010,13 +1098,12 @@ pub mod gpu {
                     .iter()
                     .filter_map(BoundBlockRegion::varena_region)
                     .collect();
-                let plan = if !plan_regions.is_empty() {
+                let plan = if !strict_single_slot && !plan_regions.is_empty() {
                     let p = varena::plan::Plan::new(
                         config.device,
                         vec![("denoise".to_owned(), plan_regions)],
                     )
                     .map_err(map_varena_err)?;
-                    p.activate("denoise").map_err(map_varena_err)?;
                     Some(p)
                 } else {
                     None
@@ -1031,7 +1118,7 @@ pub mod gpu {
                 initial_upload_ms = up_t0.elapsed().as_secs_f64() * 1000.0;
                 initial_h2d_bytes = upload.h2d_bytes_moved();
 
-                (pinned, blocks, Some(upload), plan)
+                (pinned, blocks, Some(upload), plan, strict_single_slot)
             } else {
                 let up_t0 = Instant::now();
                 let pinned = match &checkpoint {
@@ -1089,7 +1176,7 @@ pub mod gpu {
                 } else {
                     initial_upload_ms = elapsed;
                 }
-                (pinned, blocks, None, None)
+                (pinned, blocks, None, None, false)
             };
 
             // 6. Upload 4D RoPE tables + initial latent & text embeddings.
@@ -1131,7 +1218,11 @@ pub mod gpu {
 
             let weight_setup_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
             let streaming_mode = if varena_device.is_some() && config.vram_limit_bytes.is_some() {
-                "double_buffered_streaming"
+                if strict_single_slot {
+                    "single_slot_streaming"
+                } else {
+                    "double_buffered_streaming"
+                }
             } else {
                 "full_resident"
             };
@@ -1151,8 +1242,9 @@ pub mod gpu {
                 txt_tokens,
                 sm_count,
                 weight_lane,
-                attn_backend: config.attn_backend,
+                attn_backend,
                 streaming_mode,
+                strict_single_slot,
                 weight_bytes: resolved.total_stored_bytes,
                 process_init_ms,
                 disk_load_ms,
@@ -1219,11 +1311,20 @@ pub mod gpu {
                 block_events.push((self.runtime.timing_event()?, self.runtime.timing_event()?));
             }
 
-            // Use synchronous commit during step 0 if capturing graphs so `varena::enter_capture`
-            // never waits on retirement polling; enable zero-stall async `Fill::into_async`
-            // streaming right away when not capturing (or immediately after step 0 captures).
+            // Keep synchronous commit + background lookahead DISABLED during step-0 CUDA Graph
+            // capture so `varena::enter_capture` NEVER races with `varena-ahead` producer threads
+            // (e.g. 64 GB `flux-2-dev` on H200). When not capturing graphs, activate async streaming
+            // and `varena::plan::Plan` immediately (unless strict single-slot mode is active).
             if let Some(ref upload) = self.varena_upload {
-                upload.set_async_enabled(!self.use_graphs);
+                let enable_now = !self.use_graphs;
+                upload.set_async_enabled(enable_now);
+                upload.set_ahead_enabled(enable_now && !self.strict_single_slot);
+            }
+            if !self.use_graphs
+                && !self.strict_single_slot
+                && let Some(ref plan) = self.varena_plan
+            {
+                plan.activate("denoise").map_err(map_varena_err)?;
             }
 
             let denoise_start = Instant::now();
@@ -1362,6 +1463,13 @@ pub mod gpu {
                         }
                     }
 
+                    // Drop `_pin` explicitly before optional strict-single-slot sync so the
+                    // just-executed block is immediately reclaimable before the next huge block.
+                    drop(_pin);
+                    if self.strict_single_slot && step_idx == 0 && self.use_graphs {
+                        self.runtime.sync_compute()?;
+                    }
+
                     // Track peak VRAM per block on step 0 (captures VMM streaming high-water mark
                     // without poisoning steady-state step latency with driver `cuMemGetInfo` locks).
                     if sample_per_block_vram
@@ -1386,12 +1494,18 @@ pub mod gpu {
                     .map_or(0, |u| u.h2d_bytes_moved());
                 per_step_h2d_bytes.push(h2d_after_step.saturating_sub(h2d_before_step));
 
-                // Flip async `Fill::into_async` prefetch on once step 0 has captured all block graphs!
-                if step_idx == 0
-                    && self.use_graphs
-                    && let Some(ref upload) = self.varena_upload
-                {
-                    upload.set_async_enabled(true);
+                // Flip async `Fill::into_async` + `varena::plan::Plan` lookahead ON once step 0
+                // has finished capturing all block graphs (unless strict single-slot mode is active)!
+                if step_idx == 0 && self.use_graphs {
+                    if let Some(ref upload) = self.varena_upload {
+                        upload.set_async_enabled(true);
+                        upload.set_ahead_enabled(!self.strict_single_slot);
+                    }
+                    if !self.strict_single_slot
+                        && let Some(ref plan) = self.varena_plan
+                    {
+                        plan.activate("denoise").map_err(map_varena_err)?;
+                    }
                 }
 
                 if measure_block {
@@ -1893,7 +2007,11 @@ pub mod gpu {
         stream: StreamHandle,
     ) -> Result<()> {
         match backend {
-            AttnBackend::Fa2 => ops.flash_sdpa_bf16(
+            AttnBackend::Auto | AttnBackend::Fa2 => ops.flash_sdpa_bf16(
+                q, k, v, out, batch, heads, seq_q, seq_k, head_dim, q_stride, k_stride, v_stride,
+                o_stride, 0.0, stream,
+            ),
+            AttnBackend::Cudnn => ops.cudnn_sdpa_bf16(
                 q, k, v, out, batch, heads, seq_q, seq_k, head_dim, q_stride, k_stride, v_stride,
                 o_stride, 0.0, stream,
             ),
@@ -2674,5 +2792,35 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(rss > 0, "expected non-zero Linux VmHWM RSS");
         let _ = rss;
+    }
+
+    #[test]
+    fn attn_backend_and_weight_lane_resolve_per_sm_arch() {
+        assert_eq!(AttnBackend::parse("auto").unwrap(), AttnBackend::Auto);
+        assert_eq!(AttnBackend::parse("fa2").unwrap(), AttnBackend::Fa2);
+        assert_eq!(AttnBackend::parse("cudnn").unwrap(), AttnBackend::Cudnn);
+        assert_eq!(AttnBackend::parse("scalar").unwrap(), AttnBackend::Scalar);
+
+        // H200 (sm_90) and B200/B300 (sm_100/sm_103): auto -> cudnn when available, else fa2.
+        for sm in [90, 100, 103] {
+            assert_eq!(AttnBackend::Auto.resolve(sm, true), AttnBackend::Cudnn);
+            assert_eq!(AttnBackend::Auto.resolve(sm, false), AttnBackend::Fa2);
+        }
+        // Ampere / Ada / RTX 5090 (sm_80/86/89/120): auto -> fa2 even when cuDNN 9 is present.
+        for sm in [80, 86, 89, 120] {
+            assert_eq!(AttnBackend::Auto.resolve(sm, true), AttnBackend::Fa2);
+        }
+        // Explicit cudnn falls back cleanly to fa2 when cuDNN is absent.
+        assert_eq!(AttnBackend::Cudnn.resolve(120, true), AttnBackend::Cudnn);
+        assert_eq!(AttnBackend::Cudnn.resolve(120, false), AttnBackend::Fa2);
+
+        // Architecture-aware --lane auto: B200/B300 prefer dense BF16 over SM80 int8.convrot;
+        // RTX 4090 (sm_89) and RTX 5090 (sm_120) prefer int8.convrot.
+        assert!(!BenchWeightLane::Auto.resolve_allow_int8(100, true));
+        assert!(!BenchWeightLane::Auto.resolve_allow_int8(103, true));
+        assert!(BenchWeightLane::Int8.resolve_allow_int8(100, true));
+        assert!(BenchWeightLane::Auto.resolve_allow_int8(89, true));
+        assert!(BenchWeightLane::Auto.resolve_allow_int8(120, true));
+        assert!(!BenchWeightLane::Bf16.resolve_allow_int8(120, true));
     }
 }

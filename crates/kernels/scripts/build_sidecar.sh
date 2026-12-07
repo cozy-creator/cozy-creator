@@ -111,6 +111,14 @@ echo "[ember-kernels] compiling ember_elementwise.cu for sm_${ARCH} (exact IEEE 
     -o "${BUILD_TMP}/ember_elementwise.o"
 OBJS+=("${BUILD_TMP}/ember_elementwise.o")
 
+if [[ -f "${CSRC_DIR}/ember_cudnn.cu" ]]; then
+    echo "[ember-kernels] compiling ember_cudnn.cu (runtime dlopen libcudnn.so.9 SDPA + Conv2d)..."
+    "${NVCC}" "${COMMON_FLAGS[@]}" \
+        -c "${CSRC_DIR}/ember_cudnn.cu" \
+        -o "${BUILD_TMP}/ember_cudnn.o"
+    OBJS+=("${BUILD_TMP}/ember_cudnn.o")
+fi
+
 if [[ -n "${COZY_RUNTIME_DIR}" && "${ENABLE_COZY_KERNELS}" != "0" ]]; then
     COZY_CSRC="${COZY_RUNTIME_DIR}/kernels/csrc"
     if [[ ! -d "${COZY_CSRC}" ]]; then
@@ -174,6 +182,7 @@ fi
 echo "[ember-kernels] linking ${OUT_PATH}..."
 "${NVCC}" "-arch=sm_${ARCH}" --shared -Xcompiler -fPIC \
     "${OBJS[@]}" \
+    -ldl \
     -o "${OUT_PATH}"
 
 ls -lh "${OUT_PATH}"
