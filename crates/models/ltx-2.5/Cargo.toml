@@ -18,7 +18,7 @@ path = "src/bin/bench_ltx25.rs"
 [features]
 default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + varena VMM streaming GPU runner.
-cuda = ["strassen/cuda", "tensorfs/cuda"]
+cuda = ["strassen/cuda"]
 
 [dependencies]
 clap.workspace = true

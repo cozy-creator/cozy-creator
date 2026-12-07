@@ -29,7 +29,6 @@ cuda = [
     "ltx-2-5/cuda",
     "qwen-image-2/cuda",
     "sdxl/cuda",
-    "tensorfs/cuda",
 ]
 
 [dependencies]

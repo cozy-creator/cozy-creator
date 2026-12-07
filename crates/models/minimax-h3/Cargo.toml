@@ -18,7 +18,7 @@ path = "src/bin/bench_h3.rs"
 [features]
 default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar / NCCL Ulysses / varena VMM GPU execution.
-cuda = ["strassen/cuda", "tensorfs/cuda"]
+cuda = ["strassen/cuda"]
 
 [dependencies]
 clap.workspace = true
