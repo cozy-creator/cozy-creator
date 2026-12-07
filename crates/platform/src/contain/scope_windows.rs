@@ -155,12 +155,13 @@ impl Scope {
                 }
                 return Err(Error::os("list a scope's processes")(error));
             }
-            // SAFETY: `QueryInformationJobObject` succeeded and populated the header and `count`
-            // entries inside `buf`. Pointer arithmetic starts from `buf.as_ptr()` so provenance
-            // spans the full allocation rather than the 1-element `ProcessIdList` header field.
+            // SAFETY: `QueryInformationJobObject` succeeded and populated the header inside `buf`.
             let count =
                 unsafe { std::ptr::addr_of!((*header).NumberOfProcessIdsInList).read() } as usize;
             let count = count.min(cap);
+            // SAFETY: `header_bytes` is in-bounds of `buf`, aligned to `align_of::<usize>()`, and
+            // derived from `base` (`buf.as_ptr()`) so provenance spans the full buffer rather than
+            // the 1-element `ProcessIdList` field.
             let list_ptr = unsafe { base.add(header_bytes).cast::<usize>() };
             let mut pids = Vec::with_capacity(count);
             for i in 0..count {
