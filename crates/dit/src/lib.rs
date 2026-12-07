@@ -30,6 +30,7 @@
 
 #[cfg(feature = "cuda")]
 pub mod cuda_ffi;
+pub mod flux2_runner;
 pub mod graph;
 pub use ember_kernels as kernels;
 pub mod models;

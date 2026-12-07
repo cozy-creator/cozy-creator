@@ -1,5 +1,5 @@
-//! Localized FFI boundary for CUDA Driver API (`libcuda`) and `cuBLASLt` for `ember-dit`,
-//! re-exporting per-SM sidecar kernel C-ABI bindings from `ember-kernels`.
+//! Localized FFI boundary for CUDA Driver API (`libcuda`), `cuBLASLt`, `varena` pin/fill
+//! transitions, and precompiled per-SM Ember kernel sidecars (`ember-kernels`).
 //!
 //! This is the ONLY module in `ember-dit` permitted to contain `unsafe` code. Every library is
 //! loaded dynamically via `libloading` so `--features cuda` compiles cleanly on headless build
@@ -9,12 +9,14 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use ember_kernels::abi::{
     CozyAttn4Call, CozyInt8Prologue, CuFunction, CuModule, CuResult, CuStream,
-    FnCozyFp8Quantize, FnCozyInt8RotateQuantize, FnCozyRmsRope, FnCozySvdqGemm,
-    FnCozySvdqQuantize, KernelSidecarBundle,
+    EmberElementwiseBundle, FnCozyFp8Quantize, FnCozyInt8Gemv, FnCozyInt8MmaSyncGemm,
+    FnCozyInt8RotateQuantize, FnCozyRmsRope, FnCozySvdqGemm, FnCozySvdqQuantize,
+    KernelSidecarBundle,
 };
 use libloading::Library;
 
@@ -32,21 +34,55 @@ pub type CuGraph = *mut c_void;
 pub type CuGraphExec = *mut c_void;
 /// Opaque cuBLASLt handle (`cublasLtHandle_t`).
 pub type CublasLtHandle = *mut c_void;
+/// Opaque cuBLASLt matmul descriptor (`cublasLtMatmulDesc_t`).
+pub type CublasLtMatmulDesc = *mut c_void;
+/// Opaque cuBLASLt matrix layout descriptor (`cublasLtMatrixLayout_t`).
+pub type CublasLtMatrixLayout = *mut c_void;
+/// Opaque cuBLASLt preference descriptor (`cublasLtMatmulPreference_t`).
+pub type CublasLtMatmulPreference = *mut c_void;
 /// 64-bit CUDA device virtual address (`CUdeviceptr`).
 pub type CuDevicePtr = u64;
 
+/// Type-safe wrapper around a live `CUstream` owned by a [`CudaBlockGraphRuntime`].
+#[derive(Debug, Clone, Copy)]
+pub struct StreamHandle(CuStream);
+
+impl StreamHandle {
+    /// Raw opaque `CUstream` pointer.
+    #[inline]
+    pub fn raw(self) -> CuStream {
+        self.0
+    }
+
+    #[inline]
+    pub(crate) fn as_u64(self) -> u64 {
+        self.0 as usize as u64
+    }
+}
+
 /// `CU_STREAM_NON_BLOCKING`.
 pub const CU_STREAM_NON_BLOCKING: c_uint = 0x1;
+/// `CU_EVENT_DEFAULT` (timing enabled).
+pub const CU_EVENT_DEFAULT: c_uint = 0x0;
 /// `CU_EVENT_DISABLE_TIMING`.
 pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x2;
 /// `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL`.
 pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+/// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR`.
+const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
+/// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR`.
+const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 
 type FnCuInit = unsafe extern "system" fn(c_uint) -> CuResult;
 type FnCuDeviceGet = unsafe extern "system" fn(*mut CuDevice, c_int) -> CuResult;
+type FnCuDeviceGetAttribute =
+    unsafe extern "system" fn(*mut c_int, c_int, CuDevice) -> CuResult;
 type FnCuDevicePrimaryCtxRetain = unsafe extern "system" fn(*mut CuContext, CuDevice) -> CuResult;
 type FnCuDevicePrimaryCtxRelease = unsafe extern "system" fn(CuDevice) -> CuResult;
 type FnCuCtxSetCurrent = unsafe extern "system" fn(CuContext) -> CuResult;
+type FnCuMemAlloc = unsafe extern "system" fn(*mut CuDevicePtr, usize) -> CuResult;
+type FnCuMemFree = unsafe extern "system" fn(CuDevicePtr) -> CuResult;
+type FnCuMemGetInfo = unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult;
 type FnCuStreamCreate = unsafe extern "system" fn(*mut CuStream, c_uint) -> CuResult;
 type FnCuStreamDestroy = unsafe extern "system" fn(CuStream) -> CuResult;
 type FnCuStreamSynchronize = unsafe extern "system" fn(CuStream) -> CuResult;
@@ -55,10 +91,13 @@ type FnCuEventDestroy = unsafe extern "system" fn(CuEvent) -> CuResult;
 type FnCuEventRecord = unsafe extern "system" fn(CuEvent, CuStream) -> CuResult;
 type FnCuStreamWaitEvent = unsafe extern "system" fn(CuStream, CuEvent, c_uint) -> CuResult;
 type FnCuEventSynchronize = unsafe extern "system" fn(CuEvent) -> CuResult;
+type FnCuEventElapsedTime = unsafe extern "system" fn(*mut f32, CuEvent, CuEvent) -> CuResult;
 type FnCuMemcpyHtoDAsync =
     unsafe extern "system" fn(CuDevicePtr, *const c_void, usize, CuStream) -> CuResult;
 type FnCuMemcpyDtoHAsync =
     unsafe extern "system" fn(*mut c_void, CuDevicePtr, usize, CuStream) -> CuResult;
+type FnCuMemcpyDtoDAsync =
+    unsafe extern "system" fn(CuDevicePtr, CuDevicePtr, usize, CuStream) -> CuResult;
 type FnCuMemsetD8Async = unsafe extern "system" fn(CuDevicePtr, u8, usize, CuStream) -> CuResult;
 type FnCuModuleLoad = unsafe extern "system" fn(*mut CuModule, *const c_char) -> CuResult;
 type FnCuModuleLoadData = unsafe extern "system" fn(*mut CuModule, *const c_void) -> CuResult;
@@ -91,9 +130,13 @@ pub struct CudaDriver {
     _lib: Library,
     cu_init: FnCuInit,
     cu_device_get: FnCuDeviceGet,
+    cu_device_get_attribute: FnCuDeviceGetAttribute,
     cu_device_primary_ctx_retain: FnCuDevicePrimaryCtxRetain,
     cu_device_primary_ctx_release: FnCuDevicePrimaryCtxRelease,
     cu_ctx_set_current: FnCuCtxSetCurrent,
+    cu_mem_alloc: FnCuMemAlloc,
+    cu_mem_free: FnCuMemFree,
+    cu_mem_get_info: FnCuMemGetInfo,
     cu_stream_create: FnCuStreamCreate,
     cu_stream_destroy: FnCuStreamDestroy,
     cu_stream_synchronize: FnCuStreamSynchronize,
@@ -102,8 +145,10 @@ pub struct CudaDriver {
     cu_event_record: FnCuEventRecord,
     cu_stream_wait_event: FnCuStreamWaitEvent,
     cu_event_synchronize: FnCuEventSynchronize,
+    cu_event_elapsed_time: FnCuEventElapsedTime,
     cu_memcpy_htod_async: FnCuMemcpyHtoDAsync,
     cu_memcpy_dtoh_async: FnCuMemcpyDtoHAsync,
+    cu_memcpy_dtod_async: FnCuMemcpyDtoDAsync,
     cu_memset_d8_async: FnCuMemsetD8Async,
     cu_module_load: FnCuModuleLoad,
     cu_module_load_data: FnCuModuleLoadData,
@@ -118,8 +163,14 @@ pub struct CudaDriver {
     cu_graph_destroy: FnCuGraphDestroy,
 }
 
+// SAFETY: CUDA Driver API function pointers are process-global and thread-safe to invoke once
+// a CUDA context is bound on the calling thread.
+unsafe impl Send for CudaDriver {}
+// SAFETY: Same process-global CUDA Driver dispatch table guarantee as `Send`.
+unsafe impl Sync for CudaDriver {}
+
 impl CudaDriver {
-    /// Load `libcuda.so.1` (Linux) or `nvcuda.dll` (Windows) and resolve context/stream/graph entrypoints.
+    /// Load `libcuda.so.1` (Linux) or `nvcuda.dll` (Windows) and resolve context/stream/graph/mem entrypoints.
     pub fn load() -> Result<Self> {
         let candidate = if cfg!(target_os = "windows") {
             "nvcuda.dll"
@@ -145,6 +196,7 @@ impl CudaDriver {
         let driver = Self {
             cu_init: sym!(b"cuInit\0", FnCuInit),
             cu_device_get: sym!(b"cuDeviceGet\0", FnCuDeviceGet),
+            cu_device_get_attribute: sym!(b"cuDeviceGetAttribute\0", FnCuDeviceGetAttribute),
             cu_device_primary_ctx_retain: sym!(
                 b"cuDevicePrimaryCtxRetain\0",
                 FnCuDevicePrimaryCtxRetain
@@ -154,6 +206,9 @@ impl CudaDriver {
                 FnCuDevicePrimaryCtxRelease
             ),
             cu_ctx_set_current: sym!(b"cuCtxSetCurrent\0", FnCuCtxSetCurrent),
+            cu_mem_alloc: sym!(b"cuMemAlloc_v2\0", FnCuMemAlloc),
+            cu_mem_free: sym!(b"cuMemFree_v2\0", FnCuMemFree),
+            cu_mem_get_info: sym!(b"cuMemGetInfo_v2\0", FnCuMemGetInfo),
             cu_stream_create: sym!(b"cuStreamCreate\0", FnCuStreamCreate),
             cu_stream_destroy: sym!(b"cuStreamDestroy_v2\0", FnCuStreamDestroy),
             cu_stream_synchronize: sym!(b"cuStreamSynchronize\0", FnCuStreamSynchronize),
@@ -162,8 +217,10 @@ impl CudaDriver {
             cu_event_record: sym!(b"cuEventRecord\0", FnCuEventRecord),
             cu_stream_wait_event: sym!(b"cuStreamWaitEvent\0", FnCuStreamWaitEvent),
             cu_event_synchronize: sym!(b"cuEventSynchronize\0", FnCuEventSynchronize),
+            cu_event_elapsed_time: sym!(b"cuEventElapsedTime\0", FnCuEventElapsedTime),
             cu_memcpy_htod_async: sym!(b"cuMemcpyHtoDAsync_v2\0", FnCuMemcpyHtoDAsync),
             cu_memcpy_dtoh_async: sym!(b"cuMemcpyDtoHAsync_v2\0", FnCuMemcpyDtoHAsync),
+            cu_memcpy_dtod_async: sym!(b"cuMemcpyDtoDAsync_v2\0", FnCuMemcpyDtoDAsync),
             cu_memset_d8_async: sym!(b"cuMemsetD8Async\0", FnCuMemsetD8Async),
             cu_module_load: sym!(b"cuModuleLoad\0", FnCuModuleLoad),
             cu_module_load_data: sym!(b"cuModuleLoadData\0", FnCuModuleLoadData),
@@ -196,6 +253,29 @@ impl CudaDriver {
         Ok(device)
     }
 
+    /// Query compute capability `(major, minor)` for `device`.
+    pub fn device_compute_capability(&self, device: CuDevice) -> Result<(c_int, c_int)> {
+        let mut major: c_int = 0;
+        let mut minor: c_int = 0;
+        // SAFETY: Out-pointers are valid and driver is initialized.
+        check_cu("cuDeviceGetAttribute(major)", unsafe {
+            (self.cu_device_get_attribute)(
+                &mut major,
+                CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                device,
+            )
+        })?;
+        // SAFETY: Out-pointers are valid and driver is initialized.
+        check_cu("cuDeviceGetAttribute(minor)", unsafe {
+            (self.cu_device_get_attribute)(
+                &mut minor,
+                CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                device,
+            )
+        })?;
+        Ok((major, minor))
+    }
+
     /// Retain the primary CUDA context for `device` (must be paired with `device_primary_ctx_release`).
     pub fn device_primary_ctx_retain(&self, device: CuDevice) -> Result<CuContext> {
         let mut ctx: CuContext = std::ptr::null_mut();
@@ -225,6 +305,40 @@ impl CudaDriver {
     pub unsafe fn ctx_set_current(&self, ctx: CuContext) -> Result<()> {
         // SAFETY: Caller guarantees `ctx` is valid or null.
         check_cu("cuCtxSetCurrent", unsafe { (self.cu_ctx_set_current)(ctx) })
+    }
+
+    /// Allocate `bytes` of device memory on the current CUDA context (`cuMemAlloc_v2`).
+    pub fn mem_alloc(&self, bytes: usize) -> Result<CuDevicePtr> {
+        if bytes == 0 {
+            return Ok(0);
+        }
+        let mut ptr: CuDevicePtr = 0;
+        // SAFETY: `ptr` is a valid out-pointer on the active CUDA context.
+        check_cu("cuMemAlloc_v2", unsafe { (self.cu_mem_alloc)(&mut ptr, bytes) })?;
+        Ok(ptr)
+    }
+
+    /// Free device memory previously allocated by `mem_alloc` (`cuMemFree_v2`).
+    ///
+    /// # Safety
+    /// `ptr` must be a live device allocation from `cuMemAlloc_v2` with no in-flight readers/writers.
+    pub unsafe fn mem_free(&self, ptr: CuDevicePtr) -> Result<()> {
+        if ptr == 0 {
+            return Ok(());
+        }
+        // SAFETY: Caller guarantees ownership and quiescence of `ptr`.
+        check_cu("cuMemFree_v2", unsafe { (self.cu_mem_free)(ptr) })
+    }
+
+    /// Query `(free_bytes, total_bytes)` on the active CUDA context (`cuMemGetInfo_v2`).
+    pub fn mem_info(&self) -> Result<(usize, usize)> {
+        let mut free = 0usize;
+        let mut total = 0usize;
+        // SAFETY: Out-pointers are valid on the active CUDA context.
+        check_cu("cuMemGetInfo_v2", unsafe {
+            (self.cu_mem_get_info)(&mut free, &mut total)
+        })?;
+        Ok((free, total))
     }
 
     pub fn stream_create(&self, flags: c_uint) -> Result<CuStream> {
@@ -294,6 +408,17 @@ impl CudaDriver {
     }
 
     /// # Safety
+    /// `start` and `end` must be completed timing-enabled `CUevent` handles.
+    pub unsafe fn event_elapsed_ms(&self, start: CuEvent, end: CuEvent) -> Result<f32> {
+        let mut ms = 0.0_f32;
+        // SAFETY: Caller guarantees both events are completed timing events.
+        check_cu("cuEventElapsedTime", unsafe {
+            (self.cu_event_elapsed_time)(&mut ms, start, end)
+        })?;
+        Ok(ms)
+    }
+
+    /// # Safety
     /// `dst_device` and `src_host` must be valid for `byte_count` bytes on `stream`'s active context.
     pub unsafe fn memcpy_htod_async(
         &self,
@@ -302,6 +427,9 @@ impl CudaDriver {
         byte_count: usize,
         stream: CuStream,
     ) -> Result<()> {
+        if byte_count == 0 {
+            return Ok(());
+        }
         // SAFETY: Caller guarantees valid device/host buffers and stream lifetime.
         check_cu("cuMemcpyHtoDAsync_v2", unsafe {
             (self.cu_memcpy_htod_async)(dst_device, src_host, byte_count, stream)
@@ -317,9 +445,30 @@ impl CudaDriver {
         byte_count: usize,
         stream: CuStream,
     ) -> Result<()> {
+        if byte_count == 0 {
+            return Ok(());
+        }
         // SAFETY: Caller guarantees valid host/device buffers and stream lifetime.
         check_cu("cuMemcpyDtoHAsync_v2", unsafe {
             (self.cu_memcpy_dtoh_async)(dst_host, src_device, byte_count, stream)
+        })
+    }
+
+    /// # Safety
+    /// `dst_device` and `src_device` must be valid device buffers for `byte_count` bytes on `stream`.
+    pub unsafe fn memcpy_dtod_async(
+        &self,
+        dst_device: CuDevicePtr,
+        src_device: CuDevicePtr,
+        byte_count: usize,
+        stream: CuStream,
+    ) -> Result<()> {
+        if byte_count == 0 {
+            return Ok(());
+        }
+        // SAFETY: Caller guarantees valid device buffers and stream lifetime.
+        check_cu("cuMemcpyDtoDAsync_v2", unsafe {
+            (self.cu_memcpy_dtod_async)(dst_device, src_device, byte_count, stream)
         })
     }
 
@@ -332,15 +481,16 @@ impl CudaDriver {
         count: usize,
         stream: CuStream,
     ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
         // SAFETY: Caller guarantees valid device buffer and stream lifetime.
         check_cu("cuMemsetD8Async", unsafe {
             (self.cu_memset_d8_async)(dst_device, value, count, stream)
         })
     }
 
-    /// Load a pure-device `.fatbin` module from disk via `cuModuleLoad` (reserved for pure device
-    /// elementwise kernels; host-launched kernels from `cozy-runtime/kernels/csrc/` ship in per-SM
-    /// C-ABI shared libraries `libember_kernels_sm{86,89,90,120}.so` loaded via `libloading`).
+    /// Load a pure-device `.fatbin` module from disk via `cuModuleLoad`.
     ///
     /// # Safety
     /// A valid CUDA context must be current on the calling thread.
@@ -477,14 +627,167 @@ impl CudaDriver {
     }
 }
 
+/// RAII CUDA device buffer (`cuMemAlloc_v2` / `cuMemFree_v2`) guaranteeing zero leaks.
+pub struct DeviceBuf {
+    driver: Arc<CudaDriver>,
+    ptr: CuDevicePtr,
+    bytes: usize,
+}
+
+impl DeviceBuf {
+    /// Allocate `bytes` on the active CUDA context.
+    pub fn alloc(driver: Arc<CudaDriver>, bytes: usize) -> Result<Self> {
+        let ptr = driver.mem_alloc(bytes)?;
+        Ok(Self { driver, ptr, bytes })
+    }
+
+    /// Raw 64-bit CUDA device virtual address (`CUdeviceptr`).
+    #[inline]
+    pub fn ptr(&self) -> CuDevicePtr {
+        self.ptr
+    }
+
+    /// Offset pointer inside this buffer in bytes, checked against `self.bytes`.
+    #[inline]
+    pub fn ptr_at(&self, byte_offset: usize) -> Result<CuDevicePtr> {
+        if byte_offset > self.bytes {
+            return Err(Error::Kernel(format!(
+                "DeviceBuf offset {byte_offset} exceeds allocation size {}",
+                self.bytes
+            )));
+        }
+        Ok(self.ptr + byte_offset as u64)
+    }
+
+    /// Allocated size in bytes.
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Synchronously upload `data` into `self` at byte offset `0` on `stream`.
+    pub fn upload_sync(&self, data: &[u8], stream: StreamHandle) -> Result<()> {
+        self.upload_at_sync(0, data, stream)
+    }
+
+    /// Synchronously upload `data` into `self` at `byte_offset` on `stream`.
+    pub fn upload_at_sync(
+        &self,
+        byte_offset: usize,
+        data: &[u8],
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let end = byte_offset
+            .checked_add(data.len())
+            .ok_or_else(|| Error::Kernel("DeviceBuf upload offset overflow".into()))?;
+        if end > self.bytes {
+            return Err(Error::Kernel(format!(
+                "DeviceBuf upload [{byte_offset}..{end}] exceeds allocation {}",
+                self.bytes
+            )));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: Bounds verified above; `stream` is a live runtime-owned `StreamHandle`;
+        // `stream_synchronize` ensures `data` stays valid until DMA completes.
+        unsafe {
+            self.driver.memcpy_htod_async(
+                self.ptr + byte_offset as u64,
+                data.as_ptr().cast(),
+                data.len(),
+                stream.raw(),
+            )?;
+            self.driver.stream_synchronize(stream.raw())?;
+        }
+        Ok(())
+    }
+
+    /// Synchronously download `out.len()` bytes from `self` starting at byte offset `0`.
+    pub fn download_sync(&self, out: &mut [u8], stream: StreamHandle) -> Result<()> {
+        if out.len() > self.bytes {
+            return Err(Error::Kernel(format!(
+                "DeviceBuf download {} exceeds allocation {}",
+                out.len(),
+                self.bytes
+            )));
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: Bounds verified above; `stream` is a live runtime-owned `StreamHandle`;
+        // `stream_synchronize` completes before returning `out`.
+        unsafe {
+            self.driver
+                .memcpy_dtoh_async(out.as_mut_ptr().cast(), self.ptr, out.len(), stream.raw())?;
+            self.driver.stream_synchronize(stream.raw())?;
+        }
+        Ok(())
+    }
+
+    /// Asynchronously zero-fill the buffer on `stream`.
+    pub fn zero_async(&self, stream: StreamHandle) -> Result<()> {
+        if self.bytes == 0 {
+            return Ok(());
+        }
+        // SAFETY: `self.ptr` is owned and valid for `self.bytes` on live `stream`.
+        unsafe { self.driver.memset_d8_async(self.ptr, 0, self.bytes, stream.raw()) }
+    }
+}
+
+impl Drop for DeviceBuf {
+    fn drop(&mut self) {
+        if self.ptr != 0 {
+            // SAFETY: `self.ptr` was allocated by `cuMemAlloc_v2` and is owned exclusively by `self`.
+            let _ = unsafe { self.driver.mem_free(self.ptr) };
+            self.ptr = 0;
+        }
+    }
+}
+
+/// RAII CUDA timing event (`CU_EVENT_DEFAULT`) for accurate GPU kernel/block/step measurements.
+pub struct TimingEvent {
+    driver: Arc<CudaDriver>,
+    event: CuEvent,
+}
+
+impl TimingEvent {
+    pub fn new(driver: Arc<CudaDriver>) -> Result<Self> {
+        let event = driver.event_create(CU_EVENT_DEFAULT)?;
+        Ok(Self { driver, event })
+    }
+
+    pub fn record(&self, stream: StreamHandle) -> Result<()> {
+        // SAFETY: `self.event` is owned by `self` and `stream` belongs to the active context.
+        unsafe { self.driver.event_record(self.event, stream.raw()) }
+    }
+
+    pub fn synchronize(&self) -> Result<()> {
+        // SAFETY: `self.event` is a live `CUevent`.
+        unsafe { self.driver.event_synchronize(self.event) }
+    }
+
+    pub fn elapsed_ms_since(&self, start: &TimingEvent) -> Result<f32> {
+        // SAFETY: Caller has synchronized `self` after recording both events.
+        unsafe { self.driver.event_elapsed_ms(start.event, self.event) }
+    }
+}
+
+impl Drop for TimingEvent {
+    fn drop(&mut self) {
+        if !self.event.is_null() {
+            // SAFETY: `self.event` is owned exclusively by `self`.
+            let _ = unsafe { self.driver.event_destroy(self.event) };
+            self.event = std::ptr::null_mut();
+        }
+    }
+}
+
 /// Owns a retained device primary CUDA context, two non-blocking CUDA streams
 /// (`compute_stream` + `copy_stream`), synchronization events, and instantiated per-block
 /// `CUgraphExec` handles for zero-overhead `cuGraphLaunch` replay.
-///
-/// Implementing `Drop` here guarantees every allocated graph, event, stream, and primary context
-/// retention count is released cleanly — including on partial-allocation failures inside `new()`.
 pub struct CudaBlockGraphRuntime {
-    driver: CudaDriver,
+    driver: Arc<CudaDriver>,
     device: CuDevice,
     context: CuContext,
     compute_stream: CuStream,
@@ -501,15 +804,10 @@ impl CudaBlockGraphRuntime {
     }
 
     /// Initialize the runtime on `device_ordinal`, retaining and activating its primary context.
-    ///
-    /// Partial allocations are cleaned up automatically by [`Drop`] if any subsequent CUDA call
-    /// fails.
     pub fn new_on_device(device_ordinal: c_int, block_count: usize) -> Result<Self> {
-        let driver = CudaDriver::load()?;
+        let driver = Arc::new(CudaDriver::load()?);
         let device = driver.device_get(device_ordinal)?;
         let context = driver.device_primary_ctx_retain(device)?;
-        // Construct `Self` immediately after retaining the primary context so any error below
-        // unwinds through `Drop`, releasing all already-allocated events, streams, and the context.
         let mut runtime = Self {
             driver,
             device,
@@ -551,8 +849,20 @@ impl CudaBlockGraphRuntime {
         self.copy_stream
     }
 
+    pub fn compute_stream_handle(&self) -> StreamHandle {
+        StreamHandle(self.compute_stream)
+    }
+
+    pub fn copy_stream_handle(&self) -> StreamHandle {
+        StreamHandle(self.copy_stream)
+    }
+
     pub fn driver(&self) -> &CudaDriver {
         &self.driver
+    }
+
+    pub fn driver_arc(&self) -> Arc<CudaDriver> {
+        Arc::clone(&self.driver)
     }
 
     pub fn block_count(&self) -> usize {
@@ -569,6 +879,107 @@ impl CudaBlockGraphRuntime {
 
     pub fn block_graph(&self, block: usize) -> Option<CuGraphExec> {
         self.block_graphs.get(block).copied().flatten()
+    }
+
+    /// Allocate a RAII device buffer bound to this runtime's CUDA driver.
+    pub fn alloc_buf(&self, bytes: usize) -> Result<DeviceBuf> {
+        DeviceBuf::alloc(Arc::clone(&self.driver), bytes)
+    }
+
+    /// Create a timing-enabled CUDA event bound to this runtime's driver.
+    pub fn timing_event(&self) -> Result<TimingEvent> {
+        TimingEvent::new(Arc::clone(&self.driver))
+    }
+
+    /// Query `(free_bytes, total_bytes)` on the active GPU.
+    pub fn mem_info(&self) -> Result<(usize, usize)> {
+        self.driver.mem_info()
+    }
+
+    /// Query compute capability as `major * 10 + minor` (e.g. `89` for RTX 4090).
+    pub fn sm_code(&self) -> Result<u32> {
+        let (major, minor) = self.driver.device_compute_capability(self.device)?;
+        Ok((major * 10 + minor) as u32)
+    }
+
+    /// Synchronize `compute_stream`.
+    pub fn sync_compute(&self) -> Result<()> {
+        // SAFETY: `self.compute_stream` is a live stream owned by `self`.
+        unsafe { self.driver.stream_synchronize(self.compute_stream) }
+    }
+
+    /// Synchronize `copy_stream`.
+    pub fn sync_copy(&self) -> Result<()> {
+        // SAFETY: `self.copy_stream` is a live stream owned by `self`.
+        unsafe { self.driver.stream_synchronize(self.copy_stream) }
+    }
+
+    /// Device-to-device async copy on `compute_stream` (capturable inside a CUDA graph).
+    pub fn dtod_on_compute(&self, dst: CuDevicePtr, src: CuDevicePtr, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if dst == 0 || src == 0 {
+            return Err(Error::Kernel("null device pointer in dtod_on_compute".into()));
+        }
+        // SAFETY: Non-null device addresses supplied by owned `DeviceBuf` / pinned `varena::Region`.
+        unsafe {
+            self.driver
+                .memcpy_dtod_async(dst, src, bytes, self.compute_stream)
+        }
+    }
+
+    /// Capture the GPU operations recorded by `record` on `compute_stream` into
+    /// `block_graphs[block]` as an instantiated `CUgraphExec`.
+    pub fn capture_block_graph<F>(&mut self, block: usize, record: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        if block >= self.block_graphs.len() {
+            return Err(Error::Schedule(format!(
+                "block index {block} out of range ({})",
+                self.block_graphs.len()
+            )));
+        }
+        // SAFETY: `compute_stream` is a non-blocking stream idle before capture.
+        unsafe { self.driver.stream_begin_capture(self.compute_stream) }?;
+        let record_res = record();
+        // Always end capture even if `record()` returned an error so the stream returns to normal mode.
+        // SAFETY: `compute_stream` is in capture mode from `stream_begin_capture` above.
+        let graph_res = unsafe { self.driver.stream_end_capture(self.compute_stream) };
+        let graph = match (record_res, graph_res) {
+            (Ok(()), Ok(g)) => g,
+            (Err(err), Ok(g)) => {
+                if !g.is_null() {
+                    // SAFETY: `g` was just returned by `stream_end_capture`.
+                    let _ = unsafe { self.driver.graph_destroy(g) };
+                }
+                return Err(err);
+            }
+            (Err(err), Err(_)) => return Err(err),
+            (Ok(()), Err(err)) => return Err(err),
+        };
+        // SAFETY: `graph` is a valid captured `CUgraph`.
+        let exec_res = unsafe { self.driver.graph_instantiate(graph) };
+        // SAFETY: `graph` is no longer needed once instantiated (or on failure).
+        let _ = unsafe { self.driver.graph_destroy(graph) };
+        let exec = exec_res?;
+        if let Some(old) = self.block_graphs[block].replace(exec)
+            && !old.is_null()
+        {
+            // SAFETY: Replacing a prior instantiated graph after synchronization.
+            let _ = unsafe { self.driver.graph_exec_destroy(old) };
+        }
+        Ok(())
+    }
+
+    /// Replay the captured `CUgraphExec` for `block` on `compute_stream`.
+    pub fn launch_block_graph(&self, block: usize) -> Result<()> {
+        let exec = self
+            .block_graph(block)
+            .ok_or_else(|| Error::Schedule(format!("block graph {block} has not been captured")))?;
+        // SAFETY: `exec` is owned by `self` and caller ensures block weights are resident.
+        unsafe { self.driver.graph_launch(exec, self.compute_stream) }
     }
 
     pub fn check_cancelled(cancel: &AtomicBool, block: usize) -> Result<()> {
@@ -634,14 +1045,128 @@ impl Drop for CudaBlockGraphRuntime {
     }
 }
 
+// ============================================================================
+// cuBLASLt C-ABI constants, descriptors, heuristics, and row-major GEMM wrappers
+// ============================================================================
+
+/// NVIDIA `cudaDataType_t` numeric codes (CUDA 12/13 ABI).
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CublasDataType {
+    F32 = 0,
+    F16 = 2,
+    I8 = 3,
+    Bf16 = 14,
+    Fp8E4M3 = 28,
+}
+
+/// NVIDIA `cublasComputeType_t` numeric codes (CUDA 12/13 ABI).
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CublasComputeType {
+    F32 = 68,
+    I32 = 70,
+}
+
+const CUBLAS_OP_N: c_int = 0;
+const CUBLAS_OP_T: c_int = 1;
+const CUBLASLT_MATMUL_DESC_TRANSA: c_int = 3;
+const CUBLASLT_MATMUL_DESC_TRANSB: c_int = 4;
+const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: c_int = 17;
+const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: c_int = 18;
+const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: c_int = 1;
+
+/// Exact C-ABI layout of `cublasLtMatmulAlgo_t` (64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CublasLtMatmulAlgo {
+    data: [u64; 8],
+}
+
+/// Exact C-ABI layout of `cublasLtMatmulHeuristicResult_t` (96 bytes on 64-bit platforms).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CublasLtMatmulHeuristicResult {
+    algo: CublasLtMatmulAlgo,
+    workspace_size: usize,
+    state: c_int,
+    waves_count: f32,
+    reserved: [c_int; 4],
+}
+
+impl Default for CublasLtMatmulHeuristicResult {
+    fn default() -> Self {
+        Self {
+            algo: CublasLtMatmulAlgo { data: [0; 8] },
+            workspace_size: 0,
+            state: 0,
+            waves_count: 0.0,
+            reserved: [0; 4],
+        }
+    }
+}
+
 type FnCublasLtCreate = unsafe extern "C" fn(*mut CublasLtHandle) -> c_int;
 type FnCublasLtDestroy = unsafe extern "C" fn(CublasLtHandle) -> c_int;
+type FnCublasLtMatmulDescCreate =
+    unsafe extern "C" fn(*mut CublasLtMatmulDesc, c_int, c_int) -> c_int;
+type FnCublasLtMatmulDescDestroy = unsafe extern "C" fn(CublasLtMatmulDesc) -> c_int;
+type FnCublasLtMatmulDescSetAttribute =
+    unsafe extern "C" fn(CublasLtMatmulDesc, c_int, *const c_void, usize) -> c_int;
+type FnCublasLtMatrixLayoutCreate =
+    unsafe extern "C" fn(*mut CublasLtMatrixLayout, c_int, u64, u64, i64) -> c_int;
+type FnCublasLtMatrixLayoutDestroy = unsafe extern "C" fn(CublasLtMatrixLayout) -> c_int;
+type FnCublasLtMatmulPreferenceCreate =
+    unsafe extern "C" fn(*mut CublasLtMatmulPreference) -> c_int;
+type FnCublasLtMatmulPreferenceDestroy = unsafe extern "C" fn(CublasLtMatmulPreference) -> c_int;
+type FnCublasLtMatmulPreferenceSetAttribute =
+    unsafe extern "C" fn(CublasLtMatmulPreference, c_int, *const c_void, usize) -> c_int;
+type FnCublasLtMatmulAlgoGetHeuristic = unsafe extern "C" fn(
+    CublasLtHandle,
+    CublasLtMatmulDesc,
+    CublasLtMatrixLayout,
+    CublasLtMatrixLayout,
+    CublasLtMatrixLayout,
+    CublasLtMatrixLayout,
+    CublasLtMatmulPreference,
+    c_int,
+    *mut CublasLtMatmulHeuristicResult,
+    *mut c_int,
+) -> c_int;
+type FnCublasLtMatmul = unsafe extern "C" fn(
+    CublasLtHandle,
+    CublasLtMatmulDesc,
+    *const c_void,
+    *const c_void,
+    CublasLtMatrixLayout,
+    *const c_void,
+    CublasLtMatrixLayout,
+    *const c_void,
+    *const c_void,
+    CublasLtMatrixLayout,
+    *mut c_void,
+    CublasLtMatrixLayout,
+    *const CublasLtMatmulAlgo,
+    *mut c_void,
+    usize,
+    CuStream,
+) -> c_int;
 
-/// Dynamically loaded `cuBLASLt` handle for BF16/FP16/FP8 dense linears and modulation heads.
+/// Dynamically loaded `cuBLASLt` handle for BF16/FP16/FP8/INT8 linear projections.
 pub struct CublasLt {
     _lib: Library,
     handle: CublasLtHandle,
     destroy: FnCublasLtDestroy,
+    desc_create: FnCublasLtMatmulDescCreate,
+    desc_destroy: FnCublasLtMatmulDescDestroy,
+    desc_set_attr: FnCublasLtMatmulDescSetAttribute,
+    layout_create: FnCublasLtMatrixLayoutCreate,
+    layout_destroy: FnCublasLtMatrixLayoutDestroy,
+    pref_create: FnCublasLtMatmulPreferenceCreate,
+    pref_destroy: FnCublasLtMatmulPreferenceDestroy,
+    pref_set_attr: FnCublasLtMatmulPreferenceSetAttribute,
+    algo_get_heuristic: FnCublasLtMatmulAlgoGetHeuristic,
+    matmul: FnCublasLtMatmul,
 }
 
 impl CublasLt {
@@ -667,29 +1192,442 @@ impl CublasLt {
         let lib = loaded.ok_or_else(|| {
             Error::CudaUnavailable(format!("failed to load cuBLASLt ({last_err})"))
         })?;
-        // SAFETY: Symbol signatures match NVIDIA's `cublasLt.h` C ABI.
-        let create: FnCublasLtCreate = *unsafe { lib.get(b"cublasLtCreate\0") }
-            .map_err(|e| Error::CudaUnavailable(format!("missing cublasLtCreate: {e}")))?;
-        // SAFETY: Symbol signatures match NVIDIA's `cublasLt.h` C ABI.
-        let destroy: FnCublasLtDestroy = *unsafe { lib.get(b"cublasLtDestroy\0") }
-            .map_err(|e| Error::CudaUnavailable(format!("missing cublasLtDestroy: {e}")))?;
+        macro_rules! sym {
+            ($name:literal, $ty:ty) => {{
+                // SAFETY: Symbol signatures match NVIDIA's `cublasLt.h` C ABI.
+                let s = unsafe { lib.get::<$ty>($name) }.map_err(|e| {
+                    Error::CudaUnavailable(format!(
+                        "missing cuBLASLt symbol {}: {e}",
+                        String::from_utf8_lossy($name)
+                    ))
+                })?;
+                *s
+            }};
+        }
+        let create = sym!(b"cublasLtCreate\0", FnCublasLtCreate);
+        let destroy = sym!(b"cublasLtDestroy\0", FnCublasLtDestroy);
+        let desc_create = sym!(b"cublasLtMatmulDescCreate\0", FnCublasLtMatmulDescCreate);
+        let desc_destroy = sym!(b"cublasLtMatmulDescDestroy\0", FnCublasLtMatmulDescDestroy);
+        let desc_set_attr = sym!(
+            b"cublasLtMatmulDescSetAttribute\0",
+            FnCublasLtMatmulDescSetAttribute
+        );
+        let layout_create = sym!(b"cublasLtMatrixLayoutCreate\0", FnCublasLtMatrixLayoutCreate);
+        let layout_destroy = sym!(
+            b"cublasLtMatrixLayoutDestroy\0",
+            FnCublasLtMatrixLayoutDestroy
+        );
+        let pref_create = sym!(
+            b"cublasLtMatmulPreferenceCreate\0",
+            FnCublasLtMatmulPreferenceCreate
+        );
+        let pref_destroy = sym!(
+            b"cublasLtMatmulPreferenceDestroy\0",
+            FnCublasLtMatmulPreferenceDestroy
+        );
+        let pref_set_attr = sym!(
+            b"cublasLtMatmulPreferenceSetAttribute\0",
+            FnCublasLtMatmulPreferenceSetAttribute
+        );
+        let algo_get_heuristic = sym!(
+            b"cublasLtMatmulAlgoGetHeuristic\0",
+            FnCublasLtMatmulAlgoGetHeuristic
+        );
+        let matmul = sym!(b"cublasLtMatmul\0", FnCublasLtMatmul);
+
         let mut handle = std::ptr::null_mut();
         // SAFETY: `handle` is a valid out-pointer.
-        let status = unsafe { create(&mut handle) };
-        if status != 0 {
-            return Err(Error::CudaUnavailable(format!(
-                "cublasLtCreate failed with status {status}"
-            )));
-        }
+        check_cublas("cublasLtCreate", unsafe { create(&mut handle) })?;
         Ok(Self {
             _lib: lib,
             handle,
             destroy,
+            desc_create,
+            desc_destroy,
+            desc_set_attr,
+            layout_create,
+            layout_destroy,
+            pref_create,
+            pref_destroy,
+            pref_set_attr,
+            algo_get_heuristic,
+            matmul,
         })
     }
 
     pub fn raw(&self) -> CublasLtHandle {
         self.handle
+    }
+
+    /// Row-major BF16 linear projection `Y[M, N] = X[M, K] @ W[N, K]^T` using FP32 accumulation
+    /// (`CUDA_R_16BF`, `CUBLAS_COMPUTE_32F`, `CUDA_R_32F` scale).
+    ///
+    /// Handled cleanly via the column-major transpose identity:
+    /// `Y^T[N, M] = op_T(W^T[K, N]) @ op_N(X^T[K, M])`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_bf16(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        self.linear_bf16_strided(x, k, w, k, y, n, m, n, k, workspace, stream)
+    }
+
+    /// Strided row-major BF16 linear projection `Y[M, N] = X[M, K] @ W[N, K]^T` where rows of
+    /// `X`, `W`, `Y` are spaced by `x_stride`, `w_stride`, `y_stride` elements respectively.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_bf16_strided(
+        &self,
+        x: CuDevicePtr,
+        x_stride: usize,
+        w: CuDevicePtr,
+        w_stride: usize,
+        y: CuDevicePtr,
+        y_stride: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        self.linear_row_major(
+            CublasDataType::Bf16,
+            CublasDataType::Bf16,
+            CublasDataType::Bf16,
+            CublasComputeType::F32,
+            CublasDataType::F32,
+            x,
+            x_stride,
+            w,
+            w_stride,
+            y,
+            y_stride,
+            m,
+            n,
+            k,
+            None,
+            None,
+            workspace,
+            stream,
+        )
+    }
+
+    /// Row-major tensorwise FP8 (`E4M3`) linear projection `Y_bf16[M, N] = (X_fp8 @ W_fp8^T) * sx * sw`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp8_e4m3(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        x_scale: CuDevicePtr,
+        w_scale: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        self.linear_row_major(
+            CublasDataType::Fp8E4M3,
+            CublasDataType::Fp8E4M3,
+            CublasDataType::Bf16,
+            CublasComputeType::F32,
+            CublasDataType::F32,
+            x,
+            k,
+            w,
+            k,
+            y,
+            n,
+            m,
+            n,
+            k,
+            Some(w_scale),
+            Some(x_scale),
+            workspace,
+            stream,
+        )
+    }
+
+    /// Row-major INT8 linear projection `Y_i32[M, N] = X_i8[M, K] @ W_i8[N, K]^T` (`CUBLAS_COMPUTE_32I`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_int8_to_i32(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        self.linear_row_major(
+            CublasDataType::I8,
+            CublasDataType::I8,
+            CublasDataType::F32,
+            CublasComputeType::I32,
+            CublasDataType::F32,
+            x,
+            k,
+            w,
+            k,
+            y,
+            n,
+            m,
+            n,
+            k,
+            None,
+            None,
+            workspace,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear_row_major(
+        &self,
+        a_type: CublasDataType,
+        b_type: CublasDataType,
+        out_type: CublasDataType,
+        compute_type: CublasComputeType,
+        scale_type: CublasDataType,
+        x: CuDevicePtr,
+        x_stride: usize,
+        w: CuDevicePtr,
+        w_stride: usize,
+        y: CuDevicePtr,
+        y_stride: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        a_scale_ptr: Option<CuDevicePtr>,
+        b_scale_ptr: Option<CuDevicePtr>,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if x == 0 || w == 0 || y == 0 {
+            return Err(Error::Kernel("null device pointer in cublasLtMatmul".into()));
+        }
+        if x_stride < k || w_stride < k || y_stride < n {
+            return Err(Error::Kernel(format!(
+                "invalid cuBLASLt strides (x={x_stride}, w={w_stride}, y={y_stride}) for M={m}, N={n}, K={k}"
+            )));
+        }
+
+        // RAII cleanup guards for descriptors so error paths never leak cuBLASLt metadata.
+        struct Guard<T: Copy> {
+            raw: T,
+            destroy: unsafe extern "C" fn(T) -> c_int,
+        }
+        impl<T: Copy> Drop for Guard<T> {
+            fn drop(&mut self) {
+                // SAFETY: Descriptor was created by the matching cuBLASLt create function.
+                let _ = unsafe { (self.destroy)(self.raw) };
+            }
+        }
+
+        let mut desc: CublasLtMatmulDesc = std::ptr::null_mut();
+        // SAFETY: Valid out-pointer and ABI enum codes.
+        check_cublas("cublasLtMatmulDescCreate", unsafe {
+            (self.desc_create)(&mut desc, compute_type as c_int, scale_type as c_int)
+        })?;
+        let desc_guard = Guard {
+            raw: desc,
+            destroy: self.desc_destroy,
+        };
+
+        let trans_a: c_int = CUBLAS_OP_T;
+        let trans_b: c_int = CUBLAS_OP_N;
+        // SAFETY: Setting TRANSA=T, TRANSB=N for column-major `(W @ X^T) = Y^T`.
+        check_cublas("cublasLtMatmulDescSetAttribute(TRANSA)", unsafe {
+            (self.desc_set_attr)(
+                desc_guard.raw,
+                CUBLASLT_MATMUL_DESC_TRANSA,
+                (&trans_a as *const c_int).cast(),
+                std::mem::size_of::<c_int>(),
+            )
+        })?;
+        // SAFETY: Setting TRANSB=N.
+        check_cublas("cublasLtMatmulDescSetAttribute(TRANSB)", unsafe {
+            (self.desc_set_attr)(
+                desc_guard.raw,
+                CUBLASLT_MATMUL_DESC_TRANSB,
+                (&trans_b as *const c_int).cast(),
+                std::mem::size_of::<c_int>(),
+            )
+        })?;
+
+        if let Some(a_sc) = a_scale_ptr {
+            let ptr_val = a_sc as *const c_void;
+            // SAFETY: Setting FP8 A scale device pointer attribute.
+            check_cublas("cublasLtMatmulDescSetAttribute(A_SCALE)", unsafe {
+                (self.desc_set_attr)(
+                    desc_guard.raw,
+                    CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                    (&ptr_val as *const *const c_void).cast(),
+                    std::mem::size_of::<*const c_void>(),
+                )
+            })?;
+        }
+        if let Some(b_sc) = b_scale_ptr {
+            let ptr_val = b_sc as *const c_void;
+            // SAFETY: Setting FP8 B scale device pointer attribute.
+            check_cublas("cublasLtMatmulDescSetAttribute(B_SCALE)", unsafe {
+                (self.desc_set_attr)(
+                    desc_guard.raw,
+                    CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                    (&ptr_val as *const *const c_void).cast(),
+                    std::mem::size_of::<*const c_void>(),
+                )
+            })?;
+        }
+
+        // Column-major matrix layouts:
+        //   A_col = W^T: rows = K, cols = N, ld = w_stride (transposed -> op(A) is [N, K])
+        //   B_col = X^T: rows = K, cols = M, ld = x_stride (non-transposed -> op(B) is [K, M])
+        //   C_col = D_col = Y^T: rows = N, cols = M, ld = y_stride
+        let mut a_layout: CublasLtMatrixLayout = std::ptr::null_mut();
+        // SAFETY: Valid layout parameters.
+        check_cublas("cublasLtMatrixLayoutCreate(A)", unsafe {
+            (self.layout_create)(
+                &mut a_layout,
+                a_type as c_int,
+                k as u64,
+                n as u64,
+                w_stride as i64,
+            )
+        })?;
+        let a_guard = Guard {
+            raw: a_layout,
+            destroy: self.layout_destroy,
+        };
+
+        let mut b_layout: CublasLtMatrixLayout = std::ptr::null_mut();
+        // SAFETY: Valid layout parameters.
+        check_cublas("cublasLtMatrixLayoutCreate(B)", unsafe {
+            (self.layout_create)(
+                &mut b_layout,
+                b_type as c_int,
+                k as u64,
+                m as u64,
+                x_stride as i64,
+            )
+        })?;
+        let b_guard = Guard {
+            raw: b_layout,
+            destroy: self.layout_destroy,
+        };
+
+        let mut c_layout: CublasLtMatrixLayout = std::ptr::null_mut();
+        // SAFETY: Valid layout parameters.
+        check_cublas("cublasLtMatrixLayoutCreate(C)", unsafe {
+            (self.layout_create)(
+                &mut c_layout,
+                out_type as c_int,
+                n as u64,
+                m as u64,
+                y_stride as i64,
+            )
+        })?;
+        let c_guard = Guard {
+            raw: c_layout,
+            destroy: self.layout_destroy,
+        };
+
+        let mut pref: CublasLtMatmulPreference = std::ptr::null_mut();
+        // SAFETY: Valid preference out-pointer.
+        check_cublas("cublasLtMatmulPreferenceCreate", unsafe {
+            (self.pref_create)(&mut pref)
+        })?;
+        let pref_guard = Guard {
+            raw: pref,
+            destroy: self.pref_destroy,
+        };
+        let max_ws = workspace.bytes() as u64;
+        // SAFETY: `max_ws` is a valid u64 workspace byte limit.
+        check_cublas("cublasLtMatmulPreferenceSetAttribute(MAX_WORKSPACE)", unsafe {
+            (self.pref_set_attr)(
+                pref_guard.raw,
+                CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                (&max_ws as *const u64).cast(),
+                std::mem::size_of::<u64>(),
+            )
+        })?;
+
+        let mut heuristic = CublasLtMatmulHeuristicResult::default();
+        let mut returned_count: c_int = 0;
+        // SAFETY: All descriptors and heuristic result out-buffer are valid.
+        check_cublas("cublasLtMatmulAlgoGetHeuristic", unsafe {
+            (self.algo_get_heuristic)(
+                self.handle,
+                desc_guard.raw,
+                a_guard.raw,
+                b_guard.raw,
+                c_guard.raw,
+                c_guard.raw,
+                pref_guard.raw,
+                1,
+                &mut heuristic,
+                &mut returned_count,
+            )
+        })?;
+        let algo_ptr: *const CublasLtMatmulAlgo = if returned_count > 0 && heuristic.state == 0 {
+            &heuristic.algo
+        } else {
+            std::ptr::null()
+        };
+
+        let alpha_f32: f32 = 1.0;
+        let beta_f32: f32 = 0.0;
+        let alpha_i32: i32 = 1;
+        let beta_i32: i32 = 0;
+        let (alpha_ptr, beta_ptr): (*const c_void, *const c_void) = match compute_type {
+            CublasComputeType::F32 => (
+                (&alpha_f32 as *const f32).cast(),
+                (&beta_f32 as *const f32).cast(),
+            ),
+            CublasComputeType::I32 => (
+                (&alpha_i32 as *const i32).cast(),
+                (&beta_i32 as *const i32).cast(),
+            ),
+        };
+        let ws_ptr = if workspace.bytes() > 0 {
+            workspace.ptr() as *mut c_void
+        } else {
+            std::ptr::null_mut()
+        };
+
+        // SAFETY: All device pointers, matrix dimensions, layouts, workspace, and stream are valid.
+        check_cublas("cublasLtMatmul", unsafe {
+            (self.matmul)(
+                self.handle,
+                desc_guard.raw,
+                alpha_ptr,
+                w as *const c_void,
+                a_guard.raw,
+                x as *const c_void,
+                b_guard.raw,
+                beta_ptr,
+                y as *const c_void,
+                c_guard.raw,
+                y as *mut c_void,
+                c_guard.raw,
+                algo_ptr,
+                ws_ptr,
+                workspace.bytes(),
+                stream.raw(),
+            )
+        })
     }
 }
 
@@ -703,10 +1641,461 @@ impl Drop for CublasLt {
     }
 }
 
+// ============================================================================
+// Safe wrapper around precompiled `libember_kernels_sm{arch}.so` elementwise ops
+// ============================================================================
+
+/// Safe Rust handle around a loaded `libember_kernels_sm{arch}.so` sidecar for BF16 DiT ops.
+pub struct EmberKernelOps {
+    _sidecar: KernelSidecarBundle,
+    ew: EmberElementwiseBundle,
+}
+
+impl EmberKernelOps {
+    /// Load `libember_kernels_sm{arch}.so` and verify all required `ember_*_bf16` entrypoints exist.
+    pub fn load(path: &Path) -> Result<Self> {
+        let sidecar = KernelSidecarBundle::load(path)?;
+        let ew = sidecar.require_elementwise()?;
+        Ok(Self {
+            _sidecar: sidecar,
+            ew,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_bf16(
+        &self,
+        x: CuDevicePtr,
+        weight: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        rows: i64,
+        dim: i32,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid device pointers matching `(rows, dim)` on `stream`.
+        check_cu("ember_rms_norm_bf16", unsafe {
+            (self.ew.rms_norm_bf16)(
+                x as *const c_void,
+                w_ptr,
+                out as *mut c_void,
+                rows,
+                dim,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_rms_norm_bf16(
+        &self,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        out: CuDevicePtr,
+        tokens: i64,
+        heads: i32,
+        head_dim: i32,
+        token_stride: i64,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        // SAFETY: Caller supplies valid device pointers matching `(tokens, heads, head_dim)`.
+        check_cu("ember_qk_rms_norm_bf16", unsafe {
+            (self.ew.qk_rms_norm_bf16)(
+                x as *const c_void,
+                weight as *const c_void,
+                out as *mut c_void,
+                tokens,
+                heads,
+                head_dim,
+                token_stride,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn adaln_modulate_bf16(
+        &self,
+        x: CuDevicePtr,
+        shift: CuDevicePtr,
+        scale: CuDevicePtr,
+        out: CuDevicePtr,
+        rows: i64,
+        dim: i32,
+        rows_per_batch: i64,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        // SAFETY: Caller supplies valid device buffers for `x`, `shift`, `scale`, `out`.
+        check_cu("ember_adaln_modulate_bf16", unsafe {
+            (self.ew.adaln_modulate_bf16)(
+                x as *const c_void,
+                shift as *const c_void,
+                scale as *const c_void,
+                out as *mut c_void,
+                rows,
+                dim,
+                rows_per_batch,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_residual_bf16(
+        &self,
+        x: CuDevicePtr,
+        sub: CuDevicePtr,
+        gate: Option<CuDevicePtr>,
+        rows: i64,
+        dim: i32,
+        rows_per_batch: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let gate_ptr = gate.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid device buffers for `x`, `sub`, and optional `gate`.
+        check_cu("ember_gated_residual_bf16", unsafe {
+            (self.ew.gated_residual_bf16)(
+                x as *mut c_void,
+                sub as *const c_void,
+                gate_ptr,
+                rows,
+                dim,
+                rows_per_batch,
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn silu_bf16(
+        &self,
+        x: CuDevicePtr,
+        out: CuDevicePtr,
+        count: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        // SAFETY: Caller supplies valid BF16 device buffers of `count` elements.
+        check_cu("ember_silu_bf16", unsafe {
+            (self.ew.silu_bf16)(x as *const c_void, out as *mut c_void, count, stream.raw())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn silu_mul_bf16(
+        &self,
+        gate_up: CuDevicePtr,
+        up: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        rows: i64,
+        inner_dim: i32,
+        in_row_stride: i64,
+        out_row_stride: i64,
+        gate_first: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let up_ptr = up.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid device buffers matching row count and strides.
+        check_cu("ember_silu_mul_bf16", unsafe {
+            (self.ew.silu_mul_bf16)(
+                gate_up as *const c_void,
+                up_ptr,
+                out as *mut c_void,
+                rows,
+                inner_dim,
+                in_row_stride,
+                out_row_stride,
+                i32::from(gate_first),
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_4d_bf16(
+        &self,
+        q: CuDevicePtr,
+        k: Option<CuDevicePtr>,
+        cos_table: CuDevicePtr,
+        sin_table: CuDevicePtr,
+        batch: i32,
+        seq: i32,
+        heads: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        interleaved: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let k_ptr = k.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
+        // SAFETY: Caller supplies valid Q/K and precomputed f32 cos/sin tables.
+        check_cu("ember_rope_4d_bf16", unsafe {
+            (self.ew.rope_4d_bf16)(
+                q as *mut c_void,
+                k_ptr,
+                cos_table as *const f32,
+                sin_table as *const f32,
+                batch,
+                seq,
+                heads,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                i32::from(interleaved),
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_sdpa_bf16(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        // SAFETY: Caller supplies valid Q/K/V/O device buffers matching sequence lengths & strides.
+        check_cu("ember_flash_sdpa_bf16", unsafe {
+            (self.ew.flash_sdpa_bf16)(
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                scale,
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn euler_step_bf16(
+        &self,
+        x: CuDevicePtr,
+        pred: CuDevicePtr,
+        dt: f32,
+        count: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        // SAFETY: Caller supplies valid BF16 device buffers of `count` elements.
+        check_cu("ember_euler_step_bf16", unsafe {
+            (self.ew.euler_step_bf16)(
+                x as *mut c_void,
+                pred as *const c_void,
+                dt,
+                count,
+                stream.raw(),
+            )
+        })
+    }
+}
+
+// ============================================================================
+// Safe `varena` bridge isolating unsafe `use_on` / `commit_completed` / `into_fenced_region`
+// ============================================================================
+
+/// Safe helpers around `varena`'s unsafe stream-ordering and fill-commit transitions.
+pub mod varena_bridge {
+    use std::sync::{Arc, Mutex};
+
+    use super::{
+        CU_STREAM_NON_BLOCKING, CuContext, CuDevicePtr, CuStream, CudaBlockGraphRuntime,
+        CudaDriver, StreamHandle,
+    };
+    use crate::{Error, Result};
+
+    /// Thread-safe CUDA upload context owned by `varena::Source` implementations.
+    ///
+    /// Binds the device's primary CUDA context on whichever thread (`main` or `varena-ahead-*`)
+    /// executes `Source::fill`, serializes copies on its dedicated non-blocking stream, and
+    /// synchronizes before `commit_completed`.
+    pub struct VarenaUploadContext {
+        driver: Arc<CudaDriver>,
+        context: CuContext,
+        copy_stream: CuStream,
+        lock: Mutex<()>,
+    }
+
+    // SAFETY: All CUDA calls on `copy_stream` are serialized by `self.lock` after binding
+    // `self.context` to the calling thread.
+    unsafe impl Send for VarenaUploadContext {}
+    // SAFETY: Same lock-serialized CUDA primary-context discipline as `Send`.
+    unsafe impl Sync for VarenaUploadContext {}
+
+    impl VarenaUploadContext {
+        pub fn from_runtime(runtime: &CudaBlockGraphRuntime) -> Result<Self> {
+            let driver = runtime.driver_arc();
+            let context = runtime.context();
+            // SAFETY: `context` is the live primary context retained by `runtime`.
+            unsafe { driver.ctx_set_current(context) }?;
+            let copy_stream = driver.stream_create(CU_STREAM_NON_BLOCKING)?;
+            Ok(Self {
+                driver,
+                context,
+                copy_stream,
+                lock: Mutex::new(()),
+            })
+        }
+
+        /// Synchronously upload `data` into a mapped `varena::Fill` at `byte_offset`.
+        pub fn upload_slice(
+            &self,
+            fill: &varena::Fill,
+            byte_offset: usize,
+            data: &[u8],
+        ) -> std::result::Result<(), varena::Error> {
+            if data.is_empty() {
+                return Ok(());
+            }
+            let end = byte_offset.saturating_add(data.len());
+            if end > fill.len() {
+                return Err(varena::Error::Invalid(
+                    "VarenaUploadContext::upload_slice exceeds varena Fill length",
+                ));
+            }
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let dst: CuDevicePtr = fill.ptr() + byte_offset as u64;
+            // SAFETY: Primary context is bound on this thread; `fill` maps `[ptr..ptr+len)`;
+            // `stream_synchronize` finishes before `data` is dropped.
+            unsafe {
+                self.driver
+                    .ctx_set_current(self.context)
+                    .map_err(|e| varena::Error::Source {
+                        status: -1,
+                        detail: e.to_string(),
+                        bytes: data.len() as u64,
+                    })?;
+                self.driver
+                    .memcpy_htod_async(dst, data.as_ptr().cast(), data.len(), self.copy_stream)
+                    .map_err(|e| varena::Error::Source {
+                        status: -1,
+                        detail: e.to_string(),
+                        bytes: data.len() as u64,
+                    })?;
+                self.driver
+                    .stream_synchronize(self.copy_stream)
+                    .map_err(|e| varena::Error::Source {
+                        status: -1,
+                        detail: e.to_string(),
+                        bytes: data.len() as u64,
+                    })?;
+            }
+            Ok(())
+        }
+
+        /// Synchronously zero-fill an entire mapped `varena::Fill`.
+        pub fn zero_fill(&self, fill: &varena::Fill) -> std::result::Result<(), varena::Error> {
+            if fill.is_empty() {
+                return Ok(());
+            }
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: Primary context is bound on this thread; `fill` owns `[ptr..ptr+len)`.
+            unsafe {
+                self.driver
+                    .ctx_set_current(self.context)
+                    .map_err(|e| varena::Error::Source {
+                        status: -1,
+                        detail: e.to_string(),
+                        bytes: fill.len() as u64,
+                    })?;
+                self.driver
+                    .memset_d8_async(fill.ptr(), 0, fill.len(), self.copy_stream)
+                    .map_err(|e| varena::Error::Source {
+                        status: -1,
+                        detail: e.to_string(),
+                        bytes: fill.len() as u64,
+                    })?;
+                self.driver
+                    .stream_synchronize(self.copy_stream)
+                    .map_err(|e| varena::Error::Source {
+                        status: -1,
+                        detail: e.to_string(),
+                        bytes: fill.len() as u64,
+                    })?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for VarenaUploadContext {
+        fn drop(&mut self) {
+            if !self.copy_stream.is_null() {
+                // SAFETY: Primary context is still retained by `CudaBlockGraphRuntime`.
+                let _ = unsafe { self.driver.ctx_set_current(self.context) };
+                // SAFETY: `self.copy_stream` is a live stream owned exclusively by `self`.
+                let _ = unsafe { self.driver.stream_synchronize(self.copy_stream) };
+                // SAFETY: `self.copy_stream` is quiescent and destroyed once here.
+                let _ = unsafe { self.driver.stream_destroy(self.copy_stream) };
+                self.copy_stream = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// Map `varena::Error` into `ember_dit::Error`.
+    pub fn map_varena_err(err: varena::Error) -> Error {
+        Error::Kernel(format!("varena VMM error: {err}"))
+    }
+
+    /// Ensure `region` is physically resident on `consumer_stream`, invoking its `Source` on
+    /// demand and triggering `varena`'s background prefetch of the next block automatically.
+    pub fn use_region_on(
+        region: &Arc<varena::Region>,
+        consumer_stream: StreamHandle,
+    ) -> Result<varena::Pin> {
+        // SAFETY: `consumer_stream` is a live CUDA stream on this device's primary context.
+        unsafe { region.use_on(consumer_stream.as_u64()) }.map_err(map_varena_err)
+    }
+
+    /// Release `pin` with a stream fence on `consumer_stream` so `varena` only waits on that
+    /// stream if it later reclaims this region (zero context-join stall).
+    pub fn release_pin_fenced(pin: varena::Pin, consumer_stream: StreamHandle) {
+        let streams = [consumer_stream.as_u64()];
+        // SAFETY: All GPU kernels referencing `pin` were submitted to `consumer_stream`.
+        let _region = unsafe { pin.into_fenced_region(&streams) };
+    }
+
+    /// Commit a `varena::Fill` whose synchronous copies have already completed on the GPU.
+    pub fn commit_completed(fill: varena::Fill) -> std::result::Result<varena::Pin, varena::Error> {
+        // SAFETY: Every byte of `fill` was initialized and synchronized before calling this.
+        unsafe { fill.commit_completed() }
+    }
+}
+
 fn check_cu(op: &'static str, code: CuResult) -> Result<()> {
     if code == 0 {
         Ok(())
     } else {
         Err(Error::Kernel(format!("{op} failed with CUresult {code}")))
+    }
+}
+
+fn check_cublas(op: &'static str, code: c_int) -> Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(Error::Kernel(format!("{op} failed with cublasStatus {code}")))
     }
 }

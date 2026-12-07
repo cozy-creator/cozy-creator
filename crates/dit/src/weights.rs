@@ -99,6 +99,57 @@ pub struct ResolvedModelWeights {
     pub blocks: Vec<BlockRegionLayout>,
 }
 
+impl ResolvedModelWeights {
+    /// Repack all pinned and block regions using each tensor's logical BF16 byte size
+    /// (preserving `chunk`/`chunk_offset` when already plain BF16, and resizing encoded tensors
+    /// so TensorFS decoded BF16 bytes fit without overflow).
+    pub fn repack_logical_bf16(&self) -> Self {
+        let repack_layout = |layout: &BlockRegionLayout| -> BlockRegionLayout {
+            let tensors = layout
+                .tensors
+                .iter()
+                .map(|t| {
+                    if t.parts.len() == 1 && t.parts[0].role.is_empty() {
+                        t.clone()
+                    } else {
+                        BoundTensor {
+                            key: t.key.clone(),
+                            logical_dtype: "bf16".into(),
+                            logical_shape: t.logical_shape.clone(),
+                            lane: QuantLane::Bf16,
+                            stored_bytes: t.logical_bytes,
+                            logical_bytes: t.logical_bytes,
+                            parts: vec![BoundPart {
+                                role: "decoded_bf16".into(),
+                                dtype: "bf16".into(),
+                                shape: t.logical_shape.clone(),
+                                region_offset: 0,
+                                length: t.logical_bytes,
+                                chunk: 0,
+                                chunk_offset: 0,
+                            }],
+                        }
+                    }
+                })
+                .collect();
+            pack_region(&layout.name, layout.kind, tensors)
+        };
+        let pinned = repack_layout(&self.pinned);
+        let blocks: Vec<BlockRegionLayout> = self.blocks.iter().map(repack_layout).collect();
+        let total_stored_bytes =
+            pinned.raw_stored_bytes + blocks.iter().map(|b| b.raw_stored_bytes).sum::<u64>();
+        Self {
+            component: self.component.clone(),
+            dominant_lane: QuantLane::Bf16,
+            total_tensors: self.total_tensors,
+            total_stored_bytes,
+            total_logical_bytes: self.total_logical_bytes,
+            pinned,
+            blocks,
+        }
+    }
+}
+
 /// Round `offset` up to the next multiple of `VARENA_PART_ALIGN` (256 bytes).
 #[inline]
 pub fn align_up_256(offset: u64) -> u64 {
@@ -110,6 +161,75 @@ pub fn align_up_256(offset: u64) -> u64 {
 pub struct CheckpointResolver;
 
 impl CheckpointResolver {
+    /// Build a synthetic BF16 `ResolvedModelWeights` layout directly from a [`DitArchitecture`]
+    /// without needing a `.cozytensors` file on disk (used for `--bench-flux2 --synthetic` and
+    /// unit tests).
+    pub fn synthetic_bf16(arch: &dyn DitArchitecture) -> Result<ResolvedModelWeights> {
+        let expected = arch.expected_tensors();
+        let expected_by_key: BTreeMap<&str, &ExpectedTensor> =
+            expected.iter().map(|e| (e.key.as_str(), e)).collect();
+
+        let mut pinned_tensors = Vec::new();
+        let mut blocks = Vec::new();
+
+        for group in arch.block_groups() {
+            let mut group_tensors = Vec::new();
+            for key in &group.tensor_keys {
+                let Some(exp) = expected_by_key.get(key.as_str()).copied() else {
+                    return Err(Error::Weights(format!(
+                        "internal architecture mismatch: group {:?} references unknown key {:?}",
+                        group.name, key
+                    )));
+                };
+                let elem_count: u64 = exp.shape.iter().copied().product();
+                let byte_len = elem_count.checked_mul(2).ok_or_else(|| {
+                    Error::Weights(format!("synthetic tensor {:?} size overflow", exp.key))
+                })?;
+                group_tensors.push(BoundTensor {
+                    key: exp.key.clone(),
+                    logical_dtype: "bf16".into(),
+                    logical_shape: exp.shape.clone(),
+                    lane: QuantLane::Bf16,
+                    stored_bytes: byte_len,
+                    logical_bytes: byte_len,
+                    parts: vec![BoundPart {
+                        role: String::new(),
+                        dtype: "bf16".into(),
+                        shape: exp.shape.clone(),
+                        region_offset: 0,
+                        length: byte_len,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    }],
+                });
+            }
+            let layout = pack_region(&group.name, group.kind, group_tensors);
+            if group.kind == BlockGroupKind::StreamedBlock {
+                blocks.push(layout);
+            } else {
+                pinned_tensors.extend(layout.tensors);
+            }
+        }
+
+        let pinned = pack_region("pinned_shared", BlockGroupKind::PinnedShared, pinned_tensors);
+        let total_tensors =
+            pinned.tensors.len() + blocks.iter().map(|b| b.tensors.len()).sum::<usize>();
+        let total_stored_bytes =
+            pinned.raw_stored_bytes + blocks.iter().map(|b| b.raw_stored_bytes).sum::<u64>();
+        let total_logical_bytes =
+            pinned.logical_bytes + blocks.iter().map(|b| b.logical_bytes).sum::<u64>();
+
+        Ok(ResolvedModelWeights {
+            component: arch.component_name().to_owned(),
+            dominant_lane: QuantLane::Bf16,
+            total_tensors,
+            total_stored_bytes,
+            total_logical_bytes,
+            pinned,
+            blocks,
+        })
+    }
+
     /// Validate every required tensor key, logical shape, dtype, and encoded part role in
     /// `header`, then pack pinned shared weights and per-block weights into 256-byte-aligned
     /// `varena` `Region` layouts.
@@ -325,15 +445,373 @@ fn pack_region(
 
 #[cfg(feature = "cuda")]
 pub mod varena_bind {
-    //! Live `varena::Region` binding metadata for `--features cuda` execution.
+    //! Live `varena::Region` & standalone `DeviceBuf` weight binding for `--features cuda`.
 
-    use super::BlockRegionLayout;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
 
-    /// Stable virtual-address reservation descriptor for one `varena` block region.
-    #[derive(Debug, Clone)]
+    use tensorfs::format::Location;
+    use tensorfs::store::Checkpoint;
+
+    use super::{BlockRegionLayout, BoundTensor};
+    use crate::cuda_ffi::varena_bridge::{
+        VarenaUploadContext, commit_completed, map_varena_err, release_pin_fenced, use_region_on,
+    };
+    use crate::cuda_ffi::{CuDevicePtr, CudaBlockGraphRuntime, DeviceBuf, StreamHandle};
+    use crate::scheduler::f32_to_bf16_bits;
+    use crate::{Error, Result};
+
+    /// Underlying GPU storage backing one packed weight region (pinned shared or one DiT block).
+    pub enum RegionBacking {
+        /// `varena` VMM stable virtual-address region backed by a [`varena::Source`].
+        Varena(Arc<varena::Region>),
+        /// Standalone `cuMemAlloc_v2` device buffer (zero VMM streaming; full-resident mode).
+        Standalone(DeviceBuf),
+    }
+
+    /// Active residency guard for one weight region during kernel execution or graph capture.
+    pub struct ActiveRegionPin {
+        pin: Option<varena::Pin>,
+        stream: StreamHandle,
+    }
+
+    impl Drop for ActiveRegionPin {
+        fn drop(&mut self) {
+            if let Some(pin) = self.pin.take() {
+                release_pin_fenced(pin, self.stream);
+            }
+        }
+    }
+
+    /// Stable virtual-address reservation descriptor for one packed weight region (pinned or block).
     pub struct BoundBlockRegion {
         pub layout: BlockRegionLayout,
-        pub stable_va: u64,
+        pub stable_va: CuDevicePtr,
+        tensor_offsets: BTreeMap<String, u64>,
+        backing: RegionBacking,
+    }
+
+    impl BoundBlockRegion {
+        /// Build a `varena`-backed region that loads real checkpoint tensors on demand / ahead.
+        pub fn from_checkpoint_varena(
+            device: &'static varena::Device,
+            upload: Arc<VarenaUploadContext>,
+            checkpoint: Arc<Checkpoint>,
+            component: String,
+            layout: BlockRegionLayout,
+            set_name: &str,
+        ) -> Result<Self> {
+            let tensor_offsets = build_tensor_offset_map(&layout);
+            let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
+                Error::Weights(format!(
+                    "region {:?} size {} exceeds usize",
+                    layout.name, layout.aligned_bytes
+                ))
+            })?;
+            let source = Arc::new(CheckpointRegionSource {
+                upload,
+                checkpoint,
+                component,
+                tensors: layout.tensors.clone(),
+            });
+            let region = device
+                .region_in(aligned_len.max(256), source, Some(set_name))
+                .map_err(map_varena_err)?;
+            let stable_va = region.ptr();
+            Ok(Self {
+                layout,
+                stable_va,
+                tensor_offsets,
+                backing: RegionBacking::Varena(region),
+            })
+        }
+
+        /// Build a `varena`-backed region filled with deterministic synthetic BF16 weights.
+        pub fn from_synthetic_varena(
+            device: &'static varena::Device,
+            upload: Arc<VarenaUploadContext>,
+            layout: BlockRegionLayout,
+            seed: u64,
+            set_name: &str,
+        ) -> Result<Self> {
+            let tensor_offsets = build_tensor_offset_map(&layout);
+            let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
+                Error::Weights(format!(
+                    "region {:?} size {} exceeds usize",
+                    layout.name, layout.aligned_bytes
+                ))
+            })?;
+            let source = Arc::new(SyntheticRegionSource {
+                upload,
+                layout_name: layout.name.clone(),
+                tensors: layout.tensors.clone(),
+                seed,
+            });
+            let region = device
+                .region_in(aligned_len.max(256), source, Some(set_name))
+                .map_err(map_varena_err)?;
+            let stable_va = region.ptr();
+            Ok(Self {
+                layout,
+                stable_va,
+                tensor_offsets,
+                backing: RegionBacking::Varena(region),
+            })
+        }
+
+        /// Build a standalone `DeviceBuf`-backed region loaded eagerly from a `tensorfs` checkpoint.
+        pub fn from_checkpoint_standalone(
+            runtime: &CudaBlockGraphRuntime,
+            checkpoint: &Checkpoint,
+            component: &str,
+            layout: BlockRegionLayout,
+        ) -> Result<Self> {
+            let tensor_offsets = build_tensor_offset_map(&layout);
+            let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
+                Error::Weights(format!(
+                    "region {:?} size {} exceeds usize",
+                    layout.name, layout.aligned_bytes
+                ))
+            })?;
+            let buf = runtime.alloc_buf(aligned_len.max(256))?;
+            buf.zero_async(runtime.copy_stream_handle())?;
+            runtime.sync_copy()?;
+            for tensor in &layout.tensors {
+                let bytes = read_tensor_bf16_bytes(checkpoint, component, tensor)?;
+                let offset = primary_part_offset(tensor)?;
+                buf.upload_at_sync(offset, &bytes, runtime.copy_stream_handle())?;
+            }
+            let stable_va = buf.ptr();
+            Ok(Self {
+                layout,
+                stable_va,
+                tensor_offsets,
+                backing: RegionBacking::Standalone(buf),
+            })
+        }
+
+        /// Build a standalone `DeviceBuf`-backed region populated with deterministic synthetic BF16 weights.
+        pub fn from_synthetic_standalone(
+            runtime: &CudaBlockGraphRuntime,
+            layout: BlockRegionLayout,
+            seed: u64,
+        ) -> Result<Self> {
+            let tensor_offsets = build_tensor_offset_map(&layout);
+            let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
+                Error::Weights(format!(
+                    "region {:?} size {} exceeds usize",
+                    layout.name, layout.aligned_bytes
+                ))
+            })?;
+            let buf = runtime.alloc_buf(aligned_len.max(256))?;
+            let tile = build_synthetic_bf16_tile(seed, 4 * 1024 * 1024);
+            let mut offset = 0usize;
+            while offset < aligned_len {
+                let n = (aligned_len - offset).min(tile.len());
+                buf.upload_at_sync(offset, &tile[..n], runtime.copy_stream_handle())?;
+                offset += n;
+            }
+            // Overwrite 1D RMSNorm weights with exact 1.0 BF16 so synthetic norms stay well-conditioned.
+            for tensor in &layout.tensors {
+                if tensor.logical_shape.len() == 1 {
+                    let elems = tensor.logical_shape[0] as usize;
+                    let ones = bf16_constant_bytes(1.0, elems);
+                    let off = primary_part_offset(tensor)?;
+                    buf.upload_at_sync(off, &ones, runtime.copy_stream_handle())?;
+                }
+            }
+            let stable_va = buf.ptr();
+            Ok(Self {
+                layout,
+                stable_va,
+                tensor_offsets,
+                backing: RegionBacking::Standalone(buf),
+            })
+        }
+
+        /// Return the stable GPU virtual address for tensor `key` inside this region.
+        pub fn tensor_va(&self, key: &str) -> Result<CuDevicePtr> {
+            let off = self.tensor_offsets.get(key).copied().ok_or_else(|| {
+                Error::Weights(format!(
+                    "tensor {key:?} not bound in region {:?}",
+                    self.layout.name
+                ))
+            })?;
+            Ok(self.stable_va + off)
+        }
+
+        /// Ensure this region's physical pages are resident and pinned for `stream`.
+        pub fn acquire_pin(&self, stream: StreamHandle) -> Result<ActiveRegionPin> {
+            match &self.backing {
+                RegionBacking::Varena(region) => {
+                    let pin = use_region_on(region, stream)?;
+                    Ok(ActiveRegionPin {
+                        pin: Some(pin),
+                        stream,
+                    })
+                }
+                RegionBacking::Standalone(_) => Ok(ActiveRegionPin { pin: None, stream }),
+            }
+        }
+
+        /// Whether this region is backed by `varena` VMM.
+        pub fn is_varena(&self) -> bool {
+            matches!(self.backing, RegionBacking::Varena(_))
+        }
+    }
+
+    fn build_tensor_offset_map(layout: &BlockRegionLayout) -> BTreeMap<String, u64> {
+        let mut map = BTreeMap::new();
+        for t in &layout.tensors {
+            if let Some(p) = t.parts.iter().find(|p| p.role.is_empty() || p.role == "weight") {
+                map.insert(t.key.clone(), p.region_offset);
+            } else if let Some(p) = t.parts.first() {
+                map.insert(t.key.clone(), p.region_offset);
+            }
+        }
+        map
+    }
+
+    fn primary_part_offset(tensor: &BoundTensor) -> Result<usize> {
+        let part = tensor
+            .parts
+            .iter()
+            .find(|p| p.role.is_empty() || p.role == "weight")
+            .or_else(|| tensor.parts.first())
+            .ok_or_else(|| Error::Weights(format!("tensor {:?} has no stored parts", tensor.key)))?;
+        usize::try_from(part.region_offset)
+            .map_err(|_| Error::Weights(format!("tensor {:?} offset overflow", tensor.key)))
+    }
+
+    fn read_tensor_bf16_bytes(
+        checkpoint: &Checkpoint,
+        component: &str,
+        tensor: &BoundTensor,
+    ) -> Result<Vec<u8>> {
+        if tensor.parts.len() == 1 && tensor.parts[0].role.is_empty() {
+            let p = &tensor.parts[0];
+            let mut buf = vec![0u8; p.length as usize];
+            let loc = Location {
+                chunk: p.chunk,
+                offset: p.chunk_offset,
+                length: p.length,
+            };
+            checkpoint.bytes_into(&loc, &mut buf)?;
+            Ok(buf)
+        } else {
+            // Encoded tensors decode to logical BF16 bytes via TensorFS reference decode.
+            Ok(checkpoint.read(component, &tensor.key)?)
+        }
+    }
+
+    fn bf16_constant_bytes(value: f32, elems: usize) -> Vec<u8> {
+        let bits = f32_to_bf16_bits(value).to_le_bytes();
+        let mut out = Vec::with_capacity(elems * 2);
+        for _ in 0..elems {
+            out.extend_from_slice(&bits);
+        }
+        out
+    }
+
+    fn build_synthetic_bf16_tile(seed: u64, byte_len: usize) -> Vec<u8> {
+        let elems = byte_len / 2;
+        let mut out = Vec::with_capacity(elems * 2);
+        let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..elems {
+            // Deterministic xorshift64* small zero-mean BF16 values in [-0.008, +0.008]
+            // so 56-layer synthetic matmuls remain finite and non-trivial.
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let sample = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            let unit = ((sample >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0;
+            let bits = f32_to_bf16_bits(unit * 0.008).to_le_bytes();
+            out.extend_from_slice(&bits);
+        }
+        out
+    }
+
+    struct CheckpointRegionSource {
+        upload: Arc<VarenaUploadContext>,
+        checkpoint: Arc<Checkpoint>,
+        component: String,
+        tensors: Vec<BoundTensor>,
+    }
+
+    impl varena::Source for CheckpointRegionSource {
+        fn fill(
+            &self,
+            fill: varena::Fill,
+            _consumer: Option<u64>,
+        ) -> varena::Result<Option<varena::Pin>> {
+            self.upload.zero_fill(&fill)?;
+            for tensor in &self.tensors {
+                let bytes = read_tensor_bf16_bytes(&self.checkpoint, &self.component, tensor)
+                    .map_err(|e| varena::Error::Source {
+                        status: -1,
+                        detail: e.to_string(),
+                        bytes: tensor.logical_bytes,
+                    })?;
+                let offset = primary_part_offset(tensor).map_err(|e| varena::Error::Source {
+                    status: -1,
+                    detail: e.to_string(),
+                    bytes: tensor.logical_bytes,
+                })?;
+                self.upload.upload_slice(&fill, offset, &bytes)?;
+            }
+            let pin = commit_completed(fill)?;
+            Ok(Some(pin))
+        }
+
+        fn ahead(&self) -> bool {
+            true
+        }
+    }
+
+    struct SyntheticRegionSource {
+        upload: Arc<VarenaUploadContext>,
+        layout_name: String,
+        tensors: Vec<BoundTensor>,
+        seed: u64,
+    }
+
+    impl varena::Source for SyntheticRegionSource {
+        fn fill(
+            &self,
+            fill: varena::Fill,
+            _consumer: Option<u64>,
+        ) -> varena::Result<Option<varena::Pin>> {
+            let total = fill.len();
+            let tile_size = total.min(4 * 1024 * 1024);
+            let tile = build_synthetic_bf16_tile(
+                self.seed ^ (self.layout_name.len() as u64),
+                tile_size,
+            );
+            let mut offset = 0usize;
+            while offset < total {
+                let n = (total - offset).min(tile.len());
+                self.upload.upload_slice(&fill, offset, &tile[..n])?;
+                offset += n;
+            }
+            for tensor in &self.tensors {
+                if tensor.logical_shape.len() == 1 {
+                    let elems = tensor.logical_shape[0] as usize;
+                    let ones = bf16_constant_bytes(1.0, elems);
+                    let off = primary_part_offset(tensor).map_err(|e| varena::Error::Source {
+                        status: -1,
+                        detail: e.to_string(),
+                        bytes: tensor.logical_bytes,
+                    })?;
+                    self.upload.upload_slice(&fill, off, &ones)?;
+                }
+            }
+            let pin = commit_completed(fill)?;
+            Ok(Some(pin))
+        }
+
+        fn ahead(&self) -> bool {
+            true
+        }
     }
 }
 

@@ -193,14 +193,205 @@ pub type FnCozyRmsRope = unsafe extern "C" fn(
     stream: CuStream,
 );
 
+pub type FnCozyInt8MmaSyncGemm = unsafe extern "C" fn(
+    q: *const i8,
+    w: *const i8,
+    scales: *const f32,
+    w_scale: *const f32,
+    bias: *const c_void,
+    out: *mut c_void,
+    ldo: i64,
+    out_half: bool,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    sms: c_int,
+    config: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnCozyInt8Gemv = unsafe extern "C" fn(
+    x: *const c_void,
+    x_half: bool,
+    w: *const i8,
+    w_scale: *const f32,
+    bias: *const c_void,
+    out: *mut c_void,
+    out_half: bool,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    sms: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Pure CUDA Runtime BF16 elementwise / norm / 4D RoPE / tiled online-softmax SDPA / Euler
+/// entrypoints exported by `ember_elementwise.cu` in `libember_kernels_sm{arch}.so`.
+pub type FnEmberRmsNormBf16 = unsafe extern "C" fn(
+    x: *const c_void,
+    weight: *const c_void,
+    out: *mut c_void,
+    rows: i64,
+    dim: c_int,
+    eps: f32,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberQkRmsNormBf16 = unsafe extern "C" fn(
+    x: *const c_void,
+    weight: *const c_void,
+    out: *mut c_void,
+    tokens: i64,
+    heads: c_int,
+    head_dim: c_int,
+    token_stride: i64,
+    eps: f32,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberAdalnModulateBf16 = unsafe extern "C" fn(
+    x: *const c_void,
+    shift: *const c_void,
+    scale: *const c_void,
+    out: *mut c_void,
+    rows: i64,
+    dim: c_int,
+    rows_per_batch: i64,
+    eps: f32,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberGatedResidualBf16 = unsafe extern "C" fn(
+    x: *mut c_void,
+    sub: *const c_void,
+    gate: *const c_void,
+    rows: i64,
+    dim: c_int,
+    rows_per_batch: i64,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberSiluBf16 = unsafe extern "C" fn(
+    x: *const c_void,
+    out: *mut c_void,
+    count: i64,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberSiluMulBf16 = unsafe extern "C" fn(
+    gate_up: *const c_void,
+    up: *const c_void,
+    out: *mut c_void,
+    rows: i64,
+    inner_dim: c_int,
+    in_row_stride: i64,
+    out_row_stride: i64,
+    gate_first: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberRope4dBf16 = unsafe extern "C" fn(
+    q: *mut c_void,
+    k: *mut c_void,
+    cos_table: *const f32,
+    sin_table: *const f32,
+    batch: c_int,
+    seq: c_int,
+    heads: c_int,
+    head_dim: c_int,
+    q_seq_stride: i64,
+    k_seq_stride: i64,
+    interleaved: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberFlashSdpaBf16 = unsafe extern "C" fn(
+    q: *const c_void,
+    k: *const c_void,
+    v: *const c_void,
+    out: *mut c_void,
+    batch: c_int,
+    heads: c_int,
+    seq_q: c_int,
+    seq_k: c_int,
+    head_dim: c_int,
+    q_seq_stride: i64,
+    k_seq_stride: i64,
+    v_seq_stride: i64,
+    o_seq_stride: i64,
+    scale: f32,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberEulerStepBf16 = unsafe extern "C" fn(
+    x: *mut c_void,
+    pred: *const c_void,
+    dt: f32,
+    count: i64,
+    stream: CuStream,
+) -> CuResult;
+
+/// Resolved function-pointer table for the BF16 elementwise / norm / RoPE / SDPA / Euler
+/// kernels compiled from `crates/kernels/csrc/ember_elementwise.cu`.
+#[derive(Clone, Copy)]
+pub struct EmberElementwiseBundle {
+    pub rms_norm_bf16: FnEmberRmsNormBf16,
+    pub qk_rms_norm_bf16: FnEmberQkRmsNormBf16,
+    pub adaln_modulate_bf16: FnEmberAdalnModulateBf16,
+    pub gated_residual_bf16: FnEmberGatedResidualBf16,
+    pub silu_bf16: FnEmberSiluBf16,
+    pub silu_mul_bf16: FnEmberSiluMulBf16,
+    pub rope_4d_bf16: FnEmberRope4dBf16,
+    pub flash_sdpa_bf16: FnEmberFlashSdpaBf16,
+    pub euler_step_bf16: FnEmberEulerStepBf16,
+}
+
+#[cfg(feature = "cuda")]
+impl EmberElementwiseBundle {
+    fn try_from_library(lib: &Library) -> Option<Self> {
+        // SAFETY: All symbols match the exact `extern "C"` signatures in `ember_elementwise.cu`.
+        unsafe {
+            Some(Self {
+                rms_norm_bf16: *lib.get::<FnEmberRmsNormBf16>(b"ember_rms_norm_bf16\0").ok()?,
+                qk_rms_norm_bf16: *lib
+                    .get::<FnEmberQkRmsNormBf16>(b"ember_qk_rms_norm_bf16\0")
+                    .ok()?,
+                adaln_modulate_bf16: *lib
+                    .get::<FnEmberAdalnModulateBf16>(b"ember_adaln_modulate_bf16\0")
+                    .ok()?,
+                gated_residual_bf16: *lib
+                    .get::<FnEmberGatedResidualBf16>(b"ember_gated_residual_bf16\0")
+                    .ok()?,
+                silu_bf16: *lib.get::<FnEmberSiluBf16>(b"ember_silu_bf16\0").ok()?,
+                silu_mul_bf16: *lib
+                    .get::<FnEmberSiluMulBf16>(b"ember_silu_mul_bf16\0")
+                    .ok()?,
+                rope_4d_bf16: *lib
+                    .get::<FnEmberRope4dBf16>(b"ember_rope_4d_bf16\0")
+                    .ok()?,
+                flash_sdpa_bf16: *lib
+                    .get::<FnEmberFlashSdpaBf16>(b"ember_flash_sdpa_bf16\0")
+                    .ok()?,
+                euler_step_bf16: *lib
+                    .get::<FnEmberEulerStepBf16>(b"ember_euler_step_bf16\0")
+                    .ok()?,
+            })
+        }
+    }
+}
+
 /// Dynamically loaded handle to a per-SM C-ABI kernel sidecar shared library
-/// (`libember_kernels_sm{86,89,90,120}.so`, wrapping `cozy-runtime/kernels/csrc/` C++ host
-/// launchers via thin `extern "C"` shims — zero Python/PyTorch, zero `include_bytes!`).
+/// (`libember_kernels_sm{86,89,90,120}.so`, wrapping `ember_elementwise.cu` and optional
+/// `cozy-runtime/kernels/csrc/` C++ host launchers via thin `extern "C"` shims — zero
+/// Python/PyTorch, zero `include_bytes!`).
 #[cfg(feature = "cuda")]
 pub struct KernelSidecarBundle {
     _lib: Library,
+    pub elementwise: Option<EmberElementwiseBundle>,
     pub rms_rope: Option<FnCozyRmsRope>,
     pub int8_rotate_quantize: Option<FnCozyInt8RotateQuantize>,
+    pub int8_mma_sync_gemm: Option<FnCozyInt8MmaSyncGemm>,
+    pub int8_gemv: Option<FnCozyInt8Gemv>,
     pub fp8_quantize: Option<FnCozyFp8Quantize>,
     pub svdq_quantize: Option<FnCozySvdqQuantize>,
     pub svdq_gemm: Option<FnCozySvdqGemm>,
@@ -208,7 +399,8 @@ pub struct KernelSidecarBundle {
 
 #[cfg(feature = "cuda")]
 impl KernelSidecarBundle {
-    /// Open a precompiled C-ABI kernel sidecar library built from `cozy-runtime/kernels/csrc/`.
+    /// Open a precompiled C-ABI kernel sidecar library built from `ember_elementwise.cu`
+    /// (and optional `cozy-runtime/kernels/csrc/` wrappers).
     pub fn load(path: &Path) -> Result<Self> {
         // SAFETY: Loading a user/deployment-supplied native Ember kernel library.
         let lib = unsafe { Library::new(path) }.map_err(|e| {
@@ -217,6 +409,7 @@ impl KernelSidecarBundle {
                 path.display()
             ))
         })?;
+        let elementwise = EmberElementwiseBundle::try_from_library(&lib);
         // SAFETY: Optional symbol lookups matching C-ABI signatures exported from `ember-kernels`.
         let rms_rope = unsafe { lib.get::<FnCozyRmsRope>(b"launch_rms_rope_kernel\0") }
             .ok()
@@ -226,6 +419,15 @@ impl KernelSidecarBundle {
             unsafe { lib.get::<FnCozyInt8RotateQuantize>(b"cozy_int8_rotate_quantize\0") }
                 .ok()
                 .map(|s| *s);
+        // SAFETY: Optional symbol lookup for `cozy_int8_mma_sync_gemm`.
+        let int8_mma_sync_gemm =
+            unsafe { lib.get::<FnCozyInt8MmaSyncGemm>(b"cozy_int8_mma_sync_gemm\0") }
+                .ok()
+                .map(|s| *s);
+        // SAFETY: Optional symbol lookup for `cozy_int8_gemv`.
+        let int8_gemv = unsafe { lib.get::<FnCozyInt8Gemv>(b"cozy_int8_gemv\0") }
+            .ok()
+            .map(|s| *s);
         // SAFETY: Optional symbol lookup for `cozy_fp8_quantize`.
         let fp8_quantize = unsafe { lib.get::<FnCozyFp8Quantize>(b"cozy_fp8_quantize\0") }
             .ok()
@@ -240,11 +442,25 @@ impl KernelSidecarBundle {
             .map(|s| *s);
         Ok(Self {
             _lib: lib,
+            elementwise,
             rms_rope,
             int8_rotate_quantize,
+            int8_mma_sync_gemm,
+            int8_gemv,
             fp8_quantize,
             svdq_quantize,
             svdq_gemm,
+        })
+    }
+
+    /// Return the required BF16 elementwise/norm/RoPE/SDPA/Euler function table, or a clear error
+    /// if the loaded sidecar library does not export them.
+    pub fn require_elementwise(&self) -> Result<EmberElementwiseBundle> {
+        self.elementwise.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar library is missing required ember_*_bf16 symbols; rebuild with crates/kernels/scripts/build_sidecar.sh"
+                    .into(),
+            )
         })
     }
 }
