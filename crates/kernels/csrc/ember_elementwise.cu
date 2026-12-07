@@ -16,6 +16,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <mma.h>
 
 #include <cmath>
 #include <cstdint>
@@ -486,6 +487,206 @@ __global__ void __launch_bounds__(kFlashWarps * kWarpSize) flash_sdpa_bf16_kerne
 }
 
 // ============================================================================
+// 6b. SM80+ BF16 Tensor-Core WMMA FlashAttention-2 SDPA (head_dim == 128)
+//     Br = 64 (4 warps x 16 rows), Bc = 32, exact FP32 online softmax + FP32 O.
+//     Fits strictly within 48 KiB dynamic shared memory (zero cudaFuncSetAttribute
+//     needed -> 100% safe inside CUDA Graph capture).
+// ============================================================================
+
+constexpr int kWmmaWarps = 4;
+constexpr int kWmmaBr = kWmmaWarps * 16;  // 64 query rows per CTA
+constexpr int kWmmaBc = 32;               // 32 K/V tokens per tile
+constexpr int kWmmaD = 128;               // FLUX.2 head_dim = 128
+constexpr size_t kWmmaSmemBytes =
+    static_cast<size_t>(kWmmaBr) * kWmmaD * sizeof(float)             // o_smem:  32 KiB
+    + static_cast<size_t>(kWmmaBc) * kWmmaD * sizeof(__nv_bfloat16)   // kv_smem:  8 KiB
+    + static_cast<size_t>(kWmmaBr) * kWmmaBc * sizeof(float);         // s_smem:   8 KiB -> 48 KiB exact
+
+__global__ void __launch_bounds__(kWmmaWarps * kWarpSize) flash_sdpa_bf16_wmma_128_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    __nv_bfloat16* __restrict__ out,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int64_t v_seq_stride,
+    int64_t o_seq_stride,
+    float scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    using namespace nvcuda;
+    extern __shared__ unsigned char smem_raw[];
+
+    float* o_smem = reinterpret_cast<float*>(smem_raw);  // [64, 128] float (32 KiB)
+    __nv_bfloat16* kv_smem =
+        reinterpret_cast<__nv_bfloat16*>(o_smem + kWmmaBr * kWmmaD);  // [32, 128] bf16 (8 KiB)
+    float* s_smem =
+        reinterpret_cast<float*>(kv_smem + kWmmaBc * kWmmaD);  // [64, 32] float (8 KiB)
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int q_block_start = blockIdx.x * kWmmaBr;
+    const int head = blockIdx.y;
+    const int b = blockIdx.z;
+
+    const int64_t q_head_base =
+        static_cast<int64_t>(b) * seq_q * q_seq_stride + static_cast<int64_t>(head) * kWmmaD;
+    const int64_t k_head_base =
+        static_cast<int64_t>(b) * seq_k * k_seq_stride + static_cast<int64_t>(head) * kWmmaD;
+    const int64_t v_head_base =
+        static_cast<int64_t>(b) * seq_k * v_seq_stride + static_cast<int64_t>(head) * kWmmaD;
+    const int64_t o_head_base =
+        static_cast<int64_t>(b) * seq_q * o_seq_stride + static_cast<int64_t>(head) * kWmmaD;
+
+    // 1. Stage Q[64, 128] (16 KiB) transiently into o_smem (32 KiB), then load into registers.
+    __nv_bfloat16* q_stage = reinterpret_cast<__nv_bfloat16*>(o_smem);
+    constexpr int kQElems = kWmmaBr * kWmmaD;
+    for (int idx = tid; idx < kQElems; idx += kWmmaWarps * kWarpSize) {
+        const int r = idx / kWmmaD;
+        const int d = idx % kWmmaD;
+        const int q_row = q_block_start + r;
+        q_stage[idx] =
+            (q_row < seq_q) ? q[q_head_base + static_cast<int64_t>(q_row) * q_seq_stride + d]
+                            : f32_to_bf16(0.0f);
+    }
+    __syncthreads();
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> q_frag[8];
+    const __nv_bfloat16* q_warp_ptr = q_stage + warp * 16 * kWmmaD;
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt) {
+        wmma::load_matrix_sync(q_frag[kt], q_warp_ptr + kt * 16, kWmmaD);
+    }
+    __syncthreads();
+
+    // Zero o_smem[64, 128] floats before the K/V loop.
+    for (int idx = tid; idx < kWmmaBr * kWmmaD; idx += kWmmaWarps * kWarpSize) {
+        o_smem[idx] = 0.0f;
+    }
+    __syncthreads();
+
+    float* o_warp = o_smem + warp * 16 * kWmmaD;
+    float* s_warp = s_smem + warp * 16 * kWmmaBc;
+    __nv_bfloat16* p_warp = reinterpret_cast<__nv_bfloat16*>(s_warp);
+
+    float m_i[16];
+    float l_i[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        m_i[r] = -INFINITY;
+        l_i[r] = 0.0f;
+    }
+
+    constexpr int kKvElems = kWmmaBc * kWmmaD;
+    const __nv_bfloat16 zero_bf16 = f32_to_bf16(0.0f);
+
+    for (int k_start = 0; k_start < seq_k; k_start += kWmmaBc) {
+        // 2a. Cooperative coalesced load of K[32, 128] into kv_smem.
+        for (int idx = tid; idx < kKvElems; idx += kWmmaWarps * kWarpSize) {
+            const int j = idx / kWmmaD;
+            const int d = idx % kWmmaD;
+            const int k_row = k_start + j;
+            kv_smem[idx] =
+                (k_row < seq_k)
+                    ? k[k_head_base + static_cast<int64_t>(k_row) * k_seq_stride + d]
+                    : zero_bf16;
+        }
+        __syncthreads();
+
+        // 2b. S = Q[16, 128] @ K[32, 128]^T using BF16 Tensor Core WMMA -> s_warp[16, 32] float.
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> k_frag;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_s;
+#pragma unroll
+        for (int jt = 0; jt < 2; ++jt) {
+            wmma::fill_fragment(acc_s, 0.0f);
+            const __nv_bfloat16* k_tile_ptr = kv_smem + jt * 16 * kWmmaD;
+#pragma unroll
+            for (int kt = 0; kt < 8; ++kt) {
+                wmma::load_matrix_sync(k_frag, k_tile_ptr + kt * 16, kWmmaD);
+                wmma::mma_sync(acc_s, q_frag[kt], k_frag, acc_s);
+            }
+            wmma::store_matrix_sync(s_warp + jt * 16, acc_s, kWmmaBc, wmma::mem_row_major);
+        }
+        __syncthreads();
+
+        // 2c. Cooperative coalesced load of V[32, 128] into kv_smem while scores reside in s_warp.
+        for (int idx = tid; idx < kKvElems; idx += kWmmaWarps * kWarpSize) {
+            const int j = idx / kWmmaD;
+            const int d = idx % kWmmaD;
+            const int v_row = k_start + j;
+            kv_smem[idx] =
+                (v_row < seq_k)
+                    ? v[v_head_base + static_cast<int64_t>(v_row) * v_seq_stride + d]
+                    : zero_bf16;
+        }
+
+        // 2d. Exact FP32 online softmax per row r=0..15 + O rescale + in-place P[16, 32] BF16 pack.
+        // Safe in-place aliasing: row r reads float s_warp[r*32 + lane] (byte 128*r + 4*lane) and
+        // writes bf16 p_warp[r*32 + lane] (byte 64*r + 2*lane), strictly behind unread rows r' > r.
+        const bool col_valid = (k_start + lane) < seq_k;
+        for (int r = 0; r < 16; ++r) {
+            const float score = col_valid ? (s_warp[r * kWmmaBc + lane] * scale) : -INFINITY;
+            const float m_tile = warp_reduce_max(score);
+            const float m_new = fmaxf(m_i[r], m_tile);
+            const float alpha =
+                (m_i[r] == -INFINITY || m_new == -INFINITY) ? 0.0f : expf(m_i[r] - m_new);
+            const float p = (col_valid && m_new > -INFINITY) ? expf(score - m_new) : 0.0f;
+            const float l_tile = warp_reduce_sum(p);
+
+            if (k_start > 0 && alpha != 1.0f) {
+                float* o_row_ptr = o_warp + r * kWmmaD;
+#pragma unroll
+                for (int c = lane; c < kWmmaD; c += kWarpSize) {
+                    o_row_ptr[c] *= alpha;
+                }
+            }
+            p_warp[r * kWmmaBc + lane] = f32_to_bf16(p);
+            l_i[r] = l_i[r] * alpha + l_tile;
+            m_i[r] = m_new;
+        }
+        __syncthreads();
+
+        // 2e. O[16, 128] += P[16, 32] @ V[32, 128] using BF16 Tensor Core WMMA.
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> p_frag0;
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> p_frag1;
+        wmma::load_matrix_sync(p_frag0, p_warp, kWmmaBc);
+        wmma::load_matrix_sync(p_frag1, p_warp + 16, kWmmaBc);
+
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> v_frag;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_o;
+#pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+            wmma::load_matrix_sync(acc_o, o_warp + dt * 16, kWmmaD, wmma::mem_row_major);
+            wmma::load_matrix_sync(v_frag, kv_smem + dt * 16, kWmmaD);
+            wmma::mma_sync(acc_o, p_frag0, v_frag, acc_o);
+            wmma::load_matrix_sync(v_frag, kv_smem + 16 * kWmmaD + dt * 16, kWmmaD);
+            wmma::mma_sync(acc_o, p_frag1, v_frag, acc_o);
+            wmma::store_matrix_sync(o_warp + dt * 16, acc_o, kWmmaD, wmma::mem_row_major);
+        }
+        __syncthreads();
+    }
+
+    // 3. Normalize by 1 / l_i[r] and store BF16 output.
+    for (int r = 0; r < 16; ++r) {
+        const int q_row = q_block_start + warp * 16 + r;
+        if (q_row < seq_q) {
+            const float inv_l = (l_i[r] > 0.0f) ? __fdiv_rn(1.0f, l_i[r]) : 0.0f;
+            __nv_bfloat16* o_dst =
+                out + o_head_base + static_cast<int64_t>(q_row) * o_seq_stride;
+            const float* o_src = o_warp + r * kWmmaD;
+#pragma unroll
+            for (int c = lane; c < kWmmaD; c += kWarpSize) {
+                o_dst[c] = f32_to_bf16(o_src[c] * inv_l);
+            }
+        }
+    }
+#endif
+}
+
+// ============================================================================
 // 7. Exact FLUX.2 Rectified-Flow BF16 Euler Step
 //    x = bf16(float(x) + float(bf16(float(pred) * dt)))
 // ============================================================================
@@ -729,6 +930,28 @@ int ember_flash_sdpa_bf16(
     const int64_t eff_v = v_seq_stride > 0 ? v_seq_stride : default_stride;
     const int64_t eff_o = o_seq_stride > 0 ? o_seq_stride : default_stride;
     const float eff_scale = scale > 0.0f ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+
+    if (head_dim == ember::kWmmaD) {
+        const dim3 grid(
+            static_cast<unsigned int>((seq_q + ember::kWmmaBr - 1) / ember::kWmmaBr),
+            static_cast<unsigned int>(heads),
+            static_cast<unsigned int>(batch));
+        const dim3 block(ember::kWmmaWarps * ember::kWarpSize, 1, 1);
+        ember::flash_sdpa_bf16_wmma_128_kernel<<<grid, block, ember::kWmmaSmemBytes, stream>>>(
+            static_cast<const __nv_bfloat16*>(q),
+            static_cast<const __nv_bfloat16*>(k),
+            static_cast<const __nv_bfloat16*>(v),
+            static_cast<__nv_bfloat16*>(out),
+            heads,
+            seq_q,
+            seq_k,
+            eff_q,
+            eff_k,
+            eff_v,
+            eff_o,
+            eff_scale);
+        return static_cast<int>(cudaGetLastError());
+    }
 
     const dim3 grid(
         static_cast<unsigned int>((seq_q + ember::kFlashWarps - 1) / ember::kFlashWarps),

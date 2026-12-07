@@ -982,6 +982,34 @@ impl CudaBlockGraphRuntime {
         unsafe { self.driver.graph_launch(exec, self.compute_stream) }
     }
 
+    /// Synchronize both streams and destroy all instantiated `CUgraphExec` handles early.
+    ///
+    /// Callers holding dynamically loaded CUDA sidecar libraries (e.g. `EmberKernelOps`) or
+    /// `CublasLt` handles MUST call this before unloading those libraries or releasing the
+    /// primary CUDA context, otherwise `cuGraphExecDestroy` can dereference unloaded fatbins.
+    pub fn destroy_block_graphs(&mut self) {
+        if !self.context.is_null() {
+            // SAFETY: `self.context` is the retained primary context.
+            let _ = unsafe { self.driver.ctx_set_current(self.context) };
+        }
+        if !self.compute_stream.is_null() {
+            // SAFETY: `self.compute_stream` is a live stream owned by `self`.
+            let _ = unsafe { self.driver.stream_synchronize(self.compute_stream) };
+        }
+        if !self.copy_stream.is_null() {
+            // SAFETY: `self.copy_stream` is a live stream owned by `self`.
+            let _ = unsafe { self.driver.stream_synchronize(self.copy_stream) };
+        }
+        for slot in &mut self.block_graphs {
+            if let Some(exec) = slot.take()
+                && !exec.is_null()
+            {
+                // SAFETY: Streams are quiescent and `exec` is owned exclusively by `self`.
+                let _ = unsafe { self.driver.graph_exec_destroy(exec) };
+            }
+        }
+    }
+
     pub fn check_cancelled(cancel: &AtomicBool, block: usize) -> Result<()> {
         if cancel.load(Ordering::Acquire) {
             Err(Error::Schedule(format!(

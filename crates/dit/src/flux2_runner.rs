@@ -355,14 +355,18 @@ pub mod gpu {
 
     /// End-to-end zero-Python Rust FLUX.2 GPU executor (`cuBLASLt` + `libember_kernels_sm*.so`
     /// + `varena` VMM + per-block `CUgraphExec`).
+    ///
+    /// Field declaration order controls Rust drop order: GPU scratch buffers, `varena` weight
+    /// regions, `CublasLt`, and the CUDA sidecar `.so` MUST drop before `runtime` releases the
+    /// primary CUDA context. [`Drop`] additionally destroys all `CUgraphExec` handles first while
+    /// the sidecar fatbins and primary context are still loaded.
     pub struct Flux2GpuRunner {
         model: Flux2Model,
-        runtime: CudaBlockGraphRuntime,
+        scratch: Flux2Scratch,
+        blocks: Vec<BoundBlockRegion>,
+        pinned: BoundBlockRegion,
         cublas: CublasLt,
         ops: EmberKernelOps,
-        pinned: BoundBlockRegion,
-        blocks: Vec<BoundBlockRegion>,
-        scratch: Flux2Scratch,
         width: u32,
         height: u32,
         img_tokens: usize,
@@ -373,6 +377,15 @@ pub mod gpu {
         use_varena: bool,
         use_graphs: bool,
         varena_device: Option<&'static varena::Device>,
+        runtime: CudaBlockGraphRuntime,
+    }
+
+    impl Drop for Flux2GpuRunner {
+        fn drop(&mut self) {
+            // Destroy captured CUgraphExec handles while `ops` (`libember_kernels_*.so`),
+            // `cublas`, `blocks`, `scratch`, and the primary CUDA context are all still live.
+            self.runtime.destroy_block_graphs();
+        }
     }
 
     impl Flux2GpuRunner {
@@ -593,8 +606,10 @@ pub mod gpu {
             let mut peak_vram_used_bytes = 0u64;
             let mut total_vram_bytes = 0u64;
 
-            let ev_start = self.runtime.timing_event()?;
-            let ev_end = self.runtime.timing_event()?;
+            let mut block_events = Vec::with_capacity(self.blocks.len());
+            for _ in 0..self.blocks.len() {
+                block_events.push((self.runtime.timing_event()?, self.runtime.timing_event()?));
+            }
 
             let denoise_start = Instant::now();
 
@@ -602,12 +617,16 @@ pub mod gpu {
                 let t_now = win[0];
                 let t_next = win[1];
                 let step_t0 = Instant::now();
+                let measure_block = step_idx > 0 || timesteps.len() == 2;
+                let sample_per_block_vram = step_idx == 0;
 
                 // 1. Pinned shared prefix: time/guidance embed, shared modulations, x/context embedders.
                 self.run_prefix(t_now as f32, guidance)?;
 
                 // 2. All double-stream + single-stream DiT blocks with per-block `CUgraphExec`.
-                for block_idx in 0..self.blocks.len() {
+                // Events are recorded asynchronously without mid-step host synchronization so
+                // GPU blocks stay fully pipelined during steady-state steps.
+                for (block_idx, (ev_start, ev_end)) in block_events.iter().enumerate() {
                     let is_double = block_idx < num_double;
                     let compute_stream = self.runtime.compute_stream_handle();
                     let _pin = self.blocks[block_idx].acquire_pin(compute_stream)?;
@@ -666,26 +685,17 @@ pub mod gpu {
                             }
                         }
 
-                        // Measure steady-state replay timing on steps >= 1 (or step 0 if steps == 1).
-                        let measure_block = step_idx > 0 || timesteps.len() == 2;
                         if measure_block {
                             ev_start.record(compute_stream)?;
                         }
                         self.runtime.launch_block_graph(block_idx)?;
                         if measure_block {
                             ev_end.record(compute_stream)?;
-                            ev_end.synchronize()?;
-                            let ms = f64::from(ev_end.elapsed_ms_since(&ev_start)?);
-                            if is_double {
-                                double_replay_sum += ms;
-                                double_replay_count += 1;
-                            } else {
-                                single_replay_sum += ms;
-                                single_replay_count += 1;
-                            }
                         }
                     } else {
-                        ev_start.record(compute_stream)?;
+                        if measure_block {
+                            ev_start.record(compute_stream)?;
+                        }
                         if is_double {
                             record_double_block(
                                 block_idx,
@@ -710,20 +720,16 @@ pub mod gpu {
                                 compute_stream,
                             )?;
                         }
-                        ev_end.record(compute_stream)?;
-                        ev_end.synchronize()?;
-                        let ms = f64::from(ev_end.elapsed_ms_since(&ev_start)?);
-                        if is_double {
-                            double_replay_sum += ms;
-                            double_replay_count += 1;
-                        } else {
-                            single_replay_sum += ms;
-                            single_replay_count += 1;
+                        if measure_block {
+                            ev_end.record(compute_stream)?;
                         }
                     }
 
-                    // Track peak VRAM during block streaming.
-                    if let Ok((free, total)) = self.runtime.mem_info() {
+                    // Track peak VRAM per block on step 0 (captures VMM streaming high-water mark
+                    // without poisoning steady-state step latency with driver `cuMemGetInfo` locks).
+                    if sample_per_block_vram
+                        && let Ok((free, total)) = self.runtime.mem_info()
+                    {
                         total_vram_bytes = total as u64;
                         let used = total.saturating_sub(free) as u64;
                         if used > peak_vram_used_bytes {
@@ -736,6 +742,26 @@ pub mod gpu {
                 self.run_suffix_and_euler((t_next - t_now) as f32)?;
                 self.runtime.sync_compute()?;
                 step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
+
+                if measure_block {
+                    for (block_idx, (ev_s, ev_e)) in block_events.iter().enumerate() {
+                        let ms = f64::from(ev_e.elapsed_ms_since(ev_s)?);
+                        if block_idx < num_double {
+                            double_replay_sum += ms;
+                            double_replay_count += 1;
+                        } else {
+                            single_replay_sum += ms;
+                            single_replay_count += 1;
+                        }
+                    }
+                }
+                if let Ok((free, total)) = self.runtime.mem_info() {
+                    total_vram_bytes = total as u64;
+                    let used = total.saturating_sub(free) as u64;
+                    if used > peak_vram_used_bytes {
+                        peak_vram_used_bytes = used;
+                    }
+                }
             }
 
             let total_denoise_ms = denoise_start.elapsed().as_secs_f64() * 1000.0;
