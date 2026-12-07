@@ -343,7 +343,7 @@ fn commit(
         product.content = Some(content);
         product.source = Some(source);
     } else {
-        let mut whole = Sha256::new();
+        let mut whole = sha256::Sha256::new();
         let mut length = 0;
         for part in &publish.parts {
             let path = spool_file(spool, &part.local)?;
@@ -357,7 +357,7 @@ fn commit(
             });
         }
         product.content = Some(stored::Ref {
-            digest: whole.finalize().to_vec(),
+            digest: whole.finish().to_vec(),
             length,
         });
     }

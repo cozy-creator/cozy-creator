@@ -89,14 +89,54 @@ pub(super) fn credential(path: Option<&PathBuf>, prompt: &str, confirm: bool) ->
         if bytes.len() > 4096 { return Err(Error::new(Kind::Usage, "vault_credential", "credential exceeds 4096 bytes")); }
         String::from_utf8(bytes).map_err(|_| Error::new(Kind::Usage, "vault_credential", "credential must be UTF-8"))?.trim_end_matches(['\r', '\n']).to_owned()
     } else {
-        let value = rpassword::prompt_password(prompt).map_err(io)?;
-        if confirm && value != rpassword::prompt_password("Again: ").map_err(io)? {
+        let value = prompt_password(prompt).map_err(io)?;
+        if confirm && value != prompt_password("Again: ").map_err(io)? {
             return Err(Error::new(Kind::Usage, "vault_passphrase_mismatch", "the passphrases do not match"));
         }
         value
     };
     if value.is_empty() { return Err(Error::new(Kind::Usage, "vault_credential", "an empty credential is not accepted")); }
     Ok(value)
+}
+
+/// Prompts on the controlling terminal and reads one line without echoing typed characters.
+#[cfg(unix)]
+fn prompt_password(prompt: &str) -> std::io::Result<String> {
+    use std::io::BufRead as _;
+    use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
+
+    struct Restore<'a> {
+        tty: &'a std::fs::File,
+        saved: Termios,
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let _ = tcsetattr(self.tty, OptionalActions::Now, &self.saved);
+        }
+    }
+
+    let mut tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+    tty.write_all(prompt.as_bytes())?;
+    tty.flush()?;
+
+    let saved = tcgetattr(&tty).map_err(std::io::Error::from)?;
+    let mut hidden = saved.clone();
+    hidden.local_modes.remove(LocalModes::ECHO);
+    hidden.local_modes.insert(LocalModes::ECHONL);
+    tcsetattr(&tty, OptionalActions::Now, &hidden).map_err(std::io::Error::from)?;
+    let _restore = Restore { tty: &tty, saved };
+
+    let mut line = String::new();
+    std::io::BufReader::new(&tty).read_line(&mut line)?;
+    if !line.ends_with('\n') {
+        let _ = (&tty).write_all(b"\n");
+    }
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+#[cfg(windows)]
+fn prompt_password(prompt: &str) -> std::io::Result<String> {
+    rpassword::prompt_password(prompt)
 }
 
 pub(super) fn recovery_location(output: &Path, status: &VaultStatus) -> Result<(), Error> {

@@ -123,10 +123,10 @@ pub async fn get_pinned_into(url: &str, part: &Path, moved: &mut (dyn FnMut(u64)
     };
     get_pinned(url, from, &mut sink).await.map_err(|e| e.to_string())?;
     file.rewind().map_err(failed)?;
-    let mut hash = sha2::Sha256::default();
+    let mut hash = crate::sha256::Sha256::new();
     std::io::copy(&mut file, &mut hash).map_err(failed)?;
     file.rewind().map_err(failed)?;
-    Ok((file, crate::sha256::hex(&sha2::Digest::finalize(hash))))
+    Ok((file, crate::sha256::hex(&hash.finish())))
 }
 
 /// GET a link a person wrote into `sink`, for a caller that judges what it gets itself: http or https, a public

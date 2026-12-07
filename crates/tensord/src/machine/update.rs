@@ -1527,11 +1527,12 @@ pub(crate) fn pair_in(dir: &Path) -> Pair {
 fn identified(dir: &Path) -> io::Result<Pair> {
     let mut pair = pair_in(dir);
     for (distribution, _, path) in wheels(dir) {
-        let mut hash = Sha256::new();
+        let mut hash = tensorfs::sha256::Sha256::new();
         io::copy(&mut fs::File::open(path)?, &mut hash)?;
+        let digest = hex(&hash.finish());
         match distribution.as_str() {
-            "cozy_runtime" => pair.runtime_sha256 = hex(&hash.finalize()),
-            _ => pair.tensorfs_sha256 = hex(&hash.finalize()),
+            "cozy_runtime" => pair.runtime_sha256 = digest,
+            _ => pair.tensorfs_sha256 = digest,
         }
     }
     Ok(pair)

@@ -1,5 +1,6 @@
 //! Real Argon2id/AES-GCM envelopes, filesystem persistence and clock deadlines; no mocks or test-only KDF.
 //! Run as an e2e fixture, not a replacement for the installed CLI/mount proof.
+#![forbid(unsafe_code)]
 use std::{
     fs,
     path::PathBuf,

@@ -3,7 +3,6 @@
 //! Pythons every uv command gets, whatever it builds (a package's environment, the update's
 //! resolution, the toolchain).
 use platform::{paths::Home, tools};
-use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -101,7 +100,7 @@ impl Uv {
                 .join()
                 .map_err(|_| io::Error::other("the uv fetch panicked"))?
         })?;
-        if format!("{:x}", Sha256::digest(&fetched)) != archive.sha256 {
+        if tensorfs::sha256::hex_digest(&fetched) != archive.sha256 {
             return Err(io::Error::other(format!("{} does not match its pinned sha256", archive.url)));
         }
         let staging = dir.with_file_name(format!(".{}.fetching", tools::UV_VERSION));

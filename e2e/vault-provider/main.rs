@@ -2,6 +2,7 @@
 //!   vault-provider normal|crash-host <securefs> <artifacts>
 //!   vault-provider throughput <securefs> <artifacts> <bytes>   write, lock, unlock, read back: {write_MBps, read_MBps}
 //!   vault-provider controls <securefs> <artifacts>   an exited child's birth, then a mounted view's status read many times at once
+#![forbid(unsafe_code)]
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use project_mount::{MountOptions, Provider};
 use serde_json::json;

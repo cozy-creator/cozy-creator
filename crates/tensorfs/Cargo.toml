@@ -31,7 +31,7 @@ rand_distr = { version = "=0.5.1", default-features = false, features = ["std"],
 base64 = { workspace = true, optional = true }
 platform = { workspace = true, features = ["seams"] }
 # Public tag names are PEP 440 versions, ordered as pip orders them (src/format/repo.rs).
-pep440_rs = { version = "0.7.3", default-features = false }
+pep440_rs.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
