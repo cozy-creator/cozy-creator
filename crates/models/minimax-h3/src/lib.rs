@@ -1784,19 +1784,53 @@ impl MinimaxH3Model {
 
     /// Estimate peak activation & scratch bytes for `total_tokens` with chunked FFN (`ff_chunk <= 8192`).
     pub fn estimate_activation_bytes_for_tokens(&self, batch: u32, total_tokens: usize) -> u64 {
+        self.estimate_activation_bytes_chunked(batch, total_tokens, None)
+    }
+
+    /// Estimate peak activation & scratch bytes for `total_tokens` with optional query/token
+    /// activation chunking (`chunk_tokens` shrinks `work_buf`, `q_buf`, `attn_out`, and `ff_chunk`
+    /// while keeping exact full-sequence attention over `k_buf`/`v_buf`, allowing 15s `109k`-token
+    /// MiniMax-H3 to plan & execute inside 6–8 GiB VRAM).
+    pub fn estimate_activation_bytes_chunked(
+        &self,
+        batch: u32,
+        total_tokens: usize,
+        chunk_tokens: Option<usize>,
+    ) -> u64 {
         let b = u64::from(batch.max(1));
         let s = total_tokens as u64;
         let h = self.config.hidden_size;
         let inner = self.config.attn_inner_dim();
         let ff = self.config.ffn_dim;
-        let ff_chunk = s.min(8192);
-        // packed_hidden + work_buf (2*S*H) + Q/K/V/Attn (4*S*inner) + chunked SwiGLU (ff_chunk*3*FF)
-        // in BF16 (2B), plus 48 MiB workspace/RoPE/AdaLN buffer margin.
-        let hidden_bytes = b * s * (2 * h) * 2;
-        let qkv_attn_bytes = b * s * (4 * inner) * 2;
+        let chunk = chunk_tokens.map_or(s, |c| (c as u64).clamp(1, s.max(1)));
+        let ff_chunk = chunk.min(8192);
+        // Full-sequence: `packed_hidden (S*H)` + `K/V (2*S*inner)`.
+        // Chunked: `work_buf (chunk*H)` + `Q/AttnOut (2*chunk*inner)` + `SwiGLU (ff_chunk*3*FF)`.
+        let hidden_bytes = b * (s + chunk) * h * 2;
+        let qkv_attn_bytes = b * (2 * s + 2 * chunk) * inner * 2;
         let ff_chunk_bytes = b * ff_chunk * (3 * ff) * 2;
         let workspace_bytes = 48 * 1024 * 1024_u64;
         hidden_bytes + qkv_attn_bytes + ff_chunk_bytes + workspace_bytes
+    }
+
+    /// Recommend an automatic activation `--chunk-tokens` size when VRAM is tight (`<= 8.5 GiB`)
+    /// and sequence length is long (`> 32k` tokens, e.g. 15s `109k` tokens).
+    pub fn recommended_chunk_tokens(
+        vram_budget_bytes: Option<u64>,
+        total_tokens: usize,
+    ) -> Option<usize> {
+        let budget = vram_budget_bytes?;
+        if total_tokens <= 32_768 {
+            return None;
+        }
+        const GIB: u64 = 1 << 30;
+        if budget <= 6 * GIB + 512 * (1 << 20) {
+            Some(2048)
+        } else if budget <= 8 * GIB + 512 * (1 << 20) {
+            Some(4096)
+        } else {
+            None
+        }
     }
 
     /// Build the ordered kernel capture specification for main block `block_index`.
@@ -1922,6 +1956,19 @@ impl MinimaxH3Model {
         geom: &H3SequenceGeometry,
         lane: QuantLane,
     ) -> VmmStreamingPlan {
+        self.plan_vmm_streaming_chunked(vram_budget_bytes, geom, lane, None)
+    }
+
+    /// Variant of [`Self::plan_vmm_streaming`] that accounts for optional `--chunk-tokens <N>`
+    /// activation chunking (auto-selected for 15s `109k`-token runs on 6–8 GiB GPUs when `None`
+    /// is passed with `chunk_tokens` requested via [`Self::recommended_chunk_tokens`]).
+    pub fn plan_vmm_streaming_chunked(
+        &self,
+        vram_budget_bytes: u64,
+        geom: &H3SequenceGeometry,
+        lane: QuantLane,
+        chunk_tokens: Option<usize>,
+    ) -> VmmStreamingPlan {
         let pinned_bytes: u64 = self
             .pinned_expected()
             .iter()
@@ -1943,7 +1990,8 @@ impl MinimaxH3Model {
         let blocks_total_bytes: u64 = block_plans.iter().map(|b| b.weight_bytes).sum();
         let total_weight_bytes = pinned_bytes + refiner_bytes + blocks_total_bytes;
 
-        let activation_bytes = self.estimate_activation_bytes_for_tokens(1, geom.total_tokens);
+        let activation_bytes =
+            self.estimate_activation_bytes_chunked(1, geom.total_tokens, chunk_tokens);
         let fixed_overhead = pinned_bytes + activation_bytes;
         let available_cache_bytes = vram_budget_bytes.saturating_sub(fixed_overhead);
 
@@ -2467,5 +2515,51 @@ mod tests {
         let p180_bf16 = model.plan_vmm_streaming(180 * gib, &geom_5s, QuantLane::Bf16);
         assert!(p180_bf16.full_resident);
         assert_eq!(p180_bf16.estimated_h2d_bytes_per_step, 0);
+    }
+
+    #[test]
+    fn fifteen_second_109k_tokens_plans_under_6gib_with_activation_chunking() {
+        let model = MinimaxH3Model::fl2va();
+        let geom_15s = H3SequenceGeometry::for_duration(1344, 768, 15, 128, vec![]).unwrap();
+        assert!(geom_15s.total_tokens > 100_000);
+        let gib = 1u64 << 30;
+        let auto_chunk = MinimaxH3Model::recommended_chunk_tokens(Some(6 * gib), geom_15s.total_tokens);
+        assert_eq!(auto_chunk, Some(2048));
+
+        let unchunked = model.estimate_activation_bytes_for_tokens(1, geom_15s.total_tokens);
+        let chunked = model.estimate_activation_bytes_chunked(1, geom_15s.total_tokens, auto_chunk);
+        assert!(
+            chunked + 3 * gib < unchunked,
+            "expected activation chunking to save >3 GiB (unchunked={unchunked}, chunked={chunked})"
+        );
+        let p6_bf16 =
+            model.plan_vmm_streaming_chunked(6 * gib, &geom_15s, QuantLane::Bf16, auto_chunk);
+        assert!(
+            p6_bf16.resident_block_slots >= 1,
+            "expected >=1 resident BF16 block at 6 GiB with chunking, got {:?}",
+            p6_bf16
+        );
+        let p6_int8 = model.plan_vmm_streaming_chunked(
+            6 * gib,
+            &geom_15s,
+            QuantLane::Int8ConvRot,
+            auto_chunk,
+        );
+        assert!(
+            p6_int8.resident_block_slots >= 1,
+            "expected >=1 resident INT8 block at 6 GiB with chunking, got {:?}",
+            p6_int8
+        );
+        let p8_int8 = model.plan_vmm_streaming_chunked(
+            8 * gib,
+            &geom_15s,
+            QuantLane::Int8ConvRot,
+            Some(4096),
+        );
+        assert!(
+            p8_int8.resident_block_slots >= 2,
+            "expected >=2 resident INT8 blocks at 8 GiB with chunking, got {:?}",
+            p8_int8
+        );
     }
 }

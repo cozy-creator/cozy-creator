@@ -110,9 +110,18 @@ struct Cli {
     #[arg(long, default_value = "bf16")]
     lane: String,
 
+    /// Optional token chunk size for activation chunking (e.g. `2048` or `4096` for 15s `109k`-token
+    /// runs on 6–8 GiB GPUs; auto-selected when omitted on `<= 8.5 GiB` caps with `> 32k` tokens).
+    #[arg(long = "chunk-tokens", value_name = "N")]
+    chunk_tokens: Option<usize>,
+
     /// Emit offline VMM streaming & architecture plan as JSON without initializing CUDA.
     #[arg(long)]
     inspect_plan: bool,
+
+    /// Emit machine-readable JSON output (accepted for CLI parity; `bench_h3` always prints JSON).
+    #[arg(long)]
+    json: bool,
 }
 
 fn parse_keyframes(raw: Option<&str>) -> Result<Vec<KeyframeAnchor>, String> {
@@ -179,12 +188,16 @@ fn run(cli: Cli) -> Result<(), String> {
             _ => MinimaxH3Model::fl2va(),
         };
         let budget = vram_limit_bytes.unwrap_or(24 * (1u64 << 30));
-        let plan = model.plan_vmm_streaming(budget, &geom, lane);
+        let eff_chunk = cli
+            .chunk_tokens
+            .or_else(|| MinimaxH3Model::recommended_chunk_tokens(Some(budget), geom.total_tokens));
+        let plan = model.plan_vmm_streaming_chunked(budget, &geom, lane, eff_chunk);
         let payload = serde_json::json!({
             "model": model.variant_name(),
             "component": model.component_name(),
             "steps": steps,
             "turbo": turbo,
+            "chunk_tokens": eff_chunk,
             "geometry": geom,
             "video_vae": model.video_vae,
             "audio_vae": model.audio_vae,
@@ -195,6 +208,7 @@ fn run(cli: Cli) -> Result<(), String> {
         return Ok(());
     }
 
+    let _ = cli.json;
     let config = H3BenchConfig {
         variant,
         store_path: cli.store,
@@ -210,6 +224,7 @@ fn run(cli: Cli) -> Result<(), String> {
         turbo,
         seed: cli.seed,
         vram_limit_bytes,
+        chunk_tokens: cli.chunk_tokens,
         use_varena: !cli.no_varena,
         use_graphs: !cli.no_graphs,
         load_inputs: cli.load_inputs,
