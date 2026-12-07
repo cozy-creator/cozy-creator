@@ -15,6 +15,10 @@ path = "src/lib.rs"
 name = "ember-dit"
 path = "src/main.rs"
 
+[[bin]]
+name = "bench_ulysses"
+path = "src/bin/bench_ulysses.rs"
+
 [features]
 default = []
 # Dynamic CUDA Driver / cuBLASLt / precompiled Ember kernel sidecar FFI + varena VMM residency.
