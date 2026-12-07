@@ -9,6 +9,7 @@ members = [
     "crates/calcifer",
     "crates/cli",
     "crates/cozy",
+    "crates/cozy-dit",
     "crates/executor-api",
     "crates/needs",
     "crates/platform",

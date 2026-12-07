@@ -1,0 +1,43 @@
+[package]
+name = "cozy-dit"
+description = "Zero-Python Rust DiT diffusion & video executor (xs-232): TensorFS + varena VMM + explicit per-block cuGraphLaunch behind executor-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "cozy_dit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cozy-dit"
+path = "src/main.rs"
+
+[features]
+default = []
+# Dynamic CUDA Driver / cuBLASLt / precompiled Cozy kernel bundle FFI + varena VMM residency.
+cuda = ["dep:varena", "dep:libloading", "tensorfs/cuda"]
+
+[dependencies]
+clap.workspace = true
+executor-api.workspace = true
+platform = { workspace = true, features = ["seams"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tensorfs = { workspace = true, default-features = false }
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+varena-ledger.workspace = true
+
+libloading = { workspace = true, optional = true }
+varena = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
