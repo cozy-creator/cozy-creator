@@ -15,6 +15,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::time::{Duration, SystemTime};
 
+use platform::durable::FileId;
+
 use super::retention::{list, Use};
 use super::{fail, invalid, is_digest, same_family, Result, Store};
 use crate::format::{self, is_header, Header, ObjectRef, Tree, HEADER_FORMAT, TREE_FORMAT};
@@ -38,7 +40,7 @@ pub struct RetiredObjects {
 }
 
 /// Documents bigger than this are never read as trees or headers.
-const MAX_DOCUMENT: u64 = 256 << 20;
+pub(super) const MAX_DOCUMENT: u64 = 256 << 20;
 
 /// What one collection took.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -634,14 +636,47 @@ impl Store {
     }
 
     /// Removes what fetches that ended unfinished kept, those running aside. Their ranges hold no
-    /// lock: a fetch that finds one gone asks for it again.
+    /// lock: a fetch that finds one gone asks for it again. Unlinks each `.held` journal before
+    /// its corresponding `partial-<sha256>` data file so a fresh partial never sees a stale journal.
     pub(super) fn drop_partials(&self) -> Result<()> {
+        let mut journals = Vec::new();
+        let mut data = Vec::new();
         for entry in list(&self.root.join("tmp"))? {
-            let partial = entry.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("partial-"));
-            if partial {
-                if let Some(_held) = exclusive(&entry)? {
-                    let _ = fs::remove_file(&entry);
-                }
+            let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("partial-") {
+                continue;
+            }
+            if name.ends_with(".held") {
+                journals.push(entry);
+            } else {
+                data.push(entry);
+            }
+        }
+        for entry in data {
+            let Claim::Held(held) = try_exclusive(&entry)? else {
+                continue;
+            };
+            let journal = super::journal_path(&entry);
+            match try_exclusive(&journal)? {
+                Claim::Busy => continue,
+                Claim::Held(held_journal) => remove_locked(&journal, held_journal),
+                Claim::Missing => {}
+            }
+            remove_locked(&entry, held);
+        }
+        for journal in journals {
+            let has_data = journal
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".held"))
+                .is_some_and(|stem| journal.with_file_name(stem).exists());
+            if has_data {
+                continue;
+            }
+            if let Claim::Held(held_journal) = try_exclusive(&journal)? {
+                remove_locked(&journal, held_journal);
             }
         }
         Ok(())
@@ -664,18 +699,54 @@ impl Store {
     }
 }
 
-fn exclusive(path: &std::path::Path) -> Result<Option<File>> {
+enum Claim {
+    Held(File),
+    Busy,
+    Missing,
+}
+
+fn try_exclusive(path: &std::path::Path) -> Result<Claim> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Claim::Missing),
         Err(error) => return Err(fail("open collection candidate", path)(error)),
     };
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Ok(()) => {
+            let held = FileId::of(&file)
+                .map_err(|error| fail("stat collection candidate", path)(error.into()))?;
+            match FileId::at(path) {
+                Ok(named) if held == named => Ok(Claim::Held(file)),
+                Ok(_) => Ok(Claim::Busy),
+                Err(error) => {
+                    let error: io::Error = error.into();
+                    if error.kind() == io::ErrorKind::NotFound {
+                        Ok(Claim::Missing)
+                    } else {
+                        Err(fail("stat collection candidate", path)(error))
+                    }
+                }
+            }
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(Claim::Busy),
         Err(std::fs::TryLockError::Error(error)) => {
             Err(fail("lock collection candidate", path)(error))
         }
+    }
+}
+
+fn remove_locked(path: &std::path::Path, held: File) {
+    #[cfg(windows)]
+    drop(held);
+    let _ = fs::remove_file(path);
+    #[cfg(not(windows))]
+    drop(held);
+}
+
+fn exclusive(path: &std::path::Path) -> Result<Option<File>> {
+    match try_exclusive(path)? {
+        Claim::Held(file) => Ok(Some(file)),
+        Claim::Busy | Claim::Missing => Ok(None),
     }
 }
 

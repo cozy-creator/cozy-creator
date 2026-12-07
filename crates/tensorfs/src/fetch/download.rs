@@ -449,6 +449,23 @@ impl Pacer {
     }
 }
 
+/// How long `Share::earned` waits to pay off negative `tokens` at `rate` bytes/s.
+/// Returns `None` when `tokens` or `rate` is non-finite or non-positive so `Duration::from_secs_f64`
+/// can never panic; caps each sleep to `WINDOW` so pacing re-checks live allowance and flights.
+fn pace_wait(tokens: f64, rate: f64) -> Option<Duration> {
+    if !tokens.is_finite() || !rate.is_finite() || rate <= 0.0 {
+        return None;
+    }
+    if tokens >= 0.0 {
+        return Some(Duration::ZERO);
+    }
+    let secs = -tokens / rate;
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    Duration::try_from_secs_f64(secs.min(WINDOW.as_secs_f64())).ok()
+}
+
 #[derive(Default)]
 struct Install {
     /// Bytes/s its sockets received at its last word, and when that came; whether they can be read here.
@@ -508,17 +525,29 @@ impl Share {
             tokio::pin!(changed);
             changed.as_mut().enable();
             let allowance = f64::from_bits(self.allowance.load(Ordering::Acquire));
-            if allowance <= 0.0 {
+            if !allowance.is_finite() || allowance <= 0.0 {
                 *pacer = Pacer::default();
                 return true;
             }
             let rate = allowance / self.flights.load(Ordering::Acquire).max(1) as f64;
+            if !rate.is_finite() || rate <= 0.0 {
+                *pacer = Pacer::default();
+                return true;
+            }
             pacer.earn(rate);
+            if !pacer.tokens.is_finite() {
+                *pacer = Pacer::default();
+                return true;
+            }
             if pacer.tokens >= 0.0 {
                 return true;
             }
+            let Some(wait) = pace_wait(pacer.tokens, rate) else {
+                *pacer = Pacer::default();
+                return true;
+            };
             tokio::select! {
-                () = tokio::time::sleep(Duration::from_secs_f64(-pacer.tokens / rate)) => {}
+                () = tokio::time::sleep(wait) => {}
                 () = changed => return false,
             }
         }
@@ -538,6 +567,9 @@ impl Share {
     /// The weights read at `allowance` bytes/s on as many requests as that needs, two at least: one alone, its few packets
     /// in flight lost at a full queue, waits out TCP's retransmission timer with the weights at nothing.
     fn pace_at(&self, allowance: f64) {
+        if !allowance.is_finite() || allowance <= 0.0 {
+            return;
+        }
         let connection = f64::from_bits(self.connection.load(Ordering::Acquire));
         let cap = match connection > 0.0 {
             true => (allowance / connection).ceil().max(2.0) as usize,
@@ -2441,6 +2473,41 @@ impl Shared {
                 }
             }
             shared.unbusy();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn share_earned_and_pace_wait_handle_nan_inf_zero_and_huge_values() {
+        assert_eq!(pace_wait(f64::NAN, 100.0), None);
+        assert_eq!(pace_wait(-10.0, f64::NAN), None);
+        assert_eq!(pace_wait(-10.0, 0.0), None);
+        assert_eq!(pace_wait(-10.0, -5.0), None);
+        assert_eq!(pace_wait(-10.0, f64::INFINITY), None);
+        assert_eq!(pace_wait(f64::NEG_INFINITY, 100.0), None);
+        assert_eq!(pace_wait(5.0, 100.0), Some(Duration::ZERO));
+        // Huge debt clamps safely to WINDOW without overflowing Duration.
+        assert_eq!(pace_wait(-1e300, 1.0), Some(WINDOW));
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            for bad_allowance in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -10.0, f64::MIN_POSITIVE] {
+                let share = Share::default();
+                share.flights.store(100, Ordering::Release);
+                share.allowance.store(bad_allowance.to_bits(), Ordering::Release);
+                let mut pacer = Pacer { tokens: -1024.0, at: Some(Instant::now()) };
+                assert!(share.earned(&mut pacer).await);
+            }
+            // Non-finite tokens must also never panic.
+            let share = Share::default();
+            share.flights.store(1, Ordering::Release);
+            share.allowance.store(1024.0f64.to_bits(), Ordering::Release);
+            let mut pacer = Pacer { tokens: f64::NAN, at: Some(Instant::now()) };
+            assert!(share.earned(&mut pacer).await);
         });
     }
 }

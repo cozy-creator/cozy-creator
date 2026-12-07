@@ -199,6 +199,11 @@ impl Gguf {
 
 /// The header may be this large (a 256 k-token vocabulary is ~10 MB).
 const HEADER_CAP: u64 = 1 << 30;
+/// Per-array element cap: preserves real GGUF vocab/merge arrays (up to millions of tokens) while
+/// preventing 1-byte scalar arrays from amplifying into tens of gigabytes of `serde_json::Value`.
+const MAX_ARRAY_LEN: u64 = 4 << 20;
+/// Cumulative array element budget across all KV entries in one GGUF header.
+const MAX_TOTAL_ARRAY_ELEMENTS: u64 = 16 << 20;
 const CHUNK: u64 = 1 << 20;
 pub(crate) const DEFAULT_ALIGNMENT: u64 = 32;
 /// ggml's `GGML_MAX_DIMS`.
@@ -210,6 +215,7 @@ struct Cursor<'a> {
     len: u64,
     buf: Vec<u8>,
     pos: u64,
+    array_elements: u64,
 }
 
 impl Cursor<'_> {
@@ -283,10 +289,22 @@ impl Cursor<'_> {
                 }
                 let inner = kind_of(self.u32()?)?;
                 let n = self.u64()?;
-                // Every element takes a byte at least: a count past the file is a lie.
-                if n > self.len - self.pos {
+                // Every element takes a byte at least, and each becomes a `serde_json::Value`:
+                // bound per-array and total element counts against heap amplification.
+                if n > MAX_ARRAY_LEN || n > self.len - self.pos {
                     return refuse(Code::COUNT_CAP, format!("GGUF array of {n}"));
                 }
+                let Some(total) = self
+                    .array_elements
+                    .checked_add(n)
+                    .filter(|t| *t <= MAX_TOTAL_ARRAY_ELEMENTS)
+                else {
+                    return refuse(
+                        Code::COUNT_CAP,
+                        format!("GGUF array elements exceed {MAX_TOTAL_ARRAY_ELEMENTS}"),
+                    );
+                };
+                self.array_elements = total;
                 let items = (0..n).map(|_| self.value(inner, depth + 1));
                 Json::Array(vec![
                     inner.into(),
@@ -313,6 +331,7 @@ pub(crate) fn read(src: &dyn At) -> Result<Gguf> {
         len: src.size(),
         buf: Vec::new(),
         pos: 0,
+        array_elements: 0,
     };
     if c.take(4)? != b"GGUF" {
         return refuse(Code::UNKNOWN_FORMAT, "not a GGUF (magic)");
@@ -330,13 +349,14 @@ pub(crate) fn read(src: &dyn At) -> Result<Gguf> {
         return refuse(Code::COUNT_CAP, format!("{n_tensors} tensors, {n_kv} KV"));
     }
     let mut kv: Vec<Kv> = Vec::new();
+    let mut kv_keys = std::collections::HashSet::new();
     for _ in 0..n_kv {
         let key = c.string()?;
-        let kind = kind_of(c.u32()?)?;
-        let value = c.value(kind, 0)?;
-        if kv.iter().any(|(k, ..)| *k == key) {
+        if !kv_keys.insert(key.clone()) {
             return refuse(Code::DUPLICATE_KEY, format!("GGUF KV {key} twice"));
         }
+        let kind = kind_of(c.u32()?)?;
+        let value = c.value(kind, 0)?;
         kv.push((key, kind.to_owned(), value));
     }
     let alignment = alignment(&kv)?;
@@ -877,5 +897,67 @@ mod tests {
             &[("w".into(), vec![u64::MAX - 30], Type::by_id(24).unwrap())]
         )
         .is_err());
+    }
+
+    struct SparseAt {
+        prefix: Vec<u8>,
+        total: u64,
+    }
+
+    impl super::At for SparseAt {
+        fn size(&self) -> u64 {
+            self.total
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> crate::err::Result<()> {
+            for (i, slot) in buf.iter_mut().enumerate() {
+                let at = offset as usize + i;
+                *slot = self.prefix.get(at).copied().unwrap_or(0);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gguf_rejects_array_heap_amplification_and_duplicate_kv_keys() {
+        // 1) A GGUF claiming a 10M-element u8 array inside a large file must be rejected before
+        //    allocating 240+ MB of `serde_json::Value`.
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes()); // n_tensors
+        bytes.extend(1u64.to_le_bytes()); // n_kv
+        let key = "huge.array";
+        bytes.extend((key.len() as u64).to_le_bytes());
+        bytes.extend(key.as_bytes());
+        bytes.extend(9u32.to_le_bytes()); // array tag
+        bytes.extend(0u32.to_le_bytes()); // inner type = u8
+        bytes.extend((super::MAX_ARRAY_LEN + 1).to_le_bytes());
+        let sparse = SparseAt {
+            total: bytes.len() as u64 + super::MAX_ARRAY_LEN + 1024,
+            prefix: bytes,
+        };
+        let err = read(&sparse).unwrap_err();
+        assert_eq!(err.code, Code::COUNT_CAP, "{err}");
+
+        // 2) Duplicate KV keys among many entries are rejected in O(N) via HashSet.
+        let n_unique = 4_000u64;
+        let mut dup = b"GGUF".to_vec();
+        dup.extend(3u32.to_le_bytes());
+        dup.extend(0u64.to_le_bytes());
+        dup.extend((n_unique + 1).to_le_bytes());
+        for i in 0..n_unique {
+            let k = format!("k.{i}");
+            dup.extend((k.len() as u64).to_le_bytes());
+            dup.extend(k.as_bytes());
+            dup.extend(4u32.to_le_bytes()); // u32
+            dup.extend((i as u32).to_le_bytes());
+        }
+        let repeat = "k.0";
+        dup.extend((repeat.len() as u64).to_le_bytes());
+        dup.extend(repeat.as_bytes());
+        dup.extend(4u32.to_le_bytes());
+        dup.extend(0u32.to_le_bytes());
+        let src = SparseAt { total: dup.len() as u64, prefix: dup };
+        let err = read(&src).unwrap_err();
+        assert_eq!(err.code, Code::DUPLICATE_KEY, "{err}");
     }
 }

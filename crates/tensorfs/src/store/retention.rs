@@ -10,14 +10,13 @@
 //! keeps them and `snapshots/<name>/` for [`TTL`]; a use a live hold names is in use now. On a low
 //! disk the least recently used go first. Nothing is pinned, by hand or forever.
 
-use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{self, ThreadId};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -92,26 +91,26 @@ impl Hold {
 #[derive(Debug)]
 pub(crate) struct Fence {
     _file: File,
-    thread: ThreadId,
+    held: Arc<AtomicUsize>,
 }
 
 thread_local! {
-    /// The fences this thread holds: a collection it runs never waits on its own.
-    static HELD: Cell<u32> = const { Cell::new(0) };
+    /// The fences this thread created and still live: a collection it runs never waits on its own.
+    /// Shared via `Arc<AtomicUsize>` so dropping a `Fence` on another thread still decrements cleanly.
+    static HELD: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
 }
 
 impl Fence {
     fn new(file: File) -> Fence {
-        HELD.with(|n| n.set(n.get() + 1));
-        Fence { _file: file, thread: thread::current().id() }
+        let held = HELD.with(Arc::clone);
+        held.fetch_add(1, Ordering::AcqRel);
+        Fence { _file: file, held }
     }
 }
 
 impl Drop for Fence {
     fn drop(&mut self) {
-        if self.thread == thread::current().id() {
-            HELD.with(|n| n.set(n.get().saturating_sub(1)));
-        }
+        self.held.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -152,7 +151,7 @@ pub(crate) fn collect_fence(store: &Store) -> Result<Option<Fence>> {
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(error)) => return Err(fail("lock", store.root())(error)),
         }
-        if HELD.with(Cell::get) > 0 {
+        if HELD.with(|n| n.load(Ordering::Acquire)) > 0 {
             return Ok(None);
         }
         if began.elapsed() >= FENCE_WAIT {
@@ -603,4 +602,48 @@ pub(super) fn room_on(root: &Path) -> Result<(u64, u64)> {
 fn touch(path: &Path) -> Result<()> {
     let file = OpenOptions::new().append(true).open(path).map_err(fail("open", path))?;
     file.set_modified(SystemTime::now()).map_err(fail("touch", path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fence_dropped_on_another_thread_cleanly_decrements() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let before = HELD.with(|n| n.load(Ordering::Acquire));
+        let fence = acquire(&store).unwrap();
+        assert_eq!(HELD.with(|n| n.load(Ordering::Acquire)), before + 1);
+
+        // Dropping the `Send` Fence on another thread (e.g. a different Tokio worker) must
+        // decrement the originating thread's counter so GC is never permanently disabled.
+        thread::spawn(move || drop(fence)).join().unwrap();
+        assert_eq!(HELD.with(|n| n.load(Ordering::Acquire)), before);
+
+        // Hold a shared fence on another thread briefly, and confirm this thread's
+        // `collect_fence` waits for it instead of bailing out early due to a leaked `HELD`.
+        let other = acquire(&store).unwrap();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            drop(other);
+        });
+        // `other` was created on THIS thread, so send a fence created on a worker thread instead.
+        releaser.join().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store_clone = store.clone();
+        let worker = thread::spawn(move || {
+            let worker_fence = acquire(&store_clone).unwrap();
+            tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(30));
+            drop(worker_fence);
+        });
+        rx.recv().unwrap();
+        let gc = collect_fence(&store).unwrap();
+        assert!(gc.is_some(), "collect_fence must acquire exclusive GC fence once worker releases");
+        drop(gc);
+        worker.join().unwrap();
+    }
 }

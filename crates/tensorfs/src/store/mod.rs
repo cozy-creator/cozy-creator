@@ -110,9 +110,6 @@ pub enum Error {
 }
 
 impl Error {
-}
-
-impl Error {
     /// The refusal the fetch and import layers speak.
     pub fn refusal(self) -> Refusal {
         let code = match &self {
@@ -333,24 +330,42 @@ impl Store {
     /// cancelled fetch's commit holds it a moment after the next run claims the object (gate 41991226171).
     pub fn partial(&self, object: &ObjectRef) -> Result<Partial> {
         self.path(object)?;
-        let temp = self.root.join("tmp").join(format!("partial-{}", object.sha256));
-        let (temp, file, journal, keep) = match partial(&temp) {
-            Some((file, _)) => {
-                let journal = journal_path(&temp);
-                let journal = OpenOptions::new().read(true).append(true).create(true).open(&journal).map_err(fail("open", &journal))?;
-                let _ = platform::lock::try_claim(&journal);
-                (temp, file, Some(journal), true)
+        let fallback = || -> Result<(PathBuf, File, Option<File>, bool)> {
+            let (temp, file) = self.temp("put")?;
+            if let Err(error) = platform::lock::share(&file) {
+                drop(file);
+                let _ = fs::remove_file(&temp);
+                return Err(platform("lock", &temp)(error));
             }
-            None => {
-                let (temp, file) = self.temp("put")?;
-                (temp, file, None, false)
-            }
+            Ok((temp, file, None, false))
         };
-        let held = journal.as_ref().map(|journal| read_held(journal, object.length)).unwrap_or_default();
+        let temp = self.root.join("tmp").join(format!("partial-{}", object.sha256));
+        let (temp, file, mut journal, keep) = match partial(&temp) {
+            Some((file, found)) => {
+                let jpath = journal_path(&temp);
+                match open_journal(&jpath, !found)? {
+                    Some(journal) => (temp, file, Some(journal), true),
+                    None => {
+                        drop(file);
+                        fallback()?
+                    }
+                }
+            }
+            None => fallback()?,
+        };
+        let held = match journal.as_mut() {
+            Some(journal) => {
+                let held = read_held(journal, object.length);
+                journal.seek(SeekFrom::End(0)).map_err(fail("seek", journal_path(&temp)))?;
+                held
+            }
+            None => Vec::new(),
+        };
         let incoming = object.length - held.iter().map(|(a, b)| b - a).sum::<u64>();
         // A cut fetch's own bytes stay for the next (`keep`); this one's leave nothing.
         if let Err(error) = self.take_room(&file, &temp, object.length, incoming) {
             if !keep {
+                drop(file);
                 let _ = fs::remove_file(&temp);
             }
             return Err(error);
@@ -623,6 +638,35 @@ fn partial(path: &Path) -> Option<(File, bool)> {
     }
 }
 
+/// Opens and exclusively claims `path` (`tmp/partial-<sha256>.held`), verifying it still names the
+/// same inode. When `fresh`, any stale journal left by a previously unlinked partial is truncated
+/// to zero after the lock and inode check succeed. `Ok(None)`: another holder currently claims it.
+fn open_journal(path: &Path, fresh: bool) -> Result<Option<File>> {
+    for _ in 0..8 {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(fail("open", path))?;
+        if !platform::lock::try_claim(&file).map_err(platform("lock", path))? {
+            return Ok(None);
+        }
+        match (FileId::of(&file), FileId::at(path)) {
+            (Ok(held), Ok(named)) if held == named => {
+                if fresh {
+                    file.set_len(0).map_err(fail("truncate", path))?;
+                }
+                return Ok(Some(file));
+            }
+            (Ok(_), Ok(_)) | (_, Err(_)) => continue,
+            (Err(error), _) => return Err(platform("stat", path)(error)),
+        }
+    }
+    Ok(None)
+}
+
 /// Bytes on their way into the store. Dropped unfinished, it leaves nothing behind.
 pub(crate) struct Admission {
     store: Store,
@@ -729,6 +773,9 @@ pub struct Partial {
     keep: bool,
 }
 
+/// Flush batched `.held` journal stretches every 16 MiB (or on `flush()` / `Drop`).
+const JOURNAL_BATCH: u64 = 16 << 20;
+
 /// Bytes written at their offsets, each stretch recorded once written.
 pub struct Stretch {
     file: File,
@@ -736,6 +783,8 @@ pub struct Stretch {
     held: Arc<Mutex<Vec<(u64, u64)>>>,
     path: PathBuf,
     paced: durable::Paced,
+    /// Unflushed contiguous stretch pending write to `.held`.
+    pending: Option<(u64, u64)>,
 }
 
 impl Stretch {
@@ -743,14 +792,49 @@ impl Stretch {
     pub fn write_at(&mut self, at: u64, bytes: &[u8]) -> crate::err::Result<()> {
         write_all_at(&self.file, bytes, at).map_err(|error| fail("write", &self.path)(error).refusal())?;
         self.paced.wrote(&self.file, at, bytes.len() as u64);
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let end = at + bytes.len() as u64;
+        {
+            let mut held = self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            record_stretch(&mut held, at, end);
+        }
+        if self.journal.is_some() {
+            match self.pending {
+                Some((s, e)) if at <= e && end >= s => {
+                    self.pending = Some((s.min(at), e.max(end)));
+                }
+                Some(_) => {
+                    self.flush()?;
+                    self.pending = Some((at, end));
+                }
+                None => self.pending = Some((at, end)),
+            }
+            if self.pending.is_some_and(|(s, e)| e - s >= JOURNAL_BATCH) {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes any batched stretch to the `.held` journal.
+    pub fn flush(&mut self) -> crate::err::Result<()> {
+        let Some((start, end)) = self.pending.take() else {
+            return Ok(());
+        };
         if let Some(journal) = &self.journal {
             let mut journal = journal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            writeln!(journal, "{at} {}", at + bytes.len() as u64).map_err(|error| fail("write", journal_path(&self.path))(error).refusal())?;
+            writeln!(journal, "{start} {end}")
+                .map_err(|error| fail("write", journal_path(&self.path))(error).refusal())?;
         }
-        let mut held = self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        held.push((at, at + bytes.len() as u64));
-        *held = merged(std::mem::take(&mut held));
         Ok(())
+    }
+}
+
+impl Drop for Stretch {
+    fn drop(&mut self) {
+        let _ = self.flush();
     }
 }
 
@@ -764,7 +848,7 @@ impl Partial {
     /// A writer of bytes at their offsets, one per request.
     pub fn writer(&self) -> crate::err::Result<Stretch> {
         let file = self.file.as_ref().expect("a partial has its file until it commits").try_clone().map_err(|error| fail("open", &self.temp)(error).refusal())?;
-        Ok(Stretch { file, journal: self.journal.clone(), held: self.held.clone(), path: self.temp.clone(), paced: durable::Paced::default() })
+        Ok(Stretch { file, journal: self.journal.clone(), held: self.held.clone(), path: self.temp.clone(), paced: durable::Paced::default(), pending: None })
     }
 
     /// Hashes what was written and installs it: only the object's digest lets it in.
@@ -815,14 +899,14 @@ impl Drop for Partial {
         self.file.take();
         self.journal.take();
         if !self.keep {
-            let _ = fs::remove_file(&self.temp);
             let _ = fs::remove_file(journal_path(&self.temp));
+            let _ = fs::remove_file(&self.temp);
         }
     }
 }
 
 /// Where a partial records the stretches it holds.
-fn journal_path(temp: &Path) -> PathBuf {
+pub(super) fn journal_path(temp: &Path) -> PathBuf {
     let mut name = temp.as_os_str().to_owned();
     name.push(".held");
     name.into()
@@ -856,6 +940,38 @@ fn merged(mut stretches: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     merged
 }
 
+/// Inserts `[a, b)` into `held` (sorted, disjoint, touching intervals merged) without re-sorting.
+fn record_stretch(held: &mut Vec<(u64, u64)>, a: u64, b: u64) {
+    if a >= b {
+        return;
+    }
+    if let Some(last) = held.last_mut() {
+        if a <= last.1 && a >= last.0 {
+            last.1 = last.1.max(b);
+            return;
+        }
+        if a > last.1 {
+            held.push((a, b));
+            return;
+        }
+    }
+    let i = held.partition_point(|&(_, end)| end < a);
+    let (mut start, mut end, mut j) = (a, b, i);
+    while j < held.len() && held[j].0 <= end {
+        start = start.min(held[j].0);
+        end = end.max(held[j].1);
+        j += 1;
+    }
+    if j == i {
+        held.insert(i, (start, end));
+    } else {
+        held[i] = (start, end);
+        if j > i + 1 {
+            held.drain(i + 1..j);
+        }
+    }
+}
+
 #[cfg(unix)]
 fn write_all_at(file: &File, bytes: &[u8], at: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::write_all_at(file, bytes, at)
@@ -882,20 +998,32 @@ impl Store {
     /// another holds it now. A lock on `tmp/fetching-<sha256>`, which an exit lets go. A claim that can't be made is no
     /// reason to wait: the worst of one is a second download.
     pub fn claim(&self, object: &ObjectRef) -> Option<Box<dyn Send + Sync>> {
-        struct Claim(#[allow(dead_code)] File, PathBuf);
+        struct Claim(Option<File>, PathBuf);
         impl Drop for Claim {
             fn drop(&mut self) {
+                #[cfg(windows)]
+                self.0.take();
                 let _ = fs::remove_file(&self.1);
+                #[cfg(not(windows))]
+                self.0.take();
             }
         }
         let path = self.root.join("tmp").join(format!("fetching-{}", object.sha256));
-        let Ok(file) = OpenOptions::new().write(true).create(true).truncate(false).open(&path) else {
-            return Some(Box::new(()));
-        };
-        match platform::lock::try_claim(&file) {
-            Ok(false) => None,
-            _ => Some(Box::new(Claim(file, path))),
+        for _ in 0..64 {
+            let Ok(file) = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path) else {
+                return Some(Box::new(()));
+            };
+            match platform::lock::try_claim(&file) {
+                Ok(false) => return None,
+                Err(_) => return Some(Box::new(())),
+                Ok(true) => match (FileId::of(&file), FileId::at(&path)) {
+                    (Ok(held), Ok(named)) if held == named => return Some(Box::new(Claim(Some(file), path))),
+                    (Ok(_), Ok(_)) | (_, Err(_)) => continue,
+                    (Err(_), _) => return Some(Box::new(Claim(Some(file), path))),
+                },
+            }
         }
+        Some(Box::new(()))
     }
 }
 
@@ -936,5 +1064,168 @@ fn allocate(file: &File, length: u64) -> io::Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn allocate(_: &File, _: u64) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn stale_held_journal_with_missing_partial_is_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let data = b"fresh-partial-payload-bytes";
+        let obj = ObjectRef::of(data);
+
+        // Leave a stale `.held` journal without a corresponding `partial-<sha256>` data file.
+        let partial_path = store.root().join("tmp").join(format!("partial-{}", obj.sha256));
+        let jpath = journal_path(&partial_path);
+        fs::write(&jpath, format!("0 {}\n", data.len())).unwrap();
+        assert!(!partial_path.exists());
+
+        // Opening a brand-new partial must ignore/truncate the stale journal.
+        let partial = store.partial(&obj).unwrap();
+        assert!(partial.held().is_empty(), "stale .held journal must not be trusted");
+        assert_eq!(fs::read_to_string(&jpath).unwrap(), "");
+
+        // Writing real bytes and dropping flushes the batched journal; reopening sees them.
+        let mut writer = partial.writer().unwrap();
+        writer.write_at(0, data).unwrap();
+        assert_eq!(partial.held(), vec![(0, data.len() as u64)]);
+        drop(writer);
+        drop(partial);
+
+        let resumed = store.partial(&obj).unwrap();
+        assert_eq!(resumed.held(), vec![(0, data.len() as u64)]);
+        resumed.commit().unwrap();
+        assert_eq!(store.read(&obj).unwrap(), data);
+    }
+
+    #[test]
+    fn fallback_partial_holds_shared_lock_against_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let obj = ObjectRef::of(b"concurrent-fallback-partial");
+
+        let first = store.partial(&obj).unwrap();
+        let fallback = store.partial(&obj).unwrap();
+        assert!(!fallback.keep);
+        assert!(fallback.temp.exists());
+
+        // An exclusive lock attempt (what `sweep_tmp` uses) must see the fallback file held.
+        let probe = File::open(&fallback.temp).unwrap();
+        assert!(matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+
+        drop(probe);
+        drop(fallback);
+        drop(first);
+    }
+
+    #[test]
+    fn drop_partials_removes_journal_and_data_leaving_active_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let idle = ObjectRef::of(b"idle-partial");
+        let active = ObjectRef::of(b"active-partial");
+
+        let p_idle = store.partial(&idle).unwrap();
+        let mut w = p_idle.writer().unwrap();
+        w.write_at(0, b"idle").unwrap();
+        drop(w);
+        drop(p_idle);
+
+        let orphan_j = store.root().join("tmp").join(format!("partial-{}.held", ObjectRef::of(b"orphan").sha256));
+        fs::write(&orphan_j, "0 4\n").unwrap();
+
+        let p_active = store.partial(&active).unwrap();
+        store.drop_partials().unwrap();
+
+        let idle_path = store.root().join("tmp").join(format!("partial-{}", idle.sha256));
+        assert!(!idle_path.exists());
+        assert!(!journal_path(&idle_path).exists());
+        assert!(!orphan_j.exists());
+
+        let active_path = store.root().join("tmp").join(format!("partial-{}", active.sha256));
+        assert!(active_path.exists());
+        assert!(journal_path(&active_path).exists());
+        drop(p_active);
+    }
+
+    #[test]
+    fn stretch_batches_journal_writes_and_flushes_on_threshold_and_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let payload = vec![0x5au8; (JOURNAL_BATCH as usize) + 4096];
+        let obj = ObjectRef::of(&payload);
+        let jpath = journal_path(&store.root().join("tmp").join(format!("partial-{}", obj.sha256)));
+
+        let partial = store.partial(&obj).unwrap();
+        let mut writer = partial.writer().unwrap();
+        // Write 16 MiB in 1 MiB steps: nothing written to `.held` until the 16 MiB threshold hits.
+        let step = 1 << 20;
+        for i in 0..15 {
+            let at = (i * step) as u64;
+            writer.write_at(at, &payload[i * step..(i + 1) * step]).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&jpath).unwrap(), "");
+        assert_eq!(partial.held(), vec![(0, 15 * step as u64)]);
+
+        // Crossing 16 MiB flushes a single coalesced line.
+        writer.write_at(15 * step as u64, &payload[15 * step..16 * step]).unwrap();
+        assert_eq!(fs::read_to_string(&jpath).unwrap(), format!("0 {}\n", JOURNAL_BATCH));
+
+        // Final trailing 4 KiB flushes on drop.
+        writer.write_at(JOURNAL_BATCH, &payload[JOURNAL_BATCH as usize..]).unwrap();
+        assert_eq!(fs::read_to_string(&jpath).unwrap(), format!("0 {}\n", JOURNAL_BATCH));
+        drop(writer);
+        assert_eq!(
+            fs::read_to_string(&jpath).unwrap(),
+            format!("0 {}\n{} {}\n", JOURNAL_BATCH, JOURNAL_BATCH, payload.len())
+        );
+        partial.commit().unwrap();
+    }
+
+    #[test]
+    fn claim_verifies_inode_after_unlink_and_prevents_simultaneous_holders() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let obj = ObjectRef::of(b"claimed-object");
+        let lock_path = store.root().join("tmp").join(format!("fetching-{}", obj.sha256));
+
+        // Hold an exclusive lock on an already-unlinked inode at the claim path.
+        let stale = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).unwrap();
+        assert!(platform::lock::try_claim(&stale).unwrap());
+        let stale_id = FileId::of(&stale).unwrap();
+        fs::remove_file(&lock_path).unwrap();
+
+        // `Store::claim` creates and verifies a fresh inode; a second concurrent claim is refused.
+        let c1 = store.claim(&obj).expect("first claim succeeds on new inode");
+        let live_id = FileId::at(&lock_path).unwrap();
+        assert_ne!(stale_id, live_id);
+        assert!(store.claim(&obj).is_none(), "second claim must be rejected while first holds live inode");
+        drop(c1);
+        drop(stale);
+
+        // Concurrent threads hammering `Store::claim` must never hold simultaneous claims.
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let (store, obj, active, max_seen) = (store.clone(), obj.clone(), Arc::clone(&active), Arc::clone(&max_seen));
+                s.spawn(move || {
+                    for _ in 0..64 {
+                        if let Some(_claim) = store.claim(&obj) {
+                            let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                            max_seen.fetch_max(now, Ordering::AcqRel);
+                            std::thread::yield_now();
+                            active.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(max_seen.load(Ordering::Acquire), 1, "at most one claim may be held at once");
+    }
 }
 

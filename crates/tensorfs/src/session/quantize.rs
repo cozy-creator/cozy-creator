@@ -177,27 +177,9 @@ fn source_layout(tensor: &crate::format::Tensor) -> Result<Source> {
 }
 
 /// The same complete numerical/source-reader implementation identity used by Writer resume.
+/// Computed at build time (`build.rs`) so source files are never embedded in `.rodata`.
 pub fn quantization_implementation() -> String {
-    let mut hash = crate::sha256::Sha256::new();
-    hash.update(encode::implementation().as_bytes());
-    for source in [
-        include_str!("quantize.rs"),
-        include_str!("quantize_fit.rs"),
-        include_str!("quantize_bf16.rs"),
-        include_str!("writer.rs"),
-        include_str!("../writer.rs"),
-        include_str!("../format/decode/elem.rs"),
-        include_str!("../format/decode/mod.rs"),
-        include_str!("../format/decode/plan.rs"),
-        include_str!("../format/decode/fp8.rs"),
-        include_str!("../format/decode/int8.rs"),
-        include_str!("../format/decode/affine.rs"),
-        include_str!("../format/decode/grid.rs"),
-    ] {
-        hash.update(&(source.len() as u64).to_le_bytes());
-        hash.update(source.as_bytes());
-    }
-    crate::sha256::hex(&hash.finish())
+    env!("TENSORFS_QUANTIZE_IMPL_HASH").to_owned()
 }
 
 fn invalid(detail: impl Into<String>) -> Failure {
@@ -1131,5 +1113,41 @@ impl Read for CheckedRead<'_> {
             .written_bytes
             .fetch_add(read as u64, Ordering::Release);
         Ok(read)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quantization_implementation;
+    use crate::format::encode;
+
+    #[test]
+    fn build_time_quantization_implementation_hash_matches_sha256() {
+        let got = quantization_implementation();
+        assert_eq!(got.len(), 64);
+        assert!(got.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut expected = crate::sha256::Sha256::new();
+        expected.update(encode::implementation().as_bytes());
+        for rel in [
+            "src/session/quantize.rs",
+            "src/session/quantize_fit.rs",
+            "src/session/quantize_bf16.rs",
+            "src/session/writer.rs",
+            "src/writer.rs",
+            "src/format/decode/elem.rs",
+            "src/format/decode/mod.rs",
+            "src/format/decode/plan.rs",
+            "src/format/decode/fp8.rs",
+            "src/format/decode/int8.rs",
+            "src/format/decode/affine.rs",
+            "src/format/decode/grid.rs",
+        ] {
+            let bytes = std::fs::read(root.join(rel)).unwrap();
+            expected.update(&(bytes.len() as u64).to_le_bytes());
+            expected.update(&bytes);
+        }
+        assert_eq!(got, crate::sha256::hex(&expected.finish()));
     }
 }
