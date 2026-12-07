@@ -458,8 +458,8 @@ pub unsafe extern "C" fn vr_v1_region_from_host_parts(
     out: *mut u64,
 ) -> i32 {
     boundary(|| {
-        if out.is_null() || offsets.is_null() {
-            return Err(invalid("null host parts output"));
+        if out.is_null() || !out.is_aligned() || offsets.is_null() || !offsets.is_aligned() {
+            return Err(invalid("null or unaligned host parts output"));
         }
         let parts = unsafe { slice(parts, count)? };
         let gpu = gpu(g)?;
@@ -490,8 +490,8 @@ pub unsafe extern "C" fn vr_v1_region_borrow_host_parts(
     boundary(|| {
         let parts = unsafe { slice(parts, count) };
         let (borrowed, layout) = unsafe { host_parts::Borrowed::new(parts?, drop, context)? };
-        if out.is_null() || offsets.is_null() {
-            return Err(invalid("null host parts output"));
+        if out.is_null() || !out.is_aligned() || offsets.is_null() || !offsets.is_aligned() {
+            return Err(invalid("null or unaligned host parts output"));
         }
         let gpu = gpu(g)?;
         let region = host_source::region(&gpu, host_source::Payload::Borrowed(borrowed))?;
@@ -509,7 +509,7 @@ pub unsafe extern "C" fn vr_v1_region_from_source(g: u64, len: u64,
     provider: *const SourceProvider, provider_size: usize, out: *mut u64) -> i32 {
     boundary(|| {
         unsafe { output(out)?; }
-        if provider.is_null() || provider_size != std::mem::size_of::<SourceProvider>() {
+        if provider.is_null() || !provider.is_aligned() || provider_size != std::mem::size_of::<SourceProvider>() {
             return Err(invalid("Source provider size/pointer mismatch"));
         }
         let provider = unsafe { provider.read() };
@@ -1240,6 +1240,93 @@ mod tests {
         assert!(!unaligned.is_aligned());
         // SAFETY: `vr_v1_retirement_stats` validates alignment via `output` before writing.
         let status = unsafe { vr_v1_retirement_stats(unaligned, std::mem::size_of::<retirement::Stats>()) };
+        assert_eq!(status, INVALID);
+    }
+
+    #[test]
+    fn region_constructors_reject_unaligned_pointers() {
+        let mut raw_u64 = [0u8; 16];
+        let base_u64 = raw_u64.as_mut_ptr();
+        let unaligned_u64 = if (base_u64 as usize).is_multiple_of(std::mem::align_of::<u64>()) {
+            base_u64.wrapping_add(1).cast::<u64>()
+        } else {
+            base_u64.cast::<u64>()
+        };
+        assert!(!unaligned_u64.is_aligned());
+
+        let mut aligned_out = 0u64;
+        let mut aligned_offset = 0u64;
+        let payload = [1u8; 4];
+        let part = host_parts::HostPart {
+            data: payload.as_ptr(),
+            bytes: payload.len(),
+        };
+
+        // `vr_v1_region_from_host_parts`: unaligned `out` and unaligned `offsets`.
+        // SAFETY: alignment check rejects before any pointer write or dereference.
+        let status = unsafe { vr_v1_region_from_host_parts(0, &part, 1, &mut aligned_offset, unaligned_u64) };
+        assert_eq!(status, INVALID);
+        // SAFETY: alignment check rejects before any pointer write or dereference.
+        let status = unsafe { vr_v1_region_from_host_parts(0, &part, 1, unaligned_u64, &mut aligned_out) };
+        assert_eq!(status, INVALID);
+
+        // `vr_v1_region_borrow_host_parts`: unaligned `out` and unaligned `offsets`, and `drop` still runs.
+        unsafe extern "C" fn mark_dropped(ctx: *mut c_void) {
+            // SAFETY: `ctx` points to a valid `AtomicBool` owned by this test.
+            unsafe { &*(ctx as *const std::sync::atomic::AtomicBool) }
+                .store(true, Ordering::Release);
+        }
+        let dropped1 = std::sync::atomic::AtomicBool::new(false);
+        // SAFETY: `part` and `dropped1` are valid; alignment check rejects unaligned `out`.
+        let status = unsafe {
+            vr_v1_region_borrow_host_parts(
+                0,
+                &part,
+                1,
+                &mut aligned_offset,
+                mark_dropped,
+                (&raw const dropped1 as *mut std::sync::atomic::AtomicBool).cast(),
+                unaligned_u64,
+            )
+        };
+        assert_eq!(status, INVALID);
+        assert!(dropped1.load(Ordering::Acquire));
+
+        let dropped2 = std::sync::atomic::AtomicBool::new(false);
+        // SAFETY: `part` and `dropped2` are valid; alignment check rejects unaligned `offsets`.
+        let status = unsafe {
+            vr_v1_region_borrow_host_parts(
+                0,
+                &part,
+                1,
+                unaligned_u64,
+                mark_dropped,
+                (&raw const dropped2 as *mut std::sync::atomic::AtomicBool).cast(),
+                &mut aligned_out,
+            )
+        };
+        assert_eq!(status, INVALID);
+        assert!(dropped2.load(Ordering::Acquire));
+
+        // `vr_v1_region_from_source`: unaligned `provider`.
+        let raw_provider = [0u8; std::mem::size_of::<SourceProvider>() + std::mem::align_of::<SourceProvider>()];
+        let base_provider = raw_provider.as_ptr();
+        let unaligned_provider = if (base_provider as usize).is_multiple_of(std::mem::align_of::<SourceProvider>()) {
+            base_provider.wrapping_add(1).cast::<SourceProvider>()
+        } else {
+            base_provider.cast::<SourceProvider>()
+        };
+        assert!(!unaligned_provider.is_aligned());
+        // SAFETY: alignment check rejects before `provider.read()`.
+        let status = unsafe {
+            vr_v1_region_from_source(
+                0,
+                64,
+                unaligned_provider,
+                std::mem::size_of::<SourceProvider>(),
+                &mut aligned_out,
+            )
+        };
         assert_eq!(status, INVALID);
     }
 }

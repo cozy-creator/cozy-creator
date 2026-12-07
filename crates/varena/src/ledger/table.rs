@@ -179,7 +179,10 @@ fn learn_in(dir: &Path, kind: &str, uuid: &[u8; 16], key: u64, bytes: u64) -> io
     }
     let path = learned_path_in(dir, kind, uuid, key);
     let staged = staged_path(&path);
-    fs::write(&staged, bytes.to_string())?;
+    if let Err(error) = fs::write(&staged, bytes.to_string()) {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
+    }
     if let Err(error) = fs::rename(&staged, &path) {
         let _ = fs::remove_file(&staged);
         return Err(error);

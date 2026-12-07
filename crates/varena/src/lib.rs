@@ -1303,7 +1303,7 @@ impl Device {
     }
 
     fn drain_spare_locked(&self, gate: &Gate, state: &mut State) {
-        if state.packs.spare.is_empty() || gate.not_capturing().is_err() {
+        if state.poison.is_some() || state.packs.spare.is_empty() || gate.not_capturing().is_err() {
             return;
         }
         if let Ok(_context) = self.driver().enter()
