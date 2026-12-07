@@ -1,0 +1,32 @@
+[package]
+name = "qwen-image-2"
+description = "Qwen-Image 2.1 4MP DiT topology (297-tensor QwenImage21Transformer2DModel, 3-axis M-RoPE, causal prefix KV-cache, Turbo/PDD scheduler, VAE metadata) and CUDA/cuBLASLt/varena GPU runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "qwen_image_2"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bench_qwen2"
+path = "src/bin/bench_qwen2.rs"
+
+[features]
+default = []
+# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + varena VMM GPU execution.
+cuda = ["strassen/cuda"]
+
+[dependencies]
+clap.workspace = true
+strassen = { path = "../../strassen" }
+serde.workspace = true
+serde_json.workspace = true
+tensorfs = { workspace = true, default-features = false }
+thiserror.workspace = true
+
+[lints]
+workspace = true

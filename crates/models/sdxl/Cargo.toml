@@ -1,0 +1,33 @@
+[package]
+name = "sdxl"
+description = "Zero-Python Rust SDXL UNet2DConditionModel + shared Conv2d AutoencoderKL / AutoencoderKLFlux2 VAE decoder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "sdxl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bench_sdxl"
+path = "src/bin/bench_sdxl.rs"
+
+[features]
+default = []
+# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar / varena VMM execution for UNet & Conv2d VAE.
+cuda = ["strassen/cuda"]
+
+[dependencies]
+clap.workspace = true
+strassen = { path = "../../strassen" }
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensorfs = { workspace = true, default-features = false }
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,32 @@
+[package]
+name = "minimax-h3"
+description = "MiniMax-H3 flagship 15-second joint audio-video DiT topology (638-tensor MiniMaxH3Transformer3DModel, 3D video + 1D audio RoPE, PDD-8 Turbo / dual flow-matching scheduler, 5.56 GiB 3-phase chunked + multi-GPU Ulysses CUDA/cuBLASLt/varena GPU runner)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "minimax_h3"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bench_h3"
+path = "src/bin/bench_h3.rs"
+
+[features]
+default = []
+# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar / NCCL Ulysses / varena VMM GPU execution.
+cuda = ["strassen/cuda"]
+
+[dependencies]
+clap.workspace = true
+strassen = { path = "../../strassen" }
+serde.workspace = true
+serde_json.workspace = true
+tensorfs = { workspace = true, default-features = false }
+thiserror.workspace = true
+
+[lints]
+workspace = true
