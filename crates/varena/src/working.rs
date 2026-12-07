@@ -208,6 +208,8 @@ struct Block {
     tally: Option<(u32, u32)>,
     // In pinned host memory (`host`): it takes no room on the card and counts in nothing that judges it.
     host: bool,
+    // The pool's `capture_generation` that allocated this block (0: eager or freed).
+    capture_generation: u64,
 }
 
 impl Segment {
@@ -253,6 +255,7 @@ impl Block {
             reusable_on: None,
             tally: None,
             host: false,
+            capture_generation: 0,
         }
     }
 
@@ -317,6 +320,9 @@ struct Pool {
     primed: BTreeSet<u64>,
     // The largest allocation this capture's pool had no room for (`pool_short`).
     short: usize,
+    // Incremented on every capture begun in this pool, so a failed or rejected capture can prove
+    // none of its uninitialized blocks escaped into external state (`pool_capture_live`).
+    capture_generation: u64,
     waits: Waits,
 }
 
@@ -1035,6 +1041,7 @@ impl Device {
                     });
                     block.life = Life::Live;
                     block.scratch = false;
+                    block.capture_generation = 0;
                     block.stream = stream;
                     block.origin_retired = false;
                     block.requested = requested;
@@ -1610,7 +1617,7 @@ fn alloc_inner(device: i32, bytes: usize, stream: u64, pool: Option<PoolId>, bou
             // outside capture; under one it needs a free block there (`Error::CaptureMap`).
             pool = None;
         }
-        if let Some(pool) = pool {
+        let capture_generation = if let Some(pool) = pool {
             let session = state
                 .pools
                 .get(&pool)
@@ -1620,13 +1627,19 @@ fn alloc_inner(device: i32, bytes: usize, stream: u64, pool: Option<PoolId>, bou
                     "allocation stream is not routed to this capture",
                 ));
             }
-        }
+            session.capture_generation
+        } else {
+            0
+        };
         if let Some(ptr) = Device::take(&mut state, class, bytes, stream, pool, || owner.over(exact) != 0) {
-            state.blocks.get_mut(&ptr).expect("taken block").workspace = workspace;
+            let block = state.blocks.get_mut(&ptr).expect("taken block");
+            block.workspace = workspace;
+            block.capture_generation = capture_generation;
             return Ok(Device::activate(&mut state, ptr, bytes, escape::current(device)));
         }
         if let Some(id) = pool {
             if let Some(ptr) = Device::fit_pool(&mut state, id, class, bytes, stream) {
+                state.blocks.get_mut(&ptr).expect("fitted pool block").capture_generation = capture_generation;
                 return Ok(Device::activate(&mut state, ptr, bytes, escape::UNNAMED));
             }
             state.stats.ooms += 1;
@@ -1743,6 +1756,7 @@ fn free_inner(device: i32, ptr: u64, stream: u64) -> Result<()> {
         return Ok(());
     }
     block.workspace = false;
+    block.capture_generation = 0;
     let (pool, run) = (segments[&block.segment].pool, segments[&block.segment].size_class > LARGE);
     // The original stream is already tracked unless explicitly retired. Torch supplies
     // that original handle again on free; never reintroduce it after retirement.
@@ -1853,6 +1867,7 @@ fn retire_native_inner(device: i32, ptr: u64, completed: bool) -> Result<()> {
     let tally = block.tally.take();
     let host = block.host;
     block.requested = 0;
+    block.capture_generation = 0;
     block.life = if completed {
         Life::Ready
     } else {
@@ -2595,6 +2610,12 @@ pub fn pool_reserve(device: i32, pool: PoolId, bytes: usize) -> Result<usize> {
         if session.references == 0 {
             session.prepared = true;
         }
+        if bytes != 0 {
+            session.capture_generation = session
+                .capture_generation
+                .checked_add(1)
+                .ok_or(Error::Invalid("graph capture generation overflow"))?;
+        }
         let unbacked: usize = state.segments.values().filter(|s| s.pool == Some(pool)).map(Segment::unbacked).sum();
         (unbacked, if wanted != 0 && Device::pool_room(&state, pool) < wanted { wanted } else { 0 })
     };
@@ -2732,6 +2753,34 @@ pub fn pool_scratch(device: i32, id: PoolId, held: &[u64]) -> Result<()> {
     Ok(())
 }
 
+/// Live allocations born in `id`'s latest capture session that are neither marked scratch nor
+/// listed in `held`: `(blocks, bytes)`. After a rejected or failed capture clears its own inputs
+/// and outputs (or for a kept graph, beside its declared `held` tensors), any block remaining here
+/// is an uninitialized capture-pool tensor that escaped into caller or external state (var-039).
+pub fn pool_capture_live(device: i32, id: PoolId, held: &[u64]) -> Result<(usize, usize)> {
+    let Some(owner) = existing(device)? else {
+        return Ok((0, 0));
+    };
+    let state = owner.lock()?;
+    let Some(generation) = state.pools.get(&id).map(|pool| pool.capture_generation).filter(|&g| g != 0) else {
+        return Ok((0, 0));
+    };
+    let (mut blocks, mut bytes) = (0usize, 0usize);
+    for (base, segment) in state.segments.iter().filter(|(_, segment)| segment.pool == Some(id)) {
+        for (ptr, block) in state.blocks.range(*base..*base + segment.bytes as u64) {
+            if block.life == Life::Live
+                && !block.scratch
+                && block.capture_generation == generation
+                && !held.contains(ptr)
+            {
+                blocks += 1;
+                bytes += block.capacity;
+            }
+        }
+    }
+    Ok((blocks, bytes))
+}
+
 /// Torch's cached library workspace sizes on this device. Never initializes CUDA.
 pub fn library_workspaces(device: i32, sizes: Vec<usize>) -> Result<()> {
     owner(device)?.lock()?.workspace_sizes = sizes;
@@ -2781,6 +2830,10 @@ pub fn pool_begin(device: i32, pool: PoolId, stream: u64) -> Result<()> {
         .checked_add(1)
         .ok_or(Error::Invalid("graph reference overflow"))?;
     pool.capture = Some(guard);
+    pool.capture_generation = pool
+        .capture_generation
+        .checked_add(1)
+        .ok_or(Error::Invalid("graph capture generation overflow"))?;
     pool.armed = false;
     pool.prepared = false;
     pool.routing = true;

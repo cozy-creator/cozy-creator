@@ -455,6 +455,15 @@ def pool_scratch(pool: PoolId, held: Sequence[Tensor] = (), device: DeviceLike =
     _ext._varena_working_pool_scratch(_device(device), cast(PoolId, tuple(pool)), [storage.data_ptr() for storage, _ in storages.values()])
 
 
+def pool_capture_live(pool: PoolId, held: Sequence[Tensor] = (), device: DeviceLike = 0) -> tuple[int, int]:
+    """Live blocks and bytes born in `pool`'s latest capture outside `held` (var-039): a failed
+    or rejected capture whose count is non-zero leaked uninitialized pool tensors into external
+    state, and must fail loudly rather than corrupting later eager work."""
+    _installed()
+    ptrs = list({tensor.untyped_storage().data_ptr() for tensor in held})
+    return _ext._varena_working_pool_capture_live(_device(device), cast(PoolId, tuple(pool)), ptrs)
+
+
 def _prime_library(device: int, stream: Stream) -> None:
     """Torch's cached cuBLAS and cuBLASLt workspaces for this thread's handle on this stream, made
     before a capture: any graph's reset drops its stream's, so every capture primes its own.
