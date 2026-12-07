@@ -734,6 +734,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "cozy-runtime"
+version = "0.28.0-dev"
+dependencies = [
+ "clap",
+ "ember",
+ "executor-api",
+ "flux-2",
+ "ltx-2-5",
+ "minimax-h3",
+ "qwen-image-2",
+ "sdxl",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensorfs",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1198,6 +1219,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
+name = "ember"
+version = "0.28.0-dev"
+dependencies = [
+ "libloading 0.9.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensorfs",
+ "thiserror 2.0.21",
+ "tracing",
+ "varena",
+]
+
+[[package]]
 name = "enum-as-inner"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1362,6 +1397,18 @@ dependencies = [
  "crc32fast",
  "miniz_oxide",
  "zlib-rs",
+]
+
+[[package]]
+name = "flux-2"
+version = "0.28.0-dev"
+dependencies = [
+ "clap",
+ "ember",
+ "serde",
+ "serde_json",
+ "tensorfs",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2208,6 +2255,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "ltx-2-5"
+version = "0.28.0-dev"
+dependencies = [
+ "clap",
+ "ember",
+ "serde",
+ "serde_json",
+ "tensorfs",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2239,6 +2298,18 @@ name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
+name = "minimax-h3"
+version = "0.28.0-dev"
+dependencies = [
+ "clap",
+ "ember",
+ "serde",
+ "serde_json",
+ "tensorfs",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "miniz_oxide"
@@ -2943,6 +3014,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "qwen-image-2"
+version = "0.28.0-dev"
+dependencies = [
+ "clap",
+ "ember",
+ "serde",
+ "serde_json",
+ "tensorfs",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "r-efi"
 version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3420,6 +3503,19 @@ dependencies = [
  "rand 0.9.5",
  "rustc-hash",
  "slab",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sdxl"
+version = "0.28.0-dev"
+dependencies = [
+ "clap",
+ "ember",
+ "flate2",
+ "serde",
+ "serde_json",
+ "tensorfs",
  "thiserror 2.0.21",
 ]
 

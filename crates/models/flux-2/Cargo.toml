@@ -1,0 +1,32 @@
+[package]
+name = "flux-2"
+description = "FLUX.2 flagship DiT topology (331-tensor Flux2Transformer2DModel, 4D RoPE, quantization policy) and CUDA/cuBLASLt/varena GPU runner for Ember"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "flux_2"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bench_flux2"
+path = "src/bin/bench_flux2.rs"
+
+[features]
+default = []
+# Real CUDA Driver / cuBLASLt / Ember kernel sidecar + varena VMM GPU execution.
+cuda = ["ember/cuda", "tensorfs/cuda"]
+
+[dependencies]
+clap.workspace = true
+ember = { path = "../../ember" }
+serde.workspace = true
+serde_json.workspace = true
+tensorfs = { workspace = true, default-features = false }
+thiserror.workspace = true
+
+[lints]
+workspace = true

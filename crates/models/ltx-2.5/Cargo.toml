@@ -1,0 +1,32 @@
+[package]
+name = "ltx-2-5"
+description = "LTX-2.5 22B asymmetric dual-stream audio-video DiT (4091-tensor LTX2VideoTransformer3DModel, 3D/1D split RoPE, per-frame AdaLN, CUDA/cuBLASLt/varena runner)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ltx_2_5"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bench_ltx25"
+path = "src/bin/bench_ltx25.rs"
+
+[features]
+default = []
+# Real CUDA Driver / cuBLASLt / Ember kernel sidecar + varena VMM streaming GPU runner.
+cuda = ["ember/cuda", "tensorfs/cuda"]
+
+[dependencies]
+clap.workspace = true
+ember = { path = "../../ember" }
+serde.workspace = true
+serde_json.workspace = true
+tensorfs = { workspace = true, default-features = false }
+thiserror.workspace = true
+
+[lints]
+workspace = true

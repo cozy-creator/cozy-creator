@@ -1,0 +1,17 @@
+//! Persistent zero-Python Rust `executor-api` GPU worker (`crates/cozy-runtime`,
+//! package & binary `cozy-runtime`).
+//!
+//! Architecture boundary (Owner decision 2026-12-07):
+//! - `crates/ember` is the pure-Rust `libtorch`-replacement library (tensors, ops, per-SM
+//!   sidecar CUDA kernels, `cuGraph`, NCCL Ulysses, `ember::weights`, `ember::alloc`).
+//! - `crates/models/*` (`flux-2`, `minimax-h3`, `ltx-2-5`, `qwen-image-2`, `sdxl`) depend only
+//!   on `ember`.
+//! - `crates/cozy-runtime` is the thin persistent `executor-api` worker process that wires
+//!   `executor-api`, `ember`, and all 5 flagship model crates together for TensorD serving.
+
+#![forbid(unsafe_code)]
+#![deny(unreachable_pub)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+pub mod dispatch;
+pub mod server;

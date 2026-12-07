@@ -1,0 +1,211 @@
+//! `cozy-runtime` persistent `executor-api` GPU worker binary (`xs-232`).
+//!
+//! Usage:
+//! - `cozy-runtime --socket <UNIX_SOCKET> [--vram-gib 6.0] [--arch sm120]`
+//! - `cozy-runtime --kernels [--arch sm120] [--json]`
+//! - `cozy-runtime --inspect-plan <CHECKPOINT.cozytensors|DIR> [--vram-gib 6.0] [--width 1024] [--height 1024] [--frames 1] [--steps 50] [--turbo] [--arch sm120] [--json]`
+
+#![forbid(unsafe_code)]
+#![deny(unreachable_pub)]
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Parser;
+use cozy_runtime::dispatch::inspect_checkpoint;
+use cozy_runtime::server::ServerConfig;
+use ember::kernels::{
+    KernelRegistry, SmArch, TARGET_BUNDLE_FOOTPRINT_MAX_MIB, TARGET_BUNDLE_FOOTPRINT_MIN_MIB,
+};
+use ember::models::DenoiseGeometry;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "cozy-runtime",
+    version,
+    about = "Persistent zero-Python Rust executor-api GPU worker (TensorFS + ember::alloc VMM + per-block cuGraphLaunch)"
+)]
+struct Cli {
+    /// Connect to a TensorD `executor-api` Unix socket and run the persistent worker loop.
+    #[arg(long = "socket", alias = "serve-socket", value_name = "SOCKET")]
+    socket: Option<PathBuf>,
+
+    /// Print the native CUDA kernel inventory for `--arch` (reused from `cozy-runtime/kernels/csrc/`).
+    #[arg(long)]
+    kernels: bool,
+
+    /// Inspect a `.cozytensors` header file or model folder offline and verify its VMM streaming plan.
+    #[arg(long = "inspect-plan", value_name = "PATH")]
+    inspect_plan: Option<PathBuf>,
+
+    /// Target NVIDIA SM architecture (`sm86`, `sm89`, `sm90`, `sm100`, `sm120`).
+    #[arg(long, default_value = "sm120")]
+    arch: String,
+
+    /// Target GPU VRAM capacity cap in GiB (defaults to 6.0 GiB).
+    #[arg(long = "vram-gib")]
+    vram_gib: Option<f64>,
+
+    /// Output image/video width in pixels (default: 1024).
+    #[arg(long, default_value_t = 1024)]
+    width: u32,
+
+    /// Output image/video height in pixels (default: 1024).
+    #[arg(long, default_value_t = 1024)]
+    height: u32,
+
+    /// Output frame count (1 for image models; >1 for video DiTs).
+    #[arg(long, default_value_t = 1)]
+    frames: u32,
+
+    /// Prompt token count for `--inspect-plan` (default: 512).
+    #[arg(long = "text-tokens", default_value_t = 512)]
+    text_tokens: u32,
+
+    /// Denoising step count for `--inspect-plan` (default: 28).
+    #[arg(long, default_value_t = 28)]
+    steps: usize,
+
+    /// Use Turbo / distilled schedule for `--inspect-plan`.
+    #[arg(long)]
+    turbo: bool,
+
+    /// Optional transport challenge expected in `executor-api` `Hello`.
+    #[arg(long = "challenge", default_value = "")]
+    challenge: String,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+fn main() -> ExitCode {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .try_init();
+
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("cozy-runtime: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> ember::Result<()> {
+    let arch = SmArch::parse(&cli.arch)?;
+    let vram_gib = cli.vram_gib.unwrap_or(6.0);
+    if !vram_gib.is_finite() || vram_gib <= 0.0 {
+        return Err(ember::Error::Config(format!(
+            "--vram-gib must be a positive finite number, got {vram_gib}"
+        )));
+    }
+    let vram_bytes = (vram_gib * 1024.0 * 1024.0 * 1024.0) as u64;
+
+    if cli.kernels {
+        let reg = KernelRegistry::native_inventory();
+        let supported: Vec<_> = reg
+            .descriptors()
+            .iter()
+            .filter(|k| k.supports_arch(arch))
+            .collect();
+        if cli.json {
+            let payload = serde_json::json!({
+                "target_arch": arch,
+                "sidecar_filename": arch.sidecar_filename(),
+                "total_kernels": reg.descriptors().len(),
+                "supported_on_arch": supported.len(),
+                "estimated_sidecar_mib": reg.estimated_sidecar_mib(arch),
+                "target_bundle_mib": [TARGET_BUNDLE_FOOTPRINT_MIN_MIB, TARGET_BUNDLE_FOOTPRINT_MAX_MIB],
+                "kernels": supported,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            println!(
+                "cozy-runtime kernel sidecar inventory for sm_{} ({}, {} / {} kernels, est. {} MiB):",
+                arch.sm_code(),
+                arch.sidecar_filename(),
+                supported.len(),
+                reg.descriptors().len(),
+                reg.estimated_sidecar_mib(arch),
+            );
+            for k in supported {
+                println!(
+                    "  - {:<24} [{:?}] {}",
+                    k.id,
+                    k.category,
+                    k.csrc_files.join(", ")
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(path) = cli.inspect_plan {
+        let geom = DenoiseGeometry {
+            width: cli.width,
+            height: cli.height,
+            frames: cli.frames.max(1),
+            batch: 1,
+            text_tokens: cli.text_tokens,
+            reference_tokens: 0,
+        };
+        let report = inspect_checkpoint(&path, vram_bytes, geom, cli.steps, cli.turbo, arch)?;
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            let gib = 1024.0 * 1024.0 * 1024.0;
+            println!(
+                "Model: {:?} ({}) | component={} | lane={:?} | arch=sm_{}",
+                report.family,
+                report.variant,
+                report.component,
+                report.dominant_lane,
+                report.target_arch.sm_code(),
+            );
+            println!(
+                "Weights: {} tensors | {:.2} GiB stored ({:.2} GiB logical) | {} blocks (max {:.1} MiB)",
+                report.total_tensors,
+                report.total_stored_bytes as f64 / gib,
+                report.total_logical_bytes as f64 / gib,
+                report.block_count,
+                report.max_block_bytes as f64 / (1024.0 * 1024.0),
+            );
+            println!(
+                "Schedule ({:.2} GiB cap): mode={:?} | max_concurrent_blocks={} | peak={:.2} GiB | verified={}",
+                vram_gib,
+                report.schedule_summary.mode,
+                report.schedule_summary.max_concurrent_blocks,
+                report.verification.peak_total_vram_bytes as f64 / gib,
+                report.verification.zero_budget_overflow && report.verification.zero_use_before_ready,
+            );
+        }
+        return Ok(());
+    }
+
+    if let Some(socket) = cli.socket {
+        #[cfg(unix)]
+        {
+            let cfg = ServerConfig {
+                default_vram_bytes: vram_bytes,
+                target_arch: arch,
+                transport_challenge: cli.challenge,
+            };
+            return cozy_runtime::server::serve_unix_socket(&socket, cfg);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = socket;
+            return Err(ember::Error::Config(
+                "Unix socket serve mode is only available on Unix targets".into(),
+            ));
+        }
+    }
+
+    Err(ember::Error::Config(
+        "specify one of `--socket <SOCKET>`, `--kernels [--arch <SM>]`, or `--inspect-plan <PATH>`"
+            .into(),
+    ))
+}
