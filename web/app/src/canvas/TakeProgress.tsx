@@ -7,8 +7,8 @@ import { called } from "../panels/machines/words"
 import { bytesKind, countsOf, phaseOf } from "../panels/runs/words"
 import type { ElementView } from "./CanvasStore"
 import { useCanvasStore } from "./context"
-import { useHeldMedia } from "./Media"
 import "./Takes.css"
+import { GrowingVideo } from "./GrowingVideo"
 
 /** What a take on its way is doing, by name, and how far through that alone (Paul, 11-16, cl-1074): its download, then its render, each
  *  with its own share, never one number for both. Waiting, it has none. */
@@ -79,7 +79,8 @@ export function TakeProgress({ view, run }: { view: ElementView; run?: number })
 function TileGlimpse({ glimpse }: { glimpse: NonNullable<ElementView["glimpse"]> }) {
   const { client } = useConnection()
   const store = useCanvasStore()
-  // Looping on its tile, asked of Calcifer in pieces, holding no connection (cl-1220); let go, its element is emptied first (cl-1314).
-  const held = useHeldMedia(store.projectId ? client.output({ project: store.projectId, run: glimpse.run }, glimpse.output, glimpse.index, glimpse.rev) : undefined)
-  return held ? <video className="take-glimpse" ref={(el) => { if (el) held.show(el) }} src={held.url} muted loop autoPlay playsInline preload="metadata" /> : null
+  // Looping on its tile, asked of Calcifer in pieces, holding no connection (cl-1220); each newer revision takes over at the playhead,
+  // nothing blank between (cl-1210), and let go, its element is emptied first (cl-1314).
+  const path = store.projectId ? client.output({ project: store.projectId, run: glimpse.run }, glimpse.output, glimpse.index, glimpse.rev) : undefined
+  return <GrowingVideo path={path} media={client.transport.media} className="take-glimpse-layers" videoClassName="take-glimpse" muted loop autoPlay />
 }
