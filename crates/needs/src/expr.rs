@@ -549,7 +549,10 @@ fn lex_string(source: &str, quote_pos: usize, raw: bool, is_bytes: bool) -> Resu
                 b't' => push_byte_or_char(is_bytes, &mut out_bytes, &mut out_str, b'\t'),
                 b'v' => push_byte_or_char(is_bytes, &mut out_bytes, &mut out_str, 0x0B),
                 b'x' | b'X' => {
-                    let hex = source.get(i..i + 2).ok_or_else(|| "invalid \\x escape".to_owned())?;
+                    let hex = source
+                        .get(i..i + 2)
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .ok_or_else(|| "invalid \\x escape".to_owned())?;
                     let val = u8::from_str_radix(hex, 16).map_err(|_| "invalid \\x escape".to_owned())?;
                     i += 2;
                     if is_bytes {
@@ -562,7 +565,10 @@ fn lex_string(source: &str, quote_pos: usize, raw: bool, is_bytes: bool) -> Resu
                     if is_bytes {
                         return Err("\\u escape is not valid in bytes literal".into());
                     }
-                    let hex = source.get(i..i + 4).ok_or_else(|| "invalid \\u escape".to_owned())?;
+                    let hex = source
+                        .get(i..i + 4)
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .ok_or_else(|| "invalid \\u escape".to_owned())?;
                     let code = u32::from_str_radix(hex, 16).map_err(|_| "invalid \\u escape".to_owned())?;
                     let ch = char::from_u32(code).ok_or_else(|| "invalid Unicode scalar value".to_owned())?;
                     i += 4;
@@ -572,14 +578,20 @@ fn lex_string(source: &str, quote_pos: usize, raw: bool, is_bytes: bool) -> Resu
                     if is_bytes {
                         return Err("\\U escape is not valid in bytes literal".into());
                     }
-                    let hex = source.get(i..i + 8).ok_or_else(|| "invalid \\U escape".to_owned())?;
+                    let hex = source
+                        .get(i..i + 8)
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .ok_or_else(|| "invalid \\U escape".to_owned())?;
                     let code = u32::from_str_radix(hex, 16).map_err(|_| "invalid \\U escape".to_owned())?;
                     let ch = char::from_u32(code).ok_or_else(|| "invalid Unicode scalar value".to_owned())?;
                     i += 8;
                     out_str.push(ch);
                 }
                 b'0'..=b'3' => {
-                    let oct = source.get(i - 1..i + 2).ok_or_else(|| "invalid octal escape".to_owned())?;
+                    let oct = source
+                        .get(i - 1..i + 2)
+                        .filter(|s| s.bytes().all(|b| matches!(b, b'0'..=b'7')))
+                        .ok_or_else(|| "invalid octal escape".to_owned())?;
                     let val = u8::from_str_radix(oct, 8).map_err(|_| "invalid octal escape".to_owned())?;
                     i += 2;
                     if is_bytes {
@@ -1159,6 +1171,9 @@ fn eval_expr<'a>(
             for (k_expr, v_expr) in entries {
                 let k = eval_expr(k_expr, ctx, locals, depth + 1)?;
                 let v = eval_expr(v_expr, ctx, locals, depth + 1)?;
+                if map_get(&map, &k).is_some() {
+                    return Err("duplicate map key".into());
+                }
                 let key = MapKey::from_value(&k)?;
                 map.insert(key, v);
             }
@@ -1807,6 +1822,15 @@ line2""" == "line1\nline2""#));
         assert!(Program::parse("1 2").is_err());
         assert!(Program::parse(r#""unterminated"#).is_err());
         assert!(Program::parse("has(x)").is_err());
+        // Hex / Unicode / octal escapes must reject signs and non-digits.
+        assert!(Program::parse(r#""\x+1""#).is_err());
+        assert!(Program::parse(r#""\u+041""#).is_err());
+        assert!(Program::parse(r#""\U+0000041""#).is_err());
+        assert!(Program::parse(r#""\0+1""#).is_err());
+        // Duplicate and heterogeneous-equal map keys must be rejected.
+        assert!(eval(r#"{1: "a", 1: "b"}"#).is_err());
+        assert!(eval(r#"{1: "a", 1u: "a"}"#).is_err());
+        assert!(eval(r#"{"k": 1, "k": 2}"#).is_err());
         // Deeply nested parentheses must fail cleanly without stack overflow.
         let deep = format!("{}{}{}", "(".repeat(100), "1", ")".repeat(100));
         assert!(Program::parse(&deep).is_err());

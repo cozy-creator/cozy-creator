@@ -400,6 +400,24 @@ mod tests {
     }
 
     #[test]
+    fn der_primitives_encode_canonical_lengths_and_integers() {
+        // Short-form (< 128) and long-form (>= 128, >= 256) definite lengths.
+        assert_eq!(der_tlv(0x04, &[0xAA; 3]), vec![0x04, 0x03, 0xAA, 0xAA, 0xAA]);
+        let len128 = der_tlv(0x04, &[0xBB; 128]);
+        assert_eq!(&len128[..3], &[0x04, 0x81, 0x80]);
+        assert_eq!(len128.len(), 3 + 128);
+        let len260 = der_tlv(0x04, &[0xCC; 260]);
+        assert_eq!(&len260[..4], &[0x04, 0x82, 0x01, 0x04]);
+        assert_eq!(len260.len(), 4 + 260);
+
+        // Positive DER INTEGER: minimal encoding, leading 0x00 only when MSB >= 0x80.
+        assert_eq!(der_int_unsigned(&[0x00, 0x00]), vec![0x02, 0x01, 0x00]);
+        assert_eq!(der_int_unsigned(&[0x00, 0x7F]), vec![0x02, 0x01, 0x7F]);
+        assert_eq!(der_int_unsigned(&[0x80]), vec![0x02, 0x02, 0x00, 0x80]);
+        assert_eq!(der_int_unsigned(&[0x00, 0x00, 0xFF, 0x01]), vec![0x02, 0x03, 0x00, 0xFF, 0x01]);
+    }
+
+    #[test]
     fn minted_leaf_completes_live_rustls_tls13_handshake_and_signs() {
         use aws_lc_rs::signature::{self, KeyPair as _};
         use rustls::{
