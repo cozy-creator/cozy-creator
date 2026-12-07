@@ -19,7 +19,7 @@ REDIRECTOR=''
 redirector_start() {
   : > "$1"
   python3 -I - "${E2E_REDIRECT##*:}" "$1" <<'PY' &
-import http.server, sys
+import errno, http.server, sys, time
 port, log = int(sys.argv[1]), sys.argv[2]
 class Redirect(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -34,12 +34,31 @@ class Redirect(http.server.BaseHTTPRequestHandler):
     do_HEAD = do_GET
     def log_message(self, *_):
         pass
-http.server.ThreadingHTTPServer(("127.0.0.1", port), Redirect).serve_forever()
+for attempt in range(15):
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Redirect)
+        break
+    except OSError as err:
+        if err.errno != errno.EADDRINUSE or attempt == 14:
+            raise
+        time.sleep(0.2)
+server.serve_forever()
 PY
   REDIRECTOR=$!
-  for _ in $(seq 50); do curl -s -o /dev/null "$E2E_REDIRECT/missing-ready" && break; sleep 0.2; done
+  for _ in $(seq 50); do
+    kill -0 "$REDIRECTOR" 2> /dev/null || break
+    [ "$(curl -s -m 2 -o /dev/null -w '%{http_code}' "$E2E_REDIRECT/missing-ready" || true)" = 404 ] && return 0
+    sleep 0.2
+  done
+  redirector_stop
+  return 1
 }
-redirector_stop() { [ -z "$REDIRECTOR" ] || kill "$REDIRECTOR" 2> /dev/null || true; REDIRECTOR=''; }
+redirector_stop() {
+  [ -z "$REDIRECTOR" ] && return 0
+  kill "$REDIRECTOR" 2> /dev/null || true
+  wait "$REDIRECTOR" 2> /dev/null || true
+  REDIRECTOR=''
+}
 
 # machine_client <dir> <egress.py command and arguments…>: a fresh key authorized on local, egress.py run with it, the key
 # removed. Its answers go in <dir>/machine.json.
@@ -66,7 +85,7 @@ step "no fetch reaches the metadata address or the machine's files (xs-196 D)"
 [ -n "${E2E_REDIRECT:-}" ] || { check "egress: lib.sh declared no redirector (E2E_REDIRECT)"; return; }
 local dir=$OUT/egress secret=e2e-presigned-$RANDOM$RANDOM name source leaked
 rm -rf "$dir"; mkdir -p "$dir"
-redirector_start "$dir/asked.log"
+redirector_start "$dir/asked.log" || { check "egress: redirector did not start on $E2E_REDIRECT"; return; }
 
 # Calcifer: a link a person imports.
 for name in metadata redirect presigned; do
@@ -131,7 +150,7 @@ ffmpeg -v error -y -f lavfi -i testsrc2=size=160x120:rate=24:duration=2 -c:v lib
 printf "ffconcat version 1.0\nfile '%s'\n" "$dir/marker" > "$dir/concat.mp4"
 printf '<?xml version="1.0"?>\n<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT2S" minBufferTime="PT1S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">\n<Period><AdaptationSet mimeType="video/mp4"><Representation id="1" bandwidth="1000" codecs="avc1.42c00d" width="64" height="64"><BaseURL>%s/dash-segment.mp4</BaseURL><SegmentBase indexRange="0-100"/></Representation></AdaptationSet></Period></MPD>\n' "$E2E_REDIRECT" > "$dir/dash.mp4"
 printf '#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n%s/hls-segment.ts\n#EXT-X-ENDLIST\n' "$E2E_REDIRECT" > "$dir/hls.mp4"
-redirector_start "$dir/asked.log"
+redirector_start "$dir/asked.log" || { check "hostile inputs: redirector did not start on $E2E_REDIRECT"; return; }
 # The writer waits for a reader of the FIFO: $reader is its `timeout`, so the kill below ends it and its sh. It wrote nothing to the suite's
 # output: a subshell around it was killed alone, and the writer held the job step's pipe 900 s after the suite ended (cl-1128).
 timeout 900 sh -c 'echo read > "$1" && touch "$2"' _ "$dir/marker" "$dir/opened" > /dev/null 2>&1 < /dev/null & reader=$!

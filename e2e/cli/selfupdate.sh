@@ -332,7 +332,7 @@ step "a newer release is offered at a terminal, never forced (cl-1069)"
 [ "${RUNNER_OS:-}" = Linux ] || { echo "update offer: Linux"; return; }
 [ -n "${E2E_COZY_BEFORE:-}" ] && [ -f "$E2E_COZY_BEFORE" ] || { check "update offer: no cozy-before (${E2E_COZY_BEFORE:-unset})"; return; }
 su_latest || { check "update offer: GitHub names no Latest cozy"; return; }
-local latest=$SU_LATEST rel=$RUNNER_TEMP/offer-release port=$((20000 + RANDOM % 20000)) server f before
+local latest=$SU_LATEST rel=$RUNNER_TEMP/offer-release port=$(free_local_port) server f before
 before=$("$E2E_COZY_BEFORE" --version | awk '{print $2}')
 local asked="cozy $latest is out (this is $before). Update now? [Y/n]"
 rm -rf "$rel" && mkdir -p "$rel" || { check "update offer: $rel not made"; return; }
