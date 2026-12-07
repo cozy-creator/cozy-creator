@@ -173,6 +173,11 @@ constexpr int64_t kUidConvY = 203;
 
 // Cap automatic persistent NHWC layout-transpose scratch so strict 6 GiB streaming never hoards VRAM.
 constexpr size_t kMaxAutoConvScratchBytes = 256ULL * 1024ULL * 1024ULL;
+// Cap stream-ordered transient NHWC scratch (cudaMallocAsync/cudaFreeAsync) for large eager
+// Conv2d shapes (e.g. SDXL/FLUX.2 1024x1024 VAE decoder layers requiring 257-769 MiB) so they
+// run on cuDNN 9 NHWC Tensor Core engines without persistently holding VRAM.
+constexpr size_t kMaxTransientConvScratchBytes = 1024ULL * 1024ULL * 1024ULL;
+constexpr size_t kMinFreeHeadroomForTransientBytes = 256ULL * 1024ULL * 1024ULL;
 
 // ---------------------------------------------------------------------------
 // Fast Bank-Conflict-Free 32x32 Shared-Memory Tiled BF16 Layout Transposes
@@ -1548,7 +1553,12 @@ int strassen_cudnn_conv2d_prepare(
     if (ds == nullptr) {
         return static_cast<int>(cudaErrorNotSupported);
     }
-    return strassen_cudnn::ensure_conv_nhwc_scratch_locked(*ds, scratch_needed, true)
+    if (scratch_needed <= strassen_cudnn::kMaxAutoConvScratchBytes) {
+        return strassen_cudnn::ensure_conv_nhwc_scratch_locked(*ds, scratch_needed, true)
+                   ? static_cast<int>(cudaSuccess)
+                   : static_cast<int>(cudaErrorNotSupported);
+    }
+    return scratch_needed <= strassen_cudnn::kMaxTransientConvScratchBytes
                ? static_cast<int>(cudaSuccess)
                : static_cast<int>(cudaErrorNotSupported);
 }
@@ -1670,31 +1680,47 @@ int strassen_cudnn_conv2d_bf16(
             static_cast<size_t>(n) * c_out * h_out * w_out * 2u);
         const size_t scratch_needed = x_bytes + w_bytes + y_bytes;
 
-        if (strassen_cudnn::ensure_conv_nhwc_scratch_locked(*ds, scratch_needed, !capturing)) {
-            auto* base = static_cast<uint8_t*>(ds->conv_nhwc_scratch);
-            void* x_nhwc = base;
-            void* w_nhwc_buf = base + x_bytes;
-            void* y_nhwc = base + x_bytes + w_bytes;
+        const int x_align = strassen_cudnn::align_for_nhwc(c_in, 0);
+        const int y_align = strassen_cudnn::align_for_nhwc(c_out, 0);
+        const strassen_cudnn::ConvPlanKey key{
+            dev, n, c_in, h_in, w_in, c_out, kh, kw,
+            stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
+            x_align, x_align, y_align,
+        };
 
-            const bool skip_w_transpose =
-                (kh == 1 && kw == 1 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0u);
-            const void* w_nhwc = skip_w_transpose ? w : w_nhwc_buf;
-
-            const int x_align = strassen_cudnn::align_for_nhwc(c_in, 0);
-            const int y_align = strassen_cudnn::align_for_nhwc(c_out, 0);
-            const strassen_cudnn::ConvPlanKey key{
-                dev, n, c_in, h_in, w_in, c_out, kh, kw,
-                stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
-                x_align, x_align, y_align,
-            };
-
-            // Verify/build plan BEFORE launching transposes so a declined shape wastes zero GPU work.
-            auto it = g.conv_plans.find(key);
-            if (it == g.conv_plans.end() && !capturing) {
-                auto built = strassen_cudnn::build_conv2d_nhwc_plan_locked(g, *ds, key);
-                it = g.conv_plans.emplace(key, built).first;
+        // Verify/build plan BEFORE allocating scratch or launching transposes so a declined shape
+        // wastes zero VRAM or GPU work.
+        auto it = g.conv_plans.find(key);
+        if (it == g.conv_plans.end() && !capturing) {
+            auto built = strassen_cudnn::build_conv2d_nhwc_plan_locked(g, *ds, key);
+            it = g.conv_plans.emplace(key, built).first;
+        }
+        if (it != g.conv_plans.end() && it->second.supported && it->second.plan != nullptr) {
+            void* scratch_base = nullptr;
+            bool transient_scratch = false;
+            if (strassen_cudnn::ensure_conv_nhwc_scratch_locked(*ds, scratch_needed, !capturing)) {
+                scratch_base = ds->conv_nhwc_scratch;
+            } else if (!capturing && scratch_needed <= strassen_cudnn::kMaxTransientConvScratchBytes) {
+                size_t free_bytes = 0;
+                size_t total_bytes = 0;
+                if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess
+                    && free_bytes >= scratch_needed + strassen_cudnn::kMinFreeHeadroomForTransientBytes
+                    && cudaMallocAsync(&scratch_base, scratch_needed, stream) == cudaSuccess) {
+                    transient_scratch = true;
+                }
             }
-            if (it != g.conv_plans.end() && it->second.supported && it->second.plan != nullptr) {
+
+            if (scratch_base != nullptr) {
+                auto* base = static_cast<uint8_t*>(scratch_base);
+                void* x_nhwc = base;
+                void* w_nhwc_buf = base + x_bytes;
+                void* y_nhwc = base + x_bytes + w_bytes;
+
+                const bool skip_w_transpose =
+                    (kh == 1 && kw == 1 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0u);
+                const void* w_nhwc = skip_w_transpose ? w : w_nhwc_buf;
+
+                bool ok = false;
                 const cudaError_t tx_err = strassen_cudnn::launch_batched_transpose_bf16(
                     x, x_nhwc, n, c_in, static_cast<int64_t>(h_in) * w_in, stream);
                 cudaError_t tw_err = cudaSuccess;
@@ -1710,9 +1736,15 @@ int strassen_cudnn_conv2d_bf16(
                         const cudaError_t ty_err = strassen_cudnn::launch_batched_transpose_bf16(
                             y_nhwc, y, n, static_cast<int64_t>(h_out) * w_out, c_out, stream);
                         if (ty_err == cudaSuccess) {
-                            return static_cast<int>(cudaSuccess);
+                            ok = true;
                         }
                     }
+                }
+                if (transient_scratch) {
+                    cudaFreeAsync(scratch_base, stream);
+                }
+                if (ok) {
+                    return static_cast<int>(cudaSuccess);
                 }
             }
         }
