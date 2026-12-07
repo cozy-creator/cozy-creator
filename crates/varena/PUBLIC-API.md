@@ -5,7 +5,7 @@ Three frontends over one `libvarena.so`, which ships in the TensorFS wheel:
 - **C:** [include/varena.h](include/varena.h), `vr_v1_*` symbols. No CUDA SDK or Rust compiler needed. Layouts never grow; an
   incompatible change gets new symbols.
 - **Rust:** `crates/varena-client`, which links only the C ABI.
-- **Python:** `tensorfs.varena`. `tensorfs.varena.torch` adds Torch ([TORCH-OFFLOAD.md](TORCH-OFFLOAD.md)).
+- **Python:** `tensorfs.varena`. `tensorfs.varena.torch` sends Torch's working allocations through it.
 
 | Concept | What it is |
 |---|---|

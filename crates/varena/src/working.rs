@@ -746,9 +746,6 @@ fn size_class(bytes: usize, page: usize) -> Result<usize> {
 
 // The size class of Torch's small RNG tensors.
 const AUXILIARY_CLASS: usize = 512;
-/// How large a block a whole module may be before its children bind instead. Eviction takes whole
-/// units, and a smaller one moves fewer bytes for more calls.
-pub const UNIT_BYTES: usize = 512 << 20;
 
 /// A pool's size for a capture from an eager pass's measured peak: a capture can't grow it.
 pub fn pool_bytes(peak: usize) -> usize {

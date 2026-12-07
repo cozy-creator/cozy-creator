@@ -2,7 +2,7 @@
 
 Varena ships inside the TensorFS wheel and has no release of its own. It is an original
 implementation against the CUDA Driver API. Using it: [PUBLIC-API.md](PUBLIC-API.md) for C, Rust
-and Python, [TORCH-OFFLOAD.md](TORCH-OFFLOAD.md) for Diffusers.
+and Python, and [ARCHITECTURE.md](ARCHITECTURE.md) for the monorepo crate boundary and slimming roadmap.
 
 ## Who decides
 
