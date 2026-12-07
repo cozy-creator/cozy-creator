@@ -251,17 +251,22 @@ mod sys {
             .encode_utf16()
             .chain([0])
             .collect();
-        // SAFETY: a NUL-terminated name; the handle is closed on drop.
+        // SAFETY: a NUL-terminated name; closed below on wait failure or on `DirLock::drop`.
         let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if mutex.is_null() {
             return Err(io::Error::last_os_error().into());
         }
-        let lock = DirLock(mutex);
         // An abandoned mutex (its holder died) is granted to the waiter.
-        // SAFETY: the mutex created above, whose handle `lock` keeps open through the wait.
+        // Only construct `DirLock` (whose Drop calls `ReleaseMutex`) once ownership is acquired.
+        // SAFETY: the live mutex handle created above.
         match unsafe { WaitForSingleObject(mutex, INFINITE) } {
-            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(lock),
-            _ => Err(io::Error::last_os_error().into()),
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(DirLock(mutex)),
+            _ => {
+                let error = io::Error::last_os_error();
+                // SAFETY: `mutex` is not owned by this thread; close without releasing it.
+                unsafe { CloseHandle(mutex) };
+                Err(error.into())
+            }
         }
     }
 

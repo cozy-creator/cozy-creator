@@ -183,6 +183,47 @@ mod imp {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: output structures are live and their sizes are supplied to getsockname/getsockopt/getpeereid.
+            unsafe {
+                let mut addr = std::mem::zeroed::<libc::sockaddr_storage>();
+                let mut addr_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                let mut kind = 0i32;
+                let mut size = std::mem::size_of::<i32>() as libc::socklen_t;
+                let mut euid: libc::uid_t = 0;
+                let mut egid: libc::gid_t = 0;
+                if libc::getsockname(
+                    file.as_raw_fd(),
+                    (&mut addr as *mut libc::sockaddr_storage).cast(),
+                    &mut addr_len,
+                ) < 0
+                    || libc::getsockopt(
+                        file.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_TYPE,
+                        (&mut kind as *mut i32).cast(),
+                        &mut size,
+                    ) < 0
+                    || libc::getpeereid(file.as_raw_fd(), &mut euid, &mut egid) < 0
+                {
+                    return Err(io::Error::last_os_error().into());
+                }
+                if i32::from(addr.ss_family) != libc::AF_UNIX
+                    || kind != libc::SOCK_STREAM
+                    || euid != libc::geteuid()
+                {
+                    return Err(denied("managed IPC is not an owned local stream"));
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            return Err(crate::Error::Unsupported {
+                seam: crate::Seam::PrivateExecution,
+                os: crate::Os::CURRENT,
+            });
+        }
         Ok(())
     }
     pub(super) fn validate(root: &File, file: &File) -> Result<()> {

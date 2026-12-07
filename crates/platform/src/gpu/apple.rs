@@ -43,11 +43,14 @@ pub(crate) fn probe() -> Option<Gpu> {
             return None;
         }
         let name = object(device, sel(c"name".as_ptr()));
-        let name = match name.is_null() {
+        let utf8 = if name.is_null() {
+            std::ptr::null()
+        } else {
+            text(name, sel(c"UTF8String".as_ptr()))
+        };
+        let name = match utf8.is_null() {
             true => "Apple GPU".to_owned(),
-            false => CStr::from_ptr(text(name, sel(c"UTF8String".as_ptr())))
-                .to_string_lossy()
-                .into_owned(),
+            false => CStr::from_ptr(utf8).to_string_lossy().into_owned(),
         };
         let newest = FAMILIES
             .into_iter()

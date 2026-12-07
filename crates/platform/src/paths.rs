@@ -170,10 +170,11 @@ mod login {
         // SAFETY: plain-old-data the call fills.
         let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
         let mut found: *mut libc::passwd = std::ptr::null_mut();
-        // SAFETY: geteuid has no arguments; the entry, buffer and result outlive the call.
+        let uid = rustix::process::geteuid().as_raw();
+        // SAFETY: the entry, buffer and result outlive the call.
         let read = unsafe {
             libc::getpwuid_r(
-                libc::geteuid(),
+                uid,
                 &mut entry,
                 buffer.as_mut_ptr().cast(),
                 buffer.len(),

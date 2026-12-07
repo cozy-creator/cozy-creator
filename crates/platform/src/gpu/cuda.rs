@@ -34,15 +34,19 @@ pub fn open(bus_ids: &[String], contexts: bool) -> Result<Vec<Option<MemoryClass
     // SAFETY: the CUDA driver library, loaded by its documented name.
     let library = unsafe { Library::new(LIBRARY) }.map_err(|e| format!("no CUDA driver ({LIBRARY}): {e}"))?;
     macro_rules! symbol {
-        ($ty:ty, $name:literal) => {
+        ($lib:expr, $ty:ty, $name:literal) => {
             // SAFETY: the driver API's exported signature (cuda.h) for that symbol, copied out as a plain fn pointer.
-            unsafe { library.get::<$ty>(concat!($name, "\0").as_bytes()) }
+            unsafe { $lib.get::<$ty>(concat!($name, "\0").as_bytes()) }
                 .map(|s| *s)
                 .map_err(|_| format!("the CUDA driver has no {}", $name))
         };
     }
-    let (init, by_bus_id, attribute) = (symbol!(Init, "cuInit")?, symbol!(ByBusId, "cuDeviceGetByPCIBusId")?, symbol!(Attribute, "cuDeviceGetAttribute")?);
-    let name = symbol!(Name, "cuGetErrorName").ok();
+    let (init, by_bus_id, attribute) = (
+        symbol!(library, Init, "cuInit")?,
+        symbol!(library, ByBusId, "cuDeviceGetByPCIBusId")?,
+        symbol!(library, Attribute, "cuDeviceGetAttribute")?,
+    );
+    let name = symbol!(library, Name, "cuGetErrorName").ok();
     let said = |op: &str, code: c_int| {
         let mut text: *const c_char = std::ptr::null();
         // SAFETY: an out-param the driver points at a static string, or leaves null.
@@ -56,6 +60,9 @@ pub fn open(bus_ids: &[String], contexts: bool) -> Result<Vec<Option<MemoryClass
         0 => {}
         code => return Err(said("cuInit", code)),
     }
+    // The driver stays loaded: it registered exit handlers inside itself at cuInit, so it must
+    // never be dlclosed even if a subsequent symbol lookup, device query, or context check fails.
+    let library: &'static Library = Box::leak(Box::new(library));
     let mut classes = Vec::with_capacity(bus_ids.len());
     for bus_id in bus_ids {
         let id = CString::new(bus_id.as_str()).map_err(|_| format!("bus id {bus_id:?}"))?;
@@ -73,8 +80,15 @@ pub fn open(bus_ids: &[String], contexts: bool) -> Result<Vec<Option<MemoryClass
             _ => None,
         });
         if contexts {
-            let (retain, release, current) = (symbol!(Retain, "cuDevicePrimaryCtxRetain")?, symbol!(Release, "cuDevicePrimaryCtxRelease_v2")?, symbol!(SetCurrent, "cuCtxSetCurrent")?);
-            let (alloc, free) = (symbol!(Alloc, "cuMemAlloc_v2")?, symbol!(Free, "cuMemFree_v2")?);
+            let (retain, release, current) = (
+                symbol!(library, Retain, "cuDevicePrimaryCtxRetain")?,
+                symbol!(library, Release, "cuDevicePrimaryCtxRelease_v2")?,
+                symbol!(library, SetCurrent, "cuCtxSetCurrent")?,
+            );
+            let (alloc, free) = (
+                symbol!(library, Alloc, "cuMemAlloc_v2")?,
+                symbol!(library, Free, "cuMemFree_v2")?,
+            );
             let checked = |op: &str, code: c_int| match code {
                 0 => Ok(()),
                 code => Err(said(&format!("GPU {bus_id}: {op}"), code)),
@@ -92,8 +106,6 @@ pub fn open(bus_ids: &[String], contexts: bool) -> Result<Vec<Option<MemoryClass
             }
         }
     }
-    // The driver stays loaded: it registered exit handlers inside itself at cuInit.
-    std::mem::forget(library);
     Ok(classes)
 }
 

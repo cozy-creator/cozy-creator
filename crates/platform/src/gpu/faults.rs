@@ -48,22 +48,21 @@ impl std::fmt::Display for Fault {
 #[cfg(target_os = "linux")]
 pub fn watch_faults(on: Arc<dyn Fn(Fault) + Send + Sync>) {
     use nvml_wrapper::{
-        Nvml,
         bitmasks::event::EventTypes,
         enums::event::XidError,
         error::{NvmlError, NvmlErrorWithSource},
     };
-    let count = match Nvml::init().and_then(|nvml| nvml.device_count()) {
+    let nvml = match super::nvml() {
+        Ok(nvml) => nvml,
+        Err(error) => return tracing::warn!("GPU faults are not watched: {error}"),
+    };
+    let count = match nvml.device_count() {
         Ok(count) => count,
         Err(error) => return tracing::warn!("GPU faults are not watched: {error}"),
     };
     for index in 0..count {
         let on = on.clone();
         let watched = std::thread::Builder::new().name(format!("gpu{index}-faults")).spawn(move || {
-            let nvml = match Nvml::init() {
-                Ok(nvml) => nvml,
-                Err(error) => return tracing::warn!("GPU {index}'s faults are not watched: {error}"),
-            };
             let registered = (|| -> Result<_, NvmlErrorWithSource> {
                 let device = nvml.device_by_index(index)?;
                 let set = nvml.create_event_set()?;

@@ -22,7 +22,13 @@ const AGAIN: Duration = Duration::from_secs(1);
 /// The WAL of one database, and whether an emptying is owed.
 pub struct Wal {
     name: &'static str,
-    owed: AtomicBool,
+    /// Monotonic epoch bumped on every `empty()` request so an older truncate completing can
+    /// never clear a newer owed mark.
+    owed_epoch: AtomicU64,
+    /// Highest epoch whose emptying has succeeded. An emptying is owed while `owed_epoch > cleared_epoch`.
+    cleared_epoch: AtomicU64,
+    /// Whether the "still holds deleted rows' pages" warning has been logged for the current owed stretch.
+    warned: AtomicBool,
     /// When a write last retried the owed emptying, in ms of this process's clock (`now`); 0: not since it became owed.
     retried: AtomicU64,
 }
@@ -30,31 +36,47 @@ pub struct Wal {
 impl Wal {
     /// The WAL of the database a person knows as `name`.
     pub const fn new(name: &'static str) -> Self {
-        Self { name, owed: AtomicBool::new(false), retried: AtomicU64::new(0) }
+        Self {
+            name,
+            owed_epoch: AtomicU64::new(0),
+            cleared_epoch: AtomicU64::new(0),
+            warned: AtomicBool::new(false),
+            retried: AtomicU64::new(0),
+        }
+    }
+
+    fn is_owed(&self) -> bool {
+        self.owed_epoch.load(Ordering::Acquire) > self.cleared_epoch.load(Ordering::Acquire)
     }
 
     /// Emptied now, on any connection to the database, while the caller holds off its own readers: false, and owed, while a
     /// reader outside them holds an older snapshot or a write is in flight.
     pub fn empty(&self, connection: &Connection) -> bool {
+        self.empty_with(|| truncate(connection))
+    }
+
+    fn empty_with(&self, run_truncate: impl FnOnce() -> bool) -> bool {
         // Owed before the checkpoint, not after: a busy TRUNCATE still copies and syncs what it can before it answers, and a write
         // that commits meanwhile must find it owed to retry it. A newly owed one is the next write's to retry at once.
-        let was = self.owed.swap(true, Ordering::AcqRel);
-        if !was {
+        let ticket = self.owed_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let was_owed = ticket - 1 > self.cleared_epoch.load(Ordering::Acquire);
+        if !was_owed {
             self.retried.store(0, Ordering::Release);
         }
-        let emptied = truncate(connection);
-        match (emptied, was) {
-            (true, _) => {
-                self.owed.store(false, Ordering::Release);
-                if was {
-                    tracing::info!("{}: its WAL, owed an emptying, is empty", self.name);
-                }
+        let emptied = run_truncate();
+        if emptied {
+            self.cleared_epoch.fetch_max(ticket, Ordering::AcqRel);
+            if !self.is_owed() && self.warned.swap(false, Ordering::AcqRel) {
+                tracing::info!("{}: its WAL, owed an emptying, is empty", self.name);
             }
-            (false, false) => tracing::warn!(
+        } else if self.cleared_epoch.load(Ordering::Acquire) < ticket
+            && !self.warned.swap(true, Ordering::AcqRel)
+        {
+            self.retried.store(0, Ordering::Release);
+            tracing::warn!(
                 "{}: its WAL still holds deleted rows' pages, as a reader outside this process holds an older snapshot; it's emptied after the next write",
                 self.name
-            ),
-            (false, true) => {}
+            );
         }
         emptied
     }
@@ -62,7 +84,7 @@ impl Wal {
     /// Whether this write should retry the owed emptying now, the retry taken by it: the first write after it became owed, then
     /// one a second at most.
     pub fn retry(&self) -> bool {
-        if !self.owed.load(Ordering::Acquire) {
+        if !self.is_owed() {
             return false;
         }
         let (last, now) = (self.retried.load(Ordering::Acquire), now());
@@ -94,7 +116,7 @@ fn holding(database: &Path) -> Option<(u32, String)> {
     let shm = std::fs::metadata(shm).ok()?;
     let dev = shm.dev();
     // As the kernel prints a device: its major and minor in hex, then the inode.
-    let (major, minor) = (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff), (dev & 0xff) | ((dev >> 12) & !0xff));
+    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
     let file = format!("{major:02x}:{minor:02x}:{}", shm.ino());
     let own = std::process::id();
     let locks = std::fs::read_to_string("/proc/locks").ok()?;
@@ -125,4 +147,54 @@ fn truncate(connection: &Connection) -> bool {
     let emptied = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0)).is_ok_and(|busy| busy == 0);
     let _ = connection.busy_timeout(Duration::from_millis(wait));
     emptied
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn empty_race_newer_owed_is_not_cleared_by_older_truncate() {
+        let wal = Arc::new(Wal::new("test.db"));
+        let entered = Arc::new(Barrier::new(2));
+        let proceed = Arc::new(Barrier::new(2));
+
+        let wal_a = wal.clone();
+        let entered_a = entered.clone();
+        let proceed_a = proceed.clone();
+        let thread_a = std::thread::spawn(move || {
+            wal_a.empty_with(|| {
+                entered_a.wait();
+                proceed_a.wait();
+                true
+            })
+        });
+
+        // Wait until Thread A is mid-truncate, then Thread B fails to truncate a newer delete.
+        entered.wait();
+        assert!(!wal.empty_with(|| false));
+        // Release Thread A so its older truncate succeeds.
+        proceed.wait();
+        assert!(thread_a.join().unwrap());
+
+        // Thread A's older success MUST NOT erase Thread B's newer owed mark.
+        assert!(wal.is_owed());
+        assert!(wal.retry());
+
+        // A subsequent successful emptying clears the latest epoch.
+        assert!(wal.empty_with(|| true));
+        assert!(!wal.is_owed());
+        assert!(!wal.retry());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dev_major_minor_handles_64bit_major() {
+        for (maj, min) in [(8u32, 1u32), (259, 0), (4096, 0), (0x12345, 0x6789a)] {
+            let dev = rustix::fs::makedev(maj, min);
+            assert_eq!(rustix::fs::major(dev), maj);
+            assert_eq!(rustix::fs::minor(dev), min);
+        }
+    }
 }
