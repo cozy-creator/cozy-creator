@@ -373,6 +373,19 @@ impl Checkpoint {
         Ok(unsafe { self.data.raw.read_into(targets, opts) }?)
     }
 
+    /// # Safety
+    /// Targets must satisfy the engine's exclusive destination/lifetime contract.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn read_into_store_with(
+        &self,
+        targets: &[Target<'_>],
+        opts: &ReadOpts,
+        destination: Option<&dyn crate::io::FillDestination>,
+    ) -> crate::store::Result<crate::io::ReadStats> {
+        // SAFETY: the caller's contract is `read_into_with`'s own.
+        unsafe { self.data.raw.read_into_with(targets, opts, destination) }
+    }
+
     pub(super) fn export_cozytensors(&self, dir: &Path) -> Result<Vec<String>> {
         let repo = self.export_paths()?;
         let repo_objects = match &self.data.tree {

@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use pyo3::{exceptions::{PyRuntimeError, PyValueError}, prelude::*};
-use tensorfs::io::{self, cuda, Dst, ReadOpts, Src};
+use tensorfs::io::{self, Dst, ReadOpts, Src};
+use tensorfs_cuda::cuda;
 
 use super::pages::{Page, PyPages, Tier, WINDOW};
 use super::{raise, release_region, source, use_region, Deferred, PyDevice, PyUse};
@@ -115,7 +116,7 @@ fn refill(fill: &varena::Fill, page: &Page) -> Result<(), io::Error> {
         dst: Dst::Device { device: fill.device(), ptr: fill.ptr() + at as u64, len: window.min(len - at), stream: 0 },
     }).collect();
     // SAFETY: the Fill is exclusive, and the Retained holds the page through this read.
-    unsafe { io::read(&copies, &ReadOpts::default()) }.map(drop)
+    unsafe { tensorfs_cuda::read(&copies, &ReadOpts::default()) }.map(drop)
 }
 
 /// `copies` into the region on the consumer's stream, published in that stream's order: the
@@ -127,7 +128,8 @@ fn stream_fill(fill: varena::Fill, consumer: u64, copies: &[Part], holds: Box<dy
     let destination = session.begin()?;
     let copied = (|| -> cuda::Result<()> {
         let driver = cuda::driver()?;
-        let _context = cuda::CtxGuard::enter(spiller(device)?.context as cuda::CUcontext)?;
+        // SAFETY: `spiller`'s primary context is retained for process lifetime.
+        let _context = unsafe { cuda::CtxGuard::enter(spiller(device)?.context as cuda::CUcontext) }?;
         let stream = consumer as cuda::CUstream;
         for copy in copies {
             // SAFETY: live device spans of this context, or a registered host page `holds` keeps;
@@ -260,7 +262,8 @@ fn queue(retained: &Weak<Retained>, pin: varena::Pin, stream: u64, done: Option<
     let ready = (|| -> Result<(Arc<Spiller>, usize), String> {
         let spiller = spiller(pin.device()).map_err(|error| error.to_string())?;
         let driver = cuda::driver().map_err(|error| error.to_string())?;
-        let _context = cuda::CtxGuard::enter(spiller.context as cuda::CUcontext).map_err(|error| error.to_string())?;
+        // SAFETY: `spiller`'s primary context is retained for process lifetime.
+        let _context = unsafe { cuda::CtxGuard::enter(spiller.context as cuda::CUcontext) }.map_err(|error| error.to_string())?;
         let mut event = std::ptr::null_mut();
         // SAFETY: an out-parameter, then a live event and stream of this context.
         unsafe {
@@ -355,7 +358,8 @@ fn land(retained: &Retained, device: i32, stream: u64, parts: &[(u64, u64, usize
     let Some(page) = retained.tier.retained_page(len)? else { return Ok(false) };
     let copied = (|| -> cuda::Result<()> {
         let driver = cuda::driver()?;
-        let _context = cuda::CtxGuard::enter(spiller(device)?.context as cuda::CUcontext)?;
+        // SAFETY: `spiller`'s primary context is retained for process lifetime.
+        let _context = unsafe { cuda::CtxGuard::enter(spiller(device)?.context as cuda::CUcontext) }?;
         let raw = stream as cuda::CUstream;
         for &(at, from, bytes) in parts {
             let (mut at, mut from, end) = (at as usize, from, at as usize + bytes);
@@ -394,7 +398,8 @@ fn copy(job: &Job, stream: &cuda::Stream, context: usize) -> Result<Option<Page>
     let Some(page) = tier.retained_page(len)? else { return Ok(None) };
     let copied = (|| -> cuda::Result<()> {
         let driver = cuda::driver()?;
-        let _context = cuda::CtxGuard::enter(context as cuda::CUcontext)?;
+        // SAFETY: `context` is the spill worker's retained primary context for this device.
+        let _context = unsafe { cuda::CtxGuard::enter(context as cuda::CUcontext) }?;
         let raw = stream.raw() as cuda::CUstream;
         // SAFETY: a live stream and an event recorded after the writer's copies.
         cuda::check("cuStreamWaitEvent", unsafe { (driver.stream_wait_event)(raw, job.ready as cuda::CUevent, 0) })?;

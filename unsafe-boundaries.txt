@@ -29,6 +29,11 @@ crates/platform/src/signal/windows.rs
 crates/platform/src/trash.rs
 crates/platform/src/watch/macos.rs
 crates/platform/src/watch/windows.rs
+crates/tensorfs-cuda/src/cuda.rs
+crates/tensorfs-cuda/src/decode.rs
+crates/tensorfs-cuda/src/device.rs
+crates/tensorfs-cuda/src/lib.rs
+crates/tensorfs-cuda/src/metrics.rs
 crates/tensorfs-py/src/cleanup.rs
 crates/tensorfs-py/src/dlpack_source.rs
 crates/tensorfs-py/src/resident_decode.rs
@@ -45,11 +50,7 @@ crates/tensorfs-py/src/varena/staging.rs
 crates/tensorfs-py/src/varena/tensor_export.rs
 crates/tensorfs-py/src/varena/working.rs
 crates/tensorfs/src/fetch/mod.rs
-crates/tensorfs/src/io/cuda.rs
-crates/tensorfs/src/io/decode.rs
-crates/tensorfs/src/io/device.rs
 crates/tensorfs/src/io/host.rs
-crates/tensorfs/src/io/metrics/gpu.rs
 crates/tensorfs/src/io/mod.rs
 crates/tensorfs/src/io/plan.rs
 crates/tensorfs/src/io/source.rs

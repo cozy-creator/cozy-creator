@@ -185,7 +185,7 @@ fn invalid(copy: usize, detail: &str) -> Error {
 
 /// The bytes a read moved: past the page cache, of them through a bounce buffer, and through it.
 #[derive(Default)]
-pub(super) struct Read {
+pub struct Read {
     pub direct: u64,
     pub bounced: u64,
     pub cached: u64,
@@ -193,8 +193,8 @@ pub(super) struct Read {
 
 /// `dst.len()` bytes of `file` at `at`, as `cold` says: each hole past the page cache through
 /// `direct` (an O_DIRECT description of the file; none: through the cache), the rest through it.
-/// The device engine's staged piece, read whole, and a host read's partly held copy.
-pub(super) fn read_parts<'f>(
+/// Used by device staging backends (`tensorfs-cuda`) and host reads' partly held copies.
+pub fn read_parts<'f>(
     file: &File,
     direct: impl Fn() -> Option<&'f File>,
     cold: &Cold,
@@ -285,7 +285,7 @@ pub(super) fn read_at(f: &File, buf: &mut [u8], at: u64) -> io::Result<usize> {
 /// One thread's aligned buffer for O_DIRECT reads its destination cannot take: zeroed, and one
 /// alignment longer than asked, so an aligned start always fits.
 #[derive(Default)]
-pub(super) struct Bounce {
+pub struct Bounce {
     buf: Vec<u8>,
 }
 

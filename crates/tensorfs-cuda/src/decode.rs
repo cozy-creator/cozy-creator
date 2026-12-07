@@ -1,16 +1,19 @@
 //! Checked format plans executed by the prebuilt catalog through the read engine's driver.
+#![allow(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::ffi::{c_void, CString};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::cuda::{self, CtxGuard};
-use super::{Copy, DeviceBuffer, Dst, ReadOpts, Src};
-use crate::failure::{Failure, Kind, Result};
-use crate::format::decode::plan::{Core, Plan, Post};
-use crate::format::{decode, Dtype, Encoding, PartBytes};
+use tensorfs::failure::{Failure, Kind, Result};
+use tensorfs::format::decode::plan::{Core, Plan, Post};
+use tensorfs::format::{decode, Dtype, Encoding, PartBytes};
+use tensorfs::io::{Copy, Dst, ReadOpts, Src};
+
+use crate::cuda::{self, CtxGuard};
 use crate::kernels::{self, Binary, Factors, Launch};
+use crate::{failure, DeviceBuffer};
 
 /// Declared format metadata and an existing contiguous byte span. No store is consulted.
 /// `src` supports Host or Device; packed carriers retain their format dtype/shape separately.
@@ -41,7 +44,7 @@ pub fn check(
 }
 
 fn invalid<T>(detail: impl Into<String>) -> Result<T> {
-    crate::failure::fail(Kind::Invalid, detail)
+    tensorfs::failure::fail(Kind::Invalid, detail)
 }
 
 fn span(ptr: u64, len: usize) -> Result<std::ops::Range<u64>> {
@@ -124,7 +127,7 @@ pub unsafe fn into(
                 let count = geometry
                     .rows
                     .checked_mul(geometry.cols)
-                    .ok_or_else(|| crate::format::Error::Decode("decode size overflow".into()))?;
+                    .ok_or_else(|| tensorfs::format::Error::Decode("decode size overflow".into()))?;
                 Ok(
                     device_plan(plan, geometry, dtype, 0, count as u64).and_then(|launch| {
                         execute_into(device, &launch, parts, Some(out.dst)).map(|_| ())
@@ -168,7 +171,7 @@ fn validate_into<'a>(
         return invalid("decode output address is not aligned for its dtype");
     }
     if device.is_some() && !decode::supports_sources(encoding) {
-        return crate::failure::fail(
+        return tensorfs::failure::fail(
             Kind::Unsupported,
             "this scheme has no resident device-input plan",
         );
@@ -178,14 +181,14 @@ fn validate_into<'a>(
             Src::Host(ptr) => (ptr as u64, None),
             Src::Device { ptr, device, .. } => (ptr, Some(device)),
             _ => {
-                return crate::failure::fail(
+                return tensorfs::failure::fail(
                     Kind::Unsupported,
                     "decode inputs must be Host or Device byte spans",
                 );
             }
         };
         if placement != device {
-            return crate::failure::fail(
+            return tensorfs::failure::fail(
                 Kind::Unsupported,
                 "resident decode requires all inputs and output on the same device or all on Host",
             );
@@ -234,7 +237,7 @@ fn device_plan<'a>(
 ) -> Result<Box<Launch<'a>>> {
     // Host values, and a low-rank branch no device core adds (`svdq.nvfp4`), decode on the host alone.
     if matches!(&plan.core, Core::Values(_)) || matches!(plan.post, Post::LowRank { .. }) {
-        return crate::failure::fail(
+        return tensorfs::failure::fail(
             Kind::Unsupported,
             "GPU decode requires a device core; host value plans are unsupported",
         );
@@ -242,21 +245,21 @@ fn device_plan<'a>(
     Ok(kernels::prepare(plan, geometry, dtype, begin, count)?)
 }
 
-fn io_error(error: super::Error) -> Failure {
-    error.source.into()
+fn io_error(error: tensorfs::io::Error) -> Failure {
+    crate::io_failure(error.source)
 }
 
 struct UploadHold(Option<DeviceBuffer>);
 impl Drop for UploadHold {
     fn drop(&mut self) {
         if let Some(buffer) = self.0.take() {
-            super::device::retain_decode(None, vec![buffer]);
+            crate::device::retain_decode(None, vec![buffer]);
         }
     }
 }
 
 fn upload(device: i32, bytes: &[u8]) -> Result<DeviceBuffer> {
-    let mut hold = UploadHold(Some(DeviceBuffer::new(device, bytes.len())?));
+    let mut hold = UploadHold(Some(DeviceBuffer::new(device, bytes.len()).map_err(failure)?));
     write(hold.0.as_ref().expect("upload buffer live"), bytes, 0)?;
     Ok(hold.0.take().expect("completed upload buffer"))
 }
@@ -282,7 +285,7 @@ fn take_stream(device: i32) -> Result<cuda::Stream> {
     if let Some(stream) = idle {
         return Ok(stream);
     }
-    let stream = cuda::Stream::new(device)?;
+    let stream = cuda::Stream::new(device).map_err(failure)?;
     STREAMS_CREATED.fetch_add(1, Ordering::Relaxed);
     Ok(stream)
 }
@@ -321,7 +324,7 @@ impl Drop for DecodeHold {
         // Early catalog/context/producer errors therefore have nothing to quarantine.
         // The caller still retains external owners when a producer drain failed.
         if !buffers.is_empty() {
-            super::device::retain_decode(self.stream.take(), buffers);
+            crate::device::retain_decode(self.stream.take(), buffers);
         }
     }
 }
@@ -337,7 +340,7 @@ fn write(buffer: &DeviceBuffer, bytes: &[u8], stream: usize) -> Result<()> {
         },
     };
     // SAFETY: source and exclusive destination remain live until the engine has drained.
-    unsafe { super::read_staged(&[copy], &ReadOpts::default(), None) }.map_err(io_error)?;
+    unsafe { crate::read_staged(&[copy], &ReadOpts::default(), None) }.map_err(io_error)?;
     Ok(())
 }
 
@@ -370,7 +373,8 @@ struct Module {
 
 impl Drop for Module {
     fn drop(&mut self) {
-        if let (Ok(driver), Ok(_context)) = (cuda::driver(), CtxGuard::enter(self.context as _)) {
+        // SAFETY: `self.context` is the retained primary context in which this module was loaded.
+        if let (Ok(driver), Ok(_context)) = (cuda::driver(), unsafe { CtxGuard::enter(self.context as _) }) {
             // SAFETY: the module was loaded in this context, which is current; it is unloaded once, here.
             unsafe { (driver.module_unload)(self.raw as _) };
         }
@@ -388,13 +392,15 @@ fn module(context: usize, binary: &'static Binary) -> Result<Arc<Module>> {
     if let Some(module) = modules.get(&key) {
         return Ok(module.clone());
     }
-    let driver = cuda::driver()?;
-    let _context = CtxGuard::enter(context as _)?;
+    let driver = cuda::driver().map_err(failure)?;
+    // SAFETY: `context` is the decode stream's retained primary context.
+    let _context = unsafe { CtxGuard::enter(context as _) }.map_err(failure)?;
     let mut raw = std::ptr::null_mut();
     // SAFETY: `raw` is a writable out-pointer and `binary.image` a live, complete module image.
     cuda::check("cuModuleLoadData", unsafe {
         (driver.module_load_data)(&mut raw, binary.image.as_ptr().cast())
-    })?;
+    })
+    .map_err(failure)?;
     let mut module = Module {
         context,
         raw: raw as usize,
@@ -408,7 +414,8 @@ fn module(context: usize, binary: &'static Binary) -> Result<Arc<Module>> {
     // SAFETY: `function` is a writable out-pointer, `raw` a loaded module and `name` NUL-terminated.
     cuda::check("cuModuleGetFunction", unsafe {
         (driver.module_get_function)(&mut function, raw, name.as_ptr())
-    })?;
+    })
+    .map_err(failure)?;
     module.function = function as usize;
     let module = Arc::new(module);
     modules.insert(key, module.clone());
@@ -456,7 +463,7 @@ impl KernelLaunch {
         // SAFETY: the prepared arguments retain all owned buffers; the caller retains
         // external spans. CUDA copies these live scalar arguments during this call.
         cuda::check("cuLaunchKernel", unsafe {
-            (cuda::driver()?.launch_kernel)(
+            (cuda::driver().map_err(failure)?.launch_kernel)(
                 self.module.function as _,
                 self.blocks,
                 1,
@@ -469,7 +476,8 @@ impl KernelLaunch {
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),
             )
-        })?;
+        })
+        .map_err(failure)?;
         Ok(())
     }
 }
@@ -484,7 +492,7 @@ fn owned_input(hold: &mut DecodeHold, device: i32, data: &[u8]) -> Result<u64> {
 fn source_pointer(parts: &[Part<'_>], index: usize) -> Result<u64> {
     match parts.get(index).map(|p| p.src) {
         Some(Src::Device { ptr, .. }) => Ok(ptr),
-        _ => crate::failure::fail(
+        _ => tensorfs::failure::fail(
             Kind::Invalid,
             "decode input slot is not a resident device part",
         ),
@@ -517,7 +525,7 @@ fn factor_input(
         Dtype::F16 => 1,
         _ if decode::elem::table(dtype).is_some() => 2,
         _ => {
-            return crate::failure::fail(
+            return tensorfs::failure::fail(
                 Kind::Unsupported,
                 format!("resident factor dtype {dtype} is unsupported"),
             );
@@ -527,7 +535,7 @@ fn factor_input(
         kind: Kind::Invalid,
         detail: "factor allocation overflow".into(),
     })?;
-    let buffer = DeviceBuffer::new(device, len)?;
+    let buffer = DeviceBuffer::new(device, len).map_err(failure)?;
     let out = buffer.ptr();
     hold.scratch.push(buffer);
     let table = decode::elem::table(dtype).unwrap_or_else(|| vec![0.0]);
@@ -570,11 +578,12 @@ fn execute_into(
         // Preserve the legacy empty path: no metadata upload, factor cast or catalog
         // module is required. An external output still joins its supplied producers.
         if destination.is_none() {
-            return Ok(Some(DeviceBuffer::new(device, 0)?));
+            return Ok(Some(DeviceBuffer::new(device, 0).map_err(failure)?));
         }
         let stream = take_stream(device)?;
         let joined = (|| -> Result<()> {
-            let _context = CtxGuard::enter(stream.context())?;
+            // SAFETY: `stream` retains its primary context for the duration of this call.
+            let _context = unsafe { CtxGuard::enter(stream.context()) }.map_err(failure)?;
             join_producers(parts, destination)
         })();
         give_back(stream); // only its context was used: nothing was ordered onto it
@@ -582,14 +591,18 @@ fn execute_into(
         return Ok(None);
     }
     let mut prepared = prepare_execute(device, launch, parts, destination)?;
-    let _context = CtxGuard::enter(
-        prepared
-            .hold
-            .stream
-            .as_ref()
-            .expect("prepared stream")
-            .context(),
-    )?;
+    // SAFETY: `prepared.hold.stream` retains its primary context for the duration of this call.
+    let _context = unsafe {
+        CtxGuard::enter(
+            prepared
+                .hold
+                .stream
+                .as_ref()
+                .expect("prepared stream")
+                .context(),
+        )
+    }
+    .map_err(failure)?;
     join_producers(parts, destination)?;
     // SAFETY: the producer streams just proved completion and all spans stay owned.
     unsafe { prepared.enqueue_after(&[]) }?;
@@ -616,8 +629,9 @@ fn join_producers(parts: &[Part<'_>], destination: Option<Dst>) -> Result<()> {
     for stream in streams {
         // SAFETY: the caller supplied these live producer streams on this OS thread.
         cuda::check("cuStreamSynchronize(decode producer)", unsafe {
-            (cuda::driver()?.stream_synchronize)(stream as _)
-        })?;
+            (cuda::driver().map_err(failure)?.stream_synchronize)(stream as _)
+        })
+        .map_err(failure)?;
     }
     Ok(())
 }
@@ -627,7 +641,7 @@ fn join_producers(parts: &[Part<'_>], destination: Option<Dst>) -> Result<()> {
 pub struct DeviceDecode {
     hold: DecodeHold,
     stages: Vec<KernelLaunch>,
-    dependencies: Vec<super::device::Event>,
+    dependencies: Vec<crate::device::Event>,
     error: u64,
     device: i32,
     submitted: bool,
@@ -656,15 +670,17 @@ impl DeviceDecode {
         self.submitted = true;
         self.hold.complete = false;
         let stream = self.hold.stream.as_ref().expect("prepared stream");
-        let _context = CtxGuard::enter(stream.context())?;
+        // SAFETY: `stream` retains its primary context for the duration of this call.
+        let _context = unsafe { CtxGuard::enter(stream.context()) }.map_err(failure)?;
         for (event, producer) in self.dependencies.iter().zip(streams) {
-            event.record(*producer as _)?;
-            event.wait_on(stream.raw() as _)?;
+            event.record(*producer as _).map_err(failure)?;
+            event.wait_on(stream.raw() as _).map_err(failure)?;
         }
         // SAFETY: error is this instance's owned i32 device buffer; clear precedes every stage.
         cuda::check("cuMemsetD8Async(decode error)", unsafe {
-            (cuda::driver()?.memset_d8_async)(self.error, 0, 4, stream.raw() as _)
-        })?;
+            (cuda::driver().map_err(failure)?.memset_d8_async)(self.error, 0, 4, stream.raw() as _)
+        })
+        .map_err(failure)?;
         for stage in &self.stages {
             stage.enqueue(stream)?;
         }
@@ -678,18 +694,18 @@ impl DeviceDecode {
     /// handles are inert and an ambiguous driver release must never be retried.
     pub(crate) unsafe fn release_completed(&mut self) -> Result<()> {
         if self.release_failed {
-            return crate::failure::fail(Kind::Io, "decoder release was already unproven");
+            return tensorfs::failure::fail(Kind::Io, "decoder release was already unproven");
         }
         if self.released {
             return Ok(());
         }
         if !self.hold.complete {
-            return crate::failure::fail(Kind::Io, "decoder completion is unproven before release");
+            return tensorfs::failure::fail(Kind::Io, "decoder completion is unproven before release");
         }
         self.released = true;
         self.release_failed = true;
         for event in &mut self.dependencies {
-            event.release_checked()?;
+            event.release_checked().map_err(failure)?;
         }
         for buffer in self
             .hold
@@ -699,7 +715,7 @@ impl DeviceDecode {
             .chain(self.hold.output.iter_mut())
         {
             // SAFETY: decoder and consumer completion are proven and this owns each allocation.
-            unsafe { buffer.release_completed() }?;
+            unsafe { buffer.release_completed() }.map_err(failure)?;
         }
         if let Some(stream) = self.hold.stream.take() {
             give_back(stream); // finish checked it and every consumer is complete
@@ -714,7 +730,7 @@ impl DeviceDecode {
         }
         if !self.hold.complete {
             let stream = self.hold.stream.as_ref().expect("prepared stream");
-            stream.drain()?;
+            stream.drain().map_err(failure)?;
             let mut value = [0u8; 4];
             let copy = Copy {
                 src: Src::Device {
@@ -725,12 +741,12 @@ impl DeviceDecode {
                 dst: Dst::host(&mut value),
             };
             // SAFETY: this object owns the completed error word and the stack destination is live.
-            unsafe { super::read(&[copy], &ReadOpts::default()) }.map_err(io_error)?;
+            unsafe { crate::read(&[copy], &ReadOpts::default()) }.map_err(io_error)?;
             self.invalid = i32::from_le_bytes(value) != 0;
             self.hold.complete = true;
         }
         if self.invalid {
-            return crate::failure::fail(
+            return tensorfs::failure::fail(
                 Kind::Decode,
                 "CUDA decode encountered an invalid index or a NaN requantized value",
             );
@@ -754,7 +770,7 @@ fn prepare_execute(
             detail: "CUDA decode size overflow".into(),
         })?;
     let output = if destination.is_none() {
-        Some(DeviceBuffer::new(device, size)?)
+        Some(DeviceBuffer::new(device, size).map_err(failure)?)
     } else {
         None
     };
@@ -766,8 +782,10 @@ fn prepare_execute(
         complete: false,
     };
     let context = hold.stream.as_ref().expect("decode stream").context();
-    let _context = CtxGuard::enter(context)?;
-    let family = (cuda::attribute(device, 75)? * 10 + cuda::attribute(device, 76)?) as u32;
+    // SAFETY: `hold.stream` retains its primary context for the duration of this call.
+    let _context = unsafe { CtxGuard::enter(context) }.map_err(failure)?;
+    let family = (cuda::attribute(device, 75).map_err(failure)? * 10
+        + cuda::attribute(device, 76).map_err(failure)?) as u32;
     let binary = |stage: &str| {
         launch.stage_binary(family, stage).ok_or_else(|| Failure {
             kind: Kind::Unsupported,
@@ -857,8 +875,8 @@ fn prepare_execute(
                     detail: "rotation scratch overflow".into(),
                 })?;
             let start = hold.scratch.len();
-            hold.scratch.push(DeviceBuffer::new(device, len)?);
-            hold.scratch.push(DeviceBuffer::new(device, len)?);
+            hold.scratch.push(DeviceBuffer::new(device, len).map_err(failure)?);
+            hold.scratch.push(DeviceBuffer::new(device, len).map_err(failure)?);
             stages.push(call(
                 if launch.kind == "grouped_rotated" {
                     "requantize"
@@ -901,8 +919,9 @@ fn prepare_execute(
         }
     }
     let dependencies = (0..4)
-        .map(|_| super::device::Event::new(context, false))
-        .collect::<cuda::Result<_>>()?;
+        .map(|_| crate::device::Event::new(context, false))
+        .collect::<cuda::Result<_>>()
+        .map_err(failure)?;
     // Preparation's own metadata uploads are checked; no decoder input was read yet.
     hold.complete = true;
     Ok(DeviceDecode {

@@ -14,6 +14,7 @@ use std::time::Instant;
 use pyo3::{exceptions::PyRuntimeError, ffi, prelude::*};
 use tensorfs::io::source::{IoTally, Item, ItemSource, Mode, Placement, Source as Store};
 use tensorfs::io::{self, Dst, ObjectRange, ReadControl, ReadOpts, Src};
+use tensorfs_cuda::{cuda, source as cuda_source};
 
 use super::pages::{self, Held, Page, Persisting, PyPages, Row, Tier, WINDOW};
 use super::{Consumers, PyUse};
@@ -58,7 +59,7 @@ impl OnDisk {
     /// Its bytes into `dst`, which holds the whole page.
     pub(super) fn read(&self, dst: Dst, threads: usize) -> Result<tensorfs::io::ReadStats, tensorfs::io::source::Error> {
         // SAFETY: the caller's destination is exclusive and holds the page; the items tile it.
-        unsafe { self.source.read_items(&self.items, 0, dst, threads, Mode::Cache, &IoTally::default()) }
+        unsafe { cuda_source::read_items(&self.source, &self.items, 0, dst, threads, Mode::Cache, &IoTally::default()) }
     }
 }
 
@@ -99,18 +100,18 @@ fn storage(error: tensorfs::io::source::Error) -> (varena::Error, Option<Failed>
     if read.source.kind() == std::io::ErrorKind::Interrupted {
         return (varena::Error::Busy, None);
     }
-    if let Some(cuda) = read.source.get_ref().and_then(|e| e.downcast_ref::<io::cuda::Error>()) {
+    if let Some(cuda) = read.source.get_ref().and_then(|e| e.downcast_ref::<cuda::Error>()) {
         return (device(cuda.clone()), None);
     }
     let failure = tensorfs::Failure::from(read.source);
     (varena::Error::Callback(failure.to_string()), Some(Failed::Storage(failure)))
 }
 
-fn device(error: io::cuda::Error) -> varena::Error {
+fn device(error: cuda::Error) -> varena::Error {
     match error {
-        io::cuda::Error::Allocation(error) => error,
-        io::cuda::Error::Cuda { op, code, .. } => varena::Error::Cuda { operation: op, code },
-        io::cuda::Error::CudaUnavailable(detail) => varena::Error::Unsupported(detail),
+        cuda::Error::Allocation(error) => error,
+        cuda::Error::Cuda { op, code, .. } => varena::Error::Cuda { operation: op, code },
+        cuda::Error::CudaUnavailable(detail) => varena::Error::Unsupported(detail),
     }
 }
 
@@ -123,7 +124,7 @@ pub(super) fn decline(fill: varena::Fill) {
 
 /// A failed read: only a drain proves its writers done, and nothing unproven is released.
 pub(super) fn abort(fill: varena::Fill, error: varena::Error) -> varena::Error {
-    if let Err(drain) = io::drain(fill.device()) {
+    if let Err(drain) = tensorfs_cuda::drain(fill.device()) {
         let detail = format!("fill completion is unproven: {drain}");
         fill.target().poison(detail.clone());
         std::mem::forget(fill);
@@ -232,7 +233,7 @@ impl Inner {
         let stored = self.stored.as_ref().ok_or("a page with no stored bytes")?;
         let dst = Dst::Host { ptr: page, len: self.bytes };
         // SAFETY: the tier's unshared page holds `bytes` bytes, which the items tile.
-        unsafe { stored.local.read_items(&stored.items, 0, dst, threads, Mode::Cache, &IoTally::default()) }
+        unsafe { cuda_source::read_items(&stored.local, &stored.items, 0, dst, threads, Mode::Cache, &IoTally::default()) }
             .map(drop).map_err(|error| error.to_string())
     }
 
@@ -254,7 +255,7 @@ impl Inner {
         let dst = Dst::Device { device: fill.device(), ptr: fill.ptr(), len: fill.len(), stream: 0 };
         let placements = [Placement { items: &disk.items, origin: 0, dst }];
         // SAFETY: the Fill is exclusive; `abort` drains before a failed fill's pages are released.
-        let read = unsafe { disk.source.read_placements_cancelable(&placements, READERS, Mode::Cache, &IoTally::default(), &control) };
+        let read = unsafe { cuda_source::read_placements_cancelable(&disk.source, &placements, READERS, Mode::Cache, &IoTally::default(), &control) };
         *self.reading.lock().unwrap_or_else(|e| e.into_inner()) = None;
         read?;
         self.row(self.bytes as u64, "derived", ahead, began);
@@ -291,7 +292,7 @@ impl Inner {
             dst: Dst::Device { device: fill.device(), ptr: fill.ptr() + at as u64, len, stream: 0 },
         }).collect();
         // SAFETY: the Fill is exclusive, and the caller holds the page through this read.
-        unsafe { io::read(&copies, &ReadOpts::default()) }.map(drop)
+        unsafe { tensorfs_cuda::read(&copies, &ReadOpts::default()) }.map(drop)
     }
 
     /// Its stored bytes, each item from where it already is: another set's resident Region on this
@@ -376,14 +377,14 @@ impl Inner {
                 let began = Instant::now();
                 // SAFETY: the Fill is exclusive and the copies disjoint; each source is a pinned
                 // Region or a kept page that `sources` holds until the read proves them done.
-                unsafe { io::read(copies, &ReadOpts::default()) }?;
+                unsafe { tensorfs_cuda::read(copies, &ReadOpts::default()) }?;
                 if bytes != 0 {
                     self.row(bytes, origin, ahead, began);
                 }
             }
             Ok(())
         })();
-        if copied.is_err() && io::drain(device).is_err() {
+        if copied.is_err() && tensorfs_cuda::drain(device).is_err() {
             std::mem::forget(sources); // Unproven: their pins and pages stay with the poisoned fill.
             return copied.map_err(Into::into);
         }
@@ -409,7 +410,7 @@ impl Inner {
         // keeps them, so a refill never asks the network (cl-1081). Only a first read may fetch.
         let source = if ahead || refilled { &stored.local } else { &stored.fetching };
         // SAFETY: the Fill is exclusive; `abort` drains before a failed fill's pages are released.
-        let read = unsafe { source.read_placements_cancelable(&placements, READERS, mode, &IoTally::default(), &control) };
+        let read = unsafe { cuda_source::read_placements_cancelable(source, &placements, READERS, mode, &IoTally::default(), &control) };
         *self.reading.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let stats = read?;
         self.row(stats.bytes, "store", ahead, began);
@@ -440,7 +441,7 @@ impl Inner {
         let placements = [Placement { items: &stored.items, origin: 0, dst: Dst::Host { ptr: page.ptr(), len: self.bytes } }];
         // SAFETY: the tier's unshared page holds `bytes` bytes, which the items tile; padding is zeroed.
         // A refill reads this disk (`read`'s rule).
-        let read = unsafe { stored.local.read_placements_cancelable(&placements, READERS, Mode::Buffered, &IoTally::default(), &control) };
+        let read = unsafe { cuda_source::read_placements_cancelable(&stored.local, &placements, READERS, Mode::Buffered, &IoTally::default(), &control) };
         *self.reading.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let stats = match read {
             Ok(stats) => stats,
@@ -651,7 +652,7 @@ impl varena::Source for PageSource {
                 Err(error) => {
                     let (error, failed) = storage(error);
                     // A page gone from disk, or unreadable, is made again: never a failed request.
-                    if ahead || !matches!(error, varena::Error::Callback(_)) || io::drain(fill.device()).is_err() {
+                    if ahead || !matches!(error, varena::Error::Callback(_)) || tensorfs_cuda::drain(fill.device()).is_err() {
                         return Err(this.failed(fill, error, failed, ahead));
                     }
                     tracing::warn!("a derived page is made again: {error}");
@@ -1020,14 +1021,14 @@ impl PySource {
         let read = py.detach(|| -> Result<(), String> {
             if !copies.is_empty() {
                 // SAFETY: each out is exclusive and held exported by `parsed`; the page is held.
-                unsafe { io::read(&copies, &ReadOpts::default()) }.map_err(|error| error.to_string())?;
+                unsafe { tensorfs_cuda::read(&copies, &ReadOpts::default()) }.map_err(|error| error.to_string())?;
             }
             if !windows.is_empty() {
                 let placements: Vec<Placement> = (windows.iter())
                     .map(|(items, origin, dst)| Placement { items, origin: *origin, dst: *dst })
                     .collect();
                 // SAFETY: as above; each window's items lie inside its out.
-                unsafe { stored.fetching.read_placements(&placements, READERS, Mode::Buffered, &IoTally::default(), None) }
+                unsafe { cuda_source::read_placements(&stored.fetching, &placements, READERS, Mode::Buffered, &IoTally::default(), None) }
                     .map_err(|error| error.to_string())?;
             }
             Ok(())

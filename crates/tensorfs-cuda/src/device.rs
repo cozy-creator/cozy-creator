@@ -1,15 +1,20 @@
 //! Bounded pinned host staging; every native device buffer belongs to Varena working memory.
+#![allow(unsafe_code)]
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{AcqRel, Relaxed}};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use std::fs::File;
 
-use super::cuda::{self, CUcontext, CUevent, CUstream, CtxGuard};
-use super::{host, Cold, Copy, Dst, Error, Issued, ReadControl, ReadOpts, ReadStats, Src};
+use tensorfs::io::{
+    self as tfs_io, read_parts, Bounce, Cold, Copy, Dst, Error, Issued, ReadControl, ReadOpts,
+    ReadStats, Src,
+};
+
+use crate::cuda::{self, CUcontext, CUevent, CUstream, CtxGuard};
 
 /// Bytes a staged piece reads from its file in one request.
 const PIECE: usize = 2 << 20;
@@ -61,7 +66,7 @@ fn failed(copy: usize, error: cuda::Error) -> Error {
     }
 }
 
-pub(super) struct Event {
+pub(crate) struct Event {
     ctx: CUcontext,
     raw: CUevent,
     timing: bool,
@@ -69,8 +74,9 @@ pub(super) struct Event {
 }
 
 impl Event {
-    pub(super) fn new(ctx: CUcontext, timing: bool) -> cuda::Result<Event> {
-        let _ctx = CtxGuard::enter(ctx)?;
+    pub(crate) fn new(ctx: CUcontext, timing: bool) -> cuda::Result<Event> {
+        // SAFETY: `ctx` is an engine/stream-retained primary context that outlives this event.
+        let _ctx = unsafe { CtxGuard::enter(ctx) }?;
         let mut raw = std::ptr::null_mut();
         // SAFETY: `raw` is a writable out-pointer and the event's context is current.
         cuda::check("cuEventCreate", unsafe {
@@ -90,28 +96,31 @@ impl Event {
             release_failed: false,
         })
     }
-    pub(super) fn record(&self, stream: CUstream) -> cuda::Result<()> {
-        let _ctx = CtxGuard::enter(self.ctx)?;
+    pub(crate) fn record(&self, stream: CUstream) -> cuda::Result<()> {
+        // SAFETY: `self.ctx` is a retained primary context that outlives `self`.
+        let _ctx = unsafe { CtxGuard::enter(self.ctx) }?;
         // SAFETY: a live event and stream of this context, which is current.
         cuda::check("cuEventRecord", unsafe {
             (cuda::driver()?.event_record)(self.raw, stream)
         })
     }
     fn sync(&self) -> cuda::Result<()> {
-        let _ctx = CtxGuard::enter(self.ctx)?;
+        // SAFETY: `self.ctx` is a retained primary context that outlives `self`.
+        let _ctx = unsafe { CtxGuard::enter(self.ctx) }?;
         // SAFETY: a live event of this context, which is current.
         cuda::check("cuEventSynchronize", unsafe {
             (cuda::driver()?.event_synchronize)(self.raw)
         })
     }
-    pub(super) fn wait_on(&self, stream: CUstream) -> cuda::Result<()> {
-        let _ctx = CtxGuard::enter(self.ctx)?;
+    pub(crate) fn wait_on(&self, stream: CUstream) -> cuda::Result<()> {
+        // SAFETY: `self.ctx` is a retained primary context that outlives `self`.
+        let _ctx = unsafe { CtxGuard::enter(self.ctx) }?;
         // SAFETY: both handles are retained in this context; record precedes every wait.
         cuda::check("cuStreamWaitEvent", unsafe {
             (cuda::driver()?.stream_wait_event)(stream, self.raw, 0)
         })
     }
-    pub(super) fn release_checked(&mut self) -> cuda::Result<()> {
+    pub(crate) fn release_checked(&mut self) -> cuda::Result<()> {
         if self.release_failed {
             return Err(cuda::Error::CudaUnavailable(
                 "event release was already unproven".into(),
@@ -121,7 +130,8 @@ impl Event {
             return Ok(());
         }
         self.release_failed = true;
-        let _ctx = CtxGuard::enter(self.ctx)?;
+        // SAFETY: `self.ctx` is a retained primary context that outlives `self`.
+        let _ctx = unsafe { CtxGuard::enter(self.ctx) }?;
         // SAFETY: the sole owner destroys this event once; failure forbids any retry.
         cuda::check("cuEventDestroy(checked)", unsafe {
             (cuda::driver()?.event_destroy)(self.raw)
@@ -145,7 +155,8 @@ impl Drop for Event {
         if self.release_failed || self.raw.is_null() {
             return;
         }
-        if let (Ok(d), Ok(_ctx)) = (cuda::driver(), CtxGuard::enter(self.ctx)) {
+        // SAFETY: `self.ctx` is a retained primary context that outlives `self`.
+        if let (Ok(d), Ok(_ctx)) = (cuda::driver(), unsafe { CtxGuard::enter(self.ctx) }) {
             // SAFETY: the event is live in this context, which is current; destroyed once, here.
             unsafe { (d.event_destroy)(self.raw) };
         }
@@ -181,7 +192,8 @@ unsafe impl Send for Slot {}
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        if let (Ok(d), Ok(_ctx)) = (cuda::driver(), CtxGuard::enter(self.done.ctx)) {
+        // SAFETY: `self.done.ctx` is the engine's retained primary context.
+        if let (Ok(d), Ok(_ctx)) = (cuda::driver(), unsafe { CtxGuard::enter(self.done.ctx) }) {
             if self.pending && (!self.recorded || self.done.sync().is_err()) {
                 // The driver may still touch this allocation. Retain it until process exit
                 // rather than free an unproved in-flight stage during unwinding.
@@ -202,7 +214,7 @@ struct Near(#[cfg(target_os = "linux")] Option<rustix::thread::CpuSet>);
 impl Near {
     #[cfg(target_os = "linux")]
     fn of(device: i32) -> Near {
-        let list = super::metrics::pci_address(device).and_then(|pci| {
+        let list = crate::metrics::pci_address(device).and_then(|pci| {
             std::fs::read_to_string(format!("/sys/bus/pci/devices/{pci}/local_cpulist")).ok()
         });
         use rustix::thread::CpuSet;
@@ -273,7 +285,8 @@ impl DeviceBuffer {
     pub fn new(device: i32, len: usize) -> cuda::Result<DeviceBuffer> {
         let _producer = varena::enter_producer(device)?;
         let engine = Engine::get(device)?;
-        let _ctx = CtxGuard::enter(engine.ctx)?;
+        // SAFETY: `engine` retains its primary context for process lifetime.
+        let _ctx = unsafe { CtxGuard::enter(engine.ctx) }?;
         let ptr = cuda::allocate_ready(device, len)?;
         Ok(DeviceBuffer {
             ptr,
@@ -404,9 +417,10 @@ fn registry() -> &'static Mutex<BTreeMap<i32, Arc<Engine>>> {
 
 /// # Safety
 /// As `cuda::pin_region`, whose context this enters.
-pub(super) unsafe fn register(device: i32, ptr: *mut u8, len: usize) -> cuda::Result<cuda::HostPin> {
+pub(crate) unsafe fn register(device: i32, ptr: *mut u8, len: usize) -> cuda::Result<cuda::HostPin> {
     let engine = Engine::get(device)?;
-    let _ctx = CtxGuard::enter(engine.ctx)?;
+    // SAFETY: `engine` retains its primary context for process lifetime.
+    let _ctx = unsafe { CtxGuard::enter(engine.ctx) }?;
     // SAFETY: this function's own contract.
     unsafe { cuda::pin_region(ptr, len, false) }
 }
@@ -415,13 +429,14 @@ pub(super) unsafe fn register(device: i32, ptr: *mut u8, len: usize) -> cuda::Re
 ///
 /// # Safety
 /// As `cuda::pin_mapped`, whose context this enters.
-pub(super) unsafe fn register_mapped(
+pub(crate) unsafe fn register_mapped(
     device: i32,
     ptr: *mut u8,
     len: usize,
 ) -> cuda::Result<(cuda::HostPin, u64)> {
     let engine = Engine::get(device)?;
-    let _ctx = CtxGuard::enter(engine.ctx)?;
+    // SAFETY: `engine` retains its primary context for process lifetime.
+    let _ctx = unsafe { CtxGuard::enter(engine.ctx) }?;
     // SAFETY: this function's own contract.
     let pin = unsafe { cuda::pin_mapped(ptr, len) }?;
     // SAFETY: `pin` registered `ptr` just above, in this context. A refusal drops it.
@@ -430,7 +445,7 @@ pub(super) unsafe fn register_mapped(
 }
 
 /// `device`'s `CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM`, as its driver reports it.
-pub(super) fn host_pointer_attribute(device: i32) -> cuda::Result<i32> {
+pub(crate) fn host_pointer_attribute(device: i32) -> cuda::Result<i32> {
     cuda::attribute(cuda::device_at(device)?, cuda::ATTR_HOST_POINTER_FOR_REGISTERED_MEM)
 }
 
@@ -439,7 +454,7 @@ fn interrupted(copy: usize) -> Error {
 }
 
 /// Noninitializing: no driver/context is created when this device has no engine.
-pub(super) fn drain(device: i32) -> cuda::Result<()> {
+pub(crate) fn drain(device: i32) -> cuda::Result<()> {
     let engine = registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -454,7 +469,7 @@ pub(super) fn drain(device: i32) -> cuda::Result<()> {
     }
 }
 
-pub(super) fn retain_decode(stream: Option<cuda::Stream>, buffers: Vec<DeviceBuffer>) {
+pub(crate) fn retain_decode(stream: Option<cuda::Stream>, buffers: Vec<DeviceBuffer>) {
     let engine = buffers
         .first()
         .expect("decode retains its output")
@@ -492,7 +507,8 @@ impl Engine {
             s.spawn(|| {
                 near.enter();
                 let ctx = at as CUcontext;
-                let _ctx = CtxGuard::enter(ctx)?;
+                // SAFETY: `lanes` holds the retained primary context alive for this scoped thread.
+                let _ctx = unsafe { CtxGuard::enter(ctx) }?;
                 (0..STAGING)
                     .map(|_| Slot::new(ctx))
                     .collect::<cuda::Result<Vec<_>>>()
@@ -531,7 +547,8 @@ impl Engine {
     }
 
     fn wait(&self, lanes: &Lanes, event: &Event, streams: usize) -> cuda::Result<()> {
-        let _ctx = CtxGuard::enter(self.ctx)?;
+        // SAFETY: `self.ctx` is this engine's retained primary context.
+        let _ctx = unsafe { CtxGuard::enter(self.ctx) }?;
         for stream in &lanes.streams[..streams] {
             // SAFETY: a live stream and event of this engine's context, which is current.
             cuda::check("cuStreamWaitEvent", unsafe {
@@ -642,18 +659,22 @@ impl Engine {
 
     /// Up to `wanted` rings of `RING` slots, as many as are free: none free, it waits for
     /// another run's, unless no run holds any (they are all retained by failed copies).
-    fn rings(&self, wanted: usize) -> Option<Vec<Vec<Slot>>> {
+    /// Returns a [`HoldingGuard`] that unconditionally decrements `holding` and notifies waiters
+    /// on drop (including on reader panic unwind), preventing permanent livelock.
+    fn rings(&self, wanted: usize) -> Option<(Vec<Vec<Slot>>, HoldingGuard<'_>)> {
         let mut free = self.free();
         loop {
             let n = wanted.min(free.len() / RING);
             if n > 0 {
                 self.holding.fetch_add(1, AcqRel);
-                return Some((0..n).map(|_| {
+                let guard = HoldingGuard(self);
+                let rings = (0..n).map(|_| {
                     let at = free.len() - RING;
                     free.split_off(at)
-                }).collect());
+                }).collect();
+                return Some((rings, guard));
             }
-            if self.holding.load(Relaxed) == 0 {
+            if self.holding.load(Acquire) == 0 {
                 return None;
             }
             free = self.freed.wait_timeout(free, std::time::Duration::from_millis(50))
@@ -670,30 +691,44 @@ impl Engine {
     /// `n` calls of `work` on the engine's reader threads, returned once every one has run. A
     /// reader that panicked panics here, as a scoped thread's join would.
     fn on_readers(&self, n: usize, work: &(dyn Fn() + Sync)) {
+        struct WaitSubmitted {
+            done: Arc<(Mutex<usize>, Condvar)>,
+            submitted: usize,
+        }
+        impl Drop for WaitSubmitted {
+            fn drop(&mut self) {
+                let (count, all) = &*self.done;
+                let mut finished = count.lock().unwrap_or_else(|e| e.into_inner());
+                while *finished < self.submitted {
+                    finished = all.wait(finished).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
         let done = Arc::new((Mutex::new(0usize), Condvar::new()));
         let panicked = Arc::new(AtomicBool::new(false));
-        // SAFETY: each task runs `work` once and counts itself done after it, and this function
-        // returns only once all `n` have counted (unwinds included): the borrow outlives each use.
+        let mut wait = WaitSubmitted {
+            done: Arc::clone(&done),
+            submitted: 0,
+        };
+        // SAFETY: `WaitSubmitted::drop` unconditionally waits until every queued task has
+        // counted itself done (including on unwind if `readers.submit` panics mid-loop), so
+        // `work` outlives every reader use.
         let work: &'static (dyn Fn() + Sync) = unsafe {
             std::mem::transmute::<&(dyn Fn() + Sync), &'static (dyn Fn() + Sync)>(work)
         };
         for _ in 0..n {
             let (done, panicked) = (done.clone(), panicked.clone());
-            self.readers.submit(Box::new(move || {
+            let task: Task = Box::new(move || {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
                     panicked.store(true, Relaxed);
                 }
                 let (count, all) = &*done;
                 *count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
                 all.notify_all();
-            }));
+            });
+            self.readers.submit(task, || wait.submitted += 1);
         }
-        let (count, all) = &*done;
-        let mut finished = count.lock().unwrap_or_else(|e| e.into_inner());
-        while *finished < n {
-            finished = all.wait(finished).unwrap_or_else(|e| e.into_inner());
-        }
-        drop(finished);
+        drop(wait);
         assert!(!panicked.load(Relaxed), "a TensorFS reader panicked");
     }
 
@@ -724,7 +759,8 @@ impl Engine {
             shared = self.serial.read().unwrap_or_else(|e| e.into_inner());
         }
         let _shared = shared;
-        let _ctx = CtxGuard::enter(self.ctx).map_err(|e| failed(first, e))?;
+        // SAFETY: `self.ctx` is this engine's retained primary context.
+        let _ctx = unsafe { CtxGuard::enter(self.ctx) }.map_err(|e| failed(first, e))?;
         let streams = opts.streams.clamp(1, STREAMS);
         let lanes = LanesHold { engine: self, lanes: Some(self.take_lanes().map_err(|e| failed(first, e))?) };
         let staged = Mutex::new(Vec::new());
@@ -857,18 +893,17 @@ impl Engine {
             // This run's rings, taken whole before any reader starts: no slot crosses runs. A failed
             // copy's slots stay retained until checked completion: read with the rest.
             let wanted = readers(jobs.len(), opts);
-            let rings = match wanted {
-                0 => Vec::new(),
-                _ if stopped.load(Relaxed) => Vec::new(),
+            let (rings, holding) = match wanted {
+                0 => (Vec::new(), None),
+                _ if stopped.load(Relaxed) => (Vec::new(), None),
                 _ => match self.rings(wanted) {
-                    Some(rings) => rings,
+                    Some((rings, guard)) => (rings, Some(guard)),
                     None => {
                         let lost = io::Error::other("all staging is still retained by failed copies");
                         return Err(Error { copy: first, source: lost });
                     }
                 },
             };
-            let held_rings = !rings.is_empty();
             let readers = rings.len();
             let rings = Mutex::new(rings);
             let files = &files;
@@ -878,7 +913,7 @@ impl Engine {
                     staged: &staged,
                     slots: rings.lock().unwrap_or_else(|e| e.into_inner()).pop().expect("a ring for each reader"),
                 };
-                let mut bounce = host::Bounce::default();
+                let mut bounce = Bounce::default();
                 let mut turn = 0;
                 while !stopped.load(Relaxed) && !canceled() {
                     let at = next.fetch_add(1, Relaxed);
@@ -901,10 +936,7 @@ impl Engine {
             };
             // Every reader is TensorFS's own thread, so moving it to the GPU's CPUs moves no caller.
             self.on_readers(readers, &work);
-            if held_rings {
-                self.holding.fetch_sub(1, AcqRel);
-                self.freed.notify_all();
-            }
+            drop(holding);
             if canceled() {
                 error.lock().unwrap().get_or_insert_with(|| interrupted(first));
             }
@@ -951,7 +983,8 @@ impl Engine {
     /// A direct copy, whole, on stream `lane`: a memset, a device copy, a peer copy or a copy
     /// from registered host memory. Nothing is staged.
     fn issue(&self, lanes: &Lanes, job: &Job, lane: usize) -> Result<(), Error> {
-        let _ctx = CtxGuard::enter(self.ctx).map_err(|e| failed(job.copy, e))?;
+        // SAFETY: `self.ctx` is this engine's retained primary context.
+        let _ctx = unsafe { CtxGuard::enter(self.ctx) }.map_err(|e| failed(job.copy, e))?;
         let d = cuda::driver().map_err(|e| failed(job.copy, e))?;
         let stream = lanes.streams[lane].raw() as CUstream;
         let _queue = lanes.queues[lane].lock().unwrap();
@@ -986,11 +1019,12 @@ impl Engine {
         job: &Job,
         lane: usize,
         files: &[(&File, std::sync::OnceLock<Option<File>>)],
-        bounce: &mut host::Bounce,
+        bounce: &mut Bounce,
         tally: &Tally,
         slot: &mut Slot,
     ) -> Result<(), Error> {
-        let _ctx = CtxGuard::enter(self.ctx).map_err(|e| failed(job.copy, e))?;
+        // SAFETY: `self.ctx` is this engine's retained primary context.
+        let _ctx = unsafe { CtxGuard::enter(self.ctx) }.map_err(|e| failed(job.copy, e))?;
         let d = cuda::driver().map_err(|e| failed(job.copy, e))?;
         let stream = lanes.streams[lane].raw() as CUstream;
         if slot.pending {
@@ -1009,7 +1043,7 @@ impl Engine {
                 });
                 // SAFETY: the staging slot is this engine's own and holds a piece, `job.len` or more.
                 let dst = unsafe { std::slice::from_raw_parts_mut(slot.ptr, job.len) };
-                let read = host::read_parts(file, direct, job.cold, offset + job.at as u64, dst, bounce)
+                let read = read_parts(file, direct, job.cold, offset + job.at as u64, dst, bounce)
                     .map_err(|source| Error { copy: job.copy, source })?;
                 tally.direct.fetch_add(read.direct, Relaxed);
                 tally.bounced.fetch_add(read.bounced, Relaxed);
@@ -1120,9 +1154,10 @@ struct ReaderQueue {
 }
 
 impl Readers {
-    fn submit(self: &Arc<Self>, task: Task) {
+    fn submit(self: &Arc<Self>, task: Task, on_queued: impl FnOnce()) {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         queue.tasks.push_back(task);
+        on_queued();
         if queue.idle >= queue.tasks.len() {
             drop(queue);
             self.wake.notify_one();
@@ -1180,9 +1215,20 @@ struct Tally {
     staged: AtomicU64,
 }
 
+/// RAII guard for `Engine::holding`: unconditionally decrements `holding` and wakes any run
+/// waiting in `Engine::rings`, including when a reader panics and unwinds out of `on_readers`.
+struct HoldingGuard<'a>(&'a Engine);
+
+impl Drop for HoldingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.holding.fetch_sub(1, AcqRel);
+        self.0.freed.notify_all();
+    }
+}
+
 /// Same bounded B7 staging, with checked completion and retained native resources on error.
-/// `cold` is by each copy's index (`super::cold`).
-pub(super) unsafe fn fill(
+/// `cold` is by each copy's index (`tensorfs::io::cold`).
+pub(crate) unsafe fn fill(
     copies: &[(usize, Copy)],
     cold: &[Cold],
     opts: &ReadOpts,
@@ -1228,9 +1274,9 @@ pub(super) unsafe fn fill(
         {
             let ns = start.elapsed().as_nanos() as u64;
             let plain: Vec<Copy> = copies.iter().map(|&(_, c)| c).collect();
-            super::disk_run(&plain, &stats, ns);
+            tfs_io::disk_run(&plain, &stats, ns);
             if kind == "h2d" {
-                super::metrics::h2d_run(device, copies.iter().map(|(_, c)| c.dst.len() as u64).sum(), ns);
+                crate::metrics::h2d_run(device, copies.iter().map(|(_, c)| c.dst.len() as u64).sum(), ns);
             }
         }
         #[cfg(not(unix))]

@@ -4,7 +4,7 @@
 
 use std::io::{self, Read};
 
-use tensorfs::io::{self as engine, Copy, Dst, ReadOpts, Src};
+use tensorfs::io::{Copy, Dst, ReadOpts, Src};
 
 use crate::store::Dlpack;
 
@@ -63,7 +63,7 @@ impl Read for DeviceSource {
         // stream orders producer access. The constructor checked the complete address
         // range; this copy stays within it. The exclusive buffer borrow is its destination.
         // A failed engine read is not a completion proof for its other copy streams.
-        if let Err(error) = unsafe { engine::read(&[copy], &ReadOpts::default()) } {
+        if let Err(error) = unsafe { tensorfs_cuda::read(&[copy], &ReadOpts::default()) } {
             self.failed = true;
             self.view.record_cuda_error();
             return Err(error.source);

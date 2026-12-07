@@ -85,7 +85,7 @@ pub fn bf16(h: u16) -> f32 {
 
 /// The value of every code of a dtype of at most 8 bits, indexed by code: `F4` (16 codes),
 /// `F8_E4M3`, `F8_E5M2`, `F8_E8M0`, `I8`, `U8` (256). The `table` core reads these.
-pub(crate) fn table(dtype: &Dtype) -> Option<Vec<f32>> {
+pub fn table(dtype: &Dtype) -> Option<Vec<f32>> {
     let f: fn(u8) -> f32 = match dtype {
         Dtype::F4 => return Some((0..16).map(e2m1).collect()),
         Dtype::F8_E4M3 => e4m3,

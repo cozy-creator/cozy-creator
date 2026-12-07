@@ -10,13 +10,13 @@ use std::collections::BTreeMap;
 use std::fmt::Display;
 
 use super::{Dtype, Encoding, Error, Result, Value};
-pub(crate) use plan::Plan;
+pub use plan::Plan;
 
-pub(crate) mod affine;
+pub mod affine;
 pub(crate) mod blocks;
 pub mod elem;
-pub(crate) mod grid;
-pub(crate) mod plan;
+pub mod grid;
+pub mod plan;
 pub mod rows;
 
 mod fp8;
@@ -287,7 +287,7 @@ impl<'a> Ctx<'a> {
 /// hold the logical tensor with its last two axes swapped (`transposed: true`), so the values are
 /// swapped back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Geometry {
+pub struct Geometry {
     pub rows: usize,
     pub cols: usize,
     pub height: usize,
@@ -324,7 +324,7 @@ pub fn check(
 
 /// `f` with the tensor's checked plan (built when `read`, else `Values` of nothing) and its
 /// geometry; a refusal names the scheme.
-pub(crate) fn planned<R>(
+pub fn planned<R>(
     dtype: &Dtype,
     shape: &[u64],
     encoding: &Encoding,
@@ -361,8 +361,7 @@ pub fn check_metadata(
     inputs(dtype, shape, encoding, parts, false, |_, _| Ok(()))
 }
 
-#[cfg(feature = "cuda")]
-pub(crate) fn supports_sources(encoding: &Encoding) -> bool {
+pub fn supports_sources(encoding: &Encoding) -> bool {
     SCHEMES
         .iter()
         .any(|scheme| scheme.name == encoding.scheme && source_scheme(scheme))
@@ -373,8 +372,7 @@ fn source_scheme(scheme: &Scheme) -> bool {
 }
 
 /// Plan external sources with the SAME source-enabled Scheme::decode functions as Host reads.
-#[cfg(feature = "cuda")]
-pub(crate) fn planned_sources<R>(
+pub fn planned_sources<R>(
     dtype: &Dtype,
     shape: &[u64],
     encoding: &Encoding,

@@ -77,7 +77,7 @@ impl Packing<'_> {
     }
 
     /// Words in a lane of `n` codes.
-    pub(crate) fn words(&self, n: usize) -> Result<usize> {
+    pub fn words(&self, n: usize) -> Result<usize> {
         match self.fill {
             Fill::Word => Ok(n.div_ceil(self.per())),
             Fill::Dense => Ok((n * self.bits as usize).div_ceil(self.word as usize)),

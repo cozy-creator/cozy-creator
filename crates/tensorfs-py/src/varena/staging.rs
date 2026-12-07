@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pyo3::{exceptions::PyRuntimeError, prelude::*};
-use tensorfs::io::cuda::HostPin;
+use tensorfs_cuda::cuda::HostPin;
 
 use super::pages::Tier;
 
@@ -117,7 +117,7 @@ fn map(name: &str, len: usize, create: bool, device: i32) -> Result<Mapping, Str
     };
     super::pages::fault_in(ptr as usize, len);
     // SAFETY: the mapping outlives its pin: `Drop` releases it first.
-    let pin = unsafe { tensorfs::io::register(device, mapping.ptr, len) }
+    let pin = unsafe { tensorfs_cuda::register(device, mapping.ptr, len) }
         .map_err(|error| error.to_string());
     match pin {
         Ok(pin) => mapping.pin = Some(pin),

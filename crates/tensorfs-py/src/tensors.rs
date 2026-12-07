@@ -9,8 +9,9 @@ use pyo3::exceptions::PyKeyError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyString, PyTuple};
 use tensorfs::format::{decode, layout, Body, Dtype, Encoding, PartBytes};
-use tensorfs::io::{pack, DeviceBuffer, Dst, ReadOpts, Target, DEVICE_ALIGN};
+use tensorfs::io::{pack, Dst, ReadOpts, Target, DEVICE_ALIGN};
 use tensorfs::{Checkpoint, Failure, Kind};
+use tensorfs_cuda::DeviceBuffer;
 
 use crate::store::{
     defer_failed_cuda, invalid, metadata, raise, Aligned, ArrayBuffer, CheckpointAccess,
@@ -150,7 +151,7 @@ impl PyTensors {
                 let begin = offset / width;
                 let count = end.div_ceil(width) - begin;
                 let result = py.detach(|| -> Result<(), Failure> {
-                    let buffer = tensorfs::io::decode::read(
+                    let buffer = tensorfs_cuda::decode::read(
                         &t.dtype,
                         &t.shape,
                         encoding,
@@ -168,10 +169,10 @@ impl PyTensors {
                         dst,
                     };
                     // SAFETY: `buffer` is this call's live decode output and `dst` the caller's destination (read's contract).
-                    if let Err(error) = unsafe { tensorfs::io::read(&[copy], &ReadOpts::default()) }
+                    if let Err(error) = unsafe { tensorfs_cuda::read(&[copy], &ReadOpts::default()) }
                     {
                         defer_failed_cuda(device, buffer);
-                        return Err(error.source.into());
+                        return Err(tensorfs_cuda::io_failure(error.source));
                     }
                     Ok(())
                 });
@@ -193,8 +194,8 @@ impl PyTensors {
             return py
                 .detach(|| {
                     // SAFETY: `range` lies in the loaded array, alive for the call; `dst` is the caller's destination (read's contract).
-                    unsafe { tensorfs::io::read(&[copy], &ReadOpts::default()) }
-                        .map_err(|e| Failure::from(e.source))
+                    unsafe { tensorfs_cuda::read(&[copy], &ReadOpts::default()) }
+                        .map_err(|e| tensorfs_cuda::io_failure(e.source))
                 })
                 .or_raise(py)
                 .map(|_| ());
@@ -219,7 +220,7 @@ impl PyTensors {
             dst,
         };
         // SAFETY: the exporter keeps `out` alive and writable while `buf` is held.
-        py.detach(|| unsafe { tensorfs::raw::read_into(ck, &[target], &ReadOpts::default()) })
+        py.detach(|| unsafe { tensorfs_cuda::read_into(ck, &[target], &ReadOpts::default()) })
             .or_raise(py)?;
         Ok(())
     }
@@ -293,7 +294,13 @@ impl PyTensors {
         let page = layout::ALIGN as usize;
         let out_len = place(true, if device.is_some() { DEVICE_ALIGN } else { page })?;
         let in_len = place(false, page)?;
-        let alloc = |d| py.detach(|| DeviceBuffer::new(d, out_len).map(DeviceArray::new));
+        let alloc = |d| {
+            py.detach(|| {
+                DeviceBuffer::new(d, out_len)
+                    .map(DeviceArray::new)
+                    .map_err(tensorfs_cuda::failure)
+            })
+        };
         let gpu = device.map(alloc).transpose().or_raise(py)?;
         let mut host = Aligned::new(if gpu.is_some() { 0 } else { out_len });
         let mut inputs = Aligned::new(in_len);
@@ -324,7 +331,7 @@ impl PyTensors {
             .collect();
         // SAFETY: the destinations are disjoint ranges of buffers held until the read returns.
         let result =
-            py.detach(|| unsafe { tensorfs::raw::read_into(ck, &targets, &ReadOpts::default()) });
+            py.detach(|| unsafe { tensorfs_cuda::read_into(ck, &targets, &ReadOpts::default()) });
         if let Err(error) = result {
             if let Some(gpu) = gpu {
                 defer_failed_cuda(gpu.device(), gpu);
@@ -385,7 +392,7 @@ impl PyTensors {
                                 kind: Kind::Invalid,
                                 detail: "logical tensor size overflow".into(),
                             })?;
-                        tensorfs::io::decode::read(
+                        tensorfs_cuda::decode::read(
                             &t.dtype, &t.shape, encoding, &views, device, 0, count,
                         )
                         .map(DeviceArray::new)
