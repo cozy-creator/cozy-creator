@@ -119,6 +119,12 @@ if [[ -f "${CSRC_DIR}/ember_cudnn.cu" ]]; then
     OBJS+=("${BUILD_TMP}/ember_cudnn.o")
 fi
 
+echo "[ember-kernels] compiling ember_conv_vae.cu for sm_${ARCH} (Conv2d/GroupNorm/GEGLU/VAE)..."
+"${NVCC}" "${COMMON_FLAGS[@]}" \
+    -c "${CSRC_DIR}/ember_conv_vae.cu" \
+    -o "${BUILD_TMP}/ember_conv_vae.o"
+OBJS+=("${BUILD_TMP}/ember_conv_vae.o")
+
 if [[ -n "${COZY_RUNTIME_DIR}" && "${ENABLE_COZY_KERNELS}" != "0" ]]; then
     COZY_CSRC="${COZY_RUNTIME_DIR}/kernels/csrc"
     if [[ ! -d "${COZY_CSRC}" ]]; then

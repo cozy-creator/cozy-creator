@@ -380,6 +380,255 @@ pub type FnEmberCudnnConv2dBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+/// Pure CUDA Runtime BF16 Conv2d/GroupNorm/LayerNorm/GEGLU/Upsample/VAE entrypoints exported
+/// by `ember_conv_vae.cu` in `libember_kernels_sm{arch}.so`.
+pub type FnEmberGroupNormBf16 = unsafe extern "C" fn(
+    x: *const c_void,
+    weight: *const c_void,
+    bias: *const c_void,
+    out: *mut c_void,
+    batch: c_int,
+    channels: c_int,
+    hw: i64,
+    groups: c_int,
+    eps: f32,
+    apply_silu: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberIm2ColNchwStripBf16 = unsafe extern "C" fn(
+    x: *const c_void,
+    col: *mut c_void,
+    batch: c_int,
+    c_in: c_int,
+    h_in: c_int,
+    w_in: c_int,
+    k_h: c_int,
+    k_w: c_int,
+    pad_h: c_int,
+    pad_w: c_int,
+    stride_h: c_int,
+    stride_w: c_int,
+    h_out_start: c_int,
+    strip_h: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberBiasNhwcToNchwStripBf16 = unsafe extern "C" fn(
+    src_nhwc: *const c_void,
+    bias: *const c_void,
+    dst_nchw: *mut c_void,
+    batch: c_int,
+    c_out: c_int,
+    h_out: c_int,
+    w_out: c_int,
+    h_out_start: c_int,
+    strip_h: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberLayoutPermuteBf16 = unsafe extern "C" fn(
+    src: *const c_void,
+    dst: *mut c_void,
+    batch: c_int,
+    channels: c_int,
+    hw: i64,
+    stream: CuStream,
+) -> CuResult;
+
+/// In-place NCHW channel-broadcast bias add: `y[b, c, hw] += bias[c]`.
+pub type FnEmberAddNchwBiasBf16 = unsafe extern "C" fn(
+    y: *mut c_void,
+    bias: *const c_void,
+    batch: c_int,
+    channels: c_int,
+    hw: i64,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberLayerNormAffineBf16 = unsafe extern "C" fn(
+    x: *const c_void,
+    weight: *const c_void,
+    bias: *const c_void,
+    out: *mut c_void,
+    rows: i64,
+    dim: c_int,
+    eps: f32,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberGegluBf16 = unsafe extern "C" fn(
+    proj: *const c_void,
+    out: *mut c_void,
+    rows: i64,
+    inner_dim: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberBroadcastTimeEmbAddBf16 = unsafe extern "C" fn(
+    x: *mut c_void,
+    temb: *const c_void,
+    batch: c_int,
+    channels: c_int,
+    hw: i64,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberUpsampleNearest2xBf16 = unsafe extern "C" fn(
+    src: *const c_void,
+    dst: *mut c_void,
+    batch: c_int,
+    channels: c_int,
+    h_in: c_int,
+    w_in: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberChannelConcatBf16 = unsafe extern "C" fn(
+    a: *const c_void,
+    b: *const c_void,
+    out: *mut c_void,
+    batch: c_int,
+    c_a: c_int,
+    c_b: c_int,
+    hw: i64,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberAddResidualBf16 = unsafe extern "C" fn(
+    dst: *mut c_void,
+    a: *const c_void,
+    b: *const c_void,
+    count: i64,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberScaleBf16 = unsafe extern "C" fn(
+    src: *const c_void,
+    dst: *mut c_void,
+    scale: f32,
+    count: i64,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberCfgBlendBf16 = unsafe extern "C" fn(
+    uncond: *const c_void,
+    cond: *const c_void,
+    out: *mut c_void,
+    guidance: f32,
+    count: i64,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberFlashSdpaHd512Bf16 = unsafe extern "C" fn(
+    q: *const c_void,
+    k: *const c_void,
+    v: *const c_void,
+    out: *mut c_void,
+    batch: c_int,
+    heads: c_int,
+    seq_q: c_int,
+    seq_k: c_int,
+    head_dim: c_int,
+    scale: f32,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnEmberFlux2UnpatchifyBnBf16 = unsafe extern "C" fn(
+    tokens_bf16: *const c_void,
+    running_mean_f32: *const f32,
+    running_var_f32: *const f32,
+    out_nchw_bf16: *mut c_void,
+    rows: c_int,
+    cols: c_int,
+    z_channels: c_int,
+    bn_eps: f32,
+    stream: CuStream,
+) -> CuResult;
+
+/// Resolved function-pointer table for BF16 Conv2d / GroupNorm / GEGLU / Upsample / VAE
+/// kernels compiled from `crates/kernels/csrc/ember_conv_vae.cu` (plus shared `ember_add_bias_bf16`
+/// exported once from `ember_elementwise.cu`).
+#[derive(Clone, Copy)]
+pub struct EmberConvVaeBundle {
+    pub group_norm_bf16: FnEmberGroupNormBf16,
+    pub im2col_nchw_strip_bf16: FnEmberIm2ColNchwStripBf16,
+    pub bias_nhwc_to_nchw_strip_bf16: FnEmberBiasNhwcToNchwStripBf16,
+    pub nchw_to_nhwc_bf16: FnEmberLayoutPermuteBf16,
+    pub nhwc_to_nchw_bf16: FnEmberLayoutPermuteBf16,
+    pub add_bias_bf16: FnEmberAddBiasBf16,
+    pub add_nchw_bias_bf16: Option<FnEmberAddNchwBiasBf16>,
+    pub layer_norm_affine_bf16: FnEmberLayerNormAffineBf16,
+    pub geglu_bf16: FnEmberGegluBf16,
+    pub broadcast_time_emb_add_bf16: FnEmberBroadcastTimeEmbAddBf16,
+    pub upsample_nearest_2x_bf16: FnEmberUpsampleNearest2xBf16,
+    pub channel_concat_bf16: FnEmberChannelConcatBf16,
+    pub add_residual_bf16: FnEmberAddResidualBf16,
+    pub scale_bf16: FnEmberScaleBf16,
+    pub cfg_blend_bf16: FnEmberCfgBlendBf16,
+    pub flash_sdpa_hd512_bf16: FnEmberFlashSdpaHd512Bf16,
+    pub flux2_unpatchify_bn_bf16: FnEmberFlux2UnpatchifyBnBf16,
+}
+
+#[cfg(feature = "cuda")]
+impl EmberConvVaeBundle {
+    fn try_from_library(lib: &Library) -> Option<Self> {
+        // SAFETY: All symbols match the exact `extern "C"` signatures in `ember_conv_vae.cu`
+        // and `ember_elementwise.cu`.
+        unsafe {
+            Some(Self {
+                group_norm_bf16: *lib
+                    .get::<FnEmberGroupNormBf16>(b"ember_group_norm_bf16\0")
+                    .ok()?,
+                im2col_nchw_strip_bf16: *lib
+                    .get::<FnEmberIm2ColNchwStripBf16>(b"ember_im2col_nchw_strip_bf16\0")
+                    .ok()?,
+                bias_nhwc_to_nchw_strip_bf16: *lib
+                    .get::<FnEmberBiasNhwcToNchwStripBf16>(b"ember_bias_nhwc_to_nchw_strip_bf16\0")
+                    .ok()?,
+                nchw_to_nhwc_bf16: *lib
+                    .get::<FnEmberLayoutPermuteBf16>(b"ember_nchw_to_nhwc_bf16\0")
+                    .ok()?,
+                nhwc_to_nchw_bf16: *lib
+                    .get::<FnEmberLayoutPermuteBf16>(b"ember_nhwc_to_nchw_bf16\0")
+                    .ok()?,
+                add_bias_bf16: *lib
+                    .get::<FnEmberAddBiasBf16>(b"ember_add_bias_bf16\0")
+                    .ok()?,
+                add_nchw_bias_bf16: lib
+                    .get::<FnEmberAddNchwBiasBf16>(b"ember_add_nchw_bias_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                layer_norm_affine_bf16: *lib
+                    .get::<FnEmberLayerNormAffineBf16>(b"ember_layer_norm_affine_bf16\0")
+                    .ok()?,
+                geglu_bf16: *lib.get::<FnEmberGegluBf16>(b"ember_geglu_bf16\0").ok()?,
+                broadcast_time_emb_add_bf16: *lib
+                    .get::<FnEmberBroadcastTimeEmbAddBf16>(b"ember_broadcast_time_emb_add_bf16\0")
+                    .ok()?,
+                upsample_nearest_2x_bf16: *lib
+                    .get::<FnEmberUpsampleNearest2xBf16>(b"ember_upsample_nearest_2x_bf16\0")
+                    .ok()?,
+                channel_concat_bf16: *lib
+                    .get::<FnEmberChannelConcatBf16>(b"ember_channel_concat_bf16\0")
+                    .ok()?,
+                add_residual_bf16: *lib
+                    .get::<FnEmberAddResidualBf16>(b"ember_add_residual_bf16\0")
+                    .ok()?,
+                scale_bf16: *lib.get::<FnEmberScaleBf16>(b"ember_scale_bf16\0").ok()?,
+                cfg_blend_bf16: *lib
+                    .get::<FnEmberCfgBlendBf16>(b"ember_cfg_blend_bf16\0")
+                    .ok()?,
+                flash_sdpa_hd512_bf16: *lib
+                    .get::<FnEmberFlashSdpaHd512Bf16>(b"ember_flash_sdpa_hd512_bf16\0")
+                    .ok()?,
+                flux2_unpatchify_bn_bf16: *lib
+                    .get::<FnEmberFlux2UnpatchifyBnBf16>(b"ember_flux2_unpatchify_bn_bf16\0")
+                    .ok()?,
+            })
+        }
+    }
+}
 /// Resolved function-pointer table for the BF16 elementwise / norm / RoPE / SDPA / Euler
 /// kernels compiled from `crates/kernels/csrc/ember_elementwise.cu`.
 #[derive(Clone, Copy)]
@@ -487,6 +736,7 @@ pub struct KernelSidecarBundle {
     _lib: Library,
     pub elementwise: Option<EmberElementwiseBundle>,
     pub cudnn: Option<EmberCudnnBundle>,
+    pub conv_vae: Option<EmberConvVaeBundle>,
     pub rms_rope: Option<FnCozyRmsRope>,
     pub int8_rotate_quantize: Option<FnCozyInt8RotateQuantize>,
     pub int8_mma_sync_gemm: Option<FnCozyInt8MmaSyncGemm>,
@@ -499,7 +749,7 @@ pub struct KernelSidecarBundle {
 #[cfg(feature = "cuda")]
 impl KernelSidecarBundle {
     /// Open a precompiled C-ABI kernel sidecar library built from `ember_elementwise.cu`
-    /// (and optional `cozy-runtime/kernels/csrc/` wrappers).
+    /// and `ember_conv_vae.cu` (plus optional `cozy-runtime/kernels/csrc/` wrappers).
     pub fn load(path: &Path) -> Result<Self> {
         // SAFETY: Loading a user/deployment-supplied native Ember kernel library.
         let lib = unsafe { Library::new(path) }.map_err(|e| {
@@ -510,6 +760,7 @@ impl KernelSidecarBundle {
         })?;
         let elementwise = EmberElementwiseBundle::try_from_library(&lib);
         let cudnn = EmberCudnnBundle::try_from_library(&lib);
+        let conv_vae = EmberConvVaeBundle::try_from_library(&lib);
         // SAFETY: Optional symbol lookups matching C-ABI signatures exported from `ember-kernels`.
         let rms_rope = unsafe { lib.get::<FnCozyRmsRope>(b"launch_rms_rope_kernel\0") }
             .ok()
@@ -544,6 +795,7 @@ impl KernelSidecarBundle {
             _lib: lib,
             elementwise,
             cudnn,
+            conv_vae,
             rms_rope,
             int8_rotate_quantize,
             int8_mma_sync_gemm,
@@ -560,6 +812,17 @@ impl KernelSidecarBundle {
         self.elementwise.ok_or_else(|| {
             Error::Kernel(
                 "loaded sidecar library is missing required ember_*_bf16 symbols; rebuild with crates/kernels/scripts/build_sidecar.sh"
+                    .into(),
+            )
+        })
+    }
+
+    /// Return the required BF16 Conv2d/GroupNorm/LayerNorm/GEGLU/Upsample/VAE function table,
+    /// or a clear error if the loaded sidecar library does not export them.
+    pub fn require_conv_vae(&self) -> Result<EmberConvVaeBundle> {
+        self.conv_vae.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar library is missing required ember_conv_vae symbols; rebuild with crates/kernels/scripts/build_sidecar.sh"
                     .into(),
             )
         })

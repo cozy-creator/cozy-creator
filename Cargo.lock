@@ -3573,6 +3573,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sdxl"
+version = "0.28.0-dev"
+dependencies = [
+ "clap",
+ "ember-dit",
+ "ember-kernels",
+ "flate2",
+ "serde",
+ "serde_json",
+ "tensorfs",
+ "thiserror 2.0.21",
+ "varena",
+]
+
+[[package]]
 name = "sec1"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
