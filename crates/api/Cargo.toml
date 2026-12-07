@@ -43,6 +43,8 @@ semver = { workspace = true, optional = true }
 hub = ["dep:aws-lc-rs", "dep:httpdate", "dep:percent-encoding", "dep:reqwest", "dep:tokio", "dep:tracing", "tensorfs/net"]
 # cozy's own update (`update`), which `cozy update` and Calcifer share (cl-978): releases fetched and verified.
 update = ["hub", "platform/fetch", "dep:semver", "tokio/rt"]
+# The tools cozy fetches on demand (ffmpeg, uv), which `cozy doctor --fix` and Calcifer share (cl-1030, cl-1332).
+tools = ["platform/fetch", "tensorfs/net", "dep:tokio", "tokio/rt", "dep:tracing"]
 # TypeScript declarations of the API's records, for the page (examples/ts.rs).
 ts = ["dep:ts-rs"]
 
