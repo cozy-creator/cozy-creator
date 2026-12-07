@@ -639,12 +639,9 @@ fn partial(path: &Path) -> Option<(File, bool)> {
 }
 
 /// Opens and exclusively claims `path` (`tmp/partial-<sha256>.held`), verifying it still names the
-/// same inode. When `fresh`, any stale journal left by a previously unlinked partial is removed or
-/// truncated to zero before returning. `Ok(None)`: another holder currently claims the journal.
+/// same inode. When `fresh`, any stale journal left by a previously unlinked partial is truncated
+/// to zero after the lock and inode check succeed. `Ok(None)`: another holder currently claims it.
 fn open_journal(path: &Path, fresh: bool) -> Result<Option<File>> {
-    if fresh {
-        let _ = fs::remove_file(path);
-    }
     for _ in 0..8 {
         let file = OpenOptions::new()
             .read(true)

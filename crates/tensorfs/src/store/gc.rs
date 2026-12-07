@@ -15,6 +15,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::time::{Duration, SystemTime};
 
+use platform::durable::FileId;
+
 use super::retention::{list, Use};
 use super::{fail, invalid, is_digest, same_family, Result, Store};
 use crate::format::{self, is_header, Header, ObjectRef, Tree, HEADER_FORMAT, TREE_FORMAT};
@@ -710,7 +712,22 @@ fn try_exclusive(path: &std::path::Path) -> Result<Claim> {
         Err(error) => return Err(fail("open collection candidate", path)(error)),
     };
     match file.try_lock() {
-        Ok(()) => Ok(Claim::Held(file)),
+        Ok(()) => {
+            let held = FileId::of(&file)
+                .map_err(|error| fail("stat collection candidate", path)(error.into()))?;
+            match FileId::at(path) {
+                Ok(named) if held == named => Ok(Claim::Held(file)),
+                Ok(_) => Ok(Claim::Busy),
+                Err(error) => {
+                    let error: io::Error = error.into();
+                    if error.kind() == io::ErrorKind::NotFound {
+                        Ok(Claim::Missing)
+                    } else {
+                        Err(fail("stat collection candidate", path)(error))
+                    }
+                }
+            }
+        }
         Err(std::fs::TryLockError::WouldBlock) => Ok(Claim::Busy),
         Err(std::fs::TryLockError::Error(error)) => {
             Err(fail("lock collection candidate", path)(error))
