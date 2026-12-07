@@ -78,7 +78,6 @@ pub mod project_area {
 
 /// The strict project-owned execution contract. Older partial-private endpoints are not substitutes.
 pub const PROJECT_EXECUTION_PREFIX: &str = "/v1/project-execution";
-pub type ProjectExecutionScope = LocalPrivateStorage;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectExecutionCapabilities {
