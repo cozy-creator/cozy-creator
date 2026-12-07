@@ -1466,7 +1466,7 @@ pub mod gpu {
                     // Drop `_pin` explicitly before optional strict-single-slot sync so the
                     // just-executed block is immediately reclaimable before the next huge block.
                     drop(_pin);
-                    if self.strict_single_slot && step_idx == 0 && self.use_graphs {
+                    if self.strict_single_slot {
                         self.runtime.sync_compute()?;
                     }
 

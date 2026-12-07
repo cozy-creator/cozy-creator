@@ -811,10 +811,6 @@ int ember_cudnn_sdpa_bf16(
     if (ds == nullptr) {
         return static_cast<int>(cudaErrorNotSupported);
     }
-    if (capturing && !ds->conv_warmed) {
-        // Avoid lazy cuDNN CNN engine initialization inside CUDA Graph capture.
-        return static_cast<int>(cudaErrorNotSupported);
-    }
     const ember_cudnn::SdpaPlanKey key{
         dev, batch, heads, seq_q, seq_k, head_dim, eff_q, eff_k, eff_v, eff_o,
     };
