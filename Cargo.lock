@@ -110,7 +110,6 @@ dependencies = [
  "ed25519-dalek",
  "executor-api",
  "hex",
- "httpdate",
  "idna_adapter",
  "jiff",
  "pep440_rs",
@@ -124,7 +123,7 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "serde_path_to_error",
- "sha2 0.10.9",
+ "sha2",
  "tempfile",
  "tensorfs",
  "thiserror 2.0.21",
@@ -155,7 +154,6 @@ dependencies = [
  "blake2",
  "cpufeatures 0.3.1",
  "password-hash",
- "rayon",
  "zeroize",
 ]
 
@@ -238,7 +236,7 @@ dependencies = [
  "rand 0.10.3",
  "rustc-hash",
  "serde",
- "sha2 0.11.1",
+ "sha2",
  "smol_str",
  "thiserror 2.0.21",
  "tinyvec",
@@ -386,16 +384,7 @@ version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
 dependencies = [
- "digest 0.11.3",
-]
-
-[[package]]
-name = "block-buffer"
-version = "0.10.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
-dependencies = [
- "generic-array",
+ "digest",
 ]
 
 [[package]]
@@ -486,7 +475,7 @@ dependencies = [
  "bytes",
  "ed25519-dalek",
  "futures-util",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hex",
  "hyper",
  "hyper-util",
@@ -505,7 +494,7 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "serde_path_to_error",
- "sha2 0.10.9",
+ "sha2",
  "tempfile",
  "tensord",
  "tensorfs",
@@ -667,7 +656,7 @@ dependencies = [
  "comfy-table",
  "crossterm",
  "futures-util",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hex",
  "jiff",
  "platform",
@@ -678,7 +667,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tempfile",
  "tensorfs",
  "tokio",
@@ -954,7 +943,7 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "curve25519-dalek-derive",
- "digest 0.11.3",
+ "digest",
  "fiat-crypto",
  "rustc_version",
  "subtle",
@@ -1163,21 +1152,11 @@ dependencies = [
 
 [[package]]
 name = "digest"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
-dependencies = [
- "block-buffer 0.10.4",
- "crypto-common 0.1.7",
-]
-
-[[package]]
-name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
- "block-buffer 0.12.1",
+ "block-buffer",
  "const-oid 0.10.2",
  "crypto-common 0.2.2",
  "ctutils",
@@ -1269,7 +1248,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519",
  "serde",
- "sha2 0.11.1",
+ "sha2",
  "signature 3.0.0",
  "subtle",
  "zeroize",
@@ -2759,7 +2738,7 @@ name = "platform"
 version = "0.29.0-dev"
 dependencies = [
  "flate2",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hex",
  "libc",
  "libloading 0.9.0",
@@ -2769,7 +2748,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "sigstore-verify",
  "tar",
  "tempfile",
@@ -2856,12 +2835,12 @@ name = "project-mount"
 version = "0.29.0-dev"
 dependencies = [
  "base64",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "platform",
  "plist",
  "rusqlite",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "thiserror 2.0.21",
  "zeroize",
  "zip",
@@ -2874,12 +2853,12 @@ dependencies = [
  "argon2",
  "aws-lc-rs",
  "base64",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hex",
  "platform",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "thiserror 2.0.21",
  "zeroize",
 ]
@@ -3680,24 +3659,13 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha2"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
- "digest 0.11.3",
+ "digest",
 ]
 
 [[package]]
@@ -4161,7 +4129,7 @@ dependencies = [
  "ed25519-dalek",
  "executor-api",
  "futures-util",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -4179,7 +4147,7 @@ dependencies = [
  "serde_json",
  "serde_json_canonicalizer",
  "serde_path_to_error",
- "sha2 0.10.9",
+ "sha2",
  "socket2",
  "str0m",
  "tempfile",
@@ -4218,7 +4186,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

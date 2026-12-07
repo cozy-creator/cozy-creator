@@ -1,5 +1,6 @@
 //! The process-tree probe (`e2e/cli/stale_parent.py`): `process-tree kill <pid>` ends `pid` and every process
 //! `platform::process::tree` counts as its, as cozy's own callers do (a view let go, an executor ended), and prints their pids.
+#![forbid(unsafe_code)]
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let [verb, pid] = arguments.as_slice() else {

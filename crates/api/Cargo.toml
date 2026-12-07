@@ -12,7 +12,7 @@ executor-api.workspace = true
 base64.workspace = true
 platform = { workspace = true, features = ["seams-core"] }
 ed25519-dalek.workspace = true
-pep440_rs = { version = "0.7.3", default-features = false }
+pep440_rs.workspace = true
 hex.workspace = true
 jiff.workspace = true
 saphyr.workspace = true
@@ -31,7 +31,6 @@ url.workspace = true
 idna_adapter.workspace = true
 ts-rs = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true }
-httpdate = { workspace = true, optional = true }
 percent-encoding = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync", "time"], optional = true }
@@ -40,7 +39,7 @@ semver = { workspace = true, optional = true }
 
 [features]
 # The Hub's client (`hub`), which Calcifer and TensorD share: the only HTTP here.
-hub = ["dep:aws-lc-rs", "dep:httpdate", "dep:percent-encoding", "dep:reqwest", "dep:tokio", "dep:tracing", "tensorfs/net"]
+hub = ["dep:aws-lc-rs", "dep:percent-encoding", "dep:reqwest", "dep:tokio", "dep:tracing", "tensorfs/net"]
 # cozy's own update (`update`), which `cozy update` and Calcifer share (cl-978): releases fetched and verified.
 update = ["hub", "platform/fetch", "dep:semver", "tokio/rt"]
 # The tools cozy fetches on demand (ffmpeg, uv), which `cozy doctor --fix` and Calcifer share (cl-1030, cl-1332).

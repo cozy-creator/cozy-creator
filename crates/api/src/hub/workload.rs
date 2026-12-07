@@ -199,11 +199,11 @@ const SKEWED_S: i64 = 30;
 /// cache kept it.
 pub(crate) fn observe(url: &Url, headers: &HeaderMap) {
     let text = |name: HeaderName| headers.get(name)?.to_str().ok();
-    let Some(date) = text(DATE).and_then(|date| httpdate::parse_http_date(date).ok()) else {
+    let Some(date) = text(DATE).and_then(parse_http_date) else {
         return;
     };
     let age = text(AGE).and_then(|age| age.trim().parse::<i64>().ok()).unwrap_or(0);
-    let hub = date.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) + age;
+    let hub = date.as_second().max(0) + age;
     let ahead = hub - local_now() as i64;
     let origin = url.origin().ascii_serialization();
     let before = AHEAD.lock().unwrap().insert(origin.clone(), ahead);
@@ -211,6 +211,27 @@ pub(crate) fn observe(url: &Url, headers: &HeaderMap) {
         let (seconds, way) = (ahead.abs(), if ahead > 0 { "behind" } else { "ahead of" });
         tracing::warn!(%origin, ahead_s = ahead, "this host's clock is {seconds} s {way} the Hub's: its proofs there are signed in the Hub's time");
     }
+}
+
+/// Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, obsolete `rfc850-date`, or `asctime-date`).
+/// Obsolete two-digit years use `jiff`'s deterministic `%y` window (`1970–2068` after the epoch
+/// check) rather than consulting the local clock this function helps correct.
+fn parse_http_date(value: &str) -> Option<jiff::Timestamp> {
+    const FORMATS: [&str; 3] = [
+        "%a, %d %b %Y %H:%M:%S GMT",
+        "%A, %d-%b-%y %H:%M:%S GMT",
+        "%a %b %e %H:%M:%S %Y",
+    ];
+    let trimmed = value.trim();
+    for format in FORMATS {
+        if let Ok(dt) = jiff::civil::DateTime::strptime(format, trimmed)
+            && let Ok(ts) = jiff::tz::Offset::UTC.to_timestamp(dt)
+            && ts.as_second() >= 0
+        {
+            return Some(ts);
+        }
+    }
+    None
 }
 
 /// Now on the clock of the Hub that serves `url`; this host's until that Hub has answered.
@@ -229,4 +250,40 @@ pub(crate) fn jti() -> String {
     let mut bytes = [0u8; 16];
     SystemRandom::new().fill(&mut bytes).expect("random bytes");
     URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_http_date;
+
+    #[test]
+    fn parses_rfc9110_http_date_formats() {
+        // Canonical RFC 9110 §5.6.7 examples all represent 1994-11-06T08:49:37Z.
+        const EXPECTED: i64 = 784_111_777;
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").map(|ts| ts.as_second()), Some(EXPECTED));
+        assert_eq!(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT").map(|ts| ts.as_second()), Some(EXPECTED));
+        assert_eq!(parse_http_date("Sun Nov  6 08:49:37 1994").map(|ts| ts.as_second()), Some(EXPECTED));
+        // Two-digit day in asctime and modern 20xx RFC 850 year.
+        assert_eq!(parse_http_date("Wed Nov 16 08:49:37 1994").map(|ts| ts.as_second()), Some(784_975_777));
+        assert_eq!(parse_http_date("Monday, 07-Dec-26 19:44:49 GMT").map(|ts| ts.as_second()), Some(1_796_672_689));
+        // Trims surrounding HTTP OWS.
+        assert_eq!(parse_http_date("  Sun, 06 Nov 1994 08:49:37 GMT  ").map(|ts| ts.as_second()), Some(EXPECTED));
+    }
+
+    #[test]
+    fn rejects_invalid_http_dates() {
+        for bad in [
+            "",
+            "not a date",
+            "Sun, 06 Nov 1994 08:49:37 UTC",
+            "Sun, 06 Nov 1994 08:49:37 +0000",
+            "Sun, 31 Feb 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 25:00:00 GMT",
+            "Mon, 06 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49:37 GMT trailing",
+            "Thu, 01 Jan 1969 00:00:00 GMT",
+        ] {
+            assert_eq!(parse_http_date(bad), None, "expected None for {bad:?}");
+        }
+    }
 }

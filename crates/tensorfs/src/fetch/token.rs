@@ -6,8 +6,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use sha2::{Digest, Sha256};
-
 pub use super::net::HeaderMap;
 use super::policy::base_host;
 use super::Boxed;
@@ -136,7 +134,7 @@ impl SigV4 {
             canonical += &format!("{name}:{}\n", values.join(","));
         }
         canonical += &format!("\n{signed}\n{payload}");
-        let to_sign = format!("AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{:x}", Sha256::digest(canonical.as_bytes()));
+        let to_sign = format!("AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}", crate::sha256::hex_digest(canonical.as_bytes()));
         let mut key = hmac(format!("AWS4{}", self.secret).as_bytes(), &stamp.as_bytes()[..8]);
         for part in [self.region.as_str(), "s3", "aws4_request"] {
             key = hmac(&key, part.as_bytes());

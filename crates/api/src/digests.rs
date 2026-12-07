@@ -87,7 +87,7 @@ fn hash(path: &Path) -> Result<Digest, Error> {
         )
     };
     let mut file = File::open(path).map_err(unreadable)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = tensorfs::sha256::Sha256::new();
     io::copy(&mut file, &mut hasher).map_err(unreadable)?;
-    Ok(Digest::from_bytes(hasher.finalize().into()))
+    Ok(Digest::from_bytes(hasher.finish()))
 }

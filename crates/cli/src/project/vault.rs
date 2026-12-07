@@ -89,14 +89,148 @@ pub(super) fn credential(path: Option<&PathBuf>, prompt: &str, confirm: bool) ->
         if bytes.len() > 4096 { return Err(Error::new(Kind::Usage, "vault_credential", "credential exceeds 4096 bytes")); }
         String::from_utf8(bytes).map_err(|_| Error::new(Kind::Usage, "vault_credential", "credential must be UTF-8"))?.trim_end_matches(['\r', '\n']).to_owned()
     } else {
-        let value = rpassword::prompt_password(prompt).map_err(io)?;
-        if confirm && value != rpassword::prompt_password("Again: ").map_err(io)? {
+        let value = prompt_password(prompt).map_err(io)?;
+        if confirm && value != prompt_password("Again: ").map_err(io)? {
             return Err(Error::new(Kind::Usage, "vault_passphrase_mismatch", "the passphrases do not match"));
         }
         value
     };
     if value.is_empty() { return Err(Error::new(Kind::Usage, "vault_credential", "an empty credential is not accepted")); }
     Ok(value)
+}
+
+/// Prompts on the controlling terminal and reads one line without echoing typed characters.
+#[cfg(unix)]
+fn prompt_password(prompt: &str) -> std::io::Result<String> {
+    use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcsetattr};
+
+    struct Restore<'a> {
+        tty: &'a std::fs::File,
+        saved: Termios,
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let _ = tcsetattr(self.tty, OptionalActions::Now, &self.saved);
+        }
+    }
+
+    let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+    let saved = tcgetattr(&tty).map_err(std::io::Error::from)?;
+    let mut hidden = saved.clone();
+    // Clear ISIG alongside ECHO/ICANON so Ctrl-C arrives as 0x03 and restores the terminal cleanly.
+    hidden.local_modes.remove(LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG | LocalModes::ECHONL);
+    hidden.special_codes[SpecialCodeIndex::VMIN] = 1;
+    hidden.special_codes[SpecialCodeIndex::VTIME] = 0;
+    tcsetattr(&tty, OptionalActions::Now, &hidden).map_err(std::io::Error::from)?;
+    let restore = Restore { tty: &tty, saved };
+
+    (&tty).write_all(prompt.as_bytes())?;
+    (&tty).flush()?;
+
+    let result = read_hidden_line(&mut &tty);
+    drop(restore);
+    let _ = (&tty).write_all(b"\n");
+    let _ = (&tty).flush();
+    result
+}
+
+/// Byte-editing reader for a raw, non-echoing terminal: handles Enter, Backspace/DEL on UTF-8,
+/// Ctrl-U, Ctrl-C (`Interrupted`), Ctrl-D, and skips stray control bytes / ANSI escape sequences.
+#[cfg(any(unix, test))]
+fn read_hidden_line(reader: &mut impl std::io::Read) -> std::io::Result<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Esc { None, Start, Csi, Ss3 }
+
+    let mut out = String::new();
+    let mut utf8 = [0u8; 4];
+    let mut utf8_len = 0usize;
+    let mut esc = Esc::None;
+    let mut byte = [0u8; 1];
+
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => return Ok(out),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+        let b = byte[0];
+        if b == 0x03 {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "interrupted"));
+        }
+        if matches!(b, b'\r' | b'\n') {
+            return Ok(out);
+        }
+        match esc {
+            Esc::Start => {
+                esc = match b {
+                    b'[' => Esc::Csi,
+                    b'O' => Esc::Ss3,
+                    _ => Esc::None,
+                };
+                continue;
+            }
+            Esc::Ss3 => {
+                esc = Esc::None;
+                continue;
+            }
+            Esc::Csi => {
+                if b == 0x1b {
+                    esc = Esc::Start;
+                } else if (0x40..=0x7e).contains(&b) || !(0x20..=0x3f).contains(&b) {
+                    esc = Esc::None;
+                }
+                continue;
+            }
+            Esc::None => {}
+        }
+
+        if utf8_len > 0 && (b & 0xc0) != 0x80 {
+            utf8_len = 0;
+        }
+        match b {
+            0x04 => return Ok(out),
+            0x7f | 0x08 => {
+                utf8_len = 0;
+                out.pop();
+            }
+            0x15 => {
+                utf8_len = 0;
+                out.clear();
+            }
+            0x1b => {
+                utf8_len = 0;
+                esc = Esc::Start;
+            }
+            0x00..=0x1f => {}
+            0x20..=0x7e => out.push(b as char),
+            0x80..=0xff => {
+                if (b & 0xc0) != 0x80 {
+                    utf8[0] = b;
+                    utf8_len = 1;
+                } else if utf8_len > 0 && utf8_len < utf8.len() {
+                    utf8[utf8_len] = b;
+                    utf8_len += 1;
+                } else {
+                    utf8_len = 0;
+                    continue;
+                }
+                match std::str::from_utf8(&utf8[..utf8_len]) {
+                    Ok(text) => {
+                        out.push_str(text);
+                        utf8_len = 0;
+                    }
+                    Err(error) if error.error_len().is_some() => utf8_len = 0,
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn prompt_password(prompt: &str) -> std::io::Result<String> {
+    rpassword::prompt_password(prompt)
 }
 
 pub(super) fn recovery_location(output: &Path, status: &VaultStatus) -> Result<(), Error> {
@@ -316,5 +450,51 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             request.passphrase = Some(credential(passphrase_file.as_ref(), "Passphrase for the new key generation: ", true)?);
             change(ctx, &path, request, recovery_out).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_hidden_line;
+    use std::io::{Cursor, ErrorKind};
+
+    fn read(bytes: &[u8]) -> std::io::Result<String> {
+        read_hidden_line(&mut Cursor::new(bytes))
+    }
+
+    #[test]
+    fn hidden_line_terminates_on_cr_or_lf() {
+        assert_eq!(read(b"secret\r").unwrap(), "secret");
+        assert_eq!(read(b"secret\n").unwrap(), "secret");
+        assert_eq!(read(b"first\rsecond\n").unwrap(), "first");
+    }
+
+    #[test]
+    fn hidden_line_handles_backspace_on_ascii_and_utf8() {
+        assert_eq!(read(b"ab\x7fc\x08d\n").unwrap(), "ad");
+        // Backspace on empty buffer is a no-op.
+        assert_eq!(read(b"\x7f\x08ok\r").unwrap(), "ok");
+        // Multi-byte UTF-8: DEL pops one full scalar value, not a single byte.
+        let mut input = "café🦀!".as_bytes().to_vec();
+        input.extend_from_slice(&[0x7f, 0x08, b'?', b'\r']);
+        assert_eq!(read(&input).unwrap(), "café?");
+    }
+
+    #[test]
+    fn hidden_line_handles_ctrl_u_ctrl_c_and_ctrl_d() {
+        // Ctrl-U clears everything typed so far.
+        assert_eq!(read(b"wrong\x15right\n").unwrap(), "right");
+        // Ctrl-C returns Interrupted (even mid-line or mid-escape sequence).
+        assert_eq!(read(b"abc\x03").unwrap_err().kind(), ErrorKind::Interrupted);
+        assert_eq!(read(b"abc\x1b[\x03").unwrap_err().kind(), ErrorKind::Interrupted);
+        // Ctrl-D finishes immediately (empty or non-empty).
+        assert_eq!(read(b"\x04").unwrap(), "");
+        assert_eq!(read(b"typed\x04ignored").unwrap(), "typed");
+    }
+
+    #[test]
+    fn hidden_line_ignores_stray_controls_and_escape_sequences() {
+        // Arrow keys (CSI), SS3 F-key, and stray control bytes do not leak into the passphrase.
+        assert_eq!(read(b"a\x1b[Ab\x1b[1;5Dc\x1bOP\x01\x07d\r").unwrap(), "abcd");
     }
 }
