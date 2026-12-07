@@ -12,47 +12,47 @@
 #![deny(unreachable_pub)]
 use std::{fmt, io, path::PathBuf};
 
-#[cfg(feature = "seams")]
+#[cfg(feature = "seams-core")]
 pub mod alarm;
 pub mod contain;
-#[cfg(feature = "seams")]
+#[cfg(feature = "seams-core")]
 pub mod durable;
-#[cfg(feature = "seams")]
+#[cfg(feature = "seams-core")]
 pub mod exe;
-#[cfg(feature = "seams")]
+#[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(feature = "fetch")]
 pub mod gzip;
-#[cfg(feature = "seams")]
+#[cfg(feature = "seams-core")]
 pub mod handles;
-#[cfg(feature = "seams")]
+#[cfg(feature = "seams-core")]
 pub mod heap;
-#[cfg(feature = "seams")]
+#[cfg(feature = "seams-core")]
 pub mod ipc;
-#[cfg(feature = "seams")]
+#[cfg(feature = "seams-core")]
 pub mod lock;
-#[cfg(feature = "seams")]
+#[cfg(feature = "seams-core")]
 pub mod net;
-#[cfg(feature = "seams")]
+#[cfg(feature = "seams-core")]
 pub mod mounts;
-#[cfg(feature = "seams")]
+#[cfg(feature = "seams-core")]
 pub mod paths;
-#[cfg(feature = "seams")]
+#[cfg(feature = "seams-core")]
 pub mod process;
-#[cfg(feature = "seams")]
+#[cfg(feature = "seams-core")]
 pub mod private_exec;
 #[cfg(feature = "fetch")]
 pub mod release;
-#[cfg(feature = "seams")]
+#[cfg(feature = "seams-core")]
 pub mod service;
 pub mod signal;
-#[cfg(feature = "seams")]
+#[cfg(feature = "seams-core")]
 pub mod tail;
-#[cfg(feature = "seams")]
+#[cfg(feature = "seams-core")]
 pub mod tools;
-#[cfg(feature = "seams")]
+#[cfg(feature = "seams-core")]
 pub mod trash;
-#[cfg(feature = "seams")]
+#[cfg(feature = "seams-core")]
 pub mod watch;
 
 /// A seam's failure: unsupported on this OS, an I/O or OS call, a service manager, or NVML.
@@ -90,7 +90,7 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
-    #[cfg(all(feature = "seams", not(target_os = "linux")))]
+    #[cfg(all(feature = "seams-core", not(target_os = "linux")))]
     pub(crate) fn unsupported(seam: Seam) -> Self {
         Self::Unsupported {
             seam,
@@ -102,7 +102,7 @@ impl Error {
         matches!(self, Self::Unsupported { .. })
     }
 
-    #[cfg(feature = "seams")]
+    #[cfg(feature = "seams-core")]
     pub(crate) fn io(op: &'static str, path: impl Into<PathBuf>) -> impl FnOnce(io::Error) -> Self {
         let path = path.into();
         move |source| Self::Io { op, path, source }
@@ -134,21 +134,12 @@ impl From<Error> for io::Error {
     }
 }
 
-/// The rows of design §6.2.
+/// The rows of design §6.2 that may be unsupported on a target OS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seam {
     Process,
     Containment,
     Pressure,
-    SharedMemory,
-    HandlePassing,
-    PeerIdentity,
-    LocalIpc,
-    Durability,
-    Gpu,
-    Service,
-    Paths,
-    FileWatch,
     PrivateExecution,
     MountWatch,
 }
@@ -159,15 +150,6 @@ impl fmt::Display for Seam {
             Self::Process => "process control",
             Self::Containment => "process containment",
             Self::Pressure => "memory pressure",
-            Self::SharedMemory => "shared memory",
-            Self::HandlePassing => "handle passing",
-            Self::PeerIdentity => "peer identity",
-            Self::LocalIpc => "local IPC",
-            Self::Durability => "file durability",
-            Self::Gpu => "GPU probe",
-            Self::Service => "user services",
-            Self::Paths => "paths",
-            Self::FileWatch => "file watching",
             Self::PrivateExecution => "protected project execution",
             Self::MountWatch => "mount watching",
         })

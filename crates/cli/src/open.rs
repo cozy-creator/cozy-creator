@@ -44,18 +44,18 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         if project.is_none() {
             document["note"] = json!({ "code": "not_in_a_project", "message": OUTSIDE, "next": ["cozy new <directory>"] });
         }
-        output::document(ctx, &document);
+        output::document(ctx, &document)?;
         return Ok(ExitCode::SUCCESS);
     }
     if project.is_none() {
         output::say(ctx, OUTSIDE);
     }
     match window::open(&url).await {
-        Ok(browser) => output::document(ctx, &json!({ "url": url, "browser": browser })),
+        Ok(browser) => output::document(ctx, &json!({ "url": url, "browser": browser }))?,
         Err(why) => {
             // Never a normal window: the point is that nothing of the project lands in the browser's history or cache.
             output::warn(&format!("no browser with a private window could be started ({why}): open this address in one"));
-            output::document(ctx, &json!({ "url": url }));
+            output::document(ctx, &json!({ "url": url }))?;
         }
     }
     Ok(ExitCode::SUCCESS)

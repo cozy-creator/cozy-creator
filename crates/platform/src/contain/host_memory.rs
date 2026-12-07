@@ -9,12 +9,12 @@ use std::io;
 #[cfg_attr(windows, path = "host_memory_windows.rs")]
 mod sys;
 
-#[cfg(all(target_os = "linux", feature = "seams"))]
+#[cfg(all(target_os = "linux", feature = "seams-core"))]
 pub(crate) use sys::{cgroups, events, number};
 
 /// The memory this process can still allocate now, and the figures that bound it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "seams", derive(serde::Serialize))]
+#[cfg_attr(feature = "seams-core", derive(serde::Serialize))]
 pub struct HostMemory {
     /// Bytes left before the tightest limit on this process's cgroup path, or the host's
     /// available memory when that is tighter. -1: unreadable (never 0).
@@ -69,7 +69,7 @@ pub const STALLED: f32 = 10.0;
 /// and of each limited cgroup v2 on its path (a limit stalls only what is under it). Limit events
 /// are no measure: page cache filling a limit counts one per reclaim. 0 where unreadable.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[cfg_attr(feature = "seams", derive(serde::Serialize))]
+#[cfg_attr(feature = "seams-core", derive(serde::Serialize))]
 pub struct Stall {
     pub some_avg10: f32,
 }
@@ -105,7 +105,7 @@ pub fn read() -> HostMemory {
 /// once across every process that maps it; macOS gives its physical footprint and Windows its
 /// private commit there, with no shared part.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "seams", derive(serde::Serialize))]
+#[cfg_attr(feature = "seams-core", derive(serde::Serialize))]
 pub struct ProcessMemory {
     pub rss: u64,
     pub pss: u64,

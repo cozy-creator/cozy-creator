@@ -208,9 +208,9 @@ pub(crate) async fn create(ctx: &Context, args: New) -> Result<ExitCode, Error> 
     if let Some(view) = view { document["view"] = serde_json::json!(view); }
     if ctx.json {
         if let Some(secret) = recovery_secret { document["recovery_secret"] = secret.into(); }
-        output::document(ctx, &document);
+        output::document(ctx, &document)?;
     } else {
-        output::view(ctx, &document, &["message"]);
+        output::view(ctx, &document, &["message"])?;
         if let Some(view) = document["view"].as_str() { output::say(ctx, &format!("readable view: {}", output::link(ctx, std::path::Path::new(view)))); }
         if let Some(secret) = recovery_secret { vault::show_recovery(ctx, &secret); }
     }

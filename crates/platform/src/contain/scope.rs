@@ -68,16 +68,13 @@ static LIVE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// Killed members an end found stuck in the kernel, until each exits.
 static STUCK: Mutex<Vec<(Birth, Stuck)>> = Mutex::new(Vec::new());
 
-/// Killed processes waited on while they leave, and when any of them last moved.
-static LEAVING: Mutex<Leaving> = Mutex::new(Leaving { members: Vec::new(), moved: None });
+/// Killed processes waited on while they leave, each tracking when it last moved.
+static LEAVING: Mutex<Vec<Member>> = Mutex::new(Vec::new());
+
+type StuckHook = std::sync::Arc<dyn Fn(&Stuck) + Send + Sync>;
 
 /// Told of each process once it is found stuck (TensorD takes its GPUs out of service).
-static ON_STUCK: Mutex<Option<std::sync::Arc<dyn Fn(&Stuck) + Send + Sync>>> = Mutex::new(None);
-
-struct Leaving {
-    members: Vec<Member>,
-    moved: Option<Instant>,
-}
+static ON_STUCK: Mutex<Option<StuckHook>> = Mutex::new(None);
 
 struct Member {
     birth: Birth,
@@ -85,6 +82,8 @@ struct Member {
     /// Its resident bytes when first waited on.
     resident: u64,
     signs: Signs,
+    /// When this member last showed a sign of leaving (or was first waited on).
+    moved: Instant,
 }
 
 /// What moves while a process leaves.
@@ -578,6 +577,8 @@ impl Drop for Scope {
 /// false once a sample passes with every member left stuck in the kernel.
 fn wait_empty(path: &Path, sample: Option<Duration>) -> io::Result<bool> {
     let mut events = File::open(path.join("cgroup.events"))?;
+    let mut last_check = Instant::now();
+    let mut prev_text = String::new();
     loop {
         let mut text = String::new();
         events.rewind()?;
@@ -585,17 +586,43 @@ fn wait_empty(path: &Path, sample: Option<Duration>) -> io::Result<bool> {
         if text.lines().any(|line| line == "populated 0") {
             return Ok(true);
         }
+        let unchanged = !prev_text.is_empty() && text == prev_text;
+        prev_text = text;
         let mut poll = [PollFd::new(&events, PollFlags::PRI)];
         let timeout = sample.map(|sample| Timespec::try_from(sample).map_err(io::Error::other)).transpose()?;
         // Kernfs wakes it when the file changes.
+        let woke = Instant::now();
         match rustix::event::poll(&mut poll, timeout.as_ref()) {
             Ok(0) => {
+                last_check = Instant::now();
                 let births: Vec<Birth> = procs(path)?.into_iter().filter_map(|pid| process_birth(pid).ok()).collect();
                 if all_stuck(&births) {
                     return Ok(false);
                 }
             }
-            Err(Errno::INTR) | Ok(_) => (),
+            Err(Errno::INTR) => (),
+            Ok(_) => {
+                let revents = poll[0].revents();
+                if revents.contains(PollFlags::NVAL) {
+                    return Err(io::Error::from_raw_os_error(libc::EBADF));
+                }
+                // Guard against busy-spinning on POLLERR/POLLHUP (or repeated immediate wakes
+                // when cgroup.events did not change).
+                let error_without_pri = revents.intersects(PollFlags::ERR | PollFlags::HUP)
+                    && !revents.contains(PollFlags::PRI);
+                if error_without_pri || (unchanged && woke.elapsed() < SAMPLE) {
+                    std::thread::sleep(sample.unwrap_or(SAMPLE));
+                }
+                if let Some(interval) = sample
+                    && last_check.elapsed() >= interval
+                {
+                    last_check = Instant::now();
+                    let births: Vec<Birth> = procs(path)?.into_iter().filter_map(|pid| process_birth(pid).ok()).collect();
+                    if all_stuck(&births) {
+                        return Ok(false);
+                    }
+                }
+            }
             Err(error) => return Err(error.into()),
         }
     }
@@ -642,25 +669,32 @@ pub fn all_stuck(births: &[Birth]) -> bool {
         return false;
     }
     let (now, wall) = (Instant::now(), SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64));
-    let mut guard = LEAVING.lock().unwrap();
-    let leaving = &mut *guard;
-    leaving.members.retain(|m| process_birth(m.birth.pid).is_ok_and(|b| b.start_ticks == m.birth.start_ticks) && !threads(m.birth.pid).is_empty());
+    let mut members = LEAVING.lock().unwrap();
+    members.retain(|m| process_birth(m.birth.pid).is_ok_and(|b| b.start_ticks == m.birth.start_ticks) && !threads(m.birth.pid).is_empty());
     for birth in births {
-        if leaving.members.iter().any(|m| m.birth == *birth) {
+        if members.iter().any(|m| m.birth == *birth) {
             continue;
         }
         if let Some(signs) = signs(birth.pid) {
-            leaving.members.push(Member { birth: birth.clone(), killed_unix_ms: wall, resident: resident(birth.pid), signs });
-            leaving.moved = Some(now);
+            members.push(Member { birth: birth.clone(), killed_unix_ms: wall, resident: resident(birth.pid), signs, moved: now });
         }
     }
-    for member in &mut leaving.members {
+    for member in &mut *members {
         if let Some(signs) = signs(member.birth.pid).filter(|signs| *signs != member.signs) {
             member.signs = signs;
-            leaving.moved = Some(now);
+            member.moved = now;
         }
     }
-    let quiet = now.duration_since(leaving.moved.unwrap_or(now));
+    // Evaluate quiet duration only across `births` (this scope's members) so unrelated exiting
+    // scopes cannot reset movement and mask a genuinely stuck D-state process forever.
+    let quiet = births
+        .iter()
+        .map(|birth| members.iter().find(|m| m.birth == *birth).map(|m| now.duration_since(m.moved)))
+        .collect::<Option<Vec<Duration>>>()
+        .and_then(|durations| durations.into_iter().min());
+    let Some(quiet) = quiet else {
+        return false;
+    };
     if quiet < STALL || !births.iter().all(|birth| in_kernel(birth.pid).is_some()) {
         return false;
     }
@@ -670,7 +704,7 @@ pub fn all_stuck(births: &[Birth]) -> bool {
     for birth in fresh {
         let wchan = in_kernel(birth.pid).unwrap_or_default();
         let command = fs::read_to_string(format!("/proc/{}/comm", birth.pid)).unwrap_or_default().trim().to_owned();
-        let member = leaving.members.iter().find(|m| m.birth == *birth);
+        let member = members.iter().find(|m| m.birth == *birth);
         let (since_unix_ms, resident_bytes) = member.map_or((wall, 0), |m| (m.killed_unix_ms, m.resident));
         tracing::warn!(
             "pid {} ({command}) is stuck in the kernel after its kill (D state, {wchan}): no killed process moved for {} s; \
@@ -680,7 +714,7 @@ pub fn all_stuck(births: &[Birth]) -> bool {
         stuck.push((birth.clone(), shown.clone()));
         found.push(shown);
     }
-    drop((stuck, guard));
+    drop((stuck, members));
     let hook = ON_STUCK.lock().unwrap().clone();
     if let Some(hook) = hook {
         found.iter().for_each(|shown| hook(shown));

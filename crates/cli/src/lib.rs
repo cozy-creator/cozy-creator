@@ -125,6 +125,7 @@ pub fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(error) => return usage(error),
     };
+    output::set_json_mode(cli.json);
     let Some(command) = cli.command else {
         return match Cli::command().print_help() {
             Ok(()) => ExitCode::SUCCESS,
