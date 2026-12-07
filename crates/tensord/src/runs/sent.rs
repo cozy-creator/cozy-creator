@@ -323,7 +323,10 @@ fn resume_scope(runs: &Arc<Runs>, project: Option<&str>) -> std::io::Result<()> 
                 runs.prepare_later(&actor, &run, spec)?;
                 continue;
             }
-            Err(error) => crate::journal::Failure::machine(&error.code, error.message),
+            Err(error) => {
+                let error = error.into_inner();
+                crate::journal::Failure::machine(&error.code, error.message)
+            }
         };
         runs.service.engine.end_preparation(&run, crate::journal::Outcome::Failed(failure))?;
     }

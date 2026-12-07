@@ -271,7 +271,7 @@ async fn native_plain_recovery_fixture() {
     // An overlapping public recovery skips an owned operation instead of
     // capturing its old receipt. A second intent at the SAME path survives.
     let serial = staged(&root, "serialized", &created.keybag); save_conversion(&serial).unwrap();
-    let op = operation(&serial.root); let operation_guard = op.lock().unwrap();
+    let operation_guard = operating(&serial.root);
     let writer = try_transition(&serial.root).unwrap();
     let before = fs::read(receipt_path(&serial.root)).unwrap();
     let contender = std::thread::spawn({ let path = serial.root.clone(); move || recover_conversion(&path) });
@@ -319,7 +319,7 @@ async fn native_plain_recovery_fixture() {
     // cleanup. A new storage action cannot overwrite that durable intent.
     let mut unfinished = staged(&root, "unfinished-encrypted", &created.keybag);
     unfinished.plain = None; save_conversion(&unfinished).unwrap();
-    let op = operation(&unfinished.root); let operation_guard = op.lock().unwrap();
+    let operation_guard = operating(&unfinished.root);
     let custody = try_transition(&unfinished.root).unwrap();
     recover_under_guards(&unfinished.root).unwrap();
     let before = fs::read(receipt_path(&unfinished.root)).unwrap();

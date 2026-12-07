@@ -1304,6 +1304,7 @@ impl Machines {
                     // A key the Hub refused (revoked, another account's) reads no rental of this account.
                     (listing.listed_at_ms, listing.rentals) = (None, HashMap::new());
                 }
+                let error = error.into_inner();
                 listing.problem = Some(HubProblem {
                     hub: origin.to_owned(),
                     code: error.cause.unwrap_or(error.code),
@@ -1859,6 +1860,7 @@ fn said(error: &Error) -> String {
 
 /// A refusal as a run's reason.
 pub(crate) fn reason(error: Error) -> Reason {
+    let error = error.into_inner();
     Reason { message: error.message, code: error.code, next: error.next, ..Default::default() }
 }
 

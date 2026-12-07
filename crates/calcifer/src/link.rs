@@ -68,23 +68,30 @@ impl From<Error> for LinkError {
             Error::Refused { status: 404, error } if error.code == "run_not_found" => LinkError::NoRun,
             Error::Refused { status: 404, .. } => LinkError::NotFound,
             Error::Refused { error, .. } if error.code == "machine_released" => {
-                LinkError::Released(error.message)
+                LinkError::Released(error.into_message())
             }
             // The key is admitted: authorizing it again changes nothing.
-            Error::Refused { status: 401, error } if error.code == "machine_clock" => LinkError::Refused {
-                code: error.code,
-                message: error.message,
-                remedy: error.remedy,
-                next: error.next,
-            },
-            Error::Refused { status: 401, error } => LinkError::Unauthorized(error.message),
-            Error::Refused { status, error } if status < 500 => LinkError::Refused {
-                code: error.code,
-                message: error.message,
-                remedy: error.remedy,
-                next: error.next,
-            },
+            Error::Refused { status: 401, error } if error.code == "machine_clock" => {
+                let error = error.into_inner();
+                LinkError::Refused {
+                    code: error.code,
+                    message: error.message,
+                    remedy: error.remedy,
+                    next: error.next,
+                }
+            }
+            Error::Refused { status: 401, error } => LinkError::Unauthorized(error.into_message()),
+            Error::Refused { status, error } if status < 500 => {
+                let error = error.into_inner();
+                LinkError::Refused {
+                    code: error.code,
+                    message: error.message,
+                    remedy: error.remedy,
+                    next: error.next,
+                }
+            }
             Error::Refused { error, .. } if error.kind == api::error::Kind::Internal => {
+                let error = error.into_inner();
                 LinkError::Broken { code: error.code, message: error.message }
             }
             Error::Refused { error, .. } => {

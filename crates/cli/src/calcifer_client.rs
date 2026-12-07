@@ -516,7 +516,10 @@ impl Client {
                     output::warn(&said);
                     tokio::time::sleep(wait).await;
                 }
-                None => return Err(Error { message: backoff.spent(&cut.message), ..cut }),
+                None => {
+                    let message = backoff.spent(&cut.message);
+                    return Err(cut.with_message(message));
+                }
             }
         }
     }
@@ -1027,7 +1030,7 @@ impl Client {
                     let stated = answer.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()?.parse().ok());
                     // Not a typed refusal (a HEAD's carries no body): not now.
                     let refusal = match envelope(answer).await {
-                        untyped if untyped.code == UNTYPED => Error::new(Kind::Unavailable, "calcifer_unavailable", untyped.message),
+                        untyped if untyped.code == UNTYPED => Error::new(Kind::Unavailable, "calcifer_unavailable", untyped.into_message()),
                         refusal => refusal,
                     };
                     let restarting = refusal.code == STOPPING;
@@ -1054,7 +1057,7 @@ impl Client {
                 }
                 None => {
                     let message = backoff.spent(why);
-                    return Err(Error { message, ..error });
+                    return Err(error.with_message(message));
                 }
             }
         }

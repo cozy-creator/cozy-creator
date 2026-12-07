@@ -522,7 +522,7 @@ async fn shutdown_after_signal(api: Arc<Api>) {
         if reported.as_ref().is_none_or(|(code, at)| code != &error.code || at.elapsed() >= Duration::from_secs(5)) {
             info!(code = %error.code, elapsed_ms = began.elapsed().as_millis() as u64,
                 "SIGTERM: waiting for encrypted views to close");
-            reported = Some((error.code, Instant::now()));
+            reported = Some((error.into_code(), Instant::now()));
         }
         tokio::select! {
             () = api.stopped() => return,

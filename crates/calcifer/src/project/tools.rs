@@ -115,7 +115,7 @@ pub(crate) fn film_off(fields: &Map<String, Value>, reads: &[ReadNow], lock: &Lo
 
 /// ffprobe's answer when the file at `path` isn't a video it reads.
 pub(crate) fn unread(ffprobe: &Path, path: &Path) -> Option<String> {
-    probe(ffprobe, path, false).err().map(|error| error.message)
+    probe(ffprobe, path, false).err().map(|error| error.into_message())
 }
 
 /// A clip a cut goes without: why, in the words its closing line and `status` use, and what was said of it, for its warning.
@@ -140,7 +140,7 @@ pub(crate) fn unreadable(ffprobe: &Path, pieces: &[Piece]) -> Result<Vec<LeftOut
         left.push(match probe(ffprobe, &piece.path, false) {
             Ok(_) => LeftOut::new(piece, "it isn't a video", format!("{} isn't a video a cut can use (mp4, mov, m4v, webm or mkv)", piece.path.display())),
             Err(error) if error.code == TOOL_WONT_START => return Err(error),
-            Err(error) => LeftOut::new(piece, FFPROBE_CANT, error.message),
+            Err(error) => LeftOut::new(piece, FFPROBE_CANT, error.into_message()),
         });
     }
     Ok(left)
@@ -152,7 +152,7 @@ fn fails_alone(ffmpeg: &Path, ffprobe: &Path, piece: &Piece, canvas: &Canvas) ->
     let probed = match probe(ffprobe, &piece.path, false) {
         Ok(probed) => probed,
         Err(error) if error.code == TOOL_WONT_START => return Err(error),
-        Err(error) => return Ok(Some(LeftOut::new(piece, FFPROBE_CANT, error.message))),
+        Err(error) => return Ok(Some(LeftOut::new(piece, FFPROBE_CANT, error.into_message()))),
     };
     let fps = canvas.fps;
     let (start, end) = piece.frames(fps).unwrap_or((0, probed.frames));

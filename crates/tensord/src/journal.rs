@@ -1391,22 +1391,22 @@ impl Journal {
     /// `objects` (tree members, a local source) and keeping its `spec` (empty: none) until its
     /// preparation ends, for a restart to prepare it again. Each answers the run, and whether it
     /// is new; an id that names another spec or an update, or is invalid, is refused alone.
-    /// Unless `synced`, its commit doesn't wait for the disk: what a crash loses of it is sent again (a list's items, cl-1123).
+    /// Unless `synced`, its commit uses WAL `NORMAL` instead of `FULL` (never `OFF` on a durable DB),
+    /// skipping per-commit fsync without risking OS-crash DB corruption (cl-1123).
     pub(crate) fn accept_runs(&mut self, actor: &str, runs: Vec<Accepting<'_>>, synced: bool) -> io::Result<Vec<io::Result<(Execution, bool)>>> {
-        if !synced {
-            self.connection.pragma_update(None, "synchronous", "OFF").map_err(db_error)?;
+        if !synced && self.synchronous != "OFF" {
+            let guard = SynchronousGuard::set(&mut self.connection, "NORMAL", self.synchronous)?;
+            let accepted = Self::accept_now(guard.connection, actor, runs, synced);
+            guard.restore()?;
+            accepted
+        } else {
+            Self::accept_now(&mut self.connection, actor, runs, synced)
         }
-        let accepted = self.accept_now(actor, runs, synced);
-        if !synced {
-            self.connection.pragma_update(None, "synchronous", self.synchronous).map_err(db_error)?;
-        }
-        accepted
     }
 
-    fn accept_now(&mut self, actor: &str, runs: Vec<Accepting<'_>>, synced: bool) -> io::Result<Vec<io::Result<(Execution, bool)>>> {
+    fn accept_now(connection: &mut Connection, actor: &str, runs: Vec<Accepting<'_>>, synced: bool) -> io::Result<Vec<io::Result<(Execution, bool)>>> {
         let began = std::time::Instant::now();
-        let tx = self
-            .connection
+        let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         let (begun, count) = (began.elapsed(), runs.len());
@@ -2916,4 +2916,65 @@ fn update_run_reserved(connection: &Connection, actor: &str, id: &str) -> io::Re
 
 fn is_zero(value: &u32) -> bool {
     *value == 0
+}
+
+/// Temporarily adjusts `PRAGMA synchronous` on a live connection and unconditionally restores it on
+/// drop (even if the body panics).
+struct SynchronousGuard<'a> {
+    connection: &'a mut Connection,
+    restore: Option<&'static str>,
+}
+
+impl<'a> SynchronousGuard<'a> {
+    fn set(connection: &'a mut Connection, temporary: &'static str, restore: &'static str) -> io::Result<Self> {
+        connection.pragma_update(None, "synchronous", temporary).map_err(db_error)?;
+        Ok(Self { connection, restore: Some(restore) })
+    }
+
+    fn restore(mut self) -> io::Result<()> {
+        if let Some(level) = self.restore.take() {
+            self.connection.pragma_update(None, "synchronous", level).map_err(db_error)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SynchronousGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(level) = self.restore.take() {
+            let _ = self.connection.pragma_update(None, "synchronous", level);
+        }
+    }
+}
+
+#[cfg(test)]
+mod synchronous_guard_tests {
+    use super::*;
+
+    fn synchronous_level(conn: &Connection) -> i64 {
+        conn.pragma_query_value(None, "synchronous", |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn unsynced_guard_uses_normal_and_restores_on_panic() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "synchronous", "FULL").unwrap();
+        // SQLite PRAGMA synchronous: 0 = OFF, 1 = NORMAL, 2 = FULL.
+        assert_eq!(synchronous_level(&conn), 2);
+
+        {
+            let guard = SynchronousGuard::set(&mut conn, "NORMAL", "FULL").unwrap();
+            assert_eq!(synchronous_level(guard.connection), 1);
+            guard.restore().unwrap();
+        }
+        assert_eq!(synchronous_level(&conn), 2);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let guard = SynchronousGuard::set(&mut conn, "NORMAL", "FULL").unwrap();
+            assert_eq!(synchronous_level(guard.connection), 1);
+            panic!("simulated failure while synchronous = NORMAL");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(synchronous_level(&conn), 2, "Drop must restore PRAGMA synchronous = FULL after panic");
+    }
 }

@@ -627,12 +627,16 @@ impl Calcifer {
         let json = |value: &serde_json::Value| v1::Json::parse(value.to_string()).ok();
         let outcome = match end {
             Ok(result) => v1::Outcome { status: "succeeded".into(), result: json(&result), ..Default::default() },
-            Err(error) => v1::Outcome {
-                status: if error.code == "canceled" { "canceled" } else { "failed" }.into(),
-                result: json(&serde_json::json!({ "error": error })),
-                reason: Some(Reason { code: error.code, message: error.message, next: error.next, origin: "calcifer".into(), ..Default::default() }),
-                ..Default::default()
-            },
+            Err(error) => {
+                let result = json(&serde_json::json!({ "error": error }));
+                let error = error.into_inner();
+                v1::Outcome {
+                    status: if error.code == "canceled" { "canceled" } else { "failed" }.into(),
+                    result,
+                    reason: Some(Reason { code: error.code, message: error.message, next: error.next, origin: "calcifer".into(), ..Default::default() }),
+                    ..Default::default()
+                }
+            }
         };
         match self.with_run_store(id.as_str(), |store| store.settle(id.as_str(), &outcome, 0)) {
             Ok(events) => self.publish(id, events),
@@ -1257,7 +1261,7 @@ impl Calcifer {
         let hub = (!submit.hub.is_empty())
             .then(|| Origin::parse(&submit.hub))
             .transpose()
-            .map_err(|e| Error::Invalid(e.message))?;
+            .map_err(|e| Error::Invalid(e.into_message()))?;
         let new = NewRun {
             project: submit.project.clone(),
             id: RunId::mint(random()),
@@ -2172,7 +2176,7 @@ impl Calcifer {
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
             let _driving = me.driving(&id);
-            let scope=match me.run_scope(id.as_str()) { Ok(scope)=>scope,Err(error)=>{ let _=me.fail(&id,Reason {code:error.code,message:error.message,..Default::default()}); me.driver_done(&id); return; } };
+            let scope=match me.run_scope(id.as_str()) { Ok(scope)=>scope,Err(error)=>{ let error=error.into_inner(); let _=me.fail(&id,Reason {code:error.code,message:error.message,..Default::default()}); me.driver_done(&id); return; } };
             private_io::context(scope,me.follow_to_end(&id,&wake)).await;
             lock(&me.live).remove(&id);
             me.hand_on(&id).await;
@@ -2306,6 +2310,7 @@ impl Calcifer {
                     // machines that can (cl-1132). One named to this computer is refused at once, saying why (cl-977).
                     self.requeue(id, &format!("this computer's machine can't start ({})", e.message), true);
                 } else {
+                    let e = e.into_inner();
                     let reason = Reason { code: e.code, message: e.message, next: e.next, ..Default::default() };
                     match self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason)) {
                         Ok(events) => self.publish(id, events),
@@ -2433,6 +2438,7 @@ impl Calcifer {
                     }
                     // Nothing published it may move to (cl-1254): refused once, in that line, with nothing to type.
                     Err(e) if crate::machines::Machines::unpublished(&e) => {
+                        let e = e.into_inner();
                         let reason = Reason { code: e.code, message: e.message, ..Default::default() };
                         match self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason)) {
                             Ok(events) => self.publish(id, events),
@@ -2442,7 +2448,7 @@ impl Calcifer {
                     }
                     // Not known yet (booting, its status unread, a link down): asked again once it says more.
                     Err(e) => {
-                        self.waiting(id, e.message);
+                        self.waiting(id, e.into_message());
                         pause.wait(wake, Some(&mut settled)).await;
                         continue;
                     }
@@ -2613,7 +2619,7 @@ impl Calcifer {
             Some(endpoint) => match &entry.link {
                 Some((linked, link)) if linked == endpoint => Some(link.clone()),
                 _ => {
-                    let key = machines::signer(&row.key).map_err(|e| e.message)?;
+                    let key = machines::signer(&row.key).map_err(|e| e.into_message())?;
                     let link = Link::new(endpoint, key).map_err(|e| e.to_string())?;
                     entry.link = Some((endpoint.clone(), link.clone()));
                     Some(link)
@@ -2643,9 +2649,12 @@ impl Calcifer {
             }
         };
         let private = match project_scope {
-            Some((id, root)) => Some(private_io::execution_link(&id, &root, machine, link).await.map_err(|error| Stop::Refused(Reason {
-                code: error.code, message: error.message, origin: "project_execution".into(), ..Default::default()
-            }))?),
+            Some((id, root)) => Some(private_io::execution_link(&id, &root, machine, link).await.map_err(|error| {
+                let error = error.into_inner();
+                Stop::Refused(Reason {
+                    code: error.code, message: error.message, origin: "project_execution".into(), ..Default::default()
+                })
+            })?),
             None => None,
         };
         let link = private.as_ref().unwrap_or(link);
@@ -2766,17 +2775,23 @@ impl Calcifer {
         mut carried: Vec<v1::CarriedObject>,
     ) -> Result<Option<(v1::RunState, Option<link::Live<v1::RunEvent>>)>, Stop> {
         let mut sent = vec![];
-        let own_scope = if machine == "local" { private_io::of_output(&run.out_dir).map_err(|error| Stop::Refused(Reason {
-            code: error.code, message: error.message, origin: "private_storage".into(), ..Default::default()
-        }))?.map(|scope| scope.storage.project_id) } else { None };
+        let own_scope = if machine == "local" { private_io::of_output(&run.out_dir).map_err(|error| {
+            let error = error.into_inner();
+            Stop::Refused(Reason {
+                code: error.code, message: error.message, origin: "private_storage".into(), ..Default::default()
+            })
+        })?.map(|scope| scope.storage.project_id) } else { None };
         for row in self.with_run_store(run.id.as_str(), |store| store.batched(run.id.as_str()))? {
             let own = row.id == run.id;
             if machine == "local" {
                 let candidate = match private_io::of_output(&row.out_dir) {
                     Ok(scope) => scope.map(|scope| scope.storage.project_id),
-                    Err(error) if own => return Err(Stop::Refused(Reason {
-                        code: error.code, message: error.message, origin: "private_storage".into(), ..Default::default()
-                    })),
+                    Err(error) if own => {
+                        let error = error.into_inner();
+                        return Err(Stop::Refused(Reason {
+                            code: error.code, message: error.message, origin: "private_storage".into(), ..Default::default()
+                        }));
+                    }
                     // A different project's unavailable view must neither spill into this
                     // batch nor prevent an unrelated authorized batch from progressing.
                     Err(_) => continue,
@@ -3340,7 +3355,7 @@ impl Calcifer {
         let encrypted = project.is_some_and(|(_, root)| crate::project::vault::encrypted_within(root));
         let base = self.ahead_link(machine, encrypted)?;
         let link = match project {
-            Some((id, root)) => private_io::execution_link(id, root, machine, &base).await.map_err(|e| e.message)?,
+            Some((id, root)) => private_io::execution_link(id, root, machine, &base).await.map_err(|e| e.into_message())?,
             None => base,
         };
         let digests: Vec<Digest> = inputs.iter().map(|input| input.digest).collect();

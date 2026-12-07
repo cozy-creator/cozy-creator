@@ -164,7 +164,7 @@ async fn known_projects(calcifer: &crate::calcifer_client::Client) -> Result<Vec
 
 /// A locked scope is reported transiently, without rebuilding an outside run mapping.
 fn continue_list(out: &mut RunList, error: Error) -> RunList {
-    out.unreadable.push(error.message);
+    out.unreadable.push(error.into_message());
     RunList { runs: vec![], older: 0, machine: None, unreadable: vec![], others: vec![] }
 }
 

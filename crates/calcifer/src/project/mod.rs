@@ -887,7 +887,7 @@ pub(crate) fn measured(tools: &FsPath, path: &FsPath, media_type: &str) -> Optio
 /// A run's output, landed at `dest`, kept in its project's `files/` and listed there. An operation's run takes its files off the
 /// list when it lands them on its version. Answers the file's path, and what to say if its project couldn't list it.
 pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(PathBuf, Option<String>), String> {
-    let physical = vault::resolve_path(project).map_err(|error| error.message)?;
+    let physical = vault::resolve_path(project).map_err(|error| error.into_message())?;
     let project = physical.as_path();
     let output = match made.index {
         0 => made.output.to_owned(),
@@ -896,7 +896,7 @@ pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(
     let row = folder::RunFile { run: made.run, run_id: Some(made.run_id.clone()), function: made.target.to_owned(), output, sha256: made.digest.to_owned(), ..Default::default() };
     let folder = Folder::at(project);
     let take = folder.take_run(made.run_id);
-    let (kept, unlisted) = folder.adopt(dest, made.digest, row, made.measured, take).map_err(|e| e.message)?;
+    let (kept, unlisted) = folder.adopt(dest, made.digest, row, made.measured, take).map_err(|e| e.into_message())?;
     // The file is in `files/` now. An output that grows reads its next revision whole, with nothing here to extend.
     let _ = std::fs::remove_file(dest);
     let said = unlisted.map(|why| format!("{} is saved in files/, but Cozy couldn't add it to the project: {}.", made.output, inner(&why.message)));
@@ -905,8 +905,8 @@ pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(
 
 /// An output its machine keeps, in its project's lock.
 pub(crate) fn stays(project: &FsPath, sha256: &str, machine: &str, length: u64) -> Result<(), String> {
-    let physical = vault::resolve_path(project).map_err(|error| error.message)?;
-    Folder::at(&physical).stays(sha256, machine, length).map_err(|e| e.message)
+    let physical = vault::resolve_path(project).map_err(|error| error.into_message())?;
+    Folder::at(&physical).stays(sha256, machine, length).map_err(|e| e.into_message())
 }
 
 /// The files the lock of the project at `root` says stay on `local` and its folder lacks (cl-1003): what the legacy cut holds in this
@@ -3101,26 +3101,28 @@ async fn render_quotes(
 /// `new[:sku]` at the price its asker agreed (`render_quotes`), the one rental for all it sends is kept with its ask as its quote placed
 /// it, and its walk orders it once the ask is committed (cl-1066): nothing is bought for a render that never begins.
 async fn render(api: &Arc<Api>, id: &str, asked: Runs) -> Result<Asked, Refusal> {
-    let (agreed, names) = (asked.agreed, asked.names.join(" "));
-    let mut plan = planned(api, id, asked).await?;
-    if let [On::New(sku)] = plan.ask.target.on.clone().as_slice() {
-        let jobs = plan.jobs(api).await.map_err(Refusal)?;
-        if jobs.is_empty() {
-            // What sends nothing to a machine rents nothing, and is asked of no machine that could.
-            plan.goes(vec![On::Machine("local".into())]);
-        } else {
-            let Some(agreed) = agreed else {
-                let said = "A render that rents a machine needs the price you agreed to.";
-                return Err(Refusal(Error::new(Kind::Usage, "quote_unagreed", said).next(format!("cozy render {names} --on {}", On::New(sku.clone())))));
-            };
-            let order = api.machines.render_order(&plan.ask.target.hub, sku.as_deref(), &jobs, agreed).await.map_err(Refusal)?;
-            let card = order.sku.replace(['-', '_'], " ").to_uppercase();
-            let message = format!("Renting {card} for this render: it renders there once it's up.");
-            plan.lines.push(Said { level: NoteLevel::Info, message, names: vec![] });
-            plan.ask.order = Some(order);
+    Box::pin(async move {
+        let (agreed, names) = (asked.agreed, asked.names.join(" "));
+        let mut plan = planned(api, id, asked).await?;
+        if let [On::New(sku)] = plan.ask.target.on.clone().as_slice() {
+            let jobs = plan.jobs(api).await.map_err(Refusal)?;
+            if jobs.is_empty() {
+                // What sends nothing to a machine rents nothing, and is asked of no machine that could.
+                plan.goes(vec![On::Machine("local".into())]);
+            } else {
+                let Some(agreed) = agreed else {
+                    let said = "A render that rents a machine needs the price you agreed to.";
+                    return Err(Refusal(Error::new(Kind::Usage, "quote_unagreed", said).next(format!("cozy render {names} --on {}", On::New(sku.clone())))));
+                };
+                let order = api.machines.render_order(&plan.ask.target.hub, sku.as_deref(), &jobs, agreed).await.map_err(Refusal)?;
+                let card = order.sku.replace(['-', '_'], " ").to_uppercase();
+                let message = format!("Renting {card} for this render: it renders there once it's up.");
+                plan.lines.push(Said { level: NoteLevel::Info, message, names: vec![] });
+                plan.ask.order = Some(order);
+            }
         }
-    }
-    begin(api, plan)
+        begin(api, plan)
+    }).await
 }
 
 /// The key render `ask` of project `project` orders its rental under (cl-1066): the same order across retries and restarts, digested so
@@ -3861,7 +3863,7 @@ async fn settle(api: &Arc<Api>, project: &Arc<Project>) -> Vec<String> {
     };
     let (doc, lock, stand) = match read() {
         Ok(read) => read,
-        Err(error) => return vec![error.message],
+        Err(error) => return vec![error.into_message()],
     };
     for i in (0..doc.assets.len()).filter(|&i| doc.tool(i) == Some(Tool::Cut)) {
         walker.film_follows(&doc, &stand, &lock, i).await;
@@ -4301,6 +4303,7 @@ impl Walk {
         let what = missed.names.iter().cloned().collect::<Vec<_>>().join(" ");
         let on = missed.on.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
         let on = if on.is_empty() { String::new() } else { format!(" --on {on}") };
+        let first = first.into_inner();
         let mut error = Error::new(first.kind, "render_incomplete", said).cause(first.code);
         if !what.is_empty() {
             error = error.next(format!("cozy render {what}{on}"));
@@ -4598,7 +4601,8 @@ impl Walk {
             }
             // This computer with no network tells nothing of its machine, and its job is never failed for it: it goes when the network does.
             if !(self.elsewhere() && !self.host.online().await) {
-                return Err(Error { message: backoff.spent(&e.message), ..e });
+                let message = backoff.spent(&e.message);
+                return Err(e.with_message(message));
             }
             if !std::mem::replace(&mut said, true) {
                 self.say(Told::Warning { message: format!("{}. This computer is offline, so the render will carry on once it's back online.", inner(&e.message)), name: None });
@@ -6103,8 +6107,8 @@ impl Walk {
             return Ok(());
         }
         let home = self.host.home();
-        let scope = crate::private_io::of_path(&self.project.folder.dir).map_err(|e| e.message)?;
-        let dir = crate::private_io::cache(scope.as_ref(), home.root().join("cache").join("clips"), "clips").map_err(|e| e.message)?;
+        let scope = crate::private_io::of_path(&self.project.folder.dir).map_err(|e| e.into_message())?;
+        let dir = crate::private_io::cache(scope.as_ref(), home.root().join("cache").join("clips"), "clips").map_err(|e| e.into_message())?;
         let clips = crate::runs::clip::Clips { dir, home: home.clone() };
         let mut cut = vec![];
         for range in &bound.cuts {
@@ -6114,17 +6118,17 @@ impl Walk {
                 return Err(format!("to cut a range of {}, Cozy needs it on this computer and measured. Open the project in the browser to download it", folder::prefix_of(&range.source)));
             }
             let mut notes = vec![];
-            let ffmpeg = clips.ffmpeg().await.map_err(|e| e.message)?;
-            let access = vault::admit_work(&self.project).await.map_err(|e| e.message)?;
-            let made = clips.cut(&range.range.to_string(), &path, range.range, file.fps, &mut notes, ffmpeg, access).await.map_err(|e| e.message)?;
+            let ffmpeg = clips.ffmpeg().await.map_err(|e| e.into_message())?;
+            let access = vault::admit_work(&self.project).await.map_err(|e| e.into_message())?;
+            let made = clips.cut(&range.range.to_string(), &path, range.range, file.fps, &mut notes, ffmpeg, access).await.map_err(|e| e.into_message())?;
             notes.into_iter().filter(|note| note.level == api::calcifer::NoteLevel::Warning).for_each(|note| self.say(Told::Warning { message: note.message, name: None }));
             let clip = made.clip.clone();
-            let access = vault::admit_work(&self.project).await.map_err(|e| e.message)?;
+            let access = vault::admit_work(&self.project).await.map_err(|e| e.into_message())?;
             let sha256 = tokio::task::spawn_blocking(move || {
                 // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
                 let _access = access.here();
                 folder::hash(&clip)
-            }).await.map_err(|e| e.to_string())?.map_err(|e| e.message)?;
+            }).await.map_err(|e| e.to_string())?.map_err(|e| e.into_message())?;
             self.clips.lock().expect("clips lock").insert(sha256.clone(), made.clip);
             cut.push(sha256);
         }
@@ -6157,7 +6161,10 @@ impl Walk {
         let renderer = package.maker()?.ok_or_else(|| cannot(&asset.name, "its tool has no function to run".into()))?;
         let (on, hub) = (pending.target.on.clone(), pending.target.hub.clone());
         let name = asset.name.clone();
-        let named = |e: Error| Error { message: format!("{name}: {}", e.message), ..e };
+        let named = |e: Error| {
+            let message = format!("{name}: {}", e.message);
+            e.with_message(message)
+        };
         if let Some(seed) = pending.version.seed.filter(|_| renderer.accepts.contains("seed")) {
             payload.insert("seed".into(), json!(seed));
         }

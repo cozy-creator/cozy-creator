@@ -843,7 +843,7 @@ async fn put(
     prepare: Option<Vec<(String, v1::Predicted)>>,
 ) -> Result<(), String> {
     let began = std::time::Instant::now();
-    let (_, link) = machines.linked(machine).map_err(|e| e.message)?;
+    let (_, link) = machines.linked(machine).map_err(|e| e.into_message())?;
     let mut access: HashMap<String, (Option<v1::HubAccess>, Option<String>)> = HashMap::new();
     for hub in hubs {
         if access.contains_key(&hub) {

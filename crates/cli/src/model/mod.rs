@@ -231,7 +231,7 @@ fn local_alias(text: &str) -> Result<String, String> {
         Some(_) => return Err("Use a local name; installing does not create a Hub model".into()),
         None => text,
     };
-    let model_id = api::model_ref::ModelId::parse(&format!("local/{name}")).map_err(|error| error.message)?;
+    let model_id = api::model_ref::ModelId::parse(&format!("local/{name}")).map_err(|error| error.into_message())?;
     Ok(model_id.to_string())
 }
 

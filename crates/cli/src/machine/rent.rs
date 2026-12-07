@@ -428,7 +428,7 @@ async fn stopped() {
 /// and how to find and end it.
 fn unfollowed(ctx: &Context, machine: &Machine, lost: Option<Error>) -> Followed {
     let name = machine.handle();
-    let why = lost.map(|e| e.message);
+    let why = lost.map(|e| e.into_message());
     if ctx.json {
         output::ndjson(&serde_json::json!({
             "type": "rental.unfollowed",

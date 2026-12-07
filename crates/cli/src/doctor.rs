@@ -85,6 +85,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         None => match api::calcifer::local_usable("local") {
             Ok(()) => Some("local".to_owned()),
             Err(off) => {
+                let off = off.into_inner();
                 checks.push(Check::ok("machine", [off.message, off.remedy.unwrap_or_default()].join(" ").trim_end().to_owned()));
                 None
             }
@@ -197,7 +198,7 @@ async fn folders(ctx: &Context) -> Vec<Check> {
 async fn calcifer(ctx: &Context) -> Vec<Check> {
     let client = match Client::unconnected(ctx) {
         Ok(client) => client,
-        Err(e) => return vec![Check::bad("calcifer", e.message)],
+        Err(e) => return vec![Check::bad("calcifer", e.into_message())],
     };
     let mut checks = vec![];
     // What it needs, and why.
@@ -429,11 +430,11 @@ fn running(h: &Holder) -> String {
 fn service(ctx: &Context) -> Check {
     let client = match Client::unconnected(ctx) {
         Ok(client) => client,
-        Err(e) => return Check::bad("service", e.message),
+        Err(e) => return Check::bad("service", e.into_message()),
     };
     let (services, spec, ours) = match client.service() {
         Ok(service) => service,
-        Err(e) => return Check::bad("service", e.message),
+        Err(e) => return Check::bad("service", e.into_message()),
     };
     if !services.available() {
         return Check::ok(

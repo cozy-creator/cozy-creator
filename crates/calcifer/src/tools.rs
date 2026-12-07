@@ -20,8 +20,8 @@ pub type Say<'a> = &'a (dyn Fn(&str) + Sync);
 /// What cozy otherwise fetches at its first need, fetched now (`cozy doctor --fix`, which the installers run, cl-1030): each tool and
 /// what it came to, its build or why not. ffmpeg that fails is fetched again at Calcifer's next start; uv at its first need.
 pub async fn prefetch(home: &Home, say: Say<'_>) -> Vec<(&'static str, Result<String, String>)> {
-    let ffmpeg = ffmpeg(home, say).await.map(|found| found.build).map_err(|error| error.message);
-    let uv = uv(home, say).await.map(|path| path.display().to_string()).map_err(|error| error.message);
+    let ffmpeg = ffmpeg(home, say).await.map(|found| found.build).map_err(|error| error.into_message());
+    let uv = uv(home, say).await.map(|path| path.display().to_string()).map_err(|error| error.into_message());
     vec![("ffmpeg", ffmpeg), ("uv", uv)]
 }
 

@@ -219,7 +219,7 @@ fn absent(error: Error, what: &str) -> Error {
         "package_not_found",
         format!("The Hub has no package {what}."),
     )
-    .cause(error.code)
+    .cause(error.into_inner().code)
     .next(format!(
         "cozy package ls {}",
         name.rsplit('/').next().unwrap_or(name)

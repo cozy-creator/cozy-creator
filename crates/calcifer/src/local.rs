@@ -216,7 +216,7 @@ impl Local {
             })
             .map_err(|e| failed(e.to_string()))?;
         let woke = wait.woke.clone();
-        wait._watch = Some(self.watch(move || woke.notify_one()).map_err(|e| failed(e.message))?);
+        wait._watch = Some(self.watch(move || woke.notify_one()).map_err(|e| failed(e.into_message()))?);
         let began = Instant::now();
         let (told, heard) = tokio::sync::oneshot::channel();
         let (judged, root, ready, start_log) = (self.silent.clone(), self.root.clone(), self.ready(), log.clone());
@@ -303,7 +303,7 @@ impl Answer {
     async fn served(&mut self) -> Result<Endpoint, String> {
         loop {
             if served_at(&self.ready) > self.before && held(&self.lock) {
-                return crate::machines::endpoint_of(&self.ready).map_err(|e| e.message);
+                return crate::machines::endpoint_of(&self.ready).map_err(|e| e.into_message());
             }
             match self.exited.lock().unwrap().as_ref() {
                 // Another start holds the root: it serves soon, or lets go.

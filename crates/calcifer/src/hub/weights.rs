@@ -106,7 +106,10 @@ fn folder(path: &Path, digest: Digest) -> Result<Option<Made>, Refusal> {
     let Ok(members) = api::tree::parse(&document) else { return Ok(None) };
     let mut staged = vec![];
     for (name, member) in members {
-        let (path, digest) = held_file(&format!("sha256:{}", member.sha256)).map_err(|Refusal(e)| Refusal(Error { message: format!("{name} of the folder: {}", e.message), ..e }))?;
+        let (path, digest) = held_file(&format!("sha256:{}", member.sha256)).map_err(|Refusal(e)| {
+            let message = format!("{name} of the folder: {}", e.message);
+            Refusal(e.with_message(message))
+        })?;
         staged.push(StagedInput { path, digest, length: member.length });
     }
     let length = document.len() as u64;
