@@ -72,7 +72,7 @@ pub(crate) struct Machines {
     /// Model-source tokens every run carries (`ProviderAccess`), from the config.
     pub(crate) providers: Option<v1::ProviderAccess>,
     pub(crate) seen: Mutex<HashMap<String, Seen>>,
-    watching: Mutex<HashMap<String, (Endpoint, AbortHandle)>>,
+    watching: Mutex<HashMap<String, (Endpoint, Option<u64>, AbortHandle)>>,
     /// What this computer's machine does for each open project's own runs, read in that project's scope (`follow_project`): the
     /// machine's own status never lists it.
     project_activity: Mutex<HashMap<String, Vec<v1::Operation>>>,
@@ -625,7 +625,7 @@ impl Machines {
     /// Records `local` where its TensorD serves when one runs (in-process or external), else
     /// where it last served.
     fn record_local(self: &Arc<Self>) -> Result<(), Error> {
-        if let Some(host) = self.local.in_process() {
+        if let Some((_, host)) = self.local.in_process() {
             let endpoint = Endpoint {
                 worker_id: host.worker_id().to_owned(),
                 address: host.machine().identity(),
@@ -673,11 +673,11 @@ impl Machines {
             return Ok(());
         }
         let key = self.owner_key()?;
-        let on_restart = self.local_restart_hook();
-        let on_idle_stop = self.local_idle_hook();
         let started = self
             .local
-            .start_or_attach(key, on_restart, on_idle_stop)
+            .start_or_attach(key, |generation| {
+                (self.local_restart_hook(generation), self.local_idle_hook(generation))
+            })
             .await
             .inspect_err(|refusal| {
                 if refusal.code == "machine_not_answering" {
@@ -692,14 +692,37 @@ impl Machines {
         }
     }
 
-    fn local_restart_hook(self: &Arc<Self>) -> Arc<dyn Fn(i32) + Send + Sync> {
+    fn local_restart_hook(self: &Arc<Self>, generation: u64) -> Arc<dyn Fn(i32) + Send + Sync> {
         let machines = Arc::downgrade(self);
         Arc::new(move |code| {
             if let Some(me) = machines.upgrade() {
                 let task = me.clone();
                 me.spawn(async move {
-                    tracing::info!(code, "restarting in-process local machine");
-                    task.local_stopped();
+                    if code == tensord::in_process::EXEC_EXIT {
+                        tracing::info!(
+                            code,
+                            generation,
+                            "in-process local machine activated a binary swap; restarting Calcifer on the updated cozy binary"
+                        );
+                        // Never reboot InProcessHost inside the old process (which would commit
+                        // `pending.json` on the old binary). Trigger full Calcifer self-reexec
+                        // via `Api::restart_updated`, or stop local without rebooting when running
+                        // without an API server.
+                        if let Some(api) = task.calcifer.api() {
+                            api.restart_updated().await;
+                        } else {
+                            warn!(
+                                generation,
+                                "binary-swap update requested without a Calcifer API server; stopping local without rebooting the old binary"
+                            );
+                            task.local_stopped_if(Some(generation)).await;
+                        }
+                        return;
+                    }
+                    tracing::info!(code, generation, "restarting in-process local machine");
+                    if !task.local_stopped_if(Some(generation)).await {
+                        return;
+                    }
                     if let Err(e) = task.local_up().await {
                         warn!("restarting in-process local machine: {}", e.message);
                     }
@@ -708,13 +731,13 @@ impl Machines {
         })
     }
 
-    fn local_idle_hook(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+    fn local_idle_hook(self: &Arc<Self>, generation: u64) -> Arc<dyn Fn() + Send + Sync> {
         let machines = Arc::downgrade(self);
         Arc::new(move || {
             if let Some(me) = machines.upgrade() {
                 let task = me.clone();
                 me.spawn(async move {
-                    task.local_exited();
+                    task.local_exited(Some(generation)).await;
                 });
             }
         })
@@ -766,14 +789,26 @@ impl Machines {
         self.named(text)?.ok_or_else(|| not_found(text))
     }
 
-    /// `local`'s TensorD exited (after its idle time, or ended): it is no longer followed, and
-    /// the next use starts it.
-    fn local_stopped(&self) {
-        if let Some((_, task)) = lock(&self.watching).remove("local") {
+    /// Stops `local` (serialized with `local_up()` under `self.local.starting`) only if its
+    /// currently tracked host generation matches `expected_gen`. Returns `false` if a stale
+    /// callback/watcher for an older host raced with a newly booted host.
+    pub(crate) async fn local_stopped_if(self: &Arc<Self>, expected_gen: Option<u64>) -> bool {
+        let _start = self.local.starting.lock().await;
+        let current_gen = self.local.host_generation();
+        match (expected_gen, current_gen) {
+            (Some(expected), Some(current)) if expected == current => {}
+            (Some(_), _) => return false,
+            // An external-mode watcher (`None`) must never tear down a live in-process host.
+            (None, Some(_)) => return false,
+            (None, None) => {}
+        }
+        if let Some((_, _, task)) = lock(&self.watching).remove("local") {
             task.abort();
         }
-        self.local.shutdown();
         self.calcifer.clear_link("local");
+        if !self.local.shutdown_locked(expected_gen).await {
+            return false;
+        }
         {
             let mut seen = lock(&self.seen);
             let seen = seen.entry("local".into()).or_default();
@@ -781,27 +816,26 @@ impl Machines {
         }
         self.calcifer.touch("local");
         self.calcifer.machine_changed();
+        true
     }
 
-    /// `local`'s TensorD exited: while another computer's controller is authorized to use it, it
-    /// starts again at once (after `cozy update`, on the new binary).
-    fn local_exited(self: &Arc<Self>) {
+    /// `local`'s TensorD exited: tears down that exact generation (ignoring stale events from an
+    /// older host), and while another computer's controller is authorized to use it, starts it
+    /// again at once.
+    async fn local_exited(self: &Arc<Self>, expected_gen: Option<u64>) {
         // Stopped broken (cl-977), it starts again at its next use, not at once: each start checks its GPUs again.
         let broken = lock(&self.seen).get("local").and_then(|seen| seen.frame.as_ref()).is_some_and(|frame| frame.broken.is_some());
-        self.local_stopped();
+        if !self.local_stopped_if(expected_gen).await {
+            return;
+        }
         if broken {
             return;
         }
-        // The old joined status/log task was just aborted. Machines owns the wake through readiness,
-        // so canceling that watcher cannot drop its startup mutex while the detached child boots.
-        let me = self.clone();
-        self.spawn(async move {
-            if me.local.authorized()
-                && let Err(e) = me.local_up().await
-            {
-                warn!("starting this computer's machine again for its authorized controllers: {}", e.message);
-            }
-        });
+        if self.local.authorized()
+            && let Err(e) = self.local_up().await
+        {
+            warn!("starting this computer's machine again for its authorized controllers: {}", e.message);
+        }
     }
 
     /// Ends a rental at its Hub (`ending` until the Hub affirms it), or removes an added machine
@@ -1308,16 +1342,19 @@ impl Machines {
             .endpoint
             .clone()
             .filter(|_| row.state != MachineState::Ended);
+        let local_gen = (row.kind == MachineKind::Local)
+            .then(|| self.local.host_generation())
+            .flatten();
         let current = watching.get(&row.name);
-        if current.is_some_and(|(e, task)| Some(e) == endpoint.as_ref() && !task.is_finished()) {
+        if current.is_some_and(|(e, g, task)| Some(e) == endpoint.as_ref() && *g == local_gen && !task.is_finished()) {
             return;
         }
-        if let Some((_, task)) = watching.remove(&row.name) {
+        if let Some((_, _, task)) = watching.remove(&row.name) {
             task.abort();
         }
         if let Some(endpoint) = endpoint {
-            let task = self.spawn(self.clone().follow_status(row.name.clone(), row.kind));
-            watching.insert(row.name.clone(), (endpoint, task));
+            let task = self.spawn(self.clone().follow_status(row.name.clone(), row.kind, local_gen));
+            watching.insert(row.name.clone(), (endpoint, local_gen, task));
         }
     }
 
@@ -1327,7 +1364,7 @@ impl Machines {
         if let Err(e) = self.calcifer.machine_ended(name, reason) {
             warn!(machine = name, "recording its end: {e}");
         }
-        if let Some((_, task)) = lock(&self.watching).remove(name) {
+        if let Some((_, _, task)) = lock(&self.watching).remove(name) {
             task.abort();
         }
         if let Some(seen) = lock(&self.seen).get_mut(name) {
@@ -1342,7 +1379,7 @@ impl Machines {
     /// stream that broke or an answer that is slow. For a rental that is unreachable its Hub is
     /// asked, paced apart, and its word is the only one that ends it. While its Hub says it is
     /// ending only its Hub is read, never the machine, until the Hub says it is gone.
-    async fn follow_status(self: Arc<Self>, name: String, kind: MachineKind) {
+    async fn follow_status(self: Arc<Self>, name: String, kind: MachineKind, local_gen: Option<u64>) {
         let (mut pause, mut hub_pause) = (Duration::ZERO, Duration::ZERO);
         let mut hub_at = tokio::time::Instant::now();
         loop {
@@ -1357,7 +1394,11 @@ impl Machines {
                 let streamed = self.status_frames(&name, &mut pause).await;
                 self.stream_closed(&name);
                 let error = match streamed {
-                    Ok(()) if kind == MachineKind::Local => return self.local_exited(),
+                    Ok(()) if kind == MachineKind::Local => {
+                        let me = self.clone();
+                        self.spawn(async move { me.local_exited(local_gen).await });
+                        return;
+                    }
                     // A rental's word that it released itself is not its end: its Hub's is, as for
                     // any end. Until the Hub affirms it gone it is `ending`, and if this computer
                     // can't ask, it shows why and that it may still bill (`end_failed`).
@@ -1374,7 +1415,9 @@ impl Machines {
                     Err(error) => error,
                 };
                 if kind == MachineKind::Local && !self.local.running() {
-                    return self.local_exited();
+                    let me = self.clone();
+                    self.spawn(async move { me.local_exited(local_gen).await });
+                    return;
                 }
                 if let LinkError::Unreachable(reason) = error {
                     self.unreachable(&name, reason);

@@ -1663,6 +1663,11 @@ impl Calcifer {
         let _ = self.api.set(Arc::downgrade(api));
     }
 
+    /// The HTTP API serving this Calcifer, when hosted by `serve::serve`.
+    pub(crate) fn api(&self) -> Option<Arc<api::Api>> {
+        self.api.get().and_then(Weak::upgrade)
+    }
+
     /// Lets `machines` mint what each send carries to its Hub.
     pub(crate) fn serve_with(&self, machines: &Arc<machines::Machines>) {
         let _ = self.granting.set(Arc::downgrade(machines));

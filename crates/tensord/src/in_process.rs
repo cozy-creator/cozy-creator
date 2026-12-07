@@ -113,6 +113,10 @@ const READ_CHUNK: usize = 64 << 10;
 /// Largest per-object size accepted by `put_objects` (matches `api::http::BATCHED_EACH`).
 const BATCHED_EACH: u64 = 64 << 20;
 
+/// Exit code used by `Updates` when an update swapped the `cozy` binary on disk and requires
+/// re-executing the host process (rather than reloading an in-process local host on the old binary).
+pub const EXEC_EXIT: i32 = crate::machine::binary::EXEC_EXIT;
+
 /// Configuration for booting a local TensorD instance directly inside the Calcifer process
 /// (zero child process, zero loopback HTTP/TLS/SSE/Cozy-Cap for local work).
 pub struct LocalBootOptions {
@@ -157,11 +161,61 @@ pub struct InProcessHost {
     enable_remote_listener: bool,
     runtime: tokio::runtime::Handle,
     reach: Arc<Mutex<Option<String>>>,
-    shutdown: Arc<AtomicBool>,
+    /// Set synchronously as soon as shutdown or idle-stop begins (`is_stopped()`).
+    stopped: Arc<AtomicBool>,
+    /// Serializes full teardown (`shutdown()`) so concurrent callers wait until all threads are
+    /// joined and `agent.lock`/`owner.lock`/`store_claim` are released.
+    torn_down: Mutex<bool>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     remote_listener: Mutex<Option<tokio::task::AbortHandle>>,
     lifecycle_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     locks: Mutex<Option<HeldLocks>>,
+}
+
+/// Ensures `Service::force_stop()` runs if `boot_local` fails after `Service::open()`.
+struct ServiceGuard(Option<Arc<crate::service::Service>>);
+
+impl ServiceGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ServiceGuard {
+    fn drop(&mut self) {
+        if let Some(service) = self.0.take() {
+            let _ = service.force_stop();
+        }
+    }
+}
+
+/// Ensures partial async resources spawned in `boot_local` are cleaned up on error before
+/// `InProcessHost` takes ownership.
+struct AsyncBootGuard {
+    service: Option<Arc<crate::service::Service>>,
+    tasks: Vec<tokio::task::AbortHandle>,
+}
+
+impl AsyncBootGuard {
+    fn new(service: Arc<crate::service::Service>) -> Self {
+        Self { service: Some(service), tasks: Vec::new() }
+    }
+
+    fn take_tasks(mut self) -> Vec<tokio::task::AbortHandle> {
+        self.service = None;
+        std::mem::take(&mut self.tasks)
+    }
+}
+
+impl Drop for AsyncBootGuard {
+    fn drop(&mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+        if let Some(service) = self.service.take() {
+            let _ = service.force_stop();
+        }
+    }
 }
 
 impl InProcessHost {
@@ -253,6 +307,7 @@ impl InProcessHost {
             let cpu_slots = std::thread::available_parallelism()
                 .map_or(1, |cores| (cores.get() / 4).max(1));
             let service = crate::service::Service::open(&engine, &generations, cpu_slots, store.clone())?;
+            let mut service_guard = ServiceGuard(Some(service.clone()));
             crate::objects::restore(&service.engine)?;
             let reclaimer = Arc::downgrade(&service);
             store.on_short(move |incoming| {
@@ -465,6 +520,7 @@ impl InProcessHost {
                 tracing::warn!("Runtime update commit: {error}");
             }
             updates.next(|_| {});
+            service_guard.disarm();
 
             Ok((
                 Arc::new(identity),
@@ -503,9 +559,9 @@ impl InProcessHost {
             locks,
         ) = booted;
 
-        let mut tasks = Vec::new();
+        let mut boot_guard = AsyncBootGuard::new(runs.service.clone());
         if let Some(listener) = webrtc_listener {
-            tasks.push(crate::api::spawn_webrtc(
+            boot_guard.tasks.push(crate::api::spawn_webrtc(
                 identity.clone(),
                 runs.clone(),
                 listener,
@@ -513,7 +569,7 @@ impl InProcessHost {
         }
         // Wake lifecycle whenever authorized keys change.
         let (mut changes, woken) = (keys.subscribe(), runs.service.engine.clone());
-        tasks.push(
+        boot_guard.tasks.push(
             runtime
                 .spawn(async move {
                     while changes.changed().await.is_ok() {
@@ -523,15 +579,15 @@ impl InProcessHost {
                 .abort_handle(),
         );
 
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
         let lifecycle_thread = {
             let lifecycle = identity.lifecycle.clone();
             let engine = runs.service.engine.clone();
-            let shutdown = shutdown.clone();
+            let stopped_flag = stopped.clone();
             let service = runs.service.clone();
             let released = service.clone();
             let parents = service.clone();
-            let stopped = service.clone();
+            let stop_service = service.clone();
             let warm = service;
             let home_for_idle = home_for_host.clone();
             std::thread::Builder::new()
@@ -540,10 +596,10 @@ impl InProcessHost {
                     crate::machine::lifecycle::drive_in_process(
                         lifecycle,
                         engine,
-                        shutdown,
+                        stopped_flag,
                         move || released.release_idle(),
                         move || parents.release_parents(),
-                        move || stopped.stop(),
+                        move || stop_service.stop(),
                         move || {
                             let swapped = crate::machine::binary::launch()
                                 .is_some_and(|launch| launch.swapped());
@@ -560,6 +616,7 @@ impl InProcessHost {
                 })?
         };
 
+        let tasks = boot_guard.take_tasks();
         let machine = InProcessMachine::new(identity, runs, actor_public_key);
         let host = Arc::new(Self {
             machine,
@@ -574,12 +631,14 @@ impl InProcessHost {
             enable_remote_listener,
             runtime,
             reach: Arc::default(),
-            shutdown,
+            stopped,
+            torn_down: Mutex::new(false),
             tasks: Mutex::new(tasks),
             remote_listener: Mutex::default(),
             lifecycle_thread: Mutex::new(Some(lifecycle_thread)),
             locks: Mutex::new(Some(locks)),
         });
+        // If `sync_remote_listener()` fails, dropping `host` runs `InProcessHost::shutdown()`.
         host.sync_remote_listener()?;
         Ok(host)
     }
@@ -657,34 +716,49 @@ impl InProcessHost {
         Ok(())
     }
 
-    /// Whether [`Self::shutdown`] has been initiated.
+    /// Whether shutdown or idle-stop has been initiated for this host.
     pub fn is_stopped(&self) -> bool {
-        self.shutdown.load(Ordering::Acquire)
+        self.stopped.load(Ordering::Acquire)
     }
 
-    /// Cleanly stops this in-process local TensorD instance: aborts auxiliary listeners, stops
-    /// the execution service and executor pool, wakes and joins the idle lifecycle thread, and
-    /// releases `agent.lock`, `owner.lock`, and the TensorFS store claim. Idempotent.
+    /// Cleanly stops this in-process local TensorD instance: marks it stopped, wakes waiters,
+    /// aborts auxiliary listeners, stops the execution service and executor pool, joins both
+    /// `machine-dispatch` and `local-lifecycle`, and releases `agent.lock`, `owner.lock`, and the
+    /// TensorFS store claim. Idempotent; concurrent callers wait until teardown finishes.
     pub fn shutdown(&self) {
-        if self.shutdown.swap(true, Ordering::AcqRel) {
+        self.stopped.store(true, Ordering::Release);
+        self.machine.runs.service.engine.notify_activity();
+        let mut done = self.torn_down.lock().unwrap_or_else(|e| e.into_inner());
+        if *done {
             return;
         }
-        for task in self.tasks.lock().unwrap().drain(..) {
+        for task in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             task.abort();
         }
-        if let Some(remote) = self.remote_listener.lock().unwrap().take() {
+        if let Some(remote) = self
+            .remote_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             remote.abort();
         }
-        *self.reach.lock().unwrap() = None;
+        *self.reach.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Err(error) = self.machine.runs.service.force_stop() {
             tracing::warn!("stopping in-process local machine: {error}");
         }
-        if let Some(handle) = self.lifecycle_thread.lock().unwrap().take() {
+        if let Some(handle) = self
+            .lifecycle_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             if handle.thread().id() != std::thread::current().id() {
                 let _ = handle.join();
             }
         }
-        let _ = self.locks.lock().unwrap().take();
+        let _ = self.locks.lock().unwrap_or_else(|e| e.into_inner()).take();
+        *done = true;
     }
 }
 
@@ -1754,5 +1828,62 @@ mod tests {
         let frame2 = rebooted.machine().status().await.unwrap();
         assert_eq!(frame2.phase, "ready");
         rebooted.shutdown();
+    }
+
+    #[tokio::test]
+    async fn force_stop_wakes_and_joins_dispatch_and_shutdown_releases_locks_after_idle_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let root = dir.path().join("machine-root");
+        let store_dir = dir.path().join("tensorfs-store");
+        let mut config = ::api::config::Config::default();
+        config.machine.root = Some(root.clone());
+        config.machine.store = Some(store_dir);
+        config.machine.visible_devices = Some(String::new());
+        let key = SigningKey::from_bytes(&[13_u8; 32]);
+        let actor_public_key = key.verifying_key().to_bytes();
+
+        let host = InProcessMachine::boot_local(LocalBootOptions {
+            home: home.clone(),
+            config: config.clone(),
+            actor_public_key,
+            enable_webrtc: false,
+            enable_remote_listener: false,
+            on_restart: None,
+            on_idle_stop: None,
+        })
+        .await
+        .unwrap();
+
+        // Simulate `drive_in_process` marking `stopped = true` synchronously before `shutdown()`
+        // runs: `is_stopped()` immediately reads true, yet `shutdown()` MUST still join
+        // `machine-dispatch` + `local-lifecycle` and release `agent.lock`/`owner.lock`/`store_claim`.
+        host.stopped.store(true, Ordering::Release);
+        assert!(host.is_stopped());
+
+        // `agent.lock` is still held until full teardown finishes.
+        let lock_path = root.join("var/lib/cozy/machine/agent.lock");
+        assert!(
+            LockFile::new(&lock_path).try_lock(LockKind::Exclusive).unwrap().is_none(),
+            "agent.lock must stay held until shutdown() completes teardown"
+        );
+
+        let host_a = host.clone();
+        let host_b = host.clone();
+        let (a, b) = tokio::join!(
+            tokio::task::spawn_blocking(move || host_a.shutdown()),
+            tokio::task::spawn_blocking(move || host_b.shutdown()),
+        );
+        a.unwrap();
+        b.unwrap();
+
+        // After shutdown returns, dispatch + lifecycle threads are joined and `agent.lock` is free.
+        assert!(host.lifecycle_thread.lock().unwrap().is_none());
+        assert!(host.locks.lock().unwrap().is_none());
+        assert!(
+            LockFile::new(&lock_path).try_lock(LockKind::Exclusive).unwrap().is_some(),
+            "agent.lock must be released after shutdown()"
+        );
     }
 }

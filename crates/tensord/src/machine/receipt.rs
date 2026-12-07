@@ -149,10 +149,11 @@ fn opened(gpus: &[platform::gpu::Gpu], contexts: bool) -> Result<Vec<Option<plat
         false => std::env::current_exe().map_err(|e| Unopened::Refused(format!("this binary's path: {e}")))?,
     };
     let mut command = std::process::Command::new(program);
-    // `cozy machine probe-gpus` (from `cozy machine serve` or in-process `cozy calcifer`),
-    // or the `tensord` binary's `probe-gpus`.
+    // `cozy machine probe-gpus` (from `cozy machine serve` or in-process `cozy calcifer`,
+    // matching `crates/cozy/src/main.rs` which ignores `--json`), or the `tensord` binary's `probe-gpus`.
     if std::env::args_os()
-        .nth(1)
+        .skip(1)
+        .find(|word| word != "--json")
         .is_some_and(|word| word == "machine" || word == "calcifer")
     {
         command.arg("machine");

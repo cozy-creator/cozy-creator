@@ -6,7 +6,10 @@
 //! after 5 minutes idle and the in-process machine stops after 15 minutes idle until used again.
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -41,13 +44,21 @@ pub(crate) enum StartedLocal {
     External(Endpoint),
 }
 
+struct HostSlot {
+    generation: u64,
+    host: Arc<InProcessHost>,
+}
+
 pub(crate) struct Local {
     root: PathBuf,
     home: Home,
     config: config::Config,
     pub(crate) starting: tokio::sync::Mutex<()>,
-    /// Live in-process TensorD host when Calcifer hosts `local` directly inside this process.
-    hosted: Mutex<Option<Arc<InProcessHost>>>,
+    next_generation: AtomicU64,
+    /// Live or shutting-down in-process TensorD host. Remains populated until `host.shutdown()`
+    /// finishes releasing `agent.lock`, so `external_running()` never misclassifies our own
+    /// shutting-down host as an external `cozy machine serve`.
+    hosted: Mutex<Option<HostSlot>>,
 }
 
 impl Local {
@@ -57,6 +68,7 @@ impl Local {
             home: home.clone(),
             config: config.clone(),
             starting: tokio::sync::Mutex::new(()),
+            next_generation: AtomicU64::new(1),
             hosted: Mutex::default(),
         }
     }
@@ -78,25 +90,36 @@ impl Local {
         self.root.join("var/lib/cozy/machine/start.log")
     }
 
-    /// Returns the live in-process TensorD host if one is running inside Calcifer.
-    pub(crate) fn in_process(&self) -> Option<Arc<InProcessHost>> {
-        let mut hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
-        if hosted.as_ref().is_some_and(|host| host.is_stopped()) {
-            *hosted = None;
-        }
-        hosted.clone()
+    /// Returns the live in-process TensorD host and its monotonic generation if one is running
+    /// inside Calcifer (not stopped). Does NOT clear `self.hosted` on a stopped host; cleanup
+    /// clears `self.hosted` only after `agent.lock` is released.
+    pub(crate) fn in_process(&self) -> Option<(u64, Arc<InProcessHost>)> {
+        let hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
+        hosted
+            .as_ref()
+            .filter(|slot| !slot.host.is_stopped())
+            .map(|slot| (slot.generation, slot.host.clone()))
     }
 
-    /// Whether an external `cozy machine serve` process (not this Calcifer's in-process host)
-    /// currently holds this computer's machine root.
+    /// The generation of the currently tracked in-process host (live or shutting down), if any.
+    pub(crate) fn host_generation(&self) -> Option<u64> {
+        self.hosted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|slot| slot.generation)
+    }
+
+    /// Whether an external `cozy machine serve` process (not this Calcifer's live or shutting-down
+    /// in-process host) currently holds this computer's machine root.
     pub(crate) fn external_running(&self) -> bool {
-        self.in_process().is_none() && held(&self.lock())
+        self.hosted.lock().unwrap_or_else(|e| e.into_inner()).is_none() && held(&self.lock())
     }
 
-    /// Whether this computer's machine is currently running (either hosted in-process inside
+    /// Whether this computer's machine is currently running (either hosted live in-process inside
     /// Calcifer or externally holding `agent.lock`).
     pub(crate) fn running(&self) -> bool {
-        self.in_process().is_some() || held(&self.lock())
+        self.in_process().is_some() || self.external_running()
     }
 
     /// Where an externally running TensorD serves, as its `api-ready.json` says.
@@ -108,7 +131,7 @@ impl Local {
     /// optional remote listener when hosted in-process, else from an external TensorD's
     /// `api-ready.json`. None when purely local / loopback or stopped.
     pub(crate) fn reach(&self) -> Option<String> {
-        if let Some(host) = self.in_process() {
+        if let Some((_, host)) = self.in_process() {
             return host.reach();
         }
         #[derive(serde::Deserialize)]
@@ -175,10 +198,26 @@ impl Local {
     pub(crate) async fn start_or_attach(
         &self,
         key: PathBuf,
-        on_restart: Arc<dyn Fn(i32) + Send + Sync>,
-        on_idle_stop: Arc<dyn Fn() + Send + Sync>,
+        make_hooks: impl FnOnce(u64) -> (Arc<dyn Fn(i32) + Send + Sync>, Arc<dyn Fn() + Send + Sync>),
     ) -> Result<StartedLocal, Error> {
-        if let Some(host) = self.in_process() {
+        // Finish tearing down any previously idle-stopped host first so its `agent.lock` is
+        // cleanly released before checking `external_running()` or booting a new host.
+        let stale = {
+            let hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
+            hosted
+                .as_ref()
+                .filter(|slot| slot.host.is_stopped())
+                .map(|slot| slot.host.clone())
+        };
+        if let Some(host) = stale {
+            let stopping = host.clone();
+            let _ = tokio::task::spawn_blocking(move || stopping.shutdown()).await;
+            let mut hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
+            if hosted.as_ref().is_some_and(|slot| Arc::ptr_eq(&slot.host, &host)) {
+                *hosted = None;
+            }
+        }
+        if let Some((_, host)) = self.in_process() {
             return Ok(StartedLocal::InProcess {
                 endpoint: endpoint_of_host(&host),
                 machine: host.machine(),
@@ -197,6 +236,8 @@ impl Local {
             ));
         }
         let actor_public_key = crate::machines::signer(&key)?.verifying_key().to_bytes();
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let (on_restart, on_idle_stop) = make_hooks(generation);
         let began = Instant::now();
         let host = InProcessHost::boot_local(LocalBootOptions {
             home: self.home.clone(),
@@ -213,18 +254,56 @@ impl Local {
             target: "cozy.service_health",
             ms = began.elapsed().as_millis() as u64,
             worker_id = %host.worker_id(),
+            generation,
             "this computer's machine serves in-process"
         );
         let endpoint = endpoint_of_host(&host);
         let machine = host.machine();
-        *self.hosted.lock().unwrap_or_else(|e| e.into_inner()) = Some(host);
+        *self.hosted.lock().unwrap_or_else(|e| e.into_inner()) = Some(HostSlot { generation, host });
         Ok(StartedLocal::InProcess { endpoint, machine })
     }
 
-    /// Cleanly shuts down the in-process local TensorD host if running (no-op for external hosts).
+    /// Shuts down the tracked in-process host asynchronously on the blocking pool, while the
+    /// caller holds [`Self::starting`]. Keeps `self.hosted` populated until `host.shutdown()`
+    /// finishes releasing `agent.lock`.
+    ///
+    /// When `expected_generation` is `Some(gen)`, returns `false` without touching the host if a
+    /// different generation is currently hosted (preventing a stale idle/exit/restart event for
+    /// Host #1 from tearing down a newly booted Host #2).
+    pub(crate) async fn shutdown_locked(&self, expected_generation: Option<u64>) -> bool {
+        let host = {
+            let hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
+            match (hosted.as_ref(), expected_generation) {
+                (Some(slot), Some(expected)) if slot.generation == expected => Some(slot.host.clone()),
+                (Some(_), Some(_)) | (None, Some(_)) => return false,
+                (Some(slot), None) => Some(slot.host.clone()),
+                (None, None) => None,
+            }
+        };
+        if let Some(host) = host {
+            let stopping = host.clone();
+            let _ = tokio::task::spawn_blocking(move || stopping.shutdown()).await;
+            let mut hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
+            if hosted.as_ref().is_some_and(|slot| Arc::ptr_eq(&slot.host, &host)) {
+                *hosted = None;
+            }
+        }
+        true
+    }
+
+    /// Synchronous shutdown for Calcifer process teardown (`Machines::close`). Keeps
+    /// `self.hosted` populated until `host.shutdown()` releases `agent.lock`.
     pub(crate) fn shutdown(&self) {
-        if let Some(host) = self.hosted.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let host = {
+            let hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
+            hosted.as_ref().map(|slot| slot.host.clone())
+        };
+        if let Some(host) = host {
             host.shutdown();
+            let mut hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
+            if hosted.as_ref().is_some_and(|slot| Arc::ptr_eq(&slot.host, &host)) {
+                *hosted = None;
+            }
         }
     }
 
@@ -378,7 +457,7 @@ impl Local {
         platform::durable::private_dir(dir).map_err(|e| keys_error(&file, std::io::Error::other(e)))?;
         platform::durable::replace(&file, text.as_bytes(), 0o600)
             .map_err(|e| keys_error(&file, std::io::Error::other(e)))?;
-        if let Some(host) = self.in_process()
+        if let Some((_, host)) = self.in_process()
             && let Err(e) = host.sync_remote_listener()
         {
             warn!("updating in-process local remote listener after authorization change: {e}");
@@ -520,5 +599,60 @@ mod tests {
         assert_eq!(frame2.boot_id, frame.boot_id);
         machines2.close();
         calcifer2.close();
+    }
+
+    #[tokio::test]
+    async fn stale_generation_stop_cannot_tear_down_newer_in_process_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let root = dir.path().join("machine-root");
+        let store_dir = dir.path().join("tensorfs-store");
+
+        let mut cfg = config::Config::default();
+        cfg.machine.root = Some(root.clone());
+        cfg.machine.store = Some(store_dir);
+        cfg.machine.visible_devices = Some(String::new());
+
+        let calcifer = Calcifer::open(&home.calcifer()).unwrap();
+        let machines = Machines::start(calcifer.clone(), home, dir.path(), &cfg);
+
+        // Boot Host #1.
+        machines.local_up().await.unwrap();
+        let gen1 = machines.local.host_generation().expect("host 1 generation");
+        assert!(machines.local_runs());
+
+        // Stop Host #1 cleanly with its matching generation, then boot Host #2.
+        assert!(machines.local_stopped_if(Some(gen1)).await);
+        assert!(!machines.local_runs());
+        assert!(calcifer.link("local").unwrap().is_none());
+
+        machines.local_up().await.unwrap();
+        let gen2 = machines.local.host_generation().expect("host 2 generation");
+        assert!(gen2 > gen1);
+        assert!(machines.local_runs());
+
+        // A lagging callback/watcher for Host #1 (or an external `None` watcher) MUST NOT
+        // stop or clear the newly booted Host #2.
+        assert!(!machines.local_stopped_if(Some(gen1)).await);
+        assert!(!machines.local_stopped_if(None).await);
+        assert!(machines.local_runs());
+        assert_eq!(machines.local.host_generation(), Some(gen2));
+        let frame = calcifer.link("local").unwrap().unwrap().status().await.unwrap();
+        assert_eq!(frame.phase, "ready");
+
+        // Stopping with Host #2's matching generation tears it down cleanly and releases agent.lock.
+        assert!(machines.local_stopped_if(Some(gen2)).await);
+        assert!(!machines.local_runs());
+        assert!(machines.local.host_generation().is_none());
+        assert!(calcifer.link("local").unwrap().is_none());
+        let lock_path = root.join("var/lib/cozy/machine/agent.lock");
+        assert!(
+            LockFile::new(&lock_path).try_lock(LockKind::Exclusive).unwrap().is_some(),
+            "agent.lock must be released once local_stopped_if finishes"
+        );
+
+        machines.close();
+        calcifer.close();
     }
 }

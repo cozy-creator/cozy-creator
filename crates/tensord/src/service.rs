@@ -58,6 +58,9 @@ pub(crate) struct Service {
     held: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     /// Each run left waiting by a dispatch pass: since when, and what for, as this machine's log said it (cl-1086).
     waits: Mutex<HashMap<String, (std::time::Instant, String)>>,
+    /// Join handle for the `machine-dispatch` thread so `force_stop` waits for it to exit before
+    /// in-process locks (`owner.lock`, `store_claim`) are released.
+    dispatch_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 const SWEEP_EVERY: std::time::Duration = crate::reclaim::IDLE;
@@ -146,6 +149,7 @@ impl Service {
             queue: Default::default(),
             held: Default::default(),
             waits: Default::default(),
+            dispatch_thread: Mutex::new(None),
         });
         service.engine.reconcile()?;
         // Its first sweep is the reclaim thread's (`reclaim_loop`): a long one never delays serving.
@@ -167,9 +171,10 @@ impl Service {
             }
         }
         let owner = service.clone();
-        std::thread::Builder::new()
+        let dispatch = std::thread::Builder::new()
             .name("machine-dispatch".into())
             .spawn(move || owner.dispatch_loop())?;
+        *service.dispatch_thread.lock().unwrap() = Some(dispatch);
         let weak = Arc::downgrade(&service);
         std::thread::Builder::new().name("machine-reclaim".into()).spawn(move || Self::reclaim_loop(weak))?;
         Ok(service)
@@ -349,16 +354,25 @@ impl Service {
         Ok(true)
     }
     /// Stops the dispatch loop and executor pool unconditionally (used during in-process
-    /// host shutdown).
+    /// host shutdown). Always wakes waiters and joins `machine-dispatch` even if `pool.stop()`
+    /// returns an error, so no thread touches the journal or store after locks are dropped.
     pub(crate) fn force_stop(&self) -> io::Result<()> {
-        let mut stopped = self.stopped.lock().unwrap();
-        *stopped = true;
-        if let Some(pool) = self.pool() {
-            pool.stop()?;
+        {
+            let mut stopped = self.stopped.lock().unwrap();
+            *stopped = true;
         }
+        let pool_result = match self.pool() {
+            Some(pool) => pool.stop(),
+            None => Ok(()),
+        };
         self.engine.notify_activity();
         crate::reclaim::ask();
-        Ok(())
+        if let Some(handle) = self.dispatch_thread.lock().unwrap().take() {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+        pool_result
     }
     fn dispatch_loop(self: Arc<Self>) {
         loop {

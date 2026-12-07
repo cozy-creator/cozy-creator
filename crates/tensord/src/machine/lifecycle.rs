@@ -735,6 +735,10 @@ pub(crate) fn drive_in_process(
             match lifecycle.claim().and_then(|claimed| Ok(claimed && stop()?)) {
                 Ok(true) => {
                     tracing::info!("idle {} s: this in-process machine stops until it is used", (now - since) / 1000);
+                    // Mark the host stopped synchronously before invoking `on_idle_stop` so
+                    // `InProcessHost::is_stopped()` immediately reflects that this host is down
+                    // during async teardown.
+                    shutdown.store(true, Ordering::Release);
                     if let Some(callback) = on_idle_stop.take() {
                         callback();
                     }
