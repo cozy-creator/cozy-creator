@@ -43,7 +43,7 @@ struct Watching {
 /// models) is read again only after engine activity; each look otherwise reads what the process holds in memory and the
 /// disk's free space. Every read is on the blocking pool: a disk the machine's run saturates slows its Status, never
 /// the API's own threads.
-pub(super) fn watch(
+pub(crate) fn watch(
     identity: Arc<MachineIdentity>,
     runs: Arc<Runs>,
     actor: VerifiedActor,
@@ -267,7 +267,7 @@ async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: Veri
     .await
 }
 
-pub(super) async fn frame(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: VerifiedActor) -> Result<v1::StatusFrame, Error> {
+pub(crate) async fn frame(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: VerifiedActor) -> Result<v1::StatusFrame, Error> {
     pictured(identity.clone(), runs, held_now(identity, runs, actor).await?).await
 }
 

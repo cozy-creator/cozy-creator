@@ -1,37 +1,31 @@
-//! One machine's API through `machine_client`: TLS that admits only the machine's
-//! pinned leaf, every request carrying a fresh machine-scope Cozy-Cap signed by the key the
-//! machine scopes its runs to. Control and SSE share one HTTP/2 connection; inputs upload as
-//! ranged PUTs side by side on HTTP/1.1 lanes of their own.
+//! One machine's handle behind [`crate::compute_machine::ComputeMachine`]:
+//! - Remote machines use [`crate::compute_machine::RemoteMachine`] (pinned-TLS HTTP/2 control +
+//!   HTTP/1.1 bulk lanes via `machine_client`).
+//! - In-process local machines use [`crate::compute_machine::InProcessMachine`] directly against
+//!   `tensord::in_process::InProcessMachine`.
 use std::{
     path::Path,
     pin::Pin,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Instant,
+    sync::Arc,
 };
 
 use api::{ids::Digest, machine as v1};
 use ed25519_dalek::SigningKey;
 use futures_util::{Stream, StreamExt as _, TryStreamExt as _};
-use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
 use crate::{
-    lanes::{self, Leg, Ranged},
-    machine_client::{Auth, Bulk, Error, Machine},
+    compute_machine::{ComputeMachine, InProcessMachine, RemoteMachine},
+    machine_client::{Auth, Error, Machine, Output, OutputAt, Preview},
     store,
 };
 
-/// A machine's bulk lanes, each its own HTTP/1.1 connections: output reads use them all, an
+/// A remote machine's bulk lanes, each its own HTTP/1.1 connections: output reads use them all, an
 /// upload `UPLOAD_LANES` of them.
 pub(crate) const LANES: usize = 8;
 /// Parts of a run's upload in flight side by side, each on its own connection.
 pub(crate) const UPLOAD_LANES: usize = 4;
 /// The most one part of a run's upload carries.
 pub(crate) const PART: u64 = 64 << 20;
-/// What an upload reads from its file at a time.
-const FRAME: usize = 64 << 10;
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub(crate) enum LinkError {
@@ -101,29 +95,34 @@ pub(crate) type Live<T> = Pin<Box<dyn Stream<Item = Result<T, LinkError>> + Send
 
 #[derive(Clone)]
 pub(crate) struct Link {
-    machine: Machine,
-    /// The bulk lanes, kept across transfers: a project's many small files reuse connections.
-    lanes: Arc<Mutex<Vec<Option<Bulk>>>>,
+    machine: Arc<dyn ComputeMachine>,
 }
 
 impl Link {
-    /// The machine at `endpoint`, connected on first use and again whenever it breaks.
+    /// The remote machine at `endpoint`, connected on first use and again whenever it breaks.
     pub(crate) fn new(endpoint: &store::Endpoint, key: SigningKey) -> Result<Self, LinkError> {
-        let auth = Auth::Key {
-            key: Arc::new(key),
-            worker: endpoint.worker_id.clone(),
-        };
-        Ok(Self {
-            machine: Machine::new(&endpoint.address, endpoint.pin, auth)?,
-            lanes: Arc::new(Mutex::new(vec![None; LANES])),
-        })
+        Ok(Self::from_machine(Arc::new(RemoteMachine::new(endpoint, key)?)))
+    }
+
+    /// A `Link` backed by any [`ComputeMachine`] implementation.
+    pub(crate) fn from_machine(machine: Arc<dyn ComputeMachine>) -> Self {
+        Self { machine }
+    }
+
+    /// An in-process `Link` backed directly by a local TensorD instance.
+    // Wired by Slice 2 when `local` runs in-process inside Calcifer.
+    #[allow(dead_code)]
+    pub(crate) fn in_process(machine: tensord::in_process::InProcessMachine) -> Self {
+        Self::from_machine(Arc::new(InProcessMachine::new(machine)))
     }
 
     pub(crate) fn with_private(&self, scope: crate::private_io::Scope) -> Self {
-        Self { machine: self.machine.with_private(scope), lanes: Arc::new(Mutex::new(vec![None; LANES])) }
+        Self { machine: self.machine.with_private(scope) }
     }
 
-    pub(crate) fn worker(&self) -> String { self.machine.identity() }
+    pub(crate) fn worker(&self) -> String {
+        self.machine.identity()
+    }
 
     pub(crate) async fn probe_private(&self) -> Result<(), LinkError> {
         self.machine.probe_private().await.map_err(LinkError::from)
@@ -133,7 +132,7 @@ impl Link {
         self.machine.project_gone(id).await.map_err(LinkError::from)
     }
 
-    pub(crate) async fn project_gone_at(&self, view: &std::path::Path) -> Result<(), LinkError> {
+    pub(crate) async fn project_gone_at(&self, view: &Path) -> Result<(), LinkError> {
         self.machine.project_gone_at(view).await.map_err(LinkError::from)
     }
 
@@ -141,13 +140,17 @@ impl Link {
         self.machine.close_private().await.map_err(LinkError::from)
     }
 
-    /// Bulk lane `i`, connected again when `fresh`.
-    pub(crate) fn lane(&self, i: usize, fresh: bool) -> Option<Bulk> {
-        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
-        if fresh || lanes[i].is_none() {
-            lanes[i] = self.machine.bulk().ok();
-        }
-        lanes[i].clone()
+    /// Reads `[range.0, range.1)` (or all when `range.1 <= range.0`) of an output at revision `rev`
+    /// (0: its newest). `lane` and `fresh` are connection-pool hints for remote bulk lanes.
+    pub(crate) async fn read_output(
+        &self,
+        lane: usize,
+        fresh: bool,
+        target: &OutputAt,
+        range: (u64, u64),
+        rev: u64,
+    ) -> Result<Output, Error> {
+        self.machine.read_output(lane, fresh, target, range, rev).await
     }
 
     /// Sends `runs` as one admission (`POST /v1/runs/batch`; one run is a batch of one), with `objects` they read: each one's
@@ -169,7 +172,7 @@ impl Link {
 
     /// Sends an update (`POST /v1/runs`): what every TensorD takes, as it reaches a machine on another minor (`Machines::current`).
     pub(crate) async fn update(&self, id: store::Sent, spec: v1::RunSpec) -> Result<v1::RunState, LinkError> {
-        Ok(self.machine.submit(&v1::RunRequest { id: id.as_str().to_owned(), spec }).await?)
+        Ok(self.machine.submit_update(&v1::RunRequest { id: id.as_str().to_owned(), spec }).await?)
     }
 
     /// The run's log after `after`: its state first, then its events until its outcome. Closing
@@ -240,7 +243,7 @@ impl Link {
 
     /// The newest `lines` whole lines (0: all) of a log the machine keeps.
     pub(crate) async fn read_log(&self, log: &str, lines: u64, since_ms: Option<i64>) -> Result<Vec<u8>, LinkError> {
-        Ok(self.machine.log(log, lines, since_ms).await?.to_vec())
+        Ok(self.machine.read_log(log, lines, since_ms).await?)
     }
 
     /// A log's lines as `read_log` reads them, or those after `after` (a batch's place), then
@@ -262,7 +265,7 @@ impl Link {
     }
 
     /// The run's newest preview; none while it has none. Asking keeps the machine making them.
-    pub(crate) async fn preview(&self, id: &store::Sent) -> Result<Option<crate::machine_client::Preview>, LinkError> {
+    pub(crate) async fn preview(&self, id: &store::Sent) -> Result<Option<Preview>, LinkError> {
         Ok(self.machine.preview(id.as_str()).await?)
     }
 
@@ -289,161 +292,25 @@ impl Link {
         Ok(held.into_iter().map(|h| h.ranges).collect())
     }
 
-    /// Lands `objects` (each its digest, length and the file it is), whole, in one request (`PUT /v1/objects`, cl-1123): what the
-    /// machine holds of each after, in their order. One round trip for a tree of small files, where `write` takes a few each.
+    /// Lands `objects` (each its digest, length and the file it is), whole, in one call: what the
+    /// machine holds of each after, in their order.
     pub(crate) async fn write_many(&self, objects: Vec<(Digest, u64, std::path::PathBuf)>) -> Result<Vec<v1::Ranges>, LinkError> {
-        let lane = self.lane(0, false).ok_or_else(|| LinkError::Unreachable("no connection to the machine".into()))?;
-        let names: Vec<String> = objects.iter().map(|(digest, ..)| digest.to_string()).collect();
-        let framed: Vec<(Vec<u8>, u64, std::path::PathBuf)> = (objects.into_iter())
-            .map(|(digest, length, path)| {
-                let mut line = serde_json::to_vec(&v1::ObjectHeader { digest: digest.to_string(), length }).unwrap_or_default();
-                line.push(b'\n');
-                (line, length, path)
-            })
-            .collect();
-        let total: u64 = framed.iter().map(|(line, length, _)| line.len() as u64 + length).sum();
-        let body = futures_util::stream::iter(framed).then(|(line, length, path)| async move {
-            let data = tokio::fs::read(&path).await?;
-            if data.len() as u64 != length {
-                return Err(std::io::Error::other(format!("{} changed: {} bytes, not {length}", path.display(), data.len())));
-            }
-            Ok::<_, std::io::Error>(bytes::Bytes::from([line, data].concat()))
-        });
-        let held = lane.put_objects(total, reqwest::Body::wrap_stream(body)).await?;
-        if held.len() != names.len() || held.iter().zip(&names).any(|(h, n)| h.digest != *n) {
-            return Err(LinkError::Unanswered("the machine answered for other objects than sent".into()));
-        }
-        Ok(held.into_iter().map(|h| h.ranges).collect())
+        self.machine.write_many(objects).await
     }
 
-    /// Uploads the object at `path`: what the machine does not hold yet (`held`, as it last
-    /// said), in parts of at most `most` bytes, `flights` of them side by side. `progress` hears what the machine holds as its
-    /// stream says it lands, with the rate; an object the machine already holds is not written
-    /// and `progress` hears nothing. A failed or stalled part resumes on a fresh connection; the
-    /// upload gives up only when every lane has failed since a byte last moved, or a whole pass
-    /// landed nothing.
+    /// Uploads the object at `path`, reporting landed bytes and optional rate to `progress`.
     pub(crate) async fn write(
         &self,
         digest: &Digest,
         length: u64,
         path: &Path,
-        mut held: v1::Ranges,
-        (flights, most): (usize, u64),
-        mut progress: impl FnMut(u64, Option<f64>),
+        held: v1::Ranges,
+        lanes_and_part: (usize, u64),
+        mut progress: impl FnMut(u64, Option<f64>) + Send,
     ) -> Result<(), LinkError> {
-        let name = digest.to_string();
-        // An empty object's ranges are empty whether the machine holds it or not, and it has no
-        // parts: it goes as one empty PUT, which a machine that holds it answers at once.
-        if length == 0 {
-            let unreachable = || LinkError::Unreachable("no connection to the machine".into());
-            let lane = self.lane(0, false).ok_or_else(unreachable)?;
-            lane.put(&name, (0, 0, 0), Vec::new()).await?;
-            progress(0, None);
-            return Ok(());
-        }
-        if v1::held_bytes(&held) >= length {
-            return Ok(());
-        }
-        let (from, started) = (v1::held_bytes(&held), Instant::now());
-        let rate = |now: u64| {
-            let seconds = started.elapsed().as_secs_f64().max(1e-3);
-            Some(now.saturating_sub(from) as f64 / seconds)
-        };
-        progress(from, None);
-        // The most the machine has said it holds, by its stream or a part's answer.
-        let landed = Arc::new(AtomicU64::new(from));
-        loop {
-            let before = v1::held_bytes(&held);
-            let parts = lanes::parts(&held, length, flights, most);
-            let sent = lanes::transfer(parts, flights, |leg| {
-                let lane = self.lane(leg.lane, leg.fresh);
-                put(lane, name.clone(), path.to_owned(), length, leg, landed.clone())
-            });
-            let tell = async {
-                // The machine says what it holds as bytes land; a machine that cannot say so is
-                // heard only through its parts' answers.
-                if let Ok(held) = self.machine.follow_held(&name, length).await {
-                    let mut held = std::pin::pin!(held);
-                    while let Some(Ok(now)) = held.next().await {
-                        let now = landed.fetch_max(now, Ordering::Relaxed).max(now);
-                        progress(now, rate(now));
-                    }
-                }
-                std::future::pending::<()>().await
-            };
-            let sent = tokio::select! {
-                sent = sent => sent,
-                () = tell => unreachable!("it tells until the parts end"),
-            };
-            // A part answered with the whole object held: it is stored, with no HEAD to ask.
-            let mut now = landed.load(Ordering::Relaxed);
-            if now < length {
-                held = self.machine.held(&name).await?;
-                now = v1::held_bytes(&held);
-            }
-            if now >= length {
-                progress(length, rate(length));
-                return Ok(());
-            }
-            match sent {
-                Err(Ranged::Stop(e)) => return Err(e),
-                Err(Ranged::Again(message)) if now == before => {
-                    return Err(LinkError::Unanswered(message));
-                }
-                _ if now == before => {
-                    return Err(LinkError::Unanswered(format!(
-                        "the machine holds {now} of the {length} bytes of {digest} and took no more"
-                    )));
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-/// Lands one part from `path` on `lane`, moving `leg.at` past each byte handed to it and `landed`
-/// to what the machine answers it holds.
-async fn put(
-    lane: Option<Bulk>,
-    digest: String,
-    path: std::path::PathBuf,
-    total: u64,
-    leg: Leg,
-    landed: Arc<AtomicU64>,
-) -> Result<(), Ranged<LinkError>> {
-    let lane = lane.ok_or_else(|| Ranged::Again("no connection to the machine".into()))?;
-    let unreadable = |e: std::io::Error| {
-        Ranged::Stop(LinkError::Refused {
-            code: "input_unreadable".into(),
-            message: format!("{}: {e}", path.display()),
-            remedy: None,
-            next: vec![],
-        })
-    };
-    let mut file = tokio::fs::File::open(&path).await.map_err(unreadable)?;
-    file.seek(std::io::SeekFrom::Start(leg.first))
-        .await
-        .map_err(unreadable)?;
-    let length = leg.end - leg.first;
-    let at = leg.at.clone();
-    let body = tokio_util::io::ReaderStream::with_capacity(file.take(length), FRAME)
-        .inspect_ok(move |bytes| {
-            at.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        });
-    match lane
-        .put(&digest, (leg.first, length, total), reqwest::Body::wrap_stream(body))
-        .await
-    {
-        Ok(held) => {
-            landed.fetch_max(v1::held_bytes(&held), Ordering::Relaxed);
-            Ok(())
-        }
-        Err(e) => match LinkError::from(e) {
-            LinkError::Unreachable(message) | LinkError::Unanswered(message) => {
-                Err(Ranged::Again(message))
-            }
-            e => Err(Ranged::Stop(e)),
-        },
+        self.machine
+            .write_object(digest, length, path, held, lanes_and_part, &mut progress)
+            .await
     }
 }
 

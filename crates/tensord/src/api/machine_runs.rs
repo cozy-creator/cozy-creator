@@ -29,7 +29,7 @@ fn visible(grant: &Grant, event: &mut v1::RunEvent) -> bool {
 
 /// A run's log after `cursor`, its current state first, until its outcome or the caller leaves;
 /// it holds no admission. An output-limited grant (`limit`) sees only what [`visible`] keeps.
-pub(super) async fn follow(
+pub(crate) async fn follow(
     runs: Arc<Runs>,
     actor: VerifiedActor,
     id: String,

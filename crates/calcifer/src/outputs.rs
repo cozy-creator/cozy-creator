@@ -46,7 +46,7 @@ use crate::{
     api::{self, Api, Refusal},
     lanes::{self, Ranged},
     link::LANES,
-    machine_client::{self, Bulk},
+    machine_client,
     lock,
     store::{Measured, OutputRow, RunRow, State as RunState, StoreError},
 };
@@ -320,9 +320,8 @@ impl Calcifer {
             Err(Failure::Lost { .. }) => return false,
             Err(_) => return true,
         };
-        let Some(lane) = link.lane(0, false) else { return true };
         let target = machine_client::OutputAt { run: run.sent_id(), output: item.name.clone(), index: item.index, member: String::new() };
-        !matches!(lane.get(&target, (0, 1), item.rev).await, Err(machine_client::Error::Refused { status: 404, .. }))
+        !matches!(link.read_output(0, false, &target, (0, 1), item.rev).await, Err(machine_client::Error::Refused { status: 404, .. }))
     }
 
     /// What stays on `machine` brought here now, because something needs it, as an export brings an output: its project's `files/`
@@ -1252,14 +1251,13 @@ async fn fetch(
 ) -> Result<(), Failure> {
     let ranges = lanes::parts(held, length, RANGES_PER_LANE * LANES, RANGE);
     let read = lanes::transfer(ranges, LANES, |leg| {
-        let lane = link.lane(leg.lane, leg.fresh);
+        let link = link.clone();
         let (target, part, moved, gate) = (target.clone(), part.to_owned(), moved.clone(), gate.clone());
         let stretch = Stretch { journal: journal.map(Path::to_owned), first: leg.first, at: leg.at.clone() };
         async move {
             let _stretch = stretch;
-            let lane = lane.ok_or_else(|| Ranged::Again("no connection to the machine".into()))?;
             let range = (leg.first, leg.end, length);
-            read_range(lane, target, rev, range, part, leg.at, &moved, &gate).await
+            read_range(link, leg.lane, leg.fresh, target, rev, range, part, leg.at, &moved, &gate).await
         }
     });
     match read.await {
@@ -1325,8 +1323,11 @@ impl Drop for RangeTiming<'_> {
 
 /// Reads `[first, end)` of an output `length` bytes long into `part`, moving `at` past each byte
 /// in place.
+#[allow(clippy::too_many_arguments)]
 async fn read_range(
-    lane: Bulk,
+    link: Link,
+    lane: usize,
+    fresh: bool,
     target: machine_client::OutputAt,
     rev: u64,
     (first, end, length): (u64, u64, u64),
@@ -1351,7 +1352,7 @@ async fn read_range(
         file_write_ms: 0.0,
         chunks: 0,
     };
-    let response = lane.get(&target, (first, end), rev).await;
+    let response = link.read_output(lane, fresh, &target, (first, end), rev).await;
     timing.headers_ms = Some(timing.began.elapsed().as_secs_f64() * 1000.0);
     let mut output = response.map_err(refused)?;
     timing.phase = "validate_headers";

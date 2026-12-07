@@ -24,6 +24,7 @@ mod held_models;
 mod gateway;
 mod hub;
 mod import_pages;
+pub mod in_process;
 mod calls;
 mod clients;
 mod journal;

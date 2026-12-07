@@ -305,7 +305,7 @@ impl Machine {
 }
 
 /// `f` on the blocking pool: the journal and files are synchronous.
-pub(super) async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     runs: &Arc<Runs>,
     f: impl FnOnce(&Arc<Runs>) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
@@ -372,22 +372,7 @@ async fn status(State(m): State<Machine>, headers: HeaderMap) -> Answer {
 async fn gpus(State(m): State<Machine>, headers: HeaderMap) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
-    let gauges = match m.identity.gpu_samples.as_deref().and_then(crate::slowed::samples) {
-        Some(samples) => {
-            let mut by: std::collections::BTreeMap<u32, Vec<platform::gpu::Sample>> = Default::default();
-            for sample in samples {
-                by.entry(sample.gpu).or_default().push(sample);
-            }
-            Gauges::Recorded(Arc::new(by.into_iter().collect()))
-        }
-        None => {
-            let gpus: Vec<(u32, String)> = m.identity.gpus.iter().map(|gpu| (gpu.device_index, gpu.device_uuid.clone())).collect();
-            let opened = m
-                .call(move |_| Ok(gpus.into_iter().filter_map(|(index, uuid)| Some((index, platform::gpu::Device::open(&uuid).ok()?))).collect::<Vec<_>>()))
-                .await?;
-            Gauges::Live(Arc::new(opened))
-        }
-    };
+    let gauges = open_gauges(&m.identity, &m.runs).await?;
     let readings = futures_util::stream::unfold((gauges, true), |(gauges, first)| async move {
         if !first {
             if gauges.is_empty() {
@@ -402,14 +387,35 @@ async fn gpus(State(m): State<Machine>, headers: HeaderMap) -> Answer {
     Ok(sse(m.authority(&caller), readings))
 }
 
+/// Opens the GPU gauges for `identity`: recorded test samples when configured, else live NVML devices.
+pub(crate) async fn open_gauges(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>) -> Result<Gauges, Error> {
+    match identity.gpu_samples.as_deref().and_then(crate::slowed::samples) {
+        Some(samples) => {
+            let mut by: std::collections::BTreeMap<u32, Vec<platform::gpu::Sample>> = Default::default();
+            for sample in samples {
+                by.entry(sample.gpu).or_default().push(sample);
+            }
+            Ok(Gauges::Recorded(Arc::new(by.into_iter().collect())))
+        }
+        None => {
+            let gpus: Vec<(u32, String)> = identity.gpus.iter().map(|gpu| (gpu.device_index, gpu.device_uuid.clone())).collect();
+            let opened = blocking(runs, move |_| {
+                Ok(gpus.into_iter().filter_map(|(index, uuid)| Some((index, platform::gpu::Device::open(&uuid).ok()?))).collect::<Vec<_>>())
+            })
+            .await?;
+            Ok(Gauges::Live(Arc::new(opened)))
+        }
+    }
+}
+
 /// Where `GET /v1/gpus` reads: the GPUs through NVML, or recorded readings by GPU, each GPU's in turn.
-enum Gauges {
+pub(crate) enum Gauges {
     Live(Arc<Vec<(u32, platform::gpu::Device)>>),
     Recorded(Arc<Vec<(u32, Vec<platform::gpu::Sample>)>>),
 }
 
 impl Gauges {
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         match self {
             Gauges::Live(devices) => devices.is_empty(),
             Gauges::Recorded(gpus) => gpus.is_empty(),
@@ -417,7 +423,7 @@ impl Gauges {
     }
 
     /// Each GPU's reading now (recorded: its `second`th, round and round); one NVML can't read is left out.
-    async fn read(&self, second: usize) -> Vec<v1::GpuReading> {
+    pub(crate) async fn read(&self, second: usize) -> Vec<v1::GpuReading> {
         let reading = |index: u32, gauge: platform::gpu::Gauge| v1::GpuReading {
             index,
             busy_percent: gauge.busy_percent,
@@ -501,7 +507,7 @@ async fn remove_model(State(m): State<Machine>, headers: HeaderMap, body: Bytes)
     Ok(json(StatusCode::OK, &removed))
 }
 
-fn run_id(id: &str) -> Result<(), Error> {
+pub(crate) fn run_id(id: &str) -> Result<(), Error> {
     match id.is_empty() || id.len() > 256 {
         true => Err(Error::validation("invalid_run_id", "a run id is 1-256 bytes")),
         false => Ok(()),
@@ -644,12 +650,12 @@ async fn events(
 }
 
 /// What `receiver` receives, as a stream.
-pub(super) fn received<T>(mut receiver: tokio::sync::mpsc::Receiver<T>) -> impl Stream<Item = T> {
+pub(crate) fn received<T>(mut receiver: tokio::sync::mpsc::Receiver<T>) -> impl Stream<Item = T> {
     futures_util::stream::poll_fn(move |cx| receiver.poll_recv(cx))
 }
 
 /// `events` holding the machine's idle clock while a client follows them.
-fn followed<S: Stream + Send + 'static>(identity: &MachineIdentity, events: S) -> impl Stream<Item = S::Item> + Send + 'static {
+pub(crate) fn followed<S: Stream + Send + 'static>(identity: &MachineIdentity, events: S) -> impl Stream<Item = S::Item> + Send + 'static {
     let held = identity.lifecycle.follow();
     events.map(move |event| {
         let _held = &held;
@@ -750,7 +756,7 @@ async fn output(
 }
 
 /// An output's bytes on disk: its parts in order, each with its length.
-type Parts = Vec<(std::fs::File, u64)>;
+pub(crate) type Parts = Vec<(std::fs::File, u64)>;
 
 /// `Range: bytes=a-b` (or `a-`, `-n`) of `length` bytes as `[start, end)`; None for the whole.
 fn range(headers: &HeaderMap, length: u64) -> Result<Option<(u64, u64)>, Refusal> {
@@ -830,7 +836,7 @@ fn ranged(
 
 /// The bytes from `offset`. Parts before it are skipped and the part it falls in is seeked
 /// into, so a resumed download costs the machine only its tail.
-fn from_offset(parts: Parts, mut offset: u64) -> std::io::Result<Box<dyn Read + Send>> {
+pub(crate) fn from_offset(parts: Parts, mut offset: u64) -> std::io::Result<Box<dyn Read + Send>> {
     let mut reader: Box<dyn Read + Send> = Box::new(std::io::empty());
     for (mut file, length) in parts {
         if offset >= length {
