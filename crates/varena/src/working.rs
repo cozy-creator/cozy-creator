@@ -920,9 +920,6 @@ impl Device {
             .partition::<Vec<_>, _>(|old| fences.complete(&old.waits));
         state.retiring = retiring;
         drop(fences);
-        for old in retired {
-            self.retire(state, old)?;
-        }
         for &(ptr, bytes, segment, (charge, phase)) in &ready {
             state.list((state.segments[&segment].pool, bytes, None), ptr);
             if charge != 0 {
@@ -932,12 +929,20 @@ impl Device {
         for (ptr, ..) in ready {
             Self::merge_run(state, ptr);
         }
+        let mut retired = retired.into_iter();
+        while let Some(old) = retired.next() {
+            if let Err(error) = self.retire(state, &old) {
+                state.retiring.push(old);
+                state.retiring.extend(retired);
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
     /// A moved chunk's old address, nothing submitted reading it any more: unmapped, its pages
     /// staying with their new block. Its segment goes once nothing of it is mapped.
-    fn retire(&self, state: &mut State, old: Retiring) -> Result<()> {
+    fn retire(&self, state: &mut State, old: &Retiring) -> Result<()> {
         let segment = state.segments.get_mut(&old.segment).expect("retiring segment");
         let chunk = segment.chunks[old.index];
         let at = old.segment + chunk.offset as u64;
