@@ -149,18 +149,9 @@ fn read_blocks(found: &[(u64, PathBuf)]) -> io::Result<(u64, (f64, bool))> {
                 let mut bounce = Bounce::default();
                 while let Some(&(i, at, need)) = blocks.get(next.fetch_add(1, Relaxed)) {
                     let (d, f) = &opened[i];
-                    match read_at(
-                        if direct { d.as_ref().unwrap() } else { f },
-                        bounce.get(BLOCK),
-                        at,
-                    ) {
-                        Ok(n) if n >= need => bytes.fetch_add(need as u64, Relaxed),
-                        Ok(_) => {
-                            return *error.lock().unwrap() = Some(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "disk probe file changed while reading",
-                            ))
-                        }
+                    let file = if direct { d.as_ref().unwrap() } else { f };
+                    match read_full(bounce.get(BLOCK), at, need, direct, |dst, off| read_at(file, dst, off)) {
+                        Ok(()) => bytes.fetch_add(need as u64, Relaxed),
                         Err(e) => return *error.lock().unwrap() = Some(e),
                     };
                 }
@@ -172,6 +163,41 @@ fn read_blocks(found: &[(u64, PathBuf)]) -> io::Result<(u64, (f64, bool))> {
     }
     let read = bytes.into_inner();
     Ok((read, (read as f64 / start.elapsed().as_nanos().max(1) as f64, direct)))
+}
+
+/// Reads at least `need` bytes starting at `at`, looping across `EINTR` and short `pread` reads.
+/// For `direct` (O_DIRECT), short reads resume on the filesystem alignment boundary (`ALIGN`).
+fn read_full(
+    buf: &mut [u8],
+    at: u64,
+    need: usize,
+    direct: bool,
+    mut read: impl FnMut(&mut [u8], u64) -> io::Result<usize>,
+) -> io::Result<()> {
+    let align = crate::format::layout::ALIGN as usize;
+    let mut done = 0;
+    while done < need {
+        let dst = if direct { &mut buf[done..] } else { &mut buf[done..need] };
+        let n = match read(dst, at + done as u64) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let next = done + n;
+        let next = if direct && next < need {
+            next - next % align
+        } else {
+            next
+        };
+        if next <= done {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "disk probe file changed while reading",
+            ));
+        }
+        done = next;
+    }
+    Ok(())
 }
 
 /// The kept ceiling of volume `volume` this boot: GB/s and whether it was O_DIRECT.
@@ -267,4 +293,53 @@ fn files(path: &Path, volume: u64, out: &mut Vec<(u64, PathBuf)>) -> io::Result<
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_full_retries_eintr_and_short_reads() {
+        let data: Vec<u8> = (0..10000u32).map(|i| (i % 251) as u8).collect();
+        let mut buf = vec![0u8; 16384];
+        let mut step = 0usize;
+        read_full(&mut buf, 128, 10000, false, |dst, off| {
+            step += 1;
+            if step % 3 == 1 {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+            }
+            let src_at = (off - 128) as usize;
+            let n = dst.len().min(1373).min(data.len() - src_at);
+            dst[..n].copy_from_slice(&data[src_at..src_at + n]);
+            Ok(n)
+        })
+        .unwrap();
+        assert_eq!(&buf[..10000], &data[..]);
+
+        // True EOF before `need` returns UnexpectedEof.
+        let err = read_full(&mut buf, 0, 100, false, |_, _| Ok(0)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn read_full_direct_realigns_short_reads() {
+        let align = crate::format::layout::ALIGN as usize;
+        let need = align * 2 + 123;
+        let mut buf = vec![0u8; align * 3];
+        let mut offsets = Vec::new();
+        let mut calls = 0usize;
+        read_full(&mut buf, 0, need, true, |dst, off| {
+            offsets.push(off);
+            calls += 1;
+            match calls {
+                // Short unaligned read exceeding 1 alignment block -> must resume at `align`.
+                1 => Ok(align + 500),
+                2 => Ok(dst.len().min(need - off as usize)),
+                _ => Ok(0),
+            }
+        })
+        .unwrap();
+        assert_eq!(offsets, vec![0, align as u64]);
+    }
 }

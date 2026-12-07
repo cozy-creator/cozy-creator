@@ -330,9 +330,6 @@ pub struct ReadStats {
     pub busy_ns: u64,
 }
 
-impl ReadStats {
-}
-
 /// Copy `copy` failed.
 #[derive(Debug, thiserror::Error)]
 #[error("copy {copy}: {source}")]
@@ -340,10 +337,6 @@ pub struct Error {
     pub copy: usize,
     #[source]
     pub source: std::io::Error,
-}
-
-#[cfg(feature = "cuda")]
-impl Error {
 }
 
 /// Check completion of this device's engine streams and retained decode work. No driver,

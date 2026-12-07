@@ -72,6 +72,7 @@ impl Store {
     /// Header, own objects and retention metadata are written here, never in the source store.
     pub fn view_from(&self, header: &[u8], own: &[Vec<u8>], borrowed: BorrowedObjects) -> Result<Checkpoint> {
         let parsed = Header::from_cbor(header)?;
+        let _fence = retention::acquire(self)?;
         for bytes in own { self.put(bytes.as_slice(), None)?; }
         for object in parsed.objects() {
             if !self.holds(object) && !borrowed.holds(object) {
