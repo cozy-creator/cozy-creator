@@ -357,7 +357,24 @@ pub type FnStrassenCudnnSdpaPrepare = unsafe extern "C" fn(
     o_seq_stride: i64,
 ) -> CuResult;
 
-/// Classic cuDNN 9 Tensor Core BF16 NCHW Conv2d forward (`strassen_cudnn.cu`).
+/// Pre-build and cache a cuDNN 9 NHWC Graph Conv2d execution plan outside CUDA Graph capture.
+pub type FnStrassenCudnnConv2dPrepare = unsafe extern "C" fn(
+    n: c_int,
+    c_in: c_int,
+    h_in: c_int,
+    w_in: c_int,
+    c_out: c_int,
+    kh: c_int,
+    kw: c_int,
+    stride_h: c_int,
+    stride_w: c_int,
+    pad_h: c_int,
+    pad_w: c_int,
+    dilation_h: c_int,
+    dilation_w: c_int,
+) -> CuResult;
+
+/// cuDNN 9 NHWC Graph / Tensor Core BF16 Conv2d forward (`strassen_cudnn.cu`).
 pub type FnStrassenCudnnConv2dBf16 = unsafe extern "C" fn(
     x: *const c_void,
     w: *const c_void,
@@ -377,6 +394,81 @@ pub type FnStrassenCudnnConv2dBf16 = unsafe extern "C" fn(
     dilation_w: c_int,
     workspace: *mut c_void,
     workspace_bytes: usize,
+    stream: CuStream,
+) -> CuResult;
+
+/// xs-234 Slice 1: single-pass fused pre/post DiT epilogue kernels (`strassen_elementwise.cu`).
+pub type FnStrassenFusedAdalnRmsNormBf16 = unsafe extern "C" fn(
+    out: *mut c_void,
+    x: *const c_void,
+    weight_opt: *const c_void,
+    shift: *const c_void,
+    scale: *const c_void,
+    rows: i64,
+    cols: c_int,
+    rows_per_mod: i64,
+    eps: f32,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnStrassenFusedAdalnLayerNormBf16 = unsafe extern "C" fn(
+    out: *mut c_void,
+    x: *const c_void,
+    weight_opt: *const c_void,
+    bias_opt: *const c_void,
+    shift: *const c_void,
+    scale: *const c_void,
+    rows: i64,
+    cols: c_int,
+    rows_per_mod: i64,
+    eps: f32,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnStrassenFusedGateResidualBf16 = unsafe extern "C" fn(
+    out: *mut c_void,
+    residual: *const c_void,
+    x: *const c_void,
+    gate: *const c_void,
+    rows: i64,
+    cols: c_int,
+    rows_per_gate: i64,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnStrassenFusedQkRmsNormRopeBf16 = unsafe extern "C" fn(
+    q: *mut c_void,
+    k: *mut c_void,
+    q_weight: *const c_void,
+    k_weight: *const c_void,
+    cos_table: *const f32,
+    sin_table: *const f32,
+    batch: c_int,
+    seq: c_int,
+    heads: c_int,
+    head_dim: c_int,
+    rotary_dim: c_int,
+    q_seq_stride: i64,
+    k_seq_stride: i64,
+    interleaved: c_int,
+    eps: f32,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnStrassenFusedRmsNormRopeSplitPerHeadBf16 = unsafe extern "C" fn(
+    q: *mut c_void,
+    k: *mut c_void,
+    q_weight: *const c_void,
+    k_weight: *const c_void,
+    cos_table: *const f32,
+    sin_table: *const f32,
+    batch: c_int,
+    seq: c_int,
+    heads: c_int,
+    head_dim: c_int,
+    q_seq_stride: i64,
+    k_seq_stride: i64,
+    eps: f32,
     stream: CuStream,
 ) -> CuResult;
 
@@ -760,6 +852,13 @@ pub(crate) struct StrassenElementwiseBundle {
     pub(crate) flash_sdpa_bf16_scalar: Option<FnStrassenFlashSdpaBf16>,
     pub(crate) euler_step_bf16: FnStrassenEulerStepBf16,
     pub(crate) add_bias_bf16: Option<FnStrassenAddBiasBf16>,
+    // Optional xs-234 Slice 1 single-pass fused pre/post epilogue kernels (graceful fallback if absent).
+    pub(crate) fused_adaln_rmsnorm_bf16: Option<FnStrassenFusedAdalnRmsNormBf16>,
+    pub(crate) fused_adaln_layernorm_bf16: Option<FnStrassenFusedAdalnLayerNormBf16>,
+    pub(crate) fused_gate_residual_bf16: Option<FnStrassenFusedGateResidualBf16>,
+    pub(crate) fused_qk_rmsnorm_rope_bf16: Option<FnStrassenFusedQkRmsNormRopeBf16>,
+    pub(crate) fused_rmsnorm_rope_split_per_head_bf16:
+        Option<FnStrassenFusedRmsNormRopeSplitPerHeadBf16>,
 }
 
 #[cfg(feature = "cuda")]
@@ -799,12 +898,34 @@ impl StrassenElementwiseBundle {
                     .get::<FnStrassenAddBiasBf16>(b"strassen_add_bias_bf16\0")
                     .ok()
                     .map(|s| *s),
+                fused_adaln_rmsnorm_bf16: lib
+                    .get::<FnStrassenFusedAdalnRmsNormBf16>(b"strassen_fused_adaln_rmsnorm_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                fused_adaln_layernorm_bf16: lib
+                    .get::<FnStrassenFusedAdalnLayerNormBf16>(b"strassen_fused_adaln_layernorm_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                fused_gate_residual_bf16: lib
+                    .get::<FnStrassenFusedGateResidualBf16>(b"strassen_fused_gate_residual_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                fused_qk_rmsnorm_rope_bf16: lib
+                    .get::<FnStrassenFusedQkRmsNormRopeBf16>(b"strassen_fused_qk_rmsnorm_rope_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                fused_rmsnorm_rope_split_per_head_bf16: lib
+                    .get::<FnStrassenFusedRmsNormRopeSplitPerHeadBf16>(
+                        b"strassen_fused_rmsnorm_rope_split_per_head_bf16\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
             })
         }
     }
 }
 
-/// Optional runtime-loaded cuDNN 9 Flash SDPA & Tensor Core Conv2d function table
+/// Optional runtime-loaded cuDNN 9 Flash SDPA & NHWC Graph Tensor Core Conv2d function table
 /// exported by `crates/strassen/csrc/strassen_cudnn.cu`.
 ///
 /// Deliberately neither `Clone` nor `Copy` and held privately inside [`KernelSidecarBundle`]
@@ -815,7 +936,10 @@ pub(crate) struct StrassenCudnnBundle {
     pub(crate) sdpa_prepare: FnStrassenCudnnSdpaPrepare,
     pub(crate) sdpa_bf16: FnStrassenFlashSdpaBf16,
     pub(crate) conv2d_available: Option<FnStrassenCudnnAvailable>,
+    pub(crate) conv2d_prepare: Option<FnStrassenCudnnConv2dPrepare>,
     pub(crate) conv2d_bf16: Option<FnStrassenCudnnConv2dBf16>,
+    pub(crate) conv2d_nhwc_prepare: Option<FnStrassenCudnnConv2dPrepare>,
+    pub(crate) conv2d_nhwc_bf16: Option<FnStrassenCudnnConv2dBf16>,
 }
 
 #[cfg(feature = "cuda")]
@@ -837,8 +961,20 @@ impl StrassenCudnnBundle {
                     .get::<FnStrassenCudnnAvailable>(b"strassen_cudnn_conv2d_available\0")
                     .ok()
                     .map(|s| *s),
+                conv2d_prepare: lib
+                    .get::<FnStrassenCudnnConv2dPrepare>(b"strassen_cudnn_conv2d_prepare\0")
+                    .ok()
+                    .map(|s| *s),
                 conv2d_bf16: lib
                     .get::<FnStrassenCudnnConv2dBf16>(b"strassen_cudnn_conv2d_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                conv2d_nhwc_prepare: lib
+                    .get::<FnStrassenCudnnConv2dPrepare>(b"strassen_cudnn_conv2d_nhwc_prepare\0")
+                    .ok()
+                    .map(|s| *s),
+                conv2d_nhwc_bf16: lib
+                    .get::<FnStrassenCudnnConv2dBf16>(b"strassen_cudnn_conv2d_nhwc_bf16\0")
                     .ok()
                     .map(|s| *s),
             })
@@ -973,6 +1109,26 @@ impl KernelSidecarBundle {
         )
     }
 
+    /// Whether the loaded sidecar exports all xs-234 Slice 1 fused pre/post epilogue kernels.
+    #[inline]
+    pub fn has_fused_epilogues(&self) -> bool {
+        self.elementwise.as_ref().is_some_and(|e| {
+            e.fused_adaln_rmsnorm_bf16.is_some()
+                && e.fused_adaln_layernorm_bf16.is_some()
+                && e.fused_gate_residual_bf16.is_some()
+                && e.fused_qk_rmsnorm_rope_bf16.is_some()
+                && e.fused_rmsnorm_rope_split_per_head_bf16.is_some()
+        })
+    }
+
+    /// Whether the loaded sidecar exports cuDNN 9 NHWC Graph Conv2d (`strassen_cudnn_conv2d_nhwc_bf16`).
+    #[inline]
+    pub fn has_cudnn_conv2d_nhwc(&self) -> bool {
+        self.cudnn
+            .as_ref()
+            .is_some_and(|c| c.conv2d_nhwc_bf16.is_some() && c.conv2d_prepare.is_some())
+    }
+
     /// Borrow the required BF16 elementwise/norm/RoPE/SDPA/Euler function table tied to `&self`.
     pub(crate) fn require_elementwise(&self) -> Result<&StrassenElementwiseBundle> {
         self.elementwise.as_ref().ok_or_else(|| {
@@ -1017,5 +1173,79 @@ impl KernelSidecarBundle {
     #[inline]
     pub(crate) fn int8_mma_sync_gemm(&self) -> Option<FnCozyInt8MmaSyncGemm> {
         self.int8_mma_sync_gemm
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::size_of;
+
+    #[test]
+    fn xs234_abi_fn_pointer_types_are_pointer_sized() {
+        assert_eq!(size_of::<FnStrassenFusedAdalnRmsNormBf16>(), size_of::<usize>());
+        assert_eq!(
+            size_of::<FnStrassenFusedAdalnLayerNormBf16>(),
+            size_of::<usize>()
+        );
+        assert_eq!(size_of::<FnStrassenFusedGateResidualBf16>(), size_of::<usize>());
+        assert_eq!(
+            size_of::<FnStrassenFusedQkRmsNormRopeBf16>(),
+            size_of::<usize>()
+        );
+        assert_eq!(
+            size_of::<FnStrassenFusedRmsNormRopeSplitPerHeadBf16>(),
+            size_of::<usize>()
+        );
+        assert_eq!(size_of::<FnStrassenCudnnConv2dPrepare>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenCudnnConv2dBf16>(), size_of::<usize>());
+    }
+
+    #[test]
+    fn csrc_exports_match_all_xs234_abi_symbol_names() {
+        let ew_src = include_str!("../../csrc/strassen_elementwise.cu");
+        for sym in [
+            "int strassen_fused_adaln_rmsnorm_bf16(",
+            "int strassen_fused_adaln_layernorm_bf16(",
+            "int strassen_fused_gate_residual_bf16(",
+            "int strassen_fused_qk_rmsnorm_rope_bf16(",
+            "int strassen_fused_rmsnorm_rope_split_per_head_bf16(",
+        ] {
+            assert!(
+                ew_src.contains(sym),
+                "strassen_elementwise.cu is missing expected C-ABI entrypoint `{sym}`"
+            );
+        }
+
+        let cudnn_src = include_str!("../../csrc/strassen_cudnn.cu");
+        for sym in [
+            "int strassen_cudnn_conv2d_available(",
+            "int strassen_cudnn_conv2d_prepare(",
+            "int strassen_cudnn_conv2d_nhwc_prepare(",
+            "int strassen_cudnn_conv2d_nhwc_bf16(",
+            "int strassen_cudnn_conv2d_bf16(",
+        ] {
+            assert!(
+                cudnn_src.contains(sym),
+                "strassen_cudnn.cu is missing expected C-ABI entrypoint `{sym}`"
+            );
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn optional_symbol_resolution_handles_non_sidecar_library_gracefully() {
+        // Loading the current process image (`dlopen(NULL)`) must succeed and cleanly report
+        // `None` for all optional sidecar bundles without panicking or failing `load`.
+        // SAFETY: `Library::from(libloading::os::unix::Library::this())` opens the current process
+        // handle (equivalent to `dlopen(NULL, RTLD_LAZY)`), which does not unload on drop.
+        #[cfg(unix)]
+        {
+            let this_lib: Library = libloading::os::unix::Library::this().into();
+            assert!(StrassenElementwiseBundle::try_from_library(&this_lib).is_none());
+            assert!(StrassenCudnnBundle::try_from_library(&this_lib).is_none());
+            assert!(StrassenLtxOpsBundle::try_from_library(&this_lib).is_none());
+            assert!(StrassenConvVaeBundle::try_from_library(&this_lib).is_none());
+        }
     }
 }

@@ -42,6 +42,23 @@ impl StrassenConvVaeOps {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn prepare_cudnn_conv2d(
+        &self,
+        batch: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        k_h: usize,
+        k_w: usize,
+        stride: usize,
+        pad: usize,
+    ) -> bool {
+        self.inner
+            .prepare_cudnn_conv2d(batch, c_in, h_in, w_in, c_out, k_h, k_w, stride, pad)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn group_norm_bf16(
         &self,
         x: CuDevicePtr,

@@ -2499,8 +2499,137 @@ impl StrassenKernelOps {
         )
     }
 
-    /// Run cuDNN 9 Tensor Core BF16 NCHW Conv2d (`CUDNN_TENSOR_OP_MATH` / `IMPLICIT_PRECOMP_GEMM`).
-    /// Returns `Err` if cuDNN 9 CNN is unavailable or declines the shape so callers fall back
+    /// Pre-build and cache a cuDNN 9 NHWC Graph Conv2d execution plan + NHWC scratch OUTSIDE
+    /// CUDA Graph capture for NCHW callers (`strassen_cudnn_conv2d_bf16`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cudnn_conv2d_prepare(
+        &self,
+        n: i32,
+        c_in: i32,
+        h_in: i32,
+        w_in: i32,
+        c_out: i32,
+        kh: i32,
+        kw: i32,
+        stride_h: i32,
+        stride_w: i32,
+        pad_h: i32,
+        pad_w: i32,
+        dilation_h: i32,
+        dilation_w: i32,
+    ) -> Result<()> {
+        let func = self
+            .sidecar
+            .cudnn()
+            .and_then(|c| c.conv2d_prepare)
+            .ok_or_else(|| {
+                Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_prepare".into())
+            })?;
+        // SAFETY: Validated positive shape/kernel metadata for NHWC Graph plan caching outside capture.
+        check_cu("strassen_cudnn_conv2d_prepare", unsafe {
+            func(
+                n, c_in, h_in, w_in, c_out, kh, kw, stride_h, stride_w, pad_h, pad_w, dilation_h,
+                dilation_w,
+            )
+        })
+    }
+
+    /// Pre-build and cache a cuDNN 9 native NHWC Graph Conv2d execution plan OUTSIDE CUDA Graph capture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cudnn_conv2d_nhwc_prepare(
+        &self,
+        n: i32,
+        c_in: i32,
+        h_in: i32,
+        w_in: i32,
+        c_out: i32,
+        kh: i32,
+        kw: i32,
+        stride_h: i32,
+        stride_w: i32,
+        pad_h: i32,
+        pad_w: i32,
+        dilation_h: i32,
+        dilation_w: i32,
+    ) -> Result<()> {
+        let func = self
+            .sidecar
+            .cudnn()
+            .and_then(|c| c.conv2d_nhwc_prepare)
+            .ok_or_else(|| {
+                Error::Kernel(
+                    "loaded sidecar does not export strassen_cudnn_conv2d_nhwc_prepare".into(),
+                )
+            })?;
+        // SAFETY: Validated positive shape/kernel metadata for native NHWC Graph plan caching outside capture.
+        check_cu("strassen_cudnn_conv2d_nhwc_prepare", unsafe {
+            func(
+                n, c_in, h_in, w_in, c_out, kh, kw, stride_h, stride_w, pad_h, pad_w, dilation_h,
+                dilation_w,
+            )
+        })
+    }
+
+    /// Run cuDNN 9 NHWC Graph Tensor Core BF16 Conv2d directly on channels-last `[N, H, W, C]`
+    /// activations and `[C_out, kH, kW, C_in]` weights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cudnn_conv2d_nhwc_bf16(
+        &self,
+        x_nhwc: CuDevicePtr,
+        w_nhwc: CuDevicePtr,
+        y_nhwc: CuDevicePtr,
+        n: i32,
+        c_in: i32,
+        h_in: i32,
+        w_in: i32,
+        c_out: i32,
+        kh: i32,
+        kw: i32,
+        stride_h: i32,
+        stride_w: i32,
+        pad_h: i32,
+        pad_w: i32,
+        dilation_h: i32,
+        dilation_w: i32,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self
+            .sidecar
+            .cudnn()
+            .and_then(|c| c.conv2d_nhwc_bf16)
+            .ok_or_else(|| {
+                Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_nhwc_bf16".into())
+            })?;
+        // SAFETY: Caller supplies valid NHWC BF16 `x_nhwc`, `w_nhwc`, `y_nhwc` and scratch `workspace` on `stream`.
+        check_cu("strassen_cudnn_conv2d_nhwc_bf16", unsafe {
+            func(
+                x_nhwc as *const c_void,
+                w_nhwc as *const c_void,
+                y_nhwc as *mut c_void,
+                n,
+                c_in,
+                h_in,
+                w_in,
+                c_out,
+                kh,
+                kw,
+                stride_h,
+                stride_w,
+                pad_h,
+                pad_w,
+                dilation_h,
+                dilation_w,
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Run cuDNN 9 Tensor Core BF16 NCHW Conv2d (NHWC Graph fast path + tiled transpose, falling
+    /// back cleanly to classic cuDNN CNN NCHW Conv2d).
+    /// Returns `Err` if cuDNN 9 is unavailable or declines the shape so callers fall back
     /// cleanly to strip-tiled `im2col + CublasLt`.
     #[allow(clippy::too_many_arguments)]
     pub fn cudnn_conv2d_bf16(
@@ -3165,6 +3294,369 @@ impl StrassenKernelOps {
         check_cu("strassen_gelu_tanh_bf16", unsafe {
             (ltx.gelu_tanh_bf16)(x as *const c_void, out as *mut c_void, count, stream.raw())
         })
+    }
+
+    /// Whether the loaded sidecar exports `strassen_fused_adaln_rmsnorm_bf16`.
+    #[inline]
+    pub fn has_fused_adaln_rmsnorm(&self) -> bool {
+        self.ew().fused_adaln_rmsnorm_bf16.is_some()
+    }
+
+    /// Whether the loaded sidecar exports `strassen_fused_adaln_layernorm_bf16`.
+    #[inline]
+    pub fn has_fused_adaln_layernorm(&self) -> bool {
+        self.ew().fused_adaln_layernorm_bf16.is_some()
+    }
+
+    /// Whether the loaded sidecar exports `strassen_fused_gate_residual_bf16`.
+    #[inline]
+    pub fn has_fused_gate_residual(&self) -> bool {
+        self.ew().fused_gate_residual_bf16.is_some()
+    }
+
+    /// Whether the loaded sidecar exports `strassen_fused_qk_rmsnorm_rope_bf16`.
+    #[inline]
+    pub fn has_fused_qk_rmsnorm_rope(&self) -> bool {
+        self.ew().fused_qk_rmsnorm_rope_bf16.is_some()
+    }
+
+    /// Whether the loaded sidecar exports `strassen_fused_rmsnorm_rope_split_per_head_bf16`.
+    #[inline]
+    pub fn has_fused_rmsnorm_rope_split_per_head(&self) -> bool {
+        self.ew().fused_rmsnorm_rope_split_per_head_bf16.is_some()
+    }
+
+    /// Single-pass fused RMSNorm (+ optional weight) + AdaLN modulation:
+    /// `out[r, c] = (RMSNorm(x[r], eps) * weight[c]?) * (1 + scale[mod_r, c]?) + shift[mod_r, c]?`.
+    ///
+    /// Automatically falls back to unfused ops if an older sidecar lacks the fused symbol.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_adaln_rmsnorm_bf16(
+        &self,
+        out: CuDevicePtr,
+        x: CuDevicePtr,
+        weight: Option<CuDevicePtr>,
+        shift: Option<CuDevicePtr>,
+        scale: Option<CuDevicePtr>,
+        rows: i64,
+        cols: i32,
+        rows_per_mod: i64,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if let Some(func) = self.ew().fused_adaln_rmsnorm_bf16 {
+            let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
+            let sh_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
+            let sc_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
+            // SAFETY: Caller supplies valid BF16 device buffers matching `(rows, cols)` and `rows_per_mod`.
+            return check_cu("strassen_fused_adaln_rmsnorm_bf16", unsafe {
+                func(
+                    out as *mut c_void,
+                    x as *const c_void,
+                    w_ptr,
+                    sh_ptr,
+                    sc_ptr,
+                    rows,
+                    cols,
+                    rows_per_mod,
+                    eps,
+                    stream.raw(),
+                )
+            });
+        }
+        // Graceful fallback for older sidecars without `strassen_fused_adaln_rmsnorm_bf16`.
+        if weight.is_none() && self.sidecar.has_ltx_ops() {
+            return self.rms_adaln_modulate_bf16(
+                x,
+                shift,
+                scale,
+                out,
+                rows,
+                cols,
+                rows_per_mod,
+                eps,
+                stream,
+            );
+        }
+        self.rms_norm_bf16(x, weight, out, rows, cols, eps, stream)?;
+        if shift.is_some() || scale.is_some() {
+            self.affine_modulate_bf16(out, shift, scale, out, rows, cols, rows_per_mod, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Single-pass fused LayerNorm (+ optional weight/bias) + AdaLN modulation:
+    /// `out[r, c] = (LayerNorm(x[r], eps) * weight[c]? + bias[c]?) * (1 + scale[mod_r, c]?) + shift[mod_r, c]?`.
+    ///
+    /// Automatically falls back to `strassen_adaln_modulate_bf16` if an older sidecar lacks the fused symbol.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_adaln_layernorm_bf16(
+        &self,
+        out: CuDevicePtr,
+        x: CuDevicePtr,
+        weight: Option<CuDevicePtr>,
+        bias: Option<CuDevicePtr>,
+        shift: Option<CuDevicePtr>,
+        scale: Option<CuDevicePtr>,
+        rows: i64,
+        cols: i32,
+        rows_per_mod: i64,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if let Some(func) = self.ew().fused_adaln_layernorm_bf16 {
+            let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
+            let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+            let sh_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
+            let sc_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
+            // SAFETY: Caller supplies valid BF16 device buffers matching `(rows, cols)` and `rows_per_mod`.
+            return check_cu("strassen_fused_adaln_layernorm_bf16", unsafe {
+                func(
+                    out as *mut c_void,
+                    x as *const c_void,
+                    w_ptr,
+                    b_ptr,
+                    sh_ptr,
+                    sc_ptr,
+                    rows,
+                    cols,
+                    rows_per_mod,
+                    eps,
+                    stream.raw(),
+                )
+            });
+        }
+        // Graceful fallback for older sidecars when elementwise_affine is false.
+        if weight.is_none() && bias.is_none() {
+            return self.adaln_modulate_bf16(
+                x,
+                shift.unwrap_or(0),
+                scale.unwrap_or(0),
+                out,
+                rows,
+                cols,
+                rows_per_mod,
+                eps,
+                stream,
+            );
+        }
+        Err(Error::Kernel(
+            "loaded sidecar is missing strassen_fused_adaln_layernorm_bf16 for affine LayerNorm+AdaLN; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                .into(),
+        ))
+    }
+
+    /// Single-pass fused gated residual (`bf16x2` vectorized when aligned):
+    /// `out[r, c] = residual[r, c] + gate[g_r, c]? * x[r, c]` (supports in-place `out == residual`).
+    ///
+    /// Automatically falls back to `strassen_gated_residual_bf16` for in-place updates on older sidecars.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_gate_residual_bf16(
+        &self,
+        out: CuDevicePtr,
+        residual: CuDevicePtr,
+        x: CuDevicePtr,
+        gate: Option<CuDevicePtr>,
+        rows: i64,
+        cols: i32,
+        rows_per_gate: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if let Some(func) = self.ew().fused_gate_residual_bf16 {
+            let gate_ptr = gate.map_or(std::ptr::null(), |p| p as *const c_void);
+            // SAFETY: Caller supplies valid BF16 device buffers matching `(rows, cols)` and `rows_per_gate`.
+            return check_cu("strassen_fused_gate_residual_bf16", unsafe {
+                func(
+                    out as *mut c_void,
+                    residual as *const c_void,
+                    x as *const c_void,
+                    gate_ptr,
+                    rows,
+                    cols,
+                    rows_per_gate,
+                    stream.raw(),
+                )
+            });
+        }
+        if out == residual {
+            return self.gated_residual_bf16(residual, x, gate, rows, cols, rows_per_gate, stream);
+        }
+        Err(Error::Kernel(
+            "loaded sidecar is missing strassen_fused_gate_residual_bf16 for out-of-place gated residual; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                .into(),
+        ))
+    }
+
+    /// Single-pass fused per-head Q/K RMSNorm + full/partial interleaved or split-half RoPE.
+    ///
+    /// Eliminates 2-3 separate kernel launches and 2-3 HBM round-trips over `[B, S, H, D]`.
+    /// Automatically falls back to `qk_rms_norm_bf16` + `rope_4d_bf16` on older sidecars for full RoPE.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_qk_rmsnorm_rope_bf16(
+        &self,
+        q: CuDevicePtr,
+        k: Option<CuDevicePtr>,
+        q_weight: Option<CuDevicePtr>,
+        k_weight: Option<CuDevicePtr>,
+        cos_table: CuDevicePtr,
+        sin_table: CuDevicePtr,
+        batch: i32,
+        seq: i32,
+        heads: i32,
+        head_dim: i32,
+        rotary_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        interleaved: bool,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if let Some(func) = self.ew().fused_qk_rmsnorm_rope_bf16 {
+            let k_ptr = k.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
+            let qw_ptr = q_weight.map_or(std::ptr::null(), |p| p as *const c_void);
+            let kw_ptr = k_weight.map_or(std::ptr::null(), |p| p as *const c_void);
+            // SAFETY: Caller supplies valid Q/K, weight, and f32 cos/sin tables matching shape & strides.
+            let rc = unsafe {
+                func(
+                    q as *mut c_void,
+                    k_ptr,
+                    qw_ptr,
+                    kw_ptr,
+                    cos_table as *const f32,
+                    sin_table as *const f32,
+                    batch,
+                    seq,
+                    heads,
+                    head_dim,
+                    rotary_dim,
+                    q_seq_stride,
+                    k_seq_stride,
+                    i32::from(interleaved),
+                    eps,
+                    stream.raw(),
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            if rotary_dim > 0 && rotary_dim < head_dim {
+                return check_cu("strassen_fused_qk_rmsnorm_rope_bf16", rc);
+            }
+        }
+        // Graceful fallback for older sidecars (or head_dim > 256) on full-head RoPE.
+        if rotary_dim > 0 && rotary_dim < head_dim {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_fused_qk_rmsnorm_rope_bf16 for partial RoPE; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        }
+        let tokens = i64::from(batch) * i64::from(seq);
+        self.qk_rms_norm_bf16(
+            q,
+            q_weight.unwrap_or(0),
+            q,
+            tokens,
+            heads,
+            head_dim,
+            q_seq_stride,
+            eps,
+            stream,
+        )?;
+        if let Some(k_ptr) = k {
+            self.qk_rms_norm_bf16(
+                k_ptr,
+                k_weight.unwrap_or(0),
+                k_ptr,
+                tokens,
+                heads,
+                head_dim,
+                k_seq_stride,
+                eps,
+                stream,
+            )?;
+        }
+        self.rope_4d_bf16(
+            q,
+            k,
+            cos_table,
+            sin_table,
+            batch,
+            seq,
+            heads,
+            head_dim,
+            q_seq_stride,
+            k_seq_stride,
+            interleaved,
+            stream,
+        )
+    }
+
+    /// Single-pass fused full-width RMSNorm (`heads * head_dim`) + per-head split-half RoPE
+    /// (`LTX-2.5` self- and cross-modal attention).
+    ///
+    /// Automatically falls back to `rms_norm_bf16` + `rope_split_per_head_bf16` on older sidecars.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_rmsnorm_rope_split_per_head_bf16(
+        &self,
+        q: CuDevicePtr,
+        k: Option<CuDevicePtr>,
+        q_weight: Option<CuDevicePtr>,
+        k_weight: Option<CuDevicePtr>,
+        cos_table: CuDevicePtr,
+        sin_table: CuDevicePtr,
+        batch: i32,
+        seq: i32,
+        heads: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if let Some(func) = self.ew().fused_rmsnorm_rope_split_per_head_bf16 {
+            let k_ptr = k.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
+            let qw_ptr = q_weight.map_or(std::ptr::null(), |p| p as *const c_void);
+            let kw_ptr = k_weight.map_or(std::ptr::null(), |p| p as *const c_void);
+            // SAFETY: Caller supplies valid Q/K, full-width weights, and per-head f32 cos/sin tables.
+            return check_cu("strassen_fused_rmsnorm_rope_split_per_head_bf16", unsafe {
+                func(
+                    q as *mut c_void,
+                    k_ptr,
+                    qw_ptr,
+                    kw_ptr,
+                    cos_table as *const f32,
+                    sin_table as *const f32,
+                    batch,
+                    seq,
+                    heads,
+                    head_dim,
+                    q_seq_stride,
+                    k_seq_stride,
+                    eps,
+                    stream.raw(),
+                )
+            });
+        }
+        // Graceful fallback for older sidecars without the fused symbol.
+        let tokens = i64::from(batch) * i64::from(seq);
+        let inner_dim = heads * head_dim;
+        self.rms_norm_bf16(q, q_weight, q, tokens, inner_dim, eps, stream)?;
+        if let Some(k_ptr) = k {
+            self.rms_norm_bf16(k_ptr, k_weight, k_ptr, tokens, inner_dim, eps, stream)?;
+        }
+        self.rope_split_per_head_bf16(
+            q,
+            k,
+            cos_table,
+            sin_table,
+            batch,
+            seq,
+            heads,
+            head_dim,
+            q_seq_stride,
+            k_seq_stride,
+            stream,
+        )
     }
 }
 
@@ -3993,6 +4485,100 @@ impl StrassenConvVaeOps {
                 stride,
             ) == 0
         }
+    }
+
+    /// Pre-build and cache a cuDNN 9 NHWC Graph Conv2d execution plan (+ NHWC scratch) OUTSIDE
+    /// CUDA Graph capture so captured NCHW `conv2d_bf16` stages execute on NHWC Tensor Cores.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_cudnn_conv2d(
+        &self,
+        batch: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        k_h: usize,
+        k_w: usize,
+        stride: usize,
+        pad: usize,
+    ) -> bool {
+        if !self.cudnn_conv2d_ready {
+            return false;
+        }
+        let Some(prepare) = self.sidecar.cudnn().and_then(|c| c.conv2d_prepare) else {
+            return false;
+        };
+        // SAFETY: Pre-finalizes cuDNN 9 NHWC Graph Conv2d plan and pre-sizes device scratch outside capture.
+        unsafe {
+            prepare(
+                batch as c_int,
+                c_in as c_int,
+                h_in as c_int,
+                w_in as c_int,
+                c_out as c_int,
+                k_h as c_int,
+                k_w as c_int,
+                stride as c_int,
+                stride as c_int,
+                pad as c_int,
+                pad as c_int,
+                1,
+                1,
+            ) == 0
+        }
+    }
+
+    /// Execute native NHWC cuDNN 9 Graph Tensor Core BF16 Conv2d directly on `[N, H, W, C]`
+    /// activations and `[C_out, kH, kW, C_in]` weights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_nhwc_bf16(
+        &self,
+        x_nhwc: CuDevicePtr,
+        w_nhwc: CuDevicePtr,
+        y_nhwc: CuDevicePtr,
+        batch: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        k_h: usize,
+        k_w: usize,
+        stride: usize,
+        pad: usize,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self
+            .sidecar
+            .cudnn()
+            .and_then(|c| c.conv2d_nhwc_bf16)
+            .ok_or_else(|| {
+                Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_nhwc_bf16".into())
+            })?;
+        // SAFETY: Caller provides valid NHWC BF16 device buffers and scratch workspace on `stream`.
+        check_cu("strassen_cudnn_conv2d_nhwc_bf16", unsafe {
+            func(
+                x_nhwc as *const c_void,
+                w_nhwc as *const c_void,
+                y_nhwc as *mut c_void,
+                batch as c_int,
+                c_in as c_int,
+                h_in as c_int,
+                w_in as c_int,
+                c_out as c_int,
+                k_h as c_int,
+                k_w as c_int,
+                stride as c_int,
+                stride as c_int,
+                pad as c_int,
+                pad as c_int,
+                1,
+                1,
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
+                stream.raw(),
+            )
+        })
     }
 
     /// GroupNorm (`[B, C, HW]`, NCHW) with optional fused SiLU activation.

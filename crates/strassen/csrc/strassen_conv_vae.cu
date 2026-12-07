@@ -208,43 +208,49 @@ __global__ void bias_nhwc_to_nchw_strip_bf16_kernel(
 }
 
 // ============================================================================
-// 4. NCHW <-> NHWC layout permutations
+// 4. NCHW <-> NHWC layout permutations (bank-conflict-free 32x32 tiled transpose)
 // ============================================================================
 
-__global__ void nchw_to_nhwc_bf16_kernel(
-    const __nv_bfloat16* __restrict__ src,
-    __nv_bfloat16* __restrict__ dst,
-    int batch,
-    int channels,
-    int64_t hw) {
-    const int64_t total = static_cast<int64_t>(batch) * channels * hw;
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total) {
-        return;
-    }
-    const int64_t p = idx % hw;
-    const int64_t tmp = idx / hw;
-    const int c = static_cast<int>(tmp % channels);
-    const int b = static_cast<int>(tmp / channels);
-    dst[(static_cast<int64_t>(b) * hw + p) * channels + c] = src[idx];
-}
+constexpr int kPermTile = 32;
+constexpr int kPermBlockRows = 8;
 
-__global__ void nhwc_to_nchw_bf16_kernel(
+__global__ void tiled_layout_transpose_bf16_kernel(
     const __nv_bfloat16* __restrict__ src,
     __nv_bfloat16* __restrict__ dst,
     int batch,
-    int channels,
-    int64_t hw) {
-    const int64_t total = static_cast<int64_t>(batch) * channels * hw;
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total) {
-        return;
+    int64_t rows,
+    int64_t cols) {
+    __shared__ __nv_bfloat16 tile[kPermTile][kPermTile + 1];
+    const int64_t mat_elems = rows * cols;
+    const int64_t num_tiles_y = (rows + kPermTile - 1) / kPermTile;
+    const int64_t bx = static_cast<int64_t>(blockIdx.x);
+
+    for (int b = static_cast<int>(blockIdx.z); b < batch; b += static_cast<int>(gridDim.z)) {
+        const int64_t b_off = static_cast<int64_t>(b) * mat_elems;
+        for (int64_t by = static_cast<int64_t>(blockIdx.y); by < num_tiles_y; by += gridDim.y) {
+            const int64_t x_in = bx * kPermTile + threadIdx.x;
+            const int64_t y_in_base = by * kPermTile + threadIdx.y;
+#pragma unroll
+            for (int j = 0; j < kPermTile; j += kPermBlockRows) {
+                const int64_t y = y_in_base + j;
+                if (y < rows && x_in < cols) {
+                    tile[threadIdx.y + j][threadIdx.x] = src[b_off + y * cols + x_in];
+                }
+            }
+            __syncthreads();
+
+            const int64_t x_out = by * kPermTile + threadIdx.x;
+            const int64_t y_out_base = bx * kPermTile + threadIdx.y;
+#pragma unroll
+            for (int j = 0; j < kPermTile; j += kPermBlockRows) {
+                const int64_t y = y_out_base + j;
+                if (y < cols && x_out < rows) {
+                    dst[b_off + y * rows + x_out] = tile[threadIdx.x][threadIdx.y + j];
+                }
+            }
+            __syncthreads();
+        }
     }
-    const int c = static_cast<int>(idx % channels);
-    const int64_t tmp = idx / channels;
-    const int64_t p = tmp % hw;
-    const int b = static_cast<int>(tmp / hw);
-    dst[(static_cast<int64_t>(b) * channels + c) * hw + p] = src[idx];
 }
 
 // ============================================================================
@@ -735,15 +741,21 @@ int strassen_nchw_to_nhwc_bf16(
     if (batch <= 0 || channels <= 0 || hw <= 0) {
         return static_cast<int>(cudaSuccess);
     }
-    const int64_t total = static_cast<int64_t>(batch) * channels * hw;
-    constexpr int kThreads = 256;
-    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    strassen_conv::nchw_to_nhwc_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    const int64_t rows = static_cast<int64_t>(channels);
+    const int64_t cols = hw;
+    const int64_t tiles_x = (cols + strassen_conv::kPermTile - 1) / strassen_conv::kPermTile;
+    const int64_t tiles_y = (rows + strassen_conv::kPermTile - 1) / strassen_conv::kPermTile;
+    const dim3 grid(
+        static_cast<unsigned int>(tiles_x),
+        static_cast<unsigned int>(tiles_y < 65535 ? tiles_y : 65535),
+        static_cast<unsigned int>(batch < 65535 ? batch : 65535));
+    const dim3 block(strassen_conv::kPermTile, strassen_conv::kPermBlockRows, 1);
+    strassen_conv::tiled_layout_transpose_bf16_kernel<<<grid, block, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(src),
         static_cast<__nv_bfloat16*>(dst),
         batch,
-        channels,
-        hw);
+        rows,
+        cols);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -757,15 +769,21 @@ int strassen_nhwc_to_nchw_bf16(
     if (batch <= 0 || channels <= 0 || hw <= 0) {
         return static_cast<int>(cudaSuccess);
     }
-    const int64_t total = static_cast<int64_t>(batch) * channels * hw;
-    constexpr int kThreads = 256;
-    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    strassen_conv::nhwc_to_nchw_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    const int64_t rows = hw;
+    const int64_t cols = static_cast<int64_t>(channels);
+    const int64_t tiles_x = (cols + strassen_conv::kPermTile - 1) / strassen_conv::kPermTile;
+    const int64_t tiles_y = (rows + strassen_conv::kPermTile - 1) / strassen_conv::kPermTile;
+    const dim3 grid(
+        static_cast<unsigned int>(tiles_x),
+        static_cast<unsigned int>(tiles_y < 65535 ? tiles_y : 65535),
+        static_cast<unsigned int>(batch < 65535 ? batch : 65535));
+    const dim3 block(strassen_conv::kPermTile, strassen_conv::kPermBlockRows, 1);
+    strassen_conv::tiled_layout_transpose_bf16_kernel<<<grid, block, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(src),
         static_cast<__nv_bfloat16*>(dst),
         batch,
-        channels,
-        hw);
+        rows,
+        cols);
     return static_cast<int>(cudaGetLastError());
 }
 

@@ -1801,23 +1801,38 @@ pub(crate) mod gpu {
                 let n = (self.geom.target_video_tokens - v_start).min(self.scratch.attn_chunk);
                 let src = v_hidden + (v_start as u64) * h_bytes;
                 let dst = self.scratch.video_pred.ptr() + (v_start as u64) * v_dim_bytes;
-                self.ops.rms_norm_bf16(
-                    src,
-                    Some(norm_out_w),
-                    v_normed,
-                    n as i64,
-                    h as i32,
-                    cfg.final_norm_eps,
-                    stream,
-                )?;
-                self.ptx.affine_modulate_bf16(
-                    v_normed,
-                    v_scale,
-                    v_shift,
-                    n as i64,
-                    h as i32,
-                    stream,
-                )?;
+                if self.ops.has_fused_adaln_rmsnorm() {
+                    self.ops.fused_adaln_rmsnorm_bf16(
+                        v_normed,
+                        src,
+                        Some(norm_out_w),
+                        Some(v_shift),
+                        Some(v_scale),
+                        n as i64,
+                        h as i32,
+                        0,
+                        cfg.final_norm_eps,
+                        stream,
+                    )?;
+                } else {
+                    self.ops.rms_norm_bf16(
+                        src,
+                        Some(norm_out_w),
+                        v_normed,
+                        n as i64,
+                        h as i32,
+                        cfg.final_norm_eps,
+                        stream,
+                    )?;
+                    self.ptx.affine_modulate_bf16(
+                        v_normed,
+                        v_scale,
+                        v_shift,
+                        n as i64,
+                        h as i32,
+                        stream,
+                    )?;
+                }
                 self.cublas.linear_bf16(
                     v_normed,
                     w_proj_out,
@@ -1857,23 +1872,38 @@ pub(crate) mod gpu {
                 let n = (self.geom.audio_tokens - a_start).min(self.scratch.attn_chunk);
                 let src = a_hidden + (a_start as u64) * h_bytes;
                 let dst = self.scratch.audio_pred.ptr() + (a_start as u64) * a_dim_bytes;
-                self.ops.rms_norm_bf16(
-                    src,
-                    Some(norm_out_w),
-                    a_normed,
-                    n as i64,
-                    h as i32,
-                    cfg.final_norm_eps,
-                    stream,
-                )?;
-                self.ptx.affine_modulate_bf16(
-                    a_normed,
-                    a_scale,
-                    a_shift,
-                    n as i64,
-                    h as i32,
-                    stream,
-                )?;
+                if self.ops.has_fused_adaln_rmsnorm() {
+                    self.ops.fused_adaln_rmsnorm_bf16(
+                        a_normed,
+                        src,
+                        Some(norm_out_w),
+                        Some(a_shift),
+                        Some(a_scale),
+                        n as i64,
+                        h as i32,
+                        0,
+                        cfg.final_norm_eps,
+                        stream,
+                    )?;
+                } else {
+                    self.ops.rms_norm_bf16(
+                        src,
+                        Some(norm_out_w),
+                        a_normed,
+                        n as i64,
+                        h as i32,
+                        cfg.final_norm_eps,
+                        stream,
+                    )?;
+                    self.ptx.affine_modulate_bf16(
+                        a_normed,
+                        a_scale,
+                        a_shift,
+                        n as i64,
+                        h as i32,
+                        stream,
+                    )?;
+                }
                 self.cublas.linear_bf16(
                     a_normed,
                     w_audio_out,
@@ -2583,29 +2613,52 @@ pub(crate) mod gpu {
             return Ok(());
         }
 
-        // 2. Pre-attention RMSNorm (`norm1`) + per-segment AdaLN `(1 + scale_msa) + shift_msa`.
-        ops.rms_norm_bf16(
-            scratch.packed_hidden.ptr(),
-            Some(block.tensor_va(&format!("{p}.norm1.weight"))?),
-            scratch.work_buf.ptr(),
-            s as i64,
-            h as i32,
-            cfg.norm_eps,
-            stream,
-        )?;
-        for seg in segments {
-            let seg_ptr = scratch.work_buf.ptr() + (seg.start as u64) * h_bytes;
-            let row_ptr = adaln_row_ptr(seg.t_slot, seg.tag);
-            let shift_msa = row_ptr;
-            let scale_msa = row_ptr + h_bytes;
-            ptx.affine_modulate_bf16(
-                seg_ptr,
-                scale_msa,
-                shift_msa,
-                seg.len as i64,
+        // 2. Single-pass fused pre-attention RMSNorm (`norm1`) + per-segment AdaLN `(1 + scale_msa) + shift_msa`.
+        let norm1_w = block.tensor_va(&format!("{p}.norm1.weight"))?;
+        if ops.has_fused_adaln_rmsnorm() {
+            for seg in segments {
+                let in_ptr = scratch.packed_hidden.ptr() + (seg.start as u64) * h_bytes;
+                let out_ptr = scratch.work_buf.ptr() + (seg.start as u64) * h_bytes;
+                let row_ptr = adaln_row_ptr(seg.t_slot, seg.tag);
+                let shift_msa = row_ptr;
+                let scale_msa = row_ptr + h_bytes;
+                ops.fused_adaln_rmsnorm_bf16(
+                    out_ptr,
+                    in_ptr,
+                    Some(norm1_w),
+                    Some(shift_msa),
+                    Some(scale_msa),
+                    seg.len as i64,
+                    h as i32,
+                    0,
+                    cfg.norm_eps,
+                    stream,
+                )?;
+            }
+        } else {
+            ops.rms_norm_bf16(
+                scratch.packed_hidden.ptr(),
+                Some(norm1_w),
+                scratch.work_buf.ptr(),
+                s as i64,
                 h as i32,
+                cfg.norm_eps,
                 stream,
             )?;
+            for seg in segments {
+                let seg_ptr = scratch.work_buf.ptr() + (seg.start as u64) * h_bytes;
+                let row_ptr = adaln_row_ptr(seg.t_slot, seg.tag);
+                let shift_msa = row_ptr;
+                let scale_msa = row_ptr + h_bytes;
+                ptx.affine_modulate_bf16(
+                    seg_ptr,
+                    scale_msa,
+                    shift_msa,
+                    seg.len as i64,
+                    h as i32,
+                    stream,
+                )?;
+            }
         }
 
         // 3. Joint Q/K/V projections: `[S, 5376] -> [S, 7168]`.
@@ -2640,43 +2693,64 @@ pub(crate) mod gpu {
             stream,
         )?;
 
-        // 4. Per-head Q/K RMSNorm (`56` heads × `128`).
-        ops.qk_rms_norm_bf16(
-            scratch.q_buf.ptr(),
-            block.tensor_va(&format!("{p}.attn.norm_q.weight"))?,
-            scratch.q_buf.ptr(),
-            s as i64,
-            heads,
-            head_dim,
-            inner as i64,
-            cfg.qk_norm_eps,
-            stream,
-        )?;
-        ops.qk_rms_norm_bf16(
-            scratch.k_buf.ptr(),
-            block.tensor_va(&format!("{p}.attn.norm_k.weight"))?,
-            scratch.k_buf.ptr(),
-            s as i64,
-            heads,
-            head_dim,
-            inner as i64,
-            cfg.qk_norm_eps,
-            stream,
-        )?;
-
-        // 5. Partial split-half 3D RoPE on leading 96 channels of Q and K (32 pass-through).
-        ptx.partial_rope_bf16(
-            scratch.q_buf.ptr(),
-            Some(scratch.k_buf.ptr()),
-            scratch.cos_table.ptr(),
-            scratch.sin_table.ptr(),
-            s as i32,
-            heads,
-            head_dim,
-            (3 * cfg.rope_freq_dim) as i32,
-            inner as i64,
-            stream,
-        )?;
+        // 4-5. Fused per-head Q/K RMSNorm (`56` heads × `128`) + partial split-half 3D RoPE.
+        let norm_q_w = block.tensor_va(&format!("{p}.attn.norm_q.weight"))?;
+        let norm_k_w = block.tensor_va(&format!("{p}.attn.norm_k.weight"))?;
+        if ops.has_fused_qk_rmsnorm_rope() {
+            ops.fused_qk_rmsnorm_rope_bf16(
+                scratch.q_buf.ptr(),
+                Some(scratch.k_buf.ptr()),
+                Some(norm_q_w),
+                Some(norm_k_w),
+                scratch.cos_table.ptr(),
+                scratch.sin_table.ptr(),
+                1,
+                s as i32,
+                heads,
+                head_dim,
+                cfg.rotary_dim() as i32,
+                inner as i64,
+                inner as i64,
+                false,
+                cfg.qk_norm_eps,
+                stream,
+            )?;
+        } else {
+            ops.qk_rms_norm_bf16(
+                scratch.q_buf.ptr(),
+                norm_q_w,
+                scratch.q_buf.ptr(),
+                s as i64,
+                heads,
+                head_dim,
+                inner as i64,
+                cfg.qk_norm_eps,
+                stream,
+            )?;
+            ops.qk_rms_norm_bf16(
+                scratch.k_buf.ptr(),
+                norm_k_w,
+                scratch.k_buf.ptr(),
+                s as i64,
+                heads,
+                head_dim,
+                inner as i64,
+                cfg.qk_norm_eps,
+                stream,
+            )?;
+            ptx.partial_rope_bf16(
+                scratch.q_buf.ptr(),
+                Some(scratch.k_buf.ptr()),
+                scratch.cos_table.ptr(),
+                scratch.sin_table.ptr(),
+                s as i32,
+                heads,
+                head_dim,
+                (3 * cfg.rope_freq_dim) as i32,
+                inner as i64,
+                stream,
+            )?;
+        }
 
         // 6. Full self-attention (SM80+ WMMA BF16 FlashAttention-2 SDPA on head_dim = 128).
         ops.flash_sdpa_bf16(
@@ -2712,7 +2786,8 @@ pub(crate) mod gpu {
             let x_ptr = scratch.packed_hidden.ptr() + (seg.start as u64) * h_bytes;
             let sub_ptr = scratch.work_buf.ptr() + (seg.start as u64) * h_bytes;
             let gate_msa = adaln_row_ptr(seg.t_slot, seg.tag) + 2 * h_bytes;
-            ops.gated_residual_bf16(
+            ops.fused_gate_residual_bf16(
+                x_ptr,
                 x_ptr,
                 sub_ptr,
                 Some(gate_msa),
@@ -2723,29 +2798,52 @@ pub(crate) mod gpu {
             )?;
         }
 
-        // 8. Pre-FFN RMSNorm (`norm2`) + per-segment AdaLN `(1 + scale_mlp) + shift_mlp`.
-        ops.rms_norm_bf16(
-            scratch.packed_hidden.ptr(),
-            Some(block.tensor_va(&format!("{p}.norm2.weight"))?),
-            scratch.work_buf.ptr(),
-            s as i64,
-            h as i32,
-            cfg.norm_eps,
-            stream,
-        )?;
-        for seg in segments {
-            let seg_ptr = scratch.work_buf.ptr() + (seg.start as u64) * h_bytes;
-            let row_ptr = adaln_row_ptr(seg.t_slot, seg.tag);
-            let shift_mlp = row_ptr + 3 * h_bytes;
-            let scale_mlp = row_ptr + 4 * h_bytes;
-            ptx.affine_modulate_bf16(
-                seg_ptr,
-                scale_mlp,
-                shift_mlp,
-                seg.len as i64,
+        // 8. Single-pass fused pre-FFN RMSNorm (`norm2`) + per-segment AdaLN `(1 + scale_mlp) + shift_mlp`.
+        let norm2_w = block.tensor_va(&format!("{p}.norm2.weight"))?;
+        if ops.has_fused_adaln_rmsnorm() {
+            for seg in segments {
+                let in_ptr = scratch.packed_hidden.ptr() + (seg.start as u64) * h_bytes;
+                let out_ptr = scratch.work_buf.ptr() + (seg.start as u64) * h_bytes;
+                let row_ptr = adaln_row_ptr(seg.t_slot, seg.tag);
+                let shift_mlp = row_ptr + 3 * h_bytes;
+                let scale_mlp = row_ptr + 4 * h_bytes;
+                ops.fused_adaln_rmsnorm_bf16(
+                    out_ptr,
+                    in_ptr,
+                    Some(norm2_w),
+                    Some(shift_mlp),
+                    Some(scale_mlp),
+                    seg.len as i64,
+                    h as i32,
+                    0,
+                    cfg.norm_eps,
+                    stream,
+                )?;
+            }
+        } else {
+            ops.rms_norm_bf16(
+                scratch.packed_hidden.ptr(),
+                Some(norm2_w),
+                scratch.work_buf.ptr(),
+                s as i64,
                 h as i32,
+                cfg.norm_eps,
                 stream,
             )?;
+            for seg in segments {
+                let seg_ptr = scratch.work_buf.ptr() + (seg.start as u64) * h_bytes;
+                let row_ptr = adaln_row_ptr(seg.t_slot, seg.tag);
+                let shift_mlp = row_ptr + 3 * h_bytes;
+                let scale_mlp = row_ptr + 4 * h_bytes;
+                ptx.affine_modulate_bf16(
+                    seg_ptr,
+                    scale_mlp,
+                    shift_mlp,
+                    seg.len as i64,
+                    h as i32,
+                    stream,
+                )?;
+            }
         }
 
         // 9. Chunked SwiGLU FFN (`5376 -> 28672 -> silu_mul -> 14336 -> 5376`) so 15s fits VRAM.
@@ -2771,7 +2869,8 @@ pub(crate) mod gpu {
             let x_ptr = scratch.packed_hidden.ptr() + (seg.start as u64) * h_bytes;
             let sub_ptr = scratch.work_buf.ptr() + (seg.start as u64) * h_bytes;
             let gate_mlp = adaln_row_ptr(seg.t_slot, seg.tag) + 5 * h_bytes;
-            ops.gated_residual_bf16(
+            ops.fused_gate_residual_bf16(
+                x_ptr,
                 x_ptr,
                 sub_ptr,
                 Some(gate_mlp),

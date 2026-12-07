@@ -759,20 +759,62 @@ pub mod gpu {
             // Pre-build cuDNN 9 Flash SDPA execution plans outside CUDA Graph capture for
             // every SDXL UNet attention stage (`head_dim = 64` runs on cuDNN Tensor Cores at
             // ~200 TFLOPS instead of falling back to scalar SDPA).
+            let h1 = (h0 / 2).max(1);
+            let w1 = (w0 / 2).max(1);
+            let h2 = (h1 / 2).max(1);
+            let w2 = (w1 / 2).max(1);
+            let c0 = model.config.block_out_channels[0] as usize;
+            let c1 = model.config.block_out_channels[1] as usize;
+            let c2 = model.config.block_out_channels[2] as usize;
             if ops.cudnn_sdpa_ready() {
                 let hd = model.config.head_dim as usize;
-                let h1 = h0 / 2;
-                let w1 = w0 / 2;
-                let h2 = h1 / 2;
-                let w2 = w1 / 2;
-                let c1 = model.config.block_out_channels[1] as usize;
-                let c2 = model.config.block_out_channels[2] as usize;
                 let heads1 = c1 / hd;
                 let heads2 = c2 / hd;
                 let _ = ops.prepare_cudnn_sdpa(batch, heads1, h1 * w1, h1 * w1, hd);
                 let _ = ops.prepare_cudnn_sdpa(batch, heads1, h1 * w1, text_tokens, hd);
                 let _ = ops.prepare_cudnn_sdpa(batch, heads2, h2 * w2, h2 * w2, hd);
                 let _ = ops.prepare_cudnn_sdpa(batch, heads2, h2 * w2, text_tokens, hd);
+            }
+
+            // Pre-build cuDNN 9 NHWC Graph Conv2d execution plans + scratch OUTSIDE CUDA Graph
+            // capture so every captured UNet ResNet/downsample/upsample stage hits NHWC Tensor Cores.
+            if ops.cudnn_conv2d_ready() {
+                let conv_shapes: [(usize, usize, usize, usize, usize, usize, usize); 24] = [
+                    // Down0 / Up2 (h0, w0)
+                    (model.config.in_channels as usize, c0, h0, w0, 3, 1, 1),
+                    (c0, model.config.out_channels as usize, h0, w0, 3, 1, 1),
+                    (c0, c0, h0, w0, 3, 1, 1),
+                    (c0, c0, h0, w0, 3, 2, 1),
+                    (c1, c1, h0, w0, 3, 1, 1),
+                    (c1 + c0, c0, h0, w0, 3, 1, 1),
+                    (c1 + c0, c0, h0, w0, 1, 1, 0),
+                    (c0 + c0, c0, h0, w0, 3, 1, 1),
+                    (c0 + c0, c0, h0, w0, 1, 1, 0),
+                    // Down1 / Up1 (h1, w1)
+                    (c0, c1, h1, w1, 3, 1, 1),
+                    (c0, c1, h1, w1, 1, 1, 0),
+                    (c1, c1, h1, w1, 3, 1, 1),
+                    (c1, c1, h1, w1, 3, 2, 1),
+                    (c2, c2, h1, w1, 3, 1, 1),
+                    (c2 + c1, c1, h1, w1, 3, 1, 1),
+                    (c2 + c1, c1, h1, w1, 1, 1, 0),
+                    (c1 + c1, c1, h1, w1, 3, 1, 1),
+                    (c1 + c1, c1, h1, w1, 1, 1, 0),
+                    (c1 + c0, c1, h1, w1, 3, 1, 1),
+                    (c1 + c0, c1, h1, w1, 1, 1, 0),
+                    // Down2 / Mid / Up0 (h2, w2)
+                    (c1, c2, h2, w2, 3, 1, 1),
+                    (c1, c2, h2, w2, 1, 1, 0),
+                    (c2, c2, h2, w2, 3, 1, 1),
+                    (c2 + c2, c2, h2, w2, 3, 1, 1),
+                ];
+                for &(ci, co, h, w, k, s, p) in &conv_shapes {
+                    let _ = ops.prepare_cudnn_conv2d(batch, ci, h, w, co, k, k, s, p);
+                }
+                // Remaining Up0 concat shortcuts + (c2 + c1 -> c2) shapes
+                let _ = ops.prepare_cudnn_conv2d(batch, c2 + c2, h2, w2, c2, 1, 1, 1, 0);
+                let _ = ops.prepare_cudnn_conv2d(batch, c2 + c1, h2, w2, c2, 3, 3, 1, 1);
+                let _ = ops.prepare_cudnn_conv2d(batch, c2 + c1, h2, w2, c2, 1, 1, 1, 0);
             }
 
             let scratch =
