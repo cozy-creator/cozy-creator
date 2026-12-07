@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
-use ember::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use serde::{Deserialize, Serialize};

@@ -1,4 +1,4 @@
-//! Architecture-aware high-level operator dispatch & execution helpers (`ember::ops`).
+//! Architecture-aware high-level operator dispatch & execution helpers (`strassen::ops`).
 //!
 //! Encapsulates Cozy's GPU-verified SM dispatch rules (Ampere/Ada/Hopper/Blackwell datacenter
 //! vs consumer SM120) so model crates in `crates/models/*` can select and invoke `linear`,
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::kernels::{QuantLane, SmArch};
 use crate::{Error, Result};
 
-/// Attention kernel backend selector shared across Ember model runners.
+/// Attention kernel backend selector shared across Strassen model runners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AttnBackend {
@@ -18,11 +18,11 @@ pub enum AttnBackend {
     /// FlashAttention-2 (`fa2`) on `sm_80`/`sm_86`/`sm_89`/`sm_120`.
     #[default]
     Auto,
-    /// High-occupancy SM80+ PTX MMA FlashAttention-2 (`ember_flash_sdpa_bf16`).
+    /// High-occupancy SM80+ PTX MMA FlashAttention-2 (`strassen_flash_sdpa_bf16`).
     Fa2,
-    /// Runtime-loaded cuDNN 9 Flash SDPA (`ember_cudnn_sdpa_bf16`, falls back to `fa2` if unavailable).
+    /// Runtime-loaded cuDNN 9 Flash SDPA (`strassen_cudnn_sdpa_bf16`, falls back to `fa2` if unavailable).
     Cudnn,
-    /// Exact FP32 online-softmax scalar reference (`ember_flash_sdpa_bf16_scalar`).
+    /// Exact FP32 online-softmax scalar reference (`strassen_flash_sdpa_bf16_scalar`).
     Scalar,
 }
 
@@ -73,7 +73,7 @@ impl AttnBackend {
     }
 }
 
-/// Weight quantization lane selector shared across Ember model runners.
+/// Weight quantization lane selector shared across Strassen model runners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BenchWeightLane {
@@ -134,10 +134,10 @@ pub enum LinearBackend {
 pub enum SdpaBackend {
     /// Runtime-loaded cuDNN 9 Composite Flash SDPA (`sm_90` WGMMA FA3, `sm_100` UMMA, `head_dim=64`).
     Cudnn9Flash,
-    /// Ember PTX `mma.sync` FlashAttention-2 (`head_dim=128`, Ampere/Ada/SM120).
-    EmberFlashMma,
-    /// Ember scalar-tiled online-softmax SDPA fallback (arbitrary `head_dim`).
-    EmberFlashScalar,
+    /// Strassen PTX `mma.sync` FlashAttention-2 (`head_dim=128`, Ampere/Ada/SM120).
+    StrassenFlashMma,
+    /// Strassen scalar-tiled online-softmax SDPA fallback (arbitrary `head_dim`).
+    StrassenFlashScalar,
 }
 
 /// Selected backend for NCHW 2D convolution (`SDXL`, `AutoencoderKL`, `FLUX.2 VAE`).
@@ -201,11 +201,11 @@ pub fn select_sdpa_backend(
         return SdpaBackend::Cudnn9Flash;
     }
     if head_dim == 128 {
-        SdpaBackend::EmberFlashMma
+        SdpaBackend::StrassenFlashMma
     } else if has_cudnn_sdpa && (head_dim == 64 || head_dim == 80 || head_dim == 96) {
         SdpaBackend::Cudnn9Flash
     } else {
-        SdpaBackend::EmberFlashScalar
+        SdpaBackend::StrassenFlashScalar
     }
 }
 
@@ -220,10 +220,10 @@ pub fn select_conv2d_backend(has_cudnn_conv2d: bool) -> Conv2dBackend {
 }
 
 /// High-level GPU operator helpers over [`crate::tensor::TensorView`], [`crate::cuda_ffi::CublasLt`],
-/// and [`crate::cuda_ffi::EmberKernelOps`].
+/// and [`crate::cuda_ffi::StrassenKernelOps`].
 #[cfg(feature = "cuda")]
 pub mod gpu {
-    use crate::cuda_ffi::{CublasLt, DeviceBuf, EmberKernelOps, StreamHandle};
+    use crate::cuda_ffi::{CublasLt, DeviceBuf, StrassenKernelOps, StreamHandle};
     use crate::kernels::SmArch;
     use crate::ops::{SdpaBackend, select_sdpa_backend};
     use crate::tensor::{DType, TensorView};
@@ -233,7 +233,7 @@ pub mod gpu {
     #[allow(clippy::too_many_arguments)]
     pub fn linear_bf16(
         cublas: &CublasLt,
-        ops: &EmberKernelOps,
+        ops: &StrassenKernelOps,
         x: &TensorView,
         w: &TensorView,
         bias: Option<&TensorView>,
@@ -282,7 +282,7 @@ pub mod gpu {
     /// Execute SM-aware BF16 SDPA on contiguous `[batch, seq, heads, head_dim]` tensors.
     #[allow(clippy::too_many_arguments)]
     pub fn sdpa_bf16(
-        ops: &EmberKernelOps,
+        ops: &StrassenKernelOps,
         arch: SmArch,
         q: &TensorView,
         k: &TensorView,
@@ -337,7 +337,7 @@ pub mod gpu {
                     stream,
                 )?;
             }
-            SdpaBackend::EmberFlashMma => {
+            SdpaBackend::StrassenFlashMma => {
                 ops.flash_sdpa_bf16(
                     q.ptr(),
                     k.ptr(),
@@ -356,7 +356,7 @@ pub mod gpu {
                     stream,
                 )?;
             }
-            SdpaBackend::EmberFlashScalar => {
+            SdpaBackend::StrassenFlashScalar => {
                 ops.flash_sdpa_bf16_scalar(
                     q.ptr(),
                     k.ptr(),
@@ -382,7 +382,7 @@ pub mod gpu {
     /// Execute cuDNN 9 Tensor Core BF16 NCHW Conv2d over validated 4D [`TensorView`]s.
     #[allow(clippy::too_many_arguments)]
     pub fn conv2d_cudnn_bf16(
-        ops: &EmberKernelOps,
+        ops: &StrassenKernelOps,
         x: &TensorView,
         w: &TensorView,
         y: &TensorView,
@@ -478,10 +478,10 @@ mod tests {
             select_sdpa_backend(SmArch::Sm100, 128, true),
             SdpaBackend::Cudnn9Flash
         );
-        // SM89 / SM120 use Ember PTX MMA FA2 for head_dim=128 and cuDNN 9 for SDXL head_dim=64.
+        // SM89 / SM120 use Strassen PTX MMA FA2 for head_dim=128 and cuDNN 9 for SDXL head_dim=64.
         assert_eq!(
             select_sdpa_backend(SmArch::Sm120, 128, true),
-            SdpaBackend::EmberFlashMma
+            SdpaBackend::StrassenFlashMma
         );
         assert_eq!(
             select_sdpa_backend(SmArch::Sm120, 64, true),
@@ -489,7 +489,7 @@ mod tests {
         );
         assert_eq!(
             select_sdpa_backend(SmArch::Sm120, 64, false),
-            SdpaBackend::EmberFlashScalar
+            SdpaBackend::StrassenFlashScalar
         );
 
         assert_eq!(select_conv2d_backend(true), Conv2dBackend::Cudnn9TensorCore);

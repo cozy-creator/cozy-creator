@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::Parser;
-use ember::kernels::{QuantLane, SmArch};
+use strassen::kernels::{QuantLane, SmArch};
 use sdxl::runner::SdxlBenchConfig;
 use sdxl::scheduler::{SDXL_DEFAULT_GUIDANCE, SDXL_DEFAULT_STEPS};
 use sdxl::vae::VaeVariant;
@@ -55,7 +55,7 @@ struct Cli {
     #[arg(long = "skip-vae")]
     skip_vae: bool,
 
-    /// Path to the precompiled per-SM kernel sidecar (`libember_kernels_sm89.so`).
+    /// Path to the precompiled per-SM kernel sidecar (`libstrassen_kernels_sm89.so`).
     #[arg(long, value_name = "PATH")]
     sidecar: Option<PathBuf>,
 
@@ -95,7 +95,7 @@ struct Cli {
     #[arg(long, default_value_t = 42)]
     seed: u64,
 
-    /// Target VRAM cap in GiB (e.g. `6.0` for `sdxl-6g` streaming; configures `ember::alloc::set_limit`).
+    /// Target VRAM cap in GiB (e.g. `6.0` for `sdxl-6g` streaming; configures `strassen::alloc::set_limit`).
     #[arg(long = "vram-gib")]
     vram_gib: Option<f64>,
 

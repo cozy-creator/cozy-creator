@@ -3,9 +3,9 @@
 
 use std::path::Path;
 
-use ember::kernels::SmArch;
-use ember::models::{DenoiseGeometry, DitArchitecture, ModelFamily};
-use ember::{Error, InspectPlanReport, Result, inspect_header_with_architecture};
+use strassen::kernels::SmArch;
+use strassen::models::{DenoiseGeometry, DitArchitecture, ModelFamily};
+use strassen::{Error, InspectPlanReport, Result, inspect_header_with_architecture};
 use tensorfs::format::Header;
 
 /// Identify the flagship model architecture described by a `cozytensors/1` [`Header`].

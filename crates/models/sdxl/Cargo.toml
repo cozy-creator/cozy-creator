@@ -17,12 +17,12 @@ path = "src/bin/bench_sdxl.rs"
 
 [features]
 default = []
-# Real CUDA Driver / cuBLASLt / Ember kernel sidecar / varena VMM execution for UNet & Conv2d VAE.
-cuda = ["ember/cuda"]
+# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar / varena VMM execution for UNet & Conv2d VAE.
+cuda = ["strassen/cuda"]
 
 [dependencies]
 clap.workspace = true
-ember = { path = "../../ember" }
+strassen = { path = "../../strassen" }
 flate2.workspace = true
 serde.workspace = true
 serde_json.workspace = true

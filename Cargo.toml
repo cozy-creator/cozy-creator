@@ -10,7 +10,7 @@ members = [
     "crates/cli",
     "crates/cozy",
     "crates/cozy-runtime",
-    "crates/ember",
+    "crates/strassen",
     "crates/executor-api",
     "crates/models/flux-2",
     "crates/models/ltx-2.5",

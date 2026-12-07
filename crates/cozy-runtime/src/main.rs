@@ -14,16 +14,16 @@ use std::process::ExitCode;
 use clap::Parser;
 use cozy_runtime::dispatch::inspect_checkpoint;
 use cozy_runtime::server::ServerConfig;
-use ember::kernels::{
+use strassen::kernels::{
     KernelRegistry, SmArch, TARGET_BUNDLE_FOOTPRINT_MAX_MIB, TARGET_BUNDLE_FOOTPRINT_MIN_MIB,
 };
-use ember::models::DenoiseGeometry;
+use strassen::models::DenoiseGeometry;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "cozy-runtime",
     version,
-    about = "Persistent zero-Python Rust executor-api GPU worker (TensorFS + ember::alloc VMM + per-block cuGraphLaunch)"
+    about = "Persistent zero-Python Rust executor-api GPU worker (TensorFS + strassen::alloc VMM + per-block cuGraphLaunch)"
 )]
 struct Cli {
     /// Connect to a TensorD `executor-api` Unix socket and run the persistent worker loop.
@@ -94,11 +94,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> ember::Result<()> {
+fn run(cli: Cli) -> strassen::Result<()> {
     let arch = SmArch::parse(&cli.arch)?;
     let vram_gib = cli.vram_gib.unwrap_or(6.0);
     if !vram_gib.is_finite() || vram_gib <= 0.0 {
-        return Err(ember::Error::Config(format!(
+        return Err(strassen::Error::Config(format!(
             "--vram-gib must be a positive finite number, got {vram_gib}"
         )));
     }
@@ -198,13 +198,13 @@ fn run(cli: Cli) -> ember::Result<()> {
         #[cfg(not(unix))]
         {
             let _ = socket;
-            return Err(ember::Error::Config(
+            return Err(strassen::Error::Config(
                 "Unix socket serve mode is only available on Unix targets".into(),
             ));
         }
     }
 
-    Err(ember::Error::Config(
+    Err(strassen::Error::Config(
         "specify one of `--socket <SOCKET>`, `--kernels [--arch <SM>]`, or `--inspect-plan <PATH>`"
             .into(),
     ))

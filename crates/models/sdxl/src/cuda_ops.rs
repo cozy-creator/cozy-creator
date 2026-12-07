@@ -1,22 +1,22 @@
 //! Safe CUDA kernel & Conv2d (`cuDNN 9` / `im2col + cuBLASLt`) dispatch adapter for `sdxl`
 //! and `AutoencoderKL` / `AutoencoderKLFlux2` under `--features cuda`.
 //!
-//! Zero `unsafe` code: every kernel launch delegates directly to [`ember::cuda_ffi::EmberConvVaeOps`].
+//! Zero `unsafe` code: every kernel launch delegates directly to [`strassen::cuda_ffi::StrassenConvVaeOps`].
 
 use std::path::Path;
 
-use ember::cuda_ffi::{CuDevicePtr, CublasLt, DeviceBuf, StreamHandle};
+use strassen::cuda_ffi::{CuDevicePtr, CublasLt, DeviceBuf, StreamHandle};
 
 use crate::{Result, SdxlError};
 
-/// Thin error-mapping adapter around [`ember::cuda_ffi::EmberConvVaeOps`].
-pub struct EmberConvVaeOps {
-    inner: ember::cuda_ffi::EmberConvVaeOps,
+/// Thin error-mapping adapter around [`strassen::cuda_ffi::StrassenConvVaeOps`].
+pub struct StrassenConvVaeOps {
+    inner: strassen::cuda_ffi::StrassenConvVaeOps,
 }
 
-impl EmberConvVaeOps {
+impl StrassenConvVaeOps {
     pub fn load(path: &Path) -> Result<Self> {
-        let inner = ember::cuda_ffi::EmberConvVaeOps::load(path)
+        let inner = strassen::cuda_ffi::StrassenConvVaeOps::load(path)
             .map_err(|e| SdxlError::Cuda(e.to_string()))?;
         Ok(Self { inner })
     }
@@ -378,5 +378,5 @@ impl EmberConvVaeOps {
 
 /// Query process peak host RSS (`VmHWM`) in bytes on Linux (`0` on unsupported platforms).
 pub fn read_peak_host_rss_bytes() -> u64 {
-    ember::tensor::read_peak_host_rss_bytes()
+    strassen::tensor::read_peak_host_rss_bytes()
 }

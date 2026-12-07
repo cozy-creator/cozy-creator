@@ -5,10 +5,10 @@
 // Zero compile-time cuDNN header dependency, zero Python, zero PyTorch:
 // - All cuDNN 9 C-API enum constants are verified directly against NVIDIA cuDNN 9 headers.
 // - Falls back gracefully (returning non-zero) whenever cuDNN 9 is absent or does not support a
-//   given shape, allowing callers to fall back seamlessly to Ember's portable PTX MMA FA2 /
+//   given shape, allowing callers to fall back seamlessly to Strassen's portable PTX MMA FA2 /
 //   strip-tiled im2col+cuBLASLt paths.
 // - Execution plans & workspaces are cached and pre-built outside CUDA Graph capture so steady-state
-//   `ember_cudnn_sdpa_bf16` and `ember_cudnn_conv2d_bf16` calls are 100% CUDA Graph capturable.
+//   `strassen_cudnn_sdpa_bf16` and `strassen_cudnn_conv2d_bf16` calls are 100% CUDA Graph capturable.
 
 #include <cuda_runtime.h>
 #include <dlfcn.h>
@@ -21,7 +21,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace ember_cudnn {
+namespace strassen_cudnn {
 
 // ---------------------------------------------------------------------------
 // Verified NVIDIA cuDNN 9 C-ABI opaque types & enum constants
@@ -552,7 +552,7 @@ CachedSdpaPlan build_sdpa_plan_locked(
     const int64_t sk = key.seq_k;
     const int64_t d = key.head_dim;
 
-    // Input/output tensors in Ember's `[B, S, H, D]` strided layout.
+    // Input/output tensors in Strassen's `[B, S, H, D]` strided layout.
     const int64_t q_dims[4] = {b, h, sq, d};
     const int64_t q_strides[4] = {sq * key.q_stride, d, key.q_stride, 1};
     const int64_t kt_dims[4] = {b, h, d, sk};
@@ -701,22 +701,22 @@ CachedSdpaPlan build_sdpa_plan_locked(
     return result;
 }
 
-}  // namespace ember_cudnn
+}  // namespace strassen_cudnn
 
 extern "C" {
 
-int ember_cudnn_sdpa_available() {
-    auto& g = ember_cudnn::state();
+int strassen_cudnn_sdpa_available() {
+    auto& g = strassen_cudnn::state();
     std::lock_guard<std::mutex> lock(g.mu);
     g.api.ensure_loaded();
     if (!g.api.graph_ready) {
         return 0;
     }
-    const int dev = ember_cudnn::current_cuda_device();
-    return ember_cudnn::ensure_device_handle_locked(g, dev, true) != nullptr ? 1 : 0;
+    const int dev = strassen_cudnn::current_cuda_device();
+    return strassen_cudnn::ensure_device_handle_locked(g, dev, true) != nullptr ? 1 : 0;
 }
 
-int ember_cudnn_sdpa_prepare(
+int strassen_cudnn_sdpa_prepare(
     int batch,
     int heads,
     int seq_q,
@@ -729,19 +729,19 @@ int ember_cudnn_sdpa_prepare(
     if (batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    auto& g = ember_cudnn::state();
+    auto& g = strassen_cudnn::state();
     std::lock_guard<std::mutex> lock(g.mu);
     g.api.ensure_loaded();
     if (!g.api.graph_ready) {
         return static_cast<int>(cudaErrorNotSupported);
     }
-    const int dev = ember_cudnn::current_cuda_device();
-    auto* ds = ember_cudnn::ensure_device_handle_locked(g, dev, true);
+    const int dev = strassen_cudnn::current_cuda_device();
+    auto* ds = strassen_cudnn::ensure_device_handle_locked(g, dev, true);
     if (ds == nullptr) {
         return static_cast<int>(cudaErrorNotSupported);
     }
     const int64_t default_stride = static_cast<int64_t>(heads) * head_dim;
-    const ember_cudnn::SdpaPlanKey key{
+    const strassen_cudnn::SdpaPlanKey key{
         dev,
         batch,
         heads,
@@ -755,14 +755,14 @@ int ember_cudnn_sdpa_prepare(
     };
     auto it = g.sdpa_plans.find(key);
     if (it == g.sdpa_plans.end()) {
-        auto built = ember_cudnn::build_sdpa_plan_locked(g, *ds, key);
+        auto built = strassen_cudnn::build_sdpa_plan_locked(g, *ds, key);
         it = g.sdpa_plans.emplace(key, built).first;
     }
     return it->second.supported ? static_cast<int>(cudaSuccess)
                                 : static_cast<int>(cudaErrorNotSupported);
 }
 
-int ember_cudnn_sdpa_bf16(
+int strassen_cudnn_sdpa_bf16(
     const void* q,
     const void* k,
     const void* v,
@@ -799,19 +799,19 @@ int ember_cudnn_sdpa_bf16(
     }
     float eff_scale = scale > 0.0f ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
 
-    const bool capturing = ember_cudnn::stream_is_capturing(stream);
-    auto& g = ember_cudnn::state();
+    const bool capturing = strassen_cudnn::stream_is_capturing(stream);
+    auto& g = strassen_cudnn::state();
     std::lock_guard<std::mutex> lock(g.mu);
     g.api.ensure_loaded();
     if (!g.api.graph_ready) {
         return static_cast<int>(cudaErrorNotSupported);
     }
-    const int dev = ember_cudnn::current_cuda_device();
-    auto* ds = ember_cudnn::ensure_device_handle_locked(g, dev, !capturing);
+    const int dev = strassen_cudnn::current_cuda_device();
+    auto* ds = strassen_cudnn::ensure_device_handle_locked(g, dev, !capturing);
     if (ds == nullptr) {
         return static_cast<int>(cudaErrorNotSupported);
     }
-    const ember_cudnn::SdpaPlanKey key{
+    const strassen_cudnn::SdpaPlanKey key{
         dev, batch, heads, seq_q, seq_k, head_dim, eff_q, eff_k, eff_v, eff_o,
     };
     auto it = g.sdpa_plans.find(key);
@@ -820,7 +820,7 @@ int ember_cudnn_sdpa_bf16(
             // Never finalize new cuDNN plans or allocate workspace during CUDA Graph capture.
             return static_cast<int>(cudaErrorNotSupported);
         }
-        auto built = ember_cudnn::build_sdpa_plan_locked(g, *ds, key);
+        auto built = strassen_cudnn::build_sdpa_plan_locked(g, *ds, key);
         it = g.sdpa_plans.emplace(key, built).first;
     }
     if (!it->second.supported || it->second.plan == nullptr) {
@@ -832,23 +832,23 @@ int ember_cudnn_sdpa_bf16(
     }
 
     const auto& api = g.api;
-    if (api.set_stream(ds->handle, stream) != ember_cudnn::kCudnnStatusSuccess) {
+    if (api.set_stream(ds->handle, stream) != strassen_cudnn::kCudnnStatusSuccess) {
         return static_cast<int>(cudaErrorUnknown);
     }
 
-    ember_cudnn::cudnnBackendDescriptor_t vpack = nullptr;
-    if (api.backend_create_desc(ember_cudnn::kCudnnBackendVariantPackDesc, &vpack) !=
-            ember_cudnn::kCudnnStatusSuccess ||
+    strassen_cudnn::cudnnBackendDescriptor_t vpack = nullptr;
+    if (api.backend_create_desc(strassen_cudnn::kCudnnBackendVariantPackDesc, &vpack) !=
+            strassen_cudnn::kCudnnStatusSuccess ||
         vpack == nullptr) {
         return static_cast<int>(cudaErrorUnknown);
     }
 
     const int64_t uids[5] = {
-        ember_cudnn::kUidQ,
-        ember_cudnn::kUidK,
-        ember_cudnn::kUidV,
-        ember_cudnn::kUidScale,
-        ember_cudnn::kUidO,
+        strassen_cudnn::kUidQ,
+        strassen_cudnn::kUidK,
+        strassen_cudnn::kUidV,
+        strassen_cudnn::kUidScale,
+        strassen_cudnn::kUidO,
     };
     void* ptrs[5] = {
         const_cast<void*>(q),
@@ -861,34 +861,34 @@ int ember_cudnn_sdpa_bf16(
 
     int rc = static_cast<int>(cudaErrorUnknown);
     if (api.backend_set_attr(
-            vpack, ember_cudnn::kCudnnAttrVariantPackUniqueIds, ember_cudnn::kCudnnTypeInt64, 5, uids) ==
-            ember_cudnn::kCudnnStatusSuccess &&
+            vpack, strassen_cudnn::kCudnnAttrVariantPackUniqueIds, strassen_cudnn::kCudnnTypeInt64, 5, uids) ==
+            strassen_cudnn::kCudnnStatusSuccess &&
         api.backend_set_attr(
-            vpack, ember_cudnn::kCudnnAttrVariantPackDataPtrs, ember_cudnn::kCudnnTypeVoidPtr, 5, ptrs) ==
-            ember_cudnn::kCudnnStatusSuccess &&
+            vpack, strassen_cudnn::kCudnnAttrVariantPackDataPtrs, strassen_cudnn::kCudnnTypeVoidPtr, 5, ptrs) ==
+            strassen_cudnn::kCudnnStatusSuccess &&
         api.backend_set_attr(
-            vpack, ember_cudnn::kCudnnAttrVariantPackWorkspace, ember_cudnn::kCudnnTypeVoidPtr, 1, &ws_ptr) ==
-            ember_cudnn::kCudnnStatusSuccess &&
-        api.backend_finalize(vpack) == ember_cudnn::kCudnnStatusSuccess &&
-        api.backend_execute(ds->handle, it->second.plan, vpack) == ember_cudnn::kCudnnStatusSuccess) {
+            vpack, strassen_cudnn::kCudnnAttrVariantPackWorkspace, strassen_cudnn::kCudnnTypeVoidPtr, 1, &ws_ptr) ==
+            strassen_cudnn::kCudnnStatusSuccess &&
+        api.backend_finalize(vpack) == strassen_cudnn::kCudnnStatusSuccess &&
+        api.backend_execute(ds->handle, it->second.plan, vpack) == strassen_cudnn::kCudnnStatusSuccess) {
         rc = static_cast<int>(cudaSuccess);
     }
     api.backend_destroy_desc(vpack);
     return rc;
 }
 
-int ember_cudnn_conv2d_available() {
-    auto& g = ember_cudnn::state();
+int strassen_cudnn_conv2d_available() {
+    auto& g = strassen_cudnn::state();
     std::lock_guard<std::mutex> lock(g.mu);
     g.api.ensure_loaded();
     if (!g.api.cnn_ready) {
         return 0;
     }
-    const int dev = ember_cudnn::current_cuda_device();
-    return ember_cudnn::ensure_device_handle_locked(g, dev, true) != nullptr ? 1 : 0;
+    const int dev = strassen_cudnn::current_cuda_device();
+    return strassen_cudnn::ensure_device_handle_locked(g, dev, true) != nullptr ? 1 : 0;
 }
 
-int ember_cudnn_conv2d_bf16(
+int strassen_cudnn_conv2d_bf16(
     const void* x,
     const void* w,
     void* y,
@@ -920,15 +920,15 @@ int ember_cudnn_conv2d_bf16(
         return static_cast<int>(cudaErrorInvalidValue);
     }
 
-    const bool capturing = ember_cudnn::stream_is_capturing(stream);
-    auto& g = ember_cudnn::state();
+    const bool capturing = strassen_cudnn::stream_is_capturing(stream);
+    auto& g = strassen_cudnn::state();
     std::lock_guard<std::mutex> lock(g.mu);
     g.api.ensure_loaded();
     if (!g.api.cnn_ready) {
         return static_cast<int>(cudaErrorNotSupported);
     }
-    const int dev = ember_cudnn::current_cuda_device();
-    auto* ds = ember_cudnn::ensure_device_handle_locked(g, dev, !capturing);
+    const int dev = strassen_cudnn::current_cuda_device();
+    auto* ds = strassen_cudnn::ensure_device_handle_locked(g, dev, !capturing);
     if (ds == nullptr) {
         return static_cast<int>(cudaErrorNotSupported);
     }
@@ -938,14 +938,14 @@ int ember_cudnn_conv2d_bf16(
     }
 
     const auto& api = g.api;
-    if (api.set_stream(ds->handle, stream) != ember_cudnn::kCudnnStatusSuccess) {
+    if (api.set_stream(ds->handle, stream) != strassen_cudnn::kCudnnStatusSuccess) {
         return static_cast<int>(cudaErrorUnknown);
     }
 
-    ember_cudnn::cudnnTensorDescriptor_t x_desc = nullptr;
-    ember_cudnn::cudnnTensorDescriptor_t y_desc = nullptr;
-    ember_cudnn::cudnnFilterDescriptor_t w_desc = nullptr;
-    ember_cudnn::cudnnConvolutionDescriptor_t c_desc = nullptr;
+    strassen_cudnn::cudnnTensorDescriptor_t x_desc = nullptr;
+    strassen_cudnn::cudnnTensorDescriptor_t y_desc = nullptr;
+    strassen_cudnn::cudnnFilterDescriptor_t w_desc = nullptr;
+    strassen_cudnn::cudnnConvolutionDescriptor_t c_desc = nullptr;
 
     auto cleanup = [&]() {
         if (c_desc != nullptr) api.destroy_conv_desc(c_desc);
@@ -954,23 +954,23 @@ int ember_cudnn_conv2d_bf16(
         if (x_desc != nullptr) api.destroy_tensor_desc(x_desc);
     };
 
-    if (api.create_tensor_desc(&x_desc) != ember_cudnn::kCudnnStatusSuccess ||
-        api.create_tensor_desc(&y_desc) != ember_cudnn::kCudnnStatusSuccess ||
-        api.create_filter_desc(&w_desc) != ember_cudnn::kCudnnStatusSuccess ||
-        api.create_conv_desc(&c_desc) != ember_cudnn::kCudnnStatusSuccess) {
+    if (api.create_tensor_desc(&x_desc) != strassen_cudnn::kCudnnStatusSuccess ||
+        api.create_tensor_desc(&y_desc) != strassen_cudnn::kCudnnStatusSuccess ||
+        api.create_filter_desc(&w_desc) != strassen_cudnn::kCudnnStatusSuccess ||
+        api.create_conv_desc(&c_desc) != strassen_cudnn::kCudnnStatusSuccess) {
         cleanup();
         return static_cast<int>(cudaErrorUnknown);
     }
 
     if (api.set_tensor_4d_desc(
-            x_desc, ember_cudnn::kCudnnTensorNchw, ember_cudnn::kCudnnDataBfloat16, n, c_in, h_in, w_in) !=
-            ember_cudnn::kCudnnStatusSuccess ||
+            x_desc, strassen_cudnn::kCudnnTensorNchw, strassen_cudnn::kCudnnDataBfloat16, n, c_in, h_in, w_in) !=
+            strassen_cudnn::kCudnnStatusSuccess ||
         api.set_tensor_4d_desc(
-            y_desc, ember_cudnn::kCudnnTensorNchw, ember_cudnn::kCudnnDataBfloat16, n, c_out, h_out, w_out) !=
-            ember_cudnn::kCudnnStatusSuccess ||
+            y_desc, strassen_cudnn::kCudnnTensorNchw, strassen_cudnn::kCudnnDataBfloat16, n, c_out, h_out, w_out) !=
+            strassen_cudnn::kCudnnStatusSuccess ||
         api.set_filter_4d_desc(
-            w_desc, ember_cudnn::kCudnnDataBfloat16, ember_cudnn::kCudnnTensorNchw, c_out, c_in, kh, kw) !=
-            ember_cudnn::kCudnnStatusSuccess ||
+            w_desc, strassen_cudnn::kCudnnDataBfloat16, strassen_cudnn::kCudnnTensorNchw, c_out, c_in, kh, kw) !=
+            strassen_cudnn::kCudnnStatusSuccess ||
         api.set_conv_2d_desc(
             c_desc,
             pad_h,
@@ -979,27 +979,27 @@ int ember_cudnn_conv2d_bf16(
             stride_w,
             dilation_h,
             dilation_w,
-            ember_cudnn::kCudnnCrossCorrelation,
-            ember_cudnn::kCudnnDataFloat) != ember_cudnn::kCudnnStatusSuccess) {
+            strassen_cudnn::kCudnnCrossCorrelation,
+            strassen_cudnn::kCudnnDataFloat) != strassen_cudnn::kCudnnStatusSuccess) {
         cleanup();
         return static_cast<int>(cudaErrorNotSupported);
     }
     // Enable Tensor Core BF16 MMA math; ignore failure on GPUs that fall back to default math.
-    (void)api.set_conv_math_type(c_desc, ember_cudnn::kCudnnTensorOpMath);
+    (void)api.set_conv_math_type(c_desc, strassen_cudnn::kCudnnTensorOpMath);
 
-    int algo = ember_cudnn::kCudnnConvFwdImplicitPrecompGemm;
+    int algo = strassen_cudnn::kCudnnConvFwdImplicitPrecompGemm;
     size_t ws_needed = 0;
     bool algo_ok =
         api.get_conv_fwd_ws_size(ds->handle, x_desc, w_desc, c_desc, y_desc, algo, &ws_needed) ==
-            ember_cudnn::kCudnnStatusSuccess &&
+            strassen_cudnn::kCudnnStatusSuccess &&
         ws_needed <= workspace_bytes &&
         (ws_needed == 0 || workspace != nullptr);
     if (!algo_ok) {
-        algo = ember_cudnn::kCudnnConvFwdImplicitGemm;
+        algo = strassen_cudnn::kCudnnConvFwdImplicitGemm;
         ws_needed = 0;
         algo_ok =
             api.get_conv_fwd_ws_size(ds->handle, x_desc, w_desc, c_desc, y_desc, algo, &ws_needed) ==
-                ember_cudnn::kCudnnStatusSuccess &&
+                strassen_cudnn::kCudnnStatusSuccess &&
             ws_needed <= workspace_bytes &&
             (ws_needed == 0 || workspace != nullptr);
     }
@@ -1025,7 +1025,7 @@ int ember_cudnn_conv2d_bf16(
         y_desc,
         y);
     cleanup();
-    if (status == ember_cudnn::kCudnnStatusSuccess) {
+    if (status == strassen_cudnn::kCudnnStatusSuccess) {
         if (!capturing) {
             ds->conv_warmed = true;
         }

@@ -25,15 +25,15 @@ pub mod runner;
 pub mod scheduler;
 pub mod vae;
 
-use ember::graph::{
+use strassen::graph::{
     BlockGraphSpec, BlockStreamSchedule, ScheduleVerification, VmmBudget,
     build_block_stream_schedule, verify_multi_step_schedule,
 };
-use ember::models::{
+use strassen::models::{
     BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
 };
-use ember::weights::CheckpointResolver;
-use ember::kernels::{BlockKernelOp, QuantLane};
+use strassen::weights::CheckpointResolver;
+use strassen::kernels::{BlockKernelOp, QuantLane};
 use serde::{Deserialize, Serialize};
 use tensorfs::format::Component;
 
@@ -793,7 +793,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::Read;
 
-    use ember::graph::ResidencyMode;
+    use strassen::graph::ResidencyMode;
     use flate2::read::ZlibDecoder;
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor};
 

@@ -1,10 +1,10 @@
 //! Native CUDA kernel registry & exact inventory reused from `cozy-runtime/kernels/csrc/`.
 //!
-//! `ember-kernels` never ships naive fallback CUDA kernels, never embeds kernel blobs via
+//! `strassen-kernels` never ships naive fallback CUDA kernels, never embeds kernel blobs via
 //! `include_bytes!`, and never requires Python, PyTorch, Triton, or `uv`. Instead, it loads
 //! Cozy's top-tier precompiled CUDA kernels as **per-SM C-ABI sidecar shared libraries** via
-//! `libloading` (`libember_kernels_sm86.so`, `libember_kernels_sm89.so`,
-//! `libember_kernels_sm90.so`, `libember_kernels_sm120.so`; ~40–60 MiB per user GPU,
+//! `libloading` (`libstrassen_kernels_sm86.so`, `libstrassen_kernels_sm89.so`,
+//! `libstrassen_kernels_sm90.so`, `libstrassen_kernels_sm120.so`; ~40–60 MiB per user GPU,
 //! ~150–250 MiB total across all SM targets), exposing thin `extern "C"` wrappers around the
 //! C++ host launchers in `cozy-runtime/kernels/csrc/`. Raw `.fatbin` modules loaded via
 //! `cuModuleLoad` are reserved exclusively for pure device elementwise kernels:
@@ -108,7 +108,7 @@ impl SmArch {
 
     /// Whether `--attn-backend auto` should prefer runtime-loaded cuDNN 9 Flash SDPA
     /// (Hopper `sm_90` WGMMA FA3: 3.4x faster; Blackwell `sm_100`/`sm_103` `tcgen05` UMMA:
-    /// 5.8x–6.0x faster) over Ember's portable SM80 PTX MMA FA2 kernel (which already beats
+    /// 5.8x–6.0x faster) over Strassen's portable SM80 PTX MMA FA2 kernel (which already beats
     /// PyTorch/cuDNN on RTX 5090 `sm_120`).
     pub fn prefers_cudnn_sdpa(self) -> bool {
         matches!(self, Self::Sm90 | Self::Sm100 | Self::Sm103)
@@ -136,18 +136,18 @@ impl SmArch {
     }
 
     /// Canonical per-SM C-ABI sidecar shared library file name loaded at runtime via `libloading`
-    /// (`libember_kernels_sm{86,89,90,120}.so` on Unix, `ember_kernels_sm{...}.dll` on Windows).
+    /// (`libstrassen_kernels_sm{86,89,90,120}.so` on Unix, `strassen_kernels_sm{...}.dll` on Windows).
     pub fn sidecar_filename(self) -> String {
         if cfg!(target_os = "windows") {
-            format!("ember_kernels_sm{}.dll", self.sm_code())
+            format!("strassen_kernels_sm{}.dll", self.sm_code())
         } else {
-            format!("libember_kernels_sm{}.so", self.sm_code())
+            format!("libstrassen_kernels_sm{}.so", self.sm_code())
         }
     }
 
     /// Optional pure-device elementwise `.fatbin` module file name loaded via `cuModuleLoad`.
     pub fn elementwise_fatbin_filename(self) -> String {
-        format!("ember_elementwise_sm{}.fatbin", self.sm_code())
+        format!("strassen_elementwise_sm{}.fatbin", self.sm_code())
     }
 }
 
@@ -168,7 +168,7 @@ pub struct KernelDescriptor {
     pub category: KernelCategory,
     /// Exact upstream source files under `cozy-runtime/kernels/csrc/` (or runtime NVIDIA shared lib).
     pub csrc_files: &'static [&'static str],
-    /// Exported C-ABI entrypoint symbol(s) called by `ember-dit`.
+    /// Exported C-ABI entrypoint symbol(s) called by `strassen`.
     pub entrypoints: &'static [&'static str],
     /// Supported SM compute capabilities.
     pub supported_arches: &'static [SmArch],
@@ -598,20 +598,20 @@ mod tests {
             );
         }
         let expected_sm120 = if cfg!(target_os = "windows") {
-            "ember_kernels_sm120.dll"
+            "strassen_kernels_sm120.dll"
         } else {
-            "libember_kernels_sm120.so"
+            "libstrassen_kernels_sm120.so"
         };
         let expected_sm89 = if cfg!(target_os = "windows") {
-            "ember_kernels_sm89.dll"
+            "strassen_kernels_sm89.dll"
         } else {
-            "libember_kernels_sm89.so"
+            "libstrassen_kernels_sm89.so"
         };
         assert_eq!(SmArch::Sm120.sidecar_filename(), expected_sm120);
         assert_eq!(SmArch::Sm89.sidecar_filename(), expected_sm89);
         assert_eq!(
             SmArch::Sm89.elementwise_fatbin_filename(),
-            "ember_elementwise_sm89.fatbin"
+            "strassen_elementwise_sm89.fatbin"
         );
     }
 

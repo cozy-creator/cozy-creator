@@ -37,11 +37,11 @@ pub mod runner;
 
 use std::collections::BTreeMap;
 
-use ember::graph::BlockGraphSpec;
-use ember::models::{
+use strassen::graph::BlockGraphSpec;
+use strassen::models::{
     BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
 };
-use ember::kernels::{BlockKernelOp, QuantLane};
+use strassen::kernels::{BlockKernelOp, QuantLane};
 use serde::{Deserialize, Serialize};
 use tensorfs::format::Component;
 
@@ -120,8 +120,8 @@ pub enum MinimaxH3Error {
     Schedule(String),
     #[error("MiniMax-H3 execution error: {0}")]
     Runtime(String),
-    #[error("ember-dit error: {0}")]
-    EmberDit(#[from] ember::Error),
+    #[error("strassen error: {0}")]
+    Strassen(#[from] strassen::Error),
     #[error("tensorfs store error: {0}")]
     Store(#[from] tensorfs::store::Error),
     #[error("tensorfs format error: {0}")]
@@ -2030,7 +2030,7 @@ impl MinimaxH3Model {
     }
 }
 
-/// Implement `ember-dit`'s [`DitArchitecture`] trait so `CheckpointResolver::resolve`,
+/// Implement `strassen`'s [`DitArchitecture`] trait so `CheckpointResolver::resolve`,
 /// `CheckpointResolver::synthetic_bf16`, and `BoundBlockRegion` work directly on `MinimaxH3Model`.
 impl DitArchitecture for MinimaxH3Model {
     fn family(&self) -> ModelFamily {

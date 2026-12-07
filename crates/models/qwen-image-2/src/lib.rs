@@ -29,15 +29,15 @@ pub mod runner;
 
 use std::f64::consts::PI;
 
-use ember::graph::{
+use strassen::graph::{
     BlockGraphSpec, ResidencyMode, ScheduleVerification, StreamingPlanSummary, VmmBudget,
     build_block_stream_schedule, verify_multi_step_schedule,
 };
-use ember::models::{
+use strassen::models::{
     BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
 };
-use ember::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits, quantize_bf16};
-use ember::kernels::{BlockKernelOp, QuantLane};
+use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits, quantize_bf16};
+use strassen::kernels::{BlockKernelOp, QuantLane};
 use serde::{Deserialize, Serialize};
 use tensorfs::format::Component;
 
@@ -112,7 +112,7 @@ pub enum QwenImage2Error {
     #[error("invalid PDD turbo plan: {0}")]
     Pdd(String),
     #[error("executor error: {0}")]
-    Executor(#[from] ember::Error),
+    Executor(#[from] strassen::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
@@ -985,7 +985,7 @@ pub fn build_qwen2_rope_ids(
 }
 
 /// Precompute Qwen-Image 2.1 interleaved 3-axis M-RoPE `(cos_table, sin_table)` (`[seq, head_dim / 2]`
-/// in `f32`) ready for `ember_rope_4d_bf16(..., interleaved=true)`.
+/// in `f32`) ready for `strassen_rope_4d_bf16(..., interleaved=true)`.
 pub fn build_qwen2_rope_tables(
     coords: &[[i32; 3]],
     axes_dims: [usize; 3],
@@ -1677,7 +1677,7 @@ pub fn gelu_tanh_bf16(buf: &mut [u8]) {
 }
 
 /// Apply `tanh` in-place to a packed little-endian BF16 slice (used once per step on Qwen-Image 2.1's
-/// shared `modulation` gate rows so every block graph reuses `ember_gated_residual_bf16` natively).
+/// shared `modulation` gate rows so every block graph reuses `strassen_gated_residual_bf16` natively).
 pub fn tanh_bf16_inplace(buf: &mut [u8]) {
     for chunk in buf.as_chunks_mut::<2>().0 {
         let x = bf16_bits_to_f32(u16::from_le_bytes(*chunk));

@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::Parser;
-use ember::kernels::{QuantLane, SmArch};
+use strassen::kernels::{QuantLane, SmArch};
 use ltx_2_5::runner::Ltx25BenchConfig;
 use ltx_2_5::{LTX25_FPS, LTX25_GPU_TIERS_GIB, Ltx25LatentGrid, Ltx25Model, Result};
 
@@ -47,7 +47,7 @@ struct Cli {
     #[arg(long = "dump-audio-latent", value_name = "PATH")]
     dump_audio_latent: Option<PathBuf>,
 
-    /// Path to precompiled per-SM kernel sidecar (`libember_kernels_sm{arch}.so`).
+    /// Path to precompiled per-SM kernel sidecar (`libstrassen_kernels_sm{arch}.so`).
     #[arg(long, value_name = "PATH")]
     sidecar: Option<PathBuf>,
 
@@ -267,7 +267,7 @@ fn run_gpu(cfg: Ltx25BenchConfig, json: bool) -> Result<()> {
 
 #[cfg(not(feature = "cuda"))]
 fn run_gpu(_cfg: Ltx25BenchConfig, _json: bool) -> Result<()> {
-    Err(ltx_2_5::Ltx25Error::Dit(ember::Error::CudaUnavailable(
+    Err(ltx_2_5::Ltx25Error::Dit(strassen::Error::CudaUnavailable(
         "bench_ltx25 was built without `--features cuda`; rebuild with `cargo build --release --features cuda -p ltx-2-5 --bin bench_ltx25` (or pass `--plan-tiers` for offline VMM planning)".into(),
     )))
 }

@@ -12,7 +12,7 @@
 //!
 //! On GPU (`--features cuda`), the `[S_src, H, D] -> [S, H_dst, D]` forward All-to-All packs
 //! head slices via async `cuMemcpy2DAsync_v2` and lands received slabs **directly** into the
-//! contiguous `[S, H_dst, D]` layout expected by `ember_flash_sdpa_bf16` (zero receive unpack!).
+//! contiguous `[S, H_dst, D]` layout expected by `strassen_flash_sdpa_bf16` (zero receive unpack!).
 //! Conversely, the inverse `[S, H_src, D] -> [S_dst, H, D]` All-to-All sends **directly** out of
 //! `o_heads` (zero send pack!) and unpacks into `[S_dst, H, D]` via `cuMemcpy2DAsync_v2`.
 //!
@@ -700,7 +700,7 @@ pub mod gpu {
     use std::path::Path;
 
     use super::UlyssesPlan;
-    use crate::cuda_ffi::{CuDevicePtr, CudaBlockGraphRuntime, DeviceBuf, EmberKernelOps};
+    use crate::cuda_ffi::{CuDevicePtr, CudaBlockGraphRuntime, DeviceBuf, StrassenKernelOps};
     use crate::nccl_ffi::{NcclDataType, NcclRankComm, NcclWorld};
     use crate::{Error, Result};
 
@@ -1087,12 +1087,12 @@ pub mod gpu {
             Ok(())
         }
 
-        /// Run local BF16 Flash SDPA (`ember_flash_sdpa_bf16`) on this rank's owned heads
+        /// Run local BF16 Flash SDPA (`strassen_flash_sdpa_bf16`) on this rank's owned heads
         /// `[1, S, H_r, D]`. No-op if `head_count(rank) == 0` (e.g. `world_size > num_heads`).
         pub fn flash_sdpa_local_bf16(
             &self,
             runtime: &CudaBlockGraphRuntime,
-            kernels: &EmberKernelOps,
+            kernels: &StrassenKernelOps,
             scale: f32,
         ) -> Result<()> {
             let h_r = self.plan.head_count(self.rank);
@@ -1126,13 +1126,13 @@ pub mod gpu {
         }
 
         /// Full Ulysses BF16 Flash Attention step on this rank:
-        /// `all_to_all_qkv_seq_to_heads` -> `ember_flash_sdpa_bf16` -> `all_to_all_heads_to_seq`.
+        /// `all_to_all_qkv_seq_to_heads` -> `strassen_flash_sdpa_bf16` -> `all_to_all_heads_to_seq`.
         #[allow(clippy::too_many_arguments)]
         pub fn ulysses_flash_sdpa_bf16(
             &self,
             runtime: &CudaBlockGraphRuntime,
             comm: Option<&NcclRankComm<'_>>,
-            kernels: &EmberKernelOps,
+            kernels: &StrassenKernelOps,
             q_seq: CuDevicePtr,
             k_seq: CuDevicePtr,
             v_seq: CuDevicePtr,
@@ -1175,7 +1175,7 @@ pub mod gpu {
     /// End-to-end single-process multi-GPU BF16 Ulysses Flash SDPA helper:
     /// spawns 1 OS thread per GPU in `devices` (`std::thread::scope`), shards `q_bf16`, `k_bf16`,
     /// `v_bf16` (`[S, H, D]` raw little-endian BF16 bytes) by sequence, executes NCCL All-to-All ->
-    /// `ember_flash_sdpa_bf16` -> inverse NCCL All-to-All, and returns the gathered `[S, H, D]`
+    /// `strassen_flash_sdpa_bf16` -> inverse NCCL All-to-All, and returns the gathered `[S, H, D]`
     /// BF16 output bytes.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_ulysses_flash_sdpa_bf16_multi_gpu(
@@ -1205,7 +1205,7 @@ pub mod gpu {
         } else {
             None
         };
-        let kernels = EmberKernelOps::load(sidecar_path)?;
+        let kernels = StrassenKernelOps::load(sidecar_path)?;
         let row_bytes = num_heads * head_dim * 2;
 
         let rank_outputs: Vec<Result<Vec<u8>>> = std::thread::scope(|scope| {

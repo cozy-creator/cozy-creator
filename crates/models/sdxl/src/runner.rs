@@ -2,7 +2,7 @@
 //! GPU execution engine and telemetry harness.
 //!
 //! Zero Python, zero PyTorch, zero `unsafe` in this module (all FFI stays strictly inside
-//! `ember::cuda_ffi` and `crate::cuda_ops`).
+//! `strassen::cuda_ffi` and `crate::cuda_ops`).
 
 use std::path::PathBuf;
 
@@ -48,7 +48,7 @@ impl Default for SdxlBenchConfig {
             decode_only: false,
             vae_variant: VaeVariant::Sdxl,
             skip_vae: false,
-            sidecar_path: PathBuf::from("libember_kernels_sm89.so"),
+            sidecar_path: PathBuf::from("libstrassen_kernels_sm89.so"),
             device: 0,
             width: 1024,
             height: 1024,
@@ -116,21 +116,21 @@ pub mod gpu {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
 
-    use ember::cuda_ffi::varena_bridge::{
+    use strassen::cuda_ffi::varena_bridge::{
         VarenaUploadContext, commit_completed, map_varena_err, release_pin_fenced, use_region_on,
     };
-    use ember::cuda_ffi::{
+    use strassen::cuda_ffi::{
         CuDevicePtr, CublasLt, CudaBlockGraphRuntime, DeviceBuf, StreamHandle,
     };
-    use ember::tensor::summarize_bf16_latent;
-    use ember::models::DitArchitecture;
-    use ember::scheduler::f32_to_bf16_bits;
-    use ember::weights::{BlockRegionLayout, BoundTensor, CheckpointResolver};
+    use strassen::tensor::summarize_bf16_latent;
+    use strassen::models::DitArchitecture;
+    use strassen::scheduler::f32_to_bf16_bits;
+    use strassen::weights::{BlockRegionLayout, BoundTensor, CheckpointResolver};
     use tensorfs::format::Body;
     use tensorfs::store::Checkpoint;
 
     use super::{SdxlBenchConfig, SdxlBenchReport};
-    use crate::cuda_ops::{EmberConvVaeOps, read_peak_host_rss_bytes};
+    use crate::cuda_ops::{StrassenConvVaeOps, read_peak_host_rss_bytes};
     use crate::png::{convert_bytes_to_bf16, write_image_rgb};
     use crate::scheduler::{
         SDXL_TIMESTEP_PROJ_DIM, SdxlSchedulerConfig, build_sdxl_schedule,
@@ -157,12 +157,12 @@ pub mod gpu {
     }
 
     enum SdxlRegionBacking {
-        Varena(Arc<ember::alloc::Region>),
+        Varena(Arc<strassen::alloc::Region>),
         Standalone(#[allow(dead_code)] DeviceBuf),
     }
 
     struct ActivePin {
-        pin: Option<ember::alloc::Pin>,
+        pin: Option<strassen::alloc::Pin>,
         stream: StreamHandle,
     }
 
@@ -283,12 +283,12 @@ pub mod gpu {
         counters: Arc<IoCounters>,
     }
 
-    impl ember::alloc::Source for SdxlCheckpointSource {
+    impl strassen::alloc::Source for SdxlCheckpointSource {
         fn fill(
             &self,
-            fill: ember::alloc::Fill,
+            fill: strassen::alloc::Fill,
             _consumer: Option<u64>,
-        ) -> ember::alloc::Result<Option<ember::alloc::Pin>> {
+        ) -> strassen::alloc::Result<Option<strassen::alloc::Pin>> {
             self.upload.zero_fill(&fill)?;
             for tensor in &self.tensors {
                 let bf16 = read_unet_tensor_bf16(
@@ -297,7 +297,7 @@ pub mod gpu {
                     tensor,
                     &self.counters,
                 )
-                .map_err(|e| ember::alloc::Error::Source {
+                .map_err(|e| strassen::alloc::Error::Source {
                     status: -1,
                     detail: e.to_string(),
                     bytes: tensor.logical_bytes,
@@ -367,12 +367,12 @@ pub mod gpu {
         }
     }
 
-    impl ember::alloc::Source for SdxlSyntheticSource {
+    impl strassen::alloc::Source for SdxlSyntheticSource {
         fn fill(
             &self,
-            fill: ember::alloc::Fill,
+            fill: strassen::alloc::Fill,
             _consumer: Option<u64>,
-        ) -> ember::alloc::Result<Option<ember::alloc::Pin>> {
+        ) -> strassen::alloc::Result<Option<strassen::alloc::Pin>> {
             let mut off = 0usize;
             while off < self.aligned_len {
                 let n = (self.aligned_len - off).min(self.tile.len());
@@ -396,7 +396,7 @@ pub mod gpu {
     #[allow(clippy::too_many_arguments)]
     fn bind_weight_region(
         runtime: &CudaBlockGraphRuntime,
-        varena_dev: Option<&'static ember::alloc::Device>,
+        varena_dev: Option<&'static strassen::alloc::Device>,
         upload: Option<&Arc<VarenaUploadContext>>,
         checkpoint: Option<&Arc<Checkpoint>>,
         component: &str,
@@ -409,7 +409,7 @@ pub mod gpu {
         let aligned_len = (layout.aligned_bytes as usize).max(256);
 
         if let (Some(vdev), Some(up)) = (varena_dev, upload) {
-            let source: Arc<dyn ember::alloc::Source> = if let Some(ck) = checkpoint {
+            let source: Arc<dyn strassen::alloc::Source> = if let Some(ck) = checkpoint {
                 Arc::new(SdxlCheckpointSource {
                     upload: Arc::clone(up),
                     checkpoint: Arc::clone(ck),
@@ -629,7 +629,7 @@ pub mod gpu {
         model: SdxlModel,
         unet: Option<SdxlUnetState>,
         cublas: CublasLt,
-        ops: EmberConvVaeOps,
+        ops: StrassenConvVaeOps,
         checkpoint: Option<Arc<Checkpoint>>,
         counters: Arc<IoCounters>,
         width: u32,
@@ -640,7 +640,7 @@ pub mod gpu {
         synthetic: bool,
         use_varena: bool,
         use_graphs: bool,
-        varena_device: Option<&'static ember::alloc::Device>,
+        varena_device: Option<&'static strassen::alloc::Device>,
         runtime: CudaBlockGraphRuntime,
     }
 
@@ -692,16 +692,16 @@ pub mod gpu {
 
             let stage_count = resolved.blocks.len();
             let varena_device = if config.use_varena {
-                ember::alloc::activate(config.device, false)
+                strassen::alloc::activate(config.device, false)
                     .map_err(map_varena_err)
                     .map_err(|e| SdxlError::Cuda(e.to_string()))?;
                 if let Some(limit) = config.vram_limit_bytes {
-                    let _ = ember::alloc::set_limit(config.device, Some(limit as usize))
+                    let _ = strassen::alloc::set_limit(config.device, Some(limit as usize))
                         .map_err(map_varena_err)
                         .map_err(|e| SdxlError::Cuda(e.to_string()))?;
                 }
                 Some(
-                    ember::alloc::Device::open(config.device)
+                    strassen::alloc::Device::open(config.device)
                         .map_err(map_varena_err)
                         .map_err(|e| SdxlError::Cuda(e.to_string()))?,
                 )
@@ -712,7 +712,7 @@ pub mod gpu {
             let runtime = CudaBlockGraphRuntime::new_on_device(config.device, stage_count)
                 .map_err(|e| SdxlError::Cuda(e.to_string()))?;
             let cublas = CublasLt::load().map_err(|e| SdxlError::Cuda(e.to_string()))?;
-            let ops = EmberConvVaeOps::load(&config.sidecar_path)?;
+            let ops = StrassenConvVaeOps::load(&config.sidecar_path)?;
 
             let upload = if varena_device.is_some() {
                 Some(Arc::new(
@@ -857,7 +857,7 @@ pub mod gpu {
             self.runtime.destroy_block_graphs();
             self.unet = None;
             if self.use_varena {
-                let _ = ember::alloc::make_driver_room(self.runtime.device());
+                let _ = strassen::alloc::make_driver_room(self.runtime.device());
             }
             Ok(())
         }
@@ -908,7 +908,7 @@ pub mod gpu {
                         if self.runtime.block_graph(stage_idx).is_none() {
                             let cap_guard = if self.use_varena {
                                 Some(
-                                    ember::alloc::enter_capture(self.runtime.device())
+                                    strassen::alloc::enter_capture(self.runtime.device())
                                         .map_err(map_varena_err)
                                         .map_err(|e| SdxlError::Cuda(e.to_string()))?,
                                 )
@@ -947,7 +947,7 @@ pub mod gpu {
                                         text_tokens,
                                         compute_stream,
                                     )
-                                    .map_err(|e| ember::Error::Kernel(e.to_string()))
+                                    .map_err(|e| strassen::Error::Kernel(e.to_string()))
                                 })
                                 .map_err(|e| SdxlError::Cuda(e.to_string()))?;
                             graph_capture_ms += cap_t0.elapsed().as_secs_f64() * 1000.0;
@@ -1372,7 +1372,7 @@ pub mod gpu {
             .map_err(|e| SdxlError::Cuda(e.to_string()))?;
         let sm_code = runtime.sm_code().map_err(|e| SdxlError::Cuda(e.to_string()))?;
         let cublas = CublasLt::load().map_err(|e| SdxlError::Cuda(e.to_string()))?;
-        let ops = EmberConvVaeOps::load(&config.sidecar_path)?;
+        let ops = StrassenConvVaeOps::load(&config.sidecar_path)?;
 
         let store = config.vae_store_path.as_ref().or(config.store_path.as_ref());
         let decoder = if let Some(path) = store {
@@ -1481,7 +1481,7 @@ pub mod gpu {
         reg: &SdxlWeightRegion,
         scratch: &SdxlScratch,
         cublas: &CublasLt,
-        ops: &EmberConvVaeOps,
+        ops: &StrassenConvVaeOps,
         batch: usize,
         stream: StreamHandle,
     ) -> Result<()> {
@@ -1618,7 +1618,7 @@ pub mod gpu {
         reg: &SdxlWeightRegion,
         scratch: &SdxlScratch,
         cublas: &CublasLt,
-        ops: &EmberConvVaeOps,
+        ops: &StrassenConvVaeOps,
         batch: usize,
         text_tokens: usize,
         stream: StreamHandle,
@@ -1899,7 +1899,7 @@ pub mod gpu {
         reg: &SdxlWeightRegion,
         scratch: &SdxlScratch,
         cublas: &CublasLt,
-        ops: &EmberConvVaeOps,
+        ops: &StrassenConvVaeOps,
         batch: usize,
         h0: usize,
         w0: usize,

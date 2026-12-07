@@ -3,7 +3,7 @@
 //! Runs the full `Flux2Transformer2DModel` (`[dev]`, `[klein] 9B`, `[klein] 4B`) directly from
 //! `tensorfs` `cozytensors` checkpoints (or deterministic synthetic BF16 weights for pure GPU
 //! block/step benchmarking) over `varena` VMM stable virtual addresses (or standalone `DeviceBuf`),
-//! using `cuBLASLt` BF16 GEMMs + `libember_kernels_sm{arch}.so` fused CUDA kernels + explicit
+//! using `cuBLASLt` BF16 GEMMs + `libstrassen_kernels_sm{arch}.so` fused CUDA kernels + explicit
 //! per-block `CUgraphExec` capture/replay (`cuGraphLaunch`).
 //!
 //! Zero Python, zero PyTorch, zero `unsafe` in this module (all FFI stays in `cuda_ffi`).
@@ -16,11 +16,11 @@ use serde::{Deserialize, Serialize};
 use crate::{
     FLUX2_ROPE_AXES_DIMS, FLUX2_ROPE_THETA, Flux2Config, grid_position_ids, text_position_ids,
 };
-use ember::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
-use ember::{Error, Result};
+use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+use strassen::{Error, Result};
 
-pub use ember::ops::{AttnBackend, BenchWeightLane};
-pub use ember::tensor::{LatentStats, read_peak_host_rss_bytes, summarize_bf16_latent};
+pub use strassen::ops::{AttnBackend, BenchWeightLane};
+pub use strassen::tensor::{LatentStats, read_peak_host_rss_bytes, summarize_bf16_latent};
 
 /// FLUX.2 variant selector for `--bench-flux2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -466,15 +466,15 @@ pub mod gpu {
         load_parity_inputs_dir, read_peak_host_rss_bytes, summarize_bf16_latent,
         timestep_sinusoidal_bf16,
     };
-    use ember::cuda_ffi::varena_bridge::{VarenaUploadContext, map_varena_err};
-    use ember::cuda_ffi::{
-        CuDevicePtr, CublasLt, CudaBlockGraphRuntime, DeviceBuf, EmberKernelOps, StreamHandle,
+    use strassen::cuda_ffi::varena_bridge::{VarenaUploadContext, map_varena_err};
+    use strassen::cuda_ffi::{
+        CuDevicePtr, CublasLt, CudaBlockGraphRuntime, DeviceBuf, StrassenKernelOps, StreamHandle,
     };
     use crate::{FLUX2_PATCH_PX, Flux2Config, Flux2Model};
-    use ember::scheduler::{FlowScheduleKind, build_schedule, f32_to_bf16_bits};
-    use ember::weights::varena_bind::{BoundBlockRegion, DEFAULT_PINNED_HOST_BUDGET_BYTES};
-    use ember::weights::{CheckpointResolver, QuantLane};
-    use ember::{Error, Result};
+    use strassen::scheduler::{FlowScheduleKind, build_schedule, f32_to_bf16_bits};
+    use strassen::weights::varena_bind::{BoundBlockRegion, DEFAULT_PINNED_HOST_BUDGET_BYTES};
+    use strassen::weights::{CheckpointResolver, QuantLane};
+    use strassen::{Error, Result};
 
     const NORM_EPS: f32 = 1e-6;
     const CUBLAS_WORKSPACE_BYTES: usize = 64 * 1024 * 1024;
@@ -607,7 +607,7 @@ pub mod gpu {
         }
     }
 
-    /// End-to-end zero-Python Rust FLUX.2 GPU executor (`cuBLASLt` + `libember_kernels_sm*.so`
+    /// End-to-end zero-Python Rust FLUX.2 GPU executor (`cuBLASLt` + `libstrassen_kernels_sm*.so`
     /// + `varena` VMM + per-block `CUgraphExec`).
     ///
     /// Field declaration order controls Rust drop order: GPU scratch buffers, `varena` plan/regions,
@@ -617,12 +617,12 @@ pub mod gpu {
     pub struct Flux2GpuRunner {
         model: Flux2Model,
         scratch: Flux2Scratch,
-        varena_plan: Option<Arc<ember::alloc::plan::Plan>>,
+        varena_plan: Option<Arc<strassen::alloc::plan::Plan>>,
         blocks: Vec<BoundBlockRegion>,
         pinned: BoundBlockRegion,
         varena_upload: Option<Arc<VarenaUploadContext>>,
         cublas: CublasLt,
-        ops: EmberKernelOps,
+        ops: StrassenKernelOps,
         width: u32,
         height: u32,
         img_tokens: usize,
@@ -645,7 +645,7 @@ pub mod gpu {
         loaded_sigmas: Option<Vec<f64>>,
         loaded_guidance: Option<f32>,
         loaded_inputs_dir: Option<String>,
-        varena_device: Option<&'static ember::alloc::Device>,
+        varena_device: Option<&'static strassen::alloc::Device>,
         runtime: CudaBlockGraphRuntime,
     }
 
@@ -659,7 +659,7 @@ pub mod gpu {
                 let _ = upload.sync_copy_stream();
             }
             self.varena_plan = None;
-            // Destroy captured CUgraphExec handles while `ops` (`libember_kernels_*.so`),
+            // Destroy captured CUgraphExec handles while `ops` (`libstrassen_kernels_*.so`),
             // `cublas`, `blocks`, `scratch`, and the primary CUDA context are all still live.
             self.runtime.destroy_block_graphs();
         }
@@ -691,7 +691,7 @@ pub mod gpu {
             // 1. Load precompiled sidecar and probe target SM compute capability early so
             // `--lane auto` respects B200/B300 (tcgen05 BF16) vs RTX 4090/5090 (int8.convrot).
             let init_t0 = Instant::now();
-            let ops = EmberKernelOps::load(&config.sidecar_path)?;
+            let ops = StrassenKernelOps::load(&config.sidecar_path)?;
             let sidecar_has_int8 = ops.has_int8_convrot();
             if config.weight_lane == BenchWeightLane::Int8 && !sidecar_has_int8 {
                 return Err(Error::Config(
@@ -743,12 +743,12 @@ pub mod gpu {
             // 3. Activate `varena` VMM (if enabled) and initialize CUDA Driver + cuBLASLt.
             let cuda_t0 = Instant::now();
             let varena_device = if config.use_varena {
-                ember::alloc::activate(config.device, false).map_err(map_varena_err)?;
+                strassen::alloc::activate(config.device, false).map_err(map_varena_err)?;
                 if let Some(limit) = config.vram_limit_bytes {
-                    let _ = ember::alloc::set_limit(config.device, Some(limit as usize))
+                    let _ = strassen::alloc::set_limit(config.device, Some(limit as usize))
                         .map_err(map_varena_err)?;
                 }
-                Some(ember::alloc::Device::open(config.device).map_err(map_varena_err)?)
+                Some(strassen::alloc::Device::open(config.device).map_err(map_varena_err)?)
             } else {
                 None
             };
@@ -889,15 +889,15 @@ pub mod gpu {
                 // when VRAM has headroom, and compute the safe `varena` lookahead depth:
                 // - Under `<= 6.25 GiB` with `> 512 MiB` blocks (e.g. `klein-9b` 910 MiB double blocks
                 //   at exact `--vram-gib 6.0`), drop to strict single-slot demand eviction (depth 1).
-                // - Otherwise prepare `ember::alloc::plan::Plan` here, but DEFER `plan.activate("denoise")`
+                // - Otherwise prepare `strassen::alloc::plan::Plan` here, but DEFER `plan.activate("denoise")`
                 //   until immediately AFTER step-0 CUDA Graph capture so background `varena-ahead`
-                //   producers NEVER race with `ember::alloc::enter_capture` (fixes H200 64 GB capture race).
+                //   producers NEVER race with `strassen::alloc::enter_capture` (fixes H200 64 GB capture race).
                 let max_block_bytes = blocks
                     .iter()
                     .map(|b| b.layout.aligned_bytes)
                     .max()
                     .unwrap_or(0);
-                let lookahead_depth = ember::graph::recommended_varena_lookahead_depth(
+                let lookahead_depth = strassen::graph::recommended_varena_lookahead_depth(
                     config.vram_limit_bytes,
                     max_block_bytes,
                 );
@@ -915,12 +915,12 @@ pub mod gpu {
                 if !tight_vram {
                     pinned.set_high(true)?;
                 }
-                let plan_regions: Vec<Arc<ember::alloc::Region>> = blocks
+                let plan_regions: Vec<Arc<strassen::alloc::Region>> = blocks
                     .iter()
                     .filter_map(BoundBlockRegion::varena_region)
                     .collect();
                 let plan = if !strict_single_slot && !plan_regions.is_empty() {
-                    let p = ember::alloc::plan::Plan::new(
+                    let p = strassen::alloc::plan::Plan::new(
                         config.device,
                         vec![("denoise".to_owned(), plan_regions)],
                     )
@@ -1133,9 +1133,9 @@ pub mod gpu {
             }
 
             // Keep synchronous commit + background lookahead DISABLED during step-0 CUDA Graph
-            // capture so `ember::alloc::enter_capture` NEVER races with `varena-ahead` producer threads
+            // capture so `strassen::alloc::enter_capture` NEVER races with `varena-ahead` producer threads
             // (e.g. 64 GB `flux-2-dev` on H200). When not capturing graphs, activate async streaming
-            // and `ember::alloc::plan::Plan` immediately (unless strict single-slot mode is active).
+            // and `strassen::alloc::plan::Plan` immediately (unless strict single-slot mode is active).
             if let Some(ref upload) = self.varena_upload {
                 let enable_now = !self.use_graphs;
                 upload.set_async_enabled(enable_now);
@@ -1184,7 +1184,7 @@ pub mod gpu {
                         if self.runtime.block_graph(block_idx).is_none() {
                             let cap_guard = if self.use_varena {
                                 Some(
-                                    ember::alloc::enter_capture(self.runtime.device())
+                                    strassen::alloc::enter_capture(self.runtime.device())
                                         .map_err(map_varena_err)?,
                                 )
                             } else {
@@ -1315,7 +1315,7 @@ pub mod gpu {
                     .map_or(0, |u| u.h2d_bytes_moved());
                 per_step_h2d_bytes.push(h2d_after_step.saturating_sub(h2d_before_step));
 
-                // Flip async `Fill::into_async` + `ember::alloc::plan::Plan` lookahead ON once step 0
+                // Flip async `Fill::into_async` + `strassen::alloc::plan::Plan` lookahead ON once step 0
                 // has finished capturing all block graphs (unless strict single-slot mode is active)!
                 if step_idx == 0 && self.use_graphs {
                     if let Some(ref upload) = self.varena_upload {
@@ -1759,7 +1759,7 @@ pub mod gpu {
         k: usize,
         scratch: &Flux2Scratch,
         cublas: &CublasLt,
-        ops: &EmberKernelOps,
+        ops: &StrassenKernelOps,
         sm_count: i32,
         stream: StreamHandle,
     ) -> Result<()> {
@@ -1810,7 +1810,7 @@ pub mod gpu {
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_sdpa(
-        ops: &EmberKernelOps,
+        ops: &StrassenKernelOps,
         backend: AttnBackend,
         q: CuDevicePtr,
         k: CuDevicePtr,
@@ -1852,7 +1852,7 @@ pub mod gpu {
         block: &BoundBlockRegion,
         scratch: &Flux2Scratch,
         cublas: &CublasLt,
-        ops: &EmberKernelOps,
+        ops: &StrassenKernelOps,
         img_tokens: usize,
         txt_tokens: usize,
         sm_count: i32,
@@ -2264,7 +2264,7 @@ pub mod gpu {
         block: &BoundBlockRegion,
         scratch: &Flux2Scratch,
         cublas: &CublasLt,
-        ops: &EmberKernelOps,
+        ops: &StrassenKernelOps,
         seq_tokens: usize,
         sm_count: i32,
         attn_backend: AttnBackend,
@@ -2451,7 +2451,7 @@ pub mod gpu {
 mod tests {
     use super::*;
     use crate::Flux2Model;
-    use ember::weights::CheckpointResolver;
+    use strassen::weights::CheckpointResolver;
 
     #[test]
     fn rope_4d_tables_have_exact_shape_and_unit_norm() {
@@ -2515,7 +2515,7 @@ mod tests {
         let bf16 = CheckpointResolver::synthetic_bf16(&model).unwrap();
         let int8 = CheckpointResolver::synthetic_int8_convrot(&model).unwrap();
         assert_eq!(int8.blocks.len(), 25);
-        assert_eq!(int8.dominant_lane, ember::weights::QuantLane::Int8ConvRot);
+        assert_eq!(int8.dominant_lane, strassen::weights::QuantLane::Int8ConvRot);
         assert!(
             int8.total_stored_bytes * 2 < bf16.total_stored_bytes * 11 / 10,
             "expected int8 stored ({}) ~ half of bf16 ({})",
@@ -2530,7 +2530,7 @@ mod tests {
     #[test]
     fn loads_parity_inputs_dir_with_f32_and_bf16_tensors_and_sigmas() {
         let dir = std::env::temp_dir().join(format!(
-            "ember_dit_parity_inputs_test_{}",
+            "strassen_parity_inputs_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

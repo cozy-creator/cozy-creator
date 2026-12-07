@@ -1,14 +1,14 @@
 //! Per-SM C-ABI sidecar CUDA kernel catalog, dynamic loader, and dispatch signatures
-//! (`ember::kernels`, formerly `crates/kernels`).
+//! (`strassen::kernels`, formerly `crates/kernels`).
 //!
 //! Architecture invariants (Owner decisions 2026-12-06 & 2026-12-07):
 //! - Reuses Cozy's precompiled CUDA kernels from `cozy-runtime/kernels/csrc/` (`int8.convrot`,
 //!   `fp8.rowwise`, `w4a8.convrot`, `svdq.nvfp4`, `fa3`, `fa2`/`cuDNN SDPA`, `attn4`, `sage3`,
-//!   fused `rms_rope`, `conv8`) plus Ember's unified IEEE-exact elementwise/cuDNN/Conv2d/VAE
-//!   kernels (`crates/ember/csrc/{ember_elementwise,ember_cudnn,ember_conv_vae,ember_cozy_shim}.cu`)
+//!   fused `rms_rope`, `conv8`) plus Strassen's unified IEEE-exact elementwise/cuDNN/Conv2d/VAE
+//!   kernels (`crates/strassen/csrc/{strassen_elementwise,strassen_cudnn,strassen_conv_vae,strassen_cozy_shim}.cu`)
 //!   with zero Python, PyTorch, or Triton dependency.
-//! - Ships **per-SM C-ABI sidecar shared libraries** (`libember_kernels_sm86.so`,
-//!   `libember_kernels_sm89.so`, `libember_kernels_sm90.so`, `libember_kernels_sm120.so`;
+//! - Ships **per-SM C-ABI sidecar shared libraries** (`libstrassen_kernels_sm86.so`,
+//!   `libstrassen_kernels_sm89.so`, `libstrassen_kernels_sm90.so`, `libstrassen_kernels_sm120.so`;
 //!   ~40–60 MiB per user GPU, ~150–250 MiB total across all SM targets) loaded at runtime via
 //!   `libloading` with thin `extern "C"` wrappers around C++ host launchers — never embedded
 //!   into Rust `.rodata` via `include_bytes!`.

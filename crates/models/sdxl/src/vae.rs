@@ -371,15 +371,15 @@ pub mod gpu {
     use std::collections::BTreeMap;
     use std::time::Instant;
 
-    use ember::cuda_ffi::{CuDevicePtr, CublasLt, CudaBlockGraphRuntime, DeviceBuf};
-    use ember::scheduler::f32_to_bf16_bits;
-    use ember::weights::align_up_256;
+    use strassen::cuda_ffi::{CuDevicePtr, CublasLt, CudaBlockGraphRuntime, DeviceBuf};
+    use strassen::scheduler::f32_to_bf16_bits;
+    use strassen::weights::align_up_256;
     use serde::{Deserialize, Serialize};
     use tensorfs::format::Body;
     use tensorfs::store::Checkpoint;
 
     use super::{VaeConfig, VaeDecoderModel, VaeVariant};
-    use crate::cuda_ops::EmberConvVaeOps;
+    use crate::cuda_ops::StrassenConvVaeOps;
     use crate::png::{PixelIntegrityStats, bf16_chw_to_rgb_u8, convert_bytes_to_bf16, convert_bytes_to_f32};
     use crate::{Result, SdxlError};
 
@@ -650,14 +650,14 @@ pub mod gpu {
         ///
         /// Accepts:
         /// - SDXL: `[1, 4, H/8, W/8]` (NCHW)
-        /// - FLUX.2: packed `[H/16 * W/16, 128]` tokens (from `ember-dit --dump-latent`) OR
+        /// - FLUX.2: packed `[H/16 * W/16, 128]` tokens (from `bench_flux2 --dump-latent`) OR
         ///   unpacked `[1, 32, H/8, W/8]` NCHW!
         #[allow(clippy::too_many_arguments)]
         pub fn decode_host_f32(
             &self,
             runtime: &CudaBlockGraphRuntime,
             cublas: &CublasLt,
-            ops: &EmberConvVaeOps,
+            ops: &StrassenConvVaeOps,
             latent_f32: &[f32],
             width: u32,
             height: u32,
@@ -689,7 +689,7 @@ pub mod gpu {
                 && height.is_multiple_of(16)
             {
                 // Packed FLUX.2 tokens `[rows * cols, 128]` also have `rows*cols*128 == 32*h_lat*w_lat`!
-                // By convention, `ember-dit --bench-flux2 --dump-latent` dumps packed `[rows*cols, 128]`.
+                // By convention, `bench_flux2 --dump-latent` dumps packed `[rows*cols, 128]`.
                 let tok_buf = runtime
                     .alloc_buf(bf16_bytes.len())
                     .map_err(|e| SdxlError::Cuda(e.to_string()))?;
@@ -758,7 +758,7 @@ pub mod gpu {
             &self,
             runtime: &CudaBlockGraphRuntime,
             cublas: &CublasLt,
-            ops: &EmberConvVaeOps,
+            ops: &StrassenConvVaeOps,
             z_device_ptr: CuDevicePtr,
             width: u32,
             height: u32,

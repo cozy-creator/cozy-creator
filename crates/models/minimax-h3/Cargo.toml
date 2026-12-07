@@ -17,12 +17,12 @@ path = "src/bin/bench_h3.rs"
 
 [features]
 default = []
-# Real CUDA Driver / cuBLASLt / Ember kernel sidecar / NCCL Ulysses / varena VMM GPU execution.
-cuda = ["ember/cuda", "tensorfs/cuda"]
+# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar / NCCL Ulysses / varena VMM GPU execution.
+cuda = ["strassen/cuda", "tensorfs/cuda"]
 
 [dependencies]
 clap.workspace = true
-ember = { path = "../../ember" }
+strassen = { path = "../../strassen" }
 serde.workspace = true
 serde_json.workspace = true
 tensorfs = { workspace = true, default-features = false }

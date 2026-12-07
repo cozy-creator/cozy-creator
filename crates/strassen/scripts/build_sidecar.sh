@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Build a per-SM C-ABI sidecar shared library (`libember_kernels_sm<arch>.so`)
+# Build a per-SM C-ABI sidecar shared library (`libstrassen_kernels_sm<arch>.so`)
 # with zero Python, PyTorch, or Triton dependencies.
 #
 # Usage:
-#   ./crates/ember/scripts/build_sidecar.sh [--arch sm89] [--out /path/to/libember_kernels_sm89.so]
-#   COZY_RUNTIME_DIR=/path/to/cozy-runtime ./crates/ember/scripts/build_sidecar.sh --arch sm89
+#   ./crates/strassen/scripts/build_sidecar.sh [--arch sm89] [--out /path/to/libstrassen_kernels_sm89.so]
+#   COZY_RUNTIME_DIR=/path/to/cozy-runtime ./crates/strassen/scripts/build_sidecar.sh --arch sm89
 #
 # Precision policy:
-# - `ember_elementwise.cu` is compiled WITHOUT `--use_fast_math` so RMSNorm, AdaLN LayerNorm,
+# - `strassen_elementwise.cu` is compiled WITHOUT `--use_fast_math` so RMSNorm, AdaLN LayerNorm,
 #   Flash SDPA online softmax, 4D RoPE, SwiGLU, and rectified-flow Euler stay exact IEEE-754.
 # - Optional `cozy-runtime/kernels/csrc/` `int8`/`rms_rope` wrappers are compiled with
 #   `-O3 -Xcompiler -fPIC` and linked into the same sidecar `.so` when `COZY_RUNTIME_DIR` is set.
@@ -17,12 +17,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CSRC_DIR="$(cd "${SCRIPT_DIR}/../csrc" && pwd)"
 
-ARCH="${EMBER_SM_ARCH:-89}"
+ARCH="${STRASSEN_SM_ARCH:-89}"
 OUT_PATH=""
 NVCC="${NVCC:-nvcc}"
 COZY_RUNTIME_DIR="${COZY_RUNTIME_DIR:-}"
 CUTLASS_DIR="${CUTLASS_DIR:-}"
-ENABLE_COZY_KERNELS="${EMBER_INCLUDE_COZY_KERNELS:-auto}"
+ENABLE_COZY_KERNELS="${STRASSEN_INCLUDE_COZY_KERNELS:-auto}"
 
 usage() {
     cat <<'EOF'
@@ -84,7 +84,7 @@ case "${ARCH}" in
 esac
 
 if [[ -z "${OUT_PATH}" ]]; then
-    OUT_PATH="${SCRIPT_DIR}/../target/libember_kernels_sm${ARCH}.so"
+    OUT_PATH="${SCRIPT_DIR}/../target/libstrassen_kernels_sm${ARCH}.so"
 fi
 
 if ! command -v "${NVCC}" >/dev/null 2>&1; then
@@ -93,7 +93,7 @@ if ! command -v "${NVCC}" >/dev/null 2>&1; then
 fi
 
 mkdir -p "$(dirname "${OUT_PATH}")"
-BUILD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/ember-kernels-sm${ARCH}.XXXXXX")"
+BUILD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/strassen-kernels-sm${ARCH}.XXXXXX")"
 trap 'rm -rf "${BUILD_TMP}"' EXIT
 
 COMMON_FLAGS=(
@@ -105,25 +105,25 @@ COMMON_FLAGS=(
 
 OBJS=()
 
-echo "[ember-kernels] compiling ember_elementwise.cu for sm_${ARCH} (exact IEEE fp32 reductions)..."
+echo "[strassen-kernels] compiling strassen_elementwise.cu for sm_${ARCH} (exact IEEE fp32 reductions)..."
 "${NVCC}" "${COMMON_FLAGS[@]}" \
-    -c "${CSRC_DIR}/ember_elementwise.cu" \
-    -o "${BUILD_TMP}/ember_elementwise.o"
-OBJS+=("${BUILD_TMP}/ember_elementwise.o")
+    -c "${CSRC_DIR}/strassen_elementwise.cu" \
+    -o "${BUILD_TMP}/strassen_elementwise.o"
+OBJS+=("${BUILD_TMP}/strassen_elementwise.o")
 
-if [[ -f "${CSRC_DIR}/ember_cudnn.cu" ]]; then
-    echo "[ember-kernels] compiling ember_cudnn.cu (runtime dlopen libcudnn.so.9 SDPA + Conv2d)..."
+if [[ -f "${CSRC_DIR}/strassen_cudnn.cu" ]]; then
+    echo "[strassen-kernels] compiling strassen_cudnn.cu (runtime dlopen libcudnn.so.9 SDPA + Conv2d)..."
     "${NVCC}" "${COMMON_FLAGS[@]}" \
-        -c "${CSRC_DIR}/ember_cudnn.cu" \
-        -o "${BUILD_TMP}/ember_cudnn.o"
-    OBJS+=("${BUILD_TMP}/ember_cudnn.o")
+        -c "${CSRC_DIR}/strassen_cudnn.cu" \
+        -o "${BUILD_TMP}/strassen_cudnn.o"
+    OBJS+=("${BUILD_TMP}/strassen_cudnn.o")
 fi
 
-echo "[ember-kernels] compiling ember_conv_vae.cu for sm_${ARCH} (Conv2d/GroupNorm/GEGLU/VAE)..."
+echo "[strassen-kernels] compiling strassen_conv_vae.cu for sm_${ARCH} (Conv2d/GroupNorm/GEGLU/VAE)..."
 "${NVCC}" "${COMMON_FLAGS[@]}" \
-    -c "${CSRC_DIR}/ember_conv_vae.cu" \
-    -o "${BUILD_TMP}/ember_conv_vae.o"
-OBJS+=("${BUILD_TMP}/ember_conv_vae.o")
+    -c "${CSRC_DIR}/strassen_conv_vae.cu" \
+    -o "${BUILD_TMP}/strassen_conv_vae.o"
+OBJS+=("${BUILD_TMP}/strassen_conv_vae.o")
 
 if [[ -n "${COZY_RUNTIME_DIR}" && "${ENABLE_COZY_KERNELS}" != "0" ]]; then
     COZY_CSRC="${COZY_RUNTIME_DIR}/kernels/csrc"
@@ -146,7 +146,7 @@ if [[ -n "${COZY_RUNTIME_DIR}" && "${ENABLE_COZY_KERNELS}" != "0" ]]; then
         done
     fi
 
-    echo "[ember-kernels] compiling optional cozy-runtime rms_rope + rotate C-ABI wrappers from ${COZY_CSRC}..."
+    echo "[strassen-kernels] compiling optional cozy-runtime rms_rope + rotate C-ABI wrappers from ${COZY_CSRC}..."
     "${NVCC}" "${COMMON_FLAGS[@]}" \
         --expt-extended-lambda \
         -I"${COZY_CSRC}" \
@@ -163,7 +163,7 @@ if [[ -n "${COZY_RUNTIME_DIR}" && "${ENABLE_COZY_KERNELS}" != "0" ]]; then
     OBJS+=("${BUILD_TMP}/rotate.o")
 
     if [[ -n "${CUTLASS_DIR}" && -f "${CUTLASS_DIR}/include/cutlass/cutlass.h" ]]; then
-        echo "[ember-kernels] compiling cozy-runtime int8.convrot mma.sync GEMM (CUTLASS=${CUTLASS_DIR})..."
+        echo "[strassen-kernels] compiling cozy-runtime int8.convrot mma.sync GEMM (CUTLASS=${CUTLASS_DIR})..."
         "${NVCC}" "${COMMON_FLAGS[@]}" \
             --expt-relaxed-constexpr \
             -DCOZY_MMA_SYNC \
@@ -177,19 +177,19 @@ if [[ -n "${COZY_RUNTIME_DIR}" && "${ENABLE_COZY_KERNELS}" != "0" ]]; then
 
         "${NVCC}" "${COMMON_FLAGS[@]}" \
             -I"${COZY_CSRC}" \
-            -c "${CSRC_DIR}/ember_cozy_shim.cu" \
-            -o "${BUILD_TMP}/ember_cozy_shim.o"
-        OBJS+=("${BUILD_TMP}/ember_cozy_shim.o")
+            -c "${CSRC_DIR}/strassen_cozy_shim.cu" \
+            -o "${BUILD_TMP}/strassen_cozy_shim.o"
+        OBJS+=("${BUILD_TMP}/strassen_cozy_shim.o")
     else
-        echo "[ember-kernels] warning: CUTLASS_DIR not found; skipping gemm_sm80.cu + ember_cozy_shim.cu (pass --cutlass-dir <DIR> to enable int8.convrot GEMM)" >&2
+        echo "[strassen-kernels] warning: CUTLASS_DIR not found; skipping gemm_sm80.cu + strassen_cozy_shim.cu (pass --cutlass-dir <DIR> to enable int8.convrot GEMM)" >&2
     fi
 fi
 
-echo "[ember-kernels] linking ${OUT_PATH}..."
+echo "[strassen-kernels] linking ${OUT_PATH}..."
 "${NVCC}" "-arch=sm_${ARCH}" --shared -Xcompiler -fPIC \
     "${OBJS[@]}" \
     -ldl \
     -o "${OUT_PATH}"
 
 ls -lh "${OUT_PATH}"
-echo "[ember-kernels] built sidecar successfully: ${OUT_PATH}"
+echo "[strassen-kernels] built sidecar successfully: ${OUT_PATH}"

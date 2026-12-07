@@ -1,9 +1,9 @@
 //! Model architecture contract (`DitArchitecture`) and shared geometry/grouping types for
-//! Cozy's zero-Python Rust inference stack (`ember::models`).
+//! Cozy's zero-Python Rust inference stack (`strassen::models`).
 //!
-//! `crates/ember` stays 100% model-agnostic (like `libtorch`). Individual flagship topologies
+//! `crates/strassen` stays 100% model-agnostic (like `libtorch`). Individual flagship topologies
 //! (`flux-2`, `minimax-h3`, `ltx-2-5`, `qwen-image-2`, `sdxl`) live in `crates/models/*` and
-//! implement [`DitArchitecture`] without introducing any circular dependency into `ember`.
+//! implement [`DitArchitecture`] without introducing any circular dependency into `strassen`.
 
 use serde::{Deserialize, Serialize};
 

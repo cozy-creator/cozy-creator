@@ -1,5 +1,5 @@
 [package]
-name = "ember"
+name = "strassen"
 description = "Pure-Rust PyTorch-replacement tensor, kernel sidecar, cuGraph/varena VMM streaming, and NCCL Ulysses library for Cozy native inference"
 version.workspace = true
 edition.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [lib]
-name = "ember"
+name = "strassen"
 path = "src/lib.rs"
 
 [features]

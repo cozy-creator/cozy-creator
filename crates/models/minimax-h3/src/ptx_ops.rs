@@ -1,9 +1,9 @@
 //! Isolated pure-PTX CUDA device helper kernels for MiniMax-H3 (`--features cuda`).
 //!
 //! Zero `unsafe` code: delegates all CUDA Driver `CUmodule`/`CUfunction` lifetime and launch
-//! handling to [`ember::cuda_ffi::PtxModule`].
+//! handling to [`strassen::cuda_ffi::PtxModule`].
 
-use ember::cuda_ffi::{CuDevicePtr, CudaBlockGraphRuntime, KernelArg, PtxModule, StreamHandle};
+use strassen::cuda_ffi::{CuDevicePtr, CudaBlockGraphRuntime, KernelArg, PtxModule, StreamHandle};
 
 use crate::Result;
 
@@ -500,7 +500,7 @@ impl H3PtxOps {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ember::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+    use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 
     fn to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
         let mut out = Vec::with_capacity(vals.len() * 2);

@@ -1,8 +1,8 @@
 //! Localized FFI boundary for CUDA Driver API (`libcuda`), `cuBLASLt`, `varena` pin/fill
-//! transitions, and precompiled per-SM Ember kernel sidecars (`ember::kernels`).
+//! transitions, and precompiled per-SM Strassen kernel sidecars (`strassen::kernels`).
 //!
 //! Together with `nccl_ffi` and `kernels::abi`, this module is the localized FFI boundary
-//! permitted to contain `unsafe` code in `ember`. Every library is loaded dynamically via
+//! permitted to contain `unsafe` code in `strassen`. Every library is loaded dynamically via
 //! `libloading` so `--features cuda` compiles cleanly on headless build machines without
 //! requiring the NVIDIA SDK at link time.
 
@@ -19,7 +19,7 @@ pub use crate::kernels::abi::{
     FnCozyInt8Gemv, FnCozyInt8MmaSyncGemm, FnCozyInt8RotateQuantize, FnCozyRmsRope, FnCozySvdqGemm,
     FnCozySvdqQuantize, KernelSidecarBundle,
 };
-use crate::kernels::abi::{EmberConvVaeBundle, EmberElementwiseBundle, EmberLtxOpsBundle};
+use crate::kernels::abi::{StrassenConvVaeBundle, StrassenElementwiseBundle, StrassenLtxOpsBundle};
 use libloading::Library;
 
 use crate::{Error, Result};
@@ -1324,7 +1324,7 @@ impl CudaBlockGraphRuntime {
 
     /// Synchronize both streams and destroy all instantiated `CUgraphExec` handles early.
     ///
-    /// Callers holding dynamically loaded CUDA sidecar libraries (e.g. `EmberKernelOps`) or
+    /// Callers holding dynamically loaded CUDA sidecar libraries (e.g. `StrassenKernelOps`) or
     /// `CublasLt` handles MUST call this before unloading those libraries or releasing the
     /// primary CUDA context, otherwise `cuGraphExecDestroy` can dereference unloaded fatbins.
     pub fn destroy_block_graphs(&mut self) {
@@ -2274,19 +2274,19 @@ impl Drop for CublasLt {
 }
 
 // ============================================================================
-// Safe wrapper around precompiled `libember_kernels_sm{arch}.so` elementwise ops
+// Safe wrapper around precompiled `libstrassen_kernels_sm{arch}.so` elementwise ops
 // ============================================================================
 
-/// Safe Rust handle around a loaded `libember_kernels_sm{arch}.so` sidecar for BF16 & INT8 DiT ops.
+/// Safe Rust handle around a loaded `libstrassen_kernels_sm{arch}.so` sidecar for BF16 & INT8 DiT ops.
 ///
 /// Owns [`KernelSidecarBundle`] directly and borrows resolved function tables through `&self`
 /// so no function pointer can ever outlive the loaded `Library`.
-pub struct EmberKernelOps {
+pub struct StrassenKernelOps {
     sidecar: KernelSidecarBundle,
 }
 
-impl EmberKernelOps {
-    /// Load `libember_kernels_sm{arch}.so` and verify all required `ember_*_bf16` entrypoints exist.
+impl StrassenKernelOps {
+    /// Load `libstrassen_kernels_sm{arch}.so` and verify all required `strassen_*_bf16` entrypoints exist.
     pub fn load(path: &Path) -> Result<Self> {
         let sidecar = KernelSidecarBundle::load(path)?;
         let _ = sidecar.require_elementwise()?;
@@ -2300,14 +2300,14 @@ impl EmberKernelOps {
     }
 
     #[inline]
-    fn ew(&self) -> &EmberElementwiseBundle {
+    fn ew(&self) -> &StrassenElementwiseBundle {
         self.sidecar
             .require_elementwise()
-            .expect("EmberKernelOps::load validated elementwise bundle")
+            .expect("StrassenKernelOps::load validated elementwise bundle")
     }
 
     #[inline]
-    fn ltx(&self) -> Result<&EmberLtxOpsBundle> {
+    fn ltx(&self) -> Result<&StrassenLtxOpsBundle> {
         self.sidecar.require_ltx_ops()
     }
 
@@ -2331,7 +2331,7 @@ impl EmberKernelOps {
     /// Whether runtime-loaded cuDNN 9 Flash SDPA is available on the current CUDA device.
     pub fn cudnn_sdpa_available(&self) -> bool {
         self.sidecar.cudnn().is_some_and(|c| {
-            // SAFETY: Zero-arg pure C probe in `ember_cudnn.cu` (`dlopen("libcudnn.so.9")`).
+            // SAFETY: Zero-arg pure C probe in `strassen_cudnn.cu` (`dlopen("libcudnn.so.9")`).
             unsafe { (c.sdpa_available)() != 0 }
         })
     }
@@ -2353,7 +2353,7 @@ impl EmberKernelOps {
     }
 
     /// Dispatch BF16 SDPA, preferring cuDNN 9 Flash SDPA when available and falling back
-    /// seamlessly to `ember_flash_sdpa_bf16`.
+    /// seamlessly to `strassen_flash_sdpa_bf16`.
     #[allow(clippy::too_many_arguments)]
     pub fn sdpa_bf16(
         &self,
@@ -2395,7 +2395,7 @@ impl EmberKernelOps {
     /// Whether runtime-loaded cuDNN 9 Tensor Core BF16 Conv2d is available on the current CUDA device.
     pub fn cudnn_conv2d_available(&self) -> bool {
         self.sidecar.cudnn().and_then(|c| c.conv2d_available).is_some_and(|f| {
-            // SAFETY: Zero-arg pure C probe in `ember_cudnn.cu`.
+            // SAFETY: Zero-arg pure C probe in `strassen_cudnn.cu`.
             unsafe { f() != 0 }
         })
     }
@@ -2415,10 +2415,10 @@ impl EmberKernelOps {
         o_seq_stride: i64,
     ) -> Result<()> {
         let cudnn = self.sidecar.cudnn().ok_or_else(|| {
-            Error::Kernel("loaded sidecar does not export ember_cudnn_sdpa_* symbols".into())
+            Error::Kernel("loaded sidecar does not export strassen_cudnn_sdpa_* symbols".into())
         })?;
         // SAFETY: Validated positive shape/stride metadata for plan caching outside capture.
-        check_cu("ember_cudnn_sdpa_prepare", unsafe {
+        check_cu("strassen_cudnn_sdpa_prepare", unsafe {
             (cudnn.sdpa_prepare)(
                 batch,
                 heads,
@@ -2434,7 +2434,7 @@ impl EmberKernelOps {
     }
 
     /// Run cuDNN 9 Flash SDPA (`sm_90` WGMMA FA3 / `sm_100`/`sm_103` `tcgen05` UMMA),
-    /// falling back seamlessly to `ember_flash_sdpa_bf16` whenever cuDNN 9 is unavailable
+    /// falling back seamlessly to `strassen_flash_sdpa_bf16` whenever cuDNN 9 is unavailable
     /// or declines the shape.
     #[allow(clippy::too_many_arguments)]
     pub fn cudnn_sdpa_bf16(
@@ -2529,10 +2529,10 @@ impl EmberKernelOps {
             .cudnn()
             .and_then(|c| c.conv2d_bf16)
             .ok_or_else(|| {
-                Error::Kernel("loaded sidecar does not export ember_cudnn_conv2d_bf16".into())
+                Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_bf16".into())
             })?;
         // SAFETY: Caller supplies valid NCHW BF16 `x`, `w`, `y` and scratch `workspace` on `stream`.
-        check_cu("ember_cudnn_conv2d_bf16", unsafe {
+        check_cu("strassen_cudnn_conv2d_bf16", unsafe {
             func(
                 x as *const c_void,
                 w as *const c_void,
@@ -2568,12 +2568,12 @@ impl EmberKernelOps {
     ) -> Result<()> {
         let func = self.ew().add_bias_bf16.ok_or_else(|| {
             Error::Kernel(
-                "loaded sidecar does not export ember_add_bias_bf16; rebuild with crates/kernels/scripts/build_sidecar.sh"
+                "loaded sidecar does not export strassen_add_bias_bf16; rebuild with crates/kernels/scripts/build_sidecar.sh"
                     .into(),
             )
         })?;
         // SAFETY: Caller supplies valid BF16 device buffers `y[rows, dim]` and `bias[dim]`.
-        check_cu("ember_add_bias_bf16", unsafe {
+        check_cu("strassen_add_bias_bf16", unsafe {
             func(y as *mut c_void, bias as *const c_void, rows, dim, stream.raw())
         })
     }
@@ -2591,7 +2591,7 @@ impl EmberKernelOps {
     ) -> Result<()> {
         let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid device pointers matching `(rows, dim)` on `stream`.
-        check_cu("ember_rms_norm_bf16", unsafe {
+        check_cu("strassen_rms_norm_bf16", unsafe {
             (self.ew().rms_norm_bf16)(
                 x as *const c_void,
                 w_ptr,
@@ -2618,7 +2618,7 @@ impl EmberKernelOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid device pointers matching `(tokens, heads, head_dim)`.
-        check_cu("ember_qk_rms_norm_bf16", unsafe {
+        check_cu("strassen_qk_rms_norm_bf16", unsafe {
             (self.ew().qk_rms_norm_bf16)(
                 x as *const c_void,
                 weight as *const c_void,
@@ -2647,7 +2647,7 @@ impl EmberKernelOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid device buffers for `x`, `shift`, `scale`, `out`.
-        check_cu("ember_adaln_modulate_bf16", unsafe {
+        check_cu("strassen_adaln_modulate_bf16", unsafe {
             (self.ew().adaln_modulate_bf16)(
                 x as *const c_void,
                 shift as *const c_void,
@@ -2675,7 +2675,7 @@ impl EmberKernelOps {
     ) -> Result<()> {
         let gate_ptr = gate.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid device buffers for `x`, `sub`, and optional `gate`.
-        check_cu("ember_gated_residual_bf16", unsafe {
+        check_cu("strassen_gated_residual_bf16", unsafe {
             (self.ew().gated_residual_bf16)(
                 x as *mut c_void,
                 sub as *const c_void,
@@ -2696,7 +2696,7 @@ impl EmberKernelOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 device buffers of `count` elements.
-        check_cu("ember_silu_bf16", unsafe {
+        check_cu("strassen_silu_bf16", unsafe {
             (self.ew().silu_bf16)(x as *const c_void, out as *mut c_void, count, stream.raw())
         })
     }
@@ -2716,7 +2716,7 @@ impl EmberKernelOps {
     ) -> Result<()> {
         let up_ptr = up.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid device buffers matching row count and strides.
-        check_cu("ember_silu_mul_bf16", unsafe {
+        check_cu("strassen_silu_mul_bf16", unsafe {
             (self.ew().silu_mul_bf16)(
                 gate_up as *const c_void,
                 up_ptr,
@@ -2749,7 +2749,7 @@ impl EmberKernelOps {
     ) -> Result<()> {
         let k_ptr = k.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
         // SAFETY: Caller supplies valid Q/K and precomputed f32 cos/sin tables.
-        check_cu("ember_rope_4d_bf16", unsafe {
+        check_cu("strassen_rope_4d_bf16", unsafe {
             (self.ew().rope_4d_bf16)(
                 q as *mut c_void,
                 k_ptr,
@@ -2787,7 +2787,7 @@ impl EmberKernelOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid Q/K/V/O device buffers matching sequence lengths & strides.
-        check_cu("ember_flash_sdpa_bf16", unsafe {
+        check_cu("strassen_flash_sdpa_bf16", unsafe {
             (self.ew().flash_sdpa_bf16)(
                 q as *const c_void,
                 k as *const c_void,
@@ -2832,7 +2832,7 @@ impl EmberKernelOps {
             .flash_sdpa_bf16_scalar
             .unwrap_or(self.ew().flash_sdpa_bf16);
         // SAFETY: Caller supplies valid Q/K/V/O device buffers matching sequence lengths & strides.
-        check_cu("ember_flash_sdpa_bf16_scalar", unsafe {
+        check_cu("strassen_flash_sdpa_bf16_scalar", unsafe {
             func(
                 q as *const c_void,
                 k as *const c_void,
@@ -2993,7 +2993,7 @@ impl EmberKernelOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 device buffers of `count` elements.
-        check_cu("ember_euler_step_bf16", unsafe {
+        check_cu("strassen_euler_step_bf16", unsafe {
             (self.ew().euler_step_bf16)(
                 x as *mut c_void,
                 pred as *const c_void,
@@ -3019,7 +3019,7 @@ impl EmberKernelOps {
         let ltx = self.ltx()?;
         let temb_ptr = temb.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid BF16 device buffers for table/temb/out.
-        check_cu("ember_add_table_mod_bf16", unsafe {
+        check_cu("strassen_add_table_mod_bf16", unsafe {
             (ltx.add_table_mod_bf16)(
                 temb_ptr,
                 table as *const c_void,
@@ -3050,7 +3050,7 @@ impl EmberKernelOps {
         let shift_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
         let scale_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid BF16 device buffers for `x`, optional `shift`/`scale`, and `out`.
-        check_cu("ember_rms_adaln_modulate_bf16", unsafe {
+        check_cu("strassen_rms_adaln_modulate_bf16", unsafe {
             (ltx.rms_adaln_modulate_bf16)(
                 x as *const c_void,
                 shift_ptr,
@@ -3081,7 +3081,7 @@ impl EmberKernelOps {
         let shift_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
         let scale_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid BF16 device buffers for `x`, optional `shift`/`scale`, and `out`.
-        check_cu("ember_affine_modulate_bf16", unsafe {
+        check_cu("strassen_affine_modulate_bf16", unsafe {
             (ltx.affine_modulate_bf16)(
                 x as *const c_void,
                 shift_ptr,
@@ -3113,7 +3113,7 @@ impl EmberKernelOps {
         let ltx = self.ltx()?;
         let k_ptr = k.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
         // SAFETY: Caller supplies valid Q/K and precomputed per-head f32 cos/sin tables.
-        check_cu("ember_rope_split_per_head_bf16", unsafe {
+        check_cu("strassen_rope_split_per_head_bf16", unsafe {
             (ltx.rope_split_per_head_bf16)(
                 q as *mut c_void,
                 k_ptr,
@@ -3141,7 +3141,7 @@ impl EmberKernelOps {
     ) -> Result<()> {
         let ltx = self.ltx()?;
         // SAFETY: Caller supplies valid BF16 device buffers for `attn_out` and `gate_logits`.
-        check_cu("ember_attn_head_gate_bf16", unsafe {
+        check_cu("strassen_attn_head_gate_bf16", unsafe {
             (ltx.attn_head_gate_bf16)(
                 attn_out as *mut c_void,
                 gate_logits as *const c_void,
@@ -3162,7 +3162,7 @@ impl EmberKernelOps {
     ) -> Result<()> {
         let ltx = self.ltx()?;
         // SAFETY: Caller supplies valid BF16 device buffers of `count` elements.
-        check_cu("ember_gelu_tanh_bf16", unsafe {
+        check_cu("strassen_gelu_tanh_bf16", unsafe {
             (ltx.gelu_tanh_bf16)(x as *const c_void, out as *mut c_void, count, stream.raw())
         })
     }
@@ -3725,7 +3725,7 @@ pub mod varena_bridge {
         }
     }
 
-    /// Map `varena::Error` into `ember_dit::Error`.
+    /// Map `varena::Error` into `strassen::Error`.
     pub fn map_varena_err(err: varena::Error) -> Error {
         Error::Kernel(format!("varena VMM error: {err}"))
     }
@@ -3902,20 +3902,20 @@ impl Drop for PtxModule {
 // Safe Conv2d / GroupNorm / GEGLU / Upsample / VAE sidecar wrapper
 // ============================================================================
 
-/// Safe Rust wrapper around the `ember_elementwise` + `ember_conv_vae` + optional `ember_cudnn`
-/// symbols loaded from `libember_kernels_sm{arch}.so`.
+/// Safe Rust wrapper around the `strassen_elementwise` + `strassen_conv_vae` + optional `strassen_cudnn`
+/// symbols loaded from `libstrassen_kernels_sm{arch}.so`.
 ///
 /// Owns [`KernelSidecarBundle`] directly and borrows resolved function tables through `&self`
 /// so no function pointer can ever outlive the loaded `Library`.
-pub struct EmberConvVaeOps {
+pub struct StrassenConvVaeOps {
     sidecar: KernelSidecarBundle,
     cudnn_conv2d_ready: bool,
     cudnn_sdpa_ready: bool,
 }
 
-impl EmberConvVaeOps {
-    /// Load `libember_kernels_sm{arch}.so` and verify both `ember_elementwise` and
-    /// `ember_conv_vae` symbol tables exist. Eagerly probes runtime `libcudnn.so.9` Conv2d and
+impl StrassenConvVaeOps {
+    /// Load `libstrassen_kernels_sm{arch}.so` and verify both `strassen_elementwise` and
+    /// `strassen_conv_vae` symbol tables exist. Eagerly probes runtime `libcudnn.so.9` Conv2d and
     /// SDPA availability (outside CUDA Graph capture).
     pub fn load(path: &Path) -> Result<Self> {
         let sidecar = KernelSidecarBundle::load(path)?;
@@ -3925,11 +3925,11 @@ impl EmberConvVaeOps {
             .cudnn()
             .and_then(|c| c.conv2d_available)
             .is_some_and(|avail| {
-                // SAFETY: `ember_cudnn_conv2d_available` probes `libcudnn.so.9` readiness.
+                // SAFETY: `strassen_cudnn_conv2d_available` probes `libcudnn.so.9` readiness.
                 unsafe { avail() != 0 }
             });
         let cudnn_sdpa_ready = sidecar.cudnn().is_some_and(|c| {
-            // SAFETY: `ember_cudnn_sdpa_available` probes `libcudnn.so.9` Graph API readiness.
+            // SAFETY: `strassen_cudnn_sdpa_available` probes `libcudnn.so.9` Graph API readiness.
             unsafe { (c.sdpa_available)() != 0 }
         });
         Ok(Self {
@@ -3940,17 +3940,17 @@ impl EmberConvVaeOps {
     }
 
     #[inline]
-    fn ew(&self) -> &EmberElementwiseBundle {
+    fn ew(&self) -> &StrassenElementwiseBundle {
         self.sidecar
             .require_elementwise()
-            .expect("EmberConvVaeOps::load validated elementwise bundle")
+            .expect("StrassenConvVaeOps::load validated elementwise bundle")
     }
 
     #[inline]
-    fn cv(&self) -> &EmberConvVaeBundle {
+    fn cv(&self) -> &StrassenConvVaeBundle {
         self.sidecar
             .require_conv_vae()
-            .expect("EmberConvVaeOps::load validated conv_vae bundle")
+            .expect("StrassenConvVaeOps::load validated conv_vae bundle")
     }
 
     /// Whether runtime-loaded cuDNN 9 Tensor Core BF16 Conv2d is available on this host.
@@ -4014,7 +4014,7 @@ impl EmberConvVaeOps {
         let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
         let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller provides valid BF16 device buffers sized for `(batch, channels, hw)`.
-        check_cu("ember_group_norm_bf16", unsafe {
+        check_cu("strassen_group_norm_bf16", unsafe {
             (self.cv().group_norm_bf16)(
                 x as *const c_void,
                 w_ptr,
@@ -4125,7 +4125,7 @@ impl EmberConvVaeOps {
             let m_rows = batch * strip_h * w_out;
 
             // SAFETY: Strip bounds verified against `im2col_buf.bytes()` above.
-            check_cu("ember_im2col_nchw_strip_bf16", unsafe {
+            check_cu("strassen_im2col_nchw_strip_bf16", unsafe {
                 (self.cv().im2col_nchw_strip_bf16)(
                     x as *const c_void,
                     im2col_buf.ptr() as *mut c_void,
@@ -4157,7 +4157,7 @@ impl EmberConvVaeOps {
             )?;
 
             // SAFETY: Strip bounds verified against `conv_out_buf.bytes()` and `out` above.
-            check_cu("ember_bias_nhwc_to_nchw_strip_bf16", unsafe {
+            check_cu("strassen_bias_nhwc_to_nchw_strip_bf16", unsafe {
                 (self.cv().bias_nhwc_to_nchw_strip_bf16)(
                     conv_out_buf.ptr() as *const c_void,
                     b_ptr,
@@ -4207,7 +4207,7 @@ impl EmberConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller provides valid BF16 device buffers for `x[rows, cols]` and `bias[cols]`.
-        check_cu("ember_add_bias_bf16", unsafe {
+        check_cu("strassen_add_bias_bf16", unsafe {
             (self.cv().add_bias_bf16)(
                 x as *mut c_void,
                 bias as *const c_void,
@@ -4229,12 +4229,12 @@ impl EmberConvVaeOps {
     ) -> Result<()> {
         let f = self.cv().add_nchw_bias_bf16.ok_or_else(|| {
             Error::Kernel(
-                "sidecar missing ember_add_nchw_bias_bf16; rebuild with crates/ember/scripts/build_sidecar.sh"
+                "sidecar missing strassen_add_nchw_bias_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             )
         })?;
         // SAFETY: Caller provides valid BF16 device buffers for `y[batch, channels, hw]` and `bias[channels]`.
-        check_cu("ember_add_nchw_bias_bf16", unsafe {
+        check_cu("strassen_add_nchw_bias_bf16", unsafe {
             f(
                 y as *mut c_void,
                 bias as *const c_void,
@@ -4256,7 +4256,7 @@ impl EmberConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid non-aliasing device buffers sized `batch * channels * hw`.
-        check_cu("ember_nchw_to_nhwc_bf16", unsafe {
+        check_cu("strassen_nchw_to_nhwc_bf16", unsafe {
             (self.cv().nchw_to_nhwc_bf16)(
                 src as *const c_void,
                 dst as *mut c_void,
@@ -4278,7 +4278,7 @@ impl EmberConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid non-aliasing device buffers sized `batch * channels * hw`.
-        check_cu("ember_nhwc_to_nchw_bf16", unsafe {
+        check_cu("strassen_nhwc_to_nchw_bf16", unsafe {
             (self.cv().nhwc_to_nchw_bf16)(
                 src as *const c_void,
                 dst as *mut c_void,
@@ -4305,7 +4305,7 @@ impl EmberConvVaeOps {
         let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
         let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller provides valid BF16 device buffers sized `[rows, dim]` and `[dim]`.
-        check_cu("ember_layer_norm_affine_bf16", unsafe {
+        check_cu("strassen_layer_norm_affine_bf16", unsafe {
             (self.cv().layer_norm_affine_bf16)(
                 x as *const c_void,
                 w_ptr,
@@ -4328,7 +4328,7 @@ impl EmberConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies `proj[rows, 2*inner_dim]` and `out[rows, inner_dim]`.
-        check_cu("ember_geglu_bf16", unsafe {
+        check_cu("strassen_geglu_bf16", unsafe {
             (self.cv().geglu_bf16)(
                 proj as *const c_void,
                 out as *mut c_void,
@@ -4347,7 +4347,7 @@ impl EmberConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 buffers of `count` elements.
-        check_cu("ember_silu_bf16", unsafe {
+        check_cu("strassen_silu_bf16", unsafe {
             (self.ew().silu_bf16)(
                 x as *const c_void,
                 out as *mut c_void,
@@ -4367,7 +4367,7 @@ impl EmberConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies `x[batch, channels, hw]` and `temb[batch, channels]`.
-        check_cu("ember_broadcast_time_emb_add_bf16", unsafe {
+        check_cu("strassen_broadcast_time_emb_add_bf16", unsafe {
             (self.cv().broadcast_time_emb_add_bf16)(
                 x as *mut c_void,
                 temb as *const c_void,
@@ -4391,7 +4391,7 @@ impl EmberConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies `src[B, C, H, W]` and `dst[B, C, 2H, 2W]`.
-        check_cu("ember_upsample_nearest_2x_bf16", unsafe {
+        check_cu("strassen_upsample_nearest_2x_bf16", unsafe {
             (self.cv().upsample_nearest_2x_bf16)(
                 src as *const c_void,
                 dst as *mut c_void,
@@ -4417,7 +4417,7 @@ impl EmberConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies `a[B, c_a, hw]`, `b[B, c_b, hw]`, `out[B, c_a+c_b, hw]`.
-        check_cu("ember_channel_concat_bf16", unsafe {
+        check_cu("strassen_channel_concat_bf16", unsafe {
             (self.cv().channel_concat_bf16)(
                 a as *const c_void,
                 b as *const c_void,
@@ -4440,7 +4440,7 @@ impl EmberConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 buffers of `count` elements.
-        check_cu("ember_add_residual_bf16", unsafe {
+        check_cu("strassen_add_residual_bf16", unsafe {
             (self.cv().add_residual_bf16)(
                 dst as *mut c_void,
                 a as *const c_void,
@@ -4460,7 +4460,7 @@ impl EmberConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 buffers of `count` elements.
-        check_cu("ember_scale_bf16", unsafe {
+        check_cu("strassen_scale_bf16", unsafe {
             (self.cv().scale_bf16)(
                 src as *const c_void,
                 dst as *mut c_void,
@@ -4481,7 +4481,7 @@ impl EmberConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 buffers of `count` elements.
-        check_cu("ember_cfg_blend_bf16", unsafe {
+        check_cu("strassen_cfg_blend_bf16", unsafe {
             (self.cv().cfg_blend_bf16)(
                 uncond as *const c_void,
                 cond as *const c_void,
@@ -4502,7 +4502,7 @@ impl EmberConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 buffers of `count` elements.
-        check_cu("ember_euler_step_bf16", unsafe {
+        check_cu("strassen_euler_step_bf16", unsafe {
             (self.ew().euler_step_bf16)(
                 x as *mut c_void,
                 pred as *const c_void,
@@ -4534,7 +4534,7 @@ impl EmberConvVaeOps {
                 && let Some(cudnn) = self.sidecar.cudnn()
             {
                 // SAFETY: Caller supplies valid 16-byte-aligned `[batch, seq, heads * head_dim]`
-                // BF16 device buffers; falls back cleanly to `ember_flash_sdpa_bf16` if unsupported.
+                // BF16 device buffers; falls back cleanly to `strassen_flash_sdpa_bf16` if unsupported.
                 let rc = unsafe {
                     (cudnn.sdpa_bf16)(
                         q as *const c_void,
@@ -4559,7 +4559,7 @@ impl EmberConvVaeOps {
                 }
             }
             // SAFETY: Caller supplies valid `[batch, seq, heads * head_dim]` BF16 buffers.
-            check_cu("ember_flash_sdpa_bf16", unsafe {
+            check_cu("strassen_flash_sdpa_bf16", unsafe {
                 (self.ew().flash_sdpa_bf16)(
                     q as *const c_void,
                     k as *const c_void,
@@ -4580,7 +4580,7 @@ impl EmberConvVaeOps {
             })
         } else {
             // SAFETY: Caller supplies valid `[batch, seq, heads * head_dim]` BF16 buffers (hd <= 512).
-            check_cu("ember_flash_sdpa_hd512_bf16", unsafe {
+            check_cu("strassen_flash_sdpa_hd512_bf16", unsafe {
                 (self.cv().flash_sdpa_hd512_bf16)(
                     q as *const c_void,
                     k as *const c_void,
@@ -4614,7 +4614,7 @@ impl EmberConvVaeOps {
         let mean_ptr = running_mean_f32.map_or(std::ptr::null(), |p| p as *const f32);
         let var_ptr = running_var_f32.map_or(std::ptr::null(), |p| p as *const f32);
         // SAFETY: Caller provides valid BF16 token/output buffers and optional F32 BN stats.
-        check_cu("ember_flux2_unpatchify_bn_bf16", unsafe {
+        check_cu("strassen_flux2_unpatchify_bn_bf16", unsafe {
             (self.cv().flux2_unpatchify_bn_bf16)(
                 tokens_bf16 as *const c_void,
                 mean_ptr,

@@ -738,7 +738,6 @@ name = "cozy-runtime"
 version = "0.28.0-dev"
 dependencies = [
  "clap",
- "ember",
  "executor-api",
  "flux-2",
  "ltx-2-5",
@@ -747,6 +746,7 @@ dependencies = [
  "sdxl",
  "serde",
  "serde_json",
+ "strassen",
  "tempfile",
  "tensorfs",
  "thiserror 2.0.21",
@@ -1219,20 +1219,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
-name = "ember"
-version = "0.28.0-dev"
-dependencies = [
- "libloading 0.9.0",
- "serde",
- "serde_json",
- "tempfile",
- "tensorfs",
- "thiserror 2.0.21",
- "tracing",
- "varena",
-]
-
-[[package]]
 name = "enum-as-inner"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1404,9 +1390,9 @@ name = "flux-2"
 version = "0.28.0-dev"
 dependencies = [
  "clap",
- "ember",
  "serde",
  "serde_json",
+ "strassen",
  "tensorfs",
  "thiserror 2.0.21",
 ]
@@ -2259,9 +2245,9 @@ name = "ltx-2-5"
 version = "0.28.0-dev"
 dependencies = [
  "clap",
- "ember",
  "serde",
  "serde_json",
+ "strassen",
  "tensorfs",
  "thiserror 2.0.21",
 ]
@@ -2304,9 +2290,9 @@ name = "minimax-h3"
 version = "0.28.0-dev"
 dependencies = [
  "clap",
- "ember",
  "serde",
  "serde_json",
+ "strassen",
  "tensorfs",
  "thiserror 2.0.21",
 ]
@@ -3018,9 +3004,9 @@ name = "qwen-image-2"
 version = "0.28.0-dev"
 dependencies = [
  "clap",
- "ember",
  "serde",
  "serde_json",
+ "strassen",
  "tensorfs",
  "thiserror 2.0.21",
 ]
@@ -3511,10 +3497,10 @@ name = "sdxl"
 version = "0.28.0-dev"
 dependencies = [
  "clap",
- "ember",
  "flate2",
  "serde",
  "serde_json",
+ "strassen",
  "tensorfs",
  "thiserror 2.0.21",
 ]
@@ -3992,6 +3978,20 @@ dependencies = [
  "serde",
  "subtle",
  "time",
+]
+
+[[package]]
+name = "strassen"
+version = "0.28.0-dev"
+dependencies = [
+ "libloading 0.9.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensorfs",
+ "thiserror 2.0.21",
+ "tracing",
+ "varena",
 ]
 
 [[package]]

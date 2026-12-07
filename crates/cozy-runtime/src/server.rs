@@ -16,15 +16,15 @@ use serde_json::{Map as JsonMap, Value, json};
 use tensorfs::format::ObjectRef;
 use tensorfs::store::{Checkpoint, Store};
 
-use ember::graph::{
+use strassen::graph::{
     BlockStreamSchedule, ScheduleVerification, VmmBudget, build_block_stream_schedule,
     verify_schedule,
 };
-use ember::kernels::{KernelRegistry, SmArch};
-use ember::models::{DenoiseGeometry, DitArchitecture};
+use strassen::kernels::{KernelRegistry, SmArch};
+use strassen::models::{DenoiseGeometry, DitArchitecture};
 use crate::dispatch::resolve_architecture;
-use ember::weights::{CheckpointResolver, ResolvedModelWeights};
-use ember::{Error, Result};
+use strassen::weights::{CheckpointResolver, ResolvedModelWeights};
+use strassen::{Error, Result};
 
 /// Maximum wire frame length (256 MiB), matching `crates/tensord/src/seam.rs::MAX_FRAME`.
 pub const MAX_FRAME: usize = 256 << 20;
@@ -68,7 +68,7 @@ pub fn write_frame<W: Write>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
     writer.flush()
 }
 
-/// Configuration for the `ember-dit` executor server process.
+/// Configuration for the `cozy-runtime` executor server process.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub default_vram_bytes: u64,
@@ -104,7 +104,7 @@ struct PreparedCall {
     cancelled: Arc<AtomicBool>,
 }
 
-/// Stateful `executor-api` session hosted by `ember-dit`.
+/// Stateful `executor-api` session hosted by `cozy-runtime`.
 pub struct ExecutorSession {
     config: ServerConfig,
     started: bool,
@@ -163,7 +163,7 @@ impl ExecutorSession {
             Command::Fork(_) => Some(refusal(
                 "fork",
                 "unsupported",
-                "ember-dit starts natively in <20 ms with zero Python and does not require Zygote fork/1",
+                "cozy-runtime starts natively in <20 ms with zero Python and does not require Zygote fork/1",
             )),
         }
     }
@@ -177,7 +177,7 @@ impl ExecutorSession {
             "pid": pid,
             "ppid": 0u32,
             "pgid": pid,
-            "runtime_version": format!("ember-dit/{}", env!("CARGO_PKG_VERSION")),
+            "runtime_version": format!("cozy-runtime/{}", env!("CARGO_PKG_VERSION")),
             "tensorfs_version": tensorfs::VERSION,
             "sealed": {},
             "previews": 1u32,
@@ -202,7 +202,7 @@ impl ExecutorSession {
         let kernels_absent = if cfg!(feature = "cuda") {
             String::new()
         } else {
-            "ember-dit built without `--features cuda`; offline planning and IPC contract active"
+            "cozy-runtime built without `--features cuda`; offline planning and IPC contract active"
                 .to_owned()
         };
         let reg = KernelRegistry::native_inventory();
@@ -213,7 +213,7 @@ impl ExecutorSession {
             "kernels_absent": kernels_absent,
             "stages": [["init_registry", 0.1]],
             "fields": {
-                "executor": "ember-dit",
+                "executor": "cozy-runtime",
                 "target_arch": self.config.target_arch,
                 "vram_budget_bytes": self.vram_budget_bytes,
                 "native_kernels": reg.descriptors().len(),
@@ -495,14 +495,14 @@ impl ExecutorSession {
         // Never fake GPU image outputs when CUDA kernels / GPU device are unavailable.
         let detail = if cfg!(feature = "cuda") {
             format!(
-                "ember-dit GPU invoke for {} ({} blocks, {} B peak VRAM verified) requires precompiled ember_kernels sidecar and live CUDA device",
+                "cozy-runtime GPU invoke for {} ({} blocks, {} B peak VRAM verified) requires precompiled strassen_kernels sidecar and live CUDA device",
                 loaded.arch.variant_name(),
                 loaded.weights.blocks.len(),
                 loaded.verification.peak_total_vram_bytes,
             )
         } else {
             format!(
-                "ember-dit was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
+                "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
                 loaded.arch.variant_name(),
                 loaded.weights.blocks.len(),
             )

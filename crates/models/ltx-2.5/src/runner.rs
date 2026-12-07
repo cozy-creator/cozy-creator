@@ -13,12 +13,12 @@
 //!   weights (`--synthetic`), over `varena` VMM stable virtual addresses and per-block
 //!   `CUgraphExec` capture/replay (`cuGraphLaunch`).
 //!
-//! Zero Python, zero PyTorch, zero `unsafe` in this module (all FFI stays in `ember-dit::cuda_ffi`).
+//! Zero Python, zero PyTorch, zero `unsafe` in this module (all FFI stays in `strassen::cuda_ffi`).
 
 use std::path::{Path, PathBuf};
 
-use ember::tensor::LatentStats;
-use ember::scheduler::f32_to_bf16_bits;
+use strassen::tensor::LatentStats;
+use strassen::scheduler::f32_to_bf16_bits;
 use serde::{Deserialize, Serialize};
 
 use crate::{Ltx25Error, Result};
@@ -32,7 +32,7 @@ pub struct Ltx25BenchConfig {
     pub synthetic: bool,
     /// Optional directory containing raw input tensors for exact numerical parity (`--load-inputs`).
     pub load_inputs: Option<PathBuf>,
-    /// Path to precompiled `libember_kernels_sm{arch}.so` sidecar.
+    /// Path to precompiled `libstrassen_kernels_sm{arch}.so` sidecar.
     pub sidecar_path: PathBuf,
     /// CUDA device ordinal (default `0`).
     pub device: i32,
@@ -199,14 +199,14 @@ pub mod gpu {
     use std::sync::Arc;
     use std::time::Instant;
 
-    use ember::cuda_ffi::varena_bridge::{VarenaUploadContext, map_varena_err};
-    use ember::cuda_ffi::{
-        CuDevicePtr, CublasLt, CudaBlockGraphRuntime, DeviceBuf, EmberKernelOps, StreamHandle,
+    use strassen::cuda_ffi::varena_bridge::{VarenaUploadContext, map_varena_err};
+    use strassen::cuda_ffi::{
+        CuDevicePtr, CublasLt, CudaBlockGraphRuntime, DeviceBuf, StrassenKernelOps, StreamHandle,
     };
-    use ember::tensor::summarize_bf16_latent;
-    use ember::scheduler::f32_to_bf16_bits;
-    use ember::weights::CheckpointResolver;
-    use ember::weights::varena_bind::{BoundBlockRegion, DEFAULT_PINNED_HOST_BUDGET_BYTES};
+    use strassen::tensor::summarize_bf16_latent;
+    use strassen::scheduler::f32_to_bf16_bits;
+    use strassen::weights::CheckpointResolver;
+    use strassen::weights::varena_bind::{BoundBlockRegion, DEFAULT_PINNED_HOST_BUDGET_BYTES};
     use tensorfs::store::Checkpoint;
 
     use super::{
@@ -448,7 +448,7 @@ pub mod gpu {
         }
     }
 
-    /// End-to-end zero-Python Rust LTX-2.5 GPU executor (`cuBLASLt` + `libember_kernels_sm*.so`
+    /// End-to-end zero-Python Rust LTX-2.5 GPU executor (`cuBLASLt` + `libstrassen_kernels_sm*.so`
     /// + `varena` VMM + per-block `CUgraphExec`).
     ///
     /// Drop order invariant: scratch buffers, `varena` weight regions, `CublasLt`, and `ops`
@@ -458,12 +458,12 @@ pub mod gpu {
         model: Ltx25Model,
         grid: Ltx25LatentGrid,
         scratch: Ltx25Scratch,
-        varena_plan: Option<Arc<ember::alloc::plan::Plan>>,
+        varena_plan: Option<Arc<strassen::alloc::plan::Plan>>,
         blocks: Vec<BoundBlockRegion>,
         pinned: BoundBlockRegion,
         varena_upload: Option<Arc<VarenaUploadContext>>,
         cublas: CublasLt,
-        ops: EmberKernelOps,
+        ops: StrassenKernelOps,
         text_tokens: usize,
         mod_frames: usize,
         rows_per_frame: usize,
@@ -478,7 +478,7 @@ pub mod gpu {
         synthetic: bool,
         use_varena: bool,
         use_graphs: bool,
-        varena_device: Option<&'static ember::alloc::Device>,
+        varena_device: Option<&'static strassen::alloc::Device>,
         runtime: CudaBlockGraphRuntime,
     }
 
@@ -517,11 +517,11 @@ pub mod gpu {
             // 1. Resolve LTX-2.5 architecture & weight layout.
             let (checkpoint, model, resolved) = if let Some(ref store_path) = config.store_path {
                 let ck = Arc::new(
-                    Checkpoint::folder(store_path, None).map_err(ember::Error::from)?,
+                    Checkpoint::folder(store_path, None).map_err(strassen::Error::from)?,
                 );
                 let tf = ck
                     .component("transformer")
-                    .map_err(ember::Error::from)?;
+                    .map_err(strassen::Error::from)?;
                 let model = Ltx25Model::from_component(tf)?;
                 let resolved = CheckpointResolver::resolve(ck.header(), &model)?
                     .repack_logical_bf16();
@@ -536,20 +536,20 @@ pub mod gpu {
 
             // 2. Activate `varena` VMM (if enabled) before creating block regions.
             let varena_device = if config.use_varena {
-                ember::alloc::activate(config.device, false).map_err(map_varena_err)?;
+                strassen::alloc::activate(config.device, false).map_err(map_varena_err)?;
                 if let Some(limit) = config.vram_limit_bytes {
-                    let _ = ember::alloc::set_limit(config.device, Some(limit as usize))
+                    let _ = strassen::alloc::set_limit(config.device, Some(limit as usize))
                         .map_err(map_varena_err)?;
                 }
-                Some(ember::alloc::Device::open(config.device).map_err(map_varena_err)?)
+                Some(strassen::alloc::Device::open(config.device).map_err(map_varena_err)?)
             } else {
                 None
             };
 
-            // 3. Initialize CUDA Driver runtime, cuBLASLt, and Ember kernel sidecar.
+            // 3. Initialize CUDA Driver runtime, cuBLASLt, and Strassen kernel sidecar.
             let runtime = CudaBlockGraphRuntime::new_on_device(config.device, block_count)?;
             let cublas = CublasLt::load()?;
-            let ops = EmberKernelOps::load(&config.sidecar_path)?;
+            let ops = StrassenKernelOps::load(&config.sidecar_path)?;
             // Fail fast if sidecar predates the LTX-2.5 elementwise kernels.
             ops.require_ltx_ops()?;
 
@@ -633,18 +633,18 @@ pub mod gpu {
                         .map(|b| b.layout.aligned_bytes)
                         .max()
                         .unwrap_or(0);
-                    let lookahead_depth = ember::graph::recommended_varena_lookahead_depth(
+                    let lookahead_depth = strassen::graph::recommended_varena_lookahead_depth(
                         config.vram_limit_bytes,
                         max_block_bytes,
                     );
                     let strict_single_slot = lookahead_depth <= 1;
-                    let plan_regions: Vec<Arc<ember::alloc::Region>> = blocks
+                    let plan_regions: Vec<Arc<strassen::alloc::Region>> = blocks
                         .iter()
                         .filter_map(BoundBlockRegion::varena_region)
                         .collect();
                     let plan = if !strict_single_slot && !plan_regions.is_empty() {
                         Some(
-                            ember::alloc::plan::Plan::new(
+                            strassen::alloc::plan::Plan::new(
                                 config.device,
                                 vec![("denoise".to_owned(), plan_regions)],
                             )
@@ -883,7 +883,7 @@ pub mod gpu {
                         if self.runtime.block_graph(block_idx).is_none() {
                             let cap_guard = if self.use_varena {
                                 Some(
-                                    ember::alloc::enter_capture(self.runtime.device())
+                                    strassen::alloc::enter_capture(self.runtime.device())
                                         .map_err(map_varena_err)?,
                                 )
                             } else {
@@ -1506,14 +1506,14 @@ pub mod gpu {
         block: &BoundBlockRegion,
         scratch: &Ltx25Scratch,
         cublas: &CublasLt,
-        ops: &EmberKernelOps,
+        ops: &StrassenKernelOps,
         video_tokens: usize,
         audio_tokens: usize,
         text_tokens: usize,
         mod_frames: usize,
         rows_per_frame: usize,
         stream: StreamHandle,
-    ) -> ember::Result<()> {
+    ) -> strassen::Result<()> {
         let p = format!("transformer_blocks.{idx}");
         let vd = cfg.video_dim() as usize;
         let ad = cfg.audio_dim() as usize;
@@ -2147,7 +2147,7 @@ pub mod gpu {
         prefix: &str,
         block: &BoundBlockRegion,
         cublas: &CublasLt,
-        ops: &EmberKernelOps,
+        ops: &StrassenKernelOps,
         cublas_ws: &DeviceBuf,
         q_in: CuDevicePtr,
         kv_in: CuDevicePtr,
@@ -2166,7 +2166,7 @@ pub mod gpu {
         k_rope: Option<(CuDevicePtr, CuDevicePtr)>,
         eps: f32,
         stream: StreamHandle,
-    ) -> ember::Result<()> {
+    ) -> strassen::Result<()> {
         let q_bytes = (seq_q * inner_dim * 2) as u64;
         let k_bytes = (seq_k * inner_dim * 2) as u64;
         let q_ptr = work_buf;
@@ -2435,7 +2435,7 @@ pub mod gpu {
 
 #[cfg(test)]
 mod tests {
-    use ember::tensor::summarize_bf16_latent;
+    use strassen::tensor::summarize_bf16_latent;
 
     use super::*;
 

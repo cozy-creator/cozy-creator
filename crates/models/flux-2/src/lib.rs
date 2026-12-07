@@ -19,12 +19,12 @@
 
 pub mod runner;
 
-use ember::graph::BlockGraphSpec;
-use ember::kernels::{BlockKernelOp, QuantLane};
-use ember::models::{
+use strassen::graph::BlockGraphSpec;
+use strassen::kernels::{BlockKernelOp, QuantLane};
+use strassen::models::{
     BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
 };
-use ember::scheduler::{FlowScheduleKind, build_schedule};
+use strassen::scheduler::{FlowScheduleKind, build_schedule};
 use serde::{Deserialize, Serialize};
 use tensorfs::format::Component;
 
@@ -1217,7 +1217,7 @@ mod tests {
 
     #[test]
     fn resolves_flux2_across_bf16_int8_fp8_and_nvfp4_with_256b_alignment() {
-        use ember::weights::{CheckpointResolver, VARENA_PART_ALIGN};
+        use strassen::weights::{CheckpointResolver, VARENA_PART_ALIGN};
         use tensorfs::format::{
             Body, ClassRef, Config, Dtype, Encoding, Header, Location, Metadata, ObjectRef, Part,
             Tensor, Value,

@@ -29,15 +29,15 @@
 
 pub mod runner;
 
-use ember::graph::{
+use strassen::graph::{
     BlockGraphSpec, BlockStreamSchedule, ScheduleVerification, VmmBudget,
     build_block_stream_schedule, verify_schedule,
 };
-use ember::models::{
+use strassen::models::{
     BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
 };
-use ember::scheduler::rational_time_shift;
-use ember::kernels::{BlockKernelOp, QuantLane};
+use strassen::scheduler::rational_time_shift;
+use strassen::kernels::{BlockKernelOp, QuantLane};
 use serde::{Deserialize, Serialize};
 use tensorfs::format::Component;
 
@@ -85,8 +85,8 @@ pub enum Ltx25Error {
     Config(String),
     #[error("invalid LTX-2.5 latent grid: {0}")]
     Grid(String),
-    #[error("ember-dit error: {0}")]
-    Dit(#[from] ember::Error),
+    #[error("strassen error: {0}")]
+    Dit(#[from] strassen::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
@@ -2186,7 +2186,7 @@ impl DitArchitecture for Ltx25Model {
 mod tests {
     use std::collections::BTreeMap;
 
-    use ember::graph::ResidencyMode;
+    use strassen::graph::ResidencyMode;
     use tensorfs::format::{Body, ClassRef, Config, Dtype, Location, Tensor};
 
     use super::*;

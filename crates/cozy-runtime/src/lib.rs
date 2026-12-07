@@ -2,12 +2,12 @@
 //! package & binary `cozy-runtime`).
 //!
 //! Architecture boundary (Owner decision 2026-12-07):
-//! - `crates/ember` is the pure-Rust `libtorch`-replacement library (tensors, ops, per-SM
-//!   sidecar CUDA kernels, `cuGraph`, NCCL Ulysses, `ember::weights`, `ember::alloc`).
+//! - `crates/strassen` is the pure-Rust `libtorch`-replacement library (tensors, ops, per-SM
+//!   sidecar CUDA kernels, `cuGraph`, NCCL Ulysses, `strassen::weights`, `strassen::alloc`).
 //! - `crates/models/*` (`flux-2`, `minimax-h3`, `ltx-2-5`, `qwen-image-2`, `sdxl`) depend only
-//!   on `ember`.
+//!   on `strassen`.
 //! - `crates/cozy-runtime` is the thin persistent `executor-api` worker process that wires
-//!   `executor-api`, `ember`, and all 5 flagship model crates together for TensorD serving.
+//!   `executor-api`, `strassen`, and all 5 flagship model crates together for TensorD serving.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]

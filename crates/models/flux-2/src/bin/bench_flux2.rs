@@ -1,5 +1,5 @@
 //! `bench_flux2` CLI benchmark for zero-Python Rust FLUX.2 (`[dev]`, `[klein] 9B`, `[klein] 4B`)
-//! over `ember` (`cuBLASLt` + per-SM sidecar CUDA kernels + `ember::alloc` VMM streaming).
+//! over `strassen` (`cuBLASLt` + per-SM sidecar CUDA kernels + `strassen::alloc` VMM streaming).
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -14,7 +14,7 @@ use flux_2::runner::{AttnBackend, BenchWeightLane, Flux2BenchConfig, Flux2BenchV
 #[command(
     name = "bench_flux2",
     version,
-    about = "Zero-Python Rust FLUX.2 GPU benchmark (TensorFS + ember::alloc VMM + per-block cuGraphLaunch)"
+    about = "Zero-Python Rust FLUX.2 GPU benchmark (TensorFS + strassen::alloc VMM + per-block cuGraphLaunch)"
 )]
 struct Cli {
     /// FLUX.2 variant (`klein-4b`, `klein-9b`, or `dev`).
@@ -33,7 +33,7 @@ struct Cli {
     #[arg(long)]
     synthetic: bool,
 
-    /// Path to the precompiled per-SM kernel sidecar (`libember_kernels_sm89.so`).
+    /// Path to the precompiled per-SM kernel sidecar (`libstrassen_kernels_sm89.so`).
     #[arg(long, value_name = "PATH")]
     sidecar: Option<PathBuf>,
 
@@ -113,14 +113,14 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> ember::Result<()> {
+fn run(cli: Cli) -> strassen::Result<()> {
     let variant = Flux2BenchVariant::parse(&cli.variant)?;
     let attn_backend = AttnBackend::parse(&cli.attn_backend)?;
     let lane = BenchWeightLane::parse(&cli.lane)?;
     let vram_limit_bytes = match cli.vram_gib {
         Some(gib) if gib.is_finite() && gib > 0.0 => Some((gib * 1024.0 * 1024.0 * 1024.0) as u64),
         Some(other) => {
-            return Err(ember::Error::Config(format!(
+            return Err(strassen::Error::Config(format!(
                 "--vram-gib must be a positive finite number, got {other}"
             )));
         }
@@ -128,7 +128,7 @@ fn run(cli: Cli) -> ember::Result<()> {
     };
     let sidecar_path = cli
         .sidecar
-        .unwrap_or_else(|| PathBuf::from("crates/ember/target/libember_kernels_sm89.so"));
+        .unwrap_or_else(|| PathBuf::from("crates/strassen/target/libstrassen_kernels_sm89.so"));
     let cfg = Flux2BenchConfig {
         variant,
         store_path: cli.store,
@@ -155,12 +155,12 @@ fn run(cli: Cli) -> ember::Result<()> {
 }
 
 #[cfg(feature = "cuda")]
-fn run_bench_flux2(cfg: Flux2BenchConfig, json: bool) -> ember::Result<()> {
+fn run_bench_flux2(cfg: Flux2BenchConfig, json: bool) -> strassen::Result<()> {
     let mut runner = flux_2::runner::gpu::Flux2GpuRunner::build(&cfg)?;
     let mut report = runner.run_benchmark(&cfg)?;
     drop(runner);
     if cfg.use_varena
-        && let Ok(vdev) = ember::alloc::Device::open(cfg.device)
+        && let Ok(vdev) = strassen::alloc::Device::open(cfg.device)
         && let Ok(st) = vdev.stats()
     {
         let gran = vdev.granularity().max(1);
@@ -238,8 +238,8 @@ fn run_bench_flux2(cfg: Flux2BenchConfig, json: bool) -> ember::Result<()> {
 }
 
 #[cfg(not(feature = "cuda"))]
-fn run_bench_flux2(_cfg: Flux2BenchConfig, _json: bool) -> ember::Result<()> {
-    Err(ember::Error::CudaUnavailable(
+fn run_bench_flux2(_cfg: Flux2BenchConfig, _json: bool) -> strassen::Result<()> {
+    Err(strassen::Error::CudaUnavailable(
         "bench_flux2 was built without `--features cuda`; rebuild with `cargo build --release -p flux-2 --features cuda`"
             .into(),
     ))

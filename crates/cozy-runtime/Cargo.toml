@@ -1,6 +1,6 @@
 [package]
 name = "cozy-runtime"
-description = "Persistent zero-Python Rust executor-api GPU worker process dispatching Cozy's flagship models over crates/ember"
+description = "Persistent zero-Python Rust executor-api GPU worker process dispatching Cozy's flagship models over crates/strassen"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -21,9 +21,9 @@ path = "src/bin/bench_ulysses.rs"
 
 [features]
 default = []
-# Real CUDA Driver / cuBLASLt / NCCL / Ember kernel sidecar + varena VMM GPU execution across all flagship models.
+# Real CUDA Driver / cuBLASLt / NCCL / Strassen kernel sidecar + varena VMM GPU execution across all flagship models.
 cuda = [
-    "ember/cuda",
+    "strassen/cuda",
     "flux-2/cuda",
     "minimax-h3/cuda",
     "ltx-2-5/cuda",
@@ -34,7 +34,7 @@ cuda = [
 
 [dependencies]
 clap.workspace = true
-ember = { path = "../ember" }
+strassen = { path = "../strassen" }
 executor-api.workspace = true
 flux-2 = { path = "../models/flux-2" }
 ltx-2-5 = { path = "../models/ltx-2.5" }

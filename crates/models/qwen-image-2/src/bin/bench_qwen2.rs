@@ -16,9 +16,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use ember::ops::{AttnBackend, BenchWeightLane};
-use ember::models::DenoiseGeometry;
-use ember::kernels::{QuantLane, SmArch};
+use strassen::ops::{AttnBackend, BenchWeightLane};
+use strassen::models::DenoiseGeometry;
+use strassen::kernels::{QuantLane, SmArch};
 use qwen_image_2::runner::Qwen2BenchConfig;
 use qwen_image_2::{
     QWEN2_DEFAULT_STEPS, QwenImage2Error, QwenImage2Model, Result, plan_vmm_for_vram_gib,
@@ -52,7 +52,7 @@ struct Cli {
     #[arg(long)]
     synthetic: bool,
 
-    /// Path to the precompiled per-SM kernel sidecar (`libember_kernels_sm{arch}.so`).
+    /// Path to the precompiled per-SM kernel sidecar (`libstrassen_kernels_sm{arch}.so`).
     #[arg(long, value_name = "PATH")]
     sidecar: Option<PathBuf>,
 
@@ -299,7 +299,7 @@ fn run_gpu_benchmark(cfg: Qwen2BenchConfig, json: bool) -> Result<()> {
 #[cfg(not(feature = "cuda"))]
 fn run_gpu_benchmark(_cfg: Qwen2BenchConfig, _json: bool) -> Result<()> {
     Err(QwenImage2Error::Executor(
-        ember::Error::CudaUnavailable(
+        strassen::Error::CudaUnavailable(
             "bench-qwen2 GPU execution requires rebuilding with `--features cuda`".into(),
         ),
     ))

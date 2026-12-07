@@ -4,7 +4,7 @@
 // and FLUX.2 batch-norm unpatchify kernels for `sdxl` & `AutoencoderKL` / `AutoencoderKLFlux2`.
 //
 // Zero Python, zero PyTorch, zero Triton headers — compiled by `build_sidecar.sh` into
-// `libember_kernels_sm{arch}.so` without `--use_fast_math` (exact IEEE-754 fp32 reductions).
+// `libstrassen_kernels_sm{arch}.so` without `--use_fast_math` (exact IEEE-754 fp32 reductions).
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -12,7 +12,7 @@
 #include <cmath>
 #include <cstdint>
 
-namespace ember_conv {
+namespace strassen_conv {
 namespace {
 
 constexpr int kWarpSize = 32;
@@ -249,7 +249,7 @@ __global__ void nhwc_to_nchw_bf16_kernel(
 
 // ============================================================================
 // 5. NCHW channel bias add, affine LayerNorm, and Diffusers GEGLU
-//    (Row-major `ember_add_bias_bf16` is defined once in `ember_elementwise.cu`.)
+//    (Row-major `strassen_add_bias_bf16` is defined once in `strassen_elementwise.cu`.)
 // ============================================================================
 
 __global__ void add_nchw_bias_bf16_kernel(
@@ -614,11 +614,11 @@ __global__ void flux2_unpatchify_bn_bf16_kernel(
 }
 
 }  // namespace
-}  // namespace ember_conv
+}  // namespace strassen_conv
 
 extern "C" {
 
-int ember_group_norm_bf16(
+int strassen_group_norm_bf16(
     const void* x,
     const void* weight,
     const void* bias,
@@ -635,7 +635,7 @@ int ember_group_norm_bf16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>(batch * groups);
-    ember_conv::group_norm_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::group_norm_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x),
         static_cast<const __nv_bfloat16*>(weight),
         static_cast<const __nv_bfloat16*>(bias),
@@ -648,7 +648,7 @@ int ember_group_norm_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ember_im2col_nchw_strip_bf16(
+int strassen_im2col_nchw_strip_bf16(
     const void* x,
     void* col,
     int batch,
@@ -676,7 +676,7 @@ int ember_im2col_nchw_strip_bf16(
         static_cast<int64_t>(batch) * strip_h * w_out * c_in * k_h * k_w;
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    ember_conv::im2col_nchw_strip_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::im2col_nchw_strip_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x),
         static_cast<__nv_bfloat16*>(col),
         batch,
@@ -695,7 +695,7 @@ int ember_im2col_nchw_strip_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ember_bias_nhwc_to_nchw_strip_bf16(
+int strassen_bias_nhwc_to_nchw_strip_bf16(
     const void* src_nhwc,
     const void* bias,
     void* dst_nchw,
@@ -712,7 +712,7 @@ int ember_bias_nhwc_to_nchw_strip_bf16(
     const int64_t total = static_cast<int64_t>(batch) * strip_h * w_out * c_out;
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    ember_conv::bias_nhwc_to_nchw_strip_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::bias_nhwc_to_nchw_strip_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(src_nhwc),
         static_cast<const __nv_bfloat16*>(bias),
         static_cast<__nv_bfloat16*>(dst_nchw),
@@ -725,7 +725,7 @@ int ember_bias_nhwc_to_nchw_strip_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ember_nchw_to_nhwc_bf16(
+int strassen_nchw_to_nhwc_bf16(
     const void* src,
     void* dst,
     int batch,
@@ -738,7 +738,7 @@ int ember_nchw_to_nhwc_bf16(
     const int64_t total = static_cast<int64_t>(batch) * channels * hw;
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    ember_conv::nchw_to_nhwc_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::nchw_to_nhwc_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(src),
         static_cast<__nv_bfloat16*>(dst),
         batch,
@@ -747,7 +747,7 @@ int ember_nchw_to_nhwc_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ember_nhwc_to_nchw_bf16(
+int strassen_nhwc_to_nchw_bf16(
     const void* src,
     void* dst,
     int batch,
@@ -760,7 +760,7 @@ int ember_nhwc_to_nchw_bf16(
     const int64_t total = static_cast<int64_t>(batch) * channels * hw;
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    ember_conv::nhwc_to_nchw_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::nhwc_to_nchw_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(src),
         static_cast<__nv_bfloat16*>(dst),
         batch,
@@ -769,7 +769,7 @@ int ember_nhwc_to_nchw_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ember_add_nchw_bias_bf16(
+int strassen_add_nchw_bias_bf16(
     void* y,
     const void* bias,
     int batch,
@@ -782,7 +782,7 @@ int ember_add_nchw_bias_bf16(
     const int64_t total = static_cast<int64_t>(batch) * channels * hw;
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    ember_conv::add_nchw_bias_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::add_nchw_bias_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<__nv_bfloat16*>(y),
         static_cast<const __nv_bfloat16*>(bias),
         batch,
@@ -791,7 +791,7 @@ int ember_add_nchw_bias_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ember_layer_norm_affine_bf16(
+int strassen_layer_norm_affine_bf16(
     const void* x,
     const void* weight,
     const void* bias,
@@ -804,7 +804,7 @@ int ember_layer_norm_affine_bf16(
         return static_cast<int>(cudaSuccess);
     }
     constexpr int kThreads = 256;
-    ember_conv::layer_norm_affine_bf16_kernel<<<static_cast<unsigned int>(rows), kThreads, 0, stream>>>(
+    strassen_conv::layer_norm_affine_bf16_kernel<<<static_cast<unsigned int>(rows), kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x),
         static_cast<const __nv_bfloat16*>(weight),
         static_cast<const __nv_bfloat16*>(bias),
@@ -815,7 +815,7 @@ int ember_layer_norm_affine_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ember_geglu_bf16(
+int strassen_geglu_bf16(
     const void* proj,
     void* out,
     int64_t rows,
@@ -827,7 +827,7 @@ int ember_geglu_bf16(
     const int64_t total = rows * inner_dim;
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    ember_conv::geglu_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::geglu_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(proj),
         static_cast<__nv_bfloat16*>(out),
         rows,
@@ -835,7 +835,7 @@ int ember_geglu_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ember_broadcast_time_emb_add_bf16(
+int strassen_broadcast_time_emb_add_bf16(
     void* x,
     const void* temb,
     int batch,
@@ -848,7 +848,7 @@ int ember_broadcast_time_emb_add_bf16(
     const int64_t total = static_cast<int64_t>(batch) * channels * hw;
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    ember_conv::broadcast_time_emb_add_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::broadcast_time_emb_add_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<__nv_bfloat16*>(x),
         static_cast<const __nv_bfloat16*>(temb),
         batch,
@@ -857,7 +857,7 @@ int ember_broadcast_time_emb_add_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ember_upsample_nearest_2x_bf16(
+int strassen_upsample_nearest_2x_bf16(
     const void* src,
     void* dst,
     int batch,
@@ -871,7 +871,7 @@ int ember_upsample_nearest_2x_bf16(
     const int64_t total = static_cast<int64_t>(batch) * channels * (h_in * 2) * (w_in * 2);
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    ember_conv::upsample_nearest_2x_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::upsample_nearest_2x_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(src),
         static_cast<__nv_bfloat16*>(dst),
         batch,
@@ -881,7 +881,7 @@ int ember_upsample_nearest_2x_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ember_channel_concat_bf16(
+int strassen_channel_concat_bf16(
     const void* a,
     const void* b,
     void* out,
@@ -896,7 +896,7 @@ int ember_channel_concat_bf16(
     const int64_t total = static_cast<int64_t>(batch) * (c_a + c_b) * hw;
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    ember_conv::channel_concat_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::channel_concat_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(a),
         static_cast<const __nv_bfloat16*>(b),
         static_cast<__nv_bfloat16*>(out),
@@ -907,7 +907,7 @@ int ember_channel_concat_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ember_add_residual_bf16(
+int strassen_add_residual_bf16(
     void* dst,
     const void* a,
     const void* b,
@@ -918,7 +918,7 @@ int ember_add_residual_bf16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    ember_conv::add_residual_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::add_residual_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<__nv_bfloat16*>(dst),
         static_cast<const __nv_bfloat16*>(a),
         static_cast<const __nv_bfloat16*>(b),
@@ -926,7 +926,7 @@ int ember_add_residual_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ember_scale_bf16(
+int strassen_scale_bf16(
     const void* src,
     void* dst,
     float scale,
@@ -937,7 +937,7 @@ int ember_scale_bf16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    ember_conv::scale_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::scale_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(src),
         static_cast<__nv_bfloat16*>(dst),
         scale,
@@ -945,7 +945,7 @@ int ember_scale_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ember_cfg_blend_bf16(
+int strassen_cfg_blend_bf16(
     const void* uncond,
     const void* cond,
     void* out,
@@ -957,7 +957,7 @@ int ember_cfg_blend_bf16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    ember_conv::cfg_blend_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::cfg_blend_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(uncond),
         static_cast<const __nv_bfloat16*>(cond),
         static_cast<__nv_bfloat16*>(out),
@@ -966,7 +966,7 @@ int ember_cfg_blend_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ember_flash_sdpa_hd512_bf16(
+int strassen_flash_sdpa_hd512_bf16(
     const void* q,
     const void* k,
     const void* v,
@@ -979,19 +979,19 @@ int ember_flash_sdpa_hd512_bf16(
     float scale,
     cudaStream_t stream) {
     if (batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0
-        || head_dim > ember_conv::kSdpa512MaxHeadDim) {
+        || head_dim > strassen_conv::kSdpa512MaxHeadDim) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     const float eff_scale = scale > 0.0f ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
     const dim3 grid(
-        static_cast<unsigned int>((seq_q + ember_conv::kSdpa512Warps - 1) / ember_conv::kSdpa512Warps),
+        static_cast<unsigned int>((seq_q + strassen_conv::kSdpa512Warps - 1) / strassen_conv::kSdpa512Warps),
         static_cast<unsigned int>(heads),
         static_cast<unsigned int>(batch));
-    const dim3 block(ember_conv::kSdpa512Warps * ember_conv::kWarpSize, 1, 1);
+    const dim3 block(strassen_conv::kSdpa512Warps * strassen_conv::kWarpSize, 1, 1);
     const size_t smem_bytes =
-        2 * static_cast<size_t>(ember_conv::kSdpa512Bc) * static_cast<size_t>(head_dim)
+        2 * static_cast<size_t>(strassen_conv::kSdpa512Bc) * static_cast<size_t>(head_dim)
         * sizeof(__nv_bfloat16);
-    ember_conv::flash_sdpa_hd512_bf16_kernel<<<grid, block, smem_bytes, stream>>>(
+    strassen_conv::flash_sdpa_hd512_bf16_kernel<<<grid, block, smem_bytes, stream>>>(
         static_cast<const __nv_bfloat16*>(q),
         static_cast<const __nv_bfloat16*>(k),
         static_cast<const __nv_bfloat16*>(v),
@@ -1004,7 +1004,7 @@ int ember_flash_sdpa_hd512_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ember_flux2_unpatchify_bn_bf16(
+int strassen_flux2_unpatchify_bn_bf16(
     const void* tokens_bf16,
     const float* running_mean_f32,
     const float* running_var_f32,
@@ -1020,7 +1020,7 @@ int ember_flux2_unpatchify_bn_bf16(
     const int64_t total = static_cast<int64_t>(rows) * cols * z_channels * 4;
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    ember_conv::flux2_unpatchify_bn_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+    strassen_conv::flux2_unpatchify_bn_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(tokens_bf16),
         running_mean_f32,
         running_var_f32,

@@ -3,13 +3,13 @@
 //! Runs a real multi-GPU Ulysses DiT block loop (RMSNorm → QKV GEMM sharded by sequence →
 //! NCCL All-to-All → Flash SDPA sharded by uneven heads → inverse NCCL All-to-All → O-proj +
 //! SwiGLU MLP sharded by sequence) across `1, 2, 4, 7, 8, ...` GPUs using pure Rust + CUDA Driver
-//! + cuBLASLt + dynamic `libnccl.so.2` + `libember_kernels_sm*.so` (zero Python, zero PyTorch).
+//! + cuBLASLt + dynamic `libnccl.so.2` + `libstrassen_kernels_sm*.so` (zero Python, zero PyTorch).
 //!
 //! Example:
 //! ```bash
 //! cargo run --release --features cuda --bin bench_ulysses -- \
 //!   --gpus 7 --seq-len 32768 --heads 24 --head-dim 128 --hidden 3072 \
-//!   --blocks 28 --steps 4 --sidecar ./libember_kernels_sm90.so --json
+//!   --blocks 28 --steps 4 --sidecar ./libstrassen_kernels_sm90.so --json
 //! ```
 
 #![forbid(unsafe_code)]
@@ -20,9 +20,9 @@ use std::process::ExitCode;
 
 use clap::Parser;
 #[cfg(not(feature = "cuda"))]
-use ember::dist::UlyssesPlan;
+use strassen::dist::UlyssesPlan;
 #[cfg(feature = "cuda")]
-use ember::dist::ParityStats;
+use strassen::dist::ParityStats;
 #[cfg(feature = "cuda")]
 use serde::Serialize;
 
@@ -74,8 +74,8 @@ struct Cli {
     #[arg(long, default_value_t = 1)]
     warmup: usize,
 
-    /// Path to precompiled per-SM kernel sidecar (`./libember_kernels_sm{arch}.so`).
-    /// Auto-discovered from current directory / `EMBER_SIDECAR_PATH` when omitted.
+    /// Path to precompiled per-SM kernel sidecar (`./libstrassen_kernels_sm{arch}.so`).
+    /// Auto-discovered from current directory / `STRASSEN_SIDECAR_PATH` when omitted.
     #[arg(long, value_name = "PATH")]
     sidecar: Option<PathBuf>,
 
@@ -199,7 +199,7 @@ fn run(cli: &Cli) -> Result<(), String> {
         return Err("--mlp-hidden must be >= 1".to_owned());
     }
 
-    let driver = ember::cuda_ffi::CudaDriver::load().map_err(|e| e.to_string())?;
+    let driver = strassen::cuda_ffi::CudaDriver::load().map_err(|e| e.to_string())?;
     let available_gpus = driver.device_count().map_err(|e| e.to_string())? as usize;
     let max_requested = world_sizes.iter().copied().max().unwrap_or(1);
     if max_requested > available_gpus {
@@ -364,10 +364,10 @@ mod cuda_bench {
     use std::sync::Barrier;
     use std::time::Instant;
 
-    use ember::cuda_ffi::{CublasLt, CudaBlockGraphRuntime, DeviceBuf, EmberKernelOps};
-    use ember::nccl_ffi::NcclWorld;
-    use ember::dist::gpu::UlyssesRankWorkspace;
-    use ember::dist::{ParityStats, UlyssesPlan, f32_to_bf16};
+    use strassen::cuda_ffi::{CublasLt, CudaBlockGraphRuntime, DeviceBuf, StrassenKernelOps};
+    use strassen::nccl_ffi::NcclWorld;
+    use strassen::dist::gpu::UlyssesRankWorkspace;
+    use strassen::dist::{ParityStats, UlyssesPlan, f32_to_bf16};
 
     use super::{Cli, UlyssesBenchReport};
 
@@ -449,9 +449,9 @@ mod cuda_bench {
         fn upload(
             runtime: &CudaBlockGraphRuntime,
             tmpl: &BlockTemplateHost,
-        ) -> ember::Result<Self> {
+        ) -> strassen::Result<Self> {
             let stream = runtime.compute_stream_handle();
-            let up = |bytes: &[u8]| -> ember::Result<DeviceBuf> {
+            let up = |bytes: &[u8]| -> strassen::Result<DeviceBuf> {
                 let buf = runtime.alloc_buf(bytes.len())?;
                 buf.upload_sync(bytes, stream)?;
                 Ok(buf)
@@ -508,7 +508,7 @@ mod cuda_bench {
             None
         };
         let nccl_version = nccl_world.as_ref().map(NcclWorld::version);
-        let kernels = EmberKernelOps::load(sidecar_path).map_err(|e| e.to_string())?;
+        let kernels = StrassenKernelOps::load(sidecar_path).map_err(|e| e.to_string())?;
         let barrier = Barrier::new(world_size);
 
         let hidden = cli.hidden;
@@ -1010,7 +1010,7 @@ mod cuda_bench {
             }
             return Err(format!("sidecar library not found at {}", p.display()));
         }
-        if let Ok(env_path) = std::env::var("EMBER_SIDECAR_PATH") {
+        if let Ok(env_path) = std::env::var("STRASSEN_SIDECAR_PATH") {
             let p = PathBuf::from(env_path);
             if p.is_file() {
                 return Ok(p);
@@ -1018,7 +1018,7 @@ mod cuda_bench {
         }
         let runtime = CudaBlockGraphRuntime::new_on_device(0, 0).map_err(|e| e.to_string())?;
         let sm = runtime.sm_code().map_err(|e| e.to_string())?;
-        let name = format!("libember_kernels_sm{sm}.so");
+        let name = format!("libstrassen_kernels_sm{sm}.so");
         for dir in [
             PathBuf::from("."),
             PathBuf::from("target/release"),
@@ -1030,7 +1030,7 @@ mod cuda_bench {
             }
         }
         Err(format!(
-            "could not auto-discover {name}; pass `--sidecar ./libember_kernels_sm{sm}.so` explicitly"
+            "could not auto-discover {name}; pass `--sidecar ./libstrassen_kernels_sm{sm}.so` explicitly"
         ))
     }
 

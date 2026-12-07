@@ -17,12 +17,12 @@ path = "src/bin/bench_ltx25.rs"
 
 [features]
 default = []
-# Real CUDA Driver / cuBLASLt / Ember kernel sidecar + varena VMM streaming GPU runner.
-cuda = ["ember/cuda", "tensorfs/cuda"]
+# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + varena VMM streaming GPU runner.
+cuda = ["strassen/cuda", "tensorfs/cuda"]
 
 [dependencies]
 clap.workspace = true
-ember = { path = "../../ember" }
+strassen = { path = "../../strassen" }
 serde.workspace = true
 serde_json.workspace = true
 tensorfs = { workspace = true, default-features = false }

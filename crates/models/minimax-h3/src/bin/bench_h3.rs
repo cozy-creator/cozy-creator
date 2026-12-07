@@ -5,9 +5,9 @@
 //! - Offline VMM streaming & Ulysses plan (CPU-only, no GPU needed):
 //!   `bench_h3 --inspect-plan --duration 15 --gpus 7 --vram-gib 24 --lane nvfp4`
 //! - Synthetic 15s 1344x768 7× GPU Ulysses Sequence Parallelism benchmark:
-//!   `bench_h3 --synthetic --duration 15 --gpus 7 --lane auto --sidecar ./libember_kernels_sm90.so --json`
+//!   `bench_h3 --synthetic --duration 15 --gpus 7 --lane auto --sidecar ./libstrassen_kernels_sm90.so --json`
 //! - Real TensorFS checkpoint parity run against Python `packages/minimax-h3`:
-//!   `bench_h3 --store /path/to/minimax-h3 --load-inputs /tmp/h3_in --dump-latent /tmp/h3_out.f32 --sidecar ./libember_kernels_sm89.so`
+//!   `bench_h3 --store /path/to/minimax-h3 --load-inputs /tmp/h3_in --dump-latent /tmp/h3_out.f32 --sidecar ./libstrassen_kernels_sm89.so`
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use ember::kernels::QuantLane;
+use strassen::kernels::QuantLane;
 use minimax_h3::runner::{H3BenchConfig, H3ExecutionLane, H3UlyssesTopology};
 use minimax_h3::{
     H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, H3_TURBO_EVALUATIONS, H3SequenceGeometry, KeyframeAnchor,
@@ -42,8 +42,8 @@ struct Cli {
     #[arg(long, default_value = "fl2va")]
     variant: String,
 
-    /// Path to the precompiled per-SM Ember kernel sidecar (`libember_kernels_sm{86,89,90,120}.so`).
-    #[arg(long, default_value = "libember_kernels_sm89.so")]
+    /// Path to the precompiled per-SM Strassen kernel sidecar (`libstrassen_kernels_sm{86,89,90,120}.so`).
+    #[arg(long, default_value = "libstrassen_kernels_sm89.so")]
     sidecar: PathBuf,
 
     /// Starting CUDA device ordinal (uses `[device .. device + gpus]`).

@@ -12,14 +12,14 @@ pub(crate) mod gpu {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
 
-    use ember::cuda_ffi::varena_bridge::{
+    use strassen::cuda_ffi::varena_bridge::{
         VarenaUploadContext, commit_completed, map_varena_err, release_pin_fenced, use_region_on,
     };
-    use ember::cuda_ffi::{
-        CuDevicePtr, CublasLt, CudaBlockGraphRuntime, DeviceBuf, EmberKernelOps, StreamHandle,
+    use strassen::cuda_ffi::{
+        CuDevicePtr, CublasLt, CudaBlockGraphRuntime, DeviceBuf, StrassenKernelOps, StreamHandle,
     };
-    use ember::scheduler::f32_to_bf16_bits;
-    use ember::weights::{BlockRegionLayout, BoundTensor, CheckpointResolver};
+    use strassen::scheduler::f32_to_bf16_bits;
+    use strassen::weights::{BlockRegionLayout, BoundTensor, CheckpointResolver};
     use tensorfs::format::{Dtype, Location};
     use tensorfs::store::Checkpoint;
 
@@ -38,7 +38,7 @@ pub(crate) mod gpu {
     const CUBLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
     const MAX_FF_CHUNK_ROWS: usize = 8192;
 
-    /// Atomic I/O and H2D transfer telemetry shared across all `ember::alloc::Source` callbacks.
+    /// Atomic I/O and H2D transfer telemetry shared across all `strassen::alloc::Source` callbacks.
     #[derive(Default)]
     struct IoTelemetry {
         disk_bytes_read: AtomicU64,
@@ -62,14 +62,14 @@ pub(crate) mod gpu {
     }
 
     enum H3RegionBacking {
-        Varena(Arc<ember::alloc::Region>),
+        Varena(Arc<strassen::alloc::Region>),
         /// Kept alive for RAII `cuMemFree` on drop; accessed through `H3BoundRegion::stable_va`.
         #[allow(dead_code)]
         Standalone(DeviceBuf),
     }
 
     struct ActivePin {
-        pin: Option<ember::alloc::Pin>,
+        pin: Option<strassen::alloc::Pin>,
         stream: StreamHandle,
     }
 
@@ -211,7 +211,7 @@ pub(crate) mod gpu {
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|c| ember::scheduler::bf16_bits_to_f32(u16::from_le_bytes(*c)))
+                .map(|c| strassen::scheduler::bf16_bits_to_f32(u16::from_le_bytes(*c)))
                 .collect()),
             other => Err(MinimaxH3Error::Runtime(format!(
                 "unsupported time_embedder dtype {other:?} on {key}"
@@ -232,11 +232,11 @@ pub(crate) mod gpu {
     /// RMSNorm weights, and 0.0 for biases (so AdaLN `1 + scale` starts near 1 and gates stay small).
     fn fill_synthetic_region_bytes(
         upload: &VarenaUploadContext,
-        fill: &ember::alloc::Fill,
+        fill: &strassen::alloc::Fill,
         tensors: &[BoundTensor],
         seed: u64,
         telemetry: &IoTelemetry,
-    ) -> std::result::Result<(), ember::alloc::Error> {
+    ) -> std::result::Result<(), strassen::alloc::Error> {
         let total = fill.len();
         let tile = deterministic_bf16_vec(seed, total.min(4 * 1024 * 1024) / 2, 0.005);
         let mut offset = 0usize;
@@ -254,7 +254,7 @@ pub(crate) mod gpu {
                     1.0_f32
                 };
                 let bytes = bf16_constant_bytes(fill_val, elems);
-                let off = primary_offset(tensor).map_err(|e| ember::alloc::Error::Source {
+                let off = primary_offset(tensor).map_err(|e| strassen::alloc::Error::Source {
                     status: -1,
                     detail: e.to_string(),
                     bytes: tensor.logical_bytes,
@@ -274,12 +274,12 @@ pub(crate) mod gpu {
         telemetry: Arc<IoTelemetry>,
     }
 
-    impl ember::alloc::Source for H3CheckpointSource {
+    impl strassen::alloc::Source for H3CheckpointSource {
         fn fill(
             &self,
-            fill: ember::alloc::Fill,
+            fill: strassen::alloc::Fill,
             _consumer: Option<u64>,
-        ) -> ember::alloc::Result<Option<ember::alloc::Pin>> {
+        ) -> strassen::alloc::Result<Option<strassen::alloc::Pin>> {
             self.upload.zero_fill(&fill)?;
             let mut moved = 0u64;
             for tensor in &self.tensors {
@@ -289,12 +289,12 @@ pub(crate) mod gpu {
                     tensor,
                     &self.telemetry,
                 )
-                .map_err(|e| ember::alloc::Error::Source {
+                .map_err(|e| strassen::alloc::Error::Source {
                     status: -1,
                     detail: e.to_string(),
                     bytes: tensor.logical_bytes,
                 })?;
-                let off = primary_offset(tensor).map_err(|e| ember::alloc::Error::Source {
+                let off = primary_offset(tensor).map_err(|e| strassen::alloc::Error::Source {
                     status: -1,
                     detail: e.to_string(),
                     bytes: tensor.logical_bytes,
@@ -318,12 +318,12 @@ pub(crate) mod gpu {
         telemetry: Arc<IoTelemetry>,
     }
 
-    impl ember::alloc::Source for H3SyntheticSource {
+    impl strassen::alloc::Source for H3SyntheticSource {
         fn fill(
             &self,
-            fill: ember::alloc::Fill,
+            fill: strassen::alloc::Fill,
             _consumer: Option<u64>,
-        ) -> ember::alloc::Result<Option<ember::alloc::Pin>> {
+        ) -> strassen::alloc::Result<Option<strassen::alloc::Pin>> {
             fill_synthetic_region_bytes(
                 &self.upload,
                 &fill,
@@ -585,7 +585,7 @@ pub(crate) mod gpu {
         ffn: H3BoundRegion,
     }
 
-    /// End-to-end MiniMax-H3 GPU executor (`cuBLASLt` + `EmberKernelOps` + `H3PtxOps` +
+    /// End-to-end MiniMax-H3 GPU executor (`cuBLASLt` + `StrassenKernelOps` + `H3PtxOps` +
     /// `varena` VMM + per-block `CUgraphExec`).
     ///
     /// Field declaration order guarantees GPU resources (`scratch`, `blocks`, `split_blocks`,
@@ -608,7 +608,7 @@ pub(crate) mod gpu {
         pinned: H3BoundRegion,
         ptx: H3PtxOps,
         cublas: CublasLt,
-        ops: EmberKernelOps,
+        ops: StrassenKernelOps,
         telemetry: Arc<IoTelemetry>,
         weight_bytes: u64,
         process_init_ms: f64,
@@ -617,7 +617,7 @@ pub(crate) mod gpu {
         synthetic: bool,
         use_varena: bool,
         use_graphs: bool,
-        varena_device: Option<&'static ember::alloc::Device>,
+        varena_device: Option<&'static strassen::alloc::Device>,
         runtime: CudaBlockGraphRuntime,
     }
 
@@ -734,20 +734,20 @@ pub(crate) mod gpu {
 
             // 2. Activate `varena` VMM (if enabled) and enforce optional `--vram-gib` budget.
             let varena_device = if config.use_varena {
-                ember::alloc::activate(config.device, false).map_err(map_varena_err)?;
+                strassen::alloc::activate(config.device, false).map_err(map_varena_err)?;
                 if let Some(limit) = config.vram_limit_bytes {
-                    let _ = ember::alloc::set_limit(config.device, Some(limit as usize))
+                    let _ = strassen::alloc::set_limit(config.device, Some(limit as usize))
                         .map_err(map_varena_err)?;
                 }
-                Some(ember::alloc::Device::open(config.device).map_err(map_varena_err)?)
+                Some(strassen::alloc::Device::open(config.device).map_err(map_varena_err)?)
             } else {
                 None
             };
 
-            // 3. Initialize CUDA Driver runtime, cuBLASLt, Ember kernel sidecar, and H3 PTX ops.
+            // 3. Initialize CUDA Driver runtime, cuBLASLt, Strassen kernel sidecar, and H3 PTX ops.
             let runtime = CudaBlockGraphRuntime::new_on_device(config.device, block_count)?;
             let cublas = CublasLt::load()?;
-            let ops = EmberKernelOps::load(&config.sidecar_path)?;
+            let ops = StrassenKernelOps::load(&config.sidecar_path)?;
             let ptx = H3PtxOps::load(&runtime)?;
 
             let process_init_ms = init_t0.elapsed().as_secs_f64() * 1000.0;
@@ -817,7 +817,7 @@ pub(crate) mod gpu {
                                 layout.name, layout.aligned_bytes
                             ))
                         })?;
-                        let source: Arc<dyn ember::alloc::Source> = match &checkpoint {
+                        let source: Arc<dyn strassen::alloc::Source> = match &checkpoint {
                             Some(ck) => Arc::new(H3CheckpointSource {
                                 upload: Arc::clone(&upload),
                                 checkpoint: Arc::clone(ck),
@@ -1201,7 +1201,7 @@ pub(crate) mod gpu {
                             if self.runtime.block_graph(block_idx).is_none() {
                                 let cap_guard = if self.use_varena {
                                     Some(
-                                        ember::alloc::enter_capture(self.runtime.device())
+                                        strassen::alloc::enter_capture(self.runtime.device())
                                             .map_err(map_varena_err)?,
                                     )
                                 } else {
@@ -1228,7 +1228,7 @@ pub(crate) mod gpu {
                                         ptx,
                                         compute_stream,
                                     )
-                                    .map_err(|e| ember::Error::Kernel(e.to_string()))
+                                    .map_err(|e| strassen::Error::Kernel(e.to_string()))
                                 })?;
                                 graph_capture_ms += cap_t0.elapsed().as_secs_f64() * 1000.0;
                                 drop(cap_guard);
@@ -1945,7 +1945,7 @@ pub(crate) mod gpu {
         attn_reg: &H3BoundRegion,
         scratch: &H3Scratch,
         cublas: &CublasLt,
-        ops: &EmberKernelOps,
+        ops: &StrassenKernelOps,
         ptx: &H3PtxOps,
         stream: StreamHandle,
     ) -> Result<()> {
@@ -2172,7 +2172,7 @@ pub(crate) mod gpu {
         ffn_reg: &H3BoundRegion,
         scratch: &H3Scratch,
         cublas: &CublasLt,
-        ops: &EmberKernelOps,
+        ops: &StrassenKernelOps,
         ptx: &H3PtxOps,
         stream: StreamHandle,
     ) -> Result<()> {
@@ -2267,7 +2267,7 @@ pub(crate) mod gpu {
         block: &H3BoundRegion,
         scratch: &H3Scratch,
         cublas: &CublasLt,
-        ops: &EmberKernelOps,
+        ops: &StrassenKernelOps,
         ptx: &H3PtxOps,
         stream: StreamHandle,
     ) -> Result<()> {
@@ -2800,7 +2800,7 @@ pub(crate) mod gpu {
         chunk_rows: usize,
         scratch: &H3Scratch,
         cublas: &CublasLt,
-        ops: &EmberKernelOps,
+        ops: &StrassenKernelOps,
         stream: StreamHandle,
     ) -> Result<()> {
         let h_bytes = (h * 2) as u64;

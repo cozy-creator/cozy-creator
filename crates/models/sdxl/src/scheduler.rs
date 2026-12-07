@@ -5,7 +5,7 @@
 //! `beta_start = 0.00085`, `beta_end = 0.012`, `num_train_timesteps = 1000`) and
 //! `UNet2DConditionModel` `Timesteps(flip_sin_to_cos=True, downscale_freq_shift=0)`.
 
-use ember::scheduler::f32_to_bf16_bits;
+use strassen::scheduler::f32_to_bf16_bits;
 use serde::{Deserialize, Serialize};
 
 /// SDXL Base 1.0 default training timestep count.

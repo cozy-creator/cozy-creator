@@ -1,7 +1,7 @@
 //! Localized FFI boundary for NVIDIA NCCL 2.x (`libnccl.so.2`), dynamically loaded via
 //! `libloading` with zero compile-time NCCL SDK dependency and zero Python/PyTorch involvement.
 //!
-//! Together with `cuda_ffi`, this is the only module in `ember-dit` permitted to contain `unsafe`
+//! Together with `cuda_ffi`, this is the only module in `strassen` permitted to contain `unsafe`
 //! code; all callers (`ulysses`, `bench_ulysses`, etc.) remain `#![deny(unsafe_code)]`.
 
 #![allow(unsafe_code)]
@@ -147,7 +147,7 @@ impl NcclLib {
 
         let (lib, loaded_from) = loaded.ok_or_else(|| {
             Error::CudaUnavailable(format!(
-                "failed to dynamically load libnccl.so.2 (set EMBER_NCCL_PATH or LD_LIBRARY_PATH): {}",
+                "failed to dynamically load libnccl.so.2 (set STRASSEN_NCCL_PATH or LD_LIBRARY_PATH): {}",
                 errors.join("; ")
             ))
         })?;
@@ -629,7 +629,7 @@ fn discover_nccl_candidates() -> Vec<String> {
     };
 
     // 1. Explicit environment override.
-    for var in ["EMBER_NCCL_PATH", "NCCL_LIB_PATH"] {
+    for var in ["STRASSEN_NCCL_PATH", "NCCL_LIB_PATH"] {
         if let Ok(val) = std::env::var(var) {
             push_unique(val);
         }

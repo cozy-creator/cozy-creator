@@ -1,4 +1,4 @@
-//! Ergonomic PyTorch-like tensor metadata & zero-copy device view wrappers (`ember::tensor`).
+//! Ergonomic PyTorch-like tensor metadata & zero-copy device view wrappers (`strassen::tensor`).
 //!
 //! Provides [`DType`], [`Shape`], [`TensorView`], and (under `--features cuda`) [`DeviceTensor`]
 //! over `DeviceBuf` and `varena::Region` stable virtual addresses, supporting zero-copy
@@ -89,7 +89,7 @@ pub fn read_peak_host_rss_bytes() -> u64 {
     }
 }
 
-/// Scalar element data type supported by Ember tensors and CUDA kernels.
+/// Scalar element data type supported by Strassen tensors and CUDA kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DType {

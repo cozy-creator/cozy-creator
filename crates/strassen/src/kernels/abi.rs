@@ -228,8 +228,8 @@ pub type FnCozyInt8Gemv = unsafe extern "C" fn(
 ) -> CuResult;
 
 /// Pure CUDA Runtime BF16 elementwise / norm / 4D RoPE / tiled online-softmax SDPA / Euler
-/// entrypoints exported by `ember_elementwise.cu` in `libember_kernels_sm{arch}.so`.
-pub type FnEmberRmsNormBf16 = unsafe extern "C" fn(
+/// entrypoints exported by `strassen_elementwise.cu` in `libstrassen_kernels_sm{arch}.so`.
+pub type FnStrassenRmsNormBf16 = unsafe extern "C" fn(
     x: *const c_void,
     weight: *const c_void,
     out: *mut c_void,
@@ -239,7 +239,7 @@ pub type FnEmberRmsNormBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberQkRmsNormBf16 = unsafe extern "C" fn(
+pub type FnStrassenQkRmsNormBf16 = unsafe extern "C" fn(
     x: *const c_void,
     weight: *const c_void,
     out: *mut c_void,
@@ -251,7 +251,7 @@ pub type FnEmberQkRmsNormBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberAdalnModulateBf16 = unsafe extern "C" fn(
+pub type FnStrassenAdalnModulateBf16 = unsafe extern "C" fn(
     x: *const c_void,
     shift: *const c_void,
     scale: *const c_void,
@@ -263,7 +263,7 @@ pub type FnEmberAdalnModulateBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberGatedResidualBf16 = unsafe extern "C" fn(
+pub type FnStrassenGatedResidualBf16 = unsafe extern "C" fn(
     x: *mut c_void,
     sub: *const c_void,
     gate: *const c_void,
@@ -273,14 +273,14 @@ pub type FnEmberGatedResidualBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberSiluBf16 = unsafe extern "C" fn(
+pub type FnStrassenSiluBf16 = unsafe extern "C" fn(
     x: *const c_void,
     out: *mut c_void,
     count: i64,
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberSiluMulBf16 = unsafe extern "C" fn(
+pub type FnStrassenSiluMulBf16 = unsafe extern "C" fn(
     gate_up: *const c_void,
     up: *const c_void,
     out: *mut c_void,
@@ -292,7 +292,7 @@ pub type FnEmberSiluMulBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberRope4dBf16 = unsafe extern "C" fn(
+pub type FnStrassenRope4dBf16 = unsafe extern "C" fn(
     q: *mut c_void,
     k: *mut c_void,
     cos_table: *const f32,
@@ -307,7 +307,7 @@ pub type FnEmberRope4dBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberFlashSdpaBf16 = unsafe extern "C" fn(
+pub type FnStrassenFlashSdpaBf16 = unsafe extern "C" fn(
     q: *const c_void,
     k: *const c_void,
     v: *const c_void,
@@ -325,7 +325,7 @@ pub type FnEmberFlashSdpaBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberEulerStepBf16 = unsafe extern "C" fn(
+pub type FnStrassenEulerStepBf16 = unsafe extern "C" fn(
     x: *mut c_void,
     pred: *const c_void,
     dt: f32,
@@ -333,7 +333,7 @@ pub type FnEmberEulerStepBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberAddBiasBf16 = unsafe extern "C" fn(
+pub type FnStrassenAddBiasBf16 = unsafe extern "C" fn(
     y: *mut c_void,
     bias: *const c_void,
     rows: i64,
@@ -342,10 +342,10 @@ pub type FnEmberAddBiasBf16 = unsafe extern "C" fn(
 ) -> CuResult;
 
 /// Runtime-loaded cuDNN 9 Flash SDPA / Conv2d availability probe (`1` = ready, `0` = unavailable).
-pub type FnEmberCudnnAvailable = unsafe extern "C" fn() -> c_int;
+pub type FnStrassenCudnnAvailable = unsafe extern "C" fn() -> c_int;
 
 /// Pre-build and cache a cuDNN 9 Composite SDPA execution plan outside CUDA Graph capture.
-pub type FnEmberCudnnSdpaPrepare = unsafe extern "C" fn(
+pub type FnStrassenCudnnSdpaPrepare = unsafe extern "C" fn(
     batch: c_int,
     heads: c_int,
     seq_q: c_int,
@@ -357,8 +357,8 @@ pub type FnEmberCudnnSdpaPrepare = unsafe extern "C" fn(
     o_seq_stride: i64,
 ) -> CuResult;
 
-/// Classic cuDNN 9 Tensor Core BF16 NCHW Conv2d forward (`ember_cudnn.cu`).
-pub type FnEmberCudnnConv2dBf16 = unsafe extern "C" fn(
+/// Classic cuDNN 9 Tensor Core BF16 NCHW Conv2d forward (`strassen_cudnn.cu`).
+pub type FnStrassenCudnnConv2dBf16 = unsafe extern "C" fn(
     x: *const c_void,
     w: *const c_void,
     y: *mut c_void,
@@ -381,8 +381,8 @@ pub type FnEmberCudnnConv2dBf16 = unsafe extern "C" fn(
 ) -> CuResult;
 
 /// Additional BF16 modulation/RoPE/gating/GELU kernels used by dual-stream
-/// video+audio DiTs (`ltx-2-5`) exported by `ember_elementwise.cu`.
-pub type FnEmberAddTableModBf16 = unsafe extern "C" fn(
+/// video+audio DiTs (`ltx-2-5`) exported by `strassen_elementwise.cu`.
+pub type FnStrassenAddTableModBf16 = unsafe extern "C" fn(
     temb: *const c_void,
     table: *const c_void,
     out: *mut c_void,
@@ -393,7 +393,7 @@ pub type FnEmberAddTableModBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberRmsAdalnModulateBf16 = unsafe extern "C" fn(
+pub type FnStrassenRmsAdalnModulateBf16 = unsafe extern "C" fn(
     x: *const c_void,
     shift: *const c_void,
     scale: *const c_void,
@@ -405,7 +405,7 @@ pub type FnEmberRmsAdalnModulateBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberAffineModulateBf16 = unsafe extern "C" fn(
+pub type FnStrassenAffineModulateBf16 = unsafe extern "C" fn(
     x: *const c_void,
     shift: *const c_void,
     scale: *const c_void,
@@ -416,7 +416,7 @@ pub type FnEmberAffineModulateBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberRopeSplitPerHeadBf16 = unsafe extern "C" fn(
+pub type FnStrassenRopeSplitPerHeadBf16 = unsafe extern "C" fn(
     q: *mut c_void,
     k: *mut c_void,
     cos_table: *const f32,
@@ -430,7 +430,7 @@ pub type FnEmberRopeSplitPerHeadBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberAttnHeadGateBf16 = unsafe extern "C" fn(
+pub type FnStrassenAttnHeadGateBf16 = unsafe extern "C" fn(
     attn_out: *mut c_void,
     gate_logits: *const c_void,
     tokens: i64,
@@ -439,50 +439,50 @@ pub type FnEmberAttnHeadGateBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberGeluTanhBf16 = unsafe extern "C" fn(
+pub type FnStrassenGeluTanhBf16 = unsafe extern "C" fn(
     x: *const c_void,
     out: *mut c_void,
     count: i64,
     stream: CuStream,
 ) -> CuResult;
 
-/// Optional LTX-2.5 BF16 kernel bundle resolved from `libember_kernels_sm{arch}.so`.
+/// Optional LTX-2.5 BF16 kernel bundle resolved from `libstrassen_kernels_sm{arch}.so`.
 ///
 /// Deliberately neither `Clone` nor `Copy` and held privately inside [`KernelSidecarBundle`]
 /// so resolved function pointers can never outlive the loaded `Library`.
 #[cfg(feature = "cuda")]
-pub(crate) struct EmberLtxOpsBundle {
-    pub(crate) add_table_mod_bf16: FnEmberAddTableModBf16,
-    pub(crate) rms_adaln_modulate_bf16: FnEmberRmsAdalnModulateBf16,
-    pub(crate) affine_modulate_bf16: FnEmberAffineModulateBf16,
-    pub(crate) rope_split_per_head_bf16: FnEmberRopeSplitPerHeadBf16,
-    pub(crate) attn_head_gate_bf16: FnEmberAttnHeadGateBf16,
-    pub(crate) gelu_tanh_bf16: FnEmberGeluTanhBf16,
+pub(crate) struct StrassenLtxOpsBundle {
+    pub(crate) add_table_mod_bf16: FnStrassenAddTableModBf16,
+    pub(crate) rms_adaln_modulate_bf16: FnStrassenRmsAdalnModulateBf16,
+    pub(crate) affine_modulate_bf16: FnStrassenAffineModulateBf16,
+    pub(crate) rope_split_per_head_bf16: FnStrassenRopeSplitPerHeadBf16,
+    pub(crate) attn_head_gate_bf16: FnStrassenAttnHeadGateBf16,
+    pub(crate) gelu_tanh_bf16: FnStrassenGeluTanhBf16,
 }
 
 #[cfg(feature = "cuda")]
-impl EmberLtxOpsBundle {
+impl StrassenLtxOpsBundle {
     fn try_from_library(lib: &Library) -> Option<Self> {
-        // SAFETY: All symbols match the exact `extern "C"` signatures in `ember_elementwise.cu`.
+        // SAFETY: All symbols match the exact `extern "C"` signatures in `strassen_elementwise.cu`.
         unsafe {
             Some(Self {
                 add_table_mod_bf16: *lib
-                    .get::<FnEmberAddTableModBf16>(b"ember_add_table_mod_bf16\0")
+                    .get::<FnStrassenAddTableModBf16>(b"strassen_add_table_mod_bf16\0")
                     .ok()?,
                 rms_adaln_modulate_bf16: *lib
-                    .get::<FnEmberRmsAdalnModulateBf16>(b"ember_rms_adaln_modulate_bf16\0")
+                    .get::<FnStrassenRmsAdalnModulateBf16>(b"strassen_rms_adaln_modulate_bf16\0")
                     .ok()?,
                 affine_modulate_bf16: *lib
-                    .get::<FnEmberAffineModulateBf16>(b"ember_affine_modulate_bf16\0")
+                    .get::<FnStrassenAffineModulateBf16>(b"strassen_affine_modulate_bf16\0")
                     .ok()?,
                 rope_split_per_head_bf16: *lib
-                    .get::<FnEmberRopeSplitPerHeadBf16>(b"ember_rope_split_per_head_bf16\0")
+                    .get::<FnStrassenRopeSplitPerHeadBf16>(b"strassen_rope_split_per_head_bf16\0")
                     .ok()?,
                 attn_head_gate_bf16: *lib
-                    .get::<FnEmberAttnHeadGateBf16>(b"ember_attn_head_gate_bf16\0")
+                    .get::<FnStrassenAttnHeadGateBf16>(b"strassen_attn_head_gate_bf16\0")
                     .ok()?,
                 gelu_tanh_bf16: *lib
-                    .get::<FnEmberGeluTanhBf16>(b"ember_gelu_tanh_bf16\0")
+                    .get::<FnStrassenGeluTanhBf16>(b"strassen_gelu_tanh_bf16\0")
                     .ok()?,
             })
         }
@@ -490,8 +490,8 @@ impl EmberLtxOpsBundle {
 }
 
 /// Pure CUDA Runtime BF16 Conv2d/GroupNorm/LayerNorm/GEGLU/Upsample/VAE entrypoints exported
-/// by `ember_conv_vae.cu` in `libember_kernels_sm{arch}.so`.
-pub type FnEmberGroupNormBf16 = unsafe extern "C" fn(
+/// by `strassen_conv_vae.cu` in `libstrassen_kernels_sm{arch}.so`.
+pub type FnStrassenGroupNormBf16 = unsafe extern "C" fn(
     x: *const c_void,
     weight: *const c_void,
     bias: *const c_void,
@@ -505,7 +505,7 @@ pub type FnEmberGroupNormBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberIm2ColNchwStripBf16 = unsafe extern "C" fn(
+pub type FnStrassenIm2ColNchwStripBf16 = unsafe extern "C" fn(
     x: *const c_void,
     col: *mut c_void,
     batch: c_int,
@@ -523,7 +523,7 @@ pub type FnEmberIm2ColNchwStripBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberBiasNhwcToNchwStripBf16 = unsafe extern "C" fn(
+pub type FnStrassenBiasNhwcToNchwStripBf16 = unsafe extern "C" fn(
     src_nhwc: *const c_void,
     bias: *const c_void,
     dst_nchw: *mut c_void,
@@ -536,7 +536,7 @@ pub type FnEmberBiasNhwcToNchwStripBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberLayoutPermuteBf16 = unsafe extern "C" fn(
+pub type FnStrassenLayoutPermuteBf16 = unsafe extern "C" fn(
     src: *const c_void,
     dst: *mut c_void,
     batch: c_int,
@@ -546,7 +546,7 @@ pub type FnEmberLayoutPermuteBf16 = unsafe extern "C" fn(
 ) -> CuResult;
 
 /// In-place NCHW channel-broadcast bias add: `y[b, c, hw] += bias[c]`.
-pub type FnEmberAddNchwBiasBf16 = unsafe extern "C" fn(
+pub type FnStrassenAddNchwBiasBf16 = unsafe extern "C" fn(
     y: *mut c_void,
     bias: *const c_void,
     batch: c_int,
@@ -555,7 +555,7 @@ pub type FnEmberAddNchwBiasBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberLayerNormAffineBf16 = unsafe extern "C" fn(
+pub type FnStrassenLayerNormAffineBf16 = unsafe extern "C" fn(
     x: *const c_void,
     weight: *const c_void,
     bias: *const c_void,
@@ -566,7 +566,7 @@ pub type FnEmberLayerNormAffineBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberGegluBf16 = unsafe extern "C" fn(
+pub type FnStrassenGegluBf16 = unsafe extern "C" fn(
     proj: *const c_void,
     out: *mut c_void,
     rows: i64,
@@ -574,7 +574,7 @@ pub type FnEmberGegluBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberBroadcastTimeEmbAddBf16 = unsafe extern "C" fn(
+pub type FnStrassenBroadcastTimeEmbAddBf16 = unsafe extern "C" fn(
     x: *mut c_void,
     temb: *const c_void,
     batch: c_int,
@@ -583,7 +583,7 @@ pub type FnEmberBroadcastTimeEmbAddBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberUpsampleNearest2xBf16 = unsafe extern "C" fn(
+pub type FnStrassenUpsampleNearest2xBf16 = unsafe extern "C" fn(
     src: *const c_void,
     dst: *mut c_void,
     batch: c_int,
@@ -593,7 +593,7 @@ pub type FnEmberUpsampleNearest2xBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberChannelConcatBf16 = unsafe extern "C" fn(
+pub type FnStrassenChannelConcatBf16 = unsafe extern "C" fn(
     a: *const c_void,
     b: *const c_void,
     out: *mut c_void,
@@ -604,7 +604,7 @@ pub type FnEmberChannelConcatBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberAddResidualBf16 = unsafe extern "C" fn(
+pub type FnStrassenAddResidualBf16 = unsafe extern "C" fn(
     dst: *mut c_void,
     a: *const c_void,
     b: *const c_void,
@@ -612,7 +612,7 @@ pub type FnEmberAddResidualBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberScaleBf16 = unsafe extern "C" fn(
+pub type FnStrassenScaleBf16 = unsafe extern "C" fn(
     src: *const c_void,
     dst: *mut c_void,
     scale: f32,
@@ -620,7 +620,7 @@ pub type FnEmberScaleBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberCfgBlendBf16 = unsafe extern "C" fn(
+pub type FnStrassenCfgBlendBf16 = unsafe extern "C" fn(
     uncond: *const c_void,
     cond: *const c_void,
     out: *mut c_void,
@@ -629,7 +629,7 @@ pub type FnEmberCfgBlendBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberFlashSdpaHd512Bf16 = unsafe extern "C" fn(
+pub type FnStrassenFlashSdpaHd512Bf16 = unsafe extern "C" fn(
     q: *const c_void,
     k: *const c_void,
     v: *const c_void,
@@ -643,7 +643,7 @@ pub type FnEmberFlashSdpaHd512Bf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-pub type FnEmberFlux2UnpatchifyBnBf16 = unsafe extern "C" fn(
+pub type FnStrassenFlux2UnpatchifyBnBf16 = unsafe extern "C" fn(
     tokens_bf16: *const c_void,
     running_mean_f32: *const f32,
     running_var_f32: *const f32,
@@ -656,86 +656,86 @@ pub type FnEmberFlux2UnpatchifyBnBf16 = unsafe extern "C" fn(
 ) -> CuResult;
 
 /// Resolved function-pointer table for BF16 Conv2d / GroupNorm / GEGLU / Upsample / VAE
-/// kernels compiled from `crates/ember/csrc/ember_conv_vae.cu` (plus shared `ember_add_bias_bf16`
-/// exported once from `ember_elementwise.cu`).
+/// kernels compiled from `crates/strassen/csrc/strassen_conv_vae.cu` (plus shared `strassen_add_bias_bf16`
+/// exported once from `strassen_elementwise.cu`).
 ///
 /// Deliberately neither `Clone` nor `Copy` and held privately inside [`KernelSidecarBundle`]
 /// so resolved function pointers can never outlive the loaded `Library`.
 #[cfg(feature = "cuda")]
-pub(crate) struct EmberConvVaeBundle {
-    pub(crate) group_norm_bf16: FnEmberGroupNormBf16,
-    pub(crate) im2col_nchw_strip_bf16: FnEmberIm2ColNchwStripBf16,
-    pub(crate) bias_nhwc_to_nchw_strip_bf16: FnEmberBiasNhwcToNchwStripBf16,
-    pub(crate) nchw_to_nhwc_bf16: FnEmberLayoutPermuteBf16,
-    pub(crate) nhwc_to_nchw_bf16: FnEmberLayoutPermuteBf16,
-    pub(crate) add_bias_bf16: FnEmberAddBiasBf16,
-    pub(crate) add_nchw_bias_bf16: Option<FnEmberAddNchwBiasBf16>,
-    pub(crate) layer_norm_affine_bf16: FnEmberLayerNormAffineBf16,
-    pub(crate) geglu_bf16: FnEmberGegluBf16,
-    pub(crate) broadcast_time_emb_add_bf16: FnEmberBroadcastTimeEmbAddBf16,
-    pub(crate) upsample_nearest_2x_bf16: FnEmberUpsampleNearest2xBf16,
-    pub(crate) channel_concat_bf16: FnEmberChannelConcatBf16,
-    pub(crate) add_residual_bf16: FnEmberAddResidualBf16,
-    pub(crate) scale_bf16: FnEmberScaleBf16,
-    pub(crate) cfg_blend_bf16: FnEmberCfgBlendBf16,
-    pub(crate) flash_sdpa_hd512_bf16: FnEmberFlashSdpaHd512Bf16,
-    pub(crate) flux2_unpatchify_bn_bf16: FnEmberFlux2UnpatchifyBnBf16,
+pub(crate) struct StrassenConvVaeBundle {
+    pub(crate) group_norm_bf16: FnStrassenGroupNormBf16,
+    pub(crate) im2col_nchw_strip_bf16: FnStrassenIm2ColNchwStripBf16,
+    pub(crate) bias_nhwc_to_nchw_strip_bf16: FnStrassenBiasNhwcToNchwStripBf16,
+    pub(crate) nchw_to_nhwc_bf16: FnStrassenLayoutPermuteBf16,
+    pub(crate) nhwc_to_nchw_bf16: FnStrassenLayoutPermuteBf16,
+    pub(crate) add_bias_bf16: FnStrassenAddBiasBf16,
+    pub(crate) add_nchw_bias_bf16: Option<FnStrassenAddNchwBiasBf16>,
+    pub(crate) layer_norm_affine_bf16: FnStrassenLayerNormAffineBf16,
+    pub(crate) geglu_bf16: FnStrassenGegluBf16,
+    pub(crate) broadcast_time_emb_add_bf16: FnStrassenBroadcastTimeEmbAddBf16,
+    pub(crate) upsample_nearest_2x_bf16: FnStrassenUpsampleNearest2xBf16,
+    pub(crate) channel_concat_bf16: FnStrassenChannelConcatBf16,
+    pub(crate) add_residual_bf16: FnStrassenAddResidualBf16,
+    pub(crate) scale_bf16: FnStrassenScaleBf16,
+    pub(crate) cfg_blend_bf16: FnStrassenCfgBlendBf16,
+    pub(crate) flash_sdpa_hd512_bf16: FnStrassenFlashSdpaHd512Bf16,
+    pub(crate) flux2_unpatchify_bn_bf16: FnStrassenFlux2UnpatchifyBnBf16,
 }
 
 #[cfg(feature = "cuda")]
-impl EmberConvVaeBundle {
+impl StrassenConvVaeBundle {
     fn try_from_library(lib: &Library) -> Option<Self> {
-        // SAFETY: All symbols match the exact `extern "C"` signatures in `ember_conv_vae.cu`
-        // and `ember_elementwise.cu`.
+        // SAFETY: All symbols match the exact `extern "C"` signatures in `strassen_conv_vae.cu`
+        // and `strassen_elementwise.cu`.
         unsafe {
             Some(Self {
                 group_norm_bf16: *lib
-                    .get::<FnEmberGroupNormBf16>(b"ember_group_norm_bf16\0")
+                    .get::<FnStrassenGroupNormBf16>(b"strassen_group_norm_bf16\0")
                     .ok()?,
                 im2col_nchw_strip_bf16: *lib
-                    .get::<FnEmberIm2ColNchwStripBf16>(b"ember_im2col_nchw_strip_bf16\0")
+                    .get::<FnStrassenIm2ColNchwStripBf16>(b"strassen_im2col_nchw_strip_bf16\0")
                     .ok()?,
                 bias_nhwc_to_nchw_strip_bf16: *lib
-                    .get::<FnEmberBiasNhwcToNchwStripBf16>(b"ember_bias_nhwc_to_nchw_strip_bf16\0")
+                    .get::<FnStrassenBiasNhwcToNchwStripBf16>(b"strassen_bias_nhwc_to_nchw_strip_bf16\0")
                     .ok()?,
                 nchw_to_nhwc_bf16: *lib
-                    .get::<FnEmberLayoutPermuteBf16>(b"ember_nchw_to_nhwc_bf16\0")
+                    .get::<FnStrassenLayoutPermuteBf16>(b"strassen_nchw_to_nhwc_bf16\0")
                     .ok()?,
                 nhwc_to_nchw_bf16: *lib
-                    .get::<FnEmberLayoutPermuteBf16>(b"ember_nhwc_to_nchw_bf16\0")
+                    .get::<FnStrassenLayoutPermuteBf16>(b"strassen_nhwc_to_nchw_bf16\0")
                     .ok()?,
                 add_bias_bf16: *lib
-                    .get::<FnEmberAddBiasBf16>(b"ember_add_bias_bf16\0")
+                    .get::<FnStrassenAddBiasBf16>(b"strassen_add_bias_bf16\0")
                     .ok()?,
                 add_nchw_bias_bf16: lib
-                    .get::<FnEmberAddNchwBiasBf16>(b"ember_add_nchw_bias_bf16\0")
+                    .get::<FnStrassenAddNchwBiasBf16>(b"strassen_add_nchw_bias_bf16\0")
                     .ok()
                     .map(|s| *s),
                 layer_norm_affine_bf16: *lib
-                    .get::<FnEmberLayerNormAffineBf16>(b"ember_layer_norm_affine_bf16\0")
+                    .get::<FnStrassenLayerNormAffineBf16>(b"strassen_layer_norm_affine_bf16\0")
                     .ok()?,
-                geglu_bf16: *lib.get::<FnEmberGegluBf16>(b"ember_geglu_bf16\0").ok()?,
+                geglu_bf16: *lib.get::<FnStrassenGegluBf16>(b"strassen_geglu_bf16\0").ok()?,
                 broadcast_time_emb_add_bf16: *lib
-                    .get::<FnEmberBroadcastTimeEmbAddBf16>(b"ember_broadcast_time_emb_add_bf16\0")
+                    .get::<FnStrassenBroadcastTimeEmbAddBf16>(b"strassen_broadcast_time_emb_add_bf16\0")
                     .ok()?,
                 upsample_nearest_2x_bf16: *lib
-                    .get::<FnEmberUpsampleNearest2xBf16>(b"ember_upsample_nearest_2x_bf16\0")
+                    .get::<FnStrassenUpsampleNearest2xBf16>(b"strassen_upsample_nearest_2x_bf16\0")
                     .ok()?,
                 channel_concat_bf16: *lib
-                    .get::<FnEmberChannelConcatBf16>(b"ember_channel_concat_bf16\0")
+                    .get::<FnStrassenChannelConcatBf16>(b"strassen_channel_concat_bf16\0")
                     .ok()?,
                 add_residual_bf16: *lib
-                    .get::<FnEmberAddResidualBf16>(b"ember_add_residual_bf16\0")
+                    .get::<FnStrassenAddResidualBf16>(b"strassen_add_residual_bf16\0")
                     .ok()?,
-                scale_bf16: *lib.get::<FnEmberScaleBf16>(b"ember_scale_bf16\0").ok()?,
+                scale_bf16: *lib.get::<FnStrassenScaleBf16>(b"strassen_scale_bf16\0").ok()?,
                 cfg_blend_bf16: *lib
-                    .get::<FnEmberCfgBlendBf16>(b"ember_cfg_blend_bf16\0")
+                    .get::<FnStrassenCfgBlendBf16>(b"strassen_cfg_blend_bf16\0")
                     .ok()?,
                 flash_sdpa_hd512_bf16: *lib
-                    .get::<FnEmberFlashSdpaHd512Bf16>(b"ember_flash_sdpa_hd512_bf16\0")
+                    .get::<FnStrassenFlashSdpaHd512Bf16>(b"strassen_flash_sdpa_hd512_bf16\0")
                     .ok()?,
                 flux2_unpatchify_bn_bf16: *lib
-                    .get::<FnEmberFlux2UnpatchifyBnBf16>(b"ember_flux2_unpatchify_bn_bf16\0")
+                    .get::<FnStrassenFlux2UnpatchifyBnBf16>(b"strassen_flux2_unpatchify_bn_bf16\0")
                     .ok()?,
             })
         }
@@ -743,60 +743,60 @@ impl EmberConvVaeBundle {
 }
 
 /// Resolved function-pointer table for the BF16 elementwise / norm / RoPE / SDPA / Euler
-/// kernels compiled from `crates/ember/csrc/ember_elementwise.cu`.
+/// kernels compiled from `crates/strassen/csrc/strassen_elementwise.cu`.
 ///
 /// Deliberately neither `Clone` nor `Copy` and held privately inside [`KernelSidecarBundle`]
 /// so resolved function pointers can never outlive the loaded `Library`.
 #[cfg(feature = "cuda")]
-pub(crate) struct EmberElementwiseBundle {
-    pub(crate) rms_norm_bf16: FnEmberRmsNormBf16,
-    pub(crate) qk_rms_norm_bf16: FnEmberQkRmsNormBf16,
-    pub(crate) adaln_modulate_bf16: FnEmberAdalnModulateBf16,
-    pub(crate) gated_residual_bf16: FnEmberGatedResidualBf16,
-    pub(crate) silu_bf16: FnEmberSiluBf16,
-    pub(crate) silu_mul_bf16: FnEmberSiluMulBf16,
-    pub(crate) rope_4d_bf16: FnEmberRope4dBf16,
-    pub(crate) flash_sdpa_bf16: FnEmberFlashSdpaBf16,
-    pub(crate) flash_sdpa_bf16_scalar: Option<FnEmberFlashSdpaBf16>,
-    pub(crate) euler_step_bf16: FnEmberEulerStepBf16,
-    pub(crate) add_bias_bf16: Option<FnEmberAddBiasBf16>,
+pub(crate) struct StrassenElementwiseBundle {
+    pub(crate) rms_norm_bf16: FnStrassenRmsNormBf16,
+    pub(crate) qk_rms_norm_bf16: FnStrassenQkRmsNormBf16,
+    pub(crate) adaln_modulate_bf16: FnStrassenAdalnModulateBf16,
+    pub(crate) gated_residual_bf16: FnStrassenGatedResidualBf16,
+    pub(crate) silu_bf16: FnStrassenSiluBf16,
+    pub(crate) silu_mul_bf16: FnStrassenSiluMulBf16,
+    pub(crate) rope_4d_bf16: FnStrassenRope4dBf16,
+    pub(crate) flash_sdpa_bf16: FnStrassenFlashSdpaBf16,
+    pub(crate) flash_sdpa_bf16_scalar: Option<FnStrassenFlashSdpaBf16>,
+    pub(crate) euler_step_bf16: FnStrassenEulerStepBf16,
+    pub(crate) add_bias_bf16: Option<FnStrassenAddBiasBf16>,
 }
 
 #[cfg(feature = "cuda")]
-impl EmberElementwiseBundle {
+impl StrassenElementwiseBundle {
     fn try_from_library(lib: &Library) -> Option<Self> {
-        // SAFETY: All symbols match the exact `extern "C"` signatures in `ember_elementwise.cu`.
+        // SAFETY: All symbols match the exact `extern "C"` signatures in `strassen_elementwise.cu`.
         unsafe {
             Some(Self {
-                rms_norm_bf16: *lib.get::<FnEmberRmsNormBf16>(b"ember_rms_norm_bf16\0").ok()?,
+                rms_norm_bf16: *lib.get::<FnStrassenRmsNormBf16>(b"strassen_rms_norm_bf16\0").ok()?,
                 qk_rms_norm_bf16: *lib
-                    .get::<FnEmberQkRmsNormBf16>(b"ember_qk_rms_norm_bf16\0")
+                    .get::<FnStrassenQkRmsNormBf16>(b"strassen_qk_rms_norm_bf16\0")
                     .ok()?,
                 adaln_modulate_bf16: *lib
-                    .get::<FnEmberAdalnModulateBf16>(b"ember_adaln_modulate_bf16\0")
+                    .get::<FnStrassenAdalnModulateBf16>(b"strassen_adaln_modulate_bf16\0")
                     .ok()?,
                 gated_residual_bf16: *lib
-                    .get::<FnEmberGatedResidualBf16>(b"ember_gated_residual_bf16\0")
+                    .get::<FnStrassenGatedResidualBf16>(b"strassen_gated_residual_bf16\0")
                     .ok()?,
-                silu_bf16: *lib.get::<FnEmberSiluBf16>(b"ember_silu_bf16\0").ok()?,
+                silu_bf16: *lib.get::<FnStrassenSiluBf16>(b"strassen_silu_bf16\0").ok()?,
                 silu_mul_bf16: *lib
-                    .get::<FnEmberSiluMulBf16>(b"ember_silu_mul_bf16\0")
+                    .get::<FnStrassenSiluMulBf16>(b"strassen_silu_mul_bf16\0")
                     .ok()?,
                 rope_4d_bf16: *lib
-                    .get::<FnEmberRope4dBf16>(b"ember_rope_4d_bf16\0")
+                    .get::<FnStrassenRope4dBf16>(b"strassen_rope_4d_bf16\0")
                     .ok()?,
                 flash_sdpa_bf16: *lib
-                    .get::<FnEmberFlashSdpaBf16>(b"ember_flash_sdpa_bf16\0")
+                    .get::<FnStrassenFlashSdpaBf16>(b"strassen_flash_sdpa_bf16\0")
                     .ok()?,
                 flash_sdpa_bf16_scalar: lib
-                    .get::<FnEmberFlashSdpaBf16>(b"ember_flash_sdpa_bf16_scalar\0")
+                    .get::<FnStrassenFlashSdpaBf16>(b"strassen_flash_sdpa_bf16_scalar\0")
                     .ok()
                     .map(|s| *s),
                 euler_step_bf16: *lib
-                    .get::<FnEmberEulerStepBf16>(b"ember_euler_step_bf16\0")
+                    .get::<FnStrassenEulerStepBf16>(b"strassen_euler_step_bf16\0")
                     .ok()?,
                 add_bias_bf16: lib
-                    .get::<FnEmberAddBiasBf16>(b"ember_add_bias_bf16\0")
+                    .get::<FnStrassenAddBiasBf16>(b"strassen_add_bias_bf16\0")
                     .ok()
                     .map(|s| *s),
             })
@@ -805,40 +805,40 @@ impl EmberElementwiseBundle {
 }
 
 /// Optional runtime-loaded cuDNN 9 Flash SDPA & Tensor Core Conv2d function table
-/// exported by `crates/ember/csrc/ember_cudnn.cu`.
+/// exported by `crates/strassen/csrc/strassen_cudnn.cu`.
 ///
 /// Deliberately neither `Clone` nor `Copy` and held privately inside [`KernelSidecarBundle`]
 /// so resolved function pointers can never outlive the loaded `Library`.
 #[cfg(feature = "cuda")]
-pub(crate) struct EmberCudnnBundle {
-    pub(crate) sdpa_available: FnEmberCudnnAvailable,
-    pub(crate) sdpa_prepare: FnEmberCudnnSdpaPrepare,
-    pub(crate) sdpa_bf16: FnEmberFlashSdpaBf16,
-    pub(crate) conv2d_available: Option<FnEmberCudnnAvailable>,
-    pub(crate) conv2d_bf16: Option<FnEmberCudnnConv2dBf16>,
+pub(crate) struct StrassenCudnnBundle {
+    pub(crate) sdpa_available: FnStrassenCudnnAvailable,
+    pub(crate) sdpa_prepare: FnStrassenCudnnSdpaPrepare,
+    pub(crate) sdpa_bf16: FnStrassenFlashSdpaBf16,
+    pub(crate) conv2d_available: Option<FnStrassenCudnnAvailable>,
+    pub(crate) conv2d_bf16: Option<FnStrassenCudnnConv2dBf16>,
 }
 
 #[cfg(feature = "cuda")]
-impl EmberCudnnBundle {
+impl StrassenCudnnBundle {
     fn try_from_library(lib: &Library) -> Option<Self> {
-        // SAFETY: All symbols match the exact `extern "C"` signatures in `ember_cudnn.cu`.
+        // SAFETY: All symbols match the exact `extern "C"` signatures in `strassen_cudnn.cu`.
         unsafe {
             Some(Self {
                 sdpa_available: *lib
-                    .get::<FnEmberCudnnAvailable>(b"ember_cudnn_sdpa_available\0")
+                    .get::<FnStrassenCudnnAvailable>(b"strassen_cudnn_sdpa_available\0")
                     .ok()?,
                 sdpa_prepare: *lib
-                    .get::<FnEmberCudnnSdpaPrepare>(b"ember_cudnn_sdpa_prepare\0")
+                    .get::<FnStrassenCudnnSdpaPrepare>(b"strassen_cudnn_sdpa_prepare\0")
                     .ok()?,
                 sdpa_bf16: *lib
-                    .get::<FnEmberFlashSdpaBf16>(b"ember_cudnn_sdpa_bf16\0")
+                    .get::<FnStrassenFlashSdpaBf16>(b"strassen_cudnn_sdpa_bf16\0")
                     .ok()?,
                 conv2d_available: lib
-                    .get::<FnEmberCudnnAvailable>(b"ember_cudnn_conv2d_available\0")
+                    .get::<FnStrassenCudnnAvailable>(b"strassen_cudnn_conv2d_available\0")
                     .ok()
                     .map(|s| *s),
                 conv2d_bf16: lib
-                    .get::<FnEmberCudnnConv2dBf16>(b"ember_cudnn_conv2d_bf16\0")
+                    .get::<FnStrassenCudnnConv2dBf16>(b"strassen_cudnn_conv2d_bf16\0")
                     .ok()
                     .map(|s| *s),
             })
@@ -847,19 +847,19 @@ impl EmberCudnnBundle {
 }
 
 /// Dynamically loaded handle to a per-SM C-ABI kernel sidecar shared library
-/// (`libember_kernels_sm{86,89,90,120}.so`, wrapping `ember_elementwise.cu`, `ember_cudnn.cu`,
-/// `ember_conv_vae.cu`, and optional `cozy-runtime/kernels/csrc/` C++ host launchers via thin
+/// (`libstrassen_kernels_sm{86,89,90,120}.so`, wrapping `strassen_elementwise.cu`, `strassen_cudnn.cu`,
+/// `strassen_conv_vae.cu`, and optional `cozy-runtime/kernels/csrc/` C++ host launchers via thin
 /// `extern "C"` shims — zero Python/PyTorch, zero `include_bytes!`).
 ///
 /// All resolved function pointers are kept private and borrowed strictly through `&self`
-/// accessors inside `ember` so no function pointer can ever outlive the backing `Library`.
+/// accessors inside `strassen` so no function pointer can ever outlive the backing `Library`.
 #[cfg(feature = "cuda")]
 pub struct KernelSidecarBundle {
     _lib: Library,
-    elementwise: Option<EmberElementwiseBundle>,
-    cudnn: Option<EmberCudnnBundle>,
-    ltx_ops: Option<EmberLtxOpsBundle>,
-    conv_vae: Option<EmberConvVaeBundle>,
+    elementwise: Option<StrassenElementwiseBundle>,
+    cudnn: Option<StrassenCudnnBundle>,
+    ltx_ops: Option<StrassenLtxOpsBundle>,
+    conv_vae: Option<StrassenConvVaeBundle>,
     rms_rope: Option<FnCozyRmsRope>,
     int8_rotate_quantize: Option<FnCozyInt8RotateQuantize>,
     int8_mma_sync_gemm: Option<FnCozyInt8MmaSyncGemm>,
@@ -871,21 +871,21 @@ pub struct KernelSidecarBundle {
 
 #[cfg(feature = "cuda")]
 impl KernelSidecarBundle {
-    /// Open a precompiled C-ABI kernel sidecar library built from `ember_elementwise.cu`,
-    /// `ember_cudnn.cu`, and `ember_conv_vae.cu` (plus optional `cozy-runtime/kernels/csrc/` wrappers).
+    /// Open a precompiled C-ABI kernel sidecar library built from `strassen_elementwise.cu`,
+    /// `strassen_cudnn.cu`, and `strassen_conv_vae.cu` (plus optional `cozy-runtime/kernels/csrc/` wrappers).
     pub fn load(path: &Path) -> Result<Self> {
-        // SAFETY: Loading a user/deployment-supplied native Ember kernel library.
+        // SAFETY: Loading a user/deployment-supplied native Strassen kernel library.
         let lib = unsafe { Library::new(path) }.map_err(|e| {
             Error::Kernel(format!(
-                "failed to load Ember kernel sidecar {}: {e}",
+                "failed to load Strassen kernel sidecar {}: {e}",
                 path.display()
             ))
         })?;
-        let elementwise = EmberElementwiseBundle::try_from_library(&lib);
-        let cudnn = EmberCudnnBundle::try_from_library(&lib);
-        let ltx_ops = EmberLtxOpsBundle::try_from_library(&lib);
-        let conv_vae = EmberConvVaeBundle::try_from_library(&lib);
-        // SAFETY: Optional symbol lookups matching C-ABI signatures exported from `ember::kernels`.
+        let elementwise = StrassenElementwiseBundle::try_from_library(&lib);
+        let cudnn = StrassenCudnnBundle::try_from_library(&lib);
+        let ltx_ops = StrassenLtxOpsBundle::try_from_library(&lib);
+        let conv_vae = StrassenConvVaeBundle::try_from_library(&lib);
+        // SAFETY: Optional symbol lookups matching C-ABI signatures exported from `strassen::kernels`.
         let rms_rope = unsafe { lib.get::<FnCozyRmsRope>(b"launch_rms_rope_kernel\0") }
             .ok()
             .map(|s| *s);
@@ -974,10 +974,10 @@ impl KernelSidecarBundle {
     }
 
     /// Borrow the required BF16 elementwise/norm/RoPE/SDPA/Euler function table tied to `&self`.
-    pub(crate) fn require_elementwise(&self) -> Result<&EmberElementwiseBundle> {
+    pub(crate) fn require_elementwise(&self) -> Result<&StrassenElementwiseBundle> {
         self.elementwise.as_ref().ok_or_else(|| {
             Error::Kernel(
-                "loaded sidecar library is missing required ember_*_bf16 symbols; rebuild with crates/ember/scripts/build_sidecar.sh"
+                "loaded sidecar library is missing required strassen_*_bf16 symbols; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             )
         })
@@ -985,25 +985,25 @@ impl KernelSidecarBundle {
 
     /// Borrow the optional cuDNN 9 function table tied to `&self`.
     #[inline]
-    pub(crate) fn cudnn(&self) -> Option<&EmberCudnnBundle> {
+    pub(crate) fn cudnn(&self) -> Option<&StrassenCudnnBundle> {
         self.cudnn.as_ref()
     }
 
     /// Borrow the LTX-2.5 dual-stream BF16 kernel bundle tied to `&self`.
-    pub(crate) fn require_ltx_ops(&self) -> Result<&EmberLtxOpsBundle> {
+    pub(crate) fn require_ltx_ops(&self) -> Result<&StrassenLtxOpsBundle> {
         self.ltx_ops.as_ref().ok_or_else(|| {
             Error::Kernel(
-                "loaded sidecar library is missing LTX-2.5 ember_*_bf16 symbols; rebuild with crates/ember/scripts/build_sidecar.sh"
+                "loaded sidecar library is missing LTX-2.5 strassen_*_bf16 symbols; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             )
         })
     }
 
     /// Borrow the required BF16 Conv2d/GroupNorm/LayerNorm/GEGLU/Upsample/VAE function table tied to `&self`.
-    pub(crate) fn require_conv_vae(&self) -> Result<&EmberConvVaeBundle> {
+    pub(crate) fn require_conv_vae(&self) -> Result<&StrassenConvVaeBundle> {
         self.conv_vae.as_ref().ok_or_else(|| {
             Error::Kernel(
-                "loaded sidecar library is missing required ember_conv_vae symbols; rebuild with crates/ember/scripts/build_sidecar.sh"
+                "loaded sidecar library is missing required strassen_conv_vae symbols; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             )
         })

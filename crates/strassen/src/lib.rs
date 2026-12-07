@@ -1,21 +1,21 @@
-//! Pure-Rust PyTorch-replacement library for Cozy native GPU inference (`crates/ember`,
-//! Cargo package `ember`).
+//! Pure-Rust PyTorch-replacement library for Cozy native GPU inference (`crates/strassen`,
+//! Cargo package `strassen`).
 //!
 //! Architecture invariants (Owner decisions 2026-12-06 & 2026-12-07):
-//! - **Pure library boundary**: `crates/ember` provides tensors ([`tensor`]), SM-aware ops
+//! - **Pure library boundary**: `crates/strassen` provides tensors ([`tensor`]), SM-aware ops
 //!   ([`ops`]), per-SM C-ABI sidecar CUDA kernels loaded via `dlopen` ([`kernels`], never
 //!   `include_bytes!`), `cuGraph` + `varena` VMM streaming ([`graph`]), multi-GPU NCCL Ulysses
 //!   sequence parallelism ([`dist`]), `cozytensors/1` weight layout & resolution ([`weights`]),
 //!   flow-matching schedulers ([`scheduler`]), and the [`models::DitArchitecture`] trait.
 //!   It has ZERO `executor-api`, ZERO CLI binary, and ZERO model-specific implementations.
-//! - **Bottom-layer VMM & CPU ledger (`ember::alloc`)**: `crates/varena` (`varena` / `libvarena.so`)
+//! - **Bottom-layer VMM & CPU ledger (`strassen::alloc`)**: `crates/varena` (`varena` / `libvarena.so`)
 //!   remains the shared bottom-layer VMM + CPU ledger crate underneath `calcifer`, `tensorfs`,
-//!   `llm`, and `ember`, and is re-exported here as `ember::alloc` under `#[cfg(feature = "cuda")]`
+//!   `llm`, and `strassen`, and is re-exported here as `strassen::alloc` under `#[cfg(feature = "cuda")]`
 //!   (note: `varena::ledger` becomes unconditional once `#4155` lands).
 //! - **Model separation**: Flagship model topologies & GPU runners live under `crates/models/*`
-//!   (`flux-2`, `minimax-h3`, `ltx-2-5`, `qwen-image-2`, `sdxl`) and depend only on `ember`.
+//!   (`flux-2`, `minimax-h3`, `ltx-2-5`, `qwen-image-2`, `sdxl`) and depend only on `strassen`.
 //! - **Worker separation**: The persistent `executor-api` GPU worker process lives in
-//!   `crates/cozy-runtime` (`cozy-runtime`), cleanly separated from `crates/ember` and from the
+//!   `crates/cozy-runtime` (`cozy-runtime`), cleanly separated from `crates/strassen` and from the
 //!   separate `libllama` LLM worker (`crates/llm`).
 //! - **Localized FFI**: Crate root denies `unsafe_code`; all dynamic CUDA Driver / cuBLASLt /
 //!   NCCL / sidecar C-ABI FFI is confined strictly to [`cuda_ffi`], [`nccl_ffi`], and
@@ -25,7 +25,7 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-/// Re-export of the shared bottom-layer `varena` CUDA VMM allocator crate (`ember::alloc`).
+/// Re-export of the shared bottom-layer `varena` CUDA VMM allocator crate (`strassen::alloc`).
 ///
 /// Note: `varena::ledger` becomes unconditional across CPU+CUDA builds once `#4155` lands.
 #[cfg(feature = "cuda")]
@@ -55,10 +55,10 @@ use crate::kernels::{KernelRegistry, QuantLane, SmArch};
 use crate::models::{DenoiseGeometry, DitArchitecture, ModelFamily};
 use crate::weights::CheckpointResolver;
 
-/// Crate-wide result alias for `ember`.
+/// Crate-wide result alias for `strassen`.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Typed error surface for `ember`.
+/// Typed error surface for `strassen`.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid configuration: {0}")]
