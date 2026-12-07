@@ -388,7 +388,7 @@ J '[.board.said[]? | .message] | any(test("^roomless: This computer needs [0-9.]
   || check "disk room: the render didn't say how much room this computer lacks: $(jq -c '[.board.said[]?.message]' "$OUT/room-status.json" 2> /dev/null | head -c 500)"
 # The page, open on the project: its box says so, on the canvas and opened.
 chrome=$(web_chrome)
-if [ -n "$chrome" ] && [ -x "$chrome" ] && npm install -s --prefix "$pw" playwright-core@1.55.0 > "$OUT/room-npm.log" 2>&1; then
+if [ -n "$chrome" ] && [ -x "$chrome" ] && pw=$(web_playwright core "$pw" "$OUT/room-npm.log"); then
   HOLDER=$HOME/.cozy/calcifer/calcifer.lock.holder CHROME=$chrome PLAYWRIGHT=$pw/node_modules/playwright-core SHOT=$OUT/room-page LAST_LOOK=$OUT/room-page \
     node "$here/web/room.js" "$P" roomless > "$OUT/room-page.json" 2> "$OUT/room-page.err" || code=$?
   J '.failures | length == 0' "$OUT/room-page.json" 2> /dev/null \

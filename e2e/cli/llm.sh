@@ -66,7 +66,7 @@ local cell=$1 pw=$OUT/playwright-test web=$OUT/web chrome code=0 line
 step "web-$cell: $2"
 chrome=$(web_chrome)
 [ -n "$chrome" ] && [ -x "$chrome" ] || { check "$cell: no Google Chrome on this runner (${chrome:-none})"; return; }
-npm install -s --prefix "$(web_path "$pw")" @playwright/test@1.55.0 > "$OUT/web-npm.log" 2>&1 \
+pw=$(web_playwright test "$pw" "$OUT/web-npm.log") \
   || { check "$cell: npm install @playwright/test failed: $(tail -c 300 "$OUT/web-npm.log")"; return; }
 mkdir -p "$web" && rm -f "$web/report.json"
 HOLDER=$(web_path "$HOME/.cozy/calcifer/calcifer.lock.holder") COZY=$(web_path "$COZY") CHROME=$chrome OUT=$(web_path "$OUT") ARGV_LOG=$(web_path "$OUT/argv.log") \

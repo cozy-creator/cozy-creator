@@ -1,4 +1,4 @@
-# `cargo deny check advisories` over what we ship (xs-067, cl-722): scripts/memory-safety.sh.
+# `cargo deny check advisories` over what we ship (xs-067, cl-722): scripts/advisories.sh (.github/workflows/advisories.yaml).
 [graph]
 targets = [
     "x86_64-unknown-linux-gnu",

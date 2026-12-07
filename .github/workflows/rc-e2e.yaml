@@ -1,18 +1,20 @@
 name: rc-e2e
-# Every e2e suite on the open RC's head, after merges (Paul, 11-12: "merge it in and then do the tests on the RC branch
-# itself"): an rc/* merge queue requires `build` alone. One run per RC at a time: pushes while one runs wait, and only the
-# newest waiting one runs, so a busy RC is tested about hourly, each run its newest head. macOS and Windows run on every push
-# too, in rc-os.yaml's own concurrency group (cl-1128). Nightly, master's rc-nightly.yaml dispatches both, and its
-# rc-siblings.yaml dispatches this when cozy-runtime's or packages' RC moves.
-# A red lists what merged since the last green run, here and in those two, each with its issue, to find the commit that
-# caused it (tracker cl-885).
+# Every e2e suite on the open RC's head: an rc/* merge queue requires `build` alone (Paul, 11-12), and full Linux RC
+# coverage runs nightly (rc-nightly.yaml) and on demand (workflow_dispatch / workflow_call) rather than on every RC push.
+# One run per RC at a time; macOS and Windows run in rc-os.yaml's own concurrency group (cl-1128).
+# A red lists what merged since the last green run, here and in cozy-runtime / packages, each with its issue, to find
+# the commit that caused it (tracker cl-885).
 # `skew-candidate` is the RC's cozy against the production Hub's line (tensorhub master), as the suites' Hub is tensorhub's RC.
-# On a push it runs the edge set and what changed since each shard last went green (cl-1128); a red edge shard ends the run. A
-# release's run is the release gate's, every shard. By hand: gh workflow run rc-e2e.yaml -R cozy-creator/cozy-creator --ref rc/<x.y.z>
-# [-f select='cli imports cpu model']: every shard of the suites named.
+# By hand: gh workflow run rc-e2e.yaml -R cozy-creator/cozy-creator --ref rc/<x.y.z> [-f select='cli imports cpu model']:
+# every shard of the suites named.
 on:
-  push:
-    branches: ['rc/*']
+  workflow_call:
+    inputs:
+      select:
+        description: The suites (ci/suites.toml tokens)
+        type: string
+        required: false
+        default: cli imports cpu model skew-candidate
   workflow_dispatch:
     inputs:
       select:

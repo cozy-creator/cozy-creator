@@ -214,7 +214,7 @@ row=$(pre_row "$P" made)
 began=$(date -u +%s%3N)
 # The page, open on the project: its box says so beside Render, which it presses.
 chrome=$(web_chrome)
-if [ -n "$chrome" ] && [ -x "$chrome" ] && npm install -s --prefix "$pw" playwright-core@1.55.0 > "$OUT/pre-npm.log" 2>&1; then
+if [ -n "$chrome" ] && [ -x "$chrome" ] && pw=$(web_playwright core "$pw" "$OUT/pre-npm.log"); then
   HOLDER=$HOME/.cozy/calcifer/calcifer.lock.holder CHROME=$chrome PLAYWRIGHT=$pw/node_modules/playwright-core SHOT=$OUT/pre-ready-page LAST_LOOK=$OUT/pre-ready-page \
     node "$here/web/ready.js" "$P" made 'this computer' > "$OUT/pre-ready-page.json" 2> "$OUT/pre-ready-page.err" || code=$?
   [ "$code" = 0 ] || check "prefetch ready: the page: $(jq -c '{failures, seen}' "$OUT/pre-ready-page.json" 2> /dev/null | head -c 1500) $(tail -c 400 "$OUT/pre-ready-page.err")"
