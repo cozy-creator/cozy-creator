@@ -207,6 +207,8 @@ pub type FnCozyInt8MmaSyncGemm = unsafe extern "C" fn(
     k: c_int,
     sms: c_int,
     config: c_int,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
     stream: CuStream,
 ) -> CuResult;
 
@@ -343,6 +345,7 @@ pub struct EmberElementwiseBundle {
     pub silu_mul_bf16: FnEmberSiluMulBf16,
     pub rope_4d_bf16: FnEmberRope4dBf16,
     pub flash_sdpa_bf16: FnEmberFlashSdpaBf16,
+    pub flash_sdpa_bf16_scalar: Option<FnEmberFlashSdpaBf16>,
     pub euler_step_bf16: FnEmberEulerStepBf16,
 }
 
@@ -372,6 +375,10 @@ impl EmberElementwiseBundle {
                 flash_sdpa_bf16: *lib
                     .get::<FnEmberFlashSdpaBf16>(b"ember_flash_sdpa_bf16\0")
                     .ok()?,
+                flash_sdpa_bf16_scalar: lib
+                    .get::<FnEmberFlashSdpaBf16>(b"ember_flash_sdpa_bf16_scalar\0")
+                    .ok()
+                    .map(|s| *s),
                 euler_step_bf16: *lib
                     .get::<FnEmberEulerStepBf16>(b"ember_euler_step_bf16\0")
                     .ok()?,

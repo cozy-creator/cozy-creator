@@ -21,6 +21,7 @@ ARCH="${EMBER_SM_ARCH:-89}"
 OUT_PATH=""
 NVCC="${NVCC:-nvcc}"
 COZY_RUNTIME_DIR="${COZY_RUNTIME_DIR:-}"
+CUTLASS_DIR="${CUTLASS_DIR:-}"
 ENABLE_COZY_KERNELS="${EMBER_INCLUDE_COZY_KERNELS:-auto}"
 
 usage() {
@@ -28,11 +29,12 @@ usage() {
 Usage: build_sidecar.sh [OPTIONS]
 
 Options:
-  --arch <sm80|sm86|sm89|sm90|sm100|sm120|89>   Target SM architecture (default: 89)
-  --out <PATH>                                  Output shared library path
-  --cozy-runtime-dir <DIR>                      Optional path to cozy-runtime repo for int8/rms_rope
-  --nvcc <PATH>                                 nvcc binary (default: nvcc)
-  -h, --help                                    Show this help
+  --arch <sm80|sm86|sm89|sm90|sm100|sm103|sm120|sm121|89>   Target SM architecture (default: 89)
+  --out <PATH>                                              Output shared library path
+  --cozy-runtime-dir <DIR>                                  Optional path to cozy-runtime repo for int8/rms_rope
+  --cutlass-dir <DIR>                                       Optional path to CUTLASS repo (needed for gemm_sm80.cu)
+  --nvcc <PATH>                                             nvcc binary (default: nvcc)
+  -h, --help                                                Show this help
 EOF
 }
 
@@ -49,6 +51,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --cozy-runtime-dir)
             COZY_RUNTIME_DIR="$2"
+            shift 2
+            ;;
+        --cutlass-dir)
+            CUTLASS_DIR="$2"
             shift 2
             ;;
         --nvcc)
@@ -69,10 +75,13 @@ done
 
 ARCH="${ARCH#sm}"
 ARCH="${ARCH#sm_}"
-if [[ ! "${ARCH}" =~ ^[0-9]+$ ]]; then
-    echo "error: invalid SM architecture '${ARCH}'" >&2
-    exit 2
-fi
+case "${ARCH}" in
+    80|86|89|90|100|103|120|121) ;;
+    *)
+        echo "error: unsupported SM architecture '${ARCH}' (expected 80|86|89|90|100|103|120|121)" >&2
+        exit 2
+        ;;
+esac
 
 if [[ -z "${OUT_PATH}" ]]; then
     OUT_PATH="${SCRIPT_DIR}/../target/libember_kernels_sm${ARCH}.so"
@@ -108,30 +117,58 @@ if [[ -n "${COZY_RUNTIME_DIR}" && "${ENABLE_COZY_KERNELS}" != "0" ]]; then
         echo "error: COZY_RUNTIME_DIR='${COZY_RUNTIME_DIR}' does not contain kernels/csrc" >&2
         exit 1
     fi
-    echo "[ember-kernels] compiling optional cozy-runtime int8 + rms_rope C-ABI wrappers from ${COZY_CSRC}..."
+
+    # Auto-discover CUTLASS inside cozy-runtime build tree if not passed explicitly.
+    if [[ -z "${CUTLASS_DIR}" ]]; then
+        for candidate in \
+            "${COZY_RUNTIME_DIR}/kernels/build/cutlass-"* \
+            "${COZY_RUNTIME_DIR}/third_party/cutlass" \
+            "/opt/cutlass" \
+            "/usr/local/include"; do
+            if [[ -f "${candidate}/include/cutlass/cutlass.h" ]]; then
+                CUTLASS_DIR="${candidate}"
+                break
+            fi
+        done
+    fi
+
+    echo "[ember-kernels] compiling optional cozy-runtime rms_rope + rotate C-ABI wrappers from ${COZY_CSRC}..."
     "${NVCC}" "${COMMON_FLAGS[@]}" \
+        --expt-extended-lambda \
         -I"${COZY_CSRC}" \
         -c "${COZY_CSRC}/norm/rms_rope.cu" \
         -o "${BUILD_TMP}/rms_rope.o"
     OBJS+=("${BUILD_TMP}/rms_rope.o")
 
     "${NVCC}" "${COMMON_FLAGS[@]}" \
+        --expt-relaxed-constexpr \
         -I"${COZY_CSRC}" \
+        -I"${COZY_CSRC}/gemm" \
         -c "${COZY_CSRC}/gemm/rotate.cu" \
         -o "${BUILD_TMP}/rotate.o"
     OBJS+=("${BUILD_TMP}/rotate.o")
 
-    "${NVCC}" "${COMMON_FLAGS[@]}" \
-        -I"${COZY_CSRC}" \
-        -c "${COZY_CSRC}/gemm/gemm_sm80.cu" \
-        -o "${BUILD_TMP}/gemm_sm80.o"
-    OBJS+=("${BUILD_TMP}/gemm_sm80.o")
+    if [[ -n "${CUTLASS_DIR}" && -f "${CUTLASS_DIR}/include/cutlass/cutlass.h" ]]; then
+        echo "[ember-kernels] compiling cozy-runtime int8.convrot mma.sync GEMM (CUTLASS=${CUTLASS_DIR})..."
+        "${NVCC}" "${COMMON_FLAGS[@]}" \
+            --expt-relaxed-constexpr \
+            -DCOZY_MMA_SYNC \
+            -I"${COZY_CSRC}" \
+            -I"${COZY_CSRC}/gemm" \
+            -I"${CUTLASS_DIR}/include" \
+            -I"${CUTLASS_DIR}/tools/util/include" \
+            -c "${COZY_CSRC}/gemm/gemm_sm80.cu" \
+            -o "${BUILD_TMP}/gemm_sm80.o"
+        OBJS+=("${BUILD_TMP}/gemm_sm80.o")
 
-    "${NVCC}" "${COMMON_FLAGS[@]}" \
-        -I"${COZY_CSRC}" \
-        -c "${CSRC_DIR}/ember_cozy_shim.cu" \
-        -o "${BUILD_TMP}/ember_cozy_shim.o"
-    OBJS+=("${BUILD_TMP}/ember_cozy_shim.o")
+        "${NVCC}" "${COMMON_FLAGS[@]}" \
+            -I"${COZY_CSRC}" \
+            -c "${CSRC_DIR}/ember_cozy_shim.cu" \
+            -o "${BUILD_TMP}/ember_cozy_shim.o"
+        OBJS+=("${BUILD_TMP}/ember_cozy_shim.o")
+    else
+        echo "[ember-kernels] warning: CUTLASS_DIR not found; skipping gemm_sm80.cu + ember_cozy_shim.cu (pass --cutlass-dir <DIR> to enable int8.convrot GEMM)" >&2
+    fi
 fi
 
 echo "[ember-kernels] linking ${OUT_PATH}..."

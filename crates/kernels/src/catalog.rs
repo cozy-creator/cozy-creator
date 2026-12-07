@@ -67,10 +67,10 @@ impl SmArch {
             "sm80" | "80" | "ampere" => Ok(Self::Sm80),
             "sm86" | "86" => Ok(Self::Sm86),
             "sm89" | "89" | "ada" => Ok(Self::Sm89),
-            "sm90" | "90" | "hopper" => Ok(Self::Sm90),
-            "sm100" | "100" => Ok(Self::Sm100),
-            "sm103" | "103" => Ok(Self::Sm103),
-            "sm120" | "120" | "blackwell" => Ok(Self::Sm120),
+            "sm90" | "90" | "hopper" | "h100" | "h200" => Ok(Self::Sm90),
+            "sm100" | "100" | "b200" => Ok(Self::Sm100),
+            "sm103" | "103" | "b300" => Ok(Self::Sm103),
+            "sm120" | "120" | "blackwell" | "rtx5090" => Ok(Self::Sm120),
             "sm121" | "121" => Ok(Self::Sm121),
             other => Err(Error::Config(format!(
                 "unsupported SM arch {other:?}; expected sm80|sm86|sm89|sm90|sm100|sm103|sm120|sm121"
@@ -616,5 +616,28 @@ mod tests {
                 .id,
             "attn.fa2_cudnn_sdpa"
         );
+    }
+
+    #[test]
+    fn multi_tier_sm_arches_parse_and_resolve_cleanly() {
+        let reg = KernelRegistry::native_inventory();
+        for (raw, expected) in [
+            ("sm86", SmArch::Sm86),
+            ("sm89", SmArch::Sm89),
+            ("sm90", SmArch::Sm90),
+            ("sm100", SmArch::Sm100),
+            ("b200", SmArch::Sm100),
+            ("sm103", SmArch::Sm103),
+            ("b300", SmArch::Sm103),
+            ("sm120", SmArch::Sm120),
+        ] {
+            let parsed = SmArch::parse(raw).unwrap();
+            assert_eq!(parsed, expected);
+            assert!(reg.select_linear(parsed, QuantLane::Bf16).is_ok());
+            assert!(reg.select_linear(parsed, QuantLane::Int8ConvRot).is_ok());
+            assert!(reg.select_attention(parsed, QuantLane::Bf16).is_ok());
+        }
+        assert!(SmArch::Sm100.supports_tcgen05());
+        assert!(SmArch::Sm103.supports_tcgen05());
     }
 }

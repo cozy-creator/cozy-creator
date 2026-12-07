@@ -4,9 +4,27 @@
 // when `COZY_RUNTIME_DIR` is supplied.
 
 #include <cuda_runtime.h>
+#include <cstddef>
 #include <cstdint>
 
 #include "gemm/int8.h"
+
+namespace {
+
+struct FixedWorkspace {
+    void* ptr;
+    size_t capacity;
+};
+
+void* allocate_fixed_workspace(size_t bytes, void* context) {
+    if (bytes == 0 || context == nullptr) {
+        return nullptr;
+    }
+    auto* ws = static_cast<FixedWorkspace*>(context);
+    return (ws->ptr != nullptr && bytes <= ws->capacity) ? ws->ptr : nullptr;
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -52,10 +70,13 @@ int cozy_int8_mma_sync_gemm(
     int k,
     int sms,
     int config,
+    void* workspace,
+    size_t workspace_bytes,
     cudaStream_t stream) {
-    const cozy_int8::Workspace no_ws{nullptr, nullptr};
+    FixedWorkspace fixed{workspace, workspace_bytes};
+    const cozy_int8::Workspace ws{&allocate_fixed_workspace, &fixed};
     return static_cast<int>(cozy_int8::mma_sync::gemm(
-        q, w, scales, w_scale, bias, out, ldo, out_half, m, n, k, sms, config, no_ws, stream));
+        q, w, scales, w_scale, bias, out, ldo, out_half, m, n, k, sms, config, ws, stream));
 }
 
 int cozy_int8_gemv(

@@ -13,7 +13,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use ember_dit::flux2_runner::{Flux2BenchConfig, Flux2BenchVariant};
+use ember_dit::flux2_runner::{
+    AttnBackend, BenchWeightLane, Flux2BenchConfig, Flux2BenchVariant,
+};
 use ember_dit::kernels::{
     KernelRegistry, SmArch, TARGET_BUNDLE_FOOTPRINT_MAX_MIB, TARGET_BUNDLE_FOOTPRINT_MIN_MIB,
 };
@@ -43,7 +45,11 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     store: Option<PathBuf>,
 
-    /// Use deterministic synthetic BF16 weights for `--bench-flux2` (benchmark without downloading a checkpoint).
+    /// Optional `tensorfs` CAS cache store root for resolving chunks referenced by `--store` (defaults to `TENSORFS_STORE`).
+    #[arg(long = "store-cache", value_name = "PATH")]
+    store_cache: Option<PathBuf>,
+
+    /// Use deterministic synthetic BF16/INT8 weights for `--bench-flux2` (benchmark without downloading a checkpoint).
     #[arg(long)]
     synthetic: bool,
 
@@ -51,7 +57,19 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     sidecar: Option<PathBuf>,
 
-    /// Dump final denoised latent as raw little-endian float32 values (`[img_tokens, out_channels]`) for parity comparison.
+    /// Attention backend for `--bench-flux2` (`fa2` SM80+ PTX MMA FlashAttention-2, or `scalar` FP32 reference).
+    #[arg(long = "attn-backend", default_value = "fa2")]
+    attn_backend: String,
+
+    /// Weight quantization lane for `--bench-flux2` (`auto`, `bf16`, or `int8`).
+    #[arg(long, default_value = "auto")]
+    lane: String,
+
+    /// Load real binary BF16/FP32 inputs (`latents.bin`, `txt_embeds.bin`, optional `img_ids.bin`, `txt_ids.bin`, `sigmas.bin`, `meta.json`) for numerical parity runs.
+    #[arg(long = "load-inputs", value_name = "DIR")]
+    load_inputs: Option<PathBuf>,
+
+    /// Dump final denoised latent as raw little-endian float32 values (`[img_tokens, out_channels]`) plus `<PATH>.json` stats.
     #[arg(long = "dump-latent", value_name = "PATH")]
     dump_latent: Option<PathBuf>,
 
@@ -149,6 +167,8 @@ fn run(cli: Cli) -> ember_dit::Result<()> {
 
     if cli.bench_flux2 {
         let variant = Flux2BenchVariant::parse(&cli.variant)?;
+        let attn_backend = AttnBackend::parse(&cli.attn_backend)?;
+        let weight_lane = BenchWeightLane::parse(&cli.lane)?;
         let sidecar_path = cli
             .sidecar
             .unwrap_or_else(|| resolve_default_sidecar(arch));
@@ -158,6 +178,7 @@ fn run(cli: Cli) -> ember_dit::Result<()> {
         let cfg = Flux2BenchConfig {
             variant,
             store_path: cli.store,
+            store_cache_path: cli.store_cache,
             synthetic: cli.synthetic,
             sidecar_path,
             device: cli.device,
@@ -171,6 +192,9 @@ fn run(cli: Cli) -> ember_dit::Result<()> {
             vram_limit_bytes,
             use_varena: !cli.no_varena,
             use_graphs: !cli.no_graphs,
+            attn_backend,
+            weight_lane,
+            load_inputs: cli.load_inputs,
             dump_latent: cli.dump_latent,
         };
         return run_bench_flux2(cfg, cli.json);
@@ -281,18 +305,33 @@ fn run(cli: Cli) -> ember_dit::Result<()> {
 #[cfg(feature = "cuda")]
 fn run_bench_flux2(cfg: Flux2BenchConfig, json: bool) -> ember_dit::Result<()> {
     let mut runner = ember_dit::flux2_runner::gpu::Flux2GpuRunner::build(&cfg)?;
-    let report = runner.run_benchmark(&cfg)?;
+    let mut report = runner.run_benchmark(&cfg)?;
+    // Drop the runner before sampling exit residency so `active_regions_on_exit` and
+    // `varena_leaked_pages` measure true post-teardown VMM reclamation.
+    drop(runner);
+    if cfg.use_varena
+        && let Ok(vdev) = varena::Device::open(cfg.device)
+        && let Ok(st) = vdev.stats()
+    {
+        let gran = vdev.granularity().max(1);
+        report.active_regions_on_exit = st.regions;
+        report.varena_leaked_pages = (st.resident_bytes / gran) as u64;
+    }
+    report.peak_host_rss_bytes = ember_dit::flux2_runner::read_peak_host_rss_bytes();
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         let gib = 1024.0 * 1024.0 * 1024.0;
         let mib = 1024.0 * 1024.0;
         println!(
-            "FLUX.2 GPU Benchmark: {} (SM{}, weights={}, varena={}, cuGraph={})",
+            "FLUX.2 GPU Benchmark: {} (SM{}, lane={}, attn={}, mode={}, weights={}, varena={}, cuGraph={})",
             report.variant,
             report.sm_code,
+            report.weight_lane,
+            report.attn_backend,
+            report.streaming_mode,
             if report.synthetic_weights {
-                "synthetic-bf16"
+                "synthetic"
             } else {
                 "checkpoint"
             },
@@ -310,39 +349,43 @@ fn run_bench_flux2(cfg: Flux2BenchConfig, json: bool) -> ember_dit::Result<()> {
             report.steps,
         );
         println!(
-            "Memory: weights {:.2} GiB | activations {:.1} MiB | peak VRAM {:.2} / {:.2} GiB",
+            "Memory: weights {:.2} GiB | activations {:.1} MiB | peak VRAM {:.2} / {:.2} GiB | peak RSS {:.2} GiB | cuBLASLt cached plans {}",
             report.weight_bytes as f64 / gib,
             report.activation_bytes as f64 / mib,
-            report.peak_vram_used_bytes as f64 / gib,
+            report.peak_vram_gib,
             report.total_vram_bytes as f64 / gib,
+            report.peak_host_rss_bytes as f64 / gib,
+            report.cublas_cached_plans,
         );
-        if let (Some(res), Some(filled), Some(evicts)) = (
-            report.varena_resident_bytes,
-            report.varena_filled_bytes,
-            report.varena_evictions,
-        ) {
-            println!(
-                "Varena VMM: resident {:.2} GiB | total filled {:.2} GiB | evictions {}",
-                res as f64 / gib,
-                filled as f64 / gib,
-                evicts,
-            );
-        }
         println!(
-            "Setup: {:.1} ms | Graph Capture: total {:.1} ms (double {:.2} ms/blk, single {:.2} ms/blk)",
-            report.weight_setup_ms,
-            report.graph_capture_total_ms,
+            "H2D & VMM: moved {:.2} GiB | evictions {} | prefetch_hits {} | prefetch_stall {:.2} ms | exit_regions {} | leaked_pages {}",
+            report.h2d_bytes_moved as f64 / gib,
+            report.evictions,
+            report.prefetch_hits,
+            report.prefetch_stall_ms,
+            report.active_regions_on_exit,
+            report.varena_leaked_pages,
+        );
+        println!(
+            "Init/Load: process_init {:.1} ms | disk_load {:.1} ms ({:.2} GiB, {:.2} GB/s) | initial_upload {:.1} ms | capture {:.1} ms (double {:.2}, single {:.2})",
+            report.process_init_ms,
+            report.disk_load_ms,
+            report.disk_bytes_read as f64 / gib,
+            report.disk_gbps,
+            report.initial_upload_ms,
+            report.graph_capture_ms,
             report.mean_double_block_capture_ms,
             report.mean_single_block_capture_ms,
         );
         println!(
-            "Replay: double {:.2} ms/blk | single {:.2} ms/blk | steady-state {:.1} ms/step | total {:.1} ms",
-            report.mean_double_block_replay_ms,
-            report.mean_single_block_replay_ms,
-            report.steady_state_step_ms,
+            "Replay: double {:.2} ms/blk | single {:.2} ms/blk | step0 {:.1} ms | steady {:.1} ms/step | total {:.1} ms",
+            report.mean_double_block_ms,
+            report.mean_single_block_ms,
+            report.step0_ms,
+            report.steady_step_ms,
             report.total_denoise_ms,
         );
-        println!("Per-step ms: {:?}", report.step_ms);
+        println!("Per-step ms: {:?}", report.per_step_ms);
         println!(
             "Final latent ({} elems): min={:.4} max={:.4} mean={:.6} l2={:.4} non_finite={}",
             report.latent_stats.elements,
@@ -353,7 +396,7 @@ fn run_bench_flux2(cfg: Flux2BenchConfig, json: bool) -> ember_dit::Result<()> {
             report.latent_stats.non_finite,
         );
         if let Some(ref p) = report.dumped_latent_path {
-            println!("Dumped latent f32 binary to: {p}");
+            println!("Dumped latent f32 binary to: {p} (+ {p}.json)");
         }
     }
     Ok(())

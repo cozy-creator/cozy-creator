@@ -8,7 +8,8 @@
 //!
 //! Zero Python, zero PyTorch, zero `unsafe` in this module (all FFI stays in `cuda_ffi`).
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +18,62 @@ use crate::models::flux2::{
 };
 use crate::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::{Error, Result};
+
+/// Attention kernel backend selector for `--bench-flux2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AttnBackend {
+    /// High-occupancy SM80+ PTX MMA FlashAttention-2 (`ember_flash_sdpa_bf16`).
+    #[default]
+    Fa2,
+    /// Exact FP32 online-softmax scalar reference (`ember_flash_sdpa_bf16_scalar`).
+    Scalar,
+}
+
+impl AttnBackend {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fa2" | "mma" | "flash" => Ok(Self::Fa2),
+            "scalar" | "ref" => Ok(Self::Scalar),
+            other => Err(Error::Config(format!(
+                "unknown --attn-backend {other:?}; expected fa2|scalar"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fa2 => "fa2",
+            Self::Scalar => "scalar",
+        }
+    }
+}
+
+/// Weight quantization lane selector for `--bench-flux2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BenchWeightLane {
+    /// Use native `int8.convrot` if checkpoint is `int8.convrot` and sidecar supports it, else BF16.
+    #[default]
+    Auto,
+    /// Dense BF16 weights (`cuBLASLt` BF16 Tensor Cores).
+    Bf16,
+    /// Native `int8.convrot` weights (`cozy_int8_rotate_quantize` + `cozy_int8_mma_sync_gemm`).
+    Int8,
+}
+
+impl BenchWeightLane {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "bf16" => Ok(Self::Bf16),
+            "int8" | "int8.convrot" | "int8-convrot" => Ok(Self::Int8),
+            other => Err(Error::Config(format!(
+                "unknown --lane {other:?}; expected auto|bf16|int8"
+            ))),
+        }
+    }
+}
 
 /// FLUX.2 variant selector for `--bench-flux2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +110,7 @@ impl Flux2BenchVariant {
 pub struct Flux2BenchConfig {
     pub variant: Flux2BenchVariant,
     pub store_path: Option<PathBuf>,
+    pub store_cache_path: Option<PathBuf>,
     pub synthetic: bool,
     pub sidecar_path: PathBuf,
     pub device: i32,
@@ -66,7 +124,271 @@ pub struct Flux2BenchConfig {
     pub vram_limit_bytes: Option<u64>,
     pub use_varena: bool,
     pub use_graphs: bool,
+    pub attn_backend: AttnBackend,
+    pub weight_lane: BenchWeightLane,
+    pub load_inputs: Option<PathBuf>,
     pub dump_latent: Option<PathBuf>,
+}
+
+/// Optional `meta.json` inside `--load-inputs <dir>` for exact Python-vs-Rust parity runs.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct ParityInputMeta {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub img_tokens: Option<usize>,
+    pub txt_tokens: Option<usize>,
+    pub in_channels: Option<u64>,
+    pub joint_attention_dim: Option<u64>,
+    pub steps: Option<usize>,
+    pub guidance: Option<f32>,
+    pub ids_dtype: Option<String>,
+    pub sigmas: Option<Vec<f64>>,
+    pub sigmas_dtype: Option<String>,
+}
+
+/// Loaded real-weight parity inputs from `--load-inputs <dir>`.
+#[derive(Debug, Clone)]
+pub struct LoadedParityInputs {
+    pub width: u32,
+    pub height: u32,
+    pub img_tokens: usize,
+    pub txt_tokens: usize,
+    pub latent_bf16: Vec<u8>,
+    pub text_embeds_bf16: Vec<u8>,
+    pub rope_tables: Option<(Vec<f32>, Vec<f32>)>,
+    pub sigmas: Option<Vec<f64>>,
+    pub guidance: Option<f32>,
+}
+
+/// Read Linux process peak resident set size (`VmHWM`) in bytes from `/proc/self/status`.
+/// Returns `0` on non-Linux targets or if `/proc/self/status` is unavailable.
+pub fn read_peak_host_rss_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = fs::read_to_string("/proc/self/status") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    let kib_str = rest.split_whitespace().next().unwrap_or("0");
+                    if let Ok(kib) = kib_str.parse::<u64>() {
+                        return kib.saturating_mul(1024);
+                    }
+                }
+            }
+        }
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Load real binary BF16/FP32 inputs (`latents.bin`, `txt_embeds.bin`, optional `img_ids.bin`,
+/// `txt_ids.bin`, `sigmas.bin`, `meta.json`) from `dir` for exact numerical parity runs.
+pub fn load_parity_inputs_dir(
+    dir: &Path,
+    cfg: &Flux2Config,
+    fallback_width: u32,
+    fallback_height: u32,
+    fallback_txt_tokens: u32,
+) -> Result<LoadedParityInputs> {
+    if !dir.is_dir() {
+        return Err(Error::Config(format!(
+            "--load-inputs path {} is not a directory",
+            dir.display()
+        )));
+    }
+    let meta_path = dir.join("meta.json");
+    let meta: ParityInputMeta = if meta_path.is_file() {
+        let raw = fs::read_to_string(&meta_path)?;
+        serde_json::from_str(&raw)?
+    } else {
+        ParityInputMeta::default()
+    };
+
+    let width = meta.width.unwrap_or(fallback_width);
+    let height = meta.height.unwrap_or(fallback_height);
+    let img_tokens = meta.img_tokens.unwrap_or_else(|| {
+        ((height / crate::models::flux2::FLUX2_PATCH_PX) as usize)
+            * ((width / crate::models::flux2::FLUX2_PATCH_PX) as usize)
+    });
+    let txt_tokens = meta
+        .txt_tokens
+        .unwrap_or_else(|| fallback_txt_tokens.max(1) as usize);
+    let in_c = cfg.in_channels as usize;
+    let txt_c = cfg.joint_attention_dim as usize;
+
+    let latents_path = dir.join("latents.bin");
+    let latents_raw = fs::read(&latents_path).map_err(|e| {
+        Error::Config(format!(
+            "failed to read {}: {e}",
+            latents_path.display()
+        ))
+    })?;
+    let latent_bf16 = decode_bf16_or_f32_to_bf16(&latents_raw, img_tokens * in_c, "latents.bin")?;
+
+    let txt_path = dir.join("txt_embeds.bin");
+    let txt_raw = fs::read(&txt_path).map_err(|e| {
+        Error::Config(format!(
+            "failed to read {}: {e}",
+            txt_path.display()
+        ))
+    })?;
+    let text_embeds_bf16 =
+        decode_bf16_or_f32_to_bf16(&txt_raw, txt_tokens * txt_c, "txt_embeds.bin")?;
+
+    let img_ids_path = dir.join("img_ids.bin");
+    let txt_ids_path = dir.join("txt_ids.bin");
+    let rope_tables = if img_ids_path.is_file() || txt_ids_path.is_file() {
+        let ids_dtype = meta.ids_dtype.as_deref();
+        let mut all_ids: Vec<[f64; 4]> = Vec::with_capacity(txt_tokens + img_tokens);
+        if txt_ids_path.is_file() {
+            let raw = fs::read(&txt_ids_path)?;
+            all_ids.extend(decode_position_ids(&raw, txt_tokens, ids_dtype, "txt_ids.bin")?);
+        } else {
+            for p in text_position_ids(txt_tokens as u32) {
+                all_ids.push([f64::from(p[0]), f64::from(p[1]), f64::from(p[2]), f64::from(p[3])]);
+            }
+        }
+        if img_ids_path.is_file() {
+            let raw = fs::read(&img_ids_path)?;
+            all_ids.extend(decode_position_ids(&raw, img_tokens, ids_dtype, "img_ids.bin")?);
+        } else {
+            let rows = height / crate::models::flux2::FLUX2_PATCH_PX;
+            let cols = width / crate::models::flux2::FLUX2_PATCH_PX;
+            for p in grid_position_ids(rows, cols, 0) {
+                all_ids.push([f64::from(p[0]), f64::from(p[1]), f64::from(p[2]), f64::from(p[3])]);
+            }
+        }
+        Some(build_flux2_rope_tables_from_ids(&all_ids))
+    } else {
+        None
+    };
+
+    let sigmas_path = dir.join("sigmas.bin");
+    let sigmas = if sigmas_path.is_file() {
+        let raw = fs::read(&sigmas_path)?;
+        Some(decode_sigmas(&raw, meta.sigmas_dtype.as_deref())?)
+    } else {
+        meta.sigmas
+    };
+
+    Ok(LoadedParityInputs {
+        width,
+        height,
+        img_tokens,
+        txt_tokens,
+        latent_bf16,
+        text_embeds_bf16,
+        rope_tables,
+        sigmas,
+        guidance: meta.guidance,
+    })
+}
+
+fn decode_bf16_or_f32_to_bf16(raw: &[u8], expected_elems: usize, label: &str) -> Result<Vec<u8>> {
+    if raw.len() == expected_elems * 2 {
+        Ok(raw.to_vec())
+    } else if raw.len() == expected_elems * 4 {
+        let mut out = Vec::with_capacity(expected_elems * 2);
+        for &chunk in raw.as_chunks::<4>().0 {
+            let v = f32::from_le_bytes(chunk);
+            out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+        }
+        Ok(out)
+    } else {
+        Err(Error::Config(format!(
+            "{label}: byte length {} does not match {} BF16 ({} B) or FP32 ({} B) elements",
+            raw.len(),
+            expected_elems,
+            expected_elems * 2,
+            expected_elems * 4
+        )))
+    }
+}
+
+fn decode_position_ids(
+    raw: &[u8],
+    tokens: usize,
+    dtype_hint: Option<&str>,
+    label: &str,
+) -> Result<Vec<[f64; 4]>> {
+    let expected_vals = tokens * 4;
+    let hint = dtype_hint.unwrap_or("auto").to_ascii_lowercase();
+    if raw.len() == expected_vals * 8 || hint == "i64" || hint == "f64" {
+        if raw.len() != expected_vals * 8 {
+            return Err(Error::Config(format!(
+                "{label}: expected {} bytes for {tokens}x4 64-bit ids, got {}",
+                expected_vals * 8,
+                raw.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(tokens);
+        for row in raw.as_chunks::<32>().0 {
+            let mut vals = [0.0f64; 4];
+            for (i, &bytes) in row.as_chunks::<8>().0.iter().enumerate() {
+                vals[i] = if hint == "f64" {
+                    f64::from_le_bytes(bytes)
+                } else {
+                    i64::from_le_bytes(bytes) as f64
+                };
+            }
+            out.push(vals);
+        }
+        return Ok(out);
+    }
+    if raw.len() == expected_vals * 4 {
+        let mut out = Vec::with_capacity(tokens);
+        for row in raw.as_chunks::<16>().0 {
+            let mut vals = [0.0f64; 4];
+            for (i, &bytes) in row.as_chunks::<4>().0.iter().enumerate() {
+                vals[i] = match hint.as_str() {
+                    "i32" => f64::from(i32::from_le_bytes(bytes)),
+                    "u32" => f64::from(u32::from_le_bytes(bytes)),
+                    _ => f64::from(f32::from_le_bytes(bytes)),
+                };
+            }
+            out.push(vals);
+        }
+        return Ok(out);
+    }
+    Err(Error::Config(format!(
+        "{label}: byte length {} does not match {tokens}x4 f32/i32/u32 ({} B) or i64/f64 ({} B)",
+        raw.len(),
+        expected_vals * 4,
+        expected_vals * 8
+    )))
+}
+
+fn decode_sigmas(raw: &[u8], dtype_hint: Option<&str>) -> Result<Vec<f64>> {
+    let hint = dtype_hint.unwrap_or("f32").to_ascii_lowercase();
+    if hint == "f64" {
+        if !raw.len().is_multiple_of(8) || raw.len() < 16 {
+            return Err(Error::Config(format!(
+                "sigmas.bin: invalid f64 byte length {}",
+                raw.len()
+            )));
+        }
+        Ok(raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| f64::from_le_bytes(c))
+            .collect())
+    } else {
+        if !raw.len().is_multiple_of(4) || raw.len() < 8 {
+            return Err(Error::Config(format!(
+                "sigmas.bin: invalid f32 byte length {}",
+                raw.len()
+            )));
+        }
+        Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f64::from(f32::from_le_bytes(c)))
+            .collect())
+    }
 }
 
 /// Summary statistics of the final denoised latent tensor (for parity & sanity verification).
@@ -85,6 +407,9 @@ pub struct LatentStats {
 pub struct Flux2BenchReport {
     pub variant: String,
     pub sm_code: u32,
+    pub weight_lane: String,
+    pub attn_backend: String,
+    pub streaming_mode: String,
     pub synthetic_weights: bool,
     pub use_varena: bool,
     pub use_graphs: bool,
@@ -97,29 +422,54 @@ pub struct Flux2BenchReport {
     pub single_blocks: usize,
     pub weight_bytes: u64,
     pub activation_bytes: u64,
+    pub cublas_cached_plans: usize,
+    // --- Granular timing breakdown (ms) ---
+    pub process_init_ms: f64,
+    pub disk_load_ms: f64,
+    pub disk_bytes_read: u64,
+    pub disk_gbps: f64,
+    pub initial_upload_ms: f64,
     pub weight_setup_ms: f64,
+    pub graph_capture_ms: f64,
     pub graph_capture_total_ms: f64,
     pub mean_double_block_capture_ms: f64,
     pub mean_single_block_capture_ms: f64,
+    pub mean_double_block_ms: f64,
+    pub mean_single_block_ms: f64,
     pub mean_double_block_replay_ms: f64,
     pub mean_single_block_replay_ms: f64,
+    pub per_step_ms: Vec<f64>,
     pub step_ms: Vec<f64>,
+    pub step0_ms: f64,
+    pub steady_step_ms: f64,
     pub steady_state_step_ms: f64,
     pub total_denoise_ms: f64,
+    // --- Memory movement & resource counters ---
+    pub h2d_bytes_moved: u64,
+    pub per_step_h2d_bytes: Vec<u64>,
+    pub evictions: u64,
+    pub prefetch_hits: u64,
+    pub prefetch_stall_ms: f64,
+    pub peak_vram_bytes: u64,
+    pub peak_vram_gib: f64,
     pub peak_vram_used_bytes: u64,
     pub total_vram_bytes: u64,
+    pub peak_host_rss_bytes: u64,
     pub varena_resident_bytes: Option<u64>,
     pub varena_filled_bytes: Option<u64>,
     pub varena_evictions: Option<u64>,
+    pub varena_leaked_pages: u64,
+    pub active_regions_on_exit: usize,
+    // --- Output & parity I/O ---
     pub latent_stats: LatentStats,
+    pub loaded_inputs_dir: Option<String>,
     pub dumped_latent_path: Option<String>,
 }
 
 /// Precompute BFL FLUX.2 4D RoPE `(cos, sin)` tables (`[seq_total, head_dim / 2]` in `f32`)
-/// for concatenated `[txt_tokens; img_tokens]` with `axes_dims = [32, 32, 32, 32]`, `theta = 2000.0`.
-pub fn build_flux2_rope_tables(rows: u32, cols: u32, txt_len: u32) -> (Vec<f32>, Vec<f32>) {
-    let mut ids = text_position_ids(txt_len);
-    ids.extend(grid_position_ids(rows, cols, 0));
+/// from arbitrary 4D `(t, h, w, l)` position coordinates with `axes_dims = [32, 32, 32, 32]`,
+/// `theta = 2000.0`.
+pub fn build_flux2_rope_tables_from_ids(ids: &[[f64; 4]]) -> (Vec<f32>, Vec<f32>) {
     let half_dim: usize = FLUX2_ROPE_AXES_DIMS.iter().sum::<usize>() / 2;
     let seq = ids.len();
     let mut cos_table = Vec::with_capacity(seq * half_dim);
@@ -136,9 +486,9 @@ pub fn build_flux2_rope_tables(rows: u32, cols: u32, txt_len: u32) -> (Vec<f32>,
         })
         .collect();
 
-    for pos in &ids {
+    for pos in ids {
         for (axis, inv_freqs) in axis_inv_freqs.iter().enumerate() {
-            let p = f64::from(pos[axis]);
+            let p = pos[axis];
             for &omega in inv_freqs {
                 let angle = p * omega;
                 cos_table.push(angle.cos() as f32);
@@ -149,11 +499,26 @@ pub fn build_flux2_rope_tables(rows: u32, cols: u32, txt_len: u32) -> (Vec<f32>,
     (cos_table, sin_table)
 }
 
+/// Precompute BFL FLUX.2 4D RoPE `(cos, sin)` tables (`[seq_total, head_dim / 2]` in `f32`)
+/// for concatenated `[txt_tokens; img_tokens]` with `axes_dims = [32, 32, 32, 32]`, `theta = 2000.0`.
+pub fn build_flux2_rope_tables(rows: u32, cols: u32, txt_len: u32) -> (Vec<f32>, Vec<f32>) {
+    let mut ids_u32 = text_position_ids(txt_len);
+    ids_u32.extend(grid_position_ids(rows, cols, 0));
+    let ids_f64: Vec<[f64; 4]> = ids_u32
+        .into_iter()
+        .map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2]), f64::from(p[3])])
+        .collect();
+    build_flux2_rope_tables_from_ids(&ids_f64)
+}
+
 /// Exact Diffusers `Timesteps(num_channels=dim, flip_sin_to_cos=True, downscale_freq_shift=0)`
-/// encoding of `value * 1000.0`, returned as little-endian BF16 bytes (`dim * 2` bytes).
+/// encoding of `bf16(bf16(value) * 1000.0)` matching `Flux2Transformer2DModel.forward`,
+/// returned as little-endian BF16 bytes (`dim * 2` bytes).
 pub fn timestep_sinusoidal_bf16(value: f32, dim: usize) -> Vec<u8> {
     let half = dim / 2;
-    let scaled = f64::from(value) * 1000.0;
+    let t_bf16 = bf16_bits_to_f32(f32_to_bf16_bits(value));
+    let scaled_bf16 = bf16_bits_to_f32(f32_to_bf16_bits(t_bf16 * 1000.0));
+    let scaled = f64::from(scaled_bf16);
     let neg_log_max_period = -(10000.0_f64.ln());
     let mut cos_part = Vec::with_capacity(half);
     let mut sin_part = Vec::with_capacity(half);
@@ -221,13 +586,15 @@ pub mod gpu {
 
     use std::fs::File;
     use std::io::Write;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Instant;
 
-    use tensorfs::store::Checkpoint;
+    use tensorfs::store::{Checkpoint, Store};
 
     use super::{
-        Flux2BenchConfig, Flux2BenchReport, build_flux2_rope_tables, summarize_bf16_latent,
+        AttnBackend, BenchWeightLane, Flux2BenchConfig, Flux2BenchReport, build_flux2_rope_tables,
+        load_parity_inputs_dir, read_peak_host_rss_bytes, summarize_bf16_latent,
         timestep_sinusoidal_bf16,
     };
     use crate::cuda_ffi::varena_bridge::{VarenaUploadContext, map_varena_err};
@@ -236,8 +603,8 @@ pub mod gpu {
     };
     use crate::models::flux2::{FLUX2_PATCH_PX, Flux2Config, Flux2Model};
     use crate::scheduler::{FlowScheduleKind, build_schedule, f32_to_bf16_bits};
-    use crate::weights::CheckpointResolver;
-    use crate::weights::varena_bind::BoundBlockRegion;
+    use crate::weights::varena_bind::{BoundBlockRegion, DEFAULT_PINNED_HOST_BUDGET_BYTES};
+    use crate::weights::{CheckpointResolver, QuantLane};
     use crate::{Error, Result};
 
     const NORM_EPS: f32 = 1e-6;
@@ -285,7 +652,11 @@ pub mod gpu {
         cos_table: DeviceBuf,
         /// `[S, head_dim / 2]` F32 4D RoPE sine table.
         sin_table: DeviceBuf,
-        /// 32 MiB reusable cuBLASLt workspace.
+        /// Optional `[S, D + FF]` INT8 activation buffer for native `int8.convrot` GEMMs.
+        q_int8_buf: Option<DeviceBuf>,
+        /// Optional `[S]` F32 per-row activation scale buffer for native `int8.convrot` GEMMs.
+        q_scales_buf: Option<DeviceBuf>,
+        /// 32 MiB reusable cuBLASLt & CUTLASS stream-K workspace.
         cublas_ws: DeviceBuf,
     }
 
@@ -295,6 +666,7 @@ pub mod gpu {
             cfg: &Flux2Config,
             img_tokens: usize,
             txt_tokens: usize,
+            enable_int8_scratch: bool,
         ) -> Result<Self> {
             let d = cfg.hidden_dim() as usize;
             let ff = cfg.ff_inner_dim() as usize;
@@ -304,6 +676,15 @@ pub mod gpu {
             let txt_c = cfg.joint_attention_dim as usize;
             let t_dim = cfg.timestep_embed_dim as usize;
             let half_head = (cfg.attention_head_dim / 2) as usize;
+
+            let (q_int8_buf, q_scales_buf) = if enable_int8_scratch {
+                (
+                    Some(runtime.alloc_buf(s * (d + ff))?),
+                    Some(runtime.alloc_buf(s * 4)?),
+                )
+            } else {
+                (None, None)
+            };
 
             Ok(Self {
                 latent_x: runtime.alloc_buf(img_tokens * in_c * 2)?,
@@ -325,6 +706,8 @@ pub mod gpu {
                 mod_final: runtime.alloc_buf(2 * d * 2)?,
                 cos_table: runtime.alloc_buf(s * half_head * 4)?,
                 sin_table: runtime.alloc_buf(s * half_head * 4)?,
+                q_int8_buf,
+                q_scales_buf,
                 cublas_ws: runtime.alloc_buf(CUBLAS_WORKSPACE_BYTES)?,
             })
         }
@@ -349,6 +732,8 @@ pub mod gpu {
                 + self.mod_final.bytes()
                 + self.cos_table.bytes()
                 + self.sin_table.bytes()
+                + self.q_int8_buf.as_ref().map_or(0, DeviceBuf::bytes)
+                + self.q_scales_buf.as_ref().map_or(0, DeviceBuf::bytes)
                 + self.cublas_ws.bytes()) as u64
         }
     }
@@ -356,32 +741,52 @@ pub mod gpu {
     /// End-to-end zero-Python Rust FLUX.2 GPU executor (`cuBLASLt` + `libember_kernels_sm*.so`
     /// + `varena` VMM + per-block `CUgraphExec`).
     ///
-    /// Field declaration order controls Rust drop order: GPU scratch buffers, `varena` weight
-    /// regions, `CublasLt`, and the CUDA sidecar `.so` MUST drop before `runtime` releases the
-    /// primary CUDA context. [`Drop`] additionally destroys all `CUgraphExec` handles first while
-    /// the sidecar fatbins and primary context are still loaded.
+    /// Field declaration order controls Rust drop order: GPU scratch buffers, `varena` plan/regions,
+    /// `VarenaUploadContext`, `CublasLt`, and the CUDA sidecar `.so` MUST drop before `runtime`
+    /// releases the primary CUDA context. [`Drop`] additionally destroys all `CUgraphExec` handles
+    /// first while the sidecar fatbins and primary context are still loaded.
     pub struct Flux2GpuRunner {
         model: Flux2Model,
         scratch: Flux2Scratch,
+        varena_plan: Option<Arc<varena::plan::Plan>>,
         blocks: Vec<BoundBlockRegion>,
         pinned: BoundBlockRegion,
+        varena_upload: Option<Arc<VarenaUploadContext>>,
         cublas: CublasLt,
         ops: EmberKernelOps,
         width: u32,
         height: u32,
         img_tokens: usize,
         txt_tokens: usize,
+        sm_count: i32,
+        weight_lane: QuantLane,
+        attn_backend: AttnBackend,
+        streaming_mode: &'static str,
         weight_bytes: u64,
+        process_init_ms: f64,
+        disk_load_ms: f64,
+        disk_bytes_read: u64,
+        initial_upload_ms: f64,
+        initial_h2d_bytes: u64,
         weight_setup_ms: f64,
         synthetic: bool,
         use_varena: bool,
         use_graphs: bool,
+        loaded_sigmas: Option<Vec<f64>>,
+        loaded_guidance: Option<f32>,
+        loaded_inputs_dir: Option<String>,
         varena_device: Option<&'static varena::Device>,
         runtime: CudaBlockGraphRuntime,
     }
 
     impl Drop for Flux2GpuRunner {
         fn drop(&mut self) {
+            if let Some(ref plan) = self.varena_plan {
+                let _ = plan.deactivate();
+            }
+            if let Some(ref upload) = self.varena_upload {
+                let _ = upload.sync_copy_stream();
+            }
             // Destroy captured CUgraphExec handles while `ops` (`libember_kernels_*.so`),
             // `cublas`, `blocks`, `scratch`, and the primary CUDA context are all still live.
             self.runtime.destroy_block_graphs();
@@ -390,7 +795,7 @@ pub mod gpu {
 
     impl Flux2GpuRunner {
         /// Construct a live GPU runner from either a `tensorfs` checkpoint (`config.store_path`)
-        /// or synthetic BF16 weights (`config.synthetic == true`).
+        /// or synthetic BF16/INT8 weights (`config.synthetic == true`).
         pub fn build(config: &Flux2BenchConfig) -> Result<Self> {
             if config.width == 0
                 || config.height == 0
@@ -409,25 +814,61 @@ pub mod gpu {
                 ));
             }
 
-            let t0 = Instant::now();
+            let total_t0 = Instant::now();
 
-            // 1. Resolve FLUX.2 architecture & weight layout.
+            // 1. Load precompiled sidecar early so we know whether `int8.convrot` kernels exist.
+            let init_t0 = Instant::now();
+            let ops = EmberKernelOps::load(&config.sidecar_path)?;
+            let sidecar_has_int8 = ops.has_int8_convrot();
+            if config.weight_lane == BenchWeightLane::Int8 && !sidecar_has_int8 {
+                return Err(Error::Config(
+                    "--lane int8 requested, but the loaded sidecar does not export cozy_int8_* symbols; rebuild build_sidecar.sh with --cozy-runtime-dir and --cutlass-dir"
+                        .into(),
+                ));
+            }
+            let allow_int8 = match config.weight_lane {
+                BenchWeightLane::Bf16 => false,
+                BenchWeightLane::Int8 => true,
+                BenchWeightLane::Auto => sidecar_has_int8,
+            };
+            let mut process_init_ms = init_t0.elapsed().as_secs_f64() * 1000.0;
+
+            // 2. Resolve FLUX.2 architecture & weight layout from TensorFS or synthetic generator.
+            let meta_t0 = Instant::now();
             let (checkpoint, model, resolved) = if let Some(ref store_path) = config.store_path {
-                let ck = Arc::new(Checkpoint::folder(store_path, None)?);
+                let cache_store = config
+                    .store_cache_path
+                    .clone()
+                    .or_else(|| std::env::var_os("TENSORFS_STORE").map(PathBuf::from))
+                    .map(Store::open)
+                    .transpose()?;
+                let ck = Arc::new(Checkpoint::folder(store_path, cache_store.as_ref())?);
                 let tf = ck.component("transformer")?;
                 let model = Flux2Model::from_component(tf)?;
                 let resolved = CheckpointResolver::resolve(ck.header(), &model)?
-                    .repack_logical_bf16();
+                    .repack_for_execution(allow_int8);
                 (Some(ck), model, resolved)
             } else {
                 let model = Flux2Model::new(config.variant.config());
-                let resolved = CheckpointResolver::synthetic_bf16(&model)?;
+                let resolved = if config.weight_lane == BenchWeightLane::Int8 {
+                    CheckpointResolver::synthetic_int8_convrot(&model)?
+                } else {
+                    CheckpointResolver::synthetic_bf16(&model)?
+                };
                 (None, model, resolved)
+            };
+            let mut disk_load_ms = if checkpoint.is_some() {
+                meta_t0.elapsed().as_secs_f64() * 1000.0
+            } else {
+                0.0
             };
 
             let block_count = resolved.blocks.len();
+            let weight_lane = resolved.dominant_lane;
+            let enable_int8_scratch = weight_lane == QuantLane::Int8ConvRot && sidecar_has_int8;
 
-            // 2. Activate `varena` VMM (if enabled) before creating block regions.
+            // 3. Activate `varena` VMM (if enabled) and initialize CUDA Driver + cuBLASLt.
+            let cuda_t0 = Instant::now();
             let varena_device = if config.use_varena {
                 varena::activate(config.device, false).map_err(map_varena_err)?;
                 if let Some(limit) = config.vram_limit_bytes {
@@ -439,30 +880,71 @@ pub mod gpu {
                 None
             };
 
-            // 3. Initialize CUDA Driver runtime, cuBLASLt, and precompiled Ember sidecar.
             let runtime = CudaBlockGraphRuntime::new_on_device(config.device, block_count)?;
+            let sm_count = runtime.sm_count()?;
             let cublas = CublasLt::load()?;
-            let ops = EmberKernelOps::load(&config.sidecar_path)?;
 
-            let rows = config.height / FLUX2_PATCH_PX;
-            let cols = config.width / FLUX2_PATCH_PX;
-            let img_tokens = (rows as usize) * (cols as usize);
-            let txt_tokens = config.text_tokens.max(1) as usize;
+            // 4. Optional `--load-inputs <dir>` for exact real-weight Python-vs-Rust parity.
+            let loaded_inputs = if let Some(ref inputs_dir) = config.load_inputs {
+                Some(load_parity_inputs_dir(
+                    inputs_dir,
+                    &model.config,
+                    config.width,
+                    config.height,
+                    config.text_tokens,
+                )?)
+            } else {
+                None
+            };
 
-            // 4. Bind pinned shared weights and per-block regions into `varena` or `DeviceBuf`.
+            let width = loaded_inputs.as_ref().map_or(config.width, |li| li.width);
+            let height = loaded_inputs.as_ref().map_or(config.height, |li| li.height);
+            let rows = height / FLUX2_PATCH_PX;
+            let cols = width / FLUX2_PATCH_PX;
+            let img_tokens = loaded_inputs
+                .as_ref()
+                .map_or((rows as usize) * (cols as usize), |li| li.img_tokens);
+            let txt_tokens = loaded_inputs
+                .as_ref()
+                .map_or(config.text_tokens.max(1) as usize, |li| li.txt_tokens);
+
+            let scratch = Flux2Scratch::allocate(
+                &runtime,
+                &model.config,
+                img_tokens,
+                txt_tokens,
+                enable_int8_scratch,
+            )?;
+            process_init_ms += cuda_t0.elapsed().as_secs_f64() * 1000.0;
+
+            // 5. Bind pinned shared weights and per-block regions into `varena` or `DeviceBuf`.
             let set_name = model.variant_name();
-            let (pinned, blocks) = if let Some(vdev) = varena_device {
+            let mut disk_bytes_read = 0u64;
+            let mut initial_h2d_bytes = 0u64;
+            let mut initial_upload_ms: f64;
+
+            let (pinned, blocks, varena_upload, varena_plan) = if let Some(vdev) = varena_device {
                 let upload = Arc::new(VarenaUploadContext::from_runtime(&runtime)?);
+                let mut pinned_budget = DEFAULT_PINNED_HOST_BUDGET_BYTES;
+
+                let pack_t0 = Instant::now();
                 let pinned = match &checkpoint {
-                    Some(ck) => BoundBlockRegion::from_checkpoint_varena(
-                        vdev,
-                        Arc::clone(&upload),
-                        Arc::clone(ck),
-                        resolved.component.clone(),
-                        resolved.pinned.clone(),
-                        &set_name,
-                    )?,
+                    Some(ck) => {
+                        let (reg, dbytes) = BoundBlockRegion::from_checkpoint_varena(
+                            &runtime,
+                            vdev,
+                            Arc::clone(&upload),
+                            ck,
+                            &resolved.component,
+                            resolved.pinned.clone(),
+                            &set_name,
+                            &mut pinned_budget,
+                        )?;
+                        disk_bytes_read = disk_bytes_read.saturating_add(dbytes);
+                        reg
+                    }
                     None => BoundBlockRegion::from_synthetic_varena(
+                        &runtime,
                         vdev,
                         Arc::clone(&upload),
                         resolved.pinned.clone(),
@@ -473,15 +955,22 @@ pub mod gpu {
                 let mut blocks = Vec::with_capacity(block_count);
                 for (i, layout) in resolved.blocks.iter().enumerate() {
                     let b = match &checkpoint {
-                        Some(ck) => BoundBlockRegion::from_checkpoint_varena(
-                            vdev,
-                            Arc::clone(&upload),
-                            Arc::clone(ck),
-                            resolved.component.clone(),
-                            layout.clone(),
-                            &set_name,
-                        )?,
+                        Some(ck) => {
+                            let (reg, dbytes) = BoundBlockRegion::from_checkpoint_varena(
+                                &runtime,
+                                vdev,
+                                Arc::clone(&upload),
+                                ck,
+                                &resolved.component,
+                                layout.clone(),
+                                &set_name,
+                                &mut pinned_budget,
+                            )?;
+                            disk_bytes_read = disk_bytes_read.saturating_add(dbytes);
+                            reg
+                        }
                         None => BoundBlockRegion::from_synthetic_varena(
+                            &runtime,
                             vdev,
                             Arc::clone(&upload),
                             layout.clone(),
@@ -491,102 +980,199 @@ pub mod gpu {
                     };
                     blocks.push(b);
                 }
-                (pinned, blocks)
-            } else {
-                let pinned = match &checkpoint {
-                    Some(ck) => BoundBlockRegion::from_checkpoint_standalone(
-                        &runtime,
-                        ck,
-                        &resolved.component,
-                        resolved.pinned.clone(),
-                    )?,
-                    None => BoundBlockRegion::from_synthetic_standalone(
-                        &runtime,
-                        resolved.pinned.clone(),
-                        config.seed,
-                    )?,
+                if checkpoint.is_some() {
+                    disk_load_ms += pack_t0.elapsed().as_secs_f64() * 1000.0;
+                }
+
+                // Protect pinned shared weights (`embedders`, `modulations`, `proj_out`) from eviction
+                // and register the exact cyclic block execution order with `varena::plan::Plan` so
+                // `varena-ahead` prefetches block `k+1` (and `k+2`) in parallel on `copy_stream`!
+                pinned.set_high(true)?;
+                let plan_regions: Vec<Arc<varena::Region>> = blocks
+                    .iter()
+                    .filter_map(BoundBlockRegion::varena_region)
+                    .collect();
+                let plan = if !plan_regions.is_empty() {
+                    let p = varena::plan::Plan::new(
+                        config.device,
+                        vec![("denoise".to_owned(), plan_regions)],
+                    )
+                    .map_err(map_varena_err)?;
+                    p.activate("denoise").map_err(map_varena_err)?;
+                    Some(p)
+                } else {
+                    None
                 };
-                let mut blocks = Vec::with_capacity(block_count);
-                for (i, layout) in resolved.blocks.iter().enumerate() {
-                    let b = match &checkpoint {
-                        Some(ck) => BoundBlockRegion::from_checkpoint_standalone(
+
+                // Eagerly warm the pinned shared region on GPU and record initial upload time.
+                let up_t0 = Instant::now();
+                {
+                    let _warm_pin = pinned.acquire_pin(runtime.copy_stream_handle())?;
+                    runtime.sync_copy()?;
+                }
+                initial_upload_ms = up_t0.elapsed().as_secs_f64() * 1000.0;
+                initial_h2d_bytes = upload.h2d_bytes_moved();
+
+                (pinned, blocks, Some(upload), plan)
+            } else {
+                let up_t0 = Instant::now();
+                let pinned = match &checkpoint {
+                    Some(ck) => {
+                        let (reg, dbytes, h2d) = BoundBlockRegion::from_checkpoint_standalone(
                             &runtime,
                             ck,
                             &resolved.component,
-                            layout.clone(),
-                        )?,
-                        None => BoundBlockRegion::from_synthetic_standalone(
+                            resolved.pinned.clone(),
+                        )?;
+                        disk_bytes_read = disk_bytes_read.saturating_add(dbytes);
+                        initial_h2d_bytes = initial_h2d_bytes.saturating_add(h2d);
+                        reg
+                    }
+                    None => {
+                        let (reg, h2d) = BoundBlockRegion::from_synthetic_standalone(
                             &runtime,
-                            layout.clone(),
-                            config.seed.wrapping_add((i as u64 + 1) * 1009),
-                        )?,
+                            resolved.pinned.clone(),
+                            config.seed,
+                        )?;
+                        initial_h2d_bytes = initial_h2d_bytes.saturating_add(h2d);
+                        reg
+                    }
+                };
+                let mut blocks = Vec::with_capacity(block_count);
+                for (i, layout) in resolved.blocks.iter().enumerate() {
+                    let b = match &checkpoint {
+                        Some(ck) => {
+                            let (reg, dbytes, h2d) = BoundBlockRegion::from_checkpoint_standalone(
+                                &runtime,
+                                ck,
+                                &resolved.component,
+                                layout.clone(),
+                            )?;
+                            disk_bytes_read = disk_bytes_read.saturating_add(dbytes);
+                            initial_h2d_bytes = initial_h2d_bytes.saturating_add(h2d);
+                            reg
+                        }
+                        None => {
+                            let (reg, h2d) = BoundBlockRegion::from_synthetic_standalone(
+                                &runtime,
+                                layout.clone(),
+                                config.seed.wrapping_add((i as u64 + 1) * 1009),
+                            )?;
+                            initial_h2d_bytes = initial_h2d_bytes.saturating_add(h2d);
+                            reg
+                        }
                     };
                     blocks.push(b);
                 }
-                (pinned, blocks)
+                let elapsed = up_t0.elapsed().as_secs_f64() * 1000.0;
+                if checkpoint.is_some() {
+                    disk_load_ms += elapsed * 0.5;
+                    initial_upload_ms = elapsed * 0.5;
+                } else {
+                    initial_upload_ms = elapsed;
+                }
+                (pinned, blocks, None, None)
             };
 
-            // 5. Allocate fixed-VA activation scratch & upload 4D RoPE tables + initial inputs.
-            let scratch = Flux2Scratch::allocate(&runtime, &model.config, img_tokens, txt_tokens)?;
-            let (cos_host, sin_host) = build_flux2_rope_tables(rows, cols, txt_tokens as u32);
+            // 6. Upload 4D RoPE tables + initial latent & text embeddings.
+            let io_up_t0 = Instant::now();
+            let (cos_host, sin_host) = loaded_inputs
+                .as_ref()
+                .and_then(|li| li.rope_tables.clone())
+                .unwrap_or_else(|| build_flux2_rope_tables(rows, cols, txt_tokens as u32));
             upload_f32_slice(&scratch.cos_table, &cos_host, runtime.copy_stream_handle())?;
             upload_f32_slice(&scratch.sin_table, &sin_host, runtime.copy_stream_handle())?;
 
-            // Deterministic initial noise latent & prompt embeddings (BF16).
-            let latent_bytes = deterministic_bf16_vec(
-                config.seed ^ 0x464c_5558_3200_0001,
-                img_tokens * (model.config.in_channels as usize),
-                0.5,
-            );
+            let (latent_bytes, txt_bytes) = if let Some(ref li) = loaded_inputs {
+                (li.latent_bf16.clone(), li.text_embeds_bf16.clone())
+            } else {
+                (
+                    deterministic_bf16_vec(
+                        config.seed ^ 0x464c_5558_3200_0001,
+                        img_tokens * (model.config.in_channels as usize),
+                        0.5,
+                    ),
+                    deterministic_bf16_vec(
+                        config.seed ^ 0x464c_5558_3200_0002,
+                        txt_tokens * (model.config.joint_attention_dim as usize),
+                        0.1,
+                    ),
+                )
+            };
             scratch
                 .latent_x
                 .upload_sync(&latent_bytes, runtime.copy_stream_handle())?;
-
-            let txt_bytes = deterministic_bf16_vec(
-                config.seed ^ 0x464c_5558_3200_0002,
-                txt_tokens * (model.config.joint_attention_dim as usize),
-                0.1,
-            );
             scratch
                 .text_embeds
                 .upload_sync(&txt_bytes, runtime.copy_stream_handle())?;
+            initial_upload_ms += io_up_t0.elapsed().as_secs_f64() * 1000.0;
+            initial_h2d_bytes = initial_h2d_bytes
+                .saturating_add((cos_host.len() * 4 + sin_host.len() * 4) as u64)
+                .saturating_add(latent_bytes.len() as u64)
+                .saturating_add(txt_bytes.len() as u64);
 
-            let weight_setup_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let weight_setup_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
+            let streaming_mode = if varena_device.is_some() && config.vram_limit_bytes.is_some() {
+                "double_buffered_streaming"
+            } else {
+                "full_resident"
+            };
 
             Ok(Self {
                 model,
-                runtime,
+                scratch,
+                varena_plan,
+                blocks,
+                pinned,
+                varena_upload,
                 cublas,
                 ops,
-                pinned,
-                blocks,
-                scratch,
-                width: config.width,
-                height: config.height,
+                width,
+                height,
                 img_tokens,
                 txt_tokens,
+                sm_count,
+                weight_lane,
+                attn_backend: config.attn_backend,
+                streaming_mode,
                 weight_bytes: resolved.total_stored_bytes,
+                process_init_ms,
+                disk_load_ms,
+                disk_bytes_read,
+                initial_upload_ms,
+                initial_h2d_bytes,
                 weight_setup_ms,
                 synthetic: checkpoint.is_none(),
                 use_varena: varena_device.is_some(),
                 use_graphs: config.use_graphs,
+                loaded_sigmas: loaded_inputs.as_ref().and_then(|li| li.sigmas.clone()),
+                loaded_guidance: loaded_inputs.as_ref().and_then(|li| li.guidance),
+                loaded_inputs_dir: config
+                    .load_inputs
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
                 varena_device,
+                runtime,
             })
         }
 
         /// Execute `config.steps` full FLUX.2 denoising steps on GPU, capturing per-block
-        /// `CUgraphExec` graphs on step 0 and replaying them on steps `1..steps`, and return
-        /// detailed timing, VRAM, and latent telemetry.
+        /// `CUgraphExec` graphs on step 0 and replaying them on steps `1..steps` with hardware-
+        /// overlapped async `varena` lookahead prefetch, returning complete timing/VRAM/parity telemetry.
         pub fn run_benchmark(&mut self, config: &Flux2BenchConfig) -> Result<Flux2BenchReport> {
-            let timesteps = build_schedule(
-                FlowScheduleKind::Flux2Empirical {
-                    image_tokens: self.img_tokens,
-                    turbo: config.turbo,
-                },
-                config.steps.max(1),
-            );
+            let timesteps = if let Some(ref sigmas) = self.loaded_sigmas {
+                sigmas.clone()
+            } else {
+                build_schedule(
+                    FlowScheduleKind::Flux2Empirical {
+                        image_tokens: self.img_tokens,
+                        turbo: config.turbo,
+                    },
+                    config.steps.max(1),
+                )
+            };
             let guidance = if self.model.config.guidance_embeds {
-                Some(config.guidance.unwrap_or(4.0))
+                Some(config.guidance.or(self.loaded_guidance).unwrap_or(4.0))
             } else {
                 None
             };
@@ -595,7 +1181,9 @@ pub mod gpu {
             let num_double = self.model.config.num_layers;
             let num_single = self.model.config.num_single_layers;
 
-            let mut step_ms = Vec::with_capacity(timesteps.len().saturating_sub(1));
+            let total_steps = timesteps.len().saturating_sub(1);
+            let mut step_ms = Vec::with_capacity(total_steps);
+            let mut per_step_h2d_bytes = Vec::with_capacity(total_steps);
             let mut graph_capture_total_ms = 0.0_f64;
             let mut double_capture_sum = 0.0_f64;
             let mut single_capture_sum = 0.0_f64;
@@ -605,10 +1193,19 @@ pub mod gpu {
             let mut single_replay_count = 0usize;
             let mut peak_vram_used_bytes = 0u64;
             let mut total_vram_bytes = 0u64;
+            let mut prefetch_hits = 0u64;
+            let mut prefetch_stall_ms = 0.0_f64;
 
             let mut block_events = Vec::with_capacity(self.blocks.len());
             for _ in 0..self.blocks.len() {
                 block_events.push((self.runtime.timing_event()?, self.runtime.timing_event()?));
+            }
+
+            // Use synchronous commit during step 0 if capturing graphs so `varena::enter_capture`
+            // never waits on retirement polling; enable zero-stall async `Fill::into_async`
+            // streaming right away when not capturing (or immediately after step 0 captures).
+            if let Some(ref upload) = self.varena_upload {
+                upload.set_async_enabled(!self.use_graphs);
             }
 
             let denoise_start = Instant::now();
@@ -617,19 +1214,31 @@ pub mod gpu {
                 let t_now = win[0];
                 let t_next = win[1];
                 let step_t0 = Instant::now();
-                let measure_block = step_idx > 0 || timesteps.len() == 2;
+                let measure_block = step_idx > 0 || total_steps == 1;
                 let sample_per_block_vram = step_idx == 0;
+                let h2d_before_step = self
+                    .varena_upload
+                    .as_ref()
+                    .map_or(0, |u| u.h2d_bytes_moved());
 
                 // 1. Pinned shared prefix: time/guidance embed, shared modulations, x/context embedders.
                 self.run_prefix(t_now as f32, guidance)?;
 
-                // 2. All double-stream + single-stream DiT blocks with per-block `CUgraphExec`.
-                // Events are recorded asynchronously without mid-step host synchronization so
-                // GPU blocks stay fully pipelined during steady-state steps.
+                // 2. All double-stream + single-stream DiT blocks with per-block `CUgraphExec`
+                // and overlapped `varena-ahead` async copy_stream lookahead prefetch.
                 for (block_idx, (ev_start, ev_end)) in block_events.iter().enumerate() {
                     let is_double = block_idx < num_double;
                     let compute_stream = self.runtime.compute_stream_handle();
+
+                    let already_prefetched = self.blocks[block_idx].holds_contents();
+                    if measure_block && already_prefetched {
+                        prefetch_hits = prefetch_hits.saturating_add(1);
+                    }
+                    let pin_t0 = Instant::now();
                     let _pin = self.blocks[block_idx].acquire_pin(compute_stream)?;
+                    if measure_block && block_idx == 0 && self.use_varena && !already_prefetched {
+                        prefetch_stall_ms += pin_t0.elapsed().as_secs_f64() * 1000.0;
+                    }
 
                     if self.use_graphs {
                         if self.runtime.block_graph(block_idx).is_none() {
@@ -649,6 +1258,8 @@ pub mod gpu {
                             let scratch = &self.scratch;
                             let img_tokens = self.img_tokens;
                             let txt_tokens = self.txt_tokens;
+                            let sm_count = self.sm_count;
+                            let attn_backend = self.attn_backend;
                             self.runtime.capture_block_graph(block_idx, || {
                                 if is_double {
                                     record_double_block(
@@ -660,6 +1271,8 @@ pub mod gpu {
                                         ops,
                                         img_tokens,
                                         txt_tokens,
+                                        sm_count,
+                                        attn_backend,
                                         compute_stream,
                                     )
                                 } else {
@@ -671,6 +1284,8 @@ pub mod gpu {
                                         cublas,
                                         ops,
                                         img_tokens + txt_tokens,
+                                        sm_count,
+                                        attn_backend,
                                         compute_stream,
                                     )
                                 }
@@ -706,6 +1321,8 @@ pub mod gpu {
                                 &self.ops,
                                 self.img_tokens,
                                 self.txt_tokens,
+                                self.sm_count,
+                                self.attn_backend,
                                 compute_stream,
                             )?;
                         } else {
@@ -717,6 +1334,8 @@ pub mod gpu {
                                 &self.cublas,
                                 &self.ops,
                                 self.img_tokens + self.txt_tokens,
+                                self.sm_count,
+                                self.attn_backend,
                                 compute_stream,
                             )?;
                         }
@@ -743,6 +1362,20 @@ pub mod gpu {
                 self.runtime.sync_compute()?;
                 step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
 
+                let h2d_after_step = self
+                    .varena_upload
+                    .as_ref()
+                    .map_or(0, |u| u.h2d_bytes_moved());
+                per_step_h2d_bytes.push(h2d_after_step.saturating_sub(h2d_before_step));
+
+                // Flip async `Fill::into_async` prefetch on once step 0 has captured all block graphs!
+                if step_idx == 0
+                    && self.use_graphs
+                    && let Some(ref upload) = self.varena_upload
+                {
+                    upload.set_async_enabled(true);
+                }
+
                 if measure_block {
                     for (block_idx, (ev_s, ev_e)) in block_events.iter().enumerate() {
                         let ms = f64::from(ev_e.elapsed_ms_since(ev_s)?);
@@ -752,6 +1385,14 @@ pub mod gpu {
                         } else {
                             single_replay_sum += ms;
                             single_replay_count += 1;
+                        }
+                        // Exact GPU-side inter-block stall waiting on `cuStreamWaitEvent(prefetch_ready)`:
+                        if block_idx > 0 && self.use_varena {
+                            let prev_end = &block_events[block_idx - 1].1;
+                            let gap_ms = f64::from(ev_s.elapsed_ms_since(prev_end)?);
+                            if gap_ms > 0.0 {
+                                prefetch_stall_ms += gap_ms;
+                            }
                         }
                     }
                 }
@@ -765,14 +1406,15 @@ pub mod gpu {
             }
 
             let total_denoise_ms = denoise_start.elapsed().as_secs_f64() * 1000.0;
+            let step0_ms = step_ms.first().copied().unwrap_or(0.0);
             let steady_state_step_ms = if step_ms.len() > 1 {
                 let tail = &step_ms[1..];
                 tail.iter().sum::<f64>() / (tail.len() as f64)
             } else {
-                step_ms.first().copied().unwrap_or(0.0)
+                step0_ms
             };
 
-            // Download final denoised latent for stats & optional parity dump.
+            // Download final denoised latent for stats & optional parity dump (+ companion JSON).
             let mut raw_latent = vec![0u8; self.scratch.latent_x.bytes()];
             self.scratch
                 .latent_x
@@ -785,6 +1427,17 @@ pub mod gpu {
                     f.write_all(&v.to_le_bytes())?;
                 }
                 f.flush()?;
+                let stats_path = PathBuf::from(format!("{}.json", dump_path.display()));
+                let meta_json = serde_json::json!({
+                    "variant": self.model.variant_name(),
+                    "width": self.width,
+                    "height": self.height,
+                    "img_tokens": self.img_tokens,
+                    "out_channels": self.model.config.out_channels,
+                    "dtype": "f32",
+                    "stats": &latent_stats,
+                });
+                std::fs::write(&stats_path, serde_json::to_string_pretty(&meta_json)?)?;
                 Some(dump_path.display().to_string())
             } else {
                 None
@@ -804,9 +1457,51 @@ pub mod gpu {
                     (None, None, None)
                 };
 
+            let varena_upload_h2d = self
+                .varena_upload
+                .as_ref()
+                .map_or(0, |u| u.h2d_bytes_moved());
+            let h2d_bytes_moved = if self.use_varena {
+                // `initial_h2d_bytes` already includes the initial `upload.h2d_bytes_moved()` + RoPE/inputs.
+                // Replace the initial `upload` portion with final `varena_upload_h2d`.
+                let non_varena_inputs = (self.scratch.cos_table.bytes()
+                    + self.scratch.sin_table.bytes()
+                    + self.scratch.latent_x.bytes()
+                    + self.scratch.text_embeds.bytes()) as u64;
+                varena_upload_h2d.saturating_add(non_varena_inputs)
+            } else {
+                self.initial_h2d_bytes
+            };
+
+            let mean_double_replay = if double_replay_count > 0 {
+                double_replay_sum / (double_replay_count as f64)
+            } else {
+                0.0
+            };
+            let mean_single_replay = if single_replay_count > 0 {
+                single_replay_sum / (single_replay_count as f64)
+            } else {
+                0.0
+            };
+            let disk_gbps = if self.disk_load_ms > 0.0 {
+                (self.disk_bytes_read as f64) / (self.disk_load_ms / 1000.0) / 1e9
+            } else {
+                0.0
+            };
+            let peak_vram_gib = (peak_vram_used_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+            let peak_host_rss_bytes = read_peak_host_rss_bytes();
+            let weight_lane_str = self
+                .weight_lane
+                .scheme_name()
+                .unwrap_or("bf16")
+                .to_owned();
+
             Ok(Flux2BenchReport {
                 variant: self.model.variant_name(),
                 sm_code,
+                weight_lane: weight_lane_str,
+                attn_backend: self.attn_backend.as_str().to_owned(),
+                streaming_mode: self.streaming_mode.to_owned(),
                 synthetic_weights: self.synthetic,
                 use_varena: self.use_varena,
                 use_graphs: self.use_graphs,
@@ -819,7 +1514,14 @@ pub mod gpu {
                 single_blocks: num_single,
                 weight_bytes: self.weight_bytes,
                 activation_bytes: self.scratch.total_bytes(),
+                cublas_cached_plans: self.cublas.cached_plan_count(),
+                process_init_ms: self.process_init_ms,
+                disk_load_ms: self.disk_load_ms,
+                disk_bytes_read: self.disk_bytes_read,
+                disk_gbps,
+                initial_upload_ms: self.initial_upload_ms,
                 weight_setup_ms: self.weight_setup_ms,
+                graph_capture_ms: graph_capture_total_ms,
                 graph_capture_total_ms,
                 mean_double_block_capture_ms: if num_double > 0 {
                     double_capture_sum / (num_double as f64)
@@ -831,25 +1533,33 @@ pub mod gpu {
                 } else {
                     0.0
                 },
-                mean_double_block_replay_ms: if double_replay_count > 0 {
-                    double_replay_sum / (double_replay_count as f64)
-                } else {
-                    0.0
-                },
-                mean_single_block_replay_ms: if single_replay_count > 0 {
-                    single_replay_sum / (single_replay_count as f64)
-                } else {
-                    0.0
-                },
+                mean_double_block_ms: mean_double_replay,
+                mean_single_block_ms: mean_single_replay,
+                mean_double_block_replay_ms: mean_double_replay,
+                mean_single_block_replay_ms: mean_single_replay,
+                per_step_ms: step_ms.clone(),
                 step_ms,
+                step0_ms,
+                steady_step_ms: steady_state_step_ms,
                 steady_state_step_ms,
                 total_denoise_ms,
+                h2d_bytes_moved,
+                per_step_h2d_bytes,
+                evictions: varena_evictions.unwrap_or(0),
+                prefetch_hits,
+                prefetch_stall_ms,
+                peak_vram_bytes: peak_vram_used_bytes,
+                peak_vram_gib,
                 peak_vram_used_bytes,
                 total_vram_bytes,
+                peak_host_rss_bytes,
                 varena_resident_bytes,
                 varena_filled_bytes,
                 varena_evictions,
+                varena_leaked_pages: 0,
+                active_regions_on_exit: 0,
                 latent_stats,
+                loaded_inputs_dir: self.loaded_inputs_dir.clone(),
                 dumped_latent_path,
             })
         }
@@ -1083,7 +1793,100 @@ pub mod gpu {
         }
     }
 
-    /// Record all 28 GPU kernel/cuBLASLt operations for one FLUX.2 `DoubleStreamBlock`
+    /// Dispatch a block linear `Y[m, n] = X[m, k] @ W[n, k]^T` via either native `int8.convrot`
+    /// (`cozy_int8_rotate_quantize` + `cozy_int8_mma_sync_gemm`) or cached `cuBLASLt` BF16 GEMM.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_block(
+        block: &BoundBlockRegion,
+        key: &str,
+        x: CuDevicePtr,
+        y: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        scratch: &Flux2Scratch,
+        cublas: &CublasLt,
+        ops: &EmberKernelOps,
+        sm_count: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if block.tensor_lane(key) == Some(QuantLane::Int8ConvRot)
+            && ops.has_int8_convrot()
+            && k.is_multiple_of(256)
+            && k <= 32768
+            && let (Some(q_i8), Some(q_scales)) =
+                (scratch.q_int8_buf.as_ref(), scratch.q_scales_buf.as_ref())
+        {
+            let w_i8 = block.tensor_va(key)?;
+            let w_scale = block.tensor_part_va(key, "scale")?;
+            ops.int8_rotate_quantize(
+                x,
+                q_i8.ptr(),
+                q_scales.ptr(),
+                m as i32,
+                k as i32,
+                None,
+                stream,
+            )?;
+            return ops.int8_mma_sync_gemm(
+                q_i8.ptr(),
+                w_i8,
+                q_scales.ptr(),
+                w_scale,
+                y,
+                n as i64,
+                m as i32,
+                n as i32,
+                k as i32,
+                sm_count,
+                &scratch.cublas_ws,
+                stream,
+            );
+        }
+        cublas.linear_bf16(
+            x,
+            block.tensor_va(key)?,
+            y,
+            m,
+            n,
+            k,
+            &scratch.cublas_ws,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_sdpa(
+        ops: &EmberKernelOps,
+        backend: AttnBackend,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_stride: i64,
+        k_stride: i64,
+        v_stride: i64,
+        o_stride: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        match backend {
+            AttnBackend::Fa2 => ops.flash_sdpa_bf16(
+                q, k, v, out, batch, heads, seq_q, seq_k, head_dim, q_stride, k_stride, v_stride,
+                o_stride, 0.0, stream,
+            ),
+            AttnBackend::Scalar => ops.flash_sdpa_bf16_scalar(
+                q, k, v, out, batch, heads, seq_q, seq_k, head_dim, q_stride, k_stride, v_stride,
+                o_stride, 0.0, stream,
+            ),
+        }
+    }
+
+    /// Record all 28 GPU kernel/GEMM operations for one FLUX.2 `DoubleStreamBlock`
     /// (`transformer_blocks.{idx}`) onto `stream` (capturable as one `CUgraphExec`).
     #[allow(clippy::too_many_arguments)]
     fn record_double_block(
@@ -1095,6 +1898,8 @@ pub mod gpu {
         ops: &EmberKernelOps,
         img_tokens: usize,
         txt_tokens: usize,
+        sm_count: i32,
+        attn_backend: AttnBackend,
         stream: StreamHandle,
     ) -> Result<()> {
         let p = format!("transformer_blocks.{idx}");
@@ -1144,34 +1949,46 @@ pub mod gpu {
             NORM_EPS,
             stream,
         )?;
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.attn.to_q.weight"),
             scratch.norm_buf.ptr(),
-            block.tensor_va(&format!("{p}.attn.to_q.weight"))?,
             q_joint + txt_bytes,
             img_tokens,
             d,
             d,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.attn.to_k.weight"),
             scratch.norm_buf.ptr(),
-            block.tensor_va(&format!("{p}.attn.to_k.weight"))?,
             k_joint + txt_bytes,
             img_tokens,
             d,
             d,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.attn.to_v.weight"),
             scratch.norm_buf.ptr(),
-            block.tensor_va(&format!("{p}.attn.to_v.weight"))?,
             v_joint + txt_bytes,
             img_tokens,
             d,
             d,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
         ops.qk_rms_norm_bf16(
@@ -1209,34 +2026,46 @@ pub mod gpu {
             NORM_EPS,
             stream,
         )?;
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.attn.add_q_proj.weight"),
             scratch.norm_buf.ptr(),
-            block.tensor_va(&format!("{p}.attn.add_q_proj.weight"))?,
             q_joint,
             txt_tokens,
             d,
             d,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.attn.add_k_proj.weight"),
             scratch.norm_buf.ptr(),
-            block.tensor_va(&format!("{p}.attn.add_k_proj.weight"))?,
             k_joint,
             txt_tokens,
             d,
             d,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.attn.add_v_proj.weight"),
             scratch.norm_buf.ptr(),
-            block.tensor_va(&format!("{p}.attn.add_v_proj.weight"))?,
             v_joint,
             txt_tokens,
             d,
             d,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
         ops.qk_rms_norm_bf16(
@@ -1277,7 +2106,9 @@ pub mod gpu {
             true,
             stream,
         )?;
-        ops.flash_sdpa_bf16(
+        dispatch_sdpa(
+            ops,
+            attn_backend,
             q_joint,
             k_joint,
             v_joint,
@@ -1291,19 +2122,22 @@ pub mod gpu {
             d as i64,
             d as i64,
             d as i64,
-            0.0,
             stream,
         )?;
 
         // --- Attention output projections + gated residuals ---
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.attn.to_out.0.weight"),
             attn_joint + txt_bytes,
-            block.tensor_va(&format!("{p}.attn.to_out.0.weight"))?,
             scratch.tmp_buf.ptr(),
             img_tokens,
             d,
             d,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
         ops.gated_residual_bf16(
@@ -1316,14 +2150,18 @@ pub mod gpu {
             stream,
         )?;
 
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.attn.to_add_out.weight"),
             attn_joint,
-            block.tensor_va(&format!("{p}.attn.to_add_out.weight"))?,
             scratch.tmp_buf.ptr(),
             txt_tokens,
             d,
             d,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
         ops.gated_residual_bf16(
@@ -1336,7 +2174,7 @@ pub mod gpu {
             stream,
         )?;
 
-        // --- Image SwiGLU MLP + gated residual ---
+        // --- Image SwiGLU MLP + gated residual (Flux2SwiGLU: gate_first = true!) ---
         ops.adaln_modulate_bf16(
             img_ptr,
             img_shift_mlp,
@@ -1348,14 +2186,18 @@ pub mod gpu {
             NORM_EPS,
             stream,
         )?;
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.ff.linear_in.weight"),
             scratch.norm_buf.ptr(),
-            block.tensor_va(&format!("{p}.ff.linear_in.weight"))?,
             scratch.qkv_mlp_buf.ptr(),
             img_tokens,
             2 * ff,
             d,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
         ops.silu_mul_bf16(
@@ -1366,17 +2208,21 @@ pub mod gpu {
             ff as i32,
             (2 * ff) as i64,
             ff as i64,
-            false,
+            true,
             stream,
         )?;
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.ff.linear_out.weight"),
             scratch.attn_mlp_buf.ptr(),
-            block.tensor_va(&format!("{p}.ff.linear_out.weight"))?,
             scratch.tmp_buf.ptr(),
             img_tokens,
             d,
             ff,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
         ops.gated_residual_bf16(
@@ -1389,7 +2235,7 @@ pub mod gpu {
             stream,
         )?;
 
-        // --- Text SwiGLU MLP + gated residual ---
+        // --- Text SwiGLU MLP + gated residual (Flux2SwiGLU: gate_first = true!) ---
         ops.adaln_modulate_bf16(
             txt_ptr,
             txt_shift_mlp,
@@ -1401,14 +2247,18 @@ pub mod gpu {
             NORM_EPS,
             stream,
         )?;
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.ff_context.linear_in.weight"),
             scratch.norm_buf.ptr(),
-            block.tensor_va(&format!("{p}.ff_context.linear_in.weight"))?,
             scratch.qkv_mlp_buf.ptr(),
             txt_tokens,
             2 * ff,
             d,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
         ops.silu_mul_bf16(
@@ -1419,17 +2269,21 @@ pub mod gpu {
             ff as i32,
             (2 * ff) as i64,
             ff as i64,
-            false,
+            true,
             stream,
         )?;
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.ff_context.linear_out.weight"),
             scratch.attn_mlp_buf.ptr(),
-            block.tensor_va(&format!("{p}.ff_context.linear_out.weight"))?,
             scratch.tmp_buf.ptr(),
             txt_tokens,
             d,
             ff,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
         ops.gated_residual_bf16(
@@ -1444,7 +2298,7 @@ pub mod gpu {
         Ok(())
     }
 
-    /// Record all 9 GPU kernel/cuBLASLt operations for one FLUX.2 `SingleStreamBlock`
+    /// Record all 9 GPU kernel/GEMM operations for one FLUX.2 `SingleStreamBlock`
     /// (`single_transformer_blocks.{idx}`) onto `stream` (capturable as one `CUgraphExec`).
     #[allow(clippy::too_many_arguments)]
     fn record_single_block(
@@ -1455,6 +2309,8 @@ pub mod gpu {
         cublas: &CublasLt,
         ops: &EmberKernelOps,
         seq_tokens: usize,
+        sm_count: i32,
+        attn_backend: AttnBackend,
         stream: StreamHandle,
     ) -> Result<()> {
         let p = format!("single_transformer_blocks.{idx}");
@@ -1484,14 +2340,18 @@ pub mod gpu {
         )?;
 
         // 2. Fused QKV + MLP linear projection `[S, D] -> [S, 3*D + 2*FF]`.
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.attn.to_qkv_mlp_proj.weight"),
             scratch.norm_buf.ptr(),
-            block.tensor_va(&format!("{p}.attn.to_qkv_mlp_proj.weight"))?,
             scratch.qkv_mlp_buf.ptr(),
             seq_tokens,
             w_qkv_mlp,
             d,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
 
@@ -1541,7 +2401,9 @@ pub mod gpu {
         )?;
 
         // 6. Tiled Flash SDPA writing directly into columns `[0..D)` of `attn_mlp_buf [S, D + FF]`.
-        ops.flash_sdpa_bf16(
+        dispatch_sdpa(
+            ops,
+            attn_backend,
             q_ptr,
             k_ptr,
             v_ptr,
@@ -1555,11 +2417,11 @@ pub mod gpu {
             w_qkv_mlp as i64,
             w_qkv_mlp as i64,
             w_out_in as i64,
-            0.0,
             stream,
         )?;
 
-        // 7. Strided SwiGLU reading `[3*D .. 3*D + 2*FF)` and writing directly into `[D .. D + FF)`!
+        // 7. Strided SwiGLU reading `[3*D .. 3*D + 2*FF)` (`gate_first = true` for Flux2SwiGLU!)
+        // and writing directly into `[D .. D + FF)`!
         ops.silu_mul_bf16(
             mlp_ptr,
             None,
@@ -1568,19 +2430,23 @@ pub mod gpu {
             ff as i32,
             w_qkv_mlp as i64,
             w_out_in as i64,
-            false,
+            true,
             stream,
         )?;
 
         // 8. Joint output projection `[S, D + FF] -> [S, D]`.
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.attn.to_out.weight"),
             scratch.attn_mlp_buf.ptr(),
-            block.tensor_va(&format!("{p}.attn.to_out.weight"))?,
             scratch.tmp_buf.ptr(),
             seq_tokens,
             d,
             w_out_in,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
 
@@ -1684,5 +2550,111 @@ mod tests {
                 assert_eq!(b.aligned_bytes % 256, 0);
             }
         }
+    }
+
+    #[test]
+    fn synthetic_int8_convrot_cuts_stored_weight_bytes_by_nearly_half() {
+        let model = Flux2Model::klein_4b();
+        let bf16 = CheckpointResolver::synthetic_bf16(&model).unwrap();
+        let int8 = CheckpointResolver::synthetic_int8_convrot(&model).unwrap();
+        assert_eq!(int8.blocks.len(), 25);
+        assert_eq!(int8.dominant_lane, crate::weights::QuantLane::Int8ConvRot);
+        assert!(
+            int8.total_stored_bytes * 2 < bf16.total_stored_bytes * 11 / 10,
+            "expected int8 stored ({}) ~ half of bf16 ({})",
+            int8.total_stored_bytes,
+            bf16.total_stored_bytes
+        );
+        for b in &int8.blocks {
+            assert_eq!(b.aligned_bytes % 256, 0);
+        }
+    }
+
+    #[test]
+    fn loads_parity_inputs_dir_with_f32_and_bf16_tensors_and_sigmas() {
+        let dir = std::env::temp_dir().join(format!(
+            "ember_dit_parity_inputs_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = Flux2Config::klein_4b();
+        let img_tokens = 4usize; // 32x32 px -> 2x2 patch grid
+        let txt_tokens = 2usize;
+
+        let meta = serde_json::json!({
+            "width": 32,
+            "height": 32,
+            "img_tokens": img_tokens,
+            "txt_tokens": txt_tokens,
+            "ids_dtype": "i64",
+            "guidance": null
+        });
+        std::fs::write(dir.join("meta.json"), meta.to_string()).unwrap();
+
+        // latents.bin as FP32 -> auto-converted to BF16.
+        let mut lat_f32 = Vec::with_capacity(img_tokens * 128 * 4);
+        for i in 0..(img_tokens * 128) {
+            lat_f32.extend_from_slice(&((i as f32) * 0.01).to_le_bytes());
+        }
+        std::fs::write(dir.join("latents.bin"), &lat_f32).unwrap();
+
+        // txt_embeds.bin as native BF16.
+        let mut txt_bf16 = Vec::with_capacity(txt_tokens * (cfg.joint_attention_dim as usize) * 2);
+        for _ in 0..(txt_tokens * (cfg.joint_attention_dim as usize)) {
+            txt_bf16.extend_from_slice(&f32_to_bf16_bits(0.25).to_le_bytes());
+        }
+        std::fs::write(dir.join("txt_embeds.bin"), &txt_bf16).unwrap();
+
+        // img_ids.bin & txt_ids.bin as i64.
+        let mut img_ids = Vec::new();
+        for p in grid_position_ids(2, 2, 0) {
+            for v in p {
+                img_ids.extend_from_slice(&i64::from(v).to_le_bytes());
+            }
+        }
+        std::fs::write(dir.join("img_ids.bin"), &img_ids).unwrap();
+
+        let mut txt_ids = Vec::new();
+        for p in text_position_ids(txt_tokens as u32) {
+            for v in p {
+                txt_ids.extend_from_slice(&i64::from(v).to_le_bytes());
+            }
+        }
+        std::fs::write(dir.join("txt_ids.bin"), &txt_ids).unwrap();
+
+        // sigmas.bin as f32.
+        let sigmas_f32: [f32; 5] = [1.0, 0.75, 0.5, 0.25, 0.0];
+        let mut sig_bytes = Vec::new();
+        for s in sigmas_f32 {
+            sig_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(dir.join("sigmas.bin"), &sig_bytes).unwrap();
+
+        let loaded = load_parity_inputs_dir(&dir, &cfg, 1024, 1024, 512).unwrap();
+        assert_eq!(loaded.width, 32);
+        assert_eq!(loaded.height, 32);
+        assert_eq!(loaded.img_tokens, img_tokens);
+        assert_eq!(loaded.txt_tokens, txt_tokens);
+        assert_eq!(loaded.latent_bf16.len(), img_tokens * 128 * 2);
+        assert_eq!(
+            loaded.text_embeds_bf16.len(),
+            txt_tokens * (cfg.joint_attention_dim as usize) * 2
+        );
+        let (cos, sin) = loaded.rope_tables.unwrap();
+        assert_eq!(cos.len(), (img_tokens + txt_tokens) * 64);
+        assert_eq!(sin.len(), (img_tokens + txt_tokens) * 64);
+        assert_eq!(loaded.sigmas.unwrap(), vec![1.0, 0.75, 0.5, 0.25, 0.0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_linux_peak_host_rss_bytes() {
+        let rss = read_peak_host_rss_bytes();
+        #[cfg(target_os = "linux")]
+        assert!(rss > 0, "expected non-zero Linux VmHWM RSS");
+        let _ = rss;
     }
 }

@@ -7,10 +7,11 @@
 
 #![allow(unsafe_code)]
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub use ember_kernels::abi::{
     CozyAttn4Call, CozyInt8Prologue, CuFunction, CuModule, CuResult, CuStream,
@@ -68,6 +69,12 @@ pub const CU_EVENT_DEFAULT: c_uint = 0x0;
 pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x2;
 /// `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL`.
 pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+/// `CU_MEMHOSTALLOC_PORTABLE` (page-locked host memory accessible from any CUDA context/stream).
+pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x1;
+/// `CUDA_ERROR_NOT_READY` (returned by `cuEventQuery` when work is still in flight).
+const CUDA_ERROR_NOT_READY: CuResult = 600;
+/// `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`.
+const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR`.
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR`.
@@ -82,6 +89,8 @@ type FnCuDevicePrimaryCtxRelease = unsafe extern "system" fn(CuDevice) -> CuResu
 type FnCuCtxSetCurrent = unsafe extern "system" fn(CuContext) -> CuResult;
 type FnCuMemAlloc = unsafe extern "system" fn(*mut CuDevicePtr, usize) -> CuResult;
 type FnCuMemFree = unsafe extern "system" fn(CuDevicePtr) -> CuResult;
+type FnCuMemHostAlloc = unsafe extern "system" fn(*mut *mut c_void, usize, c_uint) -> CuResult;
+type FnCuMemFreeHost = unsafe extern "system" fn(*mut c_void) -> CuResult;
 type FnCuMemGetInfo = unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult;
 type FnCuStreamCreate = unsafe extern "system" fn(*mut CuStream, c_uint) -> CuResult;
 type FnCuStreamDestroy = unsafe extern "system" fn(CuStream) -> CuResult;
@@ -89,6 +98,7 @@ type FnCuStreamSynchronize = unsafe extern "system" fn(CuStream) -> CuResult;
 type FnCuEventCreate = unsafe extern "system" fn(*mut CuEvent, c_uint) -> CuResult;
 type FnCuEventDestroy = unsafe extern "system" fn(CuEvent) -> CuResult;
 type FnCuEventRecord = unsafe extern "system" fn(CuEvent, CuStream) -> CuResult;
+type FnCuEventQuery = unsafe extern "system" fn(CuEvent) -> CuResult;
 type FnCuStreamWaitEvent = unsafe extern "system" fn(CuStream, CuEvent, c_uint) -> CuResult;
 type FnCuEventSynchronize = unsafe extern "system" fn(CuEvent) -> CuResult;
 type FnCuEventElapsedTime = unsafe extern "system" fn(*mut f32, CuEvent, CuEvent) -> CuResult;
@@ -136,6 +146,8 @@ pub struct CudaDriver {
     cu_ctx_set_current: FnCuCtxSetCurrent,
     cu_mem_alloc: FnCuMemAlloc,
     cu_mem_free: FnCuMemFree,
+    cu_mem_host_alloc: FnCuMemHostAlloc,
+    cu_mem_free_host: FnCuMemFreeHost,
     cu_mem_get_info: FnCuMemGetInfo,
     cu_stream_create: FnCuStreamCreate,
     cu_stream_destroy: FnCuStreamDestroy,
@@ -143,6 +155,7 @@ pub struct CudaDriver {
     cu_event_create: FnCuEventCreate,
     cu_event_destroy: FnCuEventDestroy,
     cu_event_record: FnCuEventRecord,
+    cu_event_query: FnCuEventQuery,
     cu_stream_wait_event: FnCuStreamWaitEvent,
     cu_event_synchronize: FnCuEventSynchronize,
     cu_event_elapsed_time: FnCuEventElapsedTime,
@@ -208,6 +221,8 @@ impl CudaDriver {
             cu_ctx_set_current: sym!(b"cuCtxSetCurrent\0", FnCuCtxSetCurrent),
             cu_mem_alloc: sym!(b"cuMemAlloc_v2\0", FnCuMemAlloc),
             cu_mem_free: sym!(b"cuMemFree_v2\0", FnCuMemFree),
+            cu_mem_host_alloc: sym!(b"cuMemHostAlloc\0", FnCuMemHostAlloc),
+            cu_mem_free_host: sym!(b"cuMemFreeHost\0", FnCuMemFreeHost),
             cu_mem_get_info: sym!(b"cuMemGetInfo_v2\0", FnCuMemGetInfo),
             cu_stream_create: sym!(b"cuStreamCreate\0", FnCuStreamCreate),
             cu_stream_destroy: sym!(b"cuStreamDestroy_v2\0", FnCuStreamDestroy),
@@ -215,6 +230,7 @@ impl CudaDriver {
             cu_event_create: sym!(b"cuEventCreate\0", FnCuEventCreate),
             cu_event_destroy: sym!(b"cuEventDestroy_v2\0", FnCuEventDestroy),
             cu_event_record: sym!(b"cuEventRecord\0", FnCuEventRecord),
+            cu_event_query: sym!(b"cuEventQuery\0", FnCuEventQuery),
             cu_stream_wait_event: sym!(b"cuStreamWaitEvent\0", FnCuStreamWaitEvent),
             cu_event_synchronize: sym!(b"cuEventSynchronize\0", FnCuEventSynchronize),
             cu_event_elapsed_time: sym!(b"cuEventElapsedTime\0", FnCuEventElapsedTime),
@@ -276,6 +292,20 @@ impl CudaDriver {
         Ok((major, minor))
     }
 
+    /// Query streaming multiprocessor (SM) count for `device`.
+    pub fn device_multiprocessor_count(&self, device: CuDevice) -> Result<c_int> {
+        let mut count: c_int = 0;
+        // SAFETY: Out-pointer is valid and driver is initialized.
+        check_cu("cuDeviceGetAttribute(MULTIPROCESSOR_COUNT)", unsafe {
+            (self.cu_device_get_attribute)(
+                &mut count,
+                CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+                device,
+            )
+        })?;
+        Ok(count)
+    }
+
     /// Retain the primary CUDA context for `device` (must be paired with `device_primary_ctx_release`).
     pub fn device_primary_ctx_retain(&self, device: CuDevice) -> Result<CuContext> {
         let mut ctx: CuContext = std::ptr::null_mut();
@@ -328,6 +358,31 @@ impl CudaDriver {
         }
         // SAFETY: Caller guarantees ownership and quiescence of `ptr`.
         check_cu("cuMemFree_v2", unsafe { (self.cu_mem_free)(ptr) })
+    }
+
+    /// Allocate `bytes` of page-locked (pinned) host memory (`cuMemHostAlloc`).
+    pub fn mem_host_alloc(&self, bytes: usize, flags: c_uint) -> Result<*mut c_void> {
+        if bytes == 0 {
+            return Ok(std::ptr::null_mut());
+        }
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `ptr` is a valid out-pointer on the active CUDA context.
+        check_cu("cuMemHostAlloc", unsafe {
+            (self.cu_mem_host_alloc)(&mut ptr, bytes, flags)
+        })?;
+        Ok(ptr)
+    }
+
+    /// Free page-locked host memory previously allocated by `mem_host_alloc` (`cuMemFreeHost`).
+    ///
+    /// # Safety
+    /// `ptr` must be a live pinned allocation from `cuMemHostAlloc` with no in-flight DMA.
+    pub unsafe fn mem_free_host(&self, ptr: *mut c_void) -> Result<()> {
+        if ptr.is_null() {
+            return Ok(());
+        }
+        // SAFETY: Caller guarantees ownership and DMA quiescence of `ptr`.
+        check_cu("cuMemFreeHost", unsafe { (self.cu_mem_free_host)(ptr) })
     }
 
     /// Query `(free_bytes, total_bytes)` on the active CUDA context (`cuMemGetInfo_v2`).
@@ -387,6 +442,21 @@ impl CudaDriver {
     pub unsafe fn event_record(&self, event: CuEvent, stream: CuStream) -> Result<()> {
         // SAFETY: Caller guarantees handle validity.
         check_cu("cuEventRecord", unsafe { (self.cu_event_record)(event, stream) })
+    }
+
+    /// # Safety
+    /// `event` must be a valid live `CUevent` on the active CUDA context.
+    pub unsafe fn event_query(&self, event: CuEvent) -> Result<bool> {
+        // SAFETY: Caller guarantees event validity.
+        let code = unsafe { (self.cu_event_query)(event) };
+        if code == 0 {
+            Ok(true)
+        } else if code == CUDA_ERROR_NOT_READY {
+            Ok(false)
+        } else {
+            check_cu("cuEventQuery", code)?;
+            Ok(false)
+        }
     }
 
     /// # Safety
@@ -745,6 +815,84 @@ impl Drop for DeviceBuf {
     }
 }
 
+/// RAII CUDA page-locked (pinned) host buffer (`cuMemHostAlloc` / `cuMemFreeHost`) for
+/// full-speed asynchronous PCIe H2D DMA overlapped with `compute_stream` kernels.
+pub struct PinnedHostBuf {
+    driver: Arc<CudaDriver>,
+    ptr: *mut u8,
+    bytes: usize,
+}
+
+// SAFETY: Page-locked host memory allocated with `CU_MEMHOSTALLOC_PORTABLE` is safely accessible
+// from any host thread and any CUDA stream.
+unsafe impl Send for PinnedHostBuf {}
+// SAFETY: Shared immutable access (`as_slice` / `as_ptr`) is thread-safe; mutation requires `&mut self`.
+unsafe impl Sync for PinnedHostBuf {}
+
+impl PinnedHostBuf {
+    /// Allocate `bytes` of portable page-locked host memory.
+    pub fn alloc(driver: Arc<CudaDriver>, bytes: usize) -> Result<Self> {
+        let raw = driver.mem_host_alloc(bytes, CU_MEMHOSTALLOC_PORTABLE)?;
+        Ok(Self {
+            driver,
+            ptr: raw.cast::<u8>(),
+            bytes,
+        })
+    }
+
+    /// Allocate `bytes` of portable page-locked host memory and zero-initialize it.
+    pub fn alloc_zeroed(driver: Arc<CudaDriver>, bytes: usize) -> Result<Self> {
+        let mut buf = Self::alloc(driver, bytes)?;
+        buf.as_mut_slice().fill(0);
+        Ok(buf)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.bytes
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        if self.bytes == 0 {
+            &[]
+        } else {
+            // SAFETY: `self.ptr` is a live `self.bytes`-byte allocation owned by `self`.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.bytes) }
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.bytes == 0 {
+            &mut []
+        } else {
+            // SAFETY: `self.ptr` is uniquely owned by `&mut self` for `self.bytes` bytes.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.bytes) }
+        }
+    }
+}
+
+impl Drop for PinnedHostBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` and is owned exclusively by `self`.
+            let _ = unsafe { self.driver.mem_free_host(self.ptr.cast()) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
 /// RAII CUDA timing event (`CU_EVENT_DEFAULT`) for accurate GPU kernel/block/step measurements.
 pub struct TimingEvent {
     driver: Arc<CudaDriver>,
@@ -886,6 +1034,16 @@ impl CudaBlockGraphRuntime {
         DeviceBuf::alloc(Arc::clone(&self.driver), bytes)
     }
 
+    /// Allocate a RAII page-locked host buffer bound to this runtime's CUDA driver.
+    pub fn alloc_pinned_host(&self, bytes: usize) -> Result<PinnedHostBuf> {
+        PinnedHostBuf::alloc(Arc::clone(&self.driver), bytes)
+    }
+
+    /// Allocate a zeroed RAII page-locked host buffer bound to this runtime's CUDA driver.
+    pub fn alloc_pinned_host_zeroed(&self, bytes: usize) -> Result<PinnedHostBuf> {
+        PinnedHostBuf::alloc_zeroed(Arc::clone(&self.driver), bytes)
+    }
+
     /// Create a timing-enabled CUDA event bound to this runtime's driver.
     pub fn timing_event(&self) -> Result<TimingEvent> {
         TimingEvent::new(Arc::clone(&self.driver))
@@ -900,6 +1058,47 @@ impl CudaBlockGraphRuntime {
     pub fn sm_code(&self) -> Result<u32> {
         let (major, minor) = self.driver.device_compute_capability(self.device)?;
         Ok((major * 10 + minor) as u32)
+    }
+
+    /// Query streaming multiprocessor (SM) count for this device.
+    pub fn sm_count(&self) -> Result<i32> {
+        self.driver.device_multiprocessor_count(self.device)
+    }
+
+    /// Record `copy_done_events[block]` on `copy_stream`.
+    pub fn record_copy_done(&self, block: usize) -> Result<()> {
+        let ev = self
+            .copy_done_event(block)
+            .ok_or_else(|| Error::Schedule(format!("copy_done_event out of range: {block}")))?;
+        // SAFETY: `ev` and `copy_stream` are live handles owned by `self`.
+        unsafe { self.driver.event_record(ev, self.copy_stream) }
+    }
+
+    /// Order `compute_stream` behind `copy_done_events[block]` on the GPU.
+    pub fn wait_copy_done_on_compute(&self, block: usize) -> Result<()> {
+        let ev = self
+            .copy_done_event(block)
+            .ok_or_else(|| Error::Schedule(format!("copy_done_event out of range: {block}")))?;
+        // SAFETY: `ev` and `compute_stream` are live handles owned by `self`.
+        unsafe { self.driver.stream_wait_event(self.compute_stream, ev) }
+    }
+
+    /// Record `compute_done_events[block]` on `compute_stream`.
+    pub fn record_compute_done(&self, block: usize) -> Result<()> {
+        let ev = self
+            .compute_done_event(block)
+            .ok_or_else(|| Error::Schedule(format!("compute_done_event out of range: {block}")))?;
+        // SAFETY: `ev` and `compute_stream` are live handles owned by `self`.
+        unsafe { self.driver.event_record(ev, self.compute_stream) }
+    }
+
+    /// Query whether `copy_done_events[block]` has already completed on the GPU.
+    pub fn is_copy_done(&self, block: usize) -> Result<bool> {
+        let ev = self
+            .copy_done_event(block)
+            .ok_or_else(|| Error::Schedule(format!("copy_done_event out of range: {block}")))?;
+        // SAFETY: `ev` is a live `CUevent` owned by `self`.
+        unsafe { self.driver.event_query(ev) }
     }
 
     /// Synchronize `compute_stream`.
@@ -1079,7 +1278,7 @@ impl Drop for CudaBlockGraphRuntime {
 
 /// NVIDIA `cudaDataType_t` numeric codes (CUDA 12/13 ABI).
 #[repr(i32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CublasDataType {
     F32 = 0,
     F16 = 2,
@@ -1090,7 +1289,7 @@ pub enum CublasDataType {
 
 /// NVIDIA `cublasComputeType_t` numeric codes (CUDA 12/13 ABI).
 #[repr(i32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CublasComputeType {
     F32 = 68,
     I32 = 70,
@@ -1180,7 +1379,36 @@ type FnCublasLtMatmul = unsafe extern "C" fn(
     CuStream,
 ) -> c_int;
 
-/// Dynamically loaded `cuBLASLt` handle for BF16/FP16/FP8/INT8 linear projections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CublasLtPlanKey {
+    a_type: CublasDataType,
+    b_type: CublasDataType,
+    out_type: CublasDataType,
+    compute_type: CublasComputeType,
+    scale_type: CublasDataType,
+    m: usize,
+    n: usize,
+    k: usize,
+    x_stride: usize,
+    w_stride: usize,
+    y_stride: usize,
+    max_workspace_bytes: usize,
+}
+
+struct CachedCublasLtPlan {
+    desc: CublasLtMatmulDesc,
+    a_layout: CublasLtMatrixLayout,
+    b_layout: CublasLtMatrixLayout,
+    c_layout: CublasLtMatrixLayout,
+    algo: Option<CublasLtMatmulAlgo>,
+}
+
+// SAFETY: Cached cuBLASLt descriptors and heuristic algorithms are immutable read-only
+// handles created on the active CUDA context and destroyed on `CublasLt::drop`.
+unsafe impl Send for CachedCublasLtPlan {}
+
+/// Dynamically loaded `cuBLASLt` handle for BF16/FP16/FP8/INT8 linear projections with
+/// per-shape descriptor & heuristic caching (`HashMap<CublasLtPlanKey, CachedCublasLtPlan>`).
 pub struct CublasLt {
     _lib: Library,
     handle: CublasLtHandle,
@@ -1195,6 +1423,7 @@ pub struct CublasLt {
     pref_set_attr: FnCublasLtMatmulPreferenceSetAttribute,
     algo_get_heuristic: FnCublasLtMatmulAlgoGetHeuristic,
     matmul: FnCublasLtMatmul,
+    plan_cache: Mutex<HashMap<CublasLtPlanKey, CachedCublasLtPlan>>,
 }
 
 impl CublasLt {
@@ -1280,11 +1509,20 @@ impl CublasLt {
             pref_set_attr,
             algo_get_heuristic,
             matmul,
+            plan_cache: Mutex::new(HashMap::new()),
         })
     }
 
     pub fn raw(&self) -> CublasLtHandle {
         self.handle
+    }
+
+    /// Number of unique `(dtype, M, N, K, strides, workspace)` cuBLASLt plans currently cached.
+    pub fn cached_plan_count(&self) -> usize {
+        self.plan_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Row-major BF16 linear projection `Y[M, N] = X[M, K] @ W[N, K]^T` using FP32 accumulation
@@ -1452,7 +1690,87 @@ impl CublasLt {
             )));
         }
 
-        // RAII cleanup guards for descriptors so error paths never leak cuBLASLt metadata.
+        let ws_ptr = if workspace.bytes() > 0 {
+            workspace.ptr() as *mut c_void
+        } else {
+            std::ptr::null_mut()
+        };
+        let alpha_f32: f32 = 1.0;
+        let beta_f32: f32 = 0.0;
+        let alpha_i32: i32 = 1;
+        let beta_i32: i32 = 0;
+        let (alpha_ptr, beta_ptr): (*const c_void, *const c_void) = match compute_type {
+            CublasComputeType::F32 => (
+                (&alpha_f32 as *const f32).cast(),
+                (&beta_f32 as *const f32).cast(),
+            ),
+            CublasComputeType::I32 => (
+                (&alpha_i32 as *const i32).cast(),
+                (&beta_i32 as *const i32).cast(),
+            ),
+        };
+
+        // Fast cached path for dense BF16/FP16/INT8 GEMMs (no dynamic per-call FP8 scale ptrs).
+        if a_scale_ptr.is_none() && b_scale_ptr.is_none() {
+            let key = CublasLtPlanKey {
+                a_type,
+                b_type,
+                out_type,
+                compute_type,
+                scale_type,
+                m,
+                n,
+                k,
+                x_stride,
+                w_stride,
+                y_stride,
+                max_workspace_bytes: workspace.bytes(),
+            };
+            let (desc, a_layout, b_layout, c_layout, algo) = {
+                let mut cache = self.plan_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(plan) = cache.get(&key) {
+                    (plan.desc, plan.a_layout, plan.b_layout, plan.c_layout, plan.algo)
+                } else {
+                    let plan = self.build_cached_plan(key)?;
+                    let tup = (
+                        plan.desc,
+                        plan.a_layout,
+                        plan.b_layout,
+                        plan.c_layout,
+                        plan.algo,
+                    );
+                    cache.insert(key, plan);
+                    tup
+                }
+            };
+            let algo_ptr = algo
+                .as_ref()
+                .map_or(std::ptr::null(), |a| a as *const CublasLtMatmulAlgo);
+            // SAFETY: Cached descriptors and layouts live until `CublasLt::drop`; device pointers,
+            // workspace, and stream are valid per caller contract.
+            return check_cublas("cublasLtMatmul", unsafe {
+                (self.matmul)(
+                    self.handle,
+                    desc,
+                    alpha_ptr,
+                    w as *const c_void,
+                    a_layout,
+                    x as *const c_void,
+                    b_layout,
+                    beta_ptr,
+                    y as *const c_void,
+                    c_layout,
+                    y as *mut c_void,
+                    c_layout,
+                    algo_ptr,
+                    ws_ptr,
+                    workspace.bytes(),
+                    stream.raw(),
+                )
+            });
+        }
+
+        // Uncached path when per-call FP8 A/B scale pointers are supplied.
         struct Guard<T: Copy> {
             raw: T,
             destroy: unsafe extern "C" fn(T) -> c_int,
@@ -1520,10 +1838,6 @@ impl CublasLt {
             })?;
         }
 
-        // Column-major matrix layouts:
-        //   A_col = W^T: rows = K, cols = N, ld = w_stride (transposed -> op(A) is [N, K])
-        //   B_col = X^T: rows = K, cols = M, ld = x_stride (non-transposed -> op(B) is [K, M])
-        //   C_col = D_col = Y^T: rows = N, cols = M, ld = y_stride
         let mut a_layout: CublasLtMatrixLayout = std::ptr::null_mut();
         // SAFETY: Valid layout parameters.
         check_cublas("cublasLtMatrixLayoutCreate(A)", unsafe {
@@ -1615,26 +1929,6 @@ impl CublasLt {
             std::ptr::null()
         };
 
-        let alpha_f32: f32 = 1.0;
-        let beta_f32: f32 = 0.0;
-        let alpha_i32: i32 = 1;
-        let beta_i32: i32 = 0;
-        let (alpha_ptr, beta_ptr): (*const c_void, *const c_void) = match compute_type {
-            CublasComputeType::F32 => (
-                (&alpha_f32 as *const f32).cast(),
-                (&beta_f32 as *const f32).cast(),
-            ),
-            CublasComputeType::I32 => (
-                (&alpha_i32 as *const i32).cast(),
-                (&beta_i32 as *const i32).cast(),
-            ),
-        };
-        let ws_ptr = if workspace.bytes() > 0 {
-            workspace.ptr() as *mut c_void
-        } else {
-            std::ptr::null_mut()
-        };
-
         // SAFETY: All device pointers, matrix dimensions, layouts, workspace, and stream are valid.
         check_cublas("cublasLtMatmul", unsafe {
             (self.matmul)(
@@ -1657,10 +1951,179 @@ impl CublasLt {
             )
         })
     }
+
+    fn build_cached_plan(&self, key: CublasLtPlanKey) -> Result<CachedCublasLtPlan> {
+        let mut desc: CublasLtMatmulDesc = std::ptr::null_mut();
+        // SAFETY: Valid out-pointer and ABI enum codes.
+        check_cublas("cublasLtMatmulDescCreate", unsafe {
+            (self.desc_create)(&mut desc, key.compute_type as c_int, key.scale_type as c_int)
+        })?;
+        let cleanup_desc = |d: CublasLtMatmulDesc| {
+            if !d.is_null() {
+                // SAFETY: Created above by `desc_create`.
+                let _ = unsafe { (self.desc_destroy)(d) };
+            }
+        };
+        let cleanup_layout = |l: CublasLtMatrixLayout| {
+            if !l.is_null() {
+                // SAFETY: Created above by `layout_create`.
+                let _ = unsafe { (self.layout_destroy)(l) };
+            }
+        };
+
+        let trans_a: c_int = CUBLAS_OP_T;
+        let trans_b: c_int = CUBLAS_OP_N;
+        let set_res = (|| {
+            // SAFETY: Setting TRANSA=T, TRANSB=N for column-major `(W @ X^T) = Y^T`.
+            check_cublas("cublasLtMatmulDescSetAttribute(TRANSA)", unsafe {
+                (self.desc_set_attr)(
+                    desc,
+                    CUBLASLT_MATMUL_DESC_TRANSA,
+                    (&trans_a as *const c_int).cast(),
+                    std::mem::size_of::<c_int>(),
+                )
+            })?;
+            // SAFETY: Setting TRANSB=N.
+            check_cublas("cublasLtMatmulDescSetAttribute(TRANSB)", unsafe {
+                (self.desc_set_attr)(
+                    desc,
+                    CUBLASLT_MATMUL_DESC_TRANSB,
+                    (&trans_b as *const c_int).cast(),
+                    std::mem::size_of::<c_int>(),
+                )
+            })
+        })();
+        if let Err(err) = set_res {
+            cleanup_desc(desc);
+            return Err(err);
+        }
+
+        let mut a_layout: CublasLtMatrixLayout = std::ptr::null_mut();
+        let mut b_layout: CublasLtMatrixLayout = std::ptr::null_mut();
+        let mut c_layout: CublasLtMatrixLayout = std::ptr::null_mut();
+        let layouts_res = (|| {
+            // SAFETY: Valid layout parameters for A_col = W^T [K, N].
+            check_cublas("cublasLtMatrixLayoutCreate(A)", unsafe {
+                (self.layout_create)(
+                    &mut a_layout,
+                    key.a_type as c_int,
+                    key.k as u64,
+                    key.n as u64,
+                    key.w_stride as i64,
+                )
+            })?;
+            // SAFETY: Valid layout parameters for B_col = X^T [K, M].
+            check_cublas("cublasLtMatrixLayoutCreate(B)", unsafe {
+                (self.layout_create)(
+                    &mut b_layout,
+                    key.b_type as c_int,
+                    key.k as u64,
+                    key.m as u64,
+                    key.x_stride as i64,
+                )
+            })?;
+            // SAFETY: Valid layout parameters for C_col = D_col = Y^T [N, M].
+            check_cublas("cublasLtMatrixLayoutCreate(C)", unsafe {
+                (self.layout_create)(
+                    &mut c_layout,
+                    key.out_type as c_int,
+                    key.n as u64,
+                    key.m as u64,
+                    key.y_stride as i64,
+                )
+            })
+        })();
+        if let Err(err) = layouts_res {
+            cleanup_layout(c_layout);
+            cleanup_layout(b_layout);
+            cleanup_layout(a_layout);
+            cleanup_desc(desc);
+            return Err(err);
+        }
+
+        let mut pref: CublasLtMatmulPreference = std::ptr::null_mut();
+        let mut heuristic = CublasLtMatmulHeuristicResult::default();
+        let mut returned_count: c_int = 0;
+        let heur_res = (|| {
+            // SAFETY: Valid preference out-pointer.
+            check_cublas("cublasLtMatmulPreferenceCreate", unsafe {
+                (self.pref_create)(&mut pref)
+            })?;
+            let max_ws = key.max_workspace_bytes as u64;
+            // SAFETY: `max_ws` is a valid u64 workspace byte limit.
+            check_cublas("cublasLtMatmulPreferenceSetAttribute(MAX_WORKSPACE)", unsafe {
+                (self.pref_set_attr)(
+                    pref,
+                    CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                    (&max_ws as *const u64).cast(),
+                    std::mem::size_of::<u64>(),
+                )
+            })?;
+            // SAFETY: All descriptors and heuristic out-buffer are valid.
+            check_cublas("cublasLtMatmulAlgoGetHeuristic", unsafe {
+                (self.algo_get_heuristic)(
+                    self.handle,
+                    desc,
+                    a_layout,
+                    b_layout,
+                    c_layout,
+                    c_layout,
+                    pref,
+                    1,
+                    &mut heuristic,
+                    &mut returned_count,
+                )
+            })
+        })();
+        if !pref.is_null() {
+            // SAFETY: `pref` was created by `pref_create` above.
+            let _ = unsafe { (self.pref_destroy)(pref) };
+        }
+        if let Err(err) = heur_res {
+            cleanup_layout(c_layout);
+            cleanup_layout(b_layout);
+            cleanup_layout(a_layout);
+            cleanup_desc(desc);
+            return Err(err);
+        }
+
+        let algo = if returned_count > 0 && heuristic.state == 0 {
+            Some(heuristic.algo)
+        } else {
+            None
+        };
+        Ok(CachedCublasLtPlan {
+            desc,
+            a_layout,
+            b_layout,
+            c_layout,
+            algo,
+        })
+    }
 }
 
 impl Drop for CublasLt {
     fn drop(&mut self) {
+        if let Ok(mut cache) = self.plan_cache.lock() {
+            for (_, plan) in cache.drain() {
+                if !plan.c_layout.is_null() {
+                    // SAFETY: Created by `layout_create` and owned by `self.plan_cache`.
+                    let _ = unsafe { (self.layout_destroy)(plan.c_layout) };
+                }
+                if !plan.b_layout.is_null() {
+                    // SAFETY: Created by `layout_create` and owned by `self.plan_cache`.
+                    let _ = unsafe { (self.layout_destroy)(plan.b_layout) };
+                }
+                if !plan.a_layout.is_null() {
+                    // SAFETY: Created by `layout_create` and owned by `self.plan_cache`.
+                    let _ = unsafe { (self.layout_destroy)(plan.a_layout) };
+                }
+                if !plan.desc.is_null() {
+                    // SAFETY: Created by `desc_create` and owned by `self.plan_cache`.
+                    let _ = unsafe { (self.desc_destroy)(plan.desc) };
+                }
+            }
+        }
         if !self.handle.is_null() {
             // SAFETY: `self.handle` was created by `cublasLtCreate` and is destroyed once here.
             let _ = unsafe { (self.destroy)(self.handle) };
@@ -1673,9 +2136,9 @@ impl Drop for CublasLt {
 // Safe wrapper around precompiled `libember_kernels_sm{arch}.so` elementwise ops
 // ============================================================================
 
-/// Safe Rust handle around a loaded `libember_kernels_sm{arch}.so` sidecar for BF16 DiT ops.
+/// Safe Rust handle around a loaded `libember_kernels_sm{arch}.so` sidecar for BF16 & INT8 DiT ops.
 pub struct EmberKernelOps {
-    _sidecar: KernelSidecarBundle,
+    sidecar: KernelSidecarBundle,
     ew: EmberElementwiseBundle,
 }
 
@@ -1684,10 +2147,12 @@ impl EmberKernelOps {
     pub fn load(path: &Path) -> Result<Self> {
         let sidecar = KernelSidecarBundle::load(path)?;
         let ew = sidecar.require_elementwise()?;
-        Ok(Self {
-            _sidecar: sidecar,
-            ew,
-        })
+        Ok(Self { sidecar, ew })
+    }
+
+    /// Whether the loaded sidecar exports `cozy_int8_rotate_quantize` + `cozy_int8_mma_sync_gemm`.
+    pub fn has_int8_convrot(&self) -> bool {
+        self.sidecar.int8_rotate_quantize.is_some() && self.sidecar.int8_mma_sync_gemm.is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1920,6 +2385,131 @@ impl EmberKernelOps {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_sdpa_bf16_scalar(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self
+            .ew
+            .flash_sdpa_bf16_scalar
+            .unwrap_or(self.ew.flash_sdpa_bf16);
+        // SAFETY: Caller supplies valid Q/K/V/O device buffers matching sequence lengths & strides.
+        check_cu("ember_flash_sdpa_bf16_scalar", unsafe {
+            func(
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                scale,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Quantize BF16 activations `[m, k]` via ConvRot-256 Hadamard into INT8 `q` + per-row f32 `scales`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn int8_rotate_quantize(
+        &self,
+        x: CuDevicePtr,
+        q: CuDevicePtr,
+        scales: CuDevicePtr,
+        m: i32,
+        k: i32,
+        prologue: Option<&CozyInt8Prologue>,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.int8_rotate_quantize.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export cozy_int8_rotate_quantize; rebuild with COZY_RUNTIME_DIR + CUTLASS_DIR"
+                    .into(),
+            )
+        })?;
+        let prologue_ptr = prologue.map_or(std::ptr::null(), |p| p as *const CozyInt8Prologue);
+        // SAFETY: Caller supplies valid device pointers matching `(m, k)` on `stream`.
+        check_cu("cozy_int8_rotate_quantize", unsafe {
+            func(
+                x as *const c_void,
+                false,
+                q as *mut i8,
+                scales as *mut f32,
+                m,
+                k,
+                prologue_ptr,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Execute `cozy-runtime` SM80+ `int8.convrot` MMA GEMM `out[m, n] = (q @ w^T) * scales * w_scale`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn int8_mma_sync_gemm(
+        &self,
+        q: CuDevicePtr,
+        w: CuDevicePtr,
+        scales: CuDevicePtr,
+        w_scale: CuDevicePtr,
+        out: CuDevicePtr,
+        ldo: i64,
+        m: i32,
+        n: i32,
+        k: i32,
+        sms: i32,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.int8_mma_sync_gemm.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export cozy_int8_mma_sync_gemm; rebuild with COZY_RUNTIME_DIR + CUTLASS_DIR"
+                    .into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid INT8/F32/BF16 device pointers, workspace, and live stream.
+        check_cu("cozy_int8_mma_sync_gemm", unsafe {
+            func(
+                q as *const i8,
+                w as *const i8,
+                scales as *const f32,
+                w_scale as *const f32,
+                std::ptr::null(),
+                out as *mut c_void,
+                ldo,
+                false,
+                m,
+                n,
+                k,
+                sms,
+                -1,
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
+                stream.raw(),
+            )
+        })
+    }
+
     pub fn euler_step_bf16(
         &self,
         x: CuDevicePtr,
@@ -1947,24 +2537,48 @@ impl EmberKernelOps {
 
 /// Safe helpers around `varena`'s unsafe stream-ordering and fill-commit transitions.
 pub mod varena_bridge {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::{
         CU_STREAM_NON_BLOCKING, CuContext, CuDevicePtr, CuStream, CudaBlockGraphRuntime,
-        CudaDriver, StreamHandle,
+        CudaDriver, PinnedHostBuf, StreamHandle,
     };
     use crate::{Error, Result};
+
+    const PAGEABLE_STAGING_BYTES: usize = 32 * 1024 * 1024;
+
+    /// Retained host/stream custody for an in-flight `varena::Fill::into_async` DMA transfer.
+    struct RetainedAsyncFill {
+        _pinned: Vec<Arc<PinnedHostBuf>>,
+        _upload: Arc<VarenaUploadContext>,
+    }
+
+    // SAFETY: `RetainedAsyncFill::retire` runs only after `varena` has proven every producer
+    // stream event complete; dropping `Arc<PinnedHostBuf>` and `Arc<VarenaUploadContext>`
+    // requires no CUDA wait or GIL and immediately releases custody.
+    unsafe impl varena::FillResource for RetainedAsyncFill {
+        fn retire(&mut self) -> varena::Result<varena::FillRetirement> {
+            self._pinned.clear();
+            Ok(varena::FillRetirement::Complete)
+        }
+    }
 
     /// Thread-safe CUDA upload context owned by `varena::Source` implementations.
     ///
     /// Binds the device's primary CUDA context on whichever thread (`main` or `varena-ahead-*`)
-    /// executes `Source::fill`, serializes copies on its dedicated non-blocking stream, and
-    /// synchronizes before `commit_completed`.
+    /// executes `Source::fill`, queues full-speed pinned PCIe DMA onto a dedicated non-blocking
+    /// `copy_stream`, and supports both synchronous capture-safe commits (`commit_completed`) and
+    /// zero-stall hardware-event-ordered asynchronous fills (`Fill::into_async` + `publish` /
+    /// `publish_to`).
     pub struct VarenaUploadContext {
         driver: Arc<CudaDriver>,
         context: CuContext,
         copy_stream: CuStream,
         lock: Mutex<()>,
+        staging: Mutex<Option<PinnedHostBuf>>,
+        async_enabled: AtomicBool,
+        h2d_bytes_moved: AtomicU64,
     }
 
     // SAFETY: All CUDA calls on `copy_stream` are serialized by `self.lock` after binding
@@ -1980,12 +2594,387 @@ pub mod varena_bridge {
             // SAFETY: `context` is the live primary context retained by `runtime`.
             unsafe { driver.ctx_set_current(context) }?;
             let copy_stream = driver.stream_create(CU_STREAM_NON_BLOCKING)?;
+            let staging = PinnedHostBuf::alloc(Arc::clone(&driver), PAGEABLE_STAGING_BYTES).ok();
             Ok(Self {
                 driver,
                 context,
                 copy_stream,
                 lock: Mutex::new(()),
+                staging: Mutex::new(staging),
+                async_enabled: AtomicBool::new(false),
+                h2d_bytes_moved: AtomicU64::new(0),
             })
+        }
+
+        /// Toggle asynchronous `varena::Fill::into_async` publishing (disable during step 0 CUDA
+        /// graph capture so `enter_capture` never waits on retirement polling, enable on steady-state
+        /// replay steps for 100% hardware-overlapped PCIe DMA!).
+        pub fn set_async_enabled(&self, enabled: bool) {
+            self.async_enabled.store(enabled, Ordering::Release);
+        }
+
+        pub fn is_async_enabled(&self) -> bool {
+            self.async_enabled.load(Ordering::Acquire)
+        }
+
+        /// Total H2D bytes transferred through this upload context.
+        pub fn h2d_bytes_moved(&self) -> u64 {
+            self.h2d_bytes_moved.load(Ordering::Acquire)
+        }
+
+        /// Synchronize `copy_stream` (used before teardown).
+        pub fn sync_copy_stream(&self) -> Result<()> {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: Primary context is live and `self.copy_stream` is owned by `self`.
+            unsafe {
+                self.driver.ctx_set_current(self.context)?;
+                self.driver.stream_synchronize(self.copy_stream)?;
+            }
+            Ok(())
+        }
+
+        /// Fill a `varena::Fill` from one contiguous page-locked `PinnedHostBuf`.
+        ///
+        /// When `async_enabled` is true, submits ONE non-blocking `cuMemcpyHtoDAsync` on
+        /// `copy_stream` and publishes via `varena::Fill::into_async` (hardware event-ordered
+        /// behind `copy_stream` with ZERO host `cuStreamSynchronize` stall!).
+        pub fn fill_from_pinned(
+            self: &Arc<Self>,
+            fill: varena::Fill,
+            buf: Arc<PinnedHostBuf>,
+            consumer: Option<u64>,
+        ) -> varena::Result<Option<varena::Pin>> {
+            let copy_len = fill.len().min(buf.len());
+            if copy_len == 0 {
+                let pin = commit_completed(fill)?;
+                return Ok(Some(pin));
+            }
+
+            if self.is_async_enabled() {
+                let stream_u64 = self.copy_stream as usize as u64;
+                let res = Box::new(RetainedAsyncFill {
+                    _pinned: vec![Arc::clone(&buf)],
+                    _upload: Arc::clone(self),
+                });
+                // SAFETY: `self.copy_stream` is live in the device's primary context; `RetainedAsyncFill`
+                // retains both `buf` and `self` (which owns `copy_stream`) until `varena` proves DMA complete.
+                let owners = unsafe { varena::FillOwners::new(vec![stream_u64], vec![res]) };
+                // SAFETY: `fill` has no earlier producer; all writes use `self.copy_stream` before publish.
+                let mut session = unsafe { fill.into_async(owners) };
+                let dest = session.begin()?;
+                {
+                    let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    // SAFETY: `dest.ptr` maps `dest.bytes`, `buf` is pinned and retained in `owners`
+                    // until `copy_stream` finishes.
+                    unsafe {
+                        self.driver.ctx_set_current(self.context).map_err(|e| {
+                            varena::Error::Source {
+                                status: -1,
+                                detail: e.to_string(),
+                                bytes: copy_len as u64,
+                            }
+                        })?;
+                        self.driver
+                            .memcpy_htod_async(
+                                dest.ptr,
+                                buf.as_ptr().cast(),
+                                copy_len,
+                                self.copy_stream,
+                            )
+                            .map_err(|e| varena::Error::Source {
+                                status: -1,
+                                detail: e.to_string(),
+                                bytes: copy_len as u64,
+                            })?;
+                    }
+                }
+                self.h2d_bytes_moved
+                    .fetch_add(copy_len as u64, Ordering::Relaxed);
+                return match consumer {
+                    Some(c_stream) => {
+                        // SAFETY: Every byte was enqueued on `self.copy_stream` and no further host write occurs.
+                        let pin = unsafe { session.publish_to(c_stream) }?;
+                        Ok(Some(pin))
+                    }
+                    None => {
+                        // SAFETY: Same publication contract for background prefetch worker.
+                        let _ticket = unsafe { session.publish() }?;
+                        Ok(None)
+                    }
+                };
+            }
+
+            {
+                let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: Primary context bound; `copy_stream` synchronized before `commit_completed`.
+                unsafe {
+                    self.driver.ctx_set_current(self.context).map_err(|e| {
+                        varena::Error::Source {
+                            status: -1,
+                            detail: e.to_string(),
+                            bytes: copy_len as u64,
+                        }
+                    })?;
+                    self.driver
+                        .memcpy_htod_async(
+                            fill.ptr(),
+                            buf.as_ptr().cast(),
+                            copy_len,
+                            self.copy_stream,
+                        )
+                        .map_err(|e| varena::Error::Source {
+                            status: -1,
+                            detail: e.to_string(),
+                            bytes: copy_len as u64,
+                        })?;
+                    self.driver.stream_synchronize(self.copy_stream).map_err(|e| {
+                        varena::Error::Source {
+                            status: -1,
+                            detail: e.to_string(),
+                            bytes: copy_len as u64,
+                        }
+                    })?;
+                }
+            }
+            self.h2d_bytes_moved
+                .fetch_add(copy_len as u64, Ordering::Relaxed);
+            let pin = commit_completed(fill)?;
+            Ok(Some(pin))
+        }
+
+        /// Fill a `varena::Fill` from a tiled pinned buffer plus optional 1D-norm overrides
+        /// (used for zero-CPU-cost deterministic synthetic weights).
+        pub fn fill_from_tiled_pinned(
+            self: &Arc<Self>,
+            fill: varena::Fill,
+            tile: Arc<PinnedHostBuf>,
+            overrides: &[(usize, Arc<PinnedHostBuf>)],
+            consumer: Option<u64>,
+        ) -> varena::Result<Option<varena::Pin>> {
+            let total = fill.len();
+            if total == 0 || tile.is_empty() {
+                let pin = commit_completed(fill)?;
+                return Ok(Some(pin));
+            }
+
+            if self.is_async_enabled() {
+                let stream_u64 = self.copy_stream as usize as u64;
+                let mut retained = Vec::with_capacity(1 + overrides.len());
+                retained.push(Arc::clone(&tile));
+                for (_, ov) in overrides {
+                    retained.push(Arc::clone(ov));
+                }
+                let res = Box::new(RetainedAsyncFill {
+                    _pinned: retained,
+                    _upload: Arc::clone(self),
+                });
+                // SAFETY: `self.copy_stream` and every source pinned buffer are retained in `owners`
+                // until `varena` confirms DMA completion.
+                let owners = unsafe { varena::FillOwners::new(vec![stream_u64], vec![res]) };
+                // SAFETY: `fill` has no earlier producer; all writes use `self.copy_stream` before publish.
+                let mut session = unsafe { fill.into_async(owners) };
+                let dest = session.begin()?;
+                let mut moved = 0u64;
+                {
+                    let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    // SAFETY: All pointers are in-bounds and retained until `copy_stream` completes.
+                    unsafe {
+                        self.driver.ctx_set_current(self.context).map_err(|e| {
+                            varena::Error::Source {
+                                status: -1,
+                                detail: e.to_string(),
+                                bytes: total as u64,
+                            }
+                        })?;
+                        let mut offset = 0usize;
+                        while offset < total {
+                            let n = (total - offset).min(tile.len());
+                            self.driver
+                                .memcpy_htod_async(
+                                    dest.ptr + offset as u64,
+                                    tile.as_ptr().cast(),
+                                    n,
+                                    self.copy_stream,
+                                )
+                                .map_err(|e| varena::Error::Source {
+                                    status: -1,
+                                    detail: e.to_string(),
+                                    bytes: n as u64,
+                                })?;
+                            offset += n;
+                            moved += n as u64;
+                        }
+                        for (off, ov) in overrides {
+                            if *off + ov.len() <= total {
+                                self.driver
+                                    .memcpy_htod_async(
+                                        dest.ptr + *off as u64,
+                                        ov.as_ptr().cast(),
+                                        ov.len(),
+                                        self.copy_stream,
+                                    )
+                                    .map_err(|e| varena::Error::Source {
+                                        status: -1,
+                                        detail: e.to_string(),
+                                        bytes: ov.len() as u64,
+                                    })?;
+                                moved += ov.len() as u64;
+                            }
+                        }
+                    }
+                }
+                self.h2d_bytes_moved.fetch_add(moved, Ordering::Relaxed);
+                return match consumer {
+                    Some(c_stream) => {
+                        // SAFETY: Every byte was enqueued on `self.copy_stream` before publication.
+                        let pin = unsafe { session.publish_to(c_stream) }?;
+                        Ok(Some(pin))
+                    }
+                    None => {
+                        // SAFETY: Same publication contract for background prefetch worker.
+                        let _ticket = unsafe { session.publish() }?;
+                        Ok(None)
+                    }
+                };
+            }
+
+            let mut moved = 0u64;
+            {
+                let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: Primary context bound; single `stream_synchronize` at end of all copies.
+                unsafe {
+                    self.driver.ctx_set_current(self.context).map_err(|e| {
+                        varena::Error::Source {
+                            status: -1,
+                            detail: e.to_string(),
+                            bytes: total as u64,
+                        }
+                    })?;
+                    let mut offset = 0usize;
+                    while offset < total {
+                        let n = (total - offset).min(tile.len());
+                        self.driver
+                            .memcpy_htod_async(
+                                fill.ptr() + offset as u64,
+                                tile.as_ptr().cast(),
+                                n,
+                                self.copy_stream,
+                            )
+                            .map_err(|e| varena::Error::Source {
+                                status: -1,
+                                detail: e.to_string(),
+                                bytes: n as u64,
+                            })?;
+                        offset += n;
+                        moved += n as u64;
+                    }
+                    for (off, ov) in overrides {
+                        if *off + ov.len() <= total {
+                            self.driver
+                                .memcpy_htod_async(
+                                    fill.ptr() + *off as u64,
+                                    ov.as_ptr().cast(),
+                                    ov.len(),
+                                    self.copy_stream,
+                                )
+                                .map_err(|e| varena::Error::Source {
+                                    status: -1,
+                                    detail: e.to_string(),
+                                    bytes: ov.len() as u64,
+                                })?;
+                            moved += ov.len() as u64;
+                        }
+                    }
+                    self.driver.stream_synchronize(self.copy_stream).map_err(|e| {
+                        varena::Error::Source {
+                            status: -1,
+                            detail: e.to_string(),
+                            bytes: total as u64,
+                        }
+                    })?;
+                }
+            }
+            self.h2d_bytes_moved.fetch_add(moved, Ordering::Relaxed);
+            let pin = commit_completed(fill)?;
+            Ok(Some(pin))
+        }
+
+        /// Fill a `varena::Fill` from pageable host bytes using the reusable pinned staging bounce
+        /// buffer (high-bandwidth fallback when host pinned RAM budget is exceeded on 32B models).
+        pub fn fill_from_pageable(
+            &self,
+            fill: varena::Fill,
+            data: &[u8],
+        ) -> varena::Result<Option<varena::Pin>> {
+            let copy_len = fill.len().min(data.len());
+            if copy_len == 0 {
+                let pin = commit_completed(fill)?;
+                return Ok(Some(pin));
+            }
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut staging_guard = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: Primary context bound; staging buffer synchronized before reuse/commit.
+            unsafe {
+                self.driver
+                    .ctx_set_current(self.context)
+                    .map_err(|e| varena::Error::Source {
+                        status: -1,
+                        detail: e.to_string(),
+                        bytes: copy_len as u64,
+                    })?;
+                if let Some(staging) = staging_guard.as_mut() {
+                    let chunk_cap = staging.len();
+                    let mut offset = 0usize;
+                    while offset < copy_len {
+                        let n = (copy_len - offset).min(chunk_cap);
+                        staging.as_mut_slice()[..n].copy_from_slice(&data[offset..offset + n]);
+                        self.driver
+                            .memcpy_htod_async(
+                                fill.ptr() + offset as u64,
+                                staging.as_ptr().cast(),
+                                n,
+                                self.copy_stream,
+                            )
+                            .map_err(|e| varena::Error::Source {
+                                status: -1,
+                                detail: e.to_string(),
+                                bytes: n as u64,
+                            })?;
+                        self.driver
+                            .stream_synchronize(self.copy_stream)
+                            .map_err(|e| varena::Error::Source {
+                                status: -1,
+                                detail: e.to_string(),
+                                bytes: n as u64,
+                            })?;
+                        offset += n;
+                    }
+                } else {
+                    self.driver
+                        .memcpy_htod_async(
+                            fill.ptr(),
+                            data.as_ptr().cast(),
+                            copy_len,
+                            self.copy_stream,
+                        )
+                        .map_err(|e| varena::Error::Source {
+                            status: -1,
+                            detail: e.to_string(),
+                            bytes: copy_len as u64,
+                        })?;
+                    self.driver
+                        .stream_synchronize(self.copy_stream)
+                        .map_err(|e| varena::Error::Source {
+                            status: -1,
+                            detail: e.to_string(),
+                            bytes: copy_len as u64,
+                        })?;
+                }
+            }
+            self.h2d_bytes_moved
+                .fetch_add(copy_len as u64, Ordering::Relaxed);
+            let pin = commit_completed(fill)?;
+            Ok(Some(pin))
         }
 
         /// Synchronously upload `data` into a mapped `varena::Fill` at `byte_offset`.
@@ -2031,6 +3020,8 @@ pub mod varena_bridge {
                         bytes: data.len() as u64,
                     })?;
             }
+            self.h2d_bytes_moved
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
             Ok(())
         }
 
