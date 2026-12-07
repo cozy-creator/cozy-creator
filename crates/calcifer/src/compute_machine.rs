@@ -1,0 +1,983 @@
+//! The `ComputeMachine` abstraction behind [`crate::link::Link`]:
+//! - [`RemoteMachine`]: pinned-TLS HTTP/2 control + HTTP/1.1 bulk lanes via `machine_client`.
+//! - [`InProcessMachine`]: direct in-process adapter over `tensord::in_process::InProcessMachine`
+//!   (no TLS, HTTP, or Cozy-Cap framing), ready for Slice 2 to run `local` in-process.
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+
+use api::{ids::Digest, machine as v1};
+use ed25519_dalek::SigningKey;
+use futures_util::{Stream, StreamExt as _, TryStreamExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+
+use crate::{
+    lanes::{self, Leg, Ranged},
+    link::{LANES, LinkError},
+    machine_client::{Auth, Bulk, Error as MachineError, Machine, Output, OutputAt, Preview},
+    store,
+};
+
+/// What an upload reads from its file at a time on a remote bulk lane.
+const FRAME: usize = 64 << 10;
+
+/// Boxed, `Send` future returned by object-safe [`ComputeMachine`] methods.
+pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Boxed, `Send` stream returned by [`ComputeMachine`] streaming methods.
+pub(crate) type MachineStream<T> = Pin<Box<dyn Stream<Item = Result<T, MachineError>> + Send>>;
+
+/// Transport-agnostic contract between Calcifer and any compute machine (remote pinned-TLS
+/// TensorD or in-process local TensorD).
+pub(crate) trait ComputeMachine: Send + Sync + 'static {
+    /// Stable identifier for this machine instance (used e.g. to cache private-storage probes).
+    fn identity(&self) -> String;
+
+    /// Returns a view of this machine scoped to a local private project workspace.
+    fn with_private(&self, scope: crate::private_io::Scope) -> Arc<dyn ComputeMachine>;
+
+    /// Verifies that the machine can protect private project execution storage.
+    fn probe_private(&self) -> BoxFuture<'_, Result<(), MachineError>>;
+
+    /// Notifies the local machine that project `id`'s folder is gone.
+    fn project_gone<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MachineError>>;
+
+    /// Notifies the local machine that vault view `view` is gone.
+    fn project_gone_at<'a>(&'a self, view: &'a Path) -> BoxFuture<'a, Result<(), MachineError>>;
+
+    /// Seals and closes the currently selected private project workspace.
+    fn close_private(&self) -> BoxFuture<'_, Result<(), MachineError>>;
+
+    /// Submits a batch of runs (plus inline carried objects), optionally opening the event stream
+    /// for `batch.follow` in the same call.
+    fn submit_batch<'a>(
+        &'a self,
+        batch: &'a v1::RunBatch,
+    ) -> BoxFuture<'a, Result<(Vec<Result<v1::RunState, MachineError>>, Option<MachineStream<v1::RunEvent>>), MachineError>>;
+
+    /// Submits a machine update run (`POST /v1/runs`).
+    fn submit_update<'a>(&'a self, run: &'a v1::RunRequest) -> BoxFuture<'a, Result<v1::RunState, MachineError>>;
+
+    /// Follows a run's event log after `after`.
+    fn events<'a>(&'a self, id: &'a str, after: u64) -> BoxFuture<'a, Result<MachineStream<v1::RunEvent>, MachineError>>;
+
+    /// Replaces the upcoming jobs list (`PUT /v1/upcoming`).
+    fn upcoming<'a>(&'a self, list: &'a v1::Upcoming) -> BoxFuture<'a, Result<(), MachineError>>;
+
+    /// Replaces the prepare demand list (`PUT /v1/prepare`).
+    fn prepare<'a>(&'a self, list: &'a v1::Prepare) -> BoxFuture<'a, Result<(), MachineError>>;
+
+    /// Lists runs newest-first before `before`, up to `limit`.
+    fn runs(&self, before: u64, limit: u32) -> BoxFuture<'_, Result<v1::RunList, MachineError>>;
+
+    /// Fetches the machine's current status snapshot.
+    fn status(&self) -> BoxFuture<'_, Result<v1::StatusFrame, MachineError>>;
+
+    /// Streams status frames whenever the machine's state changes.
+    fn watch(&self) -> BoxFuture<'_, Result<MachineStream<v1::StatusFrame>, MachineError>>;
+
+    /// Renews a rental's idle clock and returns the updated status frame.
+    fn keepalive(&self) -> BoxFuture<'_, Result<v1::StatusFrame, MachineError>>;
+
+    /// Removes a cached model from the machine's store.
+    fn remove_model<'a>(&'a self, asked: &'a v1::RemoveModel) -> BoxFuture<'a, Result<v1::RemovedModel, MachineError>>;
+
+    /// Reads the newest `lines` whole lines (0: all) of `log`, optionally filtered from `since_ms`.
+    fn read_log<'a>(&'a self, log: &'a str, lines: u64, since_ms: Option<i64>) -> BoxFuture<'a, Result<Vec<u8>, MachineError>>;
+
+    /// Follows `log` starting from `lines` or cursor `after`.
+    fn follow_log<'a>(
+        &'a self,
+        log: &'a str,
+        lines: u64,
+        after: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<MachineStream<v1::LogLines>, MachineError>>;
+
+    /// Streams GPU gauge readings once per second while followed.
+    fn follow_gpus(&self) -> BoxFuture<'_, Result<MachineStream<v1::GpuUse>, MachineError>>;
+
+    /// Returns the run's newest preview, or `None` while it has none.
+    fn preview<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Preview>, MachineError>>;
+
+    /// Requests cancellation of run `id`.
+    fn cancel<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<v1::RunState, MachineError>>;
+
+    /// Queries held byte ranges for a single object digest.
+    fn held<'a>(&'a self, digest: &'a str) -> BoxFuture<'a, Result<v1::Ranges, MachineError>>;
+
+    /// Queries held byte ranges for multiple object digests in one call.
+    fn held_many<'a>(&'a self, digests: &'a [String]) -> BoxFuture<'a, Result<Vec<v1::HeldObject>, MachineError>>;
+
+    /// Lands multiple whole objects in one call, returning what the machine holds of each in order.
+    fn write_many(&self, objects: Vec<(Digest, u64, PathBuf)>) -> BoxFuture<'_, Result<Vec<v1::Ranges>, LinkError>>;
+
+    /// Lands a single object from `path`, reporting progress `(landed_bytes, optional_bytes_per_sec)`.
+    fn write_object<'a>(
+        &'a self,
+        digest: &'a Digest,
+        length: u64,
+        path: &'a Path,
+        held: v1::Ranges,
+        lanes_and_part: (usize, u64),
+        progress: &'a mut (dyn FnMut(u64, Option<f64>) + Send),
+    ) -> BoxFuture<'a, Result<(), LinkError>>;
+
+    /// Reads `[range.0, range.1)` (or all when `range.1 <= range.0`) of an output at revision `rev`
+    /// (0: newest). `lane` and `fresh` are hints for multi-lane HTTP transports.
+    fn read_output<'a>(
+        &'a self,
+        lane: usize,
+        fresh: bool,
+        target: &'a OutputAt,
+        range: (u64, u64),
+        rev: u64,
+    ) -> BoxFuture<'a, Result<Output, MachineError>>;
+}
+
+/// Remote machine backed by `machine_client::Machine` (pinned-TLS HTTP/2 control + HTTP/1.1 bulk lanes).
+#[derive(Clone)]
+pub(crate) struct RemoteMachine {
+    machine: Machine,
+    /// The bulk lanes, kept across transfers: a project's many small files reuse connections.
+    lanes: Arc<Mutex<Vec<Option<Bulk>>>>,
+}
+
+impl RemoteMachine {
+    pub(crate) fn new(endpoint: &store::Endpoint, key: SigningKey) -> Result<Self, LinkError> {
+        let auth = Auth::Key {
+            key: Arc::new(key),
+            worker: endpoint.worker_id.clone(),
+        };
+        Ok(Self {
+            machine: Machine::new(&endpoint.address, endpoint.pin, auth)?,
+            lanes: Arc::new(Mutex::new(vec![None; LANES])),
+        })
+    }
+
+    /// Bulk lane `i`, connected again when `fresh`.
+    fn lane(&self, i: usize, fresh: bool) -> Option<Bulk> {
+        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        if fresh || lanes[i].is_none() {
+            lanes[i] = self.machine.bulk().ok();
+        }
+        lanes[i].clone()
+    }
+}
+
+impl ComputeMachine for RemoteMachine {
+    fn identity(&self) -> String {
+        self.machine.identity()
+    }
+
+    fn with_private(&self, scope: crate::private_io::Scope) -> Arc<dyn ComputeMachine> {
+        Arc::new(Self {
+            machine: self.machine.with_private(scope),
+            lanes: Arc::new(Mutex::new(vec![None; LANES])),
+        })
+    }
+
+    fn probe_private(&self) -> BoxFuture<'_, Result<(), MachineError>> {
+        Box::pin(self.machine.probe_private())
+    }
+
+    fn project_gone<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
+        Box::pin(self.machine.project_gone(id))
+    }
+
+    fn project_gone_at<'a>(&'a self, view: &'a Path) -> BoxFuture<'a, Result<(), MachineError>> {
+        Box::pin(self.machine.project_gone_at(view))
+    }
+
+    fn close_private(&self) -> BoxFuture<'_, Result<(), MachineError>> {
+        Box::pin(self.machine.close_private())
+    }
+
+    fn submit_batch<'a>(
+        &'a self,
+        batch: &'a v1::RunBatch,
+    ) -> BoxFuture<'a, Result<(Vec<Result<v1::RunState, MachineError>>, Option<MachineStream<v1::RunEvent>>), MachineError>> {
+        Box::pin(async move {
+            let (answers, events) = self.machine.submit_batch(batch).await?;
+            Ok((answers, events.map(|stream| stream as MachineStream<v1::RunEvent>)))
+        })
+    }
+
+    fn submit_update<'a>(&'a self, run: &'a v1::RunRequest) -> BoxFuture<'a, Result<v1::RunState, MachineError>> {
+        Box::pin(self.machine.submit(run))
+    }
+
+    fn events<'a>(&'a self, id: &'a str, after: u64) -> BoxFuture<'a, Result<MachineStream<v1::RunEvent>, MachineError>> {
+        Box::pin(async move {
+            let stream = self.machine.events(id, after).await?;
+            Ok(Box::pin(stream) as MachineStream<v1::RunEvent>)
+        })
+    }
+
+    fn upcoming<'a>(&'a self, list: &'a v1::Upcoming) -> BoxFuture<'a, Result<(), MachineError>> {
+        Box::pin(self.machine.upcoming(list))
+    }
+
+    fn prepare<'a>(&'a self, list: &'a v1::Prepare) -> BoxFuture<'a, Result<(), MachineError>> {
+        Box::pin(self.machine.prepare(list))
+    }
+
+    fn runs(&self, before: u64, limit: u32) -> BoxFuture<'_, Result<v1::RunList, MachineError>> {
+        Box::pin(self.machine.runs(before, limit))
+    }
+
+    fn status(&self) -> BoxFuture<'_, Result<v1::StatusFrame, MachineError>> {
+        Box::pin(self.machine.status())
+    }
+
+    fn watch(&self) -> BoxFuture<'_, Result<MachineStream<v1::StatusFrame>, MachineError>> {
+        Box::pin(async move {
+            let stream = self.machine.watch().await?;
+            Ok(Box::pin(stream) as MachineStream<v1::StatusFrame>)
+        })
+    }
+
+    fn keepalive(&self) -> BoxFuture<'_, Result<v1::StatusFrame, MachineError>> {
+        Box::pin(self.machine.keepalive())
+    }
+
+    fn remove_model<'a>(&'a self, asked: &'a v1::RemoveModel) -> BoxFuture<'a, Result<v1::RemovedModel, MachineError>> {
+        Box::pin(self.machine.remove_model(asked))
+    }
+
+    fn read_log<'a>(&'a self, log: &'a str, lines: u64, since_ms: Option<i64>) -> BoxFuture<'a, Result<Vec<u8>, MachineError>> {
+        Box::pin(async move { Ok(self.machine.log(log, lines, since_ms).await?.to_vec()) })
+    }
+
+    fn follow_log<'a>(
+        &'a self,
+        log: &'a str,
+        lines: u64,
+        after: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<MachineStream<v1::LogLines>, MachineError>> {
+        Box::pin(async move {
+            let stream = self.machine.follow_log(log, lines, after).await?;
+            Ok(Box::pin(stream) as MachineStream<v1::LogLines>)
+        })
+    }
+
+    fn follow_gpus(&self) -> BoxFuture<'_, Result<MachineStream<v1::GpuUse>, MachineError>> {
+        Box::pin(async move {
+            let stream = self.machine.follow_gpus().await?;
+            Ok(Box::pin(stream) as MachineStream<v1::GpuUse>)
+        })
+    }
+
+    fn preview<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Preview>, MachineError>> {
+        Box::pin(self.machine.preview(id))
+    }
+
+    fn cancel<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<v1::RunState, MachineError>> {
+        Box::pin(self.machine.cancel(id))
+    }
+
+    fn held<'a>(&'a self, digest: &'a str) -> BoxFuture<'a, Result<v1::Ranges, MachineError>> {
+        Box::pin(self.machine.held(digest))
+    }
+
+    fn held_many<'a>(&'a self, digests: &'a [String]) -> BoxFuture<'a, Result<Vec<v1::HeldObject>, MachineError>> {
+        Box::pin(self.machine.held_many(digests))
+    }
+
+    fn write_many(&self, objects: Vec<(Digest, u64, PathBuf)>) -> BoxFuture<'_, Result<Vec<v1::Ranges>, LinkError>> {
+        Box::pin(async move {
+            let lane = self.lane(0, false).ok_or_else(|| LinkError::Unreachable("no connection to the machine".into()))?;
+            let names: Vec<String> = objects.iter().map(|(digest, ..)| digest.to_string()).collect();
+            let framed: Vec<(Vec<u8>, u64, PathBuf)> = (objects.into_iter())
+                .map(|(digest, length, path)| {
+                    let mut line = serde_json::to_vec(&v1::ObjectHeader { digest: digest.to_string(), length }).unwrap_or_default();
+                    line.push(b'\n');
+                    (line, length, path)
+                })
+                .collect();
+            let total: u64 = framed.iter().map(|(line, length, _)| line.len() as u64 + length).sum();
+            let body = futures_util::stream::iter(framed).then(|(line, length, path)| async move {
+                let data = tokio::fs::read(&path).await?;
+                if data.len() as u64 != length {
+                    return Err(std::io::Error::other(format!("{} changed: {} bytes, not {length}", path.display(), data.len())));
+                }
+                Ok::<_, std::io::Error>(bytes::Bytes::from([line, data].concat()))
+            });
+            let held = lane.put_objects(total, reqwest::Body::wrap_stream(body)).await?;
+            if held.len() != names.len() || held.iter().zip(&names).any(|(h, n)| h.digest != *n) {
+                return Err(LinkError::Unanswered("the machine answered for other objects than sent".into()));
+            }
+            Ok(held.into_iter().map(|h| h.ranges).collect())
+        })
+    }
+
+    fn write_object<'a>(
+        &'a self,
+        digest: &'a Digest,
+        length: u64,
+        path: &'a Path,
+        mut held: v1::Ranges,
+        (flights, most): (usize, u64),
+        progress: &'a mut (dyn FnMut(u64, Option<f64>) + Send),
+    ) -> BoxFuture<'a, Result<(), LinkError>> {
+        Box::pin(async move {
+            let name = digest.to_string();
+            // An empty object's ranges are empty whether the machine holds it or not, and it has no
+            // parts: it goes as one empty PUT, which a machine that holds it answers at once.
+            if length == 0 {
+                let unreachable = || LinkError::Unreachable("no connection to the machine".into());
+                let lane = self.lane(0, false).ok_or_else(unreachable)?;
+                lane.put(&name, (0, 0, 0), Vec::new()).await?;
+                progress(0, None);
+                return Ok(());
+            }
+            if v1::held_bytes(&held) >= length {
+                return Ok(());
+            }
+            let (from, started) = (v1::held_bytes(&held), Instant::now());
+            let rate = |now: u64| {
+                let seconds = started.elapsed().as_secs_f64().max(1e-3);
+                Some(now.saturating_sub(from) as f64 / seconds)
+            };
+            progress(from, None);
+            // The most the machine has said it holds, by its stream or a part's answer.
+            let landed = Arc::new(AtomicU64::new(from));
+            loop {
+                let before = v1::held_bytes(&held);
+                let parts = lanes::parts(&held, length, flights, most);
+                let sent = lanes::transfer(parts, flights, |leg| {
+                    let lane = self.lane(leg.lane, leg.fresh);
+                    put(lane, name.clone(), path.to_owned(), length, leg, landed.clone())
+                });
+                let tell = async {
+                    // The machine says what it holds as bytes land; a machine that cannot say so is
+                    // heard only through its parts' answers.
+                    if let Ok(held) = self.machine.follow_held(&name, length).await {
+                        let mut held = std::pin::pin!(held);
+                        while let Some(Ok(now)) = held.next().await {
+                            let now = landed.fetch_max(now, Ordering::Relaxed).max(now);
+                            progress(now, rate(now));
+                        }
+                    }
+                    std::future::pending::<()>().await
+                };
+                let sent = tokio::select! {
+                    sent = sent => sent,
+                    () = tell => unreachable!("it tells until the parts end"),
+                };
+                // A part answered with the whole object held: it is stored, with no HEAD to ask.
+                let mut now = landed.load(Ordering::Relaxed);
+                if now < length {
+                    held = self.machine.held(&name).await?;
+                    now = v1::held_bytes(&held);
+                }
+                if now >= length {
+                    progress(length, rate(length));
+                    return Ok(());
+                }
+                match sent {
+                    Err(Ranged::Stop(e)) => return Err(e),
+                    Err(Ranged::Again(message)) if now == before => {
+                        return Err(LinkError::Unanswered(message));
+                    }
+                    _ if now == before => {
+                        return Err(LinkError::Unanswered(format!(
+                            "the machine holds {now} of the {length} bytes of {digest} and took no more"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        })
+    }
+
+    fn read_output<'a>(
+        &'a self,
+        lane: usize,
+        fresh: bool,
+        target: &'a OutputAt,
+        range: (u64, u64),
+        rev: u64,
+    ) -> BoxFuture<'a, Result<Output, MachineError>> {
+        Box::pin(async move {
+            let lane = self.lane(lane, fresh).ok_or_else(|| MachineError::Unreachable("no connection to the machine".into()))?;
+            lane.get(target, range, rev).await
+        })
+    }
+}
+
+/// Lands one part from `path` on `lane`, moving `leg.at` past each byte handed to it and `landed`
+/// to what the machine answers it holds.
+async fn put(
+    lane: Option<Bulk>,
+    digest: String,
+    path: PathBuf,
+    total: u64,
+    leg: Leg,
+    landed: Arc<AtomicU64>,
+) -> Result<(), Ranged<LinkError>> {
+    let lane = lane.ok_or_else(|| Ranged::Again("no connection to the machine".into()))?;
+    let unreadable = |e: std::io::Error| {
+        Ranged::Stop(LinkError::Refused {
+            code: "input_unreadable".into(),
+            message: format!("{}: {e}", path.display()),
+            remedy: None,
+            next: vec![],
+        })
+    };
+    let mut file = tokio::fs::File::open(&path).await.map_err(unreadable)?;
+    file.seek(std::io::SeekFrom::Start(leg.first))
+        .await
+        .map_err(unreadable)?;
+    let length = leg.end - leg.first;
+    let at = leg.at.clone();
+    let body = tokio_util::io::ReaderStream::with_capacity(file.take(length), FRAME)
+        .inspect_ok(move |bytes| {
+            at.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        });
+    match lane
+        .put(&digest, (leg.first, length, total), reqwest::Body::wrap_stream(body))
+        .await
+    {
+        Ok(held) => {
+            landed.fetch_max(v1::held_bytes(&held), Ordering::Relaxed);
+            Ok(())
+        }
+        Err(e) => match LinkError::from(e) {
+            LinkError::Unreachable(message) | LinkError::Unanswered(message) => {
+                Err(Ranged::Again(message))
+            }
+            e => Err(Ranged::Stop(e)),
+        },
+    }
+}
+
+/// In-process local machine backed directly by [`tensord::in_process::InProcessMachine`].
+// Wired by Slice 2 when `local` runs in-process inside Calcifer.
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct InProcessMachine {
+    inner: tensord::in_process::InProcessMachine,
+}
+
+impl InProcessMachine {
+    #[allow(dead_code)]
+    pub(crate) fn new(inner: tensord::in_process::InProcessMachine) -> Self {
+        Self { inner }
+    }
+}
+
+fn map_in_process_error(error: tensord::in_process::InProcessError) -> MachineError {
+    MachineError::Refused {
+        status: error.status,
+        error: Box::new(error.error),
+    }
+}
+
+#[allow(dead_code)]
+fn map_in_process_stream<T: 'static>(
+    stream: tensord::in_process::InProcessStream<T>,
+) -> MachineStream<T> {
+    Box::pin(stream.map_err(map_in_process_error))
+}
+
+impl ComputeMachine for InProcessMachine {
+    fn identity(&self) -> String {
+        self.inner.identity()
+    }
+
+    fn with_private(&self, scope: crate::private_io::Scope) -> Arc<dyn ComputeMachine> {
+        let token = scope.token().to_owned();
+        Arc::new(Self {
+            inner: self.inner.with_private(scope.storage, token),
+        })
+    }
+
+    fn probe_private(&self) -> BoxFuture<'_, Result<(), MachineError>> {
+        Box::pin(async move { self.inner.probe_private().await.map_err(map_in_process_error) })
+    }
+
+    fn project_gone<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
+        Box::pin(async move { self.inner.project_gone(id).await.map_err(map_in_process_error) })
+    }
+
+    fn project_gone_at<'a>(&'a self, view: &'a Path) -> BoxFuture<'a, Result<(), MachineError>> {
+        Box::pin(async move { self.inner.project_gone_at(view).await.map_err(map_in_process_error) })
+    }
+
+    fn close_private(&self) -> BoxFuture<'_, Result<(), MachineError>> {
+        Box::pin(async move { self.inner.close_private().await.map_err(map_in_process_error) })
+    }
+
+    fn submit_batch<'a>(
+        &'a self,
+        batch: &'a v1::RunBatch,
+    ) -> BoxFuture<'a, Result<(Vec<Result<v1::RunState, MachineError>>, Option<MachineStream<v1::RunEvent>>), MachineError>> {
+        let batch = batch.clone();
+        Box::pin(async move {
+            let (answers, events) = self.inner.submit_batch(batch).await.map_err(map_in_process_error)?;
+            let answers = answers
+                .into_iter()
+                .map(|answer| answer.map_err(map_in_process_error))
+                .collect();
+            Ok((answers, events.map(map_in_process_stream)))
+        })
+    }
+
+    fn submit_update<'a>(&'a self, run: &'a v1::RunRequest) -> BoxFuture<'a, Result<v1::RunState, MachineError>> {
+        let run = run.clone();
+        Box::pin(async move { self.inner.update(run).await.map_err(map_in_process_error) })
+    }
+
+    fn events<'a>(&'a self, id: &'a str, after: u64) -> BoxFuture<'a, Result<MachineStream<v1::RunEvent>, MachineError>> {
+        Box::pin(async move {
+            let stream = self.inner.events(id, after).await.map_err(map_in_process_error)?;
+            Ok(map_in_process_stream(stream))
+        })
+    }
+
+    fn upcoming<'a>(&'a self, list: &'a v1::Upcoming) -> BoxFuture<'a, Result<(), MachineError>> {
+        let list = list.clone();
+        Box::pin(async move { self.inner.upcoming(list).await.map_err(map_in_process_error) })
+    }
+
+    fn prepare<'a>(&'a self, list: &'a v1::Prepare) -> BoxFuture<'a, Result<(), MachineError>> {
+        let list = list.clone();
+        Box::pin(async move { self.inner.prepare(list).await.map_err(map_in_process_error) })
+    }
+
+    fn runs(&self, before: u64, limit: u32) -> BoxFuture<'_, Result<v1::RunList, MachineError>> {
+        Box::pin(async move { self.inner.runs(before, limit).await.map_err(map_in_process_error) })
+    }
+
+    fn status(&self) -> BoxFuture<'_, Result<v1::StatusFrame, MachineError>> {
+        Box::pin(async move { self.inner.status().await.map_err(map_in_process_error) })
+    }
+
+    fn watch(&self) -> BoxFuture<'_, Result<MachineStream<v1::StatusFrame>, MachineError>> {
+        Box::pin(async move {
+            let stream = self.inner.watch().await.map_err(map_in_process_error)?;
+            Ok(map_in_process_stream(stream))
+        })
+    }
+
+    fn keepalive(&self) -> BoxFuture<'_, Result<v1::StatusFrame, MachineError>> {
+        Box::pin(async move { self.inner.keepalive().await.map_err(map_in_process_error) })
+    }
+
+    fn remove_model<'a>(&'a self, asked: &'a v1::RemoveModel) -> BoxFuture<'a, Result<v1::RemovedModel, MachineError>> {
+        let asked = asked.clone();
+        Box::pin(async move { self.inner.remove_model(asked).await.map_err(map_in_process_error) })
+    }
+
+    fn read_log<'a>(&'a self, log: &'a str, lines: u64, since_ms: Option<i64>) -> BoxFuture<'a, Result<Vec<u8>, MachineError>> {
+        Box::pin(async move { self.inner.read_log(log, lines, since_ms).await.map_err(map_in_process_error) })
+    }
+
+    fn follow_log<'a>(
+        &'a self,
+        log: &'a str,
+        lines: u64,
+        after: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<MachineStream<v1::LogLines>, MachineError>> {
+        Box::pin(async move {
+            let stream = self.inner.follow_log(log, lines, after).await.map_err(map_in_process_error)?;
+            Ok(map_in_process_stream(stream))
+        })
+    }
+
+    fn follow_gpus(&self) -> BoxFuture<'_, Result<MachineStream<v1::GpuUse>, MachineError>> {
+        Box::pin(async move {
+            let stream = self.inner.follow_gpus().await.map_err(map_in_process_error)?;
+            Ok(map_in_process_stream(stream))
+        })
+    }
+
+    fn preview<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Preview>, MachineError>> {
+        Box::pin(async move {
+            let preview = self.inner.preview(id).await.map_err(map_in_process_error)?;
+            Ok(preview.map(|p| Preview {
+                tag: p.tag,
+                step: p.step,
+                media_type: p.media_type,
+                body: p.body,
+            }))
+        })
+    }
+
+    fn cancel<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<v1::RunState, MachineError>> {
+        Box::pin(async move { self.inner.cancel(id).await.map_err(map_in_process_error) })
+    }
+
+    fn held<'a>(&'a self, digest: &'a str) -> BoxFuture<'a, Result<v1::Ranges, MachineError>> {
+        Box::pin(async move {
+            let held = self
+                .inner
+                .held_many(&[digest.to_owned()])
+                .await
+                .map_err(map_in_process_error)?;
+            held.into_iter()
+                .next()
+                .map(|object| object.ranges)
+                .ok_or_else(|| MachineError::Answer("the machine answered for no object".into()))
+        })
+    }
+
+    fn held_many<'a>(&'a self, digests: &'a [String]) -> BoxFuture<'a, Result<Vec<v1::HeldObject>, MachineError>> {
+        Box::pin(async move { self.inner.held_many(digests).await.map_err(map_in_process_error) })
+    }
+
+    fn write_many(&self, objects: Vec<(Digest, u64, PathBuf)>) -> BoxFuture<'_, Result<Vec<v1::Ranges>, LinkError>> {
+        Box::pin(async move {
+            let names: Vec<String> = objects.iter().map(|(digest, ..)| digest.to_string()).collect();
+            let items: Vec<(String, u64, PathBuf)> = objects
+                .into_iter()
+                .map(|(digest, length, path)| (digest.to_string(), length, path))
+                .collect();
+            let held = self
+                .inner
+                .put_objects(items)
+                .await
+                .map_err(|e| LinkError::from(map_in_process_error(e)))?;
+            if held.len() != names.len() || held.iter().zip(&names).any(|(h, n)| h.digest != *n) {
+                return Err(LinkError::Unanswered("the machine answered for other objects than sent".into()));
+            }
+            Ok(held.into_iter().map(|h| h.ranges).collect())
+        })
+    }
+
+    fn write_object<'a>(
+        &'a self,
+        digest: &'a Digest,
+        length: u64,
+        path: &'a Path,
+        held: v1::Ranges,
+        _lanes_and_part: (usize, u64),
+        progress: &'a mut (dyn FnMut(u64, Option<f64>) + Send),
+    ) -> BoxFuture<'a, Result<(), LinkError>> {
+        Box::pin(async move {
+            if length > 0 && v1::held_bytes(&held) >= length {
+                return Ok(());
+            }
+            let name = digest.to_string();
+            self.inner
+                .write_object(&name, length, path, progress)
+                .await
+                .map_err(|e| LinkError::from(map_in_process_error(e)))
+        })
+    }
+
+    fn read_output<'a>(
+        &'a self,
+        _lane: usize,
+        _fresh: bool,
+        target: &'a OutputAt,
+        range: (u64, u64),
+        rev: u64,
+    ) -> BoxFuture<'a, Result<Output, MachineError>> {
+        let target = tensord::in_process::OutputTarget {
+            run: target.run.as_str().to_owned(),
+            output: target.output.clone(),
+            index: target.index,
+            member: target.member.clone(),
+        };
+        Box::pin(async move {
+            let output = self
+                .inner
+                .read_output(&target, range, rev)
+                .await
+                .map_err(map_in_process_error)?;
+            Ok(Output {
+                rev: output.rev,
+                length: output.length,
+                range: output.range,
+                media_type: output.media_type,
+                body: Box::pin(output.body.map_err(map_in_process_error)),
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::link::Link;
+
+    struct FakeMachine {
+        id: String,
+    }
+
+    impl FakeMachine {
+        fn new(id: &str) -> Self {
+            Self { id: id.into() }
+        }
+    }
+
+    impl ComputeMachine for FakeMachine {
+        fn identity(&self) -> String {
+            self.id.clone()
+        }
+
+        fn with_private(&self, scope: crate::private_io::Scope) -> Arc<dyn ComputeMachine> {
+            Arc::new(Self {
+                id: format!("{}?project={}", self.id, scope.storage.project_id),
+            })
+        }
+
+        fn probe_private(&self) -> BoxFuture<'_, Result<(), MachineError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn project_gone<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn project_gone_at<'a>(&'a self, _view: &'a Path) -> BoxFuture<'a, Result<(), MachineError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close_private(&self) -> BoxFuture<'_, Result<(), MachineError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn submit_batch<'a>(
+            &'a self,
+            batch: &'a v1::RunBatch,
+        ) -> BoxFuture<'a, Result<(Vec<Result<v1::RunState, MachineError>>, Option<MachineStream<v1::RunEvent>>), MachineError>> {
+            let states = batch
+                .runs
+                .iter()
+                .map(|r| {
+                    Ok(v1::RunState {
+                        id: r.id.clone(),
+                        state: "queued".into(),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            Box::pin(async move { Ok((states, None)) })
+        }
+
+        fn submit_update<'a>(&'a self, run: &'a v1::RunRequest) -> BoxFuture<'a, Result<v1::RunState, MachineError>> {
+            let id = run.id.clone();
+            Box::pin(async move {
+                Ok(v1::RunState {
+                    id,
+                    state: "queued".into(),
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn events<'a>(&'a self, id: &'a str, _after: u64) -> BoxFuture<'a, Result<MachineStream<v1::RunEvent>, MachineError>> {
+            let id = id.to_owned();
+            Box::pin(async move {
+                let first = v1::RunEvent {
+                    sequence: 0,
+                    at_ms: 0,
+                    event: v1::Event::State(v1::RunState {
+                        id,
+                        state: "running".into(),
+                        ..Default::default()
+                    }),
+                };
+                Ok(Box::pin(futures_util::stream::iter(vec![Ok(first)])) as MachineStream<v1::RunEvent>)
+            })
+        }
+
+        fn upcoming<'a>(&'a self, _list: &'a v1::Upcoming) -> BoxFuture<'a, Result<(), MachineError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn prepare<'a>(&'a self, _list: &'a v1::Prepare) -> BoxFuture<'a, Result<(), MachineError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn runs(&self, _before: u64, _limit: u32) -> BoxFuture<'_, Result<v1::RunList, MachineError>> {
+            Box::pin(async { Ok(v1::RunList::default()) })
+        }
+
+        fn status(&self) -> BoxFuture<'_, Result<v1::StatusFrame, MachineError>> {
+            let worker_id = self.id.clone();
+            Box::pin(async move {
+                Ok(v1::StatusFrame {
+                    worker_id,
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn watch(&self) -> BoxFuture<'_, Result<MachineStream<v1::StatusFrame>, MachineError>> {
+            let worker_id = self.id.clone();
+            Box::pin(async move {
+                let frame = v1::StatusFrame {
+                    worker_id,
+                    ..Default::default()
+                };
+                Ok(Box::pin(futures_util::stream::iter(vec![Ok(frame)])) as MachineStream<v1::StatusFrame>)
+            })
+        }
+
+        fn keepalive(&self) -> BoxFuture<'_, Result<v1::StatusFrame, MachineError>> {
+            self.status()
+        }
+
+        fn remove_model<'a>(&'a self, asked: &'a v1::RemoveModel) -> BoxFuture<'a, Result<v1::RemovedModel, MachineError>> {
+            let model = asked.model.clone();
+            Box::pin(async move {
+                Ok(v1::RemovedModel {
+                    model,
+                    removed: true,
+                    cache_bytes_removed: 0,
+                    retained_bytes: 0,
+                })
+            })
+        }
+
+        fn read_log<'a>(&'a self, _log: &'a str, _lines: u64, _since_ms: Option<i64>) -> BoxFuture<'a, Result<Vec<u8>, MachineError>> {
+            Box::pin(async { Ok(b"line1\n".to_vec()) })
+        }
+
+        fn follow_log<'a>(
+            &'a self,
+            _log: &'a str,
+            _lines: u64,
+            _after: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<MachineStream<v1::LogLines>, MachineError>> {
+            Box::pin(async { Ok(Box::pin(futures_util::stream::empty()) as MachineStream<v1::LogLines>) })
+        }
+
+        fn follow_gpus(&self) -> BoxFuture<'_, Result<MachineStream<v1::GpuUse>, MachineError>> {
+            Box::pin(async { Ok(Box::pin(futures_util::stream::empty()) as MachineStream<v1::GpuUse>) })
+        }
+
+        fn preview<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<Option<Preview>, MachineError>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn cancel<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<v1::RunState, MachineError>> {
+            let id = id.to_owned();
+            Box::pin(async move {
+                Ok(v1::RunState {
+                    id,
+                    state: "canceled".into(),
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn held<'a>(&'a self, _digest: &'a str) -> BoxFuture<'a, Result<v1::Ranges, MachineError>> {
+            Box::pin(async { Ok(vec![(0, 128)]) })
+        }
+
+        fn held_many<'a>(&'a self, digests: &'a [String]) -> BoxFuture<'a, Result<Vec<v1::HeldObject>, MachineError>> {
+            let held = digests
+                .iter()
+                .map(|digest| v1::HeldObject {
+                    digest: digest.clone(),
+                    ranges: vec![(0, 64)],
+                })
+                .collect();
+            Box::pin(async move { Ok(held) })
+        }
+
+        fn write_many(&self, objects: Vec<(Digest, u64, PathBuf)>) -> BoxFuture<'_, Result<Vec<v1::Ranges>, LinkError>> {
+            let ranges = objects.into_iter().map(|(_, length, _)| vec![(0, length)]).collect();
+            Box::pin(async move { Ok(ranges) })
+        }
+
+        fn write_object<'a>(
+            &'a self,
+            _digest: &'a Digest,
+            length: u64,
+            _path: &'a Path,
+            _held: v1::Ranges,
+            _lanes_and_part: (usize, u64),
+            progress: &'a mut (dyn FnMut(u64, Option<f64>) + Send),
+        ) -> BoxFuture<'a, Result<(), LinkError>> {
+            progress(length, None);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn read_output<'a>(
+            &'a self,
+            _lane: usize,
+            _fresh: bool,
+            _target: &'a OutputAt,
+            range: (u64, u64),
+            rev: u64,
+        ) -> BoxFuture<'a, Result<Output, MachineError>> {
+            let payload = bytes::Bytes::from_static(b"output-bytes");
+            let length = payload.len() as u64;
+            let end = if range.1 > range.0 { range.1.min(length) } else { length };
+            let start = range.0.min(end);
+            let slice = payload.slice(start as usize..end as usize);
+            Box::pin(async move {
+                Ok(Output {
+                    rev: rev.max(1),
+                    length,
+                    range: (start, end),
+                    media_type: "application/octet-stream".into(),
+                    body: Box::pin(futures_util::stream::iter(vec![Ok(slice)])),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn link_dispatches_through_compute_machine_trait() {
+        let link = Link::from_machine(Arc::new(FakeMachine::new("in-process://fake")));
+        assert_eq!(link.worker(), "in-process://fake");
+        assert_eq!(link.status().await.unwrap().worker_id, "in-process://fake");
+
+        let sent = store::Sent::for_test("run-1");
+        let (state, _events) = link.attach(&sent, 0).await.unwrap();
+        assert_eq!(state.id, "run-1");
+        assert_eq!(state.state, "running");
+
+        let canceled = link.cancel(&sent).await.unwrap();
+        assert_eq!(canceled.state, "canceled");
+
+        let target = OutputAt {
+            run: sent,
+            output: "image".into(),
+            index: 0,
+            member: String::new(),
+        };
+        let mut output = link.read_output(0, false, &target, (0, 6), 1).await.unwrap();
+        assert_eq!(output.range, (0, 6));
+        let chunk = output.body.next().await.unwrap().unwrap();
+        assert_eq!(&chunk[..], b"output");
+    }
+
+    #[test]
+    fn in_process_error_maps_to_machine_and_link_errors() {
+        let no_run = tensord::in_process::InProcessError::new(
+            api::error::Error::not_found("run_not_found", "missing"),
+        );
+        assert!(matches!(LinkError::from(map_in_process_error(no_run)), LinkError::NoRun));
+
+        let moved = tensord::in_process::InProcessError::with_status(
+            412,
+            api::error::Error::conflict("output_revision_moved", "moved"),
+        );
+        assert!(matches!(
+            map_in_process_error(moved),
+            MachineError::Refused { status: 412, .. }
+        ));
+
+        let internal = tensord::in_process::InProcessError::new(
+            api::error::Error::internal("boom", "broken"),
+        );
+        assert!(matches!(
+            LinkError::from(map_in_process_error(internal)),
+            LinkError::Broken { ref code, .. } if code == "boom"
+        ));
+    }
+}

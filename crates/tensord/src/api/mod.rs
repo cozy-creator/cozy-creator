@@ -1,9 +1,9 @@
 pub(crate) mod auth;
 mod cozy1;
-mod http;
-mod machine_runs;
-mod machine_status;
-mod machine_update;
+pub(crate) mod http;
+pub(crate) mod machine_runs;
+pub(crate) mod machine_status;
+pub(crate) mod machine_update;
 mod server;
 
 /// The machine API's types and Cozy-Cap live in `api`, shared with Calcifer and the CLI.

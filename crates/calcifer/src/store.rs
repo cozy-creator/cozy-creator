@@ -382,6 +382,11 @@ impl Sent {
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
 }
 
 impl std::fmt::Display for Sent {

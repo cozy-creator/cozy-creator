@@ -150,7 +150,7 @@ pub(super) fn made(folder: &folder::Folder, id: &str, asked: &NewAsset, ready: &
             if *text_asset {
                 format::refuse_tag(lock, wanted)?;
             }
-            Ok(format::free_of(|name| names.contains(&name_key(name)), lock, wanted))
+            Ok::<_, Error>(format::free_of(|name| names.contains(&name_key(name)), lock, wanted))
         })??;
         if asked.exact && free != *wanted {
             return Err(format::name_taken(&Doc::load(folder)?, wanted));

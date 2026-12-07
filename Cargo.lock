@@ -507,6 +507,7 @@ dependencies = [
  "serde_path_to_error",
  "sha2 0.10.9",
  "tempfile",
+ "tensord",
  "tensorfs",
  "thiserror 2.0.21",
  "tokio",

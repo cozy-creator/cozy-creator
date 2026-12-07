@@ -16,7 +16,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use futures_util::Stream;
 
 /// Whether run `id` is an update this machine holds or reserved.
-pub(super) fn owns(
+pub(crate) fn owns(
     identity: &MachineIdentity,
     runs: &Runs,
     actor: VerifiedActor,
@@ -113,7 +113,7 @@ static SUBMITTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Submits update `request` (whether it is new, and its state), or answers the one its id
 /// names.
-pub(super) async fn submit(
+pub(crate) async fn submit(
     identity: Arc<MachineIdentity>,
     runs: Arc<Runs>,
     actor: VerifiedActor,
@@ -153,7 +153,7 @@ pub(super) async fn submit(
 }
 
 /// Update `id`'s log after `after`, its state first, until it ends.
-pub(super) async fn events(
+pub(crate) async fn events(
     identity: Arc<MachineIdentity>,
     id: String,
     after: u64,
@@ -296,7 +296,7 @@ fn stage(
 }
 
 /// Cancels update `id` before it activates; one activating refuses (`cancel_unavailable`).
-pub(super) async fn cancel(identity: &MachineIdentity, id: &str) -> Result<v1::RunState, Error> {
+pub(crate) async fn cancel(identity: &MachineIdentity, id: &str) -> Result<v1::RunState, Error> {
     let updates = identity.updates.clone();
     let operation = id.to_string();
     let canceled = tokio::task::spawn_blocking(move || updates.cancel(&operation))
