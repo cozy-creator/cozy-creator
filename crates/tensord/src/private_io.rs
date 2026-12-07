@@ -31,7 +31,7 @@ static VERIFIED: LazyLock<Mutex<HashMap<String, Arc<Verified>>>> = LazyLock::new
 /// view, named by a digest of its project, generation and view path (a drive letter is used again on Windows), holding the digest of
 /// its view path and the births: no project's id, name or folder. It goes at the view's close, at the clean-up a lock owed, and as its
 /// scope ends; a machine starting again drops those whose processes have all ended.
-static BIRTHS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static BIRTHS: Mutex<Option<PathBuf>> = Mutex::new(None);
 static BIRTHS_WRITE: Mutex<()> = Mutex::new(());
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -64,7 +64,7 @@ pub(crate) fn keep_births_in(dir: PathBuf) -> io::Result<()> {
             let _ = fs::remove_file(&path);
         }
     }
-    let _ = BIRTHS.set(dir);
+    *BIRTHS.lock().unwrap() = Some(dir);
     Ok(())
 }
 
@@ -73,7 +73,7 @@ pub(crate) fn keep_births_in(dir: PathBuf) -> io::Result<()> {
 pub(crate) fn record_birth(python: &std::path::Path, birth: &platform::process::Birth) -> io::Result<()> {
     // Held across the look-up: a view closing meanwhile forgets its births only after this write.
     let _writing = BIRTHS_WRITE.lock().unwrap();
-    let Some(dir) = BIRTHS.get() else { return Ok(()) };
+    let Some(dir) = BIRTHS.lock().unwrap().clone() else { return Ok(()) };
     let scope = VERIFIED.lock().unwrap().values()
         .filter(|scope| !scope.descriptor.ordinary && python.starts_with(&scope.descriptor.view_root))
         .max_by_key(|scope| scope.descriptor.view_root.as_os_str().len())
@@ -93,7 +93,7 @@ pub(crate) fn record_birth(python: &std::path::Path, birth: &platform::process::
 /// A view's births go: it closed, its scope ended, or a lock's owed clean-up of it was done. Found by the view alone, so a machine
 /// started again since forgets them too.
 pub(crate) fn forget_births(view: &std::path::Path) {
-    let Some(dir) = BIRTHS.get() else { return };
+    let Some(dir) = BIRTHS.lock().unwrap().clone() else { return };
     let digest = hex(view.to_string_lossy().as_bytes());
     let _writing = BIRTHS_WRITE.lock().unwrap();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {

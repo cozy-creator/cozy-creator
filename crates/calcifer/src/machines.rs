@@ -346,9 +346,12 @@ impl Machines {
         links.get(links.len() / 2).copied()
     }
 
-    /// Stops every task where it stands, as if the process ended.
+    /// Stops every task where it stands, shuts down any in-process local TensorD host, and
+    /// clears its cached link.
     pub(crate) fn close(&self) {
         lock(&self.tasks).abort_all();
+        self.local.shutdown();
+        self.calcifer.clear_link("local");
     }
 
     pub(crate) fn store(&self) -> &Store {
@@ -582,6 +585,32 @@ impl Machines {
         Ok(())
     }
 
+    /// Records `local` hosted directly in-process inside Calcifer via [`Link::in_process`]
+    /// (zero loopback HTTP/TLS/SSE/Cozy-Cap) and follows its in-process Status stream.
+    fn put_local_in_process(
+        self: &Arc<Self>,
+        endpoint: Endpoint,
+        machine: tensord::in_process::InProcessMachine,
+    ) -> Result<(), Error> {
+        let row = MachineRow {
+            name: "local".into(),
+            kind: MachineKind::Local,
+            hub: String::new(),
+            rental_id: None,
+            endpoint: Some(endpoint),
+            key: self.owner_key()?,
+            state: MachineState::Ready,
+            served: true,
+            reason: None,
+        };
+        lock(&self.seen).entry(row.name.clone()).or_default().stopped = false;
+        self.calcifer
+            .put_machine_with_link(&row, Link::in_process(machine))
+            .map_err(internal)?;
+        self.watch(&row);
+        Ok(())
+    }
+
     /// `local` always exists: recorded as Calcifer starts (after its first answer, which writes
     /// nothing before it), or as something names it first.
     fn local_row(self: &Arc<Self>) -> Result<MachineRow, Error> {
@@ -593,10 +622,19 @@ impl Machines {
         self.row("local")
     }
 
-    /// Records `local` where its TensorD serves when one runs, else where it last served.
+    /// Records `local` where its TensorD serves when one runs (in-process or external), else
+    /// where it last served.
     fn record_local(self: &Arc<Self>) -> Result<(), Error> {
+        if let Some(host) = self.local.in_process() {
+            let endpoint = Endpoint {
+                worker_id: host.worker_id().to_owned(),
+                address: host.machine().identity(),
+                pin: host.cert_pin(),
+            };
+            return self.put_local_in_process(endpoint, host.machine());
+        }
         let kept = self.store().machine("local").map_err(internal)?.and_then(|row| row.endpoint);
-        let serving = self.local.running().then(|| self.local.endpoint().ok()).flatten();
+        let serving = self.local.external_running().then(|| self.local.endpoint().ok()).flatten();
         self.put_local(serving.clone().or(kept), serving.is_some())
     }
 
@@ -617,13 +655,14 @@ impl Machines {
         }
     }
 
-    /// Brings `local` up: starts its TensorD when none runs, records where it serves and
-    /// follows it. Callers share one start.
     /// Whether this computer's machine runs and is followed: `local_up` returns at once.
     pub(crate) fn local_runs(&self) -> bool {
-        !lock(&self.seen).get("local").is_some_and(|seen| seen.stopped) && self.local.running() && self.local.silent().is_none()
+        !lock(&self.seen).get("local").is_some_and(|seen| seen.stopped) && self.local.running()
     }
 
+    /// Brings `local` up: boots an in-process TensorD inside Calcifer (or attaches to an
+    /// already-running external `cozy machine serve` such as a rental pod's image machine),
+    /// records it, and follows its Status stream. Callers share one start.
     pub(crate) async fn local_up(self: &Arc<Self>) -> Result<(), Error> {
         api::calcifer::local_usable("local")?;
         if self.local_runs() {
@@ -633,32 +672,52 @@ impl Machines {
         if self.local_runs() {
             return Ok(());
         }
-        // A start that isn't answering is refused at once until it serves or exits (cl-977).
-        if let Some(refusal) = self.local.silent() {
-            self.local_silent(&refusal);
-            return Err(refusal);
-        }
-        // TensorD admits this controller's key from the home as it starts.
         let key = self.owner_key()?;
-        let me = self.clone();
-        let answered = move |endpoint| match me.put_local(Some(endpoint), true) {
-            Ok(()) => me.calcifer.machine_changed(),
-            Err(e) => warn!("this computer's machine serves, late: {}", e.message),
-        };
-        // Said as it's judged, whether or not this caller still waits (cl-1066).
-        let me = self.clone();
-        let silent = move |refusal: Error| me.local_silent(&refusal);
-        let started = match self.local.serving().await {
-            Ok(Some(endpoint)) => Ok(endpoint),
-            Ok(None) => self.local.start(key, answered, silent).await,
-            Err(refusal) => Err(refusal),
-        };
-        let endpoint = started.inspect_err(|refusal| {
-            if refusal.code == "machine_not_answering" {
-                self.local_silent(refusal);
+        let on_restart = self.local_restart_hook();
+        let on_idle_stop = self.local_idle_hook();
+        let started = self
+            .local
+            .start_or_attach(key, on_restart, on_idle_stop)
+            .await
+            .inspect_err(|refusal| {
+                if refusal.code == "machine_not_answering" {
+                    self.local_silent(refusal);
+                }
+            })?;
+        match started {
+            crate::local::StartedLocal::InProcess { endpoint, machine } => {
+                self.put_local_in_process(endpoint, machine)
             }
-        })?;
-        self.put_local(Some(endpoint), true)
+            crate::local::StartedLocal::External(endpoint) => self.put_local(Some(endpoint), true),
+        }
+    }
+
+    fn local_restart_hook(self: &Arc<Self>) -> Arc<dyn Fn(i32) + Send + Sync> {
+        let machines = Arc::downgrade(self);
+        Arc::new(move |code| {
+            if let Some(me) = machines.upgrade() {
+                let task = me.clone();
+                me.spawn(async move {
+                    tracing::info!(code, "restarting in-process local machine");
+                    task.local_stopped();
+                    if let Err(e) = task.local_up().await {
+                        warn!("restarting in-process local machine: {}", e.message);
+                    }
+                });
+            }
+        })
+    }
+
+    fn local_idle_hook(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+        let machines = Arc::downgrade(self);
+        Arc::new(move || {
+            if let Some(me) = machines.upgrade() {
+                let task = me.clone();
+                me.spawn(async move {
+                    task.local_exited();
+                });
+            }
+        })
     }
 
     /// `local` isn't answering (cl-977): `machine ls`/`show` and the page say why, and placement takes it as unreachable until
@@ -713,6 +772,8 @@ impl Machines {
         if let Some((_, task)) = lock(&self.watching).remove("local") {
             task.abort();
         }
+        self.local.shutdown();
+        self.calcifer.clear_link("local");
         {
             let mut seen = lock(&self.seen);
             let seen = seen.entry("local".into()).or_default();

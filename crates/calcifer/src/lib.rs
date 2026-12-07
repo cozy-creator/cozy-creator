@@ -1539,6 +1539,32 @@ impl Calcifer {
         Ok(())
     }
 
+    /// Records or updates a machine together with a pre-built in-process [`Link`] (bypassing
+    /// HTTP/TLS), then wakes drivers and watchers waiting on it.
+    pub(crate) fn put_machine_with_link(&self, machine: &MachineRow, link: Link) -> Result<(), Error> {
+        self.store.put_machine(machine)?;
+        {
+            let mut machines = lock(&self.machines);
+            let entry = machines.entry(machine.name.clone()).or_insert_with(|| Machine {
+                changed: watch::channel(()).0,
+                link: None,
+                sending: Arc::default(),
+            });
+            entry.link = machine.endpoint.clone().map(|endpoint| (endpoint, link));
+            entry.changed.send_replace(());
+        }
+        self.machine_changed();
+        Ok(())
+    }
+
+    /// Drops any cached [`Link`] for `name` (used when an in-process local machine stops).
+    pub(crate) fn clear_link(&self, name: &str) {
+        if let Some(entry) = lock(&self.machines).get_mut(name) {
+            entry.link = None;
+            entry.changed.send_replace(());
+        }
+    }
+
     /// Wakes the runs and exports waiting on the machine: what is known of it changed.
     pub(crate) fn touch(&self, name: &str) {
         if let Some(entry) = lock(&self.machines).get(name) {
@@ -2613,6 +2639,10 @@ impl Calcifer {
             None => None,
             Some(endpoint) => match &entry.link {
                 Some((linked, link)) if linked == endpoint => Some(link.clone()),
+                // Persisted in-process endpoint from a prior Calcifer or a stopped local machine:
+                // never dial `"in-process://..."` over TCP; callers wait for `local_up()` to attach
+                // the live in-process link.
+                _ if endpoint.address.starts_with("in-process://") => None,
                 _ => {
                     let key = machines::signer(&row.key).map_err(|e| e.message)?;
                     let link = Link::new(endpoint, key).map_err(|e| e.to_string())?;

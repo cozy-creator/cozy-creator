@@ -110,8 +110,6 @@ impl Link {
     }
 
     /// An in-process `Link` backed directly by a local TensorD instance.
-    // Wired by Slice 2 when `local` runs in-process inside Calcifer.
-    #[allow(dead_code)]
     pub(crate) fn in_process(machine: tensord::in_process::InProcessMachine) -> Self {
         Self::from_machine(Arc::new(InProcessMachine::new(machine)))
     }

@@ -110,7 +110,7 @@ fn machine_runtime() -> io::Result<&'static tokio::runtime::Runtime> {
 /// The state root's one owner: its lock held while the process lives, and the TensorFS store it
 /// serves (which may live outside `root`), claimed for this machine alone. An earlier service that
 /// can't exit (`stuck`) may still hold them: it runs no code again, and this one takes them over.
-fn own(root: &std::path::Path, store: &std::path::Path, stuck: Option<&str>) -> io::Result<((std::fs::File, std::fs::File), Arc<Store>)> {
+pub(crate) fn own(root: &std::path::Path, store: &std::path::Path, stuck: Option<&str>) -> io::Result<((std::fs::File, std::fs::File), Arc<Store>)> {
     std::fs::create_dir_all(root)?;
     let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .open(root.join("owner.lock"))?;
@@ -454,7 +454,7 @@ fn run_machine(
 
 /// The image's Runtime interpreter and the executors' Runtime wheel, when both are here: the
 /// machine compiles its kernels with them as it starts.
-fn image_kernels(root: &std::path::Path, sdk: &std::path::Path) -> Option<serde_json::Value> {
+pub(crate) fn image_kernels(root: &std::path::Path, sdk: &std::path::Path) -> Option<serde_json::Value> {
     let python = root.join("opt/cozy/python/bin/python");
     let wheel = std::fs::read_dir(sdk).ok()?.flatten().map(|entry| entry.path()).find(|path| {
         path.file_name().is_some_and(|name| {
@@ -466,19 +466,17 @@ fn image_kernels(root: &std::path::Path, sdk: &std::path::Path) -> Option<serde_
 }
 
 
-#[allow(clippy::too_many_arguments)]
-fn start_api(
+/// Wires the publisher, object store, runs table, call broker, warm sets and resumed runs
+/// shared by both standalone `cozy machine serve` and in-process local hosting.
+pub(crate) fn wire_runs(
     root: &std::path::Path,
     generations: &std::path::Path,
-    identity: crate::api::MachineIdentity,
-    listener: std::net::TcpListener,
+    identity: &crate::api::MachineIdentity,
     machine: &Arc<Machine>,
     service: &Arc<crate::service::Service>,
     sdk: crate::published::PackageSdk,
     own_hub: Option<crate::machine::grant::HubGrant>,
-    reach: Option<String>,
-) -> io::Result<()> {
-    use crate::api;
+) -> io::Result<Arc<crate::runs::Runs>> {
     let publisher = crate::published::Publisher::new(sdk, machine.clone(), root);
     service.configure_publisher(publisher.clone());
     identity.updates.installs_with(publisher.clone());
@@ -507,6 +505,23 @@ fn start_api(
     crate::calls::Calls::configure(service, machine.clone(), Some(&runs))?;
     runs.restore_warm_sets()?;
     crate::runs::resume(&runs)?;
+    Ok(runs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_api(
+    root: &std::path::Path,
+    generations: &std::path::Path,
+    identity: crate::api::MachineIdentity,
+    listener: std::net::TcpListener,
+    machine: &Arc<Machine>,
+    service: &Arc<crate::service::Service>,
+    sdk: crate::published::PackageSdk,
+    own_hub: Option<crate::machine::grant::HubGrant>,
+    reach: Option<String>,
+) -> io::Result<()> {
+    use crate::api;
+    let runs = wire_runs(root, generations, &identity, machine, service, sdk, own_hub)?;
     listener.set_nonblocking(true)?;
     #[derive(serde::Serialize)]
     struct Ready<'a> {
@@ -548,7 +563,7 @@ fn start_api(
 /// Where other computers reach the API `listener`: the provider's public mapping of `port` on a
 /// pod, else this computer's LAN address (the one its default route leaves from) when it listens
 /// on every interface; none on loopback.
-fn reach(listener: &std::net::TcpListener, port: Option<u16>, provider: Option<&crate::machine::endpoint::Endpoint>) -> Option<String> {
+pub(crate) fn reach(listener: &std::net::TcpListener, port: Option<u16>, provider: Option<&crate::machine::endpoint::Endpoint>) -> Option<String> {
     let bound = listener.local_addr().ok()?;
     if let Some(endpoint) = provider {
         let public = endpoint.ports.get(&port.unwrap_or(bound.port()).to_string())?;

@@ -459,15 +459,12 @@ async fn put(
 }
 
 /// In-process local machine backed directly by [`tensord::in_process::InProcessMachine`].
-// Wired by Slice 2 when `local` runs in-process inside Calcifer.
-#[allow(dead_code)]
 #[derive(Clone)]
 pub(crate) struct InProcessMachine {
     inner: tensord::in_process::InProcessMachine,
 }
 
 impl InProcessMachine {
-    #[allow(dead_code)]
     pub(crate) fn new(inner: tensord::in_process::InProcessMachine) -> Self {
         Self { inner }
     }
@@ -480,7 +477,6 @@ fn map_in_process_error(error: tensord::in_process::InProcessError) -> MachineEr
     }
 }
 
-#[allow(dead_code)]
 fn map_in_process_stream<T: 'static>(
     stream: tensord::in_process::InProcessStream<T>,
 ) -> MachineStream<T> {

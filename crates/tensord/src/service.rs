@@ -348,6 +348,18 @@ impl Service {
         crate::reclaim::ask();
         Ok(true)
     }
+    /// Stops the dispatch loop and executor pool unconditionally (used during in-process
+    /// host shutdown).
+    pub(crate) fn force_stop(&self) -> io::Result<()> {
+        let mut stopped = self.stopped.lock().unwrap();
+        *stopped = true;
+        if let Some(pool) = self.pool() {
+            pool.stop()?;
+        }
+        self.engine.notify_activity();
+        crate::reclaim::ask();
+        Ok(())
+    }
     fn dispatch_loop(self: Arc<Self>) {
         loop {
             let epoch = self.engine.activity_epoch();

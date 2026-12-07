@@ -680,6 +680,83 @@ pub(crate) fn exit_when_idle(
     }
 }
 
+/// Drives an in-process local machine through its idle clock without ever terminating the host
+/// process: after a third of the window idle executors exit (`release`), after the whole window
+/// either import-only parents exit while `kept` or the service stops (`stop`), notifies
+/// `on_idle_stop`, and returns cleanly. Also returns immediately when `shutdown` is set.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drive_in_process(
+    lifecycle: Arc<Lifecycle>,
+    engine: Arc<crate::execution::Engine>,
+    shutdown: Arc<AtomicBool>,
+    release: impl Fn(),
+    release_parents: impl Fn(),
+    stop: impl Fn() -> io::Result<bool>,
+    kept: impl Fn() -> bool,
+    on_idle_stop: impl FnOnce(),
+) {
+    let (mut released, mut parents_released) = (None, None);
+    let mut on_idle_stop = Some(on_idle_stop);
+    while !shutdown.load(Ordering::Acquire) {
+        let (seen, epoch) = (engine.activity_epoch(), lifecycle.epoch());
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        match engine.jobs(lifecycle.ended_ms()) {
+            Ok((working, ended_ms)) => lifecycle.observe(Jobs { working, ended_ms }, epoch),
+            Err(error) => {
+                tracing::warn!("cannot read this machine's jobs ({error}); its last reading stands");
+                lifecycle.keep_reading(epoch);
+            }
+        }
+        let Some(since) = lifecycle.idle_since() else {
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            engine.wait_activity(seen, None);
+            continue;
+        };
+        let (now, grace) = (now_ms(), lifecycle.window());
+        if now >= since + grace / EXECUTORS_PART && released != Some(since) {
+            tracing::info!("idle {} s: its executors end and give back what they hold", (now - since) / 1000);
+            release();
+            released = Some(since);
+        }
+        let held = kept() && lifecycle.broken.get().is_none();
+        if lifecycle.kept.swap(held, Ordering::AcqRel) != held {
+            crate::activity::status_changed();
+        }
+        if now >= since + grace && held && parents_released != Some(since) {
+            tracing::info!("idle {} s, kept up for its controllers: its import-only parents end", (now - since) / 1000);
+            release_parents();
+            parents_released = Some(since);
+        }
+        if now >= since + grace && !held {
+            match lifecycle.claim().and_then(|claimed| Ok(claimed && stop()?)) {
+                Ok(true) => {
+                    tracing::info!("idle {} s: this in-process machine stops until it is used", (now - since) / 1000);
+                    if let Some(callback) = on_idle_stop.take() {
+                        callback();
+                    }
+                    return;
+                }
+                Ok(false) => lifecycle.reopen(),
+                Err(error) => tracing::warn!("this machine's idle stop: {error}"),
+            }
+        }
+        let next = match released == Some(since) {
+            false => since + grace / EXECUTORS_PART,
+            true if now < since + grace => since + grace,
+            true => now + grace,
+        };
+        let wait = (next - now).max(1000);
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        engine.wait_activity(seen, Some(Duration::from_millis(wait as u64)));
+    }
+}
+
 /// A released rental the Hub has not ended ends itself once the Hub has said nothing for a whole
 /// idle window, whenever that silence began (at the deadline when it began before the window), and
 /// at the latest one window past its deadline, whatever the Hub says meanwhile.

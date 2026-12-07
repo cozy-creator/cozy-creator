@@ -458,6 +458,9 @@ pub(crate) struct Updates {
     toolchain: Mutex<Option<api::machine::Toolchain>>,
     /// What installs packages here, which holds the machine's PyTorch: set once the service serves.
     publisher: std::sync::OnceLock<Arc<crate::published::Publisher>>,
+    /// Optional restart callback for in-process hosting (replaces `supervise::leave` so an update
+    /// never calls `std::process::exit` inside Calcifer).
+    on_restart: std::sync::OnceLock<Arc<dyn Fn(i32) + Send + Sync>>,
 }
 
 impl Updates {
@@ -497,6 +500,7 @@ impl Updates {
             stop: Mutex::default(),
             toolchain: Mutex::default(),
             publisher: std::sync::OnceLock::new(),
+            on_restart: std::sync::OnceLock::new(),
         }))
     }
 
@@ -568,6 +572,20 @@ impl Updates {
     /// Its updates' PyTorch member is installed by `publisher`, as packages' first runs install it.
     pub(crate) fn installs_with(&self, publisher: Arc<crate::published::Publisher>) {
         let _ = self.publisher.set(publisher);
+    }
+
+    /// Registers an in-process restart hook so update activation restarts the in-process local
+    /// machine instead of exiting the host process.
+    pub(crate) fn on_restart(&self, hook: Arc<dyn Fn(i32) + Send + Sync>) {
+        let _ = self.on_restart.set(hook);
+    }
+
+    fn restart(&self, code: i32, exit: fn(i32)) {
+        if let Some(hook) = self.on_restart.get() {
+            hook(code);
+        } else {
+            exit(code);
+        }
     }
 
     /// The machine's PyTorch base at `version` (`Publisher::prepare_torch`), its bytes written so far in the status.
@@ -1032,7 +1050,7 @@ impl Updates {
                     if let Some(lifecycle) = &self.lifecycle {
                         lifecycle.update_ended();
                     }
-                    exit(REPLACE_EXIT);
+                    self.restart(REPLACE_EXIT, exit);
                 }
             }
             return Err(error);
@@ -1045,7 +1063,10 @@ impl Updates {
         if let Some(lifecycle) = &self.lifecycle {
             lifecycle.update_ended();
         }
-        exit(if binary.is_some() { super::binary::EXEC_EXIT } else { REPLACE_EXIT });
+        self.restart(
+            if binary.is_some() { super::binary::EXEC_EXIT } else { REPLACE_EXIT },
+            exit,
+        );
         Ok(())
     }
 

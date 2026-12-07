@@ -90,7 +90,7 @@ pub(crate) async fn serve(
     listener: tokio::net::TcpListener,
     mut identity: MachineIdentity,
     runs: Arc<crate::runs::Runs>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let port = listener.local_addr()?.port();
     let readiness = identity.readiness.clone();
     let webrtc = match identity.webrtc.take() {
@@ -107,12 +107,35 @@ pub(crate) async fn serve(
     let mut measured = MeasuredIdentity::of(&identity);
     measured.webrtc_port = identity.webrtc_bound.map(|bound| bound.port());
     tokio::spawn(prove_readiness(port, readiness, measured));
-    let tls = TlsAcceptor::from(Arc::new(tls(&identity.key_pem, &identity.cert_der)?));
     let identity = Arc::new(identity);
     if let Some(listener) = webrtc {
         let media = super::cozy1::Media::new(identity.clone(), runs.clone())?;
         tokio::spawn(super::cozy1::serve(media, listener));
     }
+    serve_http(listener, identity, runs).await
+}
+
+/// Spawns the `cozy/1` direct WebRTC player listener for `identity` and `runs` on the current
+/// Tokio runtime, returning its [`tokio::task::AbortHandle`] for clean shutdown.
+pub(crate) fn spawn_webrtc(
+    identity: Arc<MachineIdentity>,
+    runs: Arc<crate::runs::Runs>,
+    listener: std::net::TcpListener,
+) -> std::io::Result<tokio::task::AbortHandle> {
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    let media = super::cozy1::Media::new(identity, runs)?;
+    Ok(tokio::spawn(super::cozy1::serve(media, listener)).abort_handle())
+}
+
+/// Serves the pinned-TLS HTTP/2 + HTTP/1.1 machine API on `listener` using a shared
+/// `identity` and `runs` table.
+pub(crate) async fn serve_http(
+    listener: tokio::net::TcpListener,
+    identity: Arc<MachineIdentity>,
+    runs: Arc<crate::runs::Runs>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let tls = TlsAcceptor::from(Arc::new(tls(&identity.key_pem, &identity.cert_der)?));
     let service = TowerToHyperService::new(super::http::router(identity, runs));
     // No HTTP/2 PING judges a client: one this busy machine answers late is not dead. TCP
     // keepalive (`live`) keeps NAT mappings open through a quiet run and ends a connection whose

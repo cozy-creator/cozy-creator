@@ -78,6 +78,28 @@ pub(crate) fn load(lifetime: Lifetime) -> io::Result<Config> {
     from_loaded(lifetime, loaded, shared::environment())
 }
 
+/// Builds a local machine configuration from an already-loaded Cozy config and home,
+/// without reading process environment variables or touching global logging.
+pub(crate) fn for_local(home: &platform::paths::Home, config: &shared::Config) -> io::Result<Config> {
+    let machine = &config.machine;
+    let reach = crate::machine::player::reach(machine.webrtc_port, shared::environment());
+    let grant = Grant::new(Lifetime::Local, machine, reach, home)?;
+    let mode = mode(Lifetime::Local, machine);
+    Ok(Config {
+        logs: grant.layout.state.join("logs"),
+        visible_devices: machine.visible_devices.clone(),
+        gpu_memory_limit: machine.gpu_memory_limit,
+        mode,
+        display_pace: display_pace(mode, machine),
+        endpoint: None,
+        provider: BTreeMap::new(),
+        grant,
+        warnings: Vec::new(),
+        gpu_samples: machine.gpu_samples.clone(),
+        dev: config.dev,
+    })
+}
+
 /// `machine.gpu_memory_limit` and `machine.mode` as config.toml says them now. The service reads
 /// them at each start: it is forked from a parent that loaded the config before an update wrote
 /// the limit or a hand edit the mode.

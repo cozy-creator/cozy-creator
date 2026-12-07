@@ -4,17 +4,26 @@
 //! so local work executes in the same persistent Rust process as Calcifer while remote/rental
 //! machines continue speaking pinned-TLS HTTP/2.
 use std::{
-    io::Read as _,
+    io::{self, Read as _},
+    net::IpAddr,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ::api::{error::Error, machine as v1};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt as _};
-use platform::tail as logs;
+use platform::{
+    lock::{Held, Kind as LockKind, LockFile},
+    paths::Home,
+    tail as logs,
+};
+use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 
 use crate::{
@@ -104,10 +113,596 @@ const READ_CHUNK: usize = 64 << 10;
 /// Largest per-object size accepted by `put_objects` (matches `api::http::BATCHED_EACH`).
 const BATCHED_EACH: u64 = 64 << 20;
 
+/// Configuration for booting a local TensorD instance directly inside the Calcifer process
+/// (zero child process, zero loopback HTTP/TLS/SSE/Cozy-Cap for local work).
+pub struct LocalBootOptions {
+    /// Cozy home (`~/.cozy`), used for default machine root and owner/authorized keys.
+    pub home: Home,
+    /// Loaded Cozy configuration (`[machine]` settings and `dev` flag).
+    pub config: ::api::config::Config,
+    /// Ed25519 verifying key bytes of this controller's owner key.
+    pub actor_public_key: [u8; 32],
+    /// Whether to bind the direct WebRTC (`cozy/1`) player listener.
+    pub enable_webrtc: bool,
+    /// Whether to expose the pinned-TLS HTTP machine listener when remote controllers are
+    /// authorized (`keys/authorized`) or `machine.listen_host` is explicitly configured.
+    pub enable_remote_listener: bool,
+    /// Optional callback invoked when an update activates a restart (replaces `supervise::leave`
+    /// so an in-process update never calls `std::process::exit`).
+    pub on_restart: Option<Arc<dyn Fn(i32) + Send + Sync>>,
+    /// Optional callback invoked when the local machine's idle clock expires and it stops itself.
+    pub on_idle_stop: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+struct HeldLocks {
+    _agent: Held,
+    _owner: std::fs::File,
+    _store_claim: std::fs::File,
+}
+
+/// Owns a live in-process local TensorD instance inside Calcifer: its root/store locks,
+/// execution service and executor pool, optional WebRTC/remote listeners, and idle lifecycle
+/// thread. Calling [`Self::shutdown`] (or dropping the last `Arc`) stops everything cleanly
+/// without terminating the host process.
+pub struct InProcessHost {
+    machine: InProcessMachine,
+    worker_id: String,
+    boot_id: String,
+    cert_pin: [u8; 32],
+    home: Home,
+    state_dir: PathBuf,
+    listen_host: IpAddr,
+    listen_configured: bool,
+    worker_port: Option<u16>,
+    enable_remote_listener: bool,
+    runtime: tokio::runtime::Handle,
+    reach: Arc<Mutex<Option<String>>>,
+    shutdown: Arc<AtomicBool>,
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    remote_listener: Mutex<Option<tokio::task::AbortHandle>>,
+    lifecycle_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    locks: Mutex<Option<HeldLocks>>,
+}
+
+impl InProcessHost {
+    /// Boots a local TensorD instance in-process using the caller's current Tokio runtime.
+    pub async fn boot_local(options: LocalBootOptions) -> io::Result<Arc<Self>> {
+        let runtime = tokio::runtime::Handle::current();
+        let LocalBootOptions {
+            home,
+            config: shared_config,
+            actor_public_key,
+            enable_webrtc,
+            enable_remote_listener,
+            on_restart,
+            on_idle_stop,
+        } = options;
+
+        let loaded = crate::config::for_local(&home, &shared_config)?;
+        let home_for_host = home.clone();
+        let booted = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let crate::config::Config {
+                grant,
+                visible_devices,
+                gpu_memory_limit,
+                mode,
+                display_pace,
+                logs,
+                gpu_samples,
+                dev,
+                ..
+            } = loaded;
+            let layout = grant.layout.clone();
+            std::fs::create_dir_all(&layout.state)?;
+            let agent_lock = LockFile::new(layout.state.join("agent.lock"));
+            let Some(agent_held) = agent_lock
+                .try_lock(LockKind::Exclusive)
+                .map_err(io::Error::other)?
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("another machine owns the root {}", layout.root.display()),
+                ));
+            };
+            let birth = platform::process::Birth::own().map_err(io::Error::other)?;
+            agent_held
+                .publish(&serde_json::to_vec(&birth).map_err(io::Error::other)?)
+                .map_err(io::Error::other)?;
+
+            let lifetime = crate::machine::identity::open(&layout)?;
+            let readiness = crate::machine::receipt::Readiness::open(
+                Some(layout.bootstrap.join("readiness.json")),
+                false,
+            )?;
+            if let Some(facts) = readiness.facts() {
+                if crate::machine::receipt::boot_id(&facts).as_deref()
+                    != Some(lifetime.boot_id.as_str())
+                {
+                    return Err(io::Error::other(
+                        "the retained readiness facts name another boot than this machine root",
+                    ));
+                }
+            }
+            let fresh = readiness.facts().is_none();
+            let keys = grant.keys(vec![])?;
+            let leaf = crate::api::Leaf::machine(
+                grant.worker_id.clone(),
+                keys.clone(),
+                lifetime,
+                readiness,
+            )?;
+            let lifecycle = crate::machine::lifecycle::Lifecycle::open(
+                layout.state.join("idle.json"),
+                false,
+                fresh,
+                grant.idle_ms,
+            )?;
+            let engine = layout.engine();
+            let generations = engine.join("generations");
+            let paths = crate::machine::update::Paths::new(&engine, &layout.root);
+            let stuck = crate::machine::stuck::current(&paths);
+            let holder = stuck
+                .first()
+                .map(|stuck| format!("the TensorD before this one ({})", stuck.line()));
+            let ((owner_lock, store_claim), store) =
+                crate::serve::own(&engine, &layout.store, holder.as_deref())?;
+            if holder.is_some() {
+                crate::storage::take_over_locks(store.root(), &generations);
+            }
+            let origin = crate::origin::Machine::new(store.clone(), layout.cache.as_deref())?;
+            let cpu_slots = std::thread::available_parallelism()
+                .map_or(1, |cores| (cores.get() / 4).max(1));
+            let service = crate::service::Service::open(&engine, &generations, cpu_slots, store.clone())?;
+            crate::objects::restore(&service.engine)?;
+            let reclaimer = Arc::downgrade(&service);
+            store.on_short(move |incoming| {
+                reclaimer
+                    .upgrade()
+                    .is_some_and(|service| service.reclaim_for(incoming))
+            });
+            let (working, ended_ms) = service.engine.jobs(0)?;
+            lifecycle.observe(
+                crate::machine::lifecycle::Jobs { working, ended_ms },
+                lifecycle.epoch(),
+            );
+            let (holding, executions) = (lifecycle.clone(), service.engine.clone());
+            service.hold_while(move || holding.holding());
+            lifecycle.on_change(move || executions.notify_activity());
+
+            let image_torch = layout.root.join("opt/cozy/python");
+            let torch = match platform::paths::venv_python(&image_torch).is_file() {
+                true => crate::published::layer::Torch::Image(image_torch),
+                false => crate::published::layer::Torch::Own {
+                    engine: engine.clone(),
+                    wanted: Default::default(),
+                },
+            };
+            let sdk = crate::published::PackageSdk::selected(
+                &paths.sdk(),
+                crate::machine::uv::Uv::of(&layout.root, &engine, false),
+                torch.clone(),
+            );
+            let updates = crate::machine::update::Updates::open(
+                paths.clone(),
+                sdk.uv.clone(),
+                sdk.python.clone(),
+                service.engine.clone(),
+                Some(lifecycle.clone()),
+                Some(origin.clone()),
+            )?;
+            if let Some(restart_hook) = on_restart {
+                updates.on_restart(restart_hook);
+            } else {
+                updates.on_restart(Arc::new(|code| {
+                    tracing::warn!(code, "in-process local machine restart requested with no restart handler");
+                }));
+            }
+
+            let (mut gpus, mut gpu_problems, opened) =
+                crate::machine::receipt::gpus(visible_devices.as_deref(), !stuck.is_empty());
+            if let Some(why) = gpus
+                .first()
+                .and_then(|gpu| platform::gpu::below_floor(&gpu.driver_version))
+            {
+                gpu_problems.push(format!("{why}; until then this machine runs on its CPU"));
+                gpus.clear();
+            }
+            gpu_problems
+                .iter()
+                .for_each(|problem| tracing::error!("{problem}"));
+            let broken = match (stuck.first(), opened) {
+                (_, Ok(())) | (_, Err(_)) if gpus.is_empty() => None,
+                (
+                    Some(before),
+                    Err(
+                        crate::machine::receipt::Unopened::Refused(why)
+                        | crate::machine::receipt::Unopened::Silent(why),
+                    ),
+                ) => Some((
+                    "stuck_in_driver",
+                    format!(
+                        "the TensorD before this one can't exit ({}), and its GPUs can't be opened: {why}",
+                        before.line()
+                    ),
+                )),
+                (None, Err(crate::machine::receipt::Unopened::Silent(why))) => {
+                    Some(("stuck_in_driver", format!("its GPUs can't be opened: {why}")))
+                }
+                (None, Err(crate::machine::receipt::Unopened::Refused(why))) => {
+                    Some(("gpus_unusable", format!("its GPUs can't be opened: {why}")))
+                }
+                (before, Ok(())) => {
+                    if let Some(before) = before {
+                        tracing::warn!(
+                            "the TensorD before this one can't exit ({}); its GPUs still open, so this one serves",
+                            before.line()
+                        );
+                    }
+                    None
+                }
+            };
+            let broken = broken.map(|(code, message)| {
+                tracing::error!("broken: {message}; it takes no work");
+                ::api::machine::Broken { code: code.into(), message }
+            });
+            if let Some(broken) = &broken {
+                lifecycle.broken(&broken.message);
+            }
+
+            {
+                let devices: Vec<String> =
+                    gpus.iter().map(|g| g.device_index.to_string()).collect();
+                let exec_home = engine.join("executor-home");
+                std::fs::create_dir_all(&exec_home)?;
+                crate::private_io::keep_births_in(engine.join("private-executors"))?;
+                let gpu_cfg = serde_json::json!({
+                    "devices": devices.join(","),
+                    "inventory": gpus,
+                    "problems": gpu_problems,
+                    "authorized_device_limit_bytes": null,
+                    "gpu_memory_limit": gpu_memory_limit,
+                    "display_pace": display_pace,
+                    "environment": {
+                        "PATH": "/usr/local/bin:/usr/bin:/bin",
+                        "LANG": "C.UTF-8",
+                        "HOME": exec_home,
+                        "COZY_HOME": exec_home
+                    },
+                    "host": {"mode": mode.name()},
+                    "image_kernels": (!gpus.is_empty() && broken.is_none())
+                        .then(|| crate::serve::image_kernels(&layout.root, &paths.sdk()))
+                        .flatten(),
+                    "toolchain": crate::machine::toolchain::dir(&engine),
+                    "gpu_samples": gpu_samples,
+                    "dev": dev,
+                    "broken": broken.as_ref().map(|b| format!("broken: {}", b.message)),
+                });
+                let gpu_cfg = serde_json::from_value::<crate::gpu_service::GpuConfig>(gpu_cfg)
+                    .map_err(io::Error::other)?
+                    .checked()?;
+                service.configure_pool(crate::gpu_service::Pool::new(
+                    &engine.join("gpu"),
+                    gpu_cfg,
+                    store.clone(),
+                )?)?;
+                if let Err(error) = service.import_installed() {
+                    tracing::warn!("importing the installed environments: {error}");
+                }
+            }
+
+            let webrtc_listener = if enable_webrtc {
+                crate::machine::player::listen(
+                    &layout.state,
+                    grant.listen_host,
+                    grant.webrtc_port,
+                    true,
+                )?
+            } else {
+                None
+            };
+            let webrtc_bound = webrtc_listener
+                .as_ref()
+                .map(|listener| listener.local_addr())
+                .transpose()?;
+
+            let crate::api::Leaf {
+                authority,
+                cert_pem,
+                key_pem,
+                cert_der,
+                readiness,
+                started_at_ms,
+            } = leaf;
+            let worker_id = authority.worker_id.clone();
+            let boot_id = authority.boot_id.clone();
+            let cert_pin: [u8; 32] = Sha256::digest(&cert_der).into();
+            let identity = MachineIdentity {
+                authority,
+                cert_pem,
+                key_pem,
+                cert_der,
+                readiness,
+                started_at_ms,
+                lifecycle: lifecycle.clone(),
+                hubs: Vec::new(),
+                updates: updates.clone(),
+                webrtc: None,
+                player: grant.webrtc_reach.clone(),
+                webrtc_bound,
+                store_logs: store.root().join("logs"),
+                store: layout.store.clone(),
+                logs,
+                gpus,
+                gpu_problems,
+                gpu_memory_limit,
+                gpu_samples,
+                mode: mode.name(),
+                torch,
+                // Pass `broken = false` so `Before::watch` never calls `supervise::leave` inside Calcifer.
+                stuck: crate::machine::stuck::Before::watch(stuck, paths, false),
+                broken,
+            };
+            let measured = crate::machine::receipt::Measured {
+                boot_id: &identity.authority.boot_id,
+                worker_port: 0,
+                cert_der: &identity.cert_der,
+                gpus: identity.gpus.clone(),
+                listener_bound: false,
+                foreign_credential_refused: false,
+                webrtc_port: identity.webrtc_bound.map(|bound| bound.port()),
+            };
+            identity.readiness.seal(measured.payload())?;
+            let runs = crate::serve::wire_runs(
+                &engine,
+                &generations,
+                &identity,
+                &origin,
+                &service,
+                sdk,
+                None,
+            )?;
+            if let Err(error) = updates.commit() {
+                tracing::warn!("Runtime update commit: {error}");
+            }
+            updates.next(|_| {});
+
+            Ok((
+                Arc::new(identity),
+                runs,
+                keys,
+                webrtc_listener,
+                worker_id,
+                boot_id,
+                cert_pin,
+                layout.state,
+                grant.listen_host,
+                grant.listen_configured,
+                grant.worker_port,
+                HeldLocks {
+                    _agent: agent_held,
+                    _owner: owner_lock,
+                    _store_claim: store_claim,
+                },
+            ))
+        })
+        .await
+        .map_err(|error| io::Error::other(format!("in-process local boot stopped: {error}")))??;
+
+        let (
+            identity,
+            runs,
+            keys,
+            webrtc_listener,
+            worker_id,
+            boot_id,
+            cert_pin,
+            state_dir,
+            listen_host,
+            listen_configured,
+            worker_port,
+            locks,
+        ) = booted;
+
+        let mut tasks = Vec::new();
+        if let Some(listener) = webrtc_listener {
+            tasks.push(crate::api::spawn_webrtc(
+                identity.clone(),
+                runs.clone(),
+                listener,
+            )?);
+        }
+        // Wake lifecycle whenever authorized keys change.
+        let (mut changes, woken) = (keys.subscribe(), runs.service.engine.clone());
+        tasks.push(
+            runtime
+                .spawn(async move {
+                    while changes.changed().await.is_ok() {
+                        woken.notify_activity();
+                    }
+                })
+                .abort_handle(),
+        );
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let lifecycle_thread = {
+            let lifecycle = identity.lifecycle.clone();
+            let engine = runs.service.engine.clone();
+            let shutdown = shutdown.clone();
+            let service = runs.service.clone();
+            let released = service.clone();
+            let parents = service.clone();
+            let stopped = service.clone();
+            let warm = service;
+            let home_for_idle = home_for_host.clone();
+            std::thread::Builder::new()
+                .name("local-lifecycle".into())
+                .spawn(move || {
+                    crate::machine::lifecycle::drive_in_process(
+                        lifecycle,
+                        engine,
+                        shutdown,
+                        move || released.release_idle(),
+                        move || parents.release_parents(),
+                        move || stopped.stop(),
+                        move || {
+                            let swapped = crate::machine::binary::launch()
+                                .is_some_and(|launch| launch.swapped());
+                            (crate::machine::grant::authorized(&home_for_idle)
+                                || warm.keeps_warm())
+                                && !swapped
+                        },
+                        move || {
+                            if let Some(callback) = on_idle_stop {
+                                callback();
+                            }
+                        },
+                    );
+                })?
+        };
+
+        let machine = InProcessMachine::new(identity, runs, actor_public_key);
+        let host = Arc::new(Self {
+            machine,
+            worker_id,
+            boot_id,
+            cert_pin,
+            home: home_for_host,
+            state_dir,
+            listen_host,
+            listen_configured,
+            worker_port,
+            enable_remote_listener,
+            runtime,
+            reach: Arc::default(),
+            shutdown,
+            tasks: Mutex::new(tasks),
+            remote_listener: Mutex::default(),
+            lifecycle_thread: Mutex::new(Some(lifecycle_thread)),
+            locks: Mutex::new(Some(locks)),
+        });
+        host.sync_remote_listener()?;
+        Ok(host)
+    }
+
+    /// Direct in-process handle to this machine (no HTTP, TLS, SSE, or Cozy-Cap).
+    pub fn machine(&self) -> InProcessMachine {
+        self.machine.clone()
+    }
+
+    pub fn worker_id(&self) -> &str {
+        &self.worker_id
+    }
+
+    pub fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+
+    /// SHA-256 digest of this machine's persisted leaf TLS certificate DER.
+    pub fn cert_pin(&self) -> [u8; 32] {
+        self.cert_pin
+    }
+
+    /// Where other computers can reach this machine over TLS/HTTP when remote controllers are
+    /// authorized or `listen_host` is explicitly configured; `None` when purely in-process.
+    pub fn reach(&self) -> Option<String> {
+        self.reach.lock().unwrap().clone()
+    }
+
+    /// Starts or stops the optional remote pinned-TLS HTTP listener to match whether another
+    /// computer's controller is currently authorized (or `listen_host` was explicitly configured).
+    /// When neither is true, zero HTTP listener sockets are bound.
+    pub fn sync_remote_listener(&self) -> io::Result<()> {
+        if !self.enable_remote_listener || self.is_stopped() {
+            return Ok(());
+        }
+        let authorized = crate::machine::grant::authorized(&self.home);
+        let want_listener = self.listen_configured || authorized;
+        let mut remote = self.remote_listener.lock().unwrap();
+        if !want_listener {
+            if let Some(handle) = remote.take() {
+                handle.abort();
+            }
+            *self.reach.lock().unwrap() = None;
+            return Ok(());
+        }
+        if remote.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return Ok(());
+        }
+        let host = if self.listen_configured {
+            self.listen_host
+        } else {
+            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        };
+        let listener = crate::machine::net::kept_listener(
+            &self.state_dir.join("api-port"),
+            host,
+            self.worker_port,
+        )?;
+        let reach = crate::serve::reach(&listener, self.worker_port, None);
+        listener.set_nonblocking(true)?;
+        let _guard = self.runtime.enter();
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let identity = self.machine.identity.clone();
+        let runs = self.machine.runs.clone();
+        let handle = self
+            .runtime
+            .spawn(async move {
+                if let Err(error) = crate::api::serve_http(listener, identity, runs).await {
+                    tracing::error!("in-process machine remote listener stopped: {error}");
+                }
+            })
+            .abort_handle();
+        *remote = Some(handle);
+        *self.reach.lock().unwrap() = reach;
+        Ok(())
+    }
+
+    /// Whether [`Self::shutdown`] has been initiated.
+    pub fn is_stopped(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    /// Cleanly stops this in-process local TensorD instance: aborts auxiliary listeners, stops
+    /// the execution service and executor pool, wakes and joins the idle lifecycle thread, and
+    /// releases `agent.lock`, `owner.lock`, and the TensorFS store claim. Idempotent.
+    pub fn shutdown(&self) {
+        if self.shutdown.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        for task in self.tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
+        if let Some(remote) = self.remote_listener.lock().unwrap().take() {
+            remote.abort();
+        }
+        *self.reach.lock().unwrap() = None;
+        if let Err(error) = self.machine.runs.service.force_stop() {
+            tracing::warn!("stopping in-process local machine: {error}");
+        }
+        if let Some(handle) = self.lifecycle_thread.lock().unwrap().take() {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+        let _ = self.locks.lock().unwrap().take();
+    }
+}
+
+impl Drop for InProcessHost {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 impl InProcessMachine {
+    /// Boots a local TensorD instance directly inside the current process and returns its owning
+    /// [`InProcessHost`] handle.
+    pub async fn boot_local(options: LocalBootOptions) -> io::Result<Arc<InProcessHost>> {
+        InProcessHost::boot_local(options).await
+    }
+
     /// Wraps a running TensorD's identity and runs table for the local owner controller whose
     /// Ed25519 verifying key bytes are `actor_public_key`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(
         identity: Arc<MachineIdentity>,
         runs: Arc<Runs>,
@@ -919,7 +1514,6 @@ mod tests {
         service::Service,
     };
     use ed25519_dalek::SigningKey;
-    use sha2::{Digest as _, Sha256};
 
     fn test_machine(dir: &Path) -> InProcessMachine {
         let root = dir.join("root");
@@ -1078,5 +1672,87 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.status, 400);
         assert_eq!(err.error.code, "object_too_large");
+    }
+
+    #[tokio::test]
+    async fn boot_local_serves_without_http_and_reboots_cleanly_after_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let root = dir.path().join("machine-root");
+        let store_dir = dir.path().join("tensorfs-store");
+        let mut config = ::api::config::Config::default();
+        config.machine.root = Some(root.clone());
+        config.machine.store = Some(store_dir.clone());
+        config.machine.visible_devices = Some(String::new());
+        let key = SigningKey::from_bytes(&[11_u8; 32]);
+        let actor_public_key = key.verifying_key().to_bytes();
+
+        let host = InProcessMachine::boot_local(LocalBootOptions {
+            home: home.clone(),
+            config: config.clone(),
+            actor_public_key,
+            enable_webrtc: false,
+            enable_remote_listener: true,
+            on_restart: None,
+            on_idle_stop: None,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(host.worker_id(), "local");
+        assert!(host.reach().is_none());
+        assert!(
+            !root.join("var/lib/cozy/tensord/api-ready.json").exists(),
+            "in-process local boot must not start a loopback HTTP server or write api-ready.json"
+        );
+
+        let machine = host.machine();
+        let frame = machine.status().await.unwrap();
+        assert_eq!(frame.worker_id, "local");
+        assert_eq!(frame.phase, "ready");
+        assert!(frame.webrtc.is_none());
+
+        let listed = machine.runs(0, 10).await.unwrap();
+        assert!(listed.runs.is_empty());
+
+        let payload = b"boot_local in-process object";
+        let file = dir.path().join("payload.bin");
+        std::fs::write(&file, payload).unwrap();
+        let hex: String = Sha256::digest(payload).iter().map(|b| format!("{b:02x}")).collect();
+        let digest = format!("sha256:{hex}");
+        let landed = machine
+            .put_objects(vec![(digest.clone(), payload.len() as u64, file)])
+            .await
+            .unwrap();
+        assert_eq!(v1::held_bytes(&landed[0].ranges), payload.len() as u64);
+
+        let canceled = machine.cancel("boot-local-cancel-test").await.unwrap();
+        assert_eq!(canceled.state, "canceled");
+
+        let first_boot_id = host.boot_id().to_owned();
+        let first_pin = host.cert_pin();
+
+        // Clean shutdown releases locks so a second boot on the same root immediately succeeds
+        // with persisted identity.
+        host.shutdown();
+        assert!(host.is_stopped());
+
+        let rebooted = InProcessMachine::boot_local(LocalBootOptions {
+            home,
+            config,
+            actor_public_key,
+            enable_webrtc: false,
+            enable_remote_listener: true,
+            on_restart: None,
+            on_idle_stop: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(rebooted.boot_id(), first_boot_id);
+        assert_eq!(rebooted.cert_pin(), first_pin);
+        let frame2 = rebooted.machine().status().await.unwrap();
+        assert_eq!(frame2.phase, "ready");
+        rebooted.shutdown();
     }
 }
