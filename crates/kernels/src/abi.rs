@@ -388,6 +388,7 @@ impl EmberElementwiseBundle {
 pub struct KernelSidecarBundle {
     _lib: Library,
     pub elementwise: Option<EmberElementwiseBundle>,
+    pub cudnn_sdpa_bf16: Option<FnEmberFlashSdpaBf16>,
     pub rms_rope: Option<FnCozyRmsRope>,
     pub int8_rotate_quantize: Option<FnCozyInt8RotateQuantize>,
     pub int8_mma_sync_gemm: Option<FnCozyInt8MmaSyncGemm>,
@@ -410,6 +411,12 @@ impl KernelSidecarBundle {
             ))
         })?;
         let elementwise = EmberElementwiseBundle::try_from_library(&lib);
+        // SAFETY: Optional symbol lookup for cuDNN BF16 SDPA entrypoint matching `FnEmberFlashSdpaBf16`.
+        let cudnn_sdpa_bf16 =
+            unsafe { lib.get::<FnEmberFlashSdpaBf16>(b"ember_cudnn_sdpa_bf16\0") }
+                .or_else(|_| unsafe { lib.get::<FnEmberFlashSdpaBf16>(b"cudnn_sdpa_bf16\0") })
+                .ok()
+                .map(|s| *s);
         // SAFETY: Optional symbol lookups matching C-ABI signatures exported from `ember-kernels`.
         let rms_rope = unsafe { lib.get::<FnCozyRmsRope>(b"launch_rms_rope_kernel\0") }
             .ok()
@@ -443,6 +450,7 @@ impl KernelSidecarBundle {
         Ok(Self {
             _lib: lib,
             elementwise,
+            cudnn_sdpa_bf16,
             rms_rope,
             int8_rotate_quantize,
             int8_mma_sync_gemm,

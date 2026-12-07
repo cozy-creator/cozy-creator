@@ -69,6 +69,8 @@ pub const CU_EVENT_DEFAULT: c_uint = 0x0;
 pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x2;
 /// `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL`.
 pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+/// `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`.
+const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR`.
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR`.
@@ -314,6 +316,20 @@ impl CudaDriver {
             )
         })?;
         Ok((major, minor))
+    }
+
+    /// Query streaming multiprocessor count (`CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`) for `device`.
+    pub fn device_multiprocessor_count(&self, device: CuDevice) -> Result<c_int> {
+        let mut sms: c_int = 0;
+        // SAFETY: Out-pointer is valid and driver is initialized.
+        check_cu("cuDeviceGetAttribute(multiprocessor_count)", unsafe {
+            (self.cu_device_get_attribute)(
+                &mut sms,
+                CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+                device,
+            )
+        })?;
+        Ok(sms)
     }
 
     /// Retain the primary CUDA context for `device` (must be paired with `device_primary_ctx_release`).
@@ -985,6 +1001,11 @@ impl CudaBlockGraphRuntime {
     pub fn sm_code(&self) -> Result<u32> {
         let (major, minor) = self.driver.device_compute_capability(self.device)?;
         Ok((major * 10 + minor) as u32)
+    }
+
+    /// Query streaming multiprocessor count on the active GPU.
+    pub fn sm_count(&self) -> Result<i32> {
+        self.driver.device_multiprocessor_count(self.device)
     }
 
     /// Bind this runtime's primary CUDA context as current on the calling thread.
@@ -2044,6 +2065,171 @@ impl EmberKernelOps {
                 v_seq_stride,
                 o_seq_stride,
                 scale,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Returns `true` if the loaded sidecar exports an optional cuDNN BF16 SDPA entrypoint.
+    #[inline]
+    pub fn has_cudnn_sdpa_bf16(&self) -> bool {
+        self._sidecar.cudnn_sdpa_bf16.is_some()
+    }
+
+    /// Name of the active BF16 SDPA backend dispatched by [`Self::sdpa_bf16`].
+    #[inline]
+    pub fn sdpa_backend_name(&self) -> &'static str {
+        if self._sidecar.cudnn_sdpa_bf16.is_some() {
+            "cudnn_sdpa_bf16"
+        } else {
+            "flash_sdpa_bf16"
+        }
+    }
+
+    /// Returns `true` if the loaded sidecar exports `cozy_int8` (`rotate_quantize` + `mma_sync_gemm`).
+    #[inline]
+    pub fn has_cozy_int8(&self) -> bool {
+        self._sidecar.int8_rotate_quantize.is_some() && self._sidecar.int8_mma_sync_gemm.is_some()
+    }
+
+    /// Dispatch BF16 SDPA, preferring optional `cudnn_sdpa_bf16` when exported by the loaded
+    /// sidecar and falling back to `ember_flash_sdpa_bf16`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_bf16(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if let Some(cudnn_fn) = self._sidecar.cudnn_sdpa_bf16 {
+            // SAFETY: Caller supplies valid Q/K/V/O device buffers matching sequence lengths & strides.
+            return check_cu("ember_cudnn_sdpa_bf16", unsafe {
+                cudnn_fn(
+                    q as *const c_void,
+                    k as *const c_void,
+                    v as *const c_void,
+                    out as *mut c_void,
+                    batch,
+                    heads,
+                    seq_q,
+                    seq_k,
+                    head_dim,
+                    q_seq_stride,
+                    k_seq_stride,
+                    v_seq_stride,
+                    o_seq_stride,
+                    scale,
+                    stream.raw(),
+                )
+            });
+        }
+        self.flash_sdpa_bf16(
+            q,
+            k,
+            v,
+            out,
+            batch,
+            heads,
+            seq_q,
+            seq_k,
+            head_dim,
+            q_seq_stride,
+            k_seq_stride,
+            v_seq_stride,
+            o_seq_stride,
+            scale,
+            stream,
+        )
+    }
+
+    /// Hadamard-256 rotate + per-row INT8 quantize (`cozy_int8_rotate_quantize`, requires `k % 256 == 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn int8_rotate_quantize(
+        &self,
+        x: CuDevicePtr,
+        x_half: bool,
+        q: CuDevicePtr,
+        scales: CuDevicePtr,
+        m: i32,
+        k: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let f = self._sidecar.int8_rotate_quantize.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar is missing cozy_int8_rotate_quantize; rebuild with COZY_RUNTIME_DIR"
+                    .into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid `[m, k]` BF16/FP16 input, `[m, k]` i8 output, and `[m]` f32 scales.
+        check_cu("cozy_int8_rotate_quantize", unsafe {
+            f(
+                x as *const c_void,
+                x_half,
+                q as *mut i8,
+                scales as *mut f32,
+                m,
+                k,
+                std::ptr::null(),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// `int8.convrot` Tensor Core GEMM (`cozy_int8_mma_sync_gemm`):
+    /// `out[m, n] = (q[m, k] @ w[n, k]^T) * scales[m] * w_scale[n] + bias[n]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn int8_mma_sync_gemm(
+        &self,
+        q: CuDevicePtr,
+        w: CuDevicePtr,
+        scales: CuDevicePtr,
+        w_scale: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        ldo: i64,
+        out_half: bool,
+        m: i32,
+        n: i32,
+        k: i32,
+        sms: i32,
+        config: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let f = self._sidecar.int8_mma_sync_gemm.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar is missing cozy_int8_mma_sync_gemm; rebuild with COZY_RUNTIME_DIR"
+                    .into(),
+            )
+        })?;
+        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid device buffers matching `[m, k]`, `[n, k]`, `[m]`, `[n]`, `[m, ldo]`.
+        check_cu("cozy_int8_mma_sync_gemm", unsafe {
+            f(
+                q as *const i8,
+                w as *const i8,
+                scales as *const f32,
+                w_scale as *const f32,
+                bias_ptr,
+                out as *mut c_void,
+                ldo,
+                out_half,
+                m,
+                n,
+                k,
+                sms,
+                config,
                 stream.raw(),
             )
         })
