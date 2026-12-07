@@ -13,75 +13,37 @@ use tensorfs::format::{Body, Dtype, Header, Location, Tensor};
 use crate::models::{BlockGroupKind, DitArchitecture, ExpectedTensor};
 use crate::{Error, Result};
 
+pub use ember_kernels::QuantLane;
+
 /// Alignment of tensor parts inside a packed `varena` `Region` (matches
 /// `varena_client::Gpu::region_parts` and CUDA TMA/vectorized load alignment).
 pub const VARENA_PART_ALIGN: u64 = 256;
 
-/// Supported precision & quantization lanes in `cozytensors/1` headers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QuantLane {
-    Bf16,
-    Fp16,
-    Fp8Rowwise,
-    Fp8Tensorwise,
-    Int8ConvRot,
-    Nvfp4,
-    SvdqNvfp4,
-    W4A8ConvRot,
-}
-
-impl QuantLane {
-    /// Detect lane from a `tensorfs::format::Tensor`.
-    pub fn from_tensor(tensor: &Tensor) -> Result<Self> {
-        match &tensor.body {
-            Body::Data(_) => match tensor.dtype {
-                Dtype::BF16 => Ok(Self::Bf16),
-                Dtype::F16 => Ok(Self::Fp16),
-                Dtype::F32 => Ok(Self::Bf16), // small f32 buffers (e.g. norms/bn) ride in unquantized lane
-                Dtype::F8_E4M3 | Dtype::F8_E5M2 => Ok(Self::Fp8Tensorwise),
-                ref other => Err(Error::Weights(format!(
-                    "tensor {:?}: unsupported plain dtype {other}",
-                    tensor.key
-                ))),
-            },
-            Body::Encoded { encoding, .. } => match encoding.scheme.as_str() {
-                "int8.convrot" => Ok(Self::Int8ConvRot),
-                "fp8.rowwise" => Ok(Self::Fp8Rowwise),
-                "fp8.tensorwise" => Ok(Self::Fp8Tensorwise),
-                "nvfp4" => Ok(Self::Nvfp4),
-                "svdq.nvfp4" => Ok(Self::SvdqNvfp4),
-                "w4a8.convrot" => Ok(Self::W4A8ConvRot),
-                other => Err(Error::Weights(format!(
-                    "tensor {:?}: unsupported quantization scheme {other:?}",
-                    tensor.key
-                ))),
-            },
-        }
-    }
-
-    /// Canonical `cozytensors` encoding scheme string (`None` for plain BF16/FP16).
-    pub fn scheme_name(self) -> Option<&'static str> {
-        match self {
-            Self::Bf16 | Self::Fp16 => None,
-            Self::Fp8Rowwise => Some("fp8.rowwise"),
-            Self::Fp8Tensorwise => Some("fp8.tensorwise"),
-            Self::Int8ConvRot => Some("int8.convrot"),
-            Self::Nvfp4 => Some("nvfp4"),
-            Self::SvdqNvfp4 => Some("svdq.nvfp4"),
-            Self::W4A8ConvRot => Some("w4a8.convrot"),
-        }
-    }
-
-    /// Required stored part roles for an encoded tensor of this lane.
-    pub fn required_part_roles(self) -> &'static [&'static str] {
-        match self {
-            Self::Bf16 | Self::Fp16 => &[],
-            Self::Fp8Rowwise | Self::Fp8Tensorwise | Self::Int8ConvRot => &["weight", "scale"],
-            Self::Nvfp4 => &["weight", "scale", "scale_2"],
-            Self::SvdqNvfp4 => &["weight", "scale", "scale_2", "down", "up"],
-            Self::W4A8ConvRot => &["weight", "scale", "group_scale"],
-        }
+/// Detect the quantization lane from a `tensorfs::format::Tensor`.
+pub fn quant_lane_from_tensor(tensor: &Tensor) -> Result<QuantLane> {
+    match &tensor.body {
+        Body::Data(_) => match tensor.dtype {
+            Dtype::BF16 => Ok(QuantLane::Bf16),
+            Dtype::F16 => Ok(QuantLane::Fp16),
+            Dtype::F32 => Ok(QuantLane::Bf16), // small f32 buffers (e.g. norms/bn) ride in unquantized lane
+            Dtype::F8_E4M3 | Dtype::F8_E5M2 => Ok(QuantLane::Fp8Tensorwise),
+            ref other => Err(Error::Weights(format!(
+                "tensor {:?}: unsupported plain dtype {other}",
+                tensor.key
+            ))),
+        },
+        Body::Encoded { encoding, .. } => match encoding.scheme.as_str() {
+            "int8.convrot" => Ok(QuantLane::Int8ConvRot),
+            "fp8.rowwise" => Ok(QuantLane::Fp8Rowwise),
+            "fp8.tensorwise" => Ok(QuantLane::Fp8Tensorwise),
+            "nvfp4" => Ok(QuantLane::Nvfp4),
+            "svdq.nvfp4" => Ok(QuantLane::SvdqNvfp4),
+            "w4a8.convrot" => Ok(QuantLane::W4A8ConvRot),
+            other => Err(Error::Weights(format!(
+                "tensor {:?}: unsupported quantization scheme {other:?}",
+                tensor.key
+            ))),
+        },
     }
 }
 
@@ -260,7 +222,7 @@ fn validate_tensor(
             tensor.key, tensor.shape, expected.shape
         )));
     }
-    let lane = QuantLane::from_tensor(tensor)?;
+    let lane = quant_lane_from_tensor(tensor)?;
     if !expected.quantizable && lane != QuantLane::Bf16 && lane != QuantLane::Fp16 {
         return Err(Error::Weights(format!(
             "{component}/{}: non-quantizable tensor must stay unquantized (found {lane:?})",

@@ -1,10 +1,10 @@
 //! Native CUDA kernel registry & exact inventory reused from `cozy-runtime/kernels/csrc/`.
 //!
-//! `cozy-dit` never ships naive fallback CUDA kernels, never embeds `.fatbin` blobs via
+//! `ember-kernels` never ships naive fallback CUDA kernels, never embeds `.fatbin` blobs via
 //! `include_bytes!`, and never requires Python, PyTorch, Triton, or `uv`. Instead, it loads
 //! Cozy's top-tier precompiled CUDA kernels as **per-SM sidecar `.fatbin` files** via
-//! `cuModuleLoad` (`cozy_kernels_sm86.fatbin`, `cozy_kernels_sm89.fatbin`,
-//! `cozy_kernels_sm90.fatbin`, `cozy_kernels_sm120.fatbin`; ~40–60 MiB per user GPU,
+//! `cuModuleLoad` (`ember_kernels_sm86.fatbin`, `ember_kernels_sm89.fatbin`,
+//! `ember_kernels_sm90.fatbin`, `ember_kernels_sm120.fatbin`; ~40–60 MiB per user GPU,
 //! ~150–250 MiB total across all SM targets):
 //!
 //! - `gemm/`: `int8.convrot` (`rotate.cu`, `gemm_sm80.cu`, `gemm_tma.cu`), `fp8.rowwise`
@@ -20,8 +20,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::weights::QuantLane;
-use crate::{Error, Result};
+use crate::{Error, QuantLane, Result};
 
 /// Target footprint for the complete multi-SM precompiled `.fatbin` catalog (~150–250 MiB total).
 pub const TARGET_BUNDLE_FOOTPRINT_MIN_MIB: u64 = 150;
@@ -91,7 +90,7 @@ impl SmArch {
 
     /// Canonical per-SM sidecar `.fatbin` file name loaded at runtime via `cuModuleLoad`.
     pub fn sidecar_filename(self) -> String {
-        format!("cozy_kernels_sm{}.fatbin", self.sm_code())
+        format!("ember_kernels_sm{}.fatbin", self.sm_code())
     }
 }
 
@@ -114,7 +113,7 @@ pub struct KernelDescriptor {
     pub category: KernelCategory,
     /// Exact upstream source files under `cozy-runtime/kernels/csrc/`.
     pub csrc_files: &'static [&'static str],
-    /// Exported C-ABI entrypoint symbol(s) called by `cozy-dit`.
+    /// Exported C-ABI entrypoint symbol(s) called by `ember-dit`.
     pub entrypoints: &'static [&'static str],
     /// Supported SM compute capabilities.
     pub supported_arches: &'static [SmArch],
@@ -537,7 +536,7 @@ mod tests {
                 arch.sidecar_filename()
             );
         }
-        assert_eq!(SmArch::Sm120.sidecar_filename(), "cozy_kernels_sm120.fatbin");
+        assert_eq!(SmArch::Sm120.sidecar_filename(), "ember_kernels_sm120.fatbin");
     }
 
     #[test]

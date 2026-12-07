@@ -13,16 +13,13 @@
 //! - 4D RoPE axes `[32, 32, 32, 32]` (`theta = 2000.0`), `(t, h, w, l)` IDs with reference
 //!   images placed at `t = 10 * (1 + index)`.
 
+#![deny(unsafe_code)]
+#![deny(unreachable_pub)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+use ember_kernels::{BlockKernelOp, QuantLane};
 use serde::{Deserialize, Serialize};
 use tensorfs::format::Component;
-
-use crate::graph::{BlockGraphSpec, BlockKernelOp};
-use crate::models::{
-    BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
-};
-use crate::scheduler::{FlowScheduleKind, build_schedule};
-use crate::weights::QuantLane;
-use crate::{Error, Result};
 
 /// Pixels per packed latent token (VAE 8× spatial downsample × 2×2 patchify).
 pub const FLUX2_PATCH_PX: u32 = 16;
@@ -33,6 +30,50 @@ pub const FLUX2_ROPE_THETA: f64 = 2000.0;
 pub const FLUX2_ROPE_AXES_DIMS: [usize; 4] = [32, 32, 32, 32];
 /// Max prompt token count (`packages/flux-2/flux_2/model.py::MAX_TOKENS`).
 pub const FLUX2_MAX_TEXT_TOKENS: u32 = 512;
+
+/// Typed error surface for `flux-2`.
+#[derive(Debug, thiserror::Error)]
+pub enum Flux2Error {
+    #[error("invalid FLUX.2 configuration: {0}")]
+    Config(String),
+}
+
+/// Crate-wide result alias for `flux-2`.
+pub type Result<T> = std::result::Result<T, Flux2Error>;
+
+/// Expected tensor declaration in a FLUX.2 `cozytensors/1` transformer component.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flux2ExpectedTensor {
+    pub key: String,
+    pub shape: Vec<u64>,
+    pub quantizable: bool,
+    pub optional: bool,
+}
+
+/// Whether a weight group stays permanently resident or streams per-block via `varena` VMM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Flux2BlockGroupKind {
+    PinnedShared,
+    StreamedBlock,
+}
+
+/// Logical grouping of FLUX.2 tensors into a `varena` `Region`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flux2BlockGroup {
+    pub name: String,
+    pub kind: Flux2BlockGroupKind,
+    pub tensor_keys: Vec<String>,
+}
+
+/// Per-block kernel capture plan produced by [`Flux2Model::block_kernel_plan`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Flux2BlockPlan {
+    pub block_index: usize,
+    pub name: String,
+    pub estimated_ms: f64,
+    pub ops: Vec<BlockKernelOp>,
+}
 
 /// FLUX.2 model checkpoint variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,7 +256,7 @@ impl Flux2Config {
         }
 
         if cfg.num_layers == 0 || cfg.num_single_layers == 0 || cfg.hidden_dim() == 0 {
-            return Err(Error::Config(
+            return Err(Flux2Error::Config(
                 "invalid Flux2Transformer2DModel dimensions in checkpoint".into(),
             ));
         }
@@ -329,226 +370,7 @@ impl Flux2Model {
         Ok(Self::new(Flux2Config::from_component(component)?))
     }
 
-    fn pinned_expected(&self) -> Vec<ExpectedTensor> {
-        let d = self.config.hidden_dim();
-        let mut out = vec![
-            ExpectedTensor {
-                key: "context_embedder.weight".into(),
-                shape: vec![d, self.config.joint_attention_dim],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "double_stream_modulation_img.linear.weight".into(),
-                shape: vec![6 * d, d],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "double_stream_modulation_txt.linear.weight".into(),
-                shape: vec![6 * d, d],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "single_stream_modulation.linear.weight".into(),
-                shape: vec![3 * d, d],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "time_guidance_embed.timestep_embedder.linear_1.weight".into(),
-                shape: vec![d, self.config.timestep_embed_dim],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "time_guidance_embed.timestep_embedder.linear_2.weight".into(),
-                shape: vec![d, d],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "x_embedder.weight".into(),
-                shape: vec![d, self.config.in_channels],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "norm_out.linear.weight".into(),
-                shape: vec![2 * d, d],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "proj_out.weight".into(),
-                shape: vec![self.config.out_channels, d],
-                quantizable: false,
-                optional: false,
-            },
-        ];
-        if self.config.guidance_embeds {
-            out.push(ExpectedTensor {
-                key: "time_guidance_embed.guidance_embedder.linear_1.weight".into(),
-                shape: vec![d, self.config.timestep_embed_dim],
-                quantizable: false,
-                optional: false,
-            });
-            out.push(ExpectedTensor {
-                key: "time_guidance_embed.guidance_embedder.linear_2.weight".into(),
-                shape: vec![d, d],
-                quantizable: false,
-                optional: false,
-            });
-        }
-        out
-    }
-
-    fn double_block_expected(&self, idx: usize) -> Vec<ExpectedTensor> {
-        let d = self.config.hidden_dim();
-        let h = self.config.attention_head_dim;
-        let ff = self.config.ff_inner_dim();
-        let p = format!("transformer_blocks.{idx}");
-        vec![
-            ExpectedTensor {
-                key: format!("{p}.attn.add_k_proj.weight"),
-                shape: vec![d, d],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.add_q_proj.weight"),
-                shape: vec![d, d],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.add_v_proj.weight"),
-                shape: vec![d, d],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.norm_added_k.weight"),
-                shape: vec![h],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.norm_added_q.weight"),
-                shape: vec![h],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.norm_k.weight"),
-                shape: vec![h],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.norm_q.weight"),
-                shape: vec![h],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.to_add_out.weight"),
-                shape: vec![d, d],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.to_k.weight"),
-                shape: vec![d, d],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.to_out.0.weight"),
-                shape: vec![d, d],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.to_q.weight"),
-                shape: vec![d, d],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.to_v.weight"),
-                shape: vec![d, d],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.ff.linear_in.weight"),
-                shape: vec![2 * ff, d],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.ff.linear_out.weight"),
-                shape: vec![d, ff],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.ff_context.linear_in.weight"),
-                shape: vec![2 * ff, d],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.ff_context.linear_out.weight"),
-                shape: vec![d, ff],
-                quantizable: true,
-                optional: false,
-            },
-        ]
-    }
-
-    fn single_block_expected(&self, idx: usize) -> Vec<ExpectedTensor> {
-        let d = self.config.hidden_dim();
-        let h = self.config.attention_head_dim;
-        let ff = self.config.ff_inner_dim();
-        let p = format!("single_transformer_blocks.{idx}");
-        vec![
-            ExpectedTensor {
-                key: format!("{p}.attn.norm_k.weight"),
-                shape: vec![h],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.norm_q.weight"),
-                shape: vec![h],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.to_out.weight"),
-                shape: vec![d, d + ff],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.to_qkv_mlp_proj.weight"),
-                shape: vec![3 * d + 2 * ff, d],
-                quantizable: true,
-                optional: false,
-            },
-        ]
-    }
-}
-
-impl DitArchitecture for Flux2Model {
-    fn family(&self) -> ModelFamily {
-        ModelFamily::Flux2
-    }
-
-    fn variant_name(&self) -> String {
+    pub fn variant_name(&self) -> String {
         match self.config.variant {
             Flux2Variant::Dev => "flux-2-dev".into(),
             Flux2Variant::Klein9B => "flux-2-klein-9b".into(),
@@ -562,15 +384,229 @@ impl DitArchitecture for Flux2Model {
         }
     }
 
-    fn component_name(&self) -> &'static str {
+    pub fn component_name(&self) -> &'static str {
         "transformer"
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
+    pub fn class_names(&self) -> &'static [&'static str] {
         &["Flux2Transformer2DModel"]
     }
 
-    fn expected_tensors(&self) -> Vec<ExpectedTensor> {
+    fn pinned_expected(&self) -> Vec<Flux2ExpectedTensor> {
+        let d = self.config.hidden_dim();
+        let mut out = vec![
+            Flux2ExpectedTensor {
+                key: "context_embedder.weight".into(),
+                shape: vec![d, self.config.joint_attention_dim],
+                quantizable: false,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: "double_stream_modulation_img.linear.weight".into(),
+                shape: vec![6 * d, d],
+                quantizable: false,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: "double_stream_modulation_txt.linear.weight".into(),
+                shape: vec![6 * d, d],
+                quantizable: false,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: "single_stream_modulation.linear.weight".into(),
+                shape: vec![3 * d, d],
+                quantizable: false,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: "time_guidance_embed.timestep_embedder.linear_1.weight".into(),
+                shape: vec![d, self.config.timestep_embed_dim],
+                quantizable: false,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: "time_guidance_embed.timestep_embedder.linear_2.weight".into(),
+                shape: vec![d, d],
+                quantizable: false,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: "x_embedder.weight".into(),
+                shape: vec![d, self.config.in_channels],
+                quantizable: false,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: "norm_out.linear.weight".into(),
+                shape: vec![2 * d, d],
+                quantizable: false,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: "proj_out.weight".into(),
+                shape: vec![self.config.out_channels, d],
+                quantizable: false,
+                optional: false,
+            },
+        ];
+        if self.config.guidance_embeds {
+            out.push(Flux2ExpectedTensor {
+                key: "time_guidance_embed.guidance_embedder.linear_1.weight".into(),
+                shape: vec![d, self.config.timestep_embed_dim],
+                quantizable: false,
+                optional: false,
+            });
+            out.push(Flux2ExpectedTensor {
+                key: "time_guidance_embed.guidance_embedder.linear_2.weight".into(),
+                shape: vec![d, d],
+                quantizable: false,
+                optional: false,
+            });
+        }
+        out
+    }
+
+    fn double_block_expected(&self, idx: usize) -> Vec<Flux2ExpectedTensor> {
+        let d = self.config.hidden_dim();
+        let h = self.config.attention_head_dim;
+        let ff = self.config.ff_inner_dim();
+        let p = format!("transformer_blocks.{idx}");
+        vec![
+            Flux2ExpectedTensor {
+                key: format!("{p}.attn.add_k_proj.weight"),
+                shape: vec![d, d],
+                quantizable: true,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.attn.add_q_proj.weight"),
+                shape: vec![d, d],
+                quantizable: true,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.attn.add_v_proj.weight"),
+                shape: vec![d, d],
+                quantizable: true,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.attn.norm_added_k.weight"),
+                shape: vec![h],
+                quantizable: false,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.attn.norm_added_q.weight"),
+                shape: vec![h],
+                quantizable: false,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.attn.norm_k.weight"),
+                shape: vec![h],
+                quantizable: false,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.attn.norm_q.weight"),
+                shape: vec![h],
+                quantizable: false,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.attn.to_add_out.weight"),
+                shape: vec![d, d],
+                quantizable: true,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.attn.to_k.weight"),
+                shape: vec![d, d],
+                quantizable: true,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.attn.to_out.0.weight"),
+                shape: vec![d, d],
+                quantizable: true,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.attn.to_q.weight"),
+                shape: vec![d, d],
+                quantizable: true,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.attn.to_v.weight"),
+                shape: vec![d, d],
+                quantizable: true,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.ff.linear_in.weight"),
+                shape: vec![2 * ff, d],
+                quantizable: true,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.ff.linear_out.weight"),
+                shape: vec![d, ff],
+                quantizable: true,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.ff_context.linear_in.weight"),
+                shape: vec![2 * ff, d],
+                quantizable: true,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.ff_context.linear_out.weight"),
+                shape: vec![d, ff],
+                quantizable: true,
+                optional: false,
+            },
+        ]
+    }
+
+    fn single_block_expected(&self, idx: usize) -> Vec<Flux2ExpectedTensor> {
+        let d = self.config.hidden_dim();
+        let h = self.config.attention_head_dim;
+        let ff = self.config.ff_inner_dim();
+        let p = format!("single_transformer_blocks.{idx}");
+        vec![
+            Flux2ExpectedTensor {
+                key: format!("{p}.attn.norm_k.weight"),
+                shape: vec![h],
+                quantizable: false,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.attn.norm_q.weight"),
+                shape: vec![h],
+                quantizable: false,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.attn.to_out.weight"),
+                shape: vec![d, d + ff],
+                quantizable: true,
+                optional: false,
+            },
+            Flux2ExpectedTensor {
+                key: format!("{p}.attn.to_qkv_mlp_proj.weight"),
+                shape: vec![3 * d + 2 * ff, d],
+                quantizable: true,
+                optional: false,
+            },
+        ]
+    }
+
+    /// Every expected tensor key and exact logical shape in the FLUX.2 transformer component.
+    pub fn expected_tensors(&self) -> Vec<Flux2ExpectedTensor> {
         let mut all = self.pinned_expected();
         for i in 0..self.config.num_layers {
             all.extend(self.double_block_expected(i));
@@ -581,11 +617,12 @@ impl DitArchitecture for Flux2Model {
         all
     }
 
-    fn block_groups(&self) -> Vec<BlockGroupSpec> {
+    /// Partition of all 331 tensors into 1 pinned shared region + 56 streamed per-block regions.
+    pub fn block_groups(&self) -> Vec<Flux2BlockGroup> {
         let mut groups = Vec::with_capacity(1 + self.config.total_blocks());
-        groups.push(BlockGroupSpec {
+        groups.push(Flux2BlockGroup {
             name: "pinned_shared".into(),
-            kind: BlockGroupKind::PinnedShared,
+            kind: Flux2BlockGroupKind::PinnedShared,
             tensor_keys: self
                 .pinned_expected()
                 .into_iter()
@@ -593,9 +630,9 @@ impl DitArchitecture for Flux2Model {
                 .collect(),
         });
         for i in 0..self.config.num_layers {
-            groups.push(BlockGroupSpec {
+            groups.push(Flux2BlockGroup {
                 name: format!("transformer_blocks.{i}"),
-                kind: BlockGroupKind::StreamedBlock,
+                kind: Flux2BlockGroupKind::StreamedBlock,
                 tensor_keys: self
                     .double_block_expected(i)
                     .into_iter()
@@ -604,9 +641,9 @@ impl DitArchitecture for Flux2Model {
             });
         }
         for i in 0..self.config.num_single_layers {
-            groups.push(BlockGroupSpec {
+            groups.push(Flux2BlockGroup {
                 name: format!("single_transformer_blocks.{i}"),
-                kind: BlockGroupKind::StreamedBlock,
+                kind: Flux2BlockGroupKind::StreamedBlock,
                 tensor_keys: self
                     .single_block_expected(i)
                     .into_iter()
@@ -617,9 +654,10 @@ impl DitArchitecture for Flux2Model {
         groups
     }
 
-    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let seq = geom.total_sequence_tokens(FLUX2_PATCH_PX) as u64;
-        let batch = u64::from(geom.batch.max(1));
+    /// Estimate peak working activation + attention scratch bytes for `(batch, total_seq_tokens)`.
+    pub fn estimate_activation_bytes(&self, batch: u32, total_seq_tokens: usize) -> u64 {
+        let seq = total_seq_tokens as u64;
+        let batch = u64::from(batch.max(1));
         let d = self.config.hidden_dim();
         let ff = self.config.ff_inner_dim();
         // Working ping-pong hidden states + Q/K/V + SwiGLU intermediate + RoPE freqs + quant scratch:
@@ -631,28 +669,17 @@ impl DitArchitecture for Flux2Model {
         hidden_and_qkv + mlp_scratch + rope_and_workspace
     }
 
-    fn default_schedule(&self, geom: &DenoiseGeometry, steps: usize, turbo: bool) -> Vec<f64> {
-        let image_tokens = geom.latent_tokens(FLUX2_PATCH_PX);
-        build_schedule(
-            FlowScheduleKind::Flux2Empirical {
-                image_tokens,
-                turbo,
-            },
-            steps,
-        )
-    }
-
-    fn block_graph_spec(
+    /// Build the ordered kernel capture specification for streamed block `block_index`.
+    pub fn block_kernel_plan(
         &self,
         block_index: usize,
-        geom: &DenoiseGeometry,
+        seq_len: usize,
         lane: QuantLane,
-    ) -> BlockGraphSpec {
+    ) -> Flux2BlockPlan {
         let d = self.config.hidden_dim() as usize;
         let ff = self.config.ff_inner_dim() as usize;
         let heads = self.config.num_attention_heads as usize;
         let head_dim = self.config.attention_head_dim as usize;
-        let seq_len = geom.total_sequence_tokens(FLUX2_PATCH_PX);
         let fused_quant = !matches!(lane, QuantLane::Bf16 | QuantLane::Fp16);
 
         if block_index < self.config.num_layers {
@@ -787,10 +814,9 @@ impl DitArchitecture for Flux2Model {
                     lane: img_lane,
                 },
             ];
-            BlockGraphSpec {
+            Flux2BlockPlan {
                 block_index,
                 name: p,
-                region_bytes: 0,
                 estimated_ms: 8.5,
                 ops,
             }
@@ -836,10 +862,9 @@ impl DitArchitecture for Flux2Model {
                     lane: single_lane,
                 },
             ];
-            BlockGraphSpec {
+            Flux2BlockPlan {
                 block_index,
                 name: p,
-                region_bytes: 0,
                 estimated_ms: 5.0,
                 ops,
             }

@@ -1,9 +1,9 @@
-//! `cozy-dit` CLI & drop-in `executor-api` binary (`xs-232`, Vertical Slice 1).
+//! `ember-dit` CLI & drop-in `executor-api` binary (`xs-232`, Vertical Slice 1).
 //!
 //! Usage:
-//! - `cozy-dit --inspect-plan <CHECKPOINT.cozytensors|DIR> [--vram-gib 6.0] [--width 1024] [--height 1024] [--steps 50] [--turbo] [--arch sm120] [--json]`
-//! - `cozy-dit --kernels [--json]`
-//! - `cozy-dit --serve-socket <UNIX_SOCKET> [--vram-gib 6.0] [--arch sm120]`
+//! - `ember-dit --inspect-plan <CHECKPOINT.cozytensors|DIR> [--vram-gib 6.0] [--width 1024] [--height 1024] [--steps 50] [--turbo] [--arch sm120] [--json]`
+//! - `ember-dit --kernels [--json]`
+//! - `ember-dit --serve-socket <UNIX_SOCKET> [--vram-gib 6.0] [--arch sm120]`
 
 #![deny(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -12,15 +12,15 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use cozy_dit::kernels::{
+use ember_dit::kernels::{
     KernelRegistry, SmArch, TARGET_BUNDLE_FOOTPRINT_MAX_MIB, TARGET_BUNDLE_FOOTPRINT_MIN_MIB,
 };
-use cozy_dit::models::DenoiseGeometry;
-use cozy_dit::server::ServerConfig;
+use ember_dit::models::DenoiseGeometry;
+use ember_dit::server::ServerConfig;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "cozy-dit",
+    name = "ember-dit",
     version,
     about = "Zero-Python Rust DiT executor (xs-232): TensorFS + varena VMM + explicit per-block cuGraphLaunch"
 )]
@@ -71,13 +71,13 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("cozy-dit: {err}");
+            eprintln!("ember-dit: {err}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn run(cli: Cli) -> cozy_dit::Result<()> {
+fn run(cli: Cli) -> ember_dit::Result<()> {
     let arch = SmArch::parse(&cli.arch)?;
     let vram_bytes = (cli.vram_gib * 1024.0 * 1024.0 * 1024.0) as u64;
 
@@ -87,7 +87,7 @@ fn run(cli: Cli) -> cozy_dit::Result<()> {
             println!("{}", serde_json::to_string_pretty(reg.descriptors())?);
         } else {
             println!(
-                "cozy-dit native CUDA kernel inventory ({} units; per-SM sidecar {} ~{} MiB via cuModuleLoad, multi-SM catalog ~{} MiB [target {}–{} MiB], zero Python/PyTorch):",
+                "ember-dit native CUDA kernel inventory ({} units; per-SM sidecar {} ~{} MiB via cuModuleLoad, multi-SM catalog ~{} MiB [target {}–{} MiB], zero Python/PyTorch):",
                 reg.descriptors().len(),
                 arch.sidecar_filename(),
                 reg.estimated_sidecar_mib(arch),
@@ -114,7 +114,7 @@ fn run(cli: Cli) -> cozy_dit::Result<()> {
             text_tokens: 512,
             reference_tokens: 0,
         };
-        let report = cozy_dit::inspect_checkpoint_plan(
+        let report = ember_dit::inspect_checkpoint_plan(
             &path,
             vram_bytes,
             geom,
@@ -167,18 +167,18 @@ fn run(cli: Cli) -> cozy_dit::Result<()> {
                 target_arch: arch,
                 transport_challenge: std::env::var("COZY_TRANSPORT_CHALLENGE").unwrap_or_default(),
             };
-            return cozy_dit::server::serve_unix_socket(&socket, cfg);
+            return ember_dit::server::serve_unix_socket(&socket, cfg);
         }
         #[cfg(not(unix))]
         {
             let _ = socket;
-            return Err(cozy_dit::Error::Config(
+            return Err(ember_dit::Error::Config(
                 "Unix socket serve mode is only available on Unix targets".into(),
             ));
         }
     }
 
-    Err(cozy_dit::Error::Config(
+    Err(ember_dit::Error::Config(
         "specify one of `--inspect-plan <PATH>`, `--kernels`, or `--serve-socket <SOCKET>`".into(),
     ))
 }

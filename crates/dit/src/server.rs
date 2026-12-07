@@ -67,7 +67,7 @@ pub fn write_frame<W: Write>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
     writer.flush()
 }
 
-/// Configuration for the `cozy-dit` executor server process.
+/// Configuration for the `ember-dit` executor server process.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub default_vram_bytes: u64,
@@ -103,7 +103,7 @@ struct PreparedCall {
     cancelled: Arc<AtomicBool>,
 }
 
-/// Stateful `executor-api` session hosted by `cozy-dit`.
+/// Stateful `executor-api` session hosted by `ember-dit`.
 pub struct ExecutorSession {
     config: ServerConfig,
     started: bool,
@@ -162,7 +162,7 @@ impl ExecutorSession {
             Command::Fork(_) => Some(refusal(
                 "fork",
                 "unsupported",
-                "cozy-dit starts natively in <20 ms with zero Python and does not require Zygote fork/1",
+                "ember-dit starts natively in <20 ms with zero Python and does not require Zygote fork/1",
             )),
         }
     }
@@ -176,7 +176,7 @@ impl ExecutorSession {
             "pid": pid,
             "ppid": 0u32,
             "pgid": pid,
-            "runtime_version": format!("cozy-dit/{}", env!("CARGO_PKG_VERSION")),
+            "runtime_version": format!("ember-dit/{}", env!("CARGO_PKG_VERSION")),
             "tensorfs_version": tensorfs::VERSION,
             "sealed": {},
             "previews": 1u32,
@@ -201,7 +201,7 @@ impl ExecutorSession {
         let kernels_absent = if cfg!(feature = "cuda") {
             String::new()
         } else {
-            "cozy-dit built without `--features cuda`; offline planning and IPC contract active"
+            "ember-dit built without `--features cuda`; offline planning and IPC contract active"
                 .to_owned()
         };
         let reg = KernelRegistry::native_inventory();
@@ -212,7 +212,7 @@ impl ExecutorSession {
             "kernels_absent": kernels_absent,
             "stages": [["init_registry", 0.1]],
             "fields": {
-                "executor": "cozy-dit",
+                "executor": "ember-dit",
                 "target_arch": self.config.target_arch,
                 "vram_budget_bytes": self.vram_budget_bytes,
                 "native_kernels": reg.descriptors().len(),
@@ -494,14 +494,14 @@ impl ExecutorSession {
         // Never fake GPU image outputs when CUDA kernels / GPU device are unavailable.
         let detail = if cfg!(feature = "cuda") {
             format!(
-                "cozy-dit GPU invoke for {} ({} blocks, {} B peak VRAM verified) requires precompiled libcozy_kernels.so and live CUDA device",
+                "ember-dit GPU invoke for {} ({} blocks, {} B peak VRAM verified) requires precompiled ember_kernels sidecar and live CUDA device",
                 loaded.arch.variant_name(),
                 loaded.weights.blocks.len(),
                 loaded.verification.peak_total_vram_bytes,
             )
         } else {
             format!(
-                "cozy-dit was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
+                "ember-dit was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
                 loaded.arch.variant_name(),
                 loaded.weights.blocks.len(),
             )

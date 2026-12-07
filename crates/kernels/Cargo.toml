@@ -1,0 +1,26 @@
+[package]
+name = "ember-kernels"
+description = "Per-SM sidecar .fatbin CUDA kernel catalog, cuModuleLoad loader, and C-ABI dispatch signatures for Ember native executors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ember_kernels"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Dynamic per-SM sidecar kernel library loading via libloading (no compile-time CUDA SDK needed).
+cuda = ["dep:libloading"]
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+libloading = { workspace = true, optional = true }
+
+[lints]
+workspace = true

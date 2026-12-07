@@ -96,7 +96,8 @@ pub struct BlockGroupSpec {
     pub tensor_keys: Vec<String>,
 }
 
-/// Architecture contract implemented by each flagship model topology inside `cozy-dit`.
+/// Architecture contract implemented by each flagship model topology plugged into `ember-dit`
+/// (from `crates/models/*`, starting with `crates/models/flux-2`).
 pub trait DitArchitecture: Send + Sync {
     fn family(&self) -> ModelFamily;
     fn variant_name(&self) -> String;

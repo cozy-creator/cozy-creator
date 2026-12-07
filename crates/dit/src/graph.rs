@@ -17,51 +17,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::weights::QuantLane;
+pub use ember_kernels::BlockKernelOp;
+
 use crate::{Error, Result};
 
 /// Windows WDDM TDR safety budget per single `CUgraphExec` launch (well below 2,000 ms TDR).
 pub const WDDM_TDR_GUARD_MS: f64 = 250.0;
-
-/// One kernel operation inside a per-block `CUgraphExec` capture specification.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum BlockKernelOp {
-    /// AdaLN-Zero / LayerNorm + modulation shift/scale/gate preparation.
-    ModulatedNorm {
-        label: String,
-        hidden_dim: usize,
-        fused_with_quant: bool,
-    },
-    /// Quantized or dense linear projection (`cozy_int8`, `cozy_fp8`, `cozy_svdq`, `cuBLASLt`).
-    Linear {
-        label: String,
-        weight_key: String,
-        in_features: usize,
-        out_features: usize,
-        lane: QuantLane,
-    },
-    /// Fused Q/K RMSNorm + 4D RoPE (`launch_rms_rope_kernel`).
-    QkRmsNormRope {
-        label: String,
-        heads: usize,
-        head_dim: usize,
-        interleaved: bool,
-    },
-    /// Joint or self attention (`sage3`, `fa3`, or `attn4`).
-    Attention {
-        label: String,
-        heads: usize,
-        head_dim: usize,
-        seq_len: usize,
-    },
-    /// Gated SwiGLU / GeGLU activation + residual gate add.
-    GatedMlpResidual {
-        label: String,
-        hidden_dim: usize,
-        ff_dim: usize,
-    },
-}
 
 /// Complete capture specification for one per-block `CUgraphExec` (`graph_block[i]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

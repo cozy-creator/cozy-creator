@@ -1,5 +1,5 @@
 [package]
-name = "cozy-dit"
+name = "ember-dit"
 description = "Zero-Python Rust DiT diffusion & video executor (xs-232): TensorFS + varena VMM + explicit per-block cuGraphLaunch behind executor-api"
 version.workspace = true
 edition.workspace = true
@@ -8,21 +8,23 @@ license.workspace = true
 publish.workspace = true
 
 [lib]
-name = "cozy_dit"
+name = "ember_dit"
 path = "src/lib.rs"
 
 [[bin]]
-name = "cozy-dit"
+name = "ember-dit"
 path = "src/main.rs"
 
 [features]
 default = []
-# Dynamic CUDA Driver / cuBLASLt / precompiled Cozy kernel bundle FFI + varena VMM residency.
-cuda = ["dep:varena", "dep:libloading", "tensorfs/cuda"]
+# Dynamic CUDA Driver / cuBLASLt / precompiled Ember kernel sidecar FFI + varena VMM residency.
+cuda = ["dep:varena", "dep:libloading", "tensorfs/cuda", "ember-kernels/cuda"]
 
 [dependencies]
 clap.workspace = true
+ember-kernels = { path = "../kernels" }
 executor-api.workspace = true
+flux-2 = { path = "../models/flux-2" }
 platform = { workspace = true, features = ["seams"] }
 serde.workspace = true
 serde_json.workspace = true

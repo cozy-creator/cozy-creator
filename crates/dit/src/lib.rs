@@ -1,23 +1,26 @@
-//! Zero-Python Rust DiT diffusion & video executor (`xs-232`, Vertical Slice 1).
+//! Zero-Python Rust DiT diffusion & video executor (`crates/dit`, package & binary `ember-dit`; `xs-232` Vertical Slice 1).
 //!
-//! `cozy-dit` executes Cozy's flagship diffusion and video transformers directly from
+//! `ember-dit` executes Cozy's flagship diffusion and video transformers directly from
 //! `tensorfs` `cozytensors` checkpoints over `varena` CUDA VMM stable virtual addresses,
 //! using explicit per-block `CUgraphExec` capture/replay (`cuGraphLaunch`) overlapped with
 //! async copy-stream VMM prefetch and eviction behind the standard `executor-api` seam.
 //!
-//! Architecture invariants (Owner decisions 2026-12-06):
+//! Architecture invariants (Owner decisions 2026-12-06 & 2026-12-07):
 //! - Zero Python, PyTorch, Triton, or `uv` runtime dependency. Precompiled CUDA `.fatbin`
-//!   kernels reused from `cozy-runtime/kernels/csrc/` are loaded from **per-SM sidecar files**
-//!   (`sm86`/`sm89`/`sm90`/`sm120`, ~40–60 MiB per user GPU, ~150–250 MiB total across all SM
-//!   targets) via `cuModuleLoad` — never baked into the Rust binary via `include_bytes!`.
-//! - Separate native executor binary from `cozy-llm` (`libllama`, C++/CMake, Day-1 macOS
-//!   Metal/Windows/Linux), both sharing the exact same `executor-api` wire seam inside the
-//!   single `cozy-creator` Cargo workspace monorepo (where `varena::ledger` folds into `varena`
-//!   with feature-gated `cuda`).
+//!   kernels reused from `cozy-runtime/kernels/csrc/` are catalogued and loaded via
+//!   `ember-kernels` (`crates/kernels`) from **per-SM sidecar files**
+//!   (`ember_kernels_sm{86,89,90,120}.fatbin`, ~40–60 MiB per user GPU, ~150–250 MiB total
+//!   across all SM targets) via `cuModuleLoad` — never baked into the Rust binary via `include_bytes!`.
+//! - Separate native executor binary from `ember-llm` (`crates/llm`, `libllama`, C++/CMake,
+//!   Day-1 macOS Metal/Windows/Linux), both sharing the exact same `executor-api` wire seam
+//!   inside the single `cozy-creator` Cargo workspace monorepo (where `varena-ledger` folds into
+//!   `varena::ledger` behind an optional `cuda` feature).
+//! - Flagship model topologies live under `crates/models/*` (starting with `crates/models/flux-2`,
+//!   Cargo package `flux-2`).
 //! - Per-block `CUgraphExec` granularity: WDDM-safe (<2 s TDR limit), instant cooperative
 //!   block-boundary cancellation, and deterministic 6 GiB consumer-GPU VMM streaming.
-//! - Crate root denies `unsafe_code`; all CUDA Driver / cuBLASLt / kernel-bundle FFI lives
-//!   exclusively inside `cuda_ffi` (gated behind `--features cuda`).
+//! - Crate root denies `unsafe_code`; all CUDA Driver / cuBLASLt FFI lives exclusively inside
+//!   `cuda_ffi` (gated behind `--features cuda`).
 
 #![deny(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -26,7 +29,7 @@
 #[cfg(feature = "cuda")]
 pub mod cuda_ffi;
 pub mod graph;
-pub mod kernels;
+pub use ember_kernels as kernels;
 pub mod models;
 pub mod scheduler;
 pub mod server;
@@ -47,7 +50,7 @@ use crate::weights::{CheckpointResolver, QuantLane, ResolvedModelWeights};
 /// Crate-wide result alias.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Typed error surface for `cozy-dit`.
+/// Typed error surface for `ember-dit`.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid configuration: {0}")]
@@ -70,6 +73,23 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("CUDA execution unavailable: {0}")]
     CudaUnavailable(String),
+}
+
+impl From<ember_kernels::Error> for Error {
+    fn from(err: ember_kernels::Error) -> Self {
+        match err {
+            ember_kernels::Error::Config(msg) => Self::Config(msg),
+            ember_kernels::Error::Kernel(msg) => Self::Kernel(msg),
+        }
+    }
+}
+
+impl From<flux_2::Flux2Error> for Error {
+    fn from(err: flux_2::Flux2Error) -> Self {
+        match err {
+            flux_2::Flux2Error::Config(msg) => Self::Config(msg),
+        }
+    }
 }
 
 /// Offline inspection report produced by `--inspect-plan` on a real `tensorfs` checkpoint.
