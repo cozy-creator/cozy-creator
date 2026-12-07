@@ -2392,7 +2392,7 @@ impl Store {
     pub(crate) fn updated_since(&self, machine: &str, number: u64) -> Result<bool> {
         self.read(|db| {
             let sql = "SELECT EXISTS(SELECT 1 FROM runs WHERE machine = ?1 AND kind = 'update' AND state = 'settled' AND number > ?2)";
-            Ok(db.query_row(sql, params![machine, number], |r| r.get::<_, bool>(0))?)
+            Ok(db.query_row(sql, params![machine, number as i64], |r| r.get::<_, bool>(0))?)
         })
     }
 
