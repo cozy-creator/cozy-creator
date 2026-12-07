@@ -9,7 +9,7 @@ use std::{
 
 use api::{
     calcifer::{self, hub, project, report, tool},
-    error, interface,
+    interface,
 };
 use ts_rs::{Config, TS, TypeVisitor};
 
@@ -39,13 +39,10 @@ impl TypeVisitor for Declared {
 
 fn main() {
     let mut v = Declared { cfg: Config::new().with_large_int("number"), seen: HashSet::new(), decls: BTreeMap::new() };
-    v.visit::<error::Envelope>();
     v.visit::<interface::Snap>();
     v.visit::<calcifer::CalciferStatus>();
     v.visit::<calcifer::Settings>();
     v.visit::<calcifer::Appearance>();
-    v.visit::<calcifer::RemoveModel>();
-    v.visit::<calcifer::RemovedModel>();
     v.visit::<calcifer::ProjectShowReply>();
     v.visit::<calcifer::StreamEvent>();
     v.visit::<calcifer::Event>();
@@ -58,10 +55,7 @@ fn main() {
     v.visit::<calcifer::Target>();
     v.visit::<calcifer::Play>();
     v.visit::<calcifer::MachineList>();
-    v.visit::<calcifer::MachineLog>();
     v.visit::<calcifer::GpuUse>();
-    v.visit::<calcifer::MachinePackages>();
-    v.visit::<calcifer::MachineModels>();
     v.visit::<calcifer::MachineUpdate>();
     v.visit::<calcifer::Updating>();
     v.visit::<calcifer::NewMachine>();
@@ -74,10 +68,7 @@ fn main() {
     v.visit::<project::Open>();
     v.visit::<project::Opened>();
     v.visit::<project::Address>();
-    v.visit::<project::AppearanceKept>();
-    v.visit::<project::Name>();
     v.visit::<project::Moved>();
-    v.visit::<project::Key>();
     v.visit::<project::ProjectView>();
     v.visit::<project::ProjectViewPatch>();
     v.visit::<project::VaultStatus>();
@@ -87,7 +78,6 @@ fn main() {
     v.visit::<project::State>();
     v.visit::<project::Asked>();
     v.visit::<project::Runs>();
-    v.visit::<project::FitAsk>();
     v.visit::<project::Fit>();
     v.visit::<project::AssetVersions>();
     v.visit::<project::ReadAssets>();
@@ -100,28 +90,20 @@ fn main() {
     v.visit::<project::AssetPatched>();
     v.visit::<project::AssetDeleted>();
     v.visit::<project::VersionMoved>();
-    v.visit::<project::VersionPatch>();
-    v.visit::<project::VersionPatched>();
-    v.visit::<project::Approve>();
     v.visit::<project::Approved>();
-    v.visit::<project::Unpin>();
     v.visit::<project::Unpinned>();
     v.visit::<project::Machines>();
-    v.visit::<project::Rename>();
     v.visit::<project::Renamed>();
     v.visit::<project::Clip>();
     v.visit::<project::Import>();
     v.visit::<project::Imported>();
     v.visit::<project::Canvas>();
-    v.visit::<project::CanvasPatch>();
     v.visit::<project::CanvasPatched>();
     v.visit::<project::History>();
     v.visit::<project::HistoryStep>();
     v.visit::<project::HistoryStepped>();
     v.visit::<hub::Account>();
-    v.visit::<hub::CodeRequest>();
     v.visit::<hub::Code>();
-    v.visit::<hub::CodeAnswer>();
     v.visit::<hub::Proven>();
     v.visit::<hub::SignedOut>();
     v.visit::<hub::OrgClaim>();
@@ -130,18 +112,10 @@ fn main() {
     v.visit::<hub::ModelDetail>();
     v.visit::<hub::ModelEdit>();
     v.visit::<hub::ModelEdited>();
-    v.visit::<hub::ModelReleaseAsk>();
     v.visit::<hub::ModelReleased>();
     v.visit::<hub::ModelUnpublished>();
-    v.visit::<hub::ModelDownload>();
-    v.visit::<hub::ModelUpload>();
-    v.visit::<hub::ModelQuantize>();
-    v.visit::<hub::RecordedCheckpoint>();
     v.visit::<hub::PackageSearch>();
     v.visit::<hub::PackageDetail>();
-    v.visit::<hub::PackageInstall>();
-    v.visit::<hub::PackageRemove>();
-    v.visit::<hub::PackagesRemoved>();
     v.visit::<report::Report>();
     v.visit::<tool::Tools>();
     v.visit::<tool::ToolList>();

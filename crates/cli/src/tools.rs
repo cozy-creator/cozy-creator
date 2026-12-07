@@ -107,7 +107,7 @@ pub(crate) async fn fix(ctx: &Context) {
             say(&format!("{} is still missing: {}; {}", tool.name, tool.cost, install_hint(tool, &path)));
         }
     }
-    for (name, fetched) in calcifer::prefetch(&ctx.home, &say).await {
+    for (name, fetched) in api::tools::prefetch(&ctx.home, &say).await {
         match fetched {
             Ok(build) => say(&format!("{name}: ready ({build})")),
             Err(why) => say(&format!("{name}: not fetched now ({why}); cozy fetches it when a feature first needs it")),
