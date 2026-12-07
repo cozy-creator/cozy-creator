@@ -15,9 +15,9 @@ use std::sync::{Arc, Mutex};
 
 pub use ember_kernels::abi::{
     CozyAttn4Call, CozyInt8Prologue, CuFunction, CuModule, CuResult, CuStream,
-    EmberElementwiseBundle, FnCozyFp8Quantize, FnCozyInt8Gemv, FnCozyInt8MmaSyncGemm,
-    FnCozyInt8RotateQuantize, FnCozyRmsRope, FnCozySvdqGemm, FnCozySvdqQuantize,
-    KernelSidecarBundle,
+    EmberElementwiseBundle, EmberLtxOpsBundle, FnCozyFp8Quantize, FnCozyInt8Gemv,
+    FnCozyInt8MmaSyncGemm, FnCozyInt8RotateQuantize, FnCozyRmsRope, FnCozySvdqGemm,
+    FnCozySvdqQuantize, KernelSidecarBundle,
 };
 use libloading::Library;
 
@@ -2149,6 +2149,7 @@ impl Drop for CublasLt {
 pub struct EmberKernelOps {
     sidecar: KernelSidecarBundle,
     ew: EmberElementwiseBundle,
+    ltx: Option<EmberLtxOpsBundle>,
 }
 
 impl EmberKernelOps {
@@ -2156,7 +2157,18 @@ impl EmberKernelOps {
     pub fn load(path: &Path) -> Result<Self> {
         let sidecar = KernelSidecarBundle::load(path)?;
         let ew = sidecar.require_elementwise()?;
-        Ok(Self { sidecar, ew })
+        let ltx = sidecar.ltx_ops;
+        Ok(Self { sidecar, ew, ltx })
+    }
+
+    /// Require that the loaded sidecar exports all LTX-2.5 dual-stream BF16 elementwise/RoPE/gating kernels.
+    pub fn require_ltx_ops(&self) -> Result<EmberLtxOpsBundle> {
+        self.ltx.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar library is missing LTX-2.5 ember_*_bf16 symbols; rebuild with crates/kernels/scripts/build_sidecar.sh"
+                    .into(),
+            )
+        })
     }
 
     /// Whether the loaded sidecar exports `cozy_int8_rotate_quantize` + `cozy_int8_mma_sync_gemm`.
@@ -2730,6 +2742,169 @@ impl EmberKernelOps {
                 count,
                 stream.raw(),
             )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_table_mod_bf16(
+        &self,
+        temb: Option<CuDevicePtr>,
+        table: CuDevicePtr,
+        out: CuDevicePtr,
+        frames: i64,
+        num_params: i32,
+        dim: i32,
+        broadcast_temb: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let ltx = self.require_ltx_ops()?;
+        let temb_ptr = temb.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid BF16 device buffers for table/temb/out.
+        check_cu("ember_add_table_mod_bf16", unsafe {
+            (ltx.add_table_mod_bf16)(
+                temb_ptr,
+                table as *const c_void,
+                out as *mut c_void,
+                frames,
+                num_params,
+                dim,
+                i32::from(broadcast_temb),
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_adaln_modulate_bf16(
+        &self,
+        x: CuDevicePtr,
+        shift: Option<CuDevicePtr>,
+        scale: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        rows: i64,
+        dim: i32,
+        rows_per_frame: i64,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let ltx = self.require_ltx_ops()?;
+        let shift_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
+        let scale_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid BF16 device buffers for `x`, optional `shift`/`scale`, and `out`.
+        check_cu("ember_rms_adaln_modulate_bf16", unsafe {
+            (ltx.rms_adaln_modulate_bf16)(
+                x as *const c_void,
+                shift_ptr,
+                scale_ptr,
+                out as *mut c_void,
+                rows,
+                dim,
+                rows_per_frame,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn affine_modulate_bf16(
+        &self,
+        x: CuDevicePtr,
+        shift: Option<CuDevicePtr>,
+        scale: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        rows: i64,
+        dim: i32,
+        rows_per_frame: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let ltx = self.require_ltx_ops()?;
+        let shift_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
+        let scale_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid BF16 device buffers for `x`, optional `shift`/`scale`, and `out`.
+        check_cu("ember_affine_modulate_bf16", unsafe {
+            (ltx.affine_modulate_bf16)(
+                x as *const c_void,
+                shift_ptr,
+                scale_ptr,
+                out as *mut c_void,
+                rows,
+                dim,
+                rows_per_frame,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_split_per_head_bf16(
+        &self,
+        q: CuDevicePtr,
+        k: Option<CuDevicePtr>,
+        cos_table: CuDevicePtr,
+        sin_table: CuDevicePtr,
+        batch: i32,
+        seq: i32,
+        heads: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let ltx = self.require_ltx_ops()?;
+        let k_ptr = k.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
+        // SAFETY: Caller supplies valid Q/K and precomputed per-head f32 cos/sin tables.
+        check_cu("ember_rope_split_per_head_bf16", unsafe {
+            (ltx.rope_split_per_head_bf16)(
+                q as *mut c_void,
+                k_ptr,
+                cos_table as *const f32,
+                sin_table as *const f32,
+                batch,
+                seq,
+                heads,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn attn_head_gate_bf16(
+        &self,
+        attn_out: CuDevicePtr,
+        gate_logits: CuDevicePtr,
+        tokens: i64,
+        heads: i32,
+        head_dim: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let ltx = self.require_ltx_ops()?;
+        // SAFETY: Caller supplies valid BF16 device buffers for `attn_out` and `gate_logits`.
+        check_cu("ember_attn_head_gate_bf16", unsafe {
+            (ltx.attn_head_gate_bf16)(
+                attn_out as *mut c_void,
+                gate_logits as *const c_void,
+                tokens,
+                heads,
+                head_dim,
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn gelu_tanh_bf16(
+        &self,
+        x: CuDevicePtr,
+        out: CuDevicePtr,
+        count: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let ltx = self.require_ltx_ops()?;
+        // SAFETY: Caller supplies valid BF16 device buffers of `count` elements.
+        check_cu("ember_gelu_tanh_bf16", unsafe {
+            (ltx.gelu_tanh_bf16)(x as *const c_void, out as *mut c_void, count, stream.raw())
         })
     }
 }
