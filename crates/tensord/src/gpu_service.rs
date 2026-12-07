@@ -726,6 +726,10 @@ enum ZygoteState {
     #[default]
     Starting,
     Ready(Box<DeviceExecutor>),
+    /// A fork is using this parent outside `self.state` so status/pool checks never block on fork
+    /// IPC, child handshake, or `on_birth` disk writes. If `retire` is set while checked out, the
+    /// parent terminates once the fork finishes instead of returning to `Ready`.
+    Forking { birth: Birth, retire: bool },
     /// Executors of this generation spawn: its Runtime does not fork, or the parent ended.
     Off(String),
     /// Its import-only start failed: this launch spawns, the next one starts a parent again
@@ -747,48 +751,131 @@ impl Zygote {
             state = self.changed.wait(state).unwrap();
         }
     }
-    /// Fork an executor, waiting while the parent imports. A refusal or an ended parent
-    /// gives the configuration back for a spawn.
+    /// Fork an executor, waiting while the parent imports or another fork uses its IPC channel.
+    /// Releases `self.state` across fork IPC, `on_birth` disk writes, and child handshake so
+    /// status/pool checks never stall on fork I/O. A refusal or an ended parent gives the
+    /// configuration back for a spawn.
     fn fork(
         &self,
         config: ExecutorConfig,
         on_birth: impl FnOnce(&Birth, &Cancellation) -> io::Result<()>,
     ) -> io::Result<Forked> {
-        let mut state = self.state.lock().unwrap();
-        while matches!(*state, ZygoteState::Starting) {
-            state = self.changed.wait(state).unwrap();
-        }
-        let ZygoteState::Ready(parent) = &mut *state else {
-            return Ok(Forked::Refused(
-                Box::new(config),
-                "no import-only executor".into(),
-            ));
+        let parent = {
+            let mut state = self.state.lock().unwrap();
+            while matches!(*state, ZygoteState::Starting | ZygoteState::Forking { .. }) {
+                state = self.changed.wait(state).unwrap();
+            }
+            if !matches!(*state, ZygoteState::Ready(_)) {
+                return Ok(Forked::Refused(
+                    Box::new(config),
+                    "no import-only executor".into(),
+                ));
+            }
+            let ZygoteState::Ready(parent) =
+                std::mem::replace(&mut *state, ZygoteState::Off(String::new()))
+            else {
+                unreachable!()
+            };
+            *state = ZygoteState::Forking { birth: parent.birth.clone(), retire: false };
+            parent
         };
-        let forked = parent.fork(config, on_birth)?;
+        struct CheckedOut<'a> {
+            zygote: &'a Zygote,
+            parent: Option<Box<DeviceExecutor>>,
+            lost: bool,
+        }
+        impl Drop for CheckedOut<'_> {
+            fn drop(&mut self) {
+                let mut state = self.zygote.state.lock().unwrap_or_else(|e| e.into_inner());
+                let retire = matches!(*state, ZygoteState::Forking { retire: true, .. });
+                if self.lost {
+                    *state = ZygoteState::Off(ENDED.into());
+                    drop(state);
+                    self.zygote.changed.notify_all();
+                    return;
+                }
+                if retire {
+                    // Keep `Forking { retire: true }` while terminating outside `self.state` so
+                    // `terminate()` waits until the parent process has actually exited.
+                    drop(state);
+                    if let Some(parent) = self.parent.take() {
+                        if let Err(error) = parent.terminate() {
+                            tracing::warn!("ending a retired import-only executor: {error}");
+                        }
+                    }
+                    *self.zygote.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                        ZygoteState::Off(ENDED.into());
+                    self.zygote.changed.notify_all();
+                    return;
+                }
+                if let Some(parent) = self.parent.take() {
+                    *state = ZygoteState::Ready(parent);
+                } else {
+                    *state = ZygoteState::Off(ENDED.into());
+                }
+                drop(state);
+                self.zygote.changed.notify_all();
+            }
+        }
+        let mut guard = CheckedOut { zygote: self, parent: Some(parent), lost: false };
+        let forked = guard.parent.as_mut().expect("checked out parent").fork(config, on_birth)?;
         match &forked {
             Forked::Ready(child) => {
+                // Record the child before returning the parent to `Ready` so `childless()` never
+                // observes an empty child list for a newly forked executor.
                 self.children.lock().unwrap().push(child.birth.clone());
                 *self.used.lock().unwrap() = Some(Instant::now());
                 self.served.store(true, Ordering::Release);
             }
             Forked::Lost(..) => {
                 // Its children ended with it; the pool replaces it (`new_session`).
-                *state = ZygoteState::Off(ENDED.into());
+                guard.lost = true;
             }
             Forked::Refused(..) => {}
         }
+        drop(guard);
         Ok(forked)
+    }
+    /// Ends the import-only parent if ready, or marks an in-flight fork to end it as soon as the
+    /// fork finishes and waits for that exit. Never holds `self.state` across `parent.terminate()`.
+    fn terminate(&self) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            match &mut *state {
+                ZygoteState::Ready(_) => {
+                    let ZygoteState::Ready(parent) =
+                        std::mem::replace(&mut *state, ZygoteState::Off(ENDED.into()))
+                    else {
+                        unreachable!()
+                    };
+                    drop(state);
+                    self.changed.notify_all();
+                    return parent.terminate().map(|_| ());
+                }
+                ZygoteState::Forking { retire, .. } => {
+                    *retire = true;
+                    state = self.changed.wait(state).unwrap();
+                }
+                ZygoteState::Starting | ZygoteState::Off(_) | ZygoteState::Failed(_) => {
+                    return Ok(());
+                }
+            }
+        }
     }
     fn failed(&self) -> bool {
         matches!(*self.state.lock().unwrap(), ZygoteState::Failed(_))
     }
     fn ready(&self) -> bool {
-        matches!(*self.state.lock().unwrap(), ZygoteState::Ready(_))
+        matches!(
+            *self.state.lock().unwrap(),
+            ZygoteState::Ready(_) | ZygoteState::Forking { retire: false, .. }
+        )
     }
     /// The parent process, once it is ready.
     fn birth(&self) -> Option<Birth> {
         match &*self.state.lock().unwrap() {
             ZygoteState::Ready(parent) => Some(parent.birth.clone()),
+            ZygoteState::Forking { birth, .. } => Some(birth.clone()),
             _ => None,
         }
     }
@@ -1322,10 +1409,8 @@ impl Pool {
         let Some(zygote) = victim else {
             return false;
         };
-        if let ZygoteState::Ready(parent) = std::mem::take(&mut *zygote.state.lock().unwrap()) {
-            if let Err(error) = parent.terminate() {
-                tracing::warn!("ending an idle import-only executor: {error}");
-            }
+        if let Err(error) = zygote.terminate() {
+            tracing::warn!("ending an idle import-only executor: {error}");
         }
         true
     }
@@ -2006,10 +2091,8 @@ impl Pool {
             ended.into_iter().filter_map(|key| zygotes.remove(&key)).collect()
         };
         for zygote in parents {
-            if let ZygoteState::Ready(parent) = std::mem::take(&mut *zygote.state.lock().unwrap()) {
-                if let Err(error) = parent.terminate() {
-                    tracing::warn!("ending an idle import-only executor: {error}");
-                }
+            if let Err(error) = zygote.terminate() {
+                tracing::warn!("ending an idle import-only executor: {error}");
             }
         }
     }
@@ -3344,9 +3427,7 @@ impl Pool {
             self.ended(&plan, start);
         }
         for zygote in std::mem::take(&mut *self.zygotes.lock().unwrap()).into_values() {
-            if let ZygoteState::Ready(parent) = std::mem::take(&mut *zygote.state.lock().unwrap()) {
-                parent.terminate()?;
-            }
+            zygote.terminate()?;
         }
         let boots = std::mem::take(&mut *self.kernel_boots.lock().unwrap());
         for boot in boots.into_values().flatten() {
@@ -3556,10 +3637,8 @@ impl Pool {
                 others.iter().filter_map(|app| zygotes.remove(app)).collect()
             };
             for zygote in idle {
-                if let ZygoteState::Ready(parent) = std::mem::take(&mut *zygote.state.lock().unwrap()) {
-                    if let Err(error) = parent.terminate() {
-                        tracing::warn!("ending an idle import-only executor: {error}");
-                    }
+                if let Err(error) = zygote.terminate() {
+                    tracing::warn!("ending an idle import-only executor: {error}");
                 }
             }
         }
@@ -5394,5 +5473,64 @@ impl Services for Callbacks<'_> {
             Some(caller) => caller.seam(frame),
             None => Ok((Answer::unavailable(frame.seq), None)),
         }
+    }
+}
+
+#[cfg(test)]
+mod zygote_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::*;
+
+    fn fake_birth(pid: u32) -> Birth {
+        Birth { pid, boot_id: "test-boot".into(), start_ticks: 42 }
+    }
+
+    #[test]
+    fn forking_state_is_non_blocking_and_not_childless() {
+        let zygote = Zygote::default();
+        let birth = fake_birth(12345);
+        *zygote.state.lock().unwrap() = ZygoteState::Forking { birth: birth.clone(), retire: false };
+
+        assert!(zygote.ready(), "active healthy fork still reports ready/imported");
+        assert_eq!(zygote.birth(), Some(birth));
+        assert!(!zygote.childless(), "active fork must never be evicted as childless");
+        assert!(!zygote.ahead(), "active fork is serving a request, not merely ahead");
+        assert!(!zygote.failed());
+        zygote.wait_started();
+    }
+
+    #[test]
+    fn terminate_marks_retire_during_forking_and_waits_for_off() {
+        let zygote = Arc::new(Zygote::default());
+        let birth = fake_birth(54321);
+        *zygote.state.lock().unwrap() = ZygoteState::Forking { birth, retire: false };
+
+        let bg = zygote.clone();
+        let handle = std::thread::spawn(move || bg.terminate());
+
+        // Wait until terminate() flips retire = true.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let retired = matches!(
+                *zygote.state.lock().unwrap(),
+                ZygoteState::Forking { retire: true, .. }
+            );
+            if retired {
+                break;
+            }
+            assert!(Instant::now() < deadline, "terminate did not mark retire");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!zygote.ready(), "retiring zygote stops reporting ready");
+
+        // Simulate the in-flight fork completing retirement and transitioning to Off.
+        *zygote.state.lock().unwrap() = ZygoteState::Off(ENDED.into());
+        zygote.changed.notify_all();
+
+        handle.join().unwrap().expect("terminate succeeds once Off");
+        assert!(!zygote.ready());
+        assert_eq!(zygote.birth(), None);
     }
 }

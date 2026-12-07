@@ -2047,7 +2047,7 @@ name?: string | null, fields?: { [key in string]: JsonValue },
  */
 exact?: boolean,
 /**
- * What the tool makes, or image/video/audio for an empty-tool container. Calcifer persists this as reserved `fields.node_kind`; intrinsic cozy/edit uses video_edit. Absent: infer the tool or text kind.
+ * What the tool makes, or image/video/audio for an empty-tool container. Calcifer persists this as reserved `fields.node_kind`; intrinsic cozy/edit uses video. Absent: infer the tool or text kind.
  */
 kind?: string | null,
 /**

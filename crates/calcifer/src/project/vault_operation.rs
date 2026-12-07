@@ -14,10 +14,6 @@ use crate::api::{Api, Refusal, parse};
 #[path = "vault_operation_tests.rs"]
 mod tests;
 
-pub(crate) const TABLES: &str = "CREATE TABLE IF NOT EXISTS vault_operations (
-    id TEXT PRIMARY KEY, binding TEXT NOT NULL, state TEXT NOT NULL
-) STRICT;";
-
 // A client acknowledges its terminal reply. A lost client cannot retain a recovery
 // secret indefinitely; normal vault locking also removes it immediately.
 const RESULT_LIFETIME: Duration = Duration::from_secs(15 * 60);

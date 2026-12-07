@@ -92,7 +92,7 @@ pub(super) async fn ready_new(api: &Arc<Api>, folder: &folder::Folder, asked: &m
         format::new_name(name)?;
     }
     let no_tool = asked.tool.is_empty();
-    let declared = asked.kind.clone().or_else(|| hint.as_deref().map(format::node_media).map(str::to_owned));
+    let declared = asked.kind.clone().or(hint);
     let text_asset = no_tool && declared.as_deref().is_none_or(|kind| kind == format::TEXT);
     if text_asset && !asked.fields.contains_key(format::TEXT) {
         return Err(Error::new(Kind::Validation, "asset_says_nothing", "A box needs a tool, some text, or a kind of media.").remedy("Pick a tool, write some text, or make it an image, video or audio box."));
@@ -512,7 +512,7 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             // a model preserves the current container, including when its output is not cached yet.
             let next = format::node_kind(asked.fields.get(format::NODE_KIND))?.unwrap_or(&current);
             let plain = format::plain_tool(tool, folder);
-            if let Some(makes) = incoming.as_deref().filter(|kind| *kind != format::node_media(next)) {
+            if let Some(makes) = incoming.as_deref().filter(|kind| *kind != next) {
                 let mut refused = Error::new(Kind::Validation, "asset_tool_kind", format!("This {next} box can't use a model that makes {makes}."))
                     .remedy(format!("Choose a model that makes {next}, or put {tool} on a new {makes} box that mentions <{name}>."));
                 refused.metadata = Some(serde_json::json!({ "makes": makes, "node": next }));
