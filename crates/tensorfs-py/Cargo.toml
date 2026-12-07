@@ -17,7 +17,8 @@ executor-api = { workspace = true, features = ["python"] }
 varena = { workspace = true, features = ["cuda", "kernel-fork-guard"] }
 libc.workspace = true
 platform = { workspace = true, features = ["seams"] }
-tensorfs = { workspace = true, features = ["net", "cuda"] }
+tensorfs = { workspace = true, features = ["net"] }
+tensorfs-cuda = { workspace = true, features = ["net"] }
 pyo3 = "0.29.2"
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -31,7 +32,7 @@ extension-module = ["pyo3/extension-module"]
 kernel-fork-guard = ["varena/kernel-fork-guard"]
 strict-pid-guard = ["varena/strict-pid-guard"]
 # `_ext._io_fail_pieces`, the release gate's fault case: dev builds only (dev-build.yaml).
-fault-hooks = ["tensorfs/fault-hooks"]
+fault-hooks = ["tensorfs-cuda/fault-hooks"]
 
 [lints]
 workspace = true

@@ -989,7 +989,7 @@ impl PyCheckpoint {
         let checkpoint: &Checkpoint = &access;
         // SAFETY: each destination is an out `parsed` holds exported, sized to its range, until `finish`.
         let read = py.detach(|| unsafe {
-            tensorfs::raw::read_into(checkpoint, &targets, &tensorfs::io::ReadOpts::default())
+            tensorfs_cuda::read_into(checkpoint, &targets, &tensorfs::io::ReadOpts::default())
         });
         drop(targets);
         drop(fetches);
@@ -1034,16 +1034,16 @@ impl Aligned {
 }
 
 /// An owned host or device allocation, also retained by every exported DLPack capsule.
-pub(crate) struct DeviceArray(Option<tensorfs::io::DeviceBuffer>);
+pub(crate) struct DeviceArray(Option<tensorfs_cuda::DeviceBuffer>);
 
 impl DeviceArray {
-    pub(crate) fn new(buffer: tensorfs::io::DeviceBuffer) -> Arc<Self> {
+    pub(crate) fn new(buffer: tensorfs_cuda::DeviceBuffer) -> Arc<Self> {
         Arc::new(Self(Some(buffer)))
     }
 }
 
 impl std::ops::Deref for DeviceArray {
-    type Target = tensorfs::io::DeviceBuffer;
+    type Target = tensorfs_cuda::DeviceBuffer;
     fn deref(&self) -> &Self::Target {
         self.0.as_ref().expect("live device allocation")
     }
@@ -1066,7 +1066,7 @@ struct FailedCuda<T> {
 
 impl<T> Drop for FailedCuda<T> {
     fn drop(&mut self) {
-        if tensorfs::io::drain(self.device).is_err() {
+        if tensorfs_cuda::drain(self.device).is_err() {
             // Keep every allocation if the engine cannot prove all work has stopped.
             std::mem::forget(self.owner.take());
         }
@@ -1137,7 +1137,7 @@ impl ArrayBuffer {
         }
     }
     fn duplicate(&self) -> Result<Self, Failure> {
-        use tensorfs::io::{self, Copy, Dst, ReadOpts, Src};
+        use tensorfs::io::{Copy, Dst, ReadOpts, Src};
         Ok(match &self.owner {
             Owner::Host(_) => {
                 let mut copy = Aligned::new(self.len);
@@ -1145,7 +1145,8 @@ impl ArrayBuffer {
                 Self::whole(Owner::Host(Arc::new(copy)))
             }
             Owner::Device(b) => {
-                let copy = io::DeviceBuffer::new(b.device(), self.len)?;
+                let copy = tensorfs_cuda::DeviceBuffer::new(b.device(), self.len)
+                    .map_err(tensorfs_cuda::failure)?;
                 let request = Copy {
                     src: Src::Device {
                         device: b.device(),
@@ -1160,9 +1161,9 @@ impl ArrayBuffer {
                     },
                 };
                 // SAFETY: both allocations remain held until the copy completes.
-                if let Err(error) = unsafe { io::read(&[request], &ReadOpts::default()) } {
+                if let Err(error) = unsafe { tensorfs_cuda::read(&[request], &ReadOpts::default()) } {
                     defer_failed_cuda(b.device(), (Arc::clone(b), copy));
-                    return Err(error.source.into());
+                    return Err(tensorfs_cuda::io_failure(error.source));
                 }
                 Self::whole(Owner::Device(DeviceArray::new(copy)))
             }
@@ -1294,7 +1295,7 @@ impl PyArray {
         };
         let bytes = py
             .detach(|| -> Result<Vec<u8>, Failure> {
-                use tensorfs::io::{self, Copy, Dst, ReadOpts, Src};
+                use tensorfs::io::{Copy, Dst, ReadOpts, Src};
                 let mut bytes = vec![0; self.buf.len];
                 let request = Copy {
                     src: Src::Device {
@@ -1305,9 +1306,9 @@ impl PyArray {
                     dst: Dst::host(&mut bytes),
                 };
                 // SAFETY: `bytes` is a live, exclusive host destination and `buffer` the live device source for the call.
-                if let Err(error) = unsafe { io::read(&[request], &ReadOpts::default()) } {
+                if let Err(error) = unsafe { tensorfs_cuda::read(&[request], &ReadOpts::default()) } {
                     defer_failed_cuda(buffer.device(), (Arc::clone(buffer), bytes));
-                    return Err(error.source.into());
+                    return Err(tensorfs_cuda::io_failure(error.source));
                 }
                 Ok(bytes)
             })
@@ -1426,7 +1427,7 @@ impl PyArray {
 /// The transferred DLPack lifetime. Final release always runs on the existing cleanup
 /// worker, after native operations and Writer locks have ended.
 struct DlpackRelease {
-    stream: Option<tensorfs::io::cuda::Stream>,
+    stream: Option<tensorfs_cuda::cuda::Stream>,
     /// A CUDA array written on its consumer's stream (no stream of ours): after an engine error,
     /// this device's engine drains before it is released.
     device: Option<i32>,
@@ -1453,18 +1454,18 @@ impl DlpackRelease {
         }
         if let Some(stream) = &self.stream {
             let checked = if self.engine_error {
-                tensorfs::io::drain(stream.device()).and_then(|_| stream.drain())
+                tensorfs_cuda::drain(stream.device()).and_then(|_| stream.drain())
             } else {
                 stream.drain()
             };
             if let Err(error) = checked {
                 self.retain();
-                return Err(error.into());
+                return Err(tensorfs_cuda::failure(error));
             }
         } else if let (Some(device), true) = (self.device, self.engine_error) {
-            if let Err(error) = tensorfs::io::drain(device) {
+            if let Err(error) = tensorfs_cuda::drain(device) {
                 self.retain();
-                return Err(error.into());
+                return Err(tensorfs_cuda::failure(error));
             }
         }
         self.quiescent = true;
@@ -1576,7 +1577,8 @@ impl Dlpack {
             (KDL_CPU, _) => None,
             (KDL_CUDA, device) if device >= 0 && consumer.is_some() => None,
             (KDL_CUDA, device) if device >= 0 => Some(
-                py.detach(|| tensorfs::io::cuda::Stream::new(device))
+                py.detach(|| tensorfs_cuda::cuda::Stream::new(device))
+                    .map_err(tensorfs_cuda::failure)
                     .or_raise(py)?,
             ),
             _ => {
@@ -1716,7 +1718,9 @@ impl Dlpack {
         }
         release.managed = Some(managed);
         if let Some(stream) = release.stream.as_ref() {
-            py.detach(|| stream.after_device()).or_raise(py)?;
+            py.detach(|| stream.after_device())
+                .map_err(tensorfs_cuda::failure)
+                .or_raise(py)?;
         }
         Ok(Self {
             lifetime,
@@ -1729,7 +1733,7 @@ impl Dlpack {
         })
     }
 
-    pub(crate) fn stream(&self) -> Option<&tensorfs::io::cuda::Stream> {
+    pub(crate) fn stream(&self) -> Option<&tensorfs_cuda::cuda::Stream> {
         self.lifetime
             .0
             .as_ref()
@@ -2195,7 +2199,7 @@ fn _kernel_binary<'py>(
     core: &str,
     dtype: &str,
 ) -> PyResult<(Bound<'py, PyBytes>, &'static str, u32, u32)> {
-    let binary = tensorfs::kernels::BINARIES
+    let binary = tensorfs_cuda::kernels::BINARIES
         .iter()
         .find(|b| b.family == family && b.kind == core && b.dtype == dtype)
         .ok_or_else(|| {

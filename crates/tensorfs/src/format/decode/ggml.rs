@@ -160,7 +160,7 @@ fn shape(c: &Ctx) -> Result<Shape> {
 }
 
 /// The struct types a scheme decodes, in the GPU kernels' order (`tensorfs/kernels.py` `STRUCTS`).
-pub(crate) static STRUCTS: [Struct; 14] = [
+pub static STRUCTS: [Struct; 14] = [
     st("q4_0", 32, 18, q4_0),
     st("q4_1", 32, 20, q4_1),
     st("q5_0", 32, 22, q5_0),

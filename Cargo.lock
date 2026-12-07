@@ -4206,7 +4206,6 @@ dependencies = [
  "faer",
  "futures-util",
  "libc",
- "libloading 0.9.0",
  "pep440_rs",
  "platform",
  "pulp",
@@ -4225,8 +4224,20 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "varena",
  "webpki-roots",
+]
+
+[[package]]
+name = "tensorfs-cuda"
+version = "0.29.0-dev"
+dependencies = [
+ "libloading 0.9.0",
+ "platform",
+ "rustix",
+ "tensorfs",
+ "thiserror 2.0.21",
+ "tracing",
+ "varena",
 ]
 
 [[package]]
@@ -4241,6 +4252,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "tensorfs",
+ "tensorfs-cuda",
  "tracing",
  "tracing-subscriber",
  "varena",

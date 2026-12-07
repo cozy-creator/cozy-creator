@@ -27,8 +27,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use platform::contain::host_memory;
 use varena::ledger::host::{Budget, budget};
 use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyDict};
-use tensorfs::io::cuda::HostPin;
 use tensorfs::io::source::{Item, ItemSource, Source as Store};
+use tensorfs_cuda::cuda::HostPin;
 
 use super::source::{Inner, OnDisk};
 
@@ -92,10 +92,10 @@ impl Page {
     pub(super) fn registered(&self) -> bool {
         self.pins.len() * WINDOW >= self.len
     }
-    pub(super) fn register_window(&mut self, device: i32) -> Result<(), tensorfs::io::cuda::Error> {
+    pub(super) fn register_window(&mut self, device: i32) -> Result<(), tensorfs_cuda::cuda::Error> {
         let (at, len) = self.windows().nth(self.pins.len()).expect("a window left to register");
         // SAFETY: inside this page, which outlives its pins: `Drop` releases them first.
-        self.pins.push(unsafe { tensorfs::io::register(device, self.ptr.add(at), len) }?);
+        self.pins.push(unsafe { tensorfs_cuda::register(device, self.ptr.add(at), len) }?);
         Ok(())
     }
 }

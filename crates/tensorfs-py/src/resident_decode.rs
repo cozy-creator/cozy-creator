@@ -7,7 +7,7 @@ use pyo3::types::PyMapping;
 use tensorfs::format::decode::PartMetadata;
 use tensorfs::format::{Dtype, Encoding, Metadata, Value};
 use tensorfs::io::{Dst, Src};
-use tensorfs::raw::{DecodeOutput as Output, DecodePart as Part};
+use tensorfs_cuda::decode::{Output, Part};
 use tensorfs::{Failure, Kind};
 
 use crate::store::{from_py, invalid, raise, Dlpack, OrRaise};
@@ -165,7 +165,7 @@ impl Drop for CudaOwners {
         let Some(mut owners) = self.owners.take() else {
             return;
         };
-        let mut complete = tensorfs::io::drain(self.device).is_ok();
+        let mut complete = tensorfs_cuda::drain(self.device).is_ok();
         if complete {
             for owner in &mut owners {
                 if let Storage::Dlpack(owner) = owner {
@@ -250,7 +250,7 @@ fn decode_into(
         })
         .collect();
     // The same Core metadata rules run before a producer is asked for a capsule.
-    tensorfs::raw::check_decode(&encoding, &dtype, &shape, &metadata).or_raise(py)?;
+    tensorfs_cuda::decode::check(&encoding, &dtype, &shape, &metadata).or_raise(py)?;
 
     let mut owners = Vec::new();
     for part in &descriptions {
@@ -324,7 +324,7 @@ fn decode_into(
     // were checked, output is disjoint, and Core returns only after joined CPU work or
     // checked CUDA completion. An error still transfers all CUDA owners to custody.
     let result = py.detach(|| unsafe {
-        tensorfs::raw::decode_into(&encoding, &dtype, &shape, &sources, output)
+        tensorfs_cuda::decode::into(&encoding, &dtype, &shape, &sources, output)
     });
     drop(sources);
     drop(held);

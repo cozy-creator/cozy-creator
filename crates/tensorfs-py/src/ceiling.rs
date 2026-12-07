@@ -25,7 +25,7 @@ fn ceiling(py: Python<'_>, device: Option<i32>, path: Option<PathBuf>) -> PyResu
         Some(path) => path,
         None => tensorfs::home::resolve(None).map_err(|r| crate::errors::raise(py, r.into()))?,
     };
-    let c = py.detach(|| tensorfs::io::ceiling(device, &path)).map_err(|e| {
+    let c = py.detach(|| tensorfs_cuda::ceiling(device, &path)).map_err(|e| {
         let kind = if e.kind() == std::io::ErrorKind::Unsupported { Kind::Unsupported } else { Kind::Io };
         crate::errors::raise(py, Failure { kind, detail: e.to_string() })
     })?;
@@ -37,7 +37,7 @@ fn ceiling(py: Python<'_>, device: Option<i32>, path: Option<PathBuf>) -> PyResu
 #[cfg(feature = "fault-hooks")]
 #[pyfunction]
 fn _io_fail_pieces(after: usize, count: usize) {
-    tensorfs::io::fail_pieces(after, count);
+    tensorfs_cuda::fail_pieces(after, count);
 }
 
 pub(crate) fn install(m: &Bound<'_, PyModule>) -> PyResult<()> {

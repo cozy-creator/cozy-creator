@@ -19,7 +19,7 @@ use pyo3::{
     prelude::*,
     types::PyDict,
 };
-use tensorfs::io::cuda::HostPin;
+use tensorfs_cuda::cuda::HostPin;
 
 use super::pages::{fault_in, PyPages, Tier, WINDOW};
 use super::tensor_export;
@@ -107,13 +107,13 @@ impl Drop for Space {
 /// What a device answers: its attribute, and whether one registered page sits at its own address
 /// there. Each is the driver's own refusal where it refuses.
 fn probe(device: i32) -> (Result<i32, String>, Result<bool, String>) {
-    let attribute = tensorfs::io::host_pointer_attribute(device).map_err(|error| error.to_string());
+    let attribute = tensorfs_cuda::host_pointer_attribute(device).map_err(|error| error.to_string());
     let registration = (|| {
         let len = 4096;
         let space = Space::new(len)?;
         space.open(0, len)?;
         // SAFETY: the mapping outlives the pin, which is released before `space` drops.
-        let (mut pin, at) = unsafe { tensorfs::io::register_mapped(device, space.ptr, len) }
+        let (mut pin, at) = unsafe { tensorfs_cuda::register_mapped(device, space.ptr, len) }
             .map_err(|error| error.to_string())?;
         if pin.release().is_err() {
             space.kept.store(true, Ordering::Release);
@@ -158,7 +158,7 @@ impl Inner {
         self.space.open(at, WINDOW)?;
         // SAFETY: inside the reservation, which outlives the pin (`unmap`, `Drop`).
         let made = unsafe {
-            tensorfs::io::register_mapped(self.tier.device(), self.space.ptr.add(at), WINDOW)
+            tensorfs_cuda::register_mapped(self.tier.device(), self.space.ptr.add(at), WINDOW)
         };
         let (pin, device) = match made {
             Ok(made) => made,

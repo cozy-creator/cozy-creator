@@ -2,6 +2,7 @@
 //! driver present; `libcuda.so.1` missing is a typed error, never a panic.
 //!
 //! One symbol table. Adding a symbol is one field plus one `load!` line.
+#![allow(unsafe_code)]
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::sync::OnceLock;
@@ -30,8 +31,6 @@ pub type CUstream = *mut c_void;
 pub type CUevent = *mut c_void;
 pub(crate) type CUmodule = *mut c_void;
 pub(crate) type CUfunction = *mut c_void;
-/// `CUmemGenericAllocationHandle`: one physical VRAM allocation.
-pub type Handle = u64;
 
 pub(crate) const SUCCESS: CUresult = 0;
 pub(crate) const ERROR_INVALID_VALUE: CUresult = 1;
@@ -57,42 +56,6 @@ pub(crate) const ATTR_HOST_POINTER_FOR_REGISTERED_MEM: c_int = 91;
 pub(crate) const ATTR_PCI_DEVICE_ID: c_int = 34;
 pub(crate) const ATTR_PCI_DOMAIN_ID: c_int = 50;
 
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug)]
-pub struct MemLocation {
-    pub kind: u32,
-    pub id: c_int,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug)]
-pub struct AllocFlags {
-    pub compression_type: u8,
-    pub gpu_direct_rdma_capable: u8,
-    pub usage: u16,
-    pub reserved: [u8; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct AllocationProp {
-    pub kind: u32,
-    pub requested_handle_types: u32,
-    pub location: MemLocation,
-    pub win32_handle_meta_data: *mut c_void,
-    pub alloc_flags: AllocFlags,
-}
-
-impl AllocationProp {
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct AccessDesc {
-    pub location: MemLocation,
-    pub flags: u32,
-}
-
 type F<Args, R = CUresult> = unsafe extern "C" fn(Args) -> R;
 
 pub struct Driver {
@@ -100,30 +63,20 @@ pub struct Driver {
     pub init: unsafe extern "C" fn(c_uint) -> CUresult,
     pub get_error_name: unsafe extern "C" fn(CUresult, *mut *const c_char) -> CUresult,
     pub device_get: unsafe extern "C" fn(*mut CUdevice, c_int) -> CUresult,
-    pub device_get_count: F<*mut c_int>,
     pub device_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, CUdevice) -> CUresult,
     pub device_get_uuid: unsafe extern "C" fn(*mut [u8; 16], CUdevice) -> CUresult,
-    pub device_get_luid: unsafe extern "C" fn(*mut [u8; 8], *mut c_uint, CUdevice) -> CUresult,
-    pub device_get_name: unsafe extern "C" fn(*mut c_char, c_int, CUdevice) -> CUresult,
     pub primary_ctx_retain: unsafe extern "C" fn(*mut CUcontext, CUdevice) -> CUresult,
     pub ctx_get_current: F<*mut CUcontext>,
     pub ctx_set_current: F<CUcontext>,
     pub ctx_synchronize: unsafe extern "C" fn() -> CUresult,
     pub primary_ctx_release: F<CUdevice>,
-    pub mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> CUresult,
     pub stream_create: unsafe extern "C" fn(*mut CUstream, c_uint) -> CUresult,
-    pub stream_create_with_priority: unsafe extern "C" fn(*mut CUstream, c_uint, c_int) -> CUresult,
-    pub ctx_get_stream_priority_range: unsafe extern "C" fn(*mut c_int, *mut c_int) -> CUresult,
     pub stream_destroy: F<CUstream>,
     pub stream_synchronize: F<CUstream>,
-    pub stream_is_capturing: unsafe extern "C" fn(CUstream, *mut c_int) -> CUresult,
-    /// cuThreadExchangeStreamCaptureMode: this thread's capture mode in, its previous one out.
-    pub thread_exchange_stream_capture_mode: unsafe extern "C" fn(*mut c_int) -> CUresult,
     pub stream_wait_event: unsafe extern "C" fn(CUstream, CUevent, c_uint) -> CUresult,
     pub event_create: unsafe extern "C" fn(*mut CUevent, c_uint) -> CUresult,
     pub event_destroy: F<CUevent>,
     pub event_record: unsafe extern "C" fn(CUevent, CUstream) -> CUresult,
-    pub event_query: F<CUevent>,
     pub event_synchronize: F<CUevent>,
     pub event_elapsed_time: unsafe extern "C" fn(*mut f32, CUevent, CUevent) -> CUresult,
     pub memcpy_htod_async:
@@ -141,8 +94,6 @@ pub struct Driver {
         CUstream,
     ) -> CUresult,
     pub memset_d8_async: unsafe extern "C" fn(CUdeviceptr, u8, usize, CUstream) -> CUresult,
-    pub launch_host_func:
-        unsafe extern "C" fn(CUstream, unsafe extern "C" fn(*mut c_void), *mut c_void) -> CUresult,
     pub module_load_data: unsafe extern "C" fn(*mut CUmodule, *const c_void) -> CUresult,
     pub module_get_function:
         unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult,
@@ -160,8 +111,6 @@ pub struct Driver {
         *mut *mut c_void,
         *mut *mut c_void,
     ) -> CUresult,
-    pub mem_retain_allocation_handle: unsafe extern "C" fn(*mut Handle, *mut c_void) -> CUresult,
-    pub memcpy_dtoh: unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult,
     pub mem_host_register: unsafe extern "C" fn(*mut c_void, usize, c_uint) -> CUresult,
     pub mem_host_unregister: F<*mut c_void>,
     /// Asked only of a device-mapped registration (`mapped_pointer`): a driver without it has none.
@@ -170,20 +119,6 @@ pub struct Driver {
     pub mem_host_alloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CUresult,
     pub mem_free_host: F<*mut c_void>,
     pub pointer_get_attribute: unsafe extern "C" fn(*mut c_void, c_int, CUdeviceptr) -> CUresult,
-    pub mem_get_allocation_granularity:
-        unsafe extern "C" fn(*mut usize, *const AllocationProp, u32) -> CUresult,
-    pub mem_address_reserve:
-        unsafe extern "C" fn(*mut CUdeviceptr, usize, usize, CUdeviceptr, u64) -> CUresult,
-    pub mem_address_free: unsafe extern "C" fn(CUdeviceptr, usize) -> CUresult,
-    pub mem_create:
-        unsafe extern "C" fn(*mut Handle, usize, *const AllocationProp, u64) -> CUresult,
-    pub mem_release: F<Handle>,
-    pub mem_map: unsafe extern "C" fn(CUdeviceptr, usize, usize, Handle, u64) -> CUresult,
-    pub mem_unmap: unsafe extern "C" fn(CUdeviceptr, usize) -> CUresult,
-    pub mem_set_access:
-        unsafe extern "C" fn(CUdeviceptr, usize, *const AccessDesc, usize) -> CUresult,
-    pub mem_export: unsafe extern "C" fn(*mut c_void, Handle, u32, u64) -> CUresult,
-    pub mem_import: unsafe extern "C" fn(*mut Handle, *mut c_void, u32) -> CUresult,
 }
 
 // The table is immutable after load and the driver entry points are thread-safe.
@@ -204,7 +139,7 @@ pub fn driver() -> Result<&'static Driver> {
 
 /// Native multi-stream callers receive completed backing, including when Varena reuses a
 /// default-stream block. The producer lease excludes capture through allocation and the join.
-pub(super) fn allocate_ready(device: i32, bytes: usize) -> Result<u64> {
+pub(crate) fn allocate_ready(device: i32, bytes: usize) -> Result<u64> {
     let _producer = varena::enter_producer(device)?;
     let ptr = varena::working::alloc(device, bytes, 0, None)?;
     if ptr != 0 {
@@ -250,29 +185,20 @@ impl Driver {
             init: load!(lib, b"cuInit"),
             get_error_name: load!(lib, b"cuGetErrorName"),
             device_get: load!(lib, b"cuDeviceGet"),
-            device_get_count: load!(lib, b"cuDeviceGetCount"),
             device_get_attribute: load!(lib, b"cuDeviceGetAttribute"),
             device_get_uuid: load!(lib, b"cuDeviceGetUuid_v2"),
-            device_get_luid: load!(lib, b"cuDeviceGetLuid"),
-            device_get_name: load!(lib, b"cuDeviceGetName"),
             primary_ctx_retain: load!(lib, b"cuDevicePrimaryCtxRetain"),
             ctx_get_current: load!(lib, b"cuCtxGetCurrent"),
             ctx_set_current: load!(lib, b"cuCtxSetCurrent"),
             ctx_synchronize: load!(lib, b"cuCtxSynchronize"),
             primary_ctx_release: load!(lib, b"cuDevicePrimaryCtxRelease_v2"),
-            mem_get_info: load!(lib, b"cuMemGetInfo_v2"),
             stream_create: load!(lib, b"cuStreamCreate"),
-            stream_create_with_priority: load!(lib, b"cuStreamCreateWithPriority"),
-            ctx_get_stream_priority_range: load!(lib, b"cuCtxGetStreamPriorityRange"),
             stream_destroy: load!(lib, b"cuStreamDestroy_v2"),
             stream_synchronize: load!(lib, b"cuStreamSynchronize"),
-            stream_is_capturing: load!(lib, b"cuStreamIsCapturing"),
-            thread_exchange_stream_capture_mode: load!(lib, b"cuThreadExchangeStreamCaptureMode"),
             stream_wait_event: load!(lib, b"cuStreamWaitEvent"),
             event_create: load!(lib, b"cuEventCreate"),
             event_destroy: load!(lib, b"cuEventDestroy_v2"),
             event_record: load!(lib, b"cuEventRecord"),
-            event_query: load!(lib, b"cuEventQuery"),
             event_synchronize: load!(lib, b"cuEventSynchronize"),
             event_elapsed_time: load!(lib, b"cuEventElapsedTime"),
             memcpy_htod_async: load!(lib, b"cuMemcpyHtoDAsync_v2"),
@@ -280,13 +206,10 @@ impl Driver {
             memcpy_dtod_async: load!(lib, b"cuMemcpyDtoDAsync_v2"),
             memcpy_peer_async: load!(lib, b"cuMemcpyPeerAsync"),
             memset_d8_async: load!(lib, b"cuMemsetD8Async"),
-            launch_host_func: load!(lib, b"cuLaunchHostFunc"),
             module_load_data: load!(lib, b"cuModuleLoadData"),
             module_get_function: load!(lib, b"cuModuleGetFunction"),
             module_unload: load!(lib, b"cuModuleUnload"),
             launch_kernel: load!(lib, b"cuLaunchKernel"),
-            mem_retain_allocation_handle: load!(lib, b"cuMemRetainAllocationHandle"),
-            memcpy_dtoh: load!(lib, b"cuMemcpyDtoH_v2"),
             mem_host_register: load!(lib, b"cuMemHostRegister_v2"),
             mem_host_unregister: load!(lib, b"cuMemHostUnregister"),
             // SAFETY: the field's type is the documented driver ABI for this name.
@@ -296,16 +219,6 @@ impl Driver {
             mem_host_alloc: load!(lib, b"cuMemHostAlloc"),
             mem_free_host: load!(lib, b"cuMemFreeHost"),
             pointer_get_attribute: load!(lib, b"cuPointerGetAttribute"),
-            mem_get_allocation_granularity: load!(lib, b"cuMemGetAllocationGranularity"),
-            mem_address_reserve: load!(lib, b"cuMemAddressReserve"),
-            mem_address_free: load!(lib, b"cuMemAddressFree"),
-            mem_create: load!(lib, b"cuMemCreate"),
-            mem_release: load!(lib, b"cuMemRelease"),
-            mem_map: load!(lib, b"cuMemMap"),
-            mem_unmap: load!(lib, b"cuMemUnmap"),
-            mem_set_access: load!(lib, b"cuMemSetAccess"),
-            mem_export: load!(lib, b"cuMemExportToShareableHandle"),
-            mem_import: load!(lib, b"cuMemImportFromShareableHandle"),
             _lib: lib,
         };
         // SAFETY: documented as safe to call repeatedly; flags must be 0.
@@ -353,9 +266,12 @@ pub struct CtxGuard {
 }
 
 impl CtxGuard {
-    // Driver handles are opaque: Rust never dereferences them.
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn enter(ctx: CUcontext) -> Result<CtxGuard> {
+    /// Bind `ctx` as the current CUDA context on this thread until the guard drops.
+    ///
+    /// # Safety
+    /// `ctx` must be a valid, retained CUDA context handle that remains alive for at least
+    /// the lifetime of the returned guard.
+    pub unsafe fn enter(ctx: CUcontext) -> Result<CtxGuard> {
         let d = driver()?;
         let mut prev: CUcontext = std::ptr::null_mut();
         // SAFETY: out-param of the documented shape.
@@ -363,7 +279,7 @@ impl CtxGuard {
         if prev == ctx {
             return Ok(CtxGuard { prev: None });
         }
-        // SAFETY: `ctx` is a retained primary context.
+        // SAFETY: `ctx` is a live, retained context handle per caller contract.
         check("cuCtxSetCurrent", unsafe { (d.ctx_set_current)(ctx) })?;
         Ok(CtxGuard { prev: Some(prev) })
     }
@@ -449,7 +365,8 @@ impl Stream {
         let (device, ctx) = primary_context(device)?;
         let mut raw = std::ptr::null_mut();
         let result = (|| {
-            let _ctx = CtxGuard::enter(ctx)?;
+            // SAFETY: `ctx` was just retained by `primary_context` above and outlives this call.
+            let _ctx = unsafe { CtxGuard::enter(ctx) }?;
             // SAFETY: `raw` is a writable out-pointer and the stream's context is current.
             check("cuStreamCreate", unsafe {
                 (driver()?.stream_create)(&mut raw, STREAM_NON_BLOCKING)
@@ -488,7 +405,8 @@ impl Stream {
             ));
         }
         let driver = driver()?;
-        let _context = CtxGuard::enter(self.ctx)?;
+        // SAFETY: `self.ctx` is this stream's retained primary context and outlives `self`.
+        let _context = unsafe { CtxGuard::enter(self.ctx) }?;
         // A host wait: a trace span, so a subscriber can time each.
         let _wait = tracing::trace_span!("tensorfs cuStreamSynchronize").entered();
         // SAFETY: a live stream of this context, which is current.
@@ -501,7 +419,8 @@ impl Stream {
     /// producer was asked to order nothing (DLPack's stream -1).
     pub fn after_device(&self) -> Result<()> {
         let driver = driver()?;
-        let _context = CtxGuard::enter(self.ctx)?;
+        // SAFETY: `self.ctx` is this stream's retained primary context and outlives `self`.
+        let _context = unsafe { CtxGuard::enter(self.ctx) }?;
         let _wait = tracing::trace_span!("tensorfs cuCtxSynchronize").entered();
         // SAFETY: this stream's context is current.
         check("cuCtxSynchronize", unsafe { (driver.ctx_synchronize)() })
@@ -517,7 +436,8 @@ impl Drop for Stream {
             return;
         }
         if let Ok(driver) = driver() {
-            if let Ok(_ctx) = CtxGuard::enter(self.ctx) {
+            // SAFETY: `self.ctx` is still retained until `primary_ctx_release` below.
+            if let Ok(_ctx) = unsafe { CtxGuard::enter(self.ctx) } {
                 let _wait = tracing::trace_span!("tensorfs cuStreamSynchronize (drop)").entered();
                 // SAFETY: the stream is live and its context current; it is destroyed once, here.
                 unsafe {
@@ -641,7 +561,8 @@ impl HostPin {
     pub fn release(&mut self) -> Result<()> {
         if self.owned {
             let driver = driver()?;
-            let _context = CtxGuard::enter(self.ctx)?;
+            // SAFETY: `self.ctx` is the context retained by the pin's caller per `pin_region`/`pin_mapped`'s contract.
+            let _context = unsafe { CtxGuard::enter(self.ctx) }?;
             // It synchronizes the device: a host wait, a trace span like the others.
             let _wait = tracing::trace_span!("tensorfs cuMemHostUnregister").entered();
             // SAFETY: this guard registered `ptr` and unregisters it once, with its context entered.

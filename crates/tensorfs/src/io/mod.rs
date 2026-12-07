@@ -3,58 +3,51 @@
 //! this the crate's one unsafe seam outside `platform`.
 #![allow(unsafe_code)]
 
-#[cfg(feature = "cuda")]
-pub mod cuda;
-#[cfg(feature = "cuda")]
-pub mod decode;
-#[cfg(feature = "cuda")]
-mod device;
 mod host;
 #[cfg(unix)]
 pub(crate) mod metrics;
 mod plan;
+// `probe.rs` retains its `cfg(feature = "cuda")` guard so this slice stays disjoint from Slice 1's
+// `io/probe.rs` changes; GPU ceilings are provided by `tensorfs_cuda::ceiling`.
+#[allow(unexpected_cfgs)]
 mod probe;
 pub mod source;
 pub mod view;
 
-#[cfg(feature = "cuda")]
-pub use device::DeviceBuffer;
-#[cfg(feature = "fault-hooks")]
-pub use device::fail_pieces;
+pub use host::{read_parts, Bounce, Read as PieceRead};
 pub use plan::Target;
 pub use probe::{ceiling, disk, keep_ceilings_in, Ceiling};
 pub use view::{Span, StoredPart};
 
-/// `[ptr, ptr + len)` registered with this device's context: a copy from it is one DMA.
-///
-/// # Safety
-/// The range stays mapped until the guard is released, and every copy from it finishes first.
-#[cfg(feature = "cuda")]
-pub unsafe fn register(device: i32, ptr: *mut u8, len: usize) -> cuda::Result<cuda::HostPin> {
-    // SAFETY: this function's own contract.
-    unsafe { device::register(device, ptr, len) }
+/// Look up a per-boot ceiling entry kept in TensorFS's ceiling table (`tmp/ceilings/table`).
+pub fn ceiling_known(key: &str) -> Option<Vec<f64>> {
+    probe::known(key)
 }
 
-/// `[ptr, ptr + len)` registered with this device's context and mapped for it, with the address
-/// the device reads it at: a kernel may read and write it in place.
-///
-/// # Safety
-/// As `register`, and nothing reaches the range through the device once the guard is released.
-#[cfg(feature = "cuda")]
-pub unsafe fn register_mapped(
-    device: i32,
-    ptr: *mut u8,
-    len: usize,
-) -> cuda::Result<(cuda::HostPin, u64)> {
-    // SAFETY: this function's own contract.
-    unsafe { device::register_mapped(device, ptr, len) }
+/// Persist a per-boot ceiling entry in TensorFS's ceiling table when its first value improves on
+/// what is already kept.
+pub fn ceiling_keep(key: &str, values: &[f64]) {
+    probe::keep(key, values);
 }
 
-/// What `device` reports for reading registered host memory at the host's own address
-/// (`CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM`): non-zero where it can.
-#[cfg(feature = "cuda")]
-pub fn host_pointer_attribute(device: i32) -> cuda::Result<i32> {
-    device::host_pointer_attribute(device)
+/// Backend hook for non-host copies (e.g. CUDA H2D/D2H/D2D/peer/memset in `tensorfs-cuda`),
+/// built on top of pure-CPU planning, coldness detection, and host read primitives.
+pub trait FillDestination {
+    /// Execute non-host `copies` (each paired with its original index in the read), using `cold`
+    /// (indexed by original copy index), `opts`, and optional staging/issue/cancel hooks.
+    ///
+    /// # Safety
+    /// Every source and destination must satisfy [`read_with`]'s ownership, non-overlap, and
+    /// completion contract.
+    unsafe fn fill(
+        &self,
+        copies: &[(usize, Copy<'_>)],
+        cold: &[Cold],
+        opts: &ReadOpts,
+        staged_host: bool,
+        issued: Option<Issued<'_>>,
+        cancel: Option<&ReadControl>,
+    ) -> Result<ReadStats, Error>;
 }
 
 /// `len` bytes of object `obj` from `off`.
@@ -106,8 +99,7 @@ pub const COMPLETE: usize = usize::MAX;
 
 impl Src<'_> {
     /// Itself, unless it is device bytes with no producer to wait for ([`COMPLETE`]).
-    #[cfg(feature = "cuda")]
-    pub(crate) fn ordered(self) -> Option<Self> {
+    pub fn ordered(self) -> Option<Self> {
         match self {
             Src::Device { stream: COMPLETE, .. } => None,
             src => Some(src),
@@ -177,7 +169,7 @@ impl Dst {
     }
 
     /// `len` bytes of it from `at`.
-    pub(crate) fn slice(self, at: usize, len: usize) -> Dst {
+    pub fn slice(self, at: usize, len: usize) -> Dst {
         assert!(
             at + len <= self.len(),
             "{at}+{len} outside a {} byte destination",
@@ -205,12 +197,12 @@ impl Dst {
 
 /// Told once all of a copy's device work is issued: its index and the engine streams it went on.
 /// Its bytes land in order there, so an event the caller records on each completes after them.
-pub(crate) type Issued<'a> = &'a (dyn Fn(usize, &[usize]) + Sync);
+pub type Issued<'a> = &'a (dyn Fn(usize, &[usize]) + Sync);
 
 /// `copies` in order, each one whose source and destination both continue the previous copy's
 /// merged into it: a fill reads one run per contiguous range, not one copy per tensor (v7's
 /// cold SDXL: thousands of small staged copies per fill). With each run, its first copy's index.
-pub(crate) fn coalesce(copies: Vec<Copy<'_>>) -> (Vec<Copy<'_>>, Vec<usize>) {
+pub fn coalesce(copies: Vec<Copy<'_>>) -> (Vec<Copy<'_>>, Vec<usize>) {
     let mut out: Vec<Copy> = Vec::with_capacity(copies.len());
     let mut firsts = Vec::with_capacity(copies.len());
     for (i, c) in copies.into_iter().enumerate() {
@@ -274,7 +266,7 @@ pub struct ReadControl {
 impl ReadControl {
     pub fn cancel(&self) { self.cancel.store(true, std::sync::atomic::Ordering::Release); }
     pub fn canceled(&self) -> bool { self.cancel.load(std::sync::atomic::Ordering::Acquire) }
-    pub(crate) fn issue(&self, bytes: usize) {
+    pub fn issue(&self, bytes: usize) {
         self.issued.fetch_add(bytes as u64, std::sync::atomic::Ordering::Release);
     }
 }
@@ -297,6 +289,10 @@ pub struct ReadOpts {
     /// Read a range the page cache mostly lacks with O_DIRECT once the cache has no room for it,
     /// where the filesystem allows.
     pub direct: bool,
+    /// Remaining page-cache budget in bytes when host-admission-aware `O_DIRECT` is active
+    /// (populated by callers such as `tensorfs-cuda` from `varena::ledger::host::admission`).
+    /// When `None`, reads stay in the page cache without consulting any external host ledger.
+    pub cache_budget: Option<u64>,
     /// Told of each copy as it lands, before the read returns; `None` costs nothing.
     pub landed: Option<Landed>,
 }
@@ -308,6 +304,7 @@ impl Default for ReadOpts {
             request: 1 << 20,
             streams: 2,
             direct: true,
+            cache_budget: None,
             landed: None,
         }
     }
@@ -342,59 +339,35 @@ pub struct Error {
     pub source: std::io::Error,
 }
 
-#[cfg(feature = "cuda")]
-impl Error {
-}
-
-/// Check completion of this device's engine streams and retained decode work. No driver,
-/// context or staging pool is initialized if this process has never made an engine for it.
-/// A producer's own stream must be checked separately before its owner is released.
-#[cfg(feature = "cuda")]
-pub fn drain(device: i32) -> cuda::Result<()> {
-    device::drain(device)
-}
-
 /// Every copy, at once: reads on `opts.threads` threads, each cut on the `opts.request` grid,
 /// buffered for a range the page cache mostly holds or has room for, else O_DIRECT (straight into
 /// the destination where it is aligned with the file, else through a bounce buffer).
 ///
+/// This pure-CPU entry point handles host destinations only; non-host copies return
+/// `io::ErrorKind::Unsupported` unless executed via [`read_with`] with a [`FillDestination`]
+/// backend such as `tensorfs_cuda::CudaFill`.
+///
 /// # Safety
 /// Each destination is valid for writes of its length, the destinations do not overlap, and
 /// nothing else reads or writes them while the operation may access them; each host source
-/// is valid for reads of its destination's length. Success proves completion. After a CUDA
-/// error, retain all device destinations and direct host/device source owners until `drain`
-/// succeeds for every participating device and producer streams are also checked complete.
-/// An error or best-effort destructor is not a proof that borrowed memory is reusable.
-/// Host destinations use joined CPU copies from owned staging, never asynchronous GPU writes.
+/// is valid for reads of its destination's length.
 pub unsafe fn read(copies: &[Copy], opts: &ReadOpts) -> Result<ReadStats, Error> {
     // SAFETY: the caller's contract is `read`'s own (above).
-    unsafe { read_impl(copies, opts, false, None, None) }
+    unsafe { read_with(copies, opts, false, None, None, None) }
 }
 
-/// Temporary host sources are copied only into the same bounded engine-owned B7 slots.
-/// GPU work never borrows those host source addresses beyond this call, including on error.
-/// Device destination ownership still follows `read`'s checked error-completion contract.
-/// `issued` hears of each device copy as its work is all issued (host destinations: never).
-pub(crate) unsafe fn read_staged(copies: &[Copy], opts: &ReadOpts, issued: Option<Issued>) -> Result<ReadStats, Error> {
-    // SAFETY: the caller's contract is `read`'s own, with host sources staged.
-    unsafe { read_impl(copies, opts, true, issued, None) }
-}
-
-/// The same staging engine with cooperative cancellation between bounded copy pieces.
-/// Cancellation still joins already submitted work before returning an ordinary error.
-pub(crate) unsafe fn read_staged_cancelable(
-    copies: &[Copy], opts: &ReadOpts, cancel: &ReadControl, issued: Option<Issued>,
-) -> Result<ReadStats, Error> {
-    // SAFETY: identical destination/source ownership contract to read_staged.
-    unsafe { read_impl(copies, opts, true, issued, Some(cancel)) }
-}
-
-unsafe fn read_impl(
+/// Like [`read`], with optional host-source staging, issue observer, cancellation, and a
+/// [`FillDestination`] backend for non-host copies.
+///
+/// # Safety
+/// Same ownership, non-overlap, and completion contract as [`read`] and `destination`.
+pub unsafe fn read_with(
     copies: &[Copy],
     opts: &ReadOpts,
     staged_host: bool,
     issued: Option<Issued>,
     cancel: Option<&ReadControl>,
+    destination: Option<&dyn FillDestination>,
 ) -> Result<ReadStats, Error> {
     let start = Instant::now();
     for (copy, c) in copies.iter().enumerate() {
@@ -444,25 +417,24 @@ unsafe fn read_impl(
         }
         stats
     };
-    #[cfg(feature = "cuda")]
-    {
-        // SAFETY: device copies keep `read`'s contract.
-        let device = unsafe { device::fill(&devices, &cold, opts, staged_host, issued, cancel) }?;
+    if !devices.is_empty() {
+        let Some(backend) = destination else {
+            return Err(Error {
+                copy: devices[0].0,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "this build has no GPU path",
+                ),
+            });
+        };
+        // SAFETY: device copies keep `read_with`'s contract.
+        let device = unsafe { backend.fill(&devices, &cold, opts, staged_host, issued, cancel) }?;
         stats.direct += device.direct;
         stats.cached += device.cached;
         stats.bounced += device.bounced;
         stats.pin_ns += device.pin_ns;
         stats.staged += device.staged;
         stats.busy_ns += device.busy_ns;
-    }
-    #[cfg(not(feature = "cuda"))]
-    let _ = (staged_host, issued);
-    #[cfg(not(feature = "cuda"))]
-    if let Some((copy, _)) = devices.first() {
-        return Err(Error {
-            copy: *copy,
-            source: std::io::Error::new(std::io::ErrorKind::Unsupported, "this build has no GPU path"),
-        });
     }
     stats.bytes = copies.iter().map(|c| c.dst.len() as u64).sum();
     stats.ns = start.elapsed().as_nanos() as u64;
@@ -471,7 +443,7 @@ unsafe fn read_impl(
 
 /// How a copy's file bytes are read (`cold`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Cold {
+pub enum Cold {
     /// Through the page cache: the pages it holds from memory, the rest from disk into it.
     #[default]
     Cached,
@@ -484,12 +456,12 @@ pub(crate) enum Cold {
 
 impl Cold {
     /// Whether any of it reads past the page cache.
-    pub(crate) fn direct(&self) -> bool {
+    pub fn direct(&self) -> bool {
         !matches!(self, Cold::Cached)
     }
 
     /// `[at, end)` cut where it enters or leaves a hole: each part, and whether it reads past the cache.
-    pub(crate) fn parts(&self, at: u64, end: u64) -> Vec<(u64, u64, bool)> {
+    pub fn parts(&self, at: u64, end: u64) -> Vec<(u64, u64, bool)> {
         let holes = match self {
             Cold::Cached => return vec![(at, end, false)],
             Cold::Direct => return vec![(at, end, true)],
@@ -514,15 +486,15 @@ impl Cold {
     }
 }
 
-/// How each copy reads (`Cold`, O_DIRECT only where `opts.direct` allows), judged once a read,
-/// never per piece. Every copy reads through the page cache while it could hold this read's
-/// missing bytes once the clean cache it holds now gives way, within what the machine's one host
-/// admission leaves (`varena::ledger::host::admission`: never what it has promised to pins), so
-/// weights read again (a fresh executor, a paged step) or staged ahead come from memory. Judged by memory nothing holds, a cache full of older bytes sent every
-/// later read past it: H3's text encoder in a fresh executor read 9.6 GB of 26.4 again from disk
-/// (cl-1318). Past the room, memory pinned and held leaves the cache nowhere to keep them: a copy
-/// reads O_DIRECT, except what the cache holds of it, which reads from the cache.
-fn cold(copies: &[Copy], opts: &ReadOpts) -> Vec<Cold> {
+/// How each copy reads (`Cold`, O_DIRECT only where `opts.direct` and `opts.cache_budget` allow),
+/// judged once per read, never per piece. Every copy reads through the page cache while the
+/// injected `cache_budget` can hold this read's missing bytes (never what host admission has
+/// promised to pins), so weights read again or staged ahead come from memory. Past the budget,
+/// uncached ranges read O_DIRECT while pages already in the cache still read from it.
+pub fn cold(copies: &[Copy], opts: &ReadOpts) -> Vec<Cold> {
+    let Some(budget) = opts.cache_budget.filter(|_| opts.direct) else {
+        return vec![Cold::Cached; copies.len()];
+    };
     let page = platform::durable::page_size();
     // Each copy's pages the cache holds, and of how many: None where the OS can't say (cold).
     let mut seen: Vec<Option<(u64, u64)>> = vec![Some((0, 0)); copies.len()];
@@ -531,7 +503,7 @@ fn cold(copies: &[Copy], opts: &ReadOpts) -> Vec<Cold> {
     let mut files: Vec<(&File, Vec<usize>)> = Vec::new();
     for (i, c) in copies.iter().enumerate() {
         if let Src::File(f, _) = c.src {
-            if opts.direct && !c.dst.is_empty() {
+            if !c.dst.is_empty() {
                 match files.iter_mut().find(|(known, _)| std::ptr::eq(*known, f)) {
                     Some((_, of)) => of.push(i),
                     None => files.push((f, vec![i])),
@@ -553,7 +525,7 @@ fn cold(copies: &[Copy], opts: &ReadOpts) -> Vec<Cold> {
         None => copies[i].dst.len() as u64,
     };
     let need: u64 = (0..copies.len()).map(missing).sum();
-    let past = need > 0 && varena::ledger::host::admission(&varena::ledger::host::budget()) < i64::try_from(need).unwrap_or(i64::MAX);
+    let past = need > 0 && budget < need;
     if !past {
         return vec![Cold::Cached; copies.len()];
     }
@@ -570,7 +542,7 @@ fn cold(copies: &[Copy], opts: &ReadOpts) -> Vec<Cold> {
 
 /// The file reads among `copies`, as one disk run against their volume's ceiling (`metrics`).
 #[cfg(unix)]
-fn disk_run(copies: &[Copy], stats: &ReadStats, ns: u64) {
+pub fn disk_run(copies: &[Copy], stats: &ReadStats, ns: u64) {
     let mut files: Vec<&File> = Vec::new();
     let mut bytes = 0;
     for c in copies {
@@ -583,5 +555,130 @@ fn disk_run(copies: &[Copy], stats: &ReadStats, ns: u64) {
     }
     if bytes > 0 {
         metrics::disk_run(&files, ns, stats.direct, stats.cached);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockDeviceFill {
+        calls: AtomicUsize,
+        copied: AtomicUsize,
+    }
+
+    impl FillDestination for MockDeviceFill {
+        unsafe fn fill(
+            &self,
+            copies: &[(usize, Copy<'_>)],
+            _cold: &[Cold],
+            _opts: &ReadOpts,
+            _staged_host: bool,
+            _issued: Option<Issued<'_>>,
+            _cancel: Option<&ReadControl>,
+        ) -> Result<ReadStats, Error> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let bytes: usize = copies.iter().map(|(_, c)| c.dst.len()).sum();
+            self.copied.fetch_add(bytes, Ordering::Relaxed);
+            Ok(ReadStats {
+                staged: bytes as u64,
+                ..ReadStats::default()
+            })
+        }
+    }
+
+    #[test]
+    fn pure_cpu_read_refuses_device_destination_without_backend() {
+        let copy = Copy {
+            src: Src::Zero,
+            dst: Dst::Device {
+                device: 0,
+                ptr: 0x1000,
+                len: 16,
+                stream: 0,
+            },
+        };
+        // SAFETY: no backend is supplied, so the engine returns `Unsupported` without dereferencing `ptr`.
+        let err = unsafe { read(&[copy], &ReadOpts::default()) }.unwrap_err();
+        assert_eq!(err.copy, 0);
+        assert_eq!(err.source.kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn read_with_splits_host_and_device_copies_across_backend() {
+        let mut host_dst = [0xAAu8; 32];
+        let copies = [
+            Copy {
+                src: Src::Zero,
+                dst: Dst::host(&mut host_dst),
+            },
+            Copy {
+                src: Src::Zero,
+                dst: Dst::Device {
+                    device: 0,
+                    ptr: 0x2000,
+                    len: 64,
+                    stream: 0,
+                },
+            },
+        ];
+        let mock = MockDeviceFill {
+            calls: AtomicUsize::new(0),
+            copied: AtomicUsize::new(0),
+        };
+        // SAFETY: `host_dst` is exclusively owned for this call; `MockDeviceFill` does not dereference the mock device pointer.
+        let stats = unsafe { read_with(&copies, &ReadOpts::default(), false, None, None, Some(&mock)) }.unwrap();
+        assert_eq!(host_dst, [0u8; 32]);
+        assert_eq!(mock.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(mock.copied.load(Ordering::Relaxed), 64);
+        assert_eq!(stats.staged, 64);
+        assert_eq!(stats.bytes, 96);
+    }
+
+    #[test]
+    fn cold_respects_injected_cache_budget_and_defaults_cached_when_none() {
+        let len = 64 << 10;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        // A freshly extended file has no pages faulted into the page cache (even on tmpfs),
+        // exercising both the cached and O_DIRECT decision branches deterministically.
+        tmp.as_file().set_len(len as u64).unwrap();
+        tmp.as_file().sync_all().unwrap();
+        let file = tmp.reopen().unwrap();
+        #[cfg(target_os = "linux")]
+        let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed);
+        let mut dst = vec![0u8; len];
+        let copy = Copy {
+            src: Src::File(&file, 0),
+            dst: Dst::host(&mut dst),
+        };
+        // Default `cache_budget: None` stays in page cache without consulting any external ledger.
+        assert_eq!(cold(&[copy], &ReadOpts::default()), vec![Cold::Cached]);
+        // Generous budget also stays cached.
+        let generous = ReadOpts {
+            cache_budget: Some(u64::MAX),
+            ..ReadOpts::default()
+        };
+        assert_eq!(cold(&[copy], &generous), vec![Cold::Cached]);
+        // `direct: false` stays cached even when budget is 0.
+        let no_direct = ReadOpts {
+            direct: false,
+            cache_budget: Some(0),
+            ..ReadOpts::default()
+        };
+        assert_eq!(cold(&[copy], &no_direct), vec![Cold::Cached]);
+        // `direct: true` with `cache_budget: Some(0)` on an uncached range bypasses the page cache.
+        let zero_budget = ReadOpts {
+            direct: true,
+            cache_budget: Some(0),
+            ..ReadOpts::default()
+        };
+        let decision = cold(&[copy], &zero_budget);
+        assert_eq!(decision.len(), 1);
+        assert!(
+            decision[0].direct(),
+            "expected Cold::Direct or Cold::Holes when uncached bytes exceed cache_budget, got {:?}",
+            decision[0]
+        );
     }
 }

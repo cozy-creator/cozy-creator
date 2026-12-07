@@ -66,7 +66,7 @@ select = ["os:macos", "os:windows"]
 # the packages' questions, and of the crates that install, load and run them; a crate TensorD only depends on
 # (api, platform) is not.
 [[cozy-creator.also]]
-paths = ["crates/tensord/**", "crates/executor-api/**", "crates/tensorfs/**", "crates/tensorfs-py/**", "crates/varena/**"]
+paths = ["crates/tensord/**", "crates/executor-api/**", "crates/tensorfs/**", "crates/tensorfs-cuda/**", "crates/tensorfs-py/**", "crates/varena/**"]
 select = ["imports", "model", "cpu"]
 
 # Model-execution checks follow the controller paths that describe, bind and dispatch models.
@@ -86,6 +86,7 @@ platform = ["cli", "os:macos", "os:windows", "build:cozy"]
 executor-api = ["cli", "build:cozy"]
 tensord = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
 tensorfs = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
+tensorfs-cuda = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:tensorfs"]
 varena = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
 tensorfs-py = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:tensorfs"]
 
@@ -154,7 +155,7 @@ web-media = ["web/app/src/api/transport.ts", "web/app/src/canvas/Media.tsx", "we
   "crates/calcifer/src/outputs.rs", "crates/calcifer/src/project/thumbs.rs", "e2e/cli/web.sh", "e2e/cli/web/pieces.spec.js"]
 runs = ["crates/cli/src/run/**", "crates/calcifer/src/runs/**", "crates/calcifer/src/stages.rs", "crates/calcifer/src/previews.rs",
   "crates/calcifer/src/reports.rs", "crates/calcifer/src/play.rs", "crates/tensord/src/gpu_service.rs", "crates/tensord/src/execution.rs",
-  "crates/tensord/src/seam.rs", "crates/tensord/src/access.rs", "crates/executor-api/**", "crates/tensorfs/**", "crates/varena*/**",
+  "crates/tensord/src/seam.rs", "crates/tensord/src/access.rs", "crates/executor-api/**", "crates/tensorfs/**", "crates/tensorfs-cuda/**", "crates/varena*/**",
   "web/app/src/panels/runs/stages.json", "e2e/cli/previews.sh", "e2e/cli/reports.sh", "e2e/cli/llm.sh", "e2e/cli/control.sh",
   "e2e/cli/stages.py", "e2e/cli/sampler/**"]
 executors = ["crates/tensord/src/machine/**", "crates/tensord/src/gpu_service.rs", "crates/tensord/src/process.rs",
@@ -214,6 +215,6 @@ web-2d = ["web/**", "e2e/cli/web/**"]
 web-engines = ["web/**", "crates/project-mount/**", "crates/calcifer/src/project/vault*", "e2e/cli/web/**",
   "e2e/cli/install-browser-deps.sh"]
 # Suites judged the same way on an RC push (their jobs: `cpu`, `imports 1/2`).
-cpu = ["crates/tensord/**", "crates/executor-api/**", "crates/tensorfs/**", "crates/tensorfs-py/**", "crates/varena*/**",
+cpu = ["crates/tensord/**", "crates/executor-api/**", "crates/tensorfs/**", "crates/tensorfs-cuda/**", "crates/tensorfs-py/**", "crates/varena*/**",
   "crates/calcifer/src/local_code*", "crates/calcifer/src/runs/bind.rs", "crates/calcifer/src/toolbox.rs", "e2e/cpu/**"]
 imports = ["crates/tensord/src/machine/**", "crates/tensord/src/published*", "crates/tensorfs-py/**", "e2e/imports/**"]

@@ -1,10 +1,12 @@
 //! The GPU half of `metrics`: a device's PCI address and its pinned host→device ceiling.
+#![allow(unsafe_code)]
 
 use std::ffi::c_void;
 use std::time::Instant;
 
-use super::super::{cuda, probe};
-use cuda::Result;
+use tensorfs::io::{ceiling_keep, ceiling_known};
+
+use crate::cuda::{self, Result};
 
 const H2D_PROBE: usize = 128 << 20;
 
@@ -24,17 +26,33 @@ pub(crate) fn pci_address(device: i32) -> Option<String> {
 /// boot, else measured on its primary context.
 pub(crate) fn h2d(device: i32) -> Option<(f64, u32)> {
     let key = h2d_key(device)?;
-    if let Some(&[gbps, streams]) = probe::known(&key).as_deref() {
+    if let Some(&[gbps, streams]) = ceiling_known(&key).as_deref() {
         return Some((gbps, streams as u32));
     }
     let (dev, ctx) = cuda::primary_context(device).ok()?;
     let retained = PrimaryContext(dev);
-    let _c = cuda::CtxGuard::enter(ctx).ok()?;
+    // SAFETY: `retained` keeps `ctx` retained for the duration of this scope.
+    let _c = unsafe { cuda::CtxGuard::enter(ctx) }.ok()?;
     let (gbps, streams) = measure_h2d(device, ctx, retained)
         .inspect_err(|e| tracing::warn!("tensorfs: no H2D ceiling: {e}"))
         .ok()?;
-    probe::keep(&key, &[gbps, streams as f64]);
+    ceiling_keep(&key, &[gbps, streams as f64]);
     Some((gbps, streams))
+}
+
+/// A run of `bytes` copied to GPU `gpu` in `ns`: one faster than its kept H2D ceiling (none
+/// until `ceiling` measures it) raises it.
+pub(crate) fn h2d_run(gpu: i32, bytes: u64, ns: u64) {
+    let key = h2d_key(gpu);
+    if let Some(kept) = key.as_deref().and_then(ceiling_known) {
+        let rate = bytes as f64 / ns.max(1) as f64;
+        if rate > kept[0] {
+            ceiling_keep(
+                key.as_deref().unwrap(),
+                &[rate, kept.get(1).copied().unwrap_or(1.0)],
+            );
+        }
+    }
 }
 
 /// A GPU's ceiling key: its UUID and the driver. Made once a process: every copy run asks it.
@@ -61,10 +79,9 @@ impl Drop for PrimaryContext {
     }
 }
 
-/// Actual probe owners, including the context lease. A failed completion check retains the
-/// entire owner box for process lifetime; no failed stream or allocation is ever reused.
+/// Actual probe owners, including the context lease. A failed completion check retains this
+/// owner box for process lifetime; no failed stream or allocation is ever reused.
 struct ProbeResources {
-    _producer: varena::ProducerGuard,
     _context: PrimaryContext,
     ctx: cuda::CUcontext,
     device: i32,
@@ -85,16 +102,23 @@ impl ProbeResources {
     }
 }
 
-struct Probe(Option<Box<ProbeResources>>);
+/// Probe owner wrapper. `_producer` lives outside the boxed `resources` so `Drop` always releases
+/// Varena's producer lease even when an allocation or stream cannot be freed.
+struct Probe {
+    _producer: varena::ProducerGuard,
+    resources: Option<Box<ProbeResources>>,
+}
 impl Drop for Probe {
     fn drop(&mut self) {
-        let Some(owners) = self.0.take() else { return };
+        let Some(mut owners) = self.resources.take() else { return };
         let drained = owners
             .drain()
-            .and_then(|()| cuda::CtxGuard::enter(owners.ctx));
+            // SAFETY: `owners._context` keeps `owners.ctx` retained through this drop.
+            .and_then(|()| unsafe { cuda::CtxGuard::enter(owners.ctx) });
         let Ok(_context) = drained else {
             // Keep the owned streams, both allocations AND the primary-context lease.
             // Dropping raw pointer identities alone would not preserve their ownership.
+            // `_producer` still drops after `Probe::drop` returns.
             std::mem::forget(owners);
             return;
         };
@@ -106,11 +130,13 @@ impl Drop for Probe {
         // SAFETY: the probe allocated both buffers in its context, and every stream completed (checked above).
         unsafe {
             if owners.dev != 0 && varena::working::free_completed(owners.device, owners.dev).is_err() {
-                std::mem::forget(owners);
-                return;
+                // Only leak the failed VRAM pointer (left retained by Varena); never forget
+                // `_producer` or the already-drained host buffer, streams, and context lease.
+                owners.dev = 0;
             }
             if !owners.host.is_null() {
                 (driver.mem_free_host)(owners.host);
+                owners.host = std::ptr::null_mut();
             }
         }
         // Stream owners and the retained primary context release after the buffers.
@@ -120,16 +146,18 @@ impl Drop for Probe {
 
 fn measure_h2d(device: i32, ctx: cuda::CUcontext, retained: PrimaryContext) -> Result<(f64, u32)> {
     let driver = cuda::driver()?;
-    let mut probe = Probe(Some(Box::new(ProbeResources {
+    let mut probe = Probe {
         _producer: varena::enter_producer(device)?,
-        _context: retained,
-        ctx,
-        device,
-        host: std::ptr::null_mut(),
-        dev: 0,
-        streams: Vec::new(),
-    })));
-    let p = probe.0.as_mut().expect("probe owners live");
+        resources: Some(Box::new(ProbeResources {
+            _context: retained,
+            ctx,
+            device,
+            host: std::ptr::null_mut(),
+            dev: 0,
+            streams: Vec::new(),
+        })),
+    };
+    let p = probe.resources.as_mut().expect("probe owners live");
     // SAFETY: out-pointers into the probe's owned record; its context is current.
     unsafe {
         cuda::check(
