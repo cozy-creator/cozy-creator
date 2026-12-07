@@ -130,22 +130,26 @@ impl Client {
             .first()
             .ok_or_else(|| Error::Answer("the Hub names no authorization server".into()))?;
         let url = format!("{}/.well-known/oauth-authorization-server", issuer.trim_end_matches('/'));
+        tensorfs::fetch::check_url(&url).await.map_err(|e| Error::Answer(e.detail))?;
         let response = self.http().get(url).send().await.map_err(|e| Error::unanswered(&e))?;
         observe(response.url(), response.headers());
         if !response.status().is_success() {
             return Err(Error::refused(response).await);
         }
         let metadata: Value = response.json().await.map_err(|e| Error::Answer(e.to_string()))?;
-        metadata["token_endpoint"]
+        let endpoint = metadata["token_endpoint"]
             .as_str()
             .filter(|endpoint| !endpoint.is_empty())
             .map(str::to_owned)
-            .ok_or_else(|| Error::Answer("the authorization server names no token endpoint".into()))
+            .ok_or_else(|| Error::Answer("the authorization server names no token endpoint".into()))?;
+        tensorfs::fetch::check_url(&endpoint).await.map_err(|e| Error::Answer(e.detail))?;
+        Ok(endpoint)
     }
 
     /// `capability` redeemed at `token_endpoint` for a token bound to `key`. A proof refused on a
     /// clock its answer corrected is made again, once, in the Hub's time.
     pub async fn redeem(&self, key: &WorkloadKey, token_endpoint: &str, capability: &str) -> Result<WorkloadToken, Error> {
+        tensorfs::fetch::check_url(token_endpoint).await.map_err(|e| Error::Answer(e.detail))?;
         let mut again = true;
         loop {
             let signed_at = hub_now(token_endpoint);

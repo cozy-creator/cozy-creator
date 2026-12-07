@@ -4,8 +4,8 @@ gate-<SKU>.json, which gate.sh fetches from and publishes to the `release-gate-b
 in the baseline file; `--accept` records a FAIL the lead accepted. Exit 1 on any failure: the publish is blocked.
     analyze.py <gate dir> <SKU> <baseline file> [--accept]
 More checks (quality, lm, swap, served, a suite's check.py) are modules imported here and listed in CHECKS: check(gate) -> (fails, notes)."""
-import fnmatch, json, os, re, subprocess, sys, time
-from collections.abc import Callable, Iterator
+import fnmatch, importlib.util, json, os, re, statistics, subprocess, sys, time
+from collections.abc import Callable, Iterator, Mapping
 from typing import Literal, TypeAlias, TypedDict, cast
 import numpy as np
 from PIL import Image
@@ -14,41 +14,60 @@ out, sku, BASE = sys.argv[1].rstrip('/'), sys.argv[2], sys.argv[3]
 accept = '--accept' in sys.argv
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-sys.path.insert(0, os.path.join(HERE, 'suites'))
 import lm, quality, served, swap  # noqa: E402
+from perf_judge import BAR, HOST_FLOOR_MS, ROLLING_WINDOW, SLOW_HOST, judge_metric, throttled_reason  # noqa: E402
 from runs import JSON, STEP_EXTRA_MS, STEP_RATIO, Baseline, Cell, Gate, Good, KnownFailing, Observation, Run, RunRecord, slow_steps  # noqa: E402
-from varena import check as varena  # noqa: E402
-from kernels import check as kernels  # noqa: E402
-from attention import check as attention  # noqa: E402
-from escaped import check as escaped  # noqa: E402
-from progress import check as progress  # noqa: E402
 import bench  # noqa: E402  (release-gate/bench.py: suite bench's judging)
-from contract import check as contract  # noqa: E402  (every gate: the records the other suites made)
+
+Check: TypeAlias = Callable[[Gate], tuple[list[str], list[str]]]
+
+
+def _load_suite_check(name: str) -> Check:
+    """Load release-gate/suites/<name>/check.py by file path so PyPI packages (e.g. `kernels` installed by
+    transformers) can never shadow PEP 420 namespace directories under release-gate/suites/."""
+    path = os.path.join(HERE, 'suites', name, 'check.py')
+    mod_name = f'_release_gate_suite_{name}_check'
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f'cannot load suite check {name} from {path}')
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return cast(Check, getattr(mod, 'check'))
+
+
 # A suite's check runs when gate.sh ran the suite (--suite: the names in <gate dir>/suites).
 SUITES = open(os.path.join(out, 'suites')).read().split() if os.path.exists(os.path.join(out, 'suites')) else []
-Check: TypeAlias = Callable[[Gate], tuple[list[str], list[str]]]
-SUITE_CHECKS: dict[str, Check] = {'varena': varena.check, 'kernels': kernels.check, 'attention': attention.check, 'escaped': escaped.check, 'progress': progress.check, 'bench': bench.check}  # runtime, packages: quality, lm and swap; hub: its expect rows
-CHECKS: list[Check] = [quality.check, lm.check, swap.check, served.check, contract.check] + [SUITE_CHECKS[s] for s in SUITES if s in SUITE_CHECKS]
-# Allowed rise over the worst known-good number, unless the good numbers' own spread is wider.
+SUITE_CHECKS: dict[str, Check] = {
+    'varena': _load_suite_check('varena'),
+    'kernels': _load_suite_check('kernels'),
+    'attention': _load_suite_check('attention'),
+    'escaped': _load_suite_check('escaped'),
+    'progress': _load_suite_check('progress'),
+    'bench': bench.check,
+}  # runtime, packages: quality, lm and swap; hub: its expect rows
+CHECKS: list[Check] = [quality.check, lm.check, swap.check, served.check, _load_suite_check('contract')] + [SUITE_CHECKS[s] for s in SUITES if s in SUITE_CHECKS]
+# Unified regression judging (perf_judge.py): rolling median over the last ROLLING_WINDOW clean runs on the same SKU,
+# SM-clock normalization on steady_ms when clocks are available, and max(bar, 3 * sqrt(sd_base^2 + sd_cand^2 + pod_sd^2)).
 # Step 1 is judged as load + step 1 (the run's or call's start to step 1's end; agreed by the lead, 2026-11-06): v2 readies
 # weights on first use inside step 1, where v1 readied them in a load before it. step1_ms is kept, not judged.
 Judged: TypeAlias = Literal['execution_ms', 'to_step1_ms', 'steady_ms', 'vram_mb']
-SLACK: dict[Judged, float] = {'execution_ms': 0.25, 'to_step1_ms': 0.5, 'steady_ms': 0.10, 'vram_mb': 0.10}
-# And at least this much: a CUDA context's size moves between drivers (MiB); a sub-second CPU cell's time is its
-# host's scheduling (ms).
-FLOOR = {'vram_mb': 256, 'execution_ms': 250}
+METRIC_BAR: dict[Judged, float] = {'execution_ms': BAR, 'to_step1_ms': 0.15, 'steady_ms': BAR, 'vram_mb': 0.10}
+# Minimum absolute delta: a CUDA context's size moves between drivers (MiB); a sub-second cell's time is host scheduling (ms).
+FLOOR: dict[Judged, int] = {'vram_mb': 256, 'execution_ms': 250, 'to_step1_ms': 500, 'steady_ms': 0}
 # Request-path blocking work the Runtime still does (tracker cr-217), as fnmatch patterns. The list may only shrink.
 KNOWN_BLOCKING = os.path.join(HERE, 'known-blocking.json')
 BLOCKING_SLACK = 0.5
 # Cells that fail on a known open bug and are not run until it is fixed (lead-ruled), listed in every verdict.
 KNOWN_FAILING = os.path.join(HERE, 'known-failing.json')
-# The host's own speed: each executor's package import (its CPU) and CUDA init, held against the same cells' known-good.
-# At SLOW_HOST times those or more, the host is slow and its time fails say so, not a regression (purin 11-05: imports
-# 2.6x and CUDA init 2.2x mochizou's, th-364). A leg under HOST_FLOOR_MS (an executor forked from an imported parent) isn't judged.
-HOST_LEGS, SLOW_HOST, HOST_FLOOR_MS = ('package_import', 'cuda_init'), 2, 250
+# The host's own speed: each executor's package import (its CPU) and CUDA init, held against the same cells' rolling median.
+# At SLOW_HOST times those or more, or when a cell's GPU is host_throttled, timing overruns are reported as inconclusive WARN,
+# never a false code-regression FAIL (purin 11-05: imports 2.6x and CUDA init 2.2x mochizou's, th-364).
+HOST_LEGS = ('package_import', 'cuda_init')
 fails: list[str]
 notes: list[str]
-fails, notes = [], []
+inconclusive: list[str]
+fails, notes, inconclusive = [], [], []
 # Cells gate.sh stopped after N sampler steps (stop_cell, xs-208): canceled there on purpose, with no output and no
 # whole-run time. Judged on what they ran: the steps, peak VRAM, kernels and their suite's checks.
 STOPPED_TSV = os.path.join(out, 'stopped.tsv')
@@ -126,7 +145,8 @@ summary: dict[str, Cell]
 c: Cell | None
 runs: dict[str, Run]
 host_legs: dict[str, dict[str, int]]
-summary, runs, host_legs = {}, {}, {}
+cell_throttled: dict[str, str]
+summary, runs, host_legs, cell_throttled = {}, {}, {}, {}
 for name, target, number in cells:
     run = Run.read(os.path.join(out, name + '.json'))
     stopped = run is not None and run.status == 'canceled' and name in STOPPED
@@ -185,10 +205,20 @@ for name, target, number in cells:
     if s and reads:
         notes.append(f'{name}: step 1 {s[0] / 1000:.1f} s, of which {reads / 1000:.1f} s readying weights (judged in execution time)')
         s = [s[0] - reads] + s[1:]
+    driver_rows: list[Mapping[str, object]] = [
+        cast(Mapping[str, object], row)
+        for m in run.measurements
+        for row in (m.get('memory') or {}).get('driver') or []
+    ]
+    if why_throttled := throttled_reason(driver_rows):
+        cell_throttled[name] = why_throttled
+        notes.append(f'{name}: WARN host_throttled ({why_throttled})')
+    clocks = [float(clk) for row in driver_rows if isinstance((clk := row.get('sm_mhz_mean')), (int, float)) and not isinstance(clk, bool) and clk > 0]
+    sm_mhz = run.clocks['sm_mhz'] if run.clocks and run.clocks['sm_mhz'] > 0 else (round(statistics.median(clocks)) if clocks else None)
     c = summary[name] = {'blocking': blocking, 'run': run.number, 'target': canonical(target), 'gemm': gemm, 'attention': attn, 'graphs': run.graphs,
                          'execution_ms': None if stopped else run.execution_ms, 'step1_ms': round(s[0]) if s else None, 'step1_read_ms': round(reads), 'to_step1_ms': run.to_step1_ms,
                          'vram_mb': vram and vram['added'], 'host': {leg: legs[leg] for leg in HOST_LEGS if leg in legs},
-                         'steady_ms': round(sum(s[1:]) / len(s[1:])) if len(s) > 1 else None, 'files': list(run.outputs)}
+                         'steady_ms': round(sum(s[1:]) / len(s[1:])) if len(s) > 1 else None, 'sm_mhz': sm_mhz, 'files': list(run.outputs)}
     for i, ms, ref, what in slow_steps(canonical(target), s):
         if i == 1:
             continue  # step 1 is judged as load + step 1 against the known-good (to_step1_ms)
@@ -303,24 +333,36 @@ for name in [n for n in summary if n.endswith(('-released', '-released-again'))]
 
 base: Baseline = json.load(open(BASE)) if os.path.exists(BASE) else {'sku': sku, 'cells': {}}
 known: list[KnownBlocking] = json.load(open(KNOWN_BLOCKING)) if os.path.exists(KNOWN_BLOCKING) else []
-mid: Callable[[list[float]], float] = lambda xs: sorted(xs)[len(xs) // 2]
-known_good: Callable[[str, Cell], list[Good]] = lambda name, c: [g for g in base['cells'].get(name, {}).get('good', []) if canonical(g['target']) == c['target']]
+mid: Callable[[list[float]], float] = lambda xs: float(statistics.median(xs))
+known_good: Callable[[str, Cell], list[Good]] = lambda name, c: [
+    g for g in base['cells'].get(name, {}).get('good', [])
+    if canonical(g['target']) == c['target'] and not g.get('throttled')
+]
+# Suite bench's own cells are judged by bench.check() with multi-warm-run medians and bench-table.md;
+# skip duplicate per-cell timing comparisons here to avoid double judging.
+bench_owned: set[str] = set()
+if 'bench' in SUITES and os.path.exists(os.path.join(out, 'bench.tsv')):
+    for bline in open(os.path.join(out, 'bench.tsv')):
+        parts = bline.rstrip('\n').split('\t')
+        if len(parts) >= 3:
+            bench_owned.add(parts[2])
 slow: list[str] = []
 for leg in HOST_LEGS:
-    pairs: list[tuple[int, int]] = []  # (this run's, the most its known-good took)
+    pairs: list[tuple[int, float]] = []  # (this run's, rolling median of clean known-good)
     for name, c in summary.items():
-        vals = [g['host'][leg] for g in known_good(name, c) if (g.get('host') or {}).get(leg, 0) >= HOST_FLOOR_MS]
+        recent = known_good(name, c)[-ROLLING_WINDOW:]
+        vals = [g['host'][leg] for g in recent if (g.get('host') or {}).get(leg, 0) >= HOST_FLOOR_MS]
         if vals and c['host'].get(leg, 0) >= HOST_FLOOR_MS:
-            pairs.append((c['host'][leg], max(vals)))
+            pairs.append((c['host'][leg], float(statistics.median(vals))))
     if not pairs:
         continue
     ratio = mid([now / good for now, good in pairs])
-    notes.append(f'host {leg}: median {mid([p[0] for p in pairs]) / 1000:.1f} s vs known-good {mid([p[1] for p in pairs]) / 1000:.1f} s,'
+    notes.append(f'host {leg}: median {mid([float(p[0]) for p in pairs]) / 1000:.1f} s vs known-good {mid([p[1] for p in pairs]) / 1000:.1f} s,'
                  f' {ratio:.1f}x over {len(pairs)} cells')
     if ratio >= SLOW_HOST:
         slow.append(f'{leg} {ratio:.1f}x')
 if slow:
-    notes.append(f'slow host: {" and ".join(slow)} its cells\' known-good: its time limits judge the host, not the code')
+    notes.append(f'WARN slow host (inconclusive): {" and ".join(slow)} its cells\' known-good: timing regressions reported as WARN, not FAIL')
 for name, c in summary.items():
     good = known_good(name, c)
     before = good[-1].get('blocking', {}) if good else {}
@@ -333,6 +375,8 @@ for name, c in summary.items():
         else:
             notes.append(f'{name}: known blocking {work} {ms / 1000:.1f} s ({site["issue"]}, {site["site"]})')
 for name, c in summary.items():
+    if name in bench_owned:
+        continue
     good = known_good(name, c)
     if not good:
         notes.append(f'{name}: no known-good numbers for {c["target"]} on {sku}: this run starts them'); continue
@@ -341,18 +385,47 @@ for name, c in summary.items():
         fails.append(f'{name}: kernels {last["gemm"]} / {last["attention"]} -> {c["gemm"]} / {c["attention"]}')
     if last.get('graphs') == 'native' and c['graphs'] == 'eager':
         fails.append(f'{name}: CUDA graphs native -> eager (its denoise ran no captured step)')
-    for k, slack in SLACK.items():
-        vals = [cast(int, g[k]) for g in good if g.get(k) is not None]  # not None: filtered
+    recent = good[-ROLLING_WINDOW:]
+    base_clocks = [float(gm) for g in recent if (gm := g.get('sm_mhz')) is not None and gm > 0]
+    base_mhz = float(statistics.median(base_clocks)) if base_clocks else None
+    c_sm = c.get('sm_mhz')
+    cand_mhz = float(c_sm) if c_sm is not None and c_sm > 0 else None
+    host_warn = (
+        (f'slow host: {" and ".join(slow)}' if slow else '')
+        + ('; ' if slow and name in cell_throttled else '')
+        + (f'host_throttled: {cell_throttled[name]}' if name in cell_throttled else '')
+    )
+    for k, bar in METRIC_BAR.items():
+        metric_vals = [float(cast(int, g[k])) for g in recent if g.get(k) is not None]
         if c.get(k) is None:
             continue
-        if not vals:
+        if not metric_vals:
             notes.append(f'{name}: no known-good {k} for {c["target"]} on {sku}: this run starts it'); continue
-        limit = max(vals) + max(slack * max(vals), max(vals) - min(vals), FLOOR.get(k, 0))
+        metric_val = float(cast(int, c[k]))
+        j = judge_metric(
+            metric_val,
+            metric_vals,
+            cand_mhz=cand_mhz,
+            base_mhz=base_mhz,
+            clock_scalable=(k == 'steady_ms'),
+            bar=bar,
+            floor=float(FLOOR[k]),
+            pod_sd_override=0.0 if k == 'vram_mb' else None,
+        )
         unit, div = ('GiB', 1024) if k == 'vram_mb' else ('s', 1000)
-        # c[k] is not None: skipped above.
-        line = (f'{name} {k.rsplit("_", 1)[0]}: {cast(int, c[k]) / div:.1f} {unit} vs known-good {min(vals) / div:.1f}-{max(vals) / div:.1f} {unit}'
-                f' (limit {limit / div:.1f})')
-        (fails if cast(int, c[k]) > limit else notes).append(line + (' (slow host)' if slow and cast(int, c[k]) > limit and k != 'vram_mb' else ''))
+        limit_val = max(j.base_median * (1.0 + j.limit), j.base_median + FLOOR[k])
+        scale_note = f', clock-cal {j.calibrated:.2f}x' if j.scaled else ''
+        line = (f'{name} {k.rsplit("_", 1)[0]}: {metric_val / div:.1f} {unit} vs median {j.base_median / div:.1f} {unit} '
+                f'(n={j.n_base}, raw {j.raw:.2f}x{scale_note}, limit {limit_val / div:.1f} {unit} / +{j.limit:.0%})')
+        if j.regressed:
+            if k != 'vram_mb' and host_warn:
+                warn_line = f'WARN (inconclusive, {host_warn}): {line}'
+                notes.append(warn_line)
+                inconclusive.append(warn_line)
+            else:
+                fails.append(line)
+        else:
+            notes.append(line)
 
 failing: KnownFailing
 for failing in (json.load(open(KNOWN_FAILING)) if os.path.exists(KNOWN_FAILING) else []):
@@ -396,15 +469,25 @@ for n in notes: print('note', n)
 for line in fails: print('FAIL', line)
 print('SUITES', ','.join(SUITES) or 'none')
 print('VERDICT', 'FAIL' if fails else 'PASS', f'({len(cells)} cells)', '' if not fails or not accept else '(accepted by the lead)',
+      f'(warn: {len(inconclusive)} inconclusive timing check(s) on slow/throttled host)' if inconclusive and not fails else
       f'(slow host: {" and ".join(slow)})' if slow and fails else '')
 if not fails or accept:
-    label = open(os.path.join(out, 'label')).read().strip()
+    label = open(os.path.join(out, 'label')).read().strip() if os.path.exists(os.path.join(out, 'label')) else 'unlabelled'
+    recorded_any = False
     for name, c in summary.items():
+        if name in bench_owned:
+            continue
+        if slow or name in cell_throttled:
+            print('note', f'{name}: not recorded in baseline ({"slow host" if slow else "host_throttled"})')
+            continue
         entry: Good = {'run': c['run'], 'target': c['target'], 'gemm': c['gemm'], 'attention': c['attention'], 'graphs': c['graphs'],
                        'execution_ms': c['execution_ms'], 'step1_ms': c['step1_ms'], 'to_step1_ms': c['to_step1_ms'],
-                       'steady_ms': c['steady_ms'], 'vram_mb': c['vram_mb'], 'blocking': c['blocking'], 'host': c['host']}
+                       'steady_ms': c['steady_ms'], 'vram_mb': c['vram_mb'], 'sm_mhz': c.get('sm_mhz'),
+                       'blocking': c['blocking'], 'host': c['host']}
         entry.update({'label': label, 'at': time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime())})
         base['cells'].setdefault(name, {'good': []})['good'].append(entry)
-    json.dump(base, open(BASE, 'w'), indent=1)
-    print('recorded', BASE)
+        recorded_any = True
+    if recorded_any or not os.path.exists(BASE):
+        json.dump(base, open(BASE, 'w'), indent=1)
+        print('recorded', BASE)
 sys.exit(1 if fails else 0)

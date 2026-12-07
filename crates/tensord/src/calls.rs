@@ -639,7 +639,7 @@ const STAGE_CHARS: usize = 1000;
 
 /// One progress frame of run `id`'s executor: a package log line, or its stage, with its steady
 /// step time (the child call's it relays, when it is one, and that call's download bytes).
-pub(crate) fn observe(engine: &Engine, id: &str, seen: &mut Seen, frame: &Frame, caller: Option<&Caller>) {
+pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str, seen: &mut Seen, frame: &Frame, caller: Option<&Caller>) {
     if !(frame.request_id.is_empty() || frame.request_id == id) {
         return;
     }
@@ -683,6 +683,11 @@ pub(crate) fn observe(engine: &Engine, id: &str, seen: &mut Seen, frame: &Frame,
             }
         }
         (None, Some(position), Some(ms)) => {
+            // A step of its loop, or a token (not a load's bytes, which come timed too): past its loads, so a stage may read beside
+            // it now (cl-1318: a load's frame let one restart during SDXL's construction, 44652269206).
+            if frame.total.is_some() && (frame.unit.is_empty() || frame.unit == api::calcifer::TOKENS) {
+                pool.stepped(engine, id, frame);
+            }
             if seen.steps.0 != frame.stage {
                 seen.steps = (frame.stage.clone(), 0, vec![]);
             }
@@ -807,8 +812,8 @@ fn serving_call(
 /// A call's choice for each of the callee's slots `<entrypoint>.models.<name>` (null: its
 /// parent's): `ref`, a model as `cozy run model.<slot>=` names it or an exact checkpoint (a
 /// ModelArtifact; an older Runtime sends the artifact itself), and `lora`, `[{ref, strength}]`
-/// as `--lora` names them. Without a `ref`, the LoRAs stack onto the parent's choice
-/// (`Runs::child`).
+/// as `--lora` names them. Either ref may be a held checkpoint's header, a slot of the caller's own
+/// (`Weights.ref`). Without a `ref`, the LoRAs stack onto the parent's choice (`Runs::child`).
 fn model_choices(
     models: &Value,
     entrypoint: &str,
@@ -829,7 +834,10 @@ fn model_choices(
         let invalid = |error: api::error::Error| refuse(format!("for {name}: {}", error.message));
         let parameter = format!("{entrypoint}.models.{name}");
         let artifact = if chosen["ref"].is_object() { &chosen["ref"] } else { chosen };
+        // A bare `sha256:<header>` is a checkpoint this machine holds: a function's own slot handed on (`Weights.ref`, cl-1281).
+        let held = |raw: &str| model_ref::checkpoint(raw.trim()).ok();
         let mut choice = match (&chosen["ref"], &artifact["checkpoint"]) {
+            (Value::String(raw), Value::Null) if held(raw).is_some() => api::machine::ModelChoice { parameter, manifest: held(raw).unwrap_or_default(), ..Default::default() },
             (Value::String(raw), Value::Null) => ModelRef::parse(raw).map_err(invalid)?.choice(&parameter),
             (Value::Object(_) | Value::Null, Value::String(digest)) => api::machine::ModelChoice {
                 parameter,
@@ -844,12 +852,16 @@ fn model_choices(
         }
         for lora in chosen["lora"].as_array().into_iter().flatten() {
             let raw = lora["ref"].as_str().ok_or_else(|| refuse(format!("for {name}: a LoRA names no ref")))?;
+            // None given: its release's, as the machine applies it (`apply_adapters`).
             let strength = match &lora["strength"] {
-                Value::Null => "1".to_owned(),
+                Value::Null => String::new(),
                 Value::Number(n) => model_ref::strength(&n.to_string()).map_err(invalid)?,
                 _ => return Err(refuse(format!("for {name}: a LoRA's strength is not a number"))),
             };
-            choice.adapters.push(ModelRef::parse(raw).map_err(invalid)?.adapter(&strength));
+            choice.adapters.push(match held(raw) {
+                Some(header) => api::machine::Adapter { manifest: header, scale: strength, ..Default::default() },
+                None => ModelRef::parse(raw).map_err(invalid)?.adapter(&strength),
+            });
         }
         choices.push(choice);
     }

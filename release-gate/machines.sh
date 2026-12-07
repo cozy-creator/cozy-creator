@@ -12,10 +12,23 @@ machines_json() {
   return 1
 }
 
-# listed <rental id or machine name> [cli]: a machine of that rental id or name that has not ended, or no listing.
+# listed <rental id, machine name or alias> [cli]: a machine so called that has not ended, or no listing. An order's handle
+# (`rent-…`) stays its machine's alias once its Hub names it.
 listed() {
   local j; j=$(machines_json "${2:-cozy}") || return 0
-  jq -e --arg r "$1" '.machines[] | select((.rental_id == $r or .name == $r) and .state != "ended")' <<<"$j" > /dev/null
+  jq -e --arg r "$1" '.machines[] | select((.rental_id == $r or .name == $r or .alias == $r) and .state != "ended")' <<<"$j" > /dev/null
+}
+
+# cancel_runs <project dir> <out dir> <tag>: every run of that project still queued or in progress, canceled; a line each (its listing
+# kept as <out>/open-runs-<tag>.json). A session's project is its own, so no machine is looked up: a lookup that answered nothing
+# canceled nothing (44643016198). A run asked on a machine (`--on`) whose machine ends is retried elsewhere, on another session's pod
+# (cl-1316: 44590881858, 44610448156, 44643016198), by a cozy without cozy-creator #4094: so every end of a session's pods (its trap,
+# its guard, pod-session.yaml's cleanup) cancels them first.
+cancel_runs() {
+  [ -d "$1" ] || return 0
+  (cd "$1" && timeout 60 cozy --json run ls --all --limit 0 < /dev/null) > "$2/open-runs-$3.json" 2>&1
+  jq -r '.runs[]? | select(.status == "queued" or .status == "in_progress") | "\(.id) \(.machine // "")"' "$2/open-runs-$3.json" 2> /dev/null |
+    while read -r id m; do (cd "$1" && cozy run cancel "$id" -y < /dev/null) >> "$2/end.txt" 2>&1 && echo "canceled $id${m:+ on $m}"; done
 }
 
 # own [cli]: what this computer's Calcifer ordered and has not ended, a line each: its rental id, else (an order its Hub

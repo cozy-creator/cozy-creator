@@ -39,13 +39,11 @@ pub(crate) fn origin_key(origin: &str) -> Option<String> {
     Some(format!("{scheme}://{}:{port}", host.to_ascii_lowercase()))
 }
 
-/// An HTTPS origin, or plaintext HTTP to one this machine's operator declared local (`local_origins`):
-/// never a loopback one a request names on its own.
+/// A public HTTPS origin, or an origin this machine's operator explicitly declared local
+/// (`local_origins`, `hub_url`, or `TENSORHUB_ORIGIN`): never a loopback, private, link-local, or
+/// metadata origin a request names on its own.
 pub(crate) fn valid_origin(origin: &str) -> bool {
-    match origin_key(origin) {
-        Some(key) => key.starts_with("https://") || key.starts_with("http://") && tensorfs::fetch::is_local(&key),
-        None => false,
-    }
+    origin_key(origin).is_some() && tensorfs::fetch::check_origin(origin).is_ok()
 }
 
 /// The origin of an absolute URL: everything before its path.
@@ -133,12 +131,23 @@ pub(crate) fn gateway_http(ca_der: Option<&[u8]>) -> Result<reqwest::Client, Ref
 
 type Pool = Mutex<Vec<(Option<Vec<u8>>, reqwest::Client)>>;
 
+/// Upper bound on distinct CA-keyed clients held per runtime pool (LRU eviction).
+const MAX_POOLED_CLIENTS: usize = 16;
+
 fn pooled(pool: &Pool, ca_der: Option<&[u8]>) -> Result<reqwest::Client, Refusal> {
     let mut clients = pool.lock().unwrap();
-    if let Some((_, client)) = clients.iter().find(|(ca, _)| ca.as_deref() == ca_der) {
-        return Ok(client.clone());
+    if let Some(index) = clients.iter().position(|(ca, _)| ca.as_deref() == ca_der) {
+        let entry = clients.remove(index);
+        let client = entry.1.clone();
+        clients.push(entry);
+        return Ok(client);
     }
     let client = ::api::hub::http(ca_der).map_err(Refusal)?;
+    if clients.len() >= MAX_POOLED_CLIENTS {
+        // Evict the least-recently-used custom-CA entry first so the default public-roots client stays pooled.
+        let evict = clients.iter().position(|(ca, _)| ca.is_some()).unwrap_or(0);
+        clients.remove(evict);
+    }
     clients.push((ca_der.map(<[u8]>::to_vec), client.clone()));
     Ok(client)
 }
@@ -161,6 +170,8 @@ pub(crate) struct Capability {
     ca_der: Option<Vec<u8>>,
     /// What the signer's executors present at the gateway for it.
     secret: String,
+    /// SHA-256 of `secret`, for constant-time gateway lookup (`by_secret`).
+    secret_digest: [u8; 32],
     held: Mutex<Held>,
     /// Its Hub's token endpoint, once found.
     endpoint: Mutex<Option<String>>,
@@ -185,16 +196,18 @@ struct Held {
 /// The runs a capability serves: renewed while one of them is not over.
 #[derive(Default)]
 struct Served {
-    runs: BTreeSet<String>,
+    /// Each keyed by `(project_id, caller_id)` with the private scope it was sent in: two projects can share a
+    /// caller run key (`PRO-1`), and a project's run is journaled and found only within its own scope.
+    runs: BTreeMap<(Option<String>, String), Option<api::machine::LocalPrivateStorage>>,
     /// Runs being accepted, which the engine knows of only once they are: live meanwhile.
-    accepting: BTreeSet<String>,
+    accepting: BTreeSet<(Option<String>, String)>,
     /// A renewal runs for them.
     renewing: bool,
 }
 
 /// A run being accepted under a capability: live to its renewal until it is dropped, once the
 /// engine holds the run (or refused it).
-pub(crate) struct Accepting(Arc<Capability>, String);
+pub(crate) struct Accepting(Arc<Capability>, (Option<String>, String));
 
 impl Drop for Accepting {
     fn drop(&mut self) {
@@ -267,6 +280,9 @@ impl Capability {
     /// capability signed for another workload key (this machine's TensorD started again since) is
     /// refused: its computer signs one for this key.
     pub(crate) fn offer(actor: &str, hub: &api::machine::HubAccess) -> Result<Option<Arc<Capability>>, (&'static str, String)> {
+        if !valid_origin(&hub.origin) {
+            return Err(("hub_access_invalid", format!("{} is not an allowed Hub origin", hub.origin)));
+        }
         let Some(origin) = origin_key(&hub.origin).filter(|_| !hub.capability.is_empty()) else {
             return Ok(None);
         };
@@ -275,13 +291,17 @@ impl Capability {
             return Err(("workload_key_changed", "the run capability binds another workload key: this machine's TensorD started again since".into()));
         }
         let capability = HELD.lock().unwrap().entry((actor.to_string(), origin)).or_insert_with(|| {
-            let mut secret = [0u8; 32];
-            aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut secret).expect("random bytes");
+            let mut raw = [0u8; 32];
+            aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut raw).expect("random bytes");
+            let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+            let mut secret_digest = [0u8; 32];
+            secret_digest.copy_from_slice(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, secret.as_bytes()).as_ref());
             Arc::new(Capability {
                 actor: actor.into(),
                 origin: hub.origin.trim_end_matches('/').into(),
                 ca_der: Some(hub.ca_der.clone()).filter(|der| !der.is_empty()),
-                secret: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret),
+                secret,
+                secret_digest,
                 held: Mutex::default(),
                 endpoint: Mutex::default(),
                 changed: Condvar::new(),
@@ -294,22 +314,39 @@ impl Capability {
         // to arrive is the newer.
         if offered.issued >= held.issued && hub.capability != held.signed {
             // One that grants otherwise, or follows a refused one, is redeemed before anything reads
-            // again: the token held is for the old grant, and reads wait for the new one.
+            // again: the token held is for the old grant, and reads wait for the new one once `serves`
+            // starts or wakes the renewal (never flipping `renewing` true before a thread runs or
+            // waking an idle renewal before the new run is registered).
             if offered.grants != held.redeemed || capability.token.borrow().refused.is_some() {
                 held.renew_at = 0;
-                capability.token.send_modify(|token| *token = Token { renewing: true, ..Token::default() });
+                capability.token.send_modify(|token| *token = Token { renewing: token.renewing, ..Token::default() });
             }
             (held.signed, held.issued, held.grants) = (hub.capability.clone(), offered.issued, offered.grants);
-            capability.changed.notify_all();
         }
         drop(held);
         Ok(Some(capability))
     }
 
-    /// The one the gateway's `secret` names.
+    /// The one the gateway's `secret` names, compared by digest in constant time so timing says nothing about the secret.
     pub(crate) fn by_secret(secret: &str) -> Option<Arc<Capability>> {
+        if secret.is_empty() {
+            return None;
+        }
+        let presented = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, secret.as_bytes());
         let held = HELD.lock().unwrap();
-        held.values().find(|capability| !secret.is_empty() && capability.secret == secret).cloned()
+        let mut matched = None;
+        for capability in held.values() {
+            let equal = presented
+                .as_ref()
+                .iter()
+                .zip(&capability.secret_digest)
+                .fold(0u8, |differ, (a, b)| differ | (a ^ b))
+                == 0;
+            if equal {
+                matched = Some(capability.clone());
+            }
+        }
+        matched
     }
 
     pub(crate) fn origin(&self) -> &str {
@@ -334,11 +371,21 @@ impl Capability {
     /// It serves run `run` of `engine` too, from before the run is accepted (its preparation reads
     /// at once): it is renewed until every run it serves is over.
     pub(crate) fn serves(self: &Arc<Self>, run: &str, engine: &Arc<crate::execution::Engine>) -> Accepting {
+        let scope = crate::private_io::current();
+        let key = (scope.as_ref().map(|s| s.project_id.clone()), run.to_string());
         let mut runs = self.runs.lock().unwrap();
-        runs.runs.insert(run.to_string());
-        runs.accepting.insert(run.to_string());
-        let accepting = Accepting(self.clone(), run.to_string());
+        runs.runs.insert(key.clone(), scope);
+        runs.accepting.insert(key.clone());
+        let accepting = Accepting(self.clone(), key);
         if runs.renewing {
+            self.token.send_modify(|token| {
+                token.renewing = true;
+                token.spent = None;
+            });
+            drop(runs);
+            // Synchronize with `renew`'s `held` check so `notify_all` cannot land between it and `wait_timeout`.
+            let _held = self.held.lock().unwrap();
+            self.changed.notify_all();
             return accepting;
         }
         runs.renewing = true;
@@ -369,10 +416,14 @@ impl Capability {
                 let mut served = self.runs.lock().unwrap();
                 let engine = engine.upgrade();
                 let Served { runs, accepting, .. } = &mut *served;
-                // A run by its caller's id, as its signer named it.
-                runs.retain(|id| {
-                    accepting.contains(id)
-                        || engine.as_ref().is_some_and(|engine| engine.get_public(Some(&self.actor), id).is_ok_and(|run| !run.state.terminal()))
+                // A run by its caller's id, as its signer named it, read in the scope it was sent in: this thread has none, and a
+                // project's run read outside its own was never found, so a renewal that first looked once its run was accepted ended
+                // unredeemed and its reads went anonymous (44636417703).
+                runs.retain(|key, scope| {
+                    accepting.contains(key)
+                        || engine.as_ref().is_some_and(|engine| {
+                            crate::private_io::within(scope.clone(), || engine.get_public(Some(&self.actor), &key.1)).is_ok_and(|run| !run.state.terminal())
+                        })
                 });
                 if served.runs.is_empty() {
                     served.renewing = false;
@@ -417,8 +468,12 @@ impl Capability {
                 Err(_) if self.held.lock().unwrap().signed != signed => continue,
                 // It stands until a newer capability comes, whose run starts another renewal.
                 Err(error) if !error.retry() => {
+                    let mut served = self.runs.lock().unwrap();
+                    if self.held.lock().unwrap().signed != signed {
+                        continue;
+                    }
                     tracing::warn!(origin = %self.origin, "the Hub refused the run capability: {error}");
-                    self.runs.lock().unwrap().renewing = false;
+                    served.renewing = false;
                     self.token.send_modify(|token| (token.refused, token.renewing) = (Some(error.to_string()), false));
                     return;
                 }

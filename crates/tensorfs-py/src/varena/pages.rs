@@ -3,6 +3,10 @@
 //! half of the host's RAM and beyond a headroom (`Tier::look`). The tier follows use, not arrival:
 //! a page is worth its refills per request, and only pages worth less make room for it.
 //!
+//! A page enters as it is read: a refill of stored bytes is read into a page the tier admits, and
+//! onto the card from there (`keeping`), so what a loop streams is read from the store once. A
+//! first fill reads onto the card alone (nothing says it is read again), and is pinned at idle.
+//!
 //! Pinned pages are memory the kernel cannot take back. The tier is a client of varena's host
 //! number (`varena_ledger::host`): its room is what that number leaves, clean page cache counted
 //! as reclaimable. Every executor's tiers share the host through its ledger page (`host`): idle
@@ -12,8 +16,8 @@
 //! Two jobs run beside the fills on the tier's own threads. Reading ahead (`read_ahead`) reads the
 //! pages a request will use next into the tier, in its order, within free room: a slot's derived
 //! page on disk, else its stored bytes for its derive to read, else a plain page's stored bytes.
-//! Persisting (`persist`) writes a derived page the tier keeps to the store, so a later process
-//! reads it.
+//! Persisting (`persist`) writes a derived page the tier keeps to the OS's temporary storage
+//! (`tensorfs::derived`), so a later process reads it.
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -40,9 +44,6 @@ pub(super) const WINDOW: usize = 64 << 20;
 const FAULTERS: usize = 4;
 /// Readers a page is read ahead with: demand fills keep the larger share of the disk.
 const AHEAD_READERS: usize = 2;
-/// Derived pages written under one sync, at most.
-const PERSIST_BATCH: usize = 16;
-
 /// Host bytes, page aligned, registered once filled: registering touched memory runs at about
 /// twice the rate of untouched memory. A window at a time, and no copy spans two: CUDA refuses it.
 pub(super) struct Page {
@@ -175,7 +176,7 @@ impl Gone {
     }
 }
 
-/// A stored page read once: pinned at idle if it has left the card by then.
+/// A stored page read once, for a first fill: pinned at idle if it has left the card by then.
 struct Wanted {
     set: String,
     source: Weak<Inner>,
@@ -204,6 +205,8 @@ struct State {
     kept: HashMap<String, Kept>,
     bytes: u64,
     room: i64,
+    /// The host's figures were unreadable at the last look: nothing pins, and no one is asked.
+    unread: bool,
     /// What stays free, as the last look decided it.
     headroom: i64,
     /// The host stalled on memory at the last look (a shared machine): `host_memory::Stall`.
@@ -238,6 +241,11 @@ struct State {
     /// Registered pages a retained region gave back, and whether since the last request ended: the
     /// next request of the same shape takes them without registering again, else they go.
     spare: Vec<(Page, bool)>,
+    /// The size of the last refill kept as read: a spare of it is made ahead for the next.
+    spare_wanted: Option<usize>,
+    /// Refills read into a page the tier kept, and their bytes.
+    kept_reads: u64,
+    kept_read_bytes: u64,
     /// Staging bytes this process owns (`staging`): held, never given back.
     staging: u64,
     /// Sources whose pages are read ahead, in the order of use (`read_ahead`), and the keys being
@@ -281,11 +289,15 @@ pub(super) struct Tier {
     persisted_bytes: AtomicU64,
     persist_skipped: AtomicU64,
     persist_failed: AtomicU64,
+    /// The writer's time on the pages it wrote.
+    persist_ns: AtomicU64,
+    /// Pages sent to the writer and not yet written or skipped (`flush`).
+    persist_queued: Mutex<u64>,
+    persist_done: Condvar,
 }
 
 /// A derived page the tier keeps, `len` bytes of `set`, to write to disk as page `key` of `slot`.
 pub(super) struct Persisting {
-    pub(super) checkpoint: tensorfs::Checkpoint,
     pub(super) slot: String,
     pub(super) key: String,
     pub(super) set: String,
@@ -365,7 +377,8 @@ impl Tier {
             keep_ns: AtomicU64::new(0), reserve_ns: AtomicU64::new(0), making: Arc::default(), freeing: Arc::default(),
             stores: Mutex::default(), objects: Mutex::default(), reader: OnceLock::new(), persists: OnceLock::new(),
             persisted: AtomicU64::new(0), persisted_bytes: AtomicU64::new(0),
-            persist_skipped: AtomicU64::new(0), persist_failed: AtomicU64::new(0),
+            persist_skipped: AtomicU64::new(0), persist_failed: AtomicU64::new(0), persist_ns: AtomicU64::new(0),
+            persist_queued: Mutex::new(0), persist_done: Condvar::new(),
         });
         tier.look(&mut tier.state(), &budget());
         super::host::join(Arc::downgrade(&tier), shared);
@@ -422,9 +435,9 @@ impl Tier {
     /// What varena's host number leaves this process, re-read at most every `LOOK`, after kept
     /// pages go, the least worth first, while it is under the headroom. Unreadable: they all go.
     /// Clean page cache is room, active or not: the kernel takes it back before it kills, and
-    /// pinned pages hold the bytes a cached copy would. In a request, short of the headroom: idle
-    /// peers are asked for their pages, and this tier's go only for what they do not hold; their
-    /// pages are worth less than any of a running call's.
+    /// pinned pages hold the bytes a cached copy would. In a request, short of the headroom, over
+    /// the number or under it: idle peers are asked for all of it and what they hold counts first,
+    /// and this tier's go only for the rest; their pages are worth less than any of a running call's.
     fn trim(&self, state: &mut State) -> Gone {
         let mut gone = Gone::new(self);
         if state.looked.is_some_and(|looked| looked.elapsed() < LOOK) {
@@ -435,13 +448,14 @@ impl Tier {
         self.look(state, &budget);
         let (room, mut left) = self.rooms(&budget);
         state.room = room;
-        if left >= state.headroom {
+        state.unread = budget.total <= 0;
+        if !state.unread && left >= state.headroom {
             return gone;
         }
-        let idle = if left >= 0 { super::host::short((state.headroom - left) as u64) } else { 0 };
+        let idle = if state.unread { 0 } else { super::host::short((state.headroom - left) as u64) };
         let idle = i64::try_from(idle).unwrap_or(i64::MAX);
-        let headroom = state.headroom;
-        let enough = |left: i64| left >= 0 && left.saturating_add(idle) >= headroom;
+        let (headroom, unread) = (state.headroom, state.unread);
+        let enough = |left: i64| !unread && left.saturating_add(idle) >= headroom;
         while !enough(left) {
             let Some((page, _)) = state.spare.pop() else { break };
             left += page.len as i64;
@@ -453,9 +467,7 @@ impl Tier {
                 break;
             }
             if let Some(kept) = state.remove(&key, "short") {
-                if left >= 0 {
-                    left += kept.page.len as i64;
-                }
+                left += kept.page.len as i64;
                 gone.push(kept);
             }
         }
@@ -562,10 +574,11 @@ impl Tier {
         drop(gone);
     }
 
-    /// Short of the headroom for `bytes` more while the cap allows them: idle peers are asked.
+    /// Short of the headroom for `bytes` more while the cap allows them, over the number or under it:
+    /// idle peers are asked.
     fn ask_room(&self, state: &State, bytes: i64) {
-        if state.room >= 0 && state.bytes as i64 + bytes <= self.cap as i64 {
-            super::host::short((state.headroom + bytes - state.room).max(0) as u64);
+        if !state.unread && state.room - bytes < state.headroom && state.bytes as i64 + bytes <= self.cap as i64 {
+            super::host::short((state.headroom + bytes - state.room) as u64);
         }
     }
 
@@ -748,6 +761,10 @@ impl Tier {
     pub(super) fn expect(self: &Arc<Self>, key: String, source: &Arc<Inner>) {
         self.state().ahead.push_back((key, Arc::downgrade(source)));
         self.reserving.notify_all();
+        self.reserver();
+    }
+
+    fn reserver(self: &Arc<Self>) {
         self.reservers.get_or_init(|| {
             let tier = Arc::clone(self);
             let spawned = std::thread::Builder::new().name("tensorfs-reserve".into()).spawn(move || tier.reserve_ahead());
@@ -757,7 +774,48 @@ impl Tier {
         });
     }
 
-    /// Make the expected pages, the first expected first, while the tier admits them.
+    /// A page to read a refill of `key`'s stored bytes into and keep (`Inner::read_kept`), if the
+    /// tier admits it: a spare of its size made ahead, while the tier is under its cap and not
+    /// pressed (its room is held already), else one `reserve` admits. The next one of its size is
+    /// made ahead on the tier's thread, in free room: a loop's blocks are alike, so its next refill
+    /// finds its page registered. None: the refill reads onto the card alone.
+    pub(super) fn keeping(self: &Arc<Self>, key: &str, set: &str, len: usize) -> Option<Page> {
+        let spare = {
+            let mut state = self.state();
+            let fits = !state.pressed && !state.kept.contains_key(key) && self.under_cap(&state, len as u64);
+            let at = if fits { state.spare.iter().position(|(page, _)| page.len == len) } else { None };
+            at.map(|at| state.spare.swap_remove(at).0)
+        };
+        let page = match spare {
+            Some(page) => page,
+            None => self.reserve(key, set, len, true).ok().flatten()?,
+        };
+        self.state().spare_wanted = Some(len);
+        self.reserving.notify_all();
+        self.reserver();
+        Some(page)
+    }
+
+    /// Whether `bytes` more kept bytes stay within the cap.
+    fn under_cap(&self, state: &State, bytes: u64) -> bool {
+        state.bytes + bytes <= self.cap
+    }
+
+    /// `page` holds `key`'s stored bytes, read for a refill: kept.
+    pub(super) fn keep_read(&self, key: &str, set: &str, page: Page) -> Arc<Page> {
+        let (page, replaced) = {
+            let mut state = self.state();
+            state.kept_reads += 1;
+            state.kept_read_bytes += page.len as u64;
+            state.wanted.remove(key); // Kept as read: nothing reads it again at idle.
+            Self::kept_as(&mut state, key, set, page)
+        };
+        drop(replaced); // Unregistering waits on the device: never under the lock.
+        page
+    }
+
+    /// Make the expected pages, the first expected first, while the tier admits them. With none
+    /// expected, a spare of the size the last kept refill read, in free room only.
     fn reserve_ahead(&self) {
         loop {
             let (key, source, forgets, gone) = {
@@ -766,9 +824,21 @@ impl Tier {
                     if state.off.is_some() {
                         return;
                     }
-                    match state.ahead.pop_front() {
-                        Some((key, source)) => break (key, source),
-                        None => state = self.reserving.wait(state).unwrap_or_else(|error| error.into_inner()),
+                    if let Some(next) = state.ahead.pop_front() {
+                        break next;
+                    }
+                    let Some(len) = state.spare_wanted.take() else {
+                        state = self.reserving.wait(state).unwrap_or_else(|error| error.into_inner());
+                        continue;
+                    };
+                    let spares: u64 = state.spare.iter().map(|(page, _)| page.len as u64).sum();
+                    // Only a spare a kept refill could take: none of its size yet, and within the cap.
+                    if state.spare.iter().all(|(page, _)| page.len != len) && self.under_cap(&state, spares + len as u64) {
+                        drop(state);
+                        if let Ok(Some(page)) = self.new_page(len, false) {
+                            self.spare(page);
+                        }
+                        state = self.state();
                     }
                 };
                 let Some(source) = source.upgrade() else { continue };
@@ -942,7 +1012,7 @@ impl Tier {
     }
 
     /// Write a derived page the tier keeps to disk behind the fills: a later process reads it
-    /// there (`Checkpoint::keep_derived`). The writer takes it from the tier when its turn comes;
+    /// there (`tensorfs::derived`). The writer takes it from the tier when its turn comes;
     /// one the tier let go by then is made again, and written then.
     pub(super) fn persist(self: &Arc<Self>, job: Persisting) {
         let sender = self.persists.get_or_init(|| {
@@ -954,55 +1024,60 @@ impl Tier {
             }
             Mutex::new(sender)
         });
+        *self.persist_queued.lock().unwrap_or_else(|error| error.into_inner()) += 1;
         if sender.lock().unwrap_or_else(|error| error.into_inner()).send(job).is_err() {
             self.persist_skipped.fetch_add(1, Ordering::Relaxed);
+            self.persisted_one();
         }
     }
 
-    /// The writer: what is queued, up to `PERSIST_BATCH` pages under one sync, a checkpoint's at a time.
+    fn persisted_one(&self) {
+        let mut queued = self.persist_queued.lock().unwrap_or_else(|error| error.into_inner());
+        *queued = queued.saturating_sub(1);
+        self.persist_done.notify_all();
+    }
+
+    /// Waits until every page sent to the writer is written or skipped: before the tier forgets its pages, so what a
+    /// merge made ahead reaches the disk (`PyPages.flush`).
+    pub(super) fn flush(&self) {
+        let mut queued = self.persist_queued.lock().unwrap_or_else(|error| error.into_inner());
+        while *queued > 0 {
+            queued = self.persist_done.wait(queued).unwrap_or_else(|error| error.into_inner());
+        }
+    }
+
+    /// The writer, one page at a time into the OS's temporary storage (`tensorfs::derived`): no sync, so its writes
+    /// reach the page cache and the disk behind them, never in a fill's way.
     fn persist_behind(&self, jobs: std::sync::mpsc::Receiver<Persisting>) {
-        while let Ok(first) = jobs.recv() {
-            let mut batch = vec![first];
-            while batch.len() < PERSIST_BATCH {
-                let Ok(job) = jobs.try_recv() else { break };
-                batch.push(job);
-            }
-            let mut groups: Vec<(tensorfs::Checkpoint, Vec<(Persisting, Arc<Page>)>)> = Vec::new();
-            for job in batch {
-                let Some(page) = self.take(&job.key, &job.set, job.len, false) else {
-                    self.persist_skipped.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                };
-                match groups.iter_mut().find(|(checkpoint, _)| checkpoint.id() == job.checkpoint.id()) {
-                    Some((_, pages)) => pages.push((job, page)),
-                    None => groups.push((job.checkpoint.clone(), vec![(job, page)])),
+        while let Ok(job) = jobs.recv() {
+            self.write_one(job);
+            self.persisted_one();
+        }
+    }
+
+    fn write_one(&self, job: Persisting) {
+        let Some(page) = self.take(&job.key, &job.set, job.len, false) else {
+            self.persist_skipped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let began = Instant::now();
+        // SAFETY: a kept page's bytes were written before it was shared, and `page` holds it.
+        let bytes = unsafe { std::slice::from_raw_parts(page.ptr.cast_const(), page.len) };
+        match tensorfs::derived::keep(&job.slot, &job.key, bytes) {
+            Ok(true) => {
+                self.persisted.fetch_add(1, Ordering::Relaxed);
+                self.persisted_bytes.fetch_add(page.len as u64, Ordering::Relaxed);
+                self.persist_ns.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                if let Some(source) = job.source.upgrade() {
+                    source.persisted();
                 }
             }
-            for (checkpoint, pages) in groups {
-                let written: Vec<(&str, &str, &[u8])> = pages.iter().map(|(job, page)| {
-                    // SAFETY: a kept page's bytes were written before it was shared, and `pages` holds it.
-                    let bytes = unsafe { std::slice::from_raw_parts(page.ptr.cast_const(), page.len) };
-                    (job.slot.as_str(), job.key.as_str(), bytes)
-                }).collect();
-                match checkpoint.keep_derived(&written) {
-                    Ok(kept) => {
-                        for ((job, page), object) in pages.iter().zip(kept) {
-                            if object.is_none() {
-                                self.persist_skipped.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            self.persisted.fetch_add(1, Ordering::Relaxed);
-                            self.persisted_bytes.fetch_add(page.len as u64, Ordering::Relaxed);
-                            if let Some(source) = job.source.upgrade() {
-                                source.persisted();
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        if self.persist_failed.fetch_add(pages.len() as u64, Ordering::Relaxed) == 0 {
-                            tracing::warn!("derived pages were not written to disk: {error}");
-                        }
-                    }
+            Ok(false) => {
+                self.persist_skipped.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(error) => {
+                if self.persist_failed.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::warn!("derived pages were not written to disk: {error}");
                 }
             }
         }
@@ -1020,6 +1095,7 @@ impl Tier {
     pub(super) fn request_ended(&self) {
         let mut state = self.state();
         state.to_read.clear();
+        state.spare_wanted = None;
         state.rate = std::mem::take(&mut state.refills);
         state.passes.clear();
         state.taken.clear();
@@ -1251,6 +1327,10 @@ impl PyPages {
     fn pin_idle(&self, py: Python<'_>, waiting: &Bound<'_, PyAny>) -> PyResult<()> {
         self.tier.pin_idle(py, waiting)
     }
+    /// Every derived page sent to disk written there (`Tier::flush`).
+    fn flush(&self, py: Python<'_>) {
+        py.detach(|| self.tier.flush());
+    }
     /// A set's pages go, or every page with none named. A reading of `set` alone keeps the rest.
     #[pyo3(signature = (set = None))]
     fn forget(&self, py: Python<'_>, set: Option<String>) {
@@ -1285,9 +1365,9 @@ impl PyPages {
                 state.headroom, state.pressed, state.reserved.len(), state.reserved_ahead, state.last_reads.clone(),
                 state.let_go.clone())
         };
-        let (read_ahead_pages, read_ahead_bytes, read_ahead_refused) = {
+        let (read_ahead_pages, read_ahead_bytes, read_ahead_refused, kept_reads, kept_read_bytes) = {
             let state = self.tier.state();
-            (state.read_ahead_pages, state.read_ahead_bytes, state.read_ahead_refused)
+            (state.read_ahead_pages, state.read_ahead_bytes, state.read_ahead_refused, state.kept_reads, state.kept_read_bytes)
         };
         let row = PyDict::new(py);
         row.set_item("scope", "the host tier: every streamed page's bytes, pinned")?;
@@ -1317,11 +1397,15 @@ impl PyPages {
         row.set_item("read_ahead", read_ahead_pages)?;
         row.set_item("read_ahead_bytes", read_ahead_bytes)?;
         row.set_item("read_ahead_refused", read_ahead_refused)?;
-        row.set_item("persisted_scope", "derived pages written to disk this process, skipped, failed")?;
+        row.set_item("kept_reads_scope", "refills read from the store into a page the tier kept, this process")?;
+        row.set_item("kept_reads", kept_reads)?;
+        row.set_item("kept_read_bytes", kept_read_bytes)?;
+        row.set_item("persisted_scope", "derived pages written to disk this process, skipped, failed, and the writer's ns")?;
         row.set_item("persisted", self.tier.persisted.load(Ordering::Relaxed))?;
         row.set_item("persisted_bytes", self.tier.persisted_bytes.load(Ordering::Relaxed))?;
         row.set_item("persist_skipped", self.tier.persist_skipped.load(Ordering::Relaxed))?;
         row.set_item("persist_failed", self.tier.persist_failed.load(Ordering::Relaxed))?;
+        row.set_item("persist_ns", self.tier.persist_ns.load(Ordering::Relaxed))?;
         Ok(row)
     }
 }

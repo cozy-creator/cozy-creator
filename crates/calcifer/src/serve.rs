@@ -191,15 +191,10 @@ fn runtime(_loaded: &Loaded) -> Result<tokio::runtime::Runtime, Error> {
 /// `<home>/calcifer/refused.json` for the CLI: the failed step's code as its cause, never its message.
 fn refuse(home: &Home, error: Error) -> Error {
     crate::health::service_health(crate::health::HealthEvent::StartRefused);
-    // Its code only (a message may name a project: health.rs, never project detail), and the legacy cut's reason, a fixed sentence
-    // that names none (cl-1003).
-    let said = match error.code.as_str() {
-        "legacy_cut" => format!("Calcifer could not start: {}", error.message),
-        _ => "Calcifer could not start".to_owned(),
-    };
-    error!(target: "cozy.service_health", code = %error.code, "{said}");
+    // Its code only (a message may name a project: health.rs, never project detail).
+    error!(target: "cozy.service_health", code = %error.code, "Calcifer could not start");
     let envelope = serde_json::to_vec(&Envelope {
-        error: Error::new(Kind::Unavailable, "calcifer_start_failed", said)
+        error: Error::new(Kind::Unavailable, "calcifer_start_failed", "Calcifer could not start")
             .cause(error.code.clone())
             .next("cozy doctor"),
     })
@@ -301,13 +296,7 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     }
     steps.done("home");
 
-    let calcifer = Calcifer::open(&home.calcifer()).map_err(|e| {
-        failed(match e {
-            // The legacy cut stopped before it replaced the old store (cl-1003): what to do, and the old store as it was.
-            crate::Error::Store(crate::store::StoreError::Cut(why)) => Error::new(Kind::Unavailable, "legacy_cut", why),
-            e => Error::new(Kind::Internal, "calcifer_store", e.to_string()),
-        })
-    })?;
+    let calcifer = Calcifer::open(&home.calcifer()).map_err(|e| failed(Error::new(Kind::Internal, "calcifer_store", e.to_string())))?;
     steps.done("store");
     let listener = match listen(port, PORT).await {
         Ok(listener) => listener,
@@ -423,9 +412,11 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
 
     api.stopped().await;
     crate::health::service_health(crate::health::HealthEvent::Stopping);
+    // What the stop waits for, each in order, is bounded by its deadline (`stop_deadline` ends what's left past it).
+    let until = Instant::now() + STOP_WITHIN;
     stop_deadline(api.clone());
     stop_step(StopStep::Views);
-    tokio::task::block_in_place(|| crate::project::vault::close_all(&api)).map_err(failed)?;
+    tokio::task::block_in_place(|| crate::project::vault::close_all(&api, until)).map_err(failed)?;
     stop_step(StopStep::Answers);
     if let Ok(Err(e)) = server.await {
         warn!("the API server ended: {e}");
@@ -438,7 +429,7 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     // Projects held after their last request close now, their WAL emptied, no request left to hold one again: a stop just after a
     // request leaves no -wal or -shm in a person's folder, nor commits only there.
     stop_step(StopStep::Projects);
-    tokio::task::block_in_place(|| api.projects.close_lingering());
+    tokio::task::block_in_place(|| api.projects.close_lingering(until));
     stop_step(StopStep::Machines);
     machines.close();
     stop_step(StopStep::Store);
@@ -546,13 +537,21 @@ async fn drop_old_measurements(calcifer: Arc<Calcifer>) {
     loop {
         let began = Instant::now();
         let before_ms = crate::store::now_ms() - MEASURED_FOR.as_millis() as i64;
-        let dropped = {
-            let _took = crate::took::Took::new("drop_measurements");
-            calcifer.store().drop_measurements(before_ms)
-        };
+        let dropped = tokio::task::spawn_blocking({
+            let calcifer = calcifer.clone();
+            move || {
+                let _took = crate::took::Took::new("drop_measurements");
+                calcifer.store().drop_measurements(before_ms)
+            }
+        })
+        .await;
         match dropped {
-            Ok(true) => tokio::time::sleep(began.elapsed()).await,
-            Ok(false) => tokio::time::sleep(Duration::from_secs(24 * 3600)).await,
+            Ok(Ok(true)) => tokio::time::sleep(began.elapsed()).await,
+            Ok(Ok(false)) => tokio::time::sleep(Duration::from_secs(24 * 3600)).await,
+            Ok(Err(e)) => {
+                warn!("dropping old measurements: {e}");
+                tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+            }
             Err(e) => {
                 warn!("dropping old measurements: {e}");
                 tokio::time::sleep(Duration::from_secs(24 * 3600)).await;

@@ -189,6 +189,9 @@ pub struct ToolField {
     /// `Advanced()`: drawn in a collapsed Advanced section under More.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub advanced: bool,
+    /// A choice whose `options` are presets: any value its tool can use is kept, one not listed said; only one it can't is refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub presets: bool,
     /// `When()`: it applies only while a field beside it has a value; else the box dulls it and keeps its value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<When>,
@@ -246,7 +249,35 @@ pub struct ToolField {
     pub max_items: Option<u64>,
 }
 
-/// Timeline, the built-in video composition tool: clips on a track, rendered here.
+/// An Edit's frame rate when its box sets none: what its points count in.
+pub const EDIT_FPS: u64 = 24;
+/// What an Edit's film may be: its rate, its shape (film and media's own ratios, Paul 11-13) and its short edge. Unset, its shape and size
+/// are its first clip's.
+const EDIT_RATES: [u64; 6] = [EDIT_FPS, 25, 30, 48, 50, 60];
+/// NTSC's rates, each kept exactly (24000/1001, 30000/1001, 60000/1001), and said as people say them.
+const NTSC_RATES: [(f64, &str); 3] = [(24000.0 / 1001.0, "23.976"), (30000.0 / 1001.0, "29.97"), (60000.0 / 1001.0, "59.94")];
+/// Film and media's own ratios (Paul, 11-13): video, TV, photo and social as N:M, cinema as X.XX:1; the more common first, as a tie goes.
+/// What a shape is said as: the page holds them as `calcifer.ts` `STANDARD_RATIOS`, written from this.
+pub const STANDARD_RATIOS: [&str; 19] = ["16:9", "9:16", "1:1", "4:3", "3:4", "4:5", "5:4", "3:2", "2:3", "21:9", "9:21", "2:1", "1:2", "2.39:1", "1.85:1", "1.90:1", "1.43:1", "1.37:1", "1.66:1"];
+const EDIT_SIZES: [&str; 4] = ["720p", "1080p", "1440p", "2160p"];
+const FIRST_CLIP: &str = "Same as the first clip";
+
+/// A choice of the Edit's: presets, as its cut reads any value it can (`Canvas::of`).
+fn edit_choice(field: &str, label: &str, options: Vec<Value>, default: Option<Value>) -> ToolField {
+    let unset = default.is_none();
+    ToolField { field: field.to_owned(), ty: FieldType::Choice, label: label.to_owned(), default, auto: unset, presets: true, placeholder: unset.then(|| FIRST_CLIP.to_owned()), options: Some(options), ..ToolField::default() }
+}
+
+/// The Edit's frame rates, slowest first, NTSC's among them.
+fn edit_rates() -> ToolField {
+    let mut rates: Vec<(f64, Value)> = EDIT_RATES.iter().map(|rate| (*rate as f64, Value::from(*rate))).collect();
+    rates.extend(NTSC_RATES.iter().map(|(rate, _)| (*rate, Value::from(*rate))));
+    rates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let words = NTSC_RATES.iter().map(|(rate, said)| (Value::from(*rate).to_string(), (*said).to_owned())).collect();
+    ToolField { words: Some(words), ..edit_choice("fps", "Frame rate", rates.into_iter().map(|(_, value)| value).collect(), Some(Value::from(EDIT_FPS))) }
+}
+
+/// Timeline, the built-in video composition tool: clips on a track, rendered here, and the film they make.
 pub fn edit() -> Tool {
     Tool {
         id: EDIT.to_owned(),
@@ -264,7 +295,12 @@ pub fn edit() -> Tool {
         pickup: None,
         model: None,
         models: vec![],
-        fields: vec![ToolField { field: "timeline".to_owned(), ty: FieldType::Timeline, label: "Video Timeline".to_owned(), ..ToolField::default() }],
+        fields: vec![
+            ToolField { field: "timeline".to_owned(), ty: FieldType::Timeline, label: "Video Timeline".to_owned(), ..ToolField::default() },
+            edit_rates(),
+            edit_choice("aspect_ratio", "Aspect ratio", STANDARD_RATIOS.map(Value::from).to_vec(), None),
+            edit_choice("resolution", "Resolution", EDIT_SIZES.map(Value::from).to_vec(), None),
+        ],
     }
 }
 
@@ -296,6 +332,11 @@ pub fn text_in(result: &Value, field: &str) -> Option<String> {
 /// What a box of `callable` is: its result's first picture, video or sound, else `text` for a result with words.
 pub fn makes(callable: &Callable) -> Option<&str> {
     output_kind(callable).or_else(|| text_field(callable).map(|_| "text"))
+}
+
+/// A box's main text, where its words are written: its first prompt, else its first words (`str`), as the page's `mainText` finds it.
+pub fn main_text(fields: &[ToolField]) -> Option<&ToolField> {
+    fields.iter().find(|field| field.ty == FieldType::Prompt).or_else(|| fields.iter().find(|field| field.ty == FieldType::Words))
 }
 
 /// Where a box of a tool with `fields` reads a box of `kind`: its first required slot of that kind, else its first prompt. With `able`, only
@@ -358,8 +399,16 @@ fn model_slot(key: &str, slot: &crate::interface::Slot) -> ToolModel {
 
 /// The frames a pickup of `request` may land on, when it takes one.
 pub(crate) fn pickup(request: &Struct) -> Option<Snap> {
-    let field = request.fields.iter().find(|field| matches!(field.ty.plain(), Type::Pickup(_)))?;
-    Some(field.extra.get("snap").and_then(|snap| serde_json::from_value(snap.clone()).ok()).unwrap_or_default())
+    request.fields.iter().find_map(|field| match field.ty.plain() {
+        Type::Pickup(members) => Some(snap(members)),
+        _ => None,
+    })
+}
+
+/// The frames a pickup's `out_frame` may land on, as the Runtime writes them on it (`Snap`, cl-1317); any frame when it says none.
+pub fn snap(pickup: &Struct) -> Snap {
+    let out_frame = pickup.fields.iter().find(|member| member.name == "out_frame");
+    out_frame.and_then(|member| member.extra.get("snap")).and_then(|snap| serde_json::from_value(snap.clone()).ok()).unwrap_or_default()
 }
 
 /// What a new box of `callable` is called, which counts up as it's taken: its `Node`'s word, else its package's, numbered.

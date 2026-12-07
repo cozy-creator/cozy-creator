@@ -24,15 +24,6 @@ pub(crate) use crate::errors::raise;
 use crate::classref::{class, PyClassRef};
 use crate::tensors::{PyEncoded, PyTensors};
 
-/// Finite keyword bridge for published Runtime/package callers; planned removal at 0.25.0
-/// after the supported consumer floor uses model_id. Never accept two identities.
-pub(crate) fn model_argument<'a>(model_id: Option<&'a str>, repo_id: Option<&'a str>) -> PyResult<Option<&'a str>> {
-    match (model_id, repo_id) {
-        (Some(_), Some(_)) => Err(pyo3::exceptions::PyTypeError::new_err("model_id and legacy repo_id cannot both be supplied")),
-        (model_id, repo_id) => Ok(model_id.or(repo_id)),
-    }
-}
-
 pub(crate) fn invalid(py: Python<'_>, detail: impl Into<String>) -> PyErr {
     raise(
         py,
@@ -305,21 +296,18 @@ impl PyClient {
         .or_raise(py)
     }
 
-    #[pyo3(signature = (model_id = None, filename = None, *, release = None, lane = None, local_dir = None, local_files_only = false, repo_id = None))]
+    #[pyo3(signature = (model_id, filename, *, release = None, lane = None, local_dir = None, local_files_only = false))]
     #[allow(clippy::too_many_arguments)]
     fn download_file(
         &self,
         py: Python<'_>,
-        model_id: Option<&str>,
-        filename: Option<&str>,
+        model_id: &str,
+        filename: &str,
         release: Option<String>,
         lane: Option<String>,
         local_dir: Option<PathBuf>,
         local_files_only: bool,
-        repo_id: Option<&str>,
     ) -> PyResult<PathBuf> {
-        let model_id = model_argument(model_id, repo_id)?.ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("model_id is required"))?;
-        let filename = filename.ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("filename is required"))?;
         let reference = reference(model_id, release, lane).or_raise(py)?;
         py.detach(|| {
             block_on(self.client.download_file(
@@ -332,10 +320,8 @@ impl PyClient {
         .or_raise(py)
     }
 
-    #[pyo3(signature = (folder_path, model_id = None, lane = None, *, repo_id = None))]
-    fn upload_folder(&self, py: Python<'_>, folder_path: PathBuf, model_id: Option<&str>, lane: Option<&str>, repo_id: Option<&str>) -> PyResult<String> {
-        let model_id = model_argument(model_id, repo_id)?.ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("model_id is required"))?;
-        let lane = lane.ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("lane is required"))?;
+    #[pyo3(signature = (folder_path, model_id, lane))]
+    fn upload_folder(&self, py: Python<'_>, folder_path: PathBuf, model_id: &str, lane: &str) -> PyResult<String> {
         let reference = reference(model_id, None, None).or_raise(py)?;
         py.detach(|| block_on(self.client.upload_folder(&reference, &folder_path, lane, None)))
             .map(|tree| tree.id())
@@ -812,11 +798,6 @@ impl PyCheckpoint {
     fn model_id(&self) -> Option<&str> {
         self.named.as_ref().map(|named| named.model_id.as_str())
     }
-    /// Legacy compatibility property; use model_id. Planned removal at 0.25.0.
-    #[getter]
-    fn repo_id(&self) -> Option<&str> {
-        self.model_id()
-    }
     #[getter]
     fn release(&self) -> Option<&str> {
         self.named.as_ref()?.release.as_deref()
@@ -966,6 +947,55 @@ impl PyCheckpoint {
     #[getter]
     fn source_format(&self) -> Option<String> {
         tensorfs::import::SourceFormat::read(&self.header.metadata).map(|f| f.to_string())
+    }
+
+    /// How `component/key` cuts by rows (tfs-303), from its encoding; None where it does not.
+    fn rows(&self, py: Python<'_>, component: &str, key: &str) -> PyResult<Option<crate::rows::PyRowCut>> {
+        crate::rows::cut(py, &self.header, component, key)
+    }
+
+    /// Rows `[start, stop)` of each `(component, key, start, stop, {role: out})`, only their stored
+    /// bytes, from the store (fetched where missing), in one read (`RowCut.nbytes` sizes each
+    /// out). CUDA outs are written on `stream` (a CUstream) after its earlier work. Returns when
+    /// every byte has landed.
+    #[pyo3(signature = (reads, *, stream = None))]
+    fn read_rows(&self, py: Python<'_>, reads: &Bound<'_, PyAny>, stream: Option<usize>) -> PyResult<()> {
+        let access = self.access(py)?;
+        let parsed = crate::rows::Reads::parse(py, &self.header, reads, stream)?;
+        let mut fetches: Vec<(&str, Vec<FetchTensor<'_>>)> = Vec::new();
+        for want in &parsed.wants {
+            let fetch = FetchTensor {
+                key: want.key.as_str(),
+                role: Some(want.role.as_str()),
+                range: Some(want.offset..want.offset + want.dst.len() as u64),
+            };
+            match fetches.iter_mut().find(|(component, _)| *component == want.component) {
+                Some((_, list)) => list.push(fetch),
+                None => fetches.push((want.component.as_str(), vec![fetch])),
+            }
+        }
+        for (component, fetch) in &fetches {
+            access.fetch_tensors(py, component, fetch)?;
+        }
+        let targets: Vec<tensorfs::io::Target<'_>> = (parsed.wants.iter())
+            .map(|want| tensorfs::io::Target {
+                component: &want.component,
+                key: &want.key,
+                role: &want.role,
+                offset: want.offset,
+                dst: want.dst,
+            })
+            .collect();
+        let checkpoint: &Checkpoint = &access;
+        // SAFETY: each destination is an out `parsed` holds exported, sized to its range, until `finish`.
+        let read = py.detach(|| unsafe {
+            tensorfs::raw::read_into(checkpoint, &targets, &tensorfs::io::ReadOpts::default())
+        });
+        drop(targets);
+        drop(fetches);
+        let finished = parsed.finish(py, read.is_ok());
+        read.or_raise(py)?;
+        finished
     }
 }
 
@@ -1397,6 +1427,9 @@ impl PyArray {
 /// worker, after native operations and Writer locks have ended.
 struct DlpackRelease {
     stream: Option<tensorfs::io::cuda::Stream>,
+    /// A CUDA array written on its consumer's stream (no stream of ours): after an engine error,
+    /// this device's engine drains before it is released.
+    device: Option<i32>,
     producer: Option<Py<PyAny>>,
     capsule: Option<Py<PyAny>>,
     managed: Option<usize>,
@@ -1425,6 +1458,11 @@ impl DlpackRelease {
                 stream.drain()
             };
             if let Err(error) = checked {
+                self.retain();
+                return Err(error.into());
+            }
+        } else if let (Some(device), true) = (self.device, self.engine_error) {
+            if let Err(error) = tensorfs::io::drain(device) {
                 self.retain();
                 return Err(error.into());
             }
@@ -1496,6 +1534,8 @@ impl Drop for DlpackLifetime {
 /// Validated legacy capsules are consumed once and retain a unique managed deleter.
 pub(crate) struct Dlpack {
     lifetime: DlpackLifetime,
+    /// The consumer stream a CUDA array is written on, when it is the caller's (`on`).
+    consumer: Option<usize>,
     pub(crate) device: (i32, i32),
     pub(crate) dtype: Dtype,
     pub(crate) shape: Vec<u64>,
@@ -1504,15 +1544,37 @@ pub(crate) struct Dlpack {
 }
 
 impl Dlpack {
+    /// A source or destination; a CUDA array is used on a stream of ours, after every earlier
+    /// work on its device (a host wait), whichever stream made or last used it.
     pub(crate) fn of(
         py: Python<'_>,
         data: &Bound<'_, PyAny>,
         dtype: Option<String>,
         shape: Option<Vec<u64>>,
     ) -> PyResult<Self> {
+        Self::parse(py, data, dtype, shape, None)
+    }
+
+    /// A destination written on `stream`, the caller's CUstream (0: the legacy default stream),
+    /// for a CUDA array: the writes follow that stream's earlier work, which must have made the
+    /// array ready, and no stream of ours is made or drained. A CPU array as `of`.
+    pub(crate) fn on(py: Python<'_>, data: &Bound<'_, PyAny>, stream: usize) -> PyResult<Self> {
+        // DLPack's and the driver's legacy default stream: 0 is no stream to either.
+        Self::parse(py, data, None, None, Some(if stream == 0 { 1 } else { stream }))
+    }
+
+    fn parse(
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        dtype: Option<String>,
+        shape: Option<Vec<u64>>,
+        consumer: Option<usize>,
+    ) -> PyResult<Self> {
         let device: (i32, i32) = data.call_method0("__dlpack_device__")?.extract()?;
+        let consumer = consumer.filter(|_| device.0 == KDL_CUDA);
         let stream = match device {
             (KDL_CPU, _) => None,
+            (KDL_CUDA, device) if device >= 0 && consumer.is_some() => None,
             (KDL_CUDA, device) if device >= 0 => Some(
                 py.detach(|| tensorfs::io::cuda::Stream::new(device))
                     .or_raise(py)?,
@@ -1529,15 +1591,21 @@ impl Dlpack {
         };
         let mut lifetime = DlpackLifetime(Some(DlpackRelease {
             stream,
+            device: consumer.map(|_| device.1),
             producer: Some(data.clone().unbind()),
             capsule: None,
             managed: None,
             engine_error: false,
             quiescent: false,
         }));
-        let exported = if let Some(stream) = &lifetime.0.as_ref().unwrap().stream {
+        // A CUDA array is exported with stream -1: its producer orders nothing. Handed any other
+        // stream, a framework builds stream objects on the caller's behalf (torch wraps it in a
+        // `torch.cuda.ExternalStream` and records a `torch.cuda.Event`), which a package's process
+        // refuses (tfs-303). The order is ours: on the caller's stream, after that stream's earlier
+        // work; on a stream of ours, after all earlier work on the array's device.
+        let exported = if device.0 == KDL_CUDA {
             let kwargs = PyDict::new(py);
-            kwargs.set_item("stream", stream.raw())?;
+            kwargs.set_item("stream", -1)?;
             data.call_method("__dlpack__", (), Some(&kwargs))
         } else {
             data.call_method0("__dlpack__")
@@ -1647,8 +1715,12 @@ impl Dlpack {
             return Err(PyErr::fetch(py));
         }
         release.managed = Some(managed);
+        if let Some(stream) = release.stream.as_ref() {
+            py.detach(|| stream.after_device()).or_raise(py)?;
+        }
         Ok(Self {
             lifetime,
+            consumer,
             device,
             dtype,
             shape,
@@ -1690,12 +1762,12 @@ impl Dlpack {
     }
 
     pub(crate) fn destination(&self) -> tensorfs::io::Dst {
-        match self.stream() {
+        match self.stream().map(|stream| stream.raw()).or(self.consumer) {
             Some(stream) => tensorfs::io::Dst::Device {
                 device: self.device.1,
                 ptr: self.address as u64,
                 len: self.len,
-                stream: stream.raw(),
+                stream,
             },
             None => tensorfs::io::Dst::Host {
                 ptr: self.address as *mut u8,
@@ -1769,7 +1841,7 @@ impl Drop for PyWriter {
 #[pymethods]
 impl PyWriter {
     #[new]
-    #[pyo3(signature = (dest = None, *, base = None, resume = None, cache_dir = None, model_id = None, lane = None, endpoint = None, token = None, ca_der = None, repo_id = None))]
+    #[pyo3(signature = (dest = None, *, base = None, resume = None, cache_dir = None, model_id = None, lane = None, endpoint = None, token = None, ca_der = None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -1782,9 +1854,7 @@ impl PyWriter {
         endpoint: Option<String>,
         token: Option<&Bound<'_, PyAny>>,
         ca_der: Option<Vec<u8>>,
-        repo_id: Option<String>,
     ) -> PyResult<Self> {
-        let model_id = model_argument(model_id.as_deref(), repo_id.as_deref())?.map(str::to_owned);
         let base = base.map(|base| base.core(py)).transpose()?;
         let config = crate::credentials::config(endpoint, cache_dir, token, ca_der)?;
         let writer = py
@@ -2157,6 +2227,7 @@ pub(crate) fn install(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyComponentWriter>()?;
     m.add_class::<PyTensorMetadata>()?;
     m.add_class::<PyEncoding>()?;
+    m.add_class::<crate::rows::PyRowCut>()?;
     let raw = PyModule::new(m.py(), "raw")?;
     raw.add_class::<PyPart>()?;
     raw.add_function(wrap_pyfunction!(raw_parts, &raw)?)?;

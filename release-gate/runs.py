@@ -544,6 +544,7 @@ class Cell(TypedDict):
     vram_mb: int | None
     host: dict[str, int]
     steady_ms: int | None
+    sm_mhz: NotRequired[int | None]
     files: list[str]
 
 
@@ -559,6 +560,8 @@ class Good(TypedDict, total=False):
     to_step1_ms: int | None
     steady_ms: int | None
     vram_mb: int | None
+    sm_mhz: int | None
+    throttled: bool
     blocking: dict[str, int]
     host: dict[str, int]
     label: str

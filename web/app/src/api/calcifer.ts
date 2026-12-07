@@ -227,7 +227,11 @@ path?: string | null,
 /**
  * The hash of that file, the field that names one of its type, and what is measured of it.
  */
-sha256?: string | null, field?: string | null, width?: number | null, height?: number | null, duration_ms?: number | null,
+sha256?: string | null, field?: string | null, width?: number | null, height?: number | null,
+/**
+ * A video's displayed width divided by its height, including pixel aspect and rotation.
+ */
+display_aspect?: number | null, duration_ms?: number | null,
 /**
  * Part of that file is fully transparent.
  */
@@ -273,6 +277,11 @@ missing?: Array<string>,
  * What its text mentions that its tool can't use, where: never sent, and shown struck through. Known once its package is.
  */
 unused?: Array<Unused>,
+/**
+ * The models its tool's rules chose for it (cl-1281): the page draws a LoRA's triggers among them as it draws those of a LoRA put
+ * on it. None until its package is known.
+ */
+chosen?: Array<Chosen> | null,
 /**
  * An Edit's: its clips as they read now.
  */
@@ -411,9 +420,10 @@ export type BoxEstimate = { name: string, machine: string,
  */
 card: string,
 /**
- * The run itself there, at the GPUs it would take: no queue, install, download or load. 0: unknown.
+ * The run itself there, at the GPUs it would take: no queue, install, download or load. None: unknown, nothing measured timing it
+ * there.
  */
-run_ms: number, basis: Basis,
+run_ms: number | null, basis: Basis,
 /**
  * The tool's recommended GPU (the Hub's pick for its release), when a rented one runs it more than 3× faster and a minute sooner,
  * or it would run here on a CPU.
@@ -544,6 +554,19 @@ complete?: boolean | null, };
  * A weights output's commit: `revision` (`sha256:<tree>`) of `repo_id`, in `lane`.
  */
 export type CheckpointRef = { repo_id: string, revision: string, lane: string, };
+
+/**
+ * A model a box's tool chose for it by its own rule (cl-1281): a slot of its function whose `needs` rule holds for the box's request.
+ */
+export type Chosen = {
+/**
+ * Its key in the box's `models`.
+ */
+slot: string,
+/**
+ * What it holds: the box's `models.<slot>.ref`, else the slot's default.
+ */
+model: string, };
 
 /**
  * A run another client sent a machine, as the machine says it (cl-1193): what it runs, for which computer, and how far it is. Nothing of
@@ -724,6 +747,10 @@ export type Digest = string;
  */
 export type Displayed = { model: string, triggers?: Array<string>, strength: number | null,
 /**
+ * What a LoRA took for want of a value from its source or its uploader: no trigger, strength 1.0.
+ */
+defaulted?: Array<string>,
+/**
  * Why the Hub did not take them; the upload stands.
  */
 error?: string | null, };
@@ -889,6 +916,14 @@ author: ModelAuthor | null,
  * Its owner's recommended LoRA strength, when provided: what it runs at when given without one.
  */
 strength?: number | null,
+/**
+ * What a LoRA's prompt uses, each entry one trigger kept whole.
+ */
+triggers?: Array<string>,
+/**
+ * The pinned upstream source.
+ */
+source?: string | null,
 /**
  * What its header says it is. None: it couldn't be read.
  */
@@ -1640,7 +1675,11 @@ field: string,
 /**
  * A box of words' version: its words, as its file holds them (xs-204).
  */
-text?: string | null, width?: number | null, height?: number | null, duration_ms?: number | null,
+text?: string | null, width?: number | null, height?: number | null,
+/**
+ * A video's displayed width divided by its height, including pixel aspect and rotation.
+ */
+display_aspect?: number | null, duration_ms?: number | null,
 /**
  * A video's frames per second, for timecode.
  */
@@ -2048,6 +2087,15 @@ ssh_key?: string | null, } | { "kind": "add", name: string, address: string,
 fingerprint: Digest, };
 
 /**
+ * A render waiting because its machines have no GPU and nothing measured says its function runs without one (cl-1279).
+ */
+export type NoGpu = {
+/**
+ * Why, once: `This computer has no GPU, and nothing measured says this runs without one: render it on a new rental.`
+ */
+line: string, };
+
+/**
  * A render waiting because none of its machines has room on its disk for its models (cl-1175).
  */
 export type NoRoom = {
@@ -2322,9 +2370,9 @@ beats_from?: number | null, };
  */
 export type Placed = { machine: string,
 /**
- * When it was quoted, and the finish the quote said, on this computer's clock.
+ * When it was quoted, and the finish the quote said, on this computer's clock. None: unknown, nothing measured timing it there.
  */
-quoted_at_ms: number, finish_at_ms: number, basis: Basis,
+quoted_at_ms: number, finish_at_ms?: number | null, basis: Basis,
 /**
  * Its time is the function's warm one there.
  */
@@ -2336,7 +2384,15 @@ prepare_ms: number,
 /**
  * Its weights' bytes it downloads there first.
  */
-fetch_bytes: number, };
+fetch_bytes: number,
+/**
+ * Its request's size as its plan read it (cl-1286): its function's own variables, else the guess.
+ */
+size?: { [key in string]: number },
+/**
+ * Its time there on one GPU by its function's own formula (cl-1286); none: it declares none, or it gave none there.
+ */
+formula_ms?: number | null, };
 
 /**
  * `GET /v1/runs/{id}/play?output=<name[/i]>&expires_s=N`: how a browser plays one run output
@@ -2419,8 +2475,8 @@ eta_basis?: EtaBasis | null,
  */
 preview?: number | null,
 /**
- * The downloads it waits on (cl-1205), by their `Operation::id` in its machine's `status.activity`: its box and row say it
- * waits and link there, and show no bytes of their own.
+ * The downloads and installs it waits on (cl-1205, cl-1218), by their `Operation::id` in its machine's `status.activity`,
+ * installs first: its box and row say it waits and link there, and show no bytes of their own.
  */
 waiting_on?: Array<string>, };
 
@@ -2582,12 +2638,12 @@ appearance?: Appearance | null, covered?: ProjectEventCursor | null, };
 /**
  * The canvas view, saved inside its project's database.
  */
-export type ProjectView = { viewport: ProjectViewport | null, selection: Array<string>, more: Array<string>, };
+export type ProjectView = { viewport: ProjectViewport | null, selection: Array<string>, };
 
 /**
  * Supplied view fields replace the corresponding saved fields.
  */
-export type ProjectViewPatch = { viewport?: ProjectViewport | null, selection?: Array<string> | null, more?: Array<string> | null, };
+export type ProjectViewPatch = { viewport?: ProjectViewport | null, selection?: Array<string> | null, };
 
 /**
  * A canvas position and zoom level.
@@ -2638,7 +2694,11 @@ export type Queued = { name: string, running: boolean, run?: number | null,
 /**
  * None of its machines has room on its disk for its models (cl-1175): it waits, nothing of it downloaded.
  */
-no_room?: NoRoom | null, };
+no_room?: NoRoom | null,
+/**
+ * Its machines have no GPU, and nothing measured says it runs without one (cl-1279): it waits, nothing of it sent or downloaded.
+ */
+no_gpu?: NoGpu | null, };
 
 /**
  * One thing an ask queued, and the names ahead of it.
@@ -2718,7 +2778,7 @@ export type Readied = { id: string, state: string, readiness?: Readiness | null,
  * How ready a machine is for a predicted request (cl-1123): `planning` (its request not planned yet), `installing`, `downloading`,
  * `ready` (its weights here), `loading`
  * (its executor starting and its weights going onto a GPU), `loaded` (they are there: its first step loads nothing), `evicted`
- * (a run took that GPU memory since), `running`, `done`. `done`/`total` count what the stage counts, in bytes; `reason` says why
+ * (a run took that GPU memory since). `done`/`total` count what the stage counts, in bytes; `reason` says why
  * it stops where it is (`refused`: the machine won't make it ready, and why).
  */
 export type Readiness = { stage: string, done: number, total: number, reason: string, };
@@ -3315,7 +3375,11 @@ pickup?: Pickup | null,
  * The ids of the takes it asks for, one each, made by whoever asks (the page, as Render is pressed): a take is known by its id
  * from here to its version. Only for one box named; asked again with an id it already has, it's the same take. None: Calcifer's.
  */
-takes?: Array<string>, };
+takes?: Array<string>,
+/**
+ * With `on` `new[:sku]`, the price its asker agreed to (`POST /v1/projects/{id}/render-quotes`): one rental for all it sends.
+ */
+agreed?: Agreed | null, };
 
 /**
  * A line a render said, once however often it came: of the assets `names` (a warning's are those whose runs gave it), or of the
@@ -3596,6 +3660,10 @@ auto?: boolean, placeholder?: string | null,
  */
 advanced?: boolean,
 /**
+ * A choice whose `options` are presets: any value its tool can use is kept, one not listed said; only one it can't is refused.
+ */
+presets?: boolean,
+/**
  * `When()`: it applies only while a field beside it has a value; else the box dulls it and keeps its value.
  */
 when?: When | null,
@@ -3845,7 +3913,12 @@ deferred?: Array<string>,
 /**
  * What a lock says when this computer's machine didn't answer it (cl-1064): its clean-up runs when it next answers.
  */
-owed?: string | null, };
+owed?: string | null,
+/**
+ * What a lock says when another program holds this computer's project index open: the project's id stays in the index's
+ * write log until that program closes (xs-220).
+ */
+index?: string | null, };
 
 /**
  * A private vault-operation stream. Progress counts copied bytes and completed files, not an estimated percentage.
@@ -4035,3 +4108,6 @@ export type Warning = { code: string, message: string, };
  * `When(field, *values)`: a field that applies only while its sibling `field` is truthy, or is one of `values`.
  */
 export type When = { field: string, values?: Array<JsonValue>, };
+
+/** Film and media's own ratios, the more common first: what a shape is said as (`tool::STANDARD_RATIOS`). */
+export const STANDARD_RATIOS: readonly string[] = ["16:9","9:16","1:1","4:3","3:4","4:5","5:4","3:2","2:3","21:9","9:21","2:1","1:2","2.39:1","1.85:1","1.90:1","1.43:1","1.37:1","1.66:1"]

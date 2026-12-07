@@ -58,7 +58,7 @@ pub(crate) struct PackageSdk {
 impl PackageSdk {
     /// The selected Runtime/TensorFS pair (an update's, else the image's); without a complete
     /// pair, none.
-    pub(crate) fn selected(wheels: &Path, staged: &Path, uv: crate::machine::uv::Uv, torch: layer::Torch) -> Self {
+    pub(crate) fn selected(wheels: &Path, uv: crate::machine::uv::Uv, torch: layer::Torch) -> Self {
         // An activation replaces sdk/current, not the immutable candidate directory. Freeze
         // that selection once: both cache identity and the installer's actual wheel inputs
         // must name the same build even when filenames/version labels repeat.
@@ -80,7 +80,7 @@ impl PackageSdk {
             uv,
             python: "3.12".into(),
             runtime_build: match complete {
-                true => crate::machine::update::development_runtime(&wheels, staged),
+                true => crate::machine::update::development_runtime(&wheels),
                 false => String::new(),
             },
             find_links: complete.then_some(wheels),
@@ -209,6 +209,21 @@ pub(crate) fn reads_of(engine: &Arc<crate::execution::Engine>, sender: &str) -> 
     Some(Box::new(move |id: &str| crate::others::read_by(&engine, &sender, project.as_ref(), id)))
 }
 
+/// Where a preparation says the install it waits on: its item's id in the machine's list and its package, then none.
+pub(crate) type Installs = Box<dyn Fn(Option<(&str, &str)>) + Send + Sync>;
+
+/// Run `run` told the installs it waits on (`Engine::observe_install`); none for no run.
+pub(crate) fn installs_of(engine: &Arc<crate::execution::Engine>, run: &str) -> Option<Installs> {
+    let (engine, run) = (engine.clone(), run.to_owned());
+    (!run.is_empty()).then(|| {
+        Box::new(move |install: Option<(&str, &str)>| {
+            if let Err(error) = engine.observe_install(&run, install) {
+                tracing::warn!("run {run}: the install it waits on was not shown: {error}");
+            }
+        }) as Installs
+    })
+}
+
 /// How long a resolve's read of a checkpoint's structure goes before its run says what it waits behind (cl-1185).
 const SAY_AHEAD: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -225,6 +240,9 @@ pub(crate) struct Job {
     pub(crate) waiting: Option<Box<dyn Fn(Option<String>) + Send + Sync>>,
     /// How far its run's own readers read run `id` (a caller's id): what it waits behind names no other project's run (cl-1217).
     pub(crate) reads: Option<Reads>,
+    /// How its run is told the machine's install it waits on while another job builds it (`Engine::observe_install`): the item's
+    /// id and its package; none once it no longer waits.
+    pub(crate) installs: Option<Installs>,
     /// What the machine lists it doing now for its run (`activity`), which its stages move.
     pub(crate) within: Mutex<Option<crate::activity::Waiting>>,
     /// Its run's place in this machine's install and download lines (`origin::priority`).
@@ -262,18 +280,28 @@ impl Job {
         }
         *self.stage.lock().unwrap() = stage;
     }
-    /// Its stages move the machine's `kind` of `subject` for its run until what this answers drops.
+    /// Its stages move the machine's `kind` of `subject` for its run until what this answers drops. One another job moves keeps
+    /// that job's stage until this one's moves it.
     pub(crate) fn within(&self, kind: crate::activity::Kind, subject: &str) -> Within<'_> {
         let wait = crate::activity::wait(kind, subject, &self.caller);
-        wait.moved(&self.stage.lock().unwrap(), 0, 0);
+        wait.joins(&self.stage.lock().unwrap());
         Within(self, self.within.lock().unwrap().replace(wait))
     }
-    fn waiting(&self, reason: Option<String>) {
+    /// Its run waits on the machine's install of `package`, which another job builds, until what this answers drops (cl-1218): it is
+    /// one of the jobs that install lists, once however many wait, and its run says it waits on it, with no stage of its own.
+    pub(crate) fn awaits(&self, package: &str) -> Awaited<'_> {
+        let wait = crate::activity::wait(crate::activity::Kind::Install, package, &self.caller);
+        if let Some(tell) = &self.installs {
+            tell(Some((wait.shown(), package)));
+        }
+        Awaited(self, wait)
+    }
+    pub(crate) fn waiting(&self, reason: Option<String>) {
         if let Some(waiting) = &self.waiting {
             waiting(reason);
         }
     }
-    fn reads(&self, id: &str) -> crate::others::Read {
+    pub(crate) fn reads(&self, id: &str) -> crate::others::Read {
         self.reads.as_ref().map_or(crate::others::Read::No, |reads| reads(id))
     }
     pub(crate) fn stage(&self, stage: String) {
@@ -286,6 +314,16 @@ impl Job {
         }
         if let Some(within) = &*self.within.lock().unwrap() {
             within.moved(&stage, moved, total);
+        }
+    }
+}
+
+/// A job waiting on an install another job builds, until this drops.
+pub(crate) struct Awaited<'a>(&'a Job, #[allow(dead_code)] crate::activity::Waiting);
+impl Drop for Awaited<'_> {
+    fn drop(&mut self) {
+        if let Some(tell) = &self.0.installs {
+            tell(None);
         }
     }
 }
@@ -587,6 +625,7 @@ impl Publisher {
             stop: stop.cloned(),
             order: request.order,
             caller: service.engine.caller_id(&run),
+            installs: installs_of(&service.engine, &run),
             waiting: (!run.is_empty()).then(|| {
                 Box::new(move |reason| {
                     if let Err(error) = engine.waiting(&run, reason) {
@@ -1415,14 +1454,14 @@ impl Publisher {
             let holder = self.building.lock().unwrap().get(identity).cloned();
             // A guess building it goes at this run's place in line until it's built (`line::Line::raise`).
             let _raised = holder.as_deref().and_then(|holder| crate::line::INSTALLS.raise(holder, job.order));
-            // The package is this run's own; the run building it as this run's readers hear it (cl-1223).
+            // The package is this run's own; the run building it as this run's readers hear it (cl-1223), and the machine's one install
+            // of it, which its run waits on (cl-1218).
             job.waiting(Some(match crate::others::Others::of(holder.as_deref(), |id| job.reads(id)).said("and") {
                 Some(run) => format!("waiting for {run} to install {package} {release}"),
                 None => format!("waiting for another render to install {package} {release}"),
             }));
-            let _install = crate::activity::wait(crate::activity::Kind::Install, package, &job.caller);
+            let _awaited = job.awaits(package);
             lock.lock().map_err(io_failure)?;
-            job.waiting(None);
         }
         self.building.lock().unwrap().insert(identity.into(), job.caller.clone());
         let _building = Building(&self.building, identity.into());
@@ -1708,8 +1747,8 @@ impl Publisher {
             }
             let granted = began.elapsed();
             job.stage(format!("resolving {}", named.shown()));
-            let named = self.resolve(service, source, named, &hardware, job.order, crate::ahead::item(&job.caller))?;
-            if crate::ahead::item(&job.caller) {
+            let named = self.resolve(service, source, named, &hardware, job.order, crate::ahead::hidden(&job.caller))?;
+            if crate::ahead::hidden(&job.caller) {
                 tracing::info!("{}: {path}: the Hub granted its reads in {} ms, resolved {} in {} ms", job.caller, granted.as_millis(), named.model, (began.elapsed() - granted).as_millis());
             }
             let warnings = named.reasons.iter().map(|why| format!("{}: {why}", named.model)).collect();
@@ -1733,7 +1772,7 @@ impl Publisher {
             if let Some(named) = named {
                 let began = std::time::Instant::now();
                 self.structure(request.hub("a Hub model")?, &named, job)?;
-                if crate::ahead::item(&job.caller) {
+                if crate::ahead::hidden(&job.caller) {
                     tracing::info!("{}: {}: its structure landed in {} ms", job.caller, grant.slot, began.elapsed().as_millis());
                 }
             }
@@ -1743,7 +1782,7 @@ impl Publisher {
             let parameter = grant.slot.rsplit('.').next().unwrap_or_default().to_string();
             if let Some(choice) = request.choices.iter().find(|c| c.parameter == grant.slot || c.parameter == parameter) {
                 // An adapter resolves for the run's hardware: `--lane` is the main model's.
-                let resolve = |source: &hub::Source, named| self.resolve(service, source, named, &hardware, job.order, crate::ahead::item(&job.caller));
+                let resolve = |source: &hub::Source, named| self.resolve(service, source, named, &hardware, job.order, crate::ahead::hidden(&job.caller));
                 // It adapts a component this call runs (`components=`; none declared: any).
                 let runs = slot_components(slot);
                 if !installation.generation.is_empty() {
@@ -1872,7 +1911,7 @@ pub(crate) struct Made {
     /// How TensorFS read the source's layout, and what it verified it as: `detected h3.lora
     /// (musubi-tuner); LoRA of minimax-h3 transformer, trained on transformer_ref (…)`.
     pub format: String,
-    /// The words its provider says a LoRA's prompt uses (Civitai's trainedWords).
+    /// The words its provider says a LoRA's prompt uses (Civitai's trainedWords, a Hugging Face card's instance_prompt).
     pub trigger: Vec<String>,
 }
 
@@ -2064,11 +2103,22 @@ fn apply_adapters(
     let object = |header: &str| {
         storage::held(store, header).map_err(|e| ("model_download_failed", format!("checkpoint {header} is not held: {e}")))
     };
-    let mut selections = vec![];
+    let (mut selections, mut names, mut unread) = (vec![], vec![], vec![]);
     for adapter in &choice.adapters {
+        let mut name = if adapter.source.is_empty() { adapter.model.clone() } else { adapter.source.clone() };
+        // The Hub model whose card says its recommended strength: a named one's, or a held one's as it was pulled.
+        let mut carded = (adapter.source.is_empty() && !adapter.model.starts_with("local/")).then(|| adapter.model.clone());
         let header = if adapter.source.is_empty() && adapter.model.starts_with("local/") {
             // One this machine holds by name (`cozy model install … local/<name>`).
             held_local(store, &adapter.model)?.header.id()
+        } else if adapter.source.is_empty() && adapter.model.is_empty() && !adapter.manifest.is_empty() {
+            // A caller's own LoRA slot handed to its call (`Weights.ref`, cl-1281): the checkpoint this machine holds, by its header,
+            // named as it was pulled.
+            let held = object(&adapter.manifest)?;
+            let pulled = Pulled::of(store, &held).ok().flatten();
+            name = pulled.as_ref().map_or_else(|| adapter.manifest.clone(), |pulled| format!("{}@{}", pulled.model, pulled.release));
+            carded = pulled.map(|pulled| pulled.model);
+            held.id()
         } else if adapter.source.is_empty() {
             // By name, resolved at the Hub, or the owner's by hash (th-245).
             if adapter.model.is_empty() {
@@ -2085,7 +2135,8 @@ fn apply_adapters(
                 tree,
                 ..Named::default()
             })?;
-            // An adapter is small and its view composes from all of it: it comes whole.
+            // An adapter is small and its view composes from all of it (its α are read): it comes whole. A list item's comes while it
+            // plans, ahead of Render, and stops when its list drops it before it is in line (`ahead::admit`, cl-1281).
             let _download = job.within(crate::activity::Kind::Download, &adapter.model);
             publisher.ensure(source, &named, job.order, job.stop.as_ref(), &|d, t| job.bytes(d, t))?;
             named.header()?.id()
@@ -2100,8 +2151,16 @@ fn apply_adapters(
             job.stage(format!("{} for an adapter of {}", made.format, grant.slot));
             made.header.id()
         };
+        // Given none (a call's `Lora(ref)`), its release's recommended strength, else 1 (cl-1281; Calcifer fills a request's).
         let strength = if adapter.scale.is_empty() {
-            1.0
+            match carded.zip(source).map(|(model, source)| release_strength(source, &model)) {
+                Some(Ok(strength)) => strength.unwrap_or(1.0),
+                Some(Err(why)) => {
+                    unread.push(format!("{name}: its release's strength wasn't read ({why}), so it ran at 1"));
+                    1.0
+                }
+                None => 1.0,
+            }
         } else {
             adapter.scale.parse::<f64>().map_err(|_| {
                 (
@@ -2110,6 +2169,7 @@ fn apply_adapters(
                 )
             })?
         };
+        names.push(name);
         selections.push(crate::adapter::Selection {
             checkpoint: object(&header)?,
             component: adapter.component.clone(),
@@ -2126,24 +2186,41 @@ fn apply_adapters(
     let composed = crate::adapter::compose(store, &base, &selections)
         .map_err(|e| ("model_adapter_refused", e.to_string()))?;
     // The run's record names the base model and what each LoRA adapts (`Plan::models`).
-    let adapters = (choice.adapters.iter().zip(&selections).zip(&composed.adapted).zip(&composed.layers))
-        .map(|(((adapter, selection), components), layers)| crate::gpu_service::Applied {
-            model: if adapter.source.is_empty() { adapter.model.clone() } else { adapter.source.clone() },
+    let adapters = (names.iter().zip(&selections).zip(&composed.adapted).zip(&composed.layers))
+        .map(|(((name, selection), components), layers)| crate::gpu_service::Applied {
+            model: name.clone(),
             strength: selection.strength,
             components: components.clone(),
             layers: *layers,
         })
         .collect();
-    let warnings = (choice.adapters.iter().zip(&composed.warnings))
-        .flat_map(|(adapter, said)| {
-            let named = if adapter.source.is_empty() { &adapter.model } else { &adapter.source };
-            said.iter().map(move |w| format!("{named}: {w}"))
-        })
+    let warnings = (names.iter().zip(&composed.warnings))
+        .flat_map(|(named, said)| said.iter().map(move |w| format!("{named}: {w}")))
+        .chain(unread)
         .collect();
     let base = std::mem::replace(&mut grant.model, composed.name);
     grant.adapted = Some(crate::gpu_service::Adapted { model: base, adapters });
     grant.manifest = composed.checkpoint.id().id();
     Ok(warnings)
+}
+
+/// A LoRA's recommended strength, as its Hub card says (none: unread, or none set), kept 10 minutes: its owner can change it.
+/// A pull records no card (`held_models::Pulled`: model, release, lane, tree), so this is the one read of it. Ok(None): the card names
+/// none. A failed read is kept the same 10 minutes (Err: why), so a run in them asks the Hub once and its notes say why it ran at 1.
+fn release_strength(source: &hub::Source, model: &str) -> Result<Option<f64>, String> {
+    type Read = (Instant, Result<Option<f64>, String>);
+    static READ: std::sync::LazyLock<Mutex<HashMap<String, Read>>> = std::sync::LazyLock::new(Default::default);
+    let key = format!("{} {model}", source.origin);
+    if let Some((_, strength)) = READ.lock().unwrap().get(&key).filter(|(at, _)| at.elapsed() < Duration::from_secs(600)) {
+        return strength.clone();
+    }
+    let read = (|| {
+        let (org, name) = model.split_once('/').ok_or_else(|| format!("{model} names no org"))?;
+        let card = hub::Catalog::new(source).map_err(|e| e.0)?.model(org, name).map_err(|e| e.to_string())?;
+        Ok(card.model.strength.filter(|strength| strength.is_finite()))
+    })();
+    READ.lock().unwrap().insert(key, (Instant::now(), read.clone()));
+    read
 }
 
 /// A catalog read the Hub answered 404 to is the thing named absent there; any other failure
@@ -2441,6 +2518,9 @@ pub(crate) struct Locked {
     /// The rows only its Torch brings that a machine's layer provides (`layer::provides`): never
     /// installed on one, whichever CUDA wheels that machine's Torch itself needs.
     torch: Vec<String>,
+    /// One URL of each host its rows come from (their index, their files, a git remote), by host: what a failed sync asks is
+    /// reachable (`environment::unreachable`).
+    pub(crate) hosts: BTreeMap<String, String>,
 }
 
 /// The Runtime SDK pair: the machine's own, where it has one.
@@ -2486,8 +2566,8 @@ pub(crate) fn read_lock(pyproject: &str, lock: &str, source: Option<&hub::Source
     }
     let project = distribution(pyproject)?;
     let lock = toml::from_str::<Lock>(lock).map_err(|e| invalid("uv.lock", e))?;
-    // Refused before anything is fetched: a Mac or Windows computer told at once where it runs.
-    if let Some(there) = elsewhere(&lock.supported, uv_platform()) {
+    // Refused before anything is fetched: a computer of another OS or architecture told at once where it runs.
+    if let Some(there) = elsewhere(&lock.supported, uv_platform(), uv_machines()) {
         let here = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
         return Err(("release_platform_unsupported",
             format!("this package runs on {there}, not this machine ({here}): `--on new` rents a machine for it")));
@@ -2545,6 +2625,13 @@ pub(crate) fn read_lock(pyproject: &str, lock: &str, source: Option<&hub::Source
                 locked.hub.push(file);
             }
         }
+        let urls = ["registry", "url", "git"].iter().filter_map(|key| row.source.get(*key)?.as_str())
+            .chain(row.wheels.iter().filter_map(|wheel| wheel.url.as_deref()));
+        for url in urls {
+            if let Some(host) = environment::host(url) {
+                locked.hosts.entry(host).or_insert_with(|| url.to_owned());
+            }
+        }
         locked.packages.insert(name, row.version);
     }
     Ok(locked)
@@ -2576,12 +2663,30 @@ fn uv_platform() -> &'static str {
     }
 }
 
-/// Where a lock's `supported-markers` say it runs, when none of them is `here`'s OS: `Linux
-/// x86_64, Linux aarch64`. A lock without them, or one naming no OS, runs anywhere uv resolves it.
-fn elsewhere(markers: &[String], here: &str) -> Option<String> {
-    let value = |marker: &str, key: &str| Some(marker.split(&format!("{key} == '")).nth(1)?.split('\'').next()?.to_owned());
-    let platforms: Vec<Option<String>> = markers.iter().map(|m| value(m, "sys_platform")).collect();
-    if platforms.is_empty() || platforms.iter().any(|os| os.as_deref().is_none_or(|os| os == here)) {
+/// This machine's `platform_machine`, each way a lock's markers spell it (none: any architecture).
+fn uv_machines() -> &'static [&'static str] {
+    match std::env::consts::ARCH {
+        "x86_64" => &["x86_64", "AMD64", "amd64"],
+        "aarch64" => &["aarch64", "arm64", "ARM64"],
+        _ => &[],
+    }
+}
+
+/// Where a lock's `supported-markers` say it runs, when none of them is `here`'s OS and one of `machines`: `Linux
+/// x86_64, Linux aarch64`. A lock without them runs anywhere uv resolves it, and a marker naming no OS (or no
+/// architecture) any OS (or architecture). Every term of a marker counts, and any that names this machine lets it run
+/// (`… and (platform_machine == 'x86_64' or platform_machine == 'aarch64')`): a refusal is never wrong, at worst uv's.
+fn elsewhere(markers: &[String], here: &str, machines: &[&str]) -> Option<String> {
+    let values = |marker: &str, key: &str| -> Vec<String> {
+        marker.split(&format!("{key} == '")).skip(1).filter_map(|rest| Some(rest.split('\'').next()?.to_owned())).collect()
+    };
+    let value = |marker: &str, key: &str| values(marker, key).into_iter().next();
+    let runs_here = |marker: &String| {
+        let (oses, arches) = (values(marker, "sys_platform"), values(marker, "platform_machine"));
+        (oses.is_empty() || oses.iter().any(|os| os == here))
+            && (arches.is_empty() || machines.is_empty() || arches.iter().any(|arch| machines.contains(&arch.as_str())))
+    };
+    if markers.is_empty() || markers.iter().any(runs_here) {
         return None;
     }
     let named = |marker: &String| {

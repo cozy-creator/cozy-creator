@@ -143,9 +143,6 @@ pub struct MachineConfig {
     /// Tests only: recorded GPU readings (JSON lines of `platform::gpu::Sample`) every call reads in place of its GPUs' own,
     /// so a throttling host's go through the real path (cl-913). The Hub is never told of them.
     pub gpu_samples: Option<PathBuf>,
-    /// Dev only, read with `dev = true` (crates/cli/DEV.md): a dedicated rental runs a loaded prediction ahead as if it were
-    /// sent (cl-1123 D). Off by default (Paul 11-18: "I would stop short at actually doing the full run").
-    pub speculate: bool,
 }
 
 /// How a machine shares its computer (`machine.mode`).
@@ -503,11 +500,15 @@ impl Config {
         }
     }
 
-    /// Declares what this process fetches at a loopback or private address: `local_origins`, the Hub
-    /// and where releases come from. Once, before any fetch.
+    /// Declares what this process fetches at a loopback or private address: `local_origins`, the Hub,
+    /// a rental machine's configured Hub origin, and where releases come from. Once, before any fetch.
     #[cfg(feature = "hub")]
     pub fn declare_local(&self) -> Result<(), Error> {
-        let configured = [Some(self.hub_url.as_str()), self.download_url.as_ref().map(Url::as_str)];
+        let configured = [
+            Some(self.hub_url.as_str()),
+            self.download_url.as_ref().map(Url::as_str),
+            self.machine.hub_origin.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        ];
         let origins = self.local_origins.iter().map(String::as_str).chain(configured.into_iter().flatten());
         tensorfs::fetch::declare_local(origins)
             .map_err(|e| Error::new(Kind::Usage, "config_invalid", format!("`local_origins`: {}", e.detail)))

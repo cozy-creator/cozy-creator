@@ -2,7 +2,9 @@
 //! hold, sized here from what the kernel accounts, with the computer's reserve for programs
 //! outside cozy left out. Its clients draw on it and keep no budget of their own: weight pages,
 //! spilled retained state and spares (a tier's [`Budget::room`]), the page cache a read or a
-//! read-ahead fills ([`Budget::cache`]), and staging and every process's own memory, which the
+//! read-ahead fills ([`Budget::cache`]), a predicted request's weights staged in the page cache
+//! ahead of its load (TensorD's `stage`: up to [`Budget::room`], clean cache, so never held and the
+//! first the kernel takes back), and staging and every process's own memory, which the
 //! kernel charges and [`Budget::held`] counts. A contained machine's `memory.max` is this number
 //! ([`machine`]): TensorD writes it and sizes nothing. Idle clients give pages back through the
 //! host's ledger page, and every client looks again as the kernel's figures move.
@@ -47,6 +49,19 @@ fn cozy_held() -> u64 {
     }
     #[cfg(not(target_os = "linux"))]
     0
+}
+
+/// What the machine's one host admission leaves under `now` (var-030 W5): the number less every
+/// executor's holdings (the kernel's charge, or the host ledger page's sum where that is more) and
+/// the headroom. Negative: over it. Unreadable figures (`total <= 0`) are unbounded, `i64::MAX`.
+/// Pins are admitted against it, and a read keeps its bytes in the page cache only within it
+/// (TensorFS `io::cold`), so the cache never holds what admission has promised to pins (cl-1318).
+pub fn admission(now: &Budget) -> i64 {
+    if now.total <= 0 {
+        return i64::MAX;
+    }
+    let ledger = i64::try_from(cozy_held()).unwrap_or(i64::MAX);
+    now.total - now.held.max(ledger) - now.headroom
 }
 
 /// The number as one process sees it, from the tightest limit on its path.

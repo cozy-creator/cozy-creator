@@ -591,9 +591,14 @@ pub struct PackageRelease {
     /// What its wheel requires (`Requires-Dist`): the Runtime it runs on among them.
     #[serde(default)]
     pub requirements: Vec<String>,
-    /// Its publisher's benchmarks (cl-1024); absent from a Hub before them.
+    /// Its publisher's benchmarks (cl-1024) that a cozy before cl-1279 reads right: unbudgeted GPU rows, one lane a card and request;
+    /// absent from a Hub before them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub benchmarks: Option<Vec<PackageBenchmark>>,
+    /// Every one of them, each field whole: budgeted, every lane, CPU rows, memory (th-421). Absent from a Hub before them, where
+    /// `benchmarks` is all there is. The Hub derives both from the one list a publication declares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benchmark_rows: Option<Vec<PackageBenchmark>>,
 }
 
 /// One of a release's benchmarks (cl-1024), as the Hub serves it and a publication declares it.
@@ -756,10 +761,6 @@ pub struct RentalRequest {
     pub fallbacks: Vec<RentalFallback>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    /// Retained only when replaying a rental request recorded by an older client.
-    #[doc(hidden)]
-    #[serde(rename = "image", skip_serializing_if = "Option::is_none")]
-    pub legacy_image: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accelerator_count: Option<i64>,
     /// SHA-256 of the media token, 64 lowercase hex.
@@ -784,7 +785,7 @@ pub struct RentalDevelopment {
 }
 
 /// A product a rental may be bought as instead, at its GPU count (absent: one).
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RentalFallback {
     pub sku: String,

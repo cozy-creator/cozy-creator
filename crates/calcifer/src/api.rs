@@ -157,7 +157,9 @@ impl Api {
         let mut stopping = self.stopping.write().await;
         let was_stopping = *stopping;
         *stopping = true;
-        if let Err(error) = tokio::task::block_in_place(|| crate::project::vault::close_all(self)) {
+        // Each vault waits its turn as an explicit lock does: a person waits on `cozy restart`.
+        let until = std::time::Instant::now() + crate::project::vault::LOCK_DRAIN;
+        if let Err(error) = tokio::task::block_in_place(|| crate::project::vault::close_all(self, until)) {
             *stopping = was_stopping || keep_admission_closed;
             return Err(error);
         }
@@ -449,7 +451,10 @@ async fn guard(
     // Nothing under /v1 is a page: whatever it holds (a package's preview, a run's output, a file of a project) runs in no origin of
     // Calcifer's, even opened as a URL; an SVG, which can carry script, runs none at all.
     if api_route {
-        let svg = headers.get(header::CONTENT_TYPE).and_then(|kind| kind.to_str().ok()).is_some_and(|kind| kind.starts_with("image/svg"));
+        let svg = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|kind| kind.to_str().ok())
+            .is_some_and(|kind| kind.trim_start().to_ascii_lowercase().starts_with("image/svg"));
         let mut policy = headers.get(header::CONTENT_SECURITY_POLICY).and_then(|policy| policy.to_str().ok()).unwrap_or_default().to_owned();
         for directive in ["sandbox"].into_iter().chain(svg.then_some("script-src 'none'")) {
             if !policy.split(';').any(|held| held.trim() == directive) {
@@ -976,9 +981,11 @@ impl Follow {
             }
             if self.inert { return None; }
             // An ended run's stream waits only for its outputs to land (or a store it cannot read).
-            let owed = self.store().and_then(|store| store.outputs_to_export(self.id.as_str()));
-            if self.ended && !owed.is_ok_and(|outputs| !outputs.is_empty()) {
-                return None;
+            if self.ended {
+                let owed = self.store().and_then(|store| store.outputs_to_export(self.id.as_str()));
+                if !owed.is_ok_and(|outputs| !outputs.is_empty()) {
+                    return None;
+                }
             }
             tokio::select! {
                 received = self.tail.recv() => match received {

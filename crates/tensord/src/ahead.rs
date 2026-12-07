@@ -4,7 +4,8 @@
 //! to worry about what it's told, what a request MAY look like, to ensure it's ready for it"), made ready by the machine's own warm
 //! run of it: planned as that request's call would be (its function's needs rules on its payload, its lane for these GPUs, this
 //! store), its code installed, what it needs downloaded, behind every run in the machine's lines, a prepare behind every upcoming job
-//! and every run's guesses (`origin::priority`). A list is the caller's whole one: what it drops is canceled. Their ids are kept out
+//! and every run's guesses (`origin::priority`), a prepare list's items in the list's order, whichever was listed first (`place`,
+//! cl-1278). A list is the caller's whole one: what it drops is canceled. Their ids are kept out
 //! of every listing; their readiness shows in Status (`readiness`), their downloads as any, under these ids. A call later sent as
 //! the same request (`RunSpec::predicted`, its identity the item's) is that request (`adopts`).
 //!
@@ -18,20 +19,24 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak,
     },
     time::{Duration, Instant},
 };
 
 use api::{error::Error, machine as v1};
 
-use crate::{api::auth::VerifiedActor, runs::Runs, stop::Stop};
+use crate::{
+    access::{Fetch, Needs},
+    api::auth::VerifiedActor,
+    origin::priority,
+    runs::Runs,
+    stop::Stop,
+};
 
 /// The prefixes of the ids an upcoming job's and a prepare item's runs take.
 pub(crate) const UPCOMING: &str = "cozy:upcoming:";
 pub(crate) const PREPARE: &str = "cozy:prepare:";
-/// The prefix of a speculative run's id: a guess run as if it were sent (cl-1123 D, `speculate`), `<prefix><key>.<attempt>`.
-pub(crate) const SPECULATIVE: &str = "cozy:speculative:";
 
 /// A caller and a list's prefix.
 type List = (String, &'static str);
@@ -50,6 +55,11 @@ struct Handed {
     /// The items new with the list that dropped them, not yet in line.
     waiting: Vec<String>,
 }
+
+/// The listed items whose runs have what they read in the download line (`lined`): a dropped one that isn't holds nothing a
+/// replacement could share there yet, so it ends at once (cl-1281: a swapped LoRA's item, still fetching its LoRA while it planned,
+/// went on 16.5 s until its replacement's own LoRA had landed, and its 1.83 GB landed for nothing, 44394166400).
+static LINED: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Mutex::default);
 
 /// The guesses downloading now, each with its run's stop (`downloading`).
 static DOWNLOADING: LazyLock<(Mutex<Vec<(u64, Stop)>>, Condvar)> = LazyLock::new(Default::default);
@@ -85,32 +95,66 @@ const ADOPTABLE: Duration = Duration::from_secs(120);
 /// Each listed item's extras still coming once its needs landed (`extras`), by its run's id: a list that drops it ends them.
 static EXTRAS: LazyLock<Mutex<HashMap<String, Stop>>> = LazyLock::new(Mutex::default);
 
+/// Each prepare item's place in the download line, by its run's id (`origin::priority::prepare`): the smaller goes first, and a
+/// list's items stand in the list's order (`placed`). By its run's acceptance, an edited box's new item went behind every box
+/// guessed before it, and its Render waited 100 s for 11 GB not yet begun (cl-1278, pod-session 44338350009).
+static PLACES: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Mutex::default);
+
+/// What each prepare item's run has in the download line, by its run's id (`lines`): each fetch and what it lined, to line again
+/// where a list moves the item ahead (`again`).
+static FETCHES: LazyLock<Mutex<HashMap<String, Vec<(Weak<Fetch>, Needs)>>>> = LazyLock::new(Mutex::default);
+
+/// Prepare item `id`'s place in the download line; the last, for one no list names.
+pub(crate) fn place(id: &str) -> u64 {
+    lock(&PLACES).get(id).copied().unwrap_or(priority::LAST)
+}
+
+/// Run `caller` is about to line `reads` under `fetch` (`Fetch::lined`): kept for a prepare item, whose place may move.
+pub(crate) fn lines(caller: &str, fetch: &Arc<Fetch>, reads: &Needs) {
+    if guess(caller) {
+        lock(&FETCHES).entry(caller.to_owned()).or_default().push((Arc::downgrade(fetch), reads.clone()));
+    }
+}
+
+/// A prepare list's items (`ids`, in its order) placed in the download line; those whose place it changed. The downloader moves an
+/// object ahead and never back (`tensorfs::fetch`: wanted twice, it takes the more urgent order), so the list is placed from its
+/// last item up: each stays where it is while that is ahead of the one after it, else goes one ahead of that one.
+fn placed(ids: &[String]) -> Vec<String> {
+    let mut places = lock(&PLACES);
+    let (mut next, mut moved) = (priority::LAST + 1, vec![]);
+    for id in ids.iter().rev() {
+        let at = places.get(id).copied().filter(|at| *at < next).unwrap_or(next.saturating_sub(1));
+        if places.insert(id.clone(), at) != Some(at) {
+            moved.push(id.clone());
+        }
+        next = at;
+    }
+    moved
+}
+
+/// Prepare item `id` moved ahead in the download line: what its run lined is lined at its new place too, each object taking the
+/// more urgent of its orders, so nothing of it stops or starts again. One whose run lined nothing yet lines there when it does.
+fn again(runs: &Runs, id: &str) {
+    let lined: Vec<(Arc<Fetch>, Needs)> = (lock(&FETCHES).get(id).into_iter().flatten()).filter_map(|(fetch, reads)| Some((fetch.upgrade()?, reads.clone()))).collect();
+    if lined.is_empty() {
+        return;
+    }
+    let free = crate::reclaim::Disk::measure(runs.publisher.store().root()).map_or(0, |disk| disk.free());
+    let at = place(id);
+    for (fetch, reads) in lined {
+        let wanted = fetch.lined(&reads, &|rank| priority::prepare(at, false, rank), &|rank| priority::prepare(at, true, rank), free);
+        if let Err(error) = wanted.and_then(|lined| fetch.hint(lined, None)) {
+            tracing::warn!("list item {id} wasn't moved ahead in the download line: {error}");
+        }
+    }
+    tracing::info!("list item {id} moved ahead in the download line");
+}
+
 /// Each list's newest put, by caller and list (`put`): an older one its admission hasn't reached is never admitted.
 static PUTS: LazyLock<Mutex<HashMap<List, u64>>> = LazyLock::new(Mutex::default);
 
 /// Listed items not yet admitted, by their run's id, and why its admission refused one (`admit`): their Status until their runs say.
 static PLANNING: LazyLock<Mutex<HashMap<String, Option<String>>>> = LazyLock::new(Mutex::default);
-
-/// Each listed guess's request as it was sent (inputs and all), by its run's id, its caller, and since when the lists have named it
-/// (`drafts`): what a speculative run runs (cl-1123 D).
-static DRAFTS: LazyLock<Mutex<HashMap<String, Draft>>> = LazyLock::new(Mutex::default);
-
-#[derive(Clone)]
-pub(crate) struct Draft {
-    pub actor: VerifiedActor,
-    pub key: String,
-    pub spec: v1::RunSpec,
-    /// Since when it has stood unchanged: a draft edited is another item, under another key.
-    pub since: std::time::Instant,
-}
-
-/// Each guess the lists name now, its request as sent, in the lists' order: what a speculative run may run (`speculate`).
-pub(crate) fn drafts() -> Vec<(String, Draft)> {
-    let drafts = lock(&DRAFTS);
-    let mut named: Vec<(String, Draft)> = drafts.iter().map(|(id, draft)| (id.clone(), draft.clone())).collect();
-    named.sort_by_key(|(id, draft)| rank(&crate::runs::actor_id(draft.actor), id));
-    named
-}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -185,19 +229,9 @@ pub(crate) fn extras(caller: &str) -> Stop {
     stop
 }
 
-/// A run of a list's: never listed.
+/// A run of a list item's (an upcoming job's, a guess's): one the machine makes ready, and loads (cl-1123); never listed.
 pub(crate) fn hidden(id: &str) -> bool {
-    id.starts_with(UPCOMING) || id.starts_with(PREPARE) || speculative(id)
-}
-
-/// A run of a list item's (an upcoming job's, a guess's): one the machine makes ready, and loads (cl-1123).
-pub(crate) fn item(id: &str) -> bool {
     id.starts_with(UPCOMING) || id.starts_with(PREPARE)
-}
-
-/// A speculative run's (`speculate`): no job, never listed, until a call adopts it.
-pub(crate) fn speculative(id: &str) -> bool {
-    id.starts_with(SPECULATIVE)
 }
 
 /// A run of a prepare list's, by its caller's id: a guess, no job.
@@ -215,7 +249,6 @@ pub(crate) fn put(
     admission: crate::machine::lifecycle::Admission,
 ) -> Result<(), Error> {
     let mut identities = vec![];
-    let mut sent = vec![];
     let requests: Vec<v1::RunRequest> = (items.into_iter())
         .map(|v1::Predicted { key, spec, interface }| {
             let id = format!("{prefix}{key}");
@@ -225,10 +258,6 @@ pub(crate) fn put(
             identities.push((id.clone(), crate::runs::identity(spec.clone()).unwrap_or_default()));
             if let Some(value) = crate::runs::identity_value(spec.clone()) {
                 lock(&IDENTIFIED).insert(id.clone(), value);
-            }
-            // A guess of the plain namespace may be run as sent, once loaded and still (`speculate`).
-            if prefix == PREPARE && crate::private_io::current().is_none() {
-                sent.push((id.clone(), Draft { actor, key: key.clone(), spec: spec.clone(), since: std::time::Instant::now() }));
             }
             // Its Hub's transport for TensorFS too, as a run's spec carries it.
             let tensorfs = spec.tensorfs.clone().or_else(|| {
@@ -243,23 +272,9 @@ pub(crate) fn put(
         .collect();
     let ids: Vec<String> = requests.iter().map(|request| request.id.clone()).collect();
     let list = (crate::runs::actor_id(actor), prefix);
-    let before = lock(&LISTED).insert(list.clone(), ids.clone()).unwrap_or_default();
-    // A draft that stays keeps the time it was first named; one edited is another item, and its speculative run ends (cl-1123 D).
-    {
-        let mut drafts = lock(&DRAFTS);
-        let gone: Vec<Draft> = before.iter().filter(|id| !ids.contains(id)).filter_map(|id| drafts.remove(id)).collect();
-        for (id, draft) in sent {
-            if let std::collections::hash_map::Entry::Vacant(vacant) = drafts.entry(id) {
-                crate::speculate::listed(draft.actor, &draft.key);
-                vacant.insert(draft);
-            }
-        }
-        drop(drafts);
-        for draft in gone {
-            crate::speculate::dropped(runs, draft.actor, &draft.key);
-        }
-    }
-    crate::speculate::start(runs);
+    lock(&LISTED).insert(list.clone(), ids.clone());
+    // A prepare list's order is its items' order in the download line (cl-1278).
+    let moved = if prefix == PREPARE { placed(&ids) } else { vec![] };
     // What no list names now loads no more (cl-1123).
     if let Some(pool) = runs.service.pool() {
         pool.unlist(&crate::runs::actor_id(actor));
@@ -267,6 +282,11 @@ pub(crate) fn put(
     // What no list names any more is weighed no more.
     let named: Vec<String> = lock(&LISTED).values().flatten().cloned().collect();
     lock(&NEEDS).retain(|id, _| named.contains(id));
+    lock(&PLACES).retain(|id, _| named.contains(id));
+    lock(&FETCHES).retain(|id, lined| {
+        lined.retain(|(fetch, _)| fetch.strong_count() > 0);
+        named.contains(id)
+    });
     // What no list names now is adoptable a while yet (`DROPPED`).
     let kept = {
         let mut dropped = lock(&DROPPED);
@@ -308,16 +328,19 @@ pub(crate) fn put(
     let runs = runs.clone();
     std::thread::Builder::new()
         .name(format!("list-{}", prefix.trim_end_matches(':').rsplit(':').next().unwrap_or(prefix)))
-        .spawn(move || admit(&runs, actor, list, put, requests, ids, admission))
+        .spawn(move || admit(&runs, actor, list, put, requests, ids, moved, admission))
         .map_err(|error| Error::internal("list_unadmitted", error.to_string()))?;
     Ok(())
 }
 
 /// List put `put`'s items admitted, one put at a time, unless a newer put of its list came since (which admits its own, and drops
-/// what this one would have). Its admission holds the machine's release meanwhile.
-fn admit(runs: &Arc<Runs>, actor: VerifiedActor, list: List, put: u64, requests: Vec<v1::RunRequest>, ids: Vec<String>, admission: crate::machine::lifecycle::Admission) {
+/// what this one would have). Its admission holds the machine's release meanwhile. Those it `moved` in the download line are
+/// lined where they stand now first, whatever came since.
+#[allow(clippy::too_many_arguments)]
+fn admit(runs: &Arc<Runs>, actor: VerifiedActor, list: List, put: u64, requests: Vec<v1::RunRequest>, ids: Vec<String>, moved: Vec<String>, admission: crate::machine::lifecycle::Admission) {
     static ADMITTING: Mutex<()> = Mutex::new(());
     let _one = lock(&ADMITTING);
+    moved.iter().for_each(|id| again(runs, id));
     if lock(&PUTS).get(&list) != Some(&put) {
         return;
     }
@@ -330,6 +353,17 @@ fn admit(runs: &Arc<Runs>, actor: VerifiedActor, list: List, put: u64, requests:
             return;
         }
     };
+    // One not in line yet ends now; the rest wait for what replaced them (`settle`).
+    let (dropped, unlined): (Vec<String>, Vec<String>) = {
+        let lined = lock(&LINED);
+        dropped.into_iter().partition(|id| lined.contains(id))
+    };
+    for id in &unlined {
+        match runs.cancel(actor, id) {
+            Ok(_) => tracing::info!("list item {id} dropped before it was in line: its run ends, and what it was fetching stops"),
+            Err(error) => tracing::warn!("a list's dropped item {id} wasn't canceled: {}", error.message),
+        }
+    }
     // Noted before any is admitted: one in line at once is heard.
     static HANDOVERS: AtomicU64 = AtomicU64::new(0);
     let handover = HANDOVERS.fetch_add(1, Ordering::Relaxed);
@@ -398,6 +432,16 @@ pub(crate) fn planning(listed: &[String], states: &mut Vec<v1::RunState>) {
 /// The run its caller names `id` has what it reads in the download line, or ended: what a list dropped for it and its like ends now.
 pub(crate) fn lined(runs: &Runs, id: &str) {
     if hidden(id) {
+        lock(&LINED).insert(id.to_owned());
+        settle(runs, |handed| handed.iter_mut().for_each(|handed| handed.waiting.retain(|waiting| waiting != id)));
+    }
+}
+
+/// The run its caller names `id` ended (made ready, failed or canceled): it holds nothing in the download line now (`LINED`), and what
+/// a list dropped for it ends.
+pub(crate) fn ended(runs: &Runs, id: &str) {
+    if hidden(id) {
+        lock(&LINED).remove(id);
         settle(runs, |handed| handed.iter_mut().for_each(|handed| handed.waiting.retain(|waiting| waiting != id)));
     }
 }
@@ -415,6 +459,7 @@ fn settle(runs: &Runs, change: impl FnOnce(&mut Vec<Handed>)) {
         // One that ended meanwhile is left as it ended.
         let live = runs.live_ids(actor).unwrap_or_default();
         for id in &dropped {
+            lock(&LINED).remove(id);
             if !live.contains(id) {
                 tracing::info!("list item {id} dropped: its run had ended");
                 continue;
@@ -499,13 +544,11 @@ pub(crate) fn standing(store: &crate::storage::Store, busy: bool, mut states: Ve
     states
 }
 
-/// The items `states` as their caller `reader` reads them: one whose run made it ready (its weights here) says how far it ran ahead
-/// (`speculate::readiness`), else how far the load step took it (`gpu_service::Pool::readiness`, cl-1123).
-pub(crate) fn readiness(runs: &Runs, reader: VerifiedActor, mut states: Vec<v1::RunState>) -> Vec<v1::RunState> {
-    let (pool, actor) = (runs.service.pool(), crate::runs::actor_id(reader));
+/// The items `states` as their caller `actor` reads them: one whose run made it ready (its weights here) says how far the load
+/// step took it (`gpu_service::Pool::readiness`, cl-1123).
+pub(crate) fn readiness(pool: Option<&crate::gpu_service::Pool>, actor: &str, mut states: Vec<v1::RunState>) -> Vec<v1::RunState> {
     for state in states.iter_mut().filter(|state| state.state == "succeeded") {
-        // Run ahead (`running`, `done`, cl-1123 D), else as far as the load step took it.
-        state.readiness = crate::speculate::readiness(runs, reader, &state.id).or_else(|| pool.as_deref().and_then(|pool| pool.readiness(&actor, &state.id)));
+        state.readiness = pool.and_then(|pool| pool.readiness(actor, &state.id));
     }
     states
 }

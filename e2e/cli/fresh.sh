@@ -35,7 +35,7 @@ PY
       grep -q "_checksum_value=\"$sum\"" "$dir/cozy-installer.sh" || { echo "the installer carries no digest for $archive" >&2; return 1; }
       ;;
   esac
-  local port=$((20000 + RANDOM % 20000)) py=python3
+  local port=$(free_local_port) py=python3
   command -v python3 > /dev/null || py=python
   (cd "$dir" && exec "$py" -m http.server "$port" --bind 127.0.0.1 > "$OUT/fresh-server.log" 2>&1) &
   FRESH_URL=http://127.0.0.1:$port

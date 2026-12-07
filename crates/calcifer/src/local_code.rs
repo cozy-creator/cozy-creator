@@ -993,15 +993,18 @@ fn synced(home: &Home, filed: &Filed) -> bool {
         .any(|e| e.file_name().to_string_lossy().starts_with(&prefix))
 }
 
-/// Keeps `interface` for this source as `runtime` described it, and only the package's newest 16.
-pub(crate) fn keep(home: &Home, filed: &Filed, runtime: &str, interface: &Value) {
+/// Keeps `interface` for this source as `runtime` described it, and only the package's newest 16. Whether that kept a new reading (a
+/// source, environment or Runtime read for the first time, or read differently), which the install's step tells (`hub::after`).
+pub(crate) fn keep(home: &Home, filed: &Filed, runtime: &str, interface: &Value) -> bool {
     const KEPT: usize = 16;
     if !self::interface(interface) {
-        return;
+        return false;
     }
-    let (Ok(dir), Ok(path)) = (dir(home, filed), file(home, filed, runtime)) else { return };
+    let (Ok(dir), Ok(path)) = (dir(home, filed), file(home, filed, runtime)) else { return false };
+    let bytes = interface.to_string();
+    let changed = fs::read(&path).map_or(true, |held| held != bytes.as_bytes());
     let kept = durable::private_dir(&dir)
-        .and_then(|()| durable::replace(&path, interface.to_string().as_bytes(), 0o600));
+        .and_then(|()| durable::replace(&path, bytes.as_bytes(), 0o600));
     // An interface that cannot be kept is asked again next time; the run goes on.
     drop(kept);
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = (fs::read_dir(&dir).into_iter().flatten().flatten())
@@ -1011,6 +1014,7 @@ pub(crate) fn keep(home: &Home, filed: &Filed, runtime: &str, interface: &Value)
     for (_, old) in files.into_iter().skip(KEPT) {
         let _ = fs::remove_file(old);
     }
+    changed
 }
 
 fn interface(document: &Value) -> bool {
@@ -1034,6 +1038,7 @@ pub(crate) fn install_run(home: &Home, hub: &str, on: On, source: &Source) -> Su
         project: crate::private_io::current().map(|scope|scope.storage.project_id),
         agreed: None,
         stays: vec![],
+        placed: false,
         on,
         hub: hub.to_owned(),
         kind: RunKind::Warm,
@@ -1146,7 +1151,11 @@ pub(crate) async fn prepare(
         return Ok(prepared(Some(interface), None, None, None));
     }
     let submit = || SubmitRun { agreed: agreed.clone(), ..install_run(&home, origin.as_str(), on.clone(), &code) };
-    let after = crate::private_io::current().is_none().then(|| crate::hub::after::After::Keep(code.filed()));
+    // Its install changes what the tool list reads: told when it ends (`hub::after`), kept here too unless it's a project's.
+    let after = Some(match crate::private_io::current() {
+        None => crate::hub::after::After::Keep(code.filed()),
+        Some(_) => crate::hub::after::After::Told,
+    });
     // Its machine's Runtime moves first to one its requirement admits, as a published release's does (cl-952, cl-1069): the install
     // waits behind that update. Boxed, as their futures are large.
     if fresh
@@ -1547,11 +1556,21 @@ pub(crate) fn describe_with(uv: &Path, dir: &Path, python: &str, runtime: Option
     if !interface(&document) {
         return Err(refuse("package_interface_invalid", "the describer's answer is not a package interface"));
     }
-    // A `needs` rule that isn't CEL over its function's own request stops here, at the read, never at a run (cl-1103).
-    if let Some(fault) = ::needs::faults(&document).into_iter().next() {
+    read_faults(&document)?;
+    Ok((said.trim_end().to_owned(), document))
+}
+
+/// A `needs` rule that isn't CEL over its function's own request stops at the describer's read, so its author finds out at describe
+/// and publish (cl-1103), and so does an estimate's expression (cl-1286). A run of an interface read otherwise (a published release, a
+/// machine's own reading) is never refused for one: its machine says so once and plans it as one without (TensorD `runs.rs`).
+fn read_faults(document: &Value) -> Result<(), Error> {
+    if let Some(fault) = ::needs::faults(document).into_iter().next() {
         return Err(refuse("needs_rule_invalid", fault));
     }
-    Ok((said.trim_end().to_owned(), document))
+    if let Some(fault) = ::needs::estimate_faults(document).into_iter().next() {
+        return Err(refuse("estimate_invalid", fault));
+    }
+    Ok(())
 }
 
 /// What each copy of local code last read as, in its project (None: the machine's), by the Runtime that read it, and whether it's
@@ -1723,7 +1742,8 @@ async fn read_interface(api: &Arc<Api>, code: &LocalCode, on: &On, hub: &str, ru
     };
     let (root, asked, wanted) = (project.root.clone(), python.request.clone(), locked.clone());
     let described = tokio::task::spawn_blocking(move || {
-        let _access = access;
+        // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
+        let _access = access.map(crate::project::vault::Read::here);
         describe_with(&uv, &root, &asked, wanted.as_deref())
     })
         .await

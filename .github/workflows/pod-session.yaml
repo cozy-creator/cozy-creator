@@ -78,6 +78,8 @@ jobs:
             release-gate/derived-state.sh
             release-gate/ledger.py
             release-gate/ref
+            release-gate/frames.py
+            release-gate/suites/bench/media.py
             release-gate/suites/bench/vram.py
             release-gate/suites/bench/comfyui-seal.pub
             release-gate/suites/bench/fixtures
@@ -92,6 +94,7 @@ jobs:
             e2e/capabilities
             e2e/publish
             e2e/cli/project/boxed
+            e2e/cli/sampler
             e2e/cli/web
             scripts
             crates/project-mount/helper
@@ -141,6 +144,13 @@ jobs:
             install -m 0755 dev/cozy-*/cozy-linux-x86_64 "$bin/cozy"
           fi
           "$bin/cozy" --version
+      # A link that dies (the Hub's 503s, 22:22-22:27Z on 11-18) left two sessions' ssh waiting out its 5400 s timeout on idle
+      # pods (44407508649, 44408751569). This runner's ssh, `cozy machine ssh`'s too, gives up after a minute with no answer:
+      # the step fails and the session's own cleanup ends its pod.
+      - run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          { printf 'Host *\n  ServerAliveInterval 15\n  ServerAliveCountMax 4\n'; cat ~/.ssh/config 2> /dev/null || true; } > ~/.ssh/config.new
+          mv ~/.ssh/config.new ~/.ssh/config && chmod 600 ~/.ssh/config
       - id: runtime
         env:
           ASKED: ${{ inputs.runtime_ref }}
@@ -155,6 +165,9 @@ jobs:
           repository: cozy-creator/cozy-runtime
           ref: ${{ steps.runtime.outputs.ref }}
           path: runtime.src
+          # Its version counts its first-parent history (e2e/candidates/build.sh): all of it, no trees.
+          fetch-depth: 0
+          filter: tree:0
       # uv: a Runtime wheel built here, and the Triton sets a package from a packages_refs checkout carries (sessions/lib.sh `kernels`).
       - uses: astral-sh/setup-uv@v7
       - if: steps.runtime.outputs.ref != ''
@@ -230,6 +243,10 @@ jobs:
           require_ci_rental_hub "$HUB" || exit 2
           . creator/release-gate/machines.sh
           left=0
+          # A cancel kills the Session step before its trap: the session's runs are canceled here first (cl-1316), its `cozy run`
+          # followers stopped before that (this runner's own processes; Calcifer, `cozy calcifer`, stays up to end the pods).
+          for p in $(pgrep -x cozy); do tr '\0' ' ' < "/proc/$p/cmdline" 2> /dev/null | grep -qE '(^| )run( |$)' && kill "$p" 2> /dev/null; done
+          cancel_runs "$OUT/project" "$OUT" cleanup || true
           for rid in $({ cat "$OUT/rental" 2> /dev/null; own; } | sort -u); do
             for _ in $(seq 1 30); do
               listed "$rid" || { echo "$rid is gone"; continue 2; }

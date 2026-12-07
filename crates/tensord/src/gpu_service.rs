@@ -127,9 +127,6 @@ pub(crate) struct GpuConfig {
     /// graphs' replays.
     #[serde(default)]
     pub dev: bool,
-    /// A dev machine's `machine.speculate` (cl-1123 D): a dedicated one runs a loaded prediction ahead (`crate::speculate`).
-    #[serde(default)]
-    pub speculate: bool,
     /// Tests only: recorded GPU readings every call reads in place of its GPUs' own (`machine.gpu_samples`, cl-913).
     #[serde(default)]
     pub gpu_samples: Option<PathBuf>,
@@ -338,15 +335,25 @@ impl Plan {
             None => raw().map(|source| (source.manifest.clone(), source.components.clone())),
         }
     }
+    /// What slot `path` reads: its checkpoint and components (`selected`), then each LoRA its request stacks on it, whole (its adapter
+    /// view's, cl-1281): a slot's LoRAs are needed as its model is.
+    pub(crate) fn reads(&self, path: &str) -> Option<crate::access::Selected> {
+        let mut reads = vec![self.selected(path)?];
+        let view = self.slots.iter().find(|slot| slot.binding.model_binding_path == path).and_then(|slot| slot.view.as_ref());
+        reads.extend(view.into_iter().flat_map(|view| &view.selections).map(|lora| (lora.checkpoint.clone(), vec![])));
+        Some(reads)
+    }
     /// What a call of it loads (`access::Needs`, cl-1102): what it wants of its slots by its rules (`needs::wants`, cl-1103: every
     /// slot but an on-demand one and those the request's rules say it reads are needed, its raw weights too; its other on-demand
-    /// slots are extras, which a stage may read), as its checkpoints.
+    /// slots are extras, which a stage may read), as its checkpoints. A slot of a function it calls is that one's plan's
+    /// (`Runs::needs`).
     pub(crate) fn needs(&self, wants: &needs::Wants) -> crate::access::Needs {
-        let unresolved: Vec<&String> = wants.needed.iter().filter(|slot| self.selected(slot).is_none()).collect();
+        let own = format!("{}.models.", self.entrypoint);
+        let unresolved: Vec<&String> = wants.needed.iter().filter(|slot| slot.starts_with(&own) && self.selected(slot).is_none()).collect();
         if !unresolved.is_empty() {
             tracing::warn!("plan {}: no checkpoint here for {unresolved:?}, which its request needs", self.id);
         }
-        crate::access::Needs::of(needs::resolved(wants, |slot| self.selected(slot)))
+        crate::access::Needs::of(needs::resolved(wants, |slot| self.reads(slot)))
     }
     /// All its calls may read, on-demand slots too: what a `downloaded` warm set member holds,
     /// asked for by name, so its first call waits on no download (cl-790).
@@ -564,9 +571,6 @@ struct Session {
     launch: Launch,
     /// Its row of `Serving`: the manifests its constructions read.
     serving: u64,
-    /// Its TensorFS has varena v2, whose cores share each GPU through its ledger. An older one
-    /// is asked for nothing and asks for nothing: TensorD makes its room (`room_outside_ledger`).
-    ledger: bool,
     /// Why its Runtime serves its GPUs none of its native kernels, as its Start said (cl-913); empty: it does.
     kernels_absent: String,
     /// Whose call or predicted request it served last (`load_ahead`): another's model is never evicted for a guess.
@@ -1083,9 +1087,6 @@ struct Device {
     /// What its executors hold and ask for. They and it meet here without any wire.
     #[cfg(target_os = "linux")]
     ledger: Option<Arc<varena_ledger::Table>>,
-    /// Its own view of that ledger, for asks on behalf of an executor outside it.
-    #[cfg(target_os = "linux")]
-    asking: Option<Mutex<varena_ledger::Table>>,
     /// Open while it drove a display at the pool's start: its use is read for each request.
     display: Option<platform::gpu::Device>,
 }
@@ -1177,8 +1178,6 @@ impl Pool {
                 memory: memory::Gpu::create(entry, &config.inventory, config.gpu_memory_limit, &peaks, &notes).map(Arc::new),
                 #[cfg(target_os = "linux")]
                 ledger: open().map(Arc::new),
-                #[cfg(target_os = "linux")]
-                asking: open().map(Mutex::new),
                 display: memory::row(entry, &config.inventory)
                     .and_then(|row| platform::gpu::Device::open(&row.device_uuid).ok())
                     .filter(|device| device.display_active().unwrap_or(false))
@@ -1379,31 +1378,9 @@ impl Pool {
         let key = self.sessions.lock().unwrap().iter()
             .filter(|(_, session)| which(session))
             .filter(|(_, session)| !executor_births(&session.executor.birth, &session.followers).iter().any(|birth| askers.contains(&birth.pid)))
-            .min_by_key(|(_, session)| (session.loaded.keys().any(|key| warm.contains(key)), session.ledger, session.used))
+            .min_by_key(|(_, session)| (session.loaded.keys().any(|key| warm.contains(key)), session.used))
             .map(|(key, _)| key.clone());
         key.is_some_and(|key| self.end_session(&key))
-    }
-    /// Before an executor outside the ledger (`Session::ledger`) serves a call on `lane`, room for
-    /// it, as v1 made it: it sizes itself by what the driver has free, which no peer gives it.
-    /// Idle executors outside the ledger there end, since nothing else returns what they hold; for
-    /// a construction it has not loaded, idle ledger members too, whose contexts no ask returns
-    /// (v1 ended every idle neighbour for a first call); then every member left gives back what it
-    /// holds idle. Warm sets stay.
-    fn room_outside_ledger(&self, lane: std::ops::Range<usize>, loading: bool) {
-        let warm: std::collections::BTreeSet<String> = self.members.lock().unwrap().values().flatten()
-            .filter_map(|member| member.plan.as_ref().map(|plan| plan.construction.clone())).collect();
-        let keys: Vec<String> = self.sessions.lock().unwrap().iter()
-            .filter(|(_, s)| s.degree != 0 && s.start < lane.end && lane.start < s.start + s.degree as usize)
-            .filter(|(_, s)| (loading || !s.ledger) && !s.loaded.keys().any(|key| warm.contains(key)))
-            .map(|(key, _)| key.clone()).collect();
-        let ended = keys.iter().filter(|key| self.end_session(key)).count();
-        #[cfg(target_os = "linux")]
-        let given: u64 = self.devices[lane.clone()].iter().filter_map(|device| device.asking.as_ref())
-            .filter_map(|table| table.lock().unwrap().ask_all_idle(Instant::now() + std::time::Duration::from_secs(2))).sum();
-        #[cfg(not(target_os = "linux"))]
-        let given = 0;
-        self.notes.note(serde_json::json!({"event": "room_outside_ledger", "gpus": lane, "loading": loading,
-            "ended": ended, "given": given, "free": self.free(&lane)}));
     }
     /// The lane's least room now: each GPU's size less what its executors hold (their ledger), 0
     /// where the inventory doesn't name it. How `place` ranks lanes for a new executor; a reading
@@ -1449,6 +1426,75 @@ impl Pool {
         }
         self.ended(&plan, start);
         true
+    }
+
+    /// NCCL's collective startup allocates directly in CUDA. A cooperative allocation
+    /// can ask an idle tenant to trim, but this allocation cannot. Under the group's
+    /// existing call permit, retire idle contexts on its lane before creating any rank.
+    fn prepare_group_start(&self, engine: &Engine, id: &str, incoming: &Session) -> io::Result<()> {
+        let lane = incoming.lane();
+        loop {
+            let previous = {
+                let mut sessions = self.sessions.lock().unwrap();
+                let key = sessions.iter()
+                    .find(|(_, session)| session.lane().any(|device| lane.contains(&device)))
+                    .map(|(key, _)| key.clone());
+                key.and_then(|key| sessions.remove(&key))
+            };
+            let Some(previous) = previous else { break };
+            if !id.is_empty() {
+                say(engine, id, "freeing GPUs for the new group");
+            }
+            let (plan, start) = (previous.env.clone(), previous.start);
+            let births = executor_births(&previous.executor.birth, &previous.followers);
+            let pid = previous.executor.birth.pid;
+            let ended = previous.executor.terminate();
+            self.retire(&plan, start, &births);
+            self.idle_changed();
+            if let Err(error) = ended {
+                return Err(group_memory_held(format!("an idle executor on the group's GPUs could not exit: {error}")));
+            }
+            self.notes.note(serde_json::json!({"event": "group_start_retired_idle", "pid": pid, "gpus": lane}));
+        }
+
+        // On a dedicated lane, the driver must also have finished giving back its
+        // memory. Host PIDs in its accounting may be outside our PID namespace.
+        // A current family member can legitimately hold memory across a nested call.
+        if self.config.host.mode != HostMode::Dedicated {
+            return Ok(());
+        }
+        let other: Vec<_> = self.lanes.lock().unwrap().iter()
+            .filter(|(run, _)| run.as_str() != id)
+            .map(|(_, lane)| lane.clone())
+            .collect();
+        let check: Vec<_> = lane.filter(|index| !other.iter().any(|lane| lane.contains(index)))
+            .filter_map(|index| platform::gpu::Device::open(&self.devices[index].entry).ok().map(|device| (index, device)))
+            .collect();
+        let deadline = Instant::now() + EXIT_WAIT;
+        let mut waiting = false;
+        loop {
+            let epoch = engine.activity_epoch();
+            let busy = check.iter().find_map(|(index, device)| {
+                let reading = device.read().ok()?;
+                let used = reading.total.saturating_sub(reading.free);
+                (!reading.display && used > IDLE_USE).then_some((*index, used))
+            });
+            let Some((index, used)) = busy else { return Ok(()) };
+            if !id.is_empty() && engine.get(id)?.cancel_actor.is_some() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "canceled while waiting for GPU memory"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(group_memory_held(format!(
+                    "GPU {} still holds {:.1} GiB before the group could start",
+                    self.index(index), used as f64 / (1u64 << 30) as f64,
+                )));
+            }
+            if !id.is_empty() && !std::mem::replace(&mut waiting, true) {
+                say(engine, id, "waiting for GPU memory to be released");
+            }
+            engine.wait_activity(epoch, Some(remaining.min(std::time::Duration::from_millis(100))));
+        }
     }
     pub(crate) fn memo(&self) -> &crate::memo::Memo {
         &self.memo
@@ -2179,7 +2225,7 @@ impl Pool {
             return "its warm preparation was canceled";
         }
         if let (Ok("loaded" | "already loaded"), Level::Gpu | Level::Host) = (&result, level) {
-            result = self.map_member(engine, plan, start, member, preparation, &[]);
+            result = self.map_member(engine, plan, start, member, preparation, &[], false);
         }
         match result {
             Ok("loaded" | "already loaded" | "mapped") => "",
@@ -2194,11 +2240,11 @@ impl Pool {
     /// `level` (`gpu`, or `host` in RAM; Runtime places them), its on-demand ones `build` names built
     /// first (cl-1123): "mapped", or why not.
     fn map_member(&self, engine: &Arc<Engine>, plan: &Plan, start: usize, member: &Member,
-        preparation: Option<&Stoppable>, build: &[String]) -> io::Result<&'static str> {
+        preparation: Option<&Stoppable>, build: &[String], force: bool) -> io::Result<&'static str> {
         let level = member.level;
         let key = session_key(&plan.construction, start);
         let holds = self.levels.lock().unwrap().get(&key).map(|(_, level, _)| *level);
-        if holds == Some(level) && member.payload.is_none() && build.is_empty() {
+        if !force && holds == Some(level) && member.payload.is_none() && build.is_empty() {
             return Ok("mapped");
         }
         let Some(mut session) = self.sessions.lock().unwrap().remove(&session_key(&plan.executor, start)) else {
@@ -2230,7 +2276,7 @@ impl Pool {
         // dies. Repeating a keeper pass must never create a capture/OOM/crash loop.
         if member.payload.is_some() { *member.prepared.lock().unwrap() = Some(false); }
         let mut callbacks = Callbacks {
-            engine, id: preparation.map_or("", Stoppable::id), seen: Default::default(),
+            engine, pool: self, id: preparation.map_or("", Stoppable::id), seen: Default::default(),
             generation: &member.held.record, spool: None, caller: None, calls: None,
             formation: None, host: self.host.as_deref(),
         };
@@ -3040,11 +3086,10 @@ impl Pool {
         if plan.degree == 0 {
             if !admit()? { return Ok(false); }
             // Its widest in service, until its first call binds its lane at the width the machine's packing then gives it (cl-1187):
-            // what its calls prepared before that fit within. A speculative run (cl-1123 D) isn't packed: its narrowest, as before.
+            // what its calls prepared before that fit within.
             let widths = &record.invocation.widths;
-            let widest = widths.iter().copied().filter(|width| *width as usize <= self.serving_width()).max();
             let width = match record.invocation.gpus {
-                0 => (widest.filter(|_| !record.invocation.background))
+                0 => (widths.iter().copied().filter(|width| *width as usize <= self.serving_width()).max())
                     .or_else(|| widths.first().copied())
                     .unwrap_or_else(|| held.record.widest_group(self.serving_width()).min(1)) as usize,
                 gpus => gpus as usize,
@@ -3104,32 +3149,18 @@ impl Pool {
         // Count CPU output owners after this GPU slot is held. A prior call can return while
         // preparation resolves; it cannot turn a stale pre-placement count into a new grant.
         if !admit()? { return Ok(false); }
-        // A speculative run's call slots are given back the moment a real call wants them, not when it ends (cl-1123 D).
-        let speculative = record.submission.as_ref().is_some_and(|submission| crate::ahead::speculative(&submission.request_id));
-        let pool = permit.pool.clone();
-        let permit = Arc::new(Mutex::new(Some(permit)));
-        if speculative {
-            pool.speculation_dispatched(&record.id, &plan.construction, permit.clone());
-        }
-        let ours = pool.clone();
-        let dispatched = engine.dispatch_managed(&record.id, plan.degree, move |engine, id| {
+        engine.dispatch_managed(&record.id, plan.degree, move |engine, id| {
+            let pool = permit.pool.clone();
             let result = pool.run(&engine, &id, held, plan, start, calls.as_ref());
             // Session return and process detachment are already proven. CPU encoding uses
             // the existing managed worker after the next GPU call is allowed to start.
-            drop(permit.lock().unwrap().take());
-            if speculative {
-                pool.speculation_ended(&id);
-            }
+            drop(permit);
             let result = result.and_then(|post| post.map_or(Ok(()), |post| post.finish(&engine, &id)));
             if let Err(error) = &result { settle(&engine, &id, error)?; }
             if let Some(calls) = &calls { calls.ended(&id); }
             pool.keep_all(&engine);
             result
-        });
-        if speculative && !matches!(dispatched, Ok(true)) {
-            ours.speculation_ended(&record.id);
-        }
-        dispatched
+        })
     }
     /// The host watcher looks now (a nudge; the host's own events wake it too).
     fn nudge_host(&self) {
@@ -3767,6 +3798,7 @@ impl Pool {
         }
         let mut result = self.run_on(engine, id, held, plan, start, calls, &mut disposition);
         let lane = self.lanes.lock().unwrap().remove(id);
+        self.unstepped(id);
         if let (Ok(Some(post)), Some(lane)) = (&mut result, lane) {
             self.report_faults(lane, post);
         }
@@ -3937,12 +3969,7 @@ impl Pool {
         }
         // A shared executor's memoized stages are this run's project's, or the machine's for a run of none (cl-984).
         let mut session = session;
-        let submission = engine.get(id).ok().and_then(|record| record.submission);
-        // A speculative run's executor, which a real call's arrival tells to stop (cl-1123 D).
-        if submission.as_ref().is_some_and(|submission| crate::ahead::speculative(&submission.request_id)) {
-            self.speculation_executor(id, session.executor.line());
-        }
-        let actor = submission.map(|s| s.actor).unwrap_or_default();
+        let actor = engine.get(id).ok().and_then(|record| record.submission).map(|s| s.actor).unwrap_or_default();
         session.user = Some((actor, private.as_ref().map(|scope| scope.project_id.clone())));
         session.executor.keep_memo(match &private { Some(scope) => self.memo_for_private(scope)?, None => self.memo.clone() });
         // A development Runtime build is named by its build, not only its version.
@@ -4101,12 +4128,10 @@ impl Pool {
             serving: self.serving.clone(),
             id,
         });
-        let ledger = in_ledger(&executor.hello.tensorfs_version);
         Ok(Session {
             // An executor of a project's own local code (its generation in the project) ends with the project's files
             // (`close_private_namespace`).
             private_project: crate::private_io::project_of(&held.record.python),
-            ledger,
             env: plan.executor.clone(),
             start,
             generation: plan.generation.clone(),
@@ -4143,14 +4168,16 @@ impl Pool {
         cold: Option<tensorfs::fetch::Starting>,
     ) -> io::Result<Option<Postprocess>> {
         let (start, degree) = (session.start, plan.degree);
+        // Weightless plans hold their GPUs in one process without forming a group.
+        let ranks = if plan.slots.is_empty() { 1 } else { degree.max(1) };
+        if !session.started && ranks > 1 {
+            self.prepare_group_start(engine, id, session)?;
+        }
         let construction = plan.construction.clone();
         // Live before what it let go is read: a release after this refuses its construction (tfs-303).
         let _live = self.live(session.executor.birth.pid, &construction);
         self.released(session);
         let gpus = self.lane(start, degree)?;
-        if !session.ledger && degree > 0 {
-            self.room_outside_ledger(session.lane(), !session.loaded.contains_key(&construction));
-        }
         // Its GPUs' readings (recorded ones, under `machine.gpu_samples`): one slowed most of its load (heat, a host's power limit) warns as it goes.
         let samples = self.config.gpu_samples.as_deref().and_then(crate::slowed::samples);
         let replayed = samples.is_some();
@@ -4174,12 +4201,10 @@ impl Pool {
             true => io::Error::other(Undelivered(format!("retained executor cannot prepare this request before entry: {error}"))),
             false => error,
         };
-        // A group runs one rank per GPU; a plan that constructs nothing holds its GPUs in one
-        // process (the Runtime refuses a group without constructed models).
-        let ranks = if plan.slots.is_empty() { 1 } else { degree.max(1) };
         let lane = self.lane_devices(start, degree)?;
         let mut callbacks = Callbacks {
             engine,
+            pool: self,
             id,
             seen: Default::default(),
             generation: &held.record,
@@ -4345,7 +4370,7 @@ impl Pool {
             )
         {
             // Canceled while it waited for its attention kernel's compile (Runtime 0.23.4).
-            if prepared.terminal == "canceled" && (engine.get(id)?.cancel_actor.is_some() || crate::ahead::speculative(&engine.caller_id(id))) {
+            if prepared.terminal == "canceled" && engine.get(id)?.cancel_actor.is_some() {
                 defer_completion(engine, id, &session.executor.birth, &session.followers, Outcome::Canceled)?;
                 return Ok(None);
             }
@@ -4419,6 +4444,7 @@ impl Pool {
         let stoppable = session.followers.is_empty().then(|| session.executor.stoppable(id));
         engine.watch_previews(id, session.executor.previews(id));
         engine.notify_activity(); // Queued work may have arrived before this executor became ready.
+        self.invoked(id);
         let reply = session.executor.command(
             &Command::Invoke(Box::new(Invoke {
                 tensorfs: calls.and_then(|calls| calls.tensorfs(id)),
@@ -4530,8 +4556,7 @@ impl Pool {
                         Outcome::Failed(Failure::custody(&error.to_string())))?,
                 }
             }
-            // A speculative run told to stop (cl-1123 D) ends canceled, its executor kept.
-            "canceled" if engine.get(id)?.cancel_actor.is_some() || crate::ahead::speculative(&engine.caller_id(id)) => {
+            "canceled" if engine.get(id)?.cancel_actor.is_some() => {
                 defer_completion(engine, id, &session.executor.birth, &session.followers, Outcome::Canceled)?;
             }
             _ => {
@@ -4579,13 +4604,6 @@ impl Pool {
 /// interpreter's own Runtime; its builders inherit that path.
 const RUNTIME_FIRST: &str = "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); \
     runpy.run_module('cozy_runtime.internal.machine_kernels', run_name='__main__')";
-
-/// Whether an executor of TensorFS `version` shares its GPUs through their ledgers: varena v2,
-/// TensorFS 0.21 on. One that names none is taken as current.
-fn in_ledger(version: &str) -> bool {
-    use std::str::FromStr;
-    pep440_rs::Version::from_str(version).map_or(true, |version| version.release() >= &[0, 21][..])
-}
 
 /// A Runtime wheel's importable tree, unpacked once per wheel digest under `into`.
 fn unpack_runtime(wheel: &Path, into: &Path) -> io::Result<PathBuf> {
@@ -5176,6 +5194,10 @@ struct Refused {
     code: String,
     detail: String,
 }
+
+fn group_memory_held(detail: String) -> io::Error {
+    io::Error::other(Refused { code: "gpu_lost".into(), detail })
+}
 impl std::fmt::Display for Refused {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{}: {}", self.code, self.detail)
@@ -5207,10 +5229,15 @@ pub(crate) fn record_measurements(engine: &Engine, id: &str, plan: &Plan, reply:
     let run = engine.get(id).ok();
     // What the machine had of its weights and what it fetched for it (`journal::Account`, cl-1102).
     let weights = run.as_ref().and_then(|run| run.needs);
+    // Its size by its function's own variables (cl-1286): what `cozy package benchmarks` makes its row's request of.
+    let size = run.as_ref().and_then(|run| run.size.clone());
     let software = run.and_then(|run| run.executor.map(|executor| executor.software(run.attempt)));
     let mut measurements = measured(plan, reply, software, call_memory(reply, driver));
     if let Some(weights) = weights {
         measurements["weights"] = serde_json::json!(weights);
+    }
+    if let Some(size) = size {
+        measurements["size"] = serde_json::json!(size);
     }
     let recorded = serde_json::to_vec(&measurements)
         .map_err(io::Error::other)
@@ -5298,6 +5325,7 @@ impl Formation {
 
 struct Callbacks<'a> {
     engine: &'a Arc<Engine>,
+    pool: &'a Pool,
     id: &'a str,
     seen: crate::calls::Seen,
     /// The environment the executor runs: its App's declarations name the products it publishes.
@@ -5338,7 +5366,7 @@ impl Services for Callbacks<'_> {
             }
             return;
         }
-        crate::calls::observe(self.engine, self.id, &mut self.seen, frame, self.caller);
+        crate::calls::observe(self.engine, self.pool, self.id, &mut self.seen, frame, self.caller);
     }
     fn request(
         &mut self,

@@ -18,6 +18,7 @@ parse "$@"
 . "$(dirname "$0")/lifetime.sh"
 . "$(dirname "$0")/asleep.sh"
 . "$(dirname "$0")/lines.sh"
+. "$(dirname "$0")/estimate.sh"
 . "$(dirname "$0")/ondemand.sh"
 . "$(dirname "$0")/disk.sh"
 . "$(dirname "$0")/control.sh"
@@ -36,7 +37,6 @@ parse "$@"
 . "$(dirname "$0")/coming.sh"
 . "$(dirname "$0")/slow.sh"
 . "$(dirname "$0")/oldtakes.sh"
-. "$(dirname "$0")/hardcut.sh"
 . "$(dirname "$0")/selfupdate.sh"
 . "$(dirname "$0")/idle.sh"
 . "$(dirname "$0")/plan.sh"
@@ -63,8 +63,11 @@ parse "$@"
 . "$(dirname "$0")/llm.sh"
 . "$(dirname "$0")/hubdown.sh"
 . "$(dirname "$0")/overhead.sh"
+. "$(dirname "$0")/walheld.sh"
+. "$(dirname "$0")/installfail.sh"
 . "$(dirname "$0")/grants.sh"
 . "$(dirname "$0")/heldmemo.sh"
+. "$(dirname "$0")/benchfields.sh"
 
 # This proof owns its foreground Calcifer. Keep it out of the ordinary raw-log/body
 # collectors and never emit its private CLI data.
@@ -99,7 +102,7 @@ step doctor; cozy --json doctor > "$OUT/doctor.json" || check "cozy doctor is no
 # web_serves reads what the gate costs from Calcifer's Server-Timing, which it sends only with its diagnostics on (cl-985); coming keeps
 # its project's walk log (.vault-calcifer/diagnostics/walk.log) with them on, and so does a failed web cell (fixtures.js `leftovers`):
 # without them a web lane's artifact held nothing of what Calcifer planned or installed (account-rent, e2e 44011938933).
-case $SHARD in projectvault | projectvault-static | prefetch | projectvault-unstarted | projectvault-lock-hung | plan | plan-resent | stuck | coming | thumbs | disk-room) calcifer_diagnostics ;; *) [[ " $(echo $parts) " != *" web_serves "* && " $(echo $parts) " != *" web_lane "* && " $(echo $parts) " != *" web_alone "* ]] || calcifer_diagnostics ;; esac
+case $SHARD in projectvault | projectvault-static | prefetch | projectvault-unstarted | projectvault-lock-hung | plan | plan-resent | queue | stuck | coming | thumbs | disk-room) calcifer_diagnostics ;; *) [[ " $(echo $parts) " != *" web_serves "* && " $(echo $parts) " != *" web_lane "* && " $(echo $parts) " != *" web_alone "* ]] || calcifer_diagnostics ;; esac
 }
 
 # A vault failure names its reason, and web_serves reads the gate's Server-Timing: Calcifer started again with config.toml's
@@ -200,6 +203,19 @@ if cell ratio-unknown "$ratio" "prompt=ratio $RANDOM" negative_prompt=blurry gui
       || check "ratio-unknown: $field, which it doesn't take, isn't said"
   done
 fi
+}
+
+# An observation keeps eight fields (xs-220, hack audit runtime #12; xs-142): a row with more keeps its first eight and says, in a
+# warn log row, which it dropped, never cutting them silently; once for its name, however often it is logged.
+observation_cap() {
+step "an observation past its field cap says which fields it dropped"
+cell observed-cap "$here/script/observed.py" times:=3 || return 0
+local logs='[inputs | select(.type? == "run.log")]'
+grep '^{' "$OUT/observed-cap.ndjson" | jq -en "$logs | any(.text | startswith(\"many fields field_0=0\"))" > /dev/null \
+  || { check "observed-cap: its log row isn't in the run's lines"; return 0; }
+grep '^{' "$OUT/observed-cap.ndjson" | jq -en "$logs | map(select((.level == \"warn\" or .level == \"warning\")
+    and (.text | startswith(\"many fields: 10 fields, past the 8 a row keeps\")) and (.text | contains(\"dropped=field_8,field_9\")))) | length == 1" > /dev/null \
+  || check "observed-cap: not exactly one warn line naming the dropped fields for its three rows: $(grep '^{' "$OUT/observed-cap.ndjson" | jq -cn "$logs | map({level, text})" | head -c 600)"
 }
 
 # An on-demand model slot whose model the Hub doesn't have (xs-186): a request that never reads it completes, and one that
@@ -491,25 +507,31 @@ in_project "$RUN_PROJECT" --json package uninstall local/one_script --on local >
 # The web suite's lanes (cl-973), each a job of its own with its own Calcifer: their cells at once (web.sh's web_suite), balanced by
 # measured time, longest first, one cell a line. A cell is web/<cell>.spec.js; its line is uncommented once it's written.
 WEB_1=(
+  picture-pending
   video
   render
   upload
   mention
   box-actions
   timeline
+  timeline-fields
   open
   gone
   references
   previews
+  preview-pending
   play-link
   update
   spacing
   turbo-kept
   windows
   unchanged
+  cut-again
 )
 WEB_2=(
+  focus-controls
   fields
+  timed-list
   layout
   type
   live
@@ -528,11 +550,15 @@ WEB_2=(
   swap-words
   playback
   steady-face
+  rule-loras
+  shape-names
 )
 WEB_3=(
   focus
   focus-original
+  tool-words
   create
+  create-tools
   project-name
   takes
   unseen
@@ -552,10 +578,12 @@ WEB_3=(
   hints
   focus-return
   focus-no-poster
+  next-take-self
 )
 # The path of a computer with no GPU: the canvas in 2D (cl-1048), for the core cells (web.sh's lane `2d`; coordinator, 11-16).
 WEB_2D=(
   create
+  create-tools
   move
   open
   type
@@ -564,11 +592,16 @@ WEB_2D=(
   resize
   nogpu
 )
+# Many videos playing at once, reading this runner's sockets: the job to itself, Chrome then Firefox, one at a time (web.sh's lane `media`).
+WEB_MEDIA=(
+  pieces
+)
 # The `@engines` cells in Firefox, and the vault (`@vault`), which needs the filesystem driver.
 WEB_ENGINES=(
   upload
   type
   create
+  create-tools
   move
   open
   vault
@@ -582,6 +615,7 @@ WEB_ENGINES=(
 # What stops, restarts or re-points Calcifer, or needs the job to itself (`@solo`), one at a time, with the filesystem driver.
 WEB_SOLO=(
   open
+  preview-reconnect
   machine-details
   gpu-gauges
   account-rent
@@ -595,6 +629,8 @@ WEB_SOLO=(
   p-code-only
   stop
   focus-fade
+  tools-told
+  vault-load
 )
 # The timing and memory cells, `@solo`, in 2D: a runner's software GL drawing the WebGL path with MSAA is no computer's path, and the 2D
 # path is a computer with no GPU's (aa315b64, 11-16: large in 2D found a 1.1 MB-a-cycle heap leak).
@@ -602,17 +638,15 @@ WEB_2D_SOLO=(
   large
   opens
 )
-# macOS and Windows (the nightly): the `@engines` cells, WebKit's too on a Mac, layout, and what the old native cells durable, see and undo
-# checked (instant, canvas-nav, delete-undo), and opens on a Mac's real GL (Windows skips it).
+# macOS and Windows (the nightly): the `@engines` cells, WebKit's too on a Mac, and what the old native cells durable, see and undo
+# checked (instant, canvas-nav, delete-undo), and opens on a Mac's real GL (Windows skips it). Their Hub has no packages (th-412: no
+# machine there can publish a default's model), so layout, type and create, which list its tools, run on Linux alone (WEB_2, WEB_3).
 WEB_NATIVE=(
   opens
-  layout
   # offline: its step 5 renders on local, which macOS and Windows don't run (lib.sh's LOCAL)
   canvas-nav
   instant
   upload
-  type
-  create
   delete-undo
   move
   open
@@ -645,8 +679,11 @@ case $SHARD in
     first_run
     llm_write
     llm_stream
+    llm_caption
     responses_sdk
     llm_cli_words
+    llm_sampling
+    llm_think_schema
     run_overhead
     previews
     second_executor
@@ -657,6 +694,7 @@ case $SHARD in
     uninstall_on
     component_models
     lora_reads
+    lora_metadata
     lora_slot
     ltx_lora
     ltx_msr
@@ -678,9 +716,11 @@ case $SHARD in
     own_references
     lane_fit
     no_descriptions
+    pickup_grid
     choice_clamp
     orbit_angles
     old_runtime
+    bench_fields
     hostile_media
     egress
     token_scope
@@ -723,13 +763,18 @@ case $SHARD in
     describe
     first_run
     given_file
+    given_take
     llm_write
     llm_stream
+    llm_caption
     responses_sdk
     llm_cli_words
+    llm_sampling
+    llm_think_schema
     run_overhead
     previews
     run_flags
+    describe_inputs
     run_playback
     hub_away
     lock_refresh
@@ -738,6 +783,8 @@ case $SHARD in
   " ;;
   # A warm run's time outside its compute (cl-1172), alone.
   overhead) parts="run_overhead logs" ;;
+  # An observation past its field cap says which fields it dropped (xs-220, hack audit runtime #12), alone.
+  observation-cap) parts="observation_cap logs" ;;
   executors) parts="
     second_executor
     lifetime
@@ -757,6 +804,10 @@ case $SHARD in
   local-wake) parts="local_wake_update logs" ;;
   # A machine's install, download and run lines, three jobs queued on it cold (cl-905): by dispatch, as BiRefNet runs minutes.
   lines) parts="machine_lines logs" ;;
+  # A request's size by its function's own variables, in its plan and its run's record; a broken one refused (cl-1286).
+  estimate) parts="estimate_plan estimate_scaled logs" ;;
+  # A benchmarks.json field this cozy doesn't read warns and publishes (cl-1279), alone.
+  bench-fields) parts="bench_fields logs" ;;
   # Status answers while the journal's commits wait for the disk (cl-1202): about 3 min.
   answers) parts="answers_while_committing logs" ;;
   # A run repeated on another computer's machine is answered from its held memo (cl-1225): a stand-in, three runs.
@@ -790,10 +841,14 @@ case $SHARD in
   slow-link) parts="slow_link logs" ;;
   # A LoRA naming no slot on the slot that takes LoRAs (cl-1241), by dispatch.
   lora-slot) parts="lora_slot logs" ;;
+  # A LoRA upload's trigger and strength, from its source, its uploader or else none and 1.0 (cl-1287), by dispatch.
+  lora-metadata) parts="lora_metadata logs" ;;
   # A model's weights alone through the 60 Mbit link, timed, with the streams the ramp settled at (th-378).
   ondemand-ramp) parts="ondemand_ramp logs" ;;
   # What a request with two prompt enhancers fetches, and when (cl-1101): the one its function's rule names (cl-1103).
   ondemand-enhancers) parts="ondemand_enhancers logs" ;;
+  # An install's failure judged from the machine's own facts: another architecture's lock, a host that doesn't answer, a full disk (xs-220).
+  install-failures) parts="install_failures logs" ;;
   # A small disk full of idle models' weights makes room for the next runs' (tfs-150).
   disk) parts="disk_full logs" ;;
   # A machine's GPU use followed across its restart and update, never refused for it (cl-1117).
@@ -820,15 +875,21 @@ case $SHARD in
   plan-resent) parts="plan_resent logs" ;;
   # A capability redemption the Hub never answers: each attempt said, then an anonymous read (cl-1189). Its own shard for a dispatch.
   grants) parts="grant_silent logs" ;;
+  # A project's upload right after its run, under a capability no read redeemed yet (cl-1083's quantize outside; 44636417703: its
+  # renewal never found the project's run, so a late first look ended it unredeemed). Its own shard, dispatched as many times as asked.
+  quantize-outside) parts="quantize_outside logs" ;;
   # A busy machine's runs ahead in its quote, replayed on two stand-ins that say only their Status (cl-1107): a few minutes.
-  queue) parts="plan_queue logs" ;;
+  # A machine with an estimate wins over one with none, and with none anywhere a job is still placed, its time unknown (cl-1279).
+  queue) parts="plan_queue plan_unknown logs" ;;
   # A box's tool gets its machine ready before Render (cl-1104): a guess switched, a request sent meanwhile, a box deleted; two boxes
   # of one function quoted each by its own checkpoint; a guess moved when its machine's load changes; on a short disk a guess
   # evicts nothing, goes first, says so and comes again, and its install gives the line to a run's; local code is carried to a fresh
   # machine, which its box then says is ready; a failed guess is tried again or says why it stays failed; an encrypted project's
   # draft doesn't go ahead to a computer added by address, a plain one's does, nor is its job waiting on one machine prepared there
-  # (cl-1123).
-  prefetch) parts="prefetch_switch prefetch_ready prefetch_quoted prefetch_yields prefetch_load prefetch_local prefetch_disk prefetch_retry prefetch_sealed prefetch_sealed_demand logs" ;;
+  # (cl-1123); of two boxes guessed onto one machine, the one edited last downloads first (cl-1278).
+  prefetch) parts="prefetch_switch prefetch_ready prefetch_quoted prefetch_yields prefetch_load prefetch_local prefetch_gpuless prefetch_disk prefetch_retry prefetch_order prefetch_sealed prefetch_sealed_demand logs" ;;
+  # The box edited last downloading first (cl-1278), alone.
+  prefetch-order) parts="prefetch_order logs" ;;
   # A failed guess tried again or saying why it stays failed, and a guess's install on the machine's activity (cl-1104), alone.
   prefetch-retry) parts="prefetch_retry logs" ;;
   entrypoints) parts="entrypoints open_outside hint_commands" ;;
@@ -842,6 +903,7 @@ case $SHARD in
     uninstall_on
     component_models
     lora_reads
+    lora_metadata
     lora_slot
     ltx_lora
     ltx_msr
@@ -856,9 +918,11 @@ case $SHARD in
     own_references
     lane_fit
     no_descriptions
+    pickup_grid
     choice_clamp
     orbit_angles
     old_runtime
+    bench_fields
     hostile_media
     egress
     token_scope
@@ -919,6 +983,7 @@ case $SHARD in
   web-2) web_cells=(${WEB_2[@]+"${WEB_2[@]}"}); parts="web_lane logs" ;;
   web-3) web_cells=(${WEB_3[@]+"${WEB_3[@]}"}); parts="web_lane logs" ;;
   web-engines) web_cells=(${WEB_ENGINES[@]+"${WEB_ENGINES[@]}"}); parts="web_lane logs" ;;
+  web-media) web_cells=(${WEB_MEDIA[@]+"${WEB_MEDIA[@]}"}); parts="web_lane logs" ;;
   web-solo) web_cells=(${WEB_SOLO[@]+"${WEB_SOLO[@]}"}); parts="web_lane logs" ;;
   web-2d) export WEB_RENDERER=2d; web_cells=(${WEB_2D[@]+"${WEB_2D[@]}"}); parts="web_lane logs" ;;
   web-2d-solo) export WEB_RENDERER=2d; web_cells=(${WEB_2D_SOLO[@]+"${WEB_2D_SOLO[@]}"}); parts="web_lane logs" ;;
@@ -940,6 +1005,7 @@ case $SHARD in
     script_package
     one_name_two_paths
     image_ratio
+    observation_cap
     lazy_slots
     run_follow
     time_left
@@ -1016,7 +1082,6 @@ case $SHARD in
     project_traces
     open_unlocks
     projectvault
-    hard_cut
     vault_leftovers
     kept_latents
     export_gone
@@ -1026,8 +1091,11 @@ case $SHARD in
     vault_reattach
     vault_unstarted
     lock_hung
+    wal_held
     logs
   " ;;
+  # A lock while a reader outside TensorD holds the machine journal says so (xs-220), alone. Named projectvault-* for its driver.
+  projectvault-wal) parts="wal_held logs" ;;
   # A run on local after a lock that ended one, a run and a lock, attaches (cl-1082), alone. Named projectvault-* for its driver.
   projectvault-reattach) parts="vault_reattach logs" ;;
   # A run its machine hasn't begun never holds a vault past its maximum (cl-1082), alone.
@@ -1056,9 +1124,6 @@ case $SHARD in
   # A lock passing over a release no rental can install (cl-1011).
   lock-platforms) parts="lock_platforms logs" ;;
   # The legacy hard cut on a home 0.25.0 made and used, and on its store fenced as a 0.26 RC's (cl-1003).
-  hardcut) parts="hard_cut logs" ;;
-  hardcut-v8) export CUT_FROM=8; parts="hard_cut logs" ;;
-  hardcut-scale) parts="hard_cut_scale logs" ;;
   # A project an earlier import left with runs pending custody (Paul's lab) takes new work (cl-1003).
   projectdb-remote-custody) parts="db_remote_custody logs" ;;
   # A 5,000-box project of schema 3 opened here: migrated with nothing lost, its rows read (cl-885).
@@ -1107,6 +1172,7 @@ case $SHARD in
     queued_elsewhere
     run_on_new
     rental_quote
+    render_on_new
     logs
   " ;;
   # Stops, restarts, updates and starts past a TensorD that can't exit, and a start that hangs, then a rental's own end against a
@@ -1122,6 +1188,12 @@ case $SHARD in
   typed-calls) parts="typed_calls logs" ;;
   # A run's own file at a box-shaped input, its first use and again (cl-1183).
   given-file) parts="given_file logs" ;;
+  # A plain video file as a pickup's take and as a take to redo, with its latents (cl-1317).
+  given-take) parts="given_take logs" ;;
+  # `cozy run <fn> --describe` with inputs runs nothing (cl-1317).
+  describe-inputs) parts="describe_inputs logs" ;;
+  # A pickup lands on its function's frame grid: H3's and LTX's generate through the binder (cl-1317).
+  pickup-grid) parts="pickup_grid logs" ;;
   # A job waits for a rental on its way that finishes it sooner (cl-915), by hand: about 15 min.
   coming) parts="coming_machine logs" ;;
   # `cozy update`, its own runner, as it replaces this computer's cozy: a newer release offered at a terminal (cl-1069), the Latest

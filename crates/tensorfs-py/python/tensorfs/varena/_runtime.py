@@ -7,15 +7,31 @@ Applications use the canonical tensorfs.varena Gpu interface.
 
 from __future__ import annotations
 
+import operator
+import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from .. import _ext
-from ._facts import CacheOwnerFacts, DeviceStats, PagesStats, PhaseControllerFacts, PlanFacts
+from ._facts import (
+    CacheOwnerFacts,
+    CacheStats,
+    DeviceStats,
+    HostAddressing,
+    HostCacheStats,
+    PagesStats,
+    PhaseControllerFacts,
+    PlanFacts,
+)
+from .sources import dtype_descriptor
+
 if TYPE_CHECKING:
+    import torch
     from torch import Tensor
     from typing_extensions import Buffer, CapsuleType
+
+    from .._ext import RowRead
 
 
 def activate(device: int, *, shared: bool) -> None:
@@ -25,15 +41,31 @@ def activate(device: int, *, shared: bool) -> None:
     _ext._varena_activate(device, shared)
 
 
+def host_room() -> int:
+    """What more this process may hold in host RAM: the room the machine's one host admission asks
+    against (the tightest limit on this process's path less every executor's holdings and the
+    headroom). Negative: over it. Unbounded (2**63 - 1) where the figures are unreadable, as the
+    admission then refuses nothing. A CPU executor's weights draw on it."""
+    return _ext._varena_host_room()
+
+
 def poisoned() -> str | None:
     """Why native state can no longer be trusted, if it can't. Opens nothing."""
     return _ext._varena_poisoned()
 
 
-def request_boundary(device: int, *, begin: bool) -> None:
+def request_boundary(device: int, *, begin: bool, work: str | None = None, completed: bool = False) -> None:
     """A request started or ended here: orders who donates first, and the first to begin is a phase
-    boundary. Never fails."""
-    _ext._varena_request_boundary(device, begin)
+    boundary. `work` names the call's code path (its function and the inputs it gave), whose first
+    run in a process keeps room for the libraries it loads; an ending request says whether it `completed`, and only then teaches what that
+    run grew. Never fails."""
+    _ext._varena_request_boundary(device, begin, work, completed)
+
+
+def make_driver_room(device: int) -> bool:
+    """A library's or the driver's own allocation was refused: frees what is idle and finished on the
+    card for the driver, with no wait. True if anything came free, and the op may run once more."""
+    return _ext._varena_make_driver_room(device)
 
 
 def bind_torch_allocator() -> None:
@@ -105,8 +137,97 @@ class Device:
         model component it belongs to; its small regions share pages (cr-317)."""
         return Region(self._native.region(bytes, source._native, set))
 
+    def cache(self, reserve: int, shrink: Callable[[int], bool] | None = None) -> Cache:
+        """A Cache of `reserve` bytes of this GPU's address space, nothing mapped (`Cache`)."""
+        return Cache(self, reserve, shrink)
+
+    def fits(self, regions: Sequence[Region], more: int = 0) -> None:
+        """Raises `Exhausted`, with nothing mapped, when `regions` and `more` bytes held beside them
+        not in a Region yet could never be held at once: more than the card or its cap less this
+        process's live working memory and other uses' pins. A binding asks before it fills."""
+        self._native.fits([region._native for region in regions], more)
+
     def stats(self) -> DeviceStats:
         return self._native.stats()
+
+
+#: every Cache not yet closed (`cache_ranges`)
+_CACHES: weakref.WeakSet[Cache] = weakref.WeakSet()
+
+
+class Cache:
+    """A reserved range of a GPU's address space whose owner maps and unmaps exact pages: where an
+    engine keeps what it writes and reads every step (K/V, state). `base` never changes, so a CUDA
+    graph may hold addresses inside it. The core never picks a page to drop: short of memory it
+    asks `shrink(requested_bytes)`, on its own worker thread with the GIL, which releases what it
+    chooses (claiming its own locks without blocking) and returns False to decline. Only completed
+    releases count as memory. The Cache keeps `shrink`; the core holds it weakly."""
+
+    def __init__(
+        self, device: Device, reserve: int, shrink: Callable[[int], bool] | None = None
+    ) -> None:
+        self._shrink = shrink
+        self._native = _ext._VarenaCache(device._native, reserve, shrink)
+        self.device = device.device
+        _CACHES.add(self)
+
+    @property
+    def base(self) -> int:
+        return self._native.base
+
+    @property
+    def granularity(self) -> int:
+        """The page size: every `commit` and `release` is whole pages at a page offset."""
+        return self._native.granularity
+
+    @property
+    def reserved_bytes(self) -> int:
+        return self._native.reserved_bytes
+
+    def commit(self, offset: int, bytes: int) -> None:
+        """Map `bytes` at `offset`, none of it mapped before: all or none. Short of room the core
+        reclaims in its one order first; a refusal (torch's out-of-memory type) leaves the pages
+        mapped before it as they were."""
+        self._native.commit(offset, bytes)
+
+    def release(self, offset: int, bytes: int, stream: int) -> None:
+        """Give `bytes` at `offset` back, every reader and writer of them joined into `stream`
+        (`torch.cuda.Stream.cuda_stream`). They are memory again once `stream` passes this point."""
+        self._native.release(offset, bytes, stream)
+
+    def tensor(
+        self, dtype: str | torch.dtype, shape: Sequence[int], byte_offset: int = 0
+    ) -> Tensor:
+        """A tensor of `shape` at `byte_offset`, anywhere in the reservation. It owns no page: read
+        and write only what is committed (a kernel that touches a page that isn't faults the
+        device). The Cache cannot close while one is alive."""
+        from torch.utils.dlpack import from_dlpack
+
+        code, bits, _ = dtype_descriptor(dtype)
+        dims = [operator.index(value) for value in shape]
+        view: Tensor = from_dlpack(self._native.dlpack(code, bits, dims, operator.index(byte_offset)))
+        return view
+
+    def stats(self) -> CacheStats:
+        """Its bytes by state, completed releases collected first."""
+        return self._native.stats()
+
+    def close(self) -> None:
+        """Return the address space. Refused, changing nothing, while a page is live or its release
+        hasn't passed, while a tensor of it is alive, and from its own shrink callback."""
+        self._native.close()
+        _CACHES.discard(self)
+
+
+def cache_ranges(device: int) -> list[tuple[int, int, Cache]]:
+    """Each open Cache's reservation on `device` as (first address, end, Cache), by address: what
+    an observer of device writes classes as an owner's state, not working memory."""
+    rows = [
+        (cache.base, cache.base + cache.reserved_bytes, cache)
+        for cache in list(_CACHES)
+        if cache.device == device
+    ]
+    return sorted(rows, key=lambda row: row[0])
 
 
 class Plan:
@@ -150,13 +271,10 @@ class PhaseController:
 class Pages:
     """One GPU's host tier: weight pages in pinned host RAM, which TensorFS alone manages."""
 
-    def __init__(
-        self, device: int, *, cap: int | None = None, shared: bool = False, headroom: int | None = None
-    ) -> None:
+    def __init__(self, device: int, *, cap: int | None = None, shared: bool = False) -> None:
         """The tier sizes itself from the host and shares it through the host's ledger page.
         `cap`: at most this many bytes (default half of physical memory). `shared`: a person's
-        computer, where nothing pins while it stalls. `headroom` is an older Runtime's, unread."""
-        del headroom
+        computer, where nothing pins while it stalls."""
         self._native = _ext._VarenaPages(device, cap, shared)
 
     def pending(self) -> bool:
@@ -170,6 +288,11 @@ class Pages:
     def forget(self, set: str | None = None) -> None:
         """`set`'s pages go, or every page."""
         self._native.forget(set)
+
+    def flush(self) -> None:
+        """Waits until every derived page sent to disk is written there (`tensorfs::derived`): what a
+        merge made ahead reaches the OS's temporary storage before the tier lets its pages go."""
+        self._native.flush()
 
     def request_ended(self) -> None:
         self._native.request_ended()
@@ -191,12 +314,89 @@ class Pages:
         native = self._native.staging(bytes)
         return None if native is None else Staging(native)
 
+    def cache(self, reserve: int) -> HostCache:
+        """A HostCache of `reserve` bytes of host address space for this GPU, nothing mapped.
+        Raises, in one line, where `host_addressing` says the device takes no mapped registration."""
+        return HostCache(self, reserve)
+
     def drain(self) -> list[tuple[str, int, int, str, bool, int, float]]:
         """The fills since the last call: (set, block, bytes, origin, ahead, ns, unix ms)."""
         return self._native.drain()
 
     def stats(self) -> PagesStats:
         return self._native.stats()
+
+
+def host_addressing(device: int) -> HostAddressing:
+    """What `device` answers about reading registered host memory in place: its attribute
+    (`CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM`), whether a page registered
+    with the device-map flag sits at its own address there, the driver's refusal where a call was
+    refused; `supported` (a device-mapped registration is taken: a HostCache exists, and a copy
+    from it may run inside a graph's conditional body), with `why` when it isn't; and `in_place`
+    (a kernel may also read it at its host addresses: `HostCache.tensor`)."""
+    return _ext._varena_host_cache_probe(device)
+
+
+class HostCache:
+    """Where an engine keeps the K/V a card can't hold: a reserved range of host address space
+    whose owner maps and unmaps whole windows (`granularity`). A mapped window is pinned host
+    memory registered for the device, so a copy from it is one transfer, inside a graph's
+    conditional body too; where `host_addressing` says `in_place`, a kernel also reads it at the
+    same address. Its bytes count against the GPU's host tier while mapped. `base` never changes.
+    Nothing is page-locked until a window is committed."""
+
+    def __init__(self, pages: Pages, reserve: int) -> None:
+        self._native = _ext._VarenaHostCache(pages._native, reserve)
+
+    @property
+    def base(self) -> int:
+        return self._native.base
+
+    @property
+    def granularity(self) -> int:
+        """The window size: every `commit` and `release` is whole windows at a window offset."""
+        return self._native.granularity
+
+    @property
+    def reserved_bytes(self) -> int:
+        return self._native.reserved_bytes
+
+    def commit(self, offset: int, bytes: int) -> bool:
+        """Map `bytes` at `offset`, none of it mapped before: all or none. False: the host has no
+        room for them now (the tier's rule), and nothing was mapped."""
+        return self._native.commit(offset, bytes)
+
+    def release(self, offset: int, bytes: int) -> None:
+        """Give `bytes` at `offset` back: mapped windows nothing queued after this call reads or
+        writes. It waits for the device's queued work."""
+        self._native.release(offset, bytes)
+
+    def tensor(self, dtype: str | torch.dtype, shape: Sequence[int], byte_offset: int = 0) -> Tensor:
+        """A CUDA tensor of `shape` at `byte_offset`, anywhere in the reservation, as the device
+        addresses it: a kernel given it reads host memory in place. Touch only mapped windows."""
+        return self._view(dtype, shape, byte_offset, host=False)
+
+    def host(self, dtype: str | torch.dtype, shape: Sequence[int], byte_offset: int = 0) -> Tensor:
+        """The same bytes as a host tensor: what a copy to the card reads from."""
+        return self._view(dtype, shape, byte_offset, host=True)
+
+    def _view(
+        self, dtype: str | torch.dtype, shape: Sequence[int], byte_offset: int, *, host: bool
+    ) -> Tensor:
+        from torch.utils.dlpack import from_dlpack
+
+        code, bits, _ = dtype_descriptor(dtype)
+        dims = [operator.index(value) for value in shape]
+        capsule = self._native.dlpack(code, bits, dims, operator.index(byte_offset), host)
+        view: Tensor = from_dlpack(capsule)
+        return view
+
+    def stats(self) -> HostCacheStats:
+        return self._native.stats()
+
+    def close(self) -> None:
+        """Refused while a window is mapped or a tensor of it is alive."""
+        self._native.close()
 
 
 class Staging:
@@ -265,6 +465,13 @@ class Source:
         """Its bytes in a writable host buffer: its kept page unless `stored`, else the store."""
         self._native.read_host(out, stored=stored)
 
+    def read_rows(self, reads: Sequence[RowRead], *, stream: int | None = None) -> tuple[int, int]:
+        """`Checkpoint.read_rows` over the tensors it places: by DMA from its kept page where that
+        page holds its stored bytes (a CUDA out on the tier's device), else from the store. Its
+        page is never made here (`Pages.read_ahead` keeps one). Returns the bytes served from its
+        page and from the store."""
+        return self._native.read_rows(reads, stream=stream)
+
 
 class Region:
     def __init__(self, native: _ext._VarenaRegion) -> None:
@@ -323,11 +530,16 @@ class Retained:
     def __init__(self, device: Device, pages: Pages, bytes: int) -> None:
         self._native = _ext._VarenaRetained(device._native, pages._native, bytes)
 
-    def write(self, stream: int, parts: Sequence[tuple[int, int, int]], *, spill: bool = True) -> Use:
+    def write(
+        self, stream: int, parts: Sequence[tuple[int, int, int]], *, spill: bool = True
+    ) -> Use | None:
         """Copy `parts`, (offset, device address, bytes) of live tensors ordered on `stream`,
         into the region on `stream`, pinned for it. Once, before any other use. `spill`: a host
-        copy is taken behind compute and the region is evictable once it lands; else it stays."""
-        return Use(self._native.write(stream, list(parts), spill=spill))
+        copy is taken behind compute and the region is evictable once it lands; else it stays.
+        None: the card had no room for it, so the parts went to its host copy (waited for: the
+        tensors may go), and `use` fills it from there."""
+        native = self._native.write(stream, list(parts), spill=spill)
+        return None if native is None else Use(native)
 
     def use(self, stream: int) -> Use:
         """Pinned for `stream`: refilled from its host copy if it was evicted."""
@@ -337,6 +549,11 @@ class Retained:
     def landed(self) -> bool:
         """Whether its host copy has landed: from then on the core may evict it."""
         return self._native.landed
+
+    @property
+    def ptr(self) -> int:
+        """Its device address, whether or not its bytes are on the card."""
+        return self._native.ptr
 
     @property
     def resident(self) -> bool:

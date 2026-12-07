@@ -6,9 +6,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{AcqRel, R
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
-use super::cuda::{self, CUcontext, CUevent, CUstream, CtxGuard};
-use super::{host, Copy, Dst, Error, Issued, ReadControl, ReadOpts, ReadStats, Src};
+use std::fs::File;
 
+use super::cuda::{self, CUcontext, CUevent, CUstream, CtxGuard};
+use super::{host, Cold, Copy, Dst, Error, Issued, ReadControl, ReadOpts, ReadStats, Src};
+
+/// Bytes a staged piece reads from its file in one request.
 const PIECE: usize = 2 << 20;
 const READERS: usize = 8;
 /// Slots each reader owns: one fills while the other's copy lands, and both stay in its caches.
@@ -408,6 +411,29 @@ pub(super) unsafe fn register(device: i32, ptr: *mut u8, len: usize) -> cuda::Re
     unsafe { cuda::pin_region(ptr, len, false) }
 }
 
+/// `[ptr, ptr + len)` registered and mapped for `device`, and the device's address of it.
+///
+/// # Safety
+/// As `cuda::pin_mapped`, whose context this enters.
+pub(super) unsafe fn register_mapped(
+    device: i32,
+    ptr: *mut u8,
+    len: usize,
+) -> cuda::Result<(cuda::HostPin, u64)> {
+    let engine = Engine::get(device)?;
+    let _ctx = CtxGuard::enter(engine.ctx)?;
+    // SAFETY: this function's own contract.
+    let pin = unsafe { cuda::pin_mapped(ptr, len) }?;
+    // SAFETY: `pin` registered `ptr` just above, in this context. A refusal drops it.
+    let at = unsafe { cuda::mapped_pointer(ptr) }?;
+    Ok((pin, at))
+}
+
+/// `device`'s `CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM`, as its driver reports it.
+pub(super) fn host_pointer_attribute(device: i32) -> cuda::Result<i32> {
+    cuda::attribute(cuda::device_at(device)?, cuda::ATTR_HOST_POINTER_FOR_REGISTERED_MEM)
+}
+
 fn interrupted(copy: usize) -> Error {
     Error { copy, source: io::Error::new(io::ErrorKind::Interrupted, "native read canceled") }
 }
@@ -674,7 +700,7 @@ impl Engine {
     fn run(
         self: &Arc<Self>,
         copies: &[(usize, Copy)],
-        cold: &[bool],
+        cold: &[Cold],
         opts: &ReadOpts,
         staged_host: bool,
         issued: Option<Issued>,
@@ -709,6 +735,8 @@ impl Engine {
             lanes: lanes.get(),
         };
         let mut complete = false;
+        // Each file the run reads past the page cache, its O_DIRECT description opened once.
+        let mut files: Vec<(&File, std::sync::OnceLock<Option<File>>)> = Vec::new();
         let result = (|| {
             let owners = hold.owners.as_mut().expect("run owners live");
             let mut jobs = Vec::new();
@@ -762,6 +790,13 @@ impl Engine {
                         }
                     }
                 }
+                let file = match c.src {
+                    Src::File(f, _) if cold[copy].direct() => Some(files.iter().position(|(known, _)| std::ptr::eq(*known, f)).unwrap_or_else(|| {
+                        files.push((f, std::sync::OnceLock::new()));
+                        files.len() - 1
+                    })),
+                    _ => None,
+                };
                 let step = if direct { c.dst.len() } else { PIECE };
                 for at in (0..c.dst.len()).step_by(step.max(1)) {
                     jobs.push(Job {
@@ -771,7 +806,8 @@ impl Engine {
                         at,
                         len: step.min(c.dst.len() - at),
                         direct,
-                        cold: cold[copy],
+                        cold: &cold[copy],
+                        file,
                     });
                 }
             }
@@ -835,18 +871,20 @@ impl Engine {
             let held_rings = !rings.is_empty();
             let readers = rings.len();
             let rings = Mutex::new(rings);
+            let files = &files;
             let work = || {
                 self.near.enter();
                 let mut ring = ReaderRing {
                     staged: &staged,
                     slots: rings.lock().unwrap_or_else(|e| e.into_inner()).pop().expect("a ring for each reader"),
                 };
+                let mut bounce = host::Bounce::default();
                 let mut turn = 0;
                 while !stopped.load(Relaxed) && !canceled() {
                     let at = next.fetch_add(1, Relaxed);
                     let Some(job) = jobs.get(at) else { break };
                     turn += 1;
-                    match self.piece(lanes.get(), job, at % streams, opts, &tally, &mut ring.slots[turn % RING]) {
+                    match self.piece(lanes.get(), job, at % streams, files, &mut bounce, &tally, &mut ring.slots[turn % RING]) {
                         Ok(()) => done(job),
                         Err(failure) => {
                             error.lock().unwrap().get_or_insert(failure);
@@ -939,12 +977,16 @@ impl Engine {
         cuda::check("cuMemcpyAsync", result).map_err(|e| failed(job.copy, e))
     }
 
+    /// One staged piece: its bytes into `slot` (a file's in one read, past the page cache when its
+    /// copy is cold: `files` holds that file's O_DIRECT description), then its copy on `lane`.
+    #[allow(clippy::too_many_arguments)]
     fn piece(
         &self,
         lanes: &Lanes,
         job: &Job,
         lane: usize,
-        opts: &ReadOpts,
+        files: &[(&File, std::sync::OnceLock<Option<File>>)],
+        bounce: &mut host::Bounce,
         tally: &Tally,
         slot: &mut Slot,
     ) -> Result<(), Error> {
@@ -962,25 +1004,16 @@ impl Engine {
                 return Err(Error { copy: job.copy, source });
             }
             Src::File(file, offset) => {
-                let copy = Copy {
-                    src: Src::File(file, offset + job.at as u64),
-                    dst: Dst::Host {
-                        ptr: slot.ptr,
-                        len: job.len,
-                    },
-                };
-                let options = ReadOpts {
-                    threads: 1,
-                    ..opts.clone()
-                };
-                // SAFETY: the staging slot is this engine's own and the source is the caller's (read's contract).
-                let stats = unsafe { host::fill(&[copy], &[job.cold], &options, None) }.map_err(|e| Error {
-                    copy: job.copy,
-                    source: e.source,
-                })?;
-                tally.direct.fetch_add(stats.direct, Relaxed);
-                tally.cached.fetch_add(stats.cached, Relaxed);
-                tally.bounced.fetch_add(stats.bounced, Relaxed);
+                let direct = || job.file.and_then(|at| {
+                    files[at].1.get_or_init(|| platform::durable::open_direct(file).ok().flatten()).as_ref()
+                });
+                // SAFETY: the staging slot is this engine's own and holds a piece, `job.len` or more.
+                let dst = unsafe { std::slice::from_raw_parts_mut(slot.ptr, job.len) };
+                let read = host::read_parts(file, direct, job.cold, offset + job.at as u64, dst, bounce)
+                    .map_err(|source| Error { copy: job.copy, source })?;
+                tally.direct.fetch_add(read.direct, Relaxed);
+                tally.bounced.fetch_add(read.bounced, Relaxed);
+                tally.cached.fetch_add(read.cached, Relaxed);
             }
             // SAFETY: the host source covers `job.at + job.len` bytes (read's contract) and the slot holds `PIECE >= job.len`.
             Src::Host(ptr) => unsafe {
@@ -1132,8 +1165,10 @@ struct Job<'a> {
     at: usize,
     len: usize,
     direct: bool,
-    /// Its file bytes read past the page cache.
-    cold: bool,
+    /// How its copy's file bytes read (`super::cold`).
+    cold: &'a Cold,
+    /// Its file, where any of it reads past the page cache: its place in the run's O_DIRECT descriptions.
+    file: Option<usize>,
 }
 
 #[derive(Default)]
@@ -1149,7 +1184,7 @@ struct Tally {
 /// `cold` is by each copy's index (`super::cold`).
 pub(super) unsafe fn fill(
     copies: &[(usize, Copy)],
-    cold: &[bool],
+    cold: &[Cold],
     opts: &ReadOpts,
     staged_host: bool,
     issued: Option<Issued>,

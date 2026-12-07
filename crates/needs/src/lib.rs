@@ -9,8 +9,13 @@
 //! to quote a call and to tell a machine what to fetch ahead of one (Paul, 11-17: "calcifer says 'okay, I'm going to send machine-A
 //! this request, so I should tell it to download the required files'"); a machine walks it for a call sent with no such word. The
 //! two can't disagree on what a request needs.
+//!
+//! The same plan also says what the request costs (`estimate`, cl-1286): its size variables and, on a machine, its time and peaks.
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
+
+mod estimate;
+pub use estimate::{Card, Cost, Declared, Estimated, OUTPUTS};
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -62,13 +67,10 @@ pub fn answers(entry: &Value, sent: &Value) -> Answers {
     if rules.is_empty() {
         return answers;
     }
-    let request = match Struct::deserialize(&entry["request"]) {
-        Ok(request) => match sent {
-            Value::Object(members) => Value::Object(fields(&request.fields, members)),
-            _ => Value::Object(fields(&request.fields, &Map::new())),
-        },
-        Err(error) => {
-            answers.unanswered = rules.into_iter().map(|(name, _)| (name, format!("its request can't be read: {error}"))).collect();
+    let request = match request(entry, sent) {
+        Ok(request) => request,
+        Err(why) => {
+            answers.unanswered = rules.into_iter().map(|(name, _)| (name, why.clone())).collect();
             return answers;
         }
     };
@@ -83,6 +85,35 @@ pub fn answers(entry: &Value, sent: &Value) -> Answers {
         };
     }
     answers
+}
+
+/// `sent` as `entry`'s expressions read it: its fields at their declared types, each it leaves out at its default; one sent as nothing
+/// is its defaults.
+fn request(entry: &Value, sent: &Value) -> Result<Value, String> {
+    let request = Struct::deserialize(&entry["request"]).map_err(|error| format!("its request can't be read: {error}"))?;
+    Ok(match sent {
+        Value::Object(members) => Value::Object(fields(&request.fields, members)),
+        _ => Value::Object(fields(&request.fields, &Map::new())),
+    })
+}
+
+/// One request's plan of a call (cl-1103, cl-1286; Paul, 11-18: "we give it a prediction, and it says 'I need x models, and inference
+/// will take y'"): what its rules say of it, what it wants of its models, and its cost (`Cost`: its size, and what it takes on a machine).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    pub answers: Answers,
+    pub wants: Wants,
+    pub cost: Cost,
+}
+
+/// The plan of a call of `entrypoint` in `document` (others as `wants`) with the request `sent`; none: a call sent with no request,
+/// whose rules answer nothing and whose size is unknown.
+pub fn plan(document: &Value, others: &[Other<'_>], entrypoint: &str, sent: Option<&Value>) -> Plan {
+    let Some(entry) = api::interface::entrypoint(document, entrypoint) else { return Plan::default() };
+    let answers = sent.map(|sent| answers(entry, sent)).unwrap_or_default();
+    let wants = wants(document, others, entrypoint, &answers);
+    let cost = sent.map(|sent| Cost::of(entry, sent)).unwrap_or_default();
+    Plan { answers, wants, cost }
 }
 
 /// Another package a walk goes into: its distribution, as a call names it (`calls[].package`), and its interface (an environment's
@@ -169,12 +200,12 @@ impl Wants {
 pub const ON_DEMAND: &str = "its on-demand models";
 
 /// What a call of `entrypoint` in the interface `document` wants of its models, by slot, given what its rules say of the request
-/// (`answers`; none, for a call sent with no request). A function that loads models waits for each slot but an on-demand one, and
-/// for one whose rule holds; one whose rule doesn't hold is never fetched; the rest of its on-demand slots are its extras. One that
-/// loads none and calls others (an orchestrator, H3's `generate`; Orbit, whose `render_shot` is H3's, one of `others`): for each
-/// function it calls (`callees`), what that one waits for is waited for when its rule says this request calls it, and is `either`
-/// when no rule answers, of which what they all read is waited for; the rest of each is an extra. A called function's own rules
-/// read its own request, which only its call brings (Orbit builds H3's in code): none of them answers here.
+/// (`answers`; none, for a call sent with no request): its own slots and its calls' (cl-1281). Of its own it waits for each slot but
+/// an on-demand one, and for one whose rule holds; one whose rule doesn't hold is never fetched; the rest of its on-demand slots are
+/// its extras. For each function it calls (`callees`: H3's `generate` calls its segments; Orbit's `render_shot` is H3's, one of
+/// `others`), what that one waits for is waited for when its rule says this request calls it, and is `either` when no rule answers,
+/// of which what they all read is waited for; the rest of each is an extra. A called function's own rules read its own request,
+/// which only its call brings (Orbit builds H3's in code): none of them answers here.
 pub fn wants(document: &Value, others: &[Other<'_>], entrypoint: &str, answers: &Answers) -> Wants {
     let mut wants = Wants::default();
     let Some(entry) = api::interface::entrypoint(document, entrypoint) else { return wants };
@@ -184,7 +215,6 @@ pub fn wants(document: &Value, others: &[Other<'_>], entrypoint: &str, answers: 
         if !extras.is_empty() {
             wants.extras.push((ON_DEMAND.to_owned(), extras));
         }
-        return wants;
     }
     let (packages, unasked) = (Packages { own: document, others }, Answers::default());
     for callee in callees(document, others, entrypoint, &answers.unneeded) {
@@ -231,15 +261,19 @@ fn split(entry: &Value, answers: &Answers, behind: &str) -> (Vec<String>, Vec<St
     (needed, extras)
 }
 
-/// The functions that construct a model and that `entrypoint` of `document`, loading none itself, calls: those its `calls` name (the
-/// Runtime's static reading, through its own helpers), its package's own or one of `others`' (cl-1123: Orbit's `render_shot`, H3's),
-/// and theirs in turn, in each package's order, its own first (cl-1077: H3's `edit` brought `upscale`'s upscaler). Another package's
-/// is named behind its distribution (`minimax-h3/ref2va_segment`). One that declares no `calls` may call any internal one of its
-/// package. One its rules say the request doesn't call (`uncalled`) is left out, and what only it reaches.
+/// The functions that construct a model and that `entrypoint` of `document` calls: those its `calls` name (the Runtime's static
+/// reading, through its own helpers), its package's own or one of `others`' (cl-1123: Orbit's `render_shot`, H3's), and theirs in
+/// turn, in each package's order, its own first (cl-1077: H3's `edit` brought `upscale`'s upscaler). Another package's is named
+/// behind its distribution (`minimax-h3/ref2va_segment`). One that declares no `calls` and has no model of its own may call any
+/// internal one of its package. One its rules say the request doesn't call (`uncalled`) is left out, and what only it reaches.
 pub fn callees(document: &Value, others: &[Other<'_>], entrypoint: &str, uncalled: &BTreeSet<String>) -> Vec<String> {
     let packages = Packages { own: document, others };
     let constructs = |entry: &Value| api::interface::models(entry).iter().any(|slot| slot["weights"].as_bool() != Some(true));
-    let reached = api::interface::entrypoint(document, entrypoint).filter(|entry| entry.get("calls").is_some()).map(|root| {
+    let root = api::interface::entrypoint(document, entrypoint);
+    if root.is_some_and(|entry| entry.get("calls").is_none() && !api::interface::models(entry).is_empty()) {
+        return vec![];
+    }
+    let reached = root.filter(|entry| entry.get("calls").is_some()).map(|root| {
         let (mut reached, mut pending) = (BTreeSet::new(), vec![(None, root)]);
         while let Some((package, entry)) = pending.pop() {
             for call in entry["calls"].as_array().into_iter().flatten() {
@@ -281,20 +315,21 @@ pub struct Resolved {
     pub extras: Vec<(String, Selected)>,
 }
 
-/// `wants` as checkpoints, each slot by `resolve` (its checkpoint and the components read of it; none: it reads nothing here): what
-/// the call waits for is what every function of its `either` reads, each one resolved whole (one that doesn't is left out), and
-/// each needed slot's; then each group of extras. Each checkpoint once in each, with the components any of its slots reads.
-pub fn resolved(wants: &Wants, resolve: impl Fn(&str) -> Option<(String, Vec<String>)>) -> Resolved {
+/// `wants` as checkpoints, each slot by `resolve`: its checkpoint with the components read of it, then each LoRA its request puts on
+/// it, whole (cl-1281: a slot's LoRAs are fetched as its model is); none: it reads nothing here. What the call waits for is what
+/// every function of its `either` reads, each one resolved whole (one that doesn't is left out), and each needed slot's; then each
+/// group of extras. Each checkpoint once in each, with the components any of its slots reads.
+pub fn resolved(wants: &Wants, resolve: impl Fn(&str) -> Option<Selected>) -> Resolved {
     let selected = |slots: &[String]| {
         let mut selected = Selected::new();
-        joined(&mut selected, slots.iter().filter_map(|slot| resolve(slot.as_str())).collect());
+        joined(&mut selected, slots.iter().filter_map(|slot| resolve(slot.as_str())).flatten().collect());
         selected
     };
     let each: Vec<Selected> = (wants.either.iter())
-        .filter_map(|slots| slots.iter().map(|slot| resolve(slot.as_str())).collect::<Option<Selected>>())
+        .filter_map(|slots| slots.iter().map(|slot| resolve(slot.as_str())).collect::<Option<Vec<Selected>>>())
         .map(|all| {
             let mut one = Selected::new();
-            joined(&mut one, all);
+            joined(&mut one, all.into_iter().flatten().collect());
             one
         })
         .collect();
@@ -370,6 +405,78 @@ pub fn faults(document: &Value) -> Vec<String> {
     faults
 }
 
+/// Each expression of the interface `document`'s estimates (cl-1286) that can't be read against its function's request, in words: a
+/// package with one isn't published, installed or run, as one with a broken rule isn't.
+pub fn estimate_faults(document: &Value) -> Vec<String> {
+    let mut faults = vec![];
+    for entry in api::interface::entrypoints(document).filter(|entry| entry.get("estimate").is_some()) {
+        let function = api::interface::name(entry).unwrap_or_default();
+        let declared = Declared::of(entry);
+        let request = match Struct::deserialize(&entry["request"]) {
+            Ok(request) => request,
+            Err(error) => {
+                faults.push(format!("{function}: its request can't be read, so its estimate can't either: {error}"));
+                continue;
+            }
+        };
+        let unknown = (entry["estimate"].as_object().into_iter().flatten()).filter(|(name, _)| *name != "size" && !OUTPUTS.contains(&name.as_str()));
+        for (name, _) in unknown {
+            faults.push(format!("{function}: its estimate has no `{name}`: it has `size`, {}", OUTPUTS.map(|o| format!("`{o}`")).join(", ")));
+        }
+        faults.extend(declared_faults(&declared, &request).into_iter().map(|fault| format!("{function}: {fault}")));
+    }
+    faults
+}
+
+/// Each expression of `declared` that can't be read against `request`, in words.
+fn declared_faults(declared: &Declared, request: &Struct) -> Vec<String> {
+    let names: Vec<String> = declared.size.iter().map(|(name, _)| name.clone()).collect();
+    let checks = (declared.size.iter().map(|(name, expression)| (format!("size {name}"), expression, None)))
+        .chain(declared.outputs.iter().map(|(name, expression)| (name.clone(), expression, Some(names.as_slice()))));
+    checks
+        .filter_map(|(name, expression, size)| check_number(expression, request, size).err().map(|why| format!("its estimate's {name}, `{expression}`: {why}")))
+        .collect()
+}
+
+/// Checks an estimate's `expression` against what it reads: the request alone (`size` None, a size variable), or the request, the size
+/// variables named and the machine (an output); and that it gives a number. Why not, in words.
+pub fn check_number(expression: &str, request: &Struct, size: Option<&[String]>) -> Result<(), String> {
+    let program = compiled(expression)?;
+    let mode = size.map_or(Mode::Size, Mode::Output);
+    match (Checker { request: &request.fields, mode }).of(program.expression(), &[], 0)? {
+        Kind::Int | Kind::Float | Kind::Any => Ok(()),
+        other => Err(format!("it gives {}, not a number", other.said())),
+    }
+}
+
+/// The functions whose rows an estimate's `expression` reads: `""` for `measured(machine)`, its own; the name of each
+/// `measured(machine, "function")`.
+fn measured_names(expression: &str) -> Vec<String> {
+    fn walk(node: &IdedExpr, found: &mut Vec<String>) {
+        match &node.expr {
+            Expr::Call(call) => {
+                match (call.func_name.as_str(), call.args.get(1).map(|arg| &arg.expr)) {
+                    (estimate::MEASURED, Some(Expr::Literal(LiteralValue::String(name)))) => found.push(name.to_string()),
+                    (estimate::MEASURED, None) => found.push(String::new()),
+                    _ => {}
+                }
+                call.target.iter().map(|target| &**target).chain(&call.args).for_each(|arg| walk(arg, found));
+            }
+            Expr::Select(select) => walk(&select.operand, found),
+            Expr::List(list) => list.elements.iter().for_each(|element| walk(element, found)),
+            Expr::Comprehension(each) => {
+                [&each.iter_range, &each.accu_init, &each.loop_cond, &each.loop_step, &each.result].into_iter().for_each(|part| walk(part, found));
+            }
+            _ => {}
+        }
+    }
+    let mut found = vec![];
+    if let Ok(program) = compiled(expression) {
+        walk(program.expression(), &mut found);
+    }
+    found
+}
+
 /// `sent` as a rule reads it: each field it leaves out at its declared default, at any depth, and a prompt sent as words alone as
 /// its text with no references. A field with no default that isn't sent stays out.
 fn fields(declared: &[Field], sent: &Map<String, Value>) -> Map<String, Value> {
@@ -397,6 +504,8 @@ fn typed(ty: &Type, held: &Value) -> Value {
             prompt.entry("references").or_insert_with(|| Value::Array(vec![]));
             Value::Object(prompt)
         }
+        // A number its schema says is one, as one, so `request.duration / 15.0` reads a whole number sent as a number.
+        (Type::Float, Value::Number(number)) => number.as_f64().map_or(Value::Null, |n| serde_json::json!(n)),
         (Type::Union { .. }, Value::Null) => Value::Null,
         // `T | None`, set: as `T`.
         (Type::Union { .. }, held) if !std::ptr::eq(ty.plain(), ty) => typed(ty.plain(), held),
@@ -425,7 +534,7 @@ pub fn holds(rule: &str, request: &Value) -> Result<bool, String> {
 /// declares, and it gives true or false. Why not, in words.
 pub fn check(rule: &str, request: &Struct) -> Result<(), String> {
     let program = compiled(rule)?;
-    match (Checker { request: &request.fields }).of(program.expression(), &[], 0)? {
+    match (Checker { request: &request.fields, mode: Mode::Rule }).of(program.expression(), &[], 0)? {
         Kind::Bool | Kind::Any => Ok(()),
         other => Err(format!("it gives {}, not true or false", other.said())),
     }
@@ -494,6 +603,12 @@ enum Kind<'a> {
     Prompt,
     /// It, or nothing.
     Optional(Box<Kind<'a>>),
+    /// An estimate's size variables, by name: each a number.
+    Size(&'a [String]),
+    /// The machine an estimate is of (`estimate::Card`).
+    Machine,
+    /// A benchmark row (`measured`).
+    Row,
     /// The schema doesn't say: its evaluation answers.
     Any,
 }
@@ -512,6 +627,9 @@ impl Kind<'_> {
             Kind::Media(_) => "a file",
             Kind::Prompt => "a prompt",
             Kind::Optional(_) => "a value that may be unset (compare it with `!= null`)",
+            Kind::Size(_) => "the size variables",
+            Kind::Machine => "the machine",
+            Kind::Row => "a benchmark row",
             Kind::Any => "a value",
         }
     }
@@ -580,6 +698,21 @@ fn member<'a>(held: &Kind<'a>, field: &str) -> Result<Kind<'a>, String> {
             _ => Err(absent(vec!["text", "references"])),
         },
         Kind::Optional(inner) => member(&**inner, field),
+        Kind::Size(names) => match names.iter().any(|name| name == field) {
+            true => Ok(Kind::Float),
+            false => Err(absent(names.iter().map(String::as_str).collect())),
+        },
+        Kind::Machine => match field {
+            "gpu" | "lane" | "cpu" => Ok(Kind::Text),
+            _ if estimate::MACHINE.contains(&field) => Ok(Kind::Float),
+            _ => Err(absent(estimate::MACHINE.to_vec())),
+        },
+        Kind::Row => match field {
+            "gpu" | "lane" => Ok(Kind::Text),
+            "request" => Ok(Kind::Map(Box::new(Kind::Float))),
+            _ if estimate::ROW.contains(&field) => Ok(Kind::Float),
+            _ => Err(absent(estimate::ROW.to_vec())),
+        },
         Kind::Map(item) => Ok((**item).clone()),
         Kind::Any => Ok(Kind::Any),
         other => Err(format!("it is {}, which has no fields", other.said())),
@@ -591,6 +724,16 @@ type Name<'a> = (String, Kind<'a>);
 
 struct Checker<'a> {
     request: &'a [Field],
+    mode: Mode<'a>,
+}
+
+/// What an expression is: a needs rule, an estimate's size variable (the request and `pow`, `sum`), or an estimate's output (those, the
+/// size variables named, `machine` and `measured`).
+#[derive(Clone, Copy)]
+enum Mode<'a> {
+    Rule,
+    Size,
+    Output(&'a [String]),
 }
 
 impl<'a> Checker<'a> {
@@ -608,7 +751,13 @@ impl<'a> Checker<'a> {
             Expr::Ident(name) => match names.iter().rev().find(|(bound, _)| bound == name) {
                 Some((_, held)) => Ok(held.clone()),
                 None if name == REQUEST => Ok(Kind::Fields(self.request)),
-                None => Err(format!("`{name}` isn't known: a rule reads `{REQUEST}` alone")),
+                None => match (self.mode, name.as_str()) {
+                    (Mode::Output(size), "size") => Ok(Kind::Size(size)),
+                    (Mode::Output(_), "machine") => Ok(Kind::Machine),
+                    (Mode::Output(_), _) => Err(format!("`{name}` isn't known: an estimate reads `{REQUEST}`, `size` and `machine`")),
+                    (Mode::Size, _) => Err(format!("`{name}` isn't known: a size variable reads `{REQUEST}` alone")),
+                    (Mode::Rule, _) => Err(format!("`{name}` isn't known: a rule reads `{REQUEST}` alone")),
+                },
             },
             Expr::Select(select) => {
                 let held = self.of(&select.operand, names, nested)?;
@@ -684,6 +833,9 @@ impl<'a> Checker<'a> {
                 Some(other) => Err(format!("`[ ]` reads a list or a map, and is given {}", other.said())),
             },
             operators::ADD | operators::SUBSTRACT | operators::MULTIPLY | operators::DIVIDE | operators::MODULO | operators::NEGATE => {
+                if args.iter().any(|arg| matches!(arg, Kind::Int)) && args.iter().any(|arg| matches!(arg, Kind::Float)) {
+                    return Err("it mixes a whole number with a number: write `double(…)` around the whole one, or `2.0` for `2`".into());
+                }
                 Ok(match args.first() {
                     Some(Kind::Int) => Kind::Int,
                     Some(Kind::Float) => Kind::Float,
@@ -702,6 +854,25 @@ impl<'a> Checker<'a> {
             "double" => Ok(Kind::Float),
             "string" => Ok(Kind::Text),
             "min" | "max" => Ok(Kind::Any),
+            estimate::MEASURED if matches!(self.mode, Mode::Output(_)) => {
+                match (args.first(), call.args.get(1).map(|arg| &arg.expr), call.args.len()) {
+                    (Some(Kind::Machine), _, 1) | (Some(Kind::Machine), Some(Expr::Literal(LiteralValue::String(_))), 2 | 3) => Ok(Kind::Row),
+                    _ => Err("`measured` takes `machine`, may name another function of its package, and may give a placeholder row: `measured(machine, \"generate\", {\"warm_ms\": 1000.0})`".into()),
+                }
+            }
+            "pow" if !matches!(self.mode, Mode::Rule) => match args.len() {
+                2 => Ok(Kind::Float),
+                _ => Err("`pow(x, y)` takes two numbers".into()),
+            },
+            "sum" if !matches!(self.mode, Mode::Rule) => match args.first() {
+                Some(Kind::List(_) | Kind::Any) => Ok(Kind::Float),
+                _ => Err("`sum(list)` adds a list of numbers".into()),
+            },
+            "words" if !matches!(self.mode, Mode::Rule) => match (args.len(), args.first()) {
+                (1, Some(Kind::Text | Kind::Any | Kind::Optional(_))) => Ok(Kind::Float),
+                _ => Err("`words(text)` counts a text's words".into()),
+            },
+            other if !matches!(self.mode, Mode::Rule) => Err(format!("`{other}` isn't something an estimate may call; it calls `measured`, `pow`, `sum`, `min`, `max`, `words`, and what a rule may")),
             other => Err(format!("`{other}` isn't something a rule may call; {MAY}")),
         }
     }

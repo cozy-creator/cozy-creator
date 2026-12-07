@@ -477,8 +477,11 @@ impl Calcifer {
     /// The run and its first `LANES` outputs to export; none ends the exporter, under the lock
     /// `export` takes, so an event after this starts another.
     fn next_exports(&self, id: &RunId) -> Result<Option<(RunRow, Vec<OutputRow>)>, StoreError> {
+        // Its journal's read first, waited for in order, then the lock: none is held across a wait on the gate, which a transition
+        // that takes this lock (`retire_exports`) would wait on in a circle (xs-215).
+        let store = self.run_store(id.as_str());
         let mut runs = lock(&self.exports.runs);
-        let next = self.with_run_store(id.as_str(), |store| match store.run(id.as_str())? {
+        let next = store.and_then(|store| match store.run(id.as_str())? {
             Some(run) => {
                 let mut items = store.outputs_to_export(id.as_str())?;
                 items.truncate(LANES);
@@ -811,6 +814,9 @@ pub(crate) struct Item {
     /// Saved by a browser under this name (cl-891, `files::save_as`).
     #[serde(default)]
     download: Option<String>,
+    /// A media element's request: each `Range` answer at most a megabyte (`files::Asked`, cl-1220).
+    #[serde(default)]
+    pieces: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -830,7 +836,7 @@ pub(crate) async fn serve(
     query: Result<Query<Item>, QueryRejection>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
-    let Item { index, member, download } = query?.0;
+    let Item { index, member, download, pieces } = query?.0;
     let run = path.run.as_deref().unwrap_or(&path.id);
     let project = path.run.as_ref().map(|_| path.id.as_str());
     let name = &path.name;
@@ -839,8 +845,10 @@ pub(crate) async fn serve(
     let readable = crate::project::vault::readable_token(&row.out_dir);
     let number = api.calcifer.run_name(&row);
     let (item, file, landed_folder) = {
+        // Its journal's read first, waited for in order: no lock is held across a wait on the gate (xs-215).
+        let store = api.calcifer.row_store(&row)?;
         let _placing = lock(&api.calcifer.exports.placing);
-        let item = api.calcifer.row_store(&row)?.output(row.id.as_str(), name, index)?;
+        let item = store.output(row.id.as_str(), name, index)?;
         let item = item.ok_or_else(|| {
             let message = format!("Run {number} has no result {name} at index {index}.");
             Refusal(api::refuse(Kind::NotFound, "output_not_found", message).0.next(format!("cozy run watch {number}")))
@@ -856,7 +864,7 @@ pub(crate) async fn serve(
         (item, file, landed_folder)
     };
     if let Some(dir) = landed_folder {
-        return folder(&dir, member.as_deref(), &number, &name, &headers).await.map(|response| protect(response, readable));
+        return folder(&dir, member.as_deref(), &number, &name, &headers, pieces).await.map(|response| protect(response, readable));
     }
     if let Some(checkpoint) = &item.checkpoint {
         let message = format!(
@@ -890,7 +898,7 @@ pub(crate) async fn serve(
         return Err(Refusal(refusal.0.next(format!("cozy run watch {number}"))));
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut response = crate::files::send(file, len, &item.media_type, &format!("\"r{rev}\""), &headers)
+    let mut response = crate::files::send(file, len, &item.media_type, &format!("\"r{rev}\""), &headers, pieces)
         .map_err(|e| api::refuse(Kind::Internal, "output_unreadable", e.to_string()))?;
     if let Some(saved) = download {
         let ext = item.path.as_deref().and_then(Path::extension).and_then(|ext| ext.to_str()).unwrap_or_default();
@@ -920,7 +928,7 @@ fn protect(mut response: Response, readable: Option<Arc<AtomicBool>>) -> Respons
 }
 
 /// A folder output: its tree document, or with `member` one of its files, each named by its content so a client caches it.
-async fn folder(dir: &Path, member: Option<&str>, number: &str, name: &str, headers: &HeaderMap) -> Result<Response, Refusal> {
+async fn folder(dir: &Path, member: Option<&str>, number: &str, name: &str, headers: &HeaderMap, pieces: bool) -> Result<Response, Refusal> {
     let gone = |e: std::io::Error| {
         let message = format!("The result's folder {} is gone: {e}.", dir.display());
         Refusal(api::refuse(Kind::NotFound, "output_file_missing", message).0.next(format!("cozy run watch {number}")))
@@ -951,7 +959,7 @@ async fn folder(dir: &Path, member: Option<&str>, number: &str, name: &str, head
         }
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    crate::files::send(file, len, &media_type, &etag, headers).map_err(|e| api::refuse(Kind::Internal, "output_unreadable", e.to_string()))
+    crate::files::send(file, len, &media_type, &etag, headers, pieces).map_err(|e| api::refuse(Kind::Internal, "output_unreadable", e.to_string()))
 }
 
 /// The item's name in its run's output directory (`api::calcifer::output_file_name`).
@@ -1009,7 +1017,7 @@ pub(crate) fn drop_partials(run: &RunRow, owed: &[OutputRow]) {
 
 /// A read of the project for one write batch into it (cl-1060): a lock waits for the batch, and no batch starts into a view a lock
 /// has. None for Calcifer's own runs, which write into no project.
-async fn batch(gate: &Option<crate::project::RunOwner>) -> Result<Option<tokio::sync::OwnedRwLockReadGuard<()>>, String> {
+async fn batch(gate: &Option<crate::project::RunOwner>) -> Result<Option<crate::project::vault::Read>, String> {
     match gate {
         Some(owner) => owner.writing().await.map(Some).map_err(|e| e.message),
         None => Ok(None),

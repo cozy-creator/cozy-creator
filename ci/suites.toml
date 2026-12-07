@@ -44,8 +44,8 @@ rules = [
   # Installers and release archives: the cli suite installs them on every OS at release.
   { paths = [".github/workflows/cozy-publish.yaml", ".github/workflows/cozy-attestations.yaml", ".github/workflows/cozy-promote.yaml", "dist-workspace.toml", "scripts/patch-installers.sh"], select = ["cli", "os:macos", "os:windows"] },
   { paths = [".github/**"], select = [] },
-  # build's memory-safety, route and removed-features steps alone read these.
-  { paths = ["deny.toml", "unsafe-boundaries.txt", "scripts/memory-safety.sh", "scripts/web-routes.sh", "scripts/removed-features.py"], select = [] },
+  # build's memory-safety, advisory, route and removed-features steps alone read these.
+  { paths = ["deny.toml", "unsafe-boundaries.txt", "scripts/memory-safety.sh", "scripts/advisories.sh", "scripts/web-routes.sh", "scripts/removed-features.py"], select = [] },
 ]
 
 # The macOS and Windows cli legs (a cold cozy build there is 6 and 13 min) run for what is OS-specific: the
@@ -148,18 +148,23 @@ web-playback = ["web/app/src/api/events.ts", "web/app/src/api/transport.ts", "we
   "web/app/src/canvas/FocusFrame.tsx", "web/app/src/canvas/FocusedViewport.css", "web/app/src/canvas/FullScreen.ts", "web/app/src/canvas/Card.tsx",
   "web/app/src/canvas/CanvasHost.tsx", "web/app/src/canvas/board/**", "web/app/src/canvas/timeline/**", "web/app/src/main.tsx",
   "web/app/package.json", "web/app/pnpm-lock.yaml", "web/app/vite.config.*", "crates/calcifer/src/files.rs", "e2e/cli/web/playback.spec.js"]
+# What a player asks of Calcifer, and how browsers read it ahead (cl-1220): twelve videos at once in three windows, in Chrome and Firefox.
+web-media = ["web/app/src/api/transport.ts", "web/app/src/canvas/Media.tsx", "web/app/src/canvas/Orbit.tsx",
+  "web/app/src/canvas/TakeProgress.tsx", "web/app/src/canvas/board/Media.ts", "web/app/src/canvas/timeline/Preview.ts", "crates/calcifer/src/files.rs",
+  "crates/calcifer/src/outputs.rs", "crates/calcifer/src/project/thumbs.rs", "e2e/cli/web.sh", "e2e/cli/web/pieces.spec.js"]
 runs = ["crates/cli/src/run/**", "crates/calcifer/src/runs/**", "crates/calcifer/src/stages.rs", "crates/calcifer/src/previews.rs",
   "crates/calcifer/src/reports.rs", "crates/calcifer/src/play.rs", "crates/tensord/src/gpu_service.rs", "crates/tensord/src/execution.rs",
   "crates/tensord/src/seam.rs", "crates/tensord/src/access.rs", "crates/executor-api/**", "crates/tensorfs/**", "crates/varena*/**",
   "web/app/src/panels/runs/stages.json", "e2e/cli/previews.sh", "e2e/cli/reports.sh", "e2e/cli/llm.sh", "e2e/cli/control.sh",
-  "e2e/cli/stages.py"]
+  "e2e/cli/stages.py", "e2e/cli/sampler/**"]
 executors = ["crates/tensord/src/machine/**", "crates/tensord/src/gpu_service.rs", "crates/tensord/src/process.rs",
   "crates/tensord/src/stop.rs", "crates/calcifer/src/machines.rs", "crates/calcifer/src/machine_client.rs",
   "crates/calcifer/src/update.rs", "crates/cli/src/update.rs", "e2e/cli/lifetime.sh", "e2e/cli/released.sh", "e2e/cli/installed.sh"]
 local-code = ["crates/calcifer/src/local_code*", "crates/calcifer/src/local_code/**", "crates/calcifer/src/checkout.rs",
   "crates/calcifer/src/rc.rs", "crates/calcifer/src/floor*", "crates/tensord/src/local_source.rs", "crates/tensord/src/trees.rs",
   "crates/tensord/src/published*", "crates/tensord/src/calls.rs", "crates/tensord/src/child_launcher.rs",
-  "crates/calcifer/src/rentals.rs", "e2e/cli/source.sh", "e2e/cli/rental.sh", "e2e/cli/relay/**", "e2e/cli/returned-media/**"]
+  "crates/calcifer/src/rentals.rs", "crates/calcifer/src/store.rs", "e2e/cli/source.sh", "e2e/cli/rental.sh", "e2e/cli/relay/**",
+  "e2e/cli/returned-media/**"]
 ondemand = ["crates/tensord/src/ahead.rs", "crates/tensord/src/runs*", "crates/tensord/src/runs/**", "crates/tensord/src/line.rs",
   "crates/tensord/src/queue.rs", "crates/tensord/src/held_models.rs", "crates/tensorfs/src/fetch/**", "crates/needs/**",
   "e2e/cli/ondemand.sh", "e2e/cli/slow_proxy.py"]
@@ -170,9 +175,12 @@ ondemand-enhancers = ["crates/needs/**", "crates/tensord/src/ahead.rs", "crates/
 plan = ["crates/calcifer/src/plan.rs", "crates/calcifer/src/placement.rs", "crates/calcifer/src/eta.rs", "crates/calcifer/src/took.rs",
   "crates/calcifer/src/machines.rs", "crates/tensord/src/estimate.rs", "e2e/cli/plan.sh", "e2e/cli/plan.py", "e2e/cli/machineset.sh"]
 queue = ["crates/calcifer/src/placement.rs", "crates/calcifer/src/machines.rs", "crates/tensord/src/estimate.rs", "e2e/cli/plan.sh",
-  "e2e/cli/fakemachine.py"]
+  "e2e/cli/fakemachine.py", "crates/api/src/estimate.rs", "crates/calcifer/src/plan.rs", "crates/calcifer/src/project/fit.rs"]
 prefetch = ["crates/calcifer/src/prefetch.rs", "crates/calcifer/src/project/guess.rs", "crates/calcifer/src/plan.rs",
-  "crates/calcifer/src/placement.rs", "crates/tensord/src/ahead.rs", "e2e/cli/prefetch.sh"]
+  "crates/calcifer/src/placement.rs", "crates/api/src/estimate.rs", "crates/tensord/src/ahead.rs", "crates/tensord/src/origin/mod.rs", "e2e/cli/prefetch.sh",
+  "e2e/cli/project/gpuless/**"]
+estimate = ["crates/needs/**", "crates/api/src/estimate.rs", "crates/calcifer/src/placement.rs", "crates/tensord/src/runs.rs", "e2e/cli/estimate.sh",
+  "e2e/cli/estimate/**", "crates/calcifer/src/eta.rs", "crates/calcifer/src/project/fit.rs"]
 coming = ["crates/calcifer/src/coming.rs", "crates/calcifer/src/plan.rs", "crates/calcifer/src/rentals.rs", "e2e/cli/coming.sh"]
 disk-room = ["crates/calcifer/src/placement.rs", "crates/calcifer/src/plan.rs", "crates/calcifer/src/project/mod.rs",
   "crates/calcifer/src/runs/mod.rs", "crates/tensord/src/reclaim.rs", "crates/tensord/src/api/machine_status.rs",

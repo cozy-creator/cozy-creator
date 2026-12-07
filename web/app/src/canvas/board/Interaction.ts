@@ -1,13 +1,14 @@
 // All canvas input, on Pixi's federated events: hover, taps, selection, group drag, marquee, corner resize, pans, keys and the context
 // menu. One press at a time, owned from its press to its release wherever the pointer goes (Pixi delivers `pointerupoutside`).
 import type { Container, FederatedPointerEvent } from "pixi.js"
+import { takesKeys } from "../../ui/press"
 import type { Viewport as PixiViewport } from "pixi-viewport"
 import type { ToolField } from "../../api/calcifer"
 import type { CanvasStore, ElementNode } from "../CanvasStore"
 import { fieldsOf, shapeNear } from "../controls"
 import type { Box } from "../graph"
 import { ratioWords } from "../ratios"
-import { aspectOf, bodyBox, bodyWidth, NARROWEST, reshapes, watched } from "../shown"
+import { aspectOf, bodyBox, bodyWidth, LOWEST, NARROWEST, reshapes, watched, WIDEST } from "../shown"
 import type { Board } from "./Board"
 import type { Camera } from "./Camera"
 import type { StageProps } from "./Stage"
@@ -28,7 +29,7 @@ export interface InteractionOptions {
   store: CanvasStore
   /** The card part a display object belongs to, or null for the background. */
   hitOf(target: Container | null): Hit | null
-  scene: { setHover(hit: Hit | null): void; setResize(name: string | null, label?: string): void; setMarquee(box: Box | null): void }
+  scene: { setHover(hit: Hit | null): void; setResize(name: string | null, label?: string): void; setMarquee(box: Box | null): void; leadsOf(name: string): { machine: string; on: string } | undefined }
   /** The surface's latest props. */
   props(): StageProps
   invalidate(): void
@@ -46,9 +47,6 @@ const TAP = 4
 const DRAG = 3
 const DOUBLE_MS = 500
 const DOUBLE_PX = 16
-/** A pulled box's bounds, as the card's own corner had them. */
-const WIDEST = 1600
-const LOWEST = 90
 
 type Point = { x: number; y: number }
 type Press =
@@ -140,6 +138,8 @@ export function createInteraction(o: InteractionOptions): Interaction {
       capture(e)
     } else {
       press = { kind: "background", id: e.pointerId, at, writing: wasWriting }
+      // Keep a pan that began on the canvas held across native controls floating over it.
+      if (!locked() && !o.props().disabled) capture(e)
     }
     if (press?.kind !== "background") lastPaneTap = null
     sync()
@@ -266,10 +266,10 @@ export function createInteraction(o: InteractionOptions): Interaction {
     props.onNodeClick(event, node)
     if (part === "delete") { store.remove([name]); return }
     if (part === "untool") { store.takeToolOff(name); return }
-    // A box waiting on a download: its words lead to it on its machine (cl-1205).
+    // A box waiting on a download or an install: its words lead to it on its machine (cl-1205, cl-1218).
     if (part === "waits") {
-      const run = store.get(name)?.run, download = run?.progress?.waiting_on?.[0]
-      if (run?.machine && download) store.showDownload(run.machine, download)
+      const leads = scene.leadsOf(name)
+      if (leads) store.showWaited(leads.machine, leads.on)
       return
     }
     if (part === "cancel") {
@@ -346,9 +346,8 @@ export function createInteraction(o: InteractionOptions): Interaction {
     o.invalidate()
   }
 
-  /** Where typed keys belong to what has the focus: text being written, and the canvas's own native controls. A plain button doesn't
-   *  stop Space from panning: the pan's press takes the focus to the canvas, so the button never sees Space let go. */
-  const writing = (target: EventTarget | null) => target instanceof Element && Boolean(target.closest("input,select,textarea,[contenteditable]:not([contenteditable=false]),.canvas-control"))
+  /** Where typed keys belong to what has the focus (`takesKeys`). */
+  const writing = takesKeys
   const keyDown = (event: KeyboardEvent) => {
     if (writing(event.target)) return
     if (event.key === "Escape" && press) { event.preventDefault(); cancel(); return }

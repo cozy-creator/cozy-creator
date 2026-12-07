@@ -147,6 +147,8 @@ func (h *harness) prove(hubBin, cozyBin, out string) {
 	must(os.WriteFile(empty, nil, 0o600), "dotenv")
 	secrets := filepath.Join(out, "secrets")
 	must(os.MkdirAll(secrets, 0o700), "secrets")
+	authkitDir := filepath.Join(out, "authkit")
+	writeAuthKitKeys(authkitDir)
 	args := []string{"--dotenv", empty, "--secrets-dir", secrets}
 	for _, set := range []string{
 		"env.name=development", "database.url=" + dsn,
@@ -154,8 +156,7 @@ func (h *harness) prove(hubBin, cozyBin, out string) {
 		"storage.backend.endpoint_url=http://127.0.0.1:9", "storage.backend.region=podsecrets",
 		"storage.backend.access_key_id=podsecrets", "storage.backend.secret_access_key=podsecrets",
 		"storage.repo_cas.bucket=repo", "storage.package_source.bucket=source",
-		"package_release.scratch_root=" + filepath.Join(out, "release"), "auth.keys_path=" + filepath.Join(out, "authkit"),
-		"auth.rate_limits=device_key_enroll_begin=1000/1h,device_key_enroll_finish=1000/1h",
+		"package_release.scratch_root=" + filepath.Join(out, "release"), "auth.keys_path=" + authkitDir,
 		"worker_image.repository=" + repo, "provider.kind=docker", "catalog.parked_orgs=",
 		"rental.hub_ca_path=" + caPath, "billing.signup_credit_usd_micros=10000000", "billing.rental_markup_percent=66",
 		"provider.heartbeat_seconds=1", "provider.readback_interval_seconds=1",
@@ -342,6 +343,20 @@ func (h *harness) ingress(out, gateway, hub string) (string, string) {
 	return "https://" + listener.Addr().String(), caPath
 }
 
+func writeAuthKitKeys(dir string) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	must(err, "authkit key")
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	must(err, "authkit pkcs8")
+	raw, err := json.Marshal(map[string]any{"signing_keys": []map[string]string{{
+		"kid":             "podsecrets",
+		"private_key_pem": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})),
+	}}})
+	must(err, "authkit keys.json")
+	must(os.MkdirAll(dir, 0o700), "authkit dir")
+	must(os.WriteFile(filepath.Join(dir, "keys.json"), raw, 0o600), "write authkit keys.json")
+}
+
 func (h *harness) serveHub(hubBin string, args []string, out string, file *os.File) {
 	cmd := exec.Command(hubBin, append(args, "serve")...)
 	cmd.Dir = out
@@ -397,8 +412,12 @@ func (h *harness) enroll(name string) (ed25519.PublicKey, string) {
 		defer h.logMu.Unlock()
 		for _, line := range h.hubLog {
 			var entry map[string]any
-			if json.Unmarshal([]byte(line), &entry) == nil && entry["msg"] == "development device enrollment code" && entry["email"] == email {
-				code, _ = entry["code"].(string)
+			if json.Unmarshal([]byte(line), &entry) == nil &&
+				(entry["msg"] == "development device enrollment code" || entry["msg"] == "authkit: message (development log sender)") &&
+				entry["email"] == email {
+				if c, _ := entry["code"].(string); c != "" {
+					code = c
+				}
 			}
 		}
 		return code != ""

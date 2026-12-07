@@ -9,7 +9,11 @@ use std::{
 
 use api::{
     error::{Error, Kind},
-    calcifer::project::{Clip, ClipNow, Timeline, TimelineNow, TrackNow},
+    calcifer::{
+        node,
+        project::{Clip, ClipNow, Timeline, TimelineNow, Track, TrackNow},
+        tool::{EDIT, EDIT_FPS},
+    },
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
@@ -257,29 +261,18 @@ pub(crate) struct Canvas {
 impl Canvas {
     /// What a cut's fields say: `fps`, `aspect_ratio`, `resolution`. What can't be read is said, and left at its default.
     pub(crate) fn of(fields: &Map<String, Value>, said: &mut Vec<String>) -> Self {
-        let fps = match fields.get("fps").and_then(Value::as_f64) {
-            Some(fps) if fps.is_finite() && fps > 0.0 && fps <= 240.0 => fps,
-            Some(fps) => {
-                said.push(format!("fps {fps} isn't a frame rate like 24, 25 or 30, so Cozy cuts at 24."));
-                24.0
-            }
-            None => 24.0,
+        let set = |field: &str| fields.get(field).filter(|value| !value.is_null());
+        let fps = set("fps").map_or(EDIT_FPS as f64, |value| {
+            fps_of(value).unwrap_or_else(|why| {
+                said.push(format!("fps {} {why}, so Cozy cuts at {EDIT_FPS}.", text(value)));
+                EDIT_FPS as f64
+            })
+        });
+        let mut read = |field: &str, of: fn(&Value) -> Result<f64, &'static str>| {
+            set(field).and_then(|value| of(value).map_err(|why| said.push(format!("{field} {} {why}, so Cozy ignored it.", text(value)))).ok())
         };
-        let short = fields.get("resolution").map(text).and_then(|written| {
-            let short = written.strip_suffix('p').and_then(|n| n.parse::<u64>().ok()).filter(|n| *n >= 16);
-            if short.is_none() {
-                said.push(format!("resolution {written} isn't a size like 1080p or 1440p, so Cozy ignored it."));
-            }
-            short
-        });
-        let side = |text: &str| text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
-        let ratio = fields.get("aspect_ratio").map(text).and_then(|written| {
-            let ratio = written.split_once(':').and_then(|(w, h)| Some(side(w)? / side(h)?));
-            if ratio.is_none() {
-                said.push(format!("aspect_ratio {written} isn't a ratio like 16:9 or 2.39:1, so Cozy ignored it."));
-            }
-            ratio
-        });
+        let short = read("resolution", short_of).map(|short| short as u64);
+        let ratio = read("aspect_ratio", ratio_of);
         Self { ratio, short, fps }
     }
 
@@ -297,6 +290,35 @@ impl Canvas {
             false => size(ratio, first.0.min(first.1)),
         }
     }
+}
+
+/// Why an Edit can't use `value` as its `field` (`fps`, `resolution`, `aspect_ratio`), as its cut reads them (`Canvas::of`); None: it can.
+pub(crate) fn unusable(field: &str, value: &Value) -> Option<String> {
+    let of: fn(&Value) -> Result<f64, &'static str> = match field {
+        "fps" => fps_of,
+        "resolution" => short_of,
+        "aspect_ratio" => ratio_of,
+        _ => return None,
+    };
+    of(value).err().map(str::to_owned)
+}
+
+/// An Edit's frame rate: a number above 0, at most 240.
+fn fps_of(value: &Value) -> Result<f64, &'static str> {
+    let fps = value.as_f64().or_else(|| value.as_str()?.trim().parse().ok());
+    fps.filter(|fps: &f64| fps.is_finite() && *fps > 0.0 && *fps <= 240.0).ok_or("isn't a frame rate: a number above 0, at most 240")
+}
+
+/// An Edit's short edge, `<n>p`: n pixels, at least 16.
+fn short_of(value: &Value) -> Result<f64, &'static str> {
+    let short = text(value).strip_suffix('p').and_then(|n| n.parse::<u64>().ok()).filter(|n| *n >= 16);
+    short.map(|short| short as f64).ok_or("isn't a size: a whole number of pixels from 16, then p, like 1080p")
+}
+
+/// An Edit's shape, `width:height`, each above 0.
+fn ratio_of(value: &Value) -> Result<f64, &'static str> {
+    let side = |text: &str| text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    text(value).split_once(':').and_then(|(w, h)| Some(side(w)? / side(h)?)).ok_or("isn't a ratio: width:height, each above 0, like 16:9 or 2.39:1")
 }
 
 /// Width and height on this aspect for `short` as its short edge, each even.
@@ -330,6 +352,28 @@ pub(crate) fn clips(fields: &Map<String, Value>, reads: &[ReadNow]) -> Vec<Clip>
         Some(tracks) => clips_of(tracks),
         None => reads.iter().map(|read| Clip { clip: format!("<{}>", read.name), ..Default::default() }).collect(),
     }
+}
+
+/// An Edit's timeline once `fields` are written over `held`: at a new frame rate each clip's points (`in`, `out`, a still's `frames`) move
+/// to the frame at the same time, rounded half up as the page's `Math.round` was, so each clip keeps its time. None: it isn't an Edit after
+/// the write, its rate stays, the write sets its own timeline (written at the new rate), or it has none.
+pub(crate) fn retimed_timeline(held: &Map<String, Value>, fields: &Map<String, Value>) -> Option<Value> {
+    let tool = match fields.get("tool") {
+        Some(tool) => tool.as_str(),
+        None => held.get("tool").and_then(Value::as_str),
+    };
+    let edit = tool.is_some_and(|tool| node::plain(tool.trim()).trim_start_matches("_/") == EDIT);
+    if !edit || !fields.contains_key("fps") || fields.contains_key("timeline") || fields.contains_key("tracks") {
+        return None;
+    }
+    let tracks = held.get("tracks")?;
+    let (from, to) = (Canvas::of(held, &mut vec![]).fps, Canvas::of(fields, &mut vec![]).fps);
+    if (from - to).abs() < f64::EPSILON {
+        return None;
+    }
+    let at = |frame: Option<u64>| frame.map(|frame| (frame as f64 * to / from).round() as u64);
+    let clips = clips_of(tracks).into_iter().map(|clip| Clip { first: at(clip.first), out: at(clip.out), frames: at(clip.frames), ..clip }).collect();
+    Some(serde_json::to_value(Timeline { tracks: vec![Track { clips }] }).expect("clips serialize"))
 }
 
 /// `fields` as the file writes them, the wire's `timeline` as `tracks`. What can be fixed is, and said.
@@ -692,6 +736,7 @@ fn spans(start: u64, end: u64, frames: u64, keys: &[u64]) -> Vec<(u64, u64, bool
 struct Probe {
     video: String,
     size: (u64, u64),
+    display_aspect: Option<f64>,
     pix_fmt: String,
     rate: f64,
     rate_text: String,
@@ -723,13 +768,13 @@ fn bit_rate(bit_rate: Option<u64>) -> Vec<String> {
 /// What is measured of a file of `field`, when ffprobe reads it: a video's shape, a picture's size and its share fully transparent, a sound's length.
 pub(crate) fn measured(ffmpeg: &Path, ffprobe: &Path, path: &Path, field: &str) -> Option<folder::File> {
     if field == "audio" {
-        let duration_ms = (seconds_of(ffprobe, path)? * 1000.0).round() as u64;
-        return (duration_ms > 0).then(|| folder::File { duration_ms, ..Default::default() });
+        let duration_ms = (audio_seconds(ffprobe, path)? * 1000.0).round() as u64;
+        return (duration_ms > 0).then(|| folder::File { duration_ms, audio_measured: true, ..Default::default() });
     }
     let probe = probe(ffprobe, path, false).ok()?;
     let (width, height) = probe.size;
     Some(match field {
-        "video" => folder::File { width, height, fps: probe.rate, frames: probe.frames, ..Default::default() },
+        "video" => folder::File { width, height, display_aspect: probe.display_aspect, fps: probe.rate, frames: probe.frames, ..Default::default() },
         // As it's drawn: a camera's JPEG turned a quarter by its EXIF is as tall as it's wide (cl-918).
         _ => {
             let (width, height) = if orientation(path) >= 5 { (height, width) } else { (width, height) };
@@ -866,6 +911,74 @@ pub(crate) fn seconds_of(ffprobe: &Path, path: &Path) -> Option<f64> {
     String::from_utf8_lossy(&done.stdout).trim().parse().ok()
 }
 
+fn audio_seconds(ffprobe: &Path, path: &Path) -> Option<f64> {
+    let result = Media::new(ffprobe)
+        .args(["-v", "error", "-select_streams", "a:0", "-show_entries",
+            "stream=codec_name,duration,sample_rate:format=duration,format_name", "-of", "json"])
+        .input(path).output().ok()?;
+    if !result.status.success() { return None; }
+    let data: Value = serde_json::from_slice(&result.stdout).ok()?;
+    let stream = data["streams"].get(0)?;
+    let seconds = |value: &Value| {
+        let time: f64 = value.as_str()?.parse().ok()?;
+        (time.is_finite() && time > 0.0).then_some(time)
+    };
+    let duration = seconds(&data["format"]["duration"]).or_else(|| seconds(&stream["duration"]))?;
+    // An MP3's container duration counts its encoder delay and end padding, or not, by ffprobe's version: its frames' own span says it.
+    if data["format"]["format_name"] == "mp3" && let Some(rate) = number(&stream["sample_rate"]).filter(|&rate| rate > 0) {
+        return Some(mp3_seconds(ffprobe, path, duration, rate).filter(|&time| time > 0.0).unwrap_or(duration));
+    }
+    Some(duration)
+}
+
+/// An MP3's playable seconds: its first frame to its last one's end, less the encoder delay and end padding its edge packets declare
+/// (`Skip Samples`). It reads the first packet and the last second only.
+fn mp3_seconds(ffprobe: &Path, path: &Path, duration: f64, rate: u64) -> Option<f64> {
+    let intervals = if duration <= 1.0 { "%".to_owned() } else { format!("%+#1,{:.6}%", duration - 1.0) };
+    let result = Media::new(ffprobe)
+        .args(["-v", "error", "-select_streams", "a:0", "-read_intervals", &intervals, "-show_packets", "-show_entries",
+            "packet=pts_time,duration_time:packet_side_data=side_data_type,skip_samples,discard_padding", "-of", "json"])
+        .input(path).output().ok()?;
+    if !result.status.success() { return None; }
+    let data: Value = serde_json::from_slice(&result.stdout).ok()?;
+    let packets = data["packets"].as_array()?;
+    let time = |value: &Value| value.as_str()?.parse::<f64>().ok().filter(|time| time.is_finite());
+    let (first, last) = (packets.first()?, packets.last()?);
+    let span = time(&last["pts_time"])? + time(&last["duration_time"])? - time(&first["pts_time"])?;
+    let padding = packets.iter()
+        .flat_map(|packet| packet["side_data_list"].as_array().into_iter().flatten())
+        .filter(|side| side["side_data_type"] == "Skip Samples");
+    let head = padding.clone().filter_map(|side| number(&side["skip_samples"])).max().unwrap_or(0);
+    let tail = padding.filter_map(|side| number(&side["discard_padding"])).max().unwrap_or(0);
+    Some(span - head.checked_add(tail)? as f64 / rate as f64)
+}
+
+/// Display geometry from just the video header, for a file whose other measurements are already known.
+pub(crate) fn display_aspect(ffprobe: &Path, path: &Path) -> Option<f64> {
+    let done = Media::new(ffprobe)
+        .args(["-v", "error", "-select_streams", "V:0", "-show_entries",
+            "stream=width,height,display_aspect_ratio,sample_aspect_ratio:stream_tags=rotate:stream_side_data=rotation", "-of", "json"])
+        .input(path).output().ok()?;
+    let data: Value = serde_json::from_slice(&done.stdout).ok()?;
+    video_aspect(data["streams"].get(0)?)
+}
+
+fn video_aspect(stream: &Value) -> Option<f64> {
+    let ratio = |value: &Value| {
+        let (width, height) = value.as_str()?.split_once(':')?;
+        let (width, height) = (width.parse::<u64>().ok()?, height.parse::<u64>().ok()?);
+        (width > 0 && height > 0).then(|| width as f64 / height as f64)
+    };
+    let display = ratio(&stream["display_aspect_ratio"]).or_else(|| {
+        let (width, height) = (number(&stream["width"])?, number(&stream["height"])?);
+        (width > 0 && height > 0).then(|| width as f64 / height as f64 * ratio(&stream["sample_aspect_ratio"]).unwrap_or(1.0))
+    })?;
+    let rotation = stream["side_data_list"].as_array().and_then(|items| items.iter().find_map(|item| item["rotation"].as_i64()))
+        .or_else(|| stream["tags"]["rotate"].as_str()?.parse().ok())
+        .unwrap_or(0);
+    Some(if rotation.rem_euclid(180) == 90 { display.recip() } else { display })
+}
+
 /// Whether the picture at `path` has an alpha channel, or a palette that may.
 pub(crate) fn has_alpha(ffprobe: &Path, path: &Path) -> bool {
     let args = ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=pix_fmt", "-of", "csv=p=0"];
@@ -888,13 +1001,13 @@ fn probe(ffprobe: &Path, path: &Path, keys: bool) -> Result<Probe, Error> {
     let read_json: Value = serde_json::from_slice(&read(&[
         "-count_packets",
         "-show_entries",
-        "stream=codec_type,codec_name,width,height,pix_fmt,r_frame_rate,nb_frames,nb_read_packets,bit_rate,sample_rate,channels:format=duration,bit_rate,start_time",
+        "stream=codec_type,codec_name,width,height,display_aspect_ratio,sample_aspect_ratio,pix_fmt,r_frame_rate,nb_frames,nb_read_packets,bit_rate,sample_rate,channels:stream_disposition=attached_pic:stream_tags=rotate:stream_side_data=rotation:format=duration,bit_rate,start_time",
         "-of",
         "json",
     ])?)
     .unwrap_or_default();
     let streams = read_json["streams"].as_array().cloned().unwrap_or_default();
-    let video = streams.iter().find(|s| s["codec_type"] == "video").cloned().unwrap_or_default();
+    let video = streams.iter().find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"].as_u64() != Some(1)).cloned().unwrap_or_default();
     let (Some(width), Some(height)) = (video["width"].as_u64(), video["height"].as_u64()) else {
         return Err(failed(format!("ffprobe can't find a video in {}.", path.display())));
     };
@@ -908,7 +1021,7 @@ fn probe(ffprobe: &Path, path: &Path, keys: bool) -> Result<Probe, Error> {
     let seconds = read_json["format"]["duration"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0.0);
     let start = read_json["format"]["start_time"].as_str().and_then(|d| d.parse::<f64>().ok()).unwrap_or(0.0);
     let keys = match keys {
-        true => read(&["-select_streams", "v:0", "-skip_frame", "nokey", "-show_entries", "frame=pts_time", "-of", "csv=p=0"])?,
+        true => read(&["-select_streams", "V:0", "-skip_frame", "nokey", "-show_entries", "frame=pts_time", "-of", "csv=p=0"])?,
         false => vec![],
     };
     let keys = (String::from_utf8_lossy(&keys).lines())
@@ -918,6 +1031,7 @@ fn probe(ffprobe: &Path, path: &Path, keys: bool) -> Result<Probe, Error> {
     Ok(Probe {
         video: format!("{codec} {width}x{height} {pix_fmt} {rate_text}"),
         size: (width, height),
+        display_aspect: video_aspect(&video),
         pix_fmt,
         rate,
         rate_text,

@@ -1,7 +1,8 @@
 """Tiny MiniMax H3: the package's own constructors (the AdaLN-pruned dual DiT, the truncated Qwen3-VL conditioner, the
 video and audio VAEs, the PDD turbo overlay) at a few channels, with timestep plans of 2 and 3 evaluations, written as the
 five-root checkpoint and the turbo LoRA by TensorFS's own writer, beside Alissonerdx's VFX edit LoRA, which `edit` stacks
-on Ref2VA as a caller LoRA (drive.py `compose`).
+on Ref2VA as a caller LoRA (drive.py `compose`). The conditioner is also its own checkpoint, as the encoder's release is,
+keyed by the `text_encoder` slot's name: bound under whichever encoder the package defaults to (se-160).
 
 The release geometry (56 heads x 128, 50 layers, a 5120-wide conditioner) is pinned by `_validate_model_contract`;
 a tiny model cannot meet it, so that one check is waived (WAIVE) and stays GPU-only. The canvas (768 short edge) and the
@@ -159,6 +160,8 @@ def models(root: Path, store: Path) -> dict[str, Path | str]:
     qwen_processor(processor)
     processor_assets = {f"processor/{path.name}": path.read_bytes() for path in sorted(processor.iterdir()) if path.is_file()}
     _write(base, "text_encoder", text, sections["text_encoder"], processor_assets)
+    encoder = tensorfs.Writer(cache_dir=store)
+    _write(encoder, "text_encoder", text, sections["text_encoder"], processor_assets)
     vae = module(official._apply_video_vae_dtype(TileBatchedVideoVAE.from_config(sections["vae"])))
     _fill(vae, 2)
     _write(base, "vae", vae, sections["vae"], {})
@@ -184,7 +187,7 @@ def models(root: Path, store: Path) -> dict[str, Path | str]:
         overlay = module(built.components[_TURBO[trunk]])
         _fill(overlay, seed)
         _write(lora, _TURBO[trunk], overlay, overlays[_TURBO[trunk]], {official.PLAN_ASSET: turbo[trunk].canonical_bytes()})
-    return {H3: base.commit().id, "alibaba-pai/minimax-h3-turbo-lora@1.0.1": lora.commit().id,
+    return {H3: base.commit().id, "text_encoder": encoder.commit().id, "alibaba-pai/minimax-h3-turbo-lora@1.0.1": lora.commit().id,
             REGENERATE: _regenerate(store), UPSCALER: _upscaler(store), VFX_EDIT: _edit_lora(store, dits["ref2va"])}
 
 
@@ -288,14 +291,15 @@ def clip(frames: int) -> Callable[[Path], Path]:
     return make
 
 
-#: An edit's summary and two beats on a 5 s plate.
+#: An edit's summary and two beats on a 5 s plate, each beat opening with the edit LoRA's trigger as the page writes it
+#: (packages #1017: the package adds none). Its `vfx_edit` slot's LoRA is the one its rule picks; the other four go unbound.
 _EDIT: dict[str, Json] = {
     "edit": "vfx_edit", "summary": {"text": "A red fox crosses a winter field at dusk."}, "seed": 7, "quality": "full",
-    "beats": [{"duration": 2, "description": {"text": "a red fox runs across a snowy field"}},
-              {"duration": 3, "description": {"text": "the fox stops and looks back"}}],
+    "beats": [{"duration": 2, "description": {"text": "vfx_edit: a red fox runs across a snowy field"}},
+              {"duration": 3, "description": {"text": "vfx_edit: the fox stops and looks back"}}],
 }
 #: What H3 is told, in order, in the text the take's latents keep (`shot.upscale_prompt`): the summary, then each beat at
-#: its time on the plate's clock, the edit LoRA's trigger opening each.
+#: its time on the plate's clock.
 _EDIT_SAID = ("A red fox crosses a winter field at dusk.", "[Shot 1] vfx_edit: a red fox runs across a snowy field",
               "At 00:02.000, vfx_edit: the fox stops and looks back")
 
@@ -339,8 +343,10 @@ CELLS: list[Cell] = [
     {"entry": "generate", "name": "beat", "payload": {
         "beats": [{"duration": 5, "description": {"text": "a red fox runs across a snowy field"}}], "seed": 7,
         "quality": "full"}},
-    # cl-1103: a pickup whose take has no latents opens its new part on the take's frame, by FL2VA, which its rules must
-    # fetch up front (drive.py `missed`); it then joins the take's kept start.
+    # cl-1103, se-177 (packages #1058): a pickup whose take has no latents goes on from the take's last 22 frames and second
+    # of sound, encoded, on Ref2VA, which its rules fetch up front (drive.py `missed`). The new part is spliced into the take
+    # by packet copy (`Outputs.splice_video`), so the result keeps the take's own size, rate and sound (320x180, 48 kHz),
+    # and returns no latents.
     {"entry": "generate", "name": "pickup-take", "payload": {
         "beats": [{"duration": 5, "description": {"text": "the fox stops and looks back"}}], "seed": 7, "quality": "full",
         "pickup": {"take": {}, "out_frame": 124}},

@@ -17,9 +17,30 @@ web_chrome() {
   esac
 }
 
+# web_playwright <test|core> <default-prefix> <log>: echoes a prefix holding @playwright/test or playwright-core 1.55.0,
+# reusing CI's cached PLAYWRIGHT_DIR when already populated so web shards skip live npm installs.
+web_playwright() {
+  local kind=$1 dir=$2 log=$3 pkg marker target
+  if [ "$kind" = test ]; then
+    pkg=@playwright/test@1.55.0
+    marker=node_modules/@playwright/test/cli.js
+  else
+    pkg=playwright-core@1.55.0
+    marker=node_modules/playwright-core/package.json
+  fi
+  if [ -n "${PLAYWRIGHT_DIR:-}" ] && [ -f "$PLAYWRIGHT_DIR/$marker" ]; then
+    printf '%s\n' "$PLAYWRIGHT_DIR"
+    return 0
+  fi
+  target=${PLAYWRIGHT_DIR:-$dir}
+  npm install -s --prefix "$(web_path "$target")" "$pkg" > "$log" 2>&1 || return 1
+  printf '%s\n' "$target"
+}
+
 # web_suite <lane> <cell...> (cl-973): each cell web/<cell>.spec.js, several at once through Playwright Test (web/playwright.config.js)
 # on this job's Calcifer, each on a project and a browser context of its own. Then one check a failed cell, and each cell's time and the
-# 1-minute load as it ended. <lane>: 1, 2, 3 (Chrome), engines (Firefox's `@engines` cells, and `@vault`), solo (`@solo`, one at a time),
+# 1-minute load as it ended. <lane>: 1, 2, 3 (Chrome), engines (Firefox's `@engines` cells, and `@vault`), media (Chrome then Firefox, one
+# at a time), solo (`@solo`, one at a time),
 # native (one at a time, as it holds `@solo` tests), or a cell's own name (by hand: whichever project takes it, one at a time).
 web_suite() {
   local lane=$1 pw=$OUT/playwright-test chrome cell engine code line web=$OUT/web xvfb=
@@ -34,12 +55,13 @@ web_suite() {
     # A file pattern is a regex on its path: anchored, `create` can't take every file under cozy-creator/.
     filters+=("[\\/]$cell\\.spec\\.js\$")
   done
-  npm install -s --prefix "$(web_path "$pw")" @playwright/test@1.55.0 > "$OUT/web-npm.log" 2>&1 \
+  pw=$(web_playwright test "$pw" "$OUT/web-npm.log") \
     || { check "web-$lane: npm install @playwright/test failed: $(tail -c 300 "$OUT/web-npm.log")"; return; }
   case $lane in
     1 | 2 | 3) projects=(chrome) ;;
-    engines)
-      projects=(firefox vault)
+    # media: what plays many videos at once and reads this runner's sockets, the job to itself, in Chrome then Firefox (`@engines`).
+    engines | media)
+      if [ "$lane" = engines ]; then projects=(firefox vault); else projects=(chrome firefox) workers=(--workers=1); fi
       # H.264 is the system's libavcodec on Linux: with none, Firefox says "This browser can't play it" (41966978063).
       bash "$here/install-browser-deps.sh" "$pw" > "$OUT/web-firefox-deps.log" 2>&1 \
         || { check "web-$lane: Firefox's dependencies failed: $(tail -c 300 "$OUT/web-firefox-deps.log")"; return; }
@@ -103,7 +125,7 @@ web_alone() {
   step "web-$name, by hand"
   chrome=$(web_chrome)
   [ -n "$chrome" ] && [ -x "$chrome" ] || { check "web-$name: no Google Chrome on this runner (${chrome:-none})"; return; }
-  npm install -s --prefix "$(web_path "$pw")" playwright-core@1.55.0 > "$OUT/web-npm.log" 2>&1 \
+  pw=$(web_playwright core "$pw" "$OUT/web-npm.log") \
     || { check "web-$name: npm install playwright-core failed: $(tail -c 300 "$OUT/web-npm.log")"; return; }
   json=$OUT/web-$name.json
   RESTART=$(web_restart "$lock") HOLDER=$(web_path "$lock") ARGV_LOG=$(web_path "$OUT/argv.log") LAST_LOOK=$(web_path "$OUT/web-$name") SHOT=$(web_path "$OUT/web-$name") \
@@ -129,7 +151,7 @@ local lock=$HOME/.cozy/calcifer/calcifer.lock.holder P=$OUT/web-project pic=$OUT
 local addr token base chrome id
 chrome=$(web_chrome)
 [ -n "$chrome" ] && [ -x "$chrome" ] || { check "web-serves: no Google Chrome on this runner (${chrome:-none})"; return; }
-npm install -s --prefix "$(web_path "$pw")" playwright-core@1.55.0 > "$OUT/web-npm.log" 2>&1 || { check "web-serves: npm install playwright-core failed: $(tail -c 300 "$OUT/web-npm.log")"; return; }
+pw=$(web_playwright core "$pw" "$OUT/web-npm.log") || { check "web-serves: npm install playwright-core failed: $(tail -c 300 "$OUT/web-npm.log")"; return; }
 starter_project "$P" > "$OUT/web-new.txt" 2>&1 || { check "web-serves: project new failed: $(tail -c 300 "$OUT/web-new.txt")"; return; }
 id=$(status "$P" | jq -r '.id // empty')
 [ -n "$id" ] || { check "web-serves: the project has no id"; return; }

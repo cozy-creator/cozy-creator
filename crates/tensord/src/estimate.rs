@@ -32,9 +32,11 @@ pub(crate) fn whole_ms(engine: &Engine, record: &Execution) -> io::Result<Option
         true => vec![],
         false => engine.run_times(&function_key(&invocation.package, &invocation.entrypoint), HISTORY)?,
     };
-    // A started run is its function's first call here when none ran before it (cold), else a later one (warm).
-    let time = estimate::time(&runs, &JobSize::of(&invocation.input), 0.0, None, !runs.is_empty());
-    Ok((time.basis != v1::Basis::None).then(|| time.at(held_width(record))))
+    // A started run is its function's first call here when none ran before it (cold), else a later one (warm); its size as its
+    // record keeps it, as its runs here are kept. This machine knows no release's rows, so its runs scale in proportion.
+    let size = record.size.clone().unwrap_or_else(|| JobSize::of(&invocation.input));
+    let time = estimate::time(&runs, &size, &estimate::Shape::default(), None, !runs.is_empty());
+    Ok(time.at(held_width(record)))
 }
 
 /// A root the machine gives its width as it starts: no count asked, and more than one width.
@@ -58,6 +60,15 @@ pub(crate) fn link(service: &Service) -> f64 {
         true => after as f64 / took.as_secs_f64(),
         false => 0.0,
     }
+}
+
+/// What its downloads read off its NFS drive (cl-1282), bytes a second, once 1 GiB came; 0 before. None: it has none.
+pub(crate) fn drive(service: &Service) -> Option<f64> {
+    let (bytes, time) = service.publisher()?.machine().volume_read()?;
+    Some(match bytes >= MEASURED_LINK && !time.is_zero() {
+        true => bytes as f64 / time.as_secs_f64(),
+        false => 0.0,
+    })
 }
 
 /// A root not ended: its id, its caller and its caller's id for it, and as Status lists it.
@@ -132,6 +143,7 @@ pub(crate) fn roots(service: &Service) -> io::Result<Vec<Root>> {
     let engine = &service.engine;
     let gpus = service.pool().map_or(0, |pool| pool.serving_width());
     let downloading = crate::activity::downloading();
+    let on_drive = crate::activity::drive_left();
     let mut held: HashMap<String, Vec<Installation>> = HashMap::new();
     let mut roots = vec![];
     let records = engine.nonterminal(usize::MAX)?;
@@ -142,10 +154,8 @@ pub(crate) fn roots(service: &Service) -> io::Result<Vec<Root>> {
     }
     for record in &records {
         let invocation = &record.invocation;
-        // A project's fetch ahead (a function's warm run) fetches behind every run; it holds no place in the line. Nor does a
-        // speculative run (cl-1123 D): any call takes its GPU at once, and the call that is its request adopts it.
-        if !invocation.parent.is_empty() || (invocation.prepares && !invocation.entrypoint.is_empty())
-            || (invocation.background && !invocation.prepares) {
+        // A project's fetch ahead (a function's warm run) fetches behind every run; it holds no place in the line.
+        if !invocation.parent.is_empty() || (invocation.prepares && !invocation.entrypoint.is_empty()) {
             continue;
         }
         let actor = record.submission.as_ref().map(|s| s.actor.clone()).unwrap_or_default();
@@ -193,6 +203,13 @@ pub(crate) fn roots(service: &Service) -> io::Result<Vec<Root>> {
                 models
             }
         };
+        let bytes_left = match running {
+            // Its own are here; what its calls not started wait for is still to come.
+            true => mine.iter().filter(|call| call.state == State::Queued).map(|call| fetching(call)).sum(),
+            false => fetching(record),
+        };
+        // Of them, the NFS drive's share of what the downloads it waits on have left (cl-1282).
+        let (left, drive) = models.iter().filter_map(|model| on_drive.get(model)).fold((0, 0), |all: (u64, u64), one| (all.0 + one.0, all.1 + one.1));
         let queued = v1::Queued {
             run: String::new(),
             function: match private || package.is_empty() {
@@ -208,11 +225,8 @@ pub(crate) fn roots(service: &Service) -> io::Result<Vec<Root>> {
             gpu_at_unix_ms: gpu_at as i64,
             gpu_waits: lane && gpu_at == 0,
             models,
-            bytes_left: match running {
-                // Its own are here; what its calls not started wait for is still to come.
-                true => mine.iter().filter(|call| call.state == State::Queued).map(|call| fetching(call)).sum(),
-                false => fetching(record),
-            },
+            bytes_left,
+            drive_left: (u128::from(bytes_left) * u128::from(drive.min(left)) / u128::from(left.max(1))) as u64,
             client: crate::clients::name(&actor),
             ..stepped(record, private)
         };
@@ -244,11 +258,13 @@ pub(crate) fn widths(service: &Service, pool: &crate::gpu_service::Pool) -> io::
     let machine = estimate::Machine {
         gpus: pool.serving_width(),
         link: if link > 0.0 { link / 1e3 } else { LINK },
+        drive: drive(service).unwrap_or(0.0) / 1e3,
         card,
+        memory: 0,
         nvlink,
         times,
         now_ms: crate::machine::lifecycle::now_ms(),
-        // Its own packing knows no release's benchmarks (cl-1024): what it never ran here is a minute; Calcifer's quotes know them.
+        // Its own packing knows no release's benchmarks (cl-1024): what it never ran here is untimed; Calcifer's quotes know them.
         references: None,
         named: HashMap::new(),
     };
@@ -257,6 +273,6 @@ pub(crate) fn widths(service: &Service, pool: &crate::gpu_service::Pool) -> io::
     let placed = estimate::pack(machine.gpus, &jobs);
     Ok((roots.into_iter().zip(jobs).zip(placed))
         .filter(|((root, job), place)| job.running.is_none() && root.queued.chooses && place.width > 0)
-        .map(|((root, _), place)| (root.id, Start { width: place.width, wait_ms: place.known.then_some(place.start_ms.max(0.0) as u64) }))
+        .map(|((root, _), place)| (root.id, Start { width: place.width, wait_ms: place.start_ms.map(|ms| ms.max(0.0) as u64) }))
         .collect())
 }

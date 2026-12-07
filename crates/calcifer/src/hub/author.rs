@@ -108,7 +108,12 @@ impl Stage {
                     .is_some_and(|rest| rest.is_empty() || rest.trim_start().starts_with(['<', '>', '=', '!', '~', ';', '[']))
             })
         };
-        let capped: Vec<String> = (doc["project"]["dependencies"].as_array().into_iter().flatten())
+        let capped: Vec<String> = doc
+            .get("project")
+            .and_then(|project| project.get("dependencies"))
+            .and_then(toml_edit::Item::as_array)
+            .into_iter()
+            .flatten()
             .filter_map(|spec| spec.as_str())
             .filter(|spec| on_layer(spec) && (spec.contains('<') || spec.contains("==") || spec.contains("~=")))
             .map(str::to_owned)
@@ -119,6 +124,7 @@ impl Stage {
                 capped.join(", ")
             ));
         }
+        uv_tables(&mut doc)?;
         let excluded = (doc["tool"]["uv"]["exclude-dependencies"].or_insert(toml_edit::value(toml_edit::Array::new())))
             .as_array_mut()
             .ok_or_else(|| refuse("project_invalid", "tool.uv.exclude-dependencies is not a list"))?;
@@ -168,7 +174,15 @@ impl Stage {
             sources.insert("tensorfs", toml_edit::value(source));
             // uv reads a source only for a dependency the project names itself.
             let named = |spec: &str| spec.trim_start().strip_prefix("tensorfs").is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || "-_.".contains(c)));
-            let dependencies = doc["project"]["dependencies"].as_array_mut()
+            let project = doc.as_table_mut().entry("project").or_insert(toml_edit::table());
+            *project = std::mem::take(project).into_table().map_or_else(|item| item, toml_edit::Item::Table);
+            let project = project
+                .as_table_mut()
+                .ok_or_else(|| refuse("project_invalid", "project in pyproject.toml is not a table"))?;
+            let dependencies = project
+                .entry("dependencies")
+                .or_insert(toml_edit::value(toml_edit::Array::new()))
+                .as_array_mut()
                 .ok_or_else(|| refuse("project_invalid", "project.dependencies is not a list"))?;
             if !dependencies.iter().any(|spec| spec.as_str().is_some_and(named)) {
                 dependencies.push("tensorfs");
@@ -289,6 +303,17 @@ impl Stage {
         };
         platform::tools::uv_listed(lock, |(_, said)| Some(said.as_str()), || false).map_err(|(error, _)| error)
     }
+}
+
+/// `[tool]` and `[tool.uv]` as tables, made if missing. toml_edit makes a missing one inline when indexed through, and never writes a
+/// table set inside an inline one: a script's copy (no `[tool.uv]`) lost the RC Runtime's URL source and locked PyPI's (cl-1281).
+fn uv_tables(doc: &mut toml_edit::DocumentMut) -> Result<(), Error> {
+    fn table<'a>(parent: &'a mut toml_edit::Table, key: &str) -> Result<&'a mut toml_edit::Table, Error> {
+        let item = parent.entry(key).or_insert(toml_edit::table());
+        *item = std::mem::take(item).into_table().map_or_else(|item| item, toml_edit::Item::Table);
+        item.as_table_mut().ok_or_else(|| refuse("project_invalid", format!("{key} in pyproject.toml is not a table")))
+    }
+    table(table(doc.as_table_mut(), "tool")?, "uv").map(drop)
 }
 
 /// A `tensorhub` source table's index renamed `to`: one of several the copy binds.
@@ -561,7 +586,7 @@ pub(super) async fn publish(api: &Arc<Api>, hub: &Origin, code: &LocalCode, ask:
         .map(|f| PackageDeclaredFile { digest: f.digest.clone(), length: f.length, path: f.path.clone() })
         .collect();
     let interface = files.iter().find(|f| f.path == INTERFACE).ok_or_else(|| refuse("package_interface_missing", "the build described nothing"))?;
-    let benchmarks = blocking(|| benchmarks(&project.root, &interface.local))?;
+    let benchmarks = blocking(|| benchmarks(&project.root, &interface.local, say))?;
     if !benchmarks.is_empty() {
         say(&format!("with {} benchmarks from {BENCHMARKS}", benchmarks.len()));
     }
@@ -677,19 +702,26 @@ fn unmet(error: Error, pins: &BTreeMap<String, String>, account: &str, hub: &Ori
 const INTERFACE: &str = "metadata/package-interface.json";
 /// The package's benchmarks, beside its pyproject.toml (cl-1024): optional, written by `cozy package benchmarks` or a release's gate.
 pub(crate) const BENCHMARKS: &str = "benchmarks.json";
+/// The most of a row's `note` the Hub keeps, in bytes (its `validateBenchmark`).
+const NOTE_BYTES: usize = 200;
 
 /// The benchmarks a release of the package at `root` declares (cl-1024): its `benchmarks.json`, every row whole and naming a function
-/// of its interface (`interface`, as the build described it), refused by row before anything uploads. None without the file.
-fn benchmarks(root: &Path, interface: &Path) -> Result<Vec<PackageBenchmark>, Error> {
+/// of its interface (`interface`, as the build described it), refused by row before anything uploads. None without the file. A field
+/// this cozy doesn't read is left out of its rows and said once, with them (cl-1279, Paul: "warning, not error"): a newer cozy's
+/// rows publish. So is a note longer than the Hub keeps, cut at a character to fit (fix, don't refuse).
+fn benchmarks(root: &Path, interface: &Path, say: Say<'_>) -> Result<Vec<PackageBenchmark>, Error> {
     let path = root.join(BENCHMARKS);
     let Ok(text) = fs::read(&path) else { return Ok(vec![]) };
     let wrong = |why: String| refuse("benchmarks_invalid", format!("{BENCHMARKS}: {why}"));
-    let mut unknown = vec![];
-    let rows: Vec<PackageBenchmark> = serde_ignored::deserialize(&mut serde_json::Deserializer::from_slice(&text), |at| unknown.push(at.to_string()))
-        .map_err(|e| wrong(format!("not a list of benchmarks: {e}")))?;
-    if let Some(at) = unknown.first() {
-        return Err(wrong(format!("{at} is no field of a benchmark")));
-    }
+    let mut unread: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut rows: Vec<PackageBenchmark> = serde_ignored::deserialize(&mut serde_json::Deserializer::from_slice(&text), |at| {
+        let mut steps = vec![];
+        walk(&at, &mut steps);
+        if let Some((row, field)) = steps.split_first().and_then(|(row, field)| Some((row.parse().ok()?, field.join(".")))) {
+            unread.entry(field).or_default().insert(row);
+        }
+    })
+    .map_err(|e| wrong(format!("not a list of benchmarks: {e}")))?;
     let document: serde_json::Value = serde_json::from_slice(&fs::read(interface).map_err(|e| refuse("package_interface_unreadable", e))?)
         .map_err(|e| refuse("package_interface_unreadable", e))?;
     let callables = ::api::interface::Interface::parse(&document).map_err(|e| refuse("package_interface_unreadable", e.to_string()))?.callables;
@@ -699,8 +731,10 @@ fn benchmarks(root: &Path, interface: &Path) -> Result<Vec<PackageBenchmark>, Er
     for (at, row) in rows.iter().enumerate() {
         let why = match row {
             row if !callables.iter().any(|callable| callable.name == row.function) => Some(format!("{:?} is no function of this package", row.function)),
-            row if row.gpu.is_empty() || row.gpu.len() > 128 => Some("its gpu is empty or longer than 128 bytes".into()),
-            row if !(1..=8).contains(&row.gpus) => Some(format!("gpus {} is not 1 to 8", row.gpus)),
+            // A CPU row (cl-1279): no GPU, and the processor it ran on.
+            row if row.gpus == 0 && (!row.gpu.is_empty() || row.cpu.is_empty() || row.cpu.len() > 128) => Some("a CPU row (gpus 0) names its cpu in at most 128 bytes, and no gpu".into()),
+            row if row.gpus > 0 && (row.gpu.is_empty() || row.gpu.len() > 128) => Some("its gpu is empty or longer than 128 bytes".into()),
+            row if row.gpus > 8 => Some(format!("gpus {} is not 0 to 8", row.gpus)),
             row if row.warm_ms == 0 || row.warm_ms > 86_400_000 => Some(format!("warm_ms {} is not 1 ms to a day", row.warm_ms)),
             _ => None,
         };
@@ -708,7 +742,49 @@ fn benchmarks(root: &Path, interface: &Path) -> Result<Vec<PackageBenchmark>, Er
             return Err(wrong(format!("row {at}: {why}")));
         }
     }
+    for (field, at) in unread {
+        say(&format!("{BENCHMARKS}: `{field}` in {} is no field this cozy reads: left out of the release", runs(&at)));
+    }
+    let mut long = BTreeSet::new();
+    for (at, row) in rows.iter_mut().enumerate().filter(|(_, row)| row.note.len() > NOTE_BYTES) {
+        let end = (0..=NOTE_BYTES).rev().find(|end| row.note.is_char_boundary(*end)).unwrap_or(0);
+        row.note.truncate(end);
+        long.insert(at);
+    }
+    if !long.is_empty() {
+        say(&format!("{BENCHMARKS}: `note` in {} is longer than the {NOTE_BYTES} bytes the Hub keeps: cut to fit", runs(&long)));
+    }
     Ok(rows)
+}
+
+/// `at`'s steps from the document's root, an option's left out: `3`, `ran_on`, `os`.
+fn walk(at: &serde_ignored::Path<'_>, steps: &mut Vec<String>) {
+    use serde_ignored::Path;
+    match at {
+        Path::Root => {}
+        Path::Seq { parent, index } => {
+            walk(parent, steps);
+            steps.push(index.to_string());
+        }
+        Path::Map { parent, key } => {
+            walk(parent, steps);
+            steps.push(key.clone());
+        }
+        Path::Some { parent } | Path::NewtypeStruct { parent } | Path::NewtypeVariant { parent } => walk(parent, steps),
+    }
+}
+
+/// Rows by their numbers, in runs: `row 4`, `rows 0-2, 5`.
+fn runs(rows: &BTreeSet<usize>) -> String {
+    let mut runs: Vec<(usize, usize)> = vec![];
+    for &row in rows {
+        match runs.last_mut() {
+            Some((_, last)) if *last + 1 == row => *last = row,
+            _ => runs.push((row, row)),
+        }
+    }
+    let said: Vec<String> = runs.iter().map(|&(first, last)| if first == last { first.to_string() } else { format!("{first}-{last}") }).collect();
+    format!("{} {}", if rows.len() == 1 { "row" } else { "rows" }, said.join(", "))
 }
 
 /// A release's file declaration, which the Hub answers with a grant for each file it lacks: declared

@@ -58,12 +58,15 @@ pub(super) struct Asked {
     w: Option<u32>,
     /// How many frames of a video, side by side. Held to 1 to 32.
     strip: Option<u32>,
-    /// A video's preview.
+    /// A video's brief preview or an audio file's browser-playable copy.
     #[serde(default)]
     preview: bool,
     /// A video's sound as a waveform: none if it has no sound.
     #[serde(default)]
     wave: bool,
+    /// A media element's request: each `Range` answer at most a megabyte (`files::Asked`, cl-1220).
+    #[serde(default)]
+    pieces: bool,
 }
 
 /// What to draw of one file.
@@ -91,6 +94,7 @@ impl Drawing {
         let hex = folder::hex_of(&self.sha256).to_ascii_lowercase();
         let front = if self.front { "-front" } else { "" };
         match (self.preview, self.field, self.frames) {
+            (true, "audio", _) => format!("{hex}-audio-playback"),
             (true, ..) => format!("{hex}-preview{front}"),
             _ if self.wave => format!("{hex}-{}-wave", self.width),
             (false, "video", 0) => format!("{hex}-{}-poster{front}", self.width),
@@ -135,12 +139,21 @@ pub(super) async fn thumb(
         // A take's file still on its way here, its run ended on its machine (cl-1108): not drawn yet, as one being drawn isn't. It's
         // drawn as it lands, and the `thumb` event says so.
         let digest = format!("sha256:{hex}");
-        if RunOwner::of(&project, &api.calcifer).store().and_then(|store| store.owes_file(&digest)).unwrap_or(false) {
+        // Its journal read waits its turn on the project: refused there (a lock has it), it's refused here.
+        let owed = RunOwner::of(&project, &api.calcifer).store().and_then(|store| store.owes_file(&digest));
+        if let Err(crate::store::StoreError::Locked(code)) = &owed && code == "project_locked" {
+            return Err(Refusal(Error::new(Kind::Conflict, "project_locked", "the project is locked").next("cozy vault unlock")));
+        }
+        if owed.unwrap_or(false) {
             return Ok(pending());
         }
         return Err(Refusal(Error::new(Kind::NotFound, "file_missing", format!("This project has no file {named}."))));
     };
-    let preview = asked.preview && field == "video";
+    // What ffmpeg draws: a picture, a video and a sound. A text tool's answer is none, refused at once rather than drawn and failed.
+    if !matches!(field, "image" | "video" | "audio") {
+        return Err(Refusal(Error::new(Kind::Validation, "thumb_unsupported", format!("{named} is {field}, and Cozy makes thumbnails only of pictures, videos and sounds."))));
+    }
+    let preview = asked.preview && matches!(field, "video" | "audio");
     let wave = asked.wave && field == "video" && !preview;
     let frames = asked.strip.filter(|_| field == "video" && !preview && !wave).map_or(0, |n| n.clamp(1, MOST_FRAMES));
     let private = super::vault::encrypted(&project.root);
@@ -161,7 +174,7 @@ pub(super) async fn thumb(
     let unreadable = |e: std::io::Error| Refusal(Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't read {}: {e}.", at.display())));
     let opened = std::fs::File::open(&at).map_err(unreadable)?;
     let len = opened.metadata().map_err(unreadable)?.len();
-    let mut response = crate::files::send(opened, len, media_type(&at), &format!("\"{name}\""), &headers).map_err(unreadable)?;
+    let mut response = crate::files::send(opened, len, media_type(&at), &format!("\"{name}\""), &headers, asked.pieces).map_err(unreadable)?;
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(if private { "private, no-store" } else { crate::files::IMMUTABLE }));
     Ok(response)
 }
@@ -302,21 +315,19 @@ fn wait_for_project(drawing: Drawing) {
     });
 }
 
-/// A moment's admission to `drawing`'s project, never waiting: `None` while a lock waits for it or holds it. A plain project has no gate.
-fn admitted(drawing: &Drawing) -> Result<Option<Option<tokio::sync::OwnedRwLockReadGuard<()>>>, Error> {
+/// A moment's admission to `drawing`'s project, now or not at all: `None` while a lock waits for it or holds it, and the drawing waits
+/// its turn on a task of its own (`wait_for_project`). Waiting here would hold up every other project's thumbnails behind one
+/// project's lock (cl-1025). A plain project has no gate.
+fn admitted(drawing: &Drawing) -> Result<Option<Option<super::vault::Read>>, Error> {
     if !drawing.private {
         return Ok(Some(None));
     }
-    match super::vault::try_admit_root(&drawing.root) {
-        Ok(access) => Ok(Some(Some(access))),
-        Err(error) if error.code == "project_busy" => Ok(None),
-        Err(error) => Err(error),
-    }
+    Ok(super::vault::try_admit_root(&drawing.root)?.map(Some))
 }
 
 /// The thumbnail called `name` in `dir`, if it is there.
 fn kept(dir: &FsPath, name: &str) -> Option<PathBuf> {
-    ["png", "jpg", "mp4"].iter().map(|ext| dir.join(format!("{name}.{ext}"))).find(|at| at.is_file())
+    ["png", "jpg", "mp4", "flac"].iter().map(|ext| dir.join(format!("{name}.{ext}"))).find(|at| at.is_file())
 }
 
 /// `drawing` drawn into its project's store, unless it's there already. `None`: a lock waits for its project, or holds it.
@@ -337,7 +348,8 @@ async fn make(host: Host, mut drawing: Drawing) -> Result<Option<PathBuf>, Error
     let dir = super::vault::resolve_path(&drawing.root)?.join(STORE);
     drawing.source = super::vault::resolve_path(&drawing.source)?;
     tokio::task::spawn_blocking(move || {
-        let _access = access;
+        // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
+        let _access = access.map(super::vault::Read::here);
         let _permit = permit;
         // The source path can disappear while waiting for FFmpeg. Only a successful draw is kept; a failed one is said by its drawer.
         crate::tools::quietly(|| draw(&ffmpeg, &ffprobe, &drawing, &dir, &name))
@@ -391,6 +403,11 @@ fn draw(ffmpeg: &FsPath, ffprobe: &FsPath, drawing: &Drawing, dir: &FsPath, name
         Ok((out, "png"))
     };
     let (out, ext) = match drawing.field {
+        "audio" if drawing.preview => {
+            let out = part("flac")?;
+            run(ffmpeg, &input(&source), &strs(&["-map", "0:a:0", "-c:a", "flac"]), out.path())?;
+            (out, "flac")
+        }
         "audio" => wave()?,
         // No sound in it: a flat line, kept like any other, so it isn't asked of ffmpeg again.
         "video" if drawing.wave => match wave() {

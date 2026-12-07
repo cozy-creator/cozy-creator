@@ -339,6 +339,10 @@ pub(crate) struct Execution {
     /// What this machine had of what it loads, and what it fetched for it (`Account`), as first reckoned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs: Option<Account>,
+    /// Its size by its function's own variables (`estimate.size`, cl-1286), as its plan read its request: what its time here is kept
+    /// under (`timed`) and its measurements say. None: it declares none, and its input is guessed (`JobSize::of`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<api::machine::JobSize>,
     #[serde(default)]
     pub executor: Option<ExecutorFacts>,
     pub result: Option<ResultRecord>,
@@ -532,7 +536,7 @@ pub(crate) struct ProgressSnapshot {
     /// What the run waits for, while it waits (`Execution::waiting`), and its place in line (`Execution::place`).
     pub waiting: Option<String>,
     pub place: Option<u32>,
-    /// The downloads it waits on while they arrive, shown in `detail` over its own detail, kept here.
+    /// The downloads and installs it waits on, shown in `detail` over its own detail, kept here.
     pub waits: Option<(Waits, String)>,
     pub revision: u64,
     /// When it last moved (Unix ms).
@@ -562,34 +566,56 @@ pub(crate) struct Weights {
 /// The downloads a run waits on (cl-1205; Paul, 11-17: "it should show the download occurring, and then it should also show the 3
 /// jobs that are like 'waiting for download...' and they don't need to independently report the progress in theirs as well"):
 /// their items in this machine's activity (`activity::Waiting::shown`), their repositories, and the bytes of its own still to come,
-/// which only its line's estimate reads (`estimate::fetching`).
-#[derive(Clone, Debug)]
+/// which only its line's estimate reads (`estimate::fetching`). And the installs it waits on that another job builds (cl-1218):
+/// each one's item and package, an install wait said as a download wait is.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Waits {
     pub on: Vec<String>,
     pub models: Vec<String>,
     pub left: u64,
+    pub installs: Vec<(String, String)>,
 }
 
 impl Waits {
-    /// It waits on the same downloads as `other`, whatever bytes each has left.
+    /// It waits on the same downloads and installs as `other`, whatever bytes each has left.
     pub(crate) fn same(&self, other: &Waits) -> bool {
-        self.on == other.on && self.models == other.models
+        self.on == other.on && self.models == other.models && self.installs == other.installs
+    }
+
+    /// `downloads` and `installs` as one, each as its own observer says it (`Engine::observe_waits`, `observe_install`); none once
+    /// it waits on neither.
+    pub(crate) fn of(downloads: Option<Waits>, installs: Vec<(String, String)>) -> Option<Waits> {
+        match (downloads, installs.is_empty()) {
+            (None, true) => None,
+            (downloads, _) => Some(Waits { installs, ..downloads.unwrap_or_default() }),
+        }
+    }
+
+    /// Its downloads alone, as their observer said them; none: it waits on none.
+    pub(crate) fn downloads(&self) -> Option<Waits> {
+        (!self.on.is_empty()).then(|| Waits { installs: vec![], ..self.clone() })
     }
 
     /// The progress detail they show over the run's own `detail`: its enclosing scope (what the stage is part of) and that it waits
-    /// on them, by name, with no bytes of its own: they are the downloads'.
+    /// on them, by name, with no bytes of its own: they are the downloads'. An install it waits on says first: its weights come
+    /// meanwhile (cl-966).
     pub(crate) fn over(&self, detail: &str) -> String {
         let own: Value = serde_json::from_str(detail).unwrap_or(Value::Null);
-        let label = format!("waiting for {} to download", said(&self.models));
+        let packages: Vec<String> = self.installs.iter().map(|(_, package)| package.clone()).collect();
+        let label = match packages.is_empty() {
+            true => format!("waiting for {} to download", said(&self.models)),
+            false => format!("waiting for {} to install", said(&packages)),
+        };
         let stage = match own["stage"].as_str().and_then(|stage| stage.rsplit_once(" / ")) {
             Some((scope, _)) => format!("{scope} / {label}"),
             None => label,
         };
-        serde_json::json!({"stage": stage, "waiting_on": self.on, "bytes_left": self.left, "step_ms": 0.0}).to_string()
+        let on: Vec<&String> = self.installs.iter().map(|(on, _)| on).chain(&self.on).collect();
+        serde_json::json!({"stage": stage, "waiting_on": on, "bytes_left": self.left, "step_ms": 0.0}).to_string()
     }
 }
 
-/// Repositories as a run's stage names them: `minimax-h3`, `minimax-h3 and qwen3-vl`, `a, b and c`.
+/// Repositories and packages as a run's stage names them: `minimax-h3`, `minimax-h3 and qwen3-vl`, `a, b and c`.
 fn said(models: &[String]) -> String {
     let names: Vec<&str> = models.iter().map(|model| model.trim_end_matches('/').rsplit('/').next().unwrap_or(model)).collect();
     match names.split_last() {
@@ -626,11 +652,11 @@ pub(crate) struct Journal {
 }
 
 /// The record layout this machine writes. A newer journal still opens: unknown fields are
-/// ignored and rows it cannot read are skipped, never a refusal of the whole journal. 3: no run
-/// that ended here before projects kept their own is left but one that retains an output, wordless
-/// (`cut_legacy`); 4: nor one of those whose objects no header file root names (cl-1036).
+/// ignored and rows it cannot read are skipped, never a refusal of the whole journal.
 pub(crate) const JOURNAL_FORMAT: u32 = 4;
 const FILE: &str = "executions.sqlite3";
+/// The journal's WAL, emptied once a retirement deletes a project's rows (cl-984).
+static WAL: platform::durable::wal::Wal = platform::durable::wal::Wal::new("the machine journal");
 /// One unreadable row (written by a newer machine, or damaged) must not hide every other run.
 fn readable(rows: Vec<String>) -> Vec<Execution> {
     rows.into_iter()
@@ -910,180 +936,9 @@ impl Journal {
                 AND NOT EXISTS(SELECT 1 FROM objects WHERE sha256=?1) AND NOT EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=?1)", [sha256]).map_err(db_error)?;
         }
         tx.commit().map_err(db_error)?;
+        // Its WAL is the engine's to empty, its status reader held off (`Engine::empty_wal`).
         let secure: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM machine_metadata WHERE key='secure_delete')", [], |row| row.get(0)).map_err(db_error)?;
-        if secure { self.truncate_wal() } else { self.compact() }
-        Ok(())
-    }
-
-    /// This journal's format when it is an earlier version's, whose legacy cut (`Engine::cut_legacy`) is still due: below 3, all of
-    /// it; 3, cl-1036's part. None once done.
-    pub(crate) fn legacy_cut_due(&self) -> io::Result<Option<u32>> {
-        let format: Option<u32> = self.connection.query_row("SELECT value FROM machine_metadata WHERE key='journal_format'", [], |row| row.get::<_, String>(0))
-            .optional().map_err(db_error)?.and_then(|format| format.parse().ok());
-        Ok(match format { Some(format) if format >= JOURNAL_FORMAT => None, format => Some(format.unwrap_or(0)) })
-    }
-
-    /// The legacy cut's runs (cl-1003, cl-1035, cl-1036), each of a family (a root and its children) that ended and no project owns:
-    /// `kept`, one with an output retained (its client never released it) that names an object a header file root keeps (`rooted`: a
-    /// project's files its client holds for it, a header file a project shows), so the run stays, wordless (`scrub_legacy`); `gone`, any
-    /// other. A project's runs and a family still going are neither. With their triage subjects.
-    pub(crate) fn legacy_runs(&self, rooted: &std::collections::HashSet<String>) -> io::Result<LegacyRuns> {
-        let rows: Vec<(i64, String, bool, String)> = {
-            let mut statement = self.connection.prepare("SELECT id, COALESCE(NULLIF(json_extract(invocation,'$.root'),''), CAST(id AS TEXT)),
-                json_extract(invocation,'$.local_private.project_id') IS NULL AND state IN ('completed','failed','canceled'), record FROM executions").map_err(db_error)?;
-            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).map_err(db_error)?;
-            rows.collect::<Result<_, _>>().map_err(db_error)?
-        };
-        let (mut live, mut retained, mut held) = (std::collections::HashSet::new(), std::collections::HashSet::new(), std::collections::HashSet::new());
-        for (id, family, ended, record) in &rows {
-            if !ended { live.insert(family.clone()); continue; }
-            if self.retains(record)? { retained.insert(family.clone()); }
-            let named: Vec<String> = {
-                let mut statement = self.connection.prepare("SELECT sha256 FROM run_objects WHERE execution=?1").map_err(db_error)?;
-                let rows = statement.query_map([id], |row| row.get(0)).map_err(db_error)?;
-                rows.collect::<Result<_, _>>().map_err(db_error)?
-            };
-            if named.iter().any(|sha256| rooted.contains(sha256)) { held.insert(family.clone()); }
-        }
-        // Paul 11-16, "Delete both": a retained output of a run from before stays only while a project holds it.
-        retained.retain(|family| held.contains(family));
-        let mut runs = LegacyRuns::default();
-        for (id, family, _, _) in rows.into_iter().filter(|(_, family, _, _)| !live.contains(family)) {
-            let triage: Option<String> = self.connection.query_row("SELECT record FROM triage WHERE execution=?1", [id], |row| row.get(0)).optional().map_err(db_error)?;
-            runs.subjects.extend(triage.and_then(|record| serde_json::from_str::<Value>(&record).ok()?.get("subject_id")?.as_str().map(String::from)));
-            match retained.contains(&family) { true => runs.kept.push(id), false => runs.gone.push(id) }
-        }
-        Ok(runs)
-    }
-
-    /// Whether a run's record names an asset still retained here (`native_outputs`). One that can't be read is kept.
-    fn retains(&self, record: &str) -> io::Result<bool> {
-        let Ok(record) = decoded_execution(record) else { return Ok(true) };
-        let (Some(context), Some(result)) = (&record.submission, &record.result) else { return Ok(false) };
-        for binding in &result.asset_bindings {
-            let owner = crate::runs::retention_owner(&self.workspace_id, &context.actor, &context.request_id, &binding.asset_ref)
-                .map_err(|error| db_error(error.message))?;
-            let held: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM native_outputs WHERE owner=?1)", [metadata_actor(&owner)], |row| row.get(0))
-                .map_err(db_error)?;
-            if held { return Ok(true); }
-        }
-        Ok(false)
-    }
-
-    /// `ids` deleted with every row of theirs, and the memos, uploads bound to no project and uses only they named; every
-    /// `native_outputs` row stays.
-    pub(crate) fn delete_legacy(&mut self, ids: &[i64]) -> io::Result<()> {
-        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
-        let mut digests = std::collections::BTreeSet::new();
-        for id in ids {
-            let (invocation, record): (String, String) = tx.query_row("SELECT invocation,record FROM executions WHERE id=?1", [id], |row| Ok((row.get(0)?, row.get(1)?))).map_err(db_error)?;
-            for text in [invocation, record] {
-                if let Ok(value) = serde_json::from_str::<Value>(&text) { named_digests(&value, &mut digests); }
-            }
-            {
-                let mut statement = tx.prepare("SELECT sha256 FROM run_objects WHERE execution=?1").map_err(db_error)?;
-                for row in statement.query_map([id], |row| row.get::<_, String>(0)).map_err(db_error)? { digests.insert(row.map_err(db_error)?); }
-            }
-            delete_execution(&tx, *id)?;
-        }
-        for sha256 in &digests {
-            let named: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM run_objects WHERE sha256=?1)", [sha256], |row| row.get(0)).map_err(db_error)?;
-            if named { continue; }
-            crate::project_objects::drop_naming(&tx, sha256)?;
-            tx.execute("DELETE FROM objects WHERE sha256=?1 AND substr(actor,1,14)<>'local-private:'", [sha256]).map_err(db_error)?;
-            tx.execute("DELETE FROM object_uses WHERE sha256=?1 AND NOT EXISTS(SELECT 1 FROM objects WHERE sha256=?1)
-                AND NOT EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=?1)", [sha256]).map_err(db_error)?;
-        }
-        tx.commit().map_err(db_error)
-    }
-
-    /// Each of `ids` (a kept legacy run, `legacy_runs`) without its words (Paul 11-15: an encrypted project made from a plain one leaves
-    /// no plaintext): its record and index as `wordless` makes them, and its made outcome (`public_terminals`) as `wordless_terminal`
-    /// does; its spec, log lines, calls, products and triage rows deleted, and the memos of what it computed. Its identity, family, scope,
-    /// objects, artifacts, asset bindings and outcome's references stay: what its retained outputs are kept, read and released by. A
-    /// client collecting it after this reads its files as before, its words blank, and the note saying so (`cleared_note`).
-    pub(crate) fn scrub_legacy(&mut self, ids: &[i64]) -> io::Result<()> {
-        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
-        for id in ids {
-            let record: String = tx.query_row("SELECT record FROM executions WHERE id=?1", [id], |row| row.get(0)).map_err(db_error)?;
-            // One that can't be read is kept as it is.
-            let Ok(record) = decoded_execution(&record) else { continue };
-            if !record.memo.computation.is_empty() {
-                for table in ["held_memo_objects", "held_memos"] {
-                    tx.execute(&format!("DELETE FROM {table} WHERE computation=?1"), [&record.memo.computation]).map_err(db_error)?;
-                }
-            }
-            let references: std::collections::HashSet<String> = record.result.iter().flat_map(|result| &result.asset_bindings).map(|binding| binding.asset_ref.clone()).collect();
-            let record = wordless(record);
-            tx.execute("UPDATE executions SET invocation=?2, record=?3 WHERE id=?1", params![id, invocation_index(&record.invocation)?, encoded_execution(&record)?])
-                .map_err(db_error)?;
-            // Its made outcome stays, wordless: once its result copies are swept, it is all a late collection reads its files by.
-            let terminal: Option<Vec<u8>> = tx.query_row("SELECT events FROM public_terminals WHERE execution=?1", [id], |row| row.get(0)).optional().map_err(db_error)?;
-            if let Some(events) = terminal {
-                match crate::runs::wordless_terminal(&events, &references) {
-                    Ok(events) => { tx.execute("UPDATE public_terminals SET events=?2 WHERE execution=?1", params![id, events]).map_err(db_error)?; }
-                    Err(error) => tracing::warn!(run = id, "a kept old run's outcome couldn't be read; it stays as it was: {}", error.message),
-                }
-            }
-            for table in ["run_specs", "run_logs", "run_log_lengths", "package_log_dropped", "run_calls", "run_products", "triage"] {
-                tx.execute(&format!("DELETE FROM {table} WHERE execution=?1"), [id]).map_err(db_error)?;
-            }
-        }
-        tx.commit().map_err(db_error)
-    }
-
-    /// What the runs no project owns still here retain (`retains`): their assets' retention owners, and the objects they name. A
-    /// retained output named by neither is one of a run the cut took (`Engine::cut_legacy`).
-    pub(crate) fn kept_retention(&self) -> io::Result<(std::collections::HashSet<String>, std::collections::HashSet<String>)> {
-        let (mut owners, mut objects) = (std::collections::HashSet::new(), std::collections::HashSet::new());
-        let rows: Vec<(i64, String)> = {
-            let mut statement = self.connection.prepare("SELECT id, record FROM executions WHERE json_extract(invocation,'$.local_private.project_id') IS NULL").map_err(db_error)?;
-            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(db_error)?;
-            rows.collect::<Result<_, _>>().map_err(db_error)?
-        };
-        for (id, record) in rows {
-            let record = decoded_execution(&record).ok();
-            if let Some((context, result)) = record.as_ref().and_then(|record| Some((record.submission.as_ref()?, record.result.as_ref()?))) {
-                for binding in &result.asset_bindings {
-                    let owner = crate::runs::retention_owner(&self.workspace_id, &context.actor, &context.request_id, &binding.asset_ref)
-                        .map_err(|error| db_error(error.message))?;
-                    owners.insert(metadata_actor(&owner));
-                }
-            }
-            let mut statement = self.connection.prepare("SELECT sha256 FROM run_objects WHERE execution=?1").map_err(db_error)?;
-            for row in statement.query_map([id], |row| row.get::<_, String>(0)).map_err(db_error)? { objects.insert(row.map_err(db_error)?); }
-        }
-        Ok((owners, objects))
-    }
-
-    /// Every retained output no project owns: (actor, owner, its record).
-    pub(crate) fn unscoped_native_outputs(&self) -> io::Result<Vec<(String, String, Vec<u8>)>> {
-        let mut statement = self.connection.prepare("SELECT actor,owner,source FROM native_outputs").map_err(db_error)?;
-        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).map_err(db_error)?;
-        let rows: Vec<(String, String, Vec<u8>)> = rows.collect::<Result<_, _>>().map_err(db_error)?;
-        Ok(rows.into_iter().filter(|(_, _, source)| private_journal::scope(source).is_ok_and(|scope| scope.is_none())).collect())
-    }
-
-    /// `outputs` (actor, owner) no longer retained: their objects age out of the store as any unused one.
-    pub(crate) fn delete_native_outputs(&mut self, outputs: &[(String, String)]) -> io::Result<()> {
-        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
-        for (actor, owner) in outputs {
-            tx.execute("DELETE FROM native_outputs WHERE actor=?1 AND owner=?2", params![actor, owner]).map_err(db_error)?;
-        }
-        tx.commit().map_err(db_error)
-    }
-
-    /// The journal rewritten when its free space may hold older copies of its rows (born before `secure_delete`), else its WAL emptied.
-    pub(crate) fn rewrite(&self) -> io::Result<()> {
-        let secure: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM machine_metadata WHERE key='secure_delete')", [], |row| row.get(0)).map_err(db_error)?;
-        if secure { self.truncate_wal() } else { self.compact() }
-        Ok(())
-    }
-
-    /// The legacy cut done: the format, written last, so a stop before it finds the cut due again.
-    pub(crate) fn legacy_cut_done(&mut self) -> io::Result<()> {
-        self.connection.execute("INSERT OR REPLACE INTO machine_metadata(key,value) VALUES('journal_format',?1)", [JOURNAL_FORMAT.to_string()]).map_err(db_error)?;
-        self.truncate_wal();
+        if !secure { self.compact() }
         Ok(())
     }
 
@@ -1106,21 +961,24 @@ impl Journal {
     /// journal as it was); its scratch copy stays in RAM. Once done,
     /// the journal holds no such copy and a lock's retirement no longer rewrites it.
     fn compact(&self) {
-        self.truncate_wal();
+        self.empty_wal();
         match self.connection.execute_batch("PRAGMA temp_store=MEMORY; VACUUM; INSERT OR REPLACE INTO machine_metadata(key,value) VALUES('secure_delete','1');") {
             Ok(()) => {}
             Err(error) => tracing::warn!("the machine journal could not be rewritten after a retirement: {error}"),
         }
-        self.truncate_wal();
+        self.empty_wal();
     }
 
-    /// The WAL emptied into the journal, retried while a reader holds an older snapshot: no page image it held outlives this.
-    pub(crate) fn truncate_wal(&self) {
-        for _ in 0..40 {
-            let busy: i64 = self.connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).unwrap_or(1);
-            if busy == 0 { return; }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
+    /// The WAL emptied (`platform::durable::wal`): no page image it held outlives this, or the emptying is owed to the next
+    /// write. False while a reader holds an older snapshot or a write is in flight.
+    pub(crate) fn empty_wal(&self) -> bool {
+        WAL.empty(&self.connection)
+    }
+
+    /// Whether this write should retry the WAL's owed emptying now, taking the retry: the first write after it became owed, then
+    /// one a second at most (`Wal::retry`).
+    pub(crate) fn wal_retry() -> bool {
+        WAL.retry()
     }
 
     pub(crate) fn workspace_id(&self) -> &str {
@@ -1643,9 +1501,7 @@ impl Journal {
                 if invocation.local_private.as_ref().is_some_and(|scope| local_private.as_ref().is_none_or(|parent| parent.project_id != scope.project_id)) {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "preparation cannot change its private workspace"));
                 }
-                // A guess or a speculative run stays no job once bound (cl-1123 D: 44175857630's held the idle clock); `adopt` makes it one.
-                let background = record.invocation.background;
-                record.invocation = Invocation { root, family, local_private, background, ..invocation };
+                record.invocation = Invocation { root, family, local_private, ..invocation };
                 if let Some(submission) = record.submission.as_mut() {
                     submission.preparation_id = preparation.into();
                 }
@@ -1728,7 +1584,9 @@ impl Journal {
         tx.commit().map_err(db_error)?;
         match requests {
             true => self.compact(),
-            false => self.truncate_wal(),
+            false => {
+                self.empty_wal();
+            }
         }
         tracing::info!("{} list items' runs forgotten: their lists come again{}", rows.len(), if requests { "; the journal rewritten, as it held their requests" } else { "" });
         Ok(())
@@ -1829,60 +1687,6 @@ fn named_digests(value: &Value, found: &mut std::collections::BTreeSet<String>) 
         Value::Array(items) => items.iter().for_each(|item| named_digests(item, found)),
         Value::Object(fields) => fields.values().for_each(|item| named_digests(item, found)),
         _ => {}
-    }
-}
-
-/// The legacy cut's runs (`Journal::legacy_runs`).
-#[derive(Default)]
-pub(crate) struct LegacyRuns {
-    pub gone: Vec<i64>,
-    pub kept: Vec<i64>,
-    pub subjects: Vec<String>,
-}
-
-/// A kept legacy run's record without the words its client sent or it said: its input and its inputs' field names, every string of
-/// its result's value but its assets' references and digests, its adjustments, and its waiting, progress and failure words.
-fn wordless(mut record: Execution) -> Execution {
-    record.invocation.input = Value::Object(Default::default());
-    for input in &mut record.invocation.inputs { input.input_id.clear(); }
-    record.waiting = None;
-    record.progress = None;
-    if let Some(failure) = &mut record.failure {
-        *failure = match Failure::decode(failure) {
-            Ok(decoded) => Failure { message: String::new(), ..decoded }.encode(),
-            Err(_) => String::new(),
-        };
-    }
-    record.memo.unmemoized.clear();
-    if let Some(result) = &mut record.result {
-        let references = result.asset_bindings.iter().map(|binding| binding.asset_ref.clone()).collect();
-        blank_words(&mut result.value, &references);
-        result.adjustments = vec![cleared_note()];
-    }
-    record
-}
-
-/// Every string of `value` cleared but digests (`sha256:…`) and its assets, each an object naming one of `keep` (a run's assets'
-/// references) as its `asset_ref`, kept whole: a kept legacy run's words.
-pub(crate) fn blank_words(value: &mut Value, keep: &std::collections::HashSet<String>) {
-    match value {
-        Value::String(text) if !keep.contains(text.as_str()) && !text.starts_with("sha256:") => text.clear(),
-        Value::Array(items) => items.iter_mut().for_each(|item| blank_words(item, keep)),
-        Value::Object(fields) if fields.get("asset_ref").and_then(Value::as_str).is_some_and(|reference| keep.contains(reference)) => {}
-        Value::Object(fields) => fields.values_mut().for_each(|item| blank_words(item, keep)),
-        _ => {}
-    }
-}
-
-/// What a late collection of a kept legacy run reads beside its blank words (cl-1035): one adjustment saying so.
-pub(crate) fn cleared_note() -> Adjustment {
-    Adjustment {
-        field: "result".into(),
-        kind: AdjustmentKind::Warn,
-        requested: String::new(),
-        applied: String::new(),
-        reason: "this run's words were cleared when its machine moved to cozy 0.26: its text reads empty; its files are whole".into(),
-        source: "machine".into(),
     }
 }
 
@@ -1991,8 +1795,6 @@ fn insert(
         invocation.local_private = parent.invocation.local_private.clone();
         invocation.root = parent.root_seq().to_string();
         invocation.family = parent.family().unwrap_or_default().into();
-        // A guess's calls, or a speculative run's, are no job either (cl-1123 D).
-        invocation.background |= parent.invocation.background;
     }
     let objects: Vec<_> = invocation
         .inputs
@@ -2034,6 +1836,7 @@ fn insert(
         width: 0,
         fetched: None,
         needs: None,
+        size: None,
         executor: None,
         result: None,
         pending_completion: None,
@@ -2146,33 +1949,6 @@ impl Journal {
             .map_err(db_error)
     }
 
-    /// `actor`'s run `from` (a speculative run, cl-1123 D) becomes the run its caller sends as `to`: named so from now on, and a job
-    /// (no longer `background`). Its execution's id; none when no such run is going or has succeeded.
-    pub(crate) fn adopt(&mut self, actor: &str, from: &str, to: &str) -> io::Result<Option<String>> {
-        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
-        let found: Option<(String, String)> = tx
-            .query_row(
-                "SELECT id,record FROM executions WHERE actor=?1 AND request_id=?2 AND state NOT IN ('failed','canceled')",
-                params![actor, from],
-                |row| Ok((row.get::<_, i64>(0)?.to_string(), row.get(1)?)),
-            )
-            .optional()
-            .map_err(db_error)?;
-        let Some((id, record)) = found else { return Ok(None) };
-        let mut record = decoded_execution(&record)?;
-        if let Some(submission) = record.submission.as_mut() {
-            to.clone_into(&mut submission.request_id);
-        }
-        record.invocation.background = false;
-        tx.execute(
-            "UPDATE executions SET request_id=?1,invocation=?2,record=?3,updated_ms=?4 WHERE id=?5",
-            params![to, invocation_index(&record.invocation)?, encoded_execution(&record)?, timestamp(), id],
-        )
-        .map_err(db_error)?;
-        tx.commit().map_err(db_error)?;
-        Ok(Some(id))
-    }
-
     pub(crate) fn nonterminal(&self, limit: usize) -> io::Result<Vec<Execution>> {
         self.selected("SELECT record FROM executions WHERE state IN ('queued','starting','running') ORDER BY id LIMIT ?1", limit)
     }
@@ -2225,7 +2001,7 @@ impl Journal {
             return Ok(());
         }
         let ran = Ran::of(tx, record)?;
-        let size = encoded(&api::machine::JobSize::of(&invocation.input))?;
+        let size = encoded(&record.size.clone().unwrap_or_else(|| api::machine::JobSize::of(&invocation.input)))?;
         let function = function_key(&invocation.package, &invocation.entrypoint);
         // Its first call here: its plan compiled as it ran, so its time is the cold one (cl-967).
         let cold = tx
@@ -2759,6 +2535,18 @@ impl Journal {
         .map(drop)
     }
 
+    /// Its size as its plan read it (cl-1286), once.
+    pub(crate) fn size(&mut self, id: &str, size: api::machine::JobSize) -> io::Result<()> {
+        self.update(id, |record| {
+            if record.state.terminal() || record.size.is_some() {
+                return Ok(false);
+            }
+            record.size = Some(size);
+            Ok(true)
+        })
+        .map(drop)
+    }
+
     /// Called once the attempt's executor exists, before its Invoke.
     pub(crate) fn register_process(&mut self, id: &str, process: Birth) -> io::Result<Execution> {
         self.update(id, |record| {
@@ -2870,15 +2658,6 @@ impl Journal {
             if output.get() { Self::phase_log(tx, record, serde_json::json!({"phase": "output_cancelled"})) }
             else { Ok(()) }
         })
-    }
-
-    /// The machine ends speculative run `id` (cl-1123 D): its cancel recorded as `cancel_observed` records it, its commit not waiting
-    /// for the disk. A crash loses the run anyway, and its draft runs again.
-    pub(crate) fn cancel_unsynced(&mut self, id: &str, actor: &str) -> io::Result<Execution> {
-        self.connection.pragma_update(None, "synchronous", "OFF").map_err(db_error)?;
-        let canceled = self.cancel_observed(id, actor, None);
-        self.connection.pragma_update(None, "synchronous", self.synchronous).map_err(db_error)?;
-        canceled
     }
 
     /// A run's children that have not finished.

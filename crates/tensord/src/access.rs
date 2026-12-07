@@ -16,17 +16,13 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::File,
-    io::{self, Read},
+    io,
     sync::{
-        atomic::{AtomicI64, AtomicUsize, Ordering},
+        atomic::Ordering,
         Arc, Mutex,
     },
 };
 
-/// Readers of a cold call's weights ahead of its executor: enough requests in flight for an
-/// array of disks, as the executor's own reads keep.
-const READ_AHEAD_THREADS: usize = 4;
 use tensorfs::{
     err::{Code, Refusal},
     format::ObjectRef,
@@ -87,13 +83,17 @@ fn chunks_in(header: &str, object: &ObjectRef, components: &[String], parsed: &t
 }
 
 /// The chunks `components` of checkpoint `header` read (all, when none): as its structure here says, else as it said when it was
-/// last here. None: its header isn't here and never was read here. Read off disk alone: a reader opens no checkpoint (cl-1202).
-fn chunks_of(store: &Store, header: &str, components: &[String]) -> Option<Arc<[ObjectRef]>> {
+/// last here, else as `drive`'s copy of its header says (cl-1282: known again past a restart). None: none of these knows it yet.
+/// Read off disk alone: a reader opens no checkpoint (cl-1202).
+fn chunks_of(store: &Store, header: &str, components: &[String], drive: Option<&Arc<Machine>>) -> Option<Arc<[ObjectRef]>> {
     if let Some(known) = CHUNKS.lock().unwrap().get(&(header.to_owned(), components.to_vec())) {
         return Some(known.clone());
     }
-    let (object, parsed) = storage::structure(store, header).ok()?;
-    Some(chunks_in(header, &object, components, &parsed))
+    if let Ok((object, parsed)) = storage::structure(store, header) {
+        return Some(chunks_in(header, &object, components, &parsed));
+    }
+    let held = drive?.header(header)?;
+    Some(chunks_in(header, &held.0, components, &held.1))
 }
 
 /// Of what `read` names, the bytes not here now: of its chunks, those the store doesn't hold, though its header went with its model
@@ -102,28 +102,35 @@ pub(crate) fn missing(store: &Store, read: &crate::journal::FunctionRead) -> u64
     if whole(store, &read.checkpoint, &read.components) {
         return 0;
     }
-    match chunks_of(store, &read.checkpoint, &read.components) {
+    match chunks_of(store, &read.checkpoint, &read.components, None) {
         Some(chunks) => chunks.iter().filter(|o| !store.holds(o)).map(|o| o.length).sum(),
         None => read.bytes,
     }
 }
 
-/// Each of `read`'s components: its bytes, and of them those not here now (cl-1104: a quote of one slot counts only those it reads).
-/// None for a header never read here (`chunks_of`).
-pub(crate) fn parts(store: &Store, read: &crate::journal::FunctionRead) -> Vec<(String, u64, u64)> {
+/// `read` as Status says it (cl-967): of what it names, the bytes not here now (`missing`), of them those the machine's NFS drive
+/// holds (cl-1282), and each component's (cl-1104: a quote of one slot counts only those it reads), none for a header never read here.
+pub(crate) fn said(store: &Store, read: &crate::journal::FunctionRead, drive: Option<&Arc<Machine>>) -> crate::api::v1::Read {
     let whole = whole(store, &read.checkpoint, &read.components);
-    (read.components.iter())
-        .map(|component| {
-            let chunks = chunks_of(store, &read.checkpoint, std::slice::from_ref(component))?;
-            let bytes: u64 = chunks.iter().map(|o| o.length).sum();
-            let absent: u64 = match whole {
-                true => 0,
-                false => chunks.iter().filter(|o| !store.holds(o)).map(|o| o.length).sum(),
-            };
-            Some((component.clone(), bytes, absent))
+    let absent = |chunks: &[ObjectRef]| -> Vec<ObjectRef> { chunks.iter().filter(|o| !whole && !store.holds(o)).cloned().collect() };
+    let near = |absent: &[ObjectRef]| drive.filter(|_| !absent.is_empty()).map_or(0, |drive| drive.near(absent));
+    let bytes = |objects: &[ObjectRef]| objects.iter().map(|o| o.length).sum::<u64>();
+    let (missing, on_drive) = match chunks_of(store, &read.checkpoint, &read.components, drive) {
+        Some(chunks) => {
+            let absent = absent(&chunks);
+            (bytes(&absent), near(&absent))
+        }
+        None => (if whole { 0 } else { read.bytes }, 0),
+    };
+    let components = (read.components.iter())
+        .map(|name| {
+            let chunks = chunks_of(store, &read.checkpoint, std::slice::from_ref(name), drive)?;
+            let absent = absent(&chunks);
+            Some(crate::api::v1::ReadComponent { name: name.clone(), bytes: bytes(&chunks), missing: bytes(&absent), drive: near(&absent) })
         })
         .collect::<Option<Vec<_>>>()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    crate::api::v1::Read { model: read.model.clone(), checkpoint: read.checkpoint.clone(), bytes: read.bytes, missing, drive: on_drive, components }
 }
 
 /// Whether every chunk of `components` of `header` is here (`downloaded`). Once true it is
@@ -136,7 +143,7 @@ pub(crate) fn whole(store: &Store, header: &str, components: &[String]) -> bool 
     if WHOLE.lock().unwrap().get(&key).is_some_and(|known| *known == evicted) {
         return true;
     }
-    let whole = storage::present(store, header) && chunks_of(store, header, components).is_some_and(|chunks| chunks.iter().all(|o| store.holds(o)));
+    let whole = storage::present(store, header) && chunks_of(store, header, components, None).is_some_and(|chunks| chunks.iter().all(|o| store.holds(o)));
     match whole {
         true => WHOLE.lock().unwrap().insert(key, evicted),
         false => WHOLE.lock().unwrap().remove(&key),
@@ -317,6 +324,7 @@ pub(crate) fn waits_of(waits: &BTreeMap<String, crate::activity::Waiting>, left:
         on: waits.values().map(|wait| wait.shown().to_owned()).collect(),
         models: waits.keys().cloned().collect(),
         left,
+        installs: vec![],
     })
 }
 
@@ -525,51 +533,18 @@ impl Fetch {
         Ok((account, lined.held_back))
     }
 
-    /// The page cache takes `selected`'s chunks on disk, the smallest component first, while the call's executor forks, imports and opens its GPU: its Start pass and first
-    /// phase then read memory, not the disk (a cold Qwen-Image text encoder is 8.4 GB). Read on
-    /// threads of their own, a chunk the cache holds skipped, within half of the host's available
-    /// memory, ending with the call.
+    /// The page cache takes `selected`'s chunks on disk (`stage`) while the call's executor forks, imports and opens its GPU: its
+    /// Start pass and first phase then read memory, not the disk (a cold Qwen-Image text encoder is 8.4 GB). Only into memory nothing
+    /// holds (`Budget::cache`): its own load reads right behind it, and a read-ahead that displaced cache would have the kernel reclaim
+    /// under those reads. It ends with the call.
     fn read_ahead(self: &Arc<Self>, selected: &[(String, Vec<String>)]) {
-        let store = self.store().clone();
-        let ordered = |groups: &[(String, Vec<String>)]| {
-            let mut components: Vec<(u64, Vec<ObjectRef>)> = groups.iter()
-                .filter_map(|(header, components)| Some((checkpoint(&store, header).ok()?, components)))
-                .flat_map(|(checkpoint, components)| components.iter().map(move |component| {
-                    let objects = storage::chunks(&checkpoint, std::slice::from_ref(component));
-                    (objects.iter().map(|o| o.length).sum(), objects)
-                }).collect::<Vec<_>>())
-                .collect();
-            components.sort_by_key(|(bytes, _)| *bytes);
-            components.into_iter().flat_map(|(_, objects)| objects).collect::<Vec<_>>()
-        };
-        let chunks: Vec<ObjectRef> = ordered(selected).into_iter().filter(|o| store.holds(o)).collect();
+        let chunks = crate::stage::ordered(self.store(), selected);
         if chunks.is_empty() {
             return;
         }
-        let room = Arc::new(AtomicI64::new(varena_ledger::host::budget().cache()));
-        let (chunks, next) = (Arc::new(chunks), Arc::new(AtomicUsize::new(0)));
-        for reader in 0..READ_AHEAD_THREADS {
-            let (store, chunks, next, room, call) = (store.clone(), chunks.clone(), next.clone(), room.clone(), Arc::downgrade(self));
-            let started = std::thread::Builder::new().name(format!("read-ahead-{reader}")).spawn(move || {
-                let mut buf = vec![0u8; 8 << 20];
-                while let Some(object) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if call.upgrade().is_none_or(|call| call.stop.is_cancelled()) {
-                        return;
-                    }
-                    let Some(mut file) = store.path(object).ok().and_then(|path| File::open(path).ok()) else { continue };
-                    if platform::durable::cached(&file, 0, object.length) == Some(true) {
-                        continue;
-                    }
-                    if room.fetch_sub(i64::try_from(object.length).unwrap_or(i64::MAX), Ordering::Relaxed) < 0 {
-                        return;
-                    }
-                    while matches!(file.read(&mut buf), Ok(n) if n > 0) {}
-                }
-            });
-            if let Err(error) = started {
-                tracing::warn!("reading a call's weights ahead: {error}");
-            }
-        }
+        let call = Arc::downgrade(self);
+        let live = move || call.upgrade().is_some_and(|call| !call.stop.is_cancelled());
+        crate::stage::start(self.store(), chunks, |_| varena_ledger::host::budget().cache(), live, false, |_| {});
     }
 
     pub(crate) fn ready(&self) -> Ready {

@@ -1,0 +1,2 @@
+[application]
+object = "dynamic_cache_check:app"

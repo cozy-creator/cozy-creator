@@ -243,6 +243,50 @@ J --slurpfile plain "$OUT/lora-plain.json" '.result.sum != $plain[0].result.sum'
 echo "lora reads: e2e/lora-base here after the LoRA'd call $held; its adapter stage moved ${stage} bytes; sums $(jq .result.sum "$OUT/lora-adapted.json") with, $(jq .result.sum "$OUT/lora-plain.json") without"
 }
 
+# cl-1287 (Paul, 11-18): "loras, uploaded to tensorhub, both have a default strength and a trigger word as part of their metadata";
+# "Every LoRA published to hub should ship with this metadata". Each upload's card is read back by its exact name (`lora ls`):
+# - PE Balloon Style from Hugging Face, whose card states `instance_prompt: PEBalloonStyle` and no strength: that trigger, 1.0;
+# - a file that states neither: no trigger and 1.0, each said in the upload's one line (`after.display.defaulted`);
+# - the same file with --trigger and --strength: the uploader's, nothing defaulted.
+lora_metadata() {
+[ -n "$LOCAL" ] || return 0
+step "a LoRA upload records its trigger and strength: the uploader's, its source's, else none and 1.0 (cl-1287)"
+local root=$OUT/lora-metadata seed=$((RANDOM % 9000 + 1000)) account file
+local balloon=hf://ProomptEngineer/pe-balloon-diffusion-style@47d52838cdbe29625ec88a57059d64f630cdc623/PE_BalloonStyle.safetensors
+rm -rf "$root" && mkdir -p "$root"
+[ -n "${E2E_HUB_LOG:-}" ] && [ -n "${E2E_HUB_EMAIL:-}" ] || { check "lora metadata: e2e/isolated.sh named no Hub log or email to sign in with"; return 0; }
+signin "$E2E_HUB_EMAIL" > "$root/login.json" || { check "lora metadata: cozy login failed: $(tail -c 300 "$root/login.json")"; return 0; }
+account=$(cozy --json whoami | jq -r '.account // empty' || true)
+file=$root/bare-lora.safetensors
+python3 -I - "$file" <<'PY'
+import json, struct, sys
+header = json.dumps({"layer.lora_A.weight": {"dtype": "F16", "shape": [2, 4], "data_offsets": [0, 16]}, "layer.lora_B.weight": {"dtype": "F16", "shape": [4, 2], "data_offsets": [16, 32]}}).encode()
+header += b" " * (-len(header) % 8)
+open(sys.argv[1], "wb").write(struct.pack("<Q", len(header)) + header + bytes(32))
+PY
+# metadata_upload <name> <want card> <want defaulted> <cozy lora upload args…>: the upload, its card and what it said it defaulted.
+metadata_upload() {
+  local name=$1 card=$2 defaulted=$3 model=${account:-e2e}/cl1287-$1-$seed
+  shift 3
+  cozy --json lora upload "$@" "$model" --lane bf16 --on local -y > "$root/$name.ndjson" 2> "$root/$name.err" \
+    || { check "lora metadata: $name: the upload failed: $(tail -c 400 "$root/$name.ndjson") $(tail -c 200 "$root/$name.err")"; return 0; }
+  grep '^{' "$root/$name.ndjson" | jq -s '[.. | objects | select(.after?.display?) | .after.display] | last // {}' > "$root/$name-display.json"
+  cozy --json lora ls "$model" > "$root/$name-card.json" 2>&1 || { check "lora metadata: $name: lora ls $model failed: $(tail -c 300 "$root/$name-card.json")"; return 0; }
+  J --arg m "$model" "[.models[] | select(.model == \$m)] | length == 1 and (.[0] | $card)" "$root/$name-card.json" \
+    || check "lora metadata: $name: its card is not $card: $(jq -c --arg m "$model" '[.models[]? | select(.model == $m) | {triggers, strength, source}]' "$root/$name-card.json")"
+  J "(.defaulted // []) == $defaulted" "$root/$name-display.json" \
+    || check "lora metadata: $name: the upload did not say it defaulted $defaulted: $(jq -c . "$root/$name-display.json")"
+  echo "lora metadata: $name: $(jq -c --arg m "$model" '[.models[]? | select(.model == $m) | {triggers, strength, source}][0]' "$root/$name-card.json"); said $(jq -c '.defaulted // []' "$root/$name-display.json")"
+}
+metadata_upload sourced '(.triggers // []) == ["PEBalloonStyle"] and .strength == 1' \
+  '["strength 1.0: neither its source nor its upload gives one"]' "$balloon"
+metadata_upload bare '(.triggers // []) == [] and .strength == 1' \
+  '["no trigger: neither its source nor its upload gives one", "strength 1.0: neither its source nor its upload gives one"]' "$file" --source-format as-is
+metadata_upload given '(.triggers // []) == ["cl1287 word, kept whole"] and .strength == 0.7' '[]' \
+  "$file" --source-format as-is --trigger 'cl1287 word, kept whole' --strength 0.7
+cozy --json logout > "$root/logout.json" 2>&1 || check "lora metadata: logout: $(tail -c 300 "$root/logout.json")"
+}
+
 # cl-1241 (the coordinator, 11-18, from a review of packages #982): FLUX.3 Klein's, Fibo's and Krea 2's `image` boxes gained a
 # `text_encoder` slot, the one slot each of their requests loads, and a LoRA naming no slot (`cozy run --lora <lora>`, a LoRA
 # dropped on the box) went there and was refused. It goes on the slots whose class takes LoRAs (the interface's `loras`): those
@@ -282,6 +326,34 @@ ALLOW=lora_slot_ambiguous cell lora-slot-pair "$script/pair" --lora "$lora" || t
 ALLOW=lora_slot_absent cell lora-slot-none "$script/plain" --lora "$lora" || true
 [ -f "$OUT/lora-slot-none.refused" ] || check "lora slot: plain's LoRA was not refused as lora_slot_absent"
 echo "lora slot: encoded on $(lora_on lora-slot), chosen on $(lora_on lora-slot-model) with turbo and $(lora_on lora-slot-full) without, edited on $(lora_on lora-slot-edited); pair $(cat "$OUT/lora-slot-pair.refused" 2> /dev/null || echo ran), plain $(cat "$OUT/lora-slot-none.refused" 2> /dev/null || echo ran)"
+# cl-1281 (Paul, 11-18: "fix the orbit lora so it's used correctly (follow platform rules) and all other packages should follow
+# our platform-rules so that loras can be overwritten"): a function that loads no model takes its LoRA as a Weights slot, with a
+# default and a needs rule, and hands it to its call by its ref (Orbit, MOSS, H3 edit). Its call's model takes it; without the
+# rule's request it isn't applied. Red until the Runtime that reads the script has cozy-runtime #2295: before it the describer refuses a
+# rule on a Weights slot, and no Weights has a ref.
+lora_called() { jq -c '[.calls[]? | .measurements.models[]? | select((.adapters // []) | length > 0) | {slot, adapters: [.adapters[] | {model, layers}]}]' "$OUT/$1.json" 2> /dev/null || echo none; }
+local handed=$here/script/lora_handed.py
+if cell lora-handed "$handed/handed" && cell lora-handed-plain "$handed/handed" styled:=false; then
+  J '[.calls[]? | .measurements.models[]? | select(.slot == "model") | .adapters[]? | select(.layers > 0)] | length == 1' "$OUT/lora-handed.json" \
+    || check "lora handed: its call's model took no LoRA from its slot: $(lora_called lora-handed)"
+  J --slurpfile plain "$OUT/lora-handed-plain.json" '.result.sum != $plain[0].result.sum' "$OUT/lora-handed.json" \
+    || check "lora handed: the slot's LoRA changed nothing: $(jq -c .result "$OUT/lora-handed.json") as without it"
+fi
+echo "lora handed: its call's LoRAs $(lora_called lora-handed), sums $(jq -c .result.sum "$OUT/lora-handed.json" 2> /dev/null) with, $(jq -c .result.sum "$OUT/lora-handed-plain.json" 2> /dev/null) without"
+# cl-1241 (the coordinator, 11-19; Paul: every LoRA is overridable): a LoRA naming no slot, on a function that builds no model a LoRA
+# applies to and declares one LoRA slot (Orbit's shape: `orbit/orbit --lora X` was refused lora_slot_absent, 44631422911), takes
+# that slot in place of its default, so the request names it there and no LoRA is stacked on its call. Before: lora_slot_absent
+# (Orbit), or stacked on the call's model (here). Two LoRA slots and nothing else a LoRA applies to: lora_slot_ambiguous.
+if cell lora-handed-bare "$handed/handed" --lora "$lora"; then
+  J --arg l "$lora" '((.request.input.models.lora.ref // "") | startswith($l)) and ([.request.input.models[]?.lora[]?] | length == 0)' \
+    "$OUT/lora-handed-bare.json" || check "lora handed bare: the LoRA didn't take handed's LoRA slot: $(jq -c .request.input.models "$OUT/lora-handed-bare.json")"
+  J '[.calls[]? | .measurements.models[]? | select(.slot == "model") | .adapters[]? | select(.layers > 0)] | length == 1' "$OUT/lora-handed-bare.json" \
+    || check "lora handed bare: its call's model didn't take its slot's one LoRA: $(lora_called lora-handed-bare)"
+fi
+ALLOW=lora_slot_ambiguous cell lora-handed-twin "$handed/twin" --lora "$lora" || true
+{ [ -f "$OUT/lora-handed-twin.refused" ] && grep -q -- "--lora first=$lora" "$OUT/lora-handed-twin.ndjson" "$OUT/lora-handed-twin.err" 2> /dev/null; } \
+  || check "lora handed: twin's LoRA was not refused as lora_slot_ambiguous naming --lora first=$lora"
+echo "lora handed bare: $(jq -c .request.input.models "$OUT/lora-handed-bare.json" 2> /dev/null), its call's LoRAs $(lora_called lora-handed-bare)"
 }
 
 # ltx2.lora (the ltx-2.5 package's LoRAs, for the release coordinator: "`cozy model upload` / `cozy lora` / `cozy run --lora` can
@@ -602,6 +674,46 @@ for n in first again member; do
 done
 }
 
+# cl-1317 (Paul, 11-19, se-177): continue any video from its last frames' motion, and redo a range of any video. `cozy run` renders
+# what the page renders (cl-956), and the page picks up an imported video's box, so a plain video file binds as a pickup's take and
+# as a take to redo, by the field's type (H3's `ShotVideo`), with the latents the take names when given. It refused a plain file as
+# `pickup.take` and dropped `video.latents` as an undeclared field. A phone clip goes as each, with and without its latents: each run
+# completes and reads the clip's bytes, its latents' too. A take named by mention (the run's own reference, as a box is) takes the
+# latents given beside it, whichever is written first; a take that declares no latents says once it ignored them, never drops them
+# unsaid (latents then a mention) or refuses (a mention then latents).
+given_take() {
+step "a plain video file as a pickup's take and as a take to redo, with its latents (cl-1317)"
+[ -n "$LOCAL" ] || return 0
+local dir=$OUT/given-take clip latents ref n fn want got
+rm -rf "$dir"; mkdir -p "$dir"
+ffmpeg -v error -y -f lavfi -i testsrc2=size=72x128:rate=30:duration=1 -f lavfi -i sine=f=440:d=1 -c:v libx264 -pix_fmt yuv420p \
+  -c:a aac -shortest "$dir/phone.mp4"
+head -c 4096 /dev/urandom > "$dir/phone.latents"
+clip=$(sha256sum "$dir/phone.mp4" | cut -d' ' -f1) latents=$(sha256sum "$dir/phone.latents" | cut -d' ' -f1)
+ref="references:=$(jq -cn --arg video "$dir/phone.mp4" '[{name: "phone_take", video: $video}]')"
+for n in pick pick-latents redo redo-latents named-latents bare-latents bare-named-latents bare-named-after; do
+  case $n in
+    pick) want="$clip  12"; set -- pick "pickup.take=$dir/phone.mp4" pickup.out_frame=12 ;;
+    pick-latents) want="$clip $latents 12"; set -- pick "pickup.take=$dir/phone.mp4" "pickup.take.latents=$dir/phone.latents" pickup.out_frame=12 ;;
+    redo) want="$clip  -1"; set -- redo "video=$dir/phone.mp4" ;;
+    redo-latents) want="$clip $latents -1"; set -- redo "video=$dir/phone.mp4" "video.latents=$dir/phone.latents" ;;
+    named-latents) want="$clip $latents 12"; set -- pick "$ref" "pickup.take.latents=$dir/phone.latents" 'pickup.take=<phone_take>' pickup.out_frame=12 ;;
+    bare-latents) want="$clip  12"; set -- bare "pickup.take=$dir/phone.mp4" "pickup.take.latents=$dir/phone.latents" pickup.out_frame=12 ;;
+    bare-named-latents) want="$clip  12"; set -- bare "$ref" "pickup.take.latents=$dir/phone.latents" 'pickup.take=<phone_take>' pickup.out_frame=12 ;;
+    bare-named-after) want="$clip  12"; set -- bare "$ref" 'pickup.take=<phone_take>' "pickup.take.latents=$dir/phone.latents" pickup.out_frame=12 ;;
+  esac
+  fn=$1; shift
+  cell "take-$n" "$here/project/take.py/$fn" "$@" \
+    || { check "given take: the $n run ($*) $(run_get "$OUT" "take-$n" .status): $(run_get "$OUT" "take-$n" .reason.message | head -c 300) $(tail -c 300 "$OUT/take-$n.err" 2> /dev/null)"; continue; }
+  got=$(run_get "$OUT" "take-$n" '"\(.result.take) \(.result.latents) \(.result.out_frame)"')
+  [ "$got" = "$want" ] || check "given take: the $n run ($*) read '$got', not '$want'"
+  case $n in
+    bare-*) grep -qs 'takes no file called latents with it, so Cozy ignored it' "$OUT/take-$n".{ndjson,err,json} \
+      || check "given take: the $n run ($*) didn't say it ignored the latents: $(tail -c 300 "$OUT/take-$n.err" 2> /dev/null)" ;;
+  esac
+done
+}
+
 # xs-191: a lane fits on the components its slot reads, not its whole checkpoint (madebyollin/texture-fix-vae@0.2.0 is
 # Qwen-Image-2.1 with its VAE replaced; its `vae` slot warned that 30.8 GiB doesn't fit for 1.35 GB). TensorD asks the Hub
 # with its GPUs, their free bytes and the slot's components; a CPU runner has no GPUs to send, so the cell asks it the same
@@ -639,6 +751,39 @@ if cell no-desc "$here/project/mentions.py/mentions" 'instructions=<described> w
     || check "descriptions: <described> reached its function as $(cat "$OUT/no-desc-refs.json")"
 fi
 [ "$(row "$RUN_PROJECT" described .fields.description)" = '"An orange card."' ] || check "descriptions: the stored one is now $(row "$RUN_PROJECT" described .fields)"
+}
+
+# cl-1317 (the coordinator, 11-19: "the page's 'Pick up from here' lands on the function's grid for every package"): Calcifer read a
+# pickup's frame grid from the pickup field, but the Runtime writes it on `out_frame` (`Snap`), so neither the page's tool nor the binder
+# ever moved a pickup onto it. H3's and LTX's real `generate` (the packages checkout), bound by Calcifer's binder with nothing run (the
+# estimate API), pick up an imported clip at frame 130: H3's lands on its 17k + 5 grid at 124, said in a line; LTX takes any frame.
+pickup_grid() {
+step "a pickup lands on its function's frame grid: H3's and LTX's generate through the binder (cl-1317)"
+[ -n "${PACKAGES:-}" ] && [ -x "${RUN_CODE_STAGE:-}" ] || { check "pickup grid: no packages checkout or stage-code"; return; }
+local dir=$OUT/pickup-grid p req want said
+rm -rf "$dir"; mkdir -p "$dir"
+ffmpeg -v error -y -f lavfi -i testsrc2=size=64x36:rate=24:duration=6 -c:v libx264 -pix_fmt yuv420p "$dir/grid.mp4"
+[ -n "$(row "$RUN_PROJECT" pickgrid .name)" ] || project_import "$RUN_PROJECT" "$dir/grid.mp4" pickgrid > /dev/null \
+  || { check "pickup grid: the clip wasn't imported"; return; }
+for p in minimax-h3 ltx-2.5; do
+  case $p in
+    minimax-h3) req='{"beats": [{"duration": 5, "description": {"text": "the fox runs on"}}]}' want=124 ;;
+    *) req='{"prompt": "the fox runs on"}' want='' ;;
+  esac
+  jq -n --argjson r "$req" '$r + {pickup: {take: "<pickgrid.1>", out_frame: 130}}' > "$dir/$p.json"
+  cozy --json run "$PACKAGES/$p/generate" --describe > "$dir/$p.describe.json" 2> "$dir/$p.describe.err" \
+    || { check "pickup grid: cozy couldn't read $p/generate: $(tail -c 300 "$dir/$p.describe.err")"; continue; }
+  python3 "$here/../run-estimate.py" "$PACKAGES/$p/generate" --project "$RUN_PROJECT" --input "$dir/$p.json" > "$dir/$p.bound.json" 2> "$dir/$p.bound.err" \
+    || { check "pickup grid: $p/generate's pickup wasn't bound: $(head -c 300 "$dir/$p.bound.json") $(tail -c 200 "$dir/$p.bound.err")"; continue; }
+  said=$(jq -c '[.notes[]?.message | select(test("pickup can.t land"))]' "$dir/$p.bound.json")
+  echo "pickup grid: $p/generate at frame 130: ${said}"
+  if [ -n "$want" ]; then
+    J --arg w "$want" 'length == 1 and (.[0] | test("frame 130, so it picks up at frame " + $w + "[.]"))' <<< "$said" \
+      || check "pickup grid: $p/generate's pickup at frame 130 didn't land on its grid at $want: $said"
+  else
+    J 'length == 0' <<< "$said" || check "pickup grid: $p/generate takes any frame, but frame 130 moved: $said"
+  fi
+done
 }
 
 # se-138 (Paul's clamp-and-warn rule): a size or count that isn't one of a choice's values runs at the nearest one and says
@@ -762,7 +907,7 @@ step "the CLI in a folder Calcifer can't see"
 # The runner's own OS: a candidate cozy is built on it, for its glibc (debian:12's 2.36 runs only a release's).
 local src=$OUT/unseen seen=$OUT/unseen-seen image=ubuntu:24.04 size name n hex
 rm -rf "$src" "$seen"; mkdir -p "$src/folder/sub" "$src/sub" "$seen/project"
-(cd "$seen/project" && cozy --json new --unencrypted) > "$OUT/unseen-new.out" || { check "unseen: initialize project"; return; }
+(cd "$seen/project" && cozy --json new --unencrypted .) > "$OUT/unseen-new.out" || { check "unseen: initialize project"; return; }
 echo one > "$src/folder/a.txt"; echo two > "$src/folder/sub/b.txt"
 ffmpeg -v error -y -f lavfi -i testsrc2=size=320x240:rate=24:duration=3 -c:v libx264 -pix_fmt yuv420p "$src/clip.mp4"
 for name in still other; do
@@ -963,7 +1108,7 @@ step "local code calling a published cozy package, locked at its run (cl-871)"
 [ -n "$LOCAL" ] || return 0
 local dir=$OUT/hub-dependency
 rm -rf "$dir"
-package_at "$dir" e2e_local_relay '"cozy-runtime>=0.48.0.dev0,<0.49", "msgspec>=0.19", "minimax-h3-tools>=0.1.0"' \
+package_at "$dir" e2e_local_relay '"cozy-runtime>=0.49.0.dev0,<0.50", "msgspec>=0.19", "minimax-h3-tools>=0.1.0"' \
   "$(printf '\n[tool.uv.sources]\nminimax-h3-tools = { index = "tensorhub" }')" <<'PY'
 import msgspec
 from e2e_local_relay_calls import Text, echo
@@ -1022,7 +1167,7 @@ echo "hub published: $E2E_RELAY's environment names its callee ${callee:-nothing
 [ "$callee" = _/minimax-h3-tools ] || check "hub published: $E2E_RELAY's environment names its callee ${callee:-nothing}, not _/minimax-h3-tools"
 }
 
-# xs-194: a package whose floor only the open RC meets (cozy-runtime>=0.48.0.dev0,<0.49) names no Runtime wheel, and runs from
+# xs-194: a package whose floor only the open RC meets (cozy-runtime>=0.49.0.dev0,<0.50) names no Runtime wheel, and runs from
 # its source and from the Hub as it was published: each lock takes the RC's newest build, so a Runtime merge between two
 # runs of this cell (each Runtime merge replaces the RC's wheels) needs no relock. isolated.sh published e2e-rcfloor 0.1.0.
 rc_floor() {
@@ -1401,7 +1546,7 @@ step "a child result holding Latents, in another package's caller (cr-276)"
 [ -n "$LOCAL" ] || return 0
 local dir=$OUT/child-latents
 rm -rf "$dir"
-package_at "$dir/maker" e2e_latents_maker '"cozy-runtime>=0.48.0.dev0,<0.49", "msgspec>=0.19"' <<'PY'
+package_at "$dir/maker" e2e_latents_maker '"cozy-runtime>=0.49.0.dev0,<0.50", "msgspec>=0.19"' <<'PY'
 import hashlib
 from typing import cast
 
@@ -1430,7 +1575,7 @@ def shot(payload: Ask, out: Outputs) -> Shot:
     kept = out.save_bytes(data, media_type="application/octet-stream")  # a saved file fills a Latents field
     return Shot(clip=clip, latents=cast(Latents, kept), sha256=f"sha256:{hashlib.sha256(data).hexdigest()}")
 PY
-package_at "$dir/caller" e2e_latents_caller '"cozy-runtime>=0.48.0.dev0,<0.49", "msgspec>=0.19", "e2e-latents-maker"' \
+package_at "$dir/caller" e2e_latents_caller '"cozy-runtime>=0.49.0.dev0,<0.50", "msgspec>=0.19", "e2e-latents-maker"' \
   "$(printf '\n[tool.uv.sources]\ne2e-latents-maker = { path = "../maker" }')" <<'PY'
 import hashlib
 from importlib.metadata import version
@@ -1593,6 +1738,34 @@ for level in installed downloaded imported host; do
 done
 run_warm_cell "$OUT" warm-off "$(birefnet)" off --on local || check "warming API at off failed"
 cozy --json machine show local | J '.status.warm | all(.entrypoint != "remove_background")' || check "warming API at off: birefnet is still in the warm set"
+}
+
+# cl-1317 (the coordinator, 11-19: "a describe can rent and render"): `cozy run <fn> --describe` given inputs ignored --describe and ran
+# the function. Given inputs as terms or a request file, or a run's options, it describes as it does alone, byte for byte, says once
+# that it ignored them, and starts no run.
+describe_inputs() {
+step "--describe with inputs runs nothing (cl-1317)"
+local before code n
+before=$(cozy --json run ls --all --limit 0 | jq '[.runs[] | select(.kind == "call")] | length') || true
+printf 'text: described\n' > "$OUT/describe-inputs.yaml"
+(in_project "$RUN_PROJECT" --json run "$here/weightless/reverse" --describe --on local) > "$OUT/describe-alone.json" 2> "$OUT/describe-alone.err" \
+  || { check "--describe alone failed: $(tail -c 300 "$OUT/describe-alone.err")"; return; }
+! grep -q 'ignored what was given' "$OUT/describe-alone.err" || check "--describe alone said it ignored inputs: $(tail -c 300 "$OUT/describe-alone.err")"
+for n in term input option; do
+  case $n in
+    term) set -- text=described ;;
+    input) set -- --input "$OUT/describe-inputs.yaml" ;;
+    option) set -- --lane bf16 ;;
+  esac
+  code=0
+  (in_project "$RUN_PROJECT" --json run "$here/weightless/reverse" --describe "$@" --on local) > "$OUT/describe-$n.json" 2> "$OUT/describe-$n.err" || code=$?
+  [ "$code" = 0 ] && cmp -s "$OUT/describe-alone.json" "$OUT/describe-$n.json" \
+    || check "--describe $*: not the describe alone (exit $code): $(tail -c 300 "$OUT/describe-$n.json") $(tail -c 200 "$OUT/describe-$n.err")"
+  [ "$(grep -c 'ignored what was given to run it with' "$OUT/describe-$n.err")" = 1 ] \
+    || check "--describe $*: didn't say once that it ignored them: $(tail -c 300 "$OUT/describe-$n.err")"
+done
+[ "$(cozy --json run ls --all --limit 0 | jq '[.runs[] | select(.kind == "call")] | length')" = "$before" ] \
+  || check "--describe with inputs started a run: $(cozy --json run ls --all --limit 3 | jq -c '[.runs[] | {number, kind, target, status}]')"
 }
 
 # Calcifer's time left, on a weightless run whose stages and steps time it as a model's do (tool.py's `stepped`, its first step slow as a
@@ -2164,7 +2337,7 @@ mkdir -p "$out/folder"
 began=$(date +%s%3N)
 (cd "$out/folder" && cozy run "$here/weightless/reverse" text=outside) > "$out/run.txt" 2>&1 || code=$?
 [ "$code" = 2 ] && grep -qxF "error[not_in_a_project]: Run this from inside a project folder, or create a project first." "$out/run.txt" \
-  && [ "$(grep -cxF 'next: cozy new' "$out/run.txt")" = 1 ] && ! grep -qE '^(hint|cause):' "$out/run.txt" \
+  && [ "$(grep -cxF 'next: cozy new <directory>' "$out/run.txt")" = 1 ] && ! grep -qE '^(hint|cause):' "$out/run.txt" \
   || check "outside: cozy run outside a project said (exit $code): $(head -c 400 "$out/run.txt")"
 addr=$(jq -r .address "$lock") token=$(jq -r .token "$lock")
 code=$(curl -sS -o "$out/post.json" -w '%{http_code}' -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \

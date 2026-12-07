@@ -35,8 +35,6 @@ pub(super) const GUESSED: &str = ".guessed";
 /// The most a collection that bytes wait on waits for the fence's readers, who hold it only between reading metadata and
 /// holding what it names.
 const FENCE_WAIT: Duration = Duration::from_secs(30);
-/// The most an admit waits for the holds of processes `on_short` ended to go as they exit.
-const HOLDS_WAIT: Duration = Duration::from_secs(10);
 
 /// Digests kept while a process holds them: never unlocked by hand, so a forked child that
 /// inherited the descriptor keeps holding them until it exits or execs.
@@ -291,19 +289,6 @@ impl Store {
         Ok(self.holders()?.into_keys().collect())
     }
 
-    /// Every object a header file root keeps (`root_file`): the files a project's client holds for it, a header file a project shows.
-    /// No `local/` ref's or live hold's. A record that no longer reads is skipped (`holders` reaps it).
-    pub fn file_rooted(&self) -> Result<std::collections::HashSet<String>> {
-        let mut rooted = std::collections::HashSet::new();
-        for record in list(&self.root.join("files"))? {
-            let Some(file) = fs::read(&record).ok().and_then(|bytes| serde_json::from_slice::<FileRoot>(&bytes).ok()) else { continue };
-            if let Some(header) = file_header(&file) {
-                header.iter().flat_map(Header::objects).for_each(|object| { rooted.insert(object.sha256.clone()); });
-            }
-        }
-        Ok(rooted)
-    }
-
     /// What the roots keep, with the processes whose live holds keep each: 0 for a header file
     /// or a `local/` ref, which no process ending lets go. Reaps dead holds and files that let go.
     pub(super) fn holders(&self) -> Result<HashMap<String, BTreeSet<u32>>> {
@@ -382,7 +367,7 @@ impl Store {
     /// collecting waits for it, judges the disk again and, still short, collects for its own bytes.
     /// Short, in this order (cl-1081): the machine's garbage (`on_short`, which also ends idle executors
     /// whose open models alone keep the room), then what cut fetches kept, then what only a guess brought
-    /// (`collect_guessed`, cl-1104), then derived pages least recently used first (`drop_derived`), then the
+    /// (`collect_guessed`, cl-1104), then derived pages on this disk least recently used first (`crate::derived::give_back`), then the
     /// least recently used models no queued or running call holds (`collect_locked`); only then is the write refused.
     pub fn maintain(&self, incoming: u64) -> Result<bool> {
         if !self.cache {
@@ -406,7 +391,7 @@ impl Store {
                     _ => false,
                 })
             };
-            let mut ended = reclaim()?;
+            let ended = reclaim()?;
             // Bytes coming in wait for the fence; a checkpoint's open (none coming) never does.
             let fence = if incoming > 0 && short()? > 0 { collect_fence(self)? } else { try_collect(self)? };
             let mut held_off = fence.is_none();
@@ -416,26 +401,19 @@ impl Store {
                     tracing::warn!("tensorfs: cache upkeep skipped: {e}");
                 }
             }
-            // Still short, the last lever: idle executors holding what's left end (`on_short`), and what they held goes as
-            // each exits, collected again meanwhile, for as long as `HOLDS_WAIT`.
+            // Still short, the last lever: idle executors holding what's left end (`on_short`). It returns once what they
+            // held has left the store's holds (their processes exited), so one collection after it takes all of it.
             if incoming > 0 && !ended {
-                ended = reclaim()?;
+                reclaim()?;
             }
-            // What let go since that collection (an executor's model another's reclaim let go, tfs-303) is taken once more
-            // before bytes coming in are judged (e2e 44076270523: refused 0.3 MiB short beside 1.2 GB nothing held).
-            let mut again = incoming > 0;
-            let began = Instant::now();
-            while short()? > 0 && (again || (ended && began.elapsed() < HOLDS_WAIT)) {
-                if !again {
-                    thread::sleep(Duration::from_millis(200));
-                }
-                again = false;
+            // What let go since that collection (that reclaim's, or an executor's model another's reclaim let go, tfs-303) is
+            // taken once more before bytes coming in are judged (e2e 44076270523: refused 0.3 MiB short beside 1.2 GB nothing held).
+            if incoming > 0 && short()? > 0 {
                 let fence = collect_fence(self)?;
                 held_off = fence.is_none();
                 if fence.is_some() {
                     if let Err(e) = self.upkeep(false, &stamp, &short) {
                         tracing::warn!("tensorfs: cache upkeep skipped: {e}");
-                        break;
                     }
                 }
             }
@@ -451,21 +429,6 @@ impl Store {
         let fits = short()? == 0;
         drop(collections);
         Ok(fits)
-    }
-
-    /// Room for a derived page of `incoming` bytes: free space, else older derived pages, never a
-    /// model or an executor (`maintain` drops lanes and ends idle executors for bytes a download
-    /// brings; a bake is cheaper to make again than either). False: no room, and nothing is kept.
-    pub(super) fn room_for_derived(&self, incoming: u64) -> Result<bool> {
-        let short = || shortfall(&self.root, incoming);
-        if !self.cache || short()? == 0 {
-            return Ok(true);
-        }
-        let _collections = self.collections.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(_fence) = collect_fence(self)? {
-            self.drop_derived(&short)?;
-        }
-        Ok(short()? == 0)
     }
 
     /// Frees room for `incoming` bytes now, as an admit that finds the disk short would: what cut
@@ -494,7 +457,7 @@ impl Store {
         }
         // A bake is made again from what is on this disk: derived pages go before any model.
         if short()? > 0 {
-            self.drop_derived(&short)?;
+            crate::derived::give_back(&self.root, short()?);
         }
         loop {
             let need = short()?;
@@ -525,16 +488,10 @@ impl Store {
         let lanes = super::gc::lanes(&uses);
         let count = super::gc::keepers(&lanes);
         let kept: BTreeSet<&str> = count.keys().copied().collect();
-        // Derived pages go first whatever lane keeps them (`drop_derived`): one no reader has open is spare,
-        // counted once and out of its lane; one a reader has open stays in its lane, freed when its reader ends.
-        let derived: BTreeSet<String> = self.derived_pages()?.into_iter().filter_map(|(_, object)| object).map(|o| o.sha256).collect();
-        let unheld: BTreeSet<&str> = derived.iter()
-            .filter(|sha| objects.contains_key(*sha) && self.blob(sha).ok().and_then(|blob| File::open(blob).ok()).is_some_and(|f| f.try_lock().is_ok()))
-            .map(String::as_str).collect();
+        // Derived pages on this disk go first (`crate::derived::give_back`): all of them are spare.
         let mut spare: u64 = objects.iter()
-            .filter(|(sha, (_, modified))| unheld.contains(sha.as_str())
-                || (*modified < cutoff && !kept.contains(sha.as_str()) && !roots.contains(*sha)))
-            .map(|(_, (length, _))| length).sum();
+            .filter(|(sha, (_, modified))| *modified < cutoff && !kept.contains(sha.as_str()) && !roots.contains(*sha))
+            .map(|(_, (length, _))| length).sum::<u64>() + crate::derived::spare(&self.root);
         for entry in list(&self.root.join("tmp"))? {
             if entry.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("partial-")) {
                 let unheld = File::open(&entry).is_ok_and(|f| f.try_lock().is_ok());
@@ -546,7 +503,7 @@ impl Store {
                 .unwrap_or_else(|| format!("cache entry {}", &lane.uses[0].name[..12])),
             used: lane.used,
             holders: holders.iter().filter(|(digest, _)| lane.held_by(digest, &count)).flat_map(|(_, pids)| pids.iter().copied()).collect(),
-            digests: lane.digests.iter().filter(|d| !unheld.contains(**d)).map(|d| d.to_string()).collect(),
+            digests: lane.digests.iter().map(|d| d.to_string()).collect(),
         }).collect();
         let lengths = objects.into_iter().map(|(sha, (length, _))| (sha, length)).collect();
         Ok(Room { lanes, spare, lengths })
@@ -580,7 +537,7 @@ impl Store {
             self.collect_guessed(short()?)?;
         }
         if short()? > 0 {
-            self.drop_derived(short)?;
+            crate::derived::give_back(&self.root, short()?);
         }
         loop {
             let need = short()?;

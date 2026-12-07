@@ -1,4 +1,5 @@
 import { createContext, type PointerEvent, type ReactNode, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { isControl } from "../ui/press"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore } from "./context"
 import { canFull, enterFull, fullElement, fullNow, FullScreenContext, justLeft, leaveFull, typing } from "./FullScreen"
@@ -19,8 +20,6 @@ export interface FocusLayer {
 }
 const LayerContext = createContext<FocusLayer | null>(null)
 export const useFocusLayer = () => useContext(LayerContext)
-/** Its own controls: the wheel and a drag there are theirs, not the frame's. A video and an orbit are what's looked at, so they zoom. */
-const CONTROLS = "button, input, select, textarea, a, audio, [contenteditable], [role=slider]:not(.orbit), .tl, .orbit-bar, .focus-under, .focus-image-zoom"
 
 /** Image-space pan/zoom never changes the Wander camera. */
 /** What sits right under the frame (a video's segments and Redo): its row's height is kept out of the fit. */
@@ -38,7 +37,7 @@ const MOST = 8
  *  of its own, its pixels are drawn as they are (`pixels`: its own size).
  *  `zooms` false: a player that's its own control (an Edit's cut, cl-957) is only fitted. `full`: it plays, and goes full screen (cl-1080),
  *  letterboxed on black at its own aspect, what's `under` it over its bottom. */
-export function FocusFrame({ enabled, aspect, pixels, fitted = true, zooms = true, full: plays = !zooms, under, children }: { enabled: boolean; aspect: number; pixels?: { width: number; height: number }; fitted?: boolean; zooms?: boolean; full?: boolean; under?: ReactNode; children: ReactNode }) {
+export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: plays = !zooms, under, children }: { aspect: number; pixels?: { width: number; height: number }; fitted?: boolean; zooms?: boolean; full?: boolean; under?: ReactNode; children: ReactNode }) {
   const zoomable = fitted && zooms
   const store = useCanvasStore()
   const element = useRef<HTMLDivElement>(null)
@@ -122,19 +121,18 @@ export function FocusFrame({ enabled, aspect, pixels, fitted = true, zooms = tru
     reset()
   }, [reset])
   useLayoutEffect(() => {
-    if (!enabled || !element.current) return
+    if (!element.current) return
     const held = element.current
     const measure = () => setRoom((was) => was.width === held.clientWidth && was.height === held.clientHeight ? was : { width: held.clientWidth, height: held.clientHeight })
     measure()
     const observer = new ResizeObserver(measure)
     observer.observe(held)
     return () => observer.disconnect()
-  }, [enabled])
+  }, [])
   useLayoutEffect(() => {
-    if (enabled && !resizing.current) setCamera((was) => { const next = bound(was); return was.x === next.x && was.y === next.y && was.scale === next.scale ? was : next })
-  }, [enabled, width, height, room.width, room.height, bound])
+    if (!resizing.current) setCamera((was) => { const next = bound(was); return was.x === next.x && was.y === next.y && was.scale === next.scale ? was : next })
+  }, [width, height, room.width, room.height, bound])
   useLayoutEffect(() => {
-    if (!enabled) return
     const by = (direction: number) => { if (zoomable) zoom(direction > 0 ? 1.25 : 0.8, true) }
     const to = (scale: number) => { if (zoomable) zoom(scale) }
     store.focusZoomBy = by
@@ -145,12 +143,13 @@ export function FocusFrame({ enabled, aspect, pixels, fitted = true, zooms = tru
       if (store.focusZoomTo === to) store.focusZoomTo = undefined
       if (store.focusFit === reset) store.focusFit = undefined
     }
-  }, [enabled, zoomable, store, zoom, reset])
+  }, [zoomable, store, zoom, reset])
   useLayoutEffect(() => {
-    if (!enabled || !zoomable || !element.current) return
+    if (!zoomable || !element.current) return
     const held = element.current
     const wheel = (event: WheelEvent) => {
-      if ((event.target as Element).closest(CONTROLS)) return
+      // Its own controls: the wheel there is theirs, not the frame's. A video and an orbit are what's looked at, so they zoom.
+      if (isControl(event.target)) return
       event.preventDefault()
       event.stopPropagation()
       // About the pointer: from the middle of the frame as fitted, which a video's transport under it moves off the viewer's.
@@ -160,9 +159,9 @@ export function FocusFrame({ enabled, aspect, pixels, fitted = true, zooms = tru
     }
     held.addEventListener("wheel", wheel, { passive: false })
     return () => held.removeEventListener("wheel", wheel)
-  }, [enabled, zoomable, zoom])
+  }, [zoomable, zoom])
   // F toggles full screen, but in a field of words; Esc leaves it, and only it (cl-1080).
-  const offering = enabled && player && offered
+  const offering = player && offered
   useEffect(() => {
     if (!offering) return
     const key = (event: KeyboardEvent) => {
@@ -200,7 +199,6 @@ export function FocusFrame({ enabled, aspect, pixels, fitted = true, zooms = tru
       setResting(false)
     }
   }, [full])
-  if (!enabled) return <>{children}</>
   const end = (event: PointerEvent<HTMLDivElement>) => {
     if (dragging.current?.id !== event.pointerId) return
     dragging.current = null
@@ -210,11 +208,11 @@ export function FocusFrame({ enabled, aspect, pixels, fitted = true, zooms = tru
    *  middle button. */
   const pans = (event: { button: number; shiftKey: boolean; target: EventTarget }) => {
     const target = event.target as Element
-    if (resizing.current || !zoomable || cameraNow.current.scale <= 1 || target.closest(CONTROLS) || !target.closest(".focus-image-transform")) return false
+    if (resizing.current || !zoomable || cameraNow.current.scale <= 1 || isControl(target) || !target.closest(".focus-image-transform")) return false
     return event.button === 1 || (event.button === 0 && (event.shiftKey || !target.closest(".orbit")))
   }
   return <ResizeContext.Provider value={{ start: startResize, move: moveResize, end: endResize }}><LayerContext.Provider value={layer}><FullScreenContext.Provider value={player ? screen : null}><div ref={element} className="focus-viewer" data-zoomed={shown.scale > 1 || undefined} data-resizing={Boolean(resize) || undefined} data-full={full || undefined} data-resting={(full && resting) || undefined} onDoubleClick={(event) => {
-    if ((event.target as Element).closest("button, input, select, textarea, a, [contenteditable], .focus-under, .orbit-bar, .focus-image-zoom")) return
+    if (isControl(event.target)) return
     // Zoomed, a double-click goes back to the fit; at the fit, a player's toggles full screen.
     if (zoomable && cameraNow.current.scale > 1) {
       event.stopPropagation()
@@ -248,13 +246,13 @@ export function FocusFrame({ enabled, aspect, pixels, fitted = true, zooms = tru
         {/* Over the frame, at its size, never zoomed: an orbit's bar, a picture's Edit. */}
         <div ref={setOverlay} className="focus-overlay" />
         {/* In the frame's bottom right, its own (cl-958): held to the frame, not the window, and not scaled with what's zoomed. */}
-        {zoomable && <div className="focus-image-zoom" role="toolbar" aria-label="Image zoom">
+        {zoomable && <div className="focus-image-zoom canvas-control" role="toolbar" aria-label="Image zoom">
           {camera.scale > 1 && <button type="button" className="tb fit" aria-label="Fit to frame" title="Fit to frame (double-click)" onClick={reset}>Fit</button>}
           <button type="button" className="tb" aria-label="Zoom out image" disabled={camera.scale <= 1} onClick={() => zoom(0.8, true)}>−</button>
           <button type="button" className="tb" aria-label="Zoom in image" disabled={camera.scale >= most} onClick={() => zoom(1.25, true)}>+</button>
         </div>}
       </div>
-      {under && <div className="focus-under" style={full ? undefined : { width: width || "100%" }}>{under}</div>}
+      {under && <div className="focus-under canvas-control" style={full ? undefined : { width: width || "100%" }}>{under}</div>}
     </div>
   </div></FullScreenContext.Provider></LayerContext.Provider></ResizeContext.Provider>
 }

@@ -56,7 +56,7 @@ latest_store=$(su_store)
 [ -n "$latest_store" ] && [ -n "$cand_store" ] || { check "forward update: no store version: the Latest's ${latest_store:-none}, the candidate's ${cand_store:-none}"; return 1; }
 SU_STORE=''
 [ "$latest_store" -ge "$cand_store" ] || SU_STORE="the Latest $latest reads Calcifer's store to version $latest_store, the candidate's is $cand_store"
-mkdir -p "$P" && in_project "$P" --json new --unencrypted > "$OUT/fw-new.json" 2>&1 || { check "forward update: cozy $latest's cozy new: $(tail -c 300 "$OUT/fw-new.json")"; return 1; }
+mkdir -p "$P" && in_project "$P" --json new --unencrypted . > "$OUT/fw-new.json" 2>&1 || { check "forward update: cozy $latest's cozy new: $(tail -c 300 "$OUT/fw-new.json")"; return 1; }
 RUN_PROJECT=$P cell fw-before "$E2E_NEXT/echo" text=before || return 1
 id=$(run_get "$OUT" fw-before .id)
 
@@ -87,15 +87,9 @@ FW_HOME=''
 echo "forward update: cozy $latest → $candidate: the update and Calcifer's first start on its home took $FW_TOOK s, its store version $latest_store → $(su_store)"
 
 in_project "$P" --json status > "$OUT/fw-status.json" 2>&1 || check "forward update: cozy $latest's project doesn't open on $candidate: $(tail -c 300 "$OUT/fw-status.json")"
-# Its run's history is cut where the store's version moves (cl-1003's hard cut: store.rs rebuilds 7 and 8 with their history
-# cut), else kept: listed. (What a project's runs made stays in it: hard_cut.)
-if [ "$latest_store" != "$cand_store" ]; then
-  in_project "$P" --json run ls --limit 0 > "$OUT/fw-runs.json" 2>&1 && jq -e --arg id "$id" 'all(.runs[]; .id != $id)' "$OUT/fw-runs.json" > /dev/null \
-    || check "forward update: cozy $latest's run $id is still listed on $candidate across the store's cut ($latest_store → $cand_store), or the list failed: $(tail -c 300 "$OUT/fw-runs.json")"
-else
-  in_project "$P" --json run ls --limit 0 > "$OUT/fw-runs.json" 2>&1 && jq -e --arg id "$id" 'any(.runs[]; .id == $id)' "$OUT/fw-runs.json" > /dev/null \
-    || check "forward update: cozy $latest's run $id isn't listed on $candidate, though its store's version $cand_store is the Latest's (no cut), or the list failed: $(tail -c 300 "$OUT/fw-runs.json")"
-fi
+# Its run is still listed: an update keeps the store's history.
+in_project "$P" --json run ls --limit 0 > "$OUT/fw-runs.json" 2>&1 && jq -e --arg id "$id" 'any(.runs[]; .id == $id)' "$OUT/fw-runs.json" > /dev/null \
+  || check "forward update: cozy $latest's run $id isn't listed on $candidate, or the list failed: $(tail -c 300 "$OUT/fw-runs.json")"
 # The upgrade a person meets (cl-1055): local still on the Latest's TensorD and Runtime, below the candidate's minor, nothing moved by
 # hand. The next run in the Latest's own project (nothing of it pending) moves local to the candidate's
 # own Runtime first, saying so, completes, and its call's temporary file is in its project's scratch.
@@ -303,7 +297,7 @@ jq -e --arg m "${latest%.*}." '.status.version | startswith($m)' "$OUT/machine.j
 
 # A run of it, in a project of the Latest's: it completes, local moved to a Runtime that runs it.
 local P=$OUT/selfupdate-project
-mkdir -p "$P" && in_project "$P" --json new --unencrypted > "$OUT/su-new.json" 2>&1 || { check "self update: cozy new: $(tail -c 300 "$OUT/su-new.json")"; return; }
+mkdir -p "$P" && in_project "$P" --json new --unencrypted . > "$OUT/su-new.json" 2>&1 || { check "self update: cozy new: $(tail -c 300 "$OUT/su-new.json")"; return; }
 RUN_PROJECT=$P cell su-run "$E2E_NEXT/echo" text=updated || true
 machine_ready
 local runtime; runtime=$(jq -r .status.runtime "$OUT/machine.json")
@@ -338,7 +332,7 @@ step "a newer release is offered at a terminal, never forced (cl-1069)"
 [ "${RUNNER_OS:-}" = Linux ] || { echo "update offer: Linux"; return; }
 [ -n "${E2E_COZY_BEFORE:-}" ] && [ -f "$E2E_COZY_BEFORE" ] || { check "update offer: no cozy-before (${E2E_COZY_BEFORE:-unset})"; return; }
 su_latest || { check "update offer: GitHub names no Latest cozy"; return; }
-local latest=$SU_LATEST rel=$RUNNER_TEMP/offer-release port=$((20000 + RANDOM % 20000)) server f before
+local latest=$SU_LATEST rel=$RUNNER_TEMP/offer-release port=$(free_local_port) server f before
 before=$("$E2E_COZY_BEFORE" --version | awk '{print $2}')
 local asked="cozy $latest is out (this is $before). Update now? [Y/n]"
 rm -rf "$rel" && mkdir -p "$rel" || { check "update offer: $rel not made"; return; }

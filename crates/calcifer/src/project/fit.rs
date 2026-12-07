@@ -54,6 +54,9 @@ static SIZED: LazyLock<Mutex<HashMap<String, (Instant, Option<Lane>)>>> = LazyLo
 /// A checkpoint as a Hub card lists it in one lane.
 #[derive(Clone, Debug)]
 struct Lane {
+    /// Its lane's name where it is the one asked or pinned (cl-1279: what its function's benchmark rows are read at); empty for the
+    /// smallest, taken for its size alone.
+    name: String,
     /// `sha256:<hex>` of its tree.
     checkpoint: String,
     /// Its whole closure.
@@ -180,24 +183,31 @@ async fn estimate(api: &Arc<Api>, dir: &FsPath, hub: &str, asked: Boxed, on: Vec
     let mut job = tokio::time::timeout(ESTIMATED, read).await.ok()?.ok()?;
     job.size.refs = Some(media);
     let (offers, pictured) = placement::offers_now(api, std::slice::from_ref(&job)).await;
-    let chosen = placement::soonest(offers.first()?, now_ms())?.clone();
+    let offers = offers.first()?;
+    let chosen = match placement::soonest(offers, now_ms()) {
+        Some(chosen) => chosen.clone(),
+        // Nothing fits only because no machine has a GPU (`no_gpu`, cl-1279): the box is still answered, on the first of them, with no
+        // time, so its `faster` says what a rented card would do (Slow here, Render on a new rental).
+        None if !offers.is_empty() && offers.iter().all(placement::Offer::no_gpu) => placement::Offer { basis: Basis::None, ..offers[0].clone() },
+        None => return None,
+    };
     let gpu = (pictured.iter().flatten())
         .find(|picture| picture.on == chosen.machine)
         .and_then(|picture| picture.frame.gpus.first())
         .map(|gpu| gpu.name.clone())
         .unwrap_or_default();
-    let run_ms = match chosen.basis {
-        Basis::None => 0,
-        _ => (chosen.finish_at_ms - chosen.start_at_ms).max(0) as u64,
+    let run_ms = match (chosen.start_at_ms, chosen.finish_at_ms) {
+        (Some(start), Some(finish)) if chosen.basis != Basis::None => Some((finish - start).max(0) as u64),
+        _ => None,
     };
     let faster = faster(api, hub, &job, &chosen.machine, &gpu, run_ms).await;
     Some(BoxEstimate { name, machine: chosen.machine.to_string(), card: card(&gpu), run_ms, basis: chosen.basis, faster })
 }
 
-/// The card to rent instead when `machine`, whose `gpu` (empty: none) takes `run_ms` (0: unknown), runs `job` far slower than a rented
+/// The card to rent instead when `machine`, whose `gpu` (empty: none) takes `run_ms` (none: unknown), runs `job` far slower than a rented
 /// one would (`recommended`), or has no GPU for a job that loads a model on one: its time there, both times and its cost a render in a
 /// line, and the rent. None: local code, which the Hub places on nothing, or no measured card qualifies.
-async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, machine: &On, gpu: &str, run_ms: u64) -> Option<Faster> {
+async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, machine: &On, gpu: &str, run_ms: Option<u64>) -> Option<Faster> {
     // A packages checkout's first-party package from source (`_/pkg/fn`) is placed as its newest release, and timed by its source's
     // benchmarks; a project's own code (`local/pkg/fn`), which the Hub doesn't have, by nothing.
     let (path, release) = job.target.split_once('@').unwrap_or((&job.target, ""));
@@ -206,19 +216,19 @@ async fn faster(api: &Arc<Api>, hub: &str, job: &placement::Job, machine: &On, g
     }
     let (package, function) = path.rsplit_once('/')?;
     let cpu = gpu.is_empty() && job.gpu;
-    if !cpu && run_ms == 0 {
+    if !cpu && run_ms.is_none() {
         return None;
     }
     let placed = placed(api, hub, package, release, function).await?;
-    let here = run_ms as f64;
+    let here = run_ms.map(|ms| ms as f64).filter(|_| !cpu);
     let references = crate::placement::references_for(api, [job], vec![]);
-    let (rent, away) = recommended(&references, &job.function, &job.size, &placed.offers, (!cpu).then_some(here))?;
+    let (rent, away) = recommended(&references, &job.function, &job.size, api::estimate::runs_of(&job.models), &placed.offers, here)?;
     let there = format!("a rented {}, {} and {} a render", rent.card, about(away / 1e3), per_render(rent.usd_micros_per_hour, away));
     let line = match (cpu, machine.is_local()) {
         (true, true) => format!("This computer has no GPU, so this would run on its CPU, slowly. On {there}."),
         (true, false) => format!("{machine} has no GPU, so this would run on its CPU, slowly. On {there}."),
-        (false, true) => format!("On this computer's {} this takes {}; on {there}.", card(gpu), about(here / 1e3)),
-        (false, false) => format!("On {machine}'s {} this takes {}; on {there}.", card(gpu), about(here / 1e3)),
+        (false, true) => format!("On this computer's {} this takes {}; on {there}.", card(gpu), about(here? / 1e3)),
+        (false, false) => format!("On {machine}'s {} this takes {}; on {there}.", card(gpu), about(here? / 1e3)),
     };
     let rent = RentFor { line: format!("A rented {} runs it for ${:.2}/h.", rent.card, rent.usd_micros_per_hour as f64 / 1e6), ..rent };
     Some(Faster { run_ms: away as u64, line, rent })
@@ -284,7 +294,7 @@ fn away(api: &Api, target: &str, made: &Map<String, Value>, placed: Option<&Plac
         return ran.min_by(|a, b| a.1.total_cmp(&b.1));
     };
     let references = crate::placement::references(&api.machines.hubs, &[target.to_owned()]);
-    let (rent, ms) = recommended(&references, target, &size_of(made), &placed.offers, took_s.map(|s| s * 1e3))?;
+    let (rent, ms) = recommended(&references, target, &size_of(made), Default::default(), &placed.offers, took_s.map(|s| s * 1e3))?;
     Some((rent.card, ms / 1e3))
 }
 
@@ -397,8 +407,7 @@ pub(crate) fn here_now(api: &Api, hub: &str, package: &str, release: Option<&str
     said(&need, gpus.iter().map(|gpu| gpu.1).max(), gpus.iter().any(|gpu| gpu.2))
 }
 
-/// The model slots a function loads on a GPU, its own or, for one that orchestrates, those of what it calls; and what's on its box in their
-/// place.
+/// The model slots a function loads on a GPU, its own and those of what it calls (cl-1281); and what's on its box in their place.
 struct Weights {
     slots: Vec<Slot>,
     /// A checkpoint on the box, by the parameter it takes the place of.
@@ -423,10 +432,7 @@ impl Weights {
     /// before it runs all the same, so a machine without them is quoted that download (cl-1047). None: it reads none.
     fn read(interface: &Interface, function: &str, made: &Map<String, Value>) -> Option<Self> {
         let callable = interface.callables.iter().find(|callable| callable.name == function)?;
-        let slots: Vec<Slot> = match callable.models.is_empty() {
-            true => interface.call_slots(callable).into_iter().cloned().collect(),
-            false => callable.models.clone(),
-        };
+        let slots: Vec<Slot> = callable.models.iter().chain(interface.call_slots(callable)).cloned().collect();
         if slots.is_empty() {
             return None;
         }
@@ -544,10 +550,10 @@ fn rent_for(machine: &::api::hub::types::RentalPlacementMachine) -> RentFor {
 /// source's) measured (`References::measured`, never a speed-scaled guess) that run it in under a third of `here_ms` and a minute sooner
 /// (with no GPU here, `None`: any), the cheapest a render (its price times its time there); of those as cheap, the faster. And its time
 /// there, ms.
-fn recommended(references: &References, function: &str, size: &JobSize, offers: &[RentFor], here_ms: Option<f64>) -> Option<(RentFor, f64)> {
+fn recommended(references: &References, function: &str, size: &JobSize, runs: api::estimate::Runs, offers: &[RentFor], here_ms: Option<f64>) -> Option<(RentFor, f64)> {
     let cost = |(offer, ms): &(&RentFor, f64)| offer.usd_micros_per_hour as f64 * ms;
     (offers.iter())
-        .filter_map(|offer| Some((offer, references.measured(function, &offer.card, size)?.0)))
+        .filter_map(|offer| Some((offer, references.measured(function, &offer.card, size, runs)?.0)))
         .filter(|(_, ms)| here_ms.is_none_or(|here| here > SLOWER * ms && here - ms > LONGER_S * 1e3))
         .min_by(|a, b| cost(a).total_cmp(&cost(b)).then(a.1.total_cmp(&b.1)))
         .map(|(offer, ms)| (offer.clone(), ms))
@@ -588,30 +594,39 @@ async fn checkpoint(api: &Api, hub: &str, written: &str, lane: Option<&str>) -> 
     let reader = api.machines.hubs.reader(hub).ok()?;
     let card = tokio::time::timeout(HUB_LATE, reader.get_model(&model_id.org, &model_id.name)).await.ok()?.ok()?;
     let found = match (&checkpoint, &release) {
-        (Some(checkpoint), _) => (card.releases.iter().flat_map(|release| release.lanes.values()))
-            .find(|held| &held.checkpoint == checkpoint)
-            .map(|held| (held.checkpoint.clone(), held.bytes, held.header.clone()))
-            .or_else(|| card.checkpoints.iter().find(|held| &held.id == checkpoint).map(|held| (held.id.clone(), held.bytes, held.header.clone()))),
+        (Some(checkpoint), _) => (card.releases.iter().flat_map(|release| release.lanes.iter()))
+            .find(|(_, held)| &held.checkpoint == checkpoint)
+            .map(|(name, held)| (name.clone(), held.checkpoint.clone(), held.bytes, held.header.clone()))
+            .or_else(|| card.checkpoints.iter().find(|held| &held.id == checkpoint).map(|held| (String::new(), held.id.clone(), held.bytes, held.header.clone()))),
         (None, release) => {
+            // A named release as its machine resolves it, its newest fix (cl-1281: H3 edit's `style_transfer@0.1.0` was quoted as
+            // 0.1.0, which no machine pulls, while its machine held the 0.1.1 it resolves to, 692,932,748 B to fetch for none).
             let release = match release {
-                Some(version) => card.releases.iter().find(|held| &held.version == version),
+                Some(version) => {
+                    let version = crate::hub::checkpoints::newest_fix(version, &card);
+                    card.releases.iter().find(|held| held.version == version)
+                }
                 None => api::release::newest_listed(&card.releases, |held| &held.version),
             };
             release
-                .and_then(|release| lane.and_then(|lane| release.lanes.get(lane)).or_else(|| release.lanes.values().filter(|held| held.bytes > 0).min_by_key(|held| held.bytes)))
-                .map(|held| (held.checkpoint.clone(), held.bytes, held.header.clone()))
+                .and_then(|release| {
+                    let asked = lane.and_then(|lane| Some((lane.to_owned(), release.lanes.get(lane)?)));
+                    asked.or_else(|| release.lanes.values().filter(|held| held.bytes > 0).min_by_key(|held| held.bytes).map(|held| (String::new(), held)))
+                })
+                .map(|(name, held)| (name, held.checkpoint.clone(), held.bytes, held.header.clone()))
         }
     };
-    let found = (found.filter(|(_, bytes, _)| *bytes > 0))
-        .map(|(checkpoint, bytes, header)| Lane { checkpoint, bytes: bytes as u64, header: Some(header).filter(|header| !header.sha256.is_empty()) });
+    let found = (found.filter(|(_, _, bytes, _)| *bytes > 0))
+        .map(|(name, checkpoint, bytes, header)| Lane { name, checkpoint, bytes: bytes as u64, header: Some(header).filter(|header| !header.sha256.is_empty()) });
     SIZED.lock().expect("sized lock").insert(key, (Instant::now(), found.clone()));
     found
 }
 
 /// What `function` of `package` waits for before it starts, as its machine fetches it (cl-1071, cl-1103): what it wants of its models by
 /// its needs rules for `request` (`super::wants`, the walk its machine makes; none: no rule answers), each slot by its Hub card's lane
-/// checkpoint with `made`'s choices, resolved as its machine resolves them (`needs::resolved`: of the functions it may call that no
-/// rule answers, what they all read), and the bytes of the chunks its components read, each object once across checkpoints (a
+/// checkpoint with `made`'s choices and, whole, each LoRA `made` puts on it (`loras_of`, cl-1281), resolved as its machine resolves
+/// them (`needs::resolved`: of the functions it may call that no rule answers, what they all read), and the bytes of the chunks its
+/// components read, each object once across checkpoints (a
 /// fine-tune composed of a base's parts shares them). A header that can't be read counts its checkpoint whole. A machine's estimate
 /// counts the fetch of what it lacks of these (cl-816, cl-1047): exactly the call's needs less what it has. Its extras are no part of
 /// it, as no call waits for them; what the Hub doesn't say in time is left out.
@@ -625,6 +640,29 @@ pub(super) async fn read_ahead(api: &Api, hub: &str, package: &super::Package, f
     let mut wanted = super::wants(package, function, None);
     wanted.needed.extend(wanted.either.drain(..).flatten().chain(wanted.extras.drain(..).flat_map(|(_, slots)| slots)));
     held(api, hub, package, function, made, wanted).await;
+}
+
+/// The LoRAs a box's `models` and `lora` (`made`) put on each slot of `function`, by the slot's path: bound as its render binds them
+/// (`api::choices`, the one binder), each as written. One that doesn't bind is its render's to refuse.
+fn loras_of(interface: &Interface, function: &str, made: &Map<String, Value>) -> HashMap<String, Vec<String>> {
+    let Some(callable) = interface.callables.iter().find(|callable| callable.name == function) else { return HashMap::new() };
+    let mut given: Map<String, Value> = (["models", "lora"].iter())
+        .filter_map(|field| Some(((*field).to_owned(), made.get(*field).filter(|value| !value.is_null())?.clone())))
+        .collect();
+    let mut choices = api::choices::Choices::new("", function, &callable.models, interface.call_slots(callable));
+    if choices.take(&mut given).is_err() {
+        return HashMap::new();
+    }
+    (choices.into_choices().into_iter())
+        .filter(|choice| !choice.adapters.is_empty())
+        .map(|choice| {
+            let path = match choice.slot.contains(".models.") {
+                true => choice.slot,
+                false => format!("{function}.models.{}", choice.slot),
+            };
+            (path, choice.adapters.into_iter().map(|lora| lora.reference).collect())
+        })
+        .collect()
 }
 
 async fn held(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>, wanted: ::needs::Wants) -> Vec<api::machine::ModelRef> {
@@ -643,25 +681,45 @@ async fn held(api: &Api, hub: &str, package: &super::Package, function: &str, ma
         .collect();
     // Each slot it may wait for, by its card's checkpoint, with the slot's choice and components: the cards read together, as are the
     // headers below (cl-1123: read one after another, a package's first guess in a fresh project took up to 2.75 s, 44199938129).
-    let mut asked: Vec<(&str, &Slot, &String, Option<String>)> = vec![];
+    let mut asked: Vec<(&str, &Slot, &String, Option<String>, bool)> = vec![];
     for path in wanted.needed.iter().chain(wanted.either.iter().flatten()) {
         let Some(slot) = slots.get(path.as_str()).filter(|_| !asked.iter().any(|(held, ..)| *held == path.as_str())) else { continue };
         let param = Weights::param(slot);
         let Some(written) = on_box.get(param).or(slot.default.as_ref()) else { continue };
+        let picked = slot.default.as_deref().map(repository) != Some(repository(written));
         let lane = (placed.as_ref().and_then(|placed| placed.slots.iter().find(|(held, ..)| held == param)))
             .map(|(_, lane, _)| lane.clone())
             .or_else(|| slot.lane.clone());
-        asked.push((path.as_str(), *slot, written, lane));
+        asked.push((path.as_str(), *slot, written, lane, picked));
     }
-    let cards = crate::stages::stage("cards", futures_util::future::join_all(asked.iter().map(|(_, _, written, lane)| checkpoint(api, hub, written, lane.as_deref())))).await;
-    let held: HashMap<&str, (Lane, String, Vec<String>)> = (asked.into_iter().zip(cards))
-        .filter_map(|((path, slot, written, _), card)| Some((path, (card?, written.clone(), slot.fetched_components()))))
+    // Each LoRA the box puts on one of those slots, by its card too.
+    let loras = loras_of(&interface, function, made);
+    let mut stacked: Vec<&String> = asked.iter().flat_map(|(path, ..)| loras.get(*path).into_iter().flatten()).collect();
+    stacked.sort_unstable();
+    stacked.dedup();
+    let (cards, lora_cards) = crate::stages::stage("cards", futures_util::future::join(
+        futures_util::future::join_all(asked.iter().map(|(_, _, written, lane, _)| checkpoint(api, hub, written, lane.as_deref()))),
+        futures_util::future::join_all(stacked.iter().map(|written| checkpoint(api, hub, written, None))),
+    ))
+    .await;
+    let held: HashMap<&str, (Lane, String, Vec<String>, bool)> = (asked.into_iter().zip(cards))
+        .filter_map(|((path, slot, written, _, picked), card)| Some((path, (card?, written.clone(), slot.fetched_components(), picked))))
         .collect();
-    let resolved = ::needs::resolved(&wanted, |path| held.get(path).map(|(lane, _, components)| (lane.checkpoint.clone(), components.clone())));
-    let lanes: Vec<(&Lane, &String, Vec<String>)> = (resolved.needed.into_iter())
-        .filter_map(|(checkpoint, components)| held.values().find(|(lane, ..)| lane.checkpoint == checkpoint).map(|(lane, written, _)| (lane, written, components)))
+    let stacked: HashMap<&String, Lane> = stacked.into_iter().zip(lora_cards).filter_map(|(written, card)| Some((written, card?))).collect();
+    let resolved = ::needs::resolved(&wanted, |path| {
+        let (lane, _, components, _) = held.get(path)?;
+        let on_it = loras.get(path).into_iter().flatten().filter_map(|written| stacked.get(written)).map(|lane| (lane.checkpoint.clone(), vec![]));
+        Some(std::iter::once((lane.checkpoint.clone(), components.clone())).chain(on_it).collect())
+    });
+    // A box's LoRA is no slot's pick: the call is timed by its slot's model (`runs_of`, the largest).
+    let lanes: Vec<(&Lane, &String, Vec<String>, bool)> = (resolved.needed.into_iter())
+        .filter_map(|(checkpoint, components)| {
+            let slot = held.values().find(|(lane, ..)| lane.checkpoint == checkpoint).map(|(lane, written, _, picked)| (lane, written, *picked));
+            let lora = || stacked.iter().find(|(_, lane)| lane.checkpoint == checkpoint).map(|(written, lane)| (lane, *written, false));
+            slot.or_else(lora).map(|(lane, written, picked)| (lane, written, components, picked))
+        })
         .collect();
-    let headers = crate::stages::stage("headers", futures_util::future::join_all(lanes.iter().map(|(lane, _, components)| async move {
+    let headers = crate::stages::stage("headers", futures_util::future::join_all(lanes.iter().map(|(lane, _, components, _)| async move {
         match &lane.header {
             Some(header) => crate::hub::headers::wanted(api, hub, header, components).await,
             None => None,
@@ -670,13 +728,13 @@ async fn held(api: &Api, hub: &str, package: &super::Package, function: &str, ma
     .await;
     let mut counted: HashSet<String> = HashSet::new();
     let mut models = vec![];
-    for ((lane, written, components), chunks) in lanes.into_iter().zip(headers) {
+    for ((lane, written, components, picked), chunks) in lanes.into_iter().zip(headers) {
         let checkpoint = lane.checkpoint.clone();
         let bytes = match chunks {
             Some(chunks) => chunks.iter().filter(|chunk| counted.insert(chunk.sha256.clone())).map(|chunk| chunk.length).sum(),
             None => lane.bytes,
         };
-        models.push(api::machine::ModelRef { checkpoint, bytes, model: repository(written), reads: 0, components });
+        models.push(api::machine::ModelRef { checkpoint, bytes, model: repository(written), reads: 0, components, lane: lane.name.clone(), picked });
     }
     models
 }

@@ -23,7 +23,6 @@ use api::{
 };
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::OwnedRwLockReadGuard;
 
 use crate::{api::{Api, IdempotencyKey, Refusal, parse}, hub::jobs::Job, project::vault};
 
@@ -70,20 +69,15 @@ pub(crate) async fn submit_project(
 ) -> Result<Response, Refusal> {
     let bytes = body?;
     prebuilt(&bytes)?;
-    let mut raw:serde_json::Value=parse(&bytes)?;
-    let legacy_on=raw.get("on").is_some_and(serde_json::Value::is_string);
-    if legacy_on {let value=raw.get("on").cloned().expect("checked on");raw["on"]=serde_json::json!([value]);}
-    let mut ask:RunRequest=serde_json::from_value(raw).map_err(|_|Refusal(Error::new(Kind::Validation,"invalid_run_request","Cozy couldn't read this run request.")))?;
+    let mut ask: RunRequest = parse(&bytes)?;
     let (id,recorded) = { let store = api.projects.store(&api, &project).await.map_err(Refusal)?; (store.project_id().to_owned(),store.recorded(&key)?) };
-    // A migrated retry keeps its exact original body digest. Its old locator
-    // may have moved; the existing row inside this admitted owner is authority.
+    // The same key again answers its recorded run: the row inside this admitted owner.
     if let Some((row,recorded))=recorded {
-        if recorded!=digest(&ask) && legacy_024_digest(&ask).as_deref()!=Some(recorded.as_str()) {return Err(Refusal(crate::api::conflict(&key)));}
+        if recorded!=digest(&ask) {return Err(Refusal(crate::api::conflict(&key)));}
         return vault::project_reply(&api,Some(&project),async {
             Ok((StatusCode::OK,Json(Submitted {run:api.calcifer.record(&row)?,replay:true,notes:vec![],preparing:false,lock:None})))
         }).await;
     }
-    if legacy_on {return Err(Refusal(Error::new(Kind::Usage,"legacy_run_request","This old request format only works to retry a run moved from an older Cozy.")));}
     if let Some(named) = ask.project.as_deref() {
         let actual = { let store = api.projects.store(&api, named).await.map_err(Refusal)?; store.project_id().to_owned() };
         if actual != id { return Err(Refusal(Error::new(Kind::Validation, "project_scope_mismatch", "The request names a different project from the one it was sent to."))); }
@@ -187,7 +181,7 @@ async fn estimate_asked(api: &Arc<Api>, key: &str, ask: &RunRequest, copies: Cop
     let now = crate::store::now_ms();
     let shown = offers.iter().enumerate().flat_map(|(job, offers)| offers.iter().map(move |offer| MachineEstimate { job: job as u32, ..offer.shown(now) }));
     let mut machines: Vec<MachineEstimate> = shown.collect();
-    machines.sort_by_key(|machine| (machine.job, !machine.fits, machine.finish_ms));
+    machines.sort_by_key(|machine| (machine.job, !machine.fits, machine.finish_ms.is_none(), machine.finish_ms));
     if machines.is_empty() {
         notes.push(Note { level: NoteLevel::Warning, message: format!("There's no estimate for {}, because only a machine that's running or starting can give one.", submit.on) });
     }
@@ -354,6 +348,8 @@ pub(crate) async fn request(api: &Arc<Api>, key: &str, ask: RunRequest) -> Resul
                     // the lease until its retention work has finished.
                     let access=crate::project::vault::admit_root(&project).await?;
                     let (kept, _access) = tokio::task::spawn_blocking(move || {
+                        // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
+                        let access = access.here();
                         (crate::project::keep_given(&project, &given, &uploads), access)
                     }).await.map_err(|e| Error::internal("keep_given", e.to_string()))?;
                     notes.extend(kept?.into_iter().map(|message| Note { level: NoteLevel::Warning, message }));
@@ -421,21 +417,6 @@ pub(crate) fn digest(ask: &RunRequest) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(serde_json::to_vec(&asked).expect("serializes"))))
 }
 
-/// v0.24.0 serialized one optional placement before the set-valued wire change.
-/// This exact original field order is used only to prove a read-only replay;
-/// no canonical digest is rewritten and no fresh legacy invocation is admitted.
-fn legacy_024_digest(ask:&RunRequest)->Option<String> {
-    if ask.on.len()>1 || ask.attention_capture.is_some() {return None;}
-    let mut value=serde_json::to_value(RunRequest {agreed:None,..ask.clone()}).ok()?;
-    let fields=value.as_object_mut()?;
-    match ask.on.first() {Some(on)=>{fields.insert("on".into(),serde_json::to_value(on).ok()?);},None=>{fields.remove("on");}}
-    const ORDER:[&str;19]=["target","code","on","hub","input","input_text","terms","files","fidelities","loras","paths","gpus","lane","attention_kernel","warm","project","recipes","agreed","attention_capture"];
-    let mut bytes=vec![b'{'];let mut comma=false;
-    for field in ORDER {if let Some(value)=fields.get(field) {if comma {bytes.push(b',');}comma=true;serde_json::to_writer(&mut bytes,field).ok()?;bytes.push(b':');serde_json::to_writer(&mut bytes,value).ok()?;}}
-    bytes.push(b'}');
-    Some(format!("sha256:{}",hex::encode(Sha256::digest(bytes))))
-}
-
 enum Prepared {
     /// The submission, what binding it said, and its machines' offers where they were asked, for each copy quoted.
     Run { submit: SubmitRun, notes: Vec<Note>, offers: Vec<Vec<crate::placement::Offer>> },
@@ -472,7 +453,7 @@ enum For {
     Estimate(u32),
 }
 
-async fn project_access(api: &Api, project: Option<&str>) -> Result<Option<OwnedRwLockReadGuard<()>>, Error> {
+async fn project_access(api: &Api, project: Option<&str>) -> Result<Option<crate::project::vault::Read>, Error> {
     match project {
         Some(named) => crate::project::vault::admit_project(api, named).await.map(Some),
         None => Ok(None),
@@ -599,28 +580,36 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     }
     // Placed by its machines' quotes, the payload bound: a published release among several, and every machine when asked for them.
     let input: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
-    let size = input.as_ref().map(v1::JobSize::of).unwrap_or_default();
+    // Its size and cost as its function's estimate reads the payload (cl-1286): its own variables, else the guess.
+    let cost = input.as_ref().map(|input| std::sync::Arc::new(::needs::Cost::declared(&callable.request, &callable.estimate, input)));
+    let size = cost.as_ref().map(|cost| cost.size.clone()).unwrap_or_default();
     let gpus = ask.gpus.unwrap_or(0);
     let (estimates, count) = match purpose {
         For::Estimate(count) => (true, count),
         _ => (false, 1),
     };
     let mut offers = vec![];
+    // A machine the run names that has no GPU, where nothing measured says it runs without one: it goes there, warned, as asked (the
+    // release session, 11-18: fix, don't refuse); the refusal is placement's, for a run naming none.
+    let mut named_gpuless = false;
     // Placed among machines here rather than named: one of several, or a `new` run a machine up or on its way finishes sooner.
     let mut placed = set.len() > 1;
     // One machine is quoted too, for its disk's room (cl-1175): a run whose weights it has no room for never starts to download them.
     let one = purpose == For::Run && matches!(on, On::Machine(_));
     match &resolved {
         Resolved::Release { package, card, .. } if set.len() > 1 || estimates || one => {
-            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, package, &card.release, &callable.name, input.as_ref(), size, gpus, needs_gpu, count, !estimates).await;
+            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, package, &card.release, &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, count, !estimates).await;
+            named_gpuless = !ask.on.is_empty() && matches!(&chosen, Err(e) if e.code == "machine_no_gpu");
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {
                 notes.extend(said.into_iter().map(|message| Note { level: NoteLevel::Info, message }));
             }
-            // Room for its weights on none of them: refused before anything downloads, with the rental its asker may choose instead.
+            // None of them can run it (no room for its weights; no GPU, and nothing measured says it runs without one): refused before
+            // anything downloads, with the rental its asker may choose instead.
             if let Err(e) = &chosen
-                && e.code == "machine_disk_full"
+                && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu")
                 && !estimates
+                && !named_gpuless
             {
                 return Err(e.clone().next(format!("cozy run {} … --on new", ask.target)));
             }
@@ -632,7 +621,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                         chosen
                     }
                     // An estimate shows each machine's refusal; a run nothing can take is refused, naming them.
-                    Err(_) if estimates => on,
+                    Err(_) if estimates || named_gpuless => on,
                     Err(e) => return Err(e),
                 };
                 // Held for a machine on its way that finishes it sooner, it says so (cl-915).
@@ -656,7 +645,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         Resolved::Local { local, .. } if estimates => {
             let function = format!("{}/{}", local.source.manifest, callable.name);
             let jobs: Vec<crate::placement::Job> = (0..count)
-                .map(|copy| crate::placement::Job { key: copy.to_string(), target: named.clone(), function: function.clone(), size, gpus, gpu: needs_gpu, on: set.clone(), ..Default::default() })
+                .map(|copy| crate::placement::Job { key: copy.to_string(), target: named.clone(), function: function.clone(), size: size.clone(), gpus, gpu: needs_gpu, on: set.clone(), cost: cost.clone(), ..Default::default() })
                 .collect();
             let (offered, said) = crate::placement::offers(api, &jobs, false).await;
             notes.extend(said.into_iter().map(|message| Note { level: NoteLevel::Warning, message }));
@@ -668,7 +657,11 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         submit.on = on.clone();
     }
     api::calcifer::local_usable(&submit.on.to_string())?;
-    if let Some(warning) = gpuless(api, &submit.on, gpu, &named).await.filter(|_| ask.warm.is_none()) {
+    // What its machines quoted placed it by what says it runs there (cl-1279); local code, which none quotes, and a machine named
+    // for it, go where named, warned.
+    if (offers.is_empty() || named_gpuless)
+        && let Some(warning) = gpuless(api, &submit.on, gpu, &named).await.filter(|_| ask.warm.is_none())
+    {
         notes.push(Note { level: NoteLevel::Warning, message: warning });
     }
     // A GPU this computer would run it poorly on, said as a render's box says it, never asked (cl-897).
@@ -720,25 +713,37 @@ async fn instead_of_renting(api: &Arc<Api>, run: Weighed<'_>) -> Option<(On, Str
         return None;
     }
     let input: Option<serde_json::Value> = run.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
-    let (chosen, offers, _) = crate::project::run_on(api, &set, run.hub, run.package, run.release, run.function, input.as_ref(), run.size, run.gpus, run.gpu, 1, false).await;
+    let (chosen, offers, _) = crate::project::run_on(api, &set, run.hub, run.package, run.release, run.function, input.as_ref(), &run.spec.models, run.size.clone(), run.gpus, run.gpu, 1, false).await;
     let (chosen, _) = chosen.ok()?;
     let offer = offers.first()?.iter().find(|offer| offer.machine == chosen && offer.fits)?.clone();
     let rental = api.machines.new_rental(run.hub, run.spec).await.ok()?;
     let way = crate::rentals::OnItsWay { ready_at_ms: 0, card: rental.card.clone(), gpus: rental.gpus };
-    // Its time on that card: this computer's runs there, else its release's benchmarks (cl-1024), else a minute.
+    // Its time on that card: this computer's runs there, else its release's benchmarks (cl-1024). A machine whose finish is known wins
+    // over a rental whose time is unknown, and one whose finish is unknown never over a rental's known one (Paul, 11-19); with both
+    // unknown, what is up now goes before a new rental.
     let target = format!("{}/{}@{}", run.package, run.function, run.release);
-    let one_ms = api.calcifer.typical_ms(&target, &way.card, &run.size).map_or(api::estimate::UNKNOWN_MS, |(ms, _)| ms);
+    let one_ms = api.calcifer.typical_ms(&target, &way.card, &run.size).map(|(ms, _)| ms);
     let prepare_ms = api::estimate::prepare_ms(false, rental.weight_bytes, api::estimate::LINK, 0.0);
     let now = crate::store::now_ms();
-    let new_finish = now + rental.boot_ms + (prepare_ms + one_ms) as i64;
-    if offer.finish_at_ms >= new_finish {
-        return None;
-    }
-    let (here, there) = (crate::placement::within(offer.finish_at_ms - now), crate::placement::within(new_finish - now));
+    let new_finish = one_ms.map(|one_ms| now + rental.boot_ms + (prepare_ms + one_ms) as i64);
     let card = rental.card.to_uppercase();
+    let (finish, new_finish) = match (offer.finish_at_ms, new_finish) {
+        (Some(finish), Some(new_finish)) if finish >= new_finish => return None,
+        (None, Some(_)) => return None,
+        (Some(finish), new_finish) => (finish, new_finish),
+        (None, None) => {
+            let said = format!("{chosen} can run it, and neither its time there nor a new {card}'s is known, so the run goes there and nothing new is rented.");
+            return Some((chosen, said, offers));
+        }
+    };
+    let here = crate::placement::within(finish - now);
+    let than = match new_finish {
+        Some(at) => format!("sooner than a new {card} ({})", crate::placement::within(at - now)),
+        None => format!("and a new {card}'s time is unknown"),
+    };
     let said = match offer.waits_for(now) {
-        Some(waits) => format!("{chosen} is on its way and would finish it {here}, sooner than a new {card} ({there}). The run {waits}, and nothing new is rented."),
-        None => format!("{chosen} would finish it {here}, sooner than a new {card} ({there}), so the run goes there and nothing new is rented."),
+        Some(waits) => format!("{chosen} is on its way and would finish it {here}, {than}. The run {waits}, and nothing new is rented."),
+        None => format!("{chosen} would finish it {here}, {than}, so the run goes there and nothing new is rented."),
     };
     Some((chosen, said, offers))
 }
@@ -887,6 +892,7 @@ async fn call(
     // Even a prepare-only private local-code call needs protected input/journal scope.
     let out = out.or_else(|| project.as_deref().filter(|project| crate::project::vault::encrypted(&crate::project::vault::logical(project))).map(crate::project::landing));
     let mut submission = call.submission(code.on, hub, &spec, bound.as_ref(), out);
+    submission.placed = ask.on.is_empty();
     if let Some(named) = ask.project.as_deref() {
         let store = api.projects.store(api, named).await?;
         submission.project = Some(store.project_id().to_owned());

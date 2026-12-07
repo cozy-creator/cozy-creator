@@ -7,8 +7,10 @@ name: build
 # Required for merges into master and rc/*: it runs on the merge queue's group (merge_group), on the final
 # PR + branch state; on a pull request it is skipped, which lets the PR be queued. A docs-only entry (its diff from
 # the entry ahead) passes without building; ALLGREEN keeps it from vouching for the entries ahead (e2e.yaml).
-# The memory-safety step (scripts/memory-safety.sh) runs on every build: an advisory published against an unchanged
-# Cargo.lock fails the next one.
+# The memory-safety step (scripts/memory-safety.sh) enforces unsafe-boundaries.txt on every build; Cargo.lock
+# advisory checks run daily and on demand in advisories.yaml (scripts/advisories.sh) so upstream advisory drops
+# never eject unrelated PRs from the merge queue.
+# Fast, zero-network Rust unit tests run for api, platform and tensord after clippy.
 # The Python type check (scripts/typecheck.sh: mypy --strict per import root) and executor.pyi's freshness.
 # A queue entry that deletes what a tracker issue or changelog.d entry added names it under `## Removed` (xs-199).
 on:
@@ -145,3 +147,6 @@ jobs:
         run: cargo check --workspace --all-targets --locked
       - if: steps.scope.outputs.run == 'true'
         run: cargo clippy --workspace --all-targets --locked
+      - if: steps.scope.outputs.run == 'true'
+        name: Fast deterministic Rust unit tests (api, platform, tensord)
+        run: cargo test --locked -p api -p platform -p tensord --lib --tests

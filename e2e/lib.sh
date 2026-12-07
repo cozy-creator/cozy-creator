@@ -173,6 +173,35 @@ hub_check_again() {
   hubcheck_on "$1" > /dev/null
   for _ in $(seq 30); do curl -sS -m 5 -o /dev/null "http://$1/openapi.yaml" 2> /dev/null && break; sleep 1; done
 }
+# A free loopback port below Linux's default ephemeral range (32768..60999), so an origin declared before
+# its server starts (E2E_REDIRECT) isn't taken later by a kernel-assigned client or listener port.
+free_local_port() {
+  local py=python3
+  command -v python3 > /dev/null || py=python
+  if command -v "$py" > /dev/null; then
+    "$py" -I - <<'PY' && return 0
+import random, socket, sys
+hi = 32000
+try:
+    lo = int(open("/proc/sys/net/ipv4/ip_local_port_range").read().split()[0])
+    if 20001 < lo < hi:
+        hi = lo
+except OSError:
+    pass
+for port in random.sample(range(20000, hi), min(64, hi - 20000)):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            continue
+        sys.stdout.buffer.write(f"{port}\n".encode())
+        sys.exit(0)
+sys.exit(1)
+PY
+  fi
+  echo $((20000 + RANDOM % 12000))
+}
+
 hub_check() {
   local exe='' addr='' hub=${COZY_HUB_URL:-https://tensorhub.com}
   require_ci_test_hub "$hub" || return $?
@@ -188,7 +217,7 @@ hub_check() {
   [ -n "$addr" ] || fail "hubcheck did not start: $(cat "$OUT/hubcheck.log")"
   # The Hub behind it, its ingress and store, the egress cell's redirector (E2E_REDIRECT) and the commands cell's other Hub
   # (http://127.0.0.1:9, where none listens) are declared local: no other loopback or private address is fetched.
-  E2E_REDIRECT=http://127.0.0.1:$((20000 + RANDOM % 20000))
+  E2E_REDIRECT=http://127.0.0.1:$(free_local_port)
   export E2E_REDIRECT COZY_LOCAL_ORIGINS=$hub${COZY_LOCAL_ORIGINS:+,$COZY_LOCAL_ORIGINS},$E2E_REDIRECT,http://127.0.0.1:9
   mkdir -p ~/.cozy && printf 'hub_url = "http://%s"\nlocal_origins = "%s"\n' "$addr" "$COZY_LOCAL_ORIGINS" >> ~/.cozy/config.toml
   export COZY_HUB_URL=http://$addr
@@ -234,7 +263,7 @@ native() {
 
 # --release's files on a loopback port for the suite's life, as COZY_DOWNLOAD_URL.
 serve_release() {
-  local port=$((20000 + RANDOM % 20000)) py=python3
+  local port=$(free_local_port) py=python3
   command -v python3 > /dev/null || py=python
   (cd "$RELEASE" && exec "$py" -m http.server "$port" --bind 127.0.0.1 > "$OUT/release-server.log" 2>&1) &
   export COZY_DOWNLOAD_URL=http://127.0.0.1:$port

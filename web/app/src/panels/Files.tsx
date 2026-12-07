@@ -1,37 +1,24 @@
 import { useQuery } from "@tanstack/react-query"
-import { useEffect, useRef, useState } from "react"
 import { Link } from "react-router-dom"
 import type { Asset } from "../api/calcifer"
 import { projectQuery } from "../api/queries"
-import { THUMB_TRIES, thumbWait, whenThumb } from "../api/thumbs"
 import { useConnection } from "../app/Connection"
 import { useProjectId, useTo } from "../app/Shell"
+import { useAskedImage } from "../app/media"
 import { downloadable } from "../canvas/Media"
 import { nodeState, StateDot } from "../canvas/StateDot"
 import { Menu, useMenuAt } from "../ui/Menu"
 import { DrawerFrame } from "./Drawer"
 
-/** Its picture, a video's poster: the thumbnail its box draws. One not made yet is asked again when Calcifer says it's there. */
+/** Its picture, a video's poster: the thumbnail its box draws, asked for as every file is (`useAskedImage`). */
 function Picture({ id, sha256 }: { id: string; sha256: string }) {
   const { client } = useConnection()
-  const [src, setSrc] = useState<string>()
-  const [tries, setTries] = useState(0)
-  const wait = useRef<(() => void) | undefined>(undefined)
-  useEffect(() => {
-    let live = true
-    const path = client.thumb(id, sha256)
-    void client.transport.src(tries ? `${path}&try=${tries}` : path).then((url) => live && setSrc(url))
-    return () => {
-      live = false
-    }
-  }, [client, id, sha256, tries])
-  useEffect(() => () => wait.current?.(), [])
-  const missed = () => {
-    if (tries + 1 >= THUMB_TRIES) return setSrc(undefined)
-    wait.current = whenThumb(id, sha256, thumbWait(tries + 1), () => setTries(tries + 1))
-  }
-  return src ? <img src={src} alt="" draggable={false} onError={missed} /> : null
+  const image = useAskedImage(id, sha256, client.thumb(id, sha256))
+  return image.src ? <img key={image.request} src={image.src} alt="" draggable={false} onLoad={image.onLoad} onError={image.onError} /> : null
 }
+
+/** Whether its file has a picture to show: an image's or a video's, as its field says it. A sound's or a box of words' has none to ask for. */
+const pictured = (field: string | null | undefined) => field === "image" || field === "video"
 
 function Row({ id, asset, waiting }: { id: string; asset: Asset; waiting: boolean }) {
   const { client } = useConnection()
@@ -42,7 +29,7 @@ function Row({ id, asset, waiting }: { id: string; asset: Asset; waiting: boolea
   return (
     <li className={`assetrow ${asset.starred ? "starred" : ""}`} data-asset={asset.name} onContextMenu={saves ? menu.open : undefined}>
       <Link to={to(`assets/${encodeURIComponent(asset.name)}`)}>
-        <span className="asset-thumb">{asset.sha256 && asset.kind !== "audio" && !asset.absent && <Picture id={id} sha256={asset.sha256} />}</span>
+        <span className="asset-thumb">{asset.sha256 && pictured(asset.field) && !asset.absent && <Picture id={id} sha256={asset.sha256} />}</span>
         <StateDot state={nodeState(asset, { waiting, failureShown: !asset.pinned })} unseen={asset.unseen?.length ?? 0} noun={asset.noun} />
         <span className="nm">{asset.name}</span>
         <span className="sp" />

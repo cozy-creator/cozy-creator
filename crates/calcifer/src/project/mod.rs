@@ -41,6 +41,7 @@ mod binder;
 pub(crate) use binder::Inline;
 mod tools;
 mod unseen;
+mod values;
 mod walker;
 mod written;
 pub(crate) mod vault;
@@ -66,7 +67,7 @@ use axum::{
 };
 use futures_util::{FutureExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use api::{
-    calcifer::{Kind as RunKind, NoteLevel, On, Run, StagedInput, Status as RunStatus, SubmitRun, Warning},
+    calcifer::{Kind as RunKind, NoteLevel, On, Run, RunQuote, StagedInput, Status as RunStatus, SubmitRun, Warning},
     choices::{self, Choices},
     config::Origin,
     error::{Error, Kind},
@@ -74,7 +75,7 @@ use api::{
     machine as v1,
     calcifer::project::{
         Approve, Approved, Asked, Asset as Row, Cancel, Cancelled, Cut, File as Listing, Import, Imported, Job, JobState, Known, Machines as ProjectMachines, AppearanceKept as ProjectAppearance, Moved as ProjectMoved, Name as ProjectName, MainFile, Open, Opened,
-        NoRoom, Orphan, Projects as Listed, Queued, QueuedNow, Reclaim, Reclaimed, Rename, Renamed, Rendered, Runs, Said, Standing as RowStanding, State as ProjectState, Unpin, Unpinned,
+        NoGpu, NoRoom, Orphan, Projects as Listed, Queued, QueuedNow, Reclaim, Reclaimed, Rename, Renamed, Rendered, Runs, Said, Standing as RowStanding, State as ProjectState, Unpin, Unpinned,
         TakeNow, Unused, VersionPrefix, Warning as ProjectWarning,
     },
 };
@@ -88,6 +89,7 @@ use crate::{
     api::{Api, Refusal, parse},
     placement::{self, Offer},
     plan,
+    rentals::Placing,
 };
 use folder::{Ask, Coming, Failed, Files, Folder, Lock, Pending, Take, Target, Tried, Version};
 use format::{ALL, Doc, Standing, State as Stand, Tool};
@@ -242,6 +244,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/view", get(view::read).patch(view::patch))
         .route("/v1/projects/{id}/thumbs/{sha256}", get(thumbs::thumb))
         .route("/v1/projects/{id}/runs", post(runs).get(crate::api::project_list))
+        .route("/v1/projects/{id}/render-quotes", post(render_quotes))
         .route("/v1/projects/{id}/runs/submit", post(crate::runs::submit_project))
         .route("/v1/projects/{id}/runs/{run}", get(crate::api::show))
         .route("/v1/projects/{id}/runs/{run}/cancel", post(crate::api::cancel))
@@ -394,22 +397,13 @@ impl Projects {
         drop(gone);
     }
 
-    /// Every project held after its last request let go, its connections closed and its WAL emptied first: Calcifer stops.
-    pub(crate) fn close_lingering(&self) {
-        let mut lingering: Vec<Lingering> = self.lingering.lock().expect("lingering lock").drain().map(|(_, held)| held).collect();
-        // A read under way leaves its project busy for that moment: tried again until `CLOSE_TRIES`, then left with its WAL.
-        let until = Instant::now() + CLOSE_TRIES;
-        while !lingering.is_empty() {
-            lingering.retain(|held| match held.project.folder.close_connections(true) {
-                Err(error) if error.code == "project_busy" && Instant::now() < until => true,
-                Err(error) => {
-                    warn!(code = %error.code, "a project held after its request didn't close as Calcifer stopped");
-                    false
-                }
-                Ok(()) => false,
-            });
-            if !lingering.is_empty() {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+    /// Every project held after its last request let go, its connections closed and its WAL emptied first: Calcifer stops. Each waits
+    /// for its database's uses in flight to end, up to the stop's deadline `until`, then is left with its WAL.
+    pub(crate) fn close_lingering(&self, until: Instant) {
+        let lingering: Vec<Lingering> = self.lingering.lock().expect("lingering lock").drain().map(|(_, held)| held).collect();
+        for held in lingering {
+            if let Err(error) = held.project.folder.close_connections(true, until) {
+                warn!(code = %error.code, "a project held after its request didn't close as Calcifer stopped");
             }
         }
     }
@@ -529,7 +523,7 @@ impl Projects {
         // What it shows of the old landing folder, if that waits for it to be read (cl-1036), held first.
         crate::old_outputs::opened(&api.machines.hubs.home().calcifer(), &project.id, &project.root);
         // What the legacy cut held for it in this computer's TensorFS store, copied in now it can be read (cl-1003).
-        if crate::store::kept_path(&api.machines.hubs.home().calcifer(), &project.root).exists() {
+        if crate::old_outputs::kept_path(&api.machines.hubs.home().calcifer(), &project.root).exists() {
             match keep_left_on_local(&project.root, &api.machines.hubs.home().calcifer()) {
                 Ok(Some(0)) | Ok(None) => {}
                 Ok(Some(gone)) => { let _ = api.calcifer.store().note_lost(&project.root, gone as u64); }
@@ -560,8 +554,6 @@ const HEARD_FOR: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 /// call), it isn't loaded again (cl-1010: each run list of a 3,000-box project loaded its whole document, 50–60 ms, 200 four at once).
 /// An encrypted one closes with its request, as every project did.
 const LINGER: std::time::Duration = std::time::Duration::from_secs(2);
-/// How long a stop tries again to close a project a read keeps busy (`close_lingering`).
-const CLOSE_TRIES: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A project held open after a request (`Projects::linger`).
 struct Lingering {
@@ -818,15 +810,11 @@ impl Holding {
         let stand = doc.stand(&lock);
         drop(_access);
         let mut fields = written;
-        let picked = callable.request.fields.iter().find(|field| matches!(field.ty.plain(), api::interface::Type::Pickup(_))).and_then(|field| fields.remove(&field.name));
-        let pickup = match picked {
-            None => None,
-            Some(value) => Some(serde_json::from_value::<api::calcifer::project::Pickup>(value).map_err(|why| Error::new(Kind::Usage, "pickup_malformed", format!("Couldn't read the pickup ({why}). Write it as pickup.take=<box.N> and pickup.out_frame=<frame>.")))?),
-        };
         let reserved = callable.tool.as_ref().map(|tool| tool.reserved.clone()).unwrap_or_default();
         doc.worded(&mut fields, &reserved);
         let own: Vec<binder::Inline> = inline.iter().map(|(named, _)| named.clone()).collect();
-        let call = binder::Call { name: target, tool: target, package, title, callable, fields: &fields, reserved: &reserved, doc: &doc, own: None, lock: &lock, stand: &stand, gone: &BTreeSet::new(), pickup: pickup.as_ref(), inline: &own };
+        // Its pickup is written (`pickup.take=…`), which the binder reads as a run's own gesture.
+        let call = binder::Call { name: target, tool: target, package, title, callable, fields: &fields, reserved: &reserved, doc: &doc, own: None, lock: &lock, stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &own };
         let mut bound = binder::bind(&call)?;
         // The run's own files go as a cut clip does: by their digest, from where they are here.
         let mut cut: HashMap<String, PathBuf> = inline.iter().map(|(named, path)| (named.file.clone(), path.clone())).collect();
@@ -846,7 +834,8 @@ impl Holding {
             let clip = made.clip.clone();
             let access = vault::admit_root(&self.dir).await?;
             let sha256 = tokio::task::spawn_blocking(move || {
-                let _access = access;
+                // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
+                let _access = access.here();
                 folder::hash(&clip)
             }).await.map_err(|e| Error::new(Kind::Internal, "clip_hash", e.to_string()))??;
             cut.insert(sha256.clone(), made.clip);
@@ -1015,7 +1004,7 @@ pub(crate) fn keep_left_on_local(root: &FsPath, calcifer: &FsPath) -> Result<Opt
     let store = crate::runs::files::store().map_err(|_| "this computer's file store can't be opened")?;
     // The project's own machine store, looked at by path only: opening it could write its layout under a running TensorD.
     let own = physical.join(".vault-machine").join("objects").join("blobs");
-    let record = crate::store::kept_path(calcifer, root).with_extension("release");
+    let record = crate::old_outputs::kept_path(calcifer, root).with_extension("release");
     let mut nonce = [0u8; 8];
     getrandom::fill(&mut nonce).map_err(|_| "it couldn't be written")?;
     let nonce = hex::encode(nonce);
@@ -1086,7 +1075,7 @@ pub(crate) fn keep_left_on_local(root: &FsPath, calcifer: &FsPath) -> Result<Opt
 /// (noted by `keep_left_on_local`) let go of there too; what the store keeps yet (another project's hold, a reader) is let go of at
 /// a later start (`release_kept`).
 fn release_left(root: &FsPath, calcifer: &FsPath) {
-    let kept = crate::store::kept_path(calcifer, root);
+    let kept = crate::old_outputs::kept_path(calcifer, root);
     if kept.exists() && std::fs::remove_file(&kept).is_err() {
         tracing::warn!(target: "cozy.service_health", code = "legacy_hold_kept", "a hold of the legacy cut stays until the next open");
         return;
@@ -1429,6 +1418,9 @@ fn walk_under(api: &Arc<Api>, project: &Arc<Project>, walking: &mut bool) {
         let following = following(&api, &walk.project, active);
         if let Err(error) = walk.go(&following).await {
             walk.measure_at_end();
+            // The gate, then `walking`, then the writer: its read first, so the board it writes under `walking` is granted beside it.
+            // Refused (a lock closing the project), the end goes on, its writes refused at once.
+            let _read = vault::read_gate(&walk.project.root).await.ok();
             let mut walking = walk.project.walking.lock().expect("walking lock");
             walk.project.unsent.lock().expect("unsent lock").push(error.clone());
             // The stopped walk reports every accepted ask it still owes. Their
@@ -1480,7 +1472,7 @@ fn sync_jobs(project: &Project, run: impl Fn(u64) -> Option<Run>) -> Result<(), 
             run: pending.run,
             earlier_ms: pending.version.execution_ms,
             shot: job.is_some_and(|job| job.shot),
-            ends_at_ms: walker.sent.get(id).map(|offer| offer.finish_at_ms),
+            ends_at_ms: walker.sent.get(id).and_then(|offer| offer.finish_at_ms),
             gpus: walker.sent.get(id).map(|offer| offer.width).filter(|width| *width > 0),
         }
     });
@@ -1501,8 +1493,9 @@ fn sync_jobs(project: &Project, run: impl Fn(u64) -> Option<Run>) -> Result<(), 
             let placed = walker.placed.get(&job.key);
             // Its turn come, held for a machine on its way that finishes it sooner (cl-915): `waits for pluto, ready in about 2 min`.
             let held = placed.filter(|_| waits.is_empty()).and_then(|placed| Some((placed.soonest.waits_for(now)?, placed.soonest.machine.to_string())));
-            // Held for room on its machines' disks (cl-1175): what it lacks, said as its box says it.
-            let held = held.or_else(|| walker.no_room.get(&job.key).map(|short| (placement::no_room_line(short, "render"), short.machine.to_string())));
+            // Held for a machine that can run it (cl-1175, cl-1279): what its machines lack, said as its box says it.
+            let unable = walker.unable.get(&job.key).filter(|_| waits.is_empty());
+            let held = held.or_else(|| unable.map(|offer| (placement::unable_line(offer, "render"), offer.machine.to_string())));
             let row = Job {
                 id: job.key.clone(),
                 asset: job.asset.clone(),
@@ -1511,8 +1504,8 @@ fn sync_jobs(project: &Project, run: impl Fn(u64) -> Option<Run>) -> Result<(), 
                 why: Some(held.as_ref().map_or(why, |(said, _)| said.clone())),
                 machine: held.map(|(_, machine)| machine),
                 gpus: placed.map(|placed| placed.soonest.width).filter(|width| *width > 0),
-                starts_at_ms: placed.map(|placed| placed.soonest.start_at_ms),
-                ends_at_ms: placed.map(|placed| placed.soonest.finish_at_ms),
+                starts_at_ms: placed.and_then(|placed| placed.soonest.start_at_ms),
+                ends_at_ms: placed.and_then(|placed| placed.soonest.finish_at_ms),
                 ..Job::default()
             };
             (row, job.shot)
@@ -1577,9 +1570,9 @@ struct Walker {
     unquoted: HashMap<String, Unquoted>,
     /// Ready jobs every machine of which doesn't answer its frame while each is asked again, by key: they wait for one to.
     waiting: HashSet<String>,
-    /// Ready jobs none of whose machines has room on its disk for their weights, by key, with the offer that lacks least (cl-1175):
-    /// they wait for room or a rental, nothing of them downloaded.
-    no_room: HashMap<String, Offer>,
+    /// Jobs none of whose machines can run them, by key, with the offer that says why (`placement::unable`): no room on its disk for
+    /// their weights (cl-1175), or no GPU (cl-1279). They wait for one that can or a rental, nothing of them sent or downloaded.
+    unable: HashMap<String, Offer>,
     /// What the walk log last said of each machine not answering, by name: said again only when it changes.
     silent: HashMap<String, String>,
     /// The runs whose version's files were on their way that have arrived, by number: each arrives once, by whichever looks first.
@@ -1587,8 +1580,8 @@ struct Walker {
     /// Jobs waiting for another's output whose quote reads their package statically, off the plan (`Done::Foreseen`), by key: asked
     /// once while they wait, however long that takes; one that failed is asked again at its turn.
     foreseeing: HashSet<String>,
-    /// Each job's planned start and the machines that can run it, by its key, as the last plan said.
-    starts: HashMap<String, (i64, Vec<String>)>,
+    /// Each job's planned start (none: unknown) and the machines that can run it, by its key, as the last plan said.
+    starts: HashMap<String, (Option<i64>, Vec<String>)>,
     /// What each machine is told to have ready for each job, by machine and job key: its Hub, item and function; none: nothing.
     items: HashMap<(String, String), Option<(String, v1::Predicted, String)>>,
     /// Items being made.
@@ -1626,14 +1619,15 @@ struct AskedText {
 }
 
 impl AskedText {
-    fn new(doc: Doc) -> Self {
+    fn new(doc: impl Into<Arc<Doc>>) -> Self {
+        let doc: Arc<Doc> = doc.into();
         let n = doc.assets.len();
         let mut readers = vec![vec![]; n];
         for (i, reads) in doc.upstream.iter().enumerate() {
             reads.iter().for_each(|&read| readers[read].push(i));
         }
         let nodes = (0..n).map(|i| node_of(&doc, i)).collect();
-        Self { nodes, done: vec![Standing::default(); n], known: vec![false; n], readers, doc: Arc::new(doc) }
+        Self { nodes, done: vec![Standing::default(); n], known: vec![false; n], readers, doc }
     }
 
     fn ensure(&mut self, i: usize, lock: &Lock) {
@@ -1801,12 +1795,14 @@ impl Project {
                     graph.adopt(&ask.id, job, &pending.asset, &node, pending.approve);
                 }
             }
-            let asked = walker::Asked {
-                takes: ask.takes.iter().map(|take| Named { key: take.key.clone(), asset: take.asset.clone(), approve: take.approve }).collect(),
-            };
-            graph.add(&ask.id, &mut Now { reading, lock }, &asked);
+            graph.add(&ask.id, &mut Now { reading, lock }, &asked_of(ask));
         }
     }
+}
+
+/// What render `ask` owes, as the walker's graph takes it.
+fn asked_of(ask: &Ask) -> walker::Asked {
+    walker::Asked { takes: ask.takes.iter().map(|take| Named { key: take.key.clone(), asset: take.asset.clone(), approve: take.approve }).collect() }
 }
 
 /// What a project and its render say while what landed can't go in.
@@ -1827,7 +1823,7 @@ async fn open(State(api): State<Arc<Api>>, headers: HeaderMap, retry:Option<axum
     } else {
         if !open.passphrase.as_ref().is_some_and(|pass| !pass.is_empty() && pass.len() <= 4096) {
             return Err(Refusal(Error::new(Kind::Usage, "vault_credential", "New projects are locked with a passphrase. Give one, or choose to make the project without a lock.")
-                .next("cozy new --passphrase-file <file>").next("cozy new --unencrypted")));
+                .next("cozy new <directory> --passphrase-file <file>").next("cozy new --unencrypted <directory>")));
         }
         if key.is_some() {
             return Err(Refusal(Error::new(Kind::Usage, "vault_idempotency", "A locked project can't be made with an Idempotency-Key, because its recovery secret must never be stored for a retry.")));
@@ -1956,8 +1952,7 @@ fn create_new(api: &Api, dir: &FsPath, name: &str, starter: bool, passphrase: Op
     let Some(passphrase) = passphrase else { return made_new(api, dir, name, starter).map(|dir| (dir, None)); };
     refuse_encrypted_parent(dir)?;
     if std::fs::read_dir(dir).map_err(|e| Error::new(Kind::Unavailable, "project_io", e.to_string()))?.next().is_some() {
-        return Err(Error::new(Kind::Conflict, "project_not_empty", format!("{} isn't empty. A locked project has to start in an empty folder. Nothing in it was changed.", dir.display()))
-            .next("cozy new <new-directory>").next("cozy new --unencrypted"));
+        return Err(api::calcifer::project::folder_not_empty(dir));
     }
     let canonical = platform::durable::canonical(dir).map_err(|e| Error::new(Kind::Unavailable, "project_io", e.to_string()))?;
     let (id, name) = (fresh_id(), unique_name(api, "", &canonical, name.to_owned())?);
@@ -2012,10 +2007,10 @@ fn owning(path: &FsPath, source: bool) -> Result<PathBuf, Error> {
             }
         }
     }
-    if source { return Err(Error::new(Kind::NotFound, "project_not_found", "This source isn't inside a project.").next("cozy new")); }
+    if source { return Err(Error::new(Kind::NotFound, "project_not_found", "This source isn't inside a project.").next("cozy new <directory>")); }
     Err(Error::new(Kind::NotFound, "project_not_found", format!("{} isn't in a project: there's no {} in it or in any folder above it.", path.display(), db::DB))
         .remedy("Run this from a project's folder, or make a new project.")
-        .next("cozy new"))
+        .next("cozy new <directory>"))
 }
 
 /// Project `id` used now, which the index lists by (cl-1096): written off the caller's path, as a write waits on whatever holds the
@@ -2166,6 +2161,23 @@ pub(crate) fn local_code_named(api: &Arc<Api>, id: &str) -> Result<Vec<(String, 
     Ok(named.into_iter().map(|(path, written)| (written, path)).collect())
 }
 
+/// The published tools its boxes name, as a tool's `id` is written (`[org/]package/function`, no release): the list holds each, whatever
+/// the Hub lists or you took off it, as the local code they name (`local_code_named`).
+pub(crate) fn tools_named(api: &Arc<Api>, id: &str) -> Result<BTreeSet<String>, Refusal> {
+    let project = api.projects.get(api, id)?;
+    let folder = &project.folder;
+    let doc = Doc::load(folder).map_err(Refusal)?;
+    let home = &api.machines.user_home;
+    let local = |with: &str| is_local(with) || crate::local_code::target(with, Some(&folder.dir), home).is_some();
+    Ok((0..doc.assets.len()).map(|i| doc.target(i))
+        .filter(|with| !with.trim().is_empty() && !local(with))
+        .filter_map(|with| {
+            let id = with.trim().split('@').next().unwrap_or_default().to_owned();
+            api::target::Published::parse(&id).ok().filter(|published| published.function.is_some()).map(|_| id)
+        })
+        .collect())
+}
+
 /// What can be said of each asset whose published package has been heard of: what makes it, its tags. A read waits on no
 /// Hub and writes nothing, so what isn't heard of yet is said by a later read, or a render. Local code is described only on a machine, so a render says it.
 fn unmade(doc: &Doc, known: &HeardOf, lock: &Lock) -> Vec<ProjectWarning> {
@@ -2193,6 +2205,8 @@ struct HeardPackage {
     callable: Option<api::interface::Callable>,
     /// Local code, read only for `callable`: its tags and function are said once a render reads it.
     local: bool,
+    /// Its interface, whose needs rules choose a box's models (`chosen_of`).
+    package: Arc<Package>,
 }
 
 /// Each package a read's assets name that's been heard of, by what they call it: published, or local code as it was last described.
@@ -2206,7 +2220,7 @@ fn known_packages(api: &Arc<Api>, doc: &Doc, dir: &FsPath) -> HeardOf {
             let callable = package.named.as_deref().and_then(|function| package.callable(function));
             // A checkout's first-party package is said as its release would be (xs-195).
             let local = is_local(&with) && crate::checkout::named(&with).is_none();
-            let heard = HeardPackage { name: package.name.clone(), title: package.title(), tags: package.reserved(), makes: matches!(package.maker(), Ok(Some(_))), callable, local };
+            let heard = HeardPackage { name: package.name.clone(), title: package.title(), tags: package.reserved(), makes: matches!(package.maker(), Ok(Some(_))), callable, local, package };
             Some((with, heard))
         })
         .collect()
@@ -2223,6 +2237,33 @@ fn unused_of(reading: &Reading, i: usize) -> Vec<Unused> {
     let reserved = tags_now(doc, known, i).unwrap_or(heard.tags.as_slice());
     let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[] };
     binder::unused(&call)
+}
+
+/// The models asset `i`'s tool chose for it by its own rules (cl-1281): each slot of its function whose needs rule holds for the request a
+/// render of it would send (`binder::foreseen`, as a guess reads it), by what the box holds there, else the slot's default. None until its
+/// package is heard of.
+fn chosen_of(reading: &Reading, i: usize) -> Option<Vec<api::calcifer::project::Chosen>> {
+    let Reading { doc, lock, stand, known, .. } = *reading;
+    let target = doc.target(i);
+    let heard = known.get(&target).filter(|_| doc.makes(i) && doc.tool(i).is_none())?;
+    let callable = heard.callable.as_ref()?;
+    let entry = api::interface::entrypoint(heard.package.document(), &callable.name)?;
+    let slots = api::interface::models(entry);
+    let ruled = |slot: &Value| slot["needs"].is_string();
+    if !slots.iter().any(ruled) {
+        return Some(vec![]);
+    }
+    let fields = doc.inputs_of(i);
+    let reserved = tags_now(doc, known, i).unwrap_or(heard.tags.as_slice());
+    let call = binder::Call { name: &doc.assets[i].name, tool: &target, package: &heard.name, title: &heard.title, callable, fields: &fields, reserved, doc, own: Some(i), lock, stand, gone: &BTreeSet::new(), pickup: None, inline: &[] };
+    let answers = ::needs::answers(entry, &Value::Object(binder::foreseen(&call)));
+    let held = doc.assets[i].made.get("models").unwrap_or(&Value::Null);
+    let chosen = slots.iter().filter(|slot| ruled(slot)).filter_map(|slot| {
+        let slot_name = api::interface::slot_path(slot)?.rsplit_once(".models.")?.1;
+        let model = held[slot_name]["ref"].as_str().or(slot["default"].as_str()).filter(|_| answers.needed.contains(slot_name))?;
+        Some(api::calcifer::project::Chosen { slot: slot_name.to_owned(), model: model.to_owned() })
+    });
+    Some(chosen.collect())
 }
 
 /// The tags of what makes asset `i`, this moment: none of what Calcifer makes itself. None: they aren't known yet, and its names held back.
@@ -2290,12 +2331,23 @@ fn no_function(name: &str, package: &str) -> String {
     format!("{name}: {package} has no single function that makes this box, so Cozy can't tell which to use. Choose one of its functions as the box's tool.")
 }
 
-/// The version of cut `asset` that cutting it again from `inputs` would only make again: those inputs, nothing left out, and its film
-/// here and as long as its pieces.
+/// Whether cutting `asset` again from `inputs` would only make version `old` again: those inputs, nothing left out, and its film here and
+/// as long as its pieces.
+fn cuts_same(folder: &Folder, lock: &Lock, asset: &format::Asset, reads: &[format::ReadNow], inputs: &str, old: &Version) -> bool {
+    let film_stands = old.files.get("video").and_then(|sha256| lock.files.get(sha256)).is_some_and(|film| folder.path(&film.path).is_file());
+    old.inputs == inputs && old.without.is_empty() && film_stands && tools::film_off(&asset.inputs, reads, lock, old).is_none()
+}
+
+/// The newest version of cut `asset` that cutting it again from `inputs` would only make again.
 fn same_cut<'a>(folder: &Folder, lock: &'a Lock, asset: &format::Asset, reads: &[format::ReadNow], inputs: &str) -> Option<&'a Version> {
-    let film_stands = |old: &Version| old.files.get("video").and_then(|sha256| lock.files.get(sha256)).is_some_and(|film| folder.path(&film.path).is_file());
-    lock.asset(&asset.name)?.versions.iter().rev()
-        .find(|old| old.inputs == inputs && old.without.is_empty() && film_stands(old) && tools::film_off(&asset.inputs, reads, lock, old).is_none())
+    lock.asset(&asset.name)?.versions.iter().rev().find(|old| cuts_same(folder, lock, asset, reads, inputs, old))
+}
+
+/// The version cut `asset` shows (`standing`: its pinned one, else its newest), when cutting it again would only make that again: then a
+/// render makes nothing (cl-910). One only an older version holds is landed again as its newest, as a cut lands (cl-1310).
+fn shown_cut<'a>(folder: &Folder, lock: &'a Lock, asset: &format::Asset, standing: &Standing, inputs: &str) -> Option<&'a Version> {
+    let shown = lock.asset(&asset.name)?.version(standing.version()?)?;
+    cuts_same(folder, lock, asset, &standing.reads, inputs, shown).then_some(shown)
 }
 
 /// What a cut of asset `i` is at the root: `<name>.mp4`.
@@ -2403,6 +2455,7 @@ fn main_file(folder: &Folder, lock: &Lock, version: &Version) -> Option<MainFile
         text,
         width: measured(file.width),
         height: measured(file.height),
+        display_aspect: file.display_aspect,
         duration_ms: measured(file.lasts_ms()),
         fps: (file.fps > 0.0).then_some(file.fps),
         alpha: file.alpha > 0.0,
@@ -2559,6 +2612,7 @@ fn row(reading: &Reading, i: usize) -> Row {
         field: main.map(|file| file.field().to_owned()),
         width: measured(|file| file.width),
         height: measured(|file| file.height),
+        display_aspect: main.and_then(|file| file.display_aspect),
         duration_ms: measured(folder::File::lasts_ms),
         alpha: main.is_some_and(|file| file.alpha > 0.0),
         absent,
@@ -2567,6 +2621,7 @@ fn row(reading: &Reading, i: usize) -> Row {
         status,
         reads: doc.reads_of(i, &standing.reads),
         unused: unused_of(reading, i),
+        chosen: chosen_of(reading, i),
         fields: doc.flat_fields(i),
         etag: None,
         failure,
@@ -2833,6 +2888,8 @@ async fn delete_project(State(api): State<Arc<Api>>, Path(named): Path<String>) 
 /// Asset `from` called `to`, as `POST rename` has it, in one transaction.
 fn rename_now(project: &Arc<Project>, id: &str, asked: Rename) -> Result<Renamed, Refusal> {
     // Under `walking`, as a walk's end is: it is over, or it follows this. Taken before the transaction, as every writer takes it.
+    // The gate, then `walking`, then the writer: its read first, so the writes under `walking` are granted beside it and never queue.
+    let _read = vault::read_gate_blocking(&project.root).map_err(Refusal)?;
     let walking = project.walking.lock().expect("walking lock");
     let done = renamed_under(project, id, asked, *walking);
     drop(walking);
@@ -3021,14 +3078,101 @@ async fn runs(
     Ok((StatusCode::ACCEPTED, Json(render(&api, &id, asked).await?)))
 }
 
-/// `asked` of project `id`: what `POST /v1/projects/{id}/runs` and a retry of a box's run (`retry`, cl-1085) add to its walk.
-async fn render(api: &Arc<Api>, id: &str, mut asked: Runs) -> Result<Asked, Refusal> {
+/// `POST /v1/projects/{id}/render-quotes` (cl-1066): what a render of `Runs` on `new[:sku]` would rent, one rental for every job it would
+/// send, and its price, as `cozy run --on new`'s is quoted; `null` for one that sends nothing to a machine. Nothing is rented, kept or sent.
+async fn render_quotes(
+    State(api): State<Arc<Api>>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<Option<RunQuote>>, Refusal> {
+    let asked: Runs = parse(&body?)?;
+    let plan = planned(&api, &id, asked).await?;
+    let [On::New(sku)] = plan.ask.target.on.as_slice() else { return Ok(Json(None)) };
+    let jobs = plan.jobs(&api).await.map_err(Refusal)?;
+    if jobs.is_empty() {
+        return Ok(Json(None));
+    }
+    let hub = &plan.ask.target.hub;
+    api.machines.hubs.client(hub).map_err(Refusal)?;
+    Ok(Json(Some(api.machines.rental_quote(hub, sku.as_deref(), &jobs).await.map_err(Refusal)?)))
+}
+
+/// `asked` of project `id`: what `POST /v1/projects/{id}/runs` and a retry of a box's run (`retry`, cl-1085) add to its walk. On
+/// `new[:sku]` at the price its asker agreed (`render_quotes`), the one rental for all it sends is kept with its ask as its quote placed
+/// it, and its walk orders it once the ask is committed (cl-1066): nothing is bought for a render that never begins.
+async fn render(api: &Arc<Api>, id: &str, asked: Runs) -> Result<Asked, Refusal> {
+    let (agreed, names) = (asked.agreed, asked.names.join(" "));
+    let mut plan = planned(api, id, asked).await?;
+    if let [On::New(sku)] = plan.ask.target.on.clone().as_slice() {
+        let jobs = plan.jobs(api).await.map_err(Refusal)?;
+        if jobs.is_empty() {
+            // What sends nothing to a machine rents nothing, and is asked of no machine that could.
+            plan.goes(vec![On::Machine("local".into())]);
+        } else {
+            let Some(agreed) = agreed else {
+                let said = "A render that rents a machine needs the price you agreed to.";
+                return Err(Refusal(Error::new(Kind::Usage, "quote_unagreed", said).next(format!("cozy render {names} --on {}", On::New(sku.clone())))));
+            };
+            let order = api.machines.render_order(&plan.ask.target.hub, sku.as_deref(), &jobs, agreed).await.map_err(Refusal)?;
+            let card = order.sku.replace(['-', '_'], " ").to_uppercase();
+            let message = format!("Renting {card} for this render: it renders there once it's up.");
+            plan.lines.push(Said { level: NoteLevel::Info, message, names: vec![] });
+            plan.ask.order = Some(order);
+        }
+    }
+    begin(api, plan)
+}
+
+/// The key render `ask` of project `project` orders its rental under (cl-1066): the same order across retries and restarts, digested so
+/// Calcifer's own row of it names neither.
+fn order_key(project: &str, ask: &str) -> String {
+    format!("render-{}", &hex::encode(Sha256::digest(format!("cozy rent\0{project}\0{ask}")))[..40])
+}
+
+/// What a render asks, planned as its walk would take it (`planned`): nothing kept or sent yet.
+struct Plan {
+    project: Arc<Project>,
+    doc: Arc<Doc>,
+    lock: Lock,
+    snapshot: String,
+    ask: Ask,
+    /// How many takes it adds.
+    added: u32,
+    /// Each take it asks was asked already by its id.
+    resent: bool,
+    lines: Vec<Said>,
+}
+
+impl Plan {
+    /// What it sends to a machine, as its walk would plan it now (`Graph::add`, beside what the project's renders have going): each job
+    /// as a rental is placed for it, once each (cl-1066). What Calcifer makes itself (a cut) needs none.
+    async fn jobs(&self, api: &Arc<Api>) -> Result<Vec<Placing>, Error> {
+        let mut graph = self.project.walker.lock().expect("walker lock").graph.clone();
+        let mut reading = AskedText::new(self.doc.clone());
+        let made = graph.add(&self.ask.id, &mut Now { reading: &mut reading, lock: &self.lock }, &asked_of(&self.ask));
+        let host = Host::new(api);
+        let mut jobs = vec![];
+        for job in made.into_iter().map(|id| &graph.jobs[id]).filter(|job| !matches!(job.kind, JobKind::Free)) {
+            if let Some(placing) = host.placing(&self.ask.target.hub, &self.doc.target(job.node), &self.project.folder.dir).await?
+                && !jobs.contains(&placing)
+            {
+                jobs.push(placing);
+            }
+        }
+        Ok(jobs)
+    }
+
+    /// It goes `on` these machines.
+    fn goes(&mut self, on: Vec<On>) {
+        self.ask.takes.iter_mut().for_each(|take| take.target.on.clone_from(&on));
+        self.ask.target.on = on;
+    }
+}
+
+/// `asked` of project `id`, planned as `render` takes it: refused, or its ask of the walk.
+async fn planned(api: &Arc<Api>, id: &str, mut asked: Runs) -> Result<Plan, Refusal> {
     let (api, id) = (api.clone(), id.to_owned());
     api::calcifer::machine_set(&asked.on).map_err(Refusal)?;
-    if asked.on.iter().any(|on| matches!(on, On::New(_))) {
-        let said = "A project renders on machines you already have. Rent one first, then name it with --on.";
-        return Err(Refusal(Error::new(Kind::Usage, "project_on_new", said).next("cozy machine rent")));
-    }
     if asked.approve && asked.n > 1 {
         let said = format!("--approve approves one new version, but -n {} makes {}.", asked.n, asked.n);
         return Err(Refusal(Error::new(Kind::Usage, "approve_one", said).remedy("Leave out --approve or -n.")));
@@ -3051,7 +3195,6 @@ async fn render(api: &Arc<Api>, id: &str, mut asked: Runs) -> Result<Asked, Refu
             other => other,
         }).collect(),
     };
-    project.unsent.lock().expect("unsent lock").clear();
     // What this render uses: the project as it is now, its snapshot kept by digest until the render ends.
     let written = project.folder.written().map_err(Refusal)?;
     let doc = Doc::asked(&project.folder, &written).map_err(Refusal)?;
@@ -3103,9 +3246,10 @@ async fn render(api: &Arc<Api>, id: &str, mut asked: Runs) -> Result<Asked, Refu
             said(&name, format!("{name} is just a file, so there's nothing to render"));
             continue;
         }
-        // A cut that already cuts what it reads now would only be cut the same again: answered now, with nothing queued (cl-910).
+        // A cut whose shown version already cuts what it reads now would only be cut the same again: answered now, with nothing queued
+        // (cl-910). One only an older version cuts is queued, and lands that film as its newest (cl-1310).
         if doc.tool(i) == Some(Tool::Cut) && !reads_asked(i)
-            && let Some(version) = stand[i].inputs.as_deref().and_then(|inputs| same_cut(&project.folder, &lock, asset, &stand[i].reads, inputs))
+            && let Some(version) = stand[i].inputs.as_deref().and_then(|inputs| shown_cut(&project.folder, &lock, asset, &stand[i], inputs))
         {
             said(&name, format!("{name} version {} already cuts what it reads now, so cutting it again would make the same film", version.number));
             continue;
@@ -3140,12 +3284,22 @@ async fn render(api: &Arc<Api>, id: &str, mut asked: Runs) -> Result<Asked, Refu
         takes.retain(|take| !held.contains(take.key.as_str()));
         takes.is_empty()
     };
+    let added = if resent { 0 } else { takes.len() as u32 };
+    let ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes, order: None };
+    Ok(Plan { project, doc: Arc::new(doc), lock, snapshot, ask, added, resent, lines: lines.into_inner() })
+}
+
+/// `plan` added to its project's walk, which takes it from here.
+fn begin(api: &Arc<Api>, plan: Plan) -> Result<Asked, Refusal> {
+    let Plan { project, doc, lock, snapshot, ask, added, resent, lines } = plan;
+    let (id, digest) = (project.id.clone(), ask.digest.clone());
+    project.unsent.lock().expect("unsent lock").clear();
     // Hold admission through the commit and its board. The previous walk
     // publishes its end under this same lock before a new one can begin.
+    // The gate, then `walking`, then the writer: its read first, so the writes under `walking` are granted beside it and never queue.
+    let _read = vault::read_gate_blocking(&project.root).map_err(Refusal)?;
     let mut walking = project.walking.lock().expect("walking lock");
     let joined = *walking;
-    let added = if resent { 0 } else { takes.len() as u32 };
-    let ask = Ask { id: new_key(), digest: digest.clone(), target: target.clone(), sent: BTreeSet::new(), takes };
     // One transaction: its snapshot, the ask, and its key, so a retry however late runs nothing twice. What the project has lost is set aside,
     // and what's asked again fails no more.
     let lost = std::cell::Cell::new(false);
@@ -3177,7 +3331,7 @@ async fn render(api: &Arc<Api>, id: &str, mut asked: Runs) -> Result<Asked, Refu
         board.jobs.extend(next);
         let path = project.folder.dir.clone();
         let next = vec!["cozy status".into()];
-        let said = lines.borrow().clone();
+        let said = lines.clone();
         keyed::answering(StatusCode::ACCEPTED, &Asked { id: id.clone(), ask: begun.clone(), path, joined, added, queued: vec![], said, next, board });
         Ok(())
     }))
@@ -3187,12 +3341,11 @@ async fn render(api: &Arc<Api>, id: &str, mut asked: Runs) -> Result<Asked, Refu
     }
     project.join(&project.folder.lock().map_err(Refusal)?);
     let queued = queued_now(&project, &ask.id);
-    walk_under(&api, &project, &mut walking);
-    sync_jobs(&project, numbered(&api, &project.id)).map_err(Refusal)?;
+    walk_under(api, &project, &mut walking);
+    sync_jobs(&project, numbered(api, &project.id)).map_err(Refusal)?;
     let board = project.jobs.board();
     drop(walking);
-    let said = lines.into_inner();
-    Ok(Asked { id, ask: begun, path: project.folder.dir.clone(), joined, added, queued, said, next: vec!["cozy status".into()], board })
+    Ok(Asked { id, ask: begun, path: project.folder.dir.clone(), joined, added, queued, said: lines, next: vec!["cozy status".into()], board })
 }
 
 /// `POST /v1/projects/{id}/runs/{run}/retry` (cl-1085): a run that ended without its result asked again, placed as a run naming no machine
@@ -3214,7 +3367,7 @@ async fn retry(
     let project = api.projects.get(&api, &id)?;
     let made = project.folder.lock().map_err(Refusal)?.assets.values().find(|held| held.failed.as_ref().and_then(|failed| failed.run) == Some(row.number)).map(|held| held.name.clone());
     if let Some(made) = made {
-        let asked = Runs { names: vec![made], n: 1, on: vec![], hub: String::new(), approve: false, pickup: None, takes: vec![] };
+        let asked = Runs { names: vec![made], n: 1, on: vec![], hub: String::new(), approve: false, pickup: None, takes: vec![], agreed: None };
         return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, asked).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -3255,8 +3408,10 @@ fn queue(project: &Project, walk: &folder::WalkFile) -> Vec<Queued> {
     let row = |id: usize| {
         let job = &graph.jobs[id];
         let run = runs.get(job.key.as_str()).copied();
-        let no_room = walker.no_room.get(&job.key).map(|short| NoRoom { line: placement::no_room_line(short, "render"), short: crate::bytes(short.short_bytes as f64) });
-        Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room }
+        let held = walker.unable.get(&job.key);
+        let no_room = held.filter(|offer| !offer.no_gpu()).map(|short| NoRoom { line: placement::no_room_line(short, "render"), short: crate::bytes(short.short_bytes as f64) });
+        let no_gpu = held.filter(|offer| offer.no_gpu()).map(|offer| NoGpu { line: placement::no_gpu_line(offer, "render") });
+        Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_gpu }
     };
     graph.open_jobs().into_iter().map(row).collect()
 }
@@ -3330,7 +3485,7 @@ fn stop_jobs(api: &Api, project: &Project, wanted: &dyn Fn(&str, &str) -> bool, 
     };
     // In the walk's own write, so a send can't come between: one being sent that has no run yet sends nothing, its run being made is
     // the sender's to cancel, and what has a run is canceled here.
-    let (mut dropped, mut running) = (waiting, vec![]);
+    let (mut dropped, mut running, mut orders) = (waiting, vec![], vec![]);
     project.folder.update_walk(|walk| {
         for job in going {
             let on_its_way = walk.pending.iter().find(|(key, pending)| pending.job_of(key) == job.key).map(|(key, pending)| (key.clone(), pending.run));
@@ -3343,11 +3498,19 @@ fn stop_jobs(api: &Api, project: &Project, wanted: &dyn Fn(&str, &str) -> bool, 
         }
         let owed: Vec<String> = dropped.iter().map(|job| name_key(&job.asset)).collect();
         for ask in &mut walk.walk.asks {
+            let had = !ask.takes.is_empty();
             ask.takes.retain(|take| !wanted(&take.asset, &take.key));
             ask.sent.extend(owed.iter().cloned());
+            // A render on `new` with nothing left to make stops its order (cl-1066).
+            if had && ask.takes.is_empty() && ask.order.is_some() && matches!(ask.target.on.as_slice(), [On::New(_)]) {
+                orders.push(order_key(&project.id, &ask.id));
+            }
         }
         running = walk.pending.iter().filter(|(key, pending)| pending.run > 0 && wanted(&pending.asset, pending.job_of(key))).map(|(_, pending)| pending.run).collect();
     })?;
+    for key in &orders {
+        api.machines.stop_render_order(key)?;
+    }
     for job in &dropped {
         project.jobs.ended(Job { id: job.key.clone(), asset: job.asset.clone(), state: JobState::Canceled, why: Some(why(&job.asset)), ..Job::default() });
     }
@@ -3526,10 +3689,14 @@ async fn measure_once(host: &Host, project: &Arc<Project>) {
     if let Err(error) = host.ffmpeg().await {
         return warn!("measuring a project's files: {}", error.message);
     }
+    // Its turn, then the project now or not at all: waiting for the project holding a turn would hold up every other project's
+    // measures behind one project's lock (cl-1025). Behind one, it waits its turn on the project holding none, then asks again.
     let (access, permit) = loop {
         let permit = MEASURES.acquire().await.expect("measuring's turn never closes");
-        if let Ok(access) = vault::try_admit_root(&project.root) {
-            break (access, permit);
+        match vault::try_admit_root(&project.root) {
+            Ok(Some(access)) => break (access, permit),
+            Ok(None) => {}
+            Err(_) => return,
         }
         drop(permit);
         let Ok(_access) = vault::admit_root(&project.root).await else { return; };
@@ -3538,7 +3705,8 @@ async fn measure_once(host: &Host, project: &Arc<Project>) {
     let (dir, project) = (project.folder.dir.clone(), project.clone());
     let measuring = tokio::task::spawn_blocking(move || {
         // This task can outlive its importer and must drain before storage is replaced.
-        let _access = access;
+        // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
+        let _access = access.here();
         let _permit = permit;
         let measured = crate::tools::quietly(|| project.folder.lock().and_then(|mut lock| project.folder.measure(&mut lock)));
         // What was read before this finished said nothing of how long a clip is.
@@ -3708,7 +3876,7 @@ async fn settle(api: &Arc<Api>, project: &Arc<Project>) -> Vec<String> {
 async fn file(
     State(api): State<Arc<Api>>,
     Path((id, file)): Path<(String, String)>,
-    Query(saved): Query<crate::files::Download>,
+    Query(asked): Query<crate::files::Asked>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
     let project = api.projects.get(&api, &id)?;
@@ -3718,9 +3886,9 @@ async fn file(
         let said = format!("{file} isn't a project file name. Project files are named <sha256>.<ext>.");
         return Err(Refusal(Error::new(Kind::Usage, "file_name", said)));
     }
-    let mut response = send(&project.folder.path(&format!("{}/{file}", folder::FILES)), &format!("\"{hex}\""), &headers)?;
+    let mut response = send(&project.folder.path(&format!("{}/{file}", folder::FILES)), &format!("\"{hex}\""), &headers, asked.pieces)?;
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(crate::files::IMMUTABLE));
-    if let Some(name) = saved.download {
+    if let Some(name) = asked.download {
         crate::files::save_as(&mut response, &name, ext);
     }
     Ok(response)
@@ -3730,6 +3898,7 @@ async fn file(
 async fn cut(
     State(api): State<Arc<Api>>,
     Path((id, cut)): Path<(String, String)>,
+    Query(asked): Query<crate::files::Asked>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
     let project = api.projects.get(&api, &id)?;
@@ -3743,18 +3912,18 @@ async fn cut(
     let path = project.folder.dir.join(&cut);
     let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
     let at = modified.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |at| at.as_nanos());
-    send(&path, &format!("\"{at:x}\""), &headers)
+    send(&path, &format!("\"{at:x}\""), &headers, asked.pieces)
 }
 
-/// The file at `path` as `headers` ask for it (whole, or one range), or not found.
-fn send(path: &FsPath, etag: &str, headers: &HeaderMap) -> Result<Response, Refusal> {
+/// The file at `path` as `headers` ask for it (whole, or one range, in `pieces` or whole), or not found.
+fn send(path: &FsPath, etag: &str, headers: &HeaderMap, pieces: bool) -> Result<Response, Refusal> {
     let missing = |e: std::io::Error| {
         let said = format!("{} is missing: {e}.", path.display());
         Refusal(Error::new(Kind::NotFound, "file_missing", said).next("cozy open"))
     };
     let file = std::fs::File::open(path).map_err(missing)?;
     let len = file.metadata().map_err(missing)?.len();
-    crate::files::send(file, len, media_type(path), etag, headers)
+    crate::files::send(file, len, media_type(path), etag, headers, pieces)
         .map_err(|e| Refusal(Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't read {}: {e}.", path.display()))))
 }
 
@@ -3856,13 +4025,19 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
     };
     let request = asked.and_then(|(asking, name)| asking.request(name, &package, &renderer.function));
     let models = crate::stages::stage("models", fit::checkpoints(&api, hub, &package, &renderer.function, &made, request.as_ref())).await;
-    let size = v1::JobSize::of(&Value::Object(made));
+    // Its size and cost as its function's estimate reads its render's request (cl-1286); its made fields guessed where none is known.
+    let cost = (request.as_ref().zip(api::interface::entrypoint(package.document(), &renderer.function)))
+        .map(|(request, entry)| Arc::new(::needs::Cost::of(entry, request)));
+    let size = match cost.as_ref().filter(|cost| cost.sized()) {
+        Some(cost) => cost.size.clone(),
+        None => v1::JobSize::of(&Value::Object(made)),
+    };
     let gpu = api::interface::Interface::parse(package.document()).ok().is_some_and(|interface| {
         interface.callables.iter().find(|callable| callable.name == renderer.function).is_some_and(|callable| interface.needs_gpu(callable))
     });
     let scope = crate::private_io::of_path(dir).ok().flatten();
     let source = package.local.clone().filter(|dir| dir.is_dir());
-    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, gpu, on, scope, source };
+    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, gpu, on, scope, source, cost };
     Ok((job, package))
 }
 
@@ -4197,6 +4372,38 @@ impl Walk {
         on
     }
 
+    /// The machine render `ask` on `new[:sku]` goes to (cl-1066): its one rental, ordered under the ask's key as its first job is sent and
+    /// waited on (a slow Hub reads as ordering), the ask and its takes moved there once its Hub takes it. The order is the ask's: once the
+    /// ask has ended it buys nothing more, and a cancel that leaves it nothing to make stops it (`stop_jobs`). None: `take` was canceled
+    /// meanwhile, so nothing is sent. An ask on `new` with no price agreed rents nothing.
+    async fn rented(&self, ask: &Ask, name: &str, take: Option<&str>) -> Result<Option<String>, Error> {
+        let Some(order) = &ask.order else {
+            return Err(Error::new(Kind::Usage, "quote_unagreed", format!("{name}: a render that rents a machine needs the price you agreed to.")));
+        };
+        let api = self.host.api();
+        let (project, id) = (Arc::downgrade(&self.project), ask.id.clone());
+        let over: crate::rentals::Over =
+            Arc::new(move || project.upgrade().is_some_and(|project| project.folder.walk_now().is_ok_and(|walk| !walk.walk.asks.iter().any(|mine| mine.id == id))));
+        let canceled = || -> Result<bool, Error> {
+            let walk = self.folder().walk_now()?;
+            let mine = walk.walk.asks.iter().find(|mine| mine.id == ask.id);
+            Ok(mine.is_none_or(|mine| take.is_some_and(|take| !mine.takes.iter().any(|still| still.key == take))))
+        };
+        let machine = match api.machines.rent_for_render(&order_key(&self.project.id, &ask.id), &ask.target.hub, order, over).await {
+            Ok(machine) => machine,
+            Err(_) if canceled()? => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let on = vec![On::Machine(machine.clone())];
+        self.folder().update_walk(|walk| {
+            if let Some(mine) = walk.walk.asks.iter_mut().find(|mine| mine.id == ask.id) {
+                let was = std::mem::replace(&mut mine.target.on, on.clone());
+                mine.takes.iter_mut().filter(|take| take.target.on == was).for_each(|take| take.target.on.clone_from(&on));
+            }
+        })?;
+        Ok(Some(machine))
+    }
+
     /// Which of `on` render `ask` may still send to.
     fn sending(&self, ask: &str, on: &[On]) -> Vec<On> {
         let on = self.live(ask, on);
@@ -4344,6 +4551,8 @@ impl Walk {
             self.say_cuts(&doc, &stand).await?;
         }
         // Under `walking`, as an ask keeps its words and joins: one asked now of the same words keeps them.
+        // The gate, then `walking`, then the writer: its read first, so the writes under `walking` are granted beside it and never queue.
+        let _read = vault::read_gate(&self.project.root).await?;
         let _walking = self.project.walking.lock().expect("walking lock");
         let asks = self.folder().walk_now()?.walk.asks;
         if let Some(digest) = asks.iter().find(|ask| ask.id == id).map(|ask| &ask.digest) {
@@ -4574,12 +4783,12 @@ impl Walk {
     fn ahead_jobs(&self) -> Vec<(String, String, Wanted)> {
         let Ok(walk) = self.folder().walk_now() else { return vec![] };
         let walker = self.project.walker.lock().expect("walker lock");
-        let Walker { graph, readings, placed, foreseen, no_room, .. } = &*walker;
+        let Walker { graph, readings, placed, foreseen, unable, .. } = &*walker;
         let mut jobs = vec![];
         for id in graph.open_jobs() {
             let job = &graph.jobs[id];
-            // One waiting for disk room fetches nothing ahead anywhere (cl-1175): none of its machines has room for it.
-            if job.node == usize::MAX || job.state != walker::State::Waiting || matches!(job.kind, JobKind::Free) || no_room.contains_key(&job.key) {
+            // One none of whose machines can run it fetches nothing ahead anywhere (cl-1175, cl-1279).
+            if job.node == usize::MAX || job.state != walker::State::Waiting || matches!(job.kind, JobKind::Free) || unable.contains_key(&job.key) {
                 continue;
             }
             let Some(ask) = walk.walk.asks.iter().find(|ask| ask.id == job.ask) else { continue };
@@ -4608,7 +4817,7 @@ impl Walk {
             for (key, asset, wanted) in jobs {
                 let On::Machine(name) = &wanted.machine else { continue };
                 let Some(Some((hub, item, function))) = walker.items.get(&(name.clone(), key.clone())) else { continue };
-                let (start_at_ms, fits) = walker.starts.get(key).cloned().unwrap_or((i64::MAX, vec![]));
+                let (start_at_ms, fits) = walker.starts.get(key).cloned().unwrap_or((None, vec![]));
                 let listed = crate::prefetch::Listed {
                     project: self.project.clone(),
                     asset: asset.clone(),
@@ -4649,6 +4858,8 @@ impl Walk {
         let asking = Asking::of(self.folder());
         let request = asking.as_ref().and_then(|asking| asking.request(asset, &package, &renderer.function));
         let mut spec = predicted(&renderer, made, request, self.project.draft_seed(asset), source)?;
+        // Its LoRAs at the strengths its render's record gives them (cl-1281).
+        crate::hub::models::recommended(&self.host.api().machines.hubs, hub, &mut spec.models).await;
         // Its files as its run lists them, which that run writes there: the item is its request to the byte (cl-1123).
         if let Some(asking) = &asking {
             spec.inputs = predicted_inputs(self.folder(), &asking.lock, &spec).0;
@@ -4788,6 +4999,7 @@ impl Walk {
                     picture.frame.queue.get_or_insert_default().retain(|root| crate::store::calcifer_id(&root.run) != id.as_str());
                 }
                 let mut ask = placement::asked(&job, placement::prior(&api, &picture, &job).await);
+                placement::formula(&mut ask, job.cost.as_deref(), &picture);
                 api::estimate::learn_reads(&frames, &mut ask);
                 offers.extend(placement::quote(&picture, &[ask], now));
             }
@@ -4844,7 +5056,7 @@ impl Walk {
                 .take(plan::PLANNED)
                 .collect();
             // When the jobs they read that went already end, as their machines were quoted.
-            let ends: HashMap<usize, i64> = (unsent.iter().flat_map(|unsent| unsent.needs.iter().copied()))
+            let ends: HashMap<usize, Option<i64>> = (unsent.iter().flat_map(|unsent| unsent.needs.iter().copied()))
                 .filter_map(|need| Some((need, walker.sent.get(&graph.jobs[need].key)?.finish_at_ms)))
                 .collect();
             (unsent, ends, walker.foreseen.clone())
@@ -4932,10 +5144,12 @@ impl Walk {
             }
             planned.push(plan::Job {
                 ask: placement::asked(job, placement::Prior::default()),
+                cost: job.cost.clone(),
                 priors,
                 machines,
                 needs: unsent.needs.iter().filter_map(|need| position.get(need).copied()).collect(),
-                after_at_ms: unsent.needs.iter().filter_map(|need| ends.get(need).copied()).max(),
+                after_at_ms: unsent.needs.iter().filter_map(|need| ends.get(need).copied().flatten()).max(),
+                after_untimed: unsent.needs.iter().any(|need| ends.get(need).is_some_and(Option::is_none)),
                 // Where its weights are fetched ahead: for this walk, else for its box's guess (cl-1104), so the machine a guess made
                 // ready is where its render goes unless another finishes it clearly sooner.
                 stay: (foreseen.get(&unsent.key).cloned().flatten())
@@ -4950,7 +5164,7 @@ impl Walk {
         }
         let placed = plan::plan(&pictures, &planned, now);
         let said = |offers: &[Offer]| offers.iter().map(|offer| placement::said(offer, now)).collect::<Vec<_>>().join("; ");
-        // What a job's lack of room says, once each time it changes (cl-1175).
+        // What a job none of whose machines can run it says, once each time it changes (cl-1175, cl-1279).
         let (mut roomless, mut rooms) = (vec![], false);
         let mut walker = self.project.walker.lock().expect("walker lock");
         for ((at, job), placement) in jobs.iter().zip(placed) {
@@ -4965,25 +5179,31 @@ impl Walk {
             let Some((_, chosen)) = placement.chosen else {
                 walker.placed.remove(&unsent.key);
                 walker.starts.remove(&unsent.key);
-                // A waiting job none of its machines was planned for goes where a ready one would at its turn: the first of them with room
-                // for its weights, which fetches ahead for it.
-                let room = |on: &&On| !placement.offers.iter().any(|offer| offer.short_bytes > 0 && offer.machine == **on);
-                match job.on.iter().find(room).filter(|_| !unsent.ready) {
+                // A waiting job none of its machines was planned for goes where a ready one would at its turn: the first of them that can
+                // run it, which fetches ahead for it.
+                let able = |on: &&On| !placement.offers.iter().any(|offer| offer.unable() && offer.machine == **on);
+                match job.on.iter().find(able).filter(|_| !unsent.ready) {
                     Some(first) => ahead(&mut walker, first, false),
                     None => drop(walker.foreseen.remove(&unsent.key)),
                 }
-                // None of its machines has room for its weights (cl-1175, Paul 11-17: "stop them from trying to download models they
-                // cannot fit"): it waits here, nothing of it sent, until one has, or a rental comes; said once.
-                if let (true, Some(short)) = (unsent.ready, placement::roomless(&placement.offers)) {
+                // One waiting for its inputs that none of its machines can run says so on its box, and nothing of it goes ahead.
+                if let (false, None, Some(held)) = (unsent.ready, job.on.iter().find(able), placement::unable(&placement.offers)) {
+                    rooms |= walker.unable.insert(unsent.key.clone(), held.clone()).is_none_or(|was| placement::unable_line(&was, "render") != placement::unable_line(held, "render"));
+                    continue;
+                }
+                // None of its machines can run it: no room for its weights (cl-1175, Paul 11-17: "stop them from trying to download
+                // models they cannot fit"), or no GPU where nothing measured says it runs without one (cl-1279). It waits here, nothing
+                // of it sent, until one can, or a rental comes; said once.
+                if let (true, Some(held)) = (unsent.ready, placement::unable(&placement.offers)) {
                     walker.waiting.remove(&unsent.key);
-                    let line = placement::no_room_line(short, "render");
-                    match walker.no_room.insert(unsent.key.clone(), short.clone()) {
+                    let line = placement::unable_line(held, "render");
+                    match walker.unable.insert(unsent.key.clone(), held.clone()) {
                         None => {
-                            info!("{dir}: {} waits for room: {}", unsent.key, said(&placement.offers));
+                            info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(&placement.offers));
                             roomless.push(Told::Warning { message: format!("{}: {line}", unsent.asset), name: Some(unsent.asset.clone()) });
                             rooms = true;
                         }
-                        Some(was) => rooms |= placement::no_room_line(&was, "render") != line,
+                        Some(was) => rooms |= placement::unable_line(&was, "render") != line,
                     }
                     continue;
                 }
@@ -5019,7 +5239,7 @@ impl Walk {
                 continue;
             };
             walker.waiting.remove(&unsent.key);
-            let was_held = walker.no_room.remove(&unsent.key);
+            let was_held = walker.unable.remove(&unsent.key);
             rooms |= was_held.is_some();
             let fits = placement.offers.iter().filter(|offer| offer.fits).map(|offer| offer.machine.to_string()).collect();
             walker.starts.insert(unsent.key.clone(), (chosen.start_at_ms, fits));
@@ -5034,7 +5254,7 @@ impl Walk {
                 crate::private_io::diagnose(&self.folder().dir, || format!("{} goes to {}: {quoted}", unsent.key, chosen.machine));
             }
             // Elsewhere for a disk without room for it, as its machines quote it now or as it waited for room: said in a line, once.
-            let short = placement::roomless(&placement.offers).or(was_held.as_ref()).filter(|short| short.machine != chosen.machine);
+            let short = placement::roomless(&placement.offers).or(was_held.as_ref().filter(|held| held.short_bytes > 0)).filter(|short| short.machine != chosen.machine);
             if let Some(short) = short.filter(|_| was_held.is_some() || walker.placed.get(&unsent.key).is_none_or(|was| was.soonest.machine != chosen.machine)) {
                 let message = format!("{}: {}", unsent.asset, placement::elsewhere_line(short, &chosen.machine, "render"));
                 roomless.push(Told::Said { message, name: Some(unsent.asset.clone()) });
@@ -5056,12 +5276,12 @@ impl Walk {
         walker.foreseeing.retain(|key| unsent.iter().any(|unsent| unsent.key == *key));
         walker.unquoted.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
         walker.waiting.retain(|key| unsent.iter().any(|unsent| unsent.key == *key));
-        let before = walker.no_room.len();
-        walker.no_room.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
-        rooms |= walker.no_room.len() != before;
+        let before = walker.unable.len();
+        walker.unable.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
+        rooms |= walker.unable.len() != before;
         drop(walker);
         roomless.into_iter().for_each(|told| self.say(told));
-        // The page shows a job waiting for room on its box, from the project's queue.
+        // The page shows a job waiting for a machine that can run it on its box, from the project's queue.
         if rooms {
             crate::events::project_settled(&self.folder().dir);
         }
@@ -5097,10 +5317,13 @@ impl Walk {
 
     /// Of `on`, where job `job` goes, as the last plan placed it (`pick`).
     async fn chosen(&self, job: &str, on: &[On], hub: &str, package: &Package, renderer: &Renderer, asset: &format::Asset) -> Result<(On, Option<Offer>), Error> {
-        let placed = self.project.walker.lock().expect("walker lock").placed.get(job).cloned();
+        let (placed, quotable) = {
+            let walker = self.project.walker.lock().expect("walker lock");
+            (walker.placed.get(job).cloned(), walker.quotables.get(job).cloned())
+        };
         let planned = placed.as_ref().map(|placed| placed.soonest.clone()).filter(|offer| on.contains(&offer.machine));
         let offers: Vec<Offer> = placed.map(|placed| placed.offers).unwrap_or_default().into_iter().filter(|offer| on.contains(&offer.machine)).collect();
-        let (chosen, offer, said) = pick(&self.host.api(), on, &offers, planned.as_ref(), hub, Some(package), &renderer.function, &asset.made).await?;
+        let (chosen, offer, said) = pick(&self.host.api(), on, &offers, planned.as_ref(), quotable.as_ref(), hub, Some(package), &renderer.function, &asset.made).await?;
         if let Some(message) = said {
             self.say(Told::Warning { message, name: Some(asset.name.clone()) });
         }
@@ -5254,7 +5477,7 @@ impl Walk {
                 // With several machines it stays here while its planned machine has no GPU for it, or is still on its way (a rental
                 // booting, whose boot counts as its preparation: no wait past it), so nothing commits early to the wrong queue or to a
                 // machine that may never serve; it is placed again as their Status moves, or once that machine serves or ends.
-                if ask.target.on.len() > 1 && !matches!(kind, JobKind::Free) && placed.get(&key).is_some_and(|placed| placed.soonest.ready_at_ms.is_some() || placed.soonest.waits_ms(now_ms()) > 0) {
+                if ask.target.on.len() > 1 && !matches!(kind, JobKind::Free) && placed.get(&key).is_some_and(|placed| placed.soonest.ready_at_ms.is_some() || placed.soonest.waits_ms(now_ms()) != Some(0)) {
                     acts.push(Act::Held { id });
                     continue;
                 }
@@ -5316,7 +5539,7 @@ impl Walk {
                     let id = *id;
                     *act = Act::Quoting { id };
                 } else if let Act::Send { id, key, .. } = act
-                    && (walker.waiting.contains(key.as_str()) || walker.no_room.contains_key(key.as_str()))
+                    && (walker.waiting.contains(key.as_str()) || walker.unable.contains_key(key.as_str()))
                 {
                     let id = *id;
                     *act = Act::Held { id };
@@ -5577,6 +5800,9 @@ impl Walk {
             return Ok(false);
         }
         self.measure_at_end();
+        // The gate, then `walking`, then the writer: its read first, so its end's writes are granted beside it. Refused (a lock closing
+        // the project), it goes on, its writes refused at once.
+        let _read = vault::read_gate_blocking(&self.project.root).ok();
         let mut walking = self.project.walking.lock().expect("walking lock");
         let walk = self.folder().walk_now()?;
         if owes(&walk) {
@@ -5668,7 +5894,8 @@ impl Walk {
             let (_, ffprobe) = self.host.ffmpeg().await?;
             let access = vault::admit_work(&project).await?;
             tokio::task::spawn_blocking(move || {
-                let _access = access;
+                // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
+                let _access = access.here();
                 tools::timeline(&ffprobe, &project.folder, &pieces, fps, &cut)
             }).await.map_err(|e| Error::new(Kind::Internal, "edit_cut", e.to_string()))?
         }.await;
@@ -5697,6 +5924,12 @@ impl Walk {
             None => (ask.target.clone(), false),
             Some(take) => (take.target.clone(), take.approve),
         };
+        if let [On::New(_)] = target.on.as_slice() {
+            match self.rented(ask, &name, next.take.as_ref().map(|take| take.key.as_str())).await? {
+                Some(machine) => target.on = vec![On::Machine(machine)],
+                None => return Ok(()),
+            }
+        }
         target.on = self.sending(&ask.id, &self.wider(&target));
         if target.on.is_empty() {
             self.not_sent(&name);
@@ -5774,6 +6007,29 @@ impl Walk {
                 }
                 return self.folder().update_walk(|walk| settle(&mut walk.walk));
             }
+            // Canceled meanwhile: not sent. `submit` asks again as it records its run on its way, in the same write a cancel makes.
+            let stands = |owed: &folder::Owed| owed.asks.iter().find(|mine| mine.id == ask.id).is_some_and(|mine| match &next.take {
+                Some(take) => mine.takes.iter().any(|still| still.key == take.key),
+                None => !mine.sent.contains(&name_key(&name)),
+            });
+            let now = self.folder().lock()?;
+            let mine = now.walk.asks.iter().find(|mine| mine.id == ask.id);
+            if !stands(&now.walk) {
+                return Ok(());
+            }
+            // Renamed or another take landed meanwhile: what this read says what was, so its turn comes again.
+            // Checked before side effects (draft seed, warnings, clearing failed) so a retry starts cleanly.
+            if mine.is_some_and(|mine| mine.digest != ask.digest) {
+                self.project.walker.lock().expect("walker lock").again.insert(key.clone());
+                return Ok(());
+            }
+            // Its machines stopped while it was on its way.
+            let mut send_target = target.clone();
+            send_target.on = self.sending(&ask.id, &self.wider(&send_target));
+            if send_target.on.is_empty() {
+                self.not_sent(&name);
+                return self.folder().update_walk(|walk| settle(&mut walk.walk));
+            }
             warnings.iter().for_each(|message| self.say(Told::Warning { message: message.clone(), name: None }));
             // What it can't use is struck through on its box, and said once here: a note, not a warning.
             unused.iter().for_each(|unused| self.say(Told::Said { message: unused.line(&name), name: Some(name.clone()) }));
@@ -5791,17 +6047,8 @@ impl Walk {
                 }));
             }
             version.pickup = pickup;
-            // Its number now, whichever of several lands first.
-            let listed = now.listed_number(&name);
-            let number = std::cell::Cell::new(0);
-            self.folder().update_walk(|walk| {
-                let last = walk.walk.numbered.entry(name_key(&name)).or_default();
-                *last = (*last).max(listed) + 1;
-                number.set(*last);
-            })?;
-            version.number = number.get();
             let words = (asset.kind == format::TEXT).then(|| api::calcifer::tool::text_field(&callable).map(str::to_owned)).flatten();
-            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, approve, words, target: target.clone() };
+            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, approve, words, target: send_target };
             let settling = |walk: &mut folder::WalkFile| settle(&mut walk.walk);
             if now.asset(&name).is_some_and(|held| held.failed.is_some()) {
                 self.folder().update_lock(|lock| {
@@ -5809,28 +6056,6 @@ impl Walk {
                         held.failed = None;
                     }
                 })?;
-            }
-            // Canceled meanwhile: not sent. `submit` asks again as it records its run on its way, in the same write a cancel makes.
-            let stands = |owed: &folder::Owed| owed.asks.iter().find(|mine| mine.id == ask.id).is_some_and(|mine| match &next.take {
-                Some(take) => mine.takes.iter().any(|still| still.key == take.key),
-                None => !mine.sent.contains(&name_key(&name)),
-            });
-            let now = self.folder().lock()?;
-            let mine = now.walk.asks.iter().find(|mine| mine.id == ask.id);
-            if !stands(&now.walk) {
-                return Ok(());
-            }
-            // Renamed meanwhile: what this read says what was, so its turn comes again.
-            if mine.is_some_and(|mine| mine.digest != ask.digest) {
-                self.project.walker.lock().expect("walker lock").again.insert(key.clone());
-                return Ok(());
-            }
-            // Its machines stopped while it was on its way.
-            let mut pending = pending;
-            pending.target.on = self.sending(&ask.id, &self.wider(&pending.target));
-            if pending.target.on.is_empty() {
-                self.not_sent(&name);
-                return self.folder().update_walk(|walk| settle(&mut walk.walk));
             }
             self.submit(&key, input, &package, asset, pending, &settling, &stands, member, &unused).await
         };
@@ -5896,7 +6121,8 @@ impl Walk {
             let clip = made.clip.clone();
             let access = vault::admit_work(&self.project).await.map_err(|e| e.message)?;
             let sha256 = tokio::task::spawn_blocking(move || {
-                let _access = access;
+                // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
+                let _access = access.here();
                 folder::hash(&clip)
             }).await.map_err(|e| e.to_string())?.map_err(|e| e.message)?;
             self.clips.lock().expect("clips lock").insert(sha256.clone(), made.clip);
@@ -6065,12 +6291,18 @@ impl Walk {
             warnings,
             agreed: None,
             stays: package.callable(&renderer.function).map(|callable| api::calcifer::tool::stays(&callable)).unwrap_or_default(),
+            placed: pending.target.any,
         };
         let _on_the_way = OnTheWay::new(&self.on_the_way, key);
-        // Canceled while it was made ready: nothing is sent.
+        // Canceled while it was made ready: nothing is sent and no version number is burned.
+        // Its number now, whichever of several lands first, in the same write that records it pending.
+        let listed = self.folder().lock()?.listed_number(&name);
         let mut stopped = false;
         self.folder().update_walk(|walk| match stands(&walk.walk) {
             true => {
+                let last = walk.walk.numbered.entry(name_key(&name)).or_default();
+                *last = (*last).max(listed) + 1;
+                pending.version.number = *last;
                 walk.pending.insert(key.into(), pending.clone());
                 settle(walk);
             }
@@ -6451,6 +6683,8 @@ impl Walk {
         let access = vault::admit_work(&self.project).await?;
         // The abandoned result must drop its temporary frame before releasing the view.
         let (grabbed, _access) = tokio::task::spawn_blocking(move || {
+            // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
+            let access = access.here();
             (tools::frame(&ffmpeg, &path, early, &dir), access)
         }).await.map_err(|e| Error::new(Kind::Internal, "frame", e.to_string()))?;
         let (frame, past) = grabbed?;
@@ -6485,8 +6719,10 @@ impl Walk {
                     clip.sha256 = read.and_then(|read| folder::main_of(&read.files).cloned());
                 }
                 version.fps = Canvas::of(&asset.inputs, &mut vec![]).fps;
+                // Only the version it shows, cut again the same, makes none; the same as an older one lands as its newest (cl-1310).
                 let now = self.folder().lock()?;
-                let again = now.asset(&name).is_some_and(|held| held.versions.iter().any(|old| old.inputs == version.inputs && old.main() == folder::main_of(&files)));
+                let shown = standing.version().and_then(|number| now.asset(&name)?.version(number));
+                let again = shown.is_some_and(|old| old.inputs == version.inputs && old.main() == folder::main_of(&files));
                 if again {
                     return Ok(());
                 }
@@ -6555,9 +6791,22 @@ impl Walk {
             self.say(Told::Warning { message: format!("{name} was cut without {piece}, {said}"), name: None });
             without.push(folder::Without { piece, why: why.into(), absent: false });
         }
-        // The same edit, with everything it took here and its film right, isn't rendered again.
-        if without.is_empty() && same_cut(folder, &lock, asset, &standing.reads, inputs).is_some() {
-            return Ok(None);
+        // The same edit, with everything it took here and its film right, isn't cut again: shown, it stands (cl-910); an older version's
+        // film and timeline land again as its newest, by hash (cl-1310).
+        if without.is_empty() {
+            if shown_cut(folder, &lock, asset, standing, inputs).is_some() {
+                return Ok(None);
+            }
+            if let Some(held) = same_cut(folder, &lock, asset, &standing.reads, inputs) {
+                // Said as any cut is, so its job names its film at the root.
+                let sha256 = held.files.get("video");
+                let newest = lock.asset(&asset.name).and_then(|held| held.versions.last()?.files.get("video"));
+                let frames = sha256.and_then(|sha256| lock.files.get(sha256)).map_or(0, |film| film.frames);
+                let retimed = tools::measure(&pieces, canvas.fps).map(|cut| cut.retimed).unwrap_or_default();
+                self.cut.lock().expect("cut lock").insert(name.clone());
+                self.say(Told::Cut { name: asset.name.clone(), cut: name, frames, fps: canvas.fps, retimed, took_s: 0.0, unchanged: newest == sha256, without: vec![] });
+                return Ok(Some((held.files.clone(), vec![])));
+            }
         }
         self.leave_out(&name, &on, tools::unreadable(&ffprobe, &pieces)?, &mut without);
         pieces.retain(|piece| piece.still || piece.shape.is_some());
@@ -6573,7 +6822,8 @@ impl Walk {
         rendering.lock().expect("rendering lock").insert(rendered.clone(), 0.0);
         crate::events::project_settled(&folder.dir);
         let cutting_result = tokio::task::spawn_blocking(move || {
-            let _access = access;
+            // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
+            let _access = access.here();
             let _held = cutting.lock().expect("cutting lock");
             let dir = project.folder.dir.clone();
             // Each twentieth, so a page shows it moving and reads the project a few times, however long the film.
@@ -6588,6 +6838,8 @@ impl Walk {
             tools::cut_around(&ffmpeg, &ffprobe, &project.folder, pieces, &canvas, &cutting_name, &cache, &told)
         })
         .await;
+        // Its cut ended: a transition waiting on it looks again.
+        vault::work_ended(&self.project.root);
         self.project.rendering.lock().expect("rendering lock").remove(&asset.name);
         crate::events::project_settled(&folder.dir);
         let (made, left) = cutting_result.map_err(|e| Error::new(Kind::Internal, "edit_cut", e.to_string()))?.map_err(|e| e.next("cozy open"))?;
@@ -6689,7 +6941,8 @@ impl Walk {
             let changed = if here {
                 let access = vault::admit_work(&self.project).await?;
                 tokio::task::spawn_blocking(move || {
-                    let _access = access;
+                    // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
+                let _access = access.here();
                     folder::hash(&path).is_ok_and(|got| got != digest)
                 }).await.unwrap_or(false)
             } else {
@@ -6854,12 +7107,12 @@ fn find(doc: &Doc, name: &str) -> Result<usize, Error> {
 /// Of `on`, where a job goes (cl-816): the soonest finish its machines quoted (`offers`), a rental before this computer on a tie, and not
 /// this computer when it would run `function` poorly (`fit`) and no quote of its own runs says it ends it first (Paul, 11-05: a rented
 /// GPU is for using), nor when its GPU draws the screen, which a render makes lag (cl-897). With no quote that fits, the first of `on`
-/// that can take it, else where a job naming none goes, said (`placement::takes`).
+/// that can take it, else where a job naming none goes, as that quotes `job`, said (`placement::takes`).
 #[allow(clippy::too_many_arguments)]
-async fn pick(api: &Arc<Api>, on: &[On], offers: &[Offer], planned: Option<&Offer>, hub: &str, package: Option<&Package>, function: &str, made: &Map<String, Value>) -> Result<(On, Option<Offer>, Option<String>), Error> {
+async fn pick(api: &Arc<Api>, on: &[On], offers: &[Offer], planned: Option<&Offer>, job: Option<&placement::Job>, hub: &str, package: Option<&Package>, function: &str, made: &Map<String, Value>) -> Result<(On, Option<Offer>, Option<String>), Error> {
     let now = now_ms();
     let Some(soonest) = planned.filter(|offer| offer.fits).or_else(|| placement::soonest(offers, now)) else {
-        let (taken, said) = placement::takes(api, on, offers).await?;
+        let (taken, said) = placement::takes(api, on, offers, job).await?;
         return Ok((taken, None, said));
     };
     let chosen = well_placed(api, offers, soonest, hub, package, function, made, now);
@@ -6879,14 +7132,12 @@ fn well_placed(api: &Arc<Api>, offers: &[Offer], soonest: &Offer, hub: &str, pac
     }
 }
 
-/// Why a render placed on `offer` (`well_placed`) wouldn't simply run there (cl-1123), so nothing goes there ahead of it: its machine
-/// has no GPU and the function builds a model on one (`gpu`), so it would run on its CPU, slowly or not at all (`runs::gpuless`). A
-/// GPU that runs it slowly is no reason: a render sent there runs on it, asking nothing (cl-1066). None: it runs there.
-fn not_simply(api: &Api, offer: &Offer, gpu: bool) -> Option<String> {
-    let On::Machine(name) = &offer.machine else { return None };
-    let here = if offer.machine.is_local() { "this computer" } else { name.as_str() };
-    (gpu && api.machines.frame(name).is_some_and(|frame| frame.gpus.is_empty()))
-        .then(|| format!("{here} has no GPU, so its render would run on its CPU: slowly, or not at all"))
+/// A run's models as it chose them (`--model`), as a box names them: what it fetches and is timed by (cl-1279: a row is of a model).
+fn chosen_models(chosen: &[v1::ModelChoice]) -> Map<String, Value> {
+    let slot = |choice: &v1::ModelChoice| choice.parameter.rsplit(".models.").next().unwrap_or(&choice.parameter).to_owned();
+    let written = |choice: &v1::ModelChoice| if choice.release.is_empty() { choice.model.clone() } else { format!("{}@{}", choice.model, choice.release) };
+    let models: Map<String, Value> = chosen.iter().filter(|choice| !choice.model.is_empty()).map(|choice| (slot(choice), serde_json::json!({ "ref": written(choice) }))).collect();
+    Map::from_iter([("models".to_owned(), Value::Object(models))])
 }
 
 /// Where a job of Calcifer's queue may go (cl-1132): its project's machines (`machines_of`), else where a run naming none goes.
@@ -6921,7 +7172,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
             let read = Host::new(api).read_published(&hub, &format!("{}@{}", release.package, release.release), &first).await.ok();
             // What its request waits for, by its function's needs rules on its payload (cl-1103).
             let models = match &read {
-                Some(read) => fit::checkpoints(api, &hub, read, function, &Map::new(), Some(&payload)).await,
+                Some(read) => fit::checkpoints(api, &hub, read, function, &chosen_models(&row.spec.models), Some(&payload)).await,
                 None => vec![],
             };
             let gpu = read.as_ref().and_then(|read| api::interface::Interface::parse(read.document()).ok()).is_some_and(|interface| {
@@ -6933,23 +7184,27 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
         Some(v1::Source::Local(local)) => (None, format!("{}/{function}", local.manifest), vec![], !row.spec.models.is_empty()),
         _ => (None, row.target.clone(), vec![], false),
     };
+    let cost = (read.as_ref()).and_then(|read| Some(Arc::new(::needs::Cost::of(api::interface::entrypoint(read.document(), function)?, &payload))));
     let job = placement::Job {
         key: row.id.to_string(),
         target: row.target.clone(),
         function: named,
         models,
-        size: v1::JobSize::of(&payload),
+        size: cost.as_ref().map_or_else(|| v1::JobSize::of(&payload), |cost| cost.size.clone()),
         gpus: row.spec.gpus,
         gpu,
         on: set.to_vec(),
         scope: None,
         source: None,
+        cost,
     };
     let (offers, said) = Box::pin(placement::offers(api, std::slice::from_ref(&job), true)).await;
     let offers = offers.into_iter().next().unwrap_or_default();
     let now = now_ms();
     match placement::soonest(&offers, now) {
         Some(soonest) => Ok(well_placed(api, &offers, soonest, &hub, read.as_ref(), function, &Map::new(), now)),
+        // None of its machines can run it (cl-1175, cl-1279): why, with the rental.
+        None if !offers.is_empty() && offers.iter().all(Offer::unable) => Err(Unplaced::Waits(placement::unable(&offers).map(|held| placement::unable_line(held, "run")).unwrap_or_default())),
         None => {
             // Every machine that answered refuses the request itself (`origin: request`): the same answer for good, so it fails with it.
             let request: Vec<&v1::Reason> = offers.iter().filter_map(|offer| offer.refusal.as_ref().filter(|reason| reason.origin == "request")).collect();
@@ -6969,22 +7224,23 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
 /// copies of it as if sent at once, each quoted what its needs rules say `request` (its bound payload) needs (cl-1103). Also each copy's
 /// offers, and a line for each machine that didn't answer.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, package: &str, release: &str, function: &str, request: Option<&Value>, size: v1::JobSize, gpus: u32, gpu: bool, count: u32, update: bool) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>) {
+pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, package: &str, release: &str, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, gpus: u32, gpu: bool, count: u32, update: bool) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>) {
     let host = Host::new(api);
     // Its models, for placement, read as a quote reads them: nothing started, moved or updated on the first of `set` (cl-1115), which
     // may not be where it goes; what its needs rules say `request` needs (cl-1103).
     let first = set.first().cloned().unwrap_or_else(|| On::Machine("local".into()));
     let read = host.read_published(hub, &format!("{package}@{release}"), &first).await.ok();
     let models = match &read {
-        Some(read) => fit::checkpoints(api, hub, read, function, &Map::new(), request).await,
+        Some(read) => fit::checkpoints(api, hub, read, function, &chosen_models(chosen), request).await,
         None => vec![],
     };
     let named = format!("{package}/{function}@{release}");
+    let cost = (read.as_ref().zip(request)).and_then(|(read, request)| Some(Arc::new(::needs::Cost::of(api::interface::entrypoint(read.document(), function)?, request))));
     let jobs: Vec<placement::Job> = (0..count.max(1))
-        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size, gpus, gpu, on: set.to_vec(), scope: None, source: None })
+        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), gpus, gpu, on: set.to_vec(), scope: None, source: None, cost: cost.clone() })
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
-    let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, hub, read.as_ref(), function, &Map::new()).await;
+    let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), hub, read.as_ref(), function, &Map::new()).await;
     (chosen.map(|(chosen, _, fell_back)| (chosen, fell_back)), offers, said)
 }
 

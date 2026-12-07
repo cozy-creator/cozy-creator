@@ -80,10 +80,12 @@ pub(crate) struct Machines {
     pub(crate) booting: Mutex<HashSet<String>>,
     /// Runs a rental is being asked for.
     pub(crate) renting: Mutex<HashSet<RunId>>,
-    /// The rent asks being asked of a Hub now: one loop per key.
-    pub(crate) asking: Mutex<HashSet<String>>,
+    /// The rent asks being asked of a Hub now: one loop per key, and the asks again that wait on its next answer.
+    pub(crate) asking: Mutex<HashMap<String, Vec<tokio::sync::oneshot::Sender<Result<MachineRow, Error>>>>>,
     /// The rent asks a Hub has not answered, by key, and why.
     pub(crate) unanswered: Mutex<HashMap<String, String>>,
+    /// Each render's order, by key: whether its render is over (cl-1066).
+    pub(crate) renders: Mutex<HashMap<String, crate::rentals::Over>>,
     /// Told when a rental appears or is ready: `any` runs may fit it.
     pub(crate) placing: Notify,
     /// Told when an end stops waiting for its machine's outputs (`--force`).
@@ -195,6 +197,7 @@ impl Machines {
             renting: Mutex::default(),
             asking: Mutex::default(),
             unanswered: Mutex::default(),
+            renders: Mutex::default(),
             placing: Notify::new(),
             end_waits: Notify::new(),
             local,
@@ -944,7 +947,8 @@ impl Machines {
         self.picture_for(row, &[])
     }
 
-    /// The machine, its installs and downloads with those of `projects`' own runs: never another project's, nor a locked one's.
+    /// The machine, its installs and downloads naming those of `projects`' own runs that wait on each: never another project's, nor a
+    /// locked one's, which are counted (`operation`).
     pub(crate) fn picture_for(&self, row: &MachineRow, projects: &[String]) -> Result<Machine, Error> {
         let store = self.store();
         let ending = self.pending_end(&row.name)?;
@@ -1142,9 +1146,10 @@ impl Machines {
     /// `operation` as a reader showing `projects` sees it (cl-1205; Paul: models are machine-wide, projects isolate files and runs): what
     /// the machine fetches or installs, its bytes, rate and time left, to any reader on the account. Which runs wait on it is scoped:
     /// maintenance runs and runs of `projects` by number and name, every other one (another project's, a locked one's, another client's)
-    /// only counted (`unnamed`). An operation of a project's own is in its private scope (`resource_key`): only its views read it.
-    /// `waiters`: the runs of `projects` that say they wait on downloads, which this computer's machine counts and names only in their
-    /// project's scope.
+    /// only counted (`unnamed`). A download, and a published package's install, is one item whichever projects' runs wait on it (cl-1205,
+    /// cl-1218); a local package's install is its project's, in its private scope (`resource_key`): only its views read it.
+    /// `waiters`: the runs of `projects` that say they wait on downloads or installs, which this computer's machine counts and names only
+    /// in their project's scope.
     fn operation(&self,operation:&v1::Operation,projects:&[String],waiters:&[Waiter])->Option<wire::Operation> {
         let mut project=None;
         let (mut runs,mut names,mut unnamed)=(vec![],vec![],operation.unnamed);
@@ -1830,13 +1835,13 @@ impl Machines {
         let Some(api) = self.calcifer.api.get().and_then(std::sync::Weak::upgrade) else { return };
         for run in unplaced {
             if run.wants != "any" {
-                self.rent_for(&run, run.wants.strip_prefix("new:"), run.spec.gpus);
+                self.rent_for(&run, run.wants.strip_prefix("new:"));
                 continue;
             }
             let set = Box::pin(crate::project::queue_set(&api, &run)).await;
             let placed = match run.kind {
                 wire::Kind::Call => Box::pin(crate::project::queued_on(&api, &set, &run)).await.map(|offer| (offer.machine.clone(), Some(offer), None)),
-                _ => match Box::pin(crate::placement::takes(&api, &set, &[])).await {
+                _ => match Box::pin(crate::placement::takes(&api, &set, &[], None)).await {
                     Ok((on, said)) => Ok((on, None, said)),
                     Err(e) => Err(Unplaced::Waits(format!("waiting for a machine that can take it: {}", e.message))),
                 },

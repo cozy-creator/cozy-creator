@@ -16,7 +16,7 @@ mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd); R=$OUT/results.txt
 say() { echo "$(date -u +%T) $*" | tee -a "$R"; }
 # Made up, and here so each published session shows its scrub ran (e2e/publish): in its log, results.txt and this file it reads `Bearer [scrubbed]`.
 say 'scrub canary: authorization: Bearer 0000-made-up-0000' | tee "$OUT/canary.err"
-RC=0 RID='' NAME='' WD='' BG='' DL='' RENT_ARGS=''  # BG: a session's own background loop, ended with it
+RC=0 RID='' NAME='' WD='' BG='' DL='' STEP='' RENT_ARGS=''  # BG: a session's own background loop, ended with it; STEP: the running step's cozy
 RIDS=()  # every rental this session ordered; $OUT/rental lists them, one a line
 # ON: the pod of the session that runs this one (`on_this`): this one neither quotes, rents, guards, claims nor ends a pod.
 ON=${ON:-}
@@ -33,6 +33,9 @@ fi
 # reports under it that long in ends the session, `host too slow`, before the host's link eats the cap (th-377).
 FLOOR_MBS=$(param floor_mb_s 50) FLOOR_AFTER=$(param floor_after_s 120)
 [[ $FLOOR_MBS =~ ^[0-9]+$ && $FLOOR_AFTER =~ ^[0-9]+$ ]] || fail "floor_mb_s $FLOOR_MBS, floor_after_s $FLOOR_AFTER"
+# The quiet window (`quiet_s`, 60 or more): a step with no output that long is judged stuck (`step`).
+QUIET_S=$(param quiet_s 900)
+[[ $QUIET_S =~ ^[0-9]+$ ]] && [ "$QUIET_S" -ge 60 ] || fail "quiet_s $QUIET_S"
 state() { cozy machine show "$1" --json 2>/dev/null | jq -r '.state // empty'; }
 . "$(dirname "${BASH_SOURCE[0]}")/../machines.sh"
 # A Runtime or TensorFS a session is asked for by version is the build of its own tag (tag_built), checked at $0.
@@ -53,6 +56,23 @@ wheel_from() {
   esac
   find "$1" -name '*manylinux*x86_64*.whl' | head -1
 }
+# installs_together <label> <runtime wheel> <tensorfs wheel> [package dir]: on the runner, before anything is rented (the $0
+# pre-flight too), the two wheels resolve together as a pod's update installs them (`uv pip install --dry-run`), and stand in for
+# the package's lock by TensorD's rule (fixtures/ggml-decode/stands.py). cr-348's 44646440593 rented a 2x RTX 5090 for $0.435 to
+# learn its arm's Runtime and TensorFS "do not install together".
+STANDS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fixtures/ggml-decode/stands.py
+installs_together() {
+  local label=$1 rt=$2 tfs=$3 pkg=${4:-} env=$OUT/dry-env said
+  [ -x "$env/bin/python" ] || uv venv -q -p 3.12 "$env" > "$OUT/dry-env.txt" 2>&1 ||
+    fail "$label: no Python 3.12 to check its wheels in: $(tail -c 300 "$OUT/dry-env.txt")"
+  uv pip install --dry-run -p "$env" "$rt" "$tfs" > "$OUT/dry-${label// /-}.txt" 2>&1 ||
+    fail "$label: ${rt##*/} and ${tfs##*/} do not install together: $(grep -iE -A4 'no solution' "$OUT/dry-${label// /-}.txt" | paste -sd' ' | tr -s ' ' | cut -c1-500)"
+  said="${rt##*/} and ${tfs##*/} install together"
+  if [ -n "$pkg" ] && [ -f "$pkg/uv.lock" ]; then
+    said="$said; $(uv run -q --no-project --with packaging python "$STANDS" "$pkg/uv.lock" "${pkg##*/}'s lock" "$rt" "$tfs")" || fail "$label: $said"
+  fi
+  say "$label: $said"
+}
 # made <name>: the checkpoint a step's upload, quantize or run made, as sha256:<hex>: its `checkpoint <org/name>@sha256:…`
 # line, or a run's `<slot> commit <org/name>@sha256:…` one (a machine's own `checkpoint sha256:…` line names no model);
 # cozy 0.24's quantize says `commit`.
@@ -70,11 +90,18 @@ finish() {
   # From here a signal is noted, not obeyed: nothing the session started (the deadline watcher, a helper) or a cancel stops
   # the rental ends below. 43971316155's watcher TERMed this trap and the session exited without its RESULT.
   trap 'RC=1' INT TERM HUP
-  # The helpers stop first, each one's children before itself: a watcher whose sleep is killed exits without acting.
-  for p in $DL $WD $BG; do pkill -P "$p"; kill "$p"; done 2>/dev/null
+  # The helpers stop first, each one's children before itself: a watcher whose sleep is killed exits without acting. So does the
+  # step in flight, its cozy before its shell (the Image Upscalers session's cf9233d813: 44643016198's `cozy run` outlived the session).
+  for p in $DL $WD $BG $STEP; do pkill -P "$p"; kill "$p"; done 2>/dev/null
   # A session's last reads from a live pod (ab.sh: the pod's GPU readings).
   if declare -F before_end > /dev/null && [ "${#RIDS[@]}" -gt 0 ] && ! gone "${RIDS[0]}"; then before_end; fi
   local r
+  # Its runs, canceled before its pods end (machines.sh `cancel_runs`).
+  cancel_runs "$RUN_PROJECT" "$OUT" end | while read -r line; do say "$line before its pods end"; done
+  # An order a refused rent left standing that `order` did not record (the session ended first): ended by its handle too.
+  for r in $(standing "$OUT"/rent*.out "$OUT"/rent*.err); do
+    grep -qsxF "$r" "$OUT/rental" || { RIDS+=("$r"); echo "$r" >> "$OUT/rental"; }
+  done
   for r in "${RIDS[@]}"; do
     local tries=0
     until gone "$r"; do
@@ -145,7 +172,7 @@ others_busy() {
   done
 }
 # step <name> <cozy args…>: one call followed to its end (looked at each second, its output every 30 s); output that
-# stops growing for 15 min cancels it.
+# stops growing for the quiet window (`quiet_s`, 15 min) cancels it, unless its pod's free disk moved meanwhile.
 # A run belongs to this session's working-directory project.
 RUN_PROJECT=$OUT/project
 # A folder is a project once `cozy new` made it one (0.24: `status` reads one, it makes none).
@@ -165,26 +192,6 @@ kernels() {
   local t0=$SECONDS
   "$root/scripts/triton.sh" "$d" > "$OUT/kernels-${d##*/}.log" 2>&1 || fail "${d##*/}'s Triton sets did not build: $(tail -c 400 "$OUT/kernels-${d##*/}.log")"
   say "kernels ${d##*/}: $(find "$d" -path '*/_triton/manifest.json' -printf '%P ' 2>/dev/null)built in $((SECONDS - t0)) s"
-}
-# pod_speculates: $NAME runs a loaded prediction ahead (cl-1123 D, off by default since Paul 11-18): `dev = true` and
-# `[machine] speculate = true` in its config.toml over `cozy machine ssh` (RENT_ARGS=--ssh), read at its service's next start.
-pod_speculates() {
-  local script said='' _
-  script=$(cat <<'EOS'
-c=$HOME/.cozy/config.toml
-mkdir -p "${c%/*}" && touch "$c" || exit 1
-{ echo 'dev = true'; grep -v '^dev *=' "$c" | awk '/^speculate *=/ { next } { print } /^\[machine\]/ { print "speculate = true"; put = 1 }
-  END { if (!put) printf "\n[machine]\nspeculate = true\n" }'; } > "$c.new" && mv "$c.new" "$c" || exit 1
-head -1 "$c"; grep -x 'speculate = true' "$c"
-EOS
-)
-  # Right after a restart the pod's ssh can answer nothing (pod-session 43325104295).
-  for _ in 1 2 3 4 5 6; do
-    said=$(timeout 120 cozy machine ssh "$NAME" "echo $(base64 -w0 <<< "$script") | base64 -d | sh" < /dev/null 2>&1)
-    grep -qx 'dev = true' <<< "$said" && grep -qx 'speculate = true' <<< "$said" && { say "$NAME speculates from its next start"; return 0; }
-    sleep 10
-  done
-  fail "$NAME's config.toml doesn't say speculate: $(tail -c 300 <<< "$said")"
 }
 # floor FILE KINDS: the transfer of KINDS (`downloading`, `uploading|downloading`) FILE reports last, when it is a link's
 # measure (16 MiB or more; a result's never) still in progress and under FLOOR_MBS MB/s. A finished or small transfer
@@ -237,7 +244,9 @@ step() {
   # The floor judges the pod's link: a machine update's uploads to it, and the weights a step on it downloads.
   local kinds=''
   if [ "$1" = machine ] && [ "${2:-}" = update ]; then kinds='uploading|downloading'; elif [[ " ${words[*]} " == *" --on "* ]]; then kinds=downloading; fi
-  (cd "$directory" && cozy "${words[@]}") > "$OUT/$n.txt" 2>&1 & local p=$! last=-1 still=0 size t=0 slow=''
+  (cd "$directory" && cozy "${words[@]}") > "$OUT/$n.txt" 2>&1 & local p=$! last=-1 still=0 size t=0 slow='' free='' was=''
+  STEP=$p
+  local look=$((QUIET_S / 2 / 30 * 30)) window="$((QUIET_S / 60)) min"; [ $((QUIET_S % 60)) = 0 ] || window="$QUIET_S s"
   while kill -0 "$p" 2>/dev/null; do
     sleep 1; t=$((t + 1))
     if [ "$FLOOR_MBS" != 0 ] && [ -n "$kinds" ] && [ "$t" -ge "$FLOOR_AFTER" ] && [ $((t % 2)) = 0 ]; then
@@ -250,11 +259,20 @@ step() {
     fi
     [ $((t % 30)) = 0 ] || continue
     size=$(stat -c %s "$OUT/$n.txt")
-    if [ "$size" = "$last" ]; then still=$((still + 30)); else still=0; last=$size; fi
-    [ "$still" -lt 900 ] || { kill "$p"; say "$n: no output for 15 min"; return 124; }
+    if [ "$size" = "$last" ]; then still=$((still + 30)); else still=0; last=$size; was=''; fi
+    # Quiet is not stuck (a run fails only on evidence of a hang): `model install` prints nothing while it saves
+    # (44272502858 killed a 105 GiB pull at 72 GiB), so bytes moving on the pod decide: its free disk (TensorFS takes each
+    # chunk's room, 64 MiB at most, as its fetch starts), read half the window (QUIET_S) into the quiet, then each window.
+    # Its column is squeezed: the key column widens with the listing's longest key (a download's).
+    if [ -n "$NAME" ] && { [ "$still" -ge "$QUIET_S" ] || { [ "$still" = "$look" ] && [ -z "$was" ]; }; }; then
+      free=$(cozy machine show "$NAME" 2> /dev/null | sed -nE 's/^disk free +/disk free /p')
+      if [ "$still" = "$look" ]; then was=$free
+      elif [ -n "$free" ] && [ "$free" != "$was" ]; then say "$n: quiet $window, and its pod moved ($was, now $free)"; still=0; was=$free; fi
+    fi
+    [ "$still" -lt "$QUIET_S" ] || { pkill -P "$p"; kill "$p"; STEP=''; say "$n: no output for $window${was:+, the pod still at $was}"; return 124; }
   done
   [ -z "$slow" ] || { heard ended; fail "host too slow: $slow on $NAME ($RID): $HEARD"; }
-  wait "$p"; local c=$?
+  wait "$p"; local c=$?; STEP=''
   tail -6 "$OUT/$n.txt" | cut -c1-300 | sed 's/^/    /' >> "$R"
   return $c
 }
@@ -285,6 +303,7 @@ guard() {
         why="no read of what the Hub bills for ${blind}s"
       fi
       echo "$(date -u +%T) GUARD: $why, ending $(jq -r 'join(" ")' <<<"$ids")" >> "$R"
+      cancel_runs "$RUN_PROJECT" "$OUT" guard | while read -r line; do echo "$(date -u +%T) $line before its pods end" >> "$R"; done
       jq -r '.[]' <<<"$ids" | while read -r r; do cozy machine end "$r" -y --force >> "$OUT/end.txt" 2>&1; done
       exit 0
     done ) 9>&- & WD=$!
@@ -335,11 +354,22 @@ quote() {
 # An order waiting for capacity has it long before its machine has a name (cl-979).
 accepted() { grep -m1 '"type":"rental.accepted"' "$1" 2>/dev/null | jq -r '.rental_id // empty' 2>/dev/null; }
 
+# standing <file>...: each order a refused rent left standing, by the handle its refusal says to end (`next`: `cozy machine end
+# rent-…`), when this computer's Calcifer minted it (its key, as machines.sh `own` finds them). 44499990978: the Hub didn't answer
+# the order in time, the rent's retry was refused `rental_order_pending`, and the order went on with nothing to end it (cl-1311).
+standing() {
+  local h
+  for h in $(cat "$@" 2> /dev/null | jq -Rr 'fromjson? | .error.next[]? | strings | capture("^cozy machine end (?<h>rent-[0-9a-f]+)$").h' | sort -u); do
+    [ ! -f ~/.cozy/keys/"rental-$h.pem" ] || echo "$h"
+  done
+}
+
 # order [SKU]: one rental ($SKU by default) ordered, its boot followed in the background; `ready` waits for it. rent =
 # order + ready. Its rental id goes into RIDS and $OUT/rental once its Hub accepts it, so the trap, the guard (the first
-# order starts it) and the workflow's cleanup end it whether or not it was ever placed.
+# order starts it) and the workflow's cleanup end it whether or not it was ever placed. A rent refused while its order stands
+# (`standing`) is the same order: its handle goes there at once, and it is followed until its Hub accepts it.
 order() {
-  local i=${#RIDS[@]} RP sku=${1:-$SKU} try=1 pause=15 r
+  local i=${#RIDS[@]} RP sku=${1:-$SKU} try=1 pause=15 r h
   # A SKU no provider has is often offered again within minutes: the order is placed again, six times over about 6 min.
   while :; do
     # The rent never holds a session's rent lock (fd 9): the session does, until its Hub accepts the order.
@@ -348,12 +378,22 @@ order() {
     [ -n "$r" ] || r=$(accepted "$OUT/rent$i.out")
     [ -z "$r" ] || break
     wait "$RP"
+    h=$(standing "$OUT/rent$i.out" "$OUT/rent$i.err" | head -1)
+    if [ -n "$h" ]; then
+      RIDS[i]=$h RP=; echo "$h" >> "$OUT/rental"
+      say "the rent was refused ($(jq -Rr 'fromjson? | .error.code // empty' "$OUT/rent$i.out" | head -1)), but its order $h stands: following it"
+      until r=$(cozy machine show "$h" --json 2> /dev/null | jq -r '.rental_id // empty'); [ -n "$r" ]; do
+        [ "$(state "$h")" = booting ] || fail "the order $h ended with no rental: $(cozy machine show "$h" 2>&1 | tail -c 300)"
+        sleep 10
+      done
+      break
+    fi
     [ "$try" -lt 6 ] && grep -qs sku_out_of_stock "$OUT/rent$i.out" "$OUT/rent$i.err" ||
       fail "the order was not accepted: $(tail -c 300 "$OUT/rent$i.out") $(tail -3 "$OUT/rent$i.err")"
     say "no provider has $sku now (attempt $try/6): ordering again in ${pause}s"
     sleep "$pause"; try=$((try + 1)); pause=$((pause * 2 > 120 ? 120 : pause * 2))
   done
-  RID=$r; RIDS+=("$RID"); echo "$RID" >> "$OUT/rental"; eval "RP_$i=$RP"; printf -v "SKU_$i" %s "$sku"
+  RID=$r; RIDS[i]=$RID; echo "$RID" >> "$OUT/rental"; eval "RP_$i=$RP"; printf -v "SKU_$i" %s "$sku"
   say "rental $RID ordered"
   guard
 }
@@ -363,8 +403,12 @@ order() {
 ready() {
   local i=${1:-$((${#RIDS[@]} - 1))} p RRC
   RID=${RIDS[$i]}; p=RP_$i
-  wait "${!p}"; RRC=$?
-  [ "$RRC" = 0 ] || fail "boot failed: $(tail -c 300 "$OUT/rent$i.out") $(tail -3 "$OUT/rent$i.err")"
+  if [ -n "${!p}" ]; then
+    wait "${!p}"; RRC=$?
+    [ "$RRC" = 0 ] || fail "boot failed: $(tail -c 300 "$OUT/rent$i.out") $(tail -3 "$OUT/rent$i.err")"
+  else  # a standing order (`order`): no rent follows its boot, so its state does
+    while [ "$(state "$RID")" = booting ]; do sleep 10; done
+  fi
   [ "$(state "$RID")" = ready ] || fail "$RID is $(state "$RID"), not ready"
   cozy machine show "$RID" --json > "$OUT/show$i.json" 2> "$OUT/show$i.err"; cozy machine show "$RID" > "$OUT/show$i.txt" 2>&1
   [ "$i" != 0 ] || { cp "$OUT/show0.json" "$OUT/show.json"; cp "$OUT/show0.txt" "$OUT/show.txt"; }
@@ -376,6 +420,8 @@ ready() {
   # GPU, or none for the CPU machine, as `cozy machine show` counts them (belgrieve, 44192794516: "0 GPUs, not the 1").
   local s=SKU_$i asked got sku
   asked=$(grep -m1 '"type":"rental.accepted"' "$OUT/rent$i.out" | jq -r '.gpus // empty')
+  # A standing order printed no acceptance: it asked RENT_ARGS' --gpus, else one.
+  [ -n "${!p}" ] || { [[ " $RENT_ARGS " =~ \ --gpus\ ([0-9]+)\  ]] && asked=${BASH_REMATCH[1]} || asked=1; }
   ! jq -e '(.rental.accelerator // "") | ascii_downcase == "cpu"' "$OUT/show$i.json" > /dev/null || asked=0
   got=$(jq '.status.gpus // [] | length' "$OUT/show$i.json") sku=$(jq -r '.sku // .rental.sku // empty' "$OUT/show$i.json")
   [ -z "$sku" ] || [ "$sku" = "${!s}" ] || fail "$NAME is $sku, not the ${!s} asked for"
@@ -384,9 +430,28 @@ ready() {
 }
 
 # rent: one rental, ordered and booted ($RID, its machine $NAME), under the guard. Under ON, that pod.
+# rent: one pod. With `max_memory_gb` (a rental with SSH), a pod whose container memory number is over it, or has none, is ended
+# at once and another rented, four in all: a case that needs a small machine's number (cl-1318's page-cache policy).
 rent() {
   [ -z "$ON" ] || { NAME=$ON; say "on $NAME, the pod of the session that runs this one"; return 0; }
   order; ready
+  local most try mem i
+  most=$(param max_memory_gb 0)
+  [ "$most" != 0 ] || return 0
+  [[ $most =~ ^[0-9]+$ && " $RENT_ARGS " == *" --ssh"* ]] || fail "max_memory_gb $most needs a whole number and a rental with SSH"
+  for try in 1 2 3 4; do
+    mem=''
+    for i in $(seq 1 20); do
+      mem=$(timeout 60 cozy machine ssh "$NAME" "cat /sys/fs/cgroup/memory.max 2> /dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes" < /dev/null 2> /dev/null | tail -1)
+      [ -z "$mem" ] || break; sleep 15
+    done
+    if [[ $mem =~ ^[0-9]+$ ]] && [ "$mem" -le $((most << 30)) ]; then say "$NAME: a memory number of $((mem >> 30)) GiB"; return 0; fi
+    say "$NAME: a memory number of ${mem:-none read}, not $most GiB or less: ended at once (pod $try of 4)"
+    [ "$try" != 4 ] || fail "no pod with a memory number of $most GiB or less in 4"
+    cozy machine end "$RID" -y < /dev/null > /dev/null 2>&1
+    for i in $(seq 1 30); do gone "$RID" && break; sleep 10; done
+    order; ready
+  done
 }
 
 # on_this <session> <params JSON>: another session run on this session's pod after its own work, one boot and one download for

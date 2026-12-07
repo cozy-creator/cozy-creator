@@ -84,6 +84,10 @@ pub struct SubmitRun {
     /// Its outputs that stay on its machine, by name: the result's `Latents` fields.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stays: Vec<String>,
+    /// Its machine is placement's pick (its project's machines, or where a run naming none goes), not its caller's: one that ends
+    /// places it again. A machine its caller named (`--on`, a render naming one) pins it there (cl-1316).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub placed: bool,
 }
 
 /// `POST /v1/run-quotes`: what a `new` run would rent, and its price; when the Hub placed it, why,
@@ -418,9 +422,10 @@ pub enum Status {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Placed {
     pub machine: String,
-    /// When it was quoted, and the finish the quote said, on this computer's clock.
+    /// When it was quoted, and the finish the quote said, on this computer's clock. None: unknown, nothing measured timing it there.
     pub quoted_at_ms: i64,
-    pub finish_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_at_ms: Option<i64>,
     pub basis: crate::machine::Basis,
     /// Its time is the function's warm one there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -431,6 +436,12 @@ pub struct Placed {
     /// Its weights' bytes it downloads there first.
     #[serde(default)]
     pub fetch_bytes: u64,
+    /// Its request's size as its plan read it (cl-1286): its function's own variables, else the guess.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub size: std::collections::BTreeMap<String, f64>,
+    /// Its time there on one GPU by its function's own formula (cl-1286); none: it declares none, or it gave none there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula_ms: Option<u64>,
 }
 
 /// One run as Calcifer holds it.
@@ -875,8 +886,8 @@ pub struct Progress {
     /// none until its machine made one for a client asking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<u64>,
-    /// The downloads it waits on (cl-1205), by their `Operation::id` in its machine's `status.activity`: its box and row say it
-    /// waits and link there, and show no bytes of their own.
+    /// The downloads and installs it waits on (cl-1205, cl-1218), by their `Operation::id` in its machine's `status.activity`,
+    /// installs first: its box and row say it waits and link there, and show no bytes of their own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<String>,
 }
@@ -966,6 +977,12 @@ pub struct MachineEstimate {
     /// A machine on its way (a rental booting or ordered): when it should serve, part of `start_ms` (cl-915).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ready_ms: Option<u64>,
+    /// The request's size as its plan read it (cl-1286): its function's own variables, else the guess.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub size: std::collections::BTreeMap<String, f64>,
+    /// Its time there on one GPU by its function's own formula (cl-1286); none: it declares none, or it gave none there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formula_ms: Option<u64>,
 }
 
 /// A run waiting for GPUs another run or its machine's own work holds, as its machine says it (TensorD's `GpuAllocation` wait): how

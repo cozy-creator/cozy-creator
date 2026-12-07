@@ -24,7 +24,6 @@ mod floor;
 mod hub;
 mod health;
 mod kept;
-mod legacy_cleanup;
 mod lanes;
 mod link;
 mod local;
@@ -188,11 +187,24 @@ impl Drop for Canceling {
     }
 }
 
+/// What a run's wait is for: what acts on a wait (whether it stalled, whether it waits for a rental) reads this, never its words.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WaitKind {
+    #[default]
+    Other,
+    /// GPUs another run or its machine's own work holds, as its machine said (`Live::gpus`).
+    Gpus,
+    /// A rental ordered for it, until its machine is named.
+    Renting,
+}
+
 /// What a run is doing now, never stored: the latest of each live event, the stage moving
 /// bytes with its last few seconds of (when, bytes moved): its rate, and what says its time left.
 #[derive(Default)]
 struct Live {
     waiting: Option<String>,
+    /// What `waiting` is a wait for, which what acts on it reads: its words are only shown (xs-215).
+    waits_for: WaitKind,
     /// The GPUs it waits for, while `waiting` is that wait, as its machine said it (cl-1247).
     gpus: Option<::api::calcifer::GpuWait>,
     /// Its place in its machine's line while it waits there, as the machine says it (1 next).
@@ -216,6 +228,15 @@ struct Live {
     said_wait: Option<String>,
     /// Each text output's words so far, by (output, item), while it runs (xs-209): memory only, never its record's.
     text: BTreeMap<(String, u32), String>,
+}
+
+impl Live {
+    /// It waits no more: what it waited for goes with its words. Returns the words it had.
+    fn waits_no_more(&mut self) -> Option<String> {
+        self.waits_for = WaitKind::Other;
+        self.gpus = None;
+        self.waiting.take()
+    }
 }
 
 /// A run's text outputs so far, as its record shows them.
@@ -578,7 +599,7 @@ impl Calcifer {
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
             let _driving = me.driving(&id);
-            let scope=match me.run_scope_when_ready(id.as_str(),&wake).await { Ok(scope)=>scope,Err(error)=>{ me.ended_here(&id,Err(error)); me.driver_done(&id); return; } };
+            let scope=match me.run_scope(id.as_str()) { Ok(scope)=>scope,Err(error)=>{ me.ended_here(&id,Err(error)); me.driver_done(&id); return; } };
             if let Ok(Some(row))=me.with_run_store(id.as_str(),|store|store.run(id.as_str())) {
                 if row.state==State::Settled {me.driver_done(&id);return;}
                 if row.cancel_requested {me.ended_here(&id,Err(::api::error::Error::new(::api::error::Kind::Conflict,"canceled","canceled")));me.driver_done(&id);return;}
@@ -757,20 +778,10 @@ impl Calcifer {
 
 
     /// What a run that ended still owes its project, handed on before its driver lets go (cl-1060): what stays on its machine noted,
-    /// and its exporter started, so it's never neither driven nor exporting while its project is owed a write. A lock's turn on the
-    /// project is waited out, not dropped.
+    /// and its exporter started, so it's never neither driven nor exporting while its project is owed a write. Its journal read waits
+    /// its turn behind a lock that has the project.
     async fn hand_on(self: &Arc<Self>, id: &RunId) {
-        let owner = lock(&self.run_owners).get(id.as_str()).cloned().flatten();
-        for _ in 0..3 {
-            match self.note_stays(id) {
-                Err(StoreError::Locked(code)) if code == "project_busy" => match &owner {
-                    Some(owner) if owner.when_admitted().await.is_ok() => continue,
-                    _ => break,
-                },
-                Err(e) => { warn!("what a run left on its machine isn't noted in its project: {e}"); break; }
-                Ok(()) => break,
-            }
-        }
+        if let Err(e) = self.note_stays(id) { warn!("what a run left on its machine isn't noted in its project: {e}"); }
         self.export(id);
     }
 
@@ -778,23 +789,8 @@ impl Calcifer {
         if lock(&self.drivers).contains_key(id) || self.exporting(id) { return; }
         let Some(owner) = lock(&self.run_owners).get(id.as_str()).cloned() else { return };
         let Some(owner) = owner else { return self.job_released(id) };
-        let store = match owner.store() {
-            Ok(store) => store,
-            // A lock queued on the project holds every new read until it has the project or gives up: this waits its turn, then looks
-            // again. Dropped, the route would hold its project open, which can hold the very lock (cl-1025). Locked, the project's routes
-            // went with it.
-            Err(StoreError::Locked(code)) if code == "project_busy" => {
-                let Some(calcifer) = self.api.get().and_then(Weak::upgrade).map(|api| api.calcifer.clone()) else { return };
-                let id = id.clone();
-                self.spawn_task(async move {
-                    if owner.when_admitted().await.is_ok() {
-                        calcifer.release_run(&id);
-                    }
-                });
-                return;
-            }
-            Err(_) => return,
-        };
+        // Its read waits its turn behind a lock that has the project. Locked, the project's routes went with it.
+        let Ok(store) = owner.store() else { return };
         let ended = store.run(id.as_str()).ok().flatten().is_some_and(|row| row.state == State::Settled)
             && store.outputs_to_export(id.as_str()).is_ok_and(|owed| owed.is_empty());
         drop(store);
@@ -843,13 +839,16 @@ impl Calcifer {
     }
 
     pub(crate) fn run_store(&self, id: &str) -> store::Result<store::RunStore<'_>> {
-        match lock(&self.run_owners).get(id).cloned() {
+        // The route read and its lock let go before the journal's read waits its turn: a transition takes `run_owners` (xs-215).
+        let route = lock(&self.run_owners).get(id).cloned();
+        match route {
             Some(Some(owner)) => owner.store().map(store::RunStore::Project),
             Some(None) => Ok(store::RunStore::Maintenance(&self.store)),
             // An ended run's route went with its project's release: its journal is an open project's, else Calcifer's own.
             None => {
+                // Each project tried, not waited for: one project's lock never holds up a search of all of them (cl-1025).
                 for owner in self.live_owners() {
-                    if let Ok(store) = owner.store() && store.run(id).ok().flatten().is_some() { return Ok(store::RunStore::Project(store)); }
+                    if let Ok(store) = owner.try_store() && store.run(id).ok().flatten().is_some() { return Ok(store::RunStore::Project(store)); }
                 }
                 match self.store.run(id)? {
                     Some(_) => Ok(store::RunStore::Maintenance(&self.store)),
@@ -902,10 +901,6 @@ impl Calcifer {
             private_io::scope_for_project(owner.project_id(),owner.root())
         }).transpose()
     }
-    async fn run_scope_when_ready(&self,id:&str,wake:&Notify)->Result<Option<private_io::Scope>,::api::error::Error> {
-        let mut pause=Pause::default();
-        loop {match self.run_scope(id) {Err(error) if error.code=="project_busy"=>pause.wait(wake,None).await,result=>return result}}
-    }
 
     /// A run by its owning journal, Calcifer's or an open project's; none for a locked project's or an unknown one.
     pub(crate) fn active_run(&self, id: &str) -> Option<RunRow> {
@@ -918,7 +913,8 @@ impl Calcifer {
         let owners = self.owners();
         let mut rows = vec![];
         for owner in owners {
-            let Ok(store) = owner.store() else { continue };
+            // Tried, not waited for: a machine's view never waits on one project's lock (cl-1025).
+            let Ok(store) = owner.try_store() else { continue };
             for id in store.unsettled().unwrap_or_default() {
                 if let Ok(Some(row)) = store.run(id.as_str())
                     && row.state == State::Accepted && row.machine.as_deref() == Some(machine) && row.owner == store.project_id()
@@ -942,7 +938,9 @@ impl Calcifer {
         for owner in self.owners() {
             // A project deleted while this reads has no journal: nothing of it counts, and it fails no one else's.
             let gone = || !crate::project::vault::logical(owner.root()).exists();
-            match owner.store() {
+            // Tried, not waited for: what reads every project (the machines view, the status counts, a driver's busy check, another
+            // project's edit) skips one under a lock, never waits on it (cl-1025).
+            match owner.try_store() {
                 Ok(store) => match read(&store::RunStore::Project(store)) {
                     Ok(value) => values.push(value),
                     Err(_) if gone() => {},
@@ -1247,7 +1245,7 @@ impl Calcifer {
             named = machines.admit(&submit).await.map_err(Error::Refused)?;
         }
         let (machine, pinned, wants) = match &submit.on {
-            On::Machine(name) => (Some(named.unwrap_or_else(|| name.clone())), true, None),
+            On::Machine(name) => (Some(named.unwrap_or_else(|| name.clone())), !submit.placed, None),
             on => (None, false, Some(on.to_string())),
         };
         // A run lands in its project; a job of Calcifer's lands nothing here (cl-1028).
@@ -1285,12 +1283,13 @@ impl Calcifer {
             // again and recorded under one guard.
             let input_root = match new.project.as_deref() { Some(project)=>me.project_store(project)?.input_root()?, None=>me.inputs.clone() };
             stage(&input_root, &new.spec, &given, &held)?;
-            let _staging = lock(&me.staging);
-            let inputs = stage(&input_root, &new.spec, &given, &held)?;
+            // Its journal's read first, waited for in order: no lock is held across a wait on the gate (xs-215).
             let journal = match new.project.as_deref() {
                 Some(project) => store::RunStore::Project(me.project_store(project)?),
                 None => store::RunStore::Maintenance(me.maintenance_store()),
             };
+            let _staging = lock(&me.staging);
+            let inputs = stage(&input_root, &new.spec, &given, &held)?;
             Ok::<_, Error>(me.submit_routed(&journal, &key, &digest, NewRun { inputs, ..new })?)
         })
         .await
@@ -1461,7 +1460,7 @@ impl Calcifer {
     /// from it yet. One that waits in a line (its machine's, for GPUs another run holds, or behind
     /// other runs' downloads) has only that line's progress.
     fn stalled(&self, run: &Run) -> Option<Stalled> {
-        if run.status != RunStatus::InProgress || queued(run) || run.waiting.as_deref().is_some_and(|w| w.contains("held by")) {
+        if run.status != RunStatus::InProgress || queued(run) || self.waits_for(&run.id) == WaitKind::Gpus {
             return None;
         }
         let machine = run.machine.clone()?;
@@ -1562,8 +1561,8 @@ impl Calcifer {
     }
 
     /// Records the machine as gone for good: what it held returns to Calcifer's queue (`Store::requeue_machine`, cl-1132). A project's
-    /// run held under a name it had before returns as its driver finds that name is this machine.
-    pub(crate) fn machine_ended(&self, name: &str, reason: &str) -> Result<(), Error> {
+    /// run held under a name it had before returns as its driver finds that name is this machine. Answers the runs it moved.
+    pub(crate) fn machine_ended(&self, name: &str, reason: &str) -> Result<HashSet<RunId>, Error> {
         let events = self.store.machine_ended(name, reason)?;
         self.requeued(name, events, &store::ended_why(name, reason))
     }
@@ -1572,15 +1571,21 @@ impl Calcifer {
     /// lost, saying `why`. The rental stays, booting.
     pub(crate) fn machine_replaced(&self, name: &str, why: &str) -> Result<(), Error> {
         let events = self.store.requeue_machine(name, why)?;
-        self.requeued(name, events, why)
+        self.requeued(name, events, why)?;
+        Ok(())
     }
 
     /// `events` of the runs `name` held in Calcifer's own journal, and every project's the same (`why`): each is told and woken,
-    /// and nothing dials the address it had.
-    fn requeued(&self, name: &str, mut events: Vec<(RunId, Event)>, why: &str) -> Result<(), Error> {
+    /// and nothing dials the address it had. A project whose requeue errs is said and passed over: its runs' drivers, woken by the
+    /// machine's change, settle them (`drive`'s ended machine).
+    fn requeued(&self, name: &str, mut events: Vec<(RunId, Event)>, why: &str) -> Result<HashSet<RunId>, Error> {
         for owner in self.owners() {
-            if let Ok(store) = owner.store() {
-                events.extend(store.requeue_machine(name, why)?);
+            // Tried, as every project is: one under a lock keeps its runs as they were.
+            if let Ok(store) = owner.try_store() {
+                match store.requeue_machine(name, why) {
+                    Ok(left) => events.extend(left),
+                    Err(e) => warn!(machine = name, "a project's runs on it, back to the queue: {e}"),
+                }
             }
         }
         let mut woken = HashSet::new();
@@ -1596,7 +1601,7 @@ impl Calcifer {
             entry.changed.send_replace(());
         }
         self.machine_changed();
-        Ok(())
+        Ok(woken)
     }
 
     /// Renames a machine that has not served (its Hub named it); its runs move with it, and the
@@ -1823,10 +1828,7 @@ impl Calcifer {
 
     /// The run waits no longer: its record says so, and its followers hear an empty reason.
     fn not_waiting(&self, id: &RunId) {
-        let cleared = lock(&self.live).get_mut(id).and_then(|live| {
-            live.gpus = None;
-            live.waiting.take()
-        });
+        let cleared = lock(&self.live).get_mut(id).and_then(Live::waits_no_more);
         if cleared.is_some() {
             let reason = String::new();
             let _ = self.events.send((id.clone(), Event::Waiting { reason, gpus: None }));
@@ -1834,13 +1836,25 @@ impl Calcifer {
     }
 
     pub(crate) fn waiting(&self, id: &RunId, reason: String) {
-        self.waits(id, reason, None);
+        self.waits(id, reason, WaitKind::Other, None);
     }
 
-    /// It waits `reason`, and for `gpus` when that's a wait for GPUs its machine said (cl-1247): followers hear both when either changes.
-    fn waits(&self, id: &RunId, reason: String, gpus: Option<::api::calcifer::GpuWait>) {
+    /// It waits `reason` for a rental ordered for it (`Rentals::rent_for`), until its machine is named.
+    pub(crate) fn renting(&self, id: &RunId, reason: String) {
+        self.waits(id, reason, WaitKind::Renting, None);
+    }
+
+    /// What `id` waits for now, as what acts on its wait reads it.
+    fn waits_for(&self, id: &RunId) -> WaitKind {
+        lock(&self.live).get(id).map_or(WaitKind::Other, |live| live.waits_for)
+    }
+
+    /// It waits `reason`, a wait for `kind`, and for `gpus` when that's a wait for GPUs its machine said (cl-1247): followers hear the
+    /// reason and the GPUs when either changes.
+    fn waits(&self, id: &RunId, reason: String, kind: WaitKind, gpus: Option<::api::calcifer::GpuWait>) {
         let mut live = lock(&self.live);
         let entry = live.entry(id.clone()).or_default();
+        entry.waits_for = kind;
         if entry.waiting.as_ref() != Some(&reason) || entry.gpus != gpus {
             entry.waiting = Some(reason.clone());
             entry.gpus = gpus;
@@ -2042,22 +2056,23 @@ impl Calcifer {
         eta::Prior::of(&self.history(target), machine, &self.gpu_of(machine), megapixels(&input)).map(|prior| prior.with_steps(steps))
     }
 
-    /// What a run of `target` of `size` takes on one GPU of `machine`'s kind where that machine ran none of it, by this computer's runs
-    /// of it on that GPU: a machine's estimate's `prior_ms`. Its release's benchmarks the estimator reads after it (cl-1024). 0: none. And
-    /// how many of that machine's own runs it is (cl-1047): a project's, which the machine doesn't time itself.
-    pub(crate) fn prior_ms(&self, target: &str, machine: &str, size: &v1::JobSize) -> (u64, u32) {
-        eta::one_gpu(&self.history(target), machine, &self.gpu_of(machine), size).map_or((0, 0), |(ms, here)| (ms as u64, here))
+    /// This computer's runs of `target` at one GPU on `machine`, else on others of its GPU, newest first: what a machine's estimate
+    /// times it by where that machine ran none of it (`EstimateJob::prior`), before its release's benchmarks (cl-1024). And how many of
+    /// them are that machine's own (cl-1047): a project's, which the machine doesn't time itself.
+    pub(crate) fn prior_runs(&self, target: &str, machine: &str) -> (Vec<v1::TimedRun>, u32) {
+        eta::like(&self.history(target), machine, &self.gpu_of(machine)).unwrap_or_default()
     }
 
     /// What a run of `target` of `size` takes on one GPU of `gpu` (as its driver or a Hub names it), by what's known here without asking
-    /// anyone: this computer's runs of it on that card, else its release's benchmarks (cl-1024: of that card, else another's scaled by
-    /// the Hub's speeds); and what that stands on. None: nothing.
+    /// anyone: this computer's runs of it on that card, scaled to `size` as a machine's own are (`api::estimate::time`), else its
+    /// release's benchmarks (cl-1024: of that card, else another's scaled by the Hub's speeds); and what that stands on. None: nothing.
     pub(crate) fn typical_ms(&self, target: &str, gpu: &str, size: &v1::JobSize) -> Option<(f64, v1::Basis)> {
-        if let Some(ms) = self.card_ms(target, gpu, size) {
+        let references = self.machines().map(|machines| crate::placement::references(&machines.hubs, &[target.to_owned()])).unwrap_or_default();
+        let shape = references.shape(target, gpu, Default::default(), vec![]);
+        if let Some(ms) = ::api::estimate::time(&self.card_runs(target, gpu), size, &shape, None, true).one_ms {
             return Some((ms, v1::Basis::Prior));
         }
-        let machines = self.machines()?;
-        crate::placement::references(&machines.hubs, &[target.to_owned()]).time(target, gpu, size)
+        references.time(target, gpu, size, Default::default()).map(|pick| (pick.ms, pick.basis))
     }
 
     /// What a run of `target` like `input` takes on one GPU of each card it ran on away from this computer, by those runs: each card's
@@ -2097,18 +2112,20 @@ impl Calcifer {
                 let result: Option<serde_json::Map<String, serde_json::Value>> = outcome.result.as_ref().and_then(|r| serde_json::from_str(r.get()).ok());
                 let made = result.as_ref().and_then(|result| Some(result.get("width")?.as_f64()? * result.get("height")?.as_f64()? / 1e6));
                 let took = eta::Took::of(row.machine.as_deref()?, &outcome.gpu, row.started_at_ms?, outcome.execution_ms, outcome.measurements.as_ref()?.get(), made)?;
+                // Its size as its machine kept it, its function's own variables (cl-1286); else as its input is guessed.
                 let input: serde_json::Value = row.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default();
-                Some(eta::Took { size: v1::JobSize::of(&input), ..took })
+                let size = if took.size.values.is_empty() { v1::JobSize::of(&input) } else { took.size.clone() };
+                Some(eta::Took { size, ..took })
             })
             .collect()
     }
 
-    /// What a run of `target` of `size` takes on one GPU of `card` (a rental's, as its Hub sells it: `RTX 4090`), by this computer's
-    /// runs on that card: for a machine on its way, which has run nothing yet (cl-915).
-    pub(crate) fn card_ms(&self, target: &str, card: &str, size: &v1::JobSize) -> Option<f64> {
+    /// This computer's runs of `target` at one GPU on `card` (a rental's, as its Hub sells it: `RTX 4090`), newest first: for a
+    /// machine on its way, which has run nothing yet (cl-915).
+    pub(crate) fn card_runs(&self, target: &str, card: &str) -> Vec<v1::TimedRun> {
         let history = self.history(target);
-        let ran = history.iter().map(|took| took.gpu.as_str()).find(|ran| !ran.is_empty() && ::api::estimate::is_card(ran, card))?;
-        eta::one_gpu_ms(&history, "", ran, size)
+        let Some(ran) = history.iter().map(|took| took.gpu.as_str()).find(|ran| !ran.is_empty() && ::api::estimate::is_card(ran, card)) else { return vec![] };
+        eta::like(&history, "", ran).map(|(runs, _)| runs).unwrap_or_default()
     }
 
     /// Its machine's GPU from the moment it has one, not only once it ran (cl-921): on its record and every lifecycle event, as it goes.
@@ -2155,7 +2172,7 @@ impl Calcifer {
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
             let _driving = me.driving(&id);
-            let scope=match me.run_scope_when_ready(id.as_str(),&wake).await { Ok(scope)=>scope,Err(error)=>{ let _=me.fail(&id,Reason {code:error.code,message:error.message,..Default::default()}); me.driver_done(&id); return; } };
+            let scope=match me.run_scope(id.as_str()) { Ok(scope)=>scope,Err(error)=>{ let _=me.fail(&id,Reason {code:error.code,message:error.message,..Default::default()}); me.driver_done(&id); return; } };
             private_io::context(scope,me.follow_to_end(&id,&wake)).await;
             lock(&me.live).remove(&id);
             me.hand_on(&id).await;
@@ -2201,8 +2218,7 @@ impl Calcifer {
             }
             let Some(name) = run.machine.clone() else {
                 // A rental ordered for it says what it rents (`Rentals::rent_for`) until it is named.
-                let renting = lock(&self.live).get(id).and_then(|live| live.waiting.as_deref()).is_some_and(|w| w.starts_with("renting "));
-                if run.wants != "any" && !renting {
+                if run.wants != "any" && self.waits_for(id) != WaitKind::Renting {
                     self.waiting(id, "waiting for Cozy to pick a machine".into());
                 }
                 wake.notified().await;
@@ -2308,9 +2324,39 @@ impl Calcifer {
             };
             if machine.state == ::api::calcifer::MachineState::Ended {
                 let reason = machine.reason.unwrap_or_else(|| "the machine ended".into());
-                if let Err(e) = self.machine_ended(&name, &reason) {
-                    warn!(run = %id, "{e}");
-                    pause.wait(wake, None).await;
+                let handled = match self.machine_ended(&name, &reason) {
+                    Ok(requeued) => requeued.contains(id),
+                    Err(e) => {
+                        warn!(run = %id, "{e}");
+                        false
+                    }
+                };
+                if handled {
+                    continue;
+                }
+                // This run's own store, again: a run whose machine ended never stays on it. A requeue that errs fails it at once in one
+                // line naming the machine (cl-1316: a project's requeue erred, and its run sat on a destroyed pod for 5 min).
+                let why = store::ended_why(&name, &reason);
+                match self.with_run_store(id.as_str(), |store| store.requeue_machine(&name, &why)) {
+                    Ok(left) if left.is_empty() => pause.wait(wake, None).await,
+                    Ok(left) => {
+                        for (run, event) in left {
+                            self.publish(&run, vec![event]);
+                            self.wake(&run);
+                        }
+                    }
+                    Err(e) => {
+                        warn!(run = %id, machine = %name, "back to the queue: {e}");
+                        let message = format!("{why}, and Calcifer couldn't place it again: {e}");
+                        let reason = Reason { code: ::api::calcifer::MACHINE_LOST.into(), message, ..Default::default() };
+                        match self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason)) {
+                            Ok(events) => self.publish(id, events),
+                            Err(e) => {
+                                warn!(run = %id, "{e}");
+                                pause.wait(wake, None).await;
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -2680,7 +2726,7 @@ impl Calcifer {
                 // Accepted, it waits no more: its in-progress event says so.
                 lock(&self.live)
                     .get_mut(&run.id)
-                    .map(|live| live.waiting.take());
+                    .map(Live::waits_no_more);
                 self.publish(&run.id, events);
             }
             Acceptance::Again => {}
@@ -2783,11 +2829,18 @@ impl Calcifer {
             return self.sent(machine, self.answered(&run.id, machine, link.update(id, spec)).await).map(|state| Some((state, None)));
         }
         // Its events come on the admission's answer (cl-1172): one round trip sends it and follows it.
+        let count = runs.len();
         let own = runs[at].0.clone();
         let answers = self.answered(&run.id, machine, link.admit(runs, &own, carried)).await;
         unpin(self.machines());
         match answers {
-            Ok((answers, events)) => self.sent(machine, answers.into_iter().nth(at).expect("an answer a run")).map(|state| Some((state, events))),
+            Ok((answers, events)) => {
+                let got = answers.len();
+                let answer = answers.into_iter().nth(at).ok_or_else(|| {
+                    Stop::Unanswered(format!("the machine answered {got} runs of {count} sent"))
+                })?;
+                self.sent(machine, answer).map(|state| Some((state, events)))
+            }
             Err(error) => self.sent(machine, Err(error)).map(|state| Some((state, None))),
         }
     }
@@ -2950,7 +3003,7 @@ impl Calcifer {
                         batch.logs.push((frame.at_ms, "stage".into(), format!("{reason}, {left}")));
                     }
                     // Said typed too, from this frame alone: how many GPUs and its machine's time for them (cl-1247).
-                    self.waits(id, format!("{reason}, {left}"), Some(::api::calcifer::GpuWait { width: gpu.width, left_ms: gpu.left_ms }));
+                    self.waits(id, format!("{reason}, {left}"), WaitKind::Gpus, Some(::api::calcifer::GpuWait { width: gpu.width, left_ms: gpu.left_ms }));
                     // A wait its machine can't time leaves its time left not known: never the 0 s of a first phase held (cl-1247).
                     if let Some(clock) = lock(&self.live).get_mut(id).and_then(|live| live.clock.as_mut()) {
                         clock.waits_for_gpus(gpu.left_ms > 0);

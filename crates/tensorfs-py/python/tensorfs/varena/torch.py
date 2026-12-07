@@ -1,6 +1,6 @@
 """Whole-process Torch working allocator. Install before CUDA initialization in the executor child.
 
-Capture with this module's graph/replay owners. A raw torch.cuda.graph supplies none of the
+Capture with this module's graph/replay owners; `launching` holds a captured graph's pool around any other launch of it. A raw torch.cuda.graph supplies none of the
 lifetime signals the allocator needs, so its capture is refused.
 """
 from __future__ import annotations
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from torch import Tensor, UntypedStorage, nn
     from torch import device as TorchDevice
     from torch.cuda import _POOL_HANDLE, CUDAGraph, Stream
+    from torch.multiprocessing.reductions import StorageWeakRef
 
     from ._offload import GraphsMode, Offload, Pipeline
 
@@ -204,6 +205,33 @@ def ooms(device: DeviceLike = 0) -> int:
     """`stats(device)["ooms"]` alone: the allocations varena refused on `device`, one integer read."""
     _installed()
     return _ext._varena_working_ooms(_device(device))
+
+
+def answered(device: DeviceLike = 0) -> int:
+    """Of `ooms(device)`, those refused inside `fallback`: their caller answered them another way."""
+    _installed()
+    return _ext._varena_working_answered(_device(device))
+
+
+def hosted(device: DeviceLike = 0) -> int:
+    """Allocations varena's last resort served on `device` (pinned host memory the card reads over
+    the link), one integer read: a pass whose count moved held memory a graph would need on the card."""
+    _installed()
+    return _ext._varena_working_hosted(_device(device))
+
+
+@contextmanager
+def fallback(on: bool = True) -> Iterator[None]:
+    """Allocations on this thread inside have a cheaper way out than varena's last resort, pinned
+    host memory the card reads over the link: a finer split level, a split's whole on host, a
+    library's own smaller choice, a graph that goes. A refusal then comes back to the caller, and
+    counts as answered (`answered`). An enclosing `fallback` holds inside: only `on` can set it."""
+    prior = _ext._varena_fallback(True)
+    _ext._varena_fallback(prior or on)
+    try:
+        yield
+    finally:
+        _ext._varena_fallback(prior)
 
 
 def room(device: DeviceLike = 0) -> Room:
@@ -427,6 +455,15 @@ def pool_scratch(pool: PoolId, held: Sequence[Tensor] = (), device: DeviceLike =
     _ext._varena_working_pool_scratch(_device(device), cast(PoolId, tuple(pool)), [storage.data_ptr() for storage, _ in storages.values()])
 
 
+def pool_capture_live(pool: PoolId, held: Sequence[Tensor] = (), device: DeviceLike = 0) -> tuple[int, int]:
+    """Live blocks and bytes born in `pool`'s latest capture outside `held` (var-039): a failed
+    or rejected capture whose count is non-zero leaked uninitialized pool tensors into external
+    state, and must fail loudly rather than corrupting later eager work."""
+    _installed()
+    ptrs = list({tensor.untyped_storage().data_ptr() for tensor in held})
+    return _ext._varena_working_pool_capture_live(_device(device), cast(PoolId, tuple(pool)), ptrs)
+
+
 def _prime_library(device: int, stream: Stream) -> None:
     """Torch's cached cuBLAS and cuBLASLt workspaces for this thread's handle on this stream, made
     before a capture: any graph's reset drops its stream's, so every capture primes its own.
@@ -519,6 +556,14 @@ def graph(cuda_graph: CUDAGraph, *, pool: PoolId | None = None, stream: Stream |
     Other producer streams must already be joined by the caller. Native capture
     admission still refuses unrelated producers; pool preparation may allocate/wait.
     Shared-pool replay order remains the owner's contract.
+
+    The graph knows the ordinary working memory its capture's ops took (`_taking`), weakly: a launch
+    reads it again, and freed, its pages may be unmapped, so `launching` refuses then in one line where
+    the device would fault (Xid 31, var-034). Its owner holds what the graph reads, or records it
+    again (the Runtime's graphs expire when a storage they read dies). A Region's pages, a weight's,
+    are not tracked: its Binding re-pins them for each replay, and nothing here may hold them, or
+    they stay pinned for the graph's life (var-030 §9). A kernel launched outside Torch's dispatcher
+    (by pointer, through ctypes) is not seen: hold what you launch it on.
     """
     _installed()
     import torch
@@ -543,11 +588,13 @@ def graph(cuda_graph: CUDAGraph, *, pool: PoolId | None = None, stream: Stream |
         raise
     started = False
     error = None
+    taken: dict[int, StorageWeakRef] = {}
     with torch.cuda.device(device), torch.cuda.stream(stream):
         try:
             cuda_graph.capture_begin(pool=cast("_POOL_HANDLE", pool))  # a PoolId is graph_pool_handle()'s pair
             started = True
-            yield cuda_graph
+            with _taking()(device, taken):
+                yield cuda_graph
         except BaseException as caught:
             error = caught
         finally:
@@ -584,6 +631,68 @@ def graph(cuda_graph: CUDAGraph, *, pool: PoolId | None = None, stream: Stream |
             raise torch.OutOfMemoryError(detail) from error
         raise error.with_traceback(error.__traceback__)
     cuda_graph._varena_owner = (_owner, device, cast(PoolId, tuple(pool)))  # type: ignore[attr-defined]  # marks a graph varena captured
+    cuda_graph._varena_operands = list(taken.values())  # type: ignore[attr-defined]  # what its replays read (`_taking`)
+    try:  # a raw `graph.replay()` is `replay`'s: its pool mapped back and what it reads checked
+        cuda_graph.__class__ = _replayed(cast(type, type(cuda_graph)))
+    except TypeError:  # a graph class whose layout refuses it: `launching` alone checks
+        pass
+
+
+@functools.cache
+def _taking() -> type:
+    """The dispatch mode a capture runs under (`graph`): each CUDA storage its ops take that is a live
+    block of ordinary working memory, into `taken`. A graph pool's blocks (its own, made in the
+    capture) and a Region's pages are not taken. Made once: a class made per capture lives until the
+    cycle collector runs, and with it what it holds (cr-333)."""
+    import torch
+    from torch.multiprocessing.reductions import StorageWeakRef
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from torch.utils._pytree import tree_leaves
+
+    tensor = torch.Tensor
+
+    class Taking(TorchDispatchMode):
+        def __init__(self, device: int, taken: dict[int, StorageWeakRef]) -> None:
+            super().__init__()  # type: ignore[no-untyped-call]  # TorchDispatchMode's __init__ is unannotated
+            self.device, self.taken, self.asked = device, taken, set[int]()
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
+            kwargs = kwargs or {}
+            fresh: dict[int, UntypedStorage] = {}
+            for value in tree_leaves((args, kwargs)):
+                if not isinstance(value, tensor) or not value.is_cuda:
+                    continue
+                try:
+                    storage = value.untyped_storage()
+                    ptr = storage.data_ptr()
+                except (RuntimeError, NotImplementedError):  # a wrapper with no storage
+                    continue
+                if ptr and ptr not in self.asked:
+                    self.asked.add(ptr)
+                    fresh[ptr] = storage
+            if fresh:
+                for ptr in _ext._varena_working_eager_blocks(self.device, list(fresh)):
+                    self.taken[ptr] = StorageWeakRef(fresh[ptr])
+            return func(*args, **kwargs)
+
+    return Taking
+
+
+@functools.cache
+def _replayed(base: type) -> type:
+    """`base` whose `replay` is this module's `replay`: a raw `graph.replay()` maps its pool back
+    and checks what it reads (`launching`). `replay` launches `_varena_base`'s."""
+    if getattr(base, "_varena_base", None) is not None:
+        return base
+
+    class Replayed(base):  # type: ignore[misc]
+        _varena_base = base
+
+        def replay(self) -> None:
+            replay(self)
+
+    Replayed.__name__ = Replayed.__qualname__ = base.__name__
+    return Replayed
 
 
 @contextmanager
@@ -596,29 +705,41 @@ def replay_scope(device: int) -> Iterator[None]:
         guard.close()
 
 
-def replay(cuda_graph: CUDAGraph, *, stream: Stream | None = None) -> None:
-    """Replay an owned graph and retain its pool through completion on the selected stream.
-    A scratch pool's contents are undefined between replays: copy every input in first."""
+@contextmanager
+def launching(cuda_graph: CUDAGraph, *, stream: Stream | None = None) -> Iterator[Stream]:
+    """The pool of a graph `graph` captured, mapped and held for the block's launches on `stream`
+    (yielded, and current in the block) of any executable that runs it: its own replay, or a
+    larger graph holding its clone. Released once `stream` has passed those launches."""
     _installed()
     import torch
 
     owner, device, pool = cuda_graph._varena_owner  # type: ignore[attr-defined]  # set by graph(); a graph it didn't capture raises here
     if owner != _owner:
-        raise RuntimeError("a CUDA graph cannot be replayed after fork")
+        raise RuntimeError("a CUDA graph cannot be launched after fork")
     stream = torch.cuda.current_stream(device) if stream is None else stream
     if _device(stream.device) != device:
-        raise ValueError("replay stream belongs to a different device")
+        raise ValueError("launch stream belongs to a different device")
+    if dead := sum(ref.expired() for ref in getattr(cuda_graph, "_varena_operands", ())):  # any launch reads them (var-034)
+        raise RuntimeError(f"a tensor this CUDA graph reads was freed ({dead} of the working-memory storages its capture took): "
+                           "hold its inputs as long as the graph replays, or record it again")
     prepare_pool(pool, 0, device)
     _ext._varena_working_pool_retain(device, pool)
     try:
         with torch.cuda.device(device), torch.cuda.stream(stream):
             try:
-                cuda_graph.replay()
+                yield stream
             finally:
-                # End hooks may raise or reset the graph after launch. Our reference survives both.
+                # A launch's end hooks may raise or reset the graph. Our reference survives both.
                 _ext._varena_working_pool_record_stream(device, pool, stream.cuda_stream, False)
     finally:
         _ext._varena_working_pool_release(device, pool)
+
+
+def replay(cuda_graph: CUDAGraph, *, stream: Stream | None = None) -> None:
+    """Replay an owned graph, its pool held through completion on the selected stream (`launching`).
+    A scratch pool's contents are undefined between replays: copy every input in first."""
+    with launching(cuda_graph, stream=stream):
+        getattr(type(cuda_graph), "_varena_base", type(cuda_graph)).replay(cuda_graph)  # the graph's own, not `_replayed`'s
 
 
 def offload(model_or_pipeline: nn.Module | Pipeline, device: DeviceLike = 0, *, graphs: GraphsMode = "auto") -> Offload:

@@ -31,7 +31,7 @@ use std::{
 mod model_folder;
 mod read;
 mod sent;
-pub(crate) use read::{actor_id, retention_owner, wordless_terminal, Log, OutputSnapshot};
+pub(crate) use read::{actor_id, Log, OutputSnapshot};
 pub(crate) use sent::{choices, identity, identity_value, resume, resume_private};
 
 pub(crate) enum Source {
@@ -98,8 +98,6 @@ pub(crate) struct Spec {
     pub application: String,
     /// The spec's identity (its access excluded): a resubmitted id must carry the same.
     pub digest: String,
-    /// The same request with a retired option in its historical digest.
-    pub legacy_digest: Option<String>,
     /// The spec as sent less its access, kept in the journal while it prepares so a restart
     /// prepares it again; empty for a child run.
     pub journaled: Vec<u8>,
@@ -144,8 +142,9 @@ pub(crate) struct RunContext {
     pub(crate) models: Vec<stored::ModelChoice>,
     /// What its weights come under before its call's executor reads them (`Fetch::ahead`).
     pub(crate) ahead: Option<Arc<crate::access::Fetch>>,
-    /// An orchestrator's guesses at what its calls read (`fetch_internal`), until its first call
-    /// wants its own.
+    /// Its guesses at what its calls read, come beside its own weights (`fetch_internal`, cl-1281), until its first call wants its own.
+    pub(crate) calls: Option<Arc<crate::access::Fetch>>,
+    /// The same of one that loads no model itself, which has them under `ahead`.
     pub(crate) guessing: Option<std::sync::Weak<crate::access::Fetch>>,
     /// What its function's rules say this request doesn't need (cl-1103): each such model slot's checkpoint and components with
     /// its parameter, and each such function it calls. A read or a call of one is its rule's miss, said on the run.
@@ -207,7 +206,7 @@ fn addressed(parameter: &str, package: &str, interface: &Value) -> Option<String
         .then(|| path.to_string())
 }
 
-/// The functions that construct a model and that `entrypoint` of `installation`, loading none itself, calls (`needs::callees`): its
+/// The functions that construct a model and that `entrypoint` of `installation` calls (`needs::callees`): its
 /// own, and those of the other packages of its environment it calls (`callees`, cl-1123); none that its rules say the request doesn't
 /// call (`uncalled`, cl-1103).
 fn internal_models(installation: &Installation, callees: &[crate::catalog::Callee], entrypoint: &str, uncalled: &BTreeSet<String>)
@@ -372,7 +371,8 @@ pub(crate) fn upload(
 impl Runs {
     /// Run `id`'s place in this machine's install and download lines (cl-905), `rank` within it: a
     /// started run's call first, then each root in job order (its acceptance, as its GPU work
-    /// queues); a project's fetch ahead behind every run, as the job it prepares will be.
+    /// queues); a project's fetch ahead behind every run, as the job it prepares will be; a prepare
+    /// item behind those, where its list has it (`ahead::place`).
     fn order(&self, id: &str, spec: &Spec, rank: u32) -> u64 {
         self.place(id, fetches_ahead(spec), rank)
     }
@@ -382,8 +382,9 @@ impl Runs {
         use crate::origin::priority;
         match self.service.engine.get(id) {
             Ok(record) if !record.invocation.parent.is_empty() => priority::next(call_order(&record), rank),
-            Ok(record) if ahead && self.service.engine.caller_id(id).starts_with(crate::ahead::PREPARE) => {
-                priority::prepare(record.root_seq(), rank)
+            // A caller's guess goes at its item's place in its list, not at its run's acceptance (cl-1278).
+            Ok(_) if ahead && crate::ahead::guess(&self.service.engine.caller_id(id)) => {
+                priority::prepare(crate::ahead::place(&self.service.engine.caller_id(id)), false, rank)
             }
             Ok(record) if ahead => priority::ahead(record.root_seq(), rank),
             Ok(record) => priority::next(record.root_seq(), rank),
@@ -395,7 +396,7 @@ impl Runs {
         // A caller's guess resolves ahead of every guess's weights, still behind every run (cl-1104): what a changed guess reads is
         // known at once, never once the guess before it has fetched all it wanted, and what that one wanted alone ends (`ahead::put`).
         let order = match fetches_ahead(spec) && crate::ahead::guess(&self.service.engine.caller_id(id)) {
-            true => crate::origin::priority::prepare(0, 0),
+            true => crate::origin::priority::prepare(0, false, 0),
             false => self.order(id, spec, 0),
         };
         Asker { owner: spec.owner.clone(), providers: spec.providers.clone(), gpus: spec.gpus, order }
@@ -406,11 +407,12 @@ impl Runs {
     /// (`published::predicted`), each at once, in its package's order. Another package's function (`<distribution>/<function>`,
     /// cl-1123) resolves as its child run will: in the App of `callees`, its environment's, that holds it, with the choices addressed
     /// to its slots and its own default lane (`child_spec`). A called function that doesn't resolve is left out, said; its own is the
-    /// run's refusal.
+    /// run's refusal. `own`: its own function's plan, when its preparation made one (cl-1281: one with slots that calls others).
     #[allow(clippy::too_many_arguments)]
     fn needs(
         &self, id: &str, installation: &Installation, callees: &[crate::catalog::Callee], hub: Option<hub::Source>, asker: &Asker,
-        entrypoint: &str, wants: &needs::Wants, (models, lane): (&[stored::ModelChoice], &str), observe: Option<&Report>, stop: Option<&Stop>,
+        entrypoint: &str, wants: &needs::Wants, (models, lane): (&[stored::ModelChoice], &str), own: Option<&Plan>, observe: Option<&Report>,
+        stop: Option<&Stop>,
     ) -> Result<crate::access::Needs, Refused> {
         let predicted = |named: &str| -> Result<Option<Plan>, Refused> {
             let (held, function, own, lane) = match named.split_once('/') {
@@ -434,7 +436,10 @@ impl Runs {
         let functions = wants.functions();
         let private = crate::private_io::current();
         let each: Vec<_> = std::thread::scope(|scope| {
-            let each: Vec<_> = functions.iter().map(|function| scope.spawn(|| crate::private_io::within(private.clone(), || predicted(function)))).collect();
+            let each: Vec<_> = functions.iter().map(|function| scope.spawn(|| match own.filter(|_| *function == entrypoint) {
+                Some(plan) => Ok(Some(plan.clone())),
+                None => crate::private_io::within(private.clone(), || predicted(function)),
+            })).collect();
             each.into_iter().map(|read| read.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
         });
         // Each plan by the package it is of (none: its own), as a slot names it.
@@ -451,16 +456,16 @@ impl Runs {
         }
         let selected = |slot: &str| {
             let (package, path) = slot.split_once('/').map_or((None, slot), |(distribution, path)| (Some(distribution), path));
-            plans.iter().filter(|(of, _)| *of == package).find_map(|(_, plan)| plan.selected(path))
+            plans.iter().filter(|(of, _)| *of == package).find_map(|(_, plan)| plan.reads(path))
         };
         Ok(crate::access::Needs::of(needs::resolved(wants, selected)))
     }
 
     /// The run this id already names, if its spec is `digest`; another spec is a conflict.
-    pub(crate) fn existing(&self, actor: &str, id: &str, digest: &str, legacy_digest: Option<&str>) -> Result<Option<Execution>, Refused> {
+    pub(crate) fn existing(&self, actor: &str, id: &str, digest: &str) -> Result<Option<Execution>, Refused> {
         match self.service.engine.get_public(Some(actor), id) {
             Ok(run) if run.canceled_before_acceptance && run.state == crate::journal::State::Canceled => Ok(Some(run)),
-            Ok(run) if run.submission.as_ref().is_some_and(|s| s.invocation_digest == digest || Some(s.invocation_digest.as_str()) == legacy_digest) => Ok(Some(run)),
+            Ok(run) if run.submission.as_ref().is_some_and(|s| s.invocation_digest == digest) => Ok(Some(run)),
             Ok(_) => Err(refused("run_id_conflict", "this run id already names another run spec")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
@@ -510,7 +515,7 @@ impl Runs {
                 invocation: std::mem::take(&mut **invocation),
                 objects: references,
                 // Nor is it kept for a restart: its list is sent again, and the start forgets it (`Journal::forget_lists`).
-                spec: if crate::ahead::item(id) { &[] } else { spec.journaled.as_slice() },
+                spec: if crate::ahead::hidden(id) { &[] } else { spec.journaled.as_slice() },
             })
             .collect();
         let accepted = self.service.engine.accept_runs(actor, accepting, synced)?;
@@ -533,7 +538,7 @@ impl Runs {
     /// New run `id` as the journal takes it, and the objects it takes custody of, under the
     /// caller's custody guard; or the run the id already names with this spec.
     fn draft(&self, actor: &str, id: &str, spec: &Spec) -> Result<Drafted, Refused> {
-        if let Some(run) = self.existing(actor, id, &spec.digest, spec.legacy_digest.as_deref())? {
+        if let Some(run) = self.existing(actor, id, &spec.digest)? {
             return Ok(Drafted::Held(Box::new(run)));
         }
         if !spec.input.is_object() {
@@ -604,7 +609,7 @@ impl Runs {
             module: String::new(),
             entrypoint: spec.entrypoint.clone(),
             // A list item's request stays in memory (cl-1123): it comes with no project's scope, and a draft is the project's.
-            input: match crate::ahead::item(id) {
+            input: match crate::ahead::hidden(id) {
                 true => serde_json::Value::Object(Default::default()),
                 false => spec.input.clone(),
             },
@@ -615,8 +620,7 @@ impl Runs {
             inputs: spec.inputs.clone(),
             parent: spec.parent.clone(),
             prepares: spec.warm || spec.remove,
-            // A guess, or one run as if it were sent (cl-1123 D): no job until a call adopts it.
-            background: crate::ahead::guess(id) || crate::ahead::speculative(id),
+            background: crate::ahead::guess(id),
             ..Default::default() // root and family: stamped at acceptance
         };
         Ok(Drafted::New(Box::new(draft), references))
@@ -634,8 +638,7 @@ impl Runs {
                 Err(_) => return 0,
             },
         };
-        let open = crate::estimate::chooses(&root) && !root.invocation.background
-            && self.service.pool().is_some_and(|pool| pool.open(root.root_seq()));
+        let open = crate::estimate::chooses(&root) && self.service.pool().is_some_and(|pool| pool.open(root.root_seq()));
         if open { 0 } else { root.width }
     }
 
@@ -667,7 +670,7 @@ impl Runs {
             };
             this.local.prepared(&run);
             // A list's item that ended wants nothing more: what its list dropped for it ends too (`ahead::put`).
-            crate::ahead::lined(&this, &this.service.engine.caller_id(&run));
+            crate::ahead::ended(&this, &this.service.engine.caller_id(&run));
             if let Err(error) = ended {
                 crate::private_io::warning(&this.service.engine, &run, format_args!("preparation: {error}"));
             }
@@ -1184,7 +1187,7 @@ impl Runs {
                 });
                 // A list item whose caller said its interface: its slots resolve, and its needs come, while its code installs
                 // (cl-1123: one after the other, a package's first plan here took 2 s, its describe 0.5 s of it).
-                let read = (early.is_none() && !install_only && crate::ahead::item(&caller)).then(|| crate::ahead::interface(&caller)).flatten();
+                let read = (early.is_none() && !install_only && crate::ahead::hidden(&caller)).then(|| crate::ahead::interface(&caller)).flatten();
                 let (installed, ahead) = std::thread::scope(|scope| {
                     // In the run's project, as this thread is.
                     let (private, spec, stop, hub) = (crate::private_io::current(), &spec, &stoppable.stop, hub.clone());
@@ -1243,12 +1246,30 @@ impl Runs {
         for (name, why) in &ruled.unanswered {
             self.warn(id, "needs_rule_unanswered", &format!("{name}: its needs rule gives no answer for this request ({why}), so it is fetched as if it had none."));
         }
+        // Its size by its function's own variables (cl-1286): what its time here is kept under. One that gives none is left out, said once.
+        if let (false, Some(entry)) = (spec.warm, api::interface::entrypoint(&interface, &spec.entrypoint)) {
+            let cost = needs::Cost::of(entry, &spec.input);
+            if let Some(fault) = cost.faults.first() {
+                self.warn(id, "estimate_invalid", &format!("its estimate can't be read ({fault}), so it is sized and timed as if it declared none."));
+            }
+            for (name, why) in &cost.size_unanswered {
+                self.warn(id, "size_unanswered", &format!("its size variable {name} gives no value for this request ({why}), so its time leaves it out."));
+            }
+            if cost.sized() {
+                if let Err(error) = self.service.engine.size(id, cost.size) {
+                    tracing::warn!("run {id}: its size: {error}");
+                }
+            }
+        }
         let wants = wants_of(&interface, &generation.record.callees, &spec);
         // A list item's plan, said: which of its request's fields its rules read, and what they made of them (cl-1123).
-        if crate::ahead::item(&caller) {
+        if crate::ahead::hidden(&caller) {
             let fields: Vec<&String> = spec.input.as_object().map(|input| input.keys().collect()).unwrap_or_default();
+            let loras: Vec<String> = (spec.models.iter())
+                .flat_map(|choice| choice.adapters.iter().map(move |lora| format!("{} on {}", if lora.source.is_empty() { &lora.model } else { &lora.source }, choice.parameter)))
+                .collect();
             tracing::info!(
-                "{caller}: its request ({} fields: {fields:?}); its rules hold for {:?}, not for {:?}, give no answer for {:?}; it needs {:?}, what all of {:?} read, extras {:?}; planned in {} ms, its code ready in {installed_ms} ms",
+                "{caller}: its request ({} fields: {fields:?}); its rules hold for {:?}, not for {:?}, give no answer for {:?}; it needs {:?}, what all of {:?} read, extras {:?}, with its LoRAs {loras:?}; planned in {} ms, its code ready in {installed_ms} ms",
                 fields.len(), ruled.needed, ruled.unneeded, ruled.unanswered, wants.needed, wants.either, wants.extras, planning.elapsed().as_millis()
             );
         }
@@ -1263,7 +1284,7 @@ impl Runs {
         // A call's weights come from here on, in the Start pass's order, until its executor
         // asks for them itself; its import-only parent starts now unless it already did. A
         // child's are a started run's, ahead of every queued run's (cl-804).
-        let mut ahead = None;
+        let (mut ahead, mut calls) = (None, None);
         if let (false, Some(pool)) = (spec.warm, self.service.pool()) {
             ahead = plan.as_ref().map(|plan| {
                 let order = self.service.engine.get(id).map_or(u64::MAX, |record| match record.invocation.parent.is_empty() {
@@ -1300,18 +1321,18 @@ impl Runs {
                 fetch.hold(resolved);
                 fetch
             });
-            // An orchestrator's functions' weights come while it starts and imports (cl-905), if not already. Another package's it
+            // The weights of the functions a root calls come while it starts and imports (cl-905), if not already. Another package's it
             // calls (cl-1123) only its environment holds: what came before its install, its static reading's, is walked again with them.
             let callees = &generation.record.callees;
-            let internal = match (plan.is_none(), spec.parent.is_empty()) {
-                (true, true) => internal_models(&installation, callees, &spec.entrypoint, &ruled.unneeded).unwrap_or_default(),
-                _ => vec![],
+            let internal = match spec.parent.is_empty() {
+                true => internal_models(&installation, callees, &spec.entrypoint, &ruled.unneeded).unwrap_or_default(),
+                false => vec![],
             };
             if !internal.is_empty() {
-                ahead = Some(match early.take() {
+                let fetch = match early.take() {
                     Some(before) if !internal.iter().any(|function| function.contains('/')) => before,
                     before => {
-                        let fetch = self.fetch_internal(id, &installation, callees, hub.clone(), &spec);
+                        let fetch = self.fetch_internal(id, &installation, callees, hub.clone(), &spec, plan.as_ref());
                         // It goes on until the call ends, unlisted: this fetch lists what the run waits on.
                         if let Some(before) = &before {
                             before.unlist();
@@ -1319,10 +1340,15 @@ impl Runs {
                         fetch.replaces(before);
                         fetch
                     }
-                });
+                };
+                // One with weights of its own keeps them under `ahead`, which its call waits on (cl-1281).
+                match plan.is_some() {
+                    true => calls = Some(fetch),
+                    false => ahead = Some(fetch),
+                }
             }
             // A call wants what it reads now: its caller's guesses at it end, and their room is free.
-            let caller = self.contexts.lock().unwrap().get(&spec.parent).and_then(|context| context.guessing.as_ref()?.upgrade());
+            let caller = self.contexts.lock().unwrap().get(&spec.parent).and_then(|context| context.calls.clone().or_else(|| context.guessing.as_ref()?.upgrade()));
             if let Some(guesses) = caller {
                 guesses.drop_guessed();
                 guesses.unlist();
@@ -1399,11 +1425,11 @@ impl Runs {
             // costs bytes, never room, as nothing is evicted for it. An on-demand model comes when a stage reads it (cl-804).
             let reads = match &plan {
                 _ if install_only => crate::access::Needs::default(),
-                Some(plan) => plan.needs(&wants),
-                None => {
+                Some(plan) if wants.functions().iter().all(|function| *function == spec.entrypoint) => plan.needs(&wants),
+                own => {
                     let observer: Report = observe.clone();
                     let chosen = (spec.models.as_slice(), spec.lane.as_str());
-                    self.needs(id, &installation, &generation.record.callees, hub.clone(), &self.asker(id, &spec), &spec.entrypoint, &wants, chosen, Some(&observer), Some(&stoppable.stop))?
+                    self.needs(id, &installation, &generation.record.callees, hub.clone(), &self.asker(id, &spec), &spec.entrypoint, &wants, chosen, own.as_ref(), Some(&observer), Some(&stoppable.stop))?
                 }
             };
             let mut moved = tensorfs::fetch::Landed::default();
@@ -1435,7 +1461,7 @@ impl Runs {
             }
             // A predicted request's weights are here: its machine loads it as its call would, once a GPU is idle (cl-1123), the
             // on-demand models its rules say its request reads built ahead too.
-            if let (true, Some(plan), Some(pool)) = (crate::ahead::item(&caller), plan, self.service.pool()) {
+            if let (true, Some(plan), Some(pool)) = (crate::ahead::hidden(&caller), plan, self.service.pool()) {
                 let build = (plan.slots.iter())
                     .filter(|slot| slot.on_demand && wants.needed.contains(&slot.binding.model_binding_path))
                     .map(|slot| slot.binding.model_parameter_name.clone())
@@ -1514,14 +1540,16 @@ impl Runs {
                 models: spec.models.clone(),
                 guessing: ahead.as_ref().filter(|_| plan.is_none()).map(Arc::downgrade),
                 ahead,
+                calls,
                 unneeded: (plan.iter().flat_map(|plan| &plan.slots))
                     .filter(|slot| ruled.unneeded.contains(&slot.binding.model_parameter_name))
                     .map(|slot| (slot.binding.snapshot.clone(), slot.binding.components.clone(), slot.binding.model_parameter_name.clone()))
                     .collect(),
-                uncalled: match &plan {
-                    Some(_) => BTreeSet::new(),
-                    None => ruled.unneeded.clone(),
-                },
+                // A rule's name that is no slot of its own names a function it calls.
+                uncalled: (ruled.unneeded.iter())
+                    .filter(|name| !api::interface::models(entry).iter().any(|slot| api::interface::slot_path(slot).is_some_and(|path| path.rsplit_once(".models.").is_some_and(|(_, parameter)| parameter == name.as_str()))))
+                    .cloned()
+                    .collect(),
             };
             self.contexts.lock().unwrap().insert(id.into(), context);
         }
@@ -1560,6 +1588,8 @@ impl Runs {
     fn download(&self, hub: Option<hub::Source>, reads: &crate::access::Needs, order: (&dyn Fn(u32) -> u64, &dyn Fn(u32) -> u64),
         room: impl FnOnce(u64) -> Result<(), Refused>, stoppable: &Stoppable, id: &str, wanted: &dyn Fn()) -> Result<tensorfs::fetch::Landed, Refused> {
         let fetch = crate::access::Fetch::new(self.publisher.machine().clone(), hub, u64::MAX);
+        let (engine, caller) = (&self.service.engine, self.service.engine.caller_id(id));
+        crate::ahead::lines(&caller, &fetch, reads);
         let free = match reads.extras.is_empty() {
             true => 0,
             false => crate::reclaim::Disk::measure(self.publisher.store().root())?.free(),
@@ -1571,7 +1601,6 @@ impl Runs {
                 crate::private_io::warning(&self.service.engine, id, format_args!("{note} ({error})"));
             }
         }
-        let (engine, caller) = (&self.service.engine, self.service.engine.caller_id(id));
         // The machine's download of each repository it needs, waited on by its run (cl-1205): its run says so, never their bytes.
         let waits = lined.waits(self.publisher.machine(), &caller);
         let report = |done: u64, total: u64| {
@@ -1610,12 +1639,13 @@ impl Runs {
     }
 
     /// A guess of run `id`'s (`priority::guess`), `rank` within it: behind every run's sure needs, in job order. A caller's guess
-    /// (a prepare item) has no sure need: all it fetches goes behind every run's guesses too (cl-1104).
+    /// (a prepare item) has no sure need: all it fetches goes behind every run's guesses too (cl-1104), its extras behind what
+    /// every item of the lists needs (cl-1278).
     fn order_guess(&self, id: &str, rank: u32) -> u64 {
-        let seq = self.service.engine.get(id).map_or(u64::MAX, |record| record.root_seq());
-        match crate::ahead::guess(&self.service.engine.caller_id(id)) {
-            true => crate::origin::priority::prepare(seq, rank),
-            false => crate::origin::priority::guess(seq, rank),
+        let caller = self.service.engine.caller_id(id);
+        match crate::ahead::guess(&caller) {
+            true => crate::origin::priority::prepare(crate::ahead::place(&caller), true, rank),
+            false => crate::origin::priority::guess(self.service.engine.get(id).map_or(u64::MAX, |record| record.root_seq()), rank),
         }
     }
 
@@ -1633,7 +1663,7 @@ impl Runs {
         let asker = self.asker(id, spec);
         let fetch = crate::access::Fetch::new(self.publisher.machine().clone(), hub.clone(), u64::MAX);
         let wanted = (|| -> Result<(), Refused> {
-            let reads = self.needs(id, &installation, &[], hub, &asker, &spec.entrypoint, &wants_of(&read, &[], spec), (&spec.models, &spec.lane), None, Some(stop))?;
+            let reads = self.needs(id, &installation, &[], hub, &asker, &spec.entrypoint, &wants_of(&read, &[], spec), (&spec.models, &spec.lane), None, None, Some(stop))?;
             self.want_reads(id, fetches_ahead(spec), &fetch, &reads, true)
         })();
         let caller = self.service.engine.caller_id(id);
@@ -1667,7 +1697,7 @@ impl Runs {
             let interface: Value = serde_json::from_slice(&installation.interface)
                 .map_err(|_| refused("package_interface_invalid", "held interface is corrupt"))?;
             // Its static reading: other packages' functions come once its environment, which holds them, is built (`fetch_internal`).
-            let reads = self.needs(id, &installation, &[], hub, &asker, &spec.entrypoint, &wants_of(&interface, &[], spec), (&spec.models, &spec.lane), None, Some(stop))?;
+            let reads = self.needs(id, &installation, &[], hub, &asker, &spec.entrypoint, &wants_of(&interface, &[], spec), (&spec.models, &spec.lane), None, None, Some(stop))?;
             self.want_reads(id, fetches_ahead(spec), &fetch, &reads, true)
         })();
         match wanted {
@@ -1694,6 +1724,7 @@ impl Runs {
             crate::ahead::needs(self.publisher.store(), &caller, &reads.needed);
             self.record_reads(id, None, &reads.needed);
         }
+        crate::ahead::lines(&caller, fetch, reads);
         let free = crate::reclaim::Disk::measure(self.publisher.store().root())?.free();
         let lined = fetch.lined(reads, &|rank| self.place(id, ahead, rank), &|rank| self.order_guess(id, rank), free)?;
         // What another download under way has taken its room for already isn't asked again (cl-1256).
@@ -1715,19 +1746,19 @@ impl Runs {
         fetch.hint(lined, listed.then_some(caller.as_str())).map_err(Refused::from)
     }
 
-    /// A root that loads no model itself (an orchestrator) gets the weights of the functions it calls on the way while it starts
-    /// and imports (cl-905), its own package's and those of the others its environment holds (`callees`, cl-1123: Orbit's H3): what
-    /// they all read at its place in the download line, then each one's own as a guess, while it fits beside what comes first.
-    /// Nothing waits on them; they end with its call, or its cancel.
+    /// A root gets the weights of the functions it calls on the way while it starts and imports (cl-905), its own package's and
+    /// those of the others its environment holds (`callees`, cl-1123: Orbit's H3): what they all read at its place in the download
+    /// line, then each one's own as a guess, while it fits beside what comes first. Nothing waits on them; they end with its call,
+    /// or its cancel. `own`: its own plan, when it loads models too.
     fn fetch_internal(self: &Arc<Self>, id: &str, installation: &Installation, callees: &[crate::catalog::Callee], hub: Option<hub::Source>,
-        spec: &Spec) -> Arc<crate::access::Fetch> {
+        spec: &Spec, own: Option<&Plan>) -> Arc<crate::access::Fetch> {
         let fetch = crate::access::Fetch::new(self.publisher.machine().clone(), hub.clone(), u64::MAX);
         let (runs, held, id, asker) = (self.clone(), fetch.clone(), id.to_string(), self.asker(id, spec));
         let (installation, models, lane, entrypoint) = (installation.clone(), spec.models.clone(), spec.lane.clone(), spec.entrypoint.clone());
         let interface: Value = serde_json::from_slice(&installation.interface).unwrap_or_default();
-        let (private, wants, callees) = (spec.local_private.clone(), wants_of(&interface, callees, spec), callees.to_vec());
+        let (private, wants, callees, own) = (spec.local_private.clone(), wants_of(&interface, callees, spec), callees.to_vec(), own.cloned());
         let started = std::thread::Builder::new().name("internal-prefetch".into()).spawn(move || crate::private_io::within(private, || {
-            let wanted = runs.needs(&id, &installation, &callees, hub, &asker, &entrypoint, &wants, (&models, &lane), None, None)
+            let wanted = runs.needs(&id, &installation, &callees, hub, &asker, &entrypoint, &wants, (&models, &lane), own.as_ref(), None, None)
                 .and_then(|reads| runs.want_reads(&id, false, &held, &reads, true));
             if let Err(refusal) = wanted {
                 crate::private_io::warning(&runs.service.engine, &id, format_args!("its functions' weights aren't fetched ahead: {}", refusal.message));
@@ -2073,7 +2104,7 @@ impl Runs {
         }
         let actor = parent.submission.as_ref().map(|s| s.actor.clone()).unwrap_or_default();
         // A call the same attempt made already is its run: nothing prepares.
-        if let Some(existing) = self.existing(&actor, request, intent, None)? {
+        if let Some(existing) = self.existing(&actor, request, intent)? {
             return Ok(existing);
         }
         // Its caller's rule said this request doesn't call it (cl-1103), so nothing of it came ahead: that rule's miss.
@@ -2168,7 +2199,6 @@ impl Runs {
             owner: context.owner,
             application: application.into(),
             digest: digest.into(),
-            legacy_digest: None,
             journaled: vec![],
         };
         // Both demand and prefetch overlay the call's choices on the same inherited ones. One
