@@ -481,8 +481,37 @@ fn keep_room(device: i32, protect: Protect<'_>, ask: bool) -> Result<bool> {
     if working::existing(device)?.is_none() {
         return Ok(false);
     }
+    let want = crate::gpu(device)?.driver_room();
+    keep(device, protect, ask, want)
+}
+
+/// The card's free bytes made `want` for what the driver allocates on its own, by `keep_room`'s order:
+/// as a request begins with its room (`cooperative::request_boundary`) or a plan reveals a larger
+/// learned first-run growth (`cooperative::plan_seen`). Whether anything came free.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn free_for_driver(device: i32, want: usize) -> Result<bool> {
+    if want == 0 || working::existing(device)?.is_none() {
+        return Ok(false);
+    }
+    let short = want.saturating_sub(free_now(crate::gpu(device)?)?);
+    if short == 0 {
+        return Ok(false);
+    }
+    keep(device, Protect::default(), false, short)
+}
+
+/// Evicts up to `want` additional bytes for a library or driver allocation that was just refused
+/// (`make_driver_room`): unlike `free_for_driver`, never subtracts `free_now`, because the refused
+/// allocation already needed more than whatever was free on the card. Whether anything came free.
+pub(crate) fn evict_for_driver(device: i32, want: usize) -> Result<bool> {
+    if want == 0 || working::existing(device)?.is_none() {
+        return Ok(false);
+    }
+    keep(device, Protect::default(), false, want)
+}
+
+fn keep(device: i32, protect: Protect<'_>, ask: bool, want: usize) -> Result<bool> {
     let mut sequence = Sequence::new(device, usize::MAX, Wait::No, protect, ReclaimReason::Allocator)?;
-    let want = sequence.gpu.driver_room();
     while sequence.released < want && sequence.step < ORDER.len() {
         let (step, left) = (ORDER[sequence.step], want - sequence.released);
         if step == Step::IdlePeers {
