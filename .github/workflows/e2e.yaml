@@ -1288,22 +1288,6 @@ jobs:
         with:
           name: fixture-hub
           path: ${{ runner.temp }}/fixture-hub
-      # Cache @playwright/test@1.55.0 and browser binaries across web and browser-checking shards (eliminating repeated live npm installs).
-      - id: pw-pkg
-        if: startsWith(matrix.shard, 'web') || startsWith(matrix.shard, 'commands') || startsWith(matrix.shard, 'disk-room') || startsWith(matrix.shard, 'prefetch') || startsWith(matrix.shard, 'projectdb') || startsWith(matrix.shard, 'runs') || matrix.shard == 'idle'
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/playwright
-          key: playwright-pkg-${{ runner.os }}-${{ runner.arch }}-1.55.0
-      - name: Install Playwright package (cache miss)
-        if: (startsWith(matrix.shard, 'web') || startsWith(matrix.shard, 'commands') || startsWith(matrix.shard, 'disk-room') || startsWith(matrix.shard, 'prefetch') || startsWith(matrix.shard, 'projectdb') || startsWith(matrix.shard, 'runs') || matrix.shard == 'idle') && steps.pw-pkg.outputs.cache-hit != 'true'
-        run: npm install -s --prefix "$RUNNER_TEMP/playwright" @playwright/test@1.55.0
-      - id: pw-browsers
-        if: startsWith(matrix.shard, 'web-engines') || startsWith(matrix.shard, 'web-media')
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/playwright-browsers
-          key: playwright-browsers-${{ runner.os }}-${{ runner.arch }}-1.55.0-firefox
       - name: imports suite
         env:
           PUBLISHED: ${{ inputs.published && '1' || '' }}
@@ -1378,22 +1362,6 @@ jobs:
         with:
           name: fixture-hub
           path: ${{ runner.temp }}/fixture-hub
-      # Cache @playwright/test@1.55.0 and browser binaries across web and browser-checking shards (eliminating repeated live npm installs).
-      - id: pw-pkg
-        if: startsWith(matrix.shard, 'web') || startsWith(matrix.shard, 'commands') || startsWith(matrix.shard, 'disk-room') || startsWith(matrix.shard, 'prefetch') || startsWith(matrix.shard, 'projectdb') || startsWith(matrix.shard, 'runs') || matrix.shard == 'idle'
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/playwright
-          key: playwright-pkg-${{ runner.os }}-${{ runner.arch }}-1.55.0
-      - name: Install Playwright package (cache miss)
-        if: (startsWith(matrix.shard, 'web') || startsWith(matrix.shard, 'commands') || startsWith(matrix.shard, 'disk-room') || startsWith(matrix.shard, 'prefetch') || startsWith(matrix.shard, 'projectdb') || startsWith(matrix.shard, 'runs') || matrix.shard == 'idle') && steps.pw-pkg.outputs.cache-hit != 'true'
-        run: npm install -s --prefix "$RUNNER_TEMP/playwright" @playwright/test@1.55.0
-      - id: pw-browsers
-        if: startsWith(matrix.shard, 'web-engines') || startsWith(matrix.shard, 'web-media')
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/playwright-browsers
-          key: playwright-browsers-${{ runner.os }}-${{ runner.arch }}-1.55.0-firefox
       # The locked wheels every package's environment takes (CPU torch included), by the locks that name them.
       - uses: actions/cache@v4
         with:
