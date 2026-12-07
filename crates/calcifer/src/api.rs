@@ -981,9 +981,11 @@ impl Follow {
             }
             if self.inert { return None; }
             // An ended run's stream waits only for its outputs to land (or a store it cannot read).
-            let owed = self.store().and_then(|store| store.outputs_to_export(self.id.as_str()));
-            if self.ended && !owed.is_ok_and(|outputs| !outputs.is_empty()) {
-                return None;
+            if self.ended {
+                let owed = self.store().and_then(|store| store.outputs_to_export(self.id.as_str()));
+                if !owed.is_ok_and(|outputs| !outputs.is_empty()) {
+                    return None;
+                }
             }
             tokio::select! {
                 received = self.tail.recv() => match received {
