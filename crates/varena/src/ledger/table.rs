@@ -12,7 +12,7 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::fd::{IntoRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::time::{Duration, Instant};
@@ -154,22 +154,42 @@ pub fn grew_first(uuid: &[u8; 16], work: u64, bytes: u64) -> io::Result<()> {
 }
 
 fn learned(kind: &str, uuid: &[u8; 16], key: u64) -> Option<u64> {
-    fs::read_to_string(learned_path(kind, uuid, key).ok()?).ok()?.trim().parse().ok()
+    let dir = private("/var/tmp").ok()?;
+    learned_in(&dir, kind, uuid, key)
+}
+
+fn learned_in(dir: &Path, kind: &str, uuid: &[u8; 16], key: u64) -> Option<u64> {
+    fs::read_to_string(learned_path_in(dir, kind, uuid, key)).ok()?.trim().parse().ok()
+}
+
+fn staged_path(path: &Path) -> PathBuf {
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = STAGE_SEQ.fetch_add(1, Relaxed);
+    path.with_extension(format!("{}-{seq}", std::process::id()))
 }
 
 fn learn(kind: &str, uuid: &[u8; 16], key: u64, bytes: u64) -> io::Result<()> {
-    if learned(kind, uuid, key).is_some_and(|most| most >= bytes) {
-        return Ok(());
-    }
-    let path = learned_path(kind, uuid, key)?;
-    let staged = path.with_extension(format!("{}", std::process::id()));
-    fs::write(&staged, bytes.to_string())?;
-    fs::rename(&staged, &path)
+    let dir = private("/var/tmp")?;
+    learn_in(&dir, kind, uuid, key, bytes)
 }
 
-fn learned_path(kind: &str, uuid: &[u8; 16], key: u64) -> io::Result<PathBuf> {
+fn learn_in(dir: &Path, kind: &str, uuid: &[u8; 16], key: u64, bytes: u64) -> io::Result<()> {
+    if learned_in(dir, kind, uuid, key).is_some_and(|most| most >= bytes) {
+        return Ok(());
+    }
+    let path = learned_path_in(dir, kind, uuid, key);
+    let staged = staged_path(&path);
+    fs::write(&staged, bytes.to_string())?;
+    if let Err(error) = fs::rename(&staged, &path) {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn learned_path_in(dir: &Path, kind: &str, uuid: &[u8; 16], key: u64) -> PathBuf {
     let name: String = uuid.iter().map(|byte| format!("{byte:02x}")).collect();
-    Ok(private("/var/tmp")?.join(format!("{kind}-{name}-{key:016x}")))
+    dir.join(format!("{kind}-{name}-{key:016x}"))
 }
 
 /// A `GPU-…` or `MIG-…` name's 16 bytes, as CUDA reports them.
@@ -245,7 +265,8 @@ impl Table {
     }
     /// Another description holds this byte. A failed check counts as held: never bury on doubt.
     fn held_elsewhere(&self, byte: usize) -> bool {
-        self.lock_command(libc::F_OFD_GETLK, libc::F_WRLCK, byte).is_ok_and(|kind| kind != libc::F_UNLCK as i16)
+        self.lock_command(libc::F_OFD_GETLK, libc::F_WRLCK, byte)
+            .map_or(true, |kind| kind != libc::F_UNLCK as i16)
     }
 
     /// Take a free or dead row. None when the table is full: this process then only asks nobody.
@@ -647,6 +668,7 @@ fn arm_fork_hooks() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
 
     #[test]
     fn parse_uuid_accepts_gpu_and_mig() {
@@ -668,5 +690,107 @@ mod tests {
     #[test]
     fn page_fits_single_os_page() {
         assert!(size_of::<Page>() <= PAGE);
+    }
+
+    fn dummy_table(fd: RawFd) -> Table {
+        // SAFETY: tests using `dummy_table` only call `lock_command` / `held_elsewhere` which never touch `page`.
+        let page: &'static Page = Box::leak(Box::new(Page {
+            generation: AtomicU64::new(0),
+            answers: AtomicU64::new(0),
+            released: AtomicU64::new(0),
+            rows: std::array::from_fn(|_| Words::default()),
+        }));
+        Table {
+            page,
+            fd,
+            own: AtomicIsize::new(-1),
+        }
+    }
+
+    fn temp_test_dir(name: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Relaxed);
+        let dir = std::env::temp_dir().join(format!("varena-ledger-test-{name}-{}-{id}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    #[test]
+    fn held_elsewhere_fails_closed_on_fcntl_error() {
+        // Invalid fd triggers EBADF in fcntl(F_OFD_GETLK): must count as held, never bury on doubt.
+        let table = dummy_table(-1);
+        assert!(table.held_elsewhere(1));
+    }
+
+    #[test]
+    fn held_elsewhere_reflects_ofd_lock_state() {
+        let dir = temp_test_dir("ofd-lock");
+        let path = dir.join("lockfile");
+        let f1 = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).expect("open f1");
+        f1.set_len(PAGE as u64).expect("set_len");
+        let f2 = OpenOptions::new().read(true).write(true).open(&path).expect("open f2");
+
+        let t1 = dummy_table(f1.as_raw_fd());
+        let t2 = dummy_table(f2.as_raw_fd());
+
+        assert!(!t1.held_elsewhere(1), "unlocked byte must not report held");
+        assert!(t2.lock(1), "second description should acquire OFD lock");
+        assert!(t1.held_elsewhere(1), "first description must observe lock held by second");
+        assert!(!t2.held_elsewhere(1), "lock owner's own description does not conflict with itself");
+        t2.unlock(1);
+        assert!(!t1.held_elsewhere(1), "unlocked byte must clear after unlock");
+
+        drop(f2);
+        drop(f1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_path_is_unique_across_calls() {
+        let base = PathBuf::from("/var/tmp/out-of-books-00112233445566778899aabbccddeeff-0000000000000001");
+        let a = staged_path(&base);
+        let b = staged_path(&base);
+        assert_ne!(a, b);
+        assert!(a.to_string_lossy().contains(&std::process::id().to_string()));
+        assert!(b.to_string_lossy().contains(&std::process::id().to_string()));
+    }
+
+    #[test]
+    fn learn_concurrent_threads_no_collision() {
+        let dir = temp_test_dir("learn-concurrent");
+        let uuid = [0xab; 16];
+        let key = 42u64;
+        let threads = 8usize;
+        let iters = 40u64;
+        std::thread::scope(|scope| {
+            for t in 0..threads {
+                let dir = &dir;
+                scope.spawn(move || {
+                    for i in 1..=iters {
+                        let value = (t as u64) * 1000 + i;
+                        learn_in(dir, "out-of-books", &uuid, key, value)
+                            .expect("concurrent learn_in must not collide on temp file");
+                    }
+                });
+            }
+        });
+        let final_val = learned_in(&dir, "out-of-books", &uuid, key).expect("learned value readable");
+        assert!(final_val >= 1);
+        let leftover: Vec<_> = fs::read_dir(&dir)
+            .expect("read test dir")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().is_some())
+            .collect();
+        assert!(leftover.is_empty(), "no staged temp files should remain: {leftover:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_uuid_valid_and_invalid() {
+        let parsed = parse_uuid("GPU-01234567-89ab-cdef-0123-456789abcdef").expect("valid GPU uuid");
+        assert_eq!(parsed, [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+        assert!(parse_uuid("MIG-01234567-89ab-cdef-0123-456789abcdef").is_some());
+        assert!(parse_uuid("CPU-01234567-89ab-cdef-0123-456789abcdef").is_none());
+        assert!(parse_uuid("GPU-short").is_none());
     }
 }

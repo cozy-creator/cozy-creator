@@ -141,26 +141,44 @@ pub(crate) struct Driver {
     pub(crate) granularity: usize,
 }
 
+#[cfg(target_os = "linux")]
+struct UuidApi {
+    get_device: DeviceGet,
+    device_uuid: DeviceUuid,
+}
+
+#[cfg(target_os = "linux")]
+static UUID_API: std::sync::OnceLock<Result<UuidApi>> = std::sync::OnceLock::new();
+
 /// A device's UUID before any context exists: a context can itself be refused for memory.
 #[cfg(target_os = "linux")]
 pub(crate) fn device_uuid(ordinal: i32) -> Result<[u8; 16]> {
-    // SAFETY: load the vendor CUDA driver, never application-provided plugin code.
-    let library = unsafe { Library::new("libcuda.so.1") }.map_err(|error| Error::Unsupported(error.to_string()))?;
-    // SAFETY: each symbol uses the documented CUDA Driver API signature.
-    let (init, get_device, device_uuid) = unsafe {
-        let symbol = |error: libloading::Error| Error::Unsupported(error.to_string());
-        (*library.get::<Init>(b"cuInit\0".as_slice()).map_err(symbol)?,
-         *library.get::<DeviceGet>(b"cuDeviceGet\0".as_slice()).map_err(symbol)?,
-         *library.get::<DeviceUuid>(b"cuDeviceGetUuid_v2\0".as_slice()).map_err(symbol)?)
-    };
-    // CUDA registers process exit handlers; unloading its library after init is unsafe.
-    std::mem::forget(library);
+    let api = UUID_API.get_or_init(|| {
+        // SAFETY: load the vendor CUDA driver, never application-provided plugin code.
+        let library = unsafe { Library::new("libcuda.so.1") }
+            .map_err(|error| Error::Unsupported(error.to_string()))?;
+        // SAFETY: each symbol uses the documented CUDA Driver API signature.
+        let (init, get_device, device_uuid) = unsafe {
+            let symbol = |error: libloading::Error| Error::Unsupported(error.to_string());
+            (
+                *library.get::<Init>(b"cuInit\0".as_slice()).map_err(symbol)?,
+                *library.get::<DeviceGet>(b"cuDeviceGet\0".as_slice()).map_err(symbol)?,
+                *library.get::<DeviceUuid>(b"cuDeviceGetUuid_v2\0".as_slice()).map_err(symbol)?,
+            )
+        };
+        // CUDA registers process exit handlers; unloading its library after init is unsafe.
+        // Leaked once inside `OnceLock`, never per call.
+        std::mem::forget(library);
+        // SAFETY: zero flags; initialize the CUDA driver once for this process.
+        status("cuInit", unsafe { init(0) })?;
+        Ok(UuidApi { get_device, device_uuid })
+    });
+    let api = api.as_ref().map_err(Clone::clone)?;
     let (mut device, mut uuid) = (0, Uuid { bytes: [0; 16] });
-    // SAFETY: zero flags; each output points to valid local storage.
+    // SAFETY: each output points to valid local storage.
     unsafe {
-        status("cuInit", init(0))?;
-        status("cuDeviceGet", get_device(&mut device, ordinal))?;
-        status("cuDeviceGetUuid_v2", device_uuid(&mut uuid, device))?;
+        status("cuDeviceGet", (api.get_device)(&mut device, ordinal))?;
+        status("cuDeviceGetUuid_v2", (api.device_uuid)(&mut uuid, device))?;
     }
     Ok(uuid.bytes)
 }

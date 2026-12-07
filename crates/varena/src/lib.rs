@@ -405,9 +405,13 @@ impl Packs {
     }
 
     /// Bytes of pages a fill of this region must still create.
-    fn missing(&self, at: (u64, usize), bytes: usize) -> usize {
+    pub(crate) fn missing(&self, at: (u64, usize), bytes: usize) -> usize {
         let pages = &self.packs[&at.0].pages;
         self.span(at, bytes).filter(|&page| pages[page].0.is_none()).count() * self.granularity
+    }
+
+    pub(crate) fn spare_len(&self) -> usize {
+        self.spare.len()
     }
 
     /// Back the region: create and map its absent pages, then count it on each. On a failure the
@@ -452,13 +456,22 @@ impl Packs {
         Ok(())
     }
 
-    /// Spare handles no fill took go back to the driver.
-    fn release_spare(&mut self, gpu: &Device) -> Result<()> {
-        for handle in self.spare.drain(..) {
+    /// Release spare handles above `keep` back to the driver. Returns bytes released.
+    pub(crate) fn release_spare_to(&mut self, gpu: &Device, keep: usize) -> Result<usize> {
+        let mut released = 0;
+        while self.spare.len() > keep {
+            let handle = self.spare.pop().expect("spare handle");
             gpu.driver().release(handle)?;
             gpu.pages.fetch_sub(self.granularity, Ordering::AcqRel);
             gpu.released.fetch_add(self.granularity as u64, Ordering::AcqRel);
+            released += self.granularity;
         }
+        Ok(released)
+    }
+
+    /// Spare handles no fill took go back to the driver.
+    fn release_spare(&mut self, gpu: &Device) -> Result<()> {
+        self.release_spare_to(gpu, 0)?;
         Ok(())
     }
 
@@ -1070,9 +1083,13 @@ impl Device {
     /// not beside the room, is `RoomShort`.
     fn admit(&self, bytes: usize) -> AllocationResult<()> {
         let free = self.sample()?;
+        self.admit_free(bytes, free)
+    }
+
+    fn admit_free(&self, bytes: usize, free: usize) -> AllocationResult<()> {
         let over = self.over(bytes);
-        // Under a cap, as on a card of its size, short only of the driver's room is `RoomShort`.
-        if over != 0 && (!self.capped() || over > self.room_kept()) {
+        // Short only of the driver's room is `RoomShort`, capped or uncapped.
+        if over > self.room_kept() {
             return Err(Error::OutOfMemory { requested_bytes: bytes }.into());
         }
         if over != 0 || (bytes <= free && bytes > self.spare(free)) {
@@ -1265,7 +1282,43 @@ impl Device {
     fn poll_fences(&self, state: &mut State) -> Result<()> {
         let _context = self.driver().enter()?;
         let result = self.fences().poll(self.driver());
-        result.map_err(|error| poison(state, error))
+        result.map_err(|error| poison(state, error))?;
+        self.reap_retired_unmapped(state)
+    }
+
+    /// Reap unmapped entries whose `Region::drop` ran while a CUDA graph capture was active.
+    /// Caller holds the gate with no capture active and an entered CUDA context.
+    pub(crate) fn reap_retired_unmapped(&self, state: &mut State) -> Result<()> {
+        for (id, ptr, bytes, packed) in collect_retired_unmapped(state) {
+            let freed = match packed {
+                Some((pack, _)) => state.packs.retire(self.driver(), pack),
+                None => self.driver().free_address(ptr, bytes),
+            };
+            if let Err(error) = freed {
+                return Err(poison(state, error));
+            }
+            state.entries.remove(&id);
+        }
+        Ok(())
+    }
+
+    fn drain_spare_locked(&self, gate: &Gate, state: &mut State) {
+        if state.packs.spare.is_empty() || gate.not_capturing().is_err() {
+            return;
+        }
+        if let Ok(_context) = self.driver().enter()
+            && let Err(error) = state.packs.release_spare(self)
+        {
+            poison(state, error);
+        }
+    }
+
+    pub(crate) fn drain_spare(&self) {
+        if let Ok(gate) = gate(self.ordinal)
+            && let Ok(mut state) = self.lock()
+        {
+            self.drain_spare_locked(&gate, &mut state);
+        }
     }
 
     /// Unmap one completed, unpinned region, and release its pages, or move them to `into` when
@@ -1603,9 +1656,26 @@ pub fn enter_producer(device: i32) -> Result<ProducerGuard> {
 pub type ProducerGuard = GlobalCaptureGuard;
 
 #[cfg(feature = "cuda")]
-fn poison(state: &mut State, error: Error) -> Error {
+pub(crate) fn poison(state: &mut State, error: Error) -> Error {
     state.poison = Some(error.to_string());
     error
+}
+
+#[cfg(feature = "cuda")]
+type RetiredUnmapped = (u64, u64, usize, Option<(u64, usize)>);
+
+#[cfg(feature = "cuda")]
+fn collect_retired_unmapped(state: &State) -> Vec<RetiredUnmapped> {
+    state
+        .entries
+        .iter()
+        .filter(|(_, entry)| {
+            entry.handle.is_none()
+                && entry.uses.pins() == 0
+                && entry.uses.state() == Contents::Retired
+        })
+        .map(|(id, entry)| (*id, entry.ptr, entry.bytes, entry.packed))
+        .collect()
 }
 
 #[cfg(feature = "cuda")]
@@ -1857,6 +1927,7 @@ impl Region {
             }
         };
         if !reclaim::prefetch_room(device, missing, &std::collections::BTreeSet::from([self.id]), free_only)? {
+            arena.drain_spare();
             working::prefetch_declined(device)?;
             return Ok(None);
         }
@@ -1864,16 +1935,32 @@ impl Region {
         let mut state = arena.lock()?;
         let fill = match self.prepare_locked(&gate, &mut state, true) {
             Ok(Some(Preparation::Fill(fill))) => fill,
-            // SAFETY: this temporary pin was never handed to a consumer.
-            Ok(Some(Preparation::Resident(pin))) => { drop(unsafe { pin.into_completed_region() }); return Ok(None) }
-            Ok(None) => return Ok(None),
-            Err(failure) if failure.is_oom() => return Ok(None),
-            Err(failure) => return match Error::from(failure) {
-                Error::Busy | Error::CaptureActive => Ok(None),
-                // Ambiguous device faults retain tracked mappings in the poisoned arena.
-                error => Err(error),
-            },
+            Ok(Some(Preparation::Resident(pin))) => {
+                arena.drain_spare_locked(&gate, &mut state);
+                drop(state);
+                drop(gate);
+                // SAFETY: this temporary pin was never handed to a consumer.
+                drop(unsafe { pin.into_completed_region() });
+                return Ok(None);
+            }
+            Ok(None) => {
+                arena.drain_spare_locked(&gate, &mut state);
+                return Ok(None);
+            }
+            Err(failure) if failure.is_oom() => {
+                arena.drain_spare_locked(&gate, &mut state);
+                return Ok(None);
+            }
+            Err(failure) => {
+                arena.drain_spare_locked(&gate, &mut state);
+                return match Error::from(failure) {
+                    Error::Busy | Error::CaptureActive => Ok(None),
+                    // Ambiguous device faults retain tracked mappings in the poisoned arena.
+                    error => Err(error),
+                };
+            }
         };
+        arena.drain_spare_locked(&gate, &mut state);
         drop(state);
         drop(gate);
         working::prefetch_admitted(device)?;
@@ -2406,4 +2493,144 @@ pub fn filled_bytes(device: i32) -> Result<u64> {
 /// Physical bytes of resident regions on this device.
 pub fn resident_bytes(device: i32) -> Result<usize> {
     Ok(gpu(device)?.pages.load(Ordering::Acquire))
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+    const GIB: usize = 1 << 30;
+
+    fn test_device(total: usize, ceiling: Option<usize>, owned: usize, outside: usize, room: usize) -> Device {
+        let dev = Device::new(0);
+        dev.total.store(total, Ordering::Release);
+        dev.ceiling.store(ceiling.unwrap_or(usize::MAX), Ordering::Release);
+        dev.pages.store(owned, Ordering::Release);
+        dev.outside.store(outside, Ordering::Release);
+        dev.expect_driver(room, 0, 0, 0);
+        dev
+    }
+
+    #[test]
+    fn admit_uncapped_returns_room_short_when_short_only_of_driver_room() {
+        // 24 GiB uncapped card, 10 GiB owned, 13 GiB outside => 1 GiB free, 512 MiB driver room.
+        let dev = test_device(24 * GIB, None, 10 * GIB, 13 * GIB, 512 * MIB);
+        let free = GIB;
+        assert!(!dev.capped());
+
+        // Fits beside driver room (256 MiB <= 512 MiB): Ok.
+        assert!(dev.admit_free(256 * MIB, free).is_ok());
+
+        // Fits on card (768 MiB <= 1 GiB) but intrudes into driver room (over = 256 MiB <= 512 MiB): RoomShort!
+        assert!(matches!(
+            dev.admit_free(768 * MIB, free),
+            Err(AllocationFailure::RoomShort(bytes)) if bytes == 768 * MIB
+        ));
+
+        // Exactly consumes driver room (1 GiB <= 1 GiB, over = 512 MiB == room_kept): RoomShort!
+        assert!(matches!(
+            dev.admit_free(GIB, free),
+            Err(AllocationFailure::RoomShort(bytes)) if bytes == GIB
+        ));
+
+        // Exceeds free even without driver room (1536 MiB > 1 GiB, over = 1 GiB > 512 MiB): OutOfMemory!
+        assert!(matches!(
+            dev.admit_free(1536 * MIB, free),
+            Err(AllocationFailure::Other(Error::OutOfMemory { requested_bytes })) if requested_bytes == 1536 * MIB
+        ));
+
+        // Inside `taking_room`, room_kept() is 0 so 768 MiB succeeds while 1536 MiB still OOMs.
+        taking_room(|| {
+            assert!(dev.admit_free(768 * MIB, free).is_ok());
+            assert!(matches!(
+                dev.admit_free(1536 * MIB, free),
+                Err(AllocationFailure::Other(Error::OutOfMemory { requested_bytes })) if requested_bytes == 1536 * MIB
+            ));
+        });
+    }
+
+    #[test]
+    fn admit_capped_returns_room_short_and_oom() {
+        // 24 GiB card capped to 12 GiB, 10 GiB owned, 1 GiB outside => 1 GiB cap free, 512 MiB driver room.
+        let dev = test_device(24 * GIB, Some(12 * GIB), 10 * GIB, GIB, 512 * MIB);
+        let free = 13 * GIB;
+        assert!(dev.capped());
+
+        assert!(dev.admit_free(256 * MIB, free).is_ok());
+        assert!(matches!(
+            dev.admit_free(768 * MIB, free),
+            Err(AllocationFailure::RoomShort(bytes)) if bytes == 768 * MIB
+        ));
+        assert!(matches!(
+            dev.admit_free(1536 * MIB, free),
+            Err(AllocationFailure::Other(Error::OutOfMemory { requested_bytes })) if requested_bytes == 1536 * MIB
+        ));
+    }
+
+    fn make_entry(ptr: u64, bytes: usize, handle: Option<u64>, packed: Option<(u64, usize)>, contents: Contents, pins: usize) -> Entry {
+        let uses = Arc::new(Uses::new());
+        uses.set(contents);
+        uses.pins.store(pins, Ordering::Release);
+        Entry {
+            ptr,
+            bytes,
+            handle,
+            packed,
+            uses,
+            region: Weak::new(),
+            next: None,
+            period: 0,
+            prefetched: false,
+            last_use: 0,
+            filled: 0,
+            high: false,
+            retained: false,
+        }
+    }
+
+    #[test]
+    fn collect_retired_unmapped_selects_only_unmapped_unpinned_retired_entries() {
+        let mut state = State::default();
+        // 1: unmapped + retired + unpinned (unpacked) -> MUST be reaped
+        state.entries.insert(1, make_entry(0x1000, 2 * MIB, None, None, Contents::Retired, 0));
+        // 2: unmapped + retired + unpinned (packed) -> MUST be reaped
+        state.entries.insert(2, make_entry(0x2000, 4096, None, Some((99, 0)), Contents::Retired, 0));
+        // 3: mapped + retired + unpinned -> handled by normal eviction, not unmapped reaper
+        state.entries.insert(3, make_entry(0x3000, 2 * MIB, Some(77), None, Contents::Retired, 0));
+        // 4: unmapped + cold -> live region, must NOT be reaped
+        state.entries.insert(4, make_entry(0x4000, 2 * MIB, None, None, Contents::Cold, 0));
+        // 5: unmapped + retired + pinned (defensive) -> must NOT be reaped
+        state.entries.insert(5, make_entry(0x5000, 2 * MIB, None, None, Contents::Retired, 1));
+
+        let mut reaped = collect_retired_unmapped(&state);
+        reaped.sort_by_key(|(id, ..)| *id);
+        assert_eq!(reaped, vec![
+            (1, 0x1000, 2 * MIB, None),
+            (2, 0x2000, 4096, Some((99, 0))),
+        ]);
+    }
+
+    #[test]
+    fn packs_missing_and_spare_len_bookkeeping() {
+        let gran = 2 * MIB;
+        let mut packs = Packs {
+            packs: std::collections::BTreeMap::new(),
+            open: std::collections::HashMap::new(),
+            granularity: gran,
+            spare: vec![101, 102, 103],
+        };
+        packs.packs.insert(
+            7,
+            Pack {
+                ptr: 0x1000_0000,
+                used: 3 * MIB,
+                pages: vec![(Some(10), 1), (None, 0), (None, 0)],
+                live: 2,
+            },
+        );
+        // Region spanning bytes [1 MiB .. 4.5 MiB) touches pages 0, 1, 2; page 0 is backed, pages 1 & 2 missing.
+        assert_eq!(packs.missing((7, MIB), 3 * MIB + 512 * 1024), 2 * gran);
+        assert_eq!(packs.spare_len(), 3);
+    }
 }

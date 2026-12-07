@@ -235,27 +235,13 @@ fn insert(value: Handle) -> Result<u64> {
     );
     Ok(id)
 }
-// Field order keeps retirement exclusion alive through every possibly-final Arc drop,
-// including an operation racing a checked close from another caller.
-struct HandleLease {
-    value: Handle,
-}
-struct Lease<T> {
-    value: Arc<T>,
-}
-impl<T> std::ops::Deref for Lease<T> {
-    type Target = Arc<T>;
-    fn deref(&self) -> &Self::Target {
-        &self.value
-    }
-}
 #[derive(Clone, Copy)]
 enum Access {
     Owned,
     Retirement,
     CallbackBorrow,
 }
-fn get_access(id: u64, access: Access) -> Result<HandleLease> {
+fn get_access(id: u64, access: Access) -> Result<Handle> {
     process()?;
     let handles = registry_unchecked()?;
     let entry = handles
@@ -278,11 +264,9 @@ fn get_access(id: u64, access: Access) -> Result<HandleLease> {
     if !allowed {
         return Err(invalid("handle ownership has transferred"));
     }
-    Ok(HandleLease {
-        value: entry.value.clone(),
-    })
+    Ok(entry.value.clone())
 }
-fn get(id: u64, deferred: bool) -> Result<HandleLease> {
+fn get(id: u64, deferred: bool) -> Result<Handle> {
     get_access(
         id,
         if deferred {
@@ -301,12 +285,9 @@ fn remove(id: u64) -> Result<()> {
 }
 macro_rules! getter {
     ($fn:ident, $variant:ident, $ty:ty) => {
-        fn $fn(id: u64) -> Result<Lease<$ty>> {
-            let held = get(id, false)?;
-            match &held.value {
-                Handle::$variant(v) => Ok(Lease {
-                    value: v.clone(),
-                }),
+        fn $fn(id: u64) -> Result<Arc<$ty>> {
+            match get(id, false)? {
+                Handle::$variant(v) => Ok(v),
                 _ => Err(invalid("wrong handle type")),
             }
         }
@@ -318,12 +299,9 @@ getter!(usage, Use, Use);
 getter!(allocation, Allocation, Allocation);
 getter!(cache, Cache, Cache);
 getter!(plan, Plan, Plan);
-fn cache_borrow(id: u64) -> Result<Lease<Cache>> {
-    let held = get_access(id, Access::CallbackBorrow)?;
-    match &held.value {
-        Handle::Cache(cache) => Ok(Lease {
-            value: cache.clone(),
-        }),
+fn cache_borrow(id: u64) -> Result<Arc<Cache>> {
+    match get_access(id, Access::CallbackBorrow)? {
+        Handle::Cache(cache) => Ok(cache),
         _ => Err(invalid("wrong handle type")),
     }
 }
@@ -357,9 +335,10 @@ fn lock<T>(v: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
         .map_err(|_| Failure(FAULT, "ABI owner mutex poisoned".into(), 0))
 }
 unsafe fn output<T: Default>(out: *mut T) -> Result<()> {
-    if out.is_null() {
-        return Err(invalid("null output"));
+    if out.is_null() || !out.is_aligned() {
+        return Err(invalid("null or unaligned output"));
     }
+    // SAFETY: caller guarantees `out` points to writable storage for `T`; null and alignment checked above.
     unsafe {
         out.write(T::default());
     }
@@ -378,9 +357,10 @@ unsafe fn slice<'a, T>(ptr: *const T, n: usize) -> Result<&'a [T]> {
     if n == 0 {
         return Ok(&[]);
     }
-    if ptr.is_null() || n > isize::MAX as usize / std::mem::size_of::<T>() {
+    if ptr.is_null() || !ptr.is_aligned() || n > isize::MAX as usize / std::mem::size_of::<T>() {
         return Err(invalid("invalid input array"));
     }
+    // SAFETY: caller guarantees `ptr` is valid for `n` initialized elements; null, alignment, and length checked above.
     Ok(unsafe { std::slice::from_raw_parts(ptr, n) })
 }
 fn size(v: u64) -> Result<usize> {
@@ -416,7 +396,7 @@ pub unsafe extern "C" fn vr_v1_gpu_open(device: i32, out: *mut u64) -> i32 {
 pub extern "C" fn vr_v1_gpu_close(id: u64) -> i32 {
     boundary(|| {
         let held = get(id, false)?;
-        if !matches!(held.value, Handle::Gpu(_)) {
+        if !matches!(held, Handle::Gpu(_)) {
             return Err(invalid("wrong handle type"));
         }
         drop(held);
@@ -547,7 +527,7 @@ pub unsafe extern "C" fn vr_v1_region_from_source(g: u64, len: u64,
 pub extern "C" fn vr_v1_region_close(id: u64) -> i32 {
     boundary(|| {
         let held = get(id, false)?;
-        if !matches!(held.value, Handle::Region(_)) {
+        if !matches!(held, Handle::Region(_)) {
             return Err(invalid("wrong handle type"));
         }
         drop(held);
@@ -605,7 +585,7 @@ pub unsafe extern "C" fn vr_v1_use(
 }
 
 /// Explicit pre-body service; unlike ordinary Use, may await a finite cache-owner pass.
-fn acquire_use(weights: &[Lease<Weight>], stream: u64) -> Result<u64> {
+fn acquire_use(weights: &[Arc<Weight>], stream: u64) -> Result<u64> {
     let mut pins = Vec::with_capacity(weights.len());
     let acquired = (|| -> Result<()> {
         for weight in weights {
@@ -622,7 +602,7 @@ fn acquire_use(weights: &[Lease<Weight>], stream: u64) -> Result<u64> {
         return Err(error);
     }
     insert(Handle::Use(Arc::new(Use {
-        _weights: weights.iter().map(|weight| Arc::clone(&weight.value)).collect(),
+        _weights: weights.to_vec(),
         pins: Mutex::new(Some(pins)), stream,
     })))
 }
@@ -661,7 +641,7 @@ pub extern "C" fn vr_v1_use_wait_ready(id: u64) -> i32 {
 pub extern "C" fn vr_v1_done(id: u64) -> i32 {
     boundary(|| {
         let held = get(id, false)?;
-        if !matches!(held.value, Handle::Use(_)) {
+        if !matches!(held, Handle::Use(_)) {
             return Err(invalid("wrong handle type"));
         }
         drop(held);
@@ -740,7 +720,7 @@ pub extern "C" fn vr_v1_record_stream(id: u64, stream: u64) -> i32 {
 pub extern "C" fn vr_v1_free(id: u64) -> i32 {
     boundary(|| {
         let held = get(id, false)?;
-        if !matches!(held.value, Handle::Allocation(_)) {
+        if !matches!(held, Handle::Allocation(_)) {
             return Err(invalid("wrong handle type"));
         }
         drop(held);
@@ -916,7 +896,7 @@ pub extern "C" fn vr_v1_cache_release(id: u64, offset: u64, bytes: u64, stream: 
 pub extern "C" fn vr_v1_cache_close(id: u64) -> i32 {
     boundary(|| {
         let held = get(id, false)?;
-        if !matches!(held.value, Handle::Cache(_)) {
+        if !matches!(held, Handle::Cache(_)) {
             return Err(invalid("wrong handle type"));
         }
         drop(held);
@@ -1056,7 +1036,7 @@ pub extern "C" fn vr_v1_phase_leave(id: u64, completed: i32) -> i32 {
 pub extern "C" fn vr_v1_plan_close(id: u64) -> i32 {
     boundary(|| {
         let held = get(id, false)?;
-        if !matches!(held.value, Handle::Plan(_)) {
+        if !matches!(held, Handle::Plan(_)) {
             return Err(invalid("wrong handle type"));
         }
         drop(held);
@@ -1121,7 +1101,7 @@ pub unsafe extern "C" fn vr_v1_stats(g: u64, out: *mut Stats, out_size: usize) -
 
 fn close_handle(id: u64, deferred: bool) -> Result<()> {
     let held = get(id, deferred)?;
-    match &held.value {
+    match &held {
         Handle::Gpu(_) | Handle::Region(_) => {}
         Handle::Use(used) => {
             used._weights[0].gpu.eager(used.stream)?;
@@ -1196,4 +1176,70 @@ pub unsafe extern "C" fn vr_v1_retirement_stats(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_rejects_null_and_unaligned_pointers() {
+        // SAFETY: testing null and unaligned rejection before any write occurs.
+        assert_eq!(unsafe { output::<u64>(std::ptr::null_mut()) }.unwrap_err().0, INVALID);
+
+        let mut buf = [0u8; 16];
+        // Offset by 1 byte from an aligned u64 slot to guarantee misalignment for u64.
+        let base = buf.as_mut_ptr();
+        let unaligned = if (base as usize).is_multiple_of(std::mem::align_of::<u64>()) {
+            base.wrapping_add(1).cast::<u64>()
+        } else {
+            base.cast::<u64>()
+        };
+        assert!(!unaligned.is_aligned());
+        // SAFETY: `output` must reject unaligned pointers before dereferencing/writing.
+        assert_eq!(unsafe { output(unaligned) }.unwrap_err().0, INVALID);
+
+        let mut aligned = 42u64;
+        // SAFETY: `aligned` is valid, writable, and properly aligned for `u64`.
+        assert!(unsafe { output(&mut aligned) }.is_ok());
+        assert_eq!(aligned, 0);
+    }
+
+    #[test]
+    fn slice_rejects_null_and_unaligned_pointers() {
+        // SAFETY: n == 0 returns an empty slice without inspecting the pointer.
+        assert_eq!(unsafe { slice::<u64>(std::ptr::null(), 0) }.expect("empty slice"), &[]);
+        // SAFETY: null pointer with n > 0 is rejected before `from_raw_parts`.
+        assert_eq!(unsafe { slice::<u64>(std::ptr::null(), 1) }.unwrap_err().0, INVALID);
+
+        let buf = [0u8; 16];
+        let base = buf.as_ptr();
+        let unaligned = if (base as usize).is_multiple_of(std::mem::align_of::<u64>()) {
+            base.wrapping_add(1).cast::<u64>()
+        } else {
+            base.cast::<u64>()
+        };
+        assert!(!unaligned.is_aligned());
+        // SAFETY: unaligned pointer with n > 0 is rejected before `from_raw_parts`.
+        assert_eq!(unsafe { slice(unaligned, 1) }.unwrap_err().0, INVALID);
+
+        let data = [10u64, 20u64];
+        // SAFETY: `data` is valid and aligned for 2 `u64` elements.
+        assert_eq!(unsafe { slice(data.as_ptr(), data.len()) }.expect("aligned slice"), &[10, 20]);
+    }
+
+    #[test]
+    fn vr_v1_retirement_stats_rejects_unaligned_output() {
+        let mut buf = [0u8; std::mem::size_of::<retirement::Stats>() + std::mem::align_of::<retirement::Stats>()];
+        let base = buf.as_mut_ptr();
+        let unaligned = if (base as usize).is_multiple_of(std::mem::align_of::<retirement::Stats>()) {
+            base.wrapping_add(1).cast::<retirement::Stats>()
+        } else {
+            base.cast::<retirement::Stats>()
+        };
+        assert!(!unaligned.is_aligned());
+        // SAFETY: `vr_v1_retirement_stats` validates alignment via `output` before writing.
+        let status = unsafe { vr_v1_retirement_stats(unaligned, std::mem::size_of::<retirement::Stats>()) };
+        assert_eq!(status, INVALID);
+    }
 }
