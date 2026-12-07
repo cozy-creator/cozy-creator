@@ -2,21 +2,41 @@
 //! `host_memory.rs`, `host_pressure.rs`). A scope is a cgroup or token on Linux and a Job Object
 //! on Windows; elsewhere a scope and a pressure trigger answer `Unsupported`, and host memory
 //! reads as unreadable (-1).
+#[cfg(feature = "seams")]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "seams")]
 use std::path::Path;
 
 pub mod host_memory;
+#[cfg(feature = "seams")]
 pub mod host_pressure;
+#[cfg(feature = "seams")]
 #[cfg_attr(target_os = "linux", path = "scope.rs")]
 #[cfg_attr(windows, path = "scope_windows.rs")]
 #[cfg_attr(not(any(target_os = "linux", windows)), path = "scope_unsupported.rs")]
 mod scope;
 
-pub use scope::{Budget, MachineFacts, STALL, Scope, all_stuck, budget, contain, follow, on_stuck, stuck};
+#[cfg(feature = "seams")]
+pub use scope::{Budget, STALL, Scope, all_stuck, budget, contain, follow, on_stuck, stuck};
+
+/// What the kernel accounts for a contained machine, for varena to size its limit from
+/// (`varena::ledger::host::machine`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MachineFacts {
+    /// The computer: physical memory, or less where a limit above the machine's own is.
+    pub computer: u64,
+    /// What it has available outside the machine's cgroups.
+    pub outside: u64,
+    /// What the machine and its executors hold that the kernel cannot take back (page cache aside).
+    pub held: u64,
+    /// What the machine's own processes use (`machine/memory.current`).
+    pub own: u64,
+}
 
 /// A killed process stuck in the kernel (Linux `D`: a driver after an Xid, a hung network
 /// filesystem), no killed process having moved for [`STALL`]. It acts on its kill only once that
 /// wait ends, and nothing waits on it meanwhile.
+#[cfg(feature = "seams")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stuck {
     pub pid: u32,
@@ -30,9 +50,11 @@ pub struct Stuck {
 }
 
 /// Runtime `child_env.EXECUTOR_SCOPE_ENV`: one complete inherited environment entry.
+#[cfg(feature = "seams")]
 pub(crate) const TOKEN_ENV: &str = "COZY_EXECUTOR_SCOPE";
 
 /// Opaque, stable per state root, so a machine only ever sweeps its own scopes.
+#[cfg(feature = "seams")]
 pub fn namespace(state: &Path) -> String {
     let path = state.canonicalize().unwrap_or_else(|_| state.to_path_buf());
     hex::encode(Sha256::digest(path.as_os_str().as_encoded_bytes()))[..16].to_string()

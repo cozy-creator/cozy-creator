@@ -643,3 +643,30 @@ fn arm_fork_hooks() {
     // (ENOMEM) costs only that a forked child can delay a dead parent's row being freed.
     ARMED.call_once(|| { unsafe { libc::pthread_atfork(Some(fork_prepare), Some(fork_parent), Some(fork_child)) }; });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_uuid_accepts_gpu_and_mig() {
+        let gpu = parse_uuid("GPU-01234567-89ab-cdef-0123-456789abcdef").unwrap();
+        assert_eq!(gpu, [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+
+        let mig = parse_uuid("MIG-fedcba98-7654-3210-fedc-ba9876543210").unwrap();
+        assert_eq!(mig, [0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10]);
+    }
+
+    #[test]
+    fn parse_uuid_rejects_invalid_inputs() {
+        assert_eq!(parse_uuid("CPU-01234567-89ab-cdef-0123-456789abcdef"), None);
+        assert_eq!(parse_uuid("GPU-short"), None);
+        assert_eq!(parse_uuid("GPU-zzzzzzzz-89ab-cdef-0123-456789abcdef"), None);
+        assert_eq!(parse_uuid("no-prefix"), None);
+    }
+
+    #[test]
+    fn page_fits_single_os_page() {
+        assert!(size_of::<Page>() <= PAGE);
+    }
+}

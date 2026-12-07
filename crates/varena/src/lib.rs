@@ -10,23 +10,43 @@
 //! `ledger` module coordinates host metadata only; it performs no CUDA or allocator work.
 #![deny(unsafe_code)]
 
+/// Pure-CPU cross-process GPU and host memory ledger (available without `cuda`).
+pub mod ledger;
+
+#[cfg(feature = "cuda")]
 mod cuda;
+#[cfg(feature = "cuda")]
 mod fence;
+#[cfg(feature = "cuda")]
 pub(crate) mod reclaim;
+#[cfg(feature = "cuda")]
 pub use reclaim::set_host_lock_probe;
+#[cfg(feature = "cuda")]
 mod async_fill;
+#[cfg(feature = "cuda")]
 pub use async_fill::{FillDestination, FillFacts, FillOwners, FillResource, FillRetirement, FillSession, FillState, FillTicket};
+#[cfg(feature = "cuda")]
 pub mod source;
+#[cfg(feature = "cuda")]
 pub use source::Source;
+#[cfg(feature = "cuda")]
 /// Versioned public ABI. All frontends resolve this shared library.
 pub mod abi;
+#[cfg(feature = "cuda")]
 pub mod plan;
+#[cfg(feature = "cuda")]
 mod retirement;
+#[cfg(feature = "cuda")]
 pub mod working;
+#[cfg(feature = "cuda")]
 pub(crate) mod tensor_consumers;
+#[cfg(feature = "cuda")]
 mod consumer_streams;
+#[cfg(feature = "cuda")]
 pub use consumer_streams::StreamUses;
+#[cfg(feature = "cuda")]
 pub use tensor_consumers::Consumers as TensorConsumers;
+#[cfg(feature = "cuda")]
 /// Preserve an unproven private storage Pin in the existing device retirement queue.
 /// This performs no driver call, wait, retry, or reclamation credit.
 #[doc(hidden)]
@@ -37,21 +57,32 @@ pub fn retain_unproven_pin(pin: Pin, failure: Error) {
     }
     retirement::quarantine(retirement::Job::Pin { _pin: pin, failure: failure.clone() }, &failure);
 }
+#[cfg(feature = "cuda")]
 pub mod cache_owner;
+#[cfg(feature = "cuda")]
 pub use cache_owner::CacheOwner;
+#[cfg(feature = "cuda")]
 pub use working::{Cache, CacheStats};
+#[cfg(feature = "cuda")]
 #[cfg(target_os = "linux")]
 mod cooperative;
+#[cfg(feature = "cuda")]
 #[cfg(all(target_os = "linux", feature = "kernel-fork-guard", not(feature = "strict-pid-guard")))]
 pub mod fork_guard;
 
+#[cfg(feature = "cuda")]
 use fence::{Fences, Waits};
+#[cfg(feature = "cuda")]
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+#[cfg(feature = "cuda")]
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+#[cfg(feature = "cuda")]
 use working::State;
 
+#[cfg(feature = "cuda")]
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[cfg(feature = "cuda")]
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
     #[error("CUDA capacity exhausted allocating {requested_bytes} bytes")]
@@ -84,6 +115,7 @@ pub enum Error {
     Source { status: i32, detail: String, bytes: u64 },
 }
 
+#[cfg(feature = "cuda")]
 /// Private admission cause: another process cannot repair a local cap or VA refusal.
 pub(crate) enum AllocationFailure {
     DriverOutOfMemory(usize),
@@ -93,8 +125,10 @@ pub(crate) enum AllocationFailure {
     Other(Error),
 }
 
+#[cfg(feature = "cuda")]
 pub(crate) type AllocationResult<T> = std::result::Result<T, AllocationFailure>;
 
+#[cfg(feature = "cuda")]
 impl AllocationFailure {
     fn physical_bytes(&self) -> Option<usize> {
         match self {
@@ -109,10 +143,12 @@ impl AllocationFailure {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl From<Error> for AllocationFailure {
     fn from(error: Error) -> Self { Self::Other(error) }
 }
 
+#[cfg(feature = "cuda")]
 impl From<AllocationFailure> for Error {
     fn from(failure: AllocationFailure) -> Self {
         match failure {
@@ -124,6 +160,7 @@ impl From<AllocationFailure> for Error {
     }
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub reserved_bytes: usize,
@@ -164,6 +201,7 @@ pub struct Stats {
     pub poisoned: bool,
 }
 
+#[cfg(feature = "cuda")]
 /// Cumulative successfully released bytes, classified by the entry point that reclaimed them.
 /// Allocator recovery includes local allocation ceilings as well as driver capacity failures;
 /// these counters describe the trigger, not physical transfer traffic or time spent waiting.
@@ -173,12 +211,14 @@ pub struct ReclaimedBytes {
     pub room: u64,
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy)]
 pub(crate) enum ReclaimReason {
     Allocator,
     Room,
 }
 
+#[cfg(feature = "cuda")]
 impl ReclaimedBytes {
     fn add(&mut self, reason: ReclaimReason, bytes: usize) {
         let counter = match reason {
@@ -189,6 +229,7 @@ impl ReclaimedBytes {
     }
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReclaimReport {
     pub requested_bytes: usize,
@@ -196,6 +237,7 @@ pub struct ReclaimReport {
     pub evicted_regions: usize,
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum Contents {
@@ -206,6 +248,7 @@ enum Contents {
     Published,
 }
 
+#[cfg(feature = "cuda")]
 struct Uses {
     pins: AtomicUsize,
     contents: AtomicU8,
@@ -221,6 +264,7 @@ struct Uses {
     unused: AtomicBool,
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Completion {
     Done,
@@ -228,6 +272,7 @@ enum Completion {
     Unjoined,
 }
 
+#[cfg(feature = "cuda")]
 impl Uses {
     fn new() -> Self {
         Self {
@@ -271,6 +316,7 @@ impl Uses {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Region {
     /// One pin fewer; the last one leaves the held bytes.
     fn unpinned(&self) {
@@ -282,6 +328,7 @@ impl Region {
     }
 }
 
+#[cfg(feature = "cuda")]
 /// The count left.
 fn decrement(counter: &AtomicUsize) -> usize {
     counter
@@ -290,15 +337,21 @@ fn decrement(counter: &AtomicUsize) -> usize {
         - 1
 }
 
+#[cfg(feature = "cuda")]
 /// A region rounding wastes more than 1/`PACK_WASTE` of, under `PACK_BELOW`, is packed (cr-317).
 const PACK_WASTE: usize = 16;
+#[cfg(feature = "cuda")]
 const PACK_BELOW: usize = 32 << 20;
+#[cfg(feature = "cuda")]
 /// Each pack's address range, and the alignment of its regions in it.
 const PACK_SPAN: usize = 8 << 30;
+#[cfg(feature = "cuda")]
 const PACK_ALIGN: usize = 256;
+#[cfg(feature = "cuda")]
 /// A packed region's `handle` once its pages are counted: its bytes are its pack's.
 const PACKED: u64 = u64::MAX;
 
+#[cfg(feature = "cuda")]
 /// One set's small regions, back to back in one reserved range, backed page by page.
 struct Pack {
     ptr: u64,
@@ -309,6 +362,7 @@ struct Pack {
     live: usize,
 }
 
+#[cfg(feature = "cuda")]
 /// Every pack of a device, and the one each set fills now.
 #[derive(Default)]
 pub(crate) struct Packs {
@@ -320,6 +374,7 @@ pub(crate) struct Packs {
     spare: Vec<u64>,
 }
 
+#[cfg(feature = "cuda")]
 impl Packs {
     /// Room for `bytes` in `set`'s open pack, else a new one: (pack, offset).
     fn place(&mut self, driver: &cuda::Driver, set: &str, bytes: usize, granularity: usize) -> Result<(u64, usize)> {
@@ -445,6 +500,7 @@ impl Packs {
     }
 }
 
+#[cfg(feature = "cuda")]
 struct Entry {
     ptr: u64,
     bytes: usize,
@@ -469,6 +525,7 @@ struct Entry {
     retained: bool,
 }
 
+#[cfg(feature = "cuda")]
 impl Entry {
     fn idle(&self) -> bool {
         self.uses.pins() == 0
@@ -477,6 +534,7 @@ impl Entry {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl State {
     /// A use of this region (a clone of a live pin is not one). The core finds loops by itself,
     /// phase declared or not. A region back
@@ -609,6 +667,7 @@ impl State {
     }
 }
 
+#[cfg(feature = "cuda")]
 /// Make this GPU usable by this process: its context, and its row in the GPU's ledger.
 /// Idempotent; the first caller's `shared` holds (true: yield idle memory to foreign programs).
 pub fn activate(device: i32, shared: bool) -> Result<()> {
@@ -623,6 +682,7 @@ pub fn activate(device: i32, shared: bool) -> Result<()> {
     working::mark_cooperation_bound(device)
 }
 
+#[cfg(feature = "cuda")]
 /// A request started or ended on `device`, which orders who donates first. The
 /// first one running here is also a phase boundary, for eager callers too: the last call's regions
 /// are no longer in this one's loop, so they go first, by last use (hidream-o1's generate kept its
@@ -649,6 +709,7 @@ pub fn request_boundary(device: i32, begin: bool, work: Option<&str>, completed:
     let _ = (device, begin, work, completed);
 }
 
+#[cfg(feature = "cuda")]
 /// A library's or the driver's own allocation was refused (its code says out of memory; varena refused
 /// nothing): the card is given the driver's room, at least the context's measured cost (what is kept
 /// for growth nothing measured), from what is idle and finished, with no wait. Whether anything came
@@ -659,6 +720,7 @@ pub fn make_driver_room(device: i32) -> Result<bool> {
     reclaim::evict_for_driver(device, want)
 }
 
+#[cfg(feature = "cuda")]
 /// The active plan phase. One that ran through last time with no region coming back is a single
 /// pass: its used weights are wanted again only in a later phase, a loop's in its next step.
 pub(crate) struct PlanPhase {
@@ -670,6 +732,7 @@ pub(crate) struct PlanPhase {
     looped: Option<bool>,
 }
 
+#[cfg(feature = "cuda")]
 impl PlanPhase {
     /// For eviction: unless it is known to be a single pass.
     fn loops(&self) -> bool {
@@ -688,6 +751,7 @@ thread_local! {
     static TAKES_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(feature = "cuda")]
 /// `f` with the driver's room open to this thread's maps.
 pub(crate) fn taking_room<T>(f: impl FnOnce() -> T) -> T {
     struct Restore;
@@ -701,14 +765,17 @@ pub(crate) fn taking_room<T>(f: impl FnOnce() -> T) -> T {
 
 // One process/core-wide namespace for reservation and Plan lifetimes. Never use
 // addresses or these identities in compute fingerprints or reusable measurements.
+#[cfg(feature = "cuda")]
 static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(feature = "cuda")]
 fn next_identity() -> Result<u64> {
     check_process()?;
     NEXT_IDENTITY.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
         .map_err(|_| Error::Invalid("native object identity exhausted"))
 }
 
+#[cfg(feature = "cuda")]
 /// One GPU's memory authority, for the process lifetime: every byte this process holds on the
 /// card is in its one table, and only `reclaim`'s one sequence gives bytes up. Different GPUs
 /// share none of it.
@@ -786,6 +853,7 @@ pub struct Device {
     ahead: source::Ahead,
 }
 
+#[cfg(feature = "cuda")]
 impl Device {
     fn new(ordinal: i32) -> Self {
         Self {
@@ -1326,10 +1394,14 @@ impl Device {
     }
 }
 
+#[cfg(feature = "cuda")]
 const MAX_DEVICES: usize = 64;
+#[cfg(feature = "cuda")]
 static DEVICES: [OnceLock<Device>; MAX_DEVICES] = [const { OnceLock::new() }; MAX_DEVICES];
+#[cfg(feature = "cuda")]
 static PROCESS: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(feature = "cuda")]
 pub(crate) fn gpu(ordinal: i32) -> Result<&'static Device> {
     check_process()?;
     let slot = usize::try_from(ordinal).ok().and_then(|index| DEVICES.get(index))
@@ -1337,6 +1409,7 @@ pub(crate) fn gpu(ordinal: i32) -> Result<&'static Device> {
     Ok(slot.get_or_init(|| Device::new(ordinal)))
 }
 
+#[cfg(feature = "cuda")]
 /// Observed process-check backend. Reading this never initializes CUDA or arms a guard.
 #[derive(Debug)]
 pub struct ProcessGuardStatus {
@@ -1349,6 +1422,7 @@ pub struct ProcessGuardStatus {
     pub failure_errno: i32,
 }
 
+#[cfg(feature = "cuda")]
 pub fn process_guard_status() -> ProcessGuardStatus {
     #[cfg(all(target_os = "linux", feature = "kernel-fork-guard", not(feature = "strict-pid-guard")))]
     {
@@ -1368,6 +1442,7 @@ pub fn process_guard_status() -> ProcessGuardStatus {
     }
 }
 
+#[cfg(feature = "cuda")]
 fn check_process() -> Result<()> {
     #[cfg(all(target_os = "linux", feature = "kernel-fork-guard", not(feature = "strict-pid-guard")))]
     if let Some(result) = fork_guard::check() {
@@ -1376,6 +1451,7 @@ fn check_process() -> Result<()> {
     check_process_pid()
 }
 
+#[cfg(feature = "cuda")]
 fn check_process_pid() -> Result<()> {
     let pid = std::process::id();
     let owner = match PROCESS.load(Ordering::Relaxed) {
@@ -1390,6 +1466,7 @@ fn check_process_pid() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
 /// Excludes capture entry on this device. Lock order: gate, device table, fences,
 /// region waits. Hold it across short driver calls, never across a GPU wait or a callback.
 pub(crate) struct Gate {
@@ -1397,6 +1474,7 @@ pub(crate) struct Gate {
     _held: MutexGuard<'static, ()>,
 }
 
+#[cfg(feature = "cuda")]
 impl Gate {
     pub(crate) fn not_capturing(&self) -> Result<()> {
         if self.device.captures.load(Ordering::Acquire) != 0 {
@@ -1417,12 +1495,14 @@ impl Gate {
     }
 }
 
+#[cfg(feature = "cuda")]
 pub(crate) fn gate(ordinal: i32) -> Result<Gate> {
     let device = gpu(ordinal)?;
     let held = device.gate.lock().map_err(|_| Error::Poisoned("device gate mutex".into()))?;
     Ok(Gate { device, _held: held })
 }
 
+#[cfg(feature = "cuda")]
 /// Exclude driver work on this device while a capture runs, even before it is open.
 /// Short-lived holders finish first. The bound is a last resort: a holder may be this very
 /// thread, with no signal to tell. A refused capture falls back to eager.
@@ -1462,6 +1542,7 @@ pub fn enter_capture(device: i32) -> Result<GlobalCaptureGuard> {
     entered
 }
 
+#[cfg(feature = "cuda")]
 /// Bound a user callback's host interval. Only actual working alloc/free invalidates a
 /// measurement; CPU-only callbacks add no failure and this guard performs no CUDA work.
 pub fn enter_external_callback(device: i32) -> Result<GlobalCaptureGuard> {
@@ -1469,6 +1550,7 @@ pub fn enter_external_callback(device: i32) -> Result<GlobalCaptureGuard> {
     state.guard(&state.external_callbacks)
 }
 
+#[cfg(feature = "cuda")]
 /// A resident graph launch. Its retained Pins and pool references, not this host guard,
 /// own its device dependencies, so reclaim continues beside it. Only capture entry waits.
 pub fn enter_replay(device: i32) -> Result<GlobalCaptureGuard> {
@@ -1478,10 +1560,12 @@ pub fn enter_replay(device: i32) -> Result<GlobalCaptureGuard> {
     gate.device.guard(&gate.device.replays)
 }
 
+#[cfg(feature = "cuda")]
 pub fn is_capturing(device: i32) -> Result<bool> {
     Ok(gpu(device)?.captures.load(Ordering::Acquire) != 0)
 }
 
+#[cfg(feature = "cuda")]
 /// Capture entry waits for a final owner's destruction, without this thread holding the
 /// gate that destruction may need. Replay and recovery continue beside it.
 fn enter_retirement(device: i32) -> Result<GlobalCaptureGuard> {
@@ -1490,12 +1574,14 @@ fn enter_retirement(device: i32) -> Result<GlobalCaptureGuard> {
     gate.device.guard(&gate.device.retirements)
 }
 
+#[cfg(feature = "cuda")]
 pub struct GlobalCaptureGuard {
     count: &'static AtomicUsize,
     device: &'static Device,
     pid: u32,
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for GlobalCaptureGuard {
     fn drop(&mut self) {
         if self.pid == std::process::id() && decrement(self.count) == 0 {
@@ -1504,6 +1590,7 @@ impl Drop for GlobalCaptureGuard {
     }
 }
 
+#[cfg(feature = "cuda")]
 /// Own the right to submit native producer work outside actual CUDA capture.
 /// The caller retains this lease until every producer has checked completion; uncertain
 /// completion retains the lease along with the actual Fill/source owners. Graph replay
@@ -1512,13 +1599,16 @@ pub fn enter_producer(device: i32) -> Result<ProducerGuard> {
     gate(device)?.hold()
 }
 
+#[cfg(feature = "cuda")]
 pub type ProducerGuard = GlobalCaptureGuard;
 
+#[cfg(feature = "cuda")]
 fn poison(state: &mut State, error: Error) -> Error {
     state.poison = Some(error.to_string());
     error
 }
 
+#[cfg(feature = "cuda")]
 /// A stable reservation. Dropping Runtime's views leaves this region's physical cache intact.
 pub struct Region {
     gpu: &'static Device,
@@ -1531,11 +1621,13 @@ pub struct Region {
     source: Arc<dyn Source>,
 }
 
+#[cfg(feature = "cuda")]
 /// Final reservation ownership with no remaining public views or handles.
 pub struct RetiredRegion {
     _region: Region,
 }
 
+#[cfg(feature = "cuda")]
 impl Region {
     /// Never-reused process/core-wide reservation identity; independent of its VA.
     pub fn id(&self) -> u64 { self.id }
@@ -1899,16 +1991,19 @@ impl Region {
     }
 }
 
+#[cfg(feature = "cuda")]
 enum Preparation {
     Resident(Pin),
     Fill(Fill),
 }
 
+#[cfg(feature = "cuda")]
 /// Exclusive initialization of a mapped region. Uncommitted contents are never published.
 pub struct Fill {
     pin: Option<Pin>,
 }
 
+#[cfg(feature = "cuda")]
 impl Fill {
     fn region(&self) -> &Region {
         self.pin.as_ref().expect("uncommitted fill").region()
@@ -1978,6 +2073,7 @@ impl Fill {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Fill {
     /// Abort a fill whose writers are all checked complete: the pages hold no contents, and
     /// `Region::release_unready` may release them at once instead of after a context join.
@@ -2014,6 +2110,7 @@ impl Fill {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for Fill {
     fn drop(&mut self) {
         if let Some(pin) = &self.pin
@@ -2025,12 +2122,14 @@ impl Drop for Fill {
     }
 }
 
+#[cfg(feature = "cuda")]
 /// Physical pin + reservation ownership. The deleter of foreign storage must own this value.
 pub struct Pin {
     region: Option<Arc<Region>>,
     submission: Option<Arc<async_fill::Control>>,
 }
 
+#[cfg(feature = "cuda")]
 impl Pin {
     pub fn ptr(&self) -> u64 {
         self.region().ptr
@@ -2131,6 +2230,7 @@ impl Pin {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for Pin {
     fn drop(&mut self) {
         if let Some(region) = &self.region
@@ -2142,6 +2242,7 @@ impl Drop for Pin {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for Region {
     fn drop(&mut self) {
         if self.pid != std::process::id() {
@@ -2191,12 +2292,14 @@ impl Drop for Region {
     }
 }
 
+#[cfg(feature = "cuda")]
 /// Host-only cumulative physical-release observation. Wrap is handled conservatively by
 /// request-local checked subtraction; queued owner actions never change this counter.
 pub fn released_bytes(device: i32) -> Result<u64> {
     Ok(gpu(device)?.released.load(Ordering::Acquire))
 }
 
+#[cfg(feature = "cuda")]
 fn reclaim_completed(device: i32, wanted: usize) -> Result<usize> {
     let mut completed = 0;
     reclaim::release(device, wanted, usize::MAX, reclaim::Wait::No, reclaim::Protect::default(),
@@ -2204,6 +2307,7 @@ fn reclaim_completed(device: i32, wanted: usize) -> Result<usize> {
     Ok(completed)
 }
 
+#[cfg(feature = "cuda")]
 /// What the machine's host memory had for an allocation it refused: `wanted` more bytes, `free`
 /// under its `limit`, every executor's holdings counted and idle ones asked to give pages back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2213,6 +2317,7 @@ pub struct HostShort {
     pub limit: u64,
 }
 
+#[cfg(feature = "cuda")]
 impl std::fmt::Display for HostShort {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let gib = |bytes: u64| bytes as f64 / f64::from(1u32 << 30);
@@ -2225,22 +2330,27 @@ impl std::fmt::Display for HostShort {
     }
 }
 
+#[cfg(feature = "cuda")]
 /// The machine's one host admission (`set_host_admit`): room for `bytes` more host memory this process
 /// will pin, or what it lacked.
 pub type HostAdmit = fn(u64) -> std::result::Result<(), HostShort>;
 
+#[cfg(feature = "cuda")]
 static HOST_ADMIT: OnceLock<HostAdmit> = OnceLock::new();
 
+#[cfg(feature = "cuda")]
 /// Set once by the frontend that keeps the machine's host ledger (tensorfs-py), before pinned host
 /// memory is asked for. Without it, only the pin itself can refuse.
 pub fn set_host_admit(admit: HostAdmit) {
     let _ = HOST_ADMIT.set(admit);
 }
 
+#[cfg(feature = "cuda")]
 pub(crate) fn host_admit(bytes: u64) -> std::result::Result<(), HostShort> {
     HOST_ADMIT.get().map_or(Ok(()), |admit| admit(bytes))
 }
 
+#[cfg(feature = "cuda")]
 /// Development only, for the fault suite: from the `n`th next cuMemCreate on `device`, `times`
 /// of them fail as a physical out of memory would. `times` 0 clears it.
 pub fn fail_create_after(device: i32, n: u64, times: u64) -> Result<()> {
@@ -2248,6 +2358,7 @@ pub fn fail_create_after(device: i32, n: u64, times: u64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
 /// Development only: use at most this much of the card, as a smaller card would. The core
 /// keeps it true against the driver's own charge, which it samples at every slow path.
 pub fn set_limit(device: i32, limit: Option<usize>) -> Result<ReclaimReport> {
@@ -2263,6 +2374,7 @@ pub fn set_limit(device: i32, limit: Option<usize>) -> Result<ReclaimReport> {
     reclaim_room(device, state)
 }
 
+#[cfg(feature = "cuda")]
 fn reclaim_room(device: i32, state: &Device) -> Result<ReclaimReport> {
     let over = state.over(0);
     let mut report = ReclaimReport {
@@ -2278,16 +2390,19 @@ fn reclaim_room(device: i32, state: &Device) -> Result<ReclaimReport> {
     Ok(report)
 }
 
+#[cfg(feature = "cuda")]
 /// What a development cap sets aside for the driver's own reservation; 0 until one is sampled.
 pub fn driver_reservation(device: i32) -> Result<usize> {
     Ok(gpu(device)?.reservation.get().copied().unwrap_or(0))
 }
 
+#[cfg(feature = "cuda")]
 /// Bytes every completed fill has written on this device: host-to-device traffic.
 pub fn filled_bytes(device: i32) -> Result<u64> {
     Ok(gpu(device)?.lock()?.filled_bytes)
 }
 
+#[cfg(feature = "cuda")]
 /// Physical bytes of resident regions on this device.
 pub fn resident_bytes(device: i32) -> Result<usize> {
     Ok(gpu(device)?.pages.load(Ordering::Acquire))

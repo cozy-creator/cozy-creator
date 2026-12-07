@@ -2,6 +2,7 @@
 //! its last handle closes, the machine's death included. No scope outlives its machine, so a new
 //! machine has none of an earlier one's to sweep.
 #![allow(unsafe_code)]
+use super::MachineFacts;
 use crate::{Error, Result};
 use std::{
     io, mem,
@@ -168,15 +169,6 @@ pub struct Budget {
 /// Only Linux contains a machine in a cgroup of its own.
 pub fn contain(_: &str) -> std::result::Result<std::path::PathBuf, String> {
     Err("no cgroup v2 on this system".into())
-}
-
-/// What the kernel accounts for a contained machine; never read here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MachineFacts {
-    pub computer: u64,
-    pub outside: u64,
-    pub held: u64,
-    pub own: u64,
 }
 
 pub fn follow(_: impl FnOnce(&MachineFacts) -> (u64, u64)) -> Option<std::io::Result<Budget>> {

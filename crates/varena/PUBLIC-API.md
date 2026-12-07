@@ -110,10 +110,10 @@ rounding, so it isn't `working_live`.
 
 ## Building and linking
 
-`varena` builds only as a dylib, because a second linked copy would have its own device table. C and Rust clients link the wheel's `libvarena.so`, installed
-at `<prefix>/lib/varena-v1` with the header at `<prefix>/include/varena/v1/varena.h`. Python checks the loaded core's identity against the
-bundled one before importing `_ext`, and refuses a second allocator. `cozy` links no native core: `varena` is `tensorfs`'s optional `cuda` feature, enabled
-only by the wheel. Build the SDK with `crates/varena/bundle.py`, as `prove-host.sh` does.
+`varena` emits both `dylib` and `rlib`: the TensorFS wheel links the shared `libvarena.so` (`-C prefer-dynamic`) so every GPU frontend in one process shares
+one device table, while standalone CPU-only binaries (`cozy`, `tfs`) statically link only pure-CPU `varena::ledger` (`default-features = false`, zero CUDA/NVML/VMM).
+C and Rust clients link the wheel's `libvarena.so`, installed at `<prefix>/lib/varena-v1` with the header at `<prefix>/include/varena/v1/varena.h`. Python checks
+the loaded core's identity against the bundled one before importing `_ext`, and refuses a second allocator. Build the SDK with `crates/varena/bundle.py`, as `prove-host.sh` does.
 
 ## Examples
 

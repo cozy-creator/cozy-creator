@@ -892,7 +892,7 @@ pub(crate) const DISPLAY_FLOOR: u64 = 384 << 20;
 
 /// varena's host number has room for one more import-only parent ([`PARENT_BYTES`]).
 fn room_for_parent() -> bool {
-    varena_ledger::host::budget().room() >= PARENT_BYTES
+    varena::ledger::host::budget().room() >= PARENT_BYTES
 }
 
 /// The manifests live executors read. A download's GC must not evict them: an evicted file a
@@ -980,7 +980,7 @@ pub(crate) struct Pool {
     foreign: Mutex<BTreeMap<usize, Foreign>>,
     /// The host's ledger, supervised: an executor's exit is told to it, as to each GPU's.
     #[cfg(target_os = "linux")]
-    host_ledger: std::sync::OnceLock<Arc<varena_ledger::Table>>,
+    host_ledger: std::sync::OnceLock<Arc<varena::ledger::Table>>,
     /// Predicted requests whose weights it puts on a GPU while none is wanted (cl-1123).
     ahead: load_ahead::Ahead,
     // Drop session/resource custody before ending the actual spawning thread.
@@ -1086,7 +1086,7 @@ struct Device {
     memory: Option<Arc<memory::Gpu>>,
     /// What its executors hold and ask for. They and it meet here without any wire.
     #[cfg(target_os = "linux")]
-    ledger: Option<Arc<varena_ledger::Table>>,
+    ledger: Option<Arc<varena::ledger::Table>>,
     /// Open while it drove a display at the pool's start: its use is read for each request.
     display: Option<platform::gpu::Device>,
 }
@@ -1170,8 +1170,8 @@ impl Pool {
         let devices: Vec<Device> = envelope.iter().map(|entry| {
             #[cfg(target_os = "linux")]
             let open = || memory::row(entry, &config.inventory)
-                .and_then(|row| varena_ledger::parse_uuid(&row.device_uuid))
-                .and_then(|uuid| varena_ledger::Table::open(&uuid)
+                .and_then(|row| varena::ledger::parse_uuid(&row.device_uuid))
+                .and_then(|uuid| varena::ledger::Table::open(&uuid)
                     .map_err(|error| tracing::warn!("GPU {entry} has no ledger: {error}")).ok());
             Device {
                 entry: entry.clone(),
@@ -1268,7 +1268,7 @@ impl Pool {
                 tracing::warn!("GPU {index}'s idle executors end only with the machine: {error}");
             }
         }
-        match varena_ledger::Table::open_host() {
+        match varena::ledger::Table::open_host() {
             Ok(table) => {
                 let table = self.host_ledger.get_or_init(|| Arc::new(table)).clone();
                 let pool = Arc::downgrade(self);
@@ -3570,7 +3570,7 @@ impl Pool {
     /// priority: the first `few` while varena's host number leaves the page cache room
     /// (`Budget::cache`). Cache only: the kernel takes it back whenever anything needs the memory.
     fn read_ahead(&self, held: impl IntoIterator<Item = HeldGeneration>, few: usize) {
-        let mut room = varena_ledger::host::budget().cache();
+        let mut room = varena::ledger::host::budget().cache();
         let fits = |held: &HeldGeneration| {
             room = room.saturating_sub(i64::try_from(crate::import_pages::recorded(held)).unwrap_or(i64::MAX));
             room >= 0

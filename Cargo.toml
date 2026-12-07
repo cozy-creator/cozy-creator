@@ -19,7 +19,6 @@ members = [
     "crates/tensorfs-py",
     "crates/varena",
     "crates/varena-client",
-    "crates/varena-ledger",
 ]
 
 [workspace.package]
@@ -49,8 +48,8 @@ project-mount = { path = "crates/project-mount" }
 tensord = { path = "crates/tensord" }
 # Without `net` unless a member asks for it: api needs only the format.
 tensorfs = { path = "crates/tensorfs", default-features = false }
-varena = { path = "crates/varena" }
-varena-ledger = { path = "crates/varena-ledger" }
+# Pure-CPU `ledger` by default; GPU crates opt into `cuda` (+ `kernel-fork-guard`).
+varena = { path = "crates/varena", default-features = false }
 
 anstream = "1.0.0"
 anstyle = "1.0.14"

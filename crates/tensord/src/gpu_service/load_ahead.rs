@@ -382,7 +382,7 @@ impl Pool {
             if chunks.is_empty() {
                 continue;
             }
-            let room = move |cached: u64| varena_ledger::host::budget().room().saturating_sub(i64::try_from(before.saturating_add(cached)).unwrap_or(i64::MAX));
+            let room = move |cached: u64| varena::ledger::host::budget().room().saturating_sub(i64::try_from(before.saturating_add(cached)).unwrap_or(i64::MAX));
             let (listed, pool, woken) = (Arc::downgrade(item), Arc::downgrade(self), Arc::downgrade(engine));
             let (looks, wakes) = (Arc::downgrade(self), Arc::downgrade(engine));
             let live = move || {

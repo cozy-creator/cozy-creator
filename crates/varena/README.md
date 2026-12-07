@@ -146,7 +146,7 @@ already free beside the `C/4` floor, and evicts nothing.
 
 ## Sharing a GPU
 
-Each process takes a row in the GPU's ledger (`crates/varena-ledger`, Linux): one page of atomics.
+Each process takes a row in the GPU's ledger (`varena::ledger`, Linux): one page of atomics.
 An asker publishes `want`, each donor thread works out its own share and trims, and the asker
 retries the driver. Rows are advisory: a table that cannot open costs donations, never an
 allocation. Every participant donates in every mode.

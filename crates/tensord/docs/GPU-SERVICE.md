@@ -112,7 +112,7 @@ The machine builds its `GpuConfig` at start (`serve.rs`) from its GPUs and `conf
   with the executor's own code (a group's first fault names its GPU). A group forks from the generation's import-only parent like a
   single GPU does: the child takes the lane and NCCL seal with its environment; followers are spawned
   by rank 0.
-- Executors on one GPU trade memory through its ledger (`crates/varena-ledger`, one page in
+- Executors on one GPU trade memory through its ledger (`crates/varena/src/ledger`, one page in
   `/dev/shm`), in both modes: one the driver refuses asks its peers, each works out its own share and
   trims what is idle, and the allocation retries. The machine makes no byte decision. It watches the
   page: an asker its peers could not help waits for the machine to end the least recently used idle
