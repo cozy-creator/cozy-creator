@@ -1,9 +1,10 @@
 //! Localized FFI boundary for CUDA Driver API (`libcuda`), `cuBLASLt`, `varena` pin/fill
 //! transitions, and precompiled per-SM Ember kernel sidecars (`ember-kernels`).
 //!
-//! This is the ONLY module in `ember-dit` permitted to contain `unsafe` code. Every library is
-//! loaded dynamically via `libloading` so `--features cuda` compiles cleanly on headless build
-//! machines without requiring the NVIDIA SDK at link time.
+//! This module (together with `nccl_ffi`) is the localized FFI boundary permitted to contain
+//! `unsafe` code in `ember-dit`. Every library is loaded dynamically via `libloading` so
+//! `--features cuda` compiles cleanly on headless build machines without requiring the NVIDIA SDK
+//! at link time.
 
 #![allow(unsafe_code)]
 
@@ -72,8 +73,32 @@ pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR`.
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+/// `CU_MEMORYTYPE_DEVICE` for `CUDA_MEMCPY2D`.
+const CU_MEMORYTYPE_DEVICE: c_int = 0x02;
+
+/// Exact C-ABI layout of `CUDA_MEMCPY2D_v2` from NVIDIA `cuda.h`.
+#[repr(C)]
+struct CudaMemcpy2d {
+    src_x_in_bytes: usize,
+    src_y: usize,
+    src_memory_type: c_int,
+    src_host: *const c_void,
+    src_device: CuDevicePtr,
+    src_array: *mut c_void,
+    src_pitch: usize,
+    dst_x_in_bytes: usize,
+    dst_y: usize,
+    dst_memory_type: c_int,
+    dst_host: *mut c_void,
+    dst_device: CuDevicePtr,
+    dst_array: *mut c_void,
+    dst_pitch: usize,
+    width_in_bytes: usize,
+    height: usize,
+}
 
 type FnCuInit = unsafe extern "system" fn(c_uint) -> CuResult;
+type FnCuDeviceGetCount = unsafe extern "system" fn(*mut c_int) -> CuResult;
 type FnCuDeviceGet = unsafe extern "system" fn(*mut CuDevice, c_int) -> CuResult;
 type FnCuDeviceGetAttribute =
     unsafe extern "system" fn(*mut c_int, c_int, CuDevice) -> CuResult;
@@ -98,6 +123,7 @@ type FnCuMemcpyDtoHAsync =
     unsafe extern "system" fn(*mut c_void, CuDevicePtr, usize, CuStream) -> CuResult;
 type FnCuMemcpyDtoDAsync =
     unsafe extern "system" fn(CuDevicePtr, CuDevicePtr, usize, CuStream) -> CuResult;
+type FnCuMemcpy2DAsync = unsafe extern "system" fn(*const CudaMemcpy2d, CuStream) -> CuResult;
 type FnCuMemsetD8Async = unsafe extern "system" fn(CuDevicePtr, u8, usize, CuStream) -> CuResult;
 type FnCuModuleLoad = unsafe extern "system" fn(*mut CuModule, *const c_char) -> CuResult;
 type FnCuModuleLoadData = unsafe extern "system" fn(*mut CuModule, *const c_void) -> CuResult;
@@ -129,6 +155,7 @@ type FnCuGraphDestroy = unsafe extern "system" fn(CuGraph) -> CuResult;
 pub struct CudaDriver {
     _lib: Library,
     cu_init: FnCuInit,
+    cu_device_get_count: FnCuDeviceGetCount,
     cu_device_get: FnCuDeviceGet,
     cu_device_get_attribute: FnCuDeviceGetAttribute,
     cu_device_primary_ctx_retain: FnCuDevicePrimaryCtxRetain,
@@ -149,6 +176,7 @@ pub struct CudaDriver {
     cu_memcpy_htod_async: FnCuMemcpyHtoDAsync,
     cu_memcpy_dtoh_async: FnCuMemcpyDtoHAsync,
     cu_memcpy_dtod_async: FnCuMemcpyDtoDAsync,
+    cu_memcpy_2d_async: FnCuMemcpy2DAsync,
     cu_memset_d8_async: FnCuMemsetD8Async,
     cu_module_load: FnCuModuleLoad,
     cu_module_load_data: FnCuModuleLoadData,
@@ -195,6 +223,7 @@ impl CudaDriver {
         }
         let driver = Self {
             cu_init: sym!(b"cuInit\0", FnCuInit),
+            cu_device_get_count: sym!(b"cuDeviceGetCount\0", FnCuDeviceGetCount),
             cu_device_get: sym!(b"cuDeviceGet\0", FnCuDeviceGet),
             cu_device_get_attribute: sym!(b"cuDeviceGetAttribute\0", FnCuDeviceGetAttribute),
             cu_device_primary_ctx_retain: sym!(
@@ -221,6 +250,7 @@ impl CudaDriver {
             cu_memcpy_htod_async: sym!(b"cuMemcpyHtoDAsync_v2\0", FnCuMemcpyHtoDAsync),
             cu_memcpy_dtoh_async: sym!(b"cuMemcpyDtoHAsync_v2\0", FnCuMemcpyDtoHAsync),
             cu_memcpy_dtod_async: sym!(b"cuMemcpyDtoDAsync_v2\0", FnCuMemcpyDtoDAsync),
+            cu_memcpy_2d_async: sym!(b"cuMemcpy2DAsync_v2\0", FnCuMemcpy2DAsync),
             cu_memset_d8_async: sym!(b"cuMemsetD8Async\0", FnCuMemsetD8Async),
             cu_module_load: sym!(b"cuModuleLoad\0", FnCuModuleLoad),
             cu_module_load_data: sym!(b"cuModuleLoadData\0", FnCuModuleLoadData),
@@ -241,6 +271,16 @@ impl CudaDriver {
         // SAFETY: `cuInit(0)` initializes the CUDA driver once per process.
         check_cu("cuInit", unsafe { (driver.cu_init)(0) })?;
         Ok(driver)
+    }
+
+    /// Query the number of CUDA-capable devices visible to this process (`cuDeviceGetCount`).
+    pub fn device_count(&self) -> Result<c_int> {
+        let mut count: c_int = 0;
+        // SAFETY: `count` is a valid out-pointer and driver is initialized.
+        check_cu("cuDeviceGetCount", unsafe {
+            (self.cu_device_get_count)(&mut count)
+        })?;
+        Ok(count)
     }
 
     /// Resolve a CUDA device handle for `ordinal` (e.g. `0`).
@@ -469,6 +509,51 @@ impl CudaDriver {
         // SAFETY: Caller guarantees valid device buffers and stream lifetime.
         check_cu("cuMemcpyDtoDAsync_v2", unsafe {
             (self.cu_memcpy_dtod_async)(dst_device, src_device, byte_count, stream)
+        })
+    }
+
+    /// Strided 2D device-to-device async copy (`cuMemcpy2DAsync_v2`).
+    ///
+    /// # Safety
+    /// `dst_device` and `src_device` must be valid device buffers on `stream`'s active context
+    /// large enough for `height` rows at their respective pitches and X byte offsets.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn memcpy_2d_dtod_async(
+        &self,
+        dst_device: CuDevicePtr,
+        dst_pitch: usize,
+        dst_x_bytes: usize,
+        src_device: CuDevicePtr,
+        src_pitch: usize,
+        src_x_bytes: usize,
+        width_bytes: usize,
+        height: usize,
+        stream: CuStream,
+    ) -> Result<()> {
+        if width_bytes == 0 || height == 0 {
+            return Ok(());
+        }
+        let desc = CudaMemcpy2d {
+            src_x_in_bytes: src_x_bytes,
+            src_y: 0,
+            src_memory_type: CU_MEMORYTYPE_DEVICE,
+            src_host: std::ptr::null(),
+            src_device,
+            src_array: std::ptr::null_mut(),
+            src_pitch,
+            dst_x_in_bytes: dst_x_bytes,
+            dst_y: 0,
+            dst_memory_type: CU_MEMORYTYPE_DEVICE,
+            dst_host: std::ptr::null_mut(),
+            dst_device,
+            dst_array: std::ptr::null_mut(),
+            dst_pitch,
+            width_in_bytes: width_bytes,
+            height,
+        };
+        // SAFETY: Caller guarantees valid device buffers, pitches, and stream lifetime.
+        check_cu("cuMemcpy2DAsync_v2", unsafe {
+            (self.cu_memcpy_2d_async)(&desc, stream)
         })
     }
 
@@ -902,6 +987,12 @@ impl CudaBlockGraphRuntime {
         Ok((major * 10 + minor) as u32)
     }
 
+    /// Bind this runtime's primary CUDA context as current on the calling thread.
+    pub fn make_current(&self) -> Result<()> {
+        // SAFETY: `self.context` is the live retained primary context owned by `self`.
+        unsafe { self.driver.ctx_set_current(self.context) }
+    }
+
     /// Synchronize `compute_stream`.
     pub fn sync_compute(&self) -> Result<()> {
         // SAFETY: `self.compute_stream` is a live stream owned by `self`.
@@ -926,6 +1017,44 @@ impl CudaBlockGraphRuntime {
         unsafe {
             self.driver
                 .memcpy_dtod_async(dst, src, bytes, self.compute_stream)
+        }
+    }
+
+    /// Strided 2D device-to-device async copy on `compute_stream` (used for zero-CPU Ulysses
+    /// head-slice packing and unpacking on GPU).
+    #[allow(clippy::too_many_arguments)]
+    pub fn memcpy_2d_dtod_on_compute(
+        &self,
+        dst: CuDevicePtr,
+        dst_pitch: usize,
+        dst_x_bytes: usize,
+        src: CuDevicePtr,
+        src_pitch: usize,
+        src_x_bytes: usize,
+        width_bytes: usize,
+        height: usize,
+    ) -> Result<()> {
+        if width_bytes == 0 || height == 0 {
+            return Ok(());
+        }
+        if dst == 0 || src == 0 {
+            return Err(Error::Kernel(
+                "null device pointer in memcpy_2d_dtod_on_compute".into(),
+            ));
+        }
+        // SAFETY: Non-null device addresses supplied by owned `DeviceBuf`s on this runtime's context.
+        unsafe {
+            self.driver.memcpy_2d_dtod_async(
+                dst,
+                dst_pitch,
+                dst_x_bytes,
+                src,
+                src_pitch,
+                src_x_bytes,
+                width_bytes,
+                height,
+                self.compute_stream,
+            )
         }
     }
 

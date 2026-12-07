@@ -21,8 +21,8 @@
 //!   Cargo package `flux-2`).
 //! - Per-block `CUgraphExec` granularity: WDDM-safe (<2 s TDR limit), instant cooperative
 //!   block-boundary cancellation, and deterministic 6 GiB consumer-GPU VMM streaming.
-//! - Crate root denies `unsafe_code`; all CUDA Driver / cuBLASLt FFI lives exclusively inside
-//!   `cuda_ffi` (gated behind `--features cuda`).
+//! - Crate root denies `unsafe_code`; all CUDA Driver / cuBLASLt / NCCL FFI lives exclusively
+//!   inside `cuda_ffi` and `nccl_ffi` (gated behind `--features cuda`).
 
 #![deny(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -34,8 +34,11 @@ pub mod flux2_runner;
 pub mod graph;
 pub use ember_kernels as kernels;
 pub mod models;
+#[cfg(feature = "cuda")]
+pub mod nccl_ffi;
 pub mod scheduler;
 pub mod server;
+pub mod ulysses;
 pub mod weights;
 
 use std::path::Path;
