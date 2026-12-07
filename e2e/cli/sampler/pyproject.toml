@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "cr-346's cell: lm.generate's tokens against vLLM 0.19.1's sampler on the same logits"
 requires-python = ">=3.12"
 dependencies = [
-    "cozy-runtime[media]>=0.49.0.dev0,<0.50",
+    "cozy-runtime[media]>=0.50.0.dev0,<0.51",
     "msgspec>=0.19",
     "numpy>=1.26",
     "pillow>=12",
