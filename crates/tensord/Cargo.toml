@@ -37,7 +37,6 @@ zip.workspace = true
 pep440_rs = { version = "0.7.3", default-features = false }
 axum.workspace = true
 ed25519-dalek = { workspace = true, features = ["pem", "pkcs8"] }
-rcgen.workspace = true
 base64.workspace = true
 sha2.workspace = true
 rustls.workspace = true
