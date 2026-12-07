@@ -128,6 +128,8 @@ def clock_scale_ratio(
     sides report positive SM clocks, the cell is uncapped (not PCIe-paging bound), and the
     comparison crosses pods.
     """
+    if base_val <= 0:
+        return 1.0, 1.0, False
     raw = cand_val / base_val
     scaled = (
         not capped

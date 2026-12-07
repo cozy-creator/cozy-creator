@@ -85,12 +85,12 @@ PROFILES: dict[ProfileName, ProfileSpec] = {
         cells=(
             CellSpec(
                 'sdxl', 'sdxl', 'generate',
-                ('prompt=A ceramic teapot on a wooden table at dawn', 'width:=1024', 'height:=1024', 'steps:=20', 'seed:=42'),
+                ('prompt=A ceramic teapot on a wooden table at dawn', 'aspect_ratio=1:1', 'megapixels:=1', 'steps:=20', 'seed:=42'),
                 warm_runs=1,
             ),
             CellSpec(
                 'klein', 'flux.3-klein', 'generate_turbo',
-                ('prompt=A sunlit lighthouse above calm coastal waves', 'width:=1024', 'height:=1024', 'seed:=43'),
+                ('prompt=A sunlit lighthouse above calm coastal waves', 'aspect_ratio=1:1', 'megapixels:=1', 'seed:=43'),
                 warm_runs=1,
             ),
             CellSpec(
@@ -115,7 +115,7 @@ PROFILES: dict[ProfileName, ProfileSpec] = {
         cells=(
             CellSpec(
                 'sdxl-6g', 'sdxl', 'generate',
-                ('prompt=A studio glass sphere reflecting pine trees', 'width:=1024', 'height:=1024', 'steps:=20', 'seed:=101'),
+                ('prompt=A studio glass sphere reflecting pine trees', 'aspect_ratio=1:1', 'megapixels:=1', 'steps:=20', 'seed:=101'),
                 warm_runs=1, vram_cap='6GiB',
             ),
             CellSpec(
@@ -150,7 +150,7 @@ PROFILES: dict[ProfileName, ProfileSpec] = {
             ),
             CellSpec(
                 'ltx-2g', 'ltx-2.5', 'generate',
-                ('prompt=A red fox walking softly through fresh winter snow', 'duration:=5', 'seed:=203'),
+                ('prompt=A red fox walking softly through fresh winter snow', 'duration_s:=5', 'seed:=203'),
                 warm_runs=1, gpus=2,
             ),
         ),
@@ -165,7 +165,7 @@ PROFILES: dict[ProfileName, ProfileSpec] = {
         cells=(
             CellSpec(
                 'sdxl', 'sdxl', 'generate',
-                ('prompt=A ceramic teapot on a wooden table at dawn', 'width:=1024', 'height:=1024', 'steps:=20', 'seed:=301'),
+                ('prompt=A ceramic teapot on a wooden table at dawn', 'aspect_ratio=1:1', 'megapixels:=1', 'steps:=20', 'seed:=301'),
                 warm_runs=2,
             ),
             CellSpec(
@@ -240,7 +240,7 @@ class RentalGuard:
             self.rental_ids.append(rid)
 
     def _run_json(self, args: list[str], timeout: int = 60, cwd: str | None = None) -> tuple[int, list[dict[str, object]], str]:
-        p = subprocess.run([self.cli, *args], capture_output=True, text=True, timeout=timeout, cwd=cwd)
+        p = subprocess.run([self.cli, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, cwd=cwd)
         return p.returncode, _parse_json_lines(p.stdout) + _parse_json_lines(p.stderr), (p.stderr or p.stdout).strip()
 
     def live_rentals(self) -> tuple[int | None, list[dict[str, object]]]:
@@ -281,7 +281,17 @@ class RentalGuard:
         for run in _as_list(docs[-1].get('runs')):
             r = _as_dict(run)
             if r.get('status') in ('queued', 'in_progress') and isinstance(r.get('id'), str):
-                subprocess.run([self.cli, 'run', 'cancel', str(r['id']), '-y'], capture_output=True, text=True, cwd=self.project_dir, timeout=30)
+                try:
+                    subprocess.run(
+                        [self.cli, 'run', 'cancel', str(r['id']), '-y'],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        cwd=self.project_dir,
+                        timeout=30,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
 
     def cleanup(self) -> bool:
         """End every tracked rental and strictly verify rentals.count == 0 (unless allow_existing)."""
@@ -298,7 +308,7 @@ class RentalGuard:
             for attempt in range(1, 13):
                 flags = ['machine', 'end', rid, '-y'] + (['--force'] if attempt > 2 else [])
                 try:
-                    subprocess.run([self.cli, *flags], capture_output=True, text=True, timeout=60)
+                    subprocess.run([self.cli, *flags], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
                 if not self.is_listed(rid):
@@ -326,7 +336,7 @@ class RentalGuard:
 
 def check_auth(cli: str) -> str:
     """Verify `cozy whoami --json` is signed in ($0)."""
-    p = subprocess.run([cli, 'whoami', '--json'], capture_output=True, text=True, timeout=30)
+    p = subprocess.run([cli, 'whoami', '--json'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
     docs = _parse_json_lines(p.stdout)
     if p.returncode != 0 or not docs:
         raise RuntimeError(f'`{cli} whoami --json` failed: {(p.stderr or p.stdout).strip()[:300]}')
@@ -354,9 +364,9 @@ def check_local_wheels(runtime: str | None, tensorfs: str | None) -> list[str]:
     if len(local_wheels) == 2 and shutil.which('uv'):
         with tempfile.TemporaryDirectory(prefix='gpu-check-dry-') as tmp:
             venv = os.path.join(tmp, 'venv')
-            v = subprocess.run(['uv', 'venv', '-q', '-p', '3.12', venv], capture_output=True, text=True, timeout=60)
+            v = subprocess.run(['uv', 'venv', '-q', '-p', '3.12', venv], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
             if v.returncode == 0:
-                dry = subprocess.run(['uv', 'pip', 'install', '--dry-run', '-p', venv, *local_wheels], capture_output=True, text=True, timeout=120)
+                dry = subprocess.run(['uv', 'pip', 'install', '--dry-run', '-p', venv, *local_wheels], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
                 if dry.returncode != 0:
                     raise RuntimeError(f'local wheels do not install together: {(dry.stderr or dry.stdout).strip()[-400:]}')
                 notes.append('uv pip --dry-run: wheels resolve together')
@@ -371,7 +381,7 @@ def quote_offer(cli: str, sku: str, gpus: int, disk_gb: int, provider: ProviderN
     cmd = [cli, 'machine', 'rent', sku, '--gpus', str(gpus), '--disk-gb', str(disk_gb), '--json']
     if provider != 'auto':
         cmd += ['--provider', provider]
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     combined = p.stdout + '\n' + p.stderr
     docs = _parse_json_lines(p.stdout) + _parse_json_lines(p.stderr)
     quote_obj: dict[str, object] = {}
@@ -392,7 +402,7 @@ def quote_offer(cli: str, sku: str, gpus: int, disk_gb: int, provider: ProviderN
 
 
 def extract_record_metrics(rec: dict[str, object]) -> tuple[float | None, float | None]:
-    """Return (execution_s, peak_vram_gib) from one `cozy run show --json --full` record."""
+    """Return (execution_s, peak_vram_gib) from one `cozy --json --full run watch <ref> --once` record."""
     exec_ms = _as_float(rec.get('execution_ms'))
     if exec_ms is None:
         a, b = _as_float(rec.get('created_at_ms')), _as_float(rec.get('settled_at_ms'))
@@ -447,7 +457,7 @@ def rent_pod(
     if provider != 'auto':
         cmd += ['--provider', provider]
     t0 = time.monotonic()
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     rid = ''
     stdout_lines: list[str] = []
     assert proc.stdout is not None
@@ -470,7 +480,7 @@ def rent_pod(
     if rc != 0 or not rid:
         raise RuntimeError(f'rent failed (exit {rc}): {(stderr_text or "".join(stdout_lines)).strip()[-400:]}')
     boot_s = round(time.monotonic() - t0, 1)
-    show = subprocess.run([guard.cli, '--json', 'machine', 'show', rid], capture_output=True, text=True, timeout=60)
+    show = subprocess.run([guard.cli, '--json', 'machine', 'show', rid], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     docs = _parse_json_lines(show.stdout)
     if show.returncode != 0 or not docs:
         raise RuntimeError(f'machine show {rid} failed: {(show.stderr or show.stdout).strip()[:300]}')
@@ -482,6 +492,8 @@ def rent_pod(
 
 
 def apply_update(cli: str, machine: str, *, runtime: str | None = None, tensorfs: str | None = None, vram_cap: str | None = None) -> None:
+    if not (runtime or tensorfs or vram_cap):
+        return
     cmd = [cli, '--json', 'machine', 'update', machine, '-y']
     if runtime:
         cmd += ['--runtime', runtime]
@@ -489,9 +501,7 @@ def apply_update(cli: str, machine: str, *, runtime: str | None = None, tensorfs
         cmd += ['--tensorfs', tensorfs]
     if vram_cap:
         cmd += ['--gpu-memory-limit', vram_cap]
-    if len(cmd) == 5:
-        return
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
     if p.returncode != 0:
         raise RuntimeError(f'machine update failed: {(p.stderr or p.stdout).strip()[-400:]}')
 
@@ -500,7 +510,7 @@ def run_one_call(cli: str, project_dir: str, machine: str, target: str, args: li
     cmd = [cli, '--json', 'run', target, '--on', machine, *args]
     if gpus is not None:
         cmd += ['--gpus', str(gpus)]
-    p = subprocess.run(cmd, capture_output=True, text=True, cwd=project_dir, timeout=1800)
+    p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, cwd=project_dir, timeout=1800)
     docs = _parse_json_lines(p.stdout)
     run_ref = ''
     for d in docs:
@@ -517,9 +527,9 @@ def run_one_call(cli: str, project_dir: str, machine: str, target: str, args: li
             run_ref = m.group(1)
     if not run_ref:
         return {'status': 'failed', 'reason': f'no run handle (exit {p.returncode}): {(p.stderr or p.stdout).strip()[-240:]}'}
-    show = subprocess.run([cli, '--json', '--full', 'run', 'show', run_ref], capture_output=True, text=True, cwd=project_dir, timeout=60)
-    show_docs = _parse_json_lines(show.stdout)
-    rec: dict[str, object] = show_docs[-1] if show_docs else {'status': 'failed', 'reason': f'run show failed: {show.stderr.strip()[:200]}'}
+    watch = subprocess.run([cli, '--json', '--full', 'run', 'watch', run_ref, '--once'], stdin=subprocess.DEVNULL, capture_output=True, text=True, cwd=project_dir, timeout=60)
+    watch_docs = _parse_json_lines(watch.stdout)
+    rec: dict[str, object] = watch_docs[-1] if watch_docs else {'status': 'failed', 'reason': f'run watch --once failed: {watch.stderr.strip()[:200]}'}
     with open(out_path, 'w') as f:
         json.dump(rec, f, indent=2)
     return rec
@@ -662,9 +672,8 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = os.path.abspath(args.out) if args.out else tempfile.mkdtemp(prefix=f'gpu-check-{profile.name}-')
     os.makedirs(out_dir, exist_ok=True)
     proj_dir = os.path.join(out_dir, 'project')
-    os.makedirs(proj_dir, exist_ok=True)
     guard.project_dir = proj_dir
-    new_p = subprocess.run([args.cli, 'new', proj_dir], capture_output=True, text=True, timeout=60)
+    new_p = subprocess.run([args.cli, 'new', '--unencrypted', proj_dir], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     if new_p.returncode != 0:
         print(f'error: cozy new failed: {(new_p.stderr or new_p.stdout).strip()[:300]}', file=sys.stderr)
         return 1
