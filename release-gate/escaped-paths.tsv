@@ -14,10 +14,10 @@ prompt-lm-capture	@run pk:p-h3-image/** pk:sdxl/** pk:flux.3-klein/** rg:release
 h3-u2-short-sparse	@run pk:minimax-h3/** rg:release-gate/suites/multi-gpu/** rg:release-gate/suites/execution/multi-gpu/**
 h3-u2-short-exchange	@run pk:minimax-h3/** rg:release-gate/suites/multi-gpu/** rg:release-gate/suites/execution/multi-gpu/**
 h3-u2-finetune-video	@run pk:minimax-h3/** rg:release-gate/suites/multi-gpu/** rg:release-gate/suites/execution/multi-gpu/**
-upscale-qwen-dists	@run pk:qwen-image-2/** rg:release-gate/suites/upscale/** rg:release-gate/sessions/fixtures/upscale-bench/**
-upscale-seedvr2-dists	@run pk:seedvr2/** rg:release-gate/suites/upscale/** rg:release-gate/sessions/fixtures/upscale-bench/**
+upscale-qwen-dists	@run pk:qwen-image-2/** rg:release-gate/suites/upscale/**
+upscale-seedvr2-dists	@run pk:seedvr2/** rg:release-gate/suites/upscale/**
 rental-idle-through-updates	@machine rg:release-gate/suites/rentals/**
 rental-stop-closes	@machine rg:release-gate/suites/rentals/**
-edit-chain-hold	@run pk:qwen-image-2/** rg:release-gate/suites/edit/** rg:release-gate/sessions/fixtures/qwen-edit/**
-edit-chain-crisp	@run pk:qwen-image-2/** rg:release-gate/suites/edit/** rg:release-gate/sessions/fixtures/qwen-edit/**
+edit-chain-hold	@run pk:qwen-image-2/** rg:release-gate/suites/edit/**
+edit-chain-crisp	@run pk:qwen-image-2/** rg:release-gate/suites/edit/**
 ltx-u2-t2v-video	@run pk:ltx-2.5/** rg:release-gate/suites/multi-gpu/** rg:release-gate/suites/execution/multi-gpu/**

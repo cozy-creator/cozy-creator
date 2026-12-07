@@ -2,7 +2,7 @@
 # edits of a photo: "if you use images as references, like A -> B -> C and keep editing them, it introduces noise"; "see if you
 # can do anything about chained loss".
 # Run when a release changes qwen-image-2 or the Runtime: escaped.tsv's `packages=qwen-image-2` rows require it then.
-# The bench (sessions/fixtures/qwen-edit, sources.tsv): a Wikimedia Commons photo kept in the private benchmarks repo's
+# The bench (suites/edit/fixtures, sources.tsv): a Wikimedia Commons photo kept in the private benchmarks repo's
 # edit/originals (the workflow's checkout, EDIT_ORIGINALS), sha256-checked, built on this runner by make_set.py.
 # edit-chain-g1..g<N>: CHAIN's small edits from the 1280x1600 photo (chain/miyara-0.png), each output the next one's picture, as a
 # box edits a take's file: qwen-image-2/generate_turbo, the Image tool's defaults (Turbo, 2 MP), prompt upsampling off so the words
@@ -32,7 +32,7 @@ SHOWS=(
   "A photo of a smiling woman with curly dark hair and gold hoop earrings in a red striped shirt, in a sunny park with green trees"
 )
 CHAIN_BAR=0.08 CRISP_BAR=1.5 LANDS_BAR=0.10
-EDIT=$HERE/sessions/fixtures/qwen-edit EDIT_PY=${RUNNER_TEMP:-/tmp}/edit-iqa
+EDIT=$HERE/suites/edit/fixtures EDIT_PY=${RUNNER_TEMP:-/tmp}/edit-iqa
 EDIT_ROWS=(edit-chain-hold edit-chain-crisp edit-chain-lands)
 ref() { jq -cn --arg i "$1" '[{name: "photo", image: $i}]'; }
 # The bench first (Pillow alone, seconds); the scorer's torch, pyiqa and OpenCV install while the cells run.

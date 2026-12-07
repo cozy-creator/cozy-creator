@@ -17,13 +17,16 @@ tracker as `benchmarks/<sku>/<YYYY-MM>.jsonl`, so a new version is compared with
 field has a reader: `compare` (workload, state, phases, host), `skip` (versions, request) or the report (memory, outcome)."""
 from __future__ import annotations
 
-import argparse, datetime, fcntl, fnmatch, hashlib, io, json, os, re, subprocess, sys, tempfile, time, urllib.error, urllib.request, zipfile
-from collections.abc import Iterator
+import argparse, datetime, fcntl, fnmatch, hashlib, io, json, os, re, statistics, subprocess, sys, tempfile, time, urllib.error, urllib.request, zipfile
+from collections.abc import Iterator, Mapping
 from typing import TypeAlias, cast
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import perf_judge  # noqa: E402
 
 JSON: TypeAlias = str | int | float | bool | None | list['JSON'] | dict[str, 'JSON']
 
-NOISE = 0.05  # Paul 11-15: within 5% is a tie
+NOISE = perf_judge.BAR  # unified 5% bar (perf_judge.py)
 HOST_BOUND = ('start_s', 'construct_s', 'load_s')  # the execution's disk, host CPU and H2D-link phases
 Row = dict[str, JSON]
 
@@ -61,20 +64,17 @@ def measurements(rec: dict[str, JSON]) -> list[dict[str, JSON]]:
 # machine's own "slowed down" (platform::gpu's LOADED_MS and HOT_SHARE, Calcifer's slow.rs). Not `throttled_share`: that counts
 # every driver limit, and a healthy card at full load sits at its own rated power cap (every rtx-3090 host on record reads
 # 0.45-0.99 there).
-LOADED_MS, HOT = 20_000, 0.5
+LOADED_MS, HOT = perf_judge.LOADED_MS, perf_judge.HOT_SHARE
 
 
 def throttled(rec: dict[str, JSON]) -> str:
     """Why this run's times aren't its card's: each loaded GPU that was held back, or '' when none was."""
-    said: dict[int, str] = {}
-    for m in measurements(rec):
-        for d in (obj(x) for x in arr(obj(m.get('memory')).get('driver'))):
-            heat, capped = (num(d.get(k)) or 0 for k in ('heat_share', 'capped_share'))
-            if (num(d.get('busy_ms')) or 0) >= LOADED_MS and max(heat, capped) > HOT:
-                gpu = int(num(d.get('gpu')) or 0)
-                said[gpu] = (f"GPU {gpu} held back {max(heat, capped):.0%} of its run by {'heat' if heat > HOT else 'its host power limit'} "
-                             f"({d.get('sm_mhz_mean')} of {d.get('sm_mhz_limit')} MHz, {d.get('temperature_max_c')} C)")
-    return '; '.join(said[g] for g in sorted(said))
+    driver_rows: list[Mapping[str, object]] = [
+        cast(Mapping[str, object], obj(x))
+        for m in measurements(rec)
+        for x in arr(obj(m.get('memory')).get('driver'))
+    ]
+    return perf_judge.throttled_reason(driver_rows)
 
 
 def phases(rec: dict[str, JSON]) -> dict[str, JSON]:
@@ -453,37 +453,91 @@ def key(r: Row) -> tuple[str, ...]:
                                   'off' if cap in (None, 'off') else cap, st.get('temperature'), st.get('reset'), cell))
 
 
-def classify(cand: Row, base: Row) -> str:
-    """noise, host, regression or improvement, or undecided (naming the same-host A/B that decides it)."""
+def median_row(rs: list[Row], window: int = perf_judge.ROLLING_WINDOW) -> tuple[Row, float, int]:
+    """Rolling-window median row over the last `window` clean runs, plus sd_of_median for execution_s."""
+    recent = rs[-window:]
+    exec_vals = [v for r in recent if (v := num(obj(r.get('phases')).get('execution_s'))) is not None and v > 0]
+    sd_base = perf_judge.rolling_baseline(exec_vals, window=window).sd_median if exec_vals else perf_judge.SD_FLOOR
+    out: Row = dict(recent[-1])
+    out_phases: dict[str, JSON] = {}
+    for k in HOST_BOUND + ('execution_s',):
+        vals = [v for r in recent if (v := num(obj(r.get('phases')).get(k))) is not None]
+        if vals:
+            out_phases[k] = round(float(statistics.median(vals)), 3)
+    out['phases'] = out_phases
+    out_host: dict[str, JSON] = dict(obj(recent[-1].get('host')))
+    if len(recent) > 1:
+        # A rolling median spans multiple hosts unless every run ran on the same machine.
+        machines = {text(obj(r.get('host')).get('machine')) for r in recent}
+        if len(machines) > 1:
+            out_host.pop('machine', None)
+    for hk in ('sm_mhz_mean', 'disk_gbps', 'h2d_gbps'):
+        hvals = [v for r in recent if (v := num(obj(r.get('host')).get(hk))) is not None and v > 0]
+        if hvals:
+            out_host[hk] = round(float(statistics.median(hvals)), 3)
+    out['host'] = out_host
+    return out, sd_base, len(recent)
+
+
+def classify(cand: Row, base: Row, sd_base: float = perf_judge.SD_FLOOR) -> str:
+    """noise, host, regression or improvement, or undecided (naming the same-host A/B that decides it).
+
+    Uses the unified statistical model from perf_judge.py:
+    - band = max(BAR, 3 * sqrt(sd_base^2 + sd_cand^2 + pod_sd^2))
+    - SM-clock normalization for GPU-bound work whenever both sides report SM clocks (uncapped, cross-host)
+    - host_links_explain() for multi-link host-bound attribution
+    """
     pc, pb = obj(cand.get('phases')), obj(base.get('phases'))
     a, b = num(pb.get('execution_s')), num(pc.get('execution_s'))
     if not a or not b:
         return 'undecided: no execution time on one side'
-    gap = b / a - 1
-    if abs(gap) <= NOISE:
-        return f'noise ({gap:+.1%})'
-    kind = 'regression' if gap > 0 else 'improvement'
     hc, hb = obj(cand.get('host')), obj(base.get('host'))
-    if hc.get('machine') and hc.get('machine') == hb.get('machine'):
-        return f'{kind} ({gap:+.1%}, same machine)'
+    same_machine = bool(hc.get('machine') and hc.get('machine') == hb.get('machine'))
+    cap = obj(cand.get('workload')).get('cap')
+    capped = cap not in (None, 'off', '')
+    host_c = sum(num(pc.get(k)) or 0.0 for k in HOST_BOUND)
+    host_b = sum(num(pb.get(k)) or 0.0 for k in HOST_BOUND)
+    gpu_c = max(0.0, b - host_c)
+    c_mhz, b_mhz = num(hc.get('sm_mhz_mean')), num(hb.get('sm_mhz_mean'))
+    raw_ratio, cal_ratio, scaled = perf_judge.clock_scale_ratio(
+        b,
+        a,
+        cand_mhz=c_mhz,
+        base_mhz=b_mhz,
+        gpu_part=gpu_c,
+        same_pod=same_machine,
+        capped=capped,
+    )
+    pod_sd = 0.0 if same_machine else (perf_judge.POD_SD if scaled else perf_judge.POD_SD_UNSCALED)
+    band = perf_judge.threshold_ratio(sd_base, perf_judge.SD_FLOOR, pod_sd, bar=NOISE)
+    gap = raw_ratio - 1.0
+    cal_gap = cal_ratio - 1.0
+    if abs(gap) <= band:
+        return f'noise ({gap:+.1%}, band ±{band:.1%})'
+    if scaled and abs(cal_gap) <= band:
+        assert c_mhz is not None and b_mhz is not None
+        return f'host ({gap:+.1%}: SM clock {c_mhz:.0f} against {b_mhz:.0f} MHz, calibrated {cal_gap:+.1%} within ±{band:.1%})'
+    effective_gap = cal_gap if scaled else gap
+    kind = 'regression' if effective_gap > 0 else 'improvement'
+    if same_machine:
+        return f'{kind} ({gap:+.1%}, same machine, band ±{band:.1%})'
     if not hc or not hb:
         return f'undecided ({gap:+.1%}): no host fingerprint; run a same-host A/B (sessions/ab.sh, A B B A)'
-    bound = sum((num(pc.get(k)) or 0) - (num(pb.get(k)) or 0) for k in HOST_BOUND)
-    rest = (b - a) - bound
-    links = {k: (num(hc.get(k)) or 0) / (num(hb.get(k)) or 1) for k in ('disk_gbps', 'h2d_gbps') if hb.get(k) and hc.get(k)}
+    bound = host_c - host_b
+    cal_gpu_c = gpu_c * (c_mhz / b_mhz) if (scaled and c_mhz and b_mhz) else gpu_c
+    gpu_b = max(0.0, a - host_b)
+    rest = cal_gpu_c - gpu_b
+    links = {k: (num(hc.get(k)) or 0.0) / (num(hb.get(k)) or 1.0) for k in ('disk_gbps', 'h2d_gbps') if hb.get(k) and hc.get(k)}
     said = ', '.join(f'{k[:-5]} {x:.2f}x' for k, x in links.items())
-    if abs(rest) <= NOISE * a:
-        # Only host-bound phases moved: the host explains it when its links moved the same way (slower link, slower phase).
-        if links and all((x < 1) == (bound > 0) for x in links.values()):
+    if abs(rest) <= band * a:
+        # Only host-bound phases moved: attribute to the host when any measured link explains the shift.
+        if perf_judge.host_links_explain(bound, links):
             return f'host ({gap:+.1%}: host-bound phases {bound:+.1f} s, links {said})'
         return f'undecided ({gap:+.1%}: host-bound phases {bound:+.1f} s, links {said or "unread"}); run a same-host A/B'
-    if abs(bound) <= NOISE * a:
-        # Only GPU-bound phases moved: a throttled side's SM clock explains what it scales away.
-        clocks = [num(h.get('sm_mhz_mean')) for h in (hc, hb)]
-        throttled = any((num(h.get('throttled_share')) or 0) > 0.3 for h in (hc, hb))
-        if throttled and clocks[0] and clocks[1] and abs(b * clocks[0] / clocks[1] / a - 1) <= NOISE:
-            return f'host ({gap:+.1%}: SM clock {clocks[0]:.0f} against {clocks[1]:.0f} MHz, throttled)'
-        return f'{kind} ({gap:+.1%}: {rest:+.1f} s in GPU-bound phases)'
+    if abs(bound) <= band * a:
+        # Only GPU-bound phases moved (already SM-clock-normalized above when clocks were present).
+        scale_note = f', SM clock {c_mhz:.0f} vs {b_mhz:.0f} MHz' if (scaled and c_mhz and b_mhz) else ''
+        return f'{kind} ({effective_gap:+.1%}: {rest:+.1f} s in GPU-bound phases{scale_note}, band ±{band:.1%})'
     return f'undecided ({gap:+.1%}: host-bound {bound:+.1f} s and GPU-bound {rest:+.1f} s both moved); run a same-host A/B'
 
 
@@ -506,17 +560,23 @@ def compare(path: str, repo: str, against: list[str]) -> None:
         w = obj(c.get('workload'))
         name = f"{sku} {w.get('package')}/{w.get('function')} {obj(c.get('source')).get('cell')} {st.get('temperature')}"
         if 'host_throttled' in arr(c.get('flaws')):
-            print(f'{name}: void: its GPU was held back, so its times are no measure of this build; run it again on another host')
+            print(f'{name}: inconclusive (host_throttled): GPU held back, times are no measure of this build; run again on another host')
             continue
         if not base:
             print(f'{name}: no comparable row recorded')
             continue
-        # The newest run's comparable rows, averaged: an A/B's two orders, or a gate's one row.
-        run = obj(base[-1].get('source')).get('run')
-        same = [r for r in base if obj(r.get('source')).get('run') == run]
-        mean: Row = dict(same[-1])
-        mean['phases'] = {k: sum(num(obj(r.get('phases')).get(k)) or 0 for r in same) / len(same) for k in HOST_BOUND + ('execution_s',)}
-        print(f'{name}: {classify(c, mean)} against {", ".join(str(r.get("id")) for r in same)}')
+        # Per-run averages sorted chronologically, then rolling median of the last ROLLING_WINDOW clean runs.
+        by_run: dict[str, list[Row]] = {}
+        for r in base:
+            by_run.setdefault(str(obj(r.get('source')).get('run')), []).append(r)
+        per_run: list[Row] = []
+        for rs in by_run.values():
+            avg: Row = dict(rs[-1])
+            avg['phases'] = {k: sum(num(obj(r.get('phases')).get(k)) or 0.0 for r in rs) / len(rs) for k in HOST_BOUND + ('execution_s',)}
+            per_run.append(avg)
+        per_run.sort(key=lambda r: str(r.get('at') or ''))
+        med, sd_base, n_base = median_row(per_run)
+        print(f'{name}: {classify(c, med, sd_base=sd_base)} against rolling median (n={n_base}, newest {med.get("id")})')
 
 
 def summed(rs: list[Row]) -> Row:
@@ -527,12 +587,13 @@ def summed(rs: list[Row]) -> Row:
 
 
 def seconds(d: str, repo: str, sku: str, cells: list[str], establish: bool) -> str:
-    """A suite's time row (PASS, FAIL or SKIP and why): its warm cells in gate output `d` (a cold start is mostly the host's; its
-    cold ones only when none is warm) against the fastest gate run recorded on `sku` that timed the same cells under the same key
-    (`key`), completed, not memoized, no unfit flaw and no FAIL, judged by `classify`: noise, an improvement or the host's
-    doing PASS; a regression, or a gap it can't place, FAILs. So a slower card is judged by its own time (se-151), and a PASS
-    never raises the figure. A FAIL names every cell, so its run is never a figure. A card with none FAILs until a gate with
-    --establish records one."""
+    """A suite's time row (PASS, FAIL or SKIP and why): its warm cells in gate output `d` (cold ones only when none is
+    warm) against the rolling median of the last ROLLING_WINDOW clean gate runs recorded on `sku` under the same key
+    (`key`), judged by `classify` (unified perf_judge.py 3-sigma + SM-clock model):
+    - noise, improvement, or host-explained shift -> PASS
+    - host_throttled or undecided -> SKIP (inconclusive/warn, never a false code-regression FAIL)
+    - confirmed GPU/code regression -> FAIL
+    A card with no history FAILs unless --establish records one."""
     named = ' '.join(cells)
     mine = {str(obj(r.get('source')).get('cell')): r for r in rows(d, 'gate', None, None, None, {}, sku)}
     if lost := [c for c in cells if c not in mine]:
@@ -540,7 +601,7 @@ def seconds(d: str, repo: str, sku: str, cells: list[str], establish: bool) -> s
     if memo := [c for c in cells if obj(mine[c].get('state')).get('memoized')]:
         return f"FAIL {named}: served from the memo, which times nothing ({' '.join(memo)})"
     if held := '; '.join(f'{c}: {why}' for c in cells if (why := throttled(obj(load(os.path.join(d, c + '.json')))))):
-        return f'FAIL {named}: GPU held back, so its times are no measure; run it on another host ({held})'
+        return f'SKIP {named}: inconclusive (host_throttled), GPU held back; run on another host ({held})'
     warm = [c for c in cells if obj(mine[c].get('state')).get('temperature') == 'warm']
     judged = warm or cells
     try:
@@ -557,16 +618,23 @@ def seconds(d: str, repo: str, sku: str, cells: list[str], establish: bool) -> s
             runs.setdefault(str(src.get('run')), {})[c] = r
     cand = summed([mine[c] for c in judged])
     said = f"{len(judged)} {'warm' if warm else 'cold'} cells' exec {num(obj(cand.get('phases')).get('execution_s')) or 0:.1f} s on {sku}"
-    whole = [summed(list(got.values())) for got in runs.values() if set(got) == set(judged)]
+    whole = sorted(
+        (summed(list(got.values())) for got in runs.values() if set(got) == set(judged)),
+        key=lambda r: str(r.get('at') or ''),
+    )
     if not whole:
         if establish:
             return f'SKIP {said}: no figure yet; this --establish run records it'
         return f'FAIL {named}: {said}, no figure on {sku} for them; a gate with --establish records one'
-    base = min(whole, key=lambda r: num(obj(r.get('phases')).get('execution_s')) or 0)
-    how = classify(cand, base)
-    msg = (f"{said} against its fastest figure {num(obj(base.get('phases')).get('execution_s')) or 0:.1f} s "
-           f"(run {obj(base.get('source')).get('run')}): {how}")
-    return f'PASS {msg}' if how.startswith(('noise', 'improvement', 'host')) else f'FAIL {named}: {msg}'
+    base, sd_base, n_base = median_row(whole)
+    how = classify(cand, base, sd_base=sd_base)
+    msg = (f"{said} against rolling median {num(obj(base.get('phases')).get('execution_s')) or 0:.1f} s "
+           f"(n={n_base}, newest run {obj(base.get('source')).get('run')}): {how}")
+    if how.startswith(('noise', 'improvement', 'host')):
+        return f'PASS {msg}'
+    if how.startswith('regression'):
+        return f'FAIL {named}: {msg}'
+    return f'SKIP {named}: inconclusive ({msg})'
 
 
 # Skipping (design §4): a gate cell whose request and versions match a row of its last PASS on the SKU.

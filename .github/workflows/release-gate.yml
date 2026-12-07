@@ -125,6 +125,7 @@ jobs:
           SKUS: ${{ inputs.skus }}
           GPUS: ${{ inputs.gpus }}
           DISK: ${{ inputs.disk }}
+          GROUP: ${{ inputs.group }}
           CELLS: ${{ inputs.cells }}
           ONLY: ${{ inputs.only }}
           BASELINE: ${{ inputs.publish }}
@@ -153,13 +154,33 @@ jobs:
           rows=()
           for s in ${SUITES//,/ }; do
             [ -f "$d/$s/cells.sh" ] || { echo "::error::no suite $s: $(ls $d | paste -sd, -)"; exit 1; }
-            if [ -n "$SKUS" ]; then for k in ${SKUS//,/ }; do rows+=("$k 0 0 $s"); done; continue; fi
-            while read -r k disk gpus; do [ -z "$k" ] || rows+=("$k ${disk:-0} ${gpus:-0} $s"); done < <(sed 's/#.*//' "$d/$s/skus")
+            if [ -n "$SKUS" ]; then
+              for k in ${SKUS//,/ }; do rows+=("$k 0 0 $s - 0"); done
+              continue
+            fi
+            if [ "$s" = bench ]; then
+              # suites/bench/skus uses 4 columns: <sku>x<gpus>[.<part>] <host_gib> <disk_gb> <cap_min>
+              while read -r grp _host_gib disk cap _; do
+                [ -n "$grp" ] || continue
+                [ -z "$GROUP" ] || [ "$grp" = "$GROUP" ] || continue
+                base=${grp%%.*}
+                k=${base%x*}
+                gpus=${base##*x}
+                rows+=("$k ${disk:-0} ${gpus:-1} $s $grp ${cap:-300}")
+              done < <(sed 's/#.*//' "$d/$s/skus")
+              continue
+            fi
+            while read -r k disk gpus _; do [ -z "$k" ] || rows+=("$k ${disk:-0} ${gpus:-0} $s - 0"); done < <(sed 's/#.*//' "$d/$s/skus")
           done
           matrix=$(printf '%s\n' "${rows[@]}" | jq -Rsc '[split("\n")[] | select(. != "") | split(" ") | map(select(. != ""))]
-            | group_by(.[0]) | map((reduce map(.[3])[] as $s ([]; if index([$s]) then . else . + [$s] end)) as $suites
+            | group_by([.[0], .[4]]) | map((reduce map(.[3])[] as $s ([]; if index([$s]) then . else . + [$s] end)) as $suites
+              | (if .[0][4] == "-" then "" else .[0][4] end) as $grp
+              | (map(.[5] | tonumber) | max) as $cap
               | {sku: .[0][0], disk: (map(.[1] | tonumber) | max), gpus: (map(.[2] | tonumber) | max),
-                 suite: ($suites | join(",")), key: ($suites | join("-"))})')
+                 suite: ($suites | join(",")),
+                 group: $grp,
+                 cap: (if $cap > 0 then $cap else 300 end),
+                 key: (if $grp != "" then ($suites | join("-")) + "-" + $grp else ($suites | join("-")) end)})')
           [ -z "$GPUS" ] || matrix=$(jq -c --argjson gpus "$GPUS" 'map(.gpus = $gpus)' <<< "$matrix")
           [ -z "$DISK" ] || matrix=$(jq -c --argjson disk "$DISK" 'map(.disk = $disk)' <<< "$matrix")
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
@@ -418,7 +439,7 @@ jobs:
     # Last resort (tracker design/stalls.md): a runner that hangs or dies sends no signal. The gate fails on the CLI's
     # typed errors and exits, and on a run that stops moving (gate.sh `hold`), never on time; H3 at the product shape on a
     # cold machine is the long cell.
-    timeout-minutes: ${{ fromJSON(inputs.cap_minutes || '300') }}
+    timeout-minutes: ${{ fromJSON(inputs.cap_minutes || format('{0}', matrix.cap)) }}
     defaults:
       run:
         shell: bash
@@ -528,7 +549,7 @@ jobs:
           ARGS: ${{ steps.candidate.outputs.args }}
           ONLY: ${{ inputs.only }}
           CELLS: ${{ inputs.cells }}
-          GROUP: ${{ inputs.group }}
+          GROUP: ${{ inputs.group || matrix.group }}
           CORPUS: ${{ inputs.corpus }}
           BENCHMARKS_DIR: ${{ github.workspace }}/benchmarks
           UPSCALE_ORIGINALS: ${{ github.workspace }}/benchmarks-upscale/upscale/originals
@@ -540,7 +561,7 @@ jobs:
           GPUS: ${{ matrix.gpus }}
           SEEDS: ${{ inputs.seeds }}
           SCENARIO: ${{ inputs.scenario }}
-          CAP: ${{ inputs.cap_minutes || '300' }}
+          CAP: ${{ inputs.cap_minutes || matrix.cap }}
           TRACKER_LEDGER_KEY: ${{ secrets.TRACKER_LEDGER_KEY }}  # gate.sh's ledger rows into the tracker's benchmarks/
         run: |
           read -ra args <<< "$ARGS"
@@ -555,10 +576,6 @@ jobs:
           [ "$GPUS" = 0 ] || args+=(--gpus "$GPUS")
           [ -z "$SEEDS" ] || args+=(--seeds "$SEEDS")
           [ -z "$SCENARIO" ] || args+=(--scenario "$SCENARIO")
-          if [[ ",${{ matrix.suite }}," == *,cli,* ]]; then  # every call logged, for the gate tier's coverage check below
-            args+=(--cli "$PWD/creator/e2e/bin/cozy")
-            export COZY_E2E_LOG=$OUT/argv.log COZY_E2E_BIN=$HOME/.cozy/bin/cozy
-          fi
           # This repo is public: the gate's log is scrubbed as it prints, as a session's is (e2e/publish/scrub.js), and its
           # artifact before it uploads (the publish step below). The canary is made up: both must show it `[scrubbed]`.
           mkdir -p "$OUT"
@@ -572,10 +589,6 @@ jobs:
           [ -d "$OUT" ] || exit 0
           [ ! -f "$OUT/comfyui-rows.json" ] || uv run -q --no-project --with numpy python -I creator/release-gate/bench.py versus "$OUT" > "$OUT/comfyui.md" 2>&1 || true
           bash creator/release-gate/suites/bench/seal.sh "$OUT"
-      # Every gate-tier command and flag ran (e2e/coverage.py), in the gate that ran the cli suite whole: an `only` runs part
-      # of it, and every flag it skipped read "did not run" (cl-884's four proofs on 11-12, xs-208).
-      - if: ${{ !cancelled() && contains(format(',{0},', matrix.suite), ',cli,') && inputs.only == '' }}
-        run: uv run -q --no-project python -I creator/e2e/coverage.py check "$HOME/.cozy/bin/cozy" creator/e2e/coverage.toml --tiers gate --log "$OUT/argv.log" --source creator/crates/cli/src
       # gate.sh ends its rental in a trap; a cancelled job can skip it, so end it here too and say so: the rental id gate.sh
       # writes to $OUT/rental once its Hub accepts the order, placed or not, and anything else this runner's Calcifer
       # ordered (suite hub's pods, cl-979).

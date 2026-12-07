@@ -3,7 +3,7 @@
 # image more of the same. The image was small and had JPEG artifacts; those JPG artifacts just became more embellished, rather than
 # fixed (the image was not upscaled at all properly)."
 # Run when a release changes an upscaler package (UPSCALERS' packages); promotions of such a release need its PASS.
-# Each upscaler's tool runs at its defaults, seed 42, on its INPUTS, the bench's hardest for it (sessions/fixtures/upscale-bench:
+# Each upscaler's tool runs at its defaults, seed 42, on its INPUTS, the bench's hardest for it (suites/upscale/fixtures:
 # 225 px JPEGs, q50-75): cell upscale-<key>-<input>. Meanwhile this runner builds the scorer's Python (CPU pyiqa) and the
 # clean pictures (make_set.py, the originals from the private benchmarks checkout UPSCALE_ORIGINALS, sha256-checked).
 # metrics.py scores each output against its clean picture; bars.py holds the upscaler's mean DISTS over its inputs at least
@@ -37,7 +37,7 @@ UPSCALERS=(
   "seedvr2-color seedvr2/upscale_image konqi-graphics,konqi-utility,konqi-plasma 0.83 - seed:=42"
   "gan upscale-models/upscale_image konqi-friends,hokusai-wave,kiki 0.50 -"
 )
-UPSCALE=$HERE/sessions/fixtures/upscale-bench UPSCALE_PY=${RUNNER_TEMP:-/tmp}/upscale-iqa
+UPSCALE=$HERE/suites/upscale/fixtures UPSCALE_PY=${RUNNER_TEMP:-/tmp}/upscale-iqa
 mkdir -p upscale/runs
 ( uv venv -q --python 3.12 "$UPSCALE_PY" && uv pip install -q --python "$UPSCALE_PY/bin/python" --torch-backend cpu pyiqa==0.1.16 'setuptools<81' &&
   "$UPSCALE_PY/bin/python" -I "$UPSCALE/make_set.py" --from "${UPSCALE_ORIGINALS:-/nonexistent}" --fetch --clean-only ) > upscale/scorer.log 2>&1 &

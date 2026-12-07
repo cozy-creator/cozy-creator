@@ -94,7 +94,7 @@ group() {
 # second (cr-326): while s0 holds GPU 0, s1 runs on the second GPU alone (sealed CUDA_VISIBLE_DEVICES=1), where torch's device 0
 # is NVML's 1. Its record must name that GPU, and every GPU row of this session's runs the name, power limit and MIG mode
 # (`settings`) that `nvidia-smi -i <its uuid>` reads. A Runtime that asked NVML by torch's ordinal recorded GPU 0's for s1.
-CARDS=$(dirname "$0")/fixtures/h3-group/second.jq
+CARDS=$(dirname "$0")/../suites/multi-gpu/second.jq
 second() {
   local c n got records=()
   restart second

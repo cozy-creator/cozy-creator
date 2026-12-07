@@ -36,7 +36,7 @@ h3_second() {
     < /dev/null 2> /dev/null | grep -E '^[0-9]+, ' > h3-second.smi
   [ -s h3-second.smi ] || { expect h3-second FAIL "no nvidia-smi answer from $M"; return 0; }
   for c in h3-u2-short h3-u2-warm h3-u2-finetune h3-second-0 h3-second-1; do [ -f "$c.json" ] && records+=("$c.json"); done
-  got=$(jq -rs --rawfile smi h3-second.smi -f "$HERE/sessions/fixtures/h3-group/second.jq" "${records[@]}")
+  got=$(jq -rs --rawfile smi h3-second.smi -f "$HERE/suites/multi-gpu/second.jq" "${records[@]}")
   expect h3-second "$([[ $got == PASS* ]] && echo PASS || echo FAIL)" "${got:-no record was read}"
 }
 h3_second
