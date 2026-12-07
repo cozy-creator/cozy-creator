@@ -19,7 +19,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ember_dit::flux2_runner::{LatentStats, summarize_bf16_latent};
+use ember_dit::flux2_runner::{AttnBackend, BenchWeightLane, LatentStats, summarize_bf16_latent};
 use ember_dit::scheduler::f32_to_bf16_bits;
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +43,8 @@ pub struct Qwen2BenchConfig {
     pub vram_limit_bytes: Option<u64>,
     pub use_varena: bool,
     pub use_graphs: bool,
+    pub weight_lane: BenchWeightLane,
+    pub attn_backend: AttnBackend,
 }
 
 /// Optional metadata JSON inside `--load-inputs <dir>/meta.json` for Python parity tests.
@@ -233,6 +235,8 @@ fn decode_tensor_to_bf16(
 pub struct Qwen2BenchReport {
     pub model: String,
     pub sm_code: u32,
+    pub weight_lane: String,
+    pub attn_backend: String,
     pub synthetic_weights: bool,
     pub use_varena: bool,
     pub use_graphs: bool,
@@ -330,13 +334,13 @@ pub mod gpu {
     };
     use ember_dit::models::DitArchitecture;
     use ember_dit::scheduler::f32_to_bf16_bits;
-    use ember_dit::weights::CheckpointResolver;
-    use ember_dit::weights::varena_bind::BoundBlockRegion;
+    use ember_dit::weights::varena_bind::{BoundBlockRegion, DEFAULT_PINNED_HOST_BUDGET_BYTES};
+    use ember_dit::weights::{CheckpointResolver, QuantLane};
     use tensorfs::store::Checkpoint;
 
     use super::{
-        Qwen2BenchConfig, Qwen2BenchReport, load_parity_inputs, read_peak_host_rss_bytes,
-        summarize_qwen2_latent, validate_canvas_dimensions,
+        AttnBackend, BenchWeightLane, Qwen2BenchConfig, Qwen2BenchReport, load_parity_inputs,
+        read_peak_host_rss_bytes, summarize_qwen2_latent, validate_canvas_dimensions,
     };
     use crate::{
         PrefixKvCacheSpec, PrefixKvPlacement, QWEN2_FUN_ACC_SIGMAS, QwenImage2Config,
@@ -346,7 +350,7 @@ pub mod gpu {
         zero_center_rms_norm_bf16,
     };
 
-    const CUBLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
+    const CUBLAS_WORKSPACE_BYTES: usize = 64 * 1024 * 1024;
 
     /// Per-layer Step-0 prefix K/V cache storage (GPU-resident or host-offloaded for 6–8 GiB caps).
     enum LayerKvStore {
@@ -426,7 +430,11 @@ pub mod gpu {
         cos_table: DeviceBuf,
         /// `[S, head_dim / 2]` F32 interleaved 3-axis M-RoPE sine table (joint `[prefix; target]`).
         sin_table: DeviceBuf,
-        /// 32 MiB reusable cuBLASLt workspace.
+        /// Optional `[S, max(D, FF)]` INT8 activation scratch for native `int8.convrot` GEMMs.
+        q_int8_buf: Option<DeviceBuf>,
+        /// Optional `[S]` F32 per-row activation scale scratch for native `int8.convrot` GEMMs.
+        q_scales_buf: Option<DeviceBuf>,
+        /// 64 MiB reusable cuBLASLt & CUTLASS StreamK workspace.
         cublas_ws: DeviceBuf,
     }
 
@@ -436,6 +444,7 @@ pub mod gpu {
             cfg: &QwenImage2Config,
             img_tokens: usize,
             prefix_len: usize,
+            enable_int8_scratch: bool,
         ) -> Result<Self> {
             let d = cfg.hidden_dim() as usize;
             let ff = cfg.mlp_hidden_dim() as usize;
@@ -446,6 +455,15 @@ pub mod gpu {
             let half_head = (cfg.attention_head_dim / 2) as usize;
             let work_elems = (4 * s * d).max(2 * s * ff);
             let prefix_io_bytes = (prefix_len * d * 2).max(d * 2).max(16 * 1024);
+
+            let (q_int8_buf, q_scales_buf) = if enable_int8_scratch {
+                (
+                    Some(runtime.alloc_buf(s * d.max(ff))?),
+                    Some(runtime.alloc_buf(s * 4)?),
+                )
+            } else {
+                (None, None)
+            };
 
             Ok(Self {
                 latent_x: runtime.alloc_buf(img_tokens * in_c * 2)?,
@@ -461,6 +479,8 @@ pub mod gpu {
                 norm_out_scale: runtime.alloc_buf(2 * d * 2)?,
                 cos_table: runtime.alloc_buf(s * half_head * 4)?,
                 sin_table: runtime.alloc_buf(s * half_head * 4)?,
+                q_int8_buf,
+                q_scales_buf,
                 cublas_ws: runtime.alloc_buf(CUBLAS_WORKSPACE_BYTES)?,
             })
         }
@@ -479,6 +499,8 @@ pub mod gpu {
                 + self.norm_out_scale.bytes()
                 + self.cos_table.bytes()
                 + self.sin_table.bytes()
+                + self.q_int8_buf.as_ref().map_or(0, DeviceBuf::bytes)
+                + self.q_scales_buf.as_ref().map_or(0, DeviceBuf::bytes)
                 + self.cublas_ws.bytes()) as u64
         }
     }
@@ -495,8 +517,10 @@ pub mod gpu {
         scratch: Qwen2Scratch,
         kv_cache: LayerKvStore,
         kv_spec: PrefixKvCacheSpec,
+        varena_plan: Option<Arc<varena::plan::Plan>>,
         blocks: Vec<BoundBlockRegion>,
         pinned: BoundBlockRegion,
+        varena_upload: Option<Arc<VarenaUploadContext>>,
         cublas: CublasLt,
         ops: EmberKernelOps,
         text_embeds_host_bf16: Vec<u8>,
@@ -505,6 +529,10 @@ pub mod gpu {
         height: u32,
         img_tokens: usize,
         txt_tokens: usize,
+        sm_count: i32,
+        weight_lane: QuantLane,
+        attn_backend: AttnBackend,
+        strict_single_slot: bool,
         weight_bytes: u64,
         process_init_ms: f64,
         disk_load_ms: f64,
@@ -519,6 +547,14 @@ pub mod gpu {
 
     impl Drop for QwenImage2GpuRunner {
         fn drop(&mut self) {
+            if let Some(ref plan) = self.varena_plan {
+                let _ = plan.deactivate();
+            }
+            let _ = self.runtime.sync_compute();
+            if let Some(ref upload) = self.varena_upload {
+                let _ = upload.sync_copy_stream();
+            }
+            self.varena_plan = None;
             self.runtime.destroy_block_graphs();
         }
     }
@@ -536,7 +572,24 @@ pub mod gpu {
             }
             let img_tokens = (rows as usize) * (cols as usize);
 
-            // 1. Resolve Qwen-Image 2.1 architecture & checkpoint header (`disk_load_ms`).
+            // 1. Load precompiled sidecar & probe SM compute capability early so `--lane auto`
+            //    respects B200/B300 (dense tcgen05 BF16) vs RTX 4090/5090 (`int8.convrot`).
+            let init_t0 = Instant::now();
+            let ops = EmberKernelOps::load(&config.sidecar_path)?;
+            let sidecar_has_int8 = ops.has_int8_convrot();
+            if config.weight_lane == BenchWeightLane::Int8 && !sidecar_has_int8 {
+                return Err(QwenImage2Error::Config(
+                    "--lane int8 requested, but the loaded sidecar does not export cozy_int8_* symbols; rebuild build_sidecar.sh with --cozy-runtime-dir and --cutlass-dir"
+                        .into(),
+                ));
+            }
+            let probed_sm_code = CudaBlockGraphRuntime::query_device_sm_code(config.device)?;
+            let allow_int8 = config
+                .weight_lane
+                .resolve_allow_int8(probed_sm_code, sidecar_has_int8);
+            let mut process_init_ms = init_t0.elapsed().as_secs_f64() * 1000.0;
+
+            // 2. Resolve Qwen-Image 2.1 architecture & checkpoint header (`disk_load_ms`).
             let disk_t0 = Instant::now();
             let (checkpoint, model, resolved) = if let Some(ref store_path) = config.store_path {
                 let ck = Arc::new(
@@ -546,19 +599,22 @@ pub mod gpu {
                     .component("transformer")
                     .map_err(ember_dit::Error::from)?;
                 let model = QwenImage2Model::from_component(tf)?;
-                let resolved =
-                    CheckpointResolver::resolve(ck.header(), &model)?.repack_logical_bf16();
+                let resolved = CheckpointResolver::resolve(ck.header(), &model)?
+                    .repack_for_execution(allow_int8);
                 (Some(ck), model, resolved)
             } else {
                 let model = QwenImage2Model::base_21();
-                let resolved = CheckpointResolver::synthetic_bf16(&model)?;
+                let resolved = if config.weight_lane == BenchWeightLane::Int8 {
+                    CheckpointResolver::synthetic_int8_convrot(&model)?
+                } else {
+                    CheckpointResolver::synthetic_bf16(&model)?
+                };
                 (None, model, resolved)
             };
-            let disk_load_ms = disk_t0.elapsed().as_secs_f64() * 1000.0;
-            let disk_bytes_read = if checkpoint.is_some() {
-                resolved.total_stored_bytes
+            let mut disk_load_ms = if checkpoint.is_some() {
+                disk_t0.elapsed().as_secs_f64() * 1000.0
             } else {
-                0
+                0.0
             };
 
             // Load parity inputs (if provided) so we know exact `txt_tokens` before allocating scratch.
@@ -577,9 +633,11 @@ pub mod gpu {
                 .as_ref()
                 .map_or(config.text_tokens.max(1) as usize, |p| p.txt_tokens);
             let block_count = resolved.blocks.len();
+            let weight_lane = resolved.dominant_lane;
+            let enable_int8_scratch = weight_lane == QuantLane::Int8ConvRot && sidecar_has_int8;
 
-            // 2. Process / CUDA / cuBLASLt / sidecar / varena init (`process_init_ms`).
-            let init_t0 = Instant::now();
+            // 3. Process / CUDA / cuBLASLt / varena init (`process_init_ms`).
+            let cuda_t0 = Instant::now();
             let varena_device = if config.use_varena {
                 varena::activate(config.device, false).map_err(map_varena_err)?;
                 if let Some(limit) = config.vram_limit_bytes {
@@ -592,89 +650,183 @@ pub mod gpu {
             };
 
             let runtime = CudaBlockGraphRuntime::new_on_device(config.device, block_count)?;
+            let sm_code = runtime.sm_code()?;
+            let sm_count = runtime.sm_count()?;
             let cublas = CublasLt::load()?;
-            let ops = EmberKernelOps::load(&config.sidecar_path)?;
-            let process_init_ms = init_t0.elapsed().as_secs_f64() * 1000.0;
 
-            // 3. Bind weights + allocate scratch + upload RoPE & initial tensors (`initial_upload_ms`).
+            let cudnn_avail = ops.cudnn_sdpa_available();
+            let mut attn_backend = config.attn_backend.resolve(sm_code, cudnn_avail);
+            if attn_backend == AttnBackend::Cudnn {
+                let d = model.config.hidden_dim() as i64;
+                let heads = model.config.num_attention_heads as i32;
+                let head_dim = model.config.attention_head_dim as i32;
+                let s_total = (img_tokens + txt_tokens) as i32;
+                if ops
+                    .cudnn_sdpa_prepare(
+                        1,
+                        heads,
+                        img_tokens as i32,
+                        s_total,
+                        head_dim,
+                        d,
+                        d,
+                        d,
+                        d,
+                    )
+                    .is_err()
+                {
+                    attn_backend = AttnBackend::Fa2;
+                }
+            }
+            process_init_ms += cuda_t0.elapsed().as_secs_f64() * 1000.0;
+
+            // 4. Bind weights + allocate scratch + upload RoPE & initial tensors (`initial_upload_ms`).
             let upload_t0 = Instant::now();
             let set_name = model.variant_name();
-            let (pinned, blocks) = if let Some(vdev) = varena_device {
-                let upload = Arc::new(VarenaUploadContext::from_runtime(&runtime)?);
-                let pinned = match &checkpoint {
-                    Some(ck) => BoundBlockRegion::from_checkpoint_varena(
-                        vdev,
-                        Arc::clone(&upload),
-                        Arc::clone(ck),
-                        resolved.component.clone(),
-                        resolved.pinned.clone(),
-                        &set_name,
-                    )?,
-                    None => BoundBlockRegion::from_synthetic_varena(
-                        vdev,
-                        Arc::clone(&upload),
-                        resolved.pinned.clone(),
-                        config.seed,
-                        &set_name,
-                    )?,
-                };
-                let mut blocks = Vec::with_capacity(block_count);
-                for (i, layout) in resolved.blocks.iter().enumerate() {
-                    let b = match &checkpoint {
-                        Some(ck) => BoundBlockRegion::from_checkpoint_varena(
-                            vdev,
-                            Arc::clone(&upload),
-                            Arc::clone(ck),
-                            resolved.component.clone(),
-                            layout.clone(),
-                            &set_name,
-                        )?,
-                        None => BoundBlockRegion::from_synthetic_varena(
-                            vdev,
-                            Arc::clone(&upload),
-                            layout.clone(),
-                            config.seed.wrapping_add((i as u64 + 1) * 1009),
-                            &set_name,
-                        )?,
-                    };
-                    blocks.push(b);
-                }
-                (pinned, blocks)
-            } else {
-                let pinned = match &checkpoint {
-                    Some(ck) => BoundBlockRegion::from_checkpoint_standalone(
-                        &runtime,
-                        ck,
-                        &resolved.component,
-                        resolved.pinned.clone(),
-                    )?,
-                    None => BoundBlockRegion::from_synthetic_standalone(
-                        &runtime,
-                        resolved.pinned.clone(),
-                        config.seed,
-                    )?,
-                };
-                let mut blocks = Vec::with_capacity(block_count);
-                for (i, layout) in resolved.blocks.iter().enumerate() {
-                    let b = match &checkpoint {
-                        Some(ck) => BoundBlockRegion::from_checkpoint_standalone(
-                            &runtime,
-                            ck,
-                            &resolved.component,
-                            layout.clone(),
-                        )?,
-                        None => BoundBlockRegion::from_synthetic_standalone(
-                            &runtime,
-                            layout.clone(),
-                            config.seed.wrapping_add((i as u64 + 1) * 1009),
-                        )?,
-                    };
-                    blocks.push(b);
-                }
-                (pinned, blocks)
-            };
+            let mut disk_bytes_read = 0u64;
+            let scratch = Qwen2Scratch::allocate(
+                &runtime,
+                &model.config,
+                img_tokens,
+                txt_tokens,
+                enable_int8_scratch,
+            )?;
 
-            let scratch = Qwen2Scratch::allocate(&runtime, &model.config, img_tokens, txt_tokens)?;
+            let (pinned, blocks, varena_upload, varena_plan, strict_single_slot) =
+                if let Some(vdev) = varena_device {
+                    let upload = Arc::new(VarenaUploadContext::from_runtime(&runtime)?);
+                    let mut pinned_budget = DEFAULT_PINNED_HOST_BUDGET_BYTES;
+                    let pack_t0 = Instant::now();
+                    let pinned = match &checkpoint {
+                        Some(ck) => {
+                            let (reg, dbytes) = BoundBlockRegion::from_checkpoint_varena(
+                                &runtime,
+                                vdev,
+                                Arc::clone(&upload),
+                                ck,
+                                &resolved.component,
+                                resolved.pinned.clone(),
+                                &set_name,
+                                &mut pinned_budget,
+                            )?;
+                            disk_bytes_read = disk_bytes_read.saturating_add(dbytes);
+                            reg
+                        }
+                        None => BoundBlockRegion::from_synthetic_varena(
+                            &runtime,
+                            vdev,
+                            Arc::clone(&upload),
+                            resolved.pinned.clone(),
+                            config.seed,
+                            &set_name,
+                        )?,
+                    };
+                    let mut blocks = Vec::with_capacity(block_count);
+                    for (i, layout) in resolved.blocks.iter().enumerate() {
+                        let b = match &checkpoint {
+                            Some(ck) => {
+                                let (reg, dbytes) = BoundBlockRegion::from_checkpoint_varena(
+                                    &runtime,
+                                    vdev,
+                                    Arc::clone(&upload),
+                                    ck,
+                                    &resolved.component,
+                                    layout.clone(),
+                                    &set_name,
+                                    &mut pinned_budget,
+                                )?;
+                                disk_bytes_read = disk_bytes_read.saturating_add(dbytes);
+                                reg
+                            }
+                            None => BoundBlockRegion::from_synthetic_varena(
+                                &runtime,
+                                vdev,
+                                Arc::clone(&upload),
+                                layout.clone(),
+                                config.seed.wrapping_add((i as u64 + 1) * 1009),
+                                &set_name,
+                            )?,
+                        };
+                        blocks.push(b);
+                    }
+                    if checkpoint.is_some() {
+                        disk_load_ms += pack_t0.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    let max_block_bytes = blocks
+                        .iter()
+                        .map(|b| b.layout.aligned_bytes)
+                        .max()
+                        .unwrap_or(0);
+                    let lookahead_depth = ember_dit::graph::recommended_varena_lookahead_depth(
+                        config.vram_limit_bytes,
+                        max_block_bytes,
+                    );
+                    let strict_single_slot = lookahead_depth <= 1;
+                    let plan_regions: Vec<Arc<varena::Region>> = blocks
+                        .iter()
+                        .filter_map(BoundBlockRegion::varena_region)
+                        .collect();
+                    let plan = if !strict_single_slot && !plan_regions.is_empty() {
+                        Some(
+                            varena::plan::Plan::new(
+                                config.device,
+                                vec![("denoise".to_owned(), plan_regions)],
+                            )
+                            .map_err(map_varena_err)?,
+                        )
+                    } else {
+                        None
+                    };
+                    (pinned, blocks, Some(upload), plan, strict_single_slot)
+                } else {
+                    let pinned = match &checkpoint {
+                        Some(ck) => {
+                            let (reg, dbytes, _h2d) = BoundBlockRegion::from_checkpoint_standalone(
+                                &runtime,
+                                ck,
+                                &resolved.component,
+                                resolved.pinned.clone(),
+                            )?;
+                            disk_bytes_read = disk_bytes_read.saturating_add(dbytes);
+                            reg
+                        }
+                        None => {
+                            let (reg, _h2d) = BoundBlockRegion::from_synthetic_standalone(
+                                &runtime,
+                                resolved.pinned.clone(),
+                                config.seed,
+                            )?;
+                            reg
+                        }
+                    };
+                    let mut blocks = Vec::with_capacity(block_count);
+                    for (i, layout) in resolved.blocks.iter().enumerate() {
+                        let b = match &checkpoint {
+                            Some(ck) => {
+                                let (reg, dbytes, _h2d) =
+                                    BoundBlockRegion::from_checkpoint_standalone(
+                                        &runtime,
+                                        ck,
+                                        &resolved.component,
+                                        layout.clone(),
+                                    )?;
+                                disk_bytes_read = disk_bytes_read.saturating_add(dbytes);
+                                reg
+                            }
+                            None => {
+                                let (reg, _h2d) = BoundBlockRegion::from_synthetic_standalone(
+                                    &runtime,
+                                    layout.clone(),
+                                    config.seed.wrapping_add((i as u64 + 1) * 1009),
+                                )?;
+                                reg
+                            }
+                        };
+                        blocks.push(b);
+                    }
+                    (pinned, blocks, None, None, false)
+                };
+
             let kv_spec =
                 PrefixKvCacheSpec::for_config(&model.config, txt_tokens, config.vram_limit_bytes);
             let kv_cache = LayerKvStore::allocate(&runtime, &kv_spec)?;
@@ -713,8 +865,10 @@ pub mod gpu {
                 scratch,
                 kv_cache,
                 kv_spec,
+                varena_plan,
                 blocks,
                 pinned,
+                varena_upload,
                 cublas,
                 ops,
                 text_embeds_host_bf16,
@@ -723,6 +877,10 @@ pub mod gpu {
                 height: config.height,
                 img_tokens,
                 txt_tokens,
+                sm_count,
+                weight_lane,
+                attn_backend,
+                strict_single_slot,
                 weight_bytes: resolved.total_stored_bytes,
                 process_init_ms,
                 disk_load_ms,
@@ -765,6 +923,18 @@ pub mod gpu {
             let mut block_events = Vec::with_capacity(num_blocks);
             for _ in 0..num_blocks {
                 block_events.push((self.runtime.timing_event()?, self.runtime.timing_event()?));
+            }
+
+            if let Some(ref upload) = self.varena_upload {
+                let enable_now = !self.use_graphs;
+                upload.set_async_enabled(enable_now);
+                upload.set_ahead_enabled(enable_now && !self.strict_single_slot);
+            }
+            if !self.use_graphs
+                && !self.strict_single_slot
+                && let Some(ref plan) = self.varena_plan
+            {
+                plan.activate("denoise").map_err(map_varena_err)?;
             }
 
             let mut prev_filled_bytes = self.varena_filled_bytes();
@@ -842,6 +1012,8 @@ pub mod gpu {
                                 let scratch = &self.scratch;
                                 let img_tokens = self.img_tokens;
                                 let prefix_len = self.txt_tokens;
+                                let sm_count = self.sm_count;
+                                let attn_backend = self.attn_backend;
                                 self.runtime.capture_block_graph(block_idx, || {
                                     record_cached_block(
                                         block_idx,
@@ -852,6 +1024,8 @@ pub mod gpu {
                                         ops,
                                         img_tokens,
                                         prefix_len,
+                                        sm_count,
+                                        attn_backend,
                                         compute_stream,
                                     )
                                 })?;
@@ -879,6 +1053,8 @@ pub mod gpu {
                                 &self.ops,
                                 self.img_tokens,
                                 self.txt_tokens,
+                                self.sm_count,
+                                self.attn_backend,
                                 compute_stream,
                             )?;
                             if measure_block {
@@ -903,6 +1079,20 @@ pub mod gpu {
                 self.run_suffix_and_euler(dt, target_offset_tokens)?;
                 self.runtime.sync_compute()?;
                 per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
+
+                // Activate async `Fill::into_async` + `varena::plan::Plan` lookahead once step 1
+                // has captured all cached-mode block graphs (avoiding capture races on H200/B200).
+                if step_idx == 1 && self.use_graphs {
+                    if let Some(ref upload) = self.varena_upload {
+                        upload.set_async_enabled(true);
+                        upload.set_ahead_enabled(!self.strict_single_slot);
+                    }
+                    if !self.strict_single_slot
+                        && let Some(ref plan) = self.varena_plan
+                    {
+                        plan.activate("denoise").map_err(map_varena_err)?;
+                    }
+                }
 
                 // Track per-step H2D bytes moved (`varena` filled_bytes delta + host KV staging).
                 let cur_filled = self.varena_filled_bytes();
@@ -994,9 +1184,17 @@ pub mod gpu {
             };
             let gib = 1024.0 * 1024.0 * 1024.0;
 
+            let weight_lane_str = self
+                .weight_lane
+                .scheme_name()
+                .unwrap_or("bf16")
+                .to_owned();
+
             Ok(Qwen2BenchReport {
                 model: self.model.variant_name(),
                 sm_code,
+                weight_lane: weight_lane_str,
+                attn_backend: self.attn_backend.as_str().to_owned(),
                 synthetic_weights: self.synthetic,
                 use_varena: self.use_varena,
                 use_graphs: self.use_graphs,
@@ -1260,34 +1458,46 @@ pub mod gpu {
             let v_ptr = q_ptr + 2 * sd_bytes;
             let attn_ptr = q_ptr + 3 * sd_bytes;
 
-            self.cublas.linear_bf16(
+            linear_block(
+                block,
+                &format!("{p}.attn.to_q.weight"),
                 n_prefix,
-                block.tensor_va(&format!("{p}.attn.to_q.weight"))?,
                 q_ptr,
                 s,
                 d,
                 d,
-                &self.scratch.cublas_ws,
+                &self.scratch,
+                &self.cublas,
+                &self.ops,
+                self.sm_count,
                 stream,
             )?;
-            self.cublas.linear_bf16(
+            linear_block(
+                block,
+                &format!("{p}.attn.to_k.weight"),
                 n_prefix,
-                block.tensor_va(&format!("{p}.attn.to_k.weight"))?,
                 k_ptr,
                 s,
                 d,
                 d,
-                &self.scratch.cublas_ws,
+                &self.scratch,
+                &self.cublas,
+                &self.ops,
+                self.sm_count,
                 stream,
             )?;
-            self.cublas.linear_bf16(
+            linear_block(
+                block,
+                &format!("{p}.attn.to_v.weight"),
                 n_prefix,
-                block.tensor_va(&format!("{p}.attn.to_v.weight"))?,
                 v_ptr,
                 s,
                 d,
                 d,
-                &self.scratch.cublas_ws,
+                &self.scratch,
+                &self.cublas,
+                &self.ops,
+                self.sm_count,
                 stream,
             )?;
 
@@ -1377,9 +1587,11 @@ pub mod gpu {
                 .work_buf
                 .upload_at_sync(3 * s * d * 2, &attn_pref_host, stream)?;
 
-            // 5b. Full unmasked SM80+ WMMA BF16 Flash SDPA on target tokens `[p_len..S)` against `[0..S)`.
+            // 5b. Full unmasked BF16 Flash SDPA (cuDNN 9 on sm_90/100/103 or PTX MMA FA2).
             let attn_scale = 1.0_f32 / (head_dim as f32).sqrt();
-            self.ops.flash_sdpa_bf16(
+            dispatch_sdpa(
+                &self.ops,
+                self.attn_backend,
                 q_ptr + prefix_bytes,
                 k_ptr,
                 v_ptr,
@@ -1398,14 +1610,18 @@ pub mod gpu {
             )?;
 
             // 6. Output projection `to_out.0` -> `norm_buf`, then `tanh(gate1)` gated residual.
-            self.cublas.linear_bf16(
+            linear_block(
+                block,
+                &format!("{p}.attn.to_out.0.weight"),
                 attn_ptr,
-                block.tensor_va(&format!("{p}.attn.to_out.0.weight"))?,
                 n_prefix,
                 s,
                 d,
                 d,
-                &self.scratch.cublas_ws,
+                &self.scratch,
+                &self.cublas,
+                &self.ops,
+                self.sm_count,
                 stream,
             )?;
             self.ops.gated_residual_bf16(
@@ -1425,24 +1641,32 @@ pub mod gpu {
 
             let mlp_gate_ptr = self.scratch.work_buf.ptr();
             let mlp_up_ptr = mlp_gate_ptr + (s * ff * 2) as u64;
-            self.cublas.linear_bf16(
+            linear_block(
+                block,
+                &format!("{p}.img_mlp.gate_layer.weight"),
                 n_prefix,
-                block.tensor_va(&format!("{p}.img_mlp.gate_layer.weight"))?,
                 mlp_gate_ptr,
                 s,
                 ff,
                 d,
-                &self.scratch.cublas_ws,
+                &self.scratch,
+                &self.cublas,
+                &self.ops,
+                self.sm_count,
                 stream,
             )?;
-            self.cublas.linear_bf16(
+            linear_block(
+                block,
+                &format!("{p}.img_mlp.proj.weight"),
                 n_prefix,
-                block.tensor_va(&format!("{p}.img_mlp.proj.weight"))?,
                 mlp_up_ptr,
                 s,
                 ff,
                 d,
-                &self.scratch.cublas_ws,
+                &self.scratch,
+                &self.cublas,
+                &self.ops,
+                self.sm_count,
                 stream,
             )?;
             self.ops.silu_mul_bf16(
@@ -1456,14 +1680,18 @@ pub mod gpu {
                 true,
                 stream,
             )?;
-            self.cublas.linear_bf16(
+            linear_block(
+                block,
+                &format!("{p}.img_mlp.out.weight"),
                 mlp_gate_ptr,
-                block.tensor_va(&format!("{p}.img_mlp.out.weight"))?,
                 n_prefix,
                 s,
                 d,
                 ff,
-                &self.scratch.cublas_ws,
+                &self.scratch,
+                &self.cublas,
+                &self.ops,
+                self.sm_count,
                 stream,
             )?;
             self.ops.gated_residual_bf16(
@@ -1547,6 +1775,104 @@ pub mod gpu {
         }
     }
 
+    /// Dispatch a Qwen-Image 2.1 block linear `Y[m, n] = X[m, k] @ W[n, k]^T` via either native
+    /// `int8.convrot` (`cozy_int8_rotate_quantize` + `cozy_int8_mma_sync_gemm`) or `cuBLASLt` BF16.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_block(
+        block: &BoundBlockRegion,
+        key: &str,
+        x: CuDevicePtr,
+        y: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        scratch: &Qwen2Scratch,
+        cublas: &CublasLt,
+        ops: &EmberKernelOps,
+        sm_count: i32,
+        stream: StreamHandle,
+    ) -> ember_dit::Result<()> {
+        if block.tensor_lane(key) == Some(QuantLane::Int8ConvRot)
+            && ops.has_int8_convrot()
+            && k.is_multiple_of(256)
+            && k <= 32768
+            && let (Some(q_i8), Some(q_scales)) =
+                (scratch.q_int8_buf.as_ref(), scratch.q_scales_buf.as_ref())
+        {
+            let w_i8 = block.tensor_va(key)?;
+            let w_scale = block.tensor_part_va(key, "scale")?;
+            ops.int8_rotate_quantize(
+                x,
+                q_i8.ptr(),
+                q_scales.ptr(),
+                m as i32,
+                k as i32,
+                None,
+                stream,
+            )?;
+            return ops.int8_mma_sync_gemm(
+                q_i8.ptr(),
+                w_i8,
+                q_scales.ptr(),
+                w_scale,
+                y,
+                n as i64,
+                m as i32,
+                n as i32,
+                k as i32,
+                sm_count,
+                &scratch.cublas_ws,
+                stream,
+            );
+        }
+        cublas.linear_bf16(
+            x,
+            block.tensor_va(key)?,
+            y,
+            m,
+            n,
+            k,
+            &scratch.cublas_ws,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_sdpa(
+        ops: &EmberKernelOps,
+        backend: AttnBackend,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_stride: i64,
+        k_stride: i64,
+        v_stride: i64,
+        o_stride: i64,
+        scale: f32,
+        stream: StreamHandle,
+    ) -> ember_dit::Result<()> {
+        match backend {
+            AttnBackend::Auto | AttnBackend::Fa2 => ops.flash_sdpa_bf16(
+                q, k, v, out, batch, heads, seq_q, seq_k, head_dim, q_stride, k_stride, v_stride,
+                o_stride, scale, stream,
+            ),
+            AttnBackend::Cudnn => ops.cudnn_sdpa_bf16(
+                q, k, v, out, batch, heads, seq_q, seq_k, head_dim, q_stride, k_stride, v_stride,
+                o_stride, scale, stream,
+            ),
+            AttnBackend::Scalar => ops.flash_sdpa_bf16_scalar(
+                q, k, v, out, batch, heads, seq_q, seq_k, head_dim, q_stride, k_stride, v_stride,
+                o_stride, scale, stream,
+            ),
+        }
+    }
+
     /// Record all 16 GPU operations for one cached-mode `QwenImage21TransformerBlock`
     /// (`transformer_blocks.{idx}`) onto `stream` — 100% capturable as one `CUgraphExec`!
     ///
@@ -1569,6 +1895,8 @@ pub mod gpu {
         ops: &EmberKernelOps,
         img_tokens: usize,
         prefix_len: usize,
+        sm_count: i32,
+        attn_backend: AttnBackend,
         stream: StreamHandle,
     ) -> ember_dit::Result<()> {
         let p = format!("transformer_blocks.{idx}");
@@ -1618,34 +1946,46 @@ pub mod gpu {
             stream,
         )?;
         // 2-4. Q, K_target, V_target projections (zero-copy append after cached prefix K/V!).
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.attn.to_q.weight"),
             n_ptr,
-            block.tensor_va(&format!("{p}.attn.to_q.weight"))?,
             q_ptr,
             img_tokens,
             d,
             d,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.attn.to_k.weight"),
             n_ptr,
-            block.tensor_va(&format!("{p}.attn.to_k.weight"))?,
             k_tgt_ptr,
             img_tokens,
             d,
             d,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.attn.to_v.weight"),
             n_ptr,
-            block.tensor_va(&format!("{p}.attn.to_v.weight"))?,
             v_tgt_ptr,
             img_tokens,
             d,
             d,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
         // 5-6. Q/K per-head RMSNorm.
@@ -1686,9 +2026,11 @@ pub mod gpu {
             true,
             stream,
         )?;
-        // 8. SM80+ WMMA BF16 FlashAttention-2 over `[cached prefix; target]`.
+        // 8. BF16 Flash SDPA over `[cached prefix; target]` (cuDNN 9 on sm_90/100/103 or FA2).
         let attn_scale = 1.0_f32 / (head_dim as f32).sqrt();
-        ops.flash_sdpa_bf16(
+        dispatch_sdpa(
+            ops,
+            attn_backend,
             q_ptr,
             k_full_ptr,
             v_full_ptr,
@@ -1706,14 +2048,18 @@ pub mod gpu {
             stream,
         )?;
         // 9-10. `to_out.0` + `tanh(gate1)` gated residual.
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.attn.to_out.0.weight"),
             attn_ptr,
-            block.tensor_va(&format!("{p}.attn.to_out.0.weight"))?,
             n_ptr,
             img_tokens,
             d,
             d,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
         ops.gated_residual_bf16(
@@ -1740,24 +2086,32 @@ pub mod gpu {
         // 12-15. SwiGLU `gate_layer`, `proj`, `silu(gate) * up` (in-place), `out`.
         let mlp_gate_ptr = scratch.work_buf.ptr();
         let mlp_up_ptr = mlp_gate_ptr + (img_tokens * ff * 2) as u64;
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.img_mlp.gate_layer.weight"),
             n_ptr,
-            block.tensor_va(&format!("{p}.img_mlp.gate_layer.weight"))?,
             mlp_gate_ptr,
             img_tokens,
             ff,
             d,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.img_mlp.proj.weight"),
             n_ptr,
-            block.tensor_va(&format!("{p}.img_mlp.proj.weight"))?,
             mlp_up_ptr,
             img_tokens,
             ff,
             d,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
         ops.silu_mul_bf16(
@@ -1771,14 +2125,18 @@ pub mod gpu {
             true,
             stream,
         )?;
-        cublas.linear_bf16(
+        linear_block(
+            block,
+            &format!("{p}.img_mlp.out.weight"),
             mlp_gate_ptr,
-            block.tensor_va(&format!("{p}.img_mlp.out.weight"))?,
             n_ptr,
             img_tokens,
             d,
             ff,
-            &scratch.cublas_ws,
+            scratch,
+            cublas,
+            ops,
+            sm_count,
             stream,
         )?;
         // 16. `tanh(gate2)` gated residual.

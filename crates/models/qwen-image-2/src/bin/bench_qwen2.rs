@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use ember_dit::flux2_runner::{AttnBackend, BenchWeightLane};
 use ember_dit::models::DenoiseGeometry;
 use ember_kernels::{QuantLane, SmArch};
 use qwen_image_2::runner::Qwen2BenchConfig;
@@ -35,9 +36,13 @@ struct Cli {
     #[arg(long = "inspect-plan")]
     inspect_plan: bool,
 
-    /// Quantization lane for `--inspect-plan` (`bf16`, `int8`, `w4a8`, `nvfp4`, `svdq-nvfp4`).
-    #[arg(long, default_value = "bf16")]
+    /// Quantization lane (`auto`, `bf16`, `int8`, or for `--inspect-plan`: `w4a8`, `nvfp4`, `svdq-nvfp4`).
+    #[arg(long, default_value = "auto")]
     lane: String,
+
+    /// Attention backend (`auto` = cuDNN 9 on sm_90/100/103 & FA2 on sm_80/86/89/120, `fa2`, `cudnn`, or `scalar`).
+    #[arg(long = "attn-backend", default_value = "auto")]
+    attn_backend: String,
 
     /// Real `tensorfs` `.cozytensors` file or checkpoint directory to load weights from.
     #[arg(long, value_name = "PATH")]
@@ -137,14 +142,14 @@ fn resolve_default_sidecar(arch: SmArch) -> PathBuf {
 
 fn parse_lane(raw: &str) -> Result<QuantLane> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "bf16" => Ok(QuantLane::Bf16),
+        "auto" | "bf16" => Ok(QuantLane::Bf16),
         "fp16" => Ok(QuantLane::Fp16),
         "int8" | "int8.convrot" => Ok(QuantLane::Int8ConvRot),
         "w4a8" | "w4a8.convrot" => Ok(QuantLane::W4A8ConvRot),
         "nvfp4" => Ok(QuantLane::Nvfp4),
         "svdq-nvfp4" | "svdq.nvfp4" => Ok(QuantLane::SvdqNvfp4),
         other => Err(QwenImage2Error::Config(format!(
-            "unknown --lane {other:?}; expected bf16|int8|w4a8|nvfp4|svdq-nvfp4"
+            "unknown --lane {other:?}; expected auto|bf16|int8|w4a8|nvfp4|svdq-nvfp4"
         ))),
     }
 }
@@ -194,6 +199,8 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    let weight_lane = BenchWeightLane::parse(&cli.lane)?;
+    let attn_backend = AttnBackend::parse(&cli.attn_backend)?;
     let sidecar_path = cli
         .sidecar
         .unwrap_or_else(|| resolve_default_sidecar(arch));
@@ -217,6 +224,8 @@ fn run(cli: Cli) -> Result<()> {
         vram_limit_bytes,
         use_varena: !cli.no_varena,
         use_graphs: !cli.no_graphs,
+        weight_lane,
+        attn_backend,
     };
 
     run_gpu_benchmark(cfg, cli.json)
@@ -231,9 +240,11 @@ fn run_gpu_benchmark(cfg: Qwen2BenchConfig, json: bool) -> Result<()> {
     } else {
         let gib = 1024.0 * 1024.0 * 1024.0;
         println!(
-            "Qwen-Image 2.1 GPU Bench ({} | sm_{} | {}x{} [{} img + {} txt] | {} steps | varena={} graphs={} synthetic={})",
+            "Qwen-Image 2.1 GPU Bench ({} | sm_{} | lane={} | attn={} | {}x{} [{} img + {} txt] | {} steps | varena={} graphs={} synthetic={})",
             report.model,
             report.sm_code,
+            report.weight_lane,
+            report.attn_backend,
             report.width,
             report.height,
             report.img_tokens,
