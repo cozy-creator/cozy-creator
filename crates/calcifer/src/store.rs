@@ -2041,7 +2041,6 @@ impl Store {
         writer.execute_batch(crate::project::journal::PLACEMENTS)?;
         writer.execute_batch(crate::project::journal::RETRIES)?;
         writer.execute_batch(crate::maintenance_source::TABLES)?;
-        writer.execute_batch(crate::project::vault_operation::TABLES)?;
         writer.execute_batch(crate::state::TABLES)?;
         due_once(&mut writer)?;
         writer.execute_batch(MACHINE_LOGS)?;

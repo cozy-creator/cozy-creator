@@ -726,6 +726,10 @@ enum ZygoteState {
     #[default]
     Starting,
     Ready(Box<DeviceExecutor>),
+    /// A fork is using this parent outside `self.state` so status/pool checks never block on fork
+    /// IPC, child handshake, or `on_birth` disk writes. If `retire` is set while checked out, the
+    /// parent terminates once the fork finishes instead of returning to `Ready`.
+    Forking { birth: Birth, retire: bool },
     /// Executors of this generation spawn: its Runtime does not fork, or the parent ended.
     Off(String),
     /// Its import-only start failed: this launch spawns, the next one starts a parent again
@@ -747,48 +751,94 @@ impl Zygote {
             state = self.changed.wait(state).unwrap();
         }
     }
-    /// Fork an executor, waiting while the parent imports. A refusal or an ended parent
-    /// gives the configuration back for a spawn.
+    /// Fork an executor, waiting while the parent imports or another fork uses its IPC channel.
+    /// Releases `self.state` across fork IPC, `on_birth` disk writes, and child handshake so
+    /// status/pool checks never stall on fork I/O. A refusal or an ended parent gives the
+    /// configuration back for a spawn.
     fn fork(
         &self,
         config: ExecutorConfig,
         on_birth: impl FnOnce(&Birth, &Cancellation) -> io::Result<()>,
     ) -> io::Result<Forked> {
-        let mut state = self.state.lock().unwrap();
-        while matches!(*state, ZygoteState::Starting) {
-            state = self.changed.wait(state).unwrap();
-        }
-        let ZygoteState::Ready(parent) = &mut *state else {
-            return Ok(Forked::Refused(
-                Box::new(config),
-                "no import-only executor".into(),
-            ));
+        let parent = {
+            let mut state = self.state.lock().unwrap();
+            while matches!(*state, ZygoteState::Starting | ZygoteState::Forking { .. }) {
+                state = self.changed.wait(state).unwrap();
+            }
+            if !matches!(*state, ZygoteState::Ready(_)) {
+                return Ok(Forked::Refused(
+                    Box::new(config),
+                    "no import-only executor".into(),
+                ));
+            }
+            let ZygoteState::Ready(parent) =
+                std::mem::replace(&mut *state, ZygoteState::Off(String::new()))
+            else {
+                unreachable!()
+            };
+            *state = ZygoteState::Forking { birth: parent.birth.clone(), retire: false };
+            parent
         };
-        let forked = parent.fork(config, on_birth)?;
+        let mut guard = CheckedOut { zygote: self, parent: Some(parent), lost: false };
+        let forked = guard.parent.as_mut().expect("checked out parent").fork(config, on_birth)?;
         match &forked {
             Forked::Ready(child) => {
+                // Record the child before returning the parent to `Ready` so `take_if_childless()`
+                // never observes an empty child list for a newly forked executor.
                 self.children.lock().unwrap().push(child.birth.clone());
                 *self.used.lock().unwrap() = Some(Instant::now());
                 self.served.store(true, Ordering::Release);
             }
             Forked::Lost(..) => {
                 // Its children ended with it; the pool replaces it (`new_session`).
-                *state = ZygoteState::Off(ENDED.into());
+                guard.lost = true;
             }
             Forked::Refused(..) => {}
         }
+        drop(guard);
         Ok(forked)
+    }
+    /// Ends the import-only parent if ready, or marks an in-flight fork to end it as soon as the
+    /// fork finishes and waits for that exit. Never holds `self.state` across `parent.terminate()`.
+    /// Reserved for unconditional teardown (`Pool::stop`).
+    fn terminate(&self) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            match &mut *state {
+                ZygoteState::Ready(_) => {
+                    let ZygoteState::Ready(parent) =
+                        std::mem::replace(&mut *state, ZygoteState::Off(ENDED.into()))
+                    else {
+                        unreachable!()
+                    };
+                    drop(state);
+                    self.changed.notify_all();
+                    return parent.terminate().map(|_| ());
+                }
+                ZygoteState::Forking { retire, .. } => {
+                    *retire = true;
+                    state = self.changed.wait(state).unwrap();
+                }
+                ZygoteState::Starting | ZygoteState::Off(_) | ZygoteState::Failed(_) => {
+                    return Ok(());
+                }
+            }
+        }
     }
     fn failed(&self) -> bool {
         matches!(*self.state.lock().unwrap(), ZygoteState::Failed(_))
     }
     fn ready(&self) -> bool {
-        matches!(*self.state.lock().unwrap(), ZygoteState::Ready(_))
+        matches!(
+            *self.state.lock().unwrap(),
+            ZygoteState::Ready(_) | ZygoteState::Forking { retire: false, .. }
+        )
     }
     /// The parent process, once it is ready.
     fn birth(&self) -> Option<Birth> {
         match &*self.state.lock().unwrap() {
             ZygoteState::Ready(parent) => Some(parent.birth.clone()),
+            ZygoteState::Forking { birth, .. } => Some(birth.clone()),
             _ => None,
         }
     }
@@ -797,14 +847,68 @@ impl Zygote {
         !self.served.load(Ordering::Acquire)
             && matches!(*self.state.lock().unwrap(), ZygoteState::Starting | ZygoteState::Ready(_))
     }
-    /// Ready and with no live child: ending it ends nothing else.
-    fn childless(&self) -> bool {
-        if !matches!(*self.state.lock().unwrap(), ZygoteState::Ready(_)) {
-            return false;
+    /// Atomically takes the parent out for termination if it is `Ready` and has no live child,
+    /// transitioning directly to `Off` while holding `self.state` so no concurrent `fork()` can
+    /// attach a child whose parent-death `SIGKILL` (`platform::process::die_with_parent`) would fire on teardown.
+    fn take_if_childless(&self) -> Option<Box<DeviceExecutor>> {
+        let mut state = self.state.lock().unwrap();
+        if !matches!(*state, ZygoteState::Ready(_)) {
+            return None;
         }
         let mut children = self.children.lock().unwrap();
         children.retain(|birth| !birth.ended().unwrap_or(true));
-        children.is_empty()
+        if !children.is_empty() {
+            return None;
+        }
+        drop(children);
+        let ZygoteState::Ready(parent) =
+            std::mem::replace(&mut *state, ZygoteState::Off(ENDED.into()))
+        else {
+            unreachable!()
+        };
+        drop(state);
+        self.changed.notify_all();
+        Some(parent)
+    }
+}
+
+/// Guard for a `Zygote` parent checked out across `DeviceExecutor::fork` outside `Zygote::state`.
+/// Returns the parent to `Ready` on normal completion, or terminates it outside `Zygote::state`
+/// before transitioning to `Off` if the parent was lost or retired while checked out.
+struct CheckedOut<'a> {
+    zygote: &'a Zygote,
+    parent: Option<Box<DeviceExecutor>>,
+    lost: bool,
+}
+impl Drop for CheckedOut<'_> {
+    fn drop(&mut self) {
+        let mut state = self.zygote.state.lock().unwrap_or_else(|e| e.into_inner());
+        let retiring = matches!(*state, ZygoteState::Forking { retire: true, .. });
+        if self.lost || retiring {
+            if let ZygoteState::Forking { retire, .. } = &mut *state {
+                *retire = true;
+            }
+            // Keep `Forking { retire: true }` while terminating outside `self.state` so `ready()`
+            // immediately returns false and `terminate()` waits until the parent process has
+            // actually exited.
+            drop(state);
+            if let Some(parent) = self.parent.take() {
+                if let Err(error) = parent.terminate() {
+                    tracing::warn!("ending a retired import-only executor: {error}");
+                }
+            }
+            *self.zygote.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                ZygoteState::Off(ENDED.into());
+            self.zygote.changed.notify_all();
+            return;
+        }
+        if let Some(parent) = self.parent.take() {
+            *state = ZygoteState::Ready(parent);
+        } else {
+            *state = ZygoteState::Off(ENDED.into());
+        }
+        drop(state);
+        self.zygote.changed.notify_all();
     }
 }
 
@@ -1315,17 +1419,22 @@ impl Pool {
     fn end_idle_parent(&self) -> bool {
         let victim = {
             let mut zygotes = self.zygotes.lock().unwrap();
-            let chosen = zygotes.iter().filter(|(_, zygote)| zygote.childless())
-                .min_by_key(|(_, zygote)| *zygote.used.lock().unwrap()).map(|(app, _)| app.clone());
-            chosen.and_then(|app| zygotes.remove(&app))
+            let mut order: Vec<(Option<Instant>, App)> = zygotes
+                .iter()
+                .map(|(app, zygote)| (*zygote.used.lock().unwrap(), app.clone()))
+                .collect();
+            order.sort_by_key(|(used, _)| *used);
+            order.into_iter().find_map(|(_, app)| {
+                let parent = zygotes.get(&app)?.take_if_childless()?;
+                zygotes.remove(&app);
+                Some(parent)
+            })
         };
-        let Some(zygote) = victim else {
+        let Some(parent) = victim else {
             return false;
         };
-        if let ZygoteState::Ready(parent) = std::mem::take(&mut *zygote.state.lock().unwrap()) {
-            if let Err(error) = parent.terminate() {
-                tracing::warn!("ending an idle import-only executor: {error}");
-            }
+        if let Err(error) = parent.terminate() {
+            tracing::warn!("ending an idle import-only executor: {error}");
         }
         true
     }
@@ -1996,20 +2105,20 @@ impl Pool {
         self.end_idle_parents(|(generation, _)| which(generation));
     }
     fn end_idle_parents(&self, which: impl Fn(&App) -> bool) {
-        let parents: Vec<Arc<Zygote>> = {
+        let parents: Vec<Box<DeviceExecutor>> = {
             let mut zygotes = self.zygotes.lock().unwrap();
-            let ended: Vec<App> = zygotes
-                .iter()
-                .filter(|(key, zygote)| which(key) && zygote.childless())
-                .map(|(key, _)| key.clone())
-                .collect();
-            ended.into_iter().filter_map(|key| zygotes.remove(&key)).collect()
+            let keys: Vec<App> = zygotes.keys().filter(|key| which(key)).cloned().collect();
+            keys.into_iter()
+                .filter_map(|key| {
+                    let parent = zygotes.get(&key)?.take_if_childless()?;
+                    zygotes.remove(&key);
+                    Some(parent)
+                })
+                .collect()
         };
-        for zygote in parents {
-            if let ZygoteState::Ready(parent) = std::mem::take(&mut *zygote.state.lock().unwrap()) {
-                if let Err(error) = parent.terminate() {
-                    tracing::warn!("ending an idle import-only executor: {error}");
-                }
+        for parent in parents {
+            if let Err(error) = parent.terminate() {
+                tracing::warn!("ending an idle import-only executor: {error}");
             }
         }
     }
@@ -3344,9 +3453,7 @@ impl Pool {
             self.ended(&plan, start);
         }
         for zygote in std::mem::take(&mut *self.zygotes.lock().unwrap()).into_values() {
-            if let ZygoteState::Ready(parent) = std::mem::take(&mut *zygote.state.lock().unwrap()) {
-                parent.terminate()?;
-            }
+            zygote.terminate()?;
         }
         let boots = std::mem::take(&mut *self.kernel_boots.lock().unwrap());
         for boot in boots.into_values().flatten() {
@@ -3549,17 +3656,29 @@ impl Pool {
         self.kernel_boot(held.clone());
         if self.config.host.mode == HostMode::Shared {
             let key = parent_app(&held);
-            let idle: Vec<Arc<Zygote>> = {
+            let idle: Vec<Box<DeviceExecutor>> = {
                 let mut zygotes = self.zygotes.lock().unwrap();
-                let ahead = |z: &Zygote| z.childless() && !z.served.load(Ordering::Acquire);
-                let others: Vec<App> = zygotes.iter().filter(|(app, z)| **app != key && ahead(z)).map(|(app, _)| app.clone()).collect();
-                others.iter().filter_map(|app| zygotes.remove(app)).collect()
+                let others: Vec<App> = zygotes
+                    .iter()
+                    .filter(|(app, z)| **app != key && !z.served.load(Ordering::Acquire))
+                    .map(|(app, _)| app.clone())
+                    .collect();
+                others
+                    .into_iter()
+                    .filter_map(|app| {
+                        let zygote = zygotes.get(&app)?;
+                        if zygote.served.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        let parent = zygote.take_if_childless()?;
+                        zygotes.remove(&app);
+                        Some(parent)
+                    })
+                    .collect()
             };
-            for zygote in idle {
-                if let ZygoteState::Ready(parent) = std::mem::take(&mut *zygote.state.lock().unwrap()) {
-                    if let Err(error) = parent.terminate() {
-                        tracing::warn!("ending an idle import-only executor: {error}");
-                    }
+            for parent in idle {
+                if let Err(error) = parent.terminate() {
+                    tracing::warn!("ending an idle import-only executor: {error}");
                 }
             }
         }
@@ -5394,5 +5513,276 @@ impl Services for Callbacks<'_> {
             Some(caller) => caller.seam(frame),
             None => Ok((Answer::unavailable(frame.seq), None)),
         }
+    }
+}
+
+#[cfg(test)]
+mod zygote_tests {
+    use std::process::{Command, Stdio};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    use std::time::Duration;
+
+    use super::*;
+
+    fn fake_birth(pid: u32) -> Birth {
+        Birth { pid, boot_id: "test-boot".into(), start_ticks: 42 }
+    }
+
+    fn spawn_sleeper() -> std::process::Child {
+        #[cfg(unix)]
+        let mut command = {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("60");
+            cmd
+        };
+        #[cfg(windows)]
+        let mut command = {
+            let mut cmd = Command::new("ping");
+            cmd.args(["-n", "60", "127.0.0.1"]);
+            cmd
+        };
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        platform::process::own_group(&mut command);
+        command.spawn().expect("spawn sleeper")
+    }
+
+    fn stub_parent(retained: Vec<Box<dyn Send>>) -> Box<DeviceExecutor> {
+        Box::new(DeviceExecutor::stub_for_test(spawn_sleeper(), retained).expect("stub parent"))
+    }
+
+    #[test]
+    fn forking_state_is_non_blocking_and_not_childless() {
+        let zygote = Zygote::default();
+        let birth = fake_birth(12345);
+        *zygote.state.lock().unwrap() = ZygoteState::Forking { birth: birth.clone(), retire: false };
+
+        assert!(zygote.ready(), "active healthy fork still reports ready/imported");
+        assert_eq!(zygote.birth(), Some(birth));
+        assert!(
+            zygote.take_if_childless().is_none(),
+            "active fork must never be evicted as childless"
+        );
+        assert!(!zygote.ahead(), "active fork is serving a request, not merely ahead");
+        assert!(!zygote.failed());
+        zygote.wait_started();
+    }
+
+    #[test]
+    fn take_if_childless_respects_live_children_and_transitions_ready_to_off() {
+        let zygote = Zygote::default();
+        let parent = stub_parent(vec![]);
+        let parent_birth = parent.birth.clone();
+        zygote.set(ZygoteState::Ready(parent));
+
+        // While a live child exists, take_if_childless() refuses and leaves the zygote Ready.
+        let mut live_child = spawn_sleeper();
+        let child_birth = Birth::of(live_child.id()).expect("child birth");
+        zygote.children.lock().unwrap().push(child_birth.clone());
+
+        assert!(
+            zygote.take_if_childless().is_none(),
+            "parent with a live child must not be taken"
+        );
+        assert!(zygote.ready(), "zygote must stay Ready when live child blocks eviction");
+        assert_eq!(zygote.birth(), Some(parent_birth.clone()));
+
+        // Once the child exits, take_if_childless() prunes it, transitions atomically to Off,
+        // and returns the parent for out-of-lock termination.
+        let _ = live_child.kill();
+        let _ = live_child.wait();
+        assert!(child_birth.ended().unwrap_or(false));
+
+        let taken = zygote
+            .take_if_childless()
+            .expect("childless Ready parent must be taken atomically");
+        assert_eq!(taken.birth, parent_birth);
+        assert!(!zygote.ready(), "state must already be Off before caller terminates parent");
+        assert_eq!(zygote.birth(), None);
+        assert!(
+            matches!(*zygote.state.lock().unwrap(), ZygoteState::Off(ref reason) if reason == ENDED)
+        );
+        assert!(zygote.children.lock().unwrap().is_empty(), "exited child should be pruned");
+        assert!(zygote.take_if_childless().is_none(), "second take must return None");
+
+        taken.terminate().expect("terminate taken parent");
+        assert!(parent_birth.ended().unwrap_or(false));
+    }
+
+    #[test]
+    fn checked_out_drop_lost_and_retire_transitions_to_off_after_teardown() {
+        struct TeardownHook {
+            zygote: Arc<Zygote>,
+            terminate_done: Arc<AtomicBool>,
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+            saw_retiring_not_off: Arc<AtomicBool>,
+        }
+        impl Drop for TeardownHook {
+            fn drop(&mut self) {
+                // Inside parent.terminate(), state must NOT be locked and must still be
+                // Forking { retire: true } (never Off yet), with ready() already false.
+                let state = self.zygote.state.lock().unwrap();
+                let still_retiring = matches!(*state, ZygoteState::Forking { retire: true, .. });
+                drop(state);
+                assert!(still_retiring, "state must stay Forking {{ retire: true }} during parent.terminate()");
+                assert!(!self.zygote.ready(), "ready() must already be false during teardown");
+                assert!(
+                    !self.terminate_done.load(Ordering::Acquire),
+                    "concurrent terminate() must not finish before parent teardown"
+                );
+                self.saw_retiring_not_off.store(true, Ordering::Release);
+                let _ = self.entered.send(());
+                let _ = self.release.recv_timeout(Duration::from_secs(5));
+            }
+        }
+
+        let zygote = Arc::new(Zygote::default());
+        let terminate_done = Arc::new(AtomicBool::new(false));
+        let saw_retiring_not_off = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let hook = TeardownHook {
+            zygote: zygote.clone(),
+            terminate_done: terminate_done.clone(),
+            entered: entered_tx,
+            release: release_rx,
+            saw_retiring_not_off: saw_retiring_not_off.clone(),
+        };
+        let parent = stub_parent(vec![Box::new(hook)]);
+        let parent_birth = parent.birth.clone();
+        *zygote.state.lock().unwrap() =
+            ZygoteState::Forking { birth: parent_birth.clone(), retire: false };
+
+        let bg_zygote = zygote.clone();
+        let bg_done = terminate_done.clone();
+        let terminate_handle = std::thread::spawn(move || {
+            let res = bg_zygote.terminate();
+            bg_done.store(true, Ordering::Release);
+            res
+        });
+
+        // Wait until terminate() marks retire = true (exercising lost + retire together).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if matches!(*zygote.state.lock().unwrap(), ZygoteState::Forking { retire: true, .. }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "terminate did not mark retire");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let drop_zygote = zygote.clone();
+        let drop_handle = std::thread::spawn(move || {
+            let guard = CheckedOut {
+                zygote: &drop_zygote,
+                parent: Some(parent),
+                lost: true,
+            };
+            drop(guard);
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("parent.terminate() hook did not run");
+        // Give terminate() thread a chance to spuriously wake if Off had been set too early.
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            !terminate_done.load(Ordering::Acquire),
+            "terminate() must still be blocked while parent.terminate() is running"
+        );
+        assert!(
+            matches!(*zygote.state.lock().unwrap(), ZygoteState::Forking { retire: true, .. }),
+            "state must not transition to Off until parent.terminate() returns"
+        );
+
+        release_tx.send(()).expect("release teardown hook");
+        drop_handle.join().unwrap();
+        terminate_handle.join().unwrap().expect("terminate succeeds after teardown");
+
+        assert!(saw_retiring_not_off.load(Ordering::Acquire));
+        assert!(
+            matches!(*zygote.state.lock().unwrap(), ZygoteState::Off(ref reason) if reason == ENDED)
+        );
+        assert!(!zygote.ready());
+        assert_eq!(zygote.birth(), None);
+        assert!(parent_birth.ended().unwrap_or(false));
+    }
+
+    #[test]
+    fn checked_out_drop_lost_alone_marks_retire_before_teardown() {
+        struct AssertRetiringHook {
+            zygote: Arc<Zygote>,
+            ran: Arc<AtomicBool>,
+        }
+        impl Drop for AssertRetiringHook {
+            fn drop(&mut self) {
+                let state = self.zygote.state.lock().unwrap();
+                assert!(
+                    matches!(*state, ZygoteState::Forking { retire: true, .. }),
+                    "lost drop must flip retire = true before terminating parent"
+                );
+                drop(state);
+                assert!(!self.zygote.ready(), "ready() must immediately return false while lost parent terminates");
+                self.ran.store(true, Ordering::Release);
+            }
+        }
+
+        let zygote = Arc::new(Zygote::default());
+        let ran = Arc::new(AtomicBool::new(false));
+        let parent = stub_parent(vec![Box::new(AssertRetiringHook {
+            zygote: zygote.clone(),
+            ran: ran.clone(),
+        })]);
+        let parent_birth = parent.birth.clone();
+        *zygote.state.lock().unwrap() =
+            ZygoteState::Forking { birth: parent_birth.clone(), retire: false };
+
+        let guard = CheckedOut { zygote: &zygote, parent: Some(parent), lost: true };
+        drop(guard);
+
+        assert!(ran.load(Ordering::Acquire));
+        assert!(
+            matches!(*zygote.state.lock().unwrap(), ZygoteState::Off(ref reason) if reason == ENDED)
+        );
+        assert!(!zygote.ready());
+        assert!(parent_birth.ended().unwrap_or(false));
+    }
+
+    #[test]
+    fn terminate_marks_retire_during_forking_and_waits_for_off() {
+        let zygote = Arc::new(Zygote::default());
+        let birth = fake_birth(54321);
+        *zygote.state.lock().unwrap() = ZygoteState::Forking { birth, retire: false };
+
+        let bg = zygote.clone();
+        let handle = std::thread::spawn(move || bg.terminate());
+
+        // Wait until terminate() flips retire = true.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let retired = matches!(
+                *zygote.state.lock().unwrap(),
+                ZygoteState::Forking { retire: true, .. }
+            );
+            if retired {
+                break;
+            }
+            assert!(Instant::now() < deadline, "terminate did not mark retire");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!zygote.ready(), "retiring zygote stops reporting ready");
+
+        // Simulate the in-flight fork completing retirement and transitioning to Off.
+        *zygote.state.lock().unwrap() = ZygoteState::Off(ENDED.into());
+        zygote.changed.notify_all();
+
+        handle.join().unwrap().expect("terminate succeeds once Off");
+        assert!(!zygote.ready());
+        assert_eq!(zygote.birth(), None);
     }
 }

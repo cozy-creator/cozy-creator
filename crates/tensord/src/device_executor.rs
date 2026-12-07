@@ -1313,6 +1313,54 @@ impl DeviceExecutor {
     }
 }
 
+#[cfg(test)]
+impl DeviceExecutor {
+    /// Builds a minimal `DeviceExecutor` backed by a real child process and optional `retained`
+    /// drop hooks, for unit tests that exercise `Zygote` lifecycle and teardown ordering.
+    pub(crate) fn stub_for_test(child: Child, retained: Vec<Box<dyn Send>>) -> io::Result<Self> {
+        let birth = Birth::of(child.id())?;
+        let exact = Exact::open(&birth)?
+            .ok_or_else(|| io::Error::other("test child has no exact birth"))?;
+        let (stream, _peer) = platform::ipc::pair()?;
+        let writer = Arc::new(Mutex::new(stream.try_clone()?));
+        let cancellation = Cancellation {
+            enabled: Arc::new(Mutex::new(true)),
+            exact: Arc::new(exact.try_clone()?),
+            serving: Arc::default(),
+            killed: Arc::default(),
+            line: Arc::default(),
+            stopping: Arc::default(),
+        };
+        let codec = Arc::new(Codec::new(
+            CodecConfig {
+                python: PathBuf::new(),
+                environment: BTreeMap::new(),
+                generation_hold: None,
+            },
+            PathBuf::new(),
+        ));
+        Ok(Self {
+            child: Some(child),
+            forked: false,
+            exact,
+            stream,
+            writer,
+            birth,
+            hello: Hello::default(),
+            root: PathBuf::new(),
+            socket: PathBuf::new(),
+            _generation_hold: None,
+            codec,
+            retained,
+            cancellation,
+            log_from: 0,
+            call_log: None,
+            memo: None,
+            lookahead: Arc::default(),
+        })
+    }
+}
+
 /// A launched process before its Hello proves it: dropped, it is killed (and reaped by its
 /// parent: this machine, or the executor it was forked from).
 struct Unready {

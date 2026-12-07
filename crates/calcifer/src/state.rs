@@ -1,15 +1,11 @@
 //! Calcifer's own state beside its runs, as tables of `state.db` (cl-818): the project folders it opened, your tool
-//! list, Render here, model header caches and independent asks. Project activity belongs to project.db. Each change is one
+//! list, Render here and independent asks. Project activity belongs to project.db. Each change is one
 //! transaction; nothing is rewritten whole.
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use api::calcifer::tool::ToolList;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest as _, Sha256};
-use tensorfs::family::Facts;
 
 use crate::store::{Result, Store, StoreError};
 
@@ -59,14 +55,8 @@ pub(crate) const TABLES: &str = "
         ord INTEGER PRIMARY KEY,
         tool TEXT NOT NULL UNIQUE
     ) STRICT;
-    CREATE TABLE IF NOT EXISTS headers (
-        hub TEXT NOT NULL,
-        sha256 TEXT NOT NULL,
-        families TEXT NOT NULL,
-        lora INTEGER NOT NULL,
-        family TEXT,
-        PRIMARY KEY (hub, sha256)
-    ) STRICT, WITHOUT ROWID;
+    DROP TABLE IF EXISTS headers;
+    DROP TABLE IF EXISTS vault_operations;
     CREATE TABLE IF NOT EXISTS appearance (
         one INTEGER PRIMARY KEY CHECK (one = 1),
         value TEXT NOT NULL
@@ -532,11 +522,5 @@ impl Store {
             tool_list_in(tx)
         })
     }
-
-    /// What each header read here said, by Hub and sha256, while TensorFS's families are `families`: what others said goes.
-    pub(crate) fn header_facts(&self, _families: &str) -> Result<HashMap<(String,String),Facts>> { Ok(HashMap::new()) }
-    pub(crate) fn keep_header_facts(&self, _families: &str, _read: &[((String,String),Facts)]) -> Result<()> { Ok(()) }
-
-
 }
 
