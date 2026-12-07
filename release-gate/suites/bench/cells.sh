@@ -80,15 +80,48 @@ vary() {
   local v=${VARY[$((($2 - 1) % ${#VARY[@]}))]}
   sed -E "s/prompt=\"([^\"]*)\"/prompt=\"\\1, $v\"/; s/\"description\":\"([^\"]*)\"/\"description\":\"\\1 The scene is set $v.\"/; s/\"high_level_description\":\"([^\"]*)\"/\"high_level_description\":\"\\1, $v\"/" <<< "$1"
 }
+# wait_gpu_ready <before_ms>: after a tensord restart (`machine update --gpu-memory-limit off`), wait until the restarted
+# machine is reachable, ready, and reports every GPU in service (`out_of_service` cleared after foreign_at_start's 2 s
+# NVML poll sees exiting executors release CUDA memory). Starting vram.py before that traps GPU 0 out of service.
+wait_gpu_ready() {
+  local before=${1:-0} i
+  for i in $(seq 30); do
+    if "$CLI" --json machine show "$M" 2> /dev/null < /dev/null |
+      jq -e --argjson before "$before" '
+        .unreachable == null
+        and .status.phase == "ready"
+        and ($before == 0 or (.status.started_at_ms // 0) > $before)
+        and (.status.gpus | length) > 0
+        and all(.status.gpus[]; (.out_of_service // "") == "" and (.memory_limit_bytes // 0) == 0)
+      ' > /dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
 while IFS=$'\t' read -r name group cap warm seed target args before _; do
   [ "${name:0:1}" != '#' ] && ingroup "$group" || continue
   [ -z "$ONLY_ASKED" ] || [[ $ONLY_ASKED == *",$name,"* ]] || continue
   want=off; [ "$cap" = - ] || want=$cap
   if [ "$want" != "$CAPNOW" ]; then
-    retried "$CLI" machine update "$M" --gpu-memory-limit off -y < /dev/null > "restart-$want.log" 2>&1 || log "restart for $want: $(tail -c 300 "restart-$want.log")"
+    [ "$CAPNOW" = off ] || podsh "sh /var/tmp/bench-pod.sh vram off" > /dev/null 2>&1
+    before_ms=$("$CLI" --json machine show "$M" 2> /dev/null < /dev/null | jq -r '.status.started_at_ms // 0' 2> /dev/null || true)
+    [[ ${before_ms:-} =~ ^[0-9]+$ ]] || before_ms=0
+    if ! retried "$CLI" machine update "$M" --gpu-memory-limit off -y < /dev/null > "restart-$want.log" 2>&1; then
+      log "restart for $want: $(tail -c 300 "restart-$want.log")"
+      before_ms=0
+    fi
+    gpu_ready=1
+    if ! wait_gpu_ready "$before_ms"; then
+      gpu_ready=0
+      log "restart for $want: GPU not ready/in-service after 60 s: $("$CLI" --json machine show "$M" 2> /dev/null < /dev/null | jq -c '{unreachable, phase: .status.phase, started_at_ms: .status.started_at_ms, gpus: [.status.gpus[]? | {index, out_of_service, memory_limit_bytes}]}' 2> /dev/null || true)"
+    fi
     HELD=0 LEVEL_OK=1
     if [ "$want" = off ]; then
       podsh "sh /var/tmp/bench-pod.sh vram off" > /dev/null 2>&1
+    elif [ "$gpu_ready" = 0 ]; then
+      LEVEL_OK=0; log "no ${want} GiB holder: GPU did not come back in service after restart"
     elif line=$(podsh "sh /var/tmp/bench-pod.sh vram $((want * 1073741824))" 2>&1) && read -r _ held free _ <<< "$line" && [ "${held:-x}" -ge 0 ] 2>/dev/null; then
       HELD=$((held / 1048576))
       log "a ${want} GiB card: holder $HELD MiB, $((free / 1048576)) MiB free ($line)"
