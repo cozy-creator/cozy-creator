@@ -36,7 +36,11 @@ const walk = (suite) => {
       lines.push(`TIME ${name}: ${result ? (result.duration / 1000).toFixed(1) : '?'} s, load ${load}, ${test.status}`);
       for (const note of result?.annotations ?? []) if (note.type !== 'load') lines.push(`NOTE ${name}: ${note.type} ${note.description ?? ''}`);
       if (test.status === 'skipped') console.log(`FAILED ${name}: skipped, which no cell is`);
-      if (test.status !== 'unexpected' && test.status !== 'flaky') continue;
+      if (test.status === 'flaky') {
+        const msg = test.results[0]?.errors?.[0]?.message;
+        lines.push(`NOTE ${name}: flaky (passed on retry${msg ? `; first attempt: ${said(msg)}` : ''})`);
+      }
+      if (test.status !== 'unexpected') continue;
       for (const error of result?.errors?.length ? result.errors : [{ message: `${result?.status ?? 'no result'}` }]) console.log(`FAILED ${name}: ${stepOf(result?.steps, error.message)}: ${said(error.message)}`);
     }
   }

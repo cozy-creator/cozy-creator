@@ -15,7 +15,7 @@ step "a running job's machine ends: it reruns elsewhere as attempt 2 and complet
 local P=$OUT/retry tool=$here/project/waits.py/held pw=$OUT/playwright chrome cut='' paged='' job pid code=0 name run
 chrome=$(web_chrome)
 [ -n "$chrome" ] && [ -x "$chrome" ] || { check "retry elsewhere: no Google Chrome on this runner (${chrome:-none})"; return; }
-npm install -s --prefix "$pw" playwright-core@1.55.0 > "$OUT/retry-npm.log" 2>&1 || { check "retry elsewhere: npm install playwright-core: $(tail -c 300 "$OUT/retry-npm.log")"; return; }
+pw=$(web_playwright core "$pw" "$OUT/retry-npm.log") || { check "retry elsewhere: npm install playwright-core: $(tail -c 300 "$OUT/retry-npm.log")"; return; }
 cozy --json machine show local > "$OUT/set-local.json" || { check "retry elsewhere: machine show local: $(head -c 300 "$OUT/set-local.json")"; return; }
 stand_in stand-r || return
 cozy --json new --unencrypted "$P" > "$OUT/retry-new.json" 2>&1 || { check "retry elsewhere: new: $(tail -c 300 "$OUT/retry-new.json")"; return; }

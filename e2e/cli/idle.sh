@@ -22,7 +22,7 @@ idle_page() {
 local dir=$OUT/idle-page pw=$OUT/playwright chrome page
 chrome=$(web_chrome)
 [ -n "$chrome" ] && [ -x "$chrome" ] || { check "idle-page: no Google Chrome on this runner (${chrome:-none})"; return; }
-npm install -s --prefix "$pw" playwright-core@1.55.0 > "$OUT/idle-npm.log" 2>&1 || { check "idle-page: npm install playwright-core failed: $(tail -c 300 "$OUT/idle-npm.log")"; return; }
+pw=$(web_playwright core "$pw" "$OUT/idle-npm.log") || { check "idle-page: npm install playwright-core failed: $(tail -c 300 "$OUT/idle-npm.log")"; return; }
 # The project-encryption driver, as the projectvault shard's job installs it.
 [ "${GITHUB_ACTIONS:-}" != true ] || bash "$here/install-vault-driver.sh" > "$OUT/idle-driver.log" 2>&1 \
   || { check "idle-page: the encryption driver didn't install: $(tail -c 300 "$OUT/idle-driver.log")"; return; }
