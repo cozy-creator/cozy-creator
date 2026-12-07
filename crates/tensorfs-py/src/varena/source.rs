@@ -805,7 +805,7 @@ fn read_together(store: &Store, mode: Mode, fills: Vec<(usize, Arc<Inner>, varen
     }).collect();
     // SAFETY: each Fill is exclusive and the Regions disjoint; a failed read drains (`abort`)
     // before any Fill's pages are released.
-    let read = unsafe { store.read_placements_cancelable(&placements, READERS, mode, &IoTally::default(), &control) };
+    let read = unsafe { cuda_source::read_placements_cancelable(store, &placements, READERS, mode, &IoTally::default(), &control) };
     drop(placements);
     for (_, inner, _) in &fills {
         *inner.reading.lock().unwrap_or_else(|e| e.into_inner()) = None;

@@ -561,7 +561,6 @@ pub fn disk_run(copies: &[Copy], stats: &ReadStats, ns: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct MockDeviceFill {
@@ -639,11 +638,16 @@ mod tests {
 
     #[test]
     fn cold_respects_injected_cache_budget_and_defaults_cached_when_none() {
-        let mut tmp = tempfile::NamedTempFile::new().unwrap();
-        tmp.write_all(&vec![0x5Au8; 64 << 10]).unwrap();
-        tmp.flush().unwrap();
+        let len = 64 << 10;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        // A freshly extended file has no pages faulted into the page cache (even on tmpfs),
+        // exercising both the cached and O_DIRECT decision branches deterministically.
+        tmp.as_file().set_len(len as u64).unwrap();
+        tmp.as_file().sync_all().unwrap();
         let file = tmp.reopen().unwrap();
-        let mut dst = vec![0u8; 64 << 10];
+        #[cfg(target_os = "linux")]
+        let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed);
+        let mut dst = vec![0u8; len];
         let copy = Copy {
             src: Src::File(&file, 0),
             dst: Dst::host(&mut dst),
@@ -663,5 +667,18 @@ mod tests {
             ..ReadOpts::default()
         };
         assert_eq!(cold(&[copy], &no_direct), vec![Cold::Cached]);
+        // `direct: true` with `cache_budget: Some(0)` on an uncached range bypasses the page cache.
+        let zero_budget = ReadOpts {
+            direct: true,
+            cache_budget: Some(0),
+            ..ReadOpts::default()
+        };
+        let decision = cold(&[copy], &zero_budget);
+        assert_eq!(decision.len(), 1);
+        assert!(
+            decision[0].direct(),
+            "expected Cold::Direct or Cold::Holes when uncached bytes exceed cache_budget, got {:?}",
+            decision[0]
+        );
     }
 }

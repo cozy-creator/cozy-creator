@@ -66,7 +66,8 @@ impl Read for DeviceSource {
         if let Err(error) = unsafe { tensorfs_cuda::read(&[copy], &ReadOpts::default()) } {
             self.failed = true;
             self.view.record_cuda_error();
-            return Err(error.source);
+            let kind = error.source.kind();
+            return Err(io::Error::new(kind, tensorfs_cuda::io_failure(error.source)));
         }
         self.offset += len;
         Ok(len)
