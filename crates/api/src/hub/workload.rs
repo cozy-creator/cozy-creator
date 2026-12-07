@@ -214,6 +214,8 @@ pub(crate) fn observe(url: &Url, headers: &HeaderMap) {
 }
 
 /// Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, obsolete `rfc850-date`, or `asctime-date`).
+/// Obsolete two-digit years use `jiff`'s deterministic `%y` window (`1970–2068` after the epoch
+/// check) rather than consulting the local clock this function helps correct.
 fn parse_http_date(value: &str) -> Option<jiff::Timestamp> {
     const FORMATS: [&str; 3] = [
         "%a, %d %b %Y %H:%M:%S GMT",
