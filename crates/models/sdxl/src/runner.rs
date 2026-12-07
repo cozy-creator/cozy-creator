@@ -318,9 +318,53 @@ pub mod gpu {
 
     struct SdxlSyntheticSource {
         upload: Arc<VarenaUploadContext>,
-        tensors: Vec<BoundTensor>,
-        seed: u64,
+        aligned_len: usize,
+        tile: Arc<Vec<u8>>,
+        one_d_overrides: Vec<(usize, Vec<u8>)>,
         counters: Arc<IoCounters>,
+    }
+
+    impl SdxlSyntheticSource {
+        fn new(
+            upload: Arc<VarenaUploadContext>,
+            aligned_len: usize,
+            tensors: &[BoundTensor],
+            seed: u64,
+            counters: Arc<IoCounters>,
+        ) -> Self {
+            // Pre-build a 4 MiB deterministic BF16 tile once so `varena` refills stream at
+            // full PCIe H2D bandwidth instead of recomputing per-element CPU PRNG on eviction.
+            const TILE_BYTES: usize = 4 * 1024 * 1024;
+            let tile_elems = TILE_BYTES / 2;
+            let mut tile = Vec::with_capacity(TILE_BYTES);
+            let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+            if state == 0 {
+                state = 0x517c_c1b7_2722_0a95;
+            }
+            for _ in 0..tile_elems {
+                state ^= state >> 12;
+                state ^= state << 25;
+                state ^= state >> 27;
+                let s = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+                let u = ((s >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0;
+                tile.extend_from_slice(&f32_to_bf16_bits(u * 0.008).to_le_bytes());
+            }
+            // Preserve exact 1.0 norm weights and 0.0 biases for numerical stability.
+            let mut one_d_overrides = Vec::new();
+            for (idx, tensor) in tensors.iter().enumerate() {
+                if tensor.logical_shape.len() == 1 {
+                    let bytes = build_synthetic_bf16_bytes(tensor, seed.wrapping_add(idx as u64));
+                    one_d_overrides.push((tensor.parts[0].region_offset as usize, bytes));
+                }
+            }
+            Self {
+                upload,
+                aligned_len,
+                tile: Arc::new(tile),
+                one_d_overrides,
+                counters,
+            }
+        }
     }
 
     impl varena::Source for SdxlSyntheticSource {
@@ -329,15 +373,18 @@ pub mod gpu {
             fill: varena::Fill,
             _consumer: Option<u64>,
         ) -> varena::Result<Option<varena::Pin>> {
-            self.upload.zero_fill(&fill)?;
-            for (idx, tensor) in self.tensors.iter().enumerate() {
-                let bf16 = build_synthetic_bf16_bytes(tensor, self.seed.wrapping_add(idx as u64));
-                let off = tensor.parts[0].region_offset as usize;
-                self.upload.upload_slice(&fill, off, &bf16)?;
-                self.counters
-                    .h2d_bytes
-                    .fetch_add(bf16.len() as u64, Ordering::Relaxed);
+            let mut off = 0usize;
+            while off < self.aligned_len {
+                let n = (self.aligned_len - off).min(self.tile.len());
+                self.upload.upload_slice(&fill, off, &self.tile[..n])?;
+                off += n;
             }
+            for (off, bytes) in &self.one_d_overrides {
+                self.upload.upload_slice(&fill, *off, bytes)?;
+            }
+            self.counters
+                .h2d_bytes
+                .fetch_add(self.aligned_len as u64, Ordering::Relaxed);
             Ok(Some(commit_completed(fill)?))
         }
 
@@ -371,12 +418,13 @@ pub mod gpu {
                     counters: Arc::clone(counters),
                 })
             } else {
-                Arc::new(SdxlSyntheticSource {
-                    upload: Arc::clone(up),
-                    tensors: layout.tensors.clone(),
+                Arc::new(SdxlSyntheticSource::new(
+                    Arc::clone(up),
+                    aligned_len,
+                    &layout.tensors,
                     seed,
-                    counters: Arc::clone(counters),
-                })
+                    Arc::clone(counters),
+                ))
             };
             let region = vdev
                 .region_in(aligned_len, source, Some(set_name))
@@ -707,6 +755,26 @@ pub mod gpu {
             let h0 = (config.height / SDXL_LATENT_SCALE) as usize;
             let w0 = (config.width / SDXL_LATENT_SCALE) as usize;
             let text_tokens = config.text_tokens.max(1) as usize;
+
+            // Pre-build cuDNN 9 Flash SDPA execution plans outside CUDA Graph capture for
+            // every SDXL UNet attention stage (`head_dim = 64` runs on cuDNN Tensor Cores at
+            // ~200 TFLOPS instead of falling back to scalar SDPA).
+            if ops.cudnn_sdpa_ready() {
+                let hd = model.config.head_dim as usize;
+                let h1 = h0 / 2;
+                let w1 = w0 / 2;
+                let h2 = h1 / 2;
+                let w2 = w1 / 2;
+                let c1 = model.config.block_out_channels[1] as usize;
+                let c2 = model.config.block_out_channels[2] as usize;
+                let heads1 = c1 / hd;
+                let heads2 = c2 / hd;
+                let _ = ops.prepare_cudnn_sdpa(batch, heads1, h1 * w1, h1 * w1, hd);
+                let _ = ops.prepare_cudnn_sdpa(batch, heads1, h1 * w1, text_tokens, hd);
+                let _ = ops.prepare_cudnn_sdpa(batch, heads2, h2 * w2, h2 * w2, hd);
+                let _ = ops.prepare_cudnn_sdpa(batch, heads2, h2 * w2, text_tokens, hd);
+            }
+
             let scratch =
                 SdxlScratch::allocate(&runtime, &model.config, batch, h0, w0, text_tokens)?;
 

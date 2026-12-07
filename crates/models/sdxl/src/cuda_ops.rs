@@ -24,13 +24,14 @@ pub struct EmberConvVaeOps {
     cv: EmberConvVaeBundle,
     cudnn: Option<EmberCudnnBundle>,
     cudnn_conv2d_ready: bool,
+    cudnn_sdpa_ready: bool,
 }
 
 impl EmberConvVaeOps {
     /// Load `libember_kernels_sm{arch}.so` and verify both `ember_elementwise` and
     /// `ember_conv_vae` symbol tables exist. Also eagerly probes runtime `libcudnn.so.9` Conv2d
-    /// availability (outside CUDA Graph capture) so Tensor Core `IMPLICIT_PRECOMP_GEMM` can be
-    /// used automatically with seamless fallback to strip-tiled `im2col + cuBLASLt`.
+    /// and SDPA availability (outside CUDA Graph capture) so Tensor Core Conv2d and cuDNN 9
+    /// Flash SDPA (crucial for SDXL's `head_dim=64` attention!) are used automatically.
     pub fn load(path: &Path) -> Result<Self> {
         let sidecar = KernelSidecarBundle::load(path)
             .map_err(|e| SdxlError::Cuda(format!("failed to load sidecar: {e}")))?;
@@ -47,18 +48,61 @@ impl EmberConvVaeOps {
                 // SAFETY: `ember_cudnn_conv2d_available` probes `libcudnn.so.9` readiness.
                 unsafe { avail() != 0 }
             });
+        let cudnn_sdpa_ready = cudnn.is_some_and(|c| {
+            // SAFETY: `ember_cudnn_sdpa_available` probes `libcudnn.so.9` Graph API readiness.
+            unsafe { (c.sdpa_available)() != 0 }
+        });
         Ok(Self {
             _sidecar: sidecar,
             ew,
             cv,
             cudnn,
             cudnn_conv2d_ready,
+            cudnn_sdpa_ready,
         })
     }
 
     /// Whether runtime-loaded cuDNN 9 Tensor Core BF16 Conv2d is available on this host.
     pub fn cudnn_conv2d_ready(&self) -> bool {
         self.cudnn_conv2d_ready
+    }
+
+    /// Whether runtime-loaded cuDNN 9 Flash SDPA is available on this host.
+    pub fn cudnn_sdpa_ready(&self) -> bool {
+        self.cudnn_sdpa_ready
+    }
+
+    /// Pre-build and cache a cuDNN 9 Flash SDPA execution plan outside CUDA Graph capture.
+    /// Returns `true` if cuDNN 9 finalized a plan for `(batch, heads, seq_q, seq_k, head_dim)`.
+    pub fn prepare_cudnn_sdpa(
+        &self,
+        batch: usize,
+        heads: usize,
+        seq_q: usize,
+        seq_k: usize,
+        head_dim: usize,
+    ) -> bool {
+        if !self.cudnn_sdpa_ready {
+            return false;
+        }
+        let Some(cudnn) = self.cudnn else {
+            return false;
+        };
+        let stride = (heads * head_dim) as i64;
+        // SAFETY: Pre-finalizes cuDNN 9 SDPA execution plan for contiguous `[B, S, H, D]`.
+        unsafe {
+            (cudnn.sdpa_prepare)(
+                batch as c_int,
+                heads as c_int,
+                seq_q as c_int,
+                seq_k as c_int,
+                head_dim as c_int,
+                stride,
+                stride,
+                stride,
+                stride,
+            ) == 0
+        }
     }
 
     /// GroupNorm (`[B, C, HW]`, NCHW) with optional fused SiLU activation.
@@ -612,6 +656,34 @@ impl EmberConvVaeOps {
     ) -> Result<()> {
         if head_dim <= 256 {
             let stride = (heads * head_dim) as i64;
+            if self.cudnn_sdpa_ready
+                && let Some(cudnn) = self.cudnn
+            {
+                // SAFETY: Caller supplies valid 16-byte-aligned `[batch, seq, heads * head_dim]`
+                // BF16 device buffers; falls back cleanly to `ember_flash_sdpa_bf16` if unsupported.
+                let rc = unsafe {
+                    (cudnn.sdpa_bf16)(
+                        q as *const c_void,
+                        k as *const c_void,
+                        v as *const c_void,
+                        out as *mut c_void,
+                        batch as c_int,
+                        heads as c_int,
+                        seq_q as c_int,
+                        seq_k as c_int,
+                        head_dim as c_int,
+                        stride,
+                        stride,
+                        stride,
+                        stride,
+                        scale,
+                        stream.raw(),
+                    )
+                };
+                if rc == 0 {
+                    return Ok(());
+                }
+            }
             // SAFETY: Caller supplies valid `[batch, seq, heads * head_dim]` BF16 buffers.
             check_cu("ember_flash_sdpa_bf16", unsafe {
                 (self.ew.flash_sdpa_bf16)(
