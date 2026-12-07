@@ -6,4 +6,4 @@ photos, all Wikimedia Commons (licence and author in `sources.tsv`); `konqi-frie
 the same mascots, 225x400, for an upscaler's portrait sizing (se-149). `make_set.py --fetch --clean-only` rebuilds
 `clean/` (2048², the ground truth) from the originals, each checked by sha256. `metrics.py <runs>` scores
 `<runs>/<candidate>/<name>.png` against it (PSNR, LPIPS, DISTS) and without it (MUSIQ, CLIP-IQA); `sheets.py <runs>`
-lays them side by side. `../../upscale.sh` runs candidates on a rental and does both.
+lays them side by side. `../cells.sh` (`suites/upscale`) runs candidates on a rental and scores them.

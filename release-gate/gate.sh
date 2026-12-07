@@ -177,9 +177,18 @@ fi
 BK=$SKU${SUITES:+-${SUITES//,/-}}  # the baseline's name
 echo "$BK" > "$OUT/baseline-key"  # release-gate.yml's baseline job publishes under it
 gh release download "$TAG" -R "$REPO" -D "$B" -p "gate-$BK.json" -p "ref-$SKU.*" -p "ref-$SKU-clip.mp4" 2>/dev/null
+if [[ ,$SUITES, == *,bench,* ]]; then
+  # Suite bench baselines: fetch bench-*.json from release-gate-baselines into $B, or fall back to
+  # tracker/benchmarks/<sku>/*.jsonl so bench.py compares against a real baseline in CI.
+  gh release download "$TAG" -R "$REPO" -D "$B" -p 'bench-*.json' 2>/dev/null || true
+  if ! compgen -G "$B/bench-*.json" >/dev/null && ! compgen -G "$HERE/baselines/*.json" >/dev/null; then
+    timeout 120 python3 -I "$HERE/ledger.py" query --sku "$SKU" > "$B/ledger-$SKU.jsonl" 2>/dev/null || rm -f "$B/ledger-$SKU.jsonl"
+    [ -s "$B/ledger-$SKU.jsonl" ] || rm -f "$B/ledger-$SKU.jsonl"
+  fi
+fi
 if [ -f "$B/gate-$BK.json" ]; then
   [ -z "$ESTABLISH" ] || { log "$BK already has a baseline; --establish is only for a SKU without one"; exit 1; }
-else  # suite bench's numbers are checked in (baselines/), not a release asset
+else  # suite bench's baseline is fetched above (bench-*.json or ledger-<SKU>.jsonl)
   [ -n "$ESTABLISH" ] || [ "$SUITES" = bench ] || { log "no baseline for $BK on $REPO@$TAG: --establish starts one"; exit 1; }
 fi
 REF=$(ls "$B/ref-$SKU".* 2>/dev/null | grep -v -- -clip | head -1); REF=${REF:-$HERE/ref/seed.jpg}
