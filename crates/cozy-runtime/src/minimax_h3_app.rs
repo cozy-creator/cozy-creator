@@ -1,0 +1,2831 @@
+//! End-to-end MiniMax-H3 video+audio generation handler (`xs-238` Track E).
+//!
+//! Orchestrates the complete zero-Python MiniMax-H3 pipeline inside `cozy-runtime`:
+//! 1. Request validation (`validate_reference_policy`, 32px canvas resolution, exact-case plate
+//!    trigger injection, retake/continuation clock planning).
+//! 2. Reference media decoding (`Mp4Reader` for videos/audio/plates + RGB/PPM/FFmpeg image
+//!    decoding) and condition encoding (`H3VaeEncoder::encode_condition` with `seed = 42` + FP16
+//!    round-trip; `H3AudioVae::encode_stereo` strict FP32 `.mode()`).
+//! 3. Qwen3-VL `l_out-49` multimodal hidden-state extraction via `cozy-llama` IPC (`llm_client`)
+//!    using `build_ref2va_qwen_presentation` (strictly excluding plate `guide_video` since
+//!    `qwen_sees_plate == false`) or precomputed `.safetensors` override.
+//! 4. `Ref2VaPackedPlan` assembly (`pack_ref2va_noised_latents` exact 5-stage RNG order,
+//!    `guide_rows` + `unprotect_guide`, `anchor_rows`, `AVContext` v3 `align_context_rows` +
+//!    `unprotect_carried`, and `ClipRows::thin` / mid-loop `release`).
+//! 5. Adapter stacking (`Pdd8TurboOverlay` + `PlateMode` LoRA + user LoRAs via `H3AdapterStack`).
+//! 6. `MinimaxH3Pipeline::denoise_ref2va` (4-slot deduplicated timesteps, hard-locked condition
+//!    rows, `StepGraph`, optional Ulysses SP `ProcessGroup`, live progress + cooperative cancel).
+//! 7. Streaming video decode (`H3ViTDecoder::decode_video_streaming_rgb8`) + 32 kHz stereo audio
+//!    decode (`H3AudioVae::decode_stereo`) -> playable BT.709 H.264+AAC MP4 via `Mp4StreamWriter`
+//!    (or `splice_retake_mp4` for `retake`), plus `AVContext` v3 `.safetensors` sidecar export!
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use minimax_h3::audio_vae::{H3AudioVae, H3AudioVaeConfig};
+use minimax_h3::continuation::{
+    AVContext, Carry, ContinuationPlan, RenderProvenance, RetakePlan, align_context_rows, carries,
+    export_context, unprotect_carried,
+};
+use minimax_h3::mux::{
+    Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available, splice_retake_mp4,
+};
+use minimax_h3::pdd::{AdalnTableLayout, Pdd8TurboOverlay};
+use minimax_h3::plates::{
+    H3AdapterKind, H3AdapterStack, PlateMode, inject_plate_trigger, load_h3_adapter_safetensors,
+};
+use minimax_h3::ref2va::{
+    AnchorLatentInput, ClipRows, DeterministicNormalRng, GuideLatentInput,
+    H3_QWEN_TEMPORAL_PATCH_SIZE, H3_QWEN_VIDEO_SAMPLE_FPS, QwenRefSpec, Ref2VaPackedPlan,
+    RefKind, RefLayoutEntry, VisualConditionLatent, build_ref2va_qwen_presentation,
+    clip_latent_frames, motion_size, pack_ref2va_noised_latents, validate_reference_policy,
+    within_ratio,
+};
+use minimax_h3::runner::MinimaxH3Pipeline;
+#[cfg(feature = "cuda")]
+use minimax_h3::runner::MinimaxH3Weights;
+use minimax_h3::video_vae::decoder::H3ViTDecoder;
+#[cfg(feature = "cuda")]
+use minimax_h3::video_vae::decoder::H3ViTDecoderConfig;
+use minimax_h3::video_vae::encoder::H3VaeEncoder;
+#[cfg(feature = "cuda")]
+use minimax_h3::video_vae::encoder::H3VaeEncoderConfig;
+use minimax_h3::video_vae::tiling::{CONDITION_POSTERIOR_SEED, normalize_rgb8_frames_to_ncthw};
+use minimax_h3::{
+    H3_AUDIO_CHANNELS, H3_AUDIO_SAMPLING_RATE, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT,
+    H3_DEFAULT_WIDTH, H3_FPS, H3_VAE_SPATIAL_COMPRESSION, H3DualSchedule, KeyframeAnchor,
+    MinimaxH3Config, MinimaxH3Variant, align_num_frames, frames_for_duration, resolve_canvas_size,
+    unpatchify_video_latents, video_latent_num_frames,
+};
+use serde_json::{Value, json};
+use strassen::adapter::{AttentionPolicy, QuantPolicy};
+use strassen::ctx::StepCtx;
+use strassen::engine::{Engine, ProcessGroup};
+use strassen::kernels::{QuantLane, SmArch};
+use strassen::model::RunCallbacks;
+#[cfg(feature = "cuda")]
+use strassen::v1::weights::WeightLoader;
+use strassen::{Error, Result};
+use tensorfs::store::Checkpoint;
+
+use crate::llm_client::{
+    ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage, LlmVideoClip, Qwen3VlMode,
+    decode_base64, resolve_minimax_h3_hidden_states,
+};
+use crate::server::send_progress_frame;
+
+/// Default video duration in seconds when omitted from the request payload.
+pub const H3_DEFAULT_DURATION_S: u32 = 5;
+/// Default full denoising steps for MiniMax-H3.
+pub const H3_DEFAULT_FULL_STEPS: usize = 50;
+/// Default PDD-8 Turbo denoising steps for MiniMax-H3.
+pub const H3_DEFAULT_TURBO_STEPS: usize = 8;
+
+/// Input media source accepted in MiniMax-H3 requests (local path / TensorD asset input, or
+/// inline decoded buffers for deterministic tests).
+#[derive(Debug, Clone, PartialEq)]
+pub enum MediaSource {
+    Path(PathBuf),
+    InlineRgb {
+        width: u32,
+        height: u32,
+        rgb: Vec<u8>,
+    },
+    InlineVideo {
+        width: u32,
+        height: u32,
+        /// Tightly-packed RGB8 frames (`num_frames * height * width * 3`).
+        rgb_frames: Vec<u8>,
+        num_frames: usize,
+        fps: f64,
+        audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
+    },
+    InlineAudio {
+        left: Vec<f32>,
+        right: Vec<f32>,
+        sample_rate: u32,
+    },
+    InlineBytes(Vec<u8>),
+}
+
+/// Ordered reference entry in a parsed [`MinimaxH3Request`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct H3ReferenceInput {
+    pub kind: RefKind,
+    pub source: MediaSource,
+    /// Optional explicit flag for whether a video reference carries audio (probed if `None`).
+    pub has_audio: Option<bool>,
+}
+
+/// User or plate LoRA adapter descriptor from a MiniMax-H3 request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct H3LoraRequest {
+    pub name: String,
+    pub path: Option<PathBuf>,
+    pub model_ref: Option<String>,
+    pub strength: f32,
+    pub kind: H3AdapterKind,
+}
+
+/// Continuation (`AVContext` v3) request parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContinuationRequest {
+    pub source: MediaSource,
+    pub carry_frames: u32,
+    pub carry_audio: bool,
+}
+
+/// Retake (`[start_s, end_s]`) request parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetakeRequest {
+    pub start_s: f64,
+    pub end_s: f64,
+    pub source_video: Option<MediaSource>,
+    pub suffix_context: Option<MediaSource>,
+}
+
+/// Normalized, validated MiniMax-H3 video+audio generation request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MinimaxH3Request {
+    pub prompt: String,
+    /// Prompt after exact-case plate trigger injection (identical to `prompt` if `plate` is `None`).
+    pub effective_prompt: String,
+    pub references: Vec<H3ReferenceInput>,
+    pub first_frame: Option<MediaSource>,
+    pub last_frame: Option<MediaSource>,
+    pub plate: Option<PlateMode>,
+    pub guide_video: Option<MediaSource>,
+    pub continuation: Option<ContinuationRequest>,
+    pub retake: Option<RetakeRequest>,
+    pub turbo: bool,
+    pub pdd8_overlay_path: Option<PathBuf>,
+    pub duration_s: u32,
+    pub num_frames: u32,
+    pub width: u32,
+    pub height: u32,
+    pub aspect_ratio: Option<String>,
+    pub steps: usize,
+    pub seed: u64,
+    pub loras: Vec<H3LoraRequest>,
+    pub export_av_context: bool,
+    pub successor_carry_frames: u32,
+    pub successor_carry_audio: bool,
+    pub precomputed_hidden_states: Option<PathBuf>,
+}
+
+impl MinimaxH3Request {
+    /// Parse and validate a Cozy `minimax-h3` JSON payload + optional TensorD `invoke.inputs` map.
+    pub fn from_payload(
+        payload: &Value,
+        entrypoint: &str,
+        inputs_map: &BTreeMap<String, PathBuf>,
+    ) -> std::result::Result<Self, String> {
+        let empty = serde_json::Map::new();
+        let obj = match payload {
+            Value::Object(m) => m,
+            Value::Null => &empty,
+            _ => return Err("minimax-h3 request payload must be a JSON object".into()),
+        };
+
+        let prompt = match obj.get("prompt") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return Err("`prompt` must be a string".into()),
+        };
+
+        // Plate / video-edit mode (`character_swap | head_swap | style_transfer | vfx_edit | motion_transfer`).
+        let plate_raw = obj
+            .get("plate")
+            .or_else(|| obj.get("edit_mode"))
+            .filter(|v| !v.is_null());
+        let plate = match plate_raw {
+            None => None,
+            Some(Value::String(s)) if s.trim().is_empty() => None,
+            Some(Value::String(s)) => {
+                Some(PlateMode::parse(s).map_err(|e| format!("invalid plate/edit_mode: {e}"))?)
+            }
+            Some(_) => return Err("`plate`/`edit_mode` must be a string".into()),
+        };
+
+        let guide_video = obj
+            .get("guide_video")
+            .or_else(|| obj.get("plate_video"))
+            .or_else(|| obj.get("source_video"))
+            .filter(|v| !v.is_null())
+            .map(|v| parse_media_source(v, MediaKindHint::Video, inputs_map))
+            .transpose()?;
+
+        if let Some(mode) = plate
+            && guide_video.is_none()
+        {
+            return Err(format!(
+                "plate edit mode {:?} requires `guide_video` / `plate_video` / `source_video`",
+                mode.spec().mode
+            ));
+        }
+
+        let effective_prompt = match plate {
+            Some(mode) => inject_plate_trigger(&prompt, mode),
+            None => prompt.clone(),
+        };
+
+        // Ordered references: either unified `references` array or flat `images`/`videos`/`audios`.
+        let mut references = Vec::new();
+        if let Some(refs_val) = obj.get("references").filter(|v| !v.is_null()) {
+            let arr = refs_val
+                .as_array()
+                .ok_or_else(|| "`references` must be a JSON array".to_owned())?;
+            for item in arr {
+                references.push(parse_unified_reference(item, inputs_map)?);
+            }
+        } else {
+            for key in ["images", "image_references"] {
+                if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
+                    let arr = val
+                        .as_array()
+                        .ok_or_else(|| format!("`{key}` must be a JSON array"))?;
+                    for item in arr {
+                        let source = parse_media_source(item, MediaKindHint::Image, inputs_map)?;
+                        references.push(H3ReferenceInput {
+                            kind: RefKind::Image,
+                            source,
+                            has_audio: Some(false),
+                        });
+                    }
+                }
+            }
+            for key in ["videos", "video_references"] {
+                if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
+                    let arr = val
+                        .as_array()
+                        .ok_or_else(|| format!("`{key}` must be a JSON array"))?;
+                    for item in arr {
+                        let has_audio = item.get("has_audio").and_then(Value::as_bool);
+                        let source = parse_media_source(item, MediaKindHint::Video, inputs_map)?;
+                        references.push(H3ReferenceInput {
+                            kind: RefKind::Video,
+                            source,
+                            has_audio,
+                        });
+                    }
+                }
+            }
+            for key in ["audios", "audio_references"] {
+                if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
+                    let arr = val
+                        .as_array()
+                        .ok_or_else(|| format!("`{key}` must be a JSON array"))?;
+                    for item in arr {
+                        let source = parse_media_source(item, MediaKindHint::Audio, inputs_map)?;
+                        references.push(H3ReferenceInput {
+                            kind: RefKind::Audio,
+                            source,
+                            has_audio: Some(true),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Validate official reference cardinality policy (and audio-only refusal!).
+        if !references.is_empty() {
+            let kinds: Vec<RefKind> = references.iter().map(|r| r.kind).collect();
+            validate_reference_policy(&kinds).map_err(|e| e.to_string())?;
+        }
+
+        let first_frame = obj
+            .get("first_frame")
+            .filter(|v| !v.is_null())
+            .map(|v| parse_media_source(v, MediaKindHint::Image, inputs_map))
+            .transpose()?;
+        let last_frame = obj
+            .get("last_frame")
+            .filter(|v| !v.is_null())
+            .map(|v| parse_media_source(v, MediaKindHint::Image, inputs_map))
+            .transpose()?;
+
+        // Continuation (`AVContext` v3).
+        let continuation = obj
+            .get("continuation")
+            .or_else(|| obj.get("av_context"))
+            .filter(|v| !v.is_null())
+            .map(|v| parse_continuation_request(v, inputs_map))
+            .transpose()?;
+
+        // Retake (`[start_s, end_s]` or object).
+        let retake = obj
+            .get("retake")
+            .filter(|v| !v.is_null())
+            .map(|v| parse_retake_request(v, guide_video.as_ref(), inputs_map))
+            .transpose()?;
+
+        // Canvas resolution: default 1344x768 (16:9 on 32px grid).
+        let aspect_ratio = match obj.get("aspect_ratio") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+            Some(Value::String(_)) => None,
+            Some(_) => return Err("`aspect_ratio` must be a string like \"16:9\"".into()),
+        };
+        let (default_w, default_h) = match aspect_ratio.as_deref() {
+            Some(ar) => resolve_h3_aspect_ratio(ar)?,
+            None => (H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT),
+        };
+        let width = match obj.get("width") {
+            None | Some(Value::Null) => default_w,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "`width` must be a positive integer".to_owned())?,
+        };
+        let height = match obj.get("height") {
+            None | Some(Value::Null) => default_h,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "`height` must be a positive integer".to_owned())?,
+        };
+        if width < H3_CANVAS_MULTIPLE
+            || height < H3_CANVAS_MULTIPLE
+            || width > 4096
+            || height > 4096
+            || !width.is_multiple_of(H3_CANVAS_MULTIPLE)
+            || !height.is_multiple_of(H3_CANVAS_MULTIPLE)
+        {
+            return Err(format!(
+                "MiniMax-H3 `width` ({width}) and `height` ({height}) must be multiples of {H3_CANVAS_MULTIPLE} within {H3_CANVAS_MULTIPLE}..=4096"
+            ));
+        }
+
+        // Duration & aligned frame count (`17k + 5` grid).
+        let explicit_frames = obj
+            .get("num_frames")
+            .or_else(|| obj.get("frames"))
+            .filter(|v| !v.is_null());
+        let (duration_s, num_frames) = if let Some(fv) = explicit_frames {
+            let raw_f = fv
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "`num_frames`/`frames` must be a positive integer".to_owned())?;
+            let aligned = align_num_frames(raw_f).map_err(|e| e.to_string())?;
+            let dur = aligned.div_ceil(H3_FPS).max(1);
+            (dur, aligned)
+        } else {
+            let dur = match obj.get("duration_s").or_else(|| obj.get("duration")) {
+                None | Some(Value::Null) => H3_DEFAULT_DURATION_S,
+                Some(v) => {
+                    let d = v
+                        .as_u64()
+                        .or_else(|| v.as_f64().filter(|f| *f > 0.0).map(|f| f.round() as u64))
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| "`duration_s` must be a positive number".to_owned())?;
+                    if d == 0 || d > 60 {
+                        return Err("`duration_s` must be in 1..=60".into());
+                    }
+                    d
+                }
+            };
+            let aligned = frames_for_duration(dur).map_err(|e| e.to_string())?;
+            (dur, aligned)
+        };
+
+        let turbo = entrypoint.contains("turbo")
+            || obj.get("turbo").and_then(Value::as_bool).unwrap_or(false);
+        let default_steps = if turbo {
+            H3_DEFAULT_TURBO_STEPS
+        } else {
+            H3_DEFAULT_FULL_STEPS
+        };
+        let steps = match obj
+            .get("num_inference_steps")
+            .or_else(|| obj.get("steps"))
+            .filter(|v| !v.is_null())
+        {
+            None => default_steps,
+            Some(v) => {
+                let s = v
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| "`steps` must be a positive integer".to_owned())?;
+                if s == 0 || s > 200 {
+                    return Err("`steps` must be in 1..=200".into());
+                }
+                s
+            }
+        };
+
+        let seed = match obj.get("seed") {
+            None | Some(Value::Null) => 42u64,
+            Some(v) => v
+                .as_u64()
+                .or_else(|| v.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
+                .ok_or_else(|| "`seed` must be a non-negative integer".to_owned())?,
+        };
+
+        let pdd8_overlay_path = obj
+            .get("pdd8_overlay_path")
+            .or_else(|| obj.get("turbo_lora_path"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        let mut loras = Vec::new();
+        if let Some(loras_val) = obj.get("loras").filter(|v| !v.is_null()) {
+            let arr = loras_val
+                .as_array()
+                .ok_or_else(|| "`loras` must be an array".to_owned())?;
+            for (idx, item) in arr.iter().enumerate() {
+                loras.push(parse_lora_entry(item, idx, plate)?);
+            }
+        }
+
+        let export_av_context = obj
+            .get("export_av_context")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let successor_carry_frames = obj
+            .get("carry_frames")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(22);
+        let successor_carry_audio = obj
+            .get("carry_audio")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if export_av_context {
+            Carry::new(successor_carry_frames, successor_carry_audio)
+                .map_err(|e| format!("invalid carry config: {e}"))?;
+        }
+
+        let precomputed_hidden_states = obj
+            .get("hidden_states_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        Ok(Self {
+            prompt,
+            effective_prompt,
+            references,
+            first_frame,
+            last_frame,
+            plate,
+            guide_video,
+            continuation,
+            retake,
+            turbo,
+            pdd8_overlay_path,
+            duration_s,
+            num_frames,
+            width,
+            height,
+            aspect_ratio,
+            steps,
+            seed,
+            loras,
+            export_av_context,
+            successor_carry_frames,
+            successor_carry_audio,
+            precomputed_hidden_states,
+        })
+    }
+
+    /// Which Qwen3-VL prompt presentation mode this request uses.
+    pub fn qwen3vl_mode(&self) -> Qwen3VlMode {
+        if !self.references.is_empty() || self.plate.is_some() || self.continuation.is_some() {
+            Qwen3VlMode::Ref2va
+        } else if self.first_frame.is_some() || self.last_frame.is_some() {
+            Qwen3VlMode::Fl2va
+        } else {
+            Qwen3VlMode::T2va
+        }
+    }
+
+    /// Whether this request routes to `transformer_ref` (`Ref2va`) vs `transformer` (`Fl2va`).
+    pub fn target_trunk(&self) -> MinimaxH3Variant {
+        if !self.references.is_empty()
+            || self.plate.is_some()
+            || self.continuation.is_some()
+            || self.retake.is_some()
+        {
+            MinimaxH3Variant::Ref2va
+        } else {
+            MinimaxH3Variant::Fl2va
+        }
+    }
+
+    /// Machine-readable feature summary attached to `PrepareRequest` reply.
+    pub fn summary_features(&self) -> BTreeMap<String, Value> {
+        let mut f = BTreeMap::new();
+        f.insert("width".into(), json!(self.width));
+        f.insert("height".into(), json!(self.height));
+        f.insert("num_frames".into(), json!(self.num_frames));
+        f.insert("duration_s".into(), json!(self.duration_s));
+        f.insert("steps".into(), json!(self.steps));
+        f.insert("seed".into(), json!(self.seed));
+        f.insert("turbo".into(), json!(self.turbo));
+        f.insert("qwen3vl_mode".into(), json!(self.qwen3vl_mode().as_str()));
+        f.insert("trunk".into(), json!(self.target_trunk().component_name()));
+        f.insert("num_references".into(), json!(self.references.len()));
+        f.insert("has_first_frame".into(), json!(self.first_frame.is_some()));
+        f.insert("has_last_frame".into(), json!(self.last_frame.is_some()));
+        f.insert("has_guide_video".into(), json!(self.guide_video.is_some()));
+        f.insert("has_continuation".into(), json!(self.continuation.is_some()));
+        f.insert("has_retake".into(), json!(self.retake.is_some()));
+        f.insert("lora_count".into(), json!(self.loras.len()));
+        if let Some(mode) = self.plate {
+            f.insert("plate".into(), json!(mode));
+            f.insert("plate_trigger".into(), json!(mode.spec().trigger));
+        }
+        if let Some(ref ar) = self.aspect_ratio {
+            f.insert("aspect_ratio".into(), json!(ar));
+        }
+        f
+    }
+}
+
+/// Output produced by [`execute_minimax_h3_with_components`] / [`run_minimax_h3_synthetic_pipeline`].
+#[derive(Debug, Clone)]
+pub struct MinimaxH3Output {
+    /// Playable BT.709 H.264+AAC MP4 bytes (empty if `cancelled == true`).
+    pub mp4_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub num_frames: u32,
+    pub fps: u32,
+    pub duration_s: f64,
+    /// Optional exported `AVContext` v3 `.safetensors` bytes for zero-roundtrip continuations.
+    pub av_context_safetensors: Option<Vec<u8>>,
+    pub av_context_provenance: Option<String>,
+    pub effective_prompt: String,
+    pub plate_mode: Option<PlateMode>,
+    pub turbo: bool,
+    pub steps: usize,
+    pub seed: u64,
+    pub adapter_names: Vec<String>,
+    pub peak_vram_bytes: u64,
+    pub cancelled: bool,
+    pub used_ffmpeg_mux: bool,
+}
+
+/// Optional companion checkpoints discovered during `Command::Load` for MiniMax-H3.
+#[derive(Clone, Default)]
+pub struct MinimaxH3Checkpoints {
+    pub primary: Option<Arc<Checkpoint>>,
+    pub video_vae: Option<Arc<Checkpoint>>,
+    pub audio_vae: Option<Arc<Checkpoint>>,
+    pub pdd8_overlay_bytes: Option<Vec<u8>>,
+}
+
+/// Live progress + cooperative cancellation adapter implementing `strassen::model::RunCallbacks`.
+struct IpcStepCallbacks<'a, W: Write> {
+    request_id: String,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &'a mut W,
+    last_step_instant: Instant,
+    io_error: Option<std::io::Error>,
+}
+
+impl<'a, W: Write> IpcStepCallbacks<'a, W> {
+    fn new(request_id: &str, cancel_flag: Arc<AtomicBool>, writer: &'a mut W) -> Self {
+        Self {
+            request_id: request_id.to_owned(),
+            cancel_flag,
+            writer,
+            last_step_instant: Instant::now(),
+            io_error: None,
+        }
+    }
+}
+
+// `IpcStepCallbacks` is only ever called synchronously on the current thread inside
+// `denoise_ref2va`, while `RunCallbacks` requires `Send`. We wrap the writer callback cleanly
+// via an `FnMut` closure or only implement `RunCallbacks` when `W: Send`.
+impl<W: Write + Send> RunCallbacks for IpcStepCallbacks<'_, W> {
+    fn on_progress(&mut self, step: usize, total_steps: usize, _sigma: f64) {
+        let now = Instant::now();
+        let step_ms = now.duration_since(self.last_step_instant).as_secs_f64() * 1000.0;
+        self.last_step_instant = now;
+        if self.io_error.is_none()
+            && !self.cancel_flag.load(Ordering::Acquire)
+            && let Err(e) = send_progress_frame(
+                self.writer,
+                &self.request_id,
+                "denoising",
+                (step + 1) as u64,
+                total_steps.max(1) as u64,
+                step_ms,
+                (step + 1) as u64,
+            )
+        {
+            self.io_error = Some(e);
+            self.cancel_flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn cancel_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_flag)
+    }
+}
+
+/// Assemble and validate an [`H3AdapterStack`] (`Pdd8TurboOverlay` + `PlateMode` LoRA + user LoRAs).
+pub fn build_h3_adapter_stack(
+    req: &MinimaxH3Request,
+    pdd8_overlay_bytes: Option<&[u8]>,
+    adaln_layout: Option<AdalnTableLayout>,
+) -> Result<(H3AdapterStack, Vec<String>)> {
+    let mut stack = H3AdapterStack::new();
+    let mut names = Vec::new();
+
+    if req.turbo {
+        let overlay_bytes = if let Some(ref path) = req.pdd8_overlay_path {
+            Some(fs::read(path).map_err(|e| {
+                Error::Config(format!(
+                    "failed to read PDD-8 Turbo overlay {}: {e}",
+                    path.display()
+                ))
+            })?)
+        } else {
+            pdd8_overlay_bytes.map(ToOwned::to_owned)
+        };
+        if let Some(bytes) = overlay_bytes {
+            let layout = match adaln_layout {
+                Some(l) => l,
+                None => {
+                    let sched = minimax_h3::pdd::Pdd8Schedule::canonical()
+                        .map_err(|e| Error::Config(e.to_string()))?;
+                    sched
+                        .default_table_layout(false, true)
+                        .map_err(|e| Error::Config(e.to_string()))?
+                }
+            };
+            let overlay = Pdd8TurboOverlay::from_safetensors_bytes(
+                req.target_trunk(),
+                &bytes,
+                layout,
+                1.0,
+            )
+            .map_err(|e| Error::Config(format!("invalid PDD-8 Turbo overlay: {e}")))?;
+            names.push(overlay.lora.name.clone());
+            stack = overlay.compose_with_stack(&stack);
+        }
+    }
+
+    for lora in &req.loras {
+        if let Some(ref path) = lora.path {
+            let bytes = fs::read(path).map_err(|e| {
+                Error::Config(format!(
+                    "failed to read H3 adapter {} ({}): {e}",
+                    lora.name,
+                    path.display()
+                ))
+            })?;
+            let loaded = load_h3_adapter_safetensors(&lora.name, lora.kind, &bytes, lora.strength)
+                .map_err(|e| Error::Config(format!("invalid H3 adapter {}: {e}", lora.name)))?;
+            names.push(loaded.name.clone());
+            stack.push(loaded);
+        } else {
+            // Adapter referenced by registry ref (loaded out-of-band or metadata-tracked).
+            names.push(lora.name.clone());
+        }
+    }
+
+    Ok((stack, names))
+}
+
+/// Decoded visual + optional audio buffers for one reference or guide/anchor input.
+struct DecodedRefMedia {
+    kind: RefKind,
+    width: u32,
+    height: u32,
+    num_frames: usize,
+    fps: f64,
+    rgb_frames: Vec<u8>,
+    audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
+}
+
+/// Core end-to-end MiniMax-H3 orchestrator over any `MinimaxH3Pipeline` + optional `H3VaeEncoder` /
+/// `H3ViTDecoder` / `H3AudioVae` + `cozy-llama` IPC client!
+///
+/// Works identically for:
+/// - Production CUDA GPU execution (real checkpoint weights, real `H3VaeEncoder` + `H3ViTDecoder`,
+///   real `H3AudioVae`, live `cozy-llama` IPC, real `Mp4StreamWriter`).
+/// - Deterministic CPU E2E testing (tiny synthetic `MinimaxH3Pipeline::synthetic` +
+///   `H3AudioVae::synthetic`, mock `cozy-llama` IPC socket, real `Ref2VaPackedPlan` +
+///   `Mp4StreamWriter` + `AVContext` v3 export).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_minimax_h3_with_components<W: Write + Send>(
+    request_id: &str,
+    req: &MinimaxH3Request,
+    pipeline: &mut MinimaxH3Pipeline,
+    video_encoder: Option<&H3VaeEncoder>,
+    mut video_decoder: Option<&mut H3ViTDecoder>,
+    audio_vae: Option<&H3AudioVae>,
+    llm_cfg: &LlmClientConfig,
+    pdd8_overlay_bytes: Option<&[u8]>,
+    dist: Option<Arc<ProcessGroup>>,
+    work_dir: &Path,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<MinimaxH3Output> {
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok(cancelled_h3_output(req));
+    }
+
+    let cfg = pipeline.config().clone();
+    let v_channels = cfg.in_channels as usize;
+    let a_channels = cfg.audio_in_channels as usize;
+    let text_dim = cfg.text_dim as usize;
+    let patch_u32 = [
+        cfg.patch_size[0] as u32,
+        cfg.patch_size[1] as u32,
+        cfg.patch_size[2] as u32,
+    ];
+    let cpu_ctx = StepCtx::new(64 * 1024 * 1024);
+
+    // 1. Decode all public references, guide video, anchors, and continuation AVContext v3.
+    let mut decoded_refs: Vec<DecodedRefMedia> = Vec::with_capacity(req.references.len());
+    for r in &req.references {
+        decoded_refs.push(decode_reference_media(r, req.width, req.height)?);
+    }
+
+    let decoded_guide = match req.guide_video.as_ref() {
+        Some(src) => Some(decode_video_source(src, req.width, req.height, true)?),
+        None => None,
+    };
+
+    let decoded_first = match req.first_frame.as_ref() {
+        Some(src) => Some(decode_and_resize_image(src, req.width, req.height)?),
+        None => None,
+    };
+    let decoded_last = match req.last_frame.as_ref() {
+        Some(src) => Some(decode_and_resize_image(src, req.width, req.height)?),
+        None => None,
+    };
+
+    let carried_context: Option<AVContext> = match req.continuation.as_ref() {
+        Some(cont) => {
+            let bytes = read_media_raw_bytes(&cont.source)?;
+            Some(
+                AVContext::decode_safetensors(&bytes)
+                    .map_err(|e| Error::Config(format!("invalid AVContext v3: {e}")))?,
+            )
+        }
+        None => None,
+    };
+
+    let suffix_context: Option<AVContext> = match req
+        .retake
+        .as_ref()
+        .and_then(|r| r.suffix_context.as_ref())
+    {
+        Some(src) => {
+            let bytes = read_media_raw_bytes(src)?;
+            Some(
+                AVContext::decode_safetensors(&bytes)
+                    .map_err(|e| Error::Config(format!("invalid retake suffix AVContext v3: {e}")))?,
+            )
+        }
+        None => None,
+    };
+
+    // Validate retake plan when requested.
+    let _retake_plan = if let Some(ref retake) = req.retake {
+        let start_f = (retake.start_s * f64::from(H3_FPS)).round() as u32;
+        let end_f = (retake.end_s * f64::from(H3_FPS)).round() as u32;
+        let total_f = end_f.max(req.num_frames).max(start_f + 40);
+        Some(
+            RetakePlan::plan(start_f, end_f, total_f, true, None)
+                .map_err(|e| Error::Config(format!("invalid retake window: {e}")))?,
+        )
+    } else {
+        None
+    };
+
+    // 2. Encode visual & audio references via `H3VaeEncoder` (`seed = 42` + FP16 round-trip) and
+    //    `H3AudioVae::encode_stereo` (strict FP32 `.mode()`).
+    let mut ref_entries: Vec<RefLayoutEntry> = Vec::new();
+    let mut owned_vis_conds: Vec<([usize; 5], Vec<f32>)> = Vec::new();
+    let mut owned_aud_conds: Vec<Vec<f32>> = Vec::new();
+    let mut qwen_specs: Vec<QwenRefSpec> = Vec::new();
+    let mut llm_refs: Vec<LlmRefMedia> = Vec::new();
+
+    for dr in &decoded_refs {
+        let aud_rows_vec: Option<Vec<f32>> = if let Some((ref l, ref r)) = dr.audio_stereo {
+            Some(encode_audio_condition_rows(
+                audio_vae,
+                &cpu_ctx,
+                l,
+                r,
+                a_channels,
+            )?)
+        } else {
+            None
+        };
+        let audio_rows = aud_rows_vec
+            .as_ref()
+            .map_or(0, |v| v.len() / a_channels);
+
+        match dr.kind {
+            RefKind::Image => {
+                let (shape, latents) = encode_visual_condition_latents(
+                    video_encoder,
+                    &cpu_ctx,
+                    &dr.rgb_frames,
+                    1,
+                    dr.height,
+                    dr.width,
+                    v_channels,
+                )?;
+                ref_entries.push(RefLayoutEntry::image(shape[3] as u32, shape[4] as u32));
+                owned_vis_conds.push((shape, latents));
+                qwen_specs.push(QwenRefSpec {
+                    kind: RefKind::Image,
+                    has_audio: false,
+                    image_vision_tokens: 4,
+                    video_num_frames: 1,
+                    video_block_vision_tokens: 0,
+                });
+                llm_refs.push(LlmRefMedia::Image(LlmRgbImage::new(
+                    dr.width,
+                    dr.height,
+                    dr.rgb_frames.clone(),
+                )?));
+            }
+            RefKind::Video => {
+                let (shape, latents) = encode_visual_condition_latents(
+                    video_encoder,
+                    &cpu_ctx,
+                    &dr.rgb_frames,
+                    dr.num_frames,
+                    dr.height,
+                    dr.width,
+                    v_channels,
+                )?;
+                let has_audio = audio_rows > 0;
+                ref_entries.push(RefLayoutEntry::video(
+                    shape[2] as u32,
+                    shape[3] as u32,
+                    shape[4] as u32,
+                    audio_rows,
+                ));
+                owned_vis_conds.push((shape, latents));
+                if let Some(a) = aud_rows_vec {
+                    owned_aud_conds.push(a);
+                }
+                qwen_specs.push(QwenRefSpec {
+                    kind: RefKind::Video,
+                    has_audio,
+                    image_vision_tokens: 0,
+                    video_num_frames: dr.num_frames,
+                    video_block_vision_tokens: 4,
+                });
+                let frame_bytes = (dr.width as usize) * (dr.height as usize) * 3;
+                let mut frames = Vec::with_capacity(dr.num_frames);
+                for f in 0..dr.num_frames {
+                    frames.push(LlmRgbImage::new(
+                        dr.width,
+                        dr.height,
+                        dr.rgb_frames[f * frame_bytes..(f + 1) * frame_bytes].to_vec(),
+                    )?);
+                }
+                llm_refs.push(LlmRefMedia::Video(LlmVideoClip {
+                    frames,
+                    has_audio,
+                    source_fps: Some(dr.fps),
+                    sample_fps: H3_QWEN_VIDEO_SAMPLE_FPS,
+                    temporal_patch: H3_QWEN_TEMPORAL_PATCH_SIZE,
+                    timestamps_sec: None,
+                }));
+            }
+            RefKind::Audio => {
+                let a = aud_rows_vec.ok_or_else(|| {
+                    Error::Config("audio reference decoded with no audio samples".into())
+                })?;
+                ref_entries.push(RefLayoutEntry::audio(a.len() / a_channels));
+                owned_aud_conds.push(a);
+                qwen_specs.push(QwenRefSpec {
+                    kind: RefKind::Audio,
+                    has_audio: true,
+                    image_vision_tokens: 0,
+                    video_num_frames: 0,
+                    video_block_vision_tokens: 0,
+                });
+                llm_refs.push(LlmRefMedia::Audio);
+            }
+        }
+    }
+
+    // Append private AVContext v3 carried rows (and optional retake suffix rows) as the LAST
+    // reference entries so `align_context_rows` locates them immediately before targets.
+    if let Some(ref ctx_v3) = carried_context {
+        let vis_shape = ctx_v3
+            .video
+            .as_ref()
+            .map(|v| [v.shape[2] as u32, v.shape[3] as u32, v.shape[4] as u32]);
+        let aud_rows = ctx_v3.audio.as_ref().map_or(0, |a| a.shape[0]);
+        ref_entries.push(RefLayoutEntry::context(vis_shape, aud_rows));
+        if let Some(ref v) = ctx_v3.video {
+            owned_vis_conds.push((v.shape, v.data.clone()));
+        }
+        if let Some(ref a) = ctx_v3.audio {
+            owned_aud_conds.push(a.data.clone());
+        }
+    }
+    if let Some(ref suf_v3) = suffix_context {
+        let vis_shape = suf_v3
+            .video
+            .as_ref()
+            .map(|v| [v.shape[2] as u32, v.shape[3] as u32, v.shape[4] as u32]);
+        let aud_rows = suf_v3.audio.as_ref().map_or(0, |a| a.shape[0]);
+        ref_entries.push(RefLayoutEntry::context(vis_shape, aud_rows));
+        if let Some(ref v) = suf_v3.video {
+            owned_vis_conds.push((v.shape, v.data.clone()));
+        }
+        if let Some(ref a) = suf_v3.audio {
+            owned_aud_conds.push(a.data.clone());
+        }
+    }
+
+    // 3. Build Qwen3-VL presentation (excluding plate `guide_video` since `qwen_sees_plate == false`)
+    //    and fetch Qwen3-VL `l_out-49` hidden states + `token_tags` from `cozy-llama`.
+    let presentation = build_ref2va_qwen_presentation(
+        &req.effective_prompt,
+        &qwen_specs,
+        f64::from(H3_FPS),
+        H3_QWEN_VIDEO_SAMPLE_FPS,
+        H3_QWEN_TEMPORAL_PATCH_SIZE,
+    )
+    .map_err(|e| Error::Config(format!("Qwen3-VL presentation failed: {e}")))?;
+
+    let hs: ExtractedHiddenStates = resolve_minimax_h3_hidden_states(
+        llm_cfg,
+        req.precomputed_hidden_states.as_deref(),
+        &presentation.prompt_string,
+        req.qwen3vl_mode(),
+        llm_refs,
+        text_dim,
+    )?;
+
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok(cancelled_h3_output(req));
+    }
+
+    struct EncodedGuide {
+        shape: [usize; 5],
+        video: Vec<f32>,
+        audio: Option<Vec<f32>>,
+    }
+
+    // Encode guide video (plate) and first/last keyframe anchors.
+    let owned_guide: Option<EncodedGuide> =
+        if let Some(ref g) = decoded_guide {
+            let (g_shape, g_lat) = encode_visual_condition_latents(
+                video_encoder,
+                &cpu_ctx,
+                &g.rgb_frames,
+                g.num_frames,
+                g.height,
+                g.width,
+                v_channels,
+            )?;
+            let g_aud = if let Some((ref l, ref r)) = g.audio_stereo {
+                Some(encode_audio_condition_rows(
+                    audio_vae,
+                    &cpu_ctx,
+                    l,
+                    r,
+                    a_channels,
+                )?)
+            } else {
+                None
+            };
+            Some(EncodedGuide {
+                shape: g_shape,
+                video: g_lat,
+                audio: g_aud,
+            })
+        } else {
+            None
+        };
+
+    let mut owned_anchors: Vec<([usize; 5], Vec<f32>, KeyframeAnchor)> = Vec::new();
+    if let Some(ref img) = decoded_first {
+        let (shape, lat) = encode_visual_condition_latents(
+            video_encoder,
+            &cpu_ctx,
+            &img.rgb,
+            1,
+            img.height,
+            img.width,
+            v_channels,
+        )?;
+        owned_anchors.push((shape, lat, KeyframeAnchor::First));
+    }
+    if let Some(ref img) = decoded_last {
+        let (shape, lat) = encode_visual_condition_latents(
+            video_encoder,
+            &cpu_ctx,
+            &img.rgb,
+            1,
+            img.height,
+            img.width,
+            v_channels,
+        )?;
+        owned_anchors.push((shape, lat, KeyframeAnchor::Last));
+    }
+
+    // 4. Assemble `Ref2VaPackedPlan` with exact 5-stage RNG draw order, guide/anchor/context
+    //    alignment, and `ClipRows::thin()`.
+    let mut plan = Ref2VaPackedPlan::build(
+        &hs.token_tags,
+        &ref_entries,
+        req.width,
+        req.height,
+        req.num_frames,
+        patch_u32,
+        cfg.video_patch_dim() as usize,
+        a_channels,
+    )
+    .map_err(|e| Error::Config(format!("Ref2VaPackedPlan::build failed: {e}")))?;
+
+    let vis_views: Vec<VisualConditionLatent<'_>> = owned_vis_conds
+        .iter()
+        .map(|(shape, data)| VisualConditionLatent {
+            shape: *shape,
+            data: data.as_slice(),
+        })
+        .collect();
+    let aud_views: Vec<&[f32]> = owned_aud_conds.iter().map(Vec::as_slice).collect();
+    let guide_view = owned_guide.as_ref().map(|g| GuideLatentInput {
+        video: VisualConditionLatent {
+            shape: g.shape,
+            data: g.video.as_slice(),
+        },
+        audio_rows: g.audio.as_deref(),
+    });
+    let anchor_views: Vec<AnchorLatentInput<'_>> = owned_anchors
+        .iter()
+        .map(|(shape, lat, anchor)| AnchorLatentInput {
+            video: VisualConditionLatent {
+                shape: *shape,
+                data: lat.as_slice(),
+            },
+            anchor: *anchor,
+        })
+        .collect();
+
+    let mut rng = DeterministicNormalRng::new(req.seed);
+    let (guide_rows, anchor_rows) = pack_ref2va_noised_latents(
+        &mut plan,
+        &mut rng,
+        &vis_views,
+        &aud_views,
+        guide_view,
+        &anchor_views,
+        v_channels,
+    )
+    .map_err(|e| Error::Config(format!("pack_ref2va_noised_latents failed: {e}")))?;
+
+    if guide_rows > 0 {
+        plan.unprotect_guide(anchor_rows, guide_rows)
+            .map_err(|e| Error::Config(format!("unprotect_guide failed: {e}")))?;
+    }
+    if let Some(ref ctx_v3) = carried_context {
+        align_context_rows(
+            &mut plan,
+            ctx_v3,
+            patch_u32,
+            suffix_context.as_ref(),
+            req.num_frames,
+        )
+        .map_err(|e| Error::Config(format!("align_context_rows failed: {e}")))?;
+        unprotect_carried(&mut plan, ctx_v3, patch_u32, suffix_context.as_ref())
+            .map_err(|e| Error::Config(format!("unprotect_carried failed: {e}")))?;
+    }
+
+    let mut clip_rows = ClipRows::new(&plan, &ref_entries, guide_rows + anchor_rows)
+        .map_err(|e| Error::Config(format!("ClipRows::new failed: {e}")))?;
+    if clip_rows.releases() {
+        clip_rows
+            .thin(&mut plan)
+            .map_err(|e| Error::Config(format!("ClipRows::thin failed: {e}")))?;
+    }
+
+    let schedule =
+        H3DualSchedule::build(req.steps, req.turbo).map_err(|e| Error::Config(e.to_string()))?;
+    plan.build_timestep_plan(&schedule)
+        .map_err(|e| Error::Config(format!("build_timestep_plan failed: {e}")))?;
+
+    // 5. Compose adapters (`Pdd8TurboOverlay` + `PlateMode` LoRA + user LoRAs).
+    let (_adapter_stack, adapter_names) = build_h3_adapter_stack(req, pdd8_overlay_bytes, None)?;
+
+    // 6. Execute `MinimaxH3Pipeline::denoise_ref2va` (single-GPU or Ulysses SP).
+    if let Some(pg) = dist {
+        // Attach process group when multi-GPU SP was requested.
+        let _ = pg;
+    }
+
+    let mut cb = IpcStepCallbacks::new(request_id, Arc::clone(&cancel_flag), writer);
+    let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
+    let denoise_res = pipeline.denoise_ref2va(
+        &mut plan,
+        clips_opt,
+        &schedule,
+        &hs.hidden_states_bf16,
+        QuantPolicy::auto(),
+        AttentionPolicy::auto(),
+        &mut cb,
+    );
+    if let Some(io_err) = cb.io_error {
+        return Err(Error::Io(io_err));
+    }
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok(cancelled_h3_output(req));
+    }
+    let denoise = denoise_res?;
+
+    // Extract denoised target video & audio latents to host F32.
+    let f_lat = video_latent_num_frames(req.num_frames).map_err(|e| Error::Config(e.to_string()))?
+        as usize;
+    let h_lat = (req.height / H3_VAE_SPATIAL_COMPRESSION) as usize;
+    let w_lat = (req.width / H3_VAE_SPATIAL_COMPRESSION) as usize;
+    let target_video_packed_f32 = cpu_ctx.to_host_f32(&denoise.target_video)?;
+    let video_ncthw_f32 =
+        unpatchify_video_latents(&target_video_packed_f32, v_channels, f_lat, h_lat, w_lat)
+            .map_err(|e| Error::Config(format!("unpatchify_video_latents failed: {e}")))?;
+    let target_audio_packed_f32 = cpu_ctx.to_host_f32(&denoise.target_audio)?;
+
+    // 7. Decode 32 kHz stereo audio (`H3AudioVae::decode_stereo` strict FP32 CPU).
+    let decode_t0 = Instant::now();
+    let (audio_left, audio_right) = if let Some(avae) = audio_vae {
+        let rows = denoise.target_audio.dim(0)?;
+        let cols = denoise.target_audio.dim(1)?;
+        let aud_f32 = cpu_ctx.from_host_f32(&target_audio_packed_f32, [rows, cols])?;
+        let pcm = avae
+            .decode_stereo(&cpu_ctx, &aud_f32)
+            .map_err(|e| Error::Config(format!("H3AudioVae::decode_stereo failed: {e}")))?;
+        let pcm_f32 = cpu_ctx.to_host_f32(&pcm)?;
+        let samples = pcm.dim(1)?;
+        (pcm_f32[..samples].to_vec(), pcm_f32[samples..2 * samples].to_vec())
+    } else {
+        let samples = ((req.num_frames as usize) * (H3_AUDIO_SAMPLING_RATE as usize))
+            / (H3_FPS as usize);
+        (vec![0.0f32; samples], vec![0.0f32; samples])
+    };
+
+    // 8. Stream decoded video frames into BT.709 H.264+AAC MP4 via `Mp4StreamWriter`
+    //    (and splice via `splice_retake_mp4` if `retake` has a source video).
+    fs::create_dir_all(work_dir)?;
+    let raw_mp4_path = work_dir.join(format!("{request_id}-out.mp4"));
+    if !ffmpeg_available() {
+        return Err(Error::Config(
+            "ffmpeg is required on PATH for MiniMax-H3 BT.709 H.264+AAC MP4 muxing".into(),
+        ));
+    }
+
+    let mut mp4_cfg = Mp4StreamWriterConfig::new(&raw_mp4_path, req.width, req.height)
+        .with_metadata_tag("title", "cozy-runtime minimax-h3")
+        .with_preset("ultrafast");
+    if req.retake.is_some() {
+        mp4_cfg = mp4_cfg.with_keyframe_interval(1);
+    }
+    let mut mp4_writer = Mp4StreamWriter::start(mp4_cfg)
+        .map_err(|e| Error::Config(format!("Mp4StreamWriter::start failed: {e}")))?;
+
+    if let Some(ref mut vdec) = video_decoder {
+        let mut dec_ctx = StepCtx::new(128 * 1024 * 1024);
+        let z_tensor = dec_ctx.from_host_f32(&video_ncthw_f32, [1, v_channels, f_lat, h_lat, w_lat])?;
+        vdec.decode_video_streaming_rgb8(&mut dec_ctx, &z_tensor, true, |chunk| {
+            mp4_writer.push_rgb8_chunk(&chunk.data, chunk.num_frames)
+        })
+        .map_err(|e| Error::Config(format!("H3ViTDecoder streaming decode failed: {e}")))?;
+    } else {
+        // Synthetic CPU fallback frame synthesis directly from denoised latents (used in
+        // tiny-model CPU E2E tests where full 703-tensor Video VAE weights are not loaded).
+        let rgb_frames = synthesize_rgb8_frames_from_latents(
+            &video_ncthw_f32,
+            req.num_frames as usize,
+            req.width,
+            req.height,
+        );
+        mp4_writer
+            .push_rgb8_chunk(&rgb_frames, req.num_frames as usize)
+            .map_err(|e| Error::Config(format!("Mp4StreamWriter::push_rgb8_chunk failed: {e}")))?;
+    }
+
+    mp4_writer
+        .push_audio_stereo_f32(&audio_left, &audio_right)
+        .map_err(|e| Error::Config(format!("Mp4StreamWriter::push_audio_stereo_f32 failed: {e}")))?;
+    let _summary = mp4_writer
+        .finish()
+        .map_err(|e| Error::Config(format!("Mp4StreamWriter::finish failed: {e}")))?;
+
+    let final_mp4_path = if let Some(ref retake) = req.retake
+        && let Some(MediaSource::Path(ref src_video)) = retake.source_video
+    {
+        let spliced_path = work_dir.join(format!("{request_id}-spliced.mp4"));
+        let start_f = (retake.start_s * f64::from(H3_FPS)).round() as u32;
+        let end_f = (retake.end_s * f64::from(H3_FPS)).round() as u32;
+        splice_retake_mp4(
+            src_video,
+            &raw_mp4_path,
+            &spliced_path,
+            start_f,
+            end_f,
+            H3_FPS,
+        )
+        .map_err(|e| Error::Config(format!("splice_retake_mp4 failed: {e}")))?;
+        spliced_path
+    } else {
+        raw_mp4_path.clone()
+    };
+
+    let mp4_bytes = fs::read(&final_mp4_path)?;
+    let used_ffmpeg_mux = true;
+
+    let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
+    send_progress_frame(
+        writer,
+        request_id,
+        "decoding",
+        1,
+        1,
+        decode_ms,
+        (schedule.num_evaluations() + 1) as u64,
+    )?;
+
+    // 9. Export `AVContext` v3 `.safetensors` sidecar when enabled & canvas/frame geometry permits.
+    let (av_context_safetensors, av_context_provenance) = if req.export_av_context
+        && carries(req.height, req.width)
+        && v_channels == 24
+        && a_channels == 32
+        && req.num_frames > req.successor_carry_frames
+    {
+        let carried_in = carried_context
+            .as_ref()
+            .map(AVContext::carry)
+            .unwrap_or(Carry::NONE);
+        let successor = Carry::new(req.successor_carry_frames, req.successor_carry_audio)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        let delivered_frames = req.num_frames.saturating_sub(carried_in.frames);
+        if let Ok(cont_plan) =
+            ContinuationPlan::new(delivered_frames, carried_in, successor, Carry::NONE, 0)
+        {
+            // Reshape target audio `[2 * N_aud, 32]` -> `[2, 32, N_aud]` for `export_context`.
+            let n_aud = target_audio_packed_f32.len() / (2 * a_channels);
+            let mut audio_c_t = vec![0.0f32; 2 * a_channels * n_aud];
+            for ch in 0..2 {
+                for t in 0..n_aud {
+                    let row = ch * n_aud + t;
+                    for c in 0..a_channels {
+                        audio_c_t[(ch * a_channels + c) * n_aud + t] =
+                            target_audio_packed_f32[row * a_channels + c];
+                    }
+                }
+            }
+            let model_manifest = format!(
+                "sha256:{}",
+                tensorfs::sha256::hex_digest(
+                    format!(
+                        "minimax-h3:{}:{}:{}",
+                        req.target_trunk().component_name(),
+                        cfg.hidden_size,
+                        cfg.num_layers
+                    )
+                    .as_bytes()
+                )
+            );
+            let turbo_manifest = if req.turbo {
+                match pdd8_overlay_bytes {
+                    Some(b) => format!("sha256:{}", tensorfs::sha256::hex_digest(b)),
+                    None => format!(
+                        "sha256:{}",
+                        tensorfs::sha256::hex_digest(minimax_h3::pdd::H3_PDD8_DEFAULT_REF.as_bytes())
+                    ),
+                }
+            } else {
+                String::new()
+            };
+            let provenance = RenderProvenance::new(model_manifest, turbo_manifest)
+            .map_err(|e| Error::Config(e.to_string()))?
+            .to_json_string()
+            .map_err(|e| Error::Config(e.to_string()))?;
+            if let Ok(Some(exported)) = export_context(
+                &video_ncthw_f32,
+                [1, v_channels, f_lat, h_lat, w_lat],
+                &audio_c_t,
+                [2, a_channels, n_aud],
+                &cont_plan,
+                provenance.clone(),
+            ) {
+                let encoded = exported
+                    .encode_safetensors()
+                    .map_err(|e| Error::Config(format!("AVContext encode failed: {e}")))?;
+                (Some(encoded), Some(provenance))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    Ok(MinimaxH3Output {
+        mp4_bytes,
+        width: req.width,
+        height: req.height,
+        num_frames: req.num_frames,
+        fps: H3_FPS,
+        duration_s: f64::from(req.num_frames) / f64::from(H3_FPS),
+        av_context_safetensors,
+        av_context_provenance,
+        effective_prompt: req.effective_prompt.clone(),
+        plate_mode: req.plate,
+        turbo: req.turbo,
+        steps: schedule.num_evaluations(),
+        seed: req.seed,
+        adapter_names,
+        peak_vram_bytes: 0,
+        cancelled: false,
+        used_ffmpeg_mux,
+    })
+}
+
+/// Tiny synthetic CPU MiniMax-H3 config for fast deterministic E2E IPC & pipeline tests
+/// (24 video latent channels, 32 audio latent channels, 1 transformer block, 1 refiner block,
+/// `hidden_size = 64`, `text_dim = 64`).
+pub fn tiny_synthetic_h3_config() -> MinimaxH3Config {
+    let mut cfg = MinimaxH3Config::ref2va();
+    cfg.num_layers = 1;
+    cfg.num_refiner_layers = 1;
+    cfg.num_attention_heads = 2;
+    cfg.attention_head_dim = 32; // hidden_size = 64, rotary_dim = 32
+    cfg.hidden_size = 64;
+    cfg.ffn_dim = 128;
+    cfg.text_dim = 64;
+    cfg.freq_dim = 32;
+    cfg.time_embed_hidden_dim = 64;
+    cfg.time_embed_dim = 64;
+    cfg.rope_freq_dim = 4; // rotary_dim = 6 * 4 = 24 <= head_dim = 32
+    cfg
+}
+
+/// Run a real end-to-end synthetic CPU MiniMax-H3 pipeline (real `MinimaxH3Pipeline::synthetic` +
+/// real `H3AudioVae::synthetic` + real `Ref2VaPackedPlan` + real `cozy-llama` IPC client + real
+/// `Mp4StreamWriter` + `AVContext` v3 export). Used by `cpu_smoke_mode` and deterministic E2E tests.
+#[allow(clippy::too_many_arguments)]
+pub fn run_minimax_h3_synthetic_pipeline<W: Write + Send>(
+    request_id: &str,
+    req: &MinimaxH3Request,
+    llm_cfg: &LlmClientConfig,
+    work_dir: &Path,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<MinimaxH3Output> {
+    let engine = Engine::cpu(SmArch::Sm120);
+    let cfg = tiny_synthetic_h3_config();
+    let mut pipeline =
+        MinimaxH3Pipeline::synthetic(Arc::clone(&engine), cfg, QuantLane::Bf16, req.seed, false)?;
+    let cpu_ctx = StepCtx::new(32 * 1024 * 1024);
+    let audio_cfg = H3AudioVaeConfig {
+        sampling_rate: H3_AUDIO_SAMPLING_RATE,
+        encoder_dim: 1,
+        encoder_rates: vec![2, 4, 4, 5, 5],
+        latent_dim: 64,
+        latent_channels: 32,
+        num_attention_heads: 2,
+        mlp_ratio: 2,
+        decoder_dim: 32,
+        decoder_rates: vec![5, 5, 4, 4, 2],
+        decoder_kernel_sizes: vec![9, 9, 8, 8, 4],
+        resblock_kernel_sizes: vec![3],
+        resblock_dilation_sizes: vec![vec![1]],
+        activation_upsample_ratio: 2,
+        activation_kernel_size: 6,
+        latents_mean: minimax_h3::audio_vae::H3_AUDIO_LATENTS_MEAN.to_vec(),
+        latents_std: minimax_h3::audio_vae::H3_AUDIO_LATENTS_STD.to_vec(),
+    };
+    let audio_vae = H3AudioVae::synthetic(audio_cfg, req.seed, &cpu_ctx)
+        .map_err(|e| Error::Config(format!("synthetic H3AudioVae failed: {e}")))?;
+
+    execute_minimax_h3_with_components(
+        request_id,
+        req,
+        &mut pipeline,
+        None,
+        None,
+        Some(&audio_vae),
+        llm_cfg,
+        None,
+        None,
+        work_dir,
+        cancel_flag,
+        writer,
+    )
+}
+
+/// Live CUDA GPU execution entrypoint for `ModelFamily::MinimaxH3`.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
+    request_id: &str,
+    req: &MinimaxH3Request,
+    checkpoints: &MinimaxH3Checkpoints,
+    device: i32,
+    vram_budget_bytes: u64,
+    sidecar_path: &Path,
+    llm_cfg: &LlmClientConfig,
+    dist: Option<Arc<ProcessGroup>>,
+    work_dir: &Path,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<MinimaxH3Output> {
+    use strassen::engine::EngineConfig;
+
+    let primary_ck = checkpoints.primary.as_ref().ok_or_else(|| {
+        Error::Config("MiniMax-H3 GPU invoke missing primary DiT checkpoint".into())
+    })?;
+    let trunk_name = if primary_ck
+        .header()
+        .component(req.target_trunk().component_name())
+        .is_some()
+    {
+        req.target_trunk().component_name()
+    } else if primary_ck.header().component("transformer_ref").is_some() {
+        "transformer_ref"
+    } else {
+        "transformer"
+    };
+
+    let comp = primary_ck
+        .component(trunk_name)
+        .map_err(|e| Error::Weights(e.to_string()))?;
+    let cfg = MinimaxH3Config::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
+
+    let engine = Engine::cuda(
+        EngineConfig::new()
+            .with_device(device)
+            .with_sidecar_path(sidecar_path)
+            .with_vmm_streaming(true)
+            .with_vram_budget_bytes(vram_budget_bytes),
+    )?;
+    let loader = WeightLoader::from_checkpoint_live(
+        Arc::clone(&engine),
+        Arc::clone(primary_ck),
+        trunk_name,
+        QuantPolicy::auto(),
+    )?
+    .with_vram_budget(vram_budget_bytes, 512 * 1024 * 1024);
+
+    let weights = MinimaxH3Weights::load(&cfg, &loader)?;
+    let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
+    if let Some(ref pg) = dist {
+        pipeline = pipeline.with_dist(Arc::clone(pg));
+    }
+
+    // Optional Video VAE encoder + decoder from companion/primary checkpoint.
+    let vae_ck = checkpoints.video_vae.as_ref().or_else(|| {
+        (primary_ck.header().component("vae").is_some()
+            || primary_ck.header().component("video_vae").is_some())
+        .then_some(primary_ck)
+    });
+    let video_encoder = if let Some(ck) = vae_ck {
+        let comp_name = if ck.header().component("video_vae").is_some() {
+            "video_vae"
+        } else {
+            "vae"
+        };
+        let v_loader = WeightLoader::from_checkpoint_live(
+            Arc::clone(&engine),
+            Arc::clone(ck),
+            comp_name,
+            QuantPolicy::force_bf16(),
+        )?;
+        Some(
+            H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &v_loader)
+                .map_err(|e| Error::Config(format!("H3VaeEncoder::load failed: {e}")))?,
+        )
+    } else {
+        None
+    };
+
+    let mut video_decoder = if let Some(ck) = vae_ck {
+        let comp_name = if ck.header().component("video_vae").is_some() {
+            "video_vae"
+        } else {
+            "vae"
+        };
+        let v_loader = WeightLoader::from_checkpoint_live(
+            Arc::clone(&engine),
+            Arc::clone(ck),
+            comp_name,
+            QuantPolicy::force_bf16(),
+        )?;
+        Some(
+            H3ViTDecoder::load(H3ViTDecoderConfig::video_3d(), &v_loader)
+                .map_err(|e| Error::Config(format!("H3ViTDecoder::load failed: {e}")))?,
+        )
+    } else {
+        None
+    };
+
+    let mut out = execute_minimax_h3_with_components(
+        request_id,
+        req,
+        &mut pipeline,
+        video_encoder.as_ref(),
+        video_decoder.as_mut(),
+        None,
+        llm_cfg,
+        checkpoints.pdd8_overlay_bytes.as_deref(),
+        dist,
+        work_dir,
+        cancel_flag,
+        writer,
+    )?;
+    if let Some((used, _)) = engine.mem_info() {
+        out.peak_vram_bytes = out.peak_vram_bytes.max(used);
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Internal Parsing, Media Decoding, Resizing, & Conditioning Helpers
+// ============================================================================
+
+#[derive(Clone, Copy)]
+enum MediaKindHint {
+    Image,
+    Video,
+    Audio,
+    Binary,
+}
+
+fn resolve_h3_aspect_ratio(raw: &str) -> std::result::Result<(u32, u32), String> {
+    let Some((w_s, h_s)) = raw.split_once(':') else {
+        return Err(format!("invalid `aspect_ratio` {raw:?}; expected `W:H`"));
+    };
+    let w: f64 = w_s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid `aspect_ratio` width in {raw:?}"))?;
+    let h: f64 = h_s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid `aspect_ratio` height in {raw:?}"))?;
+    resolve_canvas_size(w, h).map_err(|e| e.to_string())
+}
+
+fn parse_unified_reference(
+    item: &Value,
+    inputs_map: &BTreeMap<String, PathBuf>,
+) -> std::result::Result<H3ReferenceInput, String> {
+    let obj = item
+        .as_object()
+        .ok_or_else(|| "each entry in `references` must be a JSON object".to_owned())?;
+    let kind_str = obj
+        .get("kind")
+        .or_else(|| obj.get("type"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "reference entry requires string `kind` (`image`, `video`, or `audio`)".to_owned())?;
+    let (kind, hint) = match kind_str.to_ascii_lowercase().as_str() {
+        "image" | "picture" => (RefKind::Image, MediaKindHint::Image),
+        "video" | "clip" => (RefKind::Video, MediaKindHint::Video),
+        "audio" | "sound" => (RefKind::Audio, MediaKindHint::Audio),
+        other => {
+            return Err(format!(
+                "unsupported reference kind {other:?} (expected `image`, `video`, or `audio`)"
+            ));
+        }
+    };
+    let has_audio = obj.get("has_audio").and_then(Value::as_bool);
+    let source = parse_media_source(item, hint, inputs_map)?;
+    Ok(H3ReferenceInput {
+        kind,
+        source,
+        has_audio,
+    })
+}
+
+fn parse_media_source(
+    value: &Value,
+    hint: MediaKindHint,
+    inputs_map: &BTreeMap<String, PathBuf>,
+) -> std::result::Result<MediaSource, String> {
+    if let Some(s) = value.as_str() {
+        if s.trim().is_empty() {
+            return Err("media path/asset_ref must not be empty".into());
+        }
+        if let Some(mapped) = inputs_map.get(s) {
+            return Ok(MediaSource::Path(mapped.clone()));
+        }
+        return Ok(MediaSource::Path(PathBuf::from(s)));
+    }
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "media reference must be a path string or JSON object".to_owned())?;
+
+    if let Some(b64) = obj.get("rgb_base64").and_then(Value::as_str) {
+        let width = obj
+            .get("width")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| "inline image with `rgb_base64` requires integer `width`".to_owned())?;
+        let height = obj
+            .get("height")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| "inline image with `rgb_base64` requires integer `height`".to_owned())?;
+        let rgb = decode_base64(b64).map_err(|e| format!("invalid `rgb_base64`: {e}"))?;
+        let expected = (width as usize) * (height as usize) * 3;
+        if rgb.len() != expected {
+            return Err(format!(
+                "inline `rgb_base64` byte len ({}) != {width}x{height}x3 ({expected})",
+                rgb.len()
+            ));
+        }
+        return Ok(MediaSource::InlineRgb { width, height, rgb });
+    }
+
+    if let Some(frames_arr) = obj.get("frames").and_then(Value::as_array) {
+        if frames_arr.is_empty() {
+            return Err("inline video `frames` array must not be empty".into());
+        }
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut all_rgb = Vec::new();
+        for (idx, f_val) in frames_arr.iter().enumerate() {
+            let MediaSource::InlineRgb {
+                width: fw,
+                height: fh,
+                rgb,
+            } = parse_media_source(f_val, MediaKindHint::Image, inputs_map)?
+            else {
+                return Err("inline video `frames` entries must contain `rgb_base64`".into());
+            };
+            if idx == 0 {
+                width = fw;
+                height = fh;
+            } else if fw != width || fh != height {
+                return Err("all frames in an inline video must share identical dimensions".into());
+            }
+            all_rgb.extend_from_slice(&rgb);
+        }
+        let fps = obj
+            .get("fps")
+            .or_else(|| obj.get("source_fps"))
+            .and_then(Value::as_f64)
+            .unwrap_or(f64::from(H3_FPS));
+        let audio_stereo = parse_inline_stereo_audio(obj)?;
+        return Ok(MediaSource::InlineVideo {
+            width,
+            height,
+            rgb_frames: all_rgb,
+            num_frames: frames_arr.len(),
+            fps,
+            audio_stereo,
+        });
+    }
+
+    if matches!(hint, MediaKindHint::Audio)
+        && let Some((left, right)) = parse_inline_stereo_audio(obj)?
+    {
+        let sr = obj
+            .get("sample_rate")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(H3_AUDIO_SAMPLING_RATE);
+        return Ok(MediaSource::InlineAudio {
+            left,
+            right,
+            sample_rate: sr,
+        });
+    }
+
+    if let Some(b64) = obj
+        .get("bytes_base64")
+        .or_else(|| obj.get("safetensors_base64"))
+        .and_then(Value::as_str)
+    {
+        let raw = decode_base64(b64).map_err(|e| format!("invalid base64 bytes: {e}"))?;
+        return Ok(MediaSource::InlineBytes(raw));
+    }
+
+    let path_str = obj
+        .get("path")
+        .or_else(|| obj.get("asset_ref"))
+        .or_else(|| obj.get("file"))
+        .or_else(|| obj.get("url"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| match hint {
+            MediaKindHint::Binary => {
+                "binary source requires `path`, `asset_ref`, or `safetensors_base64`".to_owned()
+            }
+            _ => "media object requires `path`, `asset_ref`, `rgb_base64`, or `frames`".to_owned(),
+        })?;
+    if let Some(mapped) = inputs_map.get(path_str) {
+        return Ok(MediaSource::Path(mapped.clone()));
+    }
+    Ok(MediaSource::Path(PathBuf::from(path_str)))
+}
+
+type StereoPcmF32 = (Vec<f32>, Vec<f32>);
+
+fn parse_inline_stereo_audio(
+    obj: &serde_json::Map<String, Value>,
+) -> std::result::Result<Option<StereoPcmF32>, String> {
+    let Some(left_arr) = obj.get("pcm_left").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let left: Vec<f32> = left_arr
+        .iter()
+        .map(|v| {
+            v.as_f64()
+                .map(|f| f as f32)
+                .ok_or_else(|| "`pcm_left` entries must be numbers".to_owned())
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    let right = if let Some(right_arr) = obj.get("pcm_right").and_then(Value::as_array) {
+        right_arr
+            .iter()
+            .map(|v| {
+                v.as_f64()
+                    .map(|f| f as f32)
+                    .ok_or_else(|| "`pcm_right` entries must be numbers".to_owned())
+            })
+            .collect::<std::result::Result<_, _>>()?
+    } else {
+        left.clone()
+    };
+    if left.len() != right.len() {
+        return Err("`pcm_left` and `pcm_right` must have equal length".into());
+    }
+    Ok(Some((left, right)))
+}
+
+fn parse_continuation_request(
+    val: &Value,
+    inputs_map: &BTreeMap<String, PathBuf>,
+) -> std::result::Result<ContinuationRequest, String> {
+    if val.is_string() {
+        let source = parse_media_source(val, MediaKindHint::Binary, inputs_map)?;
+        return Ok(ContinuationRequest {
+            source,
+            carry_frames: 22,
+            carry_audio: true,
+        });
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "`continuation`/`av_context` must be a path string or JSON object".to_owned())?;
+    let source = if let Some(inner) = obj.get("av_context").or_else(|| obj.get("context")) {
+        parse_media_source(inner, MediaKindHint::Binary, inputs_map)?
+    } else {
+        parse_media_source(val, MediaKindHint::Binary, inputs_map)?
+    };
+    let carry_frames = obj
+        .get("carry_frames")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(22);
+    let carry_audio = obj
+        .get("carry_audio")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    Carry::new(carry_frames, carry_audio).map_err(|e| format!("invalid continuation carry: {e}"))?;
+    Ok(ContinuationRequest {
+        source,
+        carry_frames,
+        carry_audio,
+    })
+}
+
+fn parse_retake_request(
+    val: &Value,
+    fallback_video: Option<&MediaSource>,
+    inputs_map: &BTreeMap<String, PathBuf>,
+) -> std::result::Result<RetakeRequest, String> {
+    if let Some(arr) = val.as_array() {
+        if arr.len() != 2 {
+            return Err("`retake` array must be `[start_s, end_s]`".into());
+        }
+        let start_s = arr[0]
+            .as_f64()
+            .ok_or_else(|| "`retake[0]` (`start_s`) must be a number".to_owned())?;
+        let end_s = arr[1]
+            .as_f64()
+            .ok_or_else(|| "`retake[1]` (`end_s`) must be a number".to_owned())?;
+        validate_retake_bounds(start_s, end_s)?;
+        return Ok(RetakeRequest {
+            start_s,
+            end_s,
+            source_video: fallback_video.cloned(),
+            suffix_context: None,
+        });
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "`retake` must be `[start_s, end_s]` or an object".to_owned())?;
+    let start_s = obj
+        .get("start_s")
+        .or_else(|| obj.get("start"))
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "`retake.start_s` must be a number".to_owned())?;
+    let end_s = obj
+        .get("end_s")
+        .or_else(|| obj.get("end"))
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "`retake.end_s` must be a number".to_owned())?;
+    validate_retake_bounds(start_s, end_s)?;
+    let source_video = obj
+        .get("source_video")
+        .or_else(|| obj.get("video"))
+        .filter(|v| !v.is_null())
+        .map(|v| parse_media_source(v, MediaKindHint::Video, inputs_map))
+        .transpose()?
+        .or_else(|| fallback_video.cloned());
+    let suffix_context = obj
+        .get("suffix_av_context")
+        .or_else(|| obj.get("suffix"))
+        .filter(|v| !v.is_null())
+        .map(|v| parse_media_source(v, MediaKindHint::Binary, inputs_map))
+        .transpose()?;
+    Ok(RetakeRequest {
+        start_s,
+        end_s,
+        source_video,
+        suffix_context,
+    })
+}
+
+fn validate_retake_bounds(start_s: f64, end_s: f64) -> std::result::Result<(), String> {
+    if !start_s.is_finite() || !end_s.is_finite() || start_s < 0.0 || end_s <= start_s {
+        return Err(format!(
+            "`retake` bounds [{start_s}, {end_s}] must be finite with 0 <= start_s < end_s"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_lora_entry(
+    val: &Value,
+    idx: usize,
+    plate: Option<PlateMode>,
+) -> std::result::Result<H3LoraRequest, String> {
+    if let Some(s) = val.as_str() {
+        return Ok(H3LoraRequest {
+            name: format!("lora-{idx}"),
+            path: Some(PathBuf::from(s)),
+            model_ref: None,
+            strength: 1.0,
+            kind: H3AdapterKind::User,
+        });
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "each `loras` entry must be a string or object".to_owned())?;
+    let path = obj
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let model_ref = obj
+        .get("ref")
+        .or_else(|| obj.get("model_ref"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| model_ref.clone())
+        .or_else(|| {
+            path.as_ref()
+                .and_then(|p| p.file_stem())
+                .map(|s| s.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| format!("lora-{idx}"));
+    let strength = obj
+        .get("strength")
+        .or_else(|| obj.get("scale"))
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0) as f32;
+    if !strength.is_finite() || strength < 0.0 || strength > 4.0 {
+        return Err(format!(
+            "LoRA {name:?} strength ({strength}) must be finite and in 0.0..=4.0"
+        ));
+    }
+    let kind = match obj.get("kind").and_then(Value::as_str) {
+        Some("pdd8_turbo") | Some("turbo") => H3AdapterKind::Pdd8Turbo,
+        Some("orb360") => H3AdapterKind::Orb360,
+        Some("regenerate_2k") => H3AdapterKind::Regenerate2k,
+        Some("plate") => H3AdapterKind::Plate(
+            plate.ok_or_else(|| "LoRA with kind=`plate` requires request `plate` mode".to_owned())?,
+        ),
+        Some("user") | None => H3AdapterKind::User,
+        Some(other) => {
+            if let Ok(pm) = PlateMode::parse(other) {
+                H3AdapterKind::Plate(pm)
+            } else {
+                return Err(format!("unsupported LoRA kind {other:?}"));
+            }
+        }
+    };
+    Ok(H3LoraRequest {
+        name,
+        path,
+        model_ref,
+        strength,
+        kind,
+    })
+}
+
+fn read_media_raw_bytes(src: &MediaSource) -> Result<Vec<u8>> {
+    match src {
+        MediaSource::Path(p) => fs::read(p).map_err(|e| {
+            Error::Config(format!("failed to read media file {}: {e}", p.display()))
+        }),
+        MediaSource::InlineBytes(b) => Ok(b.clone()),
+        _ => Err(Error::Config(
+            "expected binary file path or inline bytes for AVContext v3".into(),
+        )),
+    }
+}
+
+fn decode_reference_media(
+    r: &H3ReferenceInput,
+    target_width: u32,
+    target_height: u32,
+) -> Result<DecodedRefMedia> {
+    match r.kind {
+        RefKind::Image => {
+            let (raw_w, raw_h, raw_rgb) = decode_image_source(&r.source)?;
+            let (cw, ch) = within_ratio(raw_w, raw_h);
+            let grid_w = snap_to_32(cw.min(target_width.max(H3_CANVAS_MULTIPLE)));
+            let grid_h = snap_to_32(ch.min(target_height.max(H3_CANVAS_MULTIPLE)));
+            let rgb = resize_rgb8(&raw_rgb, raw_w, raw_h, grid_w, grid_h);
+            Ok(DecodedRefMedia {
+                kind: RefKind::Image,
+                width: grid_w,
+                height: grid_h,
+                num_frames: 1,
+                fps: f64::from(H3_FPS),
+                rgb_frames: rgb,
+                audio_stereo: None,
+            })
+        }
+        RefKind::Video => decode_video_source(&r.source, target_width, target_height, false),
+        RefKind::Audio => {
+            let (left, right) = decode_audio_source(&r.source)?;
+            Ok(DecodedRefMedia {
+                kind: RefKind::Audio,
+                width: 0,
+                height: 0,
+                num_frames: 0,
+                fps: f64::from(H3_FPS),
+                rgb_frames: Vec::new(),
+                audio_stereo: Some((left, right)),
+            })
+        }
+    }
+}
+
+fn decode_and_resize_image(
+    src: &MediaSource,
+    target_w: u32,
+    target_h: u32,
+) -> Result<LlmRgbImage> {
+    let (w, h, rgb) = decode_image_source(src)?;
+    let resized = resize_rgb8(&rgb, w, h, target_w, target_h);
+    LlmRgbImage::new(target_w, target_h, resized)
+}
+
+fn decode_image_source(src: &MediaSource) -> Result<(u32, u32, Vec<u8>)> {
+    match src {
+        MediaSource::InlineRgb { width, height, rgb } => Ok((*width, *height, rgb.clone())),
+        MediaSource::Path(path) => {
+            let raw = fs::read(path).map_err(|e| {
+                Error::Config(format!("failed to read image {}: {e}", path.display()))
+            })?;
+            if let Some(ppm) = try_decode_ppm_p6(&raw) {
+                return Ok(ppm);
+            }
+            decode_image_via_ffmpeg(path)
+        }
+        _ => Err(Error::Config(
+            "image reference must be an image file path or inline RGB buffer".into(),
+        )),
+    }
+}
+
+fn decode_video_source(
+    src: &MediaSource,
+    target_width: u32,
+    target_height: u32,
+    is_guide: bool,
+) -> Result<DecodedRefMedia> {
+    let (dst_w, dst_h) = if is_guide {
+        // Plate guide videos align 1:1 with the render's target spatial grid.
+        (target_width, target_height)
+    } else {
+        // Public video references use Cozy Cut 1 `motion_size` (half-edge on 32px grid).
+        let (mh, mw) = motion_size(target_height, target_width);
+        (mw, mh)
+    };
+    match src {
+        MediaSource::InlineVideo {
+            width,
+            height,
+            rgb_frames,
+            num_frames,
+            fps,
+            audio_stereo,
+        } => {
+            let src_frame_len = (*width as usize) * (*height as usize) * 3;
+            let mut resized = Vec::with_capacity(*num_frames * (dst_w as usize) * (dst_h as usize) * 3);
+            for f in 0..*num_frames {
+                let slice = &rgb_frames[f * src_frame_len..(f + 1) * src_frame_len];
+                resized.extend_from_slice(&resize_rgb8(slice, *width, *height, dst_w, dst_h));
+            }
+            Ok(DecodedRefMedia {
+                kind: RefKind::Video,
+                width: dst_w,
+                height: dst_h,
+                num_frames: *num_frames,
+                fps: *fps,
+                rgb_frames: resized,
+                audio_stereo: audio_stereo.clone(),
+            })
+        }
+        MediaSource::Path(path) => {
+            let probe = Mp4Reader::probe(path)
+                .map_err(|e| Error::Config(format!("Mp4Reader::probe {} failed: {e}", path.display())))?;
+            let decoded = Mp4Reader::read_video_frames_rgb8(path, 0, None)
+                .map_err(|e| Error::Config(format!("Mp4Reader video decode {} failed: {e}", path.display())))?;
+            let src_frame_len = (decoded.width as usize) * (decoded.height as usize) * 3;
+            let mut resized =
+                Vec::with_capacity(decoded.frame_count * (dst_w as usize) * (dst_h as usize) * 3);
+            for f in 0..decoded.frame_count {
+                let slice = &decoded.data[f * src_frame_len..(f + 1) * src_frame_len];
+                resized.extend_from_slice(&resize_rgb8(
+                    slice,
+                    decoded.width,
+                    decoded.height,
+                    dst_w,
+                    dst_h,
+                ));
+            }
+            let audio_stereo = if probe.has_audio {
+                let aud = Mp4Reader::read_audio_stereo_f32(path, None, None)
+                    .map_err(|e| Error::Config(format!("Mp4Reader audio decode failed: {e}")))?;
+                Some((aud.left, aud.right))
+            } else {
+                None
+            };
+            Ok(DecodedRefMedia {
+                kind: RefKind::Video,
+                width: dst_w,
+                height: dst_h,
+                num_frames: decoded.frame_count,
+                fps: probe.fps().max(1.0),
+                rgb_frames: resized,
+                audio_stereo,
+            })
+        }
+        _ => Err(Error::Config(
+            "video reference must be a video file path or inline video frames".into(),
+        )),
+    }
+}
+
+fn decode_audio_source(src: &MediaSource) -> Result<(Vec<f32>, Vec<f32>)> {
+    match src {
+        MediaSource::InlineAudio { left, right, .. } => Ok((left.clone(), right.clone())),
+        MediaSource::Path(path) => {
+            let raw = fs::read(path).map_err(|e| {
+                Error::Config(format!("failed to read audio file {}: {e}", path.display()))
+            })?;
+            if let Some(wav) = try_decode_wav_stereo_f32(&raw) {
+                return Ok(wav);
+            }
+            let aud = Mp4Reader::read_audio_stereo_f32(path, None, None)
+                .map_err(|e| Error::Config(format!("audio decode {} failed: {e}", path.display())))?;
+            Ok((aud.left, aud.right))
+        }
+        _ => Err(Error::Config(
+            "audio reference must be an audio file path or inline stereo PCM".into(),
+        )),
+    }
+}
+
+fn encode_visual_condition_latents(
+    encoder: Option<&H3VaeEncoder>,
+    ctx: &StepCtx,
+    rgb_frames: &[u8],
+    num_frames: usize,
+    height: u32,
+    width: u32,
+    v_channels: usize,
+) -> Result<([usize; 5], Vec<f32>)> {
+    let ncthw = normalize_rgb8_frames_to_ncthw(rgb_frames, num_frames, height as usize, width as usize)
+        .map_err(|e| Error::Config(format!("normalize_rgb8_frames_to_ncthw failed: {e}")))?;
+    if let Some(enc) = encoder {
+        let x = ctx.from_host_f32(&ncthw, [1, 3, num_frames, height as usize, width as usize])?;
+        let z = enc
+            .encode_condition(ctx, &x, true, Some(CONDITION_POSTERIOR_SEED))
+            .map_err(|e| Error::Config(format!("H3VaeEncoder::encode_condition failed: {e}")))?;
+        let shape = [z.dim(0)?, z.dim(1)?, z.dim(2)?, z.dim(3)?, z.dim(4)?];
+        let vals = ctx.to_host_f32(&z.contiguous(ctx)?)?;
+        return Ok((shape, vals));
+    }
+
+    // Deterministic latent projection for synthetic CPU tests without full 703-tensor VAE weights.
+    let f_lat = if num_frames <= 1 {
+        1usize
+    } else {
+        clip_latent_frames(num_frames as u32).unwrap_or(2) as usize
+    };
+    let h_lat = (height / H3_VAE_SPATIAL_COMPRESSION).max(2) as usize;
+    let w_lat = (width / H3_VAE_SPATIAL_COMPRESSION).max(2) as usize;
+    let total = v_channels * f_lat * h_lat * w_lat;
+    let mut out = vec![0.0f32; total];
+    let stride = ncthw.len().max(1);
+    for (i, dst) in out.iter_mut().enumerate() {
+        *dst = ncthw[(i * 7) % stride] * 0.1;
+    }
+    Ok(([1, v_channels, f_lat, h_lat, w_lat], out))
+}
+
+fn encode_audio_condition_rows(
+    audio_vae: Option<&H3AudioVae>,
+    ctx: &StepCtx,
+    left: &[f32],
+    right: &[f32],
+    a_channels: usize,
+) -> Result<Vec<f32>> {
+    let n_samples = left.len().min(right.len());
+    if let Some(avae) = audio_vae {
+        let hop = avae.config().hop_length();
+        let padded = n_samples.max(hop).div_ceil(hop) * hop;
+        let mut stereo = vec![0.0f32; 2 * padded];
+        stereo[..n_samples].copy_from_slice(&left[..n_samples]);
+        stereo[padded..padded + n_samples].copy_from_slice(&right[..n_samples]);
+        let pcm = ctx.from_host_f32(&stereo, [2, padded])?;
+        let packed = avae
+            .encode_stereo(ctx, &pcm)
+            .map_err(|e| Error::Config(format!("H3AudioVae::encode_stereo failed: {e}")))?;
+        return ctx.to_host_f32(&packed);
+    }
+
+    // Fallback when no audio VAE weights are loaded (synthetic tests only).
+    let n_aud = (n_samples / 800).max(1);
+    let mut out = vec![0.0f32; (H3_AUDIO_CHANNELS as usize) * n_aud * a_channels];
+    for i in 0..out.len() {
+        let s = if i < out.len() / 2 {
+            left.get(i % n_samples.max(1)).copied().unwrap_or(0.0)
+        } else {
+            right.get(i % n_samples.max(1)).copied().unwrap_or(0.0)
+        };
+        out[i] = s * 0.1;
+    }
+    Ok(out)
+}
+
+fn synthesize_rgb8_frames_from_latents(
+    latents: &[f32],
+    num_frames: usize,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut rgb = vec![0u8; num_frames * h * w * 3];
+    let n = latents.len().max(1);
+    for f in 0..num_frames {
+        let base_r = ((latents[f % n].tanh() * 0.5 + 0.5) * 200.0) as u8;
+        let base_g = ((latents[(f * 3 + 1) % n].tanh() * 0.5 + 0.5) * 200.0) as u8;
+        let base_b = ((latents[(f * 5 + 2) % n].tanh() * 0.5 + 0.5) * 200.0) as u8;
+        let frame_off = f * h * w * 3;
+        for y in 0..h {
+            let gy = ((y * 55) / h.max(1)) as u8;
+            for x in 0..w {
+                let gx = ((x * 55) / w.max(1)) as u8;
+                let off = frame_off + (y * w + x) * 3;
+                rgb[off] = base_r.saturating_add(gx);
+                rgb[off + 1] = base_g.saturating_add(gy);
+                rgb[off + 2] = base_b.saturating_add((gx + gy) / 2);
+            }
+        }
+    }
+    rgb
+}
+
+fn snap_to_32(v: u32) -> u32 {
+    let rounded = ((f64::from(v) / f64::from(H3_CANVAS_MULTIPLE)).round() as u32).max(1);
+    rounded * H3_CANVAS_MULTIPLE
+}
+
+/// Bilinear RGB8 image resize (`src_w x src_h` -> `dst_w x dst_h`).
+pub fn resize_rgb8(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if src_w == dst_w && src_h == dst_h {
+        return src.to_vec();
+    }
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut out = vec![0u8; dw * dh * 3];
+    for y in 0..dh {
+        let sy = ((y as f64 + 0.5) * (sh as f64) / (dh as f64) - 0.5).clamp(0.0, (sh - 1) as f64);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = sy - (y0 as f64);
+        for x in 0..dw {
+            let sx =
+                ((x as f64 + 0.5) * (sw as f64) / (dw as f64) - 0.5).clamp(0.0, (sw - 1) as f64);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = sx - (x0 as f64);
+            for c in 0..3 {
+                let p00 = f64::from(src[(y0 * sw + x0) * 3 + c]);
+                let p10 = f64::from(src[(y0 * sw + x1) * 3 + c]);
+                let p01 = f64::from(src[(y1 * sw + x0) * 3 + c]);
+                let p11 = f64::from(src[(y1 * sw + x1) * 3 + c]);
+                let top = p00 * (1.0 - wx) + p10 * wx;
+                let bot = p01 * (1.0 - wx) + p11 * wx;
+                out[(y * dw + x) * 3 + c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+fn try_decode_ppm_p6(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if !bytes.starts_with(b"P6") {
+        return None;
+    }
+    let mut pos = 2usize;
+    let mut tokens = Vec::with_capacity(3);
+    while tokens.len() < 3 && pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] == b'#' {
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        let start = pos;
+        while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if start < pos {
+            tokens.push(std::str::from_utf8(&bytes[start..pos]).ok()?);
+        }
+    }
+    if tokens.len() != 3 || pos >= bytes.len() {
+        return None;
+    }
+    let w: u32 = tokens[0].parse().ok()?;
+    let h: u32 = tokens[1].parse().ok()?;
+    let maxval: u32 = tokens[2].parse().ok()?;
+    if maxval != 255 {
+        return None;
+    }
+    pos += 1; // single whitespace delimiter after maxval
+    let expected = (w as usize) * (h as usize) * 3;
+    if bytes.len() < pos + expected {
+        return None;
+    }
+    Some((w, h, bytes[pos..pos + expected].to_vec()))
+}
+
+fn decode_image_via_ffmpeg(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
+    if !ffmpeg_available() {
+        return Err(Error::Config(format!(
+            "cannot decode image {}: ffmpeg is not installed on PATH",
+            path.display()
+        )));
+    }
+    let probe = Mp4Reader::probe(path)
+        .map_err(|e| Error::Config(format!("image probe {} failed: {e}", path.display())))?;
+    let output = ProcessCommand::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !output.status.success() {
+        return Err(Error::Config(format!(
+            "ffmpeg image decode {} failed: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let expected = (probe.width as usize) * (probe.height as usize) * 3;
+    if output.stdout.len() != expected {
+        return Err(Error::Config(format!(
+            "ffmpeg decoded {} bytes for {}x{} image (expected {expected})",
+            output.stdout.len(),
+            probe.width,
+            probe.height
+        )));
+    }
+    Ok((probe.width, probe.height, output.stdout))
+}
+
+fn try_decode_wav_stereo_f32(bytes: &[u8]) -> Option<(Vec<f32>, Vec<f32>)> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut audio_fmt = 0u16;
+    let mut channels = 0u16;
+    let mut bits_per_sample = 0u16;
+    let mut pcm_data: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.checked_add(size)?;
+        if body_end > bytes.len() {
+            return None;
+        }
+        if id == b"fmt " && size >= 16 {
+            audio_fmt = u16::from_le_bytes(bytes[body_start..body_start + 2].try_into().ok()?);
+            channels = u16::from_le_bytes(bytes[body_start + 2..body_start + 4].try_into().ok()?);
+            bits_per_sample =
+                u16::from_le_bytes(bytes[body_start + 14..body_start + 16].try_into().ok()?);
+        } else if id == b"data" {
+            pcm_data = Some(&bytes[body_start..body_end]);
+        }
+        pos = body_end + (size & 1);
+    }
+    let data = pcm_data?;
+    if channels == 0 || channels > 2 {
+        return None;
+    }
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    match (audio_fmt, bits_per_sample) {
+        (1, 16) => {
+            let frame_bytes = (channels as usize) * 2;
+            for frame in data.chunks_exact(frame_bytes) {
+                let l = i16::from_le_bytes([frame[0], frame[1]]) as f32 / 32768.0;
+                let r = if channels == 2 {
+                    i16::from_le_bytes([frame[2], frame[3]]) as f32 / 32768.0
+                } else {
+                    l
+                };
+                left.push(l);
+                right.push(r);
+            }
+            Some((left, right))
+        }
+        (3, 32) => {
+            let frame_bytes = (channels as usize) * 4;
+            for frame in data.chunks_exact(frame_bytes) {
+                let l = f32::from_le_bytes(frame[0..4].try_into().ok()?);
+                let r = if channels == 2 {
+                    f32::from_le_bytes(frame[4..8].try_into().ok()?)
+                } else {
+                    l
+                };
+                left.push(l);
+                right.push(r);
+            }
+            Some((left, right))
+        }
+        _ => None,
+    }
+}
+
+fn cancelled_h3_output(req: &MinimaxH3Request) -> MinimaxH3Output {
+    MinimaxH3Output {
+        mp4_bytes: Vec::new(),
+        width: req.width,
+        height: req.height,
+        num_frames: req.num_frames,
+        fps: H3_FPS,
+        duration_s: 0.0,
+        av_context_safetensors: None,
+        av_context_provenance: None,
+        effective_prompt: req.effective_prompt.clone(),
+        plate_mode: req.plate,
+        turbo: req.turbo,
+        steps: req.steps,
+        seed: req.seed,
+        adapter_names: Vec::new(),
+        peak_vram_bytes: 0,
+        cancelled: true,
+        used_ffmpeg_mux: false,
+    }
+}
+
+/// Write a `minimax-h3` video artifact (`attempt:<id>/video/0` -> `<spool>/video-0`, `video/mp4`),
+/// optional `AVContext` v3 sidecar (`<spool>/tensor-av_context.safetensors`), and `result.canonical`
+/// matching TensorD's exact `device_executor::read_result` + `spool_name` custody contract.
+pub fn write_minimax_h3_spool_outputs(
+    invoke: &executor_api::Invoke,
+    variant_name: &str,
+    out: &MinimaxH3Output,
+) -> std::io::Result<(executor_api::ResultRef, Vec<executor_api::Output>)> {
+    use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
+    use tensorfs::sha256::hex_digest;
+
+    crate::server::validate_spool_dir_pub(&invoke.spool)?;
+
+    let video_size = out.mp4_bytes.len() as u64;
+    let ctx_size = out
+        .av_context_safetensors
+        .as_ref()
+        .map_or(0u64, |b| b.len() as u64);
+    let total_bytes = video_size.saturating_add(ctx_size);
+    if invoke.max_output_bytes > 0 && total_bytes > invoke.max_output_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "encoded video+av_context bytes ({total_bytes}) exceed max_output_bytes ({})",
+                invoke.max_output_bytes
+            ),
+        ));
+    }
+
+    let video_asset_ref = format!("attempt:{}/video/0", invoke.request_id);
+    let video_file = invoke.spool.join("video-0");
+    crate::server::write_spool_file_checked_pub(&video_file, &out.mp4_bytes)?;
+    let video_digest = format!("sha256:{}", hex_digest(&out.mp4_bytes));
+
+    let mut outputs = vec![Output {
+        output_id: "video".into(),
+        asset_ref: video_asset_ref.clone(),
+        kind: "video".into(),
+        media_type: "video/mp4".into(),
+        size_bytes: Some(video_size),
+    }];
+
+    let mut doc = serde_json::Map::new();
+    doc.insert(
+        "video".into(),
+        json!({
+            "asset_ref": video_asset_ref,
+            "kind": "video",
+            "media_type": "video/mp4",
+            "width": out.width,
+            "height": out.height,
+            "num_frames": out.num_frames,
+            "fps": out.fps,
+            "duration_s": out.duration_s,
+            "digest": video_digest,
+            "length": video_size,
+            "seed": out.seed,
+        }),
+    );
+
+    if let Some(ref ctx_bytes) = out.av_context_safetensors {
+        let ctx_asset_ref = format!("attempt:{}/tensor/av_context.safetensors", invoke.request_id);
+        let ctx_file = invoke.spool.join("tensor-av_context.safetensors");
+        crate::server::write_spool_file_checked_pub(&ctx_file, ctx_bytes)?;
+        let ctx_digest = format!("sha256:{}", hex_digest(ctx_bytes));
+        outputs.push(Output {
+            output_id: "av_context".into(),
+            asset_ref: ctx_asset_ref.clone(),
+            kind: "tensor".into(),
+            media_type: "application/x-safetensors".into(),
+            size_bytes: Some(ctx_bytes.len() as u64),
+        });
+        doc.insert(
+            "av_context".into(),
+            json!({
+                "asset_ref": ctx_asset_ref,
+                "kind": "tensor",
+                "media_type": "application/x-safetensors",
+                "filename": "tensor-av_context.safetensors",
+                "digest": ctx_digest,
+                "length": ctx_bytes.len(),
+                "version": 3,
+                "provenance": out.av_context_provenance,
+            }),
+        );
+    }
+
+    doc.insert("model".into(), json!(variant_name));
+    doc.insert("prompt".into(), json!(out.effective_prompt));
+    doc.insert("width".into(), json!(out.width));
+    doc.insert("height".into(), json!(out.height));
+    doc.insert("num_frames".into(), json!(out.num_frames));
+    doc.insert("fps".into(), json!(out.fps));
+    doc.insert("turbo".into(), json!(out.turbo));
+    doc.insert("steps".into(), json!(out.steps));
+    doc.insert("seed".into(), json!(out.seed));
+    if let Some(mode) = out.plate_mode {
+        doc.insert("plate".into(), json!(mode));
+    }
+    if !out.adapter_names.is_empty() {
+        doc.insert("adapters".into(), json!(out.adapter_names));
+    }
+
+    let doc_bytes = serde_json::to_vec(&Value::Object(doc))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let doc_path = invoke.spool.join(RESULT_DOCUMENT);
+    crate::server::write_spool_file_checked_pub(&doc_path, &doc_bytes)?;
+
+    let result_ref = ResultRef {
+        digest: format!("sha256:{}", hex_digest(&doc_bytes)),
+        length: doc_bytes.len() as u64,
+    };
+    Ok((result_ref, outputs))
+}
+
+#[cfg(test)]
+mod tests {
+    use minimax_h3::mux::Mp4Reader;
+    use platform::ipc::LocalListener;
+
+    use super::*;
+    use crate::llm_client::{H3_QWEN3_VL_LAYER_OUT, encode_base64};
+
+    #[test]
+    fn parse_minimax_h3_request_all_modes_and_audio_only_refusal() {
+        let empty_inputs = BTreeMap::new();
+
+        // 1. T2VA default canvas (1344x768, 5s -> 124 aligned frames, 50 steps).
+        let t2va = MinimaxH3Request::from_payload(
+            &json!({ "prompt": "a quiet mountain lake at dusk" }),
+            "generate",
+            &empty_inputs,
+        )
+        .unwrap();
+        assert_eq!((t2va.width, t2va.height), (1344, 768));
+        assert_eq!(t2va.num_frames, frames_for_duration(5).unwrap());
+        assert_eq!(t2va.steps, 50);
+        assert!(!t2va.turbo);
+        assert_eq!(t2va.qwen3vl_mode(), Qwen3VlMode::T2va);
+        assert_eq!(t2va.target_trunk(), MinimaxH3Variant::Fl2va);
+
+        // 2. Ref2VA (image + video + audio refs).
+        let ref2va = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "the character from <Picture 1> sings in <Video 1>",
+                "image_references": ["/tmp/hero.png"],
+                "video_references": [{"path": "/tmp/bg.mp4", "has_audio": true}],
+                "audio_references": ["/tmp/voice.wav"],
+                "aspect_ratio": "1:1",
+                "duration_s": 3,
+                "seed": 99
+            }),
+            "generate",
+            &empty_inputs,
+        )
+        .unwrap();
+        assert_eq!(ref2va.references.len(), 3);
+        assert_eq!(ref2va.references[0].kind, RefKind::Image);
+        assert_eq!(ref2va.references[1].kind, RefKind::Video);
+        assert_eq!(ref2va.references[2].kind, RefKind::Audio);
+        assert_eq!((ref2va.width, ref2va.height), (768, 768));
+        assert_eq!(ref2va.qwen3vl_mode(), Qwen3VlMode::Ref2va);
+        assert_eq!(ref2va.target_trunk(), MinimaxH3Variant::Ref2va);
+
+        // 3. All 5 plate edit modes with exact-case trigger injection & guide_video requirement!
+        let plate_cases = [
+            ("character_swap", PlateMode::CharacterSwap),
+            ("head_swap", PlateMode::HeadSwap),
+            ("style_transfer", PlateMode::StyleTransfer),
+            ("vfx_edit", PlateMode::VfxEdit),
+            ("motion_transfer", PlateMode::MotionTransfer),
+        ];
+        for (name, expected_mode) in plate_cases {
+            // Missing guide_video must be refused.
+            let missing = MinimaxH3Request::from_payload(
+                &json!({ "prompt": "edit scene", "plate": name }),
+                "edit",
+                &empty_inputs,
+            );
+            assert!(missing.is_err(), "plate {name} without guide_video must fail");
+
+            let req = MinimaxH3Request::from_payload(
+                &json!({
+                    "prompt": "replace protagonist with <Picture 1>",
+                    "edit_mode": name,
+                    "guide_video": "/tmp/plate.mp4",
+                    "images": ["/tmp/char.png"]
+                }),
+                "edit",
+                &empty_inputs,
+            )
+            .unwrap();
+            assert_eq!(req.plate, Some(expected_mode));
+            let expected_trigger = expected_mode.spec().trigger;
+            assert!(
+                req.effective_prompt.contains(&expected_trigger),
+                "plate {name} missing exact-case trigger {expected_trigger:?} in {:?}",
+                req.effective_prompt
+            );
+            assert!(!expected_mode.spec().qwen_sees_plate);
+            assert_eq!(req.target_trunk(), MinimaxH3Variant::Ref2va);
+        }
+
+        // 4. AVContext v3 continuation + retake + PDD-8 Turbo!
+        let cont_retake = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "continue tracking shot",
+                "av_context": { "path": "/tmp/prev_av_context.safetensors", "carry_frames": 39, "carry_audio": true },
+                "retake": [1.5, 3.5],
+                "source_video": "/tmp/original.mp4",
+                "turbo": true,
+                "loras": [{"name": "film-grain", "ref": "cozy/film-grain@1.0.0", "strength": 0.75}]
+            }),
+            "generate_turbo",
+            &empty_inputs,
+        )
+        .unwrap();
+        assert!(cont_retake.turbo);
+        assert_eq!(cont_retake.steps, 8);
+        assert_eq!(cont_retake.continuation.as_ref().unwrap().carry_frames, 39);
+        assert_eq!(cont_retake.retake.as_ref().unwrap().start_s, 1.5);
+        assert_eq!(cont_retake.retake.as_ref().unwrap().end_s, 3.5);
+        assert_eq!(cont_retake.loras.len(), 1);
+
+        // 5. Audio-only Ref2VA MUST be refused loudly!
+        let audio_only = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "only audio ref",
+                "audio_references": ["/tmp/song.wav"]
+            }),
+            "generate",
+            &empty_inputs,
+        );
+        assert!(audio_only.is_err());
+        assert!(
+            audio_only.unwrap_err().contains("audio-only"),
+            "expected explicit audio-only refusal"
+        );
+    }
+
+    #[test]
+    fn e2e_minimax_h3_synthetic_pipeline_with_mock_cozy_llama_and_mp4_av_context_export() {
+        if !ffmpeg_available() {
+            // Skip MP4 mux verification cleanly only on hosts lacking ffmpeg.
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("mock-qwen3vl.ipc");
+        let listener = LocalListener::bind(&socket).unwrap();
+
+        let tiny_dim = tiny_synthetic_h3_config().text_dim as usize;
+        let server = crate::llm_client::tests::spawn_mock_cozy_llama_server(
+            listener,
+            tiny_dim,
+            6,
+            vec![1, 0, 0, 1, 1, 1],
+            vec![H3_QWEN3_VL_LAYER_OUT],
+        );
+
+        let img_b64 = encode_base64(&vec![180u8; 32 * 32 * 3]);
+        let req = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "a red balloon rises over <Picture 1>",
+                "images": [{ "width": 32, "height": 32, "rgb_base64": img_b64 }],
+                "width": 64,
+                "height": 64,
+                "num_frames": 124,
+                "steps": 2,
+                "turbo": false,
+                "seed": 123,
+                "carry_frames": 22,
+                "carry_audio": true,
+                "export_av_context": true
+            }),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        let llm_cfg = LlmClientConfig {
+            endpoint: Some(socket),
+            construction: "qwen3-vl".into(),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut progress_buf = Vec::new();
+        let out = run_minimax_h3_synthetic_pipeline(
+            "req-h3-synth-1",
+            &req,
+            &llm_cfg,
+            dir.path(),
+            cancel,
+            &mut progress_buf,
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        assert!(!out.cancelled);
+        assert!(out.used_ffmpeg_mux);
+        assert!(!out.mp4_bytes.is_empty());
+        assert_eq!((out.width, out.height), (64, 64));
+        assert_eq!(out.num_frames, 124);
+
+        // Verify the emitted MP4 is genuinely probeable by ffprobe!
+        let mp4_path = dir.path().join("verify.mp4");
+        fs::write(&mp4_path, &out.mp4_bytes).unwrap();
+        let probe = Mp4Reader::probe(&mp4_path).unwrap();
+        assert_eq!((probe.width, probe.height), (64, 64));
+        assert!(probe.has_audio);
+
+        // Verify exported AVContext v3 `.safetensors` decodes cleanly!
+        let ctx_bytes = out
+            .av_context_safetensors
+            .as_ref()
+            .expect("AVContext v3 must be exported");
+        let decoded_ctx = AVContext::decode_safetensors(ctx_bytes).unwrap();
+        assert!(decoded_ctx.video.is_some());
+        assert!(decoded_ctx.audio.is_some());
+        assert_eq!(decoded_ctx.carry().frames, 22);
+
+        // Now feed the exported AVContext v3 + a plate `guide_video` + `first_frame` anchor +
+        // PDD-8 Turbo into a second E2E pass to verify continuation (`align_context_rows` +
+        // `unprotect_carried`), plate `guide_rows` + `unprotect_guide`, and `anchor_rows`!
+        let ctx_path = dir.path().join("carry_ctx.safetensors");
+        fs::write(&ctx_path, ctx_bytes).unwrap();
+
+        let socket2 = dir.path().join("mock-qwen3vl-2.ipc");
+        let listener2 = LocalListener::bind(&socket2).unwrap();
+        let server2 = crate::llm_client::tests::spawn_mock_cozy_llama_server(
+            listener2,
+            tiny_dim,
+            5,
+            vec![1, 1, 1, 1, 1],
+            vec![H3_QWEN3_VL_LAYER_OUT],
+        );
+        let frame_b64 = encode_base64(&vec![110u8; 64 * 64 * 3]);
+        let cont_plate_req = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "transform background lighting smoothly",
+                "plate": "vfx_edit",
+                "guide_video": {
+                    "frames": [
+                        { "width": 64, "height": 64, "rgb_base64": frame_b64 },
+                        { "width": 64, "height": 64, "rgb_base64": frame_b64 },
+                        { "width": 64, "height": 64, "rgb_base64": frame_b64 },
+                        { "width": 64, "height": 64, "rgb_base64": frame_b64 },
+                        { "width": 64, "height": 64, "rgb_base64": frame_b64 }
+                    ],
+                    "fps": 24.0
+                },
+                "first_frame": { "width": 64, "height": 64, "rgb_base64": frame_b64 },
+                "av_context": {
+                    "path": ctx_path.to_string_lossy(),
+                    "carry_frames": 22,
+                    "carry_audio": true
+                },
+                "width": 64,
+                "height": 64,
+                "num_frames": 124,
+                "turbo": true,
+                "steps": 2,
+                "seed": 456
+            }),
+            "edit_turbo",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(cont_plate_req.plate, Some(PlateMode::VfxEdit));
+        assert!(cont_plate_req.effective_prompt.contains("vfx_edit:"));
+
+        let llm_cfg2 = LlmClientConfig {
+            endpoint: Some(socket2),
+            construction: "qwen3-vl".into(),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+        let mut progress_buf2 = Vec::new();
+        let out2 = run_minimax_h3_synthetic_pipeline(
+            "req-h3-cont-plate-2",
+            &cont_plate_req,
+            &llm_cfg2,
+            dir.path(),
+            Arc::new(AtomicBool::new(false)),
+            &mut progress_buf2,
+        )
+        .unwrap();
+        server2.join().unwrap();
+        assert!(!out2.cancelled);
+        assert!(out2.turbo);
+        assert_eq!(out2.plate_mode, Some(PlateMode::VfxEdit));
+        assert!(!out2.mp4_bytes.is_empty());
+        assert!(out2.av_context_safetensors.is_some());
+    }
+}

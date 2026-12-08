@@ -30,6 +30,14 @@ use tensorfs::sha256::hex_digest;
 use tensorfs::store::{Checkpoint, Store};
 
 use crate::dispatch::resolve_architecture;
+#[cfg(feature = "cuda")]
+use crate::flux2_app;
+use crate::flux2_app::parse_flux2_precomputed_path;
+use crate::llm_client::LlmClientConfig;
+use crate::minimax_h3_app::{
+    MinimaxH3Request, run_minimax_h3_synthetic_pipeline, write_minimax_h3_spool_outputs,
+};
+use crate::sdxl_app::SdxlRequestExtras;
 use strassen::graph::{
     BlockStreamSchedule, ScheduleVerification, VmmBudget, build_block_stream_schedule,
     verify_schedule,
@@ -52,9 +60,13 @@ pub struct ServerConfig {
     pub root: Option<PathBuf>,
     pub sidecar_path: Option<PathBuf>,
     /// Explicit opt-in deterministic CPU smoke/contract mode for testing the full
-    /// `Load -> PrepareRequest -> Invoke -> Progress -> PNG + result.canonical + ResultRef`
+    /// `Load -> PrepareRequest -> Invoke -> Progress -> PNG/MP4 + result.canonical + ResultRef`
     /// wire contract without a CUDA GPU. Defaults to `false` so production never fakes GPU runs.
     pub cpu_smoke_mode: bool,
+    /// `cozy-llama` IPC client & precomputed hidden-state override configuration (`minimax-h3`,
+    /// `flux-2`). Refuses silent fallback to random embeddings unless `allow_synthetic_fallback`
+    /// is explicitly set.
+    pub llm_client: LlmClientConfig,
 }
 
 impl Default for ServerConfig {
@@ -66,6 +78,7 @@ impl Default for ServerConfig {
             root: None,
             sidecar_path: None,
             cpu_smoke_mode: false,
+            llm_client: LlmClientConfig::default(),
         }
     }
 }
@@ -115,11 +128,11 @@ struct LoadedSlot {
 }
 
 #[cfg(feature = "cuda")]
-struct WarmFlux2Runner {
-    width: u32,
-    height: u32,
-    txt_tokens: usize,
-    runner: flux_2::runner::gpu::Flux2GpuRunner,
+pub(crate) struct WarmFlux2Runner {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) txt_tokens: usize,
+    pub(crate) runner: flux_2::runner::gpu::Flux2GpuRunner,
 }
 
 struct LoadedConstruction {
@@ -129,7 +142,11 @@ struct LoadedConstruction {
     primary_checkpoint: Arc<Checkpoint>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     vae_checkpoint: Option<Arc<Checkpoint>>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    audio_vae_checkpoint: Option<Arc<Checkpoint>>,
     tokenizer: Option<Arc<Tokenizer>>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    tokenizer_2: Option<Arc<Tokenizer>>,
     #[allow(dead_code)]
     slots: BTreeMap<String, LoadedSlot>,
     warm_level: Option<Level>,
@@ -141,17 +158,17 @@ struct LoadedConstruction {
 
 /// Normalized image-generation parameters validated during `PrepareRequest`.
 #[derive(Debug, Clone)]
-struct GenerationParams {
-    prompt: String,
-    negative_prompt: String,
-    width: u32,
-    height: u32,
-    steps: usize,
-    guidance_scale: f32,
-    seed: u64,
-    num_images: u32,
-    turbo: bool,
-    aspect_ratio: Option<String>,
+pub(crate) struct GenerationParams {
+    pub(crate) prompt: String,
+    pub(crate) negative_prompt: String,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) steps: usize,
+    pub(crate) guidance_scale: f32,
+    pub(crate) seed: u64,
+    pub(crate) num_images: u32,
+    pub(crate) turbo: bool,
+    pub(crate) aspect_ratio: Option<String>,
 }
 
 struct PreparedCall {
@@ -161,14 +178,17 @@ struct PreparedCall {
     timesteps: Vec<f64>,
     prompt_tokens: Option<EncodedSequence>,
     negative_tokens: Option<EncodedSequence>,
+    minimax_h3: Option<MinimaxH3Request>,
+    sdxl_extras: SdxlRequestExtras,
+    precomputed_hidden_states: Option<PathBuf>,
     cancelled: Arc<AtomicBool>,
 }
 
-struct GeneratedImage {
-    png_bytes: Vec<u8>,
-    width: u32,
-    height: u32,
-    seed: u64,
+pub(crate) struct GeneratedImage {
+    pub(crate) png_bytes: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) seed: u64,
 }
 
 struct ExecutionOutcome {
@@ -229,7 +249,7 @@ impl ExecutorSession {
 
     /// Process a single decoded `executor_api::Command`, emitting live `Event::Progress` frames
     /// to `writer` during `Invoke`.
-    pub fn handle_command_with_writer<W: Write>(
+    pub fn handle_command_with_writer<W: Write + Send>(
         &mut self,
         cmd: Command,
         writer: &mut W,
@@ -367,7 +387,9 @@ impl ExecutorSession {
         let mut slots = BTreeMap::new();
         let mut primary: Option<(Arc<Checkpoint>, Box<dyn DitArchitecture>)> = None;
         let mut vae_checkpoint: Option<Arc<Checkpoint>> = None;
+        let mut audio_vae_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut tokenizer: Option<Arc<Tokenizer>> = None;
+        let mut tokenizer_2: Option<Arc<Tokenizer>> = None;
         let mut first_arch_err: Option<Error> = None;
 
         for (idx, binding) in bindings.iter().enumerate() {
@@ -377,13 +399,24 @@ impl ExecutorSession {
             };
 
             let slot_name = binding_slot_name(binding, idx);
-            if vae_checkpoint.is_none() && ck.header().component("vae").is_some() {
+            if vae_checkpoint.is_none()
+                && (ck.header().component("vae").is_some()
+                    || ck.header().component("video_vae").is_some())
+            {
                 vae_checkpoint = Some(Arc::clone(&ck));
+            }
+            if audio_vae_checkpoint.is_none() && ck.header().component("audio_vae").is_some() {
+                audio_vae_checkpoint = Some(Arc::clone(&ck));
             }
             if tokenizer.is_none()
                 && let Some(tok) = load_tokenizer_from_checkpoint(&ck, binding)
             {
                 tokenizer = Some(Arc::new(tok));
+            }
+            if tokenizer_2.is_none()
+                && let Some(tok2) = load_second_tokenizer_from_checkpoint(&ck, binding)
+            {
+                tokenizer_2 = Some(Arc::new(tok2));
             }
 
             if primary.is_none() {
@@ -423,7 +456,17 @@ impl ExecutorSession {
             Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
         };
 
-        let default_geom = DenoiseGeometry::image_1024();
+        let default_geom = match arch.family() {
+            ModelFamily::MinimaxH3 => DenoiseGeometry {
+                width: minimax_h3::H3_DEFAULT_WIDTH,
+                height: minimax_h3::H3_DEFAULT_HEIGHT,
+                frames: minimax_h3::H3_MIN_FRAMES,
+                batch: 1,
+                text_tokens: 128,
+                reference_tokens: 0,
+            },
+            _ => DenoiseGeometry::image_1024(),
+        };
         let act_bytes = arch.estimate_activation_bytes(&default_geom);
         let budget = match VmmBudget::new(
             self.vram_budget_bytes,
@@ -467,7 +510,9 @@ impl ExecutorSession {
                 weights,
                 primary_checkpoint,
                 vae_checkpoint,
+                audio_vae_checkpoint,
                 tokenizer,
+                tokenizer_2,
                 slots,
                 warm_level: None,
                 default_schedule: schedule,
@@ -520,21 +565,138 @@ impl ExecutorSession {
 
         let family = loaded.arch.family();
         let variant = loaded.arch.variant_name();
-        let params = match parse_generation_params(&prep.payload.0, &prep.entrypoint, family, &variant) {
-            Ok(p) => p,
-            Err(detail) => {
-                return Frame {
-                    reply: "prepare_request".into(),
-                    ok: false,
-                    request_id: prep.request_id,
-                    code: "invalid_request".into(),
-                    detail,
-                    terminal: "refused".into(),
-                    origin: "request".into(),
-                    ..Frame::default()
-                };
+
+        if family == ModelFamily::MinimaxH3 {
+            let h3_req = match MinimaxH3Request::from_payload(
+                &prep.payload.0,
+                &prep.entrypoint,
+                &BTreeMap::new(),
+            ) {
+                Ok(r) => r,
+                Err(detail) => {
+                    return Frame {
+                        reply: "prepare_request".into(),
+                        ok: false,
+                        request_id: prep.request_id,
+                        code: "invalid_request".into(),
+                        detail,
+                        terminal: "refused".into(),
+                        origin: "request".into(),
+                        ..Frame::default()
+                    };
+                }
+            };
+            let geometry = DenoiseGeometry {
+                width: h3_req.width,
+                height: h3_req.height,
+                frames: h3_req.num_frames,
+                batch: 1,
+                text_tokens: 128,
+                reference_tokens: h3_req.references.len() as u32,
+            };
+            let timesteps = loaded
+                .arch
+                .default_schedule(&geometry, h3_req.steps, h3_req.turbo);
+            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
+            let mut features = h3_req.summary_features();
+            features.insert("block_count".into(), Value::from(loaded.weights.blocks.len()));
+            if let Ok(mode) = serde_json::to_value(loaded.default_schedule.mode) {
+                features.insert("residency_mode".into(), mode);
             }
+            let params = GenerationParams {
+                prompt: h3_req.effective_prompt.clone(),
+                negative_prompt: String::new(),
+                width: h3_req.width,
+                height: h3_req.height,
+                steps: h3_req.steps,
+                guidance_scale: 1.0,
+                seed: h3_req.seed,
+                num_images: 1,
+                turbo: h3_req.turbo,
+                aspect_ratio: h3_req.aspect_ratio.clone(),
+            };
+            self.prepared.insert(
+                prep.request_id.clone(),
+                PreparedCall {
+                    construction: prep.construction,
+                    params,
+                    geometry,
+                    timesteps,
+                    prompt_tokens: None,
+                    negative_tokens: None,
+                    minimax_h3: Some(h3_req),
+                    sdxl_extras: SdxlRequestExtras::default(),
+                    precomputed_hidden_states: None,
+                    cancelled,
+                },
+            );
+            return Frame {
+                reply: "prepare_request".into(),
+                ok: true,
+                request_id: prep.request_id,
+                outcome: Some(Outcome {
+                    terminal: "succeeded".into(),
+                    origin: String::new(),
+                    code: String::new(),
+                    message: String::new(),
+                    traceback: String::new(),
+                }),
+                features,
+                ..Frame::default()
+            };
+        }
+
+        let sdxl_extras = if family == ModelFamily::Sdxl {
+            match SdxlRequestExtras::from_payload(&prep.payload.0, &BTreeMap::new()) {
+                Ok(ex) => ex,
+                Err(detail) => {
+                    return Frame {
+                        reply: "prepare_request".into(),
+                        ok: false,
+                        request_id: prep.request_id,
+                        code: "invalid_request".into(),
+                        detail,
+                        terminal: "refused".into(),
+                        origin: "request".into(),
+                        ..Frame::default()
+                    };
+                }
+            }
+        } else {
+            SdxlRequestExtras::default()
         };
+        let precomputed_hidden_states = if family == ModelFamily::Flux2 {
+            parse_flux2_precomputed_path(&prep.payload.0)
+        } else {
+            None
+        };
+
+        let mut params =
+            match parse_generation_params(&prep.payload.0, &prep.entrypoint, family, &variant) {
+                Ok(p) => p,
+                Err(detail) => {
+                    return Frame {
+                        reply: "prepare_request".into(),
+                        ok: false,
+                        request_id: prep.request_id,
+                        code: "invalid_request".into(),
+                        detail,
+                        terminal: "refused".into(),
+                        origin: "request".into(),
+                        ..Frame::default()
+                    };
+                }
+            };
+        if family == ModelFamily::Sdxl
+            && prep
+                .payload
+                .0
+                .as_object()
+                .is_none_or(|o| o.get("steps").is_none() && o.get("num_inference_steps").is_none())
+            && !params.turbo
+        {
+            params.steps = sdxl_extras.scheduler.default_steps();
+        }
         if matches!(output_schema, OutputSchema::Single(_)) && params.num_images > 1 {
             return Frame {
                 reply: "prepare_request".into(),
@@ -606,6 +768,13 @@ impl ExecutorSession {
             features.insert("residency_mode".into(), mode);
         }
 
+        if family == ModelFamily::Sdxl {
+            features.insert("scheduler".into(), Value::from(sdxl_extras.scheduler.as_str()));
+            if sdxl_extras.init_image.is_some() {
+                features.insert("img2img".into(), Value::from(true));
+                features.insert("strength".into(), Value::from(sdxl_extras.strength));
+            }
+        }
         self.prepared.insert(
             prep.request_id.clone(),
             PreparedCall {
@@ -615,6 +784,9 @@ impl ExecutorSession {
                 timesteps,
                 prompt_tokens,
                 negative_tokens,
+                minimax_h3: None,
+                sdxl_extras,
+                precomputed_hidden_states,
                 cancelled,
             },
         );
@@ -680,7 +852,7 @@ impl ExecutorSession {
         }
     }
 
-    fn on_invoke<W: Write>(
+    fn on_invoke<W: Write + Send>(
         &mut self,
         invoke: executor_api::Invoke,
         writer: &mut W,
@@ -708,6 +880,7 @@ impl ExecutorSession {
         let cpu_smoke_mode = self.config.cpu_smoke_mode;
         let sidecar_override = self.config.sidecar_path.clone();
         let target_arch = self.config.target_arch;
+        let llm_client_cfg = self.config.llm_client.clone();
 
         let cancel_flag = prepared
             .as_ref()
@@ -724,13 +897,170 @@ impl ExecutorSession {
         let block_count = loaded.weights.blocks.len();
         let verified_peak_vram = loaded.verification.peak_total_vram_bytes;
 
-        let (params, timesteps, prompt_tokens, _negative_tokens, _geometry) = match prepared {
+        if family == ModelFamily::MinimaxH3 {
+            let h3_req = match prepared.and_then(|p| p.minimax_h3) {
+                Some(r) => r,
+                None => match MinimaxH3Request::from_payload(&json!({}), &invoke.entrypoint, &BTreeMap::new()) {
+                    Ok(r) => r,
+                    Err(detail) => {
+                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                        return Ok(refusal("invoke", "invalid_request", &detail));
+                    }
+                },
+            };
+            let work_dir = invoke
+                .scratch
+                .clone()
+                .unwrap_or_else(|| invoke.spool.join(".h3-work"));
+            let h3_res = if cpu_smoke_mode {
+                let mut smoke_llm = llm_client_cfg.clone();
+                if smoke_llm.endpoint.is_none() && smoke_llm.precomputed_safetensors.is_none() {
+                    smoke_llm.allow_synthetic_fallback = true;
+                }
+                run_minimax_h3_synthetic_pipeline(
+                    &invoke.request_id,
+                    &h3_req,
+                    &smoke_llm,
+                    &work_dir,
+                    Arc::clone(&cancel_flag),
+                    writer,
+                )
+                .map_err(map_strassen_invoke_err)
+            } else {
+                run_minimax_h3_gpu_dispatch(
+                    loaded,
+                    &invoke,
+                    &devices,
+                    vram_budget_bytes,
+                    target_arch,
+                    sidecar_override.as_deref(),
+                    &h3_req,
+                    &llm_client_cfg,
+                    &work_dir,
+                    Arc::clone(&cancel_flag),
+                    writer,
+                )
+            };
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            let _ = fs::remove_dir_all(&work_dir);
+
+            let h3_out = match h3_res {
+                Ok(out) => out,
+                Err(InvokeError::Io(io_err)) => return Err(io_err),
+                Err(InvokeError::CudaUnavailable(detail)) => {
+                    return Ok(Frame {
+                        reply: "invoke".into(),
+                        ok: true,
+                        request_id: invoke.request_id,
+                        quiescent: true,
+                        outcome: Some(Outcome {
+                            terminal: "refused".into(),
+                            origin: "runtime".into(),
+                            code: "cuda_kernels_unavailable".into(),
+                            message: detail,
+                            traceback: String::new(),
+                        }),
+                        metrics: Some(Metrics {
+                            handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                            peak_vram_bytes: Some(verified_peak_vram as i64),
+                            ..Default::default()
+                        }),
+                        ..Frame::default()
+                    });
+                }
+                Err(InvokeError::ExecutionFailed(msg)) => {
+                    return Ok(Frame {
+                        reply: "invoke".into(),
+                        ok: true,
+                        request_id: invoke.request_id,
+                        quiescent: true,
+                        outcome: Some(Outcome {
+                            terminal: "failed".into(),
+                            origin: "runtime".into(),
+                            code: "execution_failed".into(),
+                            message: format!(
+                                "{variant_name} ({block_count} blocks) execution failed: {msg}"
+                            ),
+                            traceback: String::new(),
+                        }),
+                        metrics: Some(Metrics {
+                            handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                            ..Default::default()
+                        }),
+                        ..Frame::default()
+                    });
+                }
+            };
+
+            if h3_out.cancelled {
+                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+            }
+
+            return match write_minimax_h3_spool_outputs(&invoke, &variant_name, &h3_out) {
+                Ok((result_ref, outputs)) => Ok(Frame {
+                    reply: "invoke".into(),
+                    ok: true,
+                    request_id: invoke.request_id,
+                    quiescent: true,
+                    outcome: Some(Outcome {
+                        terminal: "succeeded".into(),
+                        origin: String::new(),
+                        code: String::new(),
+                        message: String::new(),
+                        traceback: String::new(),
+                    }),
+                    result_ref: Some(result_ref),
+                    outputs,
+                    max_output_bytes: (invoke.max_output_bytes > 0)
+                        .then_some(invoke.max_output_bytes),
+                    metrics: Some(Metrics {
+                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                        peak_vram_bytes: Some(
+                            h3_out.peak_vram_bytes.max(verified_peak_vram) as i64
+                        ),
+                        gpu_count: Some(u32::from(!cpu_smoke_mode && !devices.is_empty())),
+                        ..Default::default()
+                    }),
+                    ..Frame::default()
+                }),
+                Err(err) => Ok(Frame {
+                    reply: "invoke".into(),
+                    ok: true,
+                    request_id: invoke.request_id,
+                    quiescent: true,
+                    outcome: Some(Outcome {
+                        terminal: "failed".into(),
+                        origin: "runtime".into(),
+                        code: "output_write_failed".into(),
+                        message: err.to_string(),
+                        traceback: String::new(),
+                    }),
+                    metrics: Some(Metrics {
+                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                        ..Default::default()
+                    }),
+                    ..Frame::default()
+                }),
+            };
+        }
+
+        let (
+            params,
+            timesteps,
+            prompt_tokens,
+            _negative_tokens,
+            _geometry,
+            sdxl_extras,
+            precomputed_hidden_states,
+        ) = match prepared {
             Some(p) => (
                 p.params,
                 p.timesteps,
                 p.prompt_tokens,
                 p.negative_tokens,
                 p.geometry,
+                p.sdxl_extras,
+                p.precomputed_hidden_states,
             ),
             None => {
                 let default_params =
@@ -751,7 +1081,15 @@ impl ExecutorSession {
                 let ts = loaded
                     .arch
                     .default_schedule(&geom, default_params.steps, default_params.turbo);
-                (default_params, ts, None, None, geom)
+                (
+                    default_params,
+                    ts,
+                    None,
+                    None,
+                    geom,
+                    SdxlRequestExtras::default(),
+                    None,
+                )
             }
         };
 
@@ -800,7 +1138,9 @@ impl ExecutorSession {
                 target_arch,
                 sidecar_override.as_deref(),
                 &params,
-                prompt_tokens.as_ref(),
+                &sdxl_extras,
+                &llm_client_cfg,
+                precomputed_hidden_states.as_deref(),
                 &cancel_flag,
                 writer,
             )
@@ -979,6 +1319,93 @@ enum InvokeError {
     ExecutionFailed(String),
 }
 
+fn map_strassen_invoke_err(err: Error) -> InvokeError {
+    match err {
+        Error::Io(io_err) => InvokeError::Io(io_err),
+        other => InvokeError::ExecutionFailed(other.to_string()),
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+#[allow(clippy::too_many_arguments)]
+fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
+    loaded: &mut LoadedConstruction,
+    _invoke: &executor_api::Invoke,
+    _devices: &str,
+    _vram_budget_bytes: u64,
+    _target_arch: SmArch,
+    _sidecar_override: Option<&Path>,
+    _req: &MinimaxH3Request,
+    _llm_cfg: &LlmClientConfig,
+    _work_dir: &Path,
+    _cancel_flag: Arc<AtomicBool>,
+    _writer: &mut W,
+) -> std::result::Result<crate::minimax_h3_app::MinimaxH3Output, InvokeError> {
+    Err(InvokeError::CudaUnavailable(format!(
+        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
+        loaded.arch.variant_name(),
+        loaded.weights.blocks.len(),
+    )))
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
+    loaded: &mut LoadedConstruction,
+    invoke: &executor_api::Invoke,
+    devices: &str,
+    vram_budget_bytes: u64,
+    target_arch: SmArch,
+    sidecar_override: Option<&Path>,
+    req: &MinimaxH3Request,
+    llm_cfg: &LlmClientConfig,
+    work_dir: &Path,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> std::result::Result<crate::minimax_h3_app::MinimaxH3Output, InvokeError> {
+    let variant_name = loaded.arch.variant_name();
+    let block_count = loaded.weights.blocks.len();
+    let verified_peak = loaded.verification.peak_total_vram_bytes;
+
+    if devices.trim().is_empty() {
+        return Err(InvokeError::CudaUnavailable(format!(
+            "cozy-runtime GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) requires a CUDA device (Start.devices was empty)",
+        )));
+    }
+    let device_ordinal = parse_first_cuda_device(devices);
+    let Some(sidecar_path) = discover_sidecar_path(sidecar_override, target_arch) else {
+        return Err(InvokeError::CudaUnavailable(format!(
+            "cozy-runtime GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) requires precompiled strassen_kernels sidecar and live CUDA device",
+        )));
+    };
+    if let Err(err) = strassen::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(device_ordinal) {
+        return Err(InvokeError::CudaUnavailable(format!(
+            "cozy-runtime GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) requires live CUDA device {device_ordinal}: {err}",
+        )));
+    }
+
+    let checkpoints = crate::minimax_h3_app::MinimaxH3Checkpoints {
+        primary: Some(Arc::clone(&loaded.primary_checkpoint)),
+        video_vae: loaded.vae_checkpoint.clone(),
+        audio_vae: loaded.audio_vae_checkpoint.clone(),
+        pdd8_overlay_bytes: None,
+    };
+    crate::minimax_h3_app::run_minimax_h3_gpu_pipeline(
+        &invoke.request_id,
+        req,
+        &checkpoints,
+        device_ordinal,
+        vram_budget_bytes,
+        &sidecar_path,
+        llm_cfg,
+        None,
+        work_dir,
+        cancel_flag,
+        writer,
+    )
+    .map_err(map_strassen_invoke_err)
+}
+
 /// Emit one `Event::Progress` (`Kind::Progress`) frame over IPC and flush immediately.
 pub fn send_progress_frame<W: Write>(
     writer: &mut W,
@@ -1137,7 +1564,9 @@ fn run_gpu_pipeline<W: Write>(
     _target_arch: SmArch,
     _sidecar_override: Option<&Path>,
     _params: &GenerationParams,
-    _prompt_tokens: Option<&EncodedSequence>,
+    _sdxl_extras: &SdxlRequestExtras,
+    _llm_cfg: &LlmClientConfig,
+    _precomputed_override: Option<&Path>,
     _cancel_flag: &AtomicBool,
     _writer: &mut W,
 ) -> std::result::Result<ExecutionOutcome, InvokeError> {
@@ -1158,7 +1587,9 @@ fn run_gpu_pipeline<W: Write>(
     target_arch: SmArch,
     sidecar_override: Option<&Path>,
     params: &GenerationParams,
-    prompt_tokens: Option<&EncodedSequence>,
+    sdxl_extras: &SdxlRequestExtras,
+    llm_cfg: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
     cancel_flag: &AtomicBool,
     writer: &mut W,
 ) -> std::result::Result<ExecutionOutcome, InvokeError> {
@@ -1187,423 +1618,61 @@ fn run_gpu_pipeline<W: Write>(
     }
 
     match loaded.arch.family() {
-        ModelFamily::Flux2 => run_flux2_gpu_pipeline(
-            loaded,
-            invoke,
-            device_ordinal,
-            vram_budget_bytes,
-            &sidecar_path,
-            params,
-            prompt_tokens,
-            cancel_flag,
-            writer,
-        ),
-        ModelFamily::Sdxl => run_sdxl_gpu_pipeline(
-            loaded,
-            invoke,
-            device_ordinal,
-            vram_budget_bytes,
-            &sidecar_path,
-            params,
-            cancel_flag,
-            writer,
-        ),
+        ModelFamily::Flux2 => {
+            let (images, cancelled, peak_vram_bytes) = flux2_app::run_flux2_real_gpu_pipeline(
+                &invoke.request_id,
+                &variant_name,
+                Arc::clone(&loaded.primary_checkpoint),
+                loaded.vae_checkpoint.clone(),
+                &mut loaded.warm_flux2,
+                device_ordinal,
+                vram_budget_bytes,
+                &sidecar_path,
+                params,
+                llm_cfg,
+                precomputed_override,
+                cancel_flag,
+                writer,
+            )
+            .map_err(map_strassen_invoke_err)?;
+            Ok(ExecutionOutcome {
+                images,
+                cancelled,
+                peak_vram_bytes,
+            })
+        }
+        ModelFamily::Sdxl => {
+            let mut all_checkpoints = vec![Arc::clone(&loaded.primary_checkpoint)];
+            for slot in loaded.slots.values() {
+                all_checkpoints.push(Arc::clone(&slot.checkpoint));
+            }
+            let (images, cancelled, peak_vram_bytes) = crate::sdxl_app::run_sdxl_real_gpu_pipeline(
+                &invoke.request_id,
+                Arc::clone(&loaded.primary_checkpoint),
+                loaded.vae_checkpoint.clone(),
+                &all_checkpoints,
+                loaded.tokenizer.clone(),
+                loaded.tokenizer_2.clone(),
+                device_ordinal,
+                vram_budget_bytes,
+                &sidecar_path,
+                params,
+                sdxl_extras,
+                false,
+                cancel_flag,
+                writer,
+            )
+            .map_err(map_strassen_invoke_err)?;
+            Ok(ExecutionOutcome {
+                images,
+                cancelled,
+                peak_vram_bytes,
+            })
+        }
         other => Err(InvokeError::CudaUnavailable(format!(
             "live GPU invoke runner for {other:?} ({variant_name}) is not wired yet"
         ))),
     }
-}
-
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn run_flux2_gpu_pipeline<W: Write>(
-    loaded: &mut LoadedConstruction,
-    invoke: &executor_api::Invoke,
-    device: i32,
-    vram_budget_bytes: u64,
-    sidecar_path: &Path,
-    params: &GenerationParams,
-    prompt_tokens: Option<&EncodedSequence>,
-    cancel_flag: &AtomicBool,
-    writer: &mut W,
-) -> std::result::Result<ExecutionOutcome, InvokeError> {
-    use flux_2::runner::gpu::Flux2GpuRunner;
-    use flux_2::runner::{AttnBackend, BenchWeightLane, Flux2BenchConfig, Flux2BenchVariant};
-    use sdxl::vae::gpu::AutoencoderKlGpuDecoder;
-    use strassen::engine::{Engine, EngineConfig};
-
-    // Never silently fall back to synthetic random VAE weights on a real checkpoint.
-    let vae_source_ck: Arc<Checkpoint> = if let Some(ref vck) = loaded.vae_checkpoint {
-        Arc::clone(vck)
-    } else if loaded.primary_checkpoint.header().component("vae").is_some() {
-        Arc::clone(&loaded.primary_checkpoint)
-    } else {
-        return Err(InvokeError::ExecutionFailed(
-            "FLUX.2 checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models".into(),
-        ));
-    };
-
-    let num_images = params.num_images.max(1);
-    let txt_tokens = flux_2::FLUX2_MAX_TEXT_TOKENS;
-    let bench_variant = match loaded.arch.variant_name().as_str() {
-        "flux-2-klein-4b" => Flux2BenchVariant::Klein4B,
-        "flux-2-klein-9b" => Flux2BenchVariant::Klein9B,
-        _ => Flux2BenchVariant::Dev,
-    };
-
-    // Note: Prompt tokenization uses real `strassen::tokenizer` (`tokenizer.json`), while the
-    // live GPU text-encoder forward pass (Qwen3/Mistral via `cozy-llm` or `strassen`) is not
-    // wired yet; text conditioning currently uses deterministic prompt-hash+seed placeholder
-    // embeddings, and initial latent noise uses exact Box-Muller standard Gaussian `N(0, 1)`.
-    let prompt_seed_mix = fnv1a64(params.prompt.as_bytes())
-        ^ prompt_tokens.map_or(0, |seq| {
-            seq.input_ids
-                .iter()
-                .fold(0u64, |acc, &id| acc.wrapping_mul(131).wrapping_add(u64::from(id)))
-        });
-
-    let mut denoised_latents: Vec<(u64, Vec<f32>)> = Vec::with_capacity(num_images as usize);
-    let mut peak_vram_bytes = 0u64;
-    let mut actual_per_img_steps = params.steps.max(1) as u64;
-
-    // Phase 1: Denoise all batch images on the warm `Flux2GpuRunner` (reusing resident weights &
-    // captured per-block `CUgraphExec` graphs across the batch).
-    for img_idx in 0..num_images {
-        if cancel_flag.load(Ordering::Acquire) {
-            return Ok(ExecutionOutcome {
-                images: Vec::new(),
-                cancelled: true,
-                peak_vram_bytes,
-            });
-        }
-        let img_seed = params.seed.wrapping_add(u64::from(img_idx));
-        let cfg = Flux2BenchConfig {
-            variant: bench_variant,
-            store_path: None,
-            store_cache_path: None,
-            synthetic: false,
-            sidecar_path: sidecar_path.to_path_buf(),
-            device,
-            width: params.width,
-            height: params.height,
-            text_tokens: txt_tokens,
-            steps: params.steps,
-            turbo: params.turbo,
-            guidance: Some(params.guidance_scale),
-            seed: img_seed,
-            vram_limit_bytes: Some(vram_budget_bytes),
-            use_vmm: true,
-            use_graphs: true,
-            attn_backend: AttnBackend::Auto,
-            weight_lane: BenchWeightLane::Auto,
-            load_inputs: None,
-            dump_latent: None,
-        };
-
-        let reuse_warm = loaded.warm_flux2.as_ref().is_some_and(|w| {
-            w.width == params.width
-                && w.height == params.height
-                && w.txt_tokens == (txt_tokens as usize)
-        });
-        if !reuse_warm {
-            loaded.warm_flux2 = None;
-            let runner = Flux2GpuRunner::build_with_checkpoint(
-                Some(Arc::clone(&loaded.primary_checkpoint)),
-                &cfg,
-            )
-            .map_err(|e| InvokeError::ExecutionFailed(e.to_string()))?;
-            loaded.warm_flux2 = Some(WarmFlux2Runner {
-                width: params.width,
-                height: params.height,
-                txt_tokens: txt_tokens as usize,
-                runner,
-            });
-        }
-
-        let warm = loaded
-            .warm_flux2
-            .as_mut()
-            .expect("warm FLUX.2 runner initialized above");
-        let (_, _, img_tokens, t_tokens, in_c, txt_c) = warm.runner.dims();
-        // Unit Gaussian `N(0, 1)` initial latent noise matching FLUX.2 rectified-flow priors.
-        let latent_bf16 = deterministic_gaussian_bf16(
-            img_seed ^ 0x464c_5558_3200_0001,
-            img_tokens * (in_c as usize),
-            1.0,
-        );
-        // Placeholder prompt-hash+seed text embeddings until GPU Qwen3/Mistral encoder is wired.
-        let text_bf16 = deterministic_gaussian_bf16(
-            img_seed ^ prompt_seed_mix ^ 0x464c_5558_3200_0002,
-            t_tokens * (txt_c as usize),
-            0.1,
-        );
-        warm.runner
-            .set_inputs_bf16(&latent_bf16, &text_bf16)
-            .map_err(|e| InvokeError::ExecutionFailed(e.to_string()))?;
-
-        let mut io_err: Option<io::Error> = None;
-        let denoise = warm
-            .runner
-            .run_with_progress(&cfg, Some(cancel_flag), |step, per_img_total, step_ms| {
-                actual_per_img_steps = per_img_total.max(1) as u64;
-                let total_steps_all = actual_per_img_steps * u64::from(num_images);
-                let global_step = u64::from(img_idx) * actual_per_img_steps + (step as u64);
-                if let Err(e) = send_progress_frame(
-                    writer,
-                    &invoke.request_id,
-                    "denoising",
-                    global_step,
-                    total_steps_all,
-                    step_ms,
-                    global_step,
-                ) {
-                    io_err = Some(e);
-                    return Ok(false);
-                }
-                Ok(!cancel_flag.load(Ordering::Acquire))
-            })
-            .map_err(|e| InvokeError::ExecutionFailed(e.to_string()))?;
-
-        if let Some(e) = io_err {
-            return Err(InvokeError::Io(e));
-        }
-        if denoise.cancelled {
-            return Ok(ExecutionOutcome {
-                images: Vec::new(),
-                cancelled: true,
-                peak_vram_bytes: peak_vram_bytes.max(denoise.report.peak_vram_bytes),
-            });
-        }
-        peak_vram_bytes = peak_vram_bytes.max(denoise.report.peak_vram_bytes);
-        denoised_latents.push((img_seed, denoise.latent_f32));
-    }
-
-    if cancel_flag.load(Ordering::Acquire) {
-        return Ok(ExecutionOutcome {
-            images: Vec::new(),
-            cancelled: true,
-            peak_vram_bytes,
-        });
-    }
-
-    // Phase 2: Under constrained VRAM budgets (< 24 GiB), release the warm transformer runner and
-    // reclaim `varena` driver pages BEFORE allocating `AutoencoderKLFlux2` (mirroring SDXL's
-    // `release_unet_for_vae`) so transformer + VAE never co-reside and OOM 6–16 GiB GPUs.
-    const FLUX2_CORESIDENT_VAE_MIN_VRAM: u64 = 24 * 1024 * 1024 * 1024;
-    if vram_budget_bytes < FLUX2_CORESIDENT_VAE_MIN_VRAM {
-        loaded.warm_flux2 = None;
-        let _ = strassen::alloc::make_driver_room(device);
-    }
-
-    // Phase 3: Allocate a single `AutoencoderKLFlux2` decoder instance and decode all batch latents.
-    let vae_engine = Engine::cuda(
-        EngineConfig::new()
-            .with_device(device)
-            .with_sidecar_path(sidecar_path)
-            .with_vmm_streaming(false),
-    )
-    .map_err(|e| InvokeError::ExecutionFailed(format!("VAE CUDA engine init: {e}")))?;
-    let vae_decoder = AutoencoderKlGpuDecoder::from_checkpoint(vae_engine, vae_source_ck)
-        .map_err(|e| InvokeError::ExecutionFailed(format!("FLUX.2 VAE init: {e}")))?;
-
-    let mut images = Vec::with_capacity(denoised_latents.len());
-    let total_steps_all = actual_per_img_steps * u64::from(num_images);
-
-    for (img_idx, (img_seed, latent_f32)) in denoised_latents.into_iter().enumerate() {
-        if cancel_flag.load(Ordering::Acquire) {
-            return Ok(ExecutionOutcome {
-                images: Vec::new(),
-                cancelled: true,
-                peak_vram_bytes,
-            });
-        }
-        let decode_t0 = Instant::now();
-        let (rgb, vrep) = vae_decoder
-            .decode_host_f32(&latent_f32, params.width, params.height)
-            .map_err(|e| InvokeError::ExecutionFailed(format!("FLUX.2 VAE decode: {e}")))?;
-        peak_vram_bytes = peak_vram_bytes.max(vrep.peak_vram_bytes);
-
-        let png_bytes = sdxl::png::encode_png_rgb(&rgb, params.width, params.height)
-            .map_err(|e| InvokeError::ExecutionFailed(format!("PNG encode failed: {e}")))?;
-        let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
-        if cancel_flag.load(Ordering::Acquire) {
-            return Ok(ExecutionOutcome {
-                images: Vec::new(),
-                cancelled: true,
-                peak_vram_bytes,
-            });
-        }
-        send_progress_frame(
-            writer,
-            &invoke.request_id,
-            "decoding",
-            (img_idx as u64) + 1,
-            u64::from(num_images),
-            decode_ms,
-            total_steps_all + (img_idx as u64) + 1,
-        )
-        .map_err(InvokeError::Io)?;
-
-        images.push(GeneratedImage {
-            png_bytes,
-            width: params.width,
-            height: params.height,
-            seed: img_seed,
-        });
-    }
-
-    Ok(ExecutionOutcome {
-        images,
-        cancelled: false,
-        peak_vram_bytes,
-    })
-}
-
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn run_sdxl_gpu_pipeline<W: Write>(
-    loaded: &mut LoadedConstruction,
-    invoke: &executor_api::Invoke,
-    device: i32,
-    vram_budget_bytes: u64,
-    sidecar_path: &Path,
-    params: &GenerationParams,
-    cancel_flag: &AtomicBool,
-    writer: &mut W,
-) -> std::result::Result<ExecutionOutcome, InvokeError> {
-    use sdxl::runner::SdxlBenchConfig;
-    use sdxl::runner::gpu::SdxlGpuRunner;
-
-    // Never silently fall back to synthetic VAE weights on a real SDXL checkpoint.
-    if loaded.vae_checkpoint.is_none()
-        && loaded.primary_checkpoint.header().component("vae").is_none()
-    {
-        return Err(InvokeError::ExecutionFailed(
-            "SDXL checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models".into(),
-        ));
-    }
-
-    let num_images = params.num_images.max(1);
-    let total_denoise_steps = (params.steps as u64) * u64::from(num_images);
-    let mut images = Vec::with_capacity(num_images as usize);
-    let mut peak_vram_bytes = 0u64;
-
-    for img_idx in 0..num_images {
-        if cancel_flag.load(Ordering::Acquire) {
-            return Ok(ExecutionOutcome {
-                images: Vec::new(),
-                cancelled: true,
-                peak_vram_bytes,
-            });
-        }
-        let img_seed = params.seed.wrapping_add(u64::from(img_idx));
-        let cfg = SdxlBenchConfig {
-            store_path: None,
-            vae_store_path: None,
-            synthetic: false,
-            decode_only: false,
-            vae_variant: sdxl::vae::VaeVariant::Sdxl,
-            skip_vae: false,
-            sidecar_path: sidecar_path.to_path_buf(),
-            device,
-            width: params.width,
-            height: params.height,
-            text_tokens: sdxl::SDXL_DEFAULT_TEXT_TOKENS,
-            steps: params.steps,
-            guidance: params.guidance_scale,
-            karras: false,
-            seed: img_seed,
-            vram_limit_bytes: Some(vram_budget_bytes),
-            use_vmm: true,
-            use_graphs: true,
-            load_inputs: None,
-            dump_latent: None,
-            out_image: None,
-            process_init_ms: 0.0,
-        };
-
-        let mut runner = SdxlGpuRunner::build_with_checkpoint(
-            Some(Arc::clone(&loaded.primary_checkpoint)),
-            &cfg,
-        )
-        .map_err(|e| InvokeError::ExecutionFailed(e.to_string()))?;
-
-        let mut io_err: Option<io::Error> = None;
-        let step_offset = u64::from(img_idx) * (params.steps as u64);
-        let generated = runner
-            .run_with_progress(
-                &cfg,
-                loaded.vae_checkpoint.clone(),
-                Some(cancel_flag),
-                |step, _per_img_total, step_ms| {
-                    let global_step = step_offset + (step as u64);
-                    if let Err(e) = send_progress_frame(
-                        writer,
-                        &invoke.request_id,
-                        "denoising",
-                        global_step,
-                        total_denoise_steps,
-                        step_ms,
-                        global_step,
-                    ) {
-                        io_err = Some(e);
-                        return Ok(false);
-                    }
-                    Ok(!cancel_flag.load(Ordering::Acquire))
-                },
-                || Ok(()),
-            )
-            .map_err(|e| InvokeError::ExecutionFailed(e.to_string()))?;
-
-        if let Some(e) = io_err {
-            return Err(InvokeError::Io(e));
-        }
-        if generated.cancelled {
-            return Ok(ExecutionOutcome {
-                images: Vec::new(),
-                cancelled: true,
-                peak_vram_bytes: peak_vram_bytes.max(generated.report.peak_vram_bytes),
-            });
-        }
-        peak_vram_bytes = peak_vram_bytes.max(generated.report.peak_vram_bytes);
-
-        let rgb = generated.rgb.ok_or_else(|| {
-            InvokeError::ExecutionFailed("SDXL GPU runner returned no RGB output".into())
-        })?;
-        let png_bytes = sdxl::png::encode_png_rgb(&rgb, params.width, params.height)
-            .map_err(|e| InvokeError::ExecutionFailed(format!("PNG encode failed: {e}")))?;
-
-        if cancel_flag.load(Ordering::Acquire) {
-            return Ok(ExecutionOutcome {
-                images: Vec::new(),
-                cancelled: true,
-                peak_vram_bytes,
-            });
-        }
-        send_progress_frame(
-            writer,
-            &invoke.request_id,
-            "decoding",
-            u64::from(img_idx) + 1,
-            u64::from(num_images),
-            generated.report.vae_decode_ms,
-            total_denoise_steps + u64::from(img_idx) + 1,
-        )
-        .map_err(InvokeError::Io)?;
-
-        images.push(GeneratedImage {
-            png_bytes,
-            width: params.width,
-            height: params.height,
-            seed: img_seed,
-        });
-    }
-
-    Ok(ExecutionOutcome {
-        images,
-        cancelled: false,
-        peak_vram_bytes,
-    })
 }
 
 #[cfg(feature = "cuda")]
@@ -1650,38 +1719,14 @@ fn discover_sidecar_path(override_path: Option<&Path>, arch: SmArch) -> Option<P
     cwd_candidate.is_file().then_some(cwd_candidate)
 }
 
-/// Box-Muller standard Gaussian `N(0, sigma^2)` generator serialized as little-endian BF16.
-#[cfg(feature = "cuda")]
-fn deterministic_gaussian_bf16(seed: u64, count: usize, sigma: f32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(count * 2);
-    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    if state == 0 {
-        state = 0x517c_c1b7_2722_0a95;
-    }
-    let mut next_u01 = || -> f64 {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        let s = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
-        // Open interval `(0, 1]` so `ln(u1)` is always finite.
-        (((s >> 11) as f64) + 0.5) / ((1u64 << 53) as f64)
-    };
-    let mut emitted = 0usize;
-    while emitted < count {
-        let u1 = next_u01();
-        let u2 = next_u01();
-        let r = (-2.0 * u1.ln()).sqrt();
-        let theta = std::f64::consts::TAU * u2;
-        let z0 = (r * theta.cos()) as f32 * sigma;
-        let z1 = (r * theta.sin()) as f32 * sigma;
-        out.extend_from_slice(&strassen::scheduler::f32_to_bf16_bits(z0).to_le_bytes());
-        emitted += 1;
-        if emitted < count {
-            out.extend_from_slice(&strassen::scheduler::f32_to_bf16_bits(z1).to_le_bytes());
-            emitted += 1;
-        }
-    }
-    out
+/// Crate-internal wrapper for spool directory validation (reused by `minimax_h3_app`).
+pub(crate) fn validate_spool_dir_pub(spool: &Path) -> io::Result<()> {
+    validate_spool_dir(spool)
+}
+
+/// Crate-internal wrapper for symlink-checked spool writes (reused by `minimax_h3_app`).
+pub(crate) fn write_spool_file_checked_pub(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_spool_file_checked(path, bytes)
 }
 
 /// Validate `invoke.spool` before creating or writing any artifact: reject empty paths,
@@ -2096,7 +2141,7 @@ fn clear_cancel_flag(registry: &Mutex<BTreeMap<String, Arc<AtomicBool>>>, reques
 }
 
 /// Run the blocking `executor-api` frame loop over a connected byte stream until clean EOF.
-pub fn serve_stream<R: Read, W: Write>(
+pub fn serve_stream<R: Read, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,
     session: &mut ExecutorSession,
@@ -2115,7 +2160,7 @@ pub fn serve_stream<R: Read, W: Write>(
 
 /// Run the `executor-api` frame loop with a dedicated IPC reader thread so out-of-band
 /// `Command::Cancel` frames interrupt an active `Invoke` immediately at the next step boundary.
-pub fn serve_stream_split<R: Read + Send + 'static, W: Write>(
+pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
     mut reader: R,
     writer: &mut W,
     session: &mut ExecutorSession,
@@ -2312,6 +2357,37 @@ fn load_tokenizer_from_checkpoint(
             {
                 return Some(tok);
             }
+        }
+    }
+    None
+}
+
+fn load_second_tokenizer_from_checkpoint(
+    checkpoint: &Checkpoint,
+    binding: &executor_api::Binding,
+) -> Option<Tokenizer> {
+    if let Some(comp) = checkpoint.header().component("tokenizer_2") {
+        for asset_name in comp.assets.keys() {
+            if (asset_name == "tokenizer.json" || asset_name.ends_with("/tokenizer.json"))
+                && let Ok(bytes) = checkpoint.asset(&comp.name, asset_name)
+                && let Ok(tok) = Tokenizer::from_json_bytes(&bytes)
+            {
+                return Some(tok);
+            }
+        }
+    }
+    let snap_path = Path::new(&binding.snapshot);
+    let base_dir = if snap_path.is_dir() {
+        Some(snap_path)
+    } else {
+        snap_path.parent()
+    };
+    if let Some(dir) = base_dir {
+        let candidate = dir.join("tokenizer_2/tokenizer.json");
+        if candidate.is_file()
+            && let Ok(tok) = Tokenizer::from_file(&candidate)
+        {
+            return Some(tok);
         }
     }
     None
@@ -3376,5 +3452,216 @@ mod tests {
         assert!(decode_base64("AA=A").is_err());
         assert!(decode_base64("AA==AAAA").is_err());
         assert!(decode_base64("AAA=AAAA").is_err());
+    }
+
+    fn build_synthetic_minimax_h3_header_cbor() -> Vec<u8> {
+        let model = minimax_h3::MinimaxH3Model::ref2va();
+        let mut cursor = 0u64;
+        let mut tensors = Vec::new();
+        for exp in model.expected_tensors() {
+            cursor = align_chunk(cursor);
+            let dtype = Dtype::BF16;
+            let len = dtype.byte_len(&exp.shape).unwrap();
+            tensors.push(Tensor {
+                key: exp.key,
+                dtype,
+                shape: exp.shape,
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: cursor,
+                    length: len,
+                }),
+            });
+            cursor += len;
+        }
+        cursor = align_chunk(cursor);
+        let chunk = ObjectRef {
+            sha256: "2".repeat(64),
+            length: cursor,
+        };
+        let comp = Component {
+            name: model.component_name().into(),
+            class: ClassRef::new("diffusers", "0.36.0", "MiniMaxH3Transformer3DModel"),
+            config: Config::new(),
+            tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let header = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
+        header.to_cbor().unwrap()
+    }
+
+    #[test]
+    fn e2e_minimax_h3_ipc_invoke_with_mock_cozy_llama_emits_progress_mp4_and_av_context_spool() {
+        if !minimax_h3::mux::ffmpeg_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("minimax-h3.cozytensors");
+        fs::write(&header_path, build_synthetic_minimax_h3_header_cbor()).unwrap();
+
+        let llm_socket = dir.path().join("cozy-llama-h3.ipc");
+        let llm_listener = LocalListener::bind(&llm_socket).unwrap();
+        let tiny_dim = crate::minimax_h3_app::tiny_synthetic_h3_config().text_dim as usize;
+        let llm_server = crate::llm_client::tests::spawn_mock_cozy_llama_server(
+            llm_listener,
+            tiny_dim,
+            6,
+            vec![1, 0, 0, 1, 1, 1],
+            vec![crate::llm_client::H3_QWEN3_VL_LAYER_OUT],
+        );
+
+        let spool = dir.path().join("spool-h3");
+        let img_b64 = crate::llm_client::encode_base64(&vec![150u8; 32 * 32 * 3]);
+        let cfg = ServerConfig {
+            cpu_smoke_mode: true,
+            default_vram_bytes: 24 * 1024 * 1024 * 1024,
+            llm_client: LlmClientConfig {
+                endpoint: Some(llm_socket),
+                construction: "qwen3-vl".into(),
+                spool_root: Some(dir.path().to_path_buf()),
+                ..LlmClientConfig::default()
+            },
+            ..ServerConfig::default()
+        };
+
+        let commands = vec![
+            Command::Hello,
+            Command::Start(Start {
+                devices: "cuda:0".into(),
+                application: "minimax-h3".into(),
+                package_interface: Default::default(),
+                sequence_parallel_degree: 1,
+                import_only: false,
+                call_interfaces: vec![],
+                constructions: vec![],
+                memo: None,
+                gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
+                shared: false,
+                display_limit: vec![],
+                display_pace: None,
+                dev: false,
+            }),
+            Command::Load(Box::new(Load {
+                construction: "h3-1".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    model_class: "MiniMaxH3Transformer3DModel".into(),
+                    snapshot: header_path.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+            })),
+            // Audio-only Ref2VA must be refused cleanly in PrepareRequest!
+            Command::PrepareRequest(PrepareRequest {
+                request_id: "req-h3-audio-only".into(),
+                construction: "h3-1".into(),
+                entrypoint: "generate".into(),
+                payload: Json(json!({
+                    "prompt": "audio only should fail",
+                    "audio_references": ["/tmp/voice.wav"]
+                })),
+                attention_kernel: String::new(),
+                bits: 8,
+                input_metadata: BTreeMap::new(),
+            }),
+            // Valid Ref2VA request with inline image ref + AVContext v3 export!
+            Command::PrepareRequest(PrepareRequest {
+                request_id: "req-h3-e2e".into(),
+                construction: "h3-1".into(),
+                entrypoint: "generate".into(),
+                payload: Json(json!({
+                    "prompt": "a lantern floats above <Picture 1>",
+                    "images": [{ "width": 32, "height": 32, "rgb_base64": img_b64 }],
+                    "width": 64,
+                    "height": 64,
+                    "num_frames": 124,
+                    "steps": 2,
+                    "seed": 42,
+                    "carry_frames": 22,
+                    "carry_audio": true,
+                    "export_av_context": true
+                })),
+                attention_kernel: String::new(),
+                bits: 8,
+                input_metadata: BTreeMap::new(),
+            }),
+            Command::Invoke(Box::new(Invoke {
+                construction: "h3-1".into(),
+                entrypoint: "generate".into(),
+                ..match sample_invoke_command("req-h3-e2e", &spool) {
+                    Command::Invoke(inv) => *inv,
+                    _ => unreachable!(),
+                }
+            })),
+        ];
+
+        let frames = round_trip_commands(commands, cfg);
+        let reply = frames.last().unwrap();
+        assert_eq!(
+            reply.outcome.as_ref().map(|o| o.terminal.as_str()),
+            Some("succeeded"),
+            "invoke failed before mock llm completed: {:?}",
+            reply.outcome
+        );
+        llm_server.join().unwrap();
+
+        // 0=Hello, 1=Start, 2=Load, 3=AudioOnlyRefusal, 4=GoodPrepare, 5..=Progress + Invoke
+        assert!(frames[2].ok);
+        assert_eq!(frames[2].fields["family"], json!("minimax-h3"));
+
+        assert_eq!(frames[3].reply, "prepare_request");
+        assert!(!frames[3].ok);
+        assert_eq!(frames[3].code, "invalid_request");
+        assert!(frames[3].detail.contains("audio-only"));
+
+        assert_eq!(frames[4].reply, "prepare_request");
+        assert!(frames[4].ok);
+        assert_eq!(frames[4].features.get("qwen3vl_mode"), Some(&json!("ref2va")));
+        assert_eq!(frames[4].features.get("trunk"), Some(&json!("transformer_ref")));
+
+        let progress: Vec<&Frame> = frames
+            .iter()
+            .filter(|f| f.event == Some(Event::Progress))
+            .collect();
+        assert!(progress.iter().any(|f| f.stage == "denoising"));
+        assert!(progress.iter().any(|f| f.stage == "decoding"));
+
+        let reply = frames.last().unwrap();
+        assert_eq!(reply.reply, "invoke");
+        assert!(reply.ok);
+        assert!(reply.quiescent);
+        assert_eq!(
+            reply.outcome.as_ref().map(|o| o.terminal.as_str()),
+            Some("succeeded")
+        );
+
+        let rref = reply.result_ref.as_ref().expect("result_ref");
+        let doc_bytes = fs::read(spool.join(RESULT_DOCUMENT)).unwrap();
+        assert_eq!(doc_bytes.len() as u64, rref.length);
+        assert_eq!(format!("sha256:{}", hex_digest(&doc_bytes)), rref.digest);
+
+        let doc: Value = serde_json::from_slice(&doc_bytes).unwrap();
+        assert_eq!(doc["video"]["asset_ref"], json!("attempt:req-h3-e2e/video/0"));
+        assert_eq!(doc["video"]["media_type"], json!("video/mp4"));
+        assert_eq!(doc["av_context"]["version"], json!(3));
+
+        assert_eq!(reply.outputs.len(), 2);
+        assert_eq!(reply.outputs[0].output_id, "video");
+        assert_eq!(reply.outputs[0].media_type, "video/mp4");
+        assert_eq!(reply.outputs[1].output_id, "av_context");
+        assert_eq!(reply.outputs[1].media_type, "application/x-safetensors");
+
+        // Probe spooled MP4 + decode spooled AVContext v3!
+        let probe = minimax_h3::mux::Mp4Reader::probe(&spool.join("video-0")).unwrap();
+        assert_eq!((probe.width, probe.height), (64, 64));
+        assert!(probe.has_audio);
+
+        let av_bytes = fs::read(spool.join("tensor-av_context.safetensors")).unwrap();
+        let av_ctx = minimax_h3::continuation::AVContext::decode_safetensors(&av_bytes).unwrap();
+        assert_eq!(av_ctx.carry().frames, 22);
     }
 }

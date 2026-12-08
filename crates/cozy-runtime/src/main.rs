@@ -14,6 +14,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use cozy_runtime::dispatch::inspect_checkpoint;
+use cozy_runtime::llm_client::LlmClientConfig;
 use cozy_runtime::server::ServerConfig;
 use strassen::kernels::{
     KernelRegistry, SmArch, TARGET_BUNDLE_FOOTPRINT_MAX_MIB, TARGET_BUNDLE_FOOTPRINT_MIN_MIB,
@@ -49,6 +50,15 @@ struct Cli {
     /// Optional explicit path to the precompiled Strassen CUDA kernel sidecar (`libstrassen_kernels_sm*.so`).
     #[arg(long = "sidecar", value_name = "PATH")]
     sidecar: Option<PathBuf>,
+
+    /// Optional `cozy-llama` IPC endpoint (Unix domain socket or Windows Named Pipe) for Qwen3-VL /
+    /// Mistral / Qwen3 hidden-state extraction (`minimax-h3`, `flux-2`).
+    #[arg(long = "llm-socket", value_name = "ENDPOINT")]
+    llm_socket: Option<PathBuf>,
+
+    /// Optional precomputed hidden-state `.safetensors` override for deterministic offline parity.
+    #[arg(long = "precomputed-hidden-states", value_name = "PATH")]
+    precomputed_hidden_states: Option<PathBuf>,
 
     /// Explicit opt-in deterministic CPU smoke/contract mode (no GPU required; for IPC contract testing).
     #[arg(long = "cpu-smoke", hide = true)]
@@ -209,6 +219,13 @@ fn run(cli: Cli) -> strassen::Result<()> {
         return Ok(());
     }
 
+    let llm_client = LlmClientConfig {
+        endpoint: cli.llm_socket,
+        precomputed_safetensors: cli.precomputed_hidden_states,
+        allow_synthetic_fallback: cli.cpu_smoke,
+        ..LlmClientConfig::from_env()
+    };
+
     if let Some(endpoint) = cli.connect {
         let cfg = ServerConfig {
             default_vram_bytes: vram_bytes,
@@ -217,6 +234,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
             root: cli.root,
             sidecar_path: cli.sidecar,
             cpu_smoke_mode: cli.cpu_smoke,
+            llm_client,
         };
         return cozy_runtime::server::serve_connect(&endpoint, cfg);
     }
@@ -229,6 +247,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
             root: cli.root,
             sidecar_path: cli.sidecar,
             cpu_smoke_mode: cli.cpu_smoke,
+            llm_client,
         };
         return cozy_runtime::server::serve_listen(&socket, cfg);
     }
