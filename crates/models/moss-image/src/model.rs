@@ -24,7 +24,7 @@ use strassen::nn::{
 use strassen::scheduler::{MossSnappedSchedule, f32_to_bf16_bits};
 use strassen::v1::adapter::{LoraAdapter, LoraSet};
 use strassen::v1::graph::{StepGraph, geometry_hash};
-use strassen::v1::tensor::{DType, Tensor};
+use strassen::v1::tensor::{DType, StorageRef, Tensor};
 use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor};
 
 use crate::config::{MossImageConfig, MossImageModel};
@@ -667,6 +667,18 @@ impl MOSSImageTransformer {
     ) -> strassen::Result<()> {
         context.validate_live()?;
         out.validate_live()?;
+        if context.dtype() != DType::Bf16 {
+            return Err(strassen::Error::Config(format!(
+                "MOSSImageTransformer::encode_text_into requires BF16 context, got {}",
+                context.dtype()
+            )));
+        }
+        if out.dtype() != DType::Bf16 {
+            return Err(strassen::Error::Config(format!(
+                "MOSSImageTransformer::encode_text_into requires BF16 output, got {}",
+                out.dtype()
+            )));
+        }
         if context.ndim() != 2 || context.dim(1)? != self.config.text_dim {
             return Err(strassen::Error::Config(format!(
                 "MOSSImageTransformer::encode_text_into expects [seq_txt, {}], got {:?}",
@@ -675,10 +687,10 @@ impl MOSSImageTransformer {
             )));
         }
         let seq_txt = context.dim(0)?;
-        if seq_txt == 0 {
-            return Err(strassen::Error::Config(
-                "MOSSImageTransformer::encode_text_into requires seq_txt > 0".into(),
-            ));
+        if seq_txt == 0 || seq_txt > MOSS_MAX_TEXT_TOKENS {
+            return Err(strassen::Error::Config(format!(
+                "MOSSImageTransformer::encode_text_into requires 1 <= seq_txt <= {MOSS_MAX_TEXT_TOKENS}, got {seq_txt}"
+            )));
         }
         if out.shape() != [seq_txt, self.config.dim] {
             return Err(strassen::Error::Config(format!(
@@ -690,7 +702,15 @@ impl MOSSImageTransformer {
         let positions = moss_text_positions(seq_txt);
         let rope_txt = build_moss_rope_table(ctx, &self.config, &positions)?;
         self.pinned.with_pinned(ctx, |p| {
-            p.text_embedder.forward_into(ctx, context, &rope_txt, out)
+            ctx.scope(|s| {
+                if matches!(context.storage(), StorageRef::Host(_)) {
+                    let mut dev = s.alloc([seq_txt, self.config.text_dim], DType::Bf16)?;
+                    nn::copy_into(s, context, &mut dev)?;
+                    p.text_embedder.forward_into(s, &dev, &rope_txt, out)
+                } else {
+                    p.text_embedder.forward_into(s, context, &rope_txt, out)
+                }
+            })
         })
     }
 
@@ -782,9 +802,11 @@ impl MOSSImageTransformer {
     ///
     /// - When `is_uncond == false`: uses `state.text_hidden_cond` + `state.rope_cond`, runs ALL
     ///   `num_layers` DiT blocks, and writes velocity into `state.pred_out`.
-    /// - When `is_uncond == true`: uses `state.text_hidden_uncond` + `state.rope_uncond`, SKIPS
-    ///   every block in `config.uncond_skip_layers` (default `{22}`), and writes velocity into
-    ///   `state.pred_uncond` (falling back to `state.pred_out` if `pred_uncond` is `None`).
+    /// - When `is_uncond == true`: requires a CFG-allocated [`MossStepState`] (returns
+    ///   `Err(Error::Config)` if `pred_uncond` / unconditional buffers are `None`), uses
+    ///   `state.text_hidden_uncond` + `state.rope_uncond`, SKIPS every block in
+    ///   `config.uncond_skip_layers` (default `{22}`), and writes velocity into
+    ///   `state.pred_uncond`.
     /// - When `ref_kv` is `Some`: every executed block prepends the `t = 0` cached reference K/V
     ///   via `KvCacheOp::StaticPrefix`.
     #[allow(clippy::too_many_arguments)]
@@ -1304,6 +1326,13 @@ impl Pipeline for MossImagePipeline {
             )));
         }
 
+        if !req.guidance.is_finite() || req.guidance < 1.0 {
+            return Err(strassen::Error::Config(format!(
+                "MOSS-Image guidance must be finite and >= 1.0, got {}",
+                req.guidance
+            )));
+        }
+
         let endpoint = Self::resolve_endpoint(req);
         let rows = (req.height / patch_px) as usize;
         let cols = (req.width / patch_px) as usize;
@@ -1312,7 +1341,17 @@ impl Pipeline for MossImagePipeline {
 
         let cond_txt_tokens = match req.prompt_embeds {
             Some(ref pe) => {
-                if pe.ndim() != 2 || pe.dim(1)? != cfg.text_dim || pe.dim(0)? == 0 {
+                if pe.dtype() != DType::Bf16 {
+                    return Err(strassen::Error::Config(format!(
+                        "prompt_embeds requires BF16 dtype, got {}",
+                        pe.dtype()
+                    )));
+                }
+                if pe.ndim() != 2
+                    || pe.dim(1)? != cfg.text_dim
+                    || pe.dim(0)? == 0
+                    || pe.dim(0)? > MOSS_MAX_TEXT_TOKENS
+                {
                     return Err(strassen::Error::Config(format!(
                         "prompt_embeds shape {:?} must be [1..={MOSS_MAX_TEXT_TOKENS}, {}]",
                         pe.shape(),
@@ -1327,7 +1366,17 @@ impl Pipeline for MossImagePipeline {
         let use_cfg = req.neg_prompt_embeds.is_some() && req.guidance > 1.0;
         let uncond_txt_tokens = if use_cfg {
             let npe = req.neg_prompt_embeds.as_ref().expect("checked use_cfg");
-            if npe.ndim() != 2 || npe.dim(1)? != cfg.text_dim || npe.dim(0)? == 0 {
+            if npe.dtype() != DType::Bf16 {
+                return Err(strassen::Error::Config(format!(
+                    "neg_prompt_embeds requires BF16 dtype, got {}",
+                    npe.dtype()
+                )));
+            }
+            if npe.ndim() != 2
+                || npe.dim(1)? != cfg.text_dim
+                || npe.dim(0)? == 0
+                || npe.dim(0)? > MOSS_MAX_TEXT_TOKENS
+            {
                 return Err(strassen::Error::Config(format!(
                     "neg_prompt_embeds shape {:?} must be [1..={MOSS_MAX_TEXT_TOKENS}, {}]",
                     npe.shape(),

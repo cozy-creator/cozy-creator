@@ -27,7 +27,7 @@ use crate::model::{
     moss_joint_positions, moss_reference_positions, moss_step_geometry_hash, moss_text_positions,
     moss_timestep_sinusoidal_bf16, moss_vae_config,
 };
-use crate::{LayoutRegion, compile_layout_prompt, pixel_box};
+use crate::{LayoutRegion, MOSS_MAX_TEXT_TOKENS, compile_layout_prompt, pixel_box};
 
 const MOSS_FAMILY_JSON: &str = include_str!("../../../tensorfs/families/moss.json");
 
@@ -1071,6 +1071,143 @@ fn negative_config_validation_rejects_zero_dims_and_invalid_shapes() {
     ));
     assert!(matches!(
         pixel_box([0.5, 0.2, 0.4, 0.8], 1024, 1024),
+        Err(strassen::Error::Config(_))
+    ));
+}
+
+#[test]
+fn encode_text_stages_host_context_and_validates_dtype_length_and_guidance() {
+    let cfg = tiny_config(vec![1]);
+    let engine = Engine::cpu(SmArch::Sm89);
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).expect("ctx");
+    ctx.begin_step();
+    let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 404);
+    let mut model = MOSSImageTransformer::load(cfg.clone(), &loader).expect("load");
+
+    // 1. Host-backed `Tensor::from_host_bf16` staged inside `encode_text_into` must match
+    // device/scratch-backed `ctx.from_host_bf16` bit-for-bit.
+    let seq_txt = 4usize;
+    let raw_bytes = deterministic_bf16_vec(505, seq_txt * cfg.text_dim, 0.2);
+    let host_ctx_t = Tensor::from_host_bf16(&raw_bytes, [seq_txt, cfg.text_dim]).expect("host t");
+    assert!(matches!(
+        host_ctx_t.storage(),
+        strassen::v1::tensor::StorageRef::Host(_)
+    ));
+    let dev_ctx_t = ctx
+        .from_host_bf16(&raw_bytes, [seq_txt, cfg.text_dim])
+        .expect("dev t");
+
+    let mut out_from_host = ctx
+        .alloc_persistent([seq_txt, cfg.dim], DType::Bf16)
+        .expect("out host");
+    let mut out_from_dev = ctx
+        .alloc_persistent([seq_txt, cfg.dim], DType::Bf16)
+        .expect("out dev");
+    model
+        .encode_text_into(&ctx, &host_ctx_t, &mut out_from_host)
+        .expect("encode host context");
+    model
+        .encode_text_into(&ctx, &dev_ctx_t, &mut out_from_dev)
+        .expect("encode dev context");
+    assert_eq!(
+        ctx.to_host_bytes(&out_from_host).unwrap(),
+        ctx.to_host_bytes(&out_from_dev).unwrap(),
+        "host-staged encode_text_into must match device-backed encode_text_into bit-for-bit"
+    );
+
+    // 2. Non-BF16 context and over-length context rejected in `encode_text_into`.
+    let f32_ctx_t = ctx
+        .from_host_f32(&vec![0.1_f32; seq_txt * cfg.text_dim], [seq_txt, cfg.text_dim])
+        .expect("f32 t");
+    assert!(matches!(
+        model.encode_text_into(&ctx, &f32_ctx_t, &mut out_from_dev),
+        Err(strassen::Error::Config(_))
+    ));
+
+    let too_long_len = MOSS_MAX_TEXT_TOKENS + 1;
+    let too_long_host = Tensor::from_host_bf16(
+        &vec![0u8; too_long_len * cfg.text_dim * 2],
+        [too_long_len, cfg.text_dim],
+    )
+    .expect("too long host");
+    let mut too_long_out = ctx
+        .alloc_persistent([too_long_len, cfg.dim], DType::Bf16)
+        .expect("too long out");
+    assert!(matches!(
+        model.encode_text_into(&ctx, &too_long_host, &mut too_long_out),
+        Err(strassen::Error::Config(_))
+    ));
+
+    // 3. `forward_velocity(is_uncond = true)` on non-CFG state strictly returns `Err(Error::Config)`.
+    let rope = build_moss_rope_table(&ctx, &cfg, &moss_joint_positions(1, 1, 2)).expect("rope");
+    let mut non_cfg_state =
+        MossStepState::allocate(&ctx, &cfg, 1, 2, rope, None, None).expect("non-cfg state");
+    assert!(matches!(
+        model.forward_velocity(&mut ctx, &mut non_cfg_state, None, 500.0, true, None, 0, 1),
+        Err(strassen::Error::Config(_))
+    ));
+
+    // 4. `MossImagePipeline::generate` validates guidance, BF16 dtype, and max token length.
+    let mut pipe = MossImagePipeline::new(Arc::clone(&engine), model, false);
+    let mut cb = NoopCallbacks::new();
+
+    for bad_guidance in [0.5_f32, 0.0, -2.0, f32::NAN, f32::INFINITY] {
+        let req = GenerateRequest::text_to_image(16, 16, 2).with_guidance(bad_guidance);
+        assert!(
+            matches!(pipe.generate(&req, &mut cb), Err(strassen::Error::Config(_))),
+            "expected Error::Config for guidance={bad_guidance}"
+        );
+    }
+
+    // Non-BF16 prompt_embeds rejected.
+    let f32_pe = Tensor::from_host_bytes(
+        vec![0u8; 2 * cfg.text_dim * 4],
+        [2, cfg.text_dim],
+        DType::F32,
+    )
+    .expect("f32 pe");
+    let req_f32_pe = GenerateRequest::text_to_image(16, 16, 2)
+        .with_guidance(1.0)
+        .with_prompt_embeds(f32_pe);
+    assert!(matches!(
+        pipe.generate(&req_f32_pe, &mut cb),
+        Err(strassen::Error::Config(_))
+    ));
+
+    // Over-length prompt_embeds rejected.
+    let req_long_pe = GenerateRequest::text_to_image(16, 16, 2)
+        .with_guidance(1.0)
+        .with_prompt_embeds(too_long_host.clone());
+    assert!(matches!(
+        pipe.generate(&req_long_pe, &mut cb),
+        Err(strassen::Error::Config(_))
+    ));
+
+    // Non-BF16 neg_prompt_embeds rejected when CFG active (`guidance > 1.0`).
+    let valid_pe = Tensor::from_host_bf16(&vec![0u8; 2 * cfg.text_dim * 2], [2, cfg.text_dim])
+        .expect("valid pe");
+    let f32_npe = Tensor::from_host_bytes(
+        vec![0u8; 2 * cfg.text_dim * 4],
+        [2, cfg.text_dim],
+        DType::F32,
+    )
+    .expect("f32 npe");
+    let mut req_f32_npe = GenerateRequest::text_to_image(16, 16, 2)
+        .with_guidance(3.0)
+        .with_prompt_embeds(valid_pe.clone());
+    req_f32_npe.neg_prompt_embeds = Some(f32_npe);
+    assert!(matches!(
+        pipe.generate(&req_f32_npe, &mut cb),
+        Err(strassen::Error::Config(_))
+    ));
+
+    // Over-length neg_prompt_embeds rejected when CFG active.
+    let mut req_long_npe = GenerateRequest::text_to_image(16, 16, 2)
+        .with_guidance(3.0)
+        .with_prompt_embeds(valid_pe);
+    req_long_npe.neg_prompt_embeds = Some(too_long_host);
+    assert!(matches!(
+        pipe.generate(&req_long_npe, &mut cb),
         Err(strassen::Error::Config(_))
     ));
 }
