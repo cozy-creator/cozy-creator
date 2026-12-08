@@ -15,6 +15,10 @@ pub mod runner;
 pub mod scheduler;
 pub mod vae;
 
+pub use crate::scheduler::{
+    DpmSolverMultistepConfig, DpmSolverMultistepScheduler, FinalSigmasType, PredictionType,
+};
+
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
