@@ -1,0 +1,142 @@
+//! MOSS-Image 5B single-stream DiT (`MOSSImageTransformer`, 463 tensors) built cleanly on
+//! `strassen::v1` (`#![forbid(unsafe_code)]`, `#![deny(unreachable_pub)]`).
+//!
+//! Architecture parity with `OpenMOSS-Team/MOSS-Image-SFT` (`packages/moss-image`):
+//! - 2-block `TextProjection` (`text_embedder.proj` + `text_embedder.blocks.{0, 1}`) over
+//!   Qwen3.5-9B's `result_norm` (`language_model.norm.weight`, dim `4096`)
+//! - 42 single-stream DiT blocks (`layers.{0..41}`) with modulated RMSNorm, fused QK-RMSNorm +
+//!   split-half 4D RoPE `(r, f, h, w)`, and `SiTU` FFN (`ffn_up_gate` laid out `[up | gate]`,
+//!   `up` FIRST / `gate` SECOND)
+//! - Precomputed reference KV cache at `t = 0` (`MossRefKvCache`) reused across all denoising steps
+//! - Unconditional CFG branch skipping `UNCOND_SKIP = {22}` (reflected in `StepGraph` `geometry_hash`)
+//! - `MossSnappedSchedule` (`shift = 5.0` snapped to `1000`-step `training_shift = 1.0` grid)
+//! - Shared asymmetric `[96, 192, 384, 384]` `AutoencoderKLFlux2` (`MossVae`) encode/decode hookup
+
+#![forbid(unsafe_code)]
+#![deny(unreachable_pub)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+pub mod config;
+pub mod model;
+
+#[cfg(test)]
+mod tests;
+
+use serde::{Deserialize, Serialize};
+
+pub use config::{
+    ManifestBijectionReport, MossImageConfig, MossImageModel, looks_like_moss_image_component,
+    moss_tensor_lane,
+};
+pub use model::{
+    MOSSImageTransformer, MossDiTBlock, MossEndpoint, MossForwardMode, MossImagePipeline,
+    MossPinnedModules, MossRefKvCache, MossStepState, MossVae, TextBlock, TextProjection,
+    build_moss_rope_table, moss_cfg_geometry_hash, moss_image_positions, moss_joint_positions,
+    moss_reference_positions, moss_step_geometry_hash, moss_text_positions,
+    moss_timestep_sinusoidal_bf16, moss_vae_config,
+};
+pub use strassen::scheduler::{
+    MOSS_DEFAULT_SHIFT, MOSS_DEFAULT_TRAIN_TIMESTEPS, MOSS_DEFAULT_TRAINING_SHIFT,
+    MossSnappedSchedule, moss_snapped_schedule,
+};
+
+/// Pixels per DiT token (VAE 8× spatial downsample × 2×2 patchify).
+pub const MOSS_PATCH_PX: u32 = 16;
+/// Maximum prompt token length fed from Qwen3.5-9B (`packages/moss-image/moss_image/model.py`).
+pub const MOSS_MAX_TEXT_TOKENS: usize = 4096;
+/// Default RMSNorm epsilon (`1e-6`).
+pub const MOSS_DEFAULT_EPS: f32 = 1e-6;
+/// Default 4D split-half RoPE base frequency (`10000.0`).
+pub const MOSS_DEFAULT_ROPE_BASE: f64 = 10_000.0;
+/// Upstream default guidance: negative CFG branch skips zero-based DiT block 22.
+pub const MOSS_DEFAULT_UNCOND_SKIP: [usize; 1] = [22];
+/// Default inference step count (`50`, valid range `1..=200`).
+pub const MOSS_DEFAULT_STEPS: usize = 50;
+pub const MOSS_MAX_STEPS: usize = 200;
+/// Default CFG guidance scale (`3.0`).
+pub const MOSS_DEFAULT_GUIDANCE: f32 = 3.0;
+/// Maximum number of reference conditioning images packed into `MossRefKvCache`.
+pub const MOSS_MAX_REFERENCES: usize = 10;
+/// Upstream text encoder identifier and final output norm weight key (`result_norm`).
+pub const MOSS_TEXT_ENCODER_MODEL: &str = "Qwen3.5-9B";
+pub const MOSS_TEXT_ENCODER_NORM_KEY: &str = "language_model.norm.weight";
+
+/// One layout region placed on the canvas (`packages/moss-image/moss_image/__init__.py::layout_prompt`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayoutRegion {
+    /// Normalized `[x0, y0, x1, y1]` box in `[0.0, 1.0]` from top-left canvas origin.
+    pub box_norm: [f64; 4],
+    /// Caption describing what appears inside the region.
+    pub prompt: String,
+    /// Optional exact rendered text string (`\n` breaks a line); marks item label as `"text"`.
+    pub text: Option<String>,
+}
+
+/// Convert normalized `[x0, y0, x1, y1]` box to MOSS's centralized `yxyx` pixel coordinates
+/// matching `packages/moss-image/moss_image/__init__.py::pixel_box`.
+pub fn pixel_box(box_norm: [f64; 4], width: u32, height: u32) -> strassen::Result<[i64; 4]> {
+    let [x0, y0, x1, y1] = box_norm;
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return Err(strassen::Error::Config(
+            "layout region box coordinates must be finite".into(),
+        ));
+    }
+    if x0 < 0.0 || y0 < 0.0 || x1 > 1.0 || y1 > 1.0 || x0 >= x1 || y0 >= y1 {
+        return Err(strassen::Error::Config(format!(
+            "invalid layout region box {box_norm:?}; expected 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1"
+        )));
+    }
+    let w = f64::from(width);
+    let h = f64::from(height);
+    let round9 = |v: f64| (v * 1e9_f64).round() / 1e9_f64;
+    let half_h = i64::from(height / 2);
+    let half_w = i64::from(width / 2);
+    Ok([
+        round9(y0 * h).floor() as i64 - half_h,
+        round9(x0 * w).floor() as i64 - half_w,
+        round9(y1 * h).ceil() as i64 - half_h,
+        round9(x1 * w).ceil() as i64 - half_w,
+    ])
+}
+
+/// Compile MOSS-Image's compact layout JSON prompt when `regions` is non-empty, or return
+/// `prompt` verbatim when `regions` is empty.
+pub fn compile_layout_prompt(
+    prompt: &str,
+    regions: &[LayoutRegion],
+    width: u32,
+    height: u32,
+) -> strassen::Result<String> {
+    if regions.is_empty() {
+        return Ok(prompt.to_owned());
+    }
+    let mut items = Vec::with_capacity(regions.len());
+    for region in regions {
+        let bbox = pixel_box(region.box_norm, width, height)?;
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "label".into(),
+            serde_json::Value::String(if region.text.is_some() {
+                "text".into()
+            } else {
+                "object".into()
+            }),
+        );
+        obj.insert(
+            "caption".into(),
+            serde_json::Value::String(region.prompt.clone()),
+        );
+        if let Some(ref txt) = region.text {
+            obj.insert("text".into(), serde_json::Value::String(txt.clone()));
+        }
+        obj.insert("bbox".into(), serde_json::json!(bbox));
+        items.push(serde_json::Value::Object(obj));
+    }
+    let layout = serde_json::json!({
+        "summary": { "caption": prompt.trim() },
+        "items": items,
+        "bbox_coord_space": "abs_centralized",
+        "bbox_format": "yxyx",
+    });
+    Ok(serde_json::to_string(&layout)?)
+}
