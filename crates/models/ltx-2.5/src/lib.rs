@@ -13,7 +13,9 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod audio_vae;
+pub mod canvas;
 pub mod connectors;
+pub mod edits;
 pub mod mel;
 pub mod runner;
 pub mod upsampler;
@@ -30,6 +32,19 @@ pub use audio_vae::{
     normalize_audio_latents_packed, patchify_audio_latents, unpatchify_audio_latents,
     upsample_nearest_2x_f32,
 };
+pub use canvas::{
+    LTX25_AUDIO_NOISE_STREAM, LTX25_MAX_DURATION_SECS, LTX25_MIN_DURATION_SECS,
+    LTX25_TWO_STAGE_SPATIAL_ALIGN, LTX25_VIDEO_NOISE_STREAM, Ltx25CanvasOutput,
+    Ltx25CanvasScheduler, Ltx25CrossAttnMode, Ltx25NoiseDraw, Ltx25Resolution,
+    Ltx25SequenceParallelConfig, Ltx25ShardedBlockPlan, Ltx25TwoStageOutput, Ltx25TwoStagePlan,
+    Ltx25TwoStageRequest, TemporalRegionMask, UnequalUlyssesPlan, ancestral_euler_step,
+    counter_gaussian_f32, gather_cross_modal_sequence, noised_masked_f32,
+    pack_audio_latents_4d_to_2d_f32, pack_video_latents_5d_to_2d_f32, reference_cross_sdpa_f32,
+    replicated_kv_cross_attention_tensor, resolve_canvas_dimensions, run_canvas_av,
+    run_two_stage_av, shard_cross_modal_sequence, snap_duration_frames, snap_retake_grid,
+    unequal_ulysses_cross_attention_f32, unequal_ulysses_cross_attention_tensor,
+    unpack_audio_latents_2d_to_4d_f32, unpack_video_latents_2d_to_5d_f32,
+};
 pub use connectors::{
     LTX25_CONNECTOR_TENSORS_PER_BLOCK, LTX25_CONNECTORS_CAPTION_CHANNELS,
     LTX25_CONNECTORS_DEFAULT_LEARNABLE_REGISTERS, LTX25_CONNECTORS_DEFAULT_ROPE_BASE_SEQ_LEN,
@@ -39,6 +54,18 @@ pub use connectors::{
     Ltx25TextConnectors, build_connector_1d_rope_tables, is_quantizable_ltx25_connector_key,
     looks_like_ltx25_connectors_component, ltx25_connector_tensor_lane,
     replace_padded_with_learnable_registers, replace_padded_with_learnable_registers_into,
+};
+pub use edits::{
+    AudioSpliceSide, EditPiece, FrameEditCompositor, LTX25_AUDIO_CROSSFADE_SECS,
+    LTX25_CANVAS_MAX_FRAMES, LTX25_EDIT_FPS, LTX25_PICKUP_CARRY_FRAMES,
+    LTX25_RETAKE_MASK_WIDEN_FRAMES, LTX25_RETAKE_MIN_CONTEXT_FRAMES,
+    LTX25_SHOT_CUT_FLASH_GUARD_FRAMES, LTX25_SHOT_CUT_MIN_COLOUR_TV,
+    LTX25_SHOT_CUT_MIN_PICTURE_MAD, LTX25_SHOT_CUT_OUTLIER_MULT, LTX25_SHOT_CUT_SNAP_RADIUS,
+    LTX25_SHOT_CUT_TARGET_SIDE, LTX25_VIDEO_FADE_FRAMES, Mp4Probe, ShotCutConfig, aligned_down_8k1,
+    blend_rgb8_frame, crossfade_audio_equal_power, crossfade_audio_planar,
+    crossfade_video_frames_rgb8, detect_shot_changes, detect_shot_changes_with_config,
+    ffmpeg_available, ffprobe_available, nearest_shot_cut, piece_frame_weight, plan_pickup,
+    plan_retake, probe_mp4, splice_audio_waveform, splice_mp4_packet_copy,
 };
 pub use mel::{
     LTX25_MEL_DEFAULT_CHANNELS, LTX25_MEL_DEFAULT_HOP_LENGTH, LTX25_MEL_DEFAULT_N_FFT,
@@ -119,6 +146,8 @@ pub enum Ltx25Error {
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("LTX-2.5 runtime error: {0}")]
+    Runtime(String),
 }
 
 pub type Result<T> = std::result::Result<T, Ltx25Error>;
