@@ -1,6 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MtmdLinkKind {
+    Dylib,
+    Static,
+}
+
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(cozy_llama_shim)");
     println!("cargo::rustc-check-cfg=cfg(cozy_llama_mtmd)");
@@ -20,16 +26,19 @@ fn main() {
     }
 
     if std::env::var_os("CARGO_FEATURE_LLAMA").is_some() {
-        let has_mtmd = detect_libmtmd(llama_lib_dir.as_deref());
+        let mtmd_link = detect_libmtmd(llama_lib_dir.as_deref());
         if let Some(src_dir) = std::env::var_os("LLAMA_SRC_DIR") {
-            compile_llama_shim(PathBuf::from(src_dir), has_mtmd);
+            compile_llama_shim(PathBuf::from(src_dir), mtmd_link.is_some());
         }
 
         println!("cargo:rustc-link-lib=dylib=llama");
         println!("cargo:rustc-link-lib=dylib=ggml");
         println!("cargo:rustc-link-lib=dylib=ggml-base");
-        if has_mtmd {
-            println!("cargo:rustc-link-lib=dylib=mtmd");
+        if let Some(kind) = mtmd_link {
+            match kind {
+                MtmdLinkKind::Dylib => println!("cargo:rustc-link-lib=dylib=mtmd"),
+                MtmdLinkKind::Static => println!("cargo:rustc-link-lib=static=mtmd"),
+            }
             println!("cargo:rustc-cfg=cozy_llama_mtmd");
         }
         if std::env::var_os("CARGO_FEATURE_CUDA").is_some() {
@@ -38,29 +47,43 @@ fn main() {
     }
 }
 
-/// Probe for `libmtmd` in `LLAMA_LIB_DIR` unless explicitly overridden via `LLAMA_MTMD=0|1`.
+/// Probe for `libmtmd` in `LLAMA_LIB_DIR` unless explicitly overridden via `LLAMA_MTMD=0|1|static`.
 ///
-/// Keeps `--features llama` builds compiling cleanly when `libmtmd` is absent from `LLAMA_LIB_DIR`.
-fn detect_libmtmd(llama_lib_dir: Option<&Path>) -> bool {
+/// Emits `static=mtmd` when only `libmtmd.a` is present and `dylib=mtmd` when a shared library
+/// (`.so`/`.dylib`/`.dll`/`.lib`) is found, keeping `--features llama` builds compiling cleanly
+/// even when `libmtmd` is absent.
+fn detect_libmtmd(llama_lib_dir: Option<&Path>) -> Option<MtmdLinkKind> {
     if let Some(raw) = std::env::var_os("LLAMA_MTMD") {
         let val = raw.to_string_lossy();
         match val.trim() {
-            "0" | "false" | "FALSE" | "off" | "OFF" => return false,
-            "1" | "true" | "TRUE" | "on" | "ON" => return true,
+            "0" | "false" | "FALSE" | "off" | "OFF" => return None,
+            "static" | "STATIC" => return Some(MtmdLinkKind::Static),
+            "1" | "true" | "TRUE" | "on" | "ON" => {
+                // Respect static archive if that is the only library present in LLAMA_LIB_DIR.
+                if let Some(dir) = llama_lib_dir
+                    && !has_shared_mtmd(dir)
+                    && dir.join("libmtmd.a").exists()
+                {
+                    return Some(MtmdLinkKind::Static);
+                }
+                return Some(MtmdLinkKind::Dylib);
+            }
             _ => {}
         }
     }
-    let Some(dir) = llama_lib_dir else {
-        return false;
-    };
-    const CANDIDATES: &[&str] = &[
-        "libmtmd.so",
-        "libmtmd.dylib",
-        "mtmd.lib",
-        "libmtmd.a",
-        "mtmd.dll",
-    ];
-    CANDIDATES.iter().any(|name| dir.join(name).exists())
+    let dir = llama_lib_dir?;
+    if has_shared_mtmd(dir) {
+        Some(MtmdLinkKind::Dylib)
+    } else if dir.join("libmtmd.a").exists() {
+        Some(MtmdLinkKind::Static)
+    } else {
+        None
+    }
+}
+
+fn has_shared_mtmd(dir: &Path) -> bool {
+    const SHARED_CANDIDATES: &[&str] = &["libmtmd.so", "libmtmd.dylib", "mtmd.dll", "mtmd.lib"];
+    SHARED_CANDIDATES.iter().any(|name| dir.join(name).exists())
 }
 
 fn compile_llama_shim(llama_src: PathBuf, has_mtmd: bool) {

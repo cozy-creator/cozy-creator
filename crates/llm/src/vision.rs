@@ -813,9 +813,6 @@ pub struct MultimodalPayload {
     /// Convenience standalone audio count (shorthand for `ReferenceInputPayload::Audio`).
     #[serde(default)]
     pub audio_count: usize,
-    /// Optional path to `mmproj` GGUF projector file.
-    #[serde(default)]
-    pub mmproj_path: Option<PathBuf>,
     /// Optional custom media marker override (defaults to `<__media__>`).
     #[serde(default)]
     pub media_marker: Option<String>,
@@ -848,14 +845,24 @@ impl MultimodalPayload {
 
     /// Parse optional multimodal fields from an `executor-api` JSON payload object.
     pub fn from_json_object(obj: &serde_json::Map<String, Value>) -> Result<Option<Self>, String> {
+        // Security boundary: never allow untrusted request payloads to specify arbitrary local
+        // filesystem paths for `mmproj` loading. Projectors are configured via trusted CLI
+        // `--mmproj` / `EngineConfig` or `Command::Load`.
+        if obj.get("mmproj").is_some_and(|v| !v.is_null())
+            || obj.get("mmproj_path").is_some_and(|v| !v.is_null())
+        {
+            return Err(
+                "mmproj/mmproj_path is not permitted in request payloads; configure the vision projector via CLI --mmproj or trusted model load"
+                    .into(),
+            );
+        }
+
         let has_any = obj.contains_key("qwen3vl_mode")
             || obj.contains_key("references")
             || obj.contains_key("images")
             || obj.contains_key("videos")
             || obj.contains_key("audios")
             || obj.contains_key("audio_count")
-            || obj.contains_key("mmproj")
-            || obj.contains_key("mmproj_path")
             || obj.contains_key("media_marker");
         if !has_any {
             return Ok(None);
@@ -891,11 +898,6 @@ impl MultimodalPayload {
         } else {
             0
         };
-        let mmproj_path = obj
-            .get("mmproj_path")
-            .or_else(|| obj.get("mmproj"))
-            .and_then(Value::as_str)
-            .map(PathBuf::from);
         let media_marker = obj
             .get("media_marker")
             .and_then(Value::as_str)
@@ -907,7 +909,6 @@ impl MultimodalPayload {
             images,
             videos,
             audio_count,
-            mmproj_path,
             media_marker,
         };
         // Validate every image/video eagerly during PrepareRequest (zero GPU work).
@@ -1134,15 +1135,39 @@ impl MtmdVisionContext {
         &mut self.inner
     }
 
-    /// Validate that an `mmproj` file exists and is readable before passing it to `libmtmd`.
-    pub fn validate_mmproj_path(path: &Path) -> Result<(), VisionError> {
-        if !path.is_file() {
+    /// Validate that an `mmproj` file path contains no traversal (`..`), is not a symlink,
+    /// points to a regular file, and return its canonical path (for load-cache comparison).
+    pub fn validate_mmproj_path(path: &Path) -> Result<PathBuf, VisionError> {
+        if path.as_os_str().is_empty() {
+            return Err(VisionError::Mtmd("mmproj path must not be empty".into()));
+        }
+        if path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
             return Err(VisionError::Mtmd(format!(
-                "mmproj file does not exist or is not a regular file: {}",
+                "mmproj path must not contain `..` traversal components: {}",
                 path.display()
             )));
         }
-        Ok(())
+        let meta = std::fs::symlink_metadata(path).map_err(|e| {
+            VisionError::Mtmd(format!("stat mmproj file `{}`: {e}", path.display()))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(VisionError::Mtmd(format!(
+                "refusing symlinked mmproj file: {}",
+                path.display()
+            )));
+        }
+        if !meta.is_file() {
+            return Err(VisionError::Mtmd(format!(
+                "mmproj path is not a regular file: {}",
+                path.display()
+            )));
+        }
+        std::fs::canonicalize(path).map_err(|e| {
+            VisionError::Mtmd(format!("canonicalize mmproj file `{}`: {e}", path.display()))
+        })
     }
 }
 
@@ -1347,5 +1372,35 @@ mod tests {
 
         assert!(RgbImage::new(0, 2, vec![]).is_err());
         assert!(RgbImage::new(2, 2, vec![0u8; 11]).is_err());
+    }
+
+    #[test]
+    fn multimodal_payload_refuses_untrusted_mmproj_and_validates_trusted_mmproj_paths() {
+        let mut obj = serde_json::Map::new();
+        obj.insert("mmproj_path".into(), serde_json::json!("/etc/passwd"));
+        let err = MultimodalPayload::from_json_object(&obj).unwrap_err();
+        assert!(err.contains("not permitted"), "{err}");
+
+        let mut obj2 = serde_json::Map::new();
+        obj2.insert("mmproj".into(), serde_json::json!("/tmp/evil.gguf"));
+        assert!(MultimodalPayload::from_json_object(&obj2).is_err());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("mmproj.gguf");
+        std::fs::write(&real, b"gguf").expect("write");
+        let canon = MtmdVisionContext::validate_mmproj_path(&real).expect("valid regular file");
+        assert!(canon.is_file());
+
+        // Reject `..` traversal even if target exists.
+        let traversed = dir.path().join("sub").join("..").join("mmproj.gguf");
+        assert!(MtmdVisionContext::validate_mmproj_path(&traversed).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.path().join("mmproj-link.gguf");
+            symlink(&real, &link).expect("symlink");
+            assert!(MtmdVisionContext::validate_mmproj_path(&link).is_err());
+        }
     }
 }

@@ -392,13 +392,16 @@ pub enum HiddenStateTarget {
     FinalNorm,
     /// Pre-final-norm output of transformer block `layer` (`l_out-{layer}`).
     LayerOut(usize),
-    /// Token embedding output prior to layer 0 (`inp_embd`, HF `hidden_states[0]`).
+    /// Token embedding output prior to layer 0 (`embd`, HF `hidden_states[0]`).
+    ///
+    /// Note: in `llama.cpp b12466` (`src/llama-graph.cpp`), `"inp_embd"` is a graph leaf that
+    /// `cb_eval` never visits, whereas `cb(inpL, "embd", -1)` emits the evaluated embedding tensor.
     InputEmbeddings,
 }
 
 impl HiddenStateTarget {
     /// Translate a HuggingFace `outputs.hidden_states[hf_idx]` index into the corresponding
-    /// `llama.cpp` graph tensor (`0 => inp_embd`, `k >= 1 => l_out-{k - 1}`).
+    /// `llama.cpp` graph tensor (`0 => embd`, `k >= 1 => l_out-{k - 1}`).
     pub const fn from_hf_hidden_state(hf_idx: usize) -> Self {
         match hf_idx {
             0 => Self::InputEmbeddings,
@@ -411,7 +414,7 @@ impl HiddenStateTarget {
         match self {
             Self::FinalNorm => String::from("result_norm"),
             Self::LayerOut(layer) => format!("l_out-{layer}"),
-            Self::InputEmbeddings => String::from("inp_embd"),
+            Self::InputEmbeddings => String::from("embd"),
         }
     }
 }
@@ -684,6 +687,18 @@ impl HiddenStateCaptureState {
         Ok(())
     }
 
+    /// Record an external callback error so `assemble()` surfaces it cleanly.
+    pub fn record_error(&mut self, msg: impl Into<String>) {
+        if self.error.is_none() {
+            self.error = Some(msg.into());
+        }
+    }
+
+    fn fail(&mut self, msg: String) -> EngineError {
+        self.record_error(msg.clone());
+        EngineError::HiddenState(msg)
+    }
+
     /// Record raw little-endian bytes read via `ggml_backend_tensor_get` for F32, BF16, or F16.
     pub fn record_raw_ggml_bytes(
         &mut self,
@@ -696,16 +711,18 @@ impl HiddenStateCaptureState {
         if !self.should_observe(tensor_name) {
             return Ok(());
         }
-        let elems = hidden_dim.checked_mul(n_tokens).ok_or_else(|| {
-            EngineError::HiddenState(format!("tensor `{tensor_name}` element count overflow"))
-        })?;
+        let Some(elems) = hidden_dim.checked_mul(n_tokens) else {
+            return Err(self.fail(format!(
+                "tensor `{tensor_name}` element count overflow"
+            )));
+        };
         let f32_vals: Vec<f32> = match ggml_type {
             GGML_TYPE_F32 => {
-                let expected_bytes = elems.checked_mul(4).ok_or_else(|| {
-                    EngineError::HiddenState("f32 byte length overflow".into())
-                })?;
+                let Some(expected_bytes) = elems.checked_mul(4) else {
+                    return Err(self.fail("f32 byte length overflow".into()));
+                };
                 if bytes.len() != expected_bytes {
-                    return Err(EngineError::HiddenState(format!(
+                    return Err(self.fail(format!(
                         "F32 tensor `{tensor_name}` byte length {} != {expected_bytes}",
                         bytes.len()
                     )));
@@ -718,11 +735,11 @@ impl HiddenStateCaptureState {
                     .collect()
             }
             GGML_TYPE_BF16 => {
-                let expected_bytes = elems.checked_mul(2).ok_or_else(|| {
-                    EngineError::HiddenState("bf16 byte length overflow".into())
-                })?;
+                let Some(expected_bytes) = elems.checked_mul(2) else {
+                    return Err(self.fail("bf16 byte length overflow".into()));
+                };
                 if bytes.len() != expected_bytes {
-                    return Err(EngineError::HiddenState(format!(
+                    return Err(self.fail(format!(
                         "BF16 tensor `{tensor_name}` byte length {} != {expected_bytes}",
                         bytes.len()
                     )));
@@ -735,11 +752,11 @@ impl HiddenStateCaptureState {
                     .collect()
             }
             GGML_TYPE_F16 => {
-                let expected_bytes = elems.checked_mul(2).ok_or_else(|| {
-                    EngineError::HiddenState("f16 byte length overflow".into())
-                })?;
+                let Some(expected_bytes) = elems.checked_mul(2) else {
+                    return Err(self.fail("f16 byte length overflow".into()));
+                };
                 if bytes.len() != expected_bytes {
-                    return Err(EngineError::HiddenState(format!(
+                    return Err(self.fail(format!(
                         "F16 tensor `{tensor_name}` byte length {} != {expected_bytes}",
                         bytes.len()
                     )));
@@ -752,11 +769,9 @@ impl HiddenStateCaptureState {
                     .collect()
             }
             other => {
-                let msg = format!(
+                return Err(self.fail(format!(
                     "unsupported ggml_type {other} for captured hidden-state tensor `{tensor_name}` (expected F32, BF16, or F16)"
-                );
-                self.error = Some(msg.clone());
-                return Err(EngineError::HiddenState(msg));
+                )));
             }
         };
         self.record_f32_rows(tensor_name, hidden_dim, n_tokens, &f32_vals)
@@ -885,6 +900,130 @@ impl HiddenStateCaptureState {
             stats,
         })
     }
+}
+
+/// Validated 2D `ggml_tensor` layout returned by [`validate_ggml_2d_tensor_layout`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ggml2dTensorLayout {
+    pub hidden_dim: usize,
+    pub n_tokens: usize,
+    pub elem_bytes: usize,
+    pub row_bytes: usize,
+    pub row_stride_bytes: usize,
+    pub is_contiguous: bool,
+}
+
+/// Validate a captured `ggml_tensor`'s shape, element type, and row strides before calling
+/// `ggml_backend_tensor_get`.
+///
+/// Enforces:
+/// - 2D tensor (`ne[0] > 0`, `ne[1] > 0`, `ne[2] == 1`, `ne[3] == 1`),
+/// - Supported float dtype (`F32`, `BF16`, or `F16`),
+/// - Dense innermost element stride (`nb[0] == elem_bytes`),
+/// - Non-overlapping row stride (`nb[1] >= ne[0] * elem_bytes`),
+/// - All accessed bytes fall within `nbytes` (supporting both contiguous tensors and strided
+///   `ggml_view_2d` rows such as Qwen3-VL `embd` / deepstack views).
+pub fn validate_ggml_2d_tensor_layout(
+    tensor_name: &str,
+    ggml_type: GgmlTypeId,
+    ne: [i64; 4],
+    nb: [usize; 4],
+    nbytes: usize,
+) -> Result<Ggml2dTensorLayout, EngineError> {
+    let elem_bytes = match ggml_type {
+        GGML_TYPE_F32 => 4usize,
+        GGML_TYPE_BF16 | GGML_TYPE_F16 => 2usize,
+        other => {
+            return Err(EngineError::HiddenState(format!(
+                "unsupported ggml_type {other} for captured tensor `{tensor_name}` (expected F32, BF16, or F16)"
+            )));
+        }
+    };
+    if ne[0] <= 0 || ne[1] <= 0 || ne[2] != 1 || ne[3] != 1 {
+        return Err(EngineError::HiddenState(format!(
+            "captured tensor `{tensor_name}` has unsupported shape {:?} (expected [hidden_dim, n_tokens, 1, 1])",
+            ne
+        )));
+    }
+    let hidden_dim = usize::try_from(ne[0]).map_err(|_| {
+        EngineError::HiddenState(format!("captured tensor `{tensor_name}` ne[0] overflow"))
+    })?;
+    let n_tokens = usize::try_from(ne[1]).map_err(|_| {
+        EngineError::HiddenState(format!("captured tensor `{tensor_name}` ne[1] overflow"))
+    })?;
+    if nb[0] != elem_bytes {
+        return Err(EngineError::HiddenState(format!(
+            "captured tensor `{tensor_name}` is not element-contiguous: nb[0]={} != {elem_bytes}",
+            nb[0]
+        )));
+    }
+    let row_bytes = hidden_dim.checked_mul(elem_bytes).ok_or_else(|| {
+        EngineError::HiddenState(format!("captured tensor `{tensor_name}` row_bytes overflow"))
+    })?;
+    let row_stride_bytes = nb[1];
+    if row_stride_bytes < row_bytes {
+        return Err(EngineError::HiddenState(format!(
+            "captured tensor `{tensor_name}` row stride nb[1]={row_stride_bytes} < row_bytes={row_bytes}"
+        )));
+    }
+    let last_row_offset = n_tokens
+        .saturating_sub(1)
+        .checked_mul(row_stride_bytes)
+        .ok_or_else(|| {
+            EngineError::HiddenState(format!("captured tensor `{tensor_name}` stride offset overflow"))
+        })?;
+    let required_span = last_row_offset.checked_add(row_bytes).ok_or_else(|| {
+        EngineError::HiddenState(format!("captured tensor `{tensor_name}` span overflow"))
+    })?;
+    if nbytes < required_span {
+        return Err(EngineError::HiddenState(format!(
+            "captured tensor `{tensor_name}` backing nbytes={nbytes} < required span={required_span}"
+        )));
+    }
+    Ok(Ggml2dTensorLayout {
+        hidden_dim,
+        n_tokens,
+        elem_bytes,
+        row_bytes,
+        row_stride_bytes,
+        is_contiguous: row_stride_bytes == row_bytes,
+    })
+}
+
+/// Validate whether `llama_get_embeddings_ith(ctx, i)` fallback is safe for `FinalNorm`.
+///
+/// `llama_get_embeddings_ith` only exposes outputs from the most recent `llama_decode` batch;
+/// indexing past `n_batch` or across multimodal `mtmd_helper_eval_chunks` sub-batches triggers
+/// `GGML_ABORT` inside `libllama`. Returns `Ok(Some(total_elems))` only for single-batch text
+/// prefill, `Ok(None)` when not applicable, or `Err` with an explicit diagnostic when a fallback
+/// would be unsafe.
+pub fn check_final_norm_ith_fallback(
+    targets: &[HiddenStateTarget],
+    used_multimodal: bool,
+    n_tokens: usize,
+    n_batch: usize,
+    n_embd: usize,
+) -> Result<Option<usize>, EngineError> {
+    if targets != [HiddenStateTarget::FinalNorm] || n_embd == 0 {
+        return Ok(None);
+    }
+    if used_multimodal {
+        return Err(EngineError::HiddenState(
+            "target `result_norm` was not captured by cb_eval during multimodal eval; cannot safely fall back to llama_get_embeddings_ith across mtmd sub-batches"
+                .into(),
+        ));
+    }
+    if n_tokens > n_batch {
+        return Err(EngineError::HiddenState(format!(
+            "target `result_norm` was not captured by cb_eval and prompt length ({n_tokens} tokens) exceeds single-batch limit n_batch ({n_batch}); cannot safely fall back to llama_get_embeddings_ith"
+        )));
+    }
+    let total_elems = n_tokens.checked_mul(n_embd).ok_or_else(|| {
+        EngineError::HiddenState(format!(
+            "embedding buffer size overflow for n_tokens={n_tokens}, n_embd={n_embd}"
+        ))
+    })?;
+    Ok(Some(total_elems))
 }
 
 /// Encode an F32 slice into little-endian raw tensor bytes for `dtype` (`Bf16` or `F32`).
@@ -1028,7 +1167,32 @@ pub fn resolve_safe_spool_path(spool: &Path, filename: &str) -> Result<PathBuf, 
         }
     }
 
-    // Check every existing suffix/prefix of `spool` for symlinks on the leaf directory itself.
+    // Walk every existing prefix component of `spool` and reject any symlinked intermediate
+    // parent directory OR symlinked spool directory BEFORE calling `create_dir_all`.
+    // (On macOS, OS-owned root links `/var` -> `/private/var` and `/tmp` -> `/private/tmp` are
+    // standard system paths returned by `std::env::temp_dir()`.)
+    let mut probe = PathBuf::new();
+    for comp in spool.components() {
+        probe.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&probe)
+            && meta.file_type().is_symlink()
+        {
+            #[cfg(target_os = "macos")]
+            let is_macos_root_alias =
+                probe == Path::new("/var") || probe == Path::new("/tmp");
+            #[cfg(not(target_os = "macos"))]
+            let is_macos_root_alias = false;
+
+            if !is_macos_root_alias {
+                return Err(EngineError::HiddenState(format!(
+                    "spool path `{}` traverses symlink `{}`",
+                    spool.display(),
+                    probe.display()
+                )));
+            }
+        }
+    }
+
     if let Ok(meta) = fs::symlink_metadata(spool) {
         if meta.file_type().is_symlink() {
             return Err(EngineError::HiddenState(format!(
@@ -1043,21 +1207,6 @@ pub fn resolve_safe_spool_path(spool: &Path, filename: &str) -> Result<PathBuf, 
             )));
         }
     } else {
-        // Also ensure no immediate parent component we are about to traverse inside an existing
-        // subtree is a symlink pointing outside.
-        let mut probe = PathBuf::new();
-        for comp in spool.components() {
-            probe.push(comp);
-            if let Ok(meta) = fs::symlink_metadata(&probe)
-                && meta.file_type().is_symlink()
-                && probe == spool
-            {
-                return Err(EngineError::HiddenState(format!(
-                    "spool directory `{}` must not be a symlink",
-                    spool.display()
-                )));
-            }
-        }
         fs::create_dir_all(spool).map_err(|e| {
             EngineError::HiddenState(format!("create spool dir `{}`: {e}", spool.display()))
         })?;
@@ -1136,7 +1285,7 @@ pub fn write_hidden_states_to_spool(
     })
 }
 
-fn write_file_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
+pub(crate) fn write_file_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
     use std::io::Write as _;
 
     let mut opts = fs::OpenOptions::new();
@@ -1191,7 +1340,7 @@ pub mod live {
 
     use std::ffi::{c_char, c_void, CStr, CString};
     use std::io;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Instant;
@@ -1199,9 +1348,9 @@ pub mod live {
     use tensorfs::store::Checkpoint;
 
     use super::{
-        EngineConfig, EngineError, GenerationOutput, GenerationStats, HiddenStateCaptureState,
-        HiddenStateOutput, HiddenStateSpec, HiddenStateStats, HiddenStateTarget, LoadTimings,
-        StopStreamBuffer,
+        check_final_norm_ith_fallback, validate_ggml_2d_tensor_layout, EngineConfig, EngineError,
+        GenerationOutput, GenerationStats, HiddenStateCaptureState, HiddenStateOutput,
+        HiddenStateSpec, HiddenStateStats, HiddenStateTarget, LoadTimings, StopStreamBuffer,
     };
     use crate::allocator::AllocatorBridge;
     use crate::ffi;
@@ -1213,6 +1362,48 @@ pub mod live {
     };
 
     type CaptureSlot = Mutex<Option<HiddenStateCaptureState>>;
+
+    /// RAII guard that arms a [`CaptureSlot`] and guarantees disarming even on early error or panic.
+    struct CaptureSlotGuard {
+        slot: Arc<CaptureSlot>,
+        disarmed: bool,
+    }
+
+    impl CaptureSlotGuard {
+        fn arm(slot: Arc<CaptureSlot>, state: HiddenStateCaptureState) -> Result<Self, EngineError> {
+            {
+                let mut guard = slot
+                    .lock()
+                    .map_err(|_| EngineError::HiddenState("capture slot lock poisoned".into()))?;
+                *guard = Some(state);
+            }
+            Ok(Self {
+                slot,
+                disarmed: false,
+            })
+        }
+
+        fn disarm_and_take(mut self) -> Result<HiddenStateCaptureState, EngineError> {
+            self.disarmed = true;
+            let mut guard = self
+                .slot
+                .lock()
+                .map_err(|_| EngineError::HiddenState("capture slot lock poisoned".into()))?;
+            guard.take().ok_or_else(|| {
+                EngineError::HiddenState("capture slot unexpectedly empty".into())
+            })
+        }
+    }
+
+    impl Drop for CaptureSlotGuard {
+        fn drop(&mut self) {
+            if !self.disarmed
+                && let Ok(mut guard) = self.slot.lock()
+            {
+                *guard = None;
+            }
+        }
+    }
 
     /// Unwind-safe `ggml_backend_sched_eval_callback` trampoline installed once on `LlamaEngine`'s
     /// `llama_context`. When no hidden-state extraction is active (`CaptureSlot` is `None`),
@@ -1226,8 +1417,8 @@ pub mod live {
             return false;
         }
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: `user_data` points to `LlamaEngine::capture_slot`, which is heap-pinned and
-            // outlives `self.ctx` (`llama_free` runs before `capture_slot` is dropped).
+            // SAFETY: `user_data` is `Arc::as_ptr(&capture_slot)` from `LlamaEngine`, which stays
+            // live until after `llama_free(self.ctx)` in `Drop` (no `Box`/`Unique` aliasing UB).
             let slot = unsafe { &*user_data.cast::<CaptureSlot>() };
             let Ok(mut guard) = slot.lock() else {
                 return false;
@@ -1254,27 +1445,80 @@ pub mod live {
                 return true;
             }
 
-            // SAFETY: `tensor` has just finished evaluating; read shape, dtype, and bytes.
-            let (ggml_type, ne0, ne1, nbytes) = unsafe {
+            // SAFETY: `tensor` has just finished evaluating; validate backing storage & layout
+            // before calling `ggml_backend_tensor_get`.
+            let (ggml_type, ne, nb, nbytes, has_backing) = unsafe {
                 let t = &*tensor;
-                (t.type_, t.ne[0], t.ne[1], ffi::ggml_nbytes(tensor))
+                let backing_buf = !t.buffer.is_null()
+                    || (!t.view_src.is_null() && !(*t.view_src).buffer.is_null());
+                (
+                    t.type_,
+                    t.ne,
+                    t.nb,
+                    ffi::ggml_nbytes(tensor),
+                    !t.data.is_null() && backing_buf,
+                )
             };
-            if ne0 <= 0 || ne1 <= 0 || nbytes == 0 {
-                return true;
+            if !has_backing {
+                state.record_error(format!(
+                    "captured tensor `{name}` has null data pointer or unbacked buffer"
+                ));
+                return false;
             }
-            let hidden_dim = ne0 as usize;
-            let n_tokens = ne1 as usize;
-            let mut host_buf = vec![0u8; nbytes];
-            // SAFETY: `host_buf` has `nbytes` writable bytes matching `ggml_nbytes(tensor)`.
-            unsafe {
-                ffi::ggml_backend_tensor_get(
-                    tensor,
-                    host_buf.as_mut_ptr().cast::<c_void>(),
-                    0,
-                    nbytes,
-                );
+            let layout = match validate_ggml_2d_tensor_layout(name, ggml_type, ne, nb, nbytes) {
+                Ok(l) => l,
+                Err(err) => {
+                    state.record_error(err.to_string());
+                    return false;
+                }
+            };
+
+            let Some(dense_bytes) = layout.row_bytes.checked_mul(layout.n_tokens) else {
+                state.record_error(format!("captured tensor `{name}` dense byte size overflow"));
+                return false;
+            };
+            let mut host_buf = vec![0u8; dense_bytes];
+            if layout.is_contiguous {
+                // SAFETY: `layout` verified dense contiguity and `dense_bytes <= nbytes`, and
+                // `has_backing` verified non-null data + backing buffer.
+                unsafe {
+                    ffi::ggml_backend_tensor_get(
+                        tensor,
+                        host_buf.as_mut_ptr().cast::<c_void>(),
+                        0,
+                        dense_bytes,
+                    );
+                }
+            } else {
+                // Strided 2D view (e.g. `ggml_view_2d`): copy each dense row at its exact offset.
+                for row in 0..layout.n_tokens {
+                    let src_offset = row * layout.row_stride_bytes;
+                    let dst_offset = row * layout.row_bytes;
+                    // SAFETY: `validate_ggml_2d_tensor_layout` proved
+                    // `src_offset + layout.row_bytes <= nbytes`, and `dst_offset + row_bytes <= dense_bytes`.
+                    unsafe {
+                        ffi::ggml_backend_tensor_get(
+                            tensor,
+                            host_buf[dst_offset..].as_mut_ptr().cast::<c_void>(),
+                            src_offset,
+                            layout.row_bytes,
+                        );
+                    }
+                }
             }
-            let _ = state.record_raw_ggml_bytes(name, ggml_type, hidden_dim, n_tokens, &host_buf);
+
+            if state
+                .record_raw_ggml_bytes(
+                    name,
+                    ggml_type,
+                    layout.hidden_dim,
+                    layout.n_tokens,
+                    &host_buf,
+                )
+                .is_err()
+            {
+                return false;
+            }
             true
         }))
         .unwrap_or(false)
@@ -1335,9 +1579,11 @@ pub mod live {
         model: *mut ffi::LlamaModel,
         vocab: *const ffi::LlamaVocab,
         mtmd: Option<MtmdVisionContext>,
-        // Heap-pinned slot pointed to by `llama_context_params::cb_eval_user_data`.
+        loaded_mmproj_path: Option<PathBuf>,
+        // Arc-backed slot whose stable pointer (`Arc::as_ptr`) is passed to
+        // `llama_context_params::cb_eval_user_data` (avoids `Box`/`Unique` aliasing UB on move).
         // Dropped strictly AFTER `llama_free(self.ctx)`.
-        capture_slot: Option<Box<CaptureSlot>>,
+        capture_slot: Option<Arc<CaptureSlot>>,
         n_ctx: u32,
         n_batch: u32,
         n_embd: usize,
@@ -1509,8 +1755,8 @@ pub mod live {
                 ));
             }
 
-            let mut capture_slot = Box::new(Mutex::new(None));
-            let capture_ptr = (&mut *capture_slot as *mut CaptureSlot).cast::<c_void>();
+            let capture_slot = Arc::new(Mutex::new(None));
+            let capture_ptr = Arc::as_ptr(&capture_slot) as *mut c_void;
 
             let mut cparams = build_context_params(config);
             cparams.cb_eval = Some(hidden_state_eval_callback);
@@ -1518,7 +1764,8 @@ pub mod live {
 
             let t_ctx = Instant::now();
             // SAFETY: `model` is valid, `cparams` came from `llama_context_default_params()`, and
-            // `capture_slot` stays heap-pinned until after `llama_free(ctx)` in `Drop`.
+            // `capture_slot` (`Arc`) keeps its allocation address valid across moves of `Self`
+            // until after `llama_free(ctx)` in `Drop`.
             let ctx = unsafe { ffi::llama_init_from_model(model, cparams) };
             load_timings.context_init_ms = t_ctx.elapsed().as_secs_f64() * 1000.0;
             if ctx.is_null() {
@@ -1546,6 +1793,7 @@ pub mod live {
                 model,
                 vocab,
                 mtmd: None,
+                loaded_mmproj_path: None,
                 capture_slot: Some(capture_slot),
                 n_ctx,
                 n_batch,
@@ -1569,15 +1817,22 @@ pub mod live {
             Ok(engine)
         }
 
-        /// Load (or reload) a `libmtmd` vision projector (`mmproj` GGUF) bound to this model.
+        /// Load (or reload) a trusted `libmtmd` vision projector (`mmproj` GGUF) bound to this model.
+        ///
+        /// Caches the canonical path to skip redundant reloads, and initializes the replacement
+        /// projector BEFORE dropping any previously loaded one so a load failure never leaves an
+        /// active projector torn down.
         pub fn load_mmproj(&mut self, mmproj_path: &Path) -> Result<(), EngineError> {
-            MtmdVisionContext::validate_mmproj_path(mmproj_path)?;
-            // Free any previous projector before loading a new one.
-            self.mtmd = None;
+            let canonical = MtmdVisionContext::validate_mmproj_path(mmproj_path)?;
+            if self.mtmd.is_some()
+                && self.loaded_mmproj_path.as_deref() == Some(canonical.as_path())
+            {
+                return Ok(());
+            }
             // SAFETY: `self.model` is valid and `self.mtmd` is always dropped before `self.model`.
             let owned = unsafe {
                 ffi::mtmd_bridge::OwnedMtmdContext::init_from_file(
-                    mmproj_path,
+                    &canonical,
                     self.model,
                     self.use_gpu,
                     self.n_threads,
@@ -1592,7 +1847,9 @@ pub mod live {
                     EngineError::Vision(crate::vision::VisionError::MtmdUnavailable(msg))
                 }
             })?;
+            // Swap only after the new projector initializes cleanly.
             self.mtmd = Some(MtmdVisionContext::from_owned(owned));
+            self.loaded_mmproj_path = Some(canonical);
             Ok(())
         }
 
@@ -1808,9 +2065,6 @@ pub mod live {
 
             // Optional multimodal prefill (`libmtmd`) when images/video frames are supplied.
             let n_prompt = if let Some(mm) = req.multimodal.as_ref().filter(|m| m.has_media_or_mode()) {
-                if let Some(mmproj) = &mm.mmproj_path {
-                    self.load_mmproj(mmproj)?;
-                }
                 let default_marker = self
                     .mtmd
                     .as_ref()
@@ -1871,7 +2125,19 @@ pub mod live {
                             n_ctx: self.n_ctx,
                         });
                     }
-                    self.prefill_text_tokens(&mut prompt_tokens, cancel, &t_start)?;
+                    if self.prefill_text_tokens(&mut prompt_tokens, cancel, &t_start)? {
+                        return Ok(GenerationOutput {
+                            text: String::new(),
+                            tokens: Vec::new(),
+                            stats: GenerationStats {
+                                prompt_tokens: n_prompt as u32,
+                                total_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                                finish_reason: "cancelled".into(),
+                                memory_breakdown: self.memory_breakdown(),
+                                ..GenerationStats::default()
+                            },
+                        });
+                    }
                     n_prompt
                 }
             } else {
@@ -2116,21 +2382,14 @@ pub mod live {
             let _embd_guard = EmbeddingsModeGuard { ctx: self.ctx };
 
             let capture_state = HiddenStateCaptureState::new(&spec.targets)?;
-            let capture_slot = self.capture_slot.as_ref().ok_or_else(|| {
+            let capture_slot = self.capture_slot.as_ref().cloned().ok_or_else(|| {
                 EngineError::HiddenState("capture slot unavailable on LlamaEngine".into())
             })?;
-            {
-                let mut guard = capture_slot
-                    .lock()
-                    .map_err(|_| EngineError::HiddenState("capture slot lock poisoned".into()))?;
-                *guard = Some(capture_state);
-            }
+            // RAII guard ensures `capture_slot` is disarmed even if eval returns early or panics.
+            let capture_guard = CaptureSlotGuard::arm(capture_slot, capture_state)?;
 
-            let eval_result: Result<(usize, Vec<u8>), EngineError> = (|| {
+            let (n_tokens, token_tags, used_multimodal) =
                 if let Some(mm) = multimodal.filter(|m| m.has_media_or_mode()) {
-                    if let Some(mmproj) = &mm.mmproj_path {
-                        self.load_mmproj(mmproj)?;
-                    }
                     let default_marker = self
                         .mtmd
                         .as_ref()
@@ -2185,10 +2444,31 @@ pub mod live {
                             )
                         }
                         .map_err(|e| EngineError::Vision(crate::vision::VisionError::Mtmd(e)))?;
-                        return Ok((total_tokens, token_tags));
+                        (total_tokens, token_tags, true)
+                    } else {
+                        let mut tokens = self.tokenize(&mm_prompt, add_special, parse_special)?;
+                        if tokens.is_empty() {
+                            return Err(EngineError::HiddenState(
+                                "prompt tokenized to 0 tokens".into(),
+                            ));
+                        }
+                        let n_tokens = tokens.len();
+                        if n_tokens > self.n_ctx as usize {
+                            return Err(EngineError::ContextExceeded {
+                                prompt_tokens: n_tokens,
+                                n_ctx: self.n_ctx,
+                            });
+                        }
+                        if self.prefill_text_tokens(&mut tokens, cancel, &t_start)? {
+                            return Err(EngineError::HiddenState(
+                                "hidden-state extraction cancelled".into(),
+                            ));
+                        }
+                        (n_tokens, vec![TOKEN_TAG_TEXT; n_tokens], false)
                     }
-
-                    let mut tokens = self.tokenize(&mm_prompt, add_special, parse_special)?;
+                } else {
+                    let mut tokens =
+                        self.tokenize(prompt, spec.add_special_tokens, spec.parse_special)?;
                     if tokens.is_empty() {
                         return Err(EngineError::HiddenState(
                             "prompt tokenized to 0 tokens".into(),
@@ -2206,55 +2486,27 @@ pub mod live {
                             "hidden-state extraction cancelled".into(),
                         ));
                     }
-                    return Ok((n_tokens, vec![TOKEN_TAG_TEXT; n_tokens]));
-                }
+                    (n_tokens, vec![TOKEN_TAG_TEXT; n_tokens], false)
+                };
 
-                let mut tokens =
-                    self.tokenize(prompt, spec.add_special_tokens, spec.parse_special)?;
-                if tokens.is_empty() {
-                    return Err(EngineError::HiddenState(
-                        "prompt tokenized to 0 tokens".into(),
-                    ));
-                }
-                let n_tokens = tokens.len();
-                if n_tokens > self.n_ctx as usize {
-                    return Err(EngineError::ContextExceeded {
-                        prompt_tokens: n_tokens,
-                        n_ctx: self.n_ctx,
-                    });
-                }
-                if self.prefill_text_tokens(&mut tokens, cancel, &t_start)? {
-                    return Err(EngineError::HiddenState(
-                        "hidden-state extraction cancelled".into(),
-                    ));
-                }
-                Ok((n_tokens, vec![TOKEN_TAG_TEXT; n_tokens]))
-            })();
+            let mut captured = capture_guard.disarm_and_take()?;
 
-            // Always disarm `capture_slot` before returning or reading fallback embeddings.
-            let mut captured = self
-                .capture_slot
-                .as_ref()
-                .expect("checked above")
-                .lock()
-                .map_err(|_| EngineError::HiddenState("capture slot lock poisoned".into()))?
-                .take()
-                .ok_or_else(|| {
-                    EngineError::HiddenState("capture slot unexpectedly empty".into())
-                })?;
-
-            let (n_tokens, token_tags) = eval_result?;
-
-            // Fallback for `FinalNorm` if a model architecture did not emit a `result_norm` cb.
+            // Guarded `FinalNorm` fallback: strictly single-batch non-multimodal text prefill so
+            // `llama_get_embeddings_ith(ctx, i)` never indexes past `last_batch_tokens` (`GGML_ABORT`).
             if !captured.all_captured()
-                && spec.targets == [HiddenStateTarget::FinalNorm]
-                && self.n_embd > 0
+                && let Some(total_elems) = check_final_norm_ith_fallback(
+                    &spec.targets,
+                    used_multimodal,
+                    n_tokens,
+                    self.n_batch as usize,
+                    self.n_embd,
+                )?
             {
-                let mut rows = Vec::with_capacity(n_tokens * self.n_embd);
+                let mut rows = Vec::with_capacity(total_elems);
                 let mut fallback_ok = true;
                 for i in 0..n_tokens {
-                    // SAFETY: `self.ctx` has completed decode with embeddings enabled; valid ptr
-                    // covers `self.n_embd` f32 elements.
+                    // SAFETY: Single-batch text decode (`n_tokens <= n_batch`) completed with
+                    // embeddings enabled; valid ptr covers `self.n_embd` contiguous `f32` values.
                     let ptr = unsafe { ffi::llama_get_embeddings_ith(self.ctx, i as i32) };
                     if ptr.is_null() {
                         fallback_ok = false;
@@ -2476,14 +2728,14 @@ mod tests {
         assert!(!cap.should_observe("result_norm"));
         assert!(!cap.should_observe("ffn_out-50"));
 
-        // Verify HF 1-based helper maps hidden_states[50] -> l_out-49 and hidden_states[0] -> inp_embd.
+        // Verify HF 1-based helper maps hidden_states[50] -> l_out-49 and hidden_states[0] -> embd.
         assert_eq!(
             HiddenStateTarget::from_hf_hidden_state(50).tensor_name(),
             "l_out-49"
         );
         assert_eq!(
             HiddenStateTarget::from_hf_hidden_state(0).tensor_name(),
-            "inp_embd"
+            "embd"
         );
         assert_eq!(HiddenStateTarget::FinalNorm.tensor_name(), "result_norm");
 
@@ -2719,6 +2971,118 @@ mod tests {
                 &out_bf16
             )
             .is_err());
+
+            // Intermediate parent symlink before `create_dir_all` must also be refused!
+            let nested_under_sym = sym_spool.join("nested").join("leaf");
+            assert!(write_hidden_states_to_spool(
+                &nested_under_sym,
+                "hidden_states.safetensors",
+                HiddenStateSpoolFormat::Safetensors,
+                &out_bf16
+            )
+            .is_err());
+            assert!(
+                !outside_dir.join("nested").exists(),
+                "must not create directories through an intermediate symlink"
+            );
         }
+    }
+
+    #[test]
+    fn ggml_2d_tensor_layout_and_callback_error_recording_and_fallback_guards() {
+        // Dense F32 [4, 3, 1, 1] -> contiguous.
+        let dense = validate_ggml_2d_tensor_layout(
+            "l_out-50",
+            GGML_TYPE_F32,
+            [4, 3, 1, 1],
+            [4, 16, 48, 48],
+            48,
+        )
+        .expect("dense F32");
+        assert!(dense.is_contiguous);
+        assert_eq!(dense.hidden_dim, 4);
+        assert_eq!(dense.n_tokens, 3);
+
+        // Strided 2D view (e.g. `ggml_view_2d` on Qwen3-VL `embd`): nb[1] = 32 > row_bytes = 16.
+        let strided = validate_ggml_2d_tensor_layout(
+            "embd",
+            GGML_TYPE_F32,
+            [4, 3, 1, 1],
+            [4, 32, 96, 96],
+            96,
+        )
+        .expect("strided 2D view");
+        assert!(!strided.is_contiguous);
+        assert_eq!(strided.row_stride_bytes, 32);
+
+        // Reject 3D/4D shapes (`ne[2] != 1` or `ne[3] != 1`).
+        assert!(validate_ggml_2d_tensor_layout(
+            "l_out-50",
+            GGML_TYPE_F32,
+            [4, 3, 2, 1],
+            [4, 16, 48, 96],
+            96
+        )
+        .is_err());
+        // Reject non-contiguous innermost stride `nb[0] != elem_bytes`.
+        assert!(validate_ggml_2d_tensor_layout(
+            "l_out-50",
+            GGML_TYPE_BF16,
+            [4, 2, 1, 1],
+            [4, 16, 32, 32],
+            32
+        )
+        .is_err());
+        // Reject truncated backing `nbytes`.
+        assert!(validate_ggml_2d_tensor_layout(
+            "l_out-50",
+            GGML_TYPE_F32,
+            [4, 3, 1, 1],
+            [4, 32, 96, 96],
+            64
+        )
+        .is_err());
+
+        // `record_raw_ggml_bytes` must record `self.error` on byte length mismatch so `assemble()` surfaces it.
+        let mut cap =
+            HiddenStateCaptureState::new(&[HiddenStateTarget::LayerOut(50)]).expect("cap");
+        assert!(cap
+            .record_raw_ggml_bytes("l_out-50", GGML_TYPE_F32, 4, 2, &[0u8; 12])
+            .is_err());
+        assert!(!cap.should_observe("l_out-50"));
+        let err = cap
+            .assemble(
+                HiddenStateDtype::F32,
+                true,
+                Vec::new(),
+                HiddenStateStats::default(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("byte length"), "{err}");
+
+        // Guarded FinalNorm fallback: single-batch text allowed; multi-batch & multimodal refused.
+        assert_eq!(
+            check_final_norm_ith_fallback(&[HiddenStateTarget::FinalNorm], false, 8, 512, 64)
+                .expect("single batch"),
+            Some(512)
+        );
+        assert!(
+            check_final_norm_ith_fallback(&[HiddenStateTarget::FinalNorm], false, 600, 512, 64)
+                .is_err()
+        );
+        assert!(
+            check_final_norm_ith_fallback(&[HiddenStateTarget::FinalNorm], true, 8, 512, 64)
+                .is_err()
+        );
+        assert!(
+            check_final_norm_ith_fallback(
+                &[HiddenStateTarget::FinalNorm],
+                false,
+                usize::MAX,
+                usize::MAX,
+                64
+            )
+            .is_err()
+        );
     }
 }

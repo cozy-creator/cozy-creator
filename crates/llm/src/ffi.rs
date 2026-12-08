@@ -545,17 +545,23 @@ pub mod mtmd_bridge {
                 ));
             }
 
+            let cid = id
+                .map(|id_str| {
+                    std::ffi::CString::new(id_str)
+                        .map_err(|_| "bitmap id contains NUL byte".to_owned())
+                })
+                .transpose()?;
+
             #[cfg(all(feature = "llama", cozy_llama_mtmd))]
             {
                 // SAFETY: `rgb` has exact length `width * height * 3`; `mtmd_bitmap_init` copies
-                // the pixel buffer internally.
+                // the pixel buffer internally. `cid` was already validated above so no error path
+                // after `mtmd_bitmap_init` can leak `ptr`.
                 let ptr = unsafe { mtmd_bitmap_init(width, height, rgb.as_ptr()) };
                 if ptr.is_null() {
                     return Err("mtmd_bitmap_init returned null".into());
                 }
-                if let Some(id_str) = id {
-                    let cid = std::ffi::CString::new(id_str)
-                        .map_err(|_| "bitmap id contains NUL byte".to_owned())?;
+                if let Some(cid) = &cid {
                     // SAFETY: `ptr` and `cid` are valid.
                     unsafe { mtmd_bitmap_set_id(ptr, cid.as_ptr()) };
                 }
@@ -569,7 +575,7 @@ pub mod mtmd_bridge {
 
             #[cfg(not(all(feature = "llama", cozy_llama_mtmd)))]
             {
-                let _ = (id, is_video, mergeable);
+                let _ = (cid, is_video, mergeable);
                 Err("cozy-llama was built without `libmtmd` (`--features llama` + `libmtmd` in LLAMA_LIB_DIR)".into())
             }
         }
@@ -797,11 +803,18 @@ pub mod mtmd_bridge {
                 }
 
                 // SAFETY: `chunks_ptr` was successfully populated by `mtmd_tokenize`.
-                let (spans, total_tokens, total_pos) = unsafe {
-                    let count = mtmd_input_chunks_size(chunks_ptr);
-                    let mut spans = Vec::with_capacity(count);
-                    for idx in 0..count {
-                        let chunk = mtmd_input_chunks_get(chunks_ptr, idx);
+                let count = unsafe { mtmd_input_chunks_size(chunks_ptr) };
+                let mut spans = Vec::with_capacity(count);
+                for idx in 0..count {
+                    // SAFETY: `idx < count` for `chunks_ptr`.
+                    let chunk = unsafe { mtmd_input_chunks_get(chunks_ptr, idx) };
+                    if chunk.is_null() {
+                        // SAFETY: Free `chunks_ptr` on error before returning.
+                        unsafe { mtmd_input_chunks_free(chunks_ptr) };
+                        return Err(format!("mtmd_input_chunks_get({idx}) returned null"));
+                    }
+                    // SAFETY: `chunk` is verified non-null and owned by `chunks_ptr`.
+                    unsafe {
                         let raw_kind = mtmd_input_chunk_get_type(chunk);
                         let kind = MtmdInputChunkType::from_raw(raw_kind)
                             .unwrap_or(MtmdInputChunkType::Text);
@@ -820,9 +833,13 @@ pub mod mtmd_bridge {
                             text_tokens,
                         });
                     }
-                    let total_tokens = mtmd_helper_get_n_tokens(chunks_ptr);
-                    let total_pos = mtmd_helper_get_n_pos(chunks_ptr);
-                    (spans, total_tokens, total_pos)
+                }
+                // SAFETY: `chunks_ptr` is valid and populated.
+                let (total_tokens, total_pos) = unsafe {
+                    (
+                        mtmd_helper_get_n_tokens(chunks_ptr),
+                        mtmd_helper_get_n_pos(chunks_ptr),
+                    )
                 };
 
                 Ok(OwnedMtmdChunks {
@@ -1170,5 +1187,20 @@ mod tests {
         assert_eq!(offset_of!(MtmdContextParams, progress_callback), 80);
         assert_eq!(offset_of!(MtmdContextParams, progress_callback_user_data), 88);
         assert_eq!(size_of::<MtmdInputChunkType>(), size_of::<c_int>());
+    }
+
+    #[test]
+    fn mtmd_bitmap_rejects_interior_nul_id_before_ffi_allocation() {
+        let err = mtmd_bridge::OwnedMtmdBitmap::from_rgb(
+            2,
+            2,
+            &[0u8; 12],
+            Some("bad\0id"),
+            false,
+            false,
+        )
+        .err()
+        .expect("interior NUL id must be rejected");
+        assert!(err.contains("NUL"), "{err}");
     }
 }

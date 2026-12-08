@@ -19,7 +19,7 @@ use executor_api::{
     Command, Invoke, Load, LoadFacts, Map, PrepareRequest, Release, Start, RESULT_DOCUMENT,
 };
 #[cfg(any(feature = "llama", test))]
-use executor_api::Metrics;
+use executor_api::{Metrics, Output};
 use platform::ipc::{LocalListener, LocalStream};
 use platform::process::{Birth, Exact};
 use serde::{Deserialize, Serialize};
@@ -31,10 +31,13 @@ use crate::allocator::{AccountingBackend, AllocError, AllocatorBridge};
 #[cfg(feature = "cuda")]
 use crate::allocator::VarenaBackend;
 #[cfg(any(feature = "llama", test))]
-use crate::engine::{write_hidden_states_to_spool, GenerationOutput, HiddenStateOutput};
 use crate::engine::{
-    parse_first_device, peak_host_rss_bytes, resolve_safe_spool_path, EngineConfig,
-    HiddenStateDtype, HiddenStateSpec, HiddenStateSpoolFormat, HiddenStateTarget,
+    encode_hidden_states_safetensors, write_hidden_states_to_spool, GenerationOutput,
+    HiddenStateOutput,
+};
+use crate::engine::{
+    parse_first_device, peak_host_rss_bytes, resolve_safe_spool_path, write_file_no_symlink,
+    EngineConfig, HiddenStateDtype, HiddenStateSpec, HiddenStateSpoolFormat, HiddenStateTarget,
 };
 #[cfg(feature = "llama")]
 use crate::engine::live::LlamaEngine;
@@ -1155,7 +1158,7 @@ impl ExecutorServer {
         spec: &HiddenStateSpec,
         output: &HiddenStateOutput,
     ) -> io::Result<Value> {
-        let filename = match spec.resolved_filename() {
+        let base_name = match spec.resolved_filename() {
             Ok(name) => name,
             Err(err) => {
                 return Ok(invoke_failure(
@@ -1167,7 +1170,62 @@ impl ExecutorServer {
                 ));
             }
         };
-        let receipt = match write_hidden_states_to_spool(&invoke.spool, filename, spec.format, output) {
+
+        // Check `invoke.max_output_bytes` BEFORE writing any artifact bytes to disk.
+        let encoded_len = match spec.format {
+            HiddenStateSpoolFormat::Safetensors => match encode_hidden_states_safetensors(output) {
+                Ok(b) => b.len() as u64,
+                Err(err) => {
+                    return Ok(invoke_failure(
+                        &invoke.request_id,
+                        "failed",
+                        "runtime",
+                        "spool_encode_failed",
+                        err.to_string(),
+                    ));
+                }
+            },
+            HiddenStateSpoolFormat::Bin => match output.bytes() {
+                Some(b) => b.len() as u64,
+                None => {
+                    return Ok(invoke_failure(
+                        &invoke.request_id,
+                        "failed",
+                        "runtime",
+                        "spool_encode_failed",
+                        "hidden_states output has no in-memory bytes to write",
+                    ));
+                }
+            },
+        };
+        if invoke.max_output_bytes > 0 && encoded_len > invoke.max_output_bytes {
+            return Ok(invoke_failure(
+                &invoke.request_id,
+                "failed",
+                "runtime",
+                "output_too_large",
+                format!(
+                    "encoded hidden-state bytes ({encoded_len}) exceed max_output_bytes ({})",
+                    invoke.max_output_bytes
+                ),
+            ));
+        }
+
+        // Exact TensorD spool naming convention (`crates/tensord/src/device_executor.rs::spool_name`):
+        // `attempt:<request_id>/tensor/<name>` -> `<spool>/tensor-<name>`.
+        let asset_ref = format!("attempt:{}/tensor/{base_name}", invoke.request_id);
+        let spool_filename = format!("tensor-{base_name}");
+        let media_type = match spec.format {
+            HiddenStateSpoolFormat::Safetensors => "application/x-safetensors",
+            HiddenStateSpoolFormat::Bin => "application/octet-stream",
+        };
+
+        let receipt = match write_hidden_states_to_spool(
+            &invoke.spool,
+            &spool_filename,
+            spec.format,
+            output,
+        ) {
             Ok(r) => r,
             Err(err) => {
                 return Ok(invoke_failure(
@@ -1187,8 +1245,10 @@ impl ExecutorServer {
             "captured_layers": output.captured_layers,
             "token_tags": output.token_tags,
             "artifact": {
+                "asset_ref": asset_ref,
                 "filename": receipt.filename,
                 "format": receipt.format.as_str(),
+                "media_type": media_type,
                 "digest": receipt.digest,
                 "length": receipt.length,
             },
@@ -1202,6 +1262,14 @@ impl ExecutorServer {
             },
         });
         let (digest, length) = write_result_document(&invoke.spool, &doc)?;
+
+        let outputs = vec![Output {
+            output_id: "hidden_states".into(),
+            asset_ref,
+            kind: "tensor".into(),
+            media_type: media_type.into(),
+            size_bytes: Some(receipt.length),
+        }];
 
         let snap = self.allocator.snapshot();
         let memory = self.memory_snapshot(output.stats.memory_breakdown.as_ref());
@@ -1228,6 +1296,8 @@ impl ExecutorServer {
                 "digest": digest,
                 "length": length,
             },
+            "outputs": outputs,
+            "max_output_bytes": (invoke.max_output_bytes > 0).then_some(invoke.max_output_bytes),
             "metrics": metrics,
             "memory": memory,
         }))
@@ -1333,13 +1403,14 @@ pub fn send_text_delta<W: Write>(
 }
 
 /// Write the canonical result JSON to `<spool>/result.canonical` (validated against traversal
-/// and symlinks) and return `(sha256:<hex>, len)`.
+/// and symlinks with atomic `O_NOFOLLOW` open) and return `(sha256:<hex>, len)`.
 pub fn write_result_document(spool: &Path, doc: &Value) -> io::Result<(String, u64)> {
     let path = resolve_safe_spool_path(spool, RESULT_DOCUMENT)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let bytes = serde_json::to_vec(doc)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    fs::write(&path, &bytes)?;
+    write_file_no_symlink(&path, &bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let digest = format!("sha256:{}", hex_digest(&bytes));
     Ok((digest, bytes.len() as u64))
 }
@@ -1742,6 +1813,18 @@ mod tests {
             serde_json::from_slice(&fs::read(dir.path().join(RESULT_DOCUMENT)).expect("read"))
                 .expect("json");
         assert_eq!(read_back, doc);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let spool_sym = dir.path().join("spool-sym-result");
+            fs::create_dir(&spool_sym).expect("mkdir");
+            let outside = dir.path().join("outside-canon.json");
+            fs::write(&outside, b"keep").expect("write outside");
+            symlink(&outside, spool_sym.join(RESULT_DOCUMENT)).expect("symlink");
+            assert!(write_result_document(&spool_sym, &doc).is_err());
+            assert_eq!(fs::read(&outside).expect("outside untouched"), b"keep");
+        }
     }
 
     #[test]
@@ -2346,12 +2429,24 @@ mod tests {
                 "construction": "c-qwen3vl",
                 "entrypoint": "encode_hidden_states",
                 "spool": spool_hs,
+                "max_output_bytes": 1024 * 1024,
             }),
         )
         .expect("invoke hs");
         let reply_hs = read_json(&mut client);
         assert_eq!(reply_hs["ok"], true);
         assert_eq!(reply_hs["outcome"]["terminal"], "succeeded");
+        let frame_hs: Frame = serde_json::from_value(reply_hs.clone()).expect("decode Frame");
+        assert_eq!(frame_hs.max_output_bytes, Some(1024 * 1024));
+        assert_eq!(frame_hs.outputs.len(), 1);
+        assert_eq!(frame_hs.outputs[0].output_id, "hidden_states");
+        assert_eq!(frame_hs.outputs[0].kind, "tensor");
+        assert_eq!(frame_hs.outputs[0].media_type, "application/x-safetensors");
+        assert_eq!(
+            frame_hs.outputs[0].asset_ref,
+            "attempt:req-hs-50/tensor/hidden_states.safetensors"
+        );
+
         let canon_hs: Value = serde_json::from_slice(
             &fs::read(spool_hs.join(RESULT_DOCUMENT)).expect("read hs canonical"),
         )
@@ -2361,9 +2456,70 @@ mod tests {
         assert_eq!(canon_hs["dtype"], "bf16");
         assert_eq!(canon_hs["captured_layers"], json!(["l_out-50"]));
         assert_eq!(canon_hs["token_tags"], json!([1, 0, 0, 1]));
+        assert_eq!(
+            canon_hs["artifact"]["asset_ref"],
+            "attempt:req-hs-50/tensor/hidden_states.safetensors"
+        );
         let artifact_name = canon_hs["artifact"]["filename"].as_str().expect("filename");
-        assert_eq!(artifact_name, "hidden_states.safetensors");
-        assert!(spool_hs.join(artifact_name).is_file());
+        assert_eq!(artifact_name, "tensor-hidden_states.safetensors");
+        let artifact_meta = fs::metadata(spool_hs.join(artifact_name)).expect("artifact exists");
+        assert_eq!(frame_hs.outputs[0].size_bytes, Some(artifact_meta.len()));
+
+        // 3b. Enforce `max_output_bytes`: tiny cap must fail cleanly without writing artifact.
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "prepare_request",
+                "request_id": "req-hs-cap",
+                "construction": "c-qwen3vl",
+                "entrypoint": "encode_hidden_states",
+                "payload": {
+                    "mode": "encode_hidden_states",
+                    "prompt": "Tiny cap test",
+                    "layer_idx": 50,
+                    "dtype": "bf16",
+                }
+            }),
+        )
+        .expect("prepare cap");
+        assert_eq!(read_json(&mut client)["ok"], true);
+        let spool_cap = dir.path().join("spool-hs-cap");
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "invoke",
+                "request_id": "req-hs-cap",
+                "construction": "c-qwen3vl",
+                "entrypoint": "encode_hidden_states",
+                "spool": spool_cap,
+                "max_output_bytes": 4,
+            }),
+        )
+        .expect("invoke cap");
+        let reply_cap = read_json(&mut client);
+        assert_eq!(reply_cap["ok"], false);
+        assert_eq!(reply_cap["outcome"]["code"], "output_too_large");
+        assert!(!spool_cap.join("tensor-hidden_states.safetensors").exists());
+
+        // 3c. PrepareRequest must refuse untrusted `mmproj_path` in request payloads.
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "prepare_request",
+                "request_id": "req-mmproj-reject",
+                "construction": "c-qwen3vl",
+                "entrypoint": "encode_hidden_states",
+                "payload": {
+                    "mode": "encode_hidden_states",
+                    "prompt": "Try loading arbitrary file",
+                    "mmproj_path": "/etc/passwd"
+                }
+            }),
+        )
+        .expect("prepare mmproj reject");
+        let prep_reject = read_json(&mut client);
+        assert_eq!(prep_reject["ok"], false);
+        assert_eq!(prep_reject["code"], "invalid_request");
 
         // 4. Multimodal `generate` (`caption` over image + 2 video frames).
         write_frame(
