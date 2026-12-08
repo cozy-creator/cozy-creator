@@ -41,8 +41,12 @@ check_prebuilt_ready() {
   local req_libs=(libllama.so libggml.so libggml-base.so libggml-cpu.so libggml-cuda.so)
   local req_headers=(
     "${SRC_DIR}/include/llama.h"
+    "${SRC_DIR}/src/llama-ext.h"
+    "${SRC_DIR}/src/llama-arch.h"
     "${SRC_DIR}/ggml/include/ggml.h"
+    "${SRC_DIR}/ggml/include/ggml-backend.h"
     "${SRC_DIR}/tools/mtmd/mtmd.h"
+    "${SRC_DIR}/tools/mtmd/mtmd-helper.h"
   )
   local lib hdr
   for lib in "${req_libs[@]}"; do
