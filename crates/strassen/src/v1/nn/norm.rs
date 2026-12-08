@@ -125,14 +125,14 @@ impl RMSNorm {
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
             let cuda = ctx.engine().cuda_inner()?;
-            let x_va = cuda.resolve_va(&x_c)?;
-            let out_va = cuda.resolve_va(&out)?;
             if x_c.dtype() == DType::F32 {
                 if shift.is_some() || scale.is_some() {
                     return Err(Error::Unsupported(
                         "CUDA FP32 RMSNorm::forward_adaln is not yet exported by sidecar; use non-AdaLN FP32 RMSNorm or BF16".into(),
                     ));
                 }
+                let x_va = cuda.resolve_va(&x_c)?;
+                let out_va = cuda.resolve_va(&out)?;
                 let w_va = match &self.weight {
                     Some(w) => {
                         if w.dtype != DType::F32 {
@@ -210,6 +210,9 @@ impl RMSNorm {
                 }
                 None => None,
             };
+            // Resolve `x_va` and `out_va` strictly AFTER `sh_c`/`sc_c` contiguous allocations!
+            let x_va = cuda.resolve_va(&x_c)?;
+            let out_va = cuda.resolve_va(&out)?;
             let sh_va = match &sh_c {
                 Some(s) => Some(cuda.resolve_va(s)?),
                 None => None,
@@ -235,6 +238,8 @@ impl RMSNorm {
                 } else {
                     ctx.scope(|s| {
                         let unit = s.alloc_like(&x_c)?;
+                        let x_va = cuda.resolve_va(&x_c)?;
+                        let out_va = cuda.resolve_va(&zc_out)?;
                         let unit_va = cuda.resolve_va(&unit)?;
                         cuda.ops().rms_norm_bf16(
                             x_va,
@@ -706,6 +711,15 @@ impl LayerNorm {
                 )));
             }
             let cuda = ctx.engine().cuda_inner()?;
+            let sh_c = match shift {
+                Some(s) => Some(contiguous(ctx, s)?),
+                None => None,
+            };
+            let sc_c = match scale {
+                Some(s) => Some(contiguous(ctx, s)?),
+                None => None,
+            };
+            // Resolve `x_va` and `out_va` strictly AFTER `sh_c`/`sc_c` contiguous allocations!
             let x_va = cuda.resolve_va(&x_c)?;
             let out_va = cuda.resolve_va(&out)?;
             let w_va = match &self.weight {
@@ -714,14 +728,6 @@ impl LayerNorm {
             };
             let b_va = match &self.bias {
                 Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
-                None => None,
-            };
-            let sh_c = match shift {
-                Some(s) => Some(contiguous(ctx, s)?),
-                None => None,
-            };
-            let sc_c = match scale {
-                Some(s) => Some(contiguous(ctx, s)?),
                 None => None,
             };
             let sh_va = match &sh_c {

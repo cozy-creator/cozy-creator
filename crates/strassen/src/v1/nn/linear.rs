@@ -282,8 +282,6 @@ impl Linear {
         let k = self.in_features;
         let n = self.out_features;
         let m = out.numel() / n;
-        let out_va = cuda.resolve_va(out)?;
-        let out_view = TensorView::new(out_va, out.dtype(), vec![m, n])?;
         let bias_view = match &self.bias {
             Some(b) => Some(TensorView::new(
                 cuda.resolve_va(b.as_tensor())?,
@@ -310,24 +308,29 @@ impl Linear {
                     | LinearPrologue::SiTU
             );
 
-            let (x_for_gemm, quant_prologue_opt): (Tensor, Option<CozyInt8Prologue>) =
-                if can_fuse_quant_prologue {
-                    let x_c = contiguous(s, x)?;
-                    let c_pro = build_cozy_int8_prologue(s, cuda, &prologue, m, k)?;
-                    (x_c, c_pro)
-                } else {
-                    let mat = apply_prologue_tensor(s, x, prologue.clone())?;
-                    (mat, None)
-                };
-
-            let x_va = cuda.resolve_va(&x_for_gemm)?;
+            let x_for_gemm: Tensor = if can_fuse_quant_prologue {
+                contiguous(s, x)?
+            } else {
+                apply_prologue_tensor(s, x, prologue.clone())?
+            };
+            let has_fused_quant_prologue =
+                can_fuse_quant_prologue && !matches!(prologue, LinearPrologue::None);
             let x_cols = x_for_gemm.dim(-1)?;
-            let x_view = TensorView::new(x_va, x_for_gemm.dtype(), vec![m, x_cols])?;
 
+            // Resolve every scratch-backed VA strictly AFTER all `s.alloc(...)` and `contiguous(...)`
+            // calls in each arm so geometric scratch-slab growth can never leave a stale `CuDevicePtr`.
             match effective_lane {
                 QuantLane::Int8ConvRot => {
                     let q_act = s.alloc([m, k], DType::I8)?;
                     let act_scales = s.alloc([m], DType::F32)?;
+                    let quant_prologue_opt = if can_fuse_quant_prologue {
+                        build_cozy_int8_prologue(s, cuda, &prologue, m, k)?
+                    } else {
+                        None
+                    };
+                    let x_view =
+                        TensorView::new(cuda.resolve_va(&x_for_gemm)?, x_for_gemm.dtype(), vec![m, x_cols])?;
+                    let out_view = TensorView::new(cuda.resolve_va(out)?, out.dtype(), vec![m, n])?;
                     let q_view = TensorView::new(cuda.resolve_va(&q_act)?, DType::I8, vec![m, k])?;
                     let as_view =
                         TensorView::new(cuda.resolve_va(&act_scales)?, DType::F32, vec![m])?;
@@ -355,6 +358,14 @@ impl Linear {
                 QuantLane::Fp8Rowwise => {
                     let q_act = s.alloc([m, k], DType::Fp8E4m3)?;
                     let act_scales = s.alloc([m], DType::F32)?;
+                    let quant_prologue_opt = if can_fuse_quant_prologue {
+                        build_cozy_int8_prologue(s, cuda, &prologue, m, k)?
+                    } else {
+                        None
+                    };
+                    let x_view =
+                        TensorView::new(cuda.resolve_va(&x_for_gemm)?, x_for_gemm.dtype(), vec![m, x_cols])?;
+                    let out_view = TensorView::new(cuda.resolve_va(out)?, out.dtype(), vec![m, n])?;
                     let q_view =
                         TensorView::new(cuda.resolve_va(&q_act)?, DType::Fp8E4m3, vec![m, k])?;
                     let as_view =
@@ -384,6 +395,9 @@ impl Linear {
                     let act_packed = s.alloc([m, k / 2], DType::U8)?;
                     let ascales = s.alloc([m, k / 16], DType::U8)?;
                     let la = s.alloc([m, rank], DType::Bf16)?;
+                    let x_view =
+                        TensorView::new(cuda.resolve_va(&x_for_gemm)?, x_for_gemm.dtype(), vec![m, x_cols])?;
+                    let out_view = TensorView::new(cuda.resolve_va(out)?, out.dtype(), vec![m, n])?;
                     let p_va = cuda.resolve_weight_part_va(&self.weight, "p")?;
                     let gx_va = cuda.resolve_weight_part_va(&self.weight, "gx")?;
                     let down_va = cuda.resolve_weight_part_va(&self.weight, "down")?;
@@ -431,6 +445,14 @@ impl Linear {
                     }
                     let q_act = s.alloc([m, k], DType::I8)?;
                     let act_scales = s.alloc([m], DType::F32)?;
+                    let quant_prologue_opt = if can_fuse_quant_prologue {
+                        build_cozy_int8_prologue(s, cuda, &prologue, m, k)?
+                    } else {
+                        None
+                    };
+                    let x_view =
+                        TensorView::new(cuda.resolve_va(&x_for_gemm)?, x_for_gemm.dtype(), vec![m, x_cols])?;
+                    let out_view = TensorView::new(cuda.resolve_va(out)?, out.dtype(), vec![m, n])?;
                     let q_view = TensorView::new(cuda.resolve_va(&q_act)?, DType::I8, vec![m, k])?;
                     let as_view =
                         TensorView::new(cuda.resolve_va(&act_scales)?, DType::F32, vec![m])?;
@@ -465,6 +487,9 @@ impl Linear {
                             self.name()
                         )));
                     }
+                    let x_view =
+                        TensorView::new(cuda.resolve_va(&x_for_gemm)?, x_for_gemm.dtype(), vec![m, x_cols])?;
+                    let out_view = TensorView::new(cuda.resolve_va(out)?, out.dtype(), vec![m, n])?;
                     let w_va = cuda.resolve_va(self.weight.as_tensor())?;
                     let ws_va = cuda.resolve_weight_part_va(&self.weight, "scale")?;
                     let ws2_va = cuda.resolve_weight_part_va(&self.weight, "scale_2")?;
@@ -481,6 +506,9 @@ impl Linear {
                     )?;
                 }
                 QuantLane::Bf16 | QuantLane::Fp16 => {
+                    let x_view =
+                        TensorView::new(cuda.resolve_va(&x_for_gemm)?, x_for_gemm.dtype(), vec![m, x_cols])?;
+                    let out_view = TensorView::new(cuda.resolve_va(out)?, out.dtype(), vec![m, n])?;
                     let w_va = cuda.resolve_va(self.weight.as_tensor())?;
                     let w_view = TensorView::new(w_va, self.weight.dtype, vec![n, k])?;
                     gpu_ops::linear_bf16(
@@ -511,13 +539,12 @@ impl Linear {
                         out.dtype()
                     )));
                 }
-                let x_lora = if quant_prologue_opt.is_some() {
+                let x_lora = if has_fused_quant_prologue {
                     // When prologue was fused inside quantized GEMM, materialize post-prologue input for LoRA branch.
                     apply_prologue_tensor(s, x, prologue)?
                 } else {
                     x_for_gemm
                 };
-                let xl_va = cuda.resolve_va(&x_lora)?;
                 for delta in deltas {
                     if delta.dora_magnitude.is_some() {
                         return Err(Error::Unsupported(format!(
@@ -544,6 +571,9 @@ impl Linear {
                     let r = delta.rank;
                     let tmp_h = s.alloc([m, r], DType::Bf16)?;
                     let tmp_out = s.alloc([m, n], DType::Bf16)?;
+                    // Resolve `xl_va` and `out_va` strictly AFTER `tmp_h`/`tmp_out` allocations!
+                    let xl_va = cuda.resolve_va(&x_lora)?;
+                    let out_va = cuda.resolve_va(out)?;
                     let th_va = cuda.resolve_va(&tmp_h)?;
                     let to_va = cuda.resolve_va(&tmp_out)?;
                     cuda.cublas().linear_bf16(

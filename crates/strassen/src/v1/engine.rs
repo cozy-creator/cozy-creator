@@ -625,11 +625,11 @@ impl Engine {
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 let mut slabs = cuda.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
-                let needs_alloc = slabs
-                    .get(&arena_id)
-                    .is_none_or(|buf| buf.bytes() < capacity_bytes);
-                if needs_alloc {
-                    let alloc_len = capacity_bytes.max(256);
+                let prev_cap = slabs.get(&arena_id).map_or(0, |buf| buf.bytes());
+                if prev_cap < capacity_bytes {
+                    let alloc_len = capacity_bytes
+                        .max(prev_cap.saturating_mul(2))
+                        .max(256 * 1024 * 1024);
                     let new_buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
                     if let Some(old_buf) = slabs.get(&arena_id) {
                         let copy_len = live_prefix_bytes.min(old_buf.bytes()).min(new_buf.bytes());
@@ -1109,9 +1109,22 @@ impl CudaEngineInner {
                         slice.key, region.stable_va
                     ))
                 })?;
+                let phys_bytes = region.tensor_primary_bytes(&slice.key);
+                if let Some(phys) = phys_bytes
+                    && view_off != 0
+                    && phys < span_bytes as u64
+                {
+                    return Err(Error::Weights(format!(
+                        "weight {:?} cannot apply non-zero view_byte_offset {view_off} to quantized primary payload ({phys} B < logical span {span_bytes} B)",
+                        slice.key
+                    )));
+                }
+                let effective_span = phys_bytes
+                    .map(|phys| (span_bytes as u64).min(phys))
+                    .unwrap_or(span_bytes as u64);
                 let end = rel
                     .checked_add(view_off as u64)
-                    .and_then(|v| v.checked_add(span_bytes as u64))
+                    .and_then(|v| v.checked_add(effective_span))
                     .ok_or_else(|| Error::Weights("weight region span overflow".into()))?;
                 let region_cap = region.layout.aligned_bytes.max(256);
                 if end > region_cap {

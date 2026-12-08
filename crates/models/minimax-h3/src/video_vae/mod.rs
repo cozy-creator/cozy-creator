@@ -509,6 +509,34 @@ mod tests {
         assert!(ctx.to_host_f32(&tiled).unwrap().iter().all(|v| v.is_finite()));
     }
 
+    #[test]
+    fn encoder_multi_tile_multi_frame_rewinds_outer_scratch_to_zero() {
+        let mut cfg = tiny_encoder_config();
+        // Multi-tile batch size > 1 so we also verify multi-frame (T > 1) forces 1-tile-at-a-time.
+        cfg.tile_batch_size = 4;
+        let loader = WeightLoader::synthetic(QuantLane::Bf16, 4242);
+        let enc = H3VaeEncoder::load(cfg, &loader).unwrap();
+        let ctx = StepCtx::new(32 * 1024 * 1024);
+
+        // T=6 (> clip_length=5 => 2 temporal clips) × 24×24 (2×2 spatial tiles) = 8 tile passes.
+        let data: Vec<f32> = (0..3 * 6 * 24 * 24)
+            .map(|i| ((i as f32) * 0.03).sin())
+            .collect();
+        let x = ctx.from_host_f32(&data, [1, 3, 6, 24, 24]).unwrap();
+        assert_eq!(ctx.scratch().cursor(), 0);
+
+        let moments = enc.encode_moments(&ctx, &x, true).unwrap();
+        assert_eq!(
+            ctx.scratch().cursor(),
+            0,
+            "H3VaeEncoder::encode_moments must rewind 100% of outer scratch across multi-tile multi-frame video clips"
+        );
+        // 2 clips × 2 latents/clip - token_drop(1) = 3 latent frames, 24/4 = 6 spatial.
+        assert_eq!(moments.shape(), &[1, 8, 3, 6, 6]);
+        let vals = ctx.to_host_f32(&moments).unwrap();
+        assert!(vals.iter().all(|v| v.is_finite()));
+    }
+
     // ------------------------------------------------------------------------
     // 5. Parameterized H3ViTDecoder Tests (Video3d, Image2d, PH3Image3d)
     // ------------------------------------------------------------------------

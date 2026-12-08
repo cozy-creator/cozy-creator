@@ -484,28 +484,34 @@ impl H3VaeEncoder {
             )));
         }
         let out = self.weights.with_pinned(ctx, |w| {
-            let mut h = w
-                .conv_in
-                .forward(ctx, x)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
-            for block in &w.down_blocks {
-                h = block
-                    .forward(ctx, &h)
+            ctx.scope(|s| {
+                let mut h = w
+                    .conv_in
+                    .forward(s, x)
                     .map_err(|e| strassen::Error::Config(e.to_string()))?;
-            }
-            h = w.norm_out.forward_time_isolated(ctx, &h, true)?;
-            h = w
-                .conv_out
-                .forward(ctx, &h)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
-            w.quant_conv.forward(ctx, &h)
+                for block in &w.down_blocks {
+                    h = block
+                        .forward(s, &h)
+                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                }
+                h = w.norm_out.forward_time_isolated(s, &h, true)?;
+                h = w
+                    .conv_out
+                    .forward(s, &h)
+                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                let q = w.quant_conv.forward(s, &h)?;
+                let mut out_p = s.alloc_persistent(q.dim_vec(), q.dtype())?;
+                copy_into(s, &q, &mut out_p)?;
+                Ok(out_p)
+            })
         })?;
         Ok(out)
     }
 
     /// Encode one temporal clip `[B, C, T, H, W]`, optionally using spatial tiling (`256×256`,
-    /// min overlap `64`, linear blend in latent space). Uniform tiles are batched up to
-    /// `config.tile_batch_size` to bound scratch memory while matching per-tile math exactly.
+    /// min overlap `64`, linear blend in latent space). Uniform single-frame (`T == 1`) tiles are
+    /// batched up to `config.tile_batch_size`, while multi-frame video clips (`T > 1`) encode 1
+    /// spatial tile at a time with full per-tile scratch rewind to bound peak VRAM.
     pub fn encode_clip(&self, ctx: &StepCtx, x: &Tensor, use_tiling: bool) -> Result<Tensor> {
         if !use_tiling {
             return self.encode_clip_untiled(ctx, x);
@@ -517,6 +523,7 @@ impl H3VaeEncoder {
             )));
         }
         let batch = x.dim(0)?;
+        let num_frames = x.dim(2)?;
         let h = x.dim(3)?;
         let w = x.dim(4)?;
         let ratio = self.config.spatial_compression_ratio();
@@ -530,31 +537,49 @@ impl H3VaeEncoder {
             return self.encode_clip_untiled(ctx, x);
         }
 
-        let mut flat_tiles = Vec::with_capacity(grid.num_tiles());
+        let mut tile_coords = Vec::with_capacity(grid.num_tiles());
         for (&ys, &yl) in grid.y.starts.iter().zip(grid.y.lengths.iter()) {
             for (&xs, &xl) in grid.x.starts.iter().zip(grid.x.lengths.iter()) {
-                let tile = x.narrow(3, ys, yl)?.narrow(4, xs, xl)?.contiguous(ctx)?;
-                flat_tiles.push(tile);
+                tile_coords.push((ys, yl, xs, xl));
             }
         }
 
-        let mut encoded_tiles = Vec::with_capacity(flat_tiles.len());
-        if grid.all_tiles_same_size() && self.config.tile_batch_size > 1 {
-            for chunk in flat_tiles.chunks(self.config.tile_batch_size) {
-                let chunk_batch = if chunk.len() == 1 {
-                    chunk[0].clone()
-                } else {
-                    let refs: Vec<&Tensor> = chunk.iter().collect();
-                    cat(ctx, &refs, 0)?
-                };
-                let moments_batch = self.encode_clip_untiled(ctx, &chunk_batch)?;
-                for i in 0..chunk.len() {
-                    encoded_tiles.push(moments_batch.narrow(0, i * batch, batch)?.contiguous(ctx)?);
-                }
+        let mut encoded_tiles = Vec::with_capacity(tile_coords.len());
+        if num_frames == 1 && grid.all_tiles_same_size() && self.config.tile_batch_size > 1 {
+            for chunk in tile_coords.chunks(self.config.tile_batch_size) {
+                let chunk_out: Vec<Tensor> = ctx.scope(|s| {
+                    let mut tiles = Vec::with_capacity(chunk.len());
+                    for &(ys, yl, xs, xl) in chunk {
+                        tiles.push(x.narrow(3, ys, yl)?.narrow(4, xs, xl)?.contiguous(s)?);
+                    }
+                    let chunk_batch = if tiles.len() == 1 {
+                        tiles.into_iter().next().unwrap()
+                    } else {
+                        let refs: Vec<&Tensor> = tiles.iter().collect();
+                        cat(s, &refs, 0)?
+                    };
+                    let moments_batch = self
+                        .encode_clip_untiled(s, &chunk_batch)
+                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                    let mut split = Vec::with_capacity(chunk.len());
+                    for i in 0..chunk.len() {
+                        let sub = moments_batch.narrow(0, i * batch, batch)?.contiguous(s)?;
+                        let mut p = s.alloc_persistent(sub.dim_vec(), sub.dtype())?;
+                        copy_into(s, &sub, &mut p)?;
+                        split.push(p);
+                    }
+                    Ok(split)
+                })?;
+                encoded_tiles.extend(chunk_out);
             }
         } else {
-            for tile in &flat_tiles {
-                encoded_tiles.push(self.encode_clip_untiled(ctx, tile)?);
+            for &(ys, yl, xs, xl) in &tile_coords {
+                let tile_moments = ctx.scope(|s| {
+                    let tile = x.narrow(3, ys, yl)?.narrow(4, xs, xl)?.contiguous(s)?;
+                    self.encode_clip_untiled(s, &tile)
+                        .map_err(|e| strassen::Error::Config(e.to_string()))
+                })?;
+                encoded_tiles.push(tile_moments);
             }
         }
 
@@ -565,7 +590,14 @@ impl H3VaeEncoder {
         }
         let lat_y_ov = grid.y.latent_overlaps(ratio)?;
         let lat_x_ov = grid.x.latent_overlaps(ratio)?;
-        stitch_tiles(ctx, &rows, &lat_y_ov, &lat_x_ov)
+        let stitched = ctx.scope(|s| {
+            let st = stitch_tiles(s, &rows, &lat_y_ov, &lat_x_ov)
+                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+            let mut out_p = s.alloc_persistent(st.dim_vec(), st.dtype())?;
+            copy_into(s, &st, &mut out_p)?;
+            Ok(out_p)
+        })?;
+        Ok(stitched)
     }
 
     /// Encode a 1-frame image (`T == 1`) or multi-frame video clip (`T = 17n + 5`, e.g. `22`,
@@ -588,45 +620,55 @@ impl H3VaeEncoder {
             return self.encode_clip(ctx, x, use_tiling);
         }
 
-        let x_padded = if plan.pad_frames > 0 {
-            let last_frame = x.narrow(2, num_frames - 1, 1)?;
-            let mut parts: Vec<&Tensor> = Vec::with_capacity(1 + plan.pad_frames);
-            parts.push(x);
-            for _ in 0..plan.pad_frames {
-                parts.push(&last_frame);
+        let out = ctx.scope(|s| {
+            let x_padded = if plan.pad_frames > 0 {
+                let last_frame = x.narrow(2, num_frames - 1, 1)?;
+                let mut parts: Vec<&Tensor> = Vec::with_capacity(1 + plan.pad_frames);
+                parts.push(x);
+                for _ in 0..plan.pad_frames {
+                    parts.push(&last_frame);
+                }
+                cat(s, &parts, 2)?
+            } else {
+                x.clone()
+            };
+
+            let mut clip_moments = Vec::with_capacity(plan.num_clips);
+            for c in 0..plan.num_clips {
+                let m = s.scope(|cs| {
+                    let clip = x_padded
+                        .narrow(2, c * plan.clip_length, plan.clip_length)?
+                        .contiguous(cs)?;
+                    self.encode_clip(cs, &clip, use_tiling)
+                        .map_err(|e| strassen::Error::Config(e.to_string()))
+                })?;
+                clip_moments.push(m);
             }
-            cat(ctx, &parts, 2)?
-        } else {
-            x.clone()
-        };
 
-        let mut clip_moments = Vec::with_capacity(plan.num_clips);
-        for c in 0..plan.num_clips {
-            let clip = x_padded
-                .narrow(2, c * plan.clip_length, plan.clip_length)?
-                .contiguous(ctx)?;
-            clip_moments.push(self.encode_clip(ctx, &clip, use_tiling)?);
-        }
+            let refs: Vec<&Tensor> = clip_moments.iter().collect();
+            let all_moments = if refs.len() == 1 {
+                clip_moments.into_iter().next().unwrap()
+            } else {
+                cat(s, &refs, 2)?
+            };
 
-        let refs: Vec<&Tensor> = clip_moments.iter().collect();
-        let all_moments = if refs.len() == 1 {
-            clip_moments.into_iter().next().unwrap()
-        } else {
-            cat(ctx, &refs, 2)?
-        };
-
-        if plan.token_drop > 0 {
-            let t_lat = all_moments.dim(2)?;
-            if t_lat <= plan.token_drop {
-                return Err(MinimaxH3Error::Geometry(format!(
-                    "encoded latent length {t_lat} <= token_drop {}",
-                    plan.token_drop
-                )));
-            }
-            Ok(all_moments.narrow(2, 0, t_lat - plan.token_drop)?.contiguous(ctx)?)
-        } else {
-            Ok(all_moments)
-        }
+            let final_moments = if plan.token_drop > 0 {
+                let t_lat = all_moments.dim(2)?;
+                if t_lat <= plan.token_drop {
+                    return Err(strassen::Error::Config(format!(
+                        "encoded latent length {t_lat} <= token_drop {}",
+                        plan.token_drop
+                    )));
+                }
+                all_moments.narrow(2, 0, t_lat - plan.token_drop)?.contiguous(s)?
+            } else {
+                all_moments.contiguous(s)?
+            };
+            let mut out_p = s.alloc_persistent(final_moments.dim_vec(), final_moments.dtype())?;
+            copy_into(s, &final_moments, &mut out_p)?;
+            Ok(out_p)
+        })?;
+        Ok(out)
     }
 
     /// Encode a 4-D ImageNet-normalized image `[B, 3, H, W]` into 4-D posterior moments
