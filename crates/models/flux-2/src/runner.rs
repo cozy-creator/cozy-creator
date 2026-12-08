@@ -457,6 +457,7 @@ pub mod gpu {
     use std::io::Write;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
     use tensorfs::store::{Checkpoint, Store};
@@ -665,10 +666,27 @@ pub mod gpu {
         }
     }
 
+    /// Final output of a FLUX.2 GPU denoising run (packed latent + telemetry + cancel flag).
+    #[derive(Debug, Clone)]
+    pub struct Flux2DenoiseOutput {
+        pub latent_f32: Vec<f32>,
+        pub cancelled: bool,
+        pub report: Flux2BenchReport,
+    }
+
     impl Flux2GpuRunner {
         /// Construct a live GPU runner from either a `tensorfs` checkpoint (`config.store_path`)
         /// or synthetic BF16/INT8 weights (`config.synthetic == true`).
         pub fn build(config: &Flux2BenchConfig) -> Result<Self> {
+            Self::build_with_checkpoint(None, config)
+        }
+
+        /// Construct a live GPU runner using an already-opened TensorFS [`Checkpoint`] (when
+        /// provided) or falling back to `config.store_path` / synthetic weights.
+        pub fn build_with_checkpoint(
+            preopened_checkpoint: Option<Arc<Checkpoint>>,
+            config: &Flux2BenchConfig,
+        ) -> Result<Self> {
             if config.width == 0
                 || config.height == 0
                 || !config.width.is_multiple_of(FLUX2_PATCH_PX)
@@ -679,7 +697,7 @@ pub mod gpu {
                     config.width, config.height
                 )));
             }
-            if !config.synthetic && config.store_path.is_none() {
+            if preopened_checkpoint.is_none() && !config.synthetic && config.store_path.is_none() {
                 return Err(Error::Config(
                     "specify either `--store <CHECKPOINT>` or `--synthetic` for `--bench-flux2`"
                         .into(),
@@ -707,7 +725,14 @@ pub mod gpu {
 
             // 2. Resolve FLUX.2 architecture & weight layout from TensorFS or synthetic generator.
             let meta_t0 = Instant::now();
-            let (checkpoint, model, resolved) = if let Some(ref store_path) = config.store_path {
+            let (checkpoint, model, resolved) = if let Some(ck) = preopened_checkpoint {
+                let tf = ck.component("transformer")?;
+                let model = Flux2Model::from_component(tf)
+                    .map_err(|e| Error::Config(e.to_string()))?;
+                let resolved = CheckpointResolver::resolve(ck.header(), &model)?
+                    .repack_for_execution(allow_int8);
+                (Some(ck), model, resolved)
+            } else if let Some(ref store_path) = config.store_path {
                 let cache_store = config
                     .store_cache_path
                     .clone()
@@ -1087,10 +1112,60 @@ pub mod gpu {
             })
         }
 
+        /// Return `(width, height, img_tokens, txt_tokens, in_channels, joint_attention_dim)`.
+        pub fn dims(&self) -> (u32, u32, usize, usize, u64, u64) {
+            (
+                self.width,
+                self.height,
+                self.img_tokens,
+                self.txt_tokens,
+                self.model.config.in_channels,
+                self.model.config.joint_attention_dim,
+            )
+        }
+
+        /// Upload fresh BF16 latent noise and text embeddings onto a warm `Flux2GpuRunner`
+        /// so repeated `Invoke` calls reuse already-resident weights and captured block graphs.
+        pub fn set_inputs_bf16(&mut self, latent_bf16: &[u8], text_embeds_bf16: &[u8]) -> Result<()> {
+            if latent_bf16.len() != self.scratch.latent_x.bytes() {
+                return Err(Error::Config(format!(
+                    "FLUX.2 latent buffer length {} != expected {}",
+                    latent_bf16.len(),
+                    self.scratch.latent_x.bytes()
+                )));
+            }
+            if text_embeds_bf16.len() != self.scratch.text_embeds.bytes() {
+                return Err(Error::Config(format!(
+                    "FLUX.2 text_embeds buffer length {} != expected {}",
+                    text_embeds_bf16.len(),
+                    self.scratch.text_embeds.bytes()
+                )));
+            }
+            let copy_stream = self.runtime.copy_stream_handle();
+            self.scratch.latent_x.upload_sync(latent_bf16, copy_stream)?;
+            self.scratch
+                .text_embeds
+                .upload_sync(text_embeds_bf16, copy_stream)?;
+            Ok(())
+        }
+
         /// Execute `config.steps` full FLUX.2 denoising steps on GPU, capturing per-block
         /// `CUgraphExec` graphs on step 0 and replaying them on steps `1..steps` with hardware-
         /// overlapped async `varena` lookahead prefetch, returning complete timing/VRAM/parity telemetry.
         pub fn run_benchmark(&mut self, config: &Flux2BenchConfig) -> Result<Flux2BenchReport> {
+            self.run_with_progress(config, None, |_, _, _| Ok(true))
+                .map(|out| out.report)
+        }
+
+        /// Execute `config.steps` FLUX.2 denoising steps on GPU, checking `cancel_flag` before
+        /// step 0, before every step, and before invoking `on_step(step_1based, total_steps,
+        /// step_ms)`. Returning `Ok(false)` from `on_step` also cancels cleanly.
+        pub fn run_with_progress(
+            &mut self,
+            config: &Flux2BenchConfig,
+            cancel_flag: Option<&AtomicBool>,
+            mut on_step: impl FnMut(usize, usize, f64) -> Result<bool>,
+        ) -> Result<Flux2DenoiseOutput> {
             let timesteps = if let Some(ref sigmas) = self.loaded_sigmas {
                 sigmas.clone()
             } else {
@@ -1126,6 +1201,7 @@ pub mod gpu {
             let mut total_vram_bytes = 0u64;
             let mut prefetch_hits = 0u64;
             let mut prefetch_stall_ms = 0.0_f64;
+            let mut cancelled = false;
 
             let mut block_events = Vec::with_capacity(self.blocks.len());
             for _ in 0..self.blocks.len() {
@@ -1151,6 +1227,10 @@ pub mod gpu {
             let denoise_start = Instant::now();
 
             for (step_idx, win) in timesteps.windows(2).enumerate() {
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    cancelled = true;
+                    break;
+                }
                 let t_now = win[0];
                 let t_next = win[1];
                 let step_t0 = Instant::now();
@@ -1307,7 +1387,8 @@ pub mod gpu {
                 // 3. Final head (`norm_out` + `proj_out`) + exact BF16 Euler update.
                 self.run_suffix_and_euler((t_next - t_now) as f32)?;
                 self.runtime.sync_compute()?;
-                step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
+                let this_step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+                step_ms.push(this_step_ms);
 
                 let h2d_after_step = self
                     .varena_upload
@@ -1355,6 +1436,15 @@ pub mod gpu {
                     if used > peak_vram_used_bytes {
                         peak_vram_used_bytes = used;
                     }
+                }
+
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    cancelled = true;
+                    break;
+                }
+                if !on_step(step_idx + 1, total_steps, this_step_ms)? {
+                    cancelled = true;
+                    break;
                 }
             }
 
@@ -1449,7 +1539,7 @@ pub mod gpu {
                 .unwrap_or("bf16")
                 .to_owned();
 
-            Ok(Flux2BenchReport {
+            let report = Flux2BenchReport {
                 variant: self.model.variant_name(),
                 sm_code,
                 weight_lane: weight_lane_str,
@@ -1514,6 +1604,11 @@ pub mod gpu {
                 latent_stats,
                 loaded_inputs_dir: self.loaded_inputs_dir.clone(),
                 dumped_latent_path,
+            };
+            Ok(Flux2DenoiseOutput {
+                latent_f32: f32_values,
+                cancelled,
+                report,
             })
         }
 

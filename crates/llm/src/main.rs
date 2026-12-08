@@ -1,7 +1,7 @@
 //! Native zero-Python `cozy-llm` executor binary.
 //!
 //! Modes:
-//! 1. **TensorD IPC seam**: `cozy-llm --socket <path> --root <dir>`
+//! 1. **TensorD IPC seam**: `cozy-llm --connect <ENDPOINT> --root <dir>` (or `--socket <path> --root <dir>`, or `--listen <path> --root <dir>`)
 //! 2. **Standalone generation & benchmark**: `cozy-llm --generate (--store <dir> [--header <sha256>] | --gguf <path>) --prompt "..." --max-tokens 64 --temperature 0.0`
 //! 3. **CPU metadata inspection**: `cozy-llm --inspect-store <dir> --header <sha256>`
 
@@ -9,12 +9,12 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
-#[cfg(any(unix, feature = "llama"))]
+use cozy_llm::allocator::{AccountingBackend, AllocatorBridge};
 use cozy_llm::engine::EngineConfig;
 use cozy_llm::loader::{open_checkpoint_by_id, GgufMetadataPlan};
-#[cfg(unix)]
 use cozy_llm::server::ExecutorServer;
 use tensorfs::store::{Checkpoint, Store};
 
@@ -25,9 +25,15 @@ use tensorfs::store::{Checkpoint, Store};
     about = "Zero-Python Rust libllama executor on TensorFS + varena"
 )]
 struct Cli {
-    /// Executor seam Unix socket created by TensorD.
-    #[arg(long)]
-    socket: Option<PathBuf>,
+    /// Connect to a TensorD/Calcifer `executor-api` listener endpoint (Unix domain socket on
+    /// Linux/macOS, Windows Named Pipe on Windows). `--socket` is accepted as an alias.
+    #[arg(long = "connect", alias = "socket", value_name = "ENDPOINT", conflicts_with = "listen")]
+    connect: Option<PathBuf>,
+
+    /// Bind a standalone cross-platform `executor-api` IPC listener at `<PATH>` (Unix domain
+    /// socket on Linux/macOS, Windows Named Pipe on Windows) for standalone testing.
+    #[arg(long = "listen", value_name = "PATH", conflicts_with = "connect")]
+    listen: Option<PathBuf>,
 
     /// Executor working root directory.
     #[arg(long, default_value = ".")]
@@ -160,60 +166,45 @@ fn main() -> ExitCode {
         }
     }
 
-    let Some(socket_path) = cli.socket.clone() else {
+    if cli.connect.is_none() && cli.listen.is_none() {
         eprintln!(
-            "error: provide --socket <path> (TensorD seam), --generate (--store <dir> | --gguf <path>) --prompt \"...\", or --inspect-store <dir> --header <sha256>"
+            "error: provide --connect/--socket <endpoint> (TensorD seam), --listen <path>, --generate (--store <dir> | --gguf <path>) --prompt \"...\", or --inspect-store <dir> --header <sha256>"
         );
         return ExitCode::from(2);
+    }
+
+    let config = engine_config_from_cli(&cli);
+    let budget_bytes = cli.budget_mb.map(|mb| mb.saturating_mul(1024 * 1024));
+    let mut server = if cli.no_varena {
+        let bridge = AllocatorBridge::new(Arc::new(AccountingBackend::new()), budget_bytes);
+        ExecutorServer::new_with_config(cli.root.clone(), bridge, config)
+    } else {
+        let srv = ExecutorServer::with_live_runtime(cli.root.clone(), config);
+        if budget_bytes.is_some() {
+            srv.allocator().set_budget(budget_bytes);
+        }
+        srv
     };
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::net::UnixStream;
-        use std::sync::Arc;
-        use cozy_llm::allocator::{AccountingBackend, AllocatorBridge};
-
-        let stream = match UnixStream::connect(&socket_path) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("failed to connect to {}: {err}", socket_path.display());
-                return ExitCode::FAILURE;
-            }
-        };
-        let config = engine_config_from_cli(&cli);
-        let budget_bytes = cli.budget_mb.map(|mb| mb.saturating_mul(1024 * 1024));
-        let mut server = if cli.no_varena {
-            let bridge = AllocatorBridge::new(Arc::new(AccountingBackend::new()), budget_bytes);
-            ExecutorServer::new_with_config(cli.root, bridge, config)
-        } else {
-            let srv = ExecutorServer::with_live_runtime(cli.root, config);
-            if budget_bytes.is_some() {
-                srv.allocator().set_budget(budget_bytes);
-            }
-            srv
-        };
-        let serve_res = server.serve_unix(stream);
-        let shutdown_res = server.shutdown();
-        if let Err(err) = serve_res {
-            eprintln!("executor seam error: {err}");
-            return ExitCode::FAILURE;
-        }
-        if let Err(err) = shutdown_res {
-            eprintln!("executor shutdown error: {err}");
-            return ExitCode::FAILURE;
-        }
-        ExitCode::SUCCESS
+    let serve_res = if let Some(endpoint) = &cli.connect {
+        server.serve_connect(endpoint)
+    } else if let Some(listen_path) = &cli.listen {
+        server.serve_listen(listen_path)
+    } else {
+        unreachable!("checked above")
+    };
+    let shutdown_res = server.shutdown();
+    if let Err(err) = serve_res {
+        eprintln!("executor seam error: {err}");
+        return ExitCode::FAILURE;
     }
-
-    #[cfg(not(unix))]
-    {
-        let _ = socket_path;
-        eprintln!("error: Unix socket executor seam is only supported on Unix targets");
-        ExitCode::FAILURE
+    if let Err(err) = shutdown_res {
+        eprintln!("executor shutdown error: {err}");
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
 }
 
-#[cfg(any(unix, feature = "llama"))]
 fn engine_config_from_cli(cli: &Cli) -> EngineConfig {
     let default_gpu_layers = if cfg!(feature = "cuda") { -1 } else { 0 };
     EngineConfig {

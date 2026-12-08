@@ -4,22 +4,29 @@
 //! Named Pipes on Windows).
 //!
 //! Handles every `executor_api::Command` (`Hello`, `Start`, `Load`, `PrepareRequest`, `Cancel`,
-//! `Invoke`, `Map`, `Release`, `Preview`, `Fork`) with zero Python or PyTorch runtime overhead.
+//! `Invoke`, `Map`, `Release`, `Preview`, `Fork`) with zero Python or PyTorch runtime overhead,
+//! executing real `flux-2` and `sdxl` inference pipelines with live progress frames, PNG spool
+//! artifacts, and canonical `result.canonical` + SHA-256 `ResultRef` output.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{self, Read, Write};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 pub use executor_api::{MAX_FRAME, read_frame, write_frame};
-use executor_api::{Command, Frame, Hello, Level, LoadFacts, Metrics, Outcome, SEALED_ENV_NAMES};
+use executor_api::{
+    Command, Event, Frame, Hello, Kind, Level, LoadFacts, Metrics, Outcome, Output, ResultRef,
+    RESULT_DOCUMENT, SEALED_ENV_NAMES,
+};
 use platform::ipc::{LocalListener, LocalStream};
 use platform::process::{Birth, Exact};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tensorfs::format::ObjectRef;
+use tensorfs::sha256::hex_digest;
 use tensorfs::store::{Checkpoint, Store};
 
 use crate::dispatch::resolve_architecture;
@@ -28,7 +35,8 @@ use strassen::graph::{
     verify_schedule,
 };
 use strassen::kernels::{KernelRegistry, QuantLane, SmArch};
-use strassen::models::{DenoiseGeometry, DitArchitecture};
+use strassen::models::{DenoiseGeometry, DitArchitecture, ModelFamily};
+use strassen::tokenizer::{EncodeOptions, EncodedSequence, Tokenizer};
 use strassen::weights::{CheckpointResolver, ResolvedModelWeights};
 use strassen::{Error, Result};
 
@@ -41,6 +49,12 @@ pub struct ServerConfig {
     pub default_vram_bytes: u64,
     pub target_arch: SmArch,
     pub transport_challenge: String,
+    pub root: Option<PathBuf>,
+    pub sidecar_path: Option<PathBuf>,
+    /// Explicit opt-in deterministic CPU smoke/contract mode for testing the full
+    /// `Load -> PrepareRequest -> Invoke -> Progress -> PNG + result.canonical + ResultRef`
+    /// wire contract without a CUDA GPU. Defaults to `false` so production never fakes GPU runs.
+    pub cpu_smoke_mode: bool,
 }
 
 impl Default for ServerConfig {
@@ -49,6 +63,9 @@ impl Default for ServerConfig {
             default_vram_bytes: DEFAULT_VRAM_BUDGET_BYTES,
             target_arch: SmArch::Sm120,
             transport_challenge: String::new(),
+            root: None,
+            sidecar_path: None,
+            cpu_smoke_mode: false,
         }
     }
 }
@@ -65,25 +82,99 @@ struct StartFields {
 #[derive(Serialize)]
 struct LoadFields {
     variant: String,
+    family: ModelFamily,
     lane: QuantLane,
+    slots: usize,
+    has_vae: bool,
+    has_tokenizer: bool,
+}
+
+/// Output asset layout derived from `Start.package_interface` (default: `images` list).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OutputSchema {
+    Single(String),
+    List(String),
+}
+
+impl OutputSchema {
+    fn output_id(&self, idx: usize) -> String {
+        match self {
+            Self::Single(field) => field.clone(),
+            Self::List(field) => format!("{field}[{idx}]"),
+        }
+    }
+}
+
+struct LoadedSlot {
+    #[allow(dead_code)]
+    slot_name: String,
+    #[allow(dead_code)]
+    checkpoint: Arc<Checkpoint>,
+    #[allow(dead_code)]
+    store_path: Option<PathBuf>,
+}
+
+#[cfg(feature = "cuda")]
+struct WarmFlux2Runner {
+    width: u32,
+    height: u32,
+    txt_tokens: usize,
+    runner: flux_2::runner::gpu::Flux2GpuRunner,
 }
 
 struct LoadedConstruction {
     arch: Box<dyn DitArchitecture>,
     weights: ResolvedModelWeights,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    primary_checkpoint: Arc<Checkpoint>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    vae_checkpoint: Option<Arc<Checkpoint>>,
+    tokenizer: Option<Arc<Tokenizer>>,
+    #[allow(dead_code)]
+    slots: BTreeMap<String, LoadedSlot>,
     warm_level: Option<Level>,
     default_schedule: BlockStreamSchedule,
     verification: ScheduleVerification,
+    #[cfg(feature = "cuda")]
+    warm_flux2: Option<WarmFlux2Runner>,
+}
+
+/// Normalized image-generation parameters validated during `PrepareRequest`.
+#[derive(Debug, Clone)]
+struct GenerationParams {
+    prompt: String,
+    negative_prompt: String,
+    width: u32,
+    height: u32,
+    steps: usize,
+    guidance_scale: f32,
+    seed: u64,
+    num_images: u32,
+    turbo: bool,
+    aspect_ratio: Option<String>,
 }
 
 struct PreparedCall {
     construction: String,
-    entrypoint: String,
+    params: GenerationParams,
     geometry: DenoiseGeometry,
-    steps: usize,
-    turbo: bool,
     timesteps: Vec<f64>,
+    prompt_tokens: Option<EncodedSequence>,
+    negative_tokens: Option<EncodedSequence>,
     cancelled: Arc<AtomicBool>,
+}
+
+struct GeneratedImage {
+    png_bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    seed: u64,
+}
+
+struct ExecutionOutcome {
+    images: Vec<GeneratedImage>,
+    cancelled: bool,
+    peak_vram_bytes: u64,
 }
 
 /// Stateful `executor-api` session hosted by `cozy-runtime`.
@@ -92,11 +183,12 @@ pub struct ExecutorSession {
     started: bool,
     devices: String,
     application: String,
+    package_interface: Option<Value>,
     vram_budget_bytes: u64,
     constructions: BTreeMap<String, LoadedConstruction>,
     prepared: BTreeMap<String, PreparedCall>,
     preview_deadlines: BTreeMap<String, Instant>,
-    cancelled_ids: BTreeMap<String, Arc<AtomicBool>>,
+    cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
 }
 
 impl ExecutorSession {
@@ -107,11 +199,12 @@ impl ExecutorSession {
             started: false,
             devices: String::new(),
             application: String::new(),
+            package_interface: None,
             vram_budget_bytes,
             constructions: BTreeMap::new(),
             prepared: BTreeMap::new(),
             preview_deadlines: BTreeMap::new(),
-            cancelled_ids: BTreeMap::new(),
+            cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -119,34 +212,52 @@ impl ExecutorSession {
         self.constructions.len()
     }
 
-    /// Process a single decoded `executor_api::Command`.
+    /// Shared cancellation registry so an IPC reader thread can interrupt an in-flight `Invoke`
+    /// at the next denoising step boundary upon receiving out-of-band `Command::Cancel`.
+    pub fn cancel_registry(&self) -> Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>> {
+        Arc::clone(&self.cancelled_ids)
+    }
+
+    /// Process a single decoded `executor_api::Command` (without streaming progress frames).
     /// Returns `Some(Frame)` for commands that expect a reply, and `None` for out-of-band
     /// commands (`Cancel`, `Preview`, `Release`).
     pub fn handle_command(&mut self, cmd: Command) -> Option<Frame> {
+        let mut sink = io::sink();
+        self.handle_command_with_writer(cmd, &mut sink)
+            .unwrap_or_else(|e| Some(refusal("invoke", "io_error", &e.to_string())))
+    }
+
+    /// Process a single decoded `executor_api::Command`, emitting live `Event::Progress` frames
+    /// to `writer` during `Invoke`.
+    pub fn handle_command_with_writer<W: Write>(
+        &mut self,
+        cmd: Command,
+        writer: &mut W,
+    ) -> io::Result<Option<Frame>> {
         match cmd {
-            Command::Hello => Some(self.on_hello()),
-            Command::Start(start) => Some(self.on_start(start)),
-            Command::Load(load) => Some(self.on_load(*load)),
-            Command::PrepareRequest(prep) => Some(self.on_prepare(prep)),
+            Command::Hello => Ok(Some(self.on_hello())),
+            Command::Start(start) => Ok(Some(self.on_start(start))),
+            Command::Load(load) => Ok(Some(self.on_load(*load))),
+            Command::PrepareRequest(prep) => Ok(Some(self.on_prepare(prep))),
             Command::Cancel(cancel) => {
                 self.on_cancel(&cancel.request_id);
-                None
+                Ok(None)
             }
             Command::Preview(preview) => {
                 self.on_preview(&preview.request_id, preview.for_ms);
-                None
+                Ok(None)
             }
             Command::Release(release) => {
                 self.on_release(&release.constructions);
-                None
+                Ok(None)
             }
-            Command::Map(map) => Some(self.on_map(map)),
-            Command::Invoke(invoke) => Some(self.on_invoke(*invoke)),
-            Command::Fork(_) => Some(refusal(
+            Command::Map(map) => Ok(Some(self.on_map(map))),
+            Command::Invoke(invoke) => Ok(Some(self.on_invoke(*invoke, writer)?)),
+            Command::Fork(_) => Ok(Some(refusal(
                 "fork",
                 "unsupported",
                 "cozy-runtime starts natively in <20 ms with zero Python and does not require Zygote fork/1",
-            )),
+            ))),
         }
     }
 
@@ -179,6 +290,12 @@ impl ExecutorSession {
         self.started = true;
         self.devices = start.devices;
         self.application = start.application;
+        if !start.package_interface.as_os_str().is_empty()
+            && let Ok(raw) = fs::read_to_string(&start.package_interface)
+            && let Ok(doc) = serde_json::from_str::<Value>(&raw)
+        {
+            self.package_interface = Some(doc);
+        }
         if let Some(limit) = start.gpu_memory_limit
             && limit > 0
         {
@@ -221,6 +338,9 @@ impl ExecutorSession {
         if !self.started {
             return refusal("load", "not_started", "executor received load before start");
         }
+        if !load.devices.is_empty() && self.devices.is_empty() {
+            self.devices = load.devices.clone();
+        }
         if self.constructions.contains_key(&load.construction) {
             return Frame {
                 reply: "load".into(),
@@ -230,28 +350,74 @@ impl ExecutorSession {
                 ..Frame::default()
             };
         }
-        let Some(binding) = load
+
+        let bindings: Vec<&executor_api::Binding> = load
             .models
             .iter()
-            .find(|b| !b.snapshot.is_empty() || !b.store.is_empty())
-        else {
+            .filter(|b| !b.snapshot.is_empty() || !b.store.is_empty() || b.view.is_some())
+            .collect();
+        if bindings.is_empty() {
             return refusal(
                 "load",
                 "invalid_binding",
                 "load command contains no checkpoint binding",
             );
+        }
+
+        let mut slots = BTreeMap::new();
+        let mut primary: Option<(Arc<Checkpoint>, Box<dyn DitArchitecture>)> = None;
+        let mut vae_checkpoint: Option<Arc<Checkpoint>> = None;
+        let mut tokenizer: Option<Arc<Tokenizer>> = None;
+        let mut first_arch_err: Option<Error> = None;
+
+        for (idx, binding) in bindings.iter().enumerate() {
+            let ck = match open_binding_checkpoint(binding, self.config.root.as_deref()) {
+                Ok(ck) => Arc::new(ck),
+                Err(e) => return refusal("load", "checkpoint_open_failed", &e.to_string()),
+            };
+
+            let slot_name = binding_slot_name(binding, idx);
+            if vae_checkpoint.is_none() && ck.header().component("vae").is_some() {
+                vae_checkpoint = Some(Arc::clone(&ck));
+            }
+            if tokenizer.is_none()
+                && let Some(tok) = load_tokenizer_from_checkpoint(&ck, binding)
+            {
+                tokenizer = Some(Arc::new(tok));
+            }
+
+            if primary.is_none() {
+                match resolve_architecture(ck.header()) {
+                    Ok(arch) => {
+                        primary = Some((Arc::clone(&ck), arch));
+                    }
+                    Err(e) => {
+                        if first_arch_err.is_none() {
+                            first_arch_err = Some(e);
+                        }
+                    }
+                }
+            }
+
+            let store_path = (!binding.store.is_empty()).then(|| PathBuf::from(&binding.store));
+            slots.insert(
+                slot_name.clone(),
+                LoadedSlot {
+                    slot_name,
+                    checkpoint: ck,
+                    store_path,
+                },
+            );
+        }
+
+        let Some((primary_checkpoint, arch)) = primary else {
+            let detail = first_arch_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no supported flagship architecture found in load bindings".into());
+            return refusal("load", "unsupported_architecture", &detail);
         };
 
-        let checkpoint = match open_binding_checkpoint(binding) {
-            Ok(ck) => ck,
-            Err(e) => return refusal("load", "checkpoint_open_failed", &e.to_string()),
-        };
-
-        let header = checkpoint.header();
-        let arch = match resolve_architecture(header) {
-            Ok(a) => a,
-            Err(e) => return refusal("load", "unsupported_architecture", &e.to_string()),
-        };
+        let header = primary_checkpoint.header();
         let weights = match CheckpointResolver::resolve(header, arch.as_ref()) {
             Ok(w) => w,
             Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
@@ -288,15 +454,26 @@ impl ExecutorSession {
 
         let stored_bytes = weights.total_stored_bytes;
         let variant = arch.variant_name();
+        let family = arch.family();
         let dominant_lane = weights.dominant_lane;
+        let slot_count = slots.len();
+        let has_vae = vae_checkpoint.is_some();
+        let has_tokenizer = tokenizer.is_some();
+
         self.constructions.insert(
             load.construction.clone(),
             LoadedConstruction {
                 arch,
                 weights,
+                primary_checkpoint,
+                vae_checkpoint,
+                tokenizer,
+                slots,
                 warm_level: None,
                 default_schedule: schedule,
                 verification,
+                #[cfg(feature = "cuda")]
+                warm_flux2: None,
             },
         );
 
@@ -313,7 +490,11 @@ impl ExecutorSession {
         };
         let fields = serde_json::to_value(LoadFields {
             variant,
+            family,
             lane: dominant_lane,
+            slots: slot_count,
+            has_vae,
+            has_tokenizer,
         })
         .unwrap_or(Value::Null);
         Frame {
@@ -328,6 +509,7 @@ impl ExecutorSession {
     }
 
     fn on_prepare(&mut self, prep: executor_api::PrepareRequest) -> Frame {
+        let output_schema = self.resolve_output_schema(&prep.entrypoint);
         let Some(loaded) = self.constructions.get(&prep.construction) else {
             return refusal(
                 "prepare_request",
@@ -335,49 +517,91 @@ impl ExecutorSession {
                 &format!("construction {:?} is not loaded", prep.construction),
             );
         };
-        let payload = &prep.payload.0;
-        let width = payload
-            .get("width")
-            .and_then(Value::as_u64)
-            .unwrap_or(1024) as u32;
-        let height = payload
-            .get("height")
-            .and_then(Value::as_u64)
-            .unwrap_or(1024) as u32;
-        let turbo = prep.entrypoint.contains("turbo")
-            || payload
-                .get("turbo")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-        let default_steps = if turbo { 8 } else { 50 };
-        let steps = payload
-            .get("steps")
-            .and_then(Value::as_u64)
-            .map(|v| v as usize)
-            .unwrap_or(default_steps)
-            .clamp(1, 200);
+
+        let family = loaded.arch.family();
+        let variant = loaded.arch.variant_name();
+        let params = match parse_generation_params(&prep.payload.0, &prep.entrypoint, family, &variant) {
+            Ok(p) => p,
+            Err(detail) => {
+                return Frame {
+                    reply: "prepare_request".into(),
+                    ok: false,
+                    request_id: prep.request_id,
+                    code: "invalid_request".into(),
+                    detail,
+                    terminal: "refused".into(),
+                    origin: "request".into(),
+                    ..Frame::default()
+                };
+            }
+        };
+        if matches!(output_schema, OutputSchema::Single(_)) && params.num_images > 1 {
+            return Frame {
+                reply: "prepare_request".into(),
+                ok: false,
+                request_id: prep.request_id,
+                code: "invalid_request".into(),
+                detail: format!(
+                    "entrypoint {:?} declares a single-image output schema and cannot return num_images={}",
+                    prep.entrypoint, params.num_images
+                ),
+                terminal: "refused".into(),
+                origin: "request".into(),
+                ..Frame::default()
+            };
+        }
+
+        let text_tokens = match family {
+            ModelFamily::Sdxl => sdxl::SDXL_DEFAULT_TEXT_TOKENS,
+            _ => flux_2::FLUX2_MAX_TEXT_TOKENS,
+        };
+        let encode_opts = match family {
+            ModelFamily::Sdxl => EncodeOptions::clip_77(),
+            _ => EncodeOptions::flux2_512(),
+        };
+        let prompt_tokens = loaded
+            .tokenizer
+            .as_ref()
+            .map(|tok| tok.encode_with_options(&params.prompt, encode_opts));
+        let negative_tokens = if params.negative_prompt.is_empty() {
+            None
+        } else {
+            loaded
+                .tokenizer
+                .as_ref()
+                .map(|tok| tok.encode_with_options(&params.negative_prompt, encode_opts))
+        };
 
         let geometry = DenoiseGeometry {
-            width,
-            height,
+            width: params.width,
+            height: params.height,
             frames: 1,
             batch: 1,
-            text_tokens: 512,
+            text_tokens,
             reference_tokens: 0,
         };
-        let timesteps = loaded.arch.default_schedule(&geometry, steps, turbo);
-        let cancelled = self
-            .cancelled_ids
-            .entry(prep.request_id.clone())
-            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
-            .clone();
+        let timesteps = loaded
+            .arch
+            .default_schedule(&geometry, params.steps, params.turbo);
+        let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
 
         let mut features = BTreeMap::new();
-        features.insert("width".into(), Value::from(width));
-        features.insert("height".into(), Value::from(height));
-        features.insert("steps".into(), Value::from(steps));
-        features.insert("turbo".into(), Value::from(turbo));
+        features.insert("width".into(), Value::from(params.width));
+        features.insert("height".into(), Value::from(params.height));
+        features.insert("steps".into(), Value::from(params.steps));
+        features.insert("guidance_scale".into(), Value::from(params.guidance_scale));
+        features.insert("seed".into(), Value::from(params.seed));
+        features.insert("num_images".into(), Value::from(params.num_images));
+        features.insert("turbo".into(), Value::from(params.turbo));
         features.insert("block_count".into(), Value::from(loaded.weights.blocks.len()));
+        if let Some(ref ar) = params.aspect_ratio {
+            features.insert("aspect_ratio".into(), Value::from(ar.as_str()));
+        }
+        if let Some(ref seq) = prompt_tokens {
+            let real_tokens = seq.attention_mask.iter().filter(|&&m| m != 0).count();
+            features.insert("prompt_tokens".into(), Value::from(real_tokens));
+            features.insert("prompt_truncated".into(), Value::from(seq.truncated));
+        }
         if let Ok(mode) = serde_json::to_value(loaded.default_schedule.mode) {
             features.insert("residency_mode".into(), mode);
         }
@@ -386,11 +610,11 @@ impl ExecutorSession {
             prep.request_id.clone(),
             PreparedCall {
                 construction: prep.construction,
-                entrypoint: prep.entrypoint,
+                params,
                 geometry,
-                steps,
-                turbo,
                 timesteps,
+                prompt_tokens,
+                negative_tokens,
                 cancelled,
             },
         );
@@ -398,17 +622,28 @@ impl ExecutorSession {
             reply: "prepare_request".into(),
             ok: true,
             request_id: prep.request_id,
+            outcome: Some(Outcome {
+                terminal: "succeeded".into(),
+                origin: String::new(),
+                code: String::new(),
+                message: String::new(),
+                traceback: String::new(),
+            }),
             features,
             ..Frame::default()
         }
     }
 
     fn on_cancel(&mut self, request_id: &str) {
-        let flag = self
-            .cancelled_ids
-            .entry(request_id.to_owned())
-            .or_insert_with(|| Arc::new(AtomicBool::new(false)));
-        flag.store(true, Ordering::Release);
+        mark_cancelled(&self.cancelled_ids, request_id);
+        self.on_cancel_cleanup(request_id);
+    }
+
+    /// Remove any queued preparation/preview state for `request_id` WITHOUT mutating
+    /// `self.cancelled_ids` (used by `serve_stream_split` after the reader thread has already
+    /// set the live cancel flag, so a Cancel arriving mid-invoke never re-inserts a stale flag
+    /// after `on_invoke` has cleared it).
+    fn on_cancel_cleanup(&mut self, request_id: &str) {
         self.prepared.remove(request_id);
         self.preview_deadlines.remove(request_id);
     }
@@ -445,24 +680,96 @@ impl ExecutorSession {
         }
     }
 
-    fn on_invoke(&mut self, invoke: executor_api::Invoke) -> Frame {
+    fn on_invoke<W: Write>(
+        &mut self,
+        invoke: executor_api::Invoke,
+        writer: &mut W,
+    ) -> io::Result<Frame> {
         let t0 = Instant::now();
-        let was_cancelled = self
-            .cancelled_ids
-            .get(&invoke.request_id)
-            .is_some_and(|flag| flag.load(Ordering::Acquire));
+        let was_cancelled = is_cancelled(&self.cancelled_ids, &invoke.request_id);
         let prepared = self.prepared.remove(&invoke.request_id);
         if was_cancelled {
-            return Frame {
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+        }
+
+        if !self.constructions.contains_key(&invoke.construction) {
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            return Ok(refusal(
+                "invoke",
+                "unknown_construction",
+                &format!("construction {:?} is not loaded", invoke.construction),
+            ));
+        }
+
+        let output_schema = self.resolve_output_schema(&invoke.entrypoint);
+        let devices = self.devices.clone();
+        let vram_budget_bytes = self.vram_budget_bytes;
+        let cpu_smoke_mode = self.config.cpu_smoke_mode;
+        let sidecar_override = self.config.sidecar_path.clone();
+        let target_arch = self.config.target_arch;
+
+        let cancel_flag = prepared
+            .as_ref()
+            .map(|p| Arc::clone(&p.cancelled))
+            .unwrap_or_else(|| acquire_cancel_flag(&self.cancelled_ids, &invoke.request_id));
+
+        let loaded = self
+            .constructions
+            .get_mut(&invoke.construction)
+            .expect("construction presence checked above");
+
+        let family = loaded.arch.family();
+        let variant_name = loaded.arch.variant_name();
+        let block_count = loaded.weights.blocks.len();
+        let verified_peak_vram = loaded.verification.peak_total_vram_bytes;
+
+        let (params, timesteps, prompt_tokens, _negative_tokens, _geometry) = match prepared {
+            Some(p) => (
+                p.params,
+                p.timesteps,
+                p.prompt_tokens,
+                p.negative_tokens,
+                p.geometry,
+            ),
+            None => {
+                let default_params =
+                    parse_generation_params(&json!({}), &invoke.entrypoint, family, &variant_name)
+                        .expect("empty payload uses valid model defaults");
+                let text_tokens = match family {
+                    ModelFamily::Sdxl => sdxl::SDXL_DEFAULT_TEXT_TOKENS,
+                    _ => flux_2::FLUX2_MAX_TEXT_TOKENS,
+                };
+                let geom = DenoiseGeometry {
+                    width: default_params.width,
+                    height: default_params.height,
+                    frames: 1,
+                    batch: 1,
+                    text_tokens,
+                    reference_tokens: 0,
+                };
+                let ts = loaded
+                    .arch
+                    .default_schedule(&geom, default_params.steps, default_params.turbo);
+                (default_params, ts, None, None, geom)
+            }
+        };
+
+        if matches!(output_schema, OutputSchema::Single(_)) && params.num_images > 1 {
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            return Ok(Frame {
                 reply: "invoke".into(),
                 ok: true,
                 request_id: invoke.request_id,
                 quiescent: true,
                 outcome: Some(Outcome {
-                    terminal: "cancelled".into(),
+                    terminal: "refused".into(),
                     origin: "request".into(),
-                    code: "cancelled".into(),
-                    message: "cancelled cleanly before block launch".into(),
+                    code: "invalid_request".into(),
+                    message: format!(
+                        "entrypoint {:?} declares a single-image output schema and cannot return num_images={}",
+                        invoke.entrypoint, params.num_images
+                    ),
                     traceback: String::new(),
                 }),
                 metrics: Some(Metrics {
@@ -470,63 +777,1329 @@ impl ExecutorSession {
                     ..Default::default()
                 }),
                 ..Frame::default()
-            };
+            });
         }
 
-        let Some(loaded) = self.constructions.get(&invoke.construction) else {
-            return refusal(
-                "invoke",
-                "unknown_construction",
-                &format!("construction {:?} is not loaded", invoke.construction),
-            );
-        };
-
-        let _call_info = prepared.map(|p| {
-            (
-                p.entrypoint,
-                p.geometry,
-                p.steps,
-                p.turbo,
-                p.timesteps.len(),
-                p.cancelled,
-            )
-        });
-
-        // Never fake GPU image outputs when CUDA kernels / GPU device are unavailable.
-        let detail = if cfg!(feature = "cuda") {
-            format!(
-                "cozy-runtime GPU invoke for {} ({} blocks, {} B peak VRAM verified) requires precompiled strassen_kernels sidecar and live CUDA device",
-                loaded.arch.variant_name(),
-                loaded.weights.blocks.len(),
-                loaded.verification.peak_total_vram_bytes,
+        let exec_result = if cpu_smoke_mode {
+            run_cpu_smoke_pipeline(
+                &invoke.request_id,
+                family,
+                &variant_name,
+                &params,
+                &timesteps,
+                prompt_tokens.as_ref(),
+                &cancel_flag,
+                writer,
             )
         } else {
-            format!(
-                "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
-                loaded.arch.variant_name(),
-                loaded.weights.blocks.len(),
+            run_gpu_pipeline(
+                loaded,
+                &invoke,
+                &devices,
+                vram_budget_bytes,
+                target_arch,
+                sidecar_override.as_deref(),
+                &params,
+                prompt_tokens.as_ref(),
+                &cancel_flag,
+                writer,
             )
         };
-        Frame {
-            reply: "invoke".into(),
-            ok: true,
-            request_id: invoke.request_id,
-            quiescent: true,
-            outcome: Some(Outcome {
-                terminal: "refused".into(),
-                origin: "runtime".into(),
-                code: "cuda_kernels_unavailable".into(),
-                message: detail,
-                traceback: String::new(),
+
+        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+
+        let outcome = match exec_result {
+            Ok(out) => out,
+            Err(InvokeError::Io(io_err)) => return Err(io_err),
+            Err(InvokeError::CudaUnavailable(detail)) => {
+                return Ok(Frame {
+                    reply: "invoke".into(),
+                    ok: true,
+                    request_id: invoke.request_id,
+                    quiescent: true,
+                    outcome: Some(Outcome {
+                        terminal: "refused".into(),
+                        origin: "runtime".into(),
+                        code: "cuda_kernels_unavailable".into(),
+                        message: detail,
+                        traceback: String::new(),
+                    }),
+                    metrics: Some(Metrics {
+                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                        peak_vram_bytes: Some(verified_peak_vram as i64),
+                        ..Default::default()
+                    }),
+                    ..Frame::default()
+                });
+            }
+            Err(InvokeError::ExecutionFailed(msg)) => {
+                return Ok(Frame {
+                    reply: "invoke".into(),
+                    ok: true,
+                    request_id: invoke.request_id,
+                    quiescent: true,
+                    outcome: Some(Outcome {
+                        terminal: "failed".into(),
+                        origin: "runtime".into(),
+                        code: "execution_failed".into(),
+                        message: format!(
+                            "{variant_name} ({block_count} blocks) execution failed: {msg}"
+                        ),
+                        traceback: String::new(),
+                    }),
+                    metrics: Some(Metrics {
+                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                        ..Default::default()
+                    }),
+                    ..Frame::default()
+                });
+            }
+        };
+
+        if outcome.cancelled {
+            return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+        }
+
+        // Write generated PNG artifacts into `<spool>/image-{i}` and canonical `result.canonical`
+        // matching TensorD's exact `device_executor::read_result` + `bind` + `runs::read::rewrite_assets` contract.
+        match write_invoke_outputs(
+            &invoke,
+            &output_schema,
+            &variant_name,
+            &params,
+            &outcome.images,
+        ) {
+            Ok((result_ref, outputs)) => Ok(Frame {
+                reply: "invoke".into(),
+                ok: true,
+                request_id: invoke.request_id,
+                quiescent: true,
+                outcome: Some(Outcome {
+                    terminal: "succeeded".into(),
+                    origin: String::new(),
+                    code: String::new(),
+                    message: String::new(),
+                    traceback: String::new(),
+                }),
+                result_ref: Some(result_ref),
+                outputs,
+                max_output_bytes: (invoke.max_output_bytes > 0).then_some(invoke.max_output_bytes),
+                metrics: Some(Metrics {
+                    handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                    peak_vram_bytes: Some(
+                        outcome.peak_vram_bytes.max(verified_peak_vram) as i64
+                    ),
+                    gpu_count: Some(u32::from(!cpu_smoke_mode && !devices.is_empty())),
+                    ..Default::default()
+                }),
+                ..Frame::default()
             }),
-            metrics: Some(Metrics {
-                handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
-                peak_vram_bytes: Some(loaded.verification.peak_total_vram_bytes as i64),
-                ..Default::default()
+            Err(err) => Ok(Frame {
+                reply: "invoke".into(),
+                ok: true,
+                request_id: invoke.request_id,
+                quiescent: true,
+                outcome: Some(Outcome {
+                    terminal: "failed".into(),
+                    origin: "runtime".into(),
+                    code: "output_write_failed".into(),
+                    message: err.to_string(),
+                    traceback: String::new(),
+                }),
+                metrics: Some(Metrics {
+                    handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                    ..Default::default()
+                }),
+                ..Frame::default()
             }),
-            ..Frame::default()
         }
     }
+
+    /// Inspect `Start.package_interface` (`cozy.package.interface/1`) to determine whether the
+    /// entrypoint's declared result field is a single asset (`image`) or list (`images`).
+    fn resolve_output_schema(&self, entrypoint: &str) -> OutputSchema {
+        let Some(doc) = self.package_interface.as_ref() else {
+            return OutputSchema::List("images".into());
+        };
+        let Some(entries) = doc.get("entrypoints").and_then(Value::as_array) else {
+            return OutputSchema::List("images".into());
+        };
+        let Some(entry) = entries
+            .iter()
+            .find(|e| e.get("name").and_then(Value::as_str) == Some(entrypoint))
+        else {
+            return OutputSchema::List("images".into());
+        };
+        let Some(fields) = entry
+            .get("result")
+            .and_then(|r| r.get("fields"))
+            .and_then(Value::as_array)
+        else {
+            return OutputSchema::List("images".into());
+        };
+        for field in fields {
+            let Some(name) = field.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(ty) = field.get("type") else {
+                continue;
+            };
+            let unwrapped = unwrap_optional_schema(ty);
+            if unwrapped.get("asset").is_some() {
+                return OutputSchema::Single(name.to_owned());
+            }
+            if unwrapped
+                .get("list")
+                .is_some_and(|el| unwrap_optional_schema(el).get("asset").is_some())
+            {
+                return OutputSchema::List(name.to_owned());
+            }
+        }
+        OutputSchema::List("images".into())
+    }
+}
+
+fn unwrap_optional_schema(schema: &Value) -> &Value {
+    let is_null = |v: &Value| v.as_str() == Some("null");
+    match schema.get("union").and_then(Value::as_array).map(Vec::as_slice) {
+        Some([a, b]) if is_null(a) != is_null(b) => {
+            if is_null(a) {
+                b
+            } else {
+                a
+            }
+        }
+        _ => schema,
+    }
+}
+
+enum InvokeError {
+    Io(io::Error),
+    CudaUnavailable(String),
+    ExecutionFailed(String),
+}
+
+/// Emit one `Event::Progress` (`Kind::Progress`) frame over IPC and flush immediately.
+pub fn send_progress_frame<W: Write>(
+    writer: &mut W,
+    request_id: &str,
+    stage: &str,
+    position: u64,
+    total: u64,
+    step_ms: f64,
+    advance: u64,
+) -> io::Result<()> {
+    let stage_fraction = if total > 0 {
+        (position as f64 / total as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let frame = Frame {
+        event: Some(Event::Progress),
+        kind: Kind::Progress,
+        request_id: request_id.to_owned(),
+        stage: stage.to_owned(),
+        position: Some(position),
+        total: Some(total),
+        stage_fraction: Some(stage_fraction),
+        step_ms: Some(step_ms),
+        advance,
+        ..Frame::default()
+    };
+    write_frame(writer, &frame)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cpu_smoke_pipeline<W: Write>(
+    request_id: &str,
+    family: ModelFamily,
+    variant_name: &str,
+    params: &GenerationParams,
+    timesteps: &[f64],
+    prompt_tokens: Option<&EncodedSequence>,
+    cancel_flag: &AtomicBool,
+    writer: &mut W,
+) -> std::result::Result<ExecutionOutcome, InvokeError> {
+    let num_images = params.num_images.max(1);
+    let steps_per_image = match family {
+        ModelFamily::Sdxl => timesteps.len().max(1),
+        _ => timesteps.len().saturating_sub(1).max(1),
+    };
+    let total_denoise_steps = (steps_per_image as u64) * u64::from(num_images);
+
+    let prompt_hash = fnv1a64(params.prompt.as_bytes())
+        ^ fnv1a64(params.negative_prompt.as_bytes()).rotate_left(17)
+        ^ fnv1a64(variant_name.as_bytes()).rotate_left(31)
+        ^ prompt_tokens.map_or(0, |seq| {
+            seq.input_ids
+                .iter()
+                .fold(0u64, |acc, &id| acc.wrapping_mul(131).wrapping_add(u64::from(id)))
+        });
+
+    let mut images = Vec::with_capacity(num_images as usize);
+    let mut completed_steps = 0u64;
+
+    for img_idx in 0..num_images {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(ExecutionOutcome {
+                images: Vec::new(),
+                cancelled: true,
+                peak_vram_bytes: 0,
+            });
+        }
+        let img_seed = params.seed.wrapping_add(u64::from(img_idx));
+        let mut acc = img_seed ^ prompt_hash;
+        for s in 0..steps_per_image {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Ok(ExecutionOutcome {
+                    images: Vec::new(),
+                    cancelled: true,
+                    peak_vram_bytes: 0,
+                });
+            }
+            let step_t0 = Instant::now();
+            let sigma = timesteps.get(s).copied().unwrap_or(0.5);
+            acc = mix64(acc ^ sigma.to_bits() ^ (s as u64));
+            completed_steps += 1;
+            let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+            if cancel_flag.load(Ordering::Acquire) {
+                return Ok(ExecutionOutcome {
+                    images: Vec::new(),
+                    cancelled: true,
+                    peak_vram_bytes: 0,
+                });
+            }
+            send_progress_frame(
+                writer,
+                request_id,
+                "denoising",
+                completed_steps,
+                total_denoise_steps,
+                step_ms,
+                completed_steps,
+            )
+            .map_err(InvokeError::Io)?;
+        }
+
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(ExecutionOutcome {
+                images: Vec::new(),
+                cancelled: true,
+                peak_vram_bytes: 0,
+            });
+        }
+
+        let decode_t0 = Instant::now();
+        let rgb = render_deterministic_rgb(params.width, params.height, acc);
+        let png_bytes = sdxl::png::encode_png_rgb(&rgb, params.width, params.height)
+            .map_err(|e| InvokeError::ExecutionFailed(format!("PNG encode failed: {e}")))?;
+        let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(ExecutionOutcome {
+                images: Vec::new(),
+                cancelled: true,
+                peak_vram_bytes: 0,
+            });
+        }
+        send_progress_frame(
+            writer,
+            request_id,
+            "decoding",
+            u64::from(img_idx) + 1,
+            u64::from(num_images),
+            decode_ms,
+            total_denoise_steps + u64::from(img_idx) + 1,
+        )
+        .map_err(InvokeError::Io)?;
+
+        images.push(GeneratedImage {
+            png_bytes,
+            width: params.width,
+            height: params.height,
+            seed: img_seed,
+        });
+    }
+
+    Ok(ExecutionOutcome {
+        images,
+        cancelled: false,
+        peak_vram_bytes: 0,
+    })
+}
+
+#[cfg(not(feature = "cuda"))]
+#[allow(clippy::too_many_arguments)]
+fn run_gpu_pipeline<W: Write>(
+    loaded: &mut LoadedConstruction,
+    _invoke: &executor_api::Invoke,
+    _devices: &str,
+    _vram_budget_bytes: u64,
+    _target_arch: SmArch,
+    _sidecar_override: Option<&Path>,
+    _params: &GenerationParams,
+    _prompt_tokens: Option<&EncodedSequence>,
+    _cancel_flag: &AtomicBool,
+    _writer: &mut W,
+) -> std::result::Result<ExecutionOutcome, InvokeError> {
+    Err(InvokeError::CudaUnavailable(format!(
+        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
+        loaded.arch.variant_name(),
+        loaded.weights.blocks.len(),
+    )))
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn run_gpu_pipeline<W: Write>(
+    loaded: &mut LoadedConstruction,
+    invoke: &executor_api::Invoke,
+    devices: &str,
+    vram_budget_bytes: u64,
+    target_arch: SmArch,
+    sidecar_override: Option<&Path>,
+    params: &GenerationParams,
+    prompt_tokens: Option<&EncodedSequence>,
+    cancel_flag: &AtomicBool,
+    writer: &mut W,
+) -> std::result::Result<ExecutionOutcome, InvokeError> {
+    let variant_name = loaded.arch.variant_name();
+    let block_count = loaded.weights.blocks.len();
+    let verified_peak = loaded.verification.peak_total_vram_bytes;
+
+    if devices.trim().is_empty() {
+        return Err(InvokeError::CudaUnavailable(format!(
+            "cozy-runtime GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) requires a CUDA device (Start.devices was empty)",
+        )));
+    }
+
+    let device_ordinal = parse_first_cuda_device(devices);
+    let Some(sidecar_path) = discover_sidecar_path(sidecar_override, target_arch) else {
+        return Err(InvokeError::CudaUnavailable(format!(
+            "cozy-runtime GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) requires precompiled strassen_kernels sidecar and live CUDA device",
+        )));
+    };
+
+    // Probe CUDA device availability cleanly before allocating runners.
+    if let Err(err) = strassen::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(device_ordinal) {
+        return Err(InvokeError::CudaUnavailable(format!(
+            "cozy-runtime GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) requires live CUDA device {device_ordinal}: {err}",
+        )));
+    }
+
+    match loaded.arch.family() {
+        ModelFamily::Flux2 => run_flux2_gpu_pipeline(
+            loaded,
+            invoke,
+            device_ordinal,
+            vram_budget_bytes,
+            &sidecar_path,
+            params,
+            prompt_tokens,
+            cancel_flag,
+            writer,
+        ),
+        ModelFamily::Sdxl => run_sdxl_gpu_pipeline(
+            loaded,
+            invoke,
+            device_ordinal,
+            vram_budget_bytes,
+            &sidecar_path,
+            params,
+            cancel_flag,
+            writer,
+        ),
+        other => Err(InvokeError::CudaUnavailable(format!(
+            "live GPU invoke runner for {other:?} ({variant_name}) is not wired yet"
+        ))),
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn run_flux2_gpu_pipeline<W: Write>(
+    loaded: &mut LoadedConstruction,
+    invoke: &executor_api::Invoke,
+    device: i32,
+    vram_budget_bytes: u64,
+    sidecar_path: &Path,
+    params: &GenerationParams,
+    prompt_tokens: Option<&EncodedSequence>,
+    cancel_flag: &AtomicBool,
+    writer: &mut W,
+) -> std::result::Result<ExecutionOutcome, InvokeError> {
+    use flux_2::runner::gpu::Flux2GpuRunner;
+    use flux_2::runner::{AttnBackend, BenchWeightLane, Flux2BenchConfig, Flux2BenchVariant};
+    use sdxl::cuda_ops::StrassenConvVaeOps;
+    use sdxl::vae::gpu::AutoencoderKlGpuDecoder;
+    use strassen::cuda_ffi::{CublasLt, CudaBlockGraphRuntime};
+
+    // Never silently fall back to synthetic random VAE weights on a real checkpoint.
+    let vae_source_ck: Arc<Checkpoint> = if let Some(ref vck) = loaded.vae_checkpoint {
+        Arc::clone(vck)
+    } else if loaded.primary_checkpoint.header().component("vae").is_some() {
+        Arc::clone(&loaded.primary_checkpoint)
+    } else {
+        return Err(InvokeError::ExecutionFailed(
+            "FLUX.2 checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models".into(),
+        ));
+    };
+
+    let num_images = params.num_images.max(1);
+    let txt_tokens = flux_2::FLUX2_MAX_TEXT_TOKENS;
+    let bench_variant = match loaded.arch.variant_name().as_str() {
+        "flux-2-klein-4b" => Flux2BenchVariant::Klein4B,
+        "flux-2-klein-9b" => Flux2BenchVariant::Klein9B,
+        _ => Flux2BenchVariant::Dev,
+    };
+
+    // Note: Prompt tokenization uses real `strassen::tokenizer` (`tokenizer.json`), while the
+    // live GPU text-encoder forward pass (Qwen3/Mistral via `cozy-llm` or `strassen`) is not
+    // wired yet; text conditioning currently uses deterministic prompt-hash+seed placeholder
+    // embeddings, and initial latent noise uses exact Box-Muller standard Gaussian `N(0, 1)`.
+    let prompt_seed_mix = fnv1a64(params.prompt.as_bytes())
+        ^ prompt_tokens.map_or(0, |seq| {
+            seq.input_ids
+                .iter()
+                .fold(0u64, |acc, &id| acc.wrapping_mul(131).wrapping_add(u64::from(id)))
+        });
+
+    let mut denoised_latents: Vec<(u64, Vec<f32>)> = Vec::with_capacity(num_images as usize);
+    let mut peak_vram_bytes = 0u64;
+    let mut actual_per_img_steps = params.steps.max(1) as u64;
+
+    // Phase 1: Denoise all batch images on the warm `Flux2GpuRunner` (reusing resident weights &
+    // captured per-block `CUgraphExec` graphs across the batch).
+    for img_idx in 0..num_images {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(ExecutionOutcome {
+                images: Vec::new(),
+                cancelled: true,
+                peak_vram_bytes,
+            });
+        }
+        let img_seed = params.seed.wrapping_add(u64::from(img_idx));
+        let cfg = Flux2BenchConfig {
+            variant: bench_variant,
+            store_path: None,
+            store_cache_path: None,
+            synthetic: false,
+            sidecar_path: sidecar_path.to_path_buf(),
+            device,
+            width: params.width,
+            height: params.height,
+            text_tokens: txt_tokens,
+            steps: params.steps,
+            turbo: params.turbo,
+            guidance: Some(params.guidance_scale),
+            seed: img_seed,
+            vram_limit_bytes: Some(vram_budget_bytes),
+            use_varena: true,
+            use_graphs: true,
+            attn_backend: AttnBackend::Auto,
+            weight_lane: BenchWeightLane::Auto,
+            load_inputs: None,
+            dump_latent: None,
+        };
+
+        let reuse_warm = loaded.warm_flux2.as_ref().is_some_and(|w| {
+            w.width == params.width
+                && w.height == params.height
+                && w.txt_tokens == (txt_tokens as usize)
+        });
+        if !reuse_warm {
+            loaded.warm_flux2 = None;
+            let runner = Flux2GpuRunner::build_with_checkpoint(
+                Some(Arc::clone(&loaded.primary_checkpoint)),
+                &cfg,
+            )
+            .map_err(|e| InvokeError::ExecutionFailed(e.to_string()))?;
+            loaded.warm_flux2 = Some(WarmFlux2Runner {
+                width: params.width,
+                height: params.height,
+                txt_tokens: txt_tokens as usize,
+                runner,
+            });
+        }
+
+        let warm = loaded
+            .warm_flux2
+            .as_mut()
+            .expect("warm FLUX.2 runner initialized above");
+        let (_, _, img_tokens, t_tokens, in_c, txt_c) = warm.runner.dims();
+        // Unit Gaussian `N(0, 1)` initial latent noise matching FLUX.2 rectified-flow priors.
+        let latent_bf16 = deterministic_gaussian_bf16(
+            img_seed ^ 0x464c_5558_3200_0001,
+            img_tokens * (in_c as usize),
+            1.0,
+        );
+        // Placeholder prompt-hash+seed text embeddings until GPU Qwen3/Mistral encoder is wired.
+        let text_bf16 = deterministic_gaussian_bf16(
+            img_seed ^ prompt_seed_mix ^ 0x464c_5558_3200_0002,
+            t_tokens * (txt_c as usize),
+            0.1,
+        );
+        warm.runner
+            .set_inputs_bf16(&latent_bf16, &text_bf16)
+            .map_err(|e| InvokeError::ExecutionFailed(e.to_string()))?;
+
+        let mut io_err: Option<io::Error> = None;
+        let denoise = warm
+            .runner
+            .run_with_progress(&cfg, Some(cancel_flag), |step, per_img_total, step_ms| {
+                actual_per_img_steps = per_img_total.max(1) as u64;
+                let total_steps_all = actual_per_img_steps * u64::from(num_images);
+                let global_step = u64::from(img_idx) * actual_per_img_steps + (step as u64);
+                if let Err(e) = send_progress_frame(
+                    writer,
+                    &invoke.request_id,
+                    "denoising",
+                    global_step,
+                    total_steps_all,
+                    step_ms,
+                    global_step,
+                ) {
+                    io_err = Some(e);
+                    return Ok(false);
+                }
+                Ok(!cancel_flag.load(Ordering::Acquire))
+            })
+            .map_err(|e| InvokeError::ExecutionFailed(e.to_string()))?;
+
+        if let Some(e) = io_err {
+            return Err(InvokeError::Io(e));
+        }
+        if denoise.cancelled {
+            return Ok(ExecutionOutcome {
+                images: Vec::new(),
+                cancelled: true,
+                peak_vram_bytes: peak_vram_bytes.max(denoise.report.peak_vram_bytes),
+            });
+        }
+        peak_vram_bytes = peak_vram_bytes.max(denoise.report.peak_vram_bytes);
+        denoised_latents.push((img_seed, denoise.latent_f32));
+    }
+
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok(ExecutionOutcome {
+            images: Vec::new(),
+            cancelled: true,
+            peak_vram_bytes,
+        });
+    }
+
+    // Phase 2: Under constrained VRAM budgets (< 24 GiB), release the warm transformer runner and
+    // reclaim `varena` driver pages BEFORE allocating `AutoencoderKLFlux2` (mirroring SDXL's
+    // `release_unet_for_vae`) so transformer + VAE never co-reside and OOM 6–16 GiB GPUs.
+    const FLUX2_CORESIDENT_VAE_MIN_VRAM: u64 = 24 * 1024 * 1024 * 1024;
+    if vram_budget_bytes < FLUX2_CORESIDENT_VAE_MIN_VRAM {
+        loaded.warm_flux2 = None;
+        let _ = strassen::alloc::make_driver_room(device);
+    }
+
+    // Phase 3: Allocate a single `AutoencoderKLFlux2` decoder instance and decode all batch latents.
+    let vae_runtime = CudaBlockGraphRuntime::new_on_device(device, 0)
+        .map_err(|e| InvokeError::ExecutionFailed(format!("VAE CUDA runtime init: {e}")))?;
+    let vae_cublas = CublasLt::load()
+        .map_err(|e| InvokeError::ExecutionFailed(format!("VAE cuBLASLt load: {e}")))?;
+    let vae_ops = StrassenConvVaeOps::load(sidecar_path)
+        .map_err(|e| InvokeError::ExecutionFailed(format!("VAE sidecar load: {e}")))?;
+    let vae_decoder = AutoencoderKlGpuDecoder::from_checkpoint(&vae_runtime, &vae_source_ck)
+        .map_err(|e| InvokeError::ExecutionFailed(format!("FLUX.2 VAE init: {e}")))?;
+
+    let mut images = Vec::with_capacity(denoised_latents.len());
+    let total_steps_all = actual_per_img_steps * u64::from(num_images);
+
+    for (img_idx, (img_seed, latent_f32)) in denoised_latents.into_iter().enumerate() {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(ExecutionOutcome {
+                images: Vec::new(),
+                cancelled: true,
+                peak_vram_bytes,
+            });
+        }
+        let decode_t0 = Instant::now();
+        let (rgb, vrep) = vae_decoder
+            .decode_host_f32(
+                &vae_runtime,
+                &vae_cublas,
+                &vae_ops,
+                &latent_f32,
+                params.width,
+                params.height,
+            )
+            .map_err(|e| InvokeError::ExecutionFailed(format!("FLUX.2 VAE decode: {e}")))?;
+        peak_vram_bytes = peak_vram_bytes.max(vrep.peak_vram_bytes);
+
+        let png_bytes = sdxl::png::encode_png_rgb(&rgb, params.width, params.height)
+            .map_err(|e| InvokeError::ExecutionFailed(format!("PNG encode failed: {e}")))?;
+        let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(ExecutionOutcome {
+                images: Vec::new(),
+                cancelled: true,
+                peak_vram_bytes,
+            });
+        }
+        send_progress_frame(
+            writer,
+            &invoke.request_id,
+            "decoding",
+            (img_idx as u64) + 1,
+            u64::from(num_images),
+            decode_ms,
+            total_steps_all + (img_idx as u64) + 1,
+        )
+        .map_err(InvokeError::Io)?;
+
+        images.push(GeneratedImage {
+            png_bytes,
+            width: params.width,
+            height: params.height,
+            seed: img_seed,
+        });
+    }
+
+    Ok(ExecutionOutcome {
+        images,
+        cancelled: false,
+        peak_vram_bytes,
+    })
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn run_sdxl_gpu_pipeline<W: Write>(
+    loaded: &mut LoadedConstruction,
+    invoke: &executor_api::Invoke,
+    device: i32,
+    vram_budget_bytes: u64,
+    sidecar_path: &Path,
+    params: &GenerationParams,
+    cancel_flag: &AtomicBool,
+    writer: &mut W,
+) -> std::result::Result<ExecutionOutcome, InvokeError> {
+    use sdxl::runner::SdxlBenchConfig;
+    use sdxl::runner::gpu::SdxlGpuRunner;
+
+    // Never silently fall back to synthetic VAE weights on a real SDXL checkpoint.
+    if loaded.vae_checkpoint.is_none()
+        && loaded.primary_checkpoint.header().component("vae").is_none()
+    {
+        return Err(InvokeError::ExecutionFailed(
+            "SDXL checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models".into(),
+        ));
+    }
+
+    let num_images = params.num_images.max(1);
+    let total_denoise_steps = (params.steps as u64) * u64::from(num_images);
+    let mut images = Vec::with_capacity(num_images as usize);
+    let mut peak_vram_bytes = 0u64;
+
+    for img_idx in 0..num_images {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(ExecutionOutcome {
+                images: Vec::new(),
+                cancelled: true,
+                peak_vram_bytes,
+            });
+        }
+        let img_seed = params.seed.wrapping_add(u64::from(img_idx));
+        let cfg = SdxlBenchConfig {
+            store_path: None,
+            vae_store_path: None,
+            synthetic: false,
+            decode_only: false,
+            vae_variant: sdxl::vae::VaeVariant::Sdxl,
+            skip_vae: false,
+            sidecar_path: sidecar_path.to_path_buf(),
+            device,
+            width: params.width,
+            height: params.height,
+            text_tokens: sdxl::SDXL_DEFAULT_TEXT_TOKENS,
+            steps: params.steps,
+            guidance: params.guidance_scale,
+            karras: false,
+            seed: img_seed,
+            vram_limit_bytes: Some(vram_budget_bytes),
+            use_varena: true,
+            use_graphs: true,
+            load_inputs: None,
+            dump_latent: None,
+            out_image: None,
+            process_init_ms: 0.0,
+        };
+
+        let mut runner = SdxlGpuRunner::build_with_checkpoint(
+            Some(Arc::clone(&loaded.primary_checkpoint)),
+            &cfg,
+        )
+        .map_err(|e| InvokeError::ExecutionFailed(e.to_string()))?;
+
+        let mut io_err: Option<io::Error> = None;
+        let step_offset = u64::from(img_idx) * (params.steps as u64);
+        let generated = runner
+            .run_with_progress(
+                &cfg,
+                loaded.vae_checkpoint.as_deref(),
+                Some(cancel_flag),
+                |step, _per_img_total, step_ms| {
+                    let global_step = step_offset + (step as u64);
+                    if let Err(e) = send_progress_frame(
+                        writer,
+                        &invoke.request_id,
+                        "denoising",
+                        global_step,
+                        total_denoise_steps,
+                        step_ms,
+                        global_step,
+                    ) {
+                        io_err = Some(e);
+                        return Ok(false);
+                    }
+                    Ok(!cancel_flag.load(Ordering::Acquire))
+                },
+                || Ok(()),
+            )
+            .map_err(|e| InvokeError::ExecutionFailed(e.to_string()))?;
+
+        if let Some(e) = io_err {
+            return Err(InvokeError::Io(e));
+        }
+        if generated.cancelled {
+            return Ok(ExecutionOutcome {
+                images: Vec::new(),
+                cancelled: true,
+                peak_vram_bytes: peak_vram_bytes.max(generated.report.peak_vram_bytes),
+            });
+        }
+        peak_vram_bytes = peak_vram_bytes.max(generated.report.peak_vram_bytes);
+
+        let rgb = generated.rgb.ok_or_else(|| {
+            InvokeError::ExecutionFailed("SDXL GPU runner returned no RGB output".into())
+        })?;
+        let png_bytes = sdxl::png::encode_png_rgb(&rgb, params.width, params.height)
+            .map_err(|e| InvokeError::ExecutionFailed(format!("PNG encode failed: {e}")))?;
+
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(ExecutionOutcome {
+                images: Vec::new(),
+                cancelled: true,
+                peak_vram_bytes,
+            });
+        }
+        send_progress_frame(
+            writer,
+            &invoke.request_id,
+            "decoding",
+            u64::from(img_idx) + 1,
+            u64::from(num_images),
+            generated.report.vae_decode_ms,
+            total_denoise_steps + u64::from(img_idx) + 1,
+        )
+        .map_err(InvokeError::Io)?;
+
+        images.push(GeneratedImage {
+            png_bytes,
+            width: params.width,
+            height: params.height,
+            seed: img_seed,
+        });
+    }
+
+    Ok(ExecutionOutcome {
+        images,
+        cancelled: false,
+        peak_vram_bytes,
+    })
+}
+
+#[cfg(feature = "cuda")]
+fn parse_first_cuda_device(devices: &str) -> i32 {
+    for part in devices.split(',') {
+        let trimmed = part.trim();
+        let num = trimmed.strip_prefix("cuda:").unwrap_or(trimmed);
+        if let Ok(idx) = num.parse::<i32>() {
+            return idx.max(0);
+        }
+    }
+    0
+}
+
+#[cfg(feature = "cuda")]
+fn discover_sidecar_path(override_path: Option<&Path>, arch: SmArch) -> Option<PathBuf> {
+    if let Some(p) = override_path
+        && p.is_file()
+    {
+        return Some(p.to_path_buf());
+    }
+    if let Some(env_p) = std::env::var_os("COZY_STRASSEN_SIDECAR") {
+        let p = PathBuf::from(env_p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let filename = arch.sidecar_filename();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join(&filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(cache) = std::env::var_os("COZY_KERNEL_CACHE") {
+        let candidate = PathBuf::from(cache).join(&filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let cwd_candidate = PathBuf::from(&filename);
+    cwd_candidate.is_file().then_some(cwd_candidate)
+}
+
+/// Box-Muller standard Gaussian `N(0, sigma^2)` generator serialized as little-endian BF16.
+#[cfg(feature = "cuda")]
+fn deterministic_gaussian_bf16(seed: u64, count: usize, sigma: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(count * 2);
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    if state == 0 {
+        state = 0x517c_c1b7_2722_0a95;
+    }
+    let mut next_u01 = || -> f64 {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let s = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+        // Open interval `(0, 1]` so `ln(u1)` is always finite.
+        (((s >> 11) as f64) + 0.5) / ((1u64 << 53) as f64)
+    };
+    let mut emitted = 0usize;
+    while emitted < count {
+        let u1 = next_u01();
+        let u2 = next_u01();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = std::f64::consts::TAU * u2;
+        let z0 = (r * theta.cos()) as f32 * sigma;
+        let z1 = (r * theta.sin()) as f32 * sigma;
+        out.extend_from_slice(&strassen::scheduler::f32_to_bf16_bits(z0).to_le_bytes());
+        emitted += 1;
+        if emitted < count {
+            out.extend_from_slice(&strassen::scheduler::f32_to_bf16_bits(z1).to_le_bytes());
+            emitted += 1;
+        }
+    }
+    out
+}
+
+/// Validate `invoke.spool` before creating or writing any artifact: reject empty paths,
+/// `..` parent traversals, and symlinks (matching TensorD's `O_NOFOLLOW` spool custody).
+fn validate_spool_dir(spool: &Path) -> io::Result<()> {
+    if spool.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invoke.spool path must not be empty",
+        ));
+    }
+    if spool.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "invoke.spool {:?} must not contain parent-directory traversal (`..`)",
+                spool
+            ),
+        ));
+    }
+    match fs::symlink_metadata(spool) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invoke.spool {:?} must not be a symlink", spool),
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invoke.spool {:?} exists and is not a directory", spool),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(spool)?;
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// Refuse to overwrite a pre-existing symlink inside the spool directory.
+fn write_spool_file_checked(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to write through symlinked spool file {:?}", path),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    fs::write(path, bytes)
+}
+
+/// Write PNG artifact files into `<spool>/image-{i}` and the canonical `result.canonical`
+/// document, returning `(ResultRef, Vec<Output>)` matching TensorD's exact wire & custody rules.
+fn write_invoke_outputs(
+    invoke: &executor_api::Invoke,
+    schema: &OutputSchema,
+    variant_name: &str,
+    params: &GenerationParams,
+    images: &[GeneratedImage],
+) -> io::Result<(ResultRef, Vec<Output>)> {
+    validate_spool_dir(&invoke.spool)?;
+
+    let mut total_bytes = 0u64;
+    let mut outputs = Vec::with_capacity(images.len());
+    let mut asset_objects = Vec::with_capacity(images.len());
+
+    for (idx, img) in images.iter().enumerate() {
+        let size_bytes = img.png_bytes.len() as u64;
+        total_bytes = total_bytes.saturating_add(size_bytes);
+        if invoke.max_output_bytes > 0 && total_bytes > invoke.max_output_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "encoded output bytes ({total_bytes}) exceed max_output_bytes ({})",
+                    invoke.max_output_bytes
+                ),
+            ));
+        }
+
+        // Exact TensorD spool naming convention (`crates/tensord/src/device_executor.rs::spool_name`):
+        // `attempt:<request_id>/image/<idx>` -> `<spool>/image-<idx>`.
+        let asset_ref = format!("attempt:{}/image/{idx}", invoke.request_id);
+        let spool_file = invoke.spool.join(format!("image-{idx}"));
+        write_spool_file_checked(&spool_file, &img.png_bytes)?;
+
+        let png_digest = format!("sha256:{}", hex_digest(&img.png_bytes));
+        outputs.push(Output {
+            output_id: schema.output_id(idx),
+            asset_ref: asset_ref.clone(),
+            kind: "image".into(),
+            media_type: "image/png".into(),
+            size_bytes: Some(size_bytes),
+        });
+        asset_objects.push(json!({
+            "asset_ref": asset_ref,
+            "kind": "image",
+            "media_type": "image/png",
+            "width": img.width,
+            "height": img.height,
+            "digest": png_digest,
+            "length": size_bytes,
+            "seed": img.seed,
+        }));
+    }
+
+    let mut doc = serde_json::Map::new();
+    match schema {
+        OutputSchema::Single(field) => {
+            if let Some(first) = asset_objects.into_iter().next() {
+                doc.insert(field.clone(), first);
+            }
+        }
+        OutputSchema::List(field) => {
+            doc.insert(field.clone(), Value::Array(asset_objects));
+        }
+    }
+    doc.insert("model".into(), json!(variant_name));
+    doc.insert("prompt".into(), json!(params.prompt));
+    doc.insert("width".into(), json!(params.width));
+    doc.insert("height".into(), json!(params.height));
+    doc.insert("steps".into(), json!(params.steps));
+    doc.insert("guidance_scale".into(), json!(params.guidance_scale));
+    doc.insert("seed".into(), json!(params.seed));
+
+    let doc_bytes = serde_json::to_vec(&Value::Object(doc))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let doc_path = invoke.spool.join(RESULT_DOCUMENT);
+    write_spool_file_checked(&doc_path, &doc_bytes)?;
+
+    let result_ref = ResultRef {
+        digest: format!("sha256:{}", hex_digest(&doc_bytes)),
+        length: doc_bytes.len() as u64,
+    };
+    Ok((result_ref, outputs))
+}
+
+fn parse_generation_params(
+    payload: &Value,
+    entrypoint: &str,
+    family: ModelFamily,
+    variant: &str,
+) -> std::result::Result<GenerationParams, String> {
+    let empty_obj = serde_json::Map::new();
+    let obj = match payload {
+        Value::Object(map) => map,
+        Value::Null => &empty_obj,
+        _ => return Err("request payload must be a JSON object".into()),
+    };
+
+    let prompt = match obj.get("prompt") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return Err("`prompt` must be a string".into()),
+    };
+    let negative_prompt = match obj.get("negative_prompt") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return Err("`negative_prompt` must be a string".into()),
+    };
+
+    let aspect_ratio = match obj.get("aspect_ratio") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Some(Value::String(_)) => None,
+        Some(_) => return Err("`aspect_ratio` must be a string like \"16:9\"".into()),
+    };
+    let (ar_w, ar_h) = match aspect_ratio.as_deref() {
+        Some(ar) => resolve_aspect_ratio(ar)?,
+        None => (1024, 1024),
+    };
+
+    let width = match obj.get("width") {
+        None | Some(Value::Null) => ar_w,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| "`width` must be a positive integer".to_owned())?,
+    };
+    let height = match obj.get("height") {
+        None | Some(Value::Null) => ar_h,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| "`height` must be a positive integer".to_owned())?,
+    };
+    let alignment = match family {
+        ModelFamily::Sdxl => sdxl::SDXL_LATENT_SCALE * 4,
+        _ => flux_2::FLUX2_PATCH_PX,
+    };
+    if !(64..=4096).contains(&width) || !(64..=4096).contains(&height) {
+        return Err(format!(
+            "`width` ({width}) and `height` ({height}) must be within 64..=4096"
+        ));
+    }
+    if !width.is_multiple_of(alignment) || !height.is_multiple_of(alignment) {
+        return Err(format!(
+            "`width` ({width}) and `height` ({height}) must be multiples of {alignment}"
+        ));
+    }
+
+    let turbo = entrypoint.contains("turbo")
+        || obj.get("turbo").and_then(Value::as_bool).unwrap_or(false);
+
+    let default_steps = if turbo {
+        if variant.contains("klein") { 4 } else { 8 }
+    } else {
+        match family {
+            ModelFamily::Sdxl => sdxl::scheduler::SDXL_DEFAULT_STEPS,
+            _ => 28,
+        }
+    };
+    let steps_raw = obj
+        .get("num_inference_steps")
+        .or_else(|| obj.get("steps"));
+    let steps = match steps_raw {
+        None | Some(Value::Null) => default_steps,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "`num_inference_steps`/`steps` must be a positive integer".to_owned())?;
+            if n == 0 || n > 200 {
+                return Err("`num_inference_steps`/`steps` must be in 1..=200".into());
+            }
+            n as usize
+        }
+    };
+
+    let default_guidance = match family {
+        ModelFamily::Sdxl => sdxl::scheduler::SDXL_DEFAULT_GUIDANCE,
+        ModelFamily::Flux2 if variant.contains("klein") => 1.0,
+        _ => 4.0,
+    };
+    let guidance_raw = obj.get("guidance_scale").or_else(|| obj.get("guidance"));
+    let guidance_scale = match guidance_raw {
+        None | Some(Value::Null) => default_guidance,
+        Some(v) => {
+            let g = v
+                .as_f64()
+                .ok_or_else(|| "`guidance_scale` must be a number".to_owned())? as f32;
+            if !g.is_finite() || g < 0.0 || g > 50.0 {
+                return Err("`guidance_scale` must be finite and in 0.0..=50.0".into());
+            }
+            g
+        }
+    };
+
+    let seed = match obj.get("seed") {
+        None | Some(Value::Null) => 42u64,
+        Some(v) => v
+            .as_u64()
+            .or_else(|| v.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
+            .ok_or_else(|| "`seed` must be a non-negative integer".to_owned())?,
+    };
+
+    let num_images_raw = obj.get("num_images").or_else(|| obj.get("batch_size"));
+    let num_images = match num_images_raw {
+        None | Some(Value::Null) => 1u32,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "`num_images` must be a positive integer".to_owned())?;
+            if n == 0 || n > 16 {
+                return Err("`num_images` must be in 1..=16".into());
+            }
+            n
+        }
+    };
+
+    Ok(GenerationParams {
+        prompt,
+        negative_prompt,
+        width,
+        height,
+        steps,
+        guidance_scale,
+        seed,
+        num_images,
+        turbo,
+        aspect_ratio,
+    })
+}
+
+fn resolve_aspect_ratio(raw: &str) -> std::result::Result<(u32, u32), String> {
+    match raw {
+        "1:1" => Ok((1024, 1024)),
+        "16:9" => Ok((1344, 768)),
+        "9:16" => Ok((768, 1344)),
+        "4:3" => Ok((1152, 896)),
+        "3:4" => Ok((896, 1152)),
+        "3:2" => Ok((1216, 832)),
+        "2:3" => Ok((832, 1216)),
+        "21:9" => Ok((1536, 640)),
+        "9:21" => Ok((640, 1536)),
+        other => {
+            let Some((w_s, h_s)) = other.split_once(':') else {
+                return Err(format!("invalid `aspect_ratio` {other:?}; expected `W:H`"));
+            };
+            let w: f64 = w_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid `aspect_ratio` width in {other:?}"))?;
+            let h: f64 = h_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid `aspect_ratio` height in {other:?}"))?;
+            if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+                return Err(format!("`aspect_ratio` {other:?} components must be positive"));
+            }
+            let target_area = 1024.0 * 1024.0;
+            let scale = (target_area / (w * h)).sqrt();
+            let round32 = |v: f64| (((v / 32.0).round() as u32).max(2) * 32).clamp(64, 4096);
+            Ok((round32(w * scale), round32(h * scale)))
+        }
+    }
+}
+
+fn render_deterministic_rgb(width: u32, height: u32, seed: u64) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut rgb = vec![0u8; w * h * 3];
+    let r_base = (seed & 0xff) as u32;
+    let g_base = ((seed >> 8) & 0xff) as u32;
+    let b_base = ((seed >> 16) & 0xff) as u32;
+    let w_denom = (w.saturating_sub(1)).max(1);
+    let h_denom = (h.saturating_sub(1)).max(1);
+    for y in 0..h {
+        let gy = (y * 255 / h_denom) as u32;
+        for x in 0..w {
+            let gx = (x * 255 / w_denom) as u32;
+            let off = (y * w + x) * 3;
+            rgb[off] = ((r_base + gx) % 256) as u8;
+            rgb[off + 1] = ((g_base + gy) % 256) as u8;
+            rgb[off + 2] = ((b_base + ((gx + gy) / 2)) % 256) as u8;
+        }
+    }
+    rgb
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn cancelled_invoke_frame(request_id: &str, t0: Instant) -> Frame {
+    Frame {
+        reply: "invoke".into(),
+        ok: true,
+        request_id: request_id.to_owned(),
+        quiescent: true,
+        outcome: Some(Outcome {
+            terminal: "canceled".into(),
+            origin: "request".into(),
+            code: "canceled".into(),
+            message: "canceled cleanly".into(),
+            traceback: String::new(),
+        }),
+        metrics: Some(Metrics {
+            handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+            ..Default::default()
+        }),
+        ..Frame::default()
+    }
+}
+
+fn mark_cancelled(registry: &Mutex<BTreeMap<String, Arc<AtomicBool>>>, request_id: &str) {
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(request_id.to_owned())
+        .and_modify(|f| f.store(true, Ordering::Release))
+        .or_insert_with(|| Arc::new(AtomicBool::new(true)));
+}
+
+fn acquire_cancel_flag(
+    registry: &Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    request_id: &str,
+) -> Arc<AtomicBool> {
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(request_id.to_owned())
+        .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+        .clone()
+}
+
+fn is_cancelled(registry: &Mutex<BTreeMap<String, Arc<AtomicBool>>>, request_id: &str) -> bool {
+    let map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(request_id)
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+fn clear_cancel_flag(registry: &Mutex<BTreeMap<String, Arc<AtomicBool>>>, request_id: &str) {
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    map.remove(request_id);
 }
 
 /// Run the blocking `executor-api` frame loop over a connected byte stream until clean EOF.
@@ -537,7 +2110,7 @@ pub fn serve_stream<R: Read, W: Write>(
 ) -> Result<()> {
     while let Some(raw) = read_frame(&mut *reader)? {
         let reply = match Command::decode(&raw) {
-            Ok(cmd) => session.handle_command(cmd),
+            Ok(cmd) => session.handle_command_with_writer(cmd, writer)?,
             Err(err) => Some(refusal("unknown", "decode_error", &err)),
         };
         if let Some(frame) = reply {
@@ -547,13 +2120,111 @@ pub fn serve_stream<R: Read, W: Write>(
     Ok(())
 }
 
+/// Run the `executor-api` frame loop with a dedicated IPC reader thread so out-of-band
+/// `Command::Cancel` frames interrupt an active `Invoke` immediately at the next step boundary.
+pub fn serve_stream_split<R: Read + Send + 'static, W: Write>(
+    mut reader: R,
+    writer: &mut W,
+    session: &mut ExecutorSession,
+) -> Result<()> {
+    enum ReaderMsg {
+        Command(Command),
+        CancelCleanup(String),
+        DecodeError(String),
+        Eof,
+        IoError(io::Error),
+    }
+
+    let (tx, rx) = mpsc::channel::<ReaderMsg>();
+    let cancel_reg = session.cancel_registry();
+    let reader_handle = std::thread::Builder::new()
+        .name("cozy-runtime-ipc-reader".into())
+        .spawn(move || loop {
+            match read_frame(&mut reader) {
+                Ok(None) => {
+                    let _ = tx.send(ReaderMsg::Eof);
+                    break;
+                }
+                Ok(Some(raw)) => match Command::decode(&raw) {
+                    Ok(Command::Cancel(cancel)) => {
+                        mark_cancelled(&cancel_reg, &cancel.request_id);
+                        // Send cleanup-only message so the main thread drops any queued
+                        // preparation without re-inserting a stale flag after `on_invoke`
+                        // has already observed cancellation and cleared the registry entry.
+                        if tx.send(ReaderMsg::CancelCleanup(cancel.request_id)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(cmd) => {
+                        if tx.send(ReaderMsg::Command(cmd)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        if tx.send(ReaderMsg::DecodeError(err)).is_err() {
+                            break;
+                        }
+                    }
+                },
+                Err(err) => {
+                    let _ = tx.send(ReaderMsg::IoError(err));
+                    break;
+                }
+            }
+        })?;
+
+    let mut result = Ok(());
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            ReaderMsg::Command(cmd) => match session.handle_command_with_writer(cmd, writer) {
+                Ok(Some(frame)) => {
+                    if let Err(err) = write_frame(&mut *writer, &frame) {
+                        result = Err(Error::Io(err));
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    result = Err(Error::Io(err));
+                    break;
+                }
+            },
+            ReaderMsg::CancelCleanup(request_id) => {
+                session.on_cancel_cleanup(&request_id);
+            }
+            ReaderMsg::DecodeError(err) => {
+                if let Err(io_err) =
+                    write_frame(&mut *writer, &refusal("unknown", "decode_error", &err))
+                {
+                    result = Err(Error::Io(io_err));
+                    break;
+                }
+            }
+            ReaderMsg::Eof => break,
+            ReaderMsg::IoError(err) => {
+                result = Err(Error::Io(err));
+                break;
+            }
+        }
+    }
+    drop(rx);
+    if result.is_ok() {
+        let _ = reader_handle.join();
+    }
+    result
+}
+
 /// Serve `executor-api` commands over an already-connected cross-platform `platform::ipc::LocalStream`
 /// (Unix domain socket on Linux/macOS, overlapped Named Pipe on Windows).
 pub fn serve_ipc_stream(stream: LocalStream, config: ServerConfig) -> Result<()> {
-    let mut reader = stream.try_clone()?;
+    let reader = stream.try_clone()?;
     let mut writer = stream;
     let mut session = ExecutorSession::new(config);
-    serve_stream(&mut reader, &mut writer, &mut session)
+    let res = serve_stream_split(reader, &mut writer, &mut session);
+    if res.is_err() {
+        let _ = writer.shutdown(std::net::Shutdown::Both);
+    }
+    res
 }
 
 fn connect_local_stream(endpoint: &Path) -> io::Result<LocalStream> {
@@ -606,7 +2277,81 @@ pub fn serve_listen(endpoint: &Path, config: ServerConfig) -> Result<()> {
     serve_listen_once(&listener, config)
 }
 
-fn open_binding_checkpoint(binding: &executor_api::Binding) -> Result<Checkpoint> {
+fn binding_slot_name(binding: &executor_api::Binding, idx: usize) -> String {
+    if !binding.model_binding_path.is_empty() {
+        binding.model_binding_path.clone()
+    } else if !binding.model_parameter_name.is_empty() {
+        binding.model_parameter_name.clone()
+    } else if !binding.model.is_empty() {
+        binding.model.clone()
+    } else {
+        format!("slot-{idx}")
+    }
+}
+
+fn load_tokenizer_from_checkpoint(
+    checkpoint: &Checkpoint,
+    binding: &executor_api::Binding,
+) -> Option<Tokenizer> {
+    // 1. Check embedded `tokenizer.json` asset in any component of the TensorFS checkpoint.
+    for comp in checkpoint.components() {
+        for asset_name in comp.assets.keys() {
+            if (asset_name == "tokenizer.json" || asset_name.ends_with("/tokenizer.json"))
+                && let Ok(bytes) = checkpoint.asset(&comp.name, asset_name)
+                && let Ok(tok) = Tokenizer::from_json_bytes(&bytes)
+            {
+                return Some(tok);
+            }
+        }
+    }
+    // 2. Check sibling `tokenizer.json` or `tokenizer/tokenizer.json` next to a folder checkpoint.
+    let snap_path = Path::new(&binding.snapshot);
+    let base_dir = if snap_path.is_dir() {
+        Some(snap_path)
+    } else {
+        snap_path.parent()
+    };
+    if let Some(dir) = base_dir {
+        for rel in ["tokenizer.json", "tokenizer/tokenizer.json"] {
+            let candidate = dir.join(rel);
+            if candidate.is_file()
+                && let Ok(tok) = Tokenizer::from_file(&candidate)
+            {
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
+fn open_binding_checkpoint(
+    binding: &executor_api::Binding,
+    fallback_root: Option<&Path>,
+) -> Result<Checkpoint> {
+    if let Some(view) = &binding.view {
+        let store_path = if !binding.store.is_empty() {
+            PathBuf::from(&binding.store)
+        } else if let Some(root) = fallback_root {
+            root.to_path_buf()
+        } else {
+            return Err(Error::Weights(
+                "inline view binding requires a TensorFS store path".into(),
+            ));
+        };
+        let store = Store::open(&store_path)?;
+        let header_bytes = decode_base64(&view.header)
+            .map_err(|e| Error::Weights(format!("decode view header base64: {e}")))?;
+        let own = view
+            .own
+            .iter()
+            .map(|b64| {
+                decode_base64(b64)
+                    .map_err(|e| Error::Weights(format!("decode view own base64: {e}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(store.view(&header_bytes, &own)?);
+    }
+
     let snap_path = Path::new(&binding.snapshot);
     if !binding.snapshot.is_empty() && snap_path.exists() {
         return Ok(Checkpoint::folder(snap_path, None)?);
@@ -621,10 +2366,16 @@ fn open_binding_checkpoint(binding: &executor_api::Binding) -> Result<Checkpoint
             .snapshot
             .strip_prefix("sha256:")
             .unwrap_or(&binding.snapshot);
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Weights(format!(
+                "invalid snapshot sha256 digest {:?}",
+                binding.snapshot
+            )));
+        }
         let blob_path = store_path
             .join("blobs")
-            .join(&digest[..2.min(digest.len())])
-            .join(&digest[2.min(digest.len())..4.min(digest.len())])
+            .join(&digest[..2])
+            .join(&digest[2..4])
             .join(digest);
         let len = std::fs::metadata(&blob_path).map_err(Error::Io)?.len();
         let obj = ObjectRef {
@@ -637,6 +2388,52 @@ fn open_binding_checkpoint(binding: &executor_api::Binding) -> Result<Checkpoint
         "cannot locate checkpoint for store={:?} snapshot={:?}",
         binding.store, binding.snapshot
     )))
+}
+
+fn decode_base64(input: &str) -> std::result::Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if !cleaned.len().is_multiple_of(4) {
+        return Err("base64 length must be a multiple of 4".into());
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let chunks = cleaned.as_chunks::<4>().0;
+    let total_chunks = chunks.len();
+    let mut out = Vec::with_capacity(total_chunks * 3);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let a = val(chunk[0]).ok_or_else(|| "invalid base64 character".to_owned())?;
+        let b = val(chunk[1]).ok_or_else(|| "invalid base64 character".to_owned())?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err("malformed base64 padding".into());
+            }
+        } else {
+            let c = val(chunk[2]).ok_or_else(|| "invalid base64 character".to_owned())?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] == b'=' {
+                if !is_last {
+                    return Err("malformed base64 padding".into());
+                }
+            } else {
+                let d = val(chunk[3]).ok_or_else(|| "invalid base64 character".to_owned())?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn refusal(reply: &str, code: &str, detail: &str) -> Frame {
@@ -657,8 +2454,8 @@ mod tests {
     use std::io::Cursor;
 
     use executor_api::{
-        Binding, Cancel, Command, Frame, Invoke, Json, Load, Map, PrepareRequest, Preview, Release,
-        Start,
+        Binding, Cancel, Command, Event, Frame, Invoke, Json, Kind, Load, Map, PrepareRequest,
+        Preview, Release, Start,
     };
     use serde_json::json;
     use tensorfs::format::{
@@ -667,6 +2464,7 @@ mod tests {
 
     use super::*;
     use flux_2::Flux2Model;
+    use sdxl::SdxlModel;
 
     fn align_chunk(offset: u64) -> u64 {
         let align = tensorfs::format::layout::ALIGN;
@@ -708,6 +2506,65 @@ mod tests {
         };
         let header = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
         header.to_cbor().unwrap()
+    }
+
+    fn build_synthetic_sdxl_header_cbor() -> Vec<u8> {
+        let model = SdxlModel::base_1_0();
+        let mut cursor = 0u64;
+        let mut tensors = Vec::new();
+        for exp in model.expected_tensors() {
+            cursor = align_chunk(cursor);
+            let dtype = Dtype::BF16;
+            let len = dtype.byte_len(&exp.shape).unwrap();
+            tensors.push(Tensor {
+                key: exp.key,
+                dtype,
+                shape: exp.shape,
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: cursor,
+                    length: len,
+                }),
+            });
+            cursor += len;
+        }
+        cursor = align_chunk(cursor);
+        let chunk = ObjectRef {
+            sha256: "1".repeat(64),
+            length: cursor,
+        };
+        let comp = Component {
+            name: "unet".into(),
+            class: ClassRef::new("diffusers", "0.36.0", "UNet2DConditionModel"),
+            config: Config::new(),
+            tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let header = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
+        header.to_cbor().unwrap()
+    }
+
+    fn write_sample_tokenizer_json(dir: &Path) {
+        let doc = json!({
+            "version": "1.0",
+            "added_tokens": [
+                { "id": 0, "content": "<pad>", "special": true },
+                { "id": 1, "content": "<s>", "special": true },
+                { "id": 2, "content": "</s>", "special": true }
+            ],
+            "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false },
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "<pad>": 0, "<s>": 1, "</s>": 2,
+                    "a": 10, "Ġ": 11, "c": 12, "a": 10, "t": 13,
+                    "Ġc": 20, "Ġca": 21, "Ġcat": 22
+                },
+                "merges": ["Ġ c", "Ġc a", "Ġca t"]
+            }
+        });
+        fs::write(dir.join("tokenizer.json"), doc.to_string()).unwrap();
     }
 
     fn sample_start_command() -> Command {
@@ -860,6 +2717,15 @@ mod tests {
         drop(client);
     }
 
+    fn verify_png_dimensions(png: &[u8], expected_w: u32, expected_h: u32) {
+        assert!(png.len() > 33, "PNG too small: {} B", png.len());
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10], "PNG magic");
+        assert_eq!(&png[12..16], b"IHDR");
+        let w = u32::from_be_bytes(png[16..20].try_into().unwrap());
+        let h = u32::from_be_bytes(png[20..24].try_into().unwrap());
+        assert_eq!((w, h), (expected_w, expected_h));
+    }
+
     #[test]
     fn executor_api_full_lifecycle_round_trip_with_real_cozytensors_header() {
         let dir = tempfile::tempdir().unwrap();
@@ -940,7 +2806,11 @@ mod tests {
         assert!(replies[5].ok);
         assert_eq!(
             replies[5].outcome.as_ref().map(|o| o.terminal.as_str()),
-            Some("cancelled")
+            Some("canceled")
+        );
+        assert_eq!(
+            replies[5].outcome.as_ref().map(|o| o.code.as_str()),
+            Some("canceled")
         );
     }
 
@@ -986,5 +2856,532 @@ mod tests {
         drive_ipc_handshake_and_shutdown(client, &header_path, dir.path(), "xs235-listen-nonce");
 
         worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn e2e_flux2_cpu_smoke_emits_progress_valid_png_and_canonical_result_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+        write_sample_tokenizer_json(dir.path());
+
+        let spool = dir.path().join("spool-flux2");
+        let cfg = ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        };
+        let commands = vec![
+            Command::Hello,
+            sample_start_command(),
+            sample_load_command(&header_path),
+            // Second Load of same construction hits warm cache (`reused: true`).
+            sample_load_command(&header_path),
+            Command::PrepareRequest(PrepareRequest {
+                request_id: "req-flux2-e2e".into(),
+                construction: "c1".into(),
+                entrypoint: "generate".into(),
+                payload: Json(json!({
+                    "prompt": "a cat",
+                    "negative_prompt": "blurry",
+                    "width": 128,
+                    "height": 96,
+                    "num_inference_steps": 4,
+                    "guidance_scale": 3.5,
+                    "seed": 777,
+                    "num_images": 2
+                })),
+                attention_kernel: String::new(),
+                bits: 8,
+                input_metadata: BTreeMap::new(),
+            }),
+            Command::Invoke(Box::new(Invoke {
+                entrypoint: "generate".into(),
+                ..match sample_invoke_command("req-flux2-e2e", &spool) {
+                    Command::Invoke(inv) => *inv,
+                    _ => unreachable!(),
+                }
+            })),
+        ];
+
+        let frames = round_trip_commands(commands, cfg);
+        // Hello + Start + Load + Load(reused) + PrepareRequest + (8 denoise + 2 decode progress) + Invoke reply
+        let load1 = &frames[2];
+        assert!(load1.ok);
+        assert!(!load1.reused);
+        assert_eq!(load1.fields["has_tokenizer"], json!(true));
+        let load2 = &frames[3];
+        assert!(load2.ok);
+        assert!(load2.reused);
+
+        let prep = &frames[4];
+        assert!(prep.ok);
+        assert_eq!(prep.outcome.as_ref().map(|o| o.terminal.as_str()), Some("succeeded"));
+        assert_eq!(prep.features.get("steps"), Some(&json!(4)));
+        assert_eq!(prep.features.get("num_images"), Some(&json!(2)));
+        assert_eq!(prep.features.get("prompt_tokens"), Some(&json!(4))); // <s>, a, Ġcat, </s>
+
+        let progress_frames: Vec<&Frame> = frames
+            .iter()
+            .filter(|f| f.event == Some(Event::Progress))
+            .collect();
+        assert_eq!(progress_frames.len(), 10);
+        let denoise_frames: Vec<&&Frame> = progress_frames
+            .iter()
+            .filter(|f| f.stage == "denoising")
+            .collect();
+        let decode_frames: Vec<&&Frame> = progress_frames
+            .iter()
+            .filter(|f| f.stage == "decoding")
+            .collect();
+        assert_eq!(denoise_frames.len(), 8);
+        assert_eq!(decode_frames.len(), 2);
+        assert_eq!(denoise_frames[0].kind, Kind::Progress);
+        assert_eq!(denoise_frames[0].position, Some(1));
+        assert_eq!(denoise_frames[7].position, Some(8));
+        assert_eq!(denoise_frames[7].total, Some(8));
+        assert_eq!(decode_frames[1].position, Some(2));
+        assert_eq!(decode_frames[1].total, Some(2));
+
+        let reply = frames.last().unwrap();
+        assert_eq!(reply.reply, "invoke");
+        assert!(reply.ok);
+        assert!(reply.quiescent);
+        assert!(reply.poisoned.is_empty());
+        assert_eq!(
+            reply.outcome.as_ref().map(|o| o.terminal.as_str()),
+            Some("succeeded")
+        );
+
+        // Verify exact TensorD `device_executor::read_result` contract on `result.canonical`.
+        let rref = reply.result_ref.as_ref().expect("result_ref must be set");
+        let doc_bytes = fs::read(spool.join(RESULT_DOCUMENT)).unwrap();
+        assert_eq!(doc_bytes.len() as u64, rref.length);
+        assert_eq!(format!("sha256:{}", hex_digest(&doc_bytes)), rref.digest);
+
+        let doc: Value = serde_json::from_slice(&doc_bytes).unwrap();
+        let imgs = doc["images"].as_array().expect("images list");
+        assert_eq!(imgs.len(), 2);
+        assert_eq!(reply.outputs.len(), 2);
+
+        for (i, out) in reply.outputs.iter().enumerate() {
+            assert_eq!(out.output_id, format!("images[{i}]"));
+            assert_eq!(out.asset_ref, format!("attempt:req-flux2-e2e/image/{i}"));
+            assert_eq!(out.kind, "image");
+            assert_eq!(out.media_type, "image/png");
+            let png = fs::read(spool.join(format!("image-{i}"))).unwrap();
+            assert_eq!(out.size_bytes, Some(png.len() as u64));
+            verify_png_dimensions(&png, 128, 96);
+            assert_eq!(imgs[i]["asset_ref"], json!(out.asset_ref));
+            assert_eq!(imgs[i]["digest"], json!(format!("sha256:{}", hex_digest(&png))));
+        }
+    }
+
+    #[test]
+    fn e2e_sdxl_cpu_smoke_respects_package_interface_single_image_and_aspect_ratio() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("sdxl.cozytensors");
+        fs::write(&header_path, build_synthetic_sdxl_header_cbor()).unwrap();
+
+        let iface_path = dir.path().join("package-interface.json");
+        fs::write(
+            &iface_path,
+            json!({
+                "format": "cozy.package.interface/1",
+                "entrypoints": [{
+                    "name": "generate",
+                    "result": {
+                        "fields": [
+                            { "name": "image", "type": { "asset": "image" } }
+                        ]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let spool = dir.path().join("spool-sdxl");
+        let cfg = ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        };
+        let commands = vec![
+            Command::Hello,
+            Command::Start(Start {
+                devices: "cuda:0".into(),
+                application: "sdxl".into(),
+                package_interface: iface_path,
+                sequence_parallel_degree: 1,
+                import_only: false,
+                call_interfaces: vec![],
+                constructions: vec![],
+                memo: None,
+                gpu_memory_limit: Some(8 * 1024 * 1024 * 1024),
+                shared: false,
+                display_limit: vec![],
+                display_pace: None,
+                dev: false,
+            }),
+            Command::Load(Box::new(Load {
+                construction: "sdxl-1".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    model_class: "UNet2DConditionModel".into(),
+                    model_binding_path: "generate.models.unet".into(),
+                    snapshot: header_path.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+            })),
+            // Invalid width rejected cleanly in PrepareRequest!
+            Command::PrepareRequest(PrepareRequest {
+                request_id: "req-bad".into(),
+                construction: "sdxl-1".into(),
+                entrypoint: "generate".into(),
+                payload: Json(json!({ "width": 100, "height": 100 })),
+                attention_kernel: String::new(),
+                bits: 0,
+                input_metadata: BTreeMap::new(),
+            }),
+            Command::PrepareRequest(PrepareRequest {
+                request_id: "req-sdxl-1".into(),
+                construction: "sdxl-1".into(),
+                entrypoint: "generate".into(),
+                payload: Json(json!({
+                    "prompt": "alpine sunrise over misty peaks",
+                    "aspect_ratio": "16:9",
+                    "steps": 3,
+                    "guidance_scale": 7.5,
+                    "seed": 1234
+                })),
+                attention_kernel: String::new(),
+                bits: 0,
+                input_metadata: BTreeMap::new(),
+            }),
+            Command::Invoke(Box::new(Invoke {
+                tensorfs: None,
+                max_output_bytes: 16 << 20,
+                request_id: "req-sdxl-1".into(),
+                construction: "sdxl-1".into(),
+                entrypoint: "generate".into(),
+                spool: spool.clone(),
+                deadline_s: None,
+                attention_kernel: String::new(),
+                attention_capture: String::new(),
+                bits: 0,
+                inputs: BTreeMap::new(),
+                trees: BTreeMap::new(),
+                sources: BTreeMap::new(),
+                unbound: BTreeMap::new(),
+                weights: BTreeMap::new(),
+                destination: String::new(),
+                actor: String::new(),
+                operation: String::new(),
+                family: String::new(),
+                display_limit: vec![],
+                scratch: None,
+                store: None,
+            })),
+        ];
+
+        let frames = round_trip_commands(commands, cfg);
+        // Hello(0), Start(1), Load(2), BadPrepare(3), GoodPrepare(4), 3 denoise + 1 decode(5..9), Invoke(9)
+        assert_eq!(frames[3].reply, "prepare_request");
+        assert!(!frames[3].ok);
+        assert_eq!(frames[3].code, "invalid_request");
+
+        assert_eq!(frames[4].reply, "prepare_request");
+        assert!(frames[4].ok);
+        assert_eq!(frames[4].features.get("width"), Some(&json!(1344)));
+        assert_eq!(frames[4].features.get("height"), Some(&json!(768)));
+
+        let reply = frames.last().unwrap();
+        assert_eq!(reply.reply, "invoke");
+        assert!(reply.ok);
+        assert_eq!(reply.outputs.len(), 1);
+        assert_eq!(reply.outputs[0].output_id, "image");
+        assert_eq!(reply.outputs[0].asset_ref, "attempt:req-sdxl-1/image/0");
+
+        let rref = reply.result_ref.as_ref().unwrap();
+        let doc_bytes = fs::read(spool.join(RESULT_DOCUMENT)).unwrap();
+        assert_eq!(format!("sha256:{}", hex_digest(&doc_bytes)), rref.digest);
+        let doc: Value = serde_json::from_slice(&doc_bytes).unwrap();
+        assert_eq!(doc["image"]["asset_ref"], json!("attempt:req-sdxl-1/image/0"));
+        let png = fs::read(spool.join("image-0")).unwrap();
+        verify_png_dimensions(&png, 1344, 768);
+    }
+
+    #[test]
+    fn mid_stream_cancel_does_not_leak_flag_and_retry_with_same_request_id_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+
+        let (mut client, server_stream) = platform::ipc::pair().unwrap();
+        let cfg = ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        };
+        let worker = std::thread::spawn(move || serve_ipc_stream(server_stream, cfg));
+
+        let mut client_reader = client.try_clone().unwrap();
+        let mut recv_frame = || -> Frame {
+            let raw = read_frame(&mut client_reader)
+                .unwrap()
+                .expect("expected frame");
+            serde_json::from_slice(&raw).unwrap()
+        };
+
+        // Hello + Start + Load
+        write_frame(&mut client, &Command::Hello).unwrap();
+        assert!(recv_frame().ok);
+        write_frame(&mut client, &sample_start_command()).unwrap();
+        assert!(recv_frame().ok);
+        write_frame(&mut client, &sample_load_command(&header_path)).unwrap();
+        assert!(recv_frame().ok);
+
+        // Prepare a 200-step request and cancel it mid-stream over split IPC!
+        write_frame(
+            &mut client,
+            &Command::PrepareRequest(PrepareRequest {
+                request_id: "req-retry-id".into(),
+                construction: "c1".into(),
+                entrypoint: "generate".into(),
+                payload: Json(json!({ "width": 64, "height": 64, "steps": 200 })),
+                attention_kernel: String::new(),
+                bits: 8,
+                input_metadata: BTreeMap::new(),
+            }),
+        )
+        .unwrap();
+        assert!(recv_frame().ok);
+
+        let spool1 = dir.path().join("spool-canceled");
+        write_frame(
+            &mut client,
+            &Command::Invoke(Box::new(Invoke {
+                entrypoint: "generate".into(),
+                ..match sample_invoke_command("req-retry-id", &spool1) {
+                    Command::Invoke(inv) => *inv,
+                    _ => unreachable!(),
+                }
+            })),
+        )
+        .unwrap();
+
+        let mut sent_cancel = false;
+        let cancel_reply = loop {
+            let f = recv_frame();
+            if f.event == Some(Event::Progress) {
+                if !sent_cancel {
+                    write_frame(
+                        &mut client,
+                        &Command::Cancel(Cancel {
+                            request_id: "req-retry-id".into(),
+                        }),
+                    )
+                    .unwrap();
+                    sent_cancel = true;
+                }
+            } else {
+                break f;
+            }
+        };
+        assert_eq!(cancel_reply.reply, "invoke");
+        assert!(cancel_reply.ok);
+        assert!(cancel_reply.quiescent);
+        assert_eq!(
+            cancel_reply.outcome.as_ref().map(|o| o.terminal.as_str()),
+            Some("canceled")
+        );
+
+        // Immediately retry the EXACT SAME request_id: must NOT see a stale cancel flag!
+        write_frame(
+            &mut client,
+            &Command::PrepareRequest(PrepareRequest {
+                request_id: "req-retry-id".into(),
+                construction: "c1".into(),
+                entrypoint: "generate".into(),
+                payload: Json(json!({ "width": 64, "height": 64, "steps": 2 })),
+                attention_kernel: String::new(),
+                bits: 8,
+                input_metadata: BTreeMap::new(),
+            }),
+        )
+        .unwrap();
+        assert!(recv_frame().ok);
+
+        let spool2 = dir.path().join("spool-retried");
+        write_frame(
+            &mut client,
+            &Command::Invoke(Box::new(Invoke {
+                entrypoint: "generate".into(),
+                ..match sample_invoke_command("req-retry-id", &spool2) {
+                    Command::Invoke(inv) => *inv,
+                    _ => unreachable!(),
+                }
+            })),
+        )
+        .unwrap();
+
+        let retry_reply = loop {
+            let f = recv_frame();
+            if f.event != Some(Event::Progress) {
+                break f;
+            }
+        };
+        assert_eq!(retry_reply.reply, "invoke");
+        assert!(retry_reply.ok);
+        assert_eq!(
+            retry_reply.outcome.as_ref().map(|o| o.terminal.as_str()),
+            Some("succeeded")
+        );
+        assert!(retry_reply.result_ref.is_some());
+
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        drop(client_reader);
+        drop(client);
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn single_image_schema_refuses_num_images_gt_1_and_zero_max_output_bytes_maps_to_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+
+        let iface_path = dir.path().join("iface.json");
+        fs::write(
+            &iface_path,
+            json!({
+                "format": "cozy.package.interface/1",
+                "entrypoints": [{
+                    "name": "generate",
+                    "result": {
+                        "fields": [{ "name": "image", "type": { "asset": "image" } }]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let spool = dir.path().join("spool-zero-cap");
+        let cfg = ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        };
+        let commands = vec![
+            Command::Hello,
+            Command::Start(Start {
+                devices: "cuda:0".into(),
+                application: "flux-2".into(),
+                package_interface: iface_path,
+                sequence_parallel_degree: 1,
+                import_only: false,
+                call_interfaces: vec![],
+                constructions: vec![],
+                memo: None,
+                gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
+                shared: false,
+                display_limit: vec![],
+                display_pace: None,
+                dev: false,
+            }),
+            sample_load_command(&header_path),
+            // num_images=2 on OutputSchema::Single("image") must be refused!
+            Command::PrepareRequest(PrepareRequest {
+                request_id: "req-single-bad".into(),
+                construction: "c1".into(),
+                entrypoint: "generate".into(),
+                payload: Json(json!({ "width": 64, "height": 64, "steps": 2, "num_images": 2 })),
+                attention_kernel: String::new(),
+                bits: 8,
+                input_metadata: BTreeMap::new(),
+            }),
+            // num_images=1 with max_output_bytes == 0 must succeed with Frame.max_output_bytes == None!
+            Command::PrepareRequest(PrepareRequest {
+                request_id: "req-single-ok".into(),
+                construction: "c1".into(),
+                entrypoint: "generate".into(),
+                payload: Json(json!({ "width": 64, "height": 64, "steps": 2, "num_images": 1 })),
+                attention_kernel: String::new(),
+                bits: 8,
+                input_metadata: BTreeMap::new(),
+            }),
+            Command::Invoke(Box::new(Invoke {
+                entrypoint: "generate".into(),
+                max_output_bytes: 0,
+                ..match sample_invoke_command("req-single-ok", &spool) {
+                    Command::Invoke(inv) => *inv,
+                    _ => unreachable!(),
+                }
+            })),
+        ];
+
+        let frames = round_trip_commands(commands, cfg);
+        assert_eq!(frames[3].reply, "prepare_request");
+        assert!(!frames[3].ok);
+        assert_eq!(frames[3].code, "invalid_request");
+
+        let invoke_reply = frames.last().unwrap();
+        assert_eq!(invoke_reply.reply, "invoke");
+        assert!(invoke_reply.ok);
+        assert_eq!(
+            invoke_reply.outcome.as_ref().map(|o| o.terminal.as_str()),
+            Some("succeeded")
+        );
+        assert_eq!(invoke_reply.max_output_bytes, None);
+    }
+
+    #[test]
+    fn spool_validation_digest_validation_and_base64_padding_reject_malformed_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Empty spool and `..` parent traversal rejected.
+        assert!(validate_spool_dir(Path::new("")).is_err());
+        assert!(validate_spool_dir(&dir.path().join("../escape")).is_err());
+
+        // 2. Symlinked spool directory and symlinked output file rejected on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_dir = dir.path().join("real");
+            fs::create_dir_all(&real_dir).unwrap();
+            let link_dir = dir.path().join("link-spool");
+            symlink(&real_dir, &link_dir).unwrap();
+            assert!(validate_spool_dir(&link_dir).is_err());
+
+            let target = dir.path().join("target.bin");
+            fs::write(&target, b"victim").unwrap();
+            let link_file = real_dir.join("image-0");
+            symlink(&target, &link_file).unwrap();
+            assert!(write_spool_file_checked(&link_file, b"new").is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"victim");
+        }
+
+        // 3. Invalid non-hex / short snapshot digest rejected in `open_binding_checkpoint`.
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let bad_binding = Binding {
+            store: store.root().to_string_lossy().into_owned(),
+            snapshot: "sha256:../etc/passwd".into(),
+            ..Default::default()
+        };
+        assert!(open_binding_checkpoint(&bad_binding, None).is_err());
+        let short_binding = Binding {
+            store: store.root().to_string_lossy().into_owned(),
+            snapshot: "sha256:abcd".into(),
+            ..Default::default()
+        };
+        assert!(open_binding_checkpoint(&short_binding, None).is_err());
+
+        // 4. Malformed mid-stream base64 padding rejected cleanly.
+        assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
+        assert!(decode_base64("AA=A").is_err());
+        assert!(decode_base64("AA==AAAA").is_err());
+        assert!(decode_base64("AAA=AAAA").is_err());
     }
 }

@@ -113,7 +113,7 @@ pub mod gpu {
     use std::io::Write;
     use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Instant;
 
     use strassen::cuda_ffi::varena_bridge::{
@@ -650,9 +650,26 @@ pub mod gpu {
         }
     }
 
+    /// Final output of an SDXL GPU generation run (optional RGB pixels + telemetry + cancel flag).
+    #[derive(Debug, Clone)]
+    pub struct SdxlGenerateOutput {
+        pub rgb: Option<Vec<u8>>,
+        pub cancelled: bool,
+        pub report: SdxlBenchReport,
+    }
+
     impl SdxlGpuRunner {
         /// Build a live SDXL GPU runner from either `--store <CKPT>` or `--synthetic`.
         pub fn build(config: &SdxlBenchConfig) -> Result<Self> {
+            Self::build_with_checkpoint(None, config)
+        }
+
+        /// Build a live SDXL GPU runner from an already-opened TensorFS [`Checkpoint`] (when
+        /// provided), or falling back to `config.store_path` / synthetic weights.
+        pub fn build_with_checkpoint(
+            preopened_checkpoint: Option<Arc<Checkpoint>>,
+            config: &SdxlBenchConfig,
+        ) -> Result<Self> {
             if config.width == 0
                 || config.height == 0
                 || !config.width.is_multiple_of(SDXL_LATENT_SCALE * 4)
@@ -665,7 +682,7 @@ pub mod gpu {
                     SDXL_LATENT_SCALE * 4
                 )));
             }
-            if !config.synthetic && config.store_path.is_none() {
+            if preopened_checkpoint.is_none() && !config.synthetic && config.store_path.is_none() {
                 return Err(SdxlError::Config(
                     "specify either `--store <CHECKPOINT>` or `--synthetic`".into(),
                 ));
@@ -674,7 +691,14 @@ pub mod gpu {
             let t0 = Instant::now();
             let counters = Arc::new(IoCounters::default());
 
-            let (checkpoint, model, resolved) = if let Some(ref store_path) = config.store_path {
+            let (checkpoint, model, resolved) = if let Some(ck) = preopened_checkpoint {
+                let unet = ck.component("unet")?;
+                let model = SdxlModel::from_component(unet)?;
+                let resolved = CheckpointResolver::resolve(ck.header(), &model)
+                    .map_err(|e| SdxlError::Weights(e.to_string()))?
+                    .repack_logical_bf16();
+                (Some(ck), model, resolved)
+            } else if let Some(ref store_path) = config.store_path {
                 let ck = Arc::new(Checkpoint::folder(store_path, None)?);
                 let unet = ck.component("unet")?;
                 let model = SdxlModel::from_component(unet)?;
@@ -855,6 +879,7 @@ pub mod gpu {
                 .map_err(|e| SdxlError::Cuda(e.to_string()))?;
 
             let initial_upload_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let is_synthetic = checkpoint.is_none();
 
             Ok(Self {
                 model,
@@ -872,7 +897,7 @@ pub mod gpu {
                 batch,
                 text_tokens,
                 initial_upload_ms,
-                synthetic: config.store_path.is_none(),
+                synthetic: is_synthetic,
                 use_varena: varena_device.is_some(),
                 use_graphs: config.use_graphs,
                 varena_device,
@@ -906,12 +931,28 @@ pub mod gpu {
 
         /// Execute the full SDXL denoising loop + optional zero-Python GPU Conv2d VAE decode.
         pub fn run_benchmark(&mut self, config: &SdxlBenchConfig) -> Result<SdxlBenchReport> {
+            self.run_with_progress(config, None, None, |_, _, _| Ok(true), || Ok(()))
+                .map(|out| out.report)
+        }
+
+        /// Execute the SDXL denoising loop + optional Conv2d VAE decode with early cancellation
+        /// checks (before step 0, before every step, before progress emission, and before VAE
+        /// decode) and per-step progress callbacks.
+        pub fn run_with_progress(
+            &mut self,
+            config: &SdxlBenchConfig,
+            vae_checkpoint: Option<&Checkpoint>,
+            cancel_flag: Option<&AtomicBool>,
+            mut on_step: impl FnMut(usize, usize, f64) -> Result<bool>,
+            mut on_decode_start: impl FnMut() -> Result<()>,
+        ) -> Result<SdxlGenerateOutput> {
             let sched_cfg = if config.karras {
                 SdxlSchedulerConfig::sdxl_karras()
             } else {
                 SdxlSchedulerConfig::sdxl_base()
             };
             let sched = build_sdxl_schedule(&sched_cfg, config.steps);
+            let total_steps = sched.timesteps.len();
             let sm_code = self
                 .runtime
                 .sm_code()
@@ -924,12 +965,17 @@ pub mod gpu {
             let h2 = (h1 / 2).max(1);
             let w2 = (w1 / 2).max(1);
 
-            let mut per_step_ms = Vec::with_capacity(sched.timesteps.len());
+            let mut per_step_ms = Vec::with_capacity(total_steps);
             let mut graph_capture_ms = 0.0_f64;
             let mut prefetch_stall_ms = 0.0_f64;
             let mut peak_vram_bytes = 0u64;
+            let mut cancelled = false;
 
             for (step_idx, &t_val) in sched.timesteps.iter().enumerate() {
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    cancelled = true;
+                    break;
+                }
                 let sigma = sched.sigmas[step_idx];
                 let sigma_next = sched.sigmas[step_idx + 1];
                 let step_t0 = Instant::now();
@@ -1031,10 +1077,20 @@ pub mod gpu {
                 self.runtime
                     .sync_compute()
                     .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-                per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
+                let this_step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+                per_step_ms.push(this_step_ms);
 
                 if let Ok((free, total)) = self.runtime.mem_info() {
                     peak_vram_bytes = peak_vram_bytes.max(total.saturating_sub(free) as u64);
+                }
+
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    cancelled = true;
+                    break;
+                }
+                if !on_step(step_idx + 1, total_steps, this_step_ms)? {
+                    cancelled = true;
+                    break;
                 }
             }
 
@@ -1079,18 +1135,28 @@ pub mod gpu {
             let mut vae_h2d_bytes = 0u64;
             let mut output_image_path = None;
             let mut pixel_stats = None;
+            let mut rgb_out = None;
 
-            if !config.skip_vae || config.out_image.is_some() {
+            if !cancelled && cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                cancelled = true;
+            }
+
+            if !cancelled && (!config.skip_vae || config.out_image.is_some()) {
+                on_decode_start()?;
                 self.release_unet_for_vae()?;
 
-                let vae_decoder = if let Some(ref vae_path) = config.vae_store_path {
+                let vae_decoder = if let Some(vck) = vae_checkpoint {
+                    AutoencoderKlGpuDecoder::from_checkpoint(&self.runtime, vck)?
+                } else if let Some(ref vae_path) = config.vae_store_path {
                     let vck = Checkpoint::folder(vae_path, None)?;
                     AutoencoderKlGpuDecoder::from_checkpoint(&self.runtime, &vck)?
                 } else if let Some(ref ck) = self.checkpoint {
                     if ck.header().component("vae").is_some() {
                         AutoencoderKlGpuDecoder::from_checkpoint(&self.runtime, ck)?
                     } else {
-                        AutoencoderKlGpuDecoder::synthetic(&self.runtime, VaeConfig::sdxl(), config.seed)?
+                        return Err(SdxlError::Weights(
+                            "SDXL checkpoint is missing required `vae` component and no companion VAE checkpoint was provided".into(),
+                        ));
                     }
                 } else {
                     AutoencoderKlGpuDecoder::synthetic(&self.runtime, VaeConfig::sdxl(), config.seed)?
@@ -1112,6 +1178,7 @@ pub mod gpu {
                     output_image_path = Some(img_path.display().to_string());
                 }
                 pixel_stats = Some(vrep.pixel_stats);
+                rgb_out = Some(rgb);
             }
 
             let step0_ms = per_step_ms.first().copied().unwrap_or(0.0);
@@ -1144,7 +1211,7 @@ pub mod gpu {
             let non_finite_count = latent_stats.non_finite
                 + pixel_stats.as_ref().map_or(0, |ps| ps.non_finite);
 
-            Ok(SdxlBenchReport {
+            let report = SdxlBenchReport {
                 variant: self.model.variant_name(),
                 sm_code,
                 synthetic_weights: self.synthetic,
@@ -1176,6 +1243,11 @@ pub mod gpu {
                 dumped_latent_path,
                 output_image_path,
                 pixel_stats,
+            };
+            Ok(SdxlGenerateOutput {
+                rgb: rgb_out,
+                cancelled,
+                report,
             })
         }
 

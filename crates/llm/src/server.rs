@@ -1,8 +1,8 @@
 //! `executor-api` IPC server for `cozy-llm`.
 //!
 //! Speaks TensorD's exact 4-byte big-endian length-prefixed JSON wire seam (`crates/tensord/src/seam.rs`)
-//! over a local Unix socket (`--socket <path> --root <dir>`), making `cozy-llm` a drop-in
-//! zero-Python native executor binary.
+//! over cross-platform `platform::ipc` transport (Unix domain sockets on Linux/macOS, overlapped
+//! Windows Named Pipes on Windows), making `cozy-llm` a drop-in zero-Python native executor binary.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -18,6 +18,8 @@ use executor_api::{
 };
 #[cfg(any(feature = "llama", test))]
 use executor_api::Metrics;
+use platform::ipc::{LocalListener, LocalStream};
+use platform::process::{Birth, Exact};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tensorfs::sha256::hex_digest;
@@ -401,15 +403,61 @@ impl ExecutorServer {
         result
     }
 
-    /// Serve commands over a connected Unix domain socket with concurrent `Cancel` reading.
-    #[cfg(unix)]
-    pub fn serve_unix(&mut self, mut stream: std::os::unix::net::UnixStream) -> io::Result<()> {
+    /// Serve commands over a connected cross-platform `platform::ipc::LocalStream` (Unix domain
+    /// socket on Linux/macOS, overlapped Windows Named Pipe on Windows) with concurrent `Cancel`
+    /// reading.
+    pub fn serve_ipc(&mut self, mut stream: LocalStream) -> io::Result<()> {
         let reader = stream.try_clone()?;
         let res = self.serve_split(reader, &mut stream);
         if res.is_err() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
         res
+    }
+
+    /// Connect to a TensorD / Calcifer listening IPC endpoint (Unix domain socket on Linux/macOS,
+    /// Windows Named Pipe via `platform::ipc` on Windows) and serve `executor-api` commands until
+    /// clean EOF.
+    pub fn serve_connect(&mut self, endpoint: &Path) -> io::Result<()> {
+        let stream = connect_local_stream(endpoint)?;
+        self.serve_ipc(stream)
+    }
+
+    /// Accept one connection from a bound cross-platform `platform::ipc::LocalListener` and serve
+    /// `executor-api` commands until clean EOF.
+    pub fn serve_listen_once(&mut self, listener: &LocalListener) -> io::Result<()> {
+        let own = Birth::own()
+            .and_then(|birth| Exact::open(&birth))
+            .map_err(io::Error::from)?
+            .ok_or_else(|| io::Error::other("failed to open current process handle for IPC accept"))?;
+        let Some(stream) = listener.accept_unless(&own).map_err(io::Error::from)? else {
+            return Ok(());
+        };
+        self.serve_ipc(stream)
+    }
+
+    /// Bind a standalone cross-platform `platform::ipc::LocalListener` at `endpoint`, accept one
+    /// client connection, and serve `executor-api` commands until clean EOF.
+    pub fn serve_listen(&mut self, endpoint: &Path) -> io::Result<()> {
+        let listener = LocalListener::bind(endpoint).map_err(io::Error::from)?;
+        #[cfg(unix)]
+        struct SocketCleanup<'a>(&'a Path);
+        #[cfg(unix)]
+        impl Drop for SocketCleanup<'_> {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0);
+            }
+        }
+        #[cfg(unix)]
+        let _cleanup = SocketCleanup(endpoint);
+
+        self.serve_listen_once(&listener)
+    }
+
+    /// Serve commands over a connected Unix domain socket with concurrent `Cancel` reading.
+    #[cfg(unix)]
+    pub fn serve_unix(&mut self, stream: std::os::unix::net::UnixStream) -> io::Result<()> {
+        self.serve_ipc(stream)
     }
 
     /// Dispatch a single decoded [`Command`]. Out-of-band commands (`Cancel`, `Preview`,
@@ -1016,17 +1064,24 @@ fn invoke_failure(
     })
 }
 
-fn process_ids(_pid: u32) -> (u32, u32) {
+fn connect_local_stream(endpoint: &Path) -> io::Result<LocalStream> {
     #[cfg(unix)]
     {
-        let ppid = rustix::process::getppid().map_or(0, |p| p.as_raw_pid() as u32);
-        let pgid = rustix::process::getpgrp().as_raw_pid() as u32;
-        (ppid, pgid)
+        LocalStream::connect(endpoint)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        (0, _pid)
+        LocalStream::connect(endpoint).map_err(io::Error::from)
     }
+}
+
+fn process_ids(pid: u32) -> (u32, u32) {
+    let ppid = platform::process::parent_of(pid).unwrap_or(0);
+    #[cfg(unix)]
+    let pgid = rustix::process::getpgrp().as_raw_pid() as u32;
+    #[cfg(not(unix))]
+    let pgid = pid;
+    (ppid, pgid)
 }
 
 #[cfg(test)]
@@ -1312,18 +1367,15 @@ mod tests {
         assert_eq!(read_back, doc);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn unix_socket_hello_start_prepare_cancel_round_trip() {
-        use std::os::unix::net::UnixStream;
-
+    fn cross_platform_ipc_hello_start_prepare_cancel_round_trip() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (mut client, server_stream) = UnixStream::pair().expect("unix socket pair");
+        let (mut client, server_stream) = platform::ipc::pair().expect("ipc pair");
         let root = dir.path().to_path_buf();
 
         let handle = std::thread::spawn(move || {
             let mut server = ExecutorServer::with_default_allocator(root);
-            server.serve_unix(server_stream).expect("serve_unix");
+            server.serve_ipc(server_stream).expect("serve_ipc");
             server.shutdown().expect("shutdown");
         });
 
@@ -1372,10 +1424,9 @@ mod tests {
         handle.join().expect("server thread exited cleanly");
     }
 
-    #[cfg(all(unix, not(feature = "llama")))]
+    #[cfg(not(feature = "llama"))]
     #[test]
-    fn unix_socket_streaming_invoke_and_mid_stream_cancel() {
-        use std::os::unix::net::UnixStream;
+    fn cross_platform_ipc_streaming_invoke_and_mid_stream_cancel() {
         use std::time::Duration;
 
         use executor_api::{Event, Kind};
@@ -1436,7 +1487,7 @@ mod tests {
             .put_bytes(&header.to_cbor().expect("cbor"))
             .expect("put header");
 
-        let (mut client, server_stream) = UnixStream::pair().expect("unix socket pair");
+        let (mut client, server_stream) = platform::ipc::pair().expect("ipc pair");
         let root = dir.path().to_path_buf();
 
         let server_thread = std::thread::spawn(move || {
@@ -1478,11 +1529,11 @@ mod tests {
                     },
                 })
             }));
-            server.serve_unix(server_stream).expect("serve_unix");
+            server.serve_ipc(server_stream).expect("serve_ipc");
             server.shutdown().expect("shutdown");
         });
 
-        let read_json = |s: &mut UnixStream| -> Value {
+        let read_json = |s: &mut LocalStream| -> Value {
             let raw = read_frame(s).expect("read frame").expect("non-eof frame");
             serde_json::from_slice(&raw).expect("valid json")
         };
@@ -1687,5 +1738,32 @@ mod tests {
 
         drop(client);
         server_thread.join().expect("server exited cleanly");
+    }
+
+    #[test]
+    fn cross_platform_ipc_connect_and_listen_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = dir.path().join("llm-connect.ipc");
+        let listener = LocalListener::bind(&endpoint).expect("bind LocalListener");
+        let ep_clone = endpoint.clone();
+        let root = dir.path().to_path_buf();
+
+        let worker = std::thread::spawn(move || {
+            let mut server = ExecutorServer::with_default_allocator(root);
+            server.serve_connect(&ep_clone).expect("serve_connect");
+            server.shutdown().expect("shutdown");
+        });
+
+        let own = Exact::open(&Birth::own().unwrap()).unwrap().unwrap();
+        let mut peer = listener.accept_unless(&own).unwrap().unwrap();
+        write_frame(&mut peer, &json!({"cmd": "hello"})).expect("hello");
+        let hello: Frame =
+            serde_json::from_slice(&read_frame(&mut peer).unwrap().unwrap()).unwrap();
+        assert!(hello.ok);
+        assert_eq!(hello.reply, "hello");
+        assert_eq!(hello.hello.pid, std::process::id());
+        let _ = peer.shutdown(std::net::Shutdown::Both);
+        drop(peer);
+        worker.join().expect("connect worker exited cleanly");
     }
 }

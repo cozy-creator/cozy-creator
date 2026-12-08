@@ -34,8 +34,25 @@ struct Cli {
 
     /// Bind a standalone `executor-api` IPC listener at `<PATH>` (Unix domain socket on
     /// Linux/macOS, Windows Named Pipe on Windows) for standalone testing.
-    #[arg(long = "socket", alias = "serve-socket", value_name = "PATH", conflicts_with = "connect")]
+    #[arg(
+        long = "socket",
+        aliases = ["listen", "serve-socket"],
+        value_name = "PATH",
+        conflicts_with = "connect"
+    )]
     socket: Option<PathBuf>,
+
+    /// Optional executor working root directory (for TensorD spawn parity).
+    #[arg(long = "root", value_name = "DIR")]
+    root: Option<PathBuf>,
+
+    /// Optional explicit path to the precompiled Strassen CUDA kernel sidecar (`libstrassen_kernels_sm*.so`).
+    #[arg(long = "sidecar", value_name = "PATH")]
+    sidecar: Option<PathBuf>,
+
+    /// Explicit opt-in deterministic CPU smoke/contract mode (no GPU required; for IPC contract testing).
+    #[arg(long = "cpu-smoke", hide = true)]
+    cpu_smoke: bool,
 
     /// Print the native CUDA kernel inventory for `--arch` (reused from `cozy-runtime/kernels/csrc/`).
     #[arg(long)]
@@ -197,6 +214,9 @@ fn run(cli: Cli) -> strassen::Result<()> {
             default_vram_bytes: vram_bytes,
             target_arch: arch,
             transport_challenge: cli.challenge,
+            root: cli.root,
+            sidecar_path: cli.sidecar,
+            cpu_smoke_mode: cli.cpu_smoke,
         };
         return cozy_runtime::server::serve_connect(&endpoint, cfg);
     }
@@ -206,12 +226,15 @@ fn run(cli: Cli) -> strassen::Result<()> {
             default_vram_bytes: vram_bytes,
             target_arch: arch,
             transport_challenge: cli.challenge,
+            root: cli.root,
+            sidecar_path: cli.sidecar,
+            cpu_smoke_mode: cli.cpu_smoke,
         };
         return cozy_runtime::server::serve_listen(&socket, cfg);
     }
 
     Err(strassen::Error::Config(
-        "specify one of `--connect <ENDPOINT>`, `--socket <PATH>`, `--kernels [--arch <SM>]`, or `--inspect-plan <PATH>`"
+        "specify one of `--connect <ENDPOINT>`, `--socket/--listen <PATH>`, `--kernels [--arch <SM>]`, or `--inspect-plan <PATH>`"
             .into(),
     ))
 }

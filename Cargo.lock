@@ -741,6 +741,7 @@ dependencies = [
  "clap",
  "executor-api",
  "libloading 0.9.0",
+ "platform",
  "rustix",
  "serde",
  "serde_json",

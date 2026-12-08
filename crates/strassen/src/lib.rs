@@ -42,6 +42,7 @@ pub mod nccl_ffi;
 pub mod ops;
 pub mod scheduler;
 pub mod tensor;
+pub mod tokenizer;
 pub mod v1;
 pub mod weights;
 
