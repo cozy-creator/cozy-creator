@@ -11,7 +11,7 @@ use clap::Parser;
 use sdxl::runner::SdxlBenchConfig;
 use sdxl::scheduler::{SDXL_DEFAULT_GUIDANCE, SDXL_DEFAULT_STEPS};
 use sdxl::vae::VaeVariant;
-use sdxl::{SDXL_DEFAULT_TEXT_TOKENS, SdxlError, SdxlModel};
+use sdxl::{SDXL_DEFAULT_TEXT_TOKENS, SdxlError, SdxlModel, parse_sdxl_quant_policy};
 use strassen::kernels::{QuantLane, SmArch};
 
 #[derive(Debug, Parser)]
@@ -72,6 +72,9 @@ struct Cli {
     /// Deterministic PRNG seed for synthetic weights & initial noise.
     #[arg(long, default_value_t = 42)]
     seed: u64,
+    /// UNet quantization lane policy (`auto`, `bf16`, `fp8`, `int8`, `w4a8`).
+    #[arg(long, default_value = "auto")]
+    lane: String,
     /// Target VRAM cap in GiB (e.g. `6.0` for `sdxl-6g` streaming).
     #[arg(long = "vram-gib")]
     vram_gib: Option<f64>,
@@ -87,7 +90,7 @@ struct Cli {
     /// Dump final denoised latent `[1, 4, H/8, W/8]` as raw little-endian f32 binary.
     #[arg(long = "dump-latent", value_name = "PATH")]
     dump_latent: Option<PathBuf>,
-    /// Write decoded RGB image via pure Rust (`.png` default, or `.ppm`).
+    /// Write decoded RGB image via pure Rust (`.png` default, `.webp` lossless VP8L, or `.ppm`).
     #[arg(long = "out-image", value_name = "PATH")]
     out_image: Option<PathBuf>,
     /// Emit machine-readable JSON telemetry.
@@ -122,18 +125,20 @@ fn resolve_default_sidecar(arch: SmArch) -> PathBuf {
 
 fn run(cli: Cli, proc_t0: Instant) -> sdxl::Result<()> {
     let arch = SmArch::parse(&cli.arch).map_err(|e| SdxlError::Config(e.to_string()))?;
+    let quant_policy = parse_sdxl_quant_policy(&cli.lane)?;
 
     if cli.inspect_plan {
         let model = SdxlModel::base_1_0();
         let vram_gib = cli.vram_gib.unwrap_or(6.0);
         let batch = if cli.guidance > 1.0 { 2 } else { 1 };
+        let plan_lane = quant_policy.resolve_lane("unet", QuantLane::Bf16, arch);
         let plan = model.plan_for_vram_gib(
             vram_gib,
             cli.width,
             cli.height,
             batch,
             cli.steps,
-            QuantLane::Bf16,
+            plan_lane,
         )?;
         if cli.json {
             println!("{}", serde_json::to_string_pretty(&plan)?);
@@ -178,6 +183,7 @@ fn run(cli: Cli, proc_t0: Instant) -> sdxl::Result<()> {
         guidance: cli.guidance,
         karras: cli.karras,
         seed: cli.seed,
+        quant_policy,
         vram_limit_bytes,
         use_vmm: !cli.no_vmm,
         use_graphs: !cli.no_graphs,
