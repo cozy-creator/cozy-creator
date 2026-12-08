@@ -36,16 +36,15 @@ use minimax_h3::continuation::{
 use minimax_h3::mux::{
     Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available, splice_retake_mp4,
 };
-use minimax_h3::pdd::{AdalnTableLayout, Pdd8TurboOverlay};
+use minimax_h3::pdd::{AdalnTableLayout, Pdd8TurboOverlay, PddOutputHeads};
 use minimax_h3::plates::{
     H3AdapterKind, H3AdapterStack, PlateMode, inject_plate_trigger, load_h3_adapter_safetensors,
 };
 use minimax_h3::ref2va::{
     AnchorLatentInput, ClipRows, DeterministicNormalRng, GuideLatentInput,
-    H3_QWEN_TEMPORAL_PATCH_SIZE, H3_QWEN_VIDEO_SAMPLE_FPS, QwenRefSpec, Ref2VaPackedPlan,
-    RefKind, RefLayoutEntry, VisualConditionLatent, build_ref2va_qwen_presentation,
-    clip_latent_frames, motion_size, pack_ref2va_noised_latents, validate_reference_policy,
-    within_ratio,
+    H3_QWEN_TEMPORAL_PATCH_SIZE, H3_QWEN_VIDEO_SAMPLE_FPS, Ref2VaPackedPlan, RefKind,
+    RefLayoutEntry, VisualConditionLatent, clip_latent_frames, motion_size,
+    pack_ref2va_noised_latents, validate_reference_policy, within_ratio,
 };
 use minimax_h3::runner::MinimaxH3Pipeline;
 #[cfg(feature = "cuda")]
@@ -64,9 +63,11 @@ use minimax_h3::{
     unpatchify_video_latents, video_latent_num_frames,
 };
 use serde_json::{Value, json};
-use strassen::adapter::{AttentionPolicy, QuantPolicy};
+use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
-use strassen::engine::{Engine, ProcessGroup};
+use strassen::engine::Engine;
+#[cfg(feature = "cuda")]
+use strassen::engine::ProcessGroup;
 use strassen::kernels::{QuantLane, SmArch};
 use strassen::model::RunCallbacks;
 #[cfg(feature = "cuda")]
@@ -75,8 +76,8 @@ use strassen::{Error, Result};
 use tensorfs::store::Checkpoint;
 
 use crate::llm_client::{
-    ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage, LlmVideoClip, Qwen3VlMode,
-    decode_base64, resolve_minimax_h3_hidden_states,
+    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage,
+    LlmVideoClip, Qwen3VlMode, decode_base64, resolve_minimax_h3_hidden_states_cached,
 };
 use crate::server::send_progress_frame;
 
@@ -112,6 +113,20 @@ pub enum MediaSource {
         sample_rate: u32,
     },
     InlineBytes(Vec<u8>),
+}
+
+impl MediaSource {
+    /// Resolve any asset reference key stored as a `MediaSource::Path` against TensorD's
+    /// `Invoke.inputs` map (where `PrepareRequest` had an empty map and `Invoke` supplies the
+    /// materialized local file paths).
+    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+        if let Self::Path(path) = self
+            && let Some(key) = path.to_str()
+            && let Some(resolved) = inputs_map.get(key)
+        {
+            *path = resolved.clone();
+        }
+    }
 }
 
 /// Ordered reference entry in a parsed [`MinimaxH3Request`].
@@ -547,6 +562,56 @@ impl MinimaxH3Request {
         }
         f
     }
+
+    /// Resolve all media/context/adapter asset keys in this request against TensorD's
+    /// `Invoke.inputs` path map.
+    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+        if inputs_map.is_empty() {
+            return;
+        }
+        for r in &mut self.references {
+            r.source.resolve_inputs(inputs_map);
+        }
+        if let Some(ref mut src) = self.first_frame {
+            src.resolve_inputs(inputs_map);
+        }
+        if let Some(ref mut src) = self.last_frame {
+            src.resolve_inputs(inputs_map);
+        }
+        if let Some(ref mut src) = self.guide_video {
+            src.resolve_inputs(inputs_map);
+        }
+        if let Some(ref mut cont) = self.continuation {
+            cont.source.resolve_inputs(inputs_map);
+        }
+        if let Some(ref mut retake) = self.retake {
+            if let Some(ref mut src) = retake.source_video {
+                src.resolve_inputs(inputs_map);
+            }
+            if let Some(ref mut suf) = retake.suffix_context {
+                suf.resolve_inputs(inputs_map);
+            }
+        }
+        if let Some(ref mut path) = self.pdd8_overlay_path
+            && let Some(key) = path.to_str()
+            && let Some(resolved) = inputs_map.get(key)
+        {
+            *path = resolved.clone();
+        }
+        for lora in &mut self.loras {
+            if let Some(ref mut path) = lora.path
+                && let Some(key) = path.to_str()
+                && let Some(resolved) = inputs_map.get(key)
+            {
+                *path = resolved.clone();
+            } else if lora.path.is_none()
+                && let Some(ref r) = lora.model_ref
+                && let Some(resolved) = inputs_map.get(r)
+            {
+                lora.path = Some(resolved.clone());
+            }
+        }
+    }
 }
 
 /// Output produced by [`execute_minimax_h3_with_components`] / [`run_minimax_h3_synthetic_pipeline`].
@@ -633,14 +698,30 @@ impl<W: Write + Send> RunCallbacks for IpcStepCallbacks<'_, W> {
     }
 }
 
-/// Assemble and validate an [`H3AdapterStack`] (`Pdd8TurboOverlay` + `PlateMode` LoRA + user LoRAs).
+/// Validated, ready-to-apply MiniMax-H3 adapter bundle (`LoraSet` + optional PDD-8 Turbo
+/// collapsed FP32 output heads + list of actually applied adapter names).
+pub struct BuiltH3Adapters {
+    pub stack: H3AdapterStack,
+    pub lora_set: Option<Arc<LoraSet>>,
+    pub pdd8_heads: Option<Arc<PddOutputHeads>>,
+    pub applied_names: Vec<String>,
+}
+
+/// Assemble and validate an [`H3AdapterStack`] (`Pdd8TurboOverlay` + `PlateMode` LoRA + user LoRAs)
+/// ready to apply onto `MinimaxH3Pipeline` via `set_loras` + `set_pdd8_heads`.
+///
+/// Refuses loudly if:
+/// - A requested adapter has no resolved file path (never silently skips or fakes `"adapters"`).
+/// - An adapter contains LoKr factors or AdaLN curve deltas that cannot be applied via runtime
+///   `LoraSet` yet (never silently drops them).
 pub fn build_h3_adapter_stack(
     req: &MinimaxH3Request,
     pdd8_overlay_bytes: Option<&[u8]>,
     adaln_layout: Option<AdalnTableLayout>,
-) -> Result<(H3AdapterStack, Vec<String>)> {
+) -> Result<BuiltH3Adapters> {
     let mut stack = H3AdapterStack::new();
-    let mut names = Vec::new();
+    let mut applied_names = Vec::new();
+    let mut pdd8_heads: Option<Arc<PddOutputHeads>> = None;
 
     if req.turbo {
         let overlay_bytes = if let Some(ref path) = req.pdd8_overlay_path {
@@ -671,31 +752,86 @@ pub fn build_h3_adapter_stack(
                 1.0,
             )
             .map_err(|e| Error::Config(format!("invalid PDD-8 Turbo overlay: {e}")))?;
-            names.push(overlay.lora.name.clone());
+            applied_names.push(overlay.lora.name.clone());
+            pdd8_heads = Some(Arc::new(overlay.heads.clone()));
             stack = overlay.compose_with_stack(&stack);
         }
     }
 
     for lora in &req.loras {
-        if let Some(ref path) = lora.path {
-            let bytes = fs::read(path).map_err(|e| {
-                Error::Config(format!(
-                    "failed to read H3 adapter {} ({}): {e}",
-                    lora.name,
-                    path.display()
-                ))
-            })?;
-            let loaded = load_h3_adapter_safetensors(&lora.name, lora.kind, &bytes, lora.strength)
-                .map_err(|e| Error::Config(format!("invalid H3 adapter {}: {e}", lora.name)))?;
-            names.push(loaded.name.clone());
-            stack.push(loaded);
-        } else {
-            // Adapter referenced by registry ref (loaded out-of-band or metadata-tracked).
-            names.push(lora.name.clone());
+        let Some(ref path) = lora.path else {
+            return Err(Error::Config(format!(
+                "H3 adapter {:?} (ref={:?}) has no resolved local safetensors path; refusing to silently skip adapter",
+                lora.name, lora.model_ref
+            )));
+        };
+        let bytes = fs::read(path).map_err(|e| {
+            Error::Config(format!(
+                "failed to read H3 adapter {} ({}): {e}",
+                lora.name,
+                path.display()
+            ))
+        })?;
+        let loaded = load_h3_adapter_safetensors(&lora.name, lora.kind, &bytes, lora.strength)
+            .map_err(|e| Error::Config(format!("invalid H3 adapter {}: {e}", lora.name)))?;
+        if !loaded.lokr_layers.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "H3 adapter {:?} contains {} LyCORIS LoKr layers which require eager weight baking and cannot yet be applied via runtime LoraSet",
+                loaded.name,
+                loaded.lokr_layers.len()
+            )));
         }
+        if !loaded.adaln_curves.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "H3 adapter {:?} contains {} AdaLN curve deltas which cannot yet be applied via runtime LoraSet",
+                loaded.name,
+                loaded.adaln_curves.len()
+            )));
+        }
+        applied_names.push(loaded.name.clone());
+        stack.push(loaded);
     }
 
-    Ok((stack, names))
+    let lora_set = (!stack.is_empty()).then(|| Arc::new(stack.to_lora_set()));
+    Ok(BuiltH3Adapters {
+        stack,
+        lora_set,
+        pdd8_heads,
+        applied_names,
+    })
+}
+
+/// Load `H3AudioVae` (strict FP32 CPU) from a TensorFS `Checkpoint`'s `"audio_vae"` component.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub fn load_audio_vae_from_checkpoint(
+    checkpoint: &Checkpoint,
+    audio_cpu_ctx: &StepCtx,
+) -> Result<H3AudioVae> {
+    let comp = checkpoint
+        .component("audio_vae")
+        .map_err(|e| Error::Weights(format!("missing `audio_vae` component: {e}")))?;
+    let mut weights = BTreeMap::<String, Vec<f32>>::new();
+    for tensor in &comp.tensors {
+        let raw = checkpoint
+            .read("audio_vae", &tensor.key)
+            .map_err(|e| Error::Weights(format!("read audio_vae.{}: {e}", tensor.key)))?;
+        let dtype_str = match &tensor.dtype {
+            tensorfs::format::Dtype::F32 => "F32",
+            tensorfs::format::Dtype::BF16 => "BF16",
+            tensorfs::format::Dtype::F16 => "F16",
+            other => {
+                return Err(Error::Weights(format!(
+                    "unsupported audio_vae tensor {} dtype {other:?} (expected F32/BF16/F16)",
+                    tensor.key
+                )));
+            }
+        };
+        let vals = sdxl::png::convert_bytes_to_f32(dtype_str, &raw)
+            .map_err(|e| Error::Weights(format!("decode audio_vae.{}: {e}", tensor.key)))?;
+        weights.insert(tensor.key.clone(), vals);
+    }
+    H3AudioVae::from_f32_weights(H3AudioVaeConfig::canonical(), &weights, audio_cpu_ctx)
+        .map_err(|e| Error::Config(format!("H3AudioVae::from_f32_weights failed: {e}")))
 }
 
 /// Decoded visual + optional audio buffers for one reference or guide/anchor input.
@@ -709,15 +845,15 @@ struct DecodedRefMedia {
     audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
 }
 
-/// Core end-to-end MiniMax-H3 orchestrator over any `MinimaxH3Pipeline` + optional `H3VaeEncoder` /
+/// Core end-to-end MiniMax-H3 orchestrator over any `MinimaxH3Pipeline` + `H3VaeEncoder` /
 /// `H3ViTDecoder` / `H3AudioVae` + `cozy-llama` IPC client!
 ///
-/// Works identically for:
-/// - Production CUDA GPU execution (real checkpoint weights, real `H3VaeEncoder` + `H3ViTDecoder`,
-///   real `H3AudioVae`, live `cozy-llama` IPC, real `Mp4StreamWriter`).
-/// - Deterministic CPU E2E testing (tiny synthetic `MinimaxH3Pipeline::synthetic` +
-///   `H3AudioVae::synthetic`, mock `cozy-llama` IPC socket, real `Ref2VaPackedPlan` +
-///   `Mp4StreamWriter` + `AVContext` v3 export).
+/// - Uses `StepCtx::with_engine(Arc::clone(pipeline.engine()), ...)` for GPU-resident Video VAE
+///   encoding/decoding and downloading DiT outputs.
+/// - Uses `audio_ctx` (CPU `StepCtx`) matching the exact context that loaded `audio_vae` for
+///   strict-FP32 `H3AudioVae::encode_stereo` / `decode_stereo`.
+/// - When `allow_synthetic_fallbacks == false` (live GPU mode), refuses loudly if required VAE
+///   components are missing instead of silently emitting all-zero audio or placeholder frames.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_minimax_h3_with_components<W: Write + Send>(
     request_id: &str,
@@ -726,9 +862,11 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
     video_encoder: Option<&H3VaeEncoder>,
     mut video_decoder: Option<&mut H3ViTDecoder>,
     audio_vae: Option<&H3AudioVae>,
+    audio_ctx: &StepCtx,
     llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
     pdd8_overlay_bytes: Option<&[u8]>,
-    dist: Option<Arc<ProcessGroup>>,
+    allow_synthetic_fallbacks: bool,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
@@ -737,6 +875,20 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
         return Ok(cancelled_h3_output(req));
     }
 
+    if !allow_synthetic_fallbacks {
+        if audio_vae.is_none() {
+            return Err(Error::Config(
+                "MiniMax-H3 live execution requires loaded `H3AudioVae` weights (`audio_vae` component); refusing silent zero-audio fallback".into(),
+            ));
+        }
+        if video_decoder.is_none() {
+            return Err(Error::Config(
+                "MiniMax-H3 live execution requires loaded `H3ViTDecoder` weights (`video_vae`/`vae` component); refusing synthetic frame fallback".into(),
+            ));
+        }
+    }
+
+    let engine = Arc::clone(pipeline.engine());
     let cfg = pipeline.config().clone();
     let v_channels = cfg.in_channels as usize;
     let a_channels = cfg.audio_in_channels as usize;
@@ -746,7 +898,7 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
         cfg.patch_size[1] as u32,
         cfg.patch_size[2] as u32,
     ];
-    let cpu_ctx = StepCtx::new(64 * 1024 * 1024);
+    let device_ctx = StepCtx::with_engine(Arc::clone(&engine), 128 * 1024 * 1024)?;
 
     // 1. Decode all public references, guide video, anchors, and continuation AVContext v3.
     let mut decoded_refs: Vec<DecodedRefMedia> = Vec::with_capacity(req.references.len());
@@ -807,22 +959,22 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
         None
     };
 
-    // 2. Encode visual & audio references via `H3VaeEncoder` (`seed = 42` + FP16 round-trip) and
-    //    `H3AudioVae::encode_stereo` (strict FP32 `.mode()`).
+    // 2. Encode visual & audio references via `H3VaeEncoder` (`seed = 42` + FP16 round-trip, on
+    //    `device_ctx`) and `H3AudioVae::encode_stereo` (strict FP32 `.mode()` on `audio_ctx`).
     let mut ref_entries: Vec<RefLayoutEntry> = Vec::new();
     let mut owned_vis_conds: Vec<([usize; 5], Vec<f32>)> = Vec::new();
     let mut owned_aud_conds: Vec<Vec<f32>> = Vec::new();
-    let mut qwen_specs: Vec<QwenRefSpec> = Vec::new();
     let mut llm_refs: Vec<LlmRefMedia> = Vec::new();
 
     for dr in &decoded_refs {
         let aud_rows_vec: Option<Vec<f32>> = if let Some((ref l, ref r)) = dr.audio_stereo {
             Some(encode_audio_condition_rows(
                 audio_vae,
-                &cpu_ctx,
+                audio_ctx,
                 l,
                 r,
                 a_channels,
+                allow_synthetic_fallbacks,
             )?)
         } else {
             None
@@ -835,22 +987,16 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
             RefKind::Image => {
                 let (shape, latents) = encode_visual_condition_latents(
                     video_encoder,
-                    &cpu_ctx,
+                    &device_ctx,
                     &dr.rgb_frames,
                     1,
                     dr.height,
                     dr.width,
                     v_channels,
+                    allow_synthetic_fallbacks,
                 )?;
                 ref_entries.push(RefLayoutEntry::image(shape[3] as u32, shape[4] as u32));
                 owned_vis_conds.push((shape, latents));
-                qwen_specs.push(QwenRefSpec {
-                    kind: RefKind::Image,
-                    has_audio: false,
-                    image_vision_tokens: 4,
-                    video_num_frames: 1,
-                    video_block_vision_tokens: 0,
-                });
                 llm_refs.push(LlmRefMedia::Image(LlmRgbImage::new(
                     dr.width,
                     dr.height,
@@ -860,12 +1006,13 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
             RefKind::Video => {
                 let (shape, latents) = encode_visual_condition_latents(
                     video_encoder,
-                    &cpu_ctx,
+                    &device_ctx,
                     &dr.rgb_frames,
                     dr.num_frames,
                     dr.height,
                     dr.width,
                     v_channels,
+                    allow_synthetic_fallbacks,
                 )?;
                 let has_audio = audio_rows > 0;
                 ref_entries.push(RefLayoutEntry::video(
@@ -878,13 +1025,6 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
                 if let Some(a) = aud_rows_vec {
                     owned_aud_conds.push(a);
                 }
-                qwen_specs.push(QwenRefSpec {
-                    kind: RefKind::Video,
-                    has_audio,
-                    image_vision_tokens: 0,
-                    video_num_frames: dr.num_frames,
-                    video_block_vision_tokens: 4,
-                });
                 let frame_bytes = (dr.width as usize) * (dr.height as usize) * 3;
                 let mut frames = Vec::with_capacity(dr.num_frames);
                 for f in 0..dr.num_frames {
@@ -909,13 +1049,6 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
                 })?;
                 ref_entries.push(RefLayoutEntry::audio(a.len() / a_channels));
                 owned_aud_conds.push(a);
-                qwen_specs.push(QwenRefSpec {
-                    kind: RefKind::Audio,
-                    has_audio: true,
-                    image_vision_tokens: 0,
-                    video_num_frames: 0,
-                    video_block_vision_tokens: 0,
-                });
                 llm_refs.push(LlmRefMedia::Audio);
             }
         }
@@ -952,22 +1085,29 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
         }
     }
 
-    // 3. Build Qwen3-VL presentation (excluding plate `guide_video` since `qwen_sees_plate == false`)
-    //    and fetch Qwen3-VL `l_out-49` hidden states + `token_tags` from `cozy-llama`.
-    let presentation = build_ref2va_qwen_presentation(
-        &req.effective_prompt,
-        &qwen_specs,
-        f64::from(H3_FPS),
-        H3_QWEN_VIDEO_SAMPLE_FPS,
-        H3_QWEN_TEMPORAL_PATCH_SIZE,
-    )
-    .map_err(|e| Error::Config(format!("Qwen3-VL presentation failed: {e}")))?;
+    // 3. Fetch Qwen3-VL `l_out-49` hidden states + `token_tags` from `cozy-llama`.
+    //    - Pass raw `&req.effective_prompt` (NOT a pre-wrapped presentation string) so
+    //      `crates/llm/src/vision.rs::build_qwen3vl_multimodal_prompt` adds `<Picture i>:` /
+    //      `<Video k>:` / `<Audio j>:` / `<__media__>` exactly once!
+    //    - In `Fl2va` mode (`first_frame` / `last_frame` with no public `references`), include the
+    //      decoded keyframes in `llm_refs`.
+    //    - Plate `guide_video` is NEVER sent to Qwen3-VL (`qwen_sees_plate == false`).
+    let qwen_mode = req.qwen3vl_mode();
+    if qwen_mode == Qwen3VlMode::Fl2va {
+        if let Some(ref img) = decoded_first {
+            llm_refs.push(LlmRefMedia::Image(img.clone()));
+        }
+        if let Some(ref img) = decoded_last {
+            llm_refs.push(LlmRefMedia::Image(img.clone()));
+        }
+    }
 
-    let hs: ExtractedHiddenStates = resolve_minimax_h3_hidden_states(
+    let hs: ExtractedHiddenStates = resolve_minimax_h3_hidden_states_cached(
         llm_cfg,
+        llm_cache,
         req.precomputed_hidden_states.as_deref(),
-        &presentation.prompt_string,
-        req.qwen3vl_mode(),
+        &req.effective_prompt,
+        qwen_mode,
         llm_refs,
         text_dim,
     )?;
@@ -987,20 +1127,22 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
         if let Some(ref g) = decoded_guide {
             let (g_shape, g_lat) = encode_visual_condition_latents(
                 video_encoder,
-                &cpu_ctx,
+                &device_ctx,
                 &g.rgb_frames,
                 g.num_frames,
                 g.height,
                 g.width,
                 v_channels,
+                allow_synthetic_fallbacks,
             )?;
             let g_aud = if let Some((ref l, ref r)) = g.audio_stereo {
                 Some(encode_audio_condition_rows(
                     audio_vae,
-                    &cpu_ctx,
+                    audio_ctx,
                     l,
                     r,
                     a_channels,
+                    allow_synthetic_fallbacks,
                 )?)
             } else {
                 None
@@ -1018,24 +1160,26 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
     if let Some(ref img) = decoded_first {
         let (shape, lat) = encode_visual_condition_latents(
             video_encoder,
-            &cpu_ctx,
+            &device_ctx,
             &img.rgb,
             1,
             img.height,
             img.width,
             v_channels,
+            allow_synthetic_fallbacks,
         )?;
         owned_anchors.push((shape, lat, KeyframeAnchor::First));
     }
     if let Some(ref img) = decoded_last {
         let (shape, lat) = encode_visual_condition_latents(
             video_encoder,
-            &cpu_ctx,
+            &device_ctx,
             &img.rgb,
             1,
             img.height,
             img.width,
             v_channels,
+            allow_synthetic_fallbacks,
         )?;
         owned_anchors.push((shape, lat, KeyframeAnchor::Last));
     }
@@ -1122,15 +1266,14 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
     plan.build_timestep_plan(&schedule)
         .map_err(|e| Error::Config(format!("build_timestep_plan failed: {e}")))?;
 
-    // 5. Compose adapters (`Pdd8TurboOverlay` + `PlateMode` LoRA + user LoRAs).
-    let (_adapter_stack, adapter_names) = build_h3_adapter_stack(req, pdd8_overlay_bytes, None)?;
+    // 5. Compose & actually apply adapters (`Pdd8TurboOverlay` LoRA + 8 collapsed FP32 heads +
+    //    Plate LoRA + user LoRAs) onto `pipeline` BEFORE denoising!
+    let built_adapters = build_h3_adapter_stack(req, pdd8_overlay_bytes, None)?;
+    let adapter_names = built_adapters.applied_names;
+    pipeline.set_loras(built_adapters.lora_set);
+    pipeline.set_pdd8_heads(built_adapters.pdd8_heads);
 
     // 6. Execute `MinimaxH3Pipeline::denoise_ref2va` (single-GPU or Ulysses SP).
-    if let Some(pg) = dist {
-        // Attach process group when multi-GPU SP was requested.
-        let _ = pg;
-    }
-
     let mut cb = IpcStepCallbacks::new(request_id, Arc::clone(&cancel_flag), writer);
     let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
     let denoise_res = pipeline.denoise_ref2va(
@@ -1142,6 +1285,10 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
         AttentionPolicy::auto(),
         &mut cb,
     );
+    // Clear per-request adapters cleanly so they never leak to a subsequent request on the same pipeline.
+    pipeline.set_loras(None);
+    pipeline.set_pdd8_heads(None);
+
     if let Some(io_err) = cb.io_error {
         return Err(Error::Io(io_err));
     }
@@ -1150,33 +1297,38 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
     }
     let denoise = denoise_res?;
 
-    // Extract denoised target video & audio latents to host F32.
+    // Extract denoised target video & audio latents to host F32 via `device_ctx` (matching the
+    // pipeline's CUDA or CPU engine!).
     let f_lat = video_latent_num_frames(req.num_frames).map_err(|e| Error::Config(e.to_string()))?
         as usize;
     let h_lat = (req.height / H3_VAE_SPATIAL_COMPRESSION) as usize;
     let w_lat = (req.width / H3_VAE_SPATIAL_COMPRESSION) as usize;
-    let target_video_packed_f32 = cpu_ctx.to_host_f32(&denoise.target_video)?;
+    let target_video_packed_f32 = device_ctx.to_host_f32(&denoise.target_video)?;
     let video_ncthw_f32 =
         unpatchify_video_latents(&target_video_packed_f32, v_channels, f_lat, h_lat, w_lat)
             .map_err(|e| Error::Config(format!("unpatchify_video_latents failed: {e}")))?;
-    let target_audio_packed_f32 = cpu_ctx.to_host_f32(&denoise.target_audio)?;
+    let target_audio_packed_f32 = device_ctx.to_host_f32(&denoise.target_audio)?;
 
-    // 7. Decode 32 kHz stereo audio (`H3AudioVae::decode_stereo` strict FP32 CPU).
+    // 7. Decode 32 kHz stereo audio (`H3AudioVae::decode_stereo` strict FP32 on `audio_ctx`).
     let decode_t0 = Instant::now();
     let (audio_left, audio_right) = if let Some(avae) = audio_vae {
         let rows = denoise.target_audio.dim(0)?;
         let cols = denoise.target_audio.dim(1)?;
-        let aud_f32 = cpu_ctx.from_host_f32(&target_audio_packed_f32, [rows, cols])?;
+        let aud_f32 = audio_ctx.from_host_f32(&target_audio_packed_f32, [rows, cols])?;
         let pcm = avae
-            .decode_stereo(&cpu_ctx, &aud_f32)
+            .decode_stereo(audio_ctx, &aud_f32)
             .map_err(|e| Error::Config(format!("H3AudioVae::decode_stereo failed: {e}")))?;
-        let pcm_f32 = cpu_ctx.to_host_f32(&pcm)?;
+        let pcm_f32 = audio_ctx.to_host_f32(&pcm)?;
         let samples = pcm.dim(1)?;
         (pcm_f32[..samples].to_vec(), pcm_f32[samples..2 * samples].to_vec())
-    } else {
+    } else if allow_synthetic_fallbacks {
         let samples = ((req.num_frames as usize) * (H3_AUDIO_SAMPLING_RATE as usize))
             / (H3_FPS as usize);
         (vec![0.0f32; samples], vec![0.0f32; samples])
+    } else {
+        return Err(Error::Config(
+            "MiniMax-H3 Audio VAE is missing; refusing silent zero-audio fallback".into(),
+        ));
     };
 
     // 8. Stream decoded video frames into BT.709 H.264+AAC MP4 via `Mp4StreamWriter`
@@ -1199,13 +1351,17 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
         .map_err(|e| Error::Config(format!("Mp4StreamWriter::start failed: {e}")))?;
 
     if let Some(ref mut vdec) = video_decoder {
-        let mut dec_ctx = StepCtx::new(128 * 1024 * 1024);
-        let z_tensor = dec_ctx.from_host_f32(&video_ncthw_f32, [1, v_channels, f_lat, h_lat, w_lat])?;
+        let mut dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 128 * 1024 * 1024)?;
+        let z_tensor = if engine.is_cuda() {
+            dec_ctx.from_host_f32_as_bf16(&video_ncthw_f32, [1, v_channels, f_lat, h_lat, w_lat])?
+        } else {
+            dec_ctx.from_host_f32(&video_ncthw_f32, [1, v_channels, f_lat, h_lat, w_lat])?
+        };
         vdec.decode_video_streaming_rgb8(&mut dec_ctx, &z_tensor, true, |chunk| {
             mp4_writer.push_rgb8_chunk(&chunk.data, chunk.num_frames)
         })
         .map_err(|e| Error::Config(format!("H3ViTDecoder streaming decode failed: {e}")))?;
-    } else {
+    } else if allow_synthetic_fallbacks {
         // Synthetic CPU fallback frame synthesis directly from denoised latents (used in
         // tiny-model CPU E2E tests where full 703-tensor Video VAE weights are not loaded).
         let rgb_frames = synthesize_rgb8_frames_from_latents(
@@ -1217,6 +1373,10 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
         mp4_writer
             .push_rgb8_chunk(&rgb_frames, req.num_frames as usize)
             .map_err(|e| Error::Config(format!("Mp4StreamWriter::push_rgb8_chunk failed: {e}")))?;
+    } else {
+        return Err(Error::Config(
+            "MiniMax-H3 Video VAE decoder is missing; refusing synthetic frame fallback".into(),
+        ));
     }
 
     mp4_writer
@@ -1386,6 +1546,7 @@ pub fn run_minimax_h3_synthetic_pipeline<W: Write + Send>(
     request_id: &str,
     req: &MinimaxH3Request,
     llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
@@ -1394,7 +1555,7 @@ pub fn run_minimax_h3_synthetic_pipeline<W: Write + Send>(
     let cfg = tiny_synthetic_h3_config();
     let mut pipeline =
         MinimaxH3Pipeline::synthetic(Arc::clone(&engine), cfg, QuantLane::Bf16, req.seed, false)?;
-    let cpu_ctx = StepCtx::new(32 * 1024 * 1024);
+    let audio_ctx = StepCtx::new(32 * 1024 * 1024);
     let audio_cfg = H3AudioVaeConfig {
         sampling_rate: H3_AUDIO_SAMPLING_RATE,
         encoder_dim: 1,
@@ -1413,7 +1574,7 @@ pub fn run_minimax_h3_synthetic_pipeline<W: Write + Send>(
         latents_mean: minimax_h3::audio_vae::H3_AUDIO_LATENTS_MEAN.to_vec(),
         latents_std: minimax_h3::audio_vae::H3_AUDIO_LATENTS_STD.to_vec(),
     };
-    let audio_vae = H3AudioVae::synthetic(audio_cfg, req.seed, &cpu_ctx)
+    let audio_vae = H3AudioVae::synthetic(audio_cfg, req.seed, &audio_ctx)
         .map_err(|e| Error::Config(format!("synthetic H3AudioVae failed: {e}")))?;
 
     execute_minimax_h3_with_components(
@@ -1423,9 +1584,11 @@ pub fn run_minimax_h3_synthetic_pipeline<W: Write + Send>(
         None,
         None,
         Some(&audio_vae),
+        &audio_ctx,
         llm_cfg,
+        llm_cache,
         None,
-        None,
+        true,
         work_dir,
         cancel_flag,
         writer,
@@ -1443,6 +1606,7 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
     vram_budget_bytes: u64,
     sidecar_path: &Path,
     llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
     dist: Option<Arc<ProcessGroup>>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
@@ -1485,68 +1649,88 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
     )?
     .with_vram_budget(vram_budget_bytes, 512 * 1024 * 1024);
 
-    let weights = MinimaxH3Weights::load(&cfg, &loader)?;
+    // Pre-validate adapter compatibility (e.g., refuse unbaked DoRA/LoKr/AdaLN curves loudly).
+    let pre_adapters =
+        build_h3_adapter_stack(req, checkpoints.pdd8_overlay_bytes.as_deref(), None)?;
+    let (weights, validated_loras) =
+        MinimaxH3Weights::load_with_loras(&cfg, &loader, pre_adapters.lora_set)?;
     let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
     if let Some(ref pg) = dist {
         pipeline = pipeline.with_dist(Arc::clone(pg));
     }
+    if let Some(loras) = validated_loras {
+        pipeline = pipeline.with_loras(loras);
+    }
 
-    // Optional Video VAE encoder + decoder from companion/primary checkpoint.
-    let vae_ck = checkpoints.video_vae.as_ref().or_else(|| {
-        (primary_ck.header().component("vae").is_some()
-            || primary_ck.header().component("video_vae").is_some())
-        .then_some(primary_ck)
-    });
-    let video_encoder = if let Some(ck) = vae_ck {
-        let comp_name = if ck.header().component("video_vae").is_some() {
-            "video_vae"
-        } else {
-            "vae"
-        };
-        let v_loader = WeightLoader::from_checkpoint_live(
-            Arc::clone(&engine),
-            Arc::clone(ck),
-            comp_name,
-            QuantPolicy::force_bf16(),
-        )?;
-        Some(
-            H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &v_loader)
-                .map_err(|e| Error::Config(format!("H3VaeEncoder::load failed: {e}")))?,
-        )
+    // Load required Video VAE encoder + decoder from companion/primary checkpoint.
+    let vae_ck = checkpoints
+        .video_vae
+        .as_ref()
+        .or_else(|| {
+            (primary_ck.header().component("vae").is_some()
+                || primary_ck.header().component("video_vae").is_some())
+            .then_some(primary_ck)
+        })
+        .ok_or_else(|| {
+            Error::Config(
+                "MiniMax-H3 GPU invoke missing required Video VAE checkpoint (`video_vae` / `vae` component)".into(),
+            )
+        })?;
+    let vae_comp_name = if vae_ck.header().component("video_vae").is_some() {
+        "video_vae"
     } else {
-        None
+        "vae"
     };
+    let v_enc_loader = WeightLoader::from_checkpoint_live(
+        Arc::clone(&engine),
+        Arc::clone(vae_ck),
+        vae_comp_name,
+        QuantPolicy::force_bf16(),
+    )?;
+    let video_encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &v_enc_loader)
+        .map_err(|e| Error::Config(format!("H3VaeEncoder::load failed: {e}")))?;
 
-    let mut video_decoder = if let Some(ck) = vae_ck {
-        let comp_name = if ck.header().component("video_vae").is_some() {
-            "video_vae"
-        } else {
-            "vae"
-        };
-        let v_loader = WeightLoader::from_checkpoint_live(
-            Arc::clone(&engine),
-            Arc::clone(ck),
-            comp_name,
-            QuantPolicy::force_bf16(),
-        )?;
-        Some(
-            H3ViTDecoder::load(H3ViTDecoderConfig::video_3d(), &v_loader)
-                .map_err(|e| Error::Config(format!("H3ViTDecoder::load failed: {e}")))?,
-        )
-    } else {
-        None
-    };
+    let v_dec_loader = WeightLoader::from_checkpoint_live(
+        Arc::clone(&engine),
+        Arc::clone(vae_ck),
+        vae_comp_name,
+        QuantPolicy::force_bf16(),
+    )?;
+    let mut video_decoder = H3ViTDecoder::load(H3ViTDecoderConfig::video_3d(), &v_dec_loader)
+        .map_err(|e| Error::Config(format!("H3ViTDecoder::load failed: {e}")))?;
+
+    // Load required Audio VAE on a dedicated strict-FP32 CPU `StepCtx` (matches H3AudioVae's
+    // strict FP32 CPU execution contract on `3776653f8a` without crashing on CUDA).
+    let audio_vae_ck = checkpoints
+        .audio_vae
+        .as_ref()
+        .or_else(|| {
+            primary_ck
+                .header()
+                .component("audio_vae")
+                .is_some()
+                .then_some(primary_ck)
+        })
+        .ok_or_else(|| {
+            Error::Config(
+                "MiniMax-H3 GPU invoke missing required `audio_vae` checkpoint component; refusing silent zero-audio fallback".into(),
+            )
+        })?;
+    let audio_cpu_ctx = StepCtx::new(64 * 1024 * 1024);
+    let audio_vae = load_audio_vae_from_checkpoint(audio_vae_ck, &audio_cpu_ctx)?;
 
     let mut out = execute_minimax_h3_with_components(
         request_id,
         req,
         &mut pipeline,
-        video_encoder.as_ref(),
-        video_decoder.as_mut(),
-        None,
+        Some(&video_encoder),
+        Some(&mut video_decoder),
+        Some(&audio_vae),
+        &audio_cpu_ctx,
         llm_cfg,
+        llm_cache,
         checkpoints.pdd8_overlay_bytes.as_deref(),
-        dist,
+        false,
         work_dir,
         cancel_flag,
         writer,
@@ -2128,6 +2312,7 @@ fn decode_audio_source(src: &MediaSource) -> Result<(Vec<f32>, Vec<f32>)> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_visual_condition_latents(
     encoder: Option<&H3VaeEncoder>,
     ctx: &StepCtx,
@@ -2136,17 +2321,28 @@ fn encode_visual_condition_latents(
     height: u32,
     width: u32,
     v_channels: usize,
+    allow_synthetic_fallbacks: bool,
 ) -> Result<([usize; 5], Vec<f32>)> {
     let ncthw = normalize_rgb8_frames_to_ncthw(rgb_frames, num_frames, height as usize, width as usize)
         .map_err(|e| Error::Config(format!("normalize_rgb8_frames_to_ncthw failed: {e}")))?;
     if let Some(enc) = encoder {
-        let x = ctx.from_host_f32(&ncthw, [1, 3, num_frames, height as usize, width as usize])?;
+        let shape = [1, 3, num_frames, height as usize, width as usize];
+        let x = if ctx.engine().is_cuda() {
+            ctx.from_host_f32_as_bf16(&ncthw, shape)?
+        } else {
+            ctx.from_host_f32(&ncthw, shape)?
+        };
         let z = enc
             .encode_condition(ctx, &x, true, Some(CONDITION_POSTERIOR_SEED))
             .map_err(|e| Error::Config(format!("H3VaeEncoder::encode_condition failed: {e}")))?;
         let shape = [z.dim(0)?, z.dim(1)?, z.dim(2)?, z.dim(3)?, z.dim(4)?];
         let vals = ctx.to_host_f32(&z.contiguous(ctx)?)?;
         return Ok((shape, vals));
+    }
+    if !allow_synthetic_fallbacks {
+        return Err(Error::Config(
+            "MiniMax-H3 visual reference encoding requires loaded `H3VaeEncoder` weights; refusing synthetic latent placeholder".into(),
+        ));
     }
 
     // Deterministic latent projection for synthetic CPU tests without full 703-tensor VAE weights.
@@ -2172,6 +2368,7 @@ fn encode_audio_condition_rows(
     left: &[f32],
     right: &[f32],
     a_channels: usize,
+    allow_synthetic_fallbacks: bool,
 ) -> Result<Vec<f32>> {
     let n_samples = left.len().min(right.len());
     if let Some(avae) = audio_vae {
@@ -2185,6 +2382,11 @@ fn encode_audio_condition_rows(
             .encode_stereo(ctx, &pcm)
             .map_err(|e| Error::Config(format!("H3AudioVae::encode_stereo failed: {e}")))?;
         return ctx.to_host_f32(&packed);
+    }
+    if !allow_synthetic_fallbacks {
+        return Err(Error::Config(
+            "MiniMax-H3 audio reference encoding requires loaded `H3AudioVae` weights; refusing synthetic audio placeholder".into(),
+        ));
     }
 
     // Fallback when no audio VAE weights are loaded (synthetic tests only).
@@ -2725,6 +2927,7 @@ mod tests {
             "req-h3-synth-1",
             &req,
             &llm_cfg,
+            None,
             dir.path(),
             cancel,
             &mut progress_buf,
@@ -2816,6 +3019,7 @@ mod tests {
             "req-h3-cont-plate-2",
             &cont_plate_req,
             &llm_cfg2,
+            None,
             dir.path(),
             Arc::new(AtomicBool::new(false)),
             &mut progress_buf2,
@@ -2827,5 +3031,441 @@ mod tests {
         assert_eq!(out2.plate_mode, Some(PlateMode::VfxEdit));
         assert!(!out2.mp4_bytes.is_empty());
         assert!(out2.av_context_safetensors.is_some());
+    }
+
+    #[test]
+    fn qwen3vl_ipc_sends_raw_effective_prompt_excludes_plate_and_includes_fl2va_keyframes() {
+        use executor_api::{Command, Frame, Outcome, RESULT_DOCUMENT, read_frame, write_frame};
+        use platform::process::{Birth, Exact};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("inspect-qwen.ipc");
+        let listener = LocalListener::bind(&socket).unwrap();
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let cap_clone = Arc::clone(&captured);
+        let tiny_dim = tiny_synthetic_h3_config().text_dim as usize;
+
+        let srv = std::thread::spawn(move || {
+            let own = Exact::open(&Birth::own().unwrap()).unwrap().unwrap();
+            let Some(mut stream) = listener.accept_unless(&own).unwrap() else {
+                return;
+            };
+            while let Some(raw) = read_frame(&mut stream).unwrap() {
+                let cmd = Command::decode(&raw).unwrap();
+                let reply = match cmd {
+                    Command::Hello => Frame {
+                        reply: "hello".into(),
+                        ok: true,
+                        ..Frame::default()
+                    },
+                    Command::Start(_) => Frame {
+                        reply: "start".into(),
+                        ok: true,
+                        quiescent: true,
+                        ..Frame::default()
+                    },
+                    Command::PrepareRequest(prep) => {
+                        cap_clone.lock().unwrap().push(prep.payload.0);
+                        Frame {
+                            reply: "prepare_request".into(),
+                            ok: true,
+                            request_id: prep.request_id,
+                            ..Frame::default()
+                        }
+                    }
+                    Command::Invoke(inv) => {
+                        let hs = ExtractedHiddenStates {
+                            hidden_states_bf16: [0x3c, 0x3f].repeat(4 * tiny_dim),
+                            seq_len: 4,
+                            hidden_dim: tiny_dim,
+                            token_tags: vec![1, 0, 1, 1],
+                            attention_mask: Some(vec![1; 4]),
+                            image_pad_mask: None,
+                            captured_layers: vec!["l_out-49".into()],
+                        };
+                        let st = crate::llm_client::encode_hidden_states_safetensors(&hs).unwrap();
+                        fs::write(inv.spool.join("tensor-hidden_states.safetensors"), &st).unwrap();
+                        let doc = json!({
+                            "mode": "encode_hidden_states",
+                            "artifact": { "filename": "tensor-hidden_states.safetensors" }
+                        });
+                        fs::write(inv.spool.join(RESULT_DOCUMENT), serde_json::to_vec(&doc).unwrap())
+                            .unwrap();
+                        Frame {
+                            reply: "invoke".into(),
+                            ok: true,
+                            request_id: inv.request_id,
+                            quiescent: true,
+                            outcome: Some(Outcome {
+                                terminal: "succeeded".into(),
+                                origin: String::new(),
+                                code: String::new(),
+                                message: String::new(),
+                                traceback: String::new(),
+                            }),
+                            ..Frame::default()
+                        }
+                    }
+                    _ => Frame {
+                        reply: "ok".into(),
+                        ok: true,
+                        ..Frame::default()
+                    },
+                };
+                write_frame(&mut stream, &reply).unwrap();
+            }
+        });
+
+        let llm_cfg = LlmClientConfig {
+            endpoint: Some(socket),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+        let mut llm_cache: Option<CozyLlamaClient> = None;
+        let frame_b64 = encode_base64(&vec![90u8; 64 * 64 * 3]);
+
+        // Case 1: Ref2VA + plate `vfx_edit` -> prompt must NOT be double-wrapped with `<Picture 1>:`
+        // or `<|image_pad|>`, and `references` must contain ONLY the 1 public image (plate excluded!).
+        let ref_plate_req = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "add sparks around hero",
+                "plate": "vfx_edit",
+                "images": [{ "width": 32, "height": 32, "rgb_base64": encode_base64(&vec![70u8; 32 * 32 * 3]) }],
+                "guide_video": {
+                    "frames": [
+                        { "width": 64, "height": 64, "rgb_base64": frame_b64 },
+                        { "width": 64, "height": 64, "rgb_base64": frame_b64 },
+                        { "width": 64, "height": 64, "rgb_base64": frame_b64 },
+                        { "width": 64, "height": 64, "rgb_base64": frame_b64 },
+                        { "width": 64, "height": 64, "rgb_base64": frame_b64 }
+                    ]
+                },
+                "width": 64,
+                "height": 64,
+                "num_frames": 124,
+                "steps": 1,
+                "export_av_context": false
+            }),
+            "edit",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        // Case 2: FL2VA (`first_frame` + `last_frame`, no public `references`) -> both keyframes
+        // MUST be included in `references` with `qwen3vl_mode == "fl2va"`!
+        let fl2va_req = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "camera glides from dawn to dusk",
+                "first_frame": { "width": 64, "height": 64, "rgb_base64": frame_b64 },
+                "last_frame": { "width": 64, "height": 64, "rgb_base64": frame_b64 },
+                "width": 64,
+                "height": 64,
+                "num_frames": 124,
+                "steps": 1,
+                "export_av_context": false
+            }),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        if ffmpeg_available() {
+            let mut sink = Vec::new();
+            run_minimax_h3_synthetic_pipeline(
+                "req-qwen-1",
+                &ref_plate_req,
+                &llm_cfg,
+                Some(&mut llm_cache),
+                dir.path(),
+                Arc::new(AtomicBool::new(false)),
+                &mut sink,
+            )
+            .unwrap();
+            run_minimax_h3_synthetic_pipeline(
+                "req-qwen-2",
+                &fl2va_req,
+                &llm_cfg,
+                Some(&mut llm_cache),
+                dir.path(),
+                Arc::new(AtomicBool::new(false)),
+                &mut sink,
+            )
+            .unwrap();
+        }
+        drop(llm_cache);
+        srv.join().unwrap();
+
+        if ffmpeg_available() {
+            let payloads = captured.lock().unwrap();
+            assert_eq!(payloads.len(), 2);
+
+            // Verify Ref2VA + plate payload:
+            let p1 = &payloads[0];
+            assert_eq!(p1["qwen3vl_mode"], json!("ref2va"));
+            let prompt1 = p1["prompt"].as_str().unwrap();
+            assert_eq!(prompt1, ref_plate_req.effective_prompt);
+            assert!(prompt1.contains("vfx_edit:"));
+            assert!(!prompt1.contains("<Picture 1>:"));
+            assert!(!prompt1.contains("<|image_pad|>"));
+            let refs1 = p1["references"].as_array().unwrap();
+            assert_eq!(refs1.len(), 1, "plate guide_video must NOT be sent to Qwen3-VL");
+            assert_eq!(refs1[0]["kind"], json!("image"));
+
+            // Verify FL2VA payload:
+            let p2 = &payloads[1];
+            assert_eq!(p2["qwen3vl_mode"], json!("fl2va"));
+            assert_eq!(p2["prompt"], json!("camera glides from dawn to dusk"));
+            let refs2 = p2["references"].as_array().unwrap();
+            assert_eq!(refs2.len(), 2, "FL2VA first_frame + last_frame must be sent to Qwen3-VL");
+            assert_eq!(refs2[0]["kind"], json!("image"));
+            assert_eq!(refs2[1]["kind"], json!("image"));
+        }
+    }
+
+    #[test]
+    fn resolve_inputs_maps_invoke_asset_refs_for_minimax_h3_and_sdxl() {
+        let mut req = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "swap character",
+                "plate": "character_swap",
+                "images": ["asset:img-ref"],
+                "guide_video": "asset:plate-vid",
+                "first_frame": "asset:first-kf",
+                "last_frame": "asset:last-kf",
+                "av_context": "asset:prev-ctx",
+                "retake": { "start_s": 1.0, "end_s": 2.0, "source_video": "asset:src-vid", "suffix_av_context": "asset:suf-ctx" },
+                "pdd8_overlay_path": "asset:pdd8",
+                "loras": [{ "name": "plate-lora", "ref": "asset:plate-lora", "kind": "plate", "strength": 1.0 }]
+            }),
+            "edit",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert("asset:img-ref".into(), PathBuf::from("/spool/in/hero.png"));
+        inputs.insert("asset:plate-vid".into(), PathBuf::from("/spool/in/plate.mp4"));
+        inputs.insert("asset:first-kf".into(), PathBuf::from("/spool/in/first.png"));
+        inputs.insert("asset:last-kf".into(), PathBuf::from("/spool/in/last.png"));
+        inputs.insert("asset:prev-ctx".into(), PathBuf::from("/spool/in/prev.safetensors"));
+        inputs.insert("asset:src-vid".into(), PathBuf::from("/spool/in/src.mp4"));
+        inputs.insert("asset:suf-ctx".into(), PathBuf::from("/spool/in/suf.safetensors"));
+        inputs.insert("asset:pdd8".into(), PathBuf::from("/spool/in/pdd8.safetensors"));
+        inputs.insert("asset:plate-lora".into(), PathBuf::from("/spool/in/char_swap.safetensors"));
+
+        req.resolve_inputs(&inputs);
+
+        assert_eq!(req.references[0].source, MediaSource::Path(PathBuf::from("/spool/in/hero.png")));
+        assert_eq!(req.guide_video, Some(MediaSource::Path(PathBuf::from("/spool/in/plate.mp4"))));
+        assert_eq!(req.first_frame, Some(MediaSource::Path(PathBuf::from("/spool/in/first.png"))));
+        assert_eq!(req.last_frame, Some(MediaSource::Path(PathBuf::from("/spool/in/last.png"))));
+        assert_eq!(
+            req.continuation.as_ref().unwrap().source,
+            MediaSource::Path(PathBuf::from("/spool/in/prev.safetensors"))
+        );
+        assert_eq!(
+            req.retake.as_ref().unwrap().source_video,
+            Some(MediaSource::Path(PathBuf::from("/spool/in/src.mp4")))
+        );
+        assert_eq!(
+            req.retake.as_ref().unwrap().suffix_context,
+            Some(MediaSource::Path(PathBuf::from("/spool/in/suf.safetensors")))
+        );
+        assert_eq!(req.pdd8_overlay_path, Some(PathBuf::from("/spool/in/pdd8.safetensors")));
+        assert_eq!(req.loras[0].path, Some(PathBuf::from("/spool/in/char_swap.safetensors")));
+
+        // Also verify `SdxlRequestExtras::resolve_inputs`.
+        let mut sdxl_ex = crate::sdxl_app::SdxlRequestExtras::from_payload(
+            &json!({ "init_image": "asset:img-ref", "strength": 0.6 }),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        sdxl_ex.resolve_inputs(&inputs);
+        assert_eq!(
+            sdxl_ex.init_image,
+            Some(MediaSource::Path(PathBuf::from("/spool/in/hero.png")))
+        );
+    }
+
+    fn build_tiny_plate_lora_safetensors(dim: usize, rank: usize, scale_val: f32) -> Vec<u8> {
+        // Build a valid safetensors LoRA targeting `transformer_blocks.0.attn.to_q` (`lora_A` [rank, dim],
+        // `lora_B` [dim, rank], `alpha` scalar) matching `load_h3_adapter_safetensors`.
+        let a_vals: Vec<f32> = (0..rank * dim)
+            .map(|i| (((i % 7) as f32) - 3.0) * scale_val)
+            .collect();
+        let b_vals: Vec<f32> = (0..dim * rank)
+            .map(|i| (((i % 5) as f32) - 2.0) * scale_val)
+            .collect();
+        let alpha_val = [rank as f32];
+
+        let mut a_bytes = Vec::with_capacity(a_vals.len() * 4);
+        for v in a_vals {
+            a_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut b_bytes = Vec::with_capacity(b_vals.len() * 4);
+        for v in b_vals {
+            b_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut alpha_bytes = Vec::with_capacity(4);
+        for v in alpha_val {
+            alpha_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let o0 = 0usize;
+        let o1 = o0 + a_bytes.len();
+        let o2 = o1 + b_bytes.len();
+        let o3 = o2 + alpha_bytes.len();
+
+        let header = json!({
+            "transformer_blocks.0.attn.to_q.lora_A.weight": {
+                "dtype": "F32",
+                "shape": [rank, dim],
+                "data_offsets": [o0, o1]
+            },
+            "transformer_blocks.0.attn.to_q.lora_B.weight": {
+                "dtype": "F32",
+                "shape": [dim, rank],
+                "data_offsets": [o1, o2]
+            },
+            "transformer_blocks.0.attn.to_q.alpha": {
+                "dtype": "F32",
+                "shape": [1],
+                "data_offsets": [o2, o3]
+            }
+        });
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + o3);
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(&a_bytes);
+        out.extend_from_slice(&b_bytes);
+        out.extend_from_slice(&alpha_bytes);
+        out
+    }
+
+    #[test]
+    fn plate_lora_via_h3_adapter_stack_actually_changes_denoise_ref2va_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = tiny_synthetic_h3_config();
+        let h = cfg.hidden_size as usize;
+        let lora_path = dir.path().join("vfx_edit_plate.safetensors");
+        fs::write(&lora_path, build_tiny_plate_lora_safetensors(h, 4, 0.5)).unwrap();
+
+        let base_req = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "dramatic lightning",
+                "width": 64,
+                "height": 64,
+                "num_frames": 22,
+                "steps": 2,
+                "seed": 77,
+                "export_av_context": false
+            }),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let lora_req = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "dramatic lightning",
+                "width": 64,
+                "height": 64,
+                "num_frames": 22,
+                "steps": 2,
+                "seed": 77,
+                "loras": [{
+                    "name": "vfx-plate-test",
+                    "path": lora_path.to_string_lossy(),
+                    "kind": "vfx_edit",
+                    "strength": 1.0
+                }],
+                "export_av_context": false
+            }),
+            "edit",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        // Refuses unresolved LoRA without a local safetensors path!
+        let unresolved = MinimaxH3Request::from_payload(
+            &json!({
+                "prompt": "x",
+                "loras": [{ "name": "ghost", "ref": "cozy/ghost@1.0.0", "strength": 1.0 }]
+            }),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(build_h3_adapter_stack(&unresolved, None, None).is_err());
+
+        let built = build_h3_adapter_stack(&lora_req, None, None).unwrap();
+        assert_eq!(built.applied_names, vec!["vfx-plate-test"]);
+        assert!(built.lora_set.is_some());
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
+        let schedule = H3DualSchedule::build(2, false).unwrap();
+        let prompt_bf16 = [0x3c, 0x3f].repeat(4 * (cfg.text_dim as usize));
+        let patch_u32 = [
+            cfg.patch_size[0] as u32,
+            cfg.patch_size[1] as u32,
+            cfg.patch_size[2] as u32,
+        ];
+
+        let run_once = |lora_set: Option<Arc<LoraSet>>| -> Vec<f32> {
+            let mut pipe =
+                MinimaxH3Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 77, false)
+                    .unwrap();
+            pipe.set_loras(lora_set);
+            let mut plan = Ref2VaPackedPlan::build(
+                &[1, 1, 1, 1],
+                &[],
+                base_req.width,
+                base_req.height,
+                base_req.num_frames,
+                patch_u32,
+                cfg.video_patch_dim() as usize,
+                cfg.audio_in_channels as usize,
+            )
+            .unwrap();
+            let mut rng = DeterministicNormalRng::new(77);
+            pack_ref2va_noised_latents(
+                &mut plan,
+                &mut rng,
+                &[],
+                &[],
+                None,
+                &[],
+                cfg.in_channels as usize,
+            )
+            .unwrap();
+            plan.build_timestep_plan(&schedule).unwrap();
+            let mut cb = strassen::model::NoopCallbacks::new();
+            let out = pipe
+                .denoise_ref2va(
+                    &mut plan,
+                    None,
+                    &schedule,
+                    &prompt_bf16,
+                    QuantPolicy::auto(),
+                    AttentionPolicy::auto(),
+                    &mut cb,
+                )
+                .unwrap();
+            ctx.to_host_f32(&out.target_video).unwrap()
+        };
+
+        let base_out = run_once(None);
+        let lora_out = run_once(built.lora_set);
+        let max_diff = base_out
+            .iter()
+            .zip(lora_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff > 1e-3,
+            "non-zero Plate LoRA must measurably change denoise_ref2va output (max_diff={max_diff})"
+        );
     }
 }

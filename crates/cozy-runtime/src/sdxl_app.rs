@@ -43,6 +43,7 @@ use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 #[cfg(feature = "cuda")]
 use strassen::tokenizer::Tokenizer;
+use strassen::v1::tensor::{Layout, Tensor};
 #[cfg(feature = "cuda")]
 use strassen::v1::weights::WeightLoader;
 use strassen::{Error, Result};
@@ -155,6 +156,13 @@ impl SdxlRequestExtras {
             init_image,
             strength,
         })
+    }
+
+    /// Resolve any `init_image` asset references against TensorD's `Invoke.inputs` path map.
+    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+        if let Some(ref mut src) = self.init_image {
+            src.resolve_inputs(inputs_map);
+        }
     }
 }
 
@@ -376,6 +384,21 @@ pub fn rgb8_to_nchw_neg1_1(rgb: &[u8], width: u32, height: u32) -> Result<Vec<f3
     Ok(nchw)
 }
 
+/// Upload a 4D NCHW FP32 host tensor to the VAE's device using BF16 on CUDA (matching Strassen
+/// CUDA `Conv2d`'s BF16 requirement) and F32 on CPU.
+pub(crate) fn upload_nchw_for_vae(
+    ctx: &StepCtx,
+    data: &[f32],
+    shape: [usize; 4],
+) -> Result<Tensor> {
+    let t = if ctx.engine().is_cuda() {
+        ctx.from_host_f32_as_bf16(data, shape)?
+    } else {
+        ctx.from_host_f32(data, shape)?
+    };
+    Ok(t.with_layout(Layout::Nchw))
+}
+
 /// Encode an RGB8 `init_image` through [`VaeEncoder`] (`scaling_factor = 0.13025`) and forward-noise
 /// to `start_step = sched.img2img_start_step(strength)` using [`DpmSolverMultistepScheduler::add_noise`].
 #[allow(clippy::too_many_arguments)]
@@ -393,7 +416,8 @@ pub fn prepare_sdxl_img2img_latent(
 ) -> Result<(Vec<f32>, usize)> {
     let resized = resize_rgb8(init_rgb, init_w, init_h, target_w, target_h);
     let nchw = rgb8_to_nchw_neg1_1(&resized, target_w, target_h)?;
-    let rgb_tensor = ctx.from_host_f32(&nchw, [1, 3, target_h as usize, target_w as usize])?;
+    let rgb_tensor =
+        upload_nchw_for_vae(ctx, &nchw, [1, 3, target_h as usize, target_w as usize])?;
     let clean_t = vae_encoder.encode_nchw(ctx, &rgb_tensor, true)?;
     let clean_f32 = ctx.to_host_f32(&clean_t)?;
     let start_step = sched.img2img_start_step(strength);
@@ -413,7 +437,7 @@ pub fn decode_sdxl_latent_tiled_to_png(
 ) -> Result<Vec<u8>> {
     let h_lat = (height / SDXL_LATENT_SCALE) as usize;
     let w_lat = (width / SDXL_LATENT_SCALE) as usize;
-    let z = ctx.from_host_f32(latent_f32, [1, 4, h_lat, w_lat])?;
+    let z = upload_nchw_for_vae(ctx, latent_f32, [1, 4, h_lat, w_lat])?;
     let decoded = vae_decoder.decode_tiled(ctx, &z, true, tile)?;
     let rgb_chw_f32 = ctx.to_host_f32(&decoded)?;
     check_finite_rgb(&rgb_chw_f32).map_err(|e| Error::Kernel(e.to_string()))?;
@@ -586,7 +610,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
         let resized = resize_rgb8(&irgb, iw, ih, params.width, params.height);
         let nchw = rgb8_to_nchw_neg1_1(&resized, params.width, params.height)?;
         let rgb_t =
-            enc_ctx.from_host_f32(&nchw, [1, 3, params.height as usize, params.width as usize])?;
+            upload_nchw_for_vae(&enc_ctx, &nchw, [1, 3, params.height as usize, params.width as usize])?;
         let clean = vae_enc.encode_nchw(&enc_ctx, &rgb_t, true)?;
         let clean_f32 = enc_ctx.to_host_f32(&clean)?;
         drop(vae_enc);
@@ -702,12 +726,29 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                     SdxlSchedulerConfig::sdxl_base()
                 };
                 let sched = build_sdxl_schedule(&scfg, params.steps);
-                let init_sigma = sched.init_noise_sigma as f32;
-                let init_latent: Vec<f32> = noise_f32.iter().map(|&x| x * init_sigma).collect();
+                let (init_latent, start_step) = if let Some(ref clean) = img2img_clean_latent {
+                    let n_steps = sched.timesteps.len();
+                    let s_idx = ((1.0 - extras.strength) * (n_steps as f64))
+                        .round()
+                        .clamp(0.0, n_steps.saturating_sub(1) as f64)
+                        as usize;
+                    let sigma_start = sched.sigmas[s_idx] as f32;
+                    let noisy: Vec<f32> = clean
+                        .iter()
+                        .zip(noise_f32.iter())
+                        .map(|(&c, &n)| c + n * sigma_start)
+                        .collect();
+                    (noisy, s_idx)
+                } else {
+                    let init_sigma = sched.init_noise_sigma as f32;
+                    (noise_f32.iter().map(|&x| x * init_sigma).collect(), 0usize)
+                };
                 ctx.upload_f32_as_bf16_into(&mut state.latent_x, &init_latent)?;
-                let total_steps = (sched.timesteps.len() as u64) * u64::from(num_images);
+                let total_steps = (sched.timesteps.len().saturating_sub(start_step) as u64)
+                    * u64::from(num_images);
 
-                for (step_idx, &t_val) in sched.timesteps.iter().enumerate() {
+                for step_idx in start_step..sched.timesteps.len() {
+                    let t_val = sched.timesteps[step_idx];
                     if cancel_flag.load(Ordering::Acquire) {
                         return Ok((Vec::new(), true, peak_vram_bytes));
                     }

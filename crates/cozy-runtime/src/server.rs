@@ -33,7 +33,7 @@ use crate::dispatch::resolve_architecture;
 #[cfg(feature = "cuda")]
 use crate::flux2_app;
 use crate::flux2_app::parse_flux2_precomputed_path;
-use crate::llm_client::LlmClientConfig;
+use crate::llm_client::{CozyLlamaClient, LlmClientConfig};
 use crate::minimax_h3_app::{
     MinimaxH3Request, run_minimax_h3_synthetic_pipeline, write_minimax_h3_spool_outputs,
 };
@@ -209,6 +209,7 @@ pub struct ExecutorSession {
     prepared: BTreeMap<String, PreparedCall>,
     preview_deadlines: BTreeMap<String, Instant>,
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+    llm_client_cache: Option<CozyLlamaClient>,
 }
 
 impl ExecutorSession {
@@ -225,6 +226,7 @@ impl ExecutorSession {
             prepared: BTreeMap::new(),
             preview_deadlines: BTreeMap::new(),
             cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
+            llm_client_cache: None,
         }
     }
 
@@ -309,6 +311,9 @@ impl ExecutorSession {
     fn on_start(&mut self, start: executor_api::Start) -> Frame {
         self.started = true;
         self.devices = start.devices;
+        if self.config.llm_client.devices.is_empty() && !self.devices.is_empty() {
+            self.config.llm_client.devices = self.devices.clone();
+        }
         self.application = start.application;
         if !start.package_interface.as_os_str().is_empty()
             && let Ok(raw) = fs::read_to_string(&start.package_interface)
@@ -697,6 +702,7 @@ impl ExecutorSession {
         {
             params.steps = sdxl_extras.scheduler.default_steps();
         }
+
         if matches!(output_schema, OutputSchema::Single(_)) && params.num_images > 1 {
             return Frame {
                 reply: "prepare_request".into(),
@@ -881,6 +887,7 @@ impl ExecutorSession {
         let sidecar_override = self.config.sidecar_path.clone();
         let target_arch = self.config.target_arch;
         let llm_client_cfg = self.config.llm_client.clone();
+        let llm_cache = &mut self.llm_client_cache;
 
         let cancel_flag = prepared
             .as_ref()
@@ -897,10 +904,20 @@ impl ExecutorSession {
         let block_count = loaded.weights.blocks.len();
         let verified_peak_vram = loaded.verification.peak_total_vram_bytes;
 
+        let input_paths: BTreeMap<String, PathBuf> = invoke
+            .inputs
+            .iter()
+            .map(|(k, v)| (k.clone(), v.local.clone()))
+            .collect();
+
         if family == ModelFamily::MinimaxH3 {
-            let h3_req = match prepared.and_then(|p| p.minimax_h3) {
+            let mut h3_req = match prepared.and_then(|p| p.minimax_h3) {
                 Some(r) => r,
-                None => match MinimaxH3Request::from_payload(&json!({}), &invoke.entrypoint, &BTreeMap::new()) {
+                None => match MinimaxH3Request::from_payload(
+                    &json!({}),
+                    &invoke.entrypoint,
+                    &input_paths,
+                ) {
                     Ok(r) => r,
                     Err(detail) => {
                         clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
@@ -908,10 +925,19 @@ impl ExecutorSession {
                     }
                 },
             };
-            let work_dir = invoke
-                .scratch
-                .clone()
-                .unwrap_or_else(|| invoke.spool.join(".h3-work"));
+            h3_req.resolve_inputs(&input_paths);
+            let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
+            let work_dir = match create_unique_work_dir(work_base) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                    return Ok(refusal(
+                        "invoke",
+                        "invalid_request",
+                        &format!("failed to create isolated H3 work dir: {err}"),
+                    ));
+                }
+            };
             let h3_res = if cpu_smoke_mode {
                 let mut smoke_llm = llm_client_cfg.clone();
                 if smoke_llm.endpoint.is_none() && smoke_llm.precomputed_safetensors.is_none() {
@@ -921,6 +947,7 @@ impl ExecutorSession {
                     &invoke.request_id,
                     &h3_req,
                     &smoke_llm,
+                    Some(llm_cache),
                     &work_dir,
                     Arc::clone(&cancel_flag),
                     writer,
@@ -936,6 +963,7 @@ impl ExecutorSession {
                     sidecar_override.as_deref(),
                     &h3_req,
                     &llm_client_cfg,
+                    Some(llm_cache),
                     &work_dir,
                     Arc::clone(&cancel_flag),
                     writer,
@@ -1050,7 +1078,7 @@ impl ExecutorSession {
             prompt_tokens,
             _negative_tokens,
             _geometry,
-            sdxl_extras,
+            mut sdxl_extras,
             precomputed_hidden_states,
         ) = match prepared {
             Some(p) => (
@@ -1092,6 +1120,8 @@ impl ExecutorSession {
                 )
             }
         };
+
+        sdxl_extras.resolve_inputs(&input_paths);
 
         if matches!(output_schema, OutputSchema::Single(_)) && params.num_images > 1 {
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
@@ -1140,6 +1170,7 @@ impl ExecutorSession {
                 &params,
                 &sdxl_extras,
                 &llm_client_cfg,
+                Some(llm_cache),
                 precomputed_hidden_states.as_deref(),
                 &cancel_flag,
                 writer,
@@ -1337,6 +1368,7 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
     _sidecar_override: Option<&Path>,
     _req: &MinimaxH3Request,
     _llm_cfg: &LlmClientConfig,
+    _llm_cache: Option<&mut Option<CozyLlamaClient>>,
     _work_dir: &Path,
     _cancel_flag: Arc<AtomicBool>,
     _writer: &mut W,
@@ -1359,6 +1391,7 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
     sidecar_override: Option<&Path>,
     req: &MinimaxH3Request,
     llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
@@ -1398,6 +1431,7 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
         vram_budget_bytes,
         &sidecar_path,
         llm_cfg,
+        llm_cache,
         None,
         work_dir,
         cancel_flag,
@@ -1566,6 +1600,7 @@ fn run_gpu_pipeline<W: Write>(
     _params: &GenerationParams,
     _sdxl_extras: &SdxlRequestExtras,
     _llm_cfg: &LlmClientConfig,
+    _llm_cache: Option<&mut Option<CozyLlamaClient>>,
     _precomputed_override: Option<&Path>,
     _cancel_flag: &AtomicBool,
     _writer: &mut W,
@@ -1589,6 +1624,7 @@ fn run_gpu_pipeline<W: Write>(
     params: &GenerationParams,
     sdxl_extras: &SdxlRequestExtras,
     llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
     precomputed_override: Option<&Path>,
     cancel_flag: &AtomicBool,
     writer: &mut W,
@@ -1630,6 +1666,7 @@ fn run_gpu_pipeline<W: Write>(
                 &sidecar_path,
                 params,
                 llm_cfg,
+                llm_cache,
                 precomputed_override,
                 cancel_flag,
                 writer,
@@ -1719,6 +1756,30 @@ fn discover_sidecar_path(override_path: Option<&Path>, arch: SmArch) -> Option<P
     cwd_candidate.is_file().then_some(cwd_candidate)
 }
 
+/// Create an exclusively-owned, non-predictable working directory under a validated base dir.
+fn create_unique_work_dir(base: &Path) -> io::Result<PathBuf> {
+    validate_spool_dir(base)?;
+    static WORK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..32 {
+        let seq = WORK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let nonce = mix64(nanos ^ (u64::from(std::process::id()) << 16) ^ seq);
+        let dir = base.join(format!(".h3-work-{nonce:016x}"));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("failed to allocate unique H3 work dir under {:?}", base),
+    ))
+}
+
 /// Crate-internal wrapper for spool directory validation (reused by `minimax_h3_app`).
 pub(crate) fn validate_spool_dir_pub(spool: &Path) -> io::Result<()> {
     validate_spool_dir(spool)
@@ -1770,7 +1831,8 @@ fn validate_spool_dir(spool: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Refuse to overwrite a pre-existing symlink inside the spool directory.
+/// Refuse to overwrite a pre-existing symlink inside the spool directory and write atomically
+/// via an exclusively-created (`create_new` + `O_NOFOLLOW`) sibling temp file + `fs::rename`.
 fn write_spool_file_checked(path: &Path, bytes: &[u8]) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -1783,7 +1845,70 @@ fn write_spool_file_checked(path: &Path, bytes: &[u8]) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    fs::write(path, bytes)
+
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("spool file {:?} has no parent directory", path),
+        )
+    })?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("artifact");
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    for _ in 0..32 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let nonce = mix64(nanos ^ (u64::from(std::process::id()) << 16) ^ seq);
+        let tmp_path = parent.join(format!(".{file_name}.{nonce:016x}.tmp"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(0x20000); // O_NOFOLLOW on Linux x86_64
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(0x10000); // O_NOFOLLOW on Linux aarch64
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(0x0100); // O_NOFOLLOW on macOS
+        }
+        match opts.open(&tmp_path) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                drop(file);
+                if let Err(err) = fs::rename(&tmp_path, path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique atomic temp file for spool artifact {:?}",
+            path
+        ),
+    ))
 }
 
 /// Write PNG artifact files into `<spool>/image-{i}` and the canonical `result.canonical`

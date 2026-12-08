@@ -53,6 +53,9 @@ static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct LlmClientConfig {
     /// Cross-platform IPC endpoint (Unix domain socket or Windows Named Pipe) for `cozy-llama`.
     pub endpoint: Option<PathBuf>,
+    /// CUDA device specification forwarded to `cozy-llama` in `Start.devices` and `Load.devices`
+    /// (e.g. `"cuda:0"`), so live `cozy-llama` offloads layers to GPU instead of running CPU-only.
+    pub devices: String,
     /// Construction name hosted on the `cozy-llama` worker (defaults to `"default"`).
     pub construction: String,
     /// Optional model checkpoint binding to send in `Command::Load` after connecting.
@@ -75,6 +78,7 @@ impl Default for LlmClientConfig {
     fn default() -> Self {
         Self {
             endpoint: None,
+            devices: String::new(),
             construction: "default".into(),
             model_snapshot: None,
             model_store: None,
@@ -109,6 +113,7 @@ impl LlmClientConfig {
         let env_cfg = Self::from_env();
         Self {
             endpoint: self.endpoint.clone().or(env_cfg.endpoint),
+            devices: self.devices.clone(),
             construction: self.construction.clone(),
             model_snapshot: self.model_snapshot.clone(),
             model_store: self.model_store.clone(),
@@ -464,6 +469,7 @@ impl ExtractedHiddenStates {
 /// cross-platform `platform::ipc::LocalStream`).
 pub struct CozyLlamaClient<S: Read + Write = LocalStream> {
     stream: S,
+    devices: String,
     construction: String,
     max_output_bytes: u64,
     spool_root: Option<PathBuf>,
@@ -486,14 +492,45 @@ impl CozyLlamaClient<LocalStream> {
                 endpoint.display()
             ))
         })?;
-        let mut client = Self::from_stream(
+        let mut client = Self::from_stream_with_devices(
             stream,
+            config.devices.clone(),
             config.construction.clone(),
             config.max_output_bytes,
             config.spool_root.clone(),
         );
         client.handshake(config.model_snapshot.as_deref(), config.model_store.as_deref())?;
         Ok(client)
+    }
+
+    /// Execute one hidden-state query reusing an existing persistent `CozyLlamaClient` connection
+    /// in `cache` (avoiding closing the socket after every request, which would terminate a
+    /// single-session `cozy-llama --listen` worker on EOF). Reconnects once cleanly if the cached
+    /// stream hits EOF/broken pipe.
+    pub fn extract_reusing(
+        cache: &mut Option<Self>,
+        config: &LlmClientConfig,
+        query: &LlmHiddenStateQuery,
+    ) -> Result<ExtractedHiddenStates> {
+        if cache.is_none() {
+            *cache = Some(Self::connect(config)?);
+        }
+        let first_try = cache
+            .as_mut()
+            .expect("client initialized above")
+            .extract_hidden_states(query);
+        match first_try {
+            Ok(hs) => Ok(hs),
+            Err(Error::Io(_)) => {
+                // Cached connection closed/broken: reconnect once and retry cleanly.
+                *cache = None;
+                let mut fresh = Self::connect(config)?;
+                let hs = fresh.extract_hidden_states(query)?;
+                *cache = Some(fresh);
+                Ok(hs)
+            }
+            Err(other) => Err(other),
+        }
     }
 }
 
@@ -505,8 +542,26 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         max_output_bytes: u64,
         spool_root: Option<PathBuf>,
     ) -> Self {
+        Self::from_stream_with_devices(
+            stream,
+            String::new(),
+            construction,
+            max_output_bytes,
+            spool_root,
+        )
+    }
+
+    /// Wrap an already-connected byte stream with explicit `Start.devices`/`Load.devices`.
+    pub fn from_stream_with_devices(
+        stream: S,
+        devices: impl Into<String>,
+        construction: impl Into<String>,
+        max_output_bytes: u64,
+        spool_root: Option<PathBuf>,
+    ) -> Self {
         Self {
             stream,
+            devices: devices.into(),
             construction: construction.into(),
             max_output_bytes,
             spool_root,
@@ -531,7 +586,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             }
 
             let start = self.send_and_recv(&Command::Start(Start {
-                devices: String::new(),
+                devices: self.devices.clone(),
                 application: "cozy-llm".into(),
                 package_interface: PathBuf::new(),
                 sequence_parallel_degree: 1,
@@ -561,7 +616,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
                 construction: self.construction.clone(),
                 tensorfs: None,
                 actor: String::new(),
-                devices: String::new(),
+                devices: self.devices.clone(),
                 sequence_parallel_degree: 1,
                 models: vec![Binding {
                     model_class: "CozyLlama".into(),
@@ -660,12 +715,15 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             )));
         }
 
-        let canon_bytes = fs::read(spool_path.join(RESULT_DOCUMENT)).map_err(|e| {
-            Error::Config(format!(
-                "cozy-llama did not write {RESULT_DOCUMENT} in spool {}: {e}",
-                spool_path.display()
-            ))
-        })?;
+        const MAX_CANONICAL_RESULT_BYTES: u64 = 16 * 1024 * 1024;
+        let canon_bytes =
+            read_file_no_symlink_bounded(&spool_path.join(RESULT_DOCUMENT), MAX_CANONICAL_RESULT_BYTES)
+                .map_err(|e| {
+                    Error::Config(format!(
+                        "cozy-llama did not write valid {RESULT_DOCUMENT} in spool {}: {e}",
+                        spool_path.display()
+                    ))
+                })?;
         let canon: Value = serde_json::from_slice(&canon_bytes).map_err(|e| {
             Error::Config(format!(
                 "invalid cozy-llama {RESULT_DOCUMENT} JSON: {e}"
@@ -677,8 +735,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             .and_then(|a| a.get("filename"))
             .and_then(Value::as_str)
             .unwrap_or("tensor-hidden_states.safetensors");
-        // Guard against any path traversal in artifact filename from an untrusted peer.
-        if artifact_filename.contains(['/', '\\', '\0'])
+        // Guard against empty names or path traversal in artifact filename from an untrusted peer.
+        if artifact_filename.is_empty()
+            || artifact_filename.contains(['/', '\\', '\0'])
             || artifact_filename == "."
             || artifact_filename == ".."
         {
@@ -688,12 +747,18 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         }
 
         let tensor_path = spool_path.join(artifact_filename);
-        let raw_safetensors = fs::read(&tensor_path).map_err(|e| {
-            Error::Config(format!(
-                "failed to read cozy-llama hidden-state safetensors {}: {e}",
-                tensor_path.display()
-            ))
-        })?;
+        let max_tensor_bytes = if self.max_output_bytes > 0 {
+            self.max_output_bytes
+        } else {
+            DEFAULT_LLM_MAX_OUTPUT_BYTES
+        };
+        let raw_safetensors = read_file_no_symlink_bounded(&tensor_path, max_tensor_bytes)
+            .map_err(|e| {
+                Error::Config(format!(
+                    "failed to read cozy-llama hidden-state safetensors {}: {e}",
+                    tensor_path.display()
+                ))
+            })?;
 
         let mut parsed =
             parse_hidden_states_safetensors(&raw_safetensors, query.expected_hidden_dim)?;
@@ -778,11 +843,14 @@ impl<S: Read + Write> CozyLlamaClient<S> {
 
 /// Resolve MiniMax-H3 Qwen3-VL `l_out-49` hidden states using the configured source:
 /// 1. Explicit `precomputed_override` or `config.precomputed_safetensors` `.safetensors` file.
-/// 2. Live `cozy-llama` IPC endpoint (`config.endpoint` / `COZY_LLAMA_SOCKET`).
+/// 2. Live `cozy-llama` IPC endpoint (`config.endpoint` / `COZY_LLAMA_SOCKET`), optionally reusing
+///    a persistent [`CozyLlamaClient`] in `client_cache`.
 /// 3. Refuses silently falling back to fake random embeddings unless `config.allow_synthetic_fallback`
 ///    is explicitly enabled!
-pub fn resolve_minimax_h3_hidden_states(
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_minimax_h3_hidden_states_cached(
     config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
     precomputed_override: Option<&Path>,
     prompt: &str,
     mode: Qwen3VlMode,
@@ -794,13 +862,19 @@ pub fn resolve_minimax_h3_hidden_states(
         return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
     }
     if eff.endpoint.is_some() {
-        let mut client = CozyLlamaClient::connect(&eff)?;
-        return client.extract_minimax_h3_qwen3_vl(
+        let query = LlmHiddenStateQuery::minimax_h3_qwen3_vl(
             prompt,
             mode,
             references,
             Some(expected_hidden_dim),
         );
+        return match client_cache {
+            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
     }
     if eff.allow_synthetic_fallback {
         return Ok(synthetic_hidden_states(prompt, 16, expected_hidden_dim, &["l_out-49"]));
@@ -810,13 +884,35 @@ pub fn resolve_minimax_h3_hidden_states(
     )))
 }
 
+/// Convenience wrapper for [`resolve_minimax_h3_hidden_states_cached`] without a persistent cache.
+pub fn resolve_minimax_h3_hidden_states(
+    config: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    mode: Qwen3VlMode,
+    references: Vec<LlmRefMedia>,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    resolve_minimax_h3_hidden_states_cached(
+        config,
+        None,
+        precomputed_override,
+        prompt,
+        mode,
+        references,
+        expected_hidden_dim,
+    )
+}
+
 /// Resolve FLUX.2 text embeddings (`[512, 15360|12288|7680]` BF16) using the configured source:
 /// 1. Explicit `precomputed_override` or `config.precomputed_safetensors`.
-/// 2. Live `cozy-llama` IPC endpoint (`config.endpoint` / `COZY_LLAMA_SOCKET`).
+/// 2. Live `cozy-llama` IPC endpoint (`config.endpoint` / `COZY_LLAMA_SOCKET`), optionally reusing
+///    a persistent [`CozyLlamaClient`] in `client_cache`.
 /// 3. Refuses silently falling back to fake random embeddings unless `config.allow_synthetic_fallback`
 ///    is explicitly enabled!
-pub fn resolve_flux2_text_embeds(
+pub fn resolve_flux2_text_embeds_cached(
     config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
     precomputed_override: Option<&Path>,
     prompt: &str,
     profile: Flux2EncoderProfile,
@@ -827,8 +923,15 @@ pub fn resolve_flux2_text_embeds(
         return raw.fit_seq_len(profile.target_seq_len());
     }
     if eff.endpoint.is_some() {
-        let mut client = CozyLlamaClient::connect(&eff)?;
-        return client.extract_flux2_text_embeds(prompt, profile);
+        let query = LlmHiddenStateQuery::flux2(prompt, profile);
+        let raw = match client_cache {
+            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query)?,
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)?
+            }
+        };
+        return raw.fit_seq_len(profile.target_seq_len());
     }
     if eff.allow_synthetic_fallback {
         let layers: Vec<String> = profile
@@ -847,6 +950,16 @@ pub fn resolve_flux2_text_embeds(
     Err(Error::Config(format!(
         "FLUX.2 ({profile:?}) text embeddings require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
     )))
+}
+
+/// Convenience wrapper for [`resolve_flux2_text_embeds_cached`] without a persistent cache.
+pub fn resolve_flux2_text_embeds(
+    config: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    profile: Flux2EncoderProfile,
+) -> Result<ExtractedHiddenStates> {
+    resolve_flux2_text_embeds_cached(config, None, precomputed_override, prompt, profile)
 }
 
 /// Load a precomputed hidden-states `.safetensors` file from disk.
@@ -1310,13 +1423,113 @@ impl Drop for ScopedSpoolDir {
     }
 }
 
+/// Read a regular file atomically refusing symlinks (`O_NOFOLLOW` on Linux/macOS + metadata check)
+/// and enforcing `file_len <= max_bytes` BEFORE allocating any read buffer.
+pub(crate) fn read_file_no_symlink_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to read symlinked spool file {}", path.display()),
+        ));
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // `O_NOFOLLOW` on Linux x86_64 (`0x20000`) atomically refuses symlink targets.
+        opts.custom_flags(0x20000);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // `O_NOFOLLOW` on Linux aarch64 (`0x10000`) atomically refuses symlink targets.
+        opts.custom_flags(0x10000);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // `O_NOFOLLOW` on macOS (`0x0100`) atomically refuses symlink targets.
+        opts.custom_flags(0x0100);
+    }
+
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("spool artifact {} is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "spool artifact {} length ({}) exceeds limit ({max_bytes})",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "spool artifact {} grew past limit ({max_bytes})",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
 fn create_temp_spool_dir(root: Option<&Path>, request_id: &str) -> Result<ScopedSpoolDir> {
-    let base = root
-        .map(Path::to_path_buf)
-        .unwrap_or_else(std::env::temp_dir);
-    let path = base.join(format!("cozy-runtime-llm-{request_id}"));
-    fs::create_dir_all(&path)?;
-    Ok(ScopedSpoolDir { path })
+    let base = match root {
+        Some(r) => {
+            if let Ok(meta) = fs::symlink_metadata(r)
+                && meta.file_type().is_symlink()
+            {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing symlinked spool_root {}", r.display()),
+                )));
+            }
+            fs::create_dir_all(r)?;
+            r.to_path_buf()
+        }
+        None => std::env::temp_dir(),
+    };
+
+    let pid = std::process::id();
+    for attempt in 0u64..16 {
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut h = now_nanos ^ (u64::from(pid) << 32) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ attempt;
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        let path = base.join(format!("cozy-runtime-llm-{request_id}-{h:016x}"));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(ScopedSpoolDir { path }),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    Err(Error::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to exclusively allocate temporary cozy-llama spool directory after 16 attempts",
+    )))
 }
 
 #[cfg(test)]
@@ -1618,6 +1831,122 @@ pub(crate) mod tests {
             let enc = encode_base64(&raw);
             let dec = decode_base64(&enc).unwrap();
             assert_eq!(dec, raw);
+        }
+    }
+
+    #[test]
+    fn llm_client_reuses_persistent_socket_forwards_devices_and_refuses_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("persistent-llama.ipc");
+        let listener = LocalListener::bind(&socket).unwrap();
+
+        let captured_start_devices = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let dev_clone = std::sync::Arc::clone(&captured_start_devices);
+        let invoke_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_clone = std::sync::Arc::clone(&invoke_count);
+
+        let srv = std::thread::spawn(move || {
+            let own = Exact::open(&Birth::own().unwrap()).unwrap().unwrap();
+            let Some(mut stream) = listener.accept_unless(&own).unwrap() else {
+                return;
+            };
+            while let Some(raw) = read_frame(&mut stream).unwrap() {
+                let cmd = Command::decode(&raw).unwrap();
+                let reply = match cmd {
+                    Command::Hello => Frame {
+                        reply: "hello".into(),
+                        ok: true,
+                        ..Frame::default()
+                    },
+                    Command::Start(start) => {
+                        *dev_clone.lock().unwrap() = start.devices;
+                        Frame {
+                            reply: "start".into(),
+                            ok: true,
+                            quiescent: true,
+                            ..Frame::default()
+                        }
+                    }
+                    Command::PrepareRequest(prep) => Frame {
+                        reply: "prepare_request".into(),
+                        ok: true,
+                        request_id: prep.request_id,
+                        ..Frame::default()
+                    },
+                    Command::Invoke(inv) => {
+                        count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let hs = ExtractedHiddenStates {
+                            hidden_states_bf16: [0x3c, 0x3f].repeat(4 * 16),
+                            seq_len: 4,
+                            hidden_dim: 16,
+                            token_tags: vec![1, 1, 1, 1],
+                            attention_mask: Some(vec![1; 4]),
+                            image_pad_mask: None,
+                            captured_layers: vec!["l_out-49".into()],
+                        };
+                        let st = encode_hidden_states_safetensors(&hs).unwrap();
+                        fs::write(inv.spool.join("tensor-hidden_states.safetensors"), &st).unwrap();
+                        let doc = json!({
+                            "mode": "encode_hidden_states",
+                            "artifact": { "filename": "tensor-hidden_states.safetensors" }
+                        });
+                        fs::write(inv.spool.join(RESULT_DOCUMENT), serde_json::to_vec(&doc).unwrap())
+                            .unwrap();
+                        Frame {
+                            reply: "invoke".into(),
+                            ok: true,
+                            request_id: inv.request_id,
+                            quiescent: true,
+                            outcome: Some(Outcome {
+                                terminal: "succeeded".into(),
+                                origin: String::new(),
+                                code: String::new(),
+                                message: String::new(),
+                                traceback: String::new(),
+                            }),
+                            ..Frame::default()
+                        }
+                    }
+                    _ => Frame {
+                        reply: "ok".into(),
+                        ok: true,
+                        ..Frame::default()
+                    },
+                };
+                write_frame(&mut stream, &reply).unwrap();
+            }
+        });
+
+        let cfg = LlmClientConfig {
+            endpoint: Some(socket),
+            devices: "cuda:0".into(),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+        let mut cache: Option<CozyLlamaClient> = None;
+        let q1 = LlmHiddenStateQuery::minimax_h3_qwen3_vl("prompt one", Qwen3VlMode::T2va, vec![], Some(16));
+        let q2 = LlmHiddenStateQuery::minimax_h3_qwen3_vl("prompt two", Qwen3VlMode::T2va, vec![], Some(16));
+        assert_eq!(CozyLlamaClient::extract_reusing(&mut cache, &cfg, &q1).unwrap().seq_len, 4);
+        assert_eq!(CozyLlamaClient::extract_reusing(&mut cache, &cfg, &q2).unwrap().seq_len, 4);
+        assert!(cache.is_some());
+        drop(cache);
+        srv.join().unwrap();
+
+        assert_eq!(*captured_start_devices.lock().unwrap(), "cuda:0");
+        assert_eq!(invoke_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Verify `read_file_no_symlink_bounded` rejects oversized files & symlinks.
+        let big = dir.path().join("big.bin");
+        fs::write(&big, vec![0u8; 64]).unwrap();
+        assert!(read_file_no_symlink_bounded(&big, 32).is_err());
+        assert_eq!(read_file_no_symlink_bounded(&big, 64).unwrap().len(), 64);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.path().join("link.bin");
+            symlink(&big, &link).unwrap();
+            assert!(read_file_no_symlink_bounded(&link, 1024).is_err());
         }
     }
 }

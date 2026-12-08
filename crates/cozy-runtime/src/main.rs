@@ -219,11 +219,14 @@ fn run(cli: Cli) -> strassen::Result<()> {
         return Ok(());
     }
 
+    let env_llm = LlmClientConfig::from_env();
     let llm_client = LlmClientConfig {
-        endpoint: cli.llm_socket,
-        precomputed_safetensors: cli.precomputed_hidden_states,
+        endpoint: cli.llm_socket.or(env_llm.endpoint),
+        precomputed_safetensors: cli
+            .precomputed_hidden_states
+            .or(env_llm.precomputed_safetensors),
         allow_synthetic_fallback: cli.cpu_smoke,
-        ..LlmClientConfig::from_env()
+        ..env_llm
     };
 
     if let Some(endpoint) = cli.connect {

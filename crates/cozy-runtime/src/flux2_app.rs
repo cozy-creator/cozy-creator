@@ -19,8 +19,10 @@ use strassen::ctx::StepCtx;
 use strassen::{Error, Result};
 
 use crate::llm_client::{
-    ExtractedHiddenStates, Flux2EncoderProfile, LlmClientConfig, resolve_flux2_text_embeds,
+    CozyLlamaClient, ExtractedHiddenStates, Flux2EncoderProfile, LlmClientConfig,
+    resolve_flux2_text_embeds_cached,
 };
+use crate::sdxl_app::upload_nchw_for_vae;
 
 #[cfg(feature = "cuda")]
 use std::io::Write;
@@ -37,15 +39,22 @@ use crate::server::{GeneratedImage, GenerationParams, WarmFlux2Runner, send_prog
 use tensorfs::store::Checkpoint;
 
 /// Fetch and validate real FLUX.2 prompt embeddings (`[512, 15360|12288|7680]` BF16) via
-/// `cozy-llama` IPC or precomputed `.safetensors` override.
-pub fn prepare_flux2_conditioning(
+/// `cozy-llama` IPC (reusing `llm_cache` when provided) or precomputed `.safetensors` override.
+pub fn prepare_flux2_conditioning_cached(
     variant_name: &str,
     prompt: &str,
     llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
     precomputed_override: Option<&Path>,
 ) -> Result<(Flux2EncoderProfile, ExtractedHiddenStates)> {
     let profile = Flux2EncoderProfile::from_variant_name(variant_name);
-    let hs = resolve_flux2_text_embeds(llm_cfg, precomputed_override, prompt, profile)?;
+    let hs = resolve_flux2_text_embeds_cached(
+        llm_cfg,
+        llm_cache,
+        precomputed_override,
+        prompt,
+        profile,
+    )?;
     if hs.seq_len != profile.target_seq_len() || hs.hidden_dim != profile.hidden_dim() {
         return Err(Error::Config(format!(
             "FLUX.2 ({profile:?}) text embeddings shape [{}, {}] != expected [{}, {}]",
@@ -56,6 +65,16 @@ pub fn prepare_flux2_conditioning(
         )));
     }
     Ok((profile, hs))
+}
+
+/// Convenience wrapper for [`prepare_flux2_conditioning_cached`] without a persistent client cache.
+pub fn prepare_flux2_conditioning(
+    variant_name: &str,
+    prompt: &str,
+    llm_cfg: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+) -> Result<(Flux2EncoderProfile, ExtractedHiddenStates)> {
+    prepare_flux2_conditioning_cached(variant_name, prompt, llm_cfg, None, precomputed_override)
 }
 
 /// Extract optional `hidden_states_path` override from a FLUX.2 request payload.
@@ -96,7 +115,8 @@ pub fn decode_flux2_latent_with_check_finite_rgb(
     );
     let h_lat = h_p * 2;
     let w_lat = w_p * 2;
-    let z = ctx.from_host_f32(
+    let z = upload_nchw_for_vae(
+        ctx,
         &unpacked,
         [1, vae_decoder.config.latent_channels as usize, h_lat, w_lat],
     )?;
@@ -123,6 +143,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     sidecar_path: &Path,
     params: &GenerationParams,
     llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
     precomputed_override: Option<&Path>,
     cancel_flag: &AtomicBool,
     writer: &mut W,
@@ -145,8 +166,13 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
 
     // Phase 0: Extract real prompt conditioning via `cozy-llama` (`[9, 19, 29]` for Dev,
     // `[8, 17, 26]` for Klein) or precomputed `.safetensors` override — refusing silent fake fallback!
-    let (_profile, text_hs) =
-        prepare_flux2_conditioning(variant_name, &params.prompt, llm_cfg, precomputed_override)?;
+    let (_profile, text_hs) = prepare_flux2_conditioning_cached(
+        variant_name,
+        &params.prompt,
+        llm_cfg,
+        llm_cache,
+        precomputed_override,
+    )?;
 
     let num_images = params.num_images.max(1);
     let txt_tokens = flux_2::FLUX2_MAX_TEXT_TOKENS;
@@ -294,10 +320,11 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             return Ok((Vec::new(), true, peak_vram_bytes));
         }
         let decode_t0 = Instant::now();
-        // Verify denoised latents are finite before decoding (`check_finite_rgb` gate on floats).
+        // Verify denoised latents are finite before tiled decode (which also runs `check_finite_rgb`
+        // over the actual decoded RGB float pixels).
         check_finite_rgb(&latent_f32).map_err(|e| Error::Kernel(format!("FLUX.2 latent: {e}")))?;
         let (rgb, vrep) = vae_decoder
-            .decode_host_f32(&latent_f32, params.width, params.height)
+            .decode_host_f32_tiled(&latent_f32, params.width, params.height, VaeTileConfig::default())
             .map_err(|e| Error::Config(format!("FLUX.2 VAE decode: {e}")))?;
         peak_vram_bytes = peak_vram_bytes.max(vrep.peak_vram_bytes);
 
