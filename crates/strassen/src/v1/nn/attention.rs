@@ -438,6 +438,11 @@ impl Attention {
             && let Some(pg) = ctx.dist()
             && pg.is_distributed()
         {
+            if ctx.is_capturing() {
+                return Err(Error::Schedule(
+                    "Ulysses NCCL All-to-All cannot execute inside a CUDA graph capture segment; wrap attention in ctx.no_graph(...)".into(),
+                ));
+            }
             if b != 1 || s_q != s_k || h_q != h_kv || spec.causal {
                 return Err(Error::Unsupported(format!(
                     "Ulysses SP currently supports batch=1 non-causal MHA self-attention (got B={b}, S_q={s_q}, S_k={s_k}, H={h_q}, H_kv={h_kv}, causal={})",

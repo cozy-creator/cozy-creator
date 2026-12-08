@@ -27,17 +27,21 @@
 
 /// Re-export of the shared bottom-layer `varena` CUDA VMM allocator crate (`strassen::alloc`).
 ///
-/// Note: `varena::ledger` becomes unconditional across CPU+CUDA builds once `#4155` lands.
+/// Hidden from public v1 developer docs: model crates MUST use `strassen::v1` (`Engine`,
+/// `StepCtx`, `WeightLoader`, `StreamedBlocks`, `nn`) and never depend on `varena` directly.
 #[cfg(feature = "cuda")]
+#[doc(hidden)]
 pub use varena as alloc;
 
 #[cfg(feature = "cuda")]
+#[doc(hidden)]
 pub mod cuda_ffi;
 pub mod dist;
 pub mod graph;
 pub mod kernels;
 pub mod models;
 #[cfg(feature = "cuda")]
+#[doc(hidden)]
 pub mod nccl_ffi;
 pub mod ops;
 pub mod scheduler;

@@ -9,6 +9,9 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 #[cfg(not(target_os = "windows"))]
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use libloading::Library;
 
@@ -22,6 +25,12 @@ pub type NcclComm = *mut c_void;
 
 /// `ncclSuccess`.
 const NCCL_SUCCESS: NcclResult = 0;
+
+/// `ncclInProgress` (NCCL 2.x async/revoke operation still executing).
+pub const NCCL_IN_PROGRESS: NcclResult = 7;
+
+/// Default flags value passed to `ncclCommRevoke` (NCCL >= 2.28 / 2.32.3).
+pub const NCCL_REVOKE_DEFAULT: c_int = 0;
 
 /// NVIDIA `ncclDataType_t` numeric codes (NCCL 2.x C ABI).
 #[repr(i32)]
@@ -67,6 +76,9 @@ type FnNcclGetVersion = unsafe extern "C" fn(*mut c_int) -> NcclResult;
 type FnNcclGetErrorString = unsafe extern "C" fn(NcclResult) -> *const c_char;
 type FnNcclCommInitAll = unsafe extern "C" fn(*mut NcclComm, c_int, *const c_int) -> NcclResult;
 type FnNcclCommDestroy = unsafe extern "C" fn(NcclComm) -> NcclResult;
+type FnNcclCommAbort = unsafe extern "C" fn(NcclComm) -> NcclResult;
+type FnNcclCommGetAsyncError = unsafe extern "C" fn(NcclComm, *mut NcclResult) -> NcclResult;
+type FnNcclCommRevoke = unsafe extern "C" fn(NcclComm, c_int) -> NcclResult;
 type FnNcclGroupStart = unsafe extern "C" fn() -> NcclResult;
 type FnNcclGroupEnd = unsafe extern "C" fn() -> NcclResult;
 type FnNcclSend =
@@ -108,6 +120,9 @@ pub struct NcclLib {
     nccl_get_error_string: FnNcclGetErrorString,
     nccl_comm_init_all: FnNcclCommInitAll,
     nccl_comm_destroy: FnNcclCommDestroy,
+    nccl_comm_abort: Option<FnNcclCommAbort>,
+    nccl_comm_get_async_error: Option<FnNcclCommGetAsyncError>,
+    nccl_comm_revoke: Option<FnNcclCommRevoke>,
     nccl_group_start: FnNcclGroupStart,
     nccl_group_end: FnNcclGroupEnd,
     nccl_send: FnNcclSend,
@@ -176,11 +191,25 @@ impl NcclLib {
                 }};
             }
 
+            macro_rules! opt_sym {
+                ($name:literal, $ty:ty) => {{
+                    // SAFETY: Optional symbol names and C-ABI signatures match NVIDIA `nccl.h` 2.x
+                    // (including `ncclCommRevoke` added in NCCL 2.28 / 2.32.3).
+                    unsafe { lib.get::<$ty>($name) }.ok().map(|s| *s)
+                }};
+            }
+
             Ok(Self {
                 nccl_get_version: sym!(b"ncclGetVersion\0", FnNcclGetVersion),
                 nccl_get_error_string: sym!(b"ncclGetErrorString\0", FnNcclGetErrorString),
                 nccl_comm_init_all: sym!(b"ncclCommInitAll\0", FnNcclCommInitAll),
                 nccl_comm_destroy: sym!(b"ncclCommDestroy\0", FnNcclCommDestroy),
+                nccl_comm_abort: opt_sym!(b"ncclCommAbort\0", FnNcclCommAbort),
+                nccl_comm_get_async_error: opt_sym!(
+                    b"ncclCommGetAsyncError\0",
+                    FnNcclCommGetAsyncError
+                ),
+                nccl_comm_revoke: opt_sym!(b"ncclCommRevoke\0", FnNcclCommRevoke),
                 nccl_group_start: sym!(b"ncclGroupStart\0", FnNcclGroupStart),
                 nccl_group_end: sym!(b"ncclGroupEnd\0", FnNcclGroupEnd),
                 nccl_send: sym!(b"ncclSend\0", FnNcclSend),
@@ -197,6 +226,18 @@ impl NcclLib {
     /// Library name or path from which `libnccl.so.2` was loaded.
     pub fn loaded_from(&self) -> &str {
         &self.loaded_from
+    }
+
+    /// True if the loaded `libnccl.so.2` exports `ncclCommRevoke` (NCCL >= 2.28 / 2.32.3).
+    #[inline]
+    pub fn has_comm_revoke(&self) -> bool {
+        self.nccl_comm_revoke.is_some()
+    }
+
+    /// True if the loaded `libnccl.so.2` exports `ncclCommAbort`.
+    #[inline]
+    pub fn has_comm_abort(&self) -> bool {
+        self.nccl_comm_abort.is_some()
     }
 
     /// Query the linked NCCL version integer (e.g. `22105` for NCCL 2.21.5).
@@ -253,6 +294,9 @@ pub struct NcclWorld {
     lib: NcclLib,
     devices: Vec<c_int>,
     comms: Vec<NcclComm>,
+    aborted: Vec<AtomicBool>,
+    needs_abort: Vec<AtomicBool>,
+    revoke_lock: Mutex<()>,
     version: i32,
 }
 
@@ -304,10 +348,15 @@ impl NcclWorld {
                 lib.error_string(rc)
             )));
         }
+        let aborted = (0..comms.len()).map(|_| AtomicBool::new(false)).collect();
+        let needs_abort = (0..comms.len()).map(|_| AtomicBool::new(false)).collect();
         Ok(Self {
             lib,
             devices: devices.to_vec(),
             comms,
+            aborted,
+            needs_abort,
+            revoke_lock: Mutex::new(()),
             version,
         })
     }
@@ -336,6 +385,123 @@ impl NcclWorld {
         self.lib.loaded_from()
     }
 
+    /// True if the loaded NCCL library exports `ncclCommRevoke` (NCCL >= 2.28).
+    #[inline]
+    pub fn supports_revoke(&self) -> bool {
+        self.lib.has_comm_revoke()
+    }
+
+    /// Safely revoke all communicators in this clique on cancellation (`ncclCommRevoke` -> poll
+    /// `ncclCommGetAsyncError` until `!= NCCL_IN_PROGRESS`), marking any rank that errored,
+    /// timed out, or lacks `ncclCommRevoke` for `ncclCommAbort` on its own thread / final `Drop`.
+    pub fn revoke_and_wait(&self, timeout: Duration) -> Result<()> {
+        self.revoke_and_wait_for_rank(None, timeout)
+    }
+
+    /// Serialized, cross-thread-safe communicator revocation for multi-GPU cancellation.
+    ///
+    /// - Acquires `self.revoke_lock` so concurrent cancellations across ranks never race.
+    /// - Calls `ncclCommRevoke(comm, 0)` on all non-aborted ranks to unblock stuck peers, then
+    ///   polls `ncclCommGetAsyncError` until `!= NCCL_IN_PROGRESS` or `timeout` elapses.
+    /// - Marks any rank where `ncclCommRevoke` is absent/failed, `ncclCommGetAsyncError` reports
+    ///   an error, or `NCCL_IN_PROGRESS` persists past `timeout` with `needs_abort[idx] = true`.
+    /// - Calls `ncclCommAbort` **only** on `calling_rank` (never on a peer rank whose thread may
+    ///   still be inside an active collective, eliminating cross-thread UAF). Remaining
+    ///   `needs_abort` ranks are aborted on their own thread's unwind or in [`Drop`] once every
+    ///   rank thread has finished and the clique hits refcount 0.
+    pub fn revoke_and_wait_for_rank(
+        &self,
+        calling_rank: Option<usize>,
+        timeout: Duration,
+    ) -> Result<()> {
+        if self.comms.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.revoke_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut pending_poll = vec![false; self.comms.len()];
+        if let Some(revoke_fn) = self.lib.nccl_comm_revoke {
+            for (idx, &comm) in self.comms.iter().enumerate() {
+                if comm.is_null() || self.aborted[idx].load(Ordering::Acquire) {
+                    continue;
+                }
+                // SAFETY: `comm` is a live `ncclComm_t` owned by `self` and not yet aborted.
+                // `ncclCommRevoke` is designed to be invoked asynchronously to unblock collectives.
+                let rc = unsafe { revoke_fn(comm, NCCL_REVOKE_DEFAULT) };
+                if rc == NCCL_SUCCESS || rc == NCCL_IN_PROGRESS {
+                    pending_poll[idx] = true;
+                } else {
+                    self.needs_abort[idx].store(true, Ordering::Release);
+                }
+            }
+
+            if let Some(get_async_err) = self.lib.nccl_comm_get_async_error {
+                let deadline = Instant::now() + timeout;
+                loop {
+                    let mut any_in_progress = false;
+                    for (idx, &comm) in self.comms.iter().enumerate() {
+                        if !pending_poll[idx]
+                            || comm.is_null()
+                            || self.aborted[idx].load(Ordering::Acquire)
+                        {
+                            continue;
+                        }
+                        let mut async_err: NcclResult = NCCL_SUCCESS;
+                        // SAFETY: `comm` is live and `async_err` is a valid out-pointer.
+                        let rc = unsafe { get_async_err(comm, &mut async_err) };
+                        if rc == NCCL_SUCCESS && async_err == NCCL_IN_PROGRESS {
+                            any_in_progress = true;
+                        } else {
+                            pending_poll[idx] = false;
+                            if rc != NCCL_SUCCESS || async_err != NCCL_SUCCESS {
+                                self.needs_abort[idx].store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    if !any_in_progress || Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // Any rank still reporting `NCCL_IN_PROGRESS` past `timeout` requires abort.
+                for (idx, &still_pending) in pending_poll.iter().enumerate() {
+                    if still_pending {
+                        self.needs_abort[idx].store(true, Ordering::Release);
+                    }
+                }
+            } else {
+                // Without `ncclCommGetAsyncError`, conservatively mark revoked ranks for abort.
+                for (idx, &was_revoked) in pending_poll.iter().enumerate() {
+                    if was_revoked {
+                        self.needs_abort[idx].store(true, Ordering::Release);
+                    }
+                }
+            }
+        } else {
+            // Older NCCL (< 2.28) without `ncclCommRevoke`: mark every live rank for abort.
+            for (idx, &comm) in self.comms.iter().enumerate() {
+                if !comm.is_null() && !self.aborted[idx].load(Ordering::Acquire) {
+                    self.needs_abort[idx].store(true, Ordering::Release);
+                }
+            }
+        }
+
+        // Only abort the calling thread's OWN rank communicator here so we never race a peer
+        // thread that may still be executing `ncclSend`/`ncclRecv`/`ncclGroupEnd`.
+        if let Some(my_rank) = calling_rank
+            && let Some(&comm) = self.comms.get(my_rank)
+            && !comm.is_null()
+            && self.needs_abort[my_rank].load(Ordering::Acquire)
+            && let Some(abort_fn) = self.lib.nccl_comm_abort
+            && !self.aborted[my_rank].swap(true, Ordering::AcqRel)
+        {
+            // SAFETY: `comm` belongs to `my_rank` whose thread is winding down, and `aborted`
+            // atomically prevents `Drop` from calling `ncclCommDestroy` on it.
+            let _ = unsafe { abort_fn(comm) };
+        }
+        Ok(())
+    }
+
     /// Borrow the safe per-rank communicator handle for `rank` (`0..world_size`).
     pub fn rank(&self, rank: usize) -> Result<NcclRankComm<'_>> {
         let comm = *self.comms.get(rank).ok_or_else(|| {
@@ -355,10 +521,21 @@ impl NcclWorld {
 
 impl Drop for NcclWorld {
     fn drop(&mut self) {
-        for comm in &mut self.comms {
+        for (idx, comm) in self.comms.iter_mut().enumerate() {
             if !comm.is_null() {
-                // SAFETY: `comm` was created by `ncclCommInitAll` and is owned exclusively by `self`.
-                let _ = unsafe { (self.lib.nccl_comm_destroy)(*comm) };
+                if !self.aborted[idx].load(Ordering::Acquire) {
+                    if self.needs_abort[idx].load(Ordering::Acquire)
+                        && let Some(abort_fn) = self.lib.nccl_comm_abort
+                    {
+                        // SAFETY: All rank threads have exited before `Drop` runs on the final
+                        // clique owner; aborting errored/timed-out comms avoids `ncclCommDestroy` hangs.
+                        let _ = unsafe { abort_fn(*comm) };
+                    } else {
+                        // SAFETY: `comm` was created by `ncclCommInitAll`, is owned exclusively by
+                        // `self`, and has not been destroyed by `ncclCommAbort`.
+                        let _ = unsafe { (self.lib.nccl_comm_destroy)(*comm) };
+                    }
+                }
                 *comm = std::ptr::null_mut();
             }
         }
@@ -741,6 +918,9 @@ mod tests {
         assert_eq!(NcclRedOp::Max as i32, 2);
         assert_eq!(NcclRedOp::Min as i32, 3);
         assert_eq!(NcclRedOp::Avg as i32, 4);
+
+        assert_eq!(NCCL_IN_PROGRESS, 7);
+        assert_eq!(NCCL_REVOKE_DEFAULT, 0);
     }
 
     #[test]

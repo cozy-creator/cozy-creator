@@ -1074,6 +1074,8 @@ impl WeightLoader {
 
         if let (Some(engine), Some(bytes)) = (&st.engine, &host_data) {
             engine.register_cpu_weight(group_name.clone(), key.clone(), Arc::clone(bytes));
+        } else if let (Some(engine), Some(seed)) = (&st.engine, synthetic_seed) {
+            engine.register_cpu_weight_seed(group_name.clone(), key.clone(), seed);
         }
 
         let slice = WeightSlice {
@@ -1313,7 +1315,13 @@ impl WeightLoader {
             weight: Some(weight),
             dim,
             eps,
+            zero_center: false,
         })
+    }
+
+    /// Declare a zero-centered RMSNorm (`(x / rms) * (1 + weight)`, used by Qwen-Image-2 / Gemma).
+    pub fn rms_norm_zero_center(&self, name: &str, dim: usize, eps: f32) -> Result<nn::RMSNorm> {
+        Ok(self.rms_norm(name, dim, eps)?.with_zero_center(true))
     }
 
     /// Declare a LayerNorm (with optional affine `weight` + `bias` of shape `[dim]`).
@@ -1561,6 +1569,31 @@ impl WeightLoader {
         })
     }
 
+    /// Declare a single-row 2D `[num_params, dim]` [`nn::AdalnTable`] (e.g. LTX-2.5
+    /// `scale_shift_table` tensors stored without a leading row axis).
+    pub fn adaln_table_2d(
+        &self,
+        name: &str,
+        num_params: usize,
+        dim: usize,
+    ) -> Result<nn::AdalnTable> {
+        let key = self.full_key(name);
+        let table = self.register_tensor(
+            key,
+            DimVec::from_slice(&[num_params, dim])?,
+            DType::Bf16,
+            false,
+            false,
+            None,
+        )?;
+        Ok(nn::AdalnTable {
+            table,
+            num_rows: 1,
+            num_params,
+            dim,
+        })
+    }
+
     /// Define a pinned shared weight group (embedders, shared modulations, final norm/proj).
     pub fn pinned_group<M>(
         &self,
@@ -1716,6 +1749,8 @@ impl WeightLoader {
             manifests,
             policy,
             total_runs: 0,
+            block_id_offset: 0,
+            phase_id: 0,
             #[cfg(feature = "cuda")]
             cuda_streaming,
         })
@@ -2023,6 +2058,8 @@ pub struct StreamedBlocks<B> {
     manifests: Vec<BlockGroupManifest>,
     policy: StreamingPolicy,
     total_runs: u64,
+    block_id_offset: usize,
+    phase_id: u16,
     #[cfg(feature = "cuda")]
     cuda_streaming: Option<CudaStreamedState>,
 }
@@ -2034,6 +2071,8 @@ impl<B: fmt::Debug> fmt::Debug for StreamedBlocks<B> {
             .field("manifests", &self.manifests)
             .field("policy", &self.policy)
             .field("total_runs", &self.total_runs)
+            .field("block_id_offset", &self.block_id_offset)
+            .field("phase_id", &self.phase_id)
             .finish()
     }
 }
@@ -2126,6 +2165,30 @@ impl<B> StreamedBlocks<B> {
         self.total_runs
     }
 
+    /// Set a `StepGraph` `block_id` offset so multiple [`StreamedBlocks`] sequences (e.g.
+    /// double-stream + single-stream DiT blocks) can share one [`StepGraph`] without colliding.
+    pub fn with_block_id_offset(mut self, offset: usize) -> Self {
+        self.block_id_offset = offset;
+        self
+    }
+
+    /// Set a `StepGraph` `phase_id` so multiple [`StreamedBlocks`] sequences or stages can share
+    /// one [`StepGraph`] without colliding on `(block_id, 0)`.
+    pub fn with_phase_id(mut self, phase_id: u16) -> Self {
+        self.phase_id = phase_id;
+        self
+    }
+
+    #[inline]
+    pub fn block_id_offset(&self) -> usize {
+        self.block_id_offset
+    }
+
+    #[inline]
+    pub fn phase_id(&self) -> u16 {
+        self.phase_id
+    }
+
     /// Execute every block in order with cancellation polling at every block boundary and
     /// optional per-block [`StepGraph`] capture/replay (using `geometry_hash = 0`).
     pub fn for_each(
@@ -2155,14 +2218,17 @@ impl<B> StreamedBlocks<B> {
         mut f: impl FnMut(&mut StepCtx, usize, &B) -> Result<()>,
     ) -> Result<()> {
         let _ = GraphState::Captured;
+        let block_id_offset = self.block_id_offset;
+        let phase_id = self.phase_id;
         #[cfg(feature = "cuda")]
         if let Some(ref mut cs) = self.cuda_streaming {
             let graphs_enabled = graphs.as_ref().is_some_and(|g| g.is_enabled());
             let all_captured_before = graphs_enabled
                 && (0..self.blocks.len()).all(|i| {
+                    let gid = block_id_offset + i;
                     graphs.as_ref().is_some_and(|g| {
-                        g.state_of(i, 0) == Some(GraphState::Captured)
-                            && g.geometry_of(i, 0) == Some(geometry_hash)
+                        g.state_of(gid, phase_id) == Some(GraphState::Captured)
+                            && g.geometry_of(gid, phase_id) == Some(geometry_hash)
                     })
                 });
             if !graphs_enabled && !cs.plan_activated {
@@ -2201,13 +2267,15 @@ impl<B> StreamedBlocks<B> {
             #[cfg(feature = "cuda")]
             let active_pin = if let Some(ref cs) = self.cuda_streaming {
                 let cuda = cs.engine.cuda_inner()?;
-                Some(cs.regions[idx].acquire_pin(cuda.compute_stream())?)
+                let pin = cs.regions[idx].acquire_pin(cuda.compute_stream())?;
+                ctx.record_timeline_event("vmm_pin", Some(&self.manifests[idx].name));
+                Some(pin)
             } else {
                 None
             };
 
             let run_res = if let Some(ref mut g) = graphs {
-                let key = GraphKey::new(idx, 0, geometry_hash);
+                let key = GraphKey::new(block_id_offset + idx, phase_id, geometry_hash);
                 g.run(ctx, key, |c| f(c, idx, block)).map(|_| ())
             } else {
                 f(ctx, idx, block)
@@ -2215,7 +2283,10 @@ impl<B> StreamedBlocks<B> {
 
             #[cfg(feature = "cuda")]
             {
-                drop(active_pin);
+                if active_pin.is_some() {
+                    drop(active_pin);
+                    ctx.record_timeline_event("vmm_unpin", Some(&self.manifests[idx].name));
+                }
                 if let Some(ref cs) = self.cuda_streaming
                     && cs.strict_single_slot
                 {
@@ -2237,8 +2308,9 @@ impl<B> StreamedBlocks<B> {
             && g.is_enabled()
         {
             let all_captured = (0..self.blocks.len()).all(|i| {
-                g.state_of(i, 0) == Some(GraphState::Captured)
-                    && g.geometry_of(i, 0) == Some(geometry_hash)
+                let gid = block_id_offset + i;
+                g.state_of(gid, phase_id) == Some(GraphState::Captured)
+                    && g.geometry_of(gid, phase_id) == Some(geometry_hash)
             });
             if all_captured {
                 if let Some(ref upload) = cs.upload {

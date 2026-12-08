@@ -1398,6 +1398,52 @@ impl CudaBlockGraphRuntime {
         }
     }
 
+    /// Begin thread-local CUDA stream capture on `compute_stream` without holding `&mut self`
+    /// across user recording code (enables breakable CUDA graphs via `StepCtx::no_graph`).
+    pub fn begin_stream_capture(&self) -> Result<()> {
+        // SAFETY: `compute_stream` is a non-blocking stream idle before capture.
+        unsafe { self.driver.stream_begin_capture(self.compute_stream) }
+    }
+
+    /// End an active thread-local CUDA stream capture on `compute_stream`, instantiate the
+    /// captured `CUgraph`, and store the resulting `CUgraphExec` into `block_graphs[block]`.
+    pub fn end_and_store_block_graph(&mut self, block: usize) -> Result<()> {
+        if block >= self.block_graphs.len() {
+            // Drain stream capture so the stream never remains stuck in capture mode.
+            self.abort_stream_capture();
+            return Err(Error::Schedule(format!(
+                "block index {block} out of range ({})",
+                self.block_graphs.len()
+            )));
+        }
+        // SAFETY: Caller guarantees `compute_stream` is currently in capture mode.
+        let graph = unsafe { self.driver.stream_end_capture(self.compute_stream) }?;
+        // SAFETY: `graph` is a valid captured `CUgraph`.
+        let exec_res = unsafe { self.driver.graph_instantiate(graph) };
+        // SAFETY: `graph` is no longer needed once instantiated (or on failure).
+        let _ = unsafe { self.driver.graph_destroy(graph) };
+        let exec = exec_res?;
+        if let Some(old) = self.block_graphs[block].replace(exec)
+            && !old.is_null()
+        {
+            // SAFETY: Replacing a prior instantiated graph after synchronization.
+            let _ = unsafe { self.driver.graph_exec_destroy(old) };
+        }
+        Ok(())
+    }
+
+    /// Abort an active stream capture on `compute_stream` and destroy the discarded `CUgraph`.
+    /// Must ONLY be called when a segment is actively open (`segment_open == true`).
+    pub fn abort_stream_capture(&self) {
+        // SAFETY: Caller tracks `segment_open == true`, so `compute_stream` is capturing.
+        if let Ok(graph) = unsafe { self.driver.stream_end_capture(self.compute_stream) }
+            && !graph.is_null()
+        {
+            // SAFETY: `graph` was just returned by `stream_end_capture`.
+            let _ = unsafe { self.driver.graph_destroy(graph) };
+        }
+    }
+
     /// Capture the GPU operations recorded by `record` on `compute_stream` into
     /// `block_graphs[block]` as an instantiated `CUgraphExec`.
     pub fn capture_block_graph<F>(&mut self, block: usize, record: F) -> Result<()>

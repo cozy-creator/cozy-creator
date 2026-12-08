@@ -13,6 +13,7 @@
 //!   `libloading` with thin `extern "C"` wrappers around C++ host launchers — never embedded
 //!   into Rust `.rodata` via `include_bytes!`.
 
+#[doc(hidden)]
 pub mod abi;
 pub mod catalog;
 

@@ -6,6 +6,8 @@
 #![forbid(unsafe_code)]
 
 use crate::v1::ctx::StepCtx;
+#[cfg(feature = "cuda")]
+use crate::v1::nn::ops::{add_in_place, affine_modulate};
 use crate::v1::nn::ops::{contiguous, resolve_rows_per_mod};
 #[cfg(feature = "cuda")]
 use crate::v1::tensor::DType;
@@ -14,12 +16,16 @@ use crate::v1::weights::WeightTensor;
 use crate::{Error, Result};
 
 /// Root-Mean-Square normalization (`[... , dim] -> [..., dim]`), supporting optional affine
-/// `weight` and fused AdaLN modulation (`forward_adaln`) in both BF16 and FP32.
+/// `weight`, Gemma/Qwen-style `zero_center` (`1 + weight`), and fused AdaLN modulation
+/// (`forward_adaln`) in both BF16 and FP32.
 #[derive(Debug, Clone)]
 pub struct RMSNorm {
     pub weight: Option<WeightTensor>,
     pub dim: usize,
     pub eps: f32,
+    /// When `true`, scales normalized output by `(1.0 + weight)` instead of `weight`
+    /// (zero-centered RMSNorm used by Qwen-Image-2 / Gemma).
+    pub zero_center: bool,
 }
 
 impl RMSNorm {
@@ -29,7 +35,24 @@ impl RMSNorm {
             weight: None,
             dim,
             eps,
+            zero_center: false,
         }
+    }
+
+    /// Construct a zero-centered (`1 + weight`) `RMSNorm` from an existing weight tensor.
+    pub fn zero_center(weight: WeightTensor, dim: usize, eps: f32) -> Self {
+        Self {
+            weight: Some(weight),
+            dim,
+            eps,
+            zero_center: true,
+        }
+    }
+
+    /// Enable or disable zero-centered `(1 + weight)` scaling mode.
+    pub fn with_zero_center(mut self, zero_center: bool) -> Self {
+        self.zero_center = zero_center;
+        self
     }
 
     /// Standard RMSNorm: `out = (x / sqrt(mean(x^2) + eps)) * weight?`.
@@ -104,6 +127,12 @@ impl RMSNorm {
             let x_va = cuda.resolve_va(&x_c)?;
             let out_va = cuda.resolve_va(&out)?;
             if x_c.dtype() == DType::F32 {
+                if self.zero_center && self.weight.is_some() {
+                    return Err(Error::Unsupported(
+                        "CUDA FP32 zero_center RMSNorm is not yet exported by sidecar; use BF16"
+                            .into(),
+                    ));
+                }
                 if shift.is_some() || scale.is_some() {
                     return Err(Error::Unsupported(
                         "CUDA FP32 RMSNorm::forward_adaln is not yet exported by sidecar; use non-AdaLN FP32 RMSNorm or BF16".into(),
@@ -158,6 +187,38 @@ impl RMSNorm {
                 Some(s) => Some(cuda.resolve_va(s)?),
                 None => None,
             };
+            if self.zero_center && w_va.is_some() {
+                // `(x / rms) * (weight + 1.0) == (x / rms) * weight + (x / rms)` — 100% GPU,
+                // zero host roundtrip, and CUDA Graph capture safe!
+                let mut zc_out = out;
+                ctx.scope(|s| {
+                    let unit = s.alloc_like(&x_c)?;
+                    let unit_va = cuda.resolve_va(&unit)?;
+                    cuda.ops().rms_norm_bf16(
+                        x_va,
+                        w_va,
+                        out_va,
+                        rows as i64,
+                        cols as i32,
+                        self.eps,
+                        cuda.compute_stream(),
+                    )?;
+                    cuda.ops().rms_norm_bf16(
+                        x_va,
+                        None,
+                        unit_va,
+                        rows as i64,
+                        cols as i32,
+                        self.eps,
+                        cuda.compute_stream(),
+                    )?;
+                    add_in_place(s, &mut zc_out, &unit)
+                })?;
+                if let (Some(sh), Some(sc)) = (shift, scale) {
+                    return affine_modulate(ctx, &zc_out, sh, sc);
+                }
+                return Ok(zc_out);
+            }
             if sh_va.is_none() && sc_va.is_none() {
                 cuda.ops().rms_norm_bf16(
                     x_va,
@@ -220,7 +281,7 @@ impl RMSNorm {
             for c in 0..cols {
                 let mut v = row[c] * inv_rms;
                 if let Some(ref w) = w_vals {
-                    v *= w[c];
+                    v *= if self.zero_center { 1.0 + w[c] } else { w[c] };
                 }
                 if let Some(ref sc) = sc_vals {
                     v *= 1.0 + sc[mr_sc * cols + c];
@@ -276,6 +337,18 @@ impl LayerNorm {
         scale: &Tensor,
     ) -> Result<Tensor> {
         self.forward_impl(ctx, x, Some(shift), Some(scale))
+    }
+
+    /// Fused LayerNorm + AdaLN modulation with optional `shift` (zero-shift scale-only AdaLN
+    /// such as Qwen-Image-2 `LayerNorm(x) * (1 + scale)` avoids allocating a dummy zero buffer).
+    pub fn forward_adaln_opt(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        shift: Option<&Tensor>,
+        scale: &Tensor,
+    ) -> Result<Tensor> {
+        self.forward_impl(ctx, x, shift, Some(scale))
     }
 
     fn forward_impl(
@@ -792,11 +865,14 @@ impl AdalnTable {
         }
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
-            let row = self
-                .table
-                .as_tensor()
-                .narrow(0, row_idx, 1)?
-                .squeeze(0)?;
+            let row = if self.table.as_tensor().ndim() == 2 {
+                self.table.as_tensor().clone()
+            } else {
+                self.table
+                    .as_tensor()
+                    .narrow(0, row_idx, 1)?
+                    .squeeze(0)?
+            };
             let mut out = Vec::with_capacity(self.num_params);
             for p in 0..self.num_params {
                 out.push(row.narrow(0, p, 1)?.squeeze(0)?);

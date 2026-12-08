@@ -15,8 +15,7 @@ use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, T
 use strassen::models::ModelFamily;
 use strassen::nn::{
     AttnSpec, Attention, GateMode, KvCacheOp, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable,
-    add_in_place, cat, euler_step_in_place, gate_residual_in_place_with_mode, gelu_tanh, silu,
-    swiglu,
+    cat, euler_step_in_place, gate_residual_in_place_with_mode, gelu_tanh, silu, swiglu_split,
 };
 use strassen::ops::{AttnBackend, BenchWeightLane};
 use strassen::scheduler::f32_to_bf16_bits;
@@ -29,7 +28,7 @@ use crate::{
     PrefixKvCacheSpec, QWEN2_FUN_ACC_SIGMAS, QWEN2_SIZE_MULTIPLE, QWEN2_VAE_SCALE_FACTOR,
     QwenImage2Config, QwenImage2Error, QwenImage2Model, QwenImage2SchedulerConfig, Result,
     build_qwen2_schedule, build_t2i_layout_and_rope, causal_sdpa_segment_bf16,
-    qwen2_model_timestep, tanh_bf16_inplace, timestep_sinusoidal_bf16, zero_center_rms_norm_bf16,
+    qwen2_model_timestep, timestep_sinusoidal_bf16,
 };
 
 // ============================================================================
@@ -97,7 +96,7 @@ impl QwenImage2Weights {
                 t_linear_2: te.linear_no_quant("linear_2", d, d)?,
                 txt_in_layer: txt.linear_no_quant("in_layer", ctx_c, d)?,
                 txt_out_layer: txt.linear_no_quant("out_layer", d, d)?,
-                txt_norm: txt.rms_norm("text_norm", ctx_c, eps)?,
+                txt_norm: txt.rms_norm_zero_center("text_norm", ctx_c, eps)?,
                 norm_out_linear: g.pp("norm_out").linear_no_quant("linear", d, d)?,
                 proj_out: g.linear_no_quant("proj_out", d, out_c)?,
             })
@@ -135,9 +134,8 @@ impl QwenImage2Weights {
     }
 }
 
-/// Per-step target/prefix modulation vectors (`[D]` each) plus shared zero shift `[D]`.
+/// Per-step target/prefix modulation vectors (`[D]` each).
 struct StepModulation {
-    zero_shift: Tensor,
     scale1_t: Tensor,
     gate1_t: Tensor,
     scale2_t: Tensor,
@@ -147,7 +145,6 @@ struct StepModulation {
     scale2_p: Tensor,
     gate2_p: Tensor,
     norm_out_scale: Tensor,
-    gate_mode: GateMode,
 }
 
 impl QwenImage2Block {
@@ -171,8 +168,8 @@ impl QwenImage2Block {
         let ln = LayerNorm::no_affine(self.hidden_dim, self.eps);
 
         ctx.scope(|s| {
-            let n_p = ln.forward_adaln(s, h_prefix, &m.zero_shift, &m.scale1_p)?;
-            let n_t = ln.forward_adaln(s, h_target, &m.zero_shift, &m.scale1_t)?;
+            let n_p = ln.forward_adaln_opt(s, h_prefix, None, &m.scale1_p)?;
+            let n_t = ln.forward_adaln_opt(s, h_target, None, &m.scale1_t)?;
             let n_all = cat(s, &[&n_p, &n_t], 0)?;
 
             let mut q = self
@@ -248,23 +245,23 @@ impl QwenImage2Block {
                 h_prefix,
                 &proj.narrow(0, 0, p_len)?,
                 Some(&m.gate1_p),
-                m.gate_mode,
+                GateMode::Tanh,
             )?;
             gate_residual_in_place_with_mode(
                 s,
                 h_target,
                 &proj.narrow(0, p_len, t_len)?,
                 Some(&m.gate1_t),
-                m.gate_mode,
+                GateMode::Tanh,
             )?;
 
-            // SwiGLU MLP branch (separate gate_layer & proj -> cat -> swiglu).
-            let m_p = ln.forward_adaln(s, h_prefix, &m.zero_shift, &m.scale2_p)?;
-            let m_t = ln.forward_adaln(s, h_target, &m.zero_shift, &m.scale2_t)?;
+            // SwiGLU MLP branch (separate gate_layer & proj -> zero-copy swiglu_split).
+            let m_p = ln.forward_adaln_opt(s, h_prefix, None, &m.scale2_p)?;
+            let m_t = ln.forward_adaln_opt(s, h_target, None, &m.scale2_t)?;
             let m_all = cat(s, &[&m_p, &m_t], 0)?;
             let gate = self.gate_layer.forward(s, &m_all)?;
             let up = self.mlp_proj.forward(s, &m_all)?;
-            let act = swiglu(s, &cat(s, &[&gate, &up], -1)?, true)?;
+            let act = swiglu_split(s, &gate, &up)?;
             let mlp = self.mlp_out.forward(s, &act)?;
 
             gate_residual_in_place_with_mode(
@@ -272,14 +269,14 @@ impl QwenImage2Block {
                 h_prefix,
                 &mlp.narrow(0, 0, p_len)?,
                 Some(&m.gate2_p),
-                m.gate_mode,
+                GateMode::Tanh,
             )?;
             gate_residual_in_place_with_mode(
                 s,
                 h_target,
                 &mlp.narrow(0, p_len, t_len)?,
                 Some(&m.gate2_t),
-                m.gate_mode,
+                GateMode::Tanh,
             )
         })
     }
@@ -302,7 +299,7 @@ impl QwenImage2Block {
         let ln = LayerNorm::no_affine(self.hidden_dim, self.eps);
 
         ctx.scope(|s| {
-            let n = ln.forward_adaln(s, h_target, &m.zero_shift, &m.scale1_t)?;
+            let n = ln.forward_adaln_opt(s, h_target, None, &m.scale1_t)?;
             let mut q = self
                 .to_q
                 .forward(s, &n)?
@@ -338,14 +335,14 @@ impl QwenImage2Block {
                 )?
                 .view([t_len, self.hidden_dim])?;
             let proj = self.to_out.forward(s, &attn_out)?;
-            gate_residual_in_place_with_mode(s, h_target, &proj, Some(&m.gate1_t), m.gate_mode)?;
+            gate_residual_in_place_with_mode(s, h_target, &proj, Some(&m.gate1_t), GateMode::Tanh)?;
 
-            let n2 = ln.forward_adaln(s, h_target, &m.zero_shift, &m.scale2_t)?;
+            let n2 = ln.forward_adaln_opt(s, h_target, None, &m.scale2_t)?;
             let gate = self.gate_layer.forward(s, &n2)?;
             let up = self.mlp_proj.forward(s, &n2)?;
-            let act = swiglu(s, &cat(s, &[&gate, &up], -1)?, true)?;
+            let act = swiglu_split(s, &gate, &up)?;
             let mlp = self.mlp_out.forward(s, &act)?;
-            gate_residual_in_place_with_mode(s, h_target, &mlp, Some(&m.gate2_t), m.gate_mode)
+            gate_residual_in_place_with_mode(s, h_target, &mlp, Some(&m.gate2_t), GateMode::Tanh)
         })
     }
 }
@@ -441,57 +438,26 @@ impl QwenImage2Pipeline {
         )?;
         let rope_target = rope_full.slice(txt_tokens..s_total)?;
 
-        // Project text prefix once on Step 0 (`ZeroCenterRMSNorm -> in_layer -> GELU(tanh) -> out_layer`).
+        // Project text prefix once on Step 0 (`RMSNorm::zero_center -> in_layer -> GELU(tanh) -> out_layer`).
         let mut h_prefix = ctx.alloc_persistent([txt_tokens, d], DType::Bf16)?;
         {
             #[cfg(feature = "cuda")]
             let _pin = self.weights.pinned.acquire_pin(&ctx)?;
-            if ctx.engine().is_cuda() {
-                let w_bytes = self
-                    .weights
+            let x_txt = ctx.from_host_bf16(prompt_embeds_bf16, [txt_tokens, ctx_c])?;
+            ctx.scope(|s| {
+                let normed = self.weights.pinned.txt_norm.forward(s, &x_txt)?;
+                let h1 = self.weights.pinned.txt_in_layer.forward(s, &normed)?;
+                let h2 = gelu_tanh(s, &h1)?;
+                self.weights
                     .pinned
-                    .txt_norm
-                    .weight
-                    .as_ref()
-                    .unwrap()
-                    .as_tensor()
-                    .to_host_bytes(&ctx)?;
-                let normed = zero_center_rms_norm_bf16(
-                    prompt_embeds_bf16,
-                    &w_bytes,
-                    txt_tokens,
-                    ctx_c,
-                    cfg.eps,
-                );
-                let txt_normed_t = ctx.from_host_bf16(&normed, [txt_tokens, ctx_c])?;
-                ctx.scope(|s| {
-                    let h1 = self.weights.pinned.txt_in_layer.forward(s, &txt_normed_t)?;
-                    let h2 = gelu_tanh(s, &h1)?;
-                    self.weights
-                        .pinned
-                        .txt_out_layer
-                        .forward_into(s, &h2, &mut h_prefix)
-                })?;
-            } else {
-                let x_txt = ctx.from_host_bf16(prompt_embeds_bf16, [txt_tokens, ctx_c])?;
-                ctx.scope(|s| {
-                    let mut combined = self.weights.pinned.txt_norm.forward(s, &x_txt)?;
-                    let unit = RMSNorm::no_affine(ctx_c, cfg.eps).forward(s, &x_txt)?;
-                    add_in_place(s, &mut combined, &unit)?;
-                    let h1 = self.weights.pinned.txt_in_layer.forward(s, &combined)?;
-                    let h2 = gelu_tanh(s, &h1)?;
-                    self.weights
-                        .pinned
-                        .txt_out_layer
-                        .forward_into(s, &h2, &mut h_prefix)
-                })?;
-            }
+                    .txt_out_layer
+                    .forward_into(s, &h2, &mut h_prefix)
+            })?;
         }
 
         let mut h_target = ctx.alloc_persistent([img_tokens, d], DType::Bf16)?;
         let mut mod_buf = ctx.alloc_persistent([2, 4 * d], DType::Bf16)?;
         let mut norm_out_all = ctx.alloc_persistent([2, d], DType::Bf16)?;
-        let zero_shift = ctx.from_host_f32_as_bf16(&vec![0.0f32; d], [d])?;
         let mut k_caches: Vec<Tensor> = (0..cfg.num_layers)
             .map(|_| ctx.alloc_persistent([1, txt_tokens, heads, hd], DType::Bf16))
             .collect::<strassen::Result<_>>()?;
@@ -536,29 +502,6 @@ impl QwenImage2Pipeline {
 
                 let row0 = mod_buf.narrow(0, 0, 1)?.squeeze(0)?;
                 let row1 = mod_buf.narrow(0, 1, 1)?.squeeze(0)?;
-                let gate_mode = if ctx.engine().is_cuda() {
-                    // Replace only the 4 gate `[d]` slices in-place with exact `bf16(tanh(gate))`
-                    // (zero each slice via `euler_step(-1.0)` then add exact tanh) to avoid BF16
-                    // catastrophic cancellation while keeping `mod_buf`'s fixed VA for StepGraph.
-                    let raw = mod_buf.to_host_bytes(&ctx)?;
-                    let (rb, cb_len) = (4 * d * 2, d * 2);
-                    for (row_idx, row_view) in [(0usize, &row0), (1usize, &row1)] {
-                        let base = row_idx * rb;
-                        for (col_off, byte_off) in [(d, cb_len), (3 * d, 3 * cb_len)] {
-                            let mut slice_bytes =
-                                raw[base + byte_off..base + byte_off + cb_len].to_vec();
-                            tanh_bf16_inplace(&mut slice_bytes);
-                            let exact_tanh = ctx.from_host_bf16(&slice_bytes, [d])?;
-                            let mut gate_slice = row_view.narrow(0, col_off, d)?;
-                            let prev_gate = gate_slice.clone();
-                            euler_step_in_place(&ctx, &mut gate_slice, &prev_gate, -1.0)?;
-                            add_in_place(&ctx, &mut gate_slice, &exact_tanh)?;
-                        }
-                    }
-                    GateMode::Linear
-                } else {
-                    GateMode::Tanh
-                };
 
                 let norm_out_scale = norm_out_all.narrow(0, 0, 1)?.squeeze(0)?;
                 self.weights
@@ -567,7 +510,6 @@ impl QwenImage2Pipeline {
                     .forward_into(&ctx, &latents, &mut h_target)?;
 
                 StepModulation {
-                    zero_shift: zero_shift.clone(),
                     scale1_t: row0.narrow(0, 0, d)?,
                     gate1_t: row0.narrow(0, d, d)?,
                     scale2_t: row0.narrow(0, 2 * d, d)?,
@@ -577,7 +519,6 @@ impl QwenImage2Pipeline {
                     scale2_p: row1.narrow(0, 2 * d, d)?,
                     gate2_p: row1.narrow(0, 3 * d, d)?,
                     norm_out_scale,
-                    gate_mode,
                 }
             };
 
@@ -622,12 +563,8 @@ impl QwenImage2Pipeline {
                 let _pin = self.weights.pinned.acquire_pin(&ctx)?;
                 ctx.scope(|s| {
                     let ln_out = LayerNorm::no_affine(d, cfg.eps);
-                    let normed = ln_out.forward_adaln(
-                        s,
-                        &h_target,
-                        &step_mod.zero_shift,
-                        &step_mod.norm_out_scale,
-                    )?;
+                    let normed =
+                        ln_out.forward_adaln_opt(s, &h_target, None, &step_mod.norm_out_scale)?;
                     let pred = self.weights.pinned.proj_out.forward(s, &normed)?;
                     euler_step_in_place(s, &mut latents, &pred, dt)
                 })?;
@@ -996,16 +933,10 @@ pub fn run_cuda_benchmark(cfg: &Qwen2BenchConfig) -> Result<Qwen2BenchReport> {
             "specify either --store <PATH> or --synthetic".into(),
         ));
     }
-    if !cfg.use_vmm {
-        return Err(strassen::Error::Unsupported(
-            "--no-vmm requires EngineConfig::with_vmm_streaming (pending strassen v1 rename)".into(),
-        )
-        .into());
-    }
-
     let mut eng_cfg = EngineConfig::new()
         .with_device(cfg.device)
-        .with_sidecar_path(cfg.sidecar_path.clone());
+        .with_sidecar_path(cfg.sidecar_path.clone())
+        .with_vmm_streaming(cfg.use_vmm);
     if let Some(lim) = cfg.vram_limit_bytes {
         eng_cfg = eng_cfg.with_vram_budget_bytes(lim);
     }

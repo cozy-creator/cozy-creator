@@ -1661,3 +1661,235 @@ fn copy_into_host_upload_capture_guard_and_broadcast_channel_add_shape_validatio
     let bad_transposed = ctx.from_host_f32_as_bf16(&[1.0; 6], [3, 2]).unwrap();
     assert!(super::broadcast_channel_add_in_place(&ctx, &mut x, &bad_transposed).is_err());
 }
+
+// ============================================================================
+// 8. xs-237e v1 Polish: swiglu_split, RMSNorm::zero_center, forward_adaln_opt,
+//    affine_modulate, adaln_table_2d, QuantPolicy::force, StreamedBlocks
+//    offsets/phases, synthetic WeightSlice CPU fallback
+// ============================================================================
+
+#[test]
+fn xs237e_v1_api_polish_parity_and_streamed_block_graph_isolation() {
+    use crate::v1::adapter::QuantPolicy;
+    use crate::v1::graph::GraphState;
+
+    let engine = Engine::cpu(SmArch::Sm89);
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 256 * 1024).unwrap();
+    ctx.begin_step();
+
+    // 1. nn::swiglu_split matches nn::swiglu(cat([gate, up], -1), true) bit-for-bit
+    let g_vals = vec![0.5f32, -1.25, 2.0, 0.0, -0.5, 1.5, 0.25, -2.0];
+    let u_vals = vec![1.0f32, 0.5, -0.75, 2.0, 1.25, -1.0, 0.5, 0.25];
+    let gate = ctx.from_host_f32(&g_vals, [2, 4]).unwrap();
+    let up = ctx.from_host_f32(&u_vals, [2, 4]).unwrap();
+    let split_out = nn::swiglu_split(&ctx, &gate, &up).unwrap();
+    let cat_out = nn::swiglu(&ctx, &nn::cat(&ctx, &[&gate, &up], -1).unwrap(), true).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&split_out).unwrap(),
+        &ctx.to_host_f32(&cat_out).unwrap(),
+        1e-6,
+        "nn::swiglu_split vs cat+swiglu",
+    );
+
+    // 2. RMSNorm::zero_center computes (x / rms) * (1 + weight)
+    let mut hm = BTreeMap::new();
+    let w_vals = vec![0.25f32, -0.5, 0.75, 0.0];
+    hm.insert(
+        "zc.weight".to_owned(),
+        encode_f32_to_bytes(&w_vals, DType::F32).unwrap(),
+    );
+    let w_loader = WeightLoader::from_host_bytes_map(hm, 11);
+    let zc_norm = w_loader.rms_norm_dtype("zc", 4, 1e-6, DType::F32).unwrap().with_zero_center(true);
+    let x_vals = vec![1.0f32, -2.0, 3.0, 0.5];
+    let x = ctx.from_host_f32(&x_vals, [1, 4]).unwrap();
+    let zc_out = ctx.to_host_f32(&zc_norm.forward(&ctx, &x).unwrap()).unwrap();
+    let rms = ((1.0 + 4.0 + 9.0 + 0.25f32) / 4.0 + 1e-6).sqrt();
+    let expected_zc: Vec<f32> = x_vals
+        .iter()
+        .zip(w_vals.iter())
+        .map(|(&xv, &wv)| (xv / rms) * (1.0 + wv))
+        .collect();
+    assert_close(&zc_out, &expected_zc, 1e-5, "RMSNorm::zero_center");
+
+    // 3. LayerNorm::forward_adaln_opt(None, scale) matches forward_adaln(zeros, scale)
+    let ln = nn::LayerNorm::no_affine(4, 1e-6);
+    let scale = ctx.from_host_f32(&[0.2, -0.1, 0.5, 0.0], [4]).unwrap();
+    let zeros = ctx.from_host_f32(&[0.0; 4], [4]).unwrap();
+    let opt_out = ln.forward_adaln_opt(&ctx, &x, None, &scale).unwrap();
+    let full_out = ln.forward_adaln(&ctx, &x, &zeros, &scale).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&opt_out).unwrap(),
+        &ctx.to_host_f32(&full_out).unwrap(),
+        1e-6,
+        "LayerNorm::forward_adaln_opt",
+    );
+
+    // 4. nn::affine_modulate (broadcast [D] & per-frame [F, D])
+    let x2 = ctx.from_host_f32(&[1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 2.0, -0.5], [2, 4]).unwrap();
+    let sh = ctx.from_host_f32(&[0.5, -0.5, 1.0, 0.25], [4]).unwrap();
+    let sc = ctx.from_host_f32(&[0.5, 0.0, -0.5, 1.0], [4]).unwrap();
+    let aff = nn::affine_modulate(&ctx, &x2, &sh, &sc).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&aff).unwrap(),
+        &[2.0, 1.5, 2.5, 8.25, -1.0, 0.0, 2.0, -0.75],
+        1e-6,
+        "nn::affine_modulate",
+    );
+
+    // 5. WeightLoader::adaln_table_2d + synthetic StorageRef::Weight read_tensor_f32_cpu fallback!
+    let synth = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 777);
+    let tbl2d = synth.adaln_table_2d("scale_shift_table", 2, 4).unwrap();
+    assert_eq!(tbl2d.table.shape.as_slice(), &[2, 4]);
+    assert_eq!(tbl2d.num_rows, 1);
+    let row0 = tbl2d.lookup(&ctx, 0).unwrap();
+    assert_eq!(row0.len(), 2);
+    // Reading raw StorageRef::Weight tensor directly on CPU works via deterministic synthetic fallback!
+    let raw_w = synth.tensor("keyframes_abs_pos_embedding", [1, 4]).unwrap();
+    let raw_vals = ctx.to_host_f32(raw_w.as_tensor()).unwrap();
+    assert_eq!(raw_vals.len(), 4);
+    assert!(raw_vals.iter().all(|v| v.is_finite()));
+    let w_ref = engine.read_weight_f32_cpu(&raw_w).unwrap();
+    assert_close(&raw_vals, &w_ref, 1e-6, "synthetic StorageRef::Weight CPU fallback");
+
+    // 6. QuantPolicy::force(QuantLane) roundtrips all 8 lanes
+    for lane in [
+        QuantLane::Bf16,
+        QuantLane::Fp16,
+        QuantLane::Fp8Rowwise,
+        QuantLane::Fp8Tensorwise,
+        QuantLane::Int8ConvRot,
+        QuantLane::Nvfp4,
+        QuantLane::SvdqNvfp4,
+        QuantLane::W4A8ConvRot,
+    ] {
+        let pol = QuantPolicy::force(lane);
+        assert_eq!(pol.resolve_lane("blocks.0.to_q", QuantLane::Bf16, SmArch::Sm89), lane);
+    }
+
+    // 7. StreamedBlocks::with_block_id_offset & with_phase_id share one StepGraph cleanly!
+    let mut seq_a = synth
+        .streamed_blocks(2, |i| format!("a_{i}"), |i, l| l.pp(format!("a.{i}")).linear("p", 4, 4))
+        .unwrap();
+    let mut seq_b = synth
+        .streamed_blocks(2, |i| format!("b_{i}"), |i, l| l.pp(format!("b.{i}")).linear("p", 4, 4))
+        .unwrap()
+        .with_block_id_offset(2);
+    let mut seq_c = synth
+        .streamed_blocks(2, |i| format!("c_{i}"), |i, l| l.pp(format!("c.{i}")).linear("p", 4, 4))
+        .unwrap()
+        .with_phase_id(1);
+    let mut graph = StepGraph::new(true);
+    let gh = geometry_hash(&[1, 4]);
+    for _step in 0..3 {
+        ctx.begin_step();
+        seq_a.for_each_with_geometry(&mut ctx, gh, Some(&mut graph), |_, _, _| Ok(())).unwrap();
+        seq_b.for_each_with_geometry(&mut ctx, gh, Some(&mut graph), |_, _, _| Ok(())).unwrap();
+        seq_c.for_each_with_geometry(&mut ctx, gh, Some(&mut graph), |_, _, _| Ok(())).unwrap();
+    }
+    assert_eq!(graph.entry_count(), 6);
+    assert_eq!(graph.state_of(0, 0), Some(GraphState::Captured));
+    assert_eq!(graph.state_of(2, 0), Some(GraphState::Captured));
+    assert_eq!(graph.state_of(0, 1), Some(GraphState::Captured));
+    assert_eq!(graph.stats().warmups, 6);
+    assert_eq!(graph.stats().captures, 6);
+    assert_eq!(graph.stats().replays, 6);
+}
+
+// ============================================================================
+// 9. Strassen v1 Workspace Boundary Lock Enforcement (`xs-237e`)
+// ============================================================================
+
+#[test]
+fn strassen_v1_boundary_lock_enforced_across_all_model_crates() {
+    use std::path::Path;
+
+    let models_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../models");
+    assert!(
+        models_dir.is_dir(),
+        "expected workspace models directory at {}",
+        models_dir.display()
+    );
+
+    let forbidden = [
+        "cuda_ffi",
+        "nccl_ffi",
+        "kernels::abi",
+        "DeviceBuf",
+        "CuDevicePtr",
+        "strassen::alloc",
+        "varena",
+    ];
+
+    fn walk_rs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let entries = std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()));
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk_rs(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let mut checked_crates = 0usize;
+    let mut checked_files = 0usize;
+    for entry in std::fs::read_dir(&models_dir).expect("read crates/models").flatten() {
+        let crate_dir = entry.path();
+        if !crate_dir.is_dir() {
+            continue;
+        }
+        let src_dir = crate_dir.join("src");
+        let lib_rs = src_dir.join("lib.rs");
+        if !lib_rs.is_file() {
+            continue;
+        }
+        checked_crates += 1;
+
+        let lib_text = std::fs::read_to_string(&lib_rs)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", lib_rs.display()));
+        assert!(
+            lib_text.lines().any(|l| l.trim() == "#![forbid(unsafe_code)]"),
+            "{} MUST declare a top-level `#![forbid(unsafe_code)]` crate attribute",
+            lib_rs.display()
+        );
+
+        let mut rs_files = Vec::new();
+        for subdir in ["src", "tests", "benches"] {
+            let dir = crate_dir.join(subdir);
+            if dir.is_dir() {
+                walk_rs(&dir, &mut rs_files);
+            }
+        }
+        for file in rs_files {
+            checked_files += 1;
+            let is_bin = file.components().any(|c| c.as_os_str() == "bin");
+            let text = std::fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", file.display()));
+            for (line_idx, line) in text.lines().enumerate() {
+                for &needle in &forbidden {
+                    if !line.contains(needle) {
+                        continue;
+                    }
+                    // Explicitly allow backwards-compatible CLI flag `alias = "no-varena"` in src/bin/*.rs only.
+                    if is_bin && needle == "varena" && line.contains("alias = \"no-varena\"") {
+                        continue;
+                    }
+                    panic!(
+                        "strassen v1 boundary violation: forbidden token `{needle}` found at {}:{}: {}",
+                        file.display(),
+                        line_idx + 1,
+                        line.trim()
+                    );
+                }
+            }
+        }
+    }
+
+    assert!(
+        checked_crates >= 5,
+        "expected at least 5 flagship model crates under crates/models/, found {checked_crates}"
+    );
+    assert!(checked_files >= 10);
+}
