@@ -13,7 +13,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use executor_api::{
     Binding, Command, Frame, Invoke, Json, Load, PrepareRequest, RESULT_DOCUMENT, Start,
@@ -38,6 +40,19 @@ pub const ENV_COZY_LLAMA_MODEL_STORE: &str = "COZY_LLAMA_MODEL_STORE";
 /// Optional environment variable specifying the checkpoint component name (e.g. `"text_encoder"`)
 /// passed in `Binding.components` to `cozy-llama`.
 pub const ENV_COZY_LLAMA_MODEL_COMPONENT: &str = "COZY_LLAMA_MODEL_COMPONENT";
+/// Environment variable overriding the native `cozy-llama` / `cozy-llm` companion binary path.
+pub const ENV_COZY_NATIVE_LLM_BIN: &str = "COZY_NATIVE_LLM_BIN";
+
+/// Default maximum wait for an auto-spawned companion `cozy-llama` process to open its IPC socket.
+const DEFAULT_AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum length (bytes) for an auto-spawned Unix domain socket path (`SUN_LEN` is 104 on macOS).
+#[cfg(unix)]
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 90;
+
+#[cfg(windows)]
+const COMPANION_BIN_NAMES: &[&str] = &["cozy-llama.exe", "cozy-llm.exe"];
+#[cfg(not(windows))]
+const COMPANION_BIN_NAMES: &[&str] = &["cozy-llama", "cozy-llm"];
 
 /// Canonical MiniMax-H3 Qwen3-VL target layer (`l_out-49`, i.e., `outputs.hidden_states[50]`,
 /// pre-final-norm `[1, S, 5120]`).
@@ -78,6 +93,16 @@ pub struct LlmClientConfig {
     /// Explicit opt-in for synthetic deterministic embeddings in CPU smoke/test runs.
     /// Defaults to `false` so production NEVER silently falls back to fake random embeddings.
     pub allow_synthetic_fallback: bool,
+    /// When `endpoint` is `None` and no precomputed hidden-state file is configured, lazily spawn
+    /// a companion `cozy-llama` child process owned by [`CozyLlamaClient`] and cleaned up on `Drop`.
+    ///
+    /// Defaults to `false` in [`LlmClientConfig::default`] (preserving strict unit-test missing-
+    /// endpoint refusal) and `true` in [`LlmClientConfig::from_env`] / live `ServerConfig::default`.
+    pub auto_spawn: bool,
+    /// Optional explicit path to the companion `cozy-llama` binary for `auto_spawn`.
+    pub companion_bin: Option<PathBuf>,
+    /// Optional working root directory passed as `--root <DIR>` to an auto-spawned `cozy-llama`.
+    pub companion_root: Option<PathBuf>,
     /// Maximum allowed hidden-state spool artifact bytes.
     pub max_output_bytes: u64,
     /// Optional explicit directory under which temporary IPC spool subdirectories are created.
@@ -95,6 +120,9 @@ impl Default for LlmClientConfig {
             model_component: None,
             precomputed_safetensors: None,
             allow_synthetic_fallback: false,
+            auto_spawn: false,
+            companion_bin: None,
+            companion_root: None,
             max_output_bytes: DEFAULT_LLM_MAX_OUTPUT_BYTES,
             spool_root: None,
         }
@@ -104,7 +132,8 @@ impl Default for LlmClientConfig {
 impl LlmClientConfig {
     /// Construct configuration populated from process environment variables (`COZY_LLAMA_SOCKET` /
     /// `COZY_LLM_SOCKET`, `COZY_PRECOMPUTED_HIDDEN_STATES`, `COZY_LLAMA_MODEL_SNAPSHOT`,
-    /// `COZY_LLAMA_MODEL_STORE`, and `COZY_LLAMA_MODEL_COMPONENT`).
+    /// `COZY_LLAMA_MODEL_STORE`, and `COZY_LLAMA_MODEL_COMPONENT`), with `auto_spawn` enabled for
+    /// live zero-Python runtime pods.
     pub fn from_env() -> Self {
         let endpoint = std::env::var_os(ENV_COZY_LLAMA_SOCKET)
             .or_else(|| std::env::var_os(ENV_COZY_LLM_SOCKET))
@@ -128,6 +157,7 @@ impl LlmClientConfig {
             model_store,
             model_component,
             precomputed_safetensors,
+            auto_spawn: true,
             ..Self::default()
         }
     }
@@ -147,6 +177,9 @@ impl LlmClientConfig {
                 .clone()
                 .or(env_cfg.precomputed_safetensors),
             allow_synthetic_fallback: self.allow_synthetic_fallback,
+            auto_spawn: self.auto_spawn,
+            companion_bin: self.companion_bin.clone().or(env_cfg.companion_bin),
+            companion_root: self.companion_root.clone().or(env_cfg.companion_root),
             max_output_bytes: self.max_output_bytes,
             spool_root: self.spool_root.clone(),
         }
@@ -580,10 +613,60 @@ impl ExtractedHiddenStates {
     }
 }
 
+/// RAII guard owning a lazily auto-spawned companion `cozy-llama` child process and its private
+/// IPC socket directory.
+///
+/// Declared after `stream` in [`CozyLlamaClient`] so dropping the client closes the IPC socket
+/// first (sending clean EOF to `cozy-llama`), allowing graceful exit before escalating to
+/// `kill()` + `wait()` and deleting the private socket directory.
+struct ManagedLlamaProcess {
+    child: Child,
+    socket_dir: PathBuf,
+    #[allow(dead_code)]
+    binary: PathBuf,
+}
+
+impl ManagedLlamaProcess {
+    #[cfg(test)]
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    #[cfg(test)]
+    fn socket_dir(&self) -> &Path {
+        &self.socket_dir
+    }
+}
+
+impl Drop for ManagedLlamaProcess {
+    fn drop(&mut self) {
+        // Give `cozy-llama` a brief window to exit cleanly on socket EOF and release GPU memory.
+        let mut exited = false;
+        for _ in 0..20 {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    exited = true;
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(_) => break,
+            }
+        }
+        if !exited {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        let _ = fs::remove_dir_all(&self.socket_dir);
+    }
+}
+
 /// Persistent `cozy-llama` IPC client over any bidirectional `Read + Write` stream (defaults to
 /// cross-platform `platform::ipc::LocalStream`).
 pub struct CozyLlamaClient<S: Read + Write = LocalStream> {
+    // Field order matters: `stream` MUST drop before `managed_child` so `cozy-llama` receives a
+    // clean EOF before `ManagedLlamaProcess::drop` waits / kills / reaps it.
     stream: S,
+    managed_child: Option<ManagedLlamaProcess>,
     devices: String,
     construction: String,
     max_output_bytes: u64,
@@ -597,19 +680,26 @@ pub struct CozyLlamaClient<S: Read + Write = LocalStream> {
 
 impl CozyLlamaClient<LocalStream> {
     /// Dial a running `cozy-llama` IPC listener (Unix domain socket on Linux/macOS, Windows Named
-    /// Pipe on Windows) and perform the `Hello -> Start -> [Load]` handshake.
+    /// Pipe on Windows) — or lazily spawn a managed companion `cozy-llama` child process when
+    /// `config.endpoint` is `None` and `config.auto_spawn` is enabled — and perform the
+    /// `Hello -> Start -> [Load]` handshake.
     pub fn connect(config: &LlmClientConfig) -> Result<Self> {
-        let endpoint = config.endpoint.as_deref().ok_or_else(|| {
-            Error::Config(format!(
+        let (stream, managed_child) = if let Some(endpoint) = config.endpoint.as_deref() {
+            let stream = connect_local_stream(endpoint).map_err(|e| {
+                Error::Config(format!(
+                    "failed to connect to cozy-llama IPC endpoint {}: {e}",
+                    endpoint.display()
+                ))
+            })?;
+            (stream, None)
+        } else if config.auto_spawn {
+            let (stream, managed) = spawn_companion_llama(config)?;
+            (stream, Some(managed))
+        } else {
+            return Err(Error::Config(format!(
                 "cozy-llama IPC endpoint is not configured (set `{ENV_COZY_LLAMA_SOCKET}`, `--llm-socket`, or `precomputed_safetensors`; silent fallback to random embeddings is refused)"
-            ))
-        })?;
-        let stream = connect_local_stream(endpoint).map_err(|e| {
-            Error::Config(format!(
-                "failed to connect to cozy-llama IPC endpoint {}: {e}",
-                endpoint.display()
-            ))
-        })?;
+            )));
+        };
         let mut client = Self::from_stream_with_devices(
             stream,
             config.devices.clone(),
@@ -617,6 +707,7 @@ impl CozyLlamaClient<LocalStream> {
             config.max_output_bytes,
             config.spool_root.clone(),
         );
+        client.managed_child = managed_child;
         client.handshake(
             config.model_snapshot.as_deref(),
             config.model_store.as_deref(),
@@ -719,6 +810,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
     ) -> Self {
         Self {
             stream,
+            managed_child: None,
             devices: devices.into(),
             construction: construction.into(),
             max_output_bytes,
@@ -1033,7 +1125,7 @@ pub fn resolve_minimax_h3_hidden_states_cached(
     if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
         return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
     }
-    if eff.endpoint.is_some() {
+    if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::minimax_h3_qwen3_vl(
             prompt,
             mode,
@@ -1094,7 +1186,7 @@ pub fn resolve_flux2_text_embeds_cached(
         let raw = load_precomputed_hidden_states(path, Some(profile.hidden_dim()))?;
         return raw.fit_seq_len(profile.target_seq_len());
     }
-    if eff.endpoint.is_some() {
+    if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::flux2(prompt, profile);
         let raw = match client_cache {
             Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query)?,
@@ -1153,7 +1245,7 @@ pub fn resolve_qwen_image_2_hidden_states_cached(
     if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
         return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
     }
-    if eff.endpoint.is_some() {
+    if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::qwen_image_2(
             prompt,
             references,
@@ -1220,7 +1312,7 @@ pub fn resolve_ltx25_gemma_hidden_states_cached(
     if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
         return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
     }
-    if eff.endpoint.is_some() {
+    if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::ltx25_gemma(
             prompt,
             num_transformer_layers,
@@ -1283,7 +1375,7 @@ pub fn resolve_minimax_h3_image_hidden_states_cached(
     if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
         return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
     }
-    if eff.endpoint.is_some() {
+    if eff.endpoint.is_some() || eff.auto_spawn {
         let query = LlmHiddenStateQuery::minimax_h3_image_qwen3_vl(
             prompt,
             references,
@@ -1770,6 +1862,331 @@ fn connect_local_stream(endpoint: &Path) -> io::Result<LocalStream> {
     {
         LocalStream::connect(endpoint).map_err(io::Error::from)
     }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn home_directory() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+/// Locate the companion `cozy-llama` (or `cozy-llm` alias) binary using explicit inputs for
+/// deterministic testing.
+///
+/// Search order:
+/// 1. `explicit_bin` (`LlmClientConfig::companion_bin`),
+/// 2. `env_bin` (`COZY_NATIVE_LLM_BIN`),
+/// 3. sibling `cozy-llama` -> sibling `cozy-llm` next to `current_exe()`,
+/// 4. `~/.cozy/bin/cozy-llama` -> `~/.cozy/bin/cozy-llm`.
+pub(crate) fn discover_companion_llama_binary_with(
+    explicit_bin: Option<&Path>,
+    env_bin: Option<&Path>,
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    bin_names: &[&str],
+) -> Result<PathBuf> {
+    if let Some(p) = explicit_bin {
+        if p.as_os_str().is_empty() || !is_executable_file(p) {
+            return Err(Error::Config(format!(
+                "configured companion cozy-llama binary {} does not exist or is not executable; refusing silent fallback to random embeddings",
+                p.display()
+            )));
+        }
+        return Ok(p.to_path_buf());
+    }
+
+    if let Some(p) = env_bin {
+        if p.as_os_str().is_empty() || !is_executable_file(p) {
+            return Err(Error::Config(format!(
+                "{ENV_COZY_NATIVE_LLM_BIN} points to {}, which does not exist or is not executable; refusing silent fallback to random embeddings",
+                p.display()
+            )));
+        }
+        return Ok(p.to_path_buf());
+    }
+
+    let mut searched = Vec::new();
+    if let Some(dir) = exe_dir {
+        for &name in bin_names {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Ok(candidate);
+            }
+            searched.push(candidate);
+        }
+    }
+    if let Some(home) = home_dir {
+        let bin_dir = home.join(".cozy").join("bin");
+        for &name in bin_names {
+            let candidate = bin_dir.join(name);
+            if is_executable_file(&candidate) {
+                return Ok(candidate);
+            }
+            searched.push(candidate);
+        }
+    }
+
+    let searched_list = if searched.is_empty() {
+        "<none>".to_owned()
+    } else {
+        searched
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Err(Error::Config(format!(
+        "failed to locate companion `cozy-llama` binary for auto-spawn (checked `{ENV_COZY_NATIVE_LLM_BIN}` and [{searched_list}]); set `{ENV_COZY_LLAMA_SOCKET}`, `--llm-socket`, or `{ENV_COZY_NATIVE_LLM_BIN}` — refusing silent fallback to random embeddings"
+    )))
+}
+
+fn discover_companion_llama_binary(config: &LlmClientConfig) -> Result<PathBuf> {
+    let env_bin = std::env::var_os(ENV_COZY_NATIVE_LLM_BIN)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let home_dir = home_directory();
+    discover_companion_llama_binary_with(
+        config.companion_bin.as_deref(),
+        env_bin.as_deref(),
+        exe_dir.as_deref(),
+        home_dir.as_deref(),
+        COMPANION_BIN_NAMES,
+    )
+}
+
+/// Allocate an exclusively-owned, user-private (`0o700` on Unix) temporary directory and a short
+/// IPC socket path (`cozy-llama-<pid>-<seq>.sock`, kept `< 90` bytes on Unix for macOS `SUN_LEN`).
+fn create_companion_socket_dir(spool_root: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
+    let pid = std::process::id();
+    let temp_dir = std::env::temp_dir();
+
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Some(root) = spool_root
+        && !root.as_os_str().is_empty()
+    {
+        if let Ok(meta) = fs::symlink_metadata(root)
+            && meta.file_type().is_symlink()
+        {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing symlinked spool_root {}", root.display()),
+            )));
+        }
+        bases.push(root.to_path_buf());
+    }
+    bases.push(temp_dir);
+    #[cfg(unix)]
+    {
+        let slash_tmp = PathBuf::from("/tmp");
+        if !bases.contains(&slash_tmp) {
+            bases.push(slash_tmp);
+        }
+    }
+
+    for _ in 0..32 {
+        let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir_name = format!("cll-{pid}-{seq}");
+        let sock_name = format!("cozy-llama-{pid}-{seq}.sock");
+
+        let selected_base = bases.iter().find(|base| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let candidate = base.join(&dir_name).join(&sock_name);
+                candidate.as_os_str().as_bytes().len() < MAX_UNIX_SOCKET_PATH_BYTES
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = base;
+                true
+            }
+        });
+
+        let Some(base) = selected_base else {
+            return Err(Error::Config(
+                "failed to find a temporary directory producing a Unix socket path < 90 bytes for companion cozy-llama".into(),
+            ));
+        };
+
+        if let Err(err) = fs::create_dir_all(base) {
+            return Err(Error::Io(err));
+        }
+        let socket_dir = base.join(&dir_name);
+        match fs::create_dir(&socket_dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700));
+                }
+                let socket_path = socket_dir.join(&sock_name);
+                return Ok((socket_dir, socket_path));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+
+    Err(Error::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to exclusively allocate temporary companion cozy-llama socket directory after 32 attempts",
+    )))
+}
+
+fn read_stderr_excerpt(stderr_path: &Path) -> String {
+    const MAX_EXCERPT_BYTES: u64 = 4096;
+    let Ok(bytes) = read_file_no_symlink_bounded(stderr_path, MAX_EXCERPT_BYTES) else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("; stderr: {trimmed}")
+    }
+}
+
+fn spawn_companion_llama(config: &LlmClientConfig) -> Result<(LocalStream, ManagedLlamaProcess)> {
+    let bin = discover_companion_llama_binary(config)?;
+    spawn_companion_llama_with(
+        &bin,
+        config.companion_root.as_deref(),
+        config.spool_root.as_deref(),
+        DEFAULT_AUTO_SPAWN_TIMEOUT,
+    )
+}
+
+fn spawn_companion_llama_with(
+    bin: &Path,
+    root_override: Option<&Path>,
+    spool_root: Option<&Path>,
+    startup_timeout: Duration,
+) -> Result<(LocalStream, ManagedLlamaProcess)> {
+    let (socket_dir, socket_path) = create_companion_socket_dir(spool_root)?;
+    let cleanup_guard = ScopedSpoolDir {
+        path: socket_dir.clone(),
+    };
+
+    let root_dir = root_override
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::var_os("COZY_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| spool_root.map(Path::to_path_buf))
+        .unwrap_or_else(|| socket_dir.clone());
+
+    let stderr_path = socket_dir.join("stderr.log");
+    let stderr_stdio = fs::File::create(&stderr_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
+    tracing::info!(
+        bin = %bin.display(),
+        socket = %socket_path.display(),
+        root = %root_dir.display(),
+        "lazily spawning companion cozy-llama process"
+    );
+
+    let mut cmd = ProcessCommand::new(bin);
+    cmd.arg("--listen")
+        .arg(&socket_path)
+        .arg("--root")
+        .arg(&root_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr_stdio);
+
+    let child = cmd.spawn().map_err(|err| {
+        Error::Config(format!(
+            "failed to spawn companion cozy-llama ({}): {err}",
+            bin.display()
+        ))
+    })?;
+
+    // Transfer ownership of `socket_dir` from `cleanup_guard` into `ManagedLlamaProcess` so any
+    // failure during readiness wait or handshake kills + reaps the child and deletes `socket_dir`.
+    std::mem::forget(cleanup_guard);
+    let mut managed = ManagedLlamaProcess {
+        child,
+        socket_dir,
+        binary: bin.to_path_buf(),
+    };
+
+    let deadline = Instant::now() + startup_timeout;
+    let stream = loop {
+        let last_connect_err = match connect_local_stream(&socket_path) {
+            Ok(stream) => break stream,
+            Err(err) => err,
+        };
+        match managed.child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr_excerpt = read_stderr_excerpt(&stderr_path);
+                drop(managed);
+                return Err(Error::Config(format!(
+                    "companion cozy-llama ({}) exited early with {status} before opening IPC socket {}{}",
+                    bin.display(),
+                    socket_path.display(),
+                    stderr_excerpt,
+                )));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                drop(managed);
+                return Err(Error::Config(format!(
+                    "failed to poll companion cozy-llama ({}): {err}",
+                    bin.display()
+                )));
+            }
+        }
+        if Instant::now() >= deadline {
+            let stderr_excerpt = read_stderr_excerpt(&stderr_path);
+            drop(managed);
+            return Err(Error::Config(format!(
+                "timed out after {}s waiting for companion cozy-llama ({}) to listen on {} (last connect error: {last_connect_err}){}",
+                startup_timeout.as_secs(),
+                bin.display(),
+                socket_path.display(),
+                stderr_excerpt,
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    Ok((stream, managed))
 }
 
 /// Self-cleaning temporary spool directory for one `cozy-llama` `Invoke` exchange.
@@ -2583,5 +3000,259 @@ pub(crate) mod tests {
         assert_eq!(seen_loads[1], ("c-flux2".into(), "cuda:0".into(), "sha256:2222".into(), vec!["text_encoder".into()]));
         assert_eq!(seen_loads[2], ("c-flux2".into(), "cuda:0".into(), "sha256:3333".into(), vec!["text_encoder_2".into()]));
         assert_eq!(seen_loads[3], ("c-flux2".into(), "cuda:1".into(), "sha256:3333".into(), vec!["text_encoder_2".into()]));
+    }
+
+    fn make_fake_exec(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn companion_llama_binary_discovery_prefers_env_then_cozy_llama_over_cozy_llm_and_refuses_missing()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let exe_dir = dir.path().join("bin");
+        let home_dir = dir.path().join("home");
+        let names = &["cozy-llama", "cozy-llm"];
+
+        // 1. Nothing installed -> loud refusal naming COZY_NATIVE_LLM_BIN and every searched path.
+        let err = discover_companion_llama_binary_with(
+            None,
+            None,
+            Some(&exe_dir),
+            Some(&home_dir),
+            names,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(ENV_COZY_NATIVE_LLM_BIN), "msg={msg}");
+        assert!(msg.contains("cozy-llama"), "msg={msg}");
+        assert!(msg.contains("cozy-llm"), "msg={msg}");
+        assert!(msg.contains("refusing silent fallback"), "msg={msg}");
+
+        // 2. ~/.cozy/bin/cozy-llm found when it is the only binary.
+        let home_llm = home_dir.join(".cozy").join("bin").join("cozy-llm");
+        make_fake_exec(&home_llm, "#!/bin/sh\n");
+        assert_eq!(
+            discover_companion_llama_binary_with(
+                None,
+                None,
+                Some(&exe_dir),
+                Some(&home_dir),
+                names,
+            )
+            .unwrap(),
+            home_llm
+        );
+
+        // 3. ~/.cozy/bin/cozy-llama takes precedence over ~/.cozy/bin/cozy-llm.
+        let home_llama = home_dir.join(".cozy").join("bin").join("cozy-llama");
+        make_fake_exec(&home_llama, "#!/bin/sh\n");
+        assert_eq!(
+            discover_companion_llama_binary_with(
+                None,
+                None,
+                Some(&exe_dir),
+                Some(&home_dir),
+                names,
+            )
+            .unwrap(),
+            home_llama
+        );
+
+        // 4. Sibling cozy-llm next to current_exe() takes precedence over ~/.cozy/bin/cozy-llama.
+        let sib_llm = exe_dir.join("cozy-llm");
+        make_fake_exec(&sib_llm, "#!/bin/sh\n");
+        assert_eq!(
+            discover_companion_llama_binary_with(
+                None,
+                None,
+                Some(&exe_dir),
+                Some(&home_dir),
+                names,
+            )
+            .unwrap(),
+            sib_llm
+        );
+
+        // 5. Sibling cozy-llama takes precedence over sibling cozy-llm.
+        let sib_llama = exe_dir.join("cozy-llama");
+        make_fake_exec(&sib_llama, "#!/bin/sh\n");
+        assert_eq!(
+            discover_companion_llama_binary_with(
+                None,
+                None,
+                Some(&exe_dir),
+                Some(&home_dir),
+                names,
+            )
+            .unwrap(),
+            sib_llama
+        );
+
+        // 6. COZY_NATIVE_LLM_BIN overrides sibling; invalid COZY_NATIVE_LLM_BIN fails loudly!
+        let missing_env = dir.path().join("does-not-exist");
+        let env_err = discover_companion_llama_binary_with(
+            None,
+            Some(&missing_env),
+            Some(&exe_dir),
+            Some(&home_dir),
+            names,
+        )
+        .unwrap_err();
+        assert!(env_err.to_string().contains(ENV_COZY_NATIVE_LLM_BIN));
+
+        let env_bin = dir.path().join("custom-llama");
+        make_fake_exec(&env_bin, "#!/bin/sh\n");
+        assert_eq!(
+            discover_companion_llama_binary_with(
+                None,
+                Some(&env_bin),
+                Some(&exe_dir),
+                Some(&home_dir),
+                names,
+            )
+            .unwrap(),
+            env_bin
+        );
+
+        // 7. Explicit config.companion_bin overrides COZY_NATIVE_LLM_BIN.
+        let explicit_bin = dir.path().join("explicit-llama");
+        make_fake_exec(&explicit_bin, "#!/bin/sh\n");
+        assert_eq!(
+            discover_companion_llama_binary_with(
+                Some(&explicit_bin),
+                Some(&env_bin),
+                Some(&exe_dir),
+                Some(&home_dir),
+                names,
+            )
+            .unwrap(),
+            explicit_bin
+        );
+    }
+
+    #[test]
+    fn companion_socket_dir_keeps_unix_path_short_even_with_long_spool_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let long_spool = dir
+            .path()
+            .join("a_very_long_directory_segment_that_would_overflow_macos_sun_len_limit_1234567890");
+        fs::create_dir_all(&long_spool).unwrap();
+
+        let (socket_dir, socket_path) = create_companion_socket_dir(Some(&long_spool)).unwrap();
+        let _cleanup = ScopedSpoolDir {
+            path: socket_dir.clone(),
+        };
+        assert!(socket_dir.is_dir());
+        assert!(
+            socket_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("cozy-llama-")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(
+                socket_path.as_os_str().as_bytes().len() < MAX_UNIX_SOCKET_PATH_BYTES,
+                "socket path too long ({} B): {}",
+                socket_path.as_os_str().as_bytes().len(),
+                socket_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn auto_spawn_defaults_false_in_default_and_true_in_from_env() {
+        assert!(!LlmClientConfig::default().auto_spawn);
+        assert!(!LlmClientConfig::default().with_env_defaults().auto_spawn);
+        assert!(LlmClientConfig::from_env().auto_spawn);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn companion_auto_spawn_fails_fast_on_early_exit_and_cleans_up_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Early exit fails fast with exit status & stderr and removes its temp socket dir.
+        let fail_script = dir.path().join("mock-fail-llama");
+        make_fake_exec(
+            &fail_script,
+            "#!/bin/sh\necho 'simulated startup error' >&2\nexit 17\n",
+        );
+        let t0 = Instant::now();
+        let err = spawn_companion_llama_with(
+            &fail_script,
+            Some(dir.path()),
+            Some(dir.path()),
+            Duration::from_secs(10),
+        )
+        .err()
+        .expect("early-exiting mock must fail");
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "early exit should fail fast, took {:?}",
+            t0.elapsed()
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("exited early"), "msg={msg}");
+        assert!(msg.contains("simulated startup error"), "msg={msg}");
+
+        // 2. Auto-spawn config with missing explicit companion binary fails loudly without fallback.
+        let missing_cfg = LlmClientConfig {
+            auto_spawn: true,
+            companion_bin: Some(dir.path().join("nonexistent-cozy-llama")),
+            ..LlmClientConfig::default()
+        };
+        let err = CozyLlamaClient::connect(&missing_cfg)
+            .err()
+            .expect("missing companion_bin must fail loudly");
+        assert!(err.to_string().contains("refusing silent fallback"));
+
+        // 3. ManagedLlamaProcess Drop kills + reaps a long-lived child and deletes its socket dir.
+        let sleep_script = dir.path().join("mock-sleep-llama");
+        make_fake_exec(&sleep_script, "#!/bin/sh\nexec sleep 60\n");
+        let sock_dir = dir.path().join("managed-sock-dir");
+        fs::create_dir_all(&sock_dir).unwrap();
+        let child = ProcessCommand::new(&sleep_script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let managed = ManagedLlamaProcess {
+            child,
+            socket_dir: sock_dir.clone(),
+            binary: sleep_script,
+        };
+        let pid = managed.id();
+        assert!(managed.socket_dir().is_dir());
+        drop(managed);
+
+        assert!(
+            !sock_dir.exists(),
+            "ManagedLlamaProcess::drop must delete temporary socket directory"
+        );
+        // Verify child was killed & reaped (no live process with `pid`).
+        #[cfg(target_os = "linux")]
+        {
+            let proc_stat = PathBuf::from(format!("/proc/{pid}/stat"));
+            if let Ok(stat) = fs::read_to_string(&proc_stat) {
+                assert!(
+                    stat.contains(") Z "),
+                    "child pid {pid} should be gone/dead after ManagedLlamaProcess::drop, got: {stat}"
+                );
+            }
+        }
+        let _ = pid;
     }
 }

@@ -73,6 +73,10 @@ pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 pub struct ServerConfig {
     pub default_vram_bytes: u64,
     pub target_arch: SmArch,
+    /// `true` only when the operator explicitly passed `--arch <SM>` on the CLI. When `false`,
+    /// live CUDA workers query `CudaBlockGraphRuntime::query_device_sm_code` and auto-select the
+    /// live GPU's SM architecture before locating the Strassen kernel sidecar.
+    pub target_arch_explicit: bool,
     pub transport_challenge: String,
     pub root: Option<PathBuf>,
     pub sidecar_path: Option<PathBuf>,
@@ -91,11 +95,15 @@ impl Default for ServerConfig {
         Self {
             default_vram_bytes: DEFAULT_VRAM_BUDGET_BYTES,
             target_arch: SmArch::Sm120,
+            target_arch_explicit: false,
             transport_challenge: String::new(),
             root: None,
             sidecar_path: None,
             cpu_smoke_mode: false,
-            llm_client: LlmClientConfig::default(),
+            llm_client: LlmClientConfig {
+                auto_spawn: true,
+                ..LlmClientConfig::default()
+            },
         }
     }
 }
@@ -279,7 +287,10 @@ pub struct ExecutorSession {
 }
 
 impl ExecutorSession {
-    pub fn new(config: ServerConfig) -> Self {
+    pub fn new(mut config: ServerConfig) -> Self {
+        if config.llm_client.companion_root.is_none() {
+            config.llm_client.companion_root = config.root.clone();
+        }
         let vram_budget_bytes = config.default_vram_bytes;
         Self {
             config,
@@ -380,6 +391,7 @@ impl ExecutorSession {
         if self.config.llm_client.devices.is_empty() && !self.devices.is_empty() {
             self.config.llm_client.devices = self.devices.clone();
         }
+        self.refresh_live_target_arch();
         self.application = start.application;
         if !start.package_interface.as_os_str().is_empty()
             && let Ok(raw) = fs::read_to_string(&start.package_interface)
@@ -434,6 +446,7 @@ impl ExecutorSession {
             if self.config.llm_client.devices.is_empty() {
                 self.config.llm_client.devices = self.devices.clone();
             }
+            self.refresh_live_target_arch();
         }
         if self.constructions.contains_key(&load.construction) {
             return Frame {
@@ -1344,6 +1357,7 @@ impl ExecutorSession {
         let cpu_smoke_mode = self.config.cpu_smoke_mode;
         let sidecar_override = self.config.sidecar_path.clone();
         let target_arch = self.config.target_arch;
+        let target_arch_explicit = self.config.target_arch_explicit;
         let llm_client_cfg = self.config.llm_client.clone();
         let llm_cache = &mut self.llm_client_cache;
 
@@ -1421,6 +1435,7 @@ impl ExecutorSession {
                     &devices,
                     vram_budget_bytes,
                     target_arch,
+                    target_arch_explicit,
                     sidecar_override.as_deref(),
                     &orbit_req,
                     &llm_client_cfg,
@@ -1488,6 +1503,7 @@ impl ExecutorSession {
             let h3_res = if cpu_smoke_mode {
                 let mut smoke_llm = llm_client_cfg.clone();
                 if smoke_llm.endpoint.is_none() && smoke_llm.precomputed_safetensors.is_none() {
+                    smoke_llm.auto_spawn = false;
                     smoke_llm.allow_synthetic_fallback = true;
                 }
                 run_minimax_h3_synthetic_pipeline(
@@ -1507,6 +1523,7 @@ impl ExecutorSession {
                     &devices,
                     vram_budget_bytes,
                     target_arch,
+                    target_arch_explicit,
                     sidecar_override.as_deref(),
                     &h3_req,
                     &llm_client_cfg,
@@ -1577,6 +1594,7 @@ impl ExecutorSession {
             let ltx_res = if cpu_smoke_mode {
                 let mut smoke_llm = llm_client_cfg.clone();
                 if smoke_llm.endpoint.is_none() && smoke_llm.precomputed_safetensors.is_none() {
+                    smoke_llm.auto_spawn = false;
                     smoke_llm.allow_synthetic_fallback = true;
                 }
                 run_ltx25_synthetic_pipeline(
@@ -1596,6 +1614,7 @@ impl ExecutorSession {
                     &devices,
                     vram_budget_bytes,
                     target_arch,
+                    target_arch_explicit,
                     sidecar_override.as_deref(),
                     &ltx_req,
                     &llm_client_cfg,
@@ -1663,6 +1682,7 @@ impl ExecutorSession {
                     &devices,
                     vram_budget_bytes,
                     target_arch,
+                    target_arch_explicit,
                     sidecar_override.as_deref(),
                     &dat2_req,
                     &cancel_flag,
@@ -1726,6 +1746,7 @@ impl ExecutorSession {
                     &devices,
                     vram_budget_bytes,
                     target_arch,
+                    target_arch_explicit,
                     sidecar_override.as_deref(),
                     &biref_req,
                     &cancel_flag,
@@ -1898,6 +1919,7 @@ impl ExecutorSession {
                 &devices,
                 vram_budget_bytes,
                 target_arch,
+                target_arch_explicit,
                 sidecar_override.as_deref(),
                 &params,
                 &sdxl_extras,
@@ -2002,6 +2024,27 @@ impl ExecutorSession {
             }
         }
         OutputSchema::List("images".into())
+    }
+
+    /// Opportunistically update `self.config.target_arch` from the live CUDA device when
+    /// `--arch` was not explicitly passed and we are not in CPU smoke mode. Never fails `Start`
+    /// or `Load` on hosts without a GPU; `probe_cuda_runtime_ready` performs the authoritative
+    /// live SM query before every GPU invoke.
+    fn refresh_live_target_arch(&mut self) {
+        #[cfg(feature = "cuda")]
+        if !self.config.cpu_smoke_mode
+            && !self.config.target_arch_explicit
+            && !self.devices.trim().is_empty()
+        {
+            let device_ordinal = parse_first_cuda_device(&self.devices);
+            if let Ok(sm_code) =
+                strassen::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(device_ordinal)
+                && let Ok(live_arch) =
+                    resolve_live_sm_arch(sm_code, self.config.target_arch, false)
+            {
+                self.config.target_arch = live_arch;
+            }
+        }
     }
 }
 
@@ -2191,11 +2234,53 @@ fn finalize_spool_result(
     }
 }
 
+/// Map a live CUDA compute capability (`major * 10 + minor`) to an [`SmArch`].
+///
+/// When `arch_explicit` is `false` (the default when `--arch` was omitted), the live GPU's SM
+/// architecture is ALWAYS selected (80/86/89/90/100/103/120/121 -> [`SmArch`]). When
+/// `arch_explicit` is `true`, the explicit `--arch` is honored and a warning is logged if it
+/// differs from the live device's compute capability.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn resolve_live_sm_arch(
+    live_sm_code: u32,
+    configured_arch: SmArch,
+    arch_explicit: bool,
+) -> std::result::Result<SmArch, String> {
+    let detected = SmArch::from_sm_code(live_sm_code);
+    if arch_explicit {
+        match detected {
+            Some(live_arch) if live_arch != configured_arch => {
+                tracing::warn!(
+                    explicit_arch = ?configured_arch,
+                    live_sm_code,
+                    live_arch = ?live_arch,
+                    "explicit --arch differs from live CUDA device compute capability; honoring explicit --arch"
+                );
+            }
+            None => {
+                tracing::warn!(
+                    explicit_arch = ?configured_arch,
+                    live_sm_code,
+                    "live CUDA device sm_{live_sm_code} is not in SmArch enum; honoring explicit --arch"
+                );
+            }
+            Some(_) => {}
+        }
+        return Ok(configured_arch);
+    }
+    detected.ok_or_else(|| {
+        format!(
+            "unsupported live CUDA compute capability sm_{live_sm_code}; supported targets: sm80, sm86, sm89, sm90, sm100, sm103, sm120, sm121 (or pass explicit --arch)"
+        )
+    })
+}
+
 #[cfg(feature = "cuda")]
 fn probe_cuda_runtime_ready(
     loaded: &LoadedConstruction,
     devices: &str,
     target_arch: SmArch,
+    target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
 ) -> std::result::Result<(i32, PathBuf), InvokeError> {
     let variant_name = loaded.variant_name();
@@ -2207,18 +2292,29 @@ fn probe_cuda_runtime_ready(
         )));
     }
     let device_ordinal = parse_first_cuda_device(devices);
-    let Some(sidecar_path) = discover_sidecar_path(sidecar_override, target_arch) else {
+    let live_sm_code = match strassen::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(
+        device_ordinal,
+    ) {
+        Ok(code) => code,
+        Err(err) => {
+            return Err(InvokeError::CudaUnavailable(format!(
+                "cozy-runtime GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) requires live CUDA device {device_ordinal}: {err}",
+            )));
+        }
+    };
+    let live_arch = resolve_live_sm_arch(live_sm_code, target_arch, target_arch_explicit)
+        .map_err(|detail| {
+            InvokeError::CudaUnavailable(format!(
+                "cozy-runtime GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) on CUDA device {device_ordinal}: {detail}",
+            ))
+        })?;
+    let Some(sidecar_path) = discover_sidecar_path(sidecar_override, live_arch) else {
         return Err(InvokeError::CudaUnavailable(format!(
-            "cozy-runtime GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) requires precompiled strassen_kernels sidecar and live CUDA device",
+            "cozy-runtime GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) requires precompiled sidecar `{}` for sm_{} (checked --sidecar, COZY_STRASSEN_SIDECAR, STRASSEN_SIDECAR_PATH, executable dir, /usr/local/lib/cozy/strassen, ~/.cozy/runtime/strassen, COZY_KERNEL_CACHE)",
+            live_arch.sidecar_filename(),
+            live_arch.sm_code(),
         )));
     };
-    if let Err(err) =
-        strassen::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(device_ordinal)
-    {
-        return Err(InvokeError::CudaUnavailable(format!(
-            "cozy-runtime GPU invoke for {variant_name} ({block_count} blocks, {verified_peak} B peak VRAM verified) requires live CUDA device {device_ordinal}: {err}",
-        )));
-    }
     Ok((device_ordinal, sidecar_path))
 }
 
@@ -2230,6 +2326,7 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
     _devices: &str,
     _vram_budget_bytes: u64,
     _target_arch: SmArch,
+    _target_arch_explicit: bool,
     _sidecar_override: Option<&Path>,
     _req: &MinimaxH3Request,
     _llm_cfg: &LlmClientConfig,
@@ -2253,6 +2350,7 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
     devices: &str,
     vram_budget_bytes: u64,
     target_arch: SmArch,
+    target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
     req: &MinimaxH3Request,
     llm_cfg: &LlmClientConfig,
@@ -2261,8 +2359,13 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> std::result::Result<crate::minimax_h3_app::MinimaxH3Output, InvokeError> {
-    let (device_ordinal, sidecar_path) =
-        probe_cuda_runtime_ready(loaded, devices, target_arch, sidecar_override)?;
+    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
+        loaded,
+        devices,
+        target_arch,
+        target_arch_explicit,
+        sidecar_override,
+    )?;
     let checkpoints = crate::minimax_h3_app::MinimaxH3Checkpoints {
         primary: Some(Arc::clone(&loaded.primary_checkpoint)),
         video_vae: loaded.vae_checkpoint.clone(),
@@ -2295,6 +2398,7 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
     _devices: &str,
     _vram_budget_bytes: u64,
     _target_arch: SmArch,
+    _target_arch_explicit: bool,
     _sidecar_override: Option<&Path>,
     _req: &OrbitRequest,
     _llm_cfg: &LlmClientConfig,
@@ -2317,6 +2421,7 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
     devices: &str,
     vram_budget_bytes: u64,
     target_arch: SmArch,
+    target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
     req: &OrbitRequest,
     llm_cfg: &LlmClientConfig,
@@ -2325,8 +2430,13 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> std::result::Result<crate::orbit_app::OrbitOutput, InvokeError> {
-    let (device_ordinal, sidecar_path) =
-        probe_cuda_runtime_ready(loaded, devices, target_arch, sidecar_override)?;
+    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
+        loaded,
+        devices,
+        target_arch,
+        target_arch_explicit,
+        sidecar_override,
+    )?;
     let checkpoints = crate::minimax_h3_app::MinimaxH3Checkpoints {
         primary: Some(Arc::clone(&loaded.primary_checkpoint)),
         video_vae: loaded.vae_checkpoint.clone(),
@@ -2358,6 +2468,7 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
     _devices: &str,
     _vram_budget_bytes: u64,
     _target_arch: SmArch,
+    _target_arch_explicit: bool,
     _sidecar_override: Option<&Path>,
     _req: &Ltx25Request,
     _llm_cfg: &LlmClientConfig,
@@ -2381,6 +2492,7 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
     devices: &str,
     vram_budget_bytes: u64,
     target_arch: SmArch,
+    target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
     req: &Ltx25Request,
     llm_cfg: &LlmClientConfig,
@@ -2389,8 +2501,13 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> std::result::Result<crate::ltx25_app::Ltx25Output, InvokeError> {
-    let (device_ordinal, sidecar_path) =
-        probe_cuda_runtime_ready(loaded, devices, target_arch, sidecar_override)?;
+    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
+        loaded,
+        devices,
+        target_arch,
+        target_arch_explicit,
+        sidecar_override,
+    )?;
     let checkpoints = crate::ltx25_app::Ltx25Checkpoints {
         primary: Arc::clone(&loaded.primary_checkpoint),
         connectors: loaded.connectors_checkpoint.clone(),
@@ -2423,6 +2540,7 @@ fn run_upscale_dat2_gpu_dispatch<W: Write>(
     _devices: &str,
     _vram_budget_bytes: u64,
     _target_arch: SmArch,
+    _target_arch_explicit: bool,
     _sidecar_override: Option<&Path>,
     _req: &UpscaleDat2Request,
     _cancel_flag: &AtomicBool,
@@ -2442,13 +2560,19 @@ fn run_upscale_dat2_gpu_dispatch<W: Write>(
     devices: &str,
     vram_budget_bytes: u64,
     target_arch: SmArch,
+    target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
     req: &UpscaleDat2Request,
     cancel_flag: &AtomicBool,
     writer: &mut W,
 ) -> std::result::Result<crate::upscale_dat2_app::UpscaleDat2Output, InvokeError> {
-    let (device_ordinal, sidecar_path) =
-        probe_cuda_runtime_ready(loaded, devices, target_arch, sidecar_override)?;
+    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
+        loaded,
+        devices,
+        target_arch,
+        target_arch_explicit,
+        sidecar_override,
+    )?;
     let ResolvedModel::UpscaleDat2 {
         component_name,
         config,
@@ -2484,6 +2608,7 @@ fn run_birefnet_gpu_dispatch<W: Write>(
     _devices: &str,
     _vram_budget_bytes: u64,
     _target_arch: SmArch,
+    _target_arch_explicit: bool,
     _sidecar_override: Option<&Path>,
     _req: &BiRefNetRequest,
     _cancel_flag: &AtomicBool,
@@ -2503,13 +2628,19 @@ fn run_birefnet_gpu_dispatch<W: Write>(
     devices: &str,
     vram_budget_bytes: u64,
     target_arch: SmArch,
+    target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
     req: &BiRefNetRequest,
     cancel_flag: &AtomicBool,
     writer: &mut W,
 ) -> std::result::Result<crate::birefnet_app::BiRefNetOutput, InvokeError> {
-    let (device_ordinal, sidecar_path) =
-        probe_cuda_runtime_ready(loaded, devices, target_arch, sidecar_override)?;
+    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
+        loaded,
+        devices,
+        target_arch,
+        target_arch_explicit,
+        sidecar_override,
+    )?;
     let ResolvedModel::BiRefNet {
         component_name,
         config,
@@ -2693,6 +2824,7 @@ fn run_gpu_pipeline<W: Write + Send>(
     _devices: &str,
     _vram_budget_bytes: u64,
     _target_arch: SmArch,
+    _target_arch_explicit: bool,
     _sidecar_override: Option<&Path>,
     _params: &GenerationParams,
     _sdxl_extras: &SdxlRequestExtras,
@@ -2719,6 +2851,7 @@ fn run_gpu_pipeline<W: Write + Send>(
     devices: &str,
     vram_budget_bytes: u64,
     target_arch: SmArch,
+    target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
     params: &GenerationParams,
     sdxl_extras: &SdxlRequestExtras,
@@ -2731,8 +2864,13 @@ fn run_gpu_pipeline<W: Write + Send>(
     writer: &mut W,
 ) -> std::result::Result<ExecutionOutcome, InvokeError> {
     let variant_name = loaded.variant_name();
-    let (device_ordinal, sidecar_path) =
-        probe_cuda_runtime_ready(loaded, devices, target_arch, sidecar_override)?;
+    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
+        loaded,
+        devices,
+        target_arch,
+        target_arch_explicit,
+        sidecar_override,
+    )?;
 
     match loaded.family() {
         ModelFamily::Flux2 => {
@@ -2863,28 +3001,91 @@ fn parse_first_cuda_device(devices: &str) -> i32 {
     0
 }
 
-#[cfg(feature = "cuda")]
-fn discover_sidecar_path(override_path: Option<&Path>, arch: SmArch) -> Option<PathBuf> {
-    if let Some(p) = override_path
-        && p.is_file()
-    {
-        return Some(p.to_path_buf());
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn resolve_override_sidecar(path: &Path, arch: SmArch) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
     }
-    if let Some(env_p) = std::env::var_os("COZY_STRASSEN_SIDECAR") {
-        let p = PathBuf::from(env_p);
-        if p.is_file() {
-            return Some(p);
-        }
+    if path.is_file() {
+        return Some(path.to_path_buf());
     }
-    let filename = arch.sidecar_filename();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let candidate = dir.join(&filename);
+    if path.is_dir() {
+        let candidate = path.join(arch.sidecar_filename());
         if candidate.is_file() {
             return Some(candidate);
         }
     }
+    None
+}
+
+/// Deterministic sidecar discovery with explicit inputs (for unit tests without mutating env vars):
+/// 1. `override_path` (`--sidecar`, file or directory),
+/// 2. `cozy_env_override` (`COZY_STRASSEN_SIDECAR`, file or directory),
+/// 3. `strassen::kernels::catalog::sidecar_search_candidates_with` (`STRASSEN_SIDECAR_PATH` as file
+///    or directory, `<exe_dir>`, `<exe_dir>/../lib/cozy/strassen/`, `/usr/local/lib/cozy/strassen/`,
+///    `~/.cozy/runtime/strassen/`, `crates/strassen/kernels/`),
+/// 4. `kernel_cache_dir` (`COZY_KERNEL_CACHE`),
+/// 5. `cwd_dir`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn discover_sidecar_path_with(
+    override_path: Option<&Path>,
+    cozy_env_override: Option<&Path>,
+    strassen_env_override: Option<&Path>,
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    kernel_cache_dir: Option<&Path>,
+    cwd_dir: Option<&Path>,
+    arch: SmArch,
+) -> Option<PathBuf> {
+    if let Some(found) = override_path.and_then(|p| resolve_override_sidecar(p, arch)) {
+        return Some(found);
+    }
+    if let Some(found) = cozy_env_override.and_then(|p| resolve_override_sidecar(p, arch)) {
+        return Some(found);
+    }
+    if let Some(found) = strassen::kernels::catalog::sidecar_search_candidates_with(
+        arch,
+        cfg!(target_os = "windows"),
+        strassen_env_override,
+        exe_dir,
+        home_dir,
+    )
+    .into_iter()
+    .find(|p| p.is_file())
+    {
+        return Some(found);
+    }
+    let filename = arch.sidecar_filename();
+    if let Some(cache) = kernel_cache_dir {
+        let candidate = cache.join(&filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(cwd) = cwd_dir {
+        let candidate = cwd.join(&filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn discover_sidecar_path(override_path: Option<&Path>, arch: SmArch) -> Option<PathBuf> {
+    if let Some(found) = override_path.and_then(|p| resolve_override_sidecar(p, arch)) {
+        return Some(found);
+    }
+    if let Some(env_p) = std::env::var_os("COZY_STRASSEN_SIDECAR")
+        && let Some(found) = resolve_override_sidecar(Path::new(&env_p), arch)
+    {
+        return Some(found);
+    }
+    if let Some(found) = strassen::kernels::catalog::discover_sidecar_path(arch) {
+        return Some(found);
+    }
+    let filename = arch.sidecar_filename();
     if let Some(cache) = std::env::var_os("COZY_KERNEL_CACHE") {
         let candidate = PathBuf::from(cache).join(&filename);
         if candidate.is_file() {
@@ -5906,5 +6107,171 @@ mod tests {
                 Some(&json!({"degrees": 360, "direction": "cw", "loops": true}))
             );
         }
+    }
+
+    #[test]
+    fn resolve_live_sm_arch_auto_detects_all_supported_gpus_and_honors_explicit_override() {
+        // When `--arch` is NOT explicitly passed (`arch_explicit == false`), live GPU SM ALWAYS
+        // overrides the offline `Sm120` default across every supported NVIDIA GPU generation.
+        for (sm_code, expected) in [
+            (80, SmArch::Sm80),
+            (86, SmArch::Sm86),
+            (89, SmArch::Sm89),
+            (90, SmArch::Sm90),
+            (100, SmArch::Sm100),
+            (103, SmArch::Sm103),
+            (120, SmArch::Sm120),
+            (121, SmArch::Sm121),
+        ] {
+            assert_eq!(
+                resolve_live_sm_arch(sm_code, SmArch::Sm120, false).unwrap(),
+                expected,
+                "expected auto-detected {expected:?} for sm_{sm_code}"
+            );
+        }
+
+        // Unsupported live SM fails clearly when `--arch` wasn't explicitly specified.
+        let err = resolve_live_sm_arch(75, SmArch::Sm120, false).unwrap_err();
+        assert!(err.contains("sm_75"), "err={err}");
+
+        // Explicit `--arch` is honored even when live SM differs (logs warning).
+        assert_eq!(
+            resolve_live_sm_arch(90, SmArch::Sm89, true).unwrap(),
+            SmArch::Sm89
+        );
+        assert_eq!(
+            resolve_live_sm_arch(75, SmArch::Sm80, true).unwrap(),
+            SmArch::Sm80
+        );
+    }
+
+    #[test]
+    fn discover_sidecar_path_honors_strassen_sidecar_path_dir_and_file_and_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let strassen_dir = dir.path().join("lib").join("cozy").join("strassen");
+        fs::create_dir_all(&strassen_dir).unwrap();
+
+        // Populate per-SM sidecars in STRASSEN_SIDECAR_PATH directory (like `/usr/local/lib/cozy/strassen`).
+        for arch in [
+            SmArch::Sm80,
+            SmArch::Sm86,
+            SmArch::Sm89,
+            SmArch::Sm90,
+            SmArch::Sm100,
+            SmArch::Sm120,
+        ] {
+            let so_path = strassen_dir.join(arch.sidecar_filename());
+            fs::write(&so_path, b"fake-sidecar").unwrap();
+            let found = discover_sidecar_path_with(
+                None,
+                None,
+                Some(&strassen_dir),
+                None,
+                None,
+                None,
+                None,
+                arch,
+            );
+            assert_eq!(found, Some(so_path), "STRASSEN_SIDECAR_PATH dir lookup for {arch:?}");
+        }
+
+        // STRASSEN_SIDECAR_PATH pointing directly to a file is also honored.
+        let direct_file = dir.path().join("custom_sm90.so");
+        fs::write(&direct_file, b"direct-file").unwrap();
+        assert_eq!(
+            discover_sidecar_path_with(
+                None,
+                None,
+                Some(&direct_file),
+                None,
+                None,
+                None,
+                None,
+                SmArch::Sm90,
+            ),
+            Some(direct_file.clone())
+        );
+
+        // Precedence: explicit `--sidecar` > `COZY_STRASSEN_SIDECAR` > `STRASSEN_SIDECAR_PATH` >
+        // `<exe_dir>` > `<exe_dir>/../lib/cozy/strassen` > `COZY_KERNEL_CACHE`.
+        let cozy_env_file = dir.path().join("cozy_env_sm89.so");
+        fs::write(&cozy_env_file, b"cozy-env").unwrap();
+        assert_eq!(
+            discover_sidecar_path_with(
+                None,
+                Some(&cozy_env_file),
+                Some(&strassen_dir),
+                None,
+                None,
+                None,
+                None,
+                SmArch::Sm89,
+            ),
+            Some(cozy_env_file.clone())
+        );
+
+        let cli_override = dir.path().join("cli_override_sm89.so");
+        fs::write(&cli_override, b"cli-override").unwrap();
+        assert_eq!(
+            discover_sidecar_path_with(
+                Some(&cli_override),
+                Some(&cozy_env_file),
+                Some(&strassen_dir),
+                None,
+                None,
+                None,
+                None,
+                SmArch::Sm89,
+            ),
+            Some(cli_override)
+        );
+
+        // Adjacent `<exe_dir>/../lib/cozy/strassen/` works even when all env vars are unset.
+        let exe_dir = dir.path().join("bin");
+        fs::create_dir_all(&exe_dir).unwrap();
+        assert_eq!(
+            discover_sidecar_path_with(
+                None,
+                None,
+                None,
+                Some(&exe_dir),
+                None,
+                None,
+                None,
+                SmArch::Sm90,
+            ),
+            Some(strassen_dir.join(SmArch::Sm90.sidecar_filename()))
+        );
+
+        // `COZY_KERNEL_CACHE` fallback works when no higher-priority sidecar exists on host.
+        let cache_dir = dir.path().join("kernel-cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let sm103_cache = cache_dir.join(SmArch::Sm103.sidecar_filename());
+        fs::write(&sm103_cache, b"cache-sm103").unwrap();
+        let sys_sm103 = PathBuf::from("/usr/local/lib/cozy/strassen")
+            .join(SmArch::Sm103.sidecar_filename());
+        if !sys_sm103.is_file() {
+            assert_eq!(
+                discover_sidecar_path_with(
+                    None,
+                    None,
+                    None,
+                    Some(&exe_dir),
+                    Some(dir.path()),
+                    Some(&cache_dir),
+                    None,
+                    SmArch::Sm103,
+                ),
+                Some(sm103_cache)
+            );
+        }
+    }
+
+    #[test]
+    fn server_config_default_enables_live_sm_auto_detect_and_lazy_llama_spawn() {
+        let cfg = ServerConfig::default();
+        assert!(!cfg.target_arch_explicit);
+        assert!(cfg.llm_client.auto_spawn);
+        assert!(!cfg.llm_client.allow_synthetic_fallback);
     }
 }

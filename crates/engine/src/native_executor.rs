@@ -278,7 +278,7 @@ impl NativeDiscovery {
                 code: "native_executor_unsupported",
                 detail: format!(
                     "{ENV_BACKEND}=strassen was requested, but package `{package}` is not a natively supported Strassen/LLM family \
-                     (supported: flux-2, sdxl, qwen-image-2, minimax-h3, ltx-2.5, qwen3, cozy-llm, cozy-llama, llm); \
+                     (supported: flux-2, sdxl, qwen-image-2, minimax-h3, minimax-h3-image, orbit, ltx-2.5, upscale-models, upscale-dat2, birefnet, qwen3, cozy-llm, cozy-llama, llm); \
                      use {ENV_BACKEND}=auto for Python fallback or {ENV_STRASSEN_ONLY}=1 on a Strassen-only worker image"
                 ),
             }),
@@ -372,7 +372,7 @@ pub(crate) fn classify_package(package: &str) -> Option<NativeFamily> {
         return None;
     }
 
-    // Native Strassen diffusion / video DiT families (`crates/models/*` + `cozy-runtime`).
+    // Native Strassen diffusion / video DiT / vision families (`crates/models/*` + `cozy-runtime`).
     const STRASSEN_PREFIXES: &[&str] = &[
         "flux-2",
         "flux2",
@@ -381,10 +381,15 @@ pub(crate) fn classify_package(package: &str) -> Option<NativeFamily> {
         "qwen-image-2",
         "qwen-image2",
         "minimax-h3",
+        "minimax-h3-image",
         "minimaxh3",
+        "orbit",
         "ltx-2-5",
         "ltx2-5",
         "ltx25",
+        "upscale-models",
+        "upscale-dat2",
+        "birefnet",
     ];
     if STRASSEN_PREFIXES
         .iter()
@@ -641,9 +646,19 @@ mod tests {
             "cozy-creator/qwen-image-2",
             "cozy-creator/qwen_image_2",
             "cozy-creator/minimax-h3",
+            "cozy-creator/minimax-h3-image",
+            "cozy-creator/minimax_h3_image",
+            "cozy-creator/orbit",
+            "cozy/orbit-loop",
             "cozy-creator/ltx-2.5",
             "cozy-creator/ltx-2-5",
             "ltx-2.5@1.0.0",
+            "cozy-creator/upscale-models",
+            "cozy-creator/upscale_models",
+            "cozy-creator/upscale-dat2",
+            "cozy-creator/upscale_dat2",
+            "cozy-creator/birefnet",
+            "cozy/birefnet-hr",
         ] {
             assert_eq!(
                 classify_package(pkg),
@@ -680,7 +695,12 @@ mod tests {
             "cozy-creator/minimax-h3-tools",
             "cozy-creator/flux-2-utils",
             "cozy-creator/flux.3-klein",
-            "cozy-creator/orbit",
+            "cozy-creator/orbit-tools",
+            "cozy-creator/birefnet-utils",
+            "cozy-creator/upscale-models-tools",
+            "acme/orbital",
+            "acme/upscaler",
+            "acme/birefnetting",
             "acme/llm-eval",
             "acme/chat-llm",
             "acme/pullman",
