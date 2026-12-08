@@ -433,25 +433,46 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install CUDA 13.2 nvcc and cudart headers
+      - name: Install CUDA 13.2 redistrib toolchain (SHA-256 verified)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $CudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2\bin"
-          if (-not (Test-Path (Join-Path $CudaBin "nvcc.exe"))) {
-            $Installer = Join-Path $env:RUNNER_TEMP "cuda_13.2.0_windows_network.exe"
-            $Url = "https://developer.download.nvidia.com/compute/cuda/13.2.0/network_installers/cuda_13.2.0_windows_network.exe"
-            Write-Host "Downloading CUDA 13.2 network installer..."
-            curl.exe -fsSL --retry 5 --retry-all-errors -o $Installer $Url
-            if ($LASTEXITCODE -ne 0) { throw "Failed to download CUDA 13.2 network installer" }
-            $Proc = Start-Process -FilePath $Installer -ArgumentList "-s", "nvcc_13.2", "cudart_13.2", "crt_13.2", "cccl_13.2" -Wait -PassThru
-            if ($Proc.ExitCode -ne 0) { throw "CUDA 13.2 installer exited with code $($Proc.ExitCode)" }
-            Remove-Item -Force $Installer -ErrorAction SilentlyContinue
+          $CudaRoot = Join-Path $env:RUNNER_TEMP "cuda-13.2"
+          New-Item -ItemType Directory -Force -Path $CudaRoot | Out-Null
+          $Base = "https://developer.download.nvidia.com/compute/cuda/redist"
+          $Archives = @(
+            @{ Path = "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.2.51-archive.zip"; Sha256 = "a6bacac79adb923e310eb39f2b86d4d9e756c896d035dfead50c69403eca4661" },
+            @{ Path = "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.2.51-archive.zip"; Sha256 = "906b430b53e6396f7cbaa6874fbe7f9307a184e830b119a4ad3f58dc6e0165c6" },
+            @{ Path = "cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.2.51-archive.zip"; Sha256 = "02892bd6bc7ec832c5fc6fc794491803166ee8455bd87d52976c4b195b76c8e7" },
+            @{ Path = "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-13.2.27-archive.zip"; Sha256 = "fb61bbca384ea9e5722f3b77cfdd635c916f33593d187562510ce14831aa629a" },
+            @{ Path = "libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.2.51-archive.zip"; Sha256 = "ef2a24cf40f9394e2f13df5a8a7315c65325103006a53692cd12b8c48431e372" },
+            @{ Path = "libnvfatbin/windows-x86_64/libnvfatbin-windows-x86_64-13.2.51-archive.zip"; Sha256 = "f566db14bf16c4a0400e2f93378e2adb11cfac63da2cefc34274093326f30b5a" }
+          )
+          foreach ($Item in $Archives) {
+            $ZipPath = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileName($Item.Path))
+            $StageDir = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileNameWithoutExtension($Item.Path))
+            curl.exe -fsSL --retry 5 --retry-all-errors -o $ZipPath "$Base/$($Item.Path)"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download $($Item.Path)" }
+            $Actual = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($Actual -ne $Item.Sha256) { throw "SHA-256 mismatch for $($Item.Path): got $Actual expected $($Item.Sha256)" }
+            if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
+            Expand-Archive -Path $ZipPath -DestinationPath $StageDir -Force
+            $Inner = Get-ChildItem -Path $StageDir -Directory | Select-Object -First 1
+            if (-not $Inner) { throw "Unexpected archive layout in $($Item.Path)" }
+            Copy-Item -Path (Join-Path $Inner.FullName "*") -Destination $CudaRoot -Recurse -Force
+            Remove-Item -Recurse -Force $StageDir, $ZipPath -ErrorAction SilentlyContinue
           }
+          $CudaBin = Join-Path $CudaRoot "bin"
+          $NvvmBin = Join-Path $CudaRoot "nvvm\bin"
           if (-not (Test-Path (Join-Path $CudaBin "nvcc.exe"))) {
-            throw "nvcc.exe not found at $CudaBin after installation"
+            throw "nvcc.exe not found at $CudaBin after redistrib extraction"
           }
+          if (-not (Test-Path (Join-Path $CudaRoot "include\crt\host_config.h"))) {
+            throw "include\crt\host_config.h not found under $CudaRoot"
+          }
+          "CUDA_PATH=$CudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $CudaBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $NvvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Build per-SM Windows CUDA sidecars (sm86, sm89, sm120)
         shell: pwsh
