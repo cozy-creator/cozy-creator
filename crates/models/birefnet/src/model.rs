@@ -6,7 +6,7 @@
 
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::nn;
-use strassen::v1::tensor::Tensor;
+use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::WeightLoader;
 use strassen::{Error, Result};
 
@@ -14,7 +14,7 @@ use crate::config::{BiRefNetConfig, MulScaleInput, SqueezeBlock};
 use crate::decoder::{BasicDecBlk, BiRefNetDecoder};
 use crate::deform_conv::AsppDeformable;
 use crate::swin::{
-    SwinTransformer, add_tensors_f32, apply_sigmoid, bilinear_interpolate_nchw,
+    SwinTransformer, add_tensors_f32, apply_sigmoid_f32, bilinear_interpolate_nchw,
     bilinear_interpolate_planes_f32,
 };
 
@@ -133,12 +133,13 @@ impl BiRefNet {
             )));
         }
 
-        let [mut x1, mut x2, mut x3, mut x4] = self.bb.forward(ctx, x)?;
+        let x_bf16 = nn::to_dtype(ctx, x, DType::Bf16)?;
+        let [mut x1, mut x2, mut x3, mut x4] = self.bb.forward(ctx, &x_bf16)?;
 
         match self.config.mul_scl_ipt {
             MulScaleInput::None => {}
             MulScaleInput::Cat => {
-                let x_half = bilinear_interpolate_nchw(ctx, x, h / 2, w / 2, true)?;
+                let x_half = bilinear_interpolate_nchw(ctx, &x_bf16, h / 2, w / 2, true)?;
                 let [x1_, x2_, x3_, x4_] = self.bb.forward(ctx, &x_half)?;
                 let u1 = bilinear_interpolate_nchw(ctx, &x1_, x1.dim(2)?, x1.dim(3)?, true)?;
                 let u2 = bilinear_interpolate_nchw(ctx, &x2_, x2.dim(2)?, x2.dim(3)?, true)?;
@@ -150,7 +151,7 @@ impl BiRefNet {
                 x4 = nn::cat(ctx, &[&x4, &u4], 1)?;
             }
             MulScaleInput::Add => {
-                let x_half = bilinear_interpolate_nchw(ctx, x, h / 2, w / 2, true)?;
+                let x_half = bilinear_interpolate_nchw(ctx, &x_bf16, h / 2, w / 2, true)?;
                 let [x1_, x2_, x3_, x4_] = self.bb.forward(ctx, &x_half)?;
                 let u1 = bilinear_interpolate_nchw(ctx, &x1_, x1.dim(2)?, x1.dim(3)?, true)?;
                 let u2 = bilinear_interpolate_nchw(ctx, &x2_, x2.dim(2)?, x2.dim(3)?, true)?;
@@ -180,17 +181,19 @@ impl BiRefNet {
         Ok([x1, x2, x3, x4])
     }
 
-    /// Run full BiRefNet forward pass returning raw mask logits `[B, 1, H, W]`.
+    /// Run full BiRefNet forward pass returning raw mask logits `[B, 1, H, W]` (`DType::Bf16`).
     pub fn forward_logits(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let [x1, x2, x3, x4] = self.forward_enc(ctx, x)?;
+        let x_bf16 = nn::to_dtype(ctx, x, DType::Bf16)?;
+        let [x1, x2, x3, x4] = self.forward_enc(ctx, &x_bf16)?;
         let x4 = self.squeeze_module.forward(ctx, x4)?;
-        self.decoder.forward(ctx, x, &x1, &x2, &x3, x4)
+        self.decoder.forward(ctx, &x_bf16, &x1, &x2, &x3, x4)
     }
 
-    /// Run full BiRefNet forward pass returning `sigmoid(logits)` alpha probabilities `[B, 1, H, W]` in `[0, 1]`.
+    /// Run full BiRefNet forward pass returning `sigmoid(logits)` alpha probabilities `[B, 1, H, W]`
+    /// in `[0, 1]` (`DType::F32`, matching `packages/birefnet/birefnet/model.py`).
     pub fn forward_alpha(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
         let logits = self.forward_logits(ctx, x)?;
-        apply_sigmoid(ctx, &logits)
+        apply_sigmoid_f32(ctx, &logits)
     }
 
     /// Predict an [`AlphaMatte`] resized back to `image`'s original `(width, height)`.
@@ -223,21 +226,31 @@ pub struct RgbImage {
 
 impl RgbImage {
     pub fn new(width: usize, height: usize, data: Vec<u8>) -> Result<Self> {
-        let expected = width
-            .checked_mul(height)
-            .and_then(|v| v.checked_mul(3))
-            .ok_or_else(|| Error::Config("RgbImage dimension overflow".into()))?;
-        if width == 0 || height == 0 || data.len() != expected {
-            return Err(Error::Config(format!(
-                "RgbImage invalid buffer: len={} for {width}x{height}x3",
-                data.len()
-            )));
-        }
-        Ok(Self {
+        let img = Self {
             width,
             height,
             data,
-        })
+        };
+        img.validate()?;
+        Ok(img)
+    }
+
+    /// Validate that `width > 0`, `height > 0`, and `data.len() == width * height * 3` without copying.
+    pub fn validate(&self) -> Result<()> {
+        let expected = self
+            .width
+            .checked_mul(self.height)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or_else(|| Error::Config("RgbImage dimension overflow".into()))?;
+        if self.width == 0 || self.height == 0 || self.data.len() != expected {
+            return Err(Error::Config(format!(
+                "RgbImage invalid buffer: len={} for {}x{}x3",
+                self.data.len(),
+                self.width,
+                self.height
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -251,21 +264,31 @@ pub struct RgbaImage {
 
 impl RgbaImage {
     pub fn new(width: usize, height: usize, data: Vec<u8>) -> Result<Self> {
-        let expected = width
-            .checked_mul(height)
-            .and_then(|v| v.checked_mul(4))
-            .ok_or_else(|| Error::Config("RgbaImage dimension overflow".into()))?;
-        if width == 0 || height == 0 || data.len() != expected {
-            return Err(Error::Config(format!(
-                "RgbaImage invalid buffer: len={} for {width}x{height}x4",
-                data.len()
-            )));
-        }
-        Ok(Self {
+        let img = Self {
             width,
             height,
             data,
-        })
+        };
+        img.validate()?;
+        Ok(img)
+    }
+
+    /// Validate that `width > 0`, `height > 0`, and `data.len() == width * height * 4` without copying.
+    pub fn validate(&self) -> Result<()> {
+        let expected = self
+            .width
+            .checked_mul(self.height)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| Error::Config("RgbaImage dimension overflow".into()))?;
+        if self.width == 0 || self.height == 0 || self.data.len() != expected {
+            return Err(Error::Config(format!(
+                "RgbaImage invalid buffer: len={} for {}x{}x4",
+                self.data.len(),
+                self.width,
+                self.height
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -304,6 +327,28 @@ impl AlphaMatte {
             alpha_u8,
         })
     }
+
+    /// Validate that `width > 0`, `height > 0`, and both alpha planes have length `width * height`.
+    pub fn validate(&self) -> Result<()> {
+        let pixels = self
+            .width
+            .checked_mul(self.height)
+            .ok_or_else(|| Error::Config("AlphaMatte dimension overflow".into()))?;
+        if self.width == 0
+            || self.height == 0
+            || self.alpha_f32.len() != pixels
+            || self.alpha_u8.len() != pixels
+        {
+            return Err(Error::Config(format!(
+                "AlphaMatte invalid buffer lengths (f32={}, u8={}) for {}x{}",
+                self.alpha_f32.len(),
+                self.alpha_u8.len(),
+                self.width,
+                self.height
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Complete output of [`remove_background`] / [`remove_background_with_fn`].
@@ -331,29 +376,17 @@ pub fn resize_bilinear_plane(
 
 /// Bilinear resize of a packed [`RgbImage`] (`align_corners = false`, matching `torchvision.transforms.Resize`).
 pub fn resize_bilinear_rgb8(image: &RgbImage, out_w: usize, out_h: usize) -> Result<RgbImage> {
+    image.validate()?;
     if out_w == 0 || out_h == 0 {
         return Err(Error::Config(format!(
             "resize_bilinear_rgb8 requires positive output dimensions, got {out_w}x{out_h}"
         )));
     }
-    let pixels = image
-        .width
-        .checked_mul(image.height)
-        .ok_or_else(|| Error::Config("resize_bilinear_rgb8 input size overflow".into()))?;
-    let expected = pixels
-        .checked_mul(3)
-        .ok_or_else(|| Error::Config("resize_bilinear_rgb8 input bytes overflow".into()))?;
-    if image.width == 0 || image.height == 0 || image.data.len() != expected {
-        return Err(Error::Config(format!(
-            "resize_bilinear_rgb8 invalid input image {}x{} (len={})",
-            image.width,
-            image.height,
-            image.data.len()
-        )));
-    }
     if image.width == out_w && image.height == out_h {
         return Ok(image.clone());
     }
+    let pixels = image.width * image.height;
+    let expected = pixels * 3;
 
     let mut planar = vec![0.0f32; expected];
     let (r_p, rest) = planar.split_at_mut(pixels);
@@ -426,6 +459,8 @@ pub fn preprocess_rgb_imagenet(
 
 /// Build an RGBA8 cutout combining `image`'s RGB pixels with `alpha.alpha_u8`.
 pub fn composite_rgba_cutout(image: &RgbImage, alpha: &AlphaMatte) -> Result<RgbaImage> {
+    image.validate()?;
+    alpha.validate()?;
     if image.width != alpha.width || image.height != alpha.height {
         return Err(Error::Config(format!(
             "composite_rgba_cutout dimension mismatch: image {}x{} vs alpha {}x{}",
@@ -433,7 +468,10 @@ pub fn composite_rgba_cutout(image: &RgbImage, alpha: &AlphaMatte) -> Result<Rgb
         )));
     }
     let pixels = image.width * image.height;
-    let mut rgba = Vec::with_capacity(pixels * 4);
+    let out_bytes = pixels
+        .checked_mul(4)
+        .ok_or_else(|| Error::Config("composite_rgba_cutout output bytes overflow".into()))?;
+    let mut rgba = Vec::with_capacity(out_bytes);
     for (i, px) in image.data.as_chunks::<3>().0.iter().enumerate() {
         rgba.extend_from_slice(px);
         rgba.push(alpha.alpha_u8[i]);
@@ -444,6 +482,8 @@ pub fn composite_rgba_cutout(image: &RgbImage, alpha: &AlphaMatte) -> Result<Rgb
 /// Alpha-composite `image` over a solid `bg_rgb` color using `alpha.alpha_u8`
 /// (`(fg * a + bg * (255 - a) + 127) / 255`, matching Pillow `Image.composite`).
 pub fn composite_on_rgb(image: &RgbImage, alpha: &AlphaMatte, bg_rgb: [u8; 3]) -> Result<RgbImage> {
+    image.validate()?;
+    alpha.validate()?;
     if image.width != alpha.width || image.height != alpha.height {
         return Err(Error::Config(format!(
             "composite_on_rgb dimension mismatch: image {}x{} vs alpha {}x{}",
@@ -451,7 +491,10 @@ pub fn composite_on_rgb(image: &RgbImage, alpha: &AlphaMatte, bg_rgb: [u8; 3]) -
         )));
     }
     let pixels = image.width * image.height;
-    let mut out = Vec::with_capacity(pixels * 3);
+    let out_bytes = pixels
+        .checked_mul(3)
+        .ok_or_else(|| Error::Config("composite_on_rgb output bytes overflow".into()))?;
+    let mut out = Vec::with_capacity(out_bytes);
     for (i, px) in image.data.as_chunks::<3>().0.iter().enumerate() {
         let a = u32::from(alpha.alpha_u8[i]);
         let inv_a = 255 - a;
@@ -477,7 +520,13 @@ pub fn remove_background_with_fn(
     run_alpha: impl FnOnce(&[f32], usize) -> Result<Vec<f32>>,
 ) -> Result<BackgroundRemovalOutput> {
     cfg.validate()?;
-    let _ = RgbImage::new(image.width, image.height, image.data.clone())?;
+    if cfg.in_channels != 3 {
+        return Err(Error::Config(format!(
+            "remove_background requires cfg.in_channels == 3 for RGB input, got {}",
+            cfg.in_channels
+        )));
+    }
+    image.validate()?;
     let s = cfg.input_size;
     let nchw = preprocess_rgb_imagenet(image, s, cfg.imagenet_mean, cfg.imagenet_std)?;
     let raw_alpha = run_alpha(&nchw, s)?;
@@ -508,7 +557,7 @@ pub fn remove_background(
     image: &RgbImage,
 ) -> Result<BackgroundRemovalOutput> {
     remove_background_with_fn(image, &model.config, |nchw, s| {
-        let input = ctx.from_host_f32(nchw, [1, 3, s, s])?;
+        let input = ctx.from_host_f32_as_bf16(nchw, [1, 3, s, s])?;
         let alpha_t = model.forward_alpha(ctx, &input)?;
         ctx.to_host_f32(&alpha_t)
     })

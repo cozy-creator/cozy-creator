@@ -1,12 +1,17 @@
-//! Swin Transformer (`swin_v1_l`) backbone and strict-FP32 shared primitives on `strassen::v1`.
+//! Swin Transformer (`swin_v1_l`) backbone and BF16/FP32 shared primitives on `strassen::v1`.
 //!
 //! Exact port of `SwinTransformer`, `PatchEmbed`, `BasicLayer`, `SwinTransformerBlock`,
 //! `WindowAttention`, `PatchMerging`, and eval `BatchNorm2d` from
 //! `packages/birefnet/birefnet/upstream/birefnet.py`.
+//!
+//! `Conv2d`, `Linear`, and `LayerNorm` weights use `DType::Bf16` via `strassen::v1::weights::WeightLoader`
+//! so `Engine::cuda` executes end-to-end cleanly (matching `packages/birefnet/birefnet/model.py:22`
+//! half-precision GPU execution), while `BatchNorm2d`, `WindowAttention`, `deform_conv2d`,
+//! `bilinear_interpolate`, `GELU`, and `sigmoid` evaluate internal arithmetic in FP64/FP32.
 
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::nn::{self, Conv2dConfig};
-use strassen::v1::tensor::{DType, Tensor};
+use strassen::v1::tensor::{DType, IntoShape, Tensor};
 use strassen::v1::weights::{WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 
@@ -17,117 +22,64 @@ pub(crate) const BATCH_NORM_EPS: f32 = 1e-5;
 const SHIFT_MASK_VALUE: f32 = -100.0;
 
 // ============================================================================
-// Strict-FP32 Weight Construction Helpers
+// CUDA-Compatible BF16 Weight Construction & Checked Arithmetic Helpers
 // ============================================================================
 
-fn canonical_target(wl: &WeightLoader, name: &str) -> String {
-    let p = wl.prefix();
-    let n = name.trim_matches('.');
-    if p.is_empty() {
-        n.to_owned()
-    } else if n.is_empty() {
-        p.to_owned()
-    } else {
-        format!("{p}.{n}")
+pub(crate) fn checked_mul_many(dims: &[usize], label: &str) -> Result<usize> {
+    dims.iter().try_fold(1usize, |acc, &d| {
+        acc.checked_mul(d)
+            .ok_or_else(|| Error::Config(format!("{label}: size overflow for dims {dims:?}")))
+    })
+}
+
+pub(crate) fn upload_with_dtype(
+    ctx: &StepCtx,
+    data: &[f32],
+    shape: impl IntoShape,
+    dtype: DType,
+) -> Result<Tensor> {
+    match dtype {
+        DType::Bf16 => ctx.from_host_f32_as_bf16(data, shape),
+        DType::F32 => ctx.from_host_f32(data, shape),
+        other => Err(Error::Config(format!(
+            "BiRefNet expects Bf16 or F32 activation dtype, got {other:?}"
+        ))),
     }
 }
 
-pub(crate) fn load_conv2d_f32(
+pub(crate) fn load_conv2d_bf16(
     wl: &WeightLoader,
     name: &str,
     cfg: Conv2dConfig,
 ) -> Result<nn::Conv2d> {
-    if cfg.groups == 0
-        || !cfg.in_channels.is_multiple_of(cfg.groups)
-        || !cfg.out_channels.is_multiple_of(cfg.groups)
-    {
-        return Err(Error::Config(format!(
-            "conv2d {name:?}: in_channels {} and out_channels {} must both be divisible by groups {}",
-            cfg.in_channels, cfg.out_channels, cfg.groups
-        )));
-    }
-    let sub = if name.is_empty() {
-        wl.clone()
-    } else {
-        wl.pp(name)
-    };
-    let lora_target = canonical_target(wl, name);
-    let weight = sub.tensor_dtype(
-        "weight",
-        [
-            cfg.out_channels,
-            cfg.in_channels / cfg.groups,
-            cfg.kernel.0,
-            cfg.kernel.1,
-        ],
-        DType::F32,
-    )?;
-    let bias = if cfg.bias {
-        Some(sub.tensor_dtype("bias", [cfg.out_channels], DType::F32)?)
-    } else {
-        None
-    };
-    Ok(nn::Conv2d {
-        weight,
-        bias,
-        config: cfg,
-        lora_target,
-    })
+    wl.conv2d(name, cfg)
 }
 
-pub(crate) fn load_linear_f32(
+pub(crate) fn load_linear_bf16(
     wl: &WeightLoader,
     name: &str,
     in_features: usize,
     out_features: usize,
     has_bias: bool,
 ) -> Result<nn::Linear> {
-    let sub = if name.is_empty() {
-        wl.clone()
+    if has_bias {
+        wl.linear_bias_no_quant(name, in_features, out_features)
     } else {
-        wl.pp(name)
-    };
-    let lora_target = canonical_target(wl, name);
-    let weight = sub.tensor_dtype("weight", [out_features, in_features], DType::F32)?;
-    let bias = if has_bias {
-        Some(sub.tensor_dtype("bias", [out_features], DType::F32)?)
-    } else {
-        None
-    };
-    Ok(nn::Linear {
-        weight,
-        bias,
-        in_features,
-        out_features,
-        quantizable: false,
-        lora_target,
-    })
+        wl.linear_no_quant(name, in_features, out_features)
+    }
 }
 
-pub(crate) fn load_layer_norm_f32(
+pub(crate) fn load_layer_norm_bf16(
     wl: &WeightLoader,
     name: &str,
     dim: usize,
     eps: f32,
 ) -> Result<nn::LayerNorm> {
-    let sub = if name.is_empty() {
-        wl.clone()
-    } else {
-        wl.pp(name)
-    };
-    let weight = sub.tensor_dtype("weight", [dim], DType::F32)?;
-    let bias = sub.tensor_dtype("bias", [dim], DType::F32)?;
-    Ok(nn::LayerNorm {
-        weight: Some(weight),
-        bias: Some(bias),
-        dim,
-        eps,
-        affine: true,
-    })
+    wl.layer_norm(name, dim, eps, true)
 }
 
 // ============================================================================
-// Pure-Rust Exact FP32 Elementwise, Pooling & Spatial Primitives
+// Pure-Rust Exact FP32/FP64 Elementwise, Pooling & Spatial Primitives
 // ============================================================================
 
 /// High-precision Gauss error function `erf(x)` (`< 1e-14` error in `f64`).
@@ -186,7 +138,7 @@ pub(crate) fn apply_unary_f32(
 ) -> Result<Tensor> {
     let vals = ctx.to_host_f32(x)?;
     let out: Vec<f32> = vals.into_iter().map(f).collect();
-    ctx.from_host_f32(&out, x.dim_vec())
+    upload_with_dtype(ctx, &out, x.dim_vec(), x.dtype())
 }
 
 pub(crate) fn apply_relu(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
@@ -199,6 +151,12 @@ pub(crate) fn apply_gelu_erf(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
 
 pub(crate) fn apply_sigmoid(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     apply_unary_f32(ctx, x, sigmoid_f32)
+}
+
+pub(crate) fn apply_sigmoid_f32(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+    let vals = ctx.to_host_f32(x)?;
+    let out: Vec<f32> = vals.into_iter().map(sigmoid_f32).collect();
+    ctx.from_host_f32(&out, x.dim_vec())
 }
 
 pub(crate) fn add_tensors_f32(ctx: &StepCtx, a: &Tensor, b: &Tensor) -> Result<Tensor> {
@@ -216,7 +174,7 @@ pub(crate) fn add_tensors_f32(ctx: &StepCtx, a: &Tensor, b: &Tensor) -> Result<T
         .zip(bv)
         .map(|(x, y)| (f64::from(x) + f64::from(y)) as f32)
         .collect();
-    ctx.from_host_f32(&out, a.dim_vec())
+    upload_with_dtype(ctx, &out, a.dim_vec(), a.dtype())
 }
 
 /// Broadcast-multiply `[B, C, H, W]` feature map by `[B, 1, H, W]` spatial gate.
@@ -241,7 +199,7 @@ pub(crate) fn mul_spatial_gate_f32(
     }
     let xv = ctx.to_host_f32(x)?;
     let gv = ctx.to_host_f32(gate)?;
-    let hw = h * w;
+    let hw = checked_mul_many(&[h, w], "mul_spatial_gate_f32")?;
     let mut out = vec![0.0f32; xv.len()];
     for bi in 0..b {
         let g_plane = &gv[bi * hw..(bi + 1) * hw];
@@ -252,7 +210,7 @@ pub(crate) fn mul_spatial_gate_f32(
             }
         }
     }
-    ctx.from_host_f32(&out, [b, c, h, w])
+    upload_with_dtype(ctx, &out, [b, c, h, w], x.dtype())
 }
 
 /// Global average pooling `AdaptiveAvgPool2d((1, 1))` on NCHW `[B, C, H, W]` -> `[B, C, 1, 1]`.
@@ -264,15 +222,16 @@ pub(crate) fn adaptive_avg_pool2d_1x1(ctx: &StepCtx, x: &Tensor) -> Result<Tenso
         )));
     }
     let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
-    if h == 0 || w == 0 {
+    if b == 0 || c == 0 || h == 0 || w == 0 {
         return Err(Error::Config(format!(
-            "adaptive_avg_pool2d_1x1 requires positive spatial dims, got ({h}, {w})"
+            "adaptive_avg_pool2d_1x1 requires positive dims, got [{b}, {c}, {h}, {w}]"
         )));
     }
-    let hw = h * w;
+    let hw = checked_mul_many(&[h, w], "adaptive_avg_pool2d_1x1")?;
+    let bc = checked_mul_many(&[b, c], "adaptive_avg_pool2d_1x1")?;
     let inv_hw = 1.0 / (hw as f64);
     let vals = ctx.to_host_f32(x)?;
-    let mut out = vec![0.0f32; b * c];
+    let mut out = vec![0.0f32; bc];
     for bi in 0..b {
         for ci in 0..c {
             let plane = &vals[(bi * c + ci) * hw..(bi * c + ci + 1) * hw];
@@ -280,7 +239,7 @@ pub(crate) fn adaptive_avg_pool2d_1x1(ctx: &StepCtx, x: &Tensor) -> Result<Tenso
             out[bi * c + ci] = (sum * inv_hw) as f32;
         }
     }
-    ctx.from_host_f32(&out, [b, c, 1, 1])
+    upload_with_dtype(ctx, &out, [b, c, 1, 1], x.dtype())
 }
 
 /// Exact PyTorch `F.interpolate(..., mode='bilinear', align_corners=...)` on NCHW `[B, C, H, W]`.
@@ -298,17 +257,19 @@ pub(crate) fn bilinear_interpolate_nchw(
         )));
     }
     let [b, c, in_h, in_w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
-    if in_h == 0 || in_w == 0 || out_h == 0 || out_w == 0 {
+    if b == 0 || c == 0 || in_h == 0 || in_w == 0 || out_h == 0 || out_w == 0 {
         return Err(Error::Config(format!(
-            "bilinear_interpolate_nchw requires positive sizes, got ({in_h},{in_w}) -> ({out_h},{out_w})"
+            "bilinear_interpolate_nchw requires positive sizes, got [{b},{c},{in_h},{in_w}] -> ({out_h},{out_w})"
         )));
     }
     if in_h == out_h && in_w == out_w {
         return Ok(x.clone());
     }
+    let planes = checked_mul_many(&[b, c], "bilinear_interpolate_nchw")?;
     let vals = ctx.to_host_f32(x)?;
-    let out = bilinear_interpolate_planes_f32(&vals, b * c, in_h, in_w, out_h, out_w, align_corners)?;
-    ctx.from_host_f32(&out, [b, c, out_h, out_w])
+    let out =
+        bilinear_interpolate_planes_f32(&vals, planes, in_h, in_w, out_h, out_w, align_corners)?;
+    upload_with_dtype(ctx, &out, [b, c, out_h, out_w], x.dtype())
 }
 
 /// Bilinear resampling over `num_planes` contiguous `[in_h, in_w]` `f32` planes.
@@ -321,12 +282,8 @@ pub(crate) fn bilinear_interpolate_planes_f32(
     out_w: usize,
     align_corners: bool,
 ) -> Result<Vec<f32>> {
-    let in_hw = in_h
-        .checked_mul(in_w)
-        .ok_or_else(|| Error::Config("bilinear_interpolate in_h*in_w overflow".into()))?;
-    let expected = num_planes
-        .checked_mul(in_hw)
-        .ok_or_else(|| Error::Config("bilinear_interpolate input length overflow".into()))?;
+    let in_hw = checked_mul_many(&[in_h, in_w], "bilinear_interpolate in_hw")?;
+    let expected = checked_mul_many(&[num_planes, in_hw], "bilinear_interpolate input")?;
     if in_h == 0 || in_w == 0 || out_h == 0 || out_w == 0 || src.len() != expected {
         return Err(Error::Config(format!(
             "bilinear_interpolate invalid shape: len={} for {num_planes}x{in_h}x{in_w} -> {out_h}x{out_w}",
@@ -336,12 +293,8 @@ pub(crate) fn bilinear_interpolate_planes_f32(
     if in_h == out_h && in_w == out_w {
         return Ok(src.to_vec());
     }
-    let out_hw = out_h
-        .checked_mul(out_w)
-        .ok_or_else(|| Error::Config("bilinear_interpolate out_h*out_w overflow".into()))?;
-    let out_len = num_planes
-        .checked_mul(out_hw)
-        .ok_or_else(|| Error::Config("bilinear_interpolate output length overflow".into()))?;
+    let out_hw = checked_mul_many(&[out_h, out_w], "bilinear_interpolate out_hw")?;
+    let out_len = checked_mul_many(&[num_planes, out_hw], "bilinear_interpolate output")?;
 
     let mut y_coords = Vec::with_capacity(out_h);
     for oy in 0..out_h {
@@ -433,10 +386,10 @@ fn blc_to_nchw(vals: &[f32], b: usize, c: usize, h: usize, w: usize) -> Vec<f32>
 }
 
 // ============================================================================
-// Eval-Mode BatchNorm2d (Strict FP32)
+// Eval-Mode BatchNorm2d (FP64/FP32 Affine Fold, Preserves Activation Dtype)
 // ============================================================================
 
-/// Eval-mode `BatchNorm2d` in strict FP32 (`(x - mean) / sqrt(var + eps) * gamma + beta`).
+/// Eval-mode `BatchNorm2d` (`(x - mean) / sqrt(var + eps) * gamma + beta` in FP64/FP32).
 #[derive(Debug, Clone)]
 pub struct BatchNorm2d {
     pub weight: WeightTensor,
@@ -471,7 +424,7 @@ impl BatchNorm2d {
         })
     }
 
-    /// Execute eval-mode BatchNorm2d on `[B, C, H, W]` FP32 tensor.
+    /// Execute eval-mode BatchNorm2d on `[B, C, H, W]` tensor, preserving `x.dtype()`.
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
         if x.ndim() != 4 {
             return Err(Error::Config(format!(
@@ -509,7 +462,7 @@ impl BatchNorm2d {
         }
 
         let x_vals = ctx.to_host_f32(x)?;
-        let hw = h * w;
+        let hw = checked_mul_many(&[h, w], "BatchNorm2d")?;
         let mut out = vec![0.0f32; x_vals.len()];
         for bi in 0..b {
             for ci in 0..c {
@@ -522,7 +475,7 @@ impl BatchNorm2d {
                 }
             }
         }
-        ctx.from_host_f32(&out, [b, c, h, w])
+        upload_with_dtype(ctx, &out, [b, c, h, w], x.dtype())
     }
 }
 
@@ -619,7 +572,12 @@ impl PatchEmbed {
         patch_size: usize,
         patch_norm: bool,
     ) -> Result<Self> {
-        let proj = load_conv2d_f32(
+        if in_channels == 0 || embed_dim == 0 || patch_size == 0 {
+            return Err(Error::Config(format!(
+                "PatchEmbed requires positive in_channels ({in_channels}), embed_dim ({embed_dim}), and patch_size ({patch_size})"
+            )));
+        }
+        let proj = load_conv2d_bf16(
             wl,
             "proj",
             Conv2dConfig::new(in_channels, embed_dim, (patch_size, patch_size))
@@ -628,7 +586,7 @@ impl PatchEmbed {
                 .with_bias(true),
         )?;
         let norm = if patch_norm {
-            Some(load_layer_norm_f32(wl, "norm", embed_dim, LAYER_NORM_EPS)?)
+            Some(load_layer_norm_bf16(wl, "norm", embed_dim, LAYER_NORM_EPS)?)
         } else {
             None
         };
@@ -642,6 +600,9 @@ impl PatchEmbed {
 
     /// Forward `[B, C_in, H, W]` -> `(tokens [B, Wh*Ww, embed_dim], Wh, Ww)`.
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<(Tensor, usize, usize)> {
+        if self.patch_size == 0 {
+            return Err(Error::Config("PatchEmbed patch_size must be >= 1".into()));
+        }
         if x.ndim() != 4 {
             return Err(Error::Config(format!(
                 "PatchEmbed expects 4D tensor, got {:?}",
@@ -649,14 +610,24 @@ impl PatchEmbed {
             )));
         }
         let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
+        if b == 0 || c == 0 || h == 0 || w == 0 {
+            return Err(Error::Config(format!(
+                "PatchEmbed expects non-zero dimensions, got [{b}, {c}, {h}, {w}]"
+            )));
+        }
         let pad_r = (self.patch_size - w % self.patch_size) % self.patch_size;
         let pad_b = (self.patch_size - h % self.patch_size) % self.patch_size;
 
         let x_padded = if pad_r > 0 || pad_b > 0 {
-            let hp = h + pad_b;
-            let wp = w + pad_r;
+            let hp = h
+                .checked_add(pad_b)
+                .ok_or_else(|| Error::Config("PatchEmbed padded height overflow".into()))?;
+            let wp = w
+                .checked_add(pad_r)
+                .ok_or_else(|| Error::Config("PatchEmbed padded width overflow".into()))?;
+            let dst_len = checked_mul_many(&[b, c, hp, wp], "PatchEmbed padded buffer")?;
             let src = ctx.to_host_f32(x)?;
-            let mut dst = vec![0.0f32; b * c * hp * wp];
+            let mut dst = vec![0.0f32; dst_len];
             for bi in 0..b {
                 for ci in 0..c {
                     let s_base = (bi * c + ci) * h * w;
@@ -667,7 +638,7 @@ impl PatchEmbed {
                     }
                 }
             }
-            ctx.from_host_f32(&dst, [b, c, hp, wp])?
+            upload_with_dtype(ctx, &dst, [b, c, hp, wp], x.dtype())?
         } else {
             x.clone()
         };
@@ -675,9 +646,10 @@ impl PatchEmbed {
         let proj_out = self.proj.forward(ctx, &x_padded)?;
         let wh = proj_out.dim(2)?;
         let ww = proj_out.dim(3)?;
+        let wh_ww = checked_mul_many(&[wh, ww], "PatchEmbed tokens")?;
         let proj_vals = ctx.to_host_f32(&proj_out)?;
         let blc = nchw_to_blc(&proj_vals, b, self.embed_dim, wh, ww);
-        let mut tokens = ctx.from_host_f32(&blc, [b, wh * ww, self.embed_dim])?;
+        let mut tokens = upload_with_dtype(ctx, &blc, [b, wh_ww, self.embed_dim], proj_out.dtype())?;
         if let Some(ref norm) = self.norm {
             tokens = norm.forward(ctx, &tokens)?;
         }
@@ -706,17 +678,22 @@ impl WindowAttention {
         num_heads: usize,
         qkv_bias: bool,
     ) -> Result<Self> {
-        if num_heads == 0 || !dim.is_multiple_of(num_heads) {
+        if dim == 0 || window_size == 0 || num_heads == 0 || !dim.is_multiple_of(num_heads) {
             return Err(Error::Config(format!(
-                "WindowAttention dim ({dim}) must be divisible by num_heads ({num_heads})"
+                "WindowAttention requires dim ({dim}) > 0, window_size ({window_size}) >= 1, num_heads ({num_heads}) >= 1 dividing dim"
             )));
         }
         let head_dim = dim / num_heads;
-        let table_rows = (2 * window_size - 1) * (2 * window_size - 1);
+        let table_side = window_size
+            .checked_mul(2)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or_else(|| Error::Config("WindowAttention table side overflow".into()))?;
+        let table_rows = checked_mul_many(&[table_side, table_side], "WindowAttention rpb table")?;
+        let qkv_out = checked_mul_many(&[dim, 3], "WindowAttention qkv_out")?;
         let relative_position_bias_table =
             wl.tensor_dtype("relative_position_bias_table", [table_rows, num_heads], DType::F32)?;
-        let qkv = load_linear_f32(wl, "qkv", dim, dim * 3, qkv_bias)?;
-        let proj = load_linear_f32(wl, "proj", dim, dim, true)?;
+        let qkv = load_linear_bf16(wl, "qkv", dim, qkv_out, qkv_bias)?;
+        let proj = load_linear_bf16(wl, "proj", dim, dim, true)?;
         Ok(Self {
             relative_position_bias_table,
             qkv,
@@ -731,13 +708,36 @@ impl WindowAttention {
 
     /// Execute windowed self-attention on `x` of shape `[num_windows * B, M*M, C]`.
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor, mask: Option<(&[f32], usize)>) -> Result<Tensor> {
-        let [b_win, n, c] = [x.dim(0)?, x.dim(1)?, x.dim(2)?];
-        let win_n = self.window_size * self.window_size;
-        if n != win_n || c != self.dim {
+        if self.window_size == 0 {
+            return Err(Error::Config("WindowAttention window_size must be >= 1".into()));
+        }
+        if x.ndim() != 3 {
             return Err(Error::Config(format!(
-                "WindowAttention expects [B_, {win_n}, {}], got [{b_win}, {n}, {c}]",
+                "WindowAttention expects 3D tensor, got {:?}",
+                x.shape()
+            )));
+        }
+        let [b_win, n, c] = [x.dim(0)?, x.dim(1)?, x.dim(2)?];
+        let win_n = checked_mul_many(&[self.window_size, self.window_size], "WindowAttention win_n")?;
+        if b_win == 0 || n != win_n || c != self.dim {
+            return Err(Error::Config(format!(
+                "WindowAttention expects [B_ > 0, {win_n}, {}], got [{b_win}, {n}, {c}]",
                 self.dim
             )));
+        }
+        if let Some((m, n_w)) = mask {
+            if n_w == 0 {
+                return Err(Error::Config(
+                    "WindowAttention shift mask n_w must be >= 1".into(),
+                ));
+            }
+            let required = checked_mul_many(&[n_w, win_n, win_n], "WindowAttention mask len")?;
+            if m.len() < required {
+                return Err(Error::Config(format!(
+                    "WindowAttention shift mask length {} < required {required} (n_w={n_w}, win_n={win_n})",
+                    m.len()
+                )));
+            }
         }
 
         let nh = self.num_heads;
@@ -748,7 +748,8 @@ impl WindowAttention {
         let rpb_table = ctx.to_host_f32(self.relative_position_bias_table.as_tensor())?;
 
         // Build [nh, N, N] relative position bias.
-        let mut rpb = vec![0.0f32; nh * win_n * win_n];
+        let rpb_len = checked_mul_many(&[nh, win_n, win_n], "WindowAttention rpb")?;
+        let mut rpb = vec![0.0f32; rpb_len];
         for i in 0..win_n {
             for j in 0..win_n {
                 let idx = self.rel_pos_index[i * win_n + j];
@@ -758,7 +759,8 @@ impl WindowAttention {
             }
         }
 
-        let mut attn_out = vec![0.0f32; b_win * win_n * c];
+        let out_len = checked_mul_many(&[b_win, win_n, c], "WindowAttention output")?;
+        let mut attn_out = vec![0.0f32; out_len];
         let mut scores = vec![0.0f64; win_n];
 
         for bw in 0..b_win {
@@ -812,7 +814,7 @@ impl WindowAttention {
             }
         }
 
-        let attn_t = ctx.from_host_f32(&attn_out, [b_win, win_n, c])?;
+        let attn_t = upload_with_dtype(ctx, &attn_out, [b_win, win_n, c], x.dtype())?;
         self.proj.forward(ctx, &attn_t)
     }
 }
@@ -827,8 +829,8 @@ pub struct SwinMlp {
 impl SwinMlp {
     pub fn from_loader(wl: &WeightLoader, in_features: usize, hidden_features: usize) -> Result<Self> {
         Ok(Self {
-            fc1: load_linear_f32(wl, "fc1", in_features, hidden_features, true)?,
-            fc2: load_linear_f32(wl, "fc2", hidden_features, in_features, true)?,
+            fc1: load_linear_bf16(wl, "fc1", in_features, hidden_features, true)?,
+            fc2: load_linear_bf16(wl, "fc2", hidden_features, in_features, true)?,
         })
     }
 
@@ -862,14 +864,20 @@ impl SwinTransformerBlock {
         mlp_ratio: f64,
         qkv_bias: bool,
     ) -> Result<Self> {
-        if shift_size >= window_size {
+        if window_size == 0 || shift_size >= window_size {
             return Err(Error::Config(format!(
-                "SwinTransformerBlock shift_size ({shift_size}) must be < window_size ({window_size})"
+                "SwinTransformerBlock shift_size ({shift_size}) must be < window_size ({window_size}) with window_size >= 1"
             )));
         }
-        let mlp_hidden = ((dim as f64) * mlp_ratio) as usize;
+        let mlp_hidden_f = (dim as f64) * mlp_ratio;
+        if !mlp_hidden_f.is_finite() || mlp_hidden_f < 1.0 || mlp_hidden_f > (usize::MAX as f64) {
+            return Err(Error::Config(format!(
+                "SwinTransformerBlock invalid mlp_hidden {mlp_hidden_f}"
+            )));
+        }
+        let mlp_hidden = mlp_hidden_f as usize;
         Ok(Self {
-            norm1: load_layer_norm_f32(wl, "norm1", dim, LAYER_NORM_EPS)?,
+            norm1: load_layer_norm_bf16(wl, "norm1", dim, LAYER_NORM_EPS)?,
             attn: WindowAttention::from_loader(
                 &wl.pp("attn"),
                 dim,
@@ -877,7 +885,7 @@ impl SwinTransformerBlock {
                 num_heads,
                 qkv_bias,
             )?,
-            norm2: load_layer_norm_f32(wl, "norm2", dim, LAYER_NORM_EPS)?,
+            norm2: load_layer_norm_bf16(wl, "norm2", dim, LAYER_NORM_EPS)?,
             mlp: SwinMlp::from_loader(&wl.pp("mlp"), dim, mlp_hidden)?,
             dim,
             window_size,
@@ -893,11 +901,23 @@ impl SwinTransformerBlock {
         w: usize,
         shift_mask: &[f32],
     ) -> Result<Tensor> {
-        let [b, l, c] = [x.dim(0)?, x.dim(1)?, x.dim(2)?];
-        if l != h * w || c != self.dim {
+        if self.window_size == 0 || h == 0 || w == 0 {
             return Err(Error::Config(format!(
-                "SwinTransformerBlock expects [{b}, {}, {}], got [{b}, {l}, {c}]",
-                h * w,
+                "SwinTransformerBlock requires positive h ({h}), w ({w}), and window_size ({})",
+                self.window_size
+            )));
+        }
+        if x.ndim() != 3 {
+            return Err(Error::Config(format!(
+                "SwinTransformerBlock expects 3D tensor, got {:?}",
+                x.shape()
+            )));
+        }
+        let [b, l, c] = [x.dim(0)?, x.dim(1)?, x.dim(2)?];
+        let hw = checked_mul_many(&[h, w], "SwinTransformerBlock h*w")?;
+        if b == 0 || l != hw || c != self.dim {
+            return Err(Error::Config(format!(
+                "SwinTransformerBlock expects [B > 0, {hw}, {}], got [{b}, {l}, {c}]",
                 self.dim
             )));
         }
@@ -909,14 +929,19 @@ impl SwinTransformerBlock {
         let m = self.window_size;
         let pad_r = (m - w % m) % m;
         let pad_b = (m - h % m) % m;
-        let hp = h + pad_b;
-        let wp = w + pad_r;
+        let hp = h
+            .checked_add(pad_b)
+            .ok_or_else(|| Error::Config("SwinTransformerBlock Hp overflow".into()))?;
+        let wp = w
+            .checked_add(pad_r)
+            .ok_or_else(|| Error::Config("SwinTransformerBlock Wp overflow".into()))?;
         let n_wy = hp / m;
         let n_wx = wp / m;
-        let n_w = n_wy * n_wx;
-        let win_n = m * m;
+        let n_w = checked_mul_many(&[n_wy, n_wx], "SwinTransformerBlock n_w")?;
+        let win_n = checked_mul_many(&[m, m], "SwinTransformerBlock win_n")?;
 
-        let mut padded = vec![0.0f32; b * hp * wp * c];
+        let padded_len = checked_mul_many(&[b, hp, wp, c], "SwinTransformerBlock padded")?;
+        let mut padded = vec![0.0f32; padded_len];
         for bi in 0..b {
             for y in 0..h {
                 let s_off = (bi * h * w + y * w) * c;
@@ -927,7 +952,9 @@ impl SwinTransformerBlock {
 
         // Cyclic shift (-shift_size, -shift_size) and partition into windows [B*nW, M*M, C].
         let sh = self.shift_size;
-        let mut windows = vec![0.0f32; b * n_w * win_n * c];
+        let b_nw = checked_mul_many(&[b, n_w], "SwinTransformerBlock b*n_w")?;
+        let windows_len = checked_mul_many(&[b_nw, win_n, c], "SwinTransformerBlock windows")?;
+        let mut windows = vec![0.0f32; windows_len];
         for bi in 0..b {
             let b_src = bi * hp * wp * c;
             for wy in 0..n_wy {
@@ -950,7 +977,7 @@ impl SwinTransformerBlock {
             }
         }
 
-        let win_t = ctx.from_host_f32(&windows, [b * n_w, win_n, c])?;
+        let win_t = upload_with_dtype(ctx, &windows, [b_nw, win_n, c], x.dtype())?;
         let mask_opt = if sh > 0 {
             Some((shift_mask, n_w))
         } else {
@@ -960,9 +987,10 @@ impl SwinTransformerBlock {
         let attn_win = ctx.to_host_f32(&attn_win_t)?;
 
         // Reverse window partition, reverse cyclic shift (+shift_size, +shift_size), and unpad to [B, H*W, C].
-        let mut merged = vec![0.0f32; b * h * w * c];
+        let merged_len = checked_mul_many(&[b, hw, c], "SwinTransformerBlock merged")?;
+        let mut merged = vec![0.0f32; merged_len];
         for bi in 0..b {
-            let b_dst = bi * h * w * c;
+            let b_dst = bi * hw * c;
             for wy in 0..n_wy {
                 for wx in 0..n_wx {
                     let w_idx = wy * n_wx + wx;
@@ -989,7 +1017,7 @@ impl SwinTransformerBlock {
             }
         }
 
-        let attn_x = ctx.from_host_f32(&merged, [b, l, c])?;
+        let attn_x = upload_with_dtype(ctx, &merged, [b, l, c], x.dtype())?;
         let x1 = add_tensors_f32(ctx, x, &attn_x)?;
         let norm2_x = self.norm2.forward(ctx, &x1)?;
         let mlp_x = self.mlp.forward(ctx, &norm2_x)?;
@@ -1007,33 +1035,61 @@ pub struct PatchMerging {
 
 impl PatchMerging {
     pub fn from_loader(wl: &WeightLoader, dim: usize) -> Result<Self> {
+        if dim == 0 {
+            return Err(Error::Config("PatchMerging dim must be >= 1".into()));
+        }
+        let c4 = checked_mul_many(&[4, dim], "PatchMerging 4*dim")?;
+        let c2 = checked_mul_many(&[2, dim], "PatchMerging 2*dim")?;
         Ok(Self {
-            reduction: load_linear_f32(wl, "reduction", 4 * dim, 2 * dim, false)?,
-            norm: load_layer_norm_f32(wl, "norm", 4 * dim, LAYER_NORM_EPS)?,
+            reduction: load_linear_bf16(wl, "reduction", c4, c2, false)?,
+            norm: load_layer_norm_bf16(wl, "norm", c4, LAYER_NORM_EPS)?,
             dim,
         })
     }
 
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor, h: usize, w: usize) -> Result<(Tensor, usize, usize)> {
-        let [b, l, c] = [x.dim(0)?, x.dim(1)?, x.dim(2)?];
-        if l != h * w || c != self.dim {
+    pub fn forward(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        h: usize,
+        w: usize,
+    ) -> Result<(Tensor, usize, usize)> {
+        if h == 0 || w == 0 {
             return Err(Error::Config(format!(
-                "PatchMerging expects [{b}, {}, {}], got [{b}, {l}, {c}]",
-                h * w,
+                "PatchMerging requires positive h ({h}) and w ({w})"
+            )));
+        }
+        if x.ndim() != 3 {
+            return Err(Error::Config(format!(
+                "PatchMerging expects 3D tensor, got {:?}",
+                x.shape()
+            )));
+        }
+        let [b, l, c] = [x.dim(0)?, x.dim(1)?, x.dim(2)?];
+        let hw = checked_mul_many(&[h, w], "PatchMerging h*w")?;
+        if b == 0 || l != hw || c != self.dim {
+            return Err(Error::Config(format!(
+                "PatchMerging expects [B > 0, {hw}, {}], got [{b}, {l}, {c}]",
                 self.dim
             )));
         }
         let vals = ctx.to_host_f32(x)?;
-        let hp = h + (h % 2);
-        let wp = w + (w % 2);
+        let hp = h
+            .checked_add(h % 2)
+            .ok_or_else(|| Error::Config("PatchMerging Hp overflow".into()))?;
+        let wp = w
+            .checked_add(w % 2)
+            .ok_or_else(|| Error::Config("PatchMerging Wp overflow".into()))?;
         let oh = hp / 2;
         let ow = wp / 2;
-        let c4 = 4 * c;
-        let mut cat = vec![0.0f32; b * oh * ow * c4];
+        let oh_ow = checked_mul_many(&[oh, ow], "PatchMerging oh*ow")?;
+        let c4 = checked_mul_many(&[4, c], "PatchMerging 4*c")?;
+        let cat_len = checked_mul_many(&[b, oh_ow, c4], "PatchMerging cat")?;
+        let mut cat = vec![0.0f32; cat_len];
 
         for bi in 0..b {
-            let src_b = bi * h * w * c;
-            let dst_b = bi * oh * ow * c4;
+            let src_b = bi * hw * c;
+            let dst_b = bi * oh_ow * c4;
             for oy in 0..oh {
                 let y0 = 2 * oy;
                 let y1 = y0 + 1;
@@ -1062,7 +1118,7 @@ impl PatchMerging {
             }
         }
 
-        let merged = ctx.from_host_f32(&cat, [b, oh * ow, c4])?;
+        let merged = upload_with_dtype(ctx, &cat, [b, oh_ow, c4], x.dtype())?;
         let normed = self.norm.forward(ctx, &merged)?;
         let out = self.reduction.forward(ctx, &normed)?;
         Ok((out, oh, ow))
@@ -1091,6 +1147,11 @@ impl BasicLayer {
         qkv_bias: bool,
         has_downsample: bool,
     ) -> Result<Self> {
+        if window_size == 0 || depth == 0 {
+            return Err(Error::Config(format!(
+                "BasicLayer requires depth ({depth}) >= 1 and window_size ({window_size}) >= 1"
+            )));
+        }
         let shift_size = window_size / 2;
         let blocks_wl = wl.pp("blocks");
         let mut blocks = Vec::with_capacity(depth);
@@ -1128,8 +1189,20 @@ impl BasicLayer {
         h: usize,
         w: usize,
     ) -> Result<(Tensor, usize, usize, Tensor, usize, usize)> {
-        let hp = h.div_ceil(self.window_size) * self.window_size;
-        let wp = w.div_ceil(self.window_size) * self.window_size;
+        if h == 0 || w == 0 || self.window_size == 0 {
+            return Err(Error::Config(format!(
+                "BasicLayer requires positive h ({h}), w ({w}), and window_size ({})",
+                self.window_size
+            )));
+        }
+        let hp = checked_mul_many(
+            &[h.div_ceil(self.window_size), self.window_size],
+            "BasicLayer Hp",
+        )?;
+        let wp = checked_mul_many(
+            &[w.div_ceil(self.window_size), self.window_size],
+            "BasicLayer Wp",
+        )?;
         let shift_mask = calculate_shift_mask(hp, wp, self.window_size, self.shift_size);
 
         for blk in &self.blocks {
@@ -1181,7 +1254,7 @@ impl SwinTransformer {
         }
         let mut norms = Vec::with_capacity(4);
         for (stage, &dim) in num_features.iter().enumerate() {
-            norms.push(load_layer_norm_f32(
+            norms.push(load_layer_norm_bf16(
                 wl,
                 &format!("norm{stage}"),
                 dim,
@@ -1208,7 +1281,7 @@ impl SwinTransformer {
             let normed_vals = ctx.to_host_f32(&normed)?;
             let c = self.num_features[stage];
             let nchw = blc_to_nchw(&normed_vals, b, c, h, w);
-            outs.push(ctx.from_host_f32(&nchw, [b, c, h, w])?);
+            outs.push(upload_with_dtype(ctx, &nchw, [b, c, h, w], normed.dtype())?);
             cur = next_x;
             wh = next_h;
             ww = next_w;

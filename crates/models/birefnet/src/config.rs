@@ -386,7 +386,16 @@ impl BiRefNetConfig {
                     "BiRefNet stage {stage} num_heads ({heads}) must be >= 1 and divide dim ({dim})"
                 )));
             }
-            let mlp_hidden = ((dim as f64) * self.mlp_ratio) as usize;
+            let mlp_hidden_f = (dim as f64) * self.mlp_ratio;
+            if !mlp_hidden_f.is_finite()
+                || mlp_hidden_f < 1.0
+                || mlp_hidden_f > (usize::MAX as f64)
+            {
+                return Err(Error::Config(format!(
+                    "BiRefNet stage {stage} mlp_hidden ({mlp_hidden_f}) must be finite and in 1..=usize::MAX"
+                )));
+            }
+            let mlp_hidden = mlp_hidden_f as usize;
             if mlp_hidden == 0 {
                 return Err(Error::Config(format!(
                     "BiRefNet stage {stage} mlp_hidden resolved to 0"

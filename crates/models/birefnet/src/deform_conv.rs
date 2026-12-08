@@ -11,7 +11,7 @@ use strassen::{Error, Result};
 
 use crate::swin::{
     BATCH_NORM_EPS, BatchNorm2d, adaptive_avg_pool2d_1x1, apply_relu, apply_unary_f32,
-    bilinear_interpolate_nchw, load_conv2d_f32, sigmoid_f32,
+    bilinear_interpolate_nchw, load_conv2d_bf16, sigmoid_f32, upload_with_dtype,
 };
 
 /// Geometry configuration for [`deform_conv2d`] / [`deform_conv2d_host`].
@@ -406,7 +406,7 @@ pub fn deform_conv2d(
         mask_arg,
         cfg,
     )?;
-    ctx.from_host_f32(&out, out_shape)
+    upload_with_dtype(ctx, &out, out_shape, input.dtype())
 }
 
 /// BiRefNet `DeformableConv2d` (`offset_conv` + `modulator_conv` -> `2 * sigmoid` -> `deform_conv2d`).
@@ -440,7 +440,7 @@ impl DeformableConv2d {
         let off_ch = k2
             .checked_mul(2)
             .ok_or_else(|| Error::Config("DeformableConv2d offset channels overflow".into()))?;
-        let offset_conv = load_conv2d_f32(
+        let offset_conv = load_conv2d_bf16(
             wl,
             "offset_conv",
             Conv2dConfig::new(in_channels, off_ch, (kernel_size, kernel_size))
@@ -448,7 +448,7 @@ impl DeformableConv2d {
                 .with_padding((padding, padding))
                 .with_bias(true),
         )?;
-        let modulator_conv = load_conv2d_f32(
+        let modulator_conv = load_conv2d_bf16(
             wl,
             "modulator_conv",
             Conv2dConfig::new(in_channels, k2, (kernel_size, kernel_size))
@@ -456,7 +456,7 @@ impl DeformableConv2d {
                 .with_padding((padding, padding))
                 .with_bias(true),
         )?;
-        let regular_conv = load_conv2d_f32(
+        let regular_conv = load_conv2d_bf16(
             wl,
             "regular_conv",
             Conv2dConfig::new(in_channels, out_channels, (kernel_size, kernel_size))
@@ -579,7 +579,7 @@ impl AsppDeformable {
         }
 
         let gap_wl = wl.pp("global_avg_pool");
-        let global_avg_pool_conv = load_conv2d_f32(
+        let global_avg_pool_conv = load_conv2d_bf16(
             &gap_wl,
             "1",
             Conv2dConfig::new(in_channels, mid_channels, (1, 1)).with_bias(false),
@@ -599,7 +599,7 @@ impl AsppDeformable {
         let cat_channels = mid_channels
             .checked_mul(total_branches)
             .ok_or_else(|| Error::Config("ASPPDeformable concat channels overflow".into()))?;
-        let conv1 = load_conv2d_f32(
+        let conv1 = load_conv2d_bf16(
             wl,
             "conv1",
             Conv2dConfig::new(cat_channels, out_channels, (1, 1)).with_bias(false),

@@ -15,13 +15,26 @@ use crate::decoder::image2patches_split;
 use crate::deform_conv::{DeformConv2dConfig, DeformableConv2d, deform_conv2d, deform_conv2d_host};
 use crate::model::{
     AlphaMatte, BiRefNet, RgbImage, RgbaImage, composite_on_rgb, composite_on_white,
-    composite_rgba_cutout, preprocess_rgb_imagenet, remove_background,
+    composite_rgba_cutout, preprocess_rgb_imagenet, remove_background, remove_background_with_fn,
 };
+use crate::swin::{BasicLayer, PatchEmbed, PatchMerging, SwinTransformerBlock, WindowAttention};
 
 fn f32_to_le_bytes(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {
         out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn f32_to_bf16_le_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        let bits = v.to_bits();
+        let lsb = (bits >> 16) & 1;
+        let rounded = bits.wrapping_add(0x7fff + lsb);
+        let bf16 = (rounded >> 16) as u16;
+        out.extend_from_slice(&bf16.to_le_bytes());
     }
     out
 }
@@ -45,6 +58,26 @@ fn canonical_swin_l_manifest_keys_and_eval_unused_audit() {
         .iter()
         .map(|w| (w.key.as_str(), w.shape.as_slice()))
         .collect();
+    let dtypes: BTreeMap<&str, DType> = manifest
+        .weights
+        .iter()
+        .map(|w| (w.key.as_str(), w.dtype))
+        .collect();
+
+    // Verify CUDA-compatible BF16 weights on Conv2d/Linear/LayerNorm and FP32 on BatchNorm/RPB.
+    assert_eq!(dtypes.get("bb.patch_embed.proj.weight"), Some(&DType::Bf16));
+    assert_eq!(dtypes.get("bb.patch_embed.norm.weight"), Some(&DType::Bf16));
+    assert_eq!(dtypes.get("bb.layers.0.blocks.0.attn.qkv.weight"), Some(&DType::Bf16));
+    assert_eq!(
+        dtypes.get("bb.layers.0.blocks.0.attn.relative_position_bias_table"),
+        Some(&DType::F32)
+    );
+    assert_eq!(
+        dtypes.get("squeeze_module.0.dec_att.aspp_deforms.1.atrous_conv.regular_conv.weight"),
+        Some(&DType::Bf16)
+    );
+    assert_eq!(dtypes.get("squeeze_module.0.bn_in.running_var"), Some(&DType::F32));
+    assert_eq!(dtypes.get("decoder.conv_out1.0.weight"), Some(&DType::Bf16));
 
     // Backbone (Swin-L: depths=[2, 2, 18, 2], heads=[6, 12, 24, 48], window=12)
     assert_eq!(shapes.get("bb.patch_embed.proj.weight"), Some(&[192, 3, 4, 4].as_slice()));
@@ -297,35 +330,47 @@ fn deform_conv2d_zero_offset_matches_standard_conv2d_and_modulation() {
             }
         }
 
-        // DeformableConv2d module with zero-initialized offset_conv and modulator_conv
-        // produces modulator = 2 * sigmoid(0) = 1.0, matching standard Conv2d identically!
+        // DeformableConv2d module (BF16 weights + BF16 activations, CUDA-compatible) with
+        // zero-initialized offset_conv and modulator_conv produces modulator = 2 * sigmoid(0) = 1.0,
+        // matching BF16 standard Conv2d identically!
         let mut dcn_map = BTreeMap::new();
         dcn_map.insert(
             "dcn.offset_conv.weight".to_owned(),
-            f32_to_le_bytes(&vec![0.0f32; 2 * k * k * c_in * k * k]),
+            f32_to_bf16_le_bytes(&vec![0.0f32; 2 * k * k * c_in * k * k]),
         );
         dcn_map.insert(
             "dcn.offset_conv.bias".to_owned(),
-            f32_to_le_bytes(&vec![0.0f32; 2 * k * k]),
+            f32_to_bf16_le_bytes(&vec![0.0f32; 2 * k * k]),
         );
         dcn_map.insert(
             "dcn.modulator_conv.weight".to_owned(),
-            f32_to_le_bytes(&vec![0.0f32; k * k * c_in * k * k]),
+            f32_to_bf16_le_bytes(&vec![0.0f32; k * k * c_in * k * k]),
         );
         dcn_map.insert(
             "dcn.modulator_conv.bias".to_owned(),
-            f32_to_le_bytes(&vec![0.0f32; k * k]),
+            f32_to_bf16_le_bytes(&vec![0.0f32; k * k]),
         );
-        dcn_map.insert("dcn.regular_conv.weight".to_owned(), f32_to_le_bytes(&weight_vals));
-        dcn_map.insert("dcn.regular_conv.bias".to_owned(), f32_to_le_bytes(&bias_vals));
+        dcn_map.insert(
+            "dcn.regular_conv.weight".to_owned(),
+            f32_to_bf16_le_bytes(&weight_vals),
+        );
+        dcn_map.insert(
+            "dcn.regular_conv.bias".to_owned(),
+            f32_to_bf16_le_bytes(&bias_vals),
+        );
         let dcn_wl = WeightLoader::from_host_bytes_map_on_engine(engine.clone(), dcn_map, 2);
         let dcn_mod =
             DeformableConv2d::from_loader(&dcn_wl.pp("dcn"), c_in, c_out, k, 1, pad, true).unwrap();
-        let mod_out = ctx.to_host_f32(&dcn_mod.forward(&ctx, &x_t).unwrap()).unwrap();
-        for (idx, (&a, &b_v)) in mod_out.iter().zip(ref_vals.iter()).enumerate() {
+        let x_bf16 = ctx.from_host_f32_as_bf16(&input_vals, [b, c_in, h, w]).unwrap();
+        let bf16_ref_t = dcn_mod.regular_conv.forward(&ctx, &x_bf16).unwrap();
+        let bf16_ref = ctx.to_host_f32(&bf16_ref_t).unwrap();
+        let mod_out_t = dcn_mod.forward(&ctx, &x_bf16).unwrap();
+        assert_eq!(mod_out_t.dtype(), DType::Bf16);
+        let mod_out = ctx.to_host_f32(&mod_out_t).unwrap();
+        for (idx, (&a, &b_v)) in mod_out.iter().zip(bf16_ref.iter()).enumerate() {
             assert!(
                 (a - b_v).abs() < 1e-5,
-                "DeformableConv2d(k={k}) init parity mismatch at {idx}: {a} vs {b_v}"
+                "DeformableConv2d(k={k}) BF16 init parity mismatch at {idx}: {a} vs {b_v}"
             );
         }
     }
@@ -597,6 +642,88 @@ fn negative_config_and_shape_validation_returns_config_errors() {
     let mut c = BiRefNetConfig::canonical_swin_l();
     c.imagenet_mean = [f32::NAN, 0.0, 0.0];
     assert_cfg_err(c.validate(), "NaN mean");
+
+    let mut c = BiRefNetConfig::canonical_swin_l();
+    c.mlp_ratio = f64::MAX;
+    assert_cfg_err(c.validate(), "mlp_ratio overflow to inf");
+
+    // remove_background_with_fn refuses non-RGB in_channels upfront.
+    let mut c = BiRefNetConfig::tiny_test();
+    c.in_channels = 4;
+    let valid_img_2x2 = RgbImage::new(2, 2, vec![128; 12]).unwrap();
+    assert!(matches!(
+        remove_background_with_fn(&valid_img_2x2, &c, |_, s| Ok(vec![0.5; s * s])),
+        Err(Error::Config(_))
+    ));
+
+    // Struct-literal corrupted RgbImage / AlphaMatte rejected by composite_* without panicking.
+    let bad_rgb = RgbImage {
+        width: 4,
+        height: 4,
+        data: vec![0; 3],
+    };
+    let good_alpha = AlphaMatte::from_f32(4, 4, vec![0.5; 16]).unwrap();
+    assert!(matches!(
+        composite_rgba_cutout(&bad_rgb, &good_alpha),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        composite_on_rgb(&bad_rgb, &good_alpha, [0, 0, 0]),
+        Err(Error::Config(_))
+    ));
+    let good_rgb = RgbImage::new(4, 4, vec![10; 48]).unwrap();
+    let bad_alpha = AlphaMatte {
+        width: 4,
+        height: 4,
+        alpha_f32: vec![0.5; 2],
+        alpha_u8: vec![128; 2],
+    };
+    assert!(matches!(
+        composite_rgba_cutout(&good_rgb, &bad_alpha),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        composite_on_rgb(&good_rgb, &bad_alpha, [255, 255, 255]),
+        Err(Error::Config(_))
+    ));
+
+    // Swin pub entry points reject zero patch_size / window_size / h / w and malformed masks.
+    let engine = Engine::cpu(SmArch::Sm90);
+    let ctx = StepCtx::with_engine(engine.clone(), 4 * 1024 * 1024).unwrap();
+    let wl = WeightLoader::synthetic_on(engine, QuantLane::Bf16, 11);
+    assert!(matches!(
+        PatchEmbed::from_loader(&wl.pp("pe0"), 3, 16, 0, true),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        WindowAttention::from_loader(&wl.pp("wa0"), 16, 0, 4, true),
+        Err(Error::Config(_))
+    ));
+    let wa = WindowAttention::from_loader(&wl.pp("wa_ok"), 8, 2, 2, true).unwrap();
+    let wa_in = ctx.from_host_f32_as_bf16(&[0.1; 4 * 8], [1, 4, 8]).unwrap();
+    assert!(matches!(
+        wa.forward(&ctx, &wa_in, Some((&[], 0))),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        wa.forward(&ctx, &wa_in, Some((&[0.0; 2], 1))),
+        Err(Error::Config(_))
+    ));
+    let blk = SwinTransformerBlock::from_loader(&wl.pp("blk"), 8, 2, 2, 0, 2.0, true).unwrap();
+    let pm = PatchMerging::from_loader(&wl.pp("pm"), 8).unwrap();
+    let layer = BasicLayer::from_loader(&wl.pp("layer"), 8, 1, 2, 2, 2.0, true, false).unwrap();
+    assert!(matches!(
+        blk.forward(&ctx, &wa_in, 0, 2, &[]),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        pm.forward(&ctx, &wa_in, 2, 0),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        layer.forward(&ctx, wa_in, 0, 2),
+        Err(Error::Config(_))
+    ));
 
     // Image & preprocess negative tests
     assert!(matches!(RgbImage::new(0, 4, vec![]), Err(Error::Config(_))));

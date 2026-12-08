@@ -15,7 +15,7 @@ use crate::config::{BiRefNetConfig, DecoderAttention};
 use crate::deform_conv::AsppDeformable;
 use crate::swin::{
     BATCH_NORM_EPS, BatchNorm2d, add_tensors_f32, apply_relu, apply_sigmoid,
-    bilinear_interpolate_nchw, load_conv2d_f32, mul_spatial_gate_f32,
+    bilinear_interpolate_nchw, load_conv2d_bf16, mul_spatial_gate_f32, upload_with_dtype,
 };
 
 /// Space-to-depth grid patch split matching `einops.rearrange`:
@@ -76,7 +76,7 @@ pub(crate) fn image2patches_split(
         }
     }
 
-    ctx.from_host_f32(&out, [b, c_out, ref_h, ref_w])
+    upload_with_dtype(ctx, &out, [b, c_out, ref_h, ref_w], image.dtype())
 }
 
 /// `SimpleConvs` input-image injector (`conv1(3×3) -> conv_out(3×3)`, no activation).
@@ -93,14 +93,14 @@ impl SimpleConvs {
         out_channels: usize,
         inter_channels: usize,
     ) -> Result<Self> {
-        let conv1 = load_conv2d_f32(
+        let conv1 = load_conv2d_bf16(
             wl,
             "conv1",
             Conv2dConfig::new(in_channels, inter_channels, (3, 3))
                 .with_padding((1, 1))
                 .with_bias(true),
         )?;
-        let conv_out = load_conv2d_f32(
+        let conv_out = load_conv2d_bf16(
             wl,
             "conv_out",
             Conv2dConfig::new(inter_channels, out_channels, (3, 3))
@@ -125,7 +125,7 @@ pub struct BasicLatBlk {
 impl BasicLatBlk {
     pub fn from_loader(wl: &WeightLoader, in_channels: usize, out_channels: usize) -> Result<Self> {
         Ok(Self {
-            conv: load_conv2d_f32(
+            conv: load_conv2d_bf16(
                 wl,
                 "conv",
                 Conv2dConfig::new(in_channels, out_channels, (1, 1)).with_bias(true),
@@ -156,7 +156,7 @@ impl BasicDecBlk {
         cfg: &BiRefNetConfig,
     ) -> Result<Self> {
         let inter_channels = cfg.decoder_inter_channels(in_channels)?;
-        let conv_in = load_conv2d_f32(
+        let conv_in = load_conv2d_bf16(
             wl,
             "conv_in",
             Conv2dConfig::new(in_channels, inter_channels, (3, 3))
@@ -184,7 +184,7 @@ impl BasicDecBlk {
                 cfg.use_batch_norm,
             )?),
         };
-        let conv_out = load_conv2d_f32(
+        let conv_out = load_conv2d_bf16(
             wl,
             "conv_out",
             Conv2dConfig::new(inter_channels, out_channels, (3, 3))
@@ -246,7 +246,7 @@ impl GdtGate {
         use_bn: bool,
     ) -> Result<Self> {
         let gdt_wl = wl.pp(format!("gdt_convs_{stage}"));
-        let conv = load_conv2d_f32(
+        let conv = load_conv2d_bf16(
             &gdt_wl,
             "0",
             Conv2dConfig::new(in_channels, gdt_channels, (3, 3))
@@ -264,7 +264,7 @@ impl GdtGate {
             None
         };
         let attn_wl = wl.pp(format!("gdt_convs_attn_{stage}"));
-        let attn_conv = load_conv2d_f32(
+        let attn_conv = load_conv2d_bf16(
             &attn_wl,
             "0",
             Conv2dConfig::new(gdt_channels, 1, (1, 1)).with_bias(true),
@@ -375,7 +375,7 @@ impl BiRefNetDecoder {
             None
         };
 
-        let conv_out1 = load_conv2d_f32(
+        let conv_out1 = load_conv2d_bf16(
             &wl.pp("conv_out1"),
             "0",
             Conv2dConfig::new(ch[3] / 2 + ipt_out(4), 1, (1, 1)).with_bias(true),
