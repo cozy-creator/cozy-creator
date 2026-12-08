@@ -126,6 +126,10 @@ pub enum LinearBackend {
     Fp8Rowwise,
     /// Blackwell SM120 NVFP4 SVDQuant GEMM (`svdq.nvfp4`).
     SvdqNvfp4,
+    /// Block-scaled plain NVFP4 GEMM (`nvfp4`).
+    Nvfp4,
+    /// Group-16 W4A8 ConvRot-256 `mma.sync` GEMM (`w4a8.convrot`).
+    W4A8ConvRot,
 }
 
 /// Selected backend for scaled dot-product attention (SDPA).
@@ -172,6 +176,10 @@ pub fn select_linear_backend(
         }
         QuantLane::SvdqNvfp4 if matches!(arch, SmArch::Sm100 | SmArch::Sm120) => {
             LinearBackend::SvdqNvfp4
+        }
+        QuantLane::Nvfp4 if arch.supports_blackwell_fp4() => LinearBackend::Nvfp4,
+        QuantLane::W4A8ConvRot if has_cozy_int8 && !matches!(arch, SmArch::Sm103) => {
+            LinearBackend::W4A8ConvRot
         }
         _ => LinearBackend::CublasLtBf16,
     }
@@ -228,6 +236,8 @@ pub struct QuantKernelCapabilities {
     pub has_int8_gemv: bool,
     pub has_fp8_gemm: bool,
     pub has_svdq: bool,
+    pub has_w4a8: bool,
+    pub has_nvfp4: bool,
     pub has_conv8: bool,
     pub has_rotate_prologue: bool,
     pub has_rms_rope: bool,
@@ -243,6 +253,8 @@ impl QuantKernelCapabilities {
             has_int8_gemv: ops.has_int8_gemv(),
             has_fp8_gemm: ops.has_fp8_gemm(),
             has_svdq: ops.has_svdq(),
+            has_w4a8: ops.has_w4a8(),
+            has_nvfp4: ops.has_nvfp4(),
             has_conv8: ops.has_conv8(),
             has_rotate_prologue: ops.has_rotate_prologue(),
             has_rms_rope: ops.has_rms_rope(),
@@ -360,6 +372,12 @@ pub fn select_quant_linear_backend(
         }
         QuantLane::SvdqNvfp4 if arch.supports_blackwell_fp4() && caps.has_svdq => {
             LinearBackend::SvdqNvfp4
+        }
+        QuantLane::Nvfp4 if arch.supports_blackwell_fp4() && caps.has_nvfp4 => {
+            LinearBackend::Nvfp4
+        }
+        QuantLane::W4A8ConvRot if !matches!(arch, SmArch::Sm103) && caps.has_w4a8 => {
+            LinearBackend::W4A8ConvRot
         }
         _ => LinearBackend::CublasLtBf16,
     }
@@ -593,6 +611,123 @@ pub fn validate_quant_linear_shapes(
         .map_err(|_| Error::Config(format!("{op_name} n={n} exceeds i32::MAX")))?;
     let k_i32 = i32::try_from(k)
         .map_err(|_| Error::Config(format!("{op_name} k={k} exceeds i32::MAX")))?;
+    Ok((m_i32, n_i32, k_i32))
+}
+
+/// Validate shapes, alignment, prologue invariants, and buffer sizes for `linear_w4a8` (`w4a8.convrot`,
+/// group-16 E4M3 group scales, ConvRot-256 rotated INT8 activations).
+/// Returns validated `(m, n, k)` as `(i32, i32, i32)`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_w4a8_shapes(
+    x_dims: &[usize],
+    out_dims: &[usize],
+    q_act_numel: usize,
+    act_scales_numel: usize,
+    w_bytes: usize,
+    group_scale_numel: usize,
+    w_scale_numel: usize,
+    codebook_numel: Option<usize>,
+    prologue: Option<&crate::kernels::abi::CozyInt8Prologue>,
+) -> Result<(i32, i32, i32)> {
+    let reads_packed_2k = match prologue {
+        Some(p) => validate_prologue(p)?,
+        None => false,
+    };
+    if x_dims.len() != 2 || out_dims.len() != 2 {
+        return Err(Error::Config(format!(
+            "linear_w4a8 expects 2D x and out views (got x={x_dims:?}, out={out_dims:?})"
+        )));
+    }
+    let (m, x_k) = (x_dims[0], x_dims[1]);
+    let (out_m, n) = (out_dims[0], out_dims[1]);
+    let k = if reads_packed_2k {
+        if !x_k.is_multiple_of(2) {
+            return Err(Error::Config(format!(
+                "linear_w4a8 gated prologue requires even x_k, got {x_k}"
+            )));
+        }
+        x_k / 2
+    } else {
+        x_k
+    };
+    if m == 0 || n == 0 || k == 0 || out_m != m || !k.is_multiple_of(256) || k > 32_768 {
+        return Err(Error::Config(format!(
+            "linear_w4a8 shape invalid: x=[{m},{x_k}], out={out_dims:?} (requires m>0, n>0, k>0, k%256==0, k<=32768)"
+        )));
+    }
+    let mk = m
+        .checked_mul(k)
+        .ok_or_else(|| Error::Config("linear_w4a8 activation element count overflow".into()))?;
+    let req_w_bytes = n
+        .checked_mul(k / 2)
+        .ok_or_else(|| Error::Config("linear_w4a8 weight byte count overflow".into()))?;
+    let req_group_scales = n
+        .checked_mul(k / 16)
+        .ok_or_else(|| Error::Config("linear_w4a8 group_scale count overflow".into()))?;
+    if q_act_numel < mk
+        || act_scales_numel < m
+        || w_bytes < req_w_bytes
+        || group_scale_numel < req_group_scales
+        || w_scale_numel < n
+    {
+        return Err(Error::Config(format!(
+            "linear_w4a8 buffer too small for [{m},{k}]->[{m},{n}]: q_act={q_act_numel} (>={mk}), act_scales={act_scales_numel} (>={m}), w_bytes={w_bytes} (>={req_w_bytes}), group_scale={group_scale_numel} (>={req_group_scales}), w_scale={w_scale_numel} (>={n})"
+        )));
+    }
+    if let Some(cb) = codebook_numel
+        && cb < 16
+    {
+        return Err(Error::Config(format!(
+            "linear_w4a8 codebook too small: got {cb}, need >= 16"
+        )));
+    }
+    let m_i32 =
+        i32::try_from(m).map_err(|_| Error::Config(format!("linear_w4a8 m={m} exceeds i32::MAX")))?;
+    let n_i32 =
+        i32::try_from(n).map_err(|_| Error::Config(format!("linear_w4a8 n={n} exceeds i32::MAX")))?;
+    let k_i32 =
+        i32::try_from(k).map_err(|_| Error::Config(format!("linear_w4a8 k={k} exceeds i32::MAX")))?;
+    Ok((m_i32, n_i32, k_i32))
+}
+
+/// Validate shapes, alignment, and buffer sizes for plain block-scaled NVFP4 (`nvfp4`, block size 16).
+/// Returns validated `(m, n, k)` as `(i32, i32, i32)`.
+pub fn validate_nvfp4_shapes(
+    x_dims: &[usize],
+    out_dims: &[usize],
+    w_bytes: usize,
+    w_scale_numel: usize,
+    w_scale_2_numel: usize,
+) -> Result<(i32, i32, i32)> {
+    if x_dims.len() != 2 || out_dims.len() != 2 {
+        return Err(Error::Config(format!(
+            "linear_nvfp4 expects 2D x and out views (got x={x_dims:?}, out={out_dims:?})"
+        )));
+    }
+    let (m, k) = (x_dims[0], x_dims[1]);
+    let (out_m, n) = (out_dims[0], out_dims[1]);
+    if m == 0 || n == 0 || k == 0 || out_m != m || !k.is_multiple_of(16) {
+        return Err(Error::Config(format!(
+            "linear_nvfp4 shape invalid: x=[{m},{k}], out={out_dims:?} (requires m>0, n>0, k>0, k%16==0)"
+        )));
+    }
+    let req_w_bytes = n
+        .checked_mul(k / 2)
+        .ok_or_else(|| Error::Config("linear_nvfp4 weight byte count overflow".into()))?;
+    let req_w_scales = n
+        .checked_mul(k / 16)
+        .ok_or_else(|| Error::Config("linear_nvfp4 scale count overflow".into()))?;
+    if w_bytes < req_w_bytes || w_scale_numel < req_w_scales || w_scale_2_numel < 1 {
+        return Err(Error::Config(format!(
+            "linear_nvfp4 buffer too small for [{m},{k}]->[{m},{n}]: w_bytes={w_bytes} (>={req_w_bytes}), w_scale={w_scale_numel} (>={req_w_scales}), scale_2={w_scale_2_numel} (>=1)"
+        )));
+    }
+    let m_i32 = i32::try_from(m)
+        .map_err(|_| Error::Config(format!("linear_nvfp4 m={m} exceeds i32::MAX")))?;
+    let n_i32 = i32::try_from(n)
+        .map_err(|_| Error::Config(format!("linear_nvfp4 n={n} exceeds i32::MAX")))?;
+    let k_i32 = i32::try_from(k)
+        .map_err(|_| Error::Config(format!("linear_nvfp4 k={k} exceeds i32::MAX")))?;
     Ok((m_i32, n_i32, k_i32))
 }
 
@@ -837,7 +972,8 @@ pub mod gpu {
     use crate::ops::{
         Fp8GemmFamily, Int8GemmBackend, QuantKernelCapabilities, SdpaBackend, select_conv8_config,
         select_fp8_gemm_family, select_int8_gemm_backend, select_sdpa_backend,
-        validate_conv8_3d_shapes, validate_quant_linear_shapes, validate_svdq_shapes,
+        validate_conv8_3d_shapes, validate_nvfp4_shapes, validate_quant_linear_shapes,
+        validate_svdq_shapes, validate_w4a8_shapes,
     };
     use crate::tensor::{DType, TensorView};
     use crate::{Error, Result};
@@ -1712,6 +1848,209 @@ pub mod gpu {
         )
     }
 
+    /// Execute group-16 W4A8 ConvRot-256 linear projection (`w4a8.convrot`):
+    /// `cozy_int8_rotate_quantize` (with optional fused `CozyInt8Prologue`) + `strassen_w4a8_gemm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_w4a8(
+        ops: &StrassenKernelOps,
+        arch: SmArch,
+        x: &TensorView,
+        q_act: &TensorView,
+        act_scales: &TensorView,
+        w: &TensorView,
+        group_scale: &TensorView,
+        w_scale: &TensorView,
+        codebook: Option<&TensorView>,
+        bias: Option<&TensorView>,
+        out: &TensorView,
+        prologue: Option<&CozyInt8Prologue>,
+        config: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if matches!(arch, SmArch::Sm103) || !ops.has_w4a8() {
+            return Err(Error::Unsupported(format!(
+                "linear_w4a8 unavailable on {arch:?} (sidecar has_w4a8={})",
+                ops.has_w4a8()
+            )));
+        }
+        let x_half = is_half_dtype(x.dtype())?;
+        let out_half = is_half_dtype(out.dtype())?;
+        if q_act.dtype() != DType::I8 {
+            return Err(Error::Config(format!(
+                "linear_w4a8 requires I8 q_act (got {})",
+                q_act.dtype()
+            )));
+        }
+        if !matches!(w.dtype(), DType::U8 | DType::I8)
+            || !matches!(group_scale.dtype(), DType::U8 | DType::Fp8E4m3)
+        {
+            return Err(Error::Config(format!(
+                "linear_w4a8 requires U8/I8 w and U8/Fp8E4m3 group_scale (got w={}, group_scale={})",
+                w.dtype(),
+                group_scale.dtype()
+            )));
+        }
+        if act_scales.dtype() != DType::F32 || w_scale.dtype() != DType::F32 {
+            return Err(Error::Config(format!(
+                "linear_w4a8 requires F32 act_scales and w_scale (got act_scales={}, w_scale={})",
+                act_scales.dtype(),
+                w_scale.dtype()
+            )));
+        }
+        if let Some(cb) = codebook
+            && cb.dtype() != DType::F32
+        {
+            return Err(Error::Config(format!(
+                "linear_w4a8 requires F32 codebook (got {})",
+                cb.dtype()
+            )));
+        }
+        let (m_i32, n_i32, k_i32) = validate_w4a8_shapes(
+            x.dims(),
+            out.dims(),
+            q_act.numel(),
+            act_scales.numel(),
+            w.byte_len(),
+            group_scale.numel(),
+            w_scale.numel(),
+            codebook.map(TensorView::numel),
+            prologue,
+        )?;
+        let n = n_i32 as usize;
+        if let Some(b) = bias
+            && (b.dtype() != out.dtype() || b.numel() != n)
+        {
+            return Err(Error::Config(format!(
+                "linear_w4a8 bias mismatch: expected {n} {} elements, got {:?} ({})",
+                out.dtype(),
+                b.dims(),
+                b.dtype()
+            )));
+        }
+        if let Some(p) = prologue {
+            ops.rotate_quantize_prologue(
+                x.ptr(),
+                x_half,
+                q_act.ptr(),
+                act_scales.ptr(),
+                m_i32,
+                k_i32,
+                p,
+                stream,
+            )?;
+        } else if x_half {
+            let empty = CozyInt8Prologue::default();
+            ops.rotate_quantize_prologue(
+                x.ptr(),
+                true,
+                q_act.ptr(),
+                act_scales.ptr(),
+                m_i32,
+                k_i32,
+                &empty,
+                stream,
+            )?;
+        } else {
+            ops.int8_rotate_quantize(
+                x.ptr(),
+                q_act.ptr(),
+                act_scales.ptr(),
+                m_i32,
+                k_i32,
+                None,
+                stream,
+            )?;
+        }
+        ops.w4a8_gemm(
+            q_act.ptr(),
+            w.ptr(),
+            group_scale.ptr(),
+            codebook.map(TensorView::ptr),
+            act_scales.ptr(),
+            w_scale.ptr(),
+            bias.map(TensorView::ptr),
+            out.ptr(),
+            out_half,
+            m_i32,
+            n_i32,
+            k_i32,
+            config,
+            stream,
+        )
+    }
+
+    /// Execute plain block-scaled NVFP4 linear projection (`nvfp4`, block size 16):
+    /// dispatches `strassen_nvfp4_gemm` on Blackwell `sm_120`/`sm_121` when exported by the sidecar,
+    /// or returns an explicit `Error::Unsupported` naming the SM arch and missing symbol.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_nvfp4(
+        ops: &StrassenKernelOps,
+        arch: SmArch,
+        x: &TensorView,
+        w: &TensorView,
+        w_scale: &TensorView,
+        w_scale_2: &TensorView,
+        bias: Option<&TensorView>,
+        out: &TensorView,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if !arch.supports_blackwell_fp4() || !ops.has_nvfp4() {
+            return Err(Error::Unsupported(format!(
+                "linear_nvfp4 requires Blackwell sm120/sm121 and sidecar strassen_nvfp4_gemm (arch={arch:?}, has_nvfp4={})",
+                ops.has_nvfp4()
+            )));
+        }
+        let x_half = is_half_dtype(x.dtype())?;
+        let out_half = is_half_dtype(out.dtype())?;
+        if !matches!(w.dtype(), DType::U8 | DType::I8)
+            || !matches!(w_scale.dtype(), DType::U8 | DType::Fp8E4m3)
+        {
+            return Err(Error::Config(format!(
+                "linear_nvfp4 requires U8/I8 w and U8/Fp8E4m3 w_scale (got w={}, w_scale={})",
+                w.dtype(),
+                w_scale.dtype()
+            )));
+        }
+        if w_scale_2.dtype() != DType::F32 {
+            return Err(Error::Config(format!(
+                "linear_nvfp4 requires F32 scale_2 (got {})",
+                w_scale_2.dtype()
+            )));
+        }
+        let (m_i32, n_i32, k_i32) = validate_nvfp4_shapes(
+            x.dims(),
+            out.dims(),
+            w.byte_len(),
+            w_scale.numel(),
+            w_scale_2.numel(),
+        )?;
+        let n = n_i32 as usize;
+        if let Some(b) = bias
+            && (b.dtype() != out.dtype() || b.numel() != n)
+        {
+            return Err(Error::Config(format!(
+                "linear_nvfp4 bias mismatch: expected {n} {} elements, got {:?} ({})",
+                out.dtype(),
+                b.dims(),
+                b.dtype()
+            )));
+        }
+        ops.nvfp4_gemm(
+            x.ptr(),
+            x_half,
+            w.ptr(),
+            w_scale.ptr(),
+            w_scale_2.ptr(),
+            bias.map(TensorView::ptr),
+            out.ptr(),
+            out_half,
+            m_i32,
+            n_i32,
+            k_i32,
+            stream,
+        )
+    }
+
     /// Execute `SmArch`-aware NDHWC INT8 ConvRot 3D convolution (`strassen_conv8`), automatically
     /// selecting the per-SM tile config and falling back from config `2` (132 KiB) to config `0`
     /// (99 KiB) / config `1` (65 KiB) when opt-in shared memory or channel stride requires it.
@@ -2180,6 +2519,8 @@ mod tests {
             has_int8_gemv: true,
             has_fp8_gemm: true,
             has_svdq: true,
+            has_w4a8: true,
+            has_nvfp4: true,
             has_conv8: true,
             has_rotate_prologue: true,
             has_rms_rope: true,
@@ -3097,5 +3438,121 @@ mod tests {
         let nhwc = reference::nchw_to_nhwc_bf16(&src, batch, c, hw);
         let back = reference::nhwc_to_nchw_bf16(&nhwc, batch, c, hw);
         assert_eq!(src, back);
+    }
+
+    #[test]
+    fn xs238_t2_w4a8_and_nvfp4_dispatch_and_shape_validation() {
+        let caps = QuantKernelCapabilities {
+            has_w4a8: true,
+            has_nvfp4: true,
+            ..QuantKernelCapabilities::default()
+        };
+        let empty = QuantKernelCapabilities::default();
+
+        // W4A8ConvRot supported on sm80..sm121 except sm103 (B300 lacks INT8 MMA).
+        for sm in [
+            SmArch::Sm80,
+            SmArch::Sm86,
+            SmArch::Sm89,
+            SmArch::Sm90,
+            SmArch::Sm100,
+            SmArch::Sm120,
+            SmArch::Sm121,
+        ] {
+            assert_eq!(
+                select_quant_linear_backend(sm, QuantLane::W4A8ConvRot, caps),
+                LinearBackend::W4A8ConvRot
+            );
+            assert_eq!(
+                select_quant_linear_backend(sm, QuantLane::W4A8ConvRot, empty),
+                LinearBackend::CublasLtBf16
+            );
+        }
+        assert_eq!(
+            select_quant_linear_backend(SmArch::Sm103, QuantLane::W4A8ConvRot, caps),
+            LinearBackend::CublasLtBf16
+        );
+
+        // Plain NVFP4 supported on Blackwell sm120/sm121 only when sidecar exports it.
+        assert_eq!(
+            select_quant_linear_backend(SmArch::Sm120, QuantLane::Nvfp4, caps),
+            LinearBackend::Nvfp4
+        );
+        assert_eq!(
+            select_quant_linear_backend(SmArch::Sm121, QuantLane::Nvfp4, caps),
+            LinearBackend::Nvfp4
+        );
+        assert_eq!(
+            select_quant_linear_backend(SmArch::Sm89, QuantLane::Nvfp4, caps),
+            LinearBackend::CublasLtBf16
+        );
+        assert_eq!(
+            select_quant_linear_backend(SmArch::Sm120, QuantLane::Nvfp4, empty),
+            LinearBackend::CublasLtBf16
+        );
+
+        // W4A8 shape validator: valid plain + valid gated 2*K SiTU prologue + invalid cases.
+        assert_eq!(
+            validate_w4a8_shapes(
+                &[16, 512],
+                &[16, 256],
+                16 * 512,
+                16,
+                256 * 256,
+                256 * 32,
+                256,
+                Some(16),
+                None,
+            )
+            .unwrap(),
+            (16, 256, 512)
+        );
+        let situ_pro = crate::kernels::abi::CozyInt8Prologue {
+            activation: crate::kernels::abi::CozyInt8Prologue::ACT_SITU,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_w4a8_shapes(
+                &[8, 1024],
+                &[8, 256],
+                8 * 512,
+                8,
+                256 * 256,
+                256 * 32,
+                256,
+                None,
+                Some(&situ_pro),
+            )
+            .unwrap(),
+            (8, 256, 512)
+        );
+        // k not divisible by 256 rejected
+        assert!(
+            validate_w4a8_shapes(&[8, 128], &[8, 256], 8 * 128, 8, 256 * 64, 256 * 8, 256, None, None)
+                .is_err()
+        );
+        // short codebook rejected
+        assert!(
+            validate_w4a8_shapes(
+                &[8, 256],
+                &[8, 128],
+                8 * 256,
+                8,
+                128 * 128,
+                128 * 16,
+                128,
+                Some(8),
+                None,
+            )
+            .is_err()
+        );
+
+        // Plain NVFP4 shape validator: valid + k%16 check + scale_2 check.
+        assert_eq!(
+            validate_nvfp4_shapes(&[16, 128], &[16, 64], 64 * 64, 64 * 8, 1).unwrap(),
+            (16, 64, 128)
+        );
+        assert!(validate_nvfp4_shapes(&[16, 24], &[16, 64], 64 * 12, 64 * 2, 1).is_err());
+        assert!(validate_nvfp4_shapes(&[16, 128], &[16, 64], 64 * 64, 64 * 8, 0).is_err());
     }
 }

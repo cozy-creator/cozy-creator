@@ -30,13 +30,14 @@ pub use conv::{
     PadMode1d, SpatialTileConfig,
 };
 pub use linear::{Linear, LinearPrologue};
-pub use norm::{AdalnTable, GroupNorm, LayerNorm, LayerScale, RMSNorm};
+pub use norm::{AdalnTable, GroupNorm, LayerNorm, LayerScale, RMSNorm, RMSNorm2d};
 pub use ops::{
     GateMode, add_in_place, affine_modulate, broadcast_channel_add_in_place, cat, causal_pad3d,
     cfg_blend, clamp_in_place, contiguous, copy_into, euler_step_in_place, gate_residual_in_place,
-    gate_residual_in_place_with_mode, geglu, gelu_tanh, kaiser_sinc_resample1d, pad_1d_replicate,
-    scale_in_place, sigmoid_mul, silu, situ, situ_split, snake_beta, snake1d, swiglu, swiglu_split,
-    to_dtype, to_layout, upsample_nearest_2d,
+    gate_residual_in_place_with_mode, geglu, gelu_tanh, interpolate_2d_bicubic,
+    kaiser_sinc_resample1d, pad_1d_replicate, pixel_shuffle_2d, pixel_unshuffle_2d, scale_in_place,
+    sigmoid_mul, silu, situ, situ_split, snake_beta, snake1d, swiglu, swiglu_split, to_dtype,
+    to_layout, upsample_nearest_2d,
 };
 pub use rope::{RopeLayout, RopeTable};
 pub use crate::v1::weights::{CausalPad3d, Conv2dConfig, Conv3dConfig};

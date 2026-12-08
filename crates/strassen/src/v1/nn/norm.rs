@@ -1,17 +1,18 @@
 //! Normalization, LayerScale, and pre-baked AdaLN table modules (`strassen::nn`).
 //!
-//! Includes [`RMSNorm`], [`LayerNorm`], [`GroupNorm`] (with fused SiLU & time-isolated 5D video
-//! mode), [`LayerScale`], and [`AdalnTable`], all strictly `#![forbid(unsafe_code)]`.
+//! Includes [`RMSNorm`], [`RMSNorm2d`], [`LayerNorm`], [`GroupNorm`] (with fused SiLU &
+//! time-isolated 5D video mode), [`LayerScale`], and [`AdalnTable`], all strictly
+//! `#![forbid(unsafe_code)]`.
 
 #![forbid(unsafe_code)]
 
 use crate::v1::ctx::StepCtx;
 #[cfg(feature = "cuda")]
-use crate::v1::nn::ops::{add_in_place, affine_modulate};
+use crate::v1::nn::ops::{add_in_place, affine_modulate, copy_into, to_layout};
 use crate::v1::nn::ops::{contiguous, resolve_rows_per_mod};
 #[cfg(feature = "cuda")]
 use crate::v1::tensor::DType;
-use crate::v1::tensor::Tensor;
+use crate::v1::tensor::{Layout, Tensor};
 use crate::v1::weights::WeightTensor;
 use crate::{Error, Result};
 
@@ -308,6 +309,225 @@ impl RMSNorm {
                     v += sh[mr_sh * cols + c];
                 }
                 res[r * cols + c] = v;
+            }
+        }
+        ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+        Ok(out)
+    }
+}
+
+/// Spatial channel-wise RMS Normalization over 4D NCHW `[B, C, H, W]` tensors with optional
+/// per-channel affine `weight` (`[C]` or `[C, 1, 1]`) and optional `bias` (`[C]` or `[C, 1, 1]`):
+///
+/// `out[b, c, h, w] = (x[b, c, h, w] / sqrt(mean_c(x[b, :, h, w]^2) + eps)) * weight[c]? + bias[c]?`
+///
+/// Used by `WanVSR` (`lq_proj`) and `AutoencoderKLQwenImage` (`QwenImageRMS_norm`). Executes in
+/// exact FP32 accumulation on CPU and composes existing NCHW<->NHWC + fused `RMSNorm` primitives
+/// on CUDA.
+#[derive(Debug, Clone)]
+pub struct RMSNorm2d {
+    pub weight: Option<WeightTensor>,
+    pub bias: Option<WeightTensor>,
+    pub channels: usize,
+    pub eps: f32,
+}
+
+impl RMSNorm2d {
+    /// Construct a weight-free (non-affine) `RMSNorm2d`.
+    pub fn no_affine(channels: usize, eps: f32) -> Self {
+        Self {
+            weight: None,
+            bias: None,
+            channels,
+            eps,
+        }
+    }
+
+    /// Construct an affine `RMSNorm2d` from a per-channel weight tensor (`[C]` or `[C, 1, 1]`).
+    pub fn from_weight(weight: WeightTensor, channels: usize, eps: f32) -> Result<Self> {
+        let w_numel = weight.shape.numel()?;
+        if w_numel != channels {
+            return Err(Error::Config(format!(
+                "RMSNorm2d weight numel {w_numel} != channels {channels} (shape {:?})",
+                weight.shape.as_slice()
+            )));
+        }
+        Ok(Self {
+            weight: Some(weight),
+            bias: None,
+            channels,
+            eps,
+        })
+    }
+
+    /// Attach an optional per-channel bias tensor (`[C]` or `[C, 1, 1]`).
+    pub fn with_bias(mut self, bias: WeightTensor) -> Result<Self> {
+        let b_numel = bias.shape.numel()?;
+        if b_numel != self.channels {
+            return Err(Error::Config(format!(
+                "RMSNorm2d bias numel {b_numel} != channels {} (shape {:?})",
+                self.channels,
+                bias.shape.as_slice()
+            )));
+        }
+        self.bias = Some(bias);
+        Ok(self)
+    }
+
+    /// Normalize `[B, C, H, W]` along channel axis `1` with exact FP32 RMS reduction.
+    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+        x.validate_live()?;
+        if x.ndim() != 4 {
+            return Err(Error::Config(format!(
+                "RMSNorm2d expects 4D [B, C, H, W] input, got {:?}",
+                x.shape()
+            )));
+        }
+        let (batch, channels, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
+        if channels == 0 || channels != self.channels {
+            return Err(Error::Config(format!(
+                "RMSNorm2d channels {channels} != configured {}",
+                self.channels
+            )));
+        }
+        if let Some(ref wt) = self.weight {
+            let w_numel = wt.shape.numel()?;
+            if w_numel != channels {
+                return Err(Error::Config(format!(
+                    "RMSNorm2d weight numel {w_numel} != channels {channels}"
+                )));
+            }
+        }
+        if let Some(ref bt) = self.bias {
+            let b_numel = bt.shape.numel()?;
+            if b_numel != channels {
+                return Err(Error::Config(format!(
+                    "RMSNorm2d bias numel {b_numel} != channels {channels}"
+                )));
+            }
+        }
+
+        let x_c = contiguous(ctx, x)?;
+        if x_c.numel() == 0 {
+            return Ok(ctx
+                .alloc([batch, channels, h, w], x_c.dtype())?
+                .with_layout(Layout::Nchw));
+        }
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            let rms = RMSNorm {
+                weight: self.weight.clone(),
+                dim: self.channels,
+                eps: self.eps,
+                zero_center: false,
+            };
+            return ctx
+                .scoped_out([batch, channels, h, w], x_c.dtype(), |s, out| match x_c.dtype() {
+                    DType::Bf16 => {
+                        let x_nchw = x_c.clone().with_layout(Layout::Nchw);
+                        let nhwc = to_layout(s, &x_nchw, Layout::Nhwc)?;
+                        let normed = rms.forward(s, &nhwc)?;
+                        if let Some(ref b) = self.bias {
+                            let cuda = s.engine().cuda_inner()?;
+                            let dst_va = cuda.resolve_va(&normed)?;
+                            let bias_va = cuda.resolve_va(b.as_tensor())?;
+                            let rows = batch * h * w;
+                            if cuda
+                                .ops()
+                                .add_bias_bf16(
+                                    dst_va,
+                                    bias_va,
+                                    rows as i64,
+                                    channels as i32,
+                                    cuda.compute_stream(),
+                                )
+                                .is_err()
+                            {
+                                let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                                    Error::Kernel(
+                                        "CUDA sidecar missing strassen_add_bias_bf16 for RMSNorm2d"
+                                            .into(),
+                                    )
+                                })?;
+                                conv_ops.add_bias_bf16(
+                                    dst_va,
+                                    bias_va,
+                                    rows,
+                                    channels,
+                                    cuda.compute_stream(),
+                                )?;
+                            }
+                        }
+                        let cuda = s.engine().cuda_inner()?;
+                        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                            Error::Kernel(
+                                "CUDA sidecar missing strassen_conv_vae bundle for RMSNorm2d"
+                                    .into(),
+                            )
+                        })?;
+                        conv_ops.nhwc_to_nchw_bf16(
+                            cuda.resolve_va(&normed)?,
+                            cuda.resolve_va(out)?,
+                            batch,
+                            channels,
+                            h * w,
+                            cuda.compute_stream(),
+                        )
+                    }
+                    DType::F32 => {
+                        if self.bias.is_some() {
+                            return Err(Error::Unsupported(
+                                "CUDA F32 RMSNorm2d with bias is not yet exported by sidecar; use BF16 or weight-only F32"
+                                    .into(),
+                            ));
+                        }
+                        let nhwc = contiguous(s, &x_c.permute(&[0, 2, 3, 1])?)?;
+                        let normed = rms.forward(s, &nhwc)?;
+                        let nchw = contiguous(s, &normed.permute(&[0, 3, 1, 2])?)?;
+                        copy_into(s, &nchw, out)
+                    }
+                    dt => Err(Error::Unsupported(format!(
+                        "CUDA RMSNorm2d requires BF16 or F32 (got {dt})"
+                    ))),
+                })
+                .map(|t| t.with_layout(Layout::Nchw));
+        }
+
+        let out = ctx
+            .alloc([batch, channels, h, w], x_c.dtype())?
+            .with_layout(Layout::Nchw);
+        let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+        let w_vals = match &self.weight {
+            Some(wt) => Some(ctx.engine().read_weight_f32_cpu(wt)?),
+            None => None,
+        };
+        let b_vals = match &self.bias {
+            Some(bt) => Some(ctx.engine().read_weight_f32_cpu(bt)?),
+            None => None,
+        };
+        let hw = h * w;
+        let mut res = vec![0.0f32; x_vals.len()];
+        for bi in 0..batch {
+            let b_base = bi * channels * hw;
+            for sp in 0..hw {
+                let mut sum_sq = 0.0f32;
+                for ci in 0..channels {
+                    let v = x_vals[b_base + ci * hw + sp];
+                    sum_sq += v * v;
+                }
+                let inv_rms = 1.0f32 / (sum_sq / (channels as f32) + self.eps).sqrt();
+                for ci in 0..channels {
+                    let idx = b_base + ci * hw + sp;
+                    let mut v = x_vals[idx] * inv_rms;
+                    if let Some(ref wv) = w_vals {
+                        v *= wv[ci];
+                    }
+                    if let Some(ref bv) = b_vals {
+                        v += bv[ci];
+                    }
+                    res[idx] = v;
+                }
             }
         }
         ctx.engine().write_tensor_f32_cpu(&out, &res)?;

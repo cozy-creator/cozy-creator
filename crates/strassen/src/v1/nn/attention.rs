@@ -68,6 +68,10 @@ pub struct AttnSpec<'a> {
     pub protected_prefix_tokens: usize,
     pub kv_cache: Option<KvCacheOp<'a>>,
     pub head_gate: Option<&'a Tensor>,
+    /// Optional additive attention logit bias broadcast across `[B, H, S_q, S_k]`
+    /// (supports `[S_k]`, `[1|S_q, S_k]`, `[1|H, 1|S_q, S_k]`, or `[1|B, 1|H, 1|S_q, S_k]`,
+    /// e.g. Krea 2 per-query-range `RowBias`).
+    pub row_bias: Option<&'a Tensor>,
     pub ulysses: UlyssesMode,
     /// Optional explicit global sequence length for multi-GPU Ulysses SP with uneven shards
     /// (required when `global_seq_len` is not divisible by `world_size` to prevent NCCL deadlock).
@@ -85,6 +89,7 @@ impl Default for AttnSpec<'_> {
             protected_prefix_tokens: 0,
             kv_cache: None,
             head_gate: None,
+            row_bias: None,
             ulysses: UlyssesMode::Auto,
             global_seq_len: None,
         }
@@ -133,6 +138,11 @@ impl<'a> AttnSpec<'a> {
 
     pub fn with_head_gate(mut self, gate: &'a Tensor) -> Self {
         self.head_gate = Some(gate);
+        self
+    }
+
+    pub fn with_row_bias(mut self, bias: &'a Tensor) -> Self {
+        self.row_bias = Some(bias);
         self
     }
 
@@ -281,6 +291,16 @@ impl Attention {
                 )));
             }
         }
+        if let Some(bias) = spec.row_bias {
+            bias.validate_live()?;
+            if bias.dtype() != crate::v1::tensor::DType::F32 && bias.dtype() != q.dtype() {
+                return Err(Error::Config(format!(
+                    "Attention row_bias dtype {} must be F32 or match q dtype {}",
+                    bias.dtype(),
+                    q.dtype()
+                )));
+            }
+        }
 
         let scale = spec
             .scale
@@ -353,6 +373,14 @@ impl Attention {
             Some(g) => Some(ctx.engine().read_tensor_f32_cpu(g)?),
             None => None,
         };
+        let bias_info = match spec.row_bias {
+            Some(bias) => {
+                let dims = resolve_row_bias_dims(bias.shape(), b, h_q, s_q, s_k)?;
+                let vals = ctx.engine().read_tensor_f32_cpu(bias)?;
+                Some((dims, vals))
+            }
+            None => None,
+        };
 
         let mut out_vals = vec![0.0f32; b * s_q * h_q * d];
         let mut scores = vec![0.0f32; s_k];
@@ -374,17 +402,27 @@ impl Attention {
                         for di in 0..d {
                             dot += q_vals[q_base + di] * k_vals[k_base + di];
                         }
-                        let s_val = dot * scale;
+                        let mut s_val = dot * scale;
+                        if let Some(((bb, hb, qb, kb), ref bvals)) = bias_info {
+                            let b_idx = (((bi % bb) * hb + (h % hb)) * qb + (qi % qb)) * kb + ki;
+                            s_val += bvals[b_idx];
+                        }
                         *sc = s_val;
                         if s_val > max_score {
                             max_score = s_val;
                         }
                     }
                     let mut denom = 0.0f32;
-                    for sc in scores.iter_mut().take(max_ki) {
-                        let e = (*sc - max_score).exp();
-                        *sc = e;
-                        denom += e;
+                    if max_score.is_finite() {
+                        for sc in scores.iter_mut().take(max_ki) {
+                            let e = (*sc - max_score).exp();
+                            *sc = e;
+                            denom += e;
+                        }
+                    } else {
+                        for sc in scores.iter_mut().take(max_ki) {
+                            *sc = 0.0;
+                        }
                     }
                     let inv_denom = if denom > 0.0 { 1.0 / denom } else { 0.0 };
                     // Matches `attn_head_gate_bf16_kernel`: LTX-2.5 `2.0 * sigmoid(logit)`
@@ -432,6 +470,13 @@ impl Attention {
         let cuda = ctx.engine().cuda_inner()?;
         let (b, s_q, h_q, d) = (q.dim(0)?, q.dim(1)?, q.dim(2)?, q.dim(3)?);
         let (s_k, h_kv) = (k.dim(1)?, k.dim(2)?);
+
+        if let Some(bias) = spec.row_bias {
+            resolve_row_bias_dims(bias.shape(), b, h_q, s_q, s_k)?;
+            return Err(Error::Unsupported(
+                "CUDA Attention with AttnSpec::row_bias requires a bias-aware sidecar SDPA kernel (not yet exported by sidecar)".into(),
+            ));
+        }
 
         // Transparent 1x..8x Ulysses Sequence Parallelism inside `nn::Attention`!
         if spec.ulysses == UlyssesMode::Auto
@@ -709,4 +754,32 @@ fn copy_tensor_into(ctx: &StepCtx, src: &Tensor, dst: &mut Tensor) -> Result<()>
 
     let vals = ctx.engine().read_tensor_f32_cpu(src)?;
     ctx.engine().write_tensor_f32_cpu(dst, &vals)
+}
+
+/// Validate and normalize an additive attention `row_bias` shape to broadcastable 4D `(B_b, H_b, S_q_b, S_k)`.
+fn resolve_row_bias_dims(
+    shape: &[usize],
+    b: usize,
+    h_q: usize,
+    s_q: usize,
+    s_k: usize,
+) -> Result<(usize, usize, usize, usize)> {
+    let (bb, hb, qb, kb) = match *shape {
+        [k] => (1, 1, 1, k),
+        [q, k] => (1, 1, q, k),
+        [h, q, k] => (1, h, q, k),
+        [bi, h, q, k] => (bi, h, q, k),
+        _ => {
+            return Err(Error::Config(format!(
+                "Attention row_bias expects 1D..4D shape broadcastable to [{b}, {h_q}, {s_q}, {s_k}], got {shape:?}"
+            )));
+        }
+    };
+    let dim_ok = |actual: usize, target: usize| actual == 1 || actual == target;
+    if kb != s_k || !dim_ok(bb, b) || !dim_ok(hb, h_q) || !dim_ok(qb, s_q) {
+        return Err(Error::Config(format!(
+            "Attention row_bias shape {shape:?} is not broadcastable to [{b}, {h_q}, {s_q}, {s_k}]"
+        )));
+    }
+    Ok((bb, hb, qb, kb))
 }

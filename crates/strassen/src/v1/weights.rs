@@ -446,6 +446,9 @@ pub type Conv3dWeights = nn::Conv3d;
 /// Type alias preserved for PR 1 compatibility (`RmsNormWeights` IS [`nn::RMSNorm`]).
 pub type RmsNormWeights = nn::RMSNorm;
 
+/// Type alias for 2D channel-wise RMSNorm weights ([`nn::RMSNorm2d`]).
+pub type RmsNorm2dWeights = nn::RMSNorm2d;
+
 /// Type alias preserved for PR 1 compatibility (`LayerNormWeights` IS [`nn::LayerNorm`]).
 pub type LayerNormWeights = nn::LayerNorm;
 
@@ -1429,6 +1432,36 @@ impl WeightLoader {
         Ok(self.rms_norm(name, dim, eps)?.with_zero_center(true))
     }
 
+    /// Declare a spatial 2D channel-wise [`nn::RMSNorm2d`] weight `[channels]` (BF16).
+    pub fn rms_norm_2d(&self, name: &str, channels: usize, eps: f32) -> Result<nn::RMSNorm2d> {
+        self.rms_norm_2d_dtype(name, channels, eps, DType::Bf16)
+    }
+
+    /// Declare a spatial 2D channel-wise [`nn::RMSNorm2d`] weight `[channels]` with explicit [`DType`].
+    pub fn rms_norm_2d_dtype(
+        &self,
+        name: &str,
+        channels: usize,
+        eps: f32,
+        dtype: DType,
+    ) -> Result<nn::RMSNorm2d> {
+        let module_path = self.full_key(name);
+        let weight = self.register_tensor(
+            format!("{module_path}.weight"),
+            DimVec::from_slice(&[channels])?,
+            dtype,
+            false,
+            false,
+            None,
+        )?;
+        Ok(nn::RMSNorm2d {
+            weight: Some(weight),
+            bias: None,
+            channels,
+            eps,
+        })
+    }
+
     /// Declare a LayerNorm (with optional affine `weight` + `bias` of shape `[dim]`).
     pub fn layer_norm(
         &self,
@@ -2102,6 +2135,88 @@ fn build_cuda_region_layout(
                     });
                     cursor = s_off + s_len;
                     t_stored = w_len + s_len;
+                }
+                QuantLane::W4A8ConvRot if e.shape.len() == 2 => {
+                    let out_dim = e.shape[0] as u64;
+                    let in_dim = e.shape[1] as u64;
+                    let w_len = out_dim * (in_dim / 2);
+                    let w_off = align_up_256(cursor);
+                    parts.push(BoundPart {
+                        role: "weight".into(),
+                        dtype: "u8".into(),
+                        shape: vec![out_dim, in_dim / 2],
+                        region_offset: w_off,
+                        length: w_len,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    });
+                    cursor = w_off + w_len;
+                    let gs_len = out_dim * (in_dim / 16);
+                    let gs_off = align_up_256(cursor);
+                    parts.push(BoundPart {
+                        role: "group_scale".into(),
+                        dtype: "fp8_e4m3".into(),
+                        shape: vec![out_dim, in_dim / 16],
+                        region_offset: gs_off,
+                        length: gs_len,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    });
+                    cursor = gs_off + gs_len;
+                    let s_len = out_dim * 4;
+                    let s_off = align_up_256(cursor);
+                    parts.push(BoundPart {
+                        role: "scale".into(),
+                        dtype: "f32".into(),
+                        shape: vec![out_dim],
+                        region_offset: s_off,
+                        length: s_len,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    });
+                    cursor = s_off + s_len;
+                    t_stored = w_len + gs_len + s_len;
+                }
+                QuantLane::Nvfp4 if e.shape.len() == 2 => {
+                    let out_dim = e.shape[0] as u64;
+                    let in_dim = e.shape[1] as u64;
+                    let w_len = out_dim * (in_dim / 2);
+                    let w_off = align_up_256(cursor);
+                    parts.push(BoundPart {
+                        role: "weight".into(),
+                        dtype: "u8".into(),
+                        shape: vec![out_dim, in_dim / 2],
+                        region_offset: w_off,
+                        length: w_len,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    });
+                    cursor = w_off + w_len;
+                    let s_len = out_dim * (in_dim / 16);
+                    let s_off = align_up_256(cursor);
+                    parts.push(BoundPart {
+                        role: "scale".into(),
+                        dtype: "fp8_e4m3".into(),
+                        shape: vec![out_dim, in_dim / 16],
+                        region_offset: s_off,
+                        length: s_len,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    });
+                    cursor = s_off + s_len;
+                    let s2_len = 4;
+                    let s2_off = align_up_256(cursor);
+                    parts.push(BoundPart {
+                        role: "scale_2".into(),
+                        dtype: "f32".into(),
+                        shape: vec![1],
+                        region_offset: s2_off,
+                        length: s2_len,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    });
+                    cursor = s2_off + s2_len;
+                    t_stored = w_len + s_len + s2_len;
                 }
                 _ => {
                     let off = align_up_256(cursor);

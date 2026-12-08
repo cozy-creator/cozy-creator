@@ -20,6 +20,11 @@ pub enum ModelFamily {
     QwenImage2,
     Ltx25,
     Sdxl,
+    Krea2,
+    MossImage,
+    RelayVsr,
+    BiRefNet,
+    UpscaleDat2,
 }
 
 /// Geometry of a denoising request used to size activations, schedules, and block graphs.
