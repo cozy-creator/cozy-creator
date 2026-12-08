@@ -436,7 +436,7 @@ impl ExecutorSession {
             {
                 text_encoder_binding = Some((
                     PathBuf::from(&binding.snapshot),
-                    store_path.clone(),
+                    store_path.clone().or_else(|| self.config.root.clone()),
                     "text_encoder".to_owned(),
                 ));
             }
@@ -4322,5 +4322,73 @@ mod tests {
         assert_eq!(devices, "cuda:0");
         assert_eq!(snap, h3_path.to_string_lossy());
         assert_eq!(components, vec!["text_encoder".to_owned()]);
+    }
+
+    #[test]
+    fn on_load_falls_back_to_server_config_root_when_text_encoder_binding_store_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("executor-root");
+        fs::create_dir_all(&store_root).unwrap();
+        let h3_path = dir.path().join("minimax-h3-unified.cozytensors");
+        fs::write(&h3_path, build_synthetic_minimax_h3_with_text_encoder_header_cbor()).unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            default_vram_bytes: 24 * 1024 * 1024 * 1024,
+            root: Some(store_root.clone()),
+            ..ServerConfig::default()
+        });
+        assert!(session.handle_command(Command::Hello).unwrap().ok);
+        assert!(
+            session
+                .handle_command(Command::Start(Start {
+                    devices: "cuda:0".into(),
+                    application: "minimax-h3".into(),
+                    package_interface: Default::default(),
+                    sequence_parallel_degree: 1,
+                    import_only: false,
+                    call_interfaces: vec![],
+                    constructions: vec![],
+                    memo: None,
+                    gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
+                    shared: false,
+                    display_limit: vec![],
+                    display_pace: None,
+                    dev: false,
+                }))
+                .unwrap()
+                .ok
+        );
+
+        let load_reply = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "h3-root-fallback".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    model_class: "MiniMaxH3Transformer3DModel".into(),
+                    snapshot: h3_path.to_string_lossy().into_owned(),
+                    store: String::new(),
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+            })))
+            .unwrap();
+        assert!(load_reply.ok, "Load failed: {:?}", load_reply.detail);
+
+        let loaded = session.constructions.get("h3-root-fallback").unwrap();
+        assert_eq!(
+            loaded.text_encoder_binding,
+            Some((h3_path.clone(), Some(store_root.clone()), "text_encoder".into()))
+        );
+        let resolved = resolve_llm_client_config(
+            &LlmClientConfig::default(),
+            "cuda:0",
+            ModelFamily::MinimaxH3,
+            loaded.text_encoder_binding.as_ref(),
+        );
+        assert_eq!(resolved.model_store.as_deref(), Some(store_root.as_path()));
+        assert_eq!(resolved.model_component.as_deref(), Some("text_encoder"));
     }
 }

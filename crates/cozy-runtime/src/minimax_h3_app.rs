@@ -700,12 +700,28 @@ impl<W: Write + Send> RunCallbacks for IpcStepCallbacks<'_, W> {
 }
 
 /// Validated, ready-to-apply MiniMax-H3 adapter bundle (`LoraSet` + optional PDD-8 Turbo
-/// collapsed FP32 output heads + list of actually applied adapter names).
+/// collapsed FP32 output heads + optional `AdalnTableLayout` + list of actually applied adapter names).
 pub struct BuiltH3Adapters {
     pub stack: H3AdapterStack,
     pub lora_set: Option<Arc<LoraSet>>,
     pub pdd8_heads: Option<Arc<PddOutputHeads>>,
+    pub adaln_layout: Option<AdalnTableLayout>,
     pub applied_names: Vec<String>,
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn resolve_effective_trunk(
+    primary_ck: &Checkpoint,
+    requested: MinimaxH3Variant,
+) -> (&'static str, MinimaxH3Variant) {
+    let req_name = requested.component_name();
+    if primary_ck.header().component(req_name).is_some() {
+        (req_name, requested)
+    } else if primary_ck.header().component("transformer_ref").is_some() {
+        ("transformer_ref", MinimaxH3Variant::Ref2va)
+    } else {
+        ("transformer", MinimaxH3Variant::Fl2va)
+    }
 }
 
 fn pdd8_component_name(trunk: MinimaxH3Variant) -> &'static str {
@@ -876,9 +892,26 @@ pub fn build_h3_adapter_stack_with_checkpoint(
     pdd8_checkpoint: Option<&Checkpoint>,
     adaln_layout: Option<AdalnTableLayout>,
 ) -> Result<BuiltH3Adapters> {
+    build_h3_adapter_stack_for_trunk(
+        req,
+        req.target_trunk(),
+        pdd8_overlay_bytes,
+        pdd8_checkpoint,
+        adaln_layout,
+    )
+}
+
+fn build_h3_adapter_stack_for_trunk(
+    req: &MinimaxH3Request,
+    trunk: MinimaxH3Variant,
+    pdd8_overlay_bytes: Option<&[u8]>,
+    pdd8_checkpoint: Option<&Checkpoint>,
+    adaln_layout: Option<AdalnTableLayout>,
+) -> Result<BuiltH3Adapters> {
     let mut stack = H3AdapterStack::new();
     let mut applied_names = Vec::new();
     let mut pdd8_heads: Option<Arc<PddOutputHeads>> = None;
+    let mut resolved_adaln_layout: Option<AdalnTableLayout> = None;
 
     if req.turbo {
         let overlay = if let Some(ref path) = req.pdd8_overlay_path {
@@ -899,7 +932,7 @@ pub fn build_h3_adapter_stack_with_checkpoint(
                 }
             };
             Some(
-                Pdd8TurboOverlay::from_safetensors_bytes(req.target_trunk(), &bytes, layout, 1.0)
+                Pdd8TurboOverlay::from_safetensors_bytes(trunk, &bytes, layout, 1.0)
                     .map_err(|e| Error::Config(format!("invalid PDD-8 Turbo overlay: {e}")))?,
             )
         } else if let Some(bytes) = pdd8_overlay_bytes {
@@ -914,15 +947,11 @@ pub fn build_h3_adapter_stack_with_checkpoint(
                 }
             };
             Some(
-                Pdd8TurboOverlay::from_safetensors_bytes(req.target_trunk(), bytes, layout, 1.0)
+                Pdd8TurboOverlay::from_safetensors_bytes(trunk, bytes, layout, 1.0)
                     .map_err(|e| Error::Config(format!("invalid PDD-8 Turbo overlay: {e}")))?,
             )
         } else if let Some(ck) = pdd8_checkpoint {
-            Some(load_pdd8_overlay_from_checkpoint(
-                ck,
-                req.target_trunk(),
-                adaln_layout,
-            )?)
+            Some(load_pdd8_overlay_from_checkpoint(ck, trunk, adaln_layout)?)
         } else {
             None
         };
@@ -930,6 +959,7 @@ pub fn build_h3_adapter_stack_with_checkpoint(
         if let Some(overlay) = overlay {
             applied_names.push(overlay.lora.name.clone());
             pdd8_heads = Some(Arc::new(overlay.heads.clone()));
+            resolved_adaln_layout = Some(overlay.adaln_layout.clone());
             stack = overlay.compose_with_stack(&stack);
         }
     }
@@ -973,6 +1003,7 @@ pub fn build_h3_adapter_stack_with_checkpoint(
         stack,
         lora_set,
         pdd8_heads,
+        adaln_layout: resolved_adaln_layout,
         applied_names,
     })
 }
@@ -1036,12 +1067,49 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
     req: &MinimaxH3Request,
     pipeline: &mut MinimaxH3Pipeline,
     video_encoder: Option<&H3VaeEncoder>,
+    video_decoder: Option<&mut H3ViTDecoder>,
+    audio_vae: Option<&H3AudioVae>,
+    audio_ctx: &StepCtx,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    pdd8_overlay_bytes: Option<&[u8]>,
+    allow_synthetic_fallbacks: bool,
+    work_dir: &Path,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<MinimaxH3Output> {
+    execute_minimax_h3_with_components_inner(
+        request_id,
+        req,
+        pipeline,
+        video_encoder,
+        video_decoder,
+        audio_vae,
+        audio_ctx,
+        llm_cfg,
+        llm_cache,
+        pdd8_overlay_bytes,
+        None,
+        allow_synthetic_fallbacks,
+        work_dir,
+        cancel_flag,
+        writer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_minimax_h3_with_components_inner<W: Write + Send>(
+    request_id: &str,
+    req: &MinimaxH3Request,
+    pipeline: &mut MinimaxH3Pipeline,
+    video_encoder: Option<&H3VaeEncoder>,
     mut video_decoder: Option<&mut H3ViTDecoder>,
     audio_vae: Option<&H3AudioVae>,
     audio_ctx: &StepCtx,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&mut Option<CozyLlamaClient>>,
     pdd8_overlay_bytes: Option<&[u8]>,
+    prebuilt_adapters: Option<BuiltH3Adapters>,
     allow_synthetic_fallbacks: bool,
     work_dir: &Path,
     cancel_flag: Arc<AtomicBool>,
@@ -1443,8 +1511,13 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
         .map_err(|e| Error::Config(format!("build_timestep_plan failed: {e}")))?;
 
     // 5. Compose & actually apply adapters (`Pdd8TurboOverlay` LoRA + 8 collapsed FP32 heads +
-    //    Plate LoRA + user LoRAs) onto `pipeline` BEFORE denoising!
-    let built_adapters = build_h3_adapter_stack(req, pdd8_overlay_bytes, None)?;
+    //    Plate LoRA + user LoRAs) onto `pipeline` BEFORE denoising! When `prebuilt_adapters` is
+    //    supplied by `run_minimax_h3_gpu_pipeline`, reuse it directly so `AdalnTableLayout` from
+    //    `timestep-plan.json` and post-bake `validated_loras` are preserved with zero double-parse.
+    let built_adapters = match prebuilt_adapters {
+        Some(built) => built,
+        None => build_h3_adapter_stack(req, pdd8_overlay_bytes, None)?,
+    };
     let adapter_names = built_adapters.applied_names;
     pipeline.set_loras(built_adapters.lora_set);
     pipeline.set_pdd8_heads(built_adapters.pdd8_heads);
@@ -1793,17 +1866,7 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
     let primary_ck = checkpoints.primary.as_ref().ok_or_else(|| {
         Error::Config("MiniMax-H3 GPU invoke missing primary DiT checkpoint".into())
     })?;
-    let trunk_name = if primary_ck
-        .header()
-        .component(req.target_trunk().component_name())
-        .is_some()
-    {
-        req.target_trunk().component_name()
-    } else if primary_ck.header().component("transformer_ref").is_some() {
-        "transformer_ref"
-    } else {
-        "transformer"
-    };
+    let (trunk_name, effective_trunk) = resolve_effective_trunk(primary_ck, req.target_trunk());
 
     let comp = primary_ck
         .component(trunk_name)
@@ -1826,13 +1889,14 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
     .with_vram_budget(vram_budget_bytes, 512 * 1024 * 1024);
 
     // Extract companion TensorFS PDD-8 Turbo checkpoint (`fl2va_turbo` / `ref2va_turbo`) once when
-    // `req.turbo == true` and no explicit file or byte override was provided.
+    // `req.turbo == true` and no explicit file or byte override was provided, scoped to the
+    // resolved `effective_trunk` so single-trunk `transformer_ref` checkpoints load `ref2va_turbo`.
     let (extracted_pdd8_bytes, extracted_adaln_layout) = if req.turbo
         && req.pdd8_overlay_path.is_none()
         && checkpoints.pdd8_overlay_bytes.is_none()
         && let Some(ref pdd8_ck) = checkpoints.pdd8_checkpoint
     {
-        let (bytes, layout) = extract_pdd8_component_safetensors(pdd8_ck, req.target_trunk())?;
+        let (bytes, layout) = extract_pdd8_component_safetensors(pdd8_ck, effective_trunk)?;
         (Some(bytes), layout)
     } else {
         (None, None)
@@ -1842,17 +1906,21 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
         .as_deref()
         .or(extracted_pdd8_bytes.as_deref());
 
-    // Pre-validate adapter compatibility (e.g., refuse unbaked DoRA/LoKr/AdaLN curves loudly).
-    let pre_adapters =
-        build_h3_adapter_stack(req, effective_pdd8_bytes, extracted_adaln_layout)?;
+    // Build and validate adapters once (preserving `AdalnTableLayout` from `timestep-plan.json`
+    // and passing post-bake `validated_loras` into `execute_minimax_h3_with_components_inner`).
+    let mut pre_adapters = build_h3_adapter_stack_for_trunk(
+        req,
+        effective_trunk,
+        effective_pdd8_bytes,
+        None,
+        extracted_adaln_layout,
+    )?;
     let (weights, validated_loras) =
-        MinimaxH3Weights::load_with_loras(&cfg, &loader, pre_adapters.lora_set)?;
+        MinimaxH3Weights::load_with_loras(&cfg, &loader, pre_adapters.lora_set.take())?;
+    pre_adapters.lora_set = validated_loras;
     let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
     if let Some(ref pg) = dist {
         pipeline = pipeline.with_dist(Arc::clone(pg));
-    }
-    if let Some(loras) = validated_loras {
-        pipeline = pipeline.with_loras(loras);
     }
 
     // Load required Video VAE encoder + decoder from companion/primary checkpoint.
@@ -1912,7 +1980,7 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
     let audio_cpu_ctx = StepCtx::new(64 * 1024 * 1024);
     let audio_vae = load_audio_vae_from_checkpoint(audio_vae_ck, &audio_cpu_ctx)?;
 
-    let mut out = execute_minimax_h3_with_components(
+    let mut out = execute_minimax_h3_with_components_inner(
         request_id,
         req,
         &mut pipeline,
@@ -1923,6 +1991,7 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
         llm_cfg,
         llm_cache,
         effective_pdd8_bytes,
+        Some(pre_adapters),
         false,
         work_dir,
         cancel_flag,
@@ -3756,7 +3825,7 @@ mod tests {
         chunk_bytes.resize(chunk_bytes.len() + pad, 0);
         let chunk_obj = store.put_bytes(&chunk_bytes).unwrap();
         let header = Header::new(
-            vec![chunk_obj],
+            vec![chunk_obj.clone()],
             None,
             vec![fl2va_comp, ref2va_comp],
             Metadata::new(),
@@ -3765,7 +3834,8 @@ mod tests {
         let header_obj = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
         let ck = store.checkpoint(&header_obj).unwrap();
 
-        // 1. FL2VA turbo request loads `fl2va_turbo` component + 8 FP32 heads + timetable layout!
+        // 1. FL2VA turbo request loads `fl2va_turbo` component + 8 FP32 heads + exact
+        //    `timestep-plan.json` AdaLN layout (with `include_condition_video = true`)!
         let fl_req = MinimaxH3Request::from_payload(
             &json!({ "prompt": "calm ocean", "turbo": true }),
             "generate_turbo",
@@ -3775,6 +3845,7 @@ mod tests {
         assert_eq!(fl_req.target_trunk(), MinimaxH3Variant::Fl2va);
         let fl_built = build_h3_adapter_stack_with_checkpoint(&fl_req, None, Some(&ck), None).unwrap();
         assert_eq!(fl_built.applied_names, vec!["transformer_turbo"]);
+        assert_eq!(fl_built.adaln_layout.as_ref(), Some(&layout));
         let fl_heads = fl_built.pdd8_heads.expect("fl2va pdd8 heads");
         assert_eq!(fl_heads.evaluations(), 8);
         assert!((fl_heads.video.bias[0] - 1.5).abs() < 1e-6);
@@ -3796,9 +3867,38 @@ mod tests {
         let ref_built =
             build_h3_adapter_stack_with_checkpoint(&ref_req, None, Some(&ck), None).unwrap();
         assert_eq!(ref_built.applied_names, vec!["transformer_ref_turbo"]);
+        assert_eq!(ref_built.adaln_layout.as_ref(), Some(&layout));
         let ref_heads = ref_built.pdd8_heads.expect("ref2va pdd8 heads");
         assert_eq!(ref_heads.evaluations(), 8);
         assert!((ref_heads.video.bias[0] - 2.5).abs() < 1e-6);
         assert!(ref_built.lora_set.is_some());
+
+        // 3. Single-trunk `transformer_ref` primary checkpoint resolves `effective_trunk = Ref2va`
+        //    even for a FL2VA request, selecting `ref2va_turbo` cleanly!
+        let ref_only_header = Header::new(
+            vec![chunk_obj],
+            None,
+            vec![Component {
+                name: "transformer_ref".into(),
+                class: ClassRef::new("diffusers", "0.36.0", "MiniMaxH3Transformer3DModel"),
+                config: Config::new(),
+                tensors: vec![],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let ref_only_obj = store.put_bytes(&ref_only_header.to_cbor().unwrap()).unwrap();
+        let ref_only_ck = store.checkpoint(&ref_only_obj).unwrap();
+        let (resolved_name, resolved_trunk) =
+            resolve_effective_trunk(&ref_only_ck, fl_req.target_trunk());
+        assert_eq!(resolved_name, "transformer_ref");
+        assert_eq!(resolved_trunk, MinimaxH3Variant::Ref2va);
+        let single_trunk_built =
+            build_h3_adapter_stack_for_trunk(&fl_req, resolved_trunk, None, Some(&ck), None)
+                .unwrap();
+        assert_eq!(single_trunk_built.applied_names, vec!["transformer_ref_turbo"]);
+        assert!((single_trunk_built.pdd8_heads.unwrap().video.bias[0] - 2.5).abs() < 1e-6);
     }
 }
