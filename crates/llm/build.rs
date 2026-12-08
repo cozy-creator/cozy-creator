@@ -1,15 +1,18 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(cozy_llama_shim)");
+    println!("cargo::rustc-check-cfg=cfg(cozy_llama_mtmd)");
     println!("cargo:rerun-if-env-changed=LLAMA_LIB_DIR");
     println!("cargo:rerun-if-env-changed=LLAMA_SRC_DIR");
+    println!("cargo:rerun-if-env-changed=LLAMA_MTMD");
     println!("cargo:rerun-if-env-changed=VARENA_LIB_DIR");
     println!("cargo:rerun-if-env-changed=CXX");
     println!("cargo:rerun-if-changed=csrc/llama_shim.cpp");
 
-    if let Some(dir) = std::env::var_os("LLAMA_LIB_DIR") {
+    let llama_lib_dir = std::env::var_os("LLAMA_LIB_DIR").map(PathBuf::from);
+    if let Some(dir) = &llama_lib_dir {
         println!("cargo:rustc-link-search=native={}", dir.to_string_lossy());
     }
     if let Some(dir) = std::env::var_os("VARENA_LIB_DIR") {
@@ -17,20 +20,50 @@ fn main() {
     }
 
     if std::env::var_os("CARGO_FEATURE_LLAMA").is_some() {
+        let has_mtmd = detect_libmtmd(llama_lib_dir.as_deref());
         if let Some(src_dir) = std::env::var_os("LLAMA_SRC_DIR") {
-            compile_llama_shim(PathBuf::from(src_dir));
+            compile_llama_shim(PathBuf::from(src_dir), has_mtmd);
         }
 
         println!("cargo:rustc-link-lib=dylib=llama");
         println!("cargo:rustc-link-lib=dylib=ggml");
         println!("cargo:rustc-link-lib=dylib=ggml-base");
+        if has_mtmd {
+            println!("cargo:rustc-link-lib=dylib=mtmd");
+            println!("cargo:rustc-cfg=cozy_llama_mtmd");
+        }
         if std::env::var_os("CARGO_FEATURE_CUDA").is_some() {
             println!("cargo:rustc-link-lib=dylib=ggml-cuda");
         }
     }
 }
 
-fn compile_llama_shim(llama_src: PathBuf) {
+/// Probe for `libmtmd` in `LLAMA_LIB_DIR` unless explicitly overridden via `LLAMA_MTMD=0|1`.
+///
+/// Keeps `--features llama` builds compiling cleanly when `libmtmd` is absent from `LLAMA_LIB_DIR`.
+fn detect_libmtmd(llama_lib_dir: Option<&Path>) -> bool {
+    if let Some(raw) = std::env::var_os("LLAMA_MTMD") {
+        let val = raw.to_string_lossy();
+        match val.trim() {
+            "0" | "false" | "FALSE" | "off" | "OFF" => return false,
+            "1" | "true" | "TRUE" | "on" | "ON" => return true,
+            _ => {}
+        }
+    }
+    let Some(dir) = llama_lib_dir else {
+        return false;
+    };
+    const CANDIDATES: &[&str] = &[
+        "libmtmd.so",
+        "libmtmd.dylib",
+        "mtmd.lib",
+        "libmtmd.a",
+        "mtmd.dll",
+    ];
+    CANDIDATES.iter().any(|name| dir.join(name).exists())
+}
+
+fn compile_llama_shim(llama_src: PathBuf, has_mtmd: bool) {
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR set by cargo"));
     let manifest_dir =
         PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set"));
@@ -39,8 +72,8 @@ fn compile_llama_shim(llama_src: PathBuf) {
     let lib_path = out_dir.join("libcozy_llama_shim.a");
 
     let cxx = std::env::var_os("CXX").unwrap_or_else(|| "c++".into());
-    let status = Command::new(&cxx)
-        .arg("-std=c++17")
+    let mut cmd = Command::new(&cxx);
+    cmd.arg("-std=c++17")
         .arg("-O2")
         .arg("-fPIC")
         .arg("-c")
@@ -50,7 +83,14 @@ fn compile_llama_shim(llama_src: PathBuf) {
         .arg("-I")
         .arg(llama_src.join("src"))
         .arg("-I")
-        .arg(llama_src.join("ggml").join("include"))
+        .arg(llama_src.join("ggml").join("include"));
+
+    let mtmd_inc = llama_src.join("tools").join("mtmd");
+    if has_mtmd && mtmd_inc.join("mtmd.h").exists() {
+        cmd.arg("-I").arg(&mtmd_inc).arg("-DCOZY_HAS_MTMD=1");
+    }
+
+    let status = cmd
         .arg("-o")
         .arg(&obj_path)
         .status()

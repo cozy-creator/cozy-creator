@@ -1,6 +1,6 @@
 [package]
 name = "cozy-llm"
-description = "Zero-Python Rust libllama executor over TensorFS cozytensors and varena unified GPU memory"
+description = "Zero-Python Rust varena-backed llama.cpp executor (cozy-llama) with libmtmd multimodal vision and hidden-state extraction over TensorFS cozytensors"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,8 +10,14 @@ homepage.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "cozy-llm"
+name = "cozy-llama"
 path = "src/main.rs"
+
+# Temporary compatibility alias kept until strassen-publish.yaml & tensord native_executor.rs
+# finish switching to `cozy-llama` in a dedicated follow-up cleanup PR.
+[[bin]]
+name = "cozy-llm"
+path = "src/bin/cozy_llm.rs"
 
 [features]
 default = []

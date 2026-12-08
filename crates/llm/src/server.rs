@@ -1,8 +1,10 @@
-//! `executor-api` IPC server for `cozy-llm`.
+//! `executor-api` IPC server for `cozy-llama` (`crates/llm`).
 //!
 //! Speaks TensorD's exact 4-byte big-endian length-prefixed JSON wire seam (`crates/tensord/src/seam.rs`)
 //! over cross-platform `platform::ipc` transport (Unix domain sockets on Linux/macOS, overlapped
-//! Windows Named Pipes on Windows), making `cozy-llm` a drop-in zero-Python native executor binary.
+//! Windows Named Pipes on Windows), making `cozy-llama` a drop-in zero-Python native executor binary
+//! for text/multimodal generation (`generate`/`chat`) and intermediate hidden-state extraction
+//! (`encode_hidden_states`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -29,12 +31,16 @@ use crate::allocator::{AccountingBackend, AllocError, AllocatorBridge};
 #[cfg(feature = "cuda")]
 use crate::allocator::VarenaBackend;
 #[cfg(any(feature = "llama", test))]
-use crate::engine::GenerationOutput;
-use crate::engine::{parse_first_device, peak_host_rss_bytes, EngineConfig};
+use crate::engine::{write_hidden_states_to_spool, GenerationOutput, HiddenStateOutput};
+use crate::engine::{
+    parse_first_device, peak_host_rss_bytes, resolve_safe_spool_path, EngineConfig,
+    HiddenStateDtype, HiddenStateSpec, HiddenStateSpoolFormat, HiddenStateTarget,
+};
 #[cfg(feature = "llama")]
 use crate::engine::live::LlamaEngine;
 use crate::ffi::MemoryBreakdown;
 use crate::loader::{open_checkpoint_by_id, GgufMetadataPlan};
+use crate::vision::MultimodalPayload;
 
 pub use executor_api::{MAX_FRAME, SEALED_ENV_NAMES, read_frame, write_frame};
 
@@ -47,6 +53,168 @@ pub struct GenerationRequest {
     pub top_p: f32,
     pub seed: u32,
     pub stop: Vec<String>,
+    /// Optional `libmtmd` multimodal image/video conditioning payload (`ask`/`write`/`caption`).
+    #[serde(default)]
+    pub multimodal: Option<MultimodalPayload>,
+}
+
+/// Normalized intermediate hidden-state extraction request (`mode: "encode_hidden_states"`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HiddenStateRequest {
+    pub prompt: String,
+    pub spec: HiddenStateSpec,
+    /// Optional `libmtmd` multimodal image/video/Qwen3-VL conditioning payload.
+    #[serde(default)]
+    pub multimodal: Option<MultimodalPayload>,
+}
+
+/// Prepared request variants accepted by `ExecutorServer` (`generate`/`chat` vs
+/// `encode_hidden_states`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PreparedRequest {
+    Generate(GenerationRequest),
+    EncodeHiddenStates(HiddenStateRequest),
+}
+
+impl PreparedRequest {
+    /// Parse a `PrepareRequest` payload & entrypoint into either text/multimodal generation or
+    /// intermediate hidden-state extraction.
+    pub fn from_prepare(entrypoint: &str, payload: &Value) -> Result<Self, String> {
+        let obj = payload
+            .as_object()
+            .ok_or_else(|| "invoke payload must be a JSON object".to_owned())?;
+        let mode = obj.get("mode").and_then(Value::as_str);
+        match mode {
+            Some("encode_hidden_states") => {
+                Ok(Self::EncodeHiddenStates(HiddenStateRequest::from_payload(payload)?))
+            }
+            Some("generate") | Some("chat") => {
+                Ok(Self::Generate(GenerationRequest::from_payload(payload)?))
+            }
+            Some(other) => Err(format!(
+                "unsupported mode `{other}` (expected `generate`, `chat`, or `encode_hidden_states`)"
+            )),
+            None if entrypoint == "encode_hidden_states" => {
+                Ok(Self::EncodeHiddenStates(HiddenStateRequest::from_payload(payload)?))
+            }
+            None => Ok(Self::Generate(GenerationRequest::from_payload(payload)?)),
+        }
+    }
+}
+
+impl HiddenStateRequest {
+    /// Validate and normalize an `encode_hidden_states` payload during `PrepareRequest`.
+    pub fn from_payload(payload: &Value) -> Result<Self, String> {
+        let obj = payload
+            .as_object()
+            .ok_or_else(|| "encode_hidden_states payload must be a JSON object".to_owned())?;
+
+        let prompt = obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "encode_hidden_states payload requires string `prompt`".to_owned())?
+            .to_owned();
+
+        let hf_index = obj
+            .get("hf_hidden_state_index")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let mut layer_indices: Vec<usize> = Vec::new();
+        if let Some(single) = obj.get("layer_idx").filter(|v| !v.is_null()) {
+            let idx = single
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| "layer_idx must be a non-negative integer".to_owned())?;
+            layer_indices.push(idx);
+        }
+        if let Some(arr_val) = obj.get("layers").filter(|v| !v.is_null()) {
+            let arr = arr_val
+                .as_array()
+                .ok_or_else(|| "layers must be an array of non-negative integers".to_owned())?;
+            for item in arr {
+                let idx = item
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| "layers entries must be non-negative integers".to_owned())?;
+                layer_indices.push(idx);
+            }
+        }
+
+        let targets = if layer_indices.is_empty() {
+            vec![HiddenStateTarget::FinalNorm]
+        } else {
+            layer_indices
+                .into_iter()
+                .map(|idx| {
+                    if hf_index {
+                        HiddenStateTarget::from_hf_hidden_state(idx)
+                    } else {
+                        HiddenStateTarget::LayerOut(idx)
+                    }
+                })
+                .collect()
+        };
+
+        let dtype = match obj.get("dtype").filter(|v| !v.is_null()) {
+            None => HiddenStateDtype::Bf16,
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| "dtype must be a string (`bf16` or `f32`)".to_owned())?;
+                HiddenStateDtype::parse(s).map_err(|e| e.to_string())?
+            }
+        };
+        let format = match obj.get("format").filter(|v| !v.is_null()) {
+            None => HiddenStateSpoolFormat::Safetensors,
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| "format must be a string (`safetensors` or `bin`)".to_owned())?;
+                HiddenStateSpoolFormat::parse(s).map_err(|e| e.to_string())?
+            }
+        };
+        let concat_layers = obj
+            .get("concat_layers")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let add_special_tokens = obj
+            .get("add_special_tokens")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let parse_special = obj
+            .get("parse_special")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let output_filename = match obj.get("output_filename").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => Some(
+                v.as_str()
+                    .ok_or_else(|| "output_filename must be a string".to_owned())?
+                    .to_owned(),
+            ),
+        };
+
+        let spec = HiddenStateSpec {
+            targets,
+            dtype,
+            concat_layers,
+            add_special_tokens,
+            parse_special,
+            format,
+            output_filename,
+        };
+        // Validate filename and target uniqueness eagerly during PrepareRequest.
+        spec.resolved_filename().map_err(|e| e.to_string())?;
+        crate::engine::HiddenStateCaptureState::new(&spec.targets).map_err(|e| e.to_string())?;
+
+        let multimodal = MultimodalPayload::from_json_object(obj)?;
+        Ok(Self {
+            prompt,
+            spec,
+            multimodal,
+        })
+    }
 }
 
 impl GenerationRequest {
@@ -117,6 +285,8 @@ impl GenerationRequest {
             Some(_) => return Err("stop must be a string or list of strings".into()),
         };
 
+        let multimodal = MultimodalPayload::from_json_object(obj)?;
+
         Ok(Self {
             prompt,
             max_tokens,
@@ -124,6 +294,7 @@ impl GenerationRequest {
             top_p,
             seed,
             stop,
+            multimodal,
         })
     }
 }
@@ -172,6 +343,12 @@ type TestInvokeHook = Box<
         + Send,
 >;
 
+#[cfg(test)]
+type TestHiddenStateHook = Box<
+    dyn FnMut(&HiddenStateRequest, &AtomicBool) -> Result<HiddenStateOutput, crate::engine::EngineError>
+        + Send,
+>;
+
 /// Stateful executor handling `executor_api::Command` messages from TensorD.
 pub struct ExecutorServer {
     root: PathBuf,
@@ -186,10 +363,12 @@ pub struct ExecutorServer {
     devices: String,
     shared: bool,
     constructions: HashMap<String, LoadedConstruction>,
-    prepared: HashMap<String, (String, GenerationRequest)>,
+    prepared: HashMap<String, (String, PreparedRequest)>,
     canceled: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     #[cfg(test)]
     test_invoke_hook: Option<TestInvokeHook>,
+    #[cfg(test)]
+    test_hidden_state_hook: Option<TestHiddenStateHook>,
 }
 
 impl ExecutorServer {
@@ -219,6 +398,8 @@ impl ExecutorServer {
             canceled: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             test_invoke_hook: None,
+            #[cfg(test)]
+            test_hidden_state_hook: None,
         }
     }
 
@@ -335,7 +516,7 @@ impl ExecutorServer {
         let (tx, rx) = mpsc::channel::<ReaderMsg>();
         let cancel_reg = self.cancel_registry();
         let reader_handle = std::thread::Builder::new()
-            .name("cozy-llm-ipc-reader".into())
+            .name("cozy-llama-ipc-reader".into())
             .spawn(move || loop {
                 match read_frame(&mut reader) {
                     Ok(None) => {
@@ -484,7 +665,7 @@ impl ExecutorServer {
                 "reply": "fork",
                 "ok": false,
                 "code": "capability_unavailable",
-                "detail": "cozy-llm is a native Rust executor and does not fork-warm",
+                "detail": "cozy-llama is a native Rust executor and does not fork-warm",
                 "terminal": "refused",
                 "origin": "runtime",
             }))),
@@ -531,7 +712,7 @@ impl ExecutorServer {
             "pid": pid,
             "ppid": ppid,
             "pgid": pgid,
-            "runtime_version": format!("cozy-llm/{}", env!("CARGO_PKG_VERSION")),
+            "runtime_version": format!("cozy-llama/{}", env!("CARGO_PKG_VERSION")),
             "tensorfs_version": tensorfs::VERSION,
             "sealed": sealed,
             "previews": 0,
@@ -577,7 +758,7 @@ impl ExecutorServer {
         json!({
             "reply": "start",
             "ok": true,
-            "stages": [["cozy_llm_init", elapsed_ms]],
+            "stages": [["cozy_llama_init", elapsed_ms]],
         })
     }
 
@@ -715,14 +896,44 @@ impl ExecutorServer {
     }
 
     fn on_prepare(&mut self, req: PrepareRequest) -> Value {
-        match GenerationRequest::from_payload(&req.payload.0) {
+        match PreparedRequest::from_prepare(&req.entrypoint, &req.payload.0) {
             Ok(parsed) => {
-                let features = json!({
-                    "max_tokens": parsed.max_tokens,
-                    "temperature": parsed.temperature,
-                    "top_p": parsed.top_p,
-                    "prompt_chars": parsed.prompt.len(),
-                });
+                let features = match &parsed {
+                    PreparedRequest::Generate(gen_req) => {
+                        let visual_count = gen_req
+                            .multimodal
+                            .as_ref()
+                            .map_or(0, MultimodalPayload::raw_visual_count);
+                        json!({
+                            "mode": "generate",
+                            "max_tokens": gen_req.max_tokens,
+                            "temperature": gen_req.temperature,
+                            "top_p": gen_req.top_p,
+                            "prompt_chars": gen_req.prompt.len(),
+                            "visual_inputs": visual_count,
+                        })
+                    }
+                    PreparedRequest::EncodeHiddenStates(hs_req) => {
+                        let visual_count = hs_req
+                            .multimodal
+                            .as_ref()
+                            .map_or(0, MultimodalPayload::raw_visual_count);
+                        let layers: Vec<String> = hs_req
+                            .spec
+                            .targets
+                            .iter()
+                            .map(|t| t.tensor_name())
+                            .collect();
+                        json!({
+                            "mode": "encode_hidden_states",
+                            "prompt_chars": hs_req.prompt.len(),
+                            "layers": layers,
+                            "dtype": hs_req.spec.dtype.as_str(),
+                            "format": hs_req.spec.format.as_str(),
+                            "visual_inputs": visual_count,
+                        })
+                    }
+                };
                 self.prepared
                     .insert(req.request_id.clone(), (req.construction, parsed));
                 json!({
@@ -801,60 +1012,225 @@ impl ExecutorServer {
 
         let cancel_flag = acquire_cancel_flag(&self.canceled, &invoke.request_id);
 
-        #[cfg(test)]
-        if let Some(mut hook) = self.test_invoke_hook.take() {
-            let alloc_at_start = self.allocator.snapshot().live_bytes;
-            let request_id = invoke.request_id.clone();
-            let mut emit = |delta: &str| send_text_delta(writer, &request_id, "text", 0, delta);
-            let res = hook(&req, &cancel_flag, &mut emit);
-            self.test_invoke_hook = Some(hook);
-            clear_cancel_flag(&self.canceled, &invoke.request_id);
-            let output = res?;
-            return self.finish_invoke_reply(&invoke, alloc_at_start, &output);
-        }
+        match req {
+            PreparedRequest::Generate(gen_req) => {
+                #[cfg(test)]
+                if let Some(mut hook) = self.test_invoke_hook.take() {
+                    let alloc_at_start = self.allocator.snapshot().live_bytes;
+                    let request_id = invoke.request_id.clone();
+                    let mut emit =
+                        |delta: &str| send_text_delta(writer, &request_id, "text", 0, delta);
+                    let res = hook(&gen_req, &cancel_flag, &mut emit);
+                    self.test_invoke_hook = Some(hook);
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+                    let output = res?;
+                    return self.finish_invoke_reply(&invoke, alloc_at_start, &output);
+                }
 
-        #[cfg(not(feature = "llama"))]
-        {
-            let _ = (req, writer, cancel_flag);
-            clear_cancel_flag(&self.canceled, &invoke.request_id);
-            Ok(invoke_failure(
-                &invoke.request_id,
-                "failed",
-                "runtime",
-                "llama_backend_unavailable",
-                "cozy-llm binary was compiled without `--features llama`",
-            ))
-        }
-
-        #[cfg(feature = "llama")]
-        {
-            let alloc_at_start = self.allocator.snapshot().live_bytes;
-            let request_id = invoke.request_id.clone();
-            let loaded = self
-                .constructions
-                .get_mut(&invoke.construction)
-                .expect("construction presence verified above");
-            let gen_result = loaded.engine.generate(&req, Some(&cancel_flag), |delta| {
-                send_text_delta(writer, &request_id, "text", 0, delta)
-            });
-            clear_cancel_flag(&self.canceled, &invoke.request_id);
-
-            let output = match gen_result {
-                Ok(out) => out,
-                Err(crate::engine::EngineError::StreamIo(io_err)) => return Err(io_err),
-                Err(err) => {
-                    return Ok(invoke_failure(
+                #[cfg(not(feature = "llama"))]
+                {
+                    let _ = (gen_req, writer, cancel_flag);
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+                    Ok(invoke_failure(
                         &invoke.request_id,
                         "failed",
                         "runtime",
-                        "llama_generate_failed",
-                        err.to_string(),
-                    ));
+                        "llama_backend_unavailable",
+                        "cozy-llama binary was compiled without `--features llama`",
+                    ))
                 }
-            };
 
-            self.finish_invoke_reply(&invoke, alloc_at_start, &output)
+                #[cfg(feature = "llama")]
+                {
+                    let alloc_at_start = self.allocator.snapshot().live_bytes;
+                    let request_id = invoke.request_id.clone();
+                    let loaded = self
+                        .constructions
+                        .get_mut(&invoke.construction)
+                        .expect("construction presence verified above");
+                    let gen_result =
+                        loaded
+                            .engine
+                            .generate(&gen_req, Some(&cancel_flag), |delta| {
+                                send_text_delta(writer, &request_id, "text", 0, delta)
+                            });
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+
+                    let output = match gen_result {
+                        Ok(out) => out,
+                        Err(crate::engine::EngineError::StreamIo(io_err)) => return Err(io_err),
+                        Err(err) => {
+                            return Ok(invoke_failure(
+                                &invoke.request_id,
+                                "failed",
+                                "runtime",
+                                "llama_generate_failed",
+                                err.to_string(),
+                            ));
+                        }
+                    };
+
+                    self.finish_invoke_reply(&invoke, alloc_at_start, &output)
+                }
+            }
+            PreparedRequest::EncodeHiddenStates(hs_req) => {
+                #[cfg(test)]
+                if let Some(mut hook) = self.test_hidden_state_hook.take() {
+                    let alloc_at_start = self.allocator.snapshot().live_bytes;
+                    let res = hook(&hs_req, &cancel_flag);
+                    self.test_hidden_state_hook = Some(hook);
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+                    let output = match res {
+                        Ok(out) => out,
+                        Err(err) => {
+                            return Ok(invoke_failure(
+                                &invoke.request_id,
+                                "failed",
+                                "runtime",
+                                "llama_hidden_state_failed",
+                                err.to_string(),
+                            ));
+                        }
+                    };
+                    return self.finish_hidden_state_reply(
+                        &invoke,
+                        alloc_at_start,
+                        &hs_req.spec,
+                        &output,
+                    );
+                }
+
+                #[cfg(not(feature = "llama"))]
+                {
+                    let _ = (hs_req, writer, cancel_flag);
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+                    Ok(invoke_failure(
+                        &invoke.request_id,
+                        "failed",
+                        "runtime",
+                        "llama_backend_unavailable",
+                        "cozy-llama binary was compiled without `--features llama`",
+                    ))
+                }
+
+                #[cfg(feature = "llama")]
+                {
+                    let alloc_at_start = self.allocator.snapshot().live_bytes;
+                    let loaded = self
+                        .constructions
+                        .get_mut(&invoke.construction)
+                        .expect("construction presence verified above");
+                    let hs_result = loaded.engine.extract_hidden_states(
+                        &hs_req.prompt,
+                        &hs_req.spec,
+                        hs_req.multimodal.as_ref(),
+                        Some(&cancel_flag),
+                    );
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+
+                    let output = match hs_result {
+                        Ok(out) => out,
+                        Err(err) => {
+                            return Ok(invoke_failure(
+                                &invoke.request_id,
+                                "failed",
+                                "runtime",
+                                "llama_hidden_state_failed",
+                                err.to_string(),
+                            ));
+                        }
+                    };
+
+                    self.finish_hidden_state_reply(&invoke, alloc_at_start, &hs_req.spec, &output)
+                }
+            }
         }
+    }
+
+    #[cfg(any(feature = "llama", test))]
+    fn finish_hidden_state_reply(
+        &self,
+        invoke: &Invoke,
+        alloc_at_start: u64,
+        spec: &HiddenStateSpec,
+        output: &HiddenStateOutput,
+    ) -> io::Result<Value> {
+        let filename = match spec.resolved_filename() {
+            Ok(name) => name,
+            Err(err) => {
+                return Ok(invoke_failure(
+                    &invoke.request_id,
+                    "refused",
+                    "request",
+                    "invalid_spool_path",
+                    err.to_string(),
+                ));
+            }
+        };
+        let receipt = match write_hidden_states_to_spool(&invoke.spool, filename, spec.format, output) {
+            Ok(r) => r,
+            Err(err) => {
+                return Ok(invoke_failure(
+                    &invoke.request_id,
+                    "failed",
+                    "runtime",
+                    "spool_write_failed",
+                    err.to_string(),
+                ));
+            }
+        };
+
+        let doc = json!({
+            "mode": "encode_hidden_states",
+            "shape": [output.shape[0], output.shape[1]],
+            "dtype": output.dtype.as_str(),
+            "captured_layers": output.captured_layers,
+            "token_tags": output.token_tags,
+            "artifact": {
+                "filename": receipt.filename,
+                "format": receipt.format.as_str(),
+                "digest": receipt.digest,
+                "length": receipt.length,
+            },
+            "usage": {
+                "prompt_tokens": output.stats.prompt_tokens,
+                "vision_tokens": output.stats.vision_tokens,
+                "text_tokens": output.stats.text_tokens,
+            },
+            "timing": {
+                "encode_ms": output.stats.encode_ms,
+            },
+        });
+        let (digest, length) = write_result_document(&invoke.spool, &doc)?;
+
+        let snap = self.allocator.snapshot();
+        let memory = self.memory_snapshot(output.stats.memory_breakdown.as_ref());
+
+        let metrics = Metrics {
+            handler_ms: Some(output.stats.encode_ms),
+            peak_vram_bytes: Some(snap.peak_bytes as i64),
+            allocated_at_start_bytes: Some(alloc_at_start as i64),
+            working_peak_vram_bytes: Some(snap.peak_bytes as i64),
+            rss_at_end_bytes: peak_host_rss_bytes().map(|b| b as i64),
+            gpu_count: Some(u32::from(self.engine_config.n_gpu_layers != 0)),
+            ..Metrics::default()
+        };
+
+        Ok(json!({
+            "reply": "invoke",
+            "ok": true,
+            "request_id": invoke.request_id,
+            "quiescent": true,
+            "outcome": {
+                "terminal": "succeeded",
+            },
+            "result_ref": {
+                "digest": digest,
+                "length": length,
+            },
+            "metrics": metrics,
+            "memory": memory,
+        }))
     }
 
     #[cfg(any(feature = "llama", test))]
@@ -928,7 +1304,7 @@ impl ExecutorServer {
 impl Drop for ExecutorServer {
     fn drop(&mut self) {
         if let Err(err) = self.shutdown() {
-            tracing::error!("cozy-llm shutdown error: {err}");
+            tracing::error!("cozy-llama shutdown error: {err}");
         }
     }
 }
@@ -956,12 +1332,13 @@ pub fn send_text_delta<W: Write>(
     )
 }
 
-/// Write the canonical result JSON to `<spool>/result.canonical` and return `(sha256:<hex>, len)`.
+/// Write the canonical result JSON to `<spool>/result.canonical` (validated against traversal
+/// and symlinks) and return `(sha256:<hex>, len)`.
 pub fn write_result_document(spool: &Path, doc: &Value) -> io::Result<(String, u64)> {
-    fs::create_dir_all(spool)?;
+    let path = resolve_safe_spool_path(spool, RESULT_DOCUMENT)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let bytes = serde_json::to_vec(doc)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let path = spool.join(RESULT_DOCUMENT);
     fs::write(&path, &bytes)?;
     let digest = format!("sha256:{}", hex_digest(&bytes));
     Ok((digest, bytes.len() as u64))
@@ -1765,5 +2142,284 @@ mod tests {
         let _ = peer.shutdown(std::net::Shutdown::Both);
         drop(peer);
         worker.join().expect("connect worker exited cleanly");
+    }
+
+    #[cfg(not(feature = "llama"))]
+    #[test]
+    fn cross_platform_ipc_encode_hidden_states_and_multimodal_generate() {
+        use tensorfs::format::decode::ggml::Type as GgmlType;
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Encoding, Header, Part, Tensor,
+        };
+
+        use crate::engine::{GenerationStats, HiddenStateCaptureState, HiddenStateStats};
+        use crate::vision::{DEFAULT_MEDIA_MARKER, TOKEN_TAG_TEXT, TOKEN_TAG_VISION};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let chunk = vec![0x3Cu8; 4096];
+        let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
+
+        let q8_0 = GgmlType::by_name("q8_0").expect("q8_0");
+        let mut gguf_kv = serde_json::Map::new();
+        gguf_kv.insert(
+            "general.architecture".into(),
+            json!({"type": "STRING", "value": "qwen3vl"}),
+        );
+        let mut config = Config::new();
+        config.insert("gguf".into(), Value::Object(gguf_kv));
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config,
+                tensors: vec![Tensor {
+                    key: "blk.0.attn_q.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![1, 32],
+                    body: Body::Encoded {
+                        encoding: Encoding {
+                            scheme: "ggml.q8_0".into(),
+                            params: BTreeMap::from([("block_size".into(), q8_0.block.into())]),
+                        },
+                        parts: vec![Part {
+                            role: "blocks".into(),
+                            dtype: Dtype::U8,
+                            shape: vec![1, 1, 34],
+                            chunk: 0,
+                            offset: 0,
+                            length: 34,
+                        }],
+                    },
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .expect("header");
+        let header_ref = store
+            .put_bytes(&header.to_cbor().expect("cbor"))
+            .expect("put header");
+
+        let (mut client, server_stream) = platform::ipc::pair().expect("ipc pair");
+        let root = dir.path().to_path_buf();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = ExecutorServer::with_default_allocator(root);
+            server.test_hidden_state_hook = Some(Box::new(|hs_req, _cancel| {
+                let mut cap = HiddenStateCaptureState::new(&hs_req.spec.targets)?;
+                let mut tags = vec![TOKEN_TAG_TEXT, TOKEN_TAG_TEXT];
+                if let Some(mm) = &hs_req.multimodal {
+                    let (mm_prompt, bitmaps, plan) =
+                        mm.build_prompt_and_bitmaps(&hs_req.prompt, DEFAULT_MEDIA_MARKER)?;
+                    assert!(!mm_prompt.is_empty());
+                    if let Some(p) = plan {
+                        assert_eq!(bitmaps.len(), p.media_bitmap_count);
+                        tags = vec![TOKEN_TAG_TEXT, TOKEN_TAG_VISION, TOKEN_TAG_VISION, TOKEN_TAG_TEXT];
+                    }
+                }
+                let seq_len = tags.len();
+                let hidden_dim = 4usize;
+                for name in cap.target_names().to_vec() {
+                    let vals: Vec<f32> = (0..seq_len * hidden_dim).map(|i| i as f32 * 0.5).collect();
+                    cap.record_f32_rows(&name, hidden_dim, seq_len, &vals)?;
+                }
+                cap.assemble(
+                    hs_req.spec.dtype,
+                    hs_req.spec.concat_layers,
+                    tags,
+                    HiddenStateStats {
+                        encode_ms: 2.5,
+                        ..HiddenStateStats::default()
+                    },
+                )
+            }));
+            server.test_invoke_hook = Some(Box::new(|gen_req, _cancel, on_delta| {
+                let mm = gen_req
+                    .multimodal
+                    .as_ref()
+                    .expect("multimodal payload attached");
+                let (mm_prompt, bitmaps, _plan) =
+                    mm.build_prompt_and_bitmaps(&gen_req.prompt, DEFAULT_MEDIA_MARKER)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+                let reply = format!("seen {} frame(s): {}", bitmaps.len(), mm_prompt);
+                on_delta(&reply)?;
+                Ok(GenerationOutput {
+                    text: reply,
+                    tokens: vec![1, 2, 3],
+                    stats: GenerationStats {
+                        prompt_tokens: 10,
+                        generated_tokens: 3,
+                        decode_steps: 2,
+                        ttft_ms: 1.0,
+                        prefill_ms: 1.0,
+                        decode_ms: 1.0,
+                        total_ms: 2.0,
+                        prompt_tok_per_s: 10000.0,
+                        decode_tok_per_s: 2000.0,
+                        finish_reason: "stop".into(),
+                        memory_breakdown: None,
+                    },
+                })
+            }));
+            server.serve_ipc(server_stream).expect("serve_ipc");
+            server.shutdown().expect("shutdown");
+        });
+
+        let read_json = |s: &mut LocalStream| -> Value {
+            let raw = read_frame(s).expect("read frame").expect("non-eof frame");
+            serde_json::from_slice(&raw).expect("valid json")
+        };
+
+        // 1. Hello reports `cozy-llama/<version>`.
+        write_frame(&mut client, &json!({"cmd": "hello"})).expect("hello");
+        let hello = read_json(&mut client);
+        assert_eq!(hello["ok"], true);
+        assert!(
+            hello["runtime_version"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("cozy-llama/")),
+            "expected cozy-llama runtime_version, got {}",
+            hello["runtime_version"]
+        );
+
+        // 2. Start + Load
+        write_frame(
+            &mut client,
+            &json!({"cmd": "start", "devices": "", "application": "llm"}),
+        )
+        .expect("start");
+        assert_eq!(read_json(&mut client)["ok"], true);
+
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "load",
+                "construction": "c-qwen3vl",
+                "devices": "",
+                "models": [{
+                    "store": dir.path().to_string_lossy(),
+                    "snapshot": header_ref.id(),
+                    "components": ["model"],
+                }],
+            }),
+        )
+        .expect("load");
+        assert_eq!(read_json(&mut client)["ok"], true);
+
+        // 3. `encode_hidden_states` with Qwen3-VL fl2va keyframe + `layer_idx: 50` (BF16 safetensors).
+        let img_b64 = base64::engine::general_purpose::STANDARD.encode(vec![128u8; 2 * 2 * 3]);
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "prepare_request",
+                "request_id": "req-hs-50",
+                "construction": "c-qwen3vl",
+                "entrypoint": "encode_hidden_states",
+                "payload": {
+                    "mode": "encode_hidden_states",
+                    "prompt": "A ship sails into fog.",
+                    "layer_idx": 50,
+                    "dtype": "bf16",
+                    "format": "safetensors",
+                    "qwen3vl_mode": "fl2va",
+                    "images": [{"width": 2, "height": 2, "rgb_base64": img_b64}]
+                }
+            }),
+        )
+        .expect("prepare hs");
+        let prep_hs = read_json(&mut client);
+        assert_eq!(prep_hs["ok"], true);
+        assert_eq!(prep_hs["features"]["mode"], "encode_hidden_states");
+        assert_eq!(prep_hs["features"]["layers"], json!(["l_out-50"]));
+
+        let spool_hs = dir.path().join("spool-hs-50");
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "invoke",
+                "request_id": "req-hs-50",
+                "construction": "c-qwen3vl",
+                "entrypoint": "encode_hidden_states",
+                "spool": spool_hs,
+            }),
+        )
+        .expect("invoke hs");
+        let reply_hs = read_json(&mut client);
+        assert_eq!(reply_hs["ok"], true);
+        assert_eq!(reply_hs["outcome"]["terminal"], "succeeded");
+        let canon_hs: Value = serde_json::from_slice(
+            &fs::read(spool_hs.join(RESULT_DOCUMENT)).expect("read hs canonical"),
+        )
+        .expect("json");
+        assert_eq!(canon_hs["mode"], "encode_hidden_states");
+        assert_eq!(canon_hs["shape"], json!([4, 4]));
+        assert_eq!(canon_hs["dtype"], "bf16");
+        assert_eq!(canon_hs["captured_layers"], json!(["l_out-50"]));
+        assert_eq!(canon_hs["token_tags"], json!([1, 0, 0, 1]));
+        let artifact_name = canon_hs["artifact"]["filename"].as_str().expect("filename");
+        assert_eq!(artifact_name, "hidden_states.safetensors");
+        assert!(spool_hs.join(artifact_name).is_file());
+
+        // 4. Multimodal `generate` (`caption` over image + 2 video frames).
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "prepare_request",
+                "request_id": "req-mm-gen",
+                "construction": "c-qwen3vl",
+                "entrypoint": "caption",
+                "payload": {
+                    "mode": "generate",
+                    "prompt": "Describe what happens.",
+                    "max_tokens": 32,
+                    "images": [{"width": 2, "height": 2, "rgb_base64": img_b64}],
+                    "videos": [{
+                        "frames": [
+                            {"width": 2, "height": 2, "rgb_base64": img_b64},
+                            {"width": 2, "height": 2, "rgb_base64": img_b64}
+                        ],
+                        "sample_fps": 2.0
+                    }]
+                }
+            }),
+        )
+        .expect("prepare mm gen");
+        let prep_mm = read_json(&mut client);
+        assert_eq!(prep_mm["ok"], true);
+        assert_eq!(prep_mm["features"]["visual_inputs"], 3);
+
+        let spool_mm = dir.path().join("spool-mm-gen");
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "invoke",
+                "request_id": "req-mm-gen",
+                "construction": "c-qwen3vl",
+                "entrypoint": "caption",
+                "spool": spool_mm,
+            }),
+        )
+        .expect("invoke mm gen");
+        let mut mm_deltas = Vec::new();
+        let reply_mm = loop {
+            let val = read_json(&mut client);
+            if val.get("event").and_then(Value::as_str) == Some("progress") {
+                mm_deltas.push(val["text"]["delta"].as_str().unwrap().to_owned());
+            } else {
+                break val;
+            }
+        };
+        assert_eq!(reply_mm["ok"], true);
+        assert_eq!(reply_mm["outcome"]["terminal"], "succeeded");
+        let combined = mm_deltas.concat();
+        assert!(combined.contains("seen 3 frame(s)"), "{combined}");
+
+        drop(client);
+        server_thread.join().expect("server exited cleanly");
     }
 }

@@ -1,6 +1,8 @@
-# `cozy-llm` (`crates/llm` — Zero-Python Rust LLM Executor)
+# `cozy-llama` (`crates/llm` — Zero-Python Rust `llama.cpp` + `libmtmd` Executor)
 
-Zero-Python Rust LLM executor wrapping `libllama` (`llama.cpp` `b12466`) directly on:
+Zero-Python Rust executor (`cozy-llama`, with a temporary `cozy-llm` binary alias kept for
+backward compatibility until release pipelines switch over) wrapping `libllama` + `libmtmd`
+(`llama.cpp` `b12466`) directly on:
 
 1. **TensorFS `cozytensors`** (`src/loader.rs`) — builds `gguf_context` metadata in memory and
    streams tensor weights straight from TensorFS chunks via `llama_model_init_from_user` (zero
@@ -16,9 +18,18 @@ Zero-Python Rust LLM executor wrapping `libllama` (`llama.cpp` `b12466`) directl
    tokenization, chunked prefill, token-by-token decode, UTF-8-safe stop-sequence streaming, and
    strict teardown order (`llama_free` → `llama_model_free` → `active_allocations == 0` →
    `uninstall_from_ggml_cuda`).
-4. **`executor-api` IPC seam** (`src/server.rs`) — speaks TensorD's 4-byte big-endian
-   length-prefixed JSON wire protocol directly as a native binary with live `send_text_delta`
-   streaming and canonical result documents.
+4. **`libmtmd` multimodal vision & Qwen3-VL / MiniMax-H3 prompt builder** (`src/vision.rs` +
+   `src/ffi.rs::mtmd_bridge`) — optional `libmtmd` probe in `build.rs` (`cfg(cozy_llama_mtmd)`),
+   100% safe Rust wrapper for image & 2 fps video-frame conditioning, and exact `t2va`/`fl2va`/`ref2va`
+   prompt + per-token modality-tag (`video_tag=0`, `text_tag=1`) alignment.
+5. **Intermediate hidden-state extraction** (`src/engine.rs`) — `llama_set_embeddings` + `cb_eval`
+   tensor-capture hook (`l_out-{layer}` pre-final-norm, multi-layer `[9, 18, 27]` concatenation,
+   and `result_norm` final embeddings), writing BF16/F32 `.safetensors`/`.bin` into validated
+   request spool directories.
+6. **`executor-api` IPC seam** (`src/server.rs`) — speaks TensorD's 4-byte big-endian
+   length-prefixed JSON wire protocol directly as a native binary (`cozy-llama/<version>`) for
+   `"generate"`, `"chat"`, and `"encode_hidden_states"` with live `send_text_delta` streaming and
+   canonical result documents.
 
 ## CPU Verification (no GPU / no `libllama` required)
 
