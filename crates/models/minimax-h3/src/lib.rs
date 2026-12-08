@@ -32,7 +32,10 @@
 pub mod audio_vae;
 pub mod continuation;
 pub mod mux;
+pub mod pdd;
+pub mod plates;
 pub mod ref2va;
+pub mod regenerate;
 pub mod runner;
 pub mod video_vae;
 
@@ -41,6 +44,16 @@ pub use continuation::{
     ContinuationPlan, DeliveredFrames, MAX_CONTEXT_BYTES, Rational, RenderProvenance, RetakePlan,
     align_context_rows, detect_shot_changes, export_context, unprotect_carried,
 };
+pub use pdd::{
+    AdalnPrunedHostTables, AdalnPrunedTables, AdalnTableLayout, H3_PDD8_DEFAULT_REF,
+    H3_PDD8_HEAD_ROW_CHUNK, H3_PDD8_LORA_RANK, H3_PDD8_LORA_ROW_CHUNK, Pdd8Schedule,
+    Pdd8TurboOverlay, PddOutputHeadBank, PddOutputHeads,
+};
+pub use plates::{
+    H3_ORB360_DEFAULT_REF, H3_ORB360_TRIGGER, H3AdalnCurveDelta, H3AdapterKind, H3AdapterStack,
+    H3LoadedAdapter, H3LokrLayer, Orb360Spec, PlateMode, PlateSpec, inject_plate_trigger,
+    inject_prompt_trigger, load_h3_adapter_safetensors, plate_mode_registry,
+};
 pub use ref2va::{
     AnchorLatentInput, ClipRows, DeterministicNormalRng, GaussianRng, GuideLatentInput,
     H3_MAX_AUDIO_REFERENCES, H3_MAX_IMAGE_REFERENCES, H3_MAX_REFERENCES, H3_MAX_VIDEO_REFERENCES,
@@ -48,6 +61,12 @@ pub use ref2va::{
     RefPolicyFacts, Ref2VaPackedPlan, StepTimestepPlan, VisualConditionLatent,
     build_ref2va_qwen_presentation, build_row_timesteps, clip_size, motion_size,
     pack_ref2va_noised_latents, validate_reference_policy,
+};
+pub use regenerate::{
+    H3_LATENT_UPSCALER_DEFAULT_REF, H3_REGENERATE_2K_DEFAULT_REF, H3_REGENERATE_OVERLAP,
+    H3_REGENERATE_WINDOW_ROWS, LatentResizer3D, LatentResizer3DConfig, Regenerate2kPlan,
+    RegeneratePreset, RegenerateResolution, ResBlockEmb3D, TemporalConv, TemporalWindow,
+    blend_temporal_windows,
 };
 
 use std::collections::BTreeMap;
