@@ -31,6 +31,13 @@ pub const ENV_COZY_LLAMA_SOCKET: &str = "COZY_LLAMA_SOCKET";
 pub const ENV_COZY_LLM_SOCKET: &str = "COZY_LLM_SOCKET";
 /// Environment variable pointing to a precomputed hidden-states `.safetensors` file.
 pub const ENV_PRECOMPUTED_HIDDEN_STATES: &str = "COZY_PRECOMPUTED_HIDDEN_STATES";
+/// Optional environment variable specifying the TensorFS checkpoint snapshot passed to `cozy-llama`.
+pub const ENV_COZY_LLAMA_MODEL_SNAPSHOT: &str = "COZY_LLAMA_MODEL_SNAPSHOT";
+/// Optional environment variable specifying the TensorFS store root passed to `cozy-llama`.
+pub const ENV_COZY_LLAMA_MODEL_STORE: &str = "COZY_LLAMA_MODEL_STORE";
+/// Optional environment variable specifying the checkpoint component name (e.g. `"text_encoder"`)
+/// passed in `Binding.components` to `cozy-llama`.
+pub const ENV_COZY_LLAMA_MODEL_COMPONENT: &str = "COZY_LLAMA_MODEL_COMPONENT";
 
 /// Canonical MiniMax-H3 Qwen3-VL target layer (`l_out-49`, i.e., `outputs.hidden_states[50]`,
 /// pre-final-norm `[1, S, 5120]`).
@@ -62,6 +69,9 @@ pub struct LlmClientConfig {
     pub model_snapshot: Option<PathBuf>,
     /// Optional TensorFS store path accompanying `model_snapshot`.
     pub model_store: Option<PathBuf>,
+    /// Optional component name inside `model_snapshot` (e.g. `"text_encoder"`) sent in
+    /// `Binding.components` during `Command::Load`.
+    pub model_component: Option<String>,
     /// Optional precomputed `.safetensors` hidden-state override (deterministic parity / offline
     /// GPU benchmarks without running `cozy-llama` twice).
     pub precomputed_safetensors: Option<PathBuf>,
@@ -82,6 +92,7 @@ impl Default for LlmClientConfig {
             construction: "default".into(),
             model_snapshot: None,
             model_store: None,
+            model_component: None,
             precomputed_safetensors: None,
             allow_synthetic_fallback: false,
             max_output_bytes: DEFAULT_LLM_MAX_OUTPUT_BYTES,
@@ -92,7 +103,8 @@ impl Default for LlmClientConfig {
 
 impl LlmClientConfig {
     /// Construct configuration populated from process environment variables (`COZY_LLAMA_SOCKET` /
-    /// `COZY_LLM_SOCKET` and `COZY_PRECOMPUTED_HIDDEN_STATES`).
+    /// `COZY_LLM_SOCKET`, `COZY_PRECOMPUTED_HIDDEN_STATES`, `COZY_LLAMA_MODEL_SNAPSHOT`,
+    /// `COZY_LLAMA_MODEL_STORE`, and `COZY_LLAMA_MODEL_COMPONENT`).
     pub fn from_env() -> Self {
         let endpoint = std::env::var_os(ENV_COZY_LLAMA_SOCKET)
             .or_else(|| std::env::var_os(ENV_COZY_LLM_SOCKET))
@@ -101,8 +113,20 @@ impl LlmClientConfig {
         let precomputed_safetensors = std::env::var_os(ENV_PRECOMPUTED_HIDDEN_STATES)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let model_snapshot = std::env::var_os(ENV_COZY_LLAMA_MODEL_SNAPSHOT)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let model_store = std::env::var_os(ENV_COZY_LLAMA_MODEL_STORE)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let model_component = std::env::var(ENV_COZY_LLAMA_MODEL_COMPONENT)
+            .ok()
+            .filter(|v| !v.is_empty());
         Self {
             endpoint,
+            model_snapshot,
+            model_store,
+            model_component,
             precomputed_safetensors,
             ..Self::default()
         }
@@ -115,8 +139,9 @@ impl LlmClientConfig {
             endpoint: self.endpoint.clone().or(env_cfg.endpoint),
             devices: self.devices.clone(),
             construction: self.construction.clone(),
-            model_snapshot: self.model_snapshot.clone(),
-            model_store: self.model_store.clone(),
+            model_snapshot: self.model_snapshot.clone().or(env_cfg.model_snapshot),
+            model_store: self.model_store.clone().or(env_cfg.model_store),
+            model_component: self.model_component.clone().or(env_cfg.model_component),
             precomputed_safetensors: self
                 .precomputed_safetensors
                 .clone()
@@ -475,6 +500,9 @@ pub struct CozyLlamaClient<S: Read + Write = LocalStream> {
     spool_root: Option<PathBuf>,
     started: bool,
     loaded: bool,
+    loaded_snapshot: Option<PathBuf>,
+    loaded_store: Option<PathBuf>,
+    loaded_component: Option<String>,
 }
 
 impl CozyLlamaClient<LocalStream> {
@@ -499,7 +527,11 @@ impl CozyLlamaClient<LocalStream> {
             config.max_output_bytes,
             config.spool_root.clone(),
         );
-        client.handshake(config.model_snapshot.as_deref(), config.model_store.as_deref())?;
+        client.handshake(
+            config.model_snapshot.as_deref(),
+            config.model_store.as_deref(),
+            config.model_component.as_deref(),
+        )?;
         Ok(client)
     }
 
@@ -512,7 +544,43 @@ impl CozyLlamaClient<LocalStream> {
         config: &LlmClientConfig,
         query: &LlmHiddenStateQuery,
     ) -> Result<ExtractedHiddenStates> {
-        if cache.is_none() {
+        // When `devices` changes on a live cached connection, drop the old socket first so
+        // `Command::Start` is re-sent cleanly with the new CUDA device specification.
+        let device_changed = cache
+            .as_ref()
+            .is_some_and(|c| !config.devices.is_empty() && c.devices != config.devices);
+        if device_changed {
+            *cache = None;
+        }
+
+        if let Some(client) = cache.as_mut() {
+            let norm_comp = config.model_component.as_deref().filter(|c| !c.is_empty());
+            let binding_changed = config.model_snapshot.is_some()
+                && (client.loaded_snapshot != config.model_snapshot
+                    || client.loaded_store != config.model_store
+                    || client.loaded_component.as_deref() != norm_comp);
+            let needs_load = client.construction != config.construction
+                || (!client.loaded && config.model_snapshot.is_some())
+                || binding_changed;
+            if needs_load {
+                client.construction = config.construction.clone();
+                client.loaded = false;
+                match client.handshake(
+                    config.model_snapshot.as_deref(),
+                    config.model_store.as_deref(),
+                    config.model_component.as_deref(),
+                ) {
+                    Ok(()) => {}
+                    Err(Error::Io(_)) => {
+                        // Drop the dead socket BEFORE redialing so single-session listeners can
+                        // unblock and a failed reconnect never leaves a dead client in `cache`.
+                        *cache = None;
+                        *cache = Some(Self::connect(config)?);
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+        } else {
             *cache = Some(Self::connect(config)?);
         }
         let first_try = cache
@@ -567,6 +635,9 @@ impl<S: Read + Write> CozyLlamaClient<S> {
             spool_root,
             started: false,
             loaded: false,
+            loaded_snapshot: None,
+            loaded_store: None,
+            loaded_component: None,
         }
     }
 
@@ -575,6 +646,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         &mut self,
         model_snapshot: Option<&Path>,
         model_store: Option<&Path>,
+        model_component: Option<&str>,
     ) -> Result<()> {
         if !self.started {
             let hello = self.send_and_recv(&Command::Hello)?;
@@ -612,6 +684,10 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         if !self.loaded
             && let Some(snapshot) = model_snapshot
         {
+            let components = model_component
+                .filter(|c| !c.is_empty())
+                .map(|c| vec![c.to_owned()])
+                .unwrap_or_default();
             let load = self.send_and_recv(&Command::Load(Box::new(Load {
                 construction: self.construction.clone(),
                 tensorfs: None,
@@ -624,6 +700,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
                     store: model_store
                         .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or_default(),
+                    components,
                     ..Default::default()
                 }],
                 attention_pin: String::new(),
@@ -635,6 +712,11 @@ impl<S: Read + Write> CozyLlamaClient<S> {
                 )));
             }
             self.loaded = true;
+            self.loaded_snapshot = Some(snapshot.to_path_buf());
+            self.loaded_store = model_store.map(Path::to_path_buf);
+            self.loaded_component = model_component
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned);
         }
         Ok(())
     }
@@ -646,7 +728,7 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         query: &LlmHiddenStateQuery,
     ) -> Result<ExtractedHiddenStates> {
         if !self.started {
-            self.handshake(None, None)?;
+            self.handshake(None, None, None)?;
         }
 
         let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1948,5 +2030,274 @@ pub(crate) mod tests {
             symlink(&big, &link).unwrap();
             assert!(read_file_no_symlink_bounded(&link, 1024).is_err());
         }
+    }
+
+    #[test]
+    fn llm_client_handshake_sends_binding_component_and_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("component-llama.ipc");
+        let listener = LocalListener::bind(&socket).unwrap();
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
+            String,
+            String,
+            String,
+            String,
+            Vec<String>,
+        )>::new()));
+        let cap_clone = std::sync::Arc::clone(&captured);
+        let captured_start_devices = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let dev_clone = std::sync::Arc::clone(&captured_start_devices);
+
+        let srv = std::thread::spawn(move || {
+            let own = Exact::open(&Birth::own().unwrap()).unwrap().unwrap();
+            let Some(mut stream) = listener.accept_unless(&own).unwrap() else {
+                return;
+            };
+            while let Some(raw) = read_frame(&mut stream).unwrap() {
+                let cmd = Command::decode(&raw).unwrap();
+                let reply = match cmd {
+                    Command::Hello => Frame {
+                        reply: "hello".into(),
+                        ok: true,
+                        ..Frame::default()
+                    },
+                    Command::Start(start) => {
+                        *dev_clone.lock().unwrap() = start.devices;
+                        Frame {
+                            reply: "start".into(),
+                            ok: true,
+                            quiescent: true,
+                            ..Frame::default()
+                        }
+                    }
+                    Command::Load(load) => {
+                        let b = load.models.first().expect("Load must carry Binding");
+                        cap_clone.lock().unwrap().push((
+                            load.construction,
+                            load.devices,
+                            b.snapshot.clone(),
+                            b.store.clone(),
+                            b.components.clone(),
+                        ));
+                        Frame {
+                            reply: "load".into(),
+                            ok: true,
+                            quiescent: true,
+                            ..Frame::default()
+                        }
+                    }
+                    _ => Frame {
+                        reply: "ok".into(),
+                        ok: true,
+                        ..Frame::default()
+                    },
+                };
+                write_frame(&mut stream, &reply).unwrap();
+            }
+        });
+
+        let cfg = LlmClientConfig {
+            endpoint: Some(socket),
+            devices: "cuda:0".into(),
+            construction: "h3-text-abcdef012345".into(),
+            model_snapshot: Some(PathBuf::from("sha256:abcdef0123456789")),
+            model_store: Some(PathBuf::from("/var/lib/tensorfs")),
+            model_component: Some("text_encoder".into()),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+        let client = CozyLlamaClient::connect(&cfg).unwrap();
+        drop(client);
+        srv.join().unwrap();
+
+        assert_eq!(*captured_start_devices.lock().unwrap(), "cuda:0");
+        let loads = captured.lock().unwrap();
+        assert_eq!(loads.len(), 1);
+        assert_eq!(loads[0].0, "h3-text-abcdef012345");
+        assert_eq!(loads[0].1, "cuda:0");
+        assert_eq!(loads[0].2, "sha256:abcdef0123456789");
+        assert_eq!(loads[0].3, "/var/lib/tensorfs");
+        assert_eq!(loads[0].4, vec!["text_encoder".to_owned()]);
+    }
+
+    #[test]
+    fn extract_reusing_handles_construction_switch_binding_change_and_device_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("reusing-switch.ipc");
+        let listener = LocalListener::bind(&socket).unwrap();
+
+        let starts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let loads = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
+            String,
+            String,
+            String,
+            Vec<String>,
+        )>::new()));
+        let starts_srv = std::sync::Arc::clone(&starts);
+        let loads_srv = std::sync::Arc::clone(&loads);
+
+        // Accept 2 sequential connections: connection 1 handles construction switch + binding
+        // change on a fixed construction; connection 2 is dialed when `devices` changes!
+        let srv = std::thread::spawn(move || {
+            let own = Exact::open(&Birth::own().unwrap()).unwrap().unwrap();
+            for _ in 0..2 {
+                let Some(mut stream) = listener.accept_unless(&own).unwrap() else {
+                    return;
+                };
+                while let Some(raw) = read_frame(&mut stream).unwrap() {
+                    let cmd = Command::decode(&raw).unwrap();
+                    let reply = match cmd {
+                        Command::Hello => Frame {
+                            reply: "hello".into(),
+                            ok: true,
+                            ..Frame::default()
+                        },
+                        Command::Start(start) => {
+                            starts_srv.lock().unwrap().push(start.devices);
+                            Frame {
+                                reply: "start".into(),
+                                ok: true,
+                                quiescent: true,
+                                ..Frame::default()
+                            }
+                        }
+                        Command::Load(load) => {
+                            let b = load.models.first().expect("binding");
+                            loads_srv.lock().unwrap().push((
+                                load.construction,
+                                load.devices,
+                                b.snapshot.clone(),
+                                b.components.clone(),
+                            ));
+                            Frame {
+                                reply: "load".into(),
+                                ok: true,
+                                quiescent: true,
+                                ..Frame::default()
+                            }
+                        }
+                        Command::PrepareRequest(prep) => Frame {
+                            reply: "prepare_request".into(),
+                            ok: true,
+                            request_id: prep.request_id,
+                            ..Frame::default()
+                        },
+                        Command::Invoke(inv) => {
+                            let hs = ExtractedHiddenStates {
+                                hidden_states_bf16: [0x3c, 0x3f].repeat(2 * 16),
+                                seq_len: 2,
+                                hidden_dim: 16,
+                                token_tags: vec![1, 1],
+                                attention_mask: Some(vec![1, 1]),
+                                image_pad_mask: None,
+                                captured_layers: vec!["l_out-49".into()],
+                            };
+                            let st = encode_hidden_states_safetensors(&hs).unwrap();
+                            fs::write(inv.spool.join("tensor-hidden_states.safetensors"), &st)
+                                .unwrap();
+                            let doc = json!({
+                                "mode": "encode_hidden_states",
+                                "artifact": { "filename": "tensor-hidden_states.safetensors" }
+                            });
+                            fs::write(
+                                inv.spool.join(RESULT_DOCUMENT),
+                                serde_json::to_vec(&doc).unwrap(),
+                            )
+                            .unwrap();
+                            Frame {
+                                reply: "invoke".into(),
+                                ok: true,
+                                request_id: inv.request_id,
+                                quiescent: true,
+                                outcome: Some(Outcome {
+                                    terminal: "succeeded".into(),
+                                    origin: String::new(),
+                                    code: String::new(),
+                                    message: String::new(),
+                                    traceback: String::new(),
+                                }),
+                                ..Frame::default()
+                            }
+                        }
+                        _ => Frame {
+                            reply: "ok".into(),
+                            ok: true,
+                            ..Frame::default()
+                        },
+                    };
+                    write_frame(&mut stream, &reply).unwrap();
+                }
+            }
+        });
+
+        let mut cache: Option<CozyLlamaClient> = None;
+        let query = LlmHiddenStateQuery::minimax_h3_qwen3_vl("p", Qwen3VlMode::T2va, vec![], Some(16));
+
+        // 1. Initial connect on cuda:0 with construction c-h3.
+        let cfg1 = LlmClientConfig {
+            endpoint: Some(socket.clone()),
+            devices: "cuda:0".into(),
+            construction: "c-h3".into(),
+            model_snapshot: Some(PathBuf::from("sha256:1111")),
+            model_component: Some("text_encoder".into()),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+        assert_eq!(
+            CozyLlamaClient::extract_reusing(&mut cache, &cfg1, &query)
+                .unwrap()
+                .seq_len,
+            2
+        );
+
+        // 2. Switch construction on same connection -> sends Load without re-Start!
+        let cfg2 = LlmClientConfig {
+            construction: "c-flux2".into(),
+            model_snapshot: Some(PathBuf::from("sha256:2222")),
+            ..cfg1.clone()
+        };
+        assert_eq!(
+            CozyLlamaClient::extract_reusing(&mut cache, &cfg2, &query)
+                .unwrap()
+                .seq_len,
+            2
+        );
+
+        // 3. Change snapshot/component with FIXED construction name -> reloads cleanly!
+        let cfg3 = LlmClientConfig {
+            model_snapshot: Some(PathBuf::from("sha256:3333")),
+            model_component: Some("text_encoder_2".into()),
+            ..cfg2.clone()
+        };
+        assert_eq!(
+            CozyLlamaClient::extract_reusing(&mut cache, &cfg3, &query)
+                .unwrap()
+                .seq_len,
+            2
+        );
+
+        // 4. Change `devices` ("cuda:0" -> "cuda:1") -> closes old socket & reconnects with new Start!
+        let cfg4 = LlmClientConfig {
+            devices: "cuda:1".into(),
+            ..cfg3.clone()
+        };
+        assert_eq!(
+            CozyLlamaClient::extract_reusing(&mut cache, &cfg4, &query)
+                .unwrap()
+                .seq_len,
+            2
+        );
+
+        drop(cache);
+        srv.join().unwrap();
+
+        assert_eq!(*starts.lock().unwrap(), vec!["cuda:0", "cuda:1"]);
+        let seen_loads = loads.lock().unwrap();
+        assert_eq!(seen_loads.len(), 4);
+        assert_eq!(seen_loads[0], ("c-h3".into(), "cuda:0".into(), "sha256:1111".into(), vec!["text_encoder".into()]));
+        assert_eq!(seen_loads[1], ("c-flux2".into(), "cuda:0".into(), "sha256:2222".into(), vec!["text_encoder".into()]));
+        assert_eq!(seen_loads[2], ("c-flux2".into(), "cuda:0".into(), "sha256:3333".into(), vec!["text_encoder_2".into()]));
+        assert_eq!(seen_loads[3], ("c-flux2".into(), "cuda:1".into(), "sha256:3333".into(), vec!["text_encoder_2".into()]));
     }
 }
