@@ -1,0 +1,784 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+use strassen::kernels::QuantLane;
+use strassen::models::{DenoiseGeometry, DitArchitecture, ModelFamily};
+use strassen::v1::ctx::StepCtx;
+use strassen::v1::tensor::{DType, Tensor};
+use strassen::v1::weights::WeightLoader;
+use strassen::Error;
+use tensorfs::format::{Body, ClassRef, Component, Config as TfsConfig, Dtype as TfsDtype, Location, Tensor as TfsTensor};
+
+use crate::attention::{SpatialWindow, local_attention, window_attention};
+use crate::config::{
+    FLASH_VSR_EXPECTED_TENSOR_COUNT, FlashVsrConfig, RelayVsrConfig, RelayVsrModel,
+    WAN_VSR_EXPECTED_TENSOR_COUNT, WanVsrConfig, looks_like_flash_vsr_component,
+    looks_like_wan_vsr_component,
+};
+use crate::flash_vsr::{FlashHistory, FlashVsr};
+use crate::pipeline::{
+    AspectRatio, DeterministicNoiseRng, RelayVsrPipeline, Resolution, RgbFrame, UpscaleOptions,
+    bilinear_upsample_2d, finish_frame_to_rgb8, frame_rgb8_to_padded_tensor, output_sizes,
+};
+use crate::wan_vsr::{KvRingCache, WanVsr};
+
+/// Parse a binary safetensors `.header` vector (`[u64 LE len][json]`) into `key -> shape`.
+fn read_safetensors_header(path: &PathBuf) -> BTreeMap<String, Vec<u64>> {
+    let bytes = fs::read(path)
+        .unwrap_or_else(|e| panic!("failed to read safetensors header {}: {e}", path.display()));
+    assert!(bytes.len() >= 8, "header {} too short", path.display());
+    let json_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
+    let json_slice = &bytes[8..8 + json_len];
+    let parsed: serde_json::Value =
+        serde_json::from_slice(json_slice).expect("valid safetensors header JSON");
+    let obj = parsed.as_object().expect("header JSON object");
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        if k == "__metadata__" {
+            continue;
+        }
+        let shape = v
+            .get("shape")
+            .and_then(|s| s.as_array())
+            .expect("tensor shape array")
+            .iter()
+            .map(|d| d.as_u64().expect("u64 dim"))
+            .collect::<Vec<u64>>();
+        out.insert(k.clone(), shape);
+    }
+    out
+}
+
+fn component_from_shapes(name: &str, class: &str, shapes: &BTreeMap<String, Vec<u64>>) -> Component {
+    let tensors = shapes
+        .iter()
+        .map(|(k, sh)| TfsTensor {
+            key: k.clone(),
+            dtype: TfsDtype::BF16,
+            shape: sh.clone(),
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 0,
+                length: 0,
+            }),
+        })
+        .collect();
+    Component {
+        name: name.to_owned(),
+        class: ClassRef::new("relayvsr", "0.2.0", class),
+        config: TfsConfig::new(),
+        tensors,
+        assets: BTreeMap::new(),
+        config_file: None,
+    }
+}
+
+/// Independent brute-force dense masked F32 reference for shifted-inward 2D `window_attention`.
+#[allow(clippy::too_many_arguments)]
+fn dense_window_attention_ref(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    batch: usize,
+    frames: usize,
+    height: usize,
+    width: usize,
+    heads: usize,
+    head_dim: usize,
+    window: SpatialWindow,
+) -> Vec<f32> {
+    let hw = height * width;
+    let eff_wh = window[0].min(height);
+    let eff_ww = window[1].min(width);
+    let scale = 1.0f64 / (head_dim as f64).sqrt();
+    let mut out = vec![0.0f32; batch * hw * heads * head_dim];
+
+    for b in 0..batch {
+        for qy in 0..height {
+            let top = qy.saturating_sub(eff_wh / 2).min(height - eff_wh);
+            for qx in 0..width {
+                let left = qx.saturating_sub(eff_ww / 2).min(width - eff_ww);
+                let qi = qy * width + qx;
+                for h in 0..heads {
+                    let q_off = ((b * hw + qi) * heads + h) * head_dim;
+                    let mut scores: Vec<(usize, f64)> = Vec::with_capacity(frames * eff_wh * eff_ww);
+                    let mut max_s = f64::NEG_INFINITY;
+                    for kt in 0..frames {
+                        for ky in top..(top + eff_wh) {
+                            for kx in left..(left + eff_ww) {
+                                let ki = (kt * height + ky) * width + kx;
+                                let k_off = ((b * frames * hw + ki) * heads + h) * head_dim;
+                                let mut dot = 0.0f64;
+                                for d in 0..head_dim {
+                                    dot += (q[q_off + d] as f64) * (k[k_off + d] as f64);
+                                }
+                                let s = dot * scale;
+                                if s > max_s {
+                                    max_s = s;
+                                }
+                                scores.push((ki, s));
+                            }
+                        }
+                    }
+                    let mut denom = 0.0f64;
+                    let mut acc = vec![0.0f64; head_dim];
+                    for (ki, s) in scores {
+                        let w = (s - max_s).exp();
+                        denom += w;
+                        let v_off = ((b * frames * hw + ki) * heads + h) * head_dim;
+                        for d in 0..head_dim {
+                            acc[d] += w * (v[v_off + d] as f64);
+                        }
+                    }
+                    for d in 0..head_dim {
+                        out[q_off + d] = (acc[d] / denom) as f32;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Independent brute-force dense masked F32 reference for half-open truncated 2D GQA `local_attention`.
+#[allow(clippy::too_many_arguments)]
+fn dense_local_attention_ref(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    batch: usize,
+    height: usize,
+    width: usize,
+    hq: usize,
+    hk: usize,
+    head_dim: usize,
+    windows: &[SpatialWindow],
+) -> Vec<f32> {
+    let hw = height * width;
+    let planes = windows.len();
+    let group_size = hq / hk;
+    let scale = 1.0f64 / (head_dim as f64).sqrt();
+    let mut out = vec![0.0f32; batch * hw * hq * head_dim];
+
+    for b in 0..batch {
+        for qy in 0..height {
+            for qx in 0..width {
+                let qi = qy * width + qx;
+                for h in 0..hq {
+                    let kvh = h / group_size;
+                    let q_off = ((b * hw + qi) * hq + h) * head_dim;
+                    let mut scores: Vec<(usize, f64)> = Vec::new();
+                    let mut max_s = f64::NEG_INFINITY;
+                    for (p, &[wh, ww]) in windows.iter().enumerate() {
+                        let y_lo = qy.saturating_sub(wh / 2);
+                        let y_hi = (qy + wh / 2).min(height);
+                        let x_lo = qx.saturating_sub(ww / 2);
+                        let x_hi = (qx + ww / 2).min(width);
+                        for ky in y_lo..y_hi {
+                            for kx in x_lo..x_hi {
+                                let ki = (p * height + ky) * width + kx;
+                                let k_off = ((b * planes * hw + ki) * hk + kvh) * head_dim;
+                                let mut dot = 0.0f64;
+                                for d in 0..head_dim {
+                                    dot += (q[q_off + d] as f64) * (k[k_off + d] as f64);
+                                }
+                                let s = dot * scale;
+                                if s > max_s {
+                                    max_s = s;
+                                }
+                                scores.push((ki, s));
+                            }
+                        }
+                    }
+                    let mut denom = 0.0f64;
+                    let mut acc = vec![0.0f64; head_dim];
+                    for (ki, s) in scores {
+                        let w = (s - max_s).exp();
+                        denom += w;
+                        let v_off = ((b * planes * hw + ki) * hk + kvh) * head_dim;
+                        for d in 0..head_dim {
+                            acc[d] += w * (v[v_off + d] as f64);
+                        }
+                    }
+                    for d in 0..head_dim {
+                        out[q_off + d] = (acc[d] / denom) as f32;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn wan_834_and_flash_200_manifests_biject_100_percent_against_relayvsr_headers() {
+    let headers_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tensorfs/vectors/relayvsr-headers");
+    let wan_hdr = read_safetensors_header(&headers_dir.join("wan.safetensors.header"));
+    let flash_hdr = read_safetensors_header(&headers_dir.join("flash.safetensors.header"));
+
+    assert_eq!(wan_hdr.len(), WAN_VSR_EXPECTED_TENSOR_COUNT);
+    assert_eq!(flash_hdr.len(), FLASH_VSR_EXPECTED_TENSOR_COUNT);
+
+    let model = RelayVsrModel::canonical();
+    assert_eq!(model.family(), ModelFamily::RelayVsr);
+    assert_eq!(model.component_name(), "wan");
+    assert_eq!(model.default_schedule(&DenoiseGeometry::image_1024(), 1, true), vec![1.0]);
+
+    // 1. Exact 834/834 WanVSR bijection (key names + exact shapes + BF16 CUDA compatibility).
+    let wan_manifest = model.wan_manifest().expect("build canonical WanVSR manifest");
+    assert_eq!(wan_manifest.weights.len(), WAN_VSR_EXPECTED_TENSOR_COUNT);
+    assert!(
+        wan_manifest.weights.iter().all(|w| w.dtype == DType::Bf16),
+        "all WanVSR weights must be BF16-compatible for CUDA"
+    );
+    let wan_rust: BTreeMap<String, Vec<u64>> = model
+        .expected_tensors()
+        .into_iter()
+        .map(|t| (t.key, t.shape))
+        .collect();
+    assert_eq!(wan_rust.len(), WAN_VSR_EXPECTED_TENSOR_COUNT);
+    assert_eq!(wan_rust, wan_hdr);
+
+    // Block grouping: 1 pinned shared group + 30 streamed transformer blocks.
+    let groups = model.block_groups();
+    assert_eq!(groups.len(), 31);
+    assert_eq!(groups[0].name, "wan_shared");
+    assert_eq!(groups[0].tensor_keys.len(), 24);
+    for i in 0..30 {
+        assert_eq!(groups[i + 1].name, format!("blocks.{i}"));
+        assert_eq!(groups[i + 1].tensor_keys.len(), 27);
+    }
+
+    // 2. Exact 200/200 FlashVSR bijection (key names + exact shapes + BF16 CUDA compatibility).
+    let flash_manifest = model
+        .flash_manifest()
+        .expect("build canonical FlashVSR manifest");
+    assert_eq!(flash_manifest.weights.len(), FLASH_VSR_EXPECTED_TENSOR_COUNT);
+    assert!(
+        flash_manifest.weights.iter().all(|w| w.dtype == DType::Bf16),
+        "all FlashVSR weights must be BF16-compatible for CUDA"
+    );
+    let flash_rust: BTreeMap<String, Vec<u64>> = model
+        .flash_expected_tensors()
+        .expect("flash expected tensors")
+        .into_iter()
+        .map(|t| (t.key, t.shape))
+        .collect();
+    assert_eq!(flash_rust.len(), FLASH_VSR_EXPECTED_TENSOR_COUNT);
+    assert_eq!(flash_rust, flash_hdr);
+
+    assert_eq!(flash_manifest.groups.len(), 11);
+    assert_eq!(flash_manifest.groups[0].name, "flash_shared");
+    assert_eq!(flash_manifest.groups[0].weights.len(), 20);
+    for i in 0..10 {
+        assert_eq!(flash_manifest.groups[i + 1].name, format!("backbone.blocks.{i}"));
+        assert_eq!(flash_manifest.groups[i + 1].weights.len(), 18);
+    }
+
+    // 3. Component detection and config inference from real header shapes.
+    let wan_comp = component_from_shapes("wan", "WanVSR", &wan_hdr);
+    let flash_comp = component_from_shapes("flash", "FlashVSR", &flash_hdr);
+    assert!(looks_like_wan_vsr_component(&wan_comp));
+    assert!(!looks_like_wan_vsr_component(&flash_comp));
+    assert!(looks_like_flash_vsr_component(&flash_comp));
+    assert!(!looks_like_flash_vsr_component(&wan_comp));
+
+    assert_eq!(WanVsrConfig::from_component(&wan_comp).unwrap(), WanVsrConfig::canonical());
+    assert_eq!(
+        FlashVsrConfig::from_component(&flash_comp).unwrap(),
+        FlashVsrConfig::canonical()
+    );
+
+    // 4. Block graph spec & activation bytes smoke check.
+    let geom = DenoiseGeometry {
+        width: 1920,
+        height: 1080,
+        frames: 1,
+        batch: 1,
+        text_tokens: 512,
+        reference_tokens: 0,
+    };
+    let spec0 = model.block_graph_spec(0, &geom, QuantLane::Bf16);
+    assert_eq!(spec0.name, "blocks.0");
+    assert!(!spec0.ops.is_empty());
+    assert!(model.estimate_activation_bytes(&geom) >= 64 * 1024 * 1024);
+}
+
+#[test]
+fn window_attention_shifted_inward_matches_dense_masked_reference() {
+    let ctx = StepCtx::new(64 * 1024 * 1024);
+    let mut rng = DeterministicNoiseRng::new(1337);
+
+    // Non-trivial grid exercising top/bottom/left/right border shifts + interior + 3 keyframes + batch=2.
+    let (batch, frames, height, width, heads, head_dim) = (2, 3, 7, 9, 2, 16);
+    let hw = height * width;
+    let q_vals = rng.next_gaussian_vec(batch * hw * heads * head_dim);
+    let k_vals = rng.next_gaussian_vec(batch * frames * hw * heads * head_dim);
+    let v_vals = rng.next_gaussian_vec(batch * frames * hw * heads * head_dim);
+
+    let q = ctx.from_host_f32(&q_vals, [batch, hw, heads, head_dim]).unwrap();
+    let k = ctx
+        .from_host_f32(&k_vals, [batch, frames * hw, heads, head_dim])
+        .unwrap();
+    let v = ctx
+        .from_host_f32(&v_vals, [batch, frames * hw, heads, head_dim])
+        .unwrap();
+
+    for window in [[4, 6], [3, 5], [7, 4], [10, 12]] {
+        let got = window_attention(&ctx, &q, &k, &v, height, width, window).unwrap();
+        let got_vals = ctx.to_host_f32(&got).unwrap();
+        let expected = dense_window_attention_ref(
+            &q_vals, &k_vals, &v_vals, batch, frames, height, width, heads, head_dim, window,
+        );
+        let max_err = got_vals
+            .iter()
+            .zip(expected.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-4,
+            "window_attention parity failed for window={window:?}: max_err={max_err}"
+        );
+    }
+
+    // BF16 smoke parity check.
+    let q_bf = ctx
+        .from_host_f32_as_bf16(&q_vals, [batch, hw, heads, head_dim])
+        .unwrap();
+    let k_bf = ctx
+        .from_host_f32_as_bf16(&k_vals, [batch, frames * hw, heads, head_dim])
+        .unwrap();
+    let v_bf = ctx
+        .from_host_f32_as_bf16(&v_vals, [batch, frames * hw, heads, head_dim])
+        .unwrap();
+    let got_bf = window_attention(&ctx, &q_bf, &k_bf, &v_bf, height, width, [4, 6]).unwrap();
+    assert_eq!(got_bf.dtype(), DType::Bf16);
+    let got_bf_vals = ctx.to_host_f32(&got_bf).unwrap();
+    let expected = dense_window_attention_ref(
+        &q_vals, &k_vals, &v_vals, batch, frames, height, width, heads, head_dim, [4, 6],
+    );
+    let max_bf_err = got_bf_vals
+        .iter()
+        .zip(expected.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_bf_err < 3e-2, "BF16 window_attention max_err={max_bf_err}");
+}
+
+#[test]
+fn local_attention_half_open_gqa_matches_dense_masked_reference() {
+    let ctx = StepCtx::new(64 * 1024 * 1024);
+    let mut rng = DeterministicNoiseRng::new(2026);
+
+    // FlashVSR-like GQA (8Q / 2KV) across 2 condition planes ([6, 6]) + 2 video planes ([4, 4]).
+    let (batch, height, width, hq, hk, head_dim) = (2, 6, 7, 8, 2, 16);
+    let hw = height * width;
+    let windows: Vec<SpatialWindow> = vec![[6, 6], [6, 6], [4, 4], [4, 4]];
+    let planes = windows.len();
+
+    let q_vals = rng.next_gaussian_vec(batch * hw * hq * head_dim);
+    let k_vals = rng.next_gaussian_vec(batch * planes * hw * hk * head_dim);
+    let v_vals = rng.next_gaussian_vec(batch * planes * hw * hk * head_dim);
+
+    let q = ctx.from_host_f32(&q_vals, [batch, hw, hq, head_dim]).unwrap();
+    let k = ctx
+        .from_host_f32(&k_vals, [batch, planes * hw, hk, head_dim])
+        .unwrap();
+    let v = ctx
+        .from_host_f32(&v_vals, [batch, planes * hw, hk, head_dim])
+        .unwrap();
+
+    let got = local_attention(&ctx, &q, &k, &v, height, width, &windows).unwrap();
+    let got_vals = ctx.to_host_f32(&got).unwrap();
+    let expected = dense_local_attention_ref(
+        &q_vals, &k_vals, &v_vals, batch, height, width, hq, hk, head_dim, &windows,
+    );
+    let max_err = got_vals
+        .iter()
+        .zip(expected.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err < 1e-4,
+        "local_attention GQA parity failed: max_err={max_err}"
+    );
+
+    // Single-plane condition self-attention fast path (window/2 >= max(H, W)).
+    let k1_vals = rng.next_gaussian_vec(batch * hw * hk * head_dim);
+    let v1_vals = rng.next_gaussian_vec(batch * hw * hk * head_dim);
+    let k1 = ctx.from_host_f32(&k1_vals, [batch, hw, hk, head_dim]).unwrap();
+    let v1 = ctx.from_host_f32(&v1_vals, [batch, hw, hk, head_dim]).unwrap();
+    let got_full = local_attention(&ctx, &q, &k1, &v1, height, width, &[[16, 16]]).unwrap();
+    let got_full_vals = ctx.to_host_f32(&got_full).unwrap();
+    let expected_full = dense_local_attention_ref(
+        &q_vals, &k1_vals, &v1_vals, batch, height, width, hq, hk, head_dim, &[[16, 16]],
+    );
+    let max_full_err = got_full_vals
+        .iter()
+        .zip(expected_full.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_full_err < 1e-4, "full-plane local_attention max_err={max_full_err}");
+
+    // BF16 GQA smoke check.
+    let q_bf = ctx
+        .from_host_f32_as_bf16(&q_vals, [batch, hw, hq, head_dim])
+        .unwrap();
+    let k_bf = ctx
+        .from_host_f32_as_bf16(&k_vals, [batch, planes * hw, hk, head_dim])
+        .unwrap();
+    let v_bf = ctx
+        .from_host_f32_as_bf16(&v_vals, [batch, planes * hw, hk, head_dim])
+        .unwrap();
+    let got_bf = local_attention(&ctx, &q_bf, &k_bf, &v_bf, height, width, &windows).unwrap();
+    assert_eq!(got_bf.dtype(), DType::Bf16);
+    let got_bf_vals = ctx.to_host_f32(&got_bf).unwrap();
+    let max_bf_err = got_bf_vals
+        .iter()
+        .zip(expected.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_bf_err < 3e-2, "BF16 local_attention max_err={max_bf_err}");
+}
+
+#[test]
+fn kv_ring_cache_slot_order_and_eviction_match_upstream() {
+    let mut ring = KvRingCache::new(4).unwrap();
+    let dummy_t = || Tensor::from_host_f32(&[1.0f32], [1, 1, 1, 1]).unwrap();
+
+    let expected_slots: &[&[usize]] = &[
+        &[0],
+        &[0, 1],
+        &[0, 1, 2],
+        &[0, 1, 2, 3],
+        &[4, 1, 2, 3],
+        &[4, 5, 2, 3],
+        &[4, 5, 6, 3],
+    ];
+    for (step, &exp) in expected_slots.iter().enumerate() {
+        assert_eq!(ring.count(), step);
+        assert_eq!(ring.slots().as_slice(), exp);
+        // Every older slot must already be present in the ring.
+        for &slot_frame in exp {
+            if slot_frame != step {
+                assert!(ring.kv(slot_frame, 0).is_ok());
+            }
+        }
+        ring.keep(vec![(dummy_t(), dummy_t())]);
+        assert!(ring.stored_frames() <= 4);
+    }
+    // Frames 0, 1, 2 must have been evicted after 7 pushes (indices 0..=6 -> keep 3, 4, 5, 6).
+    assert_eq!(ring.stored_frames(), 4);
+    assert!(ring.kv(2, 0).is_err());
+    assert!(ring.kv(3, 0).is_ok());
+    assert!(ring.kv(6, 0).is_ok());
+}
+
+#[test]
+fn tiny_wan_vsr_ring_flash_vsr_history_and_end_to_end_pipeline() {
+    let cfg = RelayVsrConfig::tiny_test();
+    cfg.validate().unwrap();
+
+    let wan_loader = WeightLoader::synthetic(QuantLane::Bf16, 101);
+    let flash_loader = WeightLoader::synthetic(QuantLane::Bf16, 202);
+    let mut pipe = RelayVsrPipeline::load(&wan_loader, &flash_loader, &cfg, DType::F32).unwrap();
+
+    let mut ctx = StepCtx::new(64 * 1024 * 1024);
+    let mut rng = DeterministicNoiseRng::new(77);
+
+    // 1. Direct WanVSR 6-keyframe ring wrap-around test (exercises ring_keyframes = 4 wrap-around).
+    let mut ring = pipe.wan.new_ring().unwrap();
+    for step in 0..6 {
+        ctx.begin_step();
+        let up_vals = rng.next_gaussian_vec(3 * 64 * 64);
+        let noise_vals = rng.next_gaussian_vec(cfg.wan.in_channels * 4 * 4);
+        let up = ctx.from_host_f32(&up_vals, [1, 3, 64, 64]).unwrap();
+        let noise = ctx
+            .from_host_f32(&noise_vals, [1, cfg.wan.in_channels, 4, 4])
+            .unwrap();
+        let latent = pipe.wan.keyframe(&mut ctx, &up, &noise, &mut ring).unwrap();
+        assert_eq!(latent.shape(), &[1, cfg.wan.out_channels, 4, 4]);
+        let lvals = ctx.to_host_f32(&latent).unwrap();
+        assert!(lvals.iter().all(|v| v.is_finite()), "WanVSR step {step} produced non-finite value");
+        assert_eq!(ring.count(), step + 1);
+        assert_eq!(ring.stored_frames(), (step + 1).min(4));
+    }
+
+    // 2. Direct FlashVSR condition + multi-frame decode with 1-frame FlashHistory + bicubic + pixel_shuffle.
+    ctx.begin_step();
+    let lat_a = ctx
+        .from_host_f32(&rng.next_gaussian_vec(cfg.flash.condition_channels * 4 * 4), [1, cfg.flash.condition_channels, 4, 4])
+        .unwrap();
+    let lat_b = ctx
+        .from_host_f32(&rng.next_gaussian_vec(cfg.flash.condition_channels * 4 * 4), [1, cfg.flash.condition_channels, 4, 4])
+        .unwrap();
+    let cond_a = pipe.flash.condition(&mut ctx, &lat_a).unwrap();
+    let cond_b = pipe.flash.condition(&mut ctx, &lat_b).unwrap();
+    assert_eq!(cond_a.num_blocks(), cfg.flash.depth);
+    assert_eq!((cond_a.height(), cond_a.width()), (4, 4));
+
+    let f0 = ctx
+        .from_host_f32(&rng.next_gaussian_vec(3 * 16 * 16), [1, 3, 16, 16])
+        .unwrap();
+    let f1 = ctx
+        .from_host_f32(&rng.next_gaussian_vec(3 * 16 * 16), [1, 3, 16, 16])
+        .unwrap();
+    let (up0, hist1) = pipe
+        .flash
+        .decode(&mut ctx, &f0, &cond_a, &cond_b, &FlashHistory::empty())
+        .unwrap();
+    assert_eq!(up0.shape(), &[1, 3, 64, 64]);
+    assert_eq!(hist1.frames(), 1);
+    let (up1, hist2) = pipe
+        .flash
+        .decode(&mut ctx, &f1, &cond_a, &cond_b, &hist1)
+        .unwrap();
+    assert_eq!(up1.shape(), &[1, 3, 64, 64]);
+    assert_eq!(hist2.frames(), 1);
+    assert!(ctx.to_host_f32(&up0).unwrap().iter().all(|v| v.is_finite()));
+    assert!(ctx.to_host_f32(&up1).unwrap().iter().all(|v| v.is_finite()));
+
+    // 3. End-to-end streaming pipeline across 5 frames with window_size = 3 (2 windows, 3 keyframes!).
+    ctx.begin_step();
+    let padded_frames: Vec<Tensor> = (0..5)
+        .map(|i| {
+            let mut vals = vec![0.0f32; 3 * 16 * 16];
+            for (idx, v) in vals.iter_mut().enumerate() {
+                *v = (((idx + i * 17) % 251) as f32) / 125.0 - 1.0;
+            }
+            ctx.from_host_f32(&vals, [1, 3, 16, 16]).unwrap()
+        })
+        .collect();
+    let opts = UpscaleOptions {
+        resolution: Resolution::Hd1080p,
+        aspect_ratio: None,
+        window_size: 3,
+        seed: 42,
+    };
+    let (out_a, kf_a) = pipe
+        .upscale_padded_tensors(&mut ctx, &padded_frames, &opts)
+        .unwrap();
+    assert_eq!(out_a.len(), 5);
+    assert_eq!(kf_a, 3);
+    for t in &out_a {
+        assert_eq!(t.shape(), &[1, 3, 64, 64]);
+        assert!(ctx.to_host_f32(t).unwrap().iter().all(|v| v.is_finite()));
+    }
+
+    // Reproducibility with same seed.
+    let (out_b, kf_b) = pipe
+        .upscale_padded_tensors(&mut ctx, &padded_frames, &opts)
+        .unwrap();
+    assert_eq!(kf_b, 3);
+    let a0 = ctx.to_host_f32(&out_a[4]).unwrap();
+    let b0 = ctx.to_host_f32(&out_b[4]).unwrap();
+    let max_diff = a0
+        .iter()
+        .zip(b0.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff < 1e-6, "seeded pipeline not deterministic: max_diff={max_diff}");
+
+    // 4. BF16 end-to-end pipeline smoke test (matches CUDA serving dtype).
+    let wan_loader_bf = WeightLoader::synthetic(QuantLane::Bf16, 101);
+    let flash_loader_bf = WeightLoader::synthetic(QuantLane::Bf16, 202);
+    let mut pipe_bf =
+        RelayVsrPipeline::load(&wan_loader_bf, &flash_loader_bf, &cfg, DType::Bf16).unwrap();
+    let bf_frames: Vec<Tensor> = (0..3)
+        .map(|i| {
+            let vals = vec![(i as f32) * 0.1 - 0.1; 3 * 16 * 16];
+            ctx.from_host_f32_as_bf16(&vals, [1, 3, 16, 16]).unwrap()
+        })
+        .collect();
+    let (bf_out, bf_kf) = pipe_bf
+        .upscale_padded_tensors(&mut ctx, &bf_frames, &opts)
+        .unwrap();
+    assert_eq!(bf_out.len(), 3);
+    assert_eq!(bf_kf, 2);
+    assert_eq!(bf_out[0].dtype(), DType::Bf16);
+    assert!(ctx.to_host_f32(&bf_out[0]).unwrap().iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn output_sizes_padding_finishing_and_bypass_match_relayvsr_presets() {
+    // 1080p / 1440p / 2160p aspect & letterbox sizing.
+    assert_eq!(
+        output_sizes(640, 360, Resolution::Hd1080p, None).unwrap(),
+        ((1920, 1080), (1920, 1080))
+    );
+    assert_eq!(
+        output_sizes(640, 360, Resolution::Qhd1440p, None).unwrap(),
+        ((2560, 1440), (2560, 1440))
+    );
+    assert_eq!(
+        output_sizes(640, 360, Resolution::Uhd2160p, None).unwrap(),
+        ((3840, 2160), (3840, 2160))
+    );
+    // Square source into 1080p: fitted = (1080, 1080), letterboxed canvas = (1920, 1080).
+    assert_eq!(
+        output_sizes(512, 512, Resolution::Hd1080p, None).unwrap(),
+        ((1080, 1080), (1080, 1080))
+    );
+    assert_eq!(
+        output_sizes(512, 512, Resolution::Hd1080p, Some(AspectRatio::Ratio16x9)).unwrap(),
+        ((1080, 1080), (1920, 1080))
+    );
+
+    // Replicate padding to multiple of FRAME_STRIDE (8) + bilinear 4x + finish_frame_to_rgb8.
+    let ctx = StepCtx::new(32 * 1024 * 1024);
+    let src = RgbFrame::new(10, 6, vec![255u8; 10 * 6 * 3]).unwrap();
+    let padded = frame_rgb8_to_padded_tensor(&ctx, &src, DType::F32).unwrap();
+    assert_eq!(padded.shape(), &[1, 3, 8, 16]);
+    let up4 = bilinear_upsample_2d(&ctx, &padded, 32, 64).unwrap();
+    assert_eq!(up4.shape(), &[1, 3, 32, 64]);
+    let finished = finish_frame_to_rgb8(&ctx, &up4, 10, 6, (20, 12), (24, 16)).unwrap();
+    assert_eq!((finished.width, finished.height), (24, 16));
+    // Border pixel (0, 0) is black letterbox pad; center pixel (12, 8) is white (255).
+    assert_eq!(&finished.rgb[0..3], &[0, 0, 0]);
+    let center = (8 * 24 + 12) * 3;
+    assert_eq!(&finished.rgb[center..center + 3], &[255, 255, 255]);
+
+    // Resolution bypass when source is already 1080p and no letterbox change is requested.
+    let cfg = RelayVsrConfig::tiny_test();
+    let mut pipe = RelayVsrPipeline::load(
+        &WeightLoader::synthetic(QuantLane::Bf16, 1),
+        &WeightLoader::synthetic(QuantLane::Bf16, 2),
+        &cfg,
+        DType::F32,
+    )
+    .unwrap();
+    let mut step_ctx = StepCtx::new(32 * 1024 * 1024);
+    let already_hd = RgbFrame::new(1920, 1080, vec![128u8; 1920 * 1080 * 3]).unwrap();
+    let res = pipe
+        .upscale_rgb_frames(&mut step_ctx, &[already_hd], &UpscaleOptions::default())
+        .unwrap();
+    assert_eq!(res.frames.len(), 1);
+    assert_eq!(res.keyframes_generated, 0);
+    assert_eq!(res.warnings.len(), 1);
+    assert!(res.warnings[0].contains("already 1080p"));
+}
+
+#[test]
+fn invalid_configs_windows_and_shapes_fail_loudly_with_error_config() {
+    // 1. WanVsrConfig negative cases.
+    let mut bad_wan = WanVsrConfig::tiny_test();
+    bad_wan.dim = 0;
+    assert!(matches!(bad_wan.validate(), Err(Error::Config(_))));
+
+    let mut bad_wan = WanVsrConfig::tiny_test();
+    bad_wan.dim = 40; // != num_heads * head_dim (32)
+    assert!(matches!(bad_wan.validate(), Err(Error::Config(_))));
+
+    let mut bad_wan = WanVsrConfig::tiny_test();
+    bad_wan.rope_spans = [6, 4, 4]; // sum 14 != head_dim 16
+    assert!(matches!(bad_wan.validate(), Err(Error::Config(_))));
+
+    let mut bad_wan = WanVsrConfig::tiny_test();
+    bad_wan.rope_spans = [7, 5, 4]; // odd spans
+    assert!(matches!(bad_wan.validate(), Err(Error::Config(_))));
+
+    let mut bad_wan = WanVsrConfig::tiny_test();
+    bad_wan.window_size = [0, 4];
+    assert!(matches!(bad_wan.validate(), Err(Error::Config(_))));
+
+    let mut bad_wan = WanVsrConfig::tiny_test();
+    bad_wan.ring_keyframes = 0;
+    assert!(matches!(bad_wan.validate(), Err(Error::Config(_))));
+
+    // 2. FlashVsrConfig negative cases.
+    let mut bad_flash = FlashVsrConfig::tiny_test();
+    bad_flash.depth = 0;
+    assert!(matches!(bad_flash.validate(), Err(Error::Config(_))));
+
+    let mut bad_flash = FlashVsrConfig::tiny_test();
+    bad_flash.kv_heads = 3; // heads=4 not divisible by 3
+    assert!(matches!(bad_flash.validate(), Err(Error::Config(_))));
+
+    let mut bad_flash = FlashVsrConfig::tiny_test();
+    bad_flash.cond_window = [3, 4]; // odd window
+    assert!(matches!(bad_flash.validate(), Err(Error::Config(_))));
+
+    let mut bad_flash = FlashVsrConfig::tiny_test();
+    bad_flash.video_window = [0, 2]; // zero window
+    assert!(matches!(bad_flash.validate(), Err(Error::Config(_))));
+
+    let mut bad_flash = FlashVsrConfig::tiny_test();
+    bad_flash.rope_spans = [2, 2, 2]; // sum 6 != head_dim 8
+    assert!(matches!(bad_flash.validate(), Err(Error::Config(_))));
+
+    // 3. Cross-component channel mismatch.
+    let mut bad_pair = RelayVsrConfig::tiny_test();
+    bad_pair.flash.condition_channels = 12;
+    assert!(matches!(bad_pair.validate(), Err(Error::Config(_))));
+
+    // 4. UpscaleOptions invalid window_size.
+    let bad_opts = UpscaleOptions {
+        window_size: 1,
+        ..UpscaleOptions::default()
+    };
+    assert!(matches!(bad_opts.validate(), Err(Error::Config(_))));
+    let bad_opts2 = UpscaleOptions {
+        window_size: 65,
+        ..UpscaleOptions::default()
+    };
+    assert!(matches!(bad_opts2.validate(), Err(Error::Config(_))));
+
+    // 5. Attention & module shape mismatch negative tests.
+    let mut ctx = StepCtx::new(16 * 1024 * 1024);
+    let q = ctx.from_host_f32(&[0.0f32; 16], [1, 4, 2, 2]).unwrap();
+    let k = ctx.from_host_f32(&[0.0f32; 16], [1, 4, 2, 2]).unwrap();
+    let v = ctx.from_host_f32(&[0.0f32; 16], [1, 4, 2, 2]).unwrap();
+    assert!(matches!(
+        window_attention(&ctx, &q, &k, &v, 2, 2, [0, 2]),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        window_attention(&ctx, &q, &k, &v, 3, 2, [2, 2]), // 3*2 != 4
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        local_attention(&ctx, &q, &k, &v, 2, 2, &[]),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        local_attention(&ctx, &q, &k, &v, 2, 2, &[[3, 2]]), // odd window
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        local_attention(&ctx, &q, &k, &v, 2, 2, &[[2, 2], [2, 2]]), // 2 planes != seq 4
+        Err(Error::Config(_))
+    ));
+
+    let cfg = RelayVsrConfig::tiny_test();
+    let mut wan =
+        WanVsr::load(&WeightLoader::synthetic(QuantLane::Bf16, 1), &cfg.wan).unwrap();
+    let mut ring = wan.new_ring().unwrap();
+    let bad_up = ctx.from_host_f32(&[0.0f32; 3 * 30 * 30], [1, 3, 30, 30]).unwrap();
+    let noise = ctx
+        .from_host_f32(&[0.0f32; 8 * 4 * 4], [1, 8, 4, 4])
+        .unwrap();
+    assert!(matches!(
+        wan.keyframe(&mut ctx, &bad_up, &noise, &mut ring),
+        Err(Error::Config(_))
+    ));
+
+    let mut flash =
+        FlashVsr::load(&WeightLoader::synthetic(QuantLane::Bf16, 2), &cfg.flash).unwrap();
+    let bad_lat = ctx.from_host_f32(&[0.0f32; 4 * 4 * 4], [1, 4, 4, 4]).unwrap();
+    assert!(matches!(
+        flash.condition(&mut ctx, &bad_lat),
+        Err(Error::Config(_))
+    ));
+    let good_lat = ctx
+        .from_host_f32(&[0.0f32; 8 * 4 * 4], [1, 8, 4, 4])
+        .unwrap();
+    let cond = flash.condition(&mut ctx, &good_lat).unwrap();
+    let bad_frame = ctx.from_host_f32(&[0.0f32; 3 * 14 * 14], [1, 3, 14, 14]).unwrap();
+    assert!(matches!(
+        flash.decode(&mut ctx, &bad_frame, &cond, &cond, &FlashHistory::empty()),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(KvRingCache::new(0), Err(Error::Config(_))));
+}

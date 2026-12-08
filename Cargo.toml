@@ -19,6 +19,7 @@ members = [
     "crates/models/ltx-2.5",
     "crates/models/minimax-h3",
     "crates/models/qwen-image-2",
+    "crates/models/relayvsr",
     "crates/models/sdxl",
     "crates/models/upscale-dat2",
     "crates/needs",
