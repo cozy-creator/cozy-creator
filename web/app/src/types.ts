@@ -32,7 +32,7 @@ export interface RequestField {
   asset_bound?: { max_bytes?: number; media_types?: string[] }
 }
 
-export type MachineLogName = "tensord" | "tensorfs" | "memory" | "calcifer"
+export type MachineLogName = "engine" | "tensorfs" | "memory" | "calcifer"
 
 /** What a picture, a video or a sound is. */
 export type Media = "image" | "video" | "audio"

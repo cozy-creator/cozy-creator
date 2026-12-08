@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use crate::{Context, output};
 
-/// The machine's root as TensorD reads it: the config's `[machine] root` as written now.
+/// The machine's root as Engine reads it: the config's `[machine] root` as written now.
 fn machine_root(ctx: &Context) -> Result<PathBuf, Error> {
     let path = ctx.home.config();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -46,7 +46,7 @@ pub(crate) fn adopt(ctx: &Context) -> Result<Adopted, Error> {
 
 /// `cozy machine authorize <public-key>`: lets the controller with this Ed25519 key (`cozy
 /// machine show local` on that computer prints it) use this computer's machine
-/// (`PUT /v1/machines/local/authorized-keys/{key}`). TensorD reads its keys again at its next call:
+/// (`PUT /v1/machines/local/authorized-keys/{key}`). Engine reads its keys again at its next call:
 /// no restart of work. While any controller is authorized the machine listens on every interface
 /// (it moves there once idle), stays up, and Calcifer starts it with itself at login; this prints
 /// where other computers add it. `--remove` takes a key back (`DELETE`): its next call is refused,

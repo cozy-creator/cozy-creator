@@ -237,7 +237,7 @@ pub(crate) async fn keepalive(ctx: &Context, name: &str) -> Result<ExitCode, Err
     Ok(ExitCode::SUCCESS)
 }
 
-/// Updates a machine's Runtime, TensorFS and TensorD (its `cozy` binary) in one run and one
+/// Updates a machine's Runtime, TensorFS and Engine (its `cozy` binary) in one run and one
 /// restart (`POST /v1/machines/{name}/update`): each named as a release version, or a local path,
 /// a dev build sent from here (a wheel or a project to build here; a `cozy` binary or the
 /// cozy-creator checkout to build here). With none named, each moves to its Hub's target. The
@@ -248,7 +248,7 @@ pub(crate) async fn update(
     name: &str,
     runtime: Option<String>,
     tensorfs: Option<String>,
-    tensord: Option<String>,
+    engine: Option<String>,
     gpu_memory_limit: Option<u64>,
     mode: Option<api::config::MachineMode>,
 ) -> Result<ExitCode, Error> {
@@ -257,13 +257,13 @@ pub(crate) async fn update(
     let ask = MachineUpdate {
         runtime: component(ctx, runtime, "cozy_runtime").await?,
         tensorfs: component(ctx, tensorfs, "tensorfs").await?,
-        tensord: component(ctx, tensord, "").await?,
+        engine: component(ctx, engine, "").await?,
         gpu_memory_limit,
         mode,
         torch: false,
     };
-    let dev = matches!(ask.tensord, Some(Component::File(_)));
-    let named = ask.tensord.is_some();
+    let dev = matches!(ask.engine, Some(Component::File(_)));
+    let named = ask.engine.is_some();
     let path = format!("{}/update", route(name)?);
     let calcifer = ctx.calcifer().await?;
     let Updating { machine: m, run, .. } = calcifer.post(&path, &ask, Some(&mint_key())).await?;
@@ -306,7 +306,7 @@ pub(crate) async fn activate(ctx: &Context, version: &str) -> Result<bool, Error
         return Ok(false);
     }
     let ask = MachineUpdate {
-        tensord: Some(Component::Version(version.into())),
+        engine: Some(Component::Version(version.into())),
         torch: true,
         ..Default::default()
     };
@@ -543,20 +543,20 @@ fn stamp(wheel: &Path, local: &str) -> std::io::Result<PathBuf> {
 /// The machine's three components after an update.
 fn updated(ctx: &Context, name: &str, s: &MachineStatus) {
     if ctx.json {
-        output::json(&serde_json::json!({"machine": name, "tensord": s.version, "runtime": s.runtime, "tensorfs": s.tensorfs, "mode": s.mode}));
+        output::json(&serde_json::json!({"machine": name, "engine": s.version, "runtime": s.runtime, "tensorfs": s.tensorfs, "mode": s.mode}));
     } else {
         let build = if s.dev { " (dev build)" } else { "" };
-        output::say(ctx, &format!("{name} runs TensorD (cozy) {}{build}, Runtime {}, TensorFS {}, mode {}", s.version, s.runtime, s.tensorfs,
+        output::say(ctx, &format!("{name} runs Engine (cozy) {}{build}, Runtime {}, TensorFS {}, mode {}", s.version, s.runtime, s.tensorfs,
             if s.mode.is_empty() { "unknown" } else { &s.mode }));
     }
 }
 
 fn up_to_date(ctx: &Context, m: &Machine, s: &MachineStatus) -> Result<ExitCode, Error> {
     if ctx.json {
-        output::json(&serde_json::json!({"machine": m.name, "changed": false, "tensord": s.version, "runtime": s.runtime, "tensorfs": s.tensorfs, "mode": s.mode}));
+        output::json(&serde_json::json!({"machine": m.name, "changed": false, "engine": s.version, "runtime": s.runtime, "tensorfs": s.tensorfs, "mode": s.mode}));
     } else {
         output::say(ctx, &format!(
-            "{} runs TensorD (cozy) {}, Runtime {}, TensorFS {}: the Hub's target, nothing to update",
+            "{} runs Engine (cozy) {}, Runtime {}, TensorFS {}: the Hub's target, nothing to update",
             m.name, s.version, s.runtime, s.tensorfs
         ));
     }

@@ -16,7 +16,7 @@
 #   args      more `cozy run` arguments, a JSON list: the request and `--model` (default [])
 . "$(dirname "$0")/lib.sh"
 fail() {
-  cozy machine logs local tensord --since 2h -n 0 > "$OUT/tensord-local.log" 2>&1
+  cozy machine logs local engine --since 2h -n 0 > "$OUT/engine-local.log" 2>&1
   say "FAIL: $*"; RC=1; exit 1
 }
 FUNCTION=$(param function birefnet/remove_background) MENTION=$(param mention) TREE=$(param tree)
@@ -49,7 +49,7 @@ CPU=$(lscpu | sed -n 's/^Model name: *//p' | head -1) CORES=$(lscpu -p=core,sock
 say "cozy $(cozy --version | awk '{print $2}'); $FUNCTION from $FROM; this runner: $CPU, $CORES cores, $(nproc) threads, $(awk '/MemTotal/ { printf "%.1f", $2 / 1048576 }' /proc/meminfo) GiB RAM"
 (cd "$RUN_PROJECT" && cozy --json machine use local) > "$OUT/use.json" 2>&1 || fail "machine use local: $(tail -c 300 "$OUT/use.json")"
 
-# sampled <name> <cozy args…>: the call followed to its end while the machine's executors (every process under its TensorD; where
+# sampled <name> <cozy args…>: the call followed to its end while the machine's executors (every process under its engine; where
 # its pid isn't read, this user's python processes) are read twice a second: <name>.sample.json holds the most memory they held
 # together and the most cores they used.
 sampled() {
@@ -90,7 +90,7 @@ while True:
         root = int(json.load(open(holder))["pid"])
     except (OSError, ValueError, KeyError, TypeError):
         root = None
-    peak["by"] = "this user's python processes" if root is None else "the processes under TensorD"
+    peak["by"] = "this user's python processes" if root is None else "the processes under Engine"
     now, seen = time.monotonic(), under(root)
     used = sum(ticks - last[pid][0] for pid, (ticks, _) in seen.items() if pid in last) / tick / (now - at)
     peak["peak_host_bytes"] = max(peak["peak_host_bytes"], sum(rss for _, rss in seen.values()))

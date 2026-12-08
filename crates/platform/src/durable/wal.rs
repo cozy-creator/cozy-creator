@@ -1,5 +1,5 @@
 //! A SQLite database's WAL emptied once rows go (cl-984, cl-1031): checkpointed into the database and truncated, so no page
-//! image of a deleted row stays in it. One rule for every store that deletes what must leave no trace (TensorD's machine
+//! image of a deleted row stays in it. One rule for every store that deletes what must leave no trace (Engine's machine
 //! journal, Calcifer's state.db).
 //!
 //! The store holds off its own readers while it empties (no read in flight), and the checkpoint never waits: a reader outside

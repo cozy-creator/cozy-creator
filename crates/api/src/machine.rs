@@ -33,8 +33,8 @@ pub const LOCAL_PRIVATE_MARKER: &str = ".vault-local-execution.json";
 /// The computer a request comes from, as it names itself (its host name): what Status says sent each run (`Queued::client`, cl-1193).
 pub const CLIENT: &str = "cozy-client";
 
-/// A project's machine area in its own storage (`DIR`): TensorD's state for the project's runs.
-/// Its journal, results and objects are the project's. What `rebuildable` names TensorD makes
+/// A project's machine area in its own storage (`DIR`): the engine's state for the project's runs.
+/// Its journal, results and objects are the project's. What `rebuildable` names the engine makes
 /// again on next use, so a storage conversion leaves it out.
 pub mod project_area {
     pub const DIR: &str = ".vault-machine";
@@ -65,7 +65,7 @@ pub mod project_area {
 
     const REBUILT: [&str; 16] = [GENERATIONS, EDITABLE, EXECUTORS, HOME, KERNELS, JIT, TMP, UV_CACHE, UV_TOOLS, PYTHON, CONFIG, DATA, STATE, CACHE, BYTECODE, MATPLOTLIB];
 
-    /// Whether `name`, an entry of the area, is one TensorD recreates when it is gone.
+    /// Whether `name`, an entry of the area, is one the engine recreates when it is gone.
     pub fn rebuildable(name: &str) -> bool {
         REBUILT.contains(&name) || name == TORCH_STAGING || name.strip_prefix(TORCH_BASE).is_some_and(|version| !version.is_empty())
     }
@@ -309,7 +309,7 @@ pub struct LogLines {
     pub text: String,
 }
 
-/// When a log's line was written, unix ms: its first word, an RFC 3339 instant (TensorD's own log) or Unix seconds (the TensorFS
+/// When a log's line was written, unix ms: its first word, an RFC 3339 instant (the engine's own log) or Unix seconds (the TensorFS
 /// and memory logs). A line that carries none goes with the line before it.
 pub fn log_stamp(line: &str) -> Option<i64> {
     let word = line.split_whitespace().next()?;
@@ -1323,9 +1323,9 @@ pub struct StatusFrame {
     pub version: String,
     /// The commit its `cozy` binary was built from.
     pub commit: String,
-    /// Its binary arrived by a dev update (`cozy machine update --tensord <path>`), not a release.
+    /// Its binary arrived by a dev update (`cozy machine update --engine <path>`), not a release.
     pub dev: bool,
-    /// The RFC 7638 thumbprint of this TensorD's workload key, made at its start and held in memory
+    /// The RFC 7638 thumbprint of this engine's workload key, made at its start and held in memory
     /// only: what its runs' capabilities bind (cl-675).
     pub workload_key: String,
     /// This boot's readiness facts (JSON, base64), which a Hub binds to the leaf it pinned at the
@@ -1398,8 +1398,8 @@ pub struct StatusFrame {
     pub objects_batch: bool,
     /// Each native kernel's verdict on this machine's cards, as the Runtime keeps it.
     pub kernels: Vec<KernelVerdict>,
-    /// The TensorD service's process (not its stable parent, a pod's PID 1).
-    pub tensord_pid: u32,
+    /// The engine service's process (not its stable parent, a pod's PID 1).
+    pub engine_pid: u32,
     /// While the machine starts: the step it is on, answered before anything else, so a
     /// watcher tells a slow start from none. Absent once it serves.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1683,7 +1683,7 @@ pub struct Operation {
     pub unnamed: u32,
 }
 
-/// Why nothing can run on a machine (`StatusFrame::broken`, cl-977). `code` is the state: `stuck_in_driver`, the TensorD
+/// Why nothing can run on a machine (`StatusFrame::broken`, cl-977). `code` is the state: `stuck_in_driver`, the engine
 /// before this one can't exit (it is in `stuck`) and a fresh process can't open its GPUs; Calcifer's own, for a rental that
 /// hasn't answered since an update restarted it, `silent_after_update`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1694,9 +1694,9 @@ pub struct Broken {
     pub message: String,
 }
 
-/// `StuckProcess::command` of the TensorD before a machine's own that can't exit (cl-977): a word of TensorD's, not a process's, so
+/// `StuckProcess::command` of the engine before a machine's own that can't exit (cl-977): a word of the engine's, not a process's, so
 /// it is shown where commands aren't.
-pub const STUCK_TENSORD: &str = "the TensorD before this one";
+pub const STUCK_ENGINE: &str = "the engine before this one";
 
 /// A killed process in uninterruptible sleep (`D`: a driver after an Xid, a hung network
 /// filesystem): it exits once that wait ends.
@@ -1840,7 +1840,7 @@ pub struct Gpu {
     /// It drives a display now: a run on it slows the screen (cl-796, cl-897).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub display: bool,
-    /// TensorD's page accounting of its memory manager on it.
+    /// The engine's page accounting of its memory manager on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<GpuMemory>,
     /// Why nothing is placed on it now (cl-935): its memory held by a process stuck in the kernel, or in use at the

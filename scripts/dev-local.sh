@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Keep the local Cozy on this checkout's RC branch (cl-1029): follow the branch's head, build, install the CLI, restart Calcifer
-# once it is idle, and say when local's TensorD (which Calcifer moves to the installed cozy once this computer is at rest) runs
+# once it is idle, and say when local's engine (which Calcifer moves to the installed cozy once this computer is at rest) runs
 # it too. Local edits to the checkout build the same way. Requires watchexec, pnpm, Python 3, and the pinned Rust toolchain.
 # When Calcifer serves the page from the checkout's Vite (`dev = true` and `[calcifer] development_web`), an edit under web/ is on
 # screen at once, builds nothing and restarts nothing.
@@ -216,12 +216,12 @@ PYTHON
 # Calcifer restarts only once it serves nothing: an upload, a publish or a page's write in flight is never cut (cl-1029).
 restart() { python3 "$root/scripts/restart-calcifer-when-idle.py" --wait "${COZY_DEV_RESTART_WAIT_S:-inf}"; }
 
-# What runs now, in one line: the checkout's commit, the CLI, Calcifer, and local's TensorD. Calcifer moves local's TensorD to the
+# What runs now, in one line: the checkout's commit, the CLI, Calcifer, and local's engine. Calcifer moves local's engine to the
 # installed cozy once this computer has been at rest (crates/calcifer/src/rc.rs); this waits for its machine.updated at most
-# COZY_DEV_TENSORD_WAIT_S, then says what it waits on instead.
+# COZY_DEV_ENGINE_WAIT_S, then says what it waits on instead.
 versions() {
 exec 9>&-
-python3 - "$installed" "${COZY_DEV_TENSORD_WAIT_S:-300}" "$(git rev-parse --short HEAD)" "$1" <<'PYTHON'
+python3 - "$installed" "${COZY_DEV_ENGINE_WAIT_S:-300}" "$(git rev-parse --short HEAD)" "$1" <<'PYTHON'
 import json
 import subprocess
 import sys
@@ -240,12 +240,12 @@ def local() -> dict:
     return json.loads(shown.stdout) if shown.returncode == 0 else {}
 
 
-def tensord(machine: dict) -> str:
+def engine(machine: dict) -> str:
     return (machine.get("status") or {}).get("version") or "not running"
 
 
 machine = local()
-waits = tensord(machine) not in (cli, "not running") and not machine.get("held") and machine.get("rc")
+waits = engine(machine) not in (cli, "not running") and not machine.get("held") and machine.get("rc")
 if waits and wait > 0:
     deadline = time.monotonic() + wait
     request = urllib.request.Request(
@@ -263,12 +263,12 @@ if waits and wait > 0:
                 event = json.loads(line[6:])
                 if event.get("type") == "machine.updated" and event.get("machine", {}).get("name") == "local":
                     machine = event["machine"]
-                    if tensord(machine) == cli or machine.get("held"):
+                    if engine(machine) == cli or machine.get("held"):
                         break
     except (OSError, ValueError):
         machine = local() or machine
-running = tensord(machine)
-said = f"local TensorD {running}"
+running = engine(machine)
+said = f"local engine {running}"
 if machine.get("held"):
     said += f" (held by hand on {machine['held']}: `cozy machine update local` lets it follow again)"
 elif running not in (cli, "not running"):

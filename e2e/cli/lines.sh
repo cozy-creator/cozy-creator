@@ -33,10 +33,10 @@ for name in a b c; do
   [ "$(run_get "$OUT" "lines-$name" .status)" = completed ] || check "lines: $name (run $(cat "$OUT/lines-$name.number")) $(run_get "$OUT" "lines-$name" .status): $(run_get "$OUT" "lines-$name" .reason.message | head -c 300)"
 done
 cozy --json run ls --all --limit 40 > "$OUT/lines-runs.json" || check "lines: run ls failed"
-cozy machine logs local --lines 0 --since 2h > "$OUT/lines.tensord.log" || check "lines: machine logs local failed"
+cozy machine logs local --lines 0 --since 2h > "$OUT/lines.engine.log" || check "lines: machine logs local failed"
 # What each resolution pulled (`pull … header= tree=`): those objects are no job's download.
 cozy machine logs local tensorfs --lines 0 --since 2h > "$OUT/lines.tensorfs.log" 2>&1 || check "lines: machine logs local tensorfs failed"
-python3 "$here/lines.py" "$OUT" "$began" "$OUT/lines.tensord.log" a b c > "$OUT/lines.json" 2> "$OUT/lines.failed" || true
+python3 "$here/lines.py" "$OUT" "$began" "$OUT/lines.engine.log" a b c > "$OUT/lines.json" 2> "$OUT/lines.failed" || true
 cat "$OUT/lines.json"
 while read -r why; do check "lines: $why"; done < "$OUT/lines.failed"
 }

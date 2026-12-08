@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # e2e/cpu/run.sh: every package's entry points on the CPU, with tiny random weights (README "cpu"): with --cozy through
-# `cozy run --on local` and real TensorD (real.py), else through the Runtime's real executor and a stand-in TensorD
+# `cozy run --on local` and real Engine (real.py), else through the Runtime's real executor and a stand-in Engine
 # (drive.py). No GPU, no rental, no sign-in.
 #
 #   e2e/cpu/run.sh --out DIR --packages DIR --runtime R --tensorfs T [--cozy BIN --project DIR --stage-code BIN] [--envs DIR]
@@ -13,7 +13,7 @@
 # --lock fresh (a release's smoke, promote.sh; needs --cozy, and R and T release versions): that cozy locks each package
 # first and it runs from that lock, which must pin R and T from PyPI. Its committed lock isn't compared.
 # --shard K/N runs every Nth package from the Kth, slowest first: N runners share the suite (e2e.yaml's cpu shards). With
-# --cozy, the packages a stand-in TensorD runs (drive.py) take shard 1 and the rest the others.
+# --cozy, the packages a stand-in Engine runs (drive.py) take shard 1 and the rest the others.
 # --keep keeps each package's tiny weights, inputs and outputs (else only logs and replies stay);
 # --refs reads (and --record writes) references elsewhere than refs/; --helpers installs those packages from the
 # checkout over the releases the locks pin (a helper not yet published). e2e/lib.sh's other candidate flags are ignored.
@@ -39,7 +39,7 @@ while [ $# -gt 0 ]; do
     --keep) KEEP=1; shift; continue ;;
     --mirror) MIRROR=1; shift; continue ;;
     --mirrored) MIRRORED=1; shift; continue ;;
-    --tensord | --pod-tensord | --release) ;;
+    --engine | --pod-engine | --release) ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
   shift 2
@@ -64,7 +64,7 @@ if [ -n "$COZY" ]; then
   RUN_CODE_STAGE=$(abs "$RUN_CODE_STAGE")
   [ -x "$RUN_CODE_STAGE" ] || { echo "--stage-code must name the API stage-code executable" >&2; exit 2; }
 fi
-# Each cell's calls and on-demand reads against its function's needs rules (drive.py `missed`): the evaluator TensorD answers
+# Each cell's calls and on-demand reads against its function's needs rules (drive.py `missed`): the evaluator Engine answers
 # them with (crates/needs), here as its example.
 if [ -z "${NEEDS_ANSWERS:-}" ]; then
   cargo build --locked --manifest-path "$HERE/../../Cargo.toml" -p needs --example needs-answers --target-dir "$OUT/needs-build" \
@@ -78,7 +78,7 @@ export PACKAGES RUNTIME TENSORFS ENVS OUT RECORD CELLS HERE REFS HELPERS KEEP CO
 
 # A package's fixture is tiny/<its name, - and . as _>.py. Every package in the checkout runs, or --only's.
 fixture() { local f=${1//-/_}; echo "$HERE/tiny/${f//./_}.py"; }
-# A fixture that patches release geometry (PATCH, WAIVE: se-149) runs in the stand-in TensorD (drive.py) until its package
+# A fixture that patches release geometry (PATCH, WAIVE: se-149) runs in the stand-in Engine (drive.py) until its package
 # takes a tiny geometry itself; with no cozy, every package does.
 standin() { [ -z "$COZY" ] || grep -qE '^(PATCH|WAIVE)\b' "$(fixture "$1")" 2> /dev/null; }
 export -f fixture standin
@@ -94,7 +94,7 @@ packages=$(for q in $packages; do if [ -f "$PACKAGES/$q/pyproject.toml" ]; then 
 packages=$(echo $packages)
 packages="$(for q in $SLOWEST; do [[ " $packages " != *" $q "* ]] || echo "$q"; done) $(for q in $packages; do [[ " $SLOWEST " == *" $q "* ]] || echo "$q"; done)"
 every() { local n=$1 k=$2 i=0 q; shift 2; for q; do [ $((i % n)) != $((k - 1)) ] || echo "$q"; i=$((i + 1)); done; }
-# A stand-in's executors run outside cozy's contained machine, so TensorD counts them as the computer's other programs and
+# A stand-in's executors run outside cozy's contained machine, so Engine counts them as the computer's other programs and
 # lowers the machine's limit to keep its reserve beside them: minimax-h3's two ranks and the typechecks left a
 # minimax-h3-image run 1.2 GB (xs-217). With two shards or more, they never share a runner with the machine's packages.
 apart=$(for q in $packages; do ! standin "$q" || echo "$q"; done)
@@ -112,7 +112,7 @@ one() {
   local p=$1 out=$OUT/$1 env=$ENVS/$1 t
   rm -rf "$out"; mkdir -p "$out"
   if [ ! -f "$(fixture "$p")" ]; then echo "FAIL $p - fixture 0s: no tiny/$(basename "$(fixture "$p")")"; return 1; fi
-  # A stand-in TensorD's package (drive.py) publishes nothing.
+  # A stand-in Engine's package (drive.py) publishes nothing.
   if [ -n "$MIRROR" ] && standin "$p"; then return 0; fi
   local pkg=$PACKAGES/$p runtime=$RUNTIME tensorfs=$TENSORFS pinned
   if [ "$LOCK" = fresh ]; then
@@ -189,7 +189,7 @@ one() {
     return 1
   fi
   echo "PASS $p - describe $((SECONDS - t))s"
-  # With a cozy, each cell runs as a person runs it (real.py: `cozy run <package dir>/<function> --on local`, real TensorD,
+  # With a cozy, each cell runs as a person runs it (real.py: `cozy run <package dir>/<function> --on local`, real Engine,
   # its tiny models published on the suite's Hub), but a stand-in's (`standin`).
   local driver=(drive.py "$PACKAGES/$p")
   standin "$p" || driver=(real.py "$COZY" "$PROJECT" "$PACKAGES/$p" "$pkg")

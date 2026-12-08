@@ -3,11 +3,11 @@
 #
 #   source e2e/lib.sh; parse "$@"
 #   --out DIR             where records, outputs and logs go
-#   --tensord FILE|V      a candidate `cozy` (a dev build, or an exact release version): it becomes this computer's
+#   --engine FILE|V      a candidate `cozy` (a dev build, or an exact release version): it becomes this computer's
 #                         cozy and its machine
 #   --tensorfs FILE|V     a candidate TensorFS for the local machine (a wheel, or an exact release version)
 #   --runtime FILE|V      a candidate Runtime for the local machine (a wheel, or an exact release version)
-#   --pod-tensord FILE|V  the Linux TensorD a rental takes first, as a release's image carries it (release suite)
+#   --pod-engine FILE|V  the Linux Engine a rental takes first, as a release's image carries it (release suite)
 #   --packages DIR        a packages checkout: its package directories run instead of the published releases
 #   --published           the imports suite loads published releases, not the packages checkout
 #   --key FILE            sign in with this device key (`cozy login --key`; release suite)
@@ -30,7 +30,7 @@
 set -euo pipefail
 E2E=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$E2E/test-hub.sh"
-OUT='' CAND_COZY='' POD_TENSORD='' CAND_TFS='' CAND_RT='' PACKAGES='' PUBLISHED='' KEY='' SKU='' INSTALLED='' SHARD='' MODEL='' RELEASE='' MAX_HOURLY=1.00 MAX_USD=0.80 QUOTE='' RENT_WAIT=1200 RENT_LOCK='' PUBLICATION_LOG=''
+OUT='' CAND_COZY='' POD_ENGINE='' CAND_TFS='' CAND_RT='' PACKAGES='' PUBLISHED='' KEY='' SKU='' INSTALLED='' SHARD='' MODEL='' RELEASE='' MAX_HOURLY=1.00 MAX_USD=0.80 QUOTE='' RENT_WAIT=1200 RENT_LOCK='' PUBLICATION_LOG=''
 COZY=$HOME/.cozy/bin/cozy
 [ "${RUNNER_OS:-}" != Windows ] || COZY=$HOME/.cozy/bin/cozy.exe
 # Whether this OS runs models on its own machine, `local` (platform::Os::local_inference): Linux. macOS and Windows
@@ -44,8 +44,8 @@ parse() {
   while [ $# -gt 0 ]; do
     case $1 in
       --out) OUT=$2 ;;
-      --tensord) CAND_COZY=$2 ;;
-      --pod-tensord) POD_TENSORD=$2 ;;
+      --engine) CAND_COZY=$2 ;;
+      --pod-engine) POD_ENGINE=$2 ;;
       --tensorfs) CAND_TFS=$2 ;;
       --runtime) CAND_RT=$2 ;;
       --packages) PACKAGES=$2 ;;
@@ -68,7 +68,7 @@ parse() {
     shift 2
   done
   [ -n "$OUT" ] || { echo "--out is required" >&2; exit 2; }
-  # By hand (--installed), a --tensord file is the CLI as it is: nothing is installed over this computer's cozy.
+  # By hand (--installed), a --engine file is the CLI as it is: nothing is installed over this computer's cozy.
   [ -z "$INSTALLED" ] || [ ! -f "$CAND_COZY" ] || { COZY=$CAND_COZY; CAND_COZY=''; }
   mkdir -p "$OUT"
   OUT=$(cd "$OUT" && pwd)
@@ -114,7 +114,7 @@ coverage() {
 install_cozy() {
   local want ps=powershell ci=${CI:-}${GITHUB_ACTIONS:-}
   if [ -n "$ci" ] && [ -z "$RELEASE" ] && [ ! -f "$CAND_COZY" ]; then
-    echo "CI installation requires local --release archives or a --tensord file." >&2
+    echo "CI installation requires local --release archives or a --engine file." >&2
     return 2
   fi
   hub_check
@@ -281,7 +281,7 @@ user_services() {
 }
 
 # Candidates go on through `cozy machine update local`, the path a person takes: a dev build's file, or an exact
-# release version (a prerelease's too) the machine fetches and verifies. TensorD first, from the installed cozy, so
+# release version (a prerelease's too) the machine fetches and verifies. Engine first, from the installed cozy, so
 # the candidate's own CLI puts the wheels on. CAND_RUNTIME is then the Runtime the machine reports (`machine show
 # --json`), which must differ from what it ran before.
 CAND_RUNTIME=''
@@ -291,7 +291,7 @@ candidates() {
   [ -n "$LOCAL" ] || { candidate_cozy; return; }
   [ -n "$CAND_COZY$CAND_TFS$CAND_RT" ] || return 0
   if [ -n "$CAND_COZY" ]; then
-    cozy --json machine update local --tensord "$CAND_COZY" -y | tee "$OUT/update-tensord.json" || fail "cozy machine update local refused TensorD $CAND_COZY"
+    cozy --json machine update local --engine "$CAND_COZY" -y | tee "$OUT/update-engine.json" || fail "cozy machine update local refused Engine $CAND_COZY"
     if [ -f "$CAND_COZY" ]; then want=$("$CAND_COZY" --version); else want="cozy ${CAND_COZY#v}"; fi
     [ "$(cozy --version)" = "$want" ] || fail "cozy is $(cozy --version), not the candidate $want"
     # The installer's Calcifer keeps running an older cozy until restarted (`cozy update` does that for
@@ -420,7 +420,7 @@ machine_stop() {
   return 1
 }
 
-# The process holding the local machine's root (on Windows its service, whose parent is TensorD's own).
+# The process holding the local machine's root (on Windows its service, whose parent is Engine's own).
 machine_pid() { grep -o '"pid": *[0-9]*' "$HOME/.cozy/machine/var/lib/cozy/machine/agent.lock.holder" | grep -o '[0-9]*$'; }
 parent_of() {
   if [ "$RUNNER_OS" = Windows ]; then
@@ -434,37 +434,47 @@ gone() {
   if [ "$RUNNER_OS" = Windows ]; then ! tasklist //FI "PID eq $1" | grep -q " $1 "; else ! kill -0 "$1" 2>/dev/null; fi
 }
 
-# cl-646: the local machine Calcifer started, ended, is reaped by Calcifer (gone, no zombie), and the next
-# `machine show local` starts another. One something else started is ended first, until the machine is
-# the one Calcifer started.
+# cl-646 / xs-229: local runs in-process inside Calcifer (`machine_pid == calcifer_pid`). Stopping Calcifer
+# cleanly tears down the in-process engine and releases `agent.lock` with no zombie left behind, and the next
+# `machine show local` boots a fresh Calcifer + in-process engine. If a standalone engine was holding the root,
+# it is ended first so Calcifer hosts local in-process.
 machine_reaped() {
   local calcifer pid top='' i
   calcifer=$(calcifer_pid)
   for i in 1 2 3; do
     machine_ready
     pid=$(machine_pid) || { check "no process holds the local machine's root"; return; }
+    [ "$pid" = "$calcifer" ] && break
     top=$pid
     [ "$RUNNER_OS" != Windows ] || top=$(parent_of "$pid")
-    [ "$(parent_of "$top")" = "$calcifer" ] && break
-    echo "the local machine (pid $top) is $(parent_of "$top")'s, not Calcifer's ($calcifer): ending it"
+    echo "the local machine (pid $top) is standalone, not in-process Calcifer ($calcifer): ending it"
     machine_stop || true
+    calcifer=$(calcifer_pid)
   done
-  [ "$(parent_of "$top")" = "$calcifer" ] || { check "Calcifer (pid $calcifer) never started the local machine"; return; }
-  if [ "$RUNNER_OS" = Windows ]; then taskkill //F //T //PID "$top"; else kill "$top"; fi
-  for i in $(seq 30); do gone "$top" && break; sleep 1; done
-  gone "$top" || check "Calcifer left the local machine it started (pid $top) behind: state $(ps -o stat= -p "$top" 2>/dev/null)"
+  [ "$pid" = "$calcifer" ] || { check "Calcifer (pid $calcifer) did not host the local machine in-process (holder pid $pid)"; return; }
+  if [ "$RUNNER_OS" = Windows ]; then taskkill //F //T //PID "$calcifer"; else kill "$calcifer"; fi
+  for i in $(seq 30); do gone "$calcifer" && break; sleep 1; done
+  gone "$calcifer" || check "Calcifer + in-process local engine (pid $calcifer) stayed alive after stop: state $(ps -o stat= -p "$calcifer" 2>/dev/null)"
   machine_ready
-  [ "$(machine_pid)" != "$pid" ] || check "the next machine show local did not start another machine"
-  echo "the local machine Calcifer started (pid $top) was reaped; the next one is pid $(machine_pid)"
+  [ "$(machine_pid)" != "$pid" ] || check "the next machine show local did not start a fresh Calcifer + in-process engine"
+  echo "Calcifer + in-process local engine (pid $pid) stopped cleanly; the next one is pid $(machine_pid)"
 }
 
-# cl-646: a Calcifer that stops (a service manager's SIGTERM, or killed) leaves the local machine it started
-# running, and the next one adopts it at once: the next `cozy` command answers within seconds with the same
-# machine.
+# cl-646: when a standalone `cozy machine serve` holds the local root, a Calcifer that stops (SIGTERM or SIGKILL)
+# leaves that standalone machine running and the next Calcifer adopts it at once with the same PID.
 calcifer_restart_adopts() {
-  local pid how calcifer began took
+  local pid how calcifer began took standalone='' ready="$HOME/.cozy/machine/var/lib/cozy/engine/api-ready.json"
+  machine_stop || true
+  rm -f "$ready"
+  cozy machine serve > "$OUT/adopts-standalone.log" 2>&1 < /dev/null &
+  standalone=$!
+  for _ in $(seq 60); do
+    [ -f "$ready" ] && break
+    kill -0 "$standalone" 2>/dev/null || break
+    sleep 0.5
+  done
   machine_ready
-  pid=$(machine_pid) || { check "no process holds the local machine's root"; return; }
+  pid=$(machine_pid) || { kill "$standalone" 2>/dev/null || true; rm -f "$ready"; check "no process holds the local machine's root"; return; }
   for how in term kill; do
     [ $how = kill ] || [ "$RUNNER_OS" != Windows ] || continue
     calcifer=$(calcifer_pid)
@@ -478,11 +488,16 @@ calcifer_restart_adopts() {
     took=$(($(date +%s) - began))
     [ "$took" -le 30 ] || check "after $how: the next cozy command took ${took}s"
     [ "$(machine_pid)" = "$pid" ] || check "after $how: Calcifer started another machine, not adopting pid $pid"
-    echo "after $how: the next Calcifer answered in ${took}s with the same machine (pid $pid)"
+    echo "after $how: the next Calcifer answered in ${took}s with the same standalone machine (pid $pid)"
   done
+  # Return to Calcifer's default in-process local engine for subsequent steps.
+  machine_stop || true
+  kill "$standalone" 2>/dev/null || true
+  wait "$standalone" 2>/dev/null || true
+  rm -f "$ready"
 }
 
-# cl-646: an idle executor that is killed leaves TensorD's pool and is reaped at once: gone from ps within a
+# cl-646: an idle executor that is killed leaves Engine's pool and is reaped at once: gone from ps within a
 # second, never left a zombie until the next call. Linux and macOS (Windows has no zombies).
 executor_reaped() {
   [ "$RUNNER_OS" != Windows ] || return 0

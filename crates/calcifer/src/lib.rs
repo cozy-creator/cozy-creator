@@ -1543,6 +1543,32 @@ impl Calcifer {
         Ok(())
     }
 
+    /// Records or updates a machine together with a pre-built in-process [`Link`] (bypassing
+    /// HTTP/TLS), then wakes drivers and watchers waiting on it.
+    pub(crate) fn put_machine_with_link(&self, machine: &MachineRow, link: Link) -> Result<(), Error> {
+        self.store.put_machine(machine)?;
+        {
+            let mut machines = lock(&self.machines);
+            let entry = machines.entry(machine.name.clone()).or_insert_with(|| Machine {
+                changed: watch::channel(()).0,
+                link: None,
+                sending: Arc::default(),
+            });
+            entry.link = machine.endpoint.clone().map(|endpoint| (endpoint, link));
+            entry.changed.send_replace(());
+        }
+        self.machine_changed();
+        Ok(())
+    }
+
+    /// Drops any cached [`Link`] for `name` (used when an in-process local machine stops).
+    pub(crate) fn clear_link(&self, name: &str) {
+        if let Some(entry) = lock(&self.machines).get_mut(name) {
+            entry.link = None;
+            entry.changed.send_replace(());
+        }
+    }
+
     /// Wakes the runs and exports waiting on the machine: what is known of it changed.
     pub(crate) fn touch(&self, name: &str) {
         if let Some(entry) = lock(&self.machines).get(name) {
@@ -1641,6 +1667,11 @@ impl Calcifer {
         let _ = self.api.set(Arc::downgrade(api));
     }
 
+    /// The HTTP API serving this Calcifer, when hosted by `serve::serve`.
+    pub(crate) fn api(&self) -> Option<Arc<api::Api>> {
+        self.api.get().and_then(Weak::upgrade)
+    }
+
     /// Lets `machines` mint what each send carries to its Hub.
     pub(crate) fn serve_with(&self, machines: &Arc<machines::Machines>) {
         let _ = self.granting.set(Arc::downgrade(machines));
@@ -1681,7 +1712,7 @@ impl Calcifer {
             for prior in known { if let Some(item)=items.iter().find(|item|same_warm(prior,item)) {prior.holds.clone_from(&item.holds);prior.held_back.clear();} }
         }
     }
-    /// The items of `items` Calcifer's own runs set on `machine`. `held_back` stays: TensorD's fixed reason why an item holds
+    /// The items of `items` Calcifer's own runs set on `machine`. `held_back` stays: Engine's fixed reason why an item holds
     /// less, which names nothing of a project.
     pub(crate) fn maintenance_warm(&self,machine:&str,items:Vec<v1::WarmItem>)->Vec<v1::WarmItem> {
         match self.maintenance_store().warm_items(machine) {
@@ -2187,7 +2218,7 @@ impl Calcifer {
 
     /// A run held for its machine's update (`update`: its id, and whether the machine runs it) is its user's command (Paul: idle is no
     /// user command for 15 minutes). The machine's keepalive restarts its idle clock as the run is held, and again once the machine
-    /// runs the update, which then restarts it at its end (TensorD's `update_ended`): the run goes there once it is updated, never
+    /// runs the update, which then restarts it at its end (Engine's `update_ended`): the run goes there once it is updated, never
     /// to a new rental (cl-1236). Once for each, as `kept` remembers; taken is the machine running it, not queuing it (cl-1267).
     async fn keep_for(&self, machines: &machines::Machines, name: &str, id: &RunId, update: (RunId, bool), kept: &mut Option<(RunId, bool)>) {
         if kept.as_ref() == Some(&update) {
@@ -2619,6 +2650,10 @@ impl Calcifer {
             None => None,
             Some(endpoint) => match &entry.link {
                 Some((linked, link)) if linked == endpoint => Some(link.clone()),
+                // Persisted in-process endpoint from a prior Calcifer or a stopped local machine:
+                // never dial `"in-process://..."` over TCP; callers wait for `local_up()` to attach
+                // the live in-process link.
+                _ if endpoint.address.starts_with("in-process://") => None,
                 _ => {
                     let key = machines::signer(&row.key).map_err(|e| e.into_message())?;
                     let link = Link::new(endpoint, key).map_err(|e| e.to_string())?;
@@ -2861,7 +2896,7 @@ impl Calcifer {
         }
     }
 
-    /// The machine's answer to a run sent. One whose TensorD started again since its workload key was seen refuses the capability
+    /// The machine's answer to a run sent. One whose Engine started again since its workload key was seen refuses the capability
     /// signed for the old one: its key is read again and the run sent again.
     fn sent(&self, machine: &str, answer: Result<v1::RunState, LinkError>) -> Result<v1::RunState, Stop> {
         match answer {

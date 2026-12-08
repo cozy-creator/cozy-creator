@@ -1,7 +1,7 @@
 """Suite bench's reference workload, run before and after a group's cells (cells.sh): fixed bf16 kernels (a GEMM, attention,
 a convolution), the pinned host-to-device copy rate, a cold disk read, and the host CPU's own speed (single-thread Python,
 10k tiny kernel launches, a CLIP-style tokenize). Within the package contract: no subprocess, fork, CUDA events or driver
-reads. The GPU's clock and temperature come from TensorD's reads of this call (its record), its executor's fork and CUDA
+reads. The GPU's clock and temperature come from Engine's reads of this call (its record), its executor's fork and CUDA
 init from the record's legs, and the GPU's name, driver, PCIe link and power limit from pod.sh `facts` (bench.py).
 bench.py admit holds it against the GPU type's stored one: a pod off by more than its range is another class of pod, and is
 replaced. Eager steps are host-bound: a 2-4x slower host CPU (euclase, 11-10) stepped SDXL at 193 ms against 120."""

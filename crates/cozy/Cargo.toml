@@ -1,6 +1,6 @@
 [package]
 name = "cozy"
-description = "One binary: the cozy CLI, Calcifer, TensorD and TensorFS"
+description = "One binary: the cozy CLI, Calcifer, the execution engine, and TensorFS"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,7 +16,7 @@ calcifer.workspace = true
 cli.workspace = true
 mimalloc.workspace = true
 platform = { workspace = true, features = ["seams"] }
-tensord.workspace = true
+engine.workspace = true
 
 [lints]
 workspace = true

@@ -1,7 +1,7 @@
 # Cozy
 
 Cozy runs generative-media packages on your own machines and on rented GPUs. One `cozy` binary
-carries the command line, Calcifer (the local controller), TensorD (the machine) and TensorFS
+carries the command line, Calcifer (the local controller), Engine (the machine) and TensorFS
 (the weight store). How it compares with ComfyUI: [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Install
@@ -186,8 +186,8 @@ cozy`, then the same steps.
 cargo build --release -p cozy
 ```
 
-The workspace's crates live in `crates/`: `cozy` (the binary), `cli`, `calcifer`, `tensord`,
-`tensorfs`, `varena`, `tensorfs-py`, `api` and `platform`.
+The workspace's crates live in `crates/`: `cozy` (the binary), `cli`, `calcifer`, `engine`,
+`machine-daemon`, `tensorfs`, `varena`, `tensorfs-py`, `api` and `platform`.
 `crates/tensorfs` is the Rust library and `tfs` CLI; `crates/tensorfs-py` contains its PyO3 bindings,
 Python package and wheel configuration together. The browser player is `web/player`.
 

@@ -2,7 +2,7 @@
 //! - Remote machines use [`crate::compute_machine::RemoteMachine`] (pinned-TLS HTTP/2 control +
 //!   HTTP/1.1 bulk lanes via `machine_client`).
 //! - In-process local machines use [`crate::compute_machine::InProcessMachine`] directly against
-//!   `tensord::in_process::InProcessMachine`.
+//!   `engine::in_process::InProcessMachine`.
 use std::{
     path::Path,
     pin::Pin,
@@ -116,10 +116,8 @@ impl Link {
         Self { machine }
     }
 
-    /// An in-process `Link` backed directly by a local TensorD instance.
-    // Wired by Slice 2 when `local` runs in-process inside Calcifer.
-    #[allow(dead_code)]
-    pub(crate) fn in_process(machine: tensord::in_process::InProcessMachine) -> Self {
+    /// An in-process `Link` backed directly by a local engine instance.
+    pub(crate) fn in_process(machine: engine::in_process::InProcessMachine) -> Self {
         Self::from_machine(Arc::new(InProcessMachine::new(machine)))
     }
 
@@ -177,7 +175,7 @@ impl Link {
         Ok((answers.into_iter().map(|answer| answer.map_err(LinkError::from)).collect(), events))
     }
 
-    /// Sends an update (`POST /v1/runs`): what every TensorD takes, as it reaches a machine on another minor (`Machines::current`).
+    /// Sends an update (`POST /v1/runs`): what every Engine takes, as it reaches a machine on another minor (`Machines::current`).
     pub(crate) async fn update(&self, id: store::Sent, spec: v1::RunSpec) -> Result<v1::RunState, LinkError> {
         Ok(self.machine.submit_update(&v1::RunRequest { id: id.as_str().to_owned(), spec }).await?)
     }

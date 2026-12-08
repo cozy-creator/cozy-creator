@@ -1,6 +1,6 @@
 # preflight.sh, sourced by the ggml sessions (ggml-decode, ggml-kernels, ggml-ingest).
 # drive_check <drive dir> <module> [label=<uv.lock>]...: on the runner, before anything is rented (the $0 pre-flight runs it
-# too), the candidates ($RUNTIME, $TENSORFS) stand in for each named lock by TensorD's rule (stands.py), and the drive's
+# too), the candidates ($RUNTIME, $TENSORFS) stand in for each named lock by Engine's rule (stands.py), and the drive's
 # environment (CPU Torch) with the candidates in it, as the pod's holds them over its lock, imports <module>. The candidates go
 # to uv by path: the RC's Runtime floors on a dev TensorFS (xs-216), which uv takes for a dependency's dependency only when
 # it is handed one. The drive's own lock is Calcifer's to make (drive_lock).
@@ -65,7 +65,7 @@ drive_lock() {
   fi
 }
 
-# on_candidates <step>: the step ran on the candidate wheels: TensorD said no fallback to its lock's pair
+# on_candidates <step>: the step ran on the candidate wheels: Engine said no fallback to its lock's pair
 # (environment.rs's warnings). Its lines go into the report unedited.
 on_candidates() {
   local said

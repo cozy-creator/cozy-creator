@@ -17,7 +17,7 @@ mod sys;
 /// A user service to run: its name, command line and early log.
 #[derive(Clone, Debug)]
 pub struct ServiceSpec {
-    /// `calcifer`, `tensord`.
+    /// `calcifer`, `engine`.
     pub name: String,
     pub program: PathBuf,
     pub args: Vec<OsString>,

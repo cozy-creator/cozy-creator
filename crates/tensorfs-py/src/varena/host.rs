@@ -1,7 +1,7 @@
 //! This process's row in the host's ledger page (`varena::ledger::Table::open_host`): one owner of
 //! host bytes across every executor of the machine, by the GPU page's protocol. What a process
 //! holds there is its tiers' pinned pages. In no request all of it is idle: a process in a request
-//! that is short asks, idle tiers give pages back, and TensorD ends an idle process when that is
+//! that is short asks, idle tiers give pages back, and Engine ends an idle process when that is
 //! not enough, as v1 ended every idle neighbour. Advisory: with no table a tier decides alone.
 use super::pages::Tier;
 use std::sync::Weak;
@@ -234,7 +234,7 @@ pub(super) fn boundary(begin: bool) {
     let _ = begin;
 }
 
-/// A tier of a process in a request is `bytes` short: idle peers give pages back, then TensorD
+/// A tier of a process in a request is `bytes` short: idle peers give pages back, then Engine
 /// ends an idle process. Never waits: the asking thread does, and the tiers look again after. What
 /// idle peers hold that the ask may bring back: 0 out of a request, or once an ask came back final.
 pub(super) fn short(bytes: u64) -> u64 {
@@ -268,7 +268,7 @@ pub(super) fn room(now: &varena::ledger::host::Budget) -> i64 {
 
 /// The machine's one host admission (var-030 W5), for `bytes` more host memory this process will pin
 /// (varena's last resort, the Runtime's pinned wholes, a shared result mapping): what the number leaves
-/// (`varena::ledger::host::budget`: the tightest limit on this process's path, as TensorD enforces it)
+/// (`varena::ledger::host::budget`: the tightest limit on this process's path, as Engine enforces it)
 /// past every executor's holdings (the kernel's charge, or the host page's sum where that is more) and
 /// the headroom. Short of it, idle executors give pages back, then this process's own tiers, whose
 /// pages the store fills again; still short, what it lacked, before the kernel would end anything.

@@ -42,7 +42,7 @@
 ### Current Workspace Consumers
 
 - **`varena` (CUDA VMM `dylib`):** `crates/tensorfs` (optional `cuda` feature only), `crates/tensorfs-py`.
-- **`varena-ledger` (pure-CPU shm ledger):** `crates/tensord`, `crates/tensorfs`, `crates/tensorfs-py`, `crates/varena`.
+- **`varena-ledger` (pure-CPU shm ledger):** `crates/engine`, `crates/tensorfs`, `crates/tensorfs-py`, `crates/varena`.
 - **`varena-client`:** thin Rust wrapper over `crates/varena/include/varena.h` (`vr_v1_*` C ABI).
 
 ## Target Narrow Boundary (`cozy-creator` Monorepo)
@@ -87,7 +87,7 @@ Instead of `tensorfs` importing `varena` to allocate `DeviceBuffer`s and run `va
 
 ### Slice 2 (Post-`0.28.0` — Ledger Fold, `FillDestination`, and `varena` Core Slimming)
 - [ ] **Fold `crates/varena-ledger` (767 LOC) into `crates/varena/src/ledger/`** as a pure-CPU module, gating CUDA VMM, `libloading`, and `nvml-wrapper*` behind an optional Cargo feature `cuda`:
-  - `calcifer` (`tensord`) and `tensorfs` depend on `varena = { workspace = true, default-features = false }`.
+  - `calcifer` (`engine`) and `tensorfs` depend on `varena = { workspace = true, default-features = false }`.
   - `cozy-runtime`, `tensorfs-py`, and GPU executors depend on `varena = { workspace = true, features = ["cuda"] }`.
   - Delete `crates/varena-ledger/` from workspace members.
   - Gate: `cargo tree -p calcifer` and `cargo tree -p tensorfs --no-default-features` contain **zero** `cuda` / `nvml-wrapper` / VMM crates.

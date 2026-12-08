@@ -4,7 +4,7 @@
 
 smi.csv: `<pod unix ms>,<index>,<utilization.gpu %>,<memory.used MiB>[,<memory.reserved MiB>]`, nvidia-smi's every second on the pod.
 drawer.jsonl: what the drawer showed twice a second (`machine-details: GPU use` with GPU_LOG): each GPU's busy meter and memory words, and
-the last reading the page heard. heard.jsonl: every reading the page heard (TensorD's `GpuUse`, stamped by the pod's clock).
+the last reading the page heard. heard.jsonl: every reading the page heard (Engine's `GpuUse`, stamped by the pod's clock).
 Each heard reading is paired with the pod's nvidia-smi row of that GPU nearest in time (within 700 ms): both are NVML, so busy within
 10 points and memory within 200 MB (cl-1100). And what the drawer showed is the reading it heard last. Prints a table and PASS/FAIL lines.
 """
@@ -25,7 +25,7 @@ class Gpu(TypedDict):
 
 
 class Reading(TypedDict, total=False):
-    """TensorD's `GpuUse`, as the page heard it."""
+    """Engine's `GpuUse`, as the page heard it."""
     at_unix_ms: int
     heard: int
     gpus: list[Gpu]

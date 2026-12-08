@@ -1,10 +1,10 @@
 """cl-905: jobs queued together on one machine, as its three lines served them: each job's install, download and run, from
-its record and TensorD's log (each turn of its install line; TensorFS's `fetching` and `landed`, each with its order). An
+its record and Engine's log (each turn of its install line; TensorFS's `fetching` and `landed`, each with its order). An
 install of local code is a warm run of its own, before its call: `lines-runs.json` (`cozy run ls --all`) names whose it is.
 Prints the timeline as JSON, end to end against the ideal for those spans (the jobs in order through install, download and
 run, each line one job at a time); each check that failed on stderr, and exit 1 when one did.
 
-    lines.py <out> <began unix ms> <tensord log> <name>...   (<out>/lines-<name>.*: each run's record and events, in the
+    lines.py <out> <began unix ms> <engine log> <name>...   (<out>/lines-<name>.*: each run's record and events, in the
                                                              order the machine took them)
 """
 
@@ -97,7 +97,7 @@ class Job:
 
 
 def turns() -> dict[str, Turn]:
-    """Each run's turns in the install line since `began`, from TensorD's log: when its turn came and ended, and what it
+    """Each run's turns in the install line since `began`, from Engine's log: when its turn came and ended, and what it
     said while it waited."""
     held: dict[str, Turn] = {}
     for line in log_lines():
@@ -136,7 +136,7 @@ def resolved() -> set[str]:
 
 
 def downloads() -> dict[int, dict[str, list[Seen]]]:
-    """Each run's objects from TensorD's log since `began`, by its job (its acceptance, from the order): when each started
+    """Each run's objects from Engine's log since `began`, by its job (its acceptance, from the order): when each started
     and landed, with its bytes. Only runs' own orders (`priority::next`), not a reader's or a call's, and its weights, not
     the headers and trees its resolution pulled."""
     jobs: dict[int, dict[str, list[Seen]]] = {}
@@ -181,7 +181,7 @@ for name in names:
         sent_ms=num(run.get("created_at_ms")), accepted_ms=num(run.get("accepted_at_ms")),
         install=own[0] if own else Turn(), download=Download(), run=Span(started, end), settled_ms=settled,
     )
-# The jobs with weights come first, in the order the machine took them: each is the next job in TensorD's log.
+# The jobs with weights come first, in the order the machine took them: each is the next job in Engine's log.
 for name, job in zip(names, fetched):
     seen = jobs[job]
     spans[name].machine_job = job
@@ -225,7 +225,7 @@ if a and b:
         "a_last_landed_after_b_began_s": (a_last - b_first) / 1000 if a_last and b_first else None,
         "b_bytes_landed_before_a_finished": early,
     }
-    check(len(fetched) == 2, f"A's and B's downloads expected in TensorD's log, found {len(fetched)} jobs: {fetched}")
+    check(len(fetched) == 2, f"A's and B's downloads expected in Engine's log, found {len(fetched)} jobs: {fetched}")
     check(a.download.bytes > 0 and b.download.bytes > 0, "A or B fetched nothing: no downloads to order")
     check(a_last_start is not None and b_first is not None and a_last_start <= b_first, f"a B object started ({b_first}) before A's last did ({a_last_start})")
     check(early <= 2 * MiB, f"{early} bytes of B's landed before A's last object did: they split the link")

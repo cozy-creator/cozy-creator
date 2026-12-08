@@ -253,7 +253,7 @@ fn report(row: &RunRow, outcome: &v1::Outcome, frame: Option<&v1::StatusFrame>) 
         models: measured["models"].as_array().into_iter().flatten().filter_map(model).take(16).collect(),
         software: ReportedSoftware {
             cozy: ::api::VERSION.to_owned(),
-            tensord: frame.map(|frame| frame.version.clone()).filter(|v| !v.is_empty()).unwrap_or_else(|| text(&software["tensord"])),
+            engine: frame.map(|frame| frame.version.clone()).filter(|v| !v.is_empty()).unwrap_or_else(|| text(&software["engine"])),
             runtime: text(&software["runtime"]),
             tensorfs: text(&software["tensorfs"]),
             torch: frame.map(|frame| frame.torch.clone()).filter(|torch| word(torch)).unwrap_or_default(),

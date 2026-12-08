@@ -1,7 +1,7 @@
 //! Local code: a package directory or a script nobody published, run where a published function would be (`cozy run ./dir`, a
 //! project's `with: ./dir/fn`). It comes by content (cl-819): a client sends its tree (`api::code`), and a project's own
 //! folder is read into one here. Calcifer works from its copy of the tree, kept by the tree's digest, and reads no client's disk.
-//! A machine installs it from TensorD's `LocalSource`, a manifest naming each source file by its content; the interface its
+//! A machine installs it from Engine's `LocalSource`, a manifest naming each source file by its content; the interface its
 //! install answers is kept by the manifest and the Runtime that read it, so the same code on the same Runtime is called at once.
 //! A script is a one-file package, its PEP 723 block its pyproject.toml. Local code is locked as `cargo run` locks (`locked`),
 //! whatever its sources (a Hub index, a path, git), before it is described or installed. Every machine, this computer's
@@ -1562,7 +1562,7 @@ pub(crate) fn describe_with(uv: &Path, dir: &Path, python: &str, runtime: Option
 
 /// A `needs` rule that isn't CEL over its function's own request stops at the describer's read, so its author finds out at describe
 /// and publish (cl-1103), and so does an estimate's expression (cl-1286). A run of an interface read otherwise (a published release, a
-/// machine's own reading) is never refused for one: its machine says so once and plans it as one without (TensorD `runs.rs`).
+/// machine's own reading) is never refused for one: its machine says so once and plans it as one without (Engine `runs.rs`).
 fn read_faults(document: &Value) -> Result<(), Error> {
     if let Some(fault) = ::needs::faults(document).into_iter().next() {
         return Err(refuse("needs_rule_invalid", fault));

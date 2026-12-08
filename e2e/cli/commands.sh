@@ -546,7 +546,7 @@ cozy --json doctor > "$OUT/doctor-gated.json" && J '.healthy and (.checks | any(
 cozy machine logs local calcifer --lines 5 > "$OUT/log-calcifer.txt" && [ -s "$OUT/log-calcifer.txt" ] || check "machine logs local calcifer: no Calcifer log"
 cozy --json package ls --on all > "$OUT/packages.json" || check "package ls --on all failed"
 cozy --json model ls --on all > "$OUT/models.json" || check "model ls --on all failed"
-[ ! -e "$HOME/.cozy/machine/var/lib/cozy/tensord" ] || check "a machine root was made on this computer: $(ls "$HOME/.cozy/machine/var/lib/cozy")"
+[ ! -e "$HOME/.cozy/machine/var/lib/cozy/engine" ] || check "a machine root was made on this computer: $(ls "$HOME/.cozy/machine/var/lib/cozy")"
 ! pgrep -f "cozy.* machine serve" > /dev/null 2>&1 || check "a machine runs on this computer: $(pgrep -af 'machine serve')"
 }
 
@@ -715,7 +715,7 @@ done
 }
 
 # xs-191: a lane fits on the components its slot reads, not its whole checkpoint (madebyollin/texture-fix-vae@0.2.0 is
-# Qwen-Image-2.1 with its VAE replaced; its `vae` slot warned that 30.8 GiB doesn't fit for 1.35 GB). TensorD asks the Hub
+# Qwen-Image-2.1 with its VAE replaced; its `vae` slot warned that 30.8 GiB doesn't fit for 1.35 GB). Engine asks the Hub
 # with its GPUs, their free bytes and the slot's components; a CPU runner has no GPUs to send, so the cell asks it the same
 # way. isolated.sh's fitting/vae is an 8 MiB `model` and a 1 MiB `vae`: with 4 MiB free the whole checkpoint doesn't fit,
 # its `vae` does, and its `model` still doesn't.
@@ -1040,7 +1040,7 @@ in_project "$RUN_PROJECT" --json run "$here/weightless" --describe > "$out/descr
 # cl-820: local code edited between runs on `local`, as cl-817's edit.sh timed it (an edit took 7.9 s read in place, 10.2 s once it
 # went by content with an environment per tree). The environment is keyed on what it is built from (lock, pyproject, path
 # dependencies), never the code: an edit to the code alone runs on the same one, an edit back runs the first code again, and a new
-# dependency builds another. Each step's `cozy run` wall time, the reply and the environment TensorD ran it in.
+# dependency builds another. Each step's `cozy run` wall time, the reply and the environment Engine ran it in.
 # Local codes made ready at once on a computer with no uv yet (cl-911): Calcifer fetches uv once, and the others wait for that
 # fetch, where the second was refused `uv_unavailable` ("run this again", cli gate 43133580881). The local machine fetched uv
 # into the same tools folder when its candidates went on, so that is removed first, as on a computer that never had it.
@@ -1071,7 +1071,7 @@ compgen -G "$fetched/*/uv" > /dev/null || check "uv at once: Calcifer never fetc
 local_edits() {
 step "local code edited between runs"
 [ -n "$LOCAL" ] || return 0
-local code=$OUT/edits/e2e-edits envs=$HOME/.cozy/machine/var/lib/cozy/tensord/editable  # environments are the machine's (cl-984)
+local code=$OUT/edits/e2e-edits envs=$HOME/.cozy/machine/var/lib/cozy/engine/editable  # environments are the machine's (cl-984)
 local module=$code/e2e_weightless/__init__.py first now
 rm -rf "$code" && mkdir -p "$OUT/edits" && cp -r "$here/weightless" "$code"
 sed -i 's/^name = "e2e-weightless"/name = "e2e-edits"/' "$code/pyproject.toml"
@@ -1089,7 +1089,7 @@ timed() {  # timed <step> <reply>: the environment its run had, on stdout
   echo "$env"
 }
 first=$(timed first cba) || return 0
-[ -n "$first" ] || check "edit first: TensorD holds no environment for e2e-edits under $envs"
+[ -n "$first" ] || check "edit first: Engine holds no environment for e2e-edits under $envs"
 sed -i 's/return Reversed(text=payload.text\[::-1\])/return Reversed(text=payload.text[::-1] + "!edited")/' "$module"
 if now=$(timed edited 'cba!edited'); then [ "$now" = "$first" ] || check "edit: the code alone built another environment ($first, then $now)"; fi
 sed -i 's/ + "!edited"//' "$module"
@@ -1145,7 +1145,7 @@ grep -q '/v1/index/_/simple/' "$dir/uv.lock" 2> /dev/null \
 
 # cl-872: an account's published package that calls a root package. isolated.sh publishes e2e/cli/relay as its admin's own
 # `<account>/e2e-relay`, its lock taking minimax-h3-tools from the root's index. Run signed out by its name, it answers with the
-# stand-in's echo; the environment the machine built names that callee by its own package, `_/minimax-h3-tools` (TensorD read
+# stand-in's echo; the environment the machine built names that callee by its own package, `_/minimax-h3-tools` (Engine read
 # every Hub row of a release as the release's org: `<account>/minimax-h3-tools`, the callee's slots, memo and records then
 # another package's); and the Hub's publication warned of no other Hub's index. cozy 0.24.0 could not publish it at all: its
 # account's index serves no root package.
@@ -1294,7 +1294,7 @@ runtime_floor_cells
 # halfway), so a red there never runs the cells after it on the held 0.45.0 (child-latents did: 43402947916).
 local was=$OUT/cozy-before-rc-pin code=0
 if [ -f "$was" ] && [ "$(cozy --version)" != "$("$was" --version)" ]; then
-  cozy --json machine update local --tensord "$was" -y > "$OUT/floor-back-cozy.json" 2>&1 \
+  cozy --json machine update local --engine "$was" -y > "$OUT/floor-back-cozy.json" 2>&1 \
     || check "runtime floor: local refused this computer's cozy back: $(tail -c 300 "$OUT/floor-back-cozy.json")"
 fi
 cozy --json machine update local ${CAND_RT:+--runtime "$CAND_RT"} ${CAND_TFS:+--tensorfs "$CAND_TFS"} -y > "$OUT/floor-back.json" 2>&1 \
@@ -1305,7 +1305,7 @@ machine_ready
 case $(jq -r '.status.runtime' "$OUT/machine.json") in
   *.dev[0-9]*)
     code=0
-    cozy --json machine update local --tensord 0.24.0 -y > "$OUT/floor-rc-cozy.json" 2>&1 || code=$?
+    cozy --json machine update local --engine 0.24.0 -y > "$OUT/floor-rc-cozy.json" 2>&1 || code=$?
     [ "$code" != 0 ] && grep -q '"rc_runtime_needs_rc_cozy"' "$OUT/floor-rc-cozy.json" \
       || check "runtime floor: a released cozy under the RC's Runtime wasn't refused: exit $code $(tail -c 300 "$OUT/floor-rc-cozy.json")" ;;
   *) echo "runtime floor: local's candidate Runtime $(jq -r .status.runtime "$OUT/machine.json") is no RC dev release: the RC cozy pairing isn't asked here" ;;
@@ -1359,10 +1359,10 @@ td=$(curl -fsSL --retry 5 --retry-all-errors "https://github.com/cozy-creator/co
   | sed -n 's/.*  cozy-\(.*\)-linux-x86_64$/\1/p' | head -1) || td=
 if [ -n "$td" ]; then
   cp "$COZY" "$was"
-  cozy --json machine update local --tensord "$td" -y > "$OUT/floor-rc-pin.json" 2>&1 \
+  cozy --json machine update local --engine "$td" -y > "$OUT/floor-rc-pin.json" 2>&1 \
     || { check "runtime floor: local refused the RC's cozy $td: $(tail -c 300 "$OUT/floor-rc-pin.json")"; return; }
   machine_ready
-  # This computer's cozy is the RC's build now, Calcifer with it, and the RC's prerelease cozy is rebuilt only for TensorD's
+  # This computer's cozy is the RC's build now, Calcifer with it, and the RC's prerelease cozy is rebuilt only for Engine's
   # crates: a project the candidate opened may be a newer schema than it reads, which it refuses (rightly). The pin's run
   # is in a project the RC's build makes.
   run_project "$OUT/floor-rc-project" > "$OUT/floor-rc-project.log" 2>&1 \
@@ -1372,7 +1372,7 @@ if [ -n "$td" ]; then
   [ "$code" != 0 ] && grep -q '"runtime_held"' "$OUT/floor-rc-pin.ndjson" "$OUT/floor-rc-pin.err" \
     || check "runtime floor: given the RC's cozy $td by hand, local wasn't held: exit $code $(tail -c 300 "$OUT/floor-rc-pin.ndjson") $(tail -c 300 "$OUT/floor-rc-pin.err")"
   # This computer's cozy back as it was, then let go (an update naming nothing; the Hub's target names no cozy).
-  cozy --json machine update local --tensord "$was" -y > "$OUT/floor-rc-back.json" 2>&1 \
+  cozy --json machine update local --engine "$was" -y > "$OUT/floor-rc-back.json" 2>&1 \
     || { check "runtime floor: local refused its own cozy back after the RC pin: $(tail -c 300 "$OUT/floor-rc-back.json")"; return; }
   cozy --json machine update local -y > "$OUT/floor-rc-unpin.json" 2>&1 \
     || { check "runtime floor: cozy machine update local failed after the RC pin: $(tail -c 300 "$OUT/floor-rc-unpin.json")"; return; }
@@ -1426,7 +1426,7 @@ fi
 }
 
 # cl-1160 (0.26.0 blocker; Paul: version skew both ways): Runtime 0.46 sends a managed call's files inside the callee's request, where
-# 0.47 passes them by `assets=`; the RC's TensorD refused them ("its files come by assets="), so on a rented machine still on 0.46, every
+# 0.47 passes them by `assets=`; the RC's Engine refused them ("its files come by assets="), so on a rented machine still on 0.46, every
 # minimax-h3 0.12.0 shot with references failed (gate 44053323560). stand-old is a machine of this candidate cozy on cozy 0.25.0's
 # Runtime and TensorFS, as such a pod is; isolated.sh published e2e-oldcall 0.1.0, locked on Runtime 0.46.0, whose `relay` passes its
 # files on to `seen` by a managed call. A project's run there completes on 0.46.0, and the callee read the bytes it was given.
@@ -1618,10 +1618,10 @@ sed -i 's/only-include = \["e2e_latents_caller.py"\]/only-include = ["e2e_latent
 cell child-latents "$dir/caller/relay" "text=latents" || return 0
 grep -q 'directory = "../maker"' "$dir/caller/uv.lock" 2> /dev/null \
   || check "child latents: the caller's folder holds no uv.lock naming its path dependency: $(ls "$dir/caller" | paste -sd' ')"
-# What still has no lock, the caller's tree described without its uv.lock as TensorD describes in the environment its run built
+# What still has no lock, the caller's tree described without its uv.lock as Engine describes in the environment its run built
 # (`ask_runtime`), is refused saying so (its exit is the refusal's), not "add it to [project].dependencies", which names it.
 local py stale=$OUT/child-latents-stale
-py=$(ls -d "$HOME"/.cozy/machine/var/lib/cozy/tensord/editable/*/e2e-latents-caller/env-*/bin/python 2> /dev/null | head -1) || true
+py=$(ls -d "$HOME"/.cozy/machine/var/lib/cozy/engine/editable/*/e2e-latents-caller/env-*/bin/python 2> /dev/null | head -1) || true
 rm -rf "$stale" && cp -r "$dir" "$stale" && rm -f "$stale/caller/uv.lock"
 jq -n --arg project "$stale/caller" --arg python "$py" '{kind: "describe", project: $project, environment_python: $python}' \
   | "$py" -I -S -c "import pathlib,runpy,sys;root=pathlib.Path(sys.executable).absolute().parent.parent;\
@@ -1636,7 +1636,7 @@ grep -q '"latents": *"Latents"' "$OUT/child-latents.ndjson" && grep -q '"clip": 
   || check "child latents: the caller did not get the callee's Latents and File: $(tail -c 300 "$OUT/child-latents.ndjson")"
 }
 
-# cl-820: a signer this machine admits sends TensorD a manifest that names a host path, as only a hand-made one can (no cozy sends
+# cl-820: a signer this machine admits sends Engine a manifest that names a host path, as only a hand-made one can (no cozy sends
 # one): it is refused, typed, before the run is accepted, so nothing installs from that folder.
 path_manifest() {
 step "a manifest naming a host path is refused"

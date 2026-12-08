@@ -1,13 +1,13 @@
 name: candidates
 description: >
-  The candidate set on this runner, named for e2e/lib.sh in $CANDIDATES: TensorD (the dev cozy, <version>+dev.g<sha8>),
+  The candidate set on this runner, named for e2e/lib.sh in $CANDIDATES: Engine (the dev cozy, <version>+dev.g<sha8>),
   the TensorFS wheel and the cozy-runtime wheel, the change's repo at its commit and the other two at `stack_ref` /
   `runtime_ref` (master), so a mismatch between them fails here and not on PyPI, plus packages master
   ($PACKAGES_MASTER) unless the change is the packages'. With `from: artifacts` (Linux) the set is this run's
   candidate-* artifacts, which e2e.yaml's `candidate` jobs built (build.sh). `from: native-artifact` takes the exact
   native_artifact built once for this runner's OS; otherwise it is built here. No candidate leg tests a released binary:
   a released Runtime before CPU mode cannot run a model on these
-  runners, and a released cozy carries the bugs master fixed. `tensord`, `tensorfs` and `runtime` take a release
+  runners, and a released cozy carries the bugs master fixed. `engine`, `tensorfs` and `runtime` take a release
   candidate instead of a build: its exact version, a prerelease's too, which `cozy machine update` fetches and
   verifies. The change's repo is at .src (with artifacts, the packages' only). Where the OS runs no models itself
   (macOS, Windows: platform::Os::local_inference) the set is cozy alone: there is no machine to take the wheels.
@@ -28,7 +28,7 @@ inputs:
     description: "Exact same-run native cozy artifact name, used with `from: native-artifact`"
     default: ''
   stack_ref:
-    description: The cozy-creator commit TensorD and TensorFS come from, unless the change is cozy-creator's
+    description: The cozy-creator commit Engine and TensorFS come from, unless the change is cozy-creator's
     default: master
   runtime_ref:
     description: The cozy-runtime commit the Runtime comes from, unless the change is cozy-runtime's
@@ -36,8 +36,8 @@ inputs:
   packages_ref:
     description: The packages commit beside a change that isn't the packages' (empty, its master)
     default: ''
-  tensord:
-    description: TensorD (cozy) to take instead of building it, an exact release version
+  engine:
+    description: Engine (cozy) to take instead of building it, an exact release version
     default: ''
   tensorfs:
     description: TensorFS to take instead of building it, an exact release version
@@ -82,7 +82,7 @@ runs:
         pattern: candidate-*
         merge-multiple: true
         path: ${{ runner.temp }}/candidates
-    - if: inputs.from == 'native-artifact' && inputs.tensord == '' && inputs.release == ''
+    - if: inputs.from == 'native-artifact' && inputs.engine == '' && inputs.release == ''
       uses: actions/download-artifact@v4
       with:
         name: ${{ inputs.native_artifact }}
@@ -116,7 +116,7 @@ runs:
     # cozy as an earlier merge-group or dispatched run built it for this OS from the same build inputs (a PR's own
     # dispatch, for its queue entry), else built here and kept for the next (build.sh).
     - id: reuse
-      if: inputs.from == '' && inputs.tensord == '' && inputs.release == ''
+      if: inputs.from == '' && inputs.engine == '' && inputs.release == ''
       shell: bash
       env:
         REUSE: "1"
@@ -129,17 +129,17 @@ runs:
         workspaces: ${{ inputs.repo == 'cozy-creator' && '.src' || '.stack' }} -> target
         save-if: ${{ github.ref == 'refs/heads/master' }}
     # The page cozy embeds; build.sh builds it. A ref from before web/app has none.
-    - if: inputs.from == '' && inputs.tensord == '' && inputs.release == '' && steps.reuse.outputs.name == '' && hashFiles(format('{0}/web/app/package.json', inputs.repo == 'cozy-creator' && '.src' || '.stack')) != ''
+    - if: inputs.from == '' && inputs.engine == '' && inputs.release == '' && steps.reuse.outputs.name == '' && hashFiles(format('{0}/web/app/package.json', inputs.repo == 'cozy-creator' && '.src' || '.stack')) != ''
       uses: actions/setup-node@v4
       with:
         node-version: 24
-    - if: inputs.from == '' && inputs.tensord == '' && inputs.release == '' && steps.reuse.outputs.name == '' && hashFiles(format('{0}/web/app/package.json', inputs.repo == 'cozy-creator' && '.src' || '.stack')) != ''
+    - if: inputs.from == '' && inputs.engine == '' && inputs.release == '' && steps.reuse.outputs.name == '' && hashFiles(format('{0}/web/app/package.json', inputs.repo == 'cozy-creator' && '.src' || '.stack')) != ''
       uses: pnpm/setup@v1
       with:
         package-json-file: ${{ inputs.repo == 'cozy-creator' && '.src' || '.stack' }}/web/app/package.json
         install: false
     - id: cozy
-      if: inputs.from == '' && inputs.tensord == '' && inputs.release == '' && steps.reuse.outputs.name == ''
+      if: inputs.from == '' && inputs.engine == '' && inputs.release == '' && steps.reuse.outputs.name == ''
       shell: bash
       env:
         CARGO_INCREMENTAL: "0"
@@ -154,8 +154,8 @@ runs:
         retention-days: 14
         # The same candidate can also be built by a standalone caller in this run.
         overwrite: true
-    # Where this OS runs no models, its rental (e2e/release) takes this run's Linux TensorD: the candidate job's build.
-    - if: runner.os != 'Linux' && inputs.tensord == '' && inputs.release == ''
+    # Where this OS runs no models, its rental (e2e/release) takes this run's Linux Engine: the candidate job's build.
+    - if: runner.os != 'Linux' && inputs.engine == '' && inputs.release == ''
       continue-on-error: true
       uses: actions/download-artifact@v4
       with:
@@ -178,7 +178,7 @@ runs:
         REPO: ${{ inputs.repo }}
         BUILD: ${{ inputs.build }}
         FROM: ${{ inputs.from }}
-        TENSORD: ${{ inputs.tensord }}
+        ENGINE: ${{ inputs.engine }}
         RELEASE: ${{ inputs.release }}
         TENSORFS: ${{ inputs.tensorfs }}
         RUNTIME: ${{ inputs.runtime }}
@@ -218,21 +218,21 @@ runs:
         if [ "$FROM" = native-artifact ] && [ -z "$RUNTIME" ]; then
           bash "$BUILD_SH" runtime .seed-rt "$out" > /dev/null
         fi
-        # The TensorD a rental takes, as the release's image will carry it: the version taken, else the Linux build.
-        pod=$TENSORD
+        # The engine a rental takes, as the release's image will carry it: the version taken, else the Linux build.
+        pod=$ENGINE
         [ -n "$pod$RELEASE" ] || pod=$out/cozy
-        [ -n "$machine$TENSORD" ] || pod=$(ls "$RUNNER_TEMP/pod/cozy" 2> /dev/null || true)
+        [ -n "$machine$ENGINE" ] || pod=$(ls "$RUNNER_TEMP/pod/cozy" 2> /dev/null || true)
         # A taken candidate stays its version; a built one is its file (an artifact keeps no file mode); a release
         # run's is what its installer installs.
         if [ -n "$RELEASE" ]; then args=(--release "$RUNNER_TEMP/release")
         else
-          [ -n "$TENSORD" ] || { TENSORD=$out/cozy$exe; chmod +x "$TENSORD"; echo "TensorD: $("$TENSORD" --version)"; }
-          args=(--tensord "$TENSORD")
+          [ -n "$ENGINE" ] || { ENGINE=$out/cozy$exe; chmod +x "$ENGINE"; echo "Engine: $("$ENGINE" --version)"; }
+          args=(--engine "$ENGINE")
         fi
         [ -z "$machine" ] || args+=(--tensorfs "${TENSORFS:-$(ls "$out"/tensorfs-*.whl)}" --runtime "${RUNTIME:-$(ls "$out"/cozy_runtime-*.whl)}")
         # A packages change is the packages checkout, whatever its selection's build tokens (a `select=cpu` dispatch has none).
         [ "$REPO" != packages ] && [[ " $BUILD " != *" package "* ]] || args+=(--packages .src)
-        [ -z "$pod" ] || args+=(--pod-tensord "$pod")
+        [ -z "$pod" ] || args+=(--pod-engine "$pod")
         echo "CANDIDATES=${args[*]}" >> "$GITHUB_ENV"
         echo "E2E_SEED_RUNTIME=${RUNTIME:-$(ls "$out"/cozy_runtime-*.whl)}" >> "$GITHUB_ENV"
         echo "E2E_SEED_TENSORFS=${TENSORFS:-$(ls "$out"/tensorfs-*.whl 2>/dev/null || true)}" >> "$GITHUB_ENV"

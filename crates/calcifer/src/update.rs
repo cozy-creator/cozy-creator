@@ -1,4 +1,4 @@
-//! `POST /v1/machines/{name}/update`: a machine's Runtime, TensorFS and TensorD (its `cozy`
+//! `POST /v1/machines/{name}/update`: a machine's Runtime, TensorFS and Engine (its `cozy`
 //! binary) in one update run and one restart. Each is a release the machine fetches itself (PyPI
 //! for the wheels, else their GitHub prerelease; the GitHub release for `cozy`), or a file on this
 //! computer, a dev build staged with the run. With none named, each moves to its Hub's target. On
@@ -43,7 +43,7 @@ pub(crate) fn rc_version() -> bool {
     this_release().contains('-')
 }
 
-/// This very `cozy`, held as a file an update stages (`--tensord <path>`): what a machine of this computer's platform runs to be on
+/// This very `cozy`, held as a file an update stages (`--engine <path>`): what a machine of this computer's platform runs to be on
 /// this build when it has no release to fetch.
 async fn this_build() -> Result<DevBuild, Error> {
     let unreadable = |e: std::io::Error| Error::new(Kind::Unavailable, "cozy_unreadable", format!("Cozy couldn't read its own program file: {e}."));
@@ -93,7 +93,7 @@ impl Machines {
             }
         };
         let own = this_release();
-        // `local` with a pair below this cozy's Runtime minor on this cozy's TensorD (cozy updated and `local` started again on it, its
+        // `local` with a pair below this cozy's Runtime minor on this cozy's Engine (cozy updated and `local` started again on it, its
         // pair as it was: every upgrading user's first render was refused `runtime_outdated`) moves to this cozy's Runtime first, as a
         // project's `cozy run` moves it (cl-1055, cl-1254). So does one with no pair of its own (a fresh install): a lock on any other
         // pair is refused there. With nothing of the minor published, the run is refused in a line that says so. A hold by hand wins.
@@ -165,7 +165,7 @@ impl Machines {
         }
         // What it takes to run this build: `local`, the cozy installed here; else this release, or a dev build's own binary.
         let m = self.show(name).await?;
-        let tensord = match placed(self, &m).await {
+        let engine = match placed(self, &m).await {
             Some(installed) => Component::Version(installed),
             None if !dev_build() => Component::Version(own.into()),
             None if m.status.as_ref().is_some_and(|status| status.platform == format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)) => {
@@ -179,7 +179,7 @@ impl Machines {
             Some(_) => None,
             None => self.own_runtime(name, &frame).await.ok().flatten().filter(|runtime| !api::prerelease::dev(runtime)),
         };
-        let ask = MachineUpdate { tensord: Some(tensord), runtime: runtime.map(Component::Version), ..Default::default() };
+        let ask = MachineUpdate { engine: Some(engine), runtime: runtime.map(Component::Version), ..Default::default() };
         match self.update(&key, name, ask).await {
             Ok((updating, _)) => Ok(updating.run),
             Err(e) => as_is(format!("its update to cozy {own} was refused: {}", e.message)),
@@ -203,7 +203,7 @@ impl Machines {
         for (member, distribution, component) in [
             ("runtime", "cozy_runtime", ask.runtime),
             ("tensorfs", "tensorfs", ask.tensorfs),
-            ("tensord", "", ask.tensord),
+            ("engine", "", ask.engine),
         ] {
             if let Some(component) = component {
                 asked.push((member, distribution, component));
@@ -221,8 +221,8 @@ impl Machines {
         // update, unless another `cozy` is named.
         let mut placed = placed(self, &m).await;
         if let Some(version) = &placed {
-            asked.retain(|(member, _, c)| !(*member == "tensord" && matches!(c, Component::Version(v) if v.trim_start_matches('v') == version)));
-            if asked.iter().any(|(member, _, _)| *member == "tensord") {
+            asked.retain(|(member, _, c)| !(*member == "engine" && matches!(c, Component::Version(v) if v.trim_start_matches('v') == version)));
+            if asked.iter().any(|(member, _, _)| *member == "engine") {
                 placed = None;
             }
         }
@@ -234,7 +234,7 @@ impl Machines {
             let local = m.kind == MachineKind::Local;
             if self.dev && (m.kind == MachineKind::Rental || (local && crate::checkout::configured())) {
                 // A dev home's rental moves to the open RC's builds for its platform (cl-922), and its `local` where its first-party
-                // packages run from the RC's source (xs-195): its Runtime and TensorFS, its TensorD the cozy installed here.
+                // packages run from the RC's source (xs-195): its Runtime and TensorFS, its engine the cozy installed here.
                 let sums = self.rc.now().await?;
                 for (member, version) in sums.behind(&status.platform, [status.runtime.as_str(), status.tensorfs.as_str(), status.version.as_str()], local) {
                     let distribution = match member { "runtime" => "cozy_runtime", "tensorfs" => "tensorfs", _ => "" };
@@ -262,7 +262,7 @@ impl Machines {
                 for (member, distribution, running, wanted) in [
                     ("runtime", "cozy_runtime", status.runtime.as_str(), Some(target.runtime.as_str())),
                     ("tensorfs", "tensorfs", status.tensorfs.as_str(), Some(target.tensorfs.as_str())),
-                    ("tensord", "", status.version.as_str(), cozy),
+                    ("engine", "", status.version.as_str(), cozy),
                 ] {
                     if let Some(wanted) = wanted.filter(|wanted| moves(running, wanted)) {
                         asked.push((member, distribution, Component::Version(wanted.into())));
@@ -304,7 +304,7 @@ impl Machines {
                             .next(format!("cozy machine update {}", m.name)));
                     };
                     named.push(format!("{member} {version} (RC)"));
-                    if member != "tensord" {
+                    if member != "engine" {
                         payload.insert(member.into(), json!({ "url": url, "sha256": build.sha256 }));
                         continue;
                     }
@@ -316,7 +316,7 @@ impl Machines {
                     // (xs-196): named by hand, or the Hub's target on a dev computer (`dev = true`) only. The machine fetches
                     // the wheel itself, held to its digest.
                     let fetched = match member {
-                        "tensord" => None,
+                        "engine" => None,
                         _ => prerelease(distribution, &version, &platform, !flagless || self.dev).await?,
                     };
                     match fetched {
@@ -356,13 +356,13 @@ impl Machines {
             // A wheel by its file's name; the machine's `cozy` by the release it says it is, which
             // `verified` holds it to (`dev` when it does not run here).
             payload.insert(member.into(), match member {
-                "tensord" => version.unwrap_or_else(|| "dev".into()),
+                "engine" => version.unwrap_or_else(|| "dev".into()),
                 _ => file,
             }.into());
             staged.push(input);
         }
         if let Some(version) = placed {
-            // The guard every TensorD carries out: the binary at its launch path, that release, activates.
+            // The guard every Engine carries out: the binary at its launch path, that release, activates.
             named.push(format!("cozy {version} (installed)"));
             payload.insert("cozy".into(), version.into());
         }
@@ -386,7 +386,7 @@ impl Machines {
         }
         let target = named.join(", ");
         // One of Calcifer's own moves (the RC's) that an update by hand pinned meanwhile, while it fetched the RC's `cozy`: the pin
-        // wins (cl-1203: a candidate TensorD replaced a minute later on mucheng and lucario).
+        // wins (cl-1203: a candidate Engine replaced a minute later on mucheng and lucario).
         if crate::rc::calcifers(key) && self.held_by_hand(&m.name).is_some() {
             return Err(Error::new(Kind::Conflict, "machine_held", format!("{} was held by hand meanwhile; it stays as it is", m.name)));
         }
@@ -427,7 +427,7 @@ impl Machines {
 
     /// The open RC's TensorFS build `m` takes beside a Runtime `asked` names alone (xs-216): a dev build's wheel, held here, whose
     /// `tensorfs` requirement the machine's TensorFS doesn't meet and the RC's build for its platform does. An RC Runtime floors on a
-    /// TensorFS build no index has, so TensorD, which keeps the machine's or pairs one from the index, would find none. None: nothing
+    /// TensorFS build no index has, so Engine, which keeps the machine's or pairs one from the index, would find none. None: nothing
     /// to add.
     async fn rc_tensorfs_beside(&self, m: &Machine, asked: &[(&str, &str, Component)]) -> Option<String> {
         if asked.iter().any(|(member, _, _)| *member == "tensorfs") {
@@ -537,7 +537,7 @@ impl Machines {
         {
             return outcome;
         }
-        let log = self.logs(name, wire::MachineLog::Tensord, 1000, None).await.unwrap_or_default();
+        let log = self.logs(name, wire::MachineLog::Engine, 1000, None).await.unwrap_or_default();
         let log = String::from_utf8_lossy(&log);
         let line = m.unreachable.clone().or_else(|| log.lines().rfind(|l| l.contains(row.id.as_str())).map(str::to_owned));
         outcome.status = "failed".into();
@@ -592,7 +592,7 @@ pub(crate) async fn update(
 }
 
 /// Refuses an update that would leave `m` on the open RC's Runtime (a dev release, `0.47.0.dev2259`) under a released cozy
-/// (cl-952): only the RC's own TensorD runs released packages over their caps on it, so a release of cozy there refuses them.
+/// (cl-952): only the RC's own Engine runs released packages over their caps on it, so a release of cozy there refuses them.
 /// The RC follower and a package's floor move the three together; this holds for an update by hand.
 fn rc_pairing(m: &Machine, asked: &[(&str, &str, Component)], placed: Option<&str>) -> Result<(), Error> {
     let status = m.status.clone().unwrap_or_default();
@@ -602,7 +602,7 @@ fn rc_pairing(m: &Machine, asked: &[(&str, &str, Component)], placed: Option<&st
         Some(Component::File(build)) => build.name.split('-').nth(1).unwrap_or_default().to_owned(),
         None => status.runtime.clone(),
     };
-    let (cozy, dev) = match (named("tensord"), placed) {
+    let (cozy, dev) = match (named("engine"), placed) {
         (Some(Component::Version(version)), _) => (version.clone(), api::prerelease::dev(version)),
         (Some(Component::File(_)), _) => ("a dev build".to_owned(), true),
         (None, Some(installed)) => (installed.to_owned(), api::prerelease::dev(installed)),
@@ -752,8 +752,8 @@ pub(crate) fn wanted(spec: &v1::RunSpec) -> Vec<(&'static str, Value)> {
         };
         want.push((member, Value::from(version)));
     }
-    let dev = spec.inputs.iter().any(|input| input.field == "tensord");
-    for member in ["tensord", "cozy"] {
+    let dev = spec.inputs.iter().any(|input| input.field == "engine");
+    for member in ["engine", "cozy"] {
         match payload[member].as_str() {
             Some("dev") if dev => want.push(("dev", true.into())),
             Some(version) => want.push(("version", version.into())),

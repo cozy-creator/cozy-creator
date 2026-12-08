@@ -90,14 +90,14 @@ echo "disk-big: $(run_get "$OUT" disk-big .status): ${said:0:400}"
   || check "disk: e2e/disk-big (2 GiB on a 2.5 GiB disk) was not refused machine_disk_full naming the sizes: ${said:0:300}"
 [ "$(df -B1 --output=used "$mnt" | tail -1 | tr -d ' ')" -le $((before + (64 << 20))) ] || check "disk: the refused e2e/disk-big left bytes on the disk"
 df -B1 --output=used,avail "$mnt" | tail -1 | sed "s/^/after: used, free: /"
-cozy machine logs local --lines 0 --since 1h > "$OUT/disk.tensord.log" 2>&1 || check "disk: machine logs local failed"
-grep -E "evicted|freed|fetch refused .*CAPACITY|disk is full|making room|short for this render|ended the idle|let go of|doesn't fit|held it|released construction|no executor let go|taken for a call before" "$OUT/disk.tensord.log" | cut -c1-300 | head -60 || true
+cozy machine logs local --lines 0 --since 1h > "$OUT/disk.engine.log" 2>&1 || check "disk: machine logs local failed"
+grep -E "evicted|freed|fetch refused .*CAPACITY|disk is full|making room|short for this render|ended the idle|let go of|doesn't fit|held it|released construction|no executor let go|taken for a call before" "$OUT/disk.engine.log" | cut -c1-300 | head -60 || true
 for name in disk-4 disk-5 disk-6 disk-1-again; do
   jq -r --arg n "$name" '.warnings[]? | "\($n) warning: \(.message)"' "$OUT/$name.json" 2> /dev/null | cut -c1-300 || true
   ! jq -e '[.warnings[]?.message] | any(test("model data is in use"))' "$OUT/$name.json" > /dev/null 2>&1 \
     || check "disk: $name's room was refused while a reader held the store, not waited for"
 done
-grep "making room in $mnt waited" "$OUT/disk.tensord.log" | cut -c1-200 \
+grep "making room in $mnt waited" "$OUT/disk.engine.log" | cut -c1-200 \
   || check "disk: the machine's room for the runs' weights never waited for the reader"
 disk_below_reserve
 disk_run_object
@@ -161,9 +161,9 @@ run_wait "$OUT" busy-hold && [ "$(run_get "$OUT" busy-hold .status)" = completed
 busy=$(run_get "$OUT" busy-hold '.measurements.execution.gpus[0].pid')
 echo "disk busy: e2e/disk-1's call ran in executor ${busy:-?}"
 [ -n "$idle" ] && [ "$idle" = "$busy" ] || check "disk busy: the two calls ran in executors ${idle:-?} and ${busy:-?}, not one busy executor: the cell can't tell"
-cozy machine logs local --lines 0 --since 15m > "$OUT/busy.tensord.log" 2>&1 || true
-grep -E "room check|let go of|released construction|evicted|doesn't have room|short for" "$OUT/busy.tensord.log" | cut -c1-400 | tail -10 || true
-echo "disk busy: light re-measures: $(grep -c 'measured again for' "$OUT/busy.tensord.log" || true) lines; $(grep -o 'measured again for [0-9]* asks' "$OUT/busy.tensord.log" | awk '{n += $4} END {print n + 0}') asks in them"
+cozy machine logs local --lines 0 --since 15m > "$OUT/busy.engine.log" 2>&1 || true
+grep -E "room check|let go of|released construction|evicted|doesn't have room|short for" "$OUT/busy.engine.log" | cut -c1-400 | tail -10 || true
+echo "disk busy: light re-measures: $(grep -c 'measured again for' "$OUT/busy.engine.log" || true) lines; $(grep -o 'measured again for [0-9]* asks' "$OUT/busy.engine.log" | awk '{n += $4} END {print n + 0}') asks in them"
 rm -f "$mnt/busy-filler"
 }
 

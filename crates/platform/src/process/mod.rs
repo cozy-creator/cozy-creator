@@ -75,7 +75,7 @@ pub fn set_environment(name: &std::ffi::OsStr, value: &std::ffi::OsStr) {
 }
 
 /// One process incarnation: no other process ever has the same birth. The field names are
-/// TensorD's journal `ProcessBirth`, so a machine reads its journal across an update.
+/// Engine's journal `ProcessBirth`, so a machine reads its journal across an update.
 /// `start_ticks` is the OS's start stamp: clock ticks since boot (Linux), microseconds since the
 /// epoch (macOS) or a FILETIME (Windows). Only Linux's restarts at boot, so only Linux needs
 /// `boot_id`; it is empty elsewhere.
@@ -172,7 +172,7 @@ pub fn fd_table_full(error: &io::Error) -> bool {
         .is_some_and(|code| full.contains(&code))
 }
 
-/// Names this process for `ps` and `top` by its role (`calcifer`, `tensord`). It names the calling
+/// Names this process for `ps` and `top` by its role (`calcifer`, `engine`). It names the calling
 /// thread, so call it from the main thread before others start; Linux keeps 15 bytes. macOS and
 /// Windows can rename only threads, not a process: `Unsupported`.
 pub fn set_name(name: &str) -> Result<()> {

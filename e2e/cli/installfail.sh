@@ -1,4 +1,4 @@
-# e2e/cli/installfail.sh: an install's failure judged by what TensorD reads itself, never uv's words (xs-220, hack audit tensord #5).
+# e2e/cli/installfail.sh: an install's failure judged by what Engine reads itself, never uv's words (xs-220, hack audit engine #5).
 
 # install_failures: three staged failures of a package install on local, each judged from a fact.
 # - A lock for another architecture (aarch64 here on x86_64): refused `release_platform_unsupported` before an environment is made,
@@ -48,10 +48,10 @@ install_failures() (
   package reach "$root/reach" $'\n[tool.uv]\nfind-links = ["http://127.0.0.1:'"$port"'/"]'
   sed -i 's/^dependencies = \[/dependencies = ["e2e-netdep", /' "$root/reach/pyproject.toml"
   uv lock --project "$root/reach" > "$root/reach-lock.log" 2>&1 || { check "install failures: locking against the served wheel: $(tail -c 300 "$root/reach-lock.log")"; exit 0; }
-  # The machine's cgroup, as TensorD says it at its start.
+  # The machine's cgroup, as Engine says it at its start.
   local cgroup
-  cgroup=$(cozy machine logs local tensord -n 0 2> /dev/null | grep -o 'contained in /sys/fs/cgroup/[^ ]*' | tail -1 | sed 's|contained in /sys/fs/cgroup/||')
-  [ -n "$cgroup" ] || { check "install failures: TensorD named no cgroup it runs in"; exit 0; }
+  cgroup=$(cozy machine logs local engine -n 0 2> /dev/null | grep -o 'contained in /sys/fs/cgroup/[^ ]*' | tail -1 | sed 's|contained in /sys/fs/cgroup/||')
+  [ -n "$cgroup" ] || { check "install failures: Engine named no cgroup it runs in"; exit 0; }
   sudo iptables -w -I OUTPUT -p tcp -d 127.0.0.1 --dport "$port" -m cgroup --path "$cgroup" -j REJECT --reject-with tcp-reset \
     || { check "install failures: refusing the machine the served host (cgroup $cgroup)"; exit 0; }
   trap 'kill "${server:-}" 2> /dev/null || true; sudo iptables -w -D OUTPUT -p tcp -d 127.0.0.1 --dport "'"$port"'" -m cgroup --path "'"$cgroup"'" -j REJECT --reject-with tcp-reset 2> /dev/null || true' EXIT

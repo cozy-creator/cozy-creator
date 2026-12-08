@@ -553,8 +553,8 @@ impl Run {
     /// is there, its id and number, its kind, its machine, its state and times, and how many steps it has gone. Nothing its project
     /// wrote or chose: not its project's name, nor its key (`KEY-N` is made from that name), its tool, its stage, its outputs or their
     /// files, its words, its log lines, why it waits or ended, what it asked. The one rule for both kinds of outsider: another project
-    /// on its computer (Calcifer's `Machines::picture_for`) and another computer on the account (TensorD's queue, `estimate::roots`,
-    /// which gives it no function, stage or models). Another run's words name it as TensorD's `others::Others` rules (cl-1223): by
+    /// on its computer (Calcifer's `Machines::picture_for`) and another computer on the account (the engine's queue, `estimate::roots`,
+    /// which gives it no function, stage or models). Another run's words name it as the engine's `others::Others` rules (cl-1223): by
     /// its id only to its own project's readers. Each field is said here, so one added to `Run` is decided, never passed on.
     pub fn outsider(&self) -> Run {
         Run {
@@ -985,7 +985,7 @@ pub struct MachineEstimate {
     pub formula_ms: Option<u64>,
 }
 
-/// A run waiting for GPUs another run or its machine's own work holds, as its machine says it (TensorD's `GpuAllocation` wait): how
+/// A run waiting for GPUs another run or its machine's own work holds, as its machine says it (the engine's `GpuAllocation` wait): how
 /// many, and about how long until they're free, as its machine times it (cl-1187); 0: it can't.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1359,7 +1359,7 @@ pub struct Machine {
     /// up, ending or ended, never offline in between (Paul 11-17).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Why nothing can run on it (cl-977): its own word (`stuck_in_driver`: the TensorD before its own can't exit, and its GPUs
+    /// Why nothing can run on it (cl-977): its own word (`stuck_in_driver`: the engine before its own can't exit, and its GPUs
     /// can't be opened), or this computer's (`silent_after_update`: a rental that hasn't answered since an update restarted it).
     /// It takes no work; a rental is released, by itself or by the computer that ordered it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2294,8 +2294,8 @@ pub enum NewMachine {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum MachineLog {
-    /// TensorD's own log.
-    Tensord,
+    /// The engine's own log.
+    Engine,
     Tensorfs,
     Memory,
 }
@@ -2310,7 +2310,7 @@ pub enum LogEvent {
 }
 
 /// `POST /v1/machines/{name}/update` (with an `Idempotency-Key`): the machine's Runtime, TensorFS
-/// and TensorD (its `cozy` binary) in one update run and one restart. Each is a release, or a file
+/// and engine (its `cozy` binary) in one update run and one restart. Each is a release, or a file
 /// on this computer (a dev build: a wheel, or a `cozy` binary). With none named, each moves to its
 /// Hub's target.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2321,7 +2321,7 @@ pub struct MachineUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tensorfs: Option<Component>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tensord: Option<Component>,
+    pub engine: Option<Component>,
     /// Development only: the most of each GPU's memory the machine uses, in bytes; 0 lifts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_memory_limit: Option<u64>,

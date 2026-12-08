@@ -56,7 +56,7 @@ function Followed({ machine, log }: { machine: Machine; log: MachineLogName }) {
 
 /** Followed only once opened: there's one log stream to go round. */
 export function MachineLogs({ machine }: { machine: Machine }) {
-  const [log, setLog] = useState<MachineLogName>("tensord")
+  const [log, setLog] = useState<MachineLogName>("engine")
   const [open, setOpen] = useState(false)
   return (
     <details className="sect" onToggle={(event) => setOpen(event.currentTarget.open)}>
@@ -64,7 +64,7 @@ export function MachineLogs({ machine }: { machine: Machine }) {
       {open && (
         <>
           <select className="field small logs" aria-label="Log" value={log} onChange={(event) => setLog(event.target.value as MachineLogName)}>
-            <option value="tensord">TensorD</option>
+            <option value="engine">Engine</option>
             <option value="tensorfs">TensorFS</option>
             <option value="memory">Memory</option>
             {machine.kind === "local" && <option value="calcifer">Calcifer</option>}

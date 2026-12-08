@@ -1,4 +1,4 @@
-//! Descriptor passing and peer identity on a local stream (TensorD `os.rs` and `protocol.rs`).
+//! Descriptor passing and peer identity on a local stream (Engine `os.rs` and `protocol.rs`).
 //! Unix: `SCM_RIGHTS`, the peer from `SO_PEERCRED`/`SO_PEERPIDFD` (Linux) or `getpeereid` and
 //! `LOCAL_PEERPID` (macOS). Windows: the handle is duplicated into the peer's process and its
 //! value sent inline; the peer is the pipe's other end.

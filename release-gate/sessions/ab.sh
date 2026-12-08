@@ -19,19 +19,19 @@
 #   first arm that runs each function once: the arm after it starts cold with every weight on disk.
 # - Two builds compared run in both orders (A B B A), checked before renting, unless params say `"order": "one-way"`
 #   (an output-only proof).
-# - TensorD's call memo answers a memoizable request it has answered before on the same Runtime and TensorFS, whatever the
-#   memory cap or TensorD (call_memo.rs; no reset reaches it): a cell asking what an earlier one asked of the same pair takes
+# - Engine's call memo answers a memoizable request it has answered before on the same Runtime and TensorFS, whatever the
+#   memory cap or Engine (call_memo.rs; no reset reaches it): a cell asking what an earlier one asked of the same pair takes
 #   the next seed (each `seed:=N` + the times it was asked), a compared pair asking the same of the same pair is refused
 #   before renting, and any cell the memo still answered fails the session: its seconds are no measure.
 # Each cell also keeps the pod's model listing before and after it (<cell>-models-before/after.json), its run's
-# has/needs/extras, and the pod's TensorD log after it (<cell>-tensord.log); tensord-now.log is that log as it stood a minute ago.
+# has/needs/extras, and the pod's Engine log after it (<cell>-engine.log); engine-now.log is that log as it stood a minute ago.
 # params:
 #   cells      [{"name", "tree" (a packages_refs name; absent, `target` is a published `<package>/<function>[@release]`,
 #              run from the packages directory: an unchanged release on a candidate Runtime), "target"
 #              ("<package>/<function>"), "args" ([inputs and flags]),
 #              "update" (optional: {"runtime", "tensorfs"}, each a wheel URL, `artifact:<run id>/<name>` of a
 #              cozy-creator run (a dev-build's tensorfs-wheel-<sha>) or, for runtime, a cozy-runtime dev-build
-#              run id, "tensord": true (this session's cozy as the pod's TensorD: a dev build's, `cozy` a run id,
+#              run id, "engine": true (this session's cozy as the pod's Engine: a dev build's, `cozy` a run id,
 #              which the open RC's Runtime needs, `rc_runtime_needs_rc_cozy`), and "gpu_memory_limit" (`10GiB`,
 #              `off`: the development VRAM cap); the pod's `machine update` before this cell, so cells before and
 #              after compare two pairs; it starts an arm: see Arms)}];
@@ -51,7 +51,7 @@
 #              two failed cells stop the session
 #              "floor_mb_s", "floor_after_s" (optional: this cell's slow-host floor, lib.sh `step`; the session's by default);
 #              "host_free_gib" (optional: for this cell a root shell's program holds the pod's host RAM but this many GiB
-#              free, as TensorD reads free (the tightest of MemAvailable and each cgroup limit on its path), as a computer
+#              free, as Engine reads free (the tightest of MemAvailable and each cgroup limit on its path), as a computer
 #              whose other programs hold its memory: a short host tier, cr-305 (see `ram`); it ends after the cell, which
 #              fails if any of it ended before; a host with over 256 GiB more than that free is refused);
 #   compare    [["A", "B"], …]: the result digests, else the decoded frames of every stream, and the video's PSNR; and
@@ -95,7 +95,7 @@ for k in "${names[@]}"; do
 done
 jq -e --argjson n "$(jq -c 'map(.name)' <<<"$CELLS")" 'all(.[]; length == 2 and all(.[]; . as $x | $n | index($x)))' <<<"$COMPARE" >/dev/null ||
   fail "compare names cells that are not there"
-# Arms (see Arms): each update starts one; its build is the Runtime, TensorFS and TensorD its update names over the arm's
+# Arms (see Arms): each update starts one; its build is the Runtime, TensorFS and Engine its update names over the arm's
 # before it, its cap aside. ARMS maps each cell to its arm, build, warm-up mark and whether its arm keeps derived state.
 ARMS=$(jq -c 'reduce .[] as $c ({n: 0, build: {}, keep: false, out: {}};
   (if $c.update then .n += 1 | .build += ($c.update | del(.gpu_memory_limit)) | .keep = ($c.keep_state // false) else . end)
@@ -109,18 +109,18 @@ oneway=$(jq -r --argjson a "$ARMS" '[.[] | [$a[.[0]], $a[.[1]]] | select(.[0].bu
   | . as $seen | map(select([.[1], .[0]] as $r | any($seen[]; . == $r) | not) | "\(.[0]) before \(.[1])") | join("; ")' <<<"$COMPARE")
 [ -z "$oneway" ] || [ "$ORDER" = one-way ] ||
   fail "builds compared in one order only (run them A B B A, or say order one-way): $oneway"
-# memokey <cell> [arg...]: what TensorD's call memo keys the cell's request on, as far as a session can say: its Runtime and
-# TensorFS (not the cap, not TensorD), its packages tree, target and arguments (its own, or those given).
+# memokey <cell> [arg...]: what Engine's call memo keys the cell's request on, as far as a session can say: its Runtime and
+# TensorFS (not the cap, not Engine), its packages tree, target and arguments (its own, or those given).
 memokey() {
   local k=$1 p='[]'; shift
   # The arguments as one JSON list (NUL-separated): jq would read one that starts with `--` (`--lane`) as its own option.
   [ $# = 0 ] || p=$(printf '%s\0' "$@" | jq -Rsc 'split("\u0000")[:-1]')
   jq -r --arg k "$k" --argjson a "$ARMS" --argjson p "$p" 'map(select(.name == $k)) | first
-    | [($a[$k].build | fromjson | del(.tensord) | tojson), (.tree // ""), .target,
+    | [($a[$k].build | fromjson | del(.engine) | tojson), (.tree // ""), .target,
        ((if ($p | length) > 0 then $p else .args end) | join("\u0001"))] | join("\u0002")' <<<"$CELLS"
 }
 same=$(jq -r '.[] | "\(.[0]) \(.[1])"' <<<"$COMPARE" | while read -r a b; do [ "$(memokey "$a")" != "$(memokey "$b")" ] || echo "$a vs $b"; done | paste -sd';')
-[ -z "$same" ] || fail "compared pairs ask the same request of the same Runtime and TensorFS, which TensorD's call memo answers from the first (it keys no memory cap): $same"
+[ -z "$same" ] || fail "compared pairs ask the same request of the same Runtime and TensorFS, which Engine's call memo answers from the first (it keys no memory cap): $same"
 # Each update's wheels, fetched before renting so a missing one costs nothing.
 wheel() { wheel_from "$OUT/wheels/$1-$2" "$3"; }
 declare -A UPDATE=()
@@ -136,8 +136,8 @@ for k in "${names[@]}"; do
     c=$(jq -c --arg k "$k" 'map(select(.name==$k)) | first' <<<"$CELLS"); tree=$(jq -r '.tree // empty' <<<"$c")
     installs_together "cell $k" "${got[runtime]}" "${got[tensorfs]}" "${tree:+$PACKAGES/$tree/$(jq -r '.target | ltrimstr("./") | split("/") | first' <<<"$c")}"
   fi
-  if [ "$(jq -r --arg k "$k" 'map(select(.name==$k)) | first | .update.tensord // false' <<<"$CELLS")" = true ]; then
-    say "cell $k: updates TensorD to this session's $(cozy --version)"; w+=(--tensord "$(command -v cozy)")
+  if [ "$(jq -r --arg k "$k" 'map(select(.name==$k)) | first | .update.engine // false' <<<"$CELLS")" = true ]; then
+    say "cell $k: updates Engine to this session's $(cozy --version)"; w+=(--engine "$(command -v cozy)")
   fi
   cap=$(jq -r --arg k "$k" 'map(select(.name==$k)) | first | .update.gpu_memory_limit // empty' <<<"$CELLS")
   [[ -z $cap || $cap =~ ^([0-9]+[MG]iB|off)$ ]] || fail "cell $k: gpu_memory_limit $cap"
@@ -201,11 +201,11 @@ listeners() { timeout 60 cozy machine ssh "$NAME" "if command -v ss > /dev/null;
 echo -e "utc\tshow_ms\tshow_rc\tstate\trun\trunshow_ms\trunshow_rc\tstatus\tunreachable" > "$OUT/probe.tsv"
 ( p=0; while :; do
     # Every 5 min the pod's own GPU readings (gpu-pod.log: a stalled cell's other holder is named there); each minute its listeners,
-    # and its TensorD log as it stands (tensord-now.log): a cell cut by a cancel keeps no <cell>-tensord.log, and 44139328775's
+    # and its engine log as it stands (engine-now.log): a cell cut by a cancel keeps no <cell>-engine.log, and 44139328775's
     # 42 minutes at 0 B left none to read (cl-1189).
     [ $((p % 20)) != 10 ] || readings
     [ $((p++ % 4)) != 0 ] || { k=$(cat "$OUT/current" 2>/dev/null); [ -z "$k" ] || listeners | sed "s/^/$k /" >> "$OUT/listeners.log"
-      [ -z "$NAME" ] || { timeout 60 cozy machine logs "$NAME" -n 0 > "$OUT/tensord-now.log.next" 2>&1 && mv "$OUT/tensord-now.log.next" "$OUT/tensord-now.log"; }; }
+      [ -z "$NAME" ] || { timeout 60 cozy machine logs "$NAME" -n 0 > "$OUT/engine-now.log.next" 2>&1 && mv "$OUT/engine-now.log.next" "$OUT/engine-now.log"; }; }
     t=$(date +%s%3N); s=$(timeout 120 cozy machine show "$RID" --json 2>&1); src=$?; sm=$(( $(date +%s%3N) - t ))
     k=$(cat "$OUT/current" 2>/dev/null); N=''; [ -z "$k" ] || N=$(current "$k")
     rs='' rms='' rrc='' rst=''
@@ -235,7 +235,7 @@ weights() { jq -r '[.calls[]? | select(.measurements.memory.stats.varena? != nul
   + ", read ahead \($t.read_ahead // "-") \(($t.read_ahead_bytes // 0) / 1e8 | floor / 10) GB refused \($t.read_ahead_refused // "-"), persisted \($t.persisted // "-") "
   + "\(($t.persisted_bytes // 0) / 1e8 | floor / 10) GB skipped \($t.persist_skipped // "-") failed \($t.persist_failed // "-")"] | join("; ")' "$OUT/$1.json" 2>/dev/null; }
 # hold <cell> <on|off>: suites/bench/vram.py from a root shell takes all of GPU 0 but FREE_GIB, or ends. A package can't
-# hold it (the Runtime refuses one that starts a process), and TensorD takes a GPU out of service that another program
+# hold it (the Runtime refuses one that starts a process), and Engine takes a GPU out of service that another program
 # holds memory on when it starts, so the holder ends before each update's restart and starts again after it.
 hold() {
   local script
@@ -267,7 +267,7 @@ EOS
   [[ ${held:-x} =~ ^[0-9]+$ ]] || fail "$1: no holder: $(head -c 300 "$OUT/hold-$1-$2.txt")"
   say "$1: holder $((held >> 20)) MiB held, $((free >> 20)) MiB left free"
 }
-# ram <cell> <GiB|off>: a root shell's program holds the pod's host RAM but GiB, or ends. Free is what TensorD reads
+# ram <cell> <GiB|off>: a root shell's program holds the pod's host RAM but GiB, or ends. Free is what Engine reads
 # (platform contain/host_memory_linux.rs `available_outside`): MemAvailable, or less where a cgroup limit on the holder's
 # path (v1 or v2, any parent) leaves less room, inactive clean page cache counted free; the tightest is its bound. It
 # fills against the live reading until free is the target, then holds still through the cell, logging free every 10 s.
@@ -498,7 +498,7 @@ for k in "${names[@]}"; do
   if [ -n "$N" ]; then cozy run watch "$N" --once --json --full > "$OUT/$k.json" 2>/dev/null; cozy run watch "$N" --once -o "$OUT/$k.out" > /dev/null 2>&1; fi
   cd "$OUT" || fail "no $OUT"
   held "$k" after
-  cozy machine logs "$NAME" -n 0 > "$OUT/$k-tensord.log" 2>&1
+  cozy machine logs "$NAME" -n 0 > "$OUT/$k-engine.log" 2>&1
   st=$(jq -r '.status // "none"' "$OUT/$k.json" 2>/dev/null); st=${st:-none}
   MADE[$k]=$(ls "$OUT/$k.out"/* 2> /dev/null | grep -E '[.](png|webp|jpg|mp4)$' | sort | head -1)
   say "$k run ${N:-none} ${st:-none} (exit $code): $(summary "$k")"

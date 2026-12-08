@@ -26,7 +26,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::api::Api;
 
-/// A machine's install card for a release (TensorD's `published::Card`, its `release.json`).
+/// A machine's install card for a release (Engine's `published::Card`, its `release.json`).
 #[derive(Serialize, Deserialize)]
 struct Card {
     interface: Value,

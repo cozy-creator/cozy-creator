@@ -7,7 +7,7 @@
 # se-145, Paul 11-16: "can't we just have like a qwen 3.x package, and then its default is the newest qwen 3.x model we have?" "but the
 # user can override the checkpoint used? ideally use only abliterated checkpoints of it, not the original."
 # A dev home on this runner's RC cozy (pod-session `cozy`: a dev-build or rc-dev run of rc/<x>), its first-party packages from the
-# packages_refs checkout `tree`, as Paul's laptop runs them (xs-195). The rental moves to the RC's builds (its TensorD's GET /v1/gpus, its
+# packages_refs checkout `tree`, as Paul's laptop runs them (xs-195). The rental moves to the RC's builds (its engine's GET /v1/gpus, its
 # Runtime's vlm.TextBox) before anything runs on it, and is held there for the session.
 #   cli    `qwen3/write` by `cozy run --on` the rental, from the checkout, on each abliterated checkpoint in turn (`q38_27b`, its default,
 #          then `q36_35b`, `q36_27b`, `q35_9b`): asked about a photo (teapot.jpg) and a video (clip-1s-360p.mp4, a lighthouse at dusk)
@@ -122,7 +122,7 @@ done
 [ "$(jq -r '.rc.state // empty' "$OUT/show-rc.json")" = current ] || fail "$NAME isn't on the RC's builds in 15 min: $(jq -c .rc "$OUT/show-rc.json")"
 say "on the RC: $(jq -r '"cozy \(.status.version) · Runtime \(.status.runtime) · TensorFS \(.status.tensorfs) · " + ([.status.gpus[] | "GPU \(.index) \(.name) \(.memory_bytes / 1073741824 | floor) GiB"] | join(", "))' "$OUT/show-rc.json")"
 # Held there for the session, by an update naming its Runtime (cl-952's hold by hand): the dev home's RC follower moved it to each newer RC
-# build between renders, and each move restarted its TensorD, which built Qwen3.6 again, 4-7 min a render (43985932697, 43992085255).
+# build between renders, and each move restarted its engine, which built Qwen3.6 again, 4-7 min a render (43985932697, 43992085255).
 # The RC moving on meanwhile refuses the version (`rc_build_absent`): the follower moves it, and it's held there.
 for try in 1 2 3; do
   step "hold-$try" machine update "$NAME" --runtime "$(jq -r '.status.runtime' "$OUT/show-rc.json")" -y

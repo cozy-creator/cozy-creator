@@ -61,8 +61,8 @@ quote "$(param need_s 2100)" "$SKU" "$SKU"
 # whatever its cap (44431067473: the capped repeats on one pod were memo hits, and no verb or derived-state reset clears it), so
 # each cap gets a machine that has never served the request.
 order; order; ready 0; POD_OFF=$NAME RID_OFF=$RID; ready 1; POD_CAP=$NAME RID_CAP=$RID
-step update-off machine update "$POD_OFF" --tensord "$(command -v cozy)" --runtime "$W" --tensorfs "$TW" -y || fail "update $POD_OFF"
-step update-cap machine update "$POD_CAP" --tensord "$(command -v cozy)" --runtime "$W" --tensorfs "$TW" --gpu-memory-limit "$GCAP" -y ||
+step update-off machine update "$POD_OFF" --engine "$(command -v cozy)" --runtime "$W" --tensorfs "$TW" -y || fail "update $POD_OFF"
+step update-cap machine update "$POD_CAP" --engine "$(command -v cozy)" --runtime "$W" --tensorfs "$TW" --gpu-memory-limit "$GCAP" -y ||
   fail "update $POD_CAP"
 for p in "$POD_OFF" "$POD_CAP"; do
   t0=$SECONDS
@@ -90,7 +90,7 @@ run_cell() {
   row=$(python3 -I "$FIX/cellrow.py" "$LEDGER" "$OUT/records/$k.json" 2> /dev/null) || row='{}'
   line=$(LC_ALL=C grep -a -o -m1 -E 'h3 regenerate .*' "$OUT/records/$k.log")
   st=$(jq -r '.status // "none"' <<< "$row")
-  [ "$st" = completed ] || timeout 60 cozy machine logs "$pod" tensord -n 300 > "$OUT/records/$k-tensord.log" 2>&1
+  [ "$st" = completed ] || timeout 60 cozy machine logs "$pod" engine -n 300 > "$OUT/records/$k-engine.log" 2>&1
   [ "$(jq -r '.memoized' <<< "$row")" != true ] || { say "$k: answered from the call memo, not rendered"; st=memoized; }
   if [ "$st" = completed ] && ! jq -e --arg r "$WANT_RT" --arg f "$WANT_TFS" '.software | length > 0 and all(.[]; .[0] == $r and .[1] == $f)' <<< "$row" > /dev/null; then
     say "$k ran on $(jq -c .software <<< "$row"), not Runtime $WANT_RT TensorFS $WANT_TFS"; st=wrong-pair

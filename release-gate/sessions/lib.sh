@@ -58,7 +58,7 @@ wheel_from() {
 }
 # installs_together <label> <runtime wheel> <tensorfs wheel> [package dir]: on the runner, before anything is rented (the $0
 # pre-flight too), the two wheels resolve together as a pod's update installs them (`uv pip install --dry-run`), and stand in for
-# the package's lock by TensorD's rule (fixtures/ggml-decode/stands.py). cr-348's 44646440593 rented a 2x RTX 5090 for $0.435 to
+# the package's lock by Engine's rule (fixtures/ggml-decode/stands.py). cr-348's 44646440593 rented a 2x RTX 5090 for $0.435 to
 # learn its arm's Runtime and TensorFS "do not install together".
 STANDS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fixtures/ggml-decode/stands.py
 installs_together() {
@@ -205,7 +205,7 @@ floor() {
       END { if (last != "" && open && rate < f) { printf "%.1f MB/s, under the %s MB/s floor (%s)", rate, f, last; exit 0 } exit 1 }'
 }
 # heard SLOW|ended: whether a slow host can end now, and why (HEARD). The Hub learns a host is slow only from the pod's own
-# speed report, which TensorD sends once 1 GiB of weights has arrived (machine/speed.rs): a weights download in flight is
+# speed report, which Engine sends once 1 GiB of weights has arrived (machine/speed.rs): a weights download in flight is
 # let reach it (the guard still ends the pod at the cap); a slow upload with no report sent ends at once, unrecorded.
 heard() {
   local line

@@ -16,7 +16,7 @@ used, never times compared across pods.
 The measuring is the Runtime's own: `cozy_runtime.bench`, a built-in of the Runtime's App, which reaches its kernels as
 a model's call does (`attention.pinned`, then the kernel's backend call) and times each call with CUDA events. A
 package can't import the Runtime's internals (the package contract), so `drive/` is public API only: each cell calls the
-built-in with `call()`. The pod's clocks and throttling come from TensorD's NVML reads in each run's record. Q/K/V are
+built-in with `call()`. The pod's clocks and throttling come from Engine's NVML reads in each run's record. Q/K/V are
 synthetic (seeded random, outlier rows, block-routable for sparse kernels) until the corpus of captured activations
 exists.
 

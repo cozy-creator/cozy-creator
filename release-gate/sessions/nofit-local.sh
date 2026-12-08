@@ -1,7 +1,7 @@
 # nofit-local (cl-1123): a Qwen Image 2.1 box (the Hub package) put on a project's canvas on this runner's own machine, which has no
 # GPU, as the walkthrough did (44299692970: `local` took about 20 GiB nobody asked for). A page shows the project, which renders on
 # `local` alone (a computer with no rental). The box is added with no prompt, then a prompt mentioning a picture is typed, taken back
-# and typed again (the walkthrough's undo and redo). Evidence is the machine's own: `cozy model ls --on local`, its disk, TensorD's list
+# and typed again (the walkthrough's undo and redo). Evidence is the machine's own: `cozy model ls --on local`, its disk, Engine's list
 # items and what landed, and Calcifer's prediction lines, each with its time after the box was added. No rental.
 # Passes (want=nothing): local lists no item for the box, holds no model it didn't hold before, and landed no weights; Calcifer says
 # why the box isn't guessed. want=any judges nothing (the RC's build, before the fix).
@@ -11,7 +11,7 @@
 . "$(dirname "$0")/lib.sh"
 logs() {
   cozy machine logs local calcifer --lines 20000 > "$OUT/calcifer.log" 2>&1
-  cozy machine logs local tensord --since 2h -n 0 > "$OUT/tensord-local.log" 2>&1
+  cozy machine logs local engine --since 2h -n 0 > "$OUT/engine-local.log" 2>&1
   cozy machine logs local tensorfs --since 2h -n 0 > "$OUT/tensorfs-local.log" 2>&1
 }
 fail() { logs; say "FAIL: $*"; RC=1; exit 1; }
@@ -64,11 +64,11 @@ say "local after: $(grep -E '^disk (free|use)' "$OUT/local-after.txt" | tr -s ' 
 say "cozy model ls --on local, before:"; sed 's/^/  /' "$OUT/models-before.txt" | tee -a "$R"
 say "cozy model ls --on local, after:"; sed 's/^/  /' "$OUT/models-after.txt" | tee -a "$R"
 
-# What happened, by time after the box was added: Calcifer's prediction lines of this project and its lists to local; TensorD's list
-# items; and the weights local landed (TensorFS's lines in TensorD's log), summed.
-python3 -I - "$OUT/calcifer.log" "$OUT/tensord-local.log" "$OUT/marks.txt" "$RUN_PROJECT" <<'PY' | tee "$OUT/timeline.txt" | tee -a "$R"
+# What happened, by time after the box was added: Calcifer's prediction lines of this project and its lists to local; Engine's list
+# items; and the weights local landed (TensorFS's lines in Engine's log), summed.
+python3 -I - "$OUT/calcifer.log" "$OUT/engine-local.log" "$OUT/marks.txt" "$RUN_PROJECT" <<'PY' | tee "$OUT/timeline.txt" | tee -a "$R"
 import datetime, re, sys
-calcifer, tensord, marks, folder = sys.argv[1:5]
+calcifer, engine, marks, folder = sys.argv[1:5]
 def ms(stamp):
     try:
         return int(datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() * 1000)
@@ -83,19 +83,19 @@ def lines(path, keep):
             yield ms(stamp), re.sub(r"\x1b\[[0-9;]*m", "", line.split("  INFO ", 1)[-1].split("  WARN ", 1)[-1]).strip()
 said = sorted([(at, "mark: " + what) for at, what in marked]
               + list(lines(calcifer, lambda l: folder in l or "guess q on " in l or "lists put on local" in l or "lists to local" in l))
-              + [(at, "tensord: " + text) for at, text in lines(tensord, lambda l: "cozy:prepare" in l)])
+              + [(at, "engine: " + text) for at, text in lines(engine, lambda l: "cozy:prepare" in l)])
 for at, text in said[:120]:
     print(f"  +{at - added:>7} ms  {text[:420]}")
-landed = {m.group(1): int(m.group(2)) for at, line in lines(tensord, lambda l: "fetch::download: landed" in l)
+landed = {m.group(1): int(m.group(2)) for at, line in lines(engine, lambda l: "fetch::download: landed" in l)
           for m in [re.search(r"object=(\w+) bytes=(\d+)", line)] if m}
-items = sum(1 for _ in lines(tensord, lambda l: "cozy:prepare" in l))
-print(f"  local landed {len(landed)} objects, {sum(landed.values())} bytes, from the box's adding on; TensorD said {items} lines of list items")
+items = sum(1 for _ in lines(engine, lambda l: "cozy:prepare" in l))
+print(f"  local landed {len(landed)} objects, {sum(landed.values())} bytes, from the box's adding on; Engine said {items} lines of list items")
 PY
 
 [ "$WANT" = nothing ] || { say "DONE: want=any, nothing judged"; exit 0; }
 new=$(comm -13 <(awk 'NR > 1 {print $2}' "$OUT/models-before.txt" | sort) <(awk 'NR > 1 && $1 == "local" {print $2}' "$OUT/models-after.txt" | sort) | paste -sd ' ')
 [ -z "$new" ] || fail "local holds models it didn't before: $new"
 grep -q "local landed 0 objects" "$OUT/timeline.txt" || fail "local landed weights: $(grep 'local landed' "$OUT/timeline.txt")"
-grep -q "TensorD said 0 lines of list items" "$OUT/timeline.txt" || fail "local was told of a list item: $(grep 'TensorD said' "$OUT/timeline.txt")"
+grep -q "Engine said 0 lines of list items" "$OUT/timeline.txt" || fail "local was told of a list item: $(grep 'Engine said' "$OUT/timeline.txt")"
 grep -q "q isn't guessed: this computer has no GPU" "$OUT/calcifer.log" || fail "Calcifer didn't say why q isn't guessed"
 say "PASS: local was told of nothing, landed nothing and holds no new model; Calcifer: $(grep -o "q isn't guessed: [^\"]*" "$OUT/calcifer.log" | head -1)"

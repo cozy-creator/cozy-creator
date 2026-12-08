@@ -328,7 +328,7 @@ fn lora_slot(slot: &Slot) -> bool {
 }
 
 /// A call's main model: its first constructed slot that loads with the call, which `--lane`
-/// names (TensorD's `main_model`).
+/// names (Engine's `main_model`).
 fn main_slot<'s>(mut slots: impl Iterator<Item = &'s Slot>) -> Option<&'s Slot> {
     slots.find(|s| !s.weights && !s.on_demand)
 }

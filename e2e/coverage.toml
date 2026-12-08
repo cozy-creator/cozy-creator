@@ -73,7 +73,7 @@ test = "pr: machine logs, the machine's and Calcifer's"
 test = "pr: candidates"
 "--runtime" = "pr: candidates"
 "--tensorfs" = "pr: candidates"
-"--tensord" = "pr: candidates"
+"--engine" = "pr: candidates"
 "--gpu-memory-limit" = "gate: stress, the 8/6/3 GiB caps"
 "--mode" = "gate: cli cells, shared then dedicated, each as machine show says it (sessions vram-yield and retained-pressure set shared mode with it)"
 ["machine add"]
@@ -103,7 +103,7 @@ test = "pr: packages"
 "--offset" = "pr: packages"
 "--on" = "pr: packages"
 ["package install"]
-test = "pr: packages (gate: tensord unversioned-installed, an installed package moved to its newest)"
+test = "pr: packages (gate: engine unversioned-installed, an installed package moved to its newest)"
 "--on" = "pr: packages"
 ["package uninstall"]
 test = "pr: packages"

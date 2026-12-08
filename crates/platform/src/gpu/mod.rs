@@ -174,7 +174,7 @@ fn apple() -> Option<Vec<Gpu>> {
     None
 }
 
-/// One GPU opened for repeated reads (TensorD's memory sampler reads it every second). Shares
+/// One GPU opened for repeated reads (Engine's memory sampler reads it every second). Shares
 /// the process-wide NVML handle.
 pub struct Device {
     nvml: &'static Nvml,

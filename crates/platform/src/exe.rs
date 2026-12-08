@@ -1,6 +1,6 @@
 //! This running program as a file (cl-981). An update renames a new `cozy` over the one a process started from, which keeps
 //! running: `current_exe()` then names `<path> (deleted)` on Linux and the newer build elsewhere. A process that starts itself
-//! again (Calcifer's filesystem supervisor, TensorD's re-exec) or reads its own bytes goes through [`running`].
+//! again (Calcifer's filesystem supervisor, Engine's re-exec) or reads its own bytes goes through [`running`].
 use crate::{Error, Result, durable::FileId};
 use std::{
     path::{Path, PathBuf},

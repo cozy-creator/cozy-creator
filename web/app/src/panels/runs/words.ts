@@ -53,7 +53,7 @@ const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 /** What a count counts, as `stages.json` names it: steps only where a stage denoises. */
 export type Counts = "step" | "frame" | "token" | "bytes" | "item"
 
-/** One entry of `stages.json`: a stage (or a scope of one) as the Runtime, a package, TensorD or Calcifer names it, how the page says it,
+/** One entry of `stages.json`: a stage (or a scope of one) as the Runtime, a package, the engine or Calcifer names it, how the page says it,
  *  the phase of the job it is, and what a count under it counts. */
 interface Entry {
   match: string

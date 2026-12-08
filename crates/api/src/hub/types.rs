@@ -981,8 +981,9 @@ pub struct ReportedModel {
 pub struct ReportedSoftware {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub cozy: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub tensord: String,
+    /// External TensorHub `/v1/reports` JSON key (kept on the wire until Hub renames `ReportedSoftware`).
+    #[serde(rename = "tensord", skip_serializing_if = "String::is_empty")]
+    pub engine: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub runtime: String,
     #[serde(skip_serializing_if = "String::is_empty")]

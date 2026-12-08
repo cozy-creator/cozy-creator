@@ -56,7 +56,7 @@ def models(root: Path, store: Path) -> dict[str, Path | str]:
          vlm)
     _shared.qwen_processor(vlm)
     # Two checkpoints, as Bria's two releases are: the same tiny weights (their cells' references stand), each config naming
-    # its own release, so a machine tells the slots apart (TensorD's need for one is never the other's).
+    # its own release, so a machine tells the slots apart (Engine's need for one is never the other's).
     shutil.copytree(vlm, edit_vlm)
     for folder, name in ((vlm, VLM), (edit_vlm, EDIT_VLM)):
         config = json.loads((folder / "config.json").read_text())

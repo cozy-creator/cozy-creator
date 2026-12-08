@@ -1,4 +1,4 @@
-//! `needs-answers <interface.json> <function>`, a request on stdin: what the function's `needs` rules say of it, as TensorD
+//! `needs-answers <interface.json> <function>`, a request on stdin: what the function's `needs` rules say of it, as Engine
 //! answers them for a call (cl-1103): `{"needed": [...], "unneeded": [...], "unanswered": [[name, why], ...]}`. The cpu suite
 //! holds each call and on-demand read of a cell to it (e2e/cpu/drive.py).
 use std::io::Read as _;

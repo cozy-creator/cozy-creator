@@ -1002,7 +1002,7 @@ pub(crate) fn keep_left_on_local(root: &FsPath, calcifer: &FsPath) -> Result<Opt
     let folder = Folder::at(&physical);
     let Ok(lock) = folder.lock() else { return Ok(None) };
     let store = crate::runs::files::store().map_err(|_| "this computer's file store can't be opened")?;
-    // The project's own machine store, looked at by path only: opening it could write its layout under a running TensorD.
+    // The project's own machine store, looked at by path only: opening it could write its layout under a running Engine.
     let own = physical.join(".vault-machine").join("objects").join("blobs");
     let record = crate::old_outputs::kept_path(calcifer, root).with_extension("release");
     let mut nonce = [0u8; 8];

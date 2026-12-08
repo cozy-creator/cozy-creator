@@ -9,10 +9,10 @@
 #   logits   every lane but the reference against it on fixed text (the `logits` drive): top-1 agreement and
 #            KL(reference || lane) per position.
 # Then `capped` (label=limit): that lane's `qwen3/ask` with the GPU memory limited, so its weights stream and its token
-# table gathers its rows on the host (cr-332), 64 tokens. Last, with TensorD restarted and the GPU free, stock llama.cpp
+# table gathers its rows on the host (cr-332), 64 tokens. Last, with Engine restarted and the GPU free, stock llama.cpp
 # (`llama`, its CUDA release build, unpatched, a measuring harness only) decodes the drive's prompt from `gguf`
 # ("<hf repo> <file>") plain and with MTP (fixtures/ggml-decode/llama.sh).
-# The pod runs this session's cozy as its TensorD and the candidate TensorFS and Runtime (wheel sources as lib.sh `wheel_from`
+# The pod runs this session's cozy as its engine and the candidate TensorFS and Runtime (wheel sources as lib.sh `wheel_from`
 # takes; the Runtime a native dev build carrying `_ggml`). A lane that fails is reported and the rest still run; the session
 # fails at its end if any did.
 # params: tree (required), lanes (required), tensorfs, runtime (required), capped (q8_0=6GiB; "" for none),
@@ -40,7 +40,7 @@ RENT_ARGS=--ssh
 pick_offer
 quote "$(param seconds 3600)"
 offer_rent
-step tensord machine update "$NAME" --tensord "$(command -v cozy)" -y || fail "the pod's TensorD"
+step engine machine update "$NAME" --engine "$(command -v cozy)" -y || fail "the pod's Engine"
 step candidate machine update "$NAME" --tensorfs "$TENSORFS" --runtime "$RUNTIME" -y || fail "the pod's TensorFS and Runtime"
 cozy machine show "$NAME" --json > "$OUT/show.json" 2>&1
 say "on: $(jq -r '"cozy \(.status.version) · Runtime \(.status.runtime) · TensorFS \(.status.tensorfs) · " + ([.status.gpus[] | .name] | join(", "))' "$OUT/show.json")"
@@ -50,11 +50,11 @@ there() { timeout "${2:-600}" cozy machine ssh "$NAME" -- "$1"; }
 record() { local n; n=$(runno "$1"); [ -n "$n" ] && (cd "$RUN_PROJECT" && cozy --json --full run watch "$n" --once) > "$OUT/$1.json" 2> /dev/null; }
 STORY='Write a long, detailed story about a lighthouse keeper who finds a message in a bottle. Keep writing until you are stopped.'
 FAILED=()
-# fresh <step>: TensorD drained and restarted (a settings-only update), so no executor of another package holds a model on
+# fresh <step>: Engine drained and restarted (a settings-only update), so no executor of another package holds a model on
 # the GPU while this one measures (each package runs in its own executor: 44290207312's qwen3 runs fell to Transformers'
 # loop beside the drive's resident lane).
-fresh() { step "fresh-$1" machine update "$NAME" --gpu-memory-limit off -y > /dev/null || fail "restart TensorD before $1"; }
-# ran <step>: the step's run used this machine's candidate Runtime and TensorFS, not its lock's pair (TensorD says so when
+fresh() { step "fresh-$1" machine update "$NAME" --gpu-memory-limit off -y > /dev/null || fail "restart Engine before $1"; }
+# ran <step>: the step's run used this machine's candidate Runtime and TensorFS, not its lock's pair (Engine says so when
 # it falls back); else the session ends here, before it spends the pod on runs that measure the wrong wheels.
 ran() {
   ! grep -qE "it runs on (that series|that|its lock's)|wheel carries no kernels" "$OUT/$1.txt" ||
@@ -108,8 +108,8 @@ if [ -n "$CAPPED" ]; then
     say "FAILED: $label at $limit (its step's output above)"; FAILED+=("capped-$label")
   fi
 fi
-# A settings-only update drains and restarts TensorD: its executors let the GPU go before llama.cpp starts.
-step uncap machine update "$NAME" --gpu-memory-limit off -y || fail "restart TensorD"
+# A settings-only update drains and restarts Engine: its executors let the GPU go before llama.cpp starts.
+step uncap machine update "$NAME" --gpu-memory-limit off -y || fail "restart Engine"
 
 if [ -n "$LLAMA" ]; then
   read -r hf file <<<"$GGUF"

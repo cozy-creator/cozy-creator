@@ -4,7 +4,7 @@ Every release candidate runs the same cells on the same GPU types, and each is h
 and to ComfyUI's. A cell passes only when its output is right as well as fast.
 
 ```
-release-gate/bench.sh --comfyui --runtime F --tensorfs F --tensord F --packages DIR [--groups rtx-4090x1] [--out DIR]
+release-gate/bench.sh --comfyui --runtime F --tensorfs F --engine F --packages DIR [--groups rtx-4090x1] [--out DIR]
 release-gate/bench.py table <gate dir>... [--comfyui FILE]  # again, from the gate dirs
 release-gate/bench.py versus <gate dir>...                 # Cozy against ComfyUI on the same pods, H3 by stage
 release-gate/bench.py baseline <version> <gate dir>... --comfyui-out FILE   # after a release
@@ -19,7 +19,7 @@ release-gate/bench.py baseline <version> <gate dir>... --comfyui-out FILE   # af
 - `calibrate/`: a reference workload and the pod's facts, before and after the cells: fixed GEMM, attention and convolution,
   the host-to-device copy, a cold disk read, and the host CPU (single-thread Python, 10k tiny kernel launches, a CLIP-style
   tokenize, and its executor's own fork and CUDA init; CPU model, cores, quota), all within the package contract; the GPU's
-  clock and temperature from TensorD's reads of that call, its name, driver, PCIe link and power limit from `pod.sh gpu`. Eager steps
+  clock and temperature from Engine's reads of that call, its name, driver, PCIe link and power limit from `pod.sh gpu`. Eager steps
   are host-bound: a 2-4x slower host CPU (euclase, 11-10) stepped SDXL at 193 ms against 120 on a normal GPU. A pod more
   than 12% off its GPU type's stored kernels (35% copy, 60% disk, 50% CPU probes, 75% fork), or over the CPU ceilings
   (executor fork 220 ms, CUDA init 1.3 s and 0.4 s more a GPU), is ended and replaced before any cell, twice; the third host

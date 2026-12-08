@@ -66,7 +66,7 @@ first_file, again_file, marker, first_id, again_id, judged = sys.argv[1:7]
 allowed = {
     None: {"function", "release", "lane", "models", "software", "os", "os_release", "host_memory_gib", "gpu", "width", "size", "timing",
            "memory", "kernels", "outcome", "error_code", "failure", "warnings", "slow"},
-    "software": {"cozy", "tensord", "runtime", "tensorfs", "torch"},
+    "software": {"cozy", "engine", "runtime", "tensorfs", "torch"},
     "gpu": {"name", "count", "memory_gib", "limit_gib", "driver", "family"},
     "size": {"megapixels", "width", "height", "frames", "steps", "tokens", "seconds", "refs"},
     "timing": {"total_ms", "lead_ms", "load_ms", "steps", "step1_ms", "steady_ms", "warm", "peak_vram_gib"},

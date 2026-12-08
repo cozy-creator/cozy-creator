@@ -163,9 +163,9 @@ kill "$index"
 broken_answers() {
 step "a machine that fails when asked about a run for 150 s (cl-810)"
 local journal said='' since=0 status
-# One TensorD journal for every project's runs (cl-984).
-journal=$(find ~/.cozy -name executions.sqlite3 -path '*tensord*' 2> /dev/null | head -1)
-[ -n "$journal" ] || { check "broken: no TensorD journal under ~/.cozy"; return; }
+# One Engine journal for every project's runs (cl-984).
+journal=$(find ~/.cozy -name executions.sqlite3 -path '*engine*' 2> /dev/null | head -1)
+[ -n "$journal" ] || { check "broken: no Engine journal under ~/.cozy"; return; }
 journal_table() { python3 -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1], timeout=60); c.execute(f"ALTER TABLE {sys.argv[2]} RENAME TO {sys.argv[3]}"); c.commit()' "$journal" "$1" "$2"; }
 launch broken silent seconds:=10 || return 0
 journal_table run_measurements run_measurements_away || { check "broken: the journal's table couldn't be moved"; return; }
@@ -189,7 +189,7 @@ J '.status == "completed"' "$OUT/broken.show.json" || check "broken: run $n is $
 
 # cl-1202, the coordinator (11-17): "a big download on Paul's laptop could still freeze status reads behind a synced commit. Status
 # reads (and anything else that only reads) must not take the journal's writer lock ... so a slow commit delays only other writers."
-# A durable disk, where TensorD's journal commits with a full flush: during a 3 GB write burst beside it, a run writes a log line
+# A durable disk, where Engine's journal commits with a full flush: during a 3 GB write burst beside it, a run writes a log line
 # every 50 ms, each a commit, and each flush of the journal waits 3 s more (slow-sync.c, as behind a busy disk's writeback).
 # `cozy machine show local` answers within 1 s every time; before the fix a read waited out the commit going on, up to 3 s.
 answers_while_committing() {

@@ -41,7 +41,7 @@ seams = ["seams-core", "gpu"]
 allocator = ["seams-core", "dep:libmimalloc-sys"]
 # Fetched archives: a cozy release verified (`release`) and members unpacked (`tools::unpack`).
 fetch = ["seams-core", "dep:flate2", "dep:serde_json", "dep:sigstore-verify", "dep:tar", "dep:zip"]
-# A SQLite store's WAL emptied once rows go (`durable::wal`): TensorD's journal and Calcifer's state.db.
+# A SQLite store's WAL emptied once rows go (`durable::wal`): Engine's journal and Calcifer's state.db.
 sqlite = ["seams-core", "dep:rusqlite"]
 
 [target.'cfg(unix)'.dependencies]

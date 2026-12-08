@@ -5,7 +5,7 @@
 # (÷ pinned H2D GB/s), the larger; from RAM, the PCIe part alone. Both speeds are the pod's own, varena's `ceiling` in each run's
 # record. A model paged on its card (H3 on a 24 GB card) streams its other blocks during steps: step time, not load.
 # Per arm (its `cozy machine update`), per model: a warm-up run (downloads, installs, kernels; never judged), then `repeats`
-# rounds of `conditions`, each on a fresh executor (TensorD restarted: `cozy machine update --gpu-memory-limit off`):
+# rounds of `conditions`, each on a fresh executor (Engine restarted: `cozy machine update --gpu-memory-limit off`):
 #   cold  its derived pages' records (LoRA bakes), stage memos and learned peaks removed and the page cache dropped: a
 #         first load
 #   ram   an immediate repeat: the page cache and the bakes the run before persisted are kept
@@ -15,7 +15,7 @@
 # environments' page cache stay (the warm-up built and read them); the drop is the store's, derived pages' objects included.
 # Every number is from the run's own record (stages, legs, varena's fill trace and bakes): fixtures/cold-load/table.py (its
 # header defines each) makes table.txt, and makes it again from a downloaded artifact. A run of another client's on the pod
-# (cl-1316: TensorD's log names it) voids the cells it overlapped: strays.json, and their rows say so.
+# (cl-1316: Engine's log names it) voids the cells it overlapped: strays.json, and their rows say so.
 # params:
 #   tree        the packages_refs checkout the models run from (required)
 #   models      names or objects, run in order (default ["h3", "qwen-image-2"]):
@@ -28,7 +28,7 @@
 #   repeats     rounds (default 2)
 #   hot         true: each model's `hot` run (default false)
 #   update      `cozy machine update` flags every arm starts from, each with its value: `self` (this session's cozy, for
-#               --tensord), an https URL (a wheel, or a cozy binary), `artifact:<run id>/<name>` (a cozy-creator run's wheel),
+#               --engine), an https URL (a wheel, or a cozy binary), `artifact:<run id>/<name>` (a cozy-creator run's wheel),
 #               a cozy-runtime dev-build run id (--runtime), else as given ([]: the image's)
 #   arms        [{"name", "update": [flags over `update`]}], run in order (default [{"name": "rc"}]): A B B A is four
 #   need_s      seconds the cap must buy (default 9000)
@@ -124,7 +124,7 @@ arm() {
   WANT=$(software)
   say "arm $1: $(cozy machine show "$NAME" --json | jq -r '"cozy \(.status.version) · Runtime \(.status.runtime) · TensorFS \(.status.tensorfs) · \(.status.gpus[0].name)"')"
 }
-# fresh <label>: TensorD restarted, no executor kept; a pod moved off the arm's software is updated again, twice at most.
+# fresh <label>: Engine restarted, no executor kept; a pod moved off the arm's software is updated again, twice at most.
 fresh() {
   local t v
   step "restart-$1" machine update "$NAME" --gpu-memory-limit off -y || fail "$1: the restart"
@@ -205,18 +205,18 @@ done
 kill $BG 2> /dev/null; BG=''
 
 LOGGED=true
-cozy machine logs "$NAME" --lines 0 --since "$(( ($(date +%s) - $(jq -r .at_ms "$OUT/census-start.json") / 1000) / 60 + 10 ))m" > "$OUT/tensord.log" 2>&1 ||
-  { LOGGED=false; say "the pod's TensorD log wasn't read"; }
+cozy machine logs "$NAME" --lines 0 --since "$(( ($(date +%s) - $(jq -r .at_ms "$OUT/census-start.json") / 1000) / 60 + 10 ))m" > "$OUT/engine.log" 2>&1 ||
+  { LOGGED=false; say "the pod's Engine log wasn't read"; }
 (cd "$RUN_PROJECT" && cozy --json run ls --all --on "$NAME" --limit 0) > "$OUT/runs.json" 2>&1
 cozy model ls --on "$NAME" --json --full > "$OUT/models.json" 2>&1
-# Strays (cl-1316): every run TensorD's log names in a cell's span that isn't this session's.
+# Strays (cl-1316): every run Engine's log names in a cell's span that isn't this session's.
 python3 -I - "$OUT" "$LOGGED" <<'PY' | tee -a "$R"
 import json, os, re, sys
 from datetime import datetime
 d = sys.argv[1]
 if sys.argv[2] != "true":
     json.dump({}, open(os.path.join(d, "strays.json"), "w"))
-    print("strays: unknown, the pod's TensorD log wasn't read")
+    print("strays: unknown, the pod's Engine log wasn't read")
     sys.exit(0)
 mine = set()
 for line in open(os.path.join(d, "runs.json"), errors="replace"):
@@ -232,7 +232,7 @@ for c in cells:
     mine.add(str(r.get("id")))
     spans[c[0]] = (r.get("created_at_ms") or 0, r.get("settled_at_ms") or 0)
 seen = []
-for line in open(os.path.join(d, "tensord.log"), errors="replace"):
+for line in open(os.path.join(d, "engine.log"), errors="replace"):
     if "update run-" in line:
         continue
     ids = set(re.findall(r"run-[0-9a-f]{24}", line)) - mine

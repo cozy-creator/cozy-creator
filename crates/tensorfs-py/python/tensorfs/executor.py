@@ -1,5 +1,5 @@
-"""The TensorD ↔ executor seam's types, compiled from `executor_api` (`tensorfs._ext.executor`)
-and typed in `executor.pyi`. The Runtime reads TensorD's commands and answers and writes its
+"""The engine ↔ executor seam's types, compiled from `executor_api` (`tensorfs._ext.executor`)
+and typed in `executor.pyi`. The Runtime reads Engine's commands and answers and writes its
 requests through these: an unknown field is ignored, a missing one takes its default, a needed one
 raises `Malformed` (or ValueError, building one)."""
 
@@ -46,9 +46,9 @@ from ._ext.executor import (
     decode_command,
 )
 
-#: Any command TensorD sends.
+#: Any command Engine sends.
 Command = Hello | Start | Load | PrepareRequest | Cancel | Invoke | Map | Fork | Release
-#: Any request an executor makes of TensorD.
+#: Any request an executor makes of Engine.
 Request = (
     ChildEvents
     | ChildCall

@@ -99,10 +99,10 @@ impl Machines {
         matches!(tokio::time::timeout(ASK_WITHIN, link.status()).await, Ok(Ok(_)))
     }
 
-    /// What a lock that couldn't reach `local` ends of the project's processes there (cl-1064): those TensorD started with its view's
+    /// What a lock that couldn't reach `local` ends of the project's processes there (cl-1064): those Engine started with its view's
     /// interpreter, which hold its decrypted bytes in memory while local hangs, by the births it kept for the project's `generation` at
     /// `view`. Each is opened exactly (a reused pid is never touched) and ended through that handle; its tree goes with it only when
-    /// the tree read now is rooted at that same birth. With no births kept (a TensorD older than this), nothing is ended here: the
+    /// the tree read now is rooted at that same birth. With no births kept (an engine older than this), nothing is ended here: the
     /// clean-up stays owed, as for any lock local didn't answer. How many it ended, and the lock's words for it (none for none).
     pub(crate) fn end_executors(&self, project_id: &str, generation: u64, view: &Path) -> (u32, String) {
         use sha2::Digest as _;

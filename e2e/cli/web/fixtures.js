@@ -111,7 +111,7 @@ class CalciferControl {
     this.kept = readFileSync(this.config, 'utf8');
     this.suite = need('COZY_HUB_URL');
     this.on = this.suite;
-    // This computer's machine (TensorD, `cozy machine serve`): its lock record says its pid.
+    // This computer's machine (Engine, `cozy machine serve`): its lock record says its pid.
     this.machine = join(homedir(), '.cozy', 'machine', 'var', 'lib', 'cozy', 'machine', 'agent.lock.holder');
   }
 

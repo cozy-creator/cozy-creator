@@ -25,7 +25,7 @@ nvml-wrapper-sys = { workspace = true, optional = true }
 
 [features]
 # CUDA VMM paging is enabled by default for direct `varena` builds; CPU-only control-plane crates
-# (`tensord`, `tensorfs`, `calcifer`) use `default-features = false` for pure-CPU `varena::ledger`.
+# (`engine`, `tensorfs`, `calcifer`) use `default-features = false` for pure-CPU `varena::ledger`.
 # one_process/1: ordinary same-process TLS threads; shared-VM child allocator use is unsupported.
 default = ["cuda", "kernel-fork-guard"]
 cuda = ["dep:libloading", "dep:thiserror", "dep:nvml-wrapper", "dep:nvml-wrapper-sys"]

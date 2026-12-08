@@ -1,6 +1,6 @@
 [package]
 name = "needs"
-description = "Which of a function's models a request needs: the CEL rules of its package's interface, checked and evaluated the same by Calcifer and TensorD"
+description = "Which of a function's models a request needs: the CEL rules of its package's interface, checked and evaluated the same by Calcifer and Engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

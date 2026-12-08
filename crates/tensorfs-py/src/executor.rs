@@ -1,5 +1,5 @@
-//! `tensorfs.executor`: the TensorD ↔ executor seam's types (`executor_api`) as Python
-//! classes: TensorD's commands and answers, decoded by serde here, and the executor's requests,
+//! `tensorfs.executor`: the engine ↔ executor seam's types (`executor_api`) as Python
+//! classes: Engine's commands and answers, decoded by serde here, and the executor's requests,
 //! built and written by serde here. The Runtime keeps no copy of them: an unknown field is
 //! ignored, a missing one takes its default, a needed one fails by its path.
 use executor_api::{
@@ -26,7 +26,7 @@ fn decode<T: serde::de::DeserializeOwned>(data: &[u8]) -> PyResult<T> {
     serde_path_to_error::deserialize(&mut reader).map_err(|e| Malformed::new_err(e.to_string()))
 }
 
-/// One command TensorD sent, as its class (`Start`, `Load`, ...).
+/// One command Engine sent, as its class (`Start`, `Load`, ...).
 #[pyfunction]
 fn decode_command(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> {
     match Command::decode(data).map_err(Malformed::new_err)? {
@@ -43,7 +43,7 @@ fn decode_command(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> {
     }
 }
 
-/// TensorD's answer to one of the executor's requests.
+/// Engine's answer to one of the executor's requests.
 #[pyfunction]
 fn decode_answer(data: &[u8]) -> PyResult<Answer> {
     decode(data)

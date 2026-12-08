@@ -3,7 +3,7 @@
   trapfs.py <backing dir> <mount point> <trap file>
 
 The trap file says what goes unanswered until it is emptied: pids, every FLUSH from those processes' threads (an exit closes its
-files there, so its last thread sits in the kernel, as muromisan's TensorD sat in the NVIDIA driver); `<pid>:<seconds>`, the same for
+files there, so its last thread sits in the kernel, as muromisan's Engine sat in the NVIDIA driver); `<pid>:<seconds>`, the same for
 that long (a slow exit); `writes`, every WRITE (a process logging there hangs as on a network filesystem that stopped). Everything
 else is answered at once. No request is held past MAX_HOLD, so a cell that dies midway leaves nothing waiting for good.
 """

@@ -42,7 +42,7 @@ function Update({ machine }: { machine: Machine }) {
   const ask = useAsk()
   const [runtime, setRuntime] = useState("")
   const [tensorfs, setTensorfs] = useState("")
-  const [tensord, setTensord] = useState("")
+  const [engine, setEngine] = useState("")
   const [said, setSaid] = useState("")
   const asked = useRef<{ body: string; key: string } | null>(null)
 
@@ -51,7 +51,7 @@ function Update({ machine }: { machine: Machine }) {
     const body: MachineUpdate = {}
     if (runtime.trim()) body.runtime = { version: runtime.trim() }
     if (tensorfs.trim()) body.tensorfs = { version: tensorfs.trim() }
-    if (tensord.trim()) body.tensord = { version: tensord.trim() }
+    if (engine.trim()) body.engine = { version: engine.trim() }
     const text = JSON.stringify(body)
     if (asked.current?.body !== text) asked.current = { body: text, key: `update-${crypto.randomUUID()}` }
     const { key } = asked.current
@@ -79,15 +79,15 @@ function Update({ machine }: { machine: Machine }) {
         </label>
         <label>
           Cozy
-          <input className="field" spellCheck={false} placeholder={status?.version || "The Hub's recommended version"} value={tensord} onChange={(event) => setTensord(event.target.value)} />
+          <input className="field" spellCheck={false} placeholder={status?.version || "The Hub's recommended version"} value={engine} onChange={(event) => setEngine(event.target.value)} />
         </label>
         <div className="row end">
           <button type="submit" className="tb" disabled={ask.busy}>
-            {runtime || tensorfs || tensord ? "Update" : "Update to the recommended versions"}
+            {runtime || tensorfs || engine ? "Update" : "Update to the recommended versions"}
           </button>
         </div>
       </form>
-      {machine.kind === "local" && tensord.trim() && <p className="muted">Cozy switches to that version the next time you use it from a terminal.</p>}
+      {machine.kind === "local" && engine.trim() && <p className="muted">Cozy switches to that version the next time you use it from a terminal.</p>}
       {said && <p className="muted">{said}</p>}
       <Failure error={ask.error} lead="Couldn't update this machine" />
     </details>

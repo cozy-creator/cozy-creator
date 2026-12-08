@@ -390,7 +390,7 @@ if renting:
           said_how + f"; its run waited for {fmt(needs1 / MIB if needs1 is not None else None, ' MiB')} of weights"
           + (f", its stream said {request1.dl_bytes / GB:.1f} GB downloading" if request1 and request1.dl_bytes else '') + ('; it installed' if installed1 else '; no install'))
 
-# ---- Lean, per machine: what landed (TensorD's `landed` lines), what it holds, what its runs loaded.
+# ---- Lean, per machine: what landed (Engine's `landed` lines), what it holds, what its runs loaded.
 held_rows: list[Held] = []
 for label, m in sorted(machines.items()):
     if not m.name:
@@ -399,7 +399,7 @@ for label, m in sorted(machines.items()):
     status, rental = obj(show.get('status')), obj(show.get('rental'))
     log = ''
     try:
-        with open(os.path.join(FLOW, 'machines', f'{label}-tensord.log'), errors='replace') as f:
+        with open(os.path.join(FLOW, 'machines', f'{label}-engine.log'), errors='replace') as f:
             log = f.read()
     except OSError:
         pass
@@ -439,7 +439,7 @@ for label, m in sorted(machines.items()):
              + (f" ({text(status.get('commit'))[:8]})" if status.get('commit') else ''))
     held_rows.append(h)
     if not landed:
-        check(f'{label} fetched nothing twice', None, 'no TensorD log of its downloads read')
+        check(f'{label} fetched nothing twice', None, 'no Engine log of its downloads read')
     else:
         check(f'{label} fetched nothing twice', not twice, ', '.join(f"{o[:19]} {len(v)}x {max(v) / MIB:.0f} MiB" for o, v in twice.items()) or f"{len(landed)} objects, {fetched / GB:.1f} GB")
     ran_here = [r for r in rows if r.label == label and r.record]

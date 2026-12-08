@@ -1,16 +1,16 @@
 # control-plane (cl-1202; the coordinator, 11-18: a status read is a read and writes nothing to the store; no whole-filesystem flush
 # under a store lock; reclaim measures an environment once, on events). One rental, two arms on the same pod, each the same Qwen
 # Image box guessed and rendered while its ~20 GB of weights download as fast as the pod's link takes them: `fix` on the session's
-# TensorD first (it also installs the package), then `base` on `base_cozy`'s, its weights uninstalled between. Per arm:
+# Engine first (it also installs the package), then `base` on `base_cozy`'s, its weights uninstalled between. Per arm:
 #   answers  the longest gap between the status reads each second (each `machine show` waits on the pod's Status), the slowest list
 #            put as Calcifer timed it, and the render's acceptance after its run was made;
-#   threads  the pod's TensorD threads each 0.25 s (tensord-threads.py over SSH): the time they spent in `syncfs`
+#   threads  the pod's Engine threads each 0.25 s (engine-threads.py over SSH): the time they spent in `syncfs`
 #            (`wb_wait_for_completion`) and waiting on a file lock (`locks_lock_inode_wait`), and `machine-reclaim`'s CPU.
 # The fix arm passes when no status read waited past 3 s, no list put past 2 s, its render was accepted within 5 s and no thread
 # was in `syncfs`. The base arm is said, not judged.
 # params:
 #   tree       the packages_refs checkout the packages run from (required: -f packages_refs=pk=rc/<x>, tree pk)
-#   base_cozy  the dev-build run whose cozy is the base TensorD (required)
+#   base_cozy  the dev-build run whose cozy is the base Engine (required)
 #   seconds    what the cap must buy (default 900)
 . "$(dirname "$0")/lib.sh"
 TREE=$(param tree '') BASE_RUN=$(param base_cozy '') BEGAN=$(date +%s)
@@ -33,7 +33,7 @@ awk -v source="$SOURCE" '
   /^(diagnostics|packages) *=/ { next } { print } /^\[calcifer\]/ { ours() } END { if (!put) { printf "\n[calcifer]\n"; ours() } }' \
   "$cfg" > "$cfg.next" && mv "$cfg.next" "$cfg" || fail "[calcifer] not written"
 cozy restart > "$OUT/restart.txt" 2>&1 || fail "cozy restart: $(tail -c 300 "$OUT/restart.txt")"
-say "a dev home on cozy $V (fix) and base TensorD $BV, its packages from $TREE $(git -C "$SOURCE" rev-parse --short HEAD 2> /dev/null)"
+say "a dev home on cozy $V (fix) and base Engine $BV, its packages from $TREE $(git -C "$SOURCE" rev-parse --short HEAD 2> /dev/null)"
 qwen() { jq -nc --argjson seed "$1" '{instructions: "a red lighthouse on a cliff at dusk, waves below, photo", turbo: true,
   prompt_upsampling: false, megapixels: 1, aspect_ratio: "1:1", seed: $seed}'; }
 run_page add pier --tool qwen-image-2/image --fields "$(qwen 7)" > "$OUT/box-pier.json" 2>&1 || fail "the Qwen box: $(tail -c 300 "$OUT/box-pier.json")"
@@ -54,11 +54,11 @@ pod() { cozy machine ssh "$NAME" -- "$*" < /dev/null 2>> "$OUT/ssh.err"; }
       jq -c '{version: .status.version, ahead: [.status.ahead[]? | {id, state, stage: .readiness.stage}]}' 2> /dev/null || echo null)" >> "$OUT/status.ndjson"
     sleep 1
   done ) & BG=$!
-pod "mkdir -p /root/cl1202 && echo $(base64 -w0 "$(dirname "$0")/tensord-threads.py") | base64 -d > /root/cl1202/threads.py &&
+pod "mkdir -p /root/cl1202 && echo $(base64 -w0 "$(dirname "$0")/engine-threads.py") | base64 -d > /root/cl1202/threads.py &&
   (setsid nohup python3 /root/cl1202/threads.py 1500 /root/cl1202/out < /dev/null > /root/cl1202/sampler.log 2>&1 &
    echo \$! > /root/cl1202/pid)" || fail "the sampler didn't start on $NAME"
 
-# arm <label> <cozy binary> <seed> [fresh]: the pod on that TensorD (its executors end with the one before), with `fresh` the
+# arm <label> <cozy binary> <seed> [fresh]: the pod on that Engine (its executors end with the one before), with `fresh` the
 # models it holds uninstalled so the arm downloads them again; Calcifer started again and the box shown with a new seed; its render
 # asked the moment the pod lists its guess, and followed to its end.
 SHOWN=''
@@ -68,9 +68,9 @@ arm() {
   # No page shows the project meanwhile, so no guess loads a model the uninstall below takes.
   [ -z "$SHOWN" ] || { kill "$SHOWN" 2> /dev/null; cozy restart > "$OUT/restart-off-$label.txt" 2>&1; }
   if [ "$(cozy machine show "$NAME" --json | jq -r .status.version)" != "$want" ]; then
-    step "tensord-$label" machine update "$NAME" --tensord "$binary" -y || fail "$label: the pod refused TensorD $want"
+    step "engine-$label" machine update "$NAME" --engine "$binary" -y || fail "$label: the pod refused Engine $want"
   fi
-  [ "$(cozy machine show "$NAME" --json | jq -r .status.version)" = "$want" ] || fail "$label: the pod doesn't run TensorD $want"
+  [ "$(cozy machine show "$NAME" --json | jq -r .status.version)" = "$want" ] || fail "$label: the pod doesn't run Engine $want"
   if [ -n "${4:-}" ]; then
     for _ in $(seq 12); do
       for model in $(cozy machine show "$NAME" --json | jq -r '.status.models[]?.repository'); do
@@ -109,7 +109,7 @@ arm() {
   (cd "$RUN_PROJECT" && timeout 600 cozy run watch "$number" > "$OUT/watch-$label.txt" 2>&1)
   (cd "$RUN_PROJECT" && cozy --json run watch "$number" --once --full) > "$OUT/run-$label.json" 2>&1
   echo "$label $a0 $(date +%s%3N) $((t1 - t0)) $((accepted - created)) $(jq -r .status "$OUT/run-$label.json" 2> /dev/null)" >> "$OUT/arms"
-  say "$label: TensorD $want; the ask answered in $((t1 - t0)) ms, run $number accepted $((accepted - created)) ms after it was made, $(jq -r .status "$OUT/run-$label.json" 2> /dev/null)"
+  say "$label: Engine $want; the ask answered in $((t1 - t0)) ms, run $number accepted $((accepted - created)) ms after it was made, $(jq -r .status "$OUT/run-$label.json" 2> /dev/null)"
 }
 
 arm fix "$(command -v cozy)" 11
@@ -118,7 +118,7 @@ pod 'kill "$(cat /root/cl1202/pid)" 2> /dev/null; tar czf - -C /root/cl1202 out 
   mkdir -p "$OUT/probe" && tar xzf "$OUT/probe.tgz" -C "$OUT/probe" || say "the samples weren't fetched"
 rm -f "$OUT/probe.tgz"
 kill $BG 2> /dev/null; BG=''
-cozy machine logs "$NAME" --lines 0 --since "$(( ($(date +%s) - BEGAN) / 60 + 2 ))m" > "$OUT/tensord.log" 2>&1 || say "the pod's TensorD log wasn't read"
+cozy machine logs "$NAME" --lines 0 --since "$(( ($(date +%s) - BEGAN) / 60 + 2 ))m" > "$OUT/engine.log" 2>&1 || say "the pod's Engine log wasn't read"
 cozy machine logs local calcifer --lines 20000 > "$OUT/calcifer.log" 2>&1 || true
 
 python3 - "$OUT" "$NAME" <<'PY' | tee -a "$R" > "$OUT/compared.json"
@@ -153,6 +153,6 @@ done
 [ "$(fix status_gap_ms)" -le 3000 ] || { say "FAIL: fix: no status read answered for $(fix status_gap_ms) ms"; RC=1; }
 [ "$(fix put_ms)" -le 2000 ] || { say "FAIL: fix: a list put took $(fix put_ms) ms"; RC=1; }
 [ "$(fix accepted_ms)" -le 5000 ] || { say "FAIL: fix: its render was accepted $(fix accepted_ms) ms after it was made"; RC=1; }
-[ "$(fix syncfs_s)" = 0 ] || { say "FAIL: fix: TensorD's threads spent $(fix syncfs_s) s in syncfs"; RC=1; }
+[ "$(fix syncfs_s)" = 0 ] || { say "FAIL: fix: Engine's threads spent $(fix syncfs_s) s in syncfs"; RC=1; }
 [ "$(fix call)" = completed ] || { say "FAIL: fix: its render $(fix call)"; RC=1; }
-[ "$RC" = 0 ] && say "PASS: on the fix, TensorD answered throughout the download and no thread waited in syncfs"
+[ "$RC" = 0 ] && say "PASS: on the fix, Engine answered throughout the download and no thread waited in syncfs"

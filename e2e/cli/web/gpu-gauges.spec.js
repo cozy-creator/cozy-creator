@@ -1,7 +1,7 @@
 // gpu-gauges (cl-1191), Paul 11-17: "there was a plan to show details on a machine, like its GPU utilization, like a throttle, from 0 -> 100%,
 // like what runpod has. I don't see it yet on the /machines page. Why not? I want to see how much GPUs are being utilized please."
 // This computer's machine on recorded GPU readings (`machine.gpu_samples`, gpu-gauges.jsonl: two 24GB GPUs, GPU 0 going 12, 47, 83, 100%
-// at its power limit, 64% slowed for heat, 30%, a reading a second by the clock, GPU 1 idle), through the real path: TensorD's GET
+// at its power limit, 64% slowed for heat, 30%, a reading a second by the clock, GPU 1 idle), through the real path: Engine's GET
 // /v1/gpus, then Calcifer's events stream while a page shows machines. `cozy machine show local` prints each GPU's numbers now. Machines
 // lists the machine with each GPU's busy share as a bar that moves with the readings, its last minute as a trace, its memory, power of its
 // limit and temperature, and "Power-limited" and "Thermal" when the readings say so; its drawer the same, a row each. A stream whose page
@@ -248,7 +248,7 @@ test('gpu-gauges: the rental branch on a recording', { tag: '@solo' }, async ({ 
   writeFileSync(calciferControl.config, withSamples(readFileSync(calciferControl.config, 'utf8'), file));
   await calciferControl.stopMachine();
   await calciferControl.startMachine();
-  // Where the recording is now, by the clock, as TensorD replays it.
+  // Where the recording is now, by the clock, as Engine replays it.
   const at = () => Math.floor(Date.now() / 1000) % recording.length;
   await underRenders({
     page, project, name: 'local',

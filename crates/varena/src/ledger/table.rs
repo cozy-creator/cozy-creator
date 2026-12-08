@@ -23,7 +23,7 @@ const PAGE: usize = 4096;
 const CADENCE: Duration = Duration::from_millis(500);
 /// How often a waiter rechecks what no futex wake can report: a killed peer.
 const TICK: Duration = Duration::from_millis(50);
-/// TensorD always answers a short asker; this bounds a TensorD that cannot.
+/// Engine always answers a short asker; this bounds an engine that cannot.
 const SUPERVISOR_ANSWER: Duration = Duration::from_secs(30);
 const REFUSED: u64 = u64::MAX;
 /// Asking for less just means asking again: every small allocation of a full card would cost a
@@ -101,11 +101,45 @@ pub trait Donor {
     fn tick(&mut self, table: &Table, row: Row, idle: u64) -> Look;
 }
 
-/// One process's view of one GPU's page. Lives until the process exits.
+/// One shared ledger page mapped for the lifetime of its [`Table`].
+struct MappedPage(std::ptr::NonNull<Page>);
+// SAFETY: every field in `Page` is an atomic shared across processes.
+unsafe impl Send for MappedPage {}
+// SAFETY: every field in `Page` is an atomic shared across processes.
+unsafe impl Sync for MappedPage {}
+impl std::ops::Deref for MappedPage {
+    type Target = Page;
+    fn deref(&self) -> &Page {
+        // SAFETY: valid for the lifetime of `MappedPage`, unmapped only in `Drop`.
+        unsafe { self.0.as_ref() }
+    }
+}
+impl Drop for MappedPage {
+    fn drop(&mut self) {
+        // SAFETY: mapped by `Table::open_named` with length `PAGE`.
+        unsafe { libc::munmap(self.0.as_ptr().cast(), PAGE) };
+    }
+}
+
+/// One process's view of one GPU's page.
 pub struct Table {
-    page: &'static Page,
+    page: MappedPage,
     fd: RawFd,
     own: AtomicIsize,
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            hold_descriptors();
+            for slot in &FDS {
+                let _ = slot.compare_exchange(self.fd, -1, Relaxed, Relaxed);
+            }
+            // SAFETY: owned descriptor opened in `Table::open_named`, closed once here.
+            unsafe { libc::close(self.fd) };
+            release_descriptors();
+        }
+    }
 }
 
 /// The canonical directory, private to this effective UID.
@@ -228,12 +262,12 @@ impl Table {
         // child too, and a description that held the locks would keep a dead owner's row alive.
         let mapped = open()?;
         mapped.set_len(PAGE as u64)?;
-        // SAFETY: a fresh shared mapping of an open file of this size, never unmapped.
+        // SAFETY: a fresh shared mapping of an open file of this size, valid until `MappedPage::drop`.
         let mapping = unsafe { libc::mmap(std::ptr::null_mut(), PAGE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, std::os::fd::AsRawFd::as_raw_fd(&mapped), 0) };
         if mapping == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
-        // SAFETY: page-aligned, zero-initialized by the kernel or by peers' atomics, valid for the
-        // process's life, and every field is an atomic.
-        let page = unsafe { &*mapping.cast::<Page>() };
+        // SAFETY: page-aligned, zero-initialized by the kernel or by peers' atomics, valid until
+        // `MappedPage::drop`, and every field is an atomic.
+        let page = MappedPage(std::ptr::NonNull::new(mapping.cast::<Page>()).expect("non-null mmap"));
         arm_fork_hooks();
         hold_descriptors();
         let locks = open();
@@ -480,7 +514,7 @@ impl Table {
     }
 
     fn recover_inner(&self, row: Row, bytes: u64, deadline: Instant) -> Recovery {
-        let page = self.page;
+        let page = &*self.page;
         let before = page.released.load(Acquire);
         let bytes = bytes.max(SMALLEST_ASK);
         let mut generation = self.ask(row, bytes);
@@ -557,7 +591,7 @@ impl Table {
         gave
     }
 
-    /// TensorD's ask for a process in no row (an executor older than the ledger) about to use this
+    /// Engine's ask for a process in no row (an executor older than the ledger) about to use this
     /// GPU: every donor gives back all it holds idle. A borrowed row, which answers other asks with
     /// nothing meanwhile, waits until each donor has answered or `deadline`. Needs its own `Table`:
     /// the supervisor's would reap the row. The bytes given back; None with no free row.
@@ -579,16 +613,37 @@ impl Table {
         Some(given)
     }
 
-    /// TensorD's side, for this GPU. While the table's supervisor byte is held, an asker that
+    /// Wakes a sleeping supervisor (`supervise_until`) so it observes a stop flag immediately.
+    pub fn wake_supervisor(&self) {
+        self.changed();
+    }
+
+    /// Engine's side, for this GPU. While the table's supervisor byte is held, an asker that
     /// peers could not help waits for `end_idle`: it ends an idle process, or says there is none.
     /// Only an exit returns a CUDA context. `end_idle` returns None when the service is gone.
     /// An asker's own process is never the one ended: its exit can't give it room. It wakes for
     /// an ask (`changed`) and an exit its service reports (`exited`); a row whose process died
     /// unreported is reaped by the next of them.
-    pub fn supervise(&self, mut end_idle: impl FnMut(&[u32]) -> Option<bool>) {
-        if !self.lock(0) { return; } // Another TensorD on this GPU has it.
+    pub fn supervise(&self, end_idle: impl FnMut(&[u32]) -> Option<bool>) {
+        self.supervise_until(&AtomicBool::new(false), end_idle);
+    }
+
+    /// Like [`Table::supervise`], but returns cleanly and releases the supervisor lock byte once
+    /// `stop` becomes `true` (paired with [`Table::wake_supervisor`]).
+    pub fn supervise_until(&self, stop: &AtomicBool, mut end_idle: impl FnMut(&[u32]) -> Option<bool>) {
+        if !self.lock(0) { return; } // Another engine on this GPU has it.
+        struct SupervisorLock<'a>(&'a Table);
+        impl Drop for SupervisorLock<'_> {
+            fn drop(&mut self) {
+                self.0.unlock(0);
+            }
+        }
+        let _supervisor = SupervisorLock(self);
         loop {
             let seen = self.page.answers.load(Acquire);
+            if stop.load(Acquire) {
+                return;
+            }
             self.reap();
             let released = self.page.released.load(Acquire);
             let is_short = |row: &&Words| row.pid.load(Acquire) != 0 && row.short.load(Acquire) == released + 1;
@@ -671,7 +726,6 @@ fn arm_fork_hooks() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsRawFd;
 
     #[test]
     fn parse_uuid_accepts_gpu_and_mig() {
@@ -696,13 +750,19 @@ mod tests {
     }
 
     fn dummy_table(fd: RawFd) -> Table {
-        // SAFETY: tests using `dummy_table` only call `lock_command` / `held_elsewhere` which never touch `page`.
-        let page: &'static Page = Box::leak(Box::new(Page {
-            generation: AtomicU64::new(0),
-            answers: AtomicU64::new(0),
-            released: AtomicU64::new(0),
-            rows: std::array::from_fn(|_| Words::default()),
-        }));
+        // SAFETY: anonymous private zero-filled mapping of length `PAGE`, unmapped cleanly by `MappedPage::drop`.
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                PAGE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mapping, libc::MAP_FAILED, "anonymous mmap for dummy_table failed");
+        let page = MappedPage(std::ptr::NonNull::new(mapping.cast::<Page>()).expect("non-null mmap"));
         Table {
             page,
             fd,
@@ -733,8 +793,8 @@ mod tests {
         f1.set_len(PAGE as u64).expect("set_len");
         let f2 = OpenOptions::new().read(true).write(true).open(&path).expect("open f2");
 
-        let t1 = dummy_table(f1.as_raw_fd());
-        let t2 = dummy_table(f2.as_raw_fd());
+        let t1 = dummy_table(f1.into_raw_fd());
+        let t2 = dummy_table(f2.into_raw_fd());
 
         assert!(!t1.held_elsewhere(1), "unlocked byte must not report held");
         assert!(t2.lock(1), "second description should acquire OFD lock");
@@ -743,8 +803,8 @@ mod tests {
         t2.unlock(1);
         assert!(!t1.held_elsewhere(1), "unlocked byte must clear after unlock");
 
-        drop(f2);
-        drop(f1);
+        drop(t2);
+        drop(t1);
         let _ = fs::remove_dir_all(&dir);
     }
 

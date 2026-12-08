@@ -79,7 +79,7 @@ pre_wait() {
   done
   echo "${done:-0}"
 }
-# pre_log <machine> <file>: its TensorD's log of the last hour.
+# pre_log <machine> <file>: its engine's log of the last hour.
 pre_log() {
   case $1 in
     local) cozy machine logs local --lines 0 --since 1h > "$2" 2>&1 || check "prefetch: machine logs local failed" ;;
@@ -88,7 +88,7 @@ pre_log() {
   esac
 }
 # pre_judge <log> <from ms> <facts JSON>: what its machine's downloader and install line did from then on (`fetching`, `landed`,
-# `fetch refused` and `install line` in its TensorD's log), judged by the Python on stdin: `weights`, its objects by digest, each
+# `fetch refused` and `install line` in its engine's log), judged by the Python on stdin: `weights`, its objects by digest, each
 # with when it began, landed or was refused, at which order and its class (0 a run's, 2 a run's guess, 3 a caller's guess); `landed`,
 # the bytes of those that landed; `installs`, when an environment's build took the install line. Each line it prints is a failure.
 pre_judge() {
@@ -172,8 +172,8 @@ J '[.status.models[]? | select(.repository == "e2e/pre-b") | (.checkpoints | any
   || check "prefetch: e2e/pre-b's transformer and VAE (704 MiB) aren't here though its box says ready: $(pre_held "$OUT/pre-switch-after.json" e2e/pre-b)"
 J '[.status.models[]? | select(.repository == "e2e/pre-a") | .checkpoints[]?.complete] | all(. != true)' "$OUT/pre-switch-after.json" \
   || check "prefetch: e2e/pre-a is whole here: its transformer, which only the old guess read, came all the same"
-pre_log local "$OUT/pre-switch.tensord.log"
-pre_judge "$OUT/pre-switch.tensord.log" "$began" "$(jq -n --argjson s "$switched" '{switched: $s}')" <<'JUDGE' > "$OUT/pre-switch.failed"
+pre_log local "$OUT/pre-switch.engine.log"
+pre_judge "$OUT/pre-switch.engine.log" "$began" "$(jq -n --argjson s "$switched" '{switched: $s}')" <<'JUDGE' > "$OUT/pre-switch.failed"
 again = [sha[:12] for sha, seen in weights.items() if len(seen["fetching"]) > 1]
 went_on = [sha for sha, seen in weights.items() if seen["fetching"] and seen["landed"] and seen["fetching"][0] <= facts["switched"] < seen["landed"][0] and not seen["refused"]]
 runs = [sha[:12] for sha, seen in weights.items() if seen["class"] != 3]
@@ -235,8 +235,8 @@ J '(.placed.fetch_bytes // 0) == 0' "$OUT/pre-made.json" || check "prefetch read
 # What its machine had of what it loads, and fetched for it (cl-1102): all of it there, nothing to wait for.
 echo "prefetch ready: its run's weights: $(jq -c '.measurements.weights // "none said"' "$OUT/pre-made.json" 2> /dev/null)"
 J '(.measurements.weights.needs // 0) == 0' "$OUT/pre-made.json" || check "prefetch ready: its run waited for $(run_get "$OUT" pre-made .measurements.weights.needs) bytes of weights on the machine made ready for it"
-pre_log local "$OUT/pre-ready.tensord.log"
-pre_judge "$OUT/pre-ready.tensord.log" "$began" '{}' <<'JUDGE' > "$OUT/pre-ready.failed"
+pre_log local "$OUT/pre-ready.engine.log"
+pre_judge "$OUT/pre-ready.engine.log" "$began" '{}' <<'JUDGE' > "$OUT/pre-ready.failed"
 print(json.dumps({"fetched_objects": len(weights), "installs": len(installs)}), file=sys.stderr)
 if weights:
     print(f"its machine fetched {len(weights)} objects ({landed // MIB} MiB landed) from its render on: its critical-path download isn't nothing")
@@ -271,8 +271,8 @@ for box in on_b on_a; do
   run_show "$OUT" "pre-quoted-$box" "$run"
   quoted=$(run_get "$OUT" "pre-quoted-$box" .placed.fetch_bytes)
   echo "prefetch quoted: $box's run $run placed $(jq -c '.placed | {machine, fetch_bytes, prepare_ms}' "$OUT/pre-quoted-$box.json" 2> /dev/null); its weights $(jq -c '.measurements.weights // "none said"' "$OUT/pre-quoted-$box.json" 2> /dev/null)"
-  pre_log local "$OUT/pre-quoted-$box.tensord.log"
-  pre_judge "$OUT/pre-quoted-$box.tensord.log" "$began" "$(jq -n --argjson q "${quoted:-0}" --arg b "$box" '{quoted: $q, box: $b}')" <<'JUDGE' > "$OUT/pre-quoted-$box.failed"
+  pre_log local "$OUT/pre-quoted-$box.engine.log"
+  pre_judge "$OUT/pre-quoted-$box.engine.log" "$began" "$(jq -n --argjson q "${quoted:-0}" --arg b "$box" '{quoted: $q, box: $b}')" <<'JUDGE' > "$OUT/pre-quoted-$box.failed"
 print(json.dumps({"box": facts["box"], "quoted_mib": round(facts["quoted"] / MIB, 1), "landed_mib": round(landed / MIB, 1), "objects": len(weights)}), file=sys.stderr)
 if abs(facts["quoted"] - landed) > max(landed, facts["quoted"]) * 0.05 + MIB:
     print(f"{facts['box']} was quoted {facts['quoted'] / MIB:.0f} MiB to fetch here, and {landed / MIB:.0f} MiB landed for it")
@@ -302,8 +302,8 @@ n=$(run_submit "$OUT" pre-ask model install e2e/pre-ask --on stand-p)
 run_wait "$OUT" pre-ask || check "prefetch yields: the request's install didn't end"
 [ "$(run_get "$OUT" pre-ask .status)" = completed ] || check "prefetch yields: the request's install $(run_get "$OUT" pre-ask .status): $(run_get "$OUT" pre-ask .reason.message | head -c 300)"
 pre_ready "$P" first stand-p 600 || { pre_end; return 0; }
-pre_log stand-p "$OUT/pre-yields.tensord.log"
-pre_judge "$OUT/pre-yields.tensord.log" "$began" "$(jq -n --argjson a "$asked" '{asked: $a}')" <<'JUDGE' > "$OUT/pre-yields.failed"
+pre_log stand-p "$OUT/pre-yields.engine.log"
+pre_judge "$OUT/pre-yields.engine.log" "$began" "$(jq -n --argjson a "$asked" '{asked: $a}')" <<'JUDGE' > "$OUT/pre-yields.failed"
 asks = [seen for seen in weights.values() if seen["class"] == 0 and seen["fetching"] and seen["fetching"][0] >= facts["asked"]]
 if not asks or not all(seen["landed"] for seen in asks):
     print(f"the request's weights didn't all come at a run's order: {len(asks)} objects began, {sum(1 for seen in asks if seen['landed'])} landed")
@@ -481,8 +481,8 @@ run_show "$OUT" pre-local-made "$run"
 echo "prefetch local: its render $run went to $(run_get "$OUT" pre-local-made .machine), placed $(jq -c '.placed | {machine, fetch_bytes, prepare_ms}' "$OUT/pre-local-made.json" 2> /dev/null); its weights $(jq -c '.measurements.weights // "none said"' "$OUT/pre-local-made.json" 2> /dev/null)"
 J --arg m "$name" '.machine == $m' "$OUT/pre-local-made.json" || check "prefetch local: its render went to $(run_get "$OUT" pre-local-made .machine), not $name, which its guess made ready"
 J '(.placed.fetch_bytes // 0) == 0' "$OUT/pre-local-made.json" || check "prefetch local: its render was quoted $(run_get "$OUT" pre-local-made .placed.fetch_bytes) bytes to download on $name"
-pre_log "$name" "$OUT/pre-local.tensord.log"
-pre_judge "$OUT/pre-local.tensord.log" "$began" '{}' <<'JUDGE' > "$OUT/pre-local.failed"
+pre_log "$name" "$OUT/pre-local.engine.log"
+pre_judge "$OUT/pre-local.engine.log" "$began" '{}' <<'JUDGE' > "$OUT/pre-local.failed"
 print(json.dumps({"fetched_objects": len(weights), "installs": len(installs)}), file=sys.stderr)
 if weights:
     print(f"its machine fetched {len(weights)} objects ({landed // MIB} MiB landed) from its render on: the guess didn't have them ready")
@@ -640,8 +640,8 @@ else
   check "prefetch disk: $name never asked for e2e-slow-install's wheel for the box's guess: its row: $(pre_row "$P" slow)"
 fi
 if [ -n "$asked" ]; then
-  pre_log "$name" "$OUT/pre-disk-line.tensord.log"
-  pre_judge "$OUT/pre-disk-line.tensord.log" "$asked" '{}' <<'JUDGE' > "$OUT/pre-disk-line.failed"
+  pre_log "$name" "$OUT/pre-disk-line.engine.log"
+  pre_judge "$OUT/pre-disk-line.engine.log" "$asked" '{}' <<'JUDGE' > "$OUT/pre-disk-line.failed"
 # Its install line from the run's sending on: each turn taken, a guess's (order class 3) or a run's; a guess's build giving its turn up;
 # a guess's build done. The run's turn comes as the guess gives way, a moment either side, never once its build is done.
 turns, gave, done = [], [], []
@@ -708,8 +708,8 @@ n=$(run_submit "$OUT" pre-req model install e2e/pre-req --on "$name")
   || { check "prefetch disk: model install e2e/pre-req on $name: $(run_get "$OUT" pre-req .reason.message | head -c 300)"; pre_disk_end; return 0; }
 pre_machine "$name" "$OUT/pre-disk-made-room.json"
 echo "prefetch disk: once e2e/pre-req came: pre-ask $(pre_held "$OUT/pre-disk-made-room.json" e2e/pre-ask), pre-a $(pre_held "$OUT/pre-disk-made-room.json" e2e/pre-a), pre-req $(pre_held "$OUT/pre-disk-made-room.json" e2e/pre-req)"
-pre_log "$name" "$OUT/pre-disk-room.tensord.log"
-{ grep -E "evicted|dropped|freed|making room|downloads ended" "$OUT/pre-disk-room.tensord.log" || true; } | cut -c1-260 | tail -8 | sed 's/^/prefetch disk: /'
+pre_log "$name" "$OUT/pre-disk-room.engine.log"
+{ grep -E "evicted|dropped|freed|making room|downloads ended" "$OUT/pre-disk-room.engine.log" || true; } | cut -c1-260 | tail -8 | sed 's/^/prefetch disk: /'
 J '[.status.models[]? | select(.repository == "e2e/pre-ask") | .checkpoints[]?.complete] | any' "$OUT/pre-disk-made-room.json" \
   || check "prefetch disk: e2e/pre-ask, which a call read, went to make room while e2e/pre-a, which only a guess brought, stayed: $(pre_held "$OUT/pre-disk-made-room.json" e2e/pre-a)"
 for _ in $(seq 40); do
@@ -828,7 +828,7 @@ pre_end
 # transformer) and `second` (e2e/pre-b's transformer, 384 MiB, on that VAE). `first` downloads; with half of what it needs there
 # (352 MiB), `second`'s words are edited. The edited box's needs are whole before `first`'s. Nothing of `first` is cancelled: its item stays
 # listed, and each of its objects in flight at the edit is begun once, never refused, and lands. The timeline is the machine's own
-# (stand-o's TensorD's log): when each item's needs were here and each object began and landed, from the edit.
+# (stand-o's Engine's log): when each item's needs were here and each object began and landed, from the edit.
 prefetch_order() {
 [ "${RUNNER_OS:-}" = Linux ] && [ "${GITHUB_ACTIONS:-}" = true ] || return 0
 step "prefetch (cl-1278): of two boxes guessed onto one machine, the one edited last downloads first, and nothing of the other is cancelled"
@@ -860,7 +860,7 @@ echo "prefetch order: the second box was edited $((edited - began)) ms after the
 pre_ready "$P" second "$name" 300 || true
 pre_ready "$P" first "$name" 300 || true
 cozy machine logs local calcifer --lines 0 --since 30m > "$OUT/pre-order-calcifer.log" 2>&1 || true
-pre_log "$name" "$OUT/pre-order.tensord.log"
+pre_log "$name" "$OUT/pre-order.engine.log"
 # Which item is whose, from the lists Calcifer sent stand-o: the key on the list before the edit and after it is the first box's,
 # the key new after it the edited box's.
 facts=$(python3 -I - "$OUT/pre-order-calcifer.log" "$name" "$began" "$edited" <<'KEYS'
@@ -887,7 +887,7 @@ KEYS
 ) || facts=''
 echo "prefetch order: Calcifer's lists to $name: $(jq -c '{before, after, listed_ms, lists}' <<< "${facts:-null}" 2> /dev/null)"
 if J '(.first // "") != "" and (.second // "") != ""' <<< "${facts:-null}"; then
-  pre_judge "$OUT/pre-order.tensord.log" "$began" "$facts" <<'JUDGE' > "$OUT/pre-order.failed" 2> "$OUT/pre-order.timeline"
+  pre_judge "$OUT/pre-order.engine.log" "$began" "$facts" <<'JUDGE' > "$OUT/pre-order.failed" 2> "$OUT/pre-order.timeline"
 edit, here, dropped = facts["edited"], {}, []
 for line in open(log, errors="replace"):
     when = at(line)

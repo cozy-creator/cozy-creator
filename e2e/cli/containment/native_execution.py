@@ -99,7 +99,7 @@ _PYTHON_ERRORS = {
     "module_not_found": "ModuleNotFoundError", "import_error": "ImportError", "syntax_error": "SyntaxError",
     "file_not_found": "FileNotFoundError", "permission_error": "PermissionError", "runtime_error": "RuntimeError",
 }
-# TensorD's fixed transport refusals and its warning that a lock's Runtime replaced the machine's
+# Engine's fixed transport refusals and its warning that a lock's Runtime replaced the machine's
 # development one: matched in RAM like the Python error names.
 _TRANSPORT = {
     "probe_refused": "refused the inherited transport probe", "probe_unproven": "cannot prove protected inherited transport",

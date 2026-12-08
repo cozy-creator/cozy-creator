@@ -28,12 +28,12 @@ fn main() -> std::process::ExitCode {
             machine(std::iter::once(*role).chain(rest.iter().copied()).cloned())
         }
         // The machine's own process opening its GPUs (cl-977); not for people.
-        [noun, role, rest @ ..] if *noun == "machine" && *role == "probe-gpus" => tensord::serve::probe_gpus(rest.iter().copied().cloned()),
+        [noun, role, rest @ ..] if *noun == "machine" && *role == "probe-gpus" => engine::serve::probe_gpus(rest.iter().copied().cloned()),
         _ => cli::main(),
     }
 }
 
 /// `machine serve`'s arguments, from `serve` on.
 fn machine(args: impl Iterator<Item = std::ffi::OsString>) -> std::process::ExitCode {
-    tensord::serve::main(args)
+    engine::serve::main(args)
 }

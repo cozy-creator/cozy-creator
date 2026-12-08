@@ -20,5 +20,5 @@ gh workflow run release-gate.yml -f hub=prod -f suites=attention-corpus -f estab
   -f cozy=<dev-build run> -f tensorfs_wheel=artifact:<dev-build run>/tensorfs-wheel-<sha> -f runtime_wheel=<cozy-runtime dev-build run>
 ```
 
-The capture needs TensorD and TensorFS that carry `attention_capture` (cozy 0.25) and a Runtime with the capture hook
+The capture needs Engine and TensorFS that carry `attention_capture` (cozy 0.25) and a Runtime with the capture hook
 (Runtime xs-171 M-A). One RTX 4090, about an hour, about $1.5. Re-capture only when a model's attention inputs change.

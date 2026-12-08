@@ -19,7 +19,7 @@ import time
 
 TENSORFS = "/var/lib/tensorfs"
 DERIVED = f"{TENSORFS}/derived"
-GPU = "/var/lib/cozy/tensord/gpu"
+GPU = "/var/lib/cozy/engine/gpu"
 PAGE = os.sysconf("SC_PAGE_SIZE")
 libc = ctypes.CDLL(None, use_errno=True)
 libc.mmap.restype = ctypes.c_void_p

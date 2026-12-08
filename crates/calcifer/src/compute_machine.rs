@@ -1,6 +1,6 @@
 //! The `ComputeMachine` abstraction behind [`crate::link::Link`]:
 //! - [`RemoteMachine`]: pinned-TLS HTTP/2 control + HTTP/1.1 bulk lanes via `machine_client`.
-//! - [`InProcessMachine`]: direct in-process adapter over `tensord::in_process::InProcessMachine`
+//! - [`InProcessMachine`]: direct in-process adapter over `engine::in_process::InProcessMachine`
 //!   (no TLS, HTTP, or Cozy-Cap framing), ready for Slice 2 to run `local` in-process.
 use std::{
     future::Future,
@@ -35,7 +35,7 @@ pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub(crate) type MachineStream<T> = Pin<Box<dyn Stream<Item = Result<T, MachineError>> + Send>>;
 
 /// Transport-agnostic contract between Calcifer and any compute machine (remote pinned-TLS
-/// TensorD or in-process local TensorD).
+/// Engine or in-process local engine).
 pub(crate) trait ComputeMachine: Send + Sync + 'static {
     /// Stable identifier for this machine instance (used e.g. to cache private-storage probes).
     fn identity(&self) -> String;
@@ -458,31 +458,27 @@ async fn put(
     }
 }
 
-/// In-process local machine backed directly by [`tensord::in_process::InProcessMachine`].
-// Wired by Slice 2 when `local` runs in-process inside Calcifer.
-#[allow(dead_code)]
+/// In-process local machine backed directly by [`engine::in_process::InProcessMachine`].
 #[derive(Clone)]
 pub(crate) struct InProcessMachine {
-    inner: tensord::in_process::InProcessMachine,
+    inner: engine::in_process::InProcessMachine,
 }
 
 impl InProcessMachine {
-    #[allow(dead_code)]
-    pub(crate) fn new(inner: tensord::in_process::InProcessMachine) -> Self {
+    pub(crate) fn new(inner: engine::in_process::InProcessMachine) -> Self {
         Self { inner }
     }
 }
 
-fn map_in_process_error(error: tensord::in_process::InProcessError) -> MachineError {
+fn map_in_process_error(error: engine::in_process::InProcessError) -> MachineError {
     MachineError::Refused {
         status: error.status,
         error: Box::new(error.error),
     }
 }
 
-#[allow(dead_code)]
 fn map_in_process_stream<T: 'static>(
-    stream: tensord::in_process::InProcessStream<T>,
+    stream: engine::in_process::InProcessStream<T>,
 ) -> MachineStream<T> {
     Box::pin(stream.map_err(map_in_process_error))
 }
@@ -681,7 +677,7 @@ impl ComputeMachine for InProcessMachine {
         range: (u64, u64),
         rev: u64,
     ) -> BoxFuture<'a, Result<Output, MachineError>> {
-        let target = tensord::in_process::OutputTarget {
+        let target = engine::in_process::OutputTarget {
             run: target.run.as_str().to_owned(),
             output: target.output.clone(),
             index: target.index,
@@ -958,12 +954,12 @@ mod tests {
 
     #[test]
     fn in_process_error_maps_to_machine_and_link_errors() {
-        let no_run = tensord::in_process::InProcessError::new(
+        let no_run = engine::in_process::InProcessError::new(
             api::error::Error::not_found("run_not_found", "missing"),
         );
         assert!(matches!(LinkError::from(map_in_process_error(no_run)), LinkError::NoRun));
 
-        let moved = tensord::in_process::InProcessError::with_status(
+        let moved = engine::in_process::InProcessError::with_status(
             412,
             api::error::Error::conflict("output_revision_moved", "moved"),
         );
@@ -972,7 +968,7 @@ mod tests {
             MachineError::Refused { status: 412, .. }
         ));
 
-        let internal = tensord::in_process::InProcessError::new(
+        let internal = engine::in_process::InProcessError::new(
             api::error::Error::internal("boom", "broken"),
         );
         assert!(matches!(

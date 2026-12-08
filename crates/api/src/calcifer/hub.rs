@@ -418,7 +418,7 @@ pub struct ModelHeaders {
     pub lanes: Vec<LaneHeader>,
 }
 
-/// The lane the Hub resolves a release to for a machine's GPUs and the components a slot reads, as TensorD asks it for a slot
+/// The lane the Hub resolves a release to for a machine's GPUs and the components a slot reads, as Engine asks it for a slot
 /// that takes encoded weights, by capability alone (cl-1076).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedLane {

@@ -161,7 +161,7 @@ rent
 mem=$(timeout 120 cozy machine ssh "$NAME" "awk '/MemTotal/{print int(\$2/1048576)}' /proc/meminfo" 2>/dev/null | grep -E '^[0-9]+$' | tail -1)
 say "pod host RAM: ${mem:-unknown} GiB"
 [ -n "$mem" ] && [ "$mem" -ge "$RAM" ] || fail "host RAM ${mem:-unknown} GiB is under $RAM: dispatch again with sku=a40"
-step update machine update "$NAME" --tensord "$(command -v cozy)" --runtime "$W" -y || fail "update"
+step update machine update "$NAME" --engine "$(command -v cozy)" --runtime "$W" -y || fail "update"
 say "pod $(cozy machine show "$NAME" --json | jq -c '{v: .status.version, rt: .status.runtime, gpu: .status.gpus[0].name}')"
 
 has was-text && cell was-text "$WAS" "$(base "$TEXT")"

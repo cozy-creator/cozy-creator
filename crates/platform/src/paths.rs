@@ -89,7 +89,7 @@ impl Home {
         self.calcifer().join("calcifer.lock")
     }
 
-    /// TensorD's state, identity and logs when this computer is a machine.
+    /// Engine's state, identity and logs when this computer is a machine.
     pub fn machine(&self) -> PathBuf {
         self.root.join("machine")
     }

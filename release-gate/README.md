@@ -53,7 +53,7 @@ A suite is `suites/<name>/`: `cells.sh` (sourced in gate.sh: `cell`, `pkg`, `pro
 
 1. Resolves its candidate set at $0 (`resolve.py`; `-f rent=false` or `gate.sh --preflight` stops there) and describes the
    suites' packages on the candidate Runtime (`interfaces.sh`).
-2. Rents one fresh machine of the SKU and puts the candidate on it: `--runtime`, `--tensorfs`, `--tensord`, `--packages`
+2. Rents one fresh machine of the SKU and puts the candidate on it: `--runtime`, `--tensorfs`, `--engine`, `--packages`
    (a checkout run from source), `--models` (held private releases).
 3. Runs each cell once, with new prompts and seeds, its weights downloaded first. A slow run goes on; a hung one stops
    (`--stall`, 15 min with nothing moving); a host too slow to finish before `--cap` is replaced, at most 5.

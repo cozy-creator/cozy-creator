@@ -1,7 +1,7 @@
 // locked-reveals (cl-1130). Paul, 11-15: "once it's encrypted (locked) there is no traces of it on the computer elsewhere, in any way";
 // the coordinator, 11-17: "An encrypted project that is locked should reveal nothing about its contents until it is unlocked ... For a run
 // that's in flight while the project is locked, the machine view may say 'a locked project's run' and nothing more."
-// An encrypted project's run goes on local; local stops answering (its TensorD held with SIGSTOP, as a rental gone quiet), and the project
+// An encrypted project's run goes on local; local stops answering (its engine held with SIGSTOP, as a rental gone quiet), and the project
 // is locked: it locks, its run is settled canceled and the stopped machine's clean-up is owed (cl-1064, as 0.26.1 shipped it: "the lock
 // goes through, the project's processes on the unresponsive machine are stopped ..., and the cleanup finishes when the machine answers
 // again"; it supersedes this cell's first premise, that the lock stayed locking while its run couldn't end, cl-1259). Then, while local
@@ -30,16 +30,16 @@ const LOOKS = [
 const SLOW = fixtureTool('tool.py/slow');
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-/** This computer's machine: `cozy machine serve` (its lock record's pid) and its TensorD (stuck.sh's stuck_service). */
+/** This computer's machine: `cozy machine serve` (its lock record's pid) and its engine (stuck.sh's stuck_service). */
 function localMachine() {
   const holder = readFileSync(join(homedir(), '.cozy', 'machine', 'var', 'lib', 'cozy', 'machine', 'agent.lock.holder'), 'utf8');
   const parent = Number(/"pid":\s*(\d+)/.exec(holder)?.[1]);
   if (!parent) throw new Error(`no pid in this computer's machine's lock record: ${holder.slice(0, 200)}`);
   let children = '';
   try { children = execFileSync('ps', ['-o', 'pid=,stat=,comm=', '--ppid', String(parent)]).toString(); } catch { /* none */ }
-  const tensord = children.split('\n').map((line) => line.trim().split(/\s+/))
-    .filter(([pid, stat, comm]) => pid && comm === 'tensord' && !stat.startsWith('Z')).map(([pid]) => Number(pid));
-  return [parent, ...tensord];
+  const engine = children.split('\n').map((line) => line.trim().split(/\s+/))
+    .filter(([pid, stat, comm]) => pid && comm === 'engine' && !stat.startsWith('Z')).map(([pid]) => Number(pid));
+  return [parent, ...engine];
 }
 
 /** `/v1/events` as the CLI opens it, every event kept as it comes: `{events, close}`. */
@@ -270,7 +270,7 @@ test('locked-reveals', { tag: '@solo' }, async ({ page, project, api, cli, guard
     });
 
     await test.step('locked: every route and the machine\'s logs say nothing of it', async () => {
-      await readAll('locked', ['tensord', 'tensorfs', 'calcifer'].map((log) => ['GET', `/v1/machines/local/logs/${log}?lines=0`, false, []]));
+      await readAll('locked', ['engine', 'tensorfs', 'calcifer'].map((log) => ['GET', `/v1/machines/local/logs/${log}?lines=0`, false, []]));
       expect.soft((await localRuns()).filter((one) => one.locked || one.run?.project_id === project.id), 'local holds nothing of it').toEqual([]);
       await expect.poll(async () => (await api.get(otherAt(`/runs/${waiter.number}`))).status, { message: 'the other project\'s run ended', timeout: 120_000, intervals: [1_000] })
         .toBe('completed');

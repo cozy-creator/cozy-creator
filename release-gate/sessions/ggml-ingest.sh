@@ -7,7 +7,7 @@
 #   3. fixtures/ggml-ingest/compare.py: the Hugging Face tensors equal the bf16 commit's, then every tensor llama-quantize
 #      quantized equals ours in type and bytes (after the converter's own row moves; ssm_out by ggml-ref/1 of its moved
 #      columns), and every tensor of a --pure file equals ggml-ref/1 of the same source. Any difference fails.
-# The pod runs this session's cozy as its TensorD and the candidate TensorFS and Runtime (`tensorfs`, `runtime`: wheel
+# The pod runs this session's cozy as its engine and the candidate TensorFS and Runtime (`tensorfs`, `runtime`: wheel
 # sources as lib.sh `wheel_from` takes them). Commits stay private.
 # packages_refs: one checkout (`tree`). params:
 #   tree      the packages_refs checkout (required)       package   its directory with the recipes (qwen3)
@@ -47,7 +47,7 @@ RENT_ARGS=--ssh
 pick_offer
 quote "$(param seconds 5400)"
 offer_rent
-step tensord machine update "$NAME" --tensord "$(command -v cozy)" -y || fail "the pod's TensorD"
+step engine machine update "$NAME" --engine "$(command -v cozy)" -y || fail "the pod's Engine"
 step candidate machine update "$NAME" --tensorfs "$TENSORFS" --runtime "$RUNTIME" -y || fail "the pod's TensorFS and Runtime"
 cozy machine show "$NAME" --json > "$OUT/show.json" 2>&1
 say "on: $(jq -r '"cozy \(.status.version) · Runtime \(.status.runtime) · TensorFS \(.status.tensorfs) · \(.status.cpus // "?") CPUs"' "$OUT/show.json")"

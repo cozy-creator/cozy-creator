@@ -1,5 +1,5 @@
 //! `needs-plan <interface.json> <package>/<function> [<benchmarks.json> <card.json> [<runs.json>]]`, a request on stdin: the function's
-//! plan of it as Calcifer and TensorD make it (cl-1286): what its rules need, its size and, with its package's rows and a card
+//! plan of it as Calcifer and Engine make it (cl-1286): what its rules need, its size and, with its package's rows and a card
 //! (`{"gpu": "NVIDIA GeForce RTX 4090", "gpus": 1, "memory_bytes": 25757220864, "lane": "int8-convrot"}`, any field left out; no
 //! `gpu`, a machine without one), what it costs there and the row that stands on; and the interface's estimate faults, as cozy
 //! refuses a package for them. With past runs of it on that card (`[{"size": {"prompt_words": 9, …}, "ms": 20600}]`, newest first),

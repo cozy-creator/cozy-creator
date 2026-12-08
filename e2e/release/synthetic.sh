@@ -168,7 +168,7 @@ PATH="$(dirname "$COZY"):$PATH" "$here/../capabilities/run.sh" --out "$OUT/capab
 watched download-private model install "$model@$commit" --on "$M" \
   || check "model install $model@$commit --on $M: the machine did not read the private commit: $(run_get "$OUT" download-private '.reason.message' | head -c 300)"
 # xs-173: the model has no release, and its owner names it by name: the machine resolves it under the run capability's model
-# read (Calcifer signs it, TensorD redeems it, the Hub answers the newest commit of the lane). A Hub before it has no model reads.
+# read (Calcifer signs it, Engine redeems it, the Hub answers the newest commit of the lane). A Hub before it has no model reads.
 if curl -fsS "$COZY_HUB_URL/.well-known/oauth-protected-resource" | J '.authorization_details_types_supported | index("tensorhub_model_read")'; then
   watched download-unversioned model install "$model" --lane f32 --on "$M" \
     && cozy --json model ls --on "$M" | J --arg m "$model" '.models | any(.model == $m and .lane == "f32" and .release == "" and .complete)' \
@@ -309,9 +309,9 @@ cozy --json model delete "$model" -y > "$OUT/model-delete.json" || check "model 
 [ "$scope" != authority ] || return 0
 
 
-step "the content store on $M: a held output across a TensorD restart, a cut upload resumed"
+step "the content store on $M: a held output across an engine restart, a cut upload resumed"
 # cl-843: run objects, held outputs and uploads are the machine's TensorFS store's. A weights output stays on the machine;
-# after TensorD restarts, the live hold rebuilt from its journal keeps it, and an upload of it reads it there.
+# after Engine restarts, the live hold rebuilt from its journal keeps it, and an upload of it reads it there.
 ln -sfn "$here/../../release-gate/suites/tensorfs/multi-conversion" "$OUT/ci-multi-conversion"
 src=''
 if (cd "$OUT" && run_cell "$OUT" held-source ./ci-multi-conversion/source seed:=$RANDOM --on "$M"); then src=$(cat "$OUT/held-source.number")
@@ -320,12 +320,12 @@ was=$(cozy --json machine show "$M" | jq -r '.status.started_at_ms // empty')
 cozy --json machine update "$M" --gpu-memory-limit off -y > "$OUT/restart.json" 2>&1 \
   || check "machine update $M --gpu-memory-limit off, a restart: $(tail -c 300 "$OUT/restart.json")"
 now=$(cozy --json machine show "$M" | jq -r '.status.started_at_ms // empty')
-[ -n "$now" ] && [ "$now" != "$was" ] || check "machine update $M --gpu-memory-limit off: TensorD did not restart (started at $was, then $now)"
+[ -n "$now" ] && [ "$now" != "$was" ] || check "machine update $M --gpu-memory-limit off: Engine did not restart (started at $was, then $now)"
 if [ -n "$src" ]; then
   watched held-upload model upload "run:$src#model" "$model-store" --lane bf16 --on "$M" \
-    || check "held-upload: run $src's output after TensorD restarted: $(run_get "$OUT" held-upload '.reason.message' | head -c 300)"
+    || check "held-upload: run $src's output after Engine restarted: $(run_get "$OUT" held-upload '.reason.message' | head -c 300)"
 fi
-# A cut upload resumes: release-gate/suites/tensord/pod-cells.sh (pc-resume) cuts one by killing Calcifer. A cancel never cuts
+# A cut upload resumes: release-gate/suites/engine/pod-cells.sh (pc-resume) cuts one by killing Calcifer. A cancel never cuts
 # one: the canceled run's upload goes on and the next run of the file waits for it (kept so: dedup, 11-09).
 
 step "a model upload by $M over an 8 Mbit/s link to the store (xs-172)"

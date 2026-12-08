@@ -144,7 +144,7 @@ pub(crate) struct Show {
 pub(crate) struct ModelShow {
     #[command(flatten)]
     show: Show,
-    // Dev-only (DEV.md): the lane a machine resolves, as TensorD asks the Hub for a slot (cl-1076).
+    // Dev-only (DEV.md): the lane a machine resolves, as Engine asks the Hub for a slot (cl-1076).
     /// Only the lane a machine with these GPUs resolves, by compute capability (8.9; several: one machine's).
     #[arg(long, value_name = "CC[,CC…]")]
     gpu: Option<String>,
