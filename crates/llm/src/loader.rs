@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use tensorfs::format::decode::ggml::Type as GgmlType;
+use tensorfs::format::decode::{self, PartMetadata};
 use tensorfs::format::{Body, Component, Dtype, Location, Part, Tensor};
 use tensorfs::gguf_names;
 use tensorfs::store::Checkpoint;
@@ -109,17 +110,53 @@ pub fn ggml_type_for_scheme(scheme: &str) -> Option<GgmlType> {
     GgmlType::by_name(suffix)
 }
 
+/// Returns `true` when `scheme` is a non-`ggml.*` TensorFS encoding that
+/// [`Checkpoint::read`] can decode to logical floating-point bytes (`fp8.*`, `int8.*`,
+/// `nvfp4`, `mxfp4`, `mxfp8`, `gptq.*`, `awq.*`, `bnb.*`, etc.).
+pub fn is_decodable_tensorfs_scheme(scheme: &str) -> bool {
+    !scheme.starts_with("ggml.") && decode::SCHEMES.iter().any(|s| s.name == scheme)
+}
+
+fn logical_dtype_byte_width(dtype: &Dtype) -> Option<usize> {
+    match dtype {
+        Dtype::F32 => Some(4),
+        Dtype::F16 | Dtype::BF16 => Some(2),
+        _ => None,
+    }
+}
+
+/// How a resolved `cozytensors` tensor's bytes are materialized for `libllama`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedSource {
+    /// Direct byte copy from a single TensorFS chunk [`Location`].
+    Direct(Location),
+    /// Decode a non-`ggml.*` `Body::Encoded` tensor via [`Checkpoint::read`] into
+    /// `logical_dtype` and pack contiguous 32-element blocks into `GGML_TYPE_Q8_0`.
+    TranscodeEncodedToQ8_0 { logical_dtype: Dtype },
+    /// Decode a non-`ggml.*` `Body::Encoded` tensor via [`Checkpoint::read`] directly into
+    /// its plain logical `ggml` dtype (`F32` / `F16` / `BF16`).
+    DecodeEncodedLogical { logical_dtype: Dtype },
+}
+
 /// Resolved ggml representation of one `cozytensors` tensor.
 #[derive(Clone, Debug)]
 pub struct ResolvedTensor<'a> {
     pub ggml_type: GgmlType,
-    pub primary: Location,
+    pub source: ResolvedSource,
     pub companions: Vec<&'a Part>,
 }
 
-/// Resolve the `ggml` type and primary data [`Location`] of a `cozytensors` [`Tensor`].
+/// Resolve the `ggml` type and byte-reading strategy of a `cozytensors` [`Tensor`].
 ///
-/// For `ggml.nvfp4`, also returns optional companion `.scale` and `.input_scale` parts.
+/// Supports:
+/// - Plain `Body::Data` tensors mapped directly to unblocked `ggml` types.
+/// - Native `ggml.*` `Body::Encoded` tensors (including optional companion parts such as
+///   `ggml.nvfp4` `.scale` / `.input_scale`).
+/// - Non-`ggml.*` decodable TensorFS encodings (`fp8.rowwise`, `fp8.tensorwise`,
+///   `fp8.blockwise`, `int8.rowwise`, `int8.tensorwise`, `nvfp4`, etc.), transcoded
+///   on-the-fly into `GGML_TYPE_Q8_0` for rank >= 2 weight matrices whose innermost dimension
+///   `ne[0]` is a positive multiple of 32, or decoded directly to their logical `BF16`/`F16`/`F32`
+///   representation otherwise.
 pub fn resolve_tensor_ggml(tensor: &Tensor) -> Result<ResolvedTensor<'_>> {
     match &tensor.body {
         Body::Data(loc) => {
@@ -131,30 +168,98 @@ pub fn resolve_tensor_ggml(tensor: &Tensor) -> Result<ResolvedTensor<'_>> {
             })?;
             Ok(ResolvedTensor {
                 ggml_type: ty,
-                primary: *loc,
+                source: ResolvedSource::Direct(*loc),
                 companions: Vec::new(),
             })
         }
         Body::Encoded { encoding, parts } => {
-            let ty = ggml_type_for_scheme(&encoding.scheme).ok_or_else(|| {
-                LoadError::UnsupportedEncoding {
+            if let Some(ty) = ggml_type_for_scheme(&encoding.scheme) {
+                let blocks = parts
+                    .iter()
+                    .find(|p| p.role == "blocks")
+                    .ok_or_else(|| LoadError::UnsupportedEncoding {
+                        tensor: tensor.key.clone(),
+                        detail: format!(
+                            "scheme `{}` is missing required `blocks` part",
+                            encoding.scheme
+                        ),
+                    })?;
+                let companions = parts.iter().filter(|p| p.role != "blocks").collect();
+                return Ok(ResolvedTensor {
+                    ggml_type: ty,
+                    source: ResolvedSource::Direct(blocks.at()),
+                    companions,
+                });
+            }
+
+            if !is_decodable_tensorfs_scheme(&encoding.scheme) {
+                return Err(LoadError::UnsupportedEncoding {
                     tensor: tensor.key.clone(),
-                    detail: format!("scheme `{}` is not a ggml.* block format", encoding.scheme),
-                }
-            })?;
-            let blocks = parts
+                    detail: format!(
+                        "scheme `{}` is neither a ggml.* block format nor a decodable TensorFS encoding",
+                        encoding.scheme
+                    ),
+                });
+            }
+
+            let part_meta: Vec<PartMetadata<'_>> = parts
                 .iter()
-                .find(|p| p.role == "blocks")
-                .ok_or_else(|| LoadError::UnsupportedEncoding {
+                .map(|p| {
+                    let len = usize::try_from(p.length).map_err(|_| {
+                        LoadError::UnsupportedEncoding {
+                            tensor: tensor.key.clone(),
+                            detail: format!(
+                                "scheme `{}` part `{}` byte length {} overflows usize",
+                                encoding.scheme, p.role, p.length
+                            ),
+                        }
+                    })?;
+                    Ok(PartMetadata {
+                        role: p.role.as_str(),
+                        dtype: &p.dtype,
+                        shape: &p.shape,
+                        len,
+                    })
+                })
+                .collect::<Result<_>>()?;
+            decode::check_metadata(&tensor.dtype, &tensor.shape, encoding, &part_meta).map_err(
+                |err| LoadError::UnsupportedEncoding {
                     tensor: tensor.key.clone(),
-                    detail: format!("scheme `{}` is missing required `blocks` part", encoding.scheme),
+                    detail: format!(
+                        "scheme `{}` failed metadata validation: {err}",
+                        encoding.scheme
+                    ),
+                },
+            )?;
+
+            let innermost = tensor.shape.last().copied().unwrap_or(0);
+            if tensor.shape.len() >= 2 && innermost > 0 && innermost.is_multiple_of(32) {
+                let q8_0 = GgmlType::by_name("q8_0").expect("q8_0 is a built-in ggml type");
+                Ok(ResolvedTensor {
+                    ggml_type: q8_0,
+                    source: ResolvedSource::TranscodeEncodedToQ8_0 {
+                        logical_dtype: tensor.dtype.clone(),
+                    },
+                    companions: Vec::new(),
+                })
+            } else {
+                let ty = ggml_type_for_plain_dtype(&tensor.dtype).ok_or_else(|| {
+                    LoadError::UnsupportedEncoding {
+                        tensor: tensor.key.clone(),
+                        detail: format!(
+                            "logical dtype {} for scheme `{}` has no direct ggml_type",
+                            tensor.dtype, encoding.scheme
+                        ),
+                    }
                 })?;
-            let companions = parts.iter().filter(|p| p.role != "blocks").collect();
-            Ok(ResolvedTensor {
-                ggml_type: ty,
-                primary: blocks.at(),
-                companions,
-            })
+                Ok(ResolvedTensor {
+                    ggml_type: ty,
+                    source: ResolvedSource::DecodeEncodedLogical {
+                        logical_dtype: tensor.dtype.clone(),
+                    },
+                    companions: Vec::new(),
+                })
+            }
         }
     }
 }
@@ -441,6 +546,28 @@ fn is_vision_only_tensor_key(key: &str) -> bool {
 
 // --------------------------------------------------------------------------- Tensor descriptor & plan
 
+/// How [`GgufMetadataPlan::read_tensor_bytes`] populates a [`MappedTensor`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TensorReadMode {
+    /// Copy raw bytes directly from [`MappedTensor::sources`] (plain `Body::Data` or native
+    /// `ggml.*` `Body::Encoded` blocks).
+    Direct,
+    /// Decode a non-`ggml.*` TensorFS `Body::Encoded` tensor via [`Checkpoint::read`] into
+    /// `logical_dtype` and pack contiguous 32-element blocks on-the-fly into `GGML_TYPE_Q8_0`.
+    TranscodeEncodedToQ8_0 {
+        component: String,
+        cozy_key: String,
+        logical_dtype: Dtype,
+    },
+    /// Decode a non-`ggml.*` TensorFS `Body::Encoded` tensor via [`Checkpoint::read`] directly
+    /// into its logical plain `ggml` dtype (`BF16` / `F16` / `F32`).
+    DecodeEncodedLogical {
+        component: String,
+        cozy_key: String,
+        logical_dtype: Dtype,
+    },
+}
+
 /// One tensor mapped from a `cozytensors` checkpoint into `libllama`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MappedTensor {
@@ -454,11 +581,14 @@ pub struct MappedTensor {
     pub ne: Vec<u64>,
     /// Expected byte length (`ggml_nbytes`).
     pub nbytes: u64,
-    /// Ordered TensorFS storage locations concatenated to form this tensor's raw bytes.
+    /// Ordered TensorFS storage locations concatenated to form this tensor's raw bytes
+    /// (empty when [`MappedTensor::read_mode`] decodes via [`Checkpoint::read`]).
     pub sources: Vec<Location>,
     /// Optional llama.cpp Q/K head count for row re-permutation when imported from a
     /// Transformers-keyed GGUF record.
     pub permute_heads: Option<u64>,
+    /// Strategy used by [`GgufMetadataPlan::read_tensor_bytes`] to populate this tensor.
+    pub read_mode: TensorReadMode,
 }
 
 /// Options controlling in-memory [`GgufMetadataPlan`] construction and early-exit pruning.
@@ -690,6 +820,7 @@ impl GgufMetadataPlan {
                 nbytes,
                 sources,
                 permute_heads: row.permute,
+                read_mode: TensorReadMode::Direct,
             });
         }
 
@@ -729,7 +860,6 @@ impl GgufMetadataPlan {
                 Err(err) => return Err(err),
             };
             let ty = resolved.ggml_type;
-            let loc = resolved.primary;
             let extras = resolved.companions;
             if tensor.shape.len() > GGML_MAX_DIMS && is_vision_only_tensor_key(&tensor.key) {
                 continue;
@@ -737,13 +867,34 @@ impl GgufMetadataPlan {
             let ne = cozy_shape_to_ggml_ne(&tensor.key, ty, &tensor.shape)?;
             let numel: u64 = ne.iter().product();
             let nbytes = ty.bytes(numel).expect("validated by cozy_shape_to_ggml_ne");
-            if loc.length != nbytes {
-                return Err(LoadError::ByteLengthMismatch {
-                    tensor: tensor.key.clone(),
-                    expected: nbytes,
-                    found: loc.length,
-                });
-            }
+            let (sources, read_mode) = match resolved.source {
+                ResolvedSource::Direct(loc) => {
+                    if loc.length != nbytes {
+                        return Err(LoadError::ByteLengthMismatch {
+                            tensor: tensor.key.clone(),
+                            expected: nbytes,
+                            found: loc.length,
+                        });
+                    }
+                    (vec![loc], TensorReadMode::Direct)
+                }
+                ResolvedSource::TranscodeEncodedToQ8_0 { logical_dtype } => (
+                    Vec::new(),
+                    TensorReadMode::TranscodeEncodedToQ8_0 {
+                        component: component.name.clone(),
+                        cozy_key: tensor.key.clone(),
+                        logical_dtype,
+                    },
+                ),
+                ResolvedSource::DecodeEncodedLogical { logical_dtype } => (
+                    Vec::new(),
+                    TensorReadMode::DecodeEncodedLogical {
+                        component: component.name.clone(),
+                        cozy_key: tensor.key.clone(),
+                        logical_dtype,
+                    },
+                ),
+            };
 
             let (llama_name, permute_heads) = if let Some(arch) = arch_name.as_deref()
                 && let Some(mapped) = map_hf_tensor_to_gguf(arch, &tensor.key)
@@ -771,8 +922,9 @@ impl GgufMetadataPlan {
                 ggml_type_name: ty.name.to_owned(),
                 ne,
                 nbytes,
-                sources: vec![loc],
+                sources,
                 permute_heads,
+                read_mode,
             });
 
             // Companion parts (e.g. `ggml.nvfp4` `.scale` / `.input_scale`).
@@ -828,6 +980,7 @@ impl GgufMetadataPlan {
                     nbytes: extra_nbytes,
                     sources: vec![extra_loc],
                     permute_heads: None,
+                    read_mode: TensorReadMode::Direct,
                 });
             }
         }
@@ -1020,7 +1173,8 @@ impl GgufMetadataPlan {
     }
 
     /// Read a tensor's raw ggml bytes from `ck` into `dst` (applying llama's Q/K row
-    /// re-permutation if the tensor was imported with `permute_heads`).
+    /// re-permutation if the tensor was imported with `permute_heads`, and decoding/packing
+    /// non-`ggml.*` TensorFS encodings on-the-fly when configured).
     pub fn read_tensor_bytes(
         &self,
         ck: &Checkpoint,
@@ -1037,16 +1191,80 @@ impl GgufMetadataPlan {
                 found: dst.len() as u64,
             });
         }
-        let mut cursor = 0usize;
-        for loc in &info.sources {
-            let len = loc.length as usize;
-            ck.bytes_into(loc, &mut dst[cursor..cursor + len])?;
-            cursor += len;
-        }
-        if let Some(heads) = info.permute_heads {
-            let rows = info.ne.get(1).copied().unwrap_or(info.ne[0]);
-            let permuted = permute_qk_rows(dst, rows, heads)?;
-            dst.copy_from_slice(&permuted);
+        match &info.read_mode {
+            TensorReadMode::Direct => {
+                let mut cursor = 0usize;
+                for loc in &info.sources {
+                    let len = loc.length as usize;
+                    ck.bytes_into(loc, &mut dst[cursor..cursor + len])?;
+                    cursor += len;
+                }
+                if let Some(heads) = info.permute_heads {
+                    let rows = info.ne.get(1).copied().unwrap_or(info.ne[0]);
+                    let permuted = permute_qk_rows(dst, rows, heads)?;
+                    dst.copy_from_slice(&permuted);
+                }
+            }
+            TensorReadMode::DecodeEncodedLogical {
+                component,
+                cozy_key,
+                ..
+            } => {
+                let mut decoded = ck.read(component, cozy_key)?;
+                if decoded.len() as u64 != info.nbytes {
+                    return Err(LoadError::ByteLengthMismatch {
+                        tensor: llama_name.to_owned(),
+                        expected: info.nbytes,
+                        found: decoded.len() as u64,
+                    });
+                }
+                if let Some(heads) = info.permute_heads {
+                    let rows = info.ne.get(1).copied().unwrap_or(info.ne[0]);
+                    decoded = permute_qk_rows(&decoded, rows, heads)?;
+                }
+                dst.copy_from_slice(&decoded);
+            }
+            TensorReadMode::TranscodeEncodedToQ8_0 {
+                component,
+                cozy_key,
+                logical_dtype,
+            } => {
+                let mut decoded = ck.read(component, cozy_key)?;
+                let elem_bytes = logical_dtype_byte_width(logical_dtype).ok_or_else(|| {
+                    LoadError::UnsupportedEncoding {
+                        tensor: llama_name.to_owned(),
+                        detail: format!("cannot pack logical dtype {logical_dtype} to q8_0"),
+                    }
+                })?;
+                let numel = info
+                    .ne
+                    .iter()
+                    .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+                    .ok_or_else(|| LoadError::InvalidShape {
+                        tensor: llama_name.to_owned(),
+                        shape: info.ne.clone(),
+                        ggml_type: info.ggml_type_name.clone(),
+                        detail: "element count overflows u64".into(),
+                    })?;
+                let expected_logical =
+                    numel.checked_mul(elem_bytes as u64).ok_or_else(|| {
+                        LoadError::Metadata(format!(
+                            "logical byte length overflow for `{llama_name}`"
+                        ))
+                    })?;
+                if decoded.len() as u64 != expected_logical {
+                    return Err(LoadError::ByteLengthMismatch {
+                        tensor: llama_name.to_owned(),
+                        expected: expected_logical,
+                        found: decoded.len() as u64,
+                    });
+                }
+                if let Some(heads) = info.permute_heads {
+                    let rows = info.ne.get(1).copied().unwrap_or(info.ne[0]);
+                    decoded = permute_qk_rows(&decoded, rows, heads)?;
+                }
+                pack_logical_to_q8_0(logical_dtype, &decoded, dst, llama_name)?;
+            }
         }
         Ok(())
     }
@@ -1086,6 +1304,89 @@ impl GgufMetadataPlan {
         out.resize(padded, 0);
         Ok(out)
     }
+}
+
+/// Pack contiguous decoded logical tensor bytes (`F32`, `F16`, or `BF16`) into 34-byte
+/// `GGML_TYPE_Q8_0` blocks (`f16` scale `d` + 32 signed `i8` quantized elements).
+pub fn pack_logical_to_q8_0(
+    logical_dtype: &Dtype,
+    logical_bytes: &[u8],
+    dst: &mut [u8],
+    tensor_name: &str,
+) -> Result<()> {
+    let elem_bytes = logical_dtype_byte_width(logical_dtype).ok_or_else(|| {
+        LoadError::UnsupportedEncoding {
+            tensor: tensor_name.to_owned(),
+            detail: format!("cannot pack logical dtype {logical_dtype} to q8_0"),
+        }
+    })?;
+    let chunk_bytes = 32 * elem_bytes;
+    if !logical_bytes.len().is_multiple_of(chunk_bytes) {
+        return Err(LoadError::ByteLengthMismatch {
+            tensor: tensor_name.to_owned(),
+            expected: (logical_bytes.len() as u64).next_multiple_of(chunk_bytes as u64),
+            found: logical_bytes.len() as u64,
+        });
+    }
+    let num_blocks = logical_bytes.len() / chunk_bytes;
+    let expected_dst = (num_blocks as u64)
+        .checked_mul(34)
+        .ok_or_else(|| LoadError::Metadata(format!("q8_0 byte length overflow for `{tensor_name}`")))?;
+    if dst.len() as u64 != expected_dst {
+        return Err(LoadError::ByteLengthMismatch {
+            tensor: tensor_name.to_owned(),
+            expected: expected_dst,
+            found: dst.len() as u64,
+        });
+    }
+
+    for (src_block, dst_block) in logical_bytes
+        .chunks_exact(chunk_bytes)
+        .zip(dst.as_chunks_mut::<34>().0)
+    {
+        let mut vals = [0.0f32; 32];
+        match logical_dtype {
+            Dtype::F32 => {
+                for (v, raw) in vals.iter_mut().zip(src_block.as_chunks::<4>().0) {
+                    let f = f32::from_le_bytes(*raw);
+                    *v = if f.is_finite() { f } else { 0.0 };
+                }
+            }
+            Dtype::BF16 => {
+                for (v, raw) in vals.iter_mut().zip(src_block.as_chunks::<2>().0) {
+                    let f = decode::elem::bf16(u16::from_le_bytes(*raw));
+                    *v = if f.is_finite() { f } else { 0.0 };
+                }
+            }
+            Dtype::F16 => {
+                for (v, raw) in vals.iter_mut().zip(src_block.as_chunks::<2>().0) {
+                    let f = decode::elem::f16(u16::from_le_bytes(*raw));
+                    *v = if f.is_finite() { f } else { 0.0 };
+                }
+            }
+            _ => unreachable!("checked by logical_dtype_byte_width"),
+        }
+
+        let mut amax = 0.0f32;
+        for &v in &vals {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        let d = amax / 127.0;
+        let id = if d != 0.0 {
+            let inv = 1.0 / d;
+            if inv.is_finite() { inv } else { 0.0 }
+        } else {
+            0.0
+        };
+        dst_block[0..2].copy_from_slice(&crate::mmproj::f32_to_f16(d).to_le_bytes());
+        for (q, &v) in dst_block[2..34].iter_mut().zip(&vals) {
+            *q = (v * id).round().clamp(-127.0, 127.0) as i8 as u8;
+        }
+    }
+    Ok(())
 }
 
 /// Re-apply llama.cpp's interleaved rotary Q/K row permutation (`upstream row u -> gguf row g`).
@@ -2069,5 +2370,480 @@ mod tests {
             .expect("5D and FP8 vision-only tensors must not break text-LLM load plan");
         assert!(plan.tensor("token_embd.weight").is_some());
         assert_eq!(plan.tensors.len(), 1);
+    }
+
+    fn dequantize_q8_0(bytes: &[u8]) -> Vec<f32> {
+        assert_eq!(bytes.len() % 34, 0, "q8_0 bytes must be whole 34-byte blocks");
+        let mut out = Vec::with_capacity((bytes.len() / 34) * 32);
+        for block in bytes.as_chunks::<34>().0 {
+            let d = decode::elem::f16(u16::from_le_bytes([block[0], block[1]]));
+            for &q in &block[2..34] {
+                out.push((q as i8 as f32) * d);
+            }
+        }
+        out
+    }
+
+    fn encode_fp8_rowwise_parts(
+        shape: &[u64],
+        logical_dtype: &Dtype,
+        values: &[f32],
+    ) -> Vec<tensorfs::format::encode::OwnedPart> {
+        use tensorfs::format::decode::PartBytes;
+        use tensorfs::format::encode::{quantize_measured, Input, FP8_ROWWISE_STRATEGY};
+
+        let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let encoding = Encoding::fp8_rowwise();
+        let arrays = BTreeMap::from([(
+            "values",
+            PartBytes {
+                dtype: &Dtype::F32,
+                shape,
+                bytes: &raw,
+            },
+        )]);
+        let input = Input {
+            dtype: logical_dtype,
+            shape,
+            encoding: &encoding,
+            arrays: &arrays,
+        };
+        quantize_measured(&input, FP8_ROWWISE_STRATEGY)
+            .expect("fp8.rowwise encode")
+            .parts
+    }
+
+    fn append_aligned_part(
+        chunk: &mut Vec<u8>,
+        role: &str,
+        dtype: Dtype,
+        shape: Vec<u64>,
+        bytes: &[u8],
+    ) -> Part {
+        let aligned = chunk.len().next_multiple_of(4096);
+        chunk.resize(aligned, 0);
+        let offset = chunk.len() as u64;
+        chunk.extend_from_slice(bytes);
+        Part {
+            role: role.to_owned(),
+            dtype,
+            shape,
+            chunk: 0,
+            offset,
+            length: bytes.len() as u64,
+        }
+    }
+
+    #[test]
+    fn fp8_rowwise_2d_weight_transcodes_on_the_fly_to_q8_0_with_qk_permutation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let mut chunk = Vec::new();
+
+        // 1. Standard 2D [4, 64] linear weight encoded with TensorFS's real `fp8.rowwise` encoder.
+        // Values stay well within [-0.5, 0.5] so FP8 + Q8_0 roundtrip stays tightly bounded (< 0.02).
+        let mlp_shape = vec![4u64, 64u64];
+        let mut mlp_vals = Vec::with_capacity(4 * 64);
+        for r in 0..4usize {
+            for c in 0..64usize {
+                let sign = if (r + c) % 2 == 0 { 1.0f32 } else { -1.0f32 };
+                // Exact multiples of 1/32 in [-0.5, 0.5] plus a zero entry.
+                let mag = if c == 0 {
+                    0.0
+                } else {
+                    (((r * 7 + c) % 16) as f32 + 1.0) / 32.0
+                };
+                mlp_vals.push(sign * mag);
+            }
+        }
+        let mlp_owned = encode_fp8_rowwise_parts(&mlp_shape, &Dtype::BF16, &mlp_vals);
+        let mlp_parts: Vec<Part> = mlp_owned
+            .iter()
+            .map(|p| append_aligned_part(&mut chunk, &p.role, p.dtype.clone(), p.shape.clone(), &p.bytes))
+            .collect();
+
+        // 2. Q-projection [8, 64] under `mistral3` with 2 heads (head_dim = 4) to verify
+        // Q/K row permutation happens BEFORE Q8_0 block packing.
+        // Give each upstream row `u` a distinct constant value so permutation is unambiguous.
+        let q_shape = vec![8u64, 64u64];
+        let row_markers: [f32; 8] = [-0.4, -0.3, -0.2, -0.1, 0.1, 0.2, 0.3, 0.4];
+        let mut q_vals = Vec::with_capacity(8 * 64);
+        for &m in &row_markers {
+            q_vals.extend(std::iter::repeat_n(m, 64));
+        }
+        let q_owned = encode_fp8_rowwise_parts(&q_shape, &Dtype::BF16, &q_vals);
+        let q_parts: Vec<Part> = q_owned
+            .iter()
+            .map(|p| append_aligned_part(&mut chunk, &p.role, p.dtype.clone(), p.shape.clone(), &p.bytes))
+            .collect();
+
+        let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
+
+        let mut gguf_kv = serde_json::Map::new();
+        gguf_kv.insert(
+            "general.architecture".into(),
+            serde_json::json!({"type": "STRING", "value": "mistral3"}),
+        );
+        gguf_kv.insert(
+            "mistral3.attention.head_count".into(),
+            serde_json::json!({"type": "UINT32", "value": 2}),
+        );
+        let mut config = Config::new();
+        config.insert("gguf".into(), Json::Object(gguf_kv));
+
+        let t_mlp = Tensor {
+            key: "language_model.model.layers.0.mlp.up_proj.weight".into(),
+            dtype: Dtype::BF16,
+            shape: mlp_shape,
+            body: Body::Encoded {
+                encoding: Encoding::fp8_rowwise(),
+                parts: mlp_parts,
+            },
+        };
+        let t_q = Tensor {
+            key: "language_model.model.layers.0.self_attn.q_proj.weight".into(),
+            dtype: Dtype::BF16,
+            shape: q_shape,
+            body: Body::Encoded {
+                encoding: Encoding::fp8_rowwise(),
+                parts: q_parts,
+            },
+        };
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "text_encoder".into(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config,
+                tensors: vec![t_mlp, t_q],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .expect("valid header");
+        let header_ref = store
+            .put_bytes(&header.to_cbor().expect("cbor"))
+            .expect("put header");
+        let ck = store.checkpoint(&header_ref).expect("open checkpoint");
+
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("text_encoder"))
+            .expect("build plan for fp8.rowwise component");
+
+        // Verify MLP weight mapped to Q8_0 with exact (numel / 32) * 34 byte count.
+        let mlp = plan.tensor("blk.0.ffn_up.weight").expect("ffn_up");
+        assert_eq!(mlp.ggml_type_id, 8);
+        assert_eq!(mlp.ggml_type_name, "q8_0");
+        assert_eq!(mlp.ne, vec![64, 4]);
+        assert_eq!(mlp.nbytes, ((4 * 64) / 32) * 34);
+        assert!(matches!(
+            mlp.read_mode,
+            TensorReadMode::TranscodeEncodedToQ8_0 { .. }
+        ));
+
+        let mut mlp_q8_buf = vec![0u8; mlp.nbytes as usize];
+        plan.read_tensor_bytes(&ck, "blk.0.ffn_up.weight", &mut mlp_q8_buf)
+            .expect("read transcoded q8_0 bytes");
+        let mlp_dequant = dequantize_q8_0(&mlp_q8_buf);
+        assert_eq!(mlp_dequant.len(), mlp_vals.len());
+
+        // Compare against both TensorFS decoded logical BF16 values and original f32 values.
+        let decoded_logical = ck
+            .read("text_encoder", "language_model.model.layers.0.mlp.up_proj.weight")
+            .expect("ck.read");
+        let logical_f32: Vec<f32> = decoded_logical
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| decode::elem::bf16(u16::from_le_bytes(*c)))
+            .collect();
+        let mut max_err_vs_logical = 0.0f32;
+        let mut max_err_vs_orig = 0.0f32;
+        for ((&got, &log_v), &orig) in mlp_dequant
+            .iter()
+            .zip(&logical_f32)
+            .zip(&mlp_vals)
+        {
+            max_err_vs_logical = max_err_vs_logical.max((got - log_v).abs());
+            max_err_vs_orig = max_err_vs_orig.max((got - orig).abs());
+        }
+        assert!(
+            max_err_vs_logical < 0.01,
+            "q8_0 error vs decoded logical BF16 too large: {max_err_vs_logical}"
+        );
+        assert!(
+            max_err_vs_orig < 0.02,
+            "fp8.rowwise -> q8_0 error vs original f32 too large: {max_err_vs_orig}"
+        );
+
+        // Verify Q-projection mapped to Q8_0 with permute_heads = Some(2) and rows interleaved.
+        let q = plan.tensor("blk.0.attn_q.weight").expect("attn_q");
+        assert_eq!(q.ggml_type_name, "q8_0");
+        assert_eq!(q.ne, vec![64, 8]);
+        assert_eq!(q.nbytes, ((8 * 64) / 32) * 34);
+        assert_eq!(q.permute_heads, Some(2));
+
+        let mut q_buf = vec![0u8; q.nbytes as usize];
+        plan.read_tensor_bytes(&ck, "blk.0.attn_q.weight", &mut q_buf)
+            .expect("read permuted q8_0 bytes");
+        let q_dequant = dequantize_q8_0(&q_buf);
+        // For head_dim=4, upstream [0,1,2,3] -> gguf [0,2,1,3], so gguf row g receives:
+        // g=0 <- u=0 (-0.4), g=1 <- u=2 (-0.2), g=2 <- u=1 (-0.3), g=3 <- u=3 (-0.1),
+        // g=4 <- u=4 (0.1),  g=5 <- u=6 (0.3),  g=6 <- u=5 (0.2),  g=7 <- u=7 (0.4).
+        let expected_row_order = [-0.4f32, -0.2, -0.3, -0.1, 0.1, 0.3, 0.2, 0.4];
+        for (g, &expected) in expected_row_order.iter().enumerate() {
+            let row = &q_dequant[g * 64..(g + 1) * 64];
+            for &val in row {
+                assert!(
+                    (val - expected).abs() < 0.02,
+                    "permuted row {g}: expected ~{expected}, got {val}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fp8_encoded_non_multiple_of_32_and_1d_fallback_to_logical_dtype() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let mut chunk = Vec::new();
+
+        // 1. 2D `fp8.rowwise` with ne[0] = 20 (not divisible by 32) -> must fall back to BF16.
+        let shape_2d = vec![2u64, 20u64];
+        let vals_2d: Vec<f32> = (0..40).map(|i| (i as f32 - 20.0) * 0.05).collect();
+        let owned_2d = encode_fp8_rowwise_parts(&shape_2d, &Dtype::BF16, &vals_2d);
+        let parts_2d: Vec<Part> = owned_2d
+            .iter()
+            .map(|p| append_aligned_part(&mut chunk, &p.role, p.dtype.clone(), p.shape.clone(), &p.bytes))
+            .collect();
+
+        // 2. 1D `fp8.tensorwise` with shape [64] (rank 1 < 2 even though 64 % 32 == 0) -> F32.
+        // Valid finite E4M3 codes (0x38 = 1.0, 0xb8 = -1.0; only 0x7f / 0xff are NaN).
+        let codes_1d: Vec<u8> = (0..64u8)
+            .map(|i| if i % 2 == 0 { 0x30 + (i / 2) } else { 0xb0 + (i / 2) })
+            .collect();
+        let scale_1d = 0.5f32.to_le_bytes();
+        let parts_1d = vec![
+            append_aligned_part(&mut chunk, "weight", Dtype::F8_E4M3, vec![64], &codes_1d),
+            append_aligned_part(&mut chunk, "scale", Dtype::F32, vec![1], &scale_1d),
+        ];
+
+        let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config: Config::new(),
+                tensors: vec![
+                    Tensor {
+                        key: "blk.0.narrow.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: shape_2d,
+                        body: Body::Encoded {
+                            encoding: Encoding::fp8_rowwise(),
+                            parts: parts_2d,
+                        },
+                    },
+                    Tensor {
+                        key: "blk.0.vec.weight".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![64],
+                        body: Body::Encoded {
+                            encoding: Encoding::fp8_tensorwise(),
+                            parts: parts_1d,
+                        },
+                    },
+                ],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .expect("valid header");
+        let header_ref = store
+            .put_bytes(&header.to_cbor().expect("cbor"))
+            .expect("put header");
+        let ck = store.checkpoint(&header_ref).expect("open checkpoint");
+
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("model")).expect("build plan");
+
+        let narrow = plan.tensor("blk.0.narrow.weight").expect("narrow");
+        assert_eq!(narrow.ggml_type_name, "bf16");
+        assert_eq!(narrow.ne, vec![20, 2]);
+        assert_eq!(narrow.nbytes, 2 * 20 * 2);
+        assert!(matches!(
+            narrow.read_mode,
+            TensorReadMode::DecodeEncodedLogical { .. }
+        ));
+        let mut narrow_buf = vec![0u8; narrow.nbytes as usize];
+        plan.read_tensor_bytes(&ck, "blk.0.narrow.weight", &mut narrow_buf)
+            .expect("read narrow logical bf16");
+        assert_eq!(
+            narrow_buf,
+            ck.read("model", "blk.0.narrow.weight").expect("ck.read narrow")
+        );
+
+        let vec_t = plan.tensor("blk.0.vec.weight").expect("vec");
+        assert_eq!(vec_t.ggml_type_name, "f32");
+        assert_eq!(vec_t.ne, vec![64]);
+        assert_eq!(vec_t.nbytes, 64 * 4);
+        assert!(matches!(
+            vec_t.read_mode,
+            TensorReadMode::DecodeEncodedLogical { .. }
+        ));
+        let mut vec_buf = vec![0u8; vec_t.nbytes as usize];
+        plan.read_tensor_bytes(&ck, "blk.0.vec.weight", &mut vec_buf)
+            .expect("read 1d logical f32");
+        assert_eq!(
+            vec_buf,
+            ck.read("model", "blk.0.vec.weight").expect("ck.read 1d")
+        );
+    }
+
+    #[test]
+    fn int8_rowwise_transcodes_to_q8_0_and_unknown_or_malformed_schemes_fail_loudly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let mut chunk = Vec::new();
+
+        // Synthetic 2D [2, 32] `int8.rowwise` tensor with exact integer codes and row scales.
+        let mut weight_i8 = Vec::with_capacity(64);
+        let scales = [0.02f32, 0.05f32];
+        let mut expected = Vec::with_capacity(64);
+        for (r, &s) in scales.iter().enumerate() {
+            for c in 0..32i8 {
+                let q = (c - 16) * 4 + (r as i8);
+                weight_i8.push(q as u8);
+                expected.push((q as f32) * s);
+            }
+        }
+        let scale_bytes: Vec<u8> = scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let parts = vec![
+            append_aligned_part(&mut chunk, "weight", Dtype::I8, vec![2, 32], &weight_i8),
+            append_aligned_part(&mut chunk, "scale", Dtype::F32, vec![2], &scale_bytes),
+        ];
+        let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config: Config::new(),
+                tensors: vec![Tensor {
+                    key: "blk.0.attn_v.weight".into(),
+                    dtype: Dtype::F16,
+                    shape: vec![2, 32],
+                    body: Body::Encoded {
+                        encoding: Encoding {
+                            scheme: "int8.rowwise".into(),
+                            params: BTreeMap::new(),
+                        },
+                        parts,
+                    },
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .expect("valid header");
+        let header_ref = store
+            .put_bytes(&header.to_cbor().expect("cbor"))
+            .expect("put header");
+        let ck = store.checkpoint(&header_ref).expect("open checkpoint");
+
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("model")).expect("int8 plan");
+        let v = plan.tensor("blk.0.attn_v.weight").expect("attn_v");
+        assert_eq!(v.ggml_type_name, "q8_0");
+        assert_eq!(v.nbytes, 68);
+        let mut buf = vec![0u8; 68];
+        plan.read_tensor_bytes(&ck, "blk.0.attn_v.weight", &mut buf)
+            .expect("read int8.rowwise as q8_0");
+        let dequant = dequantize_q8_0(&buf);
+        for (&got, &want) in dequant.iter().zip(&expected) {
+            assert!(
+                (got - want).abs() < 0.015,
+                "int8.rowwise -> q8_0 mismatch: got {got}, want {want}"
+            );
+        }
+
+        // Negative test 1: unknown/bogus scheme MUST still fail loudly with UnsupportedEncoding.
+        let bogus = Tensor {
+            key: "blk.0.bogus.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![2, 32],
+            body: Body::Encoded {
+                encoding: Encoding {
+                    scheme: "unknown.bogus".into(),
+                    params: BTreeMap::new(),
+                },
+                parts: vec![Part {
+                    role: "weight".into(),
+                    dtype: Dtype::U8,
+                    shape: vec![2, 32],
+                    chunk: 0,
+                    offset: 0,
+                    length: 64,
+                }],
+            },
+        };
+        let err = resolve_tensor_ggml(&bogus).expect_err("must reject unknown.bogus scheme");
+        assert!(
+            matches!(err, LoadError::UnsupportedEncoding { .. }),
+            "expected UnsupportedEncoding, got {err}"
+        );
+
+        // Negative test 2: known scheme missing required `scale` part MUST fail at plan time.
+        let malformed = Tensor {
+            key: "blk.0.malformed.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![2, 32],
+            body: Body::Encoded {
+                encoding: Encoding::fp8_rowwise(),
+                parts: vec![Part {
+                    role: "weight".into(),
+                    dtype: Dtype::F8_E4M3,
+                    shape: vec![2, 32],
+                    chunk: 0,
+                    offset: 0,
+                    length: 64,
+                }],
+            },
+        };
+        let err =
+            resolve_tensor_ggml(&malformed).expect_err("must reject malformed fp8.rowwise");
+        assert!(
+            matches!(err, LoadError::UnsupportedEncoding { .. }),
+            "expected UnsupportedEncoding, got {err}"
+        );
+    }
+
+    #[test]
+    fn pack_logical_to_q8_0_handles_zeros_and_non_finite_values() {
+        let mut vals = [0.0f32; 64];
+        // Block 0: all zeros. Block 1: includes NaN, +Inf, -Inf alongside finite values.
+        vals[32] = f32::NAN;
+        vals[33] = f32::INFINITY;
+        vals[34] = f32::NEG_INFINITY;
+        vals[35] = 1.25;
+        vals[36] = -2.5;
+        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut dst = vec![0u8; 68];
+        pack_logical_to_q8_0(&Dtype::F32, &raw, &mut dst, "edge_cases")
+            .expect("pack q8_0 edge cases");
+        let dequant = dequantize_q8_0(&dst);
+        assert!(dequant[..32].iter().all(|&v| v == 0.0));
+        assert!(dequant[32..].iter().all(|v| v.is_finite()));
+        assert_eq!(dequant[32], 0.0);
+        assert_eq!(dequant[33], 0.0);
+        assert_eq!(dequant[34], 0.0);
+        assert!((dequant[35] - 1.25).abs() < 0.02);
+        assert!((dequant[36] - (-2.5)).abs() < 0.02);
     }
 }
