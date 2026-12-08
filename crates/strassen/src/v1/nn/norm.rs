@@ -100,15 +100,44 @@ impl RMSNorm {
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
-            if x_c.dtype() != DType::Bf16 {
-                return Err(Error::Unsupported(format!(
-                    "CUDA RMSNorm currently requires BF16 (got {})",
-                    x_c.dtype()
-                )));
-            }
             let cuda = ctx.engine().cuda_inner()?;
             let x_va = cuda.resolve_va(&x_c)?;
             let out_va = cuda.resolve_va(&out)?;
+            if x_c.dtype() == DType::F32 {
+                if shift.is_some() || scale.is_some() {
+                    return Err(Error::Unsupported(
+                        "CUDA FP32 RMSNorm::forward_adaln is not yet exported by sidecar; use non-AdaLN FP32 RMSNorm or BF16".into(),
+                    ));
+                }
+                let w_va = match &self.weight {
+                    Some(w) => {
+                        if w.dtype != DType::F32 {
+                            return Err(Error::Config(format!(
+                                "CUDA FP32 RMSNorm requires F32 weight (got {})",
+                                w.dtype
+                            )));
+                        }
+                        Some(cuda.resolve_va(w.as_tensor())?)
+                    }
+                    None => None,
+                };
+                cuda.ops().rmsnorm_fp32(
+                    x_va,
+                    w_va,
+                    out_va,
+                    rows as i64,
+                    cols as i32,
+                    self.eps,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(out);
+            }
+            if x_c.dtype() != DType::Bf16 {
+                return Err(Error::Unsupported(format!(
+                    "CUDA RMSNorm requires BF16 or F32 (got {})",
+                    x_c.dtype()
+                )));
+            }
             let w_va = match &self.weight {
                 Some(w) => Some(cuda.resolve_va(w.as_tensor())?),
                 None => None,
@@ -667,6 +696,13 @@ impl LayerScale {
                 y.shape()
             )));
         }
+        if x.dtype() != y.dtype() {
+            return Err(Error::Config(format!(
+                "LayerScale::apply_residual_in_place dtype mismatch: x={}, y={}",
+                x.dtype(),
+                y.dtype()
+            )));
+        }
         let cols = x.dim(-1)?;
         if cols != self.dim {
             return Err(Error::Config(format!(
@@ -678,26 +714,47 @@ impl LayerScale {
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
-            if !x.is_contiguous() || !y.is_contiguous() || x.dtype() != DType::Bf16 {
+            if !x.is_contiguous() || !y.is_contiguous() {
                 return Err(Error::Unsupported(
-                    "CUDA LayerScale requires contiguous BF16 tensors".into(),
+                    "CUDA LayerScale requires contiguous x and y tensors".into(),
                 ));
             }
             let cuda = ctx.engine().cuda_inner()?;
             let x_va = cuda.resolve_va(x)?;
             let y_va = cuda.resolve_va(y)?;
             let s_va = cuda.resolve_va(self.scale.as_tensor())?;
-            cuda.ops().fused_gate_residual_bf16(
-                x_va,
-                x_va,
-                y_va,
-                Some(s_va),
-                rows as i64,
-                cols as i32,
-                rows.max(1) as i64,
-                cuda.compute_stream(),
-            )?;
-            return Ok(());
+            if (x.dtype() == DType::F32 || x.dtype() == DType::Bf16)
+                && self.scale.dtype == DType::F32
+            {
+                cuda.ops().layerscale_residual_bf16_f32(
+                    x_va,
+                    y_va,
+                    s_va,
+                    rows as i64,
+                    cols as i32,
+                    x.dtype() == DType::F32,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(());
+            }
+            if x.dtype() == DType::Bf16 && self.scale.dtype == DType::Bf16 {
+                cuda.ops().fused_gate_residual_bf16(
+                    x_va,
+                    x_va,
+                    y_va,
+                    Some(s_va),
+                    rows as i64,
+                    cols as i32,
+                    rows.max(1) as i64,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(());
+            }
+            return Err(Error::Unsupported(format!(
+                "CUDA LayerScale requires BF16/F32 activations with F32 scale (or BF16 activations with BF16 scale); got act={}, scale={}",
+                x.dtype(),
+                self.scale.dtype
+            )));
         }
 
         let mut x_vals = ctx.engine().read_tensor_f32_cpu(x)?;

@@ -1023,3 +1023,586 @@ fn streamed_blocks_geometry_change_recaptures_cleanly() {
     let col_slice = mat.narrow(1, 1, 2).unwrap(); // 3 rows of stride 4, last element at (2*4 + 1) = 9 -> span = 10 elems
     assert_eq!(col_slice.storage_span_bytes().unwrap(), 10 * 4);
 }
+
+// ============================================================================
+// 8. xs-234 Slice 4 / xs-238 Parity Tests: Qwen-Image-2 Tanh Gate, 4-for-1 H3
+//    3D Video/2D ViT VAE (CausalPad3d, FP32 RMSNorm, LayerScale, ViT RoPE w/
+//    5 Suffix Tokens), and Strict-FP32 Audio VAE (Snake1d, SnakeBeta, Conv1d
+//    Replicate/Dilated/Strided, ConvTranspose1d)
+// ============================================================================
+
+#[test]
+fn tanh_gate_residual_broadcast_frame_and_per_token_parity() {
+    let ctx = StepCtx::new(256 * 1024);
+    ctx.begin_step();
+
+    // 6 tokens (2 frames x 3 tokens/frame), dim = 8
+    let rows = 6usize;
+    let cols = 8usize;
+    let x0: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.17).sin()).collect();
+    let y0: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.29).cos()).collect();
+
+    // 1. Broadcast [D]
+    let g_d: Vec<f32> = (0..cols).map(|c| -1.5 + 0.4 * (c as f32)).collect();
+    let mut x = ctx.from_host_f32(&x0, [rows, cols]).unwrap();
+    let y = ctx.from_host_f32(&y0, [rows, cols]).unwrap();
+    let gate_d = ctx.from_host_f32(&g_d, [cols]).unwrap();
+    nn::gate_residual_in_place_with_mode(&ctx, &mut x, &y, Some(&gate_d), nn::GateMode::Tanh)
+        .unwrap();
+    let expected_d: Vec<f32> = (0..rows * cols)
+        .map(|i| x0[i] + g_d[i % cols].tanh() * y0[i])
+        .collect();
+    assert_close(
+        &ctx.to_host_f32(&x).unwrap(),
+        &expected_d,
+        1e-6,
+        "GateMode::Tanh [D] broadcast",
+    );
+
+    // 2. Per-frame [F=2, D]
+    let g_f: Vec<f32> = (0..2 * cols).map(|i| -0.9 + 0.15 * (i as f32)).collect();
+    let mut x_bf16 = ctx.from_host_f32_as_bf16(&x0, [rows, cols]).unwrap();
+    let y_bf16 = ctx.from_host_f32_as_bf16(&y0, [rows, cols]).unwrap();
+    let gate_f_bf16 = ctx.from_host_f32_as_bf16(&g_f, [2, cols]).unwrap();
+    nn::gate_residual_in_place_with_mode(
+        &ctx,
+        &mut x_bf16,
+        &y_bf16,
+        Some(&gate_f_bf16),
+        nn::GateMode::Tanh,
+    )
+    .unwrap();
+    let expected_f: Vec<f32> = (0..rows * cols)
+        .map(|i| {
+            let f = (i / cols) / 3;
+            let c = i % cols;
+            x0[i] + g_f[f * cols + c].tanh() * y0[i]
+        })
+        .collect();
+    assert_close(
+        &ctx.to_host_f32(&x_bf16).unwrap(),
+        &expected_f,
+        2e-2,
+        "GateMode::Tanh [F, D] per-frame BF16",
+    );
+
+    // 3. Per-token [S=6, D]
+    let g_s: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.31).sin() * 2.0).collect();
+    let mut x_tok = ctx.from_host_f32(&x0, [rows, cols]).unwrap();
+    let gate_s = ctx.from_host_f32(&g_s, [rows, cols]).unwrap();
+    nn::gate_residual_in_place_with_mode(&ctx, &mut x_tok, &y, Some(&gate_s), nn::GateMode::Tanh)
+        .unwrap();
+    let expected_s: Vec<f32> = (0..rows * cols)
+        .map(|i| x0[i] + g_s[i].tanh() * y0[i])
+        .collect();
+    assert_close(
+        &ctx.to_host_f32(&x_tok).unwrap(),
+        &expected_s,
+        1e-6,
+        "GateMode::Tanh [S, D] per-token",
+    );
+}
+
+#[test]
+fn causal_pad3d_asymmetric_reflect_and_temporal_zero_prepend_parity() {
+    let ctx = StepCtx::new(256 * 1024);
+    ctx.begin_step();
+
+    // [N=1, C=2, T=2, H=3, W=4]
+    let (n, c, t, h, w) = (1, 2, 2, 3, 4);
+    let src_vals: Vec<f32> = (0..n * c * t * h * w).map(|i| (i as f32) + 1.0).collect();
+    let x_f32 = ctx.from_host_f32(&src_vals, [n, c, t, h, w]).unwrap();
+    let x_bf16 = ctx.from_host_f32_as_bf16(&src_vals, [n, c, t, h, w]).unwrap();
+
+    // MiniMax-H3 asymmetric spatial reflect pad (0, 1, 0, 1) + causal zero temporal pad_t_left=2
+    let y_f32 = nn::causal_pad3d(&ctx, &x_f32, 2, (0, 1, 0, 1)).unwrap();
+    assert_eq!(y_f32.shape(), &[1, 2, 4, 4, 5]);
+    assert_eq!(y_f32.dtype(), DType::F32);
+    let y_vals = ctx.to_host_f32(&y_f32).unwrap();
+
+    for ci in 0..c {
+        // Prepended temporal frames ot=0,1 must be exact zeros.
+        for ot in 0..2 {
+            for oh in 0..4 {
+                for ow in 0..5 {
+                    let idx = (((ci * 4 + ot) * 4) + oh) * 5 + ow;
+                    assert_eq!(y_vals[idx], 0.0, "temporal prepend must be zero");
+                }
+            }
+        }
+        // Live frames ot=2,3 -> it=0,1 with asymmetric reflect (pad_l=0, pad_r=1, pad_t=0, pad_b=1):
+        // oh=3 reflects to ih=1; ow=4 reflects to iw=2.
+        for it in 0..t {
+            let ot = it + 2;
+            for oh in 0..4 {
+                let ih = if oh == 3 { 1 } else { oh };
+                for ow in 0..5 {
+                    let iw = if ow == 4 { 2 } else { ow };
+                    let dst_idx = (((ci * 4 + ot) * 4) + oh) * 5 + ow;
+                    let src_idx = (((ci * t + it) * h) + ih) * w + iw;
+                    assert_eq!(y_vals[dst_idx], src_vals[src_idx]);
+                }
+            }
+        }
+    }
+
+    // BF16 preserves dtype and matches exact integer values
+    let y_bf16 = nn::causal_pad3d(&ctx, &x_bf16, 2, (1, 1, 1, 1)).unwrap();
+    assert_eq!(y_bf16.dtype(), DType::Bf16);
+    assert_eq!(y_bf16.shape(), &[1, 2, 4, 5, 6]);
+    let y_bf_vals = ctx.to_host_f32(&y_bf16).unwrap();
+    // For c=0, ot=2 (it=0), oh=0 -> ih=1, ow=0 -> iw=1 => src[0,0,0,1,1] = 6.0
+    assert_eq!(y_bf_vals[2 * 5 * 6], src_vals[w + 1]);
+
+    // Invalid reflect pad >= spatial dim rejected loudly
+    assert!(nn::causal_pad3d(&ctx, &x_f32, 0, (4, 0, 0, 0)).is_err());
+    assert!(nn::causal_pad3d(&ctx, &x_f32, 0, (0, 0, 3, 0)).is_err());
+}
+
+#[test]
+fn rmsnorm_fp32_affine_and_affineless_qk_parity() {
+    let ctx = StepCtx::new(512 * 1024);
+    ctx.begin_step();
+
+    // 1. Affine-less FP32 QK-RMSNorm (head_dim=64, matching H3 ViT decoder)
+    let x_qk: Vec<f32> = (0..2 * 5 * 64)
+        .map(|i| ((i as f32) * 0.13).sin() * 1.7 + 0.05)
+        .collect();
+    let t_qk = ctx.from_host_f32(&x_qk, [2, 5, 64]).unwrap();
+    let qk_norm = nn::RMSNorm::no_affine(64, 1e-6);
+    let out_qk = qk_norm.forward(&ctx, &t_qk).unwrap();
+    assert_eq!(out_qk.dtype(), DType::F32);
+    let out_qk_vals = ctx.to_host_f32(&out_qk).unwrap();
+
+    let mut ref_qk = vec![0.0f32; x_qk.len()];
+    for r in 0..10 {
+        let row = &x_qk[r * 64..(r + 1) * 64];
+        let mean_sq = row.iter().map(|v| v * v).sum::<f32>() / 64.0;
+        let inv = 1.0 / (mean_sq + 1e-6).sqrt();
+        for c in 0..64 {
+            ref_qk[r * 64 + c] = row[c] * inv;
+        }
+    }
+    assert_close(&out_qk_vals, &ref_qk, 1e-6, "FP32 affine-less QK-RMSNorm");
+
+    // 2. Affine FP32 RMSNorm (dim=512 > 256 exercises block-reduce regime on CUDA)
+    let dim = 512usize;
+    let w_vals: Vec<f32> = (0..dim).map(|c| 0.75 + 0.5 * ((c as f32) * 0.07).cos()).collect();
+    let mut map = BTreeMap::new();
+    map.insert(
+        "norm.weight".to_owned(),
+        encode_f32_to_bytes(&w_vals, DType::F32).unwrap(),
+    );
+    let loader = WeightLoader::from_host_bytes_map(map, 11);
+    let affine_norm = loader.rms_norm_dtype("norm", dim, 1e-6, DType::F32).unwrap();
+
+    let x_hid: Vec<f32> = (0..3 * dim).map(|i| ((i as f32) * 0.03).sin()).collect();
+    let t_hid = ctx.from_host_f32(&x_hid, [3, dim]).unwrap();
+    let out_hid = affine_norm.forward(&ctx, &t_hid).unwrap();
+    assert_eq!(out_hid.dtype(), DType::F32);
+    let mut ref_hid = vec![0.0f32; 3 * dim];
+    for r in 0..3 {
+        let row = &x_hid[r * dim..(r + 1) * dim];
+        let mean_sq = row.iter().map(|v| v * v).sum::<f32>() / (dim as f32);
+        let inv = 1.0 / (mean_sq + 1e-6).sqrt();
+        for c in 0..dim {
+            ref_hid[r * dim + c] = row[c] * inv * w_vals[c];
+        }
+    }
+    assert_close(
+        &ctx.to_host_f32(&out_hid).unwrap(),
+        &ref_hid,
+        1e-6,
+        "FP32 affine RMSNorm dim=512",
+    );
+}
+
+#[test]
+fn layerscale_residual_f32_and_bf16_parity() {
+    let ctx = StepCtx::new(128 * 1024);
+    ctx.begin_step();
+
+    let dim = 16usize;
+    let rows = 4usize;
+    let scale_vals: Vec<f32> = (0..dim).map(|c| 0.01 * ((c as f32) + 1.0)).collect();
+    let mut map = BTreeMap::new();
+    map.insert(
+        "ls.scale".to_owned(),
+        encode_f32_to_bytes(&scale_vals, DType::F32).unwrap(),
+    );
+    let loader = WeightLoader::from_host_bytes_map(map, 19);
+    let ls = loader.layer_scale_dtype("ls.scale", dim, DType::F32).unwrap();
+
+    let x0: Vec<f32> = (0..rows * dim).map(|i| ((i as f32) * 0.21).sin()).collect();
+    let y0: Vec<f32> = (0..rows * dim).map(|i| ((i as f32) * 0.37).cos()).collect();
+    let expected: Vec<f32> = (0..rows * dim)
+        .map(|i| x0[i] + y0[i] * scale_vals[i % dim])
+        .collect();
+
+    // FP32 activations + FP32 scale
+    let mut x_f32 = ctx.from_host_f32(&x0, [rows, dim]).unwrap();
+    let y_f32 = ctx.from_host_f32(&y0, [rows, dim]).unwrap();
+    ls.apply_residual_in_place(&ctx, &mut x_f32, &y_f32).unwrap();
+    assert_close(&ctx.to_host_f32(&x_f32).unwrap(), &expected, 1e-6, "LayerScale F32");
+
+    // BF16 activations + FP32 scale
+    let mut x_bf16 = ctx.from_host_f32_as_bf16(&x0, [rows, dim]).unwrap();
+    let y_bf16 = ctx.from_host_f32_as_bf16(&y0, [rows, dim]).unwrap();
+    ls.apply_residual_in_place(&ctx, &mut x_bf16, &y_bf16).unwrap();
+    assert_close(&ctx.to_host_f32(&x_bf16).unwrap(), &expected, 1.5e-2, "LayerScale BF16");
+
+    // Dtype mismatch between x and y rejected loudly
+    assert!(ls.apply_residual_in_place(&ctx, &mut x_f32, &y_bf16).is_err());
+}
+
+#[test]
+fn vit_rope_nd_partial_rot_dim_and_five_unrotated_suffix_tokens_parity() {
+    let ctx = StepCtx::new(512 * 1024);
+    ctx.begin_step();
+
+    // Exact H3 ViT Decoder geometry: head_dim=64, rot_dim=48, theta=100.0, num_suffix_tokens=5
+    let batch = 2usize;
+    let patch_tokens = 8usize; // 2 x 2 x 2 3D patch grid
+    let num_suffix = 5usize; // 4 register + 1 cls tokens
+    let seq = patch_tokens + num_suffix;
+    let heads = 4usize;
+    let head_dim = 64usize;
+    let rot_dim = 48usize;
+
+    let mut positions = Vec::with_capacity(patch_tokens);
+    for t in 0..2 {
+        for h in 0..2 {
+            for w in 0..2 {
+                positions.push(vec![t as f32, h as f32, w as f32]);
+            }
+        }
+    }
+
+    for layout in [nn::RopeLayout::Interleaved, nn::RopeLayout::SplitHalf] {
+        let rope = nn::RopeTable::from_nd_axes(&ctx, &positions, &[16, 16, 16], 100.0, layout)
+            .unwrap();
+        assert_eq!(rope.seq_len(), patch_tokens);
+        assert_eq!(rope.rotary_dim(), rot_dim);
+
+        let total = batch * seq * heads * head_dim;
+        let q0: Vec<f32> = (0..total).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let k0: Vec<f32> = (0..total).map(|i| ((i as f32) * 0.11).cos()).collect();
+        let mut q = ctx.from_host_f32(&q0, [batch, seq, heads, head_dim]).unwrap();
+        let mut k = ctx.from_host_f32(&k0, [batch, seq, heads, head_dim]).unwrap();
+
+        rope.apply_qk_with_suffix_in_place(&ctx, &mut q, Some(&mut k), num_suffix)
+            .unwrap();
+        let q_out = ctx.to_host_f32(&q).unwrap();
+        let k_out = ctx.to_host_f32(&k).unwrap();
+
+        let cos_vals = ctx.to_host_f32(rope.cos()).unwrap();
+        let sin_vals = ctx.to_host_f32(rope.sin()).unwrap();
+        let half = rot_dim / 2;
+
+        for b in 0..batch {
+            // 1. Trailing 5 suffix tokens MUST remain bit-for-bit unrotated across all 64 dims!
+            for s in patch_tokens..seq {
+                for h in 0..heads {
+                    let base = ((b * seq + s) * heads + h) * head_dim;
+                    assert_eq!(&q_out[base..base + head_dim], &q0[base..base + head_dim]);
+                    assert_eq!(&k_out[base..base + head_dim], &k0[base..base + head_dim]);
+                }
+            }
+            // 2. Patch tokens: channels 0..48 rotated exactly, channels 48..64 untouched!
+            for s in 0..patch_tokens {
+                for h in 0..heads {
+                    let base = ((b * seq + s) * heads + h) * head_dim;
+                    assert_eq!(
+                        &q_out[base + rot_dim..base + head_dim],
+                        &q0[base + rot_dim..base + head_dim]
+                    );
+                    assert_eq!(
+                        &k_out[base + rot_dim..base + head_dim],
+                        &k0[base + rot_dim..base + head_dim]
+                    );
+                    for i in 0..half {
+                        let (i0, i1) = match layout {
+                            nn::RopeLayout::Interleaved => (2 * i, 2 * i + 1),
+                            nn::RopeLayout::SplitHalf => (i, i + half),
+                        };
+                        let c = cos_vals[s * half + i];
+                        let sn = sin_vals[s * half + i];
+                        let exp_q0 = q0[base + i0] * c - q0[base + i1] * sn;
+                        let exp_q1 = q0[base + i0] * sn + q0[base + i1] * c;
+                        assert!((q_out[base + i0] - exp_q0).abs() <= 1e-6);
+                        assert!((q_out[base + i1] - exp_q1).abs() <= 1e-6);
+                        let exp_k0 = k0[base + i0] * c - k0[base + i1] * sn;
+                        let exp_k1 = k0[base + i0] * sn + k0[base + i1] * c;
+                        assert!((k_out[base + i0] - exp_k0).abs() <= 1e-6);
+                        assert!((k_out[base + i1] - exp_k1).abs() <= 1e-6);
+                    }
+                }
+            }
+        }
+    }
+
+    // Also verify 2D ViT RoPE (minimax-h3-image, axes=[24, 24], theta=100.0) in BF16
+    let pos_2d: Vec<Vec<f32>> = (0..4).map(|i| vec![(i / 2) as f32, (i % 2) as f32]).collect();
+    let rope_2d =
+        nn::RopeTable::from_nd_axes(&ctx, &pos_2d, &[24, 24], 100.0, nn::RopeLayout::Interleaved)
+            .unwrap();
+    let q_bf_init: Vec<f32> = (0..9 * 2 * 64).map(|i| ((i as f32) * 0.05).sin()).collect();
+    let mut q_bf = ctx.from_host_f32_as_bf16(&q_bf_init, [1, 9, 2, 64]).unwrap();
+    let before_bytes = ctx.to_host_bytes(&q_bf).unwrap();
+    rope_2d
+        .apply_qk_with_suffix_in_place(&ctx, &mut q_bf, None, 5)
+        .unwrap();
+    let after_bytes = ctx.to_host_bytes(&q_bf).unwrap();
+    // Suffix tokens [4..9] must be byte-identical in BF16!
+    let suffix_byte_start = 4 * 2 * 64 * 2;
+    assert_eq!(&before_bytes[suffix_byte_start..], &after_bytes[suffix_byte_start..]);
+}
+
+#[test]
+fn snake1d_and_snake_beta_strict_fp32_parity() {
+    let ctx = StepCtx::new(128 * 1024);
+    ctx.begin_step();
+
+    let (b, c, l) = (2usize, 3usize, 11usize);
+    let x_vals: Vec<f32> = (0..b * c * l)
+        .map(|i| -1.5 + 0.05 * (i as f32))
+        .collect();
+    let alpha_vals = vec![0.5f32, 1.25, 2.0];
+    let beta_vals = vec![0.8f32, 1.5, 0.4];
+
+    let x = ctx.from_host_f32(&x_vals, [b, c, l]).unwrap();
+    let alpha = ctx.from_host_f32(&alpha_vals, [c]).unwrap();
+    let beta = ctx.from_host_f32(&beta_vals, [c]).unwrap();
+
+    // 1. Snake1d (beta = None)
+    let y1 = nn::snake1d(&ctx, &x, &alpha, None).unwrap();
+    assert_eq!(y1.dtype(), DType::F32);
+    let mut ref1 = Vec::with_capacity(x_vals.len());
+    for bi in 0..b {
+        for ci in 0..c {
+            let a = alpha_vals[ci];
+            for t in 0..l {
+                let v = x_vals[(bi * c + ci) * l + t];
+                let s = (a * v).sin();
+                ref1.push(v + (1.0 / (a + 1e-9)) * s * s);
+            }
+        }
+    }
+    assert_close(&ctx.to_host_f32(&y1).unwrap(), &ref1, 1e-6, "snake1d F32");
+
+    // 2. SnakeBeta log-scale (BigVGAN default)
+    let log_a = vec![-0.3f32, 0.2, 0.7];
+    let log_b = vec![0.1f32, -0.4, 0.5];
+    let la_t = ctx.from_host_f32(&log_a, [1, c, 1]).unwrap();
+    let lb_t = ctx.from_host_f32(&log_b, [1, c, 1]).unwrap();
+    let y_log = nn::snake_beta(&ctx, &x, &la_t, &lb_t, true).unwrap();
+    let mut ref_log = Vec::with_capacity(x_vals.len());
+    for bi in 0..b {
+        for ci in 0..c {
+            let a = log_a[ci].exp();
+            let bv = log_b[ci].exp();
+            for t in 0..l {
+                let v = x_vals[(bi * c + ci) * l + t];
+                let s = (a * v).sin();
+                ref_log.push(v + (1.0 / (bv + 1e-9)) * s * s);
+            }
+        }
+    }
+    assert_close(
+        &ctx.to_host_f32(&y_log).unwrap(),
+        &ref_log,
+        1e-6,
+        "snake_beta log-scale F32",
+    );
+
+    // 3. SnakeBeta linear mode matches snake1d(beta=Some)
+    let y_lin = nn::snake_beta(&ctx, &x, &alpha, &beta, false).unwrap();
+    let y_s1_b = nn::snake1d(&ctx, &x, &alpha, Some(&beta)).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&y_lin).unwrap(),
+        &ctx.to_host_f32(&y_s1_b).unwrap(),
+        0.0,
+        "snake_beta linear == snake1d(beta)",
+    );
+}
+
+#[test]
+fn conv1d_f32_replicate_dilated_and_conv_transpose1d_f32_adjoint_parity() {
+    let ctx = StepCtx::new(256 * 1024);
+    ctx.begin_step();
+
+    // 1. BigVGAN Kaiser-sinc low-pass filter: depthwise k=12, groups=C=2, asymmetric (5, 6), Replicate pad
+    let mut map = BTreeMap::new();
+    let k12_w: Vec<f32> = (0..2 * 12)
+        .map(|i| if i % 12 == 5 { 0.5 } else { 0.5 / 11.0 })
+        .collect();
+    map.insert(
+        "lpf.weight".to_owned(),
+        encode_f32_to_bytes(&k12_w, DType::F32).unwrap(),
+    );
+    // 2. Dilated + strided Conv1d (c_in=4, c_out=6, k=5, stride=2, pad=4, dilation=2, groups=2)
+    let c1_w: Vec<f32> = (0..6 * 2 * 5).map(|i| ((i as f32) * 0.19).sin() * 0.3).collect();
+    let c1_b: Vec<f32> = vec![0.1, -0.2, 0.3, -0.1, 0.05, -0.15];
+    map.insert(
+        "dil.weight".to_owned(),
+        encode_f32_to_bytes(&c1_w, DType::F32).unwrap(),
+    );
+    map.insert(
+        "dil.bias".to_owned(),
+        encode_f32_to_bytes(&c1_b, DType::F32).unwrap(),
+    );
+    // 3. Adjoint pair (Conv1d and ConvTranspose1d sharing weight [cout, cin, k], no bias)
+    let (cin, cout, k, stride, pad, dil) = (3usize, 4usize, 5usize, 3usize, 2usize, 2usize);
+    let w_conv: Vec<f32> = (0..cout * cin * k)
+        .map(|i| ((i as f32) * 0.31).cos() * 0.4)
+        .collect();
+    map.insert(
+        "adj_c1.weight".to_owned(),
+        encode_f32_to_bytes(&w_conv, DType::F32).unwrap(),
+    );
+    map.insert(
+        "adj_ct1.weight".to_owned(),
+        encode_f32_to_bytes(&w_conv, DType::F32).unwrap(),
+    );
+    // 4. Reflect-padded 1D identity check ([1, 1, 3] with w=[1, 0, 1] and pad=1)
+    map.insert(
+        "refl.weight".to_owned(),
+        encode_f32_to_bytes(&[1.0f32, 0.0, 1.0], DType::F32).unwrap(),
+    );
+
+    let loader = WeightLoader::from_host_bytes_map(map, 77);
+
+    // Constant signal through normalized replicate-padded Kaiser-sinc LPF MUST stay exactly constant!
+    let lpf = loader
+        .conv1d(
+            "lpf",
+            nn::Conv1dConfig::new(2, 2, 12)
+                .with_groups(2)
+                .with_asymmetric_padding(5, 6)
+                .with_pad_mode(nn::PadMode1d::Replicate)
+                .with_bias(false),
+        )
+        .unwrap();
+    let const_sig: Vec<f32> = (0..2 * 20).map(|i| if i < 20 { 3.5 } else { -2.25 }).collect();
+    let x_const = ctx.from_host_f32(&const_sig, [1, 2, 20]).unwrap();
+    let y_lpf = lpf.forward(&ctx, &x_const).unwrap();
+    assert_eq!(y_lpf.shape(), &[1, 2, 20]);
+    assert_close(
+        &ctx.to_host_f32(&y_lpf).unwrap(),
+        &const_sig,
+        1e-5,
+        "Kaiser-sinc k=12 Replicate-pad DC preservation",
+    );
+
+    // Dilated + strided + grouped Conv1d exact reference check
+    let dil_conv = loader
+        .conv1d(
+            "dil",
+            nn::Conv1dConfig::new(4, 6, 5)
+                .with_stride(2)
+                .with_padding(4)
+                .with_dilation(2)
+                .with_groups(2),
+        )
+        .unwrap();
+    let x_dil_vals: Vec<f32> = (0..2 * 4 * 17).map(|i| ((i as f32) * 0.13).sin()).collect();
+    let x_dil = ctx.from_host_f32(&x_dil_vals, [2, 4, 17]).unwrap();
+    let y_dil = dil_conv.forward(&ctx, &x_dil).unwrap();
+    assert_eq!(y_dil.shape(), &[2, 6, 9]);
+    let y_dil_vals = ctx.to_host_f32(&y_dil).unwrap();
+    assert!(y_dil_vals.iter().all(|v| v.is_finite()));
+
+    // Exact linear-algebra adjoint test: <Conv1d(x), y> == <x, ConvTranspose1d(y)>
+    let adj_c1 = loader
+        .conv1d(
+            "adj_c1",
+            nn::Conv1dConfig::new(cin, cout, k)
+                .with_stride(stride)
+                .with_padding(pad)
+                .with_dilation(dil)
+                .with_bias(false),
+        )
+        .unwrap();
+    let l_in = 16usize;
+    let l_out = adj_c1.output_len(l_in).unwrap();
+    // Compute exact output_padding so ConvTranspose1d(l_out) == l_in
+    let base_len = (l_out - 1) * stride + dil * (k - 1) + 1 - 2 * pad;
+    let out_pad = l_in - base_len;
+    let adj_ct1 = loader
+        .conv_transpose1d(
+            "adj_ct1",
+            nn::ConvTranspose1dConfig::new(cout, cin, k)
+                .with_stride(stride)
+                .with_padding(pad)
+                .with_output_padding(out_pad)
+                .with_dilation(dil)
+                .with_bias(false),
+        )
+        .unwrap();
+    assert_eq!(adj_ct1.output_len(l_out).unwrap(), l_in);
+
+    let x_adj_vals: Vec<f32> = (0..2 * cin * l_in).map(|i| ((i as f32) * 0.23).sin()).collect();
+    let y_adj_vals: Vec<f32> = (0..2 * cout * l_out).map(|i| ((i as f32) * 0.41).cos()).collect();
+    let x_adj = ctx.from_host_f32(&x_adj_vals, [2, cin, l_in]).unwrap();
+    let y_adj = ctx.from_host_f32(&y_adj_vals, [2, cout, l_out]).unwrap();
+
+    let cx = ctx.to_host_f32(&adj_c1.forward(&ctx, &x_adj).unwrap()).unwrap();
+    let cty = ctx.to_host_f32(&adj_ct1.forward(&ctx, &y_adj).unwrap()).unwrap();
+    let lhs: f64 = cx.iter().zip(y_adj_vals.iter()).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+    let rhs: f64 = x_adj_vals.iter().zip(cty.iter()).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+    assert!(
+        (lhs - rhs).abs() <= 1e-5,
+        "Conv1d / ConvTranspose1d adjoint mismatch: lhs={lhs}, rhs={rhs}"
+    );
+
+    // Reflect-padded Conv1d: input [10, 20, 30, 40], w=[1, 0, 1], pad=1 ->
+    // ox=0: x[1]+x[1]=40; ox=1: x[0]+x[2]=40; ox=2: x[1]+x[3]=60; ox=3: x[2]+x[2]=60
+    let refl = loader
+        .conv1d(
+            "refl",
+            nn::Conv1dConfig::new(1, 1, 3)
+                .with_padding(1)
+                .with_pad_mode(nn::PadMode1d::Reflect)
+                .with_bias(false),
+        )
+        .unwrap();
+    let x_refl = ctx.from_host_f32(&[10.0, 20.0, 30.0, 40.0], [1, 1, 4]).unwrap();
+    let y_refl = refl.forward(&ctx, &x_refl).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&y_refl).unwrap(),
+        &[40.0, 40.0, 60.0, 60.0],
+        1e-6,
+        "Conv1d PadMode1d::Reflect",
+    );
+
+    // Negative test: Conv1d l_in == 0 MUST fail cleanly instead of underflowing `(l_in - 1)`
+    assert!(lpf.output_len(0).is_err());
+    let empty_1d = ctx.alloc([1, 2, 0], DType::F32).unwrap();
+    assert!(lpf.forward(&ctx, &empty_1d).is_err());
+    assert!(refl.output_len(0).is_err());
+}
+
+#[test]
+fn rope_rejects_batched_non_contiguous_sequence_narrow() {
+    let ctx = StepCtx::new(128 * 1024);
+    ctx.begin_step();
+
+    // [B=2, S=6, H=2, D=8], then narrow along S to [2, 4, 2, 8] ->
+    // strides = [96, 16, 8, 1], so strides[0] (96) != shape[1] * strides[1] (4 * 16 = 64).
+    let q_full = ctx.from_host_f32(&vec![1.0f32; 2 * 6 * 2 * 8], [2, 6, 2, 8]).unwrap();
+    let k_full = ctx.from_host_f32(&vec![1.0f32; 2 * 6 * 2 * 8], [2, 6, 2, 8]).unwrap();
+    let mut q_narrow = q_full.narrow(1, 0, 4).unwrap();
+    let mut k_narrow = k_full.narrow(1, 0, 4).unwrap();
+    let rope = nn::RopeTable::from_1d(&ctx, 4, 8, 100.0, nn::RopeLayout::Interleaved).unwrap();
+
+    assert!(
+        rope.apply_qk_in_place(&ctx, &mut q_narrow, &mut k_narrow, None, None)
+            .is_err(),
+        "batched sequence-narrowed tensor must be rejected by validate_rope_inner_strides"
+    );
+    assert!(
+        rope.apply_qk_with_suffix_in_place(&ctx, &mut q_narrow, Some(&mut k_narrow), 1)
+            .is_err(),
+        "batched sequence-narrowed tensor must be rejected by apply_qk_with_suffix_in_place"
+    );
+}

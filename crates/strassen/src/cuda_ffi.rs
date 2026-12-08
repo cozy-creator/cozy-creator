@@ -17,8 +17,11 @@ use std::sync::{Arc, Mutex};
 pub use crate::kernels::abi::{
     CozyAttn4Call, CozyInt8Prologue, CuFunction, CuModule, CuResult, CuStream, FnCozyFp8Quantize,
     FnCozyInt8Gemv, FnCozyInt8MmaSyncGemm, FnCozyInt8RotateQuantize, FnCozyRmsRope, FnCozySvdqGemm,
-    FnCozySvdqQuantize, FnStrassenConv8, FnStrassenConv8Quant, FnStrassenFp8Gemm,
-    FnStrassenInt8TmaGemm, FnStrassenRmsRope, KernelSidecarBundle,
+    FnCozySvdqQuantize, FnStrassenCausalPad3dBf16F32, FnStrassenConv1dF32, FnStrassenConv8,
+    FnStrassenConv8Quant, FnStrassenConvTranspose1dF32, FnStrassenFp8Gemm,
+    FnStrassenFusedTanhGateResidualBf16, FnStrassenInt8TmaGemm,
+    FnStrassenLayerScaleResidualBf16F32, FnStrassenRmsNormFp32, FnStrassenRmsRope,
+    FnStrassenSnake1dF32, FnStrassenSnakeBetaF32, FnStrassenVitRopeNdF32Bf16, KernelSidecarBundle,
 };
 use crate::kernels::abi::{StrassenConvVaeBundle, StrassenElementwiseBundle, StrassenLtxOpsBundle};
 use libloading::Library;
@@ -4097,6 +4100,24 @@ impl StrassenKernelOps {
         self.ew().fused_gate_residual_bf16.is_some()
     }
 
+    /// Whether the loaded sidecar exports `strassen_fused_tanh_gate_residual_bf16` (`GateMode::Tanh`).
+    #[inline]
+    pub fn has_fused_tanh_gate_residual(&self) -> bool {
+        self.ew().fused_tanh_gate_residual_bf16.is_some()
+    }
+
+    /// Whether the loaded sidecar exports all 4-for-1 H3 3D Video/2D ViT VAE kernels (`strassen_vae_3d.cu`).
+    #[inline]
+    pub fn has_vae_3d(&self) -> bool {
+        self.sidecar.has_vae_3d()
+    }
+
+    /// Whether the loaded sidecar exports all strict-FP32 Audio VAE / Vocoder kernels (`strassen_audio_f32.cu`).
+    #[inline]
+    pub fn has_audio_f32(&self) -> bool {
+        self.sidecar.has_audio_f32()
+    }
+
     /// Whether the loaded sidecar exports `strassen_fused_qk_rmsnorm_rope_bf16`.
     #[inline]
     pub fn has_fused_qk_rmsnorm_rope(&self) -> bool {
@@ -4440,6 +4461,337 @@ impl StrassenKernelOps {
             k_seq_stride,
             stream,
         )
+    }
+
+    /// Single-pass fused tanh-gated residual (`Qwen-Image-2` `GateMode::Tanh`):
+    /// `out[r, c] = residual[r, c] + tanh(gate[g_r, c]?) * x[r, c]` (supports in-place `out == residual`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_tanh_gate_residual_bf16(
+        &self,
+        out: CuDevicePtr,
+        residual: CuDevicePtr,
+        x: CuDevicePtr,
+        gate: Option<CuDevicePtr>,
+        rows: i64,
+        cols: i32,
+        rows_per_gate: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.ew().fused_tanh_gate_residual_bf16 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_fused_tanh_gate_residual_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        let gate_ptr = gate.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid BF16 device buffers matching `(rows, cols)` and `rows_per_gate`.
+        check_cu("strassen_fused_tanh_gate_residual_bf16", unsafe {
+            func(
+                out as *mut c_void,
+                residual as *const c_void,
+                x as *const c_void,
+                gate_ptr,
+                rows,
+                cols,
+                rows_per_gate,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// 4-for-1 H3 3D Video/Image VAE asymmetric reflect spatial pad `(pad_l, pad_r, pad_t, pad_b)`
+    /// + causal zero temporal prepend `pad_t_left` on 5D `[N, C, T, H, W]` (BF16 or FP32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn causal_pad3d_bf16_f32(
+        &self,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        n: i32,
+        c: i32,
+        t_in: i32,
+        h_in: i32,
+        w_in: i32,
+        pad_t_left: i32,
+        pad_l: i32,
+        pad_r: i32,
+        pad_t: i32,
+        pad_b: i32,
+        is_fp32: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let vae = self.sidecar.require_vae_3d()?;
+        // SAFETY: Caller supplies valid 5D `[N, C, T, H, W]` device buffers matching `is_fp32`.
+        check_cu("strassen_causal_pad3d_bf16_f32", unsafe {
+            (vae.causal_pad3d_bf16_f32)(
+                src as *const c_void,
+                dst as *mut c_void,
+                n,
+                c,
+                t_in,
+                h_in,
+                w_in,
+                pad_t_left,
+                pad_l,
+                pad_r,
+                pad_t,
+                pad_b,
+                i32::from(is_fp32),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Strict-FP32 RMSNorm supporting both affine (`weight = Some(...)`) and affine-less
+    /// (`weight = None`, e.g. H3 ViT decoder QK-RMSNorm). Supports in-place `out == x`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_fp32(
+        &self,
+        x: CuDevicePtr,
+        weight: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        rows: i64,
+        dim: i32,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let vae = self.sidecar.require_vae_3d()?;
+        let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const f32);
+        // SAFETY: Caller supplies valid FP32 device buffers matching `(rows, dim)`.
+        check_cu("strassen_rmsnorm_fp32", unsafe {
+            (vae.rmsnorm_fp32)(
+                x as *const f32,
+                w_ptr,
+                out as *mut f32,
+                rows,
+                dim,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// In-place LayerScale residual update (`x += y * scale`) with FP32 scale over FP32 or BF16 activations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layerscale_residual_bf16_f32(
+        &self,
+        x: CuDevicePtr,
+        y: CuDevicePtr,
+        scale: CuDevicePtr,
+        rows: i64,
+        dim: i32,
+        act_is_fp32: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let vae = self.sidecar.require_vae_3d()?;
+        // SAFETY: Caller supplies valid device buffers matching `(rows, dim)` and `act_is_fp32`.
+        check_cu("strassen_layerscale_residual_bf16_f32", unsafe {
+            (vae.layerscale_residual_bf16_f32)(
+                x as *mut c_void,
+                y as *const c_void,
+                scale as *const f32,
+                rows,
+                dim,
+                i32::from(act_is_fp32),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// In-place 2D/3D ViT partial RoPE (`rot_dim <= head_dim`, leaving `num_suffix_tokens` unrotated)
+    /// over FP32 or BF16 `[B, S, H, D]` Q (and optional K) tensors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vit_rope_nd_f32_bf16(
+        &self,
+        q: CuDevicePtr,
+        k: Option<CuDevicePtr>,
+        cos_table: CuDevicePtr,
+        sin_table: CuDevicePtr,
+        batch: i32,
+        seq: i32,
+        num_suffix_tokens: i32,
+        heads: i32,
+        head_dim: i32,
+        rot_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        interleaved: bool,
+        is_fp32: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let vae = self.sidecar.require_vae_3d()?;
+        let k_ptr = k.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
+        // SAFETY: Caller supplies valid Q/K and FP32 cos/sin buffers matching geometry & strides.
+        check_cu("strassen_vit_rope_nd_f32_bf16", unsafe {
+            (vae.vit_rope_nd_f32_bf16)(
+                q as *mut c_void,
+                k_ptr,
+                cos_table as *const f32,
+                sin_table as *const f32,
+                batch,
+                seq,
+                num_suffix_tokens,
+                heads,
+                head_dim,
+                rot_dim,
+                q_seq_stride,
+                k_seq_stride,
+                i32::from(interleaved),
+                i32::from(is_fp32),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Strict-FP32 channel-wise Snake1D activation (`x + (1 / (alpha + 1e-9)) * sin^2(alpha * x)`)
+    /// on `[B, C, L]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn snake1d_f32(
+        &self,
+        x: CuDevicePtr,
+        alpha: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        channels: i32,
+        length: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let audio = self.sidecar.require_audio_f32()?;
+        // SAFETY: Caller supplies valid FP32 device buffers matching `[batch, channels, length]`.
+        check_cu("strassen_snake1d_f32", unsafe {
+            (audio.snake1d_f32)(
+                x as *const f32,
+                alpha as *const f32,
+                out as *mut f32,
+                batch,
+                channels,
+                length,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Strict-FP32 BigVGAN `SnakeBeta` activation on `[B, C, L]` with `alpha_logscale` mode flag.
+    #[allow(clippy::too_many_arguments)]
+    pub fn snake_beta_f32(
+        &self,
+        x: CuDevicePtr,
+        alpha: CuDevicePtr,
+        beta: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        batch: i32,
+        channels: i32,
+        length: i64,
+        alpha_logscale: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let audio = self.sidecar.require_audio_f32()?;
+        let beta_ptr = beta.map_or(std::ptr::null(), |p| p as *const f32);
+        // SAFETY: Caller supplies valid FP32 device buffers matching `[batch, channels, length]`.
+        check_cu("strassen_snake_beta_f32", unsafe {
+            (audio.snake_beta_f32)(
+                x as *const f32,
+                alpha as *const f32,
+                beta_ptr,
+                out as *mut f32,
+                batch,
+                channels,
+                length,
+                i32::from(alpha_logscale),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Strict-FP32 1D convolution (`[N, C_in, L] -> [N, C_out, L_out]`) with stride, dilation,
+    /// groups, asymmetric `(pad_left, pad_right)`, and `pad_mode` (`0=zero, 1=replicate, 2=reflect`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv1d_f32(
+        &self,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        batch: i32,
+        c_in: i32,
+        l_in: i32,
+        c_out: i32,
+        kernel: i32,
+        stride: i32,
+        pad_left: i32,
+        pad_right: i32,
+        dilation: i32,
+        groups: i32,
+        pad_mode: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let audio = self.sidecar.require_audio_f32()?;
+        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const f32);
+        // SAFETY: Caller supplies valid FP32 device buffers matching the validated 1D conv geometry.
+        check_cu("strassen_conv1d_f32", unsafe {
+            (audio.conv1d_f32)(
+                x as *const f32,
+                weight as *const f32,
+                bias_ptr,
+                out as *mut f32,
+                batch,
+                c_in,
+                l_in,
+                c_out,
+                kernel,
+                stride,
+                pad_left,
+                pad_right,
+                dilation,
+                groups,
+                pad_mode,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Strict-FP32 1D transposed convolution (`[N, C_in, L] -> [N, C_out, L_out]`) with stride,
+    /// padding, output_padding, dilation, and groups.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_transpose1d_f32(
+        &self,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        batch: i32,
+        c_in: i32,
+        l_in: i32,
+        c_out: i32,
+        kernel: i32,
+        stride: i32,
+        padding: i32,
+        output_padding: i32,
+        dilation: i32,
+        groups: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let audio = self.sidecar.require_audio_f32()?;
+        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const f32);
+        // SAFETY: Caller supplies valid FP32 device buffers matching the validated transpose-1D geometry.
+        check_cu("strassen_conv_transpose1d_f32", unsafe {
+            (audio.conv_transpose1d_f32)(
+                x as *const f32,
+                weight as *const f32,
+                bias_ptr,
+                out as *mut f32,
+                batch,
+                c_in,
+                l_in,
+                c_out,
+                kernel,
+                stride,
+                padding,
+                output_padding,
+                dilation,
+                groups,
+                stream.raw(),
+            )
+        })
     }
 }
 

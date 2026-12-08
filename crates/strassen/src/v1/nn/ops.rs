@@ -261,17 +261,61 @@ pub fn snake1d(
         )));
     }
 
+    let x_c = contiguous(ctx, x)?;
+    let a_c = contiguous(ctx, alpha)?;
+    let b_c = match beta {
+        Some(b) => Some(contiguous(ctx, b)?),
+        None => None,
+    };
+    let out = ctx.alloc_like(&x_c)?;
+
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
-        return Err(Error::Unsupported(
-            "CUDA snake1d kernel is not yet exported by the sidecar; use Engine::cpu or await vocoder kernel sidecar".into(),
-        ));
+        if x_c.dtype() != DType::F32
+            || a_c.dtype() != DType::F32
+            || b_c.as_ref().is_some_and(|b| b.dtype() != DType::F32)
+        {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::snake1d requires strict F32 tensors (got x={}, alpha={}; never silently downcasts to BF16)",
+                x_c.dtype(),
+                a_c.dtype()
+            )));
+        }
+        let cuda = ctx.engine().cuda_inner()?;
+        let x_va = cuda.resolve_va(&x_c)?;
+        let a_va = cuda.resolve_va(&a_c)?;
+        let out_va = cuda.resolve_va(&out)?;
+        match &b_c {
+            None => cuda.ops().snake1d_f32(
+                x_va,
+                a_va,
+                out_va,
+                batch as i32,
+                channels as i32,
+                length as i64,
+                cuda.compute_stream(),
+            )?,
+            Some(b) => {
+                let b_va = cuda.resolve_va(b)?;
+                cuda.ops().snake_beta_f32(
+                    x_va,
+                    a_va,
+                    Some(b_va),
+                    out_va,
+                    batch as i32,
+                    channels as i32,
+                    length as i64,
+                    false,
+                    cuda.compute_stream(),
+                )?;
+            }
+        }
+        return Ok(out);
     }
 
-    let out = ctx.alloc_like(x)?;
-    let x_vals = ctx.engine().read_tensor_f32_cpu(x)?;
-    let a_vals = ctx.engine().read_tensor_f32_cpu(alpha)?;
-    let b_vals = match beta {
+    let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let a_vals = ctx.engine().read_tensor_f32_cpu(&a_c)?;
+    let b_vals = match &b_c {
         Some(b) => ctx.engine().read_tensor_f32_cpu(b)?,
         None => a_vals.clone(),
     };
@@ -285,6 +329,193 @@ pub fn snake1d(
                 let v = x_vals[base + t];
                 let s = (a * v).sin();
                 res.push(v + inv_b * s * s);
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+/// Strict-FP32 BigVGAN `SnakeBeta` activation for Audio VAEs / Vocoders on `[B, C, L]`:
+/// - `alpha_logscale == true`:  `x + (1 / (exp(beta[c]) + 1e-9)) * sin^2(exp(alpha[c]) * x)`
+/// - `alpha_logscale == false`: `x + (1 / (beta[c] + 1e-9)) * sin^2(alpha[c] * x)`
+pub fn snake_beta(
+    ctx: &StepCtx,
+    x: &Tensor,
+    alpha: &Tensor,
+    beta: &Tensor,
+    alpha_logscale: bool,
+) -> Result<Tensor> {
+    x.validate_live()?;
+    alpha.validate_live()?;
+    beta.validate_live()?;
+    if x.ndim() != 3 {
+        return Err(Error::Config(format!(
+            "nn::snake_beta expects 3D [B, C, L] input, got shape {:?}",
+            x.shape()
+        )));
+    }
+    let (batch, channels, length) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
+    if alpha.numel() != channels {
+        return Err(Error::Config(format!(
+            "nn::snake_beta alpha numel {} != channels {channels}",
+            alpha.numel()
+        )));
+    }
+    if beta.numel() != channels {
+        return Err(Error::Config(format!(
+            "nn::snake_beta beta numel {} != channels {channels}",
+            beta.numel()
+        )));
+    }
+
+    let x_c = contiguous(ctx, x)?;
+    let a_c = contiguous(ctx, alpha)?;
+    let b_c = contiguous(ctx, beta)?;
+    let out = ctx.alloc_like(&x_c)?;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        if x_c.dtype() != DType::F32 || a_c.dtype() != DType::F32 || b_c.dtype() != DType::F32 {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::snake_beta requires strict F32 tensors (got x={}, alpha={}, beta={}; never silently downcasts to BF16)",
+                x_c.dtype(),
+                a_c.dtype(),
+                b_c.dtype()
+            )));
+        }
+        let cuda = ctx.engine().cuda_inner()?;
+        cuda.ops().snake_beta_f32(
+            cuda.resolve_va(&x_c)?,
+            cuda.resolve_va(&a_c)?,
+            Some(cuda.resolve_va(&b_c)?),
+            cuda.resolve_va(&out)?,
+            batch as i32,
+            channels as i32,
+            length as i64,
+            alpha_logscale,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let a_vals = ctx.engine().read_tensor_f32_cpu(&a_c)?;
+    let b_vals = ctx.engine().read_tensor_f32_cpu(&b_c)?;
+    let mut res = Vec::with_capacity(x_vals.len());
+    for n in 0..batch {
+        for c in 0..channels {
+            let a = if alpha_logscale {
+                a_vals[c].exp()
+            } else {
+                a_vals[c]
+            };
+            let b = if alpha_logscale {
+                b_vals[c].exp()
+            } else {
+                b_vals[c]
+            };
+            let inv_b = 1.0 / (b + 1e-9);
+            let base = (n * channels + c) * length;
+            for t in 0..length {
+                let v = x_vals[base + t];
+                let s = (a * v).sin();
+                res.push(v + inv_b * s * s);
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+/// 4-for-1 H3 Video/Image VAE asymmetric reflect spatial pad `(pad_l, pad_r, pad_t, pad_b)` +
+/// causal zero temporal prepend `pad_t_left` on 5D `[N, C, T, H, W]` (supports both BF16 & FP32).
+pub fn causal_pad3d(
+    ctx: &StepCtx,
+    x: &Tensor,
+    pad_t_left: usize,
+    spatial_pad: (usize, usize, usize, usize),
+) -> Result<Tensor> {
+    x.validate_live()?;
+    if x.ndim() != 5 {
+        return Err(Error::Config(format!(
+            "nn::causal_pad3d expects 5D [N, C, T, H, W] input, got shape {:?}",
+            x.shape()
+        )));
+    }
+    let (n, c, t_in, h_in, w_in) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?, x.dim(4)?);
+    let (pad_l, pad_r, pad_t, pad_b) = spatial_pad;
+    if (pad_l > 0 && pad_l >= w_in)
+        || (pad_r > 0 && pad_r >= w_in)
+        || (pad_t > 0 && pad_t >= h_in)
+        || (pad_b > 0 && pad_b >= h_in)
+    {
+        return Err(Error::Config(format!(
+            "nn::causal_pad3d reflect pad {spatial_pad:?} must be strictly less than spatial dims (H={h_in}, W={w_in})"
+        )));
+    }
+    let x_c = contiguous(ctx, x)?;
+    let t_out = t_in + pad_t_left;
+    let h_out = h_in + pad_t + pad_b;
+    let w_out = w_in + pad_l + pad_r;
+    let out = ctx.alloc([n, c, t_out, h_out, w_out], x_c.dtype())?;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let is_fp32 = match x_c.dtype() {
+            DType::Bf16 => false,
+            DType::F32 => true,
+            dt => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA nn::causal_pad3d requires BF16 or F32 (got {dt})"
+                )));
+            }
+        };
+        let cuda = ctx.engine().cuda_inner()?;
+        cuda.ops().causal_pad3d_bf16_f32(
+            cuda.resolve_va(&x_c)?,
+            cuda.resolve_va(&out)?,
+            n as i32,
+            c as i32,
+            t_in as i32,
+            h_in as i32,
+            w_in as i32,
+            pad_t_left as i32,
+            pad_l as i32,
+            pad_r as i32,
+            pad_t as i32,
+            pad_b as i32,
+            is_fp32,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let reflect = |idx: isize, dim: usize| -> usize {
+        if idx < 0 {
+            (-idx) as usize
+        } else if idx >= dim as isize {
+            (2 * (dim as isize - 1) - idx) as usize
+        } else {
+            idx as usize
+        }
+    };
+    let vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let mut res = vec![0.0f32; n * c * t_out * h_out * w_out];
+    for bi in 0..n {
+        for ci in 0..c {
+            let nc = bi * c + ci;
+            for ot in pad_t_left..t_out {
+                let it = ot - pad_t_left;
+                for oh in 0..h_out {
+                    let ih = reflect(oh as isize - pad_t as isize, h_in);
+                    for ow in 0..w_out {
+                        let iw = reflect(ow as isize - pad_l as isize, w_in);
+                        let src_idx = (((nc * t_in + it) * h_in) + ih) * w_in + iw;
+                        let dst_idx = (((nc * t_out + ot) * h_out) + oh) * w_out + ow;
+                        res[dst_idx] = vals[src_idx];
+                    }
+                }
             }
         }
     }
@@ -387,31 +618,59 @@ pub fn gate_residual_in_place_with_mode(
                 x.dtype()
             )));
         }
-        if mode == GateMode::Tanh && gate.is_some() {
-            return Err(Error::Unsupported(
-                "CUDA GateMode::Tanh requires tanh-gated residual kernel (not yet in sidecar); pre-apply tanh to gate or use GateMode::Linear".into(),
-            ));
-        }
         let cuda = ctx.engine().cuda_inner()?;
         let x_va = cuda.resolve_va(x)?;
         let y_va = cuda.resolve_va(y)?;
         let g_va = match gate {
             Some(g) => {
+                if g.dtype() != DType::Bf16 {
+                    return Err(Error::Unsupported(format!(
+                        "CUDA gate_residual_in_place requires BF16 gate (got {})",
+                        g.dtype()
+                    )));
+                }
                 let g_c = contiguous(ctx, g)?;
                 Some(cuda.resolve_va(&g_c)?)
             }
             None => None,
         };
-        cuda.ops().fused_gate_residual_bf16(
-            x_va,
-            x_va,
-            y_va,
-            g_va,
-            rows as i64,
-            cols as i32,
-            rows_per_gate,
-            cuda.compute_stream(),
-        )?;
+        match mode {
+            GateMode::Linear => cuda.ops().fused_gate_residual_bf16(
+                x_va,
+                x_va,
+                y_va,
+                g_va,
+                rows as i64,
+                cols as i32,
+                rows_per_gate,
+                cuda.compute_stream(),
+            )?,
+            GateMode::Tanh => {
+                if g_va.is_some() {
+                    cuda.ops().fused_tanh_gate_residual_bf16(
+                        x_va,
+                        x_va,
+                        y_va,
+                        g_va,
+                        rows as i64,
+                        cols as i32,
+                        rows_per_gate,
+                        cuda.compute_stream(),
+                    )?;
+                } else {
+                    cuda.ops().fused_gate_residual_bf16(
+                        x_va,
+                        x_va,
+                        y_va,
+                        None,
+                        rows as i64,
+                        cols as i32,
+                        rows_per_gate,
+                        cuda.compute_stream(),
+                    )?;
+                }
+            }
+        }
         return Ok(());
     }
 

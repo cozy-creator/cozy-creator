@@ -997,6 +997,32 @@ impl Conv3d {
     }
 }
 
+/// Boundary padding mode for 1D audio / vocoder convolutions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PadMode1d {
+    /// Zero-pad outside `[0, L)`.
+    #[default]
+    Zero,
+    /// Replicate boundary samples (`x[0]` / `x[L - 1]`), used by BigVGAN Kaiser-sinc `k=12` filters.
+    Replicate,
+    /// Reflect interior samples around boundaries (`pad_left < L && pad_right < L`).
+    Reflect,
+}
+
+impl PadMode1d {
+    #[cfg(feature = "cuda")]
+    #[inline]
+    pub(crate) fn to_c_code(self) -> i32 {
+        match self {
+            Self::Zero => 0,
+            Self::Replicate => 1,
+            Self::Reflect => 2,
+        }
+    }
+}
+
 /// 1D Convolution configuration (strict-FP32 capable for Audio VAE / LTX vocoder).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -1006,6 +1032,8 @@ pub struct Conv1dConfig {
     pub kernel: usize,
     pub stride: usize,
     pub padding: usize,
+    pub pad_right: Option<usize>,
+    pub pad_mode: PadMode1d,
     pub dilation: usize,
     pub groups: usize,
     pub bias: bool,
@@ -1021,6 +1049,8 @@ impl Conv1dConfig {
             kernel,
             stride: 1,
             padding: 0,
+            pad_right: None,
+            pad_mode: PadMode1d::Zero,
             dilation: 1,
             groups: 1,
             bias: true,
@@ -1035,7 +1065,27 @@ impl Conv1dConfig {
 
     pub fn with_padding(mut self, padding: usize) -> Self {
         self.padding = padding;
+        self.pad_right = None;
         self
+    }
+
+    /// Configure asymmetric left/right padding `(pad_left, pad_right)` (e.g. `(5, 6)` for even-kernel
+    /// `k=12` Kaiser-sinc low-pass filters).
+    pub fn with_asymmetric_padding(mut self, pad_left: usize, pad_right: usize) -> Self {
+        self.padding = pad_left;
+        self.pad_right = Some(pad_right);
+        self
+    }
+
+    pub fn with_pad_mode(mut self, pad_mode: PadMode1d) -> Self {
+        self.pad_mode = pad_mode;
+        self
+    }
+
+    /// Effective `(pad_left, pad_right)` padding pair.
+    #[inline]
+    pub fn pad_left_right(&self) -> (usize, usize) {
+        (self.padding, self.pad_right.unwrap_or(self.padding))
     }
 
     pub fn with_dilation(mut self, dilation: usize) -> Self {
@@ -1071,12 +1121,21 @@ pub struct Conv1d {
 impl Conv1d {
     pub fn output_len(&self, l_in: usize) -> Result<usize> {
         let cfg = self.config;
+        let (pad_left, pad_right) = cfg.pad_left_right();
         let eff_k = cfg.dilation * (cfg.kernel.saturating_sub(1)) + 1;
-        let num = l_in + 2 * cfg.padding;
-        if cfg.stride == 0 || num < eff_k {
+        let num = l_in + pad_left + pad_right;
+        if l_in == 0 || cfg.stride == 0 || num < eff_k {
             return Err(Error::Config(format!(
-                "Conv1d {:?}: invalid length l_in={l_in} for kernel={}, stride={}, pad={}, dilation={}",
-                self.weight.key, cfg.kernel, cfg.stride, cfg.padding, cfg.dilation
+                "Conv1d {:?}: invalid length l_in={l_in} for kernel={}, stride={}, pad=({pad_left},{pad_right}), dilation={}",
+                self.weight.key, cfg.kernel, cfg.stride, cfg.dilation
+            )));
+        }
+        if cfg.pad_mode == PadMode1d::Reflect
+            && ((pad_left > 0 && pad_left >= l_in) || (pad_right > 0 && pad_right >= l_in))
+        {
+            return Err(Error::Config(format!(
+                "Conv1d {:?}: reflect pad=({pad_left},{pad_right}) must be strictly < l_in={l_in}",
+                self.weight.key
             )));
         }
         Ok((num - eff_k) / cfg.stride + 1)
@@ -1108,12 +1167,58 @@ impl Conv1d {
         }
         let l_out = self.output_len(l_in)?;
         let c_out = self.config.out_channels;
+        #[allow(unused_variables)]
+        let (pad_left, pad_right) = self.config.pad_left_right();
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
+            if self.config.dtype == DType::F32 {
+                if self.weight.dtype != DType::F32 {
+                    return Err(Error::Config(format!(
+                        "CUDA strict-F32 Conv1d {:?} requires F32 weight (got {})",
+                        self.weight.key, self.weight.dtype
+                    )));
+                }
+                if let Some(ref b) = self.bias
+                    && b.dtype != DType::F32
+                {
+                    return Err(Error::Config(format!(
+                        "CUDA strict-F32 Conv1d {:?} requires F32 bias (got {})",
+                        self.weight.key, b.dtype
+                    )));
+                }
+                let x_c = contiguous(ctx, x)?;
+                let out = ctx.alloc([n, c_out, l_out], DType::F32)?;
+                let cuda = ctx.engine().cuda_inner()?;
+                let bias_va = match &self.bias {
+                    Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
+                    None => None,
+                };
+                cuda.ops().conv1d_f32(
+                    cuda.resolve_va(&x_c)?,
+                    cuda.resolve_va(self.weight.as_tensor())?,
+                    bias_va,
+                    cuda.resolve_va(&out)?,
+                    n as i32,
+                    c_in as i32,
+                    l_in as i32,
+                    c_out as i32,
+                    self.config.kernel as i32,
+                    self.config.stride as i32,
+                    pad_left as i32,
+                    pad_right as i32,
+                    self.config.dilation as i32,
+                    self.config.groups as i32,
+                    self.config.pad_mode.to_c_code(),
+                    cuda.compute_stream(),
+                )?;
+                return Ok(out);
+            }
             if self.config.dtype == DType::Bf16
                 && self.config.groups == 1
                 && self.config.dilation == 1
+                && self.config.pad_mode == PadMode1d::Zero
+                && pad_left == pad_right
             {
                 let x_4d = contiguous(ctx, x)?.view([n, c_in, 1, l_in])?;
                 let out_4d = ctx.alloc([n, c_out, 1, l_out], DType::Bf16)?;
@@ -1131,7 +1236,7 @@ impl Conv1d {
                     &w_view,
                     &y_view,
                     (1, self.config.stride as i32),
-                    (0, self.config.padding as i32),
+                    (0, pad_left as i32),
                     (1, 1),
                     cuda.cublas_workspace(),
                     cuda.compute_stream(),
@@ -1154,8 +1259,8 @@ impl Conv1d {
                 return out_4d.view([n, c_out, l_out]);
             }
             return Err(Error::Unsupported(format!(
-                "CUDA strict-{} Conv1d kernel not yet exported by sidecar (never silently downcasts FP32 to BF16)",
-                self.config.dtype
+                "CUDA Conv1d does not support dtype={} groups={} dilation={} pad_mode={:?} pad=({pad_left},{pad_right})",
+                self.config.dtype, self.config.groups, self.config.dilation, self.config.pad_mode
             )));
         }
 
@@ -1182,11 +1287,27 @@ impl Conv1d {
                             let ic = g * cin_g + ic_l;
                             for k in 0..cfg.kernel {
                                 let ix_s = (ox * cfg.stride + k * cfg.dilation) as isize
-                                    - cfg.padding as isize;
-                                if ix_s < 0 || ix_s >= l_in as isize {
-                                    continue;
-                                }
-                                let ix = ix_s as usize;
+                                    - pad_left as isize;
+                                let ix = match cfg.pad_mode {
+                                    PadMode1d::Zero => {
+                                        if ix_s < 0 || ix_s >= l_in as isize {
+                                            continue;
+                                        }
+                                        ix_s as usize
+                                    }
+                                    PadMode1d::Replicate => {
+                                        ix_s.clamp(0, (l_in - 1) as isize) as usize
+                                    }
+                                    PadMode1d::Reflect => {
+                                        if ix_s < 0 {
+                                            (-ix_s) as usize
+                                        } else if ix_s >= l_in as isize {
+                                            (2 * (l_in as isize - 1) - ix_s) as usize
+                                        } else {
+                                            ix_s as usize
+                                        }
+                                    }
+                                };
                                 let x_idx = (bi * c_in + ic) * l_in + ix;
                                 let w_idx = (oc * cin_g + ic_l) * cfg.kernel + k;
                                 acc += f64::from(x_vals[x_idx]) * f64::from(w_vals[w_idx]);
@@ -1331,8 +1452,49 @@ impl ConvTranspose1d {
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
+            if self.config.dtype == DType::F32 {
+                if self.weight.dtype != DType::F32 {
+                    return Err(Error::Config(format!(
+                        "CUDA strict-F32 ConvTranspose1d {:?} requires F32 weight (got {})",
+                        self.weight.key, self.weight.dtype
+                    )));
+                }
+                if let Some(ref b) = self.bias
+                    && b.dtype != DType::F32
+                {
+                    return Err(Error::Config(format!(
+                        "CUDA strict-F32 ConvTranspose1d {:?} requires F32 bias (got {})",
+                        self.weight.key, b.dtype
+                    )));
+                }
+                let x_c = contiguous(ctx, x)?;
+                let out = ctx.alloc([n, c_out, l_out], DType::F32)?;
+                let cuda = ctx.engine().cuda_inner()?;
+                let bias_va = match &self.bias {
+                    Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
+                    None => None,
+                };
+                cuda.ops().conv_transpose1d_f32(
+                    cuda.resolve_va(&x_c)?,
+                    cuda.resolve_va(self.weight.as_tensor())?,
+                    bias_va,
+                    cuda.resolve_va(&out)?,
+                    n as i32,
+                    c_in as i32,
+                    l_in as i32,
+                    c_out as i32,
+                    self.config.kernel as i32,
+                    self.config.stride as i32,
+                    self.config.padding as i32,
+                    self.config.output_padding as i32,
+                    self.config.dilation as i32,
+                    self.config.groups as i32,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(out);
+            }
             return Err(Error::Unsupported(format!(
-                "CUDA strict-{} ConvTranspose1d kernel not yet exported by sidecar (never silently downcasts FP32 to BF16)",
+                "CUDA ConvTranspose1d requires strict F32 (got {}; never silently downcasts FP32 to BF16)",
                 self.config.dtype
             )));
         }

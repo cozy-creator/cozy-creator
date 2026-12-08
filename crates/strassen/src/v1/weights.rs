@@ -1245,13 +1245,25 @@ impl WeightLoader {
         })
     }
 
-    /// Declare an RMSNorm weight `[dim]`.
+    /// Declare an RMSNorm weight `[dim]` (BF16).
     pub fn rms_norm(&self, name: &str, dim: usize, eps: f32) -> Result<nn::RMSNorm> {
+        self.rms_norm_dtype(name, dim, eps, DType::Bf16)
+    }
+
+    /// Declare an RMSNorm weight `[dim]` with an explicit [`DType`] (e.g. `DType::F32` for
+    /// 4-for-1 H3 ViT Decoder affine FP32 RMSNorm).
+    pub fn rms_norm_dtype(
+        &self,
+        name: &str,
+        dim: usize,
+        eps: f32,
+        dtype: DType,
+    ) -> Result<nn::RMSNorm> {
         let module_path = self.full_key(name);
         let weight = self.register_tensor(
             format!("{module_path}.weight"),
             DimVec::from_slice(&[dim])?,
-            DType::Bf16,
+            dtype,
             false,
             false,
             None,
@@ -1464,11 +1476,22 @@ impl WeightLoader {
         })
     }
 
-    /// Declare a learnable per-channel residual [`nn::LayerScale`] vector `[dim]`.
+    /// Declare a learnable per-channel residual [`nn::LayerScale`] vector `[dim]` (BF16).
     pub fn layer_scale(&self, name: &str, dim: usize) -> Result<nn::LayerScale> {
+        self.layer_scale_dtype(name, dim, DType::Bf16)
+    }
+
+    /// Declare a learnable per-channel residual [`nn::LayerScale`] vector `[dim]` with an explicit
+    /// [`DType`] (e.g. `DType::F32` for 4-for-1 H3 ViT Decoder `scale1`/`scale2`).
+    pub fn layer_scale_dtype(
+        &self,
+        name: &str,
+        dim: usize,
+        dtype: DType,
+    ) -> Result<nn::LayerScale> {
         let key = self.full_key(name);
         let scale =
-            self.register_tensor(key, DimVec::from_slice(&[dim])?, DType::Bf16, false, false, None)?;
+            self.register_tensor(key, DimVec::from_slice(&[dim])?, dtype, false, false, None)?;
         Ok(nn::LayerScale { scale, dim })
     }
 

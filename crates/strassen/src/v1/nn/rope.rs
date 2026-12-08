@@ -263,6 +263,203 @@ impl RopeTable {
         self.apply_inner(ctx, x, None, norm, None)
     }
 
+    /// Apply 2D/3D ViT partial RoPE in-place on 4D `[B, S, H, D]` Q (and optional K) tensors,
+    /// leaving the trailing `num_suffix_tokens` (e.g. 4 register + 1 cls = 5) unrotated and
+    /// channels `rotary_dim..head_dim` untouched. Supports both FP32 and BF16 activations.
+    pub fn apply_qk_with_suffix_in_place(
+        &self,
+        ctx: &StepCtx,
+        q: &mut Tensor,
+        k: Option<&mut Tensor>,
+        num_suffix_tokens: usize,
+    ) -> Result<()> {
+        q.validate_live()?;
+        self.cos.validate_live()?;
+        self.sin.validate_live()?;
+        if self.per_head {
+            return Err(Error::Unsupported(
+                "RopeTable::apply_qk_with_suffix_in_place requires a shared 2D [rot_seq, half_rot] table".into(),
+            ));
+        }
+        if q.ndim() != 4 {
+            return Err(Error::Config(format!(
+                "RopeTable expects 4D [B, S, H, D] q tensor, got {:?}",
+                q.shape()
+            )));
+        }
+        #[allow(unused_variables)]
+        let (batch, seq, heads, head_dim) = (q.dim(0)?, q.dim(1)?, q.dim(2)?, q.dim(3)?);
+        if num_suffix_tokens > seq {
+            return Err(Error::Config(format!(
+                "RopeTable num_suffix_tokens {num_suffix_tokens} > seq {seq}"
+            )));
+        }
+        let rot_seq = seq - num_suffix_tokens;
+        if rot_seq > self.seq_len {
+            return Err(Error::Config(format!(
+                "RopeTable seq length {} < rotated prefix length {rot_seq} (seq={seq}, suffix={num_suffix_tokens})",
+                self.seq_len
+            )));
+        }
+        if self.rotary_dim > head_dim {
+            return Err(Error::Config(format!(
+                "RopeTable rotary_dim {} > head_dim {head_dim}",
+                self.rotary_dim
+            )));
+        }
+        validate_rope_inner_strides("q", q, head_dim)?;
+        if let Some(ref kt) = k {
+            kt.validate_live()?;
+            if kt.ndim() != 4
+                || kt.dim(0)? != batch
+                || kt.dim(1)? != seq
+                || kt.dim(3)? != head_dim
+            {
+                return Err(Error::Config(format!(
+                    "RopeTable k shape {:?} incompatible with q shape {:?}",
+                    kt.shape(),
+                    q.shape()
+                )));
+            }
+            if kt.dtype() != q.dtype() {
+                return Err(Error::Config(format!(
+                    "RopeTable q/k dtype mismatch: q={}, k={}",
+                    q.dtype(),
+                    kt.dtype()
+                )));
+            }
+            validate_rope_inner_strides("k", kt, head_dim)?;
+        }
+        if rot_seq == 0 {
+            return Ok(());
+        }
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            let is_fp32 = match q.dtype() {
+                DType::Bf16 => false,
+                DType::F32 => true,
+                dt => {
+                    return Err(Error::Unsupported(format!(
+                        "CUDA RopeTable::apply_qk_with_suffix_in_place requires BF16 or F32 (got {dt})"
+                    )));
+                }
+            };
+            let cuda = ctx.engine().cuda_inner()?;
+            let cos_va = cuda.resolve_va(&self.cos)?;
+            let sin_va = cuda.resolve_va(&self.sin)?;
+            let q_va = cuda.resolve_va(q)?;
+            let q_seq_stride = q.strides()[1] as i64;
+            let interleaved = self.layout == RopeLayout::Interleaved;
+            let can_pair = k.as_ref().is_some_and(|kt| kt.dim(2).ok() == Some(heads));
+            if can_pair && let Some(kt) = k {
+                let k_va = cuda.resolve_va(kt)?;
+                let k_seq_stride = kt.strides()[1] as i64;
+                return cuda.ops().vit_rope_nd_f32_bf16(
+                    q_va,
+                    Some(k_va),
+                    cos_va,
+                    sin_va,
+                    batch as i32,
+                    seq as i32,
+                    num_suffix_tokens as i32,
+                    heads as i32,
+                    head_dim as i32,
+                    self.rotary_dim as i32,
+                    q_seq_stride,
+                    k_seq_stride,
+                    interleaved,
+                    is_fp32,
+                    cuda.compute_stream(),
+                );
+            }
+            cuda.ops().vit_rope_nd_f32_bf16(
+                q_va,
+                None,
+                cos_va,
+                sin_va,
+                batch as i32,
+                seq as i32,
+                num_suffix_tokens as i32,
+                heads as i32,
+                head_dim as i32,
+                self.rotary_dim as i32,
+                q_seq_stride,
+                q_seq_stride,
+                interleaved,
+                is_fp32,
+                cuda.compute_stream(),
+            )?;
+            if let Some(kt) = k {
+                let k_heads = kt.dim(2)?;
+                let k_va = cuda.resolve_va(kt)?;
+                let k_seq_stride = kt.strides()[1] as i64;
+                cuda.ops().vit_rope_nd_f32_bf16(
+                    k_va,
+                    None,
+                    cos_va,
+                    sin_va,
+                    batch as i32,
+                    seq as i32,
+                    num_suffix_tokens as i32,
+                    k_heads as i32,
+                    head_dim as i32,
+                    self.rotary_dim as i32,
+                    k_seq_stride,
+                    k_seq_stride,
+                    interleaved,
+                    is_fp32,
+                    cuda.compute_stream(),
+                )?;
+            }
+            return Ok(());
+        }
+
+        let cos_vals = ctx.engine().read_tensor_f32_cpu(&self.cos)?;
+        let sin_vals = ctx.engine().read_tensor_f32_cpu(&self.sin)?;
+        let half = self.rotary_dim / 2;
+        let apply_one = |tensor: &mut Tensor| -> Result<()> {
+            let t_heads = tensor.dim(2)?;
+            let mut vals = ctx.engine().read_tensor_f32_cpu(tensor)?;
+            for b in 0..batch {
+                for s in 0..rot_seq {
+                    let cs_base = s * half;
+                    for h in 0..t_heads {
+                        let base = ((b * seq + s) * t_heads + h) * head_dim;
+                        match self.layout {
+                            RopeLayout::Interleaved => {
+                                for i in 0..half {
+                                    let x0 = vals[base + 2 * i];
+                                    let x1 = vals[base + 2 * i + 1];
+                                    let c = cos_vals[cs_base + i];
+                                    let sn = sin_vals[cs_base + i];
+                                    vals[base + 2 * i] = x0 * c - x1 * sn;
+                                    vals[base + 2 * i + 1] = x0 * sn + x1 * c;
+                                }
+                            }
+                            RopeLayout::SplitHalf => {
+                                for i in 0..half {
+                                    let x0 = vals[base + i];
+                                    let x1 = vals[base + half + i];
+                                    let c = cos_vals[cs_base + i];
+                                    let sn = sin_vals[cs_base + i];
+                                    vals[base + i] = x0 * c - x1 * sn;
+                                    vals[base + half + i] = x0 * sn + x1 * c;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ctx.engine().write_tensor_f32_cpu(tensor, &vals)
+        };
+        apply_one(q)?;
+        if let Some(kt) = k {
+            apply_one(kt)?;
+        }
+        Ok(())
+    }
+
     fn apply_inner(
         &self,
         ctx: &StepCtx,
@@ -280,6 +477,7 @@ impl RopeTable {
                 q.shape()
             )));
         }
+        #[allow(unused_variables)]
         let (batch, seq, heads, head_dim) = (q.dim(0)?, q.dim(1)?, q.dim(2)?, q.dim(3)?);
         if seq > self.seq_len {
             return Err(Error::Config(format!(
@@ -342,13 +540,19 @@ impl RopeTable {
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
-            if q.dtype() != DType::Bf16 {
+            if q.dtype() != DType::Bf16 && q.dtype() != DType::F32 {
                 return Err(Error::Unsupported(format!(
-                    "CUDA RopeTable currently requires BF16 (got {})",
+                    "CUDA RopeTable requires BF16 or F32 (got {})",
                     q.dtype()
                 )));
             }
             if self.per_head {
+                if q.dtype() != DType::Bf16 {
+                    return Err(Error::Unsupported(format!(
+                        "CUDA per-head RopeTable currently requires BF16 (got {})",
+                        q.dtype()
+                    )));
+                }
                 if self.layout != RopeLayout::SplitHalf {
                     return Err(Error::Unsupported(
                         "CUDA per-head RopeTable requires RopeLayout::SplitHalf".into(),
@@ -539,6 +743,84 @@ impl RopeTable {
         let k_seq_stride = k.map_or(q_seq_stride, |kt| kt.strides()[1] as i64);
         let interleaved = self.layout == RopeLayout::Interleaved;
         let full_width = heads * head_dim;
+        let is_fp32 = q.dtype() == DType::F32;
+
+        // Case 0: Strict-FP32 Q/K optional RMSNorm + full/partial RoPE via `strassen_vae_3d.cu`.
+        if is_fp32 {
+            if let Some(nq) = norm_q {
+                if !q.is_contiguous() || k.is_some_and(|kt| !kt.is_contiguous()) {
+                    return Err(Error::Config(
+                        "CUDA FP32 RMSNorm + RoPE requires contiguous Q/K tensors".into(),
+                    ));
+                }
+                let qw_va = match &nq.weight {
+                    Some(w) => {
+                        if w.dtype != DType::F32 {
+                            return Err(Error::Config(format!(
+                                "CUDA FP32 RMSNorm + RoPE requires F32 q weight (got {})",
+                                w.dtype
+                            )));
+                        }
+                        Some(cuda.resolve_va(w.as_tensor())?)
+                    }
+                    None => None,
+                };
+                let kw_va = match norm_k.and_then(|nk| nk.weight.as_ref()) {
+                    Some(w) => {
+                        if w.dtype != DType::F32 {
+                            return Err(Error::Config(format!(
+                                "CUDA FP32 RMSNorm + RoPE requires F32 k weight (got {})",
+                                w.dtype
+                            )));
+                        }
+                        Some(cuda.resolve_va(w.as_tensor())?)
+                    }
+                    None => None,
+                };
+                let (norm_rows, norm_dim) = if nq.dim == full_width && full_width != head_dim {
+                    ((batch * seq) as i64, full_width as i32)
+                } else {
+                    ((batch * seq * heads) as i64, head_dim as i32)
+                };
+                cuda.ops().rmsnorm_fp32(
+                    q_va,
+                    qw_va,
+                    q_va,
+                    norm_rows,
+                    norm_dim,
+                    nq.eps,
+                    cuda.compute_stream(),
+                )?;
+                if let Some(kv) = k_va {
+                    cuda.ops().rmsnorm_fp32(
+                        kv,
+                        kw_va,
+                        kv,
+                        norm_rows,
+                        norm_dim,
+                        nq.eps,
+                        cuda.compute_stream(),
+                    )?;
+                }
+            }
+            return cuda.ops().vit_rope_nd_f32_bf16(
+                q_va,
+                k_va,
+                cos_va,
+                sin_va,
+                batch as i32,
+                seq as i32,
+                0,
+                heads as i32,
+                head_dim as i32,
+                self.rotary_dim as i32,
+                q_seq_stride,
+                k_seq_stride,
+                interleaved,
+                true,
+                cuda.compute_stream(),
+            );
+        }
 
         // Case 1: Pure RoPE (no RMSNorm requested). Never route through fused RMSNorm+RoPE!
         let Some(nq) = norm_q else {
@@ -558,10 +840,23 @@ impl RopeTable {
                 );
             }
             if self.rotary_dim != head_dim {
-                return Err(Error::Unsupported(format!(
-                    "CUDA non-normed partial RoPE (rotary_dim={} < head_dim={head_dim}) is not yet exported by sidecar",
-                    self.rotary_dim
-                )));
+                return cuda.ops().vit_rope_nd_f32_bf16(
+                    q_va,
+                    k_va,
+                    cos_va,
+                    sin_va,
+                    batch as i32,
+                    seq as i32,
+                    0,
+                    heads as i32,
+                    head_dim as i32,
+                    self.rotary_dim as i32,
+                    q_seq_stride,
+                    k_seq_stride,
+                    interleaved,
+                    false,
+                    cuda.compute_stream(),
+                );
             }
             return cuda.ops().rope_4d_bf16(
                 q_va,
@@ -724,9 +1019,12 @@ impl RopeTable {
 
 fn validate_rope_inner_strides(name: &str, t: &Tensor, head_dim: usize) -> Result<()> {
     let strides = t.strides();
-    if strides[3] != 1 || (t.shape()[2] > 1 && strides[2] != head_dim) {
+    if strides[3] != 1
+        || (t.shape()[2] > 1 && strides[2] != head_dim)
+        || (t.shape()[0] > 1 && strides[0] != t.shape()[1] * strides[1])
+    {
         return Err(Error::Config(format!(
-            "RopeTable {name} requires packed [H, D] inner strides (got shape={:?}, strides={:?}); call contiguous(ctx) first",
+            "RopeTable {name} requires packed [H, D] inner strides and contiguous batch stride (got shape={:?}, strides={:?}); call contiguous(ctx) first",
             t.shape(),
             strides
         )));

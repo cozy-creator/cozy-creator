@@ -4,7 +4,8 @@ Build a per-SM C-ABI sidecar DLL (`strassen_kernels_sm<arch>.dll`) on Windows x8
 using NVIDIA `nvcc` and MSVC with zero Python, PyTorch, or Triton dependencies.
 
 .DESCRIPTION
-Compiles `strassen_elementwise.cu`, `strassen_cudnn.cu`, and `strassen_conv_vae.cu`
+Compiles `strassen_elementwise.cu`, `strassen_cudnn.cu`, `strassen_conv_vae.cu`,
+`strassen_vae_3d.cu`, and `strassen_audio_f32.cu`
 (plus optional `cozy-runtime/kernels/csrc/` `rms_rope`, `rotate`, `conv8`, `svdq`, `gemm_sm80`,
 and `strassen_cozy_shim.cu` when `-CozyRuntimeDir` / `COZY_RUNTIME_DIR` / `COZY_RUNTIME_KERNELS`
 is supplied) into a single native Windows DLL exporting all `STRASSEN_EXPORT` C-ABI symbols.
@@ -122,6 +123,16 @@ try {
     $ObjConvVae = Join-Path $BuildTmp "strassen_conv_vae.obj"
     Invoke-Nvcc ($CommonFlags + @("-c", (Join-Path $CsrcDir "strassen_conv_vae.cu"), "-o", $ObjConvVae))
     $Objs.Add($ObjConvVae)
+
+    Write-Host "[strassen-kernels] compiling strassen_vae_3d.cu for sm_$NormArch (4-for-1 H3 3D Video/2D ViT VAE, exact IEEE fp32)..."
+    $ObjVae3d = Join-Path $BuildTmp "strassen_vae_3d.obj"
+    Invoke-Nvcc ($CommonFlags + @("-c", (Join-Path $CsrcDir "strassen_vae_3d.cu"), "-o", $ObjVae3d))
+    $Objs.Add($ObjVae3d)
+
+    Write-Host "[strassen-kernels] compiling strassen_audio_f32.cu for sm_$NormArch (strict-FP32 Audio VAE/Vocoder, exact IEEE fp32)..."
+    $ObjAudioF32 = Join-Path $BuildTmp "strassen_audio_f32.obj"
+    Invoke-Nvcc ($CommonFlags + @("-c", (Join-Path $CsrcDir "strassen_audio_f32.cu"), "-o", $ObjAudioF32))
+    $Objs.Add($ObjAudioF32)
 
     $EnableCozyKernels = if ($env:STRASSEN_INCLUDE_COZY_KERNELS) { $env:STRASSEN_INCLUDE_COZY_KERNELS } else { "auto" }
     if (-not [string]::IsNullOrWhiteSpace($CozyRuntimeDir) -and $EnableCozyKernels -ne "0") {
