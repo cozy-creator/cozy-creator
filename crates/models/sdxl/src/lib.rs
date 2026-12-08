@@ -11,6 +11,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod clip;
+pub mod controlnet;
 pub mod png;
 pub mod runner;
 pub mod scheduler;
@@ -20,6 +21,15 @@ pub use crate::clip::{
     ClipActivation, ClipTextConfig, ClipTextEncoder, ClipTextEncoderModel, ClipTextEncoderOutput,
     SdxlClipTokenizerPair, SdxlConditioning, SdxlEncodedPrompt, SdxlPromptEncoder,
     SdxlTokenizedPrompt,
+};
+pub use crate::controlnet::{
+    CONTROLNET_UNION_BASE_NUM_TYPES, CONTROLNET_UNION_NUM_DOWN_RESIDUALS,
+    CONTROLNET_UNION_NUM_TYPES, CONTROLNET_UNION_PROMAX_TENSOR_COUNT, ControlNetCondition,
+    ControlNetConditioningEmbedding, ControlNetResiduals, ControlNetStage, ControlNetStageKind,
+    ControlNetUnionConfig, ControlNetUnionMode, ControlNetUnionModel, ControlNetUnionPinned,
+    ResidualAttentionBlock, ResidualAttentionMlp, build_control_type_vector,
+    encode_control_type_embedding_bf16, looks_like_sdxl_controlnet_union,
+    preprocess_control_inpaint_rgba_u8, preprocess_control_rgb_u8,
 };
 pub use crate::scheduler::{
     DpmSolverMultistepConfig, DpmSolverMultistepScheduler, FinalSigmasType, PredictionType,
@@ -841,6 +851,58 @@ impl SdxlUnet {
         })
     }
 
+    /// Run the SDXL UNet forward pass on `sample` (`[batch, in_channels, h0, w0]`) without
+    /// ControlNet residuals, returning raw noise prediction `[batch, out_channels, h0, w0]`.
+    pub fn forward(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        sample: &Tensor,
+        timestep: f64,
+    ) -> strassen::Result<Tensor> {
+        self.forward_with_controlnet(ctx, state, graphs, sample, timestep, None)
+    }
+
+    /// Run the SDXL UNet forward pass on `sample` (`[batch, in_channels, h0, w0]`), optionally
+    /// injecting [`ControlNetResiduals`] (`down_block_res_samples[0..9]` added to the 9 UNet
+    /// down-block skip connections and `mid_block_res_sample` added to the `mid_block` output
+    /// immediately before `up_blocks`).
+    ///
+    /// When `residuals` is `None`, execution is bit-exact identical to [`Self::forward`].
+    pub fn forward_with_controlnet(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        sample: &Tensor,
+        timestep: f64,
+        residuals: Option<&ControlNetResiduals>,
+    ) -> strassen::Result<Tensor> {
+        sample.validate_live()?;
+        let (b, h0, w0) = (state.batch, state.h0, state.w0);
+        let expected_in = [b, self.config.in_channels as usize, h0, w0];
+        if sample.shape() != expected_in.as_slice() {
+            return Err(strassen::Error::Config(format!(
+                "SdxlUnet::forward_with_controlnet sample shape {:?} != expected {expected_in:?}",
+                sample.shape()
+            )));
+        }
+        self.run_unet_stages(ctx, state, graphs, Some(sample), timestep, None, residuals)?;
+
+        let c0 = self.config.block_out_channels[0] as usize;
+        let out_c = self.config.out_channels as usize;
+        let final_cur = SdxlStepState::view_flat(&state.cur_b, b, c0, h0, w0)?;
+        self.pinned.with_pinned(ctx, |p| {
+            ctx.scoped_out([b, out_c, h0, w0], DType::Bf16, |s, out| {
+                let noise_out =
+                    p.conv_out.forward(s, &p.conv_norm_out.forward_silu(s, &final_cur)?)?;
+                nn::copy_into(s, &noise_out, out)
+            })
+            .map(|t| t.with_layout(Layout::Nchw))
+        })
+    }
+
     /// Execute one complete SDXL denoising step (prefix -> 13 streamed stages -> suffix + CFG + Euler).
     #[allow(clippy::too_many_arguments)]
     pub fn denoise_step(
@@ -853,19 +915,83 @@ impl SdxlUnet {
         sigma_next: f64,
         guidance: f32,
     ) -> strassen::Result<()> {
+        ctx.begin_step();
+        self.denoise_step_with_controlnet(
+            ctx,
+            state,
+            graphs,
+            timestep,
+            sigma,
+            sigma_next,
+            guidance,
+            None,
+        )
+    }
+
+    /// Execute one complete SDXL denoising step with optional [`ControlNetResiduals`] injection.
+    ///
+    /// Unlike [`Self::denoise_step`], this does not call `ctx.begin_step()` so caller-allocated
+    /// scratch-backed `residuals` remain live throughout the step; all UNet intermediates are
+    /// reclaimed via lexical `ctx.scope` frames.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_step_with_controlnet(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        timestep: f64,
+        sigma: f64,
+        sigma_next: f64,
+        guidance: f32,
+        residuals: Option<&ControlNetResiduals>,
+    ) -> strassen::Result<()> {
+        self.run_unet_stages(ctx, state, graphs, None, timestep, Some(sigma), residuals)?;
+
+        let c0 = self.config.block_out_channels[0] as usize;
+        let (b, h0, w0) = (state.batch, state.h0, state.w0);
+        // 3. Pinned suffix (`conv_norm_out` + `conv_out` + CFG blend + Euler step).
+        let final_cur = SdxlStepState::view_flat(&state.cur_b, b, c0, h0, w0)?;
+        self.pinned.with_pinned(ctx, |p| {
+            ctx.scope(|s| {
+                let noise_out =
+                    p.conv_out.forward(s, &p.conv_norm_out.forward_silu(s, &final_cur)?)?;
+                let pred = if b == 2 {
+                    let uncond = noise_out.narrow(0, 0, 1)?;
+                    let cond = noise_out.narrow(0, 1, 1)?;
+                    nn::cfg_blend(s, &uncond, &cond, guidance)?
+                } else {
+                    noise_out
+                };
+                nn::euler_step_in_place(s, &mut state.latent_x, &pred, (sigma_next - sigma) as f32)
+            })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_unet_stages(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        explicit_sample: Option<&Tensor>,
+        timestep: f64,
+        sigma_for_latent: Option<f64>,
+        residuals: Option<&ControlNetResiduals>,
+    ) -> strassen::Result<()> {
         let [c0, c1, c2] = [
             self.config.block_out_channels[0] as usize,
             self.config.block_out_channels[1] as usize,
             self.config.block_out_channels[2] as usize,
         ];
         let (b, h0, w0, tt) = (state.batch, state.h0, state.w0, state.text_tokens);
+        if let Some(res) = residuals {
+            res.validate_for_unet(&self.config, b, h0, w0)?;
+        }
         let (h1, w1) = ((h0 / 2).max(1), (w0 / 2).max(1));
         let (h2, w2) = ((h1 / 2).max(1), (w1 / 2).max(1));
-        let geom = geometry_hash(&[b, h0, w0, tt, c0, c1, c2]);
+        let geom = geometry_hash(&[b, h0, w0, tt, c0, c1, c2, usize::from(residuals.is_some())]);
 
-        ctx.begin_step();
-
-        // 1. Pinned prefix: time_embedding, add_embedding, scale_model_input, conv_in -> cur_a + skip[0].
+        // 1. Pinned prefix: time_embedding, add_embedding, conv_in -> cur_a + skip[0].
         let single_t = sdxl_sinusoidal_embedding_bf16(timestep, c0);
         let mut batch_t = Vec::with_capacity(single_t.len() * b);
         for _ in 0..b {
@@ -889,15 +1015,20 @@ impl SdxlUnet {
                 let emb_s = nn::silu(s, &t_emb)?;
                 nn::copy_into(s, &emb_s, &mut state.emb_silu)?;
 
-                let mut scaled = s.alloc_like(&state.latent_x)?;
-                nn::copy_into(s, &state.latent_x, &mut scaled)?;
-                nn::scale_in_place(s, &mut scaled, scale_model_input_factor(sigma))?;
-                let sample_in = if b == 2 {
-                    Tensor::cat(s, &[&scaled, &scaled], 0)?.with_layout(Layout::Nchw)
+                let conv0 = if let Some(sample_in) = explicit_sample {
+                    p.conv_in.forward(s, sample_in)?
                 } else {
-                    scaled.with_layout(Layout::Nchw)
+                    let sigma = sigma_for_latent.unwrap_or(0.0);
+                    let mut scaled = s.alloc_like(&state.latent_x)?;
+                    nn::copy_into(s, &state.latent_x, &mut scaled)?;
+                    nn::scale_in_place(s, &mut scaled, scale_model_input_factor(sigma))?;
+                    let sample_in = if b == 2 {
+                        Tensor::cat(s, &[&scaled, &scaled], 0)?.with_layout(Layout::Nchw)
+                    } else {
+                        scaled.with_layout(Layout::Nchw)
+                    };
+                    p.conv_in.forward(s, &sample_in)?
                 };
-                let conv0 = p.conv_in.forward(s, &sample_in)?;
                 let mut cur0 = SdxlStepState::view_flat(&state.cur_a, b, c0, h0, w0)?;
                 nn::copy_into(s, &conv0, &mut cur0)?;
                 nn::copy_into(s, &conv0, &mut state.skips[0])
@@ -962,10 +1093,20 @@ impl SdxlUnet {
                     SdxlStage::Mid(blk) => {
                         let h = blk.res0.forward(s, &src, emb_silu)?;
                         let h = blk.attn.forward(s, &h, prompt_embeds, tt)?;
-                        blk.res1.forward(s, &h, emb_silu)?
+                        let mut h = blk.res1.forward(s, &h, emb_silu)?;
+                        if let Some(res) = residuals {
+                            nn::add_in_place(s, &mut h, &res.mid_block_res_sample)?;
+                            for (skip, delta) in
+                                skips.iter_mut().zip(res.down_block_res_samples.iter())
+                            {
+                                nn::add_in_place(s, skip, delta)?;
+                            }
+                        }
+                        h
                     }
                     SdxlStage::CrossUp(blk) => {
-                        let cat = Tensor::cat(s, &[&src, &skips[blk.skip_in]], 1)?.with_layout(Layout::Nchw);
+                        let cat = Tensor::cat(s, &[&src, &skips[blk.skip_in]], 1)?
+                            .with_layout(Layout::Nchw);
                         let h = blk.resnet.forward(s, &cat, emb_silu)?;
                         let h = blk.attn.forward(s, &h, prompt_embeds, tt)?;
                         if let Some(ref us) = blk.upsample {
@@ -994,22 +1135,6 @@ impl SdxlUnet {
                     }
                 };
                 nn::copy_into(s, &out, &mut dst)
-            })
-        })?;
-
-        // 3. Pinned suffix (`conv_norm_out` + `conv_out` + CFG blend + Euler step).
-        let final_cur = SdxlStepState::view_flat(&state.cur_b, b, c0, h0, w0)?;
-        self.pinned.with_pinned(ctx, |p| {
-            ctx.scope(|s| {
-                let noise_out = p.conv_out.forward(s, &p.conv_norm_out.forward_silu(s, &final_cur)?)?;
-                let pred = if b == 2 {
-                    let uncond = noise_out.narrow(0, 0, 1)?;
-                    let cond = noise_out.narrow(0, 1, 1)?;
-                    nn::cfg_blend(s, &uncond, &cond, guidance)?
-                } else {
-                    noise_out
-                };
-                nn::euler_step_in_place(s, &mut state.latent_x, &pred, (sigma_next - sigma) as f32)
             })
         })
     }
