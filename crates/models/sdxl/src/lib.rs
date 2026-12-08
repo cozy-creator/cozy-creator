@@ -12,7 +12,9 @@
 
 pub mod clip;
 pub mod controlnet;
+pub mod inpaint;
 pub mod ip_adapter;
+pub mod options;
 pub mod png;
 pub mod runner;
 pub mod scheduler;
@@ -22,6 +24,29 @@ pub use crate::clip::{
     ClipActivation, ClipTextConfig, ClipTextEncoder, ClipTextEncoderModel, ClipTextEncoderOutput,
     SdxlClipTokenizerPair, SdxlConditioning, SdxlEncodedPrompt, SdxlPromptEncoder,
     SdxlTokenizedPrompt,
+};
+pub use crate::inpaint::{
+    InpaintCropRegion, MaskBlurKernel, PreparedInpaintMasks, SDXL_INPAINT_BOX_BLUR_PASSES,
+    SDXL_INPAINT_DEFAULT_FADE_PX, SDXL_INPAINT_DEFAULT_GROW_PX, SDXL_INPAINT_UNET_4CH,
+    SDXL_INPAINT_UNET_9CH, SDXL_INPAINT_UNET_OUT_CH, SdxlInpaintConfig, SdxlInpaintUnetMode,
+    blend_inpaint_latents_f32, blend_inpaint_latents_tensor, box_blur_mask_separable_f32,
+    build_inpaint_9ch_unet_input_f32, build_inpaint_9ch_unet_input_tensor,
+    composite_inpaint_chw_f32, composite_inpaint_rgb_u8, compute_padding_mask_crop, crop_rgb_u8,
+    dilate_mask_separable_f32, downsample_mask_area_f32, feather_inpaint_mask_f32,
+    gaussian_blur_mask_separable_f32, inpaint_blend_dpmpp_step_f32, inpaint_blend_euler_step_f32,
+    prepare_inpaint_masks, restore_rgb_u8, validate_inpaint_unet_channels,
+    validate_inpaint_unet_config,
+};
+pub use crate::options::{
+    SDXL_OWNER_DECISION_TAG, SDXL_RETIRED_FACEID_KEYS, SDXL_RETIRED_HIDIFFUSION_KEYS,
+    parse_sdxl_quant_policy, sdxl_clip_safe_quant_policy, sdxl_unet_default_quant_policy,
+    sdxl_vae_safe_quant_policy, validate_sdxl_option_keys, validate_sdxl_request_map,
+    validate_sdxl_request_options,
+};
+pub use crate::png::{
+    ImageOutputFormat, WEBP_VP8L_MAX_DIMENSION, WebpHeader, decode_webp_lossless_header,
+    decode_webp_lossless_rgba, encode_image_rgb, encode_png_rgb, encode_ppm_rgb, encode_webp_rgb,
+    encode_webp_rgba, write_image_rgb,
 };
 pub use crate::controlnet::{
     CONTROLNET_UNION_BASE_NUM_TYPES, CONTROLNET_UNION_NUM_DOWN_RESIDUALS,
@@ -885,7 +910,7 @@ impl SdxlStepState {
         }
         Ok(Self {
             latent_x: ctx
-                .alloc_persistent([1, cfg.in_channels as usize, h0, w0], DType::Bf16)?
+                .alloc_persistent([1, cfg.out_channels as usize, h0, w0], DType::Bf16)?
                 .with_layout(Layout::Nchw),
             prompt_embeds: ctx.alloc_persistent(
                 [batch * text_tokens, cfg.cross_attention_dim as usize],
@@ -1161,6 +1186,14 @@ impl SdxlUnet {
         residuals: Option<&ControlNetResiduals>,
         ip_adapter: Option<&IpAdapterSteering<'_>>,
     ) -> strassen::Result<()> {
+        if self.config.in_channels != self.config.out_channels {
+            return Err(strassen::Error::Config(format!(
+                "SdxlUnet::denoise_step requires in_channels == out_channels (got in_channels={}, out_channels={}); \
+                 for 9-ch inpainting UNets assemble the 9-ch sample via build_inpaint_9ch_unet_input_tensor \
+                 and call forward_with_conditioning",
+                self.config.in_channels, self.config.out_channels
+            )));
+        }
         self.run_unet_stages(
             ctx,
             state,
@@ -2113,5 +2146,102 @@ mod tests {
         let unp = flux2_unpatchify_bn_f32(&[1.0f32; 4 * 8], Some(&[0.5; 8]), Some(&[4.0; 8]), 2, 2, 2, 0.0);
         assert_eq!(unp.len(), 2 * 4 * 4);
         assert!(unp.iter().all(|&v| (v - 2.5).abs() < 1e-5));
+    }
+
+    #[test]
+    fn sdxl_unet_quant_policy_auto_fp8_int8_w4a8_and_vae_clip_safe_bf16() {
+        use strassen::v1::adapter::QuantPolicy;
+        use strassen::v1::weights::CheckpointSpec;
+
+        let cfg = SdxlConfig::base_1_0();
+        let base_manifest = SdxlModel::new(cfg.clone()).weight_manifest();
+        assert_eq!(base_manifest.weights.len(), 1680);
+        let all_keys: Vec<String> = base_manifest.weights.iter().map(|w| w.key.clone()).collect();
+        let quantizable_count = base_manifest.weights.iter().filter(|w| w.quantizable).count();
+        assert!(quantizable_count > 500, "SDXL UNet must expose quantizable linear weights");
+
+        // 1. Explicit QuantPolicy overrides (bf16, fp8, int8, w4a8) resolve every quantizable UNet
+        //    linear weight to the requested lane while keeping convs/norms/biases/time+add embeds BF16!
+        for (policy, expected_lane) in [
+            (QuantPolicy::force_bf16(), QuantLane::Bf16),
+            (QuantPolicy::force_fp8(), QuantLane::Fp8Rowwise),
+            (QuantPolicy::force_int8(), QuantLane::Int8ConvRot),
+            (QuantPolicy::force_w4a8(), QuantLane::W4A8ConvRot),
+        ] {
+            let spec = CheckpointSpec::from_keys("unet", all_keys.clone());
+            let loader = WeightLoader::from_checkpoint(spec, policy).with_target_arch(SmArch::Sm89);
+            let unet = SdxlUnet::load(cfg.clone(), &loader).unwrap();
+            let mut quant_matched = 0usize;
+            for w in &unet.manifest.weights {
+                if w.quantizable {
+                    assert_eq!(w.lane, expected_lane, "lane mismatch for quantizable UNet key {}", w.key);
+                    quant_matched += 1;
+                } else {
+                    assert_eq!(w.lane, QuantLane::Bf16, "non-quantizable UNet key {} must stay BF16", w.key);
+                }
+            }
+            assert_eq!(quant_matched, quantizable_count);
+            // Pinned time_embedding & add_embedding & conv_in/conv_out are strictly BF16
+            for pinned_key in [
+                "conv_in.weight",
+                "conv_out.weight",
+                "time_embedding.linear_1.weight",
+                "time_embedding.linear_2.weight",
+                "add_embedding.linear_1.weight",
+                "add_embedding.linear_2.weight",
+            ] {
+                let entry = unet.manifest.weights.iter().find(|w| w.key == pinned_key).unwrap();
+                assert!(!entry.quantizable);
+                assert_eq!(entry.lane, QuantLane::Bf16);
+            }
+        }
+
+        // 2. QuantPolicy::auto() preserves stored FP8 / INT8 / W4A8 checkpoint lanes on SM89!
+        for stored_lane in [QuantLane::Fp8Rowwise, QuantLane::Int8ConvRot, QuantLane::W4A8ConvRot] {
+            let mut spec = CheckpointSpec::from_keys("unet", all_keys.clone());
+            for w in &base_manifest.weights {
+                if w.quantizable {
+                    spec.tensor_lanes.insert(w.key.clone(), stored_lane);
+                }
+            }
+            let loader = WeightLoader::from_checkpoint(spec, sdxl_unet_default_quant_policy())
+                .with_target_arch(SmArch::Sm89);
+            let unet = SdxlUnet::load(cfg.clone(), &loader).unwrap();
+            for w in &unet.manifest.weights {
+                let want = if w.quantizable { stored_lane } else { QuantLane::Bf16 };
+                assert_eq!(w.lane, want, "QuantPolicy::auto() mismatch for {}", w.key);
+            }
+        }
+
+        // 3. VAE decoder (all non-quantizable) and CLIP safe BF16 policy stay strictly BF16
+        let vae_keys: Vec<String> = VaeDecoderModel::sdxl()
+            .expected_tensors()
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        let vae_spec = CheckpointSpec::from_keys("vae", vae_keys);
+        let vae_dec = VaeDecoder::load(
+            VaeConfig::sdxl(),
+            &WeightLoader::from_checkpoint(vae_spec, sdxl_vae_safe_quant_policy()),
+        )
+        .unwrap();
+        assert!(vae_dec.manifest.weights.iter().all(|w| w.lane == QuantLane::Bf16));
+
+        let clip_cfg = ClipTextConfig::sdxl_vit_l();
+        let clip_keys: Vec<String> = ClipTextEncoderModel::new(clip_cfg.clone())
+            .expected_tensors()
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        let mut clip_spec = CheckpointSpec::from_keys("text_encoder", clip_keys);
+        for k in clip_spec.available_keys.clone() {
+            clip_spec.tensor_lanes.insert(k, QuantLane::Int8ConvRot);
+        }
+        let clip_enc = ClipTextEncoder::load(
+            clip_cfg,
+            &WeightLoader::from_checkpoint(clip_spec, sdxl_clip_safe_quant_policy()),
+        )
+        .unwrap();
+        assert!(clip_enc.manifest.weights.iter().all(|w| w.lane == QuantLane::Bf16));
     }
 }

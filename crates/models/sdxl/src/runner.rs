@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use strassen::v1::adapter::QuantPolicy;
 
+use crate::options::sdxl_unet_default_quant_policy;
 use crate::png::PixelIntegrityStats;
 use crate::scheduler::{SDXL_DEFAULT_GUIDANCE, SDXL_DEFAULT_STEPS};
 use crate::vae::VaeVariant;
@@ -27,6 +29,7 @@ pub struct SdxlBenchConfig {
     pub guidance: f32,
     pub karras: bool,
     pub seed: u64,
+    pub quant_policy: QuantPolicy,
     pub vram_limit_bytes: Option<u64>,
     pub use_vmm: bool,
     pub use_graphs: bool,
@@ -54,6 +57,7 @@ impl Default for SdxlBenchConfig {
             guidance: SDXL_DEFAULT_GUIDANCE,
             karras: false,
             seed: 42,
+            quant_policy: sdxl_unet_default_quant_policy(),
             vram_limit_bytes: None,
             use_vmm: true,
             use_graphs: true,
@@ -114,7 +118,6 @@ pub mod gpu {
 
     use tensorfs::store::Checkpoint;
 
-    use strassen::adapter::QuantPolicy;
     use strassen::ctx::StepCtx;
     use strassen::engine::{Engine, EngineConfig};
     use strassen::kernels::QuantLane;
@@ -203,7 +206,7 @@ pub mod gpu {
                     Arc::clone(&engine),
                     Arc::clone(&ck),
                     "unet",
-                    QuantPolicy::force_bf16(),
+                    config.quant_policy.clone(),
                 )
                 .map_err(|e| SdxlError::Weights(e.to_string()))?;
                 (Some(ck), mc, l)
@@ -214,13 +217,15 @@ pub mod gpu {
                     Arc::clone(&engine),
                     Arc::clone(&ck),
                     "unet",
-                    QuantPolicy::force_bf16(),
+                    config.quant_policy.clone(),
                 )
                 .map_err(|e| SdxlError::Weights(e.to_string()))?;
                 (Some(ck), mc, l)
             } else {
                 let mc = SdxlConfig::base_1_0();
-                let l = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, config.seed);
+                let synthetic_lane =
+                    config.quant_policy.resolve_lane("unet", QuantLane::Bf16, engine.arch());
+                let l = WeightLoader::synthetic_on(Arc::clone(&engine), synthetic_lane, config.seed);
                 (None, mc, l)
             };
 
@@ -237,7 +242,8 @@ pub mod gpu {
                 .map_err(|e| SdxlError::Cuda(e.to_string()))?;
 
             let ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)
-                .map_err(|e| SdxlError::Cuda(e.to_string()))?;
+                .map_err(|e| SdxlError::Cuda(e.to_string()))?
+                .with_quant_policy(config.quant_policy.clone());
             let mut state = SdxlStepState::allocate(&ctx, &model_cfg, batch, h0, w0, text_tokens)
                 .map_err(|e| SdxlError::Cuda(e.to_string()))?;
 
