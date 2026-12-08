@@ -544,44 +544,44 @@ impl VaeMidAttention {
 /// Asymmetric `(pad_l=0, pad_r=1, pad_t=0, pad_b=1)` zero padding on `[N, C, H, W]` NCHW
 /// matching Diffusers `AutoencoderKL` / `AutoencoderKLFlux2` encoder `Downsample2D(padding=0)`:
 /// `F.pad(x, (0, 1, 0, 1), mode="constant", value=0)` before `Conv2d(k=3, s=2, p=0)`.
+///
+/// Runs inside [`StepCtx::scoped_out`] using a single uniform device-side path (zero host
+/// transfers, identical scratch footprint across Warmup & CUDA Graph Capture, immediate rewind
+/// of intermediate tensors).
 pub(crate) fn pad_bottom_right_zero_2d(ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
     let (n, c, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
     let dtype = x.dtype();
-    if ctx.is_capturing() {
-        let mut zc = x
+    ctx.scoped_out([n, c, h + 1, w + 1], dtype, |s, out| {
+        let xc = x.contiguous(s)?;
+        #[cfg(feature = "cuda")]
+        if s.engine().is_cuda() && dtype == DType::F32 {
+            let zc = s.from_host_f32(&vec![0.0f32; n * c * h], [n, c, h, 1])?;
+            let padded_w = nn::cat(s, &[&xc, &zc], 3)?;
+            let zr = s.from_host_f32(&vec![0.0f32; n * c * (w + 1)], [n, c, 1, w + 1])?;
+            let padded = nn::cat(s, &[&padded_w, &zr], 2)?;
+            return nn::copy_into(s, &padded, out);
+        }
+        let col_src = xc
             .view([n * c * h, w])?
             .narrow(1, 0, 1)?
-            .contiguous(ctx)?
+            .contiguous(s)?
             .view([n, c, h, 1])?;
-        nn::scale_in_place(ctx, &mut zc, 0.0)?;
-        let padded_w = nn::cat(ctx, &[x, &zc], 3)?;
-        let mut zr = padded_w
+        let mut zc = s.alloc([n, c, h, 1], dtype)?;
+        nn::copy_into(s, &col_src, &mut zc)?;
+        nn::scale_in_place(s, &mut zc, 0.0)?;
+        let padded_w = nn::cat(s, &[&xc, &zc], 3)?;
+        let row_src = padded_w
             .view([n * c, h * (w + 1)])?
             .narrow(1, 0, w + 1)?
-            .contiguous(ctx)?
+            .contiguous(s)?
             .view([n, c, 1, w + 1])?;
-        nn::scale_in_place(ctx, &mut zr, 0.0)?;
-        return nn::cat(ctx, &[&padded_w, &zr], 2).map(|t| t.with_layout(Layout::Nchw));
-    }
-    let col_elems = n * c * h;
-    let row_elems = n * c * (w + 1);
-    let (z_col, z_row) = match dtype {
-        DType::Bf16 => (
-            ctx.from_host_bf16(&vec![0u8; col_elems * 2], [n, c, h, 1])?,
-            ctx.from_host_bf16(&vec![0u8; row_elems * 2], [n, c, 1, w + 1])?,
-        ),
-        DType::F32 => (
-            ctx.from_host_f32(&vec![0.0f32; col_elems], [n, c, h, 1])?,
-            ctx.from_host_f32(&vec![0.0f32; row_elems], [n, c, 1, w + 1])?,
-        ),
-        other => {
-            return Err(strassen::Error::Unsupported(format!(
-                "pad_bottom_right_zero_2d requires BF16 or F32 tensor, got {other}"
-            )));
-        }
-    };
-    let padded_w = nn::cat(ctx, &[x, &z_col], 3)?;
-    nn::cat(ctx, &[&padded_w, &z_row], 2).map(|t| t.with_layout(Layout::Nchw))
+        let mut zr = s.alloc([n, c, 1, w + 1], dtype)?;
+        nn::copy_into(s, &row_src, &mut zr)?;
+        nn::scale_in_place(s, &mut zr, 0.0)?;
+        let padded = nn::cat(s, &[&padded_w, &zr], 2)?;
+        nn::copy_into(s, &padded, out)
+    })
+    .map(|t| t.with_layout(Layout::Nchw))
 }
 
 // ============================================================================
@@ -714,27 +714,117 @@ impl VaeEncoder {
         ctx: &StepCtx,
         rgb_nchw: &Tensor,
     ) -> strassen::Result<Tensor> {
-        let mut h = enc
-            .conv_in
-            .forward(ctx, &rgb_nchw.clone().with_layout(Layout::Nchw))?;
-        for stage in &enc.down_blocks {
-            for res in &stage.resnets {
-                h = res.forward(ctx, &h)?;
-            }
-            if let Some(ref down_conv) = stage.downsample {
-                let padded = pad_bottom_right_zero_2d(ctx, &h)?;
-                h = down_conv.forward(ctx, &padded)?;
-            }
+        let n = rgb_nchw.dim(0)?;
+        let dtype = rgb_nchw.dtype();
+        let (in_h, in_w) = (rgb_nchw.dim(2)?, rgb_nchw.dim(3)?);
+        let first_c = enc.conv_in.config.out_channels;
+
+        // Fold conv_in + down_blocks[0] into one scoped_out so high-resolution feature maps
+        // and asymmetric downsample pad buffers rewind immediately once stage 0 downsamples.
+        let mut h = if let Some(stage0) = enc.down_blocks.first() {
+            let out_c = stage0
+                .resnets
+                .last()
+                .map_or(first_c, |r| r.conv2.config.out_channels);
+            let (next_h, next_w) = if stage0.downsample.is_some() {
+                (in_h / 2, in_w / 2)
+            } else {
+                (in_h, in_w)
+            };
+            ctx.scoped_out([n, out_c, next_h, next_w], dtype, |s, out| {
+                let mut cur = enc
+                    .conv_in
+                    .forward(s, &rgb_nchw.clone().with_layout(Layout::Nchw))?;
+                for res in &stage0.resnets {
+                    if res.conv2.config.out_channels == cur.dim(1)? {
+                        s.scope(|s2| {
+                            let r = res.forward(s2, &cur)?;
+                            nn::copy_into(s2, &r, &mut cur)
+                        })?;
+                    } else {
+                        cur = res.forward(s, &cur)?;
+                    }
+                }
+                if let Some(ref down_conv) = stage0.downsample {
+                    s.scope(|s2| {
+                        let padded = pad_bottom_right_zero_2d(s2, &cur)?;
+                        let down = down_conv.forward(s2, &padded)?;
+                        nn::copy_into(s2, &down, out)
+                    })
+                } else {
+                    nn::copy_into(s, &cur, out)
+                }
+            })?
+            .with_layout(Layout::Nchw)
+        } else {
+            enc.conv_in
+                .forward(ctx, &rgb_nchw.clone().with_layout(Layout::Nchw))?
+        };
+
+        for stage in enc.down_blocks.iter().skip(1) {
+            let (cur_c, cur_h, cur_w) = (h.dim(1)?, h.dim(2)?, h.dim(3)?);
+            let out_c = stage
+                .resnets
+                .last()
+                .map_or(cur_c, |r| r.conv2.config.out_channels);
+            let (next_h, next_w) = if stage.downsample.is_some() {
+                (cur_h / 2, cur_w / 2)
+            } else {
+                (cur_h, cur_w)
+            };
+            h = ctx
+                .scoped_out([n, out_c, next_h, next_w], dtype, |s, out| {
+                    let mut cur: Option<Tensor> = None;
+                    for res in &stage.resnets {
+                        if let Some(ref mut cur_t) = cur {
+                            if res.conv2.config.out_channels == cur_t.dim(1)? {
+                                s.scope(|s2| {
+                                    let r = res.forward(s2, cur_t)?;
+                                    nn::copy_into(s2, &r, cur_t)
+                                })?;
+                            } else {
+                                *cur_t = res.forward(s, cur_t)?;
+                            }
+                        } else {
+                            cur = Some(res.forward(s, &h)?);
+                        }
+                    }
+                    let stage_h = cur.as_ref().unwrap_or(&h);
+                    if let Some(ref down_conv) = stage.downsample {
+                        s.scope(|s2| {
+                            let padded = pad_bottom_right_zero_2d(s2, stage_h)?;
+                            let down = down_conv.forward(s2, &padded)?;
+                            nn::copy_into(s2, &down, out)
+                        })
+                    } else {
+                        nn::copy_into(s, stage_h, out)
+                    }
+                })?
+                .with_layout(Layout::Nchw);
         }
-        h = enc.mid_res0.forward(ctx, &h)?;
-        h = enc.mid_attn.forward(ctx, &h)?;
-        h = enc.mid_res1.forward(ctx, &h)?;
-        let normed = enc.conv_norm_out.forward_silu(ctx, &h)?;
-        let mut moments = enc.conv_out.forward(ctx, &normed)?;
-        if let Some(ref qc) = enc.quant_conv {
-            moments = qc.forward(ctx, &moments)?;
-        }
-        Ok(moments.with_layout(Layout::Nchw))
+
+        let (out_h, out_w) = (h.dim(2)?, h.dim(3)?);
+        let two_z = enc.conv_out.config.out_channels;
+        ctx.scoped_out([n, two_z, out_h, out_w], dtype, |s, out| {
+            let mut mid_h = enc.mid_res0.forward(s, &h)?;
+            s.scope(|s2| {
+                let a = enc.mid_attn.forward(s2, &mid_h)?;
+                nn::copy_into(s2, &a, &mut mid_h)
+            })?;
+            s.scope(|s2| {
+                let r = enc.mid_res1.forward(s2, &mid_h)?;
+                nn::copy_into(s2, &r, &mut mid_h)
+            })?;
+            s.scope(|s2| {
+                let normed = enc.conv_norm_out.forward_silu(s2, &mid_h)?;
+                let mut moments = enc.conv_out.forward(s2, &normed)?;
+                if let Some(ref qc) = enc.quant_conv {
+                    moments = qc.forward(s2, &moments)?;
+                }
+                nn::copy_into(s2, &moments, out)
+            })
+        })
+        .map(|t| t.with_layout(Layout::Nchw))
     }
 
     fn validate_input_rgb(&self, rgb_nchw: &Tensor) -> strassen::Result<(usize, usize, usize)> {
@@ -802,27 +892,22 @@ impl VaeEncoder {
             .with_pinned(ctx, |enc| {
                 ctx.scoped_out([n, z, out_h, out_w], rgb_nchw.dtype(), |s, out| {
                     let moments = Self::forward_moments_inner(enc, s, rgb_nchw)?;
-                    let mut mean = if n == 1 {
-                        moments.narrow(1, 0, z)?.with_layout(Layout::Nchw)
+                    if n == 1 {
+                        let mean = moments.narrow(1, 0, z)?.with_layout(Layout::Nchw);
+                        nn::copy_into(s, &mean, out)?;
                     } else {
-                        moments
+                        let mean = moments
                             .view([n, two_z * hw])?
                             .narrow(1, 0, z * hw)?
                             .contiguous(s)?
                             .view([n, z, out_h, out_w])?
-                            .with_layout(Layout::Nchw)
-                    };
-                    if apply_scaling_factor && (self.config.scaling_factor - 1.0).abs() > 1e-9 {
-                        if n == 1 {
-                            let mut scaled = s.alloc_like(&mean)?;
-                            nn::copy_into(s, &mean, &mut scaled)?;
-                            nn::scale_in_place(s, &mut scaled, self.config.scaling_factor as f32)?;
-                            mean = scaled.with_layout(Layout::Nchw);
-                        } else {
-                            nn::scale_in_place(s, &mut mean, self.config.scaling_factor as f32)?;
-                        }
+                            .with_layout(Layout::Nchw);
+                        nn::copy_into(s, &mean, out)?;
                     }
-                    nn::copy_into(s, &mean, out)
+                    if apply_scaling_factor && (self.config.scaling_factor - 1.0).abs() > 1e-9 {
+                        nn::scale_in_place(s, out, self.config.scaling_factor as f32)?;
+                    }
+                    Ok(())
                 })
             })
             .map(|t| t.with_layout(Layout::Nchw))
@@ -1839,9 +1924,12 @@ pub mod gpu {
             let is_flux2_packed = cfg.variant == VaeVariant::Flux2
                 && cfg.has_batch_norm
                 && cfg.patch_size == 2;
-            if is_flux2_packed && (!width.is_multiple_of(16) || !height.is_multiple_of(16)) {
+            let packed_scale = scale * (cfg.patch_size as u32);
+            if is_flux2_packed
+                && (!width.is_multiple_of(packed_scale) || !height.is_multiple_of(packed_scale))
+            {
                 return Err(SdxlError::Config(format!(
-                    "FLUX.2 patchified encode requires {width}x{height} to be multiples of 16"
+                    "FLUX.2 patchified encode requires {width}x{height} to be multiples of {packed_scale}"
                 )));
             }
 
@@ -1867,8 +1955,8 @@ pub mod gpu {
                     &mean_f32,
                     self.bn_mean_f32.as_deref(),
                     self.bn_var_f32.as_deref(),
-                    (height / 16) as usize,
-                    (width / 16) as usize,
+                    (height / packed_scale) as usize,
+                    (width / packed_scale) as usize,
                     cfg.latent_channels as usize,
                     cfg.batch_norm_eps,
                 ))
@@ -2153,6 +2241,45 @@ mod tests {
         );
         assert_eq!(packed.len(), 128);
         assert!(packed.iter().all(|v| v.is_finite()));
+
+        // 4. Scratch rewind & zero host-transfer check across pad_bottom_right_zero_2d + full
+        //    2-resnet-per-stage VaeEncoder pass (verifies uniform device-side path & bounded VRAM).
+        let scratch_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024).unwrap();
+        scratch_ctx.begin_step();
+        let rgb_persist = scratch_ctx
+            .from_host_f32_as_bf16(&rgb_vals, [1, 3, 16, 16])
+            .unwrap()
+            .with_layout(Layout::Nchw);
+        let enc2 = VaeEncoder::load(
+            VaeConfig {
+                block_out_channels: vec![4, 4, 8, 8],
+                layers_per_block: 2,
+                norm_num_groups: 2,
+                ..VaeConfig::sdxl()
+            },
+            &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 53),
+        )
+        .unwrap();
+        let transfers_before = scratch_ctx.telemetry().host_transfers;
+        scratch_ctx
+            .scope(|s| {
+                let p = pad_bottom_right_zero_2d(s, &rgb_persist)?;
+                assert_eq!(p.shape(), &[1, 3, 17, 17]);
+                let out = enc2.encode_nchw(s, &rgb_persist, true)?;
+                assert_eq!(out.shape(), &[1, 4, 2, 2]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            scratch_ctx.scratch().cursor(),
+            0,
+            "0-byte scratch leak after scoped VaeEncoder::encode_nchw"
+        );
+        assert_eq!(
+            scratch_ctx.telemetry().host_transfers,
+            transfers_before,
+            "pad_bottom_right_zero_2d + VaeEncoder::encode_nchw must execute with zero host transfers"
+        );
     }
 
     #[test]
