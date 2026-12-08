@@ -40,6 +40,18 @@ pub struct CozyInt8Prologue {
     pub up: *const c_void,
 }
 
+impl CozyInt8Prologue {
+    pub const NORM_NONE: c_int = 0;
+    pub const NORM_LAYER: c_int = 1;
+    pub const NORM_RMS: c_int = 2;
+
+    pub const ACT_NONE: c_int = 0;
+    pub const ACT_GELU: c_int = 1;
+    pub const ACT_GELU_TANH: c_int = 2;
+    pub const ACT_SITU: c_int = 3;
+    pub const ACT_SWIGLU: c_int = 4;
+}
+
 impl Default for CozyInt8Prologue {
     fn default() -> Self {
         Self {
@@ -224,6 +236,143 @@ pub type FnCozyInt8Gemv = unsafe extern "C" fn(
     n: c_int,
     k: c_int,
     sms: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// xs-234 Slice 3: FP8 rowwise Tensor Core GEMM (`strassen_fp8_gemm`, wrapping
+/// `cozy_int8::{wgmma,tcgen05,mma_sync}::fp8_gemm` from `gemm/gemm_fp8.cu`).
+pub type FnStrassenFp8Gemm = unsafe extern "C" fn(
+    q: *const c_void,
+    w: *const c_void,
+    scales: *const f32,
+    w_scale: *const f32,
+    bias: *const c_void,
+    out: *mut c_void,
+    ldo: i64,
+    out_half: bool,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    sms: c_int,
+    config: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// xs-234 Slice 3: TMA INT8 Tensor Core GEMM (`strassen_int8_tma_gemm`, wrapping
+/// `cozy_int8::{wgmma,tcgen05}::gemm` from `gemm/gemm_tma.cu` for `sm_90a`/`sm_100a`).
+pub type FnStrassenInt8TmaGemm = unsafe extern "C" fn(
+    q: *const i8,
+    w: *const i8,
+    scales: *const f32,
+    w_scale: *const f32,
+    bias: *const c_void,
+    out: *mut c_void,
+    ldo: i64,
+    out_half: bool,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    sms: c_int,
+    config: c_int,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    stream: CuStream,
+) -> CuResult;
+
+/// xs-234 Slice 3: NDHWC INT8 ConvRot 3D convolution (`strassen_conv8`, wrapping `conv/conv8.cu`).
+pub type FnStrassenConv8 = unsafe extern "C" fn(
+    x: *const i8,
+    xs: *const f32,
+    w: *const i8,
+    ws: *const f32,
+    bias: *const f32,
+    res: *const c_void,
+    out: *mut c_void,
+    n: c_int,
+    d: c_int,
+    h: c_int,
+    wd: c_int,
+    c: c_int,
+    k: c_int,
+    t: c_int,
+    r: c_int,
+    s: c_int,
+    pt: c_int,
+    pr: c_int,
+    ps: c_int,
+    z: c_int,
+    p: c_int,
+    q: c_int,
+    ws_tap: bool,
+    half: bool,
+    config: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// xs-234 Slice 3: Fused GroupNorm affine + SiLU + Hadamard-256 + INT8 quantizer for `conv8`
+/// (`strassen_conv8_quant`, wrapping `conv/conv8.cu`).
+pub type FnStrassenConv8Quant = unsafe extern "C" fn(
+    x: *const c_void,
+    a: *const f32,
+    b: *const f32,
+    q: *mut i8,
+    qs: *mut f32,
+    voxels: i64,
+    per_n: i64,
+    silu: bool,
+    half: bool,
+    sms: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// xs-234 Slice 3: Cross-platform (`STRASSEN_EXPORT`) wrapper around `norm/rms_rope.cu`'s
+/// `launch_rms_rope_kernel` returning `cudaGetLastError()`.
+pub type FnStrassenRmsRope = unsafe extern "C" fn(
+    q: *const c_void,
+    k: *const c_void,
+    freqs: *const c_void,
+    q_scale: *const c_void,
+    k_scale: *const c_void,
+    q_out: *mut c_void,
+    k_out: *mut c_void,
+    batch: i64,
+    dim1: i64,
+    dim2: i64,
+    head_dim: i64,
+    rot_dim: i64,
+    freqs_batch: i64,
+    freqs_dim1: i64,
+    freqs_dim2: i64,
+    q_s0: i64,
+    q_s1: i64,
+    q_s2: i64,
+    q_s3: i64,
+    k_s0: i64,
+    k_s1: i64,
+    k_s2: i64,
+    k_s3: i64,
+    qo_s0: i64,
+    qo_s1: i64,
+    qo_s2: i64,
+    qo_s3: i64,
+    ko_s0: i64,
+    ko_s1: i64,
+    ko_s2: i64,
+    ko_s3: i64,
+    f_s0: i64,
+    f_s1: i64,
+    f_s2: i64,
+    f_s3: i64,
+    f_s4: i64,
+    f_s5: i64,
+    qs_stride: i64,
+    ks_stride: i64,
+    epsilon: f32,
+    input_dtype_code: c_int,
+    freqs_dtype_code: c_int,
+    scale_dtype_code: c_int,
+    has_k: bool,
+    split_half: bool,
     stream: CuStream,
 ) -> CuResult;
 
@@ -982,6 +1131,127 @@ impl StrassenCudnnBundle {
     }
 }
 
+/// Optional quantized/TMA/SVDQ/Conv8/RMS-RoPE function table resolved from `strassen_cozy_shim.cu`
+/// (and legacy `cozy_*` / `launch_rms_rope_kernel` exports) inside `libstrassen_kernels_sm{arch}.so`.
+///
+/// Deliberately neither `Clone` nor `Copy` and held privately inside [`KernelSidecarBundle`]
+/// so resolved function pointers can never outlive the loaded `Library`.
+#[cfg(feature = "cuda")]
+pub(crate) struct StrassenQuantOpsBundle {
+    pub(crate) rms_rope_c: Option<FnStrassenRmsRope>,
+    pub(crate) rms_rope_legacy: Option<FnCozyRmsRope>,
+    pub(crate) int8_rotate_quantize: Option<FnCozyInt8RotateQuantize>,
+    pub(crate) int8_rotate_quantize_prologue: Option<FnCozyInt8RotateQuantize>,
+    pub(crate) int8_mma_sync_gemm: Option<FnCozyInt8MmaSyncGemm>,
+    pub(crate) int8_tma_gemm: Option<FnStrassenInt8TmaGemm>,
+    pub(crate) int8_gemv: Option<FnCozyInt8Gemv>,
+    pub(crate) fp8_quantize: Option<FnCozyFp8Quantize>,
+    pub(crate) fp8_gemm: Option<FnStrassenFp8Gemm>,
+    pub(crate) svdq_quantize: Option<FnCozySvdqQuantize>,
+    pub(crate) svdq_gemm: Option<FnCozySvdqGemm>,
+    pub(crate) conv8: Option<FnStrassenConv8>,
+    pub(crate) conv8_quant: Option<FnStrassenConv8Quant>,
+}
+
+#[cfg(feature = "cuda")]
+impl StrassenQuantOpsBundle {
+    fn from_library(lib: &Library) -> Self {
+        // SAFETY: All optional symbol lookups match the exact `extern "C"` signatures exported
+        // by `crates/strassen/csrc/strassen_cozy_shim.cu` (and `cozy-runtime/kernels/csrc/`).
+        unsafe {
+            let int8_rotate_quantize_prologue = lib
+                .get::<FnCozyInt8RotateQuantize>(b"strassen_rotate_quantize_prologue\0")
+                .ok()
+                .map(|s| *s);
+            let int8_rotate_quantize = lib
+                .get::<FnCozyInt8RotateQuantize>(b"cozy_int8_rotate_quantize\0")
+                .ok()
+                .map(|s| *s)
+                .or(int8_rotate_quantize_prologue);
+            let int8_gemv = lib
+                .get::<FnCozyInt8Gemv>(b"strassen_int8_gemv\0")
+                .ok()
+                .map(|s| *s)
+                .or_else(|| {
+                    lib.get::<FnCozyInt8Gemv>(b"cozy_int8_gemv\0")
+                        .ok()
+                        .map(|s| *s)
+                });
+            let fp8_quantize = lib
+                .get::<FnCozyFp8Quantize>(b"strassen_fp8_quantize\0")
+                .ok()
+                .map(|s| *s)
+                .or_else(|| {
+                    lib.get::<FnCozyFp8Quantize>(b"cozy_fp8_quantize\0")
+                        .ok()
+                        .map(|s| *s)
+                });
+            let svdq_quantize = lib
+                .get::<FnCozySvdqQuantize>(b"strassen_svdq_quantize\0")
+                .ok()
+                .map(|s| *s)
+                .or_else(|| {
+                    lib.get::<FnCozySvdqQuantize>(b"cozy_svdq_quantize\0")
+                        .ok()
+                        .map(|s| *s)
+                });
+            let svdq_gemm = lib
+                .get::<FnCozySvdqGemm>(b"strassen_svdq_gemm\0")
+                .ok()
+                .map(|s| *s)
+                .or_else(|| {
+                    lib.get::<FnCozySvdqGemm>(b"cozy_svdq_gemm\0")
+                        .ok()
+                        .map(|s| *s)
+                });
+            let conv8 = lib
+                .get::<FnStrassenConv8>(b"strassen_conv8\0")
+                .ok()
+                .map(|s| *s)
+                .or_else(|| lib.get::<FnStrassenConv8>(b"cozy_conv8\0").ok().map(|s| *s));
+            let conv8_quant = lib
+                .get::<FnStrassenConv8Quant>(b"strassen_conv8_quant\0")
+                .ok()
+                .map(|s| *s)
+                .or_else(|| {
+                    lib.get::<FnStrassenConv8Quant>(b"cozy_conv8_quant\0")
+                        .ok()
+                        .map(|s| *s)
+                });
+            Self {
+                rms_rope_c: lib
+                    .get::<FnStrassenRmsRope>(b"strassen_rms_rope\0")
+                    .ok()
+                    .map(|s| *s),
+                rms_rope_legacy: lib
+                    .get::<FnCozyRmsRope>(b"launch_rms_rope_kernel\0")
+                    .ok()
+                    .map(|s| *s),
+                int8_rotate_quantize,
+                int8_rotate_quantize_prologue,
+                int8_mma_sync_gemm: lib
+                    .get::<FnCozyInt8MmaSyncGemm>(b"cozy_int8_mma_sync_gemm\0")
+                    .ok()
+                    .map(|s| *s),
+                int8_tma_gemm: lib
+                    .get::<FnStrassenInt8TmaGemm>(b"strassen_int8_tma_gemm\0")
+                    .ok()
+                    .map(|s| *s),
+                int8_gemv,
+                fp8_quantize,
+                fp8_gemm: lib
+                    .get::<FnStrassenFp8Gemm>(b"strassen_fp8_gemm\0")
+                    .ok()
+                    .map(|s| *s),
+                svdq_quantize,
+                svdq_gemm,
+                conv8,
+                conv8_quant,
+            }
+        }
+    }
+}
+
 /// Dynamically loaded handle to a per-SM C-ABI kernel sidecar shared library
 /// (`libstrassen_kernels_sm{86,89,90,120}.so`, wrapping `strassen_elementwise.cu`, `strassen_cudnn.cu`,
 /// `strassen_conv_vae.cu`, and optional `cozy-runtime/kernels/csrc/` C++ host launchers via thin
@@ -996,13 +1266,7 @@ pub struct KernelSidecarBundle {
     cudnn: Option<StrassenCudnnBundle>,
     ltx_ops: Option<StrassenLtxOpsBundle>,
     conv_vae: Option<StrassenConvVaeBundle>,
-    rms_rope: Option<FnCozyRmsRope>,
-    int8_rotate_quantize: Option<FnCozyInt8RotateQuantize>,
-    int8_mma_sync_gemm: Option<FnCozyInt8MmaSyncGemm>,
-    int8_gemv: Option<FnCozyInt8Gemv>,
-    fp8_quantize: Option<FnCozyFp8Quantize>,
-    svdq_quantize: Option<FnCozySvdqQuantize>,
-    svdq_gemm: Option<FnCozySvdqGemm>,
+    quant: StrassenQuantOpsBundle,
 }
 
 #[cfg(feature = "cuda")]
@@ -1021,49 +1285,14 @@ impl KernelSidecarBundle {
         let cudnn = StrassenCudnnBundle::try_from_library(&lib);
         let ltx_ops = StrassenLtxOpsBundle::try_from_library(&lib);
         let conv_vae = StrassenConvVaeBundle::try_from_library(&lib);
-        // SAFETY: Optional symbol lookups matching C-ABI signatures exported from `strassen::kernels`.
-        let rms_rope = unsafe { lib.get::<FnCozyRmsRope>(b"launch_rms_rope_kernel\0") }
-            .ok()
-            .map(|s| *s);
-        // SAFETY: Optional symbol lookup for `cozy_int8_rotate_quantize`.
-        let int8_rotate_quantize =
-            unsafe { lib.get::<FnCozyInt8RotateQuantize>(b"cozy_int8_rotate_quantize\0") }
-                .ok()
-                .map(|s| *s);
-        // SAFETY: Optional symbol lookup for `cozy_int8_mma_sync_gemm`.
-        let int8_mma_sync_gemm =
-            unsafe { lib.get::<FnCozyInt8MmaSyncGemm>(b"cozy_int8_mma_sync_gemm\0") }
-                .ok()
-                .map(|s| *s);
-        // SAFETY: Optional symbol lookup for `cozy_int8_gemv`.
-        let int8_gemv = unsafe { lib.get::<FnCozyInt8Gemv>(b"cozy_int8_gemv\0") }
-            .ok()
-            .map(|s| *s);
-        // SAFETY: Optional symbol lookup for `cozy_fp8_quantize`.
-        let fp8_quantize = unsafe { lib.get::<FnCozyFp8Quantize>(b"cozy_fp8_quantize\0") }
-            .ok()
-            .map(|s| *s);
-        // SAFETY: Optional symbol lookup for `cozy_svdq_quantize`.
-        let svdq_quantize = unsafe { lib.get::<FnCozySvdqQuantize>(b"cozy_svdq_quantize\0") }
-            .ok()
-            .map(|s| *s);
-        // SAFETY: Optional symbol lookup for `cozy_svdq_gemm`.
-        let svdq_gemm = unsafe { lib.get::<FnCozySvdqGemm>(b"cozy_svdq_gemm\0") }
-            .ok()
-            .map(|s| *s);
+        let quant = StrassenQuantOpsBundle::from_library(&lib);
         Ok(Self {
             _lib: lib,
             elementwise,
             cudnn,
             ltx_ops,
             conv_vae,
-            rms_rope,
-            int8_rotate_quantize,
-            int8_mma_sync_gemm,
-            int8_gemv,
-            fp8_quantize,
-            svdq_quantize,
-            svdq_gemm,
+            quant,
         })
     }
 
@@ -1111,7 +1340,49 @@ impl KernelSidecarBundle {
     /// Whether the loaded sidecar exports `cozy_int8_rotate_quantize` and `cozy_int8_mma_sync_gemm`.
     #[inline]
     pub fn has_int8_convrot(&self) -> bool {
-        self.int8_rotate_quantize.is_some() && self.int8_mma_sync_gemm.is_some()
+        self.quant.int8_rotate_quantize.is_some() && self.quant.int8_mma_sync_gemm.is_some()
+    }
+
+    /// Whether the loaded sidecar exports FP8 rowwise quantization + GEMM (`strassen_fp8_quantize` + `strassen_fp8_gemm`).
+    #[inline]
+    pub fn has_fp8_gemm(&self) -> bool {
+        self.quant.fp8_quantize.is_some() && self.quant.fp8_gemm.is_some()
+    }
+
+    /// Whether the loaded sidecar exports TMA INT8 GEMM (`strassen_int8_tma_gemm` + rotate quantizer).
+    #[inline]
+    pub fn has_int8_tma_gemm(&self) -> bool {
+        self.quant.int8_rotate_quantize.is_some() && self.quant.int8_tma_gemm.is_some()
+    }
+
+    /// Whether the loaded sidecar exports low-batch (`M <= 4`) INT8 GEMV (`strassen_int8_gemv` / `cozy_int8_gemv`).
+    #[inline]
+    pub fn has_int8_gemv(&self) -> bool {
+        self.quant.int8_gemv.is_some()
+    }
+
+    /// Whether the loaded sidecar exports Blackwell NVFP4 SVDQuant (`strassen_svdq_quantize` + `strassen_svdq_gemm`).
+    #[inline]
+    pub fn has_svdq(&self) -> bool {
+        self.quant.svdq_quantize.is_some() && self.quant.svdq_gemm.is_some()
+    }
+
+    /// Whether the loaded sidecar exports NDHWC INT8 3D convolution (`strassen_conv8` + `strassen_conv8_quant`).
+    #[inline]
+    pub fn has_conv8(&self) -> bool {
+        self.quant.conv8.is_some() && self.quant.conv8_quant.is_some()
+    }
+
+    /// Whether the loaded sidecar exports fused Prologue INT8 rotate-quantize (`strassen_rotate_quantize_prologue`).
+    #[inline]
+    pub fn has_rotate_prologue(&self) -> bool {
+        self.quant.int8_rotate_quantize_prologue.is_some()
+    }
+
+    /// Whether the loaded sidecar exports Cozy's fused `rms_rope` (`strassen_rms_rope` or `launch_rms_rope_kernel`).
+    #[inline]
+    pub fn has_rms_rope(&self) -> bool {
+        self.quant.rms_rope_c.is_some() || self.quant.rms_rope_legacy.is_some()
     }
 
     /// Whether the loaded sidecar exports `launch_rms_rope_kernel`, `cozy_int8_gemv`,
@@ -1119,10 +1390,10 @@ impl KernelSidecarBundle {
     #[inline]
     pub fn has_optional_cozy_extensions(&self) -> (bool, bool, bool, bool) {
         (
-            self.rms_rope.is_some(),
-            self.int8_gemv.is_some(),
-            self.fp8_quantize.is_some(),
-            self.svdq_quantize.is_some() && self.svdq_gemm.is_some(),
+            self.has_rms_rope(),
+            self.has_int8_gemv(),
+            self.quant.fp8_quantize.is_some(),
+            self.has_svdq(),
         )
     }
 
@@ -1182,14 +1453,10 @@ impl KernelSidecarBundle {
         })
     }
 
+    /// Borrow the optional quantized/TMA/SVDQ/Conv8/RMS-RoPE function table tied to `&self`.
     #[inline]
-    pub(crate) fn int8_rotate_quantize(&self) -> Option<FnCozyInt8RotateQuantize> {
-        self.int8_rotate_quantize
-    }
-
-    #[inline]
-    pub(crate) fn int8_mma_sync_gemm(&self) -> Option<FnCozyInt8MmaSyncGemm> {
-        self.int8_mma_sync_gemm
+    pub(crate) fn quant(&self) -> &StrassenQuantOpsBundle {
+        &self.quant
     }
 }
 
@@ -1216,6 +1483,19 @@ mod tests {
         );
         assert_eq!(size_of::<FnStrassenCudnnConv2dPrepare>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenCudnnConv2dBf16>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenFp8Gemm>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenInt8TmaGemm>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenConv8>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenConv8Quant>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenRmsRope>(), size_of::<usize>());
+
+        let default_prologue = CozyInt8Prologue::default();
+        assert_eq!(default_prologue.norm, CozyInt8Prologue::NORM_NONE);
+        assert_eq!(default_prologue.activation, CozyInt8Prologue::ACT_NONE);
+        assert_eq!(default_prologue.rows_per_entry, 1);
+        assert!(default_prologue.scale.is_null());
+        assert!(default_prologue.shift.is_null());
+        assert!(default_prologue.up.is_null());
     }
 
     #[test]
@@ -1245,6 +1525,77 @@ mod tests {
             assert!(
                 cudnn_src.contains(sym),
                 "strassen_cudnn.cu is missing expected C-ABI entrypoint `{sym}`"
+            );
+        }
+
+        let shim_src = include_str!("../../csrc/strassen_cozy_shim.cu");
+        for sym in [
+            "STRASSEN_EXPORT int cozy_int8_rotate_quantize(",
+            "STRASSEN_EXPORT int strassen_rotate_quantize_prologue(",
+            "STRASSEN_EXPORT int cozy_fp8_quantize(",
+            "STRASSEN_EXPORT int strassen_fp8_quantize(",
+            "STRASSEN_EXPORT int cozy_int8_mma_sync_gemm(",
+            "STRASSEN_EXPORT int cozy_int8_gemv(",
+            "STRASSEN_EXPORT int strassen_int8_gemv(",
+            "STRASSEN_EXPORT int strassen_fp8_gemm(",
+            "STRASSEN_EXPORT int strassen_int8_tma_gemm(",
+            "STRASSEN_EXPORT int strassen_svdq_quantize(",
+            "STRASSEN_EXPORT int strassen_svdq_gemm(",
+            "STRASSEN_EXPORT int strassen_conv8(",
+            "STRASSEN_EXPORT int strassen_conv8_quant(",
+            "STRASSEN_EXPORT int strassen_rms_rope(",
+        ] {
+            assert!(
+                shim_src.contains(sym),
+                "strassen_cozy_shim.cu is missing expected STRASSEN_EXPORT C-ABI entrypoint `{sym}`"
+            );
+        }
+        for guard in [
+            "#ifdef STRASSEN_HAVE_FP8_GEMM",
+            "#ifdef STRASSEN_HAVE_TMA_GEMM",
+            "#ifdef STRASSEN_HAVE_SVDQ",
+            "#ifdef STRASSEN_HAVE_CONV8",
+            "#ifdef STRASSEN_HAVE_RMS_ROPE",
+            "cudaErrorInvalidValue",
+            "catch (...)",
+        ] {
+            assert!(
+                shim_src.contains(guard),
+                "strassen_cozy_shim.cu is missing guard/exception-safety token `{guard}`"
+            );
+        }
+
+        let build_sh = include_str!("../../scripts/build_sidecar.sh");
+        for token in [
+            "gemm_fp8.cu",
+            "gemm_tma.cu",
+            "svdq.cu",
+            "conv8.cu",
+            "rms_rope.cu",
+            "-DSTRASSEN_HAVE_FP8_GEMM",
+            "-DSTRASSEN_HAVE_TMA_GEMM",
+            "-DSTRASSEN_HAVE_SVDQ",
+            "-DSTRASSEN_HAVE_CONV8",
+            "-DSTRASSEN_HAVE_RMS_ROPE",
+        ] {
+            assert!(
+                build_sh.contains(token),
+                "build_sidecar.sh missing xs-234 Slice 3 build token `{token}`"
+            );
+        }
+
+        let build_ps1 = include_str!("../../scripts/build_sidecar.ps1");
+        for token in [
+            "svdq.cu",
+            "conv8.cu",
+            "rms_rope.cu",
+            "-DSTRASSEN_HAVE_SVDQ",
+            "-DSTRASSEN_HAVE_CONV8",
+            "-DSTRASSEN_HAVE_RMS_ROPE",
+        ] {
+            assert!(
+                build_ps1.contains(token),
+                "build_sidecar.ps1 missing xs-234 Slice 3 build token `{token}`"
             );
         }
     }
@@ -1318,6 +1669,42 @@ mod tests {
             assert!(StrassenCudnnBundle::try_from_library(&this_lib).is_none());
             assert!(StrassenLtxOpsBundle::try_from_library(&this_lib).is_none());
             assert!(StrassenConvVaeBundle::try_from_library(&this_lib).is_none());
+
+            let quant = StrassenQuantOpsBundle::from_library(&this_lib);
+            assert!(quant.rms_rope_c.is_none());
+            assert!(quant.rms_rope_legacy.is_none());
+            assert!(quant.int8_rotate_quantize.is_none());
+            assert!(quant.int8_rotate_quantize_prologue.is_none());
+            assert!(quant.int8_mma_sync_gemm.is_none());
+            assert!(quant.int8_tma_gemm.is_none());
+            assert!(quant.int8_gemv.is_none());
+            assert!(quant.fp8_quantize.is_none());
+            assert!(quant.fp8_gemm.is_none());
+            assert!(quant.svdq_quantize.is_none());
+            assert!(quant.svdq_gemm.is_none());
+            assert!(quant.conv8.is_none());
+            assert!(quant.conv8_quant.is_none());
+
+            let bundle = KernelSidecarBundle {
+                _lib: this_lib,
+                elementwise: None,
+                cudnn: None,
+                ltx_ops: None,
+                conv_vae: None,
+                quant,
+            };
+            assert!(!bundle.has_int8_convrot());
+            assert!(!bundle.has_fp8_gemm());
+            assert!(!bundle.has_int8_tma_gemm());
+            assert!(!bundle.has_int8_gemv());
+            assert!(!bundle.has_svdq());
+            assert!(!bundle.has_conv8());
+            assert!(!bundle.has_rotate_prologue());
+            assert!(!bundle.has_rms_rope());
+            assert_eq!(
+                bundle.has_optional_cozy_extensions(),
+                (false, false, false, false)
+            );
         }
     }
 }

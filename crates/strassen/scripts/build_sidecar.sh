@@ -5,12 +5,16 @@
 # Usage:
 #   ./crates/strassen/scripts/build_sidecar.sh [--arch sm89] [--out /path/to/libstrassen_kernels_sm89.so]
 #   COZY_RUNTIME_DIR=/path/to/cozy-runtime ./crates/strassen/scripts/build_sidecar.sh --arch sm89
+#   COZY_RUNTIME_KERNELS=/path/to/cozy-runtime/kernels/csrc CUTLASS=/path/to/cutlass \
+#     ./crates/strassen/scripts/build_sidecar.sh --arch sm100
 #
 # Precision policy:
 # - `strassen_elementwise.cu` is compiled WITHOUT `--use_fast_math` so RMSNorm, AdaLN LayerNorm,
 #   Flash SDPA online softmax, 4D RoPE, SwiGLU, and rectified-flow Euler stay exact IEEE-754.
-# - Optional `cozy-runtime/kernels/csrc/` `int8`/`rms_rope` wrappers are compiled with
-#   `-O3 -Xcompiler -fPIC` and linked into the same sidecar `.so` when `COZY_RUNTIME_DIR` is set.
+# - Optional `cozy-runtime/kernels/csrc/` quantized/TMA/VAE units (`rms_rope`, `rotate`,
+#   `gemm_sm80`, `gemm_tma`, `gemm_fp8`, `svdq`, `conv8`) are compiled with `-O3 -Xcompiler -fPIC`
+#   for the target SM and linked into the same sidecar `.so` when `COZY_RUNTIME_DIR` or
+#   `COZY_RUNTIME_KERNELS` is set.
 
 set -euo pipefail
 
@@ -21,7 +25,8 @@ ARCH="${STRASSEN_SM_ARCH:-89}"
 OUT_PATH=""
 NVCC="${NVCC:-nvcc}"
 COZY_RUNTIME_DIR="${COZY_RUNTIME_DIR:-}"
-CUTLASS_DIR="${CUTLASS_DIR:-}"
+COZY_RUNTIME_KERNELS="${COZY_RUNTIME_KERNELS:-}"
+CUTLASS_DIR="${CUTLASS_DIR:-${CUTLASS:-}}"
 ENABLE_COZY_KERNELS="${STRASSEN_INCLUDE_COZY_KERNELS:-auto}"
 
 usage() {
@@ -31,8 +36,8 @@ Usage: build_sidecar.sh [OPTIONS]
 Options:
   --arch <sm80|sm86|sm89|sm90|sm100|sm103|sm120|sm121|89>   Target SM architecture (default: 89)
   --out <PATH>                                              Output shared library path
-  --cozy-runtime-dir <DIR>                                  Optional path to cozy-runtime repo for int8/rms_rope
-  --cutlass-dir <DIR>                                       Optional path to CUTLASS repo (needed for gemm_sm80.cu)
+  --cozy-runtime-dir <DIR>                                  Optional path to cozy-runtime repo or kernels/csrc
+  --cutlass-dir <DIR>                                       Optional path to CUTLASS repo (needed for gemm_sm80/gemm_tma/gemm_fp8)
   --nvcc <PATH>                                             nvcc binary (default: nvcc)
   -h, --help                                                Show this help
 EOF
@@ -102,6 +107,12 @@ COMMON_FLAGS=(
     "-O3"
     "-Xcompiler" "-fPIC"
 )
+COMMON_A_FLAGS=(
+    "-arch=sm_${ARCH}a"
+    "-std=c++17"
+    "-O3"
+    "-Xcompiler" "-fPIC"
+)
 
 OBJS=()
 
@@ -125,18 +136,43 @@ echo "[strassen-kernels] compiling strassen_conv_vae.cu for sm_${ARCH} (Conv2d/G
     -o "${BUILD_TMP}/strassen_conv_vae.o"
 OBJS+=("${BUILD_TMP}/strassen_conv_vae.o")
 
-if [[ -n "${COZY_RUNTIME_DIR}" && "${ENABLE_COZY_KERNELS}" != "0" ]]; then
-    COZY_CSRC="${COZY_RUNTIME_DIR}/kernels/csrc"
-    if [[ ! -d "${COZY_CSRC}" ]]; then
-        echo "error: COZY_RUNTIME_DIR='${COZY_RUNTIME_DIR}' does not contain kernels/csrc" >&2
-        exit 1
+resolve_cozy_csrc() {
+    local base="$1"
+    if [[ -d "${base}/gemm" ]]; then
+        printf '%s\n' "${base}"
+    elif [[ -d "${base}/csrc/gemm" ]]; then
+        printf '%s\n' "${base}/csrc"
+    elif [[ -d "${base}/kernels/csrc/gemm" ]]; then
+        printf '%s\n' "${base}/kernels/csrc"
+    else
+        return 1
     fi
+}
+
+COZY_CSRC=""
+if [[ "${ENABLE_COZY_KERNELS}" != "0" ]]; then
+    if [[ -n "${COZY_RUNTIME_DIR}" ]]; then
+        if ! COZY_CSRC="$(resolve_cozy_csrc "${COZY_RUNTIME_DIR}")"; then
+            echo "error: COZY_RUNTIME_DIR='${COZY_RUNTIME_DIR}' does not contain kernels/csrc" >&2
+            exit 1
+        fi
+    elif [[ -n "${COZY_RUNTIME_KERNELS}" ]]; then
+        if ! COZY_CSRC="$(resolve_cozy_csrc "${COZY_RUNTIME_KERNELS}")"; then
+            echo "error: COZY_RUNTIME_KERNELS='${COZY_RUNTIME_KERNELS}' does not contain gemm/ kernel sources" >&2
+            exit 1
+        fi
+    fi
+fi
+
+if [[ -n "${COZY_CSRC}" ]]; then
+    COZY_KERNELS_ROOT="$(cd "${COZY_CSRC}/.." && pwd)"
+    COZY_REPO_ROOT="$(cd "${COZY_KERNELS_ROOT}/.." && pwd)"
 
     # Auto-discover CUTLASS inside cozy-runtime build tree if not passed explicitly.
     if [[ -z "${CUTLASS_DIR}" ]]; then
         for candidate in \
-            "${COZY_RUNTIME_DIR}/kernels/build/cutlass-"* \
-            "${COZY_RUNTIME_DIR}/third_party/cutlass" \
+            "${COZY_KERNELS_ROOT}/build/cutlass-"* \
+            "${COZY_REPO_ROOT}/third_party/cutlass" \
             "/opt/cutlass" \
             "/usr/local/include"; do
             if [[ -f "${candidate}/include/cutlass/cutlass.h" ]]; then
@@ -146,14 +182,21 @@ if [[ -n "${COZY_RUNTIME_DIR}" && "${ENABLE_COZY_KERNELS}" != "0" ]]; then
         done
     fi
 
-    echo "[strassen-kernels] compiling optional cozy-runtime rms_rope + rotate C-ABI wrappers from ${COZY_CSRC}..."
-    "${NVCC}" "${COMMON_FLAGS[@]}" \
-        --expt-extended-lambda \
-        -I"${COZY_CSRC}" \
-        -c "${COZY_CSRC}/norm/rms_rope.cu" \
-        -o "${BUILD_TMP}/rms_rope.o"
-    OBJS+=("${BUILD_TMP}/rms_rope.o")
+    SHIM_FLAGS=()
 
+    if [[ -f "${COZY_CSRC}/norm/rms_rope.cu" ]]; then
+        echo "[strassen-kernels] compiling cozy-runtime norm/rms_rope.cu for sm_${ARCH}..."
+        "${NVCC}" "${COMMON_FLAGS[@]}" \
+            --expt-extended-lambda \
+            --use_fast_math \
+            -I"${COZY_CSRC}" \
+            -c "${COZY_CSRC}/norm/rms_rope.cu" \
+            -o "${BUILD_TMP}/rms_rope.o"
+        OBJS+=("${BUILD_TMP}/rms_rope.o")
+        SHIM_FLAGS+=("-DSTRASSEN_HAVE_RMS_ROPE")
+    fi
+
+    echo "[strassen-kernels] compiling cozy-runtime gemm/rotate.cu (Prologue + FP8/INT8 quant + GEMV) for sm_${ARCH}..."
     "${NVCC}" "${COMMON_FLAGS[@]}" \
         --expt-relaxed-constexpr \
         -I"${COZY_CSRC}" \
@@ -162,27 +205,108 @@ if [[ -n "${COZY_RUNTIME_DIR}" && "${ENABLE_COZY_KERNELS}" != "0" ]]; then
         -o "${BUILD_TMP}/rotate.o"
     OBJS+=("${BUILD_TMP}/rotate.o")
 
-    if [[ -n "${CUTLASS_DIR}" && -f "${CUTLASS_DIR}/include/cutlass/cutlass.h" ]]; then
-        echo "[strassen-kernels] compiling cozy-runtime int8.convrot mma.sync GEMM (CUTLASS=${CUTLASS_DIR})..."
+    # conv8.cu targets int8 mma.sync across sm_80..sm_121, excluding sm_103 (B300 lacks int8 MMA).
+    if [[ "${ARCH}" != "103" && -f "${COZY_CSRC}/conv/conv8.cu" ]]; then
+        echo "[strassen-kernels] compiling cozy-runtime conv/conv8.cu (NDHWC INT8 Conv3d) for sm_${ARCH}..."
         "${NVCC}" "${COMMON_FLAGS[@]}" \
+            --use_fast_math \
             --expt-relaxed-constexpr \
-            -DCOZY_MMA_SYNC \
+            -I"${COZY_CSRC}" \
+            -I"${COZY_CSRC}/conv" \
+            -c "${COZY_CSRC}/conv/conv8.cu" \
+            -o "${BUILD_TMP}/conv8.o"
+        OBJS+=("${BUILD_TMP}/conv8.o")
+        SHIM_FLAGS+=("-DSTRASSEN_HAVE_CONV8")
+    fi
+
+    # svdq.cu targets Blackwell consumer/prosumer block-scaled FP4 MMA (`sm_120a`/`sm_121a`).
+    if [[ ( "${ARCH}" == "120" || "${ARCH}" == "121" ) && -f "${COZY_CSRC}/gemm/svdq.cu" ]]; then
+        echo "[strassen-kernels] compiling cozy-runtime gemm/svdq.cu (NVFP4 SVDQuant) for sm_${ARCH}a..."
+        "${NVCC}" "${COMMON_A_FLAGS[@]}" \
+            --expt-relaxed-constexpr \
             -I"${COZY_CSRC}" \
             -I"${COZY_CSRC}/gemm" \
-            -I"${CUTLASS_DIR}/include" \
-            -I"${CUTLASS_DIR}/tools/util/include" \
-            -c "${COZY_CSRC}/gemm/gemm_sm80.cu" \
-            -o "${BUILD_TMP}/gemm_sm80.o"
-        OBJS+=("${BUILD_TMP}/gemm_sm80.o")
-
-        "${NVCC}" "${COMMON_FLAGS[@]}" \
-            -I"${COZY_CSRC}" \
-            -c "${CSRC_DIR}/strassen_cozy_shim.cu" \
-            -o "${BUILD_TMP}/strassen_cozy_shim.o"
-        OBJS+=("${BUILD_TMP}/strassen_cozy_shim.o")
-    else
-        echo "[strassen-kernels] warning: CUTLASS_DIR not found; skipping gemm_sm80.cu + strassen_cozy_shim.cu (pass --cutlass-dir <DIR> to enable int8.convrot GEMM)" >&2
+            -c "${COZY_CSRC}/gemm/svdq.cu" \
+            -o "${BUILD_TMP}/svdq.o"
+        OBJS+=("${BUILD_TMP}/svdq.o")
+        SHIM_FLAGS+=("-DSTRASSEN_HAVE_SVDQ")
     fi
+
+    if [[ -n "${CUTLASS_DIR}" && -f "${CUTLASS_DIR}/include/cutlass/cutlass.h" ]]; then
+        CUTLASS_INCLUDES=(
+            "-I${COZY_CSRC}"
+            "-I${COZY_CSRC}/gemm"
+            "-I${CUTLASS_DIR}/include"
+            "-I${CUTLASS_DIR}/tools/util/include"
+        )
+        CUTLASS_GDC_FLAGS=(
+            "--expt-relaxed-constexpr"
+            "-DCUTLASS_ENABLE_GDC_FOR_SM90"
+            "-DCUTLASS_ENABLE_GDC_FOR_SM100"
+        )
+
+        # SM80+ mma.sync INT8 GEMM (all arches with int8 MMA; skipped on B300 sm_103).
+        if [[ "${ARCH}" != "103" && -f "${COZY_CSRC}/gemm/gemm_sm80.cu" ]]; then
+            echo "[strassen-kernels] compiling cozy-runtime gemm/gemm_sm80.cu (int8.convrot mma.sync, CUTLASS=${CUTLASS_DIR})..."
+            "${NVCC}" "${COMMON_FLAGS[@]}" \
+                "${CUTLASS_GDC_FLAGS[@]}" \
+                -DCOZY_MMA_SYNC \
+                "${CUTLASS_INCLUDES[@]}" \
+                -c "${COZY_CSRC}/gemm/gemm_sm80.cu" \
+                -o "${BUILD_TMP}/gemm_sm80.o"
+            OBJS+=("${BUILD_TMP}/gemm_sm80.o")
+        else
+            SHIM_FLAGS+=("-DSTRASSEN_NO_MMA_SYNC_GEMM")
+        fi
+
+        COZY_FAMILY_DEFINE=""
+        case "${ARCH}" in
+            90) COZY_FAMILY_DEFINE="COZY_WGMMA" ;;
+            100|103) COZY_FAMILY_DEFINE="COZY_TCGEN05" ;;
+            120|121) COZY_FAMILY_DEFINE="COZY_MMA_SYNC" ;;
+        esac
+
+        # TMA INT8 GEMM (`gemm_tma.cu`): sm_90a WGMMA, sm_100a tcgen05 (Linux only).
+        if [[ ( "${ARCH}" == "90" || "${ARCH}" == "100" ) && -f "${COZY_CSRC}/gemm/gemm_tma.cu" ]]; then
+            echo "[strassen-kernels] compiling cozy-runtime gemm/gemm_tma.cu (${COZY_FAMILY_DEFINE}) for sm_${ARCH}a..."
+            "${NVCC}" "${COMMON_A_FLAGS[@]}" \
+                "${CUTLASS_GDC_FLAGS[@]}" \
+                "-D${COZY_FAMILY_DEFINE}" \
+                "${CUTLASS_INCLUDES[@]}" \
+                -c "${COZY_CSRC}/gemm/gemm_tma.cu" \
+                -o "${BUILD_TMP}/gemm_tma.o"
+            OBJS+=("${BUILD_TMP}/gemm_tma.o")
+            SHIM_FLAGS+=("-DSTRASSEN_HAVE_TMA_GEMM")
+        fi
+
+        # FP8 rowwise GEMM (`gemm_fp8.cu`): sm_90a WGMMA, sm_100a/sm_103a tcgen05, sm_120a/sm_121a mma_sync (Linux only).
+        if [[ -n "${COZY_FAMILY_DEFINE}" && -f "${COZY_CSRC}/gemm/gemm_fp8.cu" ]]; then
+            echo "[strassen-kernels] compiling cozy-runtime gemm/gemm_fp8.cu (${COZY_FAMILY_DEFINE}) for sm_${ARCH}a..."
+            "${NVCC}" "${COMMON_A_FLAGS[@]}" \
+                "${CUTLASS_GDC_FLAGS[@]}" \
+                "-D${COZY_FAMILY_DEFINE}" \
+                "${CUTLASS_INCLUDES[@]}" \
+                -c "${COZY_CSRC}/gemm/gemm_fp8.cu" \
+                -o "${BUILD_TMP}/gemm_fp8.o"
+            OBJS+=("${BUILD_TMP}/gemm_fp8.o")
+            SHIM_FLAGS+=("-DSTRASSEN_HAVE_FP8_GEMM")
+        fi
+
+        if [[ -n "${COZY_FAMILY_DEFINE}" ]]; then
+            SHIM_FLAGS+=("-D${COZY_FAMILY_DEFINE}")
+        fi
+    else
+        echo "[strassen-kernels] warning: CUTLASS_DIR not found; skipping gemm_sm80.cu, gemm_tma.cu, and gemm_fp8.cu (pass --cutlass-dir <DIR> to enable CUTLASS GEMMs)" >&2
+        SHIM_FLAGS+=("-DSTRASSEN_NO_MMA_SYNC_GEMM")
+    fi
+
+    echo "[strassen-kernels] compiling strassen_cozy_shim.cu (${SHIM_FLAGS[*]:-default})..."
+    "${NVCC}" "${COMMON_FLAGS[@]}" \
+        "${SHIM_FLAGS[@]}" \
+        -I"${COZY_CSRC}" \
+        -c "${CSRC_DIR}/strassen_cozy_shim.cu" \
+        -o "${BUILD_TMP}/strassen_cozy_shim.o"
+    OBJS+=("${BUILD_TMP}/strassen_cozy_shim.o")
 fi
 
 echo "[strassen-kernels] linking ${OUT_PATH}..."

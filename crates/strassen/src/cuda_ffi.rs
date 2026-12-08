@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex};
 pub use crate::kernels::abi::{
     CozyAttn4Call, CozyInt8Prologue, CuFunction, CuModule, CuResult, CuStream, FnCozyFp8Quantize,
     FnCozyInt8Gemv, FnCozyInt8MmaSyncGemm, FnCozyInt8RotateQuantize, FnCozyRmsRope, FnCozySvdqGemm,
-    FnCozySvdqQuantize, KernelSidecarBundle,
+    FnCozySvdqQuantize, FnStrassenConv8, FnStrassenConv8Quant, FnStrassenFp8Gemm,
+    FnStrassenInt8TmaGemm, FnStrassenRmsRope, KernelSidecarBundle,
 };
 use crate::kernels::abi::{StrassenConvVaeBundle, StrassenElementwiseBundle, StrassenLtxOpsBundle};
 use libloading::Library;
@@ -2345,6 +2346,48 @@ impl StrassenKernelOps {
         self.has_int8_convrot()
     }
 
+    /// Whether the loaded sidecar exports FP8 rowwise quantization + GEMM (`strassen_fp8_quantize` + `strassen_fp8_gemm`).
+    #[inline]
+    pub fn has_fp8_gemm(&self) -> bool {
+        self.sidecar.has_fp8_gemm()
+    }
+
+    /// Whether the loaded sidecar exports TMA INT8 GEMM (`strassen_int8_tma_gemm` + rotate quantizer).
+    #[inline]
+    pub fn has_int8_tma_gemm(&self) -> bool {
+        self.sidecar.has_int8_tma_gemm()
+    }
+
+    /// Whether the loaded sidecar exports low-batch (`M <= 4`) INT8 GEMV (`strassen_int8_gemv` / `cozy_int8_gemv`).
+    #[inline]
+    pub fn has_int8_gemv(&self) -> bool {
+        self.sidecar.has_int8_gemv()
+    }
+
+    /// Whether the loaded sidecar exports Blackwell NVFP4 SVDQuant (`strassen_svdq_quantize` + `strassen_svdq_gemm`).
+    #[inline]
+    pub fn has_svdq(&self) -> bool {
+        self.sidecar.has_svdq()
+    }
+
+    /// Whether the loaded sidecar exports NDHWC INT8 3D convolution (`strassen_conv8` + `strassen_conv8_quant`).
+    #[inline]
+    pub fn has_conv8(&self) -> bool {
+        self.sidecar.has_conv8()
+    }
+
+    /// Whether the loaded sidecar exports fused Prologue INT8 rotate-quantize (`strassen_rotate_quantize_prologue`).
+    #[inline]
+    pub fn has_rotate_prologue(&self) -> bool {
+        self.sidecar.has_rotate_prologue()
+    }
+
+    /// Whether the loaded sidecar exports Cozy's fused `rms_rope` (`strassen_rms_rope` / `launch_rms_rope_kernel`).
+    #[inline]
+    pub fn has_rms_rope(&self) -> bool {
+        self.sidecar.has_rms_rope()
+    }
+
     /// Whether runtime-loaded cuDNN 9 Flash SDPA is available on the current CUDA device.
     pub fn cudnn_sdpa_available(&self) -> bool {
         self.sidecar.cudnn().is_some_and(|c| {
@@ -3011,7 +3054,7 @@ impl StrassenKernelOps {
         prologue: Option<&CozyInt8Prologue>,
         stream: StreamHandle,
     ) -> Result<()> {
-        let func = self.sidecar.int8_rotate_quantize().ok_or_else(|| {
+        let func = self.sidecar.quant().int8_rotate_quantize.ok_or_else(|| {
             Error::Kernel(
                 "loaded sidecar does not export cozy_int8_rotate_quantize; rebuild with COZY_RUNTIME_DIR + CUTLASS_DIR"
                     .into(),
@@ -3028,6 +3071,131 @@ impl StrassenKernelOps {
                 m,
                 k,
                 prologue_ptr,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Fused Prologue + Hadamard-256 rotation + INT8 rowwise quantization (`strassen_rotate_quantize_prologue`):
+    /// fuses LayerNorm/RMSNorm + AdaLN `(1 + scale) + shift` + GeLU/SwiGLU/SiTU + ConvRot-256 + INT8 quant
+    /// into a single kernel launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rotate_quantize_prologue(
+        &self,
+        x: CuDevicePtr,
+        x_half: bool,
+        q: CuDevicePtr,
+        scales: CuDevicePtr,
+        m: i32,
+        k: i32,
+        prologue: &CozyInt8Prologue,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let quant = self.sidecar.quant();
+        let func = quant
+            .int8_rotate_quantize_prologue
+            .or(quant.int8_rotate_quantize)
+            .ok_or_else(|| {
+                Error::Kernel(
+                    "loaded sidecar does not export strassen_rotate_quantize_prologue; rebuild with COZY_RUNTIME_DIR"
+                        .into(),
+                )
+            })?;
+        // SAFETY: Caller supplies valid device pointers matching `(m, k)` and `prologue` on `stream`.
+        check_cu("strassen_rotate_quantize_prologue", unsafe {
+            func(
+                x as *const c_void,
+                x_half,
+                q as *mut i8,
+                scales as *mut f32,
+                m,
+                k,
+                prologue as *const CozyInt8Prologue,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Quantize BF16/FP16 activations `[m, k]` (with optional fused [`CozyInt8Prologue`]) to per-row
+    /// FP8 E4M3 `q` + f32 `scales` (`strassen_fp8_quantize` / `cozy_fp8_quantize`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fp8_quantize(
+        &self,
+        x: CuDevicePtr,
+        x_half: bool,
+        q: CuDevicePtr,
+        scales: CuDevicePtr,
+        m: i32,
+        k: i32,
+        prologue: Option<&CozyInt8Prologue>,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().fp8_quantize.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export strassen_fp8_quantize; rebuild with COZY_RUNTIME_DIR"
+                    .into(),
+            )
+        })?;
+        let prologue_ptr = prologue.map_or(std::ptr::null(), |p| p as *const CozyInt8Prologue);
+        // SAFETY: Caller supplies valid device pointers matching `(m, k)` on `stream`.
+        check_cu("strassen_fp8_quantize", unsafe {
+            func(
+                x as *const c_void,
+                x_half,
+                q as *mut c_void,
+                scales as *mut f32,
+                m,
+                k,
+                prologue_ptr,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Execute Cozy's zero-PyTorch FP8 E4M3 rowwise Tensor Core GEMM (`strassen_fp8_gemm`):
+    /// `out[m, n] = (q[m, k] @ w[n, k]^T) * scales[m] * w_scale[n] + bias[n]?`.
+    /// Dispatches `sm_90a` WGMMA, `sm_100a`/`sm_103a` `tcgen05`, or `sm_120a`/`sm_121a` TMA `mma.sync`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fp8_gemm(
+        &self,
+        q: CuDevicePtr,
+        w: CuDevicePtr,
+        scales: CuDevicePtr,
+        w_scale: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        ldo: i64,
+        out_half: bool,
+        m: i32,
+        n: i32,
+        k: i32,
+        sms: i32,
+        config: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().fp8_gemm.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export strassen_fp8_gemm; rebuild on Linux sm90/100/103/120 with COZY_RUNTIME_DIR + CUTLASS_DIR"
+                    .into(),
+            )
+        })?;
+        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid FP8 E4M3 / F32 / BF16-or-FP16 device pointers and live stream.
+        check_cu("strassen_fp8_gemm", unsafe {
+            func(
+                q as *const c_void,
+                w as *const c_void,
+                scales as *const f32,
+                w_scale as *const f32,
+                bias_ptr,
+                out as *mut c_void,
+                ldo,
+                out_half,
+                m,
+                n,
+                k,
+                sms,
+                config,
                 stream.raw(),
             )
         })
@@ -3050,7 +3218,7 @@ impl StrassenKernelOps {
         workspace: &DeviceBuf,
         stream: StreamHandle,
     ) -> Result<()> {
-        let func = self.sidecar.int8_mma_sync_gemm().ok_or_else(|| {
+        let func = self.sidecar.quant().int8_mma_sync_gemm.ok_or_else(|| {
             Error::Kernel(
                 "loaded sidecar does not export cozy_int8_mma_sync_gemm; rebuild with COZY_RUNTIME_DIR + CUTLASS_DIR"
                     .into(),
@@ -3100,7 +3268,7 @@ impl StrassenKernelOps {
         workspace: &DeviceBuf,
         stream: StreamHandle,
     ) -> Result<()> {
-        let func = self.sidecar.int8_mma_sync_gemm().ok_or_else(|| {
+        let func = self.sidecar.quant().int8_mma_sync_gemm.ok_or_else(|| {
             Error::Kernel(
                 "loaded sidecar does not export cozy_int8_mma_sync_gemm; rebuild with COZY_RUNTIME_DIR + CUTLASS_DIR"
                     .into(),
@@ -3128,6 +3296,483 @@ impl StrassenKernelOps {
                 stream.raw(),
             )
         })
+    }
+
+    /// Execute Cozy's TMA INT8 GEMM (`strassen_int8_tma_gemm`, `sm_90a` WGMMA / `sm_100a` `tcgen05`):
+    /// `out[m, n] = (q[m, k] @ w[n, k]^T) * scales[m] * w_scale[n] + bias[n]?`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn int8_tma_gemm(
+        &self,
+        q: CuDevicePtr,
+        w: CuDevicePtr,
+        scales: CuDevicePtr,
+        w_scale: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        ldo: i64,
+        out_half: bool,
+        m: i32,
+        n: i32,
+        k: i32,
+        sms: i32,
+        config: i32,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().int8_tma_gemm.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export strassen_int8_tma_gemm; rebuild on Linux sm90/sm100 with COZY_RUNTIME_DIR + CUTLASS_DIR"
+                    .into(),
+            )
+        })?;
+        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid INT8/F32/BF16-or-FP16 device pointers, workspace, and stream.
+        check_cu("strassen_int8_tma_gemm", unsafe {
+            func(
+                q as *const i8,
+                w as *const i8,
+                scales as *const f32,
+                w_scale as *const f32,
+                bias_ptr,
+                out as *mut c_void,
+                ldo,
+                out_half,
+                m,
+                n,
+                k,
+                sms,
+                config,
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Execute Cozy's single-launch rotate + quantize + INT8 GEMV (`strassen_int8_gemv`) for low-batch
+    /// `M <= 4` decode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn int8_gemv(
+        &self,
+        x: CuDevicePtr,
+        x_half: bool,
+        w: CuDevicePtr,
+        w_scale: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        out_half: bool,
+        m: i32,
+        n: i32,
+        k: i32,
+        sms: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().int8_gemv.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export strassen_int8_gemv; rebuild with COZY_RUNTIME_DIR"
+                    .into(),
+            )
+        })?;
+        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid device pointers matching `(m, n, k)` on `stream`.
+        check_cu("strassen_int8_gemv", unsafe {
+            func(
+                x as *const c_void,
+                x_half,
+                w as *const i8,
+                w_scale as *const f32,
+                bias_ptr,
+                out as *mut c_void,
+                out_half,
+                m,
+                n,
+                k,
+                sms,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Quantize activations `[m, k]` to Blackwell NVFP4 + low-rank projection `la = x @ down^T`
+    /// (`strassen_svdq_quantize`, `sm_120a`/`sm_121a`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn svdq_quantize(
+        &self,
+        x: CuDevicePtr,
+        x_half: bool,
+        p: CuDevicePtr,
+        g: CuDevicePtr,
+        down: CuDevicePtr,
+        act: CuDevicePtr,
+        ascales: CuDevicePtr,
+        la: CuDevicePtr,
+        m: i32,
+        k: i32,
+        r: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().svdq_quantize.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export strassen_svdq_quantize; rebuild for sm120/sm121 with COZY_RUNTIME_DIR"
+                    .into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid device pointers matching `(m, k, r)` on `stream`.
+        check_cu("strassen_svdq_quantize", unsafe {
+            func(
+                x as *const c_void,
+                x_half,
+                p as *const f32,
+                g as *const f32,
+                down as *const c_void,
+                act as *mut c_void,
+                ascales as *mut c_void,
+                la as *mut c_void,
+                m,
+                k,
+                r,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Execute Blackwell NVFP4 SVDQuant GEMM + low-rank residual (`strassen_svdq_gemm`, `sm_120a`/`sm_121a`):
+    /// `out = (act @ w^T) * gx[0] * gw[0] * c[n]? + la @ up^T + bias[n]?`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn svdq_gemm(
+        &self,
+        act: CuDevicePtr,
+        ascales: CuDevicePtr,
+        w: CuDevicePtr,
+        wscales: CuDevicePtr,
+        gx: CuDevicePtr,
+        gw: CuDevicePtr,
+        c: Option<CuDevicePtr>,
+        la: CuDevicePtr,
+        up: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        out_half: bool,
+        m: i32,
+        n: i32,
+        k: i32,
+        r: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().svdq_gemm.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export strassen_svdq_gemm; rebuild for sm120/sm121 with COZY_RUNTIME_DIR"
+                    .into(),
+            )
+        })?;
+        let c_ptr = c.map_or(std::ptr::null(), |p| p as *const f32);
+        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid NVFP4/BF16/F32 device pointers matching `(m, n, k, r)` on `stream`.
+        check_cu("strassen_svdq_gemm", unsafe {
+            func(
+                act as *const c_void,
+                ascales as *const c_void,
+                w as *const c_void,
+                wscales as *const c_void,
+                gx as *const f32,
+                gw as *const f32,
+                c_ptr,
+                la as *const c_void,
+                up as *const c_void,
+                bias_ptr,
+                out as *mut c_void,
+                out_half,
+                m,
+                n,
+                k,
+                r,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Execute fused affine GroupNorm + optional SiLU + Hadamard-256 + INT8 voxel quantization
+    /// feeding [`Self::conv8`] (`strassen_conv8_quant`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv8_quant(
+        &self,
+        x: CuDevicePtr,
+        a: CuDevicePtr,
+        b: CuDevicePtr,
+        q: CuDevicePtr,
+        qs: CuDevicePtr,
+        voxels: i64,
+        per_n: i64,
+        silu: bool,
+        half: bool,
+        sms: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        crate::ops::validate_conv8_quant_params(voxels, per_n)?;
+        let func = self.sidecar.quant().conv8_quant.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export strassen_conv8_quant; rebuild with COZY_RUNTIME_DIR"
+                    .into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid NDHWC BF16/FP16 input, F32 affine params, and INT8/F32 output buffers.
+        check_cu("strassen_conv8_quant", unsafe {
+            func(
+                x as *const c_void,
+                a as *const f32,
+                b as *const f32,
+                q as *mut i8,
+                qs as *mut f32,
+                voxels,
+                per_n,
+                silu,
+                half,
+                sms,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Attempt NDHWC INT8 3D convolution (`strassen_conv8`) with tile `config`.
+    ///
+    /// Returns `Ok(true)` if launched, `Ok(false)` if `config` returned `-1` (unsupported shape or
+    /// insufficient opt-in shared memory on this device so the caller can try a smaller tile), or
+    /// `Err(...)` on a CUDA error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv8_try(
+        &self,
+        x: CuDevicePtr,
+        xs: CuDevicePtr,
+        w: CuDevicePtr,
+        ws: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        res: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        n: i32,
+        d: i32,
+        h: i32,
+        wd: i32,
+        c: i32,
+        k: i32,
+        t: i32,
+        r: i32,
+        s: i32,
+        pt: i32,
+        pr: i32,
+        ps: i32,
+        z: i32,
+        p: i32,
+        q_out: i32,
+        ws_tap: bool,
+        half: bool,
+        config: i32,
+        stream: StreamHandle,
+    ) -> Result<bool> {
+        let func = self.sidecar.quant().conv8.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export strassen_conv8; rebuild with COZY_RUNTIME_DIR (sm80..121 excl. sm103)"
+                    .into(),
+            )
+        })?;
+        let bias_ptr = bias.map_or(std::ptr::null(), |ptr| ptr as *const f32);
+        let res_ptr = res.map_or(std::ptr::null(), |ptr| ptr as *const c_void);
+        // SAFETY: Caller supplies valid NDHWC INT8/F32/BF16-or-FP16 device buffers and stream.
+        let code = unsafe {
+            func(
+                x as *const i8,
+                xs as *const f32,
+                w as *const i8,
+                ws as *const f32,
+                bias_ptr,
+                res_ptr,
+                out as *mut c_void,
+                n,
+                d,
+                h,
+                wd,
+                c,
+                k,
+                t,
+                r,
+                s,
+                pt,
+                pr,
+                ps,
+                z,
+                p,
+                q_out,
+                ws_tap,
+                half,
+                config,
+                stream.raw(),
+            )
+        };
+        if code == -1 {
+            return Ok(false);
+        }
+        check_cu("strassen_conv8", code)?;
+        Ok(true)
+    }
+
+    /// Execute Cozy's fused `rms_rope.cu` Q/K RMSNorm + RoPE kernel (`strassen_rms_rope` or
+    /// legacy `launch_rms_rope_kernel`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cozy_rms_rope(
+        &self,
+        q: CuDevicePtr,
+        k: Option<CuDevicePtr>,
+        freqs: CuDevicePtr,
+        q_scale: CuDevicePtr,
+        k_scale: Option<CuDevicePtr>,
+        q_out: CuDevicePtr,
+        k_out: Option<CuDevicePtr>,
+        batch: i64,
+        dim1: i64,
+        dim2: i64,
+        head_dim: i64,
+        rot_dim: i64,
+        freqs_batch: i64,
+        freqs_dim1: i64,
+        freqs_dim2: i64,
+        q_strides: [i64; 4],
+        k_strides: [i64; 4],
+        qo_strides: [i64; 4],
+        ko_strides: [i64; 4],
+        f_strides: [i64; 6],
+        qs_stride: i64,
+        ks_stride: i64,
+        epsilon: f32,
+        input_dtype_code: i32,
+        freqs_dtype_code: i32,
+        scale_dtype_code: i32,
+        split_half: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let has_k = crate::ops::validate_rms_rope_params(
+            k.is_some(),
+            k_scale.is_some(),
+            k_out.is_some(),
+            head_dim,
+            rot_dim,
+            input_dtype_code,
+            freqs_dtype_code,
+            scale_dtype_code,
+        )?;
+        let k_ptr = k.map_or(std::ptr::null(), |p| p as *const c_void);
+        let ks_ptr = k_scale.map_or(std::ptr::null(), |p| p as *const c_void);
+        let ko_ptr = k_out.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
+        let quant = self.sidecar.quant();
+        if let Some(func) = quant.rms_rope_c {
+            // SAFETY: Caller supplies valid strided device buffers matching all dimension/stride parameters.
+            return check_cu("strassen_rms_rope", unsafe {
+                func(
+                    q as *const c_void,
+                    k_ptr,
+                    freqs as *const c_void,
+                    q_scale as *const c_void,
+                    ks_ptr,
+                    q_out as *mut c_void,
+                    ko_ptr,
+                    batch,
+                    dim1,
+                    dim2,
+                    head_dim,
+                    rot_dim,
+                    freqs_batch,
+                    freqs_dim1,
+                    freqs_dim2,
+                    q_strides[0],
+                    q_strides[1],
+                    q_strides[2],
+                    q_strides[3],
+                    k_strides[0],
+                    k_strides[1],
+                    k_strides[2],
+                    k_strides[3],
+                    qo_strides[0],
+                    qo_strides[1],
+                    qo_strides[2],
+                    qo_strides[3],
+                    ko_strides[0],
+                    ko_strides[1],
+                    ko_strides[2],
+                    ko_strides[3],
+                    f_strides[0],
+                    f_strides[1],
+                    f_strides[2],
+                    f_strides[3],
+                    f_strides[4],
+                    f_strides[5],
+                    qs_stride,
+                    ks_stride,
+                    epsilon,
+                    input_dtype_code,
+                    freqs_dtype_code,
+                    scale_dtype_code,
+                    has_k,
+                    split_half,
+                    stream.raw(),
+                )
+            });
+        }
+        if let Some(func) = quant.rms_rope_legacy {
+            // SAFETY: Caller supplies valid strided device buffers matching all dimension/stride parameters.
+            unsafe {
+                func(
+                    q as *const c_void,
+                    k_ptr,
+                    freqs as *const c_void,
+                    q_scale as *const c_void,
+                    ks_ptr,
+                    q_out as *mut c_void,
+                    ko_ptr,
+                    batch,
+                    dim1,
+                    dim2,
+                    head_dim,
+                    rot_dim,
+                    freqs_batch,
+                    freqs_dim1,
+                    freqs_dim2,
+                    q_strides[0],
+                    q_strides[1],
+                    q_strides[2],
+                    q_strides[3],
+                    k_strides[0],
+                    k_strides[1],
+                    k_strides[2],
+                    k_strides[3],
+                    qo_strides[0],
+                    qo_strides[1],
+                    qo_strides[2],
+                    qo_strides[3],
+                    ko_strides[0],
+                    ko_strides[1],
+                    ko_strides[2],
+                    ko_strides[3],
+                    f_strides[0],
+                    f_strides[1],
+                    f_strides[2],
+                    f_strides[3],
+                    f_strides[4],
+                    f_strides[5],
+                    qs_stride,
+                    ks_stride,
+                    epsilon,
+                    input_dtype_code,
+                    freqs_dtype_code,
+                    scale_dtype_code,
+                    has_k,
+                    split_half,
+                    stream.raw(),
+                );
+            }
+            return Ok(());
+        }
+        Err(Error::Kernel(
+            "loaded sidecar does not export strassen_rms_rope or launch_rms_rope_kernel; rebuild with COZY_RUNTIME_DIR"
+                .into(),
+        ))
     }
 
     pub fn euler_step_bf16(
