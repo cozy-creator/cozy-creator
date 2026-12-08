@@ -72,9 +72,11 @@ struct Cli {
     #[arg(long = "inspect-plan", value_name = "PATH")]
     inspect_plan: Option<PathBuf>,
 
-    /// Target NVIDIA SM architecture (`sm86`, `sm89`, `sm90`, `sm100`, `sm120`).
-    #[arg(long, default_value = "sm120")]
-    arch: String,
+    /// Target NVIDIA SM architecture (`sm80`, `sm86`, `sm89`, `sm90`, `sm100`, `sm103`, `sm120`, `sm121`).
+    /// When omitted, live CUDA workers auto-detect the GPU's SM capability at runtime; offline
+    /// `--kernels` and `--inspect-plan` modes default to `sm120`.
+    #[arg(long)]
+    arch: Option<String>,
 
     /// Target GPU VRAM capacity cap in GiB (defaults to 6.0 GiB).
     #[arg(long = "vram-gib")]
@@ -129,7 +131,8 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> strassen::Result<()> {
-    let arch = SmArch::parse(&cli.arch)?;
+    let explicit_arch = cli.arch.as_deref().map(SmArch::parse).transpose()?;
+    let arch = explicit_arch.unwrap_or(SmArch::Sm120);
     let vram_gib = cli.vram_gib.unwrap_or(6.0);
     if !vram_gib.is_finite() || vram_gib <= 0.0 {
         return Err(strassen::Error::Config(format!(
@@ -226,6 +229,8 @@ fn run(cli: Cli) -> strassen::Result<()> {
             .precomputed_hidden_states
             .or(env_llm.precomputed_safetensors),
         allow_synthetic_fallback: cli.cpu_smoke,
+        auto_spawn: !cli.cpu_smoke && env_llm.auto_spawn,
+        companion_root: cli.root.clone().or(env_llm.companion_root),
         ..env_llm
     };
 
@@ -233,6 +238,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
         let cfg = ServerConfig {
             default_vram_bytes: vram_bytes,
             target_arch: arch,
+            target_arch_explicit: explicit_arch.is_some(),
             transport_challenge: cli.challenge,
             root: cli.root,
             sidecar_path: cli.sidecar,
@@ -246,6 +252,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
         let cfg = ServerConfig {
             default_vram_bytes: vram_bytes,
             target_arch: arch,
+            target_arch_explicit: explicit_arch.is_some(),
             transport_challenge: cli.challenge,
             root: cli.root,
             sidecar_path: cli.sidecar,
