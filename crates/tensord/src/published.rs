@@ -1325,16 +1325,16 @@ impl Publisher {
             "release_root_invalid",
             "package must be org/name".to_string(),
         ))?;
+        let choice = crate::native_executor::NativeDiscovery::from_env()
+            .select(&request.package)
+            .map_err(|refusal| (refusal.code, refusal.detail))?;
         let source = request.hub("a release")?;
         let catalog = || Catalog::new(source).map_err(|e| ("catalog_read_failed", e.0));
         let release = match request.release.is_empty() {
             true => newest_release(&catalog()?, org, name)?,
             false => request.release.clone(),
         };
-        match crate::native_executor::NativeDiscovery::from_env()
-            .select(&request.package)
-            .map_err(|refusal| (refusal.code, refusal.detail))?
-        {
+        match choice {
             crate::native_executor::ExecutorChoice::Native(native) => {
                 return self.install_native(service, actor, request, &release, source, &catalog, native, job);
             }

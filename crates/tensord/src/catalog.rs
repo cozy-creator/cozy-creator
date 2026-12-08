@@ -156,14 +156,11 @@ impl Catalog {
         let record = self.read(&directory, identity)?;
         if let Some(native) = &record.native_executor {
             let binary = native.binary();
-            match fs::metadata(binary) {
-                Ok(metadata) if metadata.is_file() => (),
-                found => {
-                    return Err(invalid(&format!(
-                        "native generation executor {} is not a file: {found:?}",
-                        binary.display()
-                    )));
-                }
+            if !crate::native_executor::is_executable_file(binary) {
+                return Err(invalid(&format!(
+                    "native generation executor {} is not an executable file",
+                    binary.display()
+                )));
             }
         } else {
             let expected = platform::paths::venv_python(&directory.join("env"));

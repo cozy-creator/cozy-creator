@@ -5,7 +5,9 @@
 //! native Rust worker or falls back transparently to the legacy Python `cozy-runtime` venv.
 
 use std::{
-    env, fs,
+    env::{self, VarError},
+    ffi::OsString,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -105,6 +107,22 @@ impl NativeExecutor {
             Self::Llm(_) => "cozy-llm",
         }
     }
+
+    /// CLI arguments to dial TensorD's listening `executor-api` IPC endpoint.
+    ///
+    /// - `cozy-runtime` dials with `--connect <endpoint>`.
+    /// - `cozy-llm` dials with `--socket <endpoint> --root <root>`.
+    pub(crate) fn spawn_args(&self, socket: &Path, root: &Path) -> Vec<OsString> {
+        match self {
+            Self::Strassen(_) => vec![OsString::from("--connect"), socket.as_os_str().to_os_string()],
+            Self::Llm(_) => vec![
+                OsString::from("--socket"),
+                socket.as_os_str().to_os_string(),
+                OsString::from("--root"),
+                root.as_os_str().to_os_string(),
+            ],
+        }
+    }
 }
 
 /// Result of executor backend dispatch for a package.
@@ -114,7 +132,7 @@ pub(crate) enum ExecutorChoice {
     Python,
 }
 
-/// Structured refusal when native execution is explicitly required but cannot be satisfied.
+/// Structured refusal when native execution is explicitly required or misconfigured.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NativeRefusal {
     pub code: &'static str,
@@ -133,41 +151,30 @@ impl std::error::Error for NativeRefusal {}
 #[derive(Clone, Debug)]
 pub(crate) struct NativeDiscovery {
     pub backend: Result<ExecutorBackend, NativeRefusal>,
-    pub strassen_only: bool,
-    pub runtime_bin: Option<PathBuf>,
-    pub llm_bin: Option<PathBuf>,
+    pub strassen_only: Result<bool, NativeRefusal>,
+    pub runtime_bin: Result<Option<PathBuf>, NativeRefusal>,
+    pub llm_bin: Result<Option<PathBuf>, NativeRefusal>,
 }
 
 impl NativeDiscovery {
     /// Discover installed native binaries and backend policy from the current process environment.
     pub(crate) fn from_env() -> Self {
-        let backend = match env::var(ENV_BACKEND) {
-            Ok(raw) => ExecutorBackend::parse(&raw),
-            Err(_) => Ok(ExecutorBackend::Auto),
-        };
-        let strassen_only = env::var(ENV_STRASSEN_ONLY)
-            .ok()
-            .is_some_and(|raw| parse_bool_flag(&raw));
+        let backend = parse_backend_env(env::var(ENV_BACKEND));
+        let strassen_only = parse_strassen_only_env(env::var(ENV_STRASSEN_ONLY));
         let exe_dir = env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf));
         let home_dir = home_directory();
-        let runtime_override = env::var_os(ENV_RUNTIME_BIN)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        let llm_override = env::var_os(ENV_LLM_BIN)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
 
         let runtime_bin = locate_binary(
-            runtime_override.as_deref(),
+            env::var(ENV_RUNTIME_BIN),
             exe_dir.as_deref(),
             home_dir.as_deref(),
             RUNTIME_BIN_NAME,
             ENV_RUNTIME_BIN,
         );
         let llm_bin = locate_binary(
-            llm_override.as_deref(),
+            env::var(ENV_LLM_BIN),
             exe_dir.as_deref(),
             home_dir.as_deref(),
             LLM_BIN_NAME,
@@ -185,7 +192,8 @@ impl NativeDiscovery {
     /// Select native Rust or legacy Python dispatch for `package` (e.g. `"cozy-creator/flux-2"`).
     pub(crate) fn select(&self, package: &str) -> Result<ExecutorChoice, NativeRefusal> {
         let backend = self.backend.clone()?;
-        if self.strassen_only && backend == ExecutorBackend::Python {
+        let strassen_only = self.strassen_only.clone()?;
+        if strassen_only && backend == ExecutorBackend::Python {
             return Err(NativeRefusal {
                 code: "native_executor_conflict",
                 detail: format!(
@@ -197,12 +205,17 @@ impl NativeDiscovery {
             return Ok(ExecutorChoice::Python);
         }
 
+        // Explicit `COZY_NATIVE_*_BIN` misconfigurations fail loudly even in `auto` mode;
+        // never silently fall back to Python when an operator pointed at an invalid binary.
+        let runtime_bin = self.runtime_bin.clone()?;
+        let llm_bin = self.llm_bin.clone()?;
+
         let family = classify_package(package);
 
-        if self.strassen_only {
+        if strassen_only {
             return match family {
-                Some(NativeFamily::Llm) => match &self.llm_bin {
-                    Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Llm(path.clone()))),
+                Some(NativeFamily::Llm) => match llm_bin {
+                    Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Llm(path))),
                     None => Err(missing_binary_refusal(
                         LLM_BIN_NAME,
                         ENV_LLM_BIN,
@@ -210,10 +223,8 @@ impl NativeDiscovery {
                         "COZY_STRASSEN_ONLY=1",
                     )),
                 },
-                Some(NativeFamily::Strassen) | None => match &self.runtime_bin {
-                    Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Strassen(
-                        path.clone(),
-                    ))),
+                Some(NativeFamily::Strassen) | None => match runtime_bin {
+                    Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Strassen(path))),
                     None => Err(missing_binary_refusal(
                         RUNTIME_BIN_NAME,
                         ENV_RUNTIME_BIN,
@@ -225,21 +236,17 @@ impl NativeDiscovery {
         }
 
         match (backend, family) {
-            (ExecutorBackend::Auto, Some(NativeFamily::Strassen)) => match &self.runtime_bin {
-                Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Strassen(
-                    path.clone(),
-                ))),
+            (ExecutorBackend::Auto, Some(NativeFamily::Strassen)) => match runtime_bin {
+                Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Strassen(path))),
                 None => Ok(ExecutorChoice::Python),
             },
-            (ExecutorBackend::Auto, Some(NativeFamily::Llm)) => match &self.llm_bin {
-                Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Llm(path.clone()))),
+            (ExecutorBackend::Auto, Some(NativeFamily::Llm)) => match llm_bin {
+                Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Llm(path))),
                 None => Ok(ExecutorChoice::Python),
             },
             (ExecutorBackend::Auto, None) => Ok(ExecutorChoice::Python),
-            (ExecutorBackend::Strassen, Some(NativeFamily::Strassen)) => match &self.runtime_bin {
-                Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Strassen(
-                    path.clone(),
-                ))),
+            (ExecutorBackend::Strassen, Some(NativeFamily::Strassen)) => match runtime_bin {
+                Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Strassen(path))),
                 None => Err(missing_binary_refusal(
                     RUNTIME_BIN_NAME,
                     ENV_RUNTIME_BIN,
@@ -247,8 +254,8 @@ impl NativeDiscovery {
                     "COZY_EXECUTOR_BACKEND=strassen",
                 )),
             },
-            (ExecutorBackend::Strassen, Some(NativeFamily::Llm)) => match &self.llm_bin {
-                Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Llm(path.clone()))),
+            (ExecutorBackend::Strassen, Some(NativeFamily::Llm)) => match llm_bin {
+                Some(path) => Ok(ExecutorChoice::Native(NativeExecutor::Llm(path))),
                 None => Err(missing_binary_refusal(
                     LLM_BIN_NAME,
                     ENV_LLM_BIN,
@@ -260,7 +267,7 @@ impl NativeDiscovery {
                 code: "native_executor_unsupported",
                 detail: format!(
                     "{ENV_BACKEND}=strassen was requested, but package `{package}` is not a natively supported Strassen/LLM family \
-                     (supported: flux-2, sdxl, qwen-image-2, minimax-h3, ltx-2.5, qwen3, llm); \
+                     (supported: flux-2, sdxl, qwen-image-2, minimax-h3, ltx-2.5, qwen3, cozy-llm, cozy-llama, llm); \
                      use {ENV_BACKEND}=auto for Python fallback or {ENV_STRASSEN_ONLY}=1 on a Strassen-only worker image"
                 ),
             }),
@@ -269,10 +276,45 @@ impl NativeDiscovery {
     }
 }
 
+/// Parse `COZY_EXECUTOR_BACKEND` from `env::var`, rejecting non-UTF-8 and unknown values.
+pub(crate) fn parse_backend_env(raw: Result<String, VarError>) -> Result<ExecutorBackend, NativeRefusal> {
+    match raw {
+        Ok(val) => ExecutorBackend::parse(&val),
+        Err(VarError::NotPresent) => Ok(ExecutorBackend::Auto),
+        Err(VarError::NotUnicode(_)) => Err(NativeRefusal {
+            code: "native_executor_config_invalid",
+            detail: format!("{ENV_BACKEND} is not valid UTF-8"),
+        }),
+    }
+}
+
+/// Parse `COZY_STRASSEN_ONLY` strictly (`""|"0"|"false"|"no"|"off"` -> `false`,
+/// `"1"|"true"|"yes"|"on"` -> `true`, anything else or non-UTF-8 -> `Err`).
+pub(crate) fn parse_strassen_only_env(raw: Result<String, VarError>) -> Result<bool, NativeRefusal> {
+    match raw {
+        Err(VarError::NotPresent) => Ok(false),
+        Err(VarError::NotUnicode(_)) => Err(NativeRefusal {
+            code: "native_executor_config_invalid",
+            detail: format!("{ENV_STRASSEN_ONLY} is not valid UTF-8"),
+        }),
+        Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "false" | "no" | "off" => Ok(false),
+            "1" | "true" | "yes" | "on" => Ok(true),
+            other => Err(NativeRefusal {
+                code: "native_executor_config_invalid",
+                detail: format!(
+                    "{ENV_STRASSEN_ONLY}={other:?} is invalid; expected a boolean (0/1, false/true, no/yes, off/on)"
+                ),
+            }),
+        },
+    }
+}
+
 /// Classify a package name (`org/name` or bare `name`) into a natively supported Rust executor family.
 ///
-/// Uses strict separator-bounded matching so unrelated names containing a substring (for example
-/// `"org/pullman"` or `"org/sdxlator"`) never trigger native dispatch.
+/// Uses strict separator-bounded matching and excludes utility suffixes (`-tools`, `-utils`) so
+/// unrelated or helper Python packages (for example `"cozy-creator/minimax-h3-tools"`,
+/// `"acme/llm-eval"`, `"acme/pullman"`, or `"acme/sdxlator"`) never misroute to native binaries.
 pub(crate) fn classify_package(package: &str) -> Option<NativeFamily> {
     let bare = package
         .rsplit('/')
@@ -283,6 +325,11 @@ pub(crate) fn classify_package(package: &str) -> Option<NativeFamily> {
         .unwrap_or_default();
     let normalized = normalize_slug(bare);
     if normalized.is_empty() {
+        return None;
+    }
+
+    // Companion utility / tooling packages stay on Python even when they share a model prefix.
+    if normalized.ends_with("-tools") || normalized.ends_with("-utils") {
         return None;
     }
 
@@ -307,12 +354,13 @@ pub(crate) fn classify_package(package: &str) -> Option<NativeFamily> {
         return Some(NativeFamily::Strassen);
     }
 
-    // Native libllama LLM families (`cozy-llm`).
-    const LLM_PREFIXES: &[&str] = &["qwen3", "qwen-3", "cozy-llm"];
-    if LLM_PREFIXES
-        .iter()
-        .any(|prefix| matches_prefix_boundary(&normalized, prefix))
-        || normalized.split('-').any(|token| token == "llm")
+    // Native libllama LLM families (`cozy-llm`): exact `"llm"` or known native LLM slugs/prefixes
+    // (`qwen3`, `qwen3.5`, `qwen3.6`, `qwen-3*`, `cozy-llm*`, `cozy-llama*`).
+    const LLM_PREFIXES: &[&str] = &["qwen3", "qwen-3", "cozy-llm", "cozy-llama"];
+    if normalized == "llm"
+        || LLM_PREFIXES
+            .iter()
+            .any(|prefix| matches_prefix_boundary(&normalized, prefix))
     {
         return Some(NativeFamily::Llm);
     }
@@ -339,13 +387,6 @@ fn matches_prefix_boundary(slug: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('-'))
 }
 
-fn parse_bool_flag(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
 fn missing_binary_refusal(
     bin_name: &str,
     override_env: &str,
@@ -361,43 +402,91 @@ fn missing_binary_refusal(
     }
 }
 
-/// Locate a native executor binary in priority order:
-/// 1. Explicit override env var (`COZY_NATIVE_RUNTIME_BIN` / `COZY_NATIVE_LLM_BIN`),
+/// Locate and canonicalize a native executor binary in priority order:
+/// 1. Explicit override env var (`COZY_NATIVE_RUNTIME_BIN` / `COZY_NATIVE_LLM_BIN`) — when set,
+///    invalid/empty/non-UTF-8/missing/non-file/non-executable values fail loudly with
+///    `native_executor_config_invalid` (never silently falling back to Python),
 /// 2. Sibling of the current executable,
 /// 3. `~/.cozy/bin/<bin_name>`.
 pub(crate) fn locate_binary(
-    override_path: Option<&Path>,
+    override_env_val: Result<String, VarError>,
     exe_dir: Option<&Path>,
     home_dir: Option<&Path>,
     bin_name: &str,
     override_env: &str,
-) -> Option<PathBuf> {
-    if let Some(explicit) = override_path {
-        if is_executable_file(explicit) {
-            return Some(explicit.to_path_buf());
+) -> Result<Option<PathBuf>, NativeRefusal> {
+    match override_env_val {
+        Err(VarError::NotUnicode(_)) => {
+            return Err(NativeRefusal {
+                code: "native_executor_config_invalid",
+                detail: format!("{override_env} is not valid UTF-8"),
+            });
         }
-        tracing::warn!(
-            "{override_env} points to {}, which is not an executable file",
-            explicit.display()
-        );
-        return None;
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(NativeRefusal {
+                    code: "native_executor_config_invalid",
+                    detail: format!("{override_env} is set but empty"),
+                });
+            }
+            let explicit = Path::new(trimmed);
+            let metadata = fs::metadata(explicit).map_err(|err| NativeRefusal {
+                code: "native_executor_config_invalid",
+                detail: format!(
+                    "{override_env} points to {}, which is not accessible: {err}",
+                    explicit.display()
+                ),
+            })?;
+            if !metadata.is_file() {
+                return Err(NativeRefusal {
+                    code: "native_executor_config_invalid",
+                    detail: format!(
+                        "{override_env} points to {}, which is not a regular file",
+                        explicit.display()
+                    ),
+                });
+            }
+            if !is_executable_file(explicit) {
+                return Err(NativeRefusal {
+                    code: "native_executor_config_invalid",
+                    detail: format!(
+                        "{override_env} points to {}, which is not executable",
+                        explicit.display()
+                    ),
+                });
+            }
+            let canonical = fs::canonicalize(explicit).map_err(|err| NativeRefusal {
+                code: "native_executor_config_invalid",
+                detail: format!(
+                    "{override_env} points to {}, which could not be canonicalized: {err}",
+                    explicit.display()
+                ),
+            })?;
+            return Ok(Some(canonical));
+        }
+        Err(VarError::NotPresent) => {}
     }
 
     if let Some(dir) = exe_dir {
         let sibling = dir.join(bin_name);
         if is_executable_file(&sibling) {
-            return Some(sibling);
+            if let Ok(canonical) = fs::canonicalize(&sibling) {
+                return Ok(Some(canonical));
+            }
         }
     }
 
     if let Some(home) = home_dir {
         let installed = home.join(".cozy").join("bin").join(bin_name);
         if is_executable_file(&installed) {
-            return Some(installed);
+            if let Ok(canonical) = fs::canonicalize(&installed) {
+                return Ok(Some(canonical));
+            }
         }
     }
 
-    None
+    Ok(None)
 }
 
 fn home_directory() -> Option<PathBuf> {
@@ -416,7 +505,8 @@ fn home_directory() -> Option<PathBuf> {
     }
 }
 
-fn is_executable_file(path: &Path) -> bool {
+/// True when `path` exists, is a regular file, and carries execute permission on Unix.
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = fs::metadata(path) else {
         return false;
     };
@@ -452,6 +542,32 @@ mod tests {
     }
 
     #[test]
+    fn spawn_args_matches_strassen_and_llm_cli_contracts() {
+        let socket = Path::new("/tmp/cozy-test/executor.sock");
+        let root = Path::new("/tmp/cozy-test/exec-root");
+
+        let strassen = NativeExecutor::Strassen(PathBuf::from("/usr/local/bin/cozy-runtime"));
+        assert_eq!(
+            strassen.spawn_args(socket, root),
+            vec![
+                OsString::from("--connect"),
+                OsString::from("/tmp/cozy-test/executor.sock"),
+            ]
+        );
+
+        let llm = NativeExecutor::Llm(PathBuf::from("/usr/local/bin/cozy-llm"));
+        assert_eq!(
+            llm.spawn_args(socket, root),
+            vec![
+                OsString::from("--socket"),
+                OsString::from("/tmp/cozy-test/executor.sock"),
+                OsString::from("--root"),
+                OsString::from("/tmp/cozy-test/exec-root"),
+            ]
+        );
+    }
+
+    #[test]
     fn classify_package_matches_flagship_strassen_and_llm_with_boundaries() {
         for pkg in [
             "cozy-creator/flux-2",
@@ -473,14 +589,21 @@ mod tests {
             );
         }
 
+        // Explicitly confirm `qwen-image-2` routes to Strassen and NOT Llm.
+        assert_ne!(
+            classify_package("cozy-creator/qwen-image-2"),
+            Some(NativeFamily::Llm)
+        );
+
         for pkg in [
             "cozy-creator/qwen3",
             "cozy-creator/qwen3-8b",
+            "cozy-creator/qwen3.5",
+            "cozy-creator/qwen3.6",
             "cozy/qwen-3-32b",
             "cozy-creator/llm",
             "cozy/cozy-llm",
-            "org/chat-llm",
-            "org/llm-router",
+            "cozy/cozy-llama",
         ] {
             assert_eq!(
                 classify_package(pkg),
@@ -489,8 +612,14 @@ mod tests {
             );
         }
 
-        // Negative tests: innocent words / unported packages must never match.
+        // Negative tests: helper/tools/eval/unported packages & innocent words must never match.
         for pkg in [
+            "cozy-creator/minimax-h3-tools",
+            "cozy-creator/flux-2-utils",
+            "cozy-creator/flux.3-klein",
+            "cozy-creator/orbit",
+            "acme/llm-eval",
+            "acme/chat-llm",
             "acme/pullman",
             "acme/allman-style",
             "acme/sdxlator",
@@ -510,7 +639,65 @@ mod tests {
     }
 
     #[test]
-    fn locate_binary_priority_override_sibling_then_home_bin() {
+    fn env_parsing_strictly_validates_backend_and_strassen_only() {
+        assert_eq!(
+            parse_backend_env(Err(VarError::NotPresent)).unwrap(),
+            ExecutorBackend::Auto
+        );
+        assert_eq!(
+            parse_backend_env(Ok("".into())).unwrap(),
+            ExecutorBackend::Auto
+        );
+        assert_eq!(
+            parse_backend_env(Ok("AUTO".into())).unwrap(),
+            ExecutorBackend::Auto
+        );
+        assert_eq!(
+            parse_backend_env(Ok("strassen".into())).unwrap(),
+            ExecutorBackend::Strassen
+        );
+        assert_eq!(
+            parse_backend_env(Ok("python".into())).unwrap(),
+            ExecutorBackend::Python
+        );
+        assert_eq!(
+            parse_backend_env(Ok("bogus".into())).unwrap_err().code,
+            "native_executor_config_invalid"
+        );
+        assert_eq!(
+            parse_backend_env(Err(VarError::NotUnicode(OsString::from("bad"))))
+                .unwrap_err()
+                .code,
+            "native_executor_config_invalid"
+        );
+
+        for falsy in ["", "0", "false", "FALSE", "no", "off", "  off "] {
+            assert!(!parse_strassen_only_env(Ok(falsy.into())).unwrap());
+        }
+        assert!(!parse_strassen_only_env(Err(VarError::NotPresent)).unwrap());
+
+        for truthy in ["1", "true", "TRUE", "yes", "on", " 1 "] {
+            assert!(parse_strassen_only_env(Ok(truthy.into())).unwrap());
+        }
+        for invalid in ["2", "maybe", "strassen", "enabled"] {
+            assert_eq!(
+                parse_strassen_only_env(Ok(invalid.into()))
+                    .unwrap_err()
+                    .code,
+                "native_executor_config_invalid",
+                "expected refusal for COZY_STRASSEN_ONLY={invalid:?}"
+            );
+        }
+        assert_eq!(
+            parse_strassen_only_env(Err(VarError::NotUnicode(OsString::from("bad"))))
+                .unwrap_err()
+                .code,
+            "native_executor_config_invalid"
+        );
+    }
+
+    #[test]
+    fn locate_binary_validates_overrides_loudly_and_canonicalizes_paths() {
         let dir = tempfile::tempdir().unwrap();
         let override_bin = dir.path().join("override").join(RUNTIME_BIN_NAME);
         let exe_dir = dir.path().join("exe");
@@ -518,51 +705,142 @@ mod tests {
         let home_dir = dir.path().join("home");
         let home_bin = home_dir.join(".cozy").join("bin").join(RUNTIME_BIN_NAME);
 
-        // Nothing installed -> None.
-        assert_eq!(
-            locate_binary(None, Some(&exe_dir), Some(&home_dir), RUNTIME_BIN_NAME, ENV_RUNTIME_BIN),
-            None
-        );
-
-        // Only ~/.cozy/bin present -> picks ~/.cozy/bin.
-        make_fake_exec(&home_bin);
-        assert_eq!(
-            locate_binary(None, Some(&exe_dir), Some(&home_dir), RUNTIME_BIN_NAME, ENV_RUNTIME_BIN),
-            Some(home_bin.clone())
-        );
-
-        // Sibling of current exe takes precedence over ~/.cozy/bin.
-        make_fake_exec(&sibling_bin);
-        assert_eq!(
-            locate_binary(None, Some(&exe_dir), Some(&home_dir), RUNTIME_BIN_NAME, ENV_RUNTIME_BIN),
-            Some(sibling_bin.clone())
-        );
-
-        // Explicit override takes precedence over sibling & ~/.cozy/bin.
-        make_fake_exec(&override_bin);
+        // Nothing installed -> Ok(None).
         assert_eq!(
             locate_binary(
-                Some(&override_bin),
+                Err(VarError::NotPresent),
                 Some(&exe_dir),
                 Some(&home_dir),
                 RUNTIME_BIN_NAME,
                 ENV_RUNTIME_BIN
-            ),
-            Some(override_bin)
+            )
+            .unwrap(),
+            None
         );
 
-        // Missing explicit override does NOT silently fall through to sibling.
+        // Only ~/.cozy/bin present -> canonicalized ~/.cozy/bin.
+        make_fake_exec(&home_bin);
+        let home_canon = fs::canonicalize(&home_bin).unwrap();
+        assert_eq!(
+            locate_binary(
+                Err(VarError::NotPresent),
+                Some(&exe_dir),
+                Some(&home_dir),
+                RUNTIME_BIN_NAME,
+                ENV_RUNTIME_BIN
+            )
+            .unwrap(),
+            Some(home_canon)
+        );
+
+        // Sibling of current exe takes precedence over ~/.cozy/bin and is canonicalized.
+        make_fake_exec(&sibling_bin);
+        let sibling_canon = fs::canonicalize(&sibling_bin).unwrap();
+        assert_eq!(
+            locate_binary(
+                Err(VarError::NotPresent),
+                Some(&exe_dir),
+                Some(&home_dir),
+                RUNTIME_BIN_NAME,
+                ENV_RUNTIME_BIN
+            )
+            .unwrap(),
+            Some(sibling_canon)
+        );
+
+        // Explicit override takes precedence and canonicalizes non-normalized paths (`..`).
+        make_fake_exec(&override_bin);
+        let override_canon = fs::canonicalize(&override_bin).unwrap();
+        let unnormalized = dir
+            .path()
+            .join("override")
+            .join(".")
+            .join("..")
+            .join("override")
+            .join(RUNTIME_BIN_NAME);
+        let found = locate_binary(
+            Ok(unnormalized.to_string_lossy().into_owned()),
+            Some(&exe_dir),
+            Some(&home_dir),
+            RUNTIME_BIN_NAME,
+            ENV_RUNTIME_BIN,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(found.is_absolute());
+        assert_eq!(found, override_canon);
+
+        // Explicit override errors fail loudly (never silently fall back to sibling or Python).
+        assert_eq!(
+            locate_binary(
+                Ok("   ".into()),
+                Some(&exe_dir),
+                Some(&home_dir),
+                RUNTIME_BIN_NAME,
+                ENV_RUNTIME_BIN
+            )
+            .unwrap_err()
+            .code,
+            "native_executor_config_invalid"
+        );
+        assert_eq!(
+            locate_binary(
+                Err(VarError::NotUnicode(OsString::from("bad"))),
+                Some(&exe_dir),
+                Some(&home_dir),
+                RUNTIME_BIN_NAME,
+                ENV_RUNTIME_BIN
+            )
+            .unwrap_err()
+            .code,
+            "native_executor_config_invalid"
+        );
         let missing = dir.path().join("does-not-exist");
         assert_eq!(
             locate_binary(
-                Some(&missing),
+                Ok(missing.to_string_lossy().into_owned()),
                 Some(&exe_dir),
                 Some(&home_dir),
                 RUNTIME_BIN_NAME,
                 ENV_RUNTIME_BIN
-            ),
-            None
+            )
+            .unwrap_err()
+            .code,
+            "native_executor_config_invalid"
         );
+        // Directory override must be refused loudly.
+        assert_eq!(
+            locate_binary(
+                Ok(exe_dir.to_string_lossy().into_owned()),
+                Some(&exe_dir),
+                Some(&home_dir),
+                RUNTIME_BIN_NAME,
+                ENV_RUNTIME_BIN
+            )
+            .unwrap_err()
+            .code,
+            "native_executor_config_invalid"
+        );
+        // Non-executable regular file override must be refused loudly on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_exec = dir.path().join("not-executable");
+            fs::write(&non_exec, b"hello").unwrap();
+            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                locate_binary(
+                    Ok(non_exec.to_string_lossy().into_owned()),
+                    Some(&exe_dir),
+                    Some(&home_dir),
+                    RUNTIME_BIN_NAME,
+                    ENV_RUNTIME_BIN
+                )
+                .unwrap_err()
+                .code,
+                "native_executor_config_invalid"
+            );
+        }
     }
 
     #[test]
@@ -573,9 +851,9 @@ mod tests {
         // 1. auto with both binaries installed
         let auto_both = NativeDiscovery {
             backend: Ok(ExecutorBackend::Auto),
-            strassen_only: false,
-            runtime_bin: Some(rt.clone()),
-            llm_bin: Some(llm.clone()),
+            strassen_only: Ok(false),
+            runtime_bin: Ok(Some(rt.clone())),
+            llm_bin: Ok(Some(llm.clone())),
         };
         assert_eq!(
             auto_both.select("cozy-creator/flux-2").unwrap(),
@@ -597,9 +875,9 @@ mod tests {
         // 2. auto with no binaries installed -> transparent Python fallback
         let auto_none = NativeDiscovery {
             backend: Ok(ExecutorBackend::Auto),
-            strassen_only: false,
-            runtime_bin: None,
-            llm_bin: None,
+            strassen_only: Ok(false),
+            runtime_bin: Ok(None),
+            llm_bin: Ok(None),
         };
         assert_eq!(
             auto_none.select("cozy-creator/flux-2").unwrap(),
@@ -610,12 +888,30 @@ mod tests {
             ExecutorChoice::Python
         );
 
-        // 3. python mode ignores installed native binaries
+        // 3. auto with invalid explicit override MUST refuse loudly (NEVER silently fall back)
+        let auto_bad_override = NativeDiscovery {
+            backend: Ok(ExecutorBackend::Auto),
+            strassen_only: Ok(false),
+            runtime_bin: Err(NativeRefusal {
+                code: "native_executor_config_invalid",
+                detail: "bad override".into(),
+            }),
+            llm_bin: Ok(None),
+        };
+        assert_eq!(
+            auto_bad_override
+                .select("cozy-creator/flux-2")
+                .unwrap_err()
+                .code,
+            "native_executor_config_invalid"
+        );
+
+        // 4. python mode ignores installed native binaries
         let py_only = NativeDiscovery {
             backend: Ok(ExecutorBackend::Python),
-            strassen_only: false,
-            runtime_bin: Some(rt.clone()),
-            llm_bin: Some(llm.clone()),
+            strassen_only: Ok(false),
+            runtime_bin: Ok(Some(rt.clone())),
+            llm_bin: Ok(Some(llm.clone())),
         };
         assert_eq!(
             py_only.select("cozy-creator/flux-2").unwrap(),
@@ -626,12 +922,12 @@ mod tests {
             ExecutorChoice::Python
         );
 
-        // 4. strassen mode: native when installed, explicit refusal when missing or unsupported
+        // 5. strassen mode: native when installed, explicit refusal when missing or unsupported
         let strassen_missing = NativeDiscovery {
             backend: Ok(ExecutorBackend::Strassen),
-            strassen_only: false,
-            runtime_bin: None,
-            llm_bin: None,
+            strassen_only: Ok(false),
+            runtime_bin: Ok(None),
+            llm_bin: Ok(None),
         };
         assert_eq!(
             strassen_missing.select("cozy-creator/sdxl").unwrap_err().code,
@@ -649,12 +945,12 @@ mod tests {
             "native_executor_unsupported"
         );
 
-        // 5. COZY_STRASSEN_ONLY=1: routes all non-LLM packages to cozy-runtime, refuses Python
+        // 6. COZY_STRASSEN_ONLY=1: routes all non-LLM packages to cozy-runtime, refuses Python
         let strassen_only = NativeDiscovery {
             backend: Ok(ExecutorBackend::Auto),
-            strassen_only: true,
-            runtime_bin: Some(rt.clone()),
-            llm_bin: Some(llm.clone()),
+            strassen_only: Ok(true),
+            runtime_bin: Ok(Some(rt.clone())),
+            llm_bin: Ok(Some(llm.clone())),
         };
         assert_eq!(
             strassen_only.select("acme/custom-dit").unwrap(),
@@ -665,35 +961,321 @@ mod tests {
             ExecutorChoice::Native(NativeExecutor::Llm(llm.clone()))
         );
 
-        // 6. COZY_STRASSEN_ONLY=1 without cozy-runtime refuses loudly (never falls back to uv)
+        // 7. COZY_STRASSEN_ONLY=1 without cozy-runtime refuses loudly (never falls back to uv)
         let strassen_only_missing = NativeDiscovery {
             backend: Ok(ExecutorBackend::Auto),
-            strassen_only: true,
-            runtime_bin: None,
-            llm_bin: None,
+            strassen_only: Ok(true),
+            runtime_bin: Ok(None),
+            llm_bin: Ok(None),
         };
         assert_eq!(
             strassen_only_missing.select("cozy/flux-2").unwrap_err().code,
             "native_executor_missing"
         );
 
-        // 7. COZY_STRASSEN_ONLY=1 + COZY_EXECUTOR_BACKEND=python is an explicit conflict
+        // 8. COZY_STRASSEN_ONLY=1 + COZY_EXECUTOR_BACKEND=python is an explicit conflict
         let conflict = NativeDiscovery {
             backend: Ok(ExecutorBackend::Python),
-            strassen_only: true,
-            runtime_bin: Some(rt),
-            llm_bin: Some(llm),
+            strassen_only: Ok(true),
+            runtime_bin: Ok(Some(rt)),
+            llm_bin: Ok(Some(llm)),
         };
         assert_eq!(
             conflict.select("cozy/flux-2").unwrap_err().code,
             "native_executor_conflict"
         );
 
-        // 8. Invalid backend string refuses cleanly
+        // 9. Invalid COZY_STRASSEN_ONLY value refuses loudly
+        let bad_flag = NativeDiscovery {
+            backend: Ok(ExecutorBackend::Auto),
+            strassen_only: Err(NativeRefusal {
+                code: "native_executor_config_invalid",
+                detail: "invalid bool".into(),
+            }),
+            runtime_bin: Ok(None),
+            llm_bin: Ok(None),
+        };
         assert_eq!(
-            ExecutorBackend::parse("invalid-mode").unwrap_err().code,
+            bad_flag.select("cozy/flux-2").unwrap_err().code,
             "native_executor_config_invalid"
         );
+    }
+
+    #[test]
+    fn native_catalog_and_ipc_protocol_lifecycle_without_uv() {
+        use crate::{catalog::Catalog, published::publish_native_generation};
+        use executor_api::{
+            Binding, Command, Frame, Hello, Invoke, Json, Load, LoadFacts, Metrics, Outcome,
+            PrepareRequest, Release, SEALED_ENV_NAMES, Start, read_frame, write_frame,
+        };
+        use platform::ipc::{LocalListener, LocalStream};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Zero-uv native generation publish + Catalog::resolve (no `env/` dir created).
+        let generations_root = dir.path().join("generations");
+        fs::create_dir_all(&generations_root).unwrap();
+        let fake_runtime = dir.path().join(RUNTIME_BIN_NAME);
+        make_fake_exec(&fake_runtime);
+        let identity = "0123456789abcdef0123456789abcdef";
+        let interface = json!({
+            "application": "flux_2.app:app",
+            "entrypoints": [{
+                "name": "generate",
+                "models": []
+            }]
+        });
+        let native = NativeExecutor::Strassen(fs::canonicalize(&fake_runtime).unwrap());
+        publish_native_generation(
+            &generations_root,
+            identity,
+            "cozy-creator/flux-2",
+            "0.1.0",
+            &interface,
+            "sha256:native-test",
+            &native,
+        )
+        .expect("publish native generation with zero uv");
+
+        assert!(
+            !generations_root.join(identity).join("env").exists(),
+            "native generation must not create a Python venv directory"
+        );
+        let catalog = Catalog::new(&generations_root).unwrap();
+        let held = catalog
+            .resolve(identity)
+            .expect("Catalog::resolve must accept native generation without python");
+        assert!(held.record.is_native());
+        assert_eq!(held.record.native_executor.as_ref(), Some(&native));
+        assert!(held.record.python.as_os_str().is_empty());
+
+        // Catalog::resolve must reject a native generation whose binary is missing or non-executable.
+        let missing_identity = "fedcba9876543210fedcba9876543210";
+        let missing_native = NativeExecutor::Strassen(dir.path().join("absent-cozy-runtime"));
+        publish_native_generation(
+            &generations_root,
+            missing_identity,
+            "cozy-creator/flux-2",
+            "0.1.0",
+            &interface,
+            "sha256:native-missing",
+            &missing_native,
+        )
+        .unwrap();
+        assert!(catalog.resolve(missing_identity).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_exec = dir.path().join("non-exec-runtime");
+            fs::write(&non_exec, b"plain text").unwrap();
+            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+            let non_exec_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            publish_native_generation(
+                &generations_root,
+                non_exec_id,
+                "cozy-creator/flux-2",
+                "0.1.0",
+                &interface,
+                "sha256:native-nonexec",
+                &NativeExecutor::Strassen(non_exec),
+            )
+            .unwrap();
+            assert!(
+                catalog.resolve(non_exec_id).is_err(),
+                "Catalog::resolve must reject non-executable native binary"
+            );
+        }
+
+        // 2. Deterministic in-process `platform::ipc` executor-api round-trip
+        //    (Hello -> Start -> Load -> PrepareRequest -> Invoke -> warm Load reuse -> Release -> EOF).
+        let sock_dir = dir.path().join("ipc");
+        fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = crate::device_executor::socket_path(&sock_dir, "executor").unwrap();
+        let listener = LocalListener::bind(&sock_path).unwrap();
+
+        let worker_sock = sock_path.clone();
+        let worker = std::thread::spawn(move || {
+            let mut stream = LocalStream::connect(&worker_sock).unwrap();
+            let mut loaded = std::collections::BTreeSet::new();
+            while let Some(raw) = read_frame(&mut stream).unwrap() {
+                let cmd = Command::decode(&raw).unwrap();
+                let reply = match cmd {
+                    Command::Hello => {
+                        let sealed: BTreeMap<String, String> = SEALED_ENV_NAMES
+                            .iter()
+                            .map(|&name| (name.to_owned(), String::new()))
+                            .collect();
+                        Some(Frame {
+                            reply: "hello".into(),
+                            ok: true,
+                            hello: Hello {
+                                pid: std::process::id(),
+                                ppid: std::process::id(),
+                                pgid: std::process::id(),
+                                runtime_version: format!("cozy-runtime/{}", env!("CARGO_PKG_VERSION")),
+                                tensorfs_version: tensorfs::VERSION.to_owned(),
+                                sealed,
+                                previews: 1,
+                                releases: 1,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        })
+                    }
+                    Command::Start(_) => Some(Frame {
+                        reply: "start".into(),
+                        ok: true,
+                        quiescent: true,
+                        ..Default::default()
+                    }),
+                    Command::Load(load) => {
+                        let reused = !loaded.insert(load.construction);
+                        Some(Frame {
+                            reply: "load".into(),
+                            ok: true,
+                            reused,
+                            quiescent: true,
+                            facts: Some(LoadFacts::default()),
+                            ..Default::default()
+                        })
+                    }
+                    Command::PrepareRequest(prep) => Some(Frame {
+                        reply: "prepare_request".into(),
+                        ok: true,
+                        request_id: prep.request_id,
+                        ..Default::default()
+                    }),
+                    Command::Invoke(invoke) => Some(Frame {
+                        reply: "invoke".into(),
+                        ok: true,
+                        request_id: invoke.request_id,
+                        quiescent: true,
+                        outcome: Some(Outcome {
+                            terminal: "succeeded".into(),
+                            origin: "runtime".into(),
+                            code: String::new(),
+                            message: String::new(),
+                            traceback: String::new(),
+                        }),
+                        metrics: Some(Metrics::default()),
+                        ..Default::default()
+                    }),
+                    Command::Release(release) => {
+                        for c in release.constructions {
+                            loaded.remove(&c);
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(frame) = reply {
+                    write_frame(&mut stream, &frame).unwrap();
+                }
+            }
+        });
+
+        let own = platform::process::Birth::own()
+            .and_then(|birth| platform::process::Exact::open(&birth))
+            .unwrap()
+            .unwrap();
+        let mut host = listener.accept_unless(&own).unwrap().expect("worker connected");
+
+        let mut exchange = |cmd: &Command| -> Frame {
+            write_frame(&mut host, cmd).unwrap();
+            let raw = read_frame(&mut host).unwrap().expect("reply frame");
+            serde_json::from_slice(&raw).unwrap()
+        };
+
+        let hello = exchange(&Command::Hello);
+        assert!(hello.ok);
+        assert!(hello.hello.runtime_version.starts_with("cozy-runtime/"));
+        assert!(!api::release::on_runtime_minor(&hello.hello.runtime_version));
+
+        let start = exchange(&Command::Start(Start {
+            devices: String::new(),
+            application: held.record.application.clone(),
+            package_interface: PathBuf::new(),
+            sequence_parallel_degree: 1,
+            import_only: false,
+            call_interfaces: vec![],
+            constructions: vec![],
+            memo: None,
+            gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
+            shared: false,
+            display_limit: vec![],
+            display_pace: None,
+            dev: false,
+        }));
+        assert!(start.ok && start.quiescent);
+
+        let load_cmd = Command::Load(Box::new(Load {
+            construction: "c-1".into(),
+            tensorfs: None,
+            actor: String::new(),
+            devices: String::new(),
+            sequence_parallel_degree: 1,
+            models: vec![Binding {
+                model_class: "Flux2Transformer2DModel".into(),
+                snapshot: "synthetic".into(),
+                ..Default::default()
+            }],
+            attention_pin: String::new(),
+        }));
+        let load1 = exchange(&load_cmd);
+        assert!(load1.ok && !load1.reused);
+
+        let prep = exchange(&Command::PrepareRequest(PrepareRequest {
+            request_id: "req-1".into(),
+            construction: "c-1".into(),
+            entrypoint: "generate".into(),
+            payload: Json(json!({ "width": 512, "height": 512, "steps": 4 })),
+            attention_kernel: String::new(),
+            bits: 8,
+            input_metadata: BTreeMap::new(),
+        }));
+        assert!(prep.ok && prep.request_id == "req-1");
+
+        let invoke = exchange(&Command::Invoke(Box::new(Invoke {
+            tensorfs: None,
+            max_output_bytes: 16 << 20,
+            request_id: "req-1".into(),
+            construction: "c-1".into(),
+            entrypoint: "generate".into(),
+            spool: dir.path().to_path_buf(),
+            deadline_s: None,
+            attention_kernel: String::new(),
+            attention_capture: String::new(),
+            bits: 8,
+            inputs: BTreeMap::new(),
+            trees: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            unbound: BTreeMap::new(),
+            weights: BTreeMap::new(),
+            destination: String::new(),
+            actor: String::new(),
+            operation: String::new(),
+            family: String::new(),
+            display_limit: vec![],
+            scratch: None,
+            store: None,
+        })));
+        assert!(invoke.ok && invoke.quiescent);
+
+        let load2 = exchange(&load_cmd);
+        assert!(load2.ok && load2.reused);
+
+        write_frame(
+            &mut host,
+            &Command::Release(Release {
+                constructions: vec!["c-1".into()],
+            }),
+        )
+        .unwrap();
+        let _ = host.shutdown(std::net::Shutdown::Both);
+        drop(host);
+        worker.join().unwrap();
     }
 
     fn align_chunk(offset: u64) -> u64 {
@@ -704,7 +1286,9 @@ mod tests {
     /// Minimal structurally valid 1-double + 1-single `Flux2Transformer2DModel` `.cozytensors`
     /// header (29 tensors, CPU-only, zero GPU weights needed on disk).
     fn synthetic_flux2_cozytensors() -> Vec<u8> {
-        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef, Tensor};
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef, Tensor,
+        };
 
         let d: u64 = 256;
         let h: u64 = 128;
@@ -782,77 +1366,33 @@ mod tests {
         header.to_cbor().unwrap()
     }
 
-    /// Locate an already-built `cozy-runtime` binary in the current Cargo target profile, or build
-    /// it once (CPU-only, `-j 1`, `--locked`) so the real-binary IPC test always runs against the
-    /// real `cozy-runtime` executable.
-    fn resolve_or_build_cozy_runtime() -> PathBuf {
-        if let Some(explicit) = env::var_os(ENV_RUNTIME_BIN)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .filter(|p| is_executable_file(p))
-        {
-            return explicit;
+    /// Locate a pre-built `cozy-runtime` binary from `COZY_NATIVE_RUNTIME_BIN` or the sibling
+    /// Cargo target profile directory (never shells out to `cargo build` inside a unit test).
+    fn find_prebuilt_cozy_runtime() -> PathBuf {
+        if let Ok(explicit) = env::var(ENV_RUNTIME_BIN) {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() && is_executable_file(Path::new(trimmed)) {
+                return fs::canonicalize(trimmed).expect("canonicalize COZY_NATIVE_RUNTIME_BIN");
+            }
         }
-
         let current = env::current_exe().expect("current_exe");
-        // Test binaries live in `<target>/<profile>/deps/tensord-<hash>`; workspace binaries live
-        // one directory up at `<target>/<profile>/cozy-runtime`.
         if let Some(profile_dir) = current.parent().and_then(Path::parent) {
             let candidate = profile_dir.join(RUNTIME_BIN_NAME);
             if is_executable_file(&candidate) {
-                return candidate;
+                return fs::canonicalize(&candidate).expect("canonicalize sibling cozy-runtime");
             }
         }
-
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .expect("workspace root");
-        let target_dir = current
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .expect("cargo target dir");
-        let is_release = current
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            .is_some_and(|name| name == "release");
-
-        let mut cmd = std::process::Command::new(
-            env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
+        panic!(
+            "pre-built `{RUNTIME_BIN_NAME}` binary not found; build it first (`cargo build -p cozy-runtime --bin cozy-runtime`) \
+             or set `{ENV_RUNTIME_BIN}` before running this `--ignored` integration test"
         );
-        cmd.current_dir(workspace_root)
-            .env("CUDA_VISIBLE_DEVICES", "")
-            .args([
-                "build",
-                "--locked",
-                "-j",
-                "1",
-                "-p",
-                "cozy-runtime",
-                "--bin",
-                "cozy-runtime",
-                "--target-dir",
-            ])
-            .arg(target_dir);
-        if is_release {
-            cmd.arg("--release");
-        }
-        let status = cmd.status().expect("invoke cargo build for cozy-runtime");
-        assert!(status.success(), "cargo build -p cozy-runtime failed: {status}");
-
-        let profile = if is_release { "release" } else { "debug" };
-        let built = target_dir.join(profile).join(RUNTIME_BIN_NAME);
-        assert!(
-            is_executable_file(&built),
-            "built cozy-runtime missing at {}",
-            built.display()
-        );
-        built
     }
 
+    /// End-to-end test spawning the REAL `cozy-runtime` binary via `DeviceExecutor::spawn_owned`.
+    /// Run explicitly after building `cozy-runtime`:
+    /// `cargo build --locked -p cozy-runtime --bin cozy-runtime && cargo test --locked -p tensord -- --ignored real_cozy_runtime`
     #[test]
+    #[ignore = "requires pre-built cozy-runtime binary; run with --ignored after `cargo build -p cozy-runtime --bin cozy-runtime`"]
     fn real_cozy_runtime_zero_uv_ipc_lifecycle_and_native_catalog() {
         use crate::{
             catalog::Catalog,
@@ -867,10 +1407,9 @@ mod tests {
         use executor_api::{Json, Release};
         use serde_json::json;
 
-        let runtime_bin = resolve_or_build_cozy_runtime();
+        let runtime_bin = find_prebuilt_cozy_runtime();
         let dir = tempfile::tempdir().unwrap();
 
-        // 1. Zero-uv native generation publish + Catalog::resolve (no `env/bin/python` created!).
         let generations_root = dir.path().join("generations");
         fs::create_dir_all(&generations_root).unwrap();
         let identity = "0123456789abcdef0123456789abcdef";
@@ -881,7 +1420,7 @@ mod tests {
                 "models": []
             }]
         });
-        let native = NativeExecutor::Strassen(runtime_bin.clone());
+        let native = NativeExecutor::Strassen(runtime_bin);
         publish_native_generation(
             &generations_root,
             identity,
@@ -893,21 +1432,11 @@ mod tests {
         )
         .expect("publish native generation with zero uv");
 
-        assert!(
-            !generations_root.join(identity).join("env").exists(),
-            "native generation must not create a Python venv directory"
-        );
         let catalog = Catalog::new(&generations_root).unwrap();
         let held = catalog
             .resolve(identity)
             .expect("Catalog::resolve must accept native generation without python");
-        assert!(held.record.is_native());
-        assert_eq!(held.record.native_executor.as_ref(), Some(&native));
-        assert!(held.record.python.as_os_str().is_empty());
 
-        // 2. Spawn the REAL `cozy-runtime` binary over `platform::ipc` via `DeviceExecutor::spawn_owned`
-        //    and drive the exact TensorD executor-api lifecycle:
-        //    Hello (with SEALED_ENV_NAMES) -> Start -> Load -> PrepareRequest -> Invoke -> Release -> Shutdown.
         let seal_root = dir.path().join("seal");
         let exec_root = dir.path().join("exec");
         let socket = crate::device_executor::socket_path(&exec_root, "executor").unwrap();
@@ -938,11 +1467,7 @@ mod tests {
         })
         .expect("spawn real cozy-runtime and complete Hello + SEALED_ENV_NAMES verification");
         assert!(saw_birth);
-        assert!(
-            executor.hello.runtime_version.starts_with("cozy-runtime/"),
-            "unexpected runtime_version: {}",
-            executor.hello.runtime_version
-        );
+        assert!(executor.hello.runtime_version.starts_with("cozy-runtime/"));
         assert_eq!(executor.hello.releases, 1);
         assert_eq!(executor.hello.previews, 1);
 
@@ -970,31 +1495,24 @@ mod tests {
                 &mut Baseline,
             )
             .expect("Start command");
-        assert!(start.ok, "Start failed: {} {}", start.code, start.detail);
-        assert!(start.quiescent);
+        assert!(start.ok && start.quiescent);
 
         // Load
-        let load = executor
-            .command(
-                &Command::Load(Box::new(Load {
-                    construction: "c-native-1".into(),
-                    tensorfs: None,
-                    actor: String::new(),
-                    devices: String::new(),
-                    sequence_parallel_degree: 1,
-                    models: vec![Binding {
-                        model_class: "Flux2Transformer2DModel".into(),
-                        snapshot: header_path.to_string_lossy().into_owned(),
-                        ..Default::default()
-                    }],
-                    attention_pin: String::new(),
-                })),
-                &mut Baseline,
-            )
-            .expect("Load command");
-        assert!(load.ok, "Load failed: {} {}", load.code, load.detail);
-        assert!(load.quiescent);
-        assert!(load.facts.is_some());
+        let load_cmd = Command::Load(Box::new(Load {
+            construction: "c-native-1".into(),
+            tensorfs: None,
+            actor: String::new(),
+            devices: String::new(),
+            sequence_parallel_degree: 1,
+            models: vec![Binding {
+                model_class: "Flux2Transformer2DModel".into(),
+                snapshot: header_path.to_string_lossy().into_owned(),
+                ..Default::default()
+            }],
+            attention_pin: String::new(),
+        }));
+        let load = executor.command(&load_cmd, &mut Baseline).expect("Load command");
+        assert!(load.ok && !load.reused && load.quiescent && load.facts.is_some());
 
         // PrepareRequest
         let prep = executor
@@ -1011,10 +1529,9 @@ mod tests {
                 &mut Baseline,
             )
             .expect("PrepareRequest command");
-        assert!(prep.ok, "PrepareRequest failed: {} {}", prep.code, prep.detail);
-        assert_eq!(prep.request_id, "req-native-1");
+        assert!(prep.ok && prep.request_id == "req-native-1");
 
-        // Invoke (CPU-only build returns structured `cuda_kernels_unavailable` Outcome + Metrics)
+        // Invoke
         let invoke = executor
             .command(
                 &Command::Invoke(Box::new(Invoke {
@@ -1044,59 +1561,22 @@ mod tests {
                 &mut Baseline,
             )
             .expect("Invoke command");
-        assert!(invoke.ok, "Invoke frame error: {} {}", invoke.code, invoke.detail);
-        assert_eq!(invoke.request_id, "req-native-1");
-        assert!(invoke.quiescent);
+        assert!(invoke.ok && invoke.quiescent && invoke.request_id == "req-native-1");
         let outcome = invoke.outcome.expect("Invoke must return typed Outcome");
         assert_eq!(outcome.terminal, "refused");
         assert_eq!(outcome.code, "cuda_kernels_unavailable");
         assert!(invoke.metrics.is_some());
 
-        // Persistent warm reuse: a second Load of the same construction reports `reused == true`
-        // without respawning the process, and a subsequent Invoke succeeds cleanly on the same worker.
+        // Persistent warm reuse across Load calls
         let warm_load = executor
-            .command(
-                &Command::Load(Box::new(Load {
-                    construction: "c-native-1".into(),
-                    tensorfs: None,
-                    actor: String::new(),
-                    devices: String::new(),
-                    sequence_parallel_degree: 1,
-                    models: vec![Binding {
-                        model_class: "Flux2Transformer2DModel".into(),
-                        snapshot: header_path.to_string_lossy().into_owned(),
-                        ..Default::default()
-                    }],
-                    attention_pin: String::new(),
-                })),
-                &mut Baseline,
-            )
+            .command(&load_cmd, &mut Baseline)
             .expect("warm Load command");
-        assert!(warm_load.ok);
-        assert!(warm_load.reused, "second Load on warm native worker must reuse construction");
+        assert!(warm_load.ok && warm_load.reused);
 
-        // Release (out-of-band) + clean Shutdown via terminate()
+        // Release + clean Shutdown
         assert!(executor.line().send(&Command::Release(Release {
             constructions: vec!["c-native-1".into()],
         })));
         let _ended = executor.terminate().expect("clean native executor shutdown");
-
-        // Catalog::resolve must reject a native generation whose binary is absent.
-        let missing_identity = "fedcba9876543210fedcba9876543210";
-        let missing_native = NativeExecutor::Strassen(dir.path().join("absent-cozy-runtime"));
-        publish_native_generation(
-            &generations_root,
-            missing_identity,
-            "cozy-creator/flux-2",
-            "0.1.0",
-            &interface,
-            "sha256:native-missing",
-            &missing_native,
-        )
-        .expect("publish native generation pointing to absent binary");
-        assert!(
-            catalog.resolve(missing_identity).is_err(),
-            "Catalog::resolve must fail when native executor binary does not exist"
-        );
     }
 }

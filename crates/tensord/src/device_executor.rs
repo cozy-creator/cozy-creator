@@ -878,8 +878,7 @@ impl DeviceExecutor {
         let mut command = if let Some(native) = &config.native {
             let mut command = crate::launch_identity::native_command(native.binary())?;
             command
-                .arg("--connect")
-                .arg(&config.socket)
+                .args(native.spawn_args(&config.socket, &config.root))
                 .env_clear()
                 .envs(&environment)
                 .envs(scope.as_deref().and_then(platform::contain::Scope::environment))

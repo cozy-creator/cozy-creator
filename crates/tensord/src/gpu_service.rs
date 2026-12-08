@@ -4062,7 +4062,7 @@ impl Pool {
                     true => "the package",
                     false => held.record.package.as_str(),
                 };
-                let stage = match (forks, crate::import_pages::recorded(&held)) {
+                let stage = match (held.record.is_native() || forks, crate::import_pages::recorded(&held)) {
                     (true, _) => "starting the executor".to_owned(),
                     (false, 0) => format!("importing {package}"),
                     (false, pages) => format!("importing {package} ({:.1} GB of its files)", pages as f64 / 1e9),
@@ -4093,7 +4093,10 @@ impl Pool {
         *disposition = Disposition::Unknown(executor_births(&session.executor.birth, &session.followers));
         // A project's call keeps its files in its project only on a Runtime with per-call scratch (cl-1055): on an older one they'd land
         // in this executor's own folders, so it doesn't start. Calcifer moves the machine first; this is for what got past that.
-        if private.is_some() && !api::release::on_runtime_minor(&session.executor.hello.runtime_version) {
+        if private.is_some()
+            && !held.record.is_native()
+            && !api::release::on_runtime_minor(&session.executor.hello.runtime_version)
+        {
             let said = format!("this machine's Runtime {} can't keep a project's files in the project: `cozy machine update local` moves it",
                 session.executor.hello.runtime_version);
             if let Some(cancel) = cancellation.lock().unwrap().as_ref() { cancel.disable(); }
