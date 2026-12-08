@@ -144,6 +144,15 @@ struct HeldLocks {
     _store_claim: std::fs::File,
 }
 
+impl Drop for HeldLocks {
+    fn drop(&mut self) {
+        // Explicitly unlock before closing so a concurrent `fork()` before `execve()` in the
+        // same process cannot retain `flock(2)` on an inherited open file description.
+        let _ = self._owner.unlock();
+        let _ = self._store_claim.unlock();
+    }
+}
+
 /// Owns a live in-process local engine instance inside Calcifer: its root/store locks,
 /// execution service and executor pool, optional WebRTC/remote listeners, and idle lifecycle
 /// thread. Calling [`Self::shutdown`] (or dropping the last `Arc`) stops everything cleanly
