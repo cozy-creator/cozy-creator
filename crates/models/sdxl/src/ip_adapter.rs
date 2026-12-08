@@ -96,21 +96,31 @@ fn apply_vision_activation(
     }
 }
 
-/// Allocate a zero-filled scratch tensor (`BF16` or `F32`) in `ctx`.
+/// Allocate a zero-filled scratch tensor (`BF16` or `F32`) in `ctx` without persistent allocation churn.
 fn alloc_zero_tensor(
     ctx: &StepCtx,
     shape: impl strassen::v1::tensor::IntoShape,
     dtype: DType,
 ) -> strassen::Result<Tensor> {
     let shape = shape.into_shape()?;
-    let numel: usize = shape.as_slice().iter().product();
-    match dtype {
-        DType::Bf16 => ctx.from_host_bf16(&vec![0u8; numel * 2], shape),
-        DType::F32 => ctx.from_host_f32(&vec![0.0f32; numel], shape),
-        other => Err(strassen::Error::Unsupported(format!(
-            "IP-Adapter zero tensor requires BF16 or F32, got {other}"
-        ))),
-    }
+    let numel = shape.numel()?;
+    let mut dst = ctx.alloc(shape, dtype)?;
+    let host = match dtype {
+        DType::Bf16 => {
+            let byte_len = numel.checked_mul(2).ok_or_else(|| {
+                strassen::Error::Config("IP-Adapter zero BF16 buffer byte length overflow".into())
+            })?;
+            Tensor::from_host_bf16(&vec![0u8; byte_len], shape)?
+        }
+        DType::F32 => Tensor::from_host_f32(&vec![0.0f32; numel], shape)?,
+        other => {
+            return Err(strassen::Error::Unsupported(format!(
+                "IP-Adapter zero tensor requires BF16 or F32, got {other}"
+            )));
+        }
+    };
+    nn::copy_into(ctx, &host, &mut dst)?;
+    Ok(dst)
 }
 
 /// Reject FaceID / FaceID-PlusV2 / FaceLoRA adapter keys or class names loudly with
@@ -385,7 +395,8 @@ impl ClipVisionConfig {
             }
         }
 
-        let get_usize = |k: &str| json.get(k).and_then(Value::as_u64).map(|v| v as usize);
+        let vision_json = json.get("vision_config").unwrap_or(&json);
+        let get_usize = |k: &str| vision_json.get(k).and_then(Value::as_u64).map(|v| v as usize);
         if let Some(v) = get_usize("image_size") {
             cfg.image_size = v;
         }
@@ -410,10 +421,10 @@ impl ClipVisionConfig {
         if let Some(v) = get_usize("projection_dim") {
             cfg.projection_dim = v;
         }
-        if let Some(v) = json.get("layer_norm_eps").and_then(Value::as_f64) {
+        if let Some(v) = vision_json.get("layer_norm_eps").and_then(Value::as_f64) {
             cfg.layer_norm_eps = v as f32;
         }
-        if let Some(act) = json.get("hidden_act").and_then(Value::as_str) {
+        if let Some(act) = vision_json.get("hidden_act").and_then(Value::as_str) {
             cfg.activation = match act.trim().to_ascii_lowercase().as_str() {
                 "quick_gelu" => ClipActivation::QuickGelu,
                 "gelu" | "gelu_new" => ClipActivation::GeluErf,
@@ -492,10 +503,15 @@ impl ClipVisionConfig {
 /// Quick structural check identifying a LAION OpenCLIP ViT-H/14 vision encoder component.
 pub fn looks_like_clip_vision_vit_h(component: &Component) -> bool {
     let has = |k: &str| component.tensors.iter().any(|t| t.key == k);
+    let has_vit_h_patch = component.tensors.iter().any(|t| {
+        t.key == "vision_model.embeddings.patch_embedding.weight"
+            && t.shape.as_slice() == [1280, 3, 14, 14]
+    });
     has("vision_model.embeddings.class_embedding")
-        && has("vision_model.embeddings.patch_embedding.weight")
+        && has_vit_h_patch
         && has("vision_model.pre_layrnorm.weight")
         && has("vision_model.encoder.layers.31.mlp.fc2.weight")
+        && !has("vision_model.encoder.layers.32.mlp.fc2.weight")
 }
 
 /// Patch + class + positional embedding block for `CLIPVisionModel` (`3` tensors).
@@ -804,7 +820,25 @@ impl ClipVisionEncoder {
                 pixel_values.shape()
             )));
         }
-        let n = pixel_values.dim(0)?;
+        let (n, c, h, w) = (
+            pixel_values.dim(0)?,
+            pixel_values.dim(1)?,
+            pixel_values.dim(2)?,
+            pixel_values.dim(3)?,
+        );
+        if n == 0
+            || c != self.config.num_channels
+            || h != self.config.image_size
+            || w != self.config.image_size
+        {
+            return Err(strassen::Error::Config(format!(
+                "ClipVisionEncoder::forward pixel_values shape {:?} != expected [N>=1, {}, {}, {}]",
+                pixel_values.shape(),
+                self.config.num_channels,
+                self.config.image_size,
+                self.config.image_size
+            )));
+        }
         let num_tokens = self.config.num_tokens();
         let hidden = self.config.hidden_size;
         let dtype = pixel_values.dtype();
@@ -1647,6 +1681,59 @@ impl IpAdapterScale {
             Self::PerSite(scales) => scales.get(site_ordinal).copied().unwrap_or(0.0),
         }
     }
+
+    /// Deterministic 64-bit fingerprint of this scale schedule for [`strassen::v1::graph::StepGraph`]
+    /// geometry keying.
+    ///
+    /// Canonicalizes `-0.0` to `+0.0` and omits zero-valued `PerStage` entries so equivalent
+    /// schedules share a single fingerprint while any active scale or stage/site change triggers
+    /// `StepGraph` invalidation.
+    pub fn fingerprint(&self) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0100_0000_01b3;
+        let mix_u64 = |mut h: u64, v: u64| -> u64 {
+            for b in v.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+            h
+        };
+        let norm_bits = |s: f32| -> u32 {
+            if s == 0.0 {
+                0.0f32.to_bits()
+            } else {
+                s.to_bits()
+            }
+        };
+        if self.is_all_zero() {
+            return 0;
+        }
+        let mut h = FNV_OFFSET;
+        match self {
+            Self::Uniform(s) => {
+                h = mix_u64(h, 1);
+                h = mix_u64(h, u64::from(norm_bits(*s)));
+            }
+            Self::PerStage(map) => {
+                h = mix_u64(h, 2);
+                for (&stage, &s) in map {
+                    if s == 0.0 {
+                        continue;
+                    }
+                    h = mix_u64(h, stage_index(stage) as u64);
+                    h = mix_u64(h, u64::from(norm_bits(s)));
+                }
+            }
+            Self::PerSite(scales) => {
+                h = mix_u64(h, 3);
+                h = mix_u64(h, scales.len() as u64);
+                for &s in scales {
+                    h = mix_u64(h, u64::from(norm_bits(s)));
+                }
+            }
+        }
+        h
+    }
 }
 
 /// One cross-attention IP-Adapter projection site (`to_k_ip` + `to_v_ip`, no bias).
@@ -2124,9 +2211,29 @@ mod tests {
         );
 
         // Verify Component inference & structural detector
-        let comp = make_component("CLIPVisionModelWithProjection", expected_hf);
+        let comp = make_component("CLIPVisionModelWithProjection", expected_hf.clone());
         assert!(looks_like_clip_vision_vit_h(&comp));
         assert_eq!(ClipVisionConfig::from_component(&comp).unwrap(), cfg);
+
+        // Tightened detector rejects deeper (>32 layer) towers and non-ViT-H patch shapes.
+        let mut deeper = expected_hf.clone();
+        deeper.insert(
+            "vision_model.encoder.layers.32.mlp.fc2.weight".into(),
+            vec![1280, 5120],
+        );
+        assert!(!looks_like_clip_vision_vit_h(&make_component(
+            "CLIPVisionModelWithProjection",
+            deeper
+        )));
+        let mut wrong_patch = expected_hf;
+        wrong_patch.insert(
+            "vision_model.embeddings.patch_embedding.weight".into(),
+            vec![1664, 3, 14, 14],
+        );
+        assert!(!looks_like_clip_vision_vit_h(&make_component(
+            "CLIPVisionModelWithProjection",
+            wrong_patch
+        )));
     }
 
     #[test]
@@ -2707,5 +2814,101 @@ mod tests {
                 .validate_for_unet(&cfg, 2),
             Err(strassen::Error::Config(_))
         ));
+    }
+
+    #[test]
+    fn ip_adapter_scale_change_invalidates_step_graph_and_canonicalizes_fingerprint() {
+        // 1. Fingerprint canonicalization (-0.0 -> +0.0, zero PerStage entries skipped)
+        assert_eq!(
+            IpAdapterScale::uniform(-0.0).fingerprint(),
+            IpAdapterScale::uniform(0.0).fingerprint()
+        );
+        assert_eq!(IpAdapterScale::uniform(0.0).fingerprint(), 0);
+        let mut style_with_zero = BTreeMap::new();
+        style_with_zero.insert(SdxlStageKind::Up0Stage1, 1.0);
+        style_with_zero.insert(SdxlStageKind::Down1Stage0, -0.0);
+        assert_eq!(
+            IpAdapterScale::per_stage(style_with_zero).fingerprint(),
+            IpAdapterScale::style_only(1.0).fingerprint()
+        );
+        assert_ne!(
+            IpAdapterScale::uniform(0.8).fingerprint(),
+            IpAdapterScale::uniform(0.3).fingerprint()
+        );
+        assert_ne!(
+            IpAdapterScale::style_only(1.0).fingerprint(),
+            IpAdapterScale::layout_only(1.0).fingerprint()
+        );
+
+        // 2. Live StepGraph invalidation regression test across scalar change & recipe switch
+        let cfg = mini_sdxl_config();
+        let engine = Engine::cpu(SmArch::Sm89);
+        let mut unet = SdxlUnet::load(
+            cfg.clone(),
+            &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 42),
+        )
+        .unwrap();
+        let ip_weights = IpAdapterAttnWeights::load(
+            cfg.clone(),
+            &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 99),
+        )
+        .unwrap();
+        let mut ctx = StepCtx::with_engine(engine, 512 * 1024).unwrap();
+        let mut state = SdxlStepState::allocate(&ctx, &cfg, 2, 4, 4, 3).unwrap();
+        ctx.upload_f32_as_bf16_into(&mut state.prompt_embeds, &deterministic_f32_vec(2, 2 * 3 * 8, 0.2))
+            .unwrap();
+        ctx.upload_f32_as_bf16_into(&mut state.add_emb_in, &deterministic_f32_vec(3, 2 * 20, 0.1))
+            .unwrap();
+
+        let mut sample = ctx
+            .alloc_persistent([2, 4, 4, 4], DType::Bf16)
+            .unwrap()
+            .with_layout(Layout::Nchw);
+        ctx.upload_f32_as_bf16_into(&mut sample, &deterministic_f32_vec(1, 2 * 4 * 4 * 4, 0.4))
+            .unwrap();
+        let mut ip_tokens = ctx.alloc_persistent([2, 6, 8], DType::Bf16).unwrap();
+        ctx.upload_f32_as_bf16_into(&mut ip_tokens, &deterministic_f32_vec(8, 2 * 6 * 8, 0.2))
+            .unwrap();
+
+        let mut graph = StepGraph::new(true);
+        let steer_08 = IpAdapterSteering::new(&ip_weights, &ip_tokens, IpAdapterScale::uniform(0.8));
+        // Warmup + capture + replay at Uniform(0.8) -> 0 invalidations
+        for _ in 0..3 {
+            ctx.begin_step();
+            unet.forward_with_ip_adapter(&mut ctx, &mut state, Some(&mut graph), &sample, 500.0, Some(&steer_08))
+                .unwrap();
+        }
+        assert_eq!(graph.stats().invalidations, 0);
+        assert_eq!(graph.stats().replays, 13);
+
+        // Changing Uniform(0.8) -> Uniform(0.3) MUST invalidate the captured StepGraph!
+        let steer_03 = IpAdapterSteering::new(&ip_weights, &ip_tokens, IpAdapterScale::uniform(0.3));
+        ctx.begin_step();
+        unet.forward_with_ip_adapter(&mut ctx, &mut state, Some(&mut graph), &sample, 500.0, Some(&steer_03))
+            .unwrap();
+        let inv_after_scalar = graph.stats().invalidations;
+        assert!(
+            inv_after_scalar > 0,
+            "changing Uniform(0.8) -> Uniform(0.3) must invalidate StepGraph"
+        );
+
+        // Re-capture at style_only(1.0), then switch to layout_only(1.0) -> MUST invalidate again!
+        let steer_style =
+            IpAdapterSteering::new(&ip_weights, &ip_tokens, IpAdapterScale::style_only(1.0));
+        for _ in 0..2 {
+            ctx.begin_step();
+            unet.forward_with_ip_adapter(&mut ctx, &mut state, Some(&mut graph), &sample, 500.0, Some(&steer_style))
+                .unwrap();
+        }
+        let inv_before_recipe_switch = graph.stats().invalidations;
+        let steer_layout =
+            IpAdapterSteering::new(&ip_weights, &ip_tokens, IpAdapterScale::layout_only(1.0));
+        ctx.begin_step();
+        unet.forward_with_ip_adapter(&mut ctx, &mut state, Some(&mut graph), &sample, 500.0, Some(&steer_layout))
+            .unwrap();
+        assert!(
+            graph.stats().invalidations > inv_before_recipe_switch,
+            "switching style_only(1.0) -> layout_only(1.0) must invalidate StepGraph"
+        );
     }
 }

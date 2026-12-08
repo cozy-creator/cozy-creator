@@ -976,6 +976,10 @@ impl SdxlUnet {
     /// Run the SDXL UNet forward pass with optional [`IpAdapterSteering`] across all 70 `attn2`
     /// cross-attention sites. When `ip_adapter` is `None` or all site scales are `0.0`, execution
     /// is bit-exact identical to [`Self::forward`].
+    ///
+    /// Note: passing `graphs: Some(&mut StepGraph)` together with `ip_adapter: Some(_)` requires
+    /// `ip_adapter.image_tokens` to occupy a deterministic virtual address across captured/replayed
+    /// steps (e.g. a persistent buffer or identical scratch-arena offset).
     pub fn forward_with_ip_adapter(
         &mut self,
         ctx: &mut StepCtx,
@@ -990,6 +994,11 @@ impl SdxlUnet {
 
     /// Run the SDXL UNet forward pass with optional [`ControlNetResiduals`] and/or
     /// [`IpAdapterSteering`], returning raw noise prediction `[batch, out_channels, h0, w0]`.
+    ///
+    /// Note: passing `graphs: Some(&mut StepGraph)` together with `residuals: Some(_)` and/or
+    /// `ip_adapter: Some(_)` requires the residual buffers in `residuals` and
+    /// `ip_adapter.image_tokens` to occupy deterministic virtual addresses across
+    /// captured/replayed steps (e.g. persistent buffers or identical scratch-arena offsets).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_with_conditioning(
         &mut self,
@@ -1095,6 +1104,14 @@ impl SdxlUnet {
     }
 
     /// Execute one complete SDXL denoising step with optional [`IpAdapterSteering`].
+    ///
+    /// Unlike [`Self::denoise_step`], this does not call `ctx.begin_step()` so caller-allocated
+    /// scratch-backed `ip_adapter.image_tokens` remain live throughout the step; all UNet
+    /// intermediates are reclaimed via lexical `ctx.scope` frames.
+    ///
+    /// Note: passing `graphs: Some(&mut StepGraph)` together with `ip_adapter: Some(_)` requires
+    /// `ip_adapter.image_tokens` to occupy a deterministic virtual address across captured/replayed
+    /// steps (e.g. a persistent buffer or identical scratch-arena offset).
     #[allow(clippy::too_many_arguments)]
     pub fn denoise_step_with_ip_adapter(
         &mut self,
@@ -1122,6 +1139,15 @@ impl SdxlUnet {
 
     /// Execute one complete SDXL denoising step with optional [`ControlNetResiduals`] and/or
     /// [`IpAdapterSteering`].
+    ///
+    /// Unlike [`Self::denoise_step`], this does not call `ctx.begin_step()` so caller-allocated
+    /// scratch-backed `residuals` and `ip_adapter.image_tokens` remain live throughout the step;
+    /// all UNet intermediates are reclaimed via lexical `ctx.scope` frames.
+    ///
+    /// Note: passing `graphs: Some(&mut StepGraph)` together with `residuals: Some(_)` and/or
+    /// `ip_adapter: Some(_)` requires the residual buffers in `residuals` and
+    /// `ip_adapter.image_tokens` to occupy deterministic virtual addresses across
+    /// captured/replayed steps (e.g. persistent buffers or identical scratch-arena offsets).
     #[allow(clippy::too_many_arguments)]
     pub fn denoise_step_with_conditioning(
         &mut self,
@@ -1201,6 +1227,9 @@ impl SdxlUnet {
         let (h1, w1) = ((h0 / 2).max(1), (w0 / 2).max(1));
         let (h2, w2) = ((h1 / 2).max(1), (w1 / 2).max(1));
         let ip_len_geom = validated_ip.as_ref().map_or(0, |(_, _, l)| *l);
+        let ip_scale_fp = validated_ip
+            .as_ref()
+            .map_or(0u64, |(ip, _, _)| ip.scale.fingerprint());
         let geom = geometry_hash(&[
             b,
             h0,
@@ -1212,6 +1241,8 @@ impl SdxlUnet {
             usize::from(residuals.is_some()),
             usize::from(validated_ip.is_some()),
             ip_len_geom,
+            (ip_scale_fp & 0xffff_ffff) as usize,
+            (ip_scale_fp >> 32) as usize,
         ]);
 
         // 1. Pinned prefix: time_embedding, add_embedding, conv_in -> cur_a + skip[0].
