@@ -293,6 +293,10 @@ impl CheckpointSpec {
     }
 }
 
+fn default_bf16_lane() -> QuantLane {
+    QuantLane::Bf16
+}
+
 /// One declared weight entry emitted by [`WeightLoader`] (Single Source of Truth).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectedWeight {
@@ -305,6 +309,8 @@ pub struct ExpectedWeight {
     pub sub_phase: Option<String>,
     pub logical_bytes: u64,
     pub lora_target: Option<String>,
+    #[serde(default = "default_bf16_lane")]
+    pub lane: QuantLane,
 }
 
 /// One logical weight group (either pinned shared or one streamed block) emitted by
@@ -374,6 +380,26 @@ impl WeightManifest {
     /// Total logical bytes across every declared weight.
     pub fn total_logical_bytes(&self) -> u64 {
         self.weights.iter().map(|w| w.logical_bytes).sum()
+    }
+
+    /// Dominant execution [`QuantLane`] across quantizable weights (by logical byte share),
+    /// defaulting to [`QuantLane::Bf16`] when no quantized lane is active.
+    pub fn dominant_lane(&self) -> QuantLane {
+        let mut counts: BTreeMap<QuantLane, u64> = BTreeMap::new();
+        for w in &self.weights {
+            if !w.quantizable {
+                continue;
+            }
+            *counts.entry(w.lane).or_insert(0) = counts
+                .get(&w.lane)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(w.logical_bytes);
+        }
+        counts
+            .into_iter()
+            .max_by_key(|&(_, bytes)| bytes)
+            .map_or(QuantLane::Bf16, |(lane, _)| lane)
     }
 }
 
@@ -472,6 +498,20 @@ impl<M> PinnedModule<M> {
             return Ok(Some(reg.acquire_pin(cuda.compute_stream())?));
         }
         Ok(None)
+    }
+
+    /// Execute `f(&self)` with the pinned shared weight region guaranteed resident on GPU
+    /// (acquires and fences the VMM pin on CUDA; zero-cost direct call on CPU).
+    pub fn with_pinned<R>(&self, ctx: &StepCtx, f: impl FnOnce(&M) -> Result<R>) -> Result<R> {
+        #[cfg(feature = "cuda")]
+        let _pin = if ctx.engine().is_cuda() {
+            self.acquire_pin(ctx)?
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cuda"))]
+        let _ = ctx;
+        f(&self.inner)
     }
 }
 
@@ -1029,6 +1069,7 @@ impl WeightLoader {
             sub_phase: sub_phase_name.clone(),
             logical_bytes,
             lora_target,
+            lane,
         });
 
         if let (Some(engine), Some(bytes)) = (&st.engine, &host_data) {
@@ -1810,32 +1851,62 @@ fn build_cuda_region_layout(
             match &t_hdr.body {
                 Body::Data(loc) => {
                     let off = align_up_256(cursor);
+                    let src_dtype = t_hdr.dtype.name();
+                    let (role, stored_dtype, len) = if e.dtype == DType::Bf16
+                        && !src_dtype.eq_ignore_ascii_case("BF16")
+                    {
+                        ("convert_bf16".to_owned(), "bf16".to_owned(), e.logical_bytes)
+                    } else if e.dtype == DType::F32 && !src_dtype.eq_ignore_ascii_case("F32") {
+                        ("convert_f32".to_owned(), "f32".to_owned(), e.logical_bytes)
+                    } else {
+                        (String::new(), src_dtype.to_owned(), loc.length)
+                    };
                     parts.push(BoundPart {
-                        role: String::new(),
-                        dtype: t_hdr.dtype.name().to_owned(),
+                        role,
+                        dtype: stored_dtype,
                         shape: shape_u64.clone(),
                         region_offset: off,
-                        length: loc.length,
+                        length: len,
                         chunk: loc.chunk,
                         chunk_offset: loc.offset,
                     });
-                    cursor = off + loc.length;
-                    t_stored = loc.length;
+                    cursor = off + len;
+                    t_stored = len;
                 }
                 Body::Encoded { parts: enc_parts, .. } => {
-                    for p in enc_parts {
+                    if e.lane == QuantLane::Bf16 {
                         let off = align_up_256(cursor);
+                        let (role, stored_dtype) = if e.dtype == DType::F32 {
+                            ("convert_f32".to_owned(), "f32".to_owned())
+                        } else {
+                            ("decoded_bf16".to_owned(), "bf16".to_owned())
+                        };
                         parts.push(BoundPart {
-                            role: p.role.clone(),
-                            dtype: p.dtype.name().to_owned(),
-                            shape: p.shape.clone(),
+                            role,
+                            dtype: stored_dtype,
+                            shape: shape_u64.clone(),
                             region_offset: off,
-                            length: p.length,
-                            chunk: p.chunk,
-                            chunk_offset: p.offset,
+                            length: e.logical_bytes,
+                            chunk: 0,
+                            chunk_offset: 0,
                         });
-                        cursor = off + p.length;
-                        t_stored += p.length;
+                        cursor = off + e.logical_bytes;
+                        t_stored = e.logical_bytes;
+                    } else {
+                        for p in enc_parts {
+                            let off = align_up_256(cursor);
+                            parts.push(BoundPart {
+                                role: p.role.clone(),
+                                dtype: p.dtype.name().to_owned(),
+                                shape: p.shape.clone(),
+                                region_offset: off,
+                                length: p.length,
+                                chunk: p.chunk,
+                                chunk_offset: p.offset,
+                            });
+                            cursor = off + p.length;
+                            t_stored += p.length;
+                        }
                     }
                 }
             }

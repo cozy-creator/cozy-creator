@@ -44,6 +44,18 @@ pub const DEFAULT_CUBLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 /// Default maximum per-block/phase `CUgraphExec` slots managed by an [`Engine`].
 pub const DEFAULT_MAX_GRAPH_SLOTS: usize = 256;
 
+/// Vendor-neutral VMM streaming & DMA telemetry snapshot returned by [`Engine::vmm_telemetry`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VmmTelemetry {
+    pub resident_bytes: u64,
+    pub filled_bytes: u64,
+    pub evictions: u64,
+    pub active_regions: usize,
+    pub leaked_pages: u64,
+    pub h2d_bytes_moved: u64,
+}
+
 /// Configuration for initializing a live CUDA [`Engine`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -98,6 +110,12 @@ impl EngineConfig {
 
     pub fn with_use_varena(mut self, use_varena: bool) -> Self {
         self.use_varena = use_varena;
+        self
+    }
+
+    /// Alias for [`Self::with_use_varena`] using vendor-neutral VMM streaming terminology.
+    pub fn with_vmm_streaming(mut self, enabled: bool) -> Self {
+        self.use_varena = enabled;
         self
     }
 
@@ -371,6 +389,202 @@ impl Engine {
         }
     }
 
+    /// Alias for [`Self::use_varena`] using vendor-neutral VMM streaming terminology.
+    #[inline]
+    pub fn use_vmm_streaming(&self) -> bool {
+        self.use_varena()
+    }
+
+    /// Query `(used_bytes, total_bytes)` of GPU device memory (`None` on CPU).
+    pub fn mem_info(&self) -> Option<(u64, u64)> {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend
+            && let Ok(rt) = c.runtime.lock()
+            && let Ok((free, total)) = rt.mem_info()
+        {
+            return Some((total.saturating_sub(free) as u64, total as u64));
+        }
+        None
+    }
+
+    /// Number of cached cuBLASLt matmul plans (`0` on CPU).
+    pub fn cublas_cached_plans(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend {
+            return c.cublas.cached_plan_count();
+        }
+        0
+    }
+
+    /// Snapshot live VMM residency & DMA telemetry (`None` when VMM streaming is disabled or on CPU).
+    pub fn vmm_telemetry(&self) -> Option<VmmTelemetry> {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend
+            && let Some(vdev) = c.varena_device
+            && let Ok(st) = vdev.stats()
+        {
+            let gran = vdev.granularity().max(1);
+            let h2d = c
+                .varena_upload
+                .as_ref()
+                .map_or(0, |u| u.h2d_bytes_moved());
+            return Some(VmmTelemetry {
+                resident_bytes: st.resident_bytes as u64,
+                filled_bytes: st.filled_bytes,
+                evictions: st.evictions,
+                active_regions: st.regions,
+                leaked_pages: (st.resident_bytes / gran) as u64,
+                h2d_bytes_moved: h2d,
+            });
+        }
+        None
+    }
+
+    /// Query VMM device residency telemetry for `device` (useful after dropping a runner to verify
+    /// zero leaked regions/pages).
+    pub fn vmm_device_telemetry(#[allow(unused_variables)] device: i32) -> Option<VmmTelemetry> {
+        #[cfg(feature = "cuda")]
+        if let Ok(vdev) = varena::Device::open(device)
+            && let Ok(st) = vdev.stats()
+        {
+            let gran = vdev.granularity().max(1);
+            return Some(VmmTelemetry {
+                resident_bytes: st.resident_bytes as u64,
+                filled_bytes: st.filled_bytes,
+                evictions: st.evictions,
+                active_regions: st.regions,
+                leaked_pages: (st.resident_bytes / gran) as u64,
+                h2d_bytes_moved: 0,
+            });
+        }
+        None
+    }
+
+    /// Reclaim idle VMM driver pages on GPU (e.g. between UNet denoising and VAE decoding on
+    /// constrained 6 GiB GPUs). No-op on CPU or when VMM streaming is disabled.
+    pub fn reclaim_driver_room(&self) {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend
+            && c.varena_device.is_some()
+        {
+            let _ = varena::make_driver_room(c.device);
+        }
+    }
+
+    /// Release all registered weight regions, captured CUDA graphs, and cached conv/LoRA scratch
+    /// buffers on this engine after draining GPU streams.
+    ///
+    /// Call after dropping model handles (e.g. UNet) and before loading the next stage (e.g. VAE)
+    /// on memory-constrained GPUs (6 GiB floor) so 100% of prior weight VRAM is returned.
+    pub fn clear_weight_regions(&self) {
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => {
+                cpu.weight_bufs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+            }
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => {
+                let _ = cuda.sync_compute_stream();
+                let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
+                if let Some(ref upload) = cuda.varena_upload {
+                    let _ = upload.sync_copy_stream();
+                }
+                if let Ok(mut rt) = cuda.runtime.lock() {
+                    rt.destroy_block_graphs();
+                }
+                cuda.graph_slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                *cuda
+                    .next_graph_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = 0;
+                cuda.lora_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                *cuda
+                    .conv_im2col_buf
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                *cuda
+                    .conv_out_buf
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                cuda.weight_regions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+            }
+        }
+    }
+
+    /// Free the backing scratch slab associated with `arena_id` (called by `Drop for StepCtx`).
+    ///
+    /// On CUDA, synchronizes `compute_stream` strictly BEFORE dropping the `DeviceBuf` so no
+    /// in-flight GPU work can observe a use-after-free.
+    pub(crate) fn release_scratch_arena(&self, arena_id: u64) {
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => {
+                cpu.scratch_slabs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&arena_id);
+            }
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => {
+                let removed = {
+                    let mut slabs = cuda
+                        .scratch_slabs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    slabs.remove(&arena_id)
+                };
+                if let Some(buf) = removed {
+                    let _ = cuda.sync_compute_stream();
+                    drop(buf);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scratch_slab_count(&self) -> usize {
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => cpu
+                .scratch_slabs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => cuda
+                .scratch_slabs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn weight_region_count(&self) -> usize {
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => cpu
+                .weight_bufs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => cuda
+                .weight_regions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+        }
+    }
+
     /// Synchronize the compute stream (no-op on CPU).
     pub fn sync_compute(&self) -> Result<()> {
         match &self.backend {
@@ -472,6 +686,118 @@ impl Engine {
                 }
                 Ok(PersistentBacking::Cuda(Arc::new(buf), Arc::clone(self)))
             }
+        }
+    }
+
+    /// Upload contiguous host bytes into an existing persistent tensor in-place (preserving its
+    /// device VA so captured CUDA graphs stay valid across steps and warm-runner calls).
+    pub(crate) fn upload_into_persistent(&self, dst: &Tensor, data: &[u8]) -> Result<()> {
+        if !matches!(dst.storage(), StorageRef::Persistent(_)) {
+            return Err(Error::Config(
+                "upload_into_persistent requires a Persistent tensor".into(),
+            ));
+        }
+        self.upload_into_tensor_bytes(dst, data)
+    }
+
+    /// Upload contiguous host bytes into an existing contiguous `Persistent` or `Scratch` tensor
+    /// in-place on CPU or CUDA.
+    pub(crate) fn upload_into_tensor_bytes(&self, dst: &Tensor, data: &[u8]) -> Result<()> {
+        dst.validate_live()?;
+        if !dst.is_contiguous() {
+            return Err(Error::Config(
+                "upload_into_tensor_bytes requires a contiguous destination tensor".into(),
+            ));
+        }
+        if data.len() != dst.byte_len() {
+            return Err(Error::Config(format!(
+                "upload_into_tensor_bytes byte length {} != tensor byte_len {}",
+                data.len(),
+                dst.byte_len()
+            )));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let view_off = dst.view_byte_offset();
+        match (&self.backend, dst.storage()) {
+            (EngineBackend::Cpu(_), StorageRef::Persistent(handle)) => {
+                let buf = handle.cpu_buf().ok_or_else(|| {
+                    Error::Config("persistent tensor missing CPU buffer backing".into())
+                })?;
+                let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                let end = view_off.checked_add(data.len()).ok_or_else(|| {
+                    Error::Config("upload_into_tensor_bytes offset overflow".into())
+                })?;
+                if end > guard.len() {
+                    return Err(Error::Config(format!(
+                        "upload_into_tensor_bytes slice [{view_off}..{end}) exceeds {} B buffer",
+                        guard.len()
+                    )));
+                }
+                guard[view_off..end].copy_from_slice(data);
+                Ok(())
+            }
+            (
+                EngineBackend::Cpu(cpu),
+                StorageRef::Scratch {
+                    arena_id,
+                    byte_offset,
+                    ..
+                },
+            ) => {
+                let slabs = cpu.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
+                let mut slabs = slabs;
+                let buf = slabs.get_mut(arena_id).ok_or_else(|| {
+                    Error::Config(format!("missing CPU scratch slab for arena {arena_id}"))
+                })?;
+                let off = byte_offset
+                    .checked_add(view_off)
+                    .ok_or_else(|| Error::Config("scratch upload offset overflow".into()))?;
+                let end = off
+                    .checked_add(data.len())
+                    .ok_or_else(|| Error::Config("scratch upload end overflow".into()))?;
+                if end > buf.len() {
+                    return Err(Error::Config(format!(
+                        "scratch upload slice [{off}..{end}) exceeds {} B slab",
+                        buf.len()
+                    )));
+                }
+                buf[off..end].copy_from_slice(data);
+                Ok(())
+            }
+            #[cfg(feature = "cuda")]
+            (EngineBackend::Cuda(cuda), StorageRef::Persistent(handle)) => {
+                let buf = handle.cuda_buf().ok_or_else(|| {
+                    Error::Config("persistent tensor missing CUDA DeviceBuf backing".into())
+                })?;
+                buf.upload_at_sync(view_off, data, cuda.compute_stream)
+            }
+            #[cfg(feature = "cuda")]
+            (
+                EngineBackend::Cuda(cuda),
+                StorageRef::Scratch {
+                    arena_id,
+                    byte_offset,
+                    ..
+                },
+            ) => {
+                let slabs = cuda
+                    .scratch_slabs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let buf = slabs.get(arena_id).ok_or_else(|| {
+                    Error::Config(format!("missing CUDA scratch slab for arena {arena_id}"))
+                })?;
+                let off = byte_offset
+                    .checked_add(view_off)
+                    .ok_or_else(|| Error::Config("scratch upload offset overflow".into()))?;
+                buf.upload_at_sync(off, data, cuda.compute_stream)
+            }
+            _ => Err(Error::Config(
+                "upload_into_tensor_bytes requires a mutable Persistent or Scratch destination tensor"
+                    .into(),
+            )),
         }
     }
 
@@ -1596,5 +1922,27 @@ mod tests {
         assert_eq!(plan.head_count(2), 4);
         assert!(ProcessGroup::simulated_cpu(4, 4).is_err());
         assert!(ProcessGroup::simulated_cpu(0, 0).is_err());
+    }
+
+    #[test]
+    fn step_ctx_drop_releases_scratch_slab_and_clear_weight_regions_frees_weights() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        assert_eq!(engine.scratch_slab_count(), 0);
+        assert_eq!(engine.weight_region_count(), 0);
+
+        engine.register_cpu_weight("block_0".into(), "w".into(), Arc::new(vec![0u8; 32]));
+        assert_eq!(engine.weight_region_count(), 1);
+
+        {
+            let ctx1 = crate::v1::ctx::StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
+            let _ctx2 = crate::v1::ctx::StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
+            assert_eq!(engine.scratch_slab_count(), 2);
+            let _t = ctx1.alloc([16], DType::Bf16).unwrap();
+        }
+        // Dropping both transient StepCtxs must free every scratch slab with zero leak.
+        assert_eq!(engine.scratch_slab_count(), 0);
+
+        engine.clear_weight_regions();
+        assert_eq!(engine.weight_region_count(), 0);
     }
 }

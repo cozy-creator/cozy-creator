@@ -1606,3 +1606,58 @@ fn rope_rejects_batched_non_contiguous_sequence_narrow() {
         "batched sequence-narrowed tensor must be rejected by apply_qk_with_suffix_in_place"
     );
 }
+
+#[test]
+fn copy_into_host_upload_capture_guard_and_broadcast_channel_add_shape_validation() {
+    use std::sync::atomic::Ordering;
+    let ctx = StepCtx::new(64 * 1024);
+    ctx.begin_step();
+
+    // 1. Host -> Persistent copy (contiguous & strided)
+    let host_bytes: Vec<u8> = [1.0f32, -2.0, 3.5, 4.0]
+        .into_iter()
+        .flat_map(|v| crate::scheduler::f32_to_bf16_bits(v).to_le_bytes())
+        .collect();
+    let host = Tensor::from_host_bf16(&host_bytes, [2, 2]).unwrap();
+    let mut dst = ctx.alloc_persistent([2, 2], DType::Bf16).unwrap();
+    super::copy_into(&ctx, &host, &mut dst).unwrap();
+    assert_eq!(ctx.to_host_f32(&dst).unwrap(), vec![1.0, -2.0, 3.5, 4.0]);
+
+    // Strided host view (column 1: [-2.0, 4.0]) -> contiguous persistent destination
+    let host_col = host.narrow(1, 1, 1).unwrap();
+    let mut dst_col = ctx.alloc_persistent([2, 1], DType::Bf16).unwrap();
+    super::copy_into(&ctx, &host_col, &mut dst_col).unwrap();
+    assert_eq!(ctx.to_host_f32(&dst_col).unwrap(), vec![-2.0, 4.0]);
+
+    // Self-copy is a safe no-op
+    let dst_alias = dst.clone();
+    super::copy_into(&ctx, &dst_alias, &mut dst).unwrap();
+    assert_eq!(ctx.to_host_f32(&dst).unwrap(), vec![1.0, -2.0, 3.5, 4.0]);
+
+    // Host -> Persistent copy rejected loudly during graph capture
+    let flag = ctx.capturing_flag();
+    flag.store(true, Ordering::Release);
+    let cap_err = super::copy_into(&ctx, &host, &mut dst);
+    flag.store(false, Ordering::Release);
+    assert!(cap_err.is_err(), "Host upload during capture must fail loudly");
+
+    // 2. broadcast_channel_add_in_place accepts [B, C] and [B, C, 1, 1], rejects mismatched shapes
+    let mut x = ctx
+        .from_host_f32_as_bf16(&[0.0; 2 * 3 * 2 * 2], [2, 3, 2, 2])
+        .unwrap();
+    let bias_2d = ctx
+        .from_host_f32_as_bf16(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
+        .unwrap();
+    super::broadcast_channel_add_in_place(&ctx, &mut x, &bias_2d).unwrap();
+    let bias_4d = bias_2d.view([2, 3, 1, 1]).unwrap();
+    super::broadcast_channel_add_in_place(&ctx, &mut x, &bias_4d).unwrap();
+    let x_vals = ctx.to_host_f32(&x).unwrap();
+    assert_eq!(&x_vals[0..4], &[2.0, 2.0, 2.0, 2.0]);
+    assert_eq!(&x_vals[20..24], &[12.0, 12.0, 12.0, 12.0]);
+
+    // Same numel (6) but wrong shapes must be rejected!
+    let bad_flat = ctx.from_host_f32_as_bf16(&[1.0; 6], [1, 6]).unwrap();
+    assert!(super::broadcast_channel_add_in_place(&ctx, &mut x, &bad_flat).is_err());
+    let bad_transposed = ctx.from_host_f32_as_bf16(&[1.0; 6], [3, 2]).unwrap();
+    assert!(super::broadcast_channel_add_in_place(&ctx, &mut x, &bad_transposed).is_err());
+}

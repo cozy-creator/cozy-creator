@@ -1,10 +1,4 @@
 //! Zero-Python Rust SDXL UNet + shared Conv2d AutoencoderKL / AutoencoderKLFlux2 VAE CLI.
-//!
-//! Usage:
-//! - `bench_sdxl --inspect-plan [--vram-gib 6.0] [--width 1024] [--height 1024] [--steps 20] [--json]`
-//! - `bench_sdxl --synthetic --steps 20 --width 1024 --height 1024 --vram-gib 6.0 [--out-image out.png] [--json]`
-//! - `bench_sdxl --store <SDXL_CKPT> --steps 20 --guidance 7.0 [--load-inputs <DIR>] [--dump-latent lat.bin] [--out-image out.png] [--json]`
-//! - `bench_sdxl --decode-only --vae-variant flux2 --store <FLUX2_CKPT> --load-inputs flux2_lat.bin --width 1024 --height 1024 --out-image flux2.png [--json]`
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -14,11 +8,11 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::Parser;
-use strassen::kernels::{QuantLane, SmArch};
 use sdxl::runner::SdxlBenchConfig;
 use sdxl::scheduler::{SDXL_DEFAULT_GUIDANCE, SDXL_DEFAULT_STEPS};
 use sdxl::vae::VaeVariant;
 use sdxl::{SDXL_DEFAULT_TEXT_TOKENS, SdxlError, SdxlModel};
+use strassen::kernels::{QuantLane, SmArch};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -27,98 +21,75 @@ use sdxl::{SDXL_DEFAULT_TEXT_TOKENS, SdxlError, SdxlModel};
     about = "Zero-Python Rust SDXL UNet2DConditionModel + Conv2d AutoencoderKL / AutoencoderKLFlux2 VAE benchmark & image decoder"
 )]
 struct Cli {
-    /// Plan & verify `varena` block-group streaming offline for `--vram-gib` (CPU-only, no CUDA needed).
+    /// Plan & verify VMM block-group streaming offline for `--vram-gib` (CPU-only).
     #[arg(long = "inspect-plan")]
     inspect_plan: bool,
-
     /// Real `tensorfs` `.cozytensors` file or model folder for SDXL UNet (+ embedded VAE).
     #[arg(long, value_name = "PATH")]
     store: Option<PathBuf>,
-
     /// Optional separate `tensorfs` checkpoint for the VAE component (e.g. FLUX.2 `AutoencoderKLFlux2`).
     #[arg(long = "vae-store", value_name = "PATH")]
     vae_store: Option<PathBuf>,
-
-    /// Run with deterministic synthetic BF16 weights (no checkpoint download required).
+    /// Run with deterministic synthetic BF16 weights.
     #[arg(long)]
     synthetic: bool,
-
     /// Decode a latent directly through the zero-Python Conv2d VAE (skip UNet denoising).
     #[arg(long = "decode-only")]
     decode_only: bool,
-
     /// VAE architecture variant for `--decode-only --synthetic` (`sdxl` or `flux2`).
     #[arg(long = "vae-variant", default_value = "sdxl")]
     vae_variant: String,
-
     /// Skip the post-denoise VAE decode pass when benchmarking UNet throughput only.
     #[arg(long = "skip-vae")]
     skip_vae: bool,
-
     /// Path to the precompiled per-SM kernel sidecar (`libstrassen_kernels_sm89.so`).
     #[arg(long, value_name = "PATH")]
     sidecar: Option<PathBuf>,
-
     /// Target NVIDIA SM arch used to resolve default sidecar filename (`sm86`, `sm89`, `sm90`, `sm120`).
     #[arg(long, default_value = "sm89")]
     arch: String,
-
     /// CUDA device ordinal (default: 0).
     #[arg(long, default_value_t = 0)]
     device: i32,
-
     /// Output image width in pixels (multiple of 32 for SDXL UNet, multiple of 16 for FLUX.2 VAE).
     #[arg(long, default_value_t = 1024)]
     width: u32,
-
     /// Output image height in pixels.
     #[arg(long, default_value_t = 1024)]
     height: u32,
-
     /// CLIP+OpenCLIP text prompt token length (default: 77).
     #[arg(long = "text-tokens", default_value_t = SDXL_DEFAULT_TEXT_TOKENS)]
     text_tokens: u32,
-
     /// Denoising steps (default: 20).
     #[arg(long, default_value_t = SDXL_DEFAULT_STEPS)]
     steps: usize,
-
     /// Classifier-free guidance scale (default: 7.0; `<= 1.0` disables the negative branch).
     #[arg(long, default_value_t = SDXL_DEFAULT_GUIDANCE)]
     guidance: f32,
-
     /// Use Karras EDM sigmas (`rho = 7.0`) instead of standard SDXL EulerDiscrete sigmas.
     #[arg(long)]
     karras: bool,
-
     /// Deterministic PRNG seed for synthetic weights & initial noise.
     #[arg(long, default_value_t = 42)]
     seed: u64,
-
-    /// Target VRAM cap in GiB (e.g. `6.0` for `sdxl-6g` streaming; configures `strassen::alloc::set_limit`).
+    /// Target VRAM cap in GiB (e.g. `6.0` for `sdxl-6g` streaming).
     #[arg(long = "vram-gib")]
     vram_gib: Option<f64>,
-
-    /// Disable `varena` VMM residency and use direct `cuMemAlloc_v2` device buffers.
-    #[arg(long = "no-varena")]
-    no_varena: bool,
-
-    /// Disable per-stage `CUgraphExec` capture/replay (eager launches for A/B comparison).
+    /// Disable VMM streaming residency and use direct device buffers.
+    #[arg(long = "no-vmm", alias = "no-varena")]
+    no_vmm: bool,
+    /// Disable per-stage CUDA Graph capture/replay.
     #[arg(long = "no-graphs")]
     no_graphs: bool,
-
-    /// Load pre-encoded f32 binary inputs (`<DIR>/{latent,prompt_embeds,pooled_embeds}.bin` or `<LATENT.bin>` for `--decode-only`).
+    /// Load pre-encoded f32 binary inputs (`<DIR>/{latent,prompt_embeds,pooled_embeds}.bin` or `<LATENT.bin>`).
     #[arg(long = "load-inputs", value_name = "PATH")]
     load_inputs: Option<PathBuf>,
-
     /// Dump final denoised latent `[1, 4, H/8, W/8]` as raw little-endian f32 binary.
     #[arg(long = "dump-latent", value_name = "PATH")]
     dump_latent: Option<PathBuf>,
-
     /// Write decoded RGB image via pure Rust (`.png` default, or `.ppm`).
     #[arg(long = "out-image", value_name = "PATH")]
     out_image: Option<PathBuf>,
-
     /// Emit machine-readable JSON telemetry.
     #[arg(long)]
     json: bool,
@@ -126,8 +97,7 @@ struct Cli {
 
 fn main() -> ExitCode {
     let proc_t0 = Instant::now();
-    let cli = Cli::parse();
-    match run(cli, proc_t0) {
+    match run(Cli::parse(), proc_t0) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("bench_sdxl: {err}");
@@ -138,14 +108,13 @@ fn main() -> ExitCode {
 
 fn resolve_default_sidecar(arch: SmArch) -> PathBuf {
     let fname = arch.sidecar_filename();
-    let candidates = [
+    for c in [
         PathBuf::from(&fname),
         PathBuf::from("crates/kernels/target").join(&fname),
         PathBuf::from("target").join(&fname),
-    ];
-    for c in &candidates {
+    ] {
         if c.exists() {
-            return c.clone();
+            return c;
         }
     }
     PathBuf::from(fname)
@@ -190,12 +159,8 @@ fn run(cli: Cli, proc_t0: Instant) -> sdxl::Result<()> {
     }
 
     let vae_variant = VaeVariant::parse(&cli.vae_variant)?;
-    let sidecar_path = cli
-        .sidecar
-        .unwrap_or_else(|| resolve_default_sidecar(arch));
-    let vram_limit_bytes = cli
-        .vram_gib
-        .map(|gib| (gib * 1024.0 * 1024.0 * 1024.0) as u64);
+    let sidecar_path = cli.sidecar.unwrap_or_else(|| resolve_default_sidecar(arch));
+    let vram_limit_bytes = cli.vram_gib.map(|gib| (gib * 1024.0 * 1024.0 * 1024.0) as u64);
 
     let cfg = SdxlBenchConfig {
         store_path: cli.store,
@@ -214,14 +179,13 @@ fn run(cli: Cli, proc_t0: Instant) -> sdxl::Result<()> {
         karras: cli.karras,
         seed: cli.seed,
         vram_limit_bytes,
-        use_varena: !cli.no_varena,
+        use_vmm: !cli.no_vmm,
         use_graphs: !cli.no_graphs,
         load_inputs: cli.load_inputs,
         dump_latent: cli.dump_latent,
         out_image: cli.out_image,
         process_init_ms: proc_t0.elapsed().as_secs_f64() * 1000.0,
     };
-
     run_gpu(cfg, cli.json)
 }
 
@@ -237,24 +201,14 @@ fn run_gpu(cfg: SdxlBenchConfig, json: bool) -> sdxl::Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "SDXL GPU Run: {} (SM{}, {}x{}, {} steps, CFG {:.1}, varena={}, cuGraph={})",
-            report.variant,
-            report.sm_code,
-            report.width,
-            report.height,
-            report.steps,
-            report.guidance,
-            report.use_varena,
-            report.use_graphs,
+            "SDXL GPU Run: {} (SM{}, {}x{}, {} steps, CFG {:.1}, vmm={}, cuGraph={})",
+            report.variant, report.sm_code, report.width, report.height,
+            report.steps, report.guidance, report.use_vmm, report.use_graphs,
         );
         println!(
             "Timing: init {:.1} ms | upload {:.1} ms | capture {:.1} ms | step0 {:.1} ms | steady {:.1} ms/step | vae {:.1} ms",
-            report.process_init_ms,
-            report.initial_upload_ms,
-            report.graph_capture_ms,
-            report.step0_ms,
-            report.steady_step_ms,
-            report.vae_decode_ms,
+            report.process_init_ms, report.initial_upload_ms, report.graph_capture_ms,
+            report.step0_ms, report.steady_step_ms, report.vae_decode_ms,
         );
         println!(
             "Memory & I/O: peak VRAM {:.2} GiB | host RSS {:.1} MiB | disk {:.1} MiB ({:.2} GB/s) | H2D {:.1} MiB ({:.1} MiB/step) | evictions={} | prefetch_stall {:.1} ms",

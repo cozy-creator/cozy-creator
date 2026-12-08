@@ -1,15 +1,16 @@
 //! Shared zero-Python Conv2d `AutoencoderKL` (SDXL `z=4`) & `AutoencoderKLFlux2` (`z=32`)
-//! VAE decoder topology, bijective tensor manifest, and live CUDA GPU decoder.
+//! VAE decoder built cleanly on `strassen::v1` (`#![forbid(unsafe_code)]`).
 //!
-//! Both SDXL's `AutoencoderKL` (140 decoder+shared tensors) and FLUX.2's `AutoencoderKLFlux2`
-//! (143 decoder+shared tensors: + `bn.{running_mean, running_var, num_batches_tracked}`) share
-//! the exact same 4-stage `block_out_channels = [128, 256, 512, 512]` Conv2d decoder backbone:
-//! `post_quant_conv` -> `conv_in` -> `mid_block` (ResNet + 512-dim Attention + ResNet) ->
-//! 4 `up_blocks` (3 ResNet blocks each + 2x nearest `Upsample2D` on stages 0..2) ->
-//! `conv_norm_out` (`GroupNorm+SiLU`) -> `conv_out` (`[1, 3, H, W]` RGB).
+//! Single source of truth: [`VaeDecoder::load`] drives both live execution (CPU & CUDA with
+//! cuDNN 9 NHWC Tensor Core Conv2d acceleration) and [`VaeDecoderModel::expected_tensors`].
 
 use serde::{Deserialize, Serialize};
 use tensorfs::format::Component;
+
+use strassen::ctx::StepCtx;
+use strassen::nn::{self, AttnSpec, Attention, Conv2d, Conv2dConfig, GroupNorm, Linear};
+use strassen::v1::tensor::{Layout, Tensor};
+use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 
 use crate::{Result, SdxlError};
 
@@ -17,9 +18,7 @@ use crate::{Result, SdxlError};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VaeVariant {
-    /// SDXL `AutoencoderKL` (`z_dim = 4`, `scaling_factor = 0.13025`, 140 decoder+shared tensors).
     Sdxl,
-    /// FLUX.2 `AutoencoderKLFlux2` (`z_dim = 32`, 2x2 patchified 128-ch BN stats, 143 decoder+shared tensors).
     Flux2,
 }
 
@@ -41,9 +40,7 @@ pub struct VaeConfig {
     pub variant: VaeVariant,
     pub latent_channels: u64,
     pub out_channels: u64,
-    /// Encoder order `[128, 256, 512, 512]` (decoder reverses to `[512, 512, 256, 128]`).
     pub block_out_channels: Vec<u64>,
-    /// Diffusers `layers_per_block` (`2` => decoder has `layers_per_block + 1 = 3` resnets/stage).
     pub layers_per_block: usize,
     pub norm_num_groups: usize,
     pub norm_eps: f32,
@@ -52,12 +49,10 @@ pub struct VaeConfig {
     pub has_post_quant_conv: bool,
     pub has_batch_norm: bool,
     pub batch_norm_eps: f32,
-    /// Latent spatial patch size (`1` for SDXL, `2` for FLUX.2 `128 = 32 * 2 * 2`).
     pub patch_size: usize,
 }
 
 impl VaeConfig {
-    /// Exact SDXL Base 1.0 `AutoencoderKL` configuration matching `crates/tensorfs/families/sdxl.json`.
     pub fn sdxl() -> Self {
         Self {
             variant: VaeVariant::Sdxl,
@@ -76,7 +71,6 @@ impl VaeConfig {
         }
     }
 
-    /// Exact FLUX.2 `AutoencoderKLFlux2` configuration matching `crates/tensorfs/families/flux-2.json`.
     pub fn flux2() -> Self {
         Self {
             variant: VaeVariant::Flux2,
@@ -95,13 +89,11 @@ impl VaeConfig {
         }
     }
 
-    /// Spatial upsampling factor of the decoder (`2^(block_out_channels.len() - 1) = 8`).
     #[inline]
     pub fn spatial_scale_factor(&self) -> u32 {
         1u32 << self.block_out_channels.len().saturating_sub(1)
     }
 
-    /// Number of packed latent channels (`latent_channels * patch_size^2`: `4` for SDXL, `128` for FLUX.2).
     #[inline]
     pub fn packed_latent_channels(&self) -> u64 {
         self.latent_channels * ((self.patch_size * self.patch_size) as u64)
@@ -112,7 +104,6 @@ impl VaeConfig {
         let json: serde_json::Value =
             serde_json::from_slice(&tensorfs::format::config_json(&component.config))
                 .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
-
         let has_bn = component
             .tensors
             .iter()
@@ -121,23 +112,15 @@ impl VaeConfig {
             .tensors
             .iter()
             .any(|t| t.key == "post_quant_conv.weight");
-
         let conv_in_z = component
             .tensors
             .iter()
             .find(|t| t.key == "decoder.conv_in.weight" && t.shape.len() == 4)
             .map(|t| t.shape[1]);
 
-        let is_flux2 = component.class.name == "AutoencoderKLFlux2"
-            || has_bn
-            || conv_in_z == Some(32);
-
-        let mut cfg = if is_flux2 {
-            Self::flux2()
-        } else {
-            Self::sdxl()
-        };
-
+        let is_flux2 =
+            component.class.name == "AutoencoderKLFlux2" || has_bn || conv_in_z == Some(32);
+        let mut cfg = if is_flux2 { Self::flux2() } else { Self::sdxl() };
         cfg.has_batch_norm = has_bn;
         cfg.has_post_quant_conv = has_post_quant;
         if let Some(z) = conv_in_z {
@@ -158,34 +141,21 @@ impl VaeConfig {
                 cfg.block_out_channels = parsed;
             }
         }
-        if let Some(v) = json
-            .get("layers_per_block")
-            .and_then(serde_json::Value::as_u64)
-        {
+        if let Some(v) = json.get("layers_per_block").and_then(serde_json::Value::as_u64) {
             cfg.layers_per_block = v as usize;
         }
-        if let Some(v) = json
-            .get("norm_num_groups")
-            .and_then(serde_json::Value::as_u64)
-        {
+        if let Some(v) = json.get("norm_num_groups").and_then(serde_json::Value::as_u64) {
             cfg.norm_num_groups = v as usize;
         }
-        if let Some(v) = json
-            .get("scaling_factor")
-            .and_then(serde_json::Value::as_f64)
-        {
+        if let Some(v) = json.get("scaling_factor").and_then(serde_json::Value::as_f64) {
             cfg.scaling_factor = v;
         }
         if let Some(v) = json.get("shift_factor").and_then(serde_json::Value::as_f64) {
             cfg.shift_factor = v;
         }
-        if let Some(v) = json
-            .get("batch_norm_eps")
-            .and_then(serde_json::Value::as_f64)
-        {
+        if let Some(v) = json.get("batch_norm_eps").and_then(serde_json::Value::as_f64) {
             cfg.batch_norm_eps = v as f32;
         }
-
         if cfg.block_out_channels.is_empty() || cfg.latent_channels == 0 {
             return Err(SdxlError::Config(
                 "invalid AutoencoderKL dimensions in VAE component".into(),
@@ -201,6 +171,310 @@ pub struct VaeExpectedTensor {
     pub key: String,
     pub shape: Vec<u64>,
     pub optional: bool,
+}
+
+// ============================================================================
+// Strassen v1 declarative VAE decoder (AutoencoderKL + AutoencoderKLFlux2)
+// ============================================================================
+
+#[derive(Debug)]
+struct VaeResnetBlock2D {
+    norm1: GroupNorm,
+    conv1: Conv2d,
+    norm2: GroupNorm,
+    conv2: Conv2d,
+    conv_shortcut: Option<Conv2d>,
+}
+
+impl VaeResnetBlock2D {
+    fn load(
+        w: &WeightLoader,
+        in_c: usize,
+        out_c: usize,
+        groups: usize,
+        eps: f32,
+    ) -> strassen::Result<Self> {
+        let conv_shortcut = if in_c != out_c {
+            Some(w.conv2d("conv_shortcut", Conv2dConfig::new(in_c, out_c, (1, 1)))?)
+        } else {
+            None
+        };
+        Ok(Self {
+            norm1: w.group_norm("norm1", groups, in_c, eps)?,
+            conv1: w.conv2d("conv1", Conv2dConfig::new(in_c, out_c, (3, 3)).with_padding((1, 1)))?,
+            norm2: w.group_norm("norm2", groups, out_c, eps)?,
+            conv2: w.conv2d("conv2", Conv2dConfig::new(out_c, out_c, (3, 3)).with_padding((1, 1)))?,
+            conv_shortcut,
+        })
+    }
+
+    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
+        let (n, h, w) = (x.dim(0)?, x.dim(2)?, x.dim(3)?);
+        let out_c = self.conv2.config.out_channels;
+        ctx.scoped_out([n, out_c, h, w], x.dtype(), |s, out| {
+            let h1 = self.conv1.forward(s, &self.norm1.forward_silu(s, x)?)?;
+            let mut h2 = self.conv2.forward(s, &self.norm2.forward_silu(s, &h1)?)?;
+            if let Some(ref sc) = self.conv_shortcut {
+                let skip = sc.forward(s, x)?;
+                nn::add_in_place(s, &mut h2, &skip)?;
+            } else {
+                nn::add_in_place(s, &mut h2, x)?;
+            }
+            nn::copy_into(s, &h2, out)
+        })
+        .map(|t| t.with_layout(Layout::Nchw))
+    }
+}
+
+#[derive(Debug)]
+struct VaeMidAttention {
+    group_norm: GroupNorm,
+    to_q: Linear,
+    to_k: Linear,
+    to_v: Linear,
+    to_out: Linear,
+    attn: Attention,
+}
+
+impl VaeMidAttention {
+    fn load(w: &WeightLoader, c: usize, groups: usize, eps: f32) -> strassen::Result<Self> {
+        Ok(Self {
+            group_norm: w.group_norm("group_norm", groups, c, eps)?,
+            to_q: w.linear_bias_no_quant("to_q", c, c)?,
+            to_k: w.linear_bias_no_quant("to_k", c, c)?,
+            to_v: w.linear_bias_no_quant("to_v", c, c)?,
+            to_out: w.pp("to_out").linear_bias_no_quant("0", c, c)?,
+            attn: Attention::new(1, c),
+        })
+    }
+
+    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
+        let (n, c, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
+        let seq = h * w;
+        ctx.scoped_out([n, c, h, w], x.dtype(), |s, out| {
+            let normed = self.group_norm.forward(s, x)?.with_layout(Layout::Nchw);
+            let nhwc = normed.to_layout(s, Layout::Nhwc)?.view([n * seq, c])?;
+            let q = self.to_q.forward(s, &nhwc)?.view([n, seq, 1, c])?;
+            let k = self.to_k.forward(s, &nhwc)?.view([n, seq, 1, c])?;
+            let v = self.to_v.forward(s, &nhwc)?.view([n, seq, 1, c])?;
+            let ao = self.attn.forward(s, &q, &k, &v, AttnSpec::new())?.view([n * seq, c])?;
+            let proj = self
+                .to_out
+                .forward(s, &ao)?
+                .view([n, h, w, c])?
+                .with_layout(Layout::Nhwc)
+                .to_layout(s, Layout::Nchw)?;
+            let mut sum = proj;
+            nn::add_in_place(s, &mut sum, x)?;
+            nn::copy_into(s, &sum, out)
+        })
+        .map(|t| t.with_layout(Layout::Nchw))
+    }
+}
+
+#[derive(Debug)]
+struct VaeUpStage {
+    resnets: Vec<VaeResnetBlock2D>,
+    upsample: Option<Conv2d>,
+}
+
+#[derive(Debug)]
+struct VaeDecoderInner {
+    _bn_tracked: Option<WeightTensor>,
+    _bn_mean: Option<WeightTensor>,
+    _bn_var: Option<WeightTensor>,
+    post_quant_conv: Option<Conv2d>,
+    conv_in: Conv2d,
+    mid_res0: VaeResnetBlock2D,
+    mid_attn: VaeMidAttention,
+    mid_res1: VaeResnetBlock2D,
+    up_blocks: Vec<VaeUpStage>,
+    conv_norm_out: GroupNorm,
+    conv_out: Conv2d,
+}
+
+impl VaeDecoderInner {
+    fn load(cfg: &VaeConfig, w: &WeightLoader) -> strassen::Result<Self> {
+        let z = cfg.latent_channels as usize;
+        let rev_ch: Vec<usize> = cfg.block_out_channels.iter().rev().map(|&c| c as usize).collect();
+        let top_c = rev_ch[0];
+        let bot_c = *rev_ch.last().expect("non-empty block_out_channels");
+        let resnets_per_up = cfg.layers_per_block + 1;
+        let (groups, eps) = (cfg.norm_num_groups, cfg.norm_eps);
+
+        let (bn_tracked, bn_mean, bn_var) = if cfg.has_batch_norm {
+            let packed = cfg.packed_latent_channels() as usize;
+            let bn = w.pp("bn");
+            (
+                Some(bn.tensor_dtype("num_batches_tracked", [], strassen::v1::tensor::DType::I32)?),
+                Some(bn.tensor_dtype("running_mean", [packed], strassen::v1::tensor::DType::F32)?),
+                Some(bn.tensor_dtype("running_var", [packed], strassen::v1::tensor::DType::F32)?),
+            )
+        } else {
+            (None, None, None)
+        };
+
+        let post_quant_conv = if cfg.has_post_quant_conv {
+            Some(w.conv2d("post_quant_conv", Conv2dConfig::new(z, z, (1, 1)))?)
+        } else {
+            None
+        };
+
+        let dec = w.pp("decoder");
+        let conv_in = dec.conv2d("conv_in", Conv2dConfig::new(z, top_c, (3, 3)).with_padding((1, 1)))?;
+        let mid = dec.pp("mid_block");
+        let mid_res0 = VaeResnetBlock2D::load(&mid.pp("resnets.0"), top_c, top_c, groups, eps)?;
+        let mid_attn = VaeMidAttention::load(&mid.pp("attentions.0"), top_c, groups, eps)?;
+        let mid_res1 = VaeResnetBlock2D::load(&mid.pp("resnets.1"), top_c, top_c, groups, eps)?;
+
+        let mut up_blocks = Vec::with_capacity(rev_ch.len());
+        let mut prev_c = top_c;
+        for (stage_idx, &out_c) in rev_ch.iter().enumerate() {
+            let up = dec.pp(format!("up_blocks.{stage_idx}"));
+            let mut resnets = Vec::with_capacity(resnets_per_up);
+            for r in 0..resnets_per_up {
+                let in_c = if r == 0 { prev_c } else { out_c };
+                resnets.push(VaeResnetBlock2D::load(
+                    &up.pp(format!("resnets.{r}")),
+                    in_c,
+                    out_c,
+                    groups,
+                    eps,
+                )?);
+            }
+            let upsample = if stage_idx + 1 < rev_ch.len() {
+                Some(up.pp("upsamplers.0").conv2d(
+                    "conv",
+                    Conv2dConfig::new(out_c, out_c, (3, 3)).with_padding((1, 1)),
+                )?)
+            } else {
+                None
+            };
+            up_blocks.push(VaeUpStage { resnets, upsample });
+            prev_c = out_c;
+        }
+
+        let conv_norm_out = dec.group_norm("conv_norm_out", groups, bot_c, eps)?;
+        let conv_out = dec.conv2d(
+            "conv_out",
+            Conv2dConfig::new(bot_c, cfg.out_channels as usize, (3, 3)).with_padding((1, 1)),
+        )?;
+
+        Ok(Self {
+            _bn_tracked: bn_tracked,
+            _bn_mean: bn_mean,
+            _bn_var: bn_var,
+            post_quant_conv,
+            conv_in,
+            mid_res0,
+            mid_attn,
+            mid_res1,
+            up_blocks,
+            conv_norm_out,
+            conv_out,
+        })
+    }
+}
+
+/// Executable Conv2d `AutoencoderKL` / `AutoencoderKLFlux2` decoder on `strassen::v1`
+/// (runs identically on CPU & CUDA).
+#[derive(Debug)]
+pub struct VaeDecoder {
+    pub config: VaeConfig,
+    inner: PinnedModule<VaeDecoderInner>,
+    pub manifest: WeightManifest,
+}
+
+impl VaeDecoder {
+    pub fn load(config: VaeConfig, w: &WeightLoader) -> strassen::Result<Self> {
+        let inner = w.pinned_group("vae_decoder", |g| VaeDecoderInner::load(&config, g))?;
+        let manifest = w.finish_manifest();
+        Ok(Self {
+            config,
+            inner,
+            manifest,
+        })
+    }
+
+    /// Decode an unpacked `[1, z_ch, H/scale, W/scale]` NCHW tensor into `[1, 3, H, W]` NCHW.
+    pub fn decode_nchw(
+        &self,
+        ctx: &StepCtx,
+        z_nchw: &Tensor,
+        apply_scaling_factor: bool,
+    ) -> strassen::Result<Tensor> {
+        let scale_f = self.config.spatial_scale_factor() as usize;
+        let out_h = z_nchw.dim(2)? * scale_f;
+        let out_w = z_nchw.dim(3)? * scale_f;
+        let out_c = self.config.out_channels as usize;
+
+        self.inner.with_pinned(ctx, |dec| {
+            ctx.scoped_out([1, out_c, out_h, out_w], z_nchw.dtype(), |s, out| {
+                let mut z = z_nchw.clone().with_layout(Layout::Nchw);
+                if apply_scaling_factor && (self.config.scaling_factor - 1.0).abs() > 1e-9 {
+                    let mut scaled = s.alloc_like(&z)?;
+                    nn::copy_into(s, &z, &mut scaled)?;
+                    nn::scale_in_place(s, &mut scaled, (1.0 / self.config.scaling_factor) as f32)?;
+                    z = scaled.with_layout(Layout::Nchw);
+                }
+                if let Some(ref pqc) = dec.post_quant_conv {
+                    z = pqc.forward(s, &z)?;
+                }
+                let mut h = dec.conv_in.forward(s, &z)?;
+                h = dec.mid_res0.forward(s, &h)?;
+                h = dec.mid_attn.forward(s, &h)?;
+                h = dec.mid_res1.forward(s, &h)?;
+                for stage in &dec.up_blocks {
+                    for res in &stage.resnets {
+                        h = res.forward(s, &h)?;
+                    }
+                    if let Some(ref up_conv) = stage.upsample {
+                        let up = nn::upsample_nearest_2d(s, &h, 2)?;
+                        h = up_conv.forward(s, &up)?;
+                    }
+                }
+                let normed = dec.conv_norm_out.forward_silu(s, &h)?;
+                let rgb = dec.conv_out.forward(s, &normed)?;
+                nn::copy_into(s, &rgb, out)
+            })
+        })
+        .map(|t| t.with_layout(Layout::Nchw))
+    }
+}
+
+/// Exact FLUX.2 2x2 unpatchify + batch-norm denormalization matching `flux2_unpatchify_bn_bf16_kernel`:
+/// converts packed `[rows * cols, z_channels * 4]` tokens into `[1, z_channels, rows*2, cols*2]` NCHW.
+pub fn flux2_unpatchify_bn_f32(
+    tokens: &[f32],
+    running_mean: Option<&[f32]>,
+    running_var: Option<&[f32]>,
+    rows: usize,
+    cols: usize,
+    z_channels: usize,
+    bn_eps: f32,
+) -> Vec<f32> {
+    let packed_c = z_channels * 4;
+    let h_out = rows * 2;
+    let w_out = cols * 2;
+    let mut out = vec![0.0f32; z_channels * h_out * w_out];
+    for (idx, &raw_v) in tokens.iter().enumerate() {
+        let cp = idx % packed_c;
+        let tok = idx / packed_c;
+        let col = tok % cols;
+        let row = tok / cols;
+        let pw = cp & 1;
+        let ph = (cp >> 1) & 1;
+        let c = cp >> 2;
+        let mut v = raw_v;
+        if let Some(var) = running_var {
+            v *= (var[cp] + bn_eps).sqrt();
+        }
+        if let Some(mean) = running_mean {
+            v += mean[cp];
+        }
+        out[(c * h_out + (row * 2 + ph)) * w_out + (col * 2 + pw)] = v;
+    }
+    out
 }
 
 /// Topology manifest for the shared `AutoencoderKL` / `AutoencoderKLFlux2` decoder.
@@ -226,166 +500,53 @@ impl VaeDecoderModel {
         Ok(Self::new(VaeConfig::from_component(component)?))
     }
 
-    /// Exact bijective list of every decoder + shared tensor key and shape in `vae`
-    /// (140 tensors for SDXL `AutoencoderKL`, 143 tensors for FLUX.2 `AutoencoderKLFlux2`).
+    /// Single-source-of-truth expected tensor list derived from [`VaeDecoder::load`].
     pub fn expected_tensors(&self) -> Vec<VaeExpectedTensor> {
-        let mut out = Vec::with_capacity(144);
-        let push = |out: &mut Vec<VaeExpectedTensor>, key: String, shape: Vec<u64>| {
-            out.push(VaeExpectedTensor {
-                key,
-                shape,
-                optional: false,
-            });
-        };
-
-        let z = self.config.latent_channels;
-        let rev_ch: Vec<u64> = self.config.block_out_channels.iter().copied().rev().collect();
-        let top_c = rev_ch[0];
-        let bot_c = *rev_ch.last().expect("non-empty block_out_channels");
-        let resnets_per_up = self.config.layers_per_block + 1;
-
-        if self.config.has_batch_norm {
-            let packed = self.config.packed_latent_channels();
-            push(&mut out, "bn.num_batches_tracked".into(), vec![]);
-            push(&mut out, "bn.running_mean".into(), vec![packed]);
-            push(&mut out, "bn.running_var".into(), vec![packed]);
-        }
-
-        if self.config.has_post_quant_conv {
-            push(&mut out, "post_quant_conv.weight".into(), vec![z, z, 1, 1]);
-            push(&mut out, "post_quant_conv.bias".into(), vec![z]);
-        }
-
-        // decoder.conv_in
-        push(&mut out, "decoder.conv_in.weight".into(), vec![top_c, z, 3, 3]);
-        push(&mut out, "decoder.conv_in.bias".into(), vec![top_c]);
-
-        // decoder.mid_block (2 resnets + 1 attention)
-        push_vae_resnet(&mut out, "decoder.mid_block.resnets.0", top_c, top_c);
-        push_vae_attn(&mut out, "decoder.mid_block.attentions.0", top_c);
-        push_vae_resnet(&mut out, "decoder.mid_block.resnets.1", top_c, top_c);
-
-        // decoder.up_blocks.0..N
-        let mut prev_c = top_c;
-        let num_stages = rev_ch.len();
-        for (stage_idx, &out_c) in rev_ch.iter().enumerate() {
-            for r in 0..resnets_per_up {
-                let in_c = if r == 0 { prev_c } else { out_c };
-                let prefix = format!("decoder.up_blocks.{stage_idx}.resnets.{r}");
-                push_vae_resnet(&mut out, &prefix, in_c, out_c);
-            }
-            if stage_idx + 1 < num_stages {
-                push(
-                    &mut out,
-                    format!("decoder.up_blocks.{stage_idx}.upsamplers.0.conv.weight"),
-                    vec![out_c, out_c, 3, 3],
-                );
-                push(
-                    &mut out,
-                    format!("decoder.up_blocks.{stage_idx}.upsamplers.0.conv.bias"),
-                    vec![out_c],
-                );
-            }
-            prev_c = out_c;
-        }
-
-        // decoder.conv_norm_out & decoder.conv_out
-        push(&mut out, "decoder.conv_norm_out.weight".into(), vec![bot_c]);
-        push(&mut out, "decoder.conv_norm_out.bias".into(), vec![bot_c]);
-        push(
-            &mut out,
-            "decoder.conv_out.weight".into(),
-            vec![self.config.out_channels, bot_c, 3, 3],
-        );
-        push(
-            &mut out,
-            "decoder.conv_out.bias".into(),
-            vec![self.config.out_channels],
-        );
-
-        out
+        let loader = WeightLoader::manifest();
+        VaeDecoder::load(self.config.clone(), &loader)
+            .expect("valid VaeConfig manifest dry-run")
+            .manifest
+            .to_expected_tensors()
+            .into_iter()
+            .map(|t| VaeExpectedTensor {
+                key: t.key,
+                shape: t.shape,
+                optional: t.optional,
+            })
+            .collect()
     }
 
-    /// Estimate total BF16 decoder weight bytes.
     pub fn estimated_weight_bytes(&self) -> u64 {
         self.expected_tensors()
             .iter()
             .map(|t| {
                 let elems: u64 = t.shape.iter().copied().product::<u64>().max(1);
-                if t.key.starts_with("bn.") {
-                    elems * 4
-                } else {
-                    elems * 2
-                }
+                if t.key.starts_with("bn.") { elems * 4 } else { elems * 2 }
             })
             .sum()
     }
 }
 
-fn push_vae_resnet(out: &mut Vec<VaeExpectedTensor>, prefix: &str, in_c: u64, out_c: u64) {
-    let mut add = |suffix: &str, shape: Vec<u64>| {
-        out.push(VaeExpectedTensor {
-            key: format!("{prefix}.{suffix}"),
-            shape,
-            optional: false,
-        });
-    };
-    add("norm1.weight", vec![in_c]);
-    add("norm1.bias", vec![in_c]);
-    add("conv1.weight", vec![out_c, in_c, 3, 3]);
-    add("conv1.bias", vec![out_c]);
-    add("norm2.weight", vec![out_c]);
-    add("norm2.bias", vec![out_c]);
-    add("conv2.weight", vec![out_c, out_c, 3, 3]);
-    add("conv2.bias", vec![out_c]);
-    if in_c != out_c {
-        add("conv_shortcut.weight", vec![out_c, in_c, 1, 1]);
-        add("conv_shortcut.bias", vec![out_c]);
-    }
-}
-
-fn push_vae_attn(out: &mut Vec<VaeExpectedTensor>, prefix: &str, c: u64) {
-    let mut add = |suffix: &str, shape: Vec<u64>| {
-        out.push(VaeExpectedTensor {
-            key: format!("{prefix}.{suffix}"),
-            shape,
-            optional: false,
-        });
-    };
-    add("group_norm.weight", vec![c]);
-    add("group_norm.bias", vec![c]);
-    add("to_q.weight", vec![c, c]);
-    add("to_q.bias", vec![c]);
-    add("to_k.weight", vec![c, c]);
-    add("to_k.bias", vec![c]);
-    add("to_v.weight", vec![c, c]);
-    add("to_v.bias", vec![c]);
-    add("to_out.0.weight", vec![c, c]);
-    add("to_out.0.bias", vec![c]);
-}
-
 #[cfg(feature = "cuda")]
 pub mod gpu {
-    //! Live zero-Python GPU `AutoencoderKL` / `AutoencoderKLFlux2` Conv2d VAE decoder.
+    //! Live GPU `AutoencoderKL` / `AutoencoderKLFlux2` Conv2d VAE decoder on `strassen::v1`.
 
-    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
-    use strassen::cuda_ffi::{CuDevicePtr, CublasLt, CudaBlockGraphRuntime, DeviceBuf};
-    use strassen::scheduler::f32_to_bf16_bits;
-    use strassen::weights::align_up_256;
     use serde::{Deserialize, Serialize};
-    use tensorfs::format::Body;
     use tensorfs::store::Checkpoint;
 
-    use super::{VaeConfig, VaeDecoderModel, VaeVariant};
-    use crate::cuda_ops::StrassenConvVaeOps;
-    use crate::png::{PixelIntegrityStats, bf16_chw_to_rgb_u8, convert_bytes_to_bf16, convert_bytes_to_f32};
-    use crate::{Result, SdxlError};
+    use strassen::adapter::QuantPolicy;
+    use strassen::ctx::StepCtx;
+    use strassen::engine::Engine;
+    use strassen::kernels::QuantLane;
+    use strassen::v1::tensor::Layout;
+    use strassen::v1::weights::WeightLoader;
 
-    const VAE_IM2COL_BYTES: usize = 48 * 1024 * 1024;
-    const VAE_CONV_OUT_BYTES: usize = 16 * 1024 * 1024;
-    const VAE_CUBLAS_WS_BYTES: usize = 32 * 1024 * 1024;
+    use super::{VaeConfig, VaeDecoder, VaeDecoderModel, VaeVariant, flux2_unpatchify_bn_f32};
+    use crate::png::{PixelIntegrityStats, bf16_chw_to_rgb_u8, convert_bytes_to_f32};
+    use crate::{Result, SdxlError};
 
     /// Timing, memory, and float-pixel telemetry from one GPU VAE decode.
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -401,803 +562,177 @@ pub mod gpu {
         pub pixel_stats: PixelIntegrityStats,
     }
 
-    /// Resident GPU `AutoencoderKL` / `AutoencoderKLFlux2` decoder (~95 MiB BF16 weights).
+    /// Resident GPU `AutoencoderKL` / `AutoencoderKLFlux2` decoder built on `strassen::v1::Engine`.
     pub struct AutoencoderKlGpuDecoder {
         pub model: VaeDecoderModel,
-        weights_buf: DeviceBuf,
-        offsets: BTreeMap<String, u64>,
-        bn_mean_buf: Option<DeviceBuf>,
-        bn_var_buf: Option<DeviceBuf>,
+        engine: Arc<Engine>,
+        ctx: Mutex<StepCtx>,
+        decoder: VaeDecoder,
+        bn_mean_f32: Option<Vec<f32>>,
+        bn_var_f32: Option<Vec<f32>>,
         pub disk_bytes_read: u64,
         pub h2d_bytes_moved: u64,
         pub load_ms: f64,
     }
 
     impl AutoencoderKlGpuDecoder {
-        /// Load real decoder weights from `checkpoint`'s `"vae"` component (converting F16/F32 -> BF16
-        /// and preserving `bn.running_mean` / `bn.running_var` in exact F32).
-        pub fn from_checkpoint(
-            runtime: &CudaBlockGraphRuntime,
-            checkpoint: &Checkpoint,
-        ) -> Result<Self> {
+        /// Load real decoder weights from `checkpoint`'s `"vae"` component onto `engine`.
+        pub fn from_checkpoint(engine: Arc<Engine>, checkpoint: Arc<Checkpoint>) -> Result<Self> {
             let t0 = Instant::now();
             let comp = checkpoint
                 .component("vae")
                 .map_err(|e| SdxlError::Weights(format!("checkpoint missing 'vae' component: {e}")))?;
-            let model = VaeDecoderModel::from_component(comp)?;
-            let expected = model.expected_tensors();
+            let config = VaeConfig::from_component(comp)?;
 
-            // Pack all BF16 decoder tensors into one 256B-aligned DeviceBuf.
-            let mut offsets = BTreeMap::new();
-            let mut cursor = 0u64;
-            let mut host_uploads: Vec<(u64, Vec<u8>)> = Vec::with_capacity(expected.len());
-            let mut bn_mean_f32: Option<Vec<f32>> = None;
-            let mut bn_var_f32: Option<Vec<f32>> = None;
-            let mut disk_bytes_read = 0u64;
-
-            let by_key: BTreeMap<&str, &tensorfs::format::Tensor> =
-                comp.tensors.iter().map(|t| (t.key.as_str(), t)).collect();
-
-            for exp in &expected {
-                if exp.key == "bn.num_batches_tracked" {
-                    continue;
-                }
-                let Some(tensor) = by_key.get(exp.key.as_str()).copied() else {
-                    return Err(SdxlError::Weights(format!(
-                        "vae: missing required decoder tensor {:?}",
-                        exp.key
-                    )));
-                };
-                if tensor.shape != exp.shape {
-                    return Err(SdxlError::Weights(format!(
-                        "vae/{}: shape mismatch: got {:?}, expected {:?}",
-                        exp.key, tensor.shape, exp.shape
-                    )));
-                }
-                let raw = match &tensor.body {
-                    Body::Data(loc) => {
-                        let mut buf = vec![0u8; loc.length as usize];
-                        checkpoint.bytes_into(loc, &mut buf)?;
-                        disk_bytes_read += loc.length;
-                        buf
+            let mut bn_mean_f32 = None;
+            let mut bn_var_f32 = None;
+            if config.has_batch_norm {
+                for (key, slot) in [
+                    ("bn.running_mean", &mut bn_mean_f32),
+                    ("bn.running_var", &mut bn_var_f32),
+                ] {
+                    if let Some(t) = comp.tensors.iter().find(|t| t.key == key) {
+                        let raw = checkpoint.read("vae", key)?;
+                        *slot = Some(convert_bytes_to_f32(t.dtype.name(), &raw)?);
                     }
-                    Body::Encoded { .. } => {
-                        let decoded = checkpoint.read("vae", &exp.key)?;
-                        disk_bytes_read += decoded.len() as u64;
-                        decoded
-                    }
-                };
-
-                if exp.key == "bn.running_mean" {
-                    bn_mean_f32 = Some(convert_bytes_to_f32(tensor.dtype.name(), &raw)?);
-                    continue;
                 }
-                if exp.key == "bn.running_var" {
-                    bn_var_f32 = Some(convert_bytes_to_f32(tensor.dtype.name(), &raw)?);
-                    continue;
-                }
-
-                let bf16 = convert_bytes_to_bf16(tensor.dtype.name(), &raw)?;
-                cursor = align_up_256(cursor);
-                offsets.insert(exp.key.clone(), cursor);
-                cursor += bf16.len() as u64;
-                host_uploads.push((offsets[&exp.key], bf16));
             }
 
-            let total_bytes = align_up_256(cursor).max(256) as usize;
-            let weights_buf = runtime
-                .alloc_buf(total_bytes)
+            let loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                checkpoint,
+                "vae",
+                QuantPolicy::force_bf16(),
+            )
+            .map_err(|e| SdxlError::Weights(e.to_string()))?;
+            let decoder = VaeDecoder::load(config.clone(), &loader)
                 .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-            let copy_stream = runtime.copy_stream_handle();
-            weights_buf
-                .zero_async(copy_stream)
+            let ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)
                 .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-            runtime
-                .sync_copy()
-                .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-
-            let mut h2d_bytes_moved = 0u64;
-            for (off, bytes) in host_uploads {
-                h2d_bytes_moved += bytes.len() as u64;
-                weights_buf
-                    .upload_at_sync(off as usize, &bytes, copy_stream)
-                    .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-            }
-
-            let bn_mean_buf = if let Some(vals) = bn_mean_f32 {
-                let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                let b = runtime
-                    .alloc_buf(bytes.len().max(16))
-                    .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-                b.upload_sync(&bytes, copy_stream)
-                    .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-                h2d_bytes_moved += bytes.len() as u64;
-                Some(b)
-            } else {
-                None
-            };
-            let bn_var_buf = if let Some(vals) = bn_var_f32 {
-                let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                let b = runtime
-                    .alloc_buf(bytes.len().max(16))
-                    .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-                b.upload_sync(&bytes, copy_stream)
-                    .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-                h2d_bytes_moved += bytes.len() as u64;
-                Some(b)
-            } else {
-                None
-            };
-
+            let total_bytes = decoder.manifest.total_logical_bytes();
             Ok(Self {
-                model,
-                weights_buf,
-                offsets,
-                bn_mean_buf,
-                bn_var_buf,
-                disk_bytes_read,
-                h2d_bytes_moved,
+                model: VaeDecoderModel::new(config),
+                engine,
+                ctx: Mutex::new(ctx),
+                decoder,
+                bn_mean_f32,
+                bn_var_f32,
+                disk_bytes_read: total_bytes,
+                h2d_bytes_moved: total_bytes,
                 load_ms: t0.elapsed().as_secs_f64() * 1000.0,
             })
         }
 
-        /// Construct a synthetic-BF16 VAE decoder for GPU benchmarking without a checkpoint on disk.
-        pub fn synthetic(
-            runtime: &CudaBlockGraphRuntime,
-            config: VaeConfig,
-            seed: u64,
-        ) -> Result<Self> {
+        /// Construct a synthetic-BF16 VAE decoder on `engine`.
+        pub fn synthetic(engine: Arc<Engine>, config: VaeConfig, seed: u64) -> Result<Self> {
             let t0 = Instant::now();
-            let model = VaeDecoderModel::new(config);
-            let expected = model.expected_tensors();
-
-            let mut offsets = BTreeMap::new();
-            let mut cursor = 0u64;
-            let mut shapes: Vec<(String, Vec<u64>, u64)> = Vec::with_capacity(expected.len());
-            for exp in &expected {
-                if exp.key.starts_with("bn.") {
-                    continue;
-                }
-                let elems: u64 = exp.shape.iter().copied().product();
-                let byte_len = elems * 2;
-                cursor = align_up_256(cursor);
-                offsets.insert(exp.key.clone(), cursor);
-                shapes.push((exp.key.clone(), exp.shape.clone(), cursor));
-                cursor += byte_len;
-            }
-
-            let total_bytes = align_up_256(cursor).max(256) as usize;
-            let weights_buf = runtime
-                .alloc_buf(total_bytes)
+            let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, seed);
+            let decoder = VaeDecoder::load(config.clone(), &loader)
                 .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-            let copy_stream = runtime.copy_stream_handle();
-            let mut state = seed ^ 0x5641_4500_0000_0001;
-            let mut h2d_bytes_moved = 0u64;
-
-            for (key, shape, off) in shapes {
-                let elems = shape.iter().copied().product::<u64>() as usize;
-                let mut bytes = Vec::with_capacity(elems * 2);
-                let is_norm_w =
-                    key.ends_with(".weight") && shape.len() == 1;
-                let is_bias = key.ends_with(".bias");
-                for _ in 0..elems {
-                    let v = if is_norm_w {
-                        1.0_f32
-                    } else if is_bias {
-                        0.0_f32
-                    } else {
-                        state ^= state >> 12;
-                        state ^= state << 25;
-                        state ^= state >> 27;
-                        let s = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
-                        let u = ((s >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0;
-                        u * 0.01
-                    };
-                    bytes.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-                }
-                weights_buf
-                    .upload_at_sync(off as usize, &bytes, copy_stream)
-                    .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-                h2d_bytes_moved += bytes.len() as u64;
-            }
-
-            let (bn_mean_buf, bn_var_buf) = if model.config.has_batch_norm {
-                let packed = model.config.packed_latent_channels() as usize;
-                let zeros: Vec<u8> = vec![0.0_f32; packed]
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes)
-                    .collect();
-                let ones: Vec<u8> = vec![1.0_f32; packed]
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes)
-                    .collect();
-                let mb = runtime
-                    .alloc_buf(zeros.len())
-                    .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-                let vb = runtime
-                    .alloc_buf(ones.len())
-                    .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-                mb.upload_sync(&zeros, copy_stream)
-                    .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-                vb.upload_sync(&ones, copy_stream)
-                    .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-                h2d_bytes_moved += (zeros.len() + ones.len()) as u64;
-                (Some(mb), Some(vb))
+            let ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)
+                .map_err(|e| SdxlError::Cuda(e.to_string()))?;
+            let packed = config.packed_latent_channels() as usize;
+            let (bn_mean_f32, bn_var_f32) = if config.has_batch_norm {
+                (Some(vec![0.0f32; packed]), Some(vec![1.0f32; packed]))
             } else {
                 (None, None)
             };
-
+            let h2d = decoder.manifest.total_logical_bytes();
             Ok(Self {
-                model,
-                weights_buf,
-                offsets,
-                bn_mean_buf,
-                bn_var_buf,
+                model: VaeDecoderModel::new(config),
+                engine,
+                ctx: Mutex::new(ctx),
+                decoder,
+                bn_mean_f32,
+                bn_var_f32,
                 disk_bytes_read: 0,
-                h2d_bytes_moved,
+                h2d_bytes_moved: h2d,
                 load_ms: t0.elapsed().as_secs_f64() * 1000.0,
             })
         }
 
-        fn va(&self, key: &str) -> Result<CuDevicePtr> {
-            let off = self.offsets.get(key).copied().ok_or_else(|| {
-                SdxlError::Weights(format!("VAE weight key {key:?} not found in GPU buffer"))
-            })?;
-            Ok(self.weights_buf.ptr() + off)
-        }
-
         /// Decode a host `f32` latent into RGB u8 pixels (`[H, W, 3]`) + telemetry.
-        ///
-        /// Accepts:
-        /// - SDXL: `[1, 4, H/8, W/8]` (NCHW)
-        /// - FLUX.2: packed `[H/16 * W/16, 128]` tokens (from `bench_flux2 --dump-latent`) OR
-        ///   unpacked `[1, 32, H/8, W/8]` NCHW!
-        #[allow(clippy::too_many_arguments)]
         pub fn decode_host_f32(
             &self,
-            runtime: &CudaBlockGraphRuntime,
-            cublas: &CublasLt,
-            ops: &StrassenConvVaeOps,
             latent_f32: &[f32],
             width: u32,
             height: u32,
         ) -> Result<(Vec<u8>, VaeDecodeReport)> {
-            let scale = self.model.config.spatial_scale_factor();
+            let t0 = Instant::now();
+            let cfg = &self.model.config;
+            let scale = cfg.spatial_scale_factor();
             if width == 0 || height == 0 || !width.is_multiple_of(scale) || !height.is_multiple_of(scale) {
                 return Err(SdxlError::Config(format!(
                     "image dimensions {width}x{height} must be non-zero multiples of {scale}"
                 )));
             }
-            let h_lat = (height / scale) as usize;
-            let w_lat = (width / scale) as usize;
-            let z_ch = self.model.config.latent_channels as usize;
+            let (h_lat, w_lat, z_ch) = (
+                (height / scale) as usize,
+                (width / scale) as usize,
+                cfg.latent_channels as usize,
+            );
             let unpacked_elems = z_ch * h_lat * w_lat;
-
-            let bf16_bytes: Vec<u8> = latent_f32
-                .iter()
-                .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
-                .collect();
-
-            let copy_stream = runtime.copy_stream_handle();
-            let compute_stream = runtime.compute_stream_handle();
-
-            if self.model.config.variant == VaeVariant::Flux2
-                && self.model.config.has_batch_norm
-                && latent_f32.len() == unpacked_elems
-                && self.model.config.patch_size == 2
-                && width.is_multiple_of(16)
-                && height.is_multiple_of(16)
-            {
-                // Packed FLUX.2 tokens `[rows * cols, 128]` also have `rows*cols*128 == 32*h_lat*w_lat`!
-                // By convention, `bench_flux2 --dump-latent` dumps packed `[rows*cols, 128]`.
-                let tok_buf = runtime
-                    .alloc_buf(bf16_bytes.len())
-                    .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-                tok_buf
-                    .upload_sync(&bf16_bytes, copy_stream)
-                    .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-                let z_buf = runtime
-                    .alloc_buf(unpacked_elems * 2)
-                    .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-                let rows = (height / 16) as usize;
-                let cols = (width / 16) as usize;
-                ops.flux2_unpatchify_bn_bf16(
-                    tok_buf.ptr(),
-                    self.bn_mean_buf.as_ref().map(DeviceBuf::ptr),
-                    self.bn_var_buf.as_ref().map(DeviceBuf::ptr),
-                    z_buf.ptr(),
-                    rows,
-                    cols,
-                    z_ch,
-                    self.model.config.batch_norm_eps,
-                    compute_stream,
-                )?;
-                return self.decode_unpacked_device_bf16(
-                    runtime,
-                    cublas,
-                    ops,
-                    z_buf.ptr(),
-                    width,
-                    height,
-                    false,
-                );
-            }
-
             if latent_f32.len() != unpacked_elems {
                 return Err(SdxlError::Config(format!(
-                    "latent length {} does not match expected {} elements for {:?} {}x{}",
+                    "latent length {} does not match expected {unpacked_elems} for {:?} {width}x{height}",
                     latent_f32.len(),
-                    unpacked_elems,
-                    self.model.config.variant,
-                    width,
-                    height
+                    cfg.variant,
                 )));
             }
 
-            let z_buf = runtime
-                .alloc_buf(bf16_bytes.len())
-                .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-            z_buf
-                .upload_sync(&bf16_bytes, copy_stream)
-                .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-            self.decode_unpacked_device_bf16(
-                runtime,
-                cublas,
-                ops,
-                z_buf.ptr(),
-                width,
-                height,
-                true,
-            )
-        }
-
-        /// Decode an already-resident BF16 `[1, C_z, H/8, W/8]` device latent directly to RGB u8.
-        /// If `apply_scaling_factor` is true (SDXL), divides `z` by `config.scaling_factor`.
-        #[allow(clippy::too_many_arguments)]
-        pub fn decode_unpacked_device_bf16(
-            &self,
-            runtime: &CudaBlockGraphRuntime,
-            cublas: &CublasLt,
-            ops: &StrassenConvVaeOps,
-            z_device_ptr: CuDevicePtr,
-            width: u32,
-            height: u32,
-            apply_scaling_factor: bool,
-        ) -> Result<(Vec<u8>, VaeDecodeReport)> {
-            let t0 = Instant::now();
-            let cfg = &self.model.config;
-            let scale_factor = cfg.spatial_scale_factor();
-            let h_lat = (height / scale_factor) as usize;
-            let w_lat = (width / scale_factor) as usize;
-            let z_ch = cfg.latent_channels as usize;
-            let rev_ch: Vec<usize> = cfg.block_out_channels.iter().rev().map(|&c| c as usize).collect();
-            let top_c = rev_ch[0];
-            let bot_c = *rev_ch.last().expect("non-empty block_out_channels");
-            let resnets_per_up = cfg.layers_per_block + 1;
-            let groups = cfg.norm_num_groups;
-            let eps = cfg.norm_eps;
-            let stream = runtime.compute_stream_handle();
-
-            // Allocate tightly-sized reusable activation buffers:
-            // At 1024x1024: buf_a (512 MiB), buf_b (512 MiB), buf_c (256 MiB), im2col (48 MiB),
-            // conv_out (16 MiB), cublas_ws (32 MiB) -> ~1.38 GiB total!
-            let h_full = height as usize;
-            let w_full = width as usize;
-            let max_stage_bytes = {
-                let mut m = top_c * h_lat * w_lat * 2;
-                let mut cur_h = h_lat;
-                let mut cur_w = w_lat;
-                for (i, &c) in rev_ch.iter().enumerate() {
-                    m = m.max(c * cur_h * cur_w * 2);
-                    if i + 1 < rev_ch.len() {
-                        cur_h *= 2;
-                        cur_w *= 2;
-                        m = m.max(c * cur_h * cur_w * 2);
-                    }
-                }
-                m
-            };
-            let buf_c_bytes = (bot_c * h_full * w_full * 2)
-                .max((rev_ch[rev_ch.len() - 2]) * (h_full / 2) * (w_full / 2) * 2)
-                .max(top_c * h_lat * w_lat * 2);
-
-            let z_scaled = runtime
-                .alloc_buf(z_ch * h_lat * w_lat * 2)
-                .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-            let z_post = runtime
-                .alloc_buf(z_ch * h_lat * w_lat * 2)
-                .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-            let buf_a = runtime
-                .alloc_buf(max_stage_bytes)
-                .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-            let buf_b = runtime
-                .alloc_buf(max_stage_bytes)
-                .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-            let buf_c = runtime
-                .alloc_buf(buf_c_bytes)
-                .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-            let im2col_buf = runtime
-                .alloc_buf(VAE_IM2COL_BYTES)
-                .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-            let conv_out_buf = runtime
-                .alloc_buf(VAE_CONV_OUT_BYTES)
-                .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-            let cublas_ws = runtime
-                .alloc_buf(VAE_CUBLAS_WS_BYTES)
-                .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-
-            // 1. Optional SDXL latent scaling: z = latent / scaling_factor.
-            let z_in_ptr = if apply_scaling_factor && (cfg.scaling_factor - 1.0).abs() > 1e-9 {
-                ops.scale_bf16(
-                    z_device_ptr,
-                    z_scaled.ptr(),
-                    (1.0 / cfg.scaling_factor) as f32,
-                    z_ch * h_lat * w_lat,
-                    stream,
-                )?;
-                z_scaled.ptr()
-            } else {
-                z_device_ptr
-            };
-
-            // 2. post_quant_conv (1x1 conv).
-            let conv_in_src = if cfg.has_post_quant_conv {
-                ops.conv2d_bf16(
-                    cublas,
-                    z_in_ptr,
-                    self.va("post_quant_conv.weight")?,
-                    Some(self.va("post_quant_conv.bias")?),
-                    z_post.ptr(),
-                    1,
-                    z_ch,
-                    h_lat,
-                    w_lat,
-                    z_ch,
-                    1,
-                    1,
-                    0,
-                    1,
-                    &im2col_buf,
-                    &conv_out_buf,
-                    &cublas_ws,
-                    stream,
-                )?;
-                z_post.ptr()
-            } else {
-                z_in_ptr
-            };
-
-            // 3. decoder.conv_in (3x3 pad=1 -> buf_a [1, top_c, h_lat, w_lat]).
-            ops.conv2d_bf16(
-                cublas,
-                conv_in_src,
-                self.va("decoder.conv_in.weight")?,
-                Some(self.va("decoder.conv_in.bias")?),
-                buf_a.ptr(),
-                1,
-                z_ch,
-                h_lat,
-                w_lat,
-                top_c,
-                3,
-                3,
-                1,
-                1,
-                &im2col_buf,
-                &conv_out_buf,
-                &cublas_ws,
-                stream,
-            )?;
-
-            // Helper closure for one VAE ResnetBlock2D reading & writing `buf_a`.
-            let run_resnet = |prefix: &str, in_c: usize, out_c: usize, h: usize, w: usize| -> Result<()> {
-                let hw = h * w;
-                ops.group_norm_bf16(
-                    buf_a.ptr(),
-                    Some(self.va(&format!("{prefix}.norm1.weight"))?),
-                    Some(self.va(&format!("{prefix}.norm1.bias"))?),
-                    buf_b.ptr(),
-                    1,
-                    in_c,
-                    hw,
-                    groups,
-                    eps,
-                    true,
-                    stream,
-                )?;
-                ops.conv2d_bf16(
-                    cublas,
-                    buf_b.ptr(),
-                    self.va(&format!("{prefix}.conv1.weight"))?,
-                    Some(self.va(&format!("{prefix}.conv1.bias"))?),
-                    buf_c.ptr(),
-                    1,
-                    in_c,
-                    h,
-                    w,
-                    out_c,
-                    3,
-                    3,
-                    1,
-                    1,
-                    &im2col_buf,
-                    &conv_out_buf,
-                    &cublas_ws,
-                    stream,
-                )?;
-                ops.group_norm_bf16(
-                    buf_c.ptr(),
-                    Some(self.va(&format!("{prefix}.norm2.weight"))?),
-                    Some(self.va(&format!("{prefix}.norm2.bias"))?),
-                    buf_b.ptr(),
-                    1,
-                    out_c,
-                    hw,
-                    groups,
-                    eps,
-                    true,
-                    stream,
-                )?;
-                ops.conv2d_bf16(
-                    cublas,
-                    buf_b.ptr(),
-                    self.va(&format!("{prefix}.conv2.weight"))?,
-                    Some(self.va(&format!("{prefix}.conv2.bias"))?),
-                    buf_c.ptr(),
-                    1,
-                    out_c,
-                    h,
-                    w,
-                    out_c,
-                    3,
-                    3,
-                    1,
-                    1,
-                    &im2col_buf,
-                    &conv_out_buf,
-                    &cublas_ws,
-                    stream,
-                )?;
-                if in_c != out_c {
-                    ops.conv2d_bf16(
-                        cublas,
-                        buf_a.ptr(),
-                        self.va(&format!("{prefix}.conv_shortcut.weight"))?,
-                        Some(self.va(&format!("{prefix}.conv_shortcut.bias"))?),
-                        buf_b.ptr(),
-                        1,
-                        in_c,
-                        h,
-                        w,
-                        out_c,
-                        1,
-                        1,
-                        0,
-                        1,
-                        &im2col_buf,
-                        &conv_out_buf,
-                        &cublas_ws,
-                        stream,
-                    )?;
-                    ops.add_residual_bf16(buf_a.ptr(), buf_b.ptr(), buf_c.ptr(), out_c * hw, stream)?;
-                } else {
-                    ops.add_residual_bf16(buf_a.ptr(), buf_a.ptr(), buf_c.ptr(), out_c * hw, stream)?;
-                }
-                Ok(())
-            };
-
-            // 4. decoder.mid_block: resnets.0 -> attentions.0 -> resnets.1
-            run_resnet("decoder.mid_block.resnets.0", top_c, top_c, h_lat, w_lat)?;
+            let (nchw_f32, apply_scale) = if cfg.variant == VaeVariant::Flux2
+                && cfg.has_batch_norm
+                && cfg.patch_size == 2
+                && width.is_multiple_of(16)
+                && height.is_multiple_of(16)
             {
-                let seq = h_lat * w_lat;
-                let attn_bytes = seq * top_c * 2;
-                let q_buf = runtime
-                    .alloc_buf(attn_bytes)
-                    .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-                let k_buf = runtime
-                    .alloc_buf(attn_bytes)
-                    .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-                let v_buf = runtime
-                    .alloc_buf(attn_bytes)
-                    .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-                let o_buf = runtime
-                    .alloc_buf(attn_bytes)
-                    .map_err(|e| SdxlError::Cuda(e.to_string()))?;
+                let unpacked = flux2_unpatchify_bn_f32(
+                    latent_f32,
+                    self.bn_mean_f32.as_deref(),
+                    self.bn_var_f32.as_deref(),
+                    (height / 16) as usize,
+                    (width / 16) as usize,
+                    z_ch,
+                    cfg.batch_norm_eps,
+                );
+                (unpacked, false)
+            } else {
+                (latent_f32.to_vec(), true)
+            };
 
-                let p = "decoder.mid_block.attentions.0";
-                ops.group_norm_bf16(
-                    buf_a.ptr(),
-                    Some(self.va(&format!("{p}.group_norm.weight"))?),
-                    Some(self.va(&format!("{p}.group_norm.bias"))?),
-                    buf_b.ptr(),
-                    1,
-                    top_c,
-                    seq,
-                    groups,
-                    eps,
-                    false,
-                    stream,
-                )?;
-                ops.nchw_to_nhwc_bf16(buf_b.ptr(), buf_c.ptr(), 1, top_c, seq, stream)?;
-                ops.linear_bias_bf16(
-                    cublas,
-                    buf_c.ptr(),
-                    self.va(&format!("{p}.to_q.weight"))?,
-                    Some(self.va(&format!("{p}.to_q.bias"))?),
-                    q_buf.ptr(),
-                    seq,
-                    top_c,
-                    top_c,
-                    &cublas_ws,
-                    stream,
-                )?;
-                ops.linear_bias_bf16(
-                    cublas,
-                    buf_c.ptr(),
-                    self.va(&format!("{p}.to_k.weight"))?,
-                    Some(self.va(&format!("{p}.to_k.bias"))?),
-                    k_buf.ptr(),
-                    seq,
-                    top_c,
-                    top_c,
-                    &cublas_ws,
-                    stream,
-                )?;
-                ops.linear_bias_bf16(
-                    cublas,
-                    buf_c.ptr(),
-                    self.va(&format!("{p}.to_v.weight"))?,
-                    Some(self.va(&format!("{p}.to_v.bias"))?),
-                    v_buf.ptr(),
-                    seq,
-                    top_c,
-                    top_c,
-                    &cublas_ws,
-                    stream,
-                )?;
-                ops.flash_sdpa_bf16(
-                    q_buf.ptr(),
-                    k_buf.ptr(),
-                    v_buf.ptr(),
-                    o_buf.ptr(),
-                    1,
-                    1,
-                    seq,
-                    seq,
-                    top_c,
-                    1.0 / (top_c as f32).sqrt(),
-                    stream,
-                )?;
-                ops.linear_bias_bf16(
-                    cublas,
-                    o_buf.ptr(),
-                    self.va(&format!("{p}.to_out.0.weight"))?,
-                    Some(self.va(&format!("{p}.to_out.0.bias"))?),
-                    buf_c.ptr(),
-                    seq,
-                    top_c,
-                    top_c,
-                    &cublas_ws,
-                    stream,
-                )?;
-                ops.nhwc_to_nchw_bf16(buf_c.ptr(), buf_b.ptr(), 1, top_c, seq, stream)?;
-                ops.add_residual_bf16(buf_a.ptr(), buf_a.ptr(), buf_b.ptr(), top_c * seq, stream)?;
-            }
-            run_resnet("decoder.mid_block.resnets.1", top_c, top_c, h_lat, w_lat)?;
-
-            // 5. decoder.up_blocks.0..N
-            let mut cur_c = top_c;
-            let mut cur_h = h_lat;
-            let mut cur_w = w_lat;
-            for (stage_idx, &out_c) in rev_ch.iter().enumerate() {
-                for r in 0..resnets_per_up {
-                    let in_c = if r == 0 { cur_c } else { out_c };
-                    let prefix = format!("decoder.up_blocks.{stage_idx}.resnets.{r}");
-                    run_resnet(&prefix, in_c, out_c, cur_h, cur_w)?;
-                }
-                cur_c = out_c;
-                if stage_idx + 1 < rev_ch.len() {
-                    ops.upsample_nearest_2x_bf16(
-                        buf_a.ptr(),
-                        buf_b.ptr(),
-                        1,
-                        cur_c,
-                        cur_h,
-                        cur_w,
-                        stream,
-                    )?;
-                    cur_h *= 2;
-                    cur_w *= 2;
-                    ops.conv2d_bf16(
-                        cublas,
-                        buf_b.ptr(),
-                        self.va(&format!("decoder.up_blocks.{stage_idx}.upsamplers.0.conv.weight"))?,
-                        Some(self.va(&format!("decoder.up_blocks.{stage_idx}.upsamplers.0.conv.bias"))?),
-                        buf_a.ptr(),
-                        1,
-                        cur_c,
-                        cur_h,
-                        cur_w,
-                        cur_c,
-                        3,
-                        3,
-                        1,
-                        1,
-                        &im2col_buf,
-                        &conv_out_buf,
-                        &cublas_ws,
-                        stream,
-                    )?;
-                }
-            }
-
-            // 6. decoder.conv_norm_out (GroupNorm + SiLU) -> decoder.conv_out ([1, 3, H, W]).
-            ops.group_norm_bf16(
-                buf_a.ptr(),
-                Some(self.va("decoder.conv_norm_out.weight")?),
-                Some(self.va("decoder.conv_norm_out.bias")?),
-                buf_b.ptr(),
-                1,
-                bot_c,
-                cur_h * cur_w,
-                groups,
-                eps,
-                true,
-                stream,
-            )?;
-            let out_rgb_bytes = (cfg.out_channels as usize) * cur_h * cur_w * 2;
-            let rgb_dev = runtime
-                .alloc_buf(out_rgb_bytes)
+            let ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
+            ctx.begin_step();
+            let z = ctx
+                .from_host_f32_as_bf16(&nchw_f32, [1, z_ch, h_lat, w_lat])
+                .map_err(|e| SdxlError::Cuda(e.to_string()))?
+                .with_layout(Layout::Nchw);
+            let rgb_t = self
+                .decoder
+                .decode_nchw(&ctx, &z, apply_scale)
                 .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-            ops.conv2d_bf16(
-                cublas,
-                buf_b.ptr(),
-                self.va("decoder.conv_out.weight")?,
-                Some(self.va("decoder.conv_out.bias")?),
-                rgb_dev.ptr(),
-                1,
-                bot_c,
-                cur_h,
-                cur_w,
-                cfg.out_channels as usize,
-                3,
-                3,
-                1,
-                1,
-                &im2col_buf,
-                &conv_out_buf,
-                &cublas_ws,
-                stream,
-            )?;
-
-            runtime
+            self.engine
                 .sync_compute()
                 .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-
-            let peak_vram_bytes = runtime
-                .mem_info()
-                .map(|(free, total)| total.saturating_sub(free) as u64)
-                .unwrap_or(0);
-
-            let mut raw_rgb_bf16 = vec![0u8; out_rgb_bytes];
-            rgb_dev
-                .download_sync(&mut raw_rgb_bf16, stream)
+            let peak_vram_bytes = self.engine.mem_info().map_or(0, |(used, _)| used);
+            let raw_rgb = ctx
+                .to_host_bytes(&rgb_t)
                 .map_err(|e| SdxlError::Cuda(e.to_string()))?;
-            let (rgb_u8, pixel_stats) = bf16_chw_to_rgb_u8(&raw_rgb_bf16, width, height)?;
+            let (rgb_u8, pixel_stats) = bf16_chw_to_rgb_u8(&raw_rgb, width, height)?;
 
-            let vae_decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let report = VaeDecodeReport {
-                variant: cfg.variant,
-                width,
-                height,
-                vae_load_ms: self.load_ms,
-                vae_decode_ms,
-                disk_bytes_read: self.disk_bytes_read,
-                h2d_bytes_moved: self.h2d_bytes_moved,
-                peak_vram_bytes,
-                pixel_stats,
-            };
-            Ok((rgb_u8, report))
+            Ok((
+                rgb_u8,
+                VaeDecodeReport {
+                    variant: cfg.variant,
+                    width,
+                    height,
+                    vae_load_ms: self.load_ms,
+                    vae_decode_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    disk_bytes_read: self.disk_bytes_read,
+                    h2d_bytes_moved: self.h2d_bytes_moved,
+                    peak_vram_bytes,
+                    pixel_stats,
+                },
+            ))
         }
     }
 }

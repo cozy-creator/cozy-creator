@@ -369,6 +369,12 @@ impl Default for StepCtx {
     }
 }
 
+impl Drop for StepCtx {
+    fn drop(&mut self) {
+        self.engine.release_scratch_arena(self.scratch.arena_id());
+    }
+}
+
 impl StepCtx {
     /// Construct a new CPU-backed `StepCtx` with `scratch_capacity_bytes` initial bump reservation.
     pub fn new(scratch_capacity_bytes: usize) -> Self {
@@ -661,6 +667,44 @@ impl StepCtx {
         }
         let bytes = encode_f32_to_bytes(data, DType::Bf16)?;
         self.from_host_bf16(&bytes, shape)
+    }
+
+    /// Update an existing persistent BF16 tensor in-place from host bytes (preserving its VA
+    /// across denoising steps and warm-runner calls); rejected loudly during CUDA graph capture.
+    pub fn upload_bf16_into(&self, dst: &mut Tensor, data: &[u8]) -> Result<()> {
+        self.reject_if_capturing("upload_bf16_into")?;
+        if dst.dtype() != DType::Bf16 {
+            return Err(Error::Config(format!(
+                "upload_bf16_into requires BF16 destination tensor, got {}",
+                dst.dtype()
+            )));
+        }
+        self.record_host_transfer();
+        self.engine.upload_into_persistent(dst, data)
+    }
+
+    /// Update an existing persistent BF16 tensor in-place from an `f32` slice; rejected loudly
+    /// during CUDA graph capture.
+    pub fn upload_f32_as_bf16_into(&self, dst: &mut Tensor, data: &[f32]) -> Result<()> {
+        if data.len() != dst.numel() {
+            return Err(Error::Config(format!(
+                "upload_f32_as_bf16_into length {} != tensor numel {} (shape {:?})",
+                data.len(),
+                dst.numel(),
+                dst.shape()
+            )));
+        }
+        let bytes = encode_f32_to_bytes(data, DType::Bf16)?;
+        self.upload_bf16_into(dst, &bytes)
+    }
+
+    /// Upload contiguous host bytes into an existing contiguous `Persistent` or `Scratch` tensor
+    /// in-place; rejected loudly while CUDA graph capture is active.
+    pub(crate) fn upload_bytes_into(&self, dst: &mut Tensor, data: &[u8]) -> Result<()> {
+        self.reject_if_capturing("upload_bytes_into")?;
+        dst.validate_live()?;
+        self.record_host_transfer();
+        self.engine.upload_into_tensor_bytes(dst, data)
     }
 
     /// Download a tensor's contiguous bytes from GPU or CPU storage; rejected loudly while CUDA
