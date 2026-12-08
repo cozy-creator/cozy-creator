@@ -18,6 +18,10 @@ pub mod vae;
 pub use crate::scheduler::{
     DpmSolverMultistepConfig, DpmSolverMultistepScheduler, FinalSigmasType, PredictionType,
 };
+pub use crate::vae::{
+    VaeConfig, VaeDecoder, VaeDecoderModel, VaeEncoder, VaeEncoderModel, VaeTileConfig,
+    VaeVariant, check_finite_rgb, flux2_patchify_bn_f32, flux2_unpatchify_bn_f32,
+};
 
 use std::sync::Arc;
 
@@ -1686,19 +1690,10 @@ mod tests {
 
         // 4. Mini Conv2d VAE CPU E2E (SDXL + FLUX.2 unpatchify+BN)
         let mini_vae = VaeConfig {
-            variant: VaeVariant::Sdxl,
-            latent_channels: 4,
-            out_channels: 3,
             block_out_channels: vec![4, 8],
             layers_per_block: 1,
             norm_num_groups: 2,
-            norm_eps: 1e-6,
-            scaling_factor: 0.13025,
-            shift_factor: 0.0,
-            has_post_quant_conv: true,
-            has_batch_norm: false,
-            batch_norm_eps: 1e-4,
-            patch_size: 1,
+            ..VaeConfig::sdxl()
         };
         let v_eng = Engine::cpu(SmArch::Sm89);
         let v_dec = VaeDecoder::load(mini_vae, &WeightLoader::synthetic_on(Arc::clone(&v_eng), QuantLane::Bf16, 11)).unwrap();
