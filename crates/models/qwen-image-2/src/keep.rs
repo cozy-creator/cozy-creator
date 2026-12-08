@@ -198,6 +198,23 @@ pub fn keep_unchanged_with_config(
     width: usize,
     cfg: &KeepUnchangedConfig,
 ) -> Result<(Vec<f32>, Kept)> {
+    if picture.width == 0
+        || picture.height == 0
+        || (picture.channels != 3 && picture.channels != 4)
+        || picture
+            .width
+            .checked_mul(picture.height)
+            .and_then(|p| p.checked_mul(picture.channels))
+            != Some(picture.pixels.len())
+    {
+        return Err(QwenImage2Error::Config(format!(
+            "keep_unchanged invalid SourceImage {}x{}x{} ({} bytes)",
+            picture.width,
+            picture.height,
+            picture.channels,
+            picture.pixels.len()
+        )));
+    }
     if channels != 3 && channels != 4 {
         return Err(QwenImage2Error::Config(format!(
             "keep_unchanged expects 3 or 4 channels, got {channels}"
@@ -1586,6 +1603,22 @@ mod tests {
             "expected global color shift bypass, got {:?}",
             kept_shift
         );
+
+        // 6. Malformed SourceImage (struct literal with bad channels/bytes/zero dims) fails loudly.
+        let bad_pic = SourceImage {
+            width: 64,
+            height: 64,
+            channels: 3,
+            pixels: vec![0u8; 10],
+        };
+        assert!(keep_unchanged_with_config(&bad_pic, &orig, 3, 64, 64, &fast_test_cfg()).is_err());
+        let zero_pic = SourceImage {
+            width: 0,
+            height: 64,
+            channels: 3,
+            pixels: Vec::new(),
+        };
+        assert!(keep_unchanged_with_config(&zero_pic, &orig, 3, 64, 64, &fast_test_cfg()).is_err());
     }
 
     #[test]

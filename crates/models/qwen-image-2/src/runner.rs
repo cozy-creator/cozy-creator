@@ -715,9 +715,13 @@ impl QwenImage2Pipeline {
                 .iter()
                 .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
                 .collect();
-            let pixels = ctx.from_host_bf16(&nchw_bf16, [1, 4, img.height, img.width])?;
-            let packed = vae.encode_and_pack(&ctx, &pixels)?;
-            let bytes = packed.to_host_bytes(&ctx)?;
+            let bytes = ctx.scope(|s| {
+                let pixels = s.from_host_bf16(&nchw_bf16, [1, 4, img.height, img.width])?;
+                let packed = vae
+                    .encode_and_pack(s, &pixels)
+                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                packed.to_host_bytes(s)
+            })?;
             concat_bf16.extend_from_slice(&bytes);
             grids.push((h / scale, w / scale));
         }
@@ -1017,6 +1021,7 @@ impl QwenImage2Pipeline {
         };
 
         let mut h_target = ctx.alloc_persistent([img_tokens, d], DType::Bf16)?;
+        let mut t_sin = ctx.alloc_persistent([2, t_c], DType::Bf16)?;
         let mut mod_buf = ctx.alloc_persistent([2, 4 * d], DType::Bf16)?;
         let mut norm_out_all = ctx.alloc_persistent([2, d], DType::Bf16)?;
 
@@ -1076,7 +1081,7 @@ impl QwenImage2Pipeline {
                 let _pin = self.weights.pinned.acquire_pin(&ctx)?;
 
                 let t_sin_bytes = timestep_sinusoidal_bf16(&[t_model, 0.0], t_c);
-                let t_sin = ctx.from_host_bf16(&t_sin_bytes, [2, t_c])?;
+                ctx.upload_bf16_into(&mut t_sin, &t_sin_bytes)?;
                 ctx.scope(|s| {
                     let t1 = silu(s, &self.weights.pinned.t_linear_1.forward(s, &t_sin)?)?;
                     let t2 = silu(s, &self.weights.pinned.t_linear_2.forward(s, &t1)?)?;
@@ -1201,14 +1206,11 @@ impl QwenImage2Pipeline {
                         k_staging,
                         v_staging,
                     } => {
-                        // Upload one layer's prefix K/V at a time (bounded O(1 layer) VRAM).
+                        // Upload one layer's prefix K/V directly into persistent staging buffers
+                        // (zero per-layer cuMemAlloc/cuMemFree, bounded O(1 layer) VRAM).
                         self.weights.blocks.for_each(&mut ctx, None, |c, idx, blk| {
-                            c.scope(|s| {
-                                let k_src = s.from_host_bf16(&k_host[idx], k_staging.dim_vec())?;
-                                let v_src = s.from_host_bf16(&v_host[idx], v_staging.dim_vec())?;
-                                copy_into(s, &k_src, k_staging)?;
-                                copy_into(s, &v_src, v_staging)
-                            })?;
+                            c.upload_bf16_into(k_staging, &k_host[idx])?;
+                            c.upload_bf16_into(v_staging, &v_host[idx])?;
                             blk.forward_cached(
                                 c,
                                 idx,

@@ -585,7 +585,13 @@ impl RestoreLoraOverlay {
         strength: f32,
     ) -> Result<Self> {
         let name = name.into();
-        let peft: PeftLoraConfig = serde_json::from_slice(peft_config_json)?;
+        let raw_val: Value = serde_json::from_slice(peft_config_json)?;
+        let section_val = raw_val
+            .get("transformer")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or(raw_val);
+        let peft: PeftLoraConfig = serde_json::from_value(section_val)?;
         let lora_alpha = peft.lora_alpha.ok_or_else(|| {
             QwenImage2Error::Config(
                 "the LoRA's modules state their own alpha (no single lora_alpha), which this slot doesn't read"
@@ -1115,6 +1121,20 @@ mod tests {
             restore.adapter.get("transformer_blocks.0.attn.to_q").unwrap().alpha,
             4.0
         );
+
+        // Multi-component TensorFS config wrapped under `"transformer"` must parse identically.
+        let wrapped_cfg = serde_json::json!({ "transformer": peft_cfg });
+        let restore_wrapped = RestoreLoraOverlay::from_peft_config_and_safetensors(
+            "restore",
+            QWEN2_RESTORE_LORA_DEFAULT_REF,
+            &serde_json::to_vec(&wrapped_cfg).unwrap(),
+            &st,
+            &cfg,
+            1.0,
+        )
+        .unwrap();
+        assert_eq!(restore_wrapped.unfit, restore.unfit);
+        assert_eq!(restore_wrapped.adapter.len(), restore.adapter.len());
 
         // Missing lora_alpha must fail loudly.
         let bad_peft = serde_json::json!({ "r": 2, "target_modules": ["to_q"] });
