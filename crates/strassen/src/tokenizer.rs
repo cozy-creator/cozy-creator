@@ -3,16 +3,18 @@
 //! Supports:
 //! - Byte-level BPE (`GPT-2`, `CLIP`, `Qwen3`, `Mistral` `tokenizer.json` with `model.vocab`,
 //!   `model.merges` in both legacy `"a b"` and modern `["a", "b"]` pair-array formats,
-//!   `added_tokens`, special BOS/EOS/PAD/UNK tokens, CLIP `</w>` suffix, Metaspace `▁`, and
-//!   `<0xNN>` byte fallback).
-//! - WordPiece (`##` continuing-subword greedy longest-match).
+//!   `added_tokens`, special BOS/EOS/PAD/UNK tokens, CLIP `</w>` suffix in both `ByteLevel` and
+//!   `WhitespaceSplit` modes, Metaspace `▁` with word-boundary splitting, and `<0xNN>` byte
+//!   fallback) using an `O(N log N)` interned indexed linked-list + min-heap merge pass.
+//! - WordPiece (`##` continuing-subword greedy longest-match with `max_input_chars_per_word`).
 //! - Whitespace fallback tokenization.
 //! - Clean truncation and padding to `max_length` (e.g. `77` for SDXL CLIP, `512` for FLUX.2
 //!   Qwen3/Mistral), preserving BOS/EOS boundaries and producing an exact `attention_mask`.
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -20,6 +22,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{Error, Result};
+
+/// Default HuggingFace WordPiece per-word character limit.
+const DEFAULT_MAX_INPUT_CHARS_PER_WORD: usize = 200;
 
 /// Tokenization algorithm selected from `tokenizer.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,12 +119,17 @@ pub struct Tokenizer {
     lowercase: bool,
     vocab: HashMap<String, u32>,
     id_to_token: HashMap<u32, String>,
-    merges: HashMap<(String, String), usize>,
+    /// Interned BPE symbol table so `apply_bpe` runs in `O(N log N)` with zero String cloning.
+    bpe_sym_to_id: HashMap<String, u32>,
+    bpe_id_to_sym: Vec<String>,
+    /// Interned merge rules: `(left_sym_id, right_sym_id) -> (rank, merged_sym_id)`.
+    bpe_merges: HashMap<(u32, u32), (usize, u32)>,
     added_tokens: Vec<(String, u32, bool)>,
     special_token_ids: HashSet<u32>,
     special: SpecialTokens,
     continuing_subword_prefix: String,
     end_of_word_suffix: Option<String>,
+    max_input_chars_per_word: usize,
     byte_fallback: bool,
     default_max_length: Option<usize>,
     byte_encoder: [char; 256],
@@ -196,18 +206,39 @@ impl Tokenizer {
             }
         }
 
-        let mut merges = HashMap::new();
+        let mut bpe_sym_to_id: HashMap<String, u32> = HashMap::new();
+        let mut bpe_id_to_sym: Vec<String> = Vec::new();
+        let mut intern = |s: &str| -> u32 {
+            if let Some(&id) = bpe_sym_to_id.get(s) {
+                return id;
+            }
+            let id = bpe_id_to_sym.len() as u32;
+            bpe_sym_to_id.insert(s.to_owned(), id);
+            bpe_id_to_sym.push(s.to_owned());
+            id
+        };
+
+        let mut bpe_merges: HashMap<(u32, u32), (usize, u32)> = HashMap::new();
         if let Some(merge_arr) = model.get("merges").and_then(Value::as_array) {
             for (rank, entry) in merge_arr.iter().enumerate() {
-                if let Some(line) = entry.as_str() {
-                    if let Some((a, b)) = line.split_once(' ') {
-                        merges.insert((a.to_owned(), b.to_owned()), rank);
-                    }
-                } else if let Some(pair) = entry.as_array()
-                    && pair.len() == 2
-                    && let (Some(a), Some(b)) = (pair[0].as_str(), pair[1].as_str())
+                let pair = if let Some(line) = entry.as_str() {
+                    line.split_once(' ')
+                } else if let Some(arr) = entry.as_array()
+                    && arr.len() == 2
                 {
-                    merges.insert((a.to_owned(), b.to_owned()), rank);
+                    arr[0].as_str().zip(arr[1].as_str())
+                } else {
+                    None
+                };
+                if let Some((a, b)) = pair {
+                    let a_id = intern(a);
+                    let b_id = intern(b);
+                    let mut merged = String::with_capacity(a.len() + b.len());
+                    merged.push_str(a);
+                    merged.push_str(b);
+                    let merged_id = intern(&merged);
+                    // Preserve the earliest (highest-priority) rank when duplicate merge lines occur.
+                    bpe_merges.entry((a_id, b_id)).or_insert((rank, merged_id));
                 }
             }
         }
@@ -216,7 +247,7 @@ impl Tokenizer {
             "bpe" => TokenizerKind::ByteLevelBpe,
             "wordpiece" => TokenizerKind::WordPiece,
             "whitespace" => TokenizerKind::Whitespace,
-            _ if !merges.is_empty() => TokenizerKind::ByteLevelBpe,
+            _ if !bpe_merges.is_empty() => TokenizerKind::ByteLevelBpe,
             _ => TokenizerKind::Whitespace,
         };
 
@@ -272,6 +303,13 @@ impl Tokenizer {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
+        let max_input_chars_per_word = model
+            .get("max_input_chars_per_word")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_INPUT_CHARS_PER_WORD);
+
         let byte_fallback = model
             .get("byte_fallback")
             .and_then(Value::as_bool)
@@ -305,12 +343,15 @@ impl Tokenizer {
             lowercase,
             vocab,
             id_to_token,
-            merges,
+            bpe_sym_to_id,
+            bpe_id_to_sym,
+            bpe_merges,
             added_tokens,
             special_token_ids,
             special,
             continuing_subword_prefix,
             end_of_word_suffix,
+            max_input_chars_per_word,
             byte_fallback,
             default_max_length,
             byte_encoder,
@@ -347,12 +388,15 @@ impl Tokenizer {
             lowercase: false,
             vocab,
             id_to_token,
-            merges: HashMap::new(),
+            bpe_sym_to_id: HashMap::new(),
+            bpe_id_to_sym: Vec::new(),
+            bpe_merges: HashMap::new(),
             added_tokens: Vec::new(),
             special_token_ids,
             special,
             continuing_subword_prefix: String::new(),
             end_of_word_suffix: None,
+            max_input_chars_per_word: DEFAULT_MAX_INPUT_CHARS_PER_WORD,
             byte_fallback: false,
             default_max_length: None,
             byte_encoder,
@@ -441,10 +485,12 @@ impl Tokenizer {
             } else {
                 ids.extend_from_slice(&body);
             }
-            if let Some(eos) = eos_id
-                && ids.len() < max_len
-            {
-                ids.push(eos);
+            if let Some(eos) = eos_id {
+                if ids.len() < max_len {
+                    ids.push(eos);
+                } else {
+                    truncated = true;
+                }
             }
             if ids.len() > max_len {
                 ids.truncate(max_len);
@@ -507,7 +553,14 @@ impl Tokenizer {
                             bytes.push(b);
                             continue;
                         }
-                        for ch in piece.chars() {
+                        let (body, had_eow) = match self.end_of_word_suffix.as_deref() {
+                            Some(suffix) => match piece.strip_suffix(suffix) {
+                                Some(stripped) => (stripped, true),
+                                None => (piece, false),
+                            },
+                            None => (piece, false),
+                        };
+                        for ch in body.chars() {
                             if let Some(&b) = self.byte_decoder.get(&ch) {
                                 bytes.push(b);
                             } else {
@@ -515,8 +568,16 @@ impl Tokenizer {
                                 bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                             }
                         }
+                        if had_eow {
+                            bytes.push(b' ');
+                        }
                     }
-                    String::from_utf8_lossy(&bytes).into_owned()
+                    let text = String::from_utf8_lossy(&bytes);
+                    if self.end_of_word_suffix.is_some() {
+                        text.trim_end_matches(' ').to_owned()
+                    } else {
+                        text.into_owned()
+                    }
                 }
                 PreTokenizerMode::Metaspace { replacement, .. } => {
                     let mut bytes = Vec::new();
@@ -575,6 +636,25 @@ impl Tokenizer {
     fn encode_bpe_segment(&self, text: &str, out: &mut Vec<u32>) {
         match &self.pre_tokenizer {
             PreTokenizerMode::ByteLevel { add_prefix_space } => {
+                if let Some(ref suffix) = self.end_of_word_suffix {
+                    // Real HF CLIP `tokenizer.json` pairs ByteLevel byte encoding with `</w>`
+                    // end-of-word suffixes on whitespace-separated words.
+                    for word in text.split_whitespace() {
+                        let encoded: String = word
+                            .as_bytes()
+                            .iter()
+                            .map(|&b| self.byte_encoder[b as usize])
+                            .collect();
+                        let mut symbols: Vec<String> =
+                            encoded.chars().map(|c| c.to_string()).collect();
+                        if let Some(last) = symbols.last_mut() {
+                            last.push_str(suffix);
+                        }
+                        self.apply_bpe_and_push(&symbols, out);
+                    }
+                    return;
+                }
+
                 let owned;
                 let slice = if *add_prefix_space && !text.starts_with(' ') {
                     owned = format!(" {text}");
@@ -589,10 +669,7 @@ impl Tokenizer {
                         .map(|&b| self.byte_encoder[b as usize])
                         .collect();
                     let symbols: Vec<String> = encoded.chars().map(|c| c.to_string()).collect();
-                    let merged = self.apply_bpe(symbols);
-                    for tok in merged {
-                        self.push_token_or_fallback(&tok, out);
-                    }
+                    self.apply_bpe_and_push(&symbols, out);
                 }
             }
             PreTokenizerMode::Metaspace {
@@ -610,10 +687,11 @@ impl Tokenizer {
                         normalized.push(ch);
                     }
                 }
-                let symbols: Vec<String> = normalized.chars().map(|c| c.to_string()).collect();
-                let merged = self.apply_bpe(symbols);
-                for tok in merged {
-                    self.push_token_or_fallback(&tok, out);
+                // Split on Metaspace replacement boundaries (matching HF `Metaspace(split=True)`)
+                // so BPE runs per word rather than across the entire prompt as a single sequence.
+                for piece in split_metaspace_pieces(&normalized, *replacement) {
+                    let symbols: Vec<String> = piece.chars().map(|c| c.to_string()).collect();
+                    self.apply_bpe_and_push(&symbols, out);
                 }
             }
             PreTokenizerMode::Whitespace => {
@@ -624,57 +702,116 @@ impl Tokenizer {
                     {
                         last.push_str(suffix);
                     }
-                    let merged = self.apply_bpe(symbols);
-                    for tok in merged {
-                        self.push_token_or_fallback(&tok, out);
-                    }
+                    self.apply_bpe_and_push(&symbols, out);
                 }
             }
         }
     }
 
-    fn apply_bpe(&self, mut symbols: Vec<String>) -> Vec<String> {
-        if symbols.len() <= 1 || self.merges.is_empty() {
-            return symbols;
+    /// `O(N log N)` indexed doubly-linked-list + min-heap BPE merge pass over interned symbol IDs.
+    /// Zero `String` allocations occur during merge probing or pair combining.
+    fn apply_bpe_and_push(&self, symbols: &[String], out: &mut Vec<u32>) {
+        if symbols.is_empty() {
+            return;
         }
-        loop {
-            let mut best_rank = usize::MAX;
-            let mut best_idx = None;
-            for i in 0..symbols.len().saturating_sub(1) {
-                // Avoid cloning when probing merges by searching with a small lookup key.
-                if let Some(&rank) = self.merges.get(&(symbols[i].clone(), symbols[i + 1].clone()))
-                    && rank < best_rank
-                {
-                    best_rank = rank;
-                    best_idx = Some(i);
-                }
+        if symbols.len() == 1 || self.bpe_merges.is_empty() {
+            for tok in symbols {
+                self.push_token_or_fallback(tok, out);
             }
-            let Some(idx) = best_idx else {
-                break;
-            };
-            let first = symbols[idx].clone();
-            let second = symbols[idx + 1].clone();
-            let mut merged_tok = String::with_capacity(first.len() + second.len());
-            merged_tok.push_str(&first);
-            merged_tok.push_str(&second);
+            return;
+        }
 
-            let mut next = Vec::with_capacity(symbols.len());
-            let mut i = 0;
-            while i < symbols.len() {
-                if i + 1 < symbols.len() && symbols[i] == first && symbols[i + 1] == second {
-                    next.push(merged_tok.clone());
-                    i += 2;
-                } else {
-                    next.push(symbols[i].clone());
-                    i += 1;
-                }
-            }
-            symbols = next;
-            if symbols.len() <= 1 {
-                break;
+        #[derive(Clone, Copy)]
+        struct Node {
+            /// Interned ID in `self.bpe_id_to_sym`, or `None` if uninterned (refer to `orig_idx`).
+            sym: Option<u32>,
+            orig_idx: usize,
+            prev: Option<usize>,
+            next: Option<usize>,
+            alive: bool,
+            version: u32,
+        }
+
+        let n = symbols.len();
+        let mut nodes: Vec<Node> = Vec::with_capacity(n);
+        for (i, s) in symbols.iter().enumerate() {
+            nodes.push(Node {
+                sym: self.bpe_sym_to_id.get(s.as_str()).copied(),
+                orig_idx: i,
+                prev: i.checked_sub(1),
+                next: if i + 1 < n { Some(i + 1) } else { None },
+                alive: true,
+                version: 0,
+            });
+        }
+
+        // Min-heap ordered by `(rank, left_idx, left_ver, right_ver)` so ties break left-to-right.
+        let mut heap: BinaryHeap<Reverse<(usize, usize, u32, u32)>> = BinaryHeap::new();
+        for i in 0..n.saturating_sub(1) {
+            if let (Some(a), Some(b)) = (nodes[i].sym, nodes[i + 1].sym)
+                && let Some(&(rank, _)) = self.bpe_merges.get(&(a, b))
+            {
+                heap.push(Reverse((rank, i, 0, 0)));
             }
         }
-        symbols
+
+        while let Some(Reverse((_rank, left_idx, lv, rv))) = heap.pop() {
+            let left = nodes[left_idx];
+            if !left.alive || left.version != lv {
+                continue;
+            }
+            let Some(right_idx) = left.next else {
+                continue;
+            };
+            let right = nodes[right_idx];
+            if !right.alive || right.version != rv {
+                continue;
+            }
+            let (Some(a), Some(b)) = (left.sym, right.sym) else {
+                continue;
+            };
+            let Some(&(_cur_rank, merged_sym)) = self.bpe_merges.get(&(a, b)) else {
+                continue;
+            };
+
+            let next_after = right.next;
+            nodes[left_idx].sym = Some(merged_sym);
+            nodes[left_idx].version = left.version.wrapping_add(1);
+            nodes[left_idx].next = next_after;
+            nodes[right_idx].alive = false;
+            if let Some(after_idx) = next_after {
+                nodes[after_idx].prev = Some(left_idx);
+            }
+
+            let new_lv = nodes[left_idx].version;
+            if let Some(prev_idx) = nodes[left_idx].prev
+                && nodes[prev_idx].alive
+                && let Some(prev_sym) = nodes[prev_idx].sym
+                && let Some(&(r, _)) = self.bpe_merges.get(&(prev_sym, merged_sym))
+            {
+                heap.push(Reverse((r, prev_idx, nodes[prev_idx].version, new_lv)));
+            }
+            if let Some(after_idx) = next_after
+                && nodes[after_idx].alive
+                && let Some(after_sym) = nodes[after_idx].sym
+                && let Some(&(r, _)) = self.bpe_merges.get(&(merged_sym, after_sym))
+            {
+                heap.push(Reverse((r, left_idx, new_lv, nodes[after_idx].version)));
+            }
+        }
+
+        let mut cur = Some(0usize);
+        while let Some(idx) = cur {
+            let node = nodes[idx];
+            if node.alive {
+                let tok = match node.sym {
+                    Some(id) => self.bpe_id_to_sym[id as usize].as_str(),
+                    None => symbols[node.orig_idx].as_str(),
+                };
+                self.push_token_or_fallback(tok, out);
+            }
+            cur = node.next;
+        }
     }
 
     fn encode_wordpiece_segment(&self, text: &str, out: &mut Vec<u32>) {
@@ -684,6 +821,12 @@ impl Tokenizer {
                 continue;
             }
             let chars: Vec<char> = word.chars().collect();
+            if chars.len() > self.max_input_chars_per_word {
+                if let Some((_, unk_id)) = self.special.unk {
+                    out.push(unk_id);
+                }
+                continue;
+            }
             let mut start = 0;
             let mut sub_ids = Vec::new();
             let mut failed = false;
@@ -759,6 +902,23 @@ impl Tokenizer {
             out.push(unk_id);
         }
     }
+}
+
+/// Split a Metaspace-normalized string on `replacement` boundaries (keeping each `replacement`
+/// attached to the start of the following word, matching HF `Metaspace(split=True)`).
+fn split_metaspace_pieces(normalized: &str, replacement: char) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in normalized.char_indices() {
+        if ch == replacement && idx > start {
+            out.push(&normalized[start..idx]);
+            start = idx;
+        }
+    }
+    if start < normalized.len() {
+        out.push(&normalized[start..]);
+    }
+    out
 }
 
 enum Segment<'a> {
@@ -998,7 +1158,7 @@ fn is_wordpiece_punct(ch: char) -> bool {
 
 fn parse_hex_byte_token(tok: &str) -> Option<u8> {
     let hex = tok.strip_prefix("<0x")?.strip_suffix('>')?;
-    if hex.len() != 2 {
+    if hex.len() != 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     u8::from_str_radix(hex, 16).ok()
@@ -1071,8 +1231,9 @@ fn inspect_pre_tokenizer(val: Option<&Value>) -> Option<PreTokenizerMode> {
             let arr = obj.get("pretokenizers").and_then(Value::as_array)?;
             // Prefer ByteLevel / Metaspace if present anywhere in the pre-tokenizer sequence.
             for child in arr {
-                if let Some(mode @ (PreTokenizerMode::ByteLevel { .. } | PreTokenizerMode::Metaspace { .. })) =
-                    inspect_pre_tokenizer(Some(child))
+                if let Some(
+                    mode @ (PreTokenizerMode::ByteLevel { .. } | PreTokenizerMode::Metaspace { .. }),
+                ) = inspect_pre_tokenizer(Some(child))
                 {
                     return Some(mode);
                 }
@@ -1255,6 +1416,8 @@ fn lookup_any(vocab: &HashMap<String, u32>, candidates: &[&str]) -> Option<(Stri
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use serde_json::json;
 
     use super::*;
@@ -1270,7 +1433,9 @@ mod tests {
                 ["Ġw", "o"],
                 ["Ġwo", "r"],
                 ["Ġwor", "l"],
-                ["Ġworl", "d"]
+                ["Ġworl", "d"],
+                // Duplicate merge line at lower priority must NOT overwrite earliest rank.
+                ["h", "e"]
             ])
         } else {
             json!([
@@ -1282,7 +1447,8 @@ mod tests {
                 "Ġw o",
                 "Ġwo r",
                 "Ġwor l",
-                "Ġworl d"
+                "Ġworl d",
+                "h e"
             ])
         };
 
@@ -1355,59 +1521,78 @@ mod tests {
                 tok.decode(&with_special, false),
                 "<|im_start|>hello world<|im_end|>"
             );
+
+            // Truncating with `max_length: Some(1)` and `add_bos && add_eos` drops EOS and sets `truncated: true`.
+            let tight = tok.encode_with_options(
+                "",
+                EncodeOptions {
+                    max_length: Some(1),
+                    add_bos: true,
+                    add_eos: true,
+                    pad_to_max_length: false,
+                    truncate: true,
+                },
+            );
+            assert_eq!(tight.input_ids, vec![1]);
+            assert!(tight.truncated);
         }
     }
 
     #[test]
-    fn clip_bpe_with_eow_suffix_lowercasing_truncation_and_padding_to_77() {
-        let clip_json = json!({
-            "version": "1.0",
-            "added_tokens": [
-                { "id": 49406, "content": "<|startoftext|>", "special": true },
-                { "id": 49407, "content": "<|endoftext|>", "special": true }
-            ],
-            "normalizer": { "type": "Lowercase" },
-            "pre_tokenizer": { "type": "WhitespaceSplit" },
-            "model": {
-                "type": "BPE",
-                "end_of_word_suffix": "</w>",
-                "unk_token": "<|endoftext|>",
-                "vocab": {
-                    "<|startoftext|>": 49406,
-                    "<|endoftext|>": 49407,
-                    "a": 1, "c": 2, "t": 3, "t</w>": 4,
-                    "ca": 5, "cat</w>": 6,
-                    "a</w>": 7
-                },
-                "merges": ["c a", "ca t</w>"]
-            }
-        });
-        let tok = Tokenizer::from_json_str(&clip_json.to_string()).unwrap();
+    fn clip_bpe_with_eow_suffix_works_for_both_whitespace_and_hf_byte_level() {
+        for pre_tok in [
+            json!({ "type": "WhitespaceSplit" }),
+            json!({ "type": "ByteLevel", "add_prefix_space": false, "use_regex": true }),
+        ] {
+            let clip_json = json!({
+                "version": "1.0",
+                "added_tokens": [
+                    { "id": 49406, "content": "<|startoftext|>", "special": true },
+                    { "id": 49407, "content": "<|endoftext|>", "special": true }
+                ],
+                "normalizer": { "type": "Lowercase" },
+                "pre_tokenizer": pre_tok,
+                "model": {
+                    "type": "BPE",
+                    "end_of_word_suffix": "</w>",
+                    "unk_token": "<|endoftext|>",
+                    "vocab": {
+                        "<|startoftext|>": 49406,
+                        "<|endoftext|>": 49407,
+                        "a": 1, "c": 2, "t": 3, "t</w>": 4,
+                        "ca": 5, "cat</w>": 6,
+                        "a</w>": 7
+                    },
+                    "merges": ["c a", "ca t</w>"]
+                }
+            });
+            let tok = Tokenizer::from_json_str(&clip_json.to_string()).unwrap();
 
-        // Standard CLIP-77 prompt with uppercase input -> lowercased + BOS + EOS + padded to 77.
-        let enc = tok.encode_with_options("A CAT", EncodeOptions::clip_77());
-        assert_eq!(enc.input_ids.len(), 77);
-        assert_eq!(enc.attention_mask.len(), 77);
-        assert!(!enc.truncated);
-        assert_eq!(&enc.input_ids[..4], &[49406, 7, 6, 49407]);
-        assert_eq!(&enc.attention_mask[..4], &[1, 1, 1, 1]);
-        assert!(enc.input_ids[4..].iter().all(|&id| id == 49407));
-        assert!(enc.attention_mask[4..].iter().all(|&m| m == 0));
-        assert_eq!(tok.decode(&enc.input_ids[..4], true), "a cat");
+            // Standard CLIP-77 prompt with uppercase input -> lowercased + BOS + EOS + padded to 77.
+            let enc = tok.encode_with_options("A CAT", EncodeOptions::clip_77());
+            assert_eq!(enc.input_ids.len(), 77);
+            assert_eq!(enc.attention_mask.len(), 77);
+            assert!(!enc.truncated);
+            assert_eq!(&enc.input_ids[..4], &[49406, 7, 6, 49407]);
+            assert_eq!(&enc.attention_mask[..4], &[1, 1, 1, 1]);
+            assert!(enc.input_ids[4..].iter().all(|&id| id == 49407));
+            assert!(enc.attention_mask[4..].iter().all(|&m| m == 0));
+            assert_eq!(tok.decode(&enc.input_ids[..4], true), "a cat");
 
-        // Long prompt exceeding 77 tokens truncates cleanly while preserving BOS at 0 and EOS at 76.
-        let long_prompt = vec!["cat"; 100].join(" ");
-        let trunc = tok.encode_with_options(&long_prompt, EncodeOptions::clip_77());
-        assert!(trunc.truncated);
-        assert_eq!(trunc.input_ids.len(), 77);
-        assert_eq!(trunc.input_ids[0], 49406);
-        assert_eq!(trunc.input_ids[76], 49407);
-        assert!(trunc.input_ids[1..76].iter().all(|&id| id == 6));
-        assert!(trunc.attention_mask.iter().all(|&m| m == 1));
+            // Long prompt exceeding 77 tokens truncates cleanly while preserving BOS at 0 and EOS at 76.
+            let long_prompt = vec!["cat"; 100].join(" ");
+            let trunc = tok.encode_with_options(&long_prompt, EncodeOptions::clip_77());
+            assert!(trunc.truncated);
+            assert_eq!(trunc.input_ids.len(), 77);
+            assert_eq!(trunc.input_ids[0], 49406);
+            assert_eq!(trunc.input_ids[76], 49407);
+            assert!(trunc.input_ids[1..76].iter().all(|&id| id == 6));
+            assert!(trunc.attention_mask.iter().all(|&m| m == 1));
+        }
     }
 
     #[test]
-    fn metaspace_bpe_with_byte_fallback_and_flux2_512_padding() {
+    fn metaspace_bpe_with_byte_fallback_flux2_512_and_20kb_speed() {
         let mut vocab = serde_json::Map::new();
         vocab.insert("<unk>".into(), json!(0));
         vocab.insert("<s>".into(), json!(1));
@@ -1458,6 +1643,24 @@ mod tests {
         assert!(enc.input_ids[6..].iter().all(|&id| id == 3));
         assert!(enc.attention_mask[6..].iter().all(|&m| m == 0));
         assert_eq!(tok.decode(&enc.input_ids[..6], true), "hi é");
+
+        // Malformed hex byte token like `<0x+A>` must NOT parse as a byte.
+        assert_eq!(parse_hex_byte_token("<0x+A>"), None);
+        assert_eq!(parse_hex_byte_token("<0xC3>"), Some(0xC3));
+
+        // 20 KB prompt with both spaced words and a long contiguous run must encode swiftly in O(N log N).
+        let mut large_prompt = "hi ".repeat(5000); // 15 KB spaced words
+        large_prompt.push_str(&"hihihihi".repeat(650)); // +5.2 KB single contiguous piece
+        assert!(large_prompt.len() >= 20_000);
+        let t0 = Instant::now();
+        let big_enc = tok.encode_with_options(&large_prompt, EncodeOptions::flux2_512());
+        let elapsed = t0.elapsed();
+        assert_eq!(big_enc.input_ids.len(), 512);
+        assert!(big_enc.truncated);
+        assert!(
+            elapsed.as_secs_f64() < 2.0,
+            "20 KB Metaspace BPE should finish swiftly, took {elapsed:?}"
+        );
     }
 
     #[test]
@@ -1470,6 +1673,7 @@ mod tests {
                 "type": "WordPiece",
                 "unk_token": "[UNK]",
                 "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 16,
                 "vocab": {
                     "[PAD]": 0,
                     "[UNK]": 1,
@@ -1484,7 +1688,7 @@ mod tests {
         let wp = Tokenizer::from_json_str(&wp_json.to_string()).unwrap();
         assert_eq!(wp.kind(), TokenizerKind::WordPiece);
         let enc = wp.encode_with_options(
-            "Playing! unknown",
+            "Playing! unknown supercalifragilistic",
             EncodeOptions {
                 max_length: Some(8),
                 add_bos: true,
@@ -1493,8 +1697,9 @@ mod tests {
                 truncate: true,
             },
         );
-        assert_eq!(enc.input_ids, vec![2, 4, 5, 6, 1, 3, 0, 0]);
-        assert_eq!(enc.attention_mask, vec![1, 1, 1, 1, 1, 1, 0, 0]);
+        // [CLS], play, ##ing, !, [UNK](unknown), [UNK](>16 chars), [SEP], [PAD]
+        assert_eq!(enc.input_ids, vec![2, 4, 5, 6, 1, 1, 3, 0]);
+        assert_eq!(enc.attention_mask, vec![1, 1, 1, 1, 1, 1, 1, 0]);
         assert_eq!(wp.decode(&[2, 4, 5, 6, 3], true), "playing !");
 
         let ws = Tokenizer::from_whitespace_vocab(&["<pad>", "<s>", "</s>", "<unk>", "red", "fox"]);

@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -509,6 +509,7 @@ impl ExecutorSession {
     }
 
     fn on_prepare(&mut self, prep: executor_api::PrepareRequest) -> Frame {
+        let output_schema = self.resolve_output_schema(&prep.entrypoint);
         let Some(loaded) = self.constructions.get(&prep.construction) else {
             return refusal(
                 "prepare_request",
@@ -534,6 +535,21 @@ impl ExecutorSession {
                 };
             }
         };
+        if matches!(output_schema, OutputSchema::Single(_)) && params.num_images > 1 {
+            return Frame {
+                reply: "prepare_request".into(),
+                ok: false,
+                request_id: prep.request_id,
+                code: "invalid_request".into(),
+                detail: format!(
+                    "entrypoint {:?} declares a single-image output schema and cannot return num_images={}",
+                    prep.entrypoint, params.num_images
+                ),
+                terminal: "refused".into(),
+                origin: "request".into(),
+                ..Frame::default()
+            };
+        }
 
         let text_tokens = match family {
             ModelFamily::Sdxl => sdxl::SDXL_DEFAULT_TEXT_TOKENS,
@@ -620,6 +636,14 @@ impl ExecutorSession {
 
     fn on_cancel(&mut self, request_id: &str) {
         mark_cancelled(&self.cancelled_ids, request_id);
+        self.on_cancel_cleanup(request_id);
+    }
+
+    /// Remove any queued preparation/preview state for `request_id` WITHOUT mutating
+    /// `self.cancelled_ids` (used by `serve_stream_split` after the reader thread has already
+    /// set the live cancel flag, so a Cancel arriving mid-invoke never re-inserts a stale flag
+    /// after `on_invoke` has cleared it).
+    fn on_cancel_cleanup(&mut self, request_id: &str) {
         self.prepared.remove(request_id);
         self.preview_deadlines.remove(request_id);
     }
@@ -731,6 +755,31 @@ impl ExecutorSession {
             }
         };
 
+        if matches!(output_schema, OutputSchema::Single(_)) && params.num_images > 1 {
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            return Ok(Frame {
+                reply: "invoke".into(),
+                ok: true,
+                request_id: invoke.request_id,
+                quiescent: true,
+                outcome: Some(Outcome {
+                    terminal: "refused".into(),
+                    origin: "request".into(),
+                    code: "invalid_request".into(),
+                    message: format!(
+                        "entrypoint {:?} declares a single-image output schema and cannot return num_images={}",
+                        invoke.entrypoint, params.num_images
+                    ),
+                    traceback: String::new(),
+                }),
+                metrics: Some(Metrics {
+                    handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                    ..Default::default()
+                }),
+                ..Frame::default()
+            });
+        }
+
         let exec_result = if cpu_smoke_mode {
             run_cpu_smoke_pipeline(
                 &invoke.request_id,
@@ -786,7 +835,7 @@ impl ExecutorSession {
             Err(InvokeError::ExecutionFailed(msg)) => {
                 return Ok(Frame {
                     reply: "invoke".into(),
-                    ok: false,
+                    ok: true,
                     request_id: invoke.request_id,
                     quiescent: true,
                     outcome: Some(Outcome {
@@ -834,7 +883,7 @@ impl ExecutorSession {
                 }),
                 result_ref: Some(result_ref),
                 outputs,
-                max_output_bytes: Some(invoke.max_output_bytes),
+                max_output_bytes: (invoke.max_output_bytes > 0).then_some(invoke.max_output_bytes),
                 metrics: Some(Metrics {
                     handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
                     peak_vram_bytes: Some(
@@ -847,7 +896,7 @@ impl ExecutorSession {
             }),
             Err(err) => Ok(Frame {
                 reply: "invoke".into(),
-                ok: false,
+                ok: true,
                 request_id: invoke.request_id,
                 quiescent: true,
                 outcome: Some(Outcome {
@@ -991,6 +1040,13 @@ fn run_cpu_smoke_pipeline<W: Write>(
     let mut completed_steps = 0u64;
 
     for img_idx in 0..num_images {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(ExecutionOutcome {
+                images: Vec::new(),
+                cancelled: true,
+                peak_vram_bytes: 0,
+            });
+        }
         let img_seed = params.seed.wrapping_add(u64::from(img_idx));
         let mut acc = img_seed ^ prompt_hash;
         for s in 0..steps_per_image {
@@ -1006,6 +1062,13 @@ fn run_cpu_smoke_pipeline<W: Write>(
             acc = mix64(acc ^ sigma.to_bits() ^ (s as u64));
             completed_steps += 1;
             let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+            if cancel_flag.load(Ordering::Acquire) {
+                return Ok(ExecutionOutcome {
+                    images: Vec::new(),
+                    cancelled: true,
+                    peak_vram_bytes: 0,
+                });
+            }
             send_progress_frame(
                 writer,
                 request_id,
@@ -1031,6 +1094,13 @@ fn run_cpu_smoke_pipeline<W: Write>(
         let png_bytes = sdxl::png::encode_png_rgb(&rgb, params.width, params.height)
             .map_err(|e| InvokeError::ExecutionFailed(format!("PNG encode failed: {e}")))?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(ExecutionOutcome {
+                images: Vec::new(),
+                cancelled: true,
+                peak_vram_bytes: 0,
+            });
+        }
         send_progress_frame(
             writer,
             request_id,
@@ -1160,9 +1230,19 @@ fn run_flux2_gpu_pipeline<W: Write>(
     use flux_2::runner::gpu::Flux2GpuRunner;
     use flux_2::runner::{AttnBackend, BenchWeightLane, Flux2BenchConfig, Flux2BenchVariant};
     use sdxl::cuda_ops::StrassenConvVaeOps;
-    use sdxl::vae::VaeConfig;
     use sdxl::vae::gpu::AutoencoderKlGpuDecoder;
     use strassen::cuda_ffi::{CublasLt, CudaBlockGraphRuntime};
+
+    // Never silently fall back to synthetic random VAE weights on a real checkpoint.
+    let vae_source_ck: Arc<Checkpoint> = if let Some(ref vck) = loaded.vae_checkpoint {
+        Arc::clone(vck)
+    } else if loaded.primary_checkpoint.header().component("vae").is_some() {
+        Arc::clone(&loaded.primary_checkpoint)
+    } else {
+        return Err(InvokeError::ExecutionFailed(
+            "FLUX.2 checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models".into(),
+        ));
+    };
 
     let num_images = params.num_images.max(1);
     let txt_tokens = flux_2::FLUX2_MAX_TEXT_TOKENS;
@@ -1172,6 +1252,10 @@ fn run_flux2_gpu_pipeline<W: Write>(
         _ => Flux2BenchVariant::Dev,
     };
 
+    // Note: Prompt tokenization uses real `strassen::tokenizer` (`tokenizer.json`), while the
+    // live GPU text-encoder forward pass (Qwen3/Mistral via `cozy-llm` or `strassen`) is not
+    // wired yet; text conditioning currently uses deterministic prompt-hash+seed placeholder
+    // embeddings, and initial latent noise uses exact Box-Muller standard Gaussian `N(0, 1)`.
     let prompt_seed_mix = fnv1a64(params.prompt.as_bytes())
         ^ prompt_tokens.map_or(0, |seq| {
             seq.input_ids
@@ -1179,10 +1263,20 @@ fn run_flux2_gpu_pipeline<W: Write>(
                 .fold(0u64, |acc, &id| acc.wrapping_mul(131).wrapping_add(u64::from(id)))
         });
 
-    let mut images = Vec::with_capacity(num_images as usize);
+    let mut denoised_latents: Vec<(u64, Vec<f32>)> = Vec::with_capacity(num_images as usize);
     let mut peak_vram_bytes = 0u64;
+    let mut actual_per_img_steps = params.steps.max(1) as u64;
 
+    // Phase 1: Denoise all batch images on the warm `Flux2GpuRunner` (reusing resident weights &
+    // captured per-block `CUgraphExec` graphs across the batch).
     for img_idx in 0..num_images {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(ExecutionOutcome {
+                images: Vec::new(),
+                cancelled: true,
+                peak_vram_bytes,
+            });
+        }
         let img_seed = params.seed.wrapping_add(u64::from(img_idx));
         let cfg = Flux2BenchConfig {
             variant: bench_variant,
@@ -1232,12 +1326,14 @@ fn run_flux2_gpu_pipeline<W: Write>(
             .as_mut()
             .expect("warm FLUX.2 runner initialized above");
         let (_, _, img_tokens, t_tokens, in_c, txt_c) = warm.runner.dims();
-        let latent_bf16 = deterministic_bf16_conditioning(
+        // Unit Gaussian `N(0, 1)` initial latent noise matching FLUX.2 rectified-flow priors.
+        let latent_bf16 = deterministic_gaussian_bf16(
             img_seed ^ 0x464c_5558_3200_0001,
             img_tokens * (in_c as usize),
-            0.5,
+            1.0,
         );
-        let text_bf16 = deterministic_bf16_conditioning(
+        // Placeholder prompt-hash+seed text embeddings until GPU Qwen3/Mistral encoder is wired.
+        let text_bf16 = deterministic_gaussian_bf16(
             img_seed ^ prompt_seed_mix ^ 0x464c_5558_3200_0002,
             t_tokens * (txt_c as usize),
             0.1,
@@ -1247,10 +1343,9 @@ fn run_flux2_gpu_pipeline<W: Write>(
             .map_err(|e| InvokeError::ExecutionFailed(e.to_string()))?;
 
         let mut io_err: Option<io::Error> = None;
-        let mut actual_per_img_steps = params.steps as u64;
         let denoise = warm
             .runner
-            .run_with_progress(&cfg, |step, per_img_total, step_ms| {
+            .run_with_progress(&cfg, Some(cancel_flag), |step, per_img_total, step_ms| {
                 actual_per_img_steps = per_img_total.max(1) as u64;
                 let total_steps_all = actual_per_img_steps * u64::from(num_images);
                 let global_step = u64::from(img_idx) * actual_per_img_steps + (step as u64);
@@ -1277,35 +1372,58 @@ fn run_flux2_gpu_pipeline<W: Write>(
             return Ok(ExecutionOutcome {
                 images: Vec::new(),
                 cancelled: true,
-                peak_vram_bytes: denoise.report.peak_vram_bytes,
+                peak_vram_bytes: peak_vram_bytes.max(denoise.report.peak_vram_bytes),
             });
         }
         peak_vram_bytes = peak_vram_bytes.max(denoise.report.peak_vram_bytes);
+        denoised_latents.push((img_seed, denoise.latent_f32));
+    }
 
-        // Decode FLUX.2 packed latent via `AutoencoderKLFlux2` (`sdxl::vae::gpu`) -> PNG bytes.
-        let decode_t0 = Instant::now();
-        let vae_runtime = CudaBlockGraphRuntime::new_on_device(device, 0)
-            .map_err(|e| InvokeError::ExecutionFailed(format!("VAE CUDA runtime init: {e}")))?;
-        let vae_cublas = CublasLt::load()
-            .map_err(|e| InvokeError::ExecutionFailed(format!("VAE cuBLASLt load: {e}")))?;
-        let vae_ops = StrassenConvVaeOps::load(sidecar_path)
-            .map_err(|e| InvokeError::ExecutionFailed(format!("VAE sidecar load: {e}")))?;
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok(ExecutionOutcome {
+            images: Vec::new(),
+            cancelled: true,
+            peak_vram_bytes,
+        });
+    }
 
-        let vae_decoder = if let Some(ref vck) = loaded.vae_checkpoint {
-            AutoencoderKlGpuDecoder::from_checkpoint(&vae_runtime, vck)
-        } else if loaded.primary_checkpoint.header().component("vae").is_some() {
-            AutoencoderKlGpuDecoder::from_checkpoint(&vae_runtime, &loaded.primary_checkpoint)
-        } else {
-            AutoencoderKlGpuDecoder::synthetic(&vae_runtime, VaeConfig::flux2(), img_seed)
-        }
+    // Phase 2: Under constrained VRAM budgets (< 24 GiB), release the warm transformer runner and
+    // reclaim `varena` driver pages BEFORE allocating `AutoencoderKLFlux2` (mirroring SDXL's
+    // `release_unet_for_vae`) so transformer + VAE never co-reside and OOM 6–16 GiB GPUs.
+    const FLUX2_CORESIDENT_VAE_MIN_VRAM: u64 = 24 * 1024 * 1024 * 1024;
+    if vram_budget_bytes < FLUX2_CORESIDENT_VAE_MIN_VRAM {
+        loaded.warm_flux2 = None;
+        let _ = strassen::alloc::make_driver_room(device);
+    }
+
+    // Phase 3: Allocate a single `AutoencoderKLFlux2` decoder instance and decode all batch latents.
+    let vae_runtime = CudaBlockGraphRuntime::new_on_device(device, 0)
+        .map_err(|e| InvokeError::ExecutionFailed(format!("VAE CUDA runtime init: {e}")))?;
+    let vae_cublas = CublasLt::load()
+        .map_err(|e| InvokeError::ExecutionFailed(format!("VAE cuBLASLt load: {e}")))?;
+    let vae_ops = StrassenConvVaeOps::load(sidecar_path)
+        .map_err(|e| InvokeError::ExecutionFailed(format!("VAE sidecar load: {e}")))?;
+    let vae_decoder = AutoencoderKlGpuDecoder::from_checkpoint(&vae_runtime, &vae_source_ck)
         .map_err(|e| InvokeError::ExecutionFailed(format!("FLUX.2 VAE init: {e}")))?;
 
+    let mut images = Vec::with_capacity(denoised_latents.len());
+    let total_steps_all = actual_per_img_steps * u64::from(num_images);
+
+    for (img_idx, (img_seed, latent_f32)) in denoised_latents.into_iter().enumerate() {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(ExecutionOutcome {
+                images: Vec::new(),
+                cancelled: true,
+                peak_vram_bytes,
+            });
+        }
+        let decode_t0 = Instant::now();
         let (rgb, vrep) = vae_decoder
             .decode_host_f32(
                 &vae_runtime,
                 &vae_cublas,
                 &vae_ops,
-                &denoise.latent_f32,
+                &latent_f32,
                 params.width,
                 params.height,
             )
@@ -1315,15 +1433,21 @@ fn run_flux2_gpu_pipeline<W: Write>(
         let png_bytes = sdxl::png::encode_png_rgb(&rgb, params.width, params.height)
             .map_err(|e| InvokeError::ExecutionFailed(format!("PNG encode failed: {e}")))?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
-        let total_steps_all = actual_per_img_steps * u64::from(num_images);
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(ExecutionOutcome {
+                images: Vec::new(),
+                cancelled: true,
+                peak_vram_bytes,
+            });
+        }
         send_progress_frame(
             writer,
             &invoke.request_id,
             "decoding",
-            u64::from(img_idx) + 1,
+            (img_idx as u64) + 1,
             u64::from(num_images),
             decode_ms,
-            total_steps_all + u64::from(img_idx) + 1,
+            total_steps_all + (img_idx as u64) + 1,
         )
         .map_err(InvokeError::Io)?;
 
@@ -1357,12 +1481,28 @@ fn run_sdxl_gpu_pipeline<W: Write>(
     use sdxl::runner::SdxlBenchConfig;
     use sdxl::runner::gpu::SdxlGpuRunner;
 
+    // Never silently fall back to synthetic VAE weights on a real SDXL checkpoint.
+    if loaded.vae_checkpoint.is_none()
+        && loaded.primary_checkpoint.header().component("vae").is_none()
+    {
+        return Err(InvokeError::ExecutionFailed(
+            "SDXL checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models".into(),
+        ));
+    }
+
     let num_images = params.num_images.max(1);
     let total_denoise_steps = (params.steps as u64) * u64::from(num_images);
     let mut images = Vec::with_capacity(num_images as usize);
     let mut peak_vram_bytes = 0u64;
 
     for img_idx in 0..num_images {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(ExecutionOutcome {
+                images: Vec::new(),
+                cancelled: true,
+                peak_vram_bytes,
+            });
+        }
         let img_seed = params.seed.wrapping_add(u64::from(img_idx));
         let cfg = SdxlBenchConfig {
             store_path: None,
@@ -1401,6 +1541,7 @@ fn run_sdxl_gpu_pipeline<W: Write>(
             .run_with_progress(
                 &cfg,
                 loaded.vae_checkpoint.as_deref(),
+                Some(cancel_flag),
                 |step, _per_img_total, step_ms| {
                     let global_step = step_offset + (step as u64);
                     if let Err(e) = send_progress_frame(
@@ -1428,7 +1569,7 @@ fn run_sdxl_gpu_pipeline<W: Write>(
             return Ok(ExecutionOutcome {
                 images: Vec::new(),
                 cancelled: true,
-                peak_vram_bytes: generated.report.peak_vram_bytes,
+                peak_vram_bytes: peak_vram_bytes.max(generated.report.peak_vram_bytes),
             });
         }
         peak_vram_bytes = peak_vram_bytes.max(generated.report.peak_vram_bytes);
@@ -1439,6 +1580,13 @@ fn run_sdxl_gpu_pipeline<W: Write>(
         let png_bytes = sdxl::png::encode_png_rgb(&rgb, params.width, params.height)
             .map_err(|e| InvokeError::ExecutionFailed(format!("PNG encode failed: {e}")))?;
 
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(ExecutionOutcome {
+                images: Vec::new(),
+                cancelled: true,
+                peak_vram_bytes,
+            });
+        }
         send_progress_frame(
             writer,
             &invoke.request_id,
@@ -1509,23 +1657,95 @@ fn discover_sidecar_path(override_path: Option<&Path>, arch: SmArch) -> Option<P
     cwd_candidate.is_file().then_some(cwd_candidate)
 }
 
+/// Box-Muller standard Gaussian `N(0, sigma^2)` generator serialized as little-endian BF16.
 #[cfg(feature = "cuda")]
-fn deterministic_bf16_conditioning(seed: u64, count: usize, scale: f32) -> Vec<u8> {
+fn deterministic_gaussian_bf16(seed: u64, count: usize, sigma: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(count * 2);
     let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     if state == 0 {
         state = 0x517c_c1b7_2722_0a95;
     }
-    for _ in 0..count {
+    let mut next_u01 = || -> f64 {
         state ^= state >> 12;
         state ^= state << 25;
         state ^= state >> 27;
         let s = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
-        let unit = ((s >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0;
-        let bits = strassen::scheduler::f32_to_bf16_bits(unit * scale);
-        out.extend_from_slice(&bits.to_le_bytes());
+        // Open interval `(0, 1]` so `ln(u1)` is always finite.
+        (((s >> 11) as f64) + 0.5) / ((1u64 << 53) as f64)
+    };
+    let mut emitted = 0usize;
+    while emitted < count {
+        let u1 = next_u01();
+        let u2 = next_u01();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = std::f64::consts::TAU * u2;
+        let z0 = (r * theta.cos()) as f32 * sigma;
+        let z1 = (r * theta.sin()) as f32 * sigma;
+        out.extend_from_slice(&strassen::scheduler::f32_to_bf16_bits(z0).to_le_bytes());
+        emitted += 1;
+        if emitted < count {
+            out.extend_from_slice(&strassen::scheduler::f32_to_bf16_bits(z1).to_le_bytes());
+            emitted += 1;
+        }
     }
     out
+}
+
+/// Validate `invoke.spool` before creating or writing any artifact: reject empty paths,
+/// `..` parent traversals, and symlinks (matching TensorD's `O_NOFOLLOW` spool custody).
+fn validate_spool_dir(spool: &Path) -> io::Result<()> {
+    if spool.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invoke.spool path must not be empty",
+        ));
+    }
+    if spool.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "invoke.spool {:?} must not contain parent-directory traversal (`..`)",
+                spool
+            ),
+        ));
+    }
+    match fs::symlink_metadata(spool) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invoke.spool {:?} must not be a symlink", spool),
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invoke.spool {:?} exists and is not a directory", spool),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(spool)?;
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// Refuse to overwrite a pre-existing symlink inside the spool directory.
+fn write_spool_file_checked(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to write through symlinked spool file {:?}", path),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    fs::write(path, bytes)
 }
 
 /// Write PNG artifact files into `<spool>/image-{i}` and the canonical `result.canonical`
@@ -1537,7 +1757,7 @@ fn write_invoke_outputs(
     params: &GenerationParams,
     images: &[GeneratedImage],
 ) -> io::Result<(ResultRef, Vec<Output>)> {
-    fs::create_dir_all(&invoke.spool)?;
+    validate_spool_dir(&invoke.spool)?;
 
     let mut total_bytes = 0u64;
     let mut outputs = Vec::with_capacity(images.len());
@@ -1560,7 +1780,7 @@ fn write_invoke_outputs(
         // `attempt:<request_id>/image/<idx>` -> `<spool>/image-<idx>`.
         let asset_ref = format!("attempt:{}/image/{idx}", invoke.request_id);
         let spool_file = invoke.spool.join(format!("image-{idx}"));
-        fs::write(&spool_file, &img.png_bytes)?;
+        write_spool_file_checked(&spool_file, &img.png_bytes)?;
 
         let png_digest = format!("sha256:{}", hex_digest(&img.png_bytes));
         outputs.push(Output {
@@ -1604,7 +1824,7 @@ fn write_invoke_outputs(
     let doc_bytes = serde_json::to_vec(&Value::Object(doc))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let doc_path = invoke.spool.join(RESULT_DOCUMENT);
-    fs::write(&doc_path, &doc_bytes)?;
+    write_spool_file_checked(&doc_path, &doc_bytes)?;
 
     let result_ref = ResultRef {
         digest: format!("sha256:{}", hex_digest(&doc_bytes)),
@@ -1840,10 +2060,10 @@ fn cancelled_invoke_frame(request_id: &str, t0: Instant) -> Frame {
         request_id: request_id.to_owned(),
         quiescent: true,
         outcome: Some(Outcome {
-            terminal: "cancelled".into(),
+            terminal: "canceled".into(),
             origin: "request".into(),
-            code: "cancelled".into(),
-            message: "cancelled cleanly before block launch".into(),
+            code: "canceled".into(),
+            message: "canceled cleanly".into(),
             traceback: String::new(),
         }),
         metrics: Some(Metrics {
@@ -1909,6 +2129,7 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write>(
 ) -> Result<()> {
     enum ReaderMsg {
         Command(Command),
+        CancelCleanup(String),
         DecodeError(String),
         Eof,
         IoError(io::Error),
@@ -1927,7 +2148,10 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write>(
                 Ok(Some(raw)) => match Command::decode(&raw) {
                     Ok(Command::Cancel(cancel)) => {
                         mark_cancelled(&cancel_reg, &cancel.request_id);
-                        if tx.send(ReaderMsg::Command(Command::Cancel(cancel))).is_err() {
+                        // Send cleanup-only message so the main thread drops any queued
+                        // preparation without re-inserting a stale flag after `on_invoke`
+                        // has already observed cancellation and cleared the registry entry.
+                        if tx.send(ReaderMsg::CancelCleanup(cancel.request_id)).is_err() {
                             break;
                         }
                     }
@@ -1965,6 +2189,9 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write>(
                     break;
                 }
             },
+            ReaderMsg::CancelCleanup(request_id) => {
+                session.on_cancel_cleanup(&request_id);
+            }
             ReaderMsg::DecodeError(err) => {
                 if let Err(io_err) =
                     write_frame(&mut *writer, &refusal("unknown", "decode_error", &err))
@@ -2139,10 +2366,16 @@ fn open_binding_checkpoint(
             .snapshot
             .strip_prefix("sha256:")
             .unwrap_or(&binding.snapshot);
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Weights(format!(
+                "invalid snapshot sha256 digest {:?}",
+                binding.snapshot
+            )));
+        }
         let blob_path = store_path
             .join("blobs")
-            .join(&digest[..2.min(digest.len())])
-            .join(&digest[2.min(digest.len())..4.min(digest.len())])
+            .join(&digest[..2])
+            .join(&digest[2..4])
             .join(digest);
         let len = std::fs::metadata(&blob_path).map_err(Error::Io)?.len();
         let obj = ObjectRef {
@@ -2175,15 +2408,26 @@ fn decode_base64(input: &str) -> std::result::Result<Vec<u8>, String> {
             _ => None,
         }
     };
-    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for chunk in cleaned.as_chunks::<4>().0 {
+    let chunks = cleaned.as_chunks::<4>().0;
+    let total_chunks = chunks.len();
+    let mut out = Vec::with_capacity(total_chunks * 3);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
         let a = val(chunk[0]).ok_or_else(|| "invalid base64 character".to_owned())?;
         let b = val(chunk[1]).ok_or_else(|| "invalid base64 character".to_owned())?;
         out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err("malformed base64 padding".into());
+            }
+        } else {
             let c = val(chunk[2]).ok_or_else(|| "invalid base64 character".to_owned())?;
             out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
+            if chunk[3] == b'=' {
+                if !is_last {
+                    return Err("malformed base64 padding".into());
+                }
+            } else {
                 let d = val(chunk[3]).ok_or_else(|| "invalid base64 character".to_owned())?;
                 out.push((c << 6) | d);
             }
@@ -2562,7 +2806,11 @@ mod tests {
         assert!(replies[5].ok);
         assert_eq!(
             replies[5].outcome.as_ref().map(|o| o.terminal.as_str()),
-            Some("cancelled")
+            Some("canceled")
+        );
+        assert_eq!(
+            replies[5].outcome.as_ref().map(|o| o.code.as_str()),
+            Some("canceled")
         );
     }
 
@@ -2864,5 +3112,276 @@ mod tests {
         assert_eq!(doc["image"]["asset_ref"], json!("attempt:req-sdxl-1/image/0"));
         let png = fs::read(spool.join("image-0")).unwrap();
         verify_png_dimensions(&png, 1344, 768);
+    }
+
+    #[test]
+    fn mid_stream_cancel_does_not_leak_flag_and_retry_with_same_request_id_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+
+        let (mut client, server_stream) = platform::ipc::pair().unwrap();
+        let cfg = ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        };
+        let worker = std::thread::spawn(move || serve_ipc_stream(server_stream, cfg));
+
+        let mut client_reader = client.try_clone().unwrap();
+        let mut recv_frame = || -> Frame {
+            let raw = read_frame(&mut client_reader)
+                .unwrap()
+                .expect("expected frame");
+            serde_json::from_slice(&raw).unwrap()
+        };
+
+        // Hello + Start + Load
+        write_frame(&mut client, &Command::Hello).unwrap();
+        assert!(recv_frame().ok);
+        write_frame(&mut client, &sample_start_command()).unwrap();
+        assert!(recv_frame().ok);
+        write_frame(&mut client, &sample_load_command(&header_path)).unwrap();
+        assert!(recv_frame().ok);
+
+        // Prepare a 200-step request and cancel it mid-stream over split IPC!
+        write_frame(
+            &mut client,
+            &Command::PrepareRequest(PrepareRequest {
+                request_id: "req-retry-id".into(),
+                construction: "c1".into(),
+                entrypoint: "generate".into(),
+                payload: Json(json!({ "width": 64, "height": 64, "steps": 200 })),
+                attention_kernel: String::new(),
+                bits: 8,
+                input_metadata: BTreeMap::new(),
+            }),
+        )
+        .unwrap();
+        assert!(recv_frame().ok);
+
+        let spool1 = dir.path().join("spool-canceled");
+        write_frame(
+            &mut client,
+            &Command::Invoke(Box::new(Invoke {
+                entrypoint: "generate".into(),
+                ..match sample_invoke_command("req-retry-id", &spool1) {
+                    Command::Invoke(inv) => *inv,
+                    _ => unreachable!(),
+                }
+            })),
+        )
+        .unwrap();
+
+        let mut sent_cancel = false;
+        let cancel_reply = loop {
+            let f = recv_frame();
+            if f.event == Some(Event::Progress) {
+                if !sent_cancel {
+                    write_frame(
+                        &mut client,
+                        &Command::Cancel(Cancel {
+                            request_id: "req-retry-id".into(),
+                        }),
+                    )
+                    .unwrap();
+                    sent_cancel = true;
+                }
+            } else {
+                break f;
+            }
+        };
+        assert_eq!(cancel_reply.reply, "invoke");
+        assert!(cancel_reply.ok);
+        assert!(cancel_reply.quiescent);
+        assert_eq!(
+            cancel_reply.outcome.as_ref().map(|o| o.terminal.as_str()),
+            Some("canceled")
+        );
+
+        // Immediately retry the EXACT SAME request_id: must NOT see a stale cancel flag!
+        write_frame(
+            &mut client,
+            &Command::PrepareRequest(PrepareRequest {
+                request_id: "req-retry-id".into(),
+                construction: "c1".into(),
+                entrypoint: "generate".into(),
+                payload: Json(json!({ "width": 64, "height": 64, "steps": 2 })),
+                attention_kernel: String::new(),
+                bits: 8,
+                input_metadata: BTreeMap::new(),
+            }),
+        )
+        .unwrap();
+        assert!(recv_frame().ok);
+
+        let spool2 = dir.path().join("spool-retried");
+        write_frame(
+            &mut client,
+            &Command::Invoke(Box::new(Invoke {
+                entrypoint: "generate".into(),
+                ..match sample_invoke_command("req-retry-id", &spool2) {
+                    Command::Invoke(inv) => *inv,
+                    _ => unreachable!(),
+                }
+            })),
+        )
+        .unwrap();
+
+        let retry_reply = loop {
+            let f = recv_frame();
+            if f.event != Some(Event::Progress) {
+                break f;
+            }
+        };
+        assert_eq!(retry_reply.reply, "invoke");
+        assert!(retry_reply.ok);
+        assert_eq!(
+            retry_reply.outcome.as_ref().map(|o| o.terminal.as_str()),
+            Some("succeeded")
+        );
+        assert!(retry_reply.result_ref.is_some());
+
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        drop(client_reader);
+        drop(client);
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn single_image_schema_refuses_num_images_gt_1_and_zero_max_output_bytes_maps_to_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+
+        let iface_path = dir.path().join("iface.json");
+        fs::write(
+            &iface_path,
+            json!({
+                "format": "cozy.package.interface/1",
+                "entrypoints": [{
+                    "name": "generate",
+                    "result": {
+                        "fields": [{ "name": "image", "type": { "asset": "image" } }]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let spool = dir.path().join("spool-zero-cap");
+        let cfg = ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        };
+        let commands = vec![
+            Command::Hello,
+            Command::Start(Start {
+                devices: "cuda:0".into(),
+                application: "flux-2".into(),
+                package_interface: iface_path,
+                sequence_parallel_degree: 1,
+                import_only: false,
+                call_interfaces: vec![],
+                constructions: vec![],
+                memo: None,
+                gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
+                shared: false,
+                display_limit: vec![],
+                display_pace: None,
+                dev: false,
+            }),
+            sample_load_command(&header_path),
+            // num_images=2 on OutputSchema::Single("image") must be refused!
+            Command::PrepareRequest(PrepareRequest {
+                request_id: "req-single-bad".into(),
+                construction: "c1".into(),
+                entrypoint: "generate".into(),
+                payload: Json(json!({ "width": 64, "height": 64, "steps": 2, "num_images": 2 })),
+                attention_kernel: String::new(),
+                bits: 8,
+                input_metadata: BTreeMap::new(),
+            }),
+            // num_images=1 with max_output_bytes == 0 must succeed with Frame.max_output_bytes == None!
+            Command::PrepareRequest(PrepareRequest {
+                request_id: "req-single-ok".into(),
+                construction: "c1".into(),
+                entrypoint: "generate".into(),
+                payload: Json(json!({ "width": 64, "height": 64, "steps": 2, "num_images": 1 })),
+                attention_kernel: String::new(),
+                bits: 8,
+                input_metadata: BTreeMap::new(),
+            }),
+            Command::Invoke(Box::new(Invoke {
+                entrypoint: "generate".into(),
+                max_output_bytes: 0,
+                ..match sample_invoke_command("req-single-ok", &spool) {
+                    Command::Invoke(inv) => *inv,
+                    _ => unreachable!(),
+                }
+            })),
+        ];
+
+        let frames = round_trip_commands(commands, cfg);
+        assert_eq!(frames[3].reply, "prepare_request");
+        assert!(!frames[3].ok);
+        assert_eq!(frames[3].code, "invalid_request");
+
+        let invoke_reply = frames.last().unwrap();
+        assert_eq!(invoke_reply.reply, "invoke");
+        assert!(invoke_reply.ok);
+        assert_eq!(
+            invoke_reply.outcome.as_ref().map(|o| o.terminal.as_str()),
+            Some("succeeded")
+        );
+        assert_eq!(invoke_reply.max_output_bytes, None);
+    }
+
+    #[test]
+    fn spool_validation_digest_validation_and_base64_padding_reject_malformed_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Empty spool and `..` parent traversal rejected.
+        assert!(validate_spool_dir(Path::new("")).is_err());
+        assert!(validate_spool_dir(&dir.path().join("../escape")).is_err());
+
+        // 2. Symlinked spool directory and symlinked output file rejected on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_dir = dir.path().join("real");
+            fs::create_dir_all(&real_dir).unwrap();
+            let link_dir = dir.path().join("link-spool");
+            symlink(&real_dir, &link_dir).unwrap();
+            assert!(validate_spool_dir(&link_dir).is_err());
+
+            let target = dir.path().join("target.bin");
+            fs::write(&target, b"victim").unwrap();
+            let link_file = real_dir.join("image-0");
+            symlink(&target, &link_file).unwrap();
+            assert!(write_spool_file_checked(&link_file, b"new").is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"victim");
+        }
+
+        // 3. Invalid non-hex / short snapshot digest rejected in `open_binding_checkpoint`.
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let bad_binding = Binding {
+            store: store.root().to_string_lossy().into_owned(),
+            snapshot: "sha256:../etc/passwd".into(),
+            ..Default::default()
+        };
+        assert!(open_binding_checkpoint(&bad_binding, None).is_err());
+        let short_binding = Binding {
+            store: store.root().to_string_lossy().into_owned(),
+            snapshot: "sha256:abcd".into(),
+            ..Default::default()
+        };
+        assert!(open_binding_checkpoint(&short_binding, None).is_err());
+
+        // 4. Malformed mid-stream base64 padding rejected cleanly.
+        assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
+        assert!(decode_base64("AA=A").is_err());
+        assert!(decode_base64("AA==AAAA").is_err());
+        assert!(decode_base64("AAA=AAAA").is_err());
     }
 }

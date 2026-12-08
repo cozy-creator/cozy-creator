@@ -457,6 +457,7 @@ pub mod gpu {
     use std::io::Write;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
     use tensorfs::store::{Checkpoint, Store};
@@ -1152,16 +1153,17 @@ pub mod gpu {
         /// `CUgraphExec` graphs on step 0 and replaying them on steps `1..steps` with hardware-
         /// overlapped async `varena` lookahead prefetch, returning complete timing/VRAM/parity telemetry.
         pub fn run_benchmark(&mut self, config: &Flux2BenchConfig) -> Result<Flux2BenchReport> {
-            self.run_with_progress(config, |_, _, _| Ok(true))
+            self.run_with_progress(config, None, |_, _, _| Ok(true))
                 .map(|out| out.report)
         }
 
-        /// Execute `config.steps` FLUX.2 denoising steps on GPU, invoking `on_step(step_1based,
-        /// total_steps, step_ms)` after each step. Returning `Ok(false)` cancels cleanly after
-        /// the current step.
+        /// Execute `config.steps` FLUX.2 denoising steps on GPU, checking `cancel_flag` before
+        /// step 0, before every step, and before invoking `on_step(step_1based, total_steps,
+        /// step_ms)`. Returning `Ok(false)` from `on_step` also cancels cleanly.
         pub fn run_with_progress(
             &mut self,
             config: &Flux2BenchConfig,
+            cancel_flag: Option<&AtomicBool>,
             mut on_step: impl FnMut(usize, usize, f64) -> Result<bool>,
         ) -> Result<Flux2DenoiseOutput> {
             let timesteps = if let Some(ref sigmas) = self.loaded_sigmas {
@@ -1225,6 +1227,10 @@ pub mod gpu {
             let denoise_start = Instant::now();
 
             for (step_idx, win) in timesteps.windows(2).enumerate() {
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    cancelled = true;
+                    break;
+                }
                 let t_now = win[0];
                 let t_next = win[1];
                 let step_t0 = Instant::now();
@@ -1432,6 +1438,10 @@ pub mod gpu {
                     }
                 }
 
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    cancelled = true;
+                    break;
+                }
                 if !on_step(step_idx + 1, total_steps, this_step_ms)? {
                     cancelled = true;
                     break;

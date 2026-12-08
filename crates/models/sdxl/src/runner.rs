@@ -113,7 +113,7 @@ pub mod gpu {
     use std::io::Write;
     use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Instant;
 
     use strassen::cuda_ffi::varena_bridge::{
@@ -931,16 +931,18 @@ pub mod gpu {
 
         /// Execute the full SDXL denoising loop + optional zero-Python GPU Conv2d VAE decode.
         pub fn run_benchmark(&mut self, config: &SdxlBenchConfig) -> Result<SdxlBenchReport> {
-            self.run_with_progress(config, None, |_, _, _| Ok(true), || Ok(()))
+            self.run_with_progress(config, None, None, |_, _, _| Ok(true), || Ok(()))
                 .map(|out| out.report)
         }
 
-        /// Execute the SDXL denoising loop + optional Conv2d VAE decode with per-step progress
-        /// callbacks and cooperative cancellation.
+        /// Execute the SDXL denoising loop + optional Conv2d VAE decode with early cancellation
+        /// checks (before step 0, before every step, before progress emission, and before VAE
+        /// decode) and per-step progress callbacks.
         pub fn run_with_progress(
             &mut self,
             config: &SdxlBenchConfig,
             vae_checkpoint: Option<&Checkpoint>,
+            cancel_flag: Option<&AtomicBool>,
             mut on_step: impl FnMut(usize, usize, f64) -> Result<bool>,
             mut on_decode_start: impl FnMut() -> Result<()>,
         ) -> Result<SdxlGenerateOutput> {
@@ -970,6 +972,10 @@ pub mod gpu {
             let mut cancelled = false;
 
             for (step_idx, &t_val) in sched.timesteps.iter().enumerate() {
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    cancelled = true;
+                    break;
+                }
                 let sigma = sched.sigmas[step_idx];
                 let sigma_next = sched.sigmas[step_idx + 1];
                 let step_t0 = Instant::now();
@@ -1078,6 +1084,10 @@ pub mod gpu {
                     peak_vram_bytes = peak_vram_bytes.max(total.saturating_sub(free) as u64);
                 }
 
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    cancelled = true;
+                    break;
+                }
                 if !on_step(step_idx + 1, total_steps, this_step_ms)? {
                     cancelled = true;
                     break;
@@ -1127,6 +1137,10 @@ pub mod gpu {
             let mut pixel_stats = None;
             let mut rgb_out = None;
 
+            if !cancelled && cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                cancelled = true;
+            }
+
             if !cancelled && (!config.skip_vae || config.out_image.is_some()) {
                 on_decode_start()?;
                 self.release_unet_for_vae()?;
@@ -1140,7 +1154,9 @@ pub mod gpu {
                     if ck.header().component("vae").is_some() {
                         AutoencoderKlGpuDecoder::from_checkpoint(&self.runtime, ck)?
                     } else {
-                        AutoencoderKlGpuDecoder::synthetic(&self.runtime, VaeConfig::sdxl(), config.seed)?
+                        return Err(SdxlError::Weights(
+                            "SDXL checkpoint is missing required `vae` component and no companion VAE checkpoint was provided".into(),
+                        ));
                     }
                 } else {
                     AutoencoderKlGpuDecoder::synthetic(&self.runtime, VaeConfig::sdxl(), config.seed)?
