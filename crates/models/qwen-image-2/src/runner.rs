@@ -1445,12 +1445,32 @@ pub mod gpu {
             let n_prefix = self.scratch.norm_buf.ptr();
             let n_target = n_prefix + prefix_bytes;
 
-            // 1. img_norm1 * (1 + scale1): row 1 for prefix, row 0 for target.
-            self.ops.adaln_modulate_bf16(
-                h_prefix, 0, scale1_p, n_prefix, p_len as i64, d as i32, 0, cfg.eps, stream,
+            // 1. img_norm1 * (1 + scale1): row 1 for prefix, row 0 for target (single-pass LayerNorm+AdaLN).
+            self.ops.fused_adaln_layernorm_bf16(
+                n_prefix,
+                h_prefix,
+                None,
+                None,
+                None,
+                Some(scale1_p),
+                p_len as i64,
+                d as i32,
+                0,
+                cfg.eps,
+                stream,
             )?;
-            self.ops.adaln_modulate_bf16(
-                h_target, 0, scale1_t, n_target, img_len as i64, d as i32, 0, cfg.eps, stream,
+            self.ops.fused_adaln_layernorm_bf16(
+                n_target,
+                h_target,
+                None,
+                None,
+                None,
+                Some(scale1_t),
+                img_len as i64,
+                d as i32,
+                0,
+                cfg.eps,
+                stream,
             )?;
 
             // 2. Q, K, V GEMMs over full `S` tokens into `work_buf = [Q; K; V; AttnOut]`.
@@ -1502,41 +1522,23 @@ pub mod gpu {
                 stream,
             )?;
 
-            // 3. Per-head Q/K RMSNorm + interleaved 3-axis M-RoPE on `[0..S]`.
-            self.ops.qk_rms_norm_bf16(
-                q_ptr,
-                block.tensor_va(&format!("{p}.attn.norm_q.weight"))?,
-                q_ptr,
-                s as i64,
-                heads,
-                head_dim,
-                d as i64,
-                cfg.eps,
-                stream,
-            )?;
-            self.ops.qk_rms_norm_bf16(
-                k_ptr,
-                block.tensor_va(&format!("{p}.attn.norm_k.weight"))?,
-                k_ptr,
-                s as i64,
-                heads,
-                head_dim,
-                d as i64,
-                cfg.eps,
-                stream,
-            )?;
-            self.ops.rope_4d_bf16(
+            // 3. Fused per-head Q/K RMSNorm + interleaved 3-axis M-RoPE on `[0..S]` (1 pass instead of 3).
+            self.ops.fused_qk_rmsnorm_rope_bf16(
                 q_ptr,
                 Some(k_ptr),
+                Some(block.tensor_va(&format!("{p}.attn.norm_q.weight"))?),
+                Some(block.tensor_va(&format!("{p}.attn.norm_k.weight"))?),
                 self.scratch.cos_table.ptr(),
                 self.scratch.sin_table.ptr(),
                 1,
                 s as i32,
                 heads,
                 head_dim,
+                head_dim,
                 d as i64,
                 d as i64,
                 true, // Qwen-Image 2.1 M-RoPE is interleaved `(2p, 2p+1)`
+                cfg.eps,
                 stream,
             )?;
 
@@ -1625,19 +1627,53 @@ pub mod gpu {
                 self.sm_count,
                 stream,
             )?;
-            self.ops.gated_residual_bf16(
-                h_prefix, n_prefix, Some(gate1_p), p_len as i64, d as i32, 0, stream,
+            self.ops.fused_gate_residual_bf16(
+                h_prefix,
+                h_prefix,
+                n_prefix,
+                Some(gate1_p),
+                p_len as i64,
+                d as i32,
+                0,
+                stream,
             )?;
-            self.ops.gated_residual_bf16(
-                h_target, n_target, Some(gate1_t), img_len as i64, d as i32, 0, stream,
+            self.ops.fused_gate_residual_bf16(
+                h_target,
+                h_target,
+                n_target,
+                Some(gate1_t),
+                img_len as i64,
+                d as i32,
+                0,
+                stream,
             )?;
 
             // 7. img_norm2 * (1 + scale2) -> SwiGLU (`gate_layer`, `proj`, `silu_mul`, `out`) -> residual.
-            self.ops.adaln_modulate_bf16(
-                h_prefix, 0, scale2_p, n_prefix, p_len as i64, d as i32, 0, cfg.eps, stream,
+            self.ops.fused_adaln_layernorm_bf16(
+                n_prefix,
+                h_prefix,
+                None,
+                None,
+                None,
+                Some(scale2_p),
+                p_len as i64,
+                d as i32,
+                0,
+                cfg.eps,
+                stream,
             )?;
-            self.ops.adaln_modulate_bf16(
-                h_target, 0, scale2_t, n_target, img_len as i64, d as i32, 0, cfg.eps, stream,
+            self.ops.fused_adaln_layernorm_bf16(
+                n_target,
+                h_target,
+                None,
+                None,
+                None,
+                Some(scale2_t),
+                img_len as i64,
+                d as i32,
+                0,
+                cfg.eps,
+                stream,
             )?;
 
             let mlp_gate_ptr = self.scratch.work_buf.ptr();
@@ -1695,11 +1731,25 @@ pub mod gpu {
                 self.sm_count,
                 stream,
             )?;
-            self.ops.gated_residual_bf16(
-                h_prefix, n_prefix, Some(gate2_p), p_len as i64, d as i32, 0, stream,
+            self.ops.fused_gate_residual_bf16(
+                h_prefix,
+                h_prefix,
+                n_prefix,
+                Some(gate2_p),
+                p_len as i64,
+                d as i32,
+                0,
+                stream,
             )?;
-            self.ops.gated_residual_bf16(
-                h_target, n_target, Some(gate2_t), img_len as i64, d as i32, 0, stream,
+            self.ops.fused_gate_residual_bf16(
+                h_target,
+                h_target,
+                n_target,
+                Some(gate2_t),
+                img_len as i64,
+                d as i32,
+                0,
+                stream,
             )?;
             Ok(())
         }
@@ -1738,13 +1788,15 @@ pub mod gpu {
             let d = cfg.hidden_dim() as usize;
 
             let target_ptr = self.scratch.hidden.ptr_at(target_offset_tokens * d * 2)?;
-            // `QwenImage21AdaLayerNormContinuous`: scale-only (row 0 = target), NO shift (`0`).
+            // `QwenImage21AdaLayerNormContinuous`: scale-only (row 0 = target), NO shift (`None`).
             let final_scale = self.scratch.norm_out_scale.ptr();
-            self.ops.adaln_modulate_bf16(
-                target_ptr,
-                0,
-                final_scale,
+            self.ops.fused_adaln_layernorm_bf16(
                 self.scratch.norm_buf.ptr(),
+                target_ptr,
+                None,
+                None,
+                None,
+                Some(final_scale),
                 self.img_tokens as i64,
                 d as i32,
                 0,
@@ -1934,12 +1986,14 @@ pub mod gpu {
         let cos_tgt = scratch.cos_table.ptr() + rope_target_off;
         let sin_tgt = scratch.sin_table.ptr() + rope_target_off;
 
-        // 1. img_norm1 * (1 + scale1)
-        ops.adaln_modulate_bf16(
-            h_ptr,
-            0,
-            scale1,
+        // 1. Single-pass img_norm1 * (1 + scale1)
+        ops.fused_adaln_layernorm_bf16(
             n_ptr,
+            h_ptr,
+            None,
+            None,
+            None,
+            Some(scale1),
             img_tokens as i64,
             d as i32,
             0,
@@ -1989,42 +2043,23 @@ pub mod gpu {
             sm_count,
             stream,
         )?;
-        // 5-6. Q/K per-head RMSNorm.
-        ops.qk_rms_norm_bf16(
-            q_ptr,
-            block.tensor_va(&format!("{p}.attn.norm_q.weight"))?,
-            q_ptr,
-            img_tokens as i64,
-            heads,
-            head_dim,
-            d as i64,
-            cfg.eps,
-            stream,
-        )?;
-        ops.qk_rms_norm_bf16(
-            k_tgt_ptr,
-            block.tensor_va(&format!("{p}.attn.norm_k.weight"))?,
-            k_tgt_ptr,
-            img_tokens as i64,
-            heads,
-            head_dim,
-            d as i64,
-            cfg.eps,
-            stream,
-        )?;
-        // 7. Interleaved 3-axis M-RoPE on target Q & K.
-        ops.rope_4d_bf16(
+        // 5-7. Fused per-head Q/K RMSNorm + interleaved 3-axis M-RoPE on target Q & K (1 pass).
+        ops.fused_qk_rmsnorm_rope_bf16(
             q_ptr,
             Some(k_tgt_ptr),
+            Some(block.tensor_va(&format!("{p}.attn.norm_q.weight"))?),
+            Some(block.tensor_va(&format!("{p}.attn.norm_k.weight"))?),
             cos_tgt,
             sin_tgt,
             1,
             img_tokens as i32,
             heads,
             head_dim,
+            head_dim,
             d as i64,
             d as i64,
             true,
+            cfg.eps,
             stream,
         )?;
         // 8. BF16 Flash SDPA over `[cached prefix; target]` (cuDNN 9 on sm_90/100/103 or FA2).
@@ -2063,7 +2098,8 @@ pub mod gpu {
             sm_count,
             stream,
         )?;
-        ops.gated_residual_bf16(
+        ops.fused_gate_residual_bf16(
+            h_ptr,
             h_ptr,
             n_ptr,
             Some(gate1),
@@ -2072,12 +2108,14 @@ pub mod gpu {
             0,
             stream,
         )?;
-        // 11. img_norm2 * (1 + scale2)
-        ops.adaln_modulate_bf16(
-            h_ptr,
-            0,
-            scale2,
+        // 11. Single-pass img_norm2 * (1 + scale2)
+        ops.fused_adaln_layernorm_bf16(
             n_ptr,
+            h_ptr,
+            None,
+            None,
+            None,
+            Some(scale2),
             img_tokens as i64,
             d as i32,
             0,
@@ -2140,8 +2178,9 @@ pub mod gpu {
             sm_count,
             stream,
         )?;
-        // 16. `tanh(gate2)` gated residual.
-        ops.gated_residual_bf16(
+        // 16. Single-pass `tanh(gate2)` gated residual.
+        ops.fused_gate_residual_bf16(
+            h_ptr,
             h_ptr,
             n_ptr,
             Some(gate2),

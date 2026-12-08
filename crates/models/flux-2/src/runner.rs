@@ -1597,7 +1597,8 @@ pub mod gpu {
                     &self.scratch.cublas_ws,
                     stream,
                 )?;
-                self.ops.gated_residual_bf16(
+                self.ops.fused_gate_residual_bf16(
+                    self.scratch.temb.ptr(),
                     self.scratch.temb.ptr(),
                     self.scratch.temb_tmp.ptr(),
                     None,
@@ -1709,11 +1710,13 @@ pub mod gpu {
             let final_scale = self.scratch.mod_final.ptr();
             let final_shift = self.scratch.mod_final.ptr() + d_bytes;
 
-            self.ops.adaln_modulate_bf16(
-                img_ptr,
-                final_shift,
-                final_scale,
+            self.ops.fused_adaln_layernorm_bf16(
                 self.scratch.norm_buf.ptr(),
+                img_ptr,
+                None,
+                None,
+                Some(final_shift),
+                Some(final_scale),
                 self.img_tokens as i64,
                 d as i32,
                 0,
@@ -1895,11 +1898,15 @@ pub mod gpu {
         let attn_joint = q_joint + 3 * sd_bytes;
 
         // --- Image QKV ---
-        ops.adaln_modulate_bf16(
-            img_ptr,
-            img_shift_msa,
-            img_scale_msa,
+        let half_head = (head_dim as usize) / 2;
+        let rope_img_off = (txt_tokens * half_head * 4) as u64;
+        ops.fused_adaln_layernorm_bf16(
             scratch.norm_buf.ptr(),
+            img_ptr,
+            None,
+            None,
+            Some(img_shift_msa),
+            Some(img_scale_msa),
             img_tokens as i64,
             d as i32,
             0,
@@ -1948,35 +1955,34 @@ pub mod gpu {
             sm_count,
             stream,
         )?;
-        ops.qk_rms_norm_bf16(
+        // Fused per-head Q/K RMSNorm + interleaved 4D RoPE on image tokens (1 pass instead of 3).
+        ops.fused_qk_rmsnorm_rope_bf16(
             q_joint + txt_bytes,
-            block.tensor_va(&format!("{p}.attn.norm_q.weight"))?,
-            q_joint + txt_bytes,
-            img_tokens as i64,
+            Some(k_joint + txt_bytes),
+            Some(block.tensor_va(&format!("{p}.attn.norm_q.weight"))?),
+            Some(block.tensor_va(&format!("{p}.attn.norm_k.weight"))?),
+            scratch.cos_table.ptr() + rope_img_off,
+            scratch.sin_table.ptr() + rope_img_off,
+            1,
+            img_tokens as i32,
             heads,
             head_dim,
-            d as i64,
-            NORM_EPS,
-            stream,
-        )?;
-        ops.qk_rms_norm_bf16(
-            k_joint + txt_bytes,
-            block.tensor_va(&format!("{p}.attn.norm_k.weight"))?,
-            k_joint + txt_bytes,
-            img_tokens as i64,
-            heads,
             head_dim,
             d as i64,
+            d as i64,
+            true,
             NORM_EPS,
             stream,
         )?;
 
         // --- Text QKV ---
-        ops.adaln_modulate_bf16(
-            txt_ptr,
-            txt_shift_msa,
-            txt_scale_msa,
+        ops.fused_adaln_layernorm_bf16(
             scratch.norm_buf.ptr(),
+            txt_ptr,
+            None,
+            None,
+            Some(txt_shift_msa),
+            Some(txt_scale_msa),
             txt_tokens as i64,
             d as i32,
             0,
@@ -2025,44 +2031,27 @@ pub mod gpu {
             sm_count,
             stream,
         )?;
-        ops.qk_rms_norm_bf16(
-            q_joint,
-            block.tensor_va(&format!("{p}.attn.norm_added_q.weight"))?,
-            q_joint,
-            txt_tokens as i64,
-            heads,
-            head_dim,
-            d as i64,
-            NORM_EPS,
-            stream,
-        )?;
-        ops.qk_rms_norm_bf16(
-            k_joint,
-            block.tensor_va(&format!("{p}.attn.norm_added_k.weight"))?,
-            k_joint,
-            txt_tokens as i64,
-            heads,
-            head_dim,
-            d as i64,
-            NORM_EPS,
-            stream,
-        )?;
-
-        // --- Joint 4D RoPE + Flash SDPA ---
-        ops.rope_4d_bf16(
+        // Fused per-head Q/K RMSNorm + interleaved 4D RoPE on text tokens (1 pass instead of 3).
+        ops.fused_qk_rmsnorm_rope_bf16(
             q_joint,
             Some(k_joint),
+            Some(block.tensor_va(&format!("{p}.attn.norm_added_q.weight"))?),
+            Some(block.tensor_va(&format!("{p}.attn.norm_added_k.weight"))?),
             scratch.cos_table.ptr(),
             scratch.sin_table.ptr(),
             1,
-            s as i32,
+            txt_tokens as i32,
             heads,
+            head_dim,
             head_dim,
             d as i64,
             d as i64,
             true,
+            NORM_EPS,
             stream,
         )?;
+
+        // --- Joint Flash SDPA ---
         dispatch_sdpa(
             ops,
             attn_backend,
@@ -2097,7 +2086,8 @@ pub mod gpu {
             sm_count,
             stream,
         )?;
-        ops.gated_residual_bf16(
+        ops.fused_gate_residual_bf16(
+            img_ptr,
             img_ptr,
             scratch.tmp_buf.ptr(),
             Some(img_gate_msa),
@@ -2121,7 +2111,8 @@ pub mod gpu {
             sm_count,
             stream,
         )?;
-        ops.gated_residual_bf16(
+        ops.fused_gate_residual_bf16(
+            txt_ptr,
             txt_ptr,
             scratch.tmp_buf.ptr(),
             Some(txt_gate_msa),
@@ -2132,11 +2123,13 @@ pub mod gpu {
         )?;
 
         // --- Image SwiGLU MLP + gated residual (Flux2SwiGLU: gate_first = true!) ---
-        ops.adaln_modulate_bf16(
-            img_ptr,
-            img_shift_mlp,
-            img_scale_mlp,
+        ops.fused_adaln_layernorm_bf16(
             scratch.norm_buf.ptr(),
+            img_ptr,
+            None,
+            None,
+            Some(img_shift_mlp),
+            Some(img_scale_mlp),
             img_tokens as i64,
             d as i32,
             0,
@@ -2182,7 +2175,8 @@ pub mod gpu {
             sm_count,
             stream,
         )?;
-        ops.gated_residual_bf16(
+        ops.fused_gate_residual_bf16(
+            img_ptr,
             img_ptr,
             scratch.tmp_buf.ptr(),
             Some(img_gate_mlp),
@@ -2193,11 +2187,13 @@ pub mod gpu {
         )?;
 
         // --- Text SwiGLU MLP + gated residual (Flux2SwiGLU: gate_first = true!) ---
-        ops.adaln_modulate_bf16(
-            txt_ptr,
-            txt_shift_mlp,
-            txt_scale_mlp,
+        ops.fused_adaln_layernorm_bf16(
             scratch.norm_buf.ptr(),
+            txt_ptr,
+            None,
+            None,
+            Some(txt_shift_mlp),
+            Some(txt_scale_mlp),
             txt_tokens as i64,
             d as i32,
             0,
@@ -2243,7 +2239,8 @@ pub mod gpu {
             sm_count,
             stream,
         )?;
-        ops.gated_residual_bf16(
+        ops.fused_gate_residual_bf16(
+            txt_ptr,
             txt_ptr,
             scratch.tmp_buf.ptr(),
             Some(txt_gate_mlp),
@@ -2283,12 +2280,14 @@ pub mod gpu {
         let scale = shift + d_bytes;
         let gate = shift + 2 * d_bytes;
 
-        // 1. AdaLN modulation of joint sequence.
-        ops.adaln_modulate_bf16(
-            scratch.joint_hidden.ptr(),
-            shift,
-            scale,
+        // 1. Single-pass AdaLN + LayerNorm of joint sequence.
+        ops.fused_adaln_layernorm_bf16(
             scratch.norm_buf.ptr(),
+            scratch.joint_hidden.ptr(),
+            None,
+            None,
+            Some(shift),
+            Some(scale),
             seq_tokens as i64,
             d as i32,
             0,
@@ -2317,43 +2316,23 @@ pub mod gpu {
         let v_ptr = q_ptr + 2 * d_bytes;
         let mlp_ptr = q_ptr + 3 * d_bytes;
 
-        // 3 & 4. In-place strided per-head Q/K RMSNorm.
-        ops.qk_rms_norm_bf16(
-            q_ptr,
-            block.tensor_va(&format!("{p}.attn.norm_q.weight"))?,
-            q_ptr,
-            seq_tokens as i64,
-            heads,
-            head_dim,
-            w_qkv_mlp as i64,
-            NORM_EPS,
-            stream,
-        )?;
-        ops.qk_rms_norm_bf16(
-            k_ptr,
-            block.tensor_va(&format!("{p}.attn.norm_k.weight"))?,
-            k_ptr,
-            seq_tokens as i64,
-            heads,
-            head_dim,
-            w_qkv_mlp as i64,
-            NORM_EPS,
-            stream,
-        )?;
-
-        // 5. In-place strided 4D RoPE on Q and K.
-        ops.rope_4d_bf16(
+        // 3. Fused in-place strided per-head Q/K RMSNorm + 4D RoPE (1 launch instead of 3).
+        ops.fused_qk_rmsnorm_rope_bf16(
             q_ptr,
             Some(k_ptr),
+            Some(block.tensor_va(&format!("{p}.attn.norm_q.weight"))?),
+            Some(block.tensor_va(&format!("{p}.attn.norm_k.weight"))?),
             scratch.cos_table.ptr(),
             scratch.sin_table.ptr(),
             1,
             seq_tokens as i32,
             heads,
             head_dim,
+            head_dim,
             w_qkv_mlp as i64,
             w_qkv_mlp as i64,
             true,
+            NORM_EPS,
             stream,
         )?;
 
@@ -2407,8 +2386,9 @@ pub mod gpu {
             stream,
         )?;
 
-        // 9. Gated residual update `joint_hidden += gate * tmp_buf`.
-        ops.gated_residual_bf16(
+        // 9. Single-pass fused gated residual update `joint_hidden += gate * tmp_buf`.
+        ops.fused_gate_residual_bf16(
+            scratch.joint_hidden.ptr(),
             scratch.joint_hidden.ptr(),
             scratch.tmp_buf.ptr(),
             Some(gate),

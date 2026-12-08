@@ -1395,11 +1395,13 @@ pub mod gpu {
             )?;
             let v_shift = self.scratch.mod_final_v.ptr();
             let v_scale = v_shift + (self.mod_frames * vd * 2) as u64;
-            self.ops.adaln_modulate_bf16(
-                self.scratch.video_hidden.ptr(),
-                v_shift,
-                v_scale,
+            self.ops.fused_adaln_layernorm_bf16(
                 self.scratch.v_norm.ptr(),
+                self.scratch.video_hidden.ptr(),
+                None,
+                None,
+                Some(v_shift),
+                Some(v_scale),
                 tv as i64,
                 vd as i32,
                 self.rows_per_frame as i64,
@@ -1437,11 +1439,13 @@ pub mod gpu {
             )?;
             let a_shift = self.scratch.mod_final_a.ptr();
             let a_scale = a_shift + (ad * 2) as u64;
-            self.ops.adaln_modulate_bf16(
-                self.scratch.audio_hidden.ptr(),
-                a_shift,
-                a_scale,
+            self.ops.fused_adaln_layernorm_bf16(
                 self.scratch.a_norm.ptr(),
+                self.scratch.audio_hidden.ptr(),
+                None,
+                None,
+                Some(a_shift),
+                Some(a_scale),
                 ta as i64,
                 ad as i32,
                 0,
@@ -1565,11 +1569,12 @@ pub mod gpu {
         // ====================================================================
         // 1.1 Video Self-Attention (`attn1`)
         // ====================================================================
-        ops.rms_adaln_modulate_bf16(
+        ops.fused_adaln_rmsnorm_bf16(
+            scratch.v_norm.ptr(),
             scratch.video_hidden.ptr(),
+            None,
             Some(v_shift_msa),
             Some(v_scale_msa),
-            scratch.v_norm.ptr(),
             video_tokens as i64,
             vd as i32,
             rpf,
@@ -1600,7 +1605,8 @@ pub mod gpu {
             eps,
             stream,
         )?;
-        ops.gated_residual_bf16(
+        ops.fused_gate_residual_bf16(
+            scratch.video_hidden.ptr(),
             scratch.video_hidden.ptr(),
             scratch.v_tmp.ptr(),
             Some(v_gate_msa),
@@ -1613,11 +1619,12 @@ pub mod gpu {
         // ====================================================================
         // 1.2 Audio Self-Attention (`audio_attn1`)
         // ====================================================================
-        ops.rms_adaln_modulate_bf16(
+        ops.fused_adaln_rmsnorm_bf16(
+            scratch.a_norm.ptr(),
             scratch.audio_hidden.ptr(),
+            None,
             Some(a_shift_msa),
             Some(a_scale_msa),
-            scratch.a_norm.ptr(),
             audio_tokens as i64,
             ad as i32,
             0,
@@ -1648,7 +1655,8 @@ pub mod gpu {
             eps,
             stream,
         )?;
-        ops.gated_residual_bf16(
+        ops.fused_gate_residual_bf16(
+            scratch.audio_hidden.ptr(),
             scratch.audio_hidden.ptr(),
             scratch.a_tmp.ptr(),
             Some(a_gate_msa),
@@ -1688,11 +1696,12 @@ pub mod gpu {
             scratch.text_video_embeds.ptr()
         };
 
-        ops.rms_adaln_modulate_bf16(
+        ops.fused_adaln_rmsnorm_bf16(
+            scratch.v_norm.ptr(),
             scratch.video_hidden.ptr(),
+            None,
             cfg.cross_attn_mod.then_some(v_shift_txt_q),
             cfg.cross_attn_mod.then_some(v_scale_txt_q),
-            scratch.v_norm.ptr(),
             video_tokens as i64,
             vd as i32,
             rpf,
@@ -1723,7 +1732,8 @@ pub mod gpu {
             eps,
             stream,
         )?;
-        ops.gated_residual_bf16(
+        ops.fused_gate_residual_bf16(
+            scratch.video_hidden.ptr(),
             scratch.video_hidden.ptr(),
             scratch.v_tmp.ptr(),
             cfg.cross_attn_mod.then_some(v_gate_txt_q),
@@ -1763,11 +1773,12 @@ pub mod gpu {
             scratch.text_audio_embeds.ptr()
         };
 
-        ops.rms_adaln_modulate_bf16(
+        ops.fused_adaln_rmsnorm_bf16(
+            scratch.a_norm.ptr(),
             scratch.audio_hidden.ptr(),
+            None,
             cfg.audio_cross_attn_mod.then_some(a_shift_txt_q),
             cfg.audio_cross_attn_mod.then_some(a_scale_txt_q),
-            scratch.a_norm.ptr(),
             audio_tokens as i64,
             ad as i32,
             0,
@@ -1798,7 +1809,8 @@ pub mod gpu {
             eps,
             stream,
         )?;
-        ops.gated_residual_bf16(
+        ops.fused_gate_residual_bf16(
+            scratch.audio_hidden.ptr(),
             scratch.audio_hidden.ptr(),
             scratch.a_tmp.ptr(),
             cfg.audio_cross_attn_mod.then_some(a_gate_txt_q),
@@ -1811,22 +1823,24 @@ pub mod gpu {
         // ====================================================================
         // 3. Bidirectional Audio<->Video Cross-Modal Attention (`a2v` + `v2a`)
         // ====================================================================
-        ops.rms_adaln_modulate_bf16(
+        ops.fused_adaln_rmsnorm_bf16(
+            scratch.v_norm.ptr(),
             scratch.video_hidden.ptr(),
             None,
             None,
-            scratch.v_norm.ptr(),
+            None,
             video_tokens as i64,
             vd as i32,
             0,
             eps,
             stream,
         )?;
-        ops.rms_adaln_modulate_bf16(
+        ops.fused_adaln_rmsnorm_bf16(
+            scratch.a_norm.ptr(),
             scratch.audio_hidden.ptr(),
             None,
             None,
-            scratch.a_norm.ptr(),
+            None,
             audio_tokens as i64,
             ad as i32,
             0,
@@ -1935,7 +1949,8 @@ pub mod gpu {
             eps,
             stream,
         )?;
-        ops.gated_residual_bf16(
+        ops.fused_gate_residual_bf16(
+            scratch.video_hidden.ptr(),
             scratch.video_hidden.ptr(),
             scratch.v_tmp.ptr(),
             Some(scratch.mod_ca_v_gate.ptr()),
@@ -1990,7 +2005,8 @@ pub mod gpu {
             eps,
             stream,
         )?;
-        ops.gated_residual_bf16(
+        ops.fused_gate_residual_bf16(
+            scratch.audio_hidden.ptr(),
             scratch.audio_hidden.ptr(),
             scratch.a_tmp.ptr(),
             Some(scratch.mod_ca_a_gate.ptr()),
@@ -2003,11 +2019,12 @@ pub mod gpu {
         // ====================================================================
         // 4.1 Video Feedforward (`ff`: GELU-tanh, `ff_bias = false` on 2.5)
         // ====================================================================
-        ops.rms_adaln_modulate_bf16(
+        ops.fused_adaln_rmsnorm_bf16(
+            scratch.v_norm.ptr(),
             scratch.video_hidden.ptr(),
+            None,
             Some(v_shift_mlp),
             Some(v_scale_mlp),
-            scratch.v_norm.ptr(),
             video_tokens as i64,
             vd as i32,
             rpf,
@@ -2058,7 +2075,8 @@ pub mod gpu {
                 stream,
             )?;
         }
-        ops.gated_residual_bf16(
+        ops.fused_gate_residual_bf16(
+            scratch.video_hidden.ptr(),
             scratch.video_hidden.ptr(),
             scratch.v_tmp.ptr(),
             Some(v_gate_mlp),
@@ -2071,11 +2089,12 @@ pub mod gpu {
         // ====================================================================
         // 4.2 Audio Feedforward (`audio_ff`: GELU-tanh, `audio_ff_bias = true` on 2.5)
         // ====================================================================
-        ops.rms_adaln_modulate_bf16(
+        ops.fused_adaln_rmsnorm_bf16(
+            scratch.a_norm.ptr(),
             scratch.audio_hidden.ptr(),
+            None,
             Some(a_shift_mlp),
             Some(a_scale_mlp),
-            scratch.a_norm.ptr(),
             audio_tokens as i64,
             ad as i32,
             0,
@@ -2126,7 +2145,8 @@ pub mod gpu {
                 stream,
             )?;
         }
-        ops.gated_residual_bf16(
+        ops.fused_gate_residual_bf16(
+            scratch.audio_hidden.ptr(),
             scratch.audio_hidden.ptr(),
             scratch.a_tmp.ptr(),
             Some(a_gate_mlp),
@@ -2250,30 +2270,15 @@ pub mod gpu {
         )?;
 
         // Full-width Q/K RMSNorm (`rms_norm_across_heads`: `RMSNorm(heads * head_dim)`)
-        ops.rms_norm_bf16(
-            q_ptr,
-            Some(block.tensor_va(&format!("{prefix}.norm_q.weight"))?),
-            q_ptr,
-            seq_q as i64,
-            inner_dim as i32,
-            eps,
-            stream,
-        )?;
-        ops.rms_norm_bf16(
-            k_ptr,
-            Some(block.tensor_va(&format!("{prefix}.norm_k.weight"))?),
-            k_ptr,
-            seq_k as i64,
-            inner_dim as i32,
-            eps,
-            stream,
-        )?;
-
-        // Optional per-head split RoPE
+        // fused with optional per-head split RoPE in a single DRAM pass!
+        let norm_q_w = block.tensor_va(&format!("{prefix}.norm_q.weight"))?;
+        let norm_k_w = block.tensor_va(&format!("{prefix}.norm_k.weight"))?;
         if let Some((q_cos, q_sin)) = q_rope {
             if let Some((k_cos, k_sin)) = k_rope {
-                ops.rope_split_per_head_bf16(
+                ops.fused_rmsnorm_rope_split_per_head_bf16(
                     q_ptr,
+                    None,
+                    Some(norm_q_w),
                     None,
                     q_cos,
                     q_sin,
@@ -2283,10 +2288,13 @@ pub mod gpu {
                     head_dim,
                     inner_dim as i64,
                     0,
+                    eps,
                     stream,
                 )?;
-                ops.rope_split_per_head_bf16(
+                ops.fused_rmsnorm_rope_split_per_head_bf16(
                     k_ptr,
+                    None,
+                    Some(norm_k_w),
                     None,
                     k_cos,
                     k_sin,
@@ -2296,12 +2304,15 @@ pub mod gpu {
                     head_dim,
                     inner_dim as i64,
                     0,
+                    eps,
                     stream,
                 )?;
             } else {
-                ops.rope_split_per_head_bf16(
+                ops.fused_rmsnorm_rope_split_per_head_bf16(
                     q_ptr,
                     Some(k_ptr),
+                    Some(norm_q_w),
+                    Some(norm_k_w),
                     q_cos,
                     q_sin,
                     1,
@@ -2310,9 +2321,29 @@ pub mod gpu {
                     head_dim,
                     inner_dim as i64,
                     inner_dim as i64,
+                    eps,
                     stream,
                 )?;
             }
+        } else {
+            ops.rms_norm_bf16(
+                q_ptr,
+                Some(norm_q_w),
+                q_ptr,
+                seq_q as i64,
+                inner_dim as i32,
+                eps,
+                stream,
+            )?;
+            ops.rms_norm_bf16(
+                k_ptr,
+                Some(norm_k_w),
+                k_ptr,
+                seq_k as i64,
+                inner_dim as i32,
+                eps,
+                stream,
+            )?;
         }
 
         // Flash SDPA (WMMA Tensor Core fast path for head_dim=128, tiled Flash SDPA for head_dim=64)
