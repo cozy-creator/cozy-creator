@@ -1,0 +1,1106 @@
+//! Parameterized 4-for-1 MiniMax-H3 ViT Decoder (`H3ViTDecoder`), serving:
+//! - `H3DecoderMode::Video3d` (`minimax-h3`, `orbit`, Regenerate-2K): 36L, dim 2048 (32×64),
+//!   3D RoPE (`theta = 100.0`, 48/64 rotated), `Conv3d post_quant_conv`, `patch_size_t = 4`.
+//! - `H3DecoderMode::Image2d` (`minimax-h3-image`): 24L, dim 1024 (16×64),
+//!   2D RoPE (`theta = 100.0`, 32/64 rotated), `Conv2d post_quant_conv`, `patch_size_t = 1`.
+//! - `H3DecoderMode::PH3Image3d` (`p-h3-image`): 36L, dim 2048 (32×64),
+//!   3D RoPE with fixed temporal coord `PH3_IMAGE_FRAME_POSITION = 2.0 * (0.5 / 7.0) - 1.0`,
+//!   `Conv3d post_quant_conv`, `patch_size_t = 1`.
+//!
+//! Strictly `#![forbid(unsafe_code)]`, using only `strassen::v1::*` primitives.
+
+use std::collections::VecDeque;
+
+use serde::{Deserialize, Serialize};
+use strassen::v1::ctx::StepCtx;
+use strassen::v1::nn::{
+    AdalnTable, AttnSpec, Attention, Conv2d, Conv2dConfig, Conv3d, Conv3dConfig, LayerNorm,
+    LayerScale, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode, cat, copy_into, swiglu,
+    to_dtype, to_layout,
+};
+use strassen::v1::tensor::{DType, Layout, Tensor};
+use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader};
+
+use crate::video_vae::tiling::{
+    CLIP_LENGTH, DEFAULT_LATENT_CHANNELS, H3_VIDEO_LATENTS_MEAN, H3_VIDEO_LATENTS_STD, LatentStats,
+    MIN_OVERLAP, SPATIAL_RATIO, TEMPORAL_RATIO, TILE_SIZE, TOKEN_DROP, TemporalDecodePlan,
+    TileGridPlan, blend_tensors, denormalize_ncthw_to_rgb8_frames, stitch_tiles,
+    upload_tensor_matching_dtype,
+};
+use crate::{MinimaxH3Error, Result};
+
+/// Fixed rotary temporal coordinate used by `p-h3-image` (`PH3ImageViTDecoder`):
+/// `2.0 * (0.5 / 7.0) - 1.0 = -6.0 / 7.0`.
+pub const PH3_IMAGE_FRAME_POSITION: f64 = 2.0 * (0.5 / 7.0) - 1.0;
+
+/// Operating mode of the 4-for-1 parameterized [`H3ViTDecoder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum H3DecoderMode {
+    /// 3D video ViT decoder (`minimax-h3`, `orbit`, Regenerate-2K).
+    Video3d,
+    /// 2D image ViT decoder (`minimax-h3-image`).
+    Image2d,
+    /// 1-frame 3D image ViT decoder with fixed temporal coordinate (`p-h3-image`).
+    PH3Image3d,
+}
+
+impl H3DecoderMode {
+    /// Number of rotary coordinate axes (`3` for 3D video/PH3, `2` for 2D image).
+    #[inline]
+    pub const fn num_axes(self) -> usize {
+        match self {
+            Self::Video3d | Self::PH3Image3d => 3,
+            Self::Image2d => 2,
+        }
+    }
+
+    /// True if `post_quant_conv` is a 3D `1×1×1` conv (false for 2D `1×1` conv).
+    #[inline]
+    pub const fn uses_conv3d_post_quant(self) -> bool {
+        match self {
+            Self::Video3d | Self::PH3Image3d => true,
+            Self::Image2d => false,
+        }
+    }
+}
+
+/// Unified configuration for [`H3ViTDecoder`] covering all 4 MiniMax-H3 family models.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct H3ViTDecoderConfig {
+    pub mode: H3DecoderMode,
+    pub latent_channels: usize,
+    pub out_channels: usize,
+    pub num_layers: usize,
+    pub num_attention_heads: usize,
+    pub attention_head_dim: usize,
+    pub ffn_mult: usize,
+    pub num_register_tokens: usize,
+    pub rope_theta: f64,
+    pub rope_dim_ratio: f32,
+    pub norm_eps: f32,
+    pub patch_size_t: usize,
+    pub patch_size_s: usize,
+    pub clip_length: usize,
+    pub token_drop: usize,
+    pub tile_size: usize,
+    pub min_overlap: usize,
+    /// Maximum spatial tiles processed simultaneously inside each transformer block
+    /// (block-by-block tile batching to fit 6–24 GiB VRAM cleanly).
+    pub tile_batch_size: usize,
+    pub latents_mean: Vec<f32>,
+    pub latents_std: Vec<f32>,
+}
+
+impl H3ViTDecoderConfig {
+    /// Canonical `minimax-h3` / `orbit` / Regenerate-2K 3D video ViT decoder
+    /// (585 tensors; 36L, dim 2048, 32×64, 3D RoPE `theta=100` 48/64 rot, `patch_size_t=4`).
+    pub fn video_3d() -> Self {
+        Self {
+            mode: H3DecoderMode::Video3d,
+            latent_channels: DEFAULT_LATENT_CHANNELS,
+            out_channels: 3,
+            num_layers: 36,
+            num_attention_heads: 32,
+            attention_head_dim: 64,
+            ffn_mult: 4,
+            num_register_tokens: 4,
+            rope_theta: 100.0,
+            rope_dim_ratio: 0.75,
+            norm_eps: 1e-5,
+            patch_size_t: TEMPORAL_RATIO,
+            patch_size_s: SPATIAL_RATIO,
+            clip_length: CLIP_LENGTH,
+            token_drop: TOKEN_DROP,
+            tile_size: TILE_SIZE,
+            min_overlap: MIN_OVERLAP,
+            tile_batch_size: 4,
+            latents_mean: H3_VIDEO_LATENTS_MEAN.to_vec(),
+            latents_std: H3_VIDEO_LATENTS_STD.to_vec(),
+        }
+    }
+
+    /// Canonical `minimax-h3-image` 2D ViT decoder
+    /// (24L, dim 1024, 16×64, 2D RoPE `theta=100` 32/64 rot, `Conv2d post_quant_conv`, `patch_size_t=1`).
+    pub fn image_2d() -> Self {
+        Self {
+            mode: H3DecoderMode::Image2d,
+            latent_channels: DEFAULT_LATENT_CHANNELS,
+            out_channels: 3,
+            num_layers: 24,
+            num_attention_heads: 16,
+            attention_head_dim: 64,
+            ffn_mult: 4,
+            num_register_tokens: 4,
+            rope_theta: 100.0,
+            rope_dim_ratio: 0.5,
+            norm_eps: 1e-5,
+            patch_size_t: 1,
+            patch_size_s: SPATIAL_RATIO,
+            clip_length: 1,
+            token_drop: 0,
+            tile_size: TILE_SIZE,
+            min_overlap: MIN_OVERLAP,
+            tile_batch_size: 4,
+            latents_mean: H3_VIDEO_LATENTS_MEAN.to_vec(),
+            latents_std: H3_VIDEO_LATENTS_STD.to_vec(),
+        }
+    }
+
+    /// Canonical `p-h3-image` 1-frame 3D ViT decoder
+    /// (36L, dim 2048, 32×64, 3D RoPE fixed `t = -6/7`, `Conv3d post_quant_conv`, `patch_size_t=1`).
+    pub fn ph3_image_3d() -> Self {
+        Self {
+            mode: H3DecoderMode::PH3Image3d,
+            latent_channels: DEFAULT_LATENT_CHANNELS,
+            out_channels: 3,
+            num_layers: 36,
+            num_attention_heads: 32,
+            attention_head_dim: 64,
+            ffn_mult: 4,
+            num_register_tokens: 4,
+            rope_theta: 100.0,
+            rope_dim_ratio: 0.75,
+            norm_eps: 1e-5,
+            patch_size_t: 1,
+            patch_size_s: SPATIAL_RATIO,
+            clip_length: 1,
+            token_drop: 0,
+            tile_size: TILE_SIZE,
+            min_overlap: MIN_OVERLAP,
+            tile_batch_size: 4,
+            latents_mean: H3_VIDEO_LATENTS_MEAN.to_vec(),
+            latents_std: H3_VIDEO_LATENTS_STD.to_vec(),
+        }
+    }
+
+    /// Transformer hidden dimension (`num_attention_heads * attention_head_dim`).
+    #[inline]
+    pub fn dim(&self) -> usize {
+        self.num_attention_heads * self.attention_head_dim
+    }
+
+    /// SwiGLU inner width (`dim * ffn_mult`).
+    #[inline]
+    pub fn ffn_dim(&self) -> usize {
+        self.dim() * self.ffn_mult
+    }
+
+    /// Rotated channel count per attention head (`round(attention_head_dim * rope_dim_ratio)`).
+    #[inline]
+    pub fn rotary_dim(&self) -> usize {
+        (f64::from(self.attention_head_dim as u32) * f64::from(self.rope_dim_ratio)).round() as usize
+    }
+
+    /// Total unrotated suffix tokens appended per sequence (`num_register_tokens + 1` for zero `cls_token`).
+    #[inline]
+    pub fn num_suffix_tokens(&self) -> usize {
+        self.num_register_tokens + 1
+    }
+
+    /// Output projection width (`out_channels * patch_size_t * patch_size_s * patch_size_s`).
+    #[inline]
+    pub fn proj_out_dim(&self) -> usize {
+        self.out_channels * self.patch_size_t * self.patch_size_s * self.patch_size_s
+    }
+
+    /// Validate structural invariants before loading weights or running inference.
+    pub fn validate(&self) -> Result<()> {
+        if self.latent_channels == 0
+            || self.out_channels == 0
+            || self.num_layers == 0
+            || self.num_attention_heads == 0
+            || self.attention_head_dim == 0
+            || self.ffn_mult == 0
+            || self.patch_size_t == 0
+            || self.patch_size_s == 0
+            || self.tile_size == 0
+            || self.tile_batch_size == 0
+        {
+            return Err(MinimaxH3Error::Config(
+                "H3ViTDecoderConfig dimensions, layers, patch sizes, and tile_batch_size must be positive"
+                    .into(),
+            ));
+        }
+        if self.mode == H3DecoderMode::Image2d && self.patch_size_t != 1 {
+            return Err(MinimaxH3Error::Config(format!(
+                "Image2d mode requires patch_size_t == 1 (got {})",
+                self.patch_size_t
+            )));
+        }
+        let num_axes = self.mode.num_axes();
+        let rotary_dim = self.rotary_dim();
+        if rotary_dim == 0
+            || rotary_dim > self.attention_head_dim
+            || !rotary_dim.is_multiple_of(2 * num_axes)
+        {
+            return Err(MinimaxH3Error::Config(format!(
+                "H3ViTDecoderConfig rotary_dim ({rotary_dim}) must be in (0, {}] and divisible by 2 * num_axes ({})",
+                self.attention_head_dim,
+                2 * num_axes
+            )));
+        }
+        if self.latents_mean.len() != self.latent_channels
+            || self.latents_std.len() != self.latent_channels
+        {
+            return Err(MinimaxH3Error::Config(format!(
+                "H3ViTDecoderConfig latents_mean/std lengths ({}, {}) must match latent_channels ({})",
+                self.latents_mean.len(),
+                self.latents_std.len(),
+                self.latent_channels
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn latent_stats(&self) -> Result<LatentStats> {
+        LatentStats::new(self.latents_mean.clone(), self.latents_std.clone())
+    }
+}
+
+/// Either `Conv3d` (`Video3d`, `PH3Image3d`) or `Conv2d` (`Image2d`) `1×1` post-quantization conv.
+#[derive(Debug, Clone)]
+pub enum PostQuantConv {
+    Conv3d(Conv3d),
+    Conv2d(Conv2d),
+}
+
+impl PostQuantConv {
+    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Conv3d(c) => Ok(c.forward(ctx, x)?),
+            Self::Conv2d(c) => Ok(c.forward(ctx, x)?),
+        }
+    }
+}
+
+/// Pinned non-block parameters of [`H3ViTDecoder`]: `post_quant_conv`, `proj_in`,
+/// `register_tokens`, `norm_out`, and `proj_out`.
+#[derive(Debug, Clone)]
+pub struct H3ViTDecoderPinned {
+    pub post_quant_conv: PostQuantConv,
+    pub proj_in: Linear,
+    pub register_tokens: AdalnTable,
+    pub norm_out: LayerNorm,
+    pub proj_out: Linear,
+}
+
+/// One `MiniMaxH3VideoTransformerBlock` (16 tensors):
+/// FP32 affine `norm1` -> Q/K/V/O attention with bias, FP32 affine-less QK-RMSNorm, partial
+/// SplitHalf RoPE with unrotated suffix -> FP32 `scale1` -> residual -> FP32 affine `norm2` ->
+/// value-first SwiGLU with bias -> FP32 `scale2` -> residual.
+#[derive(Debug, Clone)]
+pub struct H3ViTDecoderBlock {
+    pub norm1: RMSNorm,
+    pub to_q: Linear,
+    pub to_k: Linear,
+    pub to_v: Linear,
+    pub to_out: Linear,
+    pub norm_q: RMSNorm,
+    pub norm_k: RMSNorm,
+    pub attn: Attention,
+    pub scale1: LayerScale,
+    pub norm2: RMSNorm,
+    pub ff_proj: Linear,
+    pub ff_down: Linear,
+    pub scale2: LayerScale,
+}
+
+impl H3ViTDecoderBlock {
+    fn load(loader: &WeightLoader, cfg: &H3ViTDecoderConfig) -> strassen::Result<Self> {
+        let dim = cfg.dim();
+        let heads = cfg.num_attention_heads;
+        let head_dim = cfg.attention_head_dim;
+        let ffn_dim = cfg.ffn_dim();
+        let eps = cfg.norm_eps;
+
+        let norm1 = loader.rms_norm_dtype("norm1", dim, eps, DType::F32)?;
+        let attn_l = loader.pp("attn");
+        let to_q = attn_l.linear_bias_no_quant("to_q", dim, dim)?;
+        let to_k = attn_l.linear_bias_no_quant("to_k", dim, dim)?;
+        let to_v = attn_l.linear_bias_no_quant("to_v", dim, dim)?;
+        let to_out = attn_l.pp("to_out").linear_bias_no_quant("0", dim, dim)?;
+        let scale1 = loader.layer_scale_dtype("scale1", dim, DType::F32)?;
+
+        let norm2 = loader.rms_norm_dtype("norm2", dim, eps, DType::F32)?;
+        let ff_l = loader.pp("ff.net");
+        let ff_proj = ff_l.pp("0").linear_bias_no_quant("proj", dim, 2 * ffn_dim)?;
+        let ff_down = ff_l.linear_bias_no_quant("2", ffn_dim, dim)?;
+        let scale2 = loader.layer_scale_dtype("scale2", dim, DType::F32)?;
+
+        Ok(Self {
+            norm1,
+            to_q,
+            to_k,
+            to_v,
+            to_out,
+            norm_q: RMSNorm::no_affine(head_dim, eps),
+            norm_k: RMSNorm::no_affine(head_dim, eps),
+            attn: Attention::new(heads, head_dim),
+            scale1,
+            norm2,
+            ff_proj,
+            ff_down,
+            scale2,
+        })
+    }
+
+    /// Execute one transformer block over `[tile_batch, seq_len, dim]` activations.
+    pub fn forward(
+        &self,
+        ctx: &StepCtx,
+        hidden: &Tensor,
+        rope: &RopeTable,
+        num_suffix_tokens: usize,
+        layer_idx: usize,
+    ) -> Result<Tensor> {
+        let act_dtype = hidden.dtype();
+        let (batch, seq_len, dim) = (hidden.dim(0)?, hidden.dim(1)?, hidden.dim(2)?);
+        let heads = self.attn.heads;
+        let head_dim = self.attn.head_dim;
+
+        // 1. Pre-norm attention with FP32 affine RMSNorm + FP32 affine-less QK-RMSNorm + partial RoPE.
+        let mut h = hidden.contiguous(ctx)?;
+        let attn_out = ctx.scoped_out([batch, seq_len, dim], act_dtype, |s, out| {
+            let n1 = rms_norm_fp32_preserve_dtype(s, &self.norm1, &h, act_dtype)?;
+            let q_lin = self.to_q.forward(s, &n1)?;
+            let k_lin = self.to_k.forward(s, &n1)?;
+            let v_lin = self.to_v.forward(s, &n1)?;
+
+            let q_4d = q_lin.view([batch, seq_len, heads, head_dim])?;
+            let k_4d = k_lin.view([batch, seq_len, heads, head_dim])?;
+            let v_4d = v_lin.view([batch, seq_len, heads, head_dim])?;
+
+            let mut q = rms_norm_fp32_preserve_dtype(s, &self.norm_q, &q_4d, act_dtype)?;
+            let mut k = rms_norm_fp32_preserve_dtype(s, &self.norm_k, &k_4d, act_dtype)?;
+
+            rope.apply_qk_with_suffix_in_place(s, &mut q, Some(&mut k), num_suffix_tokens)?;
+
+            let spec = AttnSpec::new()
+                .with_layer(layer_idx)
+                .with_ulysses(UlyssesMode::Disabled);
+            let sdpa = self.attn.forward(s, &q, &k, &v_4d, spec)?;
+            let flat = sdpa.contiguous(s)?.view([batch, seq_len, dim])?;
+            self.to_out.forward_into(s, &flat, out)
+        })?;
+        self.scale1.apply_residual_in_place(ctx, &mut h, &attn_out)?;
+
+        // 2. Pre-norm value-first SwiGLU FFN + FP32 LayerScale residual.
+        let ff_out = ctx.scoped_out([batch, seq_len, dim], act_dtype, |s, out| {
+            let n2 = rms_norm_fp32_preserve_dtype(s, &self.norm2, &h, act_dtype)?;
+            let proj = self.ff_proj.forward(s, &n2)?;
+            // Diffusers `FeedForward(..., activation_fn="swiglu")` is value-first (`gate_first = false`).
+            let gated = swiglu(s, &proj, false)?;
+            self.ff_down.forward_into(s, &gated, out)
+        })?;
+        self.scale2.apply_residual_in_place(ctx, &mut h, &ff_out)?;
+
+        Ok(h)
+    }
+}
+
+/// One emitted chunk of interleaved `RGB8` frames (`[num_frames, height, width, 3]`) produced
+/// by [`H3ViTDecoder::decode_video_streaming_rgb8`] or [`H3ViTDecoder::decode_image_rgb8`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rgb8FrameChunk {
+    pub num_frames: usize,
+    pub height: usize,
+    pub width: usize,
+    /// Interleaved RGB8 bytes (`len == num_frames * height * width * 3`).
+    pub data: Vec<u8>,
+}
+
+/// Parameterized 4-for-1 MiniMax-H3 ViT Decoder (`post_quant_conv` + `decoder.*`).
+#[derive(Debug)]
+pub struct H3ViTDecoder {
+    pub config: H3ViTDecoderConfig,
+    pub pinned: PinnedModule<H3ViTDecoderPinned>,
+    pub blocks: StreamedBlocks<H3ViTDecoderBlock>,
+}
+
+impl H3ViTDecoder {
+    /// Declare and load all `post_quant_conv` + `decoder.*` weights on `loader`.
+    ///
+    /// Tensor keys match `crates/tensorfs/families/minimax-h3.json` 100% bijectively.
+    pub fn load(config: H3ViTDecoderConfig, loader: &WeightLoader) -> Result<Self> {
+        config.validate()?;
+        let pinned = loader.pinned_group("vae_decoder_pinned", |g| {
+            let post_quant_conv = if config.mode.uses_conv3d_post_quant() {
+                PostQuantConv::Conv3d(g.conv3d(
+                    "post_quant_conv",
+                    Conv3dConfig::symmetric(
+                        config.latent_channels,
+                        config.latent_channels,
+                        (1, 1, 1),
+                        (0, 0, 0),
+                    ),
+                )?)
+            } else {
+                PostQuantConv::Conv2d(g.conv2d(
+                    "post_quant_conv",
+                    Conv2dConfig::new(config.latent_channels, config.latent_channels, (1, 1)),
+                )?)
+            };
+
+            let dec = g.pp("decoder");
+            let dim = config.dim();
+            let proj_in = dec.linear_bias_no_quant("proj_in", config.latent_channels, dim)?;
+            let register_tokens =
+                dec.adaln_table("register_tokens", 1, config.num_register_tokens, dim)?;
+            let norm_out = dec.layer_norm("norm_out", dim, config.norm_eps, true)?;
+            let proj_out = dec.linear_bias_no_quant("proj_out", dim, config.proj_out_dim())?;
+
+            Ok(H3ViTDecoderPinned {
+                post_quant_conv,
+                proj_in,
+                register_tokens,
+                norm_out,
+                proj_out,
+            })
+        })?;
+
+        let blocks = loader.streamed_blocks(
+            config.num_layers,
+            |i| format!("vae_decoder_block_{i}"),
+            |i, l| {
+                let blk_l = l.pp(format!("decoder.transformer_blocks.{i}"));
+                H3ViTDecoderBlock::load(&blk_l, &config)
+            },
+        )?;
+
+        Ok(Self {
+            config,
+            pinned,
+            blocks,
+        })
+    }
+
+    /// Build the exact 2D or 3D partial `SplitHalf` [`RopeTable`] for patch tokens of grid
+    /// `(frames, height, width)` (excluding the trailing `num_suffix_tokens`, which remain
+    /// unrotated via `RopeTable::apply_qk_with_suffix_in_place`).
+    ///
+    /// Matches Diffusers `MiniMaxH3VideoRotaryPosEmbed`, `minimax-h3-image` `_Rope2d`, and
+    /// `p-h3-image` `FRAME_POSITION` bit-for-bit:
+    /// `angles = 2 * pi * coord * (1 / theta^(2 * num_axes * k / rotary_dim))`.
+    pub fn build_rope_table(
+        &self,
+        ctx: &StepCtx,
+        frames: usize,
+        height: usize,
+        width: usize,
+    ) -> Result<RopeTable> {
+        let num_axes = self.config.mode.num_axes();
+        let rotary_dim = self.config.rotary_dim();
+        let freqs_per_axis = rotary_dim / (2 * num_axes);
+        let half = rotary_dim / 2;
+        let theta = self.config.rope_theta;
+
+        let inv_freq: Vec<f64> = (0..freqs_per_axis)
+            .map(|k| {
+                let exp = ((2 * num_axes * k) as f64) / (rotary_dim as f64);
+                1.0 / theta.powf(exp)
+            })
+            .collect();
+
+        let h_coords: Vec<f64> = (0..height)
+            .map(|i| 2.0 * ((i as f64 + 0.5) / (height as f64)) - 1.0)
+            .collect();
+        let w_coords: Vec<f64> = (0..width)
+            .map(|i| 2.0 * ((i as f64 + 0.5) / (width as f64)) - 1.0)
+            .collect();
+
+        let two_pi = 2.0 * std::f64::consts::PI;
+
+        let (num_patches, cos_vals, sin_vals) = match self.config.mode {
+            H3DecoderMode::Image2d => {
+                let num_patches = height * width;
+                let mut cos_v = Vec::with_capacity(num_patches * half);
+                let mut sin_v = Vec::with_capacity(num_patches * half);
+                for &hc in &h_coords {
+                    for &wc in &w_coords {
+                        for &f in &inv_freq {
+                            let a = two_pi * hc * f;
+                            cos_v.push(a.cos() as f32);
+                            sin_v.push(a.sin() as f32);
+                        }
+                        for &f in &inv_freq {
+                            let a = two_pi * wc * f;
+                            cos_v.push(a.cos() as f32);
+                            sin_v.push(a.sin() as f32);
+                        }
+                    }
+                }
+                (num_patches, cos_v, sin_v)
+            }
+            H3DecoderMode::Video3d | H3DecoderMode::PH3Image3d => {
+                let t_coords: Vec<f64> = match self.config.mode {
+                    H3DecoderMode::Video3d => (0..frames)
+                        .map(|t| 2.0 * ((t as f64 + 0.5) / (frames as f64)) - 1.0)
+                        .collect(),
+                    H3DecoderMode::PH3Image3d => vec![PH3_IMAGE_FRAME_POSITION; frames],
+                    H3DecoderMode::Image2d => unreachable!(),
+                };
+                let num_patches = frames * height * width;
+                let mut cos_v = Vec::with_capacity(num_patches * half);
+                let mut sin_v = Vec::with_capacity(num_patches * half);
+                for &tc in &t_coords {
+                    for &hc in &h_coords {
+                        for &wc in &w_coords {
+                            for &f in &inv_freq {
+                                let a = two_pi * tc * f;
+                                cos_v.push(a.cos() as f32);
+                                sin_v.push(a.sin() as f32);
+                            }
+                            for &f in &inv_freq {
+                                let a = two_pi * hc * f;
+                                cos_v.push(a.cos() as f32);
+                                sin_v.push(a.sin() as f32);
+                            }
+                            for &f in &inv_freq {
+                                let a = two_pi * wc * f;
+                                cos_v.push(a.cos() as f32);
+                                sin_v.push(a.sin() as f32);
+                            }
+                        }
+                    }
+                }
+                (num_patches, cos_v, sin_v)
+            }
+        };
+
+        let cos_t = ctx.from_host_f32(&cos_vals, [num_patches, half])?;
+        let sin_t = ctx.from_host_f32(&sin_vals, [num_patches, half])?;
+        Ok(RopeTable::from_cos_sin(
+            cos_t,
+            sin_t,
+            rotary_dim,
+            RopeLayout::SplitHalf,
+        )?)
+    }
+
+    /// Decode a batch of equal-shaped latent tiles block-by-block, slicing the tile batch in
+    /// windows of `config.tile_batch_size` inside each transformer block to bound peak VRAM.
+    ///
+    /// - For `Video3d` / `PH3Image3d`: input `[tiles, C, T, H, W]` -> output
+    ///   `[tiles, out_c, T * patch_size_t, H * patch_size_s, W * patch_size_s]`.
+    /// - For `Image2d`: input `[tiles, C, H, W]` -> output
+    ///   `[tiles, out_c, H * patch_size_s, W * patch_size_s]`.
+    pub fn decode_tiles_batch(&mut self, ctx: &mut StepCtx, batch: &Tensor) -> Result<Tensor> {
+        let act_dtype = batch.dtype();
+        let (tiles, channels, frames, height, width) = match self.config.mode {
+            H3DecoderMode::Image2d => {
+                if batch.ndim() != 4 {
+                    return Err(MinimaxH3Error::Geometry(format!(
+                        "H3ViTDecoder(Image2d) expects 4D [tiles, C, H, W], got {:?}",
+                        batch.shape()
+                    )));
+                }
+                (batch.dim(0)?, batch.dim(1)?, 1usize, batch.dim(2)?, batch.dim(3)?)
+            }
+            H3DecoderMode::Video3d | H3DecoderMode::PH3Image3d => {
+                if batch.ndim() != 5 {
+                    return Err(MinimaxH3Error::Geometry(format!(
+                        "H3ViTDecoder({:?}) expects 5D [tiles, C, T, H, W], got {:?}",
+                        self.config.mode,
+                        batch.shape()
+                    )));
+                }
+                (
+                    batch.dim(0)?,
+                    batch.dim(1)?,
+                    batch.dim(2)?,
+                    batch.dim(3)?,
+                    batch.dim(4)?,
+                )
+            }
+        };
+        if channels != self.config.latent_channels {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "H3ViTDecoder input channels {channels} != configured {}",
+                self.config.latent_channels
+            )));
+        }
+
+        let dim = self.config.dim();
+        let num_patches = frames * height * width;
+        let num_suffix = self.config.num_suffix_tokens();
+        let seq_len = num_patches + num_suffix;
+
+        // 1. `post_quant_conv` -> patchify `[tiles, num_patches, C]` -> `proj_in` -> append
+        //    `num_register_tokens` learned registers + 1 zero `cls_token`.
+        let mut hidden_buf = ctx.alloc_persistent([tiles, seq_len, dim], act_dtype)?;
+        self.pinned.with_pinned(ctx, |p| {
+            ctx.scope(|s| {
+                let x = p
+                    .post_quant_conv
+                    .forward(s, batch)
+                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                // Reuse fused 4D NCHW -> NHWC layout op for both 4D and 5D (`T*H` folded)!
+                let x4 = x.contiguous(s)?.view([tiles, channels, frames * height, width])?;
+                let nhwc = to_layout(s, &x4, Layout::Nhwc)?;
+                let tokens = nhwc.view([tiles, num_patches, channels])?;
+                let patch_hidden = p.proj_in.forward(s, &tokens)?;
+
+                let reg_list = p.register_tokens.lookup(s, 0)?;
+                let mut suffix_parts: Vec<Tensor> = Vec::with_capacity(num_suffix);
+                for r in reg_list {
+                    let r_cast = to_dtype(s, &r, act_dtype)?;
+                    suffix_parts.push(r_cast.view([1, 1, dim])?);
+                }
+                let cls_zeros = upload_tensor_matching_dtype(
+                    s,
+                    &vec![0.0f32; dim],
+                    &[1, 1, dim],
+                    act_dtype,
+                )
+                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                suffix_parts.push(cls_zeros);
+                let suffix_refs: Vec<&Tensor> = suffix_parts.iter().collect();
+                let suffix_single = cat(s, &suffix_refs, 1)?;
+                let suffix_tiled = if tiles == 1 {
+                    suffix_single
+                } else {
+                    let rep: Vec<&Tensor> = vec![&suffix_single; tiles];
+                    cat(s, &rep, 0)?
+                };
+                let full_hidden = cat(s, &[&patch_hidden, &suffix_tiled], 1)?;
+                copy_into(s, &full_hidden, &mut hidden_buf)
+            })
+        })?;
+
+        // 2. Build shared partial SplitHalf RoPE table once for all tiles in this batch.
+        let rope = self.build_rope_table(ctx, frames, height, width)?;
+
+        // 3. Block-by-block tile batching: every tile completes block `i` in slices of
+        //    `tile_batch_size` before any tile enters block `i + 1`.
+        let tile_batch_size = self.config.tile_batch_size;
+        self.blocks.for_each(ctx, None, |c, layer_idx, block| {
+            let mut start = 0usize;
+            while start < tiles {
+                let len = (tiles - start).min(tile_batch_size);
+                c.scope(|s| {
+                    let sub = hidden_buf.narrow(0, start, len)?.contiguous(s)?;
+                    let out_sub = block
+                        .forward(s, &sub, &rope, num_suffix, layer_idx)
+                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                    let mut dst_sub = hidden_buf.narrow(0, start, len)?;
+                    copy_into(s, &out_sub, &mut dst_sub)
+                })?;
+                start += len;
+            }
+            Ok(())
+        })?;
+
+        // 4. `norm_out` -> `proj_out` -> drop trailing `num_suffix` tokens -> unpatchify.
+        let patch_tokens = self.pinned.with_pinned(ctx, |p| {
+            let normed = layer_norm_fp32_preserve_dtype(ctx, &p.norm_out, &hidden_buf, act_dtype)?;
+            let projected = p.proj_out.forward(ctx, &normed)?;
+            projected.narrow(1, 0, num_patches)?.contiguous(ctx)
+        })?;
+
+        unpatchify(
+            ctx,
+            &patch_tokens,
+            tiles,
+            frames,
+            height,
+            width,
+            self.config.out_channels,
+            self.config.patch_size_t,
+            self.config.patch_size_s,
+            self.config.mode == H3DecoderMode::Image2d,
+        )
+    }
+
+    /// Decode one clip (`[B, C, T, H, W]` for 3D modes, `[B, C, H, W]` for `Image2d`) with
+    /// optional spatial tiling (`256×256` tiles, `64` px min overlap, linear ramp stitch).
+    pub fn decode_clip(
+        &mut self,
+        ctx: &mut StepCtx,
+        z: &Tensor,
+        use_tiling: bool,
+    ) -> Result<Tensor> {
+        if !use_tiling {
+            return self.decode_tiles_batch(ctx, z);
+        }
+        let batch = z.dim(0)?;
+        let lat_h = z.dim(-2)?;
+        let lat_w = z.dim(-1)?;
+        let ratio = self.config.patch_size_s;
+        let pix_h = lat_h * ratio;
+        let pix_w = lat_w * ratio;
+
+        let grid =
+            TileGridPlan::build(pix_h, pix_w, self.config.tile_size, self.config.min_overlap, ratio)?;
+        if grid.num_tiles() == 1 {
+            return self.decode_tiles_batch(ctx, z);
+        }
+
+        let mut flat_tiles = Vec::with_capacity(grid.num_tiles());
+        for (&ys, &yl) in grid.y.starts.iter().zip(grid.y.lengths.iter()) {
+            let ly = ys / ratio;
+            let lh = yl / ratio;
+            for (&xs, &xl) in grid.x.starts.iter().zip(grid.x.lengths.iter()) {
+                let lx = xs / ratio;
+                let lw = xl / ratio;
+                let tile = z.narrow(-2, ly, lh)?.narrow(-1, lx, lw)?.contiguous(ctx)?;
+                flat_tiles.push(tile);
+            }
+        }
+
+        let decoded_tiles = if grid.all_tiles_same_size() {
+            let tile_batch = if flat_tiles.len() == 1 {
+                flat_tiles[0].clone()
+            } else {
+                let refs: Vec<&Tensor> = flat_tiles.iter().collect();
+                cat(ctx, &refs, 0)?
+            };
+            let decoded_batch = self.decode_tiles_batch(ctx, &tile_batch)?;
+            let mut out = Vec::with_capacity(flat_tiles.len());
+            for i in 0..flat_tiles.len() {
+                out.push(decoded_batch.narrow(0, i * batch, batch)?.contiguous(ctx)?);
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(flat_tiles.len());
+            for tile in &flat_tiles {
+                out.push(self.decode_tiles_batch(ctx, tile)?);
+            }
+            out
+        };
+
+        let num_cols = grid.num_cols();
+        let mut rows = Vec::with_capacity(grid.num_rows());
+        for r in 0..grid.num_rows() {
+            rows.push(decoded_tiles[r * num_cols..(r + 1) * num_cols].to_vec());
+        }
+        stitch_tiles(ctx, &rows, &grid.y.overlaps, &grid.x.overlaps)
+    }
+
+    /// Streaming temporal video decode (`Video3d` mode): decodes denormalized latents
+    /// `[B, C, T_lat, H, W]` in `7`-latent windows stepping by `5`, cross-fading `5`-frame
+    /// overlaps between `17`-frame chunks and holding trailing `pad_frames` so every chunk
+    /// passed to `on_chunk` is final and ready for downstream encoding.
+    ///
+    /// Returns the total number of pixel frames emitted.
+    pub fn decode_video_streaming(
+        &mut self,
+        ctx: &mut StepCtx,
+        z: &Tensor,
+        use_tiling: bool,
+        mut on_chunk: impl FnMut(&StepCtx, Tensor) -> Result<()>,
+    ) -> Result<usize> {
+        if self.config.mode != H3DecoderMode::Video3d {
+            return Err(MinimaxH3Error::Config(format!(
+                "decode_video_streaming requires H3DecoderMode::Video3d (got {:?})",
+                self.config.mode
+            )));
+        }
+        if z.ndim() != 5 {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "decode_video_streaming expects 5D [B, C, T, H, W] latents, got {:?}",
+                z.shape()
+            )));
+        }
+        let num_latents = z.dim(2)?;
+        let plan = TemporalDecodePlan::with_params(
+            num_latents,
+            self.config.clip_length,
+            self.config.patch_size_t,
+            self.config.token_drop,
+        )?;
+
+        let z_padded = if plan.pad_tokens > 0 {
+            let last = z.narrow(2, num_latents - 1, 1)?;
+            let mut parts: Vec<&Tensor> = Vec::with_capacity(1 + plan.pad_tokens);
+            parts.push(z);
+            for _ in 0..plan.pad_tokens {
+                parts.push(&last);
+            }
+            cat(ctx, &parts, 2)?
+        } else {
+            z.clone()
+        };
+
+        let mut held: VecDeque<Tensor> = VecDeque::new();
+        let mut held_frames = 0usize;
+        let mut emitted_frames = 0usize;
+        let mut overlap: Option<Tensor> = None;
+        let num_sub = usize::from(plan.token_drop > 0) + 1;
+
+        for win in &plan.windows {
+            let z_win = z_padded
+                .narrow(2, win.latent_start, win.latent_len())?
+                .contiguous(ctx)?;
+            let clip = self.decode_clip(ctx, &z_win, use_tiling)?;
+            let clip_t = clip.dim(2)?;
+            for j in 0..num_sub {
+                let frame_start = j * plan.chunk_num_frames;
+                let frame_end = (frame_start + plan.chunk_num_frames).min(clip_t);
+                let raw_len = frame_end.saturating_sub(frame_start);
+                if raw_len <= plan.frame_pre_padding {
+                    continue;
+                }
+                let trimmed = clip
+                    .narrow(
+                        2,
+                        frame_start + plan.frame_pre_padding,
+                        raw_len - plan.frame_pre_padding,
+                    )?
+                    .contiguous(ctx)?;
+                if j == 0 {
+                    let piece = match overlap.take() {
+                        Some(prev) => blend_tensors(ctx, &prev, &trimmed, plan.frame_overlap, -3)?,
+                        None => trimmed,
+                    };
+                    held_frames += piece.dim(2)?;
+                    held.push_back(piece);
+                    while let Some(front) = held.front() {
+                        let front_t = front.dim(2)?;
+                        if held_frames - front_t >= plan.pad_frames {
+                            let ready = held.pop_front().unwrap();
+                            held_frames -= front_t;
+                            emitted_frames += front_t;
+                            on_chunk(ctx, ready)?;
+                        } else {
+                            break;
+                        }
+                    }
+                } else {
+                    overlap = Some(trimmed);
+                }
+            }
+        }
+
+        if let Some(final_ov) = overlap.take() {
+            held_frames += final_ov.dim(2)?;
+            held.push_back(final_ov);
+            while let Some(front) = held.front() {
+                let front_t = front.dim(2)?;
+                if held_frames - front_t >= plan.pad_frames {
+                    let ready = held.pop_front().unwrap();
+                    held_frames -= front_t;
+                    emitted_frames += front_t;
+                    on_chunk(ctx, ready)?;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if !held.is_empty() && held_frames > plan.pad_frames {
+            let keep = held_frames - plan.pad_frames;
+            let rest = if held.len() == 1 {
+                held.pop_front().unwrap()
+            } else {
+                let pieces: Vec<Tensor> = held.drain(..).collect();
+                let refs: Vec<&Tensor> = pieces.iter().collect();
+                cat(ctx, &refs, 2)?
+            };
+            let trimmed = rest.narrow(2, 0, keep)?.contiguous(ctx)?;
+            emitted_frames += keep;
+            on_chunk(ctx, trimmed)?;
+        }
+
+        Ok(emitted_frames)
+    }
+
+    /// Decode denormalized video latents `[B, C, T_lat, H, W]` into a single concatenated
+    /// ImageNet-normalized pixel tensor `[B, 3, T_out, H * 16, W * 16]`.
+    pub fn decode_video(
+        &mut self,
+        ctx: &mut StepCtx,
+        z: &Tensor,
+        use_tiling: bool,
+    ) -> Result<Tensor> {
+        let mut chunks = Vec::new();
+        self.decode_video_streaming(ctx, z, use_tiling, |_c, chunk| {
+            chunks.push(chunk);
+            Ok(())
+        })?;
+        if chunks.is_empty() {
+            return Err(MinimaxH3Error::Runtime(
+                "decode_video produced zero output chunks".into(),
+            ));
+        }
+        if chunks.len() == 1 {
+            return Ok(chunks.into_iter().next().unwrap());
+        }
+        let refs: Vec<&Tensor> = chunks.iter().collect();
+        Ok(cat(ctx, &refs, 2)?)
+    }
+
+    /// End-to-end streaming video decode from **normalized** `[1, 24, T_lat, H, W]` latents
+    /// directly to interleaved `RGB8` [`Rgb8FrameChunk`] buffers ready for H.264/MP4 encoding.
+    ///
+    /// Converts and emits each temporal chunk immediately as it finishes decoding (`O(chunk)` RAM).
+    pub fn decode_video_streaming_rgb8(
+        &mut self,
+        ctx: &mut StepCtx,
+        z_normalized: &Tensor,
+        use_tiling: bool,
+        mut on_frames: impl FnMut(Rgb8FrameChunk) -> Result<()>,
+    ) -> Result<usize> {
+        if z_normalized.dim(0)? != 1 {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "decode_video_streaming_rgb8 expects batch == 1 (got {})",
+                z_normalized.dim(0)?
+            )));
+        }
+        let stats = self.config.latent_stats()?;
+        let z_denorm = stats.denormalize_tensor(ctx, z_normalized)?;
+        self.decode_video_streaming(ctx, &z_denorm, use_tiling, |c, chunk| {
+            let t = chunk.dim(2)?;
+            let h = chunk.dim(3)?;
+            let w = chunk.dim(4)?;
+            let vals = c.to_host_f32(&chunk.contiguous(c)?)?;
+            let rgb8 = denormalize_ncthw_to_rgb8_frames(&vals, t, h, w)?;
+            on_frames(Rgb8FrameChunk {
+                num_frames: t,
+                height: h,
+                width: w,
+                data: rgb8,
+            })
+        })
+    }
+
+    /// End-to-end image decode from **normalized** latents (`[1, 24, H, W]` for `Image2d` or
+    /// `[1, 24, 1, H, W]` for `PH3Image3d`) to an interleaved `RGB8` [`Rgb8FrameChunk`].
+    pub fn decode_image_rgb8(
+        &mut self,
+        ctx: &mut StepCtx,
+        z_normalized: &Tensor,
+        use_tiling: bool,
+    ) -> Result<Rgb8FrameChunk> {
+        if z_normalized.dim(0)? != 1 {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "decode_image_rgb8 expects batch == 1 (got {})",
+                z_normalized.dim(0)?
+            )));
+        }
+        let stats = self.config.latent_stats()?;
+        let z_denorm = stats.denormalize_tensor(ctx, z_normalized)?;
+        let decoded = self.decode_clip(ctx, &z_denorm, use_tiling)?;
+        let (h, w) = (decoded.dim(-2)?, decoded.dim(-1)?);
+        let vals = ctx.to_host_f32(&decoded.contiguous(ctx)?)?;
+        let rgb8 = denormalize_ncthw_to_rgb8_frames(&vals, 1, h, w)?;
+        Ok(Rgb8FrameChunk {
+            num_frames: 1,
+            height: h,
+            width: w,
+            data: rgb8,
+        })
+    }
+}
+
+/// Apply FP32 `RMSNorm` cleanly (zero-cost when `act_dtype == F32`; upcasts to `F32` and
+/// casts back to `act_dtype` on CPU when `act_dtype == Bf16`).
+fn rms_norm_fp32_preserve_dtype(
+    ctx: &StepCtx,
+    norm: &RMSNorm,
+    x: &Tensor,
+    act_dtype: DType,
+) -> strassen::Result<Tensor> {
+    if act_dtype == DType::F32 {
+        return norm.forward(ctx, x);
+    }
+    let x_f32 = to_dtype(ctx, x, DType::F32)?;
+    let y_f32 = norm.forward(ctx, &x_f32)?;
+    to_dtype(ctx, &y_f32, act_dtype)
+}
+
+/// Apply `LayerNorm` cleanly with FP32 precision preservation.
+fn layer_norm_fp32_preserve_dtype(
+    ctx: &StepCtx,
+    norm: &LayerNorm,
+    x: &Tensor,
+    act_dtype: DType,
+) -> strassen::Result<Tensor> {
+    if act_dtype == DType::F32 || ctx.engine().is_cuda() {
+        return norm.forward(ctx, x);
+    }
+    let x_f32 = to_dtype(ctx, x, DType::F32)?;
+    let y_f32 = norm.forward(ctx, &x_f32)?;
+    to_dtype(ctx, &y_f32, act_dtype)
+}
+
+/// Unpatchify `[tiles, frames * height * width, out_c * pt * ps * ps]` into
+/// `[tiles, out_c, frames * pt, height * ps, width * ps]` (or 4D `[tiles, out_c, height * ps, width * ps]`
+/// when `output_2d == true`), staying within `strassen::v1::tensor::MAX_NDIM = 6`.
+#[allow(clippy::too_many_arguments)]
+fn unpatchify(
+    ctx: &StepCtx,
+    tokens: &Tensor,
+    tiles: usize,
+    frames: usize,
+    height: usize,
+    width: usize,
+    out_c: usize,
+    pt: usize,
+    ps: usize,
+    output_2d: bool,
+) -> Result<Tensor> {
+    if ctx.engine().is_cpu() {
+        // Two-stage rank-<=6 tensor permute:
+        // 1) [B, F, H*W, C, pt, ps*ps] -> permute [0, 3, 1, 4, 2, 5] -> [B, C, F, pt, H*W, ps*ps]
+        // 2) [B*C*F*pt, H, W, ps, ps] -> permute [0, 1, 3, 2, 4] -> [B*C*F*pt, H, ps, W, ps]
+        let stage1 = tokens
+            .contiguous(ctx)?
+            .view([tiles, frames, height * width, out_c, pt, ps * ps])?
+            .permute(&[0, 3, 1, 4, 2, 5])?
+            .contiguous(ctx)?;
+        let stage2 = stage1
+            .view([tiles * out_c * frames * pt, height, width, ps, ps])?
+            .permute(&[0, 1, 3, 2, 4])?
+            .contiguous(ctx)?;
+        if output_2d {
+            return Ok(stage2.view([tiles, out_c, height * ps, width * ps])?);
+        }
+        return Ok(stage2.view([tiles, out_c, frames * pt, height * ps, width * ps])?);
+    }
+
+    // Host fallback for CUDA until a dedicated 8-axis unpatchify CUDA kernel is exported.
+    let vals = ctx.to_host_f32(&tokens.contiguous(ctx)?)?;
+    let t_out = frames * pt;
+    let h_out = height * ps;
+    let w_out = width * ps;
+    let num_patches = frames * height * width;
+    let patch_dim = out_c * pt * ps * ps;
+    let mut out = vec![0.0f32; tiles * out_c * t_out * h_out * w_out];
+
+    for b in 0..tiles {
+        for f in 0..frames {
+            for y in 0..height {
+                for x in 0..width {
+                    let tok_base = (b * num_patches + (f * height + y) * width + x) * patch_dim;
+                    for c in 0..out_c {
+                        for dt in 0..pt {
+                            let ot = f * pt + dt;
+                            for dy in 0..ps {
+                                let oy = y * ps + dy;
+                                for dx in 0..ps {
+                                    let ox = x * ps + dx;
+                                    let ch_off = ((c * pt + dt) * ps + dy) * ps + dx;
+                                    let dst = ((((b * out_c + c) * t_out + ot) * h_out + oy) * w_out)
+                                        + ox;
+                                    out[dst] = vals[tok_base + ch_off];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if output_2d {
+        upload_tensor_matching_dtype(ctx, &out, &[tiles, out_c, h_out, w_out], tokens.dtype())
+    } else {
+        upload_tensor_matching_dtype(
+            ctx,
+            &out,
+            &[tiles, out_c, t_out, h_out, w_out],
+            tokens.dtype(),
+        )
+    }
+}

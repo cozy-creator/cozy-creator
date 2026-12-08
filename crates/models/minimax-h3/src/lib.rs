@@ -30,6 +30,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod runner;
+pub mod video_vae;
 
 use std::collections::BTreeMap;
 
