@@ -14,4 +14,8 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod dispatch;
+pub mod flux2_app;
+pub mod llm_client;
+pub mod minimax_h3_app;
+pub mod sdxl_app;
 pub mod server;

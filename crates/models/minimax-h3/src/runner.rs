@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use strassen::adapter::{AttentionPolicy, QuantPolicy};
+use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::dist::UlyssesPlan;
 use strassen::engine::{Engine, ProcessGroup};
@@ -26,6 +26,7 @@ use strassen::v1::graph::{StepGraph, geometry_hash};
 use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::{PhasedWeight, PinnedModule, StreamedBlocks, WeightLoader};
 
+use crate::pdd::{H3_PDD8_HEAD_ROW_CHUNK, PddOutputHeads};
 use crate::ref2va::{ClipRows, Ref2VaPackedPlan, StepTimestepPlan, f32_slice_to_bf16_bytes};
 use crate::{
     H3_AUDIO_TAG, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, H3_KEYFRAME_NOISE_AUG, H3_TEXT_TAG,
@@ -580,6 +581,31 @@ pub struct MinimaxH3Weights {
 }
 
 impl MinimaxH3Weights {
+    /// Load MiniMax-H3 DiT weights and validate an optional stacked [`LoraSet`] (PDD-8 Turbo,
+    /// Plate LoRAs, `orb360`, and user LoRAs) for runtime application via `StepCtx::with_loras`.
+    pub fn load_with_loras(
+        cfg: &MinimaxH3Config,
+        loader: &WeightLoader,
+        loras: Option<Arc<LoraSet>>,
+    ) -> strassen::Result<(Self, Option<Arc<LoraSet>>)> {
+        if let Some(ref set) = loras {
+            for adapter in set.adapters() {
+                for target in adapter.target_modules() {
+                    if let Some(layer) = adapter.get(target)
+                        && layer.dora_magnitude.is_some()
+                    {
+                        return Err(strassen::Error::Unsupported(format!(
+                            "runtime MiniMax-H3 adapter {:?} target {target:?} contains DoRA magnitude requiring offline weight baking",
+                            adapter.name
+                        )));
+                    }
+                }
+            }
+        }
+        let weights = Self::load(cfg, loader)?;
+        Ok((weights, loras))
+    }
+
     pub fn load(cfg: &MinimaxH3Config, loader: &WeightLoader) -> strassen::Result<Self> {
         let h = cfg.hidden_size as usize;
         let inner = cfg.attn_inner_dim() as usize;
@@ -720,6 +746,8 @@ pub struct MinimaxH3Pipeline {
     engine: Arc<Engine>,
     weights: MinimaxH3Weights,
     dist: Option<Arc<ProcessGroup>>,
+    loras: Option<Arc<LoraSet>>,
+    pdd8_heads: Option<Arc<PddOutputHeads>>,
     variant_label: String,
     use_graphs: bool,
     chunk_tokens: Option<usize>,
@@ -733,6 +761,8 @@ impl MinimaxH3Pipeline {
             engine,
             weights,
             dist: None,
+            loras: None,
+            pdd8_heads: None,
             variant_label,
             use_graphs,
             chunk_tokens: None,
@@ -757,6 +787,29 @@ impl MinimaxH3Pipeline {
         self
     }
 
+    /// Attach a stacked runtime [`LoraSet`] (PDD-8 Turbo, Plate LoRAs, `orb360`, user LoRAs)
+    /// applied across every DiT linear projection during `denoise` / `denoise_ref2va`.
+    pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
+        self.loras = Some(loras);
+        self
+    }
+
+    /// Replace or clear the active runtime [`LoraSet`] on this pipeline.
+    pub fn set_loras(&mut self, loras: Option<Arc<LoraSet>>) {
+        self.loras = loras;
+    }
+
+    /// Attach PDD-8 Turbo's 8 collapsed FP32 video + audio output heads for `denoise_ref2va`.
+    pub fn with_pdd8_heads(mut self, heads: Arc<PddOutputHeads>) -> Self {
+        self.pdd8_heads = Some(heads);
+        self
+    }
+
+    /// Replace or clear the active [`PddOutputHeads`] on this pipeline.
+    pub fn set_pdd8_heads(&mut self, heads: Option<Arc<PddOutputHeads>>) {
+        self.pdd8_heads = heads;
+    }
+
     pub fn with_chunk_tokens(mut self, chunk_tokens: Option<usize>) -> Self {
         self.chunk_tokens = chunk_tokens;
         self
@@ -765,6 +818,10 @@ impl MinimaxH3Pipeline {
     pub fn with_scratch_bytes(mut self, bytes: usize) -> Self {
         self.scratch_bytes = bytes;
         self
+    }
+
+    pub fn engine(&self) -> &Arc<Engine> {
+        &self.engine
     }
 
     pub fn config(&self) -> &MinimaxH3Config {
@@ -800,6 +857,9 @@ impl MinimaxH3Pipeline {
             .with_cancel(cb.cancel_token());
         if let Some(ref pg) = self.dist {
             ctx = ctx.with_dist(Arc::clone(pg));
+        }
+        if let Some(ref loras) = self.loras {
+            ctx = ctx.with_loras(Arc::clone(loras));
         }
 
         let world_size = ctx.world_size();
@@ -1122,6 +1182,14 @@ impl MinimaxH3Pipeline {
         }
 
         let num_steps = schedule.num_evaluations();
+        if let Some(ref heads) = self.pdd8_heads
+            && heads.evaluations() < num_steps
+        {
+            return Err(strassen::Error::Config(format!(
+                "PDD-8 output heads evaluations ({}) < schedule evaluations ({num_steps})",
+                heads.evaluations()
+            )));
+        }
         if plan.row_timestep_plan.is_empty() {
             plan.build_timestep_plan(schedule)
                 .map_err(|e| strassen::Error::Config(e.to_string()))?;
@@ -1139,6 +1207,9 @@ impl MinimaxH3Pipeline {
             .with_cancel(cb.cancel_token());
         if let Some(ref pg) = self.dist {
             ctx = ctx.with_dist(Arc::clone(pg));
+        }
+        if let Some(ref loras) = self.loras {
+            ctx = ctx.with_loras(Arc::clone(loras));
         }
 
         let world_size = ctx.world_size();
@@ -1482,7 +1553,22 @@ impl MinimaxH3Pipeline {
                             } else {
                                 self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
                             };
-                            let pred = self.weights.pinned.proj_out.forward(cs, &normed)?;
+                            let pred = if let Some(ref heads) = self.pdd8_heads {
+                                let norm_c = normed.contiguous(cs)?;
+                                let host_in = cs.to_host_f32(&norm_c)?;
+                                let host_out = heads
+                                    .video
+                                    .forward_f32_chunked(
+                                        step_idx,
+                                        &host_in,
+                                        len,
+                                        H3_PDD8_HEAD_ROW_CHUNK,
+                                    )
+                                    .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
+                                cs.from_host_f32_as_bf16(&host_out, [len, v_dim])?
+                            } else {
+                                self.weights.pinned.proj_out.forward(cs, &normed)?
+                            };
                             let mut vl_sub = vl_run.narrow(0, range.start, len)?;
                             euler_step_in_place(cs, &mut vl_sub, &pred, v_dt)
                         })?;
@@ -1507,7 +1593,22 @@ impl MinimaxH3Pipeline {
                             } else {
                                 self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
                             };
-                            let pred = self.weights.pinned.audio_proj_out.forward(cs, &normed)?;
+                            let pred = if let Some(ref heads) = self.pdd8_heads {
+                                let norm_c = normed.contiguous(cs)?;
+                                let host_in = cs.to_host_f32(&norm_c)?;
+                                let host_out = heads
+                                    .audio
+                                    .forward_f32_chunked(
+                                        step_idx,
+                                        &host_in,
+                                        len,
+                                        H3_PDD8_HEAD_ROW_CHUNK,
+                                    )
+                                    .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
+                                cs.from_host_f32_as_bf16(&host_out, [len, a_dim])?
+                            } else {
+                                self.weights.pinned.audio_proj_out.forward(cs, &normed)?
+                            };
                             let mut al_sub = al_run.narrow(0, range.start, len)?;
                             euler_step_in_place(cs, &mut al_sub, &pred, a_dt)
                         })?;
