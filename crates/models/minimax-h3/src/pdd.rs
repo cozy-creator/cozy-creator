@@ -28,12 +28,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strassen::adapter::{LoraAdapter, LoraDelta, LoraFormat, LoraLayerDelta, LoraSet};
 use strassen::ctx::StepCtx;
-use strassen::nn::AdalnTable;
+use strassen::nn::{AdalnTable, contiguous};
 use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::{WeightLoader, WeightTensor};
 
 use crate::plates::{
-    H3AdapterKind, H3AdapterStack, H3LoadedAdapter, ParsedSafetensors, load_h3_adapter_safetensors,
+    H3AdapterKind, H3AdapterStack, H3LoadedAdapter, ParsedSafetensors,
+    load_h3_adapter_safetensors_prefixed,
 };
 use crate::{
     H3_AUDIO_FLOW_SHIFT, H3_AUDIO_TAG, H3_KEYFRAME_NOISE_AUG, H3_MODALITY_NUM, H3_PDD_BLOCK_SIZE,
@@ -178,13 +179,22 @@ pub fn parse_f32_hex(raw: &str) -> Result<f32> {
             accum = (accum << 4) | u128::from(d);
             digits += 1;
         }
-        if in_frac && digits > 0 {
+        if in_frac {
             frac_digits_counted += 1;
         }
     }
 
     if accum == 0 {
         return Ok(if neg { -0.0_f32 } else { 0.0_f32 });
+    }
+
+    // Verify the exact significand fits within IEEE-754 binary32's 24-bit mantissa BEFORE
+    // widening to f64 (prevents >53-bit hex literals from silently rounding into an f32!).
+    let sig_bits = 128 - accum.leading_zeros() - accum.trailing_zeros();
+    if sig_bits > 24 {
+        return Err(MinimaxH3Error::Config(format!(
+            "model modulation tables timestep {raw:?} requires {sig_bits} significand bits (> 24-bit float32)"
+        )));
     }
 
     let binary_exp = exp
@@ -216,9 +226,24 @@ pub fn parse_f32_hex(raw: &str) -> Result<f32> {
 // `AdalnPruned` Exact Timestep/Modality Table Layout & Runtime Lookup
 // ============================================================================
 
+#[derive(Deserialize)]
+struct AdalnTableLayoutSerde {
+    timesteps: Vec<f32>,
+    block_keys: Vec<(usize, u8)>,
+}
+
+impl TryFrom<AdalnTableLayoutSerde> for AdalnTableLayout {
+    type Error = MinimaxH3Error;
+
+    fn try_from(raw: AdalnTableLayoutSerde) -> Result<Self> {
+        Self::new(raw.timesteps, raw.block_keys)
+    }
+}
+
 /// Exact ordered AdaLN row labels parsed from `config.adaln_tables` or `config.cozy_h3.table_keys`
 /// (exact port of `packages/minimax-h3/minimax_h3/preparation/table_layout.py::TableLayout`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "AdalnTableLayoutSerde")]
 pub struct AdalnTableLayout {
     /// Ordered unique float32 timesteps indexing `norm_out.table` (`[num_timesteps, 2, hidden]`).
     pub timesteps: Vec<f32>,
@@ -438,16 +463,20 @@ impl AdalnTableLayout {
         };
 
         let steps = video_timesteps.len().max(audio_timesteps.len());
+        // Match Python `preparation/plans.py::_EXPECTED_CLASSES` order:
+        // (target_video, text, target_audio, condition_video, condition_audio).
         for i in 0..steps {
             if let Some(&tv) = video_timesteps.get(i) {
                 push_pair(tv, H3_VIDEO_TAG);
                 push_pair(tv, H3_TEXT_TAG);
-                if include_condition_video {
-                    push_pair(tv.max(H3_KEYFRAME_NOISE_AUG), H3_VIDEO_TAG);
-                }
             }
             if let Some(&ta) = audio_timesteps.get(i) {
                 push_pair(ta, H3_AUDIO_TAG);
+            }
+            if include_condition_video
+                && let Some(&tv) = video_timesteps.get(i)
+            {
+                push_pair(tv.max(H3_KEYFRAME_NOISE_AUG), H3_VIDEO_TAG);
             }
             if include_condition_audio {
                 push_pair(1.0_f32, H3_AUDIO_TAG);
@@ -793,10 +822,14 @@ impl Pdd8Schedule {
     /// Identify the unique evaluation index `0..8` from the timesteps present in one forward pass
     /// (exact port of `overlay.py::TurboSchedule.step`). Refuses ambiguous or off-plan timesteps!
     pub fn step_for_timesteps(&self, present_timesteps: &[f32]) -> Result<usize> {
+        if let Some(&bad) = present_timesteps.iter().find(|t| !t.is_finite()) {
+            return Err(MinimaxH3Error::Schedule(format!(
+                "PDD-8 schedule refuses non-finite timestep {bad}"
+            )));
+        }
         let present: BTreeSet<u32> = present_timesteps
             .iter()
             .copied()
-            .filter(|t| t.is_finite())
             .map(f32_canonical_bits)
             .collect();
         let matches: Vec<usize> = self
@@ -886,8 +919,16 @@ impl PddOutputHeadBank {
                 "PddOutputHeadBank {name:?}: dimensions must be positive"
             )));
         }
-        let expected_w = evaluations * out_features * in_features;
-        let expected_b = evaluations * out_features;
+        let expected_b = evaluations.checked_mul(out_features).ok_or_else(|| {
+            MinimaxH3Error::Config(format!(
+                "PddOutputHeadBank {name:?}: evaluations({evaluations}) * out({out_features}) overflows usize"
+            ))
+        })?;
+        let expected_w = expected_b.checked_mul(in_features).ok_or_else(|| {
+            MinimaxH3Error::Config(format!(
+                "PddOutputHeadBank {name:?}: [{evaluations}, {out_features}, {in_features}] overflows usize"
+            ))
+        })?;
         if weight.len() != expected_w {
             return Err(MinimaxH3Error::Config(format!(
                 "PddOutputHeadBank {name:?}: weight len {} != [{evaluations}, {out_features}, {in_features}] ({expected_w})",
@@ -932,16 +973,38 @@ impl PddOutputHeadBank {
                 "PddOutputHeadBank {name:?}: invalid collapse plan matrix"
             )));
         }
-        let w_stride = out_features * in_features;
-        if weight_intervals.len() != num_intervals * w_stride
-            || bias_intervals.len() != num_intervals * out_features
-        {
+        let w_stride = out_features.checked_mul(in_features).ok_or_else(|| {
+            MinimaxH3Error::Config(format!(
+                "PddOutputHeadBank {name:?}: out({out_features}) * in({in_features}) overflows usize"
+            ))
+        })?;
+        let expected_in_w = num_intervals.checked_mul(w_stride).ok_or_else(|| {
+            MinimaxH3Error::Config(format!(
+                "PddOutputHeadBank {name:?}: interval weight count overflows usize"
+            ))
+        })?;
+        let expected_in_b = num_intervals.checked_mul(out_features).ok_or_else(|| {
+            MinimaxH3Error::Config(format!(
+                "PddOutputHeadBank {name:?}: interval bias count overflows usize"
+            ))
+        })?;
+        if weight_intervals.len() != expected_in_w || bias_intervals.len() != expected_in_b {
             return Err(MinimaxH3Error::Config(format!(
                 "PddOutputHeadBank {name:?}: interval bank size mismatch"
             )));
         }
-        let mut weight = vec![0.0_f32; evaluations * w_stride];
-        let mut bias = vec![0.0_f32; evaluations * out_features];
+        let out_w = evaluations.checked_mul(w_stride).ok_or_else(|| {
+            MinimaxH3Error::Config(format!(
+                "PddOutputHeadBank {name:?}: collapsed weight count overflows usize"
+            ))
+        })?;
+        let out_b = evaluations.checked_mul(out_features).ok_or_else(|| {
+            MinimaxH3Error::Config(format!(
+                "PddOutputHeadBank {name:?}: collapsed bias count overflows usize"
+            ))
+        })?;
+        let mut weight = vec![0.0_f32; out_w];
+        let mut bias = vec![0.0_f32; out_b];
         for (p, coeffs) in plan.iter().enumerate() {
             let dst_w = &mut weight[p * w_stride..(p + 1) * w_stride];
             let dst_b = &mut bias[p * out_features..(p + 1) * out_features];
@@ -993,7 +1056,12 @@ impl PddOutputHeadBank {
                 "PddOutputHeadBank chunk_rows must be >= 1".into(),
             ));
         }
-        let expected_in = rows * self.in_features;
+        let expected_in = rows.checked_mul(self.in_features).ok_or_else(|| {
+            MinimaxH3Error::Geometry(format!(
+                "PddOutputHeadBank {:?}: rows({rows}) * in_features({}) overflows usize",
+                self.name, self.in_features
+            ))
+        })?;
         if input.len() != expected_in {
             return Err(MinimaxH3Error::Geometry(format!(
                 "PddOutputHeadBank {:?}: input len {} != [{rows}, {}] ({expected_in})",
@@ -1005,9 +1073,18 @@ impl PddOutputHeadBank {
         let (weight, bias) = self.head_params(step_idx)?;
         let k = self.in_features;
         let out_f = self.out_features;
-        let mut output = vec![0.0_f32; rows * out_f];
-        let mut tile_in = vec![0.0_f32; chunk_rows * k];
-        let mut tile_out = vec![0.0_f32; chunk_rows * out_f];
+        let out_elems = rows.checked_mul(out_f).ok_or_else(|| {
+            MinimaxH3Error::Geometry("PddOutputHeadBank output size overflow".into())
+        })?;
+        let tile_in_elems = chunk_rows.checked_mul(k).ok_or_else(|| {
+            MinimaxH3Error::Geometry("PddOutputHeadBank tile_in size overflow".into())
+        })?;
+        let tile_out_elems = chunk_rows.checked_mul(out_f).ok_or_else(|| {
+            MinimaxH3Error::Geometry("PddOutputHeadBank tile_out size overflow".into())
+        })?;
+        let mut output = vec![0.0_f32; out_elems];
+        let mut tile_in = vec![0.0_f32; tile_in_elems];
+        let mut tile_out = vec![0.0_f32; tile_out_elems];
 
         let mut start = 0usize;
         while start < rows {
@@ -1038,6 +1115,10 @@ impl PddOutputHeadBank {
 
     /// Execute strict FP32 chunked output head projection on a `strassen::v1::tensor::Tensor`
     /// (`[..., in_features]` -> `[..., out_features]` in `DType::F32`).
+    ///
+    /// Note: executes via host FP32 round-trip (`to_host_f32` + `from_host_f32`) to preserve exact
+    /// 1024-row padded FP32 reduction semantics; this method is therefore not valid inside an active
+    /// CUDA graph capture region (call outside `StepGraph` capture or inside `StepCtx::no_graph`).
     pub fn forward_tensor(
         &self,
         ctx: &StepCtx,
@@ -1058,12 +1139,13 @@ impl PddOutputHeadBank {
                 self.name, self.in_features
             )));
         }
-        let rows = x.numel() / last;
-        let host_in = ctx.to_host_f32(x)?;
+        let x_c = contiguous(ctx, x)?;
+        let rows = x_c.numel() / last;
+        let host_in = ctx.to_host_f32(&x_c)?;
         let host_out =
             self.forward_f32_chunked(step_idx, &host_in, rows, H3_PDD8_HEAD_ROW_CHUNK)?;
-        let mut out_shape = x.dim_vec();
-        out_shape.as_mut_slice()[x.ndim() - 1] = self.out_features;
+        let mut out_shape = x_c.dim_vec();
+        out_shape.as_mut_slice()[x_c.ndim() - 1] = self.out_features;
         Ok(ctx.from_host_f32(&host_out, out_shape)?)
     }
 }
@@ -1236,22 +1318,37 @@ pub fn chunked_lora_accumulate_f32(
             "chunked_lora_accumulate_f32 requires positive dimensions and chunk_rows".into(),
         ));
     }
-    if x.len() != rows * in_features || out.len() != rows * out_features {
+    let expected_x = rows.checked_mul(in_features).ok_or_else(|| {
+        MinimaxH3Error::Geometry("LoRA accumulate rows * in_features overflows usize".into())
+    })?;
+    let expected_out = rows.checked_mul(out_features).ok_or_else(|| {
+        MinimaxH3Error::Geometry("LoRA accumulate rows * out_features overflows usize".into())
+    })?;
+    if x.len() != expected_x || out.len() != expected_out {
         return Err(MinimaxH3Error::Geometry(format!(
             "LoRA accumulate shape mismatch: x={} ([{rows},{in_features}]), out={} ([{rows},{out_features}])",
             x.len(),
             out.len()
         )));
     }
-    if down.len() != rank * in_features || up.len() != out_features * rank {
+    let expected_down = rank.checked_mul(in_features).ok_or_else(|| {
+        MinimaxH3Error::Geometry("LoRA accumulate rank * in_features overflows usize".into())
+    })?;
+    let expected_up = out_features.checked_mul(rank).ok_or_else(|| {
+        MinimaxH3Error::Geometry("LoRA accumulate out_features * rank overflows usize".into())
+    })?;
+    if down.len() != expected_down || up.len() != expected_up {
         return Err(MinimaxH3Error::Geometry(format!(
             "LoRA factor shape mismatch: down={} ([{rank},{in_features}]), up={} ([{out_features},{rank}])",
             down.len(),
             up.len()
         )));
     }
+    let mid_elems = chunk_rows.checked_mul(rank).ok_or_else(|| {
+        MinimaxH3Error::Geometry("LoRA accumulate chunk_rows * rank overflows usize".into())
+    })?;
     let scale_f64 = f64::from(scale);
-    let mut mid = vec![0.0_f64; chunk_rows * rank];
+    let mut mid = vec![0.0_f64; mid_elems];
     let mut start = 0usize;
     while start < rows {
         let count = (rows - start).min(chunk_rows);
@@ -1374,6 +1471,9 @@ impl Pdd8TurboOverlay {
 
     /// Load a PDD-8 Turbo overlay from safetensors bytes (LoRA factors + collapsed FP32 heads)
     /// and a parsed [`AdalnTableLayout`] for `trunk` (`Fl2va` or `Ref2va`).
+    ///
+    /// Automatically scopes dual-trunk PDD-8 checkpoints (`fl2va_turbo.*` vs `ref2va_turbo.*`) to
+    /// the requested `trunk` so the two trunks' LoRAs and heads never overwrite one another.
     pub fn from_safetensors_bytes(
         trunk: MinimaxH3Variant,
         bytes: &[u8],
@@ -1381,26 +1481,31 @@ impl Pdd8TurboOverlay {
         strength: f32,
     ) -> Result<Self> {
         let name = format!("{}_turbo", trunk.component_name());
-        let loaded = load_h3_adapter_safetensors(&name, H3AdapterKind::Pdd8Turbo, bytes, strength)?;
-        let prefix = match trunk {
+        let parsed = ParsedSafetensors::parse(&name, bytes)?;
+        let (head_prefix, lora_prefix) = match trunk {
             MinimaxH3Variant::Ref2va => {
-                let parsed = ParsedSafetensors::parse(&name, bytes)?;
-                if parsed.entries.contains_key("ref2va_turbo.proj_out.weight") {
-                    Some("ref2va_turbo")
+                if parsed.entries.keys().any(|k| k.starts_with("ref2va_turbo.")) {
+                    (Some("ref2va_turbo"), Some("ref2va_turbo."))
                 } else {
-                    None
+                    (None, None)
                 }
             }
             MinimaxH3Variant::Fl2va | MinimaxH3Variant::Custom => {
-                let parsed = ParsedSafetensors::parse(&name, bytes)?;
-                if parsed.entries.contains_key("fl2va_turbo.proj_out.weight") {
-                    Some("fl2va_turbo")
+                if parsed.entries.keys().any(|k| k.starts_with("fl2va_turbo.")) {
+                    (Some("fl2va_turbo"), Some("fl2va_turbo."))
                 } else {
-                    None
+                    (None, None)
                 }
             }
         };
-        let heads = PddOutputHeads::from_safetensors_bytes(&name, bytes, prefix)?;
+        let loaded = load_h3_adapter_safetensors_prefixed(
+            &name,
+            H3AdapterKind::Pdd8Turbo,
+            bytes,
+            strength,
+            lora_prefix,
+        )?;
+        let heads = PddOutputHeads::from_safetensors_bytes(&name, bytes, head_prefix)?;
         let schedule = Pdd8Schedule::canonical()?;
         Self::new(
             trunk,
@@ -1436,6 +1541,7 @@ impl Pdd8TurboOverlay {
             kind: H3AdapterKind::Pdd8Turbo,
             strength: self.lora.strength,
             adapter: self.lora.clone(),
+            lokr_layers: BTreeMap::new(),
             adaln_curves: BTreeMap::new(),
         });
         for entry in stack.entries() {
@@ -1521,7 +1627,7 @@ mod tests {
     use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 
     use super::*;
-    use crate::plates::{PlateMode, build_test_safetensors};
+    use crate::plates::{PlateMode, build_test_safetensors, load_h3_adapter_safetensors};
 
     fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
         vals.iter()
@@ -1900,5 +2006,147 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn hex_parser_edge_cases_serde_roundtrip_and_dual_trunk_pdd8_isolation() {
+        // 1. Leading fractional zeros (`0x0.01p+0` == 2^-8 == 0.00390625) and >24-bit rejection!
+        assert_eq!(parse_f32_hex("0x0.01p+0").unwrap(), 0.003_906_25_f32);
+        assert_eq!(parse_f32_hex("0x1.fffffep+0").unwrap(), f32::from_bits(0x3fff_ffff));
+        assert!(
+            parse_f32_hex("0x1.000000000000001p+0").is_err(),
+            ">24-bit mantissa must be refused loudly before f64 cast"
+        );
+        assert!(parse_f32_hex("0x1.ffffffp+0").is_err());
+
+        // 2. Serde JSON round-trip of `AdalnTableLayout` rebuilds `timestep_to_row` & `table_index`!
+        let sched = Pdd8Schedule::canonical().unwrap();
+        let layout = sched.default_table_layout(true, true).unwrap();
+        // Verify Python `_EXPECTED_CLASSES` order on step 0: target_video, text, target_audio, condition_video, condition_audio.
+        assert_eq!(layout.block_keys[0].1, H3_VIDEO_TAG);
+        assert_eq!(layout.block_keys[1].1, H3_TEXT_TAG);
+        assert_eq!(layout.block_keys[2].1, H3_AUDIO_TAG);
+        let serialized = serde_json::to_string(&layout).unwrap();
+        let deserialized: AdalnTableLayout = serde_json::from_str(&serialized).unwrap();
+        for (i, &tv) in sched.video_timesteps().iter().enumerate() {
+            assert_eq!(
+                deserialized.lookup_timestep_row(tv).unwrap(),
+                layout.lookup_timestep_row(tv).unwrap(),
+                "serde round-trip timestep lookup mismatch at step {i}"
+            );
+            assert_eq!(
+                deserialized.lookup_block_row(tv, H3_VIDEO_TAG).unwrap(),
+                layout.lookup_block_row(tv, H3_VIDEO_TAG).unwrap(),
+            );
+            assert_eq!(
+                deserialized.lookup_block_row(tv, H3_TEXT_TAG).unwrap(),
+                layout.lookup_block_row(tv, H3_TEXT_TAG).unwrap(),
+            );
+        }
+
+        // 3. Non-finite timestep in `step_for_timesteps` must refuse loudly!
+        assert!(sched.step_for_timesteps(&[0.0, f32::NAN]).is_err());
+        assert!(sched.step_for_timesteps(&[0.0, f32::INFINITY]).is_err());
+
+        // 4. Dual-trunk PDD-8 checkpoint (`fl2va_turbo.*` + `ref2va_turbo.*`) isolates weights per trunk!
+        let st_dual = build_test_safetensors(&[
+            (
+                "fl2va_turbo.transformer_blocks.0.attn.to_q.lora_down",
+                "F32",
+                vec![2, 4],
+                f32_bytes(&[1.0; 8]),
+            ),
+            (
+                "fl2va_turbo.transformer_blocks.0.attn.to_q.lora_up",
+                "F32",
+                vec![4, 2],
+                f32_bytes(&[2.0; 8]),
+            ),
+            (
+                "fl2va_turbo.proj_out.weight",
+                "F32",
+                vec![8, 4, 4],
+                f32_bytes(&[0.25; 8 * 16]),
+            ),
+            (
+                "fl2va_turbo.proj_out.bias",
+                "F32",
+                vec![8, 4],
+                f32_bytes(&[1.0; 8 * 4]),
+            ),
+            (
+                "fl2va_turbo.audio_proj_out.weight",
+                "F32",
+                vec![8, 2, 4],
+                f32_bytes(&[0.5; 8 * 8]),
+            ),
+            (
+                "fl2va_turbo.audio_proj_out.bias",
+                "F32",
+                vec![8, 2],
+                f32_bytes(&[0.1; 8 * 2]),
+            ),
+            (
+                "ref2va_turbo.transformer_blocks.0.attn.to_q.lora_down",
+                "F32",
+                vec![2, 4],
+                f32_bytes(&[-3.0; 8]),
+            ),
+            (
+                "ref2va_turbo.transformer_blocks.0.attn.to_q.lora_up",
+                "F32",
+                vec![4, 2],
+                f32_bytes(&[-4.0; 8]),
+            ),
+            (
+                "ref2va_turbo.proj_out.weight",
+                "F32",
+                vec![8, 4, 4],
+                f32_bytes(&[-0.75; 8 * 16]),
+            ),
+            (
+                "ref2va_turbo.proj_out.bias",
+                "F32",
+                vec![8, 4],
+                f32_bytes(&[-2.0; 8 * 4]),
+            ),
+            (
+                "ref2va_turbo.audio_proj_out.weight",
+                "F32",
+                vec![8, 2, 4],
+                f32_bytes(&[-0.5; 8 * 8]),
+            ),
+            (
+                "ref2va_turbo.audio_proj_out.bias",
+                "F32",
+                vec![8, 2],
+                f32_bytes(&[-0.2; 8 * 2]),
+            ),
+        ]);
+
+        let fl2va = Pdd8TurboOverlay::from_safetensors_bytes(
+            MinimaxH3Variant::Fl2va,
+            &st_dual,
+            layout.clone(),
+            1.0,
+        )
+        .unwrap();
+        let ref2va = Pdd8TurboOverlay::from_safetensors_bytes(
+            MinimaxH3Variant::Ref2va,
+            &st_dual,
+            layout,
+            1.0,
+        )
+        .unwrap();
+        assert_eq!(
+            fl2va.lora.get("transformer_blocks.0.attn.to_q").unwrap().down,
+            vec![1.0; 8]
+        );
+        assert_eq!(
+            ref2va.lora.get("transformer_blocks.0.attn.to_q").unwrap().down,
+            vec![-3.0; 8]
+        );
+        assert_eq!(fl2va.heads.video.bias[0], 1.0);
+        assert_eq!(ref2va.heads.video.bias[0], -2.0);
     }
 }

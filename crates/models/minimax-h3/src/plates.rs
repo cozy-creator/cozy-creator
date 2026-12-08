@@ -23,8 +23,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, f16_bits_to_f32};
-use strassen::scheduler::bf16_bits_to_f32;
+use strassen::adapter::{
+    LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, canonicalize_module_key, f16_bits_to_f32,
+};
+use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 
 use crate::{H3_MODALITY_NUM, MinimaxH3Error, MinimaxH3Variant, Result};
 
@@ -284,7 +286,8 @@ fn contains_exact_trigger_token(haystack: &str, needle: &str) -> bool {
         if ok_before && ok_after {
             return true;
         }
-        offset = start + needle.len().max(1);
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        offset = start + step;
     }
     false
 }
@@ -787,11 +790,15 @@ pub fn parse_h3_adapter_key(raw_key: &str) -> Option<ParsedH3AdapterKey> {
         || key.starts_with("transformer_ref.")
         || key.starts_with("unet.");
 
-    let (raw_prefix, role, adapter_slot, base_fmt) = parse_h3_role_suffix(key)?;
+    let (raw_prefix, role, adapter_slot, base_fmt, is_curve_factor) = parse_h3_role_suffix(key)?;
     if raw_prefix.is_empty() {
         return None;
     }
-    let mapping = remap_h3_module_path(raw_prefix);
+    let mapping = if is_curve_factor {
+        remap_h3_curve_path(raw_prefix).unwrap_or_else(|| remap_h3_module_path(raw_prefix))
+    } else {
+        remap_h3_module_path(raw_prefix)
+    };
     let format = if is_plate {
         LoraFormat::MiniMaxPlate
     } else if matches!(base_fmt, LoraFormat::Dora | LoraFormat::LycorisLokr) {
@@ -810,130 +817,256 @@ pub fn parse_h3_adapter_key(raw_key: &str) -> Option<ParsedH3AdapterKey> {
     })
 }
 
+/// Route `*.adaln_proj.linear` / `*.adaln_curve` curve-branch factors (`.curve_A.weight` /
+/// `.curve_B.weight` as defined in `crates/tensorfs/converters/h3.lora.json`) to
+/// `H3ModuleMapping::AdalnCurve { block_index }`.
+fn remap_h3_curve_path(raw_module: &str) -> Option<H3ModuleMapping> {
+    let (stripped, _) = strip_h3_wrapper_prefixes(raw_module);
+    if let Some(rest) = stripped
+        .strip_prefix("lora_unet_")
+        .or_else(|| stripped.strip_prefix("lora_transformer_"))
+        && let Some(rem) = rest
+            .strip_prefix("blocks_")
+            .or_else(|| rest.strip_prefix("transformer_blocks_"))
+        && let Some((idx_s, leaf)) = rem.split_once('_')
+        && let Ok(idx) = idx_s.parse::<usize>()
+        && matches!(leaf, "adaln_curve" | "adaln_proj_linear" | "adaln_proj")
+    {
+        return Some(H3ModuleMapping::AdalnCurve { block_index: idx });
+    }
+    if let Some(rem) = stripped
+        .strip_prefix("transformer_blocks.")
+        .or_else(|| stripped.strip_prefix("blocks."))
+        && let Some((idx_s, leaf)) = rem.split_once('.')
+        && let Ok(idx) = idx_s.parse::<usize>()
+        && matches!(leaf, "adaln_curve" | "adaln_proj.linear" | "adaln_proj")
+    {
+        return Some(H3ModuleMapping::AdalnCurve { block_index: idx });
+    }
+    None
+}
+
 fn parse_h3_role_suffix(
     key: &str,
-) -> Option<(&str, H3AdapterRole, Option<String>, LoraFormat)> {
+) -> Option<(&str, H3AdapterRole, Option<String>, LoraFormat, bool)> {
     // 1. Named-slot PEFT / Diffusers / Curve forms.
-    for (marker, role, fmt) in [
-        (".lora_A.", H3AdapterRole::LoraDown, LoraFormat::StandardLora),
-        (".lora_B.", H3AdapterRole::LoraUp, LoraFormat::StandardLora),
+    for (marker, role, fmt, is_curve) in [
+        (
+            ".lora_A.",
+            H3AdapterRole::LoraDown,
+            LoraFormat::StandardLora,
+            false,
+        ),
+        (
+            ".lora_B.",
+            H3AdapterRole::LoraUp,
+            LoraFormat::StandardLora,
+            false,
+        ),
         (
             ".lora_down.",
             H3AdapterRole::LoraDown,
             LoraFormat::StandardLora,
+            false,
         ),
-        (".lora_up.", H3AdapterRole::LoraUp, LoraFormat::StandardLora),
+        (
+            ".lora_up.",
+            H3AdapterRole::LoraUp,
+            LoraFormat::StandardLora,
+            false,
+        ),
         (
             ".curve_A.",
             H3AdapterRole::LoraDown,
             LoraFormat::StandardLora,
+            true,
         ),
-        (".curve_B.", H3AdapterRole::LoraUp, LoraFormat::StandardLora),
+        (
+            ".curve_B.",
+            H3AdapterRole::LoraUp,
+            LoraFormat::StandardLora,
+            true,
+        ),
         (
             ".lora_magnitude_vector.",
             H3AdapterRole::DoraMagnitude,
             LoraFormat::Dora,
+            false,
         ),
     ] {
         if let Some((prefix, rest)) = key.rsplit_once(marker) {
             if rest == "weight" {
-                return Some((prefix, role, None, fmt));
+                return Some((prefix, role, None, fmt, is_curve));
             }
             if let Some(slot) = rest.strip_suffix(".weight")
                 && !slot.is_empty()
                 && !slot.contains('.')
             {
-                return Some((prefix, role, Some(slot.to_owned()), fmt));
+                return Some((prefix, role, Some(slot.to_owned()), fmt, is_curve));
             }
             if !rest.is_empty() && !rest.contains('.') && role == H3AdapterRole::DoraMagnitude {
-                return Some((prefix, role, Some(rest.to_owned()), fmt));
+                return Some((prefix, role, Some(rest.to_owned()), fmt, is_curve));
             }
         }
     }
 
     // 2. Direct suffixes (no `.weight`, or `.lora_down` / `.lora_up` as used by prepared overlays,
     //    or LyCORIS LoKr factors, or AdaLN curve tables).
-    for (suffix, role, fmt) in [
+    for (suffix, role, fmt, is_curve) in [
         (
             ".lora.down.weight",
             H3AdapterRole::LoraDown,
             LoraFormat::DiffusersLora,
+            false,
         ),
         (
             ".lora.up.weight",
             H3AdapterRole::LoraUp,
             LoraFormat::DiffusersLora,
+            false,
         ),
         (
             ".lora_down",
             H3AdapterRole::LoraDown,
             LoraFormat::StandardLora,
+            false,
         ),
-        (".lora_up", H3AdapterRole::LoraUp, LoraFormat::StandardLora),
-        (".lora_alpha", H3AdapterRole::Alpha, LoraFormat::StandardLora),
-        (".alpha", H3AdapterRole::Alpha, LoraFormat::StandardLora),
+        (
+            ".lora_up",
+            H3AdapterRole::LoraUp,
+            LoraFormat::StandardLora,
+            false,
+        ),
+        (
+            ".curve_A",
+            H3AdapterRole::LoraDown,
+            LoraFormat::StandardLora,
+            true,
+        ),
+        (
+            ".curve_B",
+            H3AdapterRole::LoraUp,
+            LoraFormat::StandardLora,
+            true,
+        ),
+        (
+            ".lora_alpha",
+            H3AdapterRole::Alpha,
+            LoraFormat::StandardLora,
+            false,
+        ),
+        (
+            ".alpha",
+            H3AdapterRole::Alpha,
+            LoraFormat::StandardLora,
+            false,
+        ),
         (
             ".lora_magnitude_vector",
             H3AdapterRole::DoraMagnitude,
             LoraFormat::Dora,
+            false,
         ),
-        (".dora_scale", H3AdapterRole::DoraMagnitude, LoraFormat::Dora),
+        (
+            ".dora_scale",
+            H3AdapterRole::DoraMagnitude,
+            LoraFormat::Dora,
+            false,
+        ),
         (
             ".lokr_w1_a.weight",
             H3AdapterRole::LokrW1A,
             LoraFormat::LycorisLokr,
+            false,
         ),
         (
             ".lokr_w1_b.weight",
             H3AdapterRole::LokrW1B,
             LoraFormat::LycorisLokr,
+            false,
         ),
         (
             ".lokr_w2_a.weight",
             H3AdapterRole::LokrW2A,
             LoraFormat::LycorisLokr,
+            false,
         ),
         (
             ".lokr_w2_b.weight",
             H3AdapterRole::LokrW2B,
             LoraFormat::LycorisLokr,
+            false,
         ),
         (
             ".lokr_w1.weight",
             H3AdapterRole::LokrW1,
             LoraFormat::LycorisLokr,
+            false,
         ),
         (
             ".lokr_w2.weight",
             H3AdapterRole::LokrW2,
             LoraFormat::LycorisLokr,
+            false,
         ),
-        (".lokr_w1_a", H3AdapterRole::LokrW1A, LoraFormat::LycorisLokr),
-        (".lokr_w1_b", H3AdapterRole::LokrW1B, LoraFormat::LycorisLokr),
-        (".lokr_w2_a", H3AdapterRole::LokrW2A, LoraFormat::LycorisLokr),
-        (".lokr_w2_b", H3AdapterRole::LokrW2B, LoraFormat::LycorisLokr),
-        (".lokr_w1", H3AdapterRole::LokrW1, LoraFormat::LycorisLokr),
-        (".lokr_w2", H3AdapterRole::LokrW2, LoraFormat::LycorisLokr),
+        (
+            ".lokr_w1_a",
+            H3AdapterRole::LokrW1A,
+            LoraFormat::LycorisLokr,
+            false,
+        ),
+        (
+            ".lokr_w1_b",
+            H3AdapterRole::LokrW1B,
+            LoraFormat::LycorisLokr,
+            false,
+        ),
+        (
+            ".lokr_w2_a",
+            H3AdapterRole::LokrW2A,
+            LoraFormat::LycorisLokr,
+            false,
+        ),
+        (
+            ".lokr_w2_b",
+            H3AdapterRole::LokrW2B,
+            LoraFormat::LycorisLokr,
+            false,
+        ),
+        (
+            ".lokr_w1",
+            H3AdapterRole::LokrW1,
+            LoraFormat::LycorisLokr,
+            false,
+        ),
+        (
+            ".lokr_w2",
+            H3AdapterRole::LokrW2,
+            LoraFormat::LycorisLokr,
+            false,
+        ),
         (
             ".lokr_rows",
             H3AdapterRole::LokrRows,
             LoraFormat::LycorisLokr,
+            false,
         ),
     ] {
         if let Some(prefix) = key.strip_suffix(suffix) {
-            return Some((prefix, role, None, fmt));
+            return Some((prefix, role, None, fmt, is_curve));
         }
     }
 
-    // 3. AdaLN curve table (`*.adaln_curve.table`).
+    // 3. AdaLN curve table (`*.adaln_curve.table` or `*.adaln_proj.linear.table`).
     if let Some(prefix) = key.strip_suffix(".table")
-        && prefix.ends_with(".adaln_curve")
+        && (prefix.ends_with(".adaln_curve") || prefix.ends_with(".adaln_proj.linear"))
     {
         return Some((
             prefix,
             H3AdapterRole::AdalnCurveTable,
             None,
             LoraFormat::StandardLora,
+            true,
         ));
     }
 
@@ -986,9 +1119,17 @@ impl LokrFactor {
     pub fn materialize_f64(&self) -> Result<Vec<f64>> {
         match self {
             Self::Full { rows, cols, data } => {
-                if data.len() != rows * cols {
+                if *rows == 0 || *cols == 0 {
                     return Err(MinimaxH3Error::Config(format!(
-                        "LoKr full factor len {} != [{rows}, {cols}]",
+                        "LoKr full factor dims must be positive, got [{rows}, {cols}]"
+                    )));
+                }
+                let expected = rows.checked_mul(*cols).ok_or_else(|| {
+                    MinimaxH3Error::Config(format!("LoKr full factor [{rows}, {cols}] overflows usize"))
+                })?;
+                if data.len() != expected {
+                    return Err(MinimaxH3Error::Config(format!(
+                        "LoKr full factor len {} != [{rows}, {cols}] ({expected})",
                         data.len()
                     )));
                 }
@@ -1001,14 +1142,28 @@ impl LokrFactor {
                 a,
                 b,
             } => {
-                if a.len() != rows * rank || b.len() != rank * cols {
+                if *rows == 0 || *cols == 0 || *rank == 0 {
+                    return Err(MinimaxH3Error::Config(format!(
+                        "LoKr decomposed factor dims must be positive, got [{rows}, {rank}] @ [{rank}, {cols}]"
+                    )));
+                }
+                let expected_a = rows.checked_mul(*rank).ok_or_else(|| {
+                    MinimaxH3Error::Config(format!("LoKr factor a [{rows}, {rank}] overflows usize"))
+                })?;
+                let expected_b = rank.checked_mul(*cols).ok_or_else(|| {
+                    MinimaxH3Error::Config(format!("LoKr factor b [{rank}, {cols}] overflows usize"))
+                })?;
+                let expected_out = rows.checked_mul(*cols).ok_or_else(|| {
+                    MinimaxH3Error::Config(format!("LoKr factor out [{rows}, {cols}] overflows usize"))
+                })?;
+                if a.len() != expected_a || b.len() != expected_b {
                     return Err(MinimaxH3Error::Config(format!(
                         "LoKr decomposed factor len mismatch: a={} ([{rows},{rank}]), b={} ([{rank},{cols}])",
                         a.len(),
                         b.len()
                     )));
                 }
-                let mut out = vec![0.0_f64; rows * cols];
+                let mut out = vec![0.0_f64; expected_out];
                 for r in 0..*rows {
                     for k in 0..*rank {
                         let av = f64::from(a[r * rank + k]);
@@ -1052,28 +1207,95 @@ impl H3LokrLayer {
         self.alpha.unwrap_or(r) / r
     }
 
+    /// Output row count after optional `row_indices` selection (checked against overflow).
+    pub fn checked_out_features(&self) -> Result<usize> {
+        match &self.row_indices {
+            Some(rows) => Ok(rows.len()),
+            None => self.w1.rows().checked_mul(self.w2.rows()).ok_or_else(|| {
+                MinimaxH3Error::Config(format!(
+                    "LoKr layer {:?}: w1.rows({}) * w2.rows({}) overflows usize",
+                    self.target_module,
+                    self.w1.rows(),
+                    self.w2.rows()
+                ))
+            }),
+        }
+    }
+
+    /// Input column count `w1.cols() * w2.cols()` (checked against overflow).
+    pub fn checked_in_features(&self) -> Result<usize> {
+        self.w1.cols().checked_mul(self.w2.cols()).ok_or_else(|| {
+            MinimaxH3Error::Config(format!(
+                "LoKr layer {:?}: w1.cols({}) * w2.cols({}) overflows usize",
+                self.target_module,
+                self.w1.cols(),
+                self.w2.cols()
+            ))
+        })
+    }
+
     /// Output row count after optional `row_indices` selection.
     pub fn out_features(&self) -> usize {
         self.row_indices
             .as_ref()
-            .map_or(self.w1.rows() * self.w2.rows(), Vec::len)
+            .map_or_else(|| self.w1.rows().saturating_mul(self.w2.rows()), Vec::len)
     }
 
     /// Input column count `w1.cols() * w2.cols()`.
     pub fn in_features(&self) -> usize {
-        self.w1.cols() * self.w2.cols()
+        self.w1.cols().saturating_mul(self.w2.cols())
     }
 
-    /// Expand `ΔW = (alpha / r) * kron(W1, W2)` into row-major `[out_features, in_features]` (`f32`),
-    /// applying any `row_indices` permutation/slice.
-    pub fn expand_dense_delta(&self) -> Result<Vec<f32>> {
+    /// Accumulate `strength * (alpha / r) * kron(W1, W2)[row_indices, :]` directly into `acc`
+    /// (`[out_features, in_features]` row-major `f64`) in exact `O(out_features * in_features)` time
+    /// and `O(a*b + c*d)` memory (never materializing a full dense identity factor!).
+    pub fn accumulate_into_f64(
+        &self,
+        acc: &mut [f64],
+        out_features: usize,
+        in_features: usize,
+        strength: f32,
+    ) -> Result<()> {
+        if !strength.is_finite() {
+            return Err(MinimaxH3Error::Config(format!(
+                "LoKr layer {:?} has non-finite strength {strength}",
+                self.target_module
+            )));
+        }
         let (a, b) = (self.w1.rows(), self.w1.cols());
         let (c, d) = (self.w2.rows(), self.w2.cols());
-        let full_out = a * c;
-        let in_f = b * d;
+        if a == 0 || b == 0 || c == 0 || d == 0 {
+            return Err(MinimaxH3Error::Config(format!(
+                "LoKr layer {:?}: factor dimensions must be positive (w1=[{a},{b}], w2=[{c},{d}])",
+                self.target_module
+            )));
+        }
+        let full_out = a.checked_mul(c).ok_or_else(|| {
+            MinimaxH3Error::Config(format!("LoKr layer {:?}: a({a}) * c({c}) overflows", self.target_module))
+        })?;
+        let in_f = b.checked_mul(d).ok_or_else(|| {
+            MinimaxH3Error::Config(format!("LoKr layer {:?}: b({b}) * d({d}) overflows", self.target_module))
+        })?;
+        let out_f = self.checked_out_features()?;
+        if out_f != out_features || in_f != in_features {
+            return Err(MinimaxH3Error::Config(format!(
+                "LoKr layer {:?} shape [{out_f}, {in_f}] does not match base weight [{out_features}, {in_features}]",
+                self.target_module
+            )));
+        }
+        let expected_acc = out_features.checked_mul(in_features).ok_or_else(|| {
+            MinimaxH3Error::Config(format!("LoKr layer {:?}: output size overflow", self.target_module))
+        })?;
+        if acc.len() != expected_acc {
+            return Err(MinimaxH3Error::Config(format!(
+                "LoKr layer {:?}: acc len {} != [{out_features}, {in_features}] ({expected_acc})",
+                self.target_module,
+                acc.len()
+            )));
+        }
         let m1 = self.w1.materialize_f64()?;
         let m2 = self.w2.materialize_f64()?;
-        let scale = f64::from(self.intrinsic_scale());
+        let scale = f64::from(self.intrinsic_scale()) * f64::from(strength);
         if !scale.is_finite() {
             return Err(MinimaxH3Error::Config(format!(
                 "LoKr layer {:?} has non-finite scale {scale}",
@@ -1081,51 +1303,84 @@ impl H3LokrLayer {
             )));
         }
 
-        let selected_rows: Vec<usize> = match &self.row_indices {
-            Some(rows) => {
-                for &row in rows {
-                    if row >= full_out {
-                        return Err(MinimaxH3Error::Config(format!(
-                            "LoKr layer {:?} row index {row} out of bounds for {full_out}",
-                            self.target_module
-                        )));
+        if let Some(ref rows) = self.row_indices {
+            for &row in rows {
+                if row >= full_out {
+                    return Err(MinimaxH3Error::Config(format!(
+                        "LoKr layer {:?} row index {row} out of bounds for {full_out}",
+                        self.target_module
+                    )));
+                }
+            }
+            for (dst_r, &src_r) in rows.iter().enumerate() {
+                let i = src_r / c;
+                let k = src_r % c;
+                let out_row = &mut acc[dst_r * in_f..(dst_r + 1) * in_f];
+                for j in 0..b {
+                    let s_w1 = scale * m1[i * b + j];
+                    for l in 0..d {
+                        out_row[j * d + l] += s_w1 * m2[k * d + l];
                     }
                 }
-                rows.clone()
             }
-            None => (0..full_out).collect(),
-        };
-
-        let mut delta = vec![0.0_f32; selected_rows.len() * in_f];
-        for (dst_r, &src_r) in selected_rows.iter().enumerate() {
-            let i = src_r / c;
-            let k = src_r % c;
-            let out_row = &mut delta[dst_r * in_f..(dst_r + 1) * in_f];
-            for j in 0..b {
-                let s_w1 = scale * m1[i * b + j];
-                for l in 0..d {
-                    out_row[j * d + l] = (s_w1 * m2[k * d + l]) as f32;
+        } else {
+            for src_r in 0..full_out {
+                let i = src_r / c;
+                let k = src_r % c;
+                let out_row = &mut acc[src_r * in_f..(src_r + 1) * in_f];
+                for j in 0..b {
+                    let s_w1 = scale * m1[i * b + j];
+                    for l in 0..d {
+                        out_row[j * d + l] += s_w1 * m2[k * d + l];
+                    }
                 }
             }
         }
-        Ok(delta)
+        Ok(())
     }
 
-    /// Convert this LoKr Kronecker layer into an exact [`LoraLayerDelta`] so it composes
-    /// seamlessly inside [`strassen::v1::adapter::LoraSet`] with zero approximation error!
+    /// Expand `ΔW = (alpha / r) * kron(W1, W2)` into row-major `[out_features, in_features]` (`f32`),
+    /// applying any `row_indices` permutation/slice.
+    pub fn expand_dense_delta(&self) -> Result<Vec<f32>> {
+        let out_f = self.checked_out_features()?;
+        let in_f = self.checked_in_features()?;
+        let total = out_f.checked_mul(in_f).ok_or_else(|| {
+            MinimaxH3Error::Config(format!(
+                "LoKr layer {:?}: dense delta [{out_f}, {in_f}] overflows usize",
+                self.target_module
+            ))
+        })?;
+        let mut acc = vec![0.0_f64; total];
+        self.accumulate_into_f64(&mut acc, out_f, in_f, 1.0)?;
+        Ok(acc.into_iter().map(|v| v as f32).collect())
+    }
+
+    /// Size-guarded conversion of a small LoKr layer (`min(out, in) <= 2048`) into a dense-rank
+    /// [`LoraLayerDelta`] for interoperability with [`strassen::v1::adapter::LoraSet`].
     ///
-    /// Uses the smaller of `(out_features, in_features)` as the factor rank (`B = ΔW, A = I_in`
-    /// when `in_features <= out_features`, else `B = I_out, A = ΔW`), with `alpha = rank` so
-    /// `(alpha / rank) * B @ A == ΔW` identically.
+    /// For production H3 weights (e.g. `5376 × 28672`), prefer [`H3AdapterStack::bake_f32_weight`]
+    /// / [`H3AdapterStack::bake_bf16_weight`], which bake `kron(W1, W2)` directly in `O(out * in)`
+    /// without allocating an `O(min(out, in)^2)` identity matrix.
     pub fn to_lora_layer_delta(&self) -> Result<LoraLayerDelta> {
-        let out_f = self.out_features();
-        let in_f = self.in_features();
+        const MAX_IDENTITY_RANK: usize = 2048;
+        let out_f = self.checked_out_features()?;
+        let in_f = self.checked_in_features()?;
+        let min_dim = out_f.min(in_f);
+        if min_dim > MAX_IDENTITY_RANK {
+            return Err(MinimaxH3Error::Config(format!(
+                "LoKr layer {:?} [{out_f}, {in_f}] exceeds to_lora_layer_delta identity rank guard ({min_dim} > {MAX_IDENTITY_RANK}); use H3AdapterStack::bake_*_weight for O(out*in) direct baking",
+                self.target_module
+            )));
+        }
         let dense = self.expand_dense_delta()?;
+        let eye_elems = min_dim.checked_mul(min_dim).ok_or_else(|| {
+            MinimaxH3Error::Config("LoKr identity matrix size overflows usize".into())
+        })?;
+        let mut eye = vec![0.0_f32; eye_elems];
+        for i in 0..min_dim {
+            eye[i * min_dim + i] = 1.0;
+        }
         if in_f <= out_f {
-            let mut eye = vec![0.0_f32; in_f * in_f];
-            for i in 0..in_f {
-                eye[i * in_f + i] = 1.0;
-            }
             Ok(LoraLayerDelta::new(
                 self.target_module.clone(),
                 in_f,
@@ -1138,10 +1393,6 @@ impl H3LokrLayer {
                 LoraFormat::LycorisLokr,
             )?)
         } else {
-            let mut eye = vec![0.0_f32; out_f * out_f];
-            for o in 0..out_f {
-                eye[o * out_f + o] = 1.0;
-            }
             Ok(LoraLayerDelta::new(
                 self.target_module.clone(),
                 in_f,
@@ -1194,27 +1445,38 @@ impl H3AdalnCurveDelta {
         lora_b: Vec<f32>,
         scale: f32,
     ) -> Result<Self> {
-        let out_width = 3 * 6 * hidden_size;
         if points < 2 || curve_dim == 0 || rank == 0 || hidden_size == 0 {
             return Err(MinimaxH3Error::Config(format!(
                 "invalid AdaLN curve dims block={block_index} hidden={hidden_size} rank={rank} points={points} curve_dim={curve_dim}"
             )));
         }
-        if table.len() != points * curve_dim {
+        let out_width = 18usize.checked_mul(hidden_size).ok_or_else(|| {
+            MinimaxH3Error::Config(format!("AdaLN curve hidden_size {hidden_size} overflows 18*hidden"))
+        })?;
+        let expected_table = points.checked_mul(curve_dim).ok_or_else(|| {
+            MinimaxH3Error::Config("AdaLN curve table size overflows usize".into())
+        })?;
+        let expected_a = rank.checked_mul(curve_dim).ok_or_else(|| {
+            MinimaxH3Error::Config("AdaLN curve lora_A size overflows usize".into())
+        })?;
+        let expected_b = out_width.checked_mul(rank).ok_or_else(|| {
+            MinimaxH3Error::Config("AdaLN curve lora_B size overflows usize".into())
+        })?;
+        if table.len() != expected_table {
             return Err(MinimaxH3Error::Config(format!(
-                "AdaLN curve table len {} != [{points}, {curve_dim}]",
+                "AdaLN curve table len {} != [{points}, {curve_dim}] ({expected_table})",
                 table.len()
             )));
         }
-        if lora_a.len() != rank * curve_dim {
+        if lora_a.len() != expected_a {
             return Err(MinimaxH3Error::Config(format!(
-                "AdaLN curve lora_A len {} != [{rank}, {curve_dim}]",
+                "AdaLN curve lora_A len {} != [{rank}, {curve_dim}] ({expected_a})",
                 lora_a.len()
             )));
         }
-        if lora_b.len() != out_width * rank {
+        if lora_b.len() != expected_b {
             return Err(MinimaxH3Error::Config(format!(
-                "AdaLN curve lora_B len {} != [{out_width}, {rank}]",
+                "AdaLN curve lora_B len {} != [{out_width}, {rank}] ({expected_b})",
                 lora_b.len()
             )));
         }
@@ -1285,6 +1547,16 @@ impl H3AdalnCurveDelta {
         token_tag: u8,
         strength: f32,
     ) -> Result<Vec<f32>> {
+        if !timestep.is_finite() {
+            return Err(MinimaxH3Error::Schedule(format!(
+                "AdaLN curve refuses non-finite timestep {timestep}"
+            )));
+        }
+        if !strength.is_finite() {
+            return Err(MinimaxH3Error::Config(format!(
+                "AdaLN curve refuses non-finite strength {strength}"
+            )));
+        }
         if u64::from(token_tag) >= H3_MODALITY_NUM {
             return Err(MinimaxH3Error::Config(format!(
                 "invalid MiniMax-H3 modality tag {token_tag} (expected 0=video, 1=text, 2=audio)"
@@ -1312,13 +1584,16 @@ pub enum H3AdapterKind {
     User,
 }
 
-/// One loaded MiniMax-H3 adapter ready to compose into a [`LoraSet`] + AdaLN curves.
+/// One loaded MiniMax-H3 adapter ready to compose into a [`LoraSet`] + LoKr layers + AdaLN curves.
 #[derive(Debug, Clone)]
 pub struct H3LoadedAdapter {
     pub name: String,
     pub kind: H3AdapterKind,
     pub strength: f32,
     pub adapter: LoraAdapter,
+    /// LyCORIS LoKr layers keyed by canonical target module path (baked directly in `O(out * in)`
+    /// without materializing `O(min(out, in)^2)` identity matrices).
+    pub lokr_layers: BTreeMap<String, Vec<H3LokrLayer>>,
     pub adaln_curves: BTreeMap<usize, H3AdalnCurveDelta>,
 }
 
@@ -1356,6 +1631,7 @@ impl H3AdapterStack {
             kind,
             strength,
             adapter,
+            lokr_layers: BTreeMap::new(),
             adaln_curves: BTreeMap::new(),
         });
     }
@@ -1421,7 +1697,51 @@ impl H3AdapterStack {
         Ok(acc)
     }
 
-    /// Eagerly bake all stacked adapters (LoRA + DoRA + LoKr) into an F32 `[out, in]` weight matrix.
+    /// Returns `true` if any active entry in the stack carries a LoKr layer targeting `module_key`.
+    fn has_lokr_for(&self, module_key: &str) -> bool {
+        let canon = canonicalize_module_key(module_key);
+        self.entries.iter().any(|e| {
+            e.strength != 0.0
+                && e.lokr_layers
+                    .get(&canon)
+                    .is_some_and(|list| !list.is_empty())
+        })
+    }
+
+    fn bake_into_f64(
+        &self,
+        module_key: &str,
+        acc: &mut [f64],
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<()> {
+        let canon = canonicalize_module_key(module_key);
+        for entry in &self.entries {
+            if entry.strength == 0.0 {
+                continue;
+            }
+            if let Some(layer) = entry.adapter.get(&canon) {
+                apply_lora_layer_f64(
+                    &entry.name,
+                    &canon,
+                    acc,
+                    out_features,
+                    in_features,
+                    layer,
+                    entry.adapter.strength,
+                )?;
+            }
+            if let Some(lokrs) = entry.lokr_layers.get(&canon) {
+                for lokr in lokrs {
+                    lokr.accumulate_into_f64(acc, out_features, in_features, entry.strength)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Eagerly bake all stacked adapters (LoRA + DoRA + LoKr) into an F32 `[out, in]` weight matrix
+    /// in exact deterministic stack order (`O(out * in)` for LoKr layers).
     pub fn bake_f32_weight(
         &self,
         module_key: &str,
@@ -1429,12 +1749,27 @@ impl H3AdapterStack {
         out_features: usize,
         in_features: usize,
     ) -> Result<Vec<f32>> {
-        Ok(self
-            .to_lora_set()
-            .bake_f32_weight(module_key, base, out_features, in_features)?)
+        if !self.has_lokr_for(module_key) {
+            return Ok(self
+                .to_lora_set()
+                .bake_f32_weight(module_key, base, out_features, in_features)?);
+        }
+        let expected = out_features.checked_mul(in_features).ok_or_else(|| {
+            MinimaxH3Error::Config("adapter bake weight size overflows usize".into())
+        })?;
+        if base.len() != expected {
+            return Err(MinimaxH3Error::Config(format!(
+                "adapter bake {module_key:?}: base f32 len {} != [{out_features}, {in_features}] ({expected})",
+                base.len()
+            )));
+        }
+        let mut acc: Vec<f64> = base.iter().map(|&v| f64::from(v)).collect();
+        self.bake_into_f64(module_key, &mut acc, out_features, in_features)?;
+        Ok(acc.into_iter().map(|v| v as f32).collect())
     }
 
-    /// Eagerly bake all stacked adapters (LoRA + DoRA + LoKr) into a BF16 `[out, in]` weight buffer.
+    /// Eagerly bake all stacked adapters (LoRA + DoRA + LoKr) into a BF16 `[out, in]` weight buffer
+    /// in exact deterministic stack order (`O(out * in)` for LoKr layers).
     pub fn bake_bf16_weight(
         &self,
         module_key: &str,
@@ -1442,10 +1777,100 @@ impl H3AdapterStack {
         out_features: usize,
         in_features: usize,
     ) -> Result<Vec<u8>> {
-        Ok(self
-            .to_lora_set()
-            .bake_bf16_weight(module_key, base_le_bytes, out_features, in_features)?)
+        if !self.has_lokr_for(module_key) {
+            return Ok(self
+                .to_lora_set()
+                .bake_bf16_weight(module_key, base_le_bytes, out_features, in_features)?);
+        }
+        let expected_elems = out_features.checked_mul(in_features).ok_or_else(|| {
+            MinimaxH3Error::Config("adapter bake weight size overflows usize".into())
+        })?;
+        let expected_bytes = expected_elems.checked_mul(2).ok_or_else(|| {
+            MinimaxH3Error::Config("adapter bake byte size overflows usize".into())
+        })?;
+        if base_le_bytes.len() != expected_bytes {
+            return Err(MinimaxH3Error::Config(format!(
+                "adapter bake {module_key:?}: base bf16 byte len {} != [{out_features}, {in_features}] ({expected_bytes} B)",
+                base_le_bytes.len()
+            )));
+        }
+        let mut acc = Vec::with_capacity(expected_elems);
+        for &[lo, hi] in base_le_bytes.as_chunks::<2>().0 {
+            acc.push(f64::from(bf16_bits_to_f32(u16::from_le_bytes([lo, hi]))));
+        }
+        self.bake_into_f64(module_key, &mut acc, out_features, in_features)?;
+        let mut out = Vec::with_capacity(expected_bytes);
+        for v in acc {
+            out.extend_from_slice(&f32_to_bf16_bits(v as f32).to_le_bytes());
+        }
+        Ok(out)
     }
+}
+
+fn apply_lora_layer_f64(
+    adapter_name: &str,
+    module_key: &str,
+    acc: &mut [f64],
+    out_features: usize,
+    in_features: usize,
+    layer: &LoraLayerDelta,
+    strength: f32,
+) -> Result<()> {
+    if layer.out_features != out_features || layer.in_features != in_features {
+        return Err(MinimaxH3Error::Config(format!(
+            "LoRA adapter {adapter_name:?} layer {module_key:?} shape [{}, {}] does not match base weight [{out_features}, {in_features}]",
+            layer.out_features, layer.in_features
+        )));
+    }
+    if !strength.is_finite() || !layer.alpha.is_finite() {
+        return Err(MinimaxH3Error::Config(format!(
+            "LoRA adapter {adapter_name:?} layer {module_key:?} has non-finite scale/strength"
+        )));
+    }
+    let rank = layer.rank;
+    let lora_scale = f64::from(layer.alpha / (rank as f32));
+    if let Some(ref mag) = layer.dora_magnitude {
+        let s = f64::from(strength);
+        let mut v_row = vec![0.0_f64; in_features];
+        for o in 0..out_features {
+            let row = &mut acc[o * in_features..(o + 1) * in_features];
+            v_row.copy_from_slice(row);
+            let b_row = &layer.up[o * rank..(o + 1) * rank];
+            for (r, &b_val) in b_row.iter().enumerate() {
+                let s_b = lora_scale * f64::from(b_val);
+                if s_b == 0.0 {
+                    continue;
+                }
+                let a_row = &layer.down[r * in_features..(r + 1) * in_features];
+                for (dst, &a_val) in v_row.iter_mut().zip(a_row.iter()) {
+                    *dst += s_b * f64::from(a_val);
+                }
+            }
+            let norm = v_row.iter().map(|&v| v * v).sum::<f64>().sqrt();
+            let m = f64::from(mag[o]);
+            for (w, &v_val) in row.iter_mut().zip(v_row.iter()) {
+                let d_val = if norm > 0.0 { (m / norm) * v_val } else { v_val };
+                *w += s * (d_val - *w);
+            }
+        }
+    } else {
+        let eff = lora_scale * f64::from(strength);
+        for o in 0..out_features {
+            let row = &mut acc[o * in_features..(o + 1) * in_features];
+            let b_row = &layer.up[o * rank..(o + 1) * rank];
+            for (r, &b_val) in b_row.iter().enumerate() {
+                let s_b = eff * f64::from(b_val);
+                if s_b == 0.0 {
+                    continue;
+                }
+                let a_row = &layer.down[r * in_features..(r + 1) * in_features];
+                for (dst, &a_val) in row.iter_mut().zip(a_row.iter()) {
+                    *dst += s_b * f64::from(a_val);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Load a MiniMax-H3 adapter (PEFT, Diffusers, Kohya, ComfyUI, Plate, `orb360`, DoRA, LoKr, or
@@ -1455,12 +1880,25 @@ impl H3AdapterStack {
 /// - `qkv_proj` -> 3-way split into `to_q`, `to_k`, `to_v` (splitting `lora_B`, DoRA magnitude, and LoKr rows).
 /// - `mlp.fc1` -> `ff.net.0.proj` with SwiGLU half-swap (`[gate | up]` -> `[up | gate]`).
 /// - `out_proj` -> `to_out.0`, `mlp.fc2` -> `ff.net.2`.
-/// - `adaln_curve` -> [`H3AdalnCurveDelta`].
+/// - `adaln_curve` / `adaln_proj.linear.curve_{A,B}` -> [`H3AdalnCurveDelta`].
 pub fn load_h3_adapter_safetensors(
     name: impl Into<String>,
     kind: H3AdapterKind,
     bytes: &[u8],
     strength: f32,
+) -> Result<H3LoadedAdapter> {
+    load_h3_adapter_safetensors_prefixed(name, kind, bytes, strength, None)
+}
+
+/// Variant of [`load_h3_adapter_safetensors`] that filters tensors to a specific component prefix
+/// (e.g. `Some("fl2va_turbo.")` or `Some("ref2va_turbo.")` in dual-trunk PDD-8 checkpoints so the
+/// two trunks never collide or overwrite one another).
+pub fn load_h3_adapter_safetensors_prefixed(
+    name: impl Into<String>,
+    kind: H3AdapterKind,
+    bytes: &[u8],
+    strength: f32,
+    component_prefix: Option<&str>,
 ) -> Result<H3LoadedAdapter> {
     let name = name.into();
     if !strength.is_finite() {
@@ -1473,6 +1911,7 @@ pub fn load_h3_adapter_safetensors(
     struct PartialEntry {
         mapping: H3ModuleMapping,
         format: LoraFormat,
+        adapter_slot: Option<Option<String>>,
         down: Option<(Vec<usize>, Vec<f32>)>,
         up: Option<(Vec<usize>, Vec<f32>)>,
         alpha: Option<f32>,
@@ -1488,13 +1927,39 @@ pub fn load_h3_adapter_safetensors(
     }
 
     let mut partials: BTreeMap<String, PartialEntry> = BTreeMap::new();
+    let mut shared_curve_table: Option<(Vec<usize>, Vec<f32>)> = None;
     let mut overall_format = match kind {
         H3AdapterKind::Plate(_) => LoraFormat::MiniMaxPlate,
         _ => LoraFormat::StandardLora,
     };
 
     for key in parsed.entries.keys() {
-        let Some(info) = parse_h3_adapter_key(key) else {
+        let effective_key = match component_prefix {
+            Some(prefix) if !prefix.is_empty() => {
+                if let Some(stripped) = key.strip_prefix(prefix) {
+                    stripped
+                } else {
+                    continue;
+                }
+            }
+            _ => key.as_str(),
+        };
+
+        // Shared ComfyUI / LMS Sharp `adaln_t_table` fallback for `adaln_proj.linear.curve_{A,B}`.
+        if effective_key == "adaln_t_table"
+            || effective_key.ends_with(".adaln_t_table")
+        {
+            let (shape, vals) = parsed.read_f32(key)?;
+            if vals.iter().any(|v| !v.is_finite()) {
+                return Err(MinimaxH3Error::Config(format!(
+                    "H3 adapter {name:?} key {key:?}: contains non-finite value"
+                )));
+            }
+            shared_curve_table = Some((shape.to_vec(), vals));
+            continue;
+        }
+
+        let Some(info) = parse_h3_adapter_key(effective_key) else {
             continue;
         };
         let entry = partials
@@ -1502,6 +1967,7 @@ pub fn load_h3_adapter_safetensors(
             .or_insert_with(|| PartialEntry {
                 mapping: info.mapping.clone(),
                 format: info.format,
+                adapter_slot: None,
                 down: None,
                 up: None,
                 alpha: None,
@@ -1515,6 +1981,24 @@ pub fn load_h3_adapter_safetensors(
                 lokr_rows: None,
                 curve_table: None,
             });
+        // Upgrade mapping to AdalnCurve if a `.curve_A`/`.curve_B`/`.table` tensor arrives
+        // after an `.alpha` tensor for the same `adaln_proj.linear` prefix.
+        if matches!(info.mapping, H3ModuleMapping::AdalnCurve { .. }) {
+            entry.mapping = info.mapping.clone();
+        }
+        // Refuse multi-slot collisions loudly instead of silently overwriting earlier slots!
+        if info.role != H3AdapterRole::Alpha {
+            match &entry.adapter_slot {
+                None => entry.adapter_slot = Some(info.adapter_slot.clone()),
+                Some(prev) if prev != &info.adapter_slot => {
+                    return Err(MinimaxH3Error::Config(format!(
+                        "H3 adapter {name:?} module {:?} has conflicting PEFT adapter slots {prev:?} vs {:?} (tensor {key:?})",
+                        info.raw_module, info.adapter_slot
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
         if matches!(info.format, LoraFormat::Dora | LoraFormat::LycorisLokr) {
             entry.format = info.format;
         }
@@ -1578,6 +2062,7 @@ pub fn load_h3_adapter_safetensors(
     }
 
     let mut layers: Vec<LoraLayerDelta> = Vec::new();
+    let mut lokr_layers: BTreeMap<String, Vec<H3LokrLayer>> = BTreeMap::new();
     let mut adaln_curves: BTreeMap<usize, H3AdalnCurveDelta> = BTreeMap::new();
 
     for (raw_mod, p) in partials {
@@ -1592,11 +2077,14 @@ pub fn load_h3_adapter_safetensors(
                     "H3 adapter {name:?} curve {raw_mod:?} missing lora_B / curve_B"
                 ))
             })?;
-            let (t_shape, t_vals) = p.curve_table.ok_or_else(|| {
-                MinimaxH3Error::Config(format!(
-                    "H3 adapter {name:?} curve {raw_mod:?} missing .table tensor"
-                ))
-            })?;
+            let (t_shape, t_vals) = p
+                .curve_table
+                .or_else(|| shared_curve_table.clone())
+                .ok_or_else(|| {
+                    MinimaxH3Error::Config(format!(
+                        "H3 adapter {name:?} curve {raw_mod:?} missing .table (or shared adaln_t_table) tensor"
+                    ))
+                })?;
             if a_shape.len() != 2 || b_shape.len() != 2 || t_shape.len() != 2 {
                 return Err(MinimaxH3Error::Config(format!(
                     "H3 adapter {name:?} curve {raw_mod:?} expects 2D tensors"
@@ -1629,7 +2117,10 @@ pub fn load_h3_adapter_safetensors(
         let is_lokr = p.lokr_w1.is_some()
             || p.lokr_w2.is_some()
             || p.lokr_w1_a.is_some()
-            || p.lokr_w2_a.is_some();
+            || p.lokr_w1_b.is_some()
+            || p.lokr_w2_a.is_some()
+            || p.lokr_w2_b.is_some()
+            || p.lokr_rows.is_some();
 
         if is_lokr {
             if p.down.is_some() || p.up.is_some() || p.dora.is_some() {
@@ -1639,61 +2130,84 @@ pub fn load_h3_adapter_safetensors(
             }
             let w1 = assemble_lokr_factor(&name, &raw_mod, "w1", p.lokr_w1, p.lokr_w1_a, p.lokr_w1_b)?;
             let w2 = assemble_lokr_factor(&name, &raw_mod, "w2", p.lokr_w2, p.lokr_w2_a, p.lokr_w2_b)?;
-            let full_out = w1.rows() * w2.rows();
-            let base_rows: Vec<usize> = match p.lokr_rows {
-                Some(r) => r,
-                None => (0..full_out).collect(),
+            let full_out = w1.rows().checked_mul(w2.rows()).ok_or_else(|| {
+                MinimaxH3Error::Config(format!(
+                    "H3 adapter {name:?} LoKr {raw_mod:?}: w1.rows * w2.rows overflows usize"
+                ))
+            })?;
+            let _ = w1.cols().checked_mul(w2.cols()).ok_or_else(|| {
+                MinimaxH3Error::Config(format!(
+                    "H3 adapter {name:?} LoKr {raw_mod:?}: w1.cols * w2.cols overflows usize"
+                ))
+            })?;
+            let base_rows: Option<Vec<usize>> = match p.lokr_rows {
+                Some(r) => {
+                    for &row in &r {
+                        if row >= full_out {
+                            return Err(MinimaxH3Error::Config(format!(
+                                "H3 adapter {name:?} LoKr {raw_mod:?}: lokr_rows index {row} >= {full_out}"
+                            )));
+                        }
+                    }
+                    Some(r)
+                }
+                None => None,
             };
             match p.mapping {
                 H3ModuleMapping::Direct(target) => {
+                    let canon = canonicalize_module_key(&target);
                     let lokr = H3LokrLayer {
-                        target_module: target,
+                        target_module: canon.clone(),
                         w1,
                         w2,
                         alpha: p.alpha,
-                        row_indices: Some(base_rows),
+                        row_indices: base_rows,
                     };
-                    layers.push(lokr.to_lora_layer_delta()?);
+                    lokr_layers.entry(canon).or_default().push(lokr);
                 }
                 H3ModuleMapping::QkvSplit { to_q, to_k, to_v } => {
-                    if !base_rows.len().is_multiple_of(3) {
+                    let rows_vec = base_rows.unwrap_or_else(|| (0..full_out).collect());
+                    if !rows_vec.len().is_multiple_of(3) {
                         return Err(MinimaxH3Error::Config(format!(
                             "H3 adapter {name:?} qkv LoKr {raw_mod:?} output rows {} not divisible by 3",
-                            base_rows.len()
+                            rows_vec.len()
                         )));
                     }
-                    let third = base_rows.len() / 3;
+                    let third = rows_vec.len() / 3;
                     for (idx, target) in [to_q, to_k, to_v].into_iter().enumerate() {
-                        let slice = base_rows[idx * third..(idx + 1) * third].to_vec();
+                        let canon = canonicalize_module_key(&target);
+                        let slice = rows_vec[idx * third..(idx + 1) * third].to_vec();
                         let lokr = H3LokrLayer {
-                            target_module: target,
+                            target_module: canon.clone(),
                             w1: w1.clone(),
                             w2: w2.clone(),
                             alpha: p.alpha,
                             row_indices: Some(slice),
                         };
-                        layers.push(lokr.to_lora_layer_delta()?);
+                        lokr_layers.entry(canon).or_default().push(lokr);
                     }
                 }
                 H3ModuleMapping::SwiGluHalfSwap(target) => {
-                    if !base_rows.len().is_multiple_of(2) {
+                    let rows_vec = base_rows.unwrap_or_else(|| (0..full_out).collect());
+                    if !rows_vec.len().is_multiple_of(2) {
                         return Err(MinimaxH3Error::Config(format!(
                             "H3 adapter {name:?} fc1 LoKr {raw_mod:?} output rows {} not even",
-                            base_rows.len()
+                            rows_vec.len()
                         )));
                     }
-                    let half = base_rows.len() / 2;
-                    let mut swapped = Vec::with_capacity(base_rows.len());
-                    swapped.extend_from_slice(&base_rows[half..]);
-                    swapped.extend_from_slice(&base_rows[..half]);
+                    let half = rows_vec.len() / 2;
+                    let mut swapped = Vec::with_capacity(rows_vec.len());
+                    swapped.extend_from_slice(&rows_vec[half..]);
+                    swapped.extend_from_slice(&rows_vec[..half]);
+                    let canon = canonicalize_module_key(&target);
                     let lokr = H3LokrLayer {
-                        target_module: target,
+                        target_module: canon.clone(),
                         w1,
                         w2,
                         alpha: p.alpha,
                         row_indices: Some(swapped),
                     };
-                    layers.push(lokr.to_lora_layer_delta()?);
+                    lokr_layers.entry(canon).or_default().push(lokr);
                 }
                 H3ModuleMapping::AdalnCurve { .. } => unreachable!(),
             }
@@ -1759,7 +2273,11 @@ pub fn load_h3_adapter_safetensors(
                     )));
                 }
                 let third = out_f / 3;
-                let up_chunk = third * rank_a;
+                let up_chunk = third.checked_mul(rank_a).ok_or_else(|| {
+                    MinimaxH3Error::Config(format!(
+                        "H3 adapter {name:?} qkv {raw_mod:?}: third({third}) * rank({rank_a}) overflows"
+                    ))
+                })?;
                 for (idx, target) in [to_q, to_k, to_v].into_iter().enumerate() {
                     let up_slice = up[idx * up_chunk..(idx + 1) * up_chunk].to_vec();
                     let mag_slice = dora_mag
@@ -1785,7 +2303,11 @@ pub fn load_h3_adapter_safetensors(
                     )));
                 }
                 let half = out_f / 2;
-                let half_up = half * rank_a;
+                let half_up = half.checked_mul(rank_a).ok_or_else(|| {
+                    MinimaxH3Error::Config(format!(
+                        "H3 adapter {name:?} fc1 {raw_mod:?}: half({half}) * rank({rank_a}) overflows"
+                    ))
+                })?;
                 let mut swapped_up = Vec::with_capacity(up.len());
                 swapped_up.extend_from_slice(&up[half_up..]);
                 swapped_up.extend_from_slice(&up[..half_up]);
@@ -1817,6 +2339,7 @@ pub fn load_h3_adapter_safetensors(
         kind,
         strength,
         adapter,
+        lokr_layers,
         adaln_curves,
     })
 }
@@ -1843,9 +2366,16 @@ fn assemble_lokr_factor(
             })
         }
         (None, Some((sa, da)), Some((sb, db))) => {
-            if sa.len() != 2 || sb.len() != 2 || sa[1] != sb[0] || sa[1] == 0 {
+            if sa.len() != 2
+                || sb.len() != 2
+                || sa[0] == 0
+                || sa[1] == 0
+                || sb[0] == 0
+                || sb[1] == 0
+                || sa[1] != sb[0]
+            {
                 return Err(MinimaxH3Error::Config(format!(
-                    "H3 adapter {adapter_name:?} LoKr {module:?}.{label}_a/b shape mismatch: {sa:?} vs {sb:?}"
+                    "H3 adapter {adapter_name:?} LoKr {module:?}.{label}_a/b shape mismatch or zero dim: {sa:?} vs {sb:?}"
                 )));
             }
             Ok(LokrFactor::Decomposed {
@@ -2251,5 +2781,112 @@ mod tests {
         assert_eq!(audio_delta.len(), 6 * hidden);
         assert!((audio_delta[0] - 2.75).abs() < 1e-6);
         assert!(stack.adaln_curve_delta(99, 0.375, 2).unwrap().is_none());
+        // Non-finite timestep must refuse loudly!
+        assert!(stack.adaln_curve_delta(3, f32::NAN, 2).is_err());
+        assert!(stack.adaln_curve_delta(3, f32::INFINITY, 2).is_err());
+
+        // Raw `adaln_proj.linear.curve_{A,B}.weight` + shared `adaln_t_table` (`h3.lora.json`)!
+        let st_raw = build_test_safetensors(&[
+            (
+                "adaln_t_table",
+                "F32",
+                vec![points, curve_dim],
+                f32_bytes(&table),
+            ),
+            (
+                "diffusion_model.blocks.5.adaln_proj.linear.curve_A.weight",
+                "F32",
+                vec![rank, curve_dim],
+                f32_bytes(&lora_a),
+            ),
+            (
+                "diffusion_model.blocks.5.adaln_proj.linear.curve_B.weight",
+                "F32",
+                vec![18 * hidden, rank],
+                f32_bytes(&lora_b),
+            ),
+        ]);
+        let loaded_raw = load_h3_adapter_safetensors(
+            "raw_curve",
+            H3AdapterKind::Regenerate2k,
+            &st_raw,
+            0.5,
+        )
+        .unwrap();
+        let stack_raw = H3AdapterStack::new().with_entry(loaded_raw);
+        let raw_delta = stack_raw.adaln_curve_delta(5, 0.375, 2).unwrap().unwrap();
+        assert!((raw_delta[0] - 2.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn multi_slot_collision_zero_dim_lokr_and_lokr_rank_guard_refuse_loudly() {
+        // 1. Multi-slot PEFT collision on the same module refuses loudly!
+        let st_conflict = build_test_safetensors(&[
+            (
+                "transformer.transformer_blocks.0.attn.to_q.lora_A.slot_a.weight",
+                "F32",
+                vec![2, 4],
+                f32_bytes(&[0.1; 8]),
+            ),
+            (
+                "transformer.transformer_blocks.0.attn.to_q.lora_B.slot_b.weight",
+                "F32",
+                vec![4, 2],
+                f32_bytes(&[0.2; 8]),
+            ),
+        ]);
+        assert!(
+            load_h3_adapter_safetensors("conflict", H3AdapterKind::User, &st_conflict, 1.0)
+                .is_err()
+        );
+
+        // 2. Decomposed LoKr with zero dim (`sa[0] == 0`) refuses cleanly instead of div-by-zero!
+        let st_zero_lokr = build_test_safetensors(&[
+            (
+                "diffusion_model.blocks.0.mlp.fc2.lokr_w1",
+                "F32",
+                vec![2, 2],
+                f32_bytes(&[1.0; 4]),
+            ),
+            (
+                "diffusion_model.blocks.0.mlp.fc2.lokr_w2_a",
+                "F32",
+                vec![0, 2],
+                vec![],
+            ),
+            (
+                "diffusion_model.blocks.0.mlp.fc2.lokr_w2_b",
+                "F32",
+                vec![2, 3],
+                f32_bytes(&[1.0; 6]),
+            ),
+        ]);
+        assert!(
+            load_h3_adapter_safetensors("zero_lokr", H3AdapterKind::User, &st_zero_lokr, 1.0)
+                .is_err()
+        );
+
+        // 3. `to_lora_layer_delta` rejects huge LoKr layers (> 2048 min dim) instead of OOMing!
+        let huge_lokr = H3LokrLayer {
+            target_module: "transformer_blocks.0.ff.net.0.proj".into(),
+            w1: LokrFactor::Full {
+                rows: 64,
+                cols: 64,
+                data: vec![0.0; 64 * 64],
+            },
+            w2: LokrFactor::Full {
+                rows: 64,
+                cols: 64,
+                data: vec![0.0; 64 * 64],
+            },
+            alpha: None,
+            row_indices: None,
+        };
+        assert!(huge_lokr.to_lora_layer_delta().is_err());
+
+        // 4. UTF-8 multi-byte prompt near partial trigger overlap never panics!
+        let utf8_prompt = "vfx_edit:é a scene";
+        let injected = inject_plate_trigger(utf8_prompt, PlateMode::VfxEdit);
+        assert_eq!(injected, "vfx_edit: vfx_edit:é a scene");
     }
 }

@@ -470,6 +470,20 @@ impl LatentResizer3D {
         target_size: Option<(usize, usize, usize)>,
     ) -> Result<Tensor> {
         x.validate_live()?;
+        if ctx.engine().is_cuda() {
+            return Err(strassen::Error::Unsupported(
+                "CUDA LatentResizer3D::forward requires PR-K1 prerequisites (dense BF16/F32 Conv3d + grouped-BF16 Conv1d sidecar kernels)"
+                    .into(),
+            )
+            .into());
+        }
+        if !matches!(x.dtype(), DType::Bf16 | DType::F32) {
+            return Err(strassen::Error::Unsupported(format!(
+                "LatentResizer3D::forward supports BF16 and F32 inputs only, got {}",
+                x.dtype()
+            ))
+            .into());
+        }
         if x.ndim() != 5 {
             return Err(MinimaxH3Error::Geometry(format!(
                 "LatentResizer3D expects 5D [B, C, T, H, W], got {:?}",
@@ -508,7 +522,13 @@ impl LatentResizer3D {
         let emb_in_vals = vec![offset; b];
         let emb_in = match x.dtype() {
             DType::Bf16 => ctx.from_host_f32_as_bf16(&emb_in_vals, [b, 1])?,
-            _ => ctx.from_host_f32(&emb_in_vals, [b, 1])?,
+            DType::F32 => ctx.from_host_f32(&emb_in_vals, [b, 1])?,
+            other => {
+                return Err(strassen::Error::Unsupported(format!(
+                    "LatentResizer3D::forward supports BF16 and F32 inputs only, got {other}"
+                ))
+                .into());
+            }
         };
         let emb = self.embed_0.forward(ctx, &emb_in)?;
         let emb = silu(ctx, &emb)?;
@@ -538,12 +558,23 @@ impl LatentResizer3D {
 
 /// Exact PyTorch `F.interpolate(x, size=(t_out, h_out, w_out), mode="trilinear", align_corners=False)`
 /// on 5D `[B, C, T, H, W]` tensors (collapses seamlessly to bilinear when `t_out == t_in`).
+///
+/// Note: executes via host FP32 round-trip (`to_host_f32` + `from_host_f32`), so this helper is
+/// not valid inside an active CUDA graph capture region (call outside `StepGraph` capture or inside
+/// `StepCtx::no_graph`). Supports `DType::Bf16` and `DType::F32` only.
 pub fn interpolate_trilinear_5d(
     ctx: &StepCtx,
     x: &Tensor,
     target_size: (usize, usize, usize),
 ) -> Result<Tensor> {
     x.validate_live()?;
+    if !matches!(x.dtype(), DType::Bf16 | DType::F32) {
+        return Err(strassen::Error::Unsupported(format!(
+            "interpolate_trilinear_5d supports BF16 and F32 inputs only, got {}",
+            x.dtype()
+        ))
+        .into());
+    }
     if x.ndim() != 5 {
         return Err(MinimaxH3Error::Geometry(format!(
             "interpolate_trilinear_5d expects 5D [B, C, T, H, W], got {:?}",
@@ -563,10 +594,16 @@ pub fn interpolate_trilinear_5d(
 
     let x_c = contiguous(ctx, x)?;
     let src = ctx.to_host_f32(&x_c)?;
-    let dst = interpolate_trilinear_f32(&src, b, c, (t_in, h_in, w_in), target_size);
+    let dst = interpolate_trilinear_f32(&src, b, c, (t_in, h_in, w_in), target_size)?;
     let out = match x.dtype() {
         DType::Bf16 => ctx.from_host_f32_as_bf16(&dst, [b, c, t_out, h_out, w_out])?,
-        _ => ctx.from_host_f32(&dst, [b, c, t_out, h_out, w_out])?,
+        DType::F32 => ctx.from_host_f32(&dst, [b, c, t_out, h_out, w_out])?,
+        other => {
+            return Err(strassen::Error::Unsupported(format!(
+                "interpolate_trilinear_5d supports BF16 and F32 inputs only, got {other}"
+            ))
+            .into());
+        }
     };
     Ok(out)
 }
@@ -594,18 +631,57 @@ pub fn interpolate_trilinear_f32(
     channels: usize,
     in_size: (usize, usize, usize),
     out_size: (usize, usize, usize),
-) -> Vec<f32> {
+) -> Result<Vec<f32>> {
     let (t_in, h_in, w_in) = in_size;
     let (t_out, h_out, w_out) = out_size;
+    if batch == 0
+        || channels == 0
+        || t_in == 0
+        || h_in == 0
+        || w_in == 0
+        || t_out == 0
+        || h_out == 0
+        || w_out == 0
+    {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "interpolate_trilinear_f32 requires positive dims, got b={batch} c={channels} in={in_size:?} out={out_size:?}"
+        )));
+    }
+    let bc_total = batch.checked_mul(channels).ok_or_else(|| {
+        MinimaxH3Error::Geometry("interpolate_trilinear_f32 batch * channels overflows usize".into())
+    })?;
+    let in_plane = t_in
+        .checked_mul(h_in)
+        .and_then(|v| v.checked_mul(w_in))
+        .ok_or_else(|| {
+            MinimaxH3Error::Geometry("interpolate_trilinear_f32 input volume overflows usize".into())
+        })?;
+    let expected_in = bc_total.checked_mul(in_plane).ok_or_else(|| {
+        MinimaxH3Error::Geometry("interpolate_trilinear_f32 input len overflows usize".into())
+    })?;
+    if src.len() != expected_in {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "interpolate_trilinear_f32 src len {} != [{batch}, {channels}, {t_in}, {h_in}, {w_in}] ({expected_in})",
+            src.len()
+        )));
+    }
+    let out_plane = t_out
+        .checked_mul(h_out)
+        .and_then(|v| v.checked_mul(w_out))
+        .ok_or_else(|| {
+            MinimaxH3Error::Geometry("interpolate_trilinear_f32 output volume overflows usize".into())
+        })?;
+    let expected_out = bc_total.checked_mul(out_plane).ok_or_else(|| {
+        MinimaxH3Error::Geometry("interpolate_trilinear_f32 output len overflows usize".into())
+    })?;
+
     let t_plan = interp_axis_plan(t_in, t_out);
     let h_plan = interp_axis_plan(h_in, h_out);
     let w_plan = interp_axis_plan(w_in, w_out);
 
-    let in_plane = t_in * h_in * w_in;
-    let out_plane = t_out * h_out * w_out;
-    let mut out = vec![0.0_f32; batch * channels * out_plane];
+    let mut out = vec![0.0_f32; expected_out];
 
-    for bc in 0..(batch * channels) {
+    for bc in 0..bc_total {
         let s_base = bc * in_plane;
         let d_base = bc * out_plane;
         for (ot, &(t0, t1, wt)) in t_plan.iter().enumerate() {
@@ -630,7 +706,7 @@ pub fn interpolate_trilinear_f32(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 // ============================================================================
@@ -697,20 +773,25 @@ impl RegeneratePreset {
 }
 
 /// Compute `(computed_hw, kept_hw)` for `resolution` given a `draft_hw = (H, W)` canvas,
-/// matching `regenerate.py::target`.
+/// matching `regenerate.py::target`. Refuses zero draft dimensions loudly.
 pub fn target_canvas(
     resolution: RegenerateResolution,
     draft_hw: (u32, u32),
-) -> ((u32, u32), (u32, u32)) {
+) -> Result<((u32, u32), (u32, u32))> {
+    if draft_hw.0 == 0 || draft_hw.1 == 0 {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "Regenerate-2K draft canvas dimensions must be positive, got {draft_hw:?}"
+        )));
+    }
     let (height, width, keep) = resolution.canonical_16_9();
     if resolution == RegenerateResolution::R768p {
-        return (draft_hw, draft_hw);
+        return Ok((draft_hw, draft_hw));
     }
     if draft_hw == (H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH) {
-        return ((height, width), (keep, width));
+        return Ok(((height, width), (keep, width)));
     }
     if draft_hw == (H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT) {
-        return ((width, height), (width, keep));
+        return Ok(((width, height), (width, keep)));
     }
     let mut scale = (f64::from(keep) / f64::from(draft_hw.0.min(draft_hw.1)))
         .min((f64::from(height) * f64::from(width) / (f64::from(draft_hw.0) * f64::from(draft_hw.1))).sqrt());
@@ -721,7 +802,7 @@ pub fn target_canvas(
         let comp_h = kept_h.div_ceil(grid) * grid;
         let comp_w = kept_w.div_ceil(grid) * grid;
         if u64::from(comp_h) * u64::from(comp_w) <= u64::from(height) * u64::from(width) {
-            return ((comp_h, comp_w), (kept_h, kept_w));
+            return Ok(((comp_h, comp_w), (kept_h, kept_w)));
         }
         scale *= 0.995;
     }
@@ -732,20 +813,25 @@ pub fn target_canvas(
 pub fn upscale_passes(
     resolution: RegenerateResolution,
     draft_hw: (u32, u32),
-) -> Vec<(usize, usize)> {
-    if resolution == RegenerateResolution::R768p {
-        return Vec::new();
+) -> Result<Vec<(usize, usize)>> {
+    if draft_hw.0 == 0 || draft_hw.1 == 0 {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "Regenerate-2K draft canvas dimensions must be positive, got {draft_hw:?}"
+        )));
     }
-    let (ch, cw) = target_canvas(RegenerateResolution::R1440p, draft_hw).0;
-    let (wh, ww) = target_canvas(resolution, draft_hw).0;
+    if resolution == RegenerateResolution::R768p {
+        return Ok(Vec::new());
+    }
+    let (ch, cw) = target_canvas(RegenerateResolution::R1440p, draft_hw)?.0;
+    let (wh, ww) = target_canvas(resolution, draft_hw)?.0;
     let r = H3_VAE_SPATIAL_COMPRESSION as usize;
     let ceiling = ((ch as usize) / r, (cw as usize) / r);
     let wanted = ((wh as usize) / r, (ww as usize) / r);
-    if wanted.0 * wanted.1 > ceiling.0 * ceiling.1 {
+    Ok(if wanted.0 * wanted.1 > ceiling.0 * ceiling.1 {
         vec![ceiling, wanted]
     } else {
         vec![wanted]
-    }
+    })
 }
 
 /// Exact shifted refine sigma grid without terminal zero (`preparation/regenerate.py::shifted_grid`):
@@ -1070,8 +1156,8 @@ impl Regenerate2kPlan {
         start_sigma: f64,
         preset: RegeneratePreset,
     ) -> Result<Self> {
-        let (computed_hw, kept_hw) = target_canvas(resolution, draft_hw);
-        let passes = upscale_passes(resolution, draft_hw);
+        let (computed_hw, kept_hw) = target_canvas(resolution, draft_hw)?;
+        let passes = upscale_passes(resolution, draft_hw)?;
         let r = H3_VAE_SPATIAL_COMPRESSION as usize;
         let target_lat_h = (computed_hw.0 as usize) / r;
         let target_lat_w = (computed_hw.1 as usize) / r;
@@ -1218,8 +1304,23 @@ mod tests {
 
         // Trilinear constant-field preservation check!
         let const_in = vec![3.25_f32; 2 * 3 * 4 * 4];
-        let const_out = interpolate_trilinear_f32(&const_in, 1, 2, (3, 4, 4), (3, 8, 10));
+        let const_out =
+            interpolate_trilinear_f32(&const_in, 1, 2, (3, 4, 4), (3, 8, 10)).unwrap();
         assert!(const_out.iter().all(|&v| (v - 3.25).abs() < 1e-6));
+
+        // Unsupported dtype (`Fp16`) must be rejected loudly rather than silently promoted!
+        let x_fp16 = ctx.alloc([1, 4, 5, 4, 6], DType::Fp16).unwrap();
+        assert!(
+            resizer
+                .forward(&ctx, &x_fp16, Some(2.0), Some((5, 8, 12)))
+                .is_err(),
+            "LatentResizer3D::forward must reject unsupported Fp16 dtype loudly"
+        );
+
+        // `interpolate_trilinear_f32` must reject zero dimensions and mismatched lengths loudly.
+        assert!(interpolate_trilinear_f32(&const_in, 1, 2, (0, 4, 4), (3, 8, 10)).is_err());
+        assert!(interpolate_trilinear_f32(&const_in, 1, 2, (3, 4, 4), (3, 0, 10)).is_err());
+        assert!(interpolate_trilinear_f32(&const_in[..10], 1, 2, (3, 4, 4), (3, 8, 10)).is_err());
     }
 
     #[test]
@@ -1360,5 +1461,31 @@ mod tests {
         }
         assert!((blended_ramp[0] - 0.0).abs() < 1e-6);
         assert!((blended_ramp[total_frames - 1] - (windows.len() - 1) as f32).abs() < 1e-6);
+
+        // 5. Zero draft dimensions must be refused loudly in `target_canvas` & `upscale_passes`.
+        assert!(target_canvas(RegenerateResolution::R1440p, (0, 1344)).is_err());
+        assert!(target_canvas(RegenerateResolution::R1440p, (768, 0)).is_err());
+        assert!(upscale_passes(RegenerateResolution::R2160p, (0, 1344)).is_err());
+        assert!(upscale_passes(RegenerateResolution::R2160p, (768, 0)).is_err());
+
+        // 6. `Regenerate2kPlan` serde JSON round-trip must rebuild `adaln_layout` lookup maps!
+        let json = serde_json::to_string(&plan_5s).unwrap();
+        let restored: Regenerate2kPlan = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, plan_5s);
+        restored
+            .adaln_layout
+            .require_schedule(&restored.video_timesteps, &restored.audio_timesteps)
+            .unwrap();
+        let row0 = restored
+            .adaln_layout
+            .lookup_block_row(restored.video_timesteps[0], 0)
+            .unwrap();
+        assert_eq!(
+            row0,
+            plan_5s
+                .adaln_layout
+                .lookup_block_row(plan_5s.video_timesteps[0], 0)
+                .unwrap()
+        );
     }
 }

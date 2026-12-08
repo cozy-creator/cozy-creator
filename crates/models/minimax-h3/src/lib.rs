@@ -52,7 +52,8 @@ pub use pdd::{
 pub use plates::{
     H3_ORB360_DEFAULT_REF, H3_ORB360_TRIGGER, H3AdalnCurveDelta, H3AdapterKind, H3AdapterStack,
     H3LoadedAdapter, H3LokrLayer, Orb360Spec, PlateMode, PlateSpec, inject_plate_trigger,
-    inject_prompt_trigger, load_h3_adapter_safetensors, plate_mode_registry,
+    inject_prompt_trigger, load_h3_adapter_safetensors, load_h3_adapter_safetensors_prefixed,
+    plate_mode_registry,
 };
 pub use ref2va::{
     AnchorLatentInput, ClipRows, DeterministicNormalRng, GaussianRng, GuideLatentInput,
