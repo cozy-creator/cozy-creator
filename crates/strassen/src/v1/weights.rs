@@ -559,7 +559,8 @@ enum LoaderMode {
     },
     HostMap {
         tensors: Arc<BTreeMap<String, Arc<Vec<u8>>>>,
-        seed: u64,
+        metadata: Option<Arc<BTreeMap<String, (DimVec, DType)>>>,
+        seed: Option<u64>,
     },
     Checkpoint {
         spec: Arc<CheckpointSpec>,
@@ -578,7 +579,7 @@ impl fmt::Debug for LoaderMode {
                 .field("lane", lane)
                 .field("seed", seed)
                 .finish(),
-            Self::HostMap { tensors, seed } => f
+            Self::HostMap { tensors, seed, .. } => f
                 .debug_struct("HostMap")
                 .field("count", &tensors.len())
                 .field("seed", seed)
@@ -846,10 +847,75 @@ impl WeightLoader {
         Self::with_mode(
             LoaderMode::HostMap {
                 tensors: Arc::new(wrapped),
-                seed,
+                metadata: None,
+                seed: Some(seed),
             },
             None,
         )
+    }
+
+    /// Host-buffer weight map bound to an [`Engine`] (CPU or CUDA) with deterministic synthetic
+    /// fallback for keys absent from `tensors`.
+    pub fn from_host_bytes_map_on_engine(
+        engine: Arc<Engine>,
+        tensors: BTreeMap<String, Vec<u8>>,
+        seed: u64,
+    ) -> Self {
+        let arch = engine.arch();
+        let vram = engine.vram_budget_bytes();
+        let wrapped = tensors
+            .into_iter()
+            .map(|(k, v)| (k, Arc::new(v)))
+            .collect::<BTreeMap<_, _>>();
+        Self::with_mode(
+            LoaderMode::HostMap {
+                tensors: Arc::new(wrapped),
+                metadata: None,
+                seed: Some(seed),
+            },
+            Some(engine),
+        )
+        .with_target_arch(arch)
+        .with_vram_budget(vram, 512 * 1024 * 1024)
+    }
+
+    /// Strict host-folded weight loader bound to an [`Engine`] (CPU or CUDA).
+    ///
+    /// Validates every entry's byte length against `(shape, dtype)` upfront and, on a CUDA
+    /// [`Engine`], uploads every `pinned_group` / `streamed_blocks` weight group directly into a
+    /// GPU weight region (e.g. load-time weight-norm folded FP32 `Conv1d`/`ConvTranspose1d`
+    /// tensors for `H3AudioVae`). On a CPU [`Engine`], registers the host bytes directly just like
+    /// [`Self::from_host_bytes_map`].
+    pub fn from_host_bytes_on_engine(
+        engine: Arc<Engine>,
+        map: BTreeMap<String, (Vec<u8>, DimVec, DType)>,
+    ) -> Result<Self> {
+        let mut tensors = BTreeMap::new();
+        let mut metadata = BTreeMap::new();
+        for (key, (bytes, shape, dtype)) in map {
+            let expected = shape.byte_len(dtype)?;
+            if bytes.len() != expected {
+                return Err(Error::Weights(format!(
+                    "from_host_bytes_on_engine: weight {key:?} has {} bytes, expected {expected} for shape {:?} ({dtype})",
+                    bytes.len(),
+                    shape.as_slice()
+                )));
+            }
+            tensors.insert(key.clone(), Arc::new(bytes));
+            metadata.insert(key, (shape, dtype));
+        }
+        let arch = engine.arch();
+        let vram = engine.vram_budget_bytes();
+        Ok(Self::with_mode(
+            LoaderMode::HostMap {
+                tensors: Arc::new(tensors),
+                metadata: Some(Arc::new(metadata)),
+                seed: None,
+            },
+            Some(engine),
+        )
+        .with_target_arch(arch)
+        .with_vram_budget(vram, 512 * 1024 * 1024))
     }
 
     /// Checkpoint-backed mode validating presence of required keys and resolving optional keys.
@@ -990,8 +1056,36 @@ impl WeightLoader {
                 None,
                 Some(*seed),
             ),
-            LoaderMode::HostMap { tensors, seed } => {
-                (QuantLane::Bf16, tensors.get(&key).cloned(), Some(*seed))
+            LoaderMode::HostMap {
+                tensors,
+                metadata,
+                seed,
+            } => {
+                if let Some(meta) = metadata
+                    && let Some(&(exp_shape, exp_dtype)) = meta.get(&key)
+                    && (exp_shape != shape || exp_dtype != dtype)
+                {
+                    return Err(Error::Weights(format!(
+                        "host weight {key:?} metadata mismatch: map has shape {:?} ({exp_dtype}), declared {:?} ({dtype})",
+                        exp_shape.as_slice(),
+                        shape.as_slice()
+                    )));
+                }
+                let found = tensors.get(&key).cloned();
+                if let Some(ref bytes) = found {
+                    if bytes.len() as u64 != logical_bytes {
+                        return Err(Error::Weights(format!(
+                            "host weight {key:?} byte length {} != expected {logical_bytes} for shape {:?} ({dtype})",
+                            bytes.len(),
+                            shape.as_slice()
+                        )));
+                    }
+                } else if seed.is_none() && !optional {
+                    return Err(Error::Weights(format!(
+                        "host weight map is missing required weight {key:?}"
+                    )));
+                }
+                (QuantLane::Bf16, found, *seed)
             }
             LoaderMode::Checkpoint { spec, policy, .. } => {
                 if !optional && !spec.contains_key(&key) {
@@ -1249,8 +1343,19 @@ impl WeightLoader {
         })
     }
 
-    /// Declare a 3D video convolution layer (`weight` `[out_c, in_c, kt, kh, kw]` + optional `bias`).
+    /// Declare a 3D video convolution layer (`weight` `[out_c, in_c, kt, kh, kw]` + optional `bias`, BF16).
     pub fn conv3d(&self, name: &str, cfg: Conv3dConfig) -> Result<Conv3dWeights> {
+        self.conv3d_dtype(name, cfg, DType::Bf16)
+    }
+
+    /// Declare a 3D video convolution layer (`weight` `[out_c, in_c, kt, kh, kw]` + optional `bias`)
+    /// with an explicit [`DType`] (e.g. `DType::F32` or `DType::Bf16`).
+    pub fn conv3d_dtype(
+        &self,
+        name: &str,
+        cfg: Conv3dConfig,
+        dtype: DType,
+    ) -> Result<Conv3dWeights> {
         let module_path = self.full_key(name);
         let lora_target = canonicalize_module_key(&module_path);
         let shape = DimVec::from_slice(&[
@@ -1263,7 +1368,7 @@ impl WeightLoader {
         let weight = self.register_tensor(
             format!("{module_path}.weight"),
             shape,
-            DType::Bf16,
+            dtype,
             false,
             false,
             Some(lora_target.clone()),
@@ -1272,7 +1377,7 @@ impl WeightLoader {
             Some(self.register_tensor(
                 format!("{module_path}.bias"),
                 DimVec::from_slice(&[cfg.out_channels])?,
-                DType::Bf16,
+                dtype,
                 false,
                 false,
                 None,
@@ -1793,11 +1898,21 @@ impl WeightLoader {
                         )?;
                         reg
                     }
-                    LoaderMode::Synthetic { seed, .. } | LoaderMode::HostMap { seed, .. } => {
-                        BoundBlockRegion::from_synthetic_varena(
-                            &rt, vdev, upload, layout, *seed, set_name,
+                    LoaderMode::HostMap { tensors, seed, .. } => {
+                        BoundBlockRegion::from_host_bytes_varena(
+                            &rt,
+                            vdev,
+                            upload,
+                            layout,
+                            tensors,
+                            *seed,
+                            set_name,
+                            &mut pinned_budget,
                         )?
                     }
+                    LoaderMode::Synthetic { seed, .. } => BoundBlockRegion::from_synthetic_varena(
+                        &rt, vdev, upload, layout, *seed, set_name,
+                    )?,
                     _ => BoundBlockRegion::from_synthetic_varena(
                         &rt, vdev, upload, layout, 0, set_name,
                     )?,
@@ -1817,7 +1932,13 @@ impl WeightLoader {
                         )?;
                         reg
                     }
-                    LoaderMode::Synthetic { seed, .. } | LoaderMode::HostMap { seed, .. } => {
+                    LoaderMode::HostMap { tensors, seed, .. } => {
+                        let (reg, _) = BoundBlockRegion::from_host_bytes_standalone(
+                            &rt, layout, tensors, *seed,
+                        )?;
+                        reg
+                    }
+                    LoaderMode::Synthetic { seed, .. } => {
                         let (reg, _) =
                             BoundBlockRegion::from_synthetic_standalone(&rt, layout, *seed)?;
                         reg

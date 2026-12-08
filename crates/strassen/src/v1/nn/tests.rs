@@ -1893,3 +1893,492 @@ fn strassen_v1_boundary_lock_enforced_across_all_model_crates() {
     );
     assert!(checked_files >= 10);
 }
+
+// ============================================================================
+// 9. xs-238 Native CUDA Runtime Ops (CPU Reference Parity & Validation)
+// ============================================================================
+
+fn xs238_cpu_ctx() -> (Arc<Engine>, StepCtx) {
+    let engine = Engine::cpu(SmArch::Sm89);
+    let ctx = StepCtx::with_engine(Arc::clone(&engine), 1024 * 1024).unwrap();
+    ctx.begin_step();
+    (engine, ctx)
+}
+
+fn xs238_from_bf16(ctx: &StepCtx, vals: &[f32], shape: impl crate::v1::tensor::IntoShape) -> Tensor {
+    let bytes = encode_f32_to_bytes(vals, DType::Bf16).unwrap();
+    ctx.from_host_bf16(&bytes, shape).unwrap()
+}
+
+#[test]
+fn xs238_to_dtype_cross_casts_f32_bf16_fp16() {
+    let (_eng, ctx) = xs238_cpu_ctx();
+    let vals: Vec<f32> = vec![-3.5, -1.25, -0.125, 0.0, 0.25, 0.5, 1.5, 4.0];
+    let x_f32 = ctx.from_host_f32(&vals, [2, 4]).unwrap();
+
+    // F32 -> BF16 -> F32
+    let x_bf16 = nn::to_dtype(&ctx, &x_f32, DType::Bf16).unwrap();
+    assert_eq!(x_bf16.dtype(), DType::Bf16);
+    let back_from_bf16 = nn::to_dtype(&ctx, &x_bf16, DType::F32).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&back_from_bf16).unwrap(),
+        &vals,
+        1e-2,
+        "f32->bf16->f32",
+    );
+
+    // F32 -> FP16 -> F32
+    let x_fp16 = nn::to_dtype(&ctx, &x_f32, DType::Fp16).unwrap();
+    assert_eq!(x_fp16.dtype(), DType::Fp16);
+    let back_from_fp16 = nn::to_dtype(&ctx, &x_fp16, DType::F32).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&back_from_fp16).unwrap(),
+        &vals,
+        1e-3,
+        "f32->fp16->f32",
+    );
+
+    // BF16 -> FP16 -> BF16 on non-contiguous transposed view
+    let t_bf16 = x_bf16.transpose(0, 1).unwrap();
+    assert!(!t_bf16.is_contiguous());
+    let t_fp16 = nn::to_dtype(&ctx, &t_bf16, DType::Fp16).unwrap();
+    assert!(t_fp16.is_contiguous());
+    assert_eq!(t_fp16.shape(), &[4, 2]);
+    let t_back_bf16 = nn::to_dtype(&ctx, &t_fp16, DType::Bf16).unwrap();
+    let expected_t: Vec<f32> = vec![-3.5, 0.25, -1.25, 0.5, -0.125, 1.5, 0.0, 4.0];
+    assert_close(
+        &ctx.to_host_f32(&t_back_bf16).unwrap(),
+        &expected_t,
+        1e-2,
+        "strided bf16->fp16->bf16",
+    );
+}
+
+#[test]
+fn xs238_nd_strided_contiguous_up_to_6d() {
+    let (_eng, ctx) = xs238_cpu_ctx();
+
+    // 5D video tile narrow & permute (F32)
+    let total_5d = 2 * 3 * 4 * 5;
+    let data_5d: Vec<f32> = (0..total_5d).map(|i| i as f32).collect();
+    let x_5d = ctx.from_host_f32(&data_5d, [1, 2, 3, 4, 5]).unwrap();
+    let tile = x_5d
+        .narrow(2, 1, 2)
+        .unwrap()
+        .narrow(3, 1, 2)
+        .unwrap()
+        .narrow(4, 2, 3)
+        .unwrap();
+    assert!(!tile.is_contiguous());
+    let tile_c = nn::contiguous(&ctx, &tile).unwrap();
+    assert!(tile_c.is_contiguous());
+    assert_eq!(tile_c.shape(), &[1, 2, 2, 2, 3]);
+    let got = ctx.to_host_f32(&tile_c).unwrap();
+    let mut expected = Vec::new();
+    for c in 0..2 {
+        for t in 1..3 {
+            for h in 1..3 {
+                for w in 2..5 {
+                    expected.push((((c * 3 + t) * 4 + h) * 5 + w) as f32);
+                }
+            }
+        }
+    }
+    assert_close(&got, &expected, 0.0, "5D strided contiguous tile");
+
+    // 6D permute (BF16)
+    let data_6d: Vec<f32> = (0..64).map(|i| (i as f32) * 0.25).collect();
+    let x_6d = xs238_from_bf16(&ctx, &data_6d, [2, 2, 2, 2, 2, 2]);
+    let perm_6d = x_6d.permute(&[5, 3, 1, 4, 2, 0]).unwrap();
+    assert!(!perm_6d.is_contiguous());
+    let perm_c = nn::contiguous(&ctx, &perm_6d).unwrap();
+    assert!(perm_c.is_contiguous());
+    assert_eq!(perm_c.shape(), &[2, 2, 2, 2, 2, 2]);
+    let got_6d = ctx.to_host_f32(&perm_c).unwrap();
+    assert_eq!(got_6d.len(), 64);
+    assert_eq!(got_6d[0], 0.0);
+    assert_eq!(got_6d[63], 63.0 * 0.25);
+
+    // 3D strided U8 and I32
+    let u8_bytes: Vec<u8> = (0u8..24).collect();
+    let x_u8 = Tensor::from_host_bytes(u8_bytes, [2, 3, 4], DType::U8).unwrap();
+    let u8_slice = x_u8.narrow(2, 1, 2).unwrap();
+    let u8_c = nn::contiguous(&ctx, &u8_slice).unwrap();
+    assert_eq!(u8_c.shape(), &[2, 3, 2]);
+    let u8_out = ctx.to_host_bytes(&u8_c).unwrap();
+    assert_eq!(u8_out, vec![1, 2, 5, 6, 9, 10, 13, 14, 17, 18, 21, 22]);
+
+    let i32_vals: Vec<i32> = (0..12).map(|i| i * 10 - 50).collect();
+    let mut i32_bytes = Vec::with_capacity(48);
+    for v in &i32_vals {
+        i32_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let x_i32 = Tensor::from_host_bytes(i32_bytes, [3, 4], DType::I32).unwrap();
+    let i32_t = x_i32.transpose(0, 1).unwrap();
+    let i32_c = nn::contiguous(&ctx, &i32_t).unwrap();
+    assert_eq!(i32_c.shape(), &[4, 3]);
+    let out_bytes = ctx.to_host_bytes(&i32_c).unwrap();
+    let out_i32: Vec<i32> = out_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| i32::from_le_bytes(c))
+        .collect();
+    assert_eq!(
+        out_i32,
+        vec![-50, -10, 30, -40, 0, 40, -30, 10, 50, -20, 20, 60]
+    );
+}
+
+#[test]
+fn xs238_clamp_and_fp32_elementwise_ops() {
+    let (_eng, ctx) = xs238_cpu_ctx();
+
+    // F32 clamp_in_place
+    let mut x_f32 = ctx
+        .from_host_f32(&[-5.0, -1.0, -0.25, 0.5, 1.0, 3.75], [2, 3])
+        .unwrap();
+    nn::clamp_in_place(&ctx, &mut x_f32, -1.0, 1.0).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&x_f32).unwrap(),
+        &[-1.0, -1.0, -0.25, 0.5, 1.0, 1.0],
+        1e-6,
+        "clamp_in_place f32",
+    );
+
+    // BF16 clamp_in_place
+    let mut x_bf16 = xs238_from_bf16(&ctx, &[-2.5, 0.25, 4.0, 1.0], [4]);
+    nn::clamp_in_place(&ctx, &mut x_bf16, -1.0, 1.0).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&x_bf16).unwrap(),
+        &[-1.0, 0.25, 1.0, 1.0],
+        1e-2,
+        "clamp_in_place bf16",
+    );
+
+    // Invalid clamp bounds fail loudly
+    assert!(nn::clamp_in_place(&ctx, &mut x_f32, 2.0, 1.0).is_err());
+    assert!(nn::clamp_in_place(&ctx, &mut x_f32, f32::NAN, 1.0).is_err());
+
+    // Strict-F32 add_in_place, scale_in_place, silu
+    let mut a = ctx.from_host_f32(&[1.0, -2.0, 0.5, 3.0], [2, 2]).unwrap();
+    let b = ctx.from_host_f32(&[0.25, 1.5, -0.5, 1.0], [2, 2]).unwrap();
+    nn::add_in_place(&ctx, &mut a, &b).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&a).unwrap(),
+        &[1.25, -0.5, 0.0, 4.0],
+        1e-6,
+        "add f32",
+    );
+    nn::scale_in_place(&ctx, &mut a, 0.5).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&a).unwrap(),
+        &[0.625, -0.25, 0.0, 2.0],
+        1e-6,
+        "scale f32",
+    );
+    let s = nn::silu(&ctx, &a).unwrap();
+    let exp_s: Vec<f32> = [0.625f32, -0.25, 0.0, 2.0]
+        .iter()
+        .map(|&v| v / (1.0 + (-v).exp()))
+        .collect();
+    assert_close(&ctx.to_host_f32(&s).unwrap(), &exp_s, 1e-6, "silu f32");
+}
+
+#[test]
+fn xs238_situ_sigmoid_mul_and_linear_prologue_situ() {
+    let (_eng, ctx) = xs238_cpu_ctx();
+    let g_vals = vec![-2.0f32, 0.0, 1.5, 6.0];
+    let u_vals = vec![-10.0f32, 0.5, 4.0, 30.0];
+
+    let ref_situ = |g: f32, u: f32| -> f32 {
+        let sig_g = 1.0 / (1.0 + (-g).exp());
+        (4.0 * (g / 4.0).tanh() * sig_g) * (25.0 * (u / 25.0).tanh())
+    };
+    let expected: Vec<f32> = g_vals
+        .iter()
+        .zip(u_vals.iter())
+        .map(|(&g, &u)| ref_situ(g, u))
+        .collect();
+
+    // situ (gate_first = true): [g0, g1, u0, u1] per row
+    let packed_gf = vec![-2.0, 0.0, -10.0, 0.5, 1.5, 6.0, 4.0, 30.0];
+    let x_gf = ctx.from_host_f32(&packed_gf, [2, 4]).unwrap();
+    let out_gf = nn::situ(&ctx, &x_gf, true).unwrap();
+    assert_eq!(out_gf.shape(), &[2, 2]);
+    assert_close(
+        &ctx.to_host_f32(&out_gf).unwrap(),
+        &expected,
+        1e-5,
+        "situ gate_first=true",
+    );
+
+    // situ (gate_first = false): [u0, u1, g0, g1] per row
+    let packed_uf = vec![-10.0, 0.5, -2.0, 0.0, 4.0, 30.0, 1.5, 6.0];
+    let x_uf = ctx.from_host_f32(&packed_uf, [2, 4]).unwrap();
+    let out_uf = nn::situ(&ctx, &x_uf, false).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&out_uf).unwrap(),
+        &expected,
+        1e-5,
+        "situ gate_first=false",
+    );
+
+    // situ_split matches situ bit-for-bit
+    let g_t = ctx.from_host_f32(&g_vals, [2, 2]).unwrap();
+    let u_t = ctx.from_host_f32(&u_vals, [2, 2]).unwrap();
+    let out_split = nn::situ_split(&ctx, &g_t, &u_t).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&out_split).unwrap(),
+        &expected,
+        1e-6,
+        "situ_split",
+    );
+
+    // sigmoid_mul: x * sigmoid(gate)
+    let sm = nn::sigmoid_mul(&ctx, &u_t, &g_t).unwrap();
+    let exp_sm: Vec<f32> = u_vals
+        .iter()
+        .zip(g_vals.iter())
+        .map(|(&xv, &gv)| xv / (1.0 + (-gv).exp()))
+        .collect();
+    assert_close(&ctx.to_host_f32(&sm).unwrap(), &exp_sm, 1e-6, "sigmoid_mul");
+
+    // Linear::forward_with_prologue(..., LinearPrologue::SiTU) expects `[up | gate]` (`gate_first = false`),
+    // matching `CozyInt8Prologue::ACT_SITU`.
+    let mut map = BTreeMap::new();
+    // Identity [2, 2] linear weight so output == situ(x, false)
+    map.insert(
+        "proj.weight".to_owned(),
+        encode_f32_to_bytes(&[1.0, 0.0, 0.0, 1.0], DType::Bf16).unwrap(),
+    );
+    let loader = WeightLoader::from_host_bytes_map(map, 0);
+    let lin = loader.linear("proj", 2, 2).unwrap();
+    let x_uf_bf16 = xs238_from_bf16(&ctx, &packed_uf, [2, 4]);
+    let lin_out = lin
+        .forward_with_prologue(&ctx, &x_uf_bf16, nn::LinearPrologue::SiTU)
+        .unwrap();
+    assert_eq!(lin_out.shape(), &[2, 2]);
+    let expected_bf16: Vec<f32> = expected
+        .iter()
+        .map(|&v| crate::scheduler::bf16_bits_to_f32(crate::scheduler::f32_to_bf16_bits(v)))
+        .collect();
+    assert_close(
+        &ctx.to_host_f32(&lin_out).unwrap(),
+        &expected_bf16,
+        0.0,
+        "LinearPrologue::SiTU exact BF16 ([up | gate])",
+    );
+}
+
+#[test]
+fn xs238_conv3d_f32_and_bf16_pointwise_and_causal() {
+    use crate::v1::tensor::DimVec;
+
+    let (eng, ctx) = xs238_cpu_ctx();
+
+    // 1x1x1 F32 pointwise Conv3d via WeightLoader::from_host_bytes_on_engine + conv3d_dtype
+    let mut w_map = BTreeMap::new();
+    let w_1x1 = vec![1.0f32, 2.0, -1.0, 0.5]; // [C_out=2, C_in=2, 1, 1, 1]
+    let b_1x1 = vec![0.25f32, -0.5];
+    w_map.insert(
+        "post_quant.weight".to_owned(),
+        (
+            encode_f32_to_bytes(&w_1x1, DType::F32).unwrap(),
+            DimVec::from_slice(&[2, 2, 1, 1, 1]).unwrap(),
+            DType::F32,
+        ),
+    );
+    w_map.insert(
+        "post_quant.bias".to_owned(),
+        (
+            encode_f32_to_bytes(&b_1x1, DType::F32).unwrap(),
+            DimVec::from_slice(&[2]).unwrap(),
+            DType::F32,
+        ),
+    );
+    let loader = WeightLoader::from_host_bytes_on_engine(Arc::clone(&eng), w_map).unwrap();
+    let conv_1x1 = loader
+        .pinned_group("vae_3d", |g| {
+            g.conv3d_dtype(
+                "post_quant",
+                nn::Conv3dConfig::symmetric(2, 2, (1, 1, 1), (0, 0, 0)),
+                DType::F32,
+            )
+        })
+        .unwrap();
+
+    // Input [1, 2, 2, 2, 2]: channel 0 all 1.0, channel 1 all 3.0
+    let mut x_vals = vec![1.0f32; 8];
+    x_vals.extend(vec![3.0f32; 8]);
+    let x = ctx.from_host_f32(&x_vals, [1, 2, 2, 2, 2]).unwrap();
+    let y = conv_1x1.with_pinned(&ctx, |c| c.forward(&ctx, &x)).unwrap();
+    assert_eq!(y.shape(), &[1, 2, 2, 2, 2]);
+    assert_eq!(y.dtype(), DType::F32);
+    let y_vals = ctx.to_host_f32(&y).unwrap();
+    // oc=0: 1*1 + 2*3 + 0.25 = 7.25; oc=1: -1*1 + 0.5*3 - 0.5 = 0.0
+    let mut exp = vec![7.25f32; 8];
+    exp.extend(vec![0.0f32; 8]);
+    assert_close(&y_vals, &exp, 1e-6, "Conv3d F32 1x1x1");
+
+    // 3x3x3 BF16 causal strided Conv3d
+    let mut w_map_bf16 = BTreeMap::new();
+    let w_3x3x3 = [1.0f32; 3 * 3 * 3];
+    let b_3x3x3 = [0.5f32];
+    w_map_bf16.insert(
+        "c3d.weight".to_owned(),
+        encode_f32_to_bytes(&w_3x3x3, DType::Bf16).unwrap(),
+    );
+    w_map_bf16.insert(
+        "c3d.bias".to_owned(),
+        encode_f32_to_bytes(&b_3x3x3, DType::Bf16).unwrap(),
+    );
+    let loader2 = WeightLoader::from_host_bytes_map(w_map_bf16, 0);
+    let c3d = loader2
+        .conv3d(
+            "c3d",
+            nn::Conv3dConfig::causal(1, 1, (3, 3, 3), 2, 1, 1).with_stride((2, 2, 2)),
+        )
+        .unwrap();
+    let x2 = xs238_from_bf16(&ctx, &[1.0f32; 3 * 4 * 4], [1, 1, 3, 4, 4]);
+    let y2 = c3d.forward(&ctx, &x2).unwrap();
+    assert_eq!(y2.shape(), &[1, 1, 2, 2, 2]);
+    assert_eq!(y2.dtype(), DType::Bf16);
+    let y2_vals = ctx.to_host_f32(&y2).unwrap();
+    // ot=0 sees 1 temporal slice (dt=2), corner (oh=0,ow=0) sees 2x2=4 spatial -> 4 + 0.5 = 4.5
+    assert_close(&y2_vals[..1], &[4.5], 1e-2, "Conv3d BF16 causal corner");
+    // ot=1 sees all 3 temporal slices, (oh=1,ow=1) sees 3x3=9 spatial -> 27 + 0.5 = 27.5
+    assert_close(&y2_vals[7..8], &[27.5], 1e-2, "Conv3d BF16 causal interior");
+}
+
+#[test]
+fn xs238_pad_1d_replicate_and_kaiser_sinc_resample1d() {
+    let (_eng, ctx) = xs238_cpu_ctx();
+
+    // pad_1d_replicate (F32)
+    let x = ctx
+        .from_host_f32(&[1.0, 2.0, 3.0, 10.0, 20.0, 30.0], [1, 2, 3])
+        .unwrap();
+    let padded = nn::pad_1d_replicate(&ctx, &x, 2, 1).unwrap();
+    assert_eq!(padded.shape(), &[1, 2, 6]);
+    assert_close(
+        &ctx.to_host_f32(&padded).unwrap(),
+        &[1.0, 1.0, 1.0, 2.0, 3.0, 3.0, 10.0, 10.0, 10.0, 20.0, 30.0, 30.0],
+        1e-6,
+        "pad_1d_replicate f32",
+    );
+
+    // pad_1d_replicate (BF16)
+    let x_bf16 = xs238_from_bf16(&ctx, &[2.0, 4.0], [1, 1, 2]);
+    let p_bf16 = nn::pad_1d_replicate(&ctx, &x_bf16, 1, 2).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&p_bf16).unwrap(),
+        &[2.0, 2.0, 4.0, 4.0, 4.0],
+        1e-2,
+        "pad_1d_replicate bf16",
+    );
+
+    // kaiser_sinc_resample1d: symmetric 12-tap filter summing to 1.0 preserves DC constant signal
+    // for both upsample (ratio=2, scale=ratio, half the taps hit per phase -> DC gain 1.0!) and downsample!
+    let filter = [1.0f32 / 12.0; 12];
+    let f_t = ctx.from_host_f32(&filter, [12]).unwrap();
+    let dc = ctx.from_host_f32(&[3.5f32; 2 * 8], [1, 2, 8]).unwrap();
+
+    let up = nn::kaiser_sinc_resample1d(&ctx, &dc, &f_t, 2, true).unwrap();
+    assert_eq!(up.shape(), &[1, 2, 16]);
+    assert_close(
+        &ctx.to_host_f32(&up).unwrap(),
+        &[3.5f32; 32],
+        1e-5,
+        "kaiser_sinc upsample DC",
+    );
+
+    let down = nn::kaiser_sinc_resample1d(&ctx, &up, &f_t, 2, false).unwrap();
+    assert_eq!(down.shape(), &[1, 2, 8]);
+    assert_close(
+        &ctx.to_host_f32(&down).unwrap(),
+        &[3.5f32; 16],
+        1e-5,
+        "kaiser_sinc downsample DC",
+    );
+
+    // Zero-batch / zero-channel early-return parity
+    let empty_1d = ctx.alloc([0, 2, 4], DType::F32).unwrap();
+    let empty_pad = nn::pad_1d_replicate(&ctx, &empty_1d, 2, 2).unwrap();
+    assert_eq!(empty_pad.shape(), &[0, 2, 8]);
+    let empty_up = nn::kaiser_sinc_resample1d(&ctx, &empty_1d, &f_t, 2, true).unwrap();
+    assert_eq!(empty_up.shape(), &[0, 2, 8]);
+    let empty_dn = nn::kaiser_sinc_resample1d(&ctx, &empty_1d, &f_t, 2, false).unwrap();
+    assert_eq!(empty_dn.shape(), &[0, 2, 2]);
+}
+
+#[test]
+fn xs238_weight_loader_from_host_bytes_on_engine_validates_strictly() {
+    use crate::v1::tensor::DimVec;
+
+    let (eng, ctx) = xs238_cpu_ctx();
+
+    // 1. Valid folded FP32 Conv1d weight + bias
+    let mut map = BTreeMap::new();
+    map.insert(
+        "audio.conv.weight".to_owned(),
+        (
+            encode_f32_to_bytes(&[0.5, 1.0, -0.5], DType::F32).unwrap(),
+            DimVec::from_slice(&[1, 1, 3]).unwrap(),
+            DType::F32,
+        ),
+    );
+    map.insert(
+        "audio.conv.bias".to_owned(),
+        (
+            encode_f32_to_bytes(&[0.25], DType::F32).unwrap(),
+            DimVec::from_slice(&[1]).unwrap(),
+            DType::F32,
+        ),
+    );
+    let loader = WeightLoader::from_host_bytes_on_engine(Arc::clone(&eng), map).unwrap();
+    let pinned = loader
+        .pinned_group("audio_vae", |g| {
+            g.pp("audio")
+                .conv1d("conv", nn::Conv1dConfig::new(1, 1, 3).with_padding(1))
+        })
+        .unwrap();
+    let x = ctx.from_host_f32(&[2.0, 4.0, 6.0], [1, 1, 3]).unwrap();
+    let y = pinned.with_pinned(&ctx, |c| c.forward(&ctx, &x)).unwrap();
+    // ox=0: 0*0.5 + 2*1.0 + 4*(-0.5) + 0.25 = 0.25
+    // ox=1: 2*0.5 + 4*1.0 + 6*(-0.5) + 0.25 = 2.25
+    // ox=2: 4*0.5 + 6*1.0 + 0*(-0.5) + 0.25 = 8.25
+    assert_close(
+        &ctx.to_host_f32(&y).unwrap(),
+        &[0.25, 2.25, 8.25],
+        1e-6,
+        "from_host_bytes_on_engine conv1d",
+    );
+
+    // 2. Byte-length mismatch fails upfront in from_host_bytes_on_engine
+    let mut bad_len = BTreeMap::new();
+    bad_len.insert(
+        "w".to_owned(),
+        (vec![0u8; 6], DimVec::from_slice(&[2]).unwrap(), DType::F32),
+    );
+    assert!(WeightLoader::from_host_bytes_on_engine(Arc::clone(&eng), bad_len).is_err());
+
+    // 3. Missing required tensor fails loudly instead of silently fabricating synthetic weights
+    let empty_loader =
+        WeightLoader::from_host_bytes_on_engine(Arc::clone(&eng), BTreeMap::new()).unwrap();
+    assert!(empty_loader.tensor_dtype("missing", [4], DType::F32).is_err());
+
+    // 4. Shape / dtype mismatch against map metadata fails loudly
+    let mut mismatch = BTreeMap::new();
+    mismatch.insert(
+        "p".to_owned(),
+        (
+            encode_f32_to_bytes(&[1.0, 2.0, 3.0, 4.0], DType::F32).unwrap(),
+            DimVec::from_slice(&[2, 2]).unwrap(),
+            DType::F32,
+        ),
+    );
+    let m_loader = WeightLoader::from_host_bytes_on_engine(Arc::clone(&eng), mismatch).unwrap();
+    assert!(m_loader.tensor_dtype("p", [4], DType::F32).is_err());
+    assert!(m_loader.tensor_dtype("p", [2, 2], DType::Bf16).is_err());
+}

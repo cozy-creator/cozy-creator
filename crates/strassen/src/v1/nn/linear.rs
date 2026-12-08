@@ -9,7 +9,7 @@
 
 use crate::v1::ctx::StepCtx;
 use crate::v1::nn::norm::{LayerNorm, RMSNorm};
-use crate::v1::nn::ops::{contiguous, gelu_tanh, silu, swiglu};
+use crate::v1::nn::ops::{contiguous, gelu_tanh, silu, situ, swiglu};
 #[cfg(feature = "cuda")]
 use crate::v1::tensor::DType;
 use crate::v1::tensor::Tensor;
@@ -46,6 +46,10 @@ pub enum LinearPrologue<'a> {
     SwiGlu {
         gate_first: bool,
     },
+    /// Gated SiTU (`(4 * tanh(g/4) * sig(g)) * (25 * tanh(u/25))`) over packed `[..., 2 * K]`
+    /// laid out as `[up | gate]` (`up = x[..., :K]`, `gate = x[..., K:]`), matching
+    /// `CozyInt8Prologue::ACT_SITU`.
+    SiTU,
     GeluTanh,
     Silu,
 }
@@ -147,9 +151,14 @@ impl Linear {
             )));
         }
         let expected_in = match prologue {
-            LinearPrologue::SwiGlu { .. } => self.in_features.checked_mul(2).ok_or_else(|| {
-                Error::Config(format!("Linear {:?} SwiGLU in_features overflow", self.name()))
-            })?,
+            LinearPrologue::SwiGlu { .. } | LinearPrologue::SiTU => {
+                self.in_features.checked_mul(2).ok_or_else(|| {
+                    Error::Config(format!(
+                        "Linear {:?} gated prologue in_features overflow",
+                        self.name()
+                    ))
+                })?
+            }
             _ => self.in_features,
         };
         let actual_in = x.dim(-1)?;
@@ -286,8 +295,8 @@ impl Linear {
         ctx.scope(|s| {
             // Check whether prologue can be fused directly inside `CozyInt8Prologue` (INT8/FP8)
             // or must be materialized first as a BF16 scratch activation.
-            // Note: `CozyInt8Prologue::ACT_SITU` is MOSS-Image's gated 2*K SiTU, NOT plain SiLU,
-            // so `LinearPrologue::Silu` always materializes cleanly via `nn::silu`.
+            // Note: `CozyInt8Prologue::ACT_SITU` is MOSS-Image's gated 2*K SiTU (`LinearPrologue::SiTU`),
+            // NOT plain SiLU, so `LinearPrologue::Silu` always materializes cleanly via `nn::silu`.
             let can_fuse_quant_prologue = matches!(
                 effective_lane,
                 QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise
@@ -297,6 +306,7 @@ impl Linear {
                     | LinearPrologue::AdaLnLayerNorm { .. }
                     | LinearPrologue::AdaLnRmsNorm { weight: None, .. }
                     | LinearPrologue::GeluTanh
+                    | LinearPrologue::SiTU
             );
 
             let (x_for_gemm, quant_prologue_opt): (Tensor, Option<CozyInt8Prologue>) =
@@ -310,7 +320,8 @@ impl Linear {
                 };
 
             let x_va = cuda.resolve_va(&x_for_gemm)?;
-            let x_view = TensorView::new(x_va, x_for_gemm.dtype(), vec![m, k])?;
+            let x_cols = x_for_gemm.dim(-1)?;
+            let x_view = TensorView::new(x_va, x_for_gemm.dtype(), vec![m, x_cols])?;
 
             match effective_lane {
                 QuantLane::Int8ConvRot => {
@@ -545,6 +556,7 @@ fn apply_prologue_tensor(
             Ok(normed)
         }
         LinearPrologue::SwiGlu { gate_first } => swiglu(ctx, x, gate_first),
+        LinearPrologue::SiTU => situ(ctx, x, false),
         LinearPrologue::GeluTanh => gelu_tanh(ctx, x),
         LinearPrologue::Silu => silu(ctx, x),
     }
@@ -693,6 +705,10 @@ fn build_cozy_int8_prologue(
         }
         LinearPrologue::GeluTanh => Ok(Some(CozyInt8Prologue {
             activation: CozyInt8Prologue::ACT_GELU_TANH,
+            ..CozyInt8Prologue::default()
+        })),
+        LinearPrologue::SiTU => Ok(Some(CozyInt8Prologue {
+            activation: CozyInt8Prologue::ACT_SITU,
             ..CozyInt8Prologue::default()
         })),
         _ => Ok(None),
