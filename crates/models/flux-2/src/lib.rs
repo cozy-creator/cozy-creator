@@ -632,23 +632,32 @@ impl Flux2SingleBlock {
                     eps: NORM_EPS,
                 },
             )?;
-            let mut q = qkv_mlp.narrow(1, 0, d)?.contiguous(s)?.view([1, seq, h, hd])?;
-            let mut k = qkv_mlp.narrow(1, d, d)?.contiguous(s)?.view([1, seq, h, hd])?;
-            let v = qkv_mlp.narrow(1, 2 * d, d)?.contiguous(s)?.view([1, seq, h, hd])?;
-            rope.apply_qk_in_place(s, &mut q, &mut k, Some(&self.norm_q), Some(&self.norm_k))?;
-            let attn_out = self
-                .attn
-                .forward(
-                    s,
-                    &q,
-                    &k,
-                    &v,
-                    AttnSpec::new()
-                        .with_layer(layer_idx)
-                        .with_step(step_idx)
-                        .with_total_steps(total_steps),
-                )?
-                .view([seq, d])?;
+            let attn_out = s.scoped_out([seq, d], DType::Bf16, |in_s, out| {
+                let mut q = qkv_mlp.narrow(1, 0, d)?.contiguous(in_s)?.view([1, seq, h, hd])?;
+                let mut k = qkv_mlp.narrow(1, d, d)?.contiguous(in_s)?.view([1, seq, h, hd])?;
+                let v = qkv_mlp.narrow(1, 2 * d, d)?.contiguous(in_s)?.view([1, seq, h, hd])?;
+                rope.apply_qk_in_place(
+                    in_s,
+                    &mut q,
+                    &mut k,
+                    Some(&self.norm_q),
+                    Some(&self.norm_k),
+                )?;
+                let attn = self
+                    .attn
+                    .forward(
+                        in_s,
+                        &q,
+                        &k,
+                        &v,
+                        AttnSpec::new()
+                            .with_layer(layer_idx)
+                            .with_step(step_idx)
+                            .with_total_steps(total_steps),
+                    )?
+                    .view([seq, d])?;
+                nn::copy_into(in_s, &attn, out)
+            })?;
             let mlp_act = nn::swiglu(s, &qkv_mlp.narrow(1, 3 * d, 2 * ff)?, true)?;
             let concat = Tensor::cat(s, &[&attn_out, &mlp_act], 1)?;
             let out = self.to_out.forward(s, &concat)?;
@@ -1698,8 +1707,13 @@ mod tests {
         }
 
         let engine = Engine::cpu(SmArch::Sm89);
+        let loader_i8 = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Int8ConvRot, 42);
+        let tf_i8 = Flux2Transformer::load(cfg.clone(), &loader_i8).unwrap();
+        assert_eq!(tf_i8.manifest.dominant_lane(), QuantLane::Int8ConvRot);
+
         let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 42);
         let tf = Flux2Transformer::load(cfg.clone(), &loader).unwrap();
+        assert_eq!(tf.manifest.dominant_lane(), QuantLane::Bf16);
         let mut pipe = Flux2Pipeline::new(engine, tf, false);
         assert_eq!(pipe.family(), ModelFamily::Flux2);
         assert!(pipe.supports_task(TaskKind::TextToImage));

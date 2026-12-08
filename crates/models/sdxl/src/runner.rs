@@ -373,10 +373,13 @@ pub mod gpu {
             }
             if !cancelled && (!config.skip_vae || config.out_image.is_some()) {
                 on_decode_start()?;
-                // Drop UNet state and reclaim driver room before VAE decode so 6 GiB GPUs stay < 6 GiB.
+                // Drop UNet state (including its StepCtx scratch slab), clear all UNet weight
+                // regions/graphs on the Engine, and reclaim driver room before VAE decode so
+                // 6 GiB GPUs stay strictly < 6 GiB.
                 self.engine.sync_compute().map_err(|e| SdxlError::Cuda(e.to_string()))?;
                 self.engine.sync_copy().map_err(|e| SdxlError::Cuda(e.to_string()))?;
                 self.loaded = None;
+                self.engine.clear_weight_regions();
                 self.engine.reclaim_driver_room();
 
                 let vae_decoder = if let Some(vck) = vae_checkpoint {

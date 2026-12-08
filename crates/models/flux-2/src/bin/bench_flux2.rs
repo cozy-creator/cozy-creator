@@ -57,7 +57,7 @@ struct Cli {
     #[arg(long, default_value_t = 42)]
     seed: u64,
     /// Disable VMM streaming residency and allocate weights with direct device buffers.
-    #[arg(long = "no-vmm")]
+    #[arg(long = "no-vmm", alias = "no-varena")]
     no_vmm: bool,
     /// Disable per-block CUDA Graph capture/replay.
     #[arg(long = "no-graphs")]

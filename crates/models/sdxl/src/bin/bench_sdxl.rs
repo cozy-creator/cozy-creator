@@ -76,7 +76,7 @@ struct Cli {
     #[arg(long = "vram-gib")]
     vram_gib: Option<f64>,
     /// Disable VMM streaming residency and use direct device buffers.
-    #[arg(long = "no-vmm")]
+    #[arg(long = "no-vmm", alias = "no-varena")]
     no_vmm: bool,
     /// Disable per-stage CUDA Graph capture/replay.
     #[arg(long = "no-graphs")]

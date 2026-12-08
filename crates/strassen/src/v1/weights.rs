@@ -293,6 +293,10 @@ impl CheckpointSpec {
     }
 }
 
+fn default_bf16_lane() -> QuantLane {
+    QuantLane::Bf16
+}
+
 /// One declared weight entry emitted by [`WeightLoader`] (Single Source of Truth).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectedWeight {
@@ -305,6 +309,8 @@ pub struct ExpectedWeight {
     pub sub_phase: Option<String>,
     pub logical_bytes: u64,
     pub lora_target: Option<String>,
+    #[serde(default = "default_bf16_lane")]
+    pub lane: QuantLane,
 }
 
 /// One logical weight group (either pinned shared or one streamed block) emitted by
@@ -374,6 +380,26 @@ impl WeightManifest {
     /// Total logical bytes across every declared weight.
     pub fn total_logical_bytes(&self) -> u64 {
         self.weights.iter().map(|w| w.logical_bytes).sum()
+    }
+
+    /// Dominant execution [`QuantLane`] across quantizable weights (by logical byte share),
+    /// defaulting to [`QuantLane::Bf16`] when no quantized lane is active.
+    pub fn dominant_lane(&self) -> QuantLane {
+        let mut counts: BTreeMap<QuantLane, u64> = BTreeMap::new();
+        for w in &self.weights {
+            if !w.quantizable {
+                continue;
+            }
+            *counts.entry(w.lane).or_insert(0) = counts
+                .get(&w.lane)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(w.logical_bytes);
+        }
+        counts
+            .into_iter()
+            .max_by_key(|&(_, bytes)| bytes)
+            .map_or(QuantLane::Bf16, |(lane, _)| lane)
     }
 }
 
@@ -1043,6 +1069,7 @@ impl WeightLoader {
             sub_phase: sub_phase_name.clone(),
             logical_bytes,
             lora_target,
+            lane,
         });
 
         if let (Some(engine), Some(bytes)) = (&st.engine, &host_data) {
@@ -1849,9 +1876,14 @@ fn build_cuda_region_layout(
                 Body::Encoded { parts: enc_parts, .. } => {
                     if e.lane == QuantLane::Bf16 {
                         let off = align_up_256(cursor);
+                        let (role, stored_dtype) = if e.dtype == DType::F32 {
+                            ("convert_f32".to_owned(), "f32".to_owned())
+                        } else {
+                            ("decoded_bf16".to_owned(), "bf16".to_owned())
+                        };
                         parts.push(BoundPart {
-                            role: "decoded_bf16".to_owned(),
-                            dtype: "bf16".to_owned(),
+                            role,
+                            dtype: stored_dtype,
                             shape: shape_u64.clone(),
                             region_offset: off,
                             length: e.logical_bytes,

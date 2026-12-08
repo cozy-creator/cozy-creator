@@ -531,7 +531,7 @@ impl VaeDecoderModel {
 pub mod gpu {
     //! Live GPU `AutoencoderKL` / `AutoencoderKLFlux2` Conv2d VAE decoder on `strassen::v1`.
 
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     use serde::{Deserialize, Serialize};
@@ -566,6 +566,7 @@ pub mod gpu {
     pub struct AutoencoderKlGpuDecoder {
         pub model: VaeDecoderModel,
         engine: Arc<Engine>,
+        ctx: Mutex<StepCtx>,
         decoder: VaeDecoder,
         bn_mean_f32: Option<Vec<f32>>,
         bn_var_f32: Option<Vec<f32>>,
@@ -606,10 +607,13 @@ pub mod gpu {
             .map_err(|e| SdxlError::Weights(e.to_string()))?;
             let decoder = VaeDecoder::load(config.clone(), &loader)
                 .map_err(|e| SdxlError::Cuda(e.to_string()))?;
+            let ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)
+                .map_err(|e| SdxlError::Cuda(e.to_string()))?;
             let total_bytes = decoder.manifest.total_logical_bytes();
             Ok(Self {
                 model: VaeDecoderModel::new(config),
                 engine,
+                ctx: Mutex::new(ctx),
                 decoder,
                 bn_mean_f32,
                 bn_var_f32,
@@ -625,6 +629,8 @@ pub mod gpu {
             let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, seed);
             let decoder = VaeDecoder::load(config.clone(), &loader)
                 .map_err(|e| SdxlError::Cuda(e.to_string()))?;
+            let ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)
+                .map_err(|e| SdxlError::Cuda(e.to_string()))?;
             let packed = config.packed_latent_channels() as usize;
             let (bn_mean_f32, bn_var_f32) = if config.has_batch_norm {
                 (Some(vec![0.0f32; packed]), Some(vec![1.0f32; packed]))
@@ -635,6 +641,7 @@ pub mod gpu {
             Ok(Self {
                 model: VaeDecoderModel::new(config),
                 engine,
+                ctx: Mutex::new(ctx),
                 decoder,
                 bn_mean_f32,
                 bn_var_f32,
@@ -693,8 +700,7 @@ pub mod gpu {
                 (latent_f32.to_vec(), true)
             };
 
-            let ctx = StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024 * 1024)
-                .map_err(|e| SdxlError::Cuda(e.to_string()))?;
+            let ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
             ctx.begin_step();
             let z = ctx
                 .from_host_f32_as_bf16(&nchw_f32, [1, z_ch, h_lat, w_lat])

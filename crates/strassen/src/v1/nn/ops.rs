@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use crate::v1::ctx::StepCtx;
-use crate::v1::tensor::{DType, DimVec, Layout, Tensor, normalize_axis};
+use crate::v1::tensor::{DType, DimVec, Layout, StorageRef, Tensor, normalize_axis};
 use crate::{Error, Result};
 
 /// Gate transfer function applied by [`gate_residual_in_place_with_mode`].
@@ -1283,7 +1283,75 @@ pub(crate) fn replace_last_dim(shape: &[usize], new_last: usize) -> Result<DimVe
     Ok(dv)
 }
 
-/// Copy `src` into destination tensor `dst` (same shape and dtype, CUDA Graph capture safe).
+fn gather_contiguous_bytes_from_slice(src: &Tensor, buf: &[u8]) -> Result<Vec<u8>> {
+    let eb = src.dtype().byte_size();
+    let byte_len = src.byte_len();
+    let base = src.view_byte_offset();
+    if src.is_contiguous() {
+        let end = base
+            .checked_add(byte_len)
+            .ok_or_else(|| Error::Config("host tensor byte slice overflow".into()))?;
+        return buf
+            .get(base..end)
+            .map(|s| s.to_vec())
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "host tensor slice [{base}..{end}) out of bounds for {} B buffer",
+                    buf.len()
+                ))
+            });
+    }
+    let shape = src.shape();
+    let strides = src.strides();
+    let numel = src.numel();
+    let mut out = Vec::with_capacity(byte_len);
+    let mut coords = vec![0usize; shape.len()];
+    for _ in 0..numel {
+        let mut elem_off = 0usize;
+        for ax in 0..shape.len() {
+            elem_off += coords[ax] * strides[ax];
+        }
+        let off = base + elem_off * eb;
+        let end = off + eb;
+        let slice = buf.get(off..end).ok_or_else(|| {
+            Error::Config(format!(
+                "strided host tensor element [{off}..{end}) out of bounds for {} B buffer",
+                buf.len()
+            ))
+        })?;
+        out.extend_from_slice(slice);
+        for ax in (0..shape.len()).rev() {
+            coords[ax] += 1;
+            if coords[ax] < shape[ax] {
+                break;
+            }
+            coords[ax] = 0;
+        }
+    }
+    Ok(out)
+}
+
+fn extract_host_contiguous_bytes(src: &Tensor) -> Result<Option<Vec<u8>>> {
+    match src.storage() {
+        StorageRef::Host(buf) => Ok(Some(gather_contiguous_bytes_from_slice(src, buf)?)),
+        StorageRef::Persistent(handle) => {
+            if let Some(cpu_buf) = handle.cpu_buf() {
+                let guard = cpu_buf.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(Some(gather_contiguous_bytes_from_slice(src, &guard)?))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Copy `src` into destination tensor `dst` (same shape and dtype).
+///
+/// - Device-to-device copies use async `cuMemcpyDtoDAsync` (`src_va == dst_va` is a no-op),
+///   which is bit-exact for all dtypes and 100% CUDA Graph capture safe.
+/// - Host-backed `src` (`Tensor::from_host_*` or CPU `Persistent`) copying into a CUDA `dst`
+///   uploads synchronously via `StepCtx` when not capturing (and fails loudly if capturing).
 pub fn copy_into(ctx: &StepCtx, src: &Tensor, dst: &mut Tensor) -> Result<()> {
     src.validate_live()?;
     dst.validate_live()?;
@@ -1307,24 +1375,40 @@ pub fn copy_into(ctx: &StepCtx, src: &Tensor, dst: &mut Tensor) -> Result<()> {
                 "CUDA nn::copy_into requires contiguous destination tensor".into(),
             ));
         }
+        if let Some(host_bytes) = extract_host_contiguous_bytes(src)? {
+            return ctx.upload_bytes_into(dst, &host_bytes);
+        }
         let src_c = contiguous(ctx, src)?;
         let cuda = ctx.engine().cuda_inner()?;
         let src_va = cuda.resolve_va(&src_c)?;
         let dst_va = cuda.resolve_va(dst)?;
-        if src_c.dtype() == DType::Bf16
-            && let Some(conv_ops) = cuda.conv_vae_ops()
-        {
-            return conv_ops.scale_bf16(src_va, dst_va, 1.0, src_c.numel(), cuda.compute_stream());
+        if src_va == dst_va {
+            return Ok(());
         }
         return cuda.dtod_async(dst_va, src_va, src_c.byte_len());
     }
 
+    if dst.is_contiguous()
+        && let Some(host_bytes) = extract_host_contiguous_bytes(src)?
+        && matches!(dst.storage(), StorageRef::Persistent(_) | StorageRef::Scratch { .. })
+    {
+        if matches!(src.storage(), StorageRef::Host(_)) {
+            return ctx.upload_bytes_into(dst, &host_bytes);
+        }
+        return ctx.engine().upload_into_tensor_bytes(dst, &host_bytes);
+    }
+    if matches!(src.storage(), StorageRef::Host(_)) && ctx.is_capturing() {
+        return Err(Error::Schedule(
+            "nn::copy_into cannot upload a Host tensor during graph capture; upload before capture"
+                .into(),
+        ));
+    }
     let vals = ctx.engine().read_tensor_f32_cpu(src)?;
     ctx.engine().write_tensor_f32_cpu(dst, &vals)
 }
 
-/// Broadcast-add per-channel `[B, C]` `bias` into 4D NCHW `[B, C, H, W]` tensor `x` in-place
-/// (used by SDXL / UNet ResNet `time_emb_proj` addition).
+/// Broadcast-add per-channel `[B, C]` (or `[B, C, 1, 1]`) `bias` into 4D NCHW `[B, C, H, W]`
+/// tensor `x` in-place (used by SDXL / UNet ResNet `time_emb_proj` addition).
 pub fn broadcast_channel_add_in_place(ctx: &StepCtx, x: &mut Tensor, bias: &Tensor) -> Result<()> {
     x.validate_live()?;
     bias.validate_live()?;
@@ -1335,9 +1419,11 @@ pub fn broadcast_channel_add_in_place(ctx: &StepCtx, x: &mut Tensor, bias: &Tens
         )));
     }
     let (batch, channels, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
-    if bias.numel() != batch * channels || x.dtype() != bias.dtype() {
+    let valid_bias_shape =
+        bias.shape() == [batch, channels] || bias.shape() == [batch, channels, 1, 1];
+    if !valid_bias_shape || x.dtype() != bias.dtype() {
         return Err(Error::Config(format!(
-            "nn::broadcast_channel_add_in_place mismatch: x={:?} ({}), bias={:?} ({})",
+            "nn::broadcast_channel_add_in_place mismatch: x={:?} ({}), bias={:?} ({}); expected bias shape [{batch}, {channels}] or [{batch}, {channels}, 1, 1]",
             x.shape(),
             x.dtype(),
             bias.shape(),

@@ -550,15 +550,7 @@ pub mod gpu {
                 .estimate_activation_bytes(1, img_tokens + txt_tokens);
             let loader = loader.with_vram_budget(engine.vram_budget_bytes(), act_est);
             let transformer = Flux2Transformer::load(model_cfg.clone(), &loader)?;
-            let weight_lane = if synthetic {
-                synth_lane
-            } else {
-                match config.weight_lane {
-                    BenchWeightLane::Bf16 => QuantLane::Bf16,
-                    BenchWeightLane::Int8 => QuantLane::Int8ConvRot,
-                    BenchWeightLane::Auto => QuantLane::Bf16,
-                }
-            };
+            let weight_lane = transformer.manifest.dominant_lane();
 
             let ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?
                 .with_quant_policy(match config.weight_lane {

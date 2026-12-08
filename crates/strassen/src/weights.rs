@@ -978,11 +978,13 @@ pub mod varena_bind {
                     .and_then(|c| c.tensors.iter().find(|t| t.key == tensor.key))
                     .map(|t| t.dtype.name())
                     .unwrap_or("BF16");
-                let bytes = match single_role {
-                    "convert_bf16" => convert_raw_to_bf16(src_dtype, &raw)?,
-                    "convert_f32" => convert_raw_to_f32(src_dtype, &raw)?,
-                    _ => raw,
-                };
+                let bytes = super::convert_packed_tensor_bytes(
+                    single_role,
+                    src_dtype,
+                    raw,
+                    tensor.parts[0].length,
+                    &tensor.key,
+                )?;
                 let off = primary_part_offset(tensor)?;
                 let end = off.checked_add(bytes.len()).ok_or_else(|| {
                     Error::Weights(format!("tensor {:?} decoded offset overflow", tensor.key))
@@ -1031,81 +1033,6 @@ pub mod varena_bind {
             PackedHostRegion::Pageable(Arc::new(vec_opt.expect("pageable fallback")))
         };
         Ok((region, disk_bytes_read))
-    }
-
-    fn f16_to_f32(bits: u16) -> f32 {
-        let sign = u32::from((bits >> 15) & 1);
-        let exp = u32::from((bits >> 10) & 0x1f);
-        let frac = u32::from(bits & 0x3ff);
-        let f32_bits = if exp == 0 {
-            if frac == 0 {
-                sign << 31
-            } else {
-                let mut e = -14i32;
-                let mut f = frac;
-                while (f & 0x400) == 0 {
-                    f <<= 1;
-                    e -= 1;
-                }
-                f &= 0x3ff;
-                (sign << 31) | (((e + 127) as u32) << 23) | (f << 13)
-            }
-        } else if exp == 31 {
-            (sign << 31) | (0xff << 23) | (frac << 13)
-        } else {
-            (sign << 31) | ((exp + 112) << 23) | (frac << 13)
-        };
-        f32::from_bits(f32_bits)
-    }
-
-    fn convert_raw_to_bf16(src_dtype: &str, raw: &[u8]) -> Result<Vec<u8>> {
-        match src_dtype.to_ascii_uppercase().as_str() {
-            "BF16" => Ok(raw.to_vec()),
-            "F16" | "FP16" => {
-                let mut out = Vec::with_capacity(raw.len());
-                for &c in raw.as_chunks::<2>().0 {
-                    let v = f16_to_f32(u16::from_le_bytes(c));
-                    out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-                }
-                Ok(out)
-            }
-            "F32" | "FP32" => {
-                let mut out = Vec::with_capacity(raw.len() / 2);
-                for &c in raw.as_chunks::<4>().0 {
-                    let v = f32::from_le_bytes(c);
-                    out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-                }
-                Ok(out)
-            }
-            other => Err(Error::Weights(format!(
-                "unsupported checkpoint weight dtype {other:?} for BF16 conversion"
-            ))),
-        }
-    }
-
-    fn convert_raw_to_f32(src_dtype: &str, raw: &[u8]) -> Result<Vec<u8>> {
-        match src_dtype.to_ascii_uppercase().as_str() {
-            "F32" | "FP32" => Ok(raw.to_vec()),
-            "BF16" => {
-                let mut out = Vec::with_capacity(raw.len() * 2);
-                for &c in raw.as_chunks::<2>().0 {
-                    let v = crate::scheduler::bf16_bits_to_f32(u16::from_le_bytes(c));
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                Ok(out)
-            }
-            "F16" | "FP16" => {
-                let mut out = Vec::with_capacity(raw.len() * 2);
-                for &c in raw.as_chunks::<2>().0 {
-                    let v = f16_to_f32(u16::from_le_bytes(c));
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                Ok(out)
-            }
-            other => Err(Error::Weights(format!(
-                "unsupported checkpoint weight dtype {other:?} for F32 conversion"
-            ))),
-        }
     }
 
     type SyntheticPinnedPlan = (Arc<PinnedHostBuf>, Vec<(usize, Arc<PinnedHostBuf>)>);
@@ -1250,6 +1177,150 @@ pub mod varena_bind {
             self.upload.is_ahead_enabled()
         }
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1);
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let frac = u32::from(bits & 0x3ff);
+    let f32_bits = if exp == 0 {
+        if frac == 0 {
+            sign << 31
+        } else {
+            let mut e = -14i32;
+            let mut f = frac;
+            while (f & 0x400) == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            f &= 0x3ff;
+            (sign << 31) | (((e + 127) as u32) << 23) | (f << 13)
+        }
+    } else if exp == 31 {
+        (sign << 31) | (0xff << 23) | (frac << 13)
+    } else {
+        (sign << 31) | ((exp + 112) << 23) | (frac << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+#[allow(dead_code)]
+pub(crate) fn convert_raw_to_bf16(src_dtype: &str, raw: Vec<u8>) -> Result<Vec<u8>> {
+    match src_dtype.to_ascii_uppercase().as_str() {
+        "BF16" => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(Error::Weights(format!(
+                    "BF16 checkpoint tensor byte length {} is not a multiple of 2",
+                    raw.len()
+                )));
+            }
+            Ok(raw)
+        }
+        "F16" | "FP16" => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(Error::Weights(format!(
+                    "F16 checkpoint tensor byte length {} is not a multiple of 2",
+                    raw.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(raw.len());
+            for &c in raw.as_chunks::<2>().0 {
+                let v = f16_to_f32(u16::from_le_bytes(c));
+                out.extend_from_slice(&crate::scheduler::f32_to_bf16_bits(v).to_le_bytes());
+            }
+            Ok(out)
+        }
+        "F32" | "FP32" => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(Error::Weights(format!(
+                    "F32 checkpoint tensor byte length {} is not a multiple of 4",
+                    raw.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(raw.len() / 2);
+            for &c in raw.as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(c);
+                out.extend_from_slice(&crate::scheduler::f32_to_bf16_bits(v).to_le_bytes());
+            }
+            Ok(out)
+        }
+        other => Err(Error::Weights(format!(
+            "unsupported checkpoint weight dtype {other:?} for BF16 conversion"
+        ))),
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn convert_raw_to_f32(src_dtype: &str, raw: Vec<u8>) -> Result<Vec<u8>> {
+    match src_dtype.to_ascii_uppercase().as_str() {
+        "F32" | "FP32" => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(Error::Weights(format!(
+                    "F32 checkpoint tensor byte length {} is not a multiple of 4",
+                    raw.len()
+                )));
+            }
+            Ok(raw)
+        }
+        "BF16" => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(Error::Weights(format!(
+                    "BF16 checkpoint tensor byte length {} is not a multiple of 2",
+                    raw.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(raw.len() * 2);
+            for &c in raw.as_chunks::<2>().0 {
+                let v = crate::scheduler::bf16_bits_to_f32(u16::from_le_bytes(c));
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        "F16" | "FP16" => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(Error::Weights(format!(
+                    "F16 checkpoint tensor byte length {} is not a multiple of 2",
+                    raw.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(raw.len() * 2);
+            for &c in raw.as_chunks::<2>().0 {
+                let v = f16_to_f32(u16::from_le_bytes(c));
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        other => Err(Error::Weights(format!(
+            "unsupported checkpoint weight dtype {other:?} for F32 conversion"
+        ))),
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn convert_packed_tensor_bytes(
+    role: &str,
+    src_dtype: &str,
+    raw: Vec<u8>,
+    expected_part_len: u64,
+    tensor_key: &str,
+) -> Result<Vec<u8>> {
+    let bytes = match role {
+        "decoded_bf16" | "convert_bf16" => convert_raw_to_bf16(src_dtype, raw)?,
+        "convert_f32" => convert_raw_to_f32(src_dtype, raw)?,
+        other => {
+            return Err(Error::Weights(format!(
+                "unsupported packed conversion role {other:?} for tensor {tensor_key:?}"
+            )));
+        }
+    };
+    if bytes.len() as u64 != expected_part_len {
+        return Err(Error::Weights(format!(
+            "tensor {tensor_key:?} converted byte length {} != planned part length {expected_part_len} (role={role:?}, src_dtype={src_dtype:?})",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -1591,5 +1662,64 @@ mod tests {
         let bad = Header::new(header.chunks.clone(), None, vec![comp], Metadata::new()).unwrap();
         let err = CheckpointResolver::resolve(&bad, &model).unwrap_err();
         assert!(err.to_string().contains("scale_2"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn packed_tensor_conversion_handles_decoded_bf16_validates_alignment_and_exact_length() {
+        // 1. decoded_bf16 with F32 source converts cleanly to BF16 (2 elems -> 4 bytes)
+        let f32_raw: Vec<u8> = [1.0f32, -2.5f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let bf16_from_f32 =
+            convert_packed_tensor_bytes("decoded_bf16", "F32", f32_raw.clone(), 4, "w.f32").unwrap();
+        assert_eq!(bf16_from_f32.len(), 4);
+        assert_eq!(
+            crate::scheduler::bf16_bits_to_f32(u16::from_le_bytes([bf16_from_f32[0], bf16_from_f32[1]])),
+            1.0
+        );
+        assert_eq!(
+            crate::scheduler::bf16_bits_to_f32(u16::from_le_bytes([bf16_from_f32[2], bf16_from_f32[3]])),
+            -2.5
+        );
+
+        // 2. decoded_bf16 with F16 source converts cleanly to BF16
+        let f16_raw: Vec<u8> = [0x3c00u16, 0xbc00u16]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let bf16_from_f16 =
+            convert_packed_tensor_bytes("decoded_bf16", "F16", f16_raw.clone(), 4, "w.f16").unwrap();
+        assert_eq!(
+            crate::scheduler::bf16_bits_to_f32(u16::from_le_bytes([bf16_from_f16[0], bf16_from_f16[1]])),
+            1.0
+        );
+        assert_eq!(
+            crate::scheduler::bf16_bits_to_f32(u16::from_le_bytes([bf16_from_f16[2], bf16_from_f16[3]])),
+            -1.0
+        );
+
+        // 3. decoded_bf16 with BF16 source is zero-copy passthrough
+        let bf16_pass =
+            convert_packed_tensor_bytes("decoded_bf16", "BF16", bf16_from_f32.clone(), 4, "w.bf16")
+                .unwrap();
+        assert_eq!(bf16_pass, bf16_from_f32);
+
+        // 4. convert_f32 with F16 and BF16 sources
+        let f32_from_f16 =
+            convert_packed_tensor_bytes("convert_f32", "F16", f16_raw, 8, "bn.f16").unwrap();
+        assert_eq!(f32::from_le_bytes(f32_from_f16[0..4].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(f32_from_f16[4..8].try_into().unwrap()), -1.0);
+
+        // 5. Reject unaligned remainder bytes instead of silently dropping them
+        assert!(convert_packed_tensor_bytes("convert_bf16", "F16", vec![0u8; 3], 2, "odd.f16").is_err());
+        assert!(convert_packed_tensor_bytes("convert_bf16", "F32", vec![0u8; 6], 2, "odd.f32").is_err());
+        assert!(convert_packed_tensor_bytes("convert_f32", "BF16", vec![0u8; 3], 4, "odd.bf16").is_err());
+        assert!(convert_packed_tensor_bytes("convert_f32", "F32", vec![0u8; 5], 4, "odd.f32").is_err());
+
+        // 6. Reject length mismatch against planned part.length (never clobber adjacent tensor)
+        let err = convert_packed_tensor_bytes("decoded_bf16", "F32", f32_raw, 8, "w.mismatch")
+            .unwrap_err();
+        assert!(err.to_string().contains("planned part length"), "unexpected error: {err}");
     }
 }

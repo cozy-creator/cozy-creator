@@ -1520,6 +1520,9 @@ mod tests {
         let karras = build_sdxl_schedule(&SdxlSchedulerConfig::sdxl_karras(), 20);
         assert_eq!((karras.timesteps.len(), karras.sigmas.len()), (20, 21));
         assert_eq!(*karras.sigmas.last().unwrap(), 0.0);
+        for w in karras.sigmas.windows(2) {
+            assert!(w[0] > w[1]);
+        }
 
         let trailing = build_sdxl_schedule(
             &SdxlSchedulerConfig {
@@ -1534,7 +1537,8 @@ mod tests {
         let eps = [-0.4_f32, 0.8, 0.2, -0.6];
         let mut x: Vec<f32> = x0.iter().zip(eps.iter()).map(|(&a, &e)| a + (sched.sigmas[0] as f32) * e).collect();
         for w in sched.sigmas.windows(2) {
-            assert!(scale_model_input_factor(w[0]) > 0.0);
+            let factor = scale_model_input_factor(w[0]);
+            assert!(factor > 0.0 && factor <= 1.0);
             euler_discrete_step_f32(&mut x, &eps, w[0], w[1], PredictionType::Epsilon);
         }
         for i in 0..4 {
@@ -1577,8 +1581,12 @@ mod tests {
         let mut scanlines = Vec::new();
         ZlibDecoder::new(&png[41..41 + idat_len]).read_to_end(&mut scanlines).unwrap();
         assert_eq!(scanlines.len(), 2 * (1 + 2 * 3));
+        assert_eq!(scanlines[0], 0);
         assert_eq!(&scanlines[1..7], &rgb[0..6]);
+        assert_eq!(scanlines[7], 0);
         assert_eq!(&scanlines[8..14], &rgb[6..12]);
+        let iend_off = 41 + idat_len + 4;
+        assert_eq!(&png[iend_off + 4..iend_off + 8], b"IEND");
         let ppm = encode_ppm_rgb(&rgb, 2, 2).unwrap();
         assert!(ppm.starts_with(b"P6\n2 2\n255\n"));
         assert_eq!(ppm.len(), "P6\n2 2\n255\n".len() + 12);
