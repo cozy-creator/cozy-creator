@@ -9,6 +9,8 @@
 //!   (`patches/0001-ggml-cuda-external-device-memory.patch`).
 //! - [`allocator`]: `extern "C"` alloc/free/release callbacks bridging `ggml-cuda` into `varena`'s
 //!   unified GPU memory budget alongside diffusion pipelines.
+//! - [`hf_gguf`]: Zero-Python HuggingFace TensorFS `config` + tokenizer asset → GGUF KV
+//!   synthesizer (`Qwen3VL`, `Qwen3`, `Qwen3.5`, `Mistral3`, `Gemma4`).
 //! - [`loader`]: TensorFS `cozytensors` → in-memory GGUF metadata & tensor-fill bridge (never
 //!   writes a GGUF file to disk for the text LLM).
 //! - [`mmproj`]: Automatic zero-Python TensorFS → cached `mmproj` GGUF v3 synthesizer for
@@ -29,6 +31,7 @@ pub mod cli;
 pub mod engine;
 pub mod ffi;
 mod ffi_gen;
+pub mod hf_gguf;
 pub mod loader;
 pub mod mmproj;
 pub mod server;
