@@ -219,13 +219,233 @@ pub fn select_conv2d_backend(has_cudnn_conv2d: bool) -> Conv2dBackend {
     }
 }
 
+/// Snapshot of optional quantized/TMA/SVDQ/Conv8/RMS-RoPE kernel capabilities exported by
+/// the loaded per-SM sidecar library (xs-234 Slice 3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuantKernelCapabilities {
+    pub has_int8_convrot: bool,
+    pub has_int8_tma_gemm: bool,
+    pub has_int8_gemv: bool,
+    pub has_fp8_gemm: bool,
+    pub has_svdq: bool,
+    pub has_conv8: bool,
+    pub has_rotate_prologue: bool,
+    pub has_rms_rope: bool,
+}
+
+impl QuantKernelCapabilities {
+    /// Probe all optional quantized kernel capabilities from a live [`crate::cuda_ffi::StrassenKernelOps`].
+    #[cfg(feature = "cuda")]
+    pub fn from_ops(ops: &crate::cuda_ffi::StrassenKernelOps) -> Self {
+        Self {
+            has_int8_convrot: ops.has_int8_convrot(),
+            has_int8_tma_gemm: ops.has_int8_tma_gemm(),
+            has_int8_gemv: ops.has_int8_gemv(),
+            has_fp8_gemm: ops.has_fp8_gemm(),
+            has_svdq: ops.has_svdq(),
+            has_conv8: ops.has_conv8(),
+            has_rotate_prologue: ops.has_rotate_prologue(),
+            has_rms_rope: ops.has_rms_rope(),
+        }
+    }
+}
+
+/// Selected FP8 rowwise Tensor Core GEMM family exported by `strassen_fp8_gemm` (`gemm/gemm_fp8.cu`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fp8GemmFamily {
+    /// Hopper `sm_90a` WGMMA FP8 fast-accum GEMM (`cozy_int8::wgmma::fp8_gemm`).
+    Wgmma,
+    /// Datacenter Blackwell `sm_100a`/`sm_103a` `tcgen05` FP8 GEMM (`cozy_int8::tcgen05::fp8_gemm`, 2.5–2.9 PF).
+    Tcgen05,
+    /// Consumer Blackwell `sm_120a`/`sm_121a` TMA `mma.sync` FP8 GEMM (`cozy_int8::mma_sync::fp8_gemm`).
+    MmaSyncSm120,
+}
+
+/// Selected INT8 ConvRot linear backend for `linear_int8_best`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Int8GemmBackend {
+    /// Single-launch fused rotate + quantize + INT8 GEMV for low-batch decode (`M <= 4`, `strassen_int8_gemv`).
+    Gemv,
+    /// Hopper `sm_90a` WGMMA TMA INT8 GEMM (`strassen_int8_tma_gemm`).
+    TmaWgmma,
+    /// Datacenter Blackwell `sm_100a` `tcgen05` TMA INT8 GEMM (`strassen_int8_tma_gemm`).
+    TmaTcgen05,
+    /// SM80+ `mma.sync` INT8 GEMM (`cozy_int8_mma_sync_gemm` on `sm_80`/`sm_86`/`sm_89`/`sm_120`/`sm_121`
+    /// and fallback when TMA is unavailable).
+    MmaSyncSm80,
+}
+
+/// Select the zero-PyTorch FP8 rowwise GEMM family for `(arch, has_fp8_gemm)`.
+///
+/// Returns `None` on architectures without `gemm_fp8.cu` (`sm_80`/`sm_86`/`sm_89`) or when the
+/// loaded sidecar does not export `strassen_fp8_quantize` + `strassen_fp8_gemm` (e.g. Windows).
+pub fn select_fp8_gemm_family(arch: SmArch, has_fp8_gemm: bool) -> Option<Fp8GemmFamily> {
+    if !has_fp8_gemm {
+        return None;
+    }
+    match arch {
+        SmArch::Sm90 => Some(Fp8GemmFamily::Wgmma),
+        SmArch::Sm100 | SmArch::Sm103 => Some(Fp8GemmFamily::Tcgen05),
+        SmArch::Sm120 | SmArch::Sm121 => Some(Fp8GemmFamily::MmaSyncSm120),
+        SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89 => None,
+    }
+}
+
+/// Select the best INT8 ConvRot linear kernel for `(arch, m, k, has_prologue, same_io_dtype, caps)`:
+/// - Prefers one-launch `Gemv` when `1 <= m <= 4`, no fused prologue, matching I/O dtype, and the
+///   quantized rows fit in `rotate.cu`'s 48 KiB shared-memory budget (`m * k + m * 36 <= 49152`).
+/// - Prefers `TmaWgmma` on `sm_90` and `TmaTcgen05` on `sm_100` when `has_int8_tma_gemm` is true.
+/// - Prefers `MmaSyncSm80` (`gemm_sm80.cu`) on `sm_80`/`sm_86`/`sm_89`/`sm_120`/`sm_121` (and as
+///   fallback on `sm_90`/`sm_100` when TMA was not compiled).
+/// - Returns `None` on `sm_103` (B300 lacks INT8 tensor cores).
+pub fn select_int8_gemm_backend(
+    arch: SmArch,
+    m: usize,
+    k: usize,
+    has_prologue: bool,
+    same_io_dtype: bool,
+    caps: QuantKernelCapabilities,
+) -> Option<Int8GemmBackend> {
+    if matches!(arch, SmArch::Sm103) || m == 0 || k == 0 || k > 32_768 || !k.is_multiple_of(256) {
+        return None;
+    }
+    // `cozy_int8::gemv` fits when M <= 4 and `M * K + M * (kGemvWarps + 1) * sizeof(float) <= 48 KiB`.
+    let gemv_smem = m.saturating_mul(k).saturating_add(m.saturating_mul(36));
+    if caps.has_int8_gemv
+        && !has_prologue
+        && same_io_dtype
+        && m <= 4
+        && gemv_smem <= 48 * 1024
+    {
+        return Some(Int8GemmBackend::Gemv);
+    }
+    match arch {
+        SmArch::Sm90 if caps.has_int8_tma_gemm => Some(Int8GemmBackend::TmaWgmma),
+        SmArch::Sm100 if caps.has_int8_tma_gemm => Some(Int8GemmBackend::TmaTcgen05),
+        SmArch::Sm80
+        | SmArch::Sm86
+        | SmArch::Sm89
+        | SmArch::Sm90
+        | SmArch::Sm100
+        | SmArch::Sm120
+        | SmArch::Sm121
+            if caps.has_int8_convrot =>
+        {
+            Some(Int8GemmBackend::MmaSyncSm80)
+        }
+        _ => None,
+    }
+}
+
+/// Select the optimal linear backend for `(arch, lane, caps)` using full xs-234 Slice 3 capability probes.
+pub fn select_quant_linear_backend(
+    arch: SmArch,
+    lane: QuantLane,
+    caps: QuantKernelCapabilities,
+) -> LinearBackend {
+    match lane {
+        QuantLane::Int8ConvRot
+            if !matches!(arch, SmArch::Sm103)
+                && (caps.has_int8_tma_gemm || caps.has_int8_convrot) =>
+        {
+            LinearBackend::CozyInt8ConvRot
+        }
+        QuantLane::Fp8Rowwise | QuantLane::Fp8Tensorwise
+            if select_fp8_gemm_family(arch, caps.has_fp8_gemm).is_some() =>
+        {
+            LinearBackend::Fp8Rowwise
+        }
+        QuantLane::SvdqNvfp4 if arch.supports_blackwell_fp4() && caps.has_svdq => {
+            LinearBackend::SvdqNvfp4
+        }
+        _ => LinearBackend::CublasLtBf16,
+    }
+}
+
+/// Recommend the highest-throughput quantization lane for `(arch, caps)` across xs-234 Slice 3 kernels:
+/// - `sm_100`/`sm_103` (B200/B300): `Fp8Rowwise` (`tcgen05` 2.5–2.9 PF) when available, else `Bf16`.
+/// - `sm_90` (H100/H200): `Fp8Rowwise` (WGMMA FP8) when available, else `Int8ConvRot` (WGMMA TMA), else `Bf16`.
+/// - `sm_120`/`sm_121` (RTX 5090 / PRO 6000 / DGX Spark): `SvdqNvfp4` when available, else `Int8ConvRot`,
+///   else `Fp8Rowwise`, else `Bf16`.
+/// - `sm_80`/`sm_86`/`sm_89`: `Int8ConvRot` when available, else `Bf16`.
+pub fn recommended_quant_lane(arch: SmArch, caps: QuantKernelCapabilities) -> QuantLane {
+    match arch {
+        SmArch::Sm100 | SmArch::Sm103 => {
+            if caps.has_fp8_gemm {
+                QuantLane::Fp8Rowwise
+            } else {
+                QuantLane::Bf16
+            }
+        }
+        SmArch::Sm90 => {
+            if caps.has_fp8_gemm {
+                QuantLane::Fp8Rowwise
+            } else if caps.has_int8_tma_gemm {
+                QuantLane::Int8ConvRot
+            } else {
+                QuantLane::Bf16
+            }
+        }
+        SmArch::Sm120 | SmArch::Sm121 => {
+            if caps.has_svdq {
+                QuantLane::SvdqNvfp4
+            } else if caps.has_int8_convrot {
+                QuantLane::Int8ConvRot
+            } else if caps.has_fp8_gemm {
+                QuantLane::Fp8Rowwise
+            } else {
+                QuantLane::Bf16
+            }
+        }
+        SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89 => {
+            if caps.has_int8_convrot {
+                QuantLane::Int8ConvRot
+            } else {
+                QuantLane::Bf16
+            }
+        }
+    }
+}
+
+/// Select the preferred `conv/conv8.cu` tile config for `(arch, has_conv8)`.
+///
+/// - Config `2` (`128x128x128`, 4-stage, 132 KiB smem) on datacenter `sm_80`/`sm_90`/`sm_100`.
+/// - Config `0` (`128x128x128`, 3-stage, 99 KiB smem) on `sm_86`/`sm_89`/`sm_120`/`sm_121`.
+/// - `None` on `sm_103` (B300 lacks INT8 MMA) or when `has_conv8 == false`.
+pub fn select_conv8_config(arch: SmArch, has_conv8: bool) -> Option<i32> {
+    if !has_conv8 || matches!(arch, SmArch::Sm103) {
+        return None;
+    }
+    match arch {
+        SmArch::Sm80 | SmArch::Sm90 | SmArch::Sm100 => Some(2),
+        SmArch::Sm86 | SmArch::Sm89 | SmArch::Sm120 | SmArch::Sm121 => Some(0),
+        SmArch::Sm103 => None,
+    }
+}
+
+/// Whether `(n, k, r)` satisfies `cozy_svdq::fits(N, K, R)` (`gemm/svdq.h`).
+#[inline]
+pub const fn svdq_shape_fits(n: usize, k: usize, r: usize) -> bool {
+    n >= 128
+        && n.is_multiple_of(128)
+        && (n / 128) <= 65_535
+        && k > 0
+        && k.is_multiple_of(64)
+        && matches!(r, 32 | 64 | 128)
+}
+
 /// High-level GPU operator helpers over [`crate::tensor::TensorView`], [`crate::cuda_ffi::CublasLt`],
 /// and [`crate::cuda_ffi::StrassenKernelOps`].
 #[cfg(feature = "cuda")]
 pub mod gpu {
-    use crate::cuda_ffi::{CublasLt, DeviceBuf, StrassenKernelOps, StreamHandle};
+    use crate::cuda_ffi::{CozyInt8Prologue, CublasLt, DeviceBuf, StrassenKernelOps, StreamHandle};
     use crate::kernels::SmArch;
-    use crate::ops::{SdpaBackend, select_sdpa_backend};
+    use crate::ops::{
+        Fp8GemmFamily, Int8GemmBackend, QuantKernelCapabilities, SdpaBackend, select_conv8_config,
+        select_fp8_gemm_family, select_int8_gemm_backend, select_sdpa_backend, svdq_shape_fits,
+    };
     use crate::tensor::{DType, TensorView};
     use crate::{Error, Result};
 
@@ -703,6 +923,562 @@ pub mod gpu {
             stream,
         )
     }
+
+    fn is_half_dtype(dtype: DType) -> Result<bool> {
+        match dtype {
+            DType::Bf16 => Ok(false),
+            DType::Fp16 => Ok(true),
+            other => Err(Error::Config(format!(
+                "expected BF16 or FP16 tensor, got {other}"
+            ))),
+        }
+    }
+
+    /// Execute `SmArch`-aware FP8 E4M3 rowwise linear projection:
+    /// `out[m, n] = (fp8_quant(prologue(x))[m, k] @ w[n, k]^T) * scales[m] * w_scale[n] + bias[n]?`.
+    ///
+    /// Dispatches `sm_90a` WGMMA, `sm_100a`/`sm_103a` `tcgen05` (2.5–2.9 PF), or `sm_120a`/`sm_121a`
+    /// TMA `mma.sync` via `strassen_fp8_quantize` + `strassen_fp8_gemm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp8(
+        ops: &StrassenKernelOps,
+        arch: SmArch,
+        x: &TensorView,
+        q_act: &TensorView,
+        act_scales: &TensorView,
+        w: &TensorView,
+        w_scale: &TensorView,
+        bias: Option<&TensorView>,
+        out: &TensorView,
+        prologue: Option<&CozyInt8Prologue>,
+        sms: i32,
+        config: i32,
+        stream: StreamHandle,
+    ) -> Result<Fp8GemmFamily> {
+        let family = select_fp8_gemm_family(arch, ops.has_fp8_gemm()).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "linear_fp8 unavailable on {arch:?} (sidecar has_fp8_gemm={})",
+                ops.has_fp8_gemm()
+            ))
+        })?;
+        let x_half = is_half_dtype(x.dtype())?;
+        let out_half = is_half_dtype(out.dtype())?;
+        if !matches!(q_act.dtype(), DType::Fp8E4m3 | DType::U8)
+            || !matches!(w.dtype(), DType::Fp8E4m3 | DType::U8)
+        {
+            return Err(Error::Config(format!(
+                "linear_fp8 requires FP8 E4M3/U8 q_act and w (got q_act={}, w={})",
+                q_act.dtype(),
+                w.dtype()
+            )));
+        }
+        if act_scales.dtype() != DType::F32 || w_scale.dtype() != DType::F32 {
+            return Err(Error::Config(format!(
+                "linear_fp8 requires F32 scales (got act_scales={}, w_scale={})",
+                act_scales.dtype(),
+                w_scale.dtype()
+            )));
+        }
+        if x.dims().len() != 2 || w.dims().len() != 2 || out.dims().len() != 2 {
+            return Err(Error::Config(format!(
+                "linear_fp8 expects 2D x/w/out views (got x={:?}, w={:?}, out={:?})",
+                x.dims(),
+                w.dims(),
+                out.dims()
+            )));
+        }
+        let (m, k) = (x.dims()[0], x.dims()[1]);
+        let (n, wk) = (w.dims()[0], w.dims()[1]);
+        if wk != k
+            || out.dims() != [m, n]
+            || q_act.numel() < m * k
+            || act_scales.numel() < m
+            || w_scale.numel() < n
+            || k == 0
+            || !k.is_multiple_of(16)
+            || k > 32_768
+        {
+            return Err(Error::Config(format!(
+                "linear_fp8 shape mismatch: x=[{m},{k}], w=[{n},{wk}], out={:?}, q_act={}, act_scales={}, w_scale={}",
+                out.dims(),
+                q_act.numel(),
+                act_scales.numel(),
+                w_scale.numel()
+            )));
+        }
+        if let Some(b) = bias
+            && (b.dtype() != out.dtype() || b.numel() != n)
+        {
+            return Err(Error::Config(format!(
+                "linear_fp8 bias mismatch: expected {n} {} elements, got {:?} ({})",
+                out.dtype(),
+                b.dims(),
+                b.dtype()
+            )));
+        }
+        ops.fp8_quantize(
+            x.ptr(),
+            x_half,
+            q_act.ptr(),
+            act_scales.ptr(),
+            m as i32,
+            k as i32,
+            prologue,
+            stream,
+        )?;
+        ops.fp8_gemm(
+            q_act.ptr(),
+            w.ptr(),
+            act_scales.ptr(),
+            w_scale.ptr(),
+            bias.map(TensorView::ptr),
+            out.ptr(),
+            n as i64,
+            out_half,
+            m as i32,
+            n as i32,
+            k as i32,
+            sms,
+            config,
+            stream,
+        )?;
+        Ok(family)
+    }
+
+    /// Execute `SmArch`-aware INT8 ConvRot linear projection choosing the fastest compiled kernel:
+    /// - One-launch `strassen_int8_gemv` for low-batch decode (`M <= 4`, no prologue, matching I/O dtype).
+    /// - `strassen_int8_tma_gemm` on `sm_90` (WGMMA) and `sm_100` (`tcgen05`) when available.
+    /// - `cozy_int8_mma_sync_gemm` (`gemm_sm80.cu`) on `sm_80`/`sm_86`/`sm_89`/`sm_120`/`sm_121`
+    ///   (and fallback on `sm_90`/`sm_100` when TMA is unavailable).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_int8_best(
+        ops: &StrassenKernelOps,
+        arch: SmArch,
+        x: &TensorView,
+        q_act: &TensorView,
+        act_scales: &TensorView,
+        w: &TensorView,
+        w_scale: &TensorView,
+        bias: Option<&TensorView>,
+        out: &TensorView,
+        prologue: Option<&CozyInt8Prologue>,
+        sms: i32,
+        config: i32,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<Int8GemmBackend> {
+        let x_half = is_half_dtype(x.dtype())?;
+        let out_half = is_half_dtype(out.dtype())?;
+        if q_act.dtype() != DType::I8 || w.dtype() != DType::I8 {
+            return Err(Error::Config(format!(
+                "linear_int8_best requires I8 q_act and w (got q_act={}, w={})",
+                q_act.dtype(),
+                w.dtype()
+            )));
+        }
+        if act_scales.dtype() != DType::F32 || w_scale.dtype() != DType::F32 {
+            return Err(Error::Config(format!(
+                "linear_int8_best requires F32 scales (got act_scales={}, w_scale={})",
+                act_scales.dtype(),
+                w_scale.dtype()
+            )));
+        }
+        if x.dims().len() != 2 || w.dims().len() != 2 || out.dims().len() != 2 {
+            return Err(Error::Config(format!(
+                "linear_int8_best expects 2D x/w/out views (got x={:?}, w={:?}, out={:?})",
+                x.dims(),
+                w.dims(),
+                out.dims()
+            )));
+        }
+        let (m, k) = (x.dims()[0], x.dims()[1]);
+        let (n, wk) = (w.dims()[0], w.dims()[1]);
+        if wk != k
+            || out.dims() != [m, n]
+            || q_act.numel() < m * k
+            || act_scales.numel() < m
+            || w_scale.numel() < n
+        {
+            return Err(Error::Config(format!(
+                "linear_int8_best shape mismatch: x=[{m},{k}], w=[{n},{wk}], out={:?}, q_act={}, act_scales={}, w_scale={}",
+                out.dims(),
+                q_act.numel(),
+                act_scales.numel(),
+                w_scale.numel()
+            )));
+        }
+        if let Some(b) = bias
+            && (b.dtype() != out.dtype() || b.numel() != n)
+        {
+            return Err(Error::Config(format!(
+                "linear_int8_best bias mismatch: expected {n} {} elements, got {:?} ({})",
+                out.dtype(),
+                b.dims(),
+                b.dtype()
+            )));
+        }
+        let caps = QuantKernelCapabilities::from_ops(ops);
+        let backend = select_int8_gemm_backend(
+            arch,
+            m,
+            k,
+            prologue.is_some(),
+            x_half == out_half,
+            caps,
+        )
+        .ok_or_else(|| {
+            Error::Unsupported(format!(
+                "linear_int8_best unavailable on {arch:?} for shape [{m},{k}] -> [{m},{n}] (caps={caps:?})"
+            ))
+        })?;
+
+        if backend == Int8GemmBackend::Gemv {
+            ops.int8_gemv(
+                x.ptr(),
+                x_half,
+                w.ptr(),
+                w_scale.ptr(),
+                bias.map(TensorView::ptr),
+                out.ptr(),
+                out_half,
+                m as i32,
+                n as i32,
+                k as i32,
+                sms,
+                stream,
+            )?;
+            return Ok(backend);
+        }
+
+        if let Some(p) = prologue {
+            ops.rotate_quantize_prologue(
+                x.ptr(),
+                x_half,
+                q_act.ptr(),
+                act_scales.ptr(),
+                m as i32,
+                k as i32,
+                p,
+                stream,
+            )?;
+        } else if x_half {
+            let empty = CozyInt8Prologue::default();
+            ops.rotate_quantize_prologue(
+                x.ptr(),
+                true,
+                q_act.ptr(),
+                act_scales.ptr(),
+                m as i32,
+                k as i32,
+                &empty,
+                stream,
+            )?;
+        } else {
+            ops.int8_rotate_quantize(
+                x.ptr(),
+                q_act.ptr(),
+                act_scales.ptr(),
+                m as i32,
+                k as i32,
+                None,
+                stream,
+            )?;
+        }
+
+        match backend {
+            Int8GemmBackend::TmaWgmma | Int8GemmBackend::TmaTcgen05 => {
+                ops.int8_tma_gemm(
+                    q_act.ptr(),
+                    w.ptr(),
+                    act_scales.ptr(),
+                    w_scale.ptr(),
+                    bias.map(TensorView::ptr),
+                    out.ptr(),
+                    n as i64,
+                    out_half,
+                    m as i32,
+                    n as i32,
+                    k as i32,
+                    sms,
+                    config,
+                    workspace,
+                    stream,
+                )?;
+            }
+            Int8GemmBackend::MmaSyncSm80 => {
+                ops.int8_mma_sync_gemm_with_bias(
+                    q_act.ptr(),
+                    w.ptr(),
+                    act_scales.ptr(),
+                    w_scale.ptr(),
+                    bias.map(TensorView::ptr),
+                    out.ptr(),
+                    n as i64,
+                    out_half,
+                    m as i32,
+                    n as i32,
+                    k as i32,
+                    sms,
+                    config,
+                    workspace,
+                    stream,
+                )?;
+            }
+            Int8GemmBackend::Gemv => unreachable!("handled above"),
+        }
+        Ok(backend)
+    }
+
+    /// Execute Blackwell consumer/prosumer (`sm_120a`/`sm_121a`) NVFP4 SVDQuant linear projection:
+    /// `strassen_svdq_quantize` + `strassen_svdq_gemm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_svdq(
+        ops: &StrassenKernelOps,
+        arch: SmArch,
+        x: &TensorView,
+        p: &TensorView,
+        gx: &TensorView,
+        down: &TensorView,
+        act: &TensorView,
+        ascales: &TensorView,
+        la: &TensorView,
+        w: &TensorView,
+        wscales: &TensorView,
+        gw: &TensorView,
+        c: Option<&TensorView>,
+        up: &TensorView,
+        bias: Option<&TensorView>,
+        out: &TensorView,
+        rank: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if !arch.supports_blackwell_fp4() || !ops.has_svdq() {
+            return Err(Error::Unsupported(format!(
+                "linear_svdq requires Blackwell sm120/sm121 and sidecar strassen_svdq_* (arch={arch:?}, has_svdq={})",
+                ops.has_svdq()
+            )));
+        }
+        let x_half = is_half_dtype(x.dtype())?;
+        let out_half = is_half_dtype(out.dtype())?;
+        if x.dims().len() != 2 || out.dims().len() != 2 {
+            return Err(Error::Config(format!(
+                "linear_svdq expects 2D x and out views (got x={:?}, out={:?})",
+                x.dims(),
+                out.dims()
+            )));
+        }
+        let (m, k) = (x.dims()[0], x.dims()[1]);
+        let n = out.dims()[1];
+        if out.dims()[0] != m || !svdq_shape_fits(n, k, rank) {
+            return Err(Error::Config(format!(
+                "linear_svdq shape/rank unsupported: x=[{m},{k}], out={:?}, rank={rank} (requires N%128==0, K%64==0, R in {{32,64,128}})",
+                out.dims()
+            )));
+        }
+        if p.dtype() != DType::F32 || gx.dtype() != DType::F32 || gw.dtype() != DType::F32 {
+            return Err(Error::Config(format!(
+                "linear_svdq requires F32 p/gx/gw scales (got p={}, gx={}, gw={})",
+                p.dtype(),
+                gx.dtype(),
+                gw.dtype()
+            )));
+        }
+        if let Some(ct) = c
+            && (ct.dtype() != DType::F32 || ct.numel() != n)
+        {
+            return Err(Error::Config(format!(
+                "linear_svdq c scale mismatch: expected {n} F32 elements, got {:?} ({})",
+                ct.dims(),
+                ct.dtype()
+            )));
+        }
+        if let Some(b) = bias
+            && (b.dtype() != out.dtype() || b.numel() != n)
+        {
+            return Err(Error::Config(format!(
+                "linear_svdq bias mismatch: expected {n} {} elements, got {:?} ({})",
+                out.dtype(),
+                b.dims(),
+                b.dtype()
+            )));
+        }
+        ops.svdq_quantize(
+            x.ptr(),
+            x_half,
+            p.ptr(),
+            gx.ptr(),
+            down.ptr(),
+            act.ptr(),
+            ascales.ptr(),
+            la.ptr(),
+            m as i32,
+            k as i32,
+            rank as i32,
+            stream,
+        )?;
+        ops.svdq_gemm(
+            act.ptr(),
+            ascales.ptr(),
+            w.ptr(),
+            wscales.ptr(),
+            gx.ptr(),
+            gw.ptr(),
+            c.map(TensorView::ptr),
+            la.ptr(),
+            up.ptr(),
+            bias.map(TensorView::ptr),
+            out.ptr(),
+            out_half,
+            m as i32,
+            n as i32,
+            k as i32,
+            rank as i32,
+            stream,
+        )
+    }
+
+    /// Execute `SmArch`-aware NDHWC INT8 ConvRot 3D convolution (`strassen_conv8`), automatically
+    /// selecting the per-SM tile config and falling back from config `2` (132 KiB) to config `0`
+    /// (99 KiB) / config `1` (65 KiB) when opt-in shared memory or channel stride requires it.
+    ///
+    /// Tensor layouts match `conv/conv8.cuh`:
+    /// - `x_q`: `[N, D, H, W, C]` (`I8`)
+    /// - `x_scales`: `[N, D, H, W]` (`F32`)
+    /// - `w_q`: `[K, T*R*S, C]` (`I8`)
+    /// - `w_scales`: `[K, T*R*S]` (`F32`, `ws_tap = true`) or `[K]` (`F32`, `ws_tap = false`)
+    /// - `out`: `[N, Z, P, Q, K]` (`BF16` or `FP16`)
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv8_3d(
+        ops: &StrassenKernelOps,
+        arch: SmArch,
+        x_q: &TensorView,
+        x_scales: &TensorView,
+        w_q: &TensorView,
+        w_scales: &TensorView,
+        bias: Option<&TensorView>,
+        residual: Option<&TensorView>,
+        out: &TensorView,
+        kernel_trs: (i32, i32, i32),
+        pad_trs: (i32, i32, i32),
+        ws_tap: bool,
+        stream: StreamHandle,
+    ) -> Result<i32> {
+        let primary_cfg = select_conv8_config(arch, ops.has_conv8()).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "conv8_3d unavailable on {arch:?} (has_conv8={})",
+                ops.has_conv8()
+            ))
+        })?;
+        let out_half = is_half_dtype(out.dtype())?;
+        if x_q.dtype() != DType::I8 || w_q.dtype() != DType::I8 {
+            return Err(Error::Config(format!(
+                "conv8_3d requires I8 x_q and w_q (got x_q={}, w_q={})",
+                x_q.dtype(),
+                w_q.dtype()
+            )));
+        }
+        if x_scales.dtype() != DType::F32 || w_scales.dtype() != DType::F32 {
+            return Err(Error::Config(format!(
+                "conv8_3d requires F32 x_scales and w_scales (got x_scales={}, w_scales={})",
+                x_scales.dtype(),
+                w_scales.dtype()
+            )));
+        }
+        if x_q.dims().len() != 5 || w_q.dims().len() != 3 || out.dims().len() != 5 {
+            return Err(Error::Config(format!(
+                "conv8_3d expects 5D NDHWC x_q/out and 3D [K, taps, C] w_q (got x_q={:?}, w_q={:?}, out={:?})",
+                x_q.dims(),
+                w_q.dims(),
+                out.dims()
+            )));
+        }
+        let (n, d, h, wd, c) = (
+            x_q.dims()[0],
+            x_q.dims()[1],
+            x_q.dims()[2],
+            x_q.dims()[3],
+            x_q.dims()[4],
+        );
+        let (k_out, taps, w_c) = (w_q.dims()[0], w_q.dims()[1], w_q.dims()[2]);
+        let (out_n, z, p, q_out, out_k) = (
+            out.dims()[0],
+            out.dims()[1],
+            out.dims()[2],
+            out.dims()[3],
+            out.dims()[4],
+        );
+        let expected_taps = (kernel_trs.0 as usize) * (kernel_trs.1 as usize) * (kernel_trs.2 as usize);
+        if w_c != c || taps != expected_taps || out_n != n || out_k != k_out {
+            return Err(Error::Config(format!(
+                "conv8_3d shape mismatch: x_q={:?}, w_q={:?} (expected taps={expected_taps}), out={:?}",
+                x_q.dims(),
+                w_q.dims(),
+                out.dims()
+            )));
+        }
+        if let Some(b) = bias
+            && (b.dtype() != DType::F32 || b.numel() != k_out)
+        {
+            return Err(Error::Config(format!(
+                "conv8_3d bias mismatch: expected {k_out} F32 elements, got {:?} ({})",
+                b.dims(),
+                b.dtype()
+            )));
+        }
+        if let Some(res) = residual
+            && (res.dtype() != out.dtype() || res.dims() != out.dims())
+        {
+            return Err(Error::Config(format!(
+                "conv8_3d residual mismatch: expected {:?} {}, got {:?} ({})",
+                out.dims(),
+                out.dtype(),
+                res.dims(),
+                res.dtype()
+            )));
+        }
+
+        let candidates: &[i32] = if primary_cfg == 2 {
+            &[2, 0, 1]
+        } else {
+            &[0, 1]
+        };
+        for &cfg in candidates {
+            let launched = ops.conv8_try(
+                x_q.ptr(),
+                x_scales.ptr(),
+                w_q.ptr(),
+                w_scales.ptr(),
+                bias.map(TensorView::ptr),
+                residual.map(TensorView::ptr),
+                out.ptr(),
+                n as i32,
+                d as i32,
+                h as i32,
+                wd as i32,
+                c as i32,
+                k_out as i32,
+                kernel_trs.0,
+                kernel_trs.1,
+                kernel_trs.2,
+                pad_trs.0,
+                pad_trs.1,
+                pad_trs.2,
+                z as i32,
+                p as i32,
+                q_out as i32,
+                ws_tap,
+                out_half,
+                cfg,
+                stream,
+            )?;
+            if launched {
+                return Ok(cfg);
+            }
+        }
+        Err(Error::Unsupported(format!(
+            "conv8_3d shape (C={c}, K={k_out}) not supported by any conv8 tile config on {arch:?}"
+        )))
+    }
 }
 
 /// Exact CPU FP32-accumulated BF16 reference implementations matching `strassen_elementwise.cu`
@@ -1039,6 +1815,179 @@ mod tests {
 
         assert_eq!(select_conv2d_backend(true), Conv2dBackend::Cudnn9TensorCore);
         assert_eq!(select_conv2d_backend(false), Conv2dBackend::Im2ColCublasLt);
+    }
+
+    #[test]
+    fn xs234_slice3_sm_arch_fp8_tma_svdq_conv8_dispatch() {
+        let all_caps = QuantKernelCapabilities {
+            has_int8_convrot: true,
+            has_int8_tma_gemm: true,
+            has_int8_gemv: true,
+            has_fp8_gemm: true,
+            has_svdq: true,
+            has_conv8: true,
+            has_rotate_prologue: true,
+            has_rms_rope: true,
+        };
+        let empty_caps = QuantKernelCapabilities::default();
+
+        // 1. FP8 GEMM family selection: sm_100/sm_103 -> tcgen05 (2.5-2.9 PF), sm_90 -> WGMMA,
+        //    sm_120/sm_121 -> mma.sync TMA, sm_80/86/89 -> None.
+        assert_eq!(
+            select_fp8_gemm_family(SmArch::Sm100, true),
+            Some(Fp8GemmFamily::Tcgen05)
+        );
+        assert_eq!(
+            select_fp8_gemm_family(SmArch::Sm103, true),
+            Some(Fp8GemmFamily::Tcgen05)
+        );
+        assert_eq!(
+            select_fp8_gemm_family(SmArch::Sm90, true),
+            Some(Fp8GemmFamily::Wgmma)
+        );
+        assert_eq!(
+            select_fp8_gemm_family(SmArch::Sm120, true),
+            Some(Fp8GemmFamily::MmaSyncSm120)
+        );
+        assert_eq!(
+            select_fp8_gemm_family(SmArch::Sm121, true),
+            Some(Fp8GemmFamily::MmaSyncSm120)
+        );
+        assert_eq!(select_fp8_gemm_family(SmArch::Sm89, true), None);
+        assert_eq!(select_fp8_gemm_family(SmArch::Sm100, false), None);
+
+        // 2. INT8 best backend: TMA on sm_90/sm_100, mma_sync on sm_80/86/89/120/121,
+        //    GEMV on low-batch M <= 4 without prologue, None on B300 sm_103.
+        assert_eq!(
+            select_int8_gemm_backend(SmArch::Sm90, 1024, 3072, false, true, all_caps),
+            Some(Int8GemmBackend::TmaWgmma)
+        );
+        assert_eq!(
+            select_int8_gemm_backend(SmArch::Sm100, 1024, 3072, false, true, all_caps),
+            Some(Int8GemmBackend::TmaTcgen05)
+        );
+        assert_eq!(
+            select_int8_gemm_backend(SmArch::Sm103, 1024, 3072, false, true, all_caps),
+            None
+        );
+        for sm in [
+            SmArch::Sm80,
+            SmArch::Sm86,
+            SmArch::Sm89,
+            SmArch::Sm120,
+            SmArch::Sm121,
+        ] {
+            assert_eq!(
+                select_int8_gemm_backend(sm, 1024, 3072, false, true, all_caps),
+                Some(Int8GemmBackend::MmaSyncSm80),
+                "expected gemm_sm80 on {sm:?}"
+            );
+        }
+        // Fallback from TMA to SM80 mma.sync on sm_90/sm_100 when TMA isn't compiled (e.g. Windows).
+        let no_tma = QuantKernelCapabilities {
+            has_int8_tma_gemm: false,
+            ..all_caps
+        };
+        assert_eq!(
+            select_int8_gemm_backend(SmArch::Sm90, 1024, 3072, false, true, no_tma),
+            Some(Int8GemmBackend::MmaSyncSm80)
+        );
+        assert_eq!(
+            select_int8_gemm_backend(SmArch::Sm100, 1024, 3072, false, true, no_tma),
+            Some(Int8GemmBackend::MmaSyncSm80)
+        );
+        // Low-batch decode (M <= 4) selects one-launch GEMV unless prologue/smem prevents it.
+        assert_eq!(
+            select_int8_gemm_backend(SmArch::Sm120, 4, 4096, false, true, all_caps),
+            Some(Int8GemmBackend::Gemv)
+        );
+        assert_eq!(
+            select_int8_gemm_backend(SmArch::Sm120, 4, 4096, true, true, all_caps),
+            Some(Int8GemmBackend::MmaSyncSm80)
+        );
+        assert_eq!(
+            select_int8_gemm_backend(SmArch::Sm120, 4, 16_384, false, true, all_caps),
+            Some(Int8GemmBackend::MmaSyncSm80)
+        );
+        assert_eq!(
+            select_int8_gemm_backend(SmArch::Sm120, 1024, 3072, false, true, empty_caps),
+            None
+        );
+
+        // 3. Recommended quant lane across architectures & capabilities.
+        assert_eq!(
+            recommended_quant_lane(SmArch::Sm100, all_caps),
+            QuantLane::Fp8Rowwise
+        );
+        assert_eq!(
+            recommended_quant_lane(SmArch::Sm103, all_caps),
+            QuantLane::Fp8Rowwise
+        );
+        assert_eq!(
+            recommended_quant_lane(SmArch::Sm90, all_caps),
+            QuantLane::Fp8Rowwise
+        );
+        assert_eq!(
+            recommended_quant_lane(SmArch::Sm120, all_caps),
+            QuantLane::SvdqNvfp4
+        );
+        let sm120_int8_only = QuantKernelCapabilities {
+            has_svdq: false,
+            ..all_caps
+        };
+        assert_eq!(
+            recommended_quant_lane(SmArch::Sm120, sm120_int8_only),
+            QuantLane::Int8ConvRot
+        );
+        assert_eq!(
+            recommended_quant_lane(SmArch::Sm89, all_caps),
+            QuantLane::Int8ConvRot
+        );
+        assert_eq!(
+            recommended_quant_lane(SmArch::Sm100, empty_caps),
+            QuantLane::Bf16
+        );
+
+        // 4. Quant linear backend selection respects capability probes.
+        assert_eq!(
+            select_quant_linear_backend(SmArch::Sm103, QuantLane::Fp8Rowwise, all_caps),
+            LinearBackend::Fp8Rowwise
+        );
+        assert_eq!(
+            select_quant_linear_backend(SmArch::Sm103, QuantLane::Int8ConvRot, all_caps),
+            LinearBackend::CublasLtBf16
+        );
+        assert_eq!(
+            select_quant_linear_backend(SmArch::Sm120, QuantLane::SvdqNvfp4, all_caps),
+            LinearBackend::SvdqNvfp4
+        );
+        assert_eq!(
+            select_quant_linear_backend(SmArch::Sm120, QuantLane::SvdqNvfp4, sm120_int8_only),
+            LinearBackend::CublasLtBf16
+        );
+        assert_eq!(
+            select_quant_linear_backend(SmArch::Sm90, QuantLane::Int8ConvRot, all_caps),
+            LinearBackend::CozyInt8ConvRot
+        );
+
+        // 5. Conv8 3D config selection (excludes sm_103).
+        assert_eq!(select_conv8_config(SmArch::Sm80, true), Some(2));
+        assert_eq!(select_conv8_config(SmArch::Sm90, true), Some(2));
+        assert_eq!(select_conv8_config(SmArch::Sm100, true), Some(2));
+        assert_eq!(select_conv8_config(SmArch::Sm86, true), Some(0));
+        assert_eq!(select_conv8_config(SmArch::Sm89, true), Some(0));
+        assert_eq!(select_conv8_config(SmArch::Sm120, true), Some(0));
+        assert_eq!(select_conv8_config(SmArch::Sm121, true), Some(0));
+        assert_eq!(select_conv8_config(SmArch::Sm103, true), None);
+        assert_eq!(select_conv8_config(SmArch::Sm120, false), None);
+
+        // 6. SVDQ shape predicate matches `cozy_svdq::fits`.
+        assert!(svdq_shape_fits(3072, 3072, 32));
+        assert!(svdq_shape_fits(128, 64, 64));
+        assert!(svdq_shape_fits(4096, 12288, 128));
+        assert!(!svdq_shape_fits(64, 64, 32));
+        assert!(!svdq_shape_fits(128, 32, 32));
+        assert!(!svdq_shape_fits(128, 64, 16));
     }
 
     fn to_bf16(xs: &[f32]) -> Vec<u16> {
