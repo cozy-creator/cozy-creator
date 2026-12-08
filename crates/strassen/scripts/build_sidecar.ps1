@@ -180,6 +180,7 @@ try {
         $ObjRotate = Join-Path $BuildTmp "rotate.obj"
         Invoke-Nvcc ($CommonFlags + @(
             "--expt-relaxed-constexpr",
+            "-Xcompiler", "/Zc:__cplusplus",
             "-I$CozyCsrc",
             "-I$(Join-Path $CozyCsrc 'gemm')",
             "-c", (Join-Path $CozyCsrc "gemm\rotate.cu"),

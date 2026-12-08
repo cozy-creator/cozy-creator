@@ -3550,6 +3550,12 @@ mod tests {
         use executor_api::{Command, Frame, Outcome, RESULT_DOCUMENT, read_frame, write_frame};
         use platform::process::{Birth, Exact};
 
+        if !ffmpeg_available() {
+            // Skip cleanly before binding the IPC socket / spawning `srv` so hosts without
+            // `ffmpeg` (e.g., macOS CI runners) never deadlock waiting on `srv.join()`.
+            return;
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("inspect-qwen.ipc");
         let listener = LocalListener::bind(&socket).unwrap();
@@ -3682,57 +3688,53 @@ mod tests {
         )
         .unwrap();
 
-        if ffmpeg_available() {
-            let mut sink = Vec::new();
-            run_minimax_h3_synthetic_pipeline(
-                "req-qwen-1",
-                &ref_plate_req,
-                &llm_cfg,
-                Some(&mut llm_cache),
-                dir.path(),
-                Arc::new(AtomicBool::new(false)),
-                &mut sink,
-            )
-            .unwrap();
-            run_minimax_h3_synthetic_pipeline(
-                "req-qwen-2",
-                &fl2va_req,
-                &llm_cfg,
-                Some(&mut llm_cache),
-                dir.path(),
-                Arc::new(AtomicBool::new(false)),
-                &mut sink,
-            )
-            .unwrap();
-        }
+        let mut sink = Vec::new();
+        run_minimax_h3_synthetic_pipeline(
+            "req-qwen-1",
+            &ref_plate_req,
+            &llm_cfg,
+            Some(&mut llm_cache),
+            dir.path(),
+            Arc::new(AtomicBool::new(false)),
+            &mut sink,
+        )
+        .unwrap();
+        run_minimax_h3_synthetic_pipeline(
+            "req-qwen-2",
+            &fl2va_req,
+            &llm_cfg,
+            Some(&mut llm_cache),
+            dir.path(),
+            Arc::new(AtomicBool::new(false)),
+            &mut sink,
+        )
+        .unwrap();
         drop(llm_cache);
         srv.join().unwrap();
 
-        if ffmpeg_available() {
-            let payloads = captured.lock().unwrap();
-            assert_eq!(payloads.len(), 2);
+        let payloads = captured.lock().unwrap();
+        assert_eq!(payloads.len(), 2);
 
-            // Verify Ref2VA + plate payload:
-            let p1 = &payloads[0];
-            assert_eq!(p1["qwen3vl_mode"], json!("ref2va"));
-            let prompt1 = p1["prompt"].as_str().unwrap();
-            assert_eq!(prompt1, ref_plate_req.effective_prompt);
-            assert!(prompt1.contains("vfx_edit:"));
-            assert!(!prompt1.contains("<Picture 1>:"));
-            assert!(!prompt1.contains("<|image_pad|>"));
-            let refs1 = p1["references"].as_array().unwrap();
-            assert_eq!(refs1.len(), 1, "plate guide_video must NOT be sent to Qwen3-VL");
-            assert_eq!(refs1[0]["kind"], json!("image"));
+        // Verify Ref2VA + plate payload:
+        let p1 = &payloads[0];
+        assert_eq!(p1["qwen3vl_mode"], json!("ref2va"));
+        let prompt1 = p1["prompt"].as_str().unwrap();
+        assert_eq!(prompt1, ref_plate_req.effective_prompt);
+        assert!(prompt1.contains("vfx_edit:"));
+        assert!(!prompt1.contains("<Picture 1>:"));
+        assert!(!prompt1.contains("<|image_pad|>"));
+        let refs1 = p1["references"].as_array().unwrap();
+        assert_eq!(refs1.len(), 1, "plate guide_video must NOT be sent to Qwen3-VL");
+        assert_eq!(refs1[0]["kind"], json!("image"));
 
-            // Verify FL2VA payload:
-            let p2 = &payloads[1];
-            assert_eq!(p2["qwen3vl_mode"], json!("fl2va"));
-            assert_eq!(p2["prompt"], json!("camera glides from dawn to dusk"));
-            let refs2 = p2["references"].as_array().unwrap();
-            assert_eq!(refs2.len(), 2, "FL2VA first_frame + last_frame must be sent to Qwen3-VL");
-            assert_eq!(refs2[0]["kind"], json!("image"));
-            assert_eq!(refs2[1]["kind"], json!("image"));
-        }
+        // Verify FL2VA payload:
+        let p2 = &payloads[1];
+        assert_eq!(p2["qwen3vl_mode"], json!("fl2va"));
+        assert_eq!(p2["prompt"], json!("camera glides from dawn to dusk"));
+        let refs2 = p2["references"].as_array().unwrap();
+        assert_eq!(refs2.len(), 2, "FL2VA first_frame + last_frame must be sent to Qwen3-VL");
+        assert_eq!(refs2[0]["kind"], json!("image"));
+        assert_eq!(refs2[1]["kind"], json!("image"));
     }
 
     #[test]
