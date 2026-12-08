@@ -478,14 +478,29 @@ impl LoraLayerDelta {
                 "invalid LoRA dimensions rank={rank}, in={in_features}, out={out_features}"
             )));
         }
+        if !alpha.is_finite() {
+            return Err(Error::Weights(format!(
+                "invalid non-finite LoRA alpha {alpha}"
+            )));
+        }
         let target_module = canonicalize_module_key(&target_module.into());
-        if down.len() != rank * in_features {
+        let expected_down = rank.checked_mul(in_features).ok_or_else(|| {
+            Error::Weights(format!(
+                "LoRA layer {target_module:?}: rank({rank}) * in({in_features}) overflows usize"
+            ))
+        })?;
+        if down.len() != expected_down {
             return Err(Error::Weights(format!(
                 "LoRA layer {target_module:?}: down length {} != rank({rank}) * in({in_features})",
                 down.len()
             )));
         }
-        if up.len() != out_features * rank {
+        let expected_up = out_features.checked_mul(rank).ok_or_else(|| {
+            Error::Weights(format!(
+                "LoRA layer {target_module:?}: out({out_features}) * rank({rank}) overflows usize"
+            ))
+        })?;
+        if up.len() != expected_up {
             return Err(Error::Weights(format!(
                 "LoRA layer {target_module:?}: up length {} != out({out_features}) * rank({rank})",
                 up.len()
@@ -516,13 +531,18 @@ impl LoraLayerDelta {
 /// Borrowed runtime low-rank delta descriptor returned by [`LoraSet::deltas_for`] for
 /// hot-swapped execution inside `nn::Linear` without mutating base weights.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct LoraDelta<'a> {
     pub adapter_name: &'a str,
     pub target_module: &'a str,
     pub in_features: usize,
     pub out_features: usize,
     pub rank: usize,
-    /// Precomputed `(alpha / rank) * adapter_strength`.
+    /// Intrinsic LoRA scale `alpha / rank` (used inside DoRA direction `V = W + lora_scale * B @ A`).
+    pub lora_scale: f32,
+    /// Runtime adapter strength multiplier.
+    pub strength: f32,
+    /// Precomputed `(alpha / rank) * adapter_strength` for standard LoRA baking/deltas.
     pub effective_scale: f32,
     /// Row-major `A` (`[rank, in_features]`).
     pub down: &'a [f32],
@@ -604,17 +624,27 @@ impl LoraAdapter {
         strength: f32,
     ) -> Result<Self> {
         let name = name.into();
+        if !strength.is_finite() {
+            return Err(Error::Weights(format!(
+                "safetensors adapter {name:?} has non-finite strength {strength}"
+            )));
+        }
         if bytes.len() < 8 {
             return Err(Error::Weights(format!(
                 "safetensors adapter {name:?} is truncated ({} bytes < 8-byte header length)",
                 bytes.len()
             )));
         }
-        let header_len = u64::from_le_bytes(
+        let header_len_u64 = u64::from_le_bytes(
             bytes[0..8]
                 .try_into()
                 .map_err(|_| Error::Weights("invalid safetensors header length".into()))?,
-        ) as usize;
+        );
+        let header_len = usize::try_from(header_len_u64).map_err(|_| {
+            Error::Weights(format!(
+                "safetensors adapter {name:?} header length {header_len_u64} overflows usize"
+            ))
+        })?;
         let data_start = 8usize
             .checked_add(header_len)
             .ok_or_else(|| Error::Weights("safetensors header length overflow".into()))?;
@@ -638,6 +668,7 @@ impl LoraAdapter {
             alpha: Option<f32>,
             dora: Option<Vec<f32>>,
             format: LoraFormat,
+            adapter_slot: Option<Option<String>>,
         }
 
         let mut partials: BTreeMap<String, PartialLayer> = BTreeMap::new();
@@ -660,9 +691,11 @@ impl LoraAdapter {
                 .ok_or_else(|| Error::Weights(format!("tensor {raw_key:?} missing shape")))?
                 .iter()
                 .map(|v| {
-                    v.as_u64().map(|n| n as usize).ok_or_else(|| {
-                        Error::Weights(format!("tensor {raw_key:?} invalid shape dim"))
-                    })
+                    v.as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| {
+                            Error::Weights(format!("tensor {raw_key:?} invalid shape dim"))
+                        })
                 })
                 .collect::<Result<Vec<_>>>()?;
             let offsets = meta
@@ -678,20 +711,29 @@ impl LoraAdapter {
             }
             let start = offsets[0]
                 .as_u64()
-                .ok_or_else(|| Error::Weights(format!("tensor {raw_key:?} invalid start offset")))?
-                as usize;
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    Error::Weights(format!("tensor {raw_key:?} invalid start offset"))
+                })?;
             let end = offsets[1]
                 .as_u64()
-                .ok_or_else(|| Error::Weights(format!("tensor {raw_key:?} invalid end offset")))?
-                as usize;
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| Error::Weights(format!("tensor {raw_key:?} invalid end offset")))?;
             if start > end || end > payload.len() {
                 return Err(Error::Weights(format!(
                     "tensor {raw_key:?} byte range [{start}..{end}) out of bounds for {} B payload",
                     payload.len()
                 )));
             }
+            let expected_elems: usize = shape
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| {
+                    Error::Weights(format!(
+                        "tensor {raw_key:?} shape {shape:?} overflows usize element count"
+                    ))
+                })?;
             let values = decode_safetensors_f32(raw_key, dtype, &payload[start..end])?;
-            let expected_elems: usize = shape.iter().copied().product();
             if values.len() != expected_elems {
                 return Err(Error::Weights(format!(
                     "tensor {raw_key:?} decoded {} elems != shape {shape:?} ({expected_elems})",
@@ -707,7 +749,20 @@ impl LoraAdapter {
                     alpha: None,
                     dora: None,
                     format: parsed.format,
+                    adapter_slot: None,
                 });
+            if parsed.role != LoraTensorRole::Alpha {
+                match &entry.adapter_slot {
+                    None => entry.adapter_slot = Some(parsed.adapter_slot.clone()),
+                    Some(prev) if prev != &parsed.adapter_slot => {
+                        return Err(Error::Weights(format!(
+                            "adapter {name:?} layer {:?} has conflicting adapter slots {prev:?} vs {:?} (tensor {raw_key:?})",
+                            parsed.target_module, parsed.adapter_slot
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
             if parsed.format == LoraFormat::MiniMaxPlate
                 || (parsed.format == LoraFormat::Dora && entry.format != LoraFormat::MiniMaxPlate)
             {
@@ -727,9 +782,19 @@ impl LoraAdapter {
                 LoraTensorRole::Down => entry.down = Some((shape, values)),
                 LoraTensorRole::Up => entry.up = Some((shape, values)),
                 LoraTensorRole::Alpha => {
-                    if let Some(&a) = values.first() {
-                        entry.alpha = Some(a);
+                    if values.len() != 1 {
+                        return Err(Error::Weights(format!(
+                            "adapter {name:?} tensor {raw_key:?}: expected scalar alpha (1 element), got {}",
+                            values.len()
+                        )));
                     }
+                    let a = values[0];
+                    if !a.is_finite() {
+                        return Err(Error::Weights(format!(
+                            "adapter {name:?} tensor {raw_key:?}: non-finite alpha {a}"
+                        )));
+                    }
+                    entry.alpha = Some(a);
                 }
                 LoraTensorRole::DoraMagnitude => entry.dora = Some(values),
                 LoraTensorRole::HadaW1A
@@ -838,13 +903,16 @@ impl LoraSet {
                 continue;
             }
             if let Some(layer) = adapter.get(module_key) {
-                let effective_scale = (layer.alpha / layer.rank as f32) * adapter.strength;
+                let lora_scale = layer.alpha / layer.rank as f32;
+                let effective_scale = lora_scale * adapter.strength;
                 out.push(LoraDelta {
                     adapter_name: &adapter.name,
                     target_module: &layer.target_module,
                     in_features: layer.in_features,
                     out_features: layer.out_features,
                     rank: layer.rank,
+                    lora_scale,
+                    strength: adapter.strength,
                     effective_scale,
                     down: &layer.down,
                     up: &layer.up,
@@ -974,28 +1042,55 @@ fn apply_deltas_f64(
                 delta.adapter_name, delta.out_features, delta.in_features
             )));
         }
-        let scale = f64::from(delta.effective_scale);
+        if !delta.strength.is_finite() || !delta.lora_scale.is_finite() {
+            return Err(Error::Weights(format!(
+                "LoRA adapter {:?} layer {module_key:?} has non-finite scale/strength",
+                delta.adapter_name
+            )));
+        }
         let rank = delta.rank;
-        for o in 0..out_features {
-            let row = &mut acc[o * in_features..(o + 1) * in_features];
-            let b_row = &delta.up[o * rank..(o + 1) * rank];
-            for (r, &b_val) in b_row.iter().enumerate() {
-                let s_b = scale * f64::from(b_val);
-                if s_b == 0.0 {
-                    continue;
+        if let Some(mag) = delta.dora_magnitude {
+            let lora_scale = f64::from(delta.lora_scale);
+            let strength = f64::from(delta.strength);
+            let mut v_row = vec![0.0f64; in_features];
+            for o in 0..out_features {
+                let row = &mut acc[o * in_features..(o + 1) * in_features];
+                v_row.copy_from_slice(row);
+                let b_row = &delta.up[o * rank..(o + 1) * rank];
+                for (r, &b_val) in b_row.iter().enumerate() {
+                    let s_b = lora_scale * f64::from(b_val);
+                    if s_b == 0.0 {
+                        continue;
+                    }
+                    let a_row = &delta.down[r * in_features..(r + 1) * in_features];
+                    for (dst, &a_val) in v_row.iter_mut().zip(a_row.iter()) {
+                        *dst += s_b * f64::from(a_val);
+                    }
                 }
-                let a_row = &delta.down[r * in_features..(r + 1) * in_features];
-                for (dst, &a_val) in row.iter_mut().zip(a_row.iter()) {
-                    *dst += s_b * f64::from(a_val);
+                let norm = v_row.iter().map(|&v| v * v).sum::<f64>().sqrt();
+                let m = f64::from(mag[o]);
+                for (w, &v_val) in row.iter_mut().zip(v_row.iter()) {
+                    let d_val = if norm > 0.0 {
+                        (m / norm) * v_val
+                    } else {
+                        v_val
+                    };
+                    *w += strength * (d_val - *w);
                 }
             }
-            if let Some(mag) = delta.dora_magnitude {
-                let norm_sq: f64 = row.iter().map(|&v| v * v).sum();
-                let norm = norm_sq.sqrt();
-                if norm > 0.0 {
-                    let row_scale = f64::from(mag[o]) / norm;
-                    for v in row.iter_mut() {
-                        *v *= row_scale;
+        } else {
+            let scale = f64::from(delta.effective_scale);
+            for o in 0..out_features {
+                let row = &mut acc[o * in_features..(o + 1) * in_features];
+                let b_row = &delta.up[o * rank..(o + 1) * rank];
+                for (r, &b_val) in b_row.iter().enumerate() {
+                    let s_b = scale * f64::from(b_val);
+                    if s_b == 0.0 {
+                        continue;
+                    }
+                    let a_row = &delta.down[r * in_features..(r + 1) * in_features];
+                    for (dst, &a_val) in row.iter_mut().zip(a_row.iter()) {
+                        *dst += s_b * f64::from(a_val);
                     }
                 }
             }
@@ -1108,7 +1203,7 @@ pub fn f32_to_f16_bits(v: f32) -> u16 {
     if unbiased > 15 {
         return sign | 0x7c00; // Overflow to Inf
     }
-    if unbiased < -24 {
+    if unbiased < -25 {
         return sign; // Underflow to signed zero
     }
     if unbiased < -14 {
@@ -1596,5 +1691,261 @@ mod tests {
             ),
         ]);
         assert!(LoraAdapter::from_safetensors_bytes("bad_rank", &bad_rank, 1.0).is_err());
+
+        // Overflowing shape dims ([4294967296, 4294967296] wraps to 0 on 64-bit!) with [0, 0] payload
+        let overflow_hdr = serde_json::json!({
+            "blocks.0.to_q.lora_A.weight": {
+                "dtype": "F32",
+                "shape": [4_294_967_296u64, 4_294_967_296u64],
+                "data_offsets": [0u64, 0u64],
+            },
+            "blocks.0.to_q.lora_B.weight": {
+                "dtype": "F32",
+                "shape": [4, 2],
+                "data_offsets": [0u64, 0u64],
+            }
+        });
+        let hdr_bytes = serde_json::to_vec(&overflow_hdr).unwrap();
+        let mut overflow_st = Vec::with_capacity(8 + hdr_bytes.len());
+        overflow_st.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        overflow_st.extend_from_slice(&hdr_bytes);
+        assert!(LoraAdapter::from_safetensors_bytes("overflow_shape", &overflow_st, 1.0).is_err());
+
+        // LoraLayerDelta::new rejects overflowing dimensions and non-finite alpha
+        assert!(
+            LoraLayerDelta::new(
+                "blocks.0.to_q",
+                usize::MAX,
+                4,
+                2,
+                2.0,
+                vec![],
+                vec![0.0; 8],
+                None,
+                LoraFormat::StandardLora,
+            )
+            .is_err()
+        );
+        assert!(
+            LoraLayerDelta::new(
+                "blocks.0.to_q",
+                4,
+                4,
+                2,
+                f32::NAN,
+                vec![0.0; 8],
+                vec![0.0; 8],
+                None,
+                LoraFormat::StandardLora,
+            )
+            .is_err()
+        );
+
+        // Non-scalar alpha (shape [2]) and non-finite alpha / strength must be rejected
+        let non_scalar_alpha = build_safetensors(&[
+            (
+                "blocks.0.to_q.lora_A.weight",
+                "F32",
+                vec![2, 4],
+                f32_bytes(8),
+            ),
+            (
+                "blocks.0.to_q.lora_B.weight",
+                "F32",
+                vec![4, 2],
+                f32_bytes(8),
+            ),
+            ("blocks.0.to_q.alpha", "F32", vec![2], f32_bytes(2)),
+        ]);
+        assert!(
+            LoraAdapter::from_safetensors_bytes("bad_alpha_vec", &non_scalar_alpha, 1.0).is_err()
+        );
+
+        let nan_alpha = build_safetensors(&[
+            (
+                "blocks.0.to_q.lora_A.weight",
+                "F32",
+                vec![2, 4],
+                f32_bytes(8),
+            ),
+            (
+                "blocks.0.to_q.lora_B.weight",
+                "F32",
+                vec![4, 2],
+                f32_bytes(8),
+            ),
+            (
+                "blocks.0.to_q.alpha",
+                "F32",
+                vec![1],
+                f32::INFINITY.to_le_bytes().to_vec(),
+            ),
+        ]);
+        assert!(LoraAdapter::from_safetensors_bytes("inf_alpha", &nan_alpha, 1.0).is_err());
+
+        let valid_st = build_safetensors(&[
+            (
+                "blocks.0.to_q.lora_A.weight",
+                "F32",
+                vec![2, 4],
+                f32_bytes(8),
+            ),
+            (
+                "blocks.0.to_q.lora_B.weight",
+                "F32",
+                vec![4, 2],
+                f32_bytes(8),
+            ),
+        ]);
+        assert!(LoraAdapter::from_safetensors_bytes("nan_str", &valid_st, f32::NAN).is_err());
+
+        // Conflicting adapter slots on the same target module must be rejected
+        let conflicting_slots = build_safetensors(&[
+            (
+                "transformer.blocks.0.to_q.lora_A.slot_a.weight",
+                "F32",
+                vec![2, 4],
+                f32_bytes(8),
+            ),
+            (
+                "transformer.blocks.0.to_q.lora_B.slot_b.weight",
+                "F32",
+                vec![4, 2],
+                f32_bytes(8),
+            ),
+        ]);
+        assert!(LoraAdapter::from_safetensors_bytes("conflict", &conflicting_slots, 1.0).is_err());
+    }
+
+    #[test]
+    fn dora_strength_blending_midpoint_continuity_and_zero_norm_row() {
+        // 3 output rows x 4 input cols, rank 2:
+        // Row 0 & 1: normal non-zero rows; Row 2: zero-norm row (W=0 and B@A=0) -> must produce 0, no NaN!
+        let (out_f, in_f, rank) = (3usize, 4usize, 2usize);
+        let base = vec![
+            1.0f32, 0.0, 0.0, 0.0, // row 0 (norm 1)
+            0.0, 3.0, 4.0, 0.0, // row 1 (norm 5)
+            0.0, 0.0, 0.0, 0.0, // row 2 (zero norm!)
+        ];
+        let down = vec![
+            1.0f32, 2.0, 0.0, -1.0, // rank 0
+            0.0, -1.0, 1.0, 2.0, // rank 1
+        ];
+        let up = vec![
+            0.5f32, -0.25, // row 0
+            0.25, 0.5, // row 1
+            0.0, 0.0, // row 2 (keeps V[2] == 0)
+        ];
+        let mag = vec![10.0f32, 2.0, 5.0];
+        let alpha = 4.0f32; // lora_scale = alpha / rank = 2.0
+
+        let make_set = |strength: f32| {
+            let layer = LoraLayerDelta::new(
+                "blocks.0.proj",
+                in_f,
+                out_f,
+                rank,
+                alpha,
+                down.clone(),
+                up.clone(),
+                Some(mag.clone()),
+                LoraFormat::Dora,
+            )
+            .unwrap();
+            LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+                "dora",
+                LoraFormat::Dora,
+                strength,
+                vec![layer],
+            ))
+        };
+
+        let full = make_set(1.0)
+            .bake_f32_weight("blocks.0.proj", &base, out_f, in_f)
+            .unwrap();
+        let half = make_set(0.5)
+            .bake_f32_weight("blocks.0.proj", &base, out_f, in_f)
+            .unwrap();
+        let tiny = make_set(1e-6)
+            .bake_f32_weight("blocks.0.proj", &base, out_f, in_f)
+            .unwrap();
+
+        // 1. Check strength = 0.5 is the exact linear midpoint between base and full DoRA (strength = 1.0)!
+        for i in 0..base.len() {
+            let expected_mid = 0.5 * (f64::from(base[i]) + f64::from(full[i]));
+            assert!(
+                (f64::from(half[i]) - expected_mid).abs() < 1e-6,
+                "DoRA strength=0.5 index {i}: got {}, expected midpoint {expected_mid}",
+                half[i]
+            );
+        }
+
+        // 2. Check continuity near strength -> 0: must stay within O(1e-5) of base (not jump to mag!)
+        for i in 0..base.len() {
+            let diff = (f64::from(tiny[i]) - f64::from(base[i])).abs();
+            assert!(
+                diff < 1e-4,
+                "DoRA strength=1e-6 must be continuous near base at index {i}: diff={diff}"
+            );
+        }
+
+        // 3. Zero-norm row 2 must remain finite zeros (no NaN / Inf)
+        for &v in &full[8..12] {
+            assert!(v.is_finite() && v == 0.0, "zero-norm row produced {v}");
+        }
+        for &v in &half[8..12] {
+            assert!(v.is_finite() && v == 0.0, "zero-norm row produced {v}");
+        }
+
+        // 4. Verify LoraDelta exposes lora_scale and strength explicitly
+        let set_half = make_set(0.5);
+        let deltas = set_half.deltas_for("blocks.0.proj");
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].lora_scale, 2.0);
+        assert_eq!(deltas[0].strength, 0.5);
+        assert_eq!(deltas[0].effective_scale, 1.0);
+    }
+
+    #[test]
+    fn fp16_ieee754_rne_subnormal_overflow_and_special_boundaries() {
+        // Exact tie 2^-25 rounds to even -> 0x0000
+        let two_neg_25 = 2.0f32.powi(-25);
+        assert_eq!(f32_to_f16_bits(two_neg_25), 0x0000);
+        assert_eq!(f32_to_f16_bits(-two_neg_25), 0x8000);
+
+        // Strictly above tie (1.5 * 2^-25) rounds up -> smallest subnormal 0x0001
+        let one_half_2_neg_25 = 1.5 * two_neg_25;
+        assert_eq!(f32_to_f16_bits(one_half_2_neg_25), 0x0001);
+        assert_eq!(f32_to_f16_bits(-one_half_2_neg_25), 0x8001);
+
+        // Exact smallest subnormal 2^-24 -> 0x0001
+        let two_neg_24 = 2.0f32.powi(-24);
+        assert_eq!(f32_to_f16_bits(two_neg_24), 0x0001);
+        assert_eq!(f16_bits_to_f32(0x0001), two_neg_24);
+
+        // Largest subnormal (0x03ff = 1023 * 2^-24) + 0.5 ULP -> rounds to even smallest normal 0x0400
+        let subnormal_to_normal_tie = 1023.5 * two_neg_24;
+        assert_eq!(f32_to_f16_bits(subnormal_to_normal_tie), 0x0400);
+        assert_eq!(f16_bits_to_f32(0x0400), 2.0f32.powi(-14));
+
+        // Overflow to +/-Inf
+        assert_eq!(f32_to_f16_bits(65520.0), 0x7c00);
+        assert_eq!(f32_to_f16_bits(-100_000.0), 0xfc00);
+
+        // Signed zero, +/-Inf, NaN
+        assert_eq!(f32_to_f16_bits(-0.0), 0x8000);
+        assert_eq!(f16_bits_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7c00);
+        assert_eq!(f32_to_f16_bits(f32::NEG_INFINITY), 0xfc00);
+        assert!(
+            f16_bits_to_f32(0x7c00).is_infinite() && f16_bits_to_f32(0x7c00).is_sign_positive()
+        );
+        assert!(
+            f16_bits_to_f32(0xfc00).is_infinite() && f16_bits_to_f32(0xfc00).is_sign_negative()
+        );
+        let nan_bits = f32_to_f16_bits(f32::NAN);
+        assert_eq!(nan_bits & 0x7c00, 0x7c00);
+        assert_ne!(nan_bits & 0x03ff, 0);
+        assert!(f16_bits_to_f32(nan_bits).is_nan());
     }
 }

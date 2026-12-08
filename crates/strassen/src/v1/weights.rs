@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tensorfs::format::Header;
 
 use crate::graph::{VmmBudget, recommended_varena_lookahead_depth};
-use crate::kernels::QuantLane;
+use crate::kernels::{QuantLane, SmArch};
 use crate::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
 use crate::v1::adapter::{QuantPolicy, canonicalize_module_key};
 use crate::v1::ctx::{DEFAULT_VRAM_BUDGET_BYTES, StepCtx};
@@ -57,20 +57,19 @@ pub fn select_streaming_policy(
             budget.stream_window_bytes
         )));
     }
-    let total_blocks = block_bytes
+    let all_fit = block_bytes
         .iter()
         .try_fold(0u64, |acc, &b| acc.checked_add(b))
-        .ok_or_else(|| Error::Schedule("total block byte size overflow".into()))?;
-    if total_blocks <= budget.stream_window_bytes {
+        .is_some_and(|total| total <= budget.stream_window_bytes);
+    if all_fit {
         return Ok(StreamingPolicy::FullResident);
     }
-    let max_pair = block_bytes
-        .windows(2)
-        .map(|w| w[0].saturating_add(w[1]))
-        .max()
-        .unwrap_or(max_block);
+    let all_pairs_fit = block_bytes.windows(2).all(|w| {
+        w[0].checked_add(w[1])
+            .is_some_and(|s| s <= budget.stream_window_bytes)
+    });
     let lookahead = recommended_varena_lookahead_depth(Some(vram_budget_bytes), max_block);
-    if max_pair <= budget.stream_window_bytes && lookahead >= 2 {
+    if all_pairs_fit && lookahead >= 2 {
         Ok(StreamingPolicy::DoubleBuffered)
     } else {
         Ok(StreamingPolicy::SingleSlot)
@@ -514,12 +513,186 @@ struct ActiveGroup {
 #[derive(Debug)]
 struct LoaderState {
     mode: LoaderMode,
+    target_arch: SmArch,
     vram_budget_bytes: u64,
     activation_budget_bytes: u64,
     weights: Vec<ExpectedWeight>,
     groups: Vec<BlockGroupManifest>,
     active_group: Option<ActiveGroup>,
     active_sub_phase: Option<(String, u64, u64)>,
+}
+
+/// RAII guard for an active weight group (`pinned_group` / `streamed_blocks`).
+/// Rolls back `active_group`, `active_sub_phase`, and uncommitted `weights` on `Drop`
+/// unless explicitly committed via [`GroupGuard::commit`].
+struct GroupGuard {
+    state: Arc<Mutex<LoaderState>>,
+    weights_mark: usize,
+    committed: bool,
+}
+
+impl GroupGuard {
+    fn enter(state: &Arc<Mutex<LoaderState>>, name: &str, kind: BlockGroupKind) -> Result<Self> {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active_group.is_some() {
+            return Err(Error::Config(format!(
+                "nested weight group {name:?} inside another active group is not supported"
+            )));
+        }
+        let weights_mark = st.weights.len();
+        st.active_group = Some(ActiveGroup {
+            name: name.to_owned(),
+            kind,
+            weights: Vec::new(),
+            sub_phases: Vec::new(),
+            logical_bytes: 0,
+            aligned_bytes: 0,
+        });
+        drop(st);
+        Ok(Self {
+            state: Arc::clone(state),
+            weights_mark,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<BlockGroupManifest> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let grp = st
+            .active_group
+            .take()
+            .ok_or_else(|| Error::Config("end_group called with no active group".into()))?;
+        let manifest = BlockGroupManifest {
+            name: grp.name,
+            kind: grp.kind,
+            weights: grp.weights,
+            sub_phases: grp.sub_phases,
+            logical_bytes: grp.logical_bytes,
+            aligned_bytes: grp.aligned_bytes,
+        };
+        st.groups.push(manifest.clone());
+        self.committed = true;
+        Ok(manifest)
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_group = None;
+            st.active_sub_phase = None;
+            st.weights.truncate(self.weights_mark);
+        }
+    }
+}
+
+/// RAII guard for a sub-block phase (`sub_phase`).
+/// Restores `active_sub_phase`, `weights`, and enclosing `active_group` marks on `Drop`
+/// unless explicitly committed via [`SubPhaseGuard::commit`].
+struct SubPhaseGuard {
+    state: Arc<Mutex<LoaderState>>,
+    weights_mark: usize,
+    group_mark: Option<(usize, usize, u64, u64)>,
+    committed: bool,
+}
+
+impl SubPhaseGuard {
+    fn enter(state: &Arc<Mutex<LoaderState>>, phase_name: &str) -> Result<Self> {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active_sub_phase.is_some() {
+            return Err(Error::Config(format!(
+                "nested sub_phase {phase_name:?} is not supported"
+            )));
+        }
+        let weights_mark = st.weights.len();
+        let group_mark = st.active_group.as_ref().map(|g| {
+            (
+                g.weights.len(),
+                g.sub_phases.len(),
+                g.logical_bytes,
+                g.aligned_bytes,
+            )
+        });
+        if let Some(ref mut grp) = st.active_group
+            && !grp.sub_phases.iter().any(|p| p == phase_name)
+        {
+            grp.sub_phases.push(phase_name.to_owned());
+        }
+        st.active_sub_phase = Some((phase_name.to_owned(), 0, 0));
+        drop(st);
+        Ok(Self {
+            state: Arc::clone(state),
+            weights_mark,
+            group_mark,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> (u64, u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.committed = true;
+        match st.active_sub_phase.take() {
+            Some((_, lb, ab)) => (lb, ab),
+            None => (0, 0),
+        }
+    }
+}
+
+impl Drop for SubPhaseGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_sub_phase = None;
+            st.weights.truncate(self.weights_mark);
+            if let (Some(grp), Some((w_len, sp_len, lb, ab))) =
+                (&mut st.active_group, self.group_mark)
+            {
+                grp.weights.truncate(w_len);
+                grp.sub_phases.truncate(sp_len);
+                grp.logical_bytes = lb;
+                grp.aligned_bytes = ab;
+            }
+        }
+    }
+}
+
+/// RAII rollback guard for an entire [`WeightLoader::streamed_blocks`] sequence so partial
+/// blocks are never left committed in `groups`/`weights` if block `k` fails or panics.
+struct StreamedSequenceGuard {
+    state: Arc<Mutex<LoaderState>>,
+    weights_mark: usize,
+    groups_mark: usize,
+    committed: bool,
+}
+
+impl StreamedSequenceGuard {
+    fn enter(state: &Arc<Mutex<LoaderState>>) -> Self {
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let weights_mark = st.weights.len();
+        let groups_mark = st.groups.len();
+        drop(st);
+        Self {
+            state: Arc::clone(state),
+            weights_mark,
+            groups_mark,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for StreamedSequenceGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.weights.truncate(self.weights_mark);
+            st.groups.truncate(self.groups_mark);
+        }
+    }
 }
 
 /// Declarative checkpoint / synthetic / manifest dry-run weight loader.
@@ -557,6 +730,7 @@ impl WeightLoader {
             prefix: String::new(),
             state: Arc::new(Mutex::new(LoaderState {
                 mode,
+                target_arch: SmArch::Sm89,
                 vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
                 activation_budget_bytes: 512 * 1024 * 1024,
                 weights: Vec::new(),
@@ -574,6 +748,15 @@ impl WeightLoader {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.vram_budget_bytes = vram_budget_bytes;
             st.activation_budget_bytes = activation_budget_bytes;
+        }
+        self
+    }
+
+    /// Configure the target GPU [`SmArch`] used by [`QuantPolicy::resolve_lane`] in checkpoint mode.
+    pub fn with_target_arch(self, arch: SmArch) -> Self {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.target_arch = arch;
         }
         self
     }
@@ -651,7 +834,7 @@ impl WeightLoader {
                 }
                 let stored = spec.lane_for(&key);
                 if quantizable {
-                    policy.resolve_lane(&key, stored, crate::kernels::SmArch::Sm89)
+                    policy.resolve_lane(&key, stored, st.target_arch)
                 } else {
                     QuantLane::Bf16
                 }
@@ -659,18 +842,42 @@ impl WeightLoader {
         };
 
         let (group_name, region_offset) = if let Some(ref mut grp) = st.active_group {
-            let off = grp.aligned_bytes as usize;
+            let off = usize::try_from(grp.aligned_bytes).map_err(|_| {
+                Error::Weights(format!(
+                    "weight group {:?} byte offset {} overflows usize",
+                    grp.name, grp.aligned_bytes
+                ))
+            })?;
+            let next_logical = grp
+                .logical_bytes
+                .checked_add(logical_bytes)
+                .ok_or_else(|| {
+                    Error::Weights(format!(
+                        "weight group {:?} logical byte size overflow",
+                        grp.name
+                    ))
+                })?;
+            let next_aligned = grp.aligned_bytes.checked_add(aligned_part).ok_or_else(|| {
+                Error::Weights(format!(
+                    "weight group {:?} aligned byte size overflow",
+                    grp.name
+                ))
+            })?;
             grp.weights.push(key.clone());
-            grp.logical_bytes = grp.logical_bytes.saturating_add(logical_bytes);
-            grp.aligned_bytes = grp.aligned_bytes.saturating_add(aligned_part);
+            grp.logical_bytes = next_logical;
+            grp.aligned_bytes = next_aligned;
             (grp.name.clone(), off)
         } else {
             ("ungrouped".to_owned(), 0usize)
         };
 
         let sub_phase_name = if let Some((ref name, ref mut lb, ref mut ab)) = st.active_sub_phase {
-            *lb = lb.saturating_add(logical_bytes);
-            *ab = ab.saturating_add(aligned_part);
+            *lb = lb.checked_add(logical_bytes).ok_or_else(|| {
+                Error::Weights(format!("sub_phase {name:?} logical byte size overflow"))
+            })?;
+            *ab = ab.checked_add(aligned_part).ok_or_else(|| {
+                Error::Weights(format!("sub_phase {name:?} aligned byte size overflow"))
+            })?;
             Some(name.clone())
         } else {
             None
@@ -811,10 +1018,13 @@ impl WeightLoader {
 
     /// Declare a 2D convolution layer (`weight` `[out_c, in_c / groups, kh, kw]` + optional `bias`).
     pub fn conv2d(&self, name: &str, cfg: Conv2dConfig) -> Result<Conv2dWeights> {
-        if cfg.groups == 0 || !cfg.in_channels.is_multiple_of(cfg.groups) {
+        if cfg.groups == 0
+            || !cfg.in_channels.is_multiple_of(cfg.groups)
+            || !cfg.out_channels.is_multiple_of(cfg.groups)
+        {
             return Err(Error::Config(format!(
-                "conv2d {name:?}: in_channels {} must be divisible by groups {}",
-                cfg.in_channels, cfg.groups
+                "conv2d {name:?}: in_channels {} and out_channels {} must both be divisible by groups {}",
+                cfg.in_channels, cfg.out_channels, cfg.groups
             )));
         }
         let module_path = self.full_key(name);
@@ -997,13 +1207,10 @@ impl WeightLoader {
         name: &str,
         build: impl FnOnce(&WeightLoader) -> Result<M>,
     ) -> Result<PinnedModule<M>> {
-        self.begin_group(name, BlockGroupKind::PinnedShared)?;
-        let res = build(self);
-        let manifest = self.end_group()?;
-        Ok(PinnedModule {
-            manifest,
-            inner: res?,
-        })
+        let guard = GroupGuard::enter(&self.state, name, BlockGroupKind::PinnedShared)?;
+        let inner = build(self)?;
+        let manifest = guard.commit()?;
+        Ok(PinnedModule { manifest, inner })
     }
 
     /// Define a sub-block phase group (e.g. MiniMax-H3 `adaln` / `attn` / `ffn`) for extreme
@@ -1013,33 +1220,14 @@ impl WeightLoader {
         phase_name: &str,
         build: impl FnOnce(&WeightLoader) -> Result<T>,
     ) -> Result<PhasedWeight<T>> {
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.active_sub_phase.is_some() {
-                return Err(Error::Config(format!(
-                    "nested sub_phase {phase_name:?} is not supported"
-                )));
-            }
-            if let Some(ref mut grp) = st.active_group
-                && !grp.sub_phases.iter().any(|p| p == phase_name)
-            {
-                grp.sub_phases.push(phase_name.to_owned());
-            }
-            st.active_sub_phase = Some((phase_name.to_owned(), 0, 0));
-        }
-        let res = build(self);
-        let (logical_bytes, aligned_bytes) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            match st.active_sub_phase.take() {
-                Some((_, lb, ab)) => (lb, ab),
-                None => (0, 0),
-            }
-        };
+        let guard = SubPhaseGuard::enter(&self.state, phase_name)?;
+        let inner = build(self)?;
+        let (logical_bytes, aligned_bytes) = guard.commit();
         Ok(PhasedWeight {
             phase_name: phase_name.to_owned(),
             logical_bytes,
             aligned_bytes,
-            inner: res?,
+            inner,
         })
     }
 
@@ -1054,18 +1242,19 @@ impl WeightLoader {
         name_fn: impl Fn(usize) -> String,
         build: impl Fn(usize, &WeightLoader) -> Result<B>,
     ) -> Result<StreamedBlocks<B>> {
+        let seq_guard = StreamedSequenceGuard::enter(&self.state);
         let mut blocks = Vec::with_capacity(count);
         let mut manifests = Vec::with_capacity(count);
         for idx in 0..count {
             let group_name = name_fn(idx);
-            self.begin_group(&group_name, BlockGroupKind::StreamedBlock)?;
-            let block_res = build(idx, self);
-            let manifest = self.end_group()?;
-            blocks.push(block_res?);
+            let guard = GroupGuard::enter(&self.state, &group_name, BlockGroupKind::StreamedBlock)?;
+            let block = build(idx, self)?;
+            let manifest = guard.commit()?;
+            blocks.push(block);
             manifests.push(manifest);
         }
 
-        let (vram_budget, activation_budget, pinned_bytes) = {
+        let (is_manifest_mode, vram_budget, activation_budget, pinned_bytes) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let pinned: u64 = st
                 .groups
@@ -1073,13 +1262,22 @@ impl WeightLoader {
                 .filter(|g| g.kind == BlockGroupKind::PinnedShared)
                 .map(|g| g.aligned_bytes)
                 .sum();
-            (st.vram_budget_bytes, st.activation_budget_bytes, pinned)
+            (
+                matches!(st.mode, LoaderMode::Manifest),
+                st.vram_budget_bytes,
+                st.activation_budget_bytes,
+                pinned,
+            )
         };
         let block_sizes: Vec<u64> = manifests.iter().map(|m| m.aligned_bytes).collect();
-        let policy =
+        let policy = if is_manifest_mode {
             select_streaming_policy(vram_budget, pinned_bytes, activation_budget, &block_sizes)
-                .unwrap_or(StreamingPolicy::SingleSlot);
+                .unwrap_or(StreamingPolicy::SingleSlot)
+        } else {
+            select_streaming_policy(vram_budget, pinned_bytes, activation_budget, &block_sizes)?
+        };
 
+        seq_guard.commit();
         Ok(StreamedBlocks {
             blocks,
             manifests,
@@ -1095,42 +1293,6 @@ impl WeightLoader {
             weights: st.weights.clone(),
             groups: st.groups.clone(),
         }
-    }
-
-    fn begin_group(&self, name: &str, kind: BlockGroupKind) -> Result<()> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.active_group.is_some() {
-            return Err(Error::Config(format!(
-                "nested weight group {name:?} inside another active group is not supported"
-            )));
-        }
-        st.active_group = Some(ActiveGroup {
-            name: name.to_owned(),
-            kind,
-            weights: Vec::new(),
-            sub_phases: Vec::new(),
-            logical_bytes: 0,
-            aligned_bytes: 0,
-        });
-        Ok(())
-    }
-
-    fn end_group(&self) -> Result<BlockGroupManifest> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let grp = st
-            .active_group
-            .take()
-            .ok_or_else(|| Error::Config("end_group called with no active group".into()))?;
-        let manifest = BlockGroupManifest {
-            name: grp.name,
-            kind: grp.kind,
-            weights: grp.weights,
-            sub_phases: grp.sub_phases,
-            logical_bytes: grp.logical_bytes,
-            aligned_bytes: grp.aligned_bytes,
-        };
-        st.groups.push(manifest.clone());
-        Ok(manifest)
     }
 }
 
@@ -1405,14 +1567,98 @@ mod tests {
 
     #[test]
     fn checkpoint_mode_validates_required_and_skips_missing_optional() {
-        let ck = CheckpointSpec::from_keys("transformer", vec!["x_embedder.weight".into()]);
-        let w = WeightLoader::from_checkpoint(ck, QuantPolicy::auto());
-        assert!(w.linear_no_quant("x_embedder", 16, 32).is_ok());
+        let ck = CheckpointSpec::from_keys("transformer", vec!["x_embedder.weight".into()])
+            .with_lane("proj.weight", QuantLane::Int8ConvRot);
+        let w_sm89 = WeightLoader::from_checkpoint(ck.clone(), QuantPolicy::auto())
+            .with_target_arch(SmArch::Sm89);
+        assert!(w_sm89.linear_no_quant("x_embedder", 16, 32).is_ok());
         assert!(
-            w.optional_linear("guidance_embedder", 32, 32)
+            w_sm89
+                .optional_linear("guidance_embedder", 32, 32)
                 .unwrap()
                 .is_none()
         );
-        assert!(w.linear("missing_required", 16, 32).is_err());
+        assert!(w_sm89.linear("missing_required", 16, 32).is_err());
+        assert_eq!(
+            w_sm89.linear("proj", 16, 32).unwrap().weight.lane,
+            QuantLane::Int8ConvRot
+        );
+
+        // Target arch Sm90 resolves Int8ConvRot -> Bf16 under QuantPolicy::auto()
+        let w_sm90 =
+            WeightLoader::from_checkpoint(ck, QuantPolicy::auto()).with_target_arch(SmArch::Sm90);
+        assert_eq!(
+            w_sm90.linear("proj", 16, 32).unwrap().weight.lane,
+            QuantLane::Bf16
+        );
+    }
+
+    #[test]
+    fn raii_rollback_on_error_and_panic_plus_strict_budget_and_conv2d_validation() {
+        let w = WeightLoader::manifest();
+
+        // conv2d rejects out_channels not divisible by groups
+        assert!(
+            w.conv2d("bad_conv", Conv2dConfig::new(4, 5, (3, 3)).with_groups(2))
+                .is_err()
+        );
+
+        // Failing pinned_group rolls back partial weights and leaves loader usable
+        let err: Result<PinnedModule<()>> = w.pinned_group("bad_pinned", |g| {
+            let _ = g.linear("partial_a", 16, 16)?;
+            Err(Error::Config("abort pinned".into()))
+        });
+        assert!(err.is_err());
+        assert!(w.finish_manifest().weights.is_empty());
+        assert!(w.finish_manifest().groups.is_empty());
+
+        // Panicking pinned_group & sub_phase unwind cleanly without poisoning active_group
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<PinnedModule<()>> = w.pinned_group("panic_pinned", |g| {
+                let _: Result<PhasedWeight<()>> = g.sub_phase("panic_phase", |p| {
+                    let _ = p.linear("partial_b", 16, 16)?;
+                    panic!("simulated panic in sub_phase");
+                });
+                Ok(())
+            });
+        }));
+        assert!(panicked.is_err());
+        assert!(w.finish_manifest().weights.is_empty());
+        assert!(w.finish_manifest().groups.is_empty());
+
+        // Subsequent group succeeds cleanly!
+        w.pinned_group("good_pinned", |g| {
+            let _ = g.linear("ok", 16, 16)?;
+            // Failing sub_phase inside an otherwise good group rolls back only the failed sub_phase!
+            let sub_err: Result<PhasedWeight<()>> = g.sub_phase("bad_sub", |p| {
+                let _ = p.linear("discarded", 16, 16)?;
+                Err(Error::Config("abort sub_phase".into()))
+            });
+            assert!(sub_err.is_err());
+            Ok(())
+        })
+        .unwrap();
+        let m = w.finish_manifest();
+        assert_eq!(m.groups.len(), 1);
+        assert_eq!(m.weights.len(), 1);
+        assert_eq!(m.weights[0].key, "ok.weight");
+        assert!(m.groups[0].sub_phases.is_empty());
+
+        // Synthetic mode propagates select_streaming_policy errors loudly (does not swallow into SingleSlot)
+        let tiny_vram = WeightLoader::synthetic(QuantLane::Bf16, 1).with_vram_budget(1024, 512);
+        let too_large = tiny_vram.streamed_blocks(
+            2,
+            |i| format!("b{i}"),
+            |i, l| l.pp(format!("b.{i}")).linear("big", 512, 512),
+        );
+        assert!(too_large.is_err());
+        assert!(tiny_vram.finish_manifest().groups.is_empty());
+
+        // Adjacent pair u64 overflow in select_streaming_policy must not wrap/misclassify
+        let huge = u64::MAX / 2 + 1024;
+        assert_eq!(
+            select_streaming_policy(u64::MAX, 0, 0, &[huge, huge]).unwrap(),
+            StreamingPolicy::SingleSlot
+        );
     }
 }

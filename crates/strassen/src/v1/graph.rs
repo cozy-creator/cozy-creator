@@ -102,12 +102,19 @@ struct CaptureGuard {
 }
 
 impl CaptureGuard {
-    fn enter(ctx: &StepCtx) -> Self {
+    fn enter(ctx: &StepCtx) -> Result<Self> {
         let scratch = ctx.scratch().clone();
         let capturing = ctx.capturing_flag();
+        if capturing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(Error::Schedule(
+                "nested StepGraph capture is forbidden; already capturing on this StepCtx".into(),
+            ));
+        }
         scratch.freeze();
-        capturing.store(true, Ordering::Release);
-        Self { scratch, capturing }
+        Ok(Self { scratch, capturing })
     }
 }
 
@@ -243,11 +250,17 @@ impl StepGraph {
                 // Step 1: Capture under strict capture-mode guards.
                 let cursor_start = ctx.scratch().cursor();
                 let capture_result = {
-                    let _guard = CaptureGuard::enter(ctx);
+                    let _guard = CaptureGuard::enter(ctx)?;
                     record(ctx)
                 };
                 capture_result?;
                 let cursor_end = ctx.scratch().cursor();
+                if cursor_end != cursor_start {
+                    return Err(Error::Schedule(format!(
+                        "StepGraph capture for block {} phase {} left scratch cursor at {cursor_end} B != start {cursor_start} B (wrap block intermediates in ctx.scope)",
+                        key.block_id, key.phase_id
+                    )));
+                }
                 entry.state = GraphState::Captured;
                 entry.cursor_start = cursor_start;
                 entry.cursor_end = cursor_end;
@@ -427,5 +440,35 @@ mod tests {
             .unwrap();
         assert_eq!(out, GraphRunOutcome::Eager);
         assert_eq!(eager.stats().eager_runs, 1);
+
+        // Un-scoped capture (cursor_end != cursor_start) fails IMMEDIATELY at capture time
+        // and stays WarmedUp instead of transitioning to Captured!
+        let unscoped_key = GraphKey::new(2, 0, geometry_hash(&[1, 16]));
+        ctx.begin_step();
+        assert_eq!(
+            graph.run(&mut ctx, unscoped_key, |_| Ok(())).unwrap(),
+            GraphRunOutcome::Warmup
+        );
+        ctx.begin_step();
+        let err_unscoped = graph.run(&mut ctx, unscoped_key, |c| {
+            let _leaked = c.alloc([16, 16], DType::Bf16)?;
+            Ok(())
+        });
+        assert!(err_unscoped.is_err());
+        assert_eq!(graph.state_of(2, 0), Some(GraphState::WarmedUp));
+
+        // Nested capture on the same StepCtx is rejected loudly via compare_exchange!
+        let mut inner_graph = StepGraph::new(true);
+        let inner_key = GraphKey::new(9, 0, geometry_hash(&[1, 8]));
+        ctx.begin_step();
+        inner_graph.run(&mut ctx, inner_key, |_| Ok(())).unwrap(); // warm up inner_graph
+        ctx.begin_step();
+        let err_nested = graph.run(&mut ctx, unscoped_key, |c| {
+            inner_graph.run(c, inner_key, |_| Ok(()))?;
+            Ok(())
+        });
+        assert!(err_nested.is_err());
+        assert!(!ctx.is_capturing());
+        assert!(!ctx.scratch().is_frozen());
     }
 }

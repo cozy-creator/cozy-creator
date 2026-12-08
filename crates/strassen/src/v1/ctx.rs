@@ -28,11 +28,25 @@ pub const DEFAULT_SCRATCH_CAPACITY_BYTES: usize = 64 * 1024 * 1024;
 
 static NEXT_ARENA_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Round `bytes` up to the next multiple of [`SCRATCH_ALIGN`] (256 bytes).
+/// Checked round-up of `bytes` to the next multiple of [`SCRATCH_ALIGN`] (256 bytes).
+/// Returns `None` if rounding would overflow `usize`.
+#[inline]
+pub const fn checked_align_up_256(bytes: usize) -> Option<usize> {
+    let mask = SCRATCH_ALIGN - 1;
+    match bytes.checked_add(mask) {
+        Some(v) => Some(v & !mask),
+        None => None,
+    }
+}
+
+/// Round `bytes` up to the next multiple of [`SCRATCH_ALIGN`] (256 bytes), saturating to
+/// the largest 256-byte-aligned `usize` on overflow.
 #[inline]
 pub const fn align_up_256(bytes: usize) -> usize {
-    let mask = SCRATCH_ALIGN - 1;
-    (bytes + mask) & !mask
+    match checked_align_up_256(bytes) {
+        Some(v) => v,
+        None => usize::MAX & !(SCRATCH_ALIGN - 1),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -146,7 +160,11 @@ impl ScratchArena {
         let aligned = if byte_len == 0 {
             0
         } else {
-            align_up_256(byte_len)
+            checked_align_up_256(byte_len).ok_or_else(|| {
+                Error::Schedule(format!(
+                    "scratch allocation size {byte_len} B overflows 256B alignment"
+                ))
+            })?
         };
         let offset = st.cursor;
         let end = offset
@@ -159,7 +177,10 @@ impl ScratchArena {
                     self.inner.arena_id, st.capacity_bytes
                 )));
             }
-            let grown = align_up_256(end.next_power_of_two().max(end));
+            let grown = end
+                .checked_next_power_of_two()
+                .and_then(checked_align_up_256)
+                .unwrap_or(end);
             st.capacity_bytes = grown;
         }
         st.cursor = end;
@@ -242,6 +263,15 @@ impl ScratchArena {
 
     pub fn is_epoch_live(&self, epoch: u64) -> bool {
         self.inner.is_epoch_live(epoch)
+    }
+
+    /// Rewind the bump cursor back to `mark_bytes` without popping the active frame
+    /// (internal rollback helper used by [`StepCtx::scoped_out`] on error/panic).
+    pub(crate) fn rewind_cursor(&self, mark_bytes: usize) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if mark_bytes <= st.cursor {
+            st.cursor = mark_bytes;
+        }
     }
 
     pub(crate) fn tracker(&self) -> Arc<ScratchEpochTracker> {
@@ -419,15 +449,37 @@ impl StepCtx {
 
     /// Execute `f` with a newly allocated output tensor living in the **parent** scratch frame
     /// while all inner intermediates rewind cleanly on exit (zero copy!).
+    ///
+    /// If `f` returns an error or panics, an RAII rollback guard rewinds the parent scratch
+    /// cursor back to its pre-`scoped_out` offset so zero scratch bytes leak.
     pub fn scoped_out(
         &self,
         out_shape: impl IntoShape,
         dtype: DType,
         f: impl FnOnce(&StepCtx, &mut Tensor) -> Result<()>,
     ) -> Result<Tensor> {
+        struct ScopedOutRollback<'a> {
+            arena: &'a ScratchArena,
+            pre_cursor: usize,
+            armed: bool,
+        }
+        impl Drop for ScopedOutRollback<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.arena.rewind_cursor(self.pre_cursor);
+                }
+            }
+        }
+
+        let mut rollback = ScopedOutRollback {
+            arena: &self.scratch,
+            pre_cursor: self.scratch.cursor(),
+            armed: true,
+        };
         let mut out = self.alloc(out_shape, dtype)?;
         self.scope(|s| f(s, &mut out))?;
         out.validate_live()?;
+        rollback.armed = false;
         Ok(out)
     }
 
@@ -451,7 +503,7 @@ impl StepCtx {
         let mut start = 0usize;
         while start < seq_len {
             self.check_cancelled()?;
-            let end = (start + max_chunk_rows).min(seq_len);
+            let end = start.saturating_add(max_chunk_rows).min(seq_len);
             self.scope(|s| f(s, start..end))?;
             {
                 let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
@@ -767,5 +819,56 @@ mod tests {
         // recommended_chunk_rows returns a sensible positive multiple of 64
         let rec = ctx.recommended_chunk_rows(dim * 2 * 4);
         assert!(rec >= 64 && rec.is_multiple_of(64));
+
+        // chunked overflow guard: max_chunk_rows = usize::MAX must not overflow `start + max_chunk_rows`
+        let mut ranges = Vec::new();
+        ctx.chunked(10, usize::MAX, |_s, r| {
+            ranges.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ranges, vec![0..10]);
+    }
+
+    #[test]
+    fn align_up_overflow_and_scoped_out_rollback_on_error_and_panic() {
+        // Overflow-safe alignment & ScratchArena::new / alloc_bytes
+        assert_eq!(checked_align_up_256(usize::MAX), None);
+        assert_eq!(align_up_256(usize::MAX), usize::MAX & !(SCRATCH_ALIGN - 1));
+        let huge = ScratchArena::new(usize::MAX);
+        assert_eq!(huge.capacity_bytes(), usize::MAX & !(SCRATCH_ALIGN - 1));
+        assert!(huge.alloc_bytes(usize::MAX).is_err());
+
+        // scoped_out rolls back parent cursor on Err!
+        let ctx = StepCtx::new(64 * 1024);
+        ctx.begin_step();
+        let _prefix = ctx.alloc([8, 8], DType::Bf16).unwrap();
+        let pre_cursor = ctx.scratch().cursor();
+        assert!(pre_cursor > 0);
+
+        let err = ctx.scoped_out([32, 32], DType::F32, |s, _out| {
+            let _inner = s.alloc([16, 16], DType::F32)?;
+            Err(Error::Config("simulated scoped_out failure".into()))
+        });
+        assert!(err.is_err());
+        assert_eq!(
+            ctx.scratch().cursor(),
+            pre_cursor,
+            "scoped_out must rewind parent cursor on Err"
+        );
+
+        // scoped_out rolls back parent cursor on panic!
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ctx.scoped_out([32, 32], DType::F32, |s, _out| {
+                let _inner = s.alloc([16, 16], DType::F32)?;
+                panic!("simulated scoped_out panic");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            ctx.scratch().cursor(),
+            pre_cursor,
+            "scoped_out must rewind parent cursor on panic"
+        );
     }
 }

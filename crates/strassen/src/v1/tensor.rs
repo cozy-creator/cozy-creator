@@ -539,7 +539,12 @@ impl IntoViewShape for Vec<i64> {
     }
 }
 
-/// Memory layout tag for Strassen v1 tensors.
+/// Semantic axis-order / layout tag for Strassen v1 tensors.
+///
+/// Note: `Layout::Nchw`, `Layout::Nhwc`, `Layout::Bshd`, and `Layout::Bhsd` describe the
+/// **logical axis order** (for example after an O(1) `transpose` or `permute`) and do **not**
+/// guarantee dense contiguous memory on their own. Callers requiring packed storage must also
+/// check [`Tensor::is_contiguous`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
