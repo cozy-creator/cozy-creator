@@ -2,7 +2,7 @@
 //! runs like it took, phase by phase, on this machine, else on others of its GPU, else on another card scaled by the Hub's per-SKU
 //! speeds (cl-921, as cl-913's bar). As it runs, that prior blended with its own steps: a stage's first step carries its warm-up and
 //! is never its pace once a later one is in; the median of its latest steps is, weighed more with each one. Phases it hasn't reached
-//! come from the prior; what TensorD says before the prior's first stage (its executor starting, its models loading) is that prior's
+//! come from the prior; what Engine says before the prior's first stage (its executor starting, its models loading) is that prior's
 //! lead. Its results' bytes, as its runs' were, come here at its machine's measured rate. What's shown eases to a new estimate over a
 //! second or two: it never jumps. With no prior and no step of its own, it says so.
 //! Times are milliseconds on its machine's clock, which this computer's `now` is read on by the least lag seen of its reports. A run
@@ -586,7 +586,7 @@ impl Clock {
                 }
             }
             (Some(started), None, None) => (left_of(prior?.lead_ms, now - started), prior?.rest_ms(None)),
-            // What TensorD or the Runtime says before the prior's first stage (its executor starting, its models loading): its lead.
+            // What Engine or the Runtime says before the prior's first stage (its executor starting, its models loading): its lead.
             (Some(started), Some((name, None, _)), None)
                 if self.passed.is_none() && !self.steps.as_ref().is_some_and(|steps| steps.stage == *name && steps.total > 0) =>
             {

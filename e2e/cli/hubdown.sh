@@ -175,7 +175,7 @@ git_url() {
 HELD_PROBED=''
 held_wheel_describe() {
   local wheel=${CAND_RT:-}
-  [ -f "$wheel" ] || wheel=$(ls "$HOME"/.cozy/machine/root/var/lib/cozy/tensord/sdk/current/cozy_runtime-*.whl 2> /dev/null | head -1) || wheel=
+  [ -f "$wheel" ] || wheel=$(ls "$HOME"/.cozy/machine/root/var/lib/cozy/engine/sdk/current/cozy_runtime-*.whl 2> /dev/null | head -1) || wheel=
   HELD_PROBED=${wheel##*/}
   [ -f "$wheel" ] || return 0
   python3 -I - "$wheel" <<'PY'

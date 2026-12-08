@@ -48,8 +48,8 @@ done
 cell seedvr2-2160p "$SVR" --file video="$(video_of regen-768p)" resolution=2160p seed:=$((R + 71))
 av seedvr2-2160p 2160
 # After the shot and Regenerate-2K, SeedVR2's lane is the one it gets on an empty card: the idle models leave for its
-# call, so it never resolves for the free bytes beside them (pawoo 22998, TensorD 0.14.3: "no lane ... fits 0.3 GiB
-# free ... streaming the rest" on a 24 GB card it then had to itself; holds from #2319's TensorD).
+# call, so it never resolves for the free bytes beside them (pawoo 22998, Engine 0.14.3: "no lane ... fits 0.3 GiB
+# free ... streaming the rest" on a 24 GB card it then had to itself; holds from #2319's Engine).
 if [ -f seedvr2-2160p.number ]; then
   w=$(grep -o 'no lane of [^"]*' "$OUT/seedvr2-2160p.ndjson" 2>/dev/null | head -1)
   expect seedvr2-lane "$([ -z "$w" ] && echo PASS || echo FAIL)" "${w:-resolved for the card, nothing streamed}"
@@ -267,7 +267,7 @@ warned h3-bad-times-order h3-bad-times 294 '00:03\.000 is out of order'
 warned h3-bad-times-end h3-bad-times 294 '00:50\.000 is past the end'
 
 # A reference shot, then a text-only render on the next call: the second must get the GPU, never waiting behind the
-# first's prefetch (TensorD 0.14.6: lily run 22344 then 22363 waited until cancelled; fixed by cozy 0.14.8, #2316): a
+# first's prefetch (Engine 0.14.6: lily run 22344 then 22363 waited until cancelled; fixed by cozy 0.14.8, #2316): a
 # reference video (Ref2VA) then a text-only one (FL2VA) through generate.
 cell h3-lease-ref "$SHOT" references:="[{\"name\": \"Skater\", \"kind\": \"character\", \"image\": \"$REF\"}]" \
   seed:=$((R + 90)) duration_s:=15 prompt="<Skater> carves a long turn across an empty plaza at dusk, wheels on concrete"
@@ -395,7 +395,7 @@ if [ -n "$lt" ]; then
 fi
 
 # Make a take, then upscale it (cr-299): a 15 s shot as a box, then its no-prompt Upscale from its latents at 1080p in the
-# executor that made it, and at 1440p (the tool's default) in a fresh one (TensorD restarted). On 24 GB the 1080p refine is
+# executor that made it, and at 1440p (the tool's default) in a fresh one (Engine restarted). On 24 GB the 1080p refine is
 # one window of 218k rows and the 1440p one two: their attention and FFN must cut inside the windows. The 0.26.0 RC ran them
 # whole and ran out of memory asking for a whole Q/K/V beside 19.2 GiB of its own activations (pod-session 43777750768).
 # About 6 + 6 + 10 min on a 4090 (pod-session 43784736621).
@@ -408,7 +408,7 @@ if [ -f take-15s.number ] && [ "$(run_get "$OUT" take-15s .status)" = completed 
   av take-upscale-15s 1080
   if [ -z "$ONLY" ] || [[ $ONLY == *",take-upscale-15s-fresh,"* || $ONLY == *",minimax-h3,"* ]]; then
     "$CLI" machine update "$M" --gpu-memory-limit off -y > take-upscale-restart.log 2>&1 ||
-      log "take-upscale-15s-fresh: TensorD not restarted: $(tail -c 300 take-upscale-restart.log)"
+      log "take-upscale-15s-fresh: Engine not restarted: $(tail -c 300 take-upscale-restart.log)"
     cell take-upscale-15s-fresh "$UP" video='<take_15s>' to=1440p
     av take-upscale-15s-fresh 1440
   fi

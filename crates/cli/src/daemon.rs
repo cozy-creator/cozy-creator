@@ -88,7 +88,7 @@ pub(crate) async fn status(ctx: &Context, _args: Status) -> Result<ExitCode, Err
 #[derive(clap::Args, Debug)]
 pub(crate) struct LogQuery {
     /// Choose the machine, transfer, memory or local Calcifer log.
-    #[arg(value_enum, ignore_case = true, default_value_t = LogName::Tensord)]
+    #[arg(value_enum, ignore_case = true, default_value_t = LogName::Engine)]
     log: LogName,
     /// Keep printing as it grows.
     #[arg(short, long)]
@@ -103,7 +103,7 @@ pub(crate) struct LogQuery {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum LogName {
-    Tensord,
+    Engine,
     Tensorfs,
     Memory,
     Calcifer,
@@ -112,7 +112,7 @@ enum LogName {
 impl LogName {
     fn as_str(self) -> &'static str {
         match self {
-            LogName::Tensord => "tensord",
+            LogName::Engine => "engine",
             LogName::Tensorfs => "tensorfs",
             LogName::Memory => "memory",
             LogName::Calcifer => "calcifer",

@@ -11,7 +11,7 @@ working blocks, graph pools and owner caches. Only `reclaim`'s one sequence give
 
 Everyone else allocates, pins for use, declares intent (`plan`, `phase`, legal splits) and reads
 stats. The two exceptions act only when the core asks: the owner of a rebuildable cache releases
-what it is asked for (`CacheOwner`), and TensorD may end an idle process.
+what it is asked for (`CacheOwner`), and Engine may end an idle process.
 
 ## Rules that never bend
 

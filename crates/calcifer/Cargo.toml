@@ -42,7 +42,7 @@ tokio-util.workspace = true
 url.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tensord.workspace = true
+engine.workspace = true
 tensorfs = { workspace = true, features = ["net"] }
 toml.workspace = true
 toml_edit.workspace = true

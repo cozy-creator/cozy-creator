@@ -43,7 +43,7 @@ def explained(path: str) -> str | None:
 def places(home: Path, temp: Path, **extra: Path) -> dict[str, Path]:
     """Fixed product locations whose match/unreadable counts a scan reports by name."""
     cozy, machine = home / ".cozy", home / ".cozy/machine"
-    state, engine = machine / "var/lib/cozy/machine", machine / "var/lib/cozy/tensord"
+    state, engine = machine / "var/lib/cozy/machine", machine / "var/lib/cozy/engine"
     return {"home": home, "user_cache": home / ".cache", "tensorfs_cache": home / ".cache/tensorfs", "cozy": cozy,
             "cozy_cache": cozy / "cache", "calcifer": cozy / "calcifer", "machine": machine, "machine_state": state,
             "machine_start_log": state / "start.log", "machine_logs": state / "logs", "engine": engine,

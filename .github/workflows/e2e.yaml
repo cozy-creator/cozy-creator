@@ -14,10 +14,10 @@ name: e2e
 #   Other repos (their own merge_group) and dispatches call it:
 #     uses: cozy-creator/cozy-creator/.github/workflows/e2e.yaml@master
 #     with: {repo: cozy-runtime, ref: <head sha>, base: <base sha>}     # or select: "<tokens>" instead of base
-# The candidate set (TensorD, TensorFS, the Runtime) is built from the change and the other repos' master
+# The candidate set (Engine, TensorFS, the Runtime) is built from the change and the other repos' master
 # (stack_ref, runtime_ref) and goes on through `cozy machine update local`; the rest is the release a person
 # would get from https://tensorhub.com/install.sh. On Linux each candidate is its own job, once, and the suites
-# run in shards that share it: TensorD and TensorFS come from an earlier cozy-creator e2e run that built the same
+# run in shards that share it: Engine and TensorFS come from an earlier cozy-creator e2e run that built the same
 # build inputs when one did (master's, for cozy-runtime and packages; a PR's own dispatch for its queue entry), so
 # only a change to them builds them.
 on:
@@ -50,7 +50,7 @@ on:
         type: string
         default: ''
       stack_ref:
-        description: The cozy-creator commit the candidate TensorD and TensorFS come from (the change's own, if cozy-creator's)
+        description: The cozy-creator commit the candidate Engine and TensorFS come from (the change's own, if cozy-creator's)
         type: string
         default: master
       runtime_ref:
@@ -61,8 +61,8 @@ on:
         description: The packages checkout beside the candidate set (the change's own, if packages); empty/default follows the RC sibling
         type: string
         default: master
-      tensord:
-        description: TensorD (cozy) to take instead of building it, an exact release version (a prerelease's too) `cozy machine update` fetches
+      engine:
+        description: Engine (cozy) to take instead of building it, an exact release version (a prerelease's too) `cozy machine update` fetches
         type: string
         default: ''
       tensorfs:
@@ -123,7 +123,7 @@ on:
       packages_ref:
         type: string
         default: master
-      tensord:
+      engine:
         type: string
         default: ''
       tensorfs:
@@ -230,7 +230,7 @@ jobs:
           BASE: ${{ inputs.base }}
           CREATOR: ${{ inputs.creator_ref }}
           STACK: ${{ inputs.stack_ref || 'master' }}
-          TENSORD: ${{ inputs.tensord }}
+          ENGINE: ${{ inputs.engine }}
           PUBLISH_RUN: ${{ inputs.publish_run }}
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.merge_group.head_sha }}
@@ -288,7 +288,7 @@ jobs:
           # taken release's tag, a publish run's commit, the change's when it is cozy-creator's, else stack_ref's.
           from_stack=
           if [ -z "$CREATOR" ]; then
-            if [ -n "$TENSORD" ]; then CREATOR=v$TENSORD
+            if [ -n "$ENGINE" ]; then CREATOR=v$ENGINE
             elif [ -n "$PUBLISH_RUN" ]; then CREATOR=$(gh api "repos/cozy-creator/cozy-creator/actions/runs/$PUBLISH_RUN" -q .head_sha)
             elif [ "$REPO" = cozy-creator ]; then CREATOR=$REF
             else CREATOR=$STACK from_stack=1; fi
@@ -464,7 +464,7 @@ jobs:
           echo "clients=[$out]" | tee -a "$GITHUB_OUTPUT"
 
   # One candidate a job (e2e/candidates/build.sh), each this run's candidate-<what>-<inputs> artifact for every Linux
-  # suite: TensorD and TensorFS reused from an earlier merge-group or dispatched run that built the same build inputs
+  # suite: Engine and TensorFS reused from an earlier merge-group or dispatched run that built the same build inputs
   # (a PR's own dispatch, when the PR is up to date), else built. A taken one (its version) builds nothing.
   candidate:
     name: candidate ${{ matrix.what }}
@@ -473,7 +473,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - { what: cozy, repo: cozy-creator, take: "${{ inputs.tensord || inputs.publish_run }}" }
+          - { what: cozy, repo: cozy-creator, take: "${{ inputs.engine || inputs.publish_run }}" }
           - { what: tensorfs, repo: cozy-creator, take: "${{ inputs.tensorfs }}" }
           - { what: runtime, repo: cozy-runtime, take: "${{ inputs.runtime }}" }
     runs-on: ubuntu-24.04
@@ -831,7 +831,7 @@ jobs:
           ref: ${{ needs.affected.outputs.ref }}
           build: ${{ env.BUILD }}
           from: artifacts
-          tensord: ${{ inputs.tensord }}
+          engine: ${{ inputs.engine }}
           tensorfs: ${{ inputs.tensorfs }}
           runtime: ${{ inputs.runtime }}
           release: ${{ inputs.publish_run }}
@@ -978,7 +978,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/e2e/cozy-logs" && cd ~/.cozy && find . -name '*.log' -size -20M | tar -cf - -T - | tar -xf - -C "$RUNNER_TEMP/e2e/cozy-logs" || true
           # The stand-ins' (other users' cozy on this runner, machineset.sh's stand_in): plan's resent red (44041520735) died on stand-b
-          # with nothing of stand-b's TensorD kept (cl-1128).
+          # with nothing of stand-b's engine kept (cl-1128).
           for home in /home/cozy-*; do
             sudo test -d "$home/.cozy" || continue
             mkdir -p "$RUNNER_TEMP/e2e/cozy-logs/${home##*/}"
@@ -1054,7 +1054,7 @@ jobs:
           ref: ${{ needs.affected.outputs.creator }}
           path: .creator
       - id: native
-        if: needs.affected.outputs.native_build == 'true' && inputs.tensord == '' && inputs.publish_run == ''
+        if: needs.affected.outputs.native_build == 'true' && inputs.engine == '' && inputs.publish_run == ''
         uses: ./.creator/e2e/candidates
         with:
           packages_ref: ${{ needs.affected.outputs.packages }}
@@ -1062,7 +1062,7 @@ jobs:
           ref: ${{ needs.affected.outputs.ref }}
           stack_ref: ${{ needs.affected.outputs.stack }}
           runtime_ref: ${{ needs.affected.outputs.runtime }}
-      - if: needs.affected.outputs.native_build == 'true' && inputs.tensord == '' && inputs.publish_run == ''
+      - if: needs.affected.outputs.native_build == 'true' && inputs.engine == '' && inputs.publish_run == ''
         env:
           SOURCE: ${{ needs.affected.outputs.repo == 'cozy-creator' && needs.affected.outputs.ref || needs.affected.outputs.stack }}
           ARTIFACT: ${{ steps.native.outputs.cozy_artifact }}
@@ -1073,7 +1073,7 @@ jobs:
             --arg artifact "$ARTIFACT" --arg version "$version" \
             '{source: $source, os: $os, arch: $arch, artifact: $artifact, version: $version}' \
             > "$RUNNER_TEMP/candidates/native-candidate.json"
-      - if: needs.affected.outputs.native_build == 'true' && inputs.tensord == '' && inputs.publish_run == ''
+      - if: needs.affected.outputs.native_build == 'true' && inputs.engine == '' && inputs.publish_run == ''
         uses: actions/upload-artifact@v4
         with:
           # Outside candidate-*: Linux suites download that set whole.
@@ -1120,7 +1120,7 @@ jobs:
           native_artifact: native-cozy-${{ matrix.runner }}
           stack_ref: ${{ needs.affected.outputs.stack }}
           runtime_ref: ${{ needs.affected.outputs.runtime }}
-          tensord: ${{ inputs.tensord }}
+          engine: ${{ inputs.engine }}
           tensorfs: ${{ inputs.tensorfs }}
           runtime: ${{ inputs.runtime }}
           release: ${{ inputs.publish_run }}
@@ -1204,7 +1204,7 @@ jobs:
           from: artifacts
           stack_ref: ${{ needs.affected.outputs.stack }}
           runtime_ref: ${{ needs.affected.outputs.runtime }}
-          tensord: ${{ inputs.tensord }}
+          engine: ${{ inputs.engine }}
           tensorfs: ${{ inputs.tensorfs }}
           runtime: ${{ inputs.runtime }}
           release: ${{ inputs.publish_run }}
@@ -1280,7 +1280,7 @@ jobs:
           ref: ${{ needs.affected.outputs.ref }}
           build: ${{ env.BUILD }}
           from: artifacts
-          tensord: ${{ inputs.tensord }}
+          engine: ${{ inputs.engine }}
           tensorfs: ${{ inputs.tensorfs }}
           runtime: ${{ inputs.runtime }}
           release: ${{ inputs.publish_run }}
@@ -1310,9 +1310,9 @@ jobs:
           retention-days: 14
 
   # The free CPU test (e2e/cpu): every package's entry points on tiny random weights, as a person runs them (cozy run --on
-  # local, real TensorD, its models mirrored on the owned Hub), outputs against stored references; each package uploaded and
+  # local, real Engine, its models mirrored on the owned Hub), outputs against stored references; each package uploaded and
   # locked through the candidate cozy. In shards of every Nth package, slowest first (run.sh --shard K/N): shard 1 holds the
-  # stand-in TensorD's packages (minimax-h3's cells alone fill its lane for ~30 min), apart from the machine's (xs-217). No
+  # stand-in Engine's packages (minimax-h3's cells alone fill its lane for ~30 min), apart from the machine's (xs-217). No
   # GPU or rental.
   cpu:
     name: cpu ${{ matrix.shard }}/${{ strategy.job-total }}
@@ -1354,7 +1354,7 @@ jobs:
           ref: ${{ needs.affected.outputs.ref }}
           build: ${{ env.BUILD }}
           from: artifacts
-          tensord: ${{ inputs.tensord }}
+          engine: ${{ inputs.engine }}
           tensorfs: ${{ inputs.tensorfs }}
           runtime: ${{ inputs.runtime }}
           release: ${{ inputs.publish_run }}
@@ -1495,7 +1495,7 @@ jobs:
           from: artifacts
           stack_ref: ${{ needs.affected.outputs.stack }}
           runtime_ref: ${{ needs.affected.outputs.runtime }}
-          tensord: ${{ inputs.tensord }}
+          engine: ${{ inputs.engine }}
           tensorfs: ${{ inputs.tensorfs }}
           runtime: ${{ inputs.runtime }}
           release: ${{ inputs.publish_run }}
@@ -1541,26 +1541,26 @@ jobs:
     steps:
       # Coverage (e2e/coverage.py) over every cli shard's calls: each command and flag has a test, and each PR-tier one ran.
       # A dispatch of some shards (`shards`) checks none.
-      # A taken TensorD is a release, not the CLI this checkout builds: no coverage.
-      - if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.tensord == '' && inputs.publish_run == '' && inputs.shards == ''
+      # A taken Engine is a release, not the CLI this checkout builds: no coverage.
+      - if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.engine == '' && inputs.publish_run == '' && inputs.shards == ''
         uses: actions/checkout@v5
         with:
           repository: cozy-creator/cozy-creator
           ref: ${{ needs.affected.outputs.creator }}
           path: .creator
-      - if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.tensord == '' && inputs.publish_run == '' && inputs.shards == ''
+      - if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.engine == '' && inputs.publish_run == '' && inputs.shards == ''
         uses: actions/download-artifact@v4
         with:
           pattern: e2e-cli-linux-*
           path: ${{ runner.temp }}/cli
-      - if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.tensord == '' && inputs.publish_run == '' && inputs.shards == ''
+      - if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.engine == '' && inputs.publish_run == '' && inputs.shards == ''
         uses: actions/download-artifact@v4
         with:
           pattern: candidate-cozy-*
           merge-multiple: true
           path: ${{ runner.temp }}/candidates
       - name: coverage
-        if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.tensord == '' && inputs.publish_run == '' && inputs.shards == ''
+        if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.engine == '' && inputs.publish_run == '' && inputs.shards == ''
         run: |
           chmod +x "$RUNNER_TEMP/candidates/cozy"
           python3 -I .creator/e2e/coverage.py check "$RUNNER_TEMP/candidates/cozy" .creator/e2e/coverage.toml --tiers pr \

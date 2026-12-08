@@ -2,7 +2,7 @@
 # earlier runs besides its weights and installs.
 # - reset clears it, before an update restarts the machine:
 #   - TensorFS derived pages (LoRA bakes, in the OS's temporary storage: `/var/tmp/cozy-derived-<uid>/<boot>`)
-#   - the stage memo, learned memory peaks, the kernel store and JIT caches (`/var/lib/cozy/tensord/gpu/...`, and any
+#   - the stage memo, learned memory peaks, the kernel store and JIT caches (`/var/lib/cozy/engine/gpu/...`, and any
 #     project's stage memo)
 #   - the page cache of the store's files.
 #   Kept: model weights, package environments, installed builds.
@@ -13,7 +13,7 @@
 # An arm that finds another arm's state reads it as its own (44006261838: the candidate read the 0.25.0 arm's Turbo LoRA
 # bakes, Flux-2 load 79 s -> 8.8 s).
 set -u
-G=/var/lib/cozy/tensord/gpu S=/var/lib/tensorfs D=$(echo /var/tmp/cozy-derived-*/*/)
+G=/var/lib/cozy/engine/gpu S=/var/lib/tensorfs D=$(echo /var/tmp/cozy-derived-*/*/)
 memos=$({ echo "$G/stage-memo"; find /var/lib/cozy -maxdepth 7 -type d -name stage-memo -not -path "*/generations/*" -not -path "*/editable/*" 2>/dev/null; } | sort -u)
 files() { n=0; for d in "$@"; do [ -d "$d" ] && n=$((n + $(find "$d" -mindepth 1 -type f 2>/dev/null | wc -l))); done; echo "$n"; }
 if [ "${1:-census}" = reset ] || [ "${1:-census}" = settle ]; then

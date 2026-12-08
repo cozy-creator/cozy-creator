@@ -73,7 +73,7 @@ static LEAVING: Mutex<Vec<Member>> = Mutex::new(Vec::new());
 
 type StuckHook = std::sync::Arc<dyn Fn(&Stuck) + Send + Sync>;
 
-/// Told of each process once it is found stuck (TensorD takes its GPUs out of service).
+/// Told of each process once it is found stuck (Engine takes its GPUs out of service).
 static ON_STUCK: Mutex<Option<StuckHook>> = Mutex::new(None);
 
 struct Member {

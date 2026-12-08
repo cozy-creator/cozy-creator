@@ -1,0 +1,2439 @@
+//! Run sources and preparation inside a run (`cozy.machine.v1` Run). A run is accepted at
+//! once and prepares inside itself: its code installs, its models resolve at the run's Hub and
+//! download, and each stage is the run's progress. Its Hub capability lives only in memory
+//! (`hub::Capability`), as do its provider tokens, for the run's life (its children prepare with
+//! them). A restart before it completes prepares it again from its kept spec; one sent with access
+//! waits, `needs_access`, until its sender sends it again (`api::machine_runs::resume`).
+use crate::{
+    stored,
+    call_memo::{self, Memo},
+    execution::Stoppable,
+    catalog::HeldGeneration,
+    gpu_service::{without_gpus, KeptMember, Level, Member, Plan, Pool},
+    hub,
+    journal::{CallMemo, Execution, Failure, InputFile, Installation, Outcome, ResultRecord},
+    local_source::LocalSources,
+    objects::{Objects, Refused},
+    published::{Providers, Publisher, Request},
+    service::{Call, Service},
+};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde_json::{json, Value};
+use crate::stop::Stop;
+use tensorfs::format::ObjectRef;
+use std::{
+    collections::{BTreeSet, HashMap},
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+mod model_folder;
+mod read;
+mod sent;
+pub(crate) use read::{actor_id, Log, OutputSnapshot};
+pub(crate) use sent::{choices, identity, identity_value, resume, resume_private};
+
+pub(crate) enum Source {
+    /// A published release by name (th-245); empty: the Hub's newest. `digest`: the release digest its caller pinned (a project's
+    /// lock, this computer's kept card), which its files must have; empty: none. `card`: its install card, an object its controller
+    /// wrote (cl-1127), which it installs from in place of the Hub's plan; empty: none.
+    Release { package: String, release: String, digest: String, card: String },
+    /// An installation this machine already holds for the signer.
+    Installation(String),
+    /// Unpublished code written with Write: its manifest's digest.
+    Local(String),
+    /// No code: a warm run that only makes its model choices (`cozy model upload`).
+    Models,
+}
+
+/// A published release a run installs: its package, release, pinned digest and the card its controller sent.
+type Published = (String, String, String, String);
+
+/// One member of the warm set a warm run carries (`RunSpec.set`).
+pub(crate) struct SetItem {
+    pub source: Source,
+    pub entrypoint: String,
+    pub models: Vec<stored::ModelChoice>,
+    pub payload: Option<api::machine::Json>,
+    /// As `Spec::lane`, for this member's main model.
+    pub lane: String,
+    pub level: Level,
+    /// The item as the caller sent it, for Status.
+    pub sent: Vec<u8>,
+}
+
+pub(crate) struct Spec {
+    pub local_private: Option<api::machine::LocalPrivateStorage>,
+    /// Prepare only (`kind: warm`): install and download, then succeed.
+    pub warm: bool,
+    /// `kind: remove`: the caller's installations of the source leave the machine.
+    pub remove: bool,
+    /// A warm run's whole warm set for its caller, replacing the previous one.
+    pub set: Option<Vec<SetItem>>,
+    /// A child run's parent execution (a call through its parent's seam).
+    pub parent: String,
+    pub source: Source,
+    pub entrypoint: String,
+    pub input: Value,
+    pub inputs: Vec<InputFile>,
+    pub models: Vec<stored::ModelChoice>,
+    pub attention_kernel: String,
+    /// Dev-only: the Runtime's attention capture spec; its run, and every child, always runs.
+    pub attention_capture: String,
+    pub gpus: u32,
+    /// The main model's lane; empty, and every other slot: the Hub's pick for the hardware. A
+    /// model-only upload's commit lane.
+    pub lane: String,
+    /// The Hub the run reads, under its signer's newest capability there when its request carried one.
+    pub hub: Option<hub::Source>,
+    /// Provider tokens for source models, held in memory only.
+    pub providers: Providers,
+    pub tensorfs: Option<api::machine::TensorFSOptions>,
+    /// `org/name`: the requester's repository for the run's weights outputs, or where a
+    /// model-only warm run puts the source model it made.
+    pub weights_destination: String,
+    pub owner: String,
+    /// A child run of a callee: the other package's App its parent's environment holds.
+    pub application: String,
+    /// The spec's identity (its access excluded): a resubmitted id must carry the same.
+    pub digest: String,
+    /// The spec as sent less its access, kept in the journal while it prepares so a restart
+    /// prepares it again; empty for a child run.
+    pub journaled: Vec<u8>,
+}
+
+/// What `Runs::draft` makes of a run sent.
+enum Drafted {
+    /// Its id already names this spec's run.
+    Held(Box<Execution>),
+    New(Box<crate::journal::Invocation>, Vec<ObjectRef>),
+}
+
+pub(crate) struct Runs {
+    pub service: Arc<Service>,
+    pub objects: Arc<Objects>,
+    /// The one resolver of a run's code and models.
+    pub publisher: Arc<Publisher>,
+    pub local: Arc<LocalSources>,
+    /// On a rental: its own Hub, where a run that names none reads anonymously.
+    pub own_hub: Option<hub::Source>,
+    /// Unfinished runs' preparation: their children prepare with it, and their weights are
+    /// fetched and published with its access.
+    pub contexts: Mutex<HashMap<String, RunContext>>,
+    /// Held while a finished run's log is made: one maker of an output's custody at a time.
+    pub projection: Mutex<()>,
+}
+
+/// What a run's children prepare with: its installation, Hub access, owner, attention pin, lane
+/// and the model choices addressed to its callables (`<entrypoint>.models.<p>`).
+#[derive(Clone, Default)]
+pub(crate) struct RunContext {
+    pub(crate) installation: String,
+    pub(crate) hub: Option<hub::Source>,
+    pub(crate) providers: Providers,
+    pub(crate) tensorfs: Option<api::machine::TensorFSOptions>,
+    pub(crate) weights_destination: String,
+    pub(crate) owner: String,
+    pub(crate) attention_kernel: String,
+    pub(crate) attention_capture: String,
+    pub(crate) gpus: u32,
+    pub(crate) lane: String,
+    pub(crate) models: Vec<stored::ModelChoice>,
+    /// What its weights come under before its call's executor reads them (`Fetch::ahead`).
+    pub(crate) ahead: Option<Arc<crate::access::Fetch>>,
+    /// Its guesses at what its calls read, come beside its own weights (`fetch_internal`, cl-1281), until its first call wants its own.
+    pub(crate) calls: Option<Arc<crate::access::Fetch>>,
+    /// The same of one that loads no model itself, which has them under `ahead`.
+    pub(crate) guessing: Option<std::sync::Weak<crate::access::Fetch>>,
+    /// What its function's rules say this request doesn't need (cl-1103): each such model slot's checkpoint and components with
+    /// its parameter, and each such function it calls. A read or a call of one is its rule's miss, said on the run.
+    pub(crate) unneeded: Vec<(String, Vec<String>, String)>,
+    pub(crate) uncalled: BTreeSet<String>,
+}
+
+/// Whom a resolution is for: the account its org-relative model names belong to, its provider
+/// tokens, its GPUs, and its run's place in the machine's install and download lines.
+#[derive(Clone)]
+struct Asker {
+    owner: String,
+    providers: Providers,
+    gpus: u32,
+    order: u64,
+}
+
+/// Where a preparation's stage and bytes go.
+type Report = Arc<dyn Fn(&str, u64, u64) + Send + Sync>;
+
+/// A project's fetch ahead: a function's warm run, for a job still waiting on another's output.
+fn fetches_ahead(spec: &Spec) -> bool {
+    spec.warm && !spec.entrypoint.is_empty() && spec.set.is_none() && !matches!(spec.source, Source::Models)
+}
+
+/// Every checkpoint `needs` names, needed or extra, each with its components.
+fn all_of(needs: &crate::access::Needs) -> crate::access::Selected {
+    needs.needed.iter().chain(needs.extras.iter().flat_map(|(_, set)| set)).cloned().collect()
+}
+
+/// A call's place in the download line (cl-1077), as the GPU queue offers it (`queue::job`): one sharing a GPU an ancestor
+/// holds (its family's) goes ahead of every queued run's; any other, an orchestrator's, takes its root's place in job order, so a
+/// later run's call never goes ahead of an earlier run about to start.
+fn call_order(record: &Execution) -> u64 {
+    match record.invocation.family.is_empty() {
+        false => crate::origin::priority::STARTED,
+        true => record.root_seq(),
+    }
+}
+
+/// A choice for the run's own slots: a bare parameter, or one under its own name.
+fn own_choice(choice: &stored::ModelChoice, entrypoint: &str) -> bool {
+    match choice.parameter.split_once(".models.") {
+        None => true,
+        Some((callable, _)) => callable == entrypoint,
+    }
+}
+
+/// The slot of `package`'s `interface` a choice's parameter addresses: its full slot path
+/// (`<callable>.models.<parameter>`), or that path behind the package's name, as the CLI names
+/// another package's callable (`<org>/<name>/<callable>.models.<parameter>`).
+fn addressed(parameter: &str, package: &str, interface: &Value) -> Option<String> {
+    let path = parameter
+        .strip_prefix(package)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(parameter);
+    api::interface::entrypoints(interface)
+        .any(|entry| api::interface::models(entry).iter().any(|slot| api::interface::slot_path(slot) == Some(path)))
+        .then(|| path.to_string())
+}
+
+/// The functions that construct a model and that `entrypoint` of `installation` calls (`needs::callees`): its
+/// own, and those of the other packages of its environment it calls (`callees`, cl-1123); none that its rules say the request doesn't
+/// call (`uncalled`, cl-1103).
+fn internal_models(installation: &Installation, callees: &[crate::catalog::Callee], entrypoint: &str, uncalled: &BTreeSet<String>)
+    -> Result<Vec<String>, Refused> {
+    let interface: Value = serde_json::from_slice(&installation.interface)
+        .map_err(|_| refused("package_interface_invalid", "held interface is corrupt"))?;
+    Ok(needs::callees(&interface, &others(callees), entrypoint, uncalled))
+}
+
+/// The other packages a walk of a call goes into (`needs::Other`, cl-1123): each App its environment holds besides its own, by its
+/// distribution. A static reading, before its environment is built, holds none.
+fn others(callees: &[crate::catalog::Callee]) -> Vec<needs::Other<'_>> {
+    callees.iter().map(|callee| (callee.distribution.as_str(), &callee.interface)).collect()
+}
+
+/// What the rules of `entrypoint` in `interface` say of the request `input` (`needs::answers`, cl-1103): each model slot or
+/// called function it needs, and each it doesn't. A call sent no request (a warm run, a hint) has no answers: its ruled slots are
+/// as on-demand ones.
+fn ruled(interface: &Value, entrypoint: &str, input: &Value) -> needs::Answers {
+    match (api::interface::entrypoint(interface, entrypoint), input.is_null()) {
+        (Some(entry), false) => needs::answers(entry, input),
+        _ => needs::Answers::default(),
+    }
+}
+
+/// The request `spec`'s rules read: the one sent. A warm run sent none names no request, which is not a request of defaults.
+fn asked(spec: &Spec) -> &Value {
+    static NONE: Value = Value::Null;
+    match spec.warm && spec.input.as_object().is_some_and(serde_json::Map::is_empty) {
+        true => &NONE,
+        false => &spec.input,
+    }
+}
+
+/// What run `spec` wants of `interface`'s models, by slot (`needs::wants`, cl-1103): what its function's rules say of its request
+/// (`ruled`), a predicted request's as a sent one's (cl-1123), walked over the functions it calls, its own package's and those of
+/// the others its environment holds (`callees`).
+fn wants_of(interface: &Value, callees: &[crate::catalog::Callee], spec: &Spec) -> needs::Wants {
+    needs::wants(interface, &others(callees), &spec.entrypoint, &ruled(interface, &spec.entrypoint, asked(spec)))
+}
+
+/// Whether `installation` declares a public entrypoint `name` for a warm set.
+fn declares(installation: &Installation, name: &str) -> Result<bool, Refused> {
+    let interface: Value = serde_json::from_slice(&installation.interface)
+        .map_err(|_| refused("package_interface_invalid", "held interface is corrupt"))?;
+    let entry = api::interface::entrypoint(&interface, name);
+    if let Some(entry) = entry {
+        public_root(entry)?;
+    }
+    Ok(entry.is_some())
+}
+fn public_root(entry: &Value) -> Result<(), Refused> {
+    if api::interface::internal(entry) {
+        return Err(refused(
+            "callable_internal",
+            format!("{} is an internal package function, which only its package's own code calls: `cozy run <package>` lists the ones you can", api::interface::name(entry).unwrap_or_default()),
+        ));
+    }
+    Ok(())
+}
+/// The CLI's `%XX` file-name escape (`cozy model upload`), undone.
+fn unescape(name: &str) -> String {
+    let bytes = name.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], name.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(byte)) => { out.push(byte); i += 3; }
+            (byte, _) => { out.push(byte); i += 1; }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+fn refused(code: &'static str, message: impl Into<String>) -> Refused {
+    Refused {
+        code,
+        message: message.into(),
+    }
+}
+
+/// A warm choice made present (`Runs::present`): its header, the commit naming it, its result
+/// row, the folder it was admitted from, and the store that holds it when that is not the machine's: a project's run's weights
+/// output is in that project's store (cl-984), read there by an upload that is the project's work (cl-993).
+struct Present {
+    header: ObjectRef,
+    tree: Option<ObjectRef>,
+    row: Value,
+    folder: Option<model_folder::Folder>,
+    own_store: Option<Arc<crate::storage::Store>>,
+}
+
+/// A commit's repo files (configs, a tokenizer), which go with its header.
+fn repo_files(store: &tensorfs::store::Store, tree: Option<&ObjectRef>) -> Result<std::collections::BTreeMap<String, ObjectRef>, Refused> {
+    let Some(tree) = tree else { return Ok(Default::default()) };
+    store.tree(tree).map(|t| t.repo_files().map(|(p, r)| (p.to_owned(), r.clone())).collect())
+        .map_err(|e| refused("checkpoint_invalid", e.to_string()))
+}
+
+/// A named commit (tree) or header already held for an upload; a local one never falls back to a
+/// remote repository or its newest release.
+fn held_tree(store: &crate::storage::Store, choice: &stored::ModelChoice) -> Result<Option<crate::published::Named>, Refused> {
+    let Some(manifest) = choice.manifest.as_ref().filter(|_| !choice.model.is_empty()) else {
+        return Ok(None);
+    };
+    let id = tensorfs::sha256::hex(&manifest.digest);
+    let object = match crate::storage::held(store, &id) {
+        Ok(object) => object,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !choice.model.starts_with("local/") => return Ok(None),
+        Err(error) => return Err(refused("checkpoint_absent", format!("held checkpoint sha256:{id}: {error}"))),
+    };
+    let named = |lane, tree, header| crate::published::Named {
+        model: choice.model.clone(), release: choice.release.clone(), lane, tree, header: Some(header), reasons: vec![],
+    };
+    let Some(parsed) = crate::storage::tree_or_header(store, &object).map_err(|error| refused("checkpoint_invalid", error.to_string()))? else {
+        return Ok(Some(named(choice.lane.clone(), None, object)));
+    };
+    let header = parsed.header().map_err(|error| refused("checkpoint_invalid", error.to_string()))?.1.clone();
+    Ok(Some(named(parsed.lane, Some(object), header)))
+}
+
+/// `header` with its repo `files` as a new commit of `destination` in lane `lane`, uploaded from
+/// `store` to the run's TensorFS endpoint under the requester's newest capability at its Hub, else the
+/// one the request carried.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upload(
+    options: &api::machine::TensorFSOptions, hub: Option<&hub::Source>, destination: &str, lane: &str,
+    header: &ObjectRef, files: &std::collections::BTreeMap<String, ObjectRef>, store: &tensorfs::store::Store,
+    control: &tensorfs::fetch::UploadControl<'_>,
+) -> Result<tensorfs::fetch::Uploaded, Refused> {
+    use tensorfs::fetch::{bearer, upload_checkpoint, Client, Endpoint, SourcePolicy};
+    let failed = |error: String| refused("upload_failed", error);
+    // A lane the precision table names is the weights' width: never int8 weights labelled bf16.
+    let read = store.read(header).map_err(|e| e.to_string())
+        .and_then(|bytes| tensorfs::format::Header::from_cbor(&bytes).map_err(|e| e.to_string()))
+        .map_err(|e| refused("checkpoint_invalid", e))?;
+    let held = crate::precision::Profile::of(&read);
+    let named = crate::precision::bits(lane);
+    if named > 0 && held.bits > 0 && named != held.bits {
+        return Err(refused("commit_lane_mismatch", format!(
+            "lane {lane} is {named}-bit, and these weights are {} ({}-bit): name the lane they hold (`--lane {}`)", held.family, held.bits, held.family)));
+    }
+    let commit = tensorfs::format::Tree::of(lane, header.clone(), files).map_err(|e| refused("invalid_request", e.to_string()))?;
+    let tree = store.put_tree(&commit).map_err(|e| failed(e.to_string()))?;
+    let policy = SourcePolicy { any_host: true, max_redirects: 8, ..Default::default() };
+    let client = match options.ca_der.is_empty() {
+        true => Ok(Client::new(policy)),
+        false => Client::with_roots(policy, hub::pem(&options.ca_der).as_bytes()),
+    }.map_err(|error| failed(error.to_string()))?;
+    let token = match hub.and_then(|hub| hub.capability_at(&options.endpoint)) {
+        Some(capability) => Some(capability as Arc<dyn tensorfs::fetch::TokenProvider>),
+        None => (!options.token.is_empty()).then(|| bearer(options.token.clone())),
+    };
+    let anonymous = token.is_none();
+    let mut endpoint = Endpoint::new(&client, &options.endpoint, token).map_err(|error| failed(error.to_string()))?;
+    if anonymous {
+        endpoint = endpoint.anonymous();
+    }
+    let runtime = tensorfs::fetch::runtime().map_err(|error| failed(error.to_string()))?;
+    runtime.block_on(upload_checkpoint(&endpoint, destination, &tree, store, control)).map_err(|error| failed(error.to_string()))
+}
+
+impl Runs {
+    /// Run `id`'s place in this machine's install and download lines (cl-905), `rank` within it: a
+    /// started run's call first, then each root in job order (its acceptance, as its GPU work
+    /// queues); a project's fetch ahead behind every run, as the job it prepares will be; a prepare
+    /// item behind those, where its list has it (`ahead::place`).
+    fn order(&self, id: &str, spec: &Spec, rank: u32) -> u64 {
+        self.place(id, fetches_ahead(spec), rank)
+    }
+
+    /// `order`, for a run that fetches ahead or not.
+    fn place(&self, id: &str, ahead: bool, rank: u32) -> u64 {
+        use crate::origin::priority;
+        match self.service.engine.get(id) {
+            Ok(record) if !record.invocation.parent.is_empty() => priority::next(call_order(&record), rank),
+            // A caller's guess goes at its item's place in its list, not at its run's acceptance (cl-1278).
+            Ok(_) if ahead && crate::ahead::guess(&self.service.engine.caller_id(id)) => {
+                priority::prepare(crate::ahead::place(&self.service.engine.caller_id(id)), false, rank)
+            }
+            Ok(record) if ahead => priority::ahead(record.root_seq(), rank),
+            Ok(record) => priority::next(record.root_seq(), rank),
+            Err(_) => priority::BEHIND,
+        }
+    }
+
+    fn asker(&self, id: &str, spec: &Spec) -> Asker {
+        // A caller's guess resolves ahead of every guess's weights, still behind every run (cl-1104): what a changed guess reads is
+        // known at once, never once the guess before it has fetched all it wanted, and what that one wanted alone ends (`ahead::put`).
+        let order = match fetches_ahead(spec) && crate::ahead::guess(&self.service.engine.caller_id(id)) {
+            true => crate::origin::priority::prepare(0, false, 0),
+            false => self.order(id, spec, 0),
+        };
+        Asker { owner: spec.owner.clone(), providers: spec.providers.clone(), gpus: spec.gpus, order }
+    }
+
+    /// What run `id` needs of `installation` (`access::Needs`, cl-1102), whose environment need not be built yet (cl-966): `wants`,
+    /// what it wants of its models by slot (cl-1103), resolved to the checkpoints of each function it names, its own or one it calls
+    /// (`published::predicted`), each at once, in its package's order. Another package's function (`<distribution>/<function>`,
+    /// cl-1123) resolves as its child run will: in the App of `callees`, its environment's, that holds it, with the choices addressed
+    /// to its slots and its own default lane (`child_spec`). A called function that doesn't resolve is left out, said; its own is the
+    /// run's refusal. `own`: its own function's plan, when its preparation made one (cl-1281: one with slots that calls others).
+    #[allow(clippy::too_many_arguments)]
+    fn needs(
+        &self, id: &str, installation: &Installation, callees: &[crate::catalog::Callee], hub: Option<hub::Source>, asker: &Asker,
+        entrypoint: &str, wants: &needs::Wants, (models, lane): (&[stored::ModelChoice], &str), own: Option<&Plan>, observe: Option<&Report>,
+        stop: Option<&Stop>,
+    ) -> Result<crate::access::Needs, Refused> {
+        let predicted = |named: &str| -> Result<Option<Plan>, Refused> {
+            let (held, function, own, lane) = match named.split_once('/') {
+                None => (installation.clone(), named, models.iter().filter(|c| own_choice(c, named)).cloned().collect::<Vec<_>>(), lane),
+                Some((distribution, function)) => {
+                    let callee = callees.iter().find(|callee| callee.distribution == distribution)
+                        .ok_or_else(|| refused("child_undeclared", format!("this environment holds no package {distribution}")))?;
+                    let held = self.callee_view(installation.clone(), &callee.application)?;
+                    let prefix = format!("{function}.");
+                    let own: Vec<_> = models.iter().filter_map(|choice| {
+                        let parameter = addressed(&choice.parameter, &held.package, &callee.interface).filter(|path| path.starts_with(&prefix))?;
+                        Some(stored::ModelChoice { parameter, ..choice.clone() })
+                    }).collect();
+                    (held, function, own, "")
+                }
+            };
+            let request = self.request(id, Some(held), None, hub.clone(), asker, function, &own, lane);
+            let report = observe.cloned().map(|report| Box::new(move |stage: &str, done: u64, total: u64| report(stage, done, total)) as crate::published::Observer);
+            self.publisher.predicted(&self.service, &request, report, stop).map_err(|(code, message)| refused(code, message))
+        };
+        let functions = wants.functions();
+        let private = crate::private_io::current();
+        let each: Vec<_> = std::thread::scope(|scope| {
+            let each: Vec<_> = functions.iter().map(|function| scope.spawn(|| match own.filter(|_| *function == entrypoint) {
+                Some(plan) => Ok(Some(plan.clone())),
+                None => crate::private_io::within(private.clone(), || predicted(function)),
+            })).collect();
+            each.into_iter().map(|read| read.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+        });
+        // Each plan by the package it is of (none: its own), as a slot names it.
+        let mut plans = vec![];
+        for (function, read) in functions.into_iter().zip(each) {
+            match read {
+                Ok(plan) => plans.extend(plan.map(|plan| (function.split_once('/').map(|(distribution, _)| distribution), plan))),
+                Err(error) if function == entrypoint => return Err(error),
+                Err(error) => match crate::private_io::current().is_none() {
+                    true => tracing::warn!("run {id}: {function}'s weights aren't fetched ahead: {}", error.message),
+                    false => tracing::warn!("private run {id}: model prefetch is unavailable"),
+                },
+            }
+        }
+        let selected = |slot: &str| {
+            let (package, path) = slot.split_once('/').map_or((None, slot), |(distribution, path)| (Some(distribution), path));
+            plans.iter().filter(|(of, _)| *of == package).find_map(|(_, plan)| plan.reads(path))
+        };
+        Ok(crate::access::Needs::of(needs::resolved(wants, selected)))
+    }
+
+    /// The run this id already names, if its spec is `digest`; another spec is a conflict.
+    pub(crate) fn existing(&self, actor: &str, id: &str, digest: &str) -> Result<Option<Execution>, Refused> {
+        match self.service.engine.get_public(Some(actor), id) {
+            Ok(run) if run.canceled_before_acceptance && run.state == crate::journal::State::Canceled => Ok(Some(run)),
+            Ok(run) if run.submission.as_ref().is_some_and(|s| s.invocation_digest == digest) => Ok(Some(run)),
+            Ok(_) => Err(refused("run_id_conflict", "this run id already names another run spec")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Accepts the run (or answers the one this id already names) and starts its preparation:
+    /// an admission of one (`admit`).
+    pub(crate) fn submit(self: &Arc<Self>, actor: &str, id: &str, spec: Spec) -> Result<Execution, Refused> {
+        let (run, _) = self.admit(actor, vec![(id.to_string(), spec)])?.pop().expect("one run admitted")?;
+        Ok(run)
+    }
+
+    /// Accepts `runs` as one admission (cl-816): each new one is journaled with the others, in one
+    /// transaction, before any prepares, so the scheduler packs them together as the machine's
+    /// quote did. Each answers its run (the one its id already names, too) and whether it is new,
+    /// or why it was refused, alone. An accepted run is answered before its inputs are checked:
+    /// they may be gone since.
+    pub(crate) fn admit(self: &Arc<Self>, actor: &str, runs: Vec<(String, Spec)>) -> io::Result<Vec<Result<(Execution, bool), Refused>>> {
+        // Object sweeps stay out from validation through acceptance.
+        let custody = self.objects.guard();
+        let mut answers: Vec<Option<Result<(Execution, bool), Refused>>> = vec![];
+        let mut drafts = vec![];
+        for (id, spec) in runs {
+            match self.draft(actor, &id, &spec) {
+                Ok(Drafted::New(invocation, references)) => {
+                    drafts.push((answers.len(), id, spec, invocation, references));
+                    answers.push(None);
+                }
+                Ok(Drafted::Held(run)) => {
+                    // A run a restart left `needs_access` takes the re-sent spec's access and prepares on.
+                    if self.service.engine.unpark(&run.id)? {
+                        self.prepare_later(actor, &run.id, spec)?;
+                    }
+                    answers.push(Some(Ok((*run, false))))
+                }
+                Err(refusal) => answers.push(Some(Err(refusal))),
+            }
+        }
+        // A list's items are sent again after a restart (Calcifer re-sends its lists): their acceptance needn't outlive a crash, so it
+        // isn't synced. Synced, it waited ~1 s for the disk while the machine downloaded at full speed (cl-1123, 44087750572).
+        let synced = !drafts.iter().all(|(_, id, ..)| crate::ahead::hidden(id));
+        let accepting = (drafts.iter_mut())
+            .map(|(_, id, spec, invocation, references)| crate::journal::Accepting {
+                id,
+                digest: &spec.digest,
+                invocation: std::mem::take(&mut **invocation),
+                objects: references,
+                // Nor is it kept for a restart: its list is sent again, and the start forgets it (`Journal::forget_lists`).
+                spec: if crate::ahead::hidden(id) { &[] } else { spec.journaled.as_slice() },
+            })
+            .collect();
+        let accepted = self.service.engine.accept_runs(actor, accepting, synced)?;
+        drop(custody);
+        for ((at, _, spec, ..), accepted) in drafts.into_iter().zip(accepted) {
+            answers[at] = Some(match accepted {
+                Ok((record, new)) => {
+                    if new {
+                        self.prepare_later(actor, &record.id, spec)?;
+                    }
+                    Ok((record, new))
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(refused("run_id_conflict", error.to_string())),
+                Err(error) => Err(refused("invalid_run_id", error.to_string())),
+            });
+        }
+        Ok(answers.into_iter().map(|answer| answer.expect("each run answered")).collect())
+    }
+
+    /// New run `id` as the journal takes it, and the objects it takes custody of, under the
+    /// caller's custody guard; or the run the id already names with this spec.
+    fn draft(&self, actor: &str, id: &str, spec: &Spec) -> Result<Drafted, Refused> {
+        if let Some(run) = self.existing(actor, id, &spec.digest)? {
+            return Ok(Drafted::Held(Box::new(run)));
+        }
+        if !spec.input.is_object() {
+            return Err(refused(
+                "invalid_request",
+                "the payload is a JSON object of the function's parameters",
+            ));
+        }
+        let mut references = Vec::new();
+        let unwritten = |input: &str| refused("input_unwritten", format!("input {input} was not written to this machine"));
+        for input in &spec.inputs {
+            let path = match self.objects.path(actor, &input.digest)? {
+                Some((path, length)) if length == input.length => path,
+                _ => return Err(unwritten(&input.input_id)),
+            };
+            references.push(ObjectRef {
+                sha256: input.digest.trim_start_matches("sha256:").into(),
+                length: input.length,
+            });
+            if input.media_type != api::tree::MEDIA {
+                continue;
+            }
+            // A tree's files were written too: each its manifest names.
+            let files = crate::trees::parse(&std::fs::read(path)?)
+                .map_err(|e| refused("invalid_request", format!("input tree {}: {e}", input.input_id)))?;
+            for (member, object) in files {
+                if self.objects.path(actor, &format!("sha256:{}", object.sha256))?.is_none_or(|(_, held)| held != object.length) {
+                    return Err(unwritten(&format!("{}/{member}", input.input_id)));
+                }
+                references.push(object);
+            }
+        }
+        // A local source is refused here, not accepted to fail: the run takes custody of its
+        // objects now, and a refused id is free for the client to write them and send again.
+        if let Source::Local(digest) = &spec.source {
+            references.extend(self.local.written(actor, digest)?);
+        }
+        // A release's install card its controller sent, and the wheels it names (cl-1127).
+        if let Source::Release { card, .. } = &spec.source {
+            if !card.is_empty() {
+                references.extend(crate::published::card_objects(&self.objects, actor, card)?);
+            }
+        }
+        // A written file a warm run makes into a model (`object://sha256:<hex>/<file>`).
+        for choice in &spec.models {
+            // A folder is bound to one retained input tree, never an arbitrary store path.
+            model_folder::input(spec, choice)?;
+            let Some(hex) = choice.source.strip_prefix("object://").and_then(|rest| rest.split('/').next()) else {
+                continue;
+            };
+            let sha256 = hex.trim_start_matches("sha256:").to_string();
+            match self.objects.path(actor, &format!("sha256:{sha256}"))? {
+                Some((_, length)) => references.push(ObjectRef { sha256, length }),
+                None => return Err(unwritten(&choice.source)),
+            }
+        }
+        self.objects.retain(&references)?;
+        let package = match &spec.source {
+            Source::Release { package, .. } => package.clone(),
+            Source::Installation(alias) => alias.clone(),
+            Source::Local(digest) => format!("local:{digest}"),
+            Source::Models => "models".into(),
+        };
+        let draft = crate::journal::Invocation {
+            local_private: spec.local_private.clone(),
+            package,
+            generation: String::new(),
+            module: String::new(),
+            entrypoint: spec.entrypoint.clone(),
+            // A list item's request stays in memory (cl-1123): it comes with no project's scope, and a draft is the project's.
+            input: match crate::ahead::hidden(id) {
+                true => serde_json::Value::Object(Default::default()),
+                false => spec.input.clone(),
+            },
+            attention_kernel: spec.attention_kernel.clone(),
+            attention_capture: spec.attention_capture.clone(),
+            gpus: spec.gpus,
+            lane: spec.lane.clone(),
+            inputs: spec.inputs.clone(),
+            parent: spec.parent.clone(),
+            prepares: spec.warm || spec.remove,
+            background: crate::ahead::guess(id),
+            ..Default::default() // root and family: stamped at acceptance
+        };
+        Ok(Drafted::New(Box::new(draft), references))
+    }
+
+    /// The GPUs `run`'s root took; 0: none, or not yet, as while the machine has yet to choose them (cl-1187): its call then takes
+    /// its widest, fitted to its root's lane as it binds.
+    fn root_width(&self, run: &str) -> u32 {
+        let engine = &self.service.engine;
+        let Ok(record) = engine.get(run) else { return 0 };
+        let root = match record.invocation.root.as_str() {
+            "" => record,
+            root => match engine.get(root) {
+                Ok(root) => root,
+                Err(_) => return 0,
+            },
+        };
+        let open = crate::estimate::chooses(&root) && self.service.pool().is_some_and(|pool| pool.open(root.root_seq()));
+        if open { 0 } else { root.width }
+    }
+
+    /// Prepare accepted run `run` on a thread of its own, which ends the run unless it binds.
+    pub(crate) fn prepare_later(self: &Arc<Self>, actor: &str, run: &str, mut spec: Spec) -> io::Result<()> {
+        // The accepted record is authoritative, including inherited internal child scope.
+        // A closed/unavailable private view is an error, never ordinary preparation.
+        spec.local_private = self.service.engine.private_storage(run)?;
+        let (this, actor, run) = (self.clone(), actor.to_string(), run.to_string());
+        let thread = std::thread::Builder::new().name(format!("prepare-{run}"));
+        thread.spawn(move || crate::private_io::within(spec.local_private.clone(), || {
+            let stoppable = this.service.engine.stoppable(&run);
+            // A panic (a thread the container's task cap refused) ends the run FAILED: no
+            // preparation outlives the thread that would end it.
+            let prepared = std::panic::AssertUnwindSafe(|| this.prepare(&actor, &run, spec, &stoppable));
+            let outcome = std::panic::catch_unwind(prepared).unwrap_or_else(|panic| {
+                let text = panic.downcast_ref::<String>().cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
+                Err(refused("preparation_failed", text.unwrap_or_else(|| "the preparation panicked".into())))
+            });
+            let ended = match outcome {
+                Ok(None) => Ok(()),
+                Ok(Some(result)) => this.service.engine.end_preparation(&run, Outcome::Completed(result)).map(drop),
+                Err(Refused { code, message }) => {
+                    let origin = if code.starts_with("invalid") || code.ends_with("_absent") { 6 } else { 3 };
+                    let failure = Failure { status: 3, cause: 7, origin, code: code.into(), message };
+                    this.service.engine.end_preparation(&run, Outcome::Failed(failure)).map(drop)
+                }
+            };
+            this.local.prepared(&run);
+            // A list's item that ended wants nothing more: what its list dropped for it ends too (`ahead::put`).
+            crate::ahead::ended(&this, &this.service.engine.caller_id(&run));
+            if let Err(error) = ended {
+                crate::private_io::warning(&this.service.engine, &run, format_args!("preparation: {error}"));
+            }
+        }))?;
+        Ok(())
+    }
+
+    /// A warm run's model choices made present when it names no entrypoint (`cozy package
+    /// install`, `cozy model install`) or no code (`cozy model upload`, of a file or a run's output): a
+    /// Hub checkpoint downloaded, a provider source or a written file (`object://`) made, a
+    /// checkpoint this machine holds (a run's weights output, a `local/` alias) found. With a
+    /// weights destination the one choice is put there: a `local/` alias held by name, or a
+    /// repository at the run's TensorFS endpoint.
+    /// A written file (`object://sha256:<hex>/<name>`, `cozy model upload ./model.safetensors`) as the
+    /// import reads it: the signer's stored object, linked under its file's name (the name is its
+    /// format to the import). None: `source` is no written file.
+    fn written(&self, actor: &str, source: &str) -> Result<Option<PathBuf>, Refused> {
+        let Some(rest) = source.strip_prefix("object://") else {
+            return Ok(None);
+        };
+        let (digest, name) = rest.split_once('/').unwrap_or((rest, ""));
+        let name = unescape(name);
+        let unwritten = || refused("input_unwritten", format!("{source} was not written to this machine"));
+        if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
+            return Err(refused("invalid_request", format!("{source} names no file")));
+        }
+        let (object, _) = self.objects.path(actor, digest)?.ok_or_else(unwritten)?;
+        let dir = self.publisher.store().root().join("tmp").join(format!("written-{}", digest.trim_start_matches("sha256:")));
+        std::fs::create_dir_all(&dir)?;
+        let file = dir.join(&name);
+        if !file.is_file() {
+            std::fs::hard_link(&object, &file).or_else(|_| std::fs::copy(&object, &file).map(drop))?;
+        }
+        Ok(Some(file))
+    }
+
+    fn warm_models(
+        &self,
+        actor: &str,
+        id: &str,
+        spec: &Spec,
+        observe: &(dyn Fn(&str, u64, u64) + Sync),
+        stoppable: &Stoppable,
+    ) -> Result<Vec<Value>, Refused> {
+        let destination = spec.weights_destination.trim_start_matches("model://");
+        // A composition by reference: choice `base[:<component>,…]` is the model the one upload starts from.
+        // Files it adds to the checkpoint: choice `add:<component>/<path>`, an `object://` input each.
+        let (adds, models): (Vec<&stored::ModelChoice>, Vec<&stored::ModelChoice>) =
+            spec.models.iter().partition(|choice| choice.parameter.starts_with(api::machine::ADD));
+        let (bases, choices): (Vec<&stored::ModelChoice>, Vec<&stored::ModelChoice>) =
+            models.into_iter().partition(|choice| choice.parameter.split(':').next() == Some(api::machine::BASE));
+        if !destination.is_empty() && choices.len() != 1 {
+            return Err(refused("invalid_request", "a weights destination takes one model"));
+        }
+        let base = match bases.as_slice() {
+            [] => None,
+            [base] if destination.is_empty() || destination.starts_with("local/") => {
+                return Err(refused("invalid_request", format!("{}: a model composed on a base uploads to a Hub model", base.parameter)));
+            }
+            [base] => {
+                let names: Vec<String> = base.parameter.split_once(':').map_or(vec![], |(_, names)| names.split(',').map(str::to_owned).collect());
+                if names.iter().any(|n| n.is_empty()) {
+                    return Err(refused("invalid_request", format!("{}: name components as base:<component>[,<component>…]", base.parameter)));
+                }
+                Some((*base, names))
+            }
+            _ => return Err(refused("invalid_request", "a model has one base")),
+        };
+        // An upload goes to the run's TensorFS endpoint: a new commit of `org/name`, in the run's
+        // lane.
+        let endpoint = match (destination.is_empty() || destination.starts_with("local/"), &spec.tensorfs) {
+            (true, _) => None,
+            (false, Some(_)) if !tensorfs::format::label(&spec.lane) =>
+                return Err(refused("invalid_request", format!("an upload to {destination} names its commit's lane"))),
+            (false, Some(options)) => Some(options),
+            (false, None) => return Err(refused("upload_endpoint_absent",
+                format!("uploading to {destination} takes the run's TensorFS endpoint (`tensorfs` options), and it carries none"))),
+        };
+        let publisher = &self.publisher;
+        let hub = spec.hub.clone().or_else(|| self.own_hub.clone());
+        let mut models = vec![];
+        for choice in choices {
+            // An upload of some of its components: choice `model:<component>,…`.
+            let (parameter, kept) = match choice.parameter.split_once(':') {
+                Some((parameter, names)) => (parameter, names.split(',').map(str::to_owned).collect::<Vec<_>>()),
+                None => (choice.parameter.as_str(), vec![]),
+            };
+            if kept.iter().any(|name| !tensorfs::format::segment(name)) || (!kept.is_empty() && base.is_some()) {
+                return Err(refused("invalid_request", format!("{}: name components as model:<component>[,<component>…], on no base", choice.parameter)));
+            }
+            let choice = &stored::ModelChoice { parameter: parameter.to_owned(), ..choice.clone() };
+            // On a base, cut to components, or with files added, a Hub checkpoint is referenced too: its header and tree are enough.
+            let structure = base.is_some() || !adds.is_empty() || !kept.is_empty();
+            let Present { mut header, mut tree, mut row, folder, own_store } = self.present(actor, id, spec, choice, structure, observe, stoppable)?;
+            if own_store.is_some() && destination.starts_with("local/") {
+                return Err(refused("invalid_request", "a project's run's weights output stays in its project: upload it to a Hub model"));
+            }
+            let upload_store = folder.as_ref().map_or(own_store.as_deref().unwrap_or(publisher.store().as_ref()), |folder| &folder.store);
+            if !kept.is_empty() {
+                if folder.is_some() {
+                    return Err(refused("invalid_request", "a CozyTensors folder uploads as it is; cut a model to components"));
+                }
+                let read = publisher.store().read(&header).map_err(|e| e.to_string())
+                    .and_then(|bytes| tensorfs::format::Header::from_cbor(&bytes).map_err(|e| e.to_string()))
+                    .map_err(|e| refused("model_resolution_failed", format!("{}: {e}", header.id())))?;
+                let cut = tensorfs::import::base::only(&read, &kept).map_err(|e| refused("model_components_refused", e.to_string()))?;
+                let bytes = cut.to_cbor().map_err(|e| refused("model_components_refused", e.to_string()))?;
+                header = publisher.store().put_bytes(&bytes).map_err(|e| refused("model_components_refused", e.to_string()))?;
+                let from = if choice.source.is_empty() { choice.model.clone() } else { choice.source.clone() };
+                row["source_checkpoint"] = row["checkpoint"].take();
+                row["checkpoint"] = json!(header.id());
+                row["components"] = json!(kept.iter().map(|name| (name.clone(), from.clone())).collect::<std::collections::BTreeMap<_, _>>());
+            }
+            if let Some((base, names)) = &base {
+                if folder.is_some() {
+                    return Err(refused("invalid_request", "a CozyTensors folder uploads as it is; compose from a model"));
+                }
+                // Its header and tree only: what the composition keeps stays the Hub's objects.
+                let on = self.present(actor, id, spec, base, true, observe, stoppable)?;
+                let record = tensorfs::import::base::Base {
+                    model: base.model.clone(),
+                    release: on.row["release"].as_str().unwrap_or_default().to_owned(),
+                    lane: on.row["lane"].as_str().unwrap_or_default().to_owned(),
+                    checkpoint: on.tree.as_ref().map(ObjectRef::id).unwrap_or_default(),
+                    header: on.header.id(),
+                };
+                observe("composing", 0, 0);
+                // A Hub checkpoint is a model already: its own data stands, and the base gives only what it
+                // lacks (xs-183). A converted source's parts go into the base, under its classes, configs and files.
+                let checkpoint = choice.source.is_empty() && !choice.model.is_empty() && !choice.model.starts_with("local/");
+                if checkpoint && names.is_empty() {
+                    let read = |object: &ObjectRef| {
+                        publisher.store().read(object).map_err(|e| e.to_string())
+                            .and_then(|bytes| tensorfs::format::Header::from_cbor(&bytes).map_err(|e| e.to_string()))
+                            .map_err(|e| refused("model_resolution_failed", format!("{}: {e}", object.id())))
+                    };
+                    let text = |s: &str| tensorfs::format::Value::Str(s.to_owned());
+                    let from = std::collections::BTreeMap::from([
+                        ("model".to_owned(), text(&record.model)),
+                        ("release".to_owned(), text(&record.release)),
+                        ("lane".to_owned(), text(&record.lane)),
+                        ("header".to_owned(), text(&record.header)),
+                    ]);
+                    let (own, theirs) = (read(&header)?, read(&on.header)?);
+                    let source = row["checkpoint"].take();
+                    if tensorfs::family::Facts::of(&own).is_some_and(|facts| facts.lora) {
+                        // A LoRA is never filled from its base: its base names the family its `adapter` record says
+                        // its factors fit (xs-183), and nothing else of it changes.
+                        let family = tensorfs::family::family_of(&theirs).ok_or_else(|| {
+                            refused("model_compose_refused", format!("{} verifies as no family, so it names none for {}", base.model, choice.model))
+                        })?;
+                        let adapters = tensorfs::family::unrecorded_adapters(&own, &family);
+                        if adapters.is_empty() {
+                            observe(&format!("{} records nothing new of {family}", choice.model), 0, 0);
+                        } else {
+                            let complete = tensorfs::family::with_adapters(&own, &adapters).map_err(|e| refused("model_compose_refused", e.to_string()))?;
+                            let bytes = complete.to_cbor().map_err(|e| refused("model_compose_refused", e.to_string()))?;
+                            header = publisher.store().put_bytes(&bytes).map_err(|e| refused("model_compose_refused", e.to_string()))?;
+                            let shown: std::collections::BTreeMap<&String, String> =
+                                adapters.iter().map(|(c, a)| (c, format!("{} {}", a.family, a.component))).collect();
+                            row["adapter"] = json!(shown);
+                        }
+                    } else {
+                        let made = tensorfs::import::base::inherit(&own, &header, &theirs, from)
+                            .map_err(|e| refused("model_compose_refused", format!("{} on {}: {e}", choice.model, base.model)))?;
+                        match made {
+                            Some((complete, took)) => {
+                                let bytes = complete.to_cbor().map_err(|e| refused("model_compose_refused", e.to_string()))?;
+                                header = publisher.store().put_bytes(&bytes).map_err(|e| refused("model_compose_refused", e.to_string()))?;
+                                row["took"] = json!({"components": took.components, "files": took.files});
+                            }
+                            None => observe(&format!("{} lacks nothing of {}", choice.model, base.model), 0, 0),
+                        }
+                    }
+                    row["base"] = on.row;
+                    row["source_checkpoint"] = source;
+                    row["checkpoint"] = json!(header.id());
+                } else {
+                    let composed = tensorfs::import::base::on_base(publisher.store(), &on.header, &header, names, &record)
+                        .map_err(|e| refused("model_compose_refused", e.to_string()))?;
+                    row["base"] = on.row;
+                    row["source_checkpoint"] = row["checkpoint"].take();
+                    row["checkpoint"] = json!(composed.header.id());
+                    row["components"] = json!(composed.components);
+                    (header, tree) = (composed.header, on.tree);
+                }
+            }
+            if !adds.is_empty() {
+                if folder.is_some() || destination.is_empty() || destination.starts_with("local/") {
+                    return Err(refused("invalid_request", "files are added to a checkpoint uploaded to a Hub model; a CozyTensors folder uploads as it is"));
+                }
+                let mut added = vec![];
+                for add in &adds {
+                    let at = add.parameter.trim_start_matches(api::machine::ADD);
+                    let Some((component, path)) = at.split_once('/') else {
+                        return Err(refused("model_add_invalid", format!("{at}: name it <component>/<path>")));
+                    };
+                    let file = self.written(actor, &add.source)?.ok_or_else(|| {
+                        refused("model_add_invalid", format!("{}: an added file is one written to this machine (object://)", add.source))
+                    })?;
+                    let bytes = std::fs::read(file)?;
+                    let object = publisher.store().put_bytes(&bytes).map_err(|e| refused("model_add_invalid", e.to_string()))?;
+                    added.push((component.to_owned(), path.to_owned(), object));
+                }
+                let read = publisher.store().read(&header).map_err(|e| e.to_string())
+                    .and_then(|bytes| tensorfs::format::Header::from_cbor(&bytes).map_err(|e| e.to_string()))
+                    .map_err(|e| refused("model_resolution_failed", format!("{}: {e}", header.id())))?;
+                let with = tensorfs::import::base::with_assets(&read, &added)
+                    .map_err(|e| refused("model_add_invalid", e.to_string()))?;
+                let bytes = with.to_cbor().map_err(|e| refused("model_add_invalid", e.to_string()))?;
+                header = publisher.store().put_bytes(&bytes).map_err(|e| refused("model_add_invalid", e.to_string()))?;
+                row["added"] = json!(added.iter().map(|(c, p, _)| format!("{c}/{p}")).collect::<Vec<_>>());
+                row["checkpoint"] = json!(header.id());
+            }
+            // A commit's repo files (configs, a tokenizer) go with its header: the base's, for a composition.
+            let files = repo_files(upload_store, tree.as_ref())?;
+            if let Some(name) = destination.strip_prefix("local/") {
+                // A local alias (`cozy model install … local/name`): the model, held by name.
+                crate::storage::set_local(publisher.store(), name, &header, &files, &spec.lane)
+                    .map_err(|e| refused("local_alias_refused", e.to_string()))?;
+                row["published"] = json!({"destination": destination, "checkpoint": header.id(), "converged": false});
+            } else if let Some(options) = endpoint {
+                let stage = format!("uploading to {destination}");
+                let control = tensorfs::fetch::UploadControl {
+                    cancelled: &|| stoppable.stop.is_cancelled(),
+                    progress: &|done, total| observe(&stage, done, total),
+                    retrying: &|line| observe(&format!("{stage}: {line}"), 0, 0),
+                    commit: &|| stoppable.commit(),
+                };
+                let uploaded = upload(options, hub.as_ref(), destination, &spec.lane, &header, &files, upload_store, &control)
+                    .map_err(|error| match stoppable.stop.is_cancelled() {
+                        true => refused(crate::published::CANCELED, "the upload was canceled before its commit; admitted objects remain available"),
+                        false => error,
+                    })?;
+                row["published"] = json!({"destination": destination, "commit": uploaded.checkpoint.id(), "lane": spec.lane,
+                    "checkpoint": header.id(), "converged": uploaded.converged,
+                    "sent": {"objects": uploaded.sent, "bytes": uploaded.bytes}});
+            }
+            models.push(row);
+        }
+        Ok(models)
+    }
+
+    /// One warm choice made present: a Hub checkpoint downloaded (its header and tree alone when
+    /// `structure`: a composition's base and a Hub source on it), a provider source or a written file (`object://`)
+    /// made, a checkpoint this machine holds (a run's weights output, a `local/` alias) found, or
+    /// a CozyTensors folder admitted. Its header, the commit that names it when one does, and its
+    /// result row.
+    #[allow(clippy::too_many_arguments)]
+    fn present(
+        &self,
+        actor: &str,
+        id: &str,
+        spec: &Spec,
+        choice: &stored::ModelChoice,
+        structure: bool,
+        observe: &(dyn Fn(&str, u64, u64) + Sync),
+        stoppable: &Stoppable,
+    ) -> Result<Present, Refused> {
+        let stop = Some(&stoppable.stop);
+        let destination = spec.weights_destination.trim_start_matches("model://");
+        let publisher = &self.publisher;
+        let hub = spec.hub.clone().or_else(|| self.own_hub.clone());
+        let hub_access = || {
+            hub.as_ref().ok_or_else(|| {
+                refused("hub_access_absent", "This run uses the Hub, and the computer that sent it isn't signed in. Sign in to the Hub there, then run it again.")
+            })
+        };
+        let folder = model_folder::prepare(self, actor, spec, choice, stoppable)?;
+        let mut own_store = None;
+        // Each model's header, and the tree that names it when one does.
+        let (header, tree, row) = if let Some(folder) = &folder {
+            let row = json!({"parameter": choice.parameter, "source": choice.source, "tree": folder.tree.id()});
+            (folder.header.clone(), Some(folder.tree.clone()), row)
+        } else if !choice.source.is_empty() {
+            let written = self.written(actor, &choice.source)?;
+            let source = match &written {
+                Some(file) => crate::published::ModelSource::Written(file),
+                None => crate::published::ModelSource::Named(&choice.source),
+            };
+            let import = crate::activity::Import::new(&choice.source, &self.service.engine.caller_id(id));
+            let made = publisher.make_source(source, &choice.profiles, &choice.trained_on, &spec.providers, stop, &|stage, done, total| {
+                import.moved(stage, done, total);
+                observe(stage, done, total)
+            })?;
+            drop(import);
+            let row = json!({"parameter": choice.parameter, "source": choice.source,
+                "resolved": made.resolved, "profiles": made.profiles, "format": made.format,
+                "triggers": made.trigger, "repository": made.model, "checkpoint": made.header.id()});
+            let tree = crate::storage::local(publisher.store(), &made.model)?.map(|local| local.tree);
+            (made.header, tree, row)
+        } else if let (Some(name), None) = (choice.model.strip_prefix("local/"), &choice.manifest) {
+            // A local alias: the model this machine's store holds under that name.
+            let local = crate::storage::local(publisher.store(), &choice.model)
+                .map_err(|e| refused("checkpoint_absent", e.to_string()))?
+                .filter(|local| publisher.store().holds(&local.header))
+                .ok_or_else(|| refused("checkpoint_absent", format!("This machine doesn't have the model local/{name}. Download it to this machine as local/{name} first.")))?;
+            let row = json!({"parameter": choice.parameter,
+                "repository": choice.model, "checkpoint": local.header.id()});
+            (local.header, Some(local.tree), row)
+        } else if choice.model.is_empty() {
+            // A checkpoint this machine already holds (a run's output), by its header.
+            let header = choice.manifest.as_ref().ok_or_else(|| {
+                refused("invalid_request", format!("model choice {:?} names no model", choice.parameter))
+            })?;
+            let sha256 = tensorfs::sha256::hex(&header.digest);
+            let held = crate::storage::held(publisher.store(), &sha256)
+                .map_err(|_| refused("checkpoint_absent", format!("This machine doesn't have the model sha256:{sha256}. Run what made it on this machine, or choose a model from the Hub.")))?;
+            publisher.held_for(&self.service, hub_access().ok(), &held, self.order(id, spec, 0)).map_err(|(code, message)| refused(code, message))?;
+            let row = json!({"parameter": choice.parameter, "checkpoint": format!("sha256:{sha256}")});
+            (held, None, row)
+        } else if let Some(named) = if destination.is_empty() { None } else { self.held_named(id, choice, &mut own_store)? } {
+            // A Hub commit held here is the request's to publish only as the Hub serves it to its account.
+            let named = match named.tree.is_some() && !named.model.starts_with("local/") {
+                true => publisher.checkpoint(&self.service, hub_access()?, named, self.order(id, spec, 0)).map_err(|(code, message)| refused(code, message))?,
+                false => named,
+            };
+            let header = named.header().map_err(|(code, message)| refused(code, message))?.clone();
+            let row = json!({"parameter": choice.parameter, "repository": named.model,
+                "lane": named.lane, "tree": named.tree.as_ref().map(ObjectRef::id), "checkpoint": header.id()});
+            (header, named.tree, row)
+        } else {
+            // A Hub commit by name, or by hash; no lane is the Hub's pick for this machine's
+            // hardware.
+            let named = crate::published::choose(choice, &choice.parameter)
+                .map_err(|(code, message)| refused(code, message))?;
+            let hardware = self.service.gpu().map(|gpu| gpu.hardware(gpu.width() as u32)).unwrap_or_default();
+            let (stage, saving) = (format!("downloading {}", choice.model), format!("saving {}", choice.model));
+            // The machine's download of it, which its run waits on and says so, never its bytes (cl-1205), opened once bytes of it are
+            // absent: one all here is no download (Paul, 11-17: "when the weights are already resident, it'll do something like
+            // 'downloading weights... installing...' but those are just phases it's skipping").
+            let engine = &self.service.engine;
+            let waits: std::sync::Mutex<std::collections::BTreeMap<String, crate::activity::Waiting>> = std::sync::Mutex::default();
+            let room = |absent| self.service.room_for(id, absent);
+            let source = hub_access()?;
+            // The Hub's grant of the run's reads, waited for as it shows: each attempt it doesn't answer (cl-1189).
+            if let Some(capability) = &source.capability {
+                capability.granted(stop, &|said| observe(&said, 0, 0));
+            }
+            let downloaded = publisher.download(&self.service, source, named, &hardware, structure, self.order(id, spec, 0), stop, &room, &|done, total| {
+                // Every byte is here (a total this small is still only the header's): what is left is the disk's,
+                // and a slow one has held a run at 100% for over a minute with no word (tfs-143).
+                let now = if total >= 1 << 20 && done >= total { &saving } else { &stage };
+                let mut waits = waits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if waits.is_empty() && done < total {
+                    waits.insert(choice.model.clone(), crate::activity::wait(crate::activity::Kind::Download, &choice.model, &engine.caller_id(id)));
+                }
+                if waits.is_empty() {
+                    return;
+                }
+                waits.values().for_each(|wait| wait.moved(now, done, total));
+                if let Err(error) = engine.observe_waits(id, crate::access::waits_of(&waits, total.saturating_sub(done))) {
+                    tracing::warn!("run {id}: what it waits on: {error}");
+                }
+            });
+            if let Err(error) = engine.observe_waits(id, None) {
+                tracing::warn!("run {id}: what it waits on: {error}");
+            }
+            drop(waits);
+            let (named, landed) = downloaded?;
+            for reason in &named.reasons {
+                let warning = format!("{}: {reason}", named.model);
+                if let Err(error) = self.service.engine.append_warning(id, &warning) {
+                    crate::private_io::warning(&self.service.engine, id, format_args!("{warning} ({error})"));
+                }
+            }
+            let header = named.header().map_err(|(code, message)| refused(code, message))?.clone();
+            let read = publisher.store().read(&header).map_err(|e| e.to_string())
+                .and_then(|bytes| tensorfs::format::Header::from_cbor(&bytes).map_err(|e| e.to_string()))
+                .map_err(|e| refused("model_resolution_failed", e))?;
+            let profile = crate::precision::Profile::of(&read);
+            let tree = named.tree.as_ref().map(ObjectRef::id);
+            let row = json!({"parameter": choice.parameter, "repository": named.model,
+                "release": named.release, "lane": named.lane, "precision": profile.family, "tree": tree,
+                "checkpoint": header.id(), "bytes": {"hub": landed.origin, "volume": landed.volume, "local": landed.local}});
+            (header, named.tree, row)
+        };
+        Ok(Present { header, tree, row, folder, own_store })
+    }
+
+    /// A commit held here for an upload (`held_tree`): in the machine's store, else in run `id`'s own, which is then `own_store`.
+    fn held_named(&self, id: &str, choice: &stored::ModelChoice, own_store: &mut Option<Arc<crate::storage::Store>>)
+        -> Result<Option<crate::published::Named>, Refused> {
+        let machine = held_tree(self.publisher.store(), choice);
+        if matches!(machine, Ok(Some(_))) {
+            return machine;
+        }
+        let own = self.service.engine.store_for(id).map_err(|e| refused("checkpoint_absent", e.to_string()))?;
+        if own.root() == self.publisher.store().root() {
+            return machine;
+        }
+        let named = held_tree(&own, choice)?;
+        if named.is_some() {
+            *own_store = Some(own);
+        }
+        Ok(named)
+    }
+    /// A warning of run `id` by its `code`, which its controller keeps among the run's warnings (`cozy run watch --once`): on its root
+    /// run's log, a call's led by its function, as `Engine::append_warning` says one.
+    fn warn(&self, id: &str, code: &str, text: &str) {
+        let engine = &self.service.engine;
+        let said = engine.get(id).and_then(|record| match record.invocation.root.as_str() {
+            "" => engine.append_coded_warning(id, code, text),
+            root => engine.append_coded_warning(root, code, &format!("{}: {text}", record.invocation.entrypoint)),
+        });
+        if let Err(error) = said {
+            crate::private_io::warning(engine, id, format_args!("{text} ({error})"));
+        }
+    }
+
+    /// What run `id` reads of the models its call waits on (`selected`), as its function's (cl-967); none for a private one. Under
+    /// each name a quote looks the function up by: as its sender names it, which is all a machine that hasn't installed its package
+    /// knows; and, once `installation` holds it, as its runs here are timed (`estimate::functions`: its distribution's name, which
+    /// its sender's `_/name` never was, so a quote of an installed function found no reads and counted a half-held checkpoint's
+    /// absent bytes for the slot's, cl-1104).
+    fn record_reads(&self, id: &str, installation: Option<&Installation>, selected: &[(String, Vec<String>)]) {
+        let Ok(record) = self.service.engine.get(id) else { return };
+        if record.invocation.local_private.is_some() {
+            return;
+        }
+        let sent = crate::journal::function_key(&record.invocation.package, &record.invocation.entrypoint);
+        let entrypoint = std::slice::from_ref(&record.invocation.entrypoint);
+        let timed = installation.and_then(|installation| crate::estimate::functions(&self.service, installation, entrypoint).pop()).map(|held| held.timed_as);
+        let before = self.service.engine.function_reads().unwrap_or_default();
+        for function in timed.into_iter().filter(|timed| *timed != sent).chain([sent.clone()]) {
+            // Each checkpoint's components with those its function's runs here read of it before (cl-1104): another box of the
+            // function may read other parts of it (one slot a fine-tune's transformer, another the base's VAE).
+            let merged: Vec<(String, Vec<String>)> = (selected.iter())
+                .map(|(header, components)| {
+                    let read = before.iter().find(|(held, read)| *held == function && read.checkpoint == *header);
+                    let mut all: Vec<String> = read.map(|(_, read)| read.components.clone()).unwrap_or_default();
+                    all.extend(components.iter().filter(|component| !all.contains(component)).cloned().collect::<Vec<_>>());
+                    (header.clone(), all)
+                })
+                .collect();
+            let reads = crate::access::reads(&self.service.engine.store, &merged);
+            // What it read the run before is no write (cl-1172): a warm repeat's journal waits on no flush for it.
+            let known = |read: &crate::journal::FunctionRead| before.iter().any(|(held, was)| *held == function && was == read);
+            if reads.iter().all(known) {
+                continue;
+            }
+            if let Err(error) = self.service.engine.record_reads(&function, &reads) {
+                tracing::warn!("run {id}: what it reads: {error}");
+            }
+        }
+    }
+
+    /// The run's code and models made ready: Ok(None) once it is dispatchable, Ok(Some) for a
+    /// warm run's result.
+    fn prepare(self: &Arc<Self>, actor: &str, id: &str, spec: Spec, stoppable: &Stoppable) -> Result<Option<ResultRecord>, Refused> {
+        let engine = self.service.engine.clone();
+        let run = id.to_string();
+        // Byte counts arrive per chunk: a new stage and a finished count show at once, bytes at
+        // most 4 times a second.
+        let last = std::sync::Mutex::new((String::new(), std::time::Instant::now()));
+        let observe = Arc::new(move |stage: &str, done: u64, total: u64| {
+            let mut last = last.lock().unwrap();
+            if last.0 == stage && last.1.elapsed() < std::time::Duration::from_millis(250) && (total == 0 || done < total) {
+                return;
+            }
+            *last = (stage.to_string(), std::time::Instant::now());
+            let detail = json!({"stage": stage, "bytes_done": done, "bytes_total": total});
+            let _ = engine.observe_progress(&run, 0, detail.to_string());
+        });
+        observe("preparing", 0, 0);
+        let warm_result = |installed: Value, models: Vec<Value>| -> Result<Option<ResultRecord>, Refused> {
+            let mut value = installed;
+            value["models"] = Value::Array(models);
+            Ok(Some(ResultRecord {
+                value,
+                artifacts: vec![],
+                asset_bindings: vec![],
+                adjustments: vec![],
+            }))
+        };
+        if spec.remove {
+            return self.remove(actor, &spec).map(Some);
+        }
+        if let Some(items) = &spec.set {
+            return self.warm_set(actor, id, &spec, items, &observe, stoppable);
+        }
+        if let Source::Models = spec.source {
+            let models = self.warm_models(actor, id, &spec, &*observe, stoppable)?;
+            return warm_result(json!({}), models);
+        }
+        // A warm run naming no entrypoint installs its code, then makes its choices present.
+        let install_only = spec.warm && spec.entrypoint.is_empty();
+        let hub = spec.hub.clone().or_else(|| self.own_hub.clone());
+        // Its weights come at its place in the download line while its code installs (cl-966).
+        let planning = std::time::Instant::now();
+        let mut early = self.early(actor, id, &spec, hub.clone(), &stoppable.stop);
+        let caller = self.service.engine.caller_id(id);
+        if early.is_some() {
+            crate::ahead::lined(self, &caller);
+        }
+        let held = match &spec.source {
+            Source::Release { .. } | Source::Models => None,
+            Source::Installation(alias) => Some(
+                self.service
+                    .engine
+                    .installation(actor, alias)?
+                    .ok_or_else(|| {
+                        refused(
+                            "installation_absent",
+                            "this machine holds no such installation for this signer",
+                        )
+                    })?,
+            ),
+            Source::Local(digest) => {
+                let local = &self.local;
+                let observer = Box::new({
+                    let observe = observe.clone();
+                    move |stage: &str, done: u64, total: u64| observe(stage, done, total)
+                });
+                // A list item whose caller said its interface: its slots resolve, and its needs come, while its code installs
+                // (cl-1123: one after the other, a package's first plan here took 2 s, its describe 0.5 s of it).
+                let read = (early.is_none() && !install_only && crate::ahead::hidden(&caller)).then(|| crate::ahead::interface(&caller)).flatten();
+                let (installed, ahead) = std::thread::scope(|scope| {
+                    // In the run's project, as this thread is.
+                    let (private, spec, stop, hub) = (crate::private_io::current(), &spec, &stoppable.stop, hub.clone());
+                    let ahead = read.map(|interface| scope.spawn(move || crate::private_io::within(private, || self.early_local(actor, id, spec, hub, digest, interface, stop))));
+                    let installed = local.install(&self.service, actor, digest, Some(&stoppable.stop), id, self.order(id, &spec, 0), observer);
+                    (installed, ahead.and_then(|ahead| ahead.join().ok()).flatten())
+                });
+                if ahead.is_some() {
+                    early = ahead;
+                    crate::ahead::lined(self, &caller);
+                }
+                let installed = installed?;
+                self.supersede(actor, &installed)?;
+                local.collect(actor, &installed.package);
+                Some(installed)
+            }
+        };
+        let held = match held {
+            Some(installed) => Some(self.callee_view(installed, &spec.application)?),
+            None => None,
+        };
+        let installed_ms = planning.elapsed().as_millis();
+        let release = match &spec.source {
+            Source::Release { package, release, digest, card } => Some((package.clone(), release.clone(), digest.clone(), card.clone())),
+            _ => None,
+        };
+        // Its own slots' choices resolve here; the rest address its callables, whose calls
+        // resolve them.
+        let own: Vec<_> = match install_only {
+            true => vec![],
+            false => spec.models.iter().filter(|c| own_choice(c, &spec.entrypoint)).cloned().collect(),
+        };
+        // Its plan's models are held from their resolution (`Prepared::held`) until its call's fetch holds them (tfs-302).
+        let crate::published::Prepared { installation, plan, warnings: precision, held: resolved } = self.resolve(
+            actor,
+            id,
+            held,
+            release,
+            hub.clone(),
+            &self.asker(id, &spec),
+            &spec.entrypoint,
+            &own,
+            &spec.lane,
+            Some(Box::new({
+                let observe = observe.clone();
+                move |stage: &str, done: u64, total: u64| observe(stage, done, total)
+            })),
+            Some(&stoppable.stop),
+        )?;
+        let interface: Value = serde_json::from_slice(&installation.interface)
+            .map_err(|_| refused("package_interface_invalid", "held interface is corrupt"))?;
+        let generation = self.service.catalog.resolve(&installation.generation)?;
+        // What its function's rules say this request needs of its models and of the functions it calls (cl-1103), and what it wants
+        // of them by slot: its caller's walk of those rules, or the same walk here.
+        let ruled = ruled(&interface, &spec.entrypoint, asked(&spec));
+        for (name, why) in &ruled.unanswered {
+            self.warn(id, "needs_rule_unanswered", &format!("{name}: its needs rule gives no answer for this request ({why}), so it is fetched as if it had none."));
+        }
+        // Its size by its function's own variables (cl-1286): what its time here is kept under. One that gives none is left out, said once.
+        if let (false, Some(entry)) = (spec.warm, api::interface::entrypoint(&interface, &spec.entrypoint)) {
+            let cost = needs::Cost::of(entry, &spec.input);
+            if let Some(fault) = cost.faults.first() {
+                self.warn(id, "estimate_invalid", &format!("its estimate can't be read ({fault}), so it is sized and timed as if it declared none."));
+            }
+            for (name, why) in &cost.size_unanswered {
+                self.warn(id, "size_unanswered", &format!("its size variable {name} gives no value for this request ({why}), so its time leaves it out."));
+            }
+            if cost.sized() {
+                if let Err(error) = self.service.engine.size(id, cost.size) {
+                    tracing::warn!("run {id}: its size: {error}");
+                }
+            }
+        }
+        let wants = wants_of(&interface, &generation.record.callees, &spec);
+        // A list item's plan, said: which of its request's fields its rules read, and what they made of them (cl-1123).
+        if crate::ahead::hidden(&caller) {
+            let fields: Vec<&String> = spec.input.as_object().map(|input| input.keys().collect()).unwrap_or_default();
+            let loras: Vec<String> = (spec.models.iter())
+                .flat_map(|choice| choice.adapters.iter().map(move |lora| format!("{} on {}", if lora.source.is_empty() { &lora.model } else { &lora.source }, choice.parameter)))
+                .collect();
+            tracing::info!(
+                "{caller}: its request ({} fields: {fields:?}); its rules hold for {:?}, not for {:?}, give no answer for {:?}; it needs {:?}, what all of {:?} read, extras {:?}, with its LoRAs {loras:?}; planned in {} ms, its code ready in {installed_ms} ms",
+                fields.len(), ruled.needed, ruled.unneeded, ruled.unanswered, wants.needed, wants.either, wants.extras, planning.elapsed().as_millis()
+            );
+        }
+        // What a root call reads, for its function's next quote on any machine (cl-967).
+        if let (false, true, Some(plan)) = (spec.warm, spec.parent.is_empty(), &plan) {
+            self.record_reads(id, Some(&installation), &plan.needs(&wants).needed);
+        }
+        // A call reads them: no longer what only a guess brought (cl-1104).
+        if let (false, Some(plan)) = (spec.warm, &plan) {
+            crate::ahead::brought(self.publisher.store(), &plan.needs(&wants).needed, false);
+        }
+        // A call's weights come from here on, in the Start pass's order, until its executor
+        // asks for them itself; its import-only parent starts now unless it already did. A
+        // child's are a started run's, ahead of every queued run's (cl-804).
+        let (mut ahead, mut calls) = (None, None);
+        if let (false, Some(pool)) = (spec.warm, self.service.pool()) {
+            ahead = plan.as_ref().map(|plan| {
+                let order = self.service.engine.get(id).map_or(u64::MAX, |record| match record.invocation.parent.is_empty() {
+                    true => record.root_seq(),
+                    false => call_order(&record),
+                });
+                let fetch = crate::access::Fetch::new(self.publisher.machine().clone(), hub.clone(), order);
+                let room = |missing| self.service.room_for(id, missing);
+                // What came before its install comes on until its executor asks; else its extras come now, behind every run's
+                // needs, while they fit on the disk beside them (Paul, 11-12: never waited on).
+                let before = early.take();
+                let free = crate::reclaim::Disk::measure(self.publisher.store().root()).map_or(0, |disk| disk.free());
+                let guess: &dyn Fn(u32) -> u64 = &|rank| self.order_guess(id, rank);
+                let extras = match before {
+                    Some(_) => None,
+                    None => Some((guess, free)),
+                };
+                match fetch.ahead(&plan.needs(&wants), !pool.loaded(plan), &self.service.engine, &room, extras) {
+                    Ok((account, held_back)) => {
+                        for note in &held_back {
+                            crate::private_io::warning(&self.service.engine, id, format_args!("{note}"));
+                        }
+                        self.account(id, account);
+                        if let Some(before) = &before {
+                            fetch.carries(before);
+                        }
+                        crate::access::meter(self.service.engine.clone(), id.to_string(), &fetch)
+                    }
+                    Err(error) => crate::private_io::warning(&self.service.engine, id, format_args!("weights early fetch: {error}")),
+                }
+                if before.is_some() {
+                    fetch.replaces(before);
+                }
+                fetch.hold(resolved);
+                fetch
+            });
+            // The weights of the functions a root calls come while it starts and imports (cl-905), if not already. Another package's it
+            // calls (cl-1123) only its environment holds: what came before its install, its static reading's, is walked again with them.
+            let callees = &generation.record.callees;
+            let internal = match spec.parent.is_empty() {
+                true => internal_models(&installation, callees, &spec.entrypoint, &ruled.unneeded).unwrap_or_default(),
+                false => vec![],
+            };
+            if !internal.is_empty() {
+                let fetch = match early.take() {
+                    Some(before) if !internal.iter().any(|function| function.contains('/')) => before,
+                    before => {
+                        let fetch = self.fetch_internal(id, &installation, callees, hub.clone(), &spec, plan.as_ref());
+                        // It goes on until the call ends, unlisted: this fetch lists what the run waits on.
+                        if let Some(before) = &before {
+                            before.unlist();
+                        }
+                        fetch.replaces(before);
+                        fetch
+                    }
+                };
+                // One with weights of its own keeps them under `ahead`, which its call waits on (cl-1281).
+                match plan.is_some() {
+                    true => calls = Some(fetch),
+                    false => ahead = Some(fetch),
+                }
+            }
+            // A call wants what it reads now: its caller's guesses at it end, and their room is free.
+            let caller = self.contexts.lock().unwrap().get(&spec.parent).and_then(|context| context.calls.clone().or_else(|| context.guessing.as_ref()?.upgrade()));
+            if let Some(guesses) = caller {
+                guesses.drop_guessed();
+                guesses.unlist();
+            }
+        }
+        if let (false, Some(gpu)) = (spec.warm, self.service.gpu()) {
+            gpu.prespawn(generation.clone());
+            // A pipeline's next packages: a root's calls go to the other packages' Apps its
+            // environment holds, so their parents start now too, under the same budget.
+            if spec.parent.is_empty() {
+                for callee in generation.record.callees.iter().filter(|callee| !callee.package.starts_with("runtime/")) {
+                    match generation.application(&callee.application) {
+                        Ok(view) => gpu.prespawn(view),
+                        Err(error) => crate::private_io::warning(&self.service.engine, id, format_args!("{} parent: {error}", callee.application)),
+                    }
+                }
+            }
+        }
+        let fallback = (!generation.record.sdk_fallback.is_empty())
+            .then(|| format!("{} {}: {}", installation.package, installation.release, generation.record.sdk_fallback));
+        for warning in fallback.into_iter().chain(precision) {
+            if let Err(error) = self.service.engine.append_warning(id, &warning) {
+                crate::private_io::warning(&self.service.engine, id, format_args!("{warning} ({error})"));
+            }
+        }
+        let declared = api::interface::entrypoint(&interface, &spec.entrypoint);
+        if declared.is_none() && !install_only {
+            return Err(refused(
+                "invalid_entrypoint",
+                format!("{} has no function called {:?}.", installation.package, spec.entrypoint),
+            ));
+        }
+        if spec.parent.is_empty() {
+            if let Some(entry) = declared {
+                public_root(entry)?;
+            }
+        }
+        // A choice for another callable goes to the call that names it: one of this package's,
+        // or a slot a callee App of its environment declares. One naming neither is a warning.
+        for choice in spec.models.iter().filter(|c| !install_only && !own_choice(c, &spec.entrypoint)) {
+            let declared = addressed(&choice.parameter, &installation.package, &interface).is_some()
+                || generation.record.callees.iter().any(|callee| {
+                    addressed(&choice.parameter, &callee.package, &callee.interface).is_some()
+                });
+            if !declared {
+                let warning = format!(
+                    "The model choice {:?} doesn't match a model slot of this function or the packages it calls, so Cozy ignored it.",
+                    choice.parameter
+                );
+                if let Err(error) = self.service.engine.append_warning(id, &warning) {
+                    crate::private_io::warning(&self.service.engine, id, format_args!("{warning} ({error})"));
+                }
+            }
+        }
+        if spec.warm {
+            // A package that does not import says so now, not at its first call.
+            if install_only && self.service.gpu().is_some() {
+                observe("importing it", 0, 0);
+            }
+            if let Some((code, said)) = self.service.gpu().filter(|_| install_only).and_then(|gpu| gpu.import_verdict(&generation, &stoppable.stop)) {
+                let warning = format!("{} can't be imported ({code}: {said}). Running it will fail the same way.", installation.package);
+                if let Err(error) = self.service.engine.append_warning(id, &warning) {
+                    crate::private_io::warning(&self.service.engine, id, format_args!("{warning} ({error})"));
+                }
+            }
+            let models = match install_only {
+                true => self.warm_models(actor, id, &spec, &*observe, stoppable)?,
+                false => vec![],
+            };
+            // A function's warm run (a project's fetch ahead) ends holding what it reads: what its calls read up front, or what all
+            // an orchestrator's internal functions do (sure to be read), only if that fits, at its place in the machine's download line;
+            // then each internal function's own, behind every sure need, while it fits beside what comes first. Which one an
+            // orchestrator calls only it knows (H3's shot takes one transformer with references and another without): a wrong guess
+            // costs bytes, never room, as nothing is evicted for it. An on-demand model comes when a stage reads it (cl-804).
+            let reads = match &plan {
+                _ if install_only => crate::access::Needs::default(),
+                Some(plan) if wants.functions().iter().all(|function| *function == spec.entrypoint) => plan.needs(&wants),
+                own => {
+                    let observer: Report = observe.clone();
+                    let chosen = (spec.models.as_slice(), spec.lane.as_str());
+                    self.needs(id, &installation, &generation.record.callees, hub.clone(), &self.asker(id, &spec), &spec.entrypoint, &wants, chosen, own.as_ref(), Some(&observer), Some(&stoppable.stop))?
+                }
+            };
+            let mut moved = tensorfs::fetch::Landed::default();
+            if !reads.needed.is_empty() || !reads.extras.is_empty() {
+                let fits = |absent: u64| {
+                    let free = crate::reclaim::Disk::measure(self.publisher.store().root())?.free();
+                    match absent > free {
+                        true => Err(refused("machine_disk_full", format!("This render's models ({}) don't fit in the {} free on this machine's disk.{}",
+                            crate::reclaim::size(absent), crate::reclaim::size(free), crate::reclaim::advice(self.publisher.store().root(), absent)))),
+                        false => Ok(()),
+                    }
+                };
+                let (sure, guess) = (|rank| self.order(id, &spec, rank), |rank| self.order_guess(id, rank));
+                // A caller's guess (cl-1104): what nothing of was here is its own to bring, the first to go on a short disk, and
+                // its download ends for a run's need that has to make room.
+                let guessed = crate::ahead::guess(&caller).then(|| {
+                    crate::ahead::brought(self.publisher.store(), &all_of(&reads), true);
+                    crate::ahead::needs(self.publisher.store(), &caller, &reads.needed);
+                    self.record_reads(id, Some(&installation), &reads.needed);
+                    crate::ahead::downloading(&stoppable.stop)
+                });
+                let downloaded = self.download(hub.clone(), &reads, (&sure, &guess), fits, stoppable, id, &|| crate::ahead::lined(self, &caller));
+                // Ended, it holds nothing more before the need that ended it looks (`ahead::make_way`).
+                if downloaded.is_err() {
+                    drop(early.take());
+                }
+                drop(guessed);
+                moved = downloaded?;
+            }
+            // A predicted request's weights are here: its machine loads it as its call would, once a GPU is idle (cl-1123), the
+            // on-demand models its rules say its request reads built ahead too.
+            if let (true, Some(plan), Some(pool)) = (crate::ahead::hidden(&caller), plan, self.service.pool()) {
+                let build = (plan.slots.iter())
+                    .filter(|slot| slot.on_demand && wants.needed.contains(&slot.binding.model_binding_path))
+                    .map(|slot| slot.binding.model_parameter_name.clone())
+                    .collect();
+                match generation.application(&spec.application) {
+                    Ok(held) => pool.predict(&self.service.engine, crate::gpu_service::Predicted {
+                        caller: caller.clone(),
+                        actor: actor.to_owned(),
+                        project: spec.local_private.as_ref().map(|scope| scope.project_id.clone()),
+                        held,
+                        plan,
+                        build,
+                    }),
+                    Err(error) => tracing::warn!(run = %caller, "it won't load ahead: {error}"),
+                }
+            }
+            // The installed release, its interface and the installation a call may name, in the
+            // warm run's result.
+            let installed = json!({"package": installation.package, "release": installation.release,
+                "installation": installation.alias, "interface": interface,
+                "bytes": {"hub": moved.origin, "volume": moved.volume, "local": moved.local}});
+            return warm_result(installed, models);
+        }
+        let entry = declared.expect("checked above");
+        let degree = match (&plan, self.service.pool()) {
+            (Some(plan), _) => plan.degree,
+            (None, Some(pool)) => pool
+                .degree(entry, spec.gpus),
+            (None, None) => 0,
+        };
+        let widths = match self.service.pool() {
+            Some(pool) if spec.parent.is_empty() => pool.widths(entry, &generation.record, spec.gpus),
+            _ => vec![],
+        };
+        // A memoized callable's run is answered from the success this machine holds for its
+        // signer under the same computation, and starts nothing. A writer (weights outputs,
+        // published media) has an effect beyond its result: it always runs.
+        let writer = api::interface::weights_outputs(entry).next().is_some()
+            || api::interface::publishes(entry)
+            || !spec.weights_destination.is_empty()
+            || !spec.attention_capture.is_empty();
+        let memo = match writer {
+            false => call_memo::of(
+                &generation.record,
+                &spec.application,
+                api::interface::invocable(entry),
+                &spec.input,
+                &spec.inputs,
+                (&spec.attention_kernel, &spec.lane),
+                call_memo::models(plan.as_ref(), &own),
+            ),
+            true => Memo::Off,
+        };
+        let (memo, answer) = match memo {
+            Memo::Key(computation, basis) => {
+                let answer = self.objects.recall(actor, &computation, id)?;
+                let basis = basis.name().into();
+                (CallMemo { memoized: answer.is_some(), computation, basis, ..Default::default() }, answer)
+            }
+            Memo::Unmet(why) => (CallMemo { unmemoized: why, ..Default::default() }, None),
+            Memo::Off => (CallMemo::default(), None),
+        };
+        // Its children prepare with its context, and its weights travel under its access.
+        if answer.is_none() {
+            let context = RunContext {
+                installation: installation.alias.clone(),
+                hub,
+                providers: spec.providers.clone(),
+                tensorfs: spec.tensorfs.clone(),
+                weights_destination: spec.weights_destination.clone(),
+                owner: spec.owner.clone(),
+                attention_kernel: spec.attention_kernel.clone(),
+                attention_capture: spec.attention_capture.clone(),
+                gpus: spec.gpus,
+                lane: spec.lane.clone(),
+                models: spec.models.clone(),
+                guessing: ahead.as_ref().filter(|_| plan.is_none()).map(Arc::downgrade),
+                ahead,
+                calls,
+                unneeded: (plan.iter().flat_map(|plan| &plan.slots))
+                    .filter(|slot| ruled.unneeded.contains(&slot.binding.model_parameter_name))
+                    .map(|slot| (slot.binding.snapshot.clone(), slot.binding.components.clone(), slot.binding.model_parameter_name.clone()))
+                    .collect(),
+                // A rule's name that is no slot of its own names a function it calls.
+                uncalled: (ruled.unneeded.iter())
+                    .filter(|name| !api::interface::models(entry).iter().any(|slot| api::interface::slot_path(slot).is_some_and(|path| path.rsplit_once(".models.").is_some_and(|(_, parameter)| parameter == name.as_str()))))
+                    .cloned()
+                    .collect(),
+            };
+            self.contexts.lock().unwrap().insert(id.into(), context);
+        }
+        let bound = self.service.bind_prepared(
+            id,
+            &installation.generation,
+            Call {
+                entrypoint: spec.entrypoint,
+                input: spec.input,
+                attention_kernel: spec.attention_kernel,
+                attention_capture: spec.attention_capture,
+                gpus: spec.gpus,
+                lane: spec.lane.clone(),
+                inputs: spec.inputs,
+                degree,
+                widths,
+                parent: spec.parent,
+                application: spec.application,
+            },
+            plan.as_ref().map(|plan| plan.id.as_str()).unwrap_or_default(),
+            memo,
+            answer,
+        );
+        if bound.is_err() {
+            self.end(id);
+        }
+        bound?;
+        Ok(None)
+    }
+
+    /// Every chunk of `reads` here from `hub` (`Fetch::lined`), its needed ones at `order.0`, its extras at `order.1`, its bytes
+    /// the warm run's progress and the machine's download of `weights` for run `id`; `room` is asked for the needed ones absent
+    /// first, and each extra is fetched only while it fits on the disk beside what comes first. `wanted` hears once they are
+    /// all in the download line.
+    #[allow(clippy::too_many_arguments)]
+    fn download(&self, hub: Option<hub::Source>, reads: &crate::access::Needs, order: (&dyn Fn(u32) -> u64, &dyn Fn(u32) -> u64),
+        room: impl FnOnce(u64) -> Result<(), Refused>, stoppable: &Stoppable, id: &str, wanted: &dyn Fn()) -> Result<tensorfs::fetch::Landed, Refused> {
+        let fetch = crate::access::Fetch::new(self.publisher.machine().clone(), hub, u64::MAX);
+        let (engine, caller) = (&self.service.engine, self.service.engine.caller_id(id));
+        crate::ahead::lines(&caller, &fetch, reads);
+        let free = match reads.extras.is_empty() {
+            true => 0,
+            false => crate::reclaim::Disk::measure(self.publisher.store().root())?.free(),
+        };
+        let lined = fetch.lined(reads, order.0, order.1, free)?;
+        room(lined.account.needs)?;
+        for note in &lined.held_back {
+            if let Err(error) = self.service.engine.append_warning(id, note) {
+                crate::private_io::warning(&self.service.engine, id, format_args!("{note} ({error})"));
+            }
+        }
+        // The machine's download of each repository it needs, waited on by its run (cl-1205): its run says so, never their bytes.
+        let waits = lined.waits(self.publisher.machine(), &caller);
+        let report = |done: u64, total: u64| {
+            waits.values().for_each(crate::activity::Waiting::look);
+            if let Err(error) = engine.observe_waits(id, crate::access::waits_of(&waits, total.saturating_sub(done))) {
+                tracing::warn!("run {id}: what it waits on: {error}");
+            }
+        };
+        let downloaded = fetch.download(lined, &stoppable.stop, &report, wanted);
+        if let Err(error) = engine.observe_waits(id, None) {
+            tracing::warn!("run {id}: what it waits on: {error}");
+        }
+        drop(waits);
+        let (landed, extras) = downloaded.map_err(|e| match stoppable.stop.is_cancelled() {
+            true => refused(crate::published::CANCELED, "The run was canceled while its models downloaded."),
+            false => {
+                let text = e.to_string();
+                match crate::access::code_of(&text) {
+                    ("machine_disk_full", why) => refused("machine_disk_full", crate::reclaim::advised(why, self.publisher.store().root(), 0)),
+                    (code, why) => refused(code, why),
+                }
+            }
+        })?;
+        // Its needs (Y) are here: what it is ready for (cl-1123). Its extras (Z) come on behind and gate nothing (Paul, 11-16: "they
+        // aren't in the critical path … so they shouldn't be waited on"); a list item's end when its list drops it.
+        crate::ahead::landed(&caller);
+        extras.follow(crate::ahead::extras(&caller));
+        Ok(landed)
+    }
+
+    /// What run `id`'s machine had of what it loads and what it fetches for it, on its record (`Journal::needs`).
+    fn account(&self, id: &str, account: crate::journal::Account) {
+        if let Err(error) = self.service.engine.needs(id, account) {
+            tracing::warn!("run {id}: what it had and needed: {error}");
+        }
+    }
+
+    /// A guess of run `id`'s (`priority::guess`), `rank` within it: behind every run's sure needs, in job order. A caller's guess
+    /// (a prepare item) has no sure need: all it fetches goes behind every run's guesses too (cl-1104), its extras behind what
+    /// every item of the lists needs (cl-1278).
+    fn order_guess(&self, id: &str, rank: u32) -> u64 {
+        let caller = self.service.engine.caller_id(id);
+        match crate::ahead::guess(&caller) {
+            true => crate::origin::priority::prepare(crate::ahead::place(&caller), true, rank),
+            false => crate::origin::priority::guess(self.service.engine.get(id).map_or(u64::MAX, |record| record.root_seq()), rank),
+        }
+    }
+
+    /// A release's weights from its card, its static reading, wanted before its environment builds (cl-966): what its
+    /// function reads (`reads`) at its place in the download line. None when nothing installs (its release is held) or
+    /// reads ahead (a child, a warm run of no function, a warm set), or its card doesn't answer: its plan wants them then.
+    /// `early` for local code (cl-1123): its slots resolved by `interface`, as its caller read it, and its needs wanted, while its code
+    /// installs. The plan after its install reads what this resolved (`Publisher::resolve`'s answers, the structures landed).
+    #[allow(clippy::too_many_arguments)]
+    fn early_local(&self, actor: &str, id: &str, spec: &Spec, hub: Option<hub::Source>, digest: &str, interface: Vec<u8>, stop: &Stop) -> Option<Arc<crate::access::Fetch>> {
+        let began = std::time::Instant::now();
+        let (package, release) = self.local.named(actor, digest)?;
+        let read: Value = serde_json::from_slice(&interface).ok()?;
+        let installation = Installation { actor: actor.to_owned(), package, release, interface, ..Default::default() };
+        let asker = self.asker(id, spec);
+        let fetch = crate::access::Fetch::new(self.publisher.machine().clone(), hub.clone(), u64::MAX);
+        let wanted = (|| -> Result<(), Refused> {
+            let reads = self.needs(id, &installation, &[], hub, &asker, &spec.entrypoint, &wants_of(&read, &[], spec), (&spec.models, &spec.lane), None, None, Some(stop))?;
+            self.want_reads(id, fetches_ahead(spec), &fetch, &reads, true)
+        })();
+        let caller = self.service.engine.caller_id(id);
+        match wanted {
+            Ok(()) => {
+                tracing::info!("{caller}: its needs are wanted by its caller's reading, {} ms in, while its code installs", began.elapsed().as_millis());
+                Some(fetch)
+            }
+            Err(_) if stop.is_cancelled() => None,
+            Err(refusal) => {
+                tracing::info!("{caller}: its needs aren't wanted before its code installs: {}", refusal.message);
+                None
+            }
+        }
+    }
+
+    fn early(&self, actor: &str, id: &str, spec: &Spec, hub: Option<hub::Source>, stop: &Stop) -> Option<Arc<crate::access::Fetch>> {
+        let Source::Release { package, release, digest, card } = &spec.source else { return None };
+        if spec.entrypoint.is_empty() || !spec.parent.is_empty() || spec.set.is_some() || spec.remove {
+            return None;
+        }
+        let asker = self.asker(id, spec);
+        let mut request = self.request(id, None, Some((package.clone(), release.clone(), digest.clone(), card.clone())), hub.clone(), &asker, "", &[], "");
+        request.card = self.sent_card(actor, card).ok()?;
+        if self.publisher.held_installation(&self.service, actor, &request).ok()?.is_some() {
+            return None;
+        }
+        let fetch = crate::access::Fetch::new(self.publisher.machine().clone(), hub.clone(), u64::MAX);
+        let wanted = (|| -> Result<(), Refused> {
+            let installation = self.publisher.reading(&self.service, actor, &request).map_err(|(code, message)| refused(code, message))?;
+            let interface: Value = serde_json::from_slice(&installation.interface)
+                .map_err(|_| refused("package_interface_invalid", "held interface is corrupt"))?;
+            // Its static reading: other packages' functions come once its environment, which holds them, is built (`fetch_internal`).
+            let reads = self.needs(id, &installation, &[], hub, &asker, &spec.entrypoint, &wants_of(&interface, &[], spec), (&spec.models, &spec.lane), None, None, Some(stop))?;
+            self.want_reads(id, fetches_ahead(spec), &fetch, &reads, true)
+        })();
+        match wanted {
+            Ok(()) => Some(fetch),
+            Err(_) if stop.is_cancelled() => None,
+            Err(refusal) => {
+                crate::private_io::warning(&self.service.engine, id, format_args!("its weights aren't fetched before it installs: {}", refusal.message));
+                None
+            }
+        }
+    }
+
+    /// `reads` in the machine's download line under `fetch` at run `id`'s place, nothing gated on them yet: what of its needs
+    /// isn't here gets room as any run's need does (a fetch ahead's only where it fits); its extras come while they fit beside
+    /// what comes first. `listed`: the machine lists the needed ones as run `id`'s download, as it will wait on them; not a
+    /// running call's hint of its next call, which it doesn't wait on now.
+    fn want_reads(&self, id: &str, ahead: bool, fetch: &Arc<crate::access::Fetch>, reads: &crate::access::Needs, listed: bool) -> Result<(), Refused> {
+        // A caller's guess: what nothing of is here yet is its own to bring, the first to go on a short disk (`ahead::brought`). What
+        // it needs is its function's, as a run's is (`record_reads`): a quote of the function here counts what of that is still
+        // to come, so the machine a guess made ready is quoted nothing to download (cl-1104).
+        let caller = self.service.engine.caller_id(id);
+        if crate::ahead::guess(&caller) {
+            crate::ahead::brought(self.publisher.store(), &all_of(reads), true);
+            crate::ahead::needs(self.publisher.store(), &caller, &reads.needed);
+            self.record_reads(id, None, &reads.needed);
+        }
+        crate::ahead::lines(&caller, fetch, reads);
+        let free = crate::reclaim::Disk::measure(self.publisher.store().root())?.free();
+        let lined = fetch.lined(reads, &|rank| self.place(id, ahead, rank), &|rank| self.order_guess(id, rank), free)?;
+        // What another download under way has taken its room for already isn't asked again (cl-1256).
+        let needed = lined.account.needs.saturating_sub(fetch.under_way(&lined));
+        match ahead {
+            false => self.service.room_for(id, needed).map_err(|why| refused("machine_disk_full", why.trim_start_matches("machine_disk_full: ")))?,
+            true if needed > free => {
+                return Err(refused("machine_disk_full", format!("This render's models ({}) don't fit in the {} free on this machine's disk.{}",
+                    crate::reclaim::size(needed), crate::reclaim::size(free), crate::reclaim::advice(self.publisher.store().root(), needed))));
+            }
+            true => {}
+        }
+        for note in &lined.held_back {
+            crate::private_io::warning(&self.service.engine, id, format_args!("{note}"));
+        }
+        if listed && !ahead {
+            self.account(id, lined.account);
+        }
+        fetch.hint(lined, listed.then_some(caller.as_str())).map_err(Refused::from)
+    }
+
+    /// A root gets the weights of the functions it calls on the way while it starts and imports (cl-905), its own package's and
+    /// those of the others its environment holds (`callees`, cl-1123: Orbit's H3): what they all read at its place in the download
+    /// line, then each one's own as a guess, while it fits beside what comes first. Nothing waits on them; they end with its call,
+    /// or its cancel. `own`: its own plan, when it loads models too.
+    fn fetch_internal(self: &Arc<Self>, id: &str, installation: &Installation, callees: &[crate::catalog::Callee], hub: Option<hub::Source>,
+        spec: &Spec, own: Option<&Plan>) -> Arc<crate::access::Fetch> {
+        let fetch = crate::access::Fetch::new(self.publisher.machine().clone(), hub.clone(), u64::MAX);
+        let (runs, held, id, asker) = (self.clone(), fetch.clone(), id.to_string(), self.asker(id, spec));
+        let (installation, models, lane, entrypoint) = (installation.clone(), spec.models.clone(), spec.lane.clone(), spec.entrypoint.clone());
+        let interface: Value = serde_json::from_slice(&installation.interface).unwrap_or_default();
+        let (private, wants, callees, own) = (spec.local_private.clone(), wants_of(&interface, callees, spec), callees.to_vec(), own.cloned());
+        let started = std::thread::Builder::new().name("internal-prefetch".into()).spawn(move || crate::private_io::within(private, || {
+            let wanted = runs.needs(&id, &installation, &callees, hub, &asker, &entrypoint, &wants, (&models, &lane), own.as_ref(), None, None)
+                .and_then(|reads| runs.want_reads(&id, false, &held, &reads, true));
+            if let Err(refusal) = wanted {
+                crate::private_io::warning(&runs.service.engine, &id, format_args!("its functions' weights aren't fetched ahead: {}", refusal.message));
+            }
+        }));
+        if let Err(error) = started {
+            tracing::warn!("its functions' weights aren't fetched ahead: {error}");
+        }
+        fetch
+    }
+
+    /// A warm set member, built one way whether a warm run makes it or a restart brings it back
+    /// (`restore_warm_sets`). Its weights come behind every run's, under `hub`: the run's access
+    /// with its signer's newest capability. Without one (none survives a restart) they come from
+    /// the rental's own Hub, else anonymously from its installation's Hub: a public release
+    /// resumes, a private one waits for its owner's next run.
+    fn member(&self, held: HeldGeneration, installation: &Installation, plan: Option<Plan>, level: Level,
+        hub: Option<hub::Source>, payload: Option<api::machine::Json>) -> Arc<Member> {
+        let hub = hub.or_else(|| {
+            let own = self.own_hub.clone().filter(|own| {
+                installation.hub.is_empty() || hub::origin_key(&own.origin).as_deref() == Some(installation.hub.as_str())
+            });
+            own.or_else(|| hub::Source::new(&installation.hub, None, None).ok())
+        });
+        let fetch = plan.is_some().then(|| crate::access::Fetch::new(self.publisher.machine().clone(), hub, u64::MAX));
+        Member::new(held, plan, level, fetch, payload)
+    }
+
+    /// Each caller's warm set as the journal keeps it, built again (`member`) and brought up in
+    /// the background: a restarted machine re-warms without its controller. A member whose
+    /// installation is gone leaves the set.
+    pub(crate) fn restore_warm_sets(&self) -> io::Result<()> {
+        let Some(gpu) = self.service.gpu() else {
+            return Ok(());
+        };
+        let kept = self.service.engine.read_journal(|journal| journal.warm_sets())?;
+        let actors: std::collections::BTreeSet<&String> = kept.iter().map(|(actor, _)| actor).collect();
+        for actor in actors {
+            let all = kept.iter().filter(|(of, _)| of == actor);
+            let (records, members): (Vec<String>, Vec<Arc<Member>>) = all
+                .clone()
+                .filter_map(|(_, record)| Some((record.clone(), self.restore_member(&gpu, actor, record)?)))
+                .unzip();
+            if records.len() < all.count() {
+                self.service.engine.with_journal(|journal| journal.replace_warm_set(actor, &records))?;
+            }
+            gpu.set_members(actor, members);
+        }
+        self.service.rewarm(&gpu)
+    }
+
+    /// One kept member, with its plan as it was bound while the store still holds its weights.
+    fn restore_member(&self, gpu: &Pool, actor: &str, record: &str) -> Option<Arc<Member>> {
+        let kept: KeptMember = serde_json::from_str(record).ok()?;
+        let installed = self.service.engine.installation(actor, &kept.installation).ok()??;
+        let held = self.service.catalog.resolve(&installed.generation).ok()?;
+        let bound = match kept.preparation.as_str() {
+            "" => None,
+            id => self.service.engine.preparation(actor, id).ok()?,
+        };
+        let plan = bound.and_then(|bound| gpu.plan(&bound).ok()).filter(|plan| gpu.holds(plan));
+        let item: api::machine::WarmItem = serde_json::from_slice(&STANDARD.decode(&kept.item).ok()?).ok()?;
+        Some(self.member(held, &installed, plan, Level::named(&kept.level)?, None, item.payload))
+    }
+
+    /// A warm run's set: every member installed and its weights downloaded as a warm run of it
+    /// alone does, the set kept in the journal, and one pass to bring the members up. The
+    /// result lists each member's `level` and why it is lower than asked (`held_back`).
+    fn warm_set(
+        &self,
+        actor: &str,
+        id: &str,
+        spec: &Spec,
+        items: &[SetItem],
+        observe: &Arc<impl Fn(&str, u64, u64) + Send + Sync + 'static>,
+        stoppable: &Stoppable,
+    ) -> Result<Option<ResultRecord>, Refused> {
+        let hub = spec.hub.clone().or_else(|| self.own_hub.clone());
+        let (mut members, mut kept, mut rows) = (vec![], vec![], vec![]);
+        // Every member's models, held from their resolution until the set's own fetches hold them (tfs-302).
+        let mut resolving = vec![];
+        for item in items {
+            let (held, release) = match &item.source {
+                Source::Installation(alias) => {
+                    let held = self.service.engine.installation(actor, alias)?;
+                    let absent = || refused("installation_absent", "this machine holds no such installation for this signer");
+                    (Some(held.ok_or_else(absent)?), None)
+                }
+                Source::Release { package, release, digest, card } => (None, Some((package.clone(), release.clone(), digest.clone(), card.clone()))),
+                _ => return Err(refused("invalid_request", "a warm set member names a release or an installation")),
+            };
+            // `installed` stops at the code: nothing of the function is resolved or downloaded.
+            let (entrypoint, choices) = match item.level {
+                Level::Installed => ("", &[][..]),
+                _ => (item.entrypoint.as_str(), &item.models[..]),
+            };
+            let report = observe.clone();
+            let crate::published::Prepared { installation, plan, held: resolved, .. } = self.resolve(
+                actor,
+                id,
+                held,
+                release,
+                hub.clone(),
+                &self.asker(id, spec),
+                entrypoint,
+                choices,
+                &item.lane,
+                Some(Box::new(move |stage: &str, done: u64, total: u64| report(stage, done, total))),
+                Some(&stoppable.stop),
+            )?;
+            if item.level > Level::Installed && !declares(&installation, &item.entrypoint)? {
+                return Err(refused(
+                    "invalid_entrypoint",
+                    format!("{} has no function called {:?}.", installation.package, item.entrypoint),
+                ));
+            }
+            resolving.extend(resolved);
+            // A request prepares a function's own GPU model; one with none warms what it calls, as ever.
+            let unbound = item.payload.is_some() && plan.is_none();
+            if unbound {
+                let warning = format!("{} loads no GPU model of its own, so Cozy warmed only the models it calls, not its inputs.", item.entrypoint);
+                if let Err(error) = self.service.engine.append_warning(id, &warning) {
+                    crate::private_io::warning(&self.service.engine, id, format_args!("{warning} ({error})"));
+                }
+            }
+            // A function that loads no model itself (an orchestrator) runs on the ones it calls: it brings the models of the
+            // internal functions it calls, each a member of its own.
+            let mut plans = vec![plan];
+            if item.level > Level::Installed && plans[0].is_none() {
+                for callee in internal_models(&installation, &[], &item.entrypoint, &BTreeSet::new())? {
+                    let own: Vec<_> = item.models.iter().filter(|c| own_choice(c, &callee)).cloned().collect();
+                    let report = observe.clone();
+                    let crate::published::Prepared { plan, held: more, .. } = self.resolve(
+                        actor,
+                        id,
+                        Some(installation.clone()),
+                        None,
+                        hub.clone(),
+                        &self.asker(id, spec),
+                        &callee,
+                        &own,
+                        &item.lane,
+                        Some(Box::new(move |stage: &str, done: u64, total: u64| report(stage, done, total))),
+                        Some(&stoppable.stop),
+                    )?;
+                    plans.push(plan);
+                    resolving.extend(more);
+                }
+            }
+            rows.push((json!({"package": installation.package, "release": installation.release,
+                "entrypoint": item.entrypoint}), plans.len()));
+            for plan in plans {
+                // `downloaded` is all the function may read on this disk once its warm run ends, its on-demand models'
+                // too, so its first call waits on no download (cl-790). Room is made for it as for a run.
+                if let (Level::Downloaded, Some(plan)) = (item.level, &plan) {
+                    let room = |absent| self.service.room_for(id, absent)
+                        .map_err(|why| refused("machine_disk_full", why.trim_start_matches("machine_disk_full: ")));
+                    let reads = crate::access::Needs { needed: plan.read(), ..Default::default() };
+                    let (sure, guess) = (|rank| self.order(id, spec, rank), |rank| self.order_guess(id, rank));
+                    self.download(hub.clone(), &reads, (&sure, &guess), room, stoppable, id, &|| ())?;
+                }
+                kept.push(serde_json::to_string(&KeptMember {
+                    installation: installation.alias.clone(),
+                    level: item.level.name().into(),
+                    preparation: plan.as_ref().map(|plan| plan.id.clone()).unwrap_or_default(),
+                    item: STANDARD.encode(&item.sent),
+                })
+                .map_err(io::Error::other)?);
+                let held = self.service.catalog.resolve(&installation.generation)?;
+                members.push(self.member(held, &installation, plan, item.level, hub.clone(), item.payload.clone().filter(|_| !unbound)));
+            }
+        }
+        self.service
+            .engine
+            .with_journal(|journal| journal.replace_warm_set(actor, &kept))?;
+        observe("warming", 0, 0);
+        let (holds, programs) = match self.service.gpu() {
+            Some(gpu) => {
+                gpu.set_members(actor, members);
+                gpu.keep_preparing(&self.service.engine, actor, stoppable);
+                (gpu.members(actor), gpu.prepared_members(actor))
+            }
+            None => (members.iter().map(|member| without_gpus(member.level)).collect(), vec![None; members.len()]),
+        };
+        // An item's level is its lowest member's, and why that one is held back.
+        let mut holds = holds.into_iter();
+        let mut programs = programs.into_iter();
+        let rows: Vec<Value> = rows
+            .into_iter()
+            .map(|(mut row, count)| {
+                let lowest = holds.by_ref().take(count).min_by_key(|(level, _)| *level);
+                let prepared: Vec<bool> = programs.by_ref().take(count).flatten().collect();
+                if !prepared.is_empty() { row["prepared"] = prepared.iter().all(|ready| *ready).into(); }
+                if let Some((level, held_back)) = lowest {
+                    row["level"] = level.name().into();
+                    if !held_back.is_empty() {
+                        row["held_back"] = held_back.into();
+                    }
+                }
+                row
+            })
+            .collect();
+        Ok(Some(ResultRecord {
+            value: json!({"set": rows}),
+            artifacts: vec![],
+            asset_bindings: vec![],
+            adjustments: vec![],
+        }))
+    }
+
+    /// A remove run: the caller's installations its source names leave the journal, their
+    /// warm set members and the GPU pool, and each environment no installation or unfinished
+    /// run names any more is deleted unless a process still holds it (reclaim deletes it once
+    /// that ends). A release names its package at the run's Hub (any Hub for local/ code, or
+    /// for an installation recorded before installations named theirs).
+    fn remove(&self, actor: &str, spec: &Spec) -> Result<ResultRecord, Refused> {
+        let hub = spec.hub.clone().or_else(|| self.own_hub.clone());
+        let origin = hub.and_then(|hub| hub::origin_key(&hub.origin)).unwrap_or_default();
+        let named = |installed: &Installation| match &spec.source {
+            Source::Installation(alias) => &installed.alias == alias,
+            Source::Release { package, release, .. } => {
+                &installed.package == package
+                    && (release.is_empty() || &installed.release == release)
+                    && (package.starts_with("local/") || installed.hub.is_empty() || installed.hub == origin)
+            }
+            Source::Local(_) | Source::Models => false,
+        };
+        let (removed, reclaimed, retained) = self.service.uninstall(actor, named)?;
+        for gone in removed.iter().filter(|i| i.package.starts_with("local/")) {
+            self.local.collect(actor, &gone.package);
+        }
+        let rows: Vec<Value> = removed
+            .iter()
+            .map(|i| json!({"package": i.package, "release": i.release, "installation": i.alias, "hub": i.hub}))
+            .collect();
+        Ok(ResultRecord {
+            value: json!({"removed": rows, "reclaimed_bytes": reclaimed, "retained": retained}),
+            artifacts: vec![],
+            asset_bindings: vec![],
+            adjustments: vec![],
+        })
+    }
+
+    /// A local package is one installation: the state just installed replaces its earlier
+    /// ones, whose executors end and environments' records leave. One an unfinished run names
+    /// stays until a later install finds it idle. Private project bindings are immutable
+    /// history: a changed physical mount must not uninstall earlier source/interfaces.
+    /// Their rebuildable physical caches may grow until explicit rekey/reclaim.
+    fn supersede(&self, actor: &str, current: &Installation) -> Result<(), Refused> {
+        if let Some(scope) = crate::private_io::current() {
+            crate::private_io::resolve(&scope)?;
+            return Ok(());
+        }
+        let unsettled = self.service.engine.read_journal(|j| j.unsettled_generations())?;
+        let preparing = self.local.preparing();
+        self.service.uninstall(actor, |prior| {
+            prior.package == current.package
+                && prior.alias != current.alias
+                && prior.alias.starts_with("local-")
+                && !unsettled.contains(&prior.generation)
+                && !preparing.contains(&prior.generation)
+        })?;
+        Ok(())
+    }
+
+    /// The run's installation, model plan and precision warnings, from the one resolver
+    /// (`Publisher`): a release and a Hub-named model need the run's Hub access; held code and
+    /// the models this machine holds (`local/` aliases, checkpoints by hash) do not. Unobserved,
+    /// it is a hint's: its downloads go behind the ones calls wait on.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve(
+        &self,
+        actor: &str,
+        id: &str,
+        held: Option<Installation>,
+        release: Option<Published>,
+        hub: Option<hub::Source>,
+        asker: &Asker,
+        entrypoint: &str,
+        choices: &[stored::ModelChoice],
+        lane: &str,
+        observe: Option<crate::published::Observer>,
+        stop: Option<&Stop>,
+    ) -> Result<crate::published::Prepared, Refused> {
+        let card = release.as_ref().map(|(_, _, _, card)| card.clone()).unwrap_or_default();
+        let mut request = self.request(id, held, release, hub, asker, entrypoint, choices, lane);
+        request.card = self.sent_card(actor, &card)?;
+        self.publisher.prepare_now(&self.service, actor, &request, observe, stop).map_err(|(code, message)| refused(code, message))
+    }
+
+    /// The install card `digest` names, as `actor` wrote it here (cl-1127); empty: none.
+    fn sent_card(&self, actor: &str, digest: &str) -> Result<Option<Vec<u8>>, Refused> {
+        if digest.is_empty() {
+            return Ok(None);
+        }
+        let (path, _) = self.objects.path(actor, digest)?
+            .ok_or_else(|| refused("release_card_incomplete", format!("the release's install card {digest} was not written to this machine")))?;
+        Ok(Some(std::fs::read(path)?))
+    }
+
+    /// What the resolver is asked for run `id`: `held` code, else the release named, its function and model choices.
+    #[allow(clippy::too_many_arguments)]
+    fn request(&self, id: &str, held: Option<Installation>, release: Option<Published>, hub: Option<hub::Source>, asker: &Asker,
+        entrypoint: &str, choices: &[stored::ModelChoice], lane: &str) -> Request {
+        let (package, release, digest, _) = release.unwrap_or_default();
+        Request {
+            card: None,
+            run: id.into(),
+            source: hub,
+            package,
+            release,
+            digest,
+            installed: held,
+            owner: asker.owner.clone(),
+            providers: asker.providers.clone(),
+            entrypoint: entrypoint.into(),
+            choices: choices.to_vec(),
+            gpus: asker.gpus,
+            lane: lane.into(),
+            order: asker.order,
+        }
+    }
+
+    /// A child call of a running attempt: a run `<request>` under its parent's signer,
+    /// idempotent on `intent`, preparing inside itself with its parent's context and the
+    /// choices addressed to its callable.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn child(
+        self: &Arc<Self>,
+        parent: &Execution,
+        request: &str,
+        intent: &str,
+        application: &str,
+        entrypoint: &str,
+        input: Value,
+        inputs: Vec<InputFile>,
+        passed: Vec<stored::ModelChoice>,
+    ) -> Result<Execution, Refused> {
+        // A project's run calls inside its project's scope, where its installations are (cl-984).
+        let scope = self.service.engine.private_storage(&parent.id)?;
+        if crate::private_io::current() != scope {
+            return crate::private_io::within(scope, || self.child(parent, request, intent, application, entrypoint, input, inputs, passed));
+        }
+        let actor = parent.submission.as_ref().map(|s| s.actor.clone()).unwrap_or_default();
+        // A call the same attempt made already is its run: nothing prepares.
+        if let Some(existing) = self.existing(&actor, request, intent)? {
+            return Ok(existing);
+        }
+        // Its caller's rule said this request doesn't call it (cl-1103), so nothing of it came ahead: that rule's miss.
+        if self.contexts.lock().unwrap().get(&parent.id).is_some_and(|context| context.uncalled.contains(entrypoint)) {
+            self.warn(&parent.id, "needs_rule_missed", &format!("{entrypoint} is called, though its caller's needs rule says this request doesn't call it, so its weights weren't fetched ahead. The rule is wrong for this request."));
+        }
+        let spec =
+            self.child_spec(&actor, &parent.id, application, entrypoint, input, inputs, intent, &passed)?;
+        self.submit(&actor, request, spec)
+    }
+
+    /// The installation as a callee's child runs see it: the callee's package, release and
+    /// interface (its weights and bindings are its own), in the caller's environment.
+    fn callee_view(&self, installed: Installation, application: &str) -> Result<Installation, Refused> {
+        if application.is_empty() {
+            return Ok(installed);
+        }
+        let held = self.service.catalog.resolve(&installed.generation)?;
+        if application == held.record.application {
+            return Ok(installed);
+        }
+        let (package, release, interface) = held.record.app(application).ok_or_else(|| {
+            refused("child_undeclared", format!("this environment holds no App {application}"))
+        })?;
+        Ok(Installation {
+            package: package.into(),
+            release: release.into(),
+            interface: serde_json::to_vec(interface).map_err(io::Error::other)?,
+            ..installed
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn child_spec(
+        &self,
+        actor: &str,
+        parent: &str,
+        application: &str,
+        entrypoint: &str,
+        input: Value,
+        inputs: Vec<InputFile>,
+        digest: &str,
+        passed: &[stored::ModelChoice],
+    ) -> Result<Spec, Refused> {
+        let context = self.contexts.lock().unwrap().get(parent).cloned().ok_or_else(|| {
+            refused("child_call_refused", "the caller's preparation context is gone")
+        })?;
+        let installed = self.service.engine.installation(actor, &context.installation)?
+            .ok_or_else(|| refused("child_call_refused", "the caller's installation is gone"))?;
+        let caller = installed.package.clone();
+        let installed = self.callee_view(installed, application)?;
+        let callee_interface: Value = serde_json::from_slice(&installed.interface)
+            .map_err(|_| refused("package_interface_invalid", "held interface is corrupt"))?;
+        let prefix = format!("{entrypoint}.");
+        let mut spec = Spec {
+            local_private: self.service.engine.private_storage(parent)?,
+            remove: false,
+            warm: false,
+            set: None,
+            parent: parent.into(),
+            source: Source::Installation(context.installation),
+            entrypoint: entrypoint.into(),
+            input,
+            inputs,
+            // A child takes the caller's choices addressed to a slot its own interface declares
+            // (a callee's included), named by that slot's path; any other was a warning at the
+            // caller's preparation.
+            models: context
+                .models
+                .into_iter()
+                .filter_map(|choice| {
+                    let path = addressed(&choice.parameter, &installed.package, &callee_interface)
+                        .filter(|path| path.starts_with(&prefix))?;
+                    Some(stored::ModelChoice { parameter: path, ..choice })
+                })
+                .collect(),
+            attention_kernel: context.attention_kernel,
+            attention_capture: context.attention_capture,
+            // The caller's count caps a child's group, else the GPUs its root took; the child's own
+            // declaration picks within it.
+            gpus: match context.gpus {
+                0 => self.root_width(parent),
+                gpus => gpus,
+            },
+            // The asked lane follows the main model into the package's own children (long_form's
+            // segments); another package's model (qwen-image-2 for references) takes its default.
+            lane: if installed.package == caller { context.lane.clone() } else { String::new() },
+            hub: context.hub,
+            providers: context.providers,
+            tensorfs: context.tensorfs,
+            weights_destination: String::new(),
+            owner: context.owner,
+            application: application.into(),
+            digest: digest.into(),
+            journaled: vec![],
+        };
+        // Both demand and prefetch overlay the call's choices on the same inherited ones. One
+        // naming a model replaces the slot's; one of LoRAs alone keeps the slot's model and stacks
+        // them after its LoRAs: the same LoRA again takes the new strength, and strength 0 drops
+        // it. Declaration and data-access validation stay in the existing resolver.
+        for choice in passed {
+            let Some(path) = addressed(&choice.parameter, &installed.package, &callee_interface)
+                .filter(|path| path.starts_with(&prefix))
+            else {
+                if spec.local_private.is_none() {
+                    tracing::warn!("{}: a call's model choice {} names no slot of {entrypoint}: ignored", installed.package, choice.parameter);
+                }
+                continue;
+            };
+            let prior = spec.models.iter().position(|prior| prior.parameter == path).map(|at| spec.models.remove(at));
+            let names_model = !choice.model.is_empty() || choice.manifest.is_some() || !choice.source.is_empty();
+            let mut chosen = match prior {
+                Some(prior) if !names_model => prior,
+                _ => stored::ModelChoice { parameter: path, adapters: vec![], ..choice.clone() },
+            };
+            for adapter in &choice.adapters {
+                let named = |held: &&mut stored::DownloadAdapterRef| {
+                    stored::DownloadAdapterRef { scale: adapter.scale.clone(), ..(*held).clone() } == *adapter
+                };
+                match chosen.adapters.iter_mut().find(named) {
+                    Some(held) => held.scale = adapter.scale.clone(),
+                    None => chosen.adapters.push(adapter.clone()),
+                }
+            }
+            chosen.adapters.retain(|adapter| adapter.scale != "0");
+            spec.models.push(chosen);
+        }
+        Ok(spec)
+    }
+
+    /// `model_prefetch`: an acknowledged hint about a future child call. Engine resolves
+    /// its models, downloading behind every download a call waits on, and asks the GPU pool
+    /// to prewarm a Runtime construction when admitted.
+    pub(crate) fn prefetch(
+        self: &Arc<Self>, parent: &Execution, application: &str, entrypoint: &str,
+        passed: Vec<stored::ModelChoice>,
+    ) -> Result<(), Refused> {
+        let scope = self.service.engine.private_storage(&parent.id)?;
+        if crate::private_io::current() != scope {
+            return crate::private_io::within(scope, || self.prefetch(parent, application, entrypoint, passed));
+        }
+        let actor = parent.submission.as_ref().map(|s| s.actor.clone()).unwrap_or_default();
+        let spec = self.child_spec(&actor, &parent.id, application, entrypoint,
+            json!({}), vec![], "", &passed)?;
+        let Some(gpu) = self.service.gpu() else {
+            return Ok(());
+        };
+        // Downloads may outlast the hint's GPU phase; the GPU load waits for its root's lane.
+        let (root, family) = (parent.root_seq(), parent.family().map(String::from));
+        let owner = parent.id.clone();
+        let (runs, entrypoint) = (self.clone(), entrypoint.to_string());
+        let application = application.to_string();
+        let started = std::thread::Builder::new().name("child-prefetch".into()).spawn(move || crate::private_io::within(spec.local_private.clone(), || {
+            let prepared = (|| {
+                    let Source::Installation(alias) = &spec.source else { unreachable!() };
+                    let held = match runs.service.engine.installation(&actor, alias)? {
+                        Some(installed) => Some(runs.callee_view(installed, &spec.application)?),
+                        None => None,
+                    };
+                    let (hub, models) = (spec.hub.clone(), spec.models.clone());
+                    runs.resolve(&actor, "", held, None, hub, &runs.asker("", &spec), &spec.entrypoint, &models, &spec.lane, None, None)
+                })();
+            match prepared {
+                Ok(crate::published::Prepared { installation, plan: Some(plan), held: resolved, .. }) if plan.degree > 0 && !plan.slots.is_empty() => {
+                    // A called function's own rules read its own request, which only its call brings: none answers here.
+                    let interface: Value = serde_json::from_slice(&installation.interface).unwrap_or_default();
+                    let wants = needs::wants(&interface, &[], &entrypoint, &needs::Answers::default());
+                    match runs.service.catalog.resolve(&installation.generation)
+                        .and_then(|held| held.application(&application)) {
+                        Ok(held) => {
+                            // Its call's place (`call_order`), under the child's access.
+                            let hub = spec.hub.clone().or_else(|| runs.own_hub.clone());
+                            let order = if family.is_some() { crate::origin::priority::STARTED } else { root };
+                            let fetch = crate::access::Fetch::new(runs.publisher.machine().clone(), hub, order);
+                            fetch.hold(resolved);
+                            // What the call it names needs comes now, at its run's place in the download line (cl-1102): its run
+                            // said it will call it (H3's `prefetch(ref2va_segment)` while a text-only segment renders), and nothing
+                            // was wanted for it until its call came. No one waits on it yet.
+                            if let Err(refusal) = runs.want_reads(&owner, false, &fetch, &plan.needs(&wants), false) {
+                                if spec.local_private.is_none() { tracing::warn!("prefetch of {entrypoint}: its weights aren't fetched ahead: {}", refusal.message); }
+                            }
+                            gpu.prefetch(&runs.service.engine, held, plan, (root, family.clone()), owner.clone(), fetch)
+                        }
+                        Err(error) => {
+                            if spec.local_private.is_none() { tracing::warn!("prefetch of {entrypoint}: {error}"); }
+                            else { tracing::warn!("private run {owner}: model prefetch is unavailable"); }
+                        },
+                    }
+                }
+                Ok(_) => (),
+                Err(refusal) => {
+                    if spec.local_private.is_none() { tracing::warn!("prefetch of {entrypoint}: {}: {}", refusal.code, refusal.message); }
+                    else { tracing::warn!("private run {owner}: model prefetch is unavailable"); }
+                }
+            }
+        }));
+        if let Err(error) = started {
+            tracing::warn!("prefetch of a child: {error}");
+        }
+        Ok(())
+    }
+
+    /// Run `id`'s function reads checkpoint `manifest`'s `components` (all, when none) now: what of them isn't here comes at
+    /// once, before every other download (`priority::EMERGENCY`, cl-966), and this returns once it has landed, so its executor
+    /// reads it from disk. Nothing to fetch when it's all here or never came from a Hub. Answers it open, for its call to hold
+    /// until its executor has it (tfs-302).
+    pub(crate) fn need(&self, id: &str, manifest: &str, components: &[String]) -> Result<tensorfs::store::Checkpoint, Refused> {
+        // Its rule said this request doesn't read it (cl-1103), so nothing of it came ahead: that rule's miss.
+        let missed = self.contexts.lock().unwrap().get(id).and_then(|context| {
+            context.unneeded.iter().find(|(held, read, _)| held == manifest && read.as_slice() == components).map(|(_, _, parameter)| parameter.clone())
+        });
+        if let Some(parameter) = missed {
+            self.warn(id, "needs_rule_missed", &format!("{parameter} is read, though its needs rule says this request doesn't use it, so its weights weren't fetched ahead. The rule is wrong for this request."));
+        }
+        let store = self.publisher.store();
+        let checkpoint = crate::storage::checkpoint(store, manifest)?;
+        crate::ahead::brought(store, &[(manifest.to_owned(), vec![])], false);
+        let absent: Vec<ObjectRef> = crate::storage::chunks(&checkpoint, components).into_iter().filter(|object| !store.holds(object)).collect();
+        let Some(hub) = self.hub(id).filter(|_| !absent.is_empty()) else { return Ok(checkpoint) };
+        let machine = self.publisher.machine();
+        let Some(remote) = crate::access::remote(machine, &hub, checkpoint.id())? else { return Ok(checkpoint) };
+        let model = crate::access::hub_pull(store, checkpoint.id())?.map_or_else(|| manifest.to_string(), |pulled| pulled.model);
+        let (engine, bytes, began) = (&self.service.engine, absent.iter().map(|object| object.length).sum::<u64>(), std::time::Instant::now());
+        crate::private_io::info(engine, id, format_args!("emergency: {model} is read now, before every other download: {bytes} bytes"));
+        // What it waits on shows on its run and its root's, as a run's own weights do, while it lands (tfs-300, LAB2-47829: an
+        // edit's prompt enhancer, 10 GiB on demand, showed as its stage with no progress for 2 minutes).
+        let landing = std::sync::atomic::AtomicBool::new(true);
+        let fetched = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let root = engine.get(id).ok().map(|record| record.invocation.root).filter(|root| !root.is_empty() && root.as_str() != id);
+                // The machine's download of it, waited on under its root, the run its caller knows (cl-1205).
+                let wait = crate::activity::wait(crate::activity::Kind::Download, &model, &engine.caller_id(root.as_deref().unwrap_or(id)));
+                wait.objects(machine, &remote, &absent);
+                let waits = std::collections::BTreeMap::from([(model.clone(), wait)]);
+                let tell = |waits: Option<crate::journal::Waits>| {
+                    for run in root.iter().map(String::as_str).chain([id]) {
+                        if let Err(error) = engine.observe_waits(run, waits.clone()) {
+                            tracing::warn!("run {run}: what it waits on to read now: {error}");
+                        }
+                    }
+                };
+                while landing.load(std::sync::atomic::Ordering::Acquire) {
+                    let states = machine.fetching(&remote, &absent);
+                    let done: u64 = (absent.iter().zip(states))
+                        .map(|(object, state)| match store.holds(object) {
+                            true => object.length,
+                            false => state.map_or(0, |state| state.reached.min(object.length)),
+                        })
+                        .sum();
+                    waits.values().for_each(crate::activity::Waiting::look);
+                    tell(crate::access::waits_of(&waits, bytes.saturating_sub(done)));
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                tell(None);
+            });
+            let fetched = machine.objects(&remote, &absent, crate::origin::priority::EMERGENCY, &Stop::default());
+            landing.store(false, std::sync::atomic::Ordering::Release);
+            fetched
+        });
+        fetched.map_err(|refusal| refused("model_fetch_failed", format!("{model}: {refusal}")))?;
+        let seconds = began.elapsed().as_secs_f64();
+        crate::private_io::info(engine, id, format_args!("emergency: {model} is here: {bytes} bytes in {seconds:.1} s"));
+        Ok(checkpoint)
+    }
+
+    /// Observe required-input readiness without consuming the existing fetch owner.
+    pub(crate) fn source_ready(&self, id: &str) -> crate::access::Ready {
+        self.contexts.lock().unwrap().get(id)
+            .and_then(|context| context.ahead.as_ref())
+            .map_or(crate::access::Ready::Yes, |fetch| fetch.ready())
+    }
+
+    /// The fetches a run's preparation started, for its call to end once its executor asks.
+    pub(crate) fn ahead(&self, id: &str) -> Option<Arc<crate::access::Fetch>> {
+        self.contexts.lock().unwrap().get_mut(id).and_then(|context| context.ahead.take())
+    }
+
+    /// The run's TensorFS options for its executors: its Hub through the gateway when it reads
+    /// there under its signer's run capability, so they hold no token of the Hub's (cl-675).
+    pub(crate) fn tensorfs(&self, id: &str) -> Option<api::machine::TensorFSOptions> {
+        let contexts = self.contexts.lock().unwrap();
+        let context = contexts.get(id)?;
+        let options = context.tensorfs.clone()?;
+        let Some(capability) = context.hub.as_ref().and_then(|hub| hub.capability_at(&options.endpoint)) else {
+            return Some(options);
+        };
+        match crate::gateway::url() {
+            Ok(endpoint) => Some(api::machine::TensorFSOptions { endpoint, token: capability.secret().into(), ..Default::default() }),
+            Err(error) => {
+                tracing::warn!("the Hub gateway: {error}");
+                Some(options)
+            }
+        }
+    }
+
+    /// A run's weights output, the commit `tree` its Runtime wrote here, as a new commit of its
+    /// weights destination in lane `lane` (the output's name): that commit; none when the run
+    /// has no Hub destination.
+    pub(crate) fn publish(&self, id: &str, tree: &str, lane: &str) -> Result<Option<(String, ObjectRef)>, Refused> {
+        let (destination, options, hub) = {
+            let contexts = self.contexts.lock().unwrap();
+            let Some(context) = contexts.get(id) else { return Ok(None) };
+            let destination = context.weights_destination.trim_start_matches("model://").to_owned();
+            if destination.is_empty() || destination.starts_with("local/") {
+                return Ok(None);
+            }
+            let options = context.tensorfs.clone().ok_or_else(|| refused("upload_endpoint_absent",
+                format!("uploading to {destination} takes the run's TensorFS endpoint, and it carries none")))?;
+            (destination, options, context.hub.clone())
+        };
+        // The Runtime wrote it where the run writes: a project's run in its project's own store (`store_for`), not the machine's.
+        let store = self.service.engine.store_for(id).map_err(|e| refused("checkpoint_absent", e.to_string()))?;
+        let tree = crate::storage::held(&store, tree).map_err(|e| refused("checkpoint_absent", format!("{tree}: {e}")))?;
+        let parsed = store.tree(&tree).map_err(|e| refused("checkpoint_invalid", e.to_string()))?;
+        let header = parsed.header().map_err(|e| refused("checkpoint_invalid", e.to_string()))?.1.clone();
+        let files = parsed.repo_files().map(|(p, r)| (p.to_owned(), r.clone())).collect();
+        let control = tensorfs::fetch::UploadControl { cancelled: &|| false, progress: &|_, _| {}, retrying: &|_| {}, commit: &|| true };
+        let uploaded = upload(&options, hub.as_ref(), &destination, lane, &header, &files, &store, &control)?;
+        Ok(Some((destination, uploaded.checkpoint)))
+    }
+
+    /// The Hub a run reads and writes: its own access, else the machine's.
+    pub(crate) fn hub(&self, id: &str) -> Option<hub::Source> {
+        let context = self.contexts.lock().unwrap().get(id).and_then(|c| c.hub.clone());
+        context.or_else(|| self.own_hub.clone())
+    }
+
+    /// A run ended: its children prepare no more, and its access is forgotten.
+    pub(crate) fn end(&self, id: &str) {
+        self.contexts.lock().unwrap().remove(id);
+    }
+}

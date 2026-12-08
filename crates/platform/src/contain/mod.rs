@@ -1,4 +1,4 @@
-//! An executor's containment and the host's memory, moved from TensorD (`scope.rs`,
+//! An executor's containment and the host's memory, moved from Engine (`scope.rs`,
 //! `host_memory.rs`, `host_pressure.rs`). A scope is a cgroup or token on Linux and a Job Object
 //! on Windows; elsewhere a scope and a pressure trigger answer `Unsupported`, and host memory
 //! reads as unreadable (-1).

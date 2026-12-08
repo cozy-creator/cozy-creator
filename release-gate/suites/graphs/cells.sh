@@ -1,6 +1,6 @@
 # Suite `graphs` (gate.sh --suite graphs; tracker design cuda-graph-correctness.md; cr-287, cr-300, cr-283, cr-333): CUDA graphs
 # held to their calls as written, bit for bit, on a dev machine: `dev = true` in the pod's config.toml (over SSH), which
-# TensorD sends in each executor's Start, so the Runtime audits every 16th replay of a region. Repeats run a package
+# Engine sends in each executor's Start, so the Runtime audits every 16th replay of a region. Repeats run a package
 # copy with memoization out, so a second request computes; equal output bytes mean a replay equals the call as written.
 #   graphs-ph3-t2i      P-H3-Image text-to-image: its DiT records in the call
 #   graphs-ph3-short-*  then a shorter prompt three times, an idle period after the first: its key moved, so its DiT records
@@ -222,7 +222,7 @@ if gwant graphs-dynamic-cache; then
 fi
 if gwant graphs-operands; then
   # The machine's executor environment: an earlier cell's, else the SDXL copy's install makes one.
-  gop_py() { timeout 60 "$CLI" machine ssh "$M" -- "ls -t /var/lib/cozy/tensord/generations/*/env/bin/python 2> /dev/null | head -1" < /dev/null 2> /dev/null | tail -n 1; }
+  gop_py() { timeout 60 "$CLI" machine ssh "$M" -- "ls -t /var/lib/cozy/engine/generations/*/env/bin/python 2> /dev/null | head -1" < /dev/null 2> /dev/null | tail -n 1; }
   gopy=$(gop_py)
   if [[ $gopy != /var/lib/cozy/* ]] && [ -n "$PKGS" ] && gcopy sdxl; then
     "$CLI" package install ./graphs/sdxl --on "$M" > graphs-operands-install.log 2>&1; gopy=$(gop_py)

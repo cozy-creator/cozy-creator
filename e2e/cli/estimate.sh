@@ -8,7 +8,7 @@ estimate_plan() {
 step "estimate plan (cl-1286): a request's size by its function's own variables, in its run's record"
 local s=$here/estimate/sized size='{"seconds": 7, "megapixels": 0.9216, "steps": 30}' code
 local plan=$OUT/needs-build/debug/examples/needs-plan
-# The evaluator Calcifer's quote and TensorD's plan share (crates/needs), as its example, over the interfaces cozy reads.
+# The evaluator Calcifer's quote and Engine's plan share (crates/needs), as its example, over the interfaces cozy reads.
 (cd "$here/../.." && nice -n 19 cargo build --locked -q -p needs --example needs-plan --target-dir "$OUT/needs-build") > "$OUT/needs-build.log" 2>&1 \
   || { check "estimate: needs-plan didn't build: $(tail -c 300 "$OUT/needs-build.log")"; plan=''; }
 run_cell "$OUT" est-sized "$s/sized" duration:=7 width:=1280 height:=720 turbo:=false --on local \

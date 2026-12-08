@@ -1,7 +1,7 @@
 # nfs-drive (cl-1282; Paul, 11-18: "you need to factor into account NFS drives as well with your estimates (runpod only)"): what a
 # pod with its datacenter's NFS drive is quoted for a model's download, against what it took, by tier. One rental asked of RunPod
 # (its Hub then ranks a datacenter with a drive first), from a dev home, every step through this runner's cozy; the pod runs the
-# session's TensorD. A box of `tool`, whose model is `model`, rendered on the pod alone:
+# session's Engine. A box of `tool`, whose model is `model`, rendered on the pod alone:
 #   1. cold:  on the fresh pod, no page showing the project. What came from the Hub is written to the drive behind the run, and the
 #             session waits for that.
 #   2. drive: the pod's service restarted and `model` uninstalled, so its store holds none of it and its drive all of it. A restart
@@ -47,13 +47,13 @@ jq -e '.rental.nfs_drive == true' "$OUT/show.json" > /dev/null ||
   fail "$NAME mounted no NFS drive: $(jq -c '{provider: .rental.provider, datacenter: .rental.datacenter}' "$OUT/show.json")"
 say "$NAME: $(jq -c '{provider: .rental.provider, datacenter: .rental.datacenter, nfs_drive: .rental.nfs_drive}' "$OUT/show.json")"
 
-# The RC's builds, as a dev home moves a rental at boot, then the session's TensorD, held.
+# The RC's builds, as a dev home moves a rental at boot, then the session's Engine, held.
 for _ in $(seq 72); do [ "$(cozy machine show "$NAME" --json 2> /dev/null | jq -r '.rc.state // empty')" = current ] && break; sleep 5; done
 [ "$(cozy machine show "$NAME" --json | jq -r '.rc.state // empty')" = current ] || step rc machine update "$NAME" -y || fail "$NAME didn't move to the RC"
-step held machine update "$NAME" --tensord "$(command -v cozy)" -y || fail "the pod refused the session's TensorD"
+step held machine update "$NAME" --engine "$(command -v cozy)" -y || fail "the pod refused the session's Engine"
 ours() {
   local v; v=$(cozy machine show "$NAME" --json 2> /dev/null | jq -r '.status.version // empty')
-  [ "$v" = "$V" ] || fail "$1: the pod runs TensorD ${v:-nothing it says}, not the session's $V"
+  [ "$v" = "$V" ] || fail "$1: the pod runs Engine ${v:-nothing it says}, not the session's $V"
 }
 ours start
 (cd "$RUN_PROJECT" && cozy machine use "$NAME") > "$OUT/use.txt" 2>&1 || fail "machine use $NAME: $(tail -c 300 "$OUT/use.txt")"
@@ -68,8 +68,8 @@ pod() {
 }
 # landed <step> <since, Unix s>: what TensorFS landed on the pod since then, by tier, from its log's window.
 landed() {
-  cozy machine logs "$NAME" --since "$(( ($(date +%s) - $2) / 60 + 1 ))m" -n 0 > "$OUT/$1-tensord.log" 2>&1 || say "$1: the pod's log wasn't read"
-  python3 -I - "$OUT/$1-tensord.log" "$2" <<'PY' | sed "s/^/$1: /" | tee -a "$R"
+  cozy machine logs "$NAME" --since "$(( ($(date +%s) - $2) / 60 + 1 ))m" -n 0 > "$OUT/$1-engine.log" 2>&1 || say "$1: the pod's log wasn't read"
+  python3 -I - "$OUT/$1-engine.log" "$2" <<'PY' | sed "s/^/$1: /" | tee -a "$R"
 import datetime, re, sys
 log, since = sys.argv[1], float(sys.argv[2]) - 5
 tiers = {}

@@ -30,7 +30,7 @@ log 'running separate operator SDK qualification in the exact installed environm
 operator_python=$(python3 - "$COZY_MACHINE_ROOT" <<'PY'
 from pathlib import Path
 import sys
-root = Path(sys.argv[1]) / 'var/lib/cozy/tensord/generations'
+root = Path(sys.argv[1]) / 'var/lib/cozy/engine/generations'
 interpreters = sorted(path for path in root.glob('*/env/bin/python') if path.is_file())
 assert len(interpreters) == 1, f'expected the sole owned probe environment, got {interpreters}'
 print(interpreters[0])

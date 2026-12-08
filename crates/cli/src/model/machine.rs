@@ -13,7 +13,7 @@ use super::{Download, Upload};
 use crate::Context;
 use crate::output::{self, Record, Table};
 
-/// What the machine made (TensorD's `result.models[0]`), after `follow`'s record; `--json`
+/// What the machine made (Engine's `result.models[0]`), after `follow`'s record; `--json`
 /// carries it in the run's result.
 fn made(ctx: &Context, run: &Run) {
     let Some(model) = run.result.as_ref().map(|r| &r["models"][0]).filter(|m| m.is_object()) else {

@@ -71,7 +71,7 @@ fails, notes, inconclusive = [], [], []
 # Cells gate.sh stopped after N sampler steps (stop_cell, xs-208): canceled there on purpose, with no output and no
 # whole-run time. Judged on what they ran: the steps, peak VRAM, kernels and their suite's checks.
 STOPPED_TSV = os.path.join(out, 'stopped.tsv')
-# The steps a run's own events said (its sampler's progress), for a stopped run whose record carries no measurements: TensorD
+# The steps a run's own events said (its sampler's progress), for a stopped run whose record carries no measurements: Engine
 # keeps none for a canceled call (varena 44058261623: s6-sdxl-1 said step 6 of 30, and its record holds no attribution).
 SAMPLER_STAGES = ('denoise', 'generating image', 'refine', 'step', 'generate')
 
@@ -199,7 +199,7 @@ for name, target, number in cells:
     if vram:
         notes.append(f'{name} VRAM: {vram["added"] / 1024:.1f} GiB added, {vram["peak"] / 1024:.1f} GiB in use at its fullest (driver)')
     elif run.gpus:
-        fails.append(f'{name}: run {run.number} has no driver VRAM reading (memory.driver): its machine\'s TensorD predates it')
+        fails.append(f'{name}: run {run.number} has no driver VRAM reading (memory.driver): its machine\'s Engine predates it')
     # Step 1 is judged without the work of getting its weights ready (a fresh pod's cold disk, a LoRA's bake): execution time keeps it.
     reads = run.step1_read_ms
     if s and reads:
@@ -443,7 +443,7 @@ for leg in ('cuda_init', 'measure_device'):
         notes.append(f'host {leg}: median {sorted(vals)[len(vals) // 2] / 1000:.1f} s, max {max(vals) / 1000:.1f} s over {len(vals)} executors')
 # A GPU fault, or a kernel self-check that crashed its process, fails the gate even when every cell passed: a group walked
 # into a faulting kernel on corteo with only the machine's record saying so. The machine's own log and record, kept by end_it.
-LOG = os.path.join(out, 'machine-tensord.log')
+LOG = os.path.join(out, 'machine-engine.log')
 # The page faults tool_guard reports it caused, on purpose and off every run, are the only ones forgiven.
 SUMMARY = os.path.join(out, 'faults', 'out', 'summary.txt')
 meant = sum(len(json.loads(l)['xids']) for l in open(SUMMARY) if json.loads(l)['cell'] == 'tool_guard') if os.path.exists(SUMMARY) else 0

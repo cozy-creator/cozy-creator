@@ -15,7 +15,7 @@
 //! plan that run and owns everything about being ready for it: its code, its downloads, its lane.
 //!
 //! Each list goes when it changes, and again once its machine starts again; the machine fetches, evicts and reports. A prepare item
-//! is no job there (`tensord::ahead`): behind every run's needs and guesses in its lines, never a rental's use, the first to go on a
+//! is no job there (`engine::ahead`): behind every run's needs and guesses in its lines, never a rental's use, the first to go on a
 //! short disk. A prepare list's order is the order its machine makes its items ready in (cl-1278): what a render named, then the
 //! guesses, the box touched last first (the likeliest rendered next), then demand elsewhere. A guess that changes goes as the new
 //! list: its machine cancels what the list drops but what the next item reads too (Paul: "I switch to another checkpoint, then
@@ -52,11 +52,11 @@ pub(crate) fn say(folder: &str, line: impl FnOnce() -> String) {
 /// How long a prepare item a render named stays listed for it at most, should its machine never answer the render.
 const PINNED: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// The prefixes the machine's runs of an upcoming and of a prepare list take (`tensord::ahead`).
+/// The prefixes the machine's runs of an upcoming and of a prepare list take (`engine::ahead`).
 pub(crate) const UPCOMING: &str = "cozy:upcoming:";
 pub(crate) const PREPARE: &str = "cozy:prepare:";
 
-/// A list item's run (`tensord::ahead`): a box's guess, or a job fetched ahead. No run of Calcifer's.
+/// A list item's run (`engine::ahead`): a box's guess, or a job fetched ahead. No run of Calcifer's.
 pub(crate) fn listed(id: &str) -> bool {
     id.starts_with(UPCOMING) || id.starts_with(PREPARE)
 }
@@ -776,7 +776,7 @@ fn made_of(id: &str) -> String {
 }
 
 /// A guess's failure the next try may not repeat (retry-standard-api-practice): the network, a Hub or an index not answering, a
-/// download cut short, no room on the disk yet (its machine says when there is: `tensord::ahead::standing`), its preparation cut by
+/// download cut short, no room on the disk yet (its machine says when there is: `engine::ahead::standing`), its preparation cut by
 /// a restart. Any other is the request's or the package's, and stays.
 fn transient(code: &str) -> bool {
     matches!(code, "hub_unreachable" | "model_fetch_failed" | "model_download_failed" | "package_file_download_failed" | "machine_disk_full" | "preparation_interrupted")

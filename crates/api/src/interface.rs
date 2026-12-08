@@ -113,7 +113,7 @@ pub struct Slot {
 }
 
 impl Slot {
-    /// The components of its checkpoint a machine fetches for it, as TensorD binds it: those declared, else every one its class's
+    /// The components of its checkpoint a machine fetches for it, as Engine binds it: those declared, else every one its class's
     /// methods use. None: its checkpoint whole.
     pub fn fetched_components(&self) -> Vec<String> {
         match self.components.is_empty() {
@@ -565,7 +565,7 @@ impl Interface {
     }
 
     /// Whether `callable` can't run without a GPU: it builds a model on one, or calls a function that does (its declared `calls`;
-    /// with none declared, a deviceless root of a package whose own child tasks build one, as TensorD reads its GPU groups). One that
+    /// with none declared, a deviceless root of a package whose own child tasks build one, as Engine reads its GPU groups). One that
     /// opens a GPU but builds nothing runs on a CPU too.
     pub fn needs_gpu(&self, callable: &Callable) -> bool {
         let builds = |models: &[Slot]| models.iter().any(|slot| !slot.weights);

@@ -1,7 +1,7 @@
 //! Which of a function's models a request needs (cl-1103; Paul, 11-16: "plan, without having to install packages and run
 //! arbitrary code"). A package says it in its interface: on a model slot or a called function, `needs` is one CEL boolean
 //! expression over `request`, the request as JSON with each field it leaves out at its declared default. Calcifer (a quote, what a
-//! box prepares) and TensorD (what a call fetches before it starts) read it here, with one evaluator. A slot with no rule is always
+//! box prepares) and Engine (what a call fetches before it starts) read it here, with one evaluator. A slot with no rule is always
 //! needed, and one whose rule gives no answer for a request is as one with none.
 //!
 //! What a call then wants of its models is one walk here too (`wants`, `resolved`): its slots by the rules' answers and, for a

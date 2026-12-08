@@ -425,6 +425,7 @@ dependencies = [
  "base64",
  "bytes",
  "ed25519-dalek",
+ "engine",
  "futures-util",
  "getrandom 0.4.3",
  "hex",
@@ -447,7 +448,6 @@ dependencies = [
  "serde_path_to_error",
  "sha2",
  "tempfile",
- "tensord",
  "tensorfs",
  "thiserror 2.0.21",
  "tokio",
@@ -727,10 +727,10 @@ dependencies = [
  "api",
  "calcifer",
  "cli",
+ "engine",
  "mimalloc",
  "platform",
  "project-mount",
- "tensord",
 ]
 
 [[package]]
@@ -1238,6 +1238,53 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "engine"
+version = "0.29.0-dev"
+dependencies = [
+ "api",
+ "aws-lc-rs",
+ "axum",
+ "base64",
+ "bytes",
+ "clap",
+ "ed25519-dalek",
+ "executor-api",
+ "futures-util",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "libc",
+ "needs",
+ "pep440_rs",
+ "platform",
+ "reqwest",
+ "rusqlite",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "serde_path_to_error",
+ "sha2",
+ "socket2",
+ "str0m",
+ "tempfile",
+ "tensorfs",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "toml_edit",
+ "tower-service",
+ "tracing",
+ "tracing-subscriber",
+ "varena",
+ "webpki-roots",
+ "zip",
+]
 
 [[package]]
 name = "enum-as-inner"
@@ -2271,6 +2318,16 @@ dependencies = [
  "strassen",
  "tensorfs",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "machine-daemon"
+version = "0.29.0-dev"
+dependencies = [
+ "api",
+ "clap",
+ "engine",
+ "tracing",
 ]
 
 [[package]]
@@ -4142,53 +4199,6 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "tensord"
-version = "0.29.0-dev"
-dependencies = [
- "api",
- "aws-lc-rs",
- "axum",
- "base64",
- "bytes",
- "clap",
- "ed25519-dalek",
- "executor-api",
- "futures-util",
- "getrandom 0.4.3",
- "http-body-util",
- "hyper",
- "hyper-util",
- "jiff",
- "libc",
- "needs",
- "pep440_rs",
- "platform",
- "reqwest",
- "rusqlite",
- "rustix",
- "rustls",
- "serde",
- "serde_json",
- "serde_json_canonicalizer",
- "serde_path_to_error",
- "sha2",
- "socket2",
- "str0m",
- "tempfile",
- "tensorfs",
- "tokio",
- "tokio-rustls",
- "toml",
- "toml_edit",
- "tower-service",
- "tracing",
- "tracing-subscriber",
- "varena",
- "webpki-roots",
- "zip",
 ]
 
 [[package]]

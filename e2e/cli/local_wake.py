@@ -121,7 +121,7 @@ class Proof:
         if not self.log.is_file():
             raise ValueError("Calcifer keeps no health log to read its machine starts from")
         self.start_log = self.root / "var/lib/cozy/machine/start.log"
-        self.ready = self.root / "var/lib/cozy/tensord/api-ready.json"
+        self.ready = self.root / "var/lib/cozy/engine/api-ready.json"
         self.failures: list[Json] = []
         self.episodes: list[Json] = []
         self.exact_failure = False
@@ -276,7 +276,7 @@ class Proof:
         staged = self.call("PUT", "/v1/files/" + digest, raw=binary)
         if staged.status not in (200, 201, 204):
             raise ValueError("the actual candidate binary was not staged")
-        update: Row = {"tensord": {"file": {"sha256": digest, "name": "cozy", "version": version}}}
+        update: Row = {"engine": {"file": {"sha256": digest, "name": "cozy", "version": version}}}
         try:
             for index in range(1, 6):
                 self.episode(index, key, update)

@@ -1,7 +1,7 @@
 # llm-stream (xs-209): an LLM's words as they come, on one rental of $SKU (a 48 GB card), the page in Chrome on this runner.
 # Paul, 11-17: "we can type text into boxes and get a reply from it (ideally streaming the results), and also we can get captions for
 # images (ideally streaming)". A dev home on this session's cozy (pod-session `cozy`: a dev-build run of the change), its first-party
-# packages from the packages_refs checkout `tree`. The rental runs this cozy's TensorD and the change's Runtime (`runtime`: a cozy-runtime
+# packages from the packages_refs checkout `tree`. The rental runs this cozy's Engine and the change's Runtime (`runtime`: a cozy-runtime
 # dev-build run id, whose wheel carries the kernels), held there for the session. `llm-stream: a real model on a GPU`
 # (e2e/cli/web/llm-stream.spec.js) renders a Text box of qwen3's Write on it, cold then warm, then a question thinking at each effort: each render's time from its ask to
 # its first word on the box, and the words a second the box shows against the tokens a second its run counts (numbers.json).
@@ -49,7 +49,7 @@ for _ in $(seq 180); do
   [ "$(jq -r '.rc.state // empty' "$OUT/show-rc.json")" = current ] && [ "$(jq -r '.state // empty' "$OUT/show-rc.json")" = ready ] && break
   sleep 5
 done
-step update machine update "$NAME" --tensord "$(command -v cozy)" --runtime "$W" -y || fail "the pod's TensorD and Runtime"
+step update machine update "$NAME" --engine "$(command -v cozy)" --runtime "$W" -y || fail "the pod's Engine and Runtime"
 for _ in $(seq 180); do
   cozy machine show "$NAME" --json > "$OUT/show-held.json" 2> /dev/null
   [ "$(jq -r '.state // empty' "$OUT/show-held.json")" = ready ] && break

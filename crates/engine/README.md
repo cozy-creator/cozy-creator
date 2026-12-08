@@ -1,0 +1,36 @@
+# Cozy machine
+
+Engine (executable `engine`) is the Rust daemon that owns the machine API, execution journal,
+scheduling and executor supervision. It uses embedded TensorFS to make selected
+model weights and metadata available to Runtime and to fill, retain and release shared CPU weight buffers.
+Python cozy-runtime executors run package code, construct models and use their own TensorFS
+weight plane for GPU transfers and mappings. TensorFS is a library on both sides, with no
+separate daemon.
+
+- Architecture and module owners: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Links TensorFS from this workspace (`crates/tensorfs`).
+- Linux 6.5+ (`SO_PEERPIDFD`). Engine has no CUDA context. It can retain GPU allocation
+  handles exported by executors; Runtime performs the device operations. The CPU service
+  does not load NVML; a configured GPU pool samples it on its GPU sampler threads.
+
+## Build
+
+```sh
+cargo build -p engine --locked
+cargo clippy -p engine --all-targets -- -D warnings
+```
+
+## Release
+
+Engine releases nothing on its own while it moves into the `cozy` binary as `cozy machine serve`
+(xs-043 T). Until then cozy-runtime's Linux wheel bundles the output of `task release`
+(manylinux_2_28 container: glibc 2.28 floor, `version --json` names the commit) at its `engine.pin`,
+which names a `cozy-creator/engine` commit until Runtime fetches this tree instead. cozy's dev-build
+makes the same binary with `build=engine`.
+
+## Run
+
+```sh
+target/debug/engine version --json
+target/debug/engine run [--rental]   # what `cozy machine serve` runs
+```

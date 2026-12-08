@@ -11,7 +11,7 @@
 # all their calls. Whole, the suite checks it itself.
 #   e2e/cli/run.sh --out DIR [--shard NAME]: NAME is a case below, or web-<cell> for web/<cell>.spec.js alone (else a web/<cell>.js
 #                  outside the suite, by hand)
-#                  [--tensord F|V] [--tensorfs F|V] [--runtime F|V] [--packages DIR]
+#                  [--engine F|V] [--tensorfs F|V] [--runtime F|V] [--packages DIR]
 . "$(dirname "$0")/../lib.sh"
 parse "$@"
 . "$(dirname "$0")/commands.sh"
@@ -116,7 +116,7 @@ calcifer_diagnostics() {
   [ -f "$HOME/.cozy/calcifer/diagnostics.log" ] || fail "Calcifer kept no diagnostics log"
 }
 
-# The candidate set end to end: a request through TensorD, the Runtime and TensorFS to the reply, no model.
+# The candidate set end to end: a request through Engine, the Runtime and TensorFS to the reply, no model.
 weightless() {
 step "a weightless request"
 text=e2e-$RANDOM$RANDOM back=''
@@ -450,7 +450,7 @@ bounded_cell 300 after-burst ./weightless/reverse "text=burst$RANDOM" || check "
 }
 
 update() { step update; update_to_newest; }
-# Every log cozy wrote (Calcifer, TensorD, executors), before removal erases ~/.cozy: what a failed step left behind.
+# Every log cozy wrote (Calcifer, Engine, executors), before removal erases ~/.cozy: what a failed step left behind.
 # As files, which e2e/publish can scrub.
 logs() { step logs; mkdir -p "$OUT/cozy-logs"; (cd ~/.cozy && find . -name '*.log' -size -20M | tar -cf - -T - | (cd "$OUT/cozy-logs" && tar -xf -)) || true; }
 remove() { logs; step "remove cozy"; remove_cozy; }
@@ -812,7 +812,7 @@ case $SHARD in
   answers) parts="answers_while_committing logs" ;;
   # A run repeated on another computer's machine is answered from its held memo (cl-1225): a stand-in, three runs.
   held-memo) parts="held_memo logs" ;;
-  # An idle Calcifer and TensorD, CPU time and wakeups (xs-189): by dispatch, as it measures for minutes.
+  # An idle Calcifer and Engine, CPU time and wakeups (xs-189): by dispatch, as it measures for minutes.
   idle) parts="idle_cost logs" ;;
   # A second project's first install and run against the first's (cl-984): by dispatch, as it builds seven environments.
   env-cost) parts="env_cost logs" ;;
@@ -1094,7 +1094,7 @@ case $SHARD in
     wal_held
     logs
   " ;;
-  # A lock while a reader outside TensorD holds the machine journal says so (xs-220), alone. Named projectvault-* for its driver.
+  # A lock while a reader outside Engine holds the machine journal says so (xs-220), alone. Named projectvault-* for its driver.
   projectvault-wal) parts="wal_held logs" ;;
   # A run on local after a lock that ended one, a run and a lock, attaches (cl-1082), alone. Named projectvault-* for its driver.
   projectvault-reattach) parts="vault_reattach logs" ;;
@@ -1175,7 +1175,7 @@ case $SHARD in
     render_on_new
     logs
   " ;;
-  # Stops, restarts, updates and starts past a TensorD that can't exit, and a start that hangs, then a rental's own end against a
+  # Stops, restarts, updates and starts past an engine that can't exit, and a start that hangs, then a rental's own end against a
   # stood-in Hub and provider (cl-977): about 12 min.
   stuck) parts="
     stuck_exit

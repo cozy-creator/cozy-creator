@@ -1,7 +1,7 @@
 """hog.py <bytes> <lock>: hold up to <bytes> of touched anonymous memory until killed (pod.sh), mlocked when <lock> is 1. It
 grows 2 GiB at a time: a step that stalls (over 20 s) or raises memory pressure is a limit the pod hides, and it backs off a
 step. It is the OOM killer's first pick, so a pod short of memory loses the hog (which `pod.sh check` reports) rather than
-TensorD. Writes '<pid> <locked|unlocked|nolock> <held bytes> [why short]' to /var/tmp/bench-hog.ready once it stands: a
+Engine. Writes '<pid> <locked|unlocked|nolock> <held bytes> [why short]' to /var/tmp/bench-hog.ready once it stands: a
 refused lock leaves it unlocked, paged out under pressure, which `check` also sees."""
 import ctypes
 import mmap

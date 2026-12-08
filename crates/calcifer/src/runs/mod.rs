@@ -430,7 +430,7 @@ enum Prepared {
 async fn updating(api: &Arc<Api>, run: &api::calcifer::Run, project: bool) -> Option<Note> {
     let machine = run.machine.as_deref().filter(|_| run.kind == RunKind::Update)?;
     let own = crate::update::this_release();
-    // `local` on this cozy's TensorD below its Runtime minor moves its Runtime alone (cl-1254): said as a project's move says it (cl-1055).
+    // `local` on this cozy's Engine below its Runtime minor moves its Runtime alone (cl-1254): said as a project's move says it (cl-1055).
     if let Some(frame) = api.machines.frame(machine).filter(|frame| crate::update::same_minor(&frame.version, own))
         && let Ok(Some(to)) = api.machines.own_runtime(machine, &frame).await
     {

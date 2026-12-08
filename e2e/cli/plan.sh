@@ -21,7 +21,7 @@ machine_ready
 # then fetches nothing and waits behind no download (e2e 44294017297: 446 MB kept, quoted 42 s, done in 25 s).
 cozy --json model uninstall "$model" > "$OUT/line-uninstall.json" 2>&1 || { check "estimate line: model uninstall $model: $(tail -c 300 "$OUT/line-uninstall.json")"; return; }
 J '.retained_bytes == 0' "$OUT/line-uninstall.json" || { check "estimate line: BiRefNet's weights weren't removed: $(cat "$OUT/line-uninstall.json")"; return; }
-# A machine's link is measured past the first GiB its fetches ramp over, on 1 GiB more, in this TensorD (cl-1107, `estimate::link`); it
+# A machine's link is measured past the first GiB its fetches ramp over, on 1 GiB more, in this engine (cl-1107, `estimate::link`); it
 # restarted above. Qwen once is 0.6 GiB past the ramp, so the quote took the default 100 MB/s on a link that ran at 200-430 MB/s
 # (e2e 44300651346: prepare quoted 15.6 s, took 6.5 s). Twice is 2.2 GiB past it.
 local k

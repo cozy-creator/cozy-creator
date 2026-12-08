@@ -1,7 +1,7 @@
 # needs-ahead (cl-1103; Paul, 11-17: "calcifer says 'okay, I'm going to send machine-A this request, so I should tell it to download
 # the required files and install them ahead of time' … if calcifer doesn't do this and just sends the request straight away, then
-# tensord / the machine must figure out what it needs and download / install it"): Qwen Image 2 from a packages checkout (a dev home,
-# as Paul's laptop is), every step through this runner's cozy and its Calcifer; each rental runs the session's TensorD. Evidence is
+# engine / the machine must figure out what it needs and download / install it"): Qwen Image 2 from a packages checkout (a dev home,
+# as Paul's laptop is), every step through this runner's cozy and its Calcifer; each rental runs the session's Engine. Evidence is
 # the machine's own: `cozy machine show` (what it holds of each model), the runs' records (`placed`, the quote;
 # `measurements.weights`, what each waited for) and its log.
 # `cpu_sku` (steps 2–3 on a CPU pod) is refused: a machine with no GPU gets nothing ahead for a function that builds a model on one,
@@ -21,13 +21,13 @@
 #   link_mbit the GPU rental's download link shaped to this many Mbit/s from step 2 on (tc police on its ingress, over SSH; default
 #            800), so a draft's edit lands while expander_t2i is still coming ("": as rented; a fast pod fetched its 11 GB in 18 s).
 #            A host that refuses it (`RTNETLINK answers: Operation not permitted`, 44319564258) runs as rented: if expander_t2i is
-#            whole before the edit, the cut can't be timed, and step 3 is judged by TensorD's drop of the text-to-image item alone
+#            whole before the edit, the cut can't be timed, and step 3 is judged by Engine's drop of the text-to-image item alone
 #            (the first at or after the edit).
 #   need_s   the seconds the cap must buy of every rental together (default 3600)
 . "$(dirname "$0")/lib.sh"
-# A failure keeps the rental's TensorD log first: what it planned and fetched says why.
+# A failure keeps the rental's Engine log first: what it planned and fetched says why.
 fail() {
-  [ -z "${NAME:-}" ] || cozy machine logs "$NAME" --since 2h -n 0 > "$OUT/tensord-$NAME.log" 2>&1
+  [ -z "${NAME:-}" ] || cozy machine logs "$NAME" --since 2h -n 0 > "$OUT/engine-$NAME.log" 2>&1
   cozy machine logs local calcifer --lines 20000 > "$OUT/calcifer.log" 2>&1
   say "FAIL: $*"; RC=1; exit 1
 }
@@ -95,26 +95,26 @@ record() {
   n=$(run_page asset "$1" | jq -r '.versions[-1].runs[-1] // empty')
   [ -n "$n" ] && (cd "$RUN_PROJECT" && cozy --json --full run watch "$n" --once) > "$2" 2>&1
 }
-# version: the TensorD $NAME runs now. ours: the session's (`V`), which carries the change. A dev home's rental moves to the open RC's
+# version: the engine $NAME runs now. ours: the session's (`V`), which carries the change. A dev home's rental moves to the open RC's
 # builds once it is ready (rc.rs), and 44046574458's moved back after the session's update: it is checked before each step.
 version() { cozy --json machine show "$NAME" 2> /dev/null | jq -r '.status.version // empty'; }
 ours() {
   local tries=0 runs
   # Once: the open RC's builds first, its Runtime among them (the checkout's qwen-image-2 needs cozy-runtime>=0.47.0.dev0), by an
-  # update that names nothing; then the session's TensorD by hand, which holds it there.
+  # update that names nothing; then the session's Engine by hand, which holds it there.
   if [[ " ${RC_DONE:-} " != *" $NAME "* ]]; then
     RC_DONE="${RC_DONE:-} $NAME"
     step rc machine update "$NAME" -y || fail "$NAME didn't move to the open RC's builds"
   fi
   while runs=$(version); [ "$runs" != "$V" ]; do
-    [ "$tries" -lt 3 ] || fail "$NAME doesn't keep the session's TensorD $V: it runs ${runs:-nothing it says}"
-    [ "$tries" = 0 ] || say "$NAME runs ${runs:-nothing it says}, not the session's $V: its TensorD again"
-    step tensord machine update "$NAME" --tensord "$(command -v cozy)" -y || fail "$NAME refused the session's TensorD"
+    [ "$tries" -lt 3 ] || fail "$NAME doesn't keep the session's Engine $V: it runs ${runs:-nothing it says}"
+    [ "$tries" = 0 ] || say "$NAME runs ${runs:-nothing it says}, not the session's $V: its engine again"
+    step engine machine update "$NAME" --engine "$(command -v cozy)" -y || fail "$NAME refused the session's Engine"
     sleep 30; tries=$((tries + 1))
   done
-  say "$NAME runs the session's TensorD $V"
+  say "$NAME runs the session's Engine $V"
 }
-# on_machine: the rental just booted ($NAME) on the session's TensorD, and this project's one machine.
+# on_machine: the rental just booted ($NAME) on the session's Engine, and this project's one machine.
 on_machine() {
   ours
   (cd "$RUN_PROJECT" && cozy --json machine use "$NAME") > "$OUT/use-$NAME.json" 2>&1 || fail "machine use $NAME: $(tail -c 300 "$OUT/use-$NAME.json")"
@@ -135,11 +135,11 @@ page() {
   curl -fsS -X PUT "${headers[@]}" -H "Origin: http://$addr" -H 'Content-Type: application/json' -d "$(jq -nc --arg id "$id" '{projects: [$id]}')" \
     "http://$addr/v1/events/$stream" > "$OUT/show-$NAME.json" 2>&1 || fail "the page couldn't show the project: $(tail -c 300 "$OUT/show-$NAME.json")"
 }
-# first_fetch <since ms> <rule>: from TensorD's log, when the first list item planned after <since> whose rules hold for <rule> was
+# first_fetch <since ms> <rule>: from Engine's log, when the first list item planned after <since> whose rules hold for <rule> was
 # planned, and when the machine first fetched an object at a prepare item's order after that (Unix ms each; the pod's clock); and
 # that item's id (`-`: none).
 first_fetch() {
-  python3 -I - "$OUT/tensord-$NAME.log" "$1" "$2" <<'PY'
+  python3 -I - "$OUT/engine-$NAME.log" "$1" "$2" <<'PY'
 import datetime, re, sys
 log, since, rule = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 def ms(stamp):
@@ -186,7 +186,7 @@ switch() {
   page
   # expander_t2i's own bytes coming: 1 s on, the draft changes, most of its 11 GB still to come. expander_i2i never comes meanwhile.
   local began=$SECONDS guessed='' had series=$OUT/t2i-series.tsv
-  printf 'unix_ms\tt2i_own\ti2i_own\ttensord\n' > "$series"
+  printf 'unix_ms\tt2i_own\ti2i_own\tengine\n' > "$series"
   UNTIMED=''
   while [ $((SECONDS - began)) -lt 300 ]; do
     sample "$OUT/guess.json" "$series"
@@ -194,7 +194,7 @@ switch() {
     if whole "$OUT/guess.json" "$T2I"; then
       [ -z "$SHAPED" ] || fail "expander_t2i was whole before the edit could cut it on a link shaped to $LINK Mbit/s: $(models "$OUT/guess.json")"
       UNTIMED=1
-      say "the cut can't be timed: $NAME's link isn't shaped and expander_t2i was whole before the edit; step 3 is judged by TensorD's drop of the text-to-image item"
+      say "the cut can't be timed: $NAME's link isn't shaped and expander_t2i was whole before the edit; step 3 is judged by Engine's drop of the text-to-image item"
       break
     fi
     [ "$(held "$OUT/guess.json" "$T2I")" -gt "$HEADER" ] && break
@@ -217,26 +217,26 @@ switch() {
     whole "$OUT/switch.json" "$I2I" && jq -e --arg m "$NAME" '.ready == true and .machine == $m' <<< "${READY:-null}" > /dev/null 2>&1 && break
     sleep 1
   done
-  cozy machine logs "$NAME" --since 2h -n 0 > "$OUT/tensord-$NAME.log" 2>&1 || true
+  cozy machine logs "$NAME" --since 2h -n 0 > "$OUT/engine-$NAME.log" 2>&1 || true
   whole "$OUT/switch.json" "$I2I" || fail "expander_i2i isn't whole on $NAME 30 min after the edit: $(models "$OUT/switch.json"); row: ${READY:-none}"
   jq -e --arg m "$NAME" '.ready == true and .machine == $m' <<< "${READY:-null}" > /dev/null || fail "draw isn't ready on $NAME: ${READY:-no row}"
   T2I_LEFT=$(held "$OUT/switch.json" "$T2I")
-  # The draft's two list items, as TensorD planned them: text-to-image once the page showed it, and the edit's.
+  # The draft's two list items, as Engine planned them: text-to-image once the page showed it, and the edit's.
   read -r _ _ T2I_ITEM <<< "$(first_fetch "$PAGE_MS" expander_t2i)"
   read -r _ _ I2I_ITEM <<< "$(first_fetch "$EDIT_MS" expander_i2i)"
-  # When expander_t2i's own bytes last grew, by the runner's clock, and the drop as TensorD logged it (its own clock).
+  # When expander_t2i's own bytes last grew, by the runner's clock, and the drop as Engine logged it (its own clock).
   local grew at_edit
   at_edit=$(awk -F'\t' -v e="$EDIT_MS" 'NR > 1 && $1 <= e {b = $2} END {print b + 0}' "$series")
   grew=$(awk -F'\t' 'NR > 1 {if ($2 > last) {at = $1}; last = $2} END {print at + 0}' "$series")
   say "expander_t2i's own bytes: $at_edit at the edit, $T2I_LEFT at the end; last grew at $grew (Unix ms), $((grew - EDIT_MS)) ms after the edit; series in t2i-series.tsv"
-  # Judged at TensorD's drop of the text-to-image item, the first at or after the edit (another item's, or one before the edit, is
+  # Judged at Engine's drop of the text-to-image item, the first at or after the edit (another item's, or one before the edit, is
   # no answer): expander_t2i's own bytes grow no more 3 s after it (what was in flight, and `cozy machine show`'s lag). Its run, live,
   # ends at the drop; untimed, its needs had landed and its run ended with them, so its drop ends its extras (`ahead.rs`).
   # On a 2 GB/s pod the 2–3 s from the edit to the drop lands gigabytes first (44065133454): that is the edit's latency (`first_fetch`),
-  # not the stop. TensorD's log says what of every model was in flight at the drop: shared weights the new request needs go on.
+  # not the stop. Engine's log says what of every model was in flight at the drop: shared weights the new request needs go on.
   local stop how='its run ends'
   [ -z "$UNTIMED" ] || how='its (run ends|extras stop)'
-  stop=$(python3 -I - "$OUT/tensord-$NAME.log" "$T2I_ITEM" "$EDIT_MS" "$how" <<'PY'
+  stop=$(python3 -I - "$OUT/engine-$NAME.log" "$T2I_ITEM" "$EDIT_MS" "$how" <<'PY'
 import datetime, re, sys
 log, item, edit, how = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 def ms(stamp):
@@ -268,18 +268,18 @@ PY
   local dropped_at landed_after landed_bytes stopped stopped_bytes said
   read -r dropped_at landed_after landed_bytes stopped stopped_bytes said <<< "$stop"
   if [ "$dropped_at" = none ]; then
-    say "TensorD logged no drop of the text-to-image item ($T2I_ITEM) at or after the edit"
+    say "Engine logged no drop of the text-to-image item ($T2I_ITEM) at or after the edit"
   else
-    say "TensorD's drop of the text-to-image item ($T2I_ITEM): \"$said\", at ${dropped_at} Unix ms, $((dropped_at - EDIT_MS)) ms after the edit; of every model: $landed_after objects in flight landed after it ($landed_bytes bytes), $stopped stopped ($stopped_bytes bytes); expander_t2i's own last grew $((grew - dropped_at)) ms after it"
+    say "Engine's drop of the text-to-image item ($T2I_ITEM): \"$said\", at ${dropped_at} Unix ms, $((dropped_at - EDIT_MS)) ms after the edit; of every model: $landed_after objects in flight landed after it ($landed_bytes bytes), $stopped stopped ($stopped_bytes bytes); expander_t2i's own last grew $((grew - dropped_at)) ms after it"
   fi
   if [ -n "$UNTIMED" ]; then
-    [ "$dropped_at" != none ] || MISMATCH+=("TensorD logged no drop of the text-to-image item")
+    [ "$dropped_at" != none ] || MISMATCH+=("Engine logged no drop of the text-to-image item")
   elif whole "$OUT/switch.json" "$T2I"; then
     MISMATCH+=("expander_t2i came whole after the draft stopped needing it")
   elif [ "$dropped_at" = none ]; then
-    MISMATCH+=("TensorD logged no drop of the text-to-image item")
+    MISMATCH+=("Engine logged no drop of the text-to-image item")
   elif [ $((grew - dropped_at)) -gt 3000 ]; then
-    MISMATCH+=("expander_t2i's own bytes grew until $((grew - dropped_at)) ms after TensorD's drop")
+    MISMATCH+=("expander_t2i's own bytes grew until $((grew - dropped_at)) ms after Engine's drop")
   fi
   local t2i_was="stopped, unfinished"
   [ -z "$UNTIMED" ] || t2i_was="whole before the edit (the cut untimed), its item dropped"
@@ -382,7 +382,7 @@ if [ "$LOAD" = loaded ]; then
 else
   say "draw's request wasn't loaded ahead ($LOAD${WHY:+: $WHY}): its render's load is not judged"
 fi
-cozy machine logs "$NAME" --since 2h -n 0 > "$OUT/tensord-$NAME.log" 2>&1 || true
+cozy machine logs "$NAME" --since 2h -n 0 > "$OUT/engine-$NAME.log" 2>&1 || true
 cozy machine logs local calcifer --lines 20000 > "$OUT/calcifer.log" 2>&1 || true
 # From each draft to its machine's first byte (`first_fetch`): the page showing the project, and the edit.
 read -r planned fetched _ <<< "$(first_fetch "$PAGE_MS" expander_t2i)"

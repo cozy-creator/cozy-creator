@@ -1,5 +1,5 @@
-//! TensorD ↔ executor seam: the commands TensorD sends a Runtime executor, the replies, progress
-//! and requests the executor sends back, and TensorD's answers. One definition for both sides.
+//! Engine ↔ executor seam: the commands Engine sends a Runtime executor, the replies, progress
+//! and requests the executor sends back, and Engine's answers. One definition for both sides.
 //!
 //! The Runtime keeps no copy: it reads and builds these through the tensorfs wheel's
 //! `tensorfs.executor` (the `python` feature). Declared optional fields take their defaults;
@@ -18,10 +18,10 @@ use serde_json::Value;
 pub const RESULT_DOCUMENT: &str = "result.canonical";
 
 /// Not a size rule: the most one length prefix may make a reader allocate, on the executor seam
-/// (matching TensorD's `seam::MAX_FRAME` and Runtime's `seam.MAX_FRAME`).
+/// (matching Engine's `seam::MAX_FRAME` and Runtime's `seam.MAX_FRAME`).
 pub const MAX_FRAME: usize = 256 * 1024 * 1024;
 
-/// Environment variable names that TensorD's launch seal imposes on an executor and verifies in
+/// Environment variable names that Engine's launch seal imposes on an executor and verifies in
 /// its `hello` reply (`Hello::sealed`).
 pub const SEALED_ENV_NAMES: &[&str] = &[
     "CUDA_VISIBLE_DEVICES",
@@ -123,7 +123,7 @@ pub enum Command {
 }
 
 impl Command {
-    /// Every `cmd` TensorD sends.
+    /// Every `cmd` Engine sends.
     pub const NAMES: [&'static str; 10] =
         ["hello", "start", "load", "prepare_request", "cancel", "invoke", "map", "fork", "preview", "release"];
 
@@ -398,7 +398,7 @@ pub struct Fork {
     pub environment: BTreeMap<String, String>,
 }
 
-/// A checkpoint whose header lives only in TensorD's memory (an adapter view composed by
+/// A checkpoint whose header lives only in Engine's memory (an adapter view composed by
 /// reference): the executor opens it from these bytes (`tensorfs.view`), never from the store.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
@@ -435,7 +435,7 @@ pub struct Binding {
     pub view: Option<View>,
     /// A group's placeable components and the GPU that keeps each, an index within the group
     /// (0: GPU 0, the serial scope's; g: GPU g keeps it resident for the group), decided by
-    /// TensorD at Load.
+    /// Engine at Load.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub homes: BTreeMap<String, u32>,
 }
@@ -619,7 +619,7 @@ pub struct Output {
     pub size_bytes: Option<u64>,
 }
 
-/// A saved output TensorD encodes after the reply: its raw spool snapshot, codec and facts.
+/// A saved output Engine encodes after the reply: its raw spool snapshot, codec and facts.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct HostFrame {
     pub handle: String,
@@ -852,12 +852,12 @@ impl Frame {
 
 // --------------------------------------------------------------------------- the executor's requests
 
-/// One request an executor makes of TensorD during a call, tagged by `kind`, sent as
+/// One request an executor makes of Engine during a call, tagged by `kind`, sent as
 /// `{"event": "request", "seq": N, **request}` and answered under its `seq`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Request {
-    /// The socket TensorD nudges when one of this attempt's calls moves (an fd follows the answer).
+    /// The socket Engine nudges when one of this attempt's calls moves (an fd follows the answer).
     ChildEvents(ChildEvents),
     ChildCall(ChildCall),
     ChildPoll(ChildPoll),
@@ -865,9 +865,9 @@ pub enum Request {
     ChildForget(ChildForget),
     /// A deviceless root's GPUs end (`Context.release_gpus()`).
     GpuRelease(GpuRelease),
-    /// A hint about a future call: TensorD may prepare its weights.
+    /// A hint about a future call: Engine may prepare its weights.
     ModelPrefetch(ModelPrefetch),
-    /// A model this call reads now: TensorD fetches what of it isn't here before every other download, and answers once
+    /// A model this call reads now: Engine fetches what of it isn't here before every other download, and answers once
     /// it has, so the executor reads it from disk.
     ModelNeed(ModelNeed),
     /// Show one asset to the run's owner now, as a product of a declared output.
@@ -937,7 +937,7 @@ pub struct ChildForget {
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct GpuRelease {}
 
-/// A future call's callee and its model choices, for TensorD to prepare.
+/// A future call's callee and its model choices, for Engine to prepare.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct ModelPrefetch {
@@ -1049,9 +1049,9 @@ impl Request {
     }
 }
 
-// --------------------------------------------------------------------------- TensorD's answers
+// --------------------------------------------------------------------------- Engine's answers
 
-/// TensorD's answer to one executor request, under its `seq`.
+/// Engine's answer to one executor request, under its `seq`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 #[serde(default)]
@@ -1451,7 +1451,7 @@ mod python {
     );
 }
 
-/// Public TensorFS transport options. TensorD forwards a supplied token without acquiring one: at
+/// Public TensorFS transport options. Engine forwards a supplied token without acquiring one: at
 /// the run's Hub, the run capability its computer minted, never an account's sign-in.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]

@@ -139,7 +139,7 @@ type Wanted = HashMap<(String, String, Vec<String>), Arc<Vec<ObjectRef>>>;
 static WANTED: LazyLock<Mutex<Wanted>> = LazyLock::new(Mutex::default);
 
 /// The chunks and assets `components` of the checkpoint `header` read (every one when empty), each once (cl-1071): what a machine that
-/// holds none of it fetches for a slot, as TensorD fetches it (`tensorfs::fetch::wanted`). Only the header is read, as `cozy model show`
+/// holds none of it fetches for a slot, as Engine fetches it (`tensorfs::fetch::wanted`). Only the header is read, as `cozy model show`
 /// reads it. None: it can't be read, or names no such component.
 pub(crate) async fn wanted(api: &Api, hub: &str, header: &types::ObjectRef, components: &[String]) -> Option<Arc<Vec<ObjectRef>>> {
     let hub = origin(api, Some(hub)).ok()?;
@@ -254,7 +254,7 @@ pub(super) async fn show(
     }))
 }
 
-/// The release and lane `gpus` resolve the asked release (none named: the newest) to, through the Hub's resolve TensorD asks
+/// The release and lane `gpus` resolve the asked release (none named: the newest) to, through the Hub's resolve Engine asks
 /// for a slot that takes encoded weights: its GPUs' capability and the components it reads, memory unasked (cl-1076).
 async fn resolve(endpoint: &Endpoint, model: &ModelId, ask: &Ask, gpus: &str) -> Result<(String, ResolvedLane), Refusal> {
     if ask.checkpoint.is_some() {

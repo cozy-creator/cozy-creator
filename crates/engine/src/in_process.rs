@@ -1,0 +1,1955 @@
+//! Direct in-process handle to a running Engine instance (no TLS, HTTP, or Cozy-Cap framing).
+//!
+//! Calcifer's `InProcessMachine` adapter wraps [`InProcessMachine`] behind `trait ComputeMachine`
+//! so local work executes in the same persistent Rust process as Calcifer while remote/rental
+//! machines continue speaking pinned-TLS HTTP/2.
+use std::{
+    io::{self, Read as _},
+    net::IpAddr,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use ::api::{error::Error, machine as v1};
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt as _};
+use platform::{
+    lock::{Held, Kind as LockKind, LockFile},
+    paths::Home,
+    tail as logs,
+};
+use sha2::{Digest as _, Sha256};
+use tokio::io::AsyncReadExt as _;
+
+use crate::{
+    api::{
+        auth::VerifiedActor,
+        http::{blocking, followed, from_offset, open_gauges, received, run_id},
+        machine_runs, machine_status, machine_update, MachineIdentity,
+    },
+    runs::{actor_id, OutputSnapshot, Runs},
+};
+
+/// A typed refusal returned by an in-process machine call, preserving HTTP status equivalents
+/// (such as 412 for a moved output revision or 416 for an unsatisfiable byte range) alongside the
+/// canonical [`api::error::Error`] envelope.
+#[derive(Clone, Debug)]
+pub struct InProcessError {
+    pub status: u16,
+    pub error: Error,
+}
+
+impl InProcessError {
+    pub fn new(error: Error) -> Self {
+        let status = error.kind.http_status();
+        Self { status, error }
+    }
+
+    pub fn with_status(status: u16, error: Error) -> Self {
+        Self { status, error }
+    }
+}
+
+impl From<Error> for InProcessError {
+    fn from(error: Error) -> Self {
+        Self::new(error)
+    }
+}
+
+impl std::fmt::Display for InProcessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({}): {}", self.error.code, self.status, self.error.message)
+    }
+}
+
+impl std::error::Error for InProcessError {}
+
+/// A run's newest preview returned directly from memory.
+pub struct InProcessPreview {
+    pub tag: String,
+    pub step: String,
+    pub media_type: String,
+    pub body: Bytes,
+}
+
+/// One output of a run to read in-process.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OutputTarget {
+    pub run: String,
+    pub output: String,
+    /// A list item's 1-based index; 0 for a single output.
+    pub index: u32,
+    /// One file of a tree output, by its manifest path; empty for the manifest or single file.
+    pub member: String,
+}
+
+/// A streamed byte range of an output at a pinned revision.
+pub struct InProcessOutput {
+    pub rev: u64,
+    pub length: u64,
+    pub range: (u64, u64),
+    pub media_type: String,
+    pub body: Pin<Box<dyn Stream<Item = Result<Bytes, InProcessError>> + Send>>,
+}
+
+/// A stream of typed items produced by an in-process Engine instance.
+pub type InProcessStream<T> = Pin<Box<dyn Stream<Item = Result<T, InProcessError>> + Send>>;
+
+/// Direct in-process handle to a local engine's [`MachineIdentity`] and [`Runs`].
+#[derive(Clone)]
+pub struct InProcessMachine {
+    identity: Arc<MachineIdentity>,
+    runs: Arc<Runs>,
+    actor: VerifiedActor,
+    private: Option<(v1::LocalPrivateStorage, String)>,
+}
+
+const READ_CHUNK: usize = 64 << 10;
+/// Largest per-object size accepted by `put_objects` (matches `api::http::BATCHED_EACH`).
+const BATCHED_EACH: u64 = 64 << 20;
+
+/// Exit code used by `Updates` when an update swapped the `cozy` binary on disk and requires
+/// re-executing the host process (rather than reloading an in-process local host on the old binary).
+pub const EXEC_EXIT: i32 = crate::machine::binary::EXEC_EXIT;
+
+/// Configuration for booting a local engine instance directly inside the Calcifer process
+/// (zero child process, zero loopback HTTP/TLS/SSE/Cozy-Cap for local work).
+pub struct LocalBootOptions {
+    /// Cozy home (`~/.cozy`), used for default machine root and owner/authorized keys.
+    pub home: Home,
+    /// Loaded Cozy configuration (`[machine]` settings and `dev` flag).
+    pub config: ::api::config::Config,
+    /// Ed25519 verifying key bytes of this controller's owner key.
+    pub actor_public_key: [u8; 32],
+    /// Whether to bind the direct WebRTC (`cozy/1`) player listener.
+    pub enable_webrtc: bool,
+    /// Whether to expose the pinned-TLS HTTP machine listener when remote controllers are
+    /// authorized (`keys/authorized`) or `machine.listen_host` is explicitly configured.
+    pub enable_remote_listener: bool,
+    /// Optional callback invoked when an update activates a restart (replaces `supervise::leave`
+    /// so an in-process update never calls `std::process::exit`).
+    pub on_restart: Option<Arc<dyn Fn(i32) + Send + Sync>>,
+    /// Optional callback invoked when the local machine's idle clock expires and it stops itself.
+    pub on_idle_stop: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+struct HeldLocks {
+    _agent: Held,
+    _owner: std::fs::File,
+    _store_claim: std::fs::File,
+}
+
+/// Owns a live in-process local engine instance inside Calcifer: its root/store locks,
+/// execution service and executor pool, optional WebRTC/remote listeners, and idle lifecycle
+/// thread. Calling [`Self::shutdown`] (or dropping the last `Arc`) stops everything cleanly
+/// without terminating the host process.
+pub struct InProcessHost {
+    machine: InProcessMachine,
+    worker_id: String,
+    boot_id: String,
+    cert_pin: [u8; 32],
+    home: Home,
+    state_dir: PathBuf,
+    listen_host: IpAddr,
+    listen_configured: bool,
+    worker_port: Option<u16>,
+    enable_remote_listener: bool,
+    runtime: tokio::runtime::Handle,
+    reach: Arc<Mutex<Option<String>>>,
+    /// Set synchronously as soon as shutdown or idle-stop begins (`is_stopped()`).
+    stopped: Arc<AtomicBool>,
+    /// Serializes full teardown (`shutdown()`) so concurrent callers wait until all threads are
+    /// joined and `agent.lock`/`owner.lock`/`store_claim` are released.
+    torn_down: Mutex<bool>,
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    remote_listener: Mutex<Option<tokio::task::AbortHandle>>,
+    lifecycle_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    locks: Mutex<Option<HeldLocks>>,
+}
+
+/// Ensures `Service::force_stop()` runs if `boot_local` fails after `Service::open()`.
+struct ServiceGuard(Option<Arc<crate::service::Service>>);
+
+impl ServiceGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ServiceGuard {
+    fn drop(&mut self) {
+        if let Some(service) = self.0.take() {
+            let _ = service.force_stop();
+        }
+    }
+}
+
+/// Ensures partial async resources spawned in `boot_local` are cleaned up on error before
+/// `InProcessHost` takes ownership.
+struct AsyncBootGuard {
+    service: Option<Arc<crate::service::Service>>,
+    tasks: Vec<tokio::task::AbortHandle>,
+}
+
+impl AsyncBootGuard {
+    fn new(service: Arc<crate::service::Service>) -> Self {
+        Self { service: Some(service), tasks: Vec::new() }
+    }
+
+    fn take_tasks(mut self) -> Vec<tokio::task::AbortHandle> {
+        self.service = None;
+        std::mem::take(&mut self.tasks)
+    }
+}
+
+impl Drop for AsyncBootGuard {
+    fn drop(&mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+        if let Some(service) = self.service.take() {
+            let _ = service.force_stop();
+        }
+    }
+}
+
+impl InProcessHost {
+    /// Boots a local engine instance in-process using the caller's current Tokio runtime.
+    pub async fn boot_local(options: LocalBootOptions) -> io::Result<Arc<Self>> {
+        let runtime = tokio::runtime::Handle::current();
+        let LocalBootOptions {
+            home,
+            config: shared_config,
+            actor_public_key,
+            enable_webrtc,
+            enable_remote_listener,
+            on_restart,
+            on_idle_stop,
+        } = options;
+
+        let loaded = crate::config::for_local(&home, &shared_config)?;
+        let home_for_host = home.clone();
+        let booted = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let crate::config::Config {
+                grant,
+                visible_devices,
+                gpu_memory_limit,
+                mode,
+                display_pace,
+                logs,
+                gpu_samples,
+                dev,
+                ..
+            } = loaded;
+            let layout = grant.layout.clone();
+            std::fs::create_dir_all(&layout.state)?;
+            let agent_lock = LockFile::new(layout.state.join("agent.lock"));
+            let Some(agent_held) = agent_lock
+                .try_lock(LockKind::Exclusive)
+                .map_err(io::Error::other)?
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("another machine owns the root {}", layout.root.display()),
+                ));
+            };
+            let birth = platform::process::Birth::own().map_err(io::Error::other)?;
+            agent_held
+                .publish(&serde_json::to_vec(&birth).map_err(io::Error::other)?)
+                .map_err(io::Error::other)?;
+
+            let lifetime = crate::machine::identity::open(&layout)?;
+            let readiness = crate::machine::receipt::Readiness::open(
+                Some(layout.bootstrap.join("readiness.json")),
+                false,
+            )?;
+            if let Some(facts) = readiness.facts() {
+                if crate::machine::receipt::boot_id(&facts).as_deref()
+                    != Some(lifetime.boot_id.as_str())
+                {
+                    return Err(io::Error::other(
+                        "the retained readiness facts name another boot than this machine root",
+                    ));
+                }
+            }
+            let fresh = readiness.facts().is_none();
+            let keys = grant.keys(vec![])?;
+            let leaf = crate::api::Leaf::machine(
+                grant.worker_id.clone(),
+                keys.clone(),
+                lifetime,
+                readiness,
+            )?;
+            let lifecycle = crate::machine::lifecycle::Lifecycle::open(
+                layout.state.join("idle.json"),
+                false,
+                fresh,
+                grant.idle_ms,
+            )?;
+            let engine = layout.engine();
+            let generations = engine.join("generations");
+            let paths = crate::machine::update::Paths::new(&engine, &layout.root);
+            let stuck = crate::machine::stuck::current(&paths);
+            let holder = stuck
+                .first()
+                .map(|stuck| format!("the engine before this one ({})", stuck.line()));
+            let ((owner_lock, store_claim), store) =
+                crate::serve::own(&engine, &layout.store, holder.as_deref())?;
+            if holder.is_some() {
+                crate::storage::take_over_locks(store.root(), &generations);
+            }
+            let origin = crate::origin::Machine::new(store.clone(), layout.cache.as_deref())?;
+            let cpu_slots = std::thread::available_parallelism()
+                .map_or(1, |cores| (cores.get() / 4).max(1));
+            let service = crate::service::Service::open(&engine, &generations, cpu_slots, store.clone())?;
+            let mut service_guard = ServiceGuard(Some(service.clone()));
+            crate::objects::restore(&service.engine)?;
+            let reclaimer = Arc::downgrade(&service);
+            store.on_short(move |incoming| {
+                reclaimer
+                    .upgrade()
+                    .is_some_and(|service| service.reclaim_for(incoming))
+            });
+            let (working, ended_ms) = service.engine.jobs(0)?;
+            lifecycle.observe(
+                crate::machine::lifecycle::Jobs { working, ended_ms },
+                lifecycle.epoch(),
+            );
+            let (holding, executions) = (lifecycle.clone(), service.engine.clone());
+            service.hold_while(move || holding.holding());
+            lifecycle.on_change(move || executions.notify_activity());
+
+            let image_torch = layout.root.join("opt/cozy/python");
+            let torch = match platform::paths::venv_python(&image_torch).is_file() {
+                true => crate::published::layer::Torch::Image(image_torch),
+                false => crate::published::layer::Torch::Own {
+                    engine: engine.clone(),
+                    wanted: Default::default(),
+                },
+            };
+            let sdk = crate::published::PackageSdk::selected(
+                &paths.sdk(),
+                crate::machine::uv::Uv::of(&layout.root, &engine, false),
+                torch.clone(),
+            );
+            let updates = crate::machine::update::Updates::open(
+                paths.clone(),
+                sdk.uv.clone(),
+                sdk.python.clone(),
+                service.engine.clone(),
+                Some(lifecycle.clone()),
+                Some(origin.clone()),
+            )?;
+            if let Some(restart_hook) = on_restart {
+                updates.on_restart(restart_hook);
+            } else {
+                updates.on_restart(Arc::new(|code| {
+                    tracing::warn!(code, "in-process local machine restart requested with no restart handler");
+                }));
+            }
+
+            let (mut gpus, mut gpu_problems, opened) =
+                crate::machine::receipt::gpus(visible_devices.as_deref(), !stuck.is_empty());
+            if let Some(why) = gpus
+                .first()
+                .and_then(|gpu| platform::gpu::below_floor(&gpu.driver_version))
+            {
+                gpu_problems.push(format!("{why}; until then this machine runs on its CPU"));
+                gpus.clear();
+            }
+            gpu_problems
+                .iter()
+                .for_each(|problem| tracing::error!("{problem}"));
+            let broken = match (stuck.first(), opened) {
+                (_, Ok(())) | (_, Err(_)) if gpus.is_empty() => None,
+                (
+                    Some(before),
+                    Err(
+                        crate::machine::receipt::Unopened::Refused(why)
+                        | crate::machine::receipt::Unopened::Silent(why),
+                    ),
+                ) => Some((
+                    "stuck_in_driver",
+                    format!(
+                        "the engine before this one can't exit ({}), and its GPUs can't be opened: {why}",
+                        before.line()
+                    ),
+                )),
+                (None, Err(crate::machine::receipt::Unopened::Silent(why))) => {
+                    Some(("stuck_in_driver", format!("its GPUs can't be opened: {why}")))
+                }
+                (None, Err(crate::machine::receipt::Unopened::Refused(why))) => {
+                    Some(("gpus_unusable", format!("its GPUs can't be opened: {why}")))
+                }
+                (before, Ok(())) => {
+                    if let Some(before) = before {
+                        tracing::warn!(
+                            "the engine before this one can't exit ({}); its GPUs still open, so this one serves",
+                            before.line()
+                        );
+                    }
+                    None
+                }
+            };
+            let broken = broken.map(|(code, message)| {
+                tracing::error!("broken: {message}; it takes no work");
+                ::api::machine::Broken { code: code.into(), message }
+            });
+            if let Some(broken) = &broken {
+                lifecycle.broken(&broken.message);
+            }
+
+            {
+                let devices: Vec<String> =
+                    gpus.iter().map(|g| g.device_index.to_string()).collect();
+                let exec_home = engine.join("executor-home");
+                std::fs::create_dir_all(&exec_home)?;
+                crate::private_io::keep_births_in(engine.join("private-executors"))?;
+                let gpu_cfg = serde_json::json!({
+                    "devices": devices.join(","),
+                    "inventory": gpus,
+                    "problems": gpu_problems,
+                    "authorized_device_limit_bytes": null,
+                    "gpu_memory_limit": gpu_memory_limit,
+                    "display_pace": display_pace,
+                    "environment": {
+                        "PATH": "/usr/local/bin:/usr/bin:/bin",
+                        "LANG": "C.UTF-8",
+                        "HOME": exec_home,
+                        "COZY_HOME": exec_home
+                    },
+                    "host": {"mode": mode.name()},
+                    "image_kernels": (!gpus.is_empty() && broken.is_none())
+                        .then(|| crate::serve::image_kernels(&layout.root, &paths.sdk()))
+                        .flatten(),
+                    "toolchain": crate::machine::toolchain::dir(&engine),
+                    "gpu_samples": gpu_samples,
+                    "dev": dev,
+                    "broken": broken.as_ref().map(|b| format!("broken: {}", b.message)),
+                    "exit_wait_s": crate::gpu_service::Pool::IN_PROCESS_EXIT_WAIT.as_secs(),
+                });
+                let gpu_cfg = serde_json::from_value::<crate::gpu_service::GpuConfig>(gpu_cfg)
+                    .map_err(io::Error::other)?
+                    .checked()?;
+                service.configure_pool(crate::gpu_service::Pool::new(
+                    &engine.join("gpu"),
+                    gpu_cfg,
+                    store.clone(),
+                )?)?;
+                if let Err(error) = service.import_installed() {
+                    tracing::warn!("importing the installed environments: {error}");
+                }
+            }
+
+            let webrtc_listener = if enable_webrtc {
+                crate::machine::player::listen(
+                    &layout.state,
+                    grant.listen_host,
+                    grant.webrtc_port,
+                    true,
+                )?
+            } else {
+                None
+            };
+            let webrtc_bound = webrtc_listener
+                .as_ref()
+                .map(|listener| listener.local_addr())
+                .transpose()?;
+
+            let crate::api::Leaf {
+                authority,
+                cert_pem,
+                key_pem,
+                cert_der,
+                readiness,
+                started_at_ms,
+            } = leaf;
+            let worker_id = authority.worker_id.clone();
+            let boot_id = authority.boot_id.clone();
+            let cert_pin: [u8; 32] = Sha256::digest(&cert_der).into();
+            let identity = MachineIdentity {
+                authority,
+                cert_pem,
+                key_pem,
+                cert_der,
+                readiness,
+                started_at_ms,
+                lifecycle: lifecycle.clone(),
+                hubs: Vec::new(),
+                updates: updates.clone(),
+                webrtc: None,
+                player: grant.webrtc_reach.clone(),
+                webrtc_bound,
+                store_logs: store.root().join("logs"),
+                store: layout.store.clone(),
+                logs,
+                gpus,
+                gpu_problems,
+                gpu_memory_limit,
+                gpu_samples,
+                mode: mode.name(),
+                torch,
+                // Pass `broken = false` so `Before::watch` never calls `supervise::leave` inside Calcifer.
+                stuck: crate::machine::stuck::Before::watch(stuck, paths, false),
+                broken,
+            };
+            let measured = crate::machine::receipt::Measured {
+                boot_id: &identity.authority.boot_id,
+                worker_port: 0,
+                cert_der: &identity.cert_der,
+                gpus: identity.gpus.clone(),
+                listener_bound: false,
+                foreign_credential_refused: false,
+                webrtc_port: identity.webrtc_bound.map(|bound| bound.port()),
+            };
+            identity.readiness.seal(measured.payload())?;
+            let runs = crate::serve::wire_runs(
+                &engine,
+                &generations,
+                &identity,
+                &origin,
+                &service,
+                sdk,
+                None,
+            )?;
+            if let Err(error) = updates.commit() {
+                tracing::warn!("Runtime update commit: {error}");
+            }
+            updates.next(|_| {});
+            service_guard.disarm();
+
+            Ok((
+                Arc::new(identity),
+                runs,
+                keys,
+                webrtc_listener,
+                worker_id,
+                boot_id,
+                cert_pin,
+                layout.state,
+                grant.listen_host,
+                grant.listen_configured,
+                grant.worker_port,
+                HeldLocks {
+                    _agent: agent_held,
+                    _owner: owner_lock,
+                    _store_claim: store_claim,
+                },
+            ))
+        })
+        .await
+        .map_err(|error| io::Error::other(format!("in-process local boot stopped: {error}")))??;
+
+        let (
+            identity,
+            runs,
+            keys,
+            webrtc_listener,
+            worker_id,
+            boot_id,
+            cert_pin,
+            state_dir,
+            listen_host,
+            listen_configured,
+            worker_port,
+            locks,
+        ) = booted;
+
+        let mut boot_guard = AsyncBootGuard::new(runs.service.clone());
+        if let Some(listener) = webrtc_listener {
+            boot_guard.tasks.push(crate::api::spawn_webrtc(
+                identity.clone(),
+                runs.clone(),
+                listener,
+            )?);
+        }
+        // Wake lifecycle whenever authorized keys change.
+        let (mut changes, woken) = (keys.subscribe(), runs.service.engine.clone());
+        boot_guard.tasks.push(
+            runtime
+                .spawn(async move {
+                    while changes.changed().await.is_ok() {
+                        woken.notify_activity();
+                    }
+                })
+                .abort_handle(),
+        );
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let lifecycle_thread = {
+            let lifecycle = identity.lifecycle.clone();
+            let engine = runs.service.engine.clone();
+            let stopped_flag = stopped.clone();
+            let service = runs.service.clone();
+            let released = service.clone();
+            let parents = service.clone();
+            let stop_service = service.clone();
+            let warm = service;
+            let home_for_idle = home_for_host.clone();
+            std::thread::Builder::new()
+                .name("local-lifecycle".into())
+                .spawn(move || {
+                    crate::machine::lifecycle::drive_in_process(
+                        lifecycle,
+                        engine,
+                        stopped_flag,
+                        move || released.release_idle(),
+                        move || parents.release_parents(),
+                        move || stop_service.stop(),
+                        move || {
+                            let swapped = crate::machine::binary::launch()
+                                .is_some_and(|launch| launch.swapped());
+                            (crate::machine::grant::authorized(&home_for_idle)
+                                || warm.keeps_warm())
+                                && !swapped
+                        },
+                        move || {
+                            if let Some(callback) = on_idle_stop {
+                                callback();
+                            }
+                        },
+                    );
+                })?
+        };
+
+        let tasks = boot_guard.take_tasks();
+        let machine = InProcessMachine::new(identity, runs, actor_public_key);
+        let host = Arc::new(Self {
+            machine,
+            worker_id,
+            boot_id,
+            cert_pin,
+            home: home_for_host,
+            state_dir,
+            listen_host,
+            listen_configured,
+            worker_port,
+            enable_remote_listener,
+            runtime,
+            reach: Arc::default(),
+            stopped,
+            torn_down: Mutex::new(false),
+            tasks: Mutex::new(tasks),
+            remote_listener: Mutex::default(),
+            lifecycle_thread: Mutex::new(Some(lifecycle_thread)),
+            locks: Mutex::new(Some(locks)),
+        });
+        // If `sync_remote_listener()` fails, dropping `host` runs `InProcessHost::shutdown()`.
+        host.sync_remote_listener()?;
+        Ok(host)
+    }
+
+    /// Direct in-process handle to this machine (no HTTP, TLS, SSE, or Cozy-Cap).
+    pub fn machine(&self) -> InProcessMachine {
+        self.machine.clone()
+    }
+
+    pub fn worker_id(&self) -> &str {
+        &self.worker_id
+    }
+
+    pub fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+
+    /// SHA-256 digest of this machine's persisted leaf TLS certificate DER.
+    pub fn cert_pin(&self) -> [u8; 32] {
+        self.cert_pin
+    }
+
+    /// Where other computers can reach this machine over TLS/HTTP when remote controllers are
+    /// authorized or `listen_host` is explicitly configured; `None` when purely in-process.
+    pub fn reach(&self) -> Option<String> {
+        self.reach.lock().unwrap().clone()
+    }
+
+    /// Starts or stops the optional remote pinned-TLS HTTP listener to match whether another
+    /// computer's controller is currently authorized (or `listen_host` was explicitly configured).
+    /// When neither is true, zero HTTP listener sockets are bound.
+    pub fn sync_remote_listener(&self) -> io::Result<()> {
+        if !self.enable_remote_listener || self.is_stopped() {
+            return Ok(());
+        }
+        let authorized = crate::machine::grant::authorized(&self.home);
+        let want_listener = self.listen_configured || authorized;
+        let mut remote = self.remote_listener.lock().unwrap();
+        if !want_listener {
+            if let Some(handle) = remote.take() {
+                handle.abort();
+            }
+            *self.reach.lock().unwrap() = None;
+            return Ok(());
+        }
+        if remote.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return Ok(());
+        }
+        let host = if self.listen_configured {
+            self.listen_host
+        } else {
+            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        };
+        let listener = crate::machine::net::kept_listener(
+            &self.state_dir.join("api-port"),
+            host,
+            self.worker_port,
+        )?;
+        let reach = crate::serve::reach(&listener, self.worker_port, None);
+        listener.set_nonblocking(true)?;
+        let _guard = self.runtime.enter();
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let identity = self.machine.identity.clone();
+        let runs = self.machine.runs.clone();
+        let handle = self
+            .runtime
+            .spawn(async move {
+                if let Err(error) = crate::api::serve_http(listener, identity, runs).await {
+                    tracing::error!("in-process machine remote listener stopped: {error}");
+                }
+            })
+            .abort_handle();
+        *remote = Some(handle);
+        *self.reach.lock().unwrap() = reach;
+        Ok(())
+    }
+
+    /// Whether shutdown or idle-stop has been initiated for this host.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Cleanly stops this in-process local engine instance: marks it stopped, wakes waiters,
+    /// aborts auxiliary listeners, stops the execution service and executor pool, joins both
+    /// `machine-dispatch` and `local-lifecycle`, and releases `agent.lock`, `owner.lock`, and the
+    /// TensorFS store claim. Idempotent; concurrent callers wait until teardown finishes.
+    pub fn shutdown(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.machine.runs.service.engine.notify_activity();
+        let mut done = self.torn_down.lock().unwrap_or_else(|e| e.into_inner());
+        if *done {
+            return;
+        }
+        for task in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            task.abort();
+        }
+        if let Some(remote) = self
+            .remote_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            remote.abort();
+        }
+        *self.reach.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Err(error) = self.machine.runs.service.force_stop() {
+            tracing::warn!("stopping in-process local machine: {error}");
+        }
+        if let Some(handle) = self
+            .lifecycle_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+        let _ = self.locks.lock().unwrap_or_else(|e| e.into_inner()).take();
+        *done = true;
+    }
+}
+
+impl Drop for InProcessHost {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl InProcessMachine {
+    /// Boots a local engine instance directly inside the current process and returns its owning
+    /// [`InProcessHost`] handle.
+    pub async fn boot_local(options: LocalBootOptions) -> io::Result<Arc<InProcessHost>> {
+        InProcessHost::boot_local(options).await
+    }
+
+    /// Wraps a running Engine's identity and runs table for the local owner controller whose
+    /// Ed25519 verifying key bytes are `actor_public_key`.
+    pub(crate) fn new(
+        identity: Arc<MachineIdentity>,
+        runs: Arc<Runs>,
+        actor_public_key: [u8; 32],
+    ) -> Self {
+        Self {
+            identity,
+            runs,
+            actor: VerifiedActor { public_key: actor_public_key, owner: true },
+            private: None,
+        }
+    }
+
+    /// Stable identifier for this in-process machine instance.
+    pub fn identity(&self) -> String {
+        format!("in-process://{}", self.identity.authority.worker_id)
+    }
+
+    /// Returns a handle scoped to a local private project workspace.
+    pub fn with_private(&self, storage: v1::LocalPrivateStorage, token: String) -> Self {
+        Self {
+            private: Some((storage, token)),
+            ..self.clone()
+        }
+    }
+
+    async fn ensure_private(&self) -> Result<Option<v1::LocalPrivateStorage>, InProcessError> {
+        let Some((descriptor, token)) = &self.private else {
+            return Ok(None);
+        };
+        if !self.identity.lifecycle.is_local() {
+            return Err(Error::forbidden(
+                "local_private_only",
+                "private filesystem execution is supported only by this computer's local machine",
+            )
+            .into());
+        }
+        let checked = descriptor.clone();
+        let token = token.clone();
+        let actor = actor_id(self.actor);
+        let fresh = tokio::task::spawn_blocking(move || {
+            crate::private_io::register(&checked, &token, &actor)
+        })
+        .await
+        .map_err(|_| Error::internal("private_storage_stopped", "private workspace verification stopped"))?
+        .map_err(|_| Error::forbidden("private_storage_proof", "the private workspace is locked or its proof is invalid"))?;
+        if fresh {
+            let runs = self.runs.clone();
+            let scope = descriptor.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::private_io::within(Some(scope.clone()), || {
+                    runs.service.engine.reconcile()?;
+                    crate::runs::resume_private(&runs, &scope.project_id)
+                })
+            })
+            .await
+            .map_err(|_| Error::internal("private_storage_stopped", "private workspace recovery stopped"))?
+            .map_err(|_| Error::conflict("private_storage_recovery", "private execution recovery requires the unlocked project"))?;
+        }
+        Ok(Some(descriptor.clone()))
+    }
+
+    async fn scoped<T, F>(&self, work: F) -> Result<T, InProcessError>
+    where
+        F: std::future::Future<Output = Result<T, InProcessError>>,
+    {
+        let scope = self.ensure_private().await?;
+        crate::private_io::request_optional(scope, work).await
+    }
+
+    /// Verifies that the local machine can protect private project execution storage.
+    pub async fn probe_private(&self) -> Result<(), InProcessError> {
+        if !self.identity.lifecycle.is_local() {
+            return Err(Error::forbidden(
+                "local_private_only",
+                "private filesystem execution is supported only by this computer's local machine",
+            )
+            .into());
+        }
+        self.ensure_private().await?.ok_or_else(|| {
+            Error::forbidden("private_storage_scope", "no private workspace was selected")
+        })?;
+        Ok(())
+    }
+
+    /// Notifies the local machine that project `project`'s folder is gone.
+    pub async fn project_gone(&self, project: &str) -> Result<(), InProcessError> {
+        if !self.identity.lifecycle.is_local() {
+            return Err(Error::forbidden(
+                "local_private_only",
+                "only this computer's local machine runs its projects",
+            )
+            .into());
+        }
+        let project = project.to_owned();
+        let actor = actor_id(self.actor);
+        blocking(&self.runs, move |runs| {
+            runs.service.engine.forget_project(&project, &actor).map_err(|error| match error.kind() {
+                std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
+                _ => Error::conflict("private_storage_busy", error.to_string()),
+            })?;
+            if let Some(pool) = runs.service.pool() {
+                if let Err(error) = pool.close_project_namespace(&project) {
+                    tracing::warn!("a project whose folder is gone: its executors: {error}");
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Retires runs and executors belonging to a vault view that was locked/removed.
+    pub async fn project_gone_at(&self, view: &Path) -> Result<(), InProcessError> {
+        if !self.identity.lifecycle.is_local() {
+            return Err(Error::forbidden(
+                "local_private_only",
+                "only this computer's local machine runs its projects",
+            )
+            .into());
+        }
+        let view = view.to_owned();
+        let actor = actor_id(self.actor);
+        blocking(&self.runs, move |runs| {
+            let projects = runs
+                .service
+                .engine
+                .projects_at(&view)
+                .map_err(|error| Error::conflict("private_storage_busy", error.to_string()))?;
+            for project in projects {
+                if let Some(pool) = runs.service.pool() {
+                    pool.close_project_namespace(&project).map_err(|error| {
+                        tracing::warn!("a vault view a lock ended: its executors: {error}");
+                        Error::conflict(
+                            "private_storage_busy",
+                            "the project's executors there didn't close; asked again",
+                        )
+                    })?;
+                }
+                runs.service.engine.end_project(&project, &actor, &view).map_err(|error| match error.kind() {
+                    std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
+                    _ => Error::conflict("private_storage_busy", error.to_string()),
+                })?;
+            }
+            crate::private_io::forget_births(&view);
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Seals and closes the selected private workspace.
+    pub async fn close_private(&self) -> Result<(), InProcessError> {
+        let descriptor = self.ensure_private().await?.ok_or_else(|| {
+            Error::forbidden("private_storage_scope", "no private workspace was selected")
+        })?;
+        let actor = actor_id(self.actor);
+        crate::private_io::request_optional(Some(descriptor.clone()), async move {
+            blocking(&self.runs, move |runs| {
+                runs.service.engine.assert_private_idle(&descriptor.project_id).map_err(|_| {
+                    Error::conflict(
+                        "private_storage_busy",
+                        "private execution or output finalization is still active",
+                    )
+                })?;
+                if let Some(pool) = runs.service.pool() {
+                    pool.close_private_namespace(&descriptor).map_err(|_| {
+                        Error::conflict("private_storage_busy", "a private executor is still exiting")
+                    })?;
+                }
+                runs.service.engine.close_private_storage(&descriptor.project_id).map_err(|_| {
+                    Error::conflict("private_storage_busy", "private output custody is still active")
+                })?;
+                crate::private_io::close(&descriptor, &actor).map_err(|_| {
+                    Error::conflict("private_storage_busy", "private input/output handles are still in use")
+                })
+            })
+            .await
+            .map_err(InProcessError::from)
+        })
+        .await
+    }
+
+    /// Submits a batch of runs (plus inline carried objects), optionally opening the event stream
+    /// for `batch.follow` in the same call.
+    pub async fn submit_batch(
+        &self,
+        mut batch: v1::RunBatch,
+    ) -> Result<(Vec<Result<v1::RunState, InProcessError>>, Option<InProcessStream<v1::RunEvent>>), InProcessError> {
+        self.scoped(async move {
+            for request in &batch.runs {
+                run_id(&request.id)?;
+            }
+            let follow = batch.runs.iter().position(|run| run.id == batch.follow);
+            let followed_id = std::mem::take(&mut batch.follow);
+            let admitted = self.identity.lifecycle.admit()?;
+            let actor = self.actor;
+            let carried = std::mem::take(&mut batch.objects);
+            let accepted = blocking(&self.runs, move |runs| {
+                for object in carried {
+                    runs.objects.carried(&actor_id(actor), &object.digest, &object.data)?;
+                }
+                runs.accept(actor, batch.runs)
+            })
+            .await?;
+            drop(admitted);
+            let answers: Vec<Result<v1::RunState, InProcessError>> = accepted
+                .into_iter()
+                .map(|admitted| match admitted {
+                    Ok((_, state)) => Ok(state),
+                    Err(error) => Err(InProcessError::from(error)),
+                })
+                .collect();
+            if !follow.is_some_and(|at| answers[at].is_ok()) {
+                return Ok((answers, None));
+            }
+            let events = match machine_runs::follow(self.runs.clone(), actor, followed_id, 0, None).await {
+                Ok(events) => events,
+                Err(_) => return Ok((answers, None)),
+            };
+            let stream: InProcessStream<v1::RunEvent> = Box::pin(followed(
+                &self.identity,
+                received(events).map(|item| item.map_err(InProcessError::from)),
+            ));
+            Ok((answers, Some(stream)))
+        })
+        .await
+    }
+
+    /// Submits a machine update run.
+    pub async fn update(&self, request: v1::RunRequest) -> Result<v1::RunState, InProcessError> {
+        if self.private.is_some() {
+            return Err(Error::forbidden(
+                "private_storage_operation",
+                "this operation is not part of private project execution",
+            )
+            .into());
+        }
+        run_id(&request.id)?;
+        if request.spec.kind != v1::RunKind::Update {
+            return Err(Error::validation(
+                "invalid_kind",
+                format!("work is sent to POST {}", v1::path::RUNS_BATCH),
+            )
+            .into());
+        }
+        let (_, state) = machine_update::submit(
+            self.identity.clone(),
+            self.runs.clone(),
+            self.actor,
+            request,
+        )
+        .await?;
+        Ok(state)
+    }
+
+    /// Follows a run's event log after `after`.
+    pub async fn events(&self, id: &str, after: u64) -> Result<InProcessStream<v1::RunEvent>, InProcessError> {
+        let id = id.to_owned();
+        self.scoped(async move {
+            let (identity, actor, owned) = (self.identity.clone(), self.actor, id.clone());
+            if blocking(&self.runs, move |runs| machine_update::owns(&identity, runs, actor, &owned)).await? {
+                let events = machine_update::events(self.identity.clone(), id, after).await?;
+                let stream: InProcessStream<v1::RunEvent> = Box::pin(followed(
+                    &self.identity,
+                    events.map(|item| item.map_err(InProcessError::from)),
+                ));
+                return Ok(stream);
+            }
+            let events = machine_runs::follow(self.runs.clone(), self.actor, id, after, None).await?;
+            let stream: InProcessStream<v1::RunEvent> = Box::pin(followed(
+                &self.identity,
+                received(events).map(|item| item.map_err(InProcessError::from)),
+            ));
+            Ok(stream)
+        })
+        .await
+    }
+
+    /// Replaces the upcoming jobs list.
+    pub async fn upcoming(&self, list: v1::Upcoming) -> Result<(), InProcessError> {
+        self.listed(crate::ahead::UPCOMING, list.jobs).await
+    }
+
+    /// Replaces the prepare demand list.
+    pub async fn prepare(&self, list: v1::Prepare) -> Result<(), InProcessError> {
+        self.listed(crate::ahead::PREPARE, list.items).await
+    }
+
+    async fn listed(&self, prefix: &'static str, items: Vec<v1::Predicted>) -> Result<(), InProcessError> {
+        self.scoped(async move {
+            for item in &items {
+                run_id(&format!("{prefix}{}", item.key))?;
+            }
+            let admitted = self.identity.lifecycle.admit()?;
+            let actor = self.actor;
+            blocking(&self.runs, move |runs| crate::ahead::put(runs, actor, prefix, items, admitted)).await?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Lists runs newest-first before `before`, up to `limit`.
+    pub async fn runs(&self, before: u64, limit: u32) -> Result<v1::RunList, InProcessError> {
+        self.scoped(async move {
+            let actor = self.actor;
+            let list = blocking(&self.runs, move |runs| runs.list(actor, before, limit)).await?;
+            Ok(list)
+        })
+        .await
+    }
+
+    /// Fetches the machine's current status frame.
+    pub async fn status(&self) -> Result<v1::StatusFrame, InProcessError> {
+        self.scoped(async move {
+            let frame = machine_status::frame(&self.identity, &self.runs, self.actor).await?;
+            Ok(frame)
+        })
+        .await
+    }
+
+    /// Watches status frames whenever the machine's state changes.
+    pub async fn watch(&self) -> Result<InProcessStream<v1::StatusFrame>, InProcessError> {
+        let scope = self.ensure_private().await?;
+        let identity = self.identity.clone();
+        let runs = self.runs.clone();
+        let actor = self.actor;
+        let frames = crate::private_io::request_optional(scope, async move {
+            machine_status::watch(identity, runs, actor)
+        })
+        .await;
+        Ok(Box::pin(frames.map(|item| item.map_err(InProcessError::from))))
+    }
+
+    /// Renews the idle clock and returns the updated status frame.
+    pub async fn keepalive(&self) -> Result<v1::StatusFrame, InProcessError> {
+        if self.private.is_some() {
+            return Err(Error::forbidden(
+                "private_storage_operation",
+                "this operation is not part of private project execution",
+            )
+            .into());
+        }
+        let lifecycle = self.identity.lifecycle.clone();
+        blocking(&self.runs, move |_| lifecycle.renew()).await?;
+        let frame = machine_status::frame(&self.identity, &self.runs, self.actor).await?;
+        Ok(frame)
+    }
+
+    /// Removes a cached model from the machine's store.
+    pub async fn remove_model(&self, asked: v1::RemoveModel) -> Result<v1::RemovedModel, InProcessError> {
+        if self.private.is_some() {
+            return Err(Error::forbidden(
+                "model_remove_scoped",
+                "a model leaves the machine's store, never a project's",
+            )
+            .into());
+        }
+        let model = asked.model.trim().to_owned();
+        if !tensorfs::format::model_name(&model) || model.contains('@') {
+            return Err(Error::validation(
+                "model_ref_invalid",
+                "Specify a model repository as org/name, without a release or lane",
+            )
+            .into());
+        }
+        let admitted = self.identity.lifecycle.admit()?;
+        let asker = actor_id(self.actor);
+        let removed = blocking(&self.runs, move |runs| {
+            let reading = runs.reading(&model, &asker)?;
+            if !reading.none() {
+                let who = reading.said("and").unwrap_or_else(|| "another render".to_owned());
+                let refused = Error::conflict(
+                    "model_in_use",
+                    format!("{model} is being used by {who}. Remove it once that finishes."),
+                );
+                return Err(match reading.first() {
+                    Some(first) => refused.next(format!("cozy run watch {first}")),
+                    None => refused,
+                });
+            }
+            let result = runs
+                .service
+                .engine
+                .store
+                .remove_cached_model(&model)
+                .map_err(|e| Error::internal("model_remove_failed", e.to_string()))?;
+            if result.removed {
+                runs.service
+                    .engine
+                    .with_journal(|journal| journal.move_catalog())
+                    .map_err(|e| Error::internal("model_remove_failed", e.to_string()))?;
+                runs.service.engine.notify_activity();
+            }
+            Ok(v1::RemovedModel {
+                model,
+                removed: result.removed,
+                cache_bytes_removed: result.cache_bytes_removed,
+                retained_bytes: result.retained_bytes,
+            })
+        })
+        .await?;
+        drop(admitted);
+        Ok(removed)
+    }
+
+    fn resolve_log(&self, name: &str) -> Result<logs::Log, InProcessError> {
+        if self.private.is_some() {
+            return Err(Error::forbidden(
+                "private_storage_operation",
+                "this operation is not part of private project execution",
+            )
+            .into());
+        }
+        match name {
+            "tensorfs-transport" => Ok(logs::Log::rotated(self.identity.store_logs.clone(), "transport.log")),
+            "memory" => Ok(logs::Log::rotated(self.identity.store_logs.clone(), "memory.log")),
+            "engine" => Ok(logs::Log::daily(self.identity.logs.clone(), "engine")),
+            _ => Err(Error::not_found("log_not_found", format!("this machine keeps no log {name}")).into()),
+        }
+    }
+
+    /// Reads the newest `lines` whole lines (0 = all) of a machine log, optionally filtered from `since_ms`.
+    pub async fn read_log(
+        &self,
+        name: &str,
+        lines: u64,
+        since_ms: Option<i64>,
+    ) -> Result<Vec<u8>, InProcessError> {
+        let log = self.resolve_log(name)?;
+        let unreadable = |e: std::io::Error| Error::internal("log_unreadable", e.to_string());
+        let body = blocking(&self.runs, move |_| {
+            let text = log.read(logs::Start::Last(lines)).map_err(unreadable)?;
+            let text = since_ms.map_or(text.as_str(), |since| v1::log_since(&text, since));
+            Ok(text.as_bytes().to_vec())
+        })
+        .await?;
+        Ok(body)
+    }
+
+    /// Follows a machine log from `lines` or cursor `after`.
+    pub async fn follow_log(
+        &self,
+        name: &str,
+        lines: u64,
+        after: Option<&str>,
+    ) -> Result<InProcessStream<v1::LogLines>, InProcessError> {
+        let log = self.resolve_log(name)?;
+        let start = match after {
+            None => logs::Start::Last(lines),
+            Some(id) => logs::Start::After(
+                id.trim()
+                    .parse()
+                    .map_err(|_| Error::validation("invalid_request", "Last-Event-ID is not a log cursor"))?,
+            ),
+        };
+        let unreadable = |e: std::io::Error| Error::internal("log_unreadable", e.to_string());
+        let follow = blocking(&self.runs, move |_| match log.follow(start) {
+            Ok(follow) => Ok(follow),
+            Err(e) if e.is_unsupported() => Err(Error::unavailable("log_follow_unsupported", e.to_string())),
+            Err(e) => Err(Error::internal("log_unreadable", e.to_string())),
+        })
+        .await?;
+        let (sender, receiver) = tokio::sync::mpsc::channel(16);
+        let leave = follow.on_leave();
+        tokio::task::spawn_blocking(move || {
+            let read = follow.run(|lines| sender.blocking_send(Ok(lines)).is_ok(), || !sender.is_closed());
+            if let Err(e) = read {
+                let _ = sender.blocking_send(Err(e));
+            }
+        });
+        let stream = received(receiver).map(move |batch| {
+            let _reading = &leave;
+            match batch {
+                Ok(batch) => Ok(v1::LogLines {
+                    after: batch.after.to_string(),
+                    text: batch.text,
+                }),
+                Err(e) => Err(InProcessError::from(unreadable(e))),
+            }
+        });
+        Ok(Box::pin(followed(&self.identity, stream)))
+    }
+
+    /// Streams GPU gauge readings once per second while followed.
+    pub async fn follow_gpus(&self) -> Result<InProcessStream<v1::GpuUse>, InProcessError> {
+        let gauges = open_gauges(&self.identity, &self.runs).await?;
+        let readings = futures_util::stream::unfold((gauges, true), |(gauges, first)| async move {
+            if !first {
+                if gauges.is_empty() {
+                    return std::future::pending().await;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let at_unix_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |at| at.as_millis() as i64);
+            let gpus = gauges.read(at_unix_ms as usize / 1000).await;
+            Some((Ok(v1::GpuUse { at_unix_ms, gpus }), (gauges, false)))
+        });
+        Ok(Box::pin(readings))
+    }
+
+    /// Returns the run's newest preview, or `None` when none is available yet.
+    pub async fn preview(&self, id: &str) -> Result<Option<InProcessPreview>, InProcessError> {
+        let id = id.to_owned();
+        self.scoped(async move {
+            run_id(&id)?;
+            let actor = self.actor;
+            let Some(preview) = blocking(&self.runs, move |runs| runs.preview(actor, &id)).await? else {
+                return Ok(None);
+            };
+            Ok(Some(InProcessPreview {
+                tag: format!("\"p{}\"", preview.n),
+                step: format!("{}/{}", preview.position, preview.total),
+                media_type: preview.media_type.clone(),
+                body: Bytes::from(preview.bytes.clone()),
+            }))
+        })
+        .await
+    }
+
+    /// Cancels a run (tombstoning an unknown id as canceled).
+    pub async fn cancel(&self, id: &str) -> Result<v1::RunState, InProcessError> {
+        let id = id.to_owned();
+        self.scoped(async move {
+            run_id(&id)?;
+            let (identity, actor, owned) = (self.identity.clone(), self.actor, id.clone());
+            if blocking(&self.runs, move |runs| machine_update::owns(&identity, runs, actor, &owned)).await? {
+                return Ok(machine_update::cancel(&self.identity, &id).await?);
+            }
+            let state = blocking(&self.runs, move |runs| runs.cancel(actor, &id)).await?;
+            Ok(state)
+        })
+        .await
+    }
+
+    /// Queries held byte ranges for each digest in `digests`, preserving order.
+    pub async fn held_many(&self, digests: &[String]) -> Result<Vec<v1::HeldObject>, InProcessError> {
+        let digests = digests.to_vec();
+        self.scoped(async move {
+            let actor = actor_id(self.actor);
+            let held = blocking(&self.runs, move |runs| {
+                digests
+                    .into_iter()
+                    .map(|digest| {
+                        let ranges = runs.objects.held(&actor, &digest)?;
+                        Ok(v1::HeldObject { digest, ranges })
+                    })
+                    .collect::<Result<Vec<_>, crate::objects::Refused>>()
+                    .map_err(Error::from)
+            })
+            .await?;
+            Ok(held)
+        })
+        .await
+    }
+
+    /// Lands multiple whole objects from local files directly into the object store.
+    pub async fn put_objects(
+        &self,
+        objects: Vec<(String, u64, PathBuf)>,
+    ) -> Result<Vec<v1::HeldObject>, InProcessError> {
+        self.scoped(async move {
+            drop(self.identity.lifecycle.admit()?);
+            let actor = actor_id(self.actor);
+            let mut held = Vec::with_capacity(objects.len());
+            for (digest, length, path) in objects {
+                if length > BATCHED_EACH {
+                    return Err(Error::validation(
+                        "object_too_large",
+                        format!("{digest} is {length} bytes: one this large goes by PUT /v1/objects/{{digest}}"),
+                    )
+                    .into());
+                }
+                let data = tokio::fs::read(&path).await.map_err(|e| {
+                    Error::validation("input_unreadable", format!("{}: {e}", path.display()))
+                })?;
+                if data.len() as u64 != length {
+                    return Err(Error::validation(
+                        "input_changed",
+                        format!("{} changed: {} bytes, not {length}", path.display(), data.len()),
+                    )
+                    .into());
+                }
+                self.identity.lifecycle.transferred();
+                let actor_for_call = actor.clone();
+                let digest_for_call = digest.clone();
+                let ranges = blocking(&self.runs, move |runs| {
+                    runs.objects.carried(&actor_for_call, &digest_for_call, &data)?;
+                    runs.objects.held(&actor_for_call, &digest_for_call).map_err(Error::from)
+                })
+                .await?;
+                held.push(v1::HeldObject { digest, ranges });
+            }
+            Ok(held)
+        })
+        .await
+    }
+
+    /// Streams a single object from `path` directly into the local object store.
+    pub async fn write_object(
+        &self,
+        digest: &str,
+        length: u64,
+        path: &Path,
+        progress: &mut (dyn FnMut(u64, Option<f64>) + Send),
+    ) -> Result<(), InProcessError> {
+        let digest = digest.to_owned();
+        let path = path.to_owned();
+        self.scoped(async move {
+            drop(self.identity.lifecycle.admit()?);
+            let actor = actor_id(self.actor);
+            let digest_open = digest.clone();
+            let Some(upload) = blocking(&self.runs, move |runs| {
+                runs.objects.upload(&actor, &digest_open, length).map_err(Error::from)
+            })
+            .await?
+            else {
+                if length == 0 {
+                    progress(0, None);
+                }
+                return Ok(());
+            };
+            let mut file = tokio::fs::File::open(&path).await.map_err(|e| {
+                Error::validation("input_unreadable", format!("{}: {e}", path.display()))
+            })?;
+            let started = Instant::now();
+            progress(0, None);
+            let (sender, mut receiver) = tokio::sync::mpsc::channel::<Bytes>(8);
+            let landing = upload.clone();
+            let runs = self.runs.clone();
+            let private = crate::private_io::current();
+            let writer = tokio::task::spawn_blocking(move || {
+                crate::private_io::within(private, || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
+                    let mut at = 0_u64;
+                    let mut writer = landing.writer()?;
+                    let mut wrote = Ok(());
+                    while let Some(chunk) = receiver.blocking_recv() {
+                        if at + chunk.len() as u64 > length {
+                            wrote = Err(crate::objects::Refused {
+                                code: "object_length_exceeded",
+                                message: "the file grew past its expected length".into(),
+                            });
+                            break;
+                        }
+                        if let Err(error) = landing.write_at(&mut writer, at, &chunk) {
+                            wrote = Err(error);
+                            break;
+                        }
+                        at += chunk.len() as u64;
+                    }
+                    drop(receiver);
+                    let (held, _) = runs.objects.settled(&landing)?;
+                    wrote.map(|()| held)
+                })
+            });
+            let mut buf = vec![0_u8; READ_CHUNK];
+            let mut sent = 0_u64;
+            let mut read_error: Option<InProcessError> = None;
+            while sent < length {
+                let want = ((length - sent) as usize).min(buf.len());
+                match file.read(&mut buf[..want]).await {
+                    Ok(0) => {
+                        read_error = Some(
+                            Error::validation(
+                                "input_unreadable",
+                                format!("{}: ended at {sent} of {length} bytes", path.display()),
+                            )
+                            .into(),
+                        );
+                        break;
+                    }
+                    Ok(n) => {
+                        self.identity.lifecycle.transferred();
+                        if sender.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                            break;
+                        }
+                        sent += n as u64;
+                        let rate = sent as f64 / started.elapsed().as_secs_f64().max(1e-3);
+                        progress(sent, Some(rate));
+                    }
+                    Err(e) => {
+                        read_error = Some(
+                            Error::validation("input_unreadable", format!("{}: {e}", path.display()))
+                                .into(),
+                        );
+                        break;
+                    }
+                }
+            }
+            drop(sender);
+            let held = writer
+                .await
+                .map_err(|_| Error::internal("machine_operation_stopped", "machine operation stopped"))?
+                .map_err(Error::from)?;
+            if let Some(err) = read_error {
+                return Err(err);
+            }
+            let landed = v1::held_bytes(&held);
+            if landed < length {
+                return Err(Error::unavailable(
+                    "object_incomplete",
+                    format!("the machine holds {landed} of the {length} bytes of {digest}"),
+                )
+                .into());
+            }
+            let rate = length as f64 / started.elapsed().as_secs_f64().max(1e-3);
+            progress(length, (length > 0).then_some(rate));
+            Ok(())
+        })
+        .await
+    }
+
+    /// Reads `[range.0, range.1)` (or the whole output when `range.1 <= range.0`) of an output
+    /// at revision `rev` (0 = newest).
+    pub async fn read_output(
+        &self,
+        target: &OutputTarget,
+        range: (u64, u64),
+        rev: u64,
+    ) -> Result<InProcessOutput, InProcessError> {
+        let target = target.clone();
+        self.scoped(async move {
+            let actor = self.actor;
+            let index = (target.index > 0).then_some(target.index);
+            let snapshot = blocking(&self.runs, move |runs| match target.member.as_str() {
+                "" => runs.open_output(actor, &target.run, &target.output, index),
+                member => runs.open_member(actor, &target.run, &target.output, index, member),
+            })
+            .await?;
+            if rev > 0 && snapshot.rev != rev {
+                return Err(InProcessError::with_status(
+                    412,
+                    Error::conflict(
+                        "output_revision_moved",
+                        format!("the output is at revision {}", snapshot.rev),
+                    ),
+                ));
+            }
+            let OutputSnapshot { rev, parts, length, media_type, .. } = snapshot;
+            let (start, end) = if range.1 > range.0 {
+                let start = range.0;
+                let end = range.1.min(length);
+                if start >= end {
+                    return Err(InProcessError::with_status(
+                        416,
+                        Error::validation("range_unsatisfiable", format!("the output is {length} bytes")),
+                    ));
+                }
+                (start, end)
+            } else {
+                (0, length)
+            };
+            let reader = from_offset(parts, start)
+                .map_err(|e| Error::internal("output_unreadable", e.to_string()))?
+                .take(end - start);
+            let (sender, receiver) = tokio::sync::mpsc::channel(4);
+            tokio::task::spawn_blocking(move || {
+                let (mut reader, mut buffer, mut left) = (reader, vec![0_u8; 1 << 20], end - start);
+                while left > 0 {
+                    let read = match reader.read(&mut buffer) {
+                        Ok(0) => Err(InProcessError::from(Error::internal(
+                            "output_short",
+                            "the output's bytes ended before its length",
+                        ))),
+                        Ok(n) => Ok(Bytes::copy_from_slice(&buffer[..n])),
+                        Err(error) => Err(InProcessError::from(Error::internal(
+                            "output_unreadable",
+                            error.to_string(),
+                        ))),
+                    };
+                    left = match &read {
+                        Ok(bytes) => left - bytes.len() as u64,
+                        Err(_) => 0,
+                    };
+                    if sender.blocking_send(read).is_err() {
+                        return;
+                    }
+                }
+            });
+            let lifecycle = self.identity.lifecycle.clone();
+            let body = received(receiver).map(move |chunk| {
+                if chunk.is_ok() {
+                    lifecycle.transferred();
+                }
+                chunk
+            });
+            Ok(InProcessOutput {
+                rev,
+                length,
+                range: (start, end),
+                media_type,
+                body: Box::pin(body),
+            })
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        api::auth::{Authority, Keys},
+        machine::{lifecycle::Lifecycle, player::Reach, receipt::Readiness, stuck::Before, update},
+        origin::Machine as OriginMachine,
+        published::{layer::Torch, PackageSdk, Publisher},
+        service::Service,
+    };
+    use ed25519_dalek::SigningKey;
+
+    fn test_machine(dir: &Path) -> InProcessMachine {
+        let root = dir.join("root");
+        let engine = root.join("var/lib/cozy/engine");
+        let generations = engine.join("generations");
+        let store_dir = dir.join("store");
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&engine).unwrap();
+        std::fs::create_dir_all(&generations).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+
+        let store = crate::storage::open(&store_dir).unwrap();
+        let origin = OriginMachine::new(store.clone(), None).unwrap();
+        let service = Service::open(&engine, &generations, 1, store.clone()).unwrap();
+        let objects = Arc::new(crate::objects::Objects::new(service.engine.clone()));
+
+        let torch = Torch::Own { engine: engine.clone(), wanted: Default::default() };
+        let paths = update::Paths::new(&engine, &root);
+        let uv = crate::machine::uv::Uv::of(&root, &engine, false);
+        let sdk = PackageSdk::selected(&paths.sdk(), uv.clone(), torch.clone());
+        let publisher = Publisher::new(sdk, origin.clone(), &engine);
+        let lifecycle = Lifecycle::open(dir.join("idle.json"), false, true, 900_000).unwrap();
+        let updates = update::Updates::open(
+            paths.clone(),
+            uv,
+            "3.12".into(),
+            service.engine.clone(),
+            Some(lifecycle.clone()),
+            Some(origin),
+        )
+        .unwrap();
+
+        let key = SigningKey::from_bytes(&[7_u8; 32]);
+        let verifying = key.verifying_key();
+        let authority = Authority {
+            worker_id: "local-test-worker".into(),
+            boot_id: "boot-test-1".into(),
+            keys: Keys::fixed(vec![verifying]),
+        };
+        let identity = Arc::new(MachineIdentity {
+            authority,
+            cert_pem: String::new(),
+            key_pem: String::new(),
+            cert_der: Vec::new(),
+            readiness: Readiness::open(None, false).unwrap(),
+            started_at_ms: 1,
+            lifecycle,
+            hubs: Vec::new(),
+            updates,
+            webrtc: None,
+            player: Reach::default(),
+            webrtc_bound: None,
+            store: store_dir.clone(),
+            store_logs: store_dir.join("logs"),
+            logs,
+            gpus: Vec::new(),
+            gpu_problems: Vec::new(),
+            gpu_memory_limit: None,
+            gpu_samples: None,
+            mode: "shared",
+            torch,
+            stuck: Before::watch(Vec::new(), paths, false),
+            broken: None,
+        });
+        let runs = Arc::new(Runs {
+            service,
+            objects: objects.clone(),
+            local: Arc::new(crate::local_source::LocalSources::new(objects, publisher.clone(), &generations)),
+            publisher,
+            own_hub: None,
+            contexts: Default::default(),
+            projection: Default::default(),
+        });
+        InProcessMachine::new(identity, runs, verifying.to_bytes())
+    }
+
+    #[tokio::test]
+    async fn status_objects_runs_cancel_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = test_machine(dir.path());
+        assert_eq!(machine.identity(), "in-process://local-test-worker");
+
+        // Status frame directly without TLS/HTTP.
+        let frame = machine.status().await.unwrap();
+        assert_eq!(frame.worker_id, "local-test-worker");
+        assert_eq!(frame.boot_id, "boot-test-1");
+
+        // Keepalive renews idle clock and returns a frame.
+        let kept = machine.keepalive().await.unwrap();
+        assert_eq!(kept.worker_id, "local-test-worker");
+
+        let sha256 = |bytes: &[u8]| -> String {
+            let hex: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+            format!("sha256:{hex}")
+        };
+
+        // Object upload via put_objects and held_many.
+        let small = dir.path().join("small.bin");
+        let small_bytes = b"hello in-process engine";
+        std::fs::write(&small, small_bytes).unwrap();
+        let small_digest = sha256(small_bytes);
+        let landed = machine
+            .put_objects(vec![(small_digest.clone(), small_bytes.len() as u64, small)])
+            .await
+            .unwrap();
+        assert_eq!(landed.len(), 1);
+        assert_eq!(v1::held_bytes(&landed[0].ranges), small_bytes.len() as u64);
+
+        let queried = machine.held_many(&[small_digest.clone()]).await.unwrap();
+        assert_eq!(queried.len(), 1);
+        assert_eq!(v1::held_bytes(&queried[0].ranges), small_bytes.len() as u64);
+
+        // Object upload via streaming write_object with progress callbacks.
+        let large = dir.path().join("large.bin");
+        let large_bytes = vec![0xAB_u8; 200_000];
+        std::fs::write(&large, &large_bytes).unwrap();
+        let large_digest = sha256(&large_bytes);
+        let mut last_done = 0_u64;
+        machine
+            .write_object(&large_digest, large_bytes.len() as u64, &large, &mut |done, _| {
+                assert!(done >= last_done);
+                last_done = done;
+            })
+            .await
+            .unwrap();
+        assert_eq!(last_done, large_bytes.len() as u64);
+
+        // Empty runs list, cancel tombstone, and preview None.
+        let listed = machine.runs(0, 10).await.unwrap();
+        assert!(listed.runs.is_empty());
+
+        let canceled = machine.cancel("run-never-submitted").await.unwrap();
+        assert_eq!(canceled.state, "canceled");
+
+        let preview = machine.preview("run-never-submitted").await.unwrap();
+        assert!(preview.is_none());
+
+        // Missing log maps to 404 log_not_found.
+        let err = machine.read_log("no-such-log", 10, None).await.unwrap_err();
+        assert_eq!(err.status, 404);
+        assert_eq!(err.error.code, "log_not_found");
+
+        // Unscoped probe_private refuses fail-closed with 403 private_storage_scope.
+        let err = machine.probe_private().await.unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.error.code, "private_storage_scope");
+
+        // Oversized object in put_objects refuses before reading with 400 object_too_large.
+        let err = machine
+            .put_objects(vec![(
+                small_digest,
+                BATCHED_EACH + 1,
+                dir.path().join("does-not-exist.bin"),
+            )])
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.error.code, "object_too_large");
+    }
+
+    #[tokio::test]
+    async fn boot_local_serves_without_http_and_reboots_cleanly_after_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let root = dir.path().join("machine-root");
+        let store_dir = dir.path().join("tensorfs-store");
+        let mut config = ::api::config::Config::default();
+        config.machine.root = Some(root.clone());
+        config.machine.store = Some(store_dir.clone());
+        config.machine.visible_devices = Some(String::new());
+        let key = SigningKey::from_bytes(&[11_u8; 32]);
+        let actor_public_key = key.verifying_key().to_bytes();
+
+        let host = InProcessMachine::boot_local(LocalBootOptions {
+            home: home.clone(),
+            config: config.clone(),
+            actor_public_key,
+            enable_webrtc: false,
+            enable_remote_listener: true,
+            on_restart: None,
+            on_idle_stop: None,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(host.worker_id(), "local");
+        assert!(host.reach().is_none());
+        assert!(
+            !root.join("var/lib/cozy/engine/api-ready.json").exists(),
+            "in-process local boot must not start a loopback HTTP server or write api-ready.json"
+        );
+
+        let machine = host.machine();
+        let frame = machine.status().await.unwrap();
+        assert_eq!(frame.worker_id, "local");
+        assert_eq!(frame.phase, "ready");
+        assert!(frame.webrtc.is_none());
+
+        let listed = machine.runs(0, 10).await.unwrap();
+        assert!(listed.runs.is_empty());
+
+        let payload = b"boot_local in-process object";
+        let file = dir.path().join("payload.bin");
+        std::fs::write(&file, payload).unwrap();
+        let hex: String = Sha256::digest(payload).iter().map(|b| format!("{b:02x}")).collect();
+        let digest = format!("sha256:{hex}");
+        let landed = machine
+            .put_objects(vec![(digest.clone(), payload.len() as u64, file)])
+            .await
+            .unwrap();
+        assert_eq!(v1::held_bytes(&landed[0].ranges), payload.len() as u64);
+
+        let canceled = machine.cancel("boot-local-cancel-test").await.unwrap();
+        assert_eq!(canceled.state, "canceled");
+
+        let first_boot_id = host.boot_id().to_owned();
+        let first_pin = host.cert_pin();
+
+        // Clean shutdown releases locks so a second boot on the same root immediately succeeds
+        // with persisted identity.
+        host.shutdown();
+        assert!(host.is_stopped());
+
+        let rebooted = InProcessMachine::boot_local(LocalBootOptions {
+            home,
+            config,
+            actor_public_key,
+            enable_webrtc: false,
+            enable_remote_listener: true,
+            on_restart: None,
+            on_idle_stop: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(rebooted.boot_id(), first_boot_id);
+        assert_eq!(rebooted.cert_pin(), first_pin);
+        let frame2 = rebooted.machine().status().await.unwrap();
+        assert_eq!(frame2.phase, "ready");
+        rebooted.shutdown();
+    }
+
+    #[tokio::test]
+    async fn force_stop_wakes_and_joins_dispatch_and_shutdown_releases_locks_after_idle_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let root = dir.path().join("machine-root");
+        let store_dir = dir.path().join("tensorfs-store");
+        let mut config = ::api::config::Config::default();
+        config.machine.root = Some(root.clone());
+        config.machine.store = Some(store_dir);
+        config.machine.visible_devices = Some(String::new());
+        let key = SigningKey::from_bytes(&[13_u8; 32]);
+        let actor_public_key = key.verifying_key().to_bytes();
+
+        let host = InProcessMachine::boot_local(LocalBootOptions {
+            home: home.clone(),
+            config: config.clone(),
+            actor_public_key,
+            enable_webrtc: false,
+            enable_remote_listener: false,
+            on_restart: None,
+            on_idle_stop: None,
+        })
+        .await
+        .unwrap();
+
+        // Simulate `drive_in_process` marking `stopped = true` synchronously before `shutdown()`
+        // runs: `is_stopped()` immediately reads true, yet `shutdown()` MUST still join
+        // `machine-dispatch` + `local-lifecycle` and release `agent.lock`/`owner.lock`/`store_claim`.
+        host.stopped.store(true, Ordering::Release);
+        assert!(host.is_stopped());
+
+        // `agent.lock` is still held until full teardown finishes.
+        let lock_path = root.join("var/lib/cozy/machine/agent.lock");
+        assert!(
+            LockFile::new(&lock_path).try_lock(LockKind::Exclusive).unwrap().is_none(),
+            "agent.lock must stay held until shutdown() completes teardown"
+        );
+
+        let host_a = host.clone();
+        let host_b = host.clone();
+        let (a, b) = tokio::join!(
+            tokio::task::spawn_blocking(move || host_a.shutdown()),
+            tokio::task::spawn_blocking(move || host_b.shutdown()),
+        );
+        a.unwrap();
+        b.unwrap();
+
+        // After shutdown returns, dispatch + lifecycle threads are joined and `agent.lock` is free.
+        assert!(host.lifecycle_thread.lock().unwrap().is_none());
+        assert!(host.locks.lock().unwrap().is_none());
+        assert!(
+            LockFile::new(&lock_path).try_lock(LockKind::Exclusive).unwrap().is_some(),
+            "agent.lock must be released after shutdown()"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_in_process_boot_and_shutdown_joins_all_watchers_and_aligns_exit_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let root = dir.path().join("machine-root");
+        let store_dir = dir.path().join("tensorfs-store");
+        let mut config = ::api::config::Config::default();
+        config.machine.root = Some(root.clone());
+        config.machine.store = Some(store_dir);
+        config.machine.visible_devices = Some(String::new());
+        let key = SigningKey::from_bytes(&[17_u8; 32]);
+        let actor_public_key = key.verifying_key().to_bytes();
+
+        for cycle in 0..3 {
+            let host = InProcessMachine::boot_local(LocalBootOptions {
+                home: home.clone(),
+                config: config.clone(),
+                actor_public_key,
+                enable_webrtc: false,
+                enable_remote_listener: false,
+                on_restart: None,
+                on_idle_stop: None,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("cycle {cycle} boot_local failed: {e}"));
+
+            let pool = host.machine.runs.service.pool().expect("in-process pool configured");
+            assert_eq!(
+                pool.exit_wait(),
+                crate::gpu_service::Pool::IN_PROCESS_EXIT_WAIT,
+                "in-process pool must use shorter exit wait than Calcifer's 15 s STOP_WITHIN"
+            );
+            assert!(pool.exit_wait() < std::time::Duration::from_secs(15));
+
+            let frame = host.machine().status().await.unwrap();
+            assert_eq!(frame.phase, "ready");
+
+            host.shutdown();
+            assert!(host.is_stopped());
+            assert!(host.lifecycle_thread.lock().unwrap().is_none());
+            assert!(host.locks.lock().unwrap().is_none());
+            assert!(
+                host.machine.runs.service.threads_joined(),
+                "cycle {cycle}: dispatch and reclaim threads must be joined before releasing locks"
+            );
+            assert!(
+                pool.watchers_joined(),
+                "cycle {cycle}: pool background watcher threads must be joined on shutdown"
+            );
+
+            // Verify both locks are immediately acquirable after shutdown.
+            let agent_lock = root.join("var/lib/cozy/machine/agent.lock");
+            assert!(
+                LockFile::new(&agent_lock).try_lock(LockKind::Exclusive).unwrap().is_some(),
+                "cycle {cycle}: agent.lock must be released"
+            );
+            let owner_lock = root.join("var/lib/cozy/engine/owner.lock");
+            assert!(
+                LockFile::new(&owner_lock).try_lock(LockKind::Exclusive).unwrap().is_some(),
+                "cycle {cycle}: owner.lock must be released"
+            );
+        }
+    }
+}

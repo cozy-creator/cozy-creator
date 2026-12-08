@@ -80,7 +80,7 @@ vary() {
   local v=${VARY[$((($2 - 1) % ${#VARY[@]}))]}
   sed -E "s/prompt=\"([^\"]*)\"/prompt=\"\\1, $v\"/; s/\"description\":\"([^\"]*)\"/\"description\":\"\\1 The scene is set $v.\"/; s/\"high_level_description\":\"([^\"]*)\"/\"high_level_description\":\"\\1, $v\"/" <<< "$1"
 }
-# wait_gpu_ready <before_ms>: after a tensord restart (`machine update --gpu-memory-limit off`), wait until the restarted
+# wait_gpu_ready <before_ms>: after a engine restart (`machine update --gpu-memory-limit off`), wait until the restarted
 # machine is reachable, ready, and reports every GPU in service (`out_of_service` cleared after foreign_at_start's 2 s
 # NVML poll sees exiting executors release CUDA memory). Starting vram.py before that traps GPU 0 out of service.
 wait_gpu_ready() {

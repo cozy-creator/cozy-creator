@@ -67,7 +67,7 @@ fn lenient<'de, D: serde::Deserializer<'de>, T: Default + serde::de::Deserialize
     Ok(T::deserialize(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 
-/// Its executor's memory (TensorD's `call_memory`): torch's high-water marks and, under `stats`,
+/// Its executor's memory (Engine's `call_memory`): torch's high-water marks and, under `stats`,
 /// the invoke reply's own `memory`: per GPU, Runtime's record beside its fill ceilings and
 /// torch's peak. This CLI projection reads the fields it displays, without loading an allocator.
 #[derive(Debug, Default, Deserialize)]

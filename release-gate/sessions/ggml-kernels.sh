@@ -7,7 +7,7 @@
 #           same cases (fixtures/ggml-kernels/pod.sh), over ssh.
 # compare.py: each case's kernel, both times, ours/theirs and the weight's GB/s; it fails a case slower than 1/0.95 of
 # llama.cpp's, or an M=1 MMVQ case on a weight larger than L2 under 75% of the copy GB/s.
-# The pod runs this session's cozy as its TensorD and the candidate TensorFS and Runtime (`tensorfs`, `runtime`: wheel sources
+# The pod runs this session's cozy as its engine and the candidate TensorFS and Runtime (`tensorfs`, `runtime`: wheel sources
 # as lib.sh `wheel_from` takes; the Runtime a native dev build carrying `_ggml`).
 # params: tensorfs, runtime (required); llama (b12466) and llama_sha256; models (default every q35-9b/q38-27b row); seconds
 # (3600); built (a pod-session run that built llama.cpp on a runner: below); skus and quoted (preflight.sh pick_offer); the
@@ -87,7 +87,7 @@ RENT_ARGS=--ssh
 pick_offer
 quote "$(param seconds 3600)"
 offer_rent
-step tensord machine update "$NAME" --tensord "$(command -v cozy)" -y || fail "the pod's TensorD"
+step engine machine update "$NAME" --engine "$(command -v cozy)" -y || fail "the pod's Engine"
 step candidate machine update "$NAME" --tensorfs "$TENSORFS" --runtime "$RUNTIME" -y || fail "the pod's TensorFS and Runtime"
 cozy machine show "$NAME" --json > "$OUT/show.json" 2>&1
 say "on: $(jq -r '"cozy \(.status.version) · Runtime \(.status.runtime) · TensorFS \(.status.tensorfs) · " + ([.status.gpus[] | "\(.name) sm\(.compute_capability // "?")"] | join(", "))' "$OUT/show.json")"
@@ -182,7 +182,7 @@ if [ -n "$DECODE$MAKE" ]; then
   # `opening_red` (the RC before #2289, plus the cell: must fail `Building`) and `opening_green` (the RC with #2289, plus
   # the cell: must pass). The candidate pair goes back on before the lanes.
   opening() {
-    step "fresh-opening-$1" machine update "$NAME" --gpu-memory-limit off -y > /dev/null || fail "restart TensorD"
+    step "fresh-opening-$1" machine update "$NAME" --gpu-memory-limit off -y > /dev/null || fail "restart Engine"
     step "opening-$1" run "$DFIX/drive/opening_kernel" --on "$NAME" || return 1
     on_candidates "opening-$1"
     n=$(runno "opening-$1"); say "opening kernel ($1): $( (cd "$RUN_PROJECT" && cozy --json --full run watch "$n" --once) 2> /dev/null | jq -r '.result.detail // ""')"
@@ -205,7 +205,7 @@ if [ -n "$DECODE$MAKE" ]; then
   [ -z "$swapped" ] || step candidate-back machine update "$NAME" --tensorfs "$TENSORFS" --runtime "$RUNTIME" -y || fail "the candidate pair back on the pod"
   for pair in "${pairs[@]}"; do
     label=${pair%%=*} ref=${pair#*=}
-    step "fresh-$label" machine update "$NAME" --gpu-memory-limit off -y > /dev/null || fail "restart TensorD before $label"
+    step "fresh-$label" machine update "$NAME" --gpu-memory-limit off -y > /dev/null || fail "restart Engine before $label"
     step "pull-$label" model install "$ref" --on "$NAME" || { RIDE_BAD=1; say "FAILED: pull $label"; continue; }
     if ! step "speed-$label" run "$DFIX/drive/decode" --model "model=$ref" --on "$NAME"; then
       # The failed run's whole record (its traceback) into the report's folder, a bounded tail into the report.
@@ -230,7 +230,7 @@ if [ -n "$DECODE$MAKE" ]; then
   for name in "${!BF[@]}"; do
     grep -qs "^${name}@" "$OUT/quality.refs" || continue
     label=bf16-${name##*/}
-    step "fresh-$label" machine update "$NAME" --gpu-memory-limit off -y > /dev/null || fail "restart TensorD before $label"
+    step "fresh-$label" machine update "$NAME" --gpu-memory-limit off -y > /dev/null || fail "restart Engine before $label"
     step "pull-$label" model install "${BF[$name]}" --on "$NAME" || fail "pull ${BF[$name]}"
     quality "$label" "${BF[$name]}"
   done

@@ -1,4 +1,4 @@
-//! Which release a name resolves to: one rule for Calcifer and TensorD, for packages and models (xs-183, cl-952, se-128, cl-1109).
+//! Which release a name resolves to: one rule for Calcifer and Engine, for packages and models (xs-183, cl-952, se-128, cl-1109).
 //! A package or model asked with no release takes its newest final, as pip does (`tensorfs::format::newest_by`), on every machine:
 //! a pre- or dev release (`0.13.0rc2`, `1.1.0-rc.1`) only when it is named exactly, or when there is no final at all.
 //!
@@ -290,7 +290,7 @@ pub fn takes(needs: &VersionSpecifiers, machine: &Machine<'_>) -> Takes {
     }
 }
 
-/// Whether a `tensorfs` requirement admits a TensorFS of `series`'s minor or older: what a TensorD of the cozy that builds
+/// Whether a `tensorfs` requirement admits a TensorFS of `series`'s minor or older: what an engine of the cozy that builds
 /// TensorFS `series` speaks (a newer one speaks an older TensorFS's protocol, never a newer one's). None admits any.
 pub fn admits_series(requirement: Option<&VersionSpecifiers>, series: &str) -> bool {
     let (Some(requirement), Ok(ours)) = (requirement, Version::from_str(series)) else { return true };

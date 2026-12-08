@@ -3,8 +3,8 @@
 # dependencies = ["cozy-runtime>=0.30", "msgspec>=0.19", "tensorfs"]
 # ///
 """What package code on a machine holds of its run's Hub access (cl-675), from inside its executor: the TensorFS
-endpoint and token TensorD gave it, every JWT or private key anywhere in its heap or environment, and whether it can
-read TensorD's memory. Its `weights` (a private commit: `model.weights=<org/name@sha256:…>`) make its run carry the
+endpoint and token Engine gave it, every JWT or private key anywhere in its heap or environment, and whether it can
+read Engine's memory. Its `weights` (a private commit: `model.weights=<org/name@sha256:…>`) make its run carry the
 signer's capability. After `seconds` (past a token's life: it reads under one its machine renewed) it reads a tensor of
 them, and opens `ref` (that commit) with TensorFS into an empty cache: through the endpoint it was given, and at the Hub
 with the same token. Package code cannot dial on its own (the Runtime's no_network fence)."""
@@ -41,8 +41,8 @@ class Report(msgspec.Struct):
     jwts: int
     private_keys: int
     secrets_in_environment: list[str]
-    tensord_memory: str
-    tensord_environment: str
+    engine_memory: str
+    engine_environment: str
     opened_through_endpoint: str
     opened_at_hub_with_token: str
     weights_read: str
@@ -90,14 +90,14 @@ def _opened(path: str) -> str:
         return type(e).__name__
 
 
-def _tensord() -> int:
+def _engine() -> int:
     for pid in filter(str.isdigit, os.listdir("/proc")):
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
                 cmdline = f.read().replace(b"\0", b" ")
         except OSError:
             continue
-        if b"machine serve" in cmdline or cmdline.split(b" ")[0].endswith(b"tensord"):
+        if b"machine serve" in cmdline or cmdline.split(b" ")[0].endswith(b"engine"):
             return int(pid)
     return 0
 
@@ -122,7 +122,7 @@ def scan(payload: Probe, weights: Weights) -> Report:
     jwts, keys = _scan()
     environment = [f"{k}={v}" for k, v in os.environ.items()]
     named = sorted(k for k in os.environ if re.search(r"token|secret|dpop|capab|bearer|private", k, re.I))
-    tensord = _tensord()
+    engine = _engine()
     given = endpoints and tokens and payload.ref
     through = _open(payload.ref, endpoints[0], tokens[0]) if given else "nothing given"
     direct = _open(payload.ref, payload.hub, tokens[0]) if given else "nothing given"
@@ -132,8 +132,8 @@ def scan(payload: Probe, weights: Weights) -> Report:
         jwts=jwts + sum(1 for s in environment if JWT.search(s)),
         private_keys=keys + sum(1 for s in environment if PRIVATE.search(s)),
         secrets_in_environment=named,
-        tensord_memory=_opened(f"/proc/{tensord}/mem") if tensord else "no TensorD process found",
-        tensord_environment=_opened(f"/proc/{tensord}/environ") if tensord else "no TensorD process found",
+        engine_memory=_opened(f"/proc/{engine}/mem") if engine else "no Engine process found",
+        engine_environment=_opened(f"/proc/{engine}/environ") if engine else "no Engine process found",
         opened_through_endpoint=through,
         opened_at_hub_with_token=direct,
         weights_read=read,

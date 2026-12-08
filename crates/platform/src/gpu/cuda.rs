@@ -18,8 +18,8 @@ const LIBRARY: &str = "libcuda.so.1";
 /// attribute isn't answered). With `contexts` each GPU's primary context is also made current, given 1 MiB and released: the
 /// whole path a run's executor takes into the driver. An error names what the driver refused.
 ///
-/// It initializes CUDA in the calling process, whose exit then passes through the driver: TensorD runs it in a process of its
-/// own (`tensord probe-gpus`), never in itself (cl-977: a TensorD that had only initialized CUDA could not exit, its last
+/// It initializes CUDA in the calling process, whose exit then passes through the driver: Engine runs it in a process of its
+/// own (`engine probe-gpus`), never in itself (cl-977: an engine that had only initialized CUDA could not exit, its last
 /// thread waiting in the driver's UVM teardown).
 pub fn open(bus_ids: &[String], contexts: bool) -> Result<Vec<Option<MemoryClass>>, String> {
     type Init = unsafe extern "C" fn(c_uint) -> c_int;

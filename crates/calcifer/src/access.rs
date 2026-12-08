@@ -552,7 +552,7 @@ impl Hubs {
 }
 
 /// The existing outbound Hub context also names public model defaults resolved later by
-/// TensorD. Copying its transport acquires no credential and makes no network call.
+/// Engine. Copying its transport acquires no credential and makes no network call.
 pub(crate) fn anonymous_tensorfs(spec: &v1::RunSpec) -> Option<v1::TensorFSOptions> {
     let hub = spec.hub.as_ref().filter(|hub| !hub.origin.is_empty())?;
     Some(v1::TensorFSOptions {

@@ -90,7 +90,7 @@ in_project "$P" --json status > "$OUT/fw-status.json" 2>&1 || check "forward upd
 # Its run is still listed: an update keeps the store's history.
 in_project "$P" --json run ls --limit 0 > "$OUT/fw-runs.json" 2>&1 && jq -e --arg id "$id" 'any(.runs[]; .id == $id)' "$OUT/fw-runs.json" > /dev/null \
   || check "forward update: cozy $latest's run $id isn't listed on $candidate, or the list failed: $(tail -c 300 "$OUT/fw-runs.json")"
-# The upgrade a person meets (cl-1055): local still on the Latest's TensorD and Runtime, below the candidate's minor, nothing moved by
+# The upgrade a person meets (cl-1055): local still on the Latest's Engine and Runtime, below the candidate's minor, nothing moved by
 # hand. The next run in the Latest's own project (nothing of it pending) moves local to the candidate's
 # own Runtime first, saying so, completes, and its call's temporary file is in its project's scratch.
 local moved_from moved_tfs temporary job=''
@@ -109,16 +109,16 @@ esac
 (machine_ready) || return 0
 echo "forward update: the next run in cozy $latest's project moved local from Runtime $moved_from to $(jq -r .status.runtime "$OUT/machine.json")"
 # The candidate set on local, as the suite's start puts it: a dev build is no release for the update to move it to.
-[ ! -f "${CAND_COZY:-}" ] || up+=(--tensord "$CAND_COZY")
+[ ! -f "${CAND_COZY:-}" ] || up+=(--engine "$CAND_COZY")
 [ -z "$CAND_TFS" ] || up+=(--tensorfs "$CAND_TFS")
 [ -z "$CAND_RT" ] || up+=(--runtime "$CAND_RT")
 [ ${#up[@]} = 0 ] || cozy --json machine update local "${up[@]}" -y > "$OUT/fw-machine.json" 2>&1 \
   || { check "forward update: local onto the candidates: $(tail -c 300 "$OUT/fw-machine.json")"; return 0; }
 (machine_ready) || return 0
 jq -e --arg v "${candidate%%+*}" '.status.version | startswith($v)' "$OUT/machine.json" > /dev/null || check "forward update: local runs cozy $(jq -r .status.version "$OUT/machine.json"), not $candidate"
-# cl-1254 (the 0.27.0 launch walkthrough): after `cozy update`, `local` starts again on the new TensorD with the pair it had, below this
+# cl-1254 (the 0.27.0 launch walkthrough): after `cozy update`, `local` starts again on the new Engine with the pair it had, below this
 # cozy's Runtime minor, and the first render from the page was refused `runtime_outdated` naming a command. local on the candidates,
-# held on the Latest's pair and let go (its Hub's target that pair and no cozy, so nothing moves), runs this cozy's TensorD below its
+# held on the Latest's pair and let go (its Hub's target that pair and no cozy, so nothing moves), runs this cozy's Engine below its
 # minor: a project's box of draw.py rendered there waits while local moves to this cozy's Runtime, and lands. Then the Latest's Hub
 # and the candidates again.
 cozy --json machine update local --runtime "$moved_from" --tensorfs "$moved_tfs" -y > "$OUT/fw-old-pair.json" 2>&1 \
@@ -128,7 +128,7 @@ cozy --json machine update local --runtime "$moved_from" --tensorfs "$moved_tfs"
 (machine_ready) || return 0
 echo "forward update: local on $(jq -c '.status | {version, runtime, tensorfs}' "$OUT/machine.json"), held by nothing"
 jq -e --arg v "${candidate%%+*}" --arg r "$moved_from" '(.status.version | startswith($v)) and .status.runtime == $r' "$OUT/machine.json" > /dev/null \
-  || check "forward update: local isn't on this cozy's TensorD with cozy $latest's Runtime $moved_from: the page render below can't tell"
+  || check "forward update: local isn't on this cozy's Engine with cozy $latest's Runtime $moved_from: the page render below can't tell"
 jq -n --arg draw "$here/project/draw.py/draw" '[{name: "upgraded", tool: $draw, kind: "image", fields: {instructions: "A still, once local runs this cozy'"'"'s Runtime."}}]' \
   | boxes_in "$P" || return 0
 project_api "$P" /runs -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: fw-upgraded-$RANDOM$RANDOM" -d '{"names":["upgraded"],"on":["local"]}' \

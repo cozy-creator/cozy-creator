@@ -1,11 +1,11 @@
 # installed_follow (cl-1029): in a dev home whose `local` follows the RC (`dev = true`, an RC build, `[calcifer] packages`), a new
-# cozy installed here, as scripts/dev-local.sh installs each build, reaches local's TensorD by itself once this computer is at
-# rest: Calcifer's own update (`cozy X (installed)`), which pins it on nothing. Before that, a pin by hand (`--tensord`, as the
+# cozy installed here, as scripts/dev-local.sh installs each build, reaches local's engine by itself once this computer is at
+# rest: Calcifer's own update (`cozy X (installed)`), which pins it on nothing. Before that, a pin by hand (`--engine`, as the
 # laptop's was on 11-15) shows in `cozy machine ls` and `machine show` with the command that lets it follow again. The other
-# build is the open RC's own (its prerelease's cozy): local's TensorD runs it, then the candidate is installed and Calcifer
+# build is the open RC's own (its prerelease's cozy): local's engine runs it, then the candidate is installed and Calcifer
 # restarted on it, and nothing else is asked.
 installed_follow() {
-step "a dev home's local TensorD follows the cozy installed here, at rest; a pin by hand says so (cl-1029)"
+step "a dev home's local engine follows the cozy installed here, at rest; a pin by hand says so (cl-1029)"
 [ -n "$LOCAL" ] || return 0
 [ "${RUNNER_OS:-}" = Linux ] && [ "${GITHUB_ACTIONS:-}" = true ] || { echo "installed follow: a fresh GitHub Linux runner only"; return; }
 local was rc other cfg=$HOME/.cozy/config.toml co=$OUT/installed-packages saved=$OUT/installed-config.toml back=$OUT/installed-cozy rc_cozy=$OUT/installed-rc-cozy running
@@ -13,14 +13,14 @@ was=$("$COZY" --version) && was=${was#cozy }
 case $was in *-dev+g*) ;; *) echo "installed follow: cozy $was is no RC build, whose local follows nothing"; return ;; esac
 cp "$COZY" "$back"
 
-# Pinned by hand, as `cozy machine update local --tensord ~/.cozy/bin/cozy` pins it.
+# Pinned by hand, as `cozy machine update local --engine ~/.cozy/bin/cozy` pins it.
 machine_ready
-cozy --json machine update local --tensord "$COZY" -y > "$OUT/installed-pin.json" 2>&1 \
+cozy --json machine update local --engine "$COZY" -y > "$OUT/installed-pin.json" 2>&1 \
   || { check "installed follow: local refused its cozy by hand: $(tail -c 300 "$OUT/installed-pin.json")"; return; }
 machine_ready
-J '.held | test("^tensord ")' "$OUT/machine.json" || check "installed follow: machine show doesn't say local is held: $(jq -c .held "$OUT/machine.json")"
+J '.held | test("^engine ")' "$OUT/machine.json" || check "installed follow: machine show doesn't say local is held: $(jq -c .held "$OUT/machine.json")"
 cozy machine ls > "$OUT/installed-ls.txt" 2>&1 || check "installed follow: machine ls failed: $(tail -c 300 "$OUT/installed-ls.txt")"
-grep -q '^local: held by hand on tensord .*`cozy machine update local` lets it follow again' "$OUT/installed-ls.txt" && grep -qE '^local .*ready · held' "$OUT/installed-ls.txt" \
+grep -q '^local: held by hand on engine .*`cozy machine update local` lets it follow again' "$OUT/installed-ls.txt" && grep -qE '^local .*ready · held' "$OUT/installed-ls.txt" \
   || check "installed follow: machine ls doesn't say local is held and how to let it go: $(cat "$OUT/installed-ls.txt")"
 
 # A dev home: local follows the RC, but not while held.
@@ -40,7 +40,7 @@ cozy --json machine update local -y > "$OUT/installed-release.json" 2>&1 \
 machine_ready
 J '.held == null' "$OUT/machine.json" || check "installed follow: local is still held: $(jq -c .held "$OUT/machine.json")"
 
-# local's TensorD on another build: the open RC's own cozy, installed and started as Calcifer starts any (no update, so no pin).
+# local's engine on another build: the open RC's own cozy, installed and started as Calcifer starts any (no update, so no pin).
 rc=$(jq -r '.rc.rc // empty' "$OUT/machine.json")
 other=$(curl -fsSL --retry 5 --retry-all-errors "https://github.com/cozy-creator/cozy-creator/releases/download/rc-$rc/SHA256SUMS" 2> /dev/null | awk '$2 ~ /^cozy-.*-linux-x86_64$/ {print $1, $2; exit}')
 if [ -z "$other" ]; then
@@ -57,9 +57,9 @@ else
   machine_stop > /dev/null 2>&1 || true
   machine_ready
   other=$(jq -r '.status.version' "$OUT/machine.json")
-  echo "installed follow: local's TensorD runs the open RC's cozy $other"
-  [ "$other" != "$was" ] || check "installed follow: local's TensorD didn't start on the open RC's cozy: it runs the candidate $was"
-  # The candidate installed here, as dev-local.sh installs a build, and Calcifer restarted on it: nothing else is asked. local's TensorD
+  echo "installed follow: local's engine runs the open RC's cozy $other"
+  [ "$other" != "$was" ] || check "installed follow: local's engine didn't start on the open RC's cozy: it runs the candidate $was"
+  # The candidate installed here, as dev-local.sh installs a build, and Calcifer restarted on it: nothing else is asked. local's engine
   # runs it within 4 min (60 s at rest, Calcifer's look every 30 s, then its restart).
   CAND_COZY=$back install_candidate_binary
   cozy restart > "$OUT/installed-restart.txt" 2>&1 || check "installed follow: Calcifer didn't restart on the candidate: $(tail -c 300 "$OUT/installed-restart.txt")"
@@ -68,8 +68,8 @@ else
     sleep 5
   done
   running=$(jq -r '.status.version // "nothing"' "$OUT/installed-machine.json")
-  echo "installed follow: local's TensorD runs $running after cozy $was was installed over $other; it says $(jq -c '{rc, held}' "$OUT/installed-machine.json")"
-  [ "$running" = "$was" ] || check "installed follow: local's TensorD still runs $running, not the installed $was: $(jq -c .rc "$OUT/installed-machine.json")"
+  echo "installed follow: local's engine runs $running after cozy $was was installed over $other; it says $(jq -c '{rc, held}' "$OUT/installed-machine.json")"
+  [ "$running" = "$was" ] || check "installed follow: local's engine still runs $running, not the installed $was: $(jq -c .rc "$OUT/installed-machine.json")"
   J '.held == null' "$OUT/installed-machine.json" || check "installed follow: Calcifer's own move pinned local: $(jq -c .held "$OUT/installed-machine.json")"
 fi
 

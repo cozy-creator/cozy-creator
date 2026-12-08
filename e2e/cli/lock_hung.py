@@ -2,7 +2,7 @@
 """lock_hung (cl-1064): an encrypted project locks while its local machine doesn't answer. Paul: "lock must succeed when asked".
 
 The local machine's service is stopped (SIGSTOP), as a hung GPU machine is: the processes that answer its requests, never its
-stable parent, which only holds the listeners (tensord machine/supervise.rs). Each way it hangs must lock within its bound, its view
+stable parent, which only holds the listeners (engine machine/supervise.rs). Each way it hangs must lock within its bound, its view
 gone, nothing of the project anywhere outside its folder but the machine's own journal, which only the stopped machine writes: the
 one exception, named. Once the machine goes on (SIGCONT), what it held of that view is cancelled and retired before anything else.
 
@@ -208,7 +208,7 @@ BEGUN = re.compile(rb'"started_at_ms":\s*\d')
 
 def services() -> list[int]:
     """The local machine's service: what answers its requests. The lock's holder is its stable parent, which only holds the
-    listeners and forks the service (tensord machine/supervise.rs): stopping that parent stops nothing that answers."""
+    listeners and forks the service (engine machine/supervise.rs): stopping that parent stops nothing that answers."""
     holder = Path.home() / ".cozy/machine/var/lib/cozy/machine/agent.lock.holder"
     assert holder.is_file(), "no local machine running"
     parent = int(json.loads(holder.read_text())["pid"])
@@ -369,7 +369,7 @@ def executors_gone(view: Path) -> list[int] | None:
     return left
 
 
-BIRTHS = Path.home() / ".cozy/machine/var/lib/cozy/tensord/private-executors"
+BIRTHS = Path.home() / ".cozy/machine/var/lib/cozy/engine/private-executors"
 
 
 def births_kept(view: Path) -> bool:

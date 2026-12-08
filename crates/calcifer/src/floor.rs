@@ -262,7 +262,7 @@ impl Machines {
                 return Err(unreached());
             }
         };
-        // Finals only (`released`): a prerelease is never taken. TensorD pairs its TensorFS by the Runtime's own requirement, as an
+        // Finals only (`released`): a prerelease is never taken. Engine pairs its TensorFS by the Runtime's own requirement, as an
         // install resolves it.
         let newest = (released.iter())
             .filter(|release| api::release::of_runtime_minor(&release.version))
@@ -311,7 +311,7 @@ impl Machines {
     }
 
     /// Moves `upgrade.machine` to Runtime `upgrade.to` before the run that needs it, which waits behind it: a release alone
-    /// (TensorD keeps or pairs its TensorFS), the RC's build with the RC's other builds it's behind. One update per boot and
+    /// (Engine keeps or pairs its TensorFS), the RC's build with the RC's other builds it's behind. One update per boot and
     /// Runtime: its run, none once it finished; one that failed is refused with what happened. One that ended with an update of the
     /// machine since (a hand moved it back) is spent: `local`'s boot is its whole life (cl-1254).
     pub(crate) async fn upgrade(self: &Arc<Self>, upgrade: &Upgrade) -> Result<Option<Run>, Error> {
@@ -333,7 +333,7 @@ impl Machines {
             }
             return match run.status {
                 Status::Failed | Status::Canceled => Err(refused(run.reason.map_or_else(|| "the update didn't finish".to_owned(), |reason| reason.message))),
-                // What it says it runs may be from before its restart: TensorD holds the release to its floor as ever.
+                // What it says it runs may be from before its restart: Engine holds the release to its floor as ever.
                 Status::Completed => Ok(None),
                 _ => Ok(Some(run)),
             };
@@ -345,7 +345,7 @@ impl Machines {
             for (member, version) in sums.behind(&frame.platform, [frame.runtime.as_str(), frame.tensorfs.as_str(), frame.version.as_str()], local) {
                 match member {
                     "tensorfs" => ask.tensorfs = Some(Component::Version(version)),
-                    "tensord" => ask.tensord = Some(Component::Version(version)),
+                    "engine" => ask.engine = Some(Component::Version(version)),
                     _ => {}
                 }
             }
@@ -461,7 +461,7 @@ pub(crate) fn requirement_of(src: &Path) -> Option<VersionSpecifiers> {
 /// newest build that meets the floor and runs on this cozy's TensorFS (cl-1199). Its lock takes the RC's TensorFS build beside
 /// it (`rc_tensorfs_wheel`). A new RC build alone moves no lock: a relock is a
 /// new environment on every machine and a new key for every guess made of it, and a machine following the RC runs its own
-/// build over the lock's anyway (TensorD's `stands_in`). None: it names no RC floor, a release meets it, or no RC build does.
+/// build over the lock's anyway (Engine's `stands_in`). None: it names no RC floor, a release meets it, or no RC build does.
 pub(crate) async fn rc_runtime(src: &Path, held: &[&str]) -> Result<Option<Wheel>, Error> {
     let Some(requirement) = requirement_of(src) else { return Ok(None) };
     if !requirement.iter().any(|s| s.version().is_dev()) {
@@ -505,7 +505,7 @@ pub(crate) async fn rc_runtime(src: &Path, held: &[&str]) -> Result<Option<Wheel
         newest.get_or_insert((wheel, needs));
     }
     // None runs on this cozy's TensorFS: the newest, which a machine on the RC runs its own build over, and one with no pair of its
-    // own refuses in a line (TensorD's `unspoken`).
+    // own refuses in a line (Engine's `unspoken`).
     Ok(newest.map(|(wheel, needs)| {
         let needs = needs.map_or_else(String::new, |needs| needs.to_string());
         tracing::warn!("no open RC build that meets cozy-runtime{requirement} runs on this cozy's TensorFS {}: the newest, {}, needs tensorfs{needs}",
@@ -554,7 +554,7 @@ fn runtime_wheel(lock: Lock) -> Option<Wheel> {
 }
 
 /// The RC build a lock takes by URL, when the TensorFS it holds is this cozy's series: what a machine with no pair of its own runs
-/// it on (TensorD's `speaks`). A lock for several platforms holds a TensorFS row for each (the RC's build for a rental's, the
+/// it on (Engine's `speaks`). A lock for several platforms holds a TensorFS row for each (the RC's build for a rental's, the
 /// index's elsewhere: xs-216): one of this cozy's series is enough.
 fn rc_locked(lock: &str) -> Option<Wheel> {
     let lock: Lock = toml::from_str(lock).ok()?;
@@ -581,7 +581,7 @@ pub(crate) async fn rc_tensorfs_wheel(src: &Path, runtime: &Wheel, held: &[&str]
     let builds = crate::rc::tensorfs_builds().await.inspect_err(|e| tracing::warn!("the open RC's TensorFS builds: {}", e.message)).ok()?;
     let wheel = |(build, url): &(Build, String)| Wheel { version: build.version.clone(), url: url.clone(), sha256: build.sha256.clone() };
     let beside = |lock: &&str| lock.contains(&runtime.url);
-    // This cozy's series first: what a machine with no pair of its own speaks (TensorD's `speaks`). A held build of another stands
+    // This cozy's series first: what a machine with no pair of its own speaks (Engine's `speaks`). A held build of another stands
     // while the RC serves none of ours.
     let ours = |build: &Build| this_series(VersionSpecifiers::from_str(&format!("=={}", build.version)).ok().as_ref());
     let serves_ours = builds.iter().any(|(build, _)| ours(build));
@@ -612,7 +612,7 @@ pub(crate) fn locks_rental(lock: &str) -> bool {
 }
 
 /// Whether a `tensorfs` requirement admits a TensorFS of this cozy's series, whose protocol a machine with no pair of its own
-/// speaks (TensorD's `speaks`). None admits any.
+/// speaks (Engine's `speaks`). None admits any.
 fn this_series(requirement: Option<&VersionSpecifiers>) -> bool {
     let (Some(requirement), Ok(ours)) = (requirement, Version::from_str(tensorfs::VERSION)) else { return true };
     let ours = ours.without_local();
@@ -675,7 +675,7 @@ async fn fetched(wheel: &Wheel, dir: &Path) -> Result<PathBuf, Error> {
 async fn download(wheel: &Wheel) -> Result<Vec<u8>, Error> {
     let failed = |why: String| Error::new(Kind::Unavailable, "runtime_unfetched", format!("Couldn't download cozy-runtime {} from {}: {why}", wheel.version, wheel.url));
     // A selected wheel may be at the same private origin uv trusts (the isolated Hub's ingress).
-    // Match TensorD's wheel fetch: this trust applies to package bytes, not Hub clients or release discovery.
+    // Match Engine's wheel fetch: this trust applies to package bytes, not Hub clients or release discovery.
     let roots = api::config::environment().get("SSL_CERT_FILE")
         .and_then(|path| std::fs::read(path).ok()).filter(|pem| !pem.is_empty())
         .map(|pem| tensorfs::fetch::pem_roots(&pem)).transpose().map_err(|e| failed(e.to_string()))?.unwrap_or_default();

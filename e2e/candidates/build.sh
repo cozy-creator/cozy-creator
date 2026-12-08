@@ -2,7 +2,7 @@
 # e2e/candidates/build.sh <cozy|cozy-before|tensorfs|runtime> <src> <out>: one candidate for this runner's OS, into <out>; prints
 # its file. cozy-before (e2e/cli/selfupdate.sh, cl-978): the source built as a release of the line before GitHub's Latest
 # (e2e/releases.py: 0.25.99 with TensorFS 0.25.99 while 0.26.0 is Latest), which runs none of the Latest's Runtime minor: the cozy
-# that updates itself to the Latest for a package that needs it. cozy (TensorD, the dev cozy: the RC's <x.y.z>-dev+g<sha8>, a release's <version>+dev.g<sha8>) and the TensorFS wheel
+# that updates itself to the Latest for a package that needs it. cozy (Engine, the dev cozy: the RC's <x.y.z>-dev+g<sha8>, a release's <version>+dev.g<sha8>) and the TensorFS wheel
 # (the RC's <x.y.z>.dev<n>+g<sha8>, crates/tensorfs-py/scripts/dev-version.sh) come from the cozy-creator
 # checkout <src>, the Runtime wheel (the RC's <x.y.z>.dev<n>+g<sha8>, as cozy-runtime's rc-dev; a release's <version>+dev.g<sha8>) from the
 # cozy-runtime checkout <src>.
@@ -74,7 +74,7 @@ if [ -n "${REUSE:-}" ]; then
   # REUSE=1 only reuses: nothing is written, and no name, when no run has these sources' candidate.
   reuse || { echo "$what: no e2e run of cozy-creator holds a build of ${sha:0:12}'s build inputs ($inputs)" >&2; exit 0; }
 elif [ "$what" = cozy ]; then
-  # The dev build `cozy machine update --tensord` takes, dev-build.yaml's stamp.
+  # The dev build `cozy machine update --engine` takes, dev-build.yaml's stamp.
   (cd "$src"
     # To stderr: this script's stdout is its file, and callers drop it. A page that doesn't build must say why.
     [ ! -f web/build.sh ] || bash web/build.sh >&2

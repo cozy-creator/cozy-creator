@@ -12,7 +12,7 @@
 //   the page.
 // It records, and release-gate/sessions/fixtures/user-flow/judge.py judges: the page's own event stream as it reads it (events.ndjson:
 // run and machine changes, downloads and steps), what the page said (seen.ndjson: Focus's take tiles, run faces, toasts, sampled
-// every 500 ms), each run's events by `cozy --json run watch` and its full record, each machine's record and TensorD log, screenshots
+// every 500 ms), each run's events by `cozy --json run watch` and its full record, each machine's record and Engine log, screenshots
 // at each step. Without $FLOW_RENT it spends nothing: the same up to the Machines panel's quotes, and no order.
 // $FLOW_OUT: where it keeps what it saw. $SKU, $SKU_B, $GPUS_B, $PLATE (an mp4), $PLATE_S, $QUIET_MIN.
 const { spawn } = require('child_process');
@@ -614,7 +614,7 @@ test('user-flow', { tag: '@flow' }, async ({ context, project, api, cli, signIn,
   } finally {
     try { flow.calcifer.pid_at_end = holder().pid; } catch (error) { flow.calcifer.pid_at_end = String(error); }
     if (RENT) {
-      await test.step("what's needed to judge it: each run's record, each machine's record and TensorD log, Calcifer's log", async () => {
+      await test.step("what's needed to judge it: each run's record, each machine's record and Engine log, Calcifer's log", async () => {
         const save = (file, ...words) => new Promise((done) => {
           const out = openSync(join(FLOW, file), 'w');
           const child = spawn(need('COZY'), words, { cwd: project.path, stdio: ['ignore', out, out] });
@@ -624,7 +624,7 @@ test('user-flow', { tag: '@flow' }, async ({ context, project, api, cli, signIn,
         await save('runs.json', '--json', 'run', 'ls', '--limit', '0');
         for (const m of Object.values(flow.machines).filter((one) => one.name)) {
           await save(`machines/${m.label}.json`, '--json', 'machine', 'show', m.name);
-          await save(`machines/${m.label}-tensord.log`, 'machine', 'logs', m.name, 'tensord', '--since', '6h', '-n', '0');
+          await save(`machines/${m.label}-engine.log`, 'machine', 'logs', m.name, 'engine', '--since', '6h', '-n', '0');
         }
         await save('calcifer.log', 'machine', 'logs', 'local', 'calcifer', '--lines', '20000');
         // Where its walk placed each take and why, each machine's quote (calcifer.diagnostics, the session's): kept in the project's own

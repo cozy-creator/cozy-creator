@@ -425,7 +425,7 @@ run_ms: number | null, basis: Basis,
 faster?: Faster | null, };
 
 /**
- * Why nothing can run on a machine (`StatusFrame::broken`, cl-977). `code` is the state: `stuck_in_driver`, the TensorD
+ * Why nothing can run on a machine (`StatusFrame::broken`, cl-977). `code` is the state: `stuck_in_driver`, the engine
  * before this one can't exit (it is in `stuck`) and a fresh process can't open its GPUs; Calcifer's own, for a rental that
  * hasn't answered since an update restarted it, `silent_after_update`.
  */
@@ -970,7 +970,7 @@ throttles: Array<string>, };
 export type GpuUse = { at_unix_ms: number, gpus: Array<GpuReading>, };
 
 /**
- * A run waiting for GPUs another run or its machine's own work holds, as its machine says it (TensorD's `GpuAllocation` wait): how
+ * A run waiting for GPUs another run or its machine's own work holds, as its machine says it (the engine's `GpuAllocation` wait): how
  * many, and about how long until they're free, as its machine times it (cl-1187); 0: it can't.
  */
 export type GpuWait = { width: number, left_ms: number, };
@@ -1302,7 +1302,7 @@ fingerprint?: Digest | null,
  */
 reason?: string | null,
 /**
- * Why nothing can run on it (cl-977): its own word (`stuck_in_driver`: the TensorD before its own can't exit, and its GPUs
+ * Why nothing can run on it (cl-977): its own word (`stuck_in_driver`: the engine before its own can't exit, and its GPUs
  * can't be opened), or this computer's (`silent_after_update`: a rental that hasn't answered since an update restarted it).
  * It takes no work; a rental is released, by itself or by the computer that ordered it.
  */
@@ -1526,11 +1526,11 @@ kept_alive_ms?: number | null, };
 
 /**
  * `POST /v1/machines/{name}/update` (with an `Idempotency-Key`): the machine's Runtime, TensorFS
- * and TensorD (its `cozy` binary) in one update run and one restart. Each is a release, or a file
+ * and engine (its `cozy` binary) in one update run and one restart. Each is a release, or a file
  * on this computer (a dev build: a wheel, or a `cozy` binary). With none named, each moves to its
  * Hub's target.
  */
-export type MachineUpdate = { runtime?: Component | null, tensorfs?: Component | null, tensord?: Component | null,
+export type MachineUpdate = { runtime?: Component | null, tensorfs?: Component | null, engine?: Component | null,
 /**
  * Development only: the most of each GPU's memory the machine uses, in bytes; 0 lifts it.
  */
@@ -2908,7 +2908,7 @@ export type RunEvent = { "type": "run.created", sequence_number: number, run: Ru
 
 /**
  * A run's id: the caller's id on the machine (`RunRequest.id`), the same in Calcifer, the CLI
- * and TensorD. Minted as `run-` and 24 hex characters; any 1–256 bytes are accepted, so runs
+ * and Engine. Minted as `run-` and 24 hex characters; any 1–256 bytes are accepted, so runs
  * another client sent keep their ids.
  */
 export type RunId = string;

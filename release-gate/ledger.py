@@ -161,7 +161,7 @@ def versions(rec: dict[str, JSON], package: str, built: dict[str, JSON]) -> dict
     does not name), the package's code, each model's release, manifest and lane, the attention table and the kernels picked."""
     v: dict[str, JSON] = {}
     for m in measurements(rec):
-        for k in ('tensord', 'runtime', 'tensorfs'):
+        for k in ('engine', 'runtime', 'tensorfs'):
             v.setdefault(k, obj(m.get('software')).get(k))
     target = text(rec.get('target')) or ''
     v['package'] = target.split('@', 1)[1] if '@' in target else package
@@ -555,8 +555,8 @@ def compare(path: str, repo: str, against: list[str]) -> None:
         mine = obj(c.get('versions'))
         base = [r for r in recorded_by[sku] if key(r) == key(c) and r.get('id') != c.get('id')
                 and all(str(obj(r.get('versions')).get(k)) == v for k, v in (a.split('=', 1) for a in against))
-                and {k: obj(r.get('versions')).get(k) for k in ('tensord', 'runtime', 'tensorfs', 'package')}
-                != {k: mine.get(k) for k in ('tensord', 'runtime', 'tensorfs', 'package')}]
+                and {k: obj(r.get('versions')).get(k) for k in ('engine', 'runtime', 'tensorfs', 'package')}
+                != {k: mine.get(k) for k in ('engine', 'runtime', 'tensorfs', 'package')}]
         w = obj(c.get('workload'))
         name = f"{sku} {w.get('package')}/{w.get('function')} {obj(c.get('source')).get('cell')} {st.get('temperature')}"
         if 'host_throttled' in arr(c.get('flaws')):

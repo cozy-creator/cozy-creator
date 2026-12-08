@@ -45,9 +45,9 @@ while read -r r; do
 done < <(cut -f1 "$W/slots" | sort -u)
 # The rest from the Hub, four at a time (as e2e/cpu/lanes.py asks).
 awk '{print NR, $0}' "$W/asked" | xargs -r -P 4 -n 2 sh -c 'timeout 120 cozy --json model show "$2" > "$0/shown.$1" 2> /dev/null' "$W"
-# A run resolves `@x.y.z` to the newest public fix of its series (TensorD published.rs `forward`, xs-183), which `cozy model
+# A run resolves `@x.y.z` to the newest public fix of its series (Engine published.rs `forward`, xs-183), which `cozy model
 # show` names `resolves_to`: a private x.y.z still loads when that release is public (cl-1254 11-19: 0.1.0 encoders unpublished
-# for 0.1.1). An absent x.y.z, which TensorD forwards too, has no `model show`: it passes when the model's newest release is
+# for 0.1.1). An absent x.y.z, which Engine forwards too, has no `model show`: it passes when the model's newest release is
 # public, of its series and no older (#4066's check).
 forward() {  # <org/name@x.y.z> <its model show>: the public release a run loads instead, or nothing
   local want=${1##*@} to

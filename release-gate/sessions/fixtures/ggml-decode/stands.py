@@ -1,11 +1,11 @@
 """stands.py <uv.lock> <label> <runtime wheel> <tensorfs wheel>: whether a machine updated with these wheels runs a package
-of that lock on them (crates/tensord/src/published/environment.rs `stands_in`, `speaks`, `patch_of`, `rc_build`):
+of that lock on them (crates/engine/src/published/environment.rs `stands_in`, `speaks`, `patch_of`, `rc_build`):
 - a lock whose pair is of another series than the machine's can't speak its executor protocol, and the machine's pair goes
   over it (the open RC's TensorFS is 0.27's dev line since xs-216, a released lock's is 0.26);
 - otherwise each member must be the lock's version or a later patch of it, or (the Runtime) both dev builds of one series,
   else the run goes on the lock's pair and only warns.
 A lock naming a member once per platform (the RC's TensorFS build for Linux x86_64 after the index's for the rest) is read as
-TensorD reads it (`published.rs` `read_lock`): its last row.
+Engine reads it (`published.rs` `read_lock`): its last row.
 Exit 1 when the candidates don't stand in."""
 
 import re

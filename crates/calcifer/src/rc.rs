@@ -61,12 +61,12 @@ pub(crate) struct Sums {
 }
 
 impl Sums {
-    /// The RC's build of `member` (`runtime`, `tensorfs`, `tensord`) for `platform`, and its URL.
+    /// The RC's build of `member` (`runtime`, `tensorfs`, `engine`) for `platform`, and its URL.
     pub(crate) fn build(&self, member: &str, platform: &str) -> Option<(Build, String)> {
         let (sums, repo, distribution) = match member {
             "runtime" => (&self.runtime, "cozy-runtime", "cozy_runtime"),
             "tensorfs" => (&self.creator, "cozy-creator", "tensorfs"),
-            "tensord" => (&self.creator, "cozy-creator", "cozy"),
+            "engine" => (&self.creator, "cozy-creator", "cozy"),
             _ => return None,
         };
         let build = prerelease::rc_build(sums, distribution, platform)?;
@@ -84,10 +84,10 @@ impl Sums {
     /// Each member of the RC a machine on `platform` running `[runtime, tensorfs, cozy]` doesn't run, with the RC's
     /// version of it. `local`'s cozy is the one installed here, never the RC's build of it (xs-195).
     pub(crate) fn behind(&self, platform: &str, running: [&str; 3], local: bool) -> Vec<(&'static str, String)> {
-        ["runtime", "tensorfs", "tensord"]
+        ["runtime", "tensorfs", "engine"]
             .into_iter()
             .zip(running)
-            .filter(|(member, _)| !(local && *member == "tensord"))
+            .filter(|(member, _)| !(local && *member == "engine"))
             .filter_map(|(member, running)| {
                 let (build, _) = self.build(member, platform)?;
                 (build.version != running).then_some((member, build.version))
@@ -97,9 +97,9 @@ impl Sums {
 
     /// The RC's builds for `platform`, in words: `Runtime 0.47.0.dev2260 · TensorFS 0.27.0.dev3298 · cozy 5e6f7a8b`; `local`'s, no cozy.
     fn said(&self, platform: &str, local: bool) -> String {
-        [("runtime", "Runtime"), ("tensorfs", "TensorFS"), ("tensord", "cozy")]
+        [("runtime", "Runtime"), ("tensorfs", "TensorFS"), ("engine", "cozy")]
             .into_iter()
-            .filter(|(member, _)| !(local && *member == "tensord"))
+            .filter(|(member, _)| !(local && *member == "engine"))
             .filter_map(|(member, label)| Some(format!("{label} {}", prerelease::shown(&self.build(member, platform)?.0.version))))
             .collect::<Vec<_>>()
             .join(" · ")
@@ -261,7 +261,7 @@ pub(crate) async fn held_cozy(build: &Build, url: &str) -> Result<DevBuild, Erro
 
 /// The RC's `cozy` for a machine on `platform` held here (`held_cozy`); none to hold when the RC builds none for it.
 async fn rc_cozy(sums: &Sums, platform: &str) -> Result<(), Error> {
-    match sums.build("tensord", platform) {
+    match sums.build("engine", platform) {
         Some((build, url)) => held_cozy(&build, &url).await.map(drop),
         None => Ok(()),
     }
@@ -276,7 +276,7 @@ pub(crate) fn calcifers(key: &str) -> bool {
 /// computer (`cozy 0.27.0 (installed)`), which `local` runs anyway and `cozy update` moves it to, is none: it pins nothing.
 fn software(named: &str) -> bool {
     let installed = named.starts_with("cozy ") && named.ends_with(" (installed)");
-    !installed && ["runtime ", "tensorfs ", "tensord ", "cozy "].iter().any(|member| named.starts_with(member))
+    !installed && ["runtime ", "tensorfs ", "engine ", "cozy "].iter().any(|member| named.starts_with(member))
 }
 
 /// The hold an update under `key` named `target` gives its machine (`flagless`: nothing named): `Some(None)` lets it go, `Some(words)`
@@ -294,15 +294,15 @@ pub(crate) fn hold_of<'a>(key: &str, target: &'a str, flagless: bool) -> Option<
     }
 }
 
-/// The software a hold's words name, by member and version: `runtime 0.47.0`, `tensorfs 0.26.0 (prerelease)`, `tensord 0.27.0-dev+g… (RC)`,
-/// a wheel file by its version, `cozy 0.27.0-dev+g… (installed)` as `tensord`. A `cozy` named by its file alone names none.
+/// The software a hold's words name, by member and version: `runtime 0.47.0`, `tensorfs 0.26.0 (prerelease)`, `engine 0.27.0-dev+g… (RC)`,
+/// a wheel file by its version, `cozy 0.27.0-dev+g… (installed)` as `engine`. A `cozy` named by its file alone names none.
 fn held_versions(words: &str) -> Vec<(&'static str, &str)> {
     fn named(item: &str) -> Option<(&'static str, &str)> {
         let mut parts = item.split(' ');
         let member = match parts.next()? {
             "runtime" => "runtime",
             "tensorfs" => "tensorfs",
-            "tensord" | "cozy" => "tensord",
+            "engine" | "cozy" => "engine",
             _ => return None,
         };
         let named = parts.next()?;
@@ -451,7 +451,7 @@ impl Machines {
         }
         let sums = self.rc.now().await.inspect_err(|e| warn!(machine = name, "the open RC's builds: {}", e.message)).ok()?;
         let behind = sums.behind(&frame.platform, [frame.runtime.as_str(), frame.tensorfs.as_str(), frame.version.as_str()], local);
-        // `local` runs the cozy installed here (xs-195, cl-1029): once an install replaced it, its TensorD moves to it at rest, whether or not
+        // `local` runs the cozy installed here (xs-195, cl-1029): once an install replaced it, its engine moves to it at rest, whether or not
         // the RC's Runtime and TensorFS moved too (the update carries it: `cozy X (installed)`).
         let installed = match local {
             true => crate::update::installed(self).await.filter(|installed| *installed != frame.version),
@@ -461,7 +461,7 @@ impl Machines {
             return None;
         }
         // Held before the move is made, never fetched between this look and its send.
-        if behind.iter().any(|(member, _)| *member == "tensord")
+        if behind.iter().any(|(member, _)| *member == "engine")
             && let Err(e) = rc_cozy(&sums, &frame.platform).await
         {
             warn!(machine = name, "to the open RC {}: {}", sums.rc, e.message);

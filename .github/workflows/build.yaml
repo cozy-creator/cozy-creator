@@ -1,7 +1,7 @@
 name: build
 # The PR check (tracker/design/ci-v2.md §1): the workspace compiles, clippy's deny lints pass (warnings are not
 # gates yet: master has 61 in tensorfs), and the routes hold to their API documents: every route `api::hub` calls is
-# in the Hub contract selected by ci/hub-ref, and TensorD's router, its client and crates/tensord/api/openapi.yaml name the same
+# in the Hub contract selected by ci/hub-ref, and the engine's router, its client and crates/engine/api/openapi.yaml name the same
 # routes, and every route web/app calls is one Calcifer serves; web/app/src/api/calcifer.ts is api's types as ts-rs writes them
 # (scripts/web-types.sh). It also builds the page, so the checks compile it in.
 # Required for merges into master and rc/*: it runs on the merge queue's group (merge_group), on the final
@@ -10,7 +10,7 @@ name: build
 # The memory-safety step (scripts/memory-safety.sh) enforces unsafe-boundaries.txt on every build; Cargo.lock
 # advisory checks run daily and on demand in advisories.yaml (scripts/advisories.sh) so upstream advisory drops
 # never eject unrelated PRs from the merge queue.
-# Fast, zero-network Rust unit tests run for api, platform and tensord after clippy.
+# Fast, zero-network Rust unit tests run for api, platform and engine after clippy.
 # The Python type check (scripts/typecheck.sh: mypy --strict per import root) and executor.pyi's freshness.
 # A queue entry that deletes what a tracker issue or changelog.d entry added names it under `## Removed` (xs-199).
 on:
@@ -148,5 +148,5 @@ jobs:
       - if: steps.scope.outputs.run == 'true'
         run: cargo clippy --workspace --all-targets --locked
       - if: steps.scope.outputs.run == 'true'
-        name: Fast deterministic Rust unit tests (api, platform, tensord)
-        run: cargo test --locked -p api -p platform -p tensord --lib --tests
+        name: Fast deterministic Rust unit tests (api, platform, engine)
+        run: cargo test --locked -p api -p platform -p engine --lib --tests

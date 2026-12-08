@@ -56,7 +56,7 @@ if mode == "evict":
             os.close(fd)
     print(json.dumps({"files": len(files), "gb": round(sum(os.path.getsize(f) for f in files) / 1e9, 2)}))
 elif mode == "ceiling":
-    envs = sorted(glob.glob("/var/lib/cozy/tensord/generations/*/env/bin/python"), key=os.path.getmtime)
+    envs = sorted(glob.glob("/var/lib/cozy/engine/generations/*/env/bin/python"), key=os.path.getmtime)
     store = next(iter(roots("TENSORFS_HOME") or roots("COZY_TENSORFS_ROOT")), None)
     if not envs:
         print(json.dumps({"error": "no executor environment"}))
@@ -68,7 +68,7 @@ elif mode == "ceiling":
     done = subprocess.run([envs[-1], "-c", code, store or ""], capture_output=True, text=True, timeout=300)
     print(done.stdout.strip() or json.dumps({"error": done.stderr[-400:]}))
 elif mode in ("break", "restore"):
-    envs = sorted(glob.glob("/var/lib/cozy/tensord/generations/*/env/bin/python"), key=os.path.getmtime)
+    envs = sorted(glob.glob("/var/lib/cozy/engine/generations/*/env/bin/python"), key=os.path.getmtime)
     store = next(iter(roots("TENSORFS_HOME") or roots("COZY_TENSORFS_ROOT")), None)
     if not envs or not store:
         print(json.dumps({"error": "no executor environment or store"}))

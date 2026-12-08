@@ -6,21 +6,21 @@
 # Tokens:
 #   cli, imports, gpu, gpu-datacenter        suites
 #   cpu                                     every package run as a person runs it on the CPU (cozy run --on local, real
-#                                           TensorD), tiny random weights mirrored on the owned Hub, and uploaded and
+#                                           Engine), tiny random weights mirrored on the owned Hub, and uploaded and
 #                                           locked through the candidate cozy (e2e/cpu): what the Runtime, TensorFS,
-#                                           varena, TensorD, Calcifer's describe, lock and binder, or a package decide
+#                                           varena, Engine, Calcifer's describe, lock and binder, or a package decide
 #   skew-candidate                          the candidate cozy against a Hub of tensorhub master, production's line (the
 #                                           Hub suite's cells, e2e/skew/run.sh), while the suites' Hub is tensorhub's RC
 #   cli-release                             cozy's signed-in commands (e2e/release/run.sh): a release only, with the CI key
 #   model                                   the cli suite's real inference on the CPU (BiRefNet's forward pass): what the
-#                                           Runtime, TensorD, TensorFS, varena or the package decides. Every cli run
+#                                           Runtime, Engine, TensorFS, varena or the package decides. Every cli run
 #                                           still resolves, downloads, imports and warms BiRefNet
 #   varena                                  the memory manager's own suite (release-gate/suites/varena)
 #   pkg:<name>                              a package's cells; pkg:* every package
 #   os:macos, os:windows                    the cli suite on that OS too (Linux always). A PR takes them only from its
 #                                           OS-specific paths (`also` below); a release takes all
 #   build:<artifact>                        the change is in cozy, tensorfs, runtime or package: the candidate set
-#                                           (TensorD, TensorFS, Runtime) is built, the change at its commit and the rest at master
+#                                           (Engine, TensorFS, Runtime) is built, the change at its commit and the rest at master
 #   everything                              every suite and package, on Linux
 #   release                                 everything on every OS (the release's `--tokens release`)
 #
@@ -55,7 +55,7 @@ rules = [
 paths = [
   "crates/platform/**", "crates/cli/src/update.rs", "crates/cli/src/daemon.rs", "crates/cli/src/doctor.rs",
   "crates/cli/src/calcifer_client.rs", "crates/cli/src/completion.rs", "crates/calcifer/src/serve.rs",
-  "crates/tensord/src/machine/binary.rs", "crates/tensord/src/machine/update.rs",
+  "crates/engine/src/machine/binary.rs", "crates/engine/src/machine/update.rs",
   "dist-workspace.toml", "scripts/patch-installers.sh", ".github/workflows/cozy-*.yaml",
   "e2e/lib.sh", "e2e/cli/**", "e2e/candidates/**",
   "**/*windows*", "**/*macos*", "**/*darwin*",
@@ -63,10 +63,10 @@ paths = [
 select = ["os:macos", "os:windows"]
 
 # Whether every published package still installs and imports, and a real model's forward pass, are the Runtime's and
-# the packages' questions, and of the crates that install, load and run them; a crate TensorD only depends on
+# the packages' questions, and of the crates that install, load and run them; a crate Engine only depends on
 # (api, platform) is not.
 [[cozy-creator.also]]
-paths = ["crates/tensord/**", "crates/executor-api/**", "crates/tensorfs/**", "crates/tensorfs-cuda/**", "crates/tensorfs-py/**", "crates/varena/**"]
+paths = ["crates/engine/**", "crates/machine-daemon/**", "crates/executor-api/**", "crates/tensorfs/**", "crates/tensorfs-cuda/**", "crates/tensorfs-py/**", "crates/varena/**"]
 select = ["imports", "model", "cpu"]
 
 # Model-execution checks follow the controller paths that describe, bind and dispatch models.
@@ -76,7 +76,7 @@ paths = ["crates/cli/src/run/**", "crates/calcifer/src/local_code.rs", "crates/c
 select = ["cpu"]
 
 # A crate's own change selects its tokens here, and also the tokens of every crate that depends on
-# it (Cargo.toml dependency tables, transitively): changing `platform` selects what `tensord` does.
+# it (Cargo.toml dependency tables, transitively): changing `platform` selects what `engine` does.
 [cozy-creator.crates]
 cozy = ["cli", "build:cozy"]
 cli = ["cli", "gpu", "pkg:sdxl", "build:cozy"]
@@ -84,7 +84,8 @@ calcifer = ["cli", "gpu", "pkg:sdxl", "build:cozy"]
 api = ["cli", "cpu", "gpu", "pkg:sdxl", "build:cozy"]
 platform = ["cli", "os:macos", "os:windows", "build:cozy"]
 executor-api = ["cli", "build:cozy"]
-tensord = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
+engine = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
+machine-daemon = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
 tensorfs = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
 tensorfs-cuda = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:tensorfs"]
 varena = ["cli", "gpu", "gpu-datacenter", "varena", "pkg:*", "build:cozy"]
@@ -154,52 +155,52 @@ web-media = ["web/app/src/api/transport.ts", "web/app/src/canvas/Media.tsx", "we
   "web/app/src/canvas/TakeProgress.tsx", "web/app/src/canvas/board/Media.ts", "web/app/src/canvas/timeline/Preview.ts", "crates/calcifer/src/files.rs",
   "crates/calcifer/src/outputs.rs", "crates/calcifer/src/project/thumbs.rs", "e2e/cli/web.sh", "e2e/cli/web/pieces.spec.js"]
 runs = ["crates/cli/src/run/**", "crates/calcifer/src/runs/**", "crates/calcifer/src/stages.rs", "crates/calcifer/src/previews.rs",
-  "crates/calcifer/src/reports.rs", "crates/calcifer/src/play.rs", "crates/tensord/src/gpu_service.rs", "crates/tensord/src/execution.rs",
-  "crates/tensord/src/seam.rs", "crates/tensord/src/access.rs", "crates/executor-api/**", "crates/tensorfs/**", "crates/tensorfs-cuda/**", "crates/varena*/**",
+  "crates/calcifer/src/reports.rs", "crates/calcifer/src/play.rs", "crates/engine/src/gpu_service.rs", "crates/engine/src/execution.rs",
+  "crates/engine/src/seam.rs", "crates/engine/src/access.rs", "crates/executor-api/**", "crates/tensorfs/**", "crates/tensorfs-cuda/**", "crates/varena*/**",
   "web/app/src/panels/runs/stages.json", "e2e/cli/previews.sh", "e2e/cli/reports.sh", "e2e/cli/llm.sh", "e2e/cli/control.sh",
   "e2e/cli/stages.py", "e2e/cli/sampler/**"]
-executors = ["crates/tensord/src/machine/**", "crates/tensord/src/gpu_service.rs", "crates/tensord/src/process.rs",
-  "crates/tensord/src/stop.rs", "crates/calcifer/src/machines.rs", "crates/calcifer/src/machine_client.rs",
+executors = ["crates/engine/src/machine/**", "crates/engine/src/gpu_service.rs", "crates/engine/src/process.rs",
+  "crates/engine/src/stop.rs", "crates/calcifer/src/machines.rs", "crates/calcifer/src/machine_client.rs",
   "crates/calcifer/src/update.rs", "crates/cli/src/update.rs", "e2e/cli/lifetime.sh", "e2e/cli/released.sh", "e2e/cli/installed.sh"]
 local-code = ["crates/calcifer/src/local_code*", "crates/calcifer/src/local_code/**", "crates/calcifer/src/checkout.rs",
-  "crates/calcifer/src/rc.rs", "crates/calcifer/src/floor*", "crates/tensord/src/local_source.rs", "crates/tensord/src/trees.rs",
-  "crates/tensord/src/published*", "crates/tensord/src/calls.rs", "crates/tensord/src/child_launcher.rs",
+  "crates/calcifer/src/rc.rs", "crates/calcifer/src/floor*", "crates/engine/src/local_source.rs", "crates/engine/src/trees.rs",
+  "crates/engine/src/published*", "crates/engine/src/calls.rs", "crates/engine/src/child_launcher.rs",
   "crates/calcifer/src/rentals.rs", "crates/calcifer/src/store.rs", "e2e/cli/source.sh", "e2e/cli/rental.sh", "e2e/cli/relay/**",
   "e2e/cli/returned-media/**"]
-ondemand = ["crates/tensord/src/ahead.rs", "crates/tensord/src/runs*", "crates/tensord/src/runs/**", "crates/tensord/src/line.rs",
-  "crates/tensord/src/queue.rs", "crates/tensord/src/held_models.rs", "crates/tensorfs/src/fetch/**", "crates/needs/**",
+ondemand = ["crates/engine/src/ahead.rs", "crates/engine/src/runs*", "crates/engine/src/runs/**", "crates/engine/src/line.rs",
+  "crates/engine/src/queue.rs", "crates/engine/src/held_models.rs", "crates/tensorfs/src/fetch/**", "crates/needs/**",
   "e2e/cli/ondemand.sh", "e2e/cli/slow_proxy.py"]
-ondemand-share = ["crates/tensorfs/src/fetch/**", "crates/tensord/src/machine/uv.rs", "crates/tensord/src/machine/pypi.rs",
-  "crates/tensord/src/machine/speed.rs", "crates/tensord/src/machine/hub.rs", "crates/tensord/src/machine/lifecycle.rs",
+ondemand-share = ["crates/tensorfs/src/fetch/**", "crates/engine/src/machine/uv.rs", "crates/engine/src/machine/pypi.rs",
+  "crates/engine/src/machine/speed.rs", "crates/engine/src/machine/hub.rs", "crates/engine/src/machine/lifecycle.rs",
   "e2e/cli/ondemand.sh", "e2e/cli/slow_proxy.py", "e2e/cli/rentalself.sh", "e2e/cli/rentalself/**"]
-ondemand-enhancers = ["crates/needs/**", "crates/tensord/src/ahead.rs", "crates/tensord/src/held_models.rs", "e2e/cli/ondemand.sh"]
+ondemand-enhancers = ["crates/needs/**", "crates/engine/src/ahead.rs", "crates/engine/src/held_models.rs", "e2e/cli/ondemand.sh"]
 plan = ["crates/calcifer/src/plan.rs", "crates/calcifer/src/placement.rs", "crates/calcifer/src/eta.rs", "crates/calcifer/src/took.rs",
-  "crates/calcifer/src/machines.rs", "crates/tensord/src/estimate.rs", "e2e/cli/plan.sh", "e2e/cli/plan.py", "e2e/cli/machineset.sh"]
-queue = ["crates/calcifer/src/placement.rs", "crates/calcifer/src/machines.rs", "crates/tensord/src/estimate.rs", "e2e/cli/plan.sh",
+  "crates/calcifer/src/machines.rs", "crates/engine/src/estimate.rs", "e2e/cli/plan.sh", "e2e/cli/plan.py", "e2e/cli/machineset.sh"]
+queue = ["crates/calcifer/src/placement.rs", "crates/calcifer/src/machines.rs", "crates/engine/src/estimate.rs", "e2e/cli/plan.sh",
   "e2e/cli/fakemachine.py", "crates/api/src/estimate.rs", "crates/calcifer/src/plan.rs", "crates/calcifer/src/project/fit.rs"]
 prefetch = ["crates/calcifer/src/prefetch.rs", "crates/calcifer/src/project/guess.rs", "crates/calcifer/src/plan.rs",
-  "crates/calcifer/src/placement.rs", "crates/api/src/estimate.rs", "crates/tensord/src/ahead.rs", "crates/tensord/src/origin/mod.rs", "e2e/cli/prefetch.sh",
+  "crates/calcifer/src/placement.rs", "crates/api/src/estimate.rs", "crates/engine/src/ahead.rs", "crates/engine/src/origin/mod.rs", "e2e/cli/prefetch.sh",
   "e2e/cli/project/gpuless/**"]
-estimate = ["crates/needs/**", "crates/api/src/estimate.rs", "crates/calcifer/src/placement.rs", "crates/tensord/src/runs.rs", "e2e/cli/estimate.sh",
+estimate = ["crates/needs/**", "crates/api/src/estimate.rs", "crates/calcifer/src/placement.rs", "crates/engine/src/runs.rs", "e2e/cli/estimate.sh",
   "e2e/cli/estimate/**", "crates/calcifer/src/eta.rs", "crates/calcifer/src/project/fit.rs"]
 coming = ["crates/calcifer/src/coming.rs", "crates/calcifer/src/plan.rs", "crates/calcifer/src/rentals.rs", "e2e/cli/coming.sh"]
 disk-room = ["crates/calcifer/src/placement.rs", "crates/calcifer/src/plan.rs", "crates/calcifer/src/project/mod.rs",
-  "crates/calcifer/src/runs/mod.rs", "crates/tensord/src/reclaim.rs", "crates/tensord/src/api/machine_status.rs",
+  "crates/calcifer/src/runs/mod.rs", "crates/engine/src/reclaim.rs", "crates/engine/src/api/machine_status.rs",
   "crates/cli/src/run/follow.rs", "web/app/src/canvas/RunFace.tsx", "e2e/cli/disk.sh", "e2e/cli/machineset.sh", "e2e/cli/web/room.js"]
-lines = ["crates/tensord/src/line.rs", "crates/tensord/src/queue.rs", "crates/tensord/src/activity.rs", "e2e/cli/lines.sh"]
+lines = ["crates/engine/src/line.rs", "crates/engine/src/queue.rs", "crates/engine/src/activity.rs", "e2e/cli/lines.sh"]
 log-since = ["crates/platform/src/gzip.rs", "e2e/cli/since.sh"]
-answers = ["crates/tensord/src/execution.rs", "crates/tensord/src/api/machine_status.rs", "crates/tensord/src/runs/read.rs",
+answers = ["crates/engine/src/execution.rs", "crates/engine/src/api/machine_status.rs", "crates/engine/src/runs/read.rs",
   "e2e/cli/control.sh", "e2e/cli/slow-sync.c"]
-held-memo = ["crates/tensord/src/journal.rs", "crates/tensord/src/journal/**", "crates/tensord/src/objects.rs",
-  "crates/tensord/src/project_objects.rs", "crates/tensord/src/call_memo.rs", "e2e/cli/heldmemo.sh", "e2e/cli/project/counted.py"]
+held-memo = ["crates/engine/src/journal.rs", "crates/engine/src/journal/**", "crates/engine/src/objects.rs",
+  "crates/engine/src/project_objects.rs", "crates/engine/src/call_memo.rs", "e2e/cli/heldmemo.sh", "e2e/cli/project/counted.py"]
 slow = ["crates/calcifer/src/slow.rs", "crates/calcifer/src/store*", "crates/calcifer/src/store/**", "crates/calcifer/src/hub/**",
   "e2e/cli/slow.sh", "e2e/cli/statedb.sh"]
-typed-calls = ["crates/tensord/src/calls.rs", "crates/tensord/src/child_launcher.rs", "e2e/cli/typedcalls.sh", "e2e/cli/typed-calls/**"]
+typed-calls = ["crates/engine/src/calls.rs", "crates/engine/src/child_launcher.rs", "e2e/cli/typedcalls.sh", "e2e/cli/typed-calls/**"]
 dev-start = ["crates/calcifer/src/maintenance_source.rs", "crates/calcifer/src/update.rs", "scripts/dev-local.sh", "e2e/cli/devstart.sh"]
 hold-wins = ["crates/calcifer/src/rc.rs", "crates/calcifer/src/update.rs", "crates/calcifer/src/floor.rs",
-  "crates/tensord/src/machine/update.rs", "crates/tensord/src/api/machine_update.rs", "e2e/cli/holdwins.sh", "e2e/cli/uplink.py", "e2e/cli/rentalself/**"]
+  "crates/engine/src/machine/update.rs", "crates/engine/src/api/machine_update.rs", "e2e/cli/holdwins.sh", "e2e/cli/uplink.py", "e2e/cli/rentalself/**"]
 rc-moves = ["crates/calcifer/src/rc.rs", "crates/calcifer/src/update.rs", "crates/calcifer/src/lib.rs", "crates/calcifer/src/store.rs",
-  "crates/calcifer/src/floor.rs", "crates/tensord/src/machine/lifecycle.rs", "e2e/cli/rcmoves.sh", "e2e/cli/rcmoves/**", "e2e/cli/rentalself/**"]
+  "crates/calcifer/src/floor.rs", "crates/engine/src/machine/lifecycle.rs", "e2e/cli/rcmoves.sh", "e2e/cli/rcmoves/**", "e2e/cli/rentalself/**"]
 any-places = ["crates/calcifer/src/machines.rs", "crates/calcifer/src/placement.rs", "crates/calcifer/src/project/mod.rs",
   "crates/calcifer/src/local_code*", "crates/calcifer/src/hub/jobs.rs", "crates/calcifer/src/hub/packages.rs",
   "crates/calcifer/src/hub/weights.rs", "e2e/cli/anyplaces.sh", "e2e/cli/rcmoves.sh", "e2e/cli/rentalself/**"]
@@ -215,6 +216,6 @@ web-2d = ["web/**", "e2e/cli/web/**"]
 web-engines = ["web/**", "crates/project-mount/**", "crates/calcifer/src/project/vault*", "e2e/cli/web/**",
   "e2e/cli/install-browser-deps.sh"]
 # Suites judged the same way on an RC push (their jobs: `cpu`, `imports 1/2`).
-cpu = ["crates/tensord/**", "crates/executor-api/**", "crates/tensorfs/**", "crates/tensorfs-cuda/**", "crates/tensorfs-py/**", "crates/varena*/**",
+cpu = ["crates/engine/**", "crates/executor-api/**", "crates/tensorfs/**", "crates/tensorfs-cuda/**", "crates/tensorfs-py/**", "crates/varena*/**",
   "crates/calcifer/src/local_code*", "crates/calcifer/src/runs/bind.rs", "crates/calcifer/src/toolbox.rs", "e2e/cpu/**"]
-imports = ["crates/tensord/src/machine/**", "crates/tensord/src/published*", "crates/tensorfs-py/**", "e2e/imports/**"]
+imports = ["crates/engine/src/machine/**", "crates/engine/src/published*", "crates/tensorfs-py/**", "e2e/imports/**"]

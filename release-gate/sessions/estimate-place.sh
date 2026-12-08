@@ -15,7 +15,7 @@ TREE=$(param tree pk) NEED=$(param need_s 1500)
 SHOT=$(param shot '{"summary": "A lighthouse on a cliff at dusk.", "beats": [{"duration": 15, "description": "Waves break below the lighthouse as its lamp turns."}]}')
 logs() {
   cozy machine logs local calcifer --lines 20000 > "$OUT/calcifer.log" 2>&1
-  [ -z "$NAME" ] || cozy machine logs "$NAME" tensord --since 2h -n 0 > "$OUT/tensord-pod.log" 2>&1
+  [ -z "$NAME" ] || cozy machine logs "$NAME" engine --since 2h -n 0 > "$OUT/engine-pod.log" 2>&1
 }
 fail() { logs; say "FAIL: $*"; RC=1; exit 1; }
 FAILS=0

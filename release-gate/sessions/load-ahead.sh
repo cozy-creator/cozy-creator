@@ -3,8 +3,8 @@
 # `loaded` in its Status; the box's render then takes the executor the load left, and its run's own report has no executor start,
 # construction or loading stage and reads nothing from the store in its first step, beside a cold call of the same function on the
 # same machine. Then a load is made to yield: the executors ended, the box's request loads again, and a different call (SDXL) sent
-# while it loads goes at once; TensorD's log says how long the GPU took to come back. The idle clock is read before and after a
-# load: a load never moves it. Each arm starts with TensorD restarted (`cozy machine update --mode dedicated`, the mode it has: no
+# while it loads goes at once; Engine's log says how long the GPU took to come back. The idle clock is read before and after a
+# load: a load never moves it. Each arm starts with Engine restarted (`cozy machine update --mode dedicated`, the mode it has: no
 # verb ends an executor alone), which ends every executor; its disk stays, and Calcifer sends its lists again to the service that
 # started. params:
 #   tool       the box's tool and the function the cold call runs (default qwen-image-2/image)
@@ -12,7 +12,7 @@
 #              each one the request's rules say it reads, and its first step builds nothing (cl-1123 C)
 #   tree       a packages_refs checkout whose qwen-image-2 runs, its rules with it (`-f packages_refs=pk=<ref>`, tree pk): this computer
 #              a dev home, its first-party packages from the checkout, as needs-ahead's is ("": the Hub's release)
-#   update     `cozy machine update` flags for the pod beside its TensorD: a dev build's Runtime and TensorFS, each
+#   update     `cozy machine update` flags for the pod beside its engine: a dev build's Runtime and TensorFS, each
 #              `artifact:<run id>:<artifact>[:<repo>]`, fetched before renting ([]: its image's)
 #   yield      false: no SDXL arm (default true)
 #   other      the call that takes the GPU during a load (default sdxl/generate)
@@ -52,23 +52,23 @@ if [ -n "$TREE" ]; then
 fi
 quote "$(param need_s 3600)"
 rent
-step tensord machine update "$NAME" --tensord "$(command -v cozy)" "${UPDATE[@]}" -y || fail "the pod refused the session's software"
+step engine machine update "$NAME" --engine "$(command -v cozy)" "${UPDATE[@]}" -y || fail "the pod refused the session's software"
 WANT=$(cozy --version | awk '{print $2}')
 read -r WANT_RT WANT_FS < <(cozy machine show "$NAME" --json | jq -r '"\(.status.runtime // "") \(.status.tensorfs // "")"')
-# ours <step>: the pod runs the session's TensorD, Runtime and TensorFS before <step> (versions.txt); one moved off them is updated
-# again, three times at most (A/B's rentals were moved back to the open RC's TensorD mid-session).
+# ours <step>: the pod runs the session's Engine, Runtime and TensorFS before <step> (versions.txt); one moved off them is updated
+# again, three times at most (A/B's rentals were moved back to the open RC's Engine mid-session).
 ours() {
   local v t
   for t in 1 2 3; do
     v=$(cozy machine show "$NAME" --json 2> /dev/null | jq -r '"\(.status.version // "") \(.status.runtime // "") \(.status.tensorfs // "")"')
     [ "$v" != "$WANT $WANT_RT $WANT_FS" ] || { echo "$(date -u +%T) $1 $v" >> "$OUT/versions.txt"; return 0; }
     say "$1: the pod runs ${v:-?}, not the session's $WANT $WANT_RT $WANT_FS (try $t): updated again"
-    step "update-$1-$t" machine update "$NAME" --tensord "$(command -v cozy)" "${UPDATE[@]}" -y
+    step "update-$1-$t" machine update "$NAME" --engine "$(command -v cozy)" "${UPDATE[@]}" -y
   done
   fail "$1: the pod kept moving off the session's software (${v:-?})"
 }
 ours start
-say "pod TensorD $WANT, Runtime $WANT_RT, TensorFS $WANT_FS"
+say "pod Engine $WANT, Runtime $WANT_RT, TensorFS $WANT_FS"
 
 # The pod's Status as Calcifer relays it, each second: each predicted request's readiness and the idle clock.
 ( while :; do
@@ -78,9 +78,9 @@ say "pod TensorD $WANT, Runtime $WANT_RT, TensorFS $WANT_FS"
   done ) & BG=$!
 # stage: the newest readiness stage the pod says for any predicted request ("" for none).
 stage() { tail -1 "$OUT/status.ndjson" | jq -r '[.status.ahead[]? | .readiness.stage // empty] | first // ""'; }
-# collect: the pod's TensorD log and this runner's Calcifer's, since the session began.
+# collect: the pod's Engine log and this runner's Calcifer's, since the session began.
 collect() {
-  cozy machine logs "$NAME" --lines 0 --since "$(( ($(date +%s) - BEGAN) / 60 + 2 ))m" > "$OUT/tensord.log" 2>&1 || say "the pod's TensorD log wasn't read"
+  cozy machine logs "$NAME" --lines 0 --since "$(( ($(date +%s) - BEGAN) / 60 + 2 ))m" > "$OUT/engine.log" 2>&1 || say "the pod's Engine log wasn't read"
   cozy machine logs local calcifer --lines 20000 > "$OUT/calcifer.log" 2>&1 || true
 }
 # until_stage <stage> <seconds>: the pod says it, else fail.
@@ -92,7 +92,7 @@ until_stage() {
   done
   say "a predicted request is $1 ($t s)"
 }
-# unload <name>: TensorD restarted, every executor with it; its disk stays.
+# unload <name>: Engine restarted, every executor with it; its disk stays.
 unload() {
   step "restart-$1" machine update "$NAME" --mode dedicated -y || fail "the restart: $(tail -c 300 "$OUT/restart-$1.txt")"
   [ "$(cozy machine show "$NAME" --json | jq -r .status.phase)" = ready ] || fail "$NAME isn't ready after its restart"
@@ -140,7 +140,7 @@ report predicted "$WARM"
 
 ARMS="cold predicted" SENT=$(date +%s%3N)
 if [ "$YIELD" = true ]; then
-  # The yield: SDXL's weights onto the pod, then TensorD restarted. Calcifer sends the box's request to the service that started,
+  # The yield: SDXL's weights onto the pod, then Engine restarted. Calcifer sends the box's request to the service that started,
   # which plans it again and loads it (the GPU is idle); while it does, SDXL is sent.
   ours other-fetch
   step other-fetch run "$OTHER" --on "$NAME" prompt="a brass compass on a walnut desk" seed:=4 || fail "the other call's fetch"
@@ -159,7 +159,7 @@ kill $BG 2> /dev/null; BG=''
 
 collect
 sed 's/^/version before /' "$OUT/versions.txt" >> "$R"
-grep -aE "load ahead|queue: goes after|queue: waiting for a free GPU|takes what it made ready" "$OUT/tensord.log" |
+grep -aE "load ahead|queue: goes after|queue: waiting for a free GPU|takes what it made ready" "$OUT/engine.log" |
   cut -c1-300 | tee -a "$R" > "$OUT/load-ahead.log"
 # The two waits a wake could stall (cl-1185): a load's end to the run it hands its executor to, and a call that waits for the GPU a
 # load holds to its start.

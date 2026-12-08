@@ -1,5 +1,5 @@
 //! `~/.cozy/config.toml`, loaded once per process and shared by the CLI,
-//! Calcifer and the machine (TensorD). Sources, each over the last: the file, the environment
+//! Calcifer and the machine (Engine). Sources, each over the last: the file, the environment
 //! (credentials and locations only: two model-source tokens, the Hub and where releases come
 //! from, and a pod's machine contract). The home is always `<user home>/.cozy`. A key this
 //! build does not read is named once and ignored, so a file another version wrote never disables
@@ -96,7 +96,7 @@ pub struct CalciferConfig {
     pub report_seconds: Option<u32>,
 }
 
-/// `[machine]`: this computer's machine (TensorD, `cozy machine serve`), which judges these. A
+/// `[machine]`: this computer's machine (Engine, `cozy machine serve`), which judges these. A
 /// pod's launcher gives the same settings through the environment ([`ENV`]).
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -167,7 +167,7 @@ impl MachineConfig {
     /// This computer's machine root: `root`, else a worker image's `/` once a machine booted
     /// there (on a pod, a shell's `cozy` reaches the machine the image started, whatever its
     /// environment), else `~/.cozy/machine`. Its API's endpoint is
-    /// `<root>/var/lib/cozy/tensord/api-ready.json`.
+    /// `<root>/var/lib/cozy/engine/api-ready.json`.
     pub fn root(&self, home: &Home) -> PathBuf {
         self.root.clone().unwrap_or_else(|| match image_machine() {
             true => PathBuf::from("/"),

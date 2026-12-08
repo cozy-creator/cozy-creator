@@ -2,7 +2,7 @@
 # you can see all of your machines that you rented, and you can use all of them. There is no segregation on them. ... there is no
 # 'this is mine, I rented this on this computer' sort of designation. Remove all such logic."
 # Dispatches, each its own runner and Calcifer on the account:
-#   role=worker (rent): the cheapest pod; its TensorD becomes this session's cozy, and with `runtime` it is held by hand on that Runtime
+#   role=worker (rent): the cheapest pod; its engine becomes this session's cozy, and with `runtime` it is held by hand on that Runtime
 #     (`cozy machine update --runtime`, a hold kept in this computer's store); a cl1224 run steps on it, so the account's other
 #     computers can name it; then keepalives hold it idle for `hold_s`, and it ends.
 #   role=placer: another computer of the account, which rents nothing (its dispatch's cap only sets its deadline). It finds the
@@ -28,7 +28,7 @@ worker() {
   hold=$(param hold_s 720)
   quote $((hold + 900))
   rent
-  step update machine update "$NAME" --tensord "$(command -v cozy)" -y || fail "update"
+  step update machine update "$NAME" --engine "$(command -v cozy)" -y || fail "update"
   local runtime; runtime=$(param runtime)
   if [ -n "$runtime" ]; then
     step hold machine update "$NAME" --runtime "$runtime" -y || fail "hold on Runtime $runtime"

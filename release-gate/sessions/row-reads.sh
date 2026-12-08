@@ -45,7 +45,7 @@ pod() { timeout "${T:-120}" cozy machine ssh "$NAME" "$@"; }
 for i in $(seq 1 20); do pod true < /dev/null > /dev/null 2>&1 && break; [ "$i" = 20 ] && fail "no SSH into $NAME"; sleep 15; done
 T=60 pod "cat > /tmp/row-internals.py" < "$INTERNALS" || fail "internals.py to the pod"
 WANT=$(basename "$TF" | cut -d- -f2) PY=
-step update machine update "$NAME" --tensord "$(command -v cozy)" --runtime "$RT" --tensorfs "$TF" -y || fail "the update"
+step update machine update "$NAME" --engine "$(command -v cozy)" --runtime "$RT" --tensorfs "$TF" -y || fail "the update"
 say "pod: $(cozy machine show "$NAME" --json | jq -r '"cozy \(.status.version) · Runtime \(.status.runtime) · TensorFS \(.status.tensorfs) · GPU 0 \(.status.gpus[0].name)"')"
 SEED=$(date +%s) k=0
 for r in "${REFS[@]}"; do
@@ -74,7 +74,7 @@ for r in "${REFS[@]}"; do
   [ "$(jq -r .failed "$OUT/$label.report.json")" = false ] || RC=1
   # TensorFS's half, on the checkpoint that run read, in the machine's store the run named.
   home=$(jq -r '.tensorfs_home // empty' "$OUT/$label.report.json") id=$(jq -r .checkpoint "$OUT/$label.report.json")
-  [ -n "$PY" ] || PY=$(T=60 pod "ls -t /var/lib/cozy/tensord/generations/*/env/bin/python | head -1" < /dev/null 2> /dev/null | tail -1)
+  [ -n "$PY" ] || PY=$(T=60 pod "ls -t /var/lib/cozy/engine/generations/*/env/bin/python | head -1" < /dev/null 2> /dev/null | tail -1)
   if [ -z "$home" ] || [[ $PY != /var/lib/cozy/* ]]; then
     say "FAIL $label internals: no store (TENSORFS_HOME '$home') or executor environment ('$PY')"; RC=1; continue
   fi

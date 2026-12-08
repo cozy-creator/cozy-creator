@@ -4,7 +4,7 @@
 # Paul 11-15: "fix known problems now". The coordinator 11-17: the same bookkeeping serves every model with many blocks, so
 # SDXL runs beside it as the non-LLM twin.
 # The first arm's Qwen3.6 run downloads the weights (`<arm>-first`). Then per arm, in order on the one pod (its Runtime and
-# TensorFS by `cozy machine update`, which restarts its TensorD):
+# TensorFS by `cozy machine update`, which restarts its engine):
 #   cold   Qwen3.6's `write` (the packages checkout's) on a photo, greedy, a new executor, its weights out of the page cache
 #   warm   the same on a new executor (the package uninstalled first), its weights in the page cache
 #   hot    the same executor again
@@ -133,7 +133,7 @@ ceiling() {
 
 k=0
 for a in "${names[@]}"; do
-  step "update-$a" machine update "$NAME" --tensord "$(command -v cozy)" --runtime "${RT[$a]}" --tensorfs "${TF[$a]}" -y || fail "$a: the update"
+  step "update-$a" machine update "$NAME" --engine "$(command -v cozy)" --runtime "${RT[$a]}" --tensorfs "${TF[$a]}" -y || fail "$a: the update"
   say "$a: $(cozy machine show "$NAME" --json | jq -r '"cozy \(.status.version) · Runtime \(.status.runtime) · TensorFS \(.status.tensorfs) · GPU 0 \(.status.gpus[0].name)"')"
   if [ "$a" = "${names[0]}" ]; then
     write "$a-first"  # the download, and the executor environment the ceiling is measured from

@@ -4,7 +4,7 @@
 # ahead of time is fine. What really matters is that we can trust the remote machine as safe"): in an encrypted project, a box's input
 # files and the project's own code are carried ahead to the rental its render would go to, behind every run's carry; its render finds
 # them there and sends nothing more.
-# Qwen Image 2 from a packages checkout (a dev home), every step through this runner's cozy and its Calcifer, on the session's TensorD;
+# Qwen Image 2 from a packages checkout (a dev home), every step through this runner's cozy and its Calcifer, on the session's Engine;
 # evidence is the machine's own log and records.
 # 0. An encrypted project (`cozy new`, its passphrase from a file), unlocked with no idle lock. `photo`, `wide` and `third`, pictures
 #    of noise (2048, 4096 and 1920 pixels square, so each goes in ranges), imported into it; its own code (e2e/cli/project/boxed,
@@ -20,8 +20,8 @@
 #    from … there"); the machine lands third's picture in the render and wide's whole once, and the runner sends about their sizes.
 # 4. photo and wide rendered: each reused its picture there ("reused … already on"), the machine landed none of its picture while it
 #    was sent, and it adopted its item.
-# 5. yield (load-ahead.sh's): `other`'s weights fetched by one call, TensorD restarted, and `other` sent while a predicted request is
-#    `loading`: TensorD's log says how long the call waited for the GPU. Said, not judged; skipped when the cap leaves too little.
+# 5. yield (load-ahead.sh's): `other`'s weights fetched by one call, Engine restarted, and `other` sent while a predicted request is
+#    `loading`: Engine's log says how long the call waited for the GPU. Said, not judged; skipped when the cap leaves too little.
 # params:
 #   tree    the packages_refs checkout whose qwen-image-2 runs (`-f packages_refs=pk=<packages ref>`, tree pk)
 #   need_s  the seconds the cap must buy (default 2400)
@@ -31,7 +31,7 @@
 . "$(dirname "$0")/lib.sh"
 fail() {
   [ -z "${DEV:-}" ] || sudo tc qdisc del dev "$DEV" root 2> /dev/null || true
-  [ -z "${NAME:-}" ] || cozy machine logs "$NAME" --since 2h -n 0 > "$OUT/tensord-$NAME.log" 2>&1
+  [ -z "${NAME:-}" ] || cozy machine logs "$NAME" --since 2h -n 0 > "$OUT/engine-$NAME.log" 2>&1
   calcifer_log
   say "FAIL: $*"; RC=1; exit 1
 }
@@ -103,11 +103,11 @@ record() {
 }
 row() { run_page board | jq -c --arg n "$1" '[.ahead[]? | select((.names // []) | index($n))] | max_by(.run) // empty' 2> /dev/null; }
 version() { cozy --json machine show "$NAME" 2> /dev/null | jq -r '.status.version // empty'; }
-# set_of: what $NAME says it runs: its TensorD, Runtime and TensorFS.
+# set_of: what $NAME says it runs: its engine, Runtime and TensorFS.
 set_of() { cozy --json machine show "$NAME" 2> /dev/null | jq -r '"\(.status.version // "") \(.status.runtime // "") \(.status.tensorfs // "")"'; }
 RC_SET='' WANT_RT='' WANT_FS=''
 # ours: $NAME on the open RC's whole set, its Runtime, TensorFS and cozy together (a Runtime of the RC's on another TensorFS fails every
-# run: cr-317), then this cozy as its TensorD. One not on that set fails here, before any step.
+# run: cr-317), then this cozy as its engine. One not on that set fails here, before any step.
 ours() {
   local tries=0 runs rc=''
   for _ in 1 2 3; do
@@ -125,36 +125,36 @@ ours() {
   read -r _ WANT_RT WANT_FS <<< "$(set_of)"
   [ -n "$WANT_RT" ] && [ -n "$WANT_FS" ] || fail "$NAME doesn't say its Runtime and TensorFS"
   while runs=$(version); [ "$runs" != "$V" ]; do
-    [ "$tries" -lt 3 ] || fail "$NAME doesn't keep the session's TensorD $V: it runs ${runs:-nothing it says}"
-    step tensord machine update "$NAME" --tensord "$(command -v cozy)" -y || fail "$NAME refused the session's TensorD"
+    [ "$tries" -lt 3 ] || fail "$NAME doesn't keep the session's Engine $V: it runs ${runs:-nothing it says}"
+    step engine machine update "$NAME" --engine "$(command -v cozy)" -y || fail "$NAME refused the session's Engine"
     sleep 30; tries=$((tries + 1))
   done
-  [ "$(set_of)" = "$V $WANT_RT $WANT_FS" ] || fail "$NAME runs $(set_of) with the session's TensorD, not $V $WANT_RT $WANT_FS"
-  say "$NAME runs the open RC's set ($RC_SET) under the session's TensorD: TensorD $V, Runtime $WANT_RT, TensorFS $WANT_FS"
+  [ "$(set_of)" = "$V $WANT_RT $WANT_FS" ] || fail "$NAME runs $(set_of) with the session's Engine, not $V $WANT_RT $WANT_FS"
+  say "$NAME runs the open RC's set ($RC_SET) under the session's Engine: Engine $V, Runtime $WANT_RT, TensorFS $WANT_FS"
 }
-# kept <step>: before <step>, $NAME runs the Runtime and TensorFS it took from the RC and the session's TensorD (versions.txt). A
-# TensorD moved off the session's is put back; a Runtime or TensorFS that moved is no set this session took: said, and 2 returned.
+# kept <step>: before <step>, $NAME runs the Runtime and TensorFS it took from the RC and the session's Engine (versions.txt). A
+# Engine moved off the session's is put back; a Runtime or TensorFS that moved is no set this session took: said, and 2 returned.
 kept() {
-  local now='' tensord runtime tensorfs
+  local now='' engine runtime tensorfs
   for _ in $(seq 20); do now=$(set_of); [ -z "${now// /}" ] || break; sleep 1; done
-  read -r tensord runtime tensorfs <<< "$now"
+  read -r engine runtime tensorfs <<< "$now"
   if [ "$runtime $tensorfs" != "$WANT_RT $WANT_FS" ]; then
     say "$1: $NAME runs Runtime ${runtime:-?} and TensorFS ${tensorfs:-?}, not the $WANT_RT and $WANT_FS it took from the RC"
     return 2
   fi
-  if [ "$tensord" != "$V" ]; then
-    say "$1: $NAME runs TensorD ${tensord:-?}, not the session's $V: updated again"
-    step "tensord-$1" machine update "$NAME" --tensord "$(command -v cozy)" -y || return 1
+  if [ "$engine" != "$V" ]; then
+    say "$1: $NAME runs Engine ${engine:-?}, not the session's $V: updated again"
+    step "engine-$1" machine update "$NAME" --engine "$(command -v cozy)" -y || return 1
     sleep 30
     [ "$(set_of)" = "$V $WANT_RT $WANT_FS" ] || return 1
   fi
-  echo "$(date -u +%T) $1: TensorD $V, Runtime $WANT_RT, TensorFS $WANT_FS" >> "$OUT/versions.txt"
+  echo "$(date -u +%T) $1: Engine $V, Runtime $WANT_RT, TensorFS $WANT_FS" >> "$OUT/versions.txt"
 }
 # set_fault: the session ends if $NAME's log shows a Runtime calling a TensorFS it doesn't go with (cr-317).
 set_fault() {
   logs
-  ! grep -aq "Device.region() takes" "$OUT/tensord-$NAME.log" ||
-    fail "$NAME's Runtime $WANT_RT and TensorFS $WANT_FS don't go together: $(grep -a -m1 "Device.region() takes" "$OUT/tensord-$NAME.log" | cut -c1-300)"
+  ! grep -aq "Device.region() takes" "$OUT/engine-$NAME.log" ||
+    fail "$NAME's Runtime $WANT_RT and TensorFS $WANT_FS don't go together: $(grep -a -m1 "Device.region() takes" "$OUT/engine-$NAME.log" | cut -c1-300)"
 }
 PAGE=''
 # unshown: the page closed, and the project's guesses with it.
@@ -175,12 +175,12 @@ page() {
     "http://$addr/v1/events/$stream" > "$OUT/show.json" 2>&1 || fail "the page couldn't show the project: $(tail -c 300 "$OUT/show.json")"
 }
 logs() {
-  cozy machine logs "$NAME" --since 2h -n 0 > "$OUT/tensord-$NAME.log" 2>&1 || true
+  cozy machine logs "$NAME" --since 2h -n 0 > "$OUT/engine-$NAME.log" 2>&1 || true
   calcifer_log || true
 }
-# landed <digest> [from ms] [to ms]: the times (Unix ms, the pod's clock) TensorD's log says <digest> landed whole in parts.
+# landed <digest> [from ms] [to ms]: the times (Unix ms, the pod's clock) Engine's log says <digest> landed whole in parts.
 landed() {
-  python3 -I - "$OUT/tensord-$NAME.log" "$1" "${2:-0}" "${3:-99999999999999}" <<'PY'
+  python3 -I - "$OUT/engine-$NAME.log" "$1" "${2:-0}" "${3:-99999999999999}" <<'PY'
 import datetime, sys
 log, digest, since, until = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 for line in open(log, errors="replace"):
@@ -209,8 +209,8 @@ for line in open(log, errors="replace"):
         print(stamp[11:23], (line.split(" ", 1)[1] if len(sys.argv) > 5 else line[line.index(text):]).strip()[:220])
 PY
 }
-# objects <from ms> [to ms]: what TensorD's log says landed on $NAME in that time: each `objects:` line.
-objects() { between "$OUT/tensord-$NAME.log" "$1" "${2:-99999999999999}" "objects: "; }
+# objects <from ms> [to ms]: what Engine's log says landed on $NAME in that time: each `objects:` line.
+objects() { between "$OUT/engine-$NAME.log" "$1" "${2:-99999999999999}" "objects: "; }
 # sample: $NAME's Status as Calcifer relays it, each second: each predicted request's stage (status.ndjson).
 sample() {
   ( while :; do
@@ -231,10 +231,10 @@ staged() {
   done
   return 1
 }
-# yielded <from ms>: since then, each call TensorD's log says waited for a free GPU and how long until it went, then what a load
+# yielded <from ms>: since then, each call Engine's log says waited for a free GPU and how long until it went, then what a load
 # ahead said of giving its GPU up.
 yielded() {
-  python3 -I - "$OUT/tensord-$NAME.log" "$1" <<'PY'
+  python3 -I - "$OUT/engine-$NAME.log" "$1" <<'PY'
 import datetime, sys
 since = int(sys.argv[2])
 def at(line):
@@ -263,13 +263,13 @@ edit() {
   run_page set "$1" --fields "$(jq -nc --arg w "$written The same scene at night, under a full moon." --argjson more "$more" '{instructions: $w, megapixels: 1} + $more')" \
     > "$OUT/$1-edit.json" 2>&1 || fail "$1's edit: $(tail -c 300 "$OUT/$1-edit.json")"
 }
-# carried <box> <digest> <s>: Calcifer says <box>'s guess carried its picture ahead to $NAME and TensorD that it landed, within <s>.
+# carried <box> <digest> <s>: Calcifer says <box>'s guess carried its picture ahead to $NAME and Engine that it landed, within <s>.
 carried() {
   local began=$SECONDS
   while [ $((SECONDS - began)) -lt "$3" ]; do
     logs
     if grep -q "$1's guess carried 1 files .* ahead to $NAME .*, an encrypted project's" "$OUT/calcifer.log" && [ -n "$(landed "$2")" ]; then
-      say "$1: $(grep -o "$1's guess carried 1 files .* ahead to $NAME .*" "$OUT/calcifer.log" | tail -1); TensorD: landed at $(landed "$2" | paste -sd, -) (Unix ms)"
+      say "$1: $(grep -o "$1's guess carried 1 files .* ahead to $NAME .*" "$OUT/calcifer.log" | tail -1); Engine: landed at $(landed "$2" | paste -sd, -) (Unix ms)"
       return 0
     fi
     sleep 2
@@ -277,8 +277,8 @@ carried() {
   fail "$1's picture wasn't carried ahead to $NAME in $3 s: $(grep -E "$1|goes ahead" "$OUT/calcifer.log" | tail -5)"
 }
 MISMATCH=() ADOPTED=''
-# adopted: what TensorD's log last said of a run naming a predicted request.
-adopted() { grep -E "run run-[0-9a-f]+ (is the request|names)" "$OUT/tensord-$NAME.log" | tail -1 | sed 's/.*INFO tensord::ahead: //'; }
+# adopted: what Engine's log last said of a run naming a predicted request.
+adopted() { grep -E "run run-[0-9a-f]+ (is the request|names)" "$OUT/engine-$NAME.log" | tail -1 | sed 's/.*INFO engine::ahead: //'; }
 # timed <box>: its run's number and times, from its record.
 timed() { jq -r '"run \(.number), \(.status): accepted to started \(.started_at_ms - .accepted_at_ms) ms, execution \(.execution_ms) ms"' "$OUT/$1-run.json" 2> /dev/null; }
 # rendered <box> <digest>: rendered on $NAME, it reused its picture there, the machine landed none of it while it was sent, and it
@@ -374,8 +374,8 @@ print(at - int(re.search(r"guessed on \S+ in (\d+) ms", line).group(1)) - 2000, 
   [[ $took == *"is the request"*"takes what it made ready"* ]] || MISMATCH+=("own's render didn't adopt its item: ${took:-it named none}")
   ADOPTED=$took
 }
-# yield_arm: step 5. $OTHER's weights onto $NAME by one call of it, then TensorD restarted and $OTHER sent while a predicted request
-# loads: how long it waited for the GPU, by TensorD's log. Said, never judged; three tries to meet a load.
+# yield_arm: step 5. $OTHER's weights onto $NAME by one call of it, then Engine restarted and $OTHER sent while a predicted request
+# loads: how long it waited for the GPU, by Engine's log. Said, never judged; three tries to meet a load.
 YIELDED=''
 yield_arm() {
   local began=$SECONDS try sent code
@@ -511,7 +511,7 @@ if [ "$YIELD" = true ]; then
   fi
 fi
 logs
-say "$NAME ends on TensorD, Runtime and TensorFS $(set_of); checked before each step:"
+say "$NAME ends on Engine, Runtime and TensorFS $(set_of); checked before each step:"
 sed 's/^/  /' "$OUT/versions.txt" | tee -a "$R"
 [ ${#MISMATCH[@]} = 0 ] || fail "what didn't match: ${MISMATCH[*]}"
 say "PASS: an encrypted project's own code and its pictures went ahead to the rental, behind a render's upload and each landing once; each render found what it reads there and adopted its item${YIELDED:+; $OTHER, sent while a load held the GPU: $YIELDED}"

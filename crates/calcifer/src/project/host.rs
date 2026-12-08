@@ -686,7 +686,7 @@ impl Installs {
     }
 
     /// Install `run`, which no job waits on, canceled: unless a run of its package that hasn't begun goes to its machine too, as it
-    /// waits there on this install (TensorD installs one package's code in turn), or a job came to wait on it meanwhile.
+    /// waits there on this install (Engine installs one package's code in turn), or a job came to wait on it meanwhile.
     fn end(&self, api: &Api, run: &RunId) {
         if wanted_elsewhere(api, run) {
             return;

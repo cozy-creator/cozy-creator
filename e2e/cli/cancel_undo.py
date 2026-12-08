@@ -106,8 +106,8 @@ def main() -> int:
 
     # The run's own record is in project.db, which this holds: its machine's journal says where it ended.
     run_id = json.loads(request(project_path(project, f"/runs/{run}")))["id"]
-    # One TensorD journal for every project's runs keeps a project run's id digested with its project (cl-984): its id
-    # and its attempts' (`<id>~<n>`), as TensorD keys them.
+    # One Engine journal for every project's runs keeps a project run's id digested with its project (cl-984): its id
+    # and its attempts' (`<id>~<n>`), as Engine keys them.
     project_id = json.loads(request(project_path(project, "/address")))["id"]
     keyed = ["p:" + hashlib.sha256(f"{project_id}\0{identity}".encode()).hexdigest()
              for identity in [run_id, *(f"{run_id}~{n}" for n in range(1, 21))]]

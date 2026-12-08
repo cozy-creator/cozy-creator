@@ -10,7 +10,7 @@
 #   need_s  the pod's time the quote asks for (default 2400)
 . "$(dirname "$0")/lib.sh"
 fail() {
-  [ -z "${NAME:-}" ] || cozy machine logs "$NAME" tensord --since 2h -n 0 > "$OUT/tensord-pod.log" 2>&1 || true
+  [ -z "${NAME:-}" ] || cozy machine logs "$NAME" engine --since 2h -n 0 > "$OUT/engine-pod.log" 2>&1 || true
   cozy machine logs local calcifer --lines 20000 > "$OUT/calcifer.log" 2>&1 || true
   say "FAIL: $*"; RC=1; exit 1
 }
@@ -44,7 +44,7 @@ rent
 in_project() { (cd "$RUN_PROJECT" && cozy "$@"); }
 in_project --json machine use "$NAME" > "$OUT/use.json" 2>&1 || fail "machine use $NAME: $(tail -c 300 "$OUT/use.json")"
 step rc machine update "$NAME" -y || fail "$NAME didn't move to the open RC's builds"
-step tensord machine update "$NAME" --tensord "$(command -v cozy)" -y || fail "$NAME refused the session's TensorD"
+step engine machine update "$NAME" --engine "$(command -v cozy)" -y || fail "$NAME refused the session's Engine"
 say "$NAME: $(cozy --json machine show "$NAME" | jq -c '{v: .status.version, runtime: .status.runtime, gpu: .status.gpus[0].name}')"
 python3 "$RUN_PAGE" show "$RUN_PROJECT" > "$OUT/show.json" 2> "$OUT/show.err" & BG="$BG $!"
 for _ in $(seq 100); do grep -q '"held"' "$OUT/show.json" 2> /dev/null && break; sleep 0.1; done

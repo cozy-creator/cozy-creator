@@ -7,7 +7,7 @@
 // (`waiting_on`) with no stage of its own (whichever job the environment's lock went to builds: a run, or a guess, cl-1104); the plain
 // project's page lists the install once, for its own run and the rest counted, its run's row a link to it and its box "Waiting for
 // install", leading there. Nothing of the encrypted project's (its box, its run's name or id) is in the install's listing, the CLI's
-// line or the plain project's page. Once both wait, the wheel is never asked for again: one build, as TensorD's install turns keep it
+// line or the plain project's page. Once both wait, the wheel is never asked for again: one build, as Engine's install turns keep it
 // (#3777, #3784). A later render, the package here, lists no install and waits on none. Screenshots of the canvas, the tab's list and
 // the drawer at 1440×900, paper and dark, are taken as soon as the plain project's install run waits, before anything is judged, so a
 // red run keeps them too.

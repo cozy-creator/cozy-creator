@@ -1,8 +1,8 @@
-//! The host asks for memory back (TensorD's host rule). One thread blocks in poll() with no
+//! The host asks for memory back (Engine's host rule). One thread blocks in poll() with no
 //! timeout on whatever this process may watch: a PSI trigger (`shared`: the system's `some`
 //! stall, anyone's; `dedicated`: this cgroup's `full`, else the system's `some`), inotify on the
 //! `memory.events` of each limited cgroup v2 on its path that it can watch (containers deny PSI
-//! triggers, not inotify), and a [`Nudge`]: TensorD's own events (a call begins, an executor
+//! triggers, not inotify), and a [`Nudge`]: Engine's own events (a call begins, an executor
 //! frame arrives), which are the only wakeups where the kernel allows none (cgroup v1 with PSI
 //! denied). A wakeup only says "look": an idle process ends only while the live budget is below
 //! what must stay free, so benign reclaim at a limit, which a pod counts 100k times, ends none.

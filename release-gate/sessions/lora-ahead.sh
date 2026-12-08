@@ -1,7 +1,7 @@
 # lora-ahead (cl-1318; Paul 11-19: "if you have to do a LoRA merge, do it as soon as possible, prior to receiving a request"): one
 # rental, one LoRA'd tool from a packages checkout (default H3's 15 s Turbo clip), a dev home whose first-party packages are that
 # checkout. Each arm (`arms`, in order) starts with the machine restarted, so no executor of an earlier one serves it:
-# - base: the open RC's Runtime, TensorFS and TensorD. A cold call merges the LoRA inline (`moved.bake`).
+# - base: the open RC's Runtime, TensorFS and Engine. A cold call merges the LoRA inline (`moved.bake`).
 # - cold: the candidate's, the derived state cleared. The same call and seed: its merge inline as before, its pages written to
 #   the OS's temporary storage (`tensorfs::derived`), the same output bytes.
 # - second: a later call reads the merged version from disk (read ahead, its fills `baked`), merging nothing.
@@ -13,8 +13,8 @@
 # Each arm's record (run-<arm>.json), the cache's bytes after it (disk.tsv), and the executors' merge lines (merge-<arm>.txt).
 # params: tree (a packages_refs name), tool (`<package>/<function>`), args (its call's arguments, a JSON list; each arm adds its
 #   seed), fields (its box's, a JSON object; the arm sets its seed), arms (default "base cold second ahead kill"), base and cand
-#   ({"runtime", "tensorfs"} wheel sources, lib.sh `wheel_from`; base's "tensord" a cozy-creator run id whose cozy-* artifact is
-#   the RC's TensorD; base only for a base arm), wait_s (how long the box may take to merge, default 1800), hold_gib (the
+#   ({"runtime", "tensorfs"} wheel sources, lib.sh `wheel_from`; base's "engine" a cozy-creator run id whose cozy-* artifact is
+#   the RC's Engine; base only for a base arm), wait_s (how long the box may take to merge, default 1800), hold_gib (the
 #   ahead arm: another program holds GPU 0 but this many GiB while the box is prepared, so its GPU can't hold it whole and
 #   it is built at level `ram`; let go before the render), need_s
 . "$(dirname "$0")/lib.sh"
@@ -35,15 +35,15 @@ for arm in $kinds; do
     declare "${arm^^}_${kind^^}=$f"
   done
 done
-BASE_TENSORD='' BASE_RUNTIME='' BASE_TENSORFS=''
+BASE_ENGINE='' BASE_RUNTIME='' BASE_TENSORFS=''
 if [[ " $ARMS " == *" base "* ]]; then
   mkdir -p "$OUT/base-cozy"
-  gh run download "$(param base '{}' | jq -r .tensord)" -R cozy-creator/cozy-creator -p 'cozy-*' -D "$OUT/base-cozy" > /dev/null 2>&1 ||
+  gh run download "$(param base '{}' | jq -r .engine)" -R cozy-creator/cozy-creator -p 'cozy-*' -D "$OUT/base-cozy" > /dev/null 2>&1 ||
     fail "no base cozy"
-  BASE_TENSORD=$(find "$OUT/base-cozy" -name cozy-linux-x86_64 | head -1); chmod +x "$BASE_TENSORD"
-  say "base: ${BASE_RUNTIME##*/} ${BASE_TENSORFS##*/} TensorD $("$BASE_TENSORD" --version)"
+  BASE_ENGINE=$(find "$OUT/base-cozy" -name cozy-linux-x86_64 | head -1); chmod +x "$BASE_ENGINE"
+  say "base: ${BASE_RUNTIME##*/} ${BASE_TENSORFS##*/} Engine $("$BASE_ENGINE" --version)"
 fi
-say "cand: ${CAND_RUNTIME##*/} ${CAND_TENSORFS##*/} TensorD $(cozy --version); $TOOL ${ARGS[*]}; arms $ARMS"
+say "cand: ${CAND_RUNTIME##*/} ${CAND_TENSORFS##*/} Engine $(cozy --version); $TOOL ${ARGS[*]}; arms $ARMS"
 # A dev home, its first-party packages from the checkout (load-ahead.sh), so the box's tool is the checkout's.
 cfg=$HOME/.cozy/config.toml
 mkdir -p "${cfg%/*}" && touch "$cfg" || fail "no $cfg"
@@ -64,9 +64,9 @@ pod() { timeout 600 cozy machine ssh "$NAME" -- "$1" < /dev/null 2> /dev/null | 
 SIDE=''
 builds() {
   [ "$SIDE" != "$2" ] || return 0
-  local tensord=$BASE_TENSORD runtime=$BASE_RUNTIME tensorfs=$BASE_TENSORFS
-  [ "$2" = base ] || { tensord=$(command -v cozy); runtime=$CAND_RUNTIME; tensorfs=$CAND_TENSORFS; }
-  step "update-$1" machine update "$NAME" --tensord "$tensord" --runtime "$runtime" --tensorfs "$tensorfs" -y || fail "$1: the update"
+  local engine=$BASE_ENGINE runtime=$BASE_RUNTIME tensorfs=$BASE_TENSORFS
+  [ "$2" = base ] || { engine=$(command -v cozy); runtime=$CAND_RUNTIME; tensorfs=$CAND_TENSORFS; }
+  step "update-$1" machine update "$NAME" --engine "$engine" --runtime "$runtime" --tensorfs "$tensorfs" -y || fail "$1: the update"
   say "$1: pod $(cozy machine show "$NAME" --json | jq -r '"cozy \(.status.version) Runtime \(.status.runtime) TensorFS \(.status.tensorfs)"')"
   SIDE=$2
 }
@@ -134,7 +134,7 @@ for arm in $ARMS; do
       done
       t=0; until grep -q '\[merge\] ahead' "$OUT/merge-ahead.txt" 2> /dev/null; do
         sleep 20; t=$((t + 20)); merges ahead; echo "$(date -u +%T) $(readiness)" >> "$OUT/readiness.txt"
-        [ "$t" -lt "$WAIT" ] || { cozy machine logs "$NAME" tensord --lines 0 > "$OUT/tensord.log" 2>&1; fail "no merge ahead within $WAIT s: $(tail -2 "$OUT/readiness.txt")"; }
+        [ "$t" -lt "$WAIT" ] || { cozy machine logs "$NAME" engine --lines 0 > "$OUT/engine.log" 2>&1; fail "no merge ahead within $WAIT s: $(tail -2 "$OUT/readiness.txt")"; }
       done
       say "ahead: merged $(( $(date +%s) - ASK )) s after the box, readiness $(readiness): $(cut -c1-600 "$OUT/merge-ahead.txt")"
       disk ahead; sums ahead

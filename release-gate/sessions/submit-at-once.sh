@@ -1,12 +1,12 @@
 # submit-at-once (cl-1123, Paul 11-17: a render never waits on a prepare; a submit never hangs past its caller). PRO6-33 waited 92 s:
 # its send moved hougetsu to the open RC's next build first, then its install waited behind an Orbit guess's. One rental of $SKU, this
 # computer a dev home whose first-party packages run from the packages_refs checkout `tree` (as Paul's laptop runs them), and a project
-# shown as an open page shows it, with a picture, an Orbit box turning it and a Qwen Image box. Two arms, on the session's TensorD:
+# shown as an open page shows it, with a picture, an Orbit box turning it and a Qwen Image box. Two arms, on the session's Engine:
 #   install  Calcifer started again and the project shown; the moment the pod lists a guess, the Qwen box rendered, then the Orbit
 #            box. The Qwen render's ask answers within 5 s and its first run is accepted within 5 s (the Orbit one's is said: its
 #            first ships Orbit's local code); no run waits in the install line behind a guess's install (a guess a run waits on goes
 #            at its place); the Orbit call's install uses the environment the Orbit guess builds and gets past it (#3777: two builds
-#            of one broke it), then is canceled. TensorD answers throughout (cl-1202: 11.4 s of no answer while Qwen's import pages
+#            of one broke it), then is canceled. Engine answers throughout (cl-1202: 11.4 s of no answer while Qwen's import pages
 #            were recorded, 44199443528): no gap over 3 s between the status reads each second, and every list put within 2 s.
 #   rc       the pod back on the RC's builds, held by nothing, as hougetsu was; once the RC moves past them, the Qwen box rendered
 #            at once: its run is accepted within 5 s, with no update of the pod before it. The follower moves the idle pod 30 s or
@@ -16,7 +16,7 @@
 #   rc_wait_min  how long the rc arm waits for the RC to move (default 25)
 #   seconds      what the cap must buy (default 3600)
 #   arms         which arms run (default "install rc")
-#   probe        threads: the pod's TensorD threads sampled through the install arm (tensord-threads.py, over SSH). Default none.
+#   probe        threads: the pod's Engine threads sampled through the install arm (engine-threads.py, over SSH). Default none.
 . "$(dirname "$0")/lib.sh"
 PICTURE=$REF/seed.jpg TREE=$(param tree '') RC_WAIT=$(param rc_wait_min 25) BEGAN=$(date +%s)
 ARMS=$(param arms 'install rc') PROBE=$(param probe '')
@@ -106,15 +106,15 @@ judge() {
   [ "$asked_ms" -le 5000 ] || { say "FAIL: $label: its ask took $asked_ms ms"; RC=1; }
 }
 collect() {
-  cozy machine logs "$NAME" --lines 0 --since "$(( ($(date +%s) - BEGAN) / 60 + 2 ))m" > "$OUT/tensord.log" 2>&1 || say "the pod's TensorD log wasn't read"
+  cozy machine logs "$NAME" --lines 0 --since "$(( ($(date +%s) - BEGAN) / 60 + 2 ))m" > "$OUT/engine.log" 2>&1 || say "the pod's Engine log wasn't read"
   cozy machine logs local calcifer --lines 20000 > "$OUT/calcifer.log" 2>&1 || true
   cp "$RUN_PROJECT/.vault-calcifer/diagnostics/walk.log" "$OUT/walk.log" 2> /dev/null || true
 }
-# mine <label>: the pod on the session's TensorD, by an update by hand (which holds it there).
+# mine <label>: the pod on the session's Engine, by an update by hand (which holds it there).
 mine() {
   [ "$(cozy machine show "$NAME" --json | jq -r .status.version)" = "$V" ] && return 0
-  step "tensord-$1" machine update "$NAME" --tensord "$(command -v cozy)" -y || fail "the pod refused the session's TensorD"
-  [ "$(cozy machine show "$NAME" --json | jq -r .status.version)" = "$V" ] || fail "the pod doesn't run TensorD $V"
+  step "engine-$1" machine update "$NAME" --engine "$(command -v cozy)" -y || fail "the pod refused the session's Engine"
+  [ "$(cozy machine show "$NAME" --json | jq -r .status.version)" = "$V" ] || fail "the pod doesn't run Engine $V"
 }
 
 pod() { cozy machine ssh "$NAME" -- "$*" < /dev/null 2>> "$OUT/ssh.err"; }
@@ -122,11 +122,11 @@ pod() { cozy machine ssh "$NAME" -- "$*" < /dev/null 2>> "$OUT/ssh.err"; }
 # install: Calcifer started again with the project shown; the renders asked the moment the pod lists a guess.
 mine install
 if [ -n "$PROBE" ]; then
-  pod "mkdir -p /root/cl1202 && echo $(base64 -w0 "$(dirname "$0")/tensord-threads.py") | base64 -d > /root/cl1202/threads.py &&
+  pod "mkdir -p /root/cl1202 && echo $(base64 -w0 "$(dirname "$0")/engine-threads.py") | base64 -d > /root/cl1202/threads.py &&
     (setsid nohup python3 /root/cl1202/threads.py 240 /root/cl1202/out < /dev/null > /root/cl1202/sampler.log 2>&1 &
      echo \$! > /root/cl1202/pid)" ||
     fail "probe: the sampler didn't start on $NAME"
-  say "probe: $NAME's TensorD threads sampled"
+  say "probe: $NAME's Engine threads sampled"
 fi
 cozy restart > "$OUT/restart-install.txt" 2>&1 || fail "cozy restart: $(tail -c 300 "$OUT/restart-install.txt")"
 shown install
@@ -164,13 +164,13 @@ fi
 A1=$(date +%s%3N)
 [ "$(jq -r .status "$OUT/run-qwen.json" 2> /dev/null)" = completed ] || { say "FAIL: qwen: run ${QWEN%% *} $(jq -r '.status, .reason.message' "$OUT/run-qwen.json" 2> /dev/null | paste -sd' ')"; RC=1; }
 collect
-cp "$OUT/tensord.log" "$OUT/tensord-install.log"
+cp "$OUT/engine.log" "$OUT/engine-install.log"
 if [ -n "$PROBE" ]; then
   pod 'kill "$(cat /root/cl1202/pid)" 2> /dev/null; tar czf - -C /root/cl1202 . | base64 -w0' | base64 -d > "$OUT/probe.tgz" &&
     mkdir -p "$OUT/probe" && tar xzf "$OUT/probe.tgz" -C "$OUT/probe" || say "probe: the samples weren't fetched"
   rm -f "$OUT/probe.tgz"  # published only as text, which the scrub reads
 fi
-# TensorD answered throughout the arm (cl-1202): the longest gap between the status reads each second (each `machine show` waits on
+# Engine answered throughout the arm (cl-1202): the longest gap between the status reads each second (each `machine show` waits on
 # the pod's Status), and the slowest list put, as Calcifer timed it.
 python3 - "$OUT/status.ndjson" "$OUT/calcifer.log" "$NAME" "$A0" "$A1" <<'PY' > "$OUT/answered.json"
 import json, re, sys
@@ -186,11 +186,11 @@ print(json.dumps({"reads": len(at), "gap_ms": gap, "gap_from": datetime.fromtime
                   "puts": len(puts), "put_ms": put, "put_at": put_at}))
 PY
 read -r GAP GAP_FROM PUT PUT_AT < <(jq -r '"\(.gap_ms) \(.gap_from) \(.put_ms) \(.put_at)"' "$OUT/answered.json")
-say "install: TensorD's answers: $(jq -r .reads "$OUT/answered.json") status reads, longest gap ${GAP} ms (from $GAP_FROM); $(jq -r .puts "$OUT/answered.json") list puts, slowest ${PUT} ms (${PUT_AT:-none})"
+say "install: Engine's answers: $(jq -r .reads "$OUT/answered.json") status reads, longest gap ${GAP} ms (from $GAP_FROM); $(jq -r .puts "$OUT/answered.json") list puts, slowest ${PUT} ms (${PUT_AT:-none})"
 [ "${GAP:-99999}" -le 3000 ] || { say "FAIL: install: no status read answered for ${GAP} ms from $GAP_FROM"; RC=1; }
 [ "${PUT:-99999}" -le 2000 ] || { say "FAIL: install: a list put took ${PUT} ms (at $PUT_AT)"; RC=1; }
 # Each run's place in the install line behind a guess's install, to its turn; a guess a run waits on is raised to the run's place.
-python3 - "$OUT/tensord-install.log" <<'PY' | tee -a "$R" > "$OUT/line.json"
+python3 - "$OUT/engine-install.log" <<'PY' | tee -a "$R" > "$OUT/line.json"
 import json, re, sys
 from datetime import datetime
 at = lambda line: datetime.fromisoformat(line[:26].rstrip("Z")).timestamp()
@@ -217,11 +217,11 @@ PY
 say "install: guesses raised for a run: $(jq -c .raised "$OUT/line.json"); lines given to a run: $(jq '.gave_the_line | length' "$OUT/line.json")"
 jq -r '.waits[] | select(.s == null or .s > 1) | "\(.run) waited \(.s // "unended") s behind \(.behind)"' "$OUT/line.json" | while read -r w; do say "FAIL: install: $w"; done
 jq -e '[.waits[] | select(.s == null or .s > 1)] | length == 0' "$OUT/line.json" > /dev/null || RC=1
-grep -aE "No such file or directory|environment bytecode" "$OUT/tensord-install.log" | head -5 | while read -r l; do say "FAIL: install: $l"; done
-! grep -aqE "No such file or directory|environment bytecode" "$OUT/tensord-install.log" || RC=1
+grep -aE "No such file or directory|environment bytecode" "$OUT/engine-install.log" | head -5 | while read -r l; do say "FAIL: install: $l"; done
+! grep -aqE "No such file or directory|environment bytecode" "$OUT/engine-install.log" || RC=1
 if [[ " $ARMS " != *" rc "* ]]; then
   kill $BG 2> /dev/null; BG=''
-  [ "$RC" = 0 ] && say "PASS: the install arm: each render's ask answered and its run accepted within 5 s; TensorD answered throughout"
+  [ "$RC" = 0 ] && say "PASS: the install arm: each render's ask answered and its run accepted within 5 s; Engine answered throughout"
   exit "$RC"
 fi
 
@@ -240,9 +240,9 @@ while [ -z "$judged" ] && [ "$(date +%s)" -lt "$deadline" ]; do
   (cd "$RUN_PROJECT" && timeout 900 cozy run watch "$number" > "$OUT/watch-rc$try.txt" 2>&1)
   (cd "$RUN_PROJECT" && cozy --json run watch "$number" --once --full) > "$OUT/run-rc$try.json" 2>&1
   collect
-  cp "$OUT/tensord.log" "$OUT/tensord-rc$try.log"
+  cp "$OUT/engine.log" "$OUT/engine-rc$try.log"
   # Each restart of the pod on new software, against the run's making, acceptance and start.
-  python3 - "$OUT/tensord-rc$try.log" "$created" "$accepted" "$(jq -r '.started_at_ms // 0' "$OUT/run-rc$try.json")" <<'PY' | tee -a "$R" > "$OUT/rc$try.json"
+  python3 - "$OUT/engine-rc$try.log" "$created" "$accepted" "$(jq -r '.started_at_ms // 0' "$OUT/run-rc$try.json")" <<'PY' | tee -a "$R" > "$OUT/rc$try.json"
 import json, sys
 from datetime import datetime
 created, accepted, started = (int(a) / 1000 for a in sys.argv[2:5])
@@ -264,4 +264,4 @@ done
 [ -n "$judged" ] || say "rc: the RC didn't move past the pod in $RC_WAIT min, or the follower beat each render: the rc arm isn't judged"
 kill $BG 2> /dev/null; BG=''
 collect
-[ "$RC" = 0 ] && say "PASS: each render's ask answered and its run was accepted within 5 s; no run's install waited behind a guess's; TensorD answered throughout"
+[ "$RC" = 0 ] && say "PASS: each render's ask answered and its run was accepted within 5 s; no run's install waited behind a guess's; Engine answered throughout"

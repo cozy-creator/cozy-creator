@@ -11,7 +11,7 @@
 . "$(dirname "$0")/lib.sh"
 logs() {
   cozy machine logs local calcifer --lines 20000 > "$OUT/calcifer.log" 2>&1
-  cozy machine logs local tensord --since 3h -n 0 > "$OUT/tensord-local.log" 2>&1
+  cozy machine logs local engine --since 3h -n 0 > "$OUT/engine-local.log" 2>&1
   cozy machine logs local tensorfs --since 3h -n 0 > "$OUT/tensorfs-local.log" 2>&1
 }
 fail() { logs; say "FAIL: $*"; RC=1; exit 1; }
@@ -152,10 +152,10 @@ say "cozy model ls --on local, after:"; sed 's/^/  /' "$OUT/models-after.txt" | 
 say "local after: $(grep -E '^disk (free|use)' "$OUT/local-after.txt" | tr -s ' ' | paste -sd ';'); this runner: RAM free $(ram) GiB, disk free $(room) MB"
 say "what local timed: $(jq -c '[.status.times[]? | {function, runs}]' "$OUT/local-after.json" 2> /dev/null | cut -c1-1200)"
 
-# By the marks: what local landed in each span (TensorFS's lines in TensorD's log), and what Calcifer said of this project's placement.
-python3 -I - "$OUT/calcifer.log" "$OUT/tensord-local.log" "$OUT/marks.txt" "$RUN_PROJECT" <<'PY' | tee "$OUT/timeline.txt" | tee -a "$R"
+# By the marks: what local landed in each span (TensorFS's lines in Engine's log), and what Calcifer said of this project's placement.
+python3 -I - "$OUT/calcifer.log" "$OUT/engine-local.log" "$OUT/marks.txt" "$RUN_PROJECT" <<'PY' | tee "$OUT/timeline.txt" | tee -a "$R"
 import datetime, re, sys
-calcifer, tensord, marks, folder = sys.argv[1:5]
+calcifer, engine, marks, folder = sys.argv[1:5]
 def ms(stamp):
     try:
         return int(datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() * 1000)
@@ -168,7 +168,7 @@ def lines(path, keep):
         stamp = line.split(" ", 1)[0]
         if stamp[:4].isdigit() and ms(stamp) >= added - 5000 and keep(line):
             yield ms(stamp), re.sub(r"\x1b\[[0-9;]*m", "", line.split("  INFO ", 1)[-1].split("  WARN ", 1)[-1]).strip()
-landed = sorted((at, int(m.group(2))) for at, line in lines(tensord, lambda l: "fetch::download: landed" in l)
+landed = sorted((at, int(m.group(2))) for at, line in lines(engine, lambda l: "fetch::download: landed" in l)
                 for m in [re.search(r"object=(\w+) bytes=(\d+)", line)] if m)
 for (at, what), (until, _) in zip(marked, marked[1:] + [(1 << 62, "")]):
     span = [size for when, size in landed if at <= when < until]

@@ -37,7 +37,7 @@
 #              the checkout's code, else the Hub's package. Outputs are in the session's artifact.
 #   version    the release (required unless held)    tags, family   set with `model edit` / `lora edit`
 #   hold       true: commits only, private, never published
-# tensord: true makes this session's cozy (a dev build: `cozy` = its run id) the pod's TensorD first; runtime installs a
+# engine: true makes this session's cozy (a dev build: `cozy` = its run id) the pod's Engine first; runtime installs a
 # Runtime no release has there too, for a package tree that needs it: a wheel source as lib.sh `wheel_from` takes (a
 # cozy-runtime dev-build run id: its wheel carries the kernels a machine requires), or true for this session's
 # RUNTIME_WHEEL (dispatched from rc/<x>, or runtime_ref), a pure wheel an RC cozy refuses (`runtime_without_kernels`);
@@ -195,8 +195,8 @@ if [ -n "$MIRRORS" ]; then
   done
   quote "$(param seconds 7200)"
   rent
-  if [ "$(param tensord false)" = true ]; then
-    step update machine update "$NAME" --tensord "$(command -v cozy)" -y || fail "the pod's TensorD"
+  if [ "$(param engine false)" = true ]; then
+    step update machine update "$NAME" --engine "$(command -v cozy)" -y || fail "the pod's Engine"
     cozy machine show "$NAME" > "$OUT/show-update.txt" 2>&1; grep -E '^(version|runtime|tensorfs) ' "$OUT/show-update.txt" | tee -a "$R"
   fi
   if [ -n "$RUNTIME$TENSORFS" ]; then

@@ -21,7 +21,7 @@ use std::{
 
 use crate::hub::{Client, Error, types::WorkloadToken};
 
-/// The OAuth client every machine redeems capabilities as.
+/// The OAuth client every machine redeems capabilities as (external TensorHub AuthKit `WorkloadClient`).
 pub(crate) const CLIENT: &str = "tensord";
 const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 

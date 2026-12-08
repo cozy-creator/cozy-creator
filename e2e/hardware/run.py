@@ -186,7 +186,7 @@ def private_environment(home: Path, shim: Path, device: str, tools: Path | None 
 
 def cleanup(home: Path, docker: str, owner: str) -> CleanupReceipt:
     captured: ProcessSnapshot = {}
-    # Detached Calcifer/TensorD retain this private HOME, including any replacement spawned
+    # Detached Calcifer/Engine retain this private HOME, including any replacement spawned
     # by a candidate update; contained executors get its descendants. Signal only inspected births.
     for sig in (signal.SIGTERM, signal.SIGKILL):
         snapshot = processes()

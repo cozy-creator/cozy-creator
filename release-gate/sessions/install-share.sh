@@ -1,11 +1,11 @@
 # install-share (cl-1007, Paul 11-15: "instead of pausing the download, wouldn't it be better to just leave extra room while another
 # install is happening"; cl-1001: hidream's install files sat 10 min behind its own weights): one rental, a release's cold first run,
-# its install and its weights together, once per TensorD arm, each from an emptied store with the package uninstalled. Each arm keeps
-# the run's record, its output stamped line by line, TensorD's log and summary.json: the install's span, the weights' MB/s each 5 s
-# across it (what TensorD wrote, read on the pod each second), when they were done, the first output, the link's best 5 s, the
+# its install and its weights together, once per Engine arm, each from an emptied store with the package uninstalled. Each arm keeps
+# the run's record, its output stamped line by line, Engine's log and summary.json: the install's span, the weights' MB/s each 5 s
+# across it (what Engine wrote, read on the pod each second), when they were done, the first output, the link's best 5 s, the
 # install's Hub files (software, order 1) and the share's lines (cl-1007). params:
 #   target     the function (default hidream-o1/generate_turbo), with `inputs`, `field=value` words (default a prompt)
-#   arms       [{"name": "hold", "tensord": "artifact:<run id>:<artifact>"}, {"name": "share", "tensord": "…"}], in order
+#   arms       [{"name": "hold", "engine": "artifact:<run id>:<artifact>"}, {"name": "share", "engine": "…"}], in order
 #   link_mbit  the pod's ingress policed to this many Mbit/s (tc over SSH); a pod that refuses it runs as rented
 . "$(dirname "$0")/lib.sh"
 TARGET=$(param target hidream-o1/generate_turbo) ARMS=$(param arms '[]') LINK=$(param link_mbit '')
@@ -13,16 +13,16 @@ read -ra INPUTS <<<"$(param inputs 'prompt=A glass terrarium with moss and tiny 
 [[ -z $LINK || $LINK =~ ^[0-9]+$ ]] || fail "link_mbit $LINK"
 mapfile -t names < <(jq -r '.[].name' <<<"$ARMS")
 [ "${#names[@]}" -gt 0 ] || fail "no arms"
-declare -A TENSORD=()
+declare -A ENGINE=()
 for i in "${!names[@]}"; do
   a=${names[$i]}; [[ $a =~ ^[a-z0-9-]+$ ]] || fail "arm name '$a'"
-  IFS=: read -r _ rid artifact <<<"$(jq -r --argjson i "$i" '.[$i].tensord' <<<"$ARMS")"
+  IFS=: read -r _ rid artifact <<<"$(jq -r --argjson i "$i" '.[$i].engine' <<<"$ARMS")"
   mkdir -p "$OUT/arms/$a"
   gh run download "$rid" -R cozy-creator/cozy-creator -n "$artifact" -D "$OUT/arms/$a" > /dev/null 2>&1 || fail "arm $a: no artifact $artifact in run $rid"
-  TENSORD[$a]=$(find "$OUT/arms/$a" -type f -name 'cozy-linux-x86_64' | head -1)
-  [ -n "${TENSORD[$a]}" ] || fail "arm $a: no cozy-linux-x86_64 in $artifact"
-  chmod +x "${TENSORD[$a]}"
-  say "arm $a: TensorD $("${TENSORD[$a]}" --version | awk '{print $2}')"
+  ENGINE[$a]=$(find "$OUT/arms/$a" -type f -name 'cozy-linux-x86_64' | head -1)
+  [ -n "${ENGINE[$a]}" ] || fail "arm $a: no cozy-linux-x86_64 in $artifact"
+  chmod +x "${ENGINE[$a]}"
+  say "arm $a: Engine $("${ENGINE[$a]}" --version | awk '{print $2}')"
 done
 [ -f ~/.ssh/id_ed25519.pub ] || ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519 || fail "ssh-keygen"
 RENT_ARGS=--ssh
@@ -39,7 +39,7 @@ if [ -n "$LINK" ]; then
     say "the pod refused the shaped link: $(tail -c 200 "$OUT/link.txt"); it runs as rented"
   fi
 fi
-# Each second on the pod: what TensorD (`cozy machine serve`) has written, its weights landing, and what the link received.
+# Each second on the pod: what Engine (`cozy machine serve`) has written, its weights landing, and what the link received.
 SAMPLE_PY=$(cat <<'PY'
 import os, time
 out = open("/tmp/share-samples.txt", "a")
@@ -65,16 +65,16 @@ for ARM in "${names[@]}"; do
   { run_project "$RUN_PROJECT" && (cd "$RUN_PROJECT" && "$RUN_CLI" --json status); } > "$D/project.json" 2>&1 || fail "arm $ARM: its project"
   T=600 pod "cat > /tmp/reset.py && python3 /tmp/reset.py" < "$(dirname "$0")/empty-store.py" > "$D/reset.json" 2>&1 || fail "arm $ARM: the pod's store wasn't emptied: $(tail -c 300 "$D/reset.json")"
   step "uninstall-$ARM" package uninstall "${TARGET%%/*}" --on "$NAME" -y || say "arm $ARM: ${TARGET%%/*} wasn't uninstalled"
-  step "tensord-$ARM" machine update "$NAME" --tensord "${TENSORD[$ARM]}" -y || fail "the pod refused arm $ARM's TensorD"
+  step "engine-$ARM" machine update "$NAME" --engine "${ENGINE[$ARM]}" -y || fail "the pod refused arm $ARM's Engine"
   ASK=$(date +%s%3N)
   say "step run-$ARM: cozy run $TARGET ${INPUTS[*]} --on $NAME"
-  # Each line its time: the install's steps are its stages, a project's run says nothing in TensorD's log (#2858).
+  # Each line its time: the install's steps are its stages, a project's run says nothing in Engine's log (#2858).
   (cd "$RUN_PROJECT" && timeout 3000 cozy run "$TARGET" "${INPUTS[@]}" --on "$NAME" 2>&1) | while IFS= read -r line; do printf '%s %s\n' "$(date +%s%3N)" "$line"; done > "$D/run.txt"
   tail -4 "$D/run.txt" | cut -c1-300 | sed 's/^/    /' >> "$R"
   n=$( (cd "$RUN_PROJECT" && cozy --json run ls --limit 1) | jq -r '.runs[0].number // empty')
   (cd "$RUN_PROJECT" && cozy run watch "$n" --once --json --full) > "$D/run.json" 2>&1
   [ "$(jq -r .status "$D/run.json" 2> /dev/null)" = completed ] || say "FAIL: arm $ARM: the run didn't complete: $(tail -c 300 "$D/run.txt")"
-  cozy machine logs "$NAME" --lines 0 --since "$(( ($(date +%s) - BEGAN) / 60 + 2 ))m" > "$D/tensord.log" 2>&1 || say "arm $ARM: the pod's TensorD log wasn't read"
+  cozy machine logs "$NAME" --lines 0 --since "$(( ($(date +%s) - BEGAN) / 60 + 2 ))m" > "$D/engine.log" 2>&1 || say "arm $ARM: the pod's Engine log wasn't read"
   T=120 pod "cat /tmp/share-samples.txt" > "$D/samples.txt" 2> /dev/null < /dev/null || say "arm $ARM: the samples weren't read"
   python3 - "$D" "$ASK" > "$D/summary.json" <<'PY'
 import json, re, sys
@@ -83,7 +83,7 @@ from pathlib import Path
 d, ask = Path(sys.argv[1]), int(sys.argv[2])
 at = lambda line: int(datetime.fromisoformat(line.split(" ", 1)[0].replace("Z", "+00:00")).timestamp() * 1000)
 software, weights, shared, whole = [], [], 0, 0
-for line in (d / "tensord.log").read_text(errors="replace").splitlines():
+for line in (d / "engine.log").read_text(errors="replace").splitlines():
     try:
         t = at(line)
     except ValueError:
@@ -105,7 +105,7 @@ last = lambda xs, kind: max((s for s, k, _ in xs if k == kind), default=None)
 lines = [(int(t) - ask, text) for t, _, text in (line.partition(" ") for line in (d / "run.txt").read_text(errors="replace").splitlines()) if t.isdigit()]
 installing = [i for i, (_, text) in enumerate(lines) if "installing " in text and " on this machine" in text]
 install = (lines[installing[0]][0] / 1e3, lines[min(installing[-1] + 1, len(lines) - 1)][0] / 1e3) if installing else None
-# Each second's samples on the pod: TensorD's writes (its weights landing) and the link's bytes; a restarted TensorD counts from 0.
+# Each second's samples on the pod: Engine's writes (its weights landing) and the link's bytes; a restarted Engine counts from 0.
 samples = [tuple(int(float(x)) for x in row.split()) for row in (d / "samples.txt").read_text(errors="replace").splitlines() if len(row.split()) == 3]
 rates = [(b[0] - ask, max(0, b[1] - a[1]) / ((b[0] - a[0]) / 1e3), max(0, b[2] - a[2]) / ((b[0] - a[0]) / 1e3))
          for a, b in zip(samples, samples[1:]) if b[0] > a[0] >= ask - 5000]

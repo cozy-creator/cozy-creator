@@ -10,7 +10,7 @@ step "a call's on-demand model comes ahead as a guess, never waited on (cl-966)"
 local began
 began=$(date -u +%s%3N)
 cell ondemand-ahead "$here/script/ondemand.py/keep" seconds:=20 || return 0
-cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-ahead.tensord.log" 2>&1 || check "ondemand-ahead: machine logs local failed"
+cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-ahead.engine.log" 2>&1 || check "ondemand-ahead: machine logs local failed"
 python3 - "$OUT" "$began" "$(run_get "$OUT" ondemand-ahead .id)" <<'JUDGE' > "$OUT/ondemand-ahead.timeline.json" 2> "$OUT/ondemand-ahead.failed" || true
 import json, re, sys
 from datetime import datetime
@@ -22,7 +22,7 @@ def at(line):
     except ValueError:
         return 0
 fetching, landed, waited = [], [], []
-for line in (out / "ondemand-ahead.tensord.log").read_text(errors="replace").splitlines():
+for line in (out / "ondemand-ahead.engine.log").read_text(errors="replace").splitlines():
     if at(line) < began:
         continue
     found = re.search(r": (fetching|landed) .*bytes=(\d+).*priority=(\d+)", line)
@@ -31,7 +31,7 @@ for line in (out / "ondemand-ahead.tensord.log").read_text(errors="replace").spl
         (fetching if found[1] == "fetching" else landed).append((at(line), int(found[2])))
     if "waiting for the models to download" in line and run in line:
         waited.append(line.split(": ", 2)[-1][:200])
-# A project run's id stays out of TensorD's log: what it waited on is in its own events, the downloads its progress names
+# A project run's id stays out of Engine's log: what it waited on is in its own events, the downloads its progress names
 # (`waiting_on`, cl-1205).
 for line in (out / "ondemand-ahead.ndjson").read_text(errors="replace").splitlines():
     try:
@@ -81,7 +81,7 @@ echo "ondemand-calls: the machine holds $held"
 }
 
 # cl-1077 (Paul, 11-16): "Downloading the minimax h3 turbo lora makes sense, although it's stuck right now." H3's `edit` puts its edit
-# LoRA on a segment's base, and TensorD pulled that base inline while it bound the slot: the segment's turbo LoRA was wanted only
+# LoRA on a segment's base, and Engine pulled that base inline while it bound the slot: the segment's turbo LoRA was wanted only
 # once the base's 72.8 GB had landed, and sat at 0 bytes for 10 minutes. calls.py's `adapt` calls `adapted` with e2e/calls-lora on
 # its base's transformer (e2e/calls-base: 256 MiB, and a 16 MiB text encoder it doesn't read) beside e2e/calls-other, over a 30 MB/s
 # link: both come in the call's one download, at once, and only what it loads (a cold H3 edit: transformer_ref and the shared
@@ -136,7 +136,7 @@ for name in order-early order-late; do
   [ "$(run_get "$OUT" "$name" .status)" = completed ] || check "ondemand-order: $name $(run_get "$OUT" "$name" .status): $(run_get "$OUT" "$name" .reason.message | head -c 300)"
 done
 sudo tc qdisc del dev lo root || check "ondemand-order: the store's link wasn't restored"
-cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-order.tensord.log" 2>&1 || check "ondemand-order: machine logs local failed"
+cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-order.engine.log" 2>&1 || check "ondemand-order: machine logs local failed"
 python3 - "$OUT" "$began" <<'JUDGE' > "$OUT/ondemand-order.json" 2> "$OUT/ondemand-order.failed" || true
 import json, re, sys
 from datetime import datetime
@@ -149,7 +149,7 @@ def at(line):
         return 0
 # The line's orders (`origin::priority`): 2 + (class << 62 | run << 32 | rank); a started run's is run 0 of class 0.
 runs = {}
-for line in (out / "ondemand-order.tensord.log").read_text(errors="replace").splitlines():
+for line in (out / "ondemand-order.engine.log").read_text(errors="replace").splitlines():
     t = at(line)
     found = re.search(r": (fetching|landed) .*bytes=(\d+).*priority=(\d+)", line)
     if t < began or not found or int(found[3]) < 2 or (int(found[3]) - 2) >> 62:
@@ -203,7 +203,7 @@ downloads_end
 [ "$(run_get "$OUT" ondemand-needs .status)" = completed ] || check "ondemand-needs: $(run_get "$OUT" ondemand-needs .status): $(run_get "$OUT" ondemand-needs .reason.message | head -c 300)"
 sudo tc qdisc del dev lo root || check "ondemand-needs: the store's link wasn't restored"
 cell ondemand-needs-again "$here/script/calls.py/needs" seconds:=0 || :
-cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-needs.tensord.log" 2>&1 || check "ondemand-needs: machine logs local failed"
+cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-needs.engine.log" 2>&1 || check "ondemand-needs: machine logs local failed"
 python3 - "$OUT" "$began" <<'JUDGE' > "$OUT/ondemand-needs.judged.json" 2> "$OUT/ondemand-needs.failed" || true
 import json, re, sys
 from datetime import datetime
@@ -227,7 +227,7 @@ again = (read("ondemand-needs-again.json").get("measurements") or {}).get("weigh
 # The downloader's lines by order (`origin::priority`): 2 + (class << 62 | run << 32 | rank); 0 is an emergency. Class 0 is a run's
 # needs, class 2 its extras. A checkpoint's header and tree come at its run's order too, a few KiB each.
 by_class = {"needs": 0, "extras": 0, "emergency": 0}
-for line in (out / "ondemand-needs.tensord.log").read_text(errors="replace").splitlines():
+for line in (out / "ondemand-needs.engine.log").read_text(errors="replace").splitlines():
     found = re.search(r": landed .*bytes=(\d+).*priority=(\d+)", line)
     if at(line) < began or not found:
         continue
@@ -378,7 +378,7 @@ ALLOW=needs_rule_invalid cell rules-bad "$here/project/badrule/typo" || :
 
 # A call holds (resolved, its on-demand BiRefNet guessed behind every run's needs, so part of it may land first), then `cozy model
 # install` downloads Qwen3.5 0.8B's 1.6 GB, and while it does the call reads its on-demand BiRefNet (446 MB): its executor asks
-# TensorD for it (`model_need`), which fetches what of it is absent before every other download (order 0) and answers once it's
+# Engine for it (`model_need`), which fetches what of it is absent before every other download (order 0) and answers once it's
 # here: every other request gives way at its next bytes, so the emergency takes the link, and resumes after. The isolated Hub's
 # store is slowed to 30 MB/s (tc on the loopback, from its MinIO's port), so the link is the bottleneck, as on a pod.
 # slow_store <cell> [rate]: another rate for its link (`80mbit`).
@@ -418,7 +418,7 @@ for name in ondemand-need ondemand-queued; do
   [ "$(run_get "$OUT" "$name" .status)" = completed ] || check "ondemand-need: $name $(run_get "$OUT" "$name" .status): $(run_get "$OUT" "$name" .reason.message | head -c 300)"
 done
 sudo tc qdisc del dev lo root || check "ondemand-need: the store's link wasn't restored"
-cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-need.tensord.log" 2>&1 || check "ondemand-need: machine logs local failed"
+cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-need.engine.log" 2>&1 || check "ondemand-need: machine logs local failed"
 python3 - "$OUT" "$began" <<'JUDGE' > "$OUT/ondemand-need.timeline.json" 2> "$OUT/ondemand-need.failed" || true
 import json, re, sys
 from datetime import datetime
@@ -450,8 +450,8 @@ def stands(moves, began, at):
             open_[m["downloader"]] = m["at"]
     return out
 urgent, queued, resumed = [], [], []
-# A project's run says nothing in TensorD's log (#2858): its downloader's lines, which name objects and orders, are the record.
-for line in (out / "ondemand-need.tensord.log").read_text(errors="replace").splitlines():
+# A project's run says nothing in Engine's log (#2858): its downloader's lines, which name objects and orders, are the record.
+for line in (out / "ondemand-need.engine.log").read_text(errors="replace").splitlines():
     t = at(line)
     if t < began:
         continue
@@ -464,7 +464,7 @@ for line in (out / "ondemand-need.tensord.log").read_text(errors="replace").spli
             (queued if kind == "fetching" else resumed).append(t)
 # A line names the order an object started at: BiRefNet's chunks already started as its guess land at that order.
 landed = sum(b for _, kind, b in urgent if kind == "landed")
-emergencies = stands(floors(out / "ondemand-need.tensord.log"), began, lambda order: order == 0)
+emergencies = stands(floors(out / "ondemand-need.engine.log"), began, lambda order: order == 0)
 s, e, came, seconds, rate = emergencies[0] if emergencies else (0, 0, 0, 0.0, 0.0)
 during = [t for t in queued if s < t < e]
 record = json.loads((out / "ondemand-need.json").read_text())
@@ -508,7 +508,7 @@ slow_store ondemand-cold || return 0
 began=$(date -u +%s%3N)
 cell ondemand-cold "$here/script/calls.py/cold" seconds:=20 || :
 sudo tc qdisc del dev lo root || check "ondemand-cold: the store's link wasn't restored"
-cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-cold.tensord.log" 2>&1 || check "ondemand-cold: machine logs local failed"
+cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-cold.engine.log" 2>&1 || check "ondemand-cold: machine logs local failed"
 python3 - "$OUT" "$began" <<'JUDGE' > "$OUT/ondemand-cold.timeline.json" 2> "$OUT/ondemand-cold.failed" || true
 import json, re, sys
 from datetime import datetime
@@ -523,7 +523,7 @@ def at(line):
         return 0
 # The line's orders (`origin::priority`): 2 + (class << 62 | run << 32 | rank); class 0 a run's needs, 2 its extras.
 needs, extras, held, freed = [], [], [], []
-for line in (out / "ondemand-cold.tensord.log").read_text(errors="replace").splitlines():
+for line in (out / "ondemand-cold.engine.log").read_text(errors="replace").splitlines():
     t = at(line)
     if t < began:
         continue
@@ -548,7 +548,7 @@ for line in (out / "ondemand-cold.ndjson").read_text(errors="replace").splitline
         loaded = progress["at_ms"]
         break
 here = max((t for t, b in needs if b >= MIB), default=None)
-# Its models loaded: TensorD says the background downloads go on; without that, its function's first stage.
+# Its models loaded: Engine says the background downloads go on; without that, its function's first stage.
 end = min((t for t in freed if here is not None and t >= here), default=loaded)
 before = sum(b for t, b in extras if here is not None and end is not None and here + 1000 < t < end)
 after = sum(b for t, b in extras if end is not None and t >= end)
@@ -557,7 +557,7 @@ print(json.dumps({"needs_here_ms": here and here - began, "loaded_ms": loaded an
                   "freed_ms": [t - began for t in freed], "needs_bytes": sum(b for _, b in needs), "extra_bytes": sum(b for _, b in extras)},
                  indent=1))
 if here is None or end is None:
-    fail(f"its needs landed at {here} and its models loaded at {end}: one of them isn't in its record or TensorD's log")
+    fail(f"its needs landed at {here} and its models loaded at {end}: one of them isn't in its record or Engine's log")
 elif end - here < 10_000:
     fail(f"the background downloads went on {end - here} ms after its needs landed: before its 15 s load was done")
 else:
@@ -566,7 +566,7 @@ else:
     elif after < 256 * MIB:
         fail(f"{after // MIB} MiB of e2e/calls-waits landed once its models were loaded, of 256 MiB: the background downloads didn't go on")
     if not any(t <= end for t in held):
-        fail("TensorD never said the background downloads wait for a call starting cold")
+        fail("Engine never said the background downloads wait for a call starting cold")
     if loaded is not None and end > loaded:
         fail(f"the background downloads went on {end - loaded} ms after its function began: later than its load")
 JUDGE
@@ -587,7 +587,7 @@ slow_store ondemand-behind 80mbit || return 0
 began=$(date -u +%s%3N)
 cell ondemand-behind "$here/project/enhance/behind" prompt_upsampling:=false seconds:=6 || :
 sudo tc qdisc del dev lo root || check "ondemand-behind: the store's link wasn't restored"
-cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-behind.tensord.log" 2>&1 || check "ondemand-behind: machine logs local failed"
+cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-behind.engine.log" 2>&1 || check "ondemand-behind: machine logs local failed"
 python3 - "$OUT" "$began" <<'JUDGE' > "$OUT/ondemand-behind.timeline.json" 2> "$OUT/ondemand-behind.failed" || true
 import json, re, sys
 from datetime import datetime
@@ -600,7 +600,7 @@ def at(line):
         return 0
 # The line's orders (`origin::priority`): 2 + (class << 62 | run << 32 | rank), class 0 a run's needs and 2 a guess.
 needs, guesses = [], []
-for line in (out / "ondemand-behind.tensord.log").read_text(errors="replace").splitlines():
+for line in (out / "ondemand-behind.engine.log").read_text(errors="replace").splitlines():
     t = at(line)
     found = re.search(r": (fetching|landed) .*bytes=(\d+).*priority=(\d+)", line)
     if t < began or not found or int(found[3]) < 2:
@@ -652,7 +652,7 @@ for request in words edit plain; do
   cozy --json model ls --on local > "$OUT/enhance-$request.models.json" 2>&1 || check "ondemand-enhancers: model ls --on local failed after $request"
 done
 sudo tc qdisc del dev lo root || check "ondemand-enhancers: the store's link wasn't restored"
-cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-enhancers.tensord.log" 2>&1 || check "ondemand-enhancers: machine logs local failed"
+cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-enhancers.engine.log" 2>&1 || check "ondemand-enhancers: machine logs local failed"
 python3 - "$OUT" <<'JUDGE' > "$OUT/ondemand-enhancers.json" 2> "$OUT/ondemand-enhancers.failed" || true
 import json, re, sys
 from datetime import datetime
@@ -668,7 +668,7 @@ def at(line):
 def order_class(order):
     return {0: "emergency", 1: "software"}.get(order) or ("need", "ahead", "guess", "prepare")[(order - 2) >> 62]
 moved, floors = [], []
-for line in (out / "ondemand-enhancers.tensord.log").read_text(errors="replace").splitlines():
+for line in (out / "ondemand-enhancers.engine.log").read_text(errors="replace").splitlines():
     found = re.search(r": (fetching|landed) .*object=(\w+).*bytes=(\d+).*priority=(\d+)", line)
     if found:
         moved.append((at(line), found[1], int(found[3]), order_class(int(found[4])), found[2]))
@@ -996,7 +996,7 @@ done
 kill "$sampler" "$server" 2> /dev/null
 share_unlink
 rm -rf "$dir/www"
-cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-share.tensord.log" 2>&1 || check "ondemand-share: machine logs local failed"
+cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-share.engine.log" 2>&1 || check "ondemand-share: machine logs local failed"
 python3 - "$OUT" "$began" <<'JUDGE' > "$OUT/ondemand-share.json" 2> "$OUT/ondemand-share.failed" || true
 import json, re, sys
 from datetime import datetime
@@ -1025,7 +1025,7 @@ outside = [w for t, w, _ in during if not edge(t)]
 mean = lambda xs: sum(xs) / len(xs) if xs else 0.0
 # A stall is 20 s in which the weights moved under 2% of the link. The weights are paced: the reader drains what its sockets hold
 # at its allowance (a sixteenth of the link), so at the wire they come in bursts with seconds between (43991466520: 8 s at the wire
-# with none while TensorD read 0.47 MB/s throughout, and 0.34 MB/s or more over every 20 s). A hold, as #3126's, is minutes.
+# with none while Engine read 0.47 MB/s throughout, and 0.34 MB/s or more over every 20 s). A hold, as #3126's, is minutes.
 STALL = 20
 stalls = []
 for k in range(len(during) - STALL + 1):
@@ -1034,7 +1034,7 @@ for k in range(len(during) - STALL + 1):
         if not stalls or window[0][0] - began > stalls[-1] + STALL * 1000:
             stalls.append(window[0][0] - began)
 shares = []
-for line in (out / "ondemand-share.tensord.log").read_text(errors="replace").splitlines():
+for line in (out / "ondemand-share.engine.log").read_text(errors="replace").splitlines():
     if "link shared with an install" in line or "weights take the whole link" in line:
         shares.append(line.split(" ", 1)[0] + " " + " ".join(re.findall(r"\w+=\S+", line)))
 series = [[t - began, round(w / 1e6, 2), round(i / 1e6, 2)] for t, w, i in rates]
@@ -1088,9 +1088,9 @@ ended=$(date +%s%3N)
 sudo tc qdisc del dev lo root 2> /dev/null; sudo ip link set dev lo mtu 65536
 [ "$(run_get "$OUT" ramp-weights .status)" = completed ] \
   || check "ondemand-ramp: $(run_get "$OUT" ramp-weights .status): $(run_get "$OUT" ramp-weights .reason.message | head -c 300)"
-cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-ramp.tensord.log" 2>&1 || check "ondemand-ramp: machine logs local failed"
-ramp=$(grep -oE '(more streams|streams settled|fewer streams)[^"]*' "$OUT/ondemand-ramp.tensord.log" | sed -E 's/ +/ /g' | paste -sd ';' -)
-python3 - "$OUT/ondemand-ramp.tensord.log" "$((ended - began))" > "$OUT/ondemand-ramp.json" <<'PY'
+cozy machine logs local --lines 0 --since 1h > "$OUT/ondemand-ramp.engine.log" 2>&1 || check "ondemand-ramp: machine logs local failed"
+ramp=$(grep -oE '(more streams|streams settled|fewer streams)[^"]*' "$OUT/ondemand-ramp.engine.log" | sed -E 's/ +/ /g' | paste -sd ';' -)
+python3 - "$OUT/ondemand-ramp.engine.log" "$((ended - began))" > "$OUT/ondemand-ramp.json" <<'PY'
 import json, re, sys
 log, ms = open(sys.argv[1], errors="replace").read(), int(sys.argv[2])
 steps = [(m[1], int(m[2]), float(m[3])) for m in re.finditer(r"(more streams|streams settled|fewer streams)\S*\s+streams=(\d+)(?:\s+mb_s=([\d.]+))?", log) if m[3]]

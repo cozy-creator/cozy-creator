@@ -194,7 +194,7 @@ def models(root: Path, store: Path) -> dict[str, Path | str]:
 def _edit_lora(store: Path, dit: torch.nn.Module) -> str:
     """VFX edit laid out as the Hub's mirror is: one `transformer` component of PEFT factors under the DiT's names,
     `adapter_config.json` stating `r`, `lora_alpha` and its `target_modules`, bf16. Ref2VA runs `transformer_ref`, which
-    its layers fit, so it adapts that (drive.py `compose`, as TensorD's)."""
+    its layers fit, so it adapts that (drive.py `compose`, as Engine's)."""
     sites: dict[str, torch.nn.Linear] = {}
     for name, layer in dit.named_modules():
         if isinstance(layer, torch.nn.Linear) and _EDIT_SITES.fullmatch(name):
@@ -339,7 +339,7 @@ CELLS: list[Cell] = [
     {"entry": "ref2va_segment", "name": "reference-2-ranks", "payload": {**_REF2VA, "assets": [{"label": "fox"}]},
      "files": {"assets.0.asset": picture("fox", 512, 512)}, "ranks": 2, "empty": _EMPTY,
      "same_as": "ref2va_segment/reference"},
-    # The orchestrators: their segments run as child calls through the driver's broker (TensorD's `calls.rs`).
+    # The orchestrators: their segments run as child calls through the driver's broker (Engine's `calls.rs`).
     {"entry": "generate", "name": "beat", "payload": {
         "beats": [{"duration": 5, "description": {"text": "a red fox runs across a snowy field"}}], "seed": 7,
         "quality": "full"}},

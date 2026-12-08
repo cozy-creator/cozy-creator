@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # interfaces.sh --runtime <wheel file|version> [--tensorfs <wheel file|version>] [--packages <checkout>] <dir>...: run by a cut
 # before it rents anything, and by gate.sh for its own packages (TensorFS: the Runtime's own requirement from PyPI unless
-# named). A dir is a package, or a checkout of packages. Each package from source is described as TensorD describes it (the
-# package contract included), its interface written as TensorD writes it, and read back by the reader an executor starts on,
+# named). A dir is a package, or a checkout of packages. Each package from source is described as Engine describes it (the
+# package contract included), its interface written as Engine writes it, and read back by the reader an executor starts on,
 # all on that Runtime. No GPU, no pod, none of a package's dependencies, seconds a package. A package with Hub sources and no
 # uv.lock is locked first, as cozy locks it (cl-871): its Hub sources the --packages checkout's packages, else the Hub's.
 # Describing alone passed Runtime 0.40.0, whose interface for minimax-h3 no executor could read.
-# --out DIR: each package's interface kept as <DIR>/<package>.json, as TensorD writes it (ledger.py reads its defaults).
+# --out DIR: each package's interface kept as <DIR>/<package>.json, as Engine writes it (ledger.py reads its defaults).
 # Exit 0: every package read back. Exit 1: names each that didn't.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -40,7 +40,7 @@ esac
 uv pip install -q --python "$PY" --no-deps "$TENSORFS" || exit 2
 # The candidate wheels a lock below takes beside PyPI (cozy-runtime and tensorfs releases come out only at promotion).
 mkdir -p "$W/wheels"; for f in "$WHEEL" "$TENSORFS"; do [ -f "$f" ] && cp "$f" "$W/wheels/"; done
-# TensorD's own (`ask_runtime`, crates/tensord/src/published/environment.rs).
+# Engine's own (`ask_runtime`, crates/engine/src/published/environment.rs).
 BOOTSTRAP="import pathlib,runpy,sys;\
 root=pathlib.Path(sys.executable).absolute().parent.parent;\
 sys.path[:0]=[str(p) for p in (*(root/'lib').glob('python*/site-packages'),root/'Lib'/'site-packages') if p.is_dir()];\
@@ -82,7 +82,7 @@ for project in $(for d in "${PACKAGES[@]}"; do if [ -f "$d/pyproject.toml" ]; th
     echo "FAIL $name: described: $(jq -r '"\(.code): \(.detail)"' "$W/reply.json" 2>/dev/null || tail -1 "$W/err")"
     FAILED+=("$name"); continue
   fi
-  # As TensorD's `interface_file`: serde_json's sorted keys, no whitespace.
+  # As Engine's `interface_file`: serde_json's sorted keys, no whitespace.
   jq -cS .interface "$W/reply.json" > "$W/package-interface.json"
   if ! "$W/venv/bin/cozy-runtime" --package-interface "$W/package-interface.json" describe > /dev/null 2> "$W/err"; then
     echo "FAIL $name: read back: $(sed -n 1p "$W/err")"

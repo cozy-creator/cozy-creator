@@ -13,7 +13,7 @@
 TREE=$(param tree pk)
 logs() {
   cozy machine logs local calcifer --lines 20000 > "$OUT/calcifer.log" 2>&1
-  cozy machine logs local tensord --since 3h -n 0 > "$OUT/tensord-local.log" 2>&1
+  cozy machine logs local engine --since 3h -n 0 > "$OUT/engine-local.log" 2>&1
 }
 fail() { logs; say "FAIL: $*"; RC=1; exit 1; }
 FAILS=0

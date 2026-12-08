@@ -1,11 +1,11 @@
-# e2e/cli/walheld.sh: a lock while a reader outside Cozy holds the machine journal and state.db (xs-220, hack audit tensord #3 and
+# e2e/cli/walheld.sh: a lock while a reader outside Cozy holds the machine journal and state.db (xs-220, hack audit engine #3 and
 # calcifer-cli #7).
 
 # wal_held: an encrypted project runs on local, and Calcifer's state.db holds its id (the machine journal holds only digests of a
-# project's runs, cl-984, so its WAL is judged by what TensorD says). A reader outside both (python's sqlite3, one read
+# project's runs, cl-984, so its WAL is judged by what Engine says). A reader outside both (python's sqlite3, one read
 # transaction on each) then holds an older snapshot of both while the project locks. The lock never waits on it: it goes while the
 # reader still holds, and each store says its WAL's emptying is owed. Once the reader lets go, the next write of each empties its
-# WAL: TensorD says so, and neither state.db nor its WAL holds the project's id. The lock tells the person, once, which program holds
+# WAL: Engine says so, and neither state.db nor its WAL holds the project's id. The lock tells the person, once, which program holds
 # the index open.
 wal_held() (
   step "a lock never waits on a reader outside Cozy; the next writes empty the WALs it held (xs-220)"
@@ -13,7 +13,7 @@ wal_held() (
   local P=$OUT/wal-held U=$OUT/wal-after secrets view id journal state holder began took
   secrets=$(mktemp -d)
   trap 'kill "${holder:-}" 2> /dev/null || true; in_project "$P" --json vault lock > /dev/null 2>&1 || true; rm -rf -- "$secrets"' EXIT
-  journal=$HOME/.cozy/machine/var/lib/cozy/tensord/execution/executions.sqlite3 state=$HOME/.cozy/calcifer/state.db
+  journal=$HOME/.cozy/machine/var/lib/cozy/engine/execution/executions.sqlite3 state=$HOME/.cozy/calcifer/state.db
   # Calcifer's warnings are kept only in a test's diagnostics log.
   calcifer_diagnostics
   printf '%s\n' 'synthetic wal-held passphrase' > "$secrets/pass" && chmod 600 "$secrets/pass"
@@ -50,10 +50,10 @@ PY
   # The person is told once, naming the program (python3 here: Linux names the lock's holder).
   grep -q "another program (python3, pid [0-9]*) has this computer's project index open, so the project's id stays in the index's write log until that program closes" "$OUT/wal-lock.json" \
     || check "wal held: the lock didn't say another program holds the index open: $(tail -c 400 "$OUT/wal-lock.json")"
-  cozy machine logs local tensord -n 400 > "$OUT/wal-tensord.log" 2>&1
+  cozy machine logs local engine -n 400 > "$OUT/wal-engine.log" 2>&1
   cp "$HOME/.cozy/calcifer/diagnostics.log" "$OUT/wal-calcifer.log" 2> /dev/null || true
-  grep -q "the machine journal: its WAL still holds deleted rows' pages" "$OUT/wal-tensord.log" \
-    || check "wal held: TensorD didn't say its WAL's emptying is owed: $(grep -i -E 'wal|journal' "$OUT/wal-tensord.log" | tail -3 | cut -c1-300)"
+  grep -q "the machine journal: its WAL still holds deleted rows' pages" "$OUT/wal-engine.log" \
+    || check "wal held: Engine didn't say its WAL's emptying is owed: $(grep -i -E 'wal|journal' "$OUT/wal-engine.log" | tail -3 | cut -c1-300)"
   grep -q "state.db: its WAL still holds deleted rows' pages" "$OUT/wal-calcifer.log" \
     || check "wal held: Calcifer didn't say state.db's WAL's emptying is owed: $(grep -i -E 'wal|state.db' "$OUT/wal-calcifer.log" | tail -3 | cut -c1-300)"
 
@@ -73,13 +73,13 @@ PY
   cozy --json new --unencrypted "$U" > "$OUT/wal-after.json" 2>&1 || { check "wal held: a project after: $(tail -c 300 "$OUT/wal-after.json")"; exit 0; }
   # Calcifer keeps only warnings: its fact is the WAL itself, and the database file too.
   ! grep -aqsF "$id" "$state" "$state-wal" || check "wal held: state.db or its WAL still holds the locked project's id after Calcifer's next write"
-  # TensorD's next writes: a run.
+  # Engine's next writes: a run.
   printf '{"text": "after"}\n' > "$OUT/wal-after-input.json"
   in_project "$U" --json run "$here/script/words.py/count" --input "$OUT/wal-after-input.json" --on local > "$OUT/wal-after-run.ndjson" 2>&1 \
     || check "wal held: a run after: $(tail -c 300 "$OUT/wal-after-run.ndjson")"
-  cozy machine logs local tensord -n 400 > "$OUT/wal-tensord-after.log" 2>&1
-  grep -q "the machine journal: its WAL, owed an emptying, is empty" "$OUT/wal-tensord-after.log" \
-    || check "wal held: TensorD's next write didn't empty its owed WAL: $(grep -i -E 'wal|journal' "$OUT/wal-tensord-after.log" | tail -3 | cut -c1-300)"
+  cozy machine logs local engine -n 400 > "$OUT/wal-engine-after.log" 2>&1
+  grep -q "the machine journal: its WAL, owed an emptying, is empty" "$OUT/wal-engine-after.log" \
+    || check "wal held: Engine's next write didn't empty its owed WAL: $(grep -i -E 'wal|journal' "$OUT/wal-engine-after.log" | tail -3 | cut -c1-300)"
   # Nothing rebuilt or recovered the index under Calcifer, and it still writes.
   ! grep -aiE "recovered [0-9]+ frames|rebuil|disk image is malformed|SQLITE_CORRUPT" "$HOME/.cozy/calcifer/diagnostics.log" 2> /dev/null \
     || check "wal held: Calcifer's diagnostics show its index recovered or damaged: $(grep -aiE 'recovered [0-9]+ frames|rebuil|disk image is malformed|SQLITE_CORRUPT' "$HOME/.cozy/calcifer/diagnostics.log" | tail -2 | cut -c1-300)"

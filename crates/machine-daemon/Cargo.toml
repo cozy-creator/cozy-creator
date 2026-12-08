@@ -1,0 +1,17 @@
+[package]
+name = "machine-daemon"
+description = "Thin remote machine daemon binary for RunPod/Vast pods and standalone machine tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+api.workspace = true
+clap.workspace = true
+engine.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

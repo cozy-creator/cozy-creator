@@ -71,7 +71,7 @@ class Attribution(TypedDict, total=False):
 
 
 class DriverRow(TypedDict, total=False):
-    """TensorD's NVML reads of one GPU over a call."""
+    """Engine's NVML reads of one GPU over a call."""
     gpu: int
     peak_bytes: int
     before_bytes: int
@@ -492,7 +492,7 @@ class Run:
 
     @property
     def vram(self) -> Vram | None:
-        """The driver's bytes in use on its fullest GPU (TensorD's NVML reads, `memory.driver`, over the run and each
+        """The driver's bytes in use on its fullest GPU (Engine's NVML reads, `memory.driver`, over the run and each
         call): `peak`, all of them, and `added`, less those in use when it began, in MiB; None where none was read."""
         rows = [r for m in self.measurements for r in (m.get('memory') or {}).get('driver') or []]
         if not rows:

@@ -322,7 +322,7 @@ keeps its machine's GPU in `gpu` from the moment it has a machine.
   over this one's (`card`).
 - **Live.** Before its execution starts, the prior's whole time, plus a download's bytes left at its rate. Then the prior for each phase
   not reached, what's left of the one it's in, and for a stepping stage its steps left at a pace blended from the prior's and its own:
-  `(w·prior + n·own) / (w + n)`, where `own` is TensorD's `step_steady_ms` (the median of its last five steps after the first), `n` the
+  `(w·prior + n·own) / (w + n)`, where `own` is Engine's `step_steady_ms` (the median of its last five steps after the first), `n` the
   steps it has after its first, and `w` 3 for this machine's history, 2 for its GPU's, halved when scaled. Its first step is never its
   pace once another step is in; with no prior, its first step's time is, until then. A phase that overruns counts as done until its
   next starts. What its machine says before the prior's first stage (`importing <package>`, `starting the executor`, `loading …`) is
@@ -342,7 +342,7 @@ keeps its machine's GPU in `gpu` from the moment it has a machine.
 The machine owns its GPU width (cl-816): a lone job runs wide, several queued jobs one GPU each; Calcifer never picks a width and sends
 `gpus` only when a person asked for a count. It sends each job where it finishes soonest:
 
-- Calcifer quotes each machine a job may go to itself (cl-967), from the Status it pushes, with the estimator TensorD packs its queue by
+- Calcifer quotes each machine a job may go to itself (cl-967), from the Status it pushes, with the estimator Engine packs its queue by
   (`api::estimate::quote`): each job by `function` (`org/pkg/fn@release`, local code `sha256:<manifest>/fn`), `models` (each checkpoint's
   lane commit, bytes and repository, from its Hub card), `size` (its function's own variables, else `JobSize::of` its payload), `gpu` and `prior`
   (this computer's runs of it at one width on that machine, else on its kind, each with its size; `prior_runs`, how many of that machine's
@@ -396,15 +396,15 @@ kernel built, kernels compiled, another degree): as soon as its time so far is a
 
 ### Machines on this minor
 
-Work goes only to a machine whose TensorD is on this cozy's major and minor (Paul, 11-07: pre-launch, no support for older
+Work goes only to a machine whose Engine is on this cozy's major and minor (Paul, 11-07: pre-launch, no support for older
 machines). Before a run is sent, and before a machine is quoted for work going now, one on another minor is updated to this cozy,
-the update `POST /v1/machines/{name}/update` makes with `tensord` (once per boot of it, for all that send there): `local` to the cozy
+the update `POST /v1/machines/{name}/update` makes with `engine` (once per boot of it, for all that send there): `local` to the cozy
 installed here, another to this release, or a dev build's own binary on a machine of this computer's platform. What is
 sent there waits, saying `updating <name> to cozy <release> first`, and `cozy run` follows the update (`preparing`), then asks again.
-A rental boots its image's TensorD, so one on an older minor is updated before its first run. One added from another computer, or
-with runs going, is left as it is: the run fails `409 machine_other_minor`, its `next` `cozy machine update <name> --tensord
+A rental boots its image's Engine, so one on an older minor is updated before its first run. One added from another computer, or
+with runs going, is left as it is: the run fails `409 machine_other_minor`, its `next` `cozy machine update <name> --engine
 <release or this binary>`; so does a failed update. Every run goes in one admission, `POST /v1/runs/batch` (one run is a batch of one); an update
-alone goes by `POST /v1/runs`, which every TensorD takes.
+alone goes by `POST /v1/runs`, which every Engine takes.
 
 ### Machines and rentals
 <!-- cl-716 C -->
@@ -452,7 +452,7 @@ A machine is this computer's (`local`, started when used), a rental, or another 
 - `POST /v1/machines/{name}/keepalive`: `Keepalive`. It restarts a rental's 15-minute idle clock once the
   machine acknowledges.
 - `POST /v1/machines/{name}/update` (`MachineUpdate`), with an `Idempotency-Key`: the machine's Runtime,
-  TensorFS and TensorD (its `cozy`) in one update, a job of the machine's (cl-1028), and one restart. Any other run for that machine waits here for its end, saying `getting <name> ready`, and goes to what it became.
+  TensorFS and Engine (its `cozy`) in one update, a job of the machine's (cl-1028), and one restart. Any other run for that machine waits here for its end, saying `getting <name> ready`, and goes to what it became.
   - Each component is `{"version": "0.33.1"}` or `{"file": {sha256, name, version?}}`, a dev build sent first (`PUT /v1/files`): a wheel
     `name`d `<distribution>-<version>-….whl`, or a `cozy` binary and the release it says it is (`cozy --version`), when it says one.
   - A wheel version that PyPI lacks is fetched from its GitHub prerelease, matched to the machine's platform.
@@ -477,7 +477,7 @@ A machine is this computer's (`local`, started when used), a rental, or another 
   `power_brake`, what holds its clock back now. A machine from before cl-1191 says only busy and memory used.
 - `GET /v1/machines/{name}/gpus/now` (cl-1191, `cozy machine show`): one `GpuUse`, read at once. One whose Cozy predates cl-1100 is
   `404 machine_gpu_use_unknown`; one not up is `503 machine_booting`.
-- `GET /v1/machines/{name}/logs/{tensord|tensorfs|memory}?lines=N&since_ms=T`, and on `local` `logs/calcifer`, Calcifer's own (`400 log_not_kept` elsewhere; the CLI reads its file, so it works with Calcifer down):
+- `GET /v1/machines/{name}/logs/{engine|tensorfs|memory}?lines=N&since_ms=T`, and on `local` `logs/calcifer`, Calcifer's own (`400 log_not_kept` elsewhere; the CLI reads its file, so it works with Calcifer down):
   - The newest `N` whole lines (`0`: all), as `text/plain`. `since_ms` drops the lines before the first one
     stamped at or after `T`.
   - With `Accept: text/event-stream`, each batch follows as `{"type": "lines", after, text}`, with `id:` set to
@@ -563,7 +563,7 @@ sends it back. A code lives 10 minutes, and a wrong answer leaves it waiting.
   header's records of where it came from (`inherited`, `composed`, `added`, `provenance`, `family`, `adapter`). `resolves_to`
   is the release a run naming this one takes, its series' newest fix. `gpus=8.9[,…]` (dev-only `--gpu`), with `components=`:
   only the lane the Hub resolves the release to for those GPUs and a slot reading those components, memory unasked, as
-  TensorD asks for a slot that takes encoded weights; `resolved` says it and why a better lane was passed over.
+  Engine asks for a slot that takes encoded weights; `resolved` says it and why a better lane was passed over.
 - `PATCH /v1/models/{org}/{name}` `{hub, family, tags, add_tags, remove_tags, triggers, strength}`:
   `ModelEdited {model, warnings}`, the model as `GET` reads it. Each field given is set, an absent one
   kept: `family` empty or `none` clears the label (its weights' family shows then); `tags` replaces them
@@ -909,8 +909,8 @@ The CLI resolves the current directory to an existing project and sends its abso
 | `machine rent <sku>` | `POST /v1/rental-quotes`, `POST /v1/machines` (rent), then `GET /v1/events` until ready or ended |
 | `machine end <name> [--force]` | `DELETE /v1/machines/{name}`, then `GET /v1/events` until ended |
 | `machine keepalive <name>` | `POST /v1/machines/{name}/keepalive` |
-| `machine update <name> [--runtime\|--tensorfs\|--tensord V\|PATH]` | a file `HEAD`/`PUT /v1/files/sha256:<hex>`, `POST /v1/machines/{name}/update`, then its job's events. A project directory is built here first |
+| `machine update <name> [--runtime\|--tensorfs\|--engine V\|PATH]` | a file `HEAD`/`PUT /v1/files/sha256:<hex>`, `POST /v1/machines/{name}/update`, then its job's events. A project directory is built here first |
 | `machine add <name> <address>` | `POST /v1/machines` (add) |
 | `machine authorize <key> [--remove]` | `PUT` or `DELETE /v1/machines/local/authorized-keys/{key}` |
 | `machine ssh <name>` | `GET /v1/machines/{name}` for its address, then `ssh` here |
-| `update` (moving `local` to the new cozy) | `POST /v1/machines/local/update` with `{"tensord": {"version": V}}` |
+| `update` (moving `local` to the new cozy) | `POST /v1/machines/local/update` with `{"engine": {"version": V}}` |

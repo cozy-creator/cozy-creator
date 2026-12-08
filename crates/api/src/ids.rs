@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 /// A run's id: the caller's id on the machine (`RunRequest.id`), the same in Calcifer, the CLI
-/// and TensorD. Minted as `run-` and 24 hex characters; any 1–256 bytes are accepted, so runs
+/// and Engine. Minted as `run-` and 24 hex characters; any 1–256 bytes are accepted, so runs
 /// another client sent keep their ids.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

@@ -58,7 +58,7 @@ pod() { timeout "${T:-120}" cozy machine ssh "$NAME" "$@"; }
 for i in $(seq 1 20); do pod true < /dev/null > /dev/null 2>&1 && break; [ "$i" = 20 ] && fail "no SSH into $NAME"; sleep 15; done
 T=60 pod "cat > /tmp/load.py" < "$FIX/load.py" || fail "load.py"
 T=60 pod "cat > /tmp/lm.py" < "$HERE/fixtures/lm-construct/pod.py" || fail "pod.py"
-step update machine update "$NAME" --tensord "$(command -v cozy)" --runtime "$RT" --tensorfs "${TF[${names[0]}]}" -y || fail "the update"
+step update machine update "$NAME" --engine "$(command -v cozy)" --runtime "$RT" --tensorfs "${TF[${names[0]}]}" -y || fail "the update"
 say "pod: $(cozy machine show "$NAME" --json | jq -r '"cozy \(.status.version) · Runtime \(.status.runtime) · TensorFS \(.status.tensorfs) · GPU 0 \(.status.gpus[0].name)"')"
 T=60 pod "nproc; free -g | sed -n 2p; df -h /var/lib/cozy | tail -1; lsblk -d -o NAME,MODEL,ROTA,SIZE 2>/dev/null | head -5; uname -r" < /dev/null > "$OUT/host.txt" 2>&1
 say "host: $(tr '\n' ';' < "$OUT/host.txt" | cut -c1-400)"
@@ -116,8 +116,8 @@ if [ "$H3" = true ]; then
 fi
 say "checkpoints: qwen-image-2 ${QCK:-none}, h3 ${HCK:-none}"
 [ -n "$QCK" ] || fail "qimg-first named no checkpoint"
-PY=$(T=60 pod "ls -t /var/lib/cozy/tensord/generations/*/env/bin/python | head -1" < /dev/null 2> /dev/null | tail -1)
-# The store an executor reads (TensorD imposes TENSORFS_HOME on it): the first runs' executors are still up.
+PY=$(T=60 pod "ls -t /var/lib/cozy/engine/generations/*/env/bin/python | head -1" < /dev/null 2> /dev/null | tail -1)
+# The store an executor reads (Engine imposes TENSORFS_HOME on it): the first runs' executors are still up.
 HOME_TFS=$(T=60 pod "for e in /proc/[0-9]*/environ; do tr '\\0' '\\n' < \$e 2>/dev/null | sed -n 's/^TENSORFS_HOME=//p'; done | sort -u | head -1" < /dev/null 2> /dev/null | tail -1)
 [[ $PY == /var/lib/cozy/* ]] && [ -n "$HOME_TFS" ] || fail "no executor environment ($PY) or store ($HOME_TFS)"
 say "executor python $PY, store $HOME_TFS"
@@ -141,7 +141,7 @@ for a in "${names[@]}"; do
   fi
   fresh
   # The newest executor environment: an update and the runs after it make new ones, and the old ones are collected.
-  PY=$(T=60 pod "ls -t /var/lib/cozy/tensord/generations/*/env/bin/python | head -1" < /dev/null 2> /dev/null | tail -1)
+  PY=$(T=60 pod "ls -t /var/lib/cozy/engine/generations/*/env/bin/python | head -1" < /dev/null 2> /dev/null | tail -1)
   [[ $PY == /var/lib/cozy/* ]] || fail "$a: no executor environment ($PY)"
   load "$a-ceiling-empty" "$a" '' ceiling-empty
   load "$a-fill" "$a" '' fill "$QCK" transformer,text_encoder,vae 2 alone

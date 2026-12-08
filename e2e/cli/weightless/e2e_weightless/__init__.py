@@ -1,4 +1,4 @@
-"""The cli suite's weightless requests: from cozy through TensorD, the Runtime and TensorFS to the executor's
+"""The cli suite's weightless requests: from cozy through Engine, the Runtime and TensorFS to the executor's
 reply and back, with no model, so they run on any computer."""
 
 import time

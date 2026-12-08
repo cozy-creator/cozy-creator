@@ -10,9 +10,10 @@ members = [
     "crates/cli",
     "crates/cozy",
     "crates/cozy-runtime",
-    "crates/strassen",
+    "crates/engine",
     "crates/executor-api",
     "crates/llm",
+    "crates/machine-daemon",
     "crates/models/flux-2",
     "crates/models/ltx-2.5",
     "crates/models/minimax-h3",
@@ -22,7 +23,7 @@ members = [
     "crates/platform",
     "crates/project-vault",
     "crates/project-mount",
-    "crates/tensord",
+    "crates/strassen",
     "crates/tensorfs",
     "crates/tensorfs-cuda",
     "crates/tensorfs-py",
@@ -54,7 +55,7 @@ needs = { path = "crates/needs" }
 platform = { path = "crates/platform", default-features = false }
 project-vault = { path = "crates/project-vault" }
 project-mount = { path = "crates/project-mount" }
-tensord = { path = "crates/tensord" }
+engine = { path = "crates/engine" }
 # Without `net` unless a member asks for it: api needs only the format.
 tensorfs = { path = "crates/tensorfs", default-features = false }
 tensorfs-cuda = { path = "crates/tensorfs-cuda" }

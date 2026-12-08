@@ -58,7 +58,7 @@ COLD_NOTE = 0.25  # a cold total this far over its baseline's is noted: one samp
 H2D_FLOOR_GBPS = 10  # every healthy 4090 host measured 13-27 GB/s; cooro's 3.33 cost Cozy's H3 about 24 s (xs-176)
 POD_RANGE = {'attention_ms': 0.12, 'conv_ms': 0.12, 'gemm_ms': 0.12, 'h2d_gbps': 0.35, 'disk_gbps': 0.6,
              'python_ms': 0.5, 'launch_us': 0.5, 'tokenize_ms': 0.5, 'exec_fork_ms': 0.75, 'cuda_init_ms': 0.5}
-# Whatever is stored: a host whose executor took this long is the slow class (its record's legs, TensorD's own reads).
+# Whatever is stored: a host whose executor took this long is the slow class (its record's legs, Engine's own reads).
 # CUDA init grows with the GPUs it opens: five 2x 4090 hosts in a row read 1545-1616 ms (11-10), the 1x slow class 1.7-2.6 s.
 HOST_CEILING = {'exec_fork_ms': 220.0, 'cuda_init_ms': 1300.0}
 CUDA_INIT_PER_GPU = 400.0
@@ -154,7 +154,7 @@ class Reference(TypedDict, total=False):
     limit_gib: float | None
     disk_stall_s: float  # pod.sh disk: the longest any disk held requests in flight and completed none
     disk_read_gbps: float
-    clock_mhz: float  # TensorD's reads of the calibrate call: its SM clock and hottest temperature
+    clock_mhz: float  # Engine's reads of the calibrate call: its SM clock and hottest temperature
     temperature_c: float
     attention_ms: float
     conv_ms: float

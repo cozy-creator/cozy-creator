@@ -181,7 +181,7 @@ def main() -> int:
             if isinstance(run.get("id"), str):
                 scanner.add(cast(str, run["id"]))
     # The births the machine keeps of the view's executors (cl-1064): kept while it is unlocked, gone with its lock.
-    kept_in = Path.home() / ".cozy/machine/var/lib/cozy/tensord/private-executors"
+    kept_in = Path.home() / ".cozy/machine/var/lib/cozy/engine/private-executors"
     digest = hashlib.sha256(cast(str, vault["view"]).encode()).hexdigest()
 
     def births_kept() -> bool:

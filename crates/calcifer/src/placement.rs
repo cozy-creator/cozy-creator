@@ -492,7 +492,7 @@ fn last_picture(api: &Arc<Api>, on: &On, name: &str) -> Result<Picture, String> 
     Ok(Picture { on: on.clone(), name: name.to_owned(), frame: linked(api, name, frame), ready_at_ms: None, ahead: vec![], references: Arc::default() })
 }
 
-/// Whether `frame` is its machine's whole picture: TensorD answers its status while it starts with its identity and boot step alone
+/// Whether `frame` is its machine's whole picture: Engine answers its status while it starts with its identity and boot step alone
 /// (`booting`), no GPUs, queue or installs (cl-1107, the user-flow: cibo, starting at 01:38:15 and again at 01:46:46 for an update, was
 /// quoted from that as a machine with no GPU and nothing held, a minute of work, and took request 3, then request 4's move).
 fn whole(frame: &v1::StatusFrame) -> bool {

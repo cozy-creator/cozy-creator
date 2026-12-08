@@ -28,7 +28,7 @@ module.exports = defineConfig({
   testMatch: '*.spec.js',
   globalSetup: require.resolve('./setup.js'),
   outputDir: join(out, 'results'),
-  // 3 browsers on a 4-vCPU runner leave a core for Calcifer, TensorD and the Hub.
+  // 3 browsers on a 4-vCPU runner leave a core for Calcifer, Engine and the Hub.
   workers: 3,
   fullyParallel: true,
   retries: process.env.CI ? 1 : 0,

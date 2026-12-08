@@ -110,7 +110,7 @@ pub(super) fn lanes(uses: &[Use]) -> Vec<Lane<'_>> {
         i
     }
     // A run's object equal to a model's file (H3's tokenizer, in the package run from source) made the model's whole lane
-    // the run's, held by TensorD while it keeps the run's objects (group-disk 43875722356).
+    // the run's, held by Engine while it keeps the run's objects (group-disk 43875722356).
     let alone = |u: &Use| u.digests.len() == 1 && u.digests.contains(&u.name);
     for (i, u) in uses.iter().enumerate() {
         for j in u.digests.iter().filter_map(|d| at.get(d.as_str()).copied()).filter(|&j| j == i || !alone(&uses[j])) {
