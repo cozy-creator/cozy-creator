@@ -363,6 +363,9 @@ pub struct LlmHiddenStateQuery {
     /// Optional hidden-state packing mode (`"gemma_ltx2_normalized"` for LTX-2.5).
     pub packing: Option<String>,
     pub hf_hidden_state_index: bool,
+    /// When `true`, also append `HiddenStateTarget::FinalNorm` (`result_norm`) after `layers`
+    /// (used by `p-h3-image` Qwen3-VL-4B layers `[12, 18, 24, 30]` + post-final-norm layer `35`).
+    pub include_final_norm: bool,
     pub concat_layers: bool,
     pub add_special_tokens: bool,
     pub parse_special: bool,
@@ -395,6 +398,7 @@ impl LlmHiddenStateQuery {
             gemma4_all_layers: None,
             packing: None,
             hf_hidden_state_index: false,
+            include_final_norm: false,
             concat_layers: true,
             add_special_tokens: false,
             parse_special: true,
@@ -443,6 +447,7 @@ impl LlmHiddenStateQuery {
             gemma4_all_layers: None,
             packing: None,
             hf_hidden_state_index: false,
+            include_final_norm: false,
             concat_layers: true,
             add_special_tokens: false,
             parse_special: true,
@@ -470,6 +475,7 @@ impl LlmHiddenStateQuery {
             gemma4_all_layers: Some(num_transformer_layers),
             packing: Some("gemma_ltx2_normalized".into()),
             hf_hidden_state_index: false,
+            include_final_norm: false,
             concat_layers: true,
             add_special_tokens: true,
             parse_special: true,
@@ -491,6 +497,7 @@ impl LlmHiddenStateQuery {
             gemma4_all_layers: None,
             packing: None,
             hf_hidden_state_index: false,
+            include_final_norm: false,
             concat_layers: true,
             add_special_tokens: true,
             parse_special: true,
@@ -504,9 +511,15 @@ impl LlmHiddenStateQuery {
         }
     }
 
-    /// Build a `p-h3-image` Qwen3-VL-4B hidden-state request tapping HF hidden-state layers
-    /// `[12, 18, 24, 30, 35]` (`hf_hidden_state_index = true`, `concat_layers = true`) with up to
+    /// Build a `p-h3-image` Qwen3-VL-4B hidden-state request tapping 0-based decoder layers
+    /// `[12, 18, 24, 30]` (`l_out-{12,18,24,30}`, HF hidden states `13, 19, 25, 31`) plus final
+    /// post-RMSNorm layer `35` (`include_final_norm = true` -> `result_norm`, HF hidden state `36`)
+    /// with `hf_hidden_state_index = false`, `concat_layers = true`, and up to
     /// [`minimax_h3::PH3_IMAGE_MAX_PICTURES`] (8) multimodal reference images.
+    ///
+    /// Mirrors `packages/p-h3-image/p_h3_image/model.py`: whenever `references` is non-empty,
+    /// prepends `"Edit <Picture 1>. "` unless the prompt (ignoring leading whitespace) already
+    /// begins with `"Edit <Picture 1>."` or `"subject_definitions:"`.
     pub fn p_h3_image_qwen3_vl(
         prompt: impl Into<String>,
         references: Vec<LlmRefMedia>,
@@ -517,12 +530,24 @@ impl LlmHiddenStateQuery {
         } else {
             Qwen3VlMode::Ref2va
         };
+        let raw_prompt = prompt.into();
+        let formatted_prompt = if !references.is_empty()
+            && !raw_prompt.trim_start().starts_with("Edit <Picture 1>.")
+            && !raw_prompt.trim_start().starts_with("subject_definitions:")
+        {
+            format!("Edit <Picture 1>. {raw_prompt}")
+        } else {
+            raw_prompt
+        };
         Self {
-            prompt: prompt.into(),
-            layers: minimax_h3::PH3_IMAGE_TEXT_LAYERS.to_vec(),
+            prompt: formatted_prompt,
+            // 0-based decoder outputs l_out-{12,18,24,30}; the 5th layer (decoder layer 35,
+            // HF hidden state 36) is tied to post-final-norm `last_hidden_state` (`result_norm`).
+            layers: minimax_h3::PH3_IMAGE_TEXT_LAYERS[..4].to_vec(),
             gemma4_all_layers: None,
             packing: None,
-            hf_hidden_state_index: true,
+            hf_hidden_state_index: false,
+            include_final_norm: true,
             concat_layers: true,
             add_special_tokens: false,
             parse_special: true,
@@ -538,17 +563,26 @@ impl LlmHiddenStateQuery {
 
     /// Build a `flux-3-klein` Qwen3-VL-4B hidden-state request tapping HF hidden-state layers
     /// `FLUX3_TEXT_LAYERS` `[4, 8, 12, 16, 20, 24, 28, 32]` (`hf_hidden_state_index = true`,
-    /// `concat_layers = true`, `pad_multiple = Some(80)`, `max_length = Some(4096)`).
+    /// `concat_layers = true`, `pad_multiple = Some(80)`, `max_length = Some(4096)`), formatted
+    /// with Qwen3-VL-4B-Instruct's `apply_chat_template([{"role": "user", "content": prompt}],
+    /// add_generation_prompt=True)`:
+    /// `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n` (`parse_special = true`,
+    /// `add_special_tokens = false`).
     pub fn flux3_klein_qwen3_vl(
         prompt: impl Into<String>,
         expected_hidden_dim: Option<usize>,
     ) -> Self {
+        let formatted = format!(
+            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+            prompt.into()
+        );
         Self {
-            prompt: prompt.into(),
+            prompt: formatted,
             layers: flux_3_klein::FLUX3_TEXT_LAYERS.to_vec(),
             gemma4_all_layers: None,
             packing: None,
             hf_hidden_state_index: true,
+            include_final_norm: false,
             concat_layers: true,
             add_special_tokens: false,
             parse_special: true,
@@ -582,6 +616,7 @@ impl LlmHiddenStateQuery {
             gemma4_all_layers: None,
             packing: None,
             hf_hidden_state_index: false,
+            include_final_norm: false,
             concat_layers: true,
             add_special_tokens: false,
             parse_special: true,
@@ -612,6 +647,7 @@ impl LlmHiddenStateQuery {
             gemma4_all_layers: None,
             packing: None,
             hf_hidden_state_index: false,
+            include_final_norm: false,
             concat_layers: true,
             add_special_tokens: false,
             parse_special: true,
@@ -639,6 +675,9 @@ impl LlmHiddenStateQuery {
             obj.insert("packing".into(), json!(packing));
         }
         obj.insert("hf_hidden_state_index".into(), json!(self.hf_hidden_state_index));
+        if self.include_final_norm {
+            obj.insert("include_final_norm".into(), json!(true));
+        }
         obj.insert("dtype".into(), json!("bf16"));
         obj.insert("format".into(), json!("safetensors"));
         obj.insert("concat_layers".into(), json!(self.concat_layers));
@@ -1582,7 +1621,7 @@ pub fn resolve_p_h3_image_hidden_states_cached(
             prompt,
             16,
             expected_hidden_dim,
-            &["hf-12", "hf-18", "hf-24", "hf-30", "hf-35"],
+            &["l_out-12", "l_out-18", "l_out-24", "l_out-30", "result_norm"],
         ));
     }
     Err(Error::Config(format!(
@@ -2775,10 +2814,13 @@ pub(crate) mod tests {
                     Command::Invoke(inv) => {
                         let req_payload = last_payload.take().expect("prepare before invoke");
                         let prompt = req_payload["prompt"].as_str().unwrap_or("");
-                        let captured_layers: Vec<String> = expected_layers
+                        let mut captured_layers: Vec<String> = expected_layers
                             .iter()
                             .map(|l| format!("l_out-{l}"))
                             .collect();
+                        if req_payload["include_final_norm"].as_bool() == Some(true) {
+                            captured_layers.push("result_norm".to_owned());
+                        }
                         let mut hs_bytes = Vec::with_capacity(seq_len * hidden_dim * 2);
                         let seed = prompt.bytes().fold(1u64, |a, b| a.wrapping_mul(31).wrapping_add(u64::from(b)));
                         for i in 0..(seq_len * hidden_dim) {
@@ -3660,14 +3702,55 @@ pub(crate) mod tests {
 
     #[test]
     fn tier2_hidden_state_queries_match_exact_layer_and_prompt_contracts() {
-        // 1. p-h3-image Qwen3-VL-4B: HF layers [12, 18, 24, 30, 35], concat_layers=true, <=8 refs.
+        // 1. p-h3-image Qwen3-VL-4B: 0-based decoder outputs l_out-{12,18,24,30} + post-final-norm
+        //    layer 35 (`result_norm`), hf_hidden_state_index=false, concat_layers=true, <=8 refs.
         let ph3 = LlmHiddenStateQuery::p_h3_image_qwen3_vl("lantern", vec![], Some(12_800));
-        assert_eq!(ph3.layers, vec![12, 18, 24, 30, 35]);
-        assert!(ph3.hf_hidden_state_index);
+        assert_eq!(ph3.layers, vec![12, 18, 24, 30]);
+        assert!(!ph3.hf_hidden_state_index);
+        assert!(ph3.include_final_norm);
         assert!(ph3.concat_layers);
         assert!(!ph3.add_special_tokens);
         assert!(ph3.parse_special);
         assert_eq!(ph3.qwen3vl_mode, Some(Qwen3VlMode::T2va));
+        assert_eq!(ph3.prompt, "lantern");
+        let ph3_wire = ph3.to_prepare_payload();
+        assert_eq!(ph3_wire["layers"], json!([12, 18, 24, 30]));
+        assert_eq!(ph3_wire["hf_hidden_state_index"], json!(false));
+        assert_eq!(ph3_wire["include_final_norm"], json!(true));
+
+        // Edit / upscale `"Edit <Picture 1>. "` prefixing (and non-double-prepending).
+        let one_ref = || vec![LlmRefMedia::Image(LlmRgbImage::new(2, 2, vec![0u8; 12]).unwrap())];
+        let ph3_edit =
+            LlmHiddenStateQuery::p_h3_image_qwen3_vl("make the sky twilight", one_ref(), Some(12_800));
+        assert_eq!(ph3_edit.qwen3vl_mode, Some(Qwen3VlMode::Ref2va));
+        assert_eq!(ph3_edit.prompt, "Edit <Picture 1>. make the sky twilight");
+
+        let ph3_upscale = LlmHiddenStateQuery::p_h3_image_qwen3_vl(
+            minimax_h3::PH3_IMAGE_UPSCALE_PROMPT,
+            one_ref(),
+            Some(12_800),
+        );
+        assert_eq!(
+            ph3_upscale.prompt,
+            format!("Edit <Picture 1>. {}", minimax_h3::PH3_IMAGE_UPSCALE_PROMPT)
+        );
+
+        let ph3_already_prefixed = LlmHiddenStateQuery::p_h3_image_qwen3_vl(
+            "  Edit <Picture 1>. keep the lantern bright",
+            one_ref(),
+            Some(12_800),
+        );
+        assert_eq!(
+            ph3_already_prefixed.prompt,
+            "  Edit <Picture 1>. keep the lantern bright"
+        );
+
+        let ph3_subject_defs = LlmHiddenStateQuery::p_h3_image_qwen3_vl(
+            "subject_definitions: lantern",
+            one_ref(),
+            Some(12_800),
+        );
+        assert_eq!(ph3_subject_defs.prompt, "subject_definitions: lantern");
 
         // Refuse > 8 references loudly.
         let too_many_refs: Vec<LlmRefMedia> = (0..9)
@@ -3684,13 +3767,26 @@ pub(crate) mod tests {
             .is_err()
         );
 
-        // 2. flux-3-klein Qwen3-VL-4B: HF layers [4,8,12,16,20,24,28,32], pad_multiple=80, max_length=4096.
+        // 2. flux-3-klein Qwen3-VL-4B: HF layers [4,8,12,16,20,24,28,32], Qwen3-VL chat template,
+        //    pad_multiple=80, max_length=4096, parse_special=true, add_special_tokens=false.
         let f3 = LlmHiddenStateQuery::flux3_klein_qwen3_vl("emerald teapot", Some(20_480));
         assert_eq!(f3.layers, vec![4, 8, 12, 16, 20, 24, 28, 32]);
         assert!(f3.hf_hidden_state_index);
+        assert!(!f3.include_final_norm);
         assert!(f3.concat_layers);
+        assert!(!f3.add_special_tokens);
+        assert!(f3.parse_special);
         assert_eq!(f3.pad_multiple, Some(80));
         assert_eq!(f3.max_length, Some(4096));
+        assert_eq!(
+            f3.prompt,
+            "<|im_start|>user\nemerald teapot<|im_end|>\n<|im_start|>assistant\n"
+        );
+        let f3_empty = LlmHiddenStateQuery::flux3_klein_qwen3_vl("", Some(20_480));
+        assert_eq!(
+            f3_empty.prompt,
+            "<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n"
+        );
 
         // 3. krea-2 Qwen3-VL-4B: l_out indices [1,4,7,...,34], hf=false, drop_idx=34, max_length=546.
         let k2 = LlmHiddenStateQuery::krea2_qwen3_vl("alpine lake", Some(30_720));

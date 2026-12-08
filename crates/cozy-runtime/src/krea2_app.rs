@@ -20,14 +20,15 @@ use std::time::Instant;
 use krea_2::{
     KREA2_RAW_DEFAULT_GUIDANCE, KREA2_RAW_DEFAULT_STEPS, KREA2_TURBO_DEFAULT_GUIDANCE,
     KREA2_TURBO_DEFAULT_STEPS, Krea2BuiltinAdapter, Krea2ControlMode, Krea2ForwardConditioning,
-    Krea2GenerateParams, Krea2Pipeline,
+    Krea2GenerateParams, Krea2Pipeline, pack_krea2_latents,
 };
 use serde_json::Value;
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::v1::tensor::DType;
+use strassen::v1::nn;
+use strassen::v1::tensor::{DType, Layout, Tensor};
 use strassen::{Error, Result};
 
 use crate::llm_client::{
@@ -36,6 +37,7 @@ use crate::llm_client::{
 use crate::media_io::{
     ImageFormat, ImageInputSource, encode_rgb_with_format, encode_rgba_with_format,
 };
+use crate::minimax_h3_app::resize_rgb8;
 use crate::sdxl_app::deterministic_gaussian_f32;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 
@@ -55,6 +57,7 @@ use tensorfs::store::Checkpoint;
 pub struct Krea2RequestExtras {
     pub control_mode: Krea2ControlMode,
     pub control_image: Option<ImageInputSource>,
+    pub mask_image: Option<ImageInputSource>,
     pub reference_images: Vec<ImageInputSource>,
     pub output_format: ImageFormat,
     pub hidden_states_path: Option<PathBuf>,
@@ -66,6 +69,7 @@ impl Default for Krea2RequestExtras {
         Self {
             control_mode: Krea2ControlMode::Base,
             control_image: None,
+            mask_image: None,
             reference_images: Vec::new(),
             output_format: ImageFormat::Png,
             hidden_states_path: None,
@@ -130,6 +134,14 @@ impl Krea2RequestExtras {
             .map(|v| ImageInputSource::from_json(v, inputs_map, "control_image"))
             .transpose()?;
 
+        let mask_image = obj
+            .get("mask_image")
+            .or_else(|| obj.get("inpaint_mask"))
+            .or_else(|| obj.get("mask"))
+            .filter(|v| !v.is_null())
+            .map(|v| ImageInputSource::from_json(v, inputs_map, "mask_image"))
+            .transpose()?;
+
         let mut reference_images = Vec::new();
         if let Some(arr_val) = obj
             .get("reference_images")
@@ -174,6 +186,7 @@ impl Krea2RequestExtras {
         Ok(Self {
             control_mode,
             control_image,
+            mask_image,
             reference_images,
             output_format,
             hidden_states_path,
@@ -184,6 +197,9 @@ impl Krea2RequestExtras {
     pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
         if let Some(ref mut src) = self.control_image {
             src.resolve_inputs(inputs_map);
+        }
+        if let Some(ref mut mask) = self.mask_image {
+            mask.resolve_inputs(inputs_map);
         }
         for r in &mut self.reference_images {
             r.resolve_inputs(inputs_map);
@@ -232,6 +248,250 @@ pub fn prepare_krea2_conditioning_cached(
     Ok(hs)
 }
 
+/// Validate Krea 2 control/reference/mask inputs loudly (refusing silent drops or unconditioned
+/// execution when a built-in control mode requires an input image).
+pub fn validate_krea2_control_inputs(extras: &Krea2RequestExtras) -> Result<()> {
+    if extras.mask_image.is_some()
+        && extras.control_mode != Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Inpaint)
+    {
+        return Err(Error::Config(
+            "Krea 2 `mask_image` is only supported with `control_mode = inpaint`".into(),
+        ));
+    }
+    match extras.control_mode {
+        Krea2ControlMode::Base => {
+            if extras.control_image.is_some() {
+                return Err(Error::Config(
+                    "Krea 2 `control_mode = base` does not accept `control_image` (specify `control_mode` = `depth`, `pose`, `lineart`, `inpaint`, or `edit`)"
+                        .into(),
+                ));
+            }
+        }
+        Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit) => {
+            if extras.control_image.is_none() && extras.reference_images.is_empty() {
+                return Err(Error::Config(
+                    "Krea 2 `control_mode = edit` requires at least one reference image (`reference_images` or `control_image`/`image`)"
+                        .into(),
+                ));
+            }
+        }
+        Krea2ControlMode::Builtin(
+            adapter @ (Krea2BuiltinAdapter::Depth
+            | Krea2BuiltinAdapter::Pose
+            | Krea2BuiltinAdapter::Lineart
+            | Krea2BuiltinAdapter::Inpaint),
+        ) => {
+            if extras.control_image.is_none() {
+                return Err(Error::Config(format!(
+                    "Krea 2 `control_mode = {}` requires a `control_image` (or `image`)",
+                    adapter.as_str()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Upload RGB8 `[H, W, 3]` pixels normalized to `[-1.0, 1.0]` as `[1, 3, H, W]` BF16 NCHW,
+/// optionally zeroing masked regions (`pixels * (1.0 - mask)` for inpainting).
+fn upload_rgb8_nchw_bf16(
+    ctx: &StepCtx,
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    inpaint_mask_01: Option<&[f32]>,
+) -> Result<Tensor> {
+    let hw = width * height;
+    let mut nchw = vec![0.0f32; 3 * hw];
+    for idx in 0..hw {
+        let keep = inpaint_mask_01.map_or(1.0f32, |m| (1.0 - m[idx]).clamp(0.0, 1.0));
+        let base = idx * 3;
+        nchw[idx] = ((f32::from(rgb[base]) / 127.5) - 1.0) * keep;
+        nchw[hw + idx] = ((f32::from(rgb[base + 1]) / 127.5) - 1.0) * keep;
+        nchw[2 * hw + idx] = ((f32::from(rgb[base + 2]) / 127.5) - 1.0) * keep;
+    }
+    let t = ctx.from_host_f32_as_bf16(&nchw, [1, 3, height, width])?;
+    Ok(t.with_layout(Layout::Nchw))
+}
+
+/// Copy a scratch-allocated tensor into a persistent buffer that survives `ctx.begin_step()`
+/// across multi-image loops.
+fn persist_krea2_tensor(ctx: &StepCtx, src: &Tensor) -> Result<Tensor> {
+    let c = nn::contiguous(ctx, src)?;
+    let mut dst = ctx.alloc_persistent(c.dim_vec(), c.dtype())?;
+    nn::copy_into(ctx, &c, &mut dst)?;
+    Ok(dst.with_layout(src.layout()))
+}
+
+fn snap_to_positive_stride(dim: u32, stride: u32) -> u32 {
+    if dim > 0 && dim.is_multiple_of(stride) {
+        dim
+    } else {
+        ((dim + stride / 2) / stride).max(1) * stride
+    }
+}
+
+struct EncodedKrea2Conditioning {
+    channel_control: Option<Tensor>,
+    ref_latents: Option<Tensor>,
+    ref_grid_shapes: Vec<(usize, usize)>,
+}
+
+/// Decode and VAE-encode Krea 2 `control_image` (plus optional inpaint `mask_image`) into
+/// `channel_control`, and `reference_images` (plus `control_image` in `Edit` mode) into
+/// sequence-concatenated `ref_latents` + `ref_grid_shapes`.
+fn encode_krea2_conditioning(
+    ctx: &StepCtx,
+    pipeline: &Krea2Pipeline,
+    extras: &Krea2RequestExtras,
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> Result<EncodedKrea2Conditioning> {
+    validate_krea2_control_inputs(extras)?;
+
+    let cfg = &pipeline.transformer.config;
+    let patch_size = cfg.patch_size.max(1);
+    let vae_scale = (stride as usize) / patch_size;
+
+    // 1. Channel-concat control latent for Depth / Pose / Lineart / Inpaint.
+    let channel_control = match extras.control_mode {
+        Krea2ControlMode::Builtin(
+            Krea2BuiltinAdapter::Depth
+            | Krea2BuiltinAdapter::Pose
+            | Krea2BuiltinAdapter::Lineart
+            | Krea2BuiltinAdapter::Inpaint,
+        ) => {
+            let ctrl_src = extras
+                .control_image
+                .as_ref()
+                .expect("validated control_image");
+            let (cw, ch, crgb) = ctrl_src.decode_rgb()?;
+            let ctrl_rgb = if cw == width && ch == height {
+                crgb
+            } else {
+                resize_rgb8(&crgb, cw, ch, width, height)
+            };
+
+            let mask_01: Option<Vec<f32>> = match extras.mask_image {
+                Some(ref mask_src) => {
+                    let (mw, mh, mrgb) = mask_src.decode_rgb()?;
+                    let mask_rgb = if mw == width && mh == height {
+                        mrgb
+                    } else {
+                        resize_rgb8(&mrgb, mw, mh, width, height)
+                    };
+                    let hw = (width as usize) * (height as usize);
+                    let mut mask = Vec::with_capacity(hw);
+                    for i in 0..hw {
+                        let b = i * 3;
+                        let lum = (0.299 * f32::from(mask_rgb[b])
+                            + 0.587 * f32::from(mask_rgb[b + 1])
+                            + 0.114 * f32::from(mask_rgb[b + 2]))
+                            / 255.0;
+                        mask.push(lum.clamp(0.0, 1.0));
+                    }
+                    Some(mask)
+                }
+                None => None,
+            };
+
+            let pixels = upload_rgb8_nchw_bf16(
+                ctx,
+                &ctrl_rgb,
+                width as usize,
+                height as usize,
+                mask_01.as_deref(),
+            )?;
+            let ctrl_latents = pipeline.encode_image_to_latents(ctx, &pixels)?;
+
+            // If an inpaint `img_in.modules_to_save` override carries an extra packed mask
+            // channel (`2 * in_channels + patch_size^2`), concatenate the downsampled packed mask.
+            let p2 = patch_size * patch_size;
+            let wants_mask_channels = pipeline
+                .transformer
+                .img_in_override
+                .as_ref()
+                .is_some_and(|ov| ov.control_in_channels == 2 * cfg.in_channels + p2);
+            let combined_ctrl = if let (Some(mask), true) = (mask_01.as_deref(), wants_mask_channels)
+            {
+                let lat_h = (height as usize) / vae_scale;
+                let lat_w = (width as usize) / vae_scale;
+                let mut mask_lat = vec![0.0f32; lat_h * lat_w];
+                let scale_area = (vae_scale * vae_scale) as f32;
+                for ly in 0..lat_h {
+                    for lx in 0..lat_w {
+                        let mut sum = 0.0f32;
+                        for dy in 0..vae_scale {
+                            let row = (ly * vae_scale + dy) * (width as usize);
+                            for dx in 0..vae_scale {
+                                sum += mask[row + lx * vae_scale + dx];
+                            }
+                        }
+                        mask_lat[ly * lat_w + lx] = sum / scale_area;
+                    }
+                }
+                let mask_nchw = ctx
+                    .from_host_f32_as_bf16(&mask_lat, [1, 1, lat_h, lat_w])?
+                    .with_layout(Layout::Nchw);
+                let packed_mask = pack_krea2_latents(ctx, &mask_nchw, patch_size)?;
+                nn::cat(ctx, &[&ctrl_latents, &packed_mask], -1)?
+            } else {
+                ctrl_latents
+            };
+            Some(persist_krea2_tensor(ctx, &combined_ctrl)?)
+        }
+        Krea2ControlMode::Base | Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit) => None,
+    };
+
+    // 2. Sequence-concatenated reference latents (`Edit` uses `control_image` + `reference_images`;
+    //    all other modes encode any provided `reference_images`).
+    let ref_sources: Vec<&ImageInputSource> =
+        if extras.control_mode == Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit) {
+            extras
+                .control_image
+                .iter()
+                .chain(extras.reference_images.iter())
+                .collect()
+        } else {
+            extras.reference_images.iter().collect()
+        };
+
+    let (ref_latents, ref_grid_shapes) = if ref_sources.is_empty() {
+        (None, Vec::new())
+    } else {
+        let mut encoded_refs: Vec<Tensor> = Vec::with_capacity(ref_sources.len());
+        let mut grids: Vec<(usize, usize)> = Vec::with_capacity(ref_sources.len());
+        for src in ref_sources {
+            let (rw, rh, rrgb) = src.decode_rgb()?;
+            let tw = snap_to_positive_stride(rw, stride);
+            let th = snap_to_positive_stride(rh, stride);
+            let sized = if tw == rw && th == rh {
+                rrgb
+            } else {
+                resize_rgb8(&rrgb, rw, rh, tw, th)
+            };
+            let pixels = upload_rgb8_nchw_bf16(ctx, &sized, tw as usize, th as usize, None)?;
+            let lat = pipeline.encode_image_to_latents(ctx, &pixels)?;
+            grids.push(((th / stride) as usize, (tw / stride) as usize));
+            encoded_refs.push(lat);
+        }
+        let cat = if encoded_refs.len() == 1 {
+            encoded_refs.pop().expect("len == 1")
+        } else {
+            let slices: Vec<&Tensor> = encoded_refs.iter().collect();
+            nn::cat(ctx, &slices, 1)?
+        };
+        (Some(persist_krea2_tensor(ctx, &cat)?), grids)
+    };
+
+    Ok(EncodedKrea2Conditioning {
+        channel_control,
+        ref_latents,
+        ref_grid_shapes,
+    })
+}
+
 /// Execute Krea 2 end-to-end against an already-constructed [`Krea2Pipeline`]
 /// (with wired [`krea_2::Krea2Vae`]). Works identically on both CPU and CUDA engines.
 #[allow(clippy::too_many_arguments)]
@@ -246,6 +506,9 @@ pub(crate) fn execute_krea2_with_pipeline<W: Write + Send>(
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
+    // Fail loudly before any LLM or GPU work if required control/reference images are missing.
+    validate_krea2_control_inputs(extras)?;
+
     let cfg = pipeline.transformer.config.clone();
     let expected_concat_dim = cfg.text_num_layers * cfg.text_dim;
 
@@ -316,8 +579,14 @@ pub(crate) fn execute_krea2_with_pipeline<W: Write + Send>(
     let mut images = Vec::with_capacity(num_images as usize);
     let mut peak_vram_bytes = 0u64;
 
+    let encoded_cond =
+        encode_krea2_conditioning(&ctx, pipeline, extras, params.width, params.height, stride)?;
+
     let cond = Krea2ForwardConditioning {
         mode: extras.control_mode,
+        channel_control: encoded_cond.channel_control.as_ref(),
+        ref_latents: encoded_cond.ref_latents.as_ref(),
+        ref_grid_shapes: encoded_cond.ref_grid_shapes,
         ..Krea2ForwardConditioning::default()
     };
 
@@ -631,5 +900,237 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn krea2_control_image_and_reference_images_wire_into_conditioning_and_fail_loudly_when_missing()
+    {
+        use krea_2::Krea2ImgInOverride;
+
+        // 1. Missing required control_image / reference_images must fail loudly (never silently drop).
+        for adapter in [
+            Krea2BuiltinAdapter::Depth,
+            Krea2BuiltinAdapter::Pose,
+            Krea2BuiltinAdapter::Lineart,
+            Krea2BuiltinAdapter::Inpaint,
+            Krea2BuiltinAdapter::Edit,
+        ] {
+            let missing = Krea2RequestExtras {
+                control_mode: Krea2ControlMode::Builtin(adapter),
+                ..Krea2RequestExtras::default()
+            };
+            assert!(
+                validate_krea2_control_inputs(&missing).is_err(),
+                "mode {:?} without control/reference image must fail loudly",
+                adapter
+            );
+        }
+
+        // control_image on Base mode and mask_image on non-Inpaint mode must fail loudly.
+        let dummy_src = ImageInputSource::Path(PathBuf::from("dummy.png"));
+        assert!(
+            validate_krea2_control_inputs(&Krea2RequestExtras {
+                control_mode: Krea2ControlMode::Base,
+                control_image: Some(dummy_src.clone()),
+                ..Krea2RequestExtras::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_krea2_control_inputs(&Krea2RequestExtras {
+                control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Depth),
+                control_image: Some(dummy_src.clone()),
+                mask_image: Some(dummy_src),
+                ..Krea2RequestExtras::default()
+            })
+            .is_err()
+        );
+
+        // 2. End-to-end CPU pipeline proving control_image (channel_control) & reference_images
+        //    (ref_latents + ref_grid_shapes) reach Krea2ForwardConditioning and change output!
+        let dit_cfg = Krea2Config::tiny_test();
+        let concat_dim = dit_cfg.text_num_layers * dit_cfg.text_dim;
+        let engine = Engine::cpu(SmArch::Sm120);
+        let dit_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 61);
+        let transformer = Krea2Transformer2DModel::load(&dit_cfg, &dit_loader).unwrap();
+
+        let z_dim = dit_cfg.in_channels / (dit_cfg.patch_size * dit_cfg.patch_size);
+        let vae_cfg = QwenImage21VaeConfig {
+            variant: QwenImageVaeVariant::Custom,
+            in_channels: 3,
+            out_channels: 3,
+            z_dim,
+            base_dim: 4,
+            decoder_base_dim: 4,
+            dim_mult: vec![1, 2, 2],
+            num_res_blocks: 1,
+            temperal_downsample: vec![false, false],
+            is_residual: false,
+            conv_weights_2d: false,
+            patch_size: None,
+            norm_eps: QWEN2_VAE_RMS_NORM_EPS,
+            latents_mean: vec![0.0; z_dim],
+            latents_std: vec![1.0; z_dim],
+        };
+        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 63);
+        let vae = Krea2Vae::load(vae_cfg, &vae_loader).unwrap();
+        let mut pipeline = Krea2Pipeline::new(transformer, Some(vae)).with_graphs_enabled(false);
+        let stride = pipeline.pixel_stride();
+        let side = stride * 2;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl_rgb: Vec<u8> = (0..(side * side * 3) as usize)
+            .map(|i| ((i * 37) % 251) as u8)
+            .collect();
+        let ctrl_png = dir.path().join("ctrl.png");
+        std::fs::write(
+            &ctrl_png,
+            encode_rgb_with_format(&ctrl_rgb, side, side, ImageFormat::Png).unwrap(),
+        )
+        .unwrap();
+
+        let mask_rgb: Vec<u8> = (0..(side * side * 3) as usize)
+            .map(|i| if i < (side * side * 3) as usize / 2 { 255 } else { 0 })
+            .collect();
+        let mask_png = dir.path().join("mask.png");
+        std::fs::write(
+            &mask_png,
+            encode_rgb_with_format(&mask_rgb, side, side, ImageFormat::Png).unwrap(),
+        )
+        .unwrap();
+
+        let params = GenerationParams {
+            prompt: "sunlit alpine ridge".into(),
+            negative_prompt: String::new(),
+            width: side,
+            height: side,
+            steps: 2,
+            guidance_scale: 0.0,
+            seed: 29,
+            num_images: 1,
+            turbo: true,
+            aspect_ratio: None,
+        };
+
+        // Helper to run one execute_krea2_with_pipeline call against a fresh mock cozy-llama.
+        let run_case = |pipeline: &mut Krea2Pipeline,
+                        tag: &str,
+                        extras: &Krea2RequestExtras|
+         -> Result<Vec<u8>> {
+            let sock = dir.path().join(format!("krea2-{tag}.ipc"));
+            let listener = LocalListener::bind(&sock).unwrap();
+            let srv = crate::llm_client::tests::spawn_mock_cozy_llama_server(
+                listener,
+                concat_dim,
+                4,
+                vec![1; 4],
+                KREA2_TEXT_LAYER_OUT_INDICES.to_vec(),
+            );
+            let llm_cfg = LlmClientConfig {
+                endpoint: Some(sock),
+                spool_root: Some(dir.path().to_path_buf()),
+                ..LlmClientConfig::default()
+            };
+            let mut sink = Vec::new();
+            let res = execute_krea2_with_pipeline(
+                tag,
+                Arc::clone(&engine),
+                pipeline,
+                &params,
+                extras,
+                &llm_cfg,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                &mut sink,
+            );
+            srv.join().unwrap();
+            res.map(|(imgs, _, _)| imgs[0].png_bytes.clone())
+        };
+
+        // A. Missing required control_image in Depth mode fails loudly BEFORE calling cozy-llama.
+        let missing_depth = Krea2RequestExtras {
+            control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Depth),
+            ..Krea2RequestExtras::default()
+        };
+        let mut sink = Vec::new();
+        assert!(
+            execute_krea2_with_pipeline(
+                "missing-depth",
+                Arc::clone(&engine),
+                &mut pipeline,
+                &params,
+                &missing_depth,
+                &LlmClientConfig::default(),
+                None,
+                Arc::new(AtomicBool::new(false)),
+                &mut sink,
+            )
+            .is_err()
+        );
+
+        // B. Base run.
+        let base_png = run_case(&mut pipeline, "base", &Krea2RequestExtras::default()).unwrap();
+
+        // C. Edit mode with reference_images -> reaches Krea2ForwardConditioning::ref_latents
+        //    and produces a distinct image from Base!
+        let edit_extras = Krea2RequestExtras {
+            control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit),
+            reference_images: vec![ImageInputSource::Path(ctrl_png.clone())],
+            ..Krea2RequestExtras::default()
+        };
+        let edit_png = run_case(&mut pipeline, "edit", &edit_extras).unwrap();
+        assert_ne!(
+            edit_png, base_png,
+            "Edit mode with reference_images must condition the DiT via ref_latents"
+        );
+
+        // D. Depth mode with control_image WITHOUT img_in_override fails loudly (proving
+        //    channel_control actually reached Krea2Transformer2DModel!).
+        let depth_extras = Krea2RequestExtras {
+            control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Depth),
+            control_image: Some(ImageInputSource::Path(ctrl_png.clone())),
+            ..Krea2RequestExtras::default()
+        };
+        assert!(
+            run_case(&mut pipeline, "depth-no-ov", &depth_extras).is_err(),
+            "Depth channel_control without img_in.modules_to_save override must fail loudly"
+        );
+
+        // E. Attach img_in.modules_to_save override -> Depth mode succeeds and differs from Base!
+        let ov_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 67);
+        let depth_ov = Krea2ImgInOverride::load(
+            Krea2BuiltinAdapter::Depth,
+            dit_cfg.in_channels * 2,
+            dit_cfg.dim,
+            &ov_loader,
+        )
+        .unwrap();
+        pipeline.transformer.set_img_in_override(Some(depth_ov)).unwrap();
+        let depth_png = run_case(&mut pipeline, "depth-ov", &depth_extras).unwrap();
+        assert_ne!(
+            depth_png, base_png,
+            "Depth mode with control_image must condition the DiT via channel_control"
+        );
+
+        // F. Inpaint mode with control_image + mask_image succeeds cleanly!
+        let inpaint_ov = Krea2ImgInOverride::load(
+            Krea2BuiltinAdapter::Inpaint,
+            dit_cfg.in_channels * 2,
+            dit_cfg.dim,
+            &ov_loader,
+        )
+        .unwrap();
+        pipeline
+            .transformer
+            .set_img_in_override(Some(inpaint_ov))
+            .unwrap();
+        let inpaint_extras = Krea2RequestExtras {
+            control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Inpaint),
+            control_image: Some(ImageInputSource::Path(ctrl_png)),
+            mask_image: Some(ImageInputSource::Path(mask_png)),
+            ..Krea2RequestExtras::default()
+        };
+        let inpaint_png = run_case(&mut pipeline, "inpaint-ov", &inpaint_extras).unwrap();
+        assert_eq!(&inpaint_png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
     }
 }

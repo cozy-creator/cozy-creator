@@ -154,9 +154,14 @@ impl HiddenStateRequest {
             }
         }
 
+        let include_final_norm = obj
+            .get("include_final_norm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
         /// Upper bound on `gemma4_all_layers` to prevent DoS via untrusted huge `Vec::with_capacity`.
         const MAX_GEMMA4_ALL_LAYERS: usize = 4096;
-        let targets = if let Some(n_val) = obj.get("gemma4_all_layers").filter(|v| !v.is_null()) {
+        let mut targets = if let Some(n_val) = obj.get("gemma4_all_layers").filter(|v| !v.is_null()) {
             let n = n_val
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
@@ -181,6 +186,9 @@ impl HiddenStateRequest {
                 })
                 .collect()
         };
+        if include_final_norm && !targets.contains(&HiddenStateTarget::FinalNorm) {
+            targets.push(HiddenStateTarget::FinalNorm);
+        }
 
         let dtype = match obj.get("dtype").filter(|v| !v.is_null()) {
             None => HiddenStateDtype::Bf16,
@@ -2905,6 +2913,45 @@ mod tests {
         assert_eq!(g4_hs.spec.targets.len(), 49);
         assert_eq!(g4_hs.spec.targets[0], HiddenStateTarget::InputEmbeddings);
         assert_eq!(g4_hs.spec.targets[48], HiddenStateTarget::LayerOut(47));
+
+        // 5. HiddenStateRequest for p-h3-image (`layers=[12,18,24,30]` + `include_final_norm=true`).
+        let ph3_hs = HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "emerald lantern",
+            "layers": [12, 18, 24, 30],
+            "hf_hidden_state_index": false,
+            "include_final_norm": true,
+            "concat_layers": true,
+        }))
+        .expect("parse p-h3-image hs");
+        assert_eq!(
+            ph3_hs.spec.targets,
+            vec![
+                HiddenStateTarget::LayerOut(12),
+                HiddenStateTarget::LayerOut(18),
+                HiddenStateTarget::LayerOut(24),
+                HiddenStateTarget::LayerOut(30),
+                HiddenStateTarget::FinalNorm,
+            ]
+        );
+        assert_eq!(
+            ph3_hs
+                .spec
+                .targets
+                .iter()
+                .map(|t| t.tensor_name())
+                .collect::<Vec<_>>(),
+            vec!["l_out-12", "l_out-18", "l_out-24", "l_out-30", "result_norm"]
+        );
+        // Empty layers + include_final_norm=true must not duplicate FinalNorm.
+        let final_only = HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "hello",
+            "layers": [],
+            "include_final_norm": true,
+        }))
+        .expect("parse final-only hs");
+        assert_eq!(final_only.spec.targets, vec![HiddenStateTarget::FinalNorm]);
         assert_eq!(
             g4_hs.spec.packing,
             HiddenStatePacking::GemmaLtx2Normalized {

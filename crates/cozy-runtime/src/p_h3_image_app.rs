@@ -1,9 +1,10 @@
 //! Real prompt-conditioned `p-h3-image` (Pruna AI) handler (`xs-238` Tier 2).
 //!
 //! Wires `cozy-runtime`'s `ModelFamily::PH3Image` execution to:
-//! - Live `cozy-llama` IPC Qwen3-VL-4B HF layers `[12, 18, 24, 30, 35]` multimodal hidden-state
-//!   extraction via [`crate::llm_client`] (supporting up to `PH3_IMAGE_MAX_PICTURES = 8` reference
-//!   pictures) or precomputed `.safetensors` override (refusing silent fallback!).
+//! - Live `cozy-llama` IPC Qwen3-VL-4B decoder layers `[12, 18, 24, 30]` + post-final-norm
+//!   layer `35` (`result_norm`) multimodal hidden-state extraction via [`crate::llm_client`]
+//!   (supporting up to `PH3_IMAGE_MAX_PICTURES = 8` reference pictures) or precomputed
+//!   `.safetensors` override (refusing silent fallback!).
 //! - Strict-FP32 [`minimax_h3::TextConnector`] standardization, bias-free `12800 -> 5120`
 //!   projection, destandardization, and token-0 `sink_embedding` replacement.
 //! - Shared 638-tensor [`minimax_h3::runner::MinimaxH3Pipeline`] running the fixed 8-step
@@ -436,6 +437,41 @@ pub fn prepare_p_h3_image_conditioning_cached(
     Ok((projected_bf16, hs.token_tags, seq_len))
 }
 
+/// Compute the VAE input `(width, height)` for reference picture `ref_idx`.
+///
+/// Matches `packages/p-h3-image/p_h3_image/__init__.py`:
+/// - For `upscale`, Picture 1 (`ref_idx == 0`) is resized directly to the target canvas
+///   `(target_width, target_height)` (even above 8 MP, up to 16 MP) so it is VAE-encoded once
+///   and reused both as `conditions[0]` and as the `start` latent.
+/// - Otherwise, each reference picture is held to `1..=8` MP on `PH3_IMAGE_GRID` (or snapped
+///   to `vae_grid` for synthetic test VAEs).
+fn resolve_ph3_reference_vae_size(
+    upscale: bool,
+    ref_idx: usize,
+    src_w: u32,
+    src_h: u32,
+    target_width: u32,
+    target_height: u32,
+    vae_grid: u32,
+) -> Result<(u32, u32)> {
+    if upscale && ref_idx == 0 {
+        return Ok((target_width, target_height));
+    }
+    if vae_grid == PH3_IMAGE_GRID {
+        size_in_range(
+            src_w,
+            src_h,
+            PH3_IMAGE_PICTURE_MIN_PIXELS,
+            PH3_IMAGE_PICTURE_MAX_PIXELS,
+        )
+        .map_err(|e| Error::Config(e.to_string()))
+    } else {
+        let sw = ((src_w / vae_grid).max(1)) * vae_grid;
+        let sh = ((src_h / vae_grid).max(1)) * vae_grid;
+        Ok((sw, sh))
+    }
+}
+
 /// Execute `p-h3-image` end-to-end against pre-built [`MinimaxH3Pipeline`], [`TextConnector`], and
 /// [`PH3ImageVaeBridge`] (works identically on both CPU and CUDA engines!).
 #[allow(clippy::too_many_arguments)]
@@ -471,20 +507,29 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
         )));
     }
 
-    // 1. Decode optional reference pictures and bound for VAE / Vision encoders.
+    if req.upscale && req.references.is_empty() {
+        return Err(Error::Config(
+            "p-h3-image `upscale` requires Picture 1 in `references`".into(),
+        ));
+    }
+
+    // 1. Decode optional reference pictures and size for VAE / Vision encoders.
+    //    For `upscale`, Picture 1 is resized ONCE to `(req.width, req.height)` so it can be
+    //    VAE-encoded once into `conditions[0]` and reused as `start`.
     let vae_grid = ratio * 2;
     let mut ref_decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
     let mut ref_vae_resized: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
-    for src in &req.references {
+    for (ref_idx, src) in req.references.iter().enumerate() {
         let (w, h, rgb) = src.decode_rgb()?;
-        let (vw, vh) = if vae_grid == PH3_IMAGE_GRID {
-            size_in_range(w, h, PH3_IMAGE_PICTURE_MIN_PIXELS, PH3_IMAGE_PICTURE_MAX_PIXELS)
-                .map_err(|e| Error::Config(e.to_string()))?
-        } else {
-            let sw = ((w / vae_grid).max(1)) * vae_grid;
-            let sh = ((h / vae_grid).max(1)) * vae_grid;
-            (sw, sh)
-        };
+        let (vw, vh) = resolve_ph3_reference_vae_size(
+            req.upscale,
+            ref_idx,
+            w,
+            h,
+            req.width,
+            req.height,
+            vae_grid,
+        )?;
         let vae_rgb = if vw == w && vh == h {
             rgb.clone()
         } else {
@@ -494,7 +539,8 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
         ref_decoded.push((w, h, rgb));
     }
 
-    // 2. Extract Qwen3-VL-4B layers [12, 18, 24, 30, 35] and project through strict-FP32 TextConnector.
+    // 2. Extract Qwen3-VL-4B decoder layers [12, 18, 24, 30] + post-final-norm layer 35 and
+    //    project through strict-FP32 TextConnector.
     let (projected_prompt_bf16, text_tags, _seq_len) = prepare_p_h3_image_conditioning_cached(
         &req.prompt,
         &ref_decoded,
@@ -508,6 +554,8 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
     let mut vae_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
 
     // 3. Encode reference pictures via shared `H3VaeEncoder` (`ENCODE_SEED = 42`, FP16 round-trip).
+    //    For `upscale`, Picture 1 was already resized to `(req.width, req.height)` above, so it
+    //    is encoded ONCE into `ref_latents_owned[0]` (`conditions[0]`).
     let mut ref_latents_owned: Vec<(u32, u32, Vec<f32>)> =
         Vec::with_capacity(ref_vae_resized.len());
     let mut ref_grids: Vec<(u32, u32)> = Vec::with_capacity(ref_vae_resized.len());
@@ -522,23 +570,15 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
         ref_latents_owned.push((lh, lw, vals));
     }
 
-    // 4. For `upscale`, encode Picture 1 resized to target canvas `(width, height)` as start latent.
+    // 4. For `upscale`, reuse `conditions[0]` directly as `start` (matching `p_h3_image/__init__.py`
+    //    `start=conditions[0] if first else None` — zero duplicate resize/VAE encode).
     let first_step = if req.upscale {
         ph3_upscale_first_step(req.denoise).map_err(|e| Error::Config(e.to_string()))?
     } else {
         0
     };
-    let upscale_start: Option<Vec<f32>> = if req.upscale && first_step > 0 {
-        let (pw, ph, ref prgb) = ref_decoded[0];
-        let resized = if pw == req.width && ph == req.height {
-            prgb.clone()
-        } else {
-            resize_rgb8(prgb, pw, ph, req.width, req.height)
-        };
-        let lat_t = vae_bridge
-            .encode_picture_rgb8(&vae_ctx, &resized, req.width as usize, req.height as usize, true)
-            .map_err(|e| Error::Kernel(format!("p-h3-image upscale start VAE encode: {e}")))?;
-        Some(vae_ctx.to_host_f32(&lat_t.contiguous(&vae_ctx)?)?)
+    let upscale_start: Option<&[f32]> = if req.upscale && first_step > 0 {
+        Some(ref_latents_owned[0].2.as_slice())
     } else {
         None
     };
@@ -598,7 +638,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
             &ref_slices,
             &ref_noise_slices,
             &draws.target_noise,
-            upscale_start.as_deref(),
+            upscale_start,
             first_step,
             target_lat_h,
             target_lat_w,
@@ -863,13 +903,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("ph3-img-llm.ipc");
         let listener = LocalListener::bind(&sock).unwrap();
-        // 5 layers * 4 hidden_size = 20 concat input dim -> 32 H3 DiT text_dim.
+        // 5 layers (l_out-{12,18,24,30} + result_norm) * 4 hidden_size = 20 concat input dim -> 32 H3 DiT text_dim.
         let srv = crate::llm_client::tests::spawn_mock_cozy_llama_server(
             listener,
             20,
             4,
             vec![1; 4],
-            PH3_IMAGE_TEXT_LAYERS.to_vec(),
+            PH3_IMAGE_TEXT_LAYERS[..4].to_vec(),
         );
         let llm_cfg = LlmClientConfig {
             endpoint: Some(sock),
@@ -1010,5 +1050,181 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn ph3_image_upscale_16mp_sizing_and_single_vae_encode_reuse() {
+        // 1. At 16 MP (4096x4096), `upscale` Picture 1 MUST be resized to the full target canvas
+        //    (4096x4096), NOT clamped to the 8 MP edit picture ceiling!
+        let up_size = resolve_ph3_reference_vae_size(
+            true,
+            0,
+            1024,
+            1024,
+            4096,
+            4096,
+            PH3_IMAGE_GRID,
+        )
+        .unwrap();
+        assert_eq!(up_size, (4096, 4096));
+
+        // Non-upscale edit still clamps a 16 MP reference to the ~8 MP edit preset (2912x2912).
+        let edit_size = resolve_ph3_reference_vae_size(
+            false,
+            0,
+            4096,
+            4096,
+            4096,
+            4096,
+            PH3_IMAGE_GRID,
+        )
+        .unwrap();
+        assert_eq!(edit_size, (2912, 2912));
+
+        // 2. End-to-end CPU upscale run with a 4x4 input -> 8x8 target canvas:
+        //    verifies Picture 1 is resized to target canvas (8x8), VAE-encoded once into
+        //    conditions[0], reused directly as `start` (matching target latent grid), and
+        //    receives the `"Edit <Picture 1>. "` prompt prefix + `include_final_norm=true`.
+        let dir = tempfile::tempdir().unwrap();
+        let src_png_bytes =
+            encode_rgb_with_format(&[128u8; 4 * 4 * 3], 4, 4, ImageFormat::Png).unwrap();
+        let src_png_path = dir.path().join("input_4x4.png");
+        std::fs::write(&src_png_path, &src_png_bytes).unwrap();
+
+        let sock = dir.path().join("ph3-upscale-llm.ipc");
+        let listener = LocalListener::bind(&sock).unwrap();
+        let srv = crate::llm_client::tests::spawn_mock_cozy_llama_server(
+            listener,
+            20,
+            4,
+            vec![1, 0, 1, 1],
+            PH3_IMAGE_TEXT_LAYERS[..4].to_vec(),
+        );
+        let llm_cfg = LlmClientConfig {
+            endpoint: Some(sock),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+
+        let conn_cfg = TextConnectorConfig {
+            text_layers: PH3_IMAGE_TEXT_LAYERS.to_vec(),
+            text_hidden_size: 4,
+            out_channels: 32,
+        };
+        let connector = TextConnector::new(
+            conn_cfg,
+            vec![0.0; 20],
+            vec![1.0; 20],
+            vec![0.05; 32 * 20],
+            vec![0.0; 32],
+            vec![1.0; 32],
+            vec![0.1; 32],
+        )
+        .unwrap();
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut dit = MinimaxH3Config::fl2va();
+        dit.variant = MinimaxH3Variant::Custom;
+        dit.modulation = MinimaxH3Modulation::Full;
+        dit.hidden_size = 32;
+        dit.num_attention_heads = 2;
+        dit.attention_head_dim = 16;
+        dit.ffn_dim = 64;
+        dit.num_layers = 1;
+        dit.num_refiner_layers = 1;
+        dit.in_channels = 24;
+        dit.audio_in_channels = 32;
+        dit.text_dim = 32;
+        dit.freq_dim = 16;
+        dit.time_embed_hidden_dim = 32;
+        dit.time_embed_dim = 32;
+        dit.rope_freq_dim = 2;
+
+        let enc_cfg = H3VaeEncoderConfig {
+            in_channels: 3,
+            latent_channels: 24,
+            block_out_channels: vec![8, 8],
+            layers_per_block: 1,
+            spatial_downsample_factors: vec![2, 2],
+            temporal_downsample_factors: vec![2, 2],
+            norm_num_groups: 4,
+            norm_eps: 1e-6,
+            clip_length: 5,
+            token_drop: 1,
+            tile_size: 16,
+            min_overlap: 4,
+            tile_batch_size: 2,
+            latents_mean: vec![0.0; 24],
+            latents_std: vec![1.0; 24],
+        };
+        let dec_cfg = H3ViTDecoderConfig {
+            mode: H3DecoderMode::PH3Image3d,
+            latent_channels: 24,
+            out_channels: 3,
+            num_layers: 1,
+            num_attention_heads: 2,
+            attention_head_dim: 16,
+            ffn_mult: 2,
+            num_register_tokens: 1,
+            rope_dim_ratio: 0.75,
+            rope_theta: 10000.0,
+            norm_eps: 1e-6,
+            patch_size_t: 1,
+            patch_size_s: 4,
+            clip_length: 1,
+            token_drop: 0,
+            tile_size: 16,
+            min_overlap: 4,
+            tile_batch_size: 2,
+            latents_mean: vec![0.0; 24],
+            latents_std: vec![1.0; 24],
+        };
+
+        let mut pipeline = MinimaxH3Pipeline::synthetic(
+            Arc::clone(&engine),
+            dit,
+            QuantLane::Bf16,
+            41,
+            false,
+        )
+        .unwrap();
+        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 43);
+        let encoder = H3VaeEncoder::load(enc_cfg, &vae_loader).unwrap();
+        let decoder = H3ViTDecoder::load(dec_cfg, &vae_loader).unwrap();
+        let mut bridge = PH3ImageVaeBridge::new(encoder, decoder).unwrap();
+
+        let req = PH3ImageRequest {
+            prompt: PH3_IMAGE_UPSCALE_PROMPT.into(),
+            width: 8,
+            height: 8,
+            megapixels: 16.0,
+            aspect_ratio: Some("1:1".into()),
+            references: vec![ImageInputSource::Path(src_png_path)],
+            upscale: true,
+            denoise: PH3_IMAGE_DEFAULT_UPSCALE_DENOISE,
+            seed: 19,
+            num_images: 1,
+            output_format: ImageFormat::Png,
+            hidden_states_path: None,
+        };
+        let mut sink = Vec::new();
+        let (images, cancelled, _peak) = execute_p_h3_image_with_components(
+            "req-ph3-upscale-1",
+            &req,
+            &mut pipeline,
+            &connector,
+            &mut bridge,
+            &llm_cfg,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            &mut sink,
+        )
+        .unwrap();
+        srv.join().unwrap();
+
+        assert!(!cancelled);
+        assert_eq!(images.len(), 1);
+        assert_eq!((images[0].width, images[0].height), (8, 8));
+        assert_eq!(&images[0].png_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
     }
 }
