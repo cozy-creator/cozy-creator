@@ -442,9 +442,9 @@ fn mux_ltx25_mp4(
     let mp4_path = work_dir.join("ltx25_out.mp4");
     let mut cfg = Mp4StreamWriterConfig::new(&mp4_path, width, height).with_preset("ultrafast");
     cfg.fps = fps.max(1);
-    cfg.audio = audio_waveform.map(|(_, shape, sr)| Mp4AudioConfig {
+    cfg.audio = audio_waveform.map(|(_, _shape, sr)| Mp4AudioConfig {
         sample_rate: sr,
-        channels: shape[1].clamp(1, 2) as u16,
+        channels: 2,
         bitrate_kbps: 192,
     });
     let mut writer =

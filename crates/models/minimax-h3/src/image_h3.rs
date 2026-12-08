@@ -33,7 +33,7 @@ use strassen::model::RunCallbacks;
 use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily};
 use strassen::nn::{
     AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable, add_in_place, cat,
-    gate_residual_in_place, silu, swiglu, to_dtype,
+    gate_residual_in_place, swiglu, to_dtype,
 };
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::tensor::{DType, Tensor};
@@ -1590,8 +1590,12 @@ impl MinimaxH3ImagePipeline {
                 self.weights.pinned.time_linear_2_w.as_tensor(),
                 self.weights.pinned.time_linear_2_b.as_tensor(),
             )?;
-            let temb = ctx.from_host_f32_as_bf16(&t2_f32, [num_ts, dit.time_embed_dim as usize])?;
-            let temb_silu = silu(&ctx, &temb)?;
+            let t2_silu_f32: Vec<f32> = t2_f32
+                .iter()
+                .map(|&v| v / (1.0 + (-v).exp()))
+                .collect();
+            let temb_silu =
+                ctx.from_host_f32_as_bf16(&t2_silu_f32, [num_ts, dit.time_embed_dim as usize])?;
 
             // Embed current target image latents through FP32 `proj_in`.
             let target_t = ctx.from_host_f32(&target_x, [target_rows, patch_dim])?;
@@ -1790,8 +1794,9 @@ impl MinimaxH3ImagePipeline {
                 .norm_out_linear
                 .forward(&ctx, &temb_silu.narrow(0, 0, 1)?)?
                 .squeeze(0)?;
-            let out_scale = norm_out_mod.narrow(0, 0, hidden)?;
-            let out_shift = norm_out_mod.narrow(0, hidden, hidden)?;
+            // `MiniMaxH3AdaLayerNormOut` emits `[shift, scale]` (`0..hidden` = shift, `hidden..2*hidden` = scale).
+            let out_shift = norm_out_mod.narrow(0, 0, hidden)?;
+            let out_scale = norm_out_mod.narrow(0, hidden, hidden)?;
             let tgt_hidden = packed_hidden.narrow(0, target_start, target_rows)?;
             let tgt_normed =
                 unit_rms_norm_adaln(&ctx, &tgt_hidden, &out_shift, &out_scale, dit.final_norm_eps)?;
