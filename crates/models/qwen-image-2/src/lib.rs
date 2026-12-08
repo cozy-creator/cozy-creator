@@ -12,6 +12,17 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod runner;
+pub mod vae;
+
+pub use vae::{
+    DecodedImage, PixelFormat, QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS, QWEN_IMAGE_RGB_LATENTS_MEAN,
+    QWEN_IMAGE_RGB_LATENTS_STD, QWEN2_VAE_ALPHA_NOISE_BAND, QWEN2_VAE_DEFAULT_STRIP_BUDGET_BYTES,
+    QWEN2_VAE_RMS_NORM_EPS, QWEN2_VAE_TRANSPARENT_FRACTION_THRESHOLD, QwenImage21Vae,
+    QwenImage21VaeConfig, QwenImageVaeVariant, RowStripConfig, avg_down_3d_lone_frame,
+    denormalize_latents_nchw, dup_up_3d_lone_frame, normalize_latents_nchw, pack_latents,
+    postprocess_decoded_nchw_f32, postprocess_decoded_tensor, preprocess_rgba8_to_nchw_f32,
+    unpack_latents, validate_vae_dtype,
+};
 
 use std::f64::consts::PI;
 
@@ -75,6 +86,8 @@ pub enum QwenImage2Error {
     Layout(String),
     #[error("invalid PDD turbo plan: {0}")]
     Pdd(String),
+    #[error("VAE output integrity failure: {0}")]
+    OutputIntegrity(String),
     #[error("executor error: {0}")]
     Executor(#[from] strassen::Error),
     #[error("I/O error: {0}")]
