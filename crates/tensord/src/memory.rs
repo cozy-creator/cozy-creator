@@ -7,7 +7,8 @@ use platform::contain::host_pressure::{self, Growth, HostMode, Nudge};
 use platform::signal::{wait_any, Signal, Waitable};
 use platform::process::Exact;
 use std::{collections::BTreeMap, fs::{self, OpenOptions}, io::{self, Write}, path::PathBuf,
-    sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError}, time::{SystemTime, UNIX_EPOCH}};
+    sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError, atomic::{AtomicBool, Ordering}},
+    thread::JoinHandle, time::{Duration, SystemTime, UNIX_EPOCH}};
 
 const ROTATE_BYTES: u64 = 4 << 20;
 
@@ -228,10 +229,26 @@ impl Running {
         self.0.1.notify_all();
     }
 
-    /// Returns once a call runs: at once if one does.
-    pub(crate) fn wait_busy(&self) {
+    /// Wakes every waiter on this `Running` table (used to break `wait_busy_or_stopped` on shutdown).
+    pub(crate) fn wake_all(&self) {
+        let _calls = self.lock().unwrap_or_else(PoisonError::into_inner);
+        self.0.1.notify_all();
+    }
+
+    /// Returns `true` once a call runs (at once if one does), or `false` if `stop` became `true`.
+    pub(crate) fn wait_busy_or_stopped(&self, stop: &AtomicBool) -> bool {
         let calls = self.lock().unwrap_or_else(PoisonError::into_inner);
-        drop(self.0.1.wait_while(calls, |calls| calls.is_empty()).unwrap_or_else(PoisonError::into_inner));
+        let calls = self.0.1.wait_while(calls, |calls| calls.is_empty() && !stop.load(Ordering::Acquire))
+            .unwrap_or_else(PoisonError::into_inner);
+        !stop.load(Ordering::Acquire) && !calls.is_empty()
+    }
+
+    /// Waits up to `duration` or until `stop` becomes `true`; returns `false` if stopped.
+    pub(crate) fn wait_interval_or_stopped(&self, duration: Duration, stop: &AtomicBool) -> bool {
+        let calls = self.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_calls, _) = self.0.1.wait_timeout_while(calls, duration, |_| !stop.load(Ordering::Acquire))
+            .unwrap_or_else(PoisonError::into_inner);
+        !stop.load(Ordering::Acquire)
     }
 }
 
@@ -288,7 +305,7 @@ impl Source {
 pub(crate) fn react(sources: Vec<Source>, wake: impl Fn(Woke) + Send + 'static) -> io::Result<Reacting> {
     let stop = Arc::new(Signal::new().map_err(io::Error::other)?);
     let stopped = stop.clone();
-    std::thread::Builder::new().name("memory-events".into()).spawn(move || {
+    let thread = std::thread::Builder::new().name("memory-events".into()).spawn(move || {
         let mut live: Vec<&Source> = sources.iter().collect();
         loop {
             let waitables: Vec<Waitable<'_>> = std::iter::once(stopped.waitable()).chain(live.iter().map(|source| source.waitable())).collect();
@@ -311,15 +328,33 @@ pub(crate) fn react(sources: Vec<Source>, wake: impl Fn(Woke) + Send + 'static) 
             woke.into_iter().for_each(&wake);
         }
     })?;
-    Ok(Reacting(stop))
+    Ok(Reacting { stop, thread: Mutex::new(Some(thread)) })
 }
 
-/// The events thread's life: dropped, it ends.
-pub(crate) struct Reacting(Arc<Signal>);
+/// The events thread's life: stopped or dropped, it exits and is joined.
+pub(crate) struct Reacting {
+    stop: Arc<Signal>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Reacting {
+    pub(crate) fn stop(&self) {
+        self.stop.set();
+        if let Some(handle) = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn is_joined(&self) -> bool {
+        self.thread.lock().unwrap_or_else(PoisonError::into_inner).is_none()
+    }
+}
 
 impl Drop for Reacting {
     fn drop(&mut self) {
-        self.0.set();
+        self.stop();
     }
 }
 
@@ -334,10 +369,12 @@ impl Drop for Reacting {
 pub(crate) struct Host {
     short: Arc<Signal>,
     nudge: Nudge,
+    stop: Arc<AtomicBool>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Host {
-    /// Watches while the process lives; None (a memory-log note says why) where the platform
+    /// Watches until [`Host::stop`] or drop; None (a memory-log note says why) where the platform
     /// gives no pressure events.
     pub(crate) fn watch(mode: HostMode, gpus: Vec<Arc<Gpu>>, running: Running, log: &MemoryLog) -> Option<Arc<Host>> {
         let armed = host_pressure::Pressure::arm(mode).and_then(|pressure| Ok((pressure, Arc::new(Signal::new()?))));
@@ -345,6 +382,8 @@ impl Host {
             .inspect_err(|error| log.note(serde_json::json!({"event": "host_unwatched", "mode": format!("{mode:?}"), "why": error.to_string()})))
             .ok()?;
         let nudge = pressure.nudge();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
         let (signal, notes) = (short.clone(), log.clone());
         let watching = std::thread::Builder::new().name("host-pressure".into()).spawn(move || {
             let mut keep = Keep::default();
@@ -354,7 +393,10 @@ impl Host {
             let mut noted: Vec<(u32, Option<u64>)> = vec![];
             // The contained machine's limit the last note named.
             let mut limit: Option<u64> = None;
-            while pressure.wait().is_ok() {
+            while !stopped.load(Ordering::Acquire) && pressure.wait().is_ok() {
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
                 // A contained machine's limit follows the computer's other programs first: the
                 // budget read below is then the kernel's.
                 let reserve = varena_ledger::host::budget().reserve.max(0) as u64;
@@ -392,11 +434,25 @@ impl Host {
                 }
             }
         });
-        if let Err(error) = watching {
-            log.note(serde_json::json!({"event": "host_unwatched", "why": error.to_string()}));
-            return None;
+        let thread = match watching {
+            Ok(thread) => thread,
+            Err(error) => {
+                log.note(serde_json::json!({"event": "host_unwatched", "why": error.to_string()}));
+                return None;
+            }
+        };
+        Some(Arc::new(Host { short, nudge, stop, thread: Mutex::new(Some(thread)) }))
+    }
+
+    /// Signals the `host-pressure` watcher thread to exit and joins it.
+    pub(crate) fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.nudge.send();
+        if let Some(handle) = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
         }
-        Some(Arc::new(Host { short, nudge }))
     }
 
     /// Something happened (a call began, an executor's frame came): the watcher looks.
@@ -407,6 +463,16 @@ impl Host {
     /// Whether a look found the host short since this was last asked (the events thread asks).
     pub(crate) fn short(&self) -> bool {
         self.short.clear()
+    }
+    #[cfg(test)]
+    pub(crate) fn is_joined(&self) -> bool {
+        self.thread.lock().unwrap_or_else(PoisonError::into_inner).is_none()
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

@@ -4,6 +4,8 @@
 //! bench's pod jeanne an H3 warm call spent 614 s in 21 such stalls with no sign in its record
 //! (cl-861). When the device answers again, the stall is named on every run then in progress.
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError, atomic::{AtomicBool, Ordering}};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const LOOK: Duration = Duration::from_millis(500);
@@ -89,24 +91,60 @@ impl Disks {
     }
 }
 
-/// While a call runs, hands each look's ended stalls to `ended` every `LOOK`, until it returns false (its owner is gone).
-/// The kernel says nothing of a device that stopped answering, so it's sampled; with no call running nothing is looked
-/// at, as a stall is named only on the runs it held up.
-pub(crate) fn watch(running: crate::memory::Running, mut ended: impl FnMut(Vec<Stall>) -> bool + Send + 'static) -> std::io::Result<()> {
-    std::thread::Builder::new().name("disk-stalls".into()).spawn(move || {
+/// Life handle for the `disk-stalls` watcher thread: stopped or dropped, it wakes and joins.
+pub(crate) struct DiskWatch {
+    stop: Arc<AtomicBool>,
+    running: crate::memory::Running,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DiskWatch {
+    pub(crate) fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.running.wake_all();
+        if let Some(handle) = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Drop for DiskWatch {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// While a call runs, hands each look's ended stalls to `ended` every `LOOK`, until stopped or
+/// `ended` returns false (its owner is gone). The kernel says nothing of a device that stopped
+/// answering, so it's sampled; with no call running nothing is looked at, as a stall is named
+/// only on the runs it held up.
+pub(crate) fn watch(running: crate::memory::Running, mut ended: impl FnMut(Vec<Stall>) -> bool + Send + 'static) -> std::io::Result<DiskWatch> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let watched = running.clone();
+    let thread = std::thread::Builder::new().name("disk-stalls".into()).spawn(move || {
         let mut disks = Disks::default();
         loop {
-            if running.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
-                running.wait_busy();
+            if stopped.load(Ordering::Acquire) {
+                return;
+            }
+            if watched.lock().unwrap_or_else(PoisonError::into_inner).is_empty() {
+                if !watched.wait_busy_or_stopped(&stopped) {
+                    return;
+                }
                 // What the disks did meanwhile held up no run.
                 disks = Disks::default();
             }
-            std::thread::sleep(LOOK);
+            if !watched.wait_interval_or_stopped(LOOK, &stopped) {
+                return;
+            }
             let Ok(stats) = std::fs::read_to_string("/proc/diskstats") else { return };
             if !ended(disks.look(&stats, Instant::now())) {
                 return;
             }
         }
     })?;
-    Ok(())
+    Ok(DiskWatch { stop, running, thread: Mutex::new(Some(thread)) })
 }

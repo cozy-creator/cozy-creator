@@ -61,6 +61,11 @@ pub(crate) struct Service {
     /// Join handle for the `machine-dispatch` thread so `force_stop` waits for it to exit before
     /// in-process locks (`owner.lock`, `store_claim`) are released.
     dispatch_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Join handle and stop flag for the `machine-reclaim` thread so `force_stop` wakes and joins
+    /// it before in-process locks (`owner.lock`, `store_claim`) are released (eliminating
+    /// use-after-unlock sweep races and shared-condvar lost-wakeup hangs).
+    reclaim_stop: Arc<std::sync::atomic::AtomicBool>,
+    reclaim_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 const SWEEP_EVERY: std::time::Duration = crate::reclaim::IDLE;
@@ -150,6 +155,8 @@ impl Service {
             held: Default::default(),
             waits: Default::default(),
             dispatch_thread: Mutex::new(None),
+            reclaim_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reclaim_thread: Mutex::new(None),
         });
         service.engine.reconcile()?;
         // Its first sweep is the reclaim thread's (`reclaim_loop`): a long one never delays serving.
@@ -176,7 +183,11 @@ impl Service {
             .spawn(move || owner.dispatch_loop())?;
         *service.dispatch_thread.lock().unwrap() = Some(dispatch);
         let weak = Arc::downgrade(&service);
-        std::thread::Builder::new().name("machine-reclaim".into()).spawn(move || Self::reclaim_loop(weak))?;
+        let reclaim_stop = service.reclaim_stop.clone();
+        let reclaim = std::thread::Builder::new()
+            .name("machine-reclaim".into())
+            .spawn(move || Self::reclaim_loop(weak, reclaim_stop))?;
+        *service.reclaim_thread.lock().unwrap() = Some(reclaim);
         Ok(service)
     }
     /// The executor pool every run runs on, once configured.
@@ -346,28 +357,41 @@ impl Service {
             return Ok(false);
         }
         *stopped = true;
+        self.reclaim_stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(pool) = self.pool() {
             pool.stop()?;
         }
         self.engine.notify_activity();
-        crate::reclaim::ask();
+        crate::reclaim::wake_all();
         Ok(true)
     }
     /// Stops the dispatch loop and executor pool unconditionally (used during in-process
     /// host shutdown). Always wakes waiters and joins `machine-dispatch` even if `pool.stop()`
     /// returns an error, so no thread touches the journal or store after locks are dropped.
+    #[cfg(test)]
+    pub(crate) fn threads_joined(&self) -> bool {
+        self.dispatch_thread.lock().unwrap().is_none()
+            && self.reclaim_thread.lock().unwrap().is_none()
+    }
+
     pub(crate) fn force_stop(&self) -> io::Result<()> {
         {
             let mut stopped = self.stopped.lock().unwrap();
             *stopped = true;
         }
+        self.reclaim_stop.store(true, std::sync::atomic::Ordering::Release);
         let pool_result = match self.pool() {
             Some(pool) => pool.stop(),
             None => Ok(()),
         };
         self.engine.notify_activity();
-        crate::reclaim::ask();
+        crate::reclaim::wake_all();
         if let Some(handle) = self.dispatch_thread.lock().unwrap().take() {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+        if let Some(handle) = self.reclaim_thread.lock().unwrap().take() {
             if handle.thread().id() != std::thread::current().id() {
                 let _ = handle.join();
             }
@@ -401,15 +425,28 @@ impl Service {
     /// Sweep disk caches each `SWEEP_EVERY` (what each keeps goes once unused that long), the first once its packages are
     /// configured; and measure what fills the disk after a sweep or when a reader saw it move (`reclaim::seen_free`).
     /// Native Varena owns GPU pressure service.
-    fn reclaim_loop(weak: std::sync::Weak<Self>) {
+    fn reclaim_loop(weak: std::sync::Weak<Self>, stop: Arc<std::sync::atomic::AtomicBool>) {
         platform::process::background_thread(); // nice 19, idle I/O: a big cleanup never crowds out work
         let mut swept: Option<std::time::Instant> = None;
         loop {
-            let mut asked = crate::reclaim::wait_asked(swept.map(|at| SWEEP_EVERY.saturating_sub(at.elapsed())));
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let mut asked = crate::reclaim::wait_asked_or_stopped(
+                swept.map(|at| SWEEP_EVERY.saturating_sub(at.elapsed())),
+                &stop,
+            );
+            if stop.load(std::sync::atomic::Ordering::Acquire)
+                || weak.upgrade().is_none_or(|service| *service.stopped.lock().unwrap())
+            {
+                return;
+            }
             if !asked.whole && asked.reclaimable > 0 {
                 // Asks for `reclaimable` alone settle a moment: a busy executor's calls back to back are one measure.
-                std::thread::sleep(crate::reclaim::SETTLE);
-                let more = crate::reclaim::wait_asked(Some(std::time::Duration::ZERO));
+                let more = crate::reclaim::wait_asked_or_stopped(Some(crate::reclaim::SETTLE), &stop);
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
                 asked = crate::reclaim::Asked { whole: more.whole, reclaimable: asked.reclaimable.saturating_add(more.reclaimable) };
             }
             match weak.upgrade() {

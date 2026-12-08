@@ -913,14 +913,26 @@ pub(crate) struct Asked {
     pub reclaimable: u32,
 }
 
-/// Waits until asked or `most` passes (nothing asked); forever with no `most`.
-pub(crate) fn wait_asked(most: Option<Duration>) -> Asked {
+/// Wakes every thread waiting in [`wait_asked_or_stopped`] without altering pending ask counts
+/// (used on shutdown so per-service stop flags are observed even when multiple services coexist).
+pub(crate) fn wake_all() {
+    let _asked = ASKED.0.lock().unwrap_or_else(PoisonError::into_inner);
+    ASKED.1.notify_all();
+}
+
+/// Waits until asked, `stop` becomes `true`, or `most` passes (nothing asked); forever with no `most`.
+pub(crate) fn wait_asked_or_stopped(most: Option<Duration>, stop: &std::sync::atomic::AtomicBool) -> Asked {
     let asked = ASKED.0.lock().unwrap_or_else(PoisonError::into_inner);
-    let quiet = |asked: &mut (bool, u32)| !asked.0 && asked.1 == 0;
+    let quiet = |asked: &mut (bool, u32)| {
+        !asked.0 && asked.1 == 0 && !stop.load(std::sync::atomic::Ordering::Acquire)
+    };
     let mut asked = match most {
         Some(most) => ASKED.1.wait_timeout_while(asked, most, quiet).unwrap_or_else(PoisonError::into_inner).0,
         None => ASKED.1.wait_while(asked, quiet).unwrap_or_else(PoisonError::into_inner),
     };
+    if stop.load(std::sync::atomic::Ordering::Acquire) {
+        return Asked::default();
+    }
     let (whole, reclaimable) = std::mem::take(&mut *asked);
     Asked { whole, reclaimable }
 }

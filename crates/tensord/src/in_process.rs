@@ -431,6 +431,7 @@ impl InProcessHost {
                     "gpu_samples": gpu_samples,
                     "dev": dev,
                     "broken": broken.as_ref().map(|b| format!("broken: {}", b.message)),
+                    "exit_wait_s": crate::gpu_service::Pool::IN_PROCESS_EXIT_WAIT.as_secs(),
                 });
                 let gpu_cfg = serde_json::from_value::<crate::gpu_service::GpuConfig>(gpu_cfg)
                     .map_err(io::Error::other)?
@@ -1885,5 +1886,70 @@ mod tests {
             LockFile::new(&lock_path).try_lock(LockKind::Exclusive).unwrap().is_some(),
             "agent.lock must be released after shutdown()"
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_in_process_boot_and_shutdown_joins_all_watchers_and_aligns_exit_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let root = dir.path().join("machine-root");
+        let store_dir = dir.path().join("tensorfs-store");
+        let mut config = ::api::config::Config::default();
+        config.machine.root = Some(root.clone());
+        config.machine.store = Some(store_dir);
+        config.machine.visible_devices = Some(String::new());
+        let key = SigningKey::from_bytes(&[17_u8; 32]);
+        let actor_public_key = key.verifying_key().to_bytes();
+
+        for cycle in 0..3 {
+            let host = InProcessMachine::boot_local(LocalBootOptions {
+                home: home.clone(),
+                config: config.clone(),
+                actor_public_key,
+                enable_webrtc: false,
+                enable_remote_listener: false,
+                on_restart: None,
+                on_idle_stop: None,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("cycle {cycle} boot_local failed: {e}"));
+
+            let pool = host.machine.runs.service.pool().expect("in-process pool configured");
+            assert_eq!(
+                pool.exit_wait(),
+                crate::gpu_service::Pool::IN_PROCESS_EXIT_WAIT,
+                "in-process pool must use shorter exit wait than Calcifer's 15 s STOP_WITHIN"
+            );
+            assert!(pool.exit_wait() < std::time::Duration::from_secs(15));
+
+            let frame = host.machine().status().await.unwrap();
+            assert_eq!(frame.phase, "ready");
+
+            host.shutdown();
+            assert!(host.is_stopped());
+            assert!(host.lifecycle_thread.lock().unwrap().is_none());
+            assert!(host.locks.lock().unwrap().is_none());
+            assert!(
+                host.machine.runs.service.threads_joined(),
+                "cycle {cycle}: dispatch and reclaim threads must be joined before releasing locks"
+            );
+            assert!(
+                pool.watchers_joined(),
+                "cycle {cycle}: pool background watcher threads must be joined on shutdown"
+            );
+
+            // Verify both locks are immediately acquirable after shutdown.
+            let agent_lock = root.join("var/lib/cozy/machine/agent.lock");
+            assert!(
+                LockFile::new(&agent_lock).try_lock(LockKind::Exclusive).unwrap().is_some(),
+                "cycle {cycle}: agent.lock must be released"
+            );
+            let owner_lock = root.join("var/lib/cozy/tensord/owner.lock");
+            assert!(
+                LockFile::new(&owner_lock).try_lock(LockKind::Exclusive).unwrap().is_some(),
+                "cycle {cycle}: owner.lock must be released"
+            );
+        }
     }
 }

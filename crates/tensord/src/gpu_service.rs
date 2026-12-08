@@ -134,6 +134,10 @@ pub(crate) struct GpuConfig {
     /// is out of service from the start, and runs waiting on one fail for their clients to place them again.
     #[serde(default)]
     pub broken: Option<String>,
+    /// Maximum seconds to wait for an ended executor to exit (`EXIT_WAIT` by default; shorter in-process
+    /// so teardown finishes strictly inside Calcifer's `STOP_WITHIN` 15 s deadline).
+    #[serde(default)]
+    pub exit_wait_s: Option<u64>,
 }
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct ImageKernels {
@@ -962,9 +966,11 @@ pub(crate) struct Pool {
     /// executor's frame comes or measurements change.
     host: Option<Arc<memory::Host>>,
     /// Held while the pool lives: the thread blocked on measurement events ends with it.
-    _events: Option<memory::Reacting>,
+    events: Option<memory::Reacting>,
     /// Idle executors watched for their exit, once the pool is built (none where it cannot watch).
     exits: std::sync::OnceLock<Exits>,
+    /// Disk stall watcher handle: stopped and joined on pool shutdown/drop.
+    disk_watch: Mutex<Option<crate::disk::DiskWatch>>,
     /// Memoized Model methods' results, shared by every run on this machine.
     memo: Arc<crate::memo::Memo>,
     private_memos: Mutex<BTreeMap<(String, u64), Arc<crate::memo::Memo>>>,
@@ -978,13 +984,26 @@ pub(crate) struct Pool {
     lost: Mutex<BTreeMap<u32, Lost>>,
     /// GPUs out of service, by envelope index: in use at this run's start by processes it doesn't own (cl-935).
     foreign: Mutex<BTreeMap<usize, Foreign>>,
+    /// Stop signal and join handle for the `gpu-foreign` watcher thread.
+    foreign_watch: Mutex<Option<ForeignWatch>>,
     /// The host's ledger, supervised: an executor's exit is told to it, as to each GPU's.
     #[cfg(target_os = "linux")]
     host_ledger: std::sync::OnceLock<Arc<varena_ledger::Table>>,
+    /// Shutdown flag and join handles for `gpu-ledger-N` and `host-ledger` supervisor threads.
+    #[cfg(target_os = "linux")]
+    ledger_stop: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(target_os = "linux")]
+    ledger_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// Predicted requests whose weights it puts on a GPU while none is wanted (cl-1123).
     ahead: load_ahead::Ahead,
     // Drop session/resource custody before ending the actual spawning thread.
     launcher: crate::child_launcher::ChildLauncher,
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.stop_watchers();
+    }
 }
 /// A killed executor process stuck in the kernel and the GPUs whose memory it holds (cl-935): they
 /// are out of service until it exits.
@@ -1030,15 +1049,30 @@ fn earlier_executor(pid: u32) -> bool {
     executor
 }
 
+/// Life handle for the `gpu-foreign` watcher thread.
+struct ForeignWatch {
+    signal: Arc<platform::signal::Signal>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
 /// While the pool lives, its idle executors are watched for their exit: one killed or crashed
 /// while idle leaves the pool and is reaped at once, never left a zombie until the next call.
-/// Dropped with the pool, its thread ends.
-struct Exits(Arc<platform::signal::Signal>);
+/// Stopped or dropped with the pool, its thread ends and is joined.
+struct Exits {
+    changed: Arc<platform::signal::Signal>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
 impl Exits {
     fn watch(pool: Weak<Pool>) -> io::Result<Exits> {
         let changed = Arc::new(platform::signal::Signal::new().map_err(io::Error::other)?);
-        let woken = changed.clone();
-        std::thread::Builder::new().name("executor-exits".into()).spawn(move || loop {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (woken, stopped) = (changed.clone(), stop.clone());
+        let thread = std::thread::Builder::new().name("executor-exits".into()).spawn(move || loop {
+            if stopped.load(Ordering::Acquire) {
+                return;
+            }
             let Some(handles) = pool.upgrade().map(|pool| pool.idle_handles()) else { return };
             let waitables: Vec<_> = std::iter::once(woken.waitable()).chain(handles.iter().map(waitable)).collect();
             let ready = match platform::signal::wait_any(&waitables) {
@@ -1046,21 +1080,33 @@ impl Exits {
                 Err(error) => return tracing::warn!("executor exits: {error}"),
             };
             woken.clear();
+            if stopped.load(Ordering::Acquire) {
+                return;
+            }
             if ready.iter().any(|ready| ready.index > 0) {
                 let Some(pool) = pool.upgrade() else { return };
                 pool.reap();
             }
         })?;
-        Ok(Exits(changed))
+        Ok(Exits { changed, stop, thread: Mutex::new(Some(thread)) })
     }
     /// The idle executors changed: watch the new set.
     fn changed(&self) {
-        self.0.set();
+        self.changed.set();
+    }
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.changed.set();
+        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 impl Drop for Exits {
     fn drop(&mut self) {
-        self.0.set();
+        self.stop();
     }
 }
 #[cfg(unix)]
@@ -1154,6 +1200,15 @@ fn gpu_request_queued(engine: &Engine, root: Option<u64>) -> bool {
 }
 
 impl Pool {
+    /// In-process executor exit wait: strictly shorter than Calcifer's 15 s `STOP_WITHIN` deadline
+    /// so `stop_deadline` does not `exit(0)` before `owner.lock`, `agent.lock`, and executors finish
+    /// clean teardown.
+    pub(crate) const IN_PROCESS_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    pub(crate) fn exit_wait(&self) -> std::time::Duration {
+        self.config.exit_wait_s.map(std::time::Duration::from_secs).unwrap_or(EXIT_WAIT)
+    }
+
     pub(crate) fn new(root: &Path, config: GpuConfig, store: Arc<Store>) -> io::Result<Arc<Self>> {
         fs::create_dir_all(root)?;
         let notes = MemoryLog::at(store.root().join("logs"));
@@ -1206,6 +1261,7 @@ impl Pool {
             };
             Self {
                 exits: std::sync::OnceLock::new(),
+                disk_watch: Mutex::new(None),
                 launcher,
                 root: root.to_path_buf(),
                 serving: Arc::default(),
@@ -1215,7 +1271,7 @@ impl Pool {
                 peaks,
                 engine: Default::default(),
                 host,
-                _events: events,
+                events,
                 incarnation,
                 config,
                 store,
@@ -1238,8 +1294,13 @@ impl Pool {
                 unreported: Mutex::default(),
                 lost: Mutex::default(),
                 foreign: Mutex::default(),
+                foreign_watch: Mutex::default(),
                 #[cfg(target_os = "linux")]
                 host_ledger: Default::default(),
+                #[cfg(target_os = "linux")]
+                ledger_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                #[cfg(target_os = "linux")]
+                ledger_threads: Mutex::default(),
                 ahead: Default::default(),
             }
         });
@@ -1260,22 +1321,27 @@ impl Pool {
     /// pool is built, as `Exits` is: a supervisor whose first upgrade finds no pool takes it for the pool's end and stops.
     #[cfg(target_os = "linux")]
     fn supervise_ledgers(self: &Arc<Self>) {
+        let mut threads = self.ledger_threads.lock().unwrap();
         for (index, table) in self.devices.iter().enumerate().filter_map(|(index, d)| Some((index, d.ledger.clone()?))) {
             let pool = Arc::downgrade(self);
+            let stop = self.ledger_stop.clone();
             let watching = std::thread::Builder::new().name(format!("gpu-ledger-{index}"))
-                .spawn(move || table.supervise(|askers| pool.upgrade().map(|pool| pool.end_idle_on(index, askers))));
-            if let Err(error) = watching {
-                tracing::warn!("GPU {index}'s idle executors end only with the machine: {error}");
+                .spawn(move || table.supervise_until(&stop, |askers| pool.upgrade().map(|pool| pool.end_idle_on(index, askers))));
+            match watching {
+                Ok(handle) => threads.push(handle),
+                Err(error) => tracing::warn!("GPU {index}'s idle executors end only with the machine: {error}"),
             }
         }
         match varena_ledger::Table::open_host() {
             Ok(table) => {
                 let table = self.host_ledger.get_or_init(|| Arc::new(table)).clone();
                 let pool = Arc::downgrade(self);
+                let stop = self.ledger_stop.clone();
                 let watching = std::thread::Builder::new().name("host-ledger".into())
-                    .spawn(move || table.supervise(|askers| pool.upgrade().map(|pool| pool.end_idle_for_host(askers))));
-                if let Err(error) = watching {
-                    tracing::warn!("idle executors end for host memory only by the host rule: {error}");
+                    .spawn(move || table.supervise_until(&stop, |askers| pool.upgrade().map(|pool| pool.end_idle_for_host(askers))));
+                match watching {
+                    Ok(handle) => threads.push(handle),
+                    Err(error) => tracing::warn!("idle executors end for host memory only by the host rule: {error}"),
                 }
             }
             Err(error) => tracing::warn!("no host ledger: idle executors end for host memory only by the host rule: {error}"),
@@ -1470,7 +1536,7 @@ impl Pool {
         let check: Vec<_> = lane.filter(|index| !other.iter().any(|lane| lane.contains(index)))
             .filter_map(|index| platform::gpu::Device::open(&self.devices[index].entry).ok().map(|device| (index, device)))
             .collect();
-        let deadline = Instant::now() + EXIT_WAIT;
+        let deadline = Instant::now() + self.exit_wait();
         let mut waiting = false;
         loop {
             let epoch = engine.activity_epoch();
@@ -1625,8 +1691,16 @@ impl Pool {
             stalls.iter().for_each(|stall| pool.disk_stalled(stall));
             true
         });
-        if let Err(error) = watching {
-            tracing::warn!("disk stalls go unnamed: {error}");
+        match watching {
+            Ok(watch) => {
+                let mut slot = self.disk_watch.lock().unwrap();
+                if self.stopped.load(Ordering::Acquire) {
+                    watch.stop();
+                } else {
+                    *slot = Some(watch);
+                }
+            }
+            Err(error) => tracing::warn!("disk stalls go unnamed: {error}"),
         }
     }
 
@@ -1821,7 +1895,19 @@ impl Pool {
         self.refresh_out();
         let pool = Arc::downgrade(self);
         let mut told = std::collections::BTreeSet::new();
+        let stop_signal = match platform::signal::Signal::new() {
+            Ok(signal) => Arc::new(signal),
+            Err(error) => {
+                tracing::warn!("GPUs held at start stay out of service until the machine restarts: {error}");
+                return;
+            }
+        };
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (woken, stopped) = (stop_signal.clone(), stop_flag.clone());
         let watching = std::thread::Builder::new().name("gpu-foreign".into()).spawn(move || loop {
+            if stopped.load(Ordering::Acquire) {
+                return;
+            }
             // Its ended executors' exits wake it, and a hold's stall once. It samples each 2 s only
             // a GPU it holds none of: memory others hold (a container's pids aren't its own) or not back yet.
             holders.retain(|(_, exact)| !exact.ended());
@@ -1834,9 +1920,15 @@ impl Pool {
                 (sample, stall)
             };
             let timeout = [sample.then_some(std::time::Duration::from_secs(2)), stall].into_iter().flatten().min();
-            let exits: Vec<_> = holders.iter().map(|(_, exact)| exit_waitable(exact)).collect();
-            if let Err(error) = platform::signal::wait_any_for(&exits, timeout) {
-                return tracing::warn!("GPUs held at start: {error}");
+            let waitables: Vec<_> = std::iter::once(woken.waitable())
+                .chain(holders.iter().map(|(_, exact)| exit_waitable(exact)))
+                .collect();
+            let ready = match platform::signal::wait_any_for(&waitables, timeout) {
+                Ok(ready) => ready,
+                Err(error) => return tracing::warn!("GPUs held at start: {error}"),
+            };
+            if stopped.load(Ordering::Acquire) || ready.iter().any(|ready| ready.index == 0) {
+                return;
             }
             let Some(pool) = pool.upgrade() else { return };
             let held: Vec<usize> = pool.foreign.lock().unwrap().keys().copied().collect();
@@ -1861,8 +1953,20 @@ impl Pool {
                 return;
             }
         });
-        if let Err(error) = watching {
-            tracing::warn!("GPUs held at start stay out of service until the machine restarts: {error}");
+        match watching {
+            Ok(handle) => {
+                let mut slot = self.foreign_watch.lock().unwrap();
+                if self.stopped.load(Ordering::Acquire) {
+                    stop_flag.store(true, Ordering::Release);
+                    stop_signal.set();
+                    if handle.thread().id() != std::thread::current().id() {
+                        let _ = handle.join();
+                    }
+                } else {
+                    *slot = Some(ForeignWatch { signal: stop_signal, stop: stop_flag, thread: handle });
+                }
+            }
+            Err(error) => tracing::warn!("GPUs held at start stay out of service until the machine restarts: {error}"),
         }
     }
 
@@ -2120,11 +2224,12 @@ impl Pool {
             None => self.end_idle_deviceless(|s| s.executor.birth.pid == pid),
         };
         if ended {
-            let deadline = Instant::now() + EXIT_WAIT;
+            let wait = self.exit_wait();
+            let deadline = Instant::now() + wait;
             for birth in &births {
                 let Ok(Some(process)) = platform::process::Exact::open(birth) else { continue };
                 if !process.wait_for(deadline.saturating_duration_since(Instant::now())).unwrap_or(true) {
-                    tracing::warn!("pid {} hadn't exited {} s after its executor ended: what it holds stays", birth.pid, EXIT_WAIT.as_secs());
+                    tracing::warn!("pid {} hadn't exited {} s after its executor ended: what it holds stays", birth.pid, wait.as_secs());
                     break;
                 }
             }
@@ -3331,28 +3436,91 @@ impl Pool {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn watchers_joined(&self) -> bool {
+        let disk = self.disk_watch.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        let host = self.host.as_ref().is_none_or(|h| h.is_joined());
+        let events = self.events.as_ref().is_none_or(|e| e.is_joined());
+        let exits = self.exits.get().is_none_or(|e| e.thread.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        let foreign = self.foreign_watch.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        #[cfg(target_os = "linux")]
+        let ledgers = self.ledger_threads.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        #[cfg(not(target_os = "linux"))]
+        let ledgers = true;
+        disk && host && events && exits && foreign && ledgers
+    }
+
+    /// Stops and joins every pool-owned background watcher thread (`disk-stalls`, `host-pressure`,
+    /// `memory-events`, `executor-exits`, `gpu-ledger-*`, `host-ledger`, `gpu-foreign`). Idempotent.
+    fn stop_watchers(&self) {
+        if let Some(watch) = self.disk_watch.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            watch.stop();
+        }
+        if let Some(host) = &self.host {
+            host.stop();
+        }
+        if let Some(events) = &self.events {
+            events.stop();
+        }
+        if let Some(exits) = self.exits.get() {
+            exits.stop();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.ledger_stop.store(true, Ordering::Release);
+            for ledger in self.devices.iter().filter_map(|device| device.ledger.as_ref()).chain(self.host_ledger.get()) {
+                ledger.wake_supervisor();
+            }
+            let handles = std::mem::take(&mut *self.ledger_threads.lock().unwrap_or_else(|e| e.into_inner()));
+            for handle in handles {
+                if handle.thread().id() != std::thread::current().id() {
+                    let _ = handle.join();
+                }
+            }
+        }
+        if let Some(ForeignWatch { signal, stop, thread }) = self.foreign_watch.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            stop.store(true, Ordering::Release);
+            signal.set();
+            if thread.thread().id() != std::thread::current().id() {
+                let _ = thread.join();
+            }
+        }
+    }
+
     pub(crate) fn stop(&self) -> io::Result<()> {
         let sessions = {
             let mut sessions = self.sessions.lock().unwrap();
             self.stopped.store(true, Ordering::Release);
             std::mem::take(&mut *sessions)
         };
+        let mut first_error = None;
+        let mut record = |res: io::Result<()>| {
+            if let Err(error) = res {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        };
         let deviceless = std::mem::take(&mut *self.deviceless.lock().unwrap());
         for session in sessions.into_values().chain(deviceless) {
             let (plan, start) = (session.env.clone(), session.start);
-            session.executor.terminate()?;
+            record(session.executor.terminate().map(|_| ()));
             self.ended(&plan, start);
         }
         for zygote in std::mem::take(&mut *self.zygotes.lock().unwrap()).into_values() {
             if let ZygoteState::Ready(parent) = std::mem::take(&mut *zygote.state.lock().unwrap()) {
-                parent.terminate()?;
+                record(parent.terminate().map(|_| ()));
             }
         }
         let boots = std::mem::take(&mut *self.kernel_boots.lock().unwrap());
         for boot in boots.into_values().flatten() {
-            boot.kill()?;
+            record(boot.kill().map_err(io::Error::from));
         }
-        Ok(())
+        self.stop_watchers();
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Compile a generation's kernels for every card of the envelope in the background
