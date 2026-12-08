@@ -21,7 +21,7 @@ use strassen::scheduler::{
 };
 use strassen::v1::adapter::{LoraAdapter, LoraSet};
 use strassen::v1::graph::{StepGraph, geometry_hash};
-use strassen::v1::tensor::{DType, Tensor};
+use strassen::v1::tensor::{DType, StorageRef, Tensor};
 use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
 
 use crate::config::{
@@ -127,7 +127,8 @@ pub fn timestep_sinusoidal_bf16(value: f32, dim: usize) -> strassen::Result<Vec<
 }
 
 /// Complete `StepGraph` geometry hash for FLUX.3 Klein, incorporating image/text/reference
-/// token counts, reference image count, width, `flow_map`, cached-condition state, and CFG mode.
+/// token counts, reference image count, width, `flow_map`, cached-condition state, CFG mode,
+/// and the unconditional-text pass discriminator.
 #[allow(clippy::too_many_arguments)]
 pub fn flux3_geometry_hash(
     img_tokens: usize,
@@ -139,6 +140,7 @@ pub fn flux3_geometry_hash(
     cached_cond_active: bool,
     cached_cond_tokens: usize,
     with_cfg: bool,
+    use_uncond_text: bool,
 ) -> u64 {
     geometry_hash(&[
         img_tokens,
@@ -150,7 +152,52 @@ pub fn flux3_geometry_hash(
         usize::from(cached_cond_active),
         cached_cond_tokens,
         usize::from(with_cfg),
+        usize::from(use_uncond_text),
     ])
+}
+
+fn tensors_alias(a: &Tensor, b: &Tensor) -> bool {
+    if a.shape() != b.shape()
+        || a.strides() != b.strides()
+        || a.dtype() != b.dtype()
+        || a.view_byte_offset() != b.view_byte_offset()
+    {
+        return false;
+    }
+    match (a.storage(), b.storage()) {
+        (StorageRef::Persistent(ha), StorageRef::Persistent(hb)) => ha.id() == hb.id(),
+        _ => false,
+    }
+}
+
+fn rope_tables_alias(a: &RopeTable, b: &RopeTable) -> bool {
+    a.seq_len() == b.seq_len()
+        && a.rotary_dim() == b.rotary_dim()
+        && a.layout() == b.layout()
+        && tensors_alias(a.cos(), b.cos())
+        && tensors_alias(a.sin(), b.sin())
+}
+
+fn checked_rgb8_len(width: u32, height: u32) -> strassen::Result<usize> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| {
+            strassen::Error::Config(format!(
+                "RGB8 buffer byte length overflow for dimensions {width}x{height}"
+            ))
+        })
+}
+
+fn checked_latent_bf16_len(tokens: usize, channels: usize) -> strassen::Result<usize> {
+    tokens
+        .checked_mul(channels)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| {
+            strassen::Error::Config(format!(
+                "packed BF16 latent byte length overflow for {tokens} tokens x {channels} channels"
+            ))
+        })
 }
 
 // ============================================================================
@@ -296,10 +343,21 @@ impl Flux3ParallelBlock {
                 "Flux3ParallelBlock requires at least one ModeModSegment".into(),
             ));
         }
-        let covered: usize = segments.iter().map(|seg| seg.len).sum();
-        if covered != seq {
+        let mut cursor = 0usize;
+        for (i, seg) in segments.iter().enumerate() {
+            if seg.offset != cursor {
+                return Err(strassen::Error::Config(format!(
+                    "Flux3ParallelBlock segment {i} offset {} != expected contiguous cursor {cursor}",
+                    seg.offset
+                )));
+            }
+            cursor = cursor.checked_add(seg.len).ok_or_else(|| {
+                strassen::Error::Config("Flux3ParallelBlock segment length overflow".into())
+            })?;
+        }
+        if cursor != seq {
             return Err(strassen::Error::Config(format!(
-                "Flux3ParallelBlock segments cover {covered} tokens != hidden seq {seq}"
+                "Flux3ParallelBlock segments cover {cursor} tokens != hidden seq {seq}"
             )));
         }
 
@@ -430,6 +488,8 @@ pub struct Flux3KleinStepState {
     pub rope_joint: RopeTable,
     /// Optional 4D interleaved RoPE table for unconditional CFG `[image, txt_uncond, image_cond]`.
     pub rope_joint_uncond: Option<RopeTable>,
+    /// Whether `rope_joint_uncond` aliases the exact same underlying storage/offset as `rope_joint`.
+    pub rope_joint_uncond_aliases_cond: bool,
     pub img_tokens: usize,
     pub txt_tokens: usize,
     pub uncond_txt_tokens: usize,
@@ -513,6 +573,10 @@ impl Flux3KleinStepState {
             None
         };
 
+        let rope_joint_uncond_aliases_cond = resolved_rope_uncond
+            .as_ref()
+            .is_some_and(|ru| rope_tables_alias(&rope_joint, ru));
+
         let d = cfg.dim;
         let td = cfg.timestep_channels;
         Ok(Self {
@@ -569,6 +633,7 @@ impl Flux3KleinStepState {
             mod_final: ctx.alloc_persistent([1, 2 * d], DType::Bf16)?,
             rope_joint,
             rope_joint_uncond: resolved_rope_uncond,
+            rope_joint_uncond_aliases_cond,
             img_tokens,
             txt_tokens,
             uncond_txt_tokens: u_txt,
@@ -582,6 +647,15 @@ impl Flux3KleinStepState {
     #[inline]
     pub fn invalidate_condition_cache(&mut self) {
         self.cond_cached = false;
+    }
+
+    /// Returns `true` when the unconditional and conditional CFG joint passes share the exact
+    /// same persistent `joint_hidden` and `RopeTable` VAs (safe to share one `StepGraph` slot).
+    #[inline]
+    pub fn cfg_joint_shares_va(&self) -> bool {
+        self.uncond_txt_tokens == self.txt_tokens
+            && self.joint_hidden_uncond.is_none()
+            && self.rope_joint_uncond_aliases_cond
     }
 
     /// Initialize `latent_x_f32` from BF16 bytes (BF16 values held in FP32 across Euler steps,
@@ -859,10 +933,13 @@ impl Flux3Transformer2DModel {
                 .expect("checked txt_hidden_uncond");
             let mod_txt = &state.early_mod_txt;
             let u_len = state.uncond_txt_tokens;
+            // When both conditional and unconditional text blocks run in one call, avoid colliding
+            // `txt_hidden` and `txt_hidden_uncond` VAs in the same `(block_id, phase_id)` StepGraph slot.
+            let uncond_txt_graphs = if compute_cond_txt { None } else { graphs };
             self.txt_mode_blocks.for_each_with_geometry(
                 ctx,
                 geom,
-                graphs,
+                uncond_txt_graphs,
                 |c, idx, block| {
                     let seg = [ModeModSegment {
                         offset: 0,
@@ -1174,6 +1251,7 @@ impl Flux3Transformer2DModel {
             cache_active,
             cached_cond_tokens,
             state.pred_uncond.is_some(),
+            use_uncond_text,
         );
 
         ctx.begin_step();
@@ -1312,22 +1390,9 @@ impl Flux3Transformer2DModel {
                 0
             },
             true,
+            false,
         );
-        let uncond_geom = flux3_geometry_hash(
-            state.img_tokens,
-            state.uncond_txt_tokens,
-            state.ref_tokens,
-            state.ref_count,
-            self.config.dim,
-            self.config.flow_map,
-            cache_active,
-            if cache_active {
-                state.uncond_txt_tokens + state.ref_tokens
-            } else {
-                0
-            },
-            true,
-        );
+        let shared_joint_va = state.cfg_joint_shares_va();
 
         ctx.begin_step();
 
@@ -1372,12 +1437,19 @@ impl Flux3Transformer2DModel {
             total_steps,
         )?;
 
-        // Pass 1: unconditional velocity -> state.pred_uncond
+        // Pass 1: unconditional velocity -> state.pred_uncond.
+        // Only share the StepGraph slot with Pass 2 when joint_hidden and RopeTable VAs are identical;
+        // otherwise run Pass 1 eagerly so Pass 2 captures/replays cleanly without thrashing or stale RoPE.
+        let uncond_joint_graphs = if shared_joint_va {
+            graphs.as_deref_mut()
+        } else {
+            None
+        };
         self.run_joint_and_head(
             ctx,
             state,
-            graphs.as_deref_mut(),
-            uncond_geom,
+            uncond_joint_graphs,
+            cond_geom,
             true,
             step_idx,
             total_steps,
@@ -1567,7 +1639,7 @@ impl Flux3KleinPipeline {
         let h = media.height.ok_or_else(|| {
             strassen::Error::Config("FLUX.3 Klein reference media missing height".into())
         })?;
-        let rgb_bytes = (w as usize) * (h as usize) * 3;
+        let rgb_bytes = checked_rgb8_len(w, h)?;
         if media.bytes.len() == rgb_bytes {
             let vae = self.vae.as_ref().ok_or_else(|| {
                 strassen::Error::Unsupported(
@@ -1598,7 +1670,12 @@ impl Flux3KleinPipeline {
         }
         let rows = h / patch_px;
         let cols = w / patch_px;
-        let expected_latent_bytes = (rows as usize) * (cols as usize) * cond_in_channels * 2;
+        let ref_toks = (rows as usize).checked_mul(cols as usize).ok_or_else(|| {
+            strassen::Error::Config(format!(
+                "packed latent reference token count overflow for {rows}x{cols}"
+            ))
+        })?;
+        let expected_latent_bytes = checked_latent_bf16_len(ref_toks, cond_in_channels)?;
         if media.bytes.len() == expected_latent_bytes {
             return Ok((media.bytes.clone(), rows, cols));
         }
@@ -1618,7 +1695,7 @@ impl Flux3KleinPipeline {
         img_tokens: usize,
         in_channels: usize,
     ) -> strassen::Result<Vec<u8>> {
-        let expected_latent_bytes = img_tokens * in_channels * 2;
+        let expected_latent_bytes = checked_latent_bf16_len(img_tokens, in_channels)?;
         if media.bytes.len() == expected_latent_bytes
             && media.width.unwrap_or(target_w) == target_w
             && media.height.unwrap_or(target_h) == target_h
@@ -1627,7 +1704,7 @@ impl Flux3KleinPipeline {
         }
         let w = media.width.unwrap_or(target_w);
         let h = media.height.unwrap_or(target_h);
-        let rgb_bytes = (w as usize) * (h as usize) * 3;
+        let rgb_bytes = checked_rgb8_len(w, h)?;
         if media.bytes.len() == rgb_bytes {
             let vae = self.vae.as_ref().ok_or_else(|| {
                 strassen::Error::Unsupported(
@@ -1688,8 +1765,19 @@ impl Pipeline for Flux3KleinPipeline {
 
         let rows = req.height / patch_px;
         let cols = req.width / patch_px;
-        let img_tokens = (rows as usize) * (cols as usize);
+        let img_tokens = (rows as usize).checked_mul(cols as usize).ok_or_else(|| {
+            strassen::Error::Config(format!(
+                "FLUX.3 Klein image token count overflow for {rows}x{cols}"
+            ))
+        })?;
         let cfg = self.transformer.config.clone();
+
+        if !req.guidance.is_finite() {
+            return Err(strassen::Error::Config(format!(
+                "FLUX.3 Klein guidance must be finite, got {}",
+                req.guidance
+            )));
+        }
 
         let txt_tokens = match req.prompt_embeds.as_ref() {
             Some(pe) => {
@@ -1745,7 +1833,7 @@ impl Pipeline for Flux3KleinPipeline {
         {
             let sw = sm.width.unwrap_or(req.width);
             let sh = sm.height.unwrap_or(req.height);
-            let is_rgb8 = sm.bytes.len() == (sw as usize) * (sh as usize) * 3;
+            let is_rgb8 = sm.bytes.len() == checked_rgb8_len(sw, sh)?;
             if is_rgb8 {
                 let canvas_rgb = if sw != req.width || sh != req.height {
                     resize_rgb_lanczos(&sm.bytes, sw, sh, req.width, req.height)
@@ -1783,7 +1871,16 @@ impl Pipeline for Flux3KleinPipeline {
                 )?;
                 ref_tokens_bf16.extend_from_slice(&tok_bytes);
                 ref_grids.push((r, c));
-                total_ref_tokens += (r as usize) * (c as usize);
+                let r_toks = (r as usize).checked_mul(c as usize).ok_or_else(|| {
+                    strassen::Error::Config(format!(
+                        "FLUX.3 Klein reference token count overflow for {r}x{c}"
+                    ))
+                })?;
+                total_ref_tokens = total_ref_tokens.checked_add(r_toks).ok_or_else(|| {
+                    strassen::Error::Config(
+                        "FLUX.3 Klein total reference token count overflow".into(),
+                    )
+                })?;
             }
         }
 

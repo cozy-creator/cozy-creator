@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use strassen::graph::BlockGraphSpec;
 use strassen::kernels::{BlockKernelOp, QuantLane};
 use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily};
-use strassen::scheduler::{FLUX3_DEFAULT_ALPHA, FlowScheduleKind, Flux3AlphaSchedule, build_schedule};
+use strassen::scheduler::{FLUX3_DEFAULT_ALPHA, FlowScheduleKind, build_schedule};
 use strassen::v1::weights::{WeightLoader, WeightManifest};
 use tensorfs::format::Component;
 
@@ -876,7 +876,6 @@ impl DitArchitecture for Flux3KleinModel {
     }
 
     fn default_schedule(&self, _geom: &DenoiseGeometry, steps: usize, _turbo: bool) -> Vec<f64> {
-        let _ = Flux3AlphaSchedule::default();
         build_schedule(
             FlowScheduleKind::Flux3Alpha { alpha: FLUX3_ALPHA },
             steps,

@@ -669,14 +669,224 @@ fn step_graph_steady_state_replay_and_geometry_invalidation() {
         .unwrap();
     assert_eq!(graph.stats().invalidations, blocks_per_step);
 
-    // Direct geometry_hash sensitivity check for flow_map, ref_count, and cached_cond_tokens.
-    let h0 = flux3_geometry_hash(4, 3, 2, 1, 32, false, true, 5, false);
-    let h_flow = flux3_geometry_hash(4, 3, 2, 1, 32, true, true, 5, false);
-    let h_refc = flux3_geometry_hash(4, 3, 2, 2, 32, false, true, 5, false);
-    let h_cache = flux3_geometry_hash(4, 3, 2, 1, 32, false, false, 0, false);
+    // Direct geometry_hash sensitivity check for flow_map, ref_count, cached_cond_tokens, and use_uncond_text.
+    let h0 = flux3_geometry_hash(4, 3, 2, 1, 32, false, true, 5, false, false);
+    let h_flow = flux3_geometry_hash(4, 3, 2, 1, 32, true, true, 5, false, false);
+    let h_refc = flux3_geometry_hash(4, 3, 2, 2, 32, false, true, 5, false, false);
+    let h_cache = flux3_geometry_hash(4, 3, 2, 1, 32, false, false, 0, false, false);
+    let h_uncond = flux3_geometry_hash(4, 3, 2, 1, 32, false, false, 0, true, true);
+    let h_cond = flux3_geometry_hash(4, 3, 2, 1, 32, false, false, 0, true, false);
     assert_ne!(h0, h_flow);
     assert_ne!(h0, h_refc);
     assert_ne!(h0, h_cache);
+    assert_ne!(h_uncond, h_cond);
+}
+
+#[test]
+fn step_graph_cfg_unequal_and_uncached_replays_without_thrashing_or_stale_rope() {
+    let cfg = tiny_config(false);
+    let engine = Engine::cpu(SmArch::Sm89);
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+
+    // Case A: unequal txt_tokens (3) != uncond_txt_tokens (2), both cached and uncached CFG!
+    for use_condition_cache in [true, false] {
+        let mut model = Flux3Transformer2DModel::load(
+            cfg.clone(),
+            &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 701),
+        )
+        .unwrap();
+        let rope_c = RopeTable::from_nd_axes(
+            &ctx,
+            &joint_position_ids(2, 2, 3, &[(1, 1)]),
+            &cfg.axes_dims_rope,
+            cfg.rope_theta,
+            RopeLayout::Interleaved,
+        )
+        .unwrap();
+        let rope_u = RopeTable::from_nd_axes(
+            &ctx,
+            &joint_position_ids(2, 2, 2, &[(1, 1)]),
+            &cfg.axes_dims_rope,
+            cfg.rope_theta,
+            RopeLayout::Interleaved,
+        )
+        .unwrap();
+        let mut st = Flux3KleinStepState::allocate_full(
+            &ctx,
+            &cfg,
+            4,
+            1,
+            1,
+            3,
+            Some(2),
+            rope_c,
+            Some(rope_u),
+        )
+        .unwrap();
+        assert!(!st.cfg_joint_shares_va());
+        st.set_latent_from_bf16(&ctx, &deterministic_bf16_vec(710, 4 * cfg.in_channels, 0.2))
+            .unwrap();
+        ctx.upload_bf16_into(
+            &mut st.text_embeds,
+            &deterministic_bf16_vec(711, 3 * cfg.joint_attention_dim, 0.2),
+        )
+        .unwrap();
+        ctx.upload_bf16_into(
+            st.text_embeds_uncond.as_mut().unwrap(),
+            &deterministic_bf16_vec(712, 2 * cfg.joint_attention_dim, 0.2),
+        )
+        .unwrap();
+        ctx.upload_bf16_into(
+            st.ref_latents.as_mut().unwrap(),
+            &deterministic_bf16_vec(713, cfg.cond_in_channels, 0.2),
+        )
+        .unwrap();
+
+        let mut graph = StepGraph::new(true);
+        let sigmas = Flux3AlphaSchedule::default().sigmas(3);
+        let expected_blocks = if use_condition_cache {
+            (cfg.num_mode_blocks + cfg.num_single_blocks) as u64
+        } else {
+            // image_cond + cond txt_mode_blocks (uncond txt runs eagerly) + image + cond single
+            cfg.total_blocks() as u64
+        };
+        for (step_idx, win) in sigmas.windows(2).enumerate() {
+            model
+                .denoise_step_cfg(
+                    &mut ctx,
+                    &mut st,
+                    Some(&mut graph),
+                    win[0] as f32,
+                    win[1] as f32,
+                    4.0,
+                    use_condition_cache,
+                    step_idx,
+                    3,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            graph.stats().invalidations,
+            0,
+            "unequal CFG (cache={use_condition_cache}) must not thrash StepGraph"
+        );
+        assert_eq!(graph.stats().warmups, expected_blocks);
+        assert_eq!(graph.stats().captures, expected_blocks);
+        assert_eq!(graph.stats().replays, expected_blocks);
+    }
+
+    // Case B: equal txt_tokens == uncond_txt_tokens with SEPARATELY allocated rope_joint_uncond
+    // must NOT alias cond RoPE VA and must run uncond pass eagerly (zero invalidations, zero stale RoPE).
+    let mut model_b = Flux3Transformer2DModel::load(
+        cfg.clone(),
+        &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 702),
+    )
+    .unwrap();
+    let pos_eq = joint_position_ids(2, 2, 3, &[]);
+    let rope_c = RopeTable::from_nd_axes(
+        &ctx,
+        &pos_eq,
+        &cfg.axes_dims_rope,
+        cfg.rope_theta,
+        RopeLayout::Interleaved,
+    )
+    .unwrap();
+    let rope_u_distinct = RopeTable::from_nd_axes(
+        &ctx,
+        &pos_eq,
+        &cfg.axes_dims_rope,
+        cfg.rope_theta,
+        RopeLayout::Interleaved,
+    )
+    .unwrap();
+    let mut st_b = Flux3KleinStepState::allocate_full(
+        &ctx,
+        &cfg,
+        4,
+        0,
+        0,
+        3,
+        Some(3),
+        rope_c.clone(),
+        Some(rope_u_distinct),
+    )
+    .unwrap();
+    assert!(!st_b.rope_joint_uncond_aliases_cond);
+    assert!(!st_b.cfg_joint_shares_va());
+    st_b.set_latent_from_bf16(&ctx, &deterministic_bf16_vec(720, 4 * cfg.in_channels, 0.2))
+        .unwrap();
+    ctx.upload_bf16_into(
+        &mut st_b.text_embeds,
+        &deterministic_bf16_vec(721, 3 * cfg.joint_attention_dim, 0.2),
+    )
+    .unwrap();
+    ctx.upload_bf16_into(
+        st_b.text_embeds_uncond.as_mut().unwrap(),
+        &deterministic_bf16_vec(722, 3 * cfg.joint_attention_dim, 0.2),
+    )
+    .unwrap();
+    let mut graph_b = StepGraph::new(true);
+    let sigmas = Flux3AlphaSchedule::default().sigmas(3);
+    for (step_idx, win) in sigmas.windows(2).enumerate() {
+        model_b
+            .denoise_step_cfg(
+                &mut ctx,
+                &mut st_b,
+                Some(&mut graph_b),
+                win[0] as f32,
+                win[1] as f32,
+                4.0,
+                true,
+                step_idx,
+                3,
+            )
+            .unwrap();
+    }
+    assert_eq!(graph_b.stats().invalidations, 0);
+    assert_eq!(
+        graph_b.stats().replays,
+        (cfg.num_mode_blocks + cfg.num_single_blocks) as u64
+    );
+
+    // Case C: equal txt_tokens == uncond_txt_tokens with ALIASED rope_joint_uncond shares single-block graph cleanly.
+    let mut st_c =
+        Flux3KleinStepState::allocate_full(&ctx, &cfg, 4, 0, 0, 3, Some(3), rope_c, None).unwrap();
+    assert!(st_c.rope_joint_uncond_aliases_cond);
+    assert!(st_c.cfg_joint_shares_va());
+    st_c.set_latent_from_bf16(&ctx, &deterministic_bf16_vec(730, 4 * cfg.in_channels, 0.2))
+        .unwrap();
+    ctx.upload_bf16_into(
+        &mut st_c.text_embeds,
+        &deterministic_bf16_vec(731, 3 * cfg.joint_attention_dim, 0.2),
+    )
+    .unwrap();
+    ctx.upload_bf16_into(
+        st_c.text_embeds_uncond.as_mut().unwrap(),
+        &deterministic_bf16_vec(732, 3 * cfg.joint_attention_dim, 0.2),
+    )
+    .unwrap();
+    let mut graph_c = StepGraph::new(true);
+    for (step_idx, win) in sigmas.windows(2).enumerate() {
+        model_b
+            .denoise_step_cfg(
+                &mut ctx,
+                &mut st_c,
+                Some(&mut graph_c),
+                win[0] as f32,
+                win[1] as f32,
+                4.0,
+                true,
+                step_idx,
+                3,
+            )
+            .unwrap();
+    }
+    assert_eq!(graph_c.stats().invalidations, 0);
+    // 3 steps: image blocks replay once (step 2); single blocks run 2x/step -> warmup(s0p1), capture(s0p2), replay 4x!
+    assert_eq!(
+        graph_c.stats().replays,
+        (cfg.num_mode_blocks + 4 * cfg.num_single_blocks) as u64
+    );
 }
 
 #[test]
@@ -994,8 +1204,9 @@ fn reference_prep_and_layout_table_reconciler_match_python_package() {
     assert_eq!((mw, mh), (48, 32));
     assert_eq!(multi_rgb.len(), 48 * 32 * 3);
 
-    // Layout box conversion & detection
+    // Layout box conversion & detection (including round_ties_even matching Python round())
     assert_eq!(canvas_box([0.1, 0.2, 0.5, 0.8]), [200, 100, 800, 500]);
+    assert_eq!(canvas_box([0.0005, 0.0015, 0.5, 0.5]), [2, 0, 500, 500]);
 
     let finished = r#"A red <obj_1> on a table [{"id":"obj_1","bbox":[100,200,400,500],"desc":"red cup"}]"#;
     assert!(is_finished_layout_caption(finished));
@@ -1019,6 +1230,13 @@ fn reference_prep_and_layout_table_reconciler_match_python_package() {
     assert_eq!(rows[0]["bbox"], serde_json::json!([100, 200, 400, 500]));
     assert_eq!(rows[0]["desc"], "ceramic mug");
     assert_eq!(rows[1]["id"], "obj_2");
+
+    // Reconcile when locked row omits `desc` and upsampler provides none -> emits `"desc": ""`
+    let locked_no_desc: Vec<serde_json::Map<String, serde_json::Value>> =
+        serde_json::from_str(r#"[{"id":"obj_1","bbox":[100,200,400,500]}]"#).unwrap();
+    let rec_empty = reconcile_layout_table("A <obj_1> []", &locked_no_desc);
+    let (_, rows_empty) = detect_layout_table(&rec_empty).expect("valid empty-desc table");
+    assert_eq!(rows_empty[0].get("desc"), Some(&serde_json::json!("")));
 }
 
 // ============================================================================
@@ -1156,8 +1374,37 @@ fn invalid_configs_and_shapes_fail_with_error_config() {
         ),
         Err(Error::Config(_))
     ));
+    // Overlapping segments whose lengths sum to seq (2 + 2 == 4, but offset 1 != cursor 2)
+    assert!(matches!(
+        block.forward(
+            &ctx,
+            &mut ok_hidden,
+            &[
+                ModeModSegment { offset: 0, len: 2, mod_row: &mod_row },
+                ModeModSegment { offset: 1, len: 2, mod_row: &mod_row },
+            ],
+            &rope,
+            0,
+            0,
+            1
+        ),
+        Err(Error::Config(_))
+    ));
+    // Non-zero starting offset
+    assert!(matches!(
+        block.forward(
+            &ctx,
+            &mut ok_hidden,
+            &[ModeModSegment { offset: 1, len: 4, mod_row: &mod_row }],
+            &rope,
+            0,
+            0,
+            1
+        ),
+        Err(Error::Config(_))
+    ));
 
-    // Pipeline invalid width (not divisible by patch_px) and invalid prompt_embeds width
+    // Pipeline invalid width (not divisible by patch_px), non-finite guidance, and invalid prompt_embeds width
     let tf = Flux3Transformer2DModel::load(
         cfg.clone(),
         &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 66),
@@ -1168,6 +1415,18 @@ fn invalid_configs_and_shapes_fail_with_error_config() {
     let bad_req = GenerateRequest::text_to_image(FLUX3_PATCH_PX - 1, 32, 1);
     assert!(matches!(
         pipe.generate(&bad_req, &mut noop),
+        Err(Error::Config(_))
+    ));
+
+    let bad_nan_guidance = GenerateRequest::text_to_image(32, 32, 1).with_guidance(f32::NAN);
+    assert!(matches!(
+        pipe.generate(&bad_nan_guidance, &mut noop),
+        Err(Error::Config(_))
+    ));
+
+    let bad_inf_guidance = GenerateRequest::text_to_image(32, 32, 1).with_guidance(f32::INFINITY);
+    assert!(matches!(
+        pipe.generate(&bad_inf_guidance, &mut noop),
         Err(Error::Config(_))
     ));
 

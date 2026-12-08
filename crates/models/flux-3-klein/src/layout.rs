@@ -34,8 +34,8 @@ pub fn reference_canvas(width: u32, height: u32) -> strassen::Result<((u32, u32)
         .min((FLUX3_MATCH_MAX_PIXELS as f64 / area).sqrt())
         .min(FLUX3_MAX_SIDE as f64 / width.max(height) as f64);
     loop {
-        let fit_w = ((width as f64) * scale).round().max(1.0) as u32;
-        let fit_h = ((height as f64) * scale).round().max(1.0) as u32;
+        let fit_w = ((width as f64) * scale).round_ties_even().max(1.0) as u32;
+        let fit_h = ((height as f64) * scale).round_ties_even().max(1.0) as u32;
         let canvas_w = ceil_patch(fit_w).clamp(FLUX3_MIN_SIDE, FLUX3_MAX_SIDE);
         let canvas_h = ceil_patch(fit_h).clamp(FLUX3_MIN_SIDE, FLUX3_MAX_SIDE);
         if u64::from(canvas_w) * u64::from(canvas_h) <= FLUX3_MATCH_MAX_PIXELS {
@@ -199,7 +199,7 @@ pub fn prepare_multi_reference_rgb(
 /// Convert normalized `[x0, y0, x1, y1]` in `[0, 1]` to `[y_min, x_min, y_max, x_max]` on `0..=1000`.
 pub fn canvas_box(box_xyxy: [f64; 4]) -> [i32; 4] {
     let scale = f64::from(LAYOUT_CANVAS_SCALE);
-    let conv = |v: f64| -> i32 { (v.clamp(0.0, 1.0) * scale).round() as i32 };
+    let conv = |v: f64| -> i32 { (v.clamp(0.0, 1.0) * scale).round_ties_even() as i32 };
     let x0 = conv(box_xyxy[0]);
     let y0 = conv(box_xyxy[1]);
     let x1 = conv(box_xyxy[2]);
@@ -461,7 +461,11 @@ pub fn reconcile_layout_table(text: &str, locked: &[Map<String, Value>]) -> Stri
                 .filter(|d| !d.is_empty())
             {
                 merged.insert("desc".into(), Value::String(desc.to_owned()));
+            } else if !merged.contains_key("desc") {
+                merged.insert("desc".into(), Value::String(String::new()));
             }
+        } else if !merged.contains_key("desc") {
+            merged.insert("desc".into(), Value::String(String::new()));
         }
         out.push(merged);
     }
