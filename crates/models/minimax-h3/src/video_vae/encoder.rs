@@ -620,7 +620,7 @@ impl H3VaeEncoder {
             return self.encode_clip(ctx, x, use_tiling);
         }
 
-        let out = ctx.scope(|s| {
+        let out = ctx.scope(|s| -> strassen::Result<Result<Tensor>> {
             let x_padded = if plan.pad_frames > 0 {
                 let last_frame = x.narrow(2, num_frames - 1, 1)?;
                 let mut parts: Vec<&Tensor> = Vec::with_capacity(1 + plan.pad_frames);
@@ -635,13 +635,15 @@ impl H3VaeEncoder {
 
             let mut clip_moments = Vec::with_capacity(plan.num_clips);
             for c in 0..plan.num_clips {
-                let m = s.scope(|cs| {
+                let m = match s.scope(|cs| -> strassen::Result<Result<Tensor>> {
                     let clip = x_padded
                         .narrow(2, c * plan.clip_length, plan.clip_length)?
                         .contiguous(cs)?;
-                    self.encode_clip(cs, &clip, use_tiling)
-                        .map_err(|e| strassen::Error::Config(e.to_string()))
-                })?;
+                    Ok(self.encode_clip(cs, &clip, use_tiling))
+                })? {
+                    Ok(t) => t,
+                    Err(e) => return Ok(Err(e)),
+                };
                 clip_moments.push(m);
             }
 
@@ -655,10 +657,10 @@ impl H3VaeEncoder {
             let final_moments = if plan.token_drop > 0 {
                 let t_lat = all_moments.dim(2)?;
                 if t_lat <= plan.token_drop {
-                    return Err(strassen::Error::Config(format!(
+                    return Ok(Err(MinimaxH3Error::Geometry(format!(
                         "encoded latent length {t_lat} <= token_drop {}",
                         plan.token_drop
-                    )));
+                    ))));
                 }
                 all_moments.narrow(2, 0, t_lat - plan.token_drop)?.contiguous(s)?
             } else {
@@ -666,8 +668,8 @@ impl H3VaeEncoder {
             };
             let mut out_p = s.alloc_persistent(final_moments.dim_vec(), final_moments.dtype())?;
             copy_into(s, &final_moments, &mut out_p)?;
-            Ok(out_p)
-        })?;
+            Ok(Ok(out_p))
+        })??;
         Ok(out)
     }
 

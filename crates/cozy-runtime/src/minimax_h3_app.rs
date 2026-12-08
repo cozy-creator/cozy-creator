@@ -758,15 +758,121 @@ fn safetensors_has_key(bytes: &[u8], target: &str) -> bool {
     if bytes.len() < 8 {
         return false;
     }
-    let hdr_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
-    if bytes.len() < 8usize.saturating_add(hdr_len) {
+    let Ok(hdr_len) = usize::try_from(u64::from_le_bytes(bytes[0..8].try_into().unwrap())) else {
+        return false;
+    };
+    let Some(data_start) = 8usize.checked_add(hdr_len) else {
+        return false;
+    };
+    if bytes.len() < data_start {
         return false;
     }
-    let Ok(hdr) = serde_json::from_slice::<serde_json::Map<String, Value>>(&bytes[8..8 + hdr_len])
+    let Ok(hdr) = serde_json::from_slice::<serde_json::Map<String, Value>>(&bytes[8..data_start])
     else {
         return false;
     };
     hdr.contains_key(target)
+}
+
+/// Parse `AdalnPrunedHostTables` from raw PDD-8 Turbo `.safetensors` bytes, supporting both
+/// unprefixed (`norm_out.table` / `transformer_blocks.{i}.adaln_proj.table`) and dual-trunk
+/// prefixed (`{fl2va_turbo|ref2va_turbo}.norm_out.table` / `...adaln_proj.table`) layouts.
+fn parse_pdd8_adaln_tables_from_safetensors(
+    bytes: &[u8],
+    trunk: MinimaxH3Variant,
+    layout: AdalnTableLayout,
+    cfg: &MinimaxH3Config,
+) -> Result<Option<Arc<AdalnPrunedHostTables>>> {
+    let comp_name = pdd8_component_name(trunk);
+    if safetensors_has_key(bytes, "norm_out.table") {
+        let tables = AdalnPrunedHostTables::from_safetensors_bytes(
+            comp_name,
+            bytes,
+            layout,
+            cfg.num_layers,
+            cfg.hidden_size as usize,
+        )
+        .map_err(|e| Error::Config(format!("invalid PDD-8 Turbo AdaLN tables: {e}")))?;
+        return Ok(Some(Arc::new(tables)));
+    }
+
+    let prefix = format!("{comp_name}.");
+    let prefixed_norm = format!("{prefix}norm_out.table");
+    if !safetensors_has_key(bytes, &prefixed_norm) {
+        return Ok(None);
+    }
+
+    // Rewrite only the matching trunk's AdaLN table entries with `{comp_name}.` stripped so
+    // `AdalnPrunedHostTables::from_safetensors_bytes` validates exact shapes cleanly.
+    let hdr_len = usize::try_from(u64::from_le_bytes(bytes[0..8].try_into().unwrap()))
+        .map_err(|_| Error::Config("PDD-8 Turbo safetensors header length overflows usize".into()))?;
+    let data_start = 8usize
+        .checked_add(hdr_len)
+        .ok_or_else(|| Error::Config("PDD-8 Turbo safetensors header offset overflow".into()))?;
+    let hdr: serde_json::Map<String, Value> = serde_json::from_slice(&bytes[8..data_start])
+        .map_err(|e| Error::Config(format!("invalid PDD-8 Turbo safetensors header: {e}")))?;
+    let data = &bytes[data_start..];
+
+    let mut out_hdr = BTreeMap::<String, Value>::new();
+    let mut payload = Vec::new();
+    let mut cursor = 0usize;
+
+    for (key, meta) in &hdr {
+        let Some(stripped) = key.strip_prefix(&prefix) else {
+            continue;
+        };
+        if stripped != "norm_out.table" && !stripped.ends_with(".adaln_proj.table") {
+            continue;
+        }
+        let offsets = meta
+            .get("data_offsets")
+            .and_then(Value::as_array)
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| {
+                Error::Config(format!("PDD-8 Turbo tensor {key:?} missing data_offsets"))
+            })?;
+        let src_start = offsets[0]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| Error::Config(format!("invalid start offset for {key:?}")))?;
+        let src_end = offsets[1]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| Error::Config(format!("invalid end offset for {key:?}")))?;
+        if src_start > src_end || src_end > data.len() {
+            return Err(Error::Config(format!(
+                "PDD-8 Turbo tensor {key:?} data_offsets [{src_start}, {src_end}) out of bounds ({} B)",
+                data.len()
+            )));
+        }
+        let raw = &data[src_start..src_end];
+        let dst_start = cursor;
+        cursor = cursor
+            .checked_add(raw.len())
+            .ok_or_else(|| Error::Config("PDD-8 Turbo AdaLN table payload overflow".into()))?;
+        let mut entry = meta.clone();
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("data_offsets".into(), json!([dst_start, cursor]));
+        }
+        out_hdr.insert(stripped.to_owned(), entry);
+        payload.extend_from_slice(raw);
+    }
+
+    let out_hdr_bytes = serde_json::to_vec(&out_hdr)?;
+    let mut st_bytes = Vec::with_capacity(8 + out_hdr_bytes.len() + payload.len());
+    st_bytes.extend_from_slice(&(out_hdr_bytes.len() as u64).to_le_bytes());
+    st_bytes.extend_from_slice(&out_hdr_bytes);
+    st_bytes.extend_from_slice(&payload);
+
+    let tables = AdalnPrunedHostTables::from_safetensors_bytes(
+        comp_name,
+        &st_bytes,
+        layout,
+        cfg.num_layers,
+        cfg.hidden_size as usize,
+    )
+    .map_err(|e| Error::Config(format!("invalid PDD-8 Turbo AdaLN tables: {e}")))?;
+    Ok(Some(Arc::new(tables)))
 }
 
 fn json_has_adaln_layout_keys(val: &Value) -> bool {
@@ -1044,19 +1150,14 @@ fn build_h3_adapter_stack_for_trunk(
             let overlay = Pdd8TurboOverlay::from_safetensors_bytes(trunk, bytes, layout, 1.0)
                 .map_err(|e| Error::Config(format!("invalid PDD-8 Turbo overlay: {e}")))?;
 
-            if safetensors_has_key(bytes, "norm_out.table") {
-                let default_cfg = default_h3_config_for_trunk(trunk);
-                let cfg = model_cfg.unwrap_or(&default_cfg);
-                let tables = AdalnPrunedHostTables::from_safetensors_bytes(
-                    pdd8_component_name(trunk),
-                    bytes,
-                    overlay.adaln_layout.clone(),
-                    cfg.num_layers,
-                    cfg.hidden_size as usize,
-                )
-                .map_err(|e| Error::Config(format!("invalid PDD-8 Turbo AdaLN tables: {e}")))?;
-                resolved_adaln_tables = Some(Arc::new(tables));
-            }
+            let default_cfg = default_h3_config_for_trunk(trunk);
+            let cfg = model_cfg.unwrap_or(&default_cfg);
+            resolved_adaln_tables = parse_pdd8_adaln_tables_from_safetensors(
+                bytes,
+                trunk,
+                overlay.adaln_layout.clone(),
+                cfg,
+            )?;
 
             applied_names.push(overlay.lora.name.clone());
             pdd8_heads = Some(Arc::new(overlay.heads.clone()));
@@ -4224,6 +4325,56 @@ mod tests {
         assert!((base_tables.block_tables[0][0] - 0.125).abs() < 1e-6);
         assert!((base_tables.block_tables[1][0] - 0.375).abs() < 1e-6);
         assert!((base_tables.norm_out_table[0] - 0.625).abs() < 1e-6);
+
+        // 4. Dual-trunk prefixed raw `.safetensors` bytes (passed directly via `pdd8_overlay_bytes`)
+        //    strip `{trunk_prefix}` cleanly and parse `AdalnPrunedHostTables`!
+        let mut raw_hdr = BTreeMap::<String, Value>::new();
+        let mut raw_payload = Vec::<u8>::new();
+        let mut push_st = |k: &str, shape: &[usize], vals: &[f32]| {
+            let start = raw_payload.len();
+            for &v in vals {
+                raw_payload.extend_from_slice(&v.to_le_bytes());
+            }
+            let end = raw_payload.len();
+            raw_hdr.insert(
+                k.to_owned(),
+                json!({
+                    "dtype": "F32",
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        };
+        push_st("ref2va_turbo.transformer_blocks.0.attn.to_q.lora_down", &[2, h], &vec![0.1; 2 * h]);
+        push_st("ref2va_turbo.transformer_blocks.0.attn.to_q.lora_up", &[h, 2], &vec![0.1; h * 2]);
+        push_st("ref2va_turbo.transformer_blocks.0.adaln_proj.table", &[block_rows, 6, h], &vec![0.3; block_rows * 6 * h]);
+        push_st("ref2va_turbo.transformer_blocks.1.adaln_proj.table", &[block_rows, 6, h], &vec![0.6; block_rows * 6 * h]);
+        push_st("ref2va_turbo.norm_out.table", &[ts_rows, 2, h], &vec![0.9; ts_rows * 2 * h]);
+        push_st("ref2va_turbo.proj_out.weight", &[8, 4, h], &vec![1.0; 8 * 4 * h]);
+        push_st("ref2va_turbo.proj_out.bias", &[8, 4], &[0.5; 8 * 4]);
+        push_st("ref2va_turbo.audio_proj_out.weight", &[8, 2, h], &vec![1.0; 8 * 2 * h]);
+        push_st("ref2va_turbo.audio_proj_out.bias", &[8, 2], &[0.5; 8 * 2]);
+        let raw_hdr_bytes = serde_json::to_vec(&raw_hdr).unwrap();
+        let mut prefixed_st = Vec::with_capacity(8 + raw_hdr_bytes.len() + raw_payload.len());
+        prefixed_st.extend_from_slice(&(raw_hdr_bytes.len() as u64).to_le_bytes());
+        prefixed_st.extend_from_slice(&raw_hdr_bytes);
+        prefixed_st.extend_from_slice(&raw_payload);
+
+        let raw_built = build_h3_adapter_stack_for_trunk(
+            &turbo_req,
+            MinimaxH3Variant::Ref2va,
+            Some(&tiny_cfg),
+            Some(&prefixed_st),
+            None,
+            Some(layout),
+        )
+        .unwrap();
+        let raw_tables = raw_built
+            .adaln_tables
+            .expect("prefixed raw PDD-8 safetensors must populate adaln_tables");
+        assert!((raw_tables.block_tables[0][0] - 0.3).abs() < 1e-6);
+        assert!((raw_tables.block_tables[1][0] - 0.6).abs() < 1e-6);
+        assert!((raw_tables.norm_out_table[0] - 0.9).abs() < 1e-6);
     }
 
     #[test]

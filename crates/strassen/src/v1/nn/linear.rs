@@ -348,7 +348,7 @@ impl Linear {
                         &ws_view,
                         bias_view.as_ref(),
                         &out_view,
-                        quant_prologue_opt.as_ref(),
+                        quant_prologue_opt.as_ref().map(|p| &p.c),
                         s.engine().sm_count(),
                         0,
                         cuda.cublas_workspace(),
@@ -384,7 +384,7 @@ impl Linear {
                         &ws_view,
                         bias_view.as_ref(),
                         &out_view,
-                        quant_prologue_opt.as_ref(),
+                        quant_prologue_opt.as_ref().map(|p| &p.c),
                         s.engine().sm_count(),
                         0,
                         cuda.compute_stream(),
@@ -475,7 +475,7 @@ impl Linear {
                         cb_view.as_ref(),
                         bias_view.as_ref(),
                         &out_view,
-                        quant_prologue_opt.as_ref(),
+                        quant_prologue_opt.as_ref().map(|p| &p.c),
                         -1,
                         cuda.compute_stream(),
                     )?;
@@ -739,6 +739,14 @@ fn apply_adaln_rmsnorm_with_tensor_weight(
     Ok(out)
 }
 
+/// Fused C-ABI prologue descriptor paired with its materialized scratch `shift`/`scale` tensors
+/// so their lifetime stays explicitly bound until after the quantized GEMM kernel launch.
+#[cfg(feature = "cuda")]
+struct PreparedPrologue {
+    c: CozyInt8Prologue,
+    _keep_alive: [Option<Tensor>; 2],
+}
+
 #[cfg(feature = "cuda")]
 fn build_cozy_int8_prologue(
     ctx: &StepCtx,
@@ -746,7 +754,7 @@ fn build_cozy_int8_prologue(
     prologue: &LinearPrologue<'_>,
     rows: usize,
     cols: usize,
-) -> Result<Option<CozyInt8Prologue>> {
+) -> Result<Option<PreparedPrologue>> {
     match prologue {
         LinearPrologue::None => Ok(None),
         LinearPrologue::AdaLnLayerNorm { shift, scale, eps } => {
@@ -762,16 +770,19 @@ fn build_cozy_int8_prologue(
             let sh_va = cuda.resolve_va(&sh_c)?;
             let sc_va = cuda.resolve_va(&sc_c)?;
             let stride = if sh_rows > 1 { cols as i64 } else { 0 };
-            Ok(Some(CozyInt8Prologue {
-                scale: sc_va as *const std::ffi::c_void,
-                shift: sh_va as *const std::ffi::c_void,
-                scale_stride: stride,
-                shift_stride: stride,
-                rows_per_entry: rpm as std::ffi::c_int,
-                norm: CozyInt8Prologue::NORM_LAYER,
-                eps: *eps,
-                activation: CozyInt8Prologue::ACT_NONE,
-                up: std::ptr::null(),
+            Ok(Some(PreparedPrologue {
+                c: CozyInt8Prologue {
+                    scale: sc_va as *const std::ffi::c_void,
+                    shift: sh_va as *const std::ffi::c_void,
+                    scale_stride: stride,
+                    shift_stride: stride,
+                    rows_per_entry: rpm as std::ffi::c_int,
+                    norm: CozyInt8Prologue::NORM_LAYER,
+                    eps: *eps,
+                    activation: CozyInt8Prologue::ACT_NONE,
+                    up: std::ptr::null(),
+                },
+                _keep_alive: [Some(sh_c), Some(sc_c)],
             }))
         }
         LinearPrologue::AdaLnRmsNorm {
@@ -792,25 +803,34 @@ fn build_cozy_int8_prologue(
             let sh_va = cuda.resolve_va(&sh_c)?;
             let sc_va = cuda.resolve_va(&sc_c)?;
             let stride = if sh_rows > 1 { cols as i64 } else { 0 };
-            Ok(Some(CozyInt8Prologue {
-                scale: sc_va as *const std::ffi::c_void,
-                shift: sh_va as *const std::ffi::c_void,
-                scale_stride: stride,
-                shift_stride: stride,
-                rows_per_entry: rpm as std::ffi::c_int,
-                norm: CozyInt8Prologue::NORM_RMS,
-                eps: *eps,
-                activation: CozyInt8Prologue::ACT_NONE,
-                up: std::ptr::null(),
+            Ok(Some(PreparedPrologue {
+                c: CozyInt8Prologue {
+                    scale: sc_va as *const std::ffi::c_void,
+                    shift: sh_va as *const std::ffi::c_void,
+                    scale_stride: stride,
+                    shift_stride: stride,
+                    rows_per_entry: rpm as std::ffi::c_int,
+                    norm: CozyInt8Prologue::NORM_RMS,
+                    eps: *eps,
+                    activation: CozyInt8Prologue::ACT_NONE,
+                    up: std::ptr::null(),
+                },
+                _keep_alive: [Some(sh_c), Some(sc_c)],
             }))
         }
-        LinearPrologue::GeluTanh => Ok(Some(CozyInt8Prologue {
-            activation: CozyInt8Prologue::ACT_GELU_TANH,
-            ..CozyInt8Prologue::default()
+        LinearPrologue::GeluTanh => Ok(Some(PreparedPrologue {
+            c: CozyInt8Prologue {
+                activation: CozyInt8Prologue::ACT_GELU_TANH,
+                ..CozyInt8Prologue::default()
+            },
+            _keep_alive: [None, None],
         })),
-        LinearPrologue::SiTU => Ok(Some(CozyInt8Prologue {
-            activation: CozyInt8Prologue::ACT_SITU,
-            ..CozyInt8Prologue::default()
+        LinearPrologue::SiTU => Ok(Some(PreparedPrologue {
+            c: CozyInt8Prologue {
+                activation: CozyInt8Prologue::ACT_SITU,
+                ..CozyInt8Prologue::default()
+            },
+            _keep_alive: [None, None],
         })),
         _ => Ok(None),
     }

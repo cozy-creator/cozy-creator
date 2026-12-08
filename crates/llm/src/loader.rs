@@ -1635,7 +1635,7 @@ fn try_transcode_fp8_rowwise_to_q8_0(
     let Body::Encoded { encoding, parts } = &tensor.body else {
         return Ok(false);
     };
-    if encoding.scheme != "fp8.rowwise" || !encoding.params.is_empty() {
+    if encoding.scheme != "fp8.rowwise" || !encoding.params.is_empty() || parts.len() != 2 {
         return Ok(false);
     }
     let Some(wp) = parts.iter().find(|p| p.role == "weight") else {
@@ -1644,7 +1644,8 @@ fn try_transcode_fp8_rowwise_to_q8_0(
     let Some(sp) = parts.iter().find(|p| p.role == "scale") else {
         return Ok(false);
     };
-    if !matches!(wp.dtype, Dtype::F8_E4M3 | Dtype::F8_E5M2)
+    if wp.shape != tensor.shape
+        || !matches!(wp.dtype, Dtype::F8_E4M3 | Dtype::F8_E5M2)
         || !matches!(sp.dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16)
     {
         return Ok(false);
