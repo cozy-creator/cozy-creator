@@ -7,7 +7,18 @@
 log_since() (
 step "a log's time window is cut on the machine: exactly its lines, and only they, cross (cl-1216)"
 [ "$RUNNER_OS" = Linux ] || { echo "log since: the runner's own machine is Linux's"; return 0; }
-local root=$HOME/.cozy/machine/var/lib/cozy log port wrote at run filler wire text
+local root=$HOME/.cozy/machine/var/lib/cozy log port wrote at run filler wire text standalone=''
+# Local normally runs in-process inside Calcifer (zero loopback HTTP). Start a standalone `cozy machine serve`
+# here so this test measures real loopback HTTP wire bytes crossing from Engine to Calcifer.
+trap 'if [ -n "$standalone" ]; then kill "$standalone" 2>/dev/null || true; wait "$standalone" 2>/dev/null || true; fi' EXIT
+machine_stop || true
+cozy machine serve > "$OUT/since-standalone.log" 2>&1 < /dev/null &
+standalone=$!
+for _ in $(seq 60); do
+  [ -f "$root/engine/api-ready.json" ] && break
+  kill -0 "$standalone" 2>/dev/null || break
+  sleep 0.5
+done
 machine_ready
 log=$(ls -t "$root"/machine/logs/engine.*.log 2> /dev/null | head -1)
 port=$(jq -r '.address // empty' "$root/engine/api-ready.json" 2> /dev/null); port=${port##*:}

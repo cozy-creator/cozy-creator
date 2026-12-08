@@ -5,7 +5,7 @@
 # before and after in its Proof.
 idle_cost() {
 [ "$RUNNER_OS" = Linux ] || return 0
-step "an idle Calcifer and Engine: CPU time and wakeups over 60 s (xs-189)"
+step "an idle Calcifer (with in-process local Engine): CPU time and wakeups over 60 s (xs-189)"
 python3 "$here/idle.py" 30 60 "$OUT/idle.json" 2> "$OUT/idle.err" || check "idle: $(tail -c 300 "$OUT/idle.err")"
 step "the same with an idle executor (xs-189)"
 cell idle-warm "$here/weightless/reverse" "text=idle$RANDOM" || return 0

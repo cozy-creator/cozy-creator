@@ -113,7 +113,10 @@ pub fn main() -> ExitCode {
     }
     let served = match configuration() {
         Ok(loaded) => match (loaded.config.declare_local())
-            .and_then(|()| crate::health::install(&loaded.home, loaded.config.calcifer.diagnostics))
+            .and_then(|()| {
+                let engine_logs = loaded.config.machine.root(&loaded.home).join("var/lib/cozy/machine/logs");
+                crate::health::install(&loaded.home, loaded.config.calcifer.diagnostics, Some(&engine_logs))
+            })
             .and_then(|()| runtime(&loaded))
         {
             // Stopped, Calcifer exits now: nothing left on the runtime holds the process (or its
@@ -431,7 +434,7 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     stop_step(StopStep::Projects);
     tokio::task::block_in_place(|| api.projects.close_lingering(until));
     stop_step(StopStep::Machines);
-    machines.close();
+    tokio::task::block_in_place(|| machines.close());
     stop_step(StopStep::Store);
     calcifer.close();
     drop(held);

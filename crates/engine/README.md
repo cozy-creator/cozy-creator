@@ -26,11 +26,11 @@ Engine releases nothing on its own while it moves into the `cozy` binary as `coz
 (xs-043 T). Until then cozy-runtime's Linux wheel bundles the output of `task release`
 (manylinux_2_28 container: glibc 2.28 floor, `version --json` names the commit) at its `engine.pin`,
 which names a `cozy-creator/engine` commit until Runtime fetches this tree instead. cozy's dev-build
-makes the same binary with `build=engine`.
+makes the same binary with `build=machine-daemon`.
 
 ## Run
 
 ```sh
-target/debug/engine version --json
-target/debug/engine run [--rental]   # what `cozy machine serve` runs
+target/debug/machine-daemon version --json
+target/debug/machine-daemon run [--rental]   # what `cozy machine serve` runs
 ```

@@ -92,6 +92,18 @@ stuck_ready() {
   return 1
 }
 
+# Start a standalone `cozy machine serve` whose stdout/stderr are on $log (the trap FUSE filesystem),
+# so separate-process parent/service supervision and D-state stuck-exit handling are exercised explicitly
+# while Calcifer attaches to it as `local`.
+stuck_start_standalone() {
+  local log=$1
+  cozy machine serve >> "$log" 2>&1 < /dev/null &
+  for _ in $(seq 60); do
+    [ -f "$STUCK_ROOT/machine/agent.lock.holder" ] && break
+    sleep 0.25
+  done
+}
+
 stuck_exit() {
 [ -n "$LOCAL" ] || return 0
 step "stuck: an engine whose exit sits in the kernel (cl-977)"
@@ -108,10 +120,11 @@ python3 -m venv "$RUNNER_TEMP/trapfs" > "$OUT/trapfs-venv.log" 2>&1 && "$RUNNER_
 STUCK_FS=$!
 for _ in $(seq 30); do mountpoint -q "$mnt" && break; sleep 1; done
 mountpoint -q "$mnt" || { check "stuck: no trap filesystem at $mnt: $(tail -c 300 "$OUT/trapfs.log")"; return; }
-# Engine's stdout and stderr there: its exit closes them, a FLUSH the filesystem holds for the pid in $trap.
+# Standalone `cozy machine serve`'s stdout and stderr there: its exit closes them, a FLUSH the filesystem holds for the pid in $trap.
 machine_stop || check "stuck: the local machine did not stop"
 : > "$fs/start.log"
 ln -sf "$mnt/start.log" "$log"
+stuck_start_standalone "$log"
 stuck_ready 180 || { check "stuck: the machine didn't start on the trap filesystem: $(tail -c 300 "$OUT/stuck-machine.json")"; return; }
 port=$(cat "$STUCK_ROOT/machine/api-port")
 
@@ -128,6 +141,7 @@ stuck_log | grep -q "the service (pid $service) did not exit within 10 s; killin
 stuck_log | grep -qE "the service \(pid $service\) exited [0-9]+ s after its kill" || check "stuck: Engine's log doesn't say pid $service exited after its kill"
 echo "stuck: stopped in ${took} s, service $service about 14 s slow to exit"
 : > "$trap"
+stuck_start_standalone "$log"
 stuck_ready 120 || { check "stuck: the machine didn't start again after a slow stop: $(tail -c 300 "$OUT/stuck-machine.json")"; return; }
 
 step "stuck: an update's restart past a service that can't exit"
@@ -166,6 +180,7 @@ parent=$(machine_pid)
 kill "$parent"
 stuck_gone "$parent" 30 || check "stuck: the machine (pid $parent) runs 30 s after its stop"
 t0=$SECONDS
+stuck_start_standalone "$log"
 stuck_ready 120 || { check "stuck: the machine didn't start beside pid $first: $(tail -c 300 "$OUT/stuck-machine.json")"; stuck_diagnose beside; }
 took=$((SECONDS - t0))
 [ "$(cat "$STUCK_ROOT/machine/api-port")" = "$port" ] || check "stuck: the machine left its port $port to the stuck pid $first: now $(cat "$STUCK_ROOT/machine/api-port")"
@@ -183,6 +198,7 @@ took=$((SECONDS - t0))
 # 10 s to exit, 60 s with no progress.
 [ "$took" -le 90 ] || check "stuck: a stop with a service that can't exit took ${took} s"
 stuck_in_kernel "$second" || check "stuck: pid $second isn't waiting in the kernel after the stop: $(stuck_states "$second")"
+stuck_start_standalone "$log"
 stuck_ready 120 || check "stuck: the machine didn't start beside pids $first and $second: $(tail -c 300 "$OUT/stuck-machine.json")"
 stuck_listed "$first" "$second" || check "stuck: machine show local doesn't list both stuck engines: $(jq -c .status.stuck "$OUT/stuck-machine.json")"
 echo "stuck: stopped in ${took} s with pid $second stuck"
@@ -199,7 +215,7 @@ done
 J '(.status.stuck // []) | length == 0' "$OUT/stuck-machine.json" || check "stuck: Status still lists exited engines: $(jq -c .status.stuck "$OUT/stuck-machine.json")"
 [ ! -e "$STUCK_ROOT/engine/update/stuck.json" ] || check "stuck: stuck.json outlives them: $(cat "$STUCK_ROOT/engine/update/stuck.json")"
 
-stuck_silent "$trap"
+stuck_silent "$trap" "$log"
 
 step "stuck: the trap filesystem goes"
 : > "$trap"
@@ -214,10 +230,12 @@ stuck_ready 120 || check "stuck: the machine didn't start again off the trap fil
 # A start whose every write to its log is held: Calcifer's deadline (5 min) refuses it, naming why and the next command; it is refused
 # at once while silent, placement takes no run there, and it serves once the filesystem answers.
 stuck_silent() {
-local trap=$1 t0 took code
+local trap=$1 log=$2 t0 took code
 step "stuck: a start that hangs is refused at Calcifer's deadline"
 machine_stop || check "stuck: the machine did not stop"
+rm -f "$STUCK_ROOT/engine/api-ready.json"
 echo writes > "$trap"
+stuck_start_standalone "$log"
 t0=$SECONDS code=0
 timeout 420 cozy --json machine show local > "$OUT/stuck-silent.json" 2>&1 || code=$?
 took=$((SECONDS - t0))

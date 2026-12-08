@@ -13,7 +13,7 @@ pub(crate) fn diagnostics() -> bool {
     DIAGNOSTICS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub(crate) fn install(home: &Home, diagnostics: bool) -> Result<(), ::api::error::Error> {
+pub(crate) fn install(home: &Home, diagnostics: bool, engine_logs: Option<&std::path::Path>) -> Result<(), ::api::error::Error> {
     DIAGNOSTICS.store(diagnostics, std::sync::atomic::Ordering::Relaxed);
     let failed = || ::api::error::Error::new(::api::error::Kind::Internal, "calcifer_health", "Cozy can't open its health record.");
     home.open().and_then(|()| durable::private_dir(&home.calcifer())).map_err(|_| failed())?;
@@ -45,7 +45,12 @@ pub(crate) fn install(home: &Home, diagnostics: bool) -> Result<(), ::api::error
             .with_writer(Mutex::new(file))
             .with_filter(tracing_subscriber::filter::LevelFilter::WARN)
     });
-    tracing_subscriber::registry().with(layer).with(warnings).try_init().map_err(|_| failed())?;
+    let engine = engine_logs.and_then(|dir| {
+        engine::config::log_layer(dir)
+            .map_err(|e| eprintln!("engine: no log file in {}: {e}", dir.display()))
+            .ok()
+    });
+    tracing_subscriber::registry().with(layer).with(warnings).with(engine).try_init().map_err(|_| failed())?;
     std::panic::set_hook(Box::new(|_| service_health(HealthEvent::Panicked)));
     Ok(())
 }

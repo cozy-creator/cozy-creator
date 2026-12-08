@@ -262,7 +262,7 @@ impl Table {
         // child too, and a description that held the locks would keep a dead owner's row alive.
         let mapped = open()?;
         mapped.set_len(PAGE as u64)?;
-        // SAFETY: a fresh shared mapping of an open file of this size, never unmapped.
+        // SAFETY: a fresh shared mapping of an open file of this size, valid until `MappedPage::drop`.
         let mapping = unsafe { libc::mmap(std::ptr::null_mut(), PAGE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, std::os::fd::AsRawFd::as_raw_fd(&mapped), 0) };
         if mapping == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
         // SAFETY: page-aligned, zero-initialized by the kernel or by peers' atomics, valid until

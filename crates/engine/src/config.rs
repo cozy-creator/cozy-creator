@@ -215,6 +215,36 @@ pub(crate) fn init_logs(dir: Option<&Path>) {
     let _ = tracing_subscriber::registry().with(all.with_filter(LevelFilter::INFO)).with(machine).try_init();
 }
 
+/// Tracing layer for an in-process engine hosted inside another daemon (e.g. Calcifer): routes
+/// `engine::*` and [`MACHINE`] events (INFO and above) into `<dir>/engine.<UTC date>.log` (rolled
+/// daily, seven kept) and [`MACHINE`] events into `<dir>/machine.log`, matching standalone
+/// `cozy machine serve`.
+pub fn log_layer<S>(dir: &Path) -> io::Result<Box<dyn tracing_subscriber::Layer<S> + Send + Sync>>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    use tracing_subscriber::{
+        filter::{filter_fn, LevelFilter},
+        Layer as _,
+    };
+    std::fs::create_dir_all(dir)?;
+    let file = DailyLog::open(dir)?;
+    let daily = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(file)
+        .with_filter(filter_fn(|meta| {
+            *meta.level() <= LevelFilter::INFO
+                && (meta.target() == "engine"
+                    || meta.target().starts_with("engine::")
+                    || meta.target() == MACHINE)
+        }));
+    let machine = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(MachineLog(dir.join("machine.log")))
+        .with_filter(filter_fn(|meta| meta.target() == MACHINE));
+    Ok(daily.and_then(machine).boxed())
+}
+
 /// `machine.log`: each event one line (its newlines folded, at most [`MACHINE_LINE`]), appended, rotated once past
 /// [`MACHINE_ROTATE`]. The parent and its service both append; Status sends its newest lines (cl-1012).
 struct MachineLog(PathBuf);

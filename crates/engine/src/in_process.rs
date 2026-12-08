@@ -1952,4 +1952,62 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn in_process_log_layer_writes_daily_and_machine_logs_readable_via_read_log() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(&dir.path().join("home"));
+        home.open().unwrap();
+        let root = dir.path().join("machine-root");
+        let store_dir = dir.path().join("tensorfs-store");
+        let mut config = ::api::config::Config::default();
+        config.machine.root = Some(root.clone());
+        config.machine.store = Some(store_dir);
+        config.machine.visible_devices = Some(String::new());
+        let key = SigningKey::from_bytes(&[19_u8; 32]);
+        let actor_public_key = key.verifying_key().to_bytes();
+
+        let logs_dir = root.join("var/lib/cozy/machine/logs");
+        let layer = crate::config::log_layer(&logs_dir).expect("engine log_layer");
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        let host = InProcessMachine::boot_local(LocalBootOptions {
+            home,
+            config,
+            actor_public_key,
+            enable_webrtc: false,
+            enable_remote_listener: false,
+            on_restart: None,
+            on_idle_stop: None,
+        })
+        .await
+        .expect("boot_local");
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("in-process engine daily line");
+            tracing::info!(target: crate::config::MACHINE, "in-process machine status line");
+            tracing::info!(target: "calcifer::unrelated", "calcifer unrelated line");
+            tracing::debug!("engine debug filtered out");
+        });
+
+        let raw = host
+            .machine()
+            .read_log("engine", 0, None)
+            .await
+            .expect("read_log(\"engine\") should read daily engine log");
+        assert!(!raw.is_empty(), "in-process engine log must be non-empty");
+        let text = String::from_utf8(raw).expect("utf-8 engine log");
+        assert!(text.contains("in-process engine daily line"), "missing engine daily line: {text}");
+        assert!(text.contains("in-process machine status line"), "missing machine line in daily log: {text}");
+        assert!(!text.contains("calcifer unrelated line"), "unrelated target leaked into engine log: {text}");
+        assert!(!text.contains("engine debug filtered out"), "debug level leaked into engine log: {text}");
+
+        let machine_log = std::fs::read_to_string(logs_dir.join("machine.log")).expect("machine.log written");
+        assert!(machine_log.contains("in-process machine status line"), "missing machine event in machine.log: {machine_log}");
+        assert!(!machine_log.contains("in-process engine daily line"), "non-MACHINE event leaked into machine.log: {machine_log}");
+
+        host.shutdown();
+    }
 }
