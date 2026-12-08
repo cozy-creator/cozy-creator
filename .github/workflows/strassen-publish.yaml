@@ -31,9 +31,9 @@ on:
         default: ''
         type: string
       build_llama:
-        description: "Linux x86_64 only: link cozy-llm with --features cuda,llama when prebuilt LLAMA_LIB_DIR is provided (falls back to --features cuda if absent)"
+        description: "Linux x86_64 only: build patched llama.cpp (libllama/libmtmd/libggml-cuda) and link cozy-llama with --features cuda,llama"
         required: false
-        default: false
+        default: true
         type: boolean
       sm_arches:
         description: "Comma-separated Linux CUDA SM architectures to build"
@@ -123,9 +123,185 @@ jobs:
           echo "Strassen build plan: version=$version publishing=$publishing tag=${tag:-<dry-run>} linux_sms=$arches" \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
+  build-llama-linux:
+    name: llama (linux-x86_64)
+    needs: [plan]
+    if: ${{ github.event_name == 'push' || inputs.build_llama }}
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:13.2.0-devel-ubuntu24.04
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install build prerequisites (zero Python)
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEBIAN_FRONTEND=noninteractive apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            git \
+            curl \
+            ca-certificates \
+            pkg-config
+          rm -rf /var/lib/apt/lists/*
+          git config --global --add safe.directory "$PWD"
+
+      - name: Install Rust toolchain inside CUDA container
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain "$toolchain"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          else
+            rustup toolchain install "$toolchain" --profile minimal
+            rustup default "$toolchain"
+          fi
+          rustc --version
+          cargo --version
+
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: strassen-llama-linux-x86_64
+
+      - name: Build patched llama.cpp CUDA shared libraries and cozy-llama
+        shell: bash
+        env:
+          SM_ARCHES: ${{ needs.plan.outputs.sm_arches }}
+          TARGET: x86_64-unknown-linux-gnu
+        run: |
+          set -euo pipefail
+          nvcc --version
+
+          # 1. Build patched llama.cpp (b12466) with CUDA + libmtmd shared libraries.
+          BUILD_TOOLS=0 \
+          CMAKE_CUDA_ARCHITECTURES="${SM_ARCHES//,/;}" \
+          LLAMA_BUILD_ROOT="$PWD/build-llama" \
+          JOBS=4 \
+          bash ./crates/llm/scripts/build_llama_cuda.sh
+
+          LIB_DIR="$PWD/build-llama/build/bin"
+          if [ ! -e "$LIB_DIR/libllama.so" ]; then
+            found_lib="$(find "$PWD/build-llama/build" -maxdepth 3 -name 'libllama.so' -print -quit || true)"
+            [ -n "$found_lib" ] || { echo "::error::libllama.so not found under build-llama/build"; exit 1; }
+            LIB_DIR="$(dirname "$found_lib")"
+          fi
+          if [ ! -e "$LIB_DIR/libmtmd.so" ] && [ ! -e "$LIB_DIR/libmtmd.a" ]; then
+            found_mtmd="$(find "$PWD/build-llama/build" -maxdepth 4 \( -name 'libmtmd.so*' -o -name 'libmtmd.a' \) -print -quit || true)"
+            if [ -n "$found_mtmd" ]; then
+              cp -P "$(dirname "$found_mtmd")"/libmtmd* "$LIB_DIR/"
+            fi
+          fi
+
+          # 2. Build varena shared core so cozy-llama links libvarena.so (C ABI v1).
+          cargo build --release --locked --target "$TARGET" -p varena --features cuda
+
+          # 3. Build cozy-llama against patched llama.cpp + libmtmd + libvarena.
+          #    Provide libcuda.so.1 stub via link-time-only -rpath-link on GPU-less CI runners
+          #    (never written into DT_RUNPATH/DT_RPATH).
+          cuda_stub_dir="$(mktemp -d)"
+          trap 'rm -rf "$cuda_stub_dir"' EXIT
+          if [ -f /usr/local/cuda/lib64/stubs/libcuda.so ] && [ ! -e /usr/lib/x86_64-linux-gnu/libcuda.so.1 ]; then
+            ln -s /usr/local/cuda/lib64/stubs/libcuda.so "$cuda_stub_dir/libcuda.so.1"
+          fi
+
+          LLAMA_SRC_DIR="$PWD/build-llama/llama.cpp" \
+          LLAMA_LIB_DIR="$LIB_DIR" \
+          VARENA_LIB_DIR="$PWD/target/$TARGET/release" \
+          cargo rustc --release --locked --target "$TARGET" \
+            -p cozy-llm --bin cozy-llama --features cuda,llama -- \
+            -C 'link-arg=-Wl,-rpath,$ORIGIN' \
+            -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/cozy/strassen' \
+            -C "link-arg=-Wl,-rpath-link,$LIB_DIR" \
+            -C "link-arg=-Wl,-rpath-link,$cuda_stub_dir"
+
+          # 4. Stage cozy-llama and llama.cpp shared libraries (preserving version symlinks).
+          stage="dist/cozy-llama-bundle-$TARGET"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp "target/$TARGET/release/cozy-llama" "$stage/cozy-llama"
+          chmod 0755 "$stage/cozy-llama"
+
+          shopt -s nullglob
+          for lib in "$LIB_DIR"/libllama*.so* "$LIB_DIR"/libmtmd*.so* "$LIB_DIR"/libggml*.so*; do
+            cp -P "$lib" "$stage/"
+            base="$(basename "$lib")"
+            if [ ! -L "$stage/$base" ]; then
+              chmod 0755 "$stage/$base"
+            fi
+          done
+
+          # 5. Verify dynamic linkage under target Ubuntu 24.04 + CUDA 13.2 ABI.
+          verify_ld_path="$stage:$PWD/target/$TARGET/release:/usr/local/cuda/lib64:$cuda_stub_dir"
+          echo "=== readelf -d cozy-llama (RPATH/RUNPATH/NEEDED) ==="
+          readelf -d "$stage/cozy-llama" | grep -E 'NEEDED|RPATH|RUNPATH' || true
+          if readelf -d "$stage/cozy-llama" | grep -E 'RPATH|RUNPATH' | grep -F "$cuda_stub_dir"; then
+            echo "::error::cozy-llama RPATH/RUNPATH leaked temporary CUDA stub dir"
+            exit 1
+          fi
+
+          echo "=== ldd cozy-llama ==="
+          ldd_out="$(LD_LIBRARY_PATH="$verify_ld_path" ldd "$stage/cozy-llama")"
+          printf '%s\n' "$ldd_out"
+
+          required_libs=(libllama.so libggml.so libggml-cuda.so libvarena.so)
+          mtmd_shared=("$stage"/libmtmd*.so*)
+          if [ "${#mtmd_shared[@]}" -gt 0 ]; then
+            required_libs+=(libmtmd.so)
+          fi
+          for req in "${required_libs[@]}"; do
+            if ! printf '%s\n' "$ldd_out" | grep -F "$req" >/dev/null; then
+              echo "::error::cozy-llama is missing expected dynamic library '$req'"
+              exit 1
+            fi
+          done
+
+          if printf '%s\n' "$ldd_out" | grep -F 'not found'; then
+            echo "::error::cozy-llama has unresolved dynamic libraries"
+            exit 1
+          fi
+
+          for bin in "$stage/cozy-llama" "$stage"/libllama*.so* "$stage"/libmtmd*.so* "$stage"/libggml*.so*; do
+            [ -L "$bin" ] && continue
+            bin_ldd="$(LD_LIBRARY_PATH="$verify_ld_path" ldd "$bin")"
+            if printf '%s\n' "$bin_ldd" | grep -iE 'libpython|libtorch'; then
+              echo "::error::$bin unexpectedly links Python or PyTorch"
+              exit 1
+            fi
+            if printf '%s\n' "$bin_ldd" | grep -F 'not found'; then
+              echo "::error::$bin has unresolved dynamic libraries"
+              exit 1
+            fi
+          done
+
+          # 6. Package symlink-preserving bundle tarball for build-native.
+          mkdir -p dist
+          tar -C "$stage" -czf "dist/cozy-llama-bundle-$TARGET.tar.gz" .
+          rm -rf "$stage"
+
+      - name: Upload Linux CUDA cozy-llama bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: strassen-llama-linux-x86_64
+          path: dist/cozy-llama-bundle-x86_64-unknown-linux-gnu.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
   build-native:
     name: native (${{ matrix.name }})
-    needs: [plan]
+    needs: [plan, build-llama-linux]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && (needs.build-llama-linux.result == 'success' || needs.build-llama-linux.result == 'skipped') }}
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container && matrix.container.image || null }}
     timeout-minutes: 90
@@ -196,54 +372,113 @@ jobs:
         with:
           key: strassen-native-${{ matrix.target }}
 
+      - name: Download prebuilt Linux CUDA cozy-llama bundle
+        if: ${{ matrix.name == 'linux-x86_64' && needs.build-llama-linux.result == 'success' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: strassen-llama-linux-x86_64
+          path: llama-bundle
+
       - name: Build native Rust binaries (Linux CUDA)
         if: runner.os == 'Linux'
         shell: bash
         env:
-          BUILD_LLAMA: ${{ matrix.name == 'linux-x86_64' && inputs.build_llama || false }}
+          HAS_LLAMA_BUNDLE: ${{ matrix.name == 'linux-x86_64' && needs.build-llama-linux.result == 'success' }}
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          # 1. Build varena shared core first so cozy-llm links libvarena.so cleanly.
+          # 1. Build varena shared core first so cozy-llm/cozy-llama links libvarena.so cleanly.
           cargo build --release --locked --target "$TARGET" -p varena --features cuda
 
           # 2. Build cozy-runtime with native Rust Strassen CUDA support (zero Python).
           cargo build --release --locked --target "$TARGET" -p cozy-runtime --bin cozy-runtime --features cuda
 
-          # 3. Build cozy-llm with varena CUDA allocator bridge (and optional patched libllama when
-          #    prebuilt LLAMA_LIB_DIR is supplied; otherwise falls back to --features cuda).
-          #    Pass rpath flags via `cargo rustc --` rather than RUSTFLAGS so Cargo does not
-          #    recompile shared workspace/crates.io dependencies from steps 1-2.
-          export VARENA_LIB_DIR="$PWD/target/$TARGET/release"
-          llm_features="cuda"
-          if [ "$BUILD_LLAMA" = "true" ]; then
-            if [ -n "${LLAMA_LIB_DIR:-}" ] && [ -d "${LLAMA_LIB_DIR}" ]; then
-              llm_features="cuda,llama"
-            else
-              echo "::warning::build_llama=true requested without prebuilt LLAMA_LIB_DIR; falling back to --features cuda"
-            fi
-          fi
-          cargo rustc --release --locked --target "$TARGET" -p cozy-llm --bin cozy-llm --features "$llm_features" -- \
-            -C 'link-arg=-Wl,-rpath,$ORIGIN' \
-            -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/cozy/strassen'
-
-          # 4. Stage archive: strassen-runtime-<target>.tar.gz
+          # 3. Stage archive: strassen-runtime-<target>.tar.gz
           stage="dist/strassen-runtime-$TARGET"
+          rm -rf "$stage"
           mkdir -p "$stage"
           cp "target/$TARGET/release/cozy-runtime" "$stage/cozy-runtime"
-          cp "target/$TARGET/release/cozy-llm" "$stage/cozy-llm"
           cp "target/$TARGET/release/libvarena.so" "$stage/libvarena.so"
-          chmod 0755 "$stage/cozy-runtime" "$stage/cozy-llm" "$stage/libvarena.so"
+          chmod 0755 "$stage/cozy-runtime" "$stage/libvarena.so"
 
-          # Verify dynamic linkage (must not depend on Python or libtorch).
-          for bin in "$stage/cozy-runtime" "$stage/cozy-llm" "$stage/libvarena.so"; do
-            echo "=== ldd $bin ==="
-            ldd "$bin" || true
-            if ldd "$bin" 2>/dev/null | grep -iE 'libpython|libtorch'; then
-              echo "::error::$bin unexpectedly links Python or PyTorch"
-              exit 1
+          if [ "$HAS_LLAMA_BUNDLE" = "true" ]; then
+            # Unpack prebuilt CUDA cozy-llama + libllama/libmtmd/libggml* from build-llama-linux
+            # (built and ldd-verified under Ubuntu 24.04 + CUDA 13.2) and symlink cozy-llm -> cozy-llama.
+            bundle="llama-bundle/cozy-llama-bundle-$TARGET.tar.gz"
+            [ -f "$bundle" ] || { echo "::error::missing prebuilt cozy-llama bundle at $bundle"; exit 1; }
+            tar -xzf "$bundle" -C "$stage"
+            [ -x "$stage/cozy-llama" ] || { echo "::error::$bundle did not provide executable cozy-llama"; exit 1; }
+            ln -s cozy-llama "$stage/cozy-llm"
+
+            # Verify cozy-runtime and libvarena.so under manylinux ldd.
+            for bin in "$stage/cozy-runtime" "$stage/libvarena.so"; do
+              echo "=== ldd $bin ==="
+              bin_ldd="$(LD_LIBRARY_PATH="$stage" ldd "$bin")"
+              printf '%s\n' "$bin_ldd"
+              if printf '%s\n' "$bin_ldd" | grep -iE 'libpython|libtorch'; then
+                echo "::error::$bin unexpectedly links Python or PyTorch"
+                exit 1
+              fi
+              if printf '%s\n' "$bin_ldd" | grep -F 'not found'; then
+                echo "::error::$bin has unresolved dynamic libraries"
+                exit 1
+              fi
+            done
+
+            # Verify bundled cozy-llama + llama.cpp shared libs via ELF DT_NEEDED
+            # (manylinux_2_28 lacks CUDA 13.2/glibc 2.39; full ldd ran in build-llama-linux).
+            shopt -s nullglob
+            for bin in "$stage/cozy-llama" "$stage"/libllama*.so* "$stage"/libmtmd*.so* "$stage"/libggml*.so*; do
+              [ -L "$bin" ] && continue
+              echo "=== readelf -d $bin (NEEDED) ==="
+              needed="$(readelf -d "$bin" | grep '(NEEDED)' || true)"
+              printf '%s\n' "$needed"
+              if printf '%s\n' "$needed" | grep -iE 'libpython|libtorch'; then
+                echo "::error::$bin unexpectedly links Python or PyTorch"
+                exit 1
+              fi
+              while IFS= read -r dep; do
+                [ -z "$dep" ] && continue
+                case "$dep" in
+                  libllama*.so* | libmtmd*.so* | libggml*.so* | libvarena.so*)
+                    if [ ! -e "$stage/$dep" ] && [ ! -L "$stage/$dep" ]; then
+                      echo "::error::$bin requires bundled library '$dep' missing from $stage"
+                      exit 1
+                    fi
+                    ;;
+                esac
+              done < <(printf '%s\n' "$needed" | sed -n 's/.*\[\([^]]*\)\].*/\1/p')
+            done
+          else
+            # Fallback (linux-aarch64, or linux-x86_64 when build_llama=false):
+            # build cozy-llm with varena CUDA allocator bridge (--features cuda).
+            # Pass rpath flags via `cargo rustc --` rather than RUSTFLAGS so Cargo does not
+            # recompile shared workspace/crates.io dependencies from steps 1-2.
+            export VARENA_LIB_DIR="$PWD/target/$TARGET/release"
+            cargo rustc --release --locked --target "$TARGET" -p cozy-llm --bin cozy-llm --features cuda -- \
+              -C 'link-arg=-Wl,-rpath,$ORIGIN' \
+              -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/cozy/strassen'
+            cp "target/$TARGET/release/cozy-llm" "$stage/cozy-llm"
+            chmod 0755 "$stage/cozy-llm"
+            if [ "$TARGET" = "x86_64-unknown-linux-gnu" ]; then
+              ln -s cozy-llm "$stage/cozy-llama"
             fi
-          done
+
+            # Verify dynamic linkage (must not depend on Python or libtorch).
+            for bin in "$stage/cozy-runtime" "$stage/cozy-llm" "$stage/libvarena.so"; do
+              echo "=== ldd $bin ==="
+              bin_ldd="$(LD_LIBRARY_PATH="$stage" ldd "$bin")"
+              printf '%s\n' "$bin_ldd"
+              if printf '%s\n' "$bin_ldd" | grep -iE 'libpython|libtorch'; then
+                echo "::error::$bin unexpectedly links Python or PyTorch"
+                exit 1
+              fi
+              if printf '%s\n' "$bin_ldd" | grep -F 'not found'; then
+                echo "::error::$bin has unresolved dynamic libraries"
+                exit 1
+              fi
+            done
+          fi
 
           tar -C dist -czf "dist/strassen-runtime-$TARGET.tar.gz" "strassen-runtime-$TARGET"
           (cd dist && sha256sum "strassen-runtime-$TARGET.tar.gz" > "strassen-runtime-$TARGET.tar.gz.sha256")
@@ -721,10 +956,11 @@ jobs:
           fi
 
           # Upload binaries, sidecars, and per-asset checksums first; publish STRASSEN-SHA256SUMS last.
+          # Skip intermediate staging artifacts (e.g. cozy-llama-bundle-*.tar.gz from strassen-llama-*).
           upload_files=()
           for f in *; do
             case "$f" in
-              STRASSEN-SHA256SUMS | STRASSEN-SHA256SUMS.sigstore.jsonl) continue ;;
+              STRASSEN-SHA256SUMS | STRASSEN-SHA256SUMS.sigstore.jsonl | cozy-llama-bundle-*.tar.gz) continue ;;
               *) upload_files+=("$f") ;;
             esac
           done

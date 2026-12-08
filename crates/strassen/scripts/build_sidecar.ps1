@@ -245,9 +245,12 @@ try {
             if ($NormArch -ne "103" -and (Test-Path -LiteralPath $GemmSm80Src -PathType Leaf)) {
                 Write-Host "[strassen-kernels] compiling cozy-runtime gemm\gemm_sm80.cu (int8.convrot mma.sync, CUTLASS=$CutlassDir)..."
                 $ObjGemmSm80 = Join-Path $BuildTmp "gemm_sm80.obj"
+                # CUDA 13.2 CCCL (`cuda/std/__cccl/preprocessor.h`) requires MSVC's standard
+                # conforming preprocessor (`/Zc:preprocessor`) for CUTLASS translation units.
                 Invoke-Nvcc ($CommonFlags + @(
                     "--expt-relaxed-constexpr",
                     "-Xcompiler", "/Zc:__cplusplus",
+                    "-Xcompiler", "/Zc:preprocessor",
                     "-DCOZY_MMA_SYNC",
                     "-DCUTLASS_ENABLE_GDC_FOR_SM90",
                     "-DCUTLASS_ENABLE_GDC_FOR_SM100",
