@@ -458,6 +458,12 @@ pub fn upsample_nearest_2x_f32(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
         )));
     }
     let (b, c, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
+    if b == 0 || c == 0 || h == 0 || w == 0 {
+        return Err(Ltx25Error::Config(format!(
+            "upsample_nearest_2x_f32 dimensions must all be > 0, got {:?}",
+            x.shape()
+        )));
+    }
     let h2 = h
         .checked_mul(2)
         .ok_or_else(|| Ltx25Error::Config("upsample_nearest_2x_f32 height overflow".into()))?;
@@ -484,6 +490,11 @@ pub fn audio_pixel_norm_2d(
 ) -> Result<Tensor> {
     x.validate_live()?;
     enforce_strict_f32(x, "audio_pixel_norm_2d")?;
+    if !eps.is_finite() || eps <= 0.0 {
+        return Err(Ltx25Error::Config(format!(
+            "audio_pixel_norm_2d eps ({eps}) must be finite and > 0"
+        )));
+    }
     if x.ndim() != 4 {
         return Err(Ltx25Error::Config(format!(
             "audio_pixel_norm_2d expects 4D [B, C, H, W], got {:?}",
@@ -491,11 +502,20 @@ pub fn audio_pixel_norm_2d(
         )));
     }
     let (b, c, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
+    if b == 0 || c == 0 || h == 0 || w == 0 {
+        return Err(Ltx25Error::Config(format!(
+            "audio_pixel_norm_2d dimensions must all be > 0, got {:?}",
+            x.shape()
+        )));
+    }
+    let hw = h
+        .checked_mul(w)
+        .ok_or_else(|| Ltx25Error::Config("audio_pixel_norm_2d H*W overflow".into()))?;
     let rms = RMSNorm::no_affine(c, eps);
     Ok(ctx.scoped_out([b, c, h, w], DType::F32, |s, out| {
         let xc = contiguous(s, x)?;
         let ch_last = xc
-            .view([b, c, h * w])?
+            .view([b, c, hw])?
             .permute(&[0, 2, 1])?
             .contiguous(s)?;
         let normed = rms.forward(s, &ch_last)?;
@@ -528,6 +548,12 @@ pub fn patchify_audio_latents(ctx: &StepCtx, latents: &Tensor) -> Result<Tensor>
         latents.dim(2)?,
         latents.dim(3)?,
     );
+    if b == 0 || c == 0 || t == 0 || m == 0 {
+        return Err(Ltx25Error::Config(format!(
+            "patchify_audio_latents dimensions must all be > 0, got {:?}",
+            latents.shape()
+        )));
+    }
     let cm = c
         .checked_mul(m)
         .ok_or_else(|| Ltx25Error::Config("patchify_audio_latents C*M overflow".into()))?;
@@ -556,10 +582,16 @@ pub fn unpatchify_audio_latents(
         )));
     }
     let (b, t, cm) = (packed.dim(0)?, packed.dim(1)?, packed.dim(2)?);
+    if b == 0 || t == 0 || cm == 0 || channels == 0 || mel_bins == 0 {
+        return Err(Ltx25Error::Config(format!(
+            "unpatchify_audio_latents dimensions and target (channels={channels}, mel_bins={mel_bins}) must all be > 0, got {:?}",
+            packed.shape()
+        )));
+    }
     let expected = channels
         .checked_mul(mel_bins)
         .ok_or_else(|| Ltx25Error::Config("unpatchify_audio_latents C*M overflow".into()))?;
-    if channels == 0 || mel_bins == 0 || cm != expected {
+    if cm != expected {
         return Err(Ltx25Error::Grid(format!(
             "unpatchify_audio_latents last dim ({cm}) != channels ({channels}) * mel_bins ({mel_bins})"
         )));
@@ -589,6 +621,12 @@ pub fn normalize_audio_latents_packed(
         )));
     }
     let (b, t, d) = (packed.dim(0)?, packed.dim(1)?, packed.dim(2)?);
+    if b == 0 || t == 0 || d == 0 {
+        return Err(Ltx25Error::Config(format!(
+            "normalize_audio_latents_packed dimensions must all be > 0, got {:?}",
+            packed.shape()
+        )));
+    }
     if mean.len() != d || std.len() != d {
         return Err(Ltx25Error::Config(format!(
             "audio latent stats len ({}, {}) != packed dim ({d})",
@@ -628,6 +666,12 @@ pub fn denormalize_audio_latents_packed(
         )));
     }
     let (b, t, d) = (packed.dim(0)?, packed.dim(1)?, packed.dim(2)?);
+    if b == 0 || t == 0 || d == 0 {
+        return Err(Ltx25Error::Config(format!(
+            "denormalize_audio_latents_packed dimensions must all be > 0, got {:?}",
+            packed.shape()
+        )));
+    }
     if mean.len() != d || std.len() != d {
         return Err(Ltx25Error::Config(format!(
             "audio latent stats len ({}, {}) != packed dim ({d})",
@@ -795,7 +839,9 @@ impl AudioNormLayer {
         match norm_type {
             AudioNormType::Pixel => Ok(Self::Pixel { eps }),
             AudioNormType::Group => {
-                // GroupNorm weights in F32 for strict-F32 audio VAE.
+                // `strassen::v1::WeightLoader::group_norm` stores BF16 affine parameters (CPU supports
+                // F32 inputs; CUDA strict-F32 rejects `Group` loudly in `forward`). Canonical LTX-2.5
+                // uses `AudioNormType::Pixel`.
                 let gn = w.group_norm(name, LTX25_AUDIO_VAE_GROUP_NORM_GROUPS, channels, eps)?;
                 Ok(Self::Group(Box::new(gn)))
             }
@@ -806,6 +852,12 @@ impl AudioNormLayer {
         match self {
             Self::Pixel { eps } => audio_pixel_norm_2d(ctx, x, *eps, apply_silu),
             Self::Group(gn) => {
+                if !ctx.engine().is_cpu() && x.dtype() == DType::F32 {
+                    return Err(Ltx25Error::Config(
+                        "AutoencoderKLLTX2Audio AudioNormType::Group is unsupported for strict-F32 CUDA (canonical LTX-2.5 uses AudioNormType::Pixel)"
+                            .into(),
+                    ));
+                }
                 if apply_silu {
                     Ok(gn.forward_silu(ctx, x)?)
                 } else {
@@ -1066,28 +1118,44 @@ impl AudioUpsample {
     }
 
     fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let up = upsample_nearest_2x_f32(ctx, x)?;
-        let h = self.conv.forward(ctx, &up)?;
-        let (ht, wd) = (h.dim(2)?, h.dim(3)?);
-        match self.causality_axis {
-            AudioCausalityAxis::None | AudioCausalityAxis::WidthCompatibility => Ok(h),
+        let (b, c, h_in, w_in) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
+        let h2 = h_in
+            .checked_mul(2)
+            .ok_or_else(|| Ltx25Error::Config("AudioUpsample height overflow".into()))?;
+        let w2 = w_in
+            .checked_mul(2)
+            .ok_or_else(|| Ltx25Error::Config("AudioUpsample width overflow".into()))?;
+        let (h_out, w_out) = match self.causality_axis {
+            AudioCausalityAxis::None | AudioCausalityAxis::WidthCompatibility => (h2, w2),
             AudioCausalityAxis::Height => {
-                if ht <= 1 {
+                if h2 <= 1 {
                     return Err(Ltx25Error::Grid(format!(
-                        "AudioUpsample height trim requires height > 1, got {ht}"
+                        "AudioUpsample height trim requires height > 1, got {h2}"
                     )));
                 }
-                Ok(h.narrow(2, 1, ht - 1)?.contiguous(ctx)?)
+                (h2 - 1, w2)
             }
             AudioCausalityAxis::Width => {
-                if wd <= 1 {
+                if w2 <= 1 {
                     return Err(Ltx25Error::Grid(format!(
-                        "AudioUpsample width trim requires width > 1, got {wd}"
+                        "AudioUpsample width trim requires width > 1, got {w2}"
                     )));
                 }
-                Ok(h.narrow(3, 1, wd - 1)?.contiguous(ctx)?)
+                (h2, w2 - 1)
             }
-        }
+        };
+
+        ctx.scoped_out([b, c, h_out, w_out], DType::F32, |s, out| {
+            let up = upsample_nearest_2x_f32(s, x).map_err(to_strassen_err)?;
+            let h = self.conv.forward(s, &up).map_err(to_strassen_err)?;
+            let trimmed = match self.causality_axis {
+                AudioCausalityAxis::None | AudioCausalityAxis::WidthCompatibility => h,
+                AudioCausalityAxis::Height => h.narrow(2, 1, h_out)?.contiguous(s)?,
+                AudioCausalityAxis::Width => h.narrow(3, 1, w_out)?.contiguous(s)?,
+            };
+            copy_into(s, &trimmed, out)
+        })
+        .map_err(Ltx25Error::from)
     }
 }
 
@@ -1488,41 +1556,69 @@ impl AutoencoderKLLTX2Audio {
             )));
         }
 
+        // Compute exact latent spatial dimensions `(t_lat, m_lat)` across all downsample stages
+        // so the entire encoder executes inside bounded scratch scopes without leaking 4D intermediates.
+        let mut t_lat = t;
+        let mut m_lat = m;
+        for _ in 0..self.config.ch_mult.len().saturating_sub(1) {
+            let (pl, pr, pt, pb) = match self.config.causality_axis {
+                AudioCausalityAxis::None => (0usize, 1usize, 0usize, 1usize),
+                AudioCausalityAxis::Width => (2, 0, 0, 1),
+                AudioCausalityAxis::Height => (0, 1, 2, 0),
+                AudioCausalityAxis::WidthCompatibility => (1, 0, 0, 1),
+            };
+            let h_num = t_lat + pt + pb;
+            let w_num = m_lat + pl + pr;
+            if h_num < 3 || w_num < 3 {
+                return Err(Ltx25Error::Grid(format!(
+                    "AutoencoderKLLTX2Audio::encode input ({t}, {m}) too small for {} downsample stages",
+                    self.config.ch_mult.len().saturating_sub(1)
+                )));
+            }
+            t_lat = (h_num - 3) / 2 + 1;
+            m_lat = (w_num - 3) / 2 + 1;
+        }
+
         let enc = &self.weights.encoder;
-        let moments = {
-            let mut h = enc.conv_in.forward(ctx, mel)?;
+        let lc = self.config.latent_channels;
+        let mut mean = ctx.alloc([b, lc, t_lat, m_lat], DType::F32)?;
+        let mut logvar = ctx.alloc([b, lc, t_lat, m_lat], DType::F32)?;
+
+        ctx.scope(|s| {
+            let mut h = enc.conv_in.forward(s, mel).map_err(to_strassen_err)?;
             for stage in &enc.down {
                 for (bi, blk) in stage.blocks.iter().enumerate() {
-                    h = blk.forward(ctx, &h)?;
+                    h = blk.forward(s, &h).map_err(to_strassen_err)?;
                     if let Some(attn) = stage.attns.get(bi) {
-                        h = attn.forward(ctx, &h)?;
+                        h = attn.forward(s, &h).map_err(to_strassen_err)?;
                     }
                 }
                 if let Some(ref ds) = stage.downsample {
-                    h = ds.forward(ctx, &h)?;
+                    h = ds.forward(s, &h).map_err(to_strassen_err)?;
                 }
             }
-            h = enc.mid_block_1.forward(ctx, &h)?;
+            h = enc.mid_block_1.forward(s, &h).map_err(to_strassen_err)?;
             if let Some(ref attn) = enc.mid_attn_1 {
-                h = attn.forward(ctx, &h)?;
+                h = attn.forward(s, &h).map_err(to_strassen_err)?;
             }
-            h = enc.mid_block_2.forward(ctx, &h)?;
-            h = enc.norm_out.forward(ctx, &h, true)?;
-            enc.conv_out.forward(ctx, &h)?
-        };
+            h = enc.mid_block_2.forward(s, &h).map_err(to_strassen_err)?;
+            h = enc.norm_out.forward(s, &h, true).map_err(to_strassen_err)?;
+            let moments = enc.conv_out.forward(s, &h).map_err(to_strassen_err)?;
 
-        let lc = self.config.latent_channels;
-        if self.config.double_z {
-            let mean = moments.narrow(1, 0, lc)?.contiguous(ctx)?;
-            let logvar = moments.narrow(1, lc, lc)?.contiguous(ctx)?;
-            Ok(Ltx25AudioPosterior { mean, logvar })
-        } else {
-            let zeros = ctx.from_host_f32(&vec![0.0f32; moments.numel()], moments.dim_vec())?;
-            Ok(Ltx25AudioPosterior {
-                mean: moments,
-                logvar: zeros,
-            })
-        }
+            if self.config.double_z {
+                let m_slice = moments.narrow(1, 0, lc)?.contiguous(s)?;
+                let lv_slice = moments.narrow(1, lc, lc)?.contiguous(s)?;
+                copy_into(s, &m_slice, &mut mean)?;
+                copy_into(s, &lv_slice, &mut logvar)?;
+            } else {
+                copy_into(s, &moments, &mut mean)?;
+                let zeros = s.from_host_f32(&vec![0.0f32; moments.numel()], moments.dim_vec())?;
+                copy_into(s, &zeros, &mut logvar)?;
+            }
+            Ok(())
+        })?;
+
+        Ok(Ltx25AudioPosterior { mean, logvar })
     }
 
     /// Encode stereo log-mel `[B, in_channels, T_mel, mel_bins]` -> posterior mode -> patchify ->
@@ -1570,7 +1666,12 @@ impl AutoencoderKLLTX2Audio {
         let target_frames_raw = frames
             .checked_mul(factor)
             .ok_or_else(|| Ltx25Error::Config("AudioDecoder target_frames overflow".into()))?;
-        let target_frames = target_frames_raw.saturating_sub(factor - 1).max(1);
+        let target_frames = match self.config.causality_axis {
+            AudioCausalityAxis::Height => target_frames_raw.saturating_sub(factor - 1).max(1),
+            AudioCausalityAxis::None
+            | AudioCausalityAxis::Width
+            | AudioCausalityAxis::WidthCompatibility => target_frames_raw,
+        };
         let target_channels = self.config.output_channels;
         let target_mel_bins = self.config.mel_bins;
 
@@ -1779,7 +1880,11 @@ mod tests {
 
     #[test]
     fn tiny_audio_vae_non_causal_and_width_causal_axes_work() {
-        for axis in [AudioCausalityAxis::None, AudioCausalityAxis::Width] {
+        for axis in [
+            AudioCausalityAxis::None,
+            AudioCausalityAxis::Width,
+            AudioCausalityAxis::WidthCompatibility,
+        ] {
             let mut cfg = Ltx25AudioVaeConfig::tiny_for_test();
             cfg.causality_axis = axis;
             let engine = Engine::cpu(SmArch::Sm89);
@@ -1788,9 +1893,12 @@ mod tests {
             let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).expect("ctx");
             let mel = ctx.from_host_f32(&vec![0.1f32; 2 * 16 * 16], [1, 2, 16, 16]).unwrap();
             let post = vae.encode(&ctx, &mel).expect("encode");
+            assert_eq!(post.mode().dim(2).unwrap(), 4);
             let dec = vae.decode(&ctx, post.mode()).expect("decode");
             assert_eq!(dec.dim(0).unwrap(), 1);
             assert_eq!(dec.dim(1).unwrap(), 2);
+            // Non-Height causality does not trim height: target_frames == frames * factor == 16.
+            assert_eq!(dec.dim(2).unwrap(), 16);
             assert_eq!(dec.dim(3).unwrap(), 16);
             assert!(ctx.to_host_f32(&dec).unwrap().iter().all(|v| v.is_finite()));
         }
@@ -1811,10 +1919,18 @@ mod tests {
             .collect();
         let mel = ctx.from_host_f32(&mel_vals, [1, 2, 17, 16]).expect("mel");
 
+        let cursor_before_encode = ctx.scratch().cursor();
         let posterior = vae.encode(&ctx, &mel).expect("encode");
+        let retained_encode_bytes = ctx.scratch().cursor() - cursor_before_encode;
         assert_eq!(posterior.mode().shape(), &[1, 2, 5, 4]);
         assert_eq!(posterior.logvar.shape(), &[1, 2, 5, 4]);
         assert_eq!(posterior.mode().dtype(), DType::F32);
+        // Only `mean` and `logvar` (2 * 256B-aligned 160B = 512B) should remain in outer scratch,
+        // NOT any intermediate 4D F32 encoder feature maps.
+        assert!(
+            retained_encode_bytes <= 1024,
+            "encode leaked intermediate activations into outer StepCtx: retained {retained_encode_bytes} B"
+        );
 
         let mean_vals = ctx.to_host_f32(posterior.mode()).expect("mean host");
         assert!(mean_vals.iter().all(|v| v.is_finite()));
@@ -1884,5 +2000,24 @@ mod tests {
 
         let wrong_rank = ctx.from_host_f32(&vec![0.0; 2 * 8 * 16], [2, 8, 16]).unwrap();
         assert!(vae.decode(&ctx, &wrong_rank).is_err());
+
+        // Zero-dim and invalid-eps negative checks on all public 2D/packed helpers.
+        let zero_c_4d = ctx.alloc([1, 0, 4, 4], DType::F32).unwrap();
+        assert!(audio_pixel_norm_2d(&ctx, &zero_c_4d, 1e-6, false).is_err());
+        assert!(upsample_nearest_2x_f32(&ctx, &zero_c_4d).is_err());
+        assert!(patchify_audio_latents(&ctx, &zero_c_4d).is_err());
+
+        let valid_4d = ctx.from_host_f32(&[1.0; 2 * 4 * 4], [1, 2, 4, 4]).unwrap();
+        assert!(audio_pixel_norm_2d(&ctx, &valid_4d, 0.0, false).is_err());
+        assert!(audio_pixel_norm_2d(&ctx, &valid_4d, -1e-6, false).is_err());
+        assert!(audio_pixel_norm_2d(&ctx, &valid_4d, f32::NAN, false).is_err());
+        assert!(audio_pixel_norm_2d(&ctx, &valid_4d, f32::INFINITY, false).is_err());
+
+        let zero_d_3d = ctx.alloc([1, 4, 0], DType::F32).unwrap();
+        assert!(normalize_audio_latents_packed(&ctx, &zero_d_3d, &[], &[]).is_err());
+        assert!(denormalize_audio_latents_packed(&ctx, &zero_d_3d, &[], &[]).is_err());
+        assert!(unpatchify_audio_latents(&ctx, &zero_d_3d, 0, 4).is_err());
+        let zero_t_3d = ctx.alloc([1, 0, 8], DType::F32).unwrap();
+        assert!(unpatchify_audio_latents(&ctx, &zero_t_3d, 2, 4).is_err());
     }
 }

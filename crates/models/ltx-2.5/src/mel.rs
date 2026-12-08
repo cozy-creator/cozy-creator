@@ -188,33 +188,22 @@ impl Ltx25MelConfig {
 // ============================================================================
 
 /// Zero-order modified Bessel function of the first kind `I_0(x)` evaluated in `f64`
-/// to full double precision (~1e-15 relative accuracy across the Kaiser window domain).
+/// via convergent Taylor series to full double precision (~1e-15 relative accuracy across
+/// the Kaiser window domain).
 pub fn bessel_i0(x: f64) -> f64 {
-    let ax = x.abs();
-    if ax < 3.75 {
-        let y = (x / 3.75) * (x / 3.75);
-        1.0 + y
-            * (3.515_622_9
-                + y * (3.089_942_4
-                    + y * (1.206_749_2
-                        + y * (0.265_973_2 + y * (0.036_076_8 + y * 0.004_581_3)))))
-    } else {
-        // High-precision series + asymptotic check: power series converges rapidly even at beta=15,
-        // so compute directly via convergent Taylor sum for exact double precision.
-        let half = 0.5 * ax;
-        let half_sq = half * half;
-        let mut term = 1.0f64;
-        let mut sum = 1.0f64;
-        for k in 1..=64 {
-            let kf = k as f64;
-            term *= half_sq / (kf * kf);
-            sum += term;
-            if term <= sum * 1e-16 {
-                break;
-            }
+    let half = 0.5 * x.abs();
+    let half_sq = half * half;
+    let mut term = 1.0f64;
+    let mut sum = 1.0f64;
+    for k in 1..=64 {
+        let kf = k as f64;
+        term *= half_sq / (kf * kf);
+        sum += term;
+        if term <= sum * 1e-16 {
+            break;
         }
-        sum
     }
+    sum
 }
 
 #[inline]
@@ -336,6 +325,62 @@ pub fn resample_waveform(
     )
 }
 
+fn build_sinc_resample_kernels(
+    orig_r: usize,
+    new_r: usize,
+    window: ResampleWindow,
+    lowpass_filter_width: usize,
+    rolloff: f64,
+) -> Result<(Vec<f64>, usize, usize)> {
+    let base_freq = (orig_r.min(new_r) as f64) * rolloff;
+    let width = ((lowpass_filter_width as f64) * (orig_r as f64) / base_freq).ceil() as usize;
+    let kernel_len = 2usize
+        .checked_mul(width)
+        .and_then(|v| v.checked_add(orig_r))
+        .ok_or_else(|| Ltx25Error::Config("resample kernel length overflow".into()))?;
+    let table_len = new_r
+        .checked_mul(kernel_len)
+        .ok_or_else(|| Ltx25Error::Config("resample kernel table overflow".into()))?;
+
+    let lfw = lowpass_filter_width as f64;
+    let scale = base_freq / (orig_r as f64);
+    let i0_beta = match window {
+        ResampleWindow::Hann => 1.0,
+        ResampleWindow::Kaiser { beta } => bessel_i0(beta),
+    };
+
+    // Build polyphase kernel table [new_r, kernel_len].
+    // Out-of-window taps (`|t| >= lfw`) are forced strictly to `0.0` (exact `torchaudio` parity
+    // for both Hann and Kaiser windows, including `beta == 0.0`).
+    let mut kernels = vec![0.0f64; table_len];
+    for p in 0..new_r {
+        let phase_shift = -(p as f64) / (new_r as f64);
+        let row = &mut kernels[p * kernel_len..(p + 1) * kernel_len];
+        for (j, slot) in row.iter_mut().enumerate() {
+            let idx_val = (j as isize - width as isize) as f64 / (orig_r as f64);
+            let t = (phase_shift + idx_val) * base_freq;
+            if t.abs() >= lfw {
+                *slot = 0.0;
+                continue;
+            }
+            let w = match window {
+                ResampleWindow::Hann => {
+                    let c = (t * PI / lfw / 2.0).cos();
+                    c * c
+                }
+                ResampleWindow::Kaiser { beta } => {
+                    let ratio = t / lfw;
+                    let arg = (1.0 - ratio * ratio).max(0.0).sqrt();
+                    bessel_i0(beta * arg) / i0_beta
+                }
+            };
+            *slot = sinc_f64(t) * w * scale;
+        }
+    }
+
+    Ok((kernels, width, kernel_len))
+}
+
 /// Polyphase windowed-sinc resampling with explicit `lowpass_filter_width` and `rolloff`.
 pub fn resample_waveform_with_params(
     waveform: &[f32],
@@ -387,43 +432,8 @@ pub fn resample_waveform_with_params(
     let orig_r = (u64::from(orig_freq) / g) as usize;
     let new_r = (u64::from(new_freq) / g) as usize;
 
-    let base_freq = (orig_r.min(new_r) as f64) * rolloff;
-    let width = ((lowpass_filter_width as f64) * (orig_r as f64) / base_freq).ceil() as usize;
-    let kernel_len = 2usize
-        .checked_mul(width)
-        .and_then(|v| v.checked_add(orig_r))
-        .ok_or_else(|| Ltx25Error::Config("resample kernel length overflow".into()))?;
-
-    let lfw = lowpass_filter_width as f64;
-    let scale = base_freq / (orig_r as f64);
-    let i0_beta = match window {
-        ResampleWindow::Hann => 1.0,
-        ResampleWindow::Kaiser { beta } => bessel_i0(beta),
-    };
-
-    // Build polyphase kernel table [new_r, kernel_len].
-    let mut kernels = vec![0.0f64; new_r * kernel_len];
-    for p in 0..new_r {
-        let phase_shift = -(p as f64) / (new_r as f64);
-        let row = &mut kernels[p * kernel_len..(p + 1) * kernel_len];
-        for (j, slot) in row.iter_mut().enumerate() {
-            let idx_val = (j as isize - width as isize) as f64 / (orig_r as f64);
-            let t = (phase_shift + idx_val) * base_freq;
-            let t_clamped = t.clamp(-lfw, lfw);
-            let w = match window {
-                ResampleWindow::Hann => {
-                    let c = (t_clamped * PI / lfw / 2.0).cos();
-                    c * c
-                }
-                ResampleWindow::Kaiser { beta } => {
-                    let ratio = t_clamped / lfw;
-                    let arg = (1.0 - ratio * ratio).max(0.0).sqrt();
-                    bessel_i0(beta * arg) / i0_beta
-                }
-            };
-            *slot = sinc_f64(t) * w * scale;
-        }
-    }
+    let (kernels, width, kernel_len) =
+        build_sinc_resample_kernels(orig_r, new_r, window, lowpass_filter_width, rolloff)?;
 
     let target_len = (new_r as u128 * orig_len as u128).div_ceil(orig_r as u128) as usize;
     let total_out = channels
@@ -864,10 +874,41 @@ mod tests {
 
     #[test]
     fn bessel_i0_matches_reference_values() {
-        assert!((bessel_i0(0.0) - 1.0).abs() < 1e-12);
-        assert!((bessel_i0(1.0) - 1.266_065_877_752_008_4).abs() < 1e-6);
-        assert!((bessel_i0(5.0) - 27.239_871_823_604_442).abs() < 1e-10);
-        assert!((bessel_i0(10.0) - 2_815.716_628_466_254_4).abs() < 1e-8);
+        assert!((bessel_i0(0.0) - 1.0).abs() < 1e-14);
+        assert!((bessel_i0(1.0) - 1.266_065_877_752_008_4).abs() < 1e-14);
+        assert!((bessel_i0(5.0) - 27.239_871_823_604_442).abs() < 1e-13);
+        assert!((bessel_i0(10.0) - 2_815.716_628_466_254_4).abs() < 1e-11);
+    }
+
+    #[test]
+    fn kaiser_sinc_resample_zeroes_out_of_window_taps() {
+        // 48 kHz -> 16 kHz (orig_r = 3, new_r = 1), rolloff = 0.99, lfw = 6 -> width = 19,
+        // kernel_len = 41. Outer taps have |t| >= lfw and must be strictly 0.0 (even when beta=0).
+        for beta in [0.0, LTX25_RESAMPLE_KAISER_DEFAULT_BETA] {
+            let (kernels, width, kernel_len) = build_sinc_resample_kernels(
+                3,
+                1,
+                ResampleWindow::Kaiser { beta },
+                LTX25_RESAMPLE_DEFAULT_LOWPASS_FILTER_WIDTH,
+                LTX25_RESAMPLE_DEFAULT_ROLLOFF,
+            )
+            .expect("kaiser resample kernels");
+            assert_eq!(kernels.len(), kernel_len);
+            let lfw = LTX25_RESAMPLE_DEFAULT_LOWPASS_FILTER_WIDTH as f64;
+            let base_freq = LTX25_RESAMPLE_DEFAULT_ROLLOFF;
+            let mut saw_outer = false;
+            for (j, &tap) in kernels.iter().enumerate() {
+                let t = ((j as isize - width as isize) as f64 / 3.0) * base_freq;
+                if t.abs() >= lfw {
+                    saw_outer = true;
+                    assert_eq!(
+                        tap, 0.0,
+                        "Kaiser(beta={beta}) leaked non-zero out-of-window tap at j={j}, t={t}: {tap}"
+                    );
+                }
+            }
+            assert!(saw_outer, "expected at least one out-of-window tap to test");
+        }
     }
 
     #[test]

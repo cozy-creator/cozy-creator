@@ -381,6 +381,18 @@ impl Ltx25VocoderWithBweConfig {
                     .into(),
             ));
         }
+        if self.window_length != self.filter_length {
+            return Err(Ltx25Error::Config(format!(
+                "LTX2VocoderWithBWE window_length ({}) must equal filter_length ({})",
+                self.window_length, self.filter_length
+            )));
+        }
+        if self.filter_length < self.hop_length {
+            return Err(Ltx25Error::Config(format!(
+                "LTX2VocoderWithBWE filter_length ({}) must be >= hop_length ({})",
+                self.filter_length, self.hop_length
+            )));
+        }
         if self.input_sampling_rate == 0
             || self.output_sampling_rate == 0
             || !self.output_sampling_rate.is_multiple_of(self.input_sampling_rate)
@@ -1210,11 +1222,9 @@ impl Ltx25VocoderCore {
                 // so scratch stays bounded across all 6 stages.
                 h = s.scoped_out(stage_shape, DType::F32, |rs_ctx, stage_out| {
                     let start = stage_i * resnets_per_stage;
-                    let first = self.resnets[start]
+                    let mut acc = self.resnets[start]
                         .forward(rs_ctx, &stage_in)
                         .map_err(to_strassen_err)?;
-                    let mut acc = rs_ctx.alloc(stage_shape, DType::F32)?;
-                    copy_into(rs_ctx, &first, &mut acc)?;
                     for r_off in 1..resnets_per_stage {
                         rs_ctx.scope(|inner| {
                             let r_out = self.resnets[start + r_off]
@@ -1454,16 +1464,52 @@ impl LTX2VocoderWithBWE {
     pub fn forward(&self, ctx: &StepCtx, mel_spec: &Tensor) -> Result<Tensor> {
         mel_spec.validate_live()?;
         enforce_strict_f32(mel_spec, "LTX2VocoderWithBWE::forward input")?;
+        if mel_spec.ndim() != 4 {
+            return Err(Ltx25Error::Config(format!(
+                "LTX2VocoderWithBWE::forward expects 4D [B, C, T, M], got {:?}",
+                mel_spec.shape()
+            )));
+        }
+        let (batch, in_c, frames, mels) = (
+            mel_spec.dim(0)?,
+            mel_spec.dim(1)?,
+            mel_spec.dim(2)?,
+            mel_spec.dim(3)?,
+        );
+        if batch == 0 || frames == 0 {
+            return Err(Ltx25Error::Config(format!(
+                "LTX2VocoderWithBWE::forward requires non-empty batch ({batch}) and frames ({frames})"
+            )));
+        }
+        let flat_c = in_c
+            .checked_mul(mels)
+            .ok_or_else(|| Ltx25Error::Config("vocoder flattened channels overflow".into()))?;
+        if flat_c != self.config.vocoder.in_channels {
+            return Err(Ltx25Error::Config(format!(
+                "LTX2VocoderWithBWE::forward flattened input channels ({flat_c} = {in_c} * {mels}) != configured in_channels ({})",
+                self.config.vocoder.in_channels
+            )));
+        }
 
-        // 1. Stage-1 vocoder -> low sampling rate waveform [B, C, num_samples] (16 kHz).
-        let x = self.weights.vocoder.forward(ctx, mel_spec, false)?;
-        let (batch, num_channels, num_samples) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
+        let num_channels = self.config.vocoder.out_channels;
+        let base_up = self.config.vocoder.total_upsample_factor()?;
+        let num_samples = frames
+            .checked_mul(base_up)
+            .ok_or_else(|| Ltx25Error::Config("LTX2VocoderWithBWE stage-1 samples overflow".into()))?;
         let ratio = self.config.bwe_ratio();
         let output_samples = num_samples
             .checked_mul(ratio)
             .ok_or_else(|| Ltx25Error::Config("LTX2VocoderWithBWE output_samples overflow".into()))?;
 
         ctx.scoped_out([batch, num_channels, output_samples], DType::F32, |s, out| {
+            // 1. Stage-1 vocoder -> low sampling rate waveform [B, C, num_samples] (16 kHz),
+            // scoped inside `s` so stage-1 PCM does not persist in caller scratch.
+            let x = self
+                .weights
+                .vocoder
+                .forward(s, mel_spec, false)
+                .map_err(to_strassen_err)?;
+
             // Right-zero-pad to an exact multiple of `hop_length` (80) for exact mel frame alignment.
             let rem = num_samples % self.config.hop_length;
             let x_padded = if rem != 0 {
@@ -1477,7 +1523,7 @@ impl LTX2VocoderWithBWE {
                 let zeros = s.from_host_f32(&vec![0.0f32; z_len], [batch, num_channels, pad_r])?;
                 cat(s, &[&x, &zeros], 2)?
             } else {
-                x.clone()
+                x
             };
             let padded_samples = x_padded.dim(2)?;
 
@@ -1730,9 +1776,16 @@ mod tests {
         assert_eq!(base_wav.shape(), &[1, 2, 20]);
         assert_eq!(base_wav.dtype(), DType::F32);
 
+        let cursor_before_full = ctx.scratch().cursor();
         let full_wav = vocoder.forward(&ctx, &mel).expect("forward full BWE");
+        let retained_full_bytes = ctx.scratch().cursor() - cursor_before_full;
         assert_eq!(full_wav.shape(), &[1, 2, 60]);
         assert_eq!(full_wav.dtype(), DType::F32);
+        // Only the final `[1, 2, 60]` F32 output (480 B -> 512 B aligned) should remain in outer scratch.
+        assert!(
+            retained_full_bytes <= 512,
+            "LTX2VocoderWithBWE::forward leaked stage-1/intermediate scratch: retained {retained_full_bytes} B"
+        );
 
         let wav_vals = ctx.to_host_f32(&full_wav).unwrap();
         assert!(wav_vals.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
@@ -1788,6 +1841,17 @@ mod tests {
         let mut bad_k = Ltx25VocoderWithBweConfig::tiny_for_test();
         bad_k.vocoder.upsample_kernel_sizes[0] = 5;
         assert!(bad_k.validate().is_err());
+
+        // window_length != filter_length rejected.
+        let mut bad_win = Ltx25VocoderWithBweConfig::tiny_for_test();
+        bad_win.window_length = 8;
+        assert!(bad_win.validate().is_err());
+
+        // filter_length < hop_length rejected.
+        let mut bad_flt = Ltx25VocoderWithBweConfig::tiny_for_test();
+        bad_flt.filter_length = 2;
+        bad_flt.window_length = 2;
+        assert!(bad_flt.validate().is_err());
 
         // BF16 input rejected loudly (strict F32).
         let cfg = Ltx25VocoderWithBweConfig::tiny_for_test();
