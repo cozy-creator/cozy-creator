@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    FLUX2_ROPE_AXES_DIMS, FLUX2_ROPE_THETA, Flux2Config, grid_position_ids, text_position_ids,
+    FLUX2_ROPE_AXES_DIMS, FLUX2_ROPE_THETA, Flux2Config, grid_position_ids, reference_time_index,
+    text_position_ids,
 };
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::{Error, Result};
@@ -369,11 +370,42 @@ pub fn build_flux2_rope_tables_from_ids(ids: &[[f64; 4]]) -> (Vec<f32>, Vec<f32>
 
 /// Precompute BFL FLUX.2 4D RoPE `(cos, sin)` tables for `[txt_tokens; img_tokens]`.
 pub fn build_flux2_rope_tables(rows: u32, cols: u32, txt_len: u32) -> (Vec<f32>, Vec<f32>) {
-    let ids: Vec<[f64; 4]> = text_position_ids(txt_len)
-        .into_iter()
-        .chain(grid_position_ids(rows, cols, 0))
-        .map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2]), f64::from(p[3])])
-        .collect();
+    build_flux2_rope_tables_with_references(rows, cols, txt_len, &[])
+}
+
+/// Precompute BFL FLUX.2 4D RoPE `(cos, sin)` tables for
+/// `[txt_tokens; target_img_tokens; ref_0_tokens; ...; ref_{k-1}_tokens]`, placing target tokens
+/// at `t = 0` and each reference `i` at `t = 10 * (1 + i)` (`reference_time_index(i)`).
+pub fn build_flux2_rope_tables_with_references(
+    rows: u32,
+    cols: u32,
+    txt_len: u32,
+    ref_grids: &[(u32, u32)],
+) -> (Vec<f32>, Vec<f32>) {
+    let ref_tokens: usize = ref_grids
+        .iter()
+        .map(|&(r, c)| (r as usize) * (c as usize))
+        .sum();
+    let mut ids: Vec<[f64; 4]> =
+        Vec::with_capacity((txt_len as usize) + (rows as usize) * (cols as usize) + ref_tokens);
+    ids.extend(
+        text_position_ids(txt_len)
+            .into_iter()
+            .map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2]), f64::from(p[3])]),
+    );
+    ids.extend(
+        grid_position_ids(rows, cols, 0)
+            .into_iter()
+            .map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2]), f64::from(p[3])]),
+    );
+    for (idx, &(r, c)) in ref_grids.iter().enumerate() {
+        let t = reference_time_index(idx as u32);
+        ids.extend(
+            grid_position_ids(r, c, t)
+                .into_iter()
+                .map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2]), f64::from(p[3])]),
+        );
+    }
     build_flux2_rope_tables_from_ids(&ids)
 }
 
@@ -417,10 +449,10 @@ pub mod gpu {
         load_parity_inputs_dir, read_peak_host_rss_bytes, summarize_bf16_latent,
     };
     use crate::{
-        FLUX2_PATCH_PX, Flux2Config, Flux2Model, Flux2StepState, Flux2Transformer,
-        attn_backend_to_v1, deterministic_bf16_vec,
+        FLUX2_DEV_DEFAULT_GUIDANCE, FLUX2_PATCH_PX, FLUX2_TURBO_DEFAULT_GUIDANCE, Flux2Config,
+        Flux2Model, Flux2StepState, Flux2Transformer, attn_backend_to_v1, deterministic_bf16_vec,
     };
-    use strassen::adapter::{AttentionPolicy, QuantPolicy};
+    use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
     use strassen::ctx::StepCtx;
     use strassen::engine::{Engine, EngineConfig};
     use strassen::kernels::QuantLane;
@@ -627,6 +659,14 @@ pub mod gpu {
             )
         }
 
+        /// Attach a runtime [`LoraSet`] (e.g. `[dev]` Turbo rank-256 LoRA) to this runner,
+        /// invalidating any previously captured per-block CUDA graphs.
+        pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
+            self.ctx = self.ctx.with_loras(loras);
+            self.graph = StepGraph::new(self.use_graphs);
+            self
+        }
+
         /// Upload fresh BF16 latent noise and text embeddings onto a warm `Flux2GpuRunner`.
         pub fn set_inputs_bf16(&mut self, latent_bf16: &[u8], text_embeds_bf16: &[u8]) -> Result<()> {
             self.ctx.upload_bf16_into(&mut self.state.latent_x, latent_bf16)?;
@@ -644,17 +684,23 @@ pub mod gpu {
             cancel_flag: Option<&AtomicBool>,
             mut on_step: impl FnMut(usize, usize, f64) -> Result<bool>,
         ) -> Result<Flux2DenoiseOutput> {
+            let use_turbo_sigmas = config.turbo && self.transformer.config.guidance_embeds;
             let timesteps = self.loaded_sigmas.clone().unwrap_or_else(|| {
                 build_schedule(
                     FlowScheduleKind::Flux2Empirical {
                         image_tokens: self.state.img_tokens,
-                        turbo: config.turbo,
+                        turbo: use_turbo_sigmas,
                     },
                     config.steps.max(1),
                 )
             });
             let guidance = if self.transformer.config.guidance_embeds {
-                Some(config.guidance.or(self.loaded_guidance).unwrap_or(4.0))
+                let default_g = if use_turbo_sigmas {
+                    FLUX2_TURBO_DEFAULT_GUIDANCE
+                } else {
+                    FLUX2_DEV_DEFAULT_GUIDANCE
+                };
+                Some(config.guidance.or(self.loaded_guidance).unwrap_or(default_g))
             } else {
                 None
             };
@@ -828,6 +874,20 @@ mod tests {
             assert!(sin[3 * 64 + j].abs() < 1e-6);
         }
         assert!(sin[3 * 64 + 48].abs() > 0.01);
+
+        // Multi-ref RoPE tables place ref 0 at t = 10 and ref 1 at t = 20.
+        let (cos_m, sin_m) = build_flux2_rope_tables_with_references(2, 2, 4, &[(1, 2), (2, 1)]);
+        // 4 txt + 4 target + 2 ref0 + 2 ref1 = 12 tokens * 64 half-dim
+        assert_eq!(cos_m.len(), 12 * 64);
+        assert_eq!(sin_m.len(), 12 * 64);
+        // Target token 0 (index 4): t=0 -> axis 0 sin == 0.
+        assert!(sin_m[4 * 64].abs() < 1e-6);
+        // Ref 0 token 0 (index 8): t=10 -> axis 0 angle 0 is 10.0 * 1.0.
+        assert!((cos_m[8 * 64] - 10.0f64.cos() as f32).abs() < 1e-5);
+        assert!((sin_m[8 * 64] - 10.0f64.sin() as f32).abs() < 1e-5);
+        // Ref 1 token 0 (index 10): t=20 -> axis 0 angle 0 is 20.0 * 1.0.
+        assert!((cos_m[10 * 64] - 20.0f64.cos() as f32).abs() < 1e-5);
+        assert!((sin_m[10 * 64] - 20.0f64.sin() as f32).abs() < 1e-5);
     }
 
     #[test]
