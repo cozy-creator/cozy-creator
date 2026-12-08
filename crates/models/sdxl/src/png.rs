@@ -529,7 +529,10 @@ pub fn decode_webp_lossless_header(data: &[u8]) -> Result<WebpHeader> {
         ));
     }
     let riff_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
-    if riff_size + 8 != data.len() {
+    let total_riff_len = riff_size
+        .checked_add(8)
+        .ok_or_else(|| SdxlError::Config("WebP RIFF size overflow".into()))?;
+    if total_riff_len != data.len() {
         return Err(SdxlError::Config(format!(
             "invalid WebP RIFF size: header says {} bytes (+8), actual buffer is {} bytes",
             riff_size,
@@ -544,7 +547,11 @@ pub fn decode_webp_lossless_header(data: &[u8]) -> Result<WebpHeader> {
     }
     let vp8l_len = u32::from_le_bytes([data[16], data[17], data[18], data[19]]) as usize;
     let pad = vp8l_len & 1;
-    if vp8l_len < 5 || 20 + vp8l_len + pad > data.len() {
+    let chunk_end = 20usize
+        .checked_add(vp8l_len)
+        .and_then(|n| n.checked_add(pad))
+        .ok_or_else(|| SdxlError::Config("WebP VP8L chunk length overflow".into()))?;
+    if vp8l_len < 5 || chunk_end > data.len() {
         return Err(SdxlError::Config(format!(
             "invalid VP8L chunk length {vp8l_len} for buffer of {} bytes",
             data.len()
@@ -1205,5 +1212,19 @@ mod webp_tests {
         assert!(encode_webp_rgb(&[], 0, 1).is_err());
         assert!(encode_webp_rgb(&[0; 3], WEBP_VP8L_MAX_DIMENSION + 1, 1).is_err());
         assert!(decode_webp_lossless_header(b"NOT_A_WEBP_HEADER_AT_ALL_0000").is_err());
+
+        // 6. Adversarial u32::MAX RIFF / VP8L lengths fail cleanly without integer overflow
+        let mut bad_riff = w1.clone();
+        bad_riff[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_webp_lossless_header(&bad_riff).unwrap_err(),
+            SdxlError::Config(_)
+        ));
+        let mut bad_vp8l = w1.clone();
+        bad_vp8l[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_webp_lossless_header(&bad_vp8l).unwrap_err(),
+            SdxlError::Config(_)
+        ));
     }
 }

@@ -27,6 +27,9 @@ pub const SDXL_INPAINT_UNET_4CH: u64 = 4;
 pub const SDXL_INPAINT_UNET_9CH: u64 = 9;
 /// Expected SDXL UNet output latent channels.
 pub const SDXL_INPAINT_UNET_OUT_CH: u64 = 4;
+/// Upper bound on inpaint blur strength / Gaussian `sigma` in pixels (prevents kernel overflow/OOM
+/// on adversarial deserialized configs while comfortably covering up to 16K images).
+pub const SDXL_INPAINT_MAX_BLUR_SIGMA: f32 = 4096.0;
 
 /// Supported SDXL inpainting UNet channel modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -54,13 +57,23 @@ pub enum MaskBlurKernel {
 }
 
 /// Complete configuration for SDXL inpaint mask feathering and optional crop/restore.
+///
+/// ### Blur precedence
+/// - `mask_blur == 0.0` disables blurring completely (even if `kernel` carries a non-zero radius
+///   or sigma).
+/// - When `mask_blur > 0.0`, a non-zero parameter inside `kernel` (`BoxPasses { radius > 0, .. }`
+///   or `Gaussian { sigma > 0.0 }`) takes precedence; if `kernel`'s `radius == 0` or
+///   `sigma == 0.0`, [`feather_inpaint_mask_f32`] falls back to `mask_blur`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SdxlInpaintConfig {
     /// Mask dilation radius in pixels applied before feathering (`16` in `packages/sdxl`).
     pub grow_px: usize,
-    /// Mask blur strength in pixels (`8.0` default; `0.0` disables blurring).
+    /// Mask blur strength in pixels (`8.0` default; `0.0` disables blurring; must be in
+    /// `0.0..=SDXL_INPAINT_MAX_BLUR_SIGMA`). Used as a fallback radius/sigma when `kernel` sets
+    /// `radius == 0` or `sigma == 0.0`.
     pub mask_blur: f32,
-    /// Blur kernel used to soften mask edges.
+    /// Blur kernel used to soften mask edges. Non-zero `radius`/`sigma` overrides `mask_blur`
+    /// whenever `mask_blur > 0.0`.
     pub kernel: MaskBlurKernel,
     /// If `true` (default, matching `packages/sdxl`), preserve `out = max(raw_mask, soft_mask)`
     /// so the originally masked redraw region is never eroded below its input weight.
@@ -114,17 +127,20 @@ impl SdxlInpaintConfig {
 
     /// Validate all configuration parameters upfront.
     pub fn validate(&self) -> Result<()> {
-        if !self.mask_blur.is_finite() || self.mask_blur < 0.0 {
+        if !self.mask_blur.is_finite()
+            || self.mask_blur < 0.0
+            || self.mask_blur > SDXL_INPAINT_MAX_BLUR_SIGMA
+        {
             return Err(SdxlError::Config(format!(
-                "inpaint mask_blur must be finite and >= 0.0, got {}",
+                "inpaint mask_blur must be finite and in 0.0..={SDXL_INPAINT_MAX_BLUR_SIGMA}, got {}",
                 self.mask_blur
             )));
         }
         if let MaskBlurKernel::Gaussian { sigma } = self.kernel
-            && (!sigma.is_finite() || sigma < 0.0)
+            && (!sigma.is_finite() || sigma < 0.0 || sigma > SDXL_INPAINT_MAX_BLUR_SIGMA)
         {
             return Err(SdxlError::Config(format!(
-                "inpaint Gaussian blur sigma must be finite and >= 0.0, got {sigma}"
+                "inpaint Gaussian blur sigma must be finite and in 0.0..={SDXL_INPAINT_MAX_BLUR_SIGMA}, got {sigma}"
             )));
         }
         if !self.strength.is_finite() || self.strength <= 0.0 || self.strength > 1.0 {
@@ -231,7 +247,7 @@ pub fn dilate_mask_separable_f32(
         let row_off = y * width;
         for x in 0..width {
             let lo = x.saturating_sub(grow_px);
-            let hi = (x + grow_px).min(width - 1);
+            let hi = x.saturating_add(grow_px).min(width - 1);
             let mut m = 0.0_f32;
             for xi in lo..=hi {
                 let v = clamped[row_off + xi];
@@ -246,7 +262,7 @@ pub fn dilate_mask_separable_f32(
     let mut out = vec![0.0_f32; plane];
     for y in 0..height {
         let lo = y.saturating_sub(grow_px);
-        let hi = (y + grow_px).min(height - 1);
+        let hi = y.saturating_add(grow_px).min(height - 1);
         let dst_off = y * width;
         for x in 0..width {
             let mut m = 0.0_f32;
@@ -290,7 +306,7 @@ pub fn box_blur_mask_separable_f32(
             }
             for x in 0..width {
                 let lo = x.saturating_sub(radius);
-                let hi = (x + radius).min(width - 1);
+                let hi = x.saturating_add(radius).min(width - 1);
                 let count = (hi - lo + 1) as f64;
                 tmp[row + x] = ((prefix[hi + 1] - prefix[lo]) / count).clamp(0.0, 1.0) as f32;
             }
@@ -303,7 +319,7 @@ pub fn box_blur_mask_separable_f32(
             }
             for y in 0..height {
                 let lo = y.saturating_sub(radius);
-                let hi = (y + radius).min(height - 1);
+                let hi = y.saturating_add(radius).min(height - 1);
                 let count = (hi - lo + 1) as f64;
                 cur[y * width + x] = ((prefix[hi + 1] - prefix[lo]) / count).clamp(0.0, 1.0) as f32;
             }
@@ -321,9 +337,9 @@ pub fn gaussian_blur_mask_separable_f32(
     sigma: f32,
 ) -> Result<Vec<f32>> {
     let plane = validate_mask_slice(mask, width, height, "inpaint mask")?;
-    if !sigma.is_finite() || sigma < 0.0 {
+    if !sigma.is_finite() || sigma < 0.0 || sigma > SDXL_INPAINT_MAX_BLUR_SIGMA {
         return Err(SdxlError::Config(format!(
-            "Gaussian mask blur sigma must be finite and >= 0.0, got {sigma}"
+            "Gaussian mask blur sigma must be finite and in 0.0..={SDXL_INPAINT_MAX_BLUR_SIGMA}, got {sigma}"
         )));
     }
     let clamped: Vec<f32> = mask.iter().map(|&v| v.clamp(0.0, 1.0)).collect();
@@ -333,8 +349,12 @@ pub fn gaussian_blur_mask_separable_f32(
 
     let sigma_f64 = f64::from(sigma);
     let radius = (3.0 * sigma_f64).ceil().max(1.0) as usize;
+    let kernel_len = radius
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| SdxlError::Config("Gaussian mask blur kernel size overflow".into()))?;
     let inv_two_sigma2 = 1.0 / (2.0 * sigma_f64 * sigma_f64);
-    let mut kernel = Vec::with_capacity(2 * radius + 1);
+    let mut kernel = Vec::with_capacity(kernel_len);
     let mut sum = 0.0_f64;
     for d in -(radius as isize)..=(radius as isize) {
         let w = (-(d as f64 * d as f64) * inv_two_sigma2).exp();
@@ -537,8 +557,8 @@ pub fn compute_padding_mask_crop(
     let mut y2 = max_y.saturating_add(padding).min(height);
 
     if align > 1 {
-        let mut cw = (x2 - x1).div_ceil(align) * align;
-        let mut ch = (y2 - y1).div_ceil(align) * align;
+        let mut cw = (x2 - x1).div_ceil(align).saturating_mul(align);
+        let mut ch = (y2 - y1).div_ceil(align).saturating_mul(align);
         cw = cw.min(width);
         ch = ch.min(height);
         if x1 + cw > width {
@@ -1347,5 +1367,55 @@ mod tests {
             unet.denoise_step(&mut ctx, &mut state, None, 500.0, 2.0, 1.0, 7.0)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn overflow_and_adversarial_blur_sigma_hardening() {
+        let mask = [1.0_f32, 0.0, 0.0, 0.0];
+
+        // 1. Saturating dilation & box blur radii (`usize::MAX`) never overflow
+        let dilated = dilate_mask_separable_f32(&mask, 2, 2, usize::MAX).unwrap();
+        assert_eq!(dilated, vec![1.0_f32; 4]);
+
+        let blurred = box_blur_mask_separable_f32(&mask, 2, 2, usize::MAX, 2).unwrap();
+        for v in blurred {
+            assert!((v - 0.25).abs() < 1e-6, "global box blur should yield mean 0.25, got {v}");
+        }
+
+        // 2. `compute_padding_mask_crop` saturates alignment multiplication & padding cleanly
+        let crop = compute_padding_mask_crop(&mask, 2, 2, usize::MAX, usize::MAX)
+            .unwrap()
+            .unwrap();
+        assert_eq!(crop, InpaintCropRegion { x: 0, y: 0, width: 2, height: 2 });
+        let crop_hi_align = compute_padding_mask_crop(&mask, 2, 2, 0, usize::MAX - 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(crop_hi_align, InpaintCropRegion { x: 0, y: 0, width: 2, height: 2 });
+
+        // 3. Adversarial Gaussian sigma / mask_blur rejected cleanly with Config error (no OOM/overflow)
+        for bad_sigma in [
+            1e30_f32,
+            SDXL_INPAINT_MAX_BLUR_SIGMA + 0.5,
+            f32::INFINITY,
+            f32::NAN,
+            -1.0,
+        ] {
+            let err = gaussian_blur_mask_separable_f32(&mask, 2, 2, bad_sigma).unwrap_err();
+            assert!(matches!(err, SdxlError::Config(_)), "expected Config error for sigma={bad_sigma}");
+
+            let g_cfg = SdxlInpaintConfig::with_gaussian_blur(bad_sigma);
+            assert!(matches!(g_cfg.validate().unwrap_err(), SdxlError::Config(_)));
+            assert!(matches!(
+                feather_inpaint_mask_f32(&mask, 2, 2, &g_cfg).unwrap_err(),
+                SdxlError::Config(_)
+            ));
+
+            let fallback_cfg = SdxlInpaintConfig {
+                mask_blur: bad_sigma,
+                kernel: MaskBlurKernel::Gaussian { sigma: 0.0 },
+                ..SdxlInpaintConfig::sdxl_default()
+            };
+            assert!(matches!(fallback_cfg.validate().unwrap_err(), SdxlError::Config(_)));
+        }
     }
 }

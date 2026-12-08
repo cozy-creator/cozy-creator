@@ -27,8 +27,9 @@ pub use crate::clip::{
 };
 pub use crate::inpaint::{
     InpaintCropRegion, MaskBlurKernel, PreparedInpaintMasks, SDXL_INPAINT_BOX_BLUR_PASSES,
-    SDXL_INPAINT_DEFAULT_FADE_PX, SDXL_INPAINT_DEFAULT_GROW_PX, SDXL_INPAINT_UNET_4CH,
-    SDXL_INPAINT_UNET_9CH, SDXL_INPAINT_UNET_OUT_CH, SdxlInpaintConfig, SdxlInpaintUnetMode,
+    SDXL_INPAINT_DEFAULT_FADE_PX, SDXL_INPAINT_DEFAULT_GROW_PX, SDXL_INPAINT_MAX_BLUR_SIGMA,
+    SDXL_INPAINT_UNET_4CH, SDXL_INPAINT_UNET_9CH, SDXL_INPAINT_UNET_OUT_CH, SdxlInpaintConfig,
+    SdxlInpaintUnetMode,
     blend_inpaint_latents_f32, blend_inpaint_latents_tensor, box_blur_mask_separable_f32,
     build_inpaint_9ch_unet_input_f32, build_inpaint_9ch_unet_input_tensor,
     composite_inpaint_chw_f32, composite_inpaint_rgb_u8, compute_padding_mask_crop, crop_rgb_u8,
