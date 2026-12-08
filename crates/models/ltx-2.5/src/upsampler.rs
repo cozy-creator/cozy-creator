@@ -94,6 +94,33 @@ impl Ltx25LatentUpsamplerConfig {
                 .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
 
         let get_usize = |k: &str| json.get(k).and_then(serde_json::Value::as_u64).map(|v| v as usize);
+        let get_bool = |k: &str| json.get(k).and_then(serde_json::Value::as_bool);
+
+        // Reject unsupported Diffusers modes loudly rather than silently ignoring them.
+        if let Some(dims) = get_usize("dims")
+            && dims != 3
+        {
+            return Err(Ltx25Error::Config(format!(
+                "LTX2LatentUpsamplerModel dims={dims} is not supported (expected dims=3)"
+            )));
+        }
+        if get_bool("temporal_upsample") == Some(true) {
+            return Err(Ltx25Error::Config(
+                "LTX2LatentUpsamplerModel temporal_upsample=true is not supported on LTX-2.5 72-tensor spatial upsampler"
+                    .into(),
+            ));
+        }
+        if get_bool("spatial_upsample") == Some(false) {
+            return Err(Ltx25Error::Config(
+                "LTX2LatentUpsamplerModel spatial_upsample=false is not supported".into(),
+            ));
+        }
+        if get_bool("use_rational_resampler") == Some(true) {
+            return Err(Ltx25Error::Config(
+                "LTX2LatentUpsamplerModel use_rational_resampler=true is not supported on LTX-2.5 72-tensor upsampler"
+                    .into(),
+            ));
+        }
 
         let mut max_pre_blk: Option<usize> = None;
         let mut max_post_blk: Option<usize> = None;
@@ -511,6 +538,13 @@ impl LTX2LatentUpsamplerModel {
         if !latents_normalized {
             return self.forward(ctx, latents);
         }
+        latents.validate_live()?;
+        if latents.ndim() != 5 {
+            return Err(Ltx25Error::Config(format!(
+                "LTX2LatentUpsamplerModel::upsample_latents expects 5D [B, C, F, H, W], got {:?}",
+                latents.shape()
+            )));
+        }
         let vae = vae.ok_or_else(|| {
             Ltx25Error::Config(
                 "upsample_latents with latents_normalized=true requires an AutoencoderKLLTX2Video for denormalization"
@@ -783,5 +817,63 @@ mod tests {
             ctx.to_host_f32(&via_norm_flag).unwrap(),
             ctx.to_host_f32(&via_denorm).unwrap()
         );
+
+        // Non-5D tensor with latents_normalized=true fails cleanly before dim indexing.
+        let bad_4d = ctx
+            .from_host_f32_as_bf16(&[0.0_f32; 4 * 2 * 3], [1, 4, 2, 3])
+            .unwrap();
+        assert!(upsampler.upsample_latents(&ctx, &bad_4d, true, Some(&vae)).is_err());
+    }
+
+    #[test]
+    fn from_component_matches_real_ltx25_bf16_inspect_json_upsampler_config() {
+        let inspect: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tensorfs/vectors/ltx-2.5-headers/lightricks-ltx-2.5-0.1.0-bf16.inspect.json"
+        ))
+        .expect("valid lightricks-ltx-2.5-0.1.0-bf16.inspect.json");
+        let entry = inspect["components"]
+            .as_array()
+            .expect("components array")
+            .iter()
+            .find(|c| c["name"].as_str() == Some("latent_upsampler"))
+            .expect("latent_upsampler component in inspect.json");
+        let config_map: Config = serde_json::from_value(entry["config"].clone())
+            .expect("valid latent_upsampler Config map");
+        let comp = Component {
+            name: "latent_upsampler".into(),
+            class: ClassRef::new("diffusers", "0.40.0.dev0", "LTX2LatentUpsamplerModel"),
+            config: config_map,
+            tensors: Vec::new(),
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        assert_eq!(
+            Ltx25LatentUpsamplerConfig::from_component(&comp).unwrap(),
+            Ltx25LatentUpsamplerConfig::ltx25()
+        );
+    }
+
+    #[test]
+    fn from_component_rejects_unsupported_upsampler_modes_loudly() {
+        for bad_cfg in [
+            serde_json::json!({ "dims": 2 }),
+            serde_json::json!({ "temporal_upsample": true }),
+            serde_json::json!({ "spatial_upsample": false }),
+            serde_json::json!({ "use_rational_resampler": true }),
+        ] {
+            let config_map: Config = serde_json::from_value(bad_cfg).unwrap();
+            let comp = Component {
+                name: "latent_upsampler".into(),
+                class: ClassRef::new("diffusers", "0.43.0", "LTX2LatentUpsamplerModel"),
+                config: config_map,
+                tensors: Vec::new(),
+                assets: BTreeMap::new(),
+                config_file: None,
+            };
+            assert!(
+                Ltx25LatentUpsamplerConfig::from_component(&comp).is_err(),
+                "expected unsupported upsampler JSON config to fail loudly"
+            );
+        }
     }
 }

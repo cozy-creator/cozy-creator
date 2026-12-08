@@ -17,15 +17,17 @@
 //!     `mode()`).
 //!   - Spatial tiled encode (`tile_sample_min_h/w`, `tile_sample_stride_h/w`, `blend_v`/`blend_h`).
 //! - **Decoder (`84` tensors):**
-//!   - Denormalize `z * std + mean` -> `decoder.conv_in [1024, 128, 3, 3, 3]` (spatial reflect
-//!     pad) -> 2 mid resnets `[1024]`.
+//!   - Denormalize `z * std + mean` -> `decoder.conv_in [1024, 128, 3, 3, 3]` (LTX-2.5 canonical
+//!     `zeros` spatial padding; configurable `reflect` padding supported) -> 2 mid resnets `[1024]`.
 //!   - 4 up blocks (`2 + 4 + 6 + 4 = 16` resnets across `512, 512, 256, 128` channels) + 4
-//!     residual depth-to-space `upsamplers.0.conv` (`(2,2,2) f=2`, `(2,2,2) f=1`, `(2,1,1) f=2`,
-//!     `(1,2,2) f=2`).
+//!     depth-to-space `upsamplers.0.conv` (`(2,2,2) f=2`, `(2,2,2) f=1`, `(2,1,1) f=2`,
+//!     `(1,2,2) f=2`; LTX-2.5 canonical `upsample_residual: [false, false, false, false]`, with
+//!     optional `upsample_residual = true` supported).
 //!   - `PerChannelRMSNorm` (`eps=1e-8`) -> `SiLU` -> `decoder.conv_out [48, 128, 3, 3, 3]` ->
 //!     4×4 spatial unpatchify -> `[B, 3, 8*(f - 1) + 1, 32*h, 32*w]`.
 //!   - Spatial tiled decode (`blend_v`/`blend_h`) retaining only active overlap strips, with
-//!     per-stage `StepCtx::scoped_out` and ping-pong resnet `StepCtx::scope` scratch reclamation.
+//!     per-tile `StepCtx::scope`, per-stage `StepCtx::scoped_out`, and ping-pong resnet
+//!     `StepCtx::scope` scratch reclamation.
 
 use std::collections::BTreeMap;
 
@@ -253,12 +255,12 @@ impl Ltx25VideoVaeConfig {
                 Ltx25VideoScaleMode::Temporal,
                 Ltx25VideoScaleMode::Spatial,
             ],
-            upsample_residual: vec![true, true, true, true],
+            upsample_residual: vec![false, false, false, false],
             upsample_factor: vec![2, 2, 1, 2],
             encoder_causal: true,
             decoder_causal: false,
             encoder_spatial_padding_mode: SpatialPaddingMode::Zeros,
-            decoder_spatial_padding_mode: SpatialPaddingMode::Reflect,
+            decoder_spatial_padding_mode: SpatialPaddingMode::Zeros,
             rms_norm_eps: LTX25_VIDEO_VAE_DEFAULT_RMS_EPS,
             scaling_factor: 1.0,
             tiling: Ltx25VideoTileConfig::default(),
@@ -666,8 +668,23 @@ impl Ltx25VideoVaeConfig {
                 cfg.upsample_factor = rev_fac;
                 cfg.decoder_spatio_temporal_scaling = rev_scale;
                 cfg.upsample_type = us_modes;
-                cfg.upsample_residual = vec![true; n_up];
+                cfg.upsample_residual = vec![false; n_up];
             }
+        }
+
+        // Reject unsupported Diffusers modes loudly rather than silently ignoring them.
+        if get_bool("timestep_conditioning") == Some(true) {
+            return Err(Ltx25Error::Config(
+                "AutoencoderKLLTX2Video timestep_conditioning=true is not supported on LTX-2.5 170-tensor VAE".into(),
+            ));
+        }
+        if get_bool("decoder_inject_noise") == Some(true)
+            || get_bool_vec("decoder_inject_noise")
+                .is_some_and(|v| v.into_iter().any(|b| b))
+        {
+            return Err(Ltx25Error::Config(
+                "AutoencoderKLLTX2Video decoder_inject_noise=true is not supported on LTX-2.5 170-tensor VAE".into(),
+            ));
         }
 
         // Explicit JSON overrides take precedence when present.
@@ -1472,8 +1489,10 @@ impl Ltx25VideoDownsampler3d {
                 let mut acc = rs.alloc([b * self.out_channels, 1, thw], dtype)?;
                 copy_into(rs, &grouped.narrow(1, 0, 1)?, &mut acc)?;
                 for g in 1..self.group_size {
-                    let part = grouped.narrow(1, g, 1)?.contiguous(rs)?;
-                    add_in_place(rs, &mut acc, &part)?;
+                    rs.scope(|gs| {
+                        let part = grouped.narrow(1, g, 1)?.contiguous(gs)?;
+                        add_in_place(gs, &mut acc, &part)
+                    })?;
                 }
                 scale_in_place(rs, &mut acc, 1.0 / (self.group_size as f32))?;
                 let mean_5d = acc.view([b, self.out_channels, to, ho, wo])?;
@@ -2012,7 +2031,7 @@ impl AutoencoderKLLTX2Video {
                 let raw = enc.conv_out.forward(s, &h_t, use_causal)?; // [B, z_ch + 1, f, h, w]
 
                 // Diffusers: repeat the single logvar channel `z_ch - 1` more times so total channels = `2 * z_ch`.
-                let last_ch = raw.narrow(1, z_ch, 1)?;
+                let last_ch = raw.narrow(1, z_ch, 1)?.contiguous(s)?;
                 let mut parts: Vec<&Tensor> = Vec::with_capacity(z_ch);
                 parts.push(&raw);
                 for _ in 0..(z_ch - 1) {
@@ -2040,17 +2059,37 @@ impl AutoencoderKLLTX2Video {
                 pixels.shape()
             )));
         }
-        let (b, _c, t, height, width) = (
+        let (b, c, t, height, width) = (
             pixels.dim(0)?,
             pixels.dim(1)?,
             pixels.dim(2)?,
             pixels.dim(3)?,
             pixels.dim(4)?,
         );
+        if c != self.config.in_channels {
+            return Err(Ltx25Error::Config(format!(
+                "encoder input channels ({c}) != configured in_channels ({})",
+                self.config.in_channels
+            )));
+        }
         let s_ratio = self.config.spatial_compression_ratio();
         let t_ratio = self.config.temporal_compression_ratio();
         let tc = self.config.tiling;
         tc.validate(s_ratio)?;
+        if t == 0 || !(t - 1).is_multiple_of(t_ratio) {
+            return Err(Ltx25Error::Grid(format!(
+                "encoder pixel frames ({t}) must satisfy {t_ratio}*k + 1"
+            )));
+        }
+        if height == 0
+            || width == 0
+            || !height.is_multiple_of(s_ratio)
+            || !width.is_multiple_of(s_ratio)
+        {
+            return Err(Ltx25Error::Grid(format!(
+                "encoder spatial dims ({height}x{width}) must be positive multiples of {s_ratio}"
+            )));
+        }
 
         if height <= tc.tile_sample_min_height && width <= tc.tile_sample_min_width {
             return self.encode_moments_untiled(ctx, pixels, causal);
@@ -2083,42 +2122,64 @@ impl AutoencoderKLLTX2Video {
 
                     while j < width {
                         let tile_px_w = tc.tile_sample_min_width.min(width - j);
-                        let tile_in = pixels
-                            .narrow(3, i, tile_px_h)?
-                            .narrow(4, j, tile_px_w)?;
-                        let mut tile = self
-                            .encode_moments_untiled(s, &tile_in, causal)
-                            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                        let th = tile_px_h / s_ratio;
+                        let tw = tile_px_w / s_ratio;
+                        let crop_h = tile_lat_step_h.min(th);
+                        let crop_w = tile_lat_step_w.min(tw);
+                        let bh = blend_rows.min(th);
+                        let bw = blend_cols.min(tw);
+                        let need_below = i + tc.tile_sample_stride_height < height && bh > 0;
+                        let need_left = j + tc.tile_sample_stride_width < width && bw > 0;
 
-                        if !above_strips.is_empty() {
-                            tile = blend_v(s, &above_strips[col], &tile, blend_rows)
-                                .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                        }
-                        if let Some(ref left) = left_strip {
-                            tile = blend_h(s, left, &tile, blend_cols)
-                                .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                        }
-
-                        let th = tile.dim(3)?;
-                        let tw = tile.dim(4)?;
-                        if i + tc.tile_sample_stride_height < height {
-                            let bh = blend_rows.min(th);
-                            below_strips.push(tile.narrow(3, th - bh, bh)?.contiguous(s)?);
-                        }
-                        left_strip = if j + tc.tile_sample_stride_width < width {
-                            let bw = blend_cols.min(tw);
-                            Some(tile.narrow(4, tw - bw, bw)?.contiguous(s)?)
+                        // Pre-allocate only the cropped tile and active overlap strips in `s`;
+                        // full uncropped tile + blend intermediates rewind immediately when `ts` exits.
+                        let mut crop = s.alloc([b, out_ch, f_lat, crop_h, crop_w], dtype)?;
+                        let mut below_strip = if need_below {
+                            Some(s.alloc([b, out_ch, f_lat, bh, tw], dtype)?)
+                        } else {
+                            None
+                        };
+                        let mut next_left = if need_left {
+                            Some(s.alloc([b, out_ch, f_lat, th, bw], dtype)?)
                         } else {
                             None
                         };
 
-                        let crop_h = tile_lat_step_h.min(th);
-                        let crop_w = tile_lat_step_w.min(tw);
-                        row_crops.push(
-                            tile.narrow(3, 0, crop_h)?
-                                .narrow(4, 0, crop_w)?
-                                .contiguous(s)?,
-                        );
+                        s.scope(|ts| {
+                            let tile_in = pixels
+                                .narrow(3, i, tile_px_h)?
+                                .narrow(4, j, tile_px_w)?;
+                            let mut tile = self
+                                .encode_moments_untiled(ts, &tile_in, causal)
+                                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+
+                            if !above_strips.is_empty() {
+                                tile = blend_v(ts, &above_strips[col], &tile, blend_rows)
+                                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                            }
+                            if let Some(ref left) = left_strip {
+                                tile = blend_h(ts, left, &tile, blend_cols)
+                                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                            }
+
+                            if let Some(ref mut dst) = below_strip {
+                                copy_into(ts, &tile.narrow(3, th - bh, bh)?, dst)?;
+                            }
+                            if let Some(ref mut dst) = next_left {
+                                copy_into(ts, &tile.narrow(4, tw - bw, bw)?, dst)?;
+                            }
+                            copy_into(
+                                ts,
+                                &tile.narrow(3, 0, crop_h)?.narrow(4, 0, crop_w)?,
+                                &mut crop,
+                            )
+                        })?;
+
+                        if let Some(strip) = below_strip {
+                            below_strips.push(strip);
+                        }
+                        left_strip = next_left;
+                        row_crops.push(crop);
 
                         j += tc.tile_sample_stride_width;
                         col += 1;
@@ -2316,13 +2377,24 @@ impl AutoencoderKLLTX2Video {
                 latents.shape()
             )));
         }
-        let (b, _c, f, lat_h, lat_w) = (
+        let (b, c, f, lat_h, lat_w) = (
             latents.dim(0)?,
             latents.dim(1)?,
             latents.dim(2)?,
             latents.dim(3)?,
             latents.dim(4)?,
         );
+        if c != self.config.latent_channels {
+            return Err(Ltx25Error::Config(format!(
+                "decoder input channels ({c}) != configured latent_channels ({})",
+                self.config.latent_channels
+            )));
+        }
+        if f == 0 || lat_h == 0 || lat_w == 0 {
+            return Err(Ltx25Error::Grid(format!(
+                "decoder latent grid [F={f}, H={lat_h}, W={lat_w}] must be positive"
+            )));
+        }
         let s_ratio = self.config.spatial_compression_ratio();
         let t_ratio = self.config.temporal_compression_ratio();
         let tc = self.config.tiling;
@@ -2362,40 +2434,72 @@ impl AutoencoderKLLTX2Video {
 
                         while j < lat_w {
                             let tile_lw = tile_lat_min_w.min(lat_w - j);
-                            let z_tile = latents.narrow(3, i, tile_lh)?.narrow(4, j, tile_lw)?;
-                            let mut tile = self
-                                .decode_denormalized_untiled(s, &z_tile, causal)
-                                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                            let th = tile_lh * s_ratio;
+                            let tw = tile_lw * s_ratio;
+                            let crop_h = tc.tile_sample_stride_height.min(th);
+                            let crop_w = tc.tile_sample_stride_width.min(tw);
+                            let bh = blend_rows.min(th);
+                            let bw = blend_cols.min(tw);
+                            let need_below = i + tile_lat_step_h < lat_h && bh > 0;
+                            let need_left = j + tile_lat_step_w < lat_w && bw > 0;
 
-                            if !above_strips.is_empty() {
-                                tile = blend_v(s, &above_strips[col], &tile, blend_rows)
-                                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                            }
-                            if let Some(ref left) = left_strip {
-                                tile = blend_h(s, left, &tile, blend_cols)
-                                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                            }
-
-                            let th = tile.dim(3)?;
-                            let tw = tile.dim(4)?;
-                            if i + tile_lat_step_h < lat_h {
-                                let bh = blend_rows.min(th);
-                                below_strips.push(tile.narrow(3, th - bh, bh)?.contiguous(s)?);
-                            }
-                            left_strip = if j + tile_lat_step_w < lat_w {
-                                let bw = blend_cols.min(tw);
-                                Some(tile.narrow(4, tw - bw, bw)?.contiguous(s)?)
+                            // Pre-allocate only the cropped tile and active overlap strips in `s`;
+                            // full uncropped decoded tile + blend intermediates rewind immediately when `ts` exits.
+                            let mut crop = s.alloc(
+                                [b, self.config.out_channels, out_t, crop_h, crop_w],
+                                dtype,
+                            )?;
+                            let mut below_strip = if need_below {
+                                Some(s.alloc(
+                                    [b, self.config.out_channels, out_t, bh, tw],
+                                    dtype,
+                                )?)
+                            } else {
+                                None
+                            };
+                            let mut next_left = if need_left {
+                                Some(s.alloc(
+                                    [b, self.config.out_channels, out_t, th, bw],
+                                    dtype,
+                                )?)
                             } else {
                                 None
                             };
 
-                            let crop_h = tc.tile_sample_stride_height.min(th);
-                            let crop_w = tc.tile_sample_stride_width.min(tw);
-                            row_crops.push(
-                                tile.narrow(3, 0, crop_h)?
-                                    .narrow(4, 0, crop_w)?
-                                    .contiguous(s)?,
-                            );
+                            s.scope(|ts| {
+                                let z_tile =
+                                    latents.narrow(3, i, tile_lh)?.narrow(4, j, tile_lw)?;
+                                let mut tile = self
+                                    .decode_denormalized_untiled(ts, &z_tile, causal)
+                                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+
+                                if !above_strips.is_empty() {
+                                    tile = blend_v(ts, &above_strips[col], &tile, blend_rows)
+                                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                                }
+                                if let Some(ref left) = left_strip {
+                                    tile = blend_h(ts, left, &tile, blend_cols)
+                                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                                }
+
+                                if let Some(ref mut dst) = below_strip {
+                                    copy_into(ts, &tile.narrow(3, th - bh, bh)?, dst)?;
+                                }
+                                if let Some(ref mut dst) = next_left {
+                                    copy_into(ts, &tile.narrow(4, tw - bw, bw)?, dst)?;
+                                }
+                                copy_into(
+                                    ts,
+                                    &tile.narrow(3, 0, crop_h)?.narrow(4, 0, crop_w)?,
+                                    &mut crop,
+                                )
+                            })?;
+
+                            if let Some(strip) = below_strip {
+                                below_strips.push(strip);
+                            }
+                            left_strip = next_left;
+                            row_crops.push(crop);
 
                             j += tile_lat_step_w;
                             col += 1;
@@ -2926,5 +3030,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn from_component_matches_real_ltx25_bf16_inspect_json_vae_config() {
+        let inspect: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tensorfs/vectors/ltx-2.5-headers/lightricks-ltx-2.5-0.1.0-bf16.inspect.json"
+        ))
+        .expect("valid lightricks-ltx-2.5-0.1.0-bf16.inspect.json");
+        let vae_entry = inspect["components"]
+            .as_array()
+            .expect("components array")
+            .iter()
+            .find(|c| c["name"].as_str() == Some("vae"))
+            .expect("vae component in inspect.json");
+        let config_map: Config = serde_json::from_value(vae_entry["config"].clone())
+            .expect("valid vae Config map");
+        let comp = Component {
+            name: "vae".into(),
+            class: ClassRef::new("diffusers", "0.40.0.dev0", "AutoencoderKLLTX2Video"),
+            config: config_map,
+            tensors: Vec::new(),
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let parsed = Ltx25VideoVaeConfig::from_component(&comp).unwrap();
+        assert_eq!(parsed, Ltx25VideoVaeConfig::ltx25());
+        assert_eq!(parsed.upsample_residual, vec![false, false, false, false]);
+        assert_eq!(parsed.decoder_spatial_padding_mode, SpatialPaddingMode::Zeros);
+    }
+
+    #[test]
+    fn from_component_rejects_unsupported_vae_modes_loudly() {
+        for bad_cfg in [
+            serde_json::json!({ "timestep_conditioning": true }),
+            serde_json::json!({ "decoder_inject_noise": [false, true, false, false, false] }),
+            serde_json::json!({ "decoder_inject_noise": true }),
+        ] {
+            let config_map: Config = serde_json::from_value(bad_cfg).unwrap();
+            let comp = Component {
+                name: "vae".into(),
+                class: ClassRef::new("diffusers", "0.43.0", "AutoencoderKLLTX2Video"),
+                config: config_map,
+                tensors: Vec::new(),
+                assets: BTreeMap::new(),
+                config_file: None,
+            };
+            assert!(
+                Ltx25VideoVaeConfig::from_component(&comp).is_err(),
+                "expected unsupported VAE JSON config to fail loudly"
+            );
+        }
+    }
+
+    #[test]
+    fn tiled_encode_and_decode_reject_zero_temporal_dim_without_underflow() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let mut cfg = tiny_vae_config();
+        cfg.upsample_residual = vec![false, false];
+        cfg.decoder_spatial_padding_mode = SpatialPaddingMode::Zeros;
+        cfg.tiling.enabled = true;
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 123);
+        let vae = AutoencoderKLLTX2Video::load(cfg, &loader).unwrap();
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+
+        let empty_px = ctx.alloc([1, 3, 0, 24, 24], DType::Bf16).unwrap();
+        assert!(vae.encode_moments_tiled(&ctx, &empty_px, None).is_err());
+
+        let empty_lat = ctx.alloc([1, 4, 0, 6, 6], DType::Bf16).unwrap();
+        assert!(vae.decode_denormalized_tiled(&ctx, &empty_lat, None).is_err());
+
+        // Also verify canonical `upsample_residual=false` + `Zeros` forward pass produces finite output.
+        let z = ctx
+            .from_host_f32_as_bf16(&[0.1_f32; 4 * 2 * 6 * 6], [1, 4, 2, 6, 6])
+            .unwrap();
+        let dec = vae.decode_denormalized_tiled(&ctx, &z, None).unwrap();
+        assert_eq!(dec.shape(), &[1, 3, 3, 24, 24]);
+        assert!(ctx.to_host_f32(&dec).unwrap().iter().all(|v| v.is_finite()));
     }
 }
