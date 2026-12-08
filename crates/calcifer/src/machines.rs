@@ -2275,6 +2275,7 @@ pub(crate) async fn quote(
         provider,
         agreed: _,
         ssh_key,
+        image,
     } = parse::<NewMachine>(&body)?
     else {
         return Err(Refusal(Error::new(
@@ -2293,6 +2294,7 @@ pub(crate) async fn quote(
         provider,
         agreed: None,
         ssh_key,
+        image,
         ..Shape::default()
     };
     Ok(Json(api.machines.quote(&hub, &sku, shape).await.map_err(Refusal)?))
@@ -2346,6 +2348,7 @@ pub(crate) async fn create(
             provider,
             agreed,
             ssh_key,
+            image,
         } => {
             let key = headers
                 .get("idempotency-key")
@@ -2369,6 +2372,7 @@ pub(crate) async fn create(
                 provider,
                 agreed,
                 ssh_key,
+                image,
                 ..Shape::default()
             };
             let rented = (api.machines.rent(key, &hub, &sku, shape).await).map_err(Refusal)?;
@@ -2692,6 +2696,7 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
         runtime: frame.runtime.clone(),
         tensorfs: frame.tensorfs.clone(),
         torch: frame.torch.clone(),
+        executor_backend: frame.executor_backend.clone(),
         started_at_ms: frame.started_at_unix_ms,
         idle_deadline_ms: deadline(frame),
         gpus: frame

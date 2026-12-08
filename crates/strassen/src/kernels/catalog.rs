@@ -254,8 +254,10 @@ pub const fn cudnn_library_candidates() -> &'static [&'static str] {
 ///
 /// 1. `STRASSEN_SIDECAR_PATH` (`env_override`, file path or directory containing the sidecar)
 /// 2. Executable directory (`<exe_dir>/<sidecar_filename>`)
-/// 3. User runtime cache (`<home>/.cozy/runtime/strassen/<sidecar_filename>`)
-/// 4. Workspace checkout (`crates/strassen/kernels/<sidecar_filename>`)
+/// 3. Adjacent library directory (`<exe_dir>/../lib/cozy/strassen/<sidecar_filename>`)
+/// 4. System library directory on Unix (`/usr/local/lib/cozy/strassen/<sidecar_filename>`)
+/// 5. User runtime cache (`<home>/.cozy/runtime/strassen/<sidecar_filename>`)
+/// 6. Workspace checkout (`crates/strassen/kernels/<sidecar_filename>`)
 pub fn sidecar_search_candidates_with(
     arch: SmArch,
     is_windows: bool,
@@ -283,6 +285,26 @@ pub fn sidecar_search_candidates_with(
 
     if let Some(dir) = exe_dir {
         push_unique(dir.join(&filename));
+        let prefix = match dir.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => dir.join(".."),
+        };
+        push_unique(
+            prefix
+                .join("lib")
+                .join("cozy")
+                .join("strassen")
+                .join(&filename),
+        );
+    }
+
+    if !is_windows {
+        push_unique(
+            PathBuf::from("/usr/local/lib")
+                .join("cozy")
+                .join("strassen")
+                .join(&filename),
+        );
     }
 
     if let Some(home) = home_dir {
@@ -305,7 +327,8 @@ pub fn sidecar_search_candidates_with(
 }
 
 /// Ordered candidate filesystem paths for locating `arch`'s Strassen kernel sidecar on the
-/// current host (`STRASSEN_SIDECAR_PATH`, exe directory, `~/.cozy/runtime/strassen/`, and
+/// current host (`STRASSEN_SIDECAR_PATH`, exe directory, `<exe_dir>/../lib/cozy/strassen/`,
+/// `/usr/local/lib/cozy/strassen/` on Unix, `~/.cozy/runtime/strassen/`, and
 /// `crates/strassen/kernels/`).
 pub fn sidecar_search_candidates(arch: SmArch) -> Vec<PathBuf> {
     let env_override = std::env::var_os("STRASSEN_SIDECAR_PATH")
@@ -1020,6 +1043,11 @@ mod tests {
             vec![
                 win_override.to_path_buf(),
                 win_exe.join("strassen_kernels_sm89.dll"),
+                Path::new("C:/Program Files/Cozy")
+                    .join("lib")
+                    .join("cozy")
+                    .join("strassen")
+                    .join("strassen_kernels_sm89.dll"),
                 win_home
                     .join(".cozy")
                     .join("runtime")
@@ -1042,11 +1070,14 @@ mod tests {
             Some(linux_exe),
             Some(linux_home),
         );
+        // When `exe_dir` is `/usr/local/bin`, `<exe_dir>/../lib/cozy/strassen/` and
+        // `/usr/local/lib/cozy/strassen/` resolve to the same path and are deduplicated.
         assert_eq!(
             linux_paths,
             vec![
                 linux_override.to_path_buf(),
                 linux_exe.join("libstrassen_kernels_sm90.so"),
+                PathBuf::from("/usr/local/lib/cozy/strassen/libstrassen_kernels_sm90.so"),
                 linux_home
                     .join(".cozy")
                     .join("runtime")
@@ -1064,5 +1095,32 @@ mod tests {
         let dir_paths =
             sidecar_search_candidates_with(SmArch::Sm86, true, Some(dir.path()), None, None);
         assert_eq!(dir_paths[0], dir.path().join("strassen_kernels_sm86.dll"));
+    }
+
+    #[test]
+    fn sidecar_search_fallback_covers_container_lib_paths_without_env_vars() {
+        // Non-/usr/local prefix includes BOTH `<exe_dir>/../lib/cozy/strassen/` and
+        // `/usr/local/lib/cozy/strassen/` right after `<exe_dir>`, with no env override.
+        let opt_exe = Path::new("/opt/cozy/bin");
+        let paths = sidecar_search_candidates_with(SmArch::Sm120, false, None, Some(opt_exe), None);
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/opt/cozy/bin/libstrassen_kernels_sm120.so"),
+                PathBuf::from("/opt/cozy/lib/cozy/strassen/libstrassen_kernels_sm120.so"),
+                PathBuf::from("/usr/local/lib/cozy/strassen/libstrassen_kernels_sm120.so"),
+                PathBuf::from("crates/strassen/kernels/libstrassen_kernels_sm120.so"),
+            ]
+        );
+
+        // Even if `exe_dir` is unknown on Linux, `/usr/local/lib/cozy/strassen/` is searched.
+        let no_exe_paths = sidecar_search_candidates_with(SmArch::Sm89, false, None, None, None);
+        assert_eq!(
+            no_exe_paths,
+            vec![
+                PathBuf::from("/usr/local/lib/cozy/strassen/libstrassen_kernels_sm89.so"),
+                PathBuf::from("crates/strassen/kernels/libstrassen_kernels_sm89.so"),
+            ]
+        );
     }
 }

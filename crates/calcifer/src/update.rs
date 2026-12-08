@@ -232,11 +232,13 @@ impl Machines {
                     .next(format!("cozy machine show {}", m.name)));
             };
             let local = m.kind == MachineKind::Local;
+            let strassen = status.executor_backend == "strassen";
             if self.dev && (m.kind == MachineKind::Rental || (local && crate::checkout::configured())) {
                 // A dev home's rental moves to the open RC's builds for its platform (cl-922), and its `local` where its first-party
                 // packages run from the RC's source (xs-195): its Runtime and TensorFS, its engine the cozy installed here.
+                // Zero-Python Strassen pods skip Runtime/TensorFS Python wheels and only move `engine`.
                 let sums = self.rc.now().await?;
-                for (member, version) in sums.behind(&status.platform, [status.runtime.as_str(), status.tensorfs.as_str(), status.version.as_str()], local) {
+                for (member, version) in sums.behind(&status.platform, [status.runtime.as_str(), status.tensorfs.as_str(), status.version.as_str()], local, strassen) {
                     let distribution = match member { "runtime" => "cozy_runtime", "tensorfs" => "tensorfs", _ => "" };
                     asked.push((member, distribution, Component::Version(version)));
                 }
@@ -255,13 +257,15 @@ impl Machines {
                         }
                     }
                 };
-                hub_torch = Some(target.torch.clone());
+                if !strassen {
+                    hub_torch = Some(target.torch.clone());
+                }
                 // An unpinned target older than the machine's software is no reason to go back.
                 let moves = |running: &str, wanted: &str| running != wanted && (target.pinned || newer(wanted, running));
                 let cozy = target.cozy.as_deref().filter(|cozy| moves(&status.version, cozy) && placed.is_none());
                 for (member, distribution, running, wanted) in [
-                    ("runtime", "cozy_runtime", status.runtime.as_str(), Some(target.runtime.as_str())),
-                    ("tensorfs", "tensorfs", status.tensorfs.as_str(), Some(target.tensorfs.as_str())),
+                    ("runtime", "cozy_runtime", status.runtime.as_str(), (!strassen).then_some(target.runtime.as_str())),
+                    ("tensorfs", "tensorfs", status.tensorfs.as_str(), (!strassen).then_some(target.tensorfs.as_str())),
                     ("engine", "", status.version.as_str(), cozy),
                 ] {
                     if let Some(wanted) = wanted.filter(|wanted| moves(running, wanted)) {

@@ -775,6 +775,9 @@ pub struct RentalRequest {
     /// The price an hour agreed to: an order dearer than it rents nothing, and the refusal says the new price.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_usd_micros_per_hour: Option<i64>,
+    /// Optional worker container image override (e.g. `"strassen-cu132-linux-x86"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 /// The SSH key a development rental lets root log in with.
@@ -1142,5 +1145,27 @@ mod model_representation_tests {
     fn conflicting_new_and_old_checkpoint_fields_are_not_silently_combined() {
         let value = serde_json::json!({"model": {"org": "author", "name": "adapter"}, "checkpoints": [], "commits": []});
         assert!(serde_json::from_value::<ModelCard>(value).is_err());
+    }
+
+    #[test]
+    fn rental_request_image_serde_is_wire_backward_compatible() {
+        let base = RentalRequest {
+            name: "rent-00112233".into(),
+            sku: "rtx-5090".into(),
+            ..Default::default()
+        };
+        let wire_none = serde_json::to_value(&base).unwrap();
+        assert!(wire_none.get("image").is_none());
+        let parsed_none: RentalRequest = serde_json::from_value(wire_none).unwrap();
+        assert_eq!(parsed_none.image, None);
+
+        let with_image = RentalRequest {
+            image: Some("strassen-cu132-linux-x86".into()),
+            ..base
+        };
+        let wire_some = serde_json::to_value(&with_image).unwrap();
+        assert_eq!(wire_some["image"], "strassen-cu132-linux-x86");
+        let parsed_some: RentalRequest = serde_json::from_value(wire_some).unwrap();
+        assert_eq!(parsed_some.image.as_deref(), Some("strassen-cu132-linux-x86"));
     }
 }

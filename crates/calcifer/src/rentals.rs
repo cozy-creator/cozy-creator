@@ -467,11 +467,18 @@ impl Machines {
         joins: bool,
     ) -> Result<(Ask, bool), Error> {
         let origin = config::Origin::parse(hub)?;
+        let mut shape = shape;
+        shape.image = resolve_rental_image(shape.image, std::env::var(ENV_RENTAL_IMAGE).ok().as_deref());
         let mut intent = serde_json::json!({"hub": origin, "sku": sku, "gpus": shape.gpus,
             "disk_gb": shape.disk_gb});
-        // Its SSH key and provider are part of what it asks: a rent with another key never joins
-        // or replays an order without it (one rented `--ssh` came up keyless that way).
-        for (field, value) in [("ssh_key", &shape.ssh_key), ("provider", &shape.provider)] {
+        // Its SSH key, provider and image are part of what it asks: a rent with another key or
+        // image never joins or replays an order without it (one rented `--ssh` came up keyless
+        // that way).
+        for (field, value) in [
+            ("ssh_key", &shape.ssh_key),
+            ("provider", &shape.provider),
+            ("image", &shape.image),
+        ] {
             if let Some(value) = value {
                 intent[field] = value.as_str().into();
             }
@@ -2125,6 +2132,26 @@ pub(crate) struct RenderOrder {
 /// Whether the render a rental is ordered for is over (cl-1066): its walk's answer, read as the order is asked.
 pub(crate) type Over = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Environment variable providing a default worker container image override for rentals when
+/// `--image` / `NewMachine::Rent::image` is omitted.
+pub(crate) const ENV_RENTAL_IMAGE: &str = "COZY_RENTAL_IMAGE";
+
+/// Resolve the effective rental image override: explicit `requested` value wins over `env_val`;
+/// empty or whitespace-only values normalize to `None`.
+fn resolve_rental_image(requested: Option<String>, env_val: Option<&str>) -> Option<String> {
+    requested
+        .and_then(|value| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+        .or_else(|| {
+            env_val.and_then(|value| {
+                let trimmed = value.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+        })
+}
+
 /// The machine a rent asks for, beyond its SKU, and the most its renter agreed to pay.
 #[derive(Default)]
 pub(crate) struct Shape {
@@ -2137,6 +2164,8 @@ pub(crate) struct Shape {
     pub fallbacks: Vec<types::RentalFallback>,
     /// An OpenSSH public key root logs in with.
     pub ssh_key: Option<String>,
+    /// Optional worker container image override (`--image` or `COZY_RENTAL_IMAGE`).
+    pub image: Option<String>,
 }
 
 /// The disk a rental asks for when its renter names none (Paul, 11-16: "300GB worker discs by default"). Asked for, it is
@@ -2148,6 +2177,10 @@ const HANDLE: &str = "rent-";
 
 /// The Hub's request for renting `sku` in `shape`, under a fresh alias and signing key.
 fn request(sku: &str, shape: Shape) -> (types::RentalRequest, String, SigningKey) {
+    request_with_env(sku, shape, std::env::var(ENV_RENTAL_IMAGE).ok().as_deref())
+}
+
+fn request_with_env(sku: &str, shape: Shape, env_image: Option<&str>) -> (types::RentalRequest, String, SigningKey) {
     let mut random = [0; 68];
     getrandom::fill(&mut random).expect("the OS provides randomness");
     let alias = format!("{HANDLE}{}", hex::encode(&random[..4]));
@@ -2164,6 +2197,7 @@ fn request(sku: &str, shape: Shape) -> (types::RentalRequest, String, SigningKey
         sku: sku.to_owned(),
         development: shape.ssh_key.map(|ssh_public_key| types::RentalDevelopment { ssh_public_key }),
         max_usd_micros_per_hour: shape.agreed.map(|agreed| agreed.usd_micros_per_hour),
+        image: resolve_rental_image(shape.image, env_image),
     };
     (request, alias, signer)
 }
@@ -2231,4 +2265,43 @@ fn sku_refusal(sku: &str, gpus: u32, status: &types::RentalSkuStatus) -> Error {
 /// An RFC 3339 time of the Hub's, in unix milliseconds.
 fn ms(at: &str) -> Option<i64> {
     at.parse::<jiff::Timestamp>().ok().map(|at| at.as_millisecond())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rental_request_forwards_explicit_image_or_env_fallback_and_omits_when_unset() {
+        // Unset both -> `image: None` and omitted on the wire.
+        let (req_none, _, _) = request_with_env("rtx-5090", Shape::default(), None);
+        assert_eq!(req_none.image, None);
+        let wire_none = serde_json::to_value(&req_none).unwrap();
+        assert!(wire_none.get("image").is_none());
+
+        // Whitespace-only env value -> treated as unset.
+        let (req_blank, _, _) = request_with_env("rtx-5090", Shape::default(), Some("   "));
+        assert_eq!(req_blank.image, None);
+
+        // Falls back to `COZY_RENTAL_IMAGE` when explicit `shape.image` is absent.
+        let (req_env, _, _) = request_with_env(
+            "rtx-5090",
+            Shape::default(),
+            Some("strassen-cu132-linux-x86"),
+        );
+        assert_eq!(req_env.image.as_deref(), Some("strassen-cu132-linux-x86"));
+        let wire_env = serde_json::to_value(&req_env).unwrap();
+        assert_eq!(wire_env["image"], "strassen-cu132-linux-x86");
+
+        // Explicit `shape.image` overrides `COZY_RENTAL_IMAGE`.
+        let (req_explicit, _, _) = request_with_env(
+            "rtx-5090",
+            Shape {
+                image: Some("strassen-cu132-custom".into()),
+                ..Shape::default()
+            },
+            Some("strassen-cu132-linux-x86"),
+        );
+        assert_eq!(req_explicit.image.as_deref(), Some("strassen-cu132-custom"));
+    }
 }
