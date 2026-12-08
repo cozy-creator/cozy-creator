@@ -100,6 +100,8 @@ struct LoadFields {
     slots: usize,
     has_vae: bool,
     has_tokenizer: bool,
+    has_text_encoder: bool,
+    has_pdd8_turbo: bool,
 }
 
 /// Output asset layout derived from `Start.package_interface` (default: `images` list).
@@ -144,6 +146,9 @@ struct LoadedConstruction {
     vae_checkpoint: Option<Arc<Checkpoint>>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     audio_vae_checkpoint: Option<Arc<Checkpoint>>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pdd8_checkpoint: Option<Arc<Checkpoint>>,
+    text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String)>,
     tokenizer: Option<Arc<Tokenizer>>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     tokenizer_2: Option<Arc<Tokenizer>>,
@@ -365,6 +370,9 @@ impl ExecutorSession {
         }
         if !load.devices.is_empty() && self.devices.is_empty() {
             self.devices = load.devices.clone();
+            if self.config.llm_client.devices.is_empty() {
+                self.config.llm_client.devices = self.devices.clone();
+            }
         }
         if self.constructions.contains_key(&load.construction) {
             return Frame {
@@ -393,6 +401,8 @@ impl ExecutorSession {
         let mut primary: Option<(Arc<Checkpoint>, Box<dyn DitArchitecture>)> = None;
         let mut vae_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut audio_vae_checkpoint: Option<Arc<Checkpoint>> = None;
+        let mut pdd8_checkpoint: Option<Arc<Checkpoint>> = None;
+        let mut text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
         let mut tokenizer: Option<Arc<Tokenizer>> = None;
         let mut tokenizer_2: Option<Arc<Tokenizer>> = None;
         let mut first_arch_err: Option<Error> = None;
@@ -404,6 +414,7 @@ impl ExecutorSession {
             };
 
             let slot_name = binding_slot_name(binding, idx);
+            let store_path = (!binding.store.is_empty()).then(|| PathBuf::from(&binding.store));
             if vae_checkpoint.is_none()
                 && (ck.header().component("vae").is_some()
                     || ck.header().component("video_vae").is_some())
@@ -412,6 +423,22 @@ impl ExecutorSession {
             }
             if audio_vae_checkpoint.is_none() && ck.header().component("audio_vae").is_some() {
                 audio_vae_checkpoint = Some(Arc::clone(&ck));
+            }
+            if pdd8_checkpoint.is_none()
+                && (ck.header().component("fl2va_turbo").is_some()
+                    || ck.header().component("ref2va_turbo").is_some())
+            {
+                pdd8_checkpoint = Some(Arc::clone(&ck));
+            }
+            if text_encoder_binding.is_none()
+                && !binding.snapshot.is_empty()
+                && ck.header().component("text_encoder").is_some()
+            {
+                text_encoder_binding = Some((
+                    PathBuf::from(&binding.snapshot),
+                    store_path.clone(),
+                    "text_encoder".to_owned(),
+                ));
             }
             if tokenizer.is_none()
                 && let Some(tok) = load_tokenizer_from_checkpoint(&ck, binding)
@@ -437,7 +464,6 @@ impl ExecutorSession {
                 }
             }
 
-            let store_path = (!binding.store.is_empty()).then(|| PathBuf::from(&binding.store));
             slots.insert(
                 slot_name.clone(),
                 LoadedSlot {
@@ -507,6 +533,8 @@ impl ExecutorSession {
         let slot_count = slots.len();
         let has_vae = vae_checkpoint.is_some();
         let has_tokenizer = tokenizer.is_some();
+        let has_text_encoder = text_encoder_binding.is_some();
+        let has_pdd8_turbo = pdd8_checkpoint.is_some();
 
         self.constructions.insert(
             load.construction.clone(),
@@ -516,6 +544,8 @@ impl ExecutorSession {
                 primary_checkpoint,
                 vae_checkpoint,
                 audio_vae_checkpoint,
+                pdd8_checkpoint,
+                text_encoder_binding,
                 tokenizer,
                 tokenizer_2,
                 slots,
@@ -545,6 +575,8 @@ impl ExecutorSession {
             slots: slot_count,
             has_vae,
             has_tokenizer,
+            has_text_encoder,
+            has_pdd8_turbo,
         })
         .unwrap_or(Value::Null);
         Frame {
@@ -903,6 +935,12 @@ impl ExecutorSession {
         let variant_name = loaded.arch.variant_name();
         let block_count = loaded.weights.blocks.len();
         let verified_peak_vram = loaded.verification.peak_total_vram_bytes;
+        let llm_client_cfg = resolve_llm_client_config(
+            &llm_client_cfg,
+            &devices,
+            family,
+            loaded.text_encoder_binding.as_ref(),
+        );
 
         let input_paths: BTreeMap<String, PathBuf> = invoke
             .inputs
@@ -1330,6 +1368,55 @@ impl ExecutorSession {
     }
 }
 
+fn llm_construction_name(family: ModelFamily, snapshot: &Path) -> String {
+    let prefix = match family {
+        ModelFamily::MinimaxH3 => "h3-text",
+        ModelFamily::Flux2 => "flux2-text",
+        _ => "text",
+    };
+    let raw = snapshot.to_string_lossy();
+    let trimmed = raw.strip_prefix("sha256:").unwrap_or(&raw);
+    let tag: String = if trimmed.len() >= 12 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        trimmed[..12].to_ascii_lowercase()
+    } else {
+        hex_digest(raw.as_bytes())[..12].to_owned()
+    };
+    format!("{prefix}-{tag}")
+}
+
+fn resolve_llm_client_config(
+    base: &LlmClientConfig,
+    devices: &str,
+    family: ModelFamily,
+    text_encoder_binding: Option<&(PathBuf, Option<PathBuf>, String)>,
+) -> LlmClientConfig {
+    let mut cfg = base.clone();
+    if cfg.devices.is_empty() && !devices.is_empty() {
+        cfg.devices = devices.to_owned();
+    }
+    if matches!(family, ModelFamily::MinimaxH3 | ModelFamily::Flux2)
+        && let Some((snapshot, store, component)) = text_encoder_binding
+    {
+        if cfg.model_snapshot.is_none() {
+            cfg.model_snapshot = Some(snapshot.clone());
+            if cfg.model_store.is_none() {
+                cfg.model_store = store.clone();
+            }
+            if cfg.model_component.is_none() {
+                cfg.model_component = Some(component.clone());
+            }
+        } else if cfg.model_component.is_none() && cfg.model_snapshot.as_ref() == Some(snapshot) {
+            cfg.model_component = Some(component.clone());
+        }
+        if (cfg.construction.is_empty() || cfg.construction == "default")
+            && let Some(ref eff_snap) = cfg.model_snapshot
+        {
+            cfg.construction = llm_construction_name(family, eff_snap);
+        }
+    }
+    cfg
+}
+
 fn unwrap_optional_schema(schema: &Value) -> &Value {
     let is_null = |v: &Value| v.as_str() == Some("null");
     match schema.get("union").and_then(Value::as_array).map(Vec::as_slice) {
@@ -1422,6 +1509,7 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
         video_vae: loaded.vae_checkpoint.clone(),
         audio_vae: loaded.audio_vae_checkpoint.clone(),
         pdd8_overlay_bytes: None,
+        pdd8_checkpoint: loaded.pdd8_checkpoint.clone(),
     };
     crate::minimax_h3_app::run_minimax_h3_gpu_pipeline(
         &invoke.request_id,
@@ -3788,5 +3876,451 @@ mod tests {
         let av_bytes = fs::read(spool.join("tensor-av_context.safetensors")).unwrap();
         let av_ctx = minimax_h3::continuation::AVContext::decode_safetensors(&av_bytes).unwrap();
         assert_eq!(av_ctx.carry().frames, 22);
+    }
+
+    fn build_synthetic_minimax_h3_with_text_encoder_header_cbor() -> Vec<u8> {
+        let model = minimax_h3::MinimaxH3Model::ref2va();
+        let mut cursor = 0u64;
+        let mut tensors = Vec::new();
+        for exp in model.expected_tensors() {
+            cursor = align_chunk(cursor);
+            let dtype = Dtype::BF16;
+            let len = dtype.byte_len(&exp.shape).unwrap();
+            tensors.push(Tensor {
+                key: exp.key,
+                dtype,
+                shape: exp.shape,
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: cursor,
+                    length: len,
+                }),
+            });
+            cursor += len;
+        }
+        cursor = align_chunk(cursor);
+        let te_len = Dtype::BF16.byte_len(&[4, 4]).unwrap();
+        let te_tensor = Tensor {
+            key: "model.embed_tokens.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![4, 4],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: cursor,
+                length: te_len,
+            }),
+        };
+        cursor += te_len;
+        cursor = align_chunk(cursor);
+        let chunk = ObjectRef {
+            sha256: "3".repeat(64),
+            length: cursor,
+        };
+        let dit_comp = Component {
+            name: model.component_name().into(),
+            class: ClassRef::new("diffusers", "0.36.0", "MiniMaxH3Transformer3DModel"),
+            config: Config::new(),
+            tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let te_comp = Component {
+            name: "text_encoder".into(),
+            class: ClassRef::new("transformers", "4.51.0", "Qwen3VLForConditionalGeneration"),
+            config: Config::new(),
+            tensors: vec![te_tensor],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let header =
+            Header::new(vec![chunk], None, vec![dit_comp, te_comp], Metadata::new()).unwrap();
+        header.to_cbor().unwrap()
+    }
+
+    fn build_synthetic_pdd8_turbo_header_cbor() -> Vec<u8> {
+        let chunk = ObjectRef {
+            sha256: "4".repeat(64),
+            length: align_chunk(64),
+        };
+        let make_comp = |name: &str| Component {
+            name: name.to_owned(),
+            class: ClassRef::new("cozy", "1.0.0", "MiniMaxH3TurboOverlay"),
+            config: Config::new(),
+            tensors: vec![Tensor {
+                key: "proj_out.bias".into(),
+                dtype: Dtype::F32,
+                shape: vec![8, 2],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: 64,
+                }),
+            }],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let header = Header::new(
+            vec![chunk],
+            None,
+            vec![make_comp("fl2va_turbo"), make_comp("ref2va_turbo")],
+            Metadata::new(),
+        )
+        .unwrap();
+        header.to_cbor().unwrap()
+    }
+
+    fn build_synthetic_text_encoder_only_header_cbor() -> Vec<u8> {
+        let chunk = ObjectRef {
+            sha256: "5".repeat(64),
+            length: align_chunk(32),
+        };
+        let comp = Component {
+            name: "text_encoder".into(),
+            class: ClassRef::new("transformers", "4.51.0", "Mistral3ForConditionalGeneration"),
+            config: Config::new(),
+            tensors: vec![Tensor {
+                key: "model.embed_tokens.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![4, 4],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: 32,
+                }),
+            }],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let header = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
+        header.to_cbor().unwrap()
+    }
+
+    #[test]
+    fn on_load_discovers_unified_text_encoder_companion_pdd8_and_forwards_to_cozy_llama() {
+        let dir = tempfile::tempdir().unwrap();
+        let h3_path = dir.path().join("minimax-h3-unified.cozytensors");
+        fs::write(&h3_path, build_synthetic_minimax_h3_with_text_encoder_header_cbor()).unwrap();
+        let turbo_path = dir.path().join("minimax-h3-turbo-lora.cozytensors");
+        fs::write(&turbo_path, build_synthetic_pdd8_turbo_header_cbor()).unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            default_vram_bytes: 24 * 1024 * 1024 * 1024,
+            ..ServerConfig::default()
+        });
+        assert!(session.handle_command(Command::Hello).unwrap().ok);
+        assert!(
+            session
+                .handle_command(Command::Start(Start {
+                    devices: "cuda:0".into(),
+                    application: "minimax-h3".into(),
+                    package_interface: Default::default(),
+                    sequence_parallel_degree: 1,
+                    import_only: false,
+                    call_interfaces: vec![],
+                    constructions: vec![],
+                    memo: None,
+                    gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
+                    shared: false,
+                    display_limit: vec![],
+                    display_pace: None,
+                    dev: false,
+                }))
+                .unwrap()
+                .ok
+        );
+
+        let load_reply = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "h3-unified".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![
+                    Binding {
+                        model_class: "MiniMaxH3Transformer3DModel".into(),
+                        model_parameter_name: "base_model".into(),
+                        snapshot: h3_path.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    },
+                    Binding {
+                        model_class: "MiniMaxH3TurboOverlay".into(),
+                        model_parameter_name: "turbo_lora".into(),
+                        snapshot: turbo_path.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    },
+                ],
+                attention_pin: String::new(),
+            })))
+            .unwrap();
+        assert!(load_reply.ok, "Load failed: {:?}", load_reply.detail);
+        assert_eq!(load_reply.fields["has_text_encoder"], json!(true));
+        assert_eq!(load_reply.fields["has_pdd8_turbo"], json!(true));
+
+        let loaded = session.constructions.get("h3-unified").unwrap();
+        assert_eq!(
+            loaded.text_encoder_binding,
+            Some((h3_path.clone(), None, "text_encoder".into()))
+        );
+        let pdd8_ck = loaded
+            .pdd8_checkpoint
+            .as_ref()
+            .expect("companion PDD-8 Turbo checkpoint must be captured");
+        assert!(pdd8_ck.header().component("fl2va_turbo").is_some());
+        assert!(pdd8_ck.header().component("ref2va_turbo").is_some());
+
+        let resolved = resolve_llm_client_config(
+            &LlmClientConfig::default(),
+            "cuda:0",
+            ModelFamily::MinimaxH3,
+            loaded.text_encoder_binding.as_ref(),
+        );
+        assert_eq!(resolved.devices, "cuda:0");
+        assert_eq!(resolved.model_snapshot.as_deref(), Some(h3_path.as_path()));
+        assert_eq!(resolved.model_component.as_deref(), Some("text_encoder"));
+        assert!(resolved.construction.starts_with("h3-text-"));
+
+        // Companion `text_encoder` binding on FLUX.2 with TensorFS store + sha256 snapshot digest.
+        let store = Store::open(dir.path().join("tfs-store")).unwrap();
+        let flux_obj = store.put_bytes(&build_synthetic_flux2_header_cbor()).unwrap();
+        let te_obj = store
+            .put_bytes(&build_synthetic_text_encoder_only_header_cbor())
+            .unwrap();
+        let load_flux = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "flux2-split".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![
+                    Binding {
+                        model_class: "Flux2Transformer2DModel".into(),
+                        model_parameter_name: "transformer".into(),
+                        store: store.root().to_string_lossy().into_owned(),
+                        snapshot: format!("sha256:{}", flux_obj.sha256),
+                        ..Default::default()
+                    },
+                    Binding {
+                        model_class: "Mistral3ForConditionalGeneration".into(),
+                        model_parameter_name: "text_encoder".into(),
+                        store: store.root().to_string_lossy().into_owned(),
+                        snapshot: format!("sha256:{}", te_obj.sha256),
+                        ..Default::default()
+                    },
+                ],
+                attention_pin: String::new(),
+            })))
+            .unwrap();
+        assert!(load_flux.ok, "FLUX.2 Load failed: {:?}", load_flux.detail);
+        assert_eq!(load_flux.fields["has_text_encoder"], json!(true));
+        assert_eq!(load_flux.fields["has_pdd8_turbo"], json!(false));
+
+        let loaded_flux = session.constructions.get("flux2-split").unwrap();
+        let resolved_flux = resolve_llm_client_config(
+            &LlmClientConfig::default(),
+            "cuda:0",
+            ModelFamily::Flux2,
+            loaded_flux.text_encoder_binding.as_ref(),
+        );
+        assert_eq!(resolved_flux.devices, "cuda:0");
+        assert_eq!(
+            resolved_flux.model_snapshot.as_deref(),
+            Some(Path::new(&format!("sha256:{}", te_obj.sha256)))
+        );
+        assert_eq!(resolved_flux.model_store.as_deref(), Some(store.root()));
+        assert_eq!(
+            resolved_flux.model_component.as_deref(),
+            Some("text_encoder")
+        );
+        assert_eq!(
+            resolved_flux.construction,
+            format!("flux2-text-{}", &te_obj.sha256[..12])
+        );
+
+        // E2E check: invoking MiniMax-H3 forwards `components: ["text_encoder"]` + `devices: "cuda:0"`
+        // + unique `h3-text-*` construction to `cozy-llama`!
+        if !minimax_h3::mux::ffmpeg_available() {
+            return;
+        }
+        let llm_socket = dir.path().join("cozy-llama-wiring.ipc");
+        let llm_listener = LocalListener::bind(&llm_socket).unwrap();
+        let tiny_dim = crate::minimax_h3_app::tiny_synthetic_h3_config().text_dim as usize;
+        let seen_load = Arc::new(Mutex::new(None::<(String, String, String, Vec<String>)>));
+        let seen_load_clone = Arc::clone(&seen_load);
+
+        let llm_srv = std::thread::spawn(move || {
+            let own = Exact::open(&Birth::own().unwrap()).unwrap().unwrap();
+            let Some(mut stream) = llm_listener.accept_unless(&own).unwrap() else {
+                return;
+            };
+            while let Some(raw) = read_frame(&mut stream).unwrap() {
+                let cmd = Command::decode(&raw).unwrap();
+                let reply = match cmd {
+                    Command::Hello => Frame {
+                        reply: "hello".into(),
+                        ok: true,
+                        ..Frame::default()
+                    },
+                    Command::Start(_) => Frame {
+                        reply: "start".into(),
+                        ok: true,
+                        quiescent: true,
+                        ..Frame::default()
+                    },
+                    Command::Load(load) => {
+                        let b = load.models.first().expect("binding");
+                        *seen_load_clone.lock().unwrap() = Some((
+                            load.construction,
+                            load.devices,
+                            b.snapshot.clone(),
+                            b.components.clone(),
+                        ));
+                        Frame {
+                            reply: "load".into(),
+                            ok: true,
+                            quiescent: true,
+                            ..Frame::default()
+                        }
+                    }
+                    Command::PrepareRequest(prep) => Frame {
+                        reply: "prepare_request".into(),
+                        ok: true,
+                        request_id: prep.request_id,
+                        ..Frame::default()
+                    },
+                    Command::Invoke(inv) => {
+                        let hs = crate::llm_client::ExtractedHiddenStates {
+                            hidden_states_bf16: [0x3c, 0x3f].repeat(4 * tiny_dim),
+                            seq_len: 4,
+                            hidden_dim: tiny_dim,
+                            token_tags: vec![1, 1, 1, 1],
+                            attention_mask: Some(vec![1; 4]),
+                            image_pad_mask: None,
+                            captured_layers: vec!["l_out-49".into()],
+                        };
+                        let st = crate::llm_client::encode_hidden_states_safetensors(&hs).unwrap();
+                        fs::write(inv.spool.join("tensor-hidden_states.safetensors"), &st).unwrap();
+                        let doc = json!({
+                            "mode": "encode_hidden_states",
+                            "artifact": { "filename": "tensor-hidden_states.safetensors" }
+                        });
+                        fs::write(
+                            inv.spool.join(RESULT_DOCUMENT),
+                            serde_json::to_vec(&doc).unwrap(),
+                        )
+                        .unwrap();
+                        Frame {
+                            reply: "invoke".into(),
+                            ok: true,
+                            request_id: inv.request_id,
+                            quiescent: true,
+                            outcome: Some(Outcome {
+                                terminal: "succeeded".into(),
+                                origin: String::new(),
+                                code: String::new(),
+                                message: String::new(),
+                                traceback: String::new(),
+                            }),
+                            ..Frame::default()
+                        }
+                    }
+                    _ => Frame {
+                        reply: "ok".into(),
+                        ok: true,
+                        ..Frame::default()
+                    },
+                };
+                write_frame(&mut stream, &reply).unwrap();
+            }
+        });
+
+        let spool = dir.path().join("spool-h3-wiring");
+        let commands = vec![
+            Command::Hello,
+            Command::Start(Start {
+                devices: "cuda:0".into(),
+                application: "minimax-h3".into(),
+                package_interface: Default::default(),
+                sequence_parallel_degree: 1,
+                import_only: false,
+                call_interfaces: vec![],
+                constructions: vec![],
+                memo: None,
+                gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
+                shared: false,
+                display_limit: vec![],
+                display_pace: None,
+                dev: false,
+            }),
+            Command::Load(Box::new(Load {
+                construction: "h3-unified".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    model_class: "MiniMaxH3Transformer3DModel".into(),
+                    snapshot: h3_path.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+            })),
+            Command::PrepareRequest(PrepareRequest {
+                request_id: "req-h3-wiring".into(),
+                construction: "h3-unified".into(),
+                entrypoint: "generate".into(),
+                payload: Json(json!({
+                    "prompt": "sunlight over pine trees",
+                    "width": 64,
+                    "height": 64,
+                    "num_frames": 22,
+                    "steps": 2,
+                    "seed": 42,
+                    "export_av_context": false
+                })),
+                attention_kernel: String::new(),
+                bits: 8,
+                input_metadata: BTreeMap::new(),
+            }),
+            Command::Invoke(Box::new(Invoke {
+                construction: "h3-unified".into(),
+                entrypoint: "generate".into(),
+                ..match sample_invoke_command("req-h3-wiring", &spool) {
+                    Command::Invoke(inv) => *inv,
+                    _ => unreachable!(),
+                }
+            })),
+        ];
+
+        let cfg = ServerConfig {
+            cpu_smoke_mode: true,
+            default_vram_bytes: 24 * 1024 * 1024 * 1024,
+            llm_client: LlmClientConfig {
+                endpoint: Some(llm_socket),
+                spool_root: Some(dir.path().to_path_buf()),
+                ..LlmClientConfig::default()
+            },
+            ..ServerConfig::default()
+        };
+        let frames = round_trip_commands(commands, cfg);
+        let reply = frames.last().unwrap();
+        assert_eq!(
+            reply.outcome.as_ref().map(|o| o.terminal.as_str()),
+            Some("succeeded"),
+            "invoke failed: {:?}",
+            reply.outcome
+        );
+        llm_srv.join().unwrap();
+
+        let (construction, devices, snap, components) = seen_load
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("cozy-llama must receive Command::Load");
+        assert!(construction.starts_with("h3-text-"), "got {construction}");
+        assert_eq!(devices, "cuda:0");
+        assert_eq!(snap, h3_path.to_string_lossy());
+        assert_eq!(components, vec!["text_encoder".to_owned()]);
     }
 }
