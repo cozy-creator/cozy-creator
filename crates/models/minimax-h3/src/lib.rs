@@ -29,6 +29,8 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod audio_vae;
+pub mod mux;
 pub mod runner;
 
 use std::collections::BTreeMap;
