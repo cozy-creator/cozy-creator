@@ -291,7 +291,7 @@ impl Service {
     /// its import-only parent imports now, while its weights come, so its first call forks
     /// (`Pool::installed`).
     pub(crate) fn installed(&self, held: &crate::catalog::HeldGeneration) {
-        if !crate::private_io::is_private_path(&held.record.python) {
+        if !held.record.is_native() && !crate::private_io::is_private_path(&held.record.python) {
             crate::published::environment::compile_bytecode(&held.record.python);
         }
         crate::reclaim::environments_changed();

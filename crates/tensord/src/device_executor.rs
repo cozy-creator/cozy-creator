@@ -35,6 +35,8 @@ pub(crate) struct ExecutorConfig {
     /// Its code is a project's own (cl-984): it runs from its root, in that project.
     pub within: bool,
     pub python: PathBuf,
+    /// Native Rust executor (`cozy-runtime` / `cozy-llm`) when running with zero Python / zero `uv`.
+    pub native: Option<crate::native_executor::NativeExecutor>,
     pub root: PathBuf,
     pub socket: PathBuf,
     /// Explicitly configured locations. Credentials never enter this child.
@@ -514,7 +516,11 @@ impl Codec {
     }
     /// Start the helper now if none runs, so a call's first output does not wait for its
     /// interpreter and imports (0.4-0.6 s on a pod); `encode` starts one if this could not.
+    /// No-ops on native Rust executors, which carry no Python interpreter.
     pub(crate) fn prestart(&self) {
+        if self.config.python.as_os_str().is_empty() {
+            return;
+        }
         let mut helper = self.helper.lock().unwrap();
         if helper.is_none() {
             match self.spawn() {
@@ -591,6 +597,12 @@ impl Codec {
     /// name: the media type of each, by handle.
     fn encode(&self, spool: &Path, frames: &[HostFrame]) -> io::Result<BTreeMap<String, String>> {
         use std::io::BufRead;
+        if self.config.python.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "native executor returned raw frames requiring Python frame-codec, but no Python interpreter is configured",
+            ));
+        }
         #[derive(Serialize)]
         struct Encode<'a> {
             #[serde(flatten)]
@@ -862,23 +874,38 @@ impl DeviceExecutor {
     ) -> io::Result<Self> {
         let (listener, environment) = endpoint(&config)?;
         let scope = scope(&config)?;
-        let mut command =
-            crate::launch_identity::trampoline(&config.python, scope.as_deref())?;
+        let is_native = config.native.is_some();
+        let mut command = if let Some(native) = &config.native {
+            let mut command = crate::launch_identity::native_command(native.binary())?;
+            command
+                .arg("--connect")
+                .arg(&config.socket)
+                .env_clear()
+                .envs(&environment)
+                .envs(scope.as_deref().and_then(platform::contain::Scope::environment))
+                .current_dir(&config.root);
+            command
+        } else {
+            let mut command =
+                crate::launch_identity::trampoline(&config.python, scope.as_deref())?;
+            command
+                .args(["-I", "-m", "cozy_runtime.internal.executor", "--socket"])
+                .arg(&config.socket)
+                .arg("--root")
+                .arg(&config.root)
+                .env_clear()
+                .envs(&environment)
+                .envs(scope.as_deref().and_then(platform::contain::Scope::environment))
+                .envs(crate::launch_identity::interpreter_environment(&config.python)?);
+            if config.within {
+                command.current_dir(&config.root);
+            }
+            command
+        };
         command
-            .args(["-I", "-m", "cozy_runtime.internal.executor", "--socket"])
-            .arg(&config.socket)
-            .arg("--root")
-            .arg(&config.root)
-            .env_clear()
-            .envs(&environment)
-            .envs(scope.as_deref().and_then(platform::contain::Scope::environment))
-            .envs(crate::launch_identity::interpreter_environment(&config.python)?)
             .stdin(Stdio::null())
             .stdout(File::create(config.root.join("stdout.log"))?)
             .stderr(File::create(config.root.join("stderr.log"))?);
-        if config.within {
-            command.current_dir(&config.root);
-        }
         // Any executor may hold an encrypted project's call (cl-984): none writes a core.
         #[cfg(unix)]
         platform::private_exec::limit_cores(&mut command).map_err(io::Error::from)?;
@@ -894,17 +921,21 @@ impl DeviceExecutor {
             Some(launcher) => launcher.spawn(command)?,
             None => command.spawn()?,
         };
-        // Windows has no trampoline to join the scope before anything runs: the executor joins
-        // it at once, before its first child (the executor starts none until it is ready).
-        #[cfg(windows)]
-        let child = match scope.as_deref().map(|scope| scope.adopt(child.id())) {
-            Some(Err(error)) => {
-                let mut child = child;
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error.into());
+        // Native Rust executors (and Windows Python executors) do not run the Python trampoline,
+        // so move the child into its containment scope immediately after spawn.
+        let needs_adopt = is_native || cfg!(windows);
+        let child = if needs_adopt {
+            match scope.as_deref().map(|scope| scope.adopt(child.id())) {
+                Some(Err(error)) => {
+                    let mut child = child;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error.into());
+                }
+                _ => child,
             }
-            _ => child,
+        } else {
+            child
         };
         let launched = Unready {
             pid: child.id(),
