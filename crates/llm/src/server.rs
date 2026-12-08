@@ -153,12 +153,18 @@ impl HiddenStateRequest {
             }
         }
 
+        /// Upper bound on `gemma4_all_layers` to prevent DoS via untrusted huge `Vec::with_capacity`.
+        const MAX_GEMMA4_ALL_LAYERS: usize = 4096;
         let targets = if let Some(n_val) = obj.get("gemma4_all_layers").filter(|v| !v.is_null()) {
             let n = n_val
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
-                .filter(|&n| n > 0)
-                .ok_or_else(|| "gemma4_all_layers must be a positive integer".to_owned())?;
+                .filter(|&n| n > 0 && n <= MAX_GEMMA4_ALL_LAYERS)
+                .ok_or_else(|| {
+                    format!(
+                        "gemma4_all_layers must be an integer in 1..={MAX_GEMMA4_ALL_LAYERS}"
+                    )
+                })?;
             gemma4_all_layer_targets(n)
         } else if layer_indices.is_empty() {
             vec![HiddenStateTarget::FinalNorm]
@@ -2848,6 +2854,20 @@ mod tests {
                 eps: 1e-6,
             }
         );
+
+        // Reject absurdly large `gemma4_all_layers` (DoS cap before allocation) and `0`.
+        assert!(HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "hi",
+            "gemma4_all_layers": 0,
+        }))
+        .is_err());
+        assert!(HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "hi",
+            "gemma4_all_layers": 1_000_000_000u64,
+        }))
+        .is_err());
 
         // 5. Security invariant: untrusted `mmproj_path` in invoke payload stays refused.
         assert!(HiddenStateRequest::from_payload(&json!({

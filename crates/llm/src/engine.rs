@@ -374,7 +374,7 @@ pub fn extract_balanced_json_objects(text: &str) -> Vec<&str> {
             continue;
         }
         match ch {
-            '"' => in_string = true,
+            '"' if depth > 0 => in_string = true,
             '{' => {
                 if depth == 0 {
                     start = idx;
@@ -695,9 +695,9 @@ pub fn normalize_and_pack_gemma_hidden_states(
             valid_mask.len()
         )));
     }
-    if !scale_factor.is_finite() || !eps.is_finite() || eps < 0.0 {
+    if !scale_factor.is_finite() || !eps.is_finite() || eps <= 0.0 {
         return Err(EngineError::HiddenState(format!(
-            "invalid Gemma normalization parameters: scale_factor={scale_factor}, eps={eps}"
+            "invalid Gemma normalization parameters: scale_factor={scale_factor}, eps={eps} (eps must be finite and > 0)"
         )));
     }
     let valid_tokens = valid_mask.iter().filter(|&&v| v).count();
@@ -1087,10 +1087,10 @@ impl HiddenStateSpec {
             }
         }
         if let HiddenStatePacking::GemmaLtx2Normalized { scale_factor, eps } = self.packing
-            && (!scale_factor.is_finite() || !eps.is_finite() || eps < 0.0)
+            && (!scale_factor.is_finite() || !eps.is_finite() || eps <= 0.0)
         {
             return Err(EngineError::HiddenState(format!(
-                "invalid GemmaLtx2Normalized params: scale_factor={scale_factor}, eps={eps}"
+                "invalid GemmaLtx2Normalized params: scale_factor={scale_factor}, eps={eps} (eps must be finite and > 0)"
             )));
         }
         Ok(())
@@ -1372,7 +1372,9 @@ impl HiddenStateCaptureState {
     /// Callback predicate (`ask == true` in `ggml_backend_sched_eval_callback`): returns `true`
     /// only for requested target tensor names so non-target ops incur zero copy overhead.
     pub fn should_observe(&self, tensor_name: &str) -> bool {
-        self.error.is_none() && self.target_names.iter().any(|n| n == tensor_name)
+        !self.early_exited
+            && self.error.is_none()
+            && self.target_names.iter().any(|n| n == tensor_name)
     }
 
     /// Record an evaluated tensor's F32 values (shape `[n_tokens, hidden_dim]` row-major, matching
@@ -3460,10 +3462,12 @@ pub mod live {
                             }
                         }
                         let imask = self.compute_text_image_pad_mask(&tokens, spec);
+                        let need_all_logits =
+                            matches!(spec.targets.as_slice(), [HiddenStateTarget::FinalNorm]);
                         if self.prefill_text_tokens_with_positions(
                             &mut tokens,
                             pos_ids.as_deref(),
-                            true,
+                            need_all_logits,
                             cancel,
                             &t_start,
                         )? {
@@ -3487,10 +3491,12 @@ pub mod live {
                         }
                     }
                     let imask = self.compute_text_image_pad_mask(&tokens, spec);
+                    let need_all_logits =
+                        matches!(spec.targets.as_slice(), [HiddenStateTarget::FinalNorm]);
                     if self.prefill_text_tokens_with_positions(
                         &mut tokens,
                         pos_ids.as_deref(),
-                        true,
+                        need_all_logits,
                         cancel,
                         &t_start,
                     )? {
@@ -4222,6 +4228,15 @@ mod tests {
         let plain = "  {\"ok\": 1}  ";
         assert_eq!(split_thinking(plain), SplitThinking { thought: "", answer: "{\"ok\": 1}" });
         assert_eq!(extract_last_json_object(plain).unwrap()["ok"], 1);
+
+        // 5. Unmatched quote in prose before a JSON object must NOT swallow the JSON object.
+        let inch_prose = "A 5\" lantern: {\"rewritten_prompt\": \"glowing\"}";
+        assert_eq!(
+            extract_balanced_json_objects(inch_prose),
+            vec!["{\"rewritten_prompt\": \"glowing\"}"]
+        );
+        let parsed_inch = extract_last_json_object(inch_prose).expect("json after unmatched quote");
+        assert_eq!(parsed_inch["rewritten_prompt"], "glowing");
     }
 
     #[test]
@@ -4359,6 +4374,10 @@ mod tests {
         assert!(cap.should_early_exit());
         cap.mark_early_exited();
         assert!(cap.early_exited());
+        assert!(
+            !cap.should_observe("l_out-9") && !cap.should_observe("l_out-29"),
+            "should_observe must return false once early_exited is set"
+        );
 
         // Qwen-Image-2 `_drop_idx` slicing + `image_pad_mask` + `attention_mask` + safetensors.
         let mut cap_qi2 =
@@ -4538,5 +4557,48 @@ mod tests {
             .map(|&c| f32::from_le_bytes(c))
             .collect();
         assert_eq!(got, packed);
+
+        // Refuse eps <= 0.0 (both direct helper and HiddenStateSpec::validate) to prevent 0/0 NaN.
+        assert!(normalize_and_pack_gemma_hidden_states(
+            &[&layer0],
+            3,
+            2,
+            &valid_mask,
+            8.0,
+            0.0,
+        )
+        .is_err());
+        assert!(normalize_and_pack_gemma_hidden_states(
+            &[&layer0],
+            3,
+            2,
+            &valid_mask,
+            8.0,
+            -1e-6,
+        )
+        .is_err());
+        let bad_eps_spec = HiddenStateSpec {
+            targets: vec![HiddenStateTarget::InputEmbeddings],
+            packing: HiddenStatePacking::GemmaLtx2Normalized {
+                scale_factor: 8.0,
+                eps: 0.0,
+            },
+            ..HiddenStateSpec::default()
+        };
+        assert!(bad_eps_spec.validate().is_err());
+
+        // Constant layer with positive eps produces finite outputs (never NaN/Inf).
+        let const_layer = [5.0f32; 6];
+        let const_packed = normalize_and_pack_gemma_hidden_states(
+            &[&const_layer],
+            3,
+            2,
+            &valid_mask,
+            8.0,
+            1e-6,
+        )
+        .expect("constant layer with positive eps");
+        assert!(const_packed.iter().all(|v| v.is_finite()));
+        assert_eq!(&const_packed[0..2], &[0.0, 0.0], "pad row must stay zero");
     }
 }

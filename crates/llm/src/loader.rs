@@ -898,11 +898,21 @@ impl GgufMetadataPlan {
                 }
 
                 // Trim per-layer KV arrays (e.g. per-layer head counts, FFN dims, SWA masks)
-                // whose length matches the original `block_count`.
+                // whose length matches the original `block_count`, skipping known non-per-layer
+                // architecture arrays such as `<arch>.rope.dimension_sections` (e.g. M-RoPE 3/4-axis
+                // section widths, which can happen to equal `block_count` in tiny test fixtures).
                 if let Some(orig) = trimmed_from {
                     for (k, v) in &mut self.kv {
-                        if k.starts_with(&arch_prefix)
-                            && let GgufValue::Array { values, .. } = v
+                        let Some(suffix) = k.strip_prefix(&arch_prefix) else {
+                            continue;
+                        };
+                        if matches!(
+                            suffix,
+                            "rope.dimension_sections" | "rope.scaling.factors"
+                        ) {
+                            continue;
+                        }
+                        if let GgufValue::Array { values, .. } = v
                             && values.len() == orig
                         {
                             values.truncate(cap);
@@ -1948,6 +1958,45 @@ mod tests {
         match head_arr {
             GgufValue::Array { values, .. } => assert_eq!(values.len(), 30),
             other => panic!("expected array, got {other:?}"),
+        }
+
+        // Non-per-layer `<arch>.rope.dimension_sections` must NEVER be trimmed even if its length
+        // happens to equal `block_count` (e.g., 3-layer test fixture with 3 M-RoPE sections).
+        let mut kv_mrope = serde_json::Map::new();
+        kv_mrope.insert("general.architecture".into(), serde_json::json!({"type": "STRING", "value": "qwen3vl"}));
+        kv_mrope.insert("qwen3vl.block_count".into(), serde_json::json!({"type": "UINT32", "value": 3}));
+        kv_mrope.insert(
+            "qwen3vl.rope.dimension_sections".into(),
+            serde_json::json!({"type": "array", "sub": "INT32", "value": [24, 20, 20]}),
+        );
+        let mut cfg_mrope = Config::new();
+        cfg_mrope.insert("gguf".into(), Json::Object(kv_mrope));
+        let comp_mrope = Component {
+            name: "model".into(),
+            class: ClassRef::new("cozy", "0", "ggml"),
+            config: cfg_mrope,
+            tensors: vec![
+                plain_f32_tensor("blk.0.attn_norm.weight", vec![4]),
+                plain_f32_tensor("blk.1.attn_norm.weight", vec![4]),
+                plain_f32_tensor("blk.2.attn_norm.weight", vec![4]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let mut plan_mrope = GgufMetadataPlan::from_direct_component(&comp_mrope).unwrap();
+        plan_mrope.truncate_layers(Some(2), false).unwrap();
+        assert_eq!(plan_mrope.block_count(), Some(2));
+        let (_, rope_secs) = plan_mrope
+            .kv
+            .iter()
+            .find(|(k, _)| k == "qwen3vl.rope.dimension_sections")
+            .unwrap();
+        match rope_secs {
+            GgufValue::Array { values, .. } => assert_eq!(
+                values,
+                &vec![GgufValue::Int32(24), GgufValue::Int32(20), GgufValue::Int32(20)]
+            ),
+            other => panic!("expected rope.dimension_sections array preserved, got {other:?}"),
         }
     }
 }
