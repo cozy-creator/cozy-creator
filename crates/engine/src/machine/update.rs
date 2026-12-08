@@ -723,6 +723,7 @@ impl Updates {
         if wheel_name(file).is_none() && file != BINARY {
             return Err((400, format!("stage a cozy_runtime or tensorfs wheel, or the {BINARY} binary")));
         }
+        refuse_python_stage_if_strassen_only(file, crate::native_executor::is_strassen_only())?;
         let temp = self.paths.update(&format!(
             "staged/.upload-{}",
             hex(&super::identity::random::<8>().map_err(server)?)
@@ -773,6 +774,7 @@ impl Updates {
         if !valid {
             return Err((400, "an update requires operation and software, machine settings or PyTorch, or the toolchain alone".into()));
         }
+        refuse_python_update_if_strassen_only(&request, crate::native_executor::is_strassen_only())?;
         let mut current = self.status.lock().unwrap();
         if let Some(status) = current.as_ref().filter(|s| s.operation == request.operation) {
             return Ok(status.clone());
@@ -919,6 +921,14 @@ impl Updates {
     }
 
     fn run(self: &Arc<Self>, request: &Request, exit: fn(i32)) -> io::Result<()> {
+        if let Err((_, message)) =
+            refuse_python_update_if_strassen_only(request, crate::native_executor::is_strassen_only())
+        {
+            return Err(io::Error::other(Coded {
+                code: "strassen_only_python_update_refused",
+                message,
+            }));
+        }
         let from = this_binary(identified(&self.paths.sdk())?);
         // This machine's own PyTorch first, beside the software, which keeps running: nothing drains or restarts for it,
         // and a failure leaves it to the first run, as on a machine with none (cl-1030).
@@ -1649,4 +1659,175 @@ fn invalid(detail: &str) -> io::Error {
 
 fn server(error: io::Error) -> (u16, String) {
     (500, error.to_string())
+}
+
+/// Refuses Python wheel (`runtime`/`tensorfs`) and PyTorch (`torch`) update requests when
+/// `COZY_STRASSEN_ONLY=1` is active so zero-Python Strassen pods never silently ignore them and
+/// never invoke `uv`.
+fn refuse_python_update_if_strassen_only(
+    request: &Request,
+    strassen_only: Result<bool, crate::native_executor::NativeRefusal>,
+) -> Result<(), (u16, String)> {
+    match strassen_only {
+        Err(refusal) => Err((500, refusal.to_string())),
+        Ok(false) => Ok(()),
+        Ok(true) => {
+            let mut blocked = Vec::new();
+            if request.runtime.is_some() {
+                blocked.push("runtime");
+            }
+            if request.tensorfs.is_some() {
+                blocked.push("tensorfs");
+            }
+            if request.torch.is_some() {
+                blocked.push("torch");
+            }
+            if blocked.is_empty() {
+                return Ok(());
+            }
+            Err((
+                409,
+                format!(
+                    "strassen_only_python_update_refused: COZY_STRASSEN_ONLY=1 forbids Python wheel/PyTorch updates ({}); \
+                     only native engine (`cozy`) and machine setting updates are permitted on zero-Python Strassen pods",
+                    blocked.join(", ")
+                ),
+            ))
+        }
+    }
+}
+
+/// Refuses staging Python wheel files (`cozy_runtime` / `tensorfs`) when `COZY_STRASSEN_ONLY=1`
+/// is active; staging the native `cozy` binary remains permitted.
+fn refuse_python_stage_if_strassen_only(
+    file: &str,
+    strassen_only: Result<bool, crate::native_executor::NativeRefusal>,
+) -> Result<(), (u16, String)> {
+    if file == BINARY {
+        return Ok(());
+    }
+    match strassen_only {
+        Err(refusal) => Err((500, refusal.to_string())),
+        Ok(false) => Ok(()),
+        Ok(true) => Err((
+            409,
+            format!(
+                "strassen_only_python_update_refused: COZY_STRASSEN_ONLY=1 forbids staging Python wheel `{file}` \
+                 on zero-Python Strassen pods; only the native `{BINARY}` binary may be staged"
+            ),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_request() -> Request {
+        Request {
+            operation: "op-test-1".into(),
+            pin: None,
+            runtime: None,
+            tensorfs: None,
+            cozy: None,
+            gpu_memory_limit: None,
+            mode: None,
+            binary: None,
+            toolchain: false,
+            torch: None,
+            notes: vec![],
+        }
+    }
+
+    #[test]
+    fn strassen_only_refuses_python_wheels_and_torch_loudly() {
+        let choice = || Choice {
+            version: "0.49.0".into(),
+            ..Default::default()
+        };
+
+        // `runtime` wheel update refused loudly.
+        let mut req_runtime = empty_request();
+        req_runtime.runtime = Some(choice());
+        let (code, msg) = refuse_python_update_if_strassen_only(&req_runtime, Ok(true)).unwrap_err();
+        assert_eq!(code, 409);
+        assert!(msg.contains("strassen_only_python_update_refused"));
+        assert!(msg.contains("runtime"));
+
+        // `tensorfs` wheel update refused loudly.
+        let mut req_tensorfs = empty_request();
+        req_tensorfs.tensorfs = Some(choice());
+        let (code, msg) = refuse_python_update_if_strassen_only(&req_tensorfs, Ok(true)).unwrap_err();
+        assert_eq!(code, 409);
+        assert!(msg.contains("tensorfs"));
+
+        // `torch` update refused loudly.
+        let mut req_torch = empty_request();
+        req_torch.torch = Some("2.15.0".into());
+        let (code, msg) = refuse_python_update_if_strassen_only(&req_torch, Ok(true)).unwrap_err();
+        assert_eq!(code, 409);
+        assert!(msg.contains("torch"));
+
+        // Mixed `binary` + `runtime` update MUST refuse loudly (never silently drop `runtime`).
+        let mut req_mixed = empty_request();
+        req_mixed.binary = Some(Choice {
+            version: "0.29.0".into(),
+            ..Default::default()
+        });
+        req_mixed.runtime = Some(choice());
+        req_mixed.tensorfs = Some(choice());
+        let (code, msg) = refuse_python_update_if_strassen_only(&req_mixed, Ok(true)).unwrap_err();
+        assert_eq!(code, 409);
+        assert!(msg.contains("runtime, tensorfs"));
+
+        // Native `cozy` binary-only update and machine settings updates are permitted.
+        let mut req_binary = empty_request();
+        req_binary.binary = Some(Choice {
+            version: "0.29.0".into(),
+            ..Default::default()
+        });
+        assert!(refuse_python_update_if_strassen_only(&req_binary, Ok(true)).is_ok());
+
+        let mut req_settings = empty_request();
+        req_settings.gpu_memory_limit = Some(0);
+        assert!(refuse_python_update_if_strassen_only(&req_settings, Ok(true)).is_ok());
+
+        // When `COZY_STRASSEN_ONLY` is false, Python wheel and PyTorch updates remain permitted.
+        assert!(refuse_python_update_if_strassen_only(&req_mixed, Ok(false)).is_ok());
+        assert!(refuse_python_update_if_strassen_only(&req_torch, Ok(false)).is_ok());
+
+        // Invalid `COZY_STRASSEN_ONLY` env fails loudly rather than silently permitting Python updates.
+        let invalid_env = Err(crate::native_executor::NativeRefusal {
+            code: "native_executor_config_invalid",
+            detail: "bad bool".into(),
+        });
+        let (code, msg) = refuse_python_update_if_strassen_only(&req_runtime, invalid_env).unwrap_err();
+        assert_eq!(code, 500);
+        assert!(msg.contains("native_executor_config_invalid"));
+    }
+
+    #[test]
+    fn strassen_only_refuses_staging_python_wheels_but_allows_cozy_binary() {
+        let (code, msg) = refuse_python_stage_if_strassen_only(
+            "cozy_runtime-0.49.0-cp312-cp312-manylinux_2_28_x86_64.whl",
+            Ok(true),
+        )
+        .unwrap_err();
+        assert_eq!(code, 409);
+        assert!(msg.contains("strassen_only_python_update_refused"));
+
+        let (code, _) = refuse_python_stage_if_strassen_only(
+            "tensorfs-0.29.0-cp312-cp312-manylinux_2_28_x86_64.whl",
+            Ok(true),
+        )
+        .unwrap_err();
+        assert_eq!(code, 409);
+
+        assert!(refuse_python_stage_if_strassen_only(BINARY, Ok(true)).is_ok());
+        assert!(refuse_python_stage_if_strassen_only(
+            "cozy_runtime-0.49.0-cp312-cp312-manylinux_2_28_x86_64.whl",
+            Ok(false)
+        )
+        .is_ok());
+    }
 }

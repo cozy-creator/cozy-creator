@@ -1366,6 +1366,10 @@ pub struct StatusFrame {
     /// The PyTorch its packages use (`2.15.0+cu132`): its image's, else its own base's; empty while a machine with no
     /// image holds none.
     pub torch: String,
+    /// Native executor backend advertised by this machine (`"strassen"` on zero-Python Strassen
+    /// pods); empty from older machines or default Python/auto machines.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub executor_backend: String,
     /// The caller's held package installations.
     pub environments: Vec<Environment>,
     /// The filesystem holding the machine's store.
@@ -1987,5 +1991,40 @@ impl Disk {
     pub fn short_of(&self, biggest: u64) -> Option<u64> {
         let needs = biggest.max(self.total_bytes / 10);
         (self.total_bytes > 0 && self.room() < needs).then_some(needs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_frame_executor_backend_serde_is_wire_backward_compatible() {
+        // Older machines omit `executor_backend`; it must deserialize cleanly as empty string.
+        let legacy_json = serde_json::json!({
+            "worker_id": "w-legacy",
+            "version": "0.28.0",
+            "phase": "ready"
+        });
+        let legacy: StatusFrame = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.worker_id, "w-legacy");
+        assert!(legacy.executor_backend.is_empty());
+
+        // Empty `executor_backend` is omitted on the wire.
+        let default_wire = serde_json::to_value(&legacy).unwrap();
+        assert!(default_wire.get("executor_backend").is_none());
+
+        // `"strassen"` serializes and round-trips faithfully.
+        let strassen = StatusFrame {
+            worker_id: "w-strassen".into(),
+            version: "0.29.0-dev".into(),
+            phase: "ready".into(),
+            executor_backend: "strassen".into(),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&strassen).unwrap();
+        assert_eq!(wire["executor_backend"], "strassen");
+        let parsed: StatusFrame = serde_json::from_value(wire).unwrap();
+        assert_eq!(parsed.executor_backend, "strassen");
     }
 }

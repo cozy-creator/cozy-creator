@@ -1447,7 +1447,12 @@ update?: string, runtime: string, tensorfs: string,
 /**
  * The PyTorch its packages use; empty from an older machine (`v1::StatusFrame::torch`).
  */
-torch: string, started_at_ms: number,
+torch: string,
+/**
+ * Native executor backend advertised by this machine (`"strassen"` on zero-Python Strassen
+ * pods); empty from older machines or default Python/auto machines.
+ */
+executor_backend?: string, started_at_ms: number,
 /**
  * When a rental releases itself, or this computer's machine exits, if it stays idle; none
  * while it works or is kept up.
@@ -1868,7 +1873,11 @@ agreed?: Agreed | null,
 /**
  * An OpenSSH public key root logs in with (`cozy machine ssh`).
  */
-ssh_key?: string | null, } | { "kind": "add", name: string, address: string,
+ssh_key?: string | null,
+/**
+ * Optional worker image override (e.g. `"strassen-cu132-linux-x86"`).
+ */
+image?: string | null, } | { "kind": "add", name: string, address: string,
 /**
  * `sha256:<hex>` of the machine's TLS leaf.
  */

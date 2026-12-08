@@ -1556,6 +1556,10 @@ pub struct MachineStatus {
     /// The PyTorch its packages use; empty from an older machine (`v1::StatusFrame::torch`).
     #[serde(default)]
     pub torch: String,
+    /// Native executor backend advertised by this machine (`"strassen"` on zero-Python Strassen
+    /// pods); empty from older machines or default Python/auto machines.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub executor_backend: String,
     pub started_at_ms: i64,
     /// When a rental releases itself, or this computer's machine exits, if it stays idle; none
     /// while it works or is kept up.
@@ -2280,6 +2284,9 @@ pub enum NewMachine {
         /// An OpenSSH public key root logs in with (`cozy machine ssh`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ssh_key: Option<String>,
+        /// Optional worker image override (e.g. `"strassen-cu132-linux-x86"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<String>,
     },
     Add {
         name: String,
@@ -2800,5 +2807,65 @@ pub fn fidelity(term: &str) -> Result<String, String> {
     match term.rsplit_once('=') {
         Some((asset, "auto" | "low" | "medium" | "high")) if !asset.is_empty() => Ok(term.into()),
         _ => Err("use LABEL-OR-INDEX=auto|low|medium|high".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_machine_rent_image_serde_is_wire_backward_compatible() {
+        // Legacy client payload without `image` deserializes cleanly as `image: None`.
+        let legacy = serde_json::json!({
+            "kind": "rent",
+            "sku": "rtx-5090"
+        });
+        let parsed: NewMachine = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            parsed,
+            NewMachine::Rent {
+                sku: "rtx-5090".into(),
+                hub: String::new(),
+                gpus: None,
+                disk_gb: None,
+                provider: None,
+                agreed: None,
+                ssh_key: None,
+                image: None,
+            }
+        );
+        // When `image` is `None`, it is omitted on the wire.
+        let wire_none = serde_json::to_value(&parsed).unwrap();
+        assert!(wire_none.get("image").is_none());
+
+        // When `image` is `Some`, it serializes and round-trips faithfully.
+        let with_image = NewMachine::Rent {
+            sku: "rtx-5090".into(),
+            hub: String::new(),
+            gpus: Some(1),
+            disk_gb: None,
+            provider: None,
+            agreed: None,
+            ssh_key: None,
+            image: Some("strassen-cu132-linux-x86".into()),
+        };
+        let wire_some = serde_json::to_value(&with_image).unwrap();
+        assert_eq!(wire_some["image"], "strassen-cu132-linux-x86");
+        let roundtrip: NewMachine = serde_json::from_value(wire_some).unwrap();
+        assert_eq!(roundtrip, with_image);
+    }
+
+    #[test]
+    fn machine_status_executor_backend_serde_is_wire_backward_compatible() {
+        let mut status = MachineStatus::default();
+        let wire_empty = serde_json::to_value(&status).unwrap();
+        assert!(wire_empty.get("executor_backend").is_none());
+
+        status.executor_backend = "strassen".into();
+        let wire_strassen = serde_json::to_value(&status).unwrap();
+        assert_eq!(wire_strassen["executor_backend"], "strassen");
+        let parsed: MachineStatus = serde_json::from_value(wire_strassen).unwrap();
+        assert_eq!(parsed.executor_backend, "strassen");
     }
 }

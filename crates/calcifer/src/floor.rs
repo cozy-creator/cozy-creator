@@ -342,7 +342,8 @@ impl Machines {
         if prerelease::dev(&upgrade.to) {
             let sums = self.rc.now().await?;
             let local = self.named(name).ok().flatten().is_some_and(|row| row.kind == MachineKind::Local);
-            for (member, version) in sums.behind(&frame.platform, [frame.runtime.as_str(), frame.tensorfs.as_str(), frame.version.as_str()], local) {
+            let strassen = frame.executor_backend == "strassen";
+            for (member, version) in sums.behind(&frame.platform, [frame.runtime.as_str(), frame.tensorfs.as_str(), frame.version.as_str()], local, strassen) {
                 match member {
                     "tensorfs" => ask.tensorfs = Some(Component::Version(version)),
                     "engine" => ask.engine = Some(Component::Version(version)),

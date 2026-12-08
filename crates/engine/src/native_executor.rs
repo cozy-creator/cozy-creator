@@ -37,12 +37,23 @@ pub(crate) const RUNTIME_BIN_NAME: &str = "cozy-runtime.exe";
 #[cfg(not(windows))]
 pub(crate) const RUNTIME_BIN_NAME: &str = "cozy-runtime";
 
-/// Binary filename for `cozy-llm` on the current target OS.
+/// Primary binary filename for the native libllama executor (`cozy-llama`) on the current target OS.
 #[cfg(windows)]
-pub(crate) const LLM_BIN_NAME: &str = "cozy-llm.exe";
-/// Binary filename for `cozy-llm` on the current target OS.
+pub(crate) const LLM_BIN_NAME: &str = "cozy-llama.exe";
+/// Primary binary filename for the native libllama executor (`cozy-llama`) on the current target OS.
 #[cfg(not(windows))]
-pub(crate) const LLM_BIN_NAME: &str = "cozy-llm";
+pub(crate) const LLM_BIN_NAME: &str = "cozy-llama";
+
+/// Compatibility alias binary filename (`cozy-llm`) on the current target OS.
+#[cfg(windows)]
+pub(crate) const LLM_COMPAT_BIN_NAME: &str = "cozy-llm.exe";
+/// Compatibility alias binary filename (`cozy-llm`) on the current target OS.
+#[cfg(not(windows))]
+pub(crate) const LLM_COMPAT_BIN_NAME: &str = "cozy-llm";
+
+/// Ordered candidate binary filenames for [`NativeFamily::Llm`] (`cozy-llama` preferred,
+/// `cozy-llm` compatibility alias fallback).
+pub(crate) const LLM_BIN_CANDIDATES: &[&str] = &[LLM_BIN_NAME, LLM_COMPAT_BIN_NAME];
 
 /// Configured executor backend dispatch mode (`COZY_EXECUTOR_BACKEND`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -173,11 +184,11 @@ impl NativeDiscovery {
             RUNTIME_BIN_NAME,
             ENV_RUNTIME_BIN,
         );
-        let llm_bin = locate_binary(
+        let llm_bin = locate_binary_candidates(
             env::var(ENV_LLM_BIN),
             exe_dir.as_deref(),
             home_dir.as_deref(),
-            LLM_BIN_NAME,
+            LLM_BIN_CANDIDATES,
             ENV_LLM_BIN,
         );
 
@@ -310,6 +321,34 @@ pub(crate) fn parse_strassen_only_env(raw: Result<String, VarError>) -> Result<b
     }
 }
 
+/// Whether `COZY_STRASSEN_ONLY` is enabled in the current process environment.
+pub(crate) fn is_strassen_only() -> Result<bool, NativeRefusal> {
+    parse_strassen_only_env(env::var(ENV_STRASSEN_ONLY))
+}
+
+/// Advertised `StatusFrame::executor_backend` value derived from parsed native executor settings.
+///
+/// Returns `"strassen"` when `COZY_STRASSEN_ONLY=1` (or truthy) or `COZY_EXECUTOR_BACKEND=strassen`,
+/// and `""` otherwise so non-Strassen machines omit the field on the wire.
+pub(crate) fn status_executor_backend_from(
+    strassen_only: Result<bool, NativeRefusal>,
+    backend: Result<ExecutorBackend, NativeRefusal>,
+) -> &'static str {
+    if strassen_only.unwrap_or(false) || matches!(backend, Ok(ExecutorBackend::Strassen)) {
+        "strassen"
+    } else {
+        ""
+    }
+}
+
+/// Advertised `StatusFrame::executor_backend` value read from the current process environment.
+pub(crate) fn status_executor_backend() -> &'static str {
+    status_executor_backend_from(
+        parse_strassen_only_env(env::var(ENV_STRASSEN_ONLY)),
+        parse_backend_env(env::var(ENV_BACKEND)),
+    )
+}
+
 /// Classify a package name (`org/name` or bare `name`) into a natively supported Rust executor family.
 ///
 /// Uses strict separator-bounded matching and excludes utility suffixes (`-tools`, `-utils`) so
@@ -415,6 +454,25 @@ pub(crate) fn locate_binary(
     bin_name: &str,
     override_env: &str,
 ) -> Result<Option<PathBuf>, NativeRefusal> {
+    locate_binary_candidates(
+        override_env_val,
+        exe_dir,
+        home_dir,
+        &[bin_name],
+        override_env,
+    )
+}
+
+/// Locate and canonicalize the first matching native executor binary among `bin_names` in priority
+/// order (explicit override env var, sibling of current executable checking `bin_names` in order,
+/// then `~/.cozy/bin/` checking `bin_names` in order).
+pub(crate) fn locate_binary_candidates(
+    override_env_val: Result<String, VarError>,
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    bin_names: &[&str],
+    override_env: &str,
+) -> Result<Option<PathBuf>, NativeRefusal> {
     match override_env_val {
         Err(VarError::NotUnicode(_)) => {
             return Err(NativeRefusal {
@@ -469,19 +527,24 @@ pub(crate) fn locate_binary(
     }
 
     if let Some(dir) = exe_dir {
-        let sibling = dir.join(bin_name);
-        if is_executable_file(&sibling) {
-            if let Ok(canonical) = fs::canonicalize(&sibling) {
-                return Ok(Some(canonical));
+        for &bin_name in bin_names {
+            let sibling = dir.join(bin_name);
+            if is_executable_file(&sibling) {
+                if let Ok(canonical) = fs::canonicalize(&sibling) {
+                    return Ok(Some(canonical));
+                }
             }
         }
     }
 
     if let Some(home) = home_dir {
-        let installed = home.join(".cozy").join("bin").join(bin_name);
-        if is_executable_file(&installed) {
-            if let Ok(canonical) = fs::canonicalize(&installed) {
-                return Ok(Some(canonical));
+        let bin_dir = home.join(".cozy").join("bin");
+        for &bin_name in bin_names {
+            let installed = bin_dir.join(bin_name);
+            if is_executable_file(&installed) {
+                if let Ok(canonical) = fs::canonicalize(&installed) {
+                    return Ok(Some(canonical));
+                }
             }
         }
     }
@@ -841,6 +904,118 @@ mod tests {
                 "native_executor_config_invalid"
             );
         }
+    }
+
+    #[test]
+    fn llm_binary_discovery_prefers_cozy_llama_and_falls_back_to_cozy_llm() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe_dir = dir.path().join("exe");
+        let home_dir = dir.path().join("home");
+        let exe_llama = exe_dir.join(LLM_BIN_NAME);
+        let exe_llm = exe_dir.join(LLM_COMPAT_BIN_NAME);
+        let home_llama = home_dir.join(".cozy").join("bin").join(LLM_BIN_NAME);
+        let home_llm = home_dir.join(".cozy").join("bin").join(LLM_COMPAT_BIN_NAME);
+
+        // 1. Neither installed -> None.
+        assert_eq!(
+            locate_binary_candidates(
+                Err(VarError::NotPresent),
+                Some(&exe_dir),
+                Some(&home_dir),
+                LLM_BIN_CANDIDATES,
+                ENV_LLM_BIN
+            )
+            .unwrap(),
+            None
+        );
+
+        // 2. Only compat alias `cozy-llm` in ~/.cozy/bin -> falls back to `cozy-llm`.
+        make_fake_exec(&home_llm);
+        let home_llm_canon = fs::canonicalize(&home_llm).unwrap();
+        assert_eq!(
+            locate_binary_candidates(
+                Err(VarError::NotPresent),
+                Some(&exe_dir),
+                Some(&home_dir),
+                LLM_BIN_CANDIDATES,
+                ENV_LLM_BIN
+            )
+            .unwrap(),
+            Some(home_llm_canon)
+        );
+
+        // 3. Adding primary `cozy-llama` in ~/.cozy/bin wins over compat alias `cozy-llm`.
+        make_fake_exec(&home_llama);
+        let home_llama_canon = fs::canonicalize(&home_llama).unwrap();
+        assert_eq!(
+            locate_binary_candidates(
+                Err(VarError::NotPresent),
+                Some(&exe_dir),
+                Some(&home_dir),
+                LLM_BIN_CANDIDATES,
+                ENV_LLM_BIN
+            )
+            .unwrap(),
+            Some(home_llama_canon)
+        );
+
+        // 4. Sibling `cozy-llm` in exe_dir falls back cleanly when `cozy-llama` is absent there.
+        make_fake_exec(&exe_llm);
+        let exe_llm_canon = fs::canonicalize(&exe_llm).unwrap();
+        assert_eq!(
+            locate_binary_candidates(
+                Err(VarError::NotPresent),
+                Some(&exe_dir),
+                Some(&home_dir),
+                LLM_BIN_CANDIDATES,
+                ENV_LLM_BIN
+            )
+            .unwrap(),
+            Some(exe_llm_canon)
+        );
+
+        // 5. Sibling `cozy-llama` in exe_dir takes precedence over sibling `cozy-llm`.
+        make_fake_exec(&exe_llama);
+        let exe_llama_canon = fs::canonicalize(&exe_llama).unwrap();
+        assert_eq!(
+            locate_binary_candidates(
+                Err(VarError::NotPresent),
+                Some(&exe_dir),
+                Some(&home_dir),
+                LLM_BIN_CANDIDATES,
+                ENV_LLM_BIN
+            )
+            .unwrap(),
+            Some(exe_llama_canon)
+        );
+    }
+
+    #[test]
+    fn status_executor_backend_reports_strassen_for_strassen_only_or_strassen_backend() {
+        assert_eq!(
+            status_executor_backend_from(Ok(false), Ok(ExecutorBackend::Auto)),
+            ""
+        );
+        assert_eq!(
+            status_executor_backend_from(Ok(false), Ok(ExecutorBackend::Python)),
+            ""
+        );
+        assert_eq!(
+            status_executor_backend_from(Ok(false), Ok(ExecutorBackend::Strassen)),
+            "strassen"
+        );
+        assert_eq!(
+            status_executor_backend_from(Ok(true), Ok(ExecutorBackend::Auto)),
+            "strassen"
+        );
+        assert_eq!(
+            status_executor_backend_from(Ok(true), Ok(ExecutorBackend::Strassen)),
+            "strassen"
+        );
+        assert_eq!(
+            status_executor_backend_from(Ok(true), Ok(ExecutorBackend::Python)),
+            "strassen"
+        );
     }
 
     #[test]

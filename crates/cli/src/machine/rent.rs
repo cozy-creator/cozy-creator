@@ -30,11 +30,22 @@ pub(crate) struct Rent {
     /// Choose the GPU provider.
     #[arg(long, requires = "sku", value_parser = ["runpod", "vast"])]
     provider: Option<String>,
+    /// Worker container image override (e.g. `strassen-cu132-linux-x86`).
+    #[arg(long, requires = "sku", value_name = "IMAGE")]
+    image: Option<String>,
 }
 
 pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
     let hub = ctx.hub();
     let provider = rent.provider.clone();
+    let image = rent
+        .image
+        .clone()
+        .or_else(|| std::env::var("COZY_RENTAL_IMAGE").ok())
+        .and_then(|value| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
     let Some(sku) = rent.sku else {
         return catalog(ctx, hub).await;
     };
@@ -50,6 +61,7 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
         provider: provider.clone(),
         agreed,
         ssh_key: ssh_key.clone(),
+        image: image.clone(),
     };
     let calcifer = ctx.calcifer().await?;
     // The Hub's price for exactly this order, agreed before it is placed or resumed. Calcifer
@@ -509,4 +521,35 @@ async fn catalog(ctx: &Context, hub: &Origin) -> Result<ExitCode, Error> {
         true => output::say(ctx, "No machine is for rent on this Hub right now."),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        rent: Rent,
+    }
+
+    #[test]
+    fn rent_cli_parses_optional_image_flag() {
+        let without = TestCli::try_parse_from(["rent", "rtx-5090"]).unwrap();
+        assert_eq!(without.rent.sku.as_deref(), Some("rtx-5090"));
+        assert_eq!(without.rent.image, None);
+
+        let with_image =
+            TestCli::try_parse_from(["rent", "rtx-5090", "--image", "strassen-cu132-linux-x86"])
+                .unwrap();
+        assert_eq!(with_image.rent.sku.as_deref(), Some("rtx-5090"));
+        assert_eq!(
+            with_image.rent.image.as_deref(),
+            Some("strassen-cu132-linux-x86")
+        );
+
+        // `--image` requires `sku`, matching `--gpus` / `--disk-gb` / `--provider`.
+        assert!(TestCli::try_parse_from(["rent", "--image", "strassen-cu132-linux-x86"]).is_err());
+    }
 }
