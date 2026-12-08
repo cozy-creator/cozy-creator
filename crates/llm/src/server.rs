@@ -36,13 +36,15 @@ use crate::engine::{
     HiddenStateOutput,
 };
 use crate::engine::{
-    parse_first_device, peak_host_rss_bytes, resolve_safe_spool_path, write_file_no_symlink,
-    EngineConfig, HiddenStateDtype, HiddenStateSpec, HiddenStateSpoolFormat, HiddenStateTarget,
+    gemma4_all_layer_targets, parse_first_device, peak_host_rss_bytes, resolve_safe_spool_path,
+    write_file_no_symlink, EngineConfig, HiddenStateDtype, HiddenStatePacking, HiddenStateSpec,
+    HiddenStateSpoolFormat, HiddenStateTarget, RightPadConfig, LTX2_DEFAULT_NORM_EPS,
+    LTX2_DEFAULT_NORM_SCALE_FACTOR,
 };
 #[cfg(feature = "llama")]
 use crate::engine::live::LlamaEngine;
 use crate::ffi::MemoryBreakdown;
-use crate::loader::{open_checkpoint_by_id, GgufMetadataPlan};
+use crate::loader::{open_checkpoint_by_id, GgufMetadataPlan, LoadPlanOptions};
 use crate::vision::MultimodalPayload;
 
 pub use executor_api::{MAX_FRAME, SEALED_ENV_NAMES, read_frame, write_frame};
@@ -54,6 +56,13 @@ pub struct GenerationRequest {
     pub max_tokens: u32,
     pub temperature: f32,
     pub top_p: f32,
+    /// Optional top-k sampling cutoff (e.g. `Some(20)` for `qwen-image-2` PE-T2I/I2I).
+    #[serde(default)]
+    pub top_k: Option<i32>,
+    /// Optional presence penalty wired into `llama_sampler_init_penalties` (e.g. `Some(1.5)` for
+    /// `flux.3-klein` t2i upsampler and `qwen-image-2` PE-T2I).
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
     pub seed: u32,
     pub stop: Vec<String>,
     /// Optional `libmtmd` multimodal image/video conditioning payload (`ask`/`write`/`caption`).
@@ -144,7 +153,14 @@ impl HiddenStateRequest {
             }
         }
 
-        let targets = if layer_indices.is_empty() {
+        let targets = if let Some(n_val) = obj.get("gemma4_all_layers").filter(|v| !v.is_null()) {
+            let n = n_val
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| "gemma4_all_layers must be a positive integer".to_owned())?;
+            gemma4_all_layer_targets(n)
+        } else if layer_indices.is_empty() {
             vec![HiddenStateTarget::FinalNorm]
         } else {
             layer_indices
@@ -197,6 +213,113 @@ impl HiddenStateRequest {
                     .to_owned(),
             ),
         };
+        let max_layer = match obj.get("max_layer").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "max_layer must be a positive integer".to_owned())?,
+            ),
+        };
+        let right_pad = match obj.get("pad_multiple").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let pad_multiple = v
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "pad_multiple must be a positive integer".to_owned())?;
+                let max_length = match obj.get("max_length").filter(|v| !v.is_null()) {
+                    None => 4096usize,
+                    Some(mv) => mv
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| "max_length must be a positive integer".to_owned())?,
+                };
+                let pad_position_id = match obj.get("pad_position_id").filter(|v| !v.is_null()) {
+                    None => 1i32,
+                    Some(pv) => pv
+                        .as_i64()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .ok_or_else(|| "pad_position_id must be a 32-bit integer".to_owned())?,
+                };
+                let pad_token_id = match obj.get("pad_token_id").filter(|v| !v.is_null()) {
+                    None => None,
+                    Some(tv) => Some(
+                        tv.as_i64()
+                            .and_then(|n| i32::try_from(n).ok())
+                            .ok_or_else(|| "pad_token_id must be a 32-bit integer".to_owned())?,
+                    ),
+                };
+                Some(RightPadConfig {
+                    pad_multiple,
+                    max_length,
+                    pad_position_id,
+                    pad_token_id,
+                })
+            }
+        };
+        let position_ids = match obj.get("position_ids").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let arr = v
+                    .as_array()
+                    .ok_or_else(|| "position_ids must be an array of 32-bit integers".to_owned())?;
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let pos = item
+                        .as_i64()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .ok_or_else(|| "position_ids entries must be 32-bit integers".to_owned())?;
+                    out.push(pos);
+                }
+                Some(out)
+            }
+        };
+        let drop_idx = match obj.get("drop_idx").filter(|v| !v.is_null()) {
+            None => 0usize,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| "drop_idx must be a non-negative integer".to_owned())?,
+        };
+        let return_image_pad_mask = obj
+            .get("return_image_pad_mask")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let packing = match obj.get("packing").filter(|v| !v.is_null()) {
+            None => HiddenStatePacking::Default,
+            Some(Value::String(s)) => match s.as_str() {
+                "default" => HiddenStatePacking::Default,
+                "gemma_ltx2_normalized" => {
+                    let scale_factor = match obj.get("scale_factor").filter(|v| !v.is_null()) {
+                        None => LTX2_DEFAULT_NORM_SCALE_FACTOR,
+                        Some(sv) => sv
+                            .as_f64()
+                            .ok_or_else(|| "scale_factor must be a number".to_owned())?
+                            as f32,
+                    };
+                    let eps = match obj.get("eps").filter(|v| !v.is_null()) {
+                        None => LTX2_DEFAULT_NORM_EPS,
+                        Some(ev) => ev
+                            .as_f64()
+                            .ok_or_else(|| "eps must be a number".to_owned())?
+                            as f32,
+                    };
+                    HiddenStatePacking::GemmaLtx2Normalized { scale_factor, eps }
+                }
+                "gemma_interleaved" => HiddenStatePacking::GemmaInterleaved,
+                other => {
+                    return Err(format!(
+                        "unsupported packing `{other}` (expected `default`, `gemma_ltx2_normalized`, or `gemma_interleaved`)"
+                    ));
+                }
+            },
+            Some(v) => serde_json::from_value::<HiddenStatePacking>(v.clone())
+                .map_err(|e| format!("invalid `packing` specification: {e}"))?,
+        };
 
         let spec = HiddenStateSpec {
             targets,
@@ -206,10 +329,15 @@ impl HiddenStateRequest {
             parse_special,
             format,
             output_filename,
+            max_layer,
+            right_pad,
+            position_ids,
+            drop_idx,
+            return_image_pad_mask,
+            packing,
         };
-        // Validate filename and target uniqueness eagerly during PrepareRequest.
-        spec.resolved_filename().map_err(|e| e.to_string())?;
-        crate::engine::HiddenStateCaptureState::new(&spec.targets).map_err(|e| e.to_string())?;
+        // Validate filename, target uniqueness, max_layer, right_pad, and packing eagerly.
+        spec.validate().map_err(|e| e.to_string())?;
 
         let multimodal = MultimodalPayload::from_json_object(obj)?;
         Ok(Self {
@@ -267,6 +395,30 @@ impl GenerationRequest {
                 p
             }
         };
+        let top_k = match obj.get("top_k") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let k = v
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .filter(|&n| n >= 0)
+                    .ok_or_else(|| "top_k must be a non-negative 32-bit integer".to_owned())?;
+                Some(k)
+            }
+        };
+        let presence_penalty = match obj.get("presence_penalty") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let p = v
+                    .as_f64()
+                    .ok_or_else(|| "presence_penalty must be a number".to_owned())?
+                    as f32;
+                if !p.is_finite() {
+                    return Err("presence_penalty must be finite".into());
+                }
+                Some(p)
+            }
+        };
         let seed = match obj.get("seed") {
             None | Some(Value::Null) => 0,
             Some(v) => v
@@ -295,6 +447,8 @@ impl GenerationRequest {
             max_tokens,
             temperature,
             top_p,
+            top_k,
+            presence_penalty,
             seed,
             stop,
             multimodal,
@@ -813,8 +967,16 @@ impl ExecutorServer {
         };
 
         let component = binding.components.first().map(String::as_str);
+        let plan_opts = LoadPlanOptions {
+            max_layer: self.engine_config.max_layer,
+            skip_lm_head: self.engine_config.skip_lm_head,
+        };
         let t_plan = Instant::now();
-        let plan = match GgufMetadataPlan::from_checkpoint(&checkpoint, component) {
+        let plan = match GgufMetadataPlan::from_checkpoint_with_options(
+            &checkpoint,
+            component,
+            &plan_opts,
+        ) {
             Ok(p) => p,
             Err(err) => return refusal("load", "metadata_plan_failed", err.to_string()),
         };
@@ -907,14 +1069,23 @@ impl ExecutorServer {
                             .multimodal
                             .as_ref()
                             .map_or(0, MultimodalPayload::raw_visual_count);
-                        json!({
+                        let mut feat = json!({
                             "mode": "generate",
                             "max_tokens": gen_req.max_tokens,
                             "temperature": gen_req.temperature,
                             "top_p": gen_req.top_p,
                             "prompt_chars": gen_req.prompt.len(),
                             "visual_inputs": visual_count,
-                        })
+                        });
+                        if let Some(map) = feat.as_object_mut() {
+                            if let Some(k) = gen_req.top_k {
+                                map.insert("top_k".into(), json!(k));
+                            }
+                            if let Some(p) = gen_req.presence_penalty {
+                                map.insert("presence_penalty".into(), json!(p));
+                            }
+                        }
+                        feat
                     }
                     PreparedRequest::EncodeHiddenStates(hs_req) => {
                         let visual_count = hs_req
@@ -1238,7 +1409,7 @@ impl ExecutorServer {
             }
         };
 
-        let doc = json!({
+        let mut doc = json!({
             "mode": "encode_hidden_states",
             "shape": [output.shape[0], output.shape[1]],
             "dtype": output.dtype.as_str(),
@@ -1261,6 +1432,14 @@ impl ExecutorServer {
                 "encode_ms": output.stats.encode_ms,
             },
         });
+        if let Some(map) = doc.as_object_mut() {
+            if let Some(ref mask) = output.attention_mask {
+                map.insert("attention_mask".into(), json!(mask));
+            }
+            if let Some(ref imask) = output.image_pad_mask {
+                map.insert("image_pad_mask".into(), json!(imask));
+            }
+        }
         let (digest, length) = write_result_document(&invoke.spool, &doc)?;
 
         let outputs = vec![Output {
@@ -2577,5 +2756,105 @@ mod tests {
 
         drop(client);
         server_thread.join().expect("server exited cleanly");
+    }
+
+    #[test]
+    fn prepare_request_parses_presence_penalty_top_k_max_layer_padding_drop_idx_and_gemma4() {
+        // 1. GenerationRequest with presence_penalty=1.5 + top_k=20 (Qwen-Image-2 PE-T2I / Klein upsampler).
+        let gen_req = GenerationRequest::from_payload(&json!({
+            "prompt": "Rewrite this prompt.",
+            "max_tokens": 512,
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "top_k": 20,
+            "presence_penalty": 1.5,
+            "seed": 7,
+        }))
+        .expect("parse gen req");
+        assert_eq!(gen_req.top_k, Some(20));
+        assert_eq!(gen_req.presence_penalty, Some(1.5));
+
+        // Reject invalid top_k and non-numeric presence_penalty.
+        assert!(GenerationRequest::from_payload(&json!({
+            "prompt": "hi",
+            "top_k": -1,
+        }))
+        .is_err());
+        assert!(GenerationRequest::from_payload(&json!({
+            "prompt": "hi",
+            "presence_penalty": "high",
+        }))
+        .is_err());
+
+        // 2. HiddenStateRequest for flux.3-klein (pad_multiple=80, max_length=4096, pad_position_id=1, max_layer=32).
+        let klein_hs = HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "a red fox",
+            "layers": [3, 7, 11, 15, 19, 23, 27, 31],
+            "max_layer": 32,
+            "pad_multiple": 80,
+            "max_length": 4096,
+            "pad_position_id": 1,
+        }))
+        .expect("parse klein hs");
+        assert_eq!(klein_hs.spec.max_layer, Some(32));
+        assert_eq!(klein_hs.spec.right_pad, Some(RightPadConfig::flux3_klein()));
+
+        // Reject layer >= max_layer and mutually exclusive pad_multiple + position_ids.
+        assert!(HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "hi",
+            "layers": [32],
+            "max_layer": 32,
+        }))
+        .is_err());
+        assert!(HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "hi",
+            "pad_multiple": 80,
+            "position_ids": [0, 1],
+        }))
+        .is_err());
+
+        // 3. HiddenStateRequest for Qwen-Image-2 (`drop_idx` + `return_image_pad_mask`).
+        let qi2_hs = HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "Describe the image.",
+            "layer_idx": 35,
+            "drop_idx": 34,
+            "return_image_pad_mask": true,
+        }))
+        .expect("parse qi2 hs");
+        assert_eq!(qi2_hs.spec.drop_idx, 34);
+        assert!(qi2_hs.spec.return_image_pad_mask);
+
+        // 4. HiddenStateRequest for Gemma 4 12B (`gemma4_all_layers=48` + `gemma_ltx2_normalized`).
+        let g4_hs = HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "A serene mountain lake at dawn.",
+            "gemma4_all_layers": 48,
+            "packing": "gemma_ltx2_normalized",
+            "scale_factor": 8.0,
+            "eps": 1e-6,
+        }))
+        .expect("parse gemma4 hs");
+        assert_eq!(g4_hs.spec.targets.len(), 49);
+        assert_eq!(g4_hs.spec.targets[0], HiddenStateTarget::InputEmbeddings);
+        assert_eq!(g4_hs.spec.targets[48], HiddenStateTarget::LayerOut(47));
+        assert_eq!(
+            g4_hs.spec.packing,
+            HiddenStatePacking::GemmaLtx2Normalized {
+                scale_factor: 8.0,
+                eps: 1e-6,
+            }
+        );
+
+        // 5. Security invariant: untrusted `mmproj_path` in invoke payload stays refused.
+        assert!(HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "hi",
+            "mmproj_path": "/etc/passwd",
+        }))
+        .is_err());
     }
 }

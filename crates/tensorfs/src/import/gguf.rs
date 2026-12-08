@@ -14,10 +14,9 @@
 //! - The KV and the tensor table become `<file>.json` beside where the GGUF was; `export::gguf`
 //!   rebuilds the file from it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
-use std::sync::OnceLock;
 
 use platform::durable::FileAt;
 use serde::{Deserialize, Serialize};
@@ -26,6 +25,7 @@ use serde_json::Value as Json;
 use crate::err::{refuse, Code, Result};
 use crate::format::decode::ggml::{blocks_shape, Type};
 use crate::format::{Dtype, Encoding};
+use crate::gguf_names;
 
 /// The dtype of an unblocked ggml type, stored as a plain tensor.
 pub(crate) fn plain(ty: Type) -> Option<Dtype> {
@@ -503,43 +503,6 @@ pub(crate) struct Row {
     pub permute: Option<u64>,
 }
 
-// ------------------------------------------------------------------------------ name maps
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Arch {
-    /// The Transformers class, and the one when the file holds expert stacks: for people.
-    #[serde(rename = "class")]
-    _class: String,
-    #[serde(default, rename = "class_experts")]
-    _class_experts: Option<String>,
-    /// GGUF base name (`blk.{bid}.attn_q`) → upstream name; `{xid}` splits an expert stack.
-    tensors: BTreeMap<String, String>,
-    /// Tensors only llama.cpp has, kept under their GGUF names.
-    #[serde(default)]
-    llama_cpp_only: Vec<String>,
-    /// Rows llama's converter permuted, and the KV (under the arch) naming their head count.
-    #[serde(default)]
-    permute: BTreeMap<String, String>,
-}
-
-fn arches() -> &'static HashMap<String, Arch> {
-    static ARCHES: OnceLock<HashMap<String, Arch>> = OnceLock::new();
-    ARCHES.get_or_init(|| {
-        serde_json::from_str(include_str!("gguf_names.json")).expect("the name maps parse")
-    })
-}
-
-/// `blk.12.attn_q` → (`blk.{bid}.attn_q`, `12`).
-fn template(base: &str) -> (String, Option<&str>) {
-    match base.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
-        Some((n, rest)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
-            (format!("blk.{{bid}}.{rest}"), Some(n))
-        }
-        _ => (base.to_owned(), None),
-    }
-}
-
 // ------------------------------------------------------------------------------ the plan
 
 /// One part's bytes: absolute ranges of the file, concatenated.
@@ -619,7 +582,7 @@ pub(crate) fn permuted(rows: u64, heads: u64, upstream: u64) -> u64 {
 /// and folded.
 pub(crate) fn plan(g: &Gguf, component: &str) -> Result<Planned> {
     let arch_name = g.get("general.architecture").and_then(Json::as_str);
-    let arch = arch_name.and_then(|a| arches().get(a).map(|m| (a, m)));
+    let arch = arch_name.and_then(|a| gguf_names::arch(a).map(|m| (a, m)));
     let by_name: HashMap<&str, &Info> = g.tensors.iter().map(|t| (t.name.as_str(), t)).collect();
     // ggml's nvfp4 keeps ModelOpt's per-tensor scales beside the weight.
     let mut folded: HashMap<&str, Vec<(&'static str, &Info)>> = HashMap::new();
@@ -650,20 +613,14 @@ pub(crate) fn plan(g: &Gguf, component: &str) -> Result<Planned> {
             continue;
         }
         let shape = logical(g, t)?;
-        let (base, suffix) = t.name.rsplit_once('.').unwrap_or((&t.name, ""));
-        let (tmpl, bid) = template(base);
         let mut key = t.name.clone();
         let mut experts = None;
         let mut heads = None;
-        if let Some((a, m)) = arch {
-            match m.tensors.get(&tmpl) {
-                Some(up) => {
-                    let up = up.replace("{bid}", bid.unwrap_or(""));
-                    key = match suffix {
-                        "" => up.clone(),
-                        s => format!("{up}.{s}"),
-                    };
-                    if up.contains("{xid}") {
+        if let Some((a, _)) = arch {
+            match gguf_names::map_gguf_to_upstream(a, &t.name) {
+                Some(mapped) => {
+                    key = mapped.upstream;
+                    if mapped.is_expert_stack {
                         match shape.as_slice() {
                             [e, _, _] => experts = Some(*e),
                             _ => {
@@ -674,11 +631,11 @@ pub(crate) fn plan(g: &Gguf, component: &str) -> Result<Planned> {
                             }
                         }
                     }
-                    if let Some(kv) = m.permute.get(&tmpl) {
+                    if let Some(kv) = mapped.permute_kv {
                         heads = Some(head_count(g, a, kv)?);
                     }
                 }
-                None => normalized &= m.llama_cpp_only.contains(&tmpl),
+                None => normalized &= gguf_names::is_llama_cpp_only(a, &t.name),
             }
         } else {
             normalized = false;
@@ -959,5 +916,183 @@ mod tests {
         let src = SparseAt { total: dup.len() as u64, prefix: dup };
         let err = read(&src).unwrap_err();
         assert_eq!(err.code, Code::DUPLICATE_KEY, "{err}");
+    }
+
+    fn synthetic_gguf(kv: Vec<super::Kv>, specs: &[(&str, Vec<u64>)]) -> super::Gguf {
+        let f32_ty = Type::by_name("f32").unwrap();
+        let mut tensors = Vec::new();
+        let mut offset = 0u64;
+        for (name, ne) in specs {
+            let numel: u64 = ne.iter().product();
+            let nbytes = f32_ty.bytes(numel).unwrap();
+            tensors.push(super::Info {
+                name: (*name).to_owned(),
+                ne: ne.clone(),
+                ty: f32_ty,
+                offset,
+                nbytes,
+            });
+            offset = (offset + nbytes).next_multiple_of(32);
+        }
+        super::Gguf {
+            version: 3,
+            kv,
+            tensors,
+            data: 0,
+        }
+    }
+
+    #[test]
+    fn gguf_plan_normalizes_mistral3_qwen3vl_qwen35_and_gemma4() {
+        // 1. mistral3: language_model.* + Pixtral vision_tower.* + multi_modal_projector.* + Q/K permute.
+        let m3 = synthetic_gguf(
+            vec![
+                ("general.architecture".into(), "string".into(), "mistral3".into()),
+                ("mistral3.attention.head_count".into(), "u32".into(), 2u32.into()),
+                ("mistral3.attention.head_count_kv".into(), "u32".into(), 1u32.into()),
+            ],
+            &[
+                ("token_embd.weight", vec![4, 8]),
+                ("blk.0.attn_norm.weight", vec![4]),
+                ("blk.0.attn_q.weight", vec![4, 4]), // 4 rows = 2 heads * head_dim 2
+                ("blk.0.attn_k.weight", vec![4, 2]), // 2 rows = 1 head  * head_dim 2
+                ("blk.0.attn_v.weight", vec![4, 2]),
+                ("blk.0.attn_output.weight", vec![4, 4]),
+                ("blk.0.ffn_norm.weight", vec![4]),
+                ("blk.0.ffn_gate.weight", vec![4, 8]),
+                ("blk.0.ffn_up.weight", vec![4, 8]),
+                ("blk.0.ffn_down.weight", vec![8, 4]),
+                ("output_norm.weight", vec![4]),
+                ("output.weight", vec![4, 8]),
+                ("v.patch_embd.weight", vec![4, 4]),
+                ("v.pre_ln.weight", vec![4]),
+                ("v.blk.0.ln1.weight", vec![4]),
+                ("v.blk.0.attn_q.weight", vec![4, 4]),
+                ("v.blk.0.attn_out.weight", vec![4, 4]),
+                ("v.blk.0.ffn_gate.weight", vec![4, 8]),
+                ("mm.input_norm.weight", vec![4]),
+                ("mm.patch_merger.weight", vec![4, 4]),
+                ("mm.1.weight", vec![4, 4]),
+                ("mm.2.weight", vec![4, 4]),
+                ("v.token_embd.img_break", vec![4]),
+            ],
+        );
+        let p_m3 = super::plan(&m3, "text_encoder").expect("plan mistral3");
+        assert!(p_m3.normalized, "mistral3 tensors must all normalize");
+        assert_eq!(p_m3.arch.as_deref(), Some("mistral3"));
+        let m3_keys: Vec<&str> = p_m3.tensors.iter().map(|t| t.key.as_str()).collect();
+        assert!(m3_keys.contains(&"language_model.model.embed_tokens.weight"));
+        assert!(m3_keys.contains(&"language_model.lm_head.weight"));
+        assert!(m3_keys.contains(&"language_model.model.layers.0.self_attn.q_proj.weight"));
+        assert!(m3_keys.contains(&"vision_tower.patch_conv.weight"));
+        assert!(m3_keys.contains(&"vision_tower.transformer.layers.0.attention.q_proj.weight"));
+        assert!(m3_keys.contains(&"multi_modal_projector.patch_merger.merging_layer.weight"));
+        assert!(m3_keys.contains(&"multi_modal_projector.linear_1.weight"));
+        assert!(m3_keys.contains(&"multi_modal_projector.linear_2.weight"));
+        let q_row = p_m3.meta.tensors.iter().find(|r| r.name == "blk.0.attn_q.weight").unwrap();
+        assert_eq!(q_row.permute, Some(2));
+        let k_row = p_m3.meta.tensors.iter().find(|r| r.name == "blk.0.attn_k.weight").unwrap();
+        assert_eq!(k_row.permute, Some(1));
+
+        // 2. qwen3vl: model.language_model.* + model.visual.* + deepstack.
+        let q3vl = synthetic_gguf(
+            vec![("general.architecture".into(), "string".into(), "qwen3vl".into())],
+            &[
+                ("token_embd.weight", vec![4, 8]),
+                ("blk.0.attn_q.weight", vec![4, 4]),
+                ("blk.0.attn_q_norm.weight", vec![2]),
+                ("blk.0.attn_k_norm.weight", vec![2]),
+                ("output_norm.weight", vec![4]),
+                ("output.weight", vec![4, 8]),
+                ("v.patch_embd.weight", vec![4, 4]),
+                ("v.position_embd.weight", vec![4, 4]),
+                ("v.blk.0.attn_qkv.bias", vec![12]),
+                ("v.blk.0.ffn_up.weight", vec![4, 8]),
+                ("v.post_ln.weight", vec![4]),
+                ("mm.0.weight", vec![4, 4]),
+                ("mm.2.weight", vec![4, 4]),
+                ("v.deepstack.0.norm.weight", vec![4]),
+                ("v.deepstack.0.fc1.weight", vec![4, 4]),
+                ("v.deepstack.0.fc2.bias", vec![4]),
+            ],
+        );
+        let p_q3vl = super::plan(&q3vl, "text_encoder").expect("plan qwen3vl");
+        assert!(p_q3vl.normalized, "qwen3vl tensors must all normalize");
+        let q3vl_keys: Vec<&str> = p_q3vl.tensors.iter().map(|t| t.key.as_str()).collect();
+        assert!(q3vl_keys.contains(&"model.language_model.layers.0.self_attn.q_norm.weight"));
+        assert!(q3vl_keys.contains(&"model.visual.blocks.0.attn.qkv.bias"));
+        assert!(q3vl_keys.contains(&"model.visual.deepstack_merger_list.0.linear_fc2.bias"));
+
+        // 3. qwen35: hybrid Gated DeltaNet (including bare `ssm_a` and `ssm_dt.bias`) + full attn + vision.
+        let q35 = synthetic_gguf(
+            vec![("general.architecture".into(), "string".into(), "qwen35".into())],
+            &[
+                ("token_embd.weight", vec![4, 8]),
+                ("blk.0.attn_norm.weight", vec![4]),
+                ("blk.0.post_attention_norm.weight", vec![4]),
+                ("blk.0.attn_qkv.weight", vec![4, 12]),
+                ("blk.0.attn_gate.weight", vec![4, 4]),
+                ("blk.0.ssm_conv1d.weight", vec![4, 12]),
+                ("blk.0.ssm_dt.bias", vec![4]),
+                ("blk.0.ssm_a", vec![4]),
+                ("blk.0.ssm_beta.weight", vec![4, 4]),
+                ("blk.0.ssm_alpha.weight", vec![4, 4]),
+                ("blk.0.ssm_norm.weight", vec![4]),
+                ("blk.0.ssm_out.weight", vec![4, 4]),
+                ("blk.3.attn_q.weight", vec![4, 4]),
+                ("blk.3.attn_q_norm.weight", vec![2]),
+                ("blk.3.attn_k.weight", vec![4, 4]),
+                ("blk.3.attn_k_norm.weight", vec![2]),
+                ("blk.3.attn_v.weight", vec![4, 4]),
+                ("blk.3.attn_output.weight", vec![4, 4]),
+                ("blk.3.ffn_gate.weight", vec![4, 8]),
+                ("blk.3.ffn_up.weight", vec![4, 8]),
+                ("blk.3.ffn_down.weight", vec![8, 4]),
+                ("output_norm.weight", vec![4]),
+                ("output.weight", vec![4, 8]),
+                ("v.blk.0.attn_out.weight", vec![4, 4]),
+            ],
+        );
+        let p_q35 = super::plan(&q35, "text_encoder").expect("plan qwen35");
+        assert!(p_q35.normalized, "qwen35 tensors must all normalize");
+        let q35_keys: Vec<&str> = p_q35.tensors.iter().map(|t| t.key.as_str()).collect();
+        assert!(q35_keys.contains(&"model.language_model.layers.0.linear_attn.A_log"));
+        assert!(q35_keys.contains(&"model.language_model.layers.0.linear_attn.dt_bias"));
+        assert!(q35_keys.contains(&"model.language_model.layers.0.linear_attn.in_proj_qkv.weight"));
+        assert!(q35_keys.contains(&"model.language_model.layers.0.linear_attn.in_proj_z.weight"));
+        assert!(q35_keys.contains(&"model.language_model.layers.3.self_attn.q_norm.weight"));
+        assert!(q35_keys.contains(&"model.visual.blocks.0.attn.proj.weight"));
+
+        // 4. gemma4: 48-layer text backbone with pre/post norms + `layer_scalar`.
+        let g4 = synthetic_gguf(
+            vec![("general.architecture".into(), "string".into(), "gemma4".into())],
+            &[
+                ("token_embd.weight", vec![4, 8]),
+                ("blk.47.attn_norm.weight", vec![4]),
+                ("blk.47.attn_q.weight", vec![4, 4]),
+                ("blk.47.attn_q_norm.weight", vec![2]),
+                ("blk.47.attn_k.weight", vec![4, 4]),
+                ("blk.47.attn_k_norm.weight", vec![2]),
+                ("blk.47.attn_v.weight", vec![4, 4]),
+                ("blk.47.attn_output.weight", vec![4, 4]),
+                ("blk.47.post_attention_norm.weight", vec![4]),
+                ("blk.47.ffn_norm.weight", vec![4]),
+                ("blk.47.ffn_gate.weight", vec![4, 8]),
+                ("blk.47.ffn_up.weight", vec![4, 8]),
+                ("blk.47.ffn_down.weight", vec![8, 4]),
+                ("blk.47.post_ffw_norm.weight", vec![4]),
+                ("blk.47.layer_output_scale.weight", vec![1]),
+                ("blk.47.rope_freqs.weight", vec![2]),
+                ("output_norm.weight", vec![4]),
+            ],
+        );
+        let p_g4 = super::plan(&g4, "text_encoder").expect("plan gemma4");
+        assert!(p_g4.normalized, "gemma4 tensors must all normalize");
+        let g4_keys: Vec<&str> = p_g4.tensors.iter().map(|t| t.key.as_str()).collect();
+        assert!(g4_keys.contains(&"model.language_model.embed_tokens.weight"));
+        assert!(g4_keys.contains(&"model.language_model.layers.47.pre_feedforward_layernorm.weight"));
+        assert!(g4_keys.contains(&"model.language_model.layers.47.post_feedforward_layernorm.weight"));
+        assert!(g4_keys.contains(&"model.language_model.layers.47.layer_scalar"));
+        assert!(g4_keys.contains(&"model.language_model.norm.weight"));
     }
 }

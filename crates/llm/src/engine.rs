@@ -38,6 +38,14 @@ pub struct EngineConfig {
     /// Optional `mmproj` GGUF projector path for `libmtmd` multimodal vision conditioning.
     #[serde(default)]
     pub mmproj_path: Option<PathBuf>,
+    /// Optional 1-based transformer layer cap applied at model load time (prunes trailing
+    /// `blk.{i}.*` weights with `i >= max_layer` so they are never loaded or evaluated).
+    #[serde(default)]
+    pub max_layer: Option<usize>,
+    /// Omit `output.weight` / `output.bias` (`lm_head`) at model load time when loading strictly
+    /// for hidden-state extraction.
+    #[serde(default)]
+    pub skip_lm_head: bool,
 }
 
 impl Default for EngineConfig {
@@ -51,6 +59,8 @@ impl Default for EngineConfig {
             n_threads: 0,
             flash_attn: LlamaFlashAttnType::Auto,
             mmproj_path: None,
+            max_layer: None,
+            skip_lm_head: false,
         }
     }
 }
@@ -296,6 +306,511 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
+// --------------------------------------------------------------------------- thinking & JSON extraction
+
+/// Thought and answer components extracted from a reasoning-model response (`<think>...</think>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitThinking<'a> {
+    pub thought: &'a str,
+    pub answer: &'a str,
+}
+
+/// Split a reasoning decode (such as Qwen3.5-9B PE-T2I / PE-I2I) into its `<think>` trace and
+/// final answer.
+///
+/// Exact parity with `qwen-image-2/qwen_image_2/rewriter.py::split` (`pe_core.split_thinking`):
+/// - When `</think>` is present (including when the chat template already opened `<think>` in the
+///   prompt), everything before the first `</think>` (minus any leading `<think>`) is `thought`
+///   and everything after it is `answer`.
+/// - When `<think>` is present with no closing `</think>`, the token budget expired mid-thought
+///   and `answer` is empty.
+/// - Otherwise `thought` is empty and the trimmed input is `answer`.
+pub fn split_thinking(text: &str) -> SplitThinking<'_> {
+    if let Some((before, after)) = text.split_once("</think>") {
+        let thought = match before.split_once("<think>") {
+            Some((_, inner)) => inner.trim(),
+            None => before.trim(),
+        };
+        return SplitThinking {
+            thought,
+            answer: after.trim(),
+        };
+    }
+    if let Some((_, inner)) = text.split_once("<think>") {
+        return SplitThinking {
+            thought: inner.trim(),
+            answer: "",
+        };
+    }
+    SplitThinking {
+        thought: "",
+        answer: text.trim(),
+    }
+}
+
+/// Strip any `<think>...</think>` reasoning prefix and return the trimmed answer slice.
+pub fn strip_thinking(text: &str) -> &str {
+    split_thinking(text).answer
+}
+
+/// Extract every balanced top-level `{...}` span from `text`, ignoring braces inside JSON string
+/// literals (exact parity with `qwen-image-2/qwen_image_2/rewriter.py::_spans`).
+pub fn extract_balanced_json_objects(text: &str) -> Vec<&str> {
+    let mut spans = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (idx, ch) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => {
+                if depth == 0 {
+                    start = idx;
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    spans.push(&text[start..idx + ch.len_utf8()]);
+                }
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
+/// Strip `<think>...</think>` and parse the last valid balanced top-level JSON object in the
+/// answer.
+pub fn extract_last_json_object(text: &str) -> Option<serde_json::Value> {
+    let answer = strip_thinking(text);
+    for span in extract_balanced_json_objects(answer).into_iter().rev() {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(span)
+            && val.is_object()
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Strip `<think>...</think>` and return the last valid JSON object in the answer containing any
+/// of `required_any_keys` (e.g. `&["rewritten_prompt", "rewrited_prompt"]` for Qwen-Image-2).
+pub fn extract_json_object_with_key(
+    text: &str,
+    required_any_keys: &[&str],
+) -> Option<serde_json::Value> {
+    let answer = strip_thinking(text);
+    for span in extract_balanced_json_objects(answer).into_iter().rev() {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(span)
+            && let Some(obj) = val.as_object()
+            && required_any_keys.iter().any(|k| obj.contains_key(*k))
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+// --------------------------------------------------------------------------- sampler plan
+
+/// Ordered sampler step planned for `llama_sampler_chain_add` (pure-Rust testable without
+/// `libllama`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SamplerStep {
+    /// Repetition / frequency / presence penalty (`llama_sampler_init_penalties`).
+    Penalties {
+        n_vocab: i32,
+        penalty_last_n: i32,
+        penalty_repeat: f32,
+        penalty_freq: f32,
+        penalty_present: f32,
+    },
+    /// Top-K truncation (`llama_sampler_init_top_k`).
+    TopK(i32),
+    /// Nucleus sampling (`llama_sampler_init_top_p`).
+    TopP { p: f32, min_keep: usize },
+    /// Temperature scaling (`llama_sampler_init_temp`).
+    Temp(f32),
+    /// Categorical draw (`llama_sampler_init_dist`).
+    Dist { seed: u32 },
+    /// Deterministic argmax (`llama_sampler_init_greedy`).
+    Greedy,
+}
+
+/// Build the ordered `llama_sampler` chain plan for a generation request.
+///
+/// Key invariants:
+/// - `presence_penalty` (when `Some(p)` with `p != 0.0`) is placed FIRST with
+///   `penalty_last_n = n_ctx` (never `-1`, which `llama.cpp b12466` clamps to `0` and disables!),
+///   and applies to BOTH greedy decoding (`flux.3-klein` upsampler `temperature = 0.0`,
+///   `presence_penalty = 1.5`) and stochastic decoding (`qwen-image-2` PE-T2I `temperature = 1.0`,
+///   `top_p = 0.95`, `top_k = 20`, `presence_penalty = 1.5`).
+pub fn build_sampler_plan(
+    temperature: f32,
+    top_p: f32,
+    top_k: Option<i32>,
+    presence_penalty: Option<f32>,
+    seed: u32,
+    n_vocab: i32,
+    n_ctx: u32,
+) -> Result<Vec<SamplerStep>, EngineError> {
+    if !temperature.is_finite() || temperature < 0.0 {
+        return Err(EngineError::ContextInit(format!(
+            "invalid temperature {temperature} (must be finite and >= 0)"
+        )));
+    }
+    if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
+        return Err(EngineError::ContextInit(format!(
+            "invalid top_p {top_p} (must be in (0, 1])"
+        )));
+    }
+    if let Some(k) = top_k
+        && k < 0
+    {
+        return Err(EngineError::ContextInit(format!(
+            "invalid top_k {k} (must be >= 0)"
+        )));
+    }
+    if let Some(p) = presence_penalty
+        && !p.is_finite()
+    {
+        return Err(EngineError::ContextInit(format!(
+            "invalid presence_penalty {p} (must be finite)"
+        )));
+    }
+
+    let mut steps = Vec::with_capacity(5);
+    if let Some(p) = presence_penalty
+        && p != 0.0
+    {
+        if n_vocab <= 0 || n_ctx == 0 {
+            return Err(EngineError::ContextInit(format!(
+                "presence_penalty requires positive n_vocab ({n_vocab}) and n_ctx ({n_ctx})"
+            )));
+        }
+        let last_n = i32::try_from(n_ctx).unwrap_or(i32::MAX);
+        steps.push(SamplerStep::Penalties {
+            n_vocab,
+            penalty_last_n: last_n,
+            penalty_repeat: 1.0,
+            penalty_freq: 0.0,
+            penalty_present: p,
+        });
+    }
+
+    if temperature <= 0.0 {
+        steps.push(SamplerStep::Greedy);
+    } else {
+        if let Some(k) = top_k
+            && k > 0
+        {
+            steps.push(SamplerStep::TopK(k));
+        }
+        if top_p < 1.0 {
+            steps.push(SamplerStep::TopP { p: top_p, min_keep: 1 });
+        }
+        steps.push(SamplerStep::Temp(temperature));
+        steps.push(SamplerStep::Dist { seed });
+    }
+    Ok(steps)
+}
+
+// --------------------------------------------------------------------------- right-padding & position_ids
+
+/// Right-padding and custom `position_ids` policy for hidden-state extraction.
+///
+/// Supports `flux.3-klein`'s exact requirement: right-pad to
+/// `min(ceil(real_len / 80) * 80, 4096)` with `position_ids = 1` on padded positions
+/// (`attention_mask == 0`), returning all `S_pad` tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RightPadConfig {
+    /// Pad length upward to the next multiple of `pad_multiple` (must be `>= 1`).
+    pub pad_multiple: usize,
+    /// Maximum sequence length cap (truncates real tokens first if longer, and caps padded length).
+    pub max_length: usize,
+    /// Explicit `position_ids` assigned to padded positions (`attention_mask == 0`).
+    pub pad_position_id: i32,
+    /// Optional explicit pad token ID; when `None`, resolves `llama_vocab_pad(vocab)` (falling
+    /// back to `llama_vocab_eos(vocab)`).
+    #[serde(default)]
+    pub pad_token_id: Option<i32>,
+}
+
+impl RightPadConfig {
+    /// Exact `flux.3-klein` (`Flux3TextEncoderStep`) right-padding preset:
+    /// `pad_multiple = 80`, `max_length = 4096`, `pad_position_id = 1`.
+    pub const fn flux3_klein() -> Self {
+        Self {
+            pad_multiple: 80,
+            max_length: 4096,
+            pad_position_id: 1,
+            pad_token_id: None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), EngineError> {
+        if self.pad_multiple == 0 {
+            return Err(EngineError::HiddenState(
+                "pad_multiple must be >= 1".into(),
+            ));
+        }
+        if self.max_length == 0 {
+            return Err(EngineError::HiddenState(
+                "right-pad max_length must be >= 1".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Right-padded token sequence with explicit `position_ids` and binary `attention_mask`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaddedTokenBatch {
+    /// Padded token IDs of length `padded_len` (`real_tokens` followed by `pad_token_id`).
+    pub tokens: Vec<i32>,
+    /// Per-token `position_ids` of length `padded_len`: `0..real_len` on real positions,
+    /// `pad_position_id` on padded positions.
+    pub position_ids: Vec<i32>,
+    /// Binary attention mask of length `padded_len`: `1` on real tokens, `0` on padded positions.
+    pub attention_mask: Vec<u8>,
+    /// Number of real (non-pad) tokens after truncation to `max_length`.
+    pub real_len: usize,
+    /// Final padded sequence length `min(ceil(real_len / pad_multiple) * pad_multiple, max_length)`.
+    pub padded_len: usize,
+}
+
+/// Right-pad `tokens` to `min(ceil(real_len / cfg.pad_multiple) * cfg.pad_multiple, cfg.max_length)`
+/// with `position_ids = 0..real_len` on real tokens and `cfg.pad_position_id` on padded positions.
+pub fn build_right_padded_batch(
+    tokens: &[i32],
+    pad_token_id: i32,
+    cfg: RightPadConfig,
+) -> Result<PaddedTokenBatch, EngineError> {
+    cfg.validate()?;
+    if tokens.is_empty() {
+        return Err(EngineError::HiddenState(
+            "cannot right-pad an empty token sequence".into(),
+        ));
+    }
+    let real_len = tokens.len().min(cfg.max_length);
+    let real_len_i32 = i32::try_from(real_len).map_err(|_| {
+        EngineError::HiddenState(format!("real_len {real_len} exceeds i32::MAX"))
+    })?;
+    let padded_len = real_len
+        .div_ceil(cfg.pad_multiple)
+        .saturating_mul(cfg.pad_multiple)
+        .min(cfg.max_length);
+    let pad_count = padded_len - real_len;
+
+    let mut padded_tokens = Vec::with_capacity(padded_len);
+    padded_tokens.extend_from_slice(&tokens[..real_len]);
+    padded_tokens.extend(std::iter::repeat_n(pad_token_id, pad_count));
+
+    let mut position_ids = Vec::with_capacity(padded_len);
+    position_ids.extend(0..real_len_i32);
+    position_ids.extend(std::iter::repeat_n(cfg.pad_position_id, pad_count));
+
+    let mut attention_mask = Vec::with_capacity(padded_len);
+    attention_mask.extend(std::iter::repeat_n(1u8, real_len));
+    attention_mask.extend(std::iter::repeat_n(0u8, pad_count));
+
+    Ok(PaddedTokenBatch {
+        tokens: padded_tokens,
+        position_ids,
+        attention_mask,
+        real_len,
+        padded_len,
+    })
+}
+
+// --------------------------------------------------------------------------- Gemma 4 / LTX-2 packing
+
+/// Gemma 4 12B transformer layer count (`l_out-0..47`).
+pub const GEMMA4_12B_NUM_LAYERS: usize = 48;
+/// Gemma 4 12B hidden dimension per layer.
+pub const GEMMA4_12B_HIDDEN_DIM: usize = 3840;
+/// Gemma 4 12B packed all-49-layer feature width (`(48 + 1) * 3840 = 188160`).
+pub const GEMMA4_12B_PACKED_DIM: usize = (GEMMA4_12B_NUM_LAYERS + 1) * GEMMA4_12B_HIDDEN_DIM;
+/// Default Diffusers `LTX2Pipeline` / `per_layer_masked_mean_norm` scale factor (`8.0`).
+pub const LTX2_DEFAULT_NORM_SCALE_FACTOR: f32 = 8.0;
+/// Default Diffusers `per_layer_masked_mean_norm` stability epsilon (`1e-6`).
+pub const LTX2_DEFAULT_NORM_EPS: f32 = 1e-6;
+
+/// Build the ordered all-layer capture targets for Gemma / LTX-2:
+/// `[InputEmbeddings ("embd"), LayerOut(0) ("l_out-0"), ..., LayerOut(n_layers - 1)]`.
+///
+/// For Gemma 4 12B (`num_transformer_layers = 48`), returns all 49 targets (`embd` + `l_out-0..47`).
+pub fn gemma4_all_layer_targets(num_transformer_layers: usize) -> Vec<HiddenStateTarget> {
+    let mut targets = Vec::with_capacity(num_transformer_layers.saturating_add(1));
+    targets.push(HiddenStateTarget::InputEmbeddings);
+    for il in 0..num_transformer_layers {
+        targets.push(HiddenStateTarget::LayerOut(il));
+    }
+    targets
+}
+
+/// Normalize and pack all Gemma hidden states (`embd` + `l_out-0..N-1`) matching Diffusers
+/// `LTX2Pipeline._get_gemma_prompt_embeds` + `connectors.py::per_layer_masked_mean_norm`.
+///
+/// For each layer `l` independently over valid non-pad tokens (`valid_mask[t] == true`):
+/// - `mean_l = sum(x[t, d, l]) / (valid_tokens * hidden_dim + eps)`
+/// - `min_l  = min(x[t, d, l])`, `max_l = max(x[t, d, l])`
+/// - `norm[t, d, l] = ((x[t, d, l] - mean_l) / (max_l - min_l + eps)) * scale_factor`
+/// - Padded positions (`!valid_mask[t]`) are zeroed.
+///
+/// Packed output follows Diffusers `torch.stack(hidden_states, dim=-1).flatten(2, 3)` layout
+/// `[seq_len, hidden_dim * num_layers]`: element `(t, d, l)` sits at
+/// `(t * hidden_dim + d) * num_layers + l`.
+pub fn normalize_and_pack_gemma_hidden_states(
+    layers: &[&[f32]],
+    seq_len: usize,
+    hidden_dim: usize,
+    valid_mask: &[bool],
+    scale_factor: f32,
+    eps: f32,
+) -> Result<Vec<f32>, EngineError> {
+    let num_layers = layers.len();
+    if num_layers == 0 || seq_len == 0 || hidden_dim == 0 {
+        return Err(EngineError::HiddenState(format!(
+            "invalid Gemma hidden-state dimensions: layers={num_layers}, seq_len={seq_len}, hidden_dim={hidden_dim}"
+        )));
+    }
+    if valid_mask.len() != seq_len {
+        return Err(EngineError::HiddenState(format!(
+            "valid_mask length ({}) must match seq_len ({seq_len})",
+            valid_mask.len()
+        )));
+    }
+    if !scale_factor.is_finite() || !eps.is_finite() || eps < 0.0 {
+        return Err(EngineError::HiddenState(format!(
+            "invalid Gemma normalization parameters: scale_factor={scale_factor}, eps={eps}"
+        )));
+    }
+    let valid_tokens = valid_mask.iter().filter(|&&v| v).count();
+    if valid_tokens == 0 {
+        return Err(EngineError::HiddenState(
+            "valid_mask must contain at least one non-pad token".into(),
+        ));
+    }
+    let layer_elems = seq_len.checked_mul(hidden_dim).ok_or_else(|| {
+        EngineError::HiddenState("Gemma layer element count overflow".into())
+    })?;
+    for (idx, layer) in layers.iter().enumerate() {
+        if layer.len() != layer_elems {
+            return Err(EngineError::HiddenState(format!(
+                "Gemma layer {idx} length ({}) does not match seq_len*hidden_dim ({layer_elems})",
+                layer.len()
+            )));
+        }
+    }
+    let packed_dim = hidden_dim.checked_mul(num_layers).ok_or_else(|| {
+        EngineError::HiddenState("Gemma packed_dim overflow".into())
+    })?;
+    let total_elems = seq_len.checked_mul(packed_dim).ok_or_else(|| {
+        EngineError::HiddenState("Gemma packed element count overflow".into())
+    })?;
+
+    let valid_positions = (valid_tokens as f64) * (hidden_dim as f64) + f64::from(eps);
+    let mut out = vec![0.0f32; total_elems];
+
+    for (l, &layer) in layers.iter().enumerate() {
+        let mut sum = 0.0f64;
+        let mut x_min = f32::INFINITY;
+        let mut x_max = f32::NEG_INFINITY;
+
+        for (t, &is_valid) in valid_mask.iter().enumerate() {
+            if !is_valid {
+                continue;
+            }
+            let row = &layer[t * hidden_dim..(t + 1) * hidden_dim];
+            for &v in row {
+                sum += f64::from(v);
+                if v < x_min {
+                    x_min = v;
+                }
+                if v > x_max {
+                    x_max = v;
+                }
+            }
+        }
+
+        let mean = (sum / valid_positions) as f32;
+        let denom = (x_max - x_min) + eps;
+
+        for (t, &is_valid) in valid_mask.iter().enumerate() {
+            if !is_valid {
+                continue;
+            }
+            let row = &layer[t * hidden_dim..(t + 1) * hidden_dim];
+            let token_base = t * packed_dim;
+            for (d, &v) in row.iter().enumerate() {
+                out[token_base + d * num_layers + l] = ((v - mean) / denom) * scale_factor;
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Pack all Gemma hidden states (`[seq_len, hidden_dim, num_layers].flatten(2, 3)`) without
+/// mean/range normalization (matching Diffusers `LTX2Pipeline._get_gemma_prompt_embeds` when
+/// `LTX2TextConnectors` performs `per_token_rms_norm` downstream).
+pub fn pack_gemma_hidden_states_raw(
+    layers: &[&[f32]],
+    seq_len: usize,
+    hidden_dim: usize,
+) -> Result<Vec<f32>, EngineError> {
+    let num_layers = layers.len();
+    if num_layers == 0 || seq_len == 0 || hidden_dim == 0 {
+        return Err(EngineError::HiddenState(format!(
+            "invalid Gemma hidden-state dimensions: layers={num_layers}, seq_len={seq_len}, hidden_dim={hidden_dim}"
+        )));
+    }
+    let layer_elems = seq_len.checked_mul(hidden_dim).ok_or_else(|| {
+        EngineError::HiddenState("Gemma layer element count overflow".into())
+    })?;
+    for (idx, layer) in layers.iter().enumerate() {
+        if layer.len() != layer_elems {
+            return Err(EngineError::HiddenState(format!(
+                "Gemma layer {idx} length ({}) does not match seq_len*hidden_dim ({layer_elems})",
+                layer.len()
+            )));
+        }
+    }
+    let packed_dim = hidden_dim.checked_mul(num_layers).ok_or_else(|| {
+        EngineError::HiddenState("Gemma packed_dim overflow".into())
+    })?;
+    let total_elems = seq_len.checked_mul(packed_dim).ok_or_else(|| {
+        EngineError::HiddenState("Gemma packed element count overflow".into())
+    })?;
+
+    let mut out = vec![0.0f32; total_elems];
+    for (l, &layer) in layers.iter().enumerate() {
+        for t in 0..seq_len {
+            let row = &layer[t * hidden_dim..(t + 1) * hidden_dim];
+            let token_base = t * packed_dim;
+            for (d, &v) in row.iter().enumerate() {
+                out[token_base + d * num_layers + l] = v;
+            }
+        }
+    }
+    Ok(out)
+}
+
 // --------------------------------------------------------------------------- intermediate hidden states
 
 /// Output element dtype for extracted hidden states.
@@ -419,8 +934,38 @@ impl HiddenStateTarget {
     }
 }
 
+/// Multi-layer packing mode applied when assembling captured hidden states.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum HiddenStatePacking {
+    /// Standard behavior: honors `HiddenStateSpec::concat_layers` (`[seq_len, layers * dim]`
+    /// concatenated per-layer or `[layers * seq_len, dim]` stacked).
+    #[default]
+    Default,
+    /// Diffusers `LTX2Pipeline._get_gemma_prompt_embeds` + `per_layer_masked_mean_norm`:
+    /// per-layer mean/max-min normalization over valid non-pad tokens, scaled by `scale_factor`,
+    /// zeroing pad tokens, packed in `[seq_len, hidden_dim, num_layers].flatten(2, 3)` order.
+    GemmaLtx2Normalized {
+        #[serde(default = "default_ltx2_scale_factor")]
+        scale_factor: f32,
+        #[serde(default = "default_ltx2_eps")]
+        eps: f32,
+    },
+    /// Raw Diffusers Gemma interleaved layout `[seq_len, hidden_dim, num_layers].flatten(2, 3)`
+    /// without mean/range normalization (for LTX-2.3/2.5 `per_token_rms_norm` connectors).
+    GemmaInterleaved,
+}
+
+fn default_ltx2_scale_factor() -> f32 {
+    LTX2_DEFAULT_NORM_SCALE_FACTOR
+}
+
+fn default_ltx2_eps() -> f32 {
+    LTX2_DEFAULT_NORM_EPS
+}
+
 /// Specification governing an intermediate or final hidden-state extraction pass.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HiddenStateSpec {
     /// Ordered graph tensors to capture (e.g. `[LayerOut(50)]`, `[LayerOut(9), LayerOut(18),
     /// LayerOut(27)]`, or `[FinalNorm]`).
@@ -441,6 +986,28 @@ pub struct HiddenStateSpec {
     /// Optional explicit output filename within the spool directory (validated against traversal).
     #[serde(default)]
     pub output_filename: Option<String>,
+    /// Optional 1-based early-exit layer cap (`max_layer`): stops evaluation after layer
+    /// `max_layer - 1` when no `FinalNorm` target is requested (e.g. `Some(30)` for FLUX.2
+    /// Mistral3, `Some(27)` for Klein Qwen3, `Some(50)` for MiniMax-H3 Qwen3-VL).
+    #[serde(default)]
+    pub max_layer: Option<usize>,
+    /// Optional right-padding & custom pad `position_ids` specification (e.g. `flux.3-klein`:
+    /// `pad_multiple = 80`, `max_length = 4096`, `pad_position_id = 1`).
+    #[serde(default)]
+    pub right_pad: Option<RightPadConfig>,
+    /// Optional explicit per-token `position_ids` override (mutually exclusive with `right_pad`).
+    #[serde(default)]
+    pub position_ids: Option<Vec<i32>>,
+    /// Number of leading system-prompt tokens to slice off after encoding (Qwen-Image-2 `_drop_idx`).
+    #[serde(default)]
+    pub drop_idx: usize,
+    /// When `true`, extract and return a boolean `image_pad_mask` alongside hidden states
+    /// (Qwen-Image-2 `<|image_pad|>` token mask).
+    #[serde(default)]
+    pub return_image_pad_mask: bool,
+    /// Packing / normalization mode for multi-layer outputs (defaults to `Default`).
+    #[serde(default)]
+    pub packing: HiddenStatePacking,
 }
 
 impl Default for HiddenStateSpec {
@@ -453,6 +1020,12 @@ impl Default for HiddenStateSpec {
             parse_special: true,
             format: HiddenStateSpoolFormat::Safetensors,
             output_filename: None,
+            max_layer: None,
+            right_pad: None,
+            position_ids: None,
+            drop_idx: 0,
+            return_image_pad_mask: false,
+            packing: HiddenStatePacking::Default,
         }
     }
 }
@@ -466,6 +1039,61 @@ impl HiddenStateSpec {
             .unwrap_or_else(|| self.format.default_filename());
         validate_spool_filename(name)?;
         Ok(name)
+    }
+
+    /// Minimum number of transformer layers required to produce all requested targets, or `None`
+    /// if `FinalNorm` is requested (which requires the full depth of the loaded model).
+    pub fn required_layer_count(&self) -> Option<usize> {
+        let mut max_needed = 0usize;
+        for t in &self.targets {
+            match *t {
+                HiddenStateTarget::FinalNorm => return None,
+                HiddenStateTarget::InputEmbeddings => max_needed = max_needed.max(1),
+                HiddenStateTarget::LayerOut(idx) => {
+                    max_needed = max_needed.max(idx.saturating_add(1));
+                }
+            }
+        }
+        (max_needed > 0).then_some(max_needed)
+    }
+
+    /// Validate all fields of this hidden-state specification eagerly (zero GPU work).
+    pub fn validate(&self) -> Result<(), EngineError> {
+        self.resolved_filename()?;
+        let _ = HiddenStateCaptureState::new(&self.targets)?;
+        if let Some(cap) = self.max_layer {
+            if cap == 0 {
+                return Err(EngineError::HiddenState(
+                    "max_layer must be >= 1".into(),
+                ));
+            }
+            for target in &self.targets {
+                if let HiddenStateTarget::LayerOut(idx) = target
+                    && *idx >= cap
+                {
+                    return Err(EngineError::HiddenState(format!(
+                        "requested target l_out-{idx} exceeds max_layer={cap} (valid indices 0..{})",
+                        cap - 1
+                    )));
+                }
+            }
+        }
+        if let Some(rp) = self.right_pad {
+            rp.validate()?;
+            if self.position_ids.is_some() {
+                return Err(EngineError::HiddenState(
+                    "right_pad and explicit position_ids are mutually exclusive".into(),
+                ));
+            }
+        }
+        if let HiddenStatePacking::GemmaLtx2Normalized { scale_factor, eps } = self.packing
+            && (!scale_factor.is_finite() || !eps.is_finite() || eps < 0.0)
+        {
+            return Err(EngineError::HiddenState(format!(
+                "invalid GemmaLtx2Normalized params: scale_factor={scale_factor}, eps={eps}"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -507,12 +1135,85 @@ pub struct HiddenStateOutput {
     pub dtype: HiddenStateDtype,
     /// Per-token modality tags (`0` = vision, `1` = text); length equals `shape[0]`.
     pub token_tags: Vec<u8>,
+    /// Optional binary attention mask (`1` = real token, `0` = pad token); length equals `shape[0]`.
+    pub attention_mask: Option<Vec<u8>>,
+    /// Optional boolean `<|image_pad|>` token mask (Qwen-Image-2); length equals `shape[0]`.
+    pub image_pad_mask: Option<Vec<bool>>,
     /// Exact captured tensor names in order (e.g. `["l_out-50"]`, `["l_out-9", "l_out-18", "l_out-27"]`).
     pub captured_layers: Vec<String>,
     /// Raw little-endian tensor bytes or persisted spool receipt.
     pub data: HiddenStateData,
     /// Timing and memory telemetry.
     pub stats: HiddenStateStats,
+}
+
+/// Slice off `drop_idx` leading system-prompt token rows from an in-memory [`HiddenStateOutput`]
+/// (Qwen-Image-2 `_drop_idx` slicing), keeping `token_tags`, `attention_mask`, `image_pad_mask`,
+/// `shape[0]`, and `stats` aligned.
+pub fn slice_hidden_state_prefix(
+    mut output: HiddenStateOutput,
+    drop_idx: usize,
+) -> Result<HiddenStateOutput, EngineError> {
+    if drop_idx == 0 {
+        return Ok(output);
+    }
+    let seq_len = output.shape[0];
+    let hidden_dim = output.shape[1];
+    if drop_idx >= seq_len {
+        return Err(EngineError::HiddenState(format!(
+            "drop_idx ({drop_idx}) must be strictly less than seq_len ({seq_len})"
+        )));
+    }
+    let row_bytes = hidden_dim
+        .checked_mul(output.dtype.element_bytes())
+        .ok_or_else(|| EngineError::HiddenState("hidden-state row byte length overflow".into()))?;
+    let byte_offset = drop_idx
+        .checked_mul(row_bytes)
+        .ok_or_else(|| EngineError::HiddenState("hidden-state drop_idx offset overflow".into()))?;
+
+    let HiddenStateData::Bytes(mut bytes) = output.data else {
+        return Err(EngineError::HiddenState(
+            "cannot slice HiddenStateOutput already materialized to spool".into(),
+        ));
+    };
+    let expected = seq_len.checked_mul(row_bytes).ok_or_else(|| {
+        EngineError::HiddenState("hidden-state byte length overflow".into())
+    })?;
+    if bytes.len() != expected {
+        return Err(EngineError::HiddenState(format!(
+            "cannot slice hidden states: byte length {} != expected {expected}",
+            bytes.len()
+        )));
+    }
+    bytes.drain(..byte_offset);
+    let new_len = seq_len - drop_idx;
+    output.shape[0] = new_len;
+    output.data = HiddenStateData::Bytes(bytes);
+    if output.token_tags.len() == seq_len {
+        output.token_tags.drain(..drop_idx);
+    }
+    if let Some(mask) = output.attention_mask.as_mut()
+        && mask.len() == seq_len
+    {
+        mask.drain(..drop_idx);
+    }
+    if let Some(imask) = output.image_pad_mask.as_mut()
+        && imask.len() == seq_len
+    {
+        imask.drain(..drop_idx);
+    }
+    output.stats.prompt_tokens = new_len as u32;
+    output.stats.vision_tokens = output
+        .token_tags
+        .iter()
+        .filter(|&&t| t == TOKEN_TAG_VISION)
+        .count() as u32;
+    output.stats.text_tokens = output
+        .token_tags
+        .iter()
+        .filter(|&&t| t == TOKEN_TAG_TEXT)
+        .count() as u32;
+    Ok(output)
 }
 
 impl HiddenStateOutput {
@@ -592,6 +1293,10 @@ pub struct HiddenStateCaptureState {
     target_names: Vec<String>,
     buffers: Vec<LayerCaptureBuffer>,
     error: Option<String>,
+    /// Optional single-batch early-exit target token count: when `Some(n)` and every target has
+    /// captured `n` tokens, `cb_eval` may abort remaining trailing layers cleanly.
+    early_exit_at_tokens: Option<usize>,
+    early_exited: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -624,7 +1329,39 @@ impl HiddenStateCaptureState {
             target_names,
             buffers,
             error: None,
+            early_exit_at_tokens: None,
+            early_exited: false,
         })
+    }
+
+    /// Arm single-batch early-exit: once every requested target has recorded `expected_tokens`
+    /// rows, [`should_early_exit`] returns `true` so `cb_eval` can skip trailing layers.
+    pub fn arm_early_exit(&mut self, expected_tokens: usize) {
+        self.early_exit_at_tokens = (expected_tokens > 0).then_some(expected_tokens);
+        self.early_exited = false;
+    }
+
+    /// Returns `true` when single-batch early-exit is armed and every target has captured all
+    /// expected rows without error.
+    pub fn should_early_exit(&self) -> bool {
+        let Some(expected) = self.early_exit_at_tokens else {
+            return false;
+        };
+        self.error.is_none()
+            && self
+                .buffers
+                .iter()
+                .all(|b| b.hidden_dim.is_some() && b.seq_len >= expected)
+    }
+
+    /// Record that `cb_eval` triggered clean early-exit after capturing all requested targets.
+    pub fn mark_early_exited(&mut self) {
+        self.early_exited = true;
+    }
+
+    /// Returns `true` if `cb_eval` aborted the trailing graph via clean early-exit.
+    pub fn early_exited(&self) -> bool {
+        self.early_exited
     }
 
     /// Ordered tensor names watched by this capture state.
@@ -793,6 +1530,25 @@ impl HiddenStateCaptureState {
         dtype: HiddenStateDtype,
         concat_layers: bool,
         token_tags: Vec<u8>,
+        stats: HiddenStateStats,
+    ) -> Result<HiddenStateOutput, EngineError> {
+        let spec = HiddenStateSpec {
+            dtype,
+            concat_layers,
+            ..HiddenStateSpec::default()
+        };
+        self.assemble_with_options(&spec, token_tags, None, None, stats)
+    }
+
+    /// Assemble captured layer buffers honoring [`HiddenStateSpec`] packing (`Default`,
+    /// `GemmaLtx2Normalized`, `GemmaInterleaved`), optional `attention_mask` / `image_pad_mask`,
+    /// and optional Qwen-Image-2 `drop_idx` prefix slicing.
+    pub fn assemble_with_options(
+        self,
+        spec: &HiddenStateSpec,
+        token_tags: Vec<u8>,
+        attention_mask: Option<Vec<u8>>,
+        image_pad_mask: Option<Vec<bool>>,
         mut stats: HiddenStateStats,
     ) -> Result<HiddenStateOutput, EngineError> {
         if let Some(err) = self.error {
@@ -851,54 +1607,121 @@ impl HiddenStateCaptureState {
             token_tags
         };
 
+        if let Some(ref mask) = attention_mask
+            && mask.len() != seq_len
+        {
+            return Err(EngineError::HiddenState(format!(
+                "attention_mask length ({}) does not match captured seq_len ({seq_len})",
+                mask.len()
+            )));
+        }
+        if let Some(ref imask) = image_pad_mask
+            && imask.len() != seq_len
+        {
+            return Err(EngineError::HiddenState(format!(
+                "image_pad_mask length ({}) does not match captured seq_len ({seq_len})",
+                imask.len()
+            )));
+        }
+
         let vision_tokens = tags.iter().filter(|&&t| t == TOKEN_TAG_VISION).count() as u32;
         let text_tokens = tags.iter().filter(|&&t| t == TOKEN_TAG_TEXT).count() as u32;
         stats.prompt_tokens = seq_len as u32;
         stats.vision_tokens = vision_tokens;
         stats.text_tokens = text_tokens;
 
-        let (shape, f32_packed): ([usize; 2], Vec<f32>) = if n_layers == 1 {
-            ([seq_len, per_layer_dim], self.buffers.into_iter().next().unwrap().values)
-        } else if concat_layers {
-            let total_dim = per_layer_dim.checked_mul(n_layers).ok_or_else(|| {
-                EngineError::HiddenState("concatenated hidden_dim overflow".into())
-            })?;
-            let total_elems = seq_len.checked_mul(total_dim).ok_or_else(|| {
-                EngineError::HiddenState("concatenated element count overflow".into())
-            })?;
-            let mut out = Vec::with_capacity(total_elems);
-            for tok in 0..seq_len {
-                let row_start = tok * per_layer_dim;
-                let row_end = row_start + per_layer_dim;
-                for buf in &self.buffers {
-                    out.extend_from_slice(&buf.values[row_start..row_end]);
+        let (shape, f32_packed): ([usize; 2], Vec<f32>) = match spec.packing {
+            HiddenStatePacking::GemmaLtx2Normalized { scale_factor, eps } => {
+                let total_dim = per_layer_dim.checked_mul(n_layers).ok_or_else(|| {
+                    EngineError::HiddenState("Gemma packed hidden_dim overflow".into())
+                })?;
+                let layer_slices: Vec<&[f32]> =
+                    self.buffers.iter().map(|b| b.values.as_slice()).collect();
+                let valid_mask: Vec<bool> = match attention_mask.as_deref() {
+                    Some(mask) => mask.iter().map(|&m| m != 0).collect(),
+                    None => vec![true; seq_len],
+                };
+                let packed = normalize_and_pack_gemma_hidden_states(
+                    &layer_slices,
+                    seq_len,
+                    per_layer_dim,
+                    &valid_mask,
+                    scale_factor,
+                    eps,
+                )?;
+                ([seq_len, total_dim], packed)
+            }
+            HiddenStatePacking::GemmaInterleaved => {
+                let total_dim = per_layer_dim.checked_mul(n_layers).ok_or_else(|| {
+                    EngineError::HiddenState("Gemma interleaved hidden_dim overflow".into())
+                })?;
+                let layer_slices: Vec<&[f32]> =
+                    self.buffers.iter().map(|b| b.values.as_slice()).collect();
+                let packed = pack_gemma_hidden_states_raw(&layer_slices, seq_len, per_layer_dim)?;
+                ([seq_len, total_dim], packed)
+            }
+            HiddenStatePacking::Default => {
+                if n_layers == 1 {
+                    ([seq_len, per_layer_dim], self.buffers.into_iter().next().unwrap().values)
+                } else if spec.concat_layers {
+                    let total_dim = per_layer_dim.checked_mul(n_layers).ok_or_else(|| {
+                        EngineError::HiddenState("concatenated hidden_dim overflow".into())
+                    })?;
+                    let total_elems = seq_len.checked_mul(total_dim).ok_or_else(|| {
+                        EngineError::HiddenState("concatenated element count overflow".into())
+                    })?;
+                    let mut out = Vec::with_capacity(total_elems);
+                    for tok in 0..seq_len {
+                        let row_start = tok * per_layer_dim;
+                        let row_end = row_start + per_layer_dim;
+                        for buf in &self.buffers {
+                            out.extend_from_slice(&buf.values[row_start..row_end]);
+                        }
+                    }
+                    ([seq_len, total_dim], out)
+                } else {
+                    let stacked_rows = seq_len.checked_mul(n_layers).ok_or_else(|| {
+                        EngineError::HiddenState("stacked seq_len overflow".into())
+                    })?;
+                    let total_elems = stacked_rows.checked_mul(per_layer_dim).ok_or_else(|| {
+                        EngineError::HiddenState("stacked element count overflow".into())
+                    })?;
+                    let mut out = Vec::with_capacity(total_elems);
+                    for buf in &self.buffers {
+                        out.extend_from_slice(&buf.values);
+                    }
+                    ([stacked_rows, per_layer_dim], out)
                 }
             }
-            ([seq_len, total_dim], out)
-        } else {
-            let stacked_rows = seq_len.checked_mul(n_layers).ok_or_else(|| {
-                EngineError::HiddenState("stacked seq_len overflow".into())
-            })?;
-            let total_elems = stacked_rows.checked_mul(per_layer_dim).ok_or_else(|| {
-                EngineError::HiddenState("stacked element count overflow".into())
-            })?;
-            let mut out = Vec::with_capacity(total_elems);
-            for buf in &self.buffers {
-                out.extend_from_slice(&buf.values);
-            }
-            ([stacked_rows, per_layer_dim], out)
         };
 
-        let raw_bytes = encode_f32_slice_as_dtype(&f32_packed, dtype);
+        let raw_bytes = encode_f32_slice_as_dtype(&f32_packed, spec.dtype);
 
-        Ok(HiddenStateOutput {
+        let output = HiddenStateOutput {
             shape,
-            dtype,
+            dtype: spec.dtype,
             token_tags: tags,
+            attention_mask,
+            image_pad_mask,
             captured_layers: self.target_names,
             data: HiddenStateData::Bytes(raw_bytes),
             stats,
-        })
+        };
+
+        if spec.drop_idx > 0 {
+            if !spec.concat_layers
+                && n_layers > 1
+                && matches!(spec.packing, HiddenStatePacking::Default)
+            {
+                return Err(EngineError::HiddenState(
+                    "drop_idx slicing requires concat_layers=true (or single-layer / Gemma packing)"
+                        .into(),
+                ));
+            }
+            slice_hidden_state_prefix(output, spec.drop_idx)
+        } else {
+            Ok(output)
+        }
     }
 }
 
@@ -1072,6 +1895,7 @@ pub fn encode_hidden_states_safetensors(output: &HiddenStateOutput) -> Result<Ve
     let tags_end = hidden_end
         .checked_add(tags_bytes.len())
         .ok_or_else(|| EngineError::HiddenState("safetensors data offset overflow".into()))?;
+    let mut cursor = tags_end;
 
     let mut header = BTreeMap::<String, serde_json::Value>::new();
     header.insert(
@@ -1099,6 +1923,40 @@ pub fn encode_hidden_states_safetensors(output: &HiddenStateOutput) -> Result<Ve
         }),
     );
 
+    if let Some(mask) = output.attention_mask.as_deref() {
+        let end = cursor
+            .checked_add(mask.len())
+            .ok_or_else(|| EngineError::HiddenState("safetensors attention_mask offset overflow".into()))?;
+        header.insert(
+            "attention_mask".into(),
+            serde_json::json!({
+                "dtype": "U8",
+                "shape": [mask.len()],
+                "data_offsets": [cursor, end],
+            }),
+        );
+        cursor = end;
+    }
+
+    let image_pad_bytes: Option<Vec<u8>> = output
+        .image_pad_mask
+        .as_deref()
+        .map(|m| m.iter().map(|&b| u8::from(b)).collect());
+    if let Some(ref imask) = image_pad_bytes {
+        let end = cursor
+            .checked_add(imask.len())
+            .ok_or_else(|| EngineError::HiddenState("safetensors image_pad_mask offset overflow".into()))?;
+        header.insert(
+            "image_pad_mask".into(),
+            serde_json::json!({
+                "dtype": "U8",
+                "shape": [imask.len()],
+                "data_offsets": [cursor, end],
+            }),
+        );
+        cursor = end;
+    }
+
     let header_json = serde_json::to_vec(&header).map_err(|e| {
         EngineError::HiddenState(format!("serialize safetensors header: {e}"))
     })?;
@@ -1108,13 +1966,19 @@ pub fn encode_hidden_states_safetensors(output: &HiddenStateOutput) -> Result<Ve
 
     let total_len = 8usize
         .checked_add(header_json.len())
-        .and_then(|n| n.checked_add(tags_end))
+        .and_then(|n| n.checked_add(cursor))
         .ok_or_else(|| EngineError::HiddenState("safetensors file size overflow".into()))?;
     let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(&header_len.to_le_bytes());
     out.extend_from_slice(&header_json);
     out.extend_from_slice(hidden_bytes);
     out.extend_from_slice(tags_bytes);
+    if let Some(mask) = output.attention_mask.as_deref() {
+        out.extend_from_slice(mask);
+    }
+    if let Some(ref imask) = image_pad_bytes {
+        out.extend_from_slice(imask);
+    }
     Ok(out)
 }
 
@@ -1348,17 +2212,19 @@ pub mod live {
     use tensorfs::store::Checkpoint;
 
     use super::{
-        check_final_norm_ith_fallback, validate_ggml_2d_tensor_layout, EngineConfig, EngineError,
-        GenerationOutput, GenerationStats, HiddenStateCaptureState, HiddenStateOutput,
-        HiddenStateSpec, HiddenStateStats, HiddenStateTarget, LoadTimings, StopStreamBuffer,
+        build_right_padded_batch, build_sampler_plan, check_final_norm_ith_fallback,
+        validate_ggml_2d_tensor_layout, EngineConfig, EngineError, GenerationOutput,
+        GenerationStats, HiddenStateCaptureState, HiddenStateOutput, HiddenStateSpec,
+        HiddenStateStats, HiddenStateTarget, LoadTimings, SamplerStep, StopStreamBuffer,
     };
     use crate::allocator::AllocatorBridge;
     use crate::ffi;
     use crate::loader::{self, GgufMetadataPlan};
     use crate::server::GenerationRequest;
     use crate::vision::{
-        build_token_tags_from_mtmd_chunks, MtmdVisionContext, MultimodalPayload,
-        DEFAULT_MEDIA_MARKER, TOKEN_TAG_TEXT, VISION_END_TOKEN, VISION_START_TOKEN,
+        build_image_pad_mask_from_mtmd_chunks, build_token_tags_from_mtmd_chunks,
+        MtmdVisionContext, MultimodalPayload, DEFAULT_MEDIA_MARKER, IMAGE_PAD_TOKEN,
+        TOKEN_TAG_TEXT, VISION_END_TOKEN, VISION_START_TOKEN,
     };
 
     type CaptureSlot = Mutex<Option<HiddenStateCaptureState>>;
@@ -1519,6 +2385,10 @@ pub mod live {
             {
                 return false;
             }
+            if state.should_early_exit() {
+                state.mark_early_exited();
+                return false;
+            }
             true
         }))
         .unwrap_or(false)
@@ -1563,6 +2433,19 @@ pub mod live {
                 unsafe {
                     ffi::llama_sampler_free(self.ptr);
                 }
+            }
+        }
+    }
+
+    struct BatchGuard {
+        batch: ffi::LlamaBatch,
+    }
+
+    impl Drop for BatchGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.batch` was allocated by `llama_batch_init` and is freed once.
+            unsafe {
+                ffi::llama_batch_free(self.batch);
             }
         }
     }
@@ -2178,7 +3061,9 @@ pub mod live {
                 n_prompt
             };
 
-            let sampler = build_sampler(req)?;
+            // SAFETY: `self.vocab` is valid.
+            let n_vocab = unsafe { ffi::llama_vocab_n_tokens(self.vocab) };
+            let sampler = build_sampler(req, n_vocab, self.n_ctx)?;
 
             let prefill_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -2314,9 +3199,32 @@ pub mod live {
             &mut self,
             prompt_tokens: &mut [ffi::LlamaToken],
             cancel: Option<&AtomicBool>,
+            t_start: &Instant,
+        ) -> Result<bool, EngineError> {
+            self.prefill_text_tokens_with_positions(prompt_tokens, None, false, cancel, t_start)
+        }
+
+        /// Prefill a slice of text tokens in `n_batch`-sized chunks with optional explicit
+        /// `position_ids` (using `llama_batch_init` + `BatchGuard` when custom positions are
+        /// supplied). Recognizes clean single-batch early-exit (`GGML_STATUS_ABORTED == 2`) when
+        /// armed on `self.capture_slot`.
+        fn prefill_text_tokens_with_positions(
+            &mut self,
+            prompt_tokens: &mut [ffi::LlamaToken],
+            position_ids: Option<&[i32]>,
+            all_logits: bool,
+            cancel: Option<&AtomicBool>,
             _t_start: &Instant,
         ) -> Result<bool, EngineError> {
             let n_prompt = prompt_tokens.len();
+            if let Some(pos) = position_ids
+                && pos.len() != n_prompt
+            {
+                return Err(EngineError::HiddenState(format!(
+                    "position_ids length ({}) does not match token count ({n_prompt})",
+                    pos.len()
+                )));
+            }
             let batch_cap = (self.n_batch as usize).max(1);
             let mut offset = 0usize;
             while offset < n_prompt {
@@ -2324,14 +3232,68 @@ pub mod live {
                     return Ok(true);
                 }
                 let end = (offset + batch_cap).min(n_prompt);
-                let chunk = &mut prompt_tokens[offset..end];
-                // SAFETY: `chunk` is live for the duration of `llama_decode`; `llama_batch_get_one`
-                // sets `pos = NULL` (auto-tracked) and `logits = NULL` (outputs logits for last token).
-                let rc = unsafe {
-                    let batch = ffi::llama_batch_get_one(chunk.as_mut_ptr(), chunk.len() as i32);
-                    ffi::llama_decode(self.ctx, batch)
+                let is_last_chunk = end == n_prompt;
+                let rc = if let Some(pos) = position_ids {
+                    let chunk_toks = &prompt_tokens[offset..end];
+                    let chunk_pos = &pos[offset..end];
+                    let chunk_len = chunk_toks.len();
+                    let chunk_len_i32 = i32::try_from(chunk_len).map_err(|_| {
+                        EngineError::HiddenState("chunk length exceeds i32::MAX".into())
+                    })?;
+                    // SAFETY: Allocate a temporary `llama_batch` with capacity `chunk_len`,
+                    // populate token/pos/seq_id/logits arrays within `0..chunk_len`, decode, and
+                    // free unconditionally via `BatchGuard`.
+                    let mut guard = BatchGuard {
+                        batch: unsafe { ffi::llama_batch_init(chunk_len_i32, 0, 1) },
+                    };
+                    if guard.batch.token.is_null()
+                        || guard.batch.pos.is_null()
+                        || guard.batch.n_seq_id.is_null()
+                        || guard.batch.seq_id.is_null()
+                        || guard.batch.logits.is_null()
+                    {
+                        return Err(EngineError::ContextInit(
+                            "llama_batch_init returned null buffer".into(),
+                        ));
+                    }
+                    guard.batch.n_tokens = chunk_len_i32;
+                    for i in 0..chunk_len {
+                        let emit_logit = all_logits || (is_last_chunk && i + 1 == chunk_len);
+                        // SAFETY: `i < chunk_len` and `guard.batch` was allocated for `chunk_len`
+                        // tokens with `n_seq_max = 1`.
+                        unsafe {
+                            *guard.batch.token.add(i) = chunk_toks[i];
+                            *guard.batch.pos.add(i) = chunk_pos[i];
+                            *guard.batch.n_seq_id.add(i) = 1;
+                            *(*guard.batch.seq_id.add(i)) = 0;
+                            *guard.batch.logits.add(i) = i8::from(emit_logit);
+                        }
+                    }
+                    // SAFETY: `self.ctx` and `guard.batch` are valid for the duration of `llama_decode`.
+                    unsafe { ffi::llama_decode(self.ctx, guard.batch) }
+                } else {
+                    let chunk = &mut prompt_tokens[offset..end];
+                    // SAFETY: `chunk` is live for the duration of `llama_decode`; `llama_batch_get_one`
+                    // sets `pos = NULL` (auto-tracked) and `logits = NULL` (outputs logits for last token).
+                    unsafe {
+                        let batch = ffi::llama_batch_get_one(chunk.as_mut_ptr(), chunk.len() as i32);
+                        ffi::llama_decode(self.ctx, batch)
+                    }
                 };
                 if rc != 0 {
+                    // `GGML_STATUS_ABORTED` (`rc == 2`) is expected ONLY when single-batch
+                    // early-exit fired cleanly on the final chunk.
+                    let clean_early_exit = rc == 2
+                        && is_last_chunk
+                        && self.capture_slot.as_ref().is_some_and(|slot| {
+                            slot.lock()
+                                .ok()
+                                .and_then(|g| g.as_ref().map(HiddenStateCaptureState::early_exited))
+                                .unwrap_or(false)
+                        });
+                    if clean_early_exit {
+                        break;
+                    }
                     return Err(EngineError::DecodeFailed {
                         code: rc,
                         phase: "prefill",
@@ -2342,10 +3304,32 @@ pub mod live {
             Ok(false)
         }
 
+        /// Resolve pad token ID: explicit override -> `llama_vocab_pad` -> `llama_vocab_eos`.
+        fn resolve_pad_token_id(&self, override_id: Option<i32>) -> Result<i32, EngineError> {
+            if let Some(id) = override_id {
+                return Ok(id);
+            }
+            // SAFETY: `self.vocab` is valid.
+            let pad = unsafe { ffi::llama_vocab_pad(self.vocab) };
+            if pad != ffi::LLAMA_TOKEN_NULL {
+                return Ok(pad);
+            }
+            // SAFETY: `self.vocab` is valid.
+            let eos = unsafe { ffi::llama_vocab_eos(self.vocab) };
+            if eos != ffi::LLAMA_TOKEN_NULL {
+                return Ok(eos);
+            }
+            Err(EngineError::HiddenState(
+                "vocab defines neither pad_token nor eos_token; specify `pad_token_id` explicitly"
+                    .into(),
+            ))
+        }
+
         /// Extract intermediate or final hidden states (`[seq_len, hidden_dim]`) via
         /// `llama_set_embeddings` + `cb_eval` tensor capture (`l_out-{layer}` / multi-layer
-        /// `[9, 18, 27]` / `result_norm` / `inp_embd`) with optional `libmtmd` vision/video
-        /// conditioning and exact per-token modality tags (`0` = vision, `1` = text).
+        /// `[9, 18, 27]` / `result_norm` / `embd`) with optional `libmtmd` vision/video
+        /// conditioning, custom `position_ids` / right-padding, Qwen-Image-2 `_drop_idx` /
+        /// `image_pad_mask`, Gemma 4 packing, and early-exit truncation.
         pub fn extract_hidden_states(
             &mut self,
             prompt: &str,
@@ -2354,6 +3338,7 @@ pub mod live {
             cancel: Option<&AtomicBool>,
         ) -> Result<HiddenStateOutput, EngineError> {
             let t_start = Instant::now();
+            spec.validate()?;
 
             // Validate requested layer targets against the loaded model depth when known.
             if self.n_layer > 0 {
@@ -2386,9 +3371,13 @@ pub mod live {
                 EngineError::HiddenState("capture slot unavailable on LlamaEngine".into())
             })?;
             // RAII guard ensures `capture_slot` is disarmed even if eval returns early or panics.
-            let capture_guard = CaptureSlotGuard::arm(capture_slot, capture_state)?;
+            let capture_guard = CaptureSlotGuard::arm(Arc::clone(&capture_slot), capture_state)?;
 
-            let (n_tokens, token_tags, used_multimodal) =
+            let can_early_exit = spec.max_layer.is_some()
+                && spec.required_layer_count().is_some()
+                && (self.n_layer == 0 || spec.max_layer.is_some_and(|cap| cap < self.n_layer));
+
+            let (n_tokens, token_tags, attention_mask, image_pad_mask, used_multimodal) =
                 if let Some(mm) = multimodal.filter(|m| m.has_media_or_mode()) {
                     let default_marker = self
                         .mtmd
@@ -2405,8 +3394,18 @@ pub mod live {
                         .map_or(spec.parse_special, |p| p.parse_special);
 
                     if !bitmaps.is_empty() {
+                        if spec.right_pad.is_some() || spec.position_ids.is_some() {
+                            return Err(EngineError::HiddenState(
+                                "custom position_ids / right_pad is not supported with multimodal bitmaps (libmtmd manages M-RoPE positions)"
+                                    .into(),
+                            ));
+                        }
                         let vision_start_id = self.single_special_token(VISION_START_TOKEN);
                         let vision_end_id = self.single_special_token(VISION_END_TOKEN);
+                        let image_pad_id = spec
+                            .return_image_pad_mask
+                            .then(|| self.single_special_token(IMAGE_PAD_TOKEN))
+                            .flatten();
                         let mtmd = self.mtmd.as_mut().ok_or_else(|| {
                             EngineError::Vision(crate::vision::VisionError::MtmdUnavailable(
                                 "multimodal hidden-state extraction requires a loaded `mmproj` projector"
@@ -2432,6 +3431,9 @@ pub mod live {
                             vision_start_id,
                             vision_end_id,
                         );
+                        let imask = spec.return_image_pad_mask.then(|| {
+                            build_image_pad_mask_from_mtmd_chunks(chunks.spans(), image_pad_id)
+                        });
                         // SAFETY: `self.ctx` belongs to the same `self.model` that owns `mtmd`.
                         unsafe {
                             mtmd.inner_mut().eval_chunks(
@@ -2444,49 +3446,59 @@ pub mod live {
                             )
                         }
                         .map_err(|e| EngineError::Vision(crate::vision::VisionError::Mtmd(e)))?;
-                        (total_tokens, token_tags, true)
+                        (total_tokens, token_tags, None, imask, true)
                     } else {
-                        let mut tokens = self.tokenize(&mm_prompt, add_special, parse_special)?;
-                        if tokens.is_empty() {
-                            return Err(EngineError::HiddenState(
-                                "prompt tokenized to 0 tokens".into(),
-                            ));
-                        }
+                        let raw_tokens = self.tokenize(&mm_prompt, add_special, parse_special)?;
+                        let (mut tokens, pos_ids, attn_mask) =
+                            self.prepare_text_hidden_state_batch(raw_tokens, spec)?;
                         let n_tokens = tokens.len();
-                        if n_tokens > self.n_ctx as usize {
-                            return Err(EngineError::ContextExceeded {
-                                prompt_tokens: n_tokens,
-                                n_ctx: self.n_ctx,
-                            });
+                        if can_early_exit && n_tokens <= self.n_batch as usize {
+                            if let Ok(mut guard) = capture_slot.lock()
+                                && let Some(st) = guard.as_mut()
+                            {
+                                st.arm_early_exit(n_tokens);
+                            }
                         }
-                        if self.prefill_text_tokens(&mut tokens, cancel, &t_start)? {
+                        let imask = self.compute_text_image_pad_mask(&tokens, spec);
+                        if self.prefill_text_tokens_with_positions(
+                            &mut tokens,
+                            pos_ids.as_deref(),
+                            true,
+                            cancel,
+                            &t_start,
+                        )? {
                             return Err(EngineError::HiddenState(
                                 "hidden-state extraction cancelled".into(),
                             ));
                         }
-                        (n_tokens, vec![TOKEN_TAG_TEXT; n_tokens], false)
+                        (n_tokens, vec![TOKEN_TAG_TEXT; n_tokens], attn_mask, imask, false)
                     }
                 } else {
-                    let mut tokens =
+                    let raw_tokens =
                         self.tokenize(prompt, spec.add_special_tokens, spec.parse_special)?;
-                    if tokens.is_empty() {
-                        return Err(EngineError::HiddenState(
-                            "prompt tokenized to 0 tokens".into(),
-                        ));
-                    }
+                    let (mut tokens, pos_ids, attn_mask) =
+                        self.prepare_text_hidden_state_batch(raw_tokens, spec)?;
                     let n_tokens = tokens.len();
-                    if n_tokens > self.n_ctx as usize {
-                        return Err(EngineError::ContextExceeded {
-                            prompt_tokens: n_tokens,
-                            n_ctx: self.n_ctx,
-                        });
+                    if can_early_exit && n_tokens <= self.n_batch as usize {
+                        if let Ok(mut guard) = capture_slot.lock()
+                            && let Some(st) = guard.as_mut()
+                        {
+                            st.arm_early_exit(n_tokens);
+                        }
                     }
-                    if self.prefill_text_tokens(&mut tokens, cancel, &t_start)? {
+                    let imask = self.compute_text_image_pad_mask(&tokens, spec);
+                    if self.prefill_text_tokens_with_positions(
+                        &mut tokens,
+                        pos_ids.as_deref(),
+                        true,
+                        cancel,
+                        &t_start,
+                    )? {
                         return Err(EngineError::HiddenState(
                             "hidden-state extraction cancelled".into(),
                         ));
                     }
-                    (n_tokens, vec![TOKEN_TAG_TEXT; n_tokens], false)
+                    (n_tokens, vec![TOKEN_TAG_TEXT; n_tokens], attn_mask, imask, false)
                 };
 
             let mut captured = capture_guard.disarm_and_take()?;
@@ -2528,7 +3540,63 @@ pub mod live {
                 encode_ms: t_start.elapsed().as_secs_f64() * 1000.0,
                 memory_breakdown: self.memory_breakdown(),
             };
-            captured.assemble(spec.dtype, spec.concat_layers, token_tags, stats)
+            captured.assemble_with_options(spec, token_tags, attention_mask, image_pad_mask, stats)
+        }
+
+        fn prepare_text_hidden_state_batch(
+            &self,
+            tokens: Vec<ffi::LlamaToken>,
+            spec: &HiddenStateSpec,
+        ) -> Result<(Vec<ffi::LlamaToken>, Option<Vec<i32>>, Option<Vec<u8>>), EngineError> {
+            if tokens.is_empty() {
+                return Err(EngineError::HiddenState(
+                    "prompt tokenized to 0 tokens".into(),
+                ));
+            }
+            let (final_tokens, pos_ids, attn_mask) = if let Some(rp) = spec.right_pad {
+                let pad_id = self.resolve_pad_token_id(rp.pad_token_id)?;
+                let padded = build_right_padded_batch(&tokens, pad_id, rp)?;
+                (
+                    padded.tokens,
+                    Some(padded.position_ids),
+                    Some(padded.attention_mask),
+                )
+            } else if let Some(ref custom_pos) = spec.position_ids {
+                if custom_pos.len() != tokens.len() {
+                    return Err(EngineError::HiddenState(format!(
+                        "explicit position_ids length ({}) does not match tokenized prompt length ({})",
+                        custom_pos.len(),
+                        tokens.len()
+                    )));
+                }
+                (tokens, Some(custom_pos.clone()), None)
+            } else {
+                (tokens, None, None)
+            };
+            if final_tokens.len() > self.n_ctx as usize {
+                return Err(EngineError::ContextExceeded {
+                    prompt_tokens: final_tokens.len(),
+                    n_ctx: self.n_ctx,
+                });
+            }
+            Ok((final_tokens, pos_ids, attn_mask))
+        }
+
+        fn compute_text_image_pad_mask(
+            &self,
+            tokens: &[ffi::LlamaToken],
+            spec: &HiddenStateSpec,
+        ) -> Option<Vec<bool>> {
+            if !spec.return_image_pad_mask {
+                return None;
+            }
+            let pad_id = self.single_special_token(IMAGE_PAD_TOKEN);
+            Some(
+                tokens
+                    .iter()
+                    .map(|&t| pad_id.is_some_and(|id| t == id))
+                    .collect(),
+            )
         }
 
         /// Resolve a single special token string (e.g. `<|vision_start|>`) to its token ID.
@@ -2572,7 +3640,20 @@ pub mod live {
         params
     }
 
-    fn build_sampler(req: &GenerationRequest) -> Result<SamplerGuard, EngineError> {
+    fn build_sampler(
+        req: &GenerationRequest,
+        n_vocab: i32,
+        n_ctx: u32,
+    ) -> Result<SamplerGuard, EngineError> {
+        let plan = build_sampler_plan(
+            req.temperature,
+            req.top_p,
+            req.top_k,
+            req.presence_penalty,
+            req.seed,
+            n_vocab,
+            n_ctx,
+        )?;
         // SAFETY: `llama_sampler_chain_default_params` and `llama_sampler_chain_init` have no preconditions.
         let chain = unsafe {
             let sparams = ffi::llama_sampler_chain_default_params();
@@ -2587,14 +3668,28 @@ pub mod live {
         // SAFETY: `guard.ptr` is a valid sampler chain; each `llama_sampler_chain_add` transfers
         // ownership of the child sampler into `guard.ptr`.
         unsafe {
-            if req.temperature <= 0.0 {
-                ffi::llama_sampler_chain_add(guard.ptr, ffi::llama_sampler_init_greedy());
-            } else {
-                if req.top_p < 1.0 {
-                    ffi::llama_sampler_chain_add(guard.ptr, ffi::llama_sampler_init_top_p(req.top_p, 1));
-                }
-                ffi::llama_sampler_chain_add(guard.ptr, ffi::llama_sampler_init_temp(req.temperature));
-                ffi::llama_sampler_chain_add(guard.ptr, ffi::llama_sampler_init_dist(req.seed));
+            for step in plan {
+                let child = match step {
+                    SamplerStep::Penalties {
+                        n_vocab,
+                        penalty_last_n,
+                        penalty_repeat,
+                        penalty_freq,
+                        penalty_present,
+                    } => ffi::llama_sampler_init_penalties(
+                        n_vocab,
+                        penalty_last_n,
+                        penalty_repeat,
+                        penalty_freq,
+                        penalty_present,
+                    ),
+                    SamplerStep::TopK(k) => ffi::llama_sampler_init_top_k(k),
+                    SamplerStep::TopP { p, min_keep } => ffi::llama_sampler_init_top_p(p, min_keep),
+                    SamplerStep::Temp(t) => ffi::llama_sampler_init_temp(t),
+                    SamplerStep::Dist { seed } => ffi::llama_sampler_init_dist(seed),
+                    SamplerStep::Greedy => ffi::llama_sampler_init_greedy(),
+                };
+                ffi::llama_sampler_chain_add(guard.ptr, child);
             }
         }
         Ok(guard)
@@ -3084,5 +4179,364 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn split_thinking_and_json_extraction_handle_qwen_rewriter_outputs() {
+        // 1. Standard `<think>...</think>` followed by JSON with braces inside string values.
+        let raw = "<think>Let me analyze {the scene} carefully.\n</think>\nSure:\n{\"draft\": true}\n{\"rewritten_prompt\": \"A {glowing} lantern with \\\"gold\\\" trim\", \"wh_ratio\": \"16:9\"}";
+        let sp = split_thinking(raw);
+        assert_eq!(sp.thought, "Let me analyze {the scene} carefully.");
+        assert!(sp.answer.starts_with("Sure:"));
+        assert_eq!(strip_thinking(raw), sp.answer);
+
+        let spans = extract_balanced_json_objects(sp.answer);
+        assert_eq!(spans.len(), 2);
+        let last = extract_last_json_object(raw).expect("last json");
+        assert_eq!(
+            last["rewritten_prompt"],
+            "A {glowing} lantern with \"gold\" trim"
+        );
+        assert_eq!(last["wh_ratio"], "16:9");
+
+        // 2. Chat-template pre-opened `<think>` (no opening tag in decode, only `</think>`).
+        let pre_opened = "step 1\nstep 2</think> {\"rewrited_prompt\": \"sunny meadow\"}";
+        let sp2 = split_thinking(pre_opened);
+        assert_eq!(sp2.thought, "step 1\nstep 2");
+        assert_eq!(sp2.answer, "{\"rewrited_prompt\": \"sunny meadow\"}");
+        let matched = extract_json_object_with_key(
+            pre_opened,
+            &["rewritten_prompt", "rewrited_prompt"],
+        )
+        .expect("matched key");
+        assert_eq!(matched["rewrited_prompt"], "sunny meadow");
+
+        // 3. Unclosed `<think>` (budget ran out mid-thought) -> empty answer, no JSON.
+        let truncated = "<think>still thinking {\"rewritten_prompt\": \"never finished\"}";
+        let sp3 = split_thinking(truncated);
+        assert!(sp3.thought.starts_with("still thinking"));
+        assert_eq!(sp3.answer, "");
+        assert!(extract_last_json_object(truncated).is_none());
+
+        // 4. Plain response without think tags.
+        let plain = "  {\"ok\": 1}  ";
+        assert_eq!(split_thinking(plain), SplitThinking { thought: "", answer: "{\"ok\": 1}" });
+        assert_eq!(extract_last_json_object(plain).unwrap()["ok"], 1);
+    }
+
+    #[test]
+    fn build_sampler_plan_wires_presence_penalty_for_greedy_and_stochastic_chains() {
+        // flux.3-klein upsampler: greedy + presence_penalty = 1.5.
+        let klein = build_sampler_plan(0.0, 1.0, None, Some(1.5), 0, 151_936, 4096)
+            .expect("klein greedy + penalty");
+        assert_eq!(
+            klein,
+            vec![
+                SamplerStep::Penalties {
+                    n_vocab: 151_936,
+                    penalty_last_n: 4096,
+                    penalty_repeat: 1.0,
+                    penalty_freq: 0.0,
+                    penalty_present: 1.5,
+                },
+                SamplerStep::Greedy,
+            ]
+        );
+
+        // qwen-image-2 PE-T2I: temp=1.0, top_p=0.95, top_k=20, presence_penalty=1.5.
+        let pe = build_sampler_plan(1.0, 0.95, Some(20), Some(1.5), 42, 151_936, 16256)
+            .expect("qwen-image-2 PE-T2I");
+        assert_eq!(
+            pe,
+            vec![
+                SamplerStep::Penalties {
+                    n_vocab: 151_936,
+                    penalty_last_n: 16256,
+                    penalty_repeat: 1.0,
+                    penalty_freq: 0.0,
+                    penalty_present: 1.5,
+                },
+                SamplerStep::TopK(20),
+                SamplerStep::TopP { p: 0.95, min_keep: 1 },
+                SamplerStep::Temp(1.0),
+                SamplerStep::Dist { seed: 42 },
+            ]
+        );
+
+        // presence_penalty = Some(0.0) or None omits the penalties sampler.
+        let zero_pen = build_sampler_plan(0.0, 1.0, None, Some(0.0), 0, 1000, 512).unwrap();
+        assert_eq!(zero_pen, vec![SamplerStep::Greedy]);
+
+        // Non-finite presence_penalty is refused.
+        assert!(build_sampler_plan(0.0, 1.0, None, Some(f32::NAN), 0, 1000, 512).is_err());
+        assert!(build_sampler_plan(0.0, 1.0, None, Some(f32::INFINITY), 0, 1000, 512).is_err());
+    }
+
+    #[test]
+    fn right_padded_batch_matches_flux3_klein_pad_multiple_80_and_pos_id_1() {
+        let cfg = RightPadConfig::flux3_klein();
+        assert_eq!(cfg.pad_multiple, 80);
+        assert_eq!(cfg.max_length, 4096);
+        assert_eq!(cfg.pad_position_id, 1);
+        const PAD: i32 = 151_643;
+
+        // 1. Short prompt (5 tokens) -> padded to 80, pos = [0,1,2,3,4, 1,1,...], mask = [1x5, 0x75].
+        let b1 = build_right_padded_batch(&[10, 11, 12, 13, 14], PAD, cfg).expect("pad 5");
+        assert_eq!(b1.real_len, 5);
+        assert_eq!(b1.padded_len, 80);
+        assert_eq!(b1.tokens.len(), 80);
+        assert_eq!(&b1.tokens[..5], &[10, 11, 12, 13, 14]);
+        assert!(b1.tokens[5..].iter().all(|&t| t == PAD));
+        assert_eq!(&b1.position_ids[..5], &[0, 1, 2, 3, 4]);
+        assert!(b1.position_ids[5..].iter().all(|&p| p == 1));
+        assert!(b1.attention_mask[..5].iter().all(|&m| m == 1));
+        assert!(b1.attention_mask[5..].iter().all(|&m| m == 0));
+
+        // 2. Exact multiple of 80 -> zero pad tokens added.
+        let exact: Vec<i32> = (0..80).collect();
+        let b2 = build_right_padded_batch(&exact, PAD, cfg).expect("pad 80");
+        assert_eq!(b2.real_len, 80);
+        assert_eq!(b2.padded_len, 80);
+        assert!(b2.attention_mask.iter().all(|&m| m == 1));
+        assert_eq!(b2.position_ids, (0..80).collect::<Vec<i32>>());
+
+        // 3. 81 tokens -> padded to 160.
+        let over: Vec<i32> = (0..81).collect();
+        let b3 = build_right_padded_batch(&over, PAD, cfg).expect("pad 81");
+        assert_eq!(b3.real_len, 81);
+        assert_eq!(b3.padded_len, 160);
+        assert_eq!(b3.position_ids[80], 80);
+        assert_eq!(b3.position_ids[81], 1);
+        assert_eq!(b3.attention_mask[80], 1);
+        assert_eq!(b3.attention_mask[81], 0);
+
+        // 4. 4090 tokens -> ceil(4090/80)*80 = 4160, capped at 4096 (6 pad tokens at pos = 1).
+        let near_cap: Vec<i32> = (0..4090).collect();
+        let b4 = build_right_padded_batch(&near_cap, PAD, cfg).expect("pad 4090");
+        assert_eq!(b4.real_len, 4090);
+        assert_eq!(b4.padded_len, 4096);
+        assert_eq!(b4.position_ids[4089], 4089);
+        assert!(b4.position_ids[4090..4096].iter().all(|&p| p == 1));
+        assert!(b4.attention_mask[4090..4096].iter().all(|&m| m == 0));
+
+        // 5. Over max_length (5000 tokens) -> truncated to 4096.
+        let huge: Vec<i32> = (0..5000).collect();
+        let b5 = build_right_padded_batch(&huge, PAD, cfg).expect("truncate 5000");
+        assert_eq!(b5.real_len, 4096);
+        assert_eq!(b5.padded_len, 4096);
+        assert!(b5.attention_mask.iter().all(|&m| m == 1));
+    }
+
+    #[test]
+    fn hidden_state_spec_max_layer_early_exit_and_drop_idx_with_masks_round_trip() {
+        // Early-exit validation: FLUX.2 Mistral3 stops at layer 30 (indices 0..=29).
+        let mut spec = HiddenStateSpec {
+            targets: vec![
+                HiddenStateTarget::LayerOut(9),
+                HiddenStateTarget::LayerOut(19),
+                HiddenStateTarget::LayerOut(29),
+            ],
+            max_layer: Some(30),
+            ..HiddenStateSpec::default()
+        };
+        assert_eq!(spec.required_layer_count(), Some(30));
+        spec.validate().expect("valid max_layer=30");
+
+        // Target l_out-30 with max_layer=30 must be rejected.
+        spec.targets.push(HiddenStateTarget::LayerOut(30));
+        assert!(spec.validate().is_err());
+
+        // Single-batch early-exit arming fires only once ALL targets capture all tokens.
+        let mut cap = HiddenStateCaptureState::new(&[
+            HiddenStateTarget::LayerOut(9),
+            HiddenStateTarget::LayerOut(29),
+        ])
+        .unwrap();
+        cap.arm_early_exit(4);
+        cap.record_f32_rows("l_out-9", 2, 4, &[1.0; 8]).unwrap();
+        assert!(!cap.should_early_exit());
+        cap.record_f32_rows("l_out-29", 2, 4, &[2.0; 8]).unwrap();
+        assert!(cap.should_early_exit());
+        cap.mark_early_exited();
+        assert!(cap.early_exited());
+
+        // Qwen-Image-2 `_drop_idx` slicing + `image_pad_mask` + `attention_mask` + safetensors.
+        let mut cap_qi2 =
+            HiddenStateCaptureState::new(&[HiddenStateTarget::LayerOut(35)]).unwrap();
+        // 5 tokens x dim 2: rows [0,1] are system prefix (dropped), [2,3,4] kept.
+        cap_qi2
+            .record_f32_rows(
+                "l_out-35",
+                2,
+                5,
+                &[0.0, 0.1, 1.0, 1.1, 2.0, 2.1, 3.0, 3.1, 4.0, 4.1],
+            )
+            .unwrap();
+        let qi2_spec = HiddenStateSpec {
+            targets: vec![HiddenStateTarget::LayerOut(35)],
+            dtype: HiddenStateDtype::F32,
+            drop_idx: 2,
+            return_image_pad_mask: true,
+            ..HiddenStateSpec::default()
+        };
+        let out = cap_qi2
+            .assemble_with_options(
+                &qi2_spec,
+                vec![TOKEN_TAG_TEXT, TOKEN_TAG_TEXT, TOKEN_TAG_VISION, TOKEN_TAG_VISION, TOKEN_TAG_TEXT],
+                Some(vec![1, 1, 1, 1, 0]),
+                Some(vec![false, false, true, true, false]),
+                HiddenStateStats::default(),
+            )
+            .expect("assemble qi2");
+        assert_eq!(out.shape, [3, 2]);
+        assert_eq!(out.token_tags, vec![TOKEN_TAG_VISION, TOKEN_TAG_VISION, TOKEN_TAG_TEXT]);
+        assert_eq!(out.attention_mask, Some(vec![1, 1, 0]));
+        assert_eq!(out.image_pad_mask, Some(vec![true, true, false]));
+        assert_eq!(out.stats.prompt_tokens, 3);
+        assert_eq!(out.stats.vision_tokens, 2);
+        assert_eq!(out.stats.text_tokens, 1);
+
+        let decoded: Vec<f32> = out
+            .bytes()
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        assert_eq!(decoded, vec![2.0, 2.1, 3.0, 3.1, 4.0, 4.1]);
+
+        // Safetensors includes `attention_mask` and `image_pad_mask` when present.
+        let st = encode_hidden_states_safetensors(&out).expect("encode safetensors");
+        let hdr_len = u64::from_le_bytes(st[..8].try_into().unwrap()) as usize;
+        let hdr: serde_json::Value = serde_json::from_slice(&st[8..8 + hdr_len]).unwrap();
+        assert_eq!(hdr["attention_mask"]["shape"], serde_json::json!([3]));
+        assert_eq!(hdr["image_pad_mask"]["shape"], serde_json::json!([3]));
+        let data = &st[8 + hdr_len..];
+        let am_start = hdr["attention_mask"]["data_offsets"][0].as_u64().unwrap() as usize;
+        let am_end = hdr["attention_mask"]["data_offsets"][1].as_u64().unwrap() as usize;
+        assert_eq!(&data[am_start..am_end], &[1u8, 1, 0]);
+        let im_start = hdr["image_pad_mask"]["data_offsets"][0].as_u64().unwrap() as usize;
+        let im_end = hdr["image_pad_mask"]["data_offsets"][1].as_u64().unwrap() as usize;
+        assert_eq!(&data[im_start..im_end], &[1u8, 1, 0]);
+
+        // drop_idx >= seq_len must be refused.
+        assert!(slice_hidden_state_prefix(out.clone(), 3).is_err());
+        assert!(slice_hidden_state_prefix(out, 10).is_err());
+    }
+
+    #[test]
+    fn gemma4_49_layer_targets_normalization_and_diffusers_interleaved_packing() {
+        // 48 transformer layers -> 49 targets: `embd` + `l_out-0..47`, total packed dim 188160.
+        let targets48 = gemma4_all_layer_targets(GEMMA4_12B_NUM_LAYERS);
+        assert_eq!(targets48.len(), 49);
+        assert_eq!(targets48[0], HiddenStateTarget::InputEmbeddings);
+        assert_eq!(targets48[0].tensor_name(), "embd");
+        assert_eq!(targets48[1], HiddenStateTarget::LayerOut(0));
+        assert_eq!(targets48[48], HiddenStateTarget::LayerOut(47));
+        assert_eq!(targets48[48].tensor_name(), "l_out-47");
+        assert_eq!(GEMMA4_12B_PACKED_DIM, 188_160);
+
+        // Verify exact per-layer mean/max-min normalization over valid non-pad tokens only,
+        // and exact Diffusers `(t, d, l) -> (t * D + d) * L + l` interleaved packing.
+        // seq_len = 3 (token 0 = pad with extreme outliers, tokens 1..=2 = valid), D = 2, L = 2.
+        let valid_mask = [false, true, true];
+        let layer0 = [
+            999.0, -999.0, // pad token 0 (must be ignored in stats and zeroed in output)
+            1.0, 3.0, // token 1
+            5.0, 7.0, // token 2 -> valid vals [1,3,5,7]: mean = 4.0, min = 1.0, max = 7.0, range = 6.0
+        ];
+        let layer1 = [
+            -500.0, 500.0, // pad token 0
+            10.0, 20.0, // token 1
+            30.0, 40.0, // token 2 -> valid vals [10,20,30,40]: mean = 25.0, min = 10.0, max = 40.0, range = 30.0
+        ];
+        let scale = 8.0f32;
+        let eps = 1e-6f32;
+
+        let packed = normalize_and_pack_gemma_hidden_states(
+            &[&layer0, &layer1],
+            3,
+            2,
+            &valid_mask,
+            scale,
+            eps,
+        )
+        .expect("normalize and pack");
+        assert_eq!(packed.len(), 3 * 2 * 2);
+
+        // Token 0 (pad) must be strictly zero.
+        assert_eq!(&packed[0..4], &[0.0, 0.0, 0.0, 0.0]);
+
+        // Token 1: interleaved [(d=0,l=0), (d=0,l=1), (d=1,l=0), (d=1,l=1)].
+        let mean0 = (16.0 / (4.0 + f64::from(eps))) as f32;
+        let denom0 = 6.0 + eps;
+        let mean1 = (100.0 / (4.0 + f64::from(eps))) as f32;
+        let denom1 = 30.0 + eps;
+        let expected_tok1 = [
+            ((1.0 - mean0) / denom0) * scale,
+            ((10.0 - mean1) / denom1) * scale,
+            ((3.0 - mean0) / denom0) * scale,
+            ((20.0 - mean1) / denom1) * scale,
+        ];
+        for (a, b) in packed[4..8].iter().zip(expected_tok1.iter()) {
+            assert!((a - b).abs() < 1e-5, "tok1 mismatch: {a} vs {b}");
+        }
+
+        // Token 2: [(d=0,l=0), (d=0,l=1), (d=1,l=0), (d=1,l=1)].
+        let expected_tok2 = [
+            ((5.0 - mean0) / denom0) * scale,
+            ((30.0 - mean1) / denom1) * scale,
+            ((7.0 - mean0) / denom0) * scale,
+            ((40.0 - mean1) / denom1) * scale,
+        ];
+        for (a, b) in packed[8..12].iter().zip(expected_tok2.iter()) {
+            assert!((a - b).abs() < 1e-5, "tok2 mismatch: {a} vs {b}");
+        }
+
+        // Raw interleaved packing (without normalization).
+        let raw_packed = pack_gemma_hidden_states_raw(&[&layer0, &layer1], 3, 2).unwrap();
+        // Token 1: [layer0[1,0]=1, layer1[1,0]=10, layer0[1,1]=3, layer1[1,1]=20]
+        assert_eq!(&raw_packed[4..8], &[1.0, 10.0, 3.0, 20.0]);
+
+        // End-to-end via HiddenStateCaptureState::assemble_with_options.
+        let mut cap = HiddenStateCaptureState::new(&[
+            HiddenStateTarget::InputEmbeddings,
+            HiddenStateTarget::LayerOut(0),
+        ])
+        .unwrap();
+        cap.record_f32_rows("embd", 2, 3, &layer0).unwrap();
+        cap.record_f32_rows("l_out-0", 2, 3, &layer1).unwrap();
+        let spec = HiddenStateSpec {
+            targets: vec![
+                HiddenStateTarget::InputEmbeddings,
+                HiddenStateTarget::LayerOut(0),
+            ],
+            dtype: HiddenStateDtype::F32,
+            packing: HiddenStatePacking::GemmaLtx2Normalized {
+                scale_factor: scale,
+                eps,
+            },
+            ..HiddenStateSpec::default()
+        };
+        let out = cap
+            .assemble_with_options(
+                &spec,
+                vec![TOKEN_TAG_TEXT; 3],
+                Some(vec![0, 1, 1]),
+                None,
+                HiddenStateStats::default(),
+            )
+            .expect("assemble gemma");
+        assert_eq!(out.shape, [3, 4]);
+        let got: Vec<f32> = out
+            .bytes()
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        assert_eq!(got, packed);
     }
 }

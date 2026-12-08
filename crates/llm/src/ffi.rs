@@ -932,11 +932,12 @@ pub use ffi_gen::{
     llama_model_n_ctx_train, llama_model_n_embd, llama_model_n_layer, llama_model_n_params,
     llama_model_size, llama_n_batch, llama_n_ctx, llama_sampler_accept, llama_sampler_chain_add,
     llama_sampler_chain_default_params, llama_sampler_chain_init, llama_sampler_free,
-    llama_sampler_init_dist, llama_sampler_init_greedy, llama_sampler_init_temp,
-    llama_sampler_init_top_k, llama_sampler_init_top_p, llama_sampler_reset, llama_sampler_sample,
-    llama_set_embeddings, llama_set_embeddings_layer_inp, llama_synchronize, llama_token_to_piece,
-    llama_tokenize, llama_vocab_bos, llama_vocab_eos, llama_vocab_eot, llama_vocab_is_eog,
-    llama_vocab_n_tokens,
+    llama_sampler_init_dist, llama_sampler_init_greedy, llama_sampler_init_penalties,
+    llama_sampler_init_temp, llama_sampler_init_top_k, llama_sampler_init_top_p,
+    llama_sampler_reset, llama_sampler_sample, llama_set_embeddings,
+    llama_set_embeddings_layer_inp, llama_synchronize, llama_token_to_piece, llama_tokenize,
+    llama_vocab_bos, llama_vocab_eos, llama_vocab_eot, llama_vocab_is_eog, llama_vocab_n_tokens,
+    llama_vocab_pad,
 };
 
 #[cfg(all(feature = "llama", cozy_llama_shim))]
