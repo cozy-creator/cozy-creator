@@ -45,6 +45,7 @@ use crate::engine::{
 use crate::engine::live::LlamaEngine;
 use crate::ffi::MemoryBreakdown;
 use crate::loader::{open_checkpoint_by_id, GgufMetadataPlan, LoadPlanOptions};
+use crate::mmproj::{checkpoint_has_vision_encoder, ensure_cached_mmproj};
 use crate::vision::MultimodalPayload;
 
 pub use executor_api::{MAX_FRAME, SEALED_ENV_NAMES, read_frame, write_frame};
@@ -492,6 +493,9 @@ pub struct LoadedConstruction {
     pub checkpoint: Checkpoint,
     pub plan: GgufMetadataPlan,
     pub weight_bytes: u64,
+    /// Trusted `mmproj` GGUF path (explicit CLI `--mmproj` or auto-synthesized under
+    /// `<root>/mmproj-cache/` from the checkpoint's vision encoder).
+    pub mmproj_path: Option<PathBuf>,
     #[cfg(feature = "llama")]
     pub engine: LlamaEngine,
 }
@@ -990,18 +994,62 @@ impl ExecutorServer {
 
         let weight_bytes = plan.total_weight_bytes();
 
-        #[cfg(feature = "llama")]
-        let engine = match LlamaEngine::load_from_checkpoint(
-            &checkpoint,
-            &plan,
-            &self.engine_config,
-            Some(self.allocator.clone()),
-        ) {
-            Ok(mut eng) => {
-                eng.set_metadata_plan_ms(metadata_plan_ms);
-                eng
+        // Automatically synthesize & cache a `libmtmd`-compatible `mmproj` GGUF v3 under the
+        // trusted executor `<root>/mmproj-cache/` whenever no explicit `--mmproj` was configured
+        // and the TensorFS checkpoint contains a supported multimodal vision encoder.
+        let mut mmproj_synth_ms: Option<f64> = None;
+        let resolved_mmproj: Option<PathBuf> = if let Some(explicit) = &self.engine_config.mmproj_path
+        {
+            Some(explicit.clone())
+        } else if checkpoint_has_vision_encoder(&checkpoint, component) {
+            let t_mmproj = Instant::now();
+            match ensure_cached_mmproj(&checkpoint, component, &self.root) {
+                Ok(res) => {
+                    mmproj_synth_ms = Some(t_mmproj.elapsed().as_secs_f64() * 1000.0);
+                    tracing::info!(
+                        path = %res.path.display(),
+                        cache_hit = res.cache_hit,
+                        tensors = res.tensor_count,
+                        bytes = res.bytes_on_disk,
+                        "resolved TensorFS mmproj vision projector"
+                    );
+                    Some(res.path)
+                }
+                Err(err) => {
+                    return refusal("load", "mmproj_synthesis_failed", err.to_string());
+                }
             }
-            Err(err) => return refusal("load", "model_load_failed", err.to_string()),
+        } else {
+            None
+        };
+
+        #[cfg(feature = "llama")]
+        let engine = {
+            let mut load_config = self.engine_config.clone();
+            if load_config.mmproj_path.is_none()
+                && let Some(auto_mmproj) = &resolved_mmproj
+            {
+                if crate::vision::MtmdVisionContext::is_available() {
+                    load_config.mmproj_path = Some(auto_mmproj.clone());
+                } else {
+                    tracing::warn!(
+                        path = %auto_mmproj.display(),
+                        "auto-synthesized mmproj skipped because cozy-llama was compiled without libmtmd"
+                    );
+                }
+            }
+            match LlamaEngine::load_from_checkpoint(
+                &checkpoint,
+                &plan,
+                &load_config,
+                Some(self.allocator.clone()),
+            ) {
+                Ok(mut eng) => {
+                    eng.set_metadata_plan_ms(metadata_plan_ms);
+                    eng
+                }
+                Err(err) => return refusal("load", "model_load_failed", err.to_string()),
+            }
         };
 
         let prepare_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1010,6 +1058,9 @@ impl ExecutorServer {
         let (filled_bytes, stages) = {
             let lt = engine.load_timings();
             let mut st = vec![("metadata_plan_ms".to_owned(), lt.metadata_plan_ms)];
+            if let Some(mm_ms) = mmproj_synth_ms {
+                st.push(("mmproj_synth_ms".to_owned(), mm_ms));
+            }
             if let Some(d2h) = lt.disk_to_host_ms {
                 st.push(("disk_to_host_ms".to_owned(), d2h));
             }
@@ -1021,7 +1072,13 @@ impl ExecutorServer {
             (Some(engine.filled_bytes()), st)
         };
         #[cfg(not(feature = "llama"))]
-        let (filled_bytes, stages) = (None, vec![("metadata_plan_ms".to_owned(), metadata_plan_ms)]);
+        let (filled_bytes, stages) = {
+            let mut st = vec![("metadata_plan_ms".to_owned(), metadata_plan_ms)];
+            if let Some(mm_ms) = mmproj_synth_ms {
+                st.push(("mmproj_synth_ms".to_owned(), mm_ms));
+            }
+            (None, st)
+        };
 
         #[cfg(feature = "cuda")]
         let (device_free_bytes, device_total_bytes) = self
@@ -1053,6 +1110,7 @@ impl ExecutorServer {
                 checkpoint,
                 plan,
                 weight_bytes,
+                mmproj_path: resolved_mmproj,
                 #[cfg(feature = "llama")]
                 engine,
             },
@@ -2876,5 +2934,137 @@ mod tests {
             "mmproj_path": "/etc/passwd",
         }))
         .is_err());
+    }
+
+    #[test]
+    fn on_load_auto_synthesizes_and_caches_mmproj_for_qwen3vl_checkpoint() {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Tensor};
+
+        let store_dir = tempfile::tempdir().expect("store dir");
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let store = Store::open(store_dir.path()).expect("open store");
+
+        let mut buf = Vec::new();
+        let mut tensors = Vec::new();
+        let mut push_f32 = |key: &str, shape: Vec<u64>, vals: &[f32]| {
+            let aligned = buf.len().next_multiple_of(4096);
+            buf.resize(aligned, 0);
+            let offset = buf.len() as u64;
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            tensors.push(Tensor {
+                key: key.to_owned(),
+                dtype: Dtype::F32,
+                shape,
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset,
+                    length: (vals.len() * 4) as u64,
+                }),
+            });
+        };
+
+        // Text + vision tensors (including 5D patch_embed.proj.weight).
+        push_f32("model.language_model.embed_tokens.weight", vec![8, 6], &[0.1; 48]);
+        push_f32("model.visual.patch_embed.proj.weight", vec![4, 3, 2, 2, 2], &[0.5; 96]);
+        push_f32("model.visual.patch_embed.proj.bias", vec![4], &[0.0; 4]);
+        push_f32("model.visual.pos_embed.weight", vec![16, 4], &[0.25; 64]);
+        push_f32("model.visual.merger.norm.weight", vec![4], &[1.0; 4]);
+        push_f32("model.visual.merger.norm.bias", vec![4], &[0.0; 4]);
+        push_f32("model.visual.merger.linear_fc1.weight", vec![16, 16], &[0.25; 256]);
+        push_f32("model.visual.merger.linear_fc1.bias", vec![16], &[0.0; 16]);
+        push_f32("model.visual.merger.linear_fc2.weight", vec![6, 16], &[0.25; 96]);
+        push_f32("model.visual.merger.linear_fc2.bias", vec![6], &[0.0; 6]);
+
+        let chunk_ref = store.put_bytes(&buf).expect("put chunk");
+        let mut gguf_kv = serde_json::Map::new();
+        gguf_kv.insert(
+            "general.architecture".into(),
+            json!({"type": "STRING", "value": "qwen3vl"}),
+        );
+        let mut config = Config::new();
+        config.insert("gguf".into(), Value::Object(gguf_kv));
+        config.insert(
+            "architectures".into(),
+            json!(["Qwen3VLForConditionalGeneration"]),
+        );
+        config.insert(
+            "vision_config".into(),
+            json!({
+                "depth": 1,
+                "hidden_size": 4,
+                "intermediate_size": 8,
+                "num_heads": 2,
+                "out_hidden_size": 6,
+                "patch_size": 2,
+                "spatial_merge_size": 2,
+                "num_position_embeddings": 16,
+            }),
+        );
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "text_encoder".into(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config,
+                tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .expect("header");
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+
+        let mut server = ExecutorServer::with_default_allocator(root_dir.path().to_path_buf());
+        let mut sink = Vec::new();
+
+        let load_cmd = Command::decode(
+            &serde_json::to_vec(&json!({
+                "cmd": "load",
+                "construction": "c-auto-mmproj",
+                "models": [{
+                    "name": "text_encoder",
+                    "store": store_dir.path().to_string_lossy(),
+                    "snapshot": format!("sha256:{}", header_ref.sha256),
+                    "components": ["text_encoder"],
+                }],
+            }))
+            .unwrap(),
+        )
+        .expect("decode load");
+
+        let reply = server
+            .handle(load_cmd, &mut sink)
+            .expect("handle load")
+            .expect("load reply");
+        assert_eq!(reply["ok"], true, "load reply: {reply}");
+
+        let loaded = server
+            .constructions
+            .get("c-auto-mmproj")
+            .expect("loaded construction");
+        let mmproj_path = loaded
+            .mmproj_path
+            .as_ref()
+            .expect("auto-synthesized mmproj path");
+        assert!(
+            mmproj_path.starts_with(
+                root_dir
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .join(crate::mmproj::MMPROJ_CACHE_DIR)
+            ),
+            "mmproj must live under trusted <root>/mmproj-cache/, got {}",
+            mmproj_path.display()
+        );
+        assert!(mmproj_path.is_file());
+        assert_eq!(&fs::read(mmproj_path).unwrap()[0..4], b"GGUF");
+        // EngineConfig template must remain unmutated so subsequent text-only models stay clean.
+        assert!(server.engine_config.mmproj_path.is_none());
     }
 }

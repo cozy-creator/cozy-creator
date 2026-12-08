@@ -16,6 +16,7 @@ use clap::Parser;
 use crate::allocator::{AccountingBackend, AllocatorBridge};
 use crate::engine::EngineConfig;
 use crate::loader::{open_checkpoint_by_id, GgufMetadataPlan};
+use crate::mmproj::checkpoint_has_vision_encoder;
 use crate::server::ExecutorServer;
 use tensorfs::store::{Checkpoint, Store};
 
@@ -322,6 +323,7 @@ fn inspect_checkpoint(
         "tensor_count": plan.tensors.len(),
         "total_weight_bytes": plan.total_weight_bytes(),
         "alignment": plan.alignment().map_err(|e| e.to_string())?,
+        "has_vision_encoder": checkpoint_has_vision_encoder(&ck, component),
     });
     println!(
         "{}",
@@ -381,7 +383,7 @@ fn run_generate(cli: &Cli) -> Result<(), String> {
         return Err("--presence-penalty must be finite".into());
     }
 
-    let config = engine_config_from_cli(cli);
+    let mut config = engine_config_from_cli(cli);
     let budget_bytes = cli.budget_mb.map(|mb| mb.saturating_mul(1024 * 1024));
 
     #[cfg(feature = "cuda")]
@@ -428,6 +430,24 @@ fn run_generate(cli: &Cli) -> Result<(), String> {
         )
         .map_err(|e| format!("metadata plan: {e}"))?;
         let metadata_plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
+        if config.mmproj_path.is_none()
+            && checkpoint_has_vision_encoder(&ck, cli.component.as_deref())
+        {
+            let res = crate::mmproj::ensure_cached_mmproj(
+                &ck,
+                cli.component.as_deref(),
+                &cli.root,
+            )
+            .map_err(|e| format!("synthesize mmproj: {e}"))?;
+            if crate::vision::MtmdVisionContext::is_available() {
+                config.mmproj_path = Some(res.path);
+            } else {
+                tracing::warn!(
+                    path = %res.path.display(),
+                    "auto-synthesized mmproj skipped because cozy-llama was compiled without libmtmd"
+                );
+            }
+        }
         let mut eng = LlamaEngine::load_from_checkpoint(
             &ck,
             &plan,
