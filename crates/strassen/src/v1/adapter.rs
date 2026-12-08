@@ -1,0 +1,1951 @@
+//! Runtime cross-cutting policies & generic LoRA rank-merge baking (`strassen::adapter`).
+//!
+//! Provides `#[non_exhaustive]` [`QuantPolicy`], [`AttentionPolicy`], [`LoraFormat`],
+//! [`LoraAdapter`], [`LoraSet`], and [`LoraDelta`] so quantization, attention backend
+//! selection, and LoRA/DoRA/plate adapters compose cleanly with zero edits to model crates.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::kernels::{QuantLane, SmArch};
+use crate::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+use crate::{Error, Result};
+
+/// Quantization lane preference attached to a [`crate::v1::ctx::StepCtx`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QuantPreference {
+    /// SM-aware automatic selection (preserves `fp8.rowwise`/`svdq.nvfp4`, uses `int8.convrot`
+    /// on `sm_86`/`sm_89`/`sm_120`, and BF16 on `sm_90`/`sm_100`/`sm_103` when stored BF16).
+    #[default]
+    Auto,
+    ForceBf16,
+    ForceFp16,
+    ForceInt8,
+    ForceFp8,
+    ForceSvdq,
+    ForceW4A8,
+}
+
+/// Cross-cutting quantization dispatch policy with optional per-layer/prefix overrides.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct QuantPolicy {
+    pub preference: QuantPreference,
+    /// Exact key or prefix overrides (longest matching prefix wins).
+    #[serde(default)]
+    pub layer_overrides: BTreeMap<String, QuantLane>,
+}
+
+impl QuantPolicy {
+    pub fn auto() -> Self {
+        Self::default()
+    }
+
+    pub fn force_bf16() -> Self {
+        Self {
+            preference: QuantPreference::ForceBf16,
+            layer_overrides: BTreeMap::new(),
+        }
+    }
+
+    pub fn force_int8() -> Self {
+        Self {
+            preference: QuantPreference::ForceInt8,
+            layer_overrides: BTreeMap::new(),
+        }
+    }
+
+    pub fn force_fp8() -> Self {
+        Self {
+            preference: QuantPreference::ForceFp8,
+            layer_overrides: BTreeMap::new(),
+        }
+    }
+
+    pub fn force_svdq() -> Self {
+        Self {
+            preference: QuantPreference::ForceSvdq,
+            layer_overrides: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_layer_override(
+        mut self,
+        key_or_prefix: impl Into<String>,
+        lane: QuantLane,
+    ) -> Self {
+        self.layer_overrides.insert(key_or_prefix.into(), lane);
+        self
+    }
+
+    /// Resolve the effective execution [`QuantLane`] for `layer_key` given its stored checkpoint
+    /// lane and target GPU [`SmArch`].
+    pub fn resolve_lane(&self, layer_key: &str, stored_lane: QuantLane, arch: SmArch) -> QuantLane {
+        if let Some(&exact) = self.layer_overrides.get(layer_key) {
+            return exact;
+        }
+        let mut best_prefix_len = 0usize;
+        let mut best_override: Option<QuantLane> = None;
+        for (prefix, &lane) in &self.layer_overrides {
+            if layer_key.starts_with(prefix.as_str()) && prefix.len() > best_prefix_len {
+                best_prefix_len = prefix.len();
+                best_override = Some(lane);
+            }
+        }
+        if let Some(lane) = best_override {
+            return lane;
+        }
+
+        match self.preference {
+            QuantPreference::Auto => match stored_lane {
+                QuantLane::Fp8Rowwise | QuantLane::SvdqNvfp4 | QuantLane::Nvfp4 => stored_lane,
+                QuantLane::Int8ConvRot => match arch {
+                    SmArch::Sm86 | SmArch::Sm89 | SmArch::Sm120 => QuantLane::Int8ConvRot,
+                    _ => QuantLane::Bf16,
+                },
+                other => other,
+            },
+            QuantPreference::ForceBf16 => QuantLane::Bf16,
+            QuantPreference::ForceFp16 => QuantLane::Fp16,
+            QuantPreference::ForceInt8 => QuantLane::Int8ConvRot,
+            QuantPreference::ForceFp8 => QuantLane::Fp8Rowwise,
+            QuantPreference::ForceSvdq => QuantLane::SvdqNvfp4,
+            QuantPreference::ForceW4A8 => QuantLane::W4A8ConvRot,
+        }
+    }
+}
+
+/// Attention kernel backend preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AttentionBackend {
+    #[default]
+    Auto,
+    Cudnn9,
+    Fa2,
+    Sol,
+    Attn4,
+    Sage3,
+}
+
+/// Cross-cutting attention kernel & sparse-attention schedule policy.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AttentionPolicy {
+    pub backend: AttentionBackend,
+    /// Number of initial denoising steps forced to dense attention.
+    pub dense_first_steps: usize,
+    /// Number of final denoising steps forced to dense attention.
+    pub dense_last_steps: usize,
+    /// Layer indices that always remain dense (e.g. high-outlier DiT blocks).
+    #[serde(default)]
+    pub outlier_layers: Vec<usize>,
+    /// Number of leading prefix tokens protected from sparse eviction (e.g. text tokens).
+    pub protected_prefix: usize,
+}
+
+impl AttentionPolicy {
+    pub fn auto() -> Self {
+        Self::default()
+    }
+
+    pub fn with_backend(mut self, backend: AttentionBackend) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    pub fn with_dense_windows(mut self, first_steps: usize, last_steps: usize) -> Self {
+        self.dense_first_steps = first_steps;
+        self.dense_last_steps = last_steps;
+        self
+    }
+
+    pub fn with_outlier_layers(mut self, layers: Vec<usize>) -> Self {
+        self.outlier_layers = layers;
+        self
+    }
+
+    pub fn with_protected_prefix(mut self, tokens: usize) -> Self {
+        self.protected_prefix = tokens;
+        self
+    }
+
+    /// Returns `true` if dense attention should be used for `(layer_idx, step_idx, total_steps)`.
+    pub fn should_use_dense(&self, layer_idx: usize, step_idx: usize, total_steps: usize) -> bool {
+        if matches!(
+            self.backend,
+            AttentionBackend::Auto | AttentionBackend::Cudnn9 | AttentionBackend::Fa2
+        ) {
+            return true;
+        }
+        if step_idx < self.dense_first_steps {
+            return true;
+        }
+        if self.dense_last_steps > 0
+            && total_steps > 0
+            && step_idx + self.dense_last_steps >= total_steps
+        {
+            return true;
+        }
+        self.outlier_layers.contains(&layer_idx)
+    }
+}
+
+/// Recognized LoRA / adapter checkpoint format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LoraFormat {
+    StandardLora,
+    DiffusersLora,
+    LycorisLoha,
+    LycorisLokr,
+    Dora,
+    MiniMaxPlate,
+}
+
+/// Logical tensor role inside an adapter checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LoraTensorRole {
+    /// Down-projection matrix `A` of shape `[rank, in_features]`.
+    Down,
+    /// Up-projection matrix `B` of shape `[out_features, rank]`.
+    Up,
+    /// Optional scalar `alpha` value (defaults to `rank` when omitted).
+    Alpha,
+    /// Optional DoRA per-output-row magnitude vector `m` of shape `[out_features]`.
+    DoraMagnitude,
+    /// LyCORIS LoHa factors.
+    HadaW1A,
+    HadaW1B,
+    HadaW2A,
+    HadaW2B,
+    /// LyCORIS LoKr factors.
+    LokrW1,
+    LokrW2,
+}
+
+/// Normalized result of parsing one raw adapter tensor key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedLoraKey {
+    /// Canonical target module path (without `.weight`, model wrapper prefixes stripped).
+    pub target_module: String,
+    pub role: LoraTensorRole,
+    pub format: LoraFormat,
+    /// Optional PEFT named adapter slot (e.g. `"default"` in `lora_A.default.weight`).
+    pub adapter_slot: Option<String>,
+}
+
+/// Strip standard model wrapper prefixes (`base_model.model.`, `transformer.`, `diffusion_model.`,
+/// `unet.`, `model.`, `plate.`, `minimax_plate.`, `h3_plate.`, `plates.minimax_h3.`, `orb360.`)
+/// and optional `.weight` suffix to produce a canonical target module path.
+pub fn canonicalize_module_key(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(stripped) = s.strip_suffix(".weight") {
+        s = stripped;
+    }
+    loop {
+        let next = if let Some(r) = s.strip_prefix("base_model.model.") {
+            r
+        } else if let Some(r) = s.strip_prefix("plates.minimax_h3.") {
+            r
+        } else if let Some(r) = s.strip_prefix("plates.minimax-h3.") {
+            r
+        } else if let Some(r) = s.strip_prefix("minimax_plate.") {
+            r
+        } else if let Some(r) = s.strip_prefix("h3_plate.") {
+            r
+        } else if let Some(r) = s.strip_prefix("plate.") {
+            r
+        } else if let Some(r) = s.strip_prefix("orb360.") {
+            r
+        } else if let Some(r) = s.strip_prefix("diffusion_model.") {
+            r
+        } else if let Some(r) = s.strip_prefix("transformer.") {
+            r
+        } else if let Some(r) = s.strip_prefix("unet.") {
+            r
+        } else if let Some(r) = s.strip_prefix("model.") {
+            r
+        } else {
+            break;
+        };
+        s = next;
+    }
+    s.to_owned()
+}
+
+/// Parse a raw safetensors / cozytensors LoRA key from PEFT, Diffusers, Kohya, LyCORIS,
+/// DoRA, MiniMax-H3 plates, or Orbit `orb360` into a canonical [`ParsedLoraKey`].
+pub fn parse_lora_key(raw_key: &str) -> Option<ParsedLoraKey> {
+    let key = raw_key.trim();
+    if key.is_empty() {
+        return None;
+    }
+
+    let is_minimax_plate = key.starts_with("plate.")
+        || key.starts_with("minimax_plate.")
+        || key.starts_with("h3_plate.")
+        || key.starts_with("plates.minimax_h3.")
+        || key.starts_with("plates.minimax-h3.");
+    let is_diffusers = key.starts_with("transformer.") || key.starts_with("unet.");
+
+    // Identify the role marker & extract (prefix_before_role, role, slot, detected_format).
+    let (raw_prefix, role, adapter_slot, base_format) = parse_role_suffix(key)?;
+
+    // Handle Kohya prefix markers (`lora_unet_`, `lora_transformer_`, `lora_te_`, `lora_te1_`, `lora_te2_`).
+    let (kohya_stripped, was_kohya) = strip_kohya_prefix(raw_prefix);
+
+    let target_module = canonicalize_module_key(kohya_stripped);
+    if target_module.is_empty() {
+        return None;
+    }
+
+    let format = if is_minimax_plate {
+        LoraFormat::MiniMaxPlate
+    } else if matches!(
+        base_format,
+        LoraFormat::Dora | LoraFormat::LycorisLoha | LoraFormat::LycorisLokr
+    ) {
+        base_format
+    } else if is_diffusers && !was_kohya {
+        LoraFormat::DiffusersLora
+    } else {
+        base_format
+    };
+
+    Some(ParsedLoraKey {
+        target_module,
+        role,
+        format,
+        adapter_slot,
+    })
+}
+
+fn strip_kohya_prefix(prefix: &str) -> (&str, bool) {
+    for marker in [
+        "lora_transformer_",
+        "lora_unet_",
+        "lora_te1_",
+        "lora_te2_",
+        "lora_te_",
+    ] {
+        if let Some(rest) = prefix.strip_prefix(marker) {
+            return (rest, true);
+        }
+    }
+    (prefix, false)
+}
+
+fn parse_role_suffix(key: &str) -> Option<(&str, LoraTensorRole, Option<String>, LoraFormat)> {
+    // 1. Named-slot PEFT / Diffusers forms:
+    //    `<prefix>.lora_A.<slot>.weight`, `<prefix>.lora_B.<slot>.weight`,
+    //    `<prefix>.lora_magnitude_vector.<slot>.weight`, `<prefix>.lora_magnitude_vector.<slot>`
+    for (marker, role, fmt) in [
+        (".lora_A.", LoraTensorRole::Down, LoraFormat::StandardLora),
+        (".lora_B.", LoraTensorRole::Up, LoraFormat::StandardLora),
+        (
+            ".lora_down.",
+            LoraTensorRole::Down,
+            LoraFormat::StandardLora,
+        ),
+        (".lora_up.", LoraTensorRole::Up, LoraFormat::StandardLora),
+        (
+            ".lora_magnitude_vector.",
+            LoraTensorRole::DoraMagnitude,
+            LoraFormat::Dora,
+        ),
+    ] {
+        if let Some((prefix, rest)) = key.rsplit_once(marker) {
+            if rest == "weight" {
+                return Some((prefix, role, None, fmt));
+            }
+            if let Some(slot) = rest.strip_suffix(".weight")
+                && !slot.is_empty()
+                && !slot.contains('.')
+            {
+                return Some((prefix, role, Some(slot.to_owned()), fmt));
+            }
+            if !rest.is_empty() && !rest.contains('.') && role == LoraTensorRole::DoraMagnitude {
+                return Some((prefix, role, Some(rest.to_owned()), fmt));
+            }
+        }
+    }
+
+    // 2. Direct terminal markers without `.weight` (alpha, dora_scale, lora_magnitude_vector)
+    for (suffix, role, fmt) in [
+        (
+            ".lora_alpha",
+            LoraTensorRole::Alpha,
+            LoraFormat::StandardLora,
+        ),
+        (".alpha", LoraTensorRole::Alpha, LoraFormat::StandardLora),
+        (
+            ".lora_magnitude_vector",
+            LoraTensorRole::DoraMagnitude,
+            LoraFormat::Dora,
+        ),
+        (
+            ".dora_scale",
+            LoraTensorRole::DoraMagnitude,
+            LoraFormat::Dora,
+        ),
+        (
+            ".hada_w1_a",
+            LoraTensorRole::HadaW1A,
+            LoraFormat::LycorisLoha,
+        ),
+        (
+            ".hada_w1_b",
+            LoraTensorRole::HadaW1B,
+            LoraFormat::LycorisLoha,
+        ),
+        (
+            ".hada_w2_a",
+            LoraTensorRole::HadaW2A,
+            LoraFormat::LycorisLoha,
+        ),
+        (
+            ".hada_w2_b",
+            LoraTensorRole::HadaW2B,
+            LoraFormat::LycorisLoha,
+        ),
+        (".lokr_w1", LoraTensorRole::LokrW1, LoraFormat::LycorisLokr),
+        (".lokr_w2", LoraTensorRole::LokrW2, LoraFormat::LycorisLokr),
+    ] {
+        if let Some(prefix) = key.strip_suffix(suffix) {
+            return Some((prefix, role, None, fmt));
+        }
+    }
+
+    // 3. Diffusers alternate `.lora.down.weight` / `.lora.up.weight`
+    for (suffix, role) in [
+        (".lora.down.weight", LoraTensorRole::Down),
+        (".lora.up.weight", LoraTensorRole::Up),
+    ] {
+        if let Some(prefix) = key.strip_suffix(suffix) {
+            return Some((prefix, role, None, LoraFormat::DiffusersLora));
+        }
+    }
+
+    None
+}
+
+/// One parsed low-rank layer delta (`B @ A` with optional DoRA per-row magnitude).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoraLayerDelta {
+    /// Canonical target module path (e.g. `"transformer_blocks.0.attn.to_q"`).
+    pub target_module: String,
+    pub in_features: usize,
+    pub out_features: usize,
+    pub rank: usize,
+    pub alpha: f32,
+    /// Down-projection matrix `A` in row-major `[rank, in_features]` (`f32`).
+    pub down: Vec<f32>,
+    /// Up-projection matrix `B` in row-major `[out_features, rank]` (`f32`).
+    pub up: Vec<f32>,
+    /// Optional DoRA magnitude vector `m` of length `out_features` (`f32`).
+    pub dora_magnitude: Option<Vec<f32>>,
+    pub format: LoraFormat,
+}
+
+impl LoraLayerDelta {
+    /// Construct and validate a low-rank layer delta.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        target_module: impl Into<String>,
+        in_features: usize,
+        out_features: usize,
+        rank: usize,
+        alpha: f32,
+        down: Vec<f32>,
+        up: Vec<f32>,
+        dora_magnitude: Option<Vec<f32>>,
+        format: LoraFormat,
+    ) -> Result<Self> {
+        if rank == 0 || in_features == 0 || out_features == 0 {
+            return Err(Error::Weights(format!(
+                "invalid LoRA dimensions rank={rank}, in={in_features}, out={out_features}"
+            )));
+        }
+        if !alpha.is_finite() {
+            return Err(Error::Weights(format!(
+                "invalid non-finite LoRA alpha {alpha}"
+            )));
+        }
+        let target_module = canonicalize_module_key(&target_module.into());
+        let expected_down = rank.checked_mul(in_features).ok_or_else(|| {
+            Error::Weights(format!(
+                "LoRA layer {target_module:?}: rank({rank}) * in({in_features}) overflows usize"
+            ))
+        })?;
+        if down.len() != expected_down {
+            return Err(Error::Weights(format!(
+                "LoRA layer {target_module:?}: down length {} != rank({rank}) * in({in_features})",
+                down.len()
+            )));
+        }
+        let expected_up = out_features.checked_mul(rank).ok_or_else(|| {
+            Error::Weights(format!(
+                "LoRA layer {target_module:?}: out({out_features}) * rank({rank}) overflows usize"
+            ))
+        })?;
+        if up.len() != expected_up {
+            return Err(Error::Weights(format!(
+                "LoRA layer {target_module:?}: up length {} != out({out_features}) * rank({rank})",
+                up.len()
+            )));
+        }
+        if let Some(ref mag) = dora_magnitude
+            && mag.len() != out_features
+        {
+            return Err(Error::Weights(format!(
+                "LoRA layer {target_module:?}: DoRA magnitude length {} != out({out_features})",
+                mag.len()
+            )));
+        }
+        Ok(Self {
+            target_module,
+            in_features,
+            out_features,
+            rank,
+            alpha,
+            down,
+            up,
+            dora_magnitude,
+            format,
+        })
+    }
+}
+
+/// Borrowed runtime low-rank delta descriptor returned by [`LoraSet::deltas_for`] for
+/// hot-swapped execution inside `nn::Linear` without mutating base weights.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct LoraDelta<'a> {
+    pub adapter_name: &'a str,
+    pub target_module: &'a str,
+    pub in_features: usize,
+    pub out_features: usize,
+    pub rank: usize,
+    /// Intrinsic LoRA scale `alpha / rank` (used inside DoRA direction `V = W + lora_scale * B @ A`).
+    pub lora_scale: f32,
+    /// Runtime adapter strength multiplier.
+    pub strength: f32,
+    /// Precomputed `(alpha / rank) * adapter_strength` for standard LoRA baking/deltas.
+    pub effective_scale: f32,
+    /// Row-major `A` (`[rank, in_features]`).
+    pub down: &'a [f32],
+    /// Row-major `B` (`[out_features, rank]`).
+    pub up: &'a [f32],
+    /// Optional DoRA row magnitude vector (`[out_features]`).
+    pub dora_magnitude: Option<&'a [f32]>,
+    pub format: LoraFormat,
+}
+
+/// One loaded LoRA / DoRA / MiniMax-H3 plate adapter with its runtime strength multiplier.
+#[derive(Debug, Clone)]
+pub struct LoraAdapter {
+    pub name: String,
+    pub format: LoraFormat,
+    pub strength: f32,
+    layers: BTreeMap<String, LoraLayerDelta>,
+    /// Secondary lookup mapping underscore-flattened keys (e.g. Kohya `down_blocks_0_to_q`)
+    /// to their stored key in `layers`.
+    underscore_index: HashMap<String, String>,
+}
+
+impl LoraAdapter {
+    /// Construct a `LoraAdapter` from validated [`LoraLayerDelta`] entries.
+    pub fn from_layers(
+        name: impl Into<String>,
+        format: LoraFormat,
+        strength: f32,
+        layer_list: Vec<LoraLayerDelta>,
+    ) -> Self {
+        let mut layers = BTreeMap::new();
+        let mut underscore_index = HashMap::new();
+        for layer in layer_list {
+            let flat = layer.target_module.replace('.', "_");
+            underscore_index.insert(flat, layer.target_module.clone());
+            layers.insert(layer.target_module.clone(), layer);
+        }
+        Self {
+            name: name.into(),
+            format,
+            strength,
+            layers,
+            underscore_index,
+        }
+    }
+
+    /// Number of target modules affected by this adapter.
+    pub fn len(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+
+    /// Iterate over all target module keys in this adapter.
+    pub fn target_modules(&self) -> impl Iterator<Item = &str> {
+        self.layers.keys().map(String::as_str)
+    }
+
+    /// Look up the layer delta for `module_key` (canonicalized, with Kohya dot-to-underscore
+    /// fallback matching).
+    pub fn get(&self, module_key: &str) -> Option<&LoraLayerDelta> {
+        let canon = canonicalize_module_key(module_key);
+        if let Some(layer) = self.layers.get(&canon) {
+            return Some(layer);
+        }
+        let flat = canon.replace('.', "_");
+        let mapped = self.underscore_index.get(&flat)?;
+        self.layers.get(mapped)
+    }
+
+    /// Parse a `.safetensors` buffer (BF16 / F16 / F32 tensors) into a validated [`LoraAdapter`].
+    ///
+    /// Pure safe Rust with strict header & byte-range bounds checking.
+    pub fn from_safetensors_bytes(
+        name: impl Into<String>,
+        bytes: &[u8],
+        strength: f32,
+    ) -> Result<Self> {
+        let name = name.into();
+        if !strength.is_finite() {
+            return Err(Error::Weights(format!(
+                "safetensors adapter {name:?} has non-finite strength {strength}"
+            )));
+        }
+        if bytes.len() < 8 {
+            return Err(Error::Weights(format!(
+                "safetensors adapter {name:?} is truncated ({} bytes < 8-byte header length)",
+                bytes.len()
+            )));
+        }
+        let header_len_u64 = u64::from_le_bytes(
+            bytes[0..8]
+                .try_into()
+                .map_err(|_| Error::Weights("invalid safetensors header length".into()))?,
+        );
+        let header_len = usize::try_from(header_len_u64).map_err(|_| {
+            Error::Weights(format!(
+                "safetensors adapter {name:?} header length {header_len_u64} overflows usize"
+            ))
+        })?;
+        let data_start = 8usize
+            .checked_add(header_len)
+            .ok_or_else(|| Error::Weights("safetensors header length overflow".into()))?;
+        if data_start > bytes.len() {
+            return Err(Error::Weights(format!(
+                "safetensors adapter {name:?} header length {header_len} exceeds file size {}",
+                bytes.len()
+            )));
+        }
+        let header_json: Value = serde_json::from_slice(&bytes[8..data_start])?;
+        let obj = header_json.as_object().ok_or_else(|| {
+            Error::Weights(format!(
+                "safetensors adapter {name:?} header is not a JSON object"
+            ))
+        })?;
+        let payload = &bytes[data_start..];
+
+        struct PartialLayer {
+            down: Option<(Vec<usize>, Vec<f32>)>,
+            up: Option<(Vec<usize>, Vec<f32>)>,
+            alpha: Option<f32>,
+            dora: Option<Vec<f32>>,
+            format: LoraFormat,
+            adapter_slot: Option<Option<String>>,
+        }
+
+        let mut partials: BTreeMap<String, PartialLayer> = BTreeMap::new();
+        let mut overall_format = LoraFormat::StandardLora;
+
+        for (raw_key, meta) in obj {
+            if raw_key == "__metadata__" {
+                continue;
+            }
+            let Some(parsed) = parse_lora_key(raw_key) else {
+                continue;
+            };
+            let dtype = meta
+                .get("dtype")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::Weights(format!("tensor {raw_key:?} missing dtype")))?;
+            let shape: Vec<usize> = meta
+                .get("shape")
+                .and_then(Value::as_array)
+                .ok_or_else(|| Error::Weights(format!("tensor {raw_key:?} missing shape")))?
+                .iter()
+                .map(|v| {
+                    v.as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| {
+                            Error::Weights(format!("tensor {raw_key:?} invalid shape dim"))
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let offsets = meta
+                .get("data_offsets")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    Error::Weights(format!("tensor {raw_key:?} missing data_offsets"))
+                })?;
+            if offsets.len() != 2 {
+                return Err(Error::Weights(format!(
+                    "tensor {raw_key:?} data_offsets must have 2 elements"
+                )));
+            }
+            let start = offsets[0]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    Error::Weights(format!("tensor {raw_key:?} invalid start offset"))
+                })?;
+            let end = offsets[1]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| Error::Weights(format!("tensor {raw_key:?} invalid end offset")))?;
+            if start > end || end > payload.len() {
+                return Err(Error::Weights(format!(
+                    "tensor {raw_key:?} byte range [{start}..{end}) out of bounds for {} B payload",
+                    payload.len()
+                )));
+            }
+            let expected_elems: usize = shape
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| {
+                    Error::Weights(format!(
+                        "tensor {raw_key:?} shape {shape:?} overflows usize element count"
+                    ))
+                })?;
+            let values = decode_safetensors_f32(raw_key, dtype, &payload[start..end])?;
+            if values.len() != expected_elems {
+                return Err(Error::Weights(format!(
+                    "tensor {raw_key:?} decoded {} elems != shape {shape:?} ({expected_elems})",
+                    values.len()
+                )));
+            }
+
+            let entry = partials
+                .entry(parsed.target_module.clone())
+                .or_insert_with(|| PartialLayer {
+                    down: None,
+                    up: None,
+                    alpha: None,
+                    dora: None,
+                    format: parsed.format,
+                    adapter_slot: None,
+                });
+            if parsed.role != LoraTensorRole::Alpha {
+                match &entry.adapter_slot {
+                    None => entry.adapter_slot = Some(parsed.adapter_slot.clone()),
+                    Some(prev) if prev != &parsed.adapter_slot => {
+                        return Err(Error::Weights(format!(
+                            "adapter {name:?} layer {:?} has conflicting adapter slots {prev:?} vs {:?} (tensor {raw_key:?})",
+                            parsed.target_module, parsed.adapter_slot
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
+            if parsed.format == LoraFormat::MiniMaxPlate
+                || (parsed.format == LoraFormat::Dora && entry.format != LoraFormat::MiniMaxPlate)
+            {
+                entry.format = parsed.format;
+            }
+            if overall_format == LoraFormat::StandardLora {
+                overall_format = parsed.format;
+            } else if parsed.format == LoraFormat::MiniMaxPlate {
+                overall_format = LoraFormat::MiniMaxPlate;
+            } else if parsed.format == LoraFormat::Dora
+                && overall_format != LoraFormat::MiniMaxPlate
+            {
+                overall_format = LoraFormat::Dora;
+            }
+
+            match parsed.role {
+                LoraTensorRole::Down => entry.down = Some((shape, values)),
+                LoraTensorRole::Up => entry.up = Some((shape, values)),
+                LoraTensorRole::Alpha => {
+                    if values.len() != 1 {
+                        return Err(Error::Weights(format!(
+                            "adapter {name:?} tensor {raw_key:?}: expected scalar alpha (1 element), got {}",
+                            values.len()
+                        )));
+                    }
+                    let a = values[0];
+                    if !a.is_finite() {
+                        return Err(Error::Weights(format!(
+                            "adapter {name:?} tensor {raw_key:?}: non-finite alpha {a}"
+                        )));
+                    }
+                    entry.alpha = Some(a);
+                }
+                LoraTensorRole::DoraMagnitude => entry.dora = Some(values),
+                LoraTensorRole::HadaW1A
+                | LoraTensorRole::HadaW1B
+                | LoraTensorRole::HadaW2A
+                | LoraTensorRole::HadaW2B
+                | LoraTensorRole::LokrW1
+                | LoraTensorRole::LokrW2 => {
+                    return Err(Error::Unsupported(format!(
+                        "adapter {name:?} tensor {raw_key:?}: {:?} baking is not yet implemented",
+                        parsed.format
+                    )));
+                }
+            }
+        }
+
+        let mut assembled = Vec::with_capacity(partials.len());
+        for (target, p) in partials {
+            let (down_shape, down) = p.down.ok_or_else(|| {
+                Error::Weights(format!(
+                    "adapter {name:?} layer {target:?} missing lora_A / lora_down tensor"
+                ))
+            })?;
+            let (up_shape, up) = p.up.ok_or_else(|| {
+                Error::Weights(format!(
+                    "adapter {name:?} layer {target:?} missing lora_B / lora_up tensor"
+                ))
+            })?;
+            if down_shape.len() != 2 || up_shape.len() != 2 {
+                return Err(Error::Weights(format!(
+                    "adapter {name:?} layer {target:?}: expected 2D LoRA weights, got down={down_shape:?} up={up_shape:?}"
+                )));
+            }
+            let (rank_a, in_features) = (down_shape[0], down_shape[1]);
+            let (out_features, rank_b) = (up_shape[0], up_shape[1]);
+            if rank_a != rank_b {
+                return Err(Error::Weights(format!(
+                    "adapter {name:?} layer {target:?}: rank mismatch down={rank_a} vs up={rank_b}"
+                )));
+            }
+            let alpha = p.alpha.unwrap_or(rank_a as f32);
+            assembled.push(LoraLayerDelta::new(
+                target,
+                in_features,
+                out_features,
+                rank_a,
+                alpha,
+                down,
+                up,
+                p.dora,
+                p.format,
+            )?);
+        }
+
+        Ok(Self::from_layers(name, overall_format, strength, assembled))
+    }
+}
+
+/// Ordered collection of active [`LoraAdapter`]s attached to a [`crate::v1::ctx::StepCtx`].
+///
+/// Supports both:
+/// - **Eager rank-merge baking** (`bake_bf16_weight`, `bake_fp16_weight`, `bake_f32_weight`)
+///   producing zero-overhead merged weights (including DoRA magnitude rescaling).
+/// - **Runtime low-rank deltas** (`deltas_for`) for instant LoRA hot-swapping across requests.
+#[derive(Debug, Clone, Default)]
+pub struct LoraSet {
+    adapters: Vec<LoraAdapter>,
+}
+
+impl LoraSet {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn empty_arc() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn push(&mut self, adapter: LoraAdapter) {
+        self.adapters.push(adapter);
+    }
+
+    pub fn with_adapter(mut self, adapter: LoraAdapter) -> Self {
+        self.adapters.push(adapter);
+        self
+    }
+
+    pub fn len(&self) -> usize {
+        self.adapters.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.adapters.is_empty()
+    }
+
+    pub fn adapters(&self) -> &[LoraAdapter] {
+        &self.adapters
+    }
+
+    /// Return all active (non-zero strength) low-rank [`LoraDelta`] descriptors targeting
+    /// `module_key` for runtime application inside `nn::Linear`.
+    pub fn deltas_for<'a>(&'a self, module_key: &str) -> Vec<LoraDelta<'a>> {
+        let mut out = Vec::new();
+        for adapter in &self.adapters {
+            if adapter.strength == 0.0 {
+                continue;
+            }
+            if let Some(layer) = adapter.get(module_key) {
+                let lora_scale = layer.alpha / layer.rank as f32;
+                let effective_scale = lora_scale * adapter.strength;
+                out.push(LoraDelta {
+                    adapter_name: &adapter.name,
+                    target_module: &layer.target_module,
+                    in_features: layer.in_features,
+                    out_features: layer.out_features,
+                    rank: layer.rank,
+                    lora_scale,
+                    strength: adapter.strength,
+                    effective_scale,
+                    down: &layer.down,
+                    up: &layer.up,
+                    dora_magnitude: layer.dora_magnitude.as_deref(),
+                    format: layer.format,
+                });
+            }
+        }
+        out
+    }
+
+    /// Eagerly bake all matching adapters into an F32 `[out_features, in_features]` weight matrix
+    /// using `f64` accumulation (`W_baked = W_base + sum_k (alpha_k / r_k) * s_k * (B_k @ A_k)`,
+    /// plus DoRA per-row magnitude rescaling when present).
+    pub fn bake_f32_weight(
+        &self,
+        module_key: &str,
+        base: &[f32],
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<Vec<f32>> {
+        let expected = out_features
+            .checked_mul(in_features)
+            .ok_or_else(|| Error::Weights("LoRA bake weight size overflow".into()))?;
+        if base.len() != expected {
+            return Err(Error::Weights(format!(
+                "LoRA bake {module_key:?}: base f32 length {} != [{out_features}, {in_features}] ({expected})",
+                base.len()
+            )));
+        }
+        let deltas = self.deltas_for(module_key);
+        if deltas.is_empty() {
+            return Ok(base.to_vec());
+        }
+        let mut acc: Vec<f64> = base.iter().map(|&v| f64::from(v)).collect();
+        apply_deltas_f64(module_key, &mut acc, out_features, in_features, &deltas)?;
+        Ok(acc.into_iter().map(|v| v as f32).collect())
+    }
+
+    /// Eagerly bake all matching adapters into a little-endian BF16 `[out_features, in_features]`
+    /// weight buffer. When no active adapters match (or all matching adapters have `strength == 0`),
+    /// returns an exact bit-identical copy of `base_le_bytes`.
+    pub fn bake_bf16_weight(
+        &self,
+        module_key: &str,
+        base_le_bytes: &[u8],
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<Vec<u8>> {
+        let expected_elems = out_features
+            .checked_mul(in_features)
+            .ok_or_else(|| Error::Weights("LoRA bake weight size overflow".into()))?;
+        let expected_bytes = expected_elems
+            .checked_mul(2)
+            .ok_or_else(|| Error::Weights("LoRA bake byte length overflow".into()))?;
+        if base_le_bytes.len() != expected_bytes {
+            return Err(Error::Weights(format!(
+                "LoRA bake {module_key:?}: base bf16 byte length {} != [{out_features}, {in_features}] ({expected_bytes} B)",
+                base_le_bytes.len()
+            )));
+        }
+        let deltas = self.deltas_for(module_key);
+        if deltas.is_empty() {
+            return Ok(base_le_bytes.to_vec());
+        }
+        let mut acc = Vec::with_capacity(expected_elems);
+        for &[lo, hi] in base_le_bytes.as_chunks::<2>().0 {
+            acc.push(f64::from(bf16_bits_to_f32(u16::from_le_bytes([lo, hi]))));
+        }
+        apply_deltas_f64(module_key, &mut acc, out_features, in_features, &deltas)?;
+        let mut out = Vec::with_capacity(expected_bytes);
+        for v in acc {
+            out.extend_from_slice(&f32_to_bf16_bits(v as f32).to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Eagerly bake all matching adapters into a little-endian FP16 `[out_features, in_features]`
+    /// weight buffer.
+    pub fn bake_fp16_weight(
+        &self,
+        module_key: &str,
+        base_le_bytes: &[u8],
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<Vec<u8>> {
+        let expected_elems = out_features
+            .checked_mul(in_features)
+            .ok_or_else(|| Error::Weights("LoRA bake weight size overflow".into()))?;
+        let expected_bytes = expected_elems
+            .checked_mul(2)
+            .ok_or_else(|| Error::Weights("LoRA bake byte length overflow".into()))?;
+        if base_le_bytes.len() != expected_bytes {
+            return Err(Error::Weights(format!(
+                "LoRA bake {module_key:?}: base fp16 byte length {} != [{out_features}, {in_features}] ({expected_bytes} B)",
+                base_le_bytes.len()
+            )));
+        }
+        let deltas = self.deltas_for(module_key);
+        if deltas.is_empty() {
+            return Ok(base_le_bytes.to_vec());
+        }
+        let mut acc = Vec::with_capacity(expected_elems);
+        for &[lo, hi] in base_le_bytes.as_chunks::<2>().0 {
+            acc.push(f64::from(f16_bits_to_f32(u16::from_le_bytes([lo, hi]))));
+        }
+        apply_deltas_f64(module_key, &mut acc, out_features, in_features, &deltas)?;
+        let mut out = Vec::with_capacity(expected_bytes);
+        for v in acc {
+            out.extend_from_slice(&f32_to_f16_bits(v as f32).to_le_bytes());
+        }
+        Ok(out)
+    }
+}
+
+fn apply_deltas_f64(
+    module_key: &str,
+    acc: &mut [f64],
+    out_features: usize,
+    in_features: usize,
+    deltas: &[LoraDelta<'_>],
+) -> Result<()> {
+    for delta in deltas {
+        if delta.out_features != out_features || delta.in_features != in_features {
+            return Err(Error::Weights(format!(
+                "LoRA adapter {:?} layer {module_key:?} shape [{}, {}] does not match base weight [{out_features}, {in_features}]",
+                delta.adapter_name, delta.out_features, delta.in_features
+            )));
+        }
+        if !delta.strength.is_finite() || !delta.lora_scale.is_finite() {
+            return Err(Error::Weights(format!(
+                "LoRA adapter {:?} layer {module_key:?} has non-finite scale/strength",
+                delta.adapter_name
+            )));
+        }
+        let rank = delta.rank;
+        if let Some(mag) = delta.dora_magnitude {
+            let lora_scale = f64::from(delta.lora_scale);
+            let strength = f64::from(delta.strength);
+            let mut v_row = vec![0.0f64; in_features];
+            for o in 0..out_features {
+                let row = &mut acc[o * in_features..(o + 1) * in_features];
+                v_row.copy_from_slice(row);
+                let b_row = &delta.up[o * rank..(o + 1) * rank];
+                for (r, &b_val) in b_row.iter().enumerate() {
+                    let s_b = lora_scale * f64::from(b_val);
+                    if s_b == 0.0 {
+                        continue;
+                    }
+                    let a_row = &delta.down[r * in_features..(r + 1) * in_features];
+                    for (dst, &a_val) in v_row.iter_mut().zip(a_row.iter()) {
+                        *dst += s_b * f64::from(a_val);
+                    }
+                }
+                let norm = v_row.iter().map(|&v| v * v).sum::<f64>().sqrt();
+                let m = f64::from(mag[o]);
+                for (w, &v_val) in row.iter_mut().zip(v_row.iter()) {
+                    let d_val = if norm > 0.0 {
+                        (m / norm) * v_val
+                    } else {
+                        v_val
+                    };
+                    *w += strength * (d_val - *w);
+                }
+            }
+        } else {
+            let scale = f64::from(delta.effective_scale);
+            for o in 0..out_features {
+                let row = &mut acc[o * in_features..(o + 1) * in_features];
+                let b_row = &delta.up[o * rank..(o + 1) * rank];
+                for (r, &b_val) in b_row.iter().enumerate() {
+                    let s_b = scale * f64::from(b_val);
+                    if s_b == 0.0 {
+                        continue;
+                    }
+                    let a_row = &delta.down[r * in_features..(r + 1) * in_features];
+                    for (dst, &a_val) in row.iter_mut().zip(a_row.iter()) {
+                        *dst += s_b * f64::from(a_val);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_safetensors_f32(key: &str, dtype: &str, raw: &[u8]) -> Result<Vec<f32>> {
+    match dtype {
+        "F32" => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(Error::Weights(format!(
+                    "tensor {key:?}: F32 payload length {} not divisible by 4",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
+                .collect())
+        }
+        "BF16" => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(Error::Weights(format!(
+                    "tensor {key:?}: BF16 payload length {} not divisible by 2",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b)))
+                .collect())
+        }
+        "F16" => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(Error::Weights(format!(
+                    "tensor {key:?}: F16 payload length {} not divisible by 2",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| f16_bits_to_f32(u16::from_le_bytes(b)))
+                .collect())
+        }
+        other => Err(Error::Weights(format!(
+            "tensor {key:?}: unsupported safetensors LoRA dtype {other:?} (expected F32, BF16, or F16)"
+        ))),
+    }
+}
+
+/// Exact IEEE-754 binary16 (`fp16`) to `f32` widening.
+pub fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x3ff);
+
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            // Subnormal fp16: normalize mantissa
+            let mut m = mant;
+            let mut e: i32 = -14;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3ff;
+            let f_exp = ((e + 127) as u32) << 23;
+            sign | f_exp | (m << 13)
+        }
+    } else if exp == 0x1f {
+        if mant == 0 {
+            sign | 0x7f80_0000 // Inf
+        } else {
+            sign | 0x7fc0_0000 | (mant << 13) // Quiet NaN
+        }
+    } else {
+        let f_exp = (exp + (127 - 15)) << 23;
+        sign | f_exp | (mant << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+/// Exact IEEE-754 round-to-nearest-even `f32` to binary16 (`fp16`) bit conversion.
+pub fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+
+    if exp == 0xff {
+        // Inf or NaN
+        return if mant == 0 {
+            sign | 0x7c00
+        } else {
+            sign | 0x7e00 | ((mant >> 13) as u16)
+        };
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7c00; // Overflow to Inf
+    }
+    if unbiased < -25 {
+        return sign; // Underflow to signed zero
+    }
+    if unbiased < -14 {
+        // Subnormal fp16
+        let full_mant = mant | 0x0080_0000;
+        let shift = (-14 - unbiased) as u32 + 13;
+        let half_lsb = 1u32 << (shift - 1);
+        let lsb = (full_mant >> shift) & 1;
+        let rounded = (full_mant + (half_lsb - 1) + lsb) >> shift;
+        return sign | (rounded as u16);
+    }
+
+    let h_exp = ((unbiased + 15) as u32) << 10;
+    let lsb = (mant >> 13) & 1;
+    let rounded = mant + 0x0fff + lsb;
+    let h_mant = rounded >> 13;
+    if h_mant >= 0x400 {
+        // Mantissa overflow increments exponent
+        let bumped = h_exp + (1 << 10);
+        if bumped >= 0x7c00 {
+            sign | 0x7c00
+        } else {
+            sign | (bumped as u16)
+        }
+    } else {
+        sign | ((h_exp | h_mant) as u16)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cosine_sim(a: &[f64], b: &[f64]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+        let na: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let nb: f64 = b.iter().map(|x| x * x).sum::<f64>().sqrt();
+        dot / (na * nb)
+    }
+
+    fn build_safetensors(tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) -> Vec<u8> {
+        let mut header_map = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for (name, dtype, shape, raw) in tensors {
+            let start = payload.len();
+            payload.extend_from_slice(raw);
+            let end = payload.len();
+            header_map.insert(
+                (*name).to_owned(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&Value::Object(header_map)).unwrap();
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[test]
+    fn key_normalization_diffusers_kohya_minimax_h3_and_orb360() {
+        // 1. Diffusers / PEFT FLUX.2 Turbo & Qwen-Image-2 Fun Acc
+        let k1 =
+            parse_lora_key("transformer.transformer_blocks.0.attn.to_q.lora_A.weight").unwrap();
+        assert_eq!(k1.target_module, "transformer_blocks.0.attn.to_q");
+        assert_eq!(k1.role, LoraTensorRole::Down);
+        assert_eq!(k1.format, LoraFormat::DiffusersLora);
+        assert_eq!(k1.adapter_slot, None);
+
+        let k2 = parse_lora_key(
+            "transformer.single_transformer_blocks.5.proj_mlp.lora_B.default.weight",
+        )
+        .unwrap();
+        assert_eq!(k2.target_module, "single_transformer_blocks.5.proj_mlp");
+        assert_eq!(k2.role, LoraTensorRole::Up);
+        assert_eq!(k2.adapter_slot.as_deref(), Some("default"));
+
+        // 2. Kohya / LyCORIS `lora_down` / `lora_up` / `alpha`
+        let k3 =
+            parse_lora_key("lora_unet_down_blocks_0_attentions_0_to_q.lora_down.weight").unwrap();
+        assert_eq!(k3.target_module, "down_blocks_0_attentions_0_to_q");
+        assert_eq!(k3.role, LoraTensorRole::Down);
+
+        let k4 = parse_lora_key("double_blocks.2.img_attn.qkv.alpha").unwrap();
+        assert_eq!(k4.target_module, "double_blocks.2.img_attn.qkv");
+        assert_eq!(k4.role, LoraTensorRole::Alpha);
+
+        // 3. MiniMax-H3 plate (`xs-238` / Owner decision 2026-12-07)
+        let k5 = parse_lora_key("plates.minimax_h3.blocks.12.attn.to_q.lora_A.weight").unwrap();
+        assert_eq!(k5.target_module, "blocks.12.attn.to_q");
+        assert_eq!(k5.role, LoraTensorRole::Down);
+        assert_eq!(k5.format, LoraFormat::MiniMaxPlate);
+
+        let k6 = parse_lora_key("h3_plate.blocks.12.attn.to_q.lora_B.default.weight").unwrap();
+        assert_eq!(k6.target_module, "blocks.12.attn.to_q");
+        assert_eq!(k6.role, LoraTensorRole::Up);
+        assert_eq!(k6.format, LoraFormat::MiniMaxPlate);
+
+        // 4. Orbit `orb360`
+        let k7 = parse_lora_key("orb360.blocks.3.attn.to_v.lora_A.weight").unwrap();
+        assert_eq!(k7.target_module, "blocks.3.attn.to_v");
+        assert_eq!(k7.role, LoraTensorRole::Down);
+
+        let k8 = parse_lora_key("transformer.blocks.3.attn.to_v.lora_B.orb360.weight").unwrap();
+        assert_eq!(k8.target_module, "blocks.3.attn.to_v");
+        assert_eq!(k8.role, LoraTensorRole::Up);
+        assert_eq!(k8.adapter_slot.as_deref(), Some("orb360"));
+
+        // 5. DoRA & LyCORIS detection
+        let k9 = parse_lora_key("transformer.blocks.0.attn.to_q.dora_scale").unwrap();
+        assert_eq!(k9.role, LoraTensorRole::DoraMagnitude);
+        assert_eq!(k9.format, LoraFormat::Dora);
+
+        let k10 = parse_lora_key("blocks.0.ff.linear_in.hada_w1_a").unwrap();
+        assert_eq!(k10.role, LoraTensorRole::HadaW1A);
+        assert_eq!(k10.format, LoraFormat::LycorisLoha);
+
+        let k11 = parse_lora_key("blocks.0.ff.linear_in.lokr_w1").unwrap();
+        assert_eq!(k11.role, LoraTensorRole::LokrW1);
+        assert_eq!(k11.format, LoraFormat::LycorisLokr);
+    }
+
+    #[test]
+    fn bake_bf16_accuracy_stacked_loras_strength_zero_and_dora() {
+        let (out_f, in_f, rank) = (16usize, 24usize, 4usize);
+        let mut base_f64 = Vec::with_capacity(out_f * in_f);
+        let mut base_bf16 = Vec::with_capacity(out_f * in_f * 2);
+        for i in 0..(out_f * in_f) {
+            let v = (((i * 37) % 101) as f32 - 50.0) * 0.03;
+            let bits = f32_to_bf16_bits(v);
+            base_bf16.extend_from_slice(&bits.to_le_bytes());
+            base_f64.push(f64::from(bf16_bits_to_f32(bits)));
+        }
+
+        // Adapter 1 (Diffusers style)
+        let a1: Vec<f32> = (0..(rank * in_f))
+            .map(|i| (((i * 13 + 7) % 41) as f32 - 20.0) * 0.015)
+            .collect();
+        let b1: Vec<f32> = (0..(out_f * rank))
+            .map(|i| (((i * 19 + 3) % 37) as f32 - 18.0) * 0.015)
+            .collect();
+        let alpha1 = 8.0f32;
+        let strength1 = 0.75f32;
+
+        // Adapter 2 (MiniMax-H3 plate style)
+        let a2: Vec<f32> = (0..(rank * in_f))
+            .map(|i| (((i * 23 + 11) % 29) as f32 - 14.0) * 0.02)
+            .collect();
+        let b2: Vec<f32> = (0..(out_f * rank))
+            .map(|i| (((i * 29 + 5) % 31) as f32 - 15.0) * 0.02)
+            .collect();
+        let alpha2 = 4.0f32;
+        let strength2 = 0.5f32;
+
+        // Strength = 0 adapter must be a bit-exact no-op!
+        let zero_adapter = LoraAdapter::from_layers(
+            "zero",
+            LoraFormat::StandardLora,
+            0.0,
+            vec![
+                LoraLayerDelta::new(
+                    "blocks.0.attn.to_q",
+                    in_f,
+                    out_f,
+                    rank,
+                    alpha1,
+                    a1.clone(),
+                    b1.clone(),
+                    None,
+                    LoraFormat::StandardLora,
+                )
+                .unwrap(),
+            ],
+        );
+        let zero_set = LoraSet::empty().with_adapter(zero_adapter);
+        let baked_zero = zero_set
+            .bake_bf16_weight("blocks.0.attn.to_q", &base_bf16, out_f, in_f)
+            .unwrap();
+        assert_eq!(
+            baked_zero, base_bf16,
+            "strength=0 must be bit-identical no-op"
+        );
+        assert!(zero_set.deltas_for("blocks.0.attn.to_q").is_empty());
+
+        // Stacked adapters (Diffusers + MiniMax-H3 plate) via safetensors parser!
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let st1 = build_safetensors(&[
+            (
+                "transformer.blocks.0.attn.to_q.lora_A.weight",
+                "F32",
+                vec![rank, in_f],
+                f32_bytes(&a1),
+            ),
+            (
+                "transformer.blocks.0.attn.to_q.lora_B.weight",
+                "F32",
+                vec![out_f, rank],
+                f32_bytes(&b1),
+            ),
+            (
+                "transformer.blocks.0.attn.to_q.alpha",
+                "F32",
+                vec![1],
+                f32_bytes(&[alpha1]),
+            ),
+        ]);
+        let st2 = build_safetensors(&[
+            (
+                "plates.minimax_h3.blocks.0.attn.to_q.lora_down.weight",
+                "F32",
+                vec![rank, in_f],
+                f32_bytes(&a2),
+            ),
+            (
+                "plates.minimax_h3.blocks.0.attn.to_q.lora_up.weight",
+                "F32",
+                vec![out_f, rank],
+                f32_bytes(&b2),
+            ),
+            (
+                "plates.minimax_h3.blocks.0.attn.to_q.alpha",
+                "F32",
+                vec![1],
+                f32_bytes(&[alpha2]),
+            ),
+        ]);
+        let ad1 = LoraAdapter::from_safetensors_bytes("turbo", &st1, strength1).unwrap();
+        let ad2 = LoraAdapter::from_safetensors_bytes("h3_plate", &st2, strength2).unwrap();
+        assert_eq!(ad1.format, LoraFormat::DiffusersLora);
+        assert_eq!(ad2.format, LoraFormat::MiniMaxPlate);
+
+        let set = LoraSet::empty().with_adapter(ad1).with_adapter(ad2);
+        assert_eq!(set.deltas_for("blocks.0.attn.to_q").len(), 2);
+
+        let baked_bf16 = set
+            .bake_bf16_weight(
+                "transformer.blocks.0.attn.to_q.weight",
+                &base_bf16,
+                out_f,
+                in_f,
+            )
+            .unwrap();
+        let baked_f64: Vec<f64> = baked_bf16
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| f64::from(bf16_bits_to_f32(u16::from_le_bytes(b))))
+            .collect();
+
+        // Exact f64 reference
+        let mut ref_f64 = base_f64.clone();
+        let s1 = f64::from(alpha1 / rank as f32) * f64::from(strength1);
+        let s2 = f64::from(alpha2 / rank as f32) * f64::from(strength2);
+        for o in 0..out_f {
+            for i in 0..in_f {
+                let mut d = 0.0f64;
+                for r in 0..rank {
+                    d += s1 * f64::from(b1[o * rank + r]) * f64::from(a1[r * in_f + i]);
+                    d += s2 * f64::from(b2[o * rank + r]) * f64::from(a2[r * in_f + i]);
+                }
+                ref_f64[o * in_f + i] += d;
+            }
+        }
+        // Quantized BF16 reference vs baked BF16 must be bit-identical (cos == 1.0),
+        // and vs unquantized f64 reference cos > 0.99999!
+        let ref_bf16_f64: Vec<f64> = ref_f64
+            .iter()
+            .map(|&v| f64::from(bf16_bits_to_f32(f32_to_bf16_bits(v as f32))))
+            .collect();
+        assert_eq!(baked_f64, ref_bf16_f64);
+        assert!(cosine_sim(&baked_f64, &ref_bf16_f64) > 0.999999);
+        let cos = cosine_sim(&baked_f64, &ref_f64);
+        assert!(
+            cos > 0.99999,
+            "expected BF16 baked cos > 0.99999, got {cos}"
+        );
+
+        // With dyadic (BF16-exact) inputs, bake_bf16_weight matches unquantized f64 at cos > 0.999999!
+        let dyadic_base: Vec<u8> = (0..(out_f * in_f))
+            .flat_map(|i| f32_to_bf16_bits(((i % 8) as f32 - 3.5) * 0.5).to_le_bytes())
+            .collect();
+        let dyadic_a: Vec<f32> = (0..(rank * in_f))
+            .map(|i| ((i % 4) as f32 - 1.5) * 0.25)
+            .collect();
+        let dyadic_b: Vec<f32> = (0..(out_f * rank))
+            .map(|i| ((i % 4) as f32 - 1.5) * 0.25)
+            .collect();
+        let dyadic_set = LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "dyadic",
+            LoraFormat::StandardLora,
+            0.5,
+            vec![
+                LoraLayerDelta::new(
+                    "blocks.0.attn.to_q",
+                    in_f,
+                    out_f,
+                    rank,
+                    4.0,
+                    dyadic_a.clone(),
+                    dyadic_b.clone(),
+                    None,
+                    LoraFormat::StandardLora,
+                )
+                .unwrap(),
+            ],
+        ));
+        let dyadic_baked = dyadic_set
+            .bake_bf16_weight("blocks.0.attn.to_q", &dyadic_base, out_f, in_f)
+            .unwrap();
+        let dyadic_baked_f64: Vec<f64> = dyadic_baked
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| f64::from(bf16_bits_to_f32(u16::from_le_bytes(b))))
+            .collect();
+        let mut dyadic_ref_f64: Vec<f64> = dyadic_base
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| f64::from(bf16_bits_to_f32(u16::from_le_bytes(b))))
+            .collect();
+        for o in 0..out_f {
+            for i in 0..in_f {
+                let mut d = 0.0f64;
+                for r in 0..rank {
+                    d +=
+                        0.5 * f64::from(dyadic_b[o * rank + r]) * f64::from(dyadic_a[r * in_f + i]);
+                }
+                dyadic_ref_f64[o * in_f + i] += d;
+            }
+        }
+        let dyadic_cos = cosine_sim(&dyadic_baked_f64, &dyadic_ref_f64);
+        assert!(
+            dyadic_cos > 0.999999,
+            "expected dyadic BF16 baked cos > 0.999999 vs f64 ref, got {dyadic_cos}"
+        );
+
+        // F32 bake vs f64 reference must exceed 0.999999999
+        let base_f32: Vec<f32> = base_f64.iter().map(|&v| v as f32).collect();
+        let baked_f32 = set
+            .bake_f32_weight("blocks.0.attn.to_q", &base_f32, out_f, in_f)
+            .unwrap();
+        let baked_f32_as_f64: Vec<f64> = baked_f32.iter().map(|&v| f64::from(v)).collect();
+        let cos_f32 = cosine_sim(&baked_f32_as_f64, &ref_f64);
+        assert!(
+            cos_f32 > 0.999999,
+            "expected F32 baked cos > 0.999999, got {cos_f32}"
+        );
+
+        // DoRA magnitude rescaling: every output row L2 norm must match target magnitude `m[o]`!
+        let mag: Vec<f32> = (0..out_f).map(|o| 1.5 + 0.1 * o as f32).collect();
+        let st_dora = build_safetensors(&[
+            (
+                "blocks.0.attn.to_q.lora_A.weight",
+                "F32",
+                vec![rank, in_f],
+                f32_bytes(&a1),
+            ),
+            (
+                "blocks.0.attn.to_q.lora_B.weight",
+                "F32",
+                vec![out_f, rank],
+                f32_bytes(&b1),
+            ),
+            (
+                "blocks.0.attn.to_q.dora_scale",
+                "F32",
+                vec![out_f],
+                f32_bytes(&mag),
+            ),
+        ]);
+        let dora_ad = LoraAdapter::from_safetensors_bytes("dora", &st_dora, 1.0).unwrap();
+        assert_eq!(dora_ad.format, LoraFormat::Dora);
+        let dora_set = LoraSet::empty().with_adapter(dora_ad);
+        let baked_dora = dora_set
+            .bake_f32_weight("blocks.0.attn.to_q", &base_f32, out_f, in_f)
+            .unwrap();
+        for o in 0..out_f {
+            let row = &baked_dora[o * in_f..(o + 1) * in_f];
+            let norm = row
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                .sqrt();
+            assert!(
+                (norm - f64::from(mag[o])).abs() < 1e-5,
+                "DoRA row {o} norm {norm} != target {}",
+                mag[o]
+            );
+        }
+    }
+
+    #[test]
+    fn kohya_underscore_fallback_and_fp16_roundtrip() {
+        let layer = LoraLayerDelta::new(
+            "down_blocks_0_attentions_0_to_q",
+            4,
+            4,
+            2,
+            2.0,
+            vec![1.0; 8],
+            vec![0.5; 8],
+            None,
+            LoraFormat::StandardLora,
+        )
+        .unwrap();
+        let adapter = LoraAdapter::from_layers("kohya", LoraFormat::StandardLora, 1.0, vec![layer]);
+        let set = LoraSet::empty().with_adapter(adapter);
+        // Dotted lookup automatically resolves Kohya underscore key!
+        assert_eq!(set.deltas_for("down_blocks.0.attentions.0.to_q").len(), 1);
+
+        // FP16 roundtrip + baking check
+        let base_f32 = [0.25f32; 16];
+        let base_f16: Vec<u8> = base_f32
+            .iter()
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+            .collect();
+        let baked_f16 = set
+            .bake_fp16_weight("down_blocks.0.attentions.0.to_q", &base_f16, 4, 4)
+            .unwrap();
+        for &[lo, hi] in baked_f16.as_chunks::<2>().0 {
+            let v = f16_bits_to_f32(u16::from_le_bytes([lo, hi]));
+            // base=0.25, delta = (2/2)*1.0 * sum_r=2 (0.5 * 1.0) = 1.0 -> 1.25 exact in fp16!
+            assert!((v - 1.25).abs() < 1e-3, "expected 1.25, got {v}");
+        }
+    }
+
+    #[test]
+    fn quant_and_attention_policy_resolution() {
+        let qp = QuantPolicy::auto().with_layer_override("blocks.0.attn", QuantLane::Bf16);
+        assert_eq!(
+            qp.resolve_lane("blocks.0.attn.to_q", QuantLane::Int8ConvRot, SmArch::Sm89),
+            QuantLane::Bf16
+        );
+        assert_eq!(
+            qp.resolve_lane("blocks.1.attn.to_q", QuantLane::Int8ConvRot, SmArch::Sm89),
+            QuantLane::Int8ConvRot
+        );
+        assert_eq!(
+            qp.resolve_lane("blocks.1.attn.to_q", QuantLane::Int8ConvRot, SmArch::Sm90),
+            QuantLane::Bf16
+        );
+
+        let ap = AttentionPolicy::auto()
+            .with_backend(AttentionBackend::Sage3)
+            .with_dense_windows(2, 1)
+            .with_outlier_layers(vec![0, 19])
+            .with_protected_prefix(512);
+        assert!(ap.should_use_dense(5, 0, 10)); // first dense step
+        assert!(ap.should_use_dense(5, 9, 10)); // last dense step
+        assert!(ap.should_use_dense(19, 5, 10)); // outlier layer
+        assert!(!ap.should_use_dense(5, 5, 10)); // sparse step & layer
+        assert_eq!(ap.protected_prefix, 512);
+    }
+
+    #[test]
+    fn safetensors_parser_rejects_malformed_inputs() {
+        assert!(LoraAdapter::from_safetensors_bytes("short", &[1, 2, 3], 1.0).is_err());
+        // Header length exceeds buffer size
+        let mut bad_len = Vec::new();
+        bad_len.extend_from_slice(&999u64.to_le_bytes());
+        bad_len.extend_from_slice(b"{}");
+        assert!(LoraAdapter::from_safetensors_bytes("oob_hdr", &bad_len, 1.0).is_err());
+
+        // Rank mismatch between lora_A [2, 4] and lora_B [4, 3]
+        let f32_bytes = |n: usize| vec![0u8; n * 4];
+        let bad_rank = build_safetensors(&[
+            (
+                "blocks.0.to_q.lora_A.weight",
+                "F32",
+                vec![2, 4],
+                f32_bytes(8),
+            ),
+            (
+                "blocks.0.to_q.lora_B.weight",
+                "F32",
+                vec![4, 3],
+                f32_bytes(12),
+            ),
+        ]);
+        assert!(LoraAdapter::from_safetensors_bytes("bad_rank", &bad_rank, 1.0).is_err());
+
+        // Overflowing shape dims ([4294967296, 4294967296] wraps to 0 on 64-bit!) with [0, 0] payload
+        let overflow_hdr = serde_json::json!({
+            "blocks.0.to_q.lora_A.weight": {
+                "dtype": "F32",
+                "shape": [4_294_967_296u64, 4_294_967_296u64],
+                "data_offsets": [0u64, 0u64],
+            },
+            "blocks.0.to_q.lora_B.weight": {
+                "dtype": "F32",
+                "shape": [4, 2],
+                "data_offsets": [0u64, 0u64],
+            }
+        });
+        let hdr_bytes = serde_json::to_vec(&overflow_hdr).unwrap();
+        let mut overflow_st = Vec::with_capacity(8 + hdr_bytes.len());
+        overflow_st.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        overflow_st.extend_from_slice(&hdr_bytes);
+        assert!(LoraAdapter::from_safetensors_bytes("overflow_shape", &overflow_st, 1.0).is_err());
+
+        // LoraLayerDelta::new rejects overflowing dimensions and non-finite alpha
+        assert!(
+            LoraLayerDelta::new(
+                "blocks.0.to_q",
+                usize::MAX,
+                4,
+                2,
+                2.0,
+                vec![],
+                vec![0.0; 8],
+                None,
+                LoraFormat::StandardLora,
+            )
+            .is_err()
+        );
+        assert!(
+            LoraLayerDelta::new(
+                "blocks.0.to_q",
+                4,
+                4,
+                2,
+                f32::NAN,
+                vec![0.0; 8],
+                vec![0.0; 8],
+                None,
+                LoraFormat::StandardLora,
+            )
+            .is_err()
+        );
+
+        // Non-scalar alpha (shape [2]) and non-finite alpha / strength must be rejected
+        let non_scalar_alpha = build_safetensors(&[
+            (
+                "blocks.0.to_q.lora_A.weight",
+                "F32",
+                vec![2, 4],
+                f32_bytes(8),
+            ),
+            (
+                "blocks.0.to_q.lora_B.weight",
+                "F32",
+                vec![4, 2],
+                f32_bytes(8),
+            ),
+            ("blocks.0.to_q.alpha", "F32", vec![2], f32_bytes(2)),
+        ]);
+        assert!(
+            LoraAdapter::from_safetensors_bytes("bad_alpha_vec", &non_scalar_alpha, 1.0).is_err()
+        );
+
+        let nan_alpha = build_safetensors(&[
+            (
+                "blocks.0.to_q.lora_A.weight",
+                "F32",
+                vec![2, 4],
+                f32_bytes(8),
+            ),
+            (
+                "blocks.0.to_q.lora_B.weight",
+                "F32",
+                vec![4, 2],
+                f32_bytes(8),
+            ),
+            (
+                "blocks.0.to_q.alpha",
+                "F32",
+                vec![1],
+                f32::INFINITY.to_le_bytes().to_vec(),
+            ),
+        ]);
+        assert!(LoraAdapter::from_safetensors_bytes("inf_alpha", &nan_alpha, 1.0).is_err());
+
+        let valid_st = build_safetensors(&[
+            (
+                "blocks.0.to_q.lora_A.weight",
+                "F32",
+                vec![2, 4],
+                f32_bytes(8),
+            ),
+            (
+                "blocks.0.to_q.lora_B.weight",
+                "F32",
+                vec![4, 2],
+                f32_bytes(8),
+            ),
+        ]);
+        assert!(LoraAdapter::from_safetensors_bytes("nan_str", &valid_st, f32::NAN).is_err());
+
+        // Conflicting adapter slots on the same target module must be rejected
+        let conflicting_slots = build_safetensors(&[
+            (
+                "transformer.blocks.0.to_q.lora_A.slot_a.weight",
+                "F32",
+                vec![2, 4],
+                f32_bytes(8),
+            ),
+            (
+                "transformer.blocks.0.to_q.lora_B.slot_b.weight",
+                "F32",
+                vec![4, 2],
+                f32_bytes(8),
+            ),
+        ]);
+        assert!(LoraAdapter::from_safetensors_bytes("conflict", &conflicting_slots, 1.0).is_err());
+    }
+
+    #[test]
+    fn dora_strength_blending_midpoint_continuity_and_zero_norm_row() {
+        // 3 output rows x 4 input cols, rank 2:
+        // Row 0 & 1: normal non-zero rows; Row 2: zero-norm row (W=0 and B@A=0) -> must produce 0, no NaN!
+        let (out_f, in_f, rank) = (3usize, 4usize, 2usize);
+        let base = vec![
+            1.0f32, 0.0, 0.0, 0.0, // row 0 (norm 1)
+            0.0, 3.0, 4.0, 0.0, // row 1 (norm 5)
+            0.0, 0.0, 0.0, 0.0, // row 2 (zero norm!)
+        ];
+        let down = vec![
+            1.0f32, 2.0, 0.0, -1.0, // rank 0
+            0.0, -1.0, 1.0, 2.0, // rank 1
+        ];
+        let up = vec![
+            0.5f32, -0.25, // row 0
+            0.25, 0.5, // row 1
+            0.0, 0.0, // row 2 (keeps V[2] == 0)
+        ];
+        let mag = vec![10.0f32, 2.0, 5.0];
+        let alpha = 4.0f32; // lora_scale = alpha / rank = 2.0
+
+        let make_set = |strength: f32| {
+            let layer = LoraLayerDelta::new(
+                "blocks.0.proj",
+                in_f,
+                out_f,
+                rank,
+                alpha,
+                down.clone(),
+                up.clone(),
+                Some(mag.clone()),
+                LoraFormat::Dora,
+            )
+            .unwrap();
+            LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+                "dora",
+                LoraFormat::Dora,
+                strength,
+                vec![layer],
+            ))
+        };
+
+        let full = make_set(1.0)
+            .bake_f32_weight("blocks.0.proj", &base, out_f, in_f)
+            .unwrap();
+        let half = make_set(0.5)
+            .bake_f32_weight("blocks.0.proj", &base, out_f, in_f)
+            .unwrap();
+        let tiny = make_set(1e-6)
+            .bake_f32_weight("blocks.0.proj", &base, out_f, in_f)
+            .unwrap();
+
+        // 1. Check strength = 0.5 is the exact linear midpoint between base and full DoRA (strength = 1.0)!
+        for i in 0..base.len() {
+            let expected_mid = 0.5 * (f64::from(base[i]) + f64::from(full[i]));
+            assert!(
+                (f64::from(half[i]) - expected_mid).abs() < 1e-6,
+                "DoRA strength=0.5 index {i}: got {}, expected midpoint {expected_mid}",
+                half[i]
+            );
+        }
+
+        // 2. Check continuity near strength -> 0: must stay within O(1e-5) of base (not jump to mag!)
+        for i in 0..base.len() {
+            let diff = (f64::from(tiny[i]) - f64::from(base[i])).abs();
+            assert!(
+                diff < 1e-4,
+                "DoRA strength=1e-6 must be continuous near base at index {i}: diff={diff}"
+            );
+        }
+
+        // 3. Zero-norm row 2 must remain finite zeros (no NaN / Inf)
+        for &v in &full[8..12] {
+            assert!(v.is_finite() && v == 0.0, "zero-norm row produced {v}");
+        }
+        for &v in &half[8..12] {
+            assert!(v.is_finite() && v == 0.0, "zero-norm row produced {v}");
+        }
+
+        // 4. Verify LoraDelta exposes lora_scale and strength explicitly
+        let set_half = make_set(0.5);
+        let deltas = set_half.deltas_for("blocks.0.proj");
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].lora_scale, 2.0);
+        assert_eq!(deltas[0].strength, 0.5);
+        assert_eq!(deltas[0].effective_scale, 1.0);
+    }
+
+    #[test]
+    fn fp16_ieee754_rne_subnormal_overflow_and_special_boundaries() {
+        // Exact tie 2^-25 rounds to even -> 0x0000
+        let two_neg_25 = 2.0f32.powi(-25);
+        assert_eq!(f32_to_f16_bits(two_neg_25), 0x0000);
+        assert_eq!(f32_to_f16_bits(-two_neg_25), 0x8000);
+
+        // Strictly above tie (1.5 * 2^-25) rounds up -> smallest subnormal 0x0001
+        let one_half_2_neg_25 = 1.5 * two_neg_25;
+        assert_eq!(f32_to_f16_bits(one_half_2_neg_25), 0x0001);
+        assert_eq!(f32_to_f16_bits(-one_half_2_neg_25), 0x8001);
+
+        // Exact smallest subnormal 2^-24 -> 0x0001
+        let two_neg_24 = 2.0f32.powi(-24);
+        assert_eq!(f32_to_f16_bits(two_neg_24), 0x0001);
+        assert_eq!(f16_bits_to_f32(0x0001), two_neg_24);
+
+        // Largest subnormal (0x03ff = 1023 * 2^-24) + 0.5 ULP -> rounds to even smallest normal 0x0400
+        let subnormal_to_normal_tie = 1023.5 * two_neg_24;
+        assert_eq!(f32_to_f16_bits(subnormal_to_normal_tie), 0x0400);
+        assert_eq!(f16_bits_to_f32(0x0400), 2.0f32.powi(-14));
+
+        // Overflow to +/-Inf
+        assert_eq!(f32_to_f16_bits(65520.0), 0x7c00);
+        assert_eq!(f32_to_f16_bits(-100_000.0), 0xfc00);
+
+        // Signed zero, +/-Inf, NaN
+        assert_eq!(f32_to_f16_bits(-0.0), 0x8000);
+        assert_eq!(f16_bits_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7c00);
+        assert_eq!(f32_to_f16_bits(f32::NEG_INFINITY), 0xfc00);
+        assert!(
+            f16_bits_to_f32(0x7c00).is_infinite() && f16_bits_to_f32(0x7c00).is_sign_positive()
+        );
+        assert!(
+            f16_bits_to_f32(0xfc00).is_infinite() && f16_bits_to_f32(0xfc00).is_sign_negative()
+        );
+        let nan_bits = f32_to_f16_bits(f32::NAN);
+        assert_eq!(nan_bits & 0x7c00, 0x7c00);
+        assert_ne!(nan_bits & 0x03ff, 0);
+        assert!(f16_bits_to_f32(nan_bits).is_nan());
+    }
+}
