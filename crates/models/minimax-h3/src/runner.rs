@@ -819,7 +819,11 @@ impl MinimaxH3Pipeline {
         };
 
         // Run text refiner ONCE per request (`context_embedder -> 2 refiner blocks`; `final_norm` applied per-step).
+        let num_t_slots = if geom.condition_video_tokens > 0 { 3 } else { 2 };
+        let packed_hidden = ctx.alloc_persistent([s_r.max(1), h], DType::Bf16)?;
         let refined_text = if shard.text.len > 0 {
+            #[cfg(feature = "cuda")]
+            let _pin = self.weights.pinned.acquire_pin(&ctx)?;
             let prompt_t = ctx.from_host_bf16(prompt_embeds_bf16, [geom.text_tokens, t_dim])?;
             let mut rt = ctx.alloc_persistent([geom.text_tokens, h], DType::Bf16)?;
             self.weights
@@ -829,24 +833,17 @@ impl MinimaxH3Pipeline {
             for rb in &self.weights.pinned.refiner_blocks {
                 rb.forward(&ctx, &mut rt)?;
             }
-            Some((
-                prompt_t.narrow(0, shard.text.modality_offset, shard.text.len)?,
-                rt.narrow(0, shard.text.modality_offset, shard.text.len)?,
-            ))
-        } else {
-            None
-        };
-
-        let num_t_slots = if geom.condition_video_tokens > 0 { 3 } else { 2 };
-        let packed_hidden = ctx.alloc_persistent([s_r.max(1), h], DType::Bf16)?;
-        if let Some((ref p_slice, _)) = refined_text {
+            let p_slice = prompt_t.narrow(0, shard.text.modality_offset, shard.text.len)?;
             // Prime `packed_hidden[text]` with finite values before step 0 so in-place zeroing is NaN-free on CUDA.
             let mut dst = packed_hidden.narrow(0, shard.text.local_offset, shard.text.len)?;
             self.weights
                 .pinned
                 .context_embedder
-                .forward_into(&ctx, p_slice, &mut dst)?;
-        }
+                .forward_into(&ctx, &p_slice, &mut dst)?;
+            Some(rt.narrow(0, shard.text.modality_offset, shard.text.len)?)
+        } else {
+            None
+        };
         let mut temb_silu = ctx.from_host_bf16(
             &vec![0u8; num_t_slots * te_dim * 2],
             [num_t_slots, te_dim],
@@ -866,59 +863,70 @@ impl MinimaxH3Pipeline {
             let t_video = schedule.video.timesteps[step_idx];
             let t_audio = schedule.audio.timesteps[step_idx];
 
-            // 1. Compute `silu(time_embedder(t))` into fixed persistent `temb_silu` (stable VA for StepGraph).
-            if let (Some(tl1), Some(tl2)) = (
-                &self.weights.pinned.time_linear_1,
-                &self.weights.pinned.time_linear_2,
-            ) {
-                let mut t_slots = vec![t_video, t_audio];
-                if num_t_slots == 3 {
-                    t_slots.push(H3_KEYFRAME_NOISE_AUG);
-                }
-                let mut sin_bf16 = Vec::with_capacity(num_t_slots * f_dim * 2);
-                for &tv in &t_slots {
-                    for v in timestep_sinusoidal_f32(tv, f_dim) {
-                        sin_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-                    }
-                }
-                let t_sin = ctx.from_host_bf16(&sin_bf16, [num_t_slots, f_dim])?;
-                ctx.scope(|s| {
-                    let h1 = silu(s, &tl1.forward(s, &t_sin)?)?;
-                    let act = silu(s, &tl2.forward(s, &h1)?)?;
-                    let prev = temb_silu.clone();
-                    euler_step_in_place(s, &mut temb_silu, &prev, -1.0)?;
-                    add_in_place(s, &mut temb_silu, &act)
-                })?;
-            }
+            // 1-2. Timestep MLP (`silu(time_embedder(t))`) + local modality packing into `packed_hidden[0..s_r]`.
+            {
+                #[cfg(feature = "cuda")]
+                let _pin = self.weights.pinned.acquire_pin(&ctx)?;
 
-            // 2. Pack local modality projections into `packed_hidden[0..s_r]`.
-            if s_r > 0 {
-                if let Some((_, ref rt_slice)) = refined_text {
+                if let (Some(tl1), Some(tl2)) = (
+                    &self.weights.pinned.time_linear_1,
+                    &self.weights.pinned.time_linear_2,
+                ) {
+                    let mut t_slots = vec![t_video, t_audio];
+                    if num_t_slots == 3 {
+                        t_slots.push(t_video.max(H3_KEYFRAME_NOISE_AUG));
+                    }
+                    let mut sin_bf16 = Vec::with_capacity(num_t_slots * f_dim * 2);
+                    for &tv in &t_slots {
+                        for v in timestep_sinusoidal_f32(tv, f_dim) {
+                            sin_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                        }
+                    }
+                    let t_sin = ctx.from_host_bf16(&sin_bf16, [num_t_slots, f_dim])?;
                     ctx.scope(|s| {
-                        let normed = self.weights.pinned.refiner_final_norm.forward(s, rt_slice)?;
-                        let mut dst = packed_hidden.narrow(0, shard.text.local_offset, shard.text.len)?;
-                        let prev = dst.clone();
-                        euler_step_in_place(s, &mut dst, &prev, -1.0)?;
-                        add_in_place(s, &mut dst, &normed)
+                        let h1 = silu(s, &tl1.forward(s, &t_sin)?)?;
+                        let act = silu(s, &tl2.forward(s, &h1)?)?;
+                        let prev = temb_silu.clone();
+                        euler_step_in_place(s, &mut temb_silu, &prev, -1.0)?;
+                        add_in_place(s, &mut temb_silu, &act)
                     })?;
                 }
-                if let Some(ref cl) = cond_lat {
-                    let mut dst =
-                        packed_hidden.narrow(0, shard.cond_video.local_offset, shard.cond_video.len)?;
-                    self.weights.pinned.proj_in.forward_into(&ctx, cl, &mut dst)?;
-                }
-                if let Some(ref al) = audio_lat {
-                    let mut dst =
-                        packed_hidden.narrow(0, shard.audio.local_offset, shard.audio.len)?;
-                    self.weights.pinned.audio_proj_in.forward_into(&ctx, al, &mut dst)?;
-                }
-                if let Some(ref vl) = video_lat {
-                    let mut dst = packed_hidden.narrow(
-                        0,
-                        shard.target_video.local_offset,
-                        shard.target_video.len,
-                    )?;
-                    self.weights.pinned.proj_in.forward_into(&ctx, vl, &mut dst)?;
+
+                if s_r > 0 {
+                    if let Some(ref rt_slice) = refined_text {
+                        ctx.scope(|s| {
+                            let normed = self.weights.pinned.refiner_final_norm.forward(s, rt_slice)?;
+                            let mut dst =
+                                packed_hidden.narrow(0, shard.text.local_offset, shard.text.len)?;
+                            let prev = dst.clone();
+                            euler_step_in_place(s, &mut dst, &prev, -1.0)?;
+                            add_in_place(s, &mut dst, &normed)
+                        })?;
+                    }
+                    if let Some(ref cl) = cond_lat {
+                        let mut dst = packed_hidden.narrow(
+                            0,
+                            shard.cond_video.local_offset,
+                            shard.cond_video.len,
+                        )?;
+                        self.weights.pinned.proj_in.forward_into(&ctx, cl, &mut dst)?;
+                    }
+                    if let Some(ref al) = audio_lat {
+                        let mut dst =
+                            packed_hidden.narrow(0, shard.audio.local_offset, shard.audio.len)?;
+                        self.weights
+                            .pinned
+                            .audio_proj_in
+                            .forward_into(&ctx, al, &mut dst)?;
+                    }
+                    if let Some(ref vl) = video_lat {
+                        let mut dst = packed_hidden.narrow(
+                            0,
+                            shard.target_video.local_offset,
+                            shard.target_video.len,
+                        )?;
+                        self.weights.pinned.proj_in.forward_into(&ctx, vl, &mut dst)?;
+                    }
                 }
             }
 
@@ -945,58 +953,63 @@ impl MinimaxH3Pipeline {
             )?;
 
             // 4. Final `norm_out` + `proj_out` / `audio_proj_out` + exact data-ward Euler step.
-            if let Some(ref nol) = self.weights.pinned.norm_out_linear {
-                nol.forward_into(&ctx, &temb_silu, &mut norm_out_mod)?;
-            }
-            let v_dt = (1.0 - schedule.video.sigmas[step_idx + 1] / schedule.video.sigmas[step_idx])
-                * (1.0 - t_video);
-            let a_dt = (1.0 - schedule.audio.sigmas[step_idx + 1] / schedule.audio.sigmas[step_idx])
-                * (1.0 - t_audio);
+            {
+                #[cfg(feature = "cuda")]
+                let _pin = self.weights.pinned.acquire_pin(&ctx)?;
 
-            if let Some(ref mut vl) = video_lat {
-                let v_hid = packed_hidden.narrow(
-                    0,
-                    shard.target_video.local_offset,
-                    shard.target_video.len,
-                )?;
-                let v_mod = norm_out_mod.narrow(0, 0, 1)?.squeeze(0)?;
-                let (v_sh, v_sc) = (v_mod.narrow(0, 0, h)?, v_mod.narrow(0, h, h)?);
-                ctx.chunked(shard.target_video.len, eff_chunk, |cs, range| {
-                    let len = range.end - range.start;
-                    let h_sub = v_hid.narrow(0, range.start, len)?;
-                    let normed = if self.weights.pinned.norm_out_linear.is_some() {
-                        self.weights
-                            .pinned
-                            .norm_out_norm
-                            .forward_adaln(cs, &h_sub, &v_sh, &v_sc)?
-                    } else {
-                        self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
-                    };
-                    let pred = self.weights.pinned.proj_out.forward(cs, &normed)?;
-                    let mut vl_sub = vl.narrow(0, range.start, len)?;
-                    euler_step_in_place(cs, &mut vl_sub, &pred, v_dt)
-                })?;
-            }
+                if let Some(ref nol) = self.weights.pinned.norm_out_linear {
+                    nol.forward_into(&ctx, &temb_silu, &mut norm_out_mod)?;
+                }
+                let v_dt = (1.0 - schedule.video.sigmas[step_idx + 1] / schedule.video.sigmas[step_idx])
+                    * (1.0 - t_video);
+                let a_dt = (1.0 - schedule.audio.sigmas[step_idx + 1] / schedule.audio.sigmas[step_idx])
+                    * (1.0 - t_audio);
 
-            if let Some(ref mut al) = audio_lat {
-                let a_hid = packed_hidden.narrow(0, shard.audio.local_offset, shard.audio.len)?;
-                let a_mod = norm_out_mod.narrow(0, 1, 1)?.squeeze(0)?;
-                let (a_sh, a_sc) = (a_mod.narrow(0, 0, h)?, a_mod.narrow(0, h, h)?);
-                ctx.chunked(shard.audio.len, eff_chunk, |cs, range| {
-                    let len = range.end - range.start;
-                    let h_sub = a_hid.narrow(0, range.start, len)?;
-                    let normed = if self.weights.pinned.norm_out_linear.is_some() {
-                        self.weights
-                            .pinned
-                            .norm_out_norm
-                            .forward_adaln(cs, &h_sub, &a_sh, &a_sc)?
-                    } else {
-                        self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
-                    };
-                    let pred = self.weights.pinned.audio_proj_out.forward(cs, &normed)?;
-                    let mut al_sub = al.narrow(0, range.start, len)?;
-                    euler_step_in_place(cs, &mut al_sub, &pred, a_dt)
-                })?;
+                if let Some(ref mut vl) = video_lat {
+                    let v_hid = packed_hidden.narrow(
+                        0,
+                        shard.target_video.local_offset,
+                        shard.target_video.len,
+                    )?;
+                    let v_mod = norm_out_mod.narrow(0, 0, 1)?.squeeze(0)?;
+                    let (v_sh, v_sc) = (v_mod.narrow(0, 0, h)?, v_mod.narrow(0, h, h)?);
+                    ctx.chunked(shard.target_video.len, eff_chunk, |cs, range| {
+                        let len = range.end - range.start;
+                        let h_sub = v_hid.narrow(0, range.start, len)?;
+                        let normed = if self.weights.pinned.norm_out_linear.is_some() {
+                            self.weights
+                                .pinned
+                                .norm_out_norm
+                                .forward_adaln(cs, &h_sub, &v_sh, &v_sc)?
+                        } else {
+                            self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
+                        };
+                        let pred = self.weights.pinned.proj_out.forward(cs, &normed)?;
+                        let mut vl_sub = vl.narrow(0, range.start, len)?;
+                        euler_step_in_place(cs, &mut vl_sub, &pred, v_dt)
+                    })?;
+                }
+
+                if let Some(ref mut al) = audio_lat {
+                    let a_hid = packed_hidden.narrow(0, shard.audio.local_offset, shard.audio.len)?;
+                    let a_mod = norm_out_mod.narrow(0, 1, 1)?.squeeze(0)?;
+                    let (a_sh, a_sc) = (a_mod.narrow(0, 0, h)?, a_mod.narrow(0, h, h)?);
+                    ctx.chunked(shard.audio.len, eff_chunk, |cs, range| {
+                        let len = range.end - range.start;
+                        let h_sub = a_hid.narrow(0, range.start, len)?;
+                        let normed = if self.weights.pinned.norm_out_linear.is_some() {
+                            self.weights
+                                .pinned
+                                .norm_out_norm
+                                .forward_adaln(cs, &h_sub, &a_sh, &a_sc)?
+                        } else {
+                            self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
+                        };
+                        let pred = self.weights.pinned.audio_proj_out.forward(cs, &normed)?;
+                        let mut al_sub = al.narrow(0, range.start, len)?;
+                        euler_step_in_place(cs, &mut al_sub, &pred, a_dt)
+                    })?;
+                }
             }
 
             self.engine.sync_compute()?;
@@ -1010,8 +1023,14 @@ impl MinimaxH3Pipeline {
             cb.on_progress(step_idx, num_steps, f64::from(schedule.video.sigmas[step_idx]));
         }
 
-        let v_out = video_lat.unwrap_or_else(|| ctx.from_host_bf16(&[], [0, v_dim]).unwrap());
-        let a_out = audio_lat.unwrap_or_else(|| ctx.from_host_bf16(&[], [0, a_dim]).unwrap());
+        let v_out = match video_lat {
+            Some(v) => v,
+            None => ctx.from_host_bf16(&[], [0, v_dim])?,
+        };
+        let a_out = match audio_lat {
+            Some(a) => a,
+            None => ctx.from_host_bf16(&[], [0, a_dim])?,
+        };
         Ok((v_out, a_out, per_step_ms, ctx.telemetry(), eff_chunk))
     }
 }
@@ -1409,6 +1428,12 @@ pub fn run_cuda_benchmark(
             "specify either --store <PATH> or --synthetic".into(),
         ));
     }
+    if !cfg.use_vmm {
+        return Err(strassen::Error::Unsupported(
+            "--no-vmm requires EngineConfig::with_vmm_streaming (pending strassen v1 rename)".into(),
+        )
+        .into());
+    }
 
     let mut eng_cfg = EngineConfig::new()
         .with_device(cfg.device)
@@ -1478,11 +1503,12 @@ pub fn run_cuda_benchmark(
         )
     };
     let c_in = if geom.condition_video_tokens > 0 {
-        Some(deterministic_bf16_vec(
-            cfg.seed ^ 0x3333,
-            geom.condition_video_tokens * model_cfg.video_patch_dim() as usize,
-            0.5,
-        ))
+        let c_elems = geom.condition_video_tokens * model_cfg.video_patch_dim() as usize;
+        if let Some(ref dir) = cfg.load_inputs {
+            Some(load_input_tensor_bf16(dir, "cond_video_latent", c_elems)?)
+        } else {
+            Some(deterministic_bf16_vec(cfg.seed ^ 0x3333, c_elems, 0.5))
+        }
     } else {
         None
     };

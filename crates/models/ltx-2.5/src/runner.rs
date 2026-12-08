@@ -880,86 +880,95 @@ impl Ltx25Pipeline {
             };
 
             // 1. Prefix: input projections + optional frame-0 keyframe pos emb + timestep MLPs.
-            self.weights
-                .pinned
-                .proj_in
-                .forward_into(&ctx, &video_lat, &mut video_hidden)?;
-            if plan.mark_first_frame_keyframe
-                && let (Some(kf), Some(ones0)) =
-                    (&self.weights.pinned.keyframes_abs_pos_embedding, &ones_f0)
             {
-                let mut f0 = video_hidden.narrow(0, 0, grid.tokens_per_frame())?;
-                kf.apply_residual_in_place(&ctx, &mut f0, ones0)?;
+                #[cfg(feature = "cuda")]
+                let _pin = self.weights.pinned.acquire_pin(&ctx)?;
+
+                self.weights
+                    .pinned
+                    .proj_in
+                    .forward_into(&ctx, &video_lat, &mut video_hidden)?;
+                if plan.mark_first_frame_keyframe
+                    && let (Some(kf), Some(ones0)) =
+                        (&self.weights.pinned.keyframes_abs_pos_embedding, &ones_f0)
+                {
+                    let mut f0 = video_hidden.narrow(0, 0, grid.tokens_per_frame())?;
+                    kf.apply_residual_in_place(&ctx, &mut f0, ones0)?;
+                }
+                self.weights
+                    .pinned
+                    .audio_proj_in
+                    .forward_into(&ctx, &audio_lat, &mut audio_hidden)?;
+
+                let t_v = ctx.from_host_bf16(
+                    &ltx25_timesteps_sinusoidal_bf16(&plan.frame_timesteps, td),
+                    [mod_frames, td],
+                )?;
+                self.weights.pinned.time_embed.forward_into(
+                    &ctx,
+                    &t_v,
+                    Some(&mut temb_emb_v),
+                    &mut temb_v,
+                )?;
+
+                let t_a = ctx.from_host_bf16(
+                    &ltx25_timesteps_sinusoidal_bf16(&[plan.audio_sigma], td),
+                    [1, td],
+                )?;
+                self.weights.pinned.audio_time_embed.forward_into(
+                    &ctx,
+                    &t_a,
+                    Some(&mut temb_emb_a),
+                    &mut temb_a,
+                )?;
+
+                let t_v_scalar = ctx.from_host_bf16(
+                    &ltx25_timesteps_sinusoidal_bf16(&[plan.video_sigma], td),
+                    [1, td],
+                )?;
+                if let (Some(pa), Some(buf)) =
+                    (&self.weights.pinned.prompt_adaln, &mut temb_prompt_v)
+                {
+                    pa.forward_into(&ctx, &t_v_scalar, None, buf)?;
+                }
+                if let (Some(pa), Some(buf)) =
+                    (&self.weights.pinned.audio_prompt_adaln, &mut temb_prompt_a)
+                {
+                    pa.forward_into(&ctx, &t_a, None, buf)?;
+                }
+
+                // Cross-modal AV modulation written directly into `[0..4*d]` and `[4*d..5*d]` slices
+                // of fixed persistent `temb_ca_v` and `temb_ca_a`!
+                let mut ca_v_ss = temb_ca_v.narrow(1, 0, 4 * vd)?;
+                let mut ca_v_gt = temb_ca_v.narrow(1, 4 * vd, vd)?;
+                let t_ca_v_gt = ctx.from_host_bf16(
+                    &ltx25_timesteps_sinusoidal_bf16(&[plan.audio_sigma * gate_factor], td),
+                    [1, td],
+                )?;
+                self.weights
+                    .pinned
+                    .av_ca_video_ss
+                    .forward_into(&ctx, &t_a, None, &mut ca_v_ss)?;
+                self.weights
+                    .pinned
+                    .av_ca_video_gate
+                    .forward_into(&ctx, &t_ca_v_gt, None, &mut ca_v_gt)?;
+
+                let mut ca_a_ss = temb_ca_a.narrow(1, 0, 4 * ad)?;
+                let mut ca_a_gt = temb_ca_a.narrow(1, 4 * ad, ad)?;
+                let t_ca_a_gt = ctx.from_host_bf16(
+                    &ltx25_timesteps_sinusoidal_bf16(&[plan.video_sigma * gate_factor], td),
+                    [1, td],
+                )?;
+                self.weights
+                    .pinned
+                    .av_ca_audio_ss
+                    .forward_into(&ctx, &t_v_scalar, None, &mut ca_a_ss)?;
+                self.weights
+                    .pinned
+                    .av_ca_audio_gate
+                    .forward_into(&ctx, &t_ca_a_gt, None, &mut ca_a_gt)?;
             }
-            self.weights
-                .pinned
-                .audio_proj_in
-                .forward_into(&ctx, &audio_lat, &mut audio_hidden)?;
-
-            let t_v = ctx.from_host_bf16(
-                &ltx25_timesteps_sinusoidal_bf16(&plan.frame_timesteps, td),
-                [mod_frames, td],
-            )?;
-            self.weights
-                .pinned
-                .time_embed
-                .forward_into(&ctx, &t_v, Some(&mut temb_emb_v), &mut temb_v)?;
-
-            let t_a = ctx.from_host_bf16(
-                &ltx25_timesteps_sinusoidal_bf16(&[plan.audio_sigma], td),
-                [1, td],
-            )?;
-            self.weights.pinned.audio_time_embed.forward_into(
-                &ctx,
-                &t_a,
-                Some(&mut temb_emb_a),
-                &mut temb_a,
-            )?;
-
-            let t_v_scalar = ctx.from_host_bf16(
-                &ltx25_timesteps_sinusoidal_bf16(&[plan.video_sigma], td),
-                [1, td],
-            )?;
-            if let (Some(pa), Some(buf)) = (&self.weights.pinned.prompt_adaln, &mut temb_prompt_v) {
-                pa.forward_into(&ctx, &t_v_scalar, None, buf)?;
-            }
-            if let (Some(pa), Some(buf)) =
-                (&self.weights.pinned.audio_prompt_adaln, &mut temb_prompt_a)
-            {
-                pa.forward_into(&ctx, &t_a, None, buf)?;
-            }
-
-            // Cross-modal AV modulation written directly into `[0..4*d]` and `[4*d..5*d]` slices
-            // of fixed persistent `temb_ca_v` and `temb_ca_a`!
-            let mut ca_v_ss = temb_ca_v.narrow(1, 0, 4 * vd)?;
-            let mut ca_v_gt = temb_ca_v.narrow(1, 4 * vd, vd)?;
-            let t_ca_v_gt = ctx.from_host_bf16(
-                &ltx25_timesteps_sinusoidal_bf16(&[plan.audio_sigma * gate_factor], td),
-                [1, td],
-            )?;
-            self.weights
-                .pinned
-                .av_ca_video_ss
-                .forward_into(&ctx, &t_a, None, &mut ca_v_ss)?;
-            self.weights
-                .pinned
-                .av_ca_video_gate
-                .forward_into(&ctx, &t_ca_v_gt, None, &mut ca_v_gt)?;
-
-            let mut ca_a_ss = temb_ca_a.narrow(1, 0, 4 * ad)?;
-            let mut ca_a_gt = temb_ca_a.narrow(1, 4 * ad, ad)?;
-            let t_ca_a_gt = ctx.from_host_bf16(
-                &ltx25_timesteps_sinusoidal_bf16(&[plan.video_sigma * gate_factor], td),
-                [1, td],
-            )?;
-            self.weights
-                .pinned
-                .av_ca_audio_ss
-                .forward_into(&ctx, &t_v_scalar, None, &mut ca_a_ss)?;
-            self.weights
-                .pinned
-                .av_ca_audio_gate
-                .forward_into(&ctx, &t_ca_a_gt, None, &mut ca_a_gt)?;
 
             // 2. Execute all 48 dual-stream Audio+Video blocks via StreamedBlocks + StepGraph!
             let step_inp = StepInputs {
@@ -997,39 +1006,43 @@ impl Ltx25Pipeline {
             )?;
 
             // 3. Final output heads + rectified-flow Euler step (I2V holds frame 0 clean!).
-            ctx.scope(|s| {
-                let mf_v = self
-                    .weights
-                    .pinned
-                    .scale_shift_table
-                    .add_to_temb(s, Some(&temb_emb_v), mod_frames)?;
-                let v_sh = mf_v.narrow(0, 0, 1)?.squeeze(0)?;
-                let v_sc = mf_v.narrow(0, 1, 1)?.squeeze(0)?;
-                let v_norm =
-                    LayerNorm::no_affine(vd, cfg.norm_eps).forward_adaln(s, &video_hidden, &v_sh, &v_sc)?;
-                let v_pred = self.weights.pinned.proj_out.forward(s, &v_norm)?;
+            {
+                #[cfg(feature = "cuda")]
+                let _pin = self.weights.pinned.acquire_pin(&ctx)?;
+                ctx.scope(|s| {
+                    let mf_v = self
+                        .weights
+                        .pinned
+                        .scale_shift_table
+                        .add_to_temb(s, Some(&temb_emb_v), mod_frames)?;
+                    let v_sh = mf_v.narrow(0, 0, 1)?.squeeze(0)?;
+                    let v_sc = mf_v.narrow(0, 1, 1)?.squeeze(0)?;
+                    let v_norm = LayerNorm::no_affine(vd, cfg.norm_eps)
+                        .forward_adaln(s, &video_hidden, &v_sh, &v_sc)?;
+                    let v_pred = self.weights.pinned.proj_out.forward(s, &v_norm)?;
 
-                if i2v && grid.latent_frames > 1 {
-                    let skip = grid.tokens_per_frame();
-                    let mut v_tail = video_lat.narrow(0, skip, tv - skip)?;
-                    let p_tail = v_pred.narrow(0, skip, tv - skip)?;
-                    euler_step_in_place(s, &mut v_tail, &p_tail, dt)?;
-                } else {
-                    euler_step_in_place(s, &mut video_lat, &v_pred, dt)?;
-                }
+                    if i2v && grid.latent_frames > 1 {
+                        let skip = grid.tokens_per_frame();
+                        let mut v_tail = video_lat.narrow(0, skip, tv - skip)?;
+                        let p_tail = v_pred.narrow(0, skip, tv - skip)?;
+                        euler_step_in_place(s, &mut v_tail, &p_tail, dt)?;
+                    } else {
+                        euler_step_in_place(s, &mut video_lat, &v_pred, dt)?;
+                    }
 
-                let mf_a = self
-                    .weights
-                    .pinned
-                    .audio_scale_shift_table
-                    .add_to_temb(s, Some(&temb_emb_a), 1)?;
-                let a_sh = mf_a.narrow(0, 0, 1)?.squeeze(0)?;
-                let a_sc = mf_a.narrow(0, 1, 1)?.squeeze(0)?;
-                let a_norm =
-                    LayerNorm::no_affine(ad, cfg.norm_eps).forward_adaln(s, &audio_hidden, &a_sh, &a_sc)?;
-                let a_pred = self.weights.pinned.audio_proj_out.forward(s, &a_norm)?;
-                euler_step_in_place(s, &mut audio_lat, &a_pred, dt)
-            })?;
+                    let mf_a = self
+                        .weights
+                        .pinned
+                        .audio_scale_shift_table
+                        .add_to_temb(s, Some(&temb_emb_a), 1)?;
+                    let a_sh = mf_a.narrow(0, 0, 1)?.squeeze(0)?;
+                    let a_sc = mf_a.narrow(0, 1, 1)?.squeeze(0)?;
+                    let a_norm = LayerNorm::no_affine(ad, cfg.norm_eps)
+                        .forward_adaln(s, &audio_hidden, &a_sh, &a_sc)?;
+                    let a_pred = self.weights.pinned.audio_proj_out.forward(s, &a_norm)?;
+                    euler_step_in_place(s, &mut audio_lat, &a_pred, dt)
+                })?;
+            }
 
             self.engine.sync_compute()?;
             if ctx.scratch().cursor() != 0 {
@@ -1281,6 +1294,12 @@ pub fn run_cuda_benchmark(cfg: &Ltx25BenchConfig) -> Result<Ltx25BenchReport> {
         return Err(Ltx25Error::Config(
             "specify either --store <PATH> or --synthetic".into(),
         ));
+    }
+    if !cfg.use_vmm {
+        return Err(strassen::Error::Unsupported(
+            "--no-vmm requires EngineConfig::with_vmm_streaming (pending strassen v1 rename)".into(),
+        )
+        .into());
     }
 
     let mut eng_cfg = EngineConfig::new()

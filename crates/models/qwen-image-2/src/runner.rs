@@ -443,40 +443,49 @@ impl QwenImage2Pipeline {
 
         // Project text prefix once on Step 0 (`ZeroCenterRMSNorm -> in_layer -> GELU(tanh) -> out_layer`).
         let mut h_prefix = ctx.alloc_persistent([txt_tokens, d], DType::Bf16)?;
-        if ctx.engine().is_cuda() {
-            let w_bytes = self
-                .weights
-                .pinned
-                .txt_norm
-                .weight
-                .as_ref()
-                .unwrap()
-                .as_tensor()
-                .to_host_bytes(&ctx)?;
-            let normed =
-                zero_center_rms_norm_bf16(prompt_embeds_bf16, &w_bytes, txt_tokens, ctx_c, cfg.eps);
-            let txt_normed_t = ctx.from_host_bf16(&normed, [txt_tokens, ctx_c])?;
-            ctx.scope(|s| {
-                let h1 = self.weights.pinned.txt_in_layer.forward(s, &txt_normed_t)?;
-                let h2 = gelu_tanh(s, &h1)?;
-                self.weights
+        {
+            #[cfg(feature = "cuda")]
+            let _pin = self.weights.pinned.acquire_pin(&ctx)?;
+            if ctx.engine().is_cuda() {
+                let w_bytes = self
+                    .weights
                     .pinned
-                    .txt_out_layer
-                    .forward_into(s, &h2, &mut h_prefix)
-            })?;
-        } else {
-            let x_txt = ctx.from_host_bf16(prompt_embeds_bf16, [txt_tokens, ctx_c])?;
-            ctx.scope(|s| {
-                let mut combined = self.weights.pinned.txt_norm.forward(s, &x_txt)?;
-                let unit = RMSNorm::no_affine(ctx_c, cfg.eps).forward(s, &x_txt)?;
-                add_in_place(s, &mut combined, &unit)?;
-                let h1 = self.weights.pinned.txt_in_layer.forward(s, &combined)?;
-                let h2 = gelu_tanh(s, &h1)?;
-                self.weights
-                    .pinned
-                    .txt_out_layer
-                    .forward_into(s, &h2, &mut h_prefix)
-            })?;
+                    .txt_norm
+                    .weight
+                    .as_ref()
+                    .unwrap()
+                    .as_tensor()
+                    .to_host_bytes(&ctx)?;
+                let normed = zero_center_rms_norm_bf16(
+                    prompt_embeds_bf16,
+                    &w_bytes,
+                    txt_tokens,
+                    ctx_c,
+                    cfg.eps,
+                );
+                let txt_normed_t = ctx.from_host_bf16(&normed, [txt_tokens, ctx_c])?;
+                ctx.scope(|s| {
+                    let h1 = self.weights.pinned.txt_in_layer.forward(s, &txt_normed_t)?;
+                    let h2 = gelu_tanh(s, &h1)?;
+                    self.weights
+                        .pinned
+                        .txt_out_layer
+                        .forward_into(s, &h2, &mut h_prefix)
+                })?;
+            } else {
+                let x_txt = ctx.from_host_bf16(prompt_embeds_bf16, [txt_tokens, ctx_c])?;
+                ctx.scope(|s| {
+                    let mut combined = self.weights.pinned.txt_norm.forward(s, &x_txt)?;
+                    let unit = RMSNorm::no_affine(ctx_c, cfg.eps).forward(s, &x_txt)?;
+                    add_in_place(s, &mut combined, &unit)?;
+                    let h1 = self.weights.pinned.txt_in_layer.forward(s, &combined)?;
+                    let h2 = gelu_tanh(s, &h1)?;
+                    self.weights
+                        .pinned
+                        .txt_out_layer
+                        .forward_into(s, &h2, &mut h_prefix)
+                })?;
+            }
         }
 
         let mut h_target = ctx.alloc_persistent([img_tokens, d], DType::Bf16)?;
@@ -506,62 +515,71 @@ impl QwenImage2Pipeline {
             let is_extract = step_idx == 0;
 
             // Step prefix: timestep MLP -> fixed persistent `mod_buf` & `norm_out_all` (stable VAs for StepGraph).
-            let t_sin_bytes = timestep_sinusoidal_bf16(&[t_model, 0.0], t_c);
-            let t_sin = ctx.from_host_bf16(&t_sin_bytes, [2, t_c])?;
-            ctx.scope(|s| {
-                let t1 = silu(s, &self.weights.pinned.t_linear_1.forward(s, &t_sin)?)?;
-                let t2 = silu(s, &self.weights.pinned.t_linear_2.forward(s, &t1)?)?;
+            let step_mod = {
+                #[cfg(feature = "cuda")]
+                let _pin = self.weights.pinned.acquire_pin(&ctx)?;
+
+                let t_sin_bytes = timestep_sinusoidal_bf16(&[t_model, 0.0], t_c);
+                let t_sin = ctx.from_host_bf16(&t_sin_bytes, [2, t_c])?;
+                ctx.scope(|s| {
+                    let t1 = silu(s, &self.weights.pinned.t_linear_1.forward(s, &t_sin)?)?;
+                    let t2 = silu(s, &self.weights.pinned.t_linear_2.forward(s, &t1)?)?;
+                    self.weights
+                        .pinned
+                        .modulation
+                        .forward_into(s, &t2, &mut mod_buf)?;
+                    self.weights
+                        .pinned
+                        .norm_out_linear
+                        .forward_into(s, &t2, &mut norm_out_all)
+                })?;
+
+                let row0 = mod_buf.narrow(0, 0, 1)?.squeeze(0)?;
+                let row1 = mod_buf.narrow(0, 1, 1)?.squeeze(0)?;
+                let gate_mode = if ctx.engine().is_cuda() {
+                    // Replace only the 4 gate `[d]` slices in-place with exact `bf16(tanh(gate))`
+                    // (zero each slice via `euler_step(-1.0)` then add exact tanh) to avoid BF16
+                    // catastrophic cancellation while keeping `mod_buf`'s fixed VA for StepGraph.
+                    let raw = mod_buf.to_host_bytes(&ctx)?;
+                    let (rb, cb_len) = (4 * d * 2, d * 2);
+                    for (row_idx, row_view) in [(0usize, &row0), (1usize, &row1)] {
+                        let base = row_idx * rb;
+                        for (col_off, byte_off) in [(d, cb_len), (3 * d, 3 * cb_len)] {
+                            let mut slice_bytes =
+                                raw[base + byte_off..base + byte_off + cb_len].to_vec();
+                            tanh_bf16_inplace(&mut slice_bytes);
+                            let exact_tanh = ctx.from_host_bf16(&slice_bytes, [d])?;
+                            let mut gate_slice = row_view.narrow(0, col_off, d)?;
+                            let prev_gate = gate_slice.clone();
+                            euler_step_in_place(&ctx, &mut gate_slice, &prev_gate, -1.0)?;
+                            add_in_place(&ctx, &mut gate_slice, &exact_tanh)?;
+                        }
+                    }
+                    GateMode::Linear
+                } else {
+                    GateMode::Tanh
+                };
+
+                let norm_out_scale = norm_out_all.narrow(0, 0, 1)?.squeeze(0)?;
                 self.weights
                     .pinned
-                    .modulation
-                    .forward_into(s, &t2, &mut mod_buf)?;
-                self.weights
-                    .pinned
-                    .norm_out_linear
-                    .forward_into(s, &t2, &mut norm_out_all)
-            })?;
+                    .img_in
+                    .forward_into(&ctx, &latents, &mut h_target)?;
 
-            let gate_mode = if ctx.engine().is_cuda() {
-                // Apply `delta = tanh(gate) - gate` in-place so `mod_buf` keeps a fixed device address for StepGraph.
-                let orig = mod_buf.to_host_bytes(&ctx)?;
-                let mut target = orig.clone();
-                let (rb, cb_len) = (4 * d * 2, d * 2);
-                for row in 0..2 {
-                    let base = row * rb;
-                    tanh_bf16_inplace(&mut target[base + cb_len..base + 2 * cb_len]);
-                    tanh_bf16_inplace(&mut target[base + 3 * cb_len..base + 4 * cb_len]);
+                StepModulation {
+                    zero_shift: zero_shift.clone(),
+                    scale1_t: row0.narrow(0, 0, d)?,
+                    gate1_t: row0.narrow(0, d, d)?,
+                    scale2_t: row0.narrow(0, 2 * d, d)?,
+                    gate2_t: row0.narrow(0, 3 * d, d)?,
+                    scale1_p: row1.narrow(0, 0, d)?,
+                    gate1_p: row1.narrow(0, d, d)?,
+                    scale2_p: row1.narrow(0, 2 * d, d)?,
+                    gate2_p: row1.narrow(0, 3 * d, d)?,
+                    norm_out_scale,
+                    gate_mode,
                 }
-                let mut delta = Vec::with_capacity(orig.len());
-                for (a, b) in orig.as_chunks::<2>().0.iter().zip(target.as_chunks::<2>().0) {
-                    let va = f32::from_bits(u32::from(u16::from_le_bytes(*a)) << 16);
-                    let vb = f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16);
-                    delta.extend_from_slice(&f32_to_bf16_bits(vb - va).to_le_bytes());
-                }
-                let delta_t = ctx.from_host_bf16(&delta, [2, 4 * d])?;
-                add_in_place(&ctx, &mut mod_buf, &delta_t)?;
-                GateMode::Linear
-            } else {
-                GateMode::Tanh
             };
-
-            let row0 = mod_buf.narrow(0, 0, 1)?.squeeze(0)?;
-            let row1 = mod_buf.narrow(0, 1, 1)?.squeeze(0)?;
-            let norm_out_scale = norm_out_all.narrow(0, 0, 1)?.squeeze(0)?;
-            let step_mod = StepModulation {
-                zero_shift: zero_shift.clone(),
-                scale1_t: row0.narrow(0, 0, d)?,
-                gate1_t: row0.narrow(0, d, d)?,
-                scale2_t: row0.narrow(0, 2 * d, d)?,
-                gate2_t: row0.narrow(0, 3 * d, d)?,
-                scale1_p: row1.narrow(0, 0, d)?,
-                gate1_p: row1.narrow(0, d, d)?,
-                scale2_p: row1.narrow(0, 2 * d, d)?,
-                gate2_p: row1.narrow(0, 3 * d, d)?,
-                norm_out_scale,
-                gate_mode,
-            };
-
-            self.weights.pinned.img_in.forward_into(&ctx, &latents, &mut h_target)?;
 
             if is_extract {
                 self.weights.blocks.for_each(&mut ctx, None, |c, idx, blk| {
@@ -599,12 +617,21 @@ impl QwenImage2Pipeline {
             }
 
             // Final scale-only LayerNorm + `proj_out` + Euler step.
-            ctx.scope(|s| {
-                let ln_out = LayerNorm::no_affine(d, cfg.eps);
-                let normed = ln_out.forward_adaln(s, &h_target, &step_mod.zero_shift, &step_mod.norm_out_scale)?;
-                let pred = self.weights.pinned.proj_out.forward(s, &normed)?;
-                euler_step_in_place(s, &mut latents, &pred, dt)
-            })?;
+            {
+                #[cfg(feature = "cuda")]
+                let _pin = self.weights.pinned.acquire_pin(&ctx)?;
+                ctx.scope(|s| {
+                    let ln_out = LayerNorm::no_affine(d, cfg.eps);
+                    let normed = ln_out.forward_adaln(
+                        s,
+                        &h_target,
+                        &step_mod.zero_shift,
+                        &step_mod.norm_out_scale,
+                    )?;
+                    let pred = self.weights.pinned.proj_out.forward(s, &normed)?;
+                    euler_step_in_place(s, &mut latents, &pred, dt)
+                })?;
+            }
 
             self.engine.sync_compute()?;
             if ctx.scratch().cursor() != 0 {
@@ -968,6 +995,12 @@ pub fn run_cuda_benchmark(cfg: &Qwen2BenchConfig) -> Result<Qwen2BenchReport> {
         return Err(QwenImage2Error::Config(
             "specify either --store <PATH> or --synthetic".into(),
         ));
+    }
+    if !cfg.use_vmm {
+        return Err(strassen::Error::Unsupported(
+            "--no-vmm requires EngineConfig::with_vmm_streaming (pending strassen v1 rename)".into(),
+        )
+        .into());
     }
 
     let mut eng_cfg = EngineConfig::new()

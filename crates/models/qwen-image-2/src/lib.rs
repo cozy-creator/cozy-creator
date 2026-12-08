@@ -1478,9 +1478,12 @@ mod tests {
         assert_eq!(ids[0], [0, 0, 0]);
         assert_eq!(ids[1], [1, 1, 1]);
         assert_eq!(ids[2], [2, -1, -1]);
+        assert_eq!(ids[3], [2, -1, 0]);
+        assert_eq!(ids[4], [2, 0, -1]);
         assert_eq!(ids[5], [2, 0, 0]);
         assert_eq!(ids[6], [4, 4, 4]);
         assert_eq!(ids[7], [5, -1, -2]);
+        assert_eq!(ids[10], [5, -1, 1]);
         assert_eq!(ids[14], [5, 0, 1]);
 
         let (cos, sin) = build_qwen2_rope_tables(&ids, QWEN2_ROPE_AXES_DIMS, QWEN2_ROPE_THETA);
