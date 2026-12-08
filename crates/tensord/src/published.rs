@@ -1052,6 +1052,13 @@ impl Publisher {
     /// The installation the request's alias names for this signer, unless the run pinned a release digest other than the one its
     /// files were checked against (xs-196): then none, and the release is read again at its Hub, which must have the pinned files.
     fn held_by_alias(&self, service: &Service, actor: &str, request: &Request) -> io::Result<Option<Installation>> {
+        if request.installed.is_none()
+            && crate::native_executor::NativeDiscovery::from_env()
+                .select(&request.package)
+                .is_err()
+        {
+            return Ok(None);
+        }
         let held = service.engine.installation(actor, &self.alias(service, actor, request)?)?;
         let pinned = |held: &Installation| {
             request.installed.is_some() || request.digest.is_empty() || kept_card(&service.catalog.root().join(&held.generation)).is_some_and(|card| card.digest == request.digest)
@@ -1063,15 +1070,30 @@ impl Publisher {
         if let Some(installed) = &request.installed {
             return Ok(installed.alias.clone());
         }
+        let expected_native = match crate::native_executor::NativeDiscovery::from_env().select(&request.package) {
+            Ok(crate::native_executor::ExecutorChoice::Native(native)) => Some(native),
+            Ok(crate::native_executor::ExecutorChoice::Python) | Err(_) => None,
+        };
         if request.release.is_empty() {
             let origin = request.origin();
             let held = service.engine.installations(actor)?;
-            let ours = held.iter().filter(|i| i.package == request.package && (i.hub.is_empty() || i.hub == origin));
+            let ours = held.iter().filter(|i| {
+                i.package == request.package
+                    && (i.hub.is_empty() || i.hub == origin)
+                    && service
+                        .catalog
+                        .record(&i.generation)
+                        .ok()
+                        .is_some_and(|rec| rec.native_executor == expected_native)
+            });
             if let Some(newest) = tensorfs::format::newest_by(ours, |i| i.release.as_str()) {
                 return Ok(newest.alias.clone());
             }
         }
-        Ok(self.release_alias(request, &request.release))
+        Ok(match expected_native {
+            Some(native) => self.native_release_alias(request, &request.release, &native),
+            None => self.release_alias(request, &request.release),
+        })
     }
 
     /// An earlier environment of this release here, which kept its card beside it (`CARD`): an
@@ -1108,6 +1130,24 @@ impl Publisher {
         let origin = request.origin();
         let sdk = format!("{:?}{:?}{:?}", self.sdk.requirements, self.sdk.find_links, self.torch_pins(request.source.as_ref()));
         let key = format!("{origin}\0{}\0{release}\0{sdk}", request.package);
+        format!("hub-{}", &sha256::hex_digest(key.as_bytes())[..32])
+    }
+
+    /// The installation alias of `release` when executed by a native Rust binary (`cozy-runtime` /
+    /// `cozy-llm`): independent of PyTorch / Python SDK pins and keyed by native executor binary.
+    fn native_release_alias(
+        &self,
+        request: &Request,
+        release: &str,
+        native: &crate::native_executor::NativeExecutor,
+    ) -> String {
+        let origin = request.origin();
+        let key = format!(
+            "{origin}\0{}\0{release}\0native:{}:{}",
+            request.package,
+            native.kind_str(),
+            native.binary().display()
+        );
         format!("hub-{}", &sha256::hex_digest(key.as_bytes())[..32])
     }
 
@@ -1285,12 +1325,21 @@ impl Publisher {
             "release_root_invalid",
             "package must be org/name".to_string(),
         ))?;
+        let choice = crate::native_executor::NativeDiscovery::from_env()
+            .select(&request.package)
+            .map_err(|refusal| (refusal.code, refusal.detail))?;
         let source = request.hub("a release")?;
         let catalog = || Catalog::new(source).map_err(|e| ("catalog_read_failed", e.0));
         let release = match request.release.is_empty() {
             true => newest_release(&catalog()?, org, name)?,
             false => request.release.clone(),
         };
+        match choice {
+            crate::native_executor::ExecutorChoice::Native(native) => {
+                return self.install_native(service, actor, request, &release, source, &catalog, native, job);
+            }
+            crate::native_executor::ExecutorChoice::Python => {}
+        }
         // The layer first: the alias names its pins.
         let torch = self.layer(job, Some(source))?.map(|layer| layer.pins()).unwrap_or_default();
         let alias = self.release_alias(request, &release);
@@ -1383,9 +1432,154 @@ impl Publisher {
         Ok(installed)
     }
 
+    /// Zero-`uv`, zero-Python installation fast path for packages served by native Rust executors
+    /// (`cozy-runtime` / `cozy-llm`). Skips PyTorch base installation, wheel downloads, `uv venv`,
+    /// `uv sync`, and Python runtime description completely.
+    #[allow(clippy::too_many_arguments)]
+    fn install_native(
+        &self,
+        service: &Service,
+        actor: &str,
+        request: &Request,
+        release: &str,
+        source: &hub::Source,
+        catalog: &dyn Fn() -> Result<Catalog, Failure>,
+        native: crate::native_executor::NativeExecutor,
+        job: &Job,
+    ) -> Result<Installation, Failure> {
+        let alias = self.native_release_alias(request, release, &native);
+        if let Some(held) = service.engine.installation(actor, &alias).map_err(io_failure)? {
+            let pinned = || {
+                request.digest.is_empty()
+                    || kept_card(&service.catalog.root().join(&held.generation))
+                        .is_some_and(|card| card.digest == request.digest)
+            };
+            if service.catalog.resolve(&held.generation).is_ok() && pinned() {
+                return Ok(held);
+            }
+        }
+        let card = self.card_for(service, actor, request, release, catalog, false)?;
+        let identity = sha256::hex_digest(
+            json!({
+                "native": native.kind_str(),
+                "binary": native.binary(),
+                "package": request.package,
+                "release": release,
+                "interface": card.interface,
+                "digest": card.digest,
+                "hub": hub::origin_key(&source.origin),
+            })
+            .to_string()
+            .as_bytes(),
+        )[..32]
+            .to_string();
+        let source_digest = match card.digest.is_empty() {
+            true => format!(
+                "sha256:{}",
+                sha256::hex_digest(card.interface.to_string().as_bytes())
+            ),
+            false => card.digest.clone(),
+        };
+        job.stage(format!(
+            "preparing {} {release} (native {})",
+            request.package,
+            native.kind_str()
+        ));
+        self.native_generation(
+            service.catalog.root(),
+            &identity,
+            &request.package,
+            release,
+            &card.interface,
+            &source_digest,
+            &native,
+            job,
+        )?;
+        keep_card(&service.catalog.root().join(&identity), &card);
+        let held = service.catalog.resolve(&identity).map_err(io_failure)?;
+        service.installed(&held);
+        let installed = service
+            .engine
+            .bind_installation(Installation {
+                actor: actor.into(),
+                alias,
+                generation: identity,
+                package: request.package.clone(),
+                release: release.to_owned(),
+                interface: serde_json::to_vec(&held.record.interface)
+                    .map_err(|e| io_failure(io::Error::other(e)))?,
+                hub: request.origin(),
+                manifest: String::new(),
+            })
+            .map_err(io_failure)?;
+        let unsettled = service
+            .engine
+            .read_journal(|j| j.unsettled_generations())
+            .map_err(io_failure)?;
+        let earlier = |i: &Installation| {
+            i.package == installed.package
+                && i.release == installed.release
+                && i.hub == installed.hub
+                && i.alias != installed.alias
+                && !unsettled.contains(&i.generation)
+        };
+        match service.uninstall(actor, earlier) {
+            Ok((gone, bytes, _)) if !gone.is_empty() => tracing::info!(
+                "package {} {}: replaced {} earlier installation(s), {} freed",
+                installed.package,
+                installed.release,
+                gone.len(),
+                crate::reclaim::size(bytes)
+            ),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                "package {} {}: its earlier installations stay: {error}",
+                installed.package,
+                installed.release
+            ),
+        }
+        Ok(installed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn native_generation(
+        &self,
+        generations: &Path,
+        identity: &str,
+        package: &str,
+        release: &str,
+        interface: &Value,
+        source_digest: &str,
+        native: &crate::native_executor::NativeExecutor,
+        job: &Job,
+    ) -> Result<(), Failure> {
+        let locks = generations.join(".locks");
+        fs::create_dir_all(&locks).map_err(io_failure)?;
+        let lock = File::create(locks.join(format!("{identity}.lock"))).map_err(io_failure)?;
+        if lock.try_lock().is_err() {
+            let holder = self.building.lock().unwrap().get(identity).cloned();
+            let _raised = holder
+                .as_deref()
+                .and_then(|holder| crate::line::INSTALLS.raise(holder, job.order));
+            job.waiting(Some(match crate::others::Others::of(holder.as_deref(), |id| job.reads(id)).said("and") {
+                Some(run) => format!("waiting for {run} to prepare {package} {release}"),
+                None => format!("waiting for another render to prepare {package} {release}"),
+            }));
+            let _awaited = job.awaits(package);
+            lock.lock().map_err(io_failure)?;
+        }
+        self.building.lock().unwrap().insert(identity.into(), job.caller.clone());
+        let _building = Building(&self.building, identity.into());
+        publish_native_generation(generations, identity, package, release, interface, source_digest, native)
+    }
+
     /// `release`'s card: as an earlier environment of it (another SDK's) kept it beside itself, else read at its Hub. A kept
     /// card whose wheels the store no longer holds is read again: its URLs expire.
     fn card(&self, service: &Service, actor: &str, request: &Request, release: &str, catalog: &dyn Fn() -> Result<Catalog, Failure>) -> Result<Card, Failure> {
+        self.card_for(service, actor, request, release, catalog, true)
+    }
+
+    fn card_for(&self, service: &Service, actor: &str, request: &Request, release: &str, catalog: &dyn Fn() -> Result<Catalog, Failure>, need_wheels: bool) -> Result<Card, Failure> {
         let earlier = self.earlier(service, actor, request, release);
         let kept = earlier.as_deref().and_then(kept_card);
         // One checked against other files than the run pinned is read again at its Hub, which must have the pinned ones (xs-196).
@@ -1402,7 +1596,7 @@ impl Publisher {
             }
             return Ok(card);
         }
-        match kept.filter(|card| card.wheels.iter().all(|wheel| self.held_file(wheel)) && pinned(card)) {
+        match kept.filter(|card| (!need_wheels || card.wheels.iter().all(|wheel| self.held_file(wheel))) && pinned(card)) {
             Some(card) => Ok(card),
             None => hub_card(&catalog()?, &request.package, release, &self.sdk.python, &request.digest),
         }
@@ -2056,6 +2250,54 @@ fn held_local(store: &Store, model: &str) -> Result<storage::Local, Failure> {
          machine as {model} first.")))
 }
 
+/// Write an atomic zero-`uv`, zero-Python generation directory for a native Rust executor
+/// (`cozy-runtime` / `cozy-llm`). Only the atomic `generation.json` rename makes it resolvable by
+/// [`crate::catalog::Catalog::resolve`].
+pub(crate) fn publish_native_generation(
+    generations: &Path,
+    identity: &str,
+    package: &str,
+    release: &str,
+    interface: &Value,
+    source_digest: &str,
+    native: &crate::native_executor::NativeExecutor,
+) -> Result<(), Failure> {
+    let dir = generations.join(identity);
+    if dir.join("generation.json").is_file() {
+        return Ok(());
+    }
+    if dir.exists() {
+        fs::remove_dir_all(&dir).map_err(io_failure)?;
+    }
+    fs::create_dir_all(&dir).map_err(io_failure)?;
+    environment::hold(&dir)?;
+    let application = api::interface::application(interface).ok_or((
+        "package_prepare_interface_invalid",
+        "the package interface names no application".to_string(),
+    ))?;
+    let record = json!({
+        "identity": identity,
+        "package": package,
+        "version": release,
+        "application": application,
+        "python": "",
+        "native_executor": native,
+        "dependencies": [
+            {"name": native.kind_str(), "version": env!("CARGO_PKG_VERSION")},
+            {"name": "tensorfs", "version": tensorfs::VERSION},
+        ],
+        "interface": interface,
+        "sdk": "native",
+        "sdk_fallback": "",
+        "runtime_build": "",
+        "environment": identity,
+        "source_digest": source_digest,
+        "callees": [],
+        "closures": {},
+    });
+    environment::publish(&dir, &record)
+}
+
 /// The oldest Runtime and TensorFS whose executors open an adapter view from Load's bytes
 /// (`tensorfs.view`, cl-683).
 const VIEWS: [(&str, &str, &str); 2] = [("cozy-runtime", "Runtime", "0.35.5"), ("tensorfs", "TensorFS", "0.17.13")];
@@ -2067,6 +2309,9 @@ fn opens_views(service: &Service, installation: &Installation, choice: &stored::
         return Ok(());
     }
     let held = service.catalog.resolve(&installation.generation).map_err(io_failure)?;
+    if held.record.is_native() {
+        return Ok(());
+    }
     let release = |version: &str| -> Vec<u64> {
         version.split(['+', '-']).next().unwrap_or_default().split('.').map_while(|part| part.parse().ok()).collect()
     };

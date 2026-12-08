@@ -2638,7 +2638,7 @@ impl Pool {
     /// parent's first import, waited for. Its refusal's code and line; None where nothing imports
     /// ahead for it (no fork, it binds no model, the host has no room): its first call says then.
     pub(crate) fn import_verdict(self: &Arc<Self>, held: &HeldGeneration, stop: &crate::stop::Stop) -> Option<(&'static str, String)> {
-        if crate::private_io::is_private_path(&held.record.python) { return None; }
+        if held.record.is_native() || crate::private_io::is_private_path(&held.record.python) { return None; }
         self.prespawn(held.clone());
         let parent = self.zygotes.lock().unwrap().get(&parent_app(held))?.clone();
         // Package code runs here, and may not end: the install's cancel still does, and wakes the wait.
@@ -3469,6 +3469,9 @@ impl Pool {
     /// run. It opens no device; its builds are niced and share the host. An executor that
     /// needs a kernel still compiling waits for it.
     pub(crate) fn kernel_boot(self: &Arc<Self>, held: HeldGeneration) {
+        if held.record.is_native() {
+            return;
+        }
         if binds_models(&held.record.interface) {
             // Once per environment: a local package's generations share theirs.
             let environment = tensorfs::sha256::hex_digest(held.record.python.as_os_str().as_encoded_bytes());
@@ -3618,7 +3621,7 @@ impl Pool {
     /// machine holds at most one parent imported ahead of its request. Past it, only its import
     /// pages are read ahead; its parent starts when its call does.
     pub(crate) fn prespawn(self: &Arc<Self>, held: HeldGeneration) {
-        if crate::private_io::is_private_path(&held.record.python) { return; }
+        if held.record.is_native() || crate::private_io::is_private_path(&held.record.python) { return; }
         {
             let zygotes = self.zygotes.lock().unwrap();
             if zygotes.contains_key(&parent_app(&held)) {
@@ -3652,7 +3655,7 @@ impl Pool {
     /// that never served one (Paul, 10-29: a laptop must not hold half its RAM for packages it
     /// is not using). A parent a request used stays until the machine's idle exit.
     pub(crate) fn installed(self: &Arc<Self>, held: HeldGeneration) {
-        if crate::private_io::is_private_path(&held.record.python) { return; }
+        if held.record.is_native() || crate::private_io::is_private_path(&held.record.python) { return; }
         self.kernel_boot(held.clone());
         if self.config.host.mode == HostMode::Shared {
             let key = parent_app(&held);
@@ -3705,6 +3708,10 @@ impl Pool {
     /// that command imports what it needs; it reads ahead its few most recently used environments'
     /// pages ([`SHARED_READ_AHEAD`]), for that command's import and the next ones.
     pub(crate) fn import_recent(self: &Arc<Self>, held: Vec<HeldGeneration>) {
+        let held: Vec<_> = held.into_iter().filter(|h| !h.record.is_native()).collect();
+        if held.is_empty() {
+            return;
+        }
         if self.config.host.mode == HostMode::Shared {
             self.read_ahead(held, SHARED_READ_AHEAD);
             return;
@@ -3746,7 +3753,7 @@ impl Pool {
     /// constructs no model.
     fn zygote(&self, held: &HeldGeneration) -> Option<(Arc<Zygote>, bool)> {
         let stopped = self.stopped.load(Ordering::Acquire);
-        if stopped || !FORKS || self.devices.is_empty() || !binds_models(&held.record.interface) {
+        if stopped || !FORKS || self.devices.is_empty() || held.record.is_native() || !binds_models(&held.record.interface) {
             return None;
         }
         let mut zygotes = self.zygotes.lock().unwrap();
@@ -3822,7 +3829,11 @@ impl Pool {
     /// Its root is with its code (cl-984): the machine's for an installed package, its project's (`.vault-machine/executors`)
     /// for a project's own code, whose interface, logs and caches are the project's.
     fn executor_endpoint(&self, held: &HeldGeneration) -> io::Result<(PathBuf, PathBuf, File)> {
-        let area = crate::private_io::area_of(&held.record.python)?;
+        let area = if held.record.is_native() {
+            None
+        } else {
+            crate::private_io::area_of(&held.record.python)?
+        };
         let base = area.as_ref().map_or_else(|| self.root.clone(), |area| area.join("executors"));
         fs::create_dir_all(&base)?;
         let root = base.join(crate::uuid::simple());
@@ -3853,7 +3864,11 @@ impl Pool {
         start: usize,
         degree: u32,
     ) -> io::Result<ExecutorConfig> {
-        let area = crate::private_io::area_of(&held.record.python)?;
+        let area = if held.record.is_native() {
+            None
+        } else {
+            crate::private_io::area_of(&held.record.python)?
+        };
         let mut seal = Seal::prepare(&self.root, &self.incarnation, &held.record.identity, &self.lane_devices(start, degree)?)?;
         if let Some(area) = &area {
             seal.within(area, &self.incarnation)?;
@@ -3880,6 +3895,7 @@ impl Pool {
         Ok(ExecutorConfig {
             within: area.is_some(),
             python: held.record.python.clone(),
+            native: held.record.native_executor.clone(),
             root,
             socket,
             environment,
@@ -4046,7 +4062,7 @@ impl Pool {
                     true => "the package",
                     false => held.record.package.as_str(),
                 };
-                let stage = match (forks, crate::import_pages::recorded(&held)) {
+                let stage = match (held.record.is_native() || forks, crate::import_pages::recorded(&held)) {
                     (true, _) => "starting the executor".to_owned(),
                     (false, 0) => format!("importing {package}"),
                     (false, pages) => format!("importing {package} ({:.1} GB of its files)", pages as f64 / 1e9),
@@ -4077,7 +4093,10 @@ impl Pool {
         *disposition = Disposition::Unknown(executor_births(&session.executor.birth, &session.followers));
         // A project's call keeps its files in its project only on a Runtime with per-call scratch (cl-1055): on an older one they'd land
         // in this executor's own folders, so it doesn't start. Calcifer moves the machine first; this is for what got past that.
-        if private.is_some() && !api::release::on_runtime_minor(&session.executor.hello.runtime_version) {
+        if private.is_some()
+            && !held.record.is_native()
+            && !api::release::on_runtime_minor(&session.executor.hello.runtime_version)
+        {
             let said = format!("this machine's Runtime {} can't keep a project's files in the project: `cozy machine update local` moves it",
                 session.executor.hello.runtime_version);
             if let Some(cancel) = cancellation.lock().unwrap().as_ref() { cancel.disable(); }
@@ -4203,14 +4222,18 @@ impl Pool {
         }
         let (mut executor, mode) = match forked {
             Some(executor) => (executor, "fork"),
-            None => (
-                DeviceExecutor::spawn_owned(
-                    config.expect("a refused fork returns its config"),
-                    &self.launcher,
-                    &on_birth,
-                )?,
-                "spawn",
-            ),
+            None => {
+                let config = config.expect("a refused fork returns its config");
+                let mode = if config.native.is_some() { "native" } else { "spawn" };
+                (
+                    DeviceExecutor::spawn_owned(
+                        config,
+                        &self.launcher,
+                        &on_birth,
+                    )?,
+                    mode,
+                )
+            }
         };
         let launch = Launch {
             mode,
@@ -4230,7 +4253,7 @@ impl Pool {
             let tenant = Tenant { plan: plan.executor.clone(), start, width: plan.degree as usize, exact };
             self.tenants.lock().unwrap().insert(executor.birth.pid, tenant);
             self.leaders.lock().unwrap().insert(executor.birth.pid, Leader {
-                private_project: crate::private_io::project_of(&held.record.python),
+                private_project: (!held.record.is_native()).then(|| crate::private_io::project_of(&held.record.python)).flatten(),
                 birth: executor.birth.clone(), env: plan.executor.clone(), constructions: Default::default(), start,
                 lookahead: (plan.degree == 1).then(|| executor.lookahead()),
             });
@@ -4250,7 +4273,7 @@ impl Pool {
         Ok(Session {
             // An executor of a project's own local code (its generation in the project) ends with the project's files
             // (`close_private_namespace`).
-            private_project: crate::private_io::project_of(&held.record.python),
+            private_project: (!held.record.is_native()).then(|| crate::private_io::project_of(&held.record.python)).flatten(),
             env: plan.executor.clone(),
             start,
             generation: plan.generation.clone(),

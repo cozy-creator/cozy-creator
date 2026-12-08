@@ -65,6 +65,17 @@ pub(crate) fn trampoline(python: &Path, _scope: Option<&platform::contain::Scope
     interpreter(python)
 }
 
+/// Direct launch command for a native Rust executor (`cozy-runtime` / `cozy-llm`): zero Python
+/// trampoline, clean inherited handle set, and its own process group on Unix so `pgid == pid`
+/// and teardown kills only the executor's group.
+pub(crate) fn native_command(binary: &Path) -> io::Result<Command> {
+    let mut command = Command::new(binary);
+    platform::process::inherit_nothing(&mut command);
+    #[cfg(unix)]
+    command.process_group(0);
+    Ok(command)
+}
+
 /// `python` with no seal, for the machine's own work in an environment (its bytecode), which a
 /// PyTorch base with no Runtime does too. On Windows, the interpreter `trampoline` starts.
 pub(crate) fn interpreter(python: &Path) -> io::Result<Command> {

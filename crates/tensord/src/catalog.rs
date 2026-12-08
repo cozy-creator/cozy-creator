@@ -23,7 +23,12 @@ pub(crate) struct Generation {
     pub package: String,
     pub version: String,
     pub application: String,
+    #[serde(default)]
     pub python: PathBuf,
+    /// Native Rust executor (`cozy-runtime` / `cozy-llm`) when this generation runs with zero
+    /// Python and zero `uv` (`xs-235`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_executor: Option<crate::native_executor::NativeExecutor>,
     #[serde(default)]
     pub dependencies: Vec<Dependency>,
     pub interface: serde_json::Value,
@@ -63,6 +68,12 @@ pub(crate) struct Callee {
     pub package: String,
 }
 impl Generation {
+    /// True when this generation executes directly via a native Rust executor binary rather than
+    /// a Python virtual environment.
+    pub(crate) fn is_native(&self) -> bool {
+        self.native_executor.is_some()
+    }
+
     pub(crate) fn owns(&self, application: &str, package: &str) -> bool {
         self.app(application).is_some_and(|(expected, ..)| expected == package)
     }
@@ -143,22 +154,32 @@ impl Catalog {
         let times = fs::FileTimes::new().set_accessed(now).set_modified(now);
         let _ = platform::durable::set_times(&directory.join(".hold"), times);
         let record = self.read(&directory, identity)?;
-        let expected = platform::paths::venv_python(&directory.join("env"));
-        // The venv's interpreter may be a symlink into uv's immutable interpreter store.
-        if record.python != expected {
-            return Err(invalid(&format!(
-                "generation interpreter {} does not name its held environment's {}",
-                record.python.display(),
-                expected.display()
-            )));
-        }
-        match fs::metadata(&record.python) {
-            Ok(metadata) if metadata.is_file() => (),
-            found => {
+        if let Some(native) = &record.native_executor {
+            let binary = native.binary();
+            if !crate::native_executor::is_executable_file(binary) {
                 return Err(invalid(&format!(
-                    "generation interpreter {} is not a file: {found:?}",
-                    record.python.display()
-                )))
+                    "native generation executor {} is not an executable file",
+                    binary.display()
+                )));
+            }
+        } else {
+            let expected = platform::paths::venv_python(&directory.join("env"));
+            // The venv's interpreter may be a symlink into uv's immutable interpreter store.
+            if record.python != expected {
+                return Err(invalid(&format!(
+                    "generation interpreter {} does not name its held environment's {}",
+                    record.python.display(),
+                    expected.display()
+                )));
+            }
+            match fs::metadata(&record.python) {
+                Ok(metadata) if metadata.is_file() => (),
+                found => {
+                    return Err(invalid(&format!(
+                        "generation interpreter {} is not a file: {found:?}",
+                        record.python.display()
+                    )))
+                }
             }
         }
         Ok(HeldGeneration {

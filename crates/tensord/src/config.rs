@@ -138,7 +138,9 @@ fn from_loaded(lifetime: Lifetime, loaded: Loaded, environment: &BTreeMap<String
 }
 
 fn known(name: &str) -> bool {
-    ENV.iter().any(|(n, _)| *n == name) || PROVIDER.contains(&name)
+    ENV.iter().any(|(n, _)| *n == name)
+        || PROVIDER.contains(&name)
+        || crate::native_executor::KNOWN_ENV_NAMES.contains(&name)
 }
 
 /// A load refusal naming a `machine.*` key also names the variable a pod sets it with.

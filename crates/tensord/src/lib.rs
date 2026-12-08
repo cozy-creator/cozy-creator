@@ -36,6 +36,7 @@ mod local_source;
 mod machine;
 mod memo;
 mod memory;
+mod native_executor;
 mod objects;
 mod origin;
 mod others;
