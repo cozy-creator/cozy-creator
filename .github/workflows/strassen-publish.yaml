@@ -483,7 +483,9 @@ jobs:
           $VsPath = & $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $VsPath) { throw "Visual Studio x64 C++ tools not found" }
           $VsDevCmd = Join-Path $VsPath "Common7\Tools\VsDevCmd.bat"
-          $EnvDump = cmd /c "`"$VsDevCmd`" -arch=amd64 -host_arch=amd64 >nul && set"
+          # Pin Visual Studio 2022 toolset 14.44 carried by windows-2025 VS 2026 (matches
+          # cozy-runtime kernels/toolchain.env; avoids cudafe++ 0xC0000005 crash on MSVC 14.5x).
+          $EnvDump = cmd /c "`"$VsDevCmd`" -arch=amd64 -host_arch=amd64 -vcvars_ver=14.44 >nul && set"
           foreach ($Line in $EnvDump) {
             if ($Line -match '^([^=]+)=(.*)$') {
               [System.Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process")
