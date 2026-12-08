@@ -1246,8 +1246,12 @@ impl Flux2Vae {
             let raw = checkpoint
                 .read("vae", &t.key)
                 .map_err(|e| strassen::Error::Weights(format!("read vae.{}: {e}", t.key)))?;
-            let bytes = if t.key.starts_with("bn.") {
+            let bytes = if t.key == "bn.num_batches_tracked" {
                 raw
+            } else if t.key == "bn.running_mean" || t.key == "bn.running_var" {
+                let vals = convert_bytes_to_f32(t.dtype.name(), &raw)
+                    .map_err(|e| strassen::Error::Weights(format!("convert vae.{}: {e}", t.key)))?;
+                vals.into_iter().flat_map(f32::to_le_bytes).collect()
             } else {
                 convert_bytes_to_bf16(t.dtype.name(), &raw)
                     .map_err(|e| strassen::Error::Weights(format!("convert vae.{}: {e}", t.key)))?
@@ -1640,7 +1644,13 @@ impl Flux2Transformer {
         let ref_tokens = state.ref_tokens;
         let total_img_tokens = target_img_tokens + ref_tokens;
         let txt_tokens = state.txt_tokens;
-        let geom = geometry_hash(&[target_img_tokens, ref_tokens, txt_tokens, d]);
+        let geom = geometry_hash(&[
+            target_img_tokens,
+            ref_tokens,
+            txt_tokens,
+            d,
+            usize::from(state.pred_uncond.is_some()),
+        ]);
 
         if ref_tokens > 0 && state.ref_latents.is_none() {
             return Err(strassen::Error::Config(
@@ -2009,13 +2019,12 @@ impl Flux2Pipeline {
                     "RGB8 reference media requires Flux2Vae encoder attached to Flux2Pipeline".into(),
                 )
             })?;
-            let (prep_rgb, pw, ph) =
-                if patch_px == FLUX2_PATCH_PX && w >= MIN_SIDE && h >= MIN_SIDE {
-                    prepare_reference_rgb(&media.bytes, w, h, num_refs)
-                        .map_err(|e| strassen::Error::Config(e.to_string()))?
-                } else {
-                    (media.bytes.clone(), w, h)
-                };
+            let (prep_rgb, pw, ph) = if patch_px == FLUX2_PATCH_PX {
+                prepare_reference_rgb(&media.bytes, w, h, num_refs)
+                    .map_err(|e| strassen::Error::Config(e.to_string()))?
+            } else {
+                (media.bytes.clone(), w, h)
+            };
             return vae.encode_rgb8_to_tokens(ctx, &prep_rgb, pw, ph);
         }
 
@@ -2155,12 +2164,36 @@ impl Pipeline for Flux2Pipeline {
                 cond_refs.push(media);
             }
         }
-        // Python `upscale`: canvas serves both as reference 0 and (below denoise=1) as start latent.
+        // Python `upscale`: Lanczos-resize picture to the target canvas once; use that canvas
+        // both as Reference 0 (through `prepare_reference_rgb` when patch_px == 16) and, when
+        // `denoise < 1.0`, directly as `start`.
+        let mut upscale_canvas: Option<ReferenceMedia> = None;
         if req.task == TaskKind::Upscale
             && cond_refs.is_empty()
             && let Some(sm) = start_media
         {
-            cond_refs.push(sm);
+            let sw = sm.width.unwrap_or(req.width);
+            let sh = sm.height.unwrap_or(req.height);
+            let is_rgb8 = sm.bytes.len() == (sw as usize) * (sh as usize) * 3;
+            if is_rgb8 {
+                let canvas_rgb = if sw != req.width || sh != req.height {
+                    resize_rgb_lanczos(&sm.bytes, sw, sh, req.width, req.height)
+                        .map_err(|e| strassen::Error::Config(e.to_string()))?
+                } else {
+                    sm.bytes.clone()
+                };
+                upscale_canvas = Some(ReferenceMedia::image(
+                    ReferenceRole::Subject,
+                    canvas_rgb,
+                    req.width,
+                    req.height,
+                ));
+            } else {
+                cond_refs.push(sm);
+            }
+        }
+        if let Some(ref canvas_media) = upscale_canvas {
+            cond_refs.push(canvas_media);
         }
 
         let mut ref_tokens_bf16 = Vec::new();
@@ -2200,16 +2233,37 @@ impl Pipeline for Flux2Pipeline {
             let denoise = self
                 .start_denoise_override
                 .unwrap_or_else(|| f64::from(sm.weight));
+            if !denoise.is_finite() || denoise <= 0.0 || denoise > 1.0 {
+                return Err(strassen::Error::Config(format!(
+                    "FLUX.2 start denoise must be finite and in (0, 1], got {denoise}"
+                )));
+            }
             if denoise < 1.0 {
                 ctx.begin_step();
-                let start_bf16 = self.encode_start_frame(
-                    &ctx,
-                    sm,
-                    req.width,
-                    req.height,
-                    img_tokens,
-                    cfg.in_channels as usize,
-                )?;
+                let start_bf16 = if let Some(ref canvas_media) = upscale_canvas {
+                    let vae = self.vae.as_ref().ok_or_else(|| {
+                        strassen::Error::Unsupported(
+                            "RGB8 StartFrame requires Flux2Vae encoder attached to Flux2Pipeline"
+                                .into(),
+                        )
+                    })?;
+                    let (toks, _, _) = vae.encode_rgb8_to_tokens(
+                        &ctx,
+                        &canvas_media.bytes,
+                        req.width,
+                        req.height,
+                    )?;
+                    toks
+                } else {
+                    self.encode_start_frame(
+                        &ctx,
+                        sm,
+                        req.width,
+                        req.height,
+                        img_tokens,
+                        cfg.in_channels as usize,
+                    )?
+                };
                 timesteps = truncate_schedule_for_denoise(&timesteps, denoise)
                     .map_err(|e| strassen::Error::Config(e.to_string()))?;
                 noise_start_latent_bf16(&start_bf16, &noise_bytes, timesteps[0])?
@@ -3306,11 +3360,48 @@ mod tests {
 
         let cfg_scale = 4.0f32;
         let dt = -0.25f32;
+        let mut cfg_graph = StepGraph::new(true);
         tf_cfg
-            .denoise_step_cfg(&mut ctx, &mut st_cfg, None, 1.0, cfg_scale, dt, 0, 2)
+            .denoise_step_cfg(
+                &mut ctx,
+                &mut st_cfg,
+                Some(&mut cfg_graph),
+                1.0,
+                cfg_scale,
+                dt,
+                0,
+                2,
+            )
             .unwrap();
         assert_eq!(ctx.scratch().cursor(), 0);
         let out_cfg = ctx.to_host_f32(&st_cfg.latent_x).unwrap();
+
+        // Step 1 exercises CFG StepGraph Replay across both uncond and cond passes.
+        tf_cfg
+            .denoise_step_cfg(
+                &mut ctx,
+                &mut st_cfg,
+                Some(&mut cfg_graph),
+                0.75,
+                cfg_scale,
+                dt,
+                1,
+                2,
+            )
+            .unwrap();
+        assert_eq!(ctx.scratch().cursor(), 0);
+        let cfg_stats = cfg_graph.stats();
+        assert_eq!(
+            (cfg_stats.warmups, cfg_stats.captures, cfg_stats.replays),
+            (4, 4, 8),
+            "2-step CFG must Warmup -> Capture on step 0 and Replay both passes on step 1"
+        );
+        assert!(
+            ctx.to_host_f32(&st_cfg.latent_x)
+                .unwrap()
+                .iter()
+                .all(|v| v.is_finite())
+        );
 
         // Manual reference: uncond pass + cond pass + exact formula + Euler.
         let mut st_u = make_state(&ctx, false);
@@ -3580,16 +3671,16 @@ mod tests {
         assert!(png.len() > 32);
 
         // 2. Upscale end-to-end: 4x4 RGB8 StartFrame Lanczos-upscaled to 8x8 -> encoded as both
-        //    reference and start latent -> truncated denoise=0.6 schedule -> decoded PNG!
+        //    reference 0 (at canvas 8x8, not raw 4x4) and start latent -> truncated denoise=0.6!
         let small_rgb: Vec<u8> = (0..(4 * 4 * 3)).map(|i| ((i * 41) % 256) as u8).collect();
         let upscale_req = GenerateRequest::text_to_image(8, 8, FLUX2_TURBO_DEFAULT_STEPS)
             .with_task(TaskKind::Upscale)
             .with_turbo(true)
             .with_guidance(FLUX2_TURBO_DEFAULT_GUIDANCE)
             .with_seed(88)
-            .with_prompt_embeds(pe)
+            .with_prompt_embeds(pe.clone())
             .with_reference(
-                ReferenceMedia::image(ReferenceRole::StartFrame, small_rgb, 4, 4)
+                ReferenceMedia::image(ReferenceRole::StartFrame, small_rgb.clone(), 4, 4)
                     .with_weight(FLUX2_UPSCALE_DEFAULT_DENOISE as f32),
             );
         let (up_out, up_png) = pipe.generate_png(&upscale_req, &mut cb).unwrap();
@@ -3597,8 +3688,51 @@ mod tests {
         assert_eq!(up_out.images[0].shape(), &[8, 8, 3]);
         assert!(up_png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
 
+        // Verify Upscale Reference 0 equals explicitly passing the Lanczos-resized 8x8 canvas
+        // as both Subject reference 0 and StartFrame (matching Python `upscale` verbatim).
+        let canvas_8x8 = resize_rgb_lanczos(&small_rgb, 4, 4, 8, 8).unwrap();
+        let explicit_upscale_req = GenerateRequest::text_to_image(8, 8, FLUX2_TURBO_DEFAULT_STEPS)
+            .with_task(TaskKind::Upscale)
+            .with_turbo(true)
+            .with_guidance(FLUX2_TURBO_DEFAULT_GUIDANCE)
+            .with_seed(88)
+            .with_prompt_embeds(pe.clone())
+            .with_reference(ReferenceMedia::image(
+                ReferenceRole::Subject,
+                canvas_8x8.clone(),
+                8,
+                8,
+            ))
+            .with_reference(
+                ReferenceMedia::image(ReferenceRole::StartFrame, canvas_8x8, 8, 8)
+                    .with_weight(FLUX2_UPSCALE_DEFAULT_DENOISE as f32),
+            );
+        let explicit_out = pipe.generate(&explicit_upscale_req, &mut cb).unwrap();
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 256 * 1024).unwrap();
+        assert_eq!(
+            ctx.to_host_bytes(up_out.latents.as_ref().unwrap()).unwrap(),
+            ctx.to_host_bytes(explicit_out.latents.as_ref().unwrap()).unwrap(),
+            "TaskKind::Upscale must condition Reference 0 on the Lanczos-resized canvas"
+        );
+
+        // Verify invalid denoise values (NaN, 0.0, > 1.0) fail loudly instead of falling back.
+        for bad_weight in [f32::NAN, 0.0_f32, -0.5_f32, 1.5_f32] {
+            let bad_req = GenerateRequest::text_to_image(8, 8, 2)
+                .with_task(TaskKind::Upscale)
+                .with_seed(88)
+                .with_prompt_embeds(pe.clone())
+                .with_reference(
+                    ReferenceMedia::image(ReferenceRole::StartFrame, small_rgb.clone(), 4, 4)
+                        .with_weight(bad_weight),
+                );
+            let err = pipe.generate(&bad_req, &mut cb).unwrap_err();
+            assert!(
+                err.to_string().contains("start denoise"),
+                "expected explicit start denoise refusal for weight={bad_weight}, got: {err}"
+            );
+        }
+
         // 3. NaN integrity gate inside Flux2Vae::decode_tokens_to_rgb8 must refuse loudly.
-        let ctx = StepCtx::with_engine(engine, 256 * 1024).unwrap();
         ctx.begin_step();
         let mut bad_tokens = vec![0u8; 4 * 8 * 2];
         let nan_bits = f32_to_bf16_bits(f32::NAN).to_le_bytes();
@@ -3613,5 +3747,63 @@ mod tests {
             nan_err.to_string().contains("non-finite"),
             "expected non-finite integrity refusal, got: {nan_err}"
         );
+    }
+
+    #[test]
+    fn production_16px_grid_preprocesses_small_non_grid_rgb8_reference() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let dit_cfg = mini_flux2_config(true); // in_channels = 8
+        // 4-stage VAE -> spatial_scale_factor = 8, patch_size = 2 -> patch_px = 16 (FLUX2_PATCH_PX).
+        let vae_cfg = VaeConfig {
+            block_out_channels: vec![4, 4, 8, 8],
+            latent_channels: 2, // packed_latent_channels = 8
+            layers_per_block: 1,
+            norm_num_groups: 2,
+            ..VaeConfig::flux2()
+        };
+        let encoder = VaeEncoder::load(
+            vae_cfg.clone(),
+            &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 201),
+        )
+        .unwrap();
+        let vae = Flux2Vae::new(
+            vae_cfg,
+            Some(encoder),
+            None,
+            Some(vec![0.0_f32; 8]),
+            Some(vec![1.0_f32; 8]),
+        )
+        .unwrap();
+        assert_eq!(vae.patch_px(), FLUX2_PATCH_PX);
+
+        let tf = Flux2Transformer::load(
+            dit_cfg,
+            &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 202),
+        )
+        .unwrap();
+        let mut pipe = Flux2Pipeline::new(Arc::clone(&engine), tf, false).with_vae(vae);
+
+        // Small non-16-multiple RGB8 reference (20x30 < MIN_SIDE 64) MUST pass through
+        // `prepare_reference_rgb` -> 64x96 (4x6 = 24 latent tokens) cleanly!
+        let small_ref: Vec<u8> = (0..(20 * 30 * 3)).map(|i| ((i * 17) % 256) as u8).collect();
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 1024 * 1024).unwrap();
+        ctx.begin_step();
+        let ref_media = ReferenceMedia::image(ReferenceRole::Subject, small_ref.clone(), 20, 30);
+        let (toks, rows, cols) = pipe
+            .encode_reference_media(&ctx, &ref_media, 1, FLUX2_PATCH_PX, 8)
+            .unwrap();
+        assert_eq!((rows, cols), (6, 4), "20x30 -> prepare_reference_rgb -> 64x96 -> 6 rows x 4 cols");
+        assert_eq!(toks.len(), 6 * 4 * 8 * 2);
+
+        // Full ImageEdit generate on 32x32 target with 20x30 small RGB8 reference succeeds.
+        let pe = Tensor::from_host_bf16(&deterministic_bf16_vec(9, 3 * 12, 0.2), [3, 12]).unwrap();
+        let req = GenerateRequest::text_to_image(32, 32, 1)
+            .with_task(TaskKind::ImageEdit)
+            .with_seed(55)
+            .with_prompt_embeds(pe)
+            .with_reference(ref_media);
+        let mut cb = strassen::model::NoopCallbacks::new();
+        let out = pipe.generate(&req, &mut cb).unwrap();
+        assert_eq!(out.latents.as_ref().unwrap().shape(), &[4, 8]);
     }
 }

@@ -213,10 +213,13 @@ pub fn fit_canvas_size(
     let mut warnings = Vec::new();
     let raw_area = target_megapixels * (1u64 << 20) as f64;
     let clamped_area = raw_area.clamp(MIN_PIXELS as f64, MAX_PIXELS as f64);
-    if (clamped_area - raw_area).abs() > 1.0 {
+    if raw_area < MIN_PIXELS as f64 - 1.0 {
         warnings.push(format!(
-            "canvas area clamped to FLUX.2's 4 MP maximum ({}..={} px)",
-            MIN_PIXELS, MAX_PIXELS
+            "canvas area clamped up to FLUX.2's minimum ({MIN_PIXELS} px)"
+        ));
+    } else if raw_area > MAX_PIXELS as f64 + 1.0 {
+        warnings.push(format!(
+            "canvas area clamped down to FLUX.2's 4 MP maximum ({MAX_PIXELS} px)"
         ));
     }
 
@@ -538,11 +541,18 @@ mod tests {
         assert!(warns.is_empty());
         assert!(u64::from(w) * u64::from(h) <= MAX_PIXELS);
 
-        // Requesting 8 MP clamps down to <= 4 MP with warning.
+        // Requesting 8 MP clamps down to <= 4 MP with maximum warning.
         let (cw, ch, cwarns) = fit_canvas_size(1000, 1000, 8.0).unwrap();
         validate_canvas_size(cw, ch).unwrap();
         assert!(!cwarns.is_empty());
+        assert!(cwarns.iter().any(|w| w.contains("maximum")));
         assert_eq!((cw, ch), (2048, 2048));
+
+        // Requesting tiny area (< 64²) clamps up to 64x64 with minimum warning.
+        let (mw, mh, mwarns) = fit_canvas_size(1000, 1000, 0.0001).unwrap();
+        validate_canvas_size(mw, mh).unwrap();
+        assert!(mwarns.iter().any(|w| w.contains("minimum")));
+        assert_eq!((mw, mh), (64, 64));
     }
 
     #[test]
