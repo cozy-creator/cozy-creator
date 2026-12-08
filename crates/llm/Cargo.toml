@@ -25,6 +25,7 @@ base64.workspace = true
 clap.workspace = true
 executor-api.workspace = true
 libloading = { workspace = true, optional = true }
+platform = { workspace = true, features = ["seams-core"] }
 serde.workspace = true
 serde_json.workspace = true
 tensorfs.workspace = true
