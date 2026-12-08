@@ -16,13 +16,15 @@
 //! - `Mp4Reader` probing and decoding RGB8 video frames + 32 kHz stereo F32 PCM audio.
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
 
 use serde::{Deserialize, Serialize};
 
@@ -115,22 +117,44 @@ impl Rational {
     }
 
     pub fn checked_add(self, rhs: Self) -> Result<Self> {
-        let n = (i128::from(self.num) * i128::from(rhs.den))
-            + (i128::from(rhs.num) * i128::from(self.den));
-        let d = i128::from(self.den) * i128::from(rhs.den);
+        let lhs_term = i128::from(self.num)
+            .checked_mul(i128::from(rhs.den))
+            .ok_or_else(|| MinimaxH3Error::Geometry("Rational add lhs overflow".into()))?;
+        let rhs_term = i128::from(rhs.num)
+            .checked_mul(i128::from(self.den))
+            .ok_or_else(|| MinimaxH3Error::Geometry("Rational add rhs overflow".into()))?;
+        let n = lhs_term
+            .checked_add(rhs_term)
+            .ok_or_else(|| MinimaxH3Error::Geometry("Rational add sum overflow".into()))?;
+        let d = i128::from(self.den)
+            .checked_mul(i128::from(rhs.den))
+            .ok_or_else(|| MinimaxH3Error::Geometry("Rational add den overflow".into()))?;
         from_i128_pair(n, d)
     }
 
     pub fn checked_sub(self, rhs: Self) -> Result<Self> {
-        let n = (i128::from(self.num) * i128::from(rhs.den))
-            - (i128::from(rhs.num) * i128::from(self.den));
-        let d = i128::from(self.den) * i128::from(rhs.den);
+        let lhs_term = i128::from(self.num)
+            .checked_mul(i128::from(rhs.den))
+            .ok_or_else(|| MinimaxH3Error::Geometry("Rational sub lhs overflow".into()))?;
+        let rhs_term = i128::from(rhs.num)
+            .checked_mul(i128::from(self.den))
+            .ok_or_else(|| MinimaxH3Error::Geometry("Rational sub rhs overflow".into()))?;
+        let n = lhs_term
+            .checked_sub(rhs_term)
+            .ok_or_else(|| MinimaxH3Error::Geometry("Rational sub diff overflow".into()))?;
+        let d = i128::from(self.den)
+            .checked_mul(i128::from(rhs.den))
+            .ok_or_else(|| MinimaxH3Error::Geometry("Rational sub den overflow".into()))?;
         from_i128_pair(n, d)
     }
 
     pub fn checked_mul(self, rhs: Self) -> Result<Self> {
-        let n = i128::from(self.num) * i128::from(rhs.num);
-        let d = i128::from(self.den) * i128::from(rhs.den);
+        let n = i128::from(self.num)
+            .checked_mul(i128::from(rhs.num))
+            .ok_or_else(|| MinimaxH3Error::Geometry("Rational mul num overflow".into()))?;
+        let d = i128::from(self.den)
+            .checked_mul(i128::from(rhs.den))
+            .ok_or_else(|| MinimaxH3Error::Geometry("Rational mul den overflow".into()))?;
         from_i128_pair(n, d)
     }
 
@@ -259,12 +283,19 @@ impl CarrySpec {
     };
 
     pub fn new(frames: u32, audio: bool) -> Result<Self> {
-        if frames != 0 && !CONTEXT_CARRY_FRAMES.contains(&frames) {
+        let spec = Self { frames, audio };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    pub fn validate(self) -> Result<()> {
+        if self.frames != 0 && !CONTEXT_CARRY_FRAMES.contains(&self.frames) {
             return Err(MinimaxH3Error::Geometry(format!(
-                "carried picture window must be 0, 22, 39, or 56 frames (got {frames})"
+                "carried picture window must be 0, 22, 39, or 56 frames (got {})",
+                self.frames
             )));
         }
-        Ok(Self { frames, audio })
+        Ok(())
     }
 
     #[inline]
@@ -329,6 +360,9 @@ impl AvSegmentPlan {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.carried.validate()?;
+        self.successor.validate()?;
+        self.suffix.validate()?;
         if self.new_frames == 0 {
             return Err(MinimaxH3Error::Geometry(
                 "AvSegmentPlan requires new_frames >= 1".into(),
@@ -687,7 +721,9 @@ fn measure_rgb8_frame(rgb: &[u8], width: usize, height: usize) -> Result<FrameMe
             rgb.len()
         )));
     }
-    let factor = (height.max(width) / SHOT_CUT_TARGET_SIDE).max(1);
+    let factor = (height.max(width) / SHOT_CUT_TARGET_SIDE)
+        .min(height.min(width))
+        .max(1);
     let sh = height / factor;
     let sw = width / factor;
     let mut small_rgb = vec![0.0f64; sh * sw * 3];
@@ -848,11 +884,108 @@ fn unique_temp_path(parent: &Path, tag: &str, ext: &str) -> PathBuf {
     parent.join(format!(".cozy_h3_{tag}_{pid}_{id}.{ext}"))
 }
 
-struct TempFileGuard(PathBuf);
+const MAX_STDERR_TAIL_BYTES: usize = 128 * 1024;
+
+fn spawn_stderr_drain(mut stderr: ChildStderr) -> JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut tail = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    tail.extend_from_slice(&buf[..n]);
+                    if tail.len() > MAX_STDERR_TAIL_BYTES {
+                        let excess = tail.len() - MAX_STDERR_TAIL_BYTES;
+                        tail.drain(..excess);
+                    }
+                }
+            }
+        }
+        tail
+    })
+}
+
+fn validate_local_path_no_nul(path: &Path) -> Result<()> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(MinimaxH3Error::Config(format!(
+            "invalid local path {:?}: empty or contains NUL byte",
+            path
+        )));
+    }
+    Ok(())
+}
+
+/// Format a local filesystem path as an explicit `file:<path>` `OsString` argument for
+/// `ffmpeg`/`ffprobe` (paired with `-protocol_whitelist file[,pipe]`), eliminating both
+/// leading-`-` option injection and protocol-prefix (`http:`, `concat:`, etc.) injection while
+/// preserving arbitrary non-UTF8 OS paths via `&OsStr`.
+fn ffmpeg_file_arg(path: &Path) -> Result<OsString> {
+    validate_local_path_no_nul(path)?;
+    let mut arg = OsString::from("file:");
+    arg.push(path.as_os_str());
+    Ok(arg)
+}
+
+/// Format a concat-demuxer `file '...'` line after canonicalizing and rejecting `\n`, `\r`, `\0`.
+fn format_concat_entry(path: &Path) -> Result<String> {
+    validate_local_path_no_nul(path)?;
+    let abs = fs::canonicalize(path)?;
+    let s = abs.to_str().ok_or_else(|| {
+        MinimaxH3Error::Config(format!(
+            "concat path {:?} is not valid UTF-8 for ffmpeg concat demuxer",
+            abs
+        ))
+    })?;
+    if s.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
+        return Err(MinimaxH3Error::Config(format!(
+            "concat path {:?} contains forbidden newline/CR/NUL character",
+            abs
+        )));
+    }
+    let escaped = s.replace('\'', "'\\''");
+    Ok(format!("file '{escaped}'\n"))
+}
+
+/// Resolve a path to a comparable canonical identity (canonicalizing parent + file name when the
+/// target file does not yet exist) so aliasing checks catch identical paths reliably.
+fn comparable_path_key(path: &Path) -> Result<PathBuf> {
+    validate_local_path_no_nul(path)?;
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    match path.file_name() {
+        Some(name) => Ok(canon_parent.join(name)),
+        None => Ok(canon_parent),
+    }
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -1006,6 +1139,7 @@ pub struct Mp4StreamWriter {
     audio_samples_written: usize,
     video_child: Option<Child>,
     video_stdin: Option<BufWriter<ChildStdin>>,
+    stderr_thread: Option<JoinHandle<Vec<u8>>>,
     tmp_video_path: Option<PathBuf>,
     tmp_audio_path: Option<PathBuf>,
     audio_spool: Option<BufWriter<File>>,
@@ -1016,6 +1150,7 @@ impl Mp4StreamWriter {
     /// Start a streaming MP4 encode session.
     pub fn start(config: Mp4StreamWriterConfig) -> Result<Self> {
         config.validate()?;
+        validate_local_path_no_nul(&config.output_path)?;
         let ffmpeg_bin = config
             .ffmpeg_bin
             .clone()
@@ -1033,20 +1168,27 @@ impl Mp4StreamWriter {
         fs::create_dir_all(parent)?;
 
         let has_audio = config.audio.is_some();
+        let mut tmp_video_guard: Option<TempFileGuard> = None;
+        let mut tmp_audio_guard: Option<TempFileGuard> = None;
         let (video_target, tmp_video_path, tmp_audio_path, audio_spool) = if has_audio {
             let v_tmp = unique_temp_path(parent, "vid", "mp4");
             let a_tmp = unique_temp_path(parent, "aud", "f32le");
+            tmp_video_guard = Some(TempFileGuard::new(v_tmp.clone()));
+            tmp_audio_guard = Some(TempFileGuard::new(a_tmp.clone()));
             let a_file = BufWriter::new(File::create(&a_tmp)?);
             (v_tmp.clone(), Some(v_tmp), Some(a_tmp), Some(a_file))
         } else {
             (config.output_path.clone(), None, None, None)
         };
 
+        let target_arg = ffmpeg_file_arg(&video_target)?;
         let mut cmd = Command::new(&ffmpeg_bin);
         cmd.args([
             "-y",
             "-loglevel",
             "error",
+            "-protocol_whitelist",
+            "file,pipe",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -1100,7 +1242,7 @@ impl Mp4StreamWriter {
             cmd.args(["-movflags", "+faststart"]);
         }
 
-        cmd.arg(&video_target)
+        cmd.arg(&target_arg)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -1111,10 +1253,28 @@ impl Mp4StreamWriter {
                 ffmpeg_bin.display()
             ))
         })?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| MinimaxH3Error::Runtime("ffmpeg stdin pipe unavailable".into()))?;
+        let stderr_thread = child.stderr.take().map(spawn_stderr_drain);
+        let stdin = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stderr_thread {
+                    let _ = h.join();
+                }
+                return Err(MinimaxH3Error::Runtime(
+                    "ffmpeg stdin pipe unavailable".into(),
+                ));
+            }
+        };
+
+        // Transfer temp-file cleanup ownership to `Self::drop`.
+        if let Some(ref mut g) = tmp_video_guard {
+            g.disarm();
+        }
+        if let Some(ref mut g) = tmp_audio_guard {
+            g.disarm();
+        }
 
         Ok(Self {
             config,
@@ -1123,7 +1283,11 @@ impl Mp4StreamWriter {
             frames_written: 0,
             audio_samples_written: 0,
             video_child: Some(child),
-            video_stdin: Some(BufWriter::with_capacity(frame_bytes.min(4 * 1024 * 1024), stdin)),
+            video_stdin: Some(BufWriter::with_capacity(
+                frame_bytes.min(4 * 1024 * 1024),
+                stdin,
+            )),
+            stderr_thread,
             tmp_video_path,
             tmp_audio_path,
             audio_spool,
@@ -1163,16 +1327,27 @@ impl Mp4StreamWriter {
     }
 
     /// Append a chunk of planar stereo F32 PCM (`[left, right]` in `[-1.0, 1.0]`) to the audio
-    /// track spool (refused loudly if writer was configured in silent mode).
+    /// track spool (refused loudly if writer was configured in silent mode or non-stereo channels).
     pub fn push_audio_stereo_f32(&mut self, left: &[f32], right: &[f32]) -> Result<()> {
         if self.finished {
             return Err(MinimaxH3Error::Runtime(
                 "Mp4StreamWriter already finished".into(),
             ));
         }
-        let Some(ref mut spool) = self.audio_spool else {
+        let Some(ref audio_cfg) = self.config.audio else {
             return Err(MinimaxH3Error::Config(
                 "cannot push audio to a silent Mp4StreamWriter (audio=None)".into(),
+            ));
+        };
+        if audio_cfg.channels != H3_AUDIO_CHANNELS as u16 {
+            return Err(MinimaxH3Error::Config(format!(
+                "push_audio_stereo_f32 requires audio.channels == 2 (got {})",
+                audio_cfg.channels
+            )));
+        }
+        let Some(ref mut spool) = self.audio_spool else {
+            return Err(MinimaxH3Error::Runtime(
+                "audio spool closed before finish".into(),
             ));
         };
         if left.len() != right.len() {
@@ -1197,16 +1372,24 @@ impl Mp4StreamWriter {
     pub fn finish(mut self) -> Result<Mp4WriteSummary> {
         self.finished = true;
         if let Some(mut stdin) = self.video_stdin.take() {
-            stdin.flush()?;
+            if let Err(err) = stdin.flush()
+                && err.kind() != ErrorKind::BrokenPipe
+            {
+                return Err(err.into());
+            }
             drop(stdin);
         }
-        if let Some(child) = self.video_child.take() {
-            let output = child.wait_with_output()?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Some(mut child) = self.video_child.take() {
+            let status = child.wait()?;
+            let stderr_bytes = self
+                .stderr_thread
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            if !status.success() {
+                let stderr = String::from_utf8_lossy(&stderr_bytes);
                 return Err(MinimaxH3Error::Runtime(format!(
-                    "ffmpeg video encode failed ({}): {}",
-                    output.status,
+                    "ffmpeg video encode failed ({status}): {}",
                     stderr.trim()
                 )));
             }
@@ -1226,42 +1409,52 @@ impl Mp4StreamWriter {
             } else {
                 "stereo"
             };
+            let v_arg = ffmpeg_file_arg(v_tmp)?;
+            let a_arg = ffmpeg_file_arg(a_tmp)?;
+            let out_arg = ffmpeg_file_arg(&self.config.output_path)?;
             let mut mux = Command::new(&self.ffmpeg_bin);
-            mux.args(["-y", "-loglevel", "error", "-i"])
-                .arg(v_tmp)
-                .args([
-                    "-f",
-                    "f32le",
-                    "-ar",
-                    &audio_cfg.sample_rate.to_string(),
-                    "-ac",
-                    &audio_cfg.channels.to_string(),
-                    "-i",
-                ])
-                .arg(a_tmp)
-                .args([
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "1:a:0",
-                    "-c:v",
-                    "copy",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    &format!("{}k", audio_cfg.bitrate_kbps),
-                    "-af",
-                    &format!(
-                        "aformat=sample_fmts=fltp:sample_rates={}:channel_layouts={layout}",
-                        audio_cfg.sample_rate
-                    ),
-                    "-movflags",
-                    "+faststart+use_metadata_tags",
-                ]);
+            mux.args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+            ])
+            .arg(&v_arg)
+            .args([
+                "-f",
+                "f32le",
+                "-ar",
+                &audio_cfg.sample_rate.to_string(),
+                "-ac",
+                &audio_cfg.channels.to_string(),
+                "-i",
+            ])
+            .arg(&a_arg)
+            .args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                &format!("{}k", audio_cfg.bitrate_kbps),
+                "-af",
+                &format!(
+                    "aformat=sample_fmts=fltp:sample_rates={}:channel_layouts={layout}",
+                    audio_cfg.sample_rate
+                ),
+                "-movflags",
+                "+faststart+use_metadata_tags",
+            ]);
             for (k, v) in &self.config.metadata {
                 mux.args(["-metadata", &format!("{k}={v}")]);
             }
-            mux.arg(&self.config.output_path)
+            mux.arg(&out_arg)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped());
@@ -1303,6 +1496,9 @@ impl Drop for Mp4StreamWriter {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if let Some(h) = self.stderr_thread.take() {
+            let _ = h.join();
+        }
         drop(self.audio_spool.take());
         self.cleanup_temps();
     }
@@ -1315,6 +1511,12 @@ impl Drop for Mp4StreamWriter {
 /// Splice `replacement_mp4` into `source_mp4` over frame range `[start_frame, end_frame)` at
 /// `fps`, stream-copying outside packets (`[0, start_frame)` and `[end_frame, EOF)`) untouched
 /// via `-c copy` with continuous PTS.
+///
+/// **Keyframe-alignment note:** Because `-c copy` cuts on coded packets without re-encoding,
+/// exact frame-accurate splicing requires `start_frame` and `end_frame` to fall on H.264 IDR
+/// keyframes (e.g. `keyframe_interval = 1` or GOP-aligned boundaries). Non-keyframe cuts snap
+/// to the nearest packet boundary as handled by `ffmpeg -c copy`; callers needing frame-accurate
+/// edits on arbitrary long-GOP sources should re-encode the boundary GOPs around the splice.
 pub fn splice_retake_mp4(
     source_mp4: &Path,
     replacement_mp4: &Path,
@@ -1324,13 +1526,29 @@ pub fn splice_retake_mp4(
     fps: u32,
 ) -> Result<()> {
     if fps == 0 {
-        return Err(MinimaxH3Error::Config("splice_retake_mp4 fps must be positive".into()));
+        return Err(MinimaxH3Error::Config(
+            "splice_retake_mp4 fps must be positive".into(),
+        ));
     }
     if end_frame <= start_frame {
         return Err(MinimaxH3Error::Geometry(format!(
             "splice_retake_mp4 requires end_frame ({end_frame}) > start_frame ({start_frame})"
         )));
     }
+    validate_local_path_no_nul(source_mp4)?;
+    validate_local_path_no_nul(replacement_mp4)?;
+    validate_local_path_no_nul(output_mp4)?;
+
+    let out_key = comparable_path_key(output_mp4)?;
+    if out_key == comparable_path_key(source_mp4)?
+        || out_key == comparable_path_key(replacement_mp4)?
+    {
+        return Err(MinimaxH3Error::Config(format!(
+            "splice_retake_mp4 output_mp4 ({}) must not alias source_mp4 or replacement_mp4",
+            output_mp4.display()
+        )));
+    }
+
     let src_probe = Mp4Reader::probe(source_mp4)?;
     let _rep_probe = Mp4Reader::probe(replacement_mp4)?;
 
@@ -1343,25 +1561,30 @@ pub fn splice_retake_mp4(
     let mut guards: Vec<TempFileGuard> = Vec::new();
     let mut parts: Vec<PathBuf> = Vec::new();
 
+    let src_arg = ffmpeg_file_arg(source_mp4)?;
+
     if start_frame > 0 {
         let prefix_path = unique_temp_path(parent, "retake_pre", "mp4");
-        let start_ts = format!("{:.9}", f64::from(start_frame) / f64::from(fps));
+        guards.push(TempFileGuard::new(prefix_path.clone()));
+        let prefix_arg = ffmpeg_file_arg(&prefix_path)?;
+        let start_ts = OsString::from(format!("{:.9}", f64::from(start_frame) / f64::from(fps)));
         run_ffmpeg_checked(&[
-            "-y",
-            "-loglevel",
-            "error",
-            "-i",
-            &source_mp4.to_string_lossy(),
-            "-t",
-            &start_ts,
-            "-c",
-            "copy",
-            "-avoid_negative_ts",
-            "make_zero",
-            &prefix_path.to_string_lossy(),
+            OsStr::new("-y"),
+            OsStr::new("-loglevel"),
+            OsStr::new("error"),
+            OsStr::new("-protocol_whitelist"),
+            OsStr::new("file"),
+            OsStr::new("-i"),
+            src_arg.as_os_str(),
+            OsStr::new("-t"),
+            start_ts.as_os_str(),
+            OsStr::new("-c"),
+            OsStr::new("copy"),
+            OsStr::new("-avoid_negative_ts"),
+            OsStr::new("make_zero"),
+            prefix_arg.as_os_str(),
         ])?;
-        parts.push(prefix_path.clone());
-        guards.push(TempFileGuard(prefix_path));
+        parts.push(prefix_path);
     }
 
     parts.push(fs::canonicalize(replacement_mp4)?);
@@ -1369,64 +1592,66 @@ pub fn splice_retake_mp4(
     let total_frames = src_probe.frame_count.unwrap_or(0) as u32;
     if total_frames == 0 || end_frame < total_frames {
         let suffix_path = unique_temp_path(parent, "retake_suf", "mp4");
-        let end_ts = format!("{:.9}", f64::from(end_frame) / f64::from(fps));
+        guards.push(TempFileGuard::new(suffix_path.clone()));
+        let suffix_arg = ffmpeg_file_arg(&suffix_path)?;
+        let end_ts = OsString::from(format!("{:.9}", f64::from(end_frame) / f64::from(fps)));
         run_ffmpeg_checked(&[
-            "-y",
-            "-loglevel",
-            "error",
-            "-ss",
-            &end_ts,
-            "-i",
-            &source_mp4.to_string_lossy(),
-            "-c",
-            "copy",
-            "-avoid_negative_ts",
-            "make_zero",
-            &suffix_path.to_string_lossy(),
+            OsStr::new("-y"),
+            OsStr::new("-loglevel"),
+            OsStr::new("error"),
+            OsStr::new("-protocol_whitelist"),
+            OsStr::new("file"),
+            OsStr::new("-ss"),
+            end_ts.as_os_str(),
+            OsStr::new("-i"),
+            src_arg.as_os_str(),
+            OsStr::new("-c"),
+            OsStr::new("copy"),
+            OsStr::new("-avoid_negative_ts"),
+            OsStr::new("make_zero"),
+            suffix_arg.as_os_str(),
         ])?;
         if fs::metadata(&suffix_path).is_ok_and(|m| m.len() > 0) {
-            parts.push(suffix_path.clone());
+            parts.push(suffix_path);
         }
-        guards.push(TempFileGuard(suffix_path));
     }
 
     let list_path = unique_temp_path(parent, "retake_concat", "txt");
+    guards.push(TempFileGuard::new(list_path.clone()));
     {
         let mut f = File::create(&list_path)?;
         for p in &parts {
-            let abs = if p.is_absolute() {
-                p.clone()
-            } else {
-                fs::canonicalize(p)?
-            };
-            let escaped = abs.to_string_lossy().replace('\'', "'\\''");
-            writeln!(f, "file '{escaped}'")?;
+            let line = format_concat_entry(p)?;
+            f.write_all(line.as_bytes())?;
         }
     }
-    guards.push(TempFileGuard(list_path.clone()));
 
+    let list_arg = ffmpeg_file_arg(&list_path)?;
+    let out_arg = ffmpeg_file_arg(output_mp4)?;
     run_ffmpeg_checked(&[
-        "-y",
-        "-loglevel",
-        "error",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        &list_path.to_string_lossy(),
-        "-c",
-        "copy",
-        "-movflags",
-        "+faststart",
-        &output_mp4.to_string_lossy(),
+        OsStr::new("-y"),
+        OsStr::new("-loglevel"),
+        OsStr::new("error"),
+        OsStr::new("-protocol_whitelist"),
+        OsStr::new("file"),
+        OsStr::new("-f"),
+        OsStr::new("concat"),
+        OsStr::new("-safe"),
+        OsStr::new("0"),
+        OsStr::new("-i"),
+        list_arg.as_os_str(),
+        OsStr::new("-c"),
+        OsStr::new("copy"),
+        OsStr::new("-movflags"),
+        OsStr::new("+faststart"),
+        out_arg.as_os_str(),
     ])?;
 
     drop(guards);
     Ok(())
 }
 
-fn run_ffmpeg_checked(args: &[&str]) -> Result<()> {
+fn run_ffmpeg_checked(args: &[&OsStr]) -> Result<()> {
     let out = Command::new("ffmpeg")
         .args(args)
         .stdin(Stdio::null())
@@ -1514,16 +1739,20 @@ pub struct Mp4Reader;
 impl Mp4Reader {
     /// Probe `(width, height, fps, frame_count, has_audio, metadata)` via `ffprobe`.
     pub fn probe(path: &Path) -> Result<Mp4Probe> {
+        let file_arg = ffmpeg_file_arg(path)?;
         let out = Command::new("ffprobe")
             .args([
                 "-v",
                 "error",
+                "-protocol_whitelist",
+                "file",
                 "-print_format",
                 "json",
                 "-show_format",
                 "-show_streams",
+                "--",
             ])
-            .arg(path)
+            .arg(&file_arg)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1631,12 +1860,41 @@ impl Mp4Reader {
         max_frames: Option<usize>,
     ) -> Result<DecodedVideoRgb8> {
         let probe = Self::probe(path)?;
-        let frame_bytes = (probe.width as usize) * (probe.height as usize) * 3;
+        if max_frames == Some(0) {
+            return Ok(DecodedVideoRgb8 {
+                width: probe.width,
+                height: probe.height,
+                frame_count: 0,
+                data: Vec::new(),
+            });
+        }
+        let frame_bytes = (probe.width as usize)
+            .checked_mul(probe.height as usize)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| MinimaxH3Error::Geometry("decoded RGB8 frame size overflow".into()))?;
+        let file_arg = ffmpeg_file_arg(path)?;
         let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-loglevel", "error", "-i"]).arg(path);
+        cmd.args([
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+        ])
+        .arg(&file_arg);
         if start_frame > 0 {
             let end_expr = match max_frames {
-                Some(n) => format!("between(n\\,{start_frame}\\,{})", start_frame + n - 1),
+                Some(n) => {
+                    let end_incl = start_frame
+                        .checked_add(n)
+                        .and_then(|v| v.checked_sub(1))
+                        .ok_or_else(|| {
+                            MinimaxH3Error::Geometry(format!(
+                                "start_frame ({start_frame}) + max_frames ({n}) overflow"
+                            ))
+                        })?;
+                    format!("between(n\\,{start_frame}\\,{end_incl})")
+                }
                 None => format!("gte(n\\,{start_frame})"),
             };
             cmd.args(["-vf", &format!("select='{end_expr}'"), "-vsync", "0"]);
@@ -1648,24 +1906,18 @@ impl Mp4Reader {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| MinimaxH3Error::Runtime(format!("failed to spawn ffmpeg decode: {e}")))?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| MinimaxH3Error::Runtime("ffmpeg stdout unavailable".into()))?;
-        let mut data = Vec::new();
-        stdout.read_to_end(&mut data)?;
-        let status = child.wait_with_output()?;
-        if !status.status.success() {
-            let stderr = String::from_utf8_lossy(&status.stderr);
+        let out = cmd
+            .output()
+            .map_err(|e| MinimaxH3Error::Runtime(format!("failed to invoke ffmpeg decode: {e}")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(MinimaxH3Error::Runtime(format!(
                 "ffmpeg video decode failed ({}): {}",
-                status.status,
+                out.status,
                 stderr.trim()
             )));
         }
+        let data = out.stdout;
         if frame_bytes == 0 || !data.len().is_multiple_of(frame_bytes) {
             return Err(MinimaxH3Error::Runtime(format!(
                 "decoded RGB8 byte len {} is not a multiple of frame_bytes {frame_bytes}",
@@ -1696,12 +1948,13 @@ impl Mp4Reader {
                 right: Vec::new(),
             });
         }
+        let file_arg = ffmpeg_file_arg(path)?;
         let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-loglevel", "error"]);
+        cmd.args(["-loglevel", "error", "-protocol_whitelist", "file,pipe"]);
         if let Some(ss) = start_secs {
             cmd.args(["-ss", &format!("{ss:.9}")]);
         }
-        cmd.arg("-i").arg(path);
+        cmd.arg("-i").arg(&file_arg);
         if let Some(dur) = duration_secs {
             cmd.args(["-t", &format!("{dur:.9}")]);
         }
@@ -1719,24 +1972,18 @@ impl Mp4Reader {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| MinimaxH3Error::Runtime(format!("failed to spawn ffmpeg audio decode: {e}")))?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| MinimaxH3Error::Runtime("ffmpeg stdout unavailable".into()))?;
-        let mut raw = Vec::new();
-        stdout.read_to_end(&mut raw)?;
-        let status = child.wait_with_output()?;
-        if !status.status.success() {
-            let stderr = String::from_utf8_lossy(&status.stderr);
+        let out = cmd.output().map_err(|e| {
+            MinimaxH3Error::Runtime(format!("failed to invoke ffmpeg audio decode: {e}"))
+        })?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(MinimaxH3Error::Runtime(format!(
                 "ffmpeg audio decode failed ({}): {}",
-                status.status,
+                out.status,
                 stderr.trim()
             )));
         }
+        let raw = out.stdout;
         let sample_count = raw.len() / 8;
         let mut left = Vec::with_capacity(sample_count);
         let mut right = Vec::with_capacity(sample_count);
@@ -2043,6 +2290,90 @@ mod tests {
         assert_eq!(spliced_probe.height, h);
         assert!(spliced_probe.frame_count.unwrap_or(0) >= 6);
 
+        // 4. `max_frames == Some(0)` short-circuits cleanly without invoking ffmpeg.
+        let zero_vid = Mp4Reader::read_video_frames_rgb8(&orbit_path, 0, Some(0)).unwrap();
+        assert_eq!(zero_vid.frame_count, 0);
+        assert_eq!((zero_vid.width, zero_vid.height), (w, h));
+        assert!(zero_vid.data.is_empty());
+
+        // 5. Output aliasing source or replacement is refused loudly.
+        assert!(splice_retake_mp4(&orbit_path, &rep_path, &orbit_path, 2, 6, H3_FPS).is_err());
+        assert!(splice_retake_mp4(&orbit_path, &rep_path, &rep_path, 2, 6, H3_FPS).is_err());
+
+        // 6. Leading-dash & colon/protocol-like filenames round-trip safely via `file:` + whitelist.
+        let weird_path = tmp_dir.join("-http:weird_clip.mp4");
+        let mut weird_writer = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::orbit_silent(&weird_path, w, h).with_preset("ultrafast"),
+        )
+        .expect("start weird-filename writer");
+        weird_writer.push_rgb8_chunk(&chunk, 8).unwrap();
+        weird_writer.finish().expect("finish weird-filename mp4");
+        let weird_probe = Mp4Reader::probe(&weird_path).expect("probe weird-filename mp4");
+        assert_eq!(weird_probe.frame_count, Some(8));
+
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn mux_guards_reject_newline_injection_invalid_carry_and_extreme_aspect() {
+        // 1. Concat entry rejects newline, CR, and NUL injection.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cozy_h3_guard_test_{}_{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let bad_nl = tmp_dir.join("evil\nfile 'other.mp4'");
+        if File::create(&bad_nl).is_ok() {
+            assert!(
+                format_concat_entry(&bad_nl).is_err(),
+                "newline in concat path must be refused"
+            );
+        }
+        assert!(ffmpeg_file_arg(Path::new("bad\0path.mp4")).is_err());
+        assert_eq!(
+            ffmpeg_file_arg(Path::new("-leading.mp4")).unwrap(),
+            OsString::from("file:-leading.mp4")
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // 2. Direct-struct `AvSegmentPlan` with invalid `CarrySpec` is rejected by `validate()`.
+        let bad_plan = AvSegmentPlan {
+            new_frames: 124,
+            carried: CarrySpec {
+                frames: 10,
+                audio: false,
+            },
+            successor: CarrySpec::NONE,
+            suffix: CarrySpec::NONE,
+            tail: 0,
+        };
+        assert!(bad_plan.validate().is_err());
+
+        // 3. Extreme >64:1 aspect ratio (`128x1`) produces finite zero cuts (no 0/0 NaN).
+        let strip = vec![100u8; 128 * 3];
+        let frames = [strip.as_slice(), strip.as_slice(), strip.as_slice()];
+        assert!(detect_shot_cuts(&frames, 128, 1).unwrap().is_empty());
+
+        // 4. `push_audio_stereo_f32` refuses non-stereo `Mp4AudioConfig` when started.
+        if ffmpeg_available() {
+            let mono_dir = std::env::temp_dir().join(format!(
+                "cozy_h3_mono_guard_{}_{}",
+                std::process::id(),
+                TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&mono_dir).unwrap();
+            let mut cfg =
+                Mp4StreamWriterConfig::new(mono_dir.join("mono.mp4"), 16, 16).with_preset("ultrafast");
+            cfg.audio = Some(Mp4AudioConfig {
+                sample_rate: H3_AUDIO_SAMPLING_RATE,
+                channels: 1,
+                bitrate_kbps: 128,
+            });
+            let mut w = Mp4StreamWriter::start(cfg).unwrap();
+            assert!(w.push_audio_stereo_f32(&[0.0; 8], &[0.0; 8]).is_err());
+            drop(w);
+            let _ = fs::remove_dir_all(&mono_dir);
+        }
     }
 }

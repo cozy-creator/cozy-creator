@@ -29,8 +29,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::nn::{
-    Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, PadMode1d, cat, snake_beta,
-    snake1d,
+    Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, PadMode1d, add_in_place, cat,
+    copy_into, scale_in_place, snake_beta, snake1d,
 };
 use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::{WeightLoader, WeightManifest, WeightTensor};
@@ -252,6 +252,11 @@ impl H3AudioVaeConfig {
                 self.latent_dim, self.num_attention_heads
             )));
         }
+        if self.mlp_ratio == 0 {
+            return Err(MinimaxH3Error::Config(
+                "audio VAE mlp_ratio must be >= 1".into(),
+            ));
+        }
         let min_dec_divisor = 1usize
             .checked_shl(self.decoder_rates.len() as u32)
             .ok_or_else(|| MinimaxH3Error::Config("too many decoder stages".into()))?;
@@ -276,6 +281,22 @@ impl H3AudioVaeConfig {
                 "resblock_kernel_sizes and resblock_dilation_sizes must have equal non-zero length"
                     .into(),
             ));
+        }
+        for (&rk, dils) in self
+            .resblock_kernel_sizes
+            .iter()
+            .zip(self.resblock_dilation_sizes.iter())
+        {
+            if rk == 0 || rk.is_multiple_of(2) {
+                return Err(MinimaxH3Error::Config(format!(
+                    "resblock kernel size ({rk}) must be a positive odd integer"
+                )));
+            }
+            if dils.is_empty() || dils.contains(&0) {
+                return Err(MinimaxH3Error::Config(format!(
+                    "resblock dilation sizes ({dils:?}) must be non-empty with all dilations >= 1"
+                )));
+            }
         }
         if self.activation_upsample_ratio == 0
             || self.activation_kernel_size < self.activation_upsample_ratio
@@ -327,6 +348,20 @@ pub fn enforce_strict_f32(tensor: &Tensor, label: &str) -> Result<()> {
         return Err(MinimaxH3Error::Config(format!(
             "MiniMax-H3 Audio VAE requires strict DType::F32 for {label} (got {}); BF16/FP16 degrades output by ~20 dB and is refused",
             tensor.dtype()
+        )));
+    }
+    Ok(())
+}
+
+/// Fail loudly on CUDA `Engine`s until `strassen::v1` adds CUDA host-folded weight region binding
+/// and CUDA strict-F32 `add_in_place`/`scale_in_place`/`clamp` (tracked in PR-K1), rather than
+/// half-uploading weights and failing opaquely in `"__ungrouped__"`.
+fn enforce_cpu_execution(ctx: &StepCtx, op: &str) -> Result<()> {
+    if ctx.engine().is_cuda() {
+        return Err(MinimaxH3Error::Strassen(strassen::Error::Unsupported(
+            format!(
+                "{op}: CUDA execution for H3AudioVae requires strassen::v1 CUDA host-folded weight region binding and CUDA strict-F32 add_in_place/scale_in_place/clamp (tracked in PR-K1); execute on Engine::cpu"
+            ),
         )));
     }
     Ok(())
@@ -721,7 +756,15 @@ fn replicate_pad_1d(ctx: &StepCtx, x: &Tensor, pad_left: usize, pad_right: usize
     Ok(cat(ctx, &parts, 2)?)
 }
 
-/// Strict-FP32 elementwise add `a + b` (never downcasts to BF16 on CPU or CUDA).
+/// Materialize an `f32` slice into a bump-allocated scratch `Tensor` (zero persistent handle leak).
+fn scratch_from_f32(ctx: &StepCtx, vals: &[f32], shape: &[usize]) -> Result<Tensor> {
+    let host = Tensor::from_host_f32(vals, shape)?;
+    let mut dst = ctx.alloc(shape, DType::F32)?;
+    copy_into(ctx, &host, &mut dst)?;
+    Ok(dst)
+}
+
+/// Strict-FP32 elementwise add `a + b` allocated from scratch (never leaks persistent buffers).
 fn f32_add(ctx: &StepCtx, a: &Tensor, b: &Tensor) -> Result<Tensor> {
     enforce_strict_f32(a, "f32_add lhs")?;
     enforce_strict_f32(b, "f32_add rhs")?;
@@ -732,26 +775,30 @@ fn f32_add(ctx: &StepCtx, a: &Tensor, b: &Tensor) -> Result<Tensor> {
             b.shape()
         )));
     }
-    let av = ctx.to_host_f32(&a.contiguous(ctx)?)?;
-    let bv = ctx.to_host_f32(&b.contiguous(ctx)?)?;
-    let sum: Vec<f32> = av.iter().zip(bv.iter()).map(|(&x, &y)| x + y).collect();
-    Ok(ctx.from_host_f32(&sum, a.shape())?)
+    let a_c = a.contiguous(ctx)?;
+    let b_c = b.contiguous(ctx)?;
+    let mut out = ctx.alloc_like(&a_c)?;
+    copy_into(ctx, &a_c, &mut out)?;
+    add_in_place(ctx, &mut out, &b_c)?;
+    Ok(out)
 }
 
-/// Strict-FP32 scalar multiply `x * scale`.
+/// Strict-FP32 scalar multiply `x * scale` allocated from scratch (never leaks persistent buffers).
 fn f32_scale(ctx: &StepCtx, x: &Tensor, scale: f32) -> Result<Tensor> {
     enforce_strict_f32(x, "f32_scale input")?;
-    let xv = ctx.to_host_f32(&x.contiguous(ctx)?)?;
-    let out: Vec<f32> = xv.into_iter().map(|v| v * scale).collect();
-    Ok(ctx.from_host_f32(&out, x.shape())?)
+    let x_c = x.contiguous(ctx)?;
+    let mut out = ctx.alloc_like(&x_c)?;
+    copy_into(ctx, &x_c, &mut out)?;
+    scale_in_place(ctx, &mut out, scale)?;
+    Ok(out)
 }
 
-/// Strict-FP32 clamp to `[min_val, max_val]`.
+/// Strict-FP32 clamp to `[min_val, max_val]` allocated from scratch (never leaks persistent buffers).
 fn f32_clamp(ctx: &StepCtx, x: &Tensor, min_val: f32, max_val: f32) -> Result<Tensor> {
     enforce_strict_f32(x, "f32_clamp input")?;
     let xv = ctx.to_host_f32(&x.contiguous(ctx)?)?;
     let out: Vec<f32> = xv.into_iter().map(|v| v.clamp(min_val, max_val)).collect();
-    Ok(ctx.from_host_f32(&out, x.shape())?)
+    scratch_from_f32(ctx, &out, x.shape())
 }
 
 /// Strict-FP32 affine LayerNorm over the last dimension (`eps = 1e-5`).
@@ -1181,7 +1228,7 @@ impl AudioPreBlock {
                 }
             }
         }
-        Ok(ctx.from_host_f32(&out_bct, [batch, self.out_dim, seq_len])?)
+        scratch_from_f32(ctx, &out_bct, &[batch, self.out_dim, seq_len])
     }
 }
 
@@ -1219,6 +1266,7 @@ impl H3AudioEncoder {
     /// Encode a mono batch `[B, 1, samples]` (`DType::F32`, right-padded to a multiple of
     /// `hop_length`) into [`AudioPosterior`] (`[B, latent_channels, ceil(samples / hop)]`).
     pub fn encode_mono(&self, ctx: &StepCtx, sample: &Tensor) -> Result<AudioPosterior> {
+        enforce_cpu_execution(ctx, "H3AudioEncoder::encode_mono")?;
         enforce_strict_f32(sample, "H3AudioEncoder::encode_mono input")?;
         if sample.ndim() != 3 || sample.dim(1)? != 1 {
             return Err(MinimaxH3Error::Geometry(format!(
@@ -1236,7 +1284,7 @@ impl H3AudioEncoder {
         let padded = if rem != 0 {
             let right_pad = self.hop_length - rem;
             let batch = sample.dim(0)?;
-            let zeros = ctx.from_host_f32(&vec![0.0f32; batch * right_pad], [batch, 1, right_pad])?;
+            let zeros = scratch_from_f32(ctx, &vec![0.0f32; batch * right_pad], &[batch, 1, right_pad])?;
             cat(ctx, &[sample, &zeros], 2)?
         } else {
             sample.clone()
@@ -1294,6 +1342,7 @@ impl H3AudioDecoder {
     /// Decode denormalized audio latents `[B, latent_channels, N_aud]` (`DType::F32`) into
     /// `[B, 1, N_aud * hop_length]` waveform clamped to `[-1.0, 1.0]`.
     pub fn decode_mono(&self, ctx: &StepCtx, latents: &Tensor) -> Result<Tensor> {
+        enforce_cpu_execution(ctx, "H3AudioDecoder::decode_mono")?;
         enforce_strict_f32(latents, "H3AudioDecoder::decode_mono input")?;
         if latents.ndim() != 3 {
             return Err(MinimaxH3Error::Geometry(format!(
@@ -1366,6 +1415,7 @@ impl H3AudioVae {
         weights: &BTreeMap<String, Vec<f32>>,
         ctx: &StepCtx,
     ) -> Result<Self> {
+        enforce_cpu_execution(ctx, "H3AudioVae::from_f32_weights")?;
         config.validate()?;
         let manifest = audio_vae_weight_manifest(&config)?;
         for entry in &manifest.weights {
@@ -1746,6 +1796,7 @@ impl H3AudioVae {
     /// posterior-mean latents `[2 * N_aud, latent_channels]` (left rows `0..N_aud`, then right
     /// rows `N_aud..2*N_aud`), NEVER sampling the posterior!
     pub fn encode_stereo(&self, ctx: &StepCtx, stereo_pcm: &Tensor) -> Result<Tensor> {
+        enforce_cpu_execution(ctx, "H3AudioVae::encode_stereo")?;
         enforce_strict_f32(stereo_pcm, "H3AudioVae::encode_stereo input")?;
         if stereo_pcm.ndim() != 2 || stereo_pcm.dim(0)? != H3_AUDIO_CHANNELS as usize {
             return Err(MinimaxH3Error::Geometry(format!(
@@ -1774,12 +1825,13 @@ impl H3AudioVae {
                 }
             }
         }
-        Ok(ctx.from_host_f32(&packed, [2 * n_aud, lc])?)
+        scratch_from_f32(ctx, &packed, &[2 * n_aud, lc])
     }
 
     /// Decode channel-major packed normalized stereo latents `[2 * N_aud, latent_channels]` into
     /// 32 kHz stereo FP32 PCM `[2, N_aud * hop_length]` clamped to `[-1.0, 1.0]`.
     pub fn decode_stereo(&self, ctx: &StepCtx, packed_latents: &Tensor) -> Result<Tensor> {
+        enforce_cpu_execution(ctx, "H3AudioVae::decode_stereo")?;
         enforce_strict_f32(packed_latents, "H3AudioVae::decode_stereo input")?;
         let lc = self.config.latent_channels;
         if packed_latents.ndim() != 2 || packed_latents.dim(1)? != lc {
@@ -1809,7 +1861,7 @@ impl H3AudioVae {
                 }
             }
         }
-        let latents = ctx.from_host_f32(&denorm, [2, lc, n_aud])?;
+        let latents = scratch_from_f32(ctx, &denorm, &[2, lc, n_aud])?;
         let decoded = self.decoder.decode_mono(ctx, &latents)?;
         let out_samples = decoded.dim(2)?;
         Ok(decoded.contiguous(ctx)?.view([2, out_samples])?)
@@ -2022,5 +2074,24 @@ mod tests {
             .expect("upload 850-sample stereo");
         let short_lat = vae.encode_stereo(&ctx, &short_pcm).expect("encode 850");
         assert_eq!(short_lat.shape(), &[2 * 2, lc]);
+    }
+
+    #[test]
+    fn config_validation_rejects_zero_mlp_ratio_even_kernel_and_zero_dilation() {
+        let mut bad_mlp = H3AudioVaeConfig::tiny_hop800();
+        bad_mlp.mlp_ratio = 0;
+        assert!(bad_mlp.validate().is_err());
+
+        let mut bad_even_k = H3AudioVaeConfig::tiny_hop800();
+        bad_even_k.resblock_kernel_sizes[0] = 4;
+        assert!(bad_even_k.validate().is_err());
+
+        let mut bad_zero_k = H3AudioVaeConfig::tiny_hop800();
+        bad_zero_k.resblock_kernel_sizes[0] = 0;
+        assert!(bad_zero_k.validate().is_err());
+
+        let mut bad_dil = H3AudioVaeConfig::tiny_hop800();
+        bad_dil.resblock_dilation_sizes[0] = vec![1, 0, 5];
+        assert!(bad_dil.validate().is_err());
     }
 }
