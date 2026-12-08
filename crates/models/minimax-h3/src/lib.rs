@@ -31,7 +31,10 @@
 
 pub mod audio_vae;
 pub mod continuation;
+pub mod image_h3;
 pub mod mux;
+pub mod orbit;
+pub mod p_h3_image;
 pub mod pdd;
 pub mod plates;
 pub mod ref2va;
@@ -43,6 +46,34 @@ pub use continuation::{
     AVContext, AVContextAudio, AVContextVideo, CONTEXT_FRAMES, CONTEXT_SCHEMA, Carry,
     ContinuationPlan, DeliveredFrames, MAX_CONTEXT_BYTES, Rational, RenderProvenance, RetakePlan,
     align_context_rows, detect_shot_changes, export_context, unprotect_carried,
+};
+pub use image_h3::{
+    H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_DEFAULT_REF, H3_IMAGE_GRID, H3_IMAGE_MAX_PICTURES,
+    H3_IMAGE_NOISE_AUG, H3_IMAGE_SIGMAS, H3_IMAGE_STEPS, H3ImagePackedLayout, H3ImagePddHeads,
+    H3ImageRngDraws, H3ImageVaeBridge, MinimaxH3ImageConfig, bound_short_edge,
+    build_h3_image_packed_layout, draw_h3_image_rng, h3_image_adaln_table_layout,
+    h3_image_dit_weight_manifest, h3_image_euler_step_f32, h3_image_sigmas_f32,
+    h3_image_step_timesteps, h3_image_timesteps, pack_h3_image_latents, reference_latent_grid,
+    unpatchify_h3_image_rows,
+};
+pub use orbit::{
+    ORBIT_DURATION_S, ORBIT_GENERATED_FRAMES, ORBIT_KEYFRAME_INTERVAL, ORBIT_LOOP_FRAMES,
+    ORBIT_LORA_REF, ORBIT_TRIGGER, OrbitBackdrop, OrbitBridgedLoopPlan, OrbitLoopMode,
+    OrbitMetadata, OrbitMilestone, OrbitOrchestrationPlan, OrbitPinnedLoopPlan,
+    bridged_frame_picks, build_orbit_bridge_prompt, build_orbit_caption, classify_backdrop,
+    compute_seam_psnr_db, extract_orbit_extra_words, orbit_metadata_json, orbit_milestones,
+    orbit_mp4_config, plan_bridged_loop, plan_orbit_turn, plan_pinned_loop,
+};
+pub use p_h3_image::{
+    PH3_IMAGE_AUDIO_CHANNELS, PH3_IMAGE_AUDIO_LATENTS, PH3_IMAGE_DEFAULT_REF,
+    PH3_IMAGE_DEFAULT_UPSCALE_DENOISE, PH3_IMAGE_DUMMY_AUDIO_ROWS, PH3_IMAGE_GRID,
+    PH3_IMAGE_MAX_PICTURES, PH3_IMAGE_SHIFT, PH3_IMAGE_SIGMAS, PH3_IMAGE_STEPS,
+    PH3_IMAGE_TEXT_LAYERS, PH3_IMAGE_UPSCALE_PROMPT, PH3ImageConfig, PH3ImagePackedLayout,
+    PH3ImageRngDraws, PH3ImageVaeBridge, TextConnector, TextConnectorConfig,
+    build_ph3_image_packed_layout, draw_ph3_image_rng, finalize_ph3_image_latents,
+    pack_ph3_image_latents, ph3_image_adaln_table_layout, ph3_image_euler_step_f32,
+    ph3_image_sigmas_f32, ph3_image_step_timesteps, ph3_image_timesteps, ph3_upscale_first_step,
+    ph3_upscale_noise_start, size_at_area, size_in_range,
 };
 pub use pdd::{
     AdalnPrunedHostTables, AdalnPrunedTables, AdalnTableLayout, H3_PDD8_DEFAULT_REF,

@@ -419,6 +419,12 @@ pub struct H3ViTDecoder {
 }
 
 impl H3ViTDecoder {
+    /// Execution weight dtype of this decoder (`proj_in` / `post_quant_conv`, typically `DType::Bf16`).
+    #[inline]
+    pub fn weight_dtype(&self) -> DType {
+        self.pinned.proj_in.weight.dtype
+    }
+
     /// Declare and load all `post_quant_conv` + `decoder.*` weights on `loader`.
     ///
     /// Tensor keys match `crates/tensorfs/families/minimax-h3.json` 100% bijectively.
@@ -644,7 +650,7 @@ impl H3ViTDecoder {
                 let reg_list = p.register_tokens.lookup(s, 0)?;
                 let mut suffix_parts: Vec<Tensor> = Vec::with_capacity(num_suffix);
                 for r in reg_list {
-                    let r_cast = cast_dtype_cuda_safe(s, &r, act_dtype)?;
+                    let r_cast = to_dtype(s, &r, act_dtype)?;
                     suffix_parts.push(r_cast.view([1, 1, dim])?);
                 }
                 let cls_zeros = upload_tensor_matching_dtype(
@@ -959,7 +965,8 @@ impl H3ViTDecoder {
         }
         let stats = self.config.latent_stats()?;
         let z_denorm = stats.denormalize_tensor(ctx, z_normalized)?;
-        self.decode_video_streaming(ctx, &z_denorm, use_tiling, |c, chunk| {
+        let z_cast = to_dtype(ctx, &z_denorm, self.weight_dtype())?;
+        self.decode_video_streaming(ctx, &z_cast, use_tiling, |c, chunk| {
             let t = chunk.dim(2)?;
             let h = chunk.dim(3)?;
             let w = chunk.dim(4)?;
@@ -990,7 +997,8 @@ impl H3ViTDecoder {
         }
         let stats = self.config.latent_stats()?;
         let z_denorm = stats.denormalize_tensor(ctx, z_normalized)?;
-        let decoded = self.decode_clip(ctx, &z_denorm, use_tiling)?;
+        let z_cast = to_dtype(ctx, &z_denorm, self.weight_dtype())?;
+        let decoded = self.decode_clip(ctx, &z_cast, use_tiling)?;
         let (h, w) = (decoded.dim(-2)?, decoded.dim(-1)?);
         let vals = ctx.to_host_f32(&decoded.contiguous(ctx)?)?;
         let rgb8 = denormalize_ncthw_to_rgb8_frames(&vals, 1, h, w)?;
@@ -1011,31 +1019,8 @@ fn persist_tensor(ctx: &StepCtx, src: &Tensor) -> Result<Tensor> {
     Ok(dst)
 }
 
-/// Cast `x` to `target` dtype on both CPU (native `to_dtype`) and CUDA (host round-trip
-/// fallback until a native CUDA dtype cast kernel is exported in `strassen::v1::nn::ops`).
-fn cast_dtype_cuda_safe(
-    ctx: &StepCtx,
-    x: &Tensor,
-    target: DType,
-) -> strassen::Result<Tensor> {
-    if x.dtype() == target {
-        return x.contiguous(ctx);
-    }
-    if ctx.engine().is_cuda() {
-        let vals = ctx.to_host_f32(&x.contiguous(ctx)?)?;
-        return match target {
-            DType::F32 => ctx.from_host_f32(&vals, x.shape()),
-            DType::Bf16 => ctx.from_host_f32_as_bf16(&vals, x.shape()),
-            other => Err(strassen::Error::Unsupported(format!(
-                "unsupported VAE cast target dtype {other}; expected f32 or bf16"
-            ))),
-        };
-    }
-    to_dtype(ctx, x, target)
-}
-
-/// Apply FP32 `RMSNorm` cleanly (zero-cost when `act_dtype == F32`; upcasts to `F32` and
-/// casts back to `act_dtype` on both CPU and CUDA when `act_dtype != F32`).
+/// Apply FP32 `RMSNorm` cleanly using native `strassen::v1::nn::to_dtype` (zero host
+/// round-trips on CUDA; zero-cost when `act_dtype == F32`).
 fn rms_norm_fp32_preserve_dtype(
     ctx: &StepCtx,
     norm: &RMSNorm,
@@ -1045,9 +1030,9 @@ fn rms_norm_fp32_preserve_dtype(
     if act_dtype == DType::F32 {
         return norm.forward(ctx, x);
     }
-    let x_f32 = cast_dtype_cuda_safe(ctx, x, DType::F32)?;
+    let x_f32 = to_dtype(ctx, x, DType::F32)?;
     let y_f32 = norm.forward(ctx, &x_f32)?;
-    cast_dtype_cuda_safe(ctx, &y_f32, act_dtype)
+    to_dtype(ctx, &y_f32, act_dtype)
 }
 
 /// Apply `LayerNorm` cleanly with FP32 precision preservation.
@@ -1067,7 +1052,8 @@ fn layer_norm_fp32_preserve_dtype(
 
 /// Unpatchify `[tiles, frames * height * width, out_c * pt * ps * ps]` into
 /// `[tiles, out_c, frames * pt, height * ps, width * ps]` (or 4D `[tiles, out_c, height * ps, width * ps]`
-/// when `output_2d == true`), staying within `strassen::v1::tensor::MAX_NDIM = 6`.
+/// when `output_2d == true`), staying within `strassen::v1::tensor::MAX_NDIM = 6` so both CPU and
+/// CUDA execute via native `permute + copy_strided` with zero host round-trips.
 #[allow(clippy::too_many_arguments)]
 fn unpatchify(
     ctx: &StepCtx,
@@ -1081,67 +1067,21 @@ fn unpatchify(
     ps: usize,
     output_2d: bool,
 ) -> Result<Tensor> {
-    if ctx.engine().is_cpu() {
-        // Two-stage rank-<=6 tensor permute:
-        // 1) [B, F, H*W, C, pt, ps*ps] -> permute [0, 3, 1, 4, 2, 5] -> [B, C, F, pt, H*W, ps*ps]
-        // 2) [B*C*F*pt, H, W, ps, ps] -> permute [0, 1, 3, 2, 4] -> [B*C*F*pt, H, ps, W, ps]
-        let stage1 = tokens
-            .contiguous(ctx)?
-            .view([tiles, frames, height * width, out_c, pt, ps * ps])?
-            .permute(&[0, 3, 1, 4, 2, 5])?
-            .contiguous(ctx)?;
-        let stage2 = stage1
-            .view([tiles * out_c * frames * pt, height, width, ps, ps])?
-            .permute(&[0, 1, 3, 2, 4])?
-            .contiguous(ctx)?;
-        if output_2d {
-            return Ok(stage2.view([tiles, out_c, height * ps, width * ps])?);
-        }
-        return Ok(stage2.view([tiles, out_c, frames * pt, height * ps, width * ps])?);
-    }
-
-    // Host fallback for CUDA until a dedicated 8-axis unpatchify CUDA kernel is exported.
-    let vals = ctx.to_host_f32(&tokens.contiguous(ctx)?)?;
-    let t_out = frames * pt;
-    let h_out = height * ps;
-    let w_out = width * ps;
-    let num_patches = frames * height * width;
-    let patch_dim = out_c * pt * ps * ps;
-    let mut out = vec![0.0f32; tiles * out_c * t_out * h_out * w_out];
-
-    for b in 0..tiles {
-        for f in 0..frames {
-            for y in 0..height {
-                for x in 0..width {
-                    let tok_base = (b * num_patches + (f * height + y) * width + x) * patch_dim;
-                    for c in 0..out_c {
-                        for dt in 0..pt {
-                            let ot = f * pt + dt;
-                            for dy in 0..ps {
-                                let oy = y * ps + dy;
-                                for dx in 0..ps {
-                                    let ox = x * ps + dx;
-                                    let ch_off = ((c * pt + dt) * ps + dy) * ps + dx;
-                                    let dst = ((((b * out_c + c) * t_out + ot) * h_out + oy) * w_out)
-                                        + ox;
-                                    out[dst] = vals[tok_base + ch_off];
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    // Two-stage rank-<=6 tensor permute (native `copy_strided` on CUDA and CPU):
+    // 1) [B, F, H*W, C, pt, ps*ps] -> permute [0, 3, 1, 4, 2, 5] -> [B, C, F, pt, H*W, ps*ps]
+    // 2) [B*C*F*pt, H, W, ps, ps] -> permute [0, 1, 3, 2, 4] -> [B*C*F*pt, H, ps, W, ps]
+    let stage1 = tokens
+        .contiguous(ctx)?
+        .view([tiles, frames, height * width, out_c, pt, ps * ps])?
+        .permute(&[0, 3, 1, 4, 2, 5])?
+        .contiguous(ctx)?;
+    let stage2 = stage1
+        .view([tiles * out_c * frames * pt, height, width, ps, ps])?
+        .permute(&[0, 1, 3, 2, 4])?
+        .contiguous(ctx)?;
     if output_2d {
-        upload_tensor_matching_dtype(ctx, &out, &[tiles, out_c, h_out, w_out], tokens.dtype())
+        Ok(stage2.view([tiles, out_c, height * ps, width * ps])?)
     } else {
-        upload_tensor_matching_dtype(
-            ctx,
-            &out,
-            &[tiles, out_c, t_out, h_out, w_out],
-            tokens.dtype(),
-        )
+        Ok(stage2.view([tiles, out_c, frames * pt, height * ps, width * ps])?)
     }
 }
