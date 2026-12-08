@@ -42,7 +42,10 @@ pub mod nccl_ffi;
 pub mod ops;
 pub mod scheduler;
 pub mod tensor;
+pub mod v1;
 pub mod weights;
+
+pub use v1::{adapter, ctx, model};
 
 use serde::{Deserialize, Serialize};
 use tensorfs::format::Header;
