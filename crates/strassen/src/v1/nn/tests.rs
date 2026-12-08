@@ -2614,6 +2614,48 @@ fn xs238_t2_interpolate_2d_bicubic_matches_pytorch() {
     assert_eq!(ctx.to_host_f32(&same).unwrap(), vals);
     assert!(nn::interpolate_2d_bicubic(&ctx, &x, 0, 4, false).is_err());
     assert!(nn::interpolate_2d_bicubic(&ctx, &x, 4, 0, false).is_err());
+
+    // Capture guard rejects up front before allocating any scratch
+    use std::sync::atomic::Ordering;
+    let cursor_before = ctx.scratch().cursor();
+    let flag = ctx.capturing_flag();
+    flag.store(true, Ordering::Release);
+    let cap_err = nn::interpolate_2d_bicubic(&ctx, &x, 5, 6, false);
+    flag.store(false, Ordering::Release);
+    assert!(cap_err.is_err(), "interpolate_2d_bicubic must reject graph capture");
+    assert_eq!(
+        ctx.scratch().cursor(),
+        cursor_before,
+        "interpolate_2d_bicubic capture guard must not allocate scratch"
+    );
+
+    // Non-contiguous inputs must not leak temporary `contiguous(s, x)` scratch into caller frame
+    let x_t = x.permute(&[0, 1, 3, 2]).unwrap(); // [1, 2, 4, 3] non-contiguous
+    let before_bicubic = ctx.scratch().cursor();
+    let out_nc = nn::interpolate_2d_bicubic(&ctx, &x_t, 2, 2, false).unwrap();
+    let aligned_out = (out_nc.byte_len().div_ceil(256)) * 256;
+    assert_eq!(ctx.scratch().cursor() - before_bicubic, aligned_out);
+
+    let x_shuf_src = ctx
+        .from_host_f32(&(0..32).map(|i| i as f32).collect::<Vec<_>>(), [1, 2, 2, 8])
+        .unwrap();
+    let x_shuf_nc = x_shuf_src.permute(&[0, 3, 1, 2]).unwrap(); // [1, 8, 2, 2] non-contiguous
+    let before_ps = ctx.scratch().cursor();
+    let ps_nc = nn::pixel_shuffle_2d(&ctx, &x_shuf_nc, 2).unwrap();
+    let aligned_ps = (ps_nc.byte_len().div_ceil(256)) * 256;
+    assert_eq!(ctx.scratch().cursor() - before_ps, aligned_ps);
+
+    let ps_t = ps_nc.permute(&[0, 1, 3, 2]).unwrap(); // [1, 2, 4, 4] non-contiguous
+    let before_pu = ctx.scratch().cursor();
+    let pu_nc = nn::pixel_unshuffle_2d(&ctx, &ps_t, 2).unwrap();
+    let aligned_pu = (pu_nc.byte_len().div_ceil(256)) * 256;
+    assert_eq!(ctx.scratch().cursor() - before_pu, aligned_pu);
+
+    let norm2d = nn::RMSNorm2d::no_affine(8, 1e-6);
+    let before_n2d = ctx.scratch().cursor();
+    let n2d_nc = norm2d.forward(&ctx, &x_shuf_nc).unwrap();
+    let aligned_n2d = (n2d_nc.byte_len().div_ceil(256)) * 256;
+    assert_eq!(ctx.scratch().cursor() - before_n2d, aligned_n2d);
 }
 
 #[test]

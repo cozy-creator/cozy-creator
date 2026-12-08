@@ -650,9 +650,16 @@ pub fn validate_w4a8_shapes(
     } else {
         x_k
     };
-    if m == 0 || n == 0 || k == 0 || out_m != m || !k.is_multiple_of(256) || k > 32_768 {
+    if m == 0
+        || n < 8
+        || !n.is_multiple_of(8)
+        || k == 0
+        || out_m != m
+        || !k.is_multiple_of(256)
+        || k > 32_768
+    {
         return Err(Error::Config(format!(
-            "linear_w4a8 shape invalid: x=[{m},{x_k}], out={out_dims:?} (requires m>0, n>0, k>0, k%256==0, k<=32768)"
+            "linear_w4a8 shape invalid: x=[{m},{x_k}], out={out_dims:?} (requires m>0, n>=8, n%8==0, k>0, k%256==0, k<=32768)"
         )));
     }
     let mk = m
@@ -1916,6 +1923,12 @@ pub mod gpu {
             codebook.map(TensorView::numel),
             prologue,
         )?;
+        if !out.ptr().is_multiple_of(16) {
+            return Err(Error::Config(format!(
+                "linear_w4a8 requires 16-byte aligned out pointer (got {:#x})",
+                out.ptr()
+            )));
+        }
         let n = n_i32 as usize;
         if let Some(b) = bias
             && (b.dtype() != out.dtype() || b.numel() != n)
@@ -3529,6 +3542,15 @@ mod tests {
         // k not divisible by 256 rejected
         assert!(
             validate_w4a8_shapes(&[8, 128], &[8, 256], 8 * 128, 8, 256 * 64, 256 * 8, 256, None, None)
+                .is_err()
+        );
+        // n < 8 or n not divisible by 8 rejected (w4a8.cu vectorised 16B store alignment)
+        assert!(
+            validate_w4a8_shapes(&[8, 256], &[8, 4], 8 * 256, 8, 4 * 128, 4 * 16, 4, None, None)
+                .is_err()
+        );
+        assert!(
+            validate_w4a8_shapes(&[8, 256], &[8, 12], 8 * 256, 8, 12 * 128, 12 * 16, 12, None, None)
                 .is_err()
         );
         // short codebook rejected

@@ -175,15 +175,39 @@ impl RMSNorm {
                 )));
             }
             let w_va = match &self.weight {
-                Some(w) => Some(cuda.resolve_va(w.as_tensor())?),
+                Some(w) => {
+                    if w.dtype != DType::Bf16 {
+                        return Err(Error::Config(format!(
+                            "CUDA BF16 RMSNorm requires BF16 weight (got {})",
+                            w.dtype
+                        )));
+                    }
+                    Some(cuda.resolve_va(w.as_tensor())?)
+                }
                 None => None,
             };
             let sh_c = match shift {
-                Some(s) => Some(contiguous(ctx, s)?),
+                Some(s) => {
+                    if s.dtype() != DType::Bf16 {
+                        return Err(Error::Config(format!(
+                            "CUDA BF16 RMSNorm::forward_adaln requires BF16 shift (got {})",
+                            s.dtype()
+                        )));
+                    }
+                    Some(contiguous(ctx, s)?)
+                }
                 None => None,
             };
             let sc_c = match scale {
-                Some(s) => Some(contiguous(ctx, s)?),
+                Some(s) => {
+                    if s.dtype() != DType::Bf16 {
+                        return Err(Error::Config(format!(
+                            "CUDA BF16 RMSNorm::forward_adaln requires BF16 scale (got {})",
+                            s.dtype()
+                        )));
+                    }
+                    Some(contiguous(ctx, s)?)
+                }
                 None => None,
             };
             let sh_va = match &sh_c {
@@ -407,15 +431,55 @@ impl RMSNorm2d {
             }
         }
 
-        let x_c = contiguous(ctx, x)?;
-        if x_c.numel() == 0 {
+        if x.numel() == 0 {
             return Ok(ctx
-                .alloc([batch, channels, h, w], x_c.dtype())?
+                .alloc([batch, channels, h, w], x.dtype())?
                 .with_layout(Layout::Nchw));
         }
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
+            match x.dtype() {
+                DType::Bf16 => {
+                    if let Some(ref wt) = self.weight
+                        && wt.dtype != DType::Bf16
+                    {
+                        return Err(Error::Config(format!(
+                            "CUDA BF16 RMSNorm2d requires BF16 weight (got {})",
+                            wt.dtype
+                        )));
+                    }
+                    if let Some(ref bt) = self.bias
+                        && bt.dtype != DType::Bf16
+                    {
+                        return Err(Error::Config(format!(
+                            "CUDA BF16 RMSNorm2d requires BF16 bias (got {})",
+                            bt.dtype
+                        )));
+                    }
+                }
+                DType::F32 => {
+                    if self.bias.is_some() {
+                        return Err(Error::Unsupported(
+                            "CUDA F32 RMSNorm2d with bias is not yet exported by sidecar; use BF16 or weight-only F32"
+                                .into(),
+                        ));
+                    }
+                    if let Some(ref wt) = self.weight
+                        && wt.dtype != DType::F32
+                    {
+                        return Err(Error::Config(format!(
+                            "CUDA F32 RMSNorm2d requires F32 weight (got {})",
+                            wt.dtype
+                        )));
+                    }
+                }
+                dt => {
+                    return Err(Error::Unsupported(format!(
+                        "CUDA RMSNorm2d requires BF16 or F32 (got {dt})"
+                    )));
+                }
+            }
             let rms = RMSNorm {
                 weight: self.weight.clone(),
                 dim: self.channels,
@@ -423,115 +487,112 @@ impl RMSNorm2d {
                 zero_center: false,
             };
             return ctx
-                .scoped_out([batch, channels, h, w], x_c.dtype(), |s, out| match x_c.dtype() {
-                    DType::Bf16 => {
-                        let x_nchw = x_c.clone().with_layout(Layout::Nchw);
-                        let nhwc = to_layout(s, &x_nchw, Layout::Nhwc)?;
-                        let normed = rms.forward(s, &nhwc)?;
-                        if let Some(ref b) = self.bias {
-                            let cuda = s.engine().cuda_inner()?;
-                            let dst_va = cuda.resolve_va(&normed)?;
-                            let bias_va = cuda.resolve_va(b.as_tensor())?;
-                            let rows = batch * h * w;
-                            if cuda
-                                .ops()
-                                .add_bias_bf16(
-                                    dst_va,
-                                    bias_va,
-                                    rows as i64,
-                                    channels as i32,
-                                    cuda.compute_stream(),
-                                )
-                                .is_err()
-                            {
-                                let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
-                                    Error::Kernel(
-                                        "CUDA sidecar missing strassen_add_bias_bf16 for RMSNorm2d"
-                                            .into(),
+                .scoped_out([batch, channels, h, w], x.dtype(), |s, out| {
+                    let x_c = contiguous(s, x)?;
+                    match x_c.dtype() {
+                        DType::Bf16 => {
+                            let x_nchw = x_c.with_layout(Layout::Nchw);
+                            let nhwc = to_layout(s, &x_nchw, Layout::Nhwc)?;
+                            let normed = rms.forward(s, &nhwc)?;
+                            if let Some(ref b) = self.bias {
+                                let cuda = s.engine().cuda_inner()?;
+                                let dst_va = cuda.resolve_va(&normed)?;
+                                let bias_va = cuda.resolve_va(b.as_tensor())?;
+                                let rows = batch * h * w;
+                                if cuda
+                                    .ops()
+                                    .add_bias_bf16(
+                                        dst_va,
+                                        bias_va,
+                                        rows as i64,
+                                        channels as i32,
+                                        cuda.compute_stream(),
                                     )
-                                })?;
-                                conv_ops.add_bias_bf16(
-                                    dst_va,
-                                    bias_va,
-                                    rows,
-                                    channels,
-                                    cuda.compute_stream(),
-                                )?;
+                                    .is_err()
+                                {
+                                    let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                                        Error::Kernel(
+                                            "CUDA sidecar missing strassen_add_bias_bf16 for RMSNorm2d"
+                                                .into(),
+                                        )
+                                    })?;
+                                    conv_ops.add_bias_bf16(
+                                        dst_va,
+                                        bias_va,
+                                        rows,
+                                        channels,
+                                        cuda.compute_stream(),
+                                    )?;
+                                }
                             }
-                        }
-                        let cuda = s.engine().cuda_inner()?;
-                        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
-                            Error::Kernel(
-                                "CUDA sidecar missing strassen_conv_vae bundle for RMSNorm2d"
-                                    .into(),
+                            let cuda = s.engine().cuda_inner()?;
+                            let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                                Error::Kernel(
+                                    "CUDA sidecar missing strassen_conv_vae bundle for RMSNorm2d"
+                                        .into(),
+                                )
+                            })?;
+                            conv_ops.nhwc_to_nchw_bf16(
+                                cuda.resolve_va(&normed)?,
+                                cuda.resolve_va(out)?,
+                                batch,
+                                channels,
+                                h * w,
+                                cuda.compute_stream(),
                             )
-                        })?;
-                        conv_ops.nhwc_to_nchw_bf16(
-                            cuda.resolve_va(&normed)?,
-                            cuda.resolve_va(out)?,
-                            batch,
-                            channels,
-                            h * w,
-                            cuda.compute_stream(),
-                        )
-                    }
-                    DType::F32 => {
-                        if self.bias.is_some() {
-                            return Err(Error::Unsupported(
-                                "CUDA F32 RMSNorm2d with bias is not yet exported by sidecar; use BF16 or weight-only F32"
-                                    .into(),
-                            ));
                         }
-                        let nhwc = contiguous(s, &x_c.permute(&[0, 2, 3, 1])?)?;
-                        let normed = rms.forward(s, &nhwc)?;
-                        let nchw = contiguous(s, &normed.permute(&[0, 3, 1, 2])?)?;
-                        copy_into(s, &nchw, out)
+                        DType::F32 => {
+                            let nhwc = contiguous(s, &x_c.permute(&[0, 2, 3, 1])?)?;
+                            let normed = rms.forward(s, &nhwc)?;
+                            let nchw = contiguous(s, &normed.permute(&[0, 3, 1, 2])?)?;
+                            copy_into(s, &nchw, out)
+                        }
+                        dt => Err(Error::Unsupported(format!(
+                            "CUDA RMSNorm2d requires BF16 or F32 (got {dt})"
+                        ))),
                     }
-                    dt => Err(Error::Unsupported(format!(
-                        "CUDA RMSNorm2d requires BF16 or F32 (got {dt})"
-                    ))),
                 })
                 .map(|t| t.with_layout(Layout::Nchw));
         }
 
-        let out = ctx
-            .alloc([batch, channels, h, w], x_c.dtype())?
-            .with_layout(Layout::Nchw);
-        let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
-        let w_vals = match &self.weight {
-            Some(wt) => Some(ctx.engine().read_weight_f32_cpu(wt)?),
-            None => None,
-        };
-        let b_vals = match &self.bias {
-            Some(bt) => Some(ctx.engine().read_weight_f32_cpu(bt)?),
-            None => None,
-        };
-        let hw = h * w;
-        let mut res = vec![0.0f32; x_vals.len()];
-        for bi in 0..batch {
-            let b_base = bi * channels * hw;
-            for sp in 0..hw {
-                let mut sum_sq = 0.0f32;
-                for ci in 0..channels {
-                    let v = x_vals[b_base + ci * hw + sp];
-                    sum_sq += v * v;
-                }
-                let inv_rms = 1.0f32 / (sum_sq / (channels as f32) + self.eps).sqrt();
-                for ci in 0..channels {
-                    let idx = b_base + ci * hw + sp;
-                    let mut v = x_vals[idx] * inv_rms;
-                    if let Some(ref wv) = w_vals {
-                        v *= wv[ci];
+        ctx.scoped_out([batch, channels, h, w], x.dtype(), |s, out| {
+            let x_c = contiguous(s, x)?;
+            let x_vals = s.engine().read_tensor_f32_cpu(&x_c)?;
+            let w_vals = match &self.weight {
+                Some(wt) => Some(s.engine().read_weight_f32_cpu(wt)?),
+                None => None,
+            };
+            let b_vals = match &self.bias {
+                Some(bt) => Some(s.engine().read_weight_f32_cpu(bt)?),
+                None => None,
+            };
+            let hw = h * w;
+            let mut res = vec![0.0f32; x_vals.len()];
+            for bi in 0..batch {
+                let b_base = bi * channels * hw;
+                for sp in 0..hw {
+                    let mut sum_sq = 0.0f32;
+                    for ci in 0..channels {
+                        let v = x_vals[b_base + ci * hw + sp];
+                        sum_sq += v * v;
                     }
-                    if let Some(ref bv) = b_vals {
-                        v += bv[ci];
+                    let inv_rms = 1.0f32 / (sum_sq / (channels as f32) + self.eps).sqrt();
+                    for ci in 0..channels {
+                        let idx = b_base + ci * hw + sp;
+                        let mut v = x_vals[idx] * inv_rms;
+                        if let Some(ref wv) = w_vals {
+                            v *= wv[ci];
+                        }
+                        if let Some(ref bv) = b_vals {
+                            v += bv[ci];
+                        }
+                        res[idx] = v;
                     }
-                    res[idx] = v;
                 }
             }
-        }
-        ctx.engine().write_tensor_f32_cpu(&out, &res)?;
-        Ok(out)
+            s.engine().write_tensor_f32_cpu(out, &res)
+        })
+        .map(|t| t.with_layout(Layout::Nchw))
     }
 }
 

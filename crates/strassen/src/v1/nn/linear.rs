@@ -423,6 +423,12 @@ impl Linear {
                             self.name()
                         )));
                     }
+                    if n < 8 || !n.is_multiple_of(8) {
+                        return Err(Error::Config(format!(
+                            "Linear {:?} W4A8ConvRot requires out_features ({n}) >= 8 and divisible by 8",
+                            self.name()
+                        )));
+                    }
                     let q_act = s.alloc([m, k], DType::I8)?;
                     let act_scales = s.alloc([m], DType::F32)?;
                     let q_view = TensorView::new(cuda.resolve_va(&q_act)?, DType::I8, vec![m, k])?;

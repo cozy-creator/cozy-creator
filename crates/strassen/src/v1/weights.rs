@@ -2139,6 +2139,13 @@ fn build_cuda_region_layout(
                 QuantLane::W4A8ConvRot if e.shape.len() == 2 => {
                     let out_dim = e.shape[0] as u64;
                     let in_dim = e.shape[1] as u64;
+                    if !in_dim.is_multiple_of(16) {
+                        return Err(Error::Weights(format!(
+                            "W4A8ConvRot weight {:?} requires in_dim ({in_dim}) divisible by 16 (got shape {:?})",
+                            e.key,
+                            e.shape.as_slice()
+                        )));
+                    }
                     let w_len = out_dim * (in_dim / 2);
                     let w_off = align_up_256(cursor);
                     parts.push(BoundPart {
@@ -2180,6 +2187,13 @@ fn build_cuda_region_layout(
                 QuantLane::Nvfp4 if e.shape.len() == 2 => {
                     let out_dim = e.shape[0] as u64;
                     let in_dim = e.shape[1] as u64;
+                    if !in_dim.is_multiple_of(16) {
+                        return Err(Error::Weights(format!(
+                            "Nvfp4 weight {:?} requires in_dim ({in_dim}) divisible by 16 (got shape {:?})",
+                            e.key,
+                            e.shape.as_slice()
+                        )));
+                    }
                     let w_len = out_dim * (in_dim / 2);
                     let w_off = align_up_256(cursor);
                     parts.push(BoundPart {

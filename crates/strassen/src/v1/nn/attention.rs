@@ -300,6 +300,12 @@ impl Attention {
                     q.dtype()
                 )));
             }
+            #[cfg(feature = "cuda")]
+            if ctx.engine().is_cuda() {
+                return Err(Error::Unsupported(
+                    "CUDA Attention with AttnSpec::row_bias requires a bias-aware sidecar SDPA kernel (not yet exported by sidecar)".into(),
+                ));
+            }
         }
 
         let scale = spec

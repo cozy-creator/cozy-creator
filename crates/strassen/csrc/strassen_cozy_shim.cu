@@ -305,6 +305,10 @@ STRASSEN_EXPORT int strassen_w4a8_gemm(
     int k,
     int config,
     cudaStream_t stream) {
+    if (m < 1 || n < 8 || (n % 8) != 0 || k < 256 || (k % 256) != 0 || k > 32768 ||
+        (reinterpret_cast<uintptr_t>(out) % 16) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
     return static_cast<int>(cozy_int8::w4a8_gemm(
         q, w, s, codebook, scales, w_scale, bias, out, out_half, m, n, k, config, stream));
 }
