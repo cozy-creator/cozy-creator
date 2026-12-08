@@ -30,9 +30,25 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod audio_vae;
+pub mod continuation;
 pub mod mux;
+pub mod ref2va;
 pub mod runner;
 pub mod video_vae;
+
+pub use continuation::{
+    AVContext, AVContextAudio, AVContextVideo, CONTEXT_FRAMES, CONTEXT_SCHEMA, Carry,
+    ContinuationPlan, DeliveredFrames, MAX_CONTEXT_BYTES, Rational, RenderProvenance, RetakePlan,
+    align_context_rows, detect_shot_changes, export_context, unprotect_carried,
+};
+pub use ref2va::{
+    AnchorLatentInput, ClipRows, DeterministicNormalRng, GaussianRng, GuideLatentInput,
+    H3_MAX_AUDIO_REFERENCES, H3_MAX_IMAGE_REFERENCES, H3_MAX_REFERENCES, H3_MAX_VIDEO_REFERENCES,
+    QwenPresentation, QwenPresentationSegment, QwenRefSpec, RefKind, RefLayoutEntry,
+    RefPolicyFacts, Ref2VaPackedPlan, StepTimestepPlan, VisualConditionLatent,
+    build_ref2va_qwen_presentation, build_row_timesteps, clip_size, motion_size,
+    pack_ref2va_noised_latents, validate_reference_policy,
+};
 
 use std::collections::BTreeMap;
 
@@ -118,6 +134,8 @@ pub enum MinimaxH3Error {
     Geometry(String),
     #[error("invalid MiniMax-H3 schedule: {0}")]
     Schedule(String),
+    #[error("invalid MiniMax-H3 request: {0}")]
+    InvalidRequest(String),
     #[error("MiniMax-H3 execution error: {0}")]
     Runtime(String),
     #[error("strassen error: {0}")]

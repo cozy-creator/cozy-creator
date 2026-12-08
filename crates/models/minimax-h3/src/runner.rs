@@ -26,6 +26,7 @@ use strassen::v1::graph::{StepGraph, geometry_hash};
 use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::{PhasedWeight, PinnedModule, StreamedBlocks, WeightLoader};
 
+use crate::ref2va::{ClipRows, Ref2VaPackedPlan, StepTimestepPlan, f32_slice_to_bf16_bytes};
 use crate::{
     H3_AUDIO_TAG, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, H3_KEYFRAME_NOISE_AUG, H3_TEXT_TAG,
     H3_TURBO_EVALUATIONS, H3_VIDEO_TAG, H3DualSchedule, H3SequenceGeometry, KeyframeAnchor,
@@ -1075,6 +1076,720 @@ impl MinimaxH3Pipeline {
         };
         Ok((v_out, a_out, per_step_ms, ctx.telemetry(), eff_chunk))
     }
+
+    /// Execute the generalized 4-slot MiniMax-H3 `Ref2VA` / plate (`guide_rows`) / keyframe
+    /// (`anchor_rows`) / continuation (`AVContext` v3) / `retake` denoising loop on `strassen::v1`:
+    /// - Deduplicated sorted unique timesteps (`t_video`, `t_audio`, `max(t_video, 0.999)`, `1.0`),
+    ///   with AdaLN row index `timestep_idx * 3 + token_tag`.
+    /// - Hard-locked conditioning: ONLY target video rows update by the video scheduler (`shift = 12.0`)
+    ///   and target audio rows update by the audio scheduler (`shift = 3.0`); all condition rows
+    ///   (refs, plates, anchors, carry, suffix) stay bit-exact frozen across every step.
+    /// - `ClipRows::release()` step hook at `step_idx == schedule.sol_dense_steps`: contracts the
+    ///   packed sequence cleanly and rebuilds `StepGraph` / `RopeTable` / `packed_hidden` mid-loop.
+    /// - Compatible with both single-GPU and multi-GPU Ulysses SP (`ProcessGroup` + `ctx.no_graph`)
+    ///   and both trunks (`transformer` and `transformer_ref`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_ref2va(
+        &mut self,
+        plan: &mut Ref2VaPackedPlan,
+        mut clips: Option<&mut ClipRows>,
+        schedule: &H3DualSchedule,
+        prompt_embeds_bf16: &[u8],
+        quant_policy: QuantPolicy,
+        attn_policy: AttentionPolicy,
+        cb: &mut dyn RunCallbacks,
+    ) -> strassen::Result<Ref2VaDenoiseOutput> {
+        let cfg = self.weights.config.clone();
+        let h = cfg.hidden_size as usize;
+        let v_dim = cfg.video_patch_dim() as usize;
+        let a_dim = cfg.audio_in_channels as usize;
+        let t_dim = cfg.text_dim as usize;
+        let f_dim = cfg.freq_dim as usize;
+        let te_dim = cfg.time_embed_dim as usize;
+        let rotary_dim = cfg.rotary_dim();
+
+        if plan.video_patch_dim != v_dim {
+            return Err(strassen::Error::Config(format!(
+                "plan video_patch_dim ({}) != model video_patch_dim ({v_dim})",
+                plan.video_patch_dim
+            )));
+        }
+        if plan.audio_in_channels != a_dim {
+            return Err(strassen::Error::Config(format!(
+                "plan audio_in_channels ({}) != model audio_in_channels ({a_dim})",
+                plan.audio_in_channels
+            )));
+        }
+
+        let num_steps = schedule.num_evaluations();
+        if plan.row_timestep_plan.is_empty() {
+            plan.build_timestep_plan(schedule)
+                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+        }
+        if plan.row_timestep_plan.len() < num_steps {
+            return Err(strassen::Error::Config(format!(
+                "plan row_timestep_plan len ({}) < schedule evaluations ({num_steps})",
+                plan.row_timestep_plan.len()
+            )));
+        }
+
+        let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.scratch_bytes)?
+            .with_quant_policy(quant_policy)
+            .with_attn_policy(attn_policy)
+            .with_cancel(cb.cancel_token());
+        if let Some(ref pg) = self.dist {
+            ctx = ctx.with_dist(Arc::clone(pg));
+        }
+
+        let world_size = ctx.world_size();
+        let rank = ctx.rank();
+        let heads = cfg.num_attention_heads as usize;
+        let hd = cfg.attention_head_dim as usize;
+
+        // Refine text embeddings ONCE per request (`context_embedder -> refiner_blocks`;
+        // `refiner_final_norm` is applied per-step onto active text runs).
+        let text_tokens = plan.text_indices.len();
+        let expected_prompt_bytes = text_tokens * t_dim * 2;
+        if prompt_embeds_bf16.len() != expected_prompt_bytes {
+            return Err(strassen::Error::Config(format!(
+                "prompt_embeds_bf16 bytes ({}) != expected ({expected_prompt_bytes})",
+                prompt_embeds_bf16.len()
+            )));
+        }
+        let refined_text_full = if text_tokens > 0 {
+            #[cfg(feature = "cuda")]
+            let _pin = self.weights.pinned.acquire_pin(&ctx)?;
+            let prompt_t = ctx.from_host_bf16(prompt_embeds_bf16, [text_tokens, t_dim])?;
+            let mut rt = ctx.alloc_persistent([text_tokens, h], DType::Bf16)?;
+            self.weights
+                .pinned
+                .context_embedder
+                .forward_into(&ctx, &prompt_t, &mut rt)?;
+            for rb in &self.weights.pinned.refiner_blocks {
+                rb.forward(&ctx, &mut rt)?;
+            }
+            Some(rt)
+        } else {
+            None
+        };
+
+        // Persistent 4-slot timestep buffers (max 4 unique slots: t_v, t_a, max(t_v, 0.999), 1.0).
+        let temb_silu_backing =
+            ctx.from_host_bf16(&vec![0u8; 4 * te_dim * 2], [4, te_dim])?;
+        let norm_out_mod_backing = ctx.alloc_persistent([4, 2 * h], DType::Bf16)?;
+
+        // Build stage-0 sharded layout, RoPE, RunMaps, persistent packed_hidden & Ulysses buffers.
+        let mut stage = build_ref2va_stage(
+            &ctx,
+            &self.engine,
+            plan,
+            &cfg,
+            self.chunk_tokens,
+            world_size,
+            rank,
+            h,
+            heads,
+            hd,
+            rotary_dim,
+        )?;
+
+        let mut cond_video = upload_runs_bf16(
+            &ctx,
+            plan.condition_video_slice(),
+            &stage.cond_video_runs,
+            stage.cond_video_len,
+            v_dim,
+        )?;
+        let mut target_video = upload_runs_bf16(
+            &ctx,
+            plan.target_video_slice(),
+            &stage.target_video_runs,
+            stage.target_video_len,
+            v_dim,
+        )?;
+        let mut cond_audio = upload_runs_bf16(
+            &ctx,
+            plan.condition_audio_slice(),
+            &stage.cond_audio_runs,
+            stage.cond_audio_len,
+            a_dim,
+        )?;
+        let mut target_audio = upload_runs_bf16(
+            &ctx,
+            plan.target_audio_slice(),
+            &stage.target_audio_runs,
+            stage.target_audio_len,
+            a_dim,
+        )?;
+
+        let mut step_graph = StepGraph::new(self.use_graphs);
+        let mut graph_rebuilds = 0usize;
+        let mut per_step_ms = Vec::with_capacity(num_steps);
+        let mut seq_len_per_step = Vec::with_capacity(num_steps);
+        let mut unique_slots_per_step = Vec::with_capacity(num_steps);
+
+        for step_idx in 0..num_steps {
+            ctx.check_cancelled()?;
+
+            // Mid-loop `ClipRows::release()` hook before the first sparse step (`step == sol_dense_steps`):
+            // drops remaining public video-ref rows and rebuilds `StepGraph` / `RopeTable` cleanly!
+            if step_idx == schedule.sol_dense_steps
+                && clips.as_ref().is_some_and(|c| c.releases())
+            {
+                let dropped = clips
+                    .as_mut()
+                    .unwrap()
+                    .release(plan)
+                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                if dropped > 0 {
+                    let prev_target_v_runs = stage.target_video_runs.clone();
+                    let prev_target_a_runs = stage.target_audio_runs.clone();
+                    stage = build_ref2va_stage(
+                        &ctx,
+                        &self.engine,
+                        plan,
+                        &cfg,
+                        self.chunk_tokens,
+                        world_size,
+                        rank,
+                        h,
+                        heads,
+                        hd,
+                        rotary_dim,
+                    )?;
+                    // Re-upload updated condition streams (dropped public video-ref rows are gone).
+                    cond_video = upload_runs_bf16(
+                        &ctx,
+                        plan.condition_video_slice(),
+                        &stage.cond_video_runs,
+                        stage.cond_video_len,
+                        v_dim,
+                    )?;
+                    cond_audio = upload_runs_bf16(
+                        &ctx,
+                        plan.condition_audio_slice(),
+                        &stage.cond_audio_runs,
+                        stage.cond_audio_len,
+                        a_dim,
+                    )?;
+                    // Preserve already-evolved target video & audio latents on device whenever
+                    // this rank's target slice is unchanged (always true on single-GPU!).
+                    let same_tv = same_modality_coverage(&prev_target_v_runs, &stage.target_video_runs);
+                    let same_ta = same_modality_coverage(&prev_target_a_runs, &stage.target_audio_runs);
+                    if !same_tv || !same_ta {
+                        if world_size > 1 && self.engine.is_cuda() {
+                            return Err(strassen::Error::Unsupported(
+                                "ClipRows::release() shifted target rows across live multi-GPU Ulysses ranks; release before dense steps or run single-GPU".into(),
+                            ));
+                        }
+                        target_video = upload_runs_bf16(
+                            &ctx,
+                            plan.target_video_slice(),
+                            &stage.target_video_runs,
+                            stage.target_video_len,
+                            v_dim,
+                        )?;
+                        target_audio = upload_runs_bf16(
+                            &ctx,
+                            plan.target_audio_slice(),
+                            &stage.target_audio_runs,
+                            stage.target_audio_len,
+                            a_dim,
+                        )?;
+                    }
+                    step_graph = StepGraph::new(self.use_graphs);
+                    graph_rebuilds += 1;
+                }
+            }
+
+            let step_t0 = Instant::now();
+            ctx.begin_step();
+
+            let t_video = schedule.video.timesteps[step_idx];
+            let t_audio = schedule.audio.timesteps[step_idx];
+            let step_plan = &plan.row_timestep_plan[step_idx];
+            let num_slots = step_plan.unique_timesteps.len();
+            if num_slots == 0 || num_slots > 4 {
+                return Err(strassen::Error::Schedule(format!(
+                    "expected 1..=4 unique timesteps per step, got {num_slots}"
+                )));
+            }
+            seq_len_per_step.push(plan.total_tokens());
+            unique_slots_per_step.push(num_slots);
+
+            let segments = build_step_segments(
+                step_plan,
+                &plan.token_tags,
+                stage.s_start,
+                stage.s_len,
+            );
+            let gh = geometry_hash(&[
+                plan.total_tokens(),
+                stage.s_len,
+                h,
+                stage.eff_chunk,
+                world_size,
+                num_slots,
+                segments.len(),
+            ]);
+
+            let mut temb_silu = temb_silu_backing.narrow(0, 0, num_slots)?;
+            let mut norm_out_mod = norm_out_mod_backing.narrow(0, 0, num_slots)?;
+
+            // 1-2. Timestep MLP (`silu(time_embedder(t))` over sorted unique timesteps) +
+            //      pack text, locked cond video/audio, and live target video/audio into `packed_hidden`.
+            {
+                #[cfg(feature = "cuda")]
+                let _pin = self.weights.pinned.acquire_pin(&ctx)?;
+
+                if let (Some(tl1), Some(tl2)) = (
+                    &self.weights.pinned.time_linear_1,
+                    &self.weights.pinned.time_linear_2,
+                ) {
+                    let mut sin_bf16 = Vec::with_capacity(num_slots * f_dim * 2);
+                    for &tv in &step_plan.unique_timesteps {
+                        for v in timestep_sinusoidal_f32(tv, f_dim) {
+                            sin_bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                        }
+                    }
+                    let t_sin = ctx.from_host_bf16(&sin_bf16, [num_slots, f_dim])?;
+                    ctx.scope(|s| {
+                        let h1 = silu(s, &tl1.forward(s, &t_sin)?)?;
+                        let act = silu(s, &tl2.forward(s, &h1)?)?;
+                        copy_into(s, &act, &mut temb_silu)
+                    })?;
+                }
+
+                if stage.s_len > 0 {
+                    if let Some(ref rt_full) = refined_text_full {
+                        for run in &stage.text_runs {
+                            ctx.scope(|s| {
+                                let src = rt_full.narrow(0, run.modality_offset, run.len)?;
+                                let normed = self.weights.pinned.refiner_final_norm.forward(s, &src)?;
+                                let mut dst =
+                                    stage.packed_hidden.narrow(0, run.local_packed_offset, run.len)?;
+                                copy_into(s, &normed, &mut dst)
+                            })?;
+                        }
+                    }
+                    if let Some(ref cl) = cond_video {
+                        for run in &stage.cond_video_runs {
+                            let src = cl.narrow(0, run.rank_buf_offset, run.len)?;
+                            let mut dst =
+                                stage.packed_hidden.narrow(0, run.local_packed_offset, run.len)?;
+                            self.weights.pinned.proj_in.forward_into(&ctx, &src, &mut dst)?;
+                        }
+                    }
+                    if let Some(ref vl) = target_video {
+                        for run in &stage.target_video_runs {
+                            let src = vl.narrow(0, run.rank_buf_offset, run.len)?;
+                            let mut dst =
+                                stage.packed_hidden.narrow(0, run.local_packed_offset, run.len)?;
+                            self.weights.pinned.proj_in.forward_into(&ctx, &src, &mut dst)?;
+                        }
+                    }
+                    if let Some(ref ca) = cond_audio {
+                        for run in &stage.cond_audio_runs {
+                            let src = ca.narrow(0, run.rank_buf_offset, run.len)?;
+                            let mut dst =
+                                stage.packed_hidden.narrow(0, run.local_packed_offset, run.len)?;
+                            self.weights
+                                .pinned
+                                .audio_proj_in
+                                .forward_into(&ctx, &src, &mut dst)?;
+                        }
+                    }
+                    if let Some(ref al) = target_audio {
+                        for run in &stage.target_audio_runs {
+                            let src = al.narrow(0, run.rank_buf_offset, run.len)?;
+                            let mut dst =
+                                stage.packed_hidden.narrow(0, run.local_packed_offset, run.len)?;
+                            self.weights
+                                .pinned
+                                .audio_proj_in
+                                .forward_into(&ctx, &src, &mut dst)?;
+                        }
+                    }
+                }
+            }
+
+            // 3. Execute all 50 main DiT blocks via StreamedBlocks + StepGraph + StepCtx::chunked!
+            let mut active_hidden = stage.packed_hidden.narrow(0, 0, stage.s_len)?;
+            let global_seq = plan.total_tokens();
+            self.weights.blocks.for_each_with_geometry(
+                &mut ctx,
+                gh,
+                Some(&mut step_graph),
+                |c, idx, blk| {
+                    blk.forward(
+                        c,
+                        idx,
+                        step_idx,
+                        num_steps,
+                        global_seq,
+                        &mut active_hidden,
+                        &temb_silu,
+                        &stage.rope_local,
+                        &segments,
+                        stage.eff_chunk,
+                        stage.ulysses_bufs.as_ref(),
+                    )
+                },
+            )?;
+
+            // 4. Hard-locked final `norm_out` + `proj_out` / `audio_proj_out` + Euler step:
+            //    ONLY target video and target audio rows are updated; ALL condition rows stay frozen!
+            {
+                #[cfg(feature = "cuda")]
+                let _pin = self.weights.pinned.acquire_pin(&ctx)?;
+
+                if let Some(ref nol) = self.weights.pinned.norm_out_linear {
+                    nol.forward_into(&ctx, &temb_silu, &mut norm_out_mod)?;
+                }
+                let v_dt = (1.0 - schedule.video.sigmas[step_idx + 1] / schedule.video.sigmas[step_idx])
+                    * (1.0 - t_video);
+                let a_dt = (1.0 - schedule.audio.sigmas[step_idx + 1] / schedule.audio.sigmas[step_idx])
+                    * (1.0 - t_audio);
+
+                let v_slot = step_plan.slot_for(t_video).ok_or_else(|| {
+                    strassen::Error::Schedule(format!(
+                        "t_video ({t_video}) missing from step {step_idx} unique_timesteps"
+                    ))
+                })?;
+                let a_slot = step_plan.slot_for(t_audio).ok_or_else(|| {
+                    strassen::Error::Schedule(format!(
+                        "t_audio ({t_audio}) missing from step {step_idx} unique_timesteps"
+                    ))
+                })?;
+
+                if let Some(ref mut vl) = target_video {
+                    let v_mod = norm_out_mod.narrow(0, v_slot, 1)?.squeeze(0)?;
+                    let (v_sh, v_sc) = (v_mod.narrow(0, 0, h)?, v_mod.narrow(0, h, h)?);
+                    for run in &stage.target_video_runs {
+                        let v_hid =
+                            stage.packed_hidden.narrow(0, run.local_packed_offset, run.len)?;
+                        let vl_run = vl.narrow(0, run.rank_buf_offset, run.len)?;
+                        ctx.chunked(run.len, stage.eff_chunk, |cs, range| {
+                            let len = range.end - range.start;
+                            let h_sub = v_hid.narrow(0, range.start, len)?;
+                            let normed = if self.weights.pinned.norm_out_linear.is_some() {
+                                self.weights
+                                    .pinned
+                                    .norm_out_norm
+                                    .forward_adaln(cs, &h_sub, &v_sh, &v_sc)?
+                            } else {
+                                self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
+                            };
+                            let pred = self.weights.pinned.proj_out.forward(cs, &normed)?;
+                            let mut vl_sub = vl_run.narrow(0, range.start, len)?;
+                            euler_step_in_place(cs, &mut vl_sub, &pred, v_dt)
+                        })?;
+                    }
+                }
+
+                if let Some(ref mut al) = target_audio {
+                    let a_mod = norm_out_mod.narrow(0, a_slot, 1)?.squeeze(0)?;
+                    let (a_sh, a_sc) = (a_mod.narrow(0, 0, h)?, a_mod.narrow(0, h, h)?);
+                    for run in &stage.target_audio_runs {
+                        let a_hid =
+                            stage.packed_hidden.narrow(0, run.local_packed_offset, run.len)?;
+                        let al_run = al.narrow(0, run.rank_buf_offset, run.len)?;
+                        ctx.chunked(run.len, stage.eff_chunk, |cs, range| {
+                            let len = range.end - range.start;
+                            let h_sub = a_hid.narrow(0, range.start, len)?;
+                            let normed = if self.weights.pinned.norm_out_linear.is_some() {
+                                self.weights
+                                    .pinned
+                                    .norm_out_norm
+                                    .forward_adaln(cs, &h_sub, &a_sh, &a_sc)?
+                            } else {
+                                self.weights.pinned.norm_out_norm.forward(cs, &h_sub)?
+                            };
+                            let pred = self.weights.pinned.audio_proj_out.forward(cs, &normed)?;
+                            let mut al_sub = al_run.narrow(0, range.start, len)?;
+                            euler_step_in_place(cs, &mut al_sub, &pred, a_dt)
+                        })?;
+                    }
+                }
+            }
+
+            self.engine.sync_compute()?;
+            if ctx.scratch().cursor() != 0 {
+                return Err(strassen::Error::Schedule(format!(
+                    "MiniMax-H3 Ref2VA scratch arena leaked {} bytes at end of step {step_idx}",
+                    ctx.scratch().cursor()
+                )));
+            }
+            per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
+            cb.on_progress(step_idx, num_steps, f64::from(schedule.video.sigmas[step_idx]));
+        }
+
+        let empty_v = || ctx.from_host_bf16(&[], [0, v_dim]);
+        let empty_a = || ctx.from_host_bf16(&[], [0, a_dim]);
+
+        Ok(Ref2VaDenoiseOutput {
+            target_video: match target_video {
+                Some(t) => t,
+                None => empty_v()?,
+            },
+            target_audio: match target_audio {
+                Some(t) => t,
+                None => empty_a()?,
+            },
+            condition_video: match cond_video {
+                Some(t) => t,
+                None => empty_v()?,
+            },
+            condition_audio: match cond_audio {
+                Some(t) => t,
+                None => empty_a()?,
+            },
+            per_step_ms,
+            telemetry: ctx.telemetry(),
+            eff_chunk: stage.eff_chunk,
+            seq_len_per_step,
+            unique_slots_per_step,
+            graph_rebuilds,
+        })
+    }
+}
+
+/// Output of [`MinimaxH3Pipeline::denoise_ref2va`].
+pub struct Ref2VaDenoiseOutput {
+    /// Denoised target video rows owned by this rank (`[target_video_rows, video_patch_dim]`).
+    pub target_video: Tensor,
+    /// Denoised target audio rows owned by this rank (`[target_audio_rows, audio_in_channels]`).
+    pub target_audio: Tensor,
+    /// Hard-locked visual condition rows owned by this rank (bit-exact unchanged).
+    pub condition_video: Tensor,
+    /// Hard-locked clean audio condition rows owned by this rank (bit-exact unchanged).
+    pub condition_audio: Tensor,
+    pub per_step_ms: Vec<f64>,
+    pub telemetry: strassen::ctx::StepTelemetry,
+    pub eff_chunk: usize,
+    /// Global sequence length executed on each step (contracts when `ClipRows::release()` fires).
+    pub seq_len_per_step: Vec<usize>,
+    /// Number of deduplicated unique timestep slots (`1..=4`) executed on each step.
+    pub unique_slots_per_step: Vec<usize>,
+    /// Number of `StepGraph` rebuilds triggered by mid-loop `ClipRows::release()`.
+    pub graph_rebuilds: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PackedRun {
+    /// Offset in the global modality stream (e.g., `0..num_condition_video_rows`).
+    modality_offset: usize,
+    /// Offset in this rank's local compacted stream tensor (`0..rank_owned_len`).
+    rank_buf_offset: usize,
+    /// Offset in this rank's local `packed_hidden[0..s_len]`.
+    local_packed_offset: usize,
+    len: usize,
+}
+
+fn build_local_runs(indices: &[usize], s_start: usize, s_end: usize) -> (Vec<PackedRun>, usize) {
+    let mut runs: Vec<PackedRun> = Vec::new();
+    let mut rank_cursor = 0usize;
+    for (mod_idx, &global_pos) in indices.iter().enumerate() {
+        if global_pos < s_start || global_pos >= s_end {
+            continue;
+        }
+        let local_pos = global_pos - s_start;
+        if let Some(last) = runs.last_mut()
+            && last.modality_offset + last.len == mod_idx
+            && last.local_packed_offset + last.len == local_pos
+        {
+            last.len += 1;
+        } else {
+            runs.push(PackedRun {
+                modality_offset: mod_idx,
+                rank_buf_offset: rank_cursor,
+                local_packed_offset: local_pos,
+                len: 1,
+            });
+        }
+        rank_cursor += 1;
+    }
+    (runs, rank_cursor)
+}
+
+fn same_modality_coverage(a: &[PackedRun], b: &[PackedRun]) -> bool {
+    let total_a: usize = a.iter().map(|r| r.len).sum();
+    let total_b: usize = b.iter().map(|r| r.len).sum();
+    if total_a != total_b {
+        return false;
+    }
+    if total_a == 0 {
+        return true;
+    }
+    // Verify identical global modality offsets covered in identical order.
+    let mut flat_a = Vec::with_capacity(total_a);
+    for r in a {
+        flat_a.extend(r.modality_offset..r.modality_offset + r.len);
+    }
+    let mut flat_b = Vec::with_capacity(total_b);
+    for r in b {
+        flat_b.extend(r.modality_offset..r.modality_offset + r.len);
+    }
+    flat_a == flat_b
+}
+
+fn build_step_segments(
+    step_plan: &StepTimestepPlan,
+    token_tags: &[u8],
+    s_start: usize,
+    s_len: usize,
+) -> Vec<PackedSegment> {
+    let mut segs: Vec<PackedSegment> = Vec::new();
+    for r in 0..s_len {
+        let g = s_start + r;
+        let t_slot = step_plan.timestep_indices[g];
+        let tag = token_tags[g];
+        if let Some(last) = segs.last_mut()
+            && last.t_slot == t_slot
+            && last.tag == tag
+        {
+            last.len += 1;
+        } else {
+            segs.push(PackedSegment {
+                start: r,
+                len: 1,
+                t_slot,
+                tag,
+            });
+        }
+    }
+    segs
+}
+
+fn upload_runs_bf16(
+    ctx: &StepCtx,
+    stream_f32: &[f32],
+    runs: &[PackedRun],
+    total_rows: usize,
+    row_width: usize,
+) -> strassen::Result<Option<Tensor>> {
+    if total_rows == 0 {
+        return Ok(None);
+    }
+    let mut raw = Vec::with_capacity(total_rows * row_width * 2);
+    for run in runs {
+        let src_start = run.modality_offset * row_width;
+        let src_end = (run.modality_offset + run.len) * row_width;
+        raw.extend_from_slice(&f32_slice_to_bf16_bytes(&stream_f32[src_start..src_end]));
+    }
+    Ok(Some(ctx.from_host_bf16(&raw, [total_rows, row_width])?))
+}
+
+struct Ref2VaStage {
+    s_start: usize,
+    s_len: usize,
+    eff_chunk: usize,
+    rope_local: RopeTable,
+    packed_hidden: Tensor,
+    ulysses_bufs: Option<UlyssesAttnBuffers>,
+    text_runs: Vec<PackedRun>,
+    cond_video_runs: Vec<PackedRun>,
+    cond_video_len: usize,
+    target_video_runs: Vec<PackedRun>,
+    target_video_len: usize,
+    cond_audio_runs: Vec<PackedRun>,
+    cond_audio_len: usize,
+    target_audio_runs: Vec<PackedRun>,
+    target_audio_len: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ref2va_stage(
+    ctx: &StepCtx,
+    engine: &Engine,
+    plan: &Ref2VaPackedPlan,
+    cfg: &MinimaxH3Config,
+    chunk_tokens: Option<usize>,
+    world_size: usize,
+    rank: usize,
+    h: usize,
+    heads: usize,
+    hd: usize,
+    rotary_dim: usize,
+) -> strassen::Result<Ref2VaStage> {
+    let total_tokens = plan.total_tokens();
+    let uplan = UlyssesPlan::new(world_size, total_tokens, heads, hd)?;
+    let s_start = uplan.seq_offset(rank);
+    let s_len = uplan.seq_count(rank);
+    let s_end = s_start + s_len;
+
+    let eff_chunk = chunk_tokens
+        .or_else(|| {
+            MinimaxH3Model::recommended_chunk_tokens(
+                Some(engine.vram_budget_bytes()),
+                total_tokens,
+            )
+        })
+        .unwrap_or(s_len)
+        .clamp(1, s_len.max(1));
+
+    let (cos_vec, sin_vec) =
+        build_h3_rope_tables(&plan.position_ids, cfg.rope_freq_dim, cfg.rope_theta);
+    let cos_full = ctx.from_host_f32(&cos_vec, [total_tokens, rotary_dim / 2])?;
+    let sin_full = ctx.from_host_f32(&sin_vec, [total_tokens, rotary_dim / 2])?;
+    let rope_local = RopeTable::from_cos_sin(
+        ctx.shard_sequence(&cos_full)?,
+        ctx.shard_sequence(&sin_full)?,
+        rotary_dim,
+        RopeLayout::SplitHalf,
+    )?;
+
+    let packed_hidden = ctx.alloc_persistent([s_len.max(1), h], DType::Bf16)?;
+    let ulysses_bufs = if world_size > 1 && engine.is_cuda() && s_len > 0 {
+        Some(UlyssesAttnBuffers {
+            q: ctx.alloc_persistent([1, s_len, heads, hd], DType::Bf16)?,
+            k: ctx.alloc_persistent([1, s_len, heads, hd], DType::Bf16)?,
+            v: ctx.alloc_persistent([1, s_len, heads, hd], DType::Bf16)?,
+            out: ctx.alloc_persistent([1, s_len, heads, hd], DType::Bf16)?,
+        })
+    } else {
+        None
+    };
+
+    let (text_runs, _) = build_local_runs(&plan.text_indices, s_start, s_end);
+    let (cond_video_runs, cond_video_len) = build_local_runs(
+        &plan.video_indices[..plan.num_condition_video_rows],
+        s_start,
+        s_end,
+    );
+    let (target_video_runs, target_video_len) = build_local_runs(
+        &plan.video_indices[plan.num_condition_video_rows..],
+        s_start,
+        s_end,
+    );
+    let (cond_audio_runs, cond_audio_len) = build_local_runs(
+        &plan.audio_indices[..plan.num_condition_audio_rows],
+        s_start,
+        s_end,
+    );
+    let (target_audio_runs, target_audio_len) = build_local_runs(
+        &plan.audio_indices[plan.num_condition_audio_rows..],
+        s_start,
+        s_end,
+    );
+
+    Ok(Ref2VaStage {
+        s_start,
+        s_len,
+        eff_chunk,
+        rope_local,
+        packed_hidden,
+        ulysses_bufs,
+        text_runs,
+        cond_video_runs,
+        cond_video_len,
+        target_video_runs,
+        target_video_len,
+        cond_audio_runs,
+        cond_audio_len,
+        target_audio_runs,
+        target_audio_len,
+    })
 }
 
 impl Pipeline for MinimaxH3Pipeline {
@@ -2073,5 +2788,221 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(true));
         let mut cb_cancel = NoopCallbacks::with_cancel(cancel);
         assert!(p_full.generate(&req, &mut cb_cancel).is_err());
+    }
+
+    #[test]
+    fn cpu_e2e_ref2va_four_slot_hard_locked_and_clip_release_mid_loop() {
+        use crate::ref2va::{
+            AnchorLatentInput, DeterministicNormalRng, GuideLatentInput, RefLayoutEntry,
+            VisualConditionLatent, pack_ref2va_noised_latents,
+        };
+        use crate::H3_PATCH_SIZE;
+
+        let mut cfg = mini_h3_config();
+        cfg.variant = MinimaxH3Variant::Ref2va;
+        let engine = Engine::cpu(SmArch::Sm89);
+
+        // Build a rich Ref2VA layout combining:
+        // - 4 text tokens (2 text tag=1 + 2 vision tag=0)
+        // - 1 image ref (4x4 lat -> 4 rows)
+        // - 1 public video ref (7 latent frames, 4x4 lat -> 28 video rows + 8 audio rows)
+        // - 1 standalone audio ref (4 audio rows)
+        // - 1 guide plate (2 latent frames -> 8 video rows + 4 audio rows, unprotected before target)
+        // - 1 first-frame keyframe anchor (4 video rows)
+        // Target: 64x64, 22 frames (7 latent frames -> 28 target video rows, 74 target audio rows).
+        let text_tags = vec![1, 1, 0, 0];
+        let refs = vec![
+            RefLayoutEntry::image(4, 4),
+            RefLayoutEntry::video(7, 4, 4, 8),
+            RefLayoutEntry::audio(4),
+        ];
+        let mut plan = Ref2VaPackedPlan::build(
+            &text_tags,
+            &refs,
+            64,
+            64,
+            22,
+            H3_PATCH_SIZE,
+            cfg.video_patch_dim() as usize,
+            cfg.audio_in_channels as usize,
+        )
+        .unwrap();
+
+        let img_cond = vec![0.4_f32; 2 * 4 * 4];
+        let vid_cond = vec![-0.3_f32; 2 * 7 * 4 * 4];
+        let vid_aud = vec![0.2_f32; 8 * 4];
+        let sa_aud = vec![-0.5_f32; 4 * 4];
+        let guide_vid = vec![0.6_f32; 2 * 2 * 4 * 4];
+        let guide_aud = vec![0.15_f32; 4 * 4];
+        let anchor_vid = vec![0.8_f32; 2 * 4 * 4];
+
+        let mut rng = DeterministicNormalRng::new(999);
+        let (guide_rows, anchor_rows) = pack_ref2va_noised_latents(
+            &mut plan,
+            &mut rng,
+            &[
+                VisualConditionLatent {
+                    shape: [1, 2, 1, 4, 4],
+                    data: &img_cond,
+                },
+                VisualConditionLatent {
+                    shape: [1, 2, 7, 4, 4],
+                    data: &vid_cond,
+                },
+            ],
+            &[&vid_aud, &sa_aud],
+            Some(GuideLatentInput {
+                video: VisualConditionLatent {
+                    shape: [1, 2, 2, 4, 4],
+                    data: &guide_vid,
+                },
+                audio_rows: Some(&guide_aud),
+            }),
+            &[AnchorLatentInput {
+                video: VisualConditionLatent {
+                    shape: [1, 2, 1, 4, 4],
+                    data: &anchor_vid,
+                },
+                anchor: KeyframeAnchor::First,
+            }],
+            2,
+        )
+        .unwrap();
+
+        // 4 steps with `sol_dense_steps = 2` so steps 0..2 run dense with thinned public video ref,
+        // and right before step 2 `ClipRows::release()` drops the remaining public video-ref rows!
+        let mut schedule = H3DualSchedule::build(4, false).unwrap();
+        schedule.sol_dense_steps = 2;
+        plan.build_timestep_plan(&schedule).unwrap();
+
+        let mut clips = ClipRows::new(&plan, &refs, guide_rows + anchor_rows).unwrap();
+        let dropped_thin = clips.thin(&mut plan).unwrap();
+        assert_eq!(dropped_thin, 12); // 3 odd frames * 4 rows
+        assert!(clips.releases());
+
+        // Move guide rows out of protected_prefix right before target video.
+        let moved_guide = plan.unprotect_guide(anchor_rows, guide_rows).unwrap();
+        assert_eq!(moved_guide, guide_rows);
+
+        let tokens_before_release = plan.total_tokens();
+        let initial_target_video = plan.target_video_slice().to_vec();
+        let initial_target_audio = plan.target_audio_slice().to_vec();
+        let initial_cond_audio_bf16 = f32_slice_to_bf16_bytes(plan.condition_audio_slice());
+
+        let prompt_embeds =
+            deterministic_bf16_vec(42, plan.text_indices.len() * cfg.text_dim as usize, 0.25);
+
+        let mut pipe =
+            MinimaxH3Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 77, true)
+                .unwrap()
+                .with_scratch_bytes(8 * 1024 * 1024);
+
+        let mut cb = NoopCallbacks::new();
+        let out = pipe
+            .denoise_ref2va(
+                &mut plan,
+                Some(&mut clips),
+                &schedule,
+                &prompt_embeds,
+                QuantPolicy::auto(),
+                AttentionPolicy::auto(),
+                &mut cb,
+            )
+            .unwrap();
+
+        // 1. Mid-loop `ClipRows::release()` contracted sequence cleanly at `step == sol_dense_steps (2)`
+        //    and rebuilt `StepGraph` exactly once!
+        assert!(!clips.releases());
+        assert_eq!(out.graph_rebuilds, 1);
+        assert_eq!(out.seq_len_per_step.len(), 4);
+        assert_eq!(out.seq_len_per_step[0], tokens_before_release);
+        assert_eq!(out.seq_len_per_step[1], tokens_before_release);
+        assert_eq!(out.seq_len_per_step[2], tokens_before_release - 16); // 4 remaining even frames * 4 rows
+        assert_eq!(out.seq_len_per_step[3], tokens_before_release - 16);
+
+        // 2. Step 0 had 3 unique timesteps (t_v==t_a==0.0, 0.999, 1.0); steps 1..3 had all 4 unique slots!
+        assert_eq!(out.unique_slots_per_step, vec![3, 4, 4, 4]);
+
+        let ctx_read = StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
+        let final_tv = out.target_video.to_host_f32(&ctx_read).unwrap();
+        let final_ta = out.target_audio.to_host_f32(&ctx_read).unwrap();
+        let final_cv_bytes = out.condition_video.to_host_bytes(&ctx_read).unwrap();
+        let final_ca_bytes = out.condition_audio.to_host_bytes(&ctx_read).unwrap();
+
+        assert!(final_tv.iter().all(|v| v.is_finite()));
+        assert!(final_ta.iter().all(|v| v.is_finite()));
+
+        // 3. Target video & target audio evolved meaningfully away from initial noise!
+        let v_diff: f32 = final_tv
+            .iter()
+            .zip(initial_target_video.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        let a_diff: f32 = final_ta
+            .iter()
+            .zip(initial_target_audio.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(v_diff > 1e-3, "target video must evolve, diff={v_diff}");
+        assert!(a_diff > 1e-3, "target audio must evolve, diff={a_diff}");
+
+        // 4. Visual & audio condition rows stayed BIT-EXACT LOCKED (identical BF16 bytes)!
+        let expected_cond_video_bf16 = f32_slice_to_bf16_bytes(plan.condition_video_slice());
+        assert_eq!(
+            final_cv_bytes, expected_cond_video_bf16,
+            "visual condition rows must stay bit-exact locked"
+        );
+        assert_eq!(
+            final_ca_bytes, initial_cond_audio_bf16,
+            "audio condition rows must stay bit-exact locked"
+        );
+
+        // 5. Simulated 2-rank Ulysses SP on the `transformer` (FL2VA) trunk exercises sharded
+        //    4-slot Ref2VA/plate/continuation execution cleanly across ranks!
+        let mut cfg_fl2va = cfg.clone();
+        cfg_fl2va.variant = MinimaxH3Variant::Fl2va;
+        for rank in 0..2 {
+            let pg = ProcessGroup::simulated_cpu(2, rank).unwrap();
+            let mut p_rank = MinimaxH3Pipeline::synthetic(
+                Arc::clone(&engine),
+                cfg_fl2va.clone(),
+                QuantLane::Bf16,
+                77,
+                false,
+            )
+            .unwrap()
+            .with_dist(pg)
+            .with_scratch_bytes(8 * 1024 * 1024);
+            let mut plan_rank = plan.clone();
+            let mut cb_r = NoopCallbacks::new();
+            let out_r = p_rank
+                .denoise_ref2va(
+                    &mut plan_rank,
+                    None,
+                    &schedule,
+                    &prompt_embeds,
+                    QuantPolicy::auto(),
+                    AttentionPolicy::auto(),
+                    &mut cb_r,
+                )
+                .unwrap();
+            assert_eq!(out_r.unique_slots_per_step, vec![3, 4, 4, 4]);
+            assert!(
+                out_r
+                    .target_video
+                    .to_host_f32(&ctx_read)
+                    .unwrap()
+                    .iter()
+                    .all(|v| v.is_finite())
+            );
+            assert!(
+                out_r
+                    .target_audio
+                    .to_host_f32(&ctx_read)
+                    .unwrap()
+                    .iter()
+                    .all(|v| v.is_finite())
+            );
+        }
     }
 }
