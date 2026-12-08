@@ -130,7 +130,7 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: nvidia/cuda:13.2.0-devel-ubuntu24.04
-    timeout-minutes: 90
+    timeout-minutes: 180
     env:
       CARGO_TERM_COLOR: always
       CARGO_BUILD_JOBS: '4'
@@ -147,6 +147,7 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             cmake \
             ninja-build \
+            ccache \
             git \
             curl \
             ca-certificates \
@@ -176,24 +177,87 @@ jobs:
         with:
           key: strassen-llama-linux-x86_64
 
+      - name: Restore/save prebuilt patched llama.cpp CUDA libraries
+        id: llama-prebuilt-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            build-llama/build/bin
+            build-llama/llama.cpp/include
+            build-llama/llama.cpp/src
+            build-llama/llama.cpp/ggml/include
+            build-llama/llama.cpp/tools/mtmd
+          key: llama-b12466-cu132-${{ needs.plan.outputs.sm_arches }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}
+
+      - name: Restore ccache for llama.cpp CUDA compilation
+        if: ${{ steps.llama-prebuilt-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: build-llama-ccache
+          key: llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-
+            llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches }}-
+
       - name: Build patched llama.cpp CUDA shared libraries and cozy-llama
+        id: build-llama
         shell: bash
         env:
           SM_ARCHES: ${{ needs.plan.outputs.sm_arches }}
           TARGET: x86_64-unknown-linux-gnu
+          LLAMA_PREBUILT_HIT: ${{ steps.llama-prebuilt-cache.outputs.cache-hit }}
+          CCACHE_DIR: ${{ github.workspace }}/build-llama-ccache
+          CCACHE_MAXSIZE: 3G
+          CCACHE_COMPRESS: '1'
+          CCACHE_SLOPPINESS: time_macros
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: '1'
         run: |
           set -euo pipefail
           nvcc --version
+
+          # Use -real (SASS-only) for every SM except the last, which keeps SASS+PTX
+          # (e.g. 80-real;86-real;89-real;90-real;100-real;120). Avoids embedding and
+          # compressing 5 redundant virtual PTX stages per translation unit while keeping
+          # full native SASS across all target SMs and forward PTX on the top SM.
+          IFS=',' read -r -a sm_list <<< "$SM_ARCHES"
+          cuda_arch_list=()
+          last_idx=$(( ${#sm_list[@]} - 1 ))
+          for i in "${!sm_list[@]}"; do
+            sm="${sm_list[$i]}"
+            if [ "$i" -lt "$last_idx" ]; then
+              cuda_arch_list+=("${sm}-real")
+            else
+              cuda_arch_list+=("${sm}")
+            fi
+          done
+          CUDA_ARCHES="$(IFS=';'; echo "${cuda_arch_list[*]}")"
+          echo "Using CMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHES} (prebuilt_cache_hit=${LLAMA_PREBUILT_HIT:-false})"
+
+          skip_if_built="0"
+          if [ "${LLAMA_PREBUILT_HIT:-}" = "true" ]; then
+            skip_if_built="1"
+          else
+            mkdir -p "$CCACHE_DIR"
+            ccache --zero-stats
+          fi
 
           # 1. Build patched llama.cpp (b12466) with CUDA + libmtmd shared libraries.
           #    Set SOURCE_DATE_EPOCH=0 so llama.cpp defaults GGML_NATIVE=OFF (portable x86_64
           #    libggml-cpu.so instead of runner-specific -march=native / AVX-512).
           SOURCE_DATE_EPOCH=0 \
           BUILD_TOOLS=0 \
-          CMAKE_CUDA_ARCHITECTURES="${SM_ARCHES//,/;}" \
+          GGML_CUDA_FA_ALL_QUANTS=OFF \
+          USE_CCACHE=1 \
+          SKIP_IF_BUILT="$skip_if_built" \
+          CMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHES" \
           LLAMA_BUILD_ROOT="$PWD/build-llama" \
           JOBS=4 \
           bash ./crates/llm/scripts/build_llama_cuda.sh
+
+          if [ "$skip_if_built" != "1" ]; then
+            ccache --show-stats
+          fi
 
           LIB_DIR="$PWD/build-llama/build/bin"
           if [ ! -e "$LIB_DIR/libllama.so" ]; then
@@ -319,6 +383,14 @@ jobs:
           mkdir -p dist
           tar -C "$stage" -czf "dist/cozy-llama-bundle-$TARGET.tar.gz" .
           rm -rf "$stage"
+
+      - name: Save ccache for llama.cpp CUDA compilation
+        if: ${{ always() && steps.llama-prebuilt-cache.outputs.cache-hit != 'true' && steps.build-llama.outcome != 'skipped' }}
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: build-llama-ccache
+          key: llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload Linux CUDA cozy-llama bundle artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

@@ -9,9 +9,12 @@
 # Environment variables:
 #   LLAMA_BUILD_ROOT          Output parent dir (default: /w/cozy-llama-b12466)
 #   CMAKE_CUDA_ARCHITECTURES  CUDA SM target(s), e.g. 89 for RTX 4090, 86;89;90 (default: 89)
+#   GGML_CUDA_FA_ALL_QUANTS   Compile all FlashAttention KV quant combos (default: OFF; b12466 default)
 #   JOBS                      Parallel build jobs (default: nproc)
 #   BUILD_TOOLS               Set 1 to also build llama-cli & llama-server for A/B parity (default: 1)
 #   CLEAN_SRC                 Set 1 to reset an existing llama.cpp checkout before patching (default: 0)
+#   USE_CCACHE                Set 1 to use ccache as C/CXX/CUDA compiler launcher when installed (default: 0)
+#   SKIP_IF_BUILT             Set 1 to skip clone/CMake if required prebuilt libs + headers already exist (default: 0)
 
 set -euo pipefail
 
@@ -26,9 +29,52 @@ BUILD_ROOT="${1:-${LLAMA_BUILD_ROOT:-/w/cozy-llama-${LLAMA_TAG}}}"
 SRC_DIR="${BUILD_ROOT}/llama.cpp"
 BUILD_DIR="${BUILD_ROOT}/build"
 CUDA_ARCH="${CMAKE_CUDA_ARCHITECTURES:-89}"
+GGML_CUDA_FA_ALL_QUANTS="${GGML_CUDA_FA_ALL_QUANTS:-OFF}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 BUILD_TOOLS="${BUILD_TOOLS:-1}"
 CLEAN_SRC="${CLEAN_SRC:-0}"
+USE_CCACHE="${USE_CCACHE:-0}"
+SKIP_IF_BUILT="${SKIP_IF_BUILT:-0}"
+
+check_prebuilt_ready() {
+  local lib_dir="${BUILD_DIR}/bin"
+  local req_libs=(libllama.so libggml.so libggml-base.so libggml-cpu.so libggml-cuda.so)
+  local req_headers=(
+    "${SRC_DIR}/include/llama.h"
+    "${SRC_DIR}/ggml/include/ggml.h"
+    "${SRC_DIR}/tools/mtmd/mtmd.h"
+  )
+  local lib hdr
+  for lib in "${req_libs[@]}"; do
+    [[ -e "${lib_dir}/${lib}" ]] || return 1
+  done
+  if [[ ! -e "${lib_dir}/libmtmd.so" && ! -e "${lib_dir}/libmtmd.a" ]]; then
+    return 1
+  fi
+  for hdr in "${req_headers[@]}"; do
+    [[ -f "${hdr}" ]] || return 1
+  done
+  if [[ "${BUILD_TOOLS}" == "1" ]]; then
+    [[ -x "${lib_dir}/llama-cli" && -x "${lib_dir}/llama-server" ]] || return 1
+  fi
+  return 0
+}
+
+if [[ "${SKIP_IF_BUILT}" == "1" ]]; then
+  if check_prebuilt_ready; then
+    LIB_DIR="${BUILD_DIR}/bin"
+    if [[ -e "${LIB_DIR}/libmtmd.so" ]]; then
+      MTMD_LIB="${LIB_DIR}/libmtmd.so"
+    else
+      MTMD_LIB="${LIB_DIR}/libmtmd.a"
+    fi
+    echo "==> Prebuilt llama.cpp libraries and headers already present in ${BUILD_ROOT}; skipping clone/CMake build"
+    echo "    Shared libraries verified in: ${LIB_DIR}"
+    echo "    libmtmd verified at: ${MTMD_LIB}"
+    exit 0
+  fi
+  echo "==> SKIP_IF_BUILT=1 requested, but prebuilt outputs are incomplete; proceeding with full build"
+fi
 
 PATCHES=(
   "${PATCH_DIR}/0001-ggml-cuda-external-device-memory.patch"
@@ -45,6 +91,10 @@ done
 mkdir -p "${BUILD_ROOT}"
 
 if [[ ! -d "${SRC_DIR}/.git" ]]; then
+  if [[ -d "${SRC_DIR}" ]]; then
+    echo "==> Removing incomplete non-git source directory at ${SRC_DIR}"
+    rm -rf "${SRC_DIR}"
+  fi
   echo "==> Cloning llama.cpp at exact tag ${LLAMA_TAG} into ${SRC_DIR}"
   git clone --branch "${LLAMA_TAG}" --depth 1 "${LLAMA_REPO}" "${SRC_DIR}"
 else
@@ -72,6 +122,20 @@ if command -v ninja >/dev/null 2>&1; then
   CMAKE_GEN_ARGS=(-G Ninja)
 fi
 
+CMAKE_EXTRA_ARGS=()
+if [[ "${USE_CCACHE}" == "1" ]]; then
+  if command -v ccache >/dev/null 2>&1; then
+    echo "==> Enabling ccache compiler launchers (C/CXX/CUDA)"
+    CMAKE_EXTRA_ARGS+=(
+      -DCMAKE_C_COMPILER_LAUNCHER=ccache
+      -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+    )
+  else
+    echo "warning: USE_CCACHE=1 set, but ccache is not installed; continuing without ccache" >&2
+  fi
+fi
+
 TOOLS_FLAG="OFF"
 TARGETS=(llama ggml ggml-base ggml-cuda mtmd)
 if [[ "${BUILD_TOOLS}" == "1" ]]; then
@@ -79,10 +143,13 @@ if [[ "${BUILD_TOOLS}" == "1" ]]; then
   TARGETS+=(llama-cli llama-server)
 fi
 
-echo "==> Configuring CMake (CUDA_ARCH=${CUDA_ARCH}, BUILD_TOOLS=${TOOLS_FLAG}, BUILD_MTMD=ON)"
-cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" "${CMAKE_GEN_ARGS[@]}" \
+echo "==> Configuring CMake (CUDA_ARCH=${CUDA_ARCH}, BUILD_TOOLS=${TOOLS_FLAG}, BUILD_MTMD=ON, GGML_CUDA_FA_ALL_QUANTS=${GGML_CUDA_FA_ALL_QUANTS}, USE_CCACHE=${USE_CCACHE})"
+cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" \
+  ${CMAKE_GEN_ARGS[@]+"${CMAKE_GEN_ARGS[@]}"} \
+  ${CMAKE_EXTRA_ARGS[@]+"${CMAKE_EXTRA_ARGS[@]}"} \
   -DCMAKE_BUILD_TYPE=Release \
   -DGGML_CUDA=ON \
+  -DGGML_CUDA_FA_ALL_QUANTS="${GGML_CUDA_FA_ALL_QUANTS}" \
   -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}" \
   -DBUILD_SHARED_LIBS=ON \
   -DLLAMA_CURL=OFF \
