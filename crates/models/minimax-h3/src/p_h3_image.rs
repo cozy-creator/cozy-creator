@@ -1100,7 +1100,8 @@ impl PH3ImageVaeBridge {
         }
         let stats = self.decoder.config.latent_stats()?;
         let z_denorm = stats.denormalize_tensor(ctx, z_normalized_5d)?;
-        let decoded = self.decoder.decode_clip(ctx, &z_denorm, use_tiling)?;
+        let z_cast = strassen::v1::nn::to_dtype(ctx, &z_denorm, self.decoder.weight_dtype())?;
+        let decoded = self.decoder.decode_clip(ctx, &z_cast, use_tiling)?;
         let (h, w) = (decoded.dim(3)?, decoded.dim(4)?);
         let vals = ctx.to_host_f32(&decoded.contiguous(ctx)?)?;
         let data = denormalize_ncthw_to_rgb8_frames(&vals, 1, h, w)?;
@@ -1405,5 +1406,19 @@ mod tests {
         assert_eq!(decoded.width, 16);
         assert_eq!(decoded.height, 16);
         assert_eq!(decoded.data.len(), 16 * 16 * 3);
+
+        // Explicit FP32 Euler latent decodes cleanly through a BF16-weight PH3Image3d decoder.
+        assert_eq!(bridge.decoder.weight_dtype(), DType::Bf16);
+        let f32_lat = ctx
+            .from_host_f32(&vec![-0.125f32; 4 * 4 * 4], [1, 4, 1, 4, 4])
+            .unwrap();
+        assert_eq!(f32_lat.dtype(), DType::F32);
+        let decoded_f32 = bridge.decode_image_rgb8(&mut ctx, &f32_lat, false).unwrap();
+        assert_eq!(decoded_f32.data.len(), 16 * 16 * 3);
+        let direct_f32 = bridge
+            .decoder
+            .decode_image_rgb8(&mut ctx, &f32_lat, false)
+            .unwrap();
+        assert_eq!(direct_f32.data, decoded_f32.data);
     }
 }

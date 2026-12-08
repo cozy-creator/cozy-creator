@@ -929,6 +929,20 @@ impl H3ImageVaeBridge {
         posterior_noise: &[f32],
         use_tiling: bool,
     ) -> Result<Tensor> {
+        let expected_rgb = width
+            .checked_mul(height)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| {
+                MinimaxH3Error::Geometry(format!(
+                    "encode_reference_rgb8 image dimensions ({width}x{height}) overflow byte size"
+                ))
+            })?;
+        if rgb8.len() != expected_rgb {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "encode_reference_rgb8 RGB8 buffer len {} != expected {expected_rgb} ({width}x{height}x3)",
+                rgb8.len()
+            )));
+        }
         let ratio = self.encoder.config.spatial_compression_ratio();
         let crop_h = (height / ratio) * ratio;
         let crop_w = (width / ratio) * ratio;
@@ -996,7 +1010,8 @@ impl H3ImageVaeBridge {
         }
         let stats = self.decoder.config.latent_stats()?;
         let z_denorm = stats.denormalize_tensor(ctx, z_normalized_4d)?;
-        let decoded = self.decoder.decode_clip(ctx, &z_denorm, use_tiling)?;
+        let z_cast = strassen::v1::nn::to_dtype(ctx, &z_denorm, self.decoder.weight_dtype())?;
+        let decoded = self.decoder.decode_clip(ctx, &z_cast, use_tiling)?;
         let (h, w) = (decoded.dim(2)?, decoded.dim(3)?);
         let vals = ctx.to_host_f32(&decoded.contiguous(ctx)?)?;
         let data = denormalize_ncthw_to_rgb8_frames(&vals, 1, h, w)?;
@@ -1230,5 +1245,26 @@ mod tests {
         assert_eq!(decoded.width, 16);
         assert_eq!(decoded.height, 16);
         assert_eq!(decoded.data.len(), 16 * 16 * 3);
+
+        // Explicit FP32 Euler latent decodes cleanly through a BF16-weight decoder.
+        assert_eq!(bridge.decoder.weight_dtype(), DType::Bf16);
+        let f32_lat = ctx
+            .from_host_f32(&vec![0.25f32; 4 * 4 * 4], [1, 4, 4, 4])
+            .unwrap();
+        assert_eq!(f32_lat.dtype(), DType::F32);
+        let decoded_f32 = bridge.decode_image_rgb8(&mut ctx, &f32_lat, false).unwrap();
+        assert_eq!(decoded_f32.data.len(), 16 * 16 * 3);
+        let direct_f32 = bridge
+            .decoder
+            .decode_image_rgb8(&mut ctx, &f32_lat, false)
+            .unwrap();
+        assert_eq!(direct_f32.data, decoded_f32.data);
+
+        // Short RGB8 slice must return a clean Geometry error before cropping (never panic).
+        let short_rgb8 = &rgb8[..rgb8.len() - 1];
+        let err = bridge
+            .encode_reference_rgb8(&ctx, short_rgb8, 16, 16, &noise, false)
+            .expect_err("short RGB8 slice must be rejected");
+        assert!(matches!(err, MinimaxH3Error::Geometry(_)), "got {err:?}");
     }
 }

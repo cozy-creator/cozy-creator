@@ -419,6 +419,12 @@ pub struct H3ViTDecoder {
 }
 
 impl H3ViTDecoder {
+    /// Execution weight dtype of this decoder (`proj_in` / `post_quant_conv`, typically `DType::Bf16`).
+    #[inline]
+    pub fn weight_dtype(&self) -> DType {
+        self.pinned.proj_in.weight.dtype
+    }
+
     /// Declare and load all `post_quant_conv` + `decoder.*` weights on `loader`.
     ///
     /// Tensor keys match `crates/tensorfs/families/minimax-h3.json` 100% bijectively.
@@ -959,7 +965,8 @@ impl H3ViTDecoder {
         }
         let stats = self.config.latent_stats()?;
         let z_denorm = stats.denormalize_tensor(ctx, z_normalized)?;
-        self.decode_video_streaming(ctx, &z_denorm, use_tiling, |c, chunk| {
+        let z_cast = to_dtype(ctx, &z_denorm, self.weight_dtype())?;
+        self.decode_video_streaming(ctx, &z_cast, use_tiling, |c, chunk| {
             let t = chunk.dim(2)?;
             let h = chunk.dim(3)?;
             let w = chunk.dim(4)?;
@@ -990,7 +997,8 @@ impl H3ViTDecoder {
         }
         let stats = self.config.latent_stats()?;
         let z_denorm = stats.denormalize_tensor(ctx, z_normalized)?;
-        let decoded = self.decode_clip(ctx, &z_denorm, use_tiling)?;
+        let z_cast = to_dtype(ctx, &z_denorm, self.weight_dtype())?;
+        let decoded = self.decode_clip(ctx, &z_cast, use_tiling)?;
         let (h, w) = (decoded.dim(-2)?, decoded.dim(-1)?);
         let vals = ctx.to_host_f32(&decoded.contiguous(ctx)?)?;
         let rgb8 = denormalize_ncthw_to_rgb8_frames(&vals, 1, h, w)?;
