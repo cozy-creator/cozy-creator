@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
 use strassen::models::ExpectedTensor;
 use strassen::nn::{
-    self, AttnSpec, Attention, Conv2d, Conv2dConfig, Conv3d, Conv3dConfig, RMSNorm,
+    self, AttnSpec, Attention, Conv2d, Conv2dConfig, Conv3d, Conv3dConfig, RMSNorm, UlyssesMode,
 };
 use strassen::v1::tensor::{DType, Layout, Tensor};
 use strassen::v1::weights::{PinnedModule, WeightLoader, WeightManifest};
@@ -45,8 +45,9 @@ use crate::{
 /// Canonical 194-tensor count of `AutoencoderKLQwenImage` (`krea-2` / `qwen-image` / `anima`).
 pub const QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS: usize = 194;
 
-/// Default epsilon for `QwenImage21RMS_norm` (matches PyTorch `F.normalize(..., eps=1e-12)`).
-pub const QWEN2_VAE_RMS_NORM_EPS: f32 = 1e-12;
+/// Default epsilon for `QwenImage21RMS_norm` (`(1e-12)^2 = 1e-24` inside `sqrt(mean(x^2) + eps)`,
+/// matching Diffusers `F.normalize(..., eps=1e-12)` accurately while staying safely above F32 subnormals).
+pub const QWEN2_VAE_RMS_NORM_EPS: f32 = 1e-24;
 
 /// Alpha noise snap band on decoded RGBA8 images: `<= 4 -> 0`, `>= 251 -> 255`.
 pub const QWEN2_VAE_ALPHA_NOISE_BAND: u8 = 4;
@@ -762,14 +763,13 @@ pub fn unpack_latents(
 
 fn upload_channel_vec(ctx: &StepCtx, vals: &[f32], dtype: DType) -> strassen::Result<Tensor> {
     match dtype {
-        DType::F32 => ctx.from_host_f32(vals, [vals.len()]),
-        DType::Bf16 => {
-            let mut bytes = Vec::with_capacity(vals.len() * 2);
-            for &v in vals {
-                bytes.extend_from_slice(&strassen::scheduler::f32_to_bf16_bits(v).to_le_bytes());
-            }
-            ctx.from_host_bf16(&bytes, [vals.len()])
+        DType::F32 => {
+            let host = Tensor::from_host_f32(vals, [vals.len()])?;
+            let mut dst = ctx.alloc([vals.len()], DType::F32)?;
+            nn::copy_into(ctx, &host, &mut dst)?;
+            Ok(dst)
         }
+        DType::Bf16 => ctx.from_host_f32_as_bf16(vals, [vals.len()]),
         other => Err(strassen::Error::Config(format!(
             "AutoencoderKLQwenImage21 requires DType::Bf16 or DType::F32, got {other}"
         ))),
@@ -868,14 +868,6 @@ fn pad_bottom_right_zero_2d(ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tenso
     let dtype = x.dtype();
     ctx.scoped_out([n, c, h + 1, w + 1], dtype, |s, out| {
         let xc = nn::contiguous(s, x)?;
-        #[cfg(feature = "cuda")]
-        if s.engine().is_cuda() && dtype == DType::F32 {
-            let zc = s.from_host_f32(&vec![0.0_f32; n * c * h], [n, c, h, 1])?;
-            let padded_w = nn::cat(s, &[&xc, &zc], 3)?;
-            let zr = s.from_host_f32(&vec![0.0_f32; n * c * (w + 1)], [n, c, 1, w + 1])?;
-            let padded = nn::cat(s, &[&padded_w, &zr], 2)?;
-            return nn::copy_into(s, &padded, out);
-        }
         let col_src = xc
             .view([n * c * h, w])?
             .narrow(1, 0, 1)?
@@ -1181,14 +1173,13 @@ fn upload_f32_as_dtype(
     dtype: DType,
 ) -> Result<Tensor> {
     match dtype {
-        DType::F32 => Ok(ctx.from_host_f32(vals, shape)?),
-        DType::Bf16 => {
-            let mut bytes = Vec::with_capacity(vals.len() * 2);
-            for &v in vals {
-                bytes.extend_from_slice(&strassen::scheduler::f32_to_bf16_bits(v).to_le_bytes());
-            }
-            Ok(ctx.from_host_bf16(&bytes, shape)?)
+        DType::F32 => {
+            let host = Tensor::from_host_f32(vals, shape)?;
+            let mut dst = ctx.alloc(shape, DType::F32)?;
+            nn::copy_into(ctx, &host, &mut dst)?;
+            Ok(dst)
         }
+        DType::Bf16 => Ok(ctx.from_host_f32_as_bf16(vals, shape)?),
         other => {
             validate_vae_dtype(other)?;
             unreachable!()
@@ -1319,7 +1310,7 @@ impl LoneFrameConv {
                     x_nchw.dim(3)?,
                 );
                 let xc = nn::contiguous(ctx, x_nchw)?;
-                let x5 = xc.view([n, ic, 1, h, w])?;
+                let x5 = xc.view([n, ic, 1, h, w])?.with_layout(Layout::Contiguous);
                 let y5 = c.forward(ctx, &x5)?;
                 let oc = y5.dim(1)?;
                 let oh = y5.dim(3)?;
@@ -1398,6 +1389,79 @@ impl QwenImage21ResidualBlock {
     }
 }
 
+/// Maximum `head_dim` supported directly by CUDA `strassen_flash_sdpa_hd512_bf16`.
+/// Above this threshold (`768` in Qwen-Image 2.1 encoder mid-block, `1152` in decoder mid-block),
+/// CUDA falls back to [`single_head_sdpa_large_dim`] so mid-block attention never returns
+/// `cudaErrorInvalidValue`.
+const CUDA_FLASH_SDPA_MAX_HEAD_DIM: usize = 512;
+
+/// Exact FP32 online-softmax single-head SDPA for `[N, S, 1, D]` when `D > 512` on CUDA.
+///
+/// Runs only once per image at latent resolution (`H/16 × W/16`, e.g. `64×64` at 1MP or `128×128`
+/// at 4MP), writes directly into caller scratch `out` (`[N, S, 1, D]`), and avoids allocating
+/// an `O(S^2)` score matrix via tiled online softmax over keys.
+fn single_head_sdpa_large_dim(
+    ctx: &StepCtx,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    out: &mut Tensor,
+) -> strassen::Result<()> {
+    let (n, seq, d) = (q.dim(0)?, q.dim(1)?, q.dim(3)?);
+    let q_f32 = ctx.to_host_f32(q)?;
+    let k_f32 = ctx.to_host_f32(k)?;
+    let v_f32 = ctx.to_host_f32(v)?;
+    let scale = 1.0_f32 / (d as f32).sqrt();
+
+    let mut out_f32 = vec![0.0_f32; n * seq * d];
+    let mut acc = vec![0.0_f32; d];
+    for bi in 0..n {
+        let batch_base = bi * seq * d;
+        for qi in 0..seq {
+            let q_row = &q_f32[batch_base + qi * d..batch_base + (qi + 1) * d];
+            let mut m = f32::NEG_INFINITY;
+            let mut l = 0.0_f32;
+            acc.fill(0.0);
+            for ki in 0..seq {
+                let k_row = &k_f32[batch_base + ki * d..batch_base + (ki + 1) * d];
+                let mut dot = 0.0_f32;
+                for di in 0..d {
+                    dot += q_row[di] * k_row[di];
+                }
+                let s = dot * scale;
+                let m_new = m.max(s);
+                let alpha = if m.is_finite() { (m - m_new).exp() } else { 0.0 };
+                let p = (s - m_new).exp();
+                l = l * alpha + p;
+                let v_row = &v_f32[batch_base + ki * d..batch_base + (ki + 1) * d];
+                for di in 0..d {
+                    acc[di] = acc[di] * alpha + p * v_row[di];
+                }
+                m = m_new;
+            }
+            let inv_l = if l > 0.0 { 1.0 / l } else { 0.0 };
+            let dst_row = &mut out_f32[batch_base + qi * d..batch_base + (qi + 1) * d];
+            for di in 0..d {
+                dst_row[di] = acc[di] * inv_l;
+            }
+        }
+    }
+
+    match out.dtype() {
+        DType::F32 => {
+            let host = Tensor::from_host_f32(&out_f32, [n, seq, 1, d])?;
+            nn::copy_into(ctx, &host, out)
+        }
+        DType::Bf16 => {
+            let uploaded = ctx.from_host_f32_as_bf16(&out_f32, [n, seq, 1, d])?;
+            nn::copy_into(ctx, &uploaded, out)
+        }
+        other => Err(strassen::Error::Config(format!(
+            "single_head_sdpa_large_dim requires BF16 or F32, got {other}"
+        ))),
+    }
+}
+
 /// Single-head 2D self-attention block (`norm [C, 1, 1]` -> `to_qkv [3C, C, 1, 1]` -> SDPA ->
 /// `proj [C, C, 1, 1]` + residual).
 #[derive(Debug)]
@@ -1434,11 +1498,20 @@ impl QwenImage21AttentionBlock {
                 .narrow(1, 2 * c, c)?
                 .contiguous(s)?
                 .view([n, seq, 1, c])?;
-            let ao = self
-                .attn
-                .forward(s, &q, &k, &v, AttnSpec::new())?
-                .view([n, h, w, c])?
-                .with_layout(Layout::Nhwc);
+            let ao_bshd = if s.engine().is_cuda() && c > CUDA_FLASH_SDPA_MAX_HEAD_DIM {
+                let mut ao_buf = s.alloc([n, seq, 1, c], x_nchw.dtype())?;
+                single_head_sdpa_large_dim(s, &q, &k, &v, &mut ao_buf)?;
+                ao_buf
+            } else {
+                self.attn.forward(
+                    s,
+                    &q,
+                    &k,
+                    &v,
+                    AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+                )?
+            };
+            let ao = ao_bshd.view([n, h, w, c])?.with_layout(Layout::Nhwc);
             let proj_nhwc = self.proj.forward(s, &ao)?;
             let mut proj_nchw = nn::to_layout(s, &proj_nhwc, Layout::Nchw)?;
             nn::add_in_place(s, &mut proj_nchw, x_nchw)?;
@@ -1932,9 +2005,11 @@ where
 }
 
 /// Run a row-local NCHW operator `op` over an NHWC `[N, H, W, C_in]` canvas in exact haloed
-/// row strips, writing into a newly allocated NHWC `[N, H * scale, W * scale, C_out]` tensor.
+/// row strips, writing into a freshly allocated owned persistent NHWC tensor
+/// (`[N, H * scale, W * scale, C_out]`) so callers can drop the previous stage canvas immediately
+/// instead of accumulating canvases in the LIFO scratch bump arena.
 #[allow(clippy::too_many_arguments)]
-fn run_row_strips_nhwc<F>(
+fn run_row_strips_nhwc_persistent<F>(
     ctx: &StepCtx,
     x_nhwc: &Tensor,
     out_c: usize,
@@ -1948,33 +2023,11 @@ where
 {
     let (n, h_in, w_in) = (x_nhwc.dim(0)?, x_nhwc.dim(1)?, x_nhwc.dim(2)?);
     let dtype = x_nchw_dtype_checked(x_nhwc)?;
-    let out = ctx.scoped_out([n, h_in * scale, w_in * scale, out_c], dtype, |s, dst| {
-        run_row_strips_nhwc_into(s, x_nhwc, dst, halo, scale, strip_rows, false, op)
-            .map_err(qwen_err_to_strassen)
-    })?;
-    Ok(out.with_layout(Layout::Nhwc))
-}
-
-/// Run a row-local NCHW operator `op` in-place over same-shape NHWC `x_nhwc` in exact haloed
-/// row strips, rewinding the temporary destination canvas immediately after copying back so
-/// sequential same-channel ResNets never accumulate bump-arena scratch.
-fn run_row_strips_nhwc_inplace<F>(
-    ctx: &StepCtx,
-    x_nhwc: &mut Tensor,
-    halo: usize,
-    strip_rows: usize,
-    op: F,
-) -> Result<()>
-where
-    F: FnMut(&StepCtx, &Tensor) -> Result<Tensor>,
-{
-    let out_c = x_nhwc.dim(3)?;
-    ctx.scope(|s| {
-        let next = run_row_strips_nhwc(s, x_nhwc, out_c, halo, 1, strip_rows, op)
-            .map_err(qwen_err_to_strassen)?;
-        nn::copy_into(s, &next, x_nhwc)
-    })?;
-    Ok(())
+    let mut out = ctx
+        .alloc_persistent([n, h_in * scale, w_in * scale, out_c], dtype)?
+        .with_layout(Layout::Nhwc);
+    run_row_strips_nhwc_into(ctx, x_nhwc, &mut out, halo, scale, strip_rows, false, op)?;
+    Ok(out)
 }
 
 #[inline]
@@ -2338,235 +2391,224 @@ impl QwenImage21Vae {
         let out = self.decoder.with_pinned(ctx, |dec| {
             ctx.scoped_out([n, out_c, out_h, out_w], dtype, |s, dst| {
                 let top_c = dec.conv_in.out_channels();
+                // Stage canvases live in owned persistent buffers dropped immediately upon stage
+                // transition, so at most 2 consecutive stage canvases are resident at once and the
+                // LIFO bump scratch arena holds only O(one strip) intermediates.
                 let mut x_nhwc = s
-                    .scoped_out([n, lat_h, lat_w, top_c], dtype, |s0, d0| {
-                        let pq = dec.post_quant_conv.forward(s0, z_nchw)?;
-                        let cin = dec.conv_in.forward(s0, &pq)?;
-                        let cin_nhwc = nn::to_layout(s0, &cin, Layout::Nhwc)?;
-                        nn::copy_into(s0, &cin_nhwc, d0)
-                    })?
+                    .alloc_persistent([n, lat_h, lat_w, top_c], dtype)?
                     .with_layout(Layout::Nhwc);
+                s.scope(|s0| {
+                    let pq = dec.post_quant_conv.forward(s0, z_nchw)?;
+                    let cin = dec.conv_in.forward(s0, &pq)?;
+                    let cin_nhwc = nn::to_layout(s0, &cin, Layout::Nhwc)?;
+                    nn::copy_into(s0, &cin_nhwc, &mut x_nhwc)
+                })?;
 
-                // mid_block.resnets[0] (halo = 2, scale = 1, in-place scratch rewind)
+                // mid_block.resnets[0] (halo = 2, scale = 1)
                 let mid_rows = pick_strip_rows("mid_block", top_c, top_c, lat_h, lat_w, 1);
-                run_row_strips_nhwc_inplace(s, &mut x_nhwc, 2, mid_rows, |ss, strip| {
-                    Ok(dec.mid_block.res0.forward(ss, strip)?)
-                })
+                x_nhwc = run_row_strips_nhwc_persistent(
+                    s,
+                    &x_nhwc,
+                    top_c,
+                    2,
+                    1,
+                    mid_rows,
+                    |ss, strip| Ok(dec.mid_block.res0.forward(ss, strip)?),
+                )
                 .map_err(qwen_err_to_strassen)?;
 
                 // mid_block.attentions[0] (global 2D self-attention at latent resolution)
-                s.scope(|sa| {
-                    let xn = nn::to_layout(sa, &x_nhwc, Layout::Nchw)?;
-                    let ya = dec.mid_block.attn.forward(sa, &xn)?;
-                    let yn = nn::to_layout(sa, &ya, Layout::Nhwc)?;
-                    nn::copy_into(sa, &yn, &mut x_nhwc)
-                })?;
+                {
+                    let mut next = s
+                        .alloc_persistent([n, lat_h, lat_w, top_c], dtype)?
+                        .with_layout(Layout::Nhwc);
+                    s.scope(|sa| {
+                        let xn = nn::to_layout(sa, &x_nhwc, Layout::Nchw)?;
+                        let ya = dec.mid_block.attn.forward(sa, &xn)?;
+                        let yn = nn::to_layout(sa, &ya, Layout::Nhwc)?;
+                        nn::copy_into(sa, &yn, &mut next)
+                    })?;
+                    x_nhwc = next;
+                }
 
-                // mid_block.resnets[1] (halo = 2, scale = 1, in-place scratch rewind)
-                run_row_strips_nhwc_inplace(s, &mut x_nhwc, 2, mid_rows, |ss, strip| {
-                    Ok(dec.mid_block.res1.forward(ss, strip)?)
-                })
+                // mid_block.resnets[1] (halo = 2, scale = 1)
+                x_nhwc = run_row_strips_nhwc_persistent(
+                    s,
+                    &x_nhwc,
+                    top_c,
+                    2,
+                    1,
+                    mid_rows,
+                    |ss, strip| Ok(dec.mid_block.res1.forward(ss, strip)?),
+                )
                 .map_err(qwen_err_to_strassen)?;
 
-                // up_blocks[0..N]: each stage runs inside its own `scoped_out` so ResNet
-                // intermediates rewind immediately once the stage finishes.
+                // up_blocks[0..N]: drop each previous stage canvas immediately after transitioning
+                // so peak canvas residency is bounded to 2 consecutive stages (~3.6 GiB at 4MP)
+                // and zero stage canvases accumulate in the outer bump scratch arena.
                 let mut cur_h = lat_h;
                 let mut cur_w = lat_w;
                 for (stage_idx, stage) in dec.up_blocks.iter().enumerate() {
                     let stage_in_c = x_nhwc.dim(3)?;
                     let res_stage_name = format!("up_blocks.{stage_idx}.resnets");
                     let up_stage_name = format!("up_blocks.{stage_idx}.upsampler");
-                    let stage_out_c = stage
-                        .upsampler
-                        .as_ref()
-                        .map(QwenImage21Upsampler::out_channels)
-                        .unwrap_or_else(|| {
-                            stage
-                                .resnets
-                                .last()
-                                .map_or(stage_in_c, QwenImage21ResidualBlock::out_channels)
-                        });
-                    let (next_h, next_w) = if stage.upsampler.is_some() {
-                        (cur_h * 2, cur_w * 2)
-                    } else {
-                        (cur_h, cur_w)
-                    };
 
-                    x_nhwc = s
-                        .scoped_out([n, next_h, next_w, stage_out_c], dtype, |s_stage, stage_out| {
-                            if let Some(ref up) = stage.upsampler {
-                                // Stage with 2× upsampler (+ optional DupUp3D avg_shortcut):
-                                // keep `cur` inside `s_stage` and write upsampled output + shortcut
-                                // directly into `stage_out`, rewinding `cur` on stage exit.
-                                let first_res = &stage.resnets[0];
-                                let first_out_c = first_res.out_channels();
-                                let rows0 = pick_strip_rows(
-                                    &res_stage_name,
-                                    stage_in_c,
-                                    first_out_c,
-                                    cur_h,
-                                    cur_w,
-                                    1,
-                                );
-                                let mut cur = run_row_strips_nhwc(
-                                    s_stage,
-                                    &x_nhwc,
-                                    first_out_c,
-                                    2,
-                                    1,
-                                    rows0,
-                                    |ss, strip| Ok(first_res.forward(ss, strip)?),
-                                )
-                                .map_err(qwen_err_to_strassen)?;
+                    if let Some(ref up) = stage.upsampler {
+                        let stage_out_c = up.out_channels();
+                        let (next_h, next_w) = (cur_h * 2, cur_w * 2);
 
-                                for res in stage.resnets.iter().skip(1) {
-                                    let in_c = cur.dim(3)?;
-                                    let res_out_c = res.out_channels();
-                                    let rows = pick_strip_rows(
-                                        &res_stage_name,
-                                        in_c,
-                                        res_out_c,
-                                        cur_h,
-                                        cur_w,
-                                        1,
-                                    );
-                                    if res_out_c == in_c {
-                                        run_row_strips_nhwc_inplace(
-                                            s_stage,
-                                            &mut cur,
-                                            2,
-                                            rows,
-                                            |ss, strip| Ok(res.forward(ss, strip)?),
-                                        )
-                                        .map_err(qwen_err_to_strassen)?;
-                                    } else {
-                                        cur = run_row_strips_nhwc(
-                                            s_stage,
-                                            &cur,
-                                            res_out_c,
-                                            2,
-                                            1,
-                                            rows,
-                                            |ss, strip| Ok(res.forward(ss, strip)?),
-                                        )
-                                        .map_err(qwen_err_to_strassen)?;
-                                    }
-                                }
+                        let first_res = &stage.resnets[0];
+                        let first_out_c = first_res.out_channels();
+                        let rows0 = pick_strip_rows(
+                            &res_stage_name,
+                            stage_in_c,
+                            first_out_c,
+                            cur_h,
+                            cur_w,
+                            1,
+                        );
+                        let mut cur = run_row_strips_nhwc_persistent(
+                            s,
+                            &x_nhwc,
+                            first_out_c,
+                            2,
+                            1,
+                            rows0,
+                            |ss, strip| Ok(first_res.forward(ss, strip)?),
+                        )
+                        .map_err(qwen_err_to_strassen)?;
 
-                                let up_in_c = cur.dim(3)?;
-                                let up_rows = pick_strip_rows(
-                                    &up_stage_name,
-                                    up_in_c,
-                                    stage_out_c,
-                                    cur_h,
-                                    cur_w,
-                                    2,
-                                );
-                                run_row_strips_nhwc_into(
-                                    s_stage,
-                                    &cur,
-                                    stage_out,
-                                    1,
-                                    2,
-                                    up_rows,
-                                    false,
-                                    |ss, strip| Ok(up.forward(ss, strip)?),
-                                )
-                                .map_err(qwen_err_to_strassen)?;
+                        // Keep `x_nhwc` only when `avg_shortcut` still needs it; drop early
+                        // otherwise (non-residual RGB variant).
+                        let shortcut_in = if stage.avg_shortcut.is_some() {
+                            Some(x_nhwc)
+                        } else {
+                            drop(x_nhwc);
+                            None
+                        };
 
-                                if let Some(ref dup) = stage.avg_shortcut {
-                                    let sc_rows = pick_strip_rows(
-                                        &up_stage_name,
-                                        stage_in_c,
+                        for res in stage.resnets.iter().skip(1) {
+                            let in_c = cur.dim(3)?;
+                            let res_out_c = res.out_channels();
+                            let rows =
+                                pick_strip_rows(&res_stage_name, in_c, res_out_c, cur_h, cur_w, 1);
+                            cur = run_row_strips_nhwc_persistent(
+                                s,
+                                &cur,
+                                res_out_c,
+                                2,
+                                1,
+                                rows,
+                                |ss, strip| Ok(res.forward(ss, strip)?),
+                            )
+                            .map_err(qwen_err_to_strassen)?;
+                        }
+
+                        let mut next_stage = s
+                            .alloc_persistent([n, next_h, next_w, stage_out_c], dtype)?
+                            .with_layout(Layout::Nhwc);
+                        let up_in_c = cur.dim(3)?;
+                        let up_rows = pick_strip_rows(
+                            &up_stage_name,
+                            up_in_c,
+                            stage_out_c,
+                            cur_h,
+                            cur_w,
+                            2,
+                        );
+                        run_row_strips_nhwc_into(
+                            s,
+                            &cur,
+                            &mut next_stage,
+                            1,
+                            2,
+                            up_rows,
+                            false,
+                            |ss, strip| Ok(up.forward(ss, strip)?),
+                        )
+                        .map_err(qwen_err_to_strassen)?;
+                        // Free `cur` before adding `avg_shortcut`.
+                        drop(cur);
+
+                        if let (Some(sc_in), Some(dup)) =
+                            (shortcut_in.as_ref(), stage.avg_shortcut.as_ref())
+                        {
+                            let sc_rows = pick_strip_rows(
+                                &up_stage_name,
+                                stage_in_c,
+                                dup.out_channels,
+                                cur_h,
+                                cur_w,
+                                2,
+                            );
+                            run_row_strips_nhwc_into(
+                                s,
+                                sc_in,
+                                &mut next_stage,
+                                0,
+                                2,
+                                sc_rows,
+                                true,
+                                |ss, strip| {
+                                    dup_up_3d_lone_frame(
+                                        ss,
+                                        strip,
+                                        dup.in_channels,
                                         dup.out_channels,
-                                        cur_h,
-                                        cur_w,
-                                        2,
-                                    );
-                                    run_row_strips_nhwc_into(
-                                        s_stage,
-                                        &x_nhwc,
-                                        stage_out,
-                                        0,
-                                        2,
-                                        sc_rows,
-                                        true,
-                                        |ss, strip| {
-                                            dup_up_3d_lone_frame(
-                                                ss,
-                                                strip,
-                                                dup.in_channels,
-                                                dup.out_channels,
-                                                dup.factor_t,
-                                                dup.factor_s,
-                                            )
-                                        },
+                                        dup.factor_t,
+                                        dup.factor_s,
                                     )
-                                    .map_err(qwen_err_to_strassen)?;
-                                }
-                                Ok(())
-                            } else {
-                                // Final stage (no upsampler, e.g. up_blocks.4 at full canvas):
-                                // resnets[0] writes directly into `stage_out`, and resnets[1..]
-                                // run in-place with immediate scratch rewind.
-                                let first_res = &stage.resnets[0];
-                                let rows0 = pick_strip_rows(
-                                    &res_stage_name,
-                                    stage_in_c,
-                                    stage_out_c,
-                                    cur_h,
-                                    cur_w,
-                                    1,
-                                );
-                                run_row_strips_nhwc_into(
-                                    s_stage,
-                                    &x_nhwc,
-                                    stage_out,
-                                    2,
-                                    1,
-                                    rows0,
-                                    false,
-                                    |ss, strip| Ok(first_res.forward(ss, strip)?),
-                                )
-                                .map_err(qwen_err_to_strassen)?;
+                                },
+                            )
+                            .map_err(qwen_err_to_strassen)?;
+                        }
+                        drop(shortcut_in);
 
-                                for res in stage.resnets.iter().skip(1) {
-                                    let rows = pick_strip_rows(
-                                        &res_stage_name,
-                                        stage_out_c,
-                                        stage_out_c,
-                                        cur_h,
-                                        cur_w,
-                                        1,
-                                    );
-                                    run_row_strips_nhwc_inplace(
-                                        s_stage,
-                                        stage_out,
-                                        2,
-                                        rows,
-                                        |ss, strip| Ok(res.forward(ss, strip)?),
-                                    )
-                                    .map_err(qwen_err_to_strassen)?;
-                                }
-                                Ok(())
-                            }
-                        })?
-                        .with_layout(Layout::Nhwc);
-
-                    cur_h = next_h;
-                    cur_w = next_w;
+                        x_nhwc = next_stage;
+                        cur_h = next_h;
+                        cur_w = next_w;
+                    } else {
+                        // Final stage (no upsampler, e.g. up_blocks.4 at full canvas):
+                        // each resnet transitions to a fresh owned persistent buffer and drops
+                        // the previous buffer immediately (2.42 -> 1.21 GiB freed before resnets.1).
+                        for res in &stage.resnets {
+                            let in_c = x_nhwc.dim(3)?;
+                            let res_out_c = res.out_channels();
+                            let rows =
+                                pick_strip_rows(&res_stage_name, in_c, res_out_c, cur_h, cur_w, 1);
+                            x_nhwc = run_row_strips_nhwc_persistent(
+                                s,
+                                &x_nhwc,
+                                res_out_c,
+                                2,
+                                1,
+                                rows,
+                                |ss, strip| Ok(res.forward(ss, strip)?),
+                            )
+                            .map_err(qwen_err_to_strassen)?;
+                        }
+                    }
                 }
 
                 // Output head: norm_out -> silu -> conv_out (halo = 1, scale = 1)
                 let head_in_c = x_nhwc.dim(3)?;
                 let head_rows = pick_strip_rows("conv_out", head_in_c, out_c, cur_h, cur_w, 1);
+                let out_nhwc = run_row_strips_nhwc_persistent(
+                    s,
+                    &x_nhwc,
+                    out_c,
+                    1,
+                    1,
+                    head_rows,
+                    |ss, strip| {
+                        let normed = dec.norm_out.forward_nchw_silu(ss, strip)?;
+                        Ok(dec.conv_out.forward(ss, &normed)?)
+                    },
+                )
+                .map_err(qwen_err_to_strassen)?;
+                drop(x_nhwc);
+
                 s.scope(|s_head| {
-                    let out_nhwc =
-                        run_row_strips_nhwc(s_head, &x_nhwc, out_c, 1, 1, head_rows, |ss, strip| {
-                            let normed = dec.norm_out.forward_nchw_silu(ss, strip)?;
-                            Ok(dec.conv_out.forward(ss, &normed)?)
-                        })
-                        .map_err(qwen_err_to_strassen)?;
                     let out_nchw = nn::to_layout(s_head, &out_nhwc, Layout::Nchw)?;
                     nn::copy_into(s_head, &out_nchw, dst)
                 })
@@ -2974,14 +3016,11 @@ mod tests {
         let ctx = StepCtx::new(8 * 1024 * 1024);
         let c = 4usize;
         let gamma_vals = [1.5_f32, 0.75, -0.5, 2.0];
+        let gamma_bf16 = ctx
+            .to_host_bytes(&ctx.from_host_f32_as_bf16(&gamma_vals, [c]).unwrap())
+            .unwrap();
         let mut host_map = BTreeMap::new();
-        host_map.insert(
-            "norm.gamma".to_owned(),
-            gamma_vals
-                .iter()
-                .flat_map(|&v| strassen::scheduler::f32_to_bf16_bits(v).to_le_bytes())
-                .collect(),
-        );
+        host_map.insert("norm.gamma".to_owned(), gamma_bf16);
         let loader = WeightLoader::from_host_bytes_map(host_map, 1);
         let norm = QwenImage21RmsNorm::load(&loader.pp("norm"), c, false, QWEN2_VAE_RMS_NORM_EPS)
             .unwrap();
@@ -3065,12 +3104,8 @@ mod tests {
             }
 
             // 3. Also test BF16 untiled vs row-strip tiled parity (matching production CUDA dtype).
-            let z_bf16_bytes: Vec<u8> = z_data
-                .iter()
-                .flat_map(|&v| strassen::scheduler::f32_to_bf16_bits(v).to_le_bytes())
-                .collect();
             let z_bf16 = ctx
-                .from_host_bf16(&z_bf16_bytes, [1, cfg.z_dim, lat_h, lat_w])
+                .from_host_f32_as_bf16(&z_data, [1, cfg.z_dim, lat_h, lat_w])
                 .unwrap();
             let untiled_bf16 = vae.decode_nchw(&ctx, &z_bf16).unwrap();
             let tiled_bf16 = vae
@@ -3300,6 +3335,123 @@ mod tests {
         assert!(
             diff_rgb < 1e-4,
             "non-residual 5D-causal RGB untiled vs row-strip max_diff={diff_rgb}"
+        );
+    }
+
+    #[test]
+    fn large_head_dim_single_head_sdpa_matches_reference_attention() {
+        // Exercises `dim > CUDA_FLASH_SDPA_MAX_HEAD_DIM` (576 > 512, same regime as encoder 768
+        // and decoder 1152 mid-block single-head self-attention) in both F32 and BF16!
+        let ctx = StepCtx::new(32 * 1024 * 1024);
+        let (n, seq, dim) = (1usize, 9usize, 576usize);
+        let q_vals: Vec<f32> = (0..n * seq * dim)
+            .map(|i| ((i as f32 * 0.017).sin()) * 0.5)
+            .collect();
+        let k_vals: Vec<f32> = (0..n * seq * dim)
+            .map(|i| ((i as f32 * 0.023 + 0.4).cos()) * 0.5)
+            .collect();
+        let v_vals: Vec<f32> = (0..n * seq * dim)
+            .map(|i| ((i as f32 * 0.011 - 0.2).sin()) * 0.8)
+            .collect();
+        let attn = Attention::new(1, dim);
+
+        // F32 parity
+        let q_f32 = ctx.from_host_f32(&q_vals, [n, seq, 1, dim]).unwrap();
+        let k_f32 = ctx.from_host_f32(&k_vals, [n, seq, 1, dim]).unwrap();
+        let v_f32 = ctx.from_host_f32(&v_vals, [n, seq, 1, dim]).unwrap();
+        let ref_f32 = attn
+            .forward(
+                &ctx,
+                &q_f32,
+                &k_f32,
+                &v_f32,
+                AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+            )
+            .unwrap();
+        let mut got_f32 = ctx.alloc([n, seq, 1, dim], DType::F32).unwrap();
+        single_head_sdpa_large_dim(&ctx, &q_f32, &k_f32, &v_f32, &mut got_f32).unwrap();
+        let r_f = ctx.to_host_f32(&ref_f32).unwrap();
+        let g_f = ctx.to_host_f32(&got_f32).unwrap();
+        let max_diff_f32 = r_f
+            .iter()
+            .zip(g_f.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff_f32 < 1e-5, "dim={dim} F32 SDPA max_diff={max_diff_f32}");
+
+        // BF16 parity
+        let q_bf16 = ctx.from_host_f32_as_bf16(&q_vals, [n, seq, 1, dim]).unwrap();
+        let k_bf16 = ctx.from_host_f32_as_bf16(&k_vals, [n, seq, 1, dim]).unwrap();
+        let v_bf16 = ctx.from_host_f32_as_bf16(&v_vals, [n, seq, 1, dim]).unwrap();
+        let ref_bf16 = attn
+            .forward(
+                &ctx,
+                &q_bf16,
+                &k_bf16,
+                &v_bf16,
+                AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+            )
+            .unwrap();
+        let mut got_bf16 = ctx.alloc([n, seq, 1, dim], DType::Bf16).unwrap();
+        single_head_sdpa_large_dim(&ctx, &q_bf16, &k_bf16, &v_bf16, &mut got_bf16).unwrap();
+        let r_b = ctx.to_host_f32(&ref_bf16).unwrap();
+        let g_b = ctx.to_host_f32(&got_bf16).unwrap();
+        let max_diff_bf16 = r_b
+            .iter()
+            .zip(g_b.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff_bf16 < 1e-2, "dim={dim} BF16 SDPA max_diff={max_diff_bf16}");
+    }
+
+    #[test]
+    fn row_strip_decoder_scratch_bounded_and_no_stage_accumulation() {
+        // Verify that `decode_nchw_row_strips` never accumulates intermediate stage canvases in
+        // the outer LIFO bump scratch arena: post-decode cursor holds ONLY the final `[1, 4, H, W]`
+        // output tensor, and high-water scratch stays strictly lower than untiled decode!
+        let cfg = tiny_qwen21_4stage_config();
+        let loader = WeightLoader::synthetic(QuantLane::Bf16, 77);
+        let vae = QwenImage21Vae::load(cfg.clone(), &loader).unwrap();
+        let (lat_h, lat_w) = (6usize, 6usize);
+        let scale = cfg.spatial_scale_factor() as usize;
+        let (img_h, img_w) = (lat_h * scale, lat_w * scale);
+        let z_data: Vec<f32> = (0..cfg.z_dim * lat_h * lat_w)
+            .map(|i| ((i as f32 * 0.13).sin()) * 0.5)
+            .collect();
+
+        // Measure untiled high-water scratch
+        let ctx_untiled = StepCtx::new(64 * 1024 * 1024);
+        let z_u = ctx_untiled
+            .from_host_f32_as_bf16(&z_data, [1, cfg.z_dim, lat_h, lat_w])
+            .unwrap();
+        let out_u = vae.decode_nchw(&ctx_untiled, &z_u).unwrap();
+        let untiled_hw = ctx_untiled.scratch().high_water_bytes();
+        let expected_out_aligned = strassen::v1::ctx::align_up_256(out_u.byte_len());
+
+        // Measure row-strip tiled cursor & high-water scratch
+        let ctx_tiled = StepCtx::new(64 * 1024 * 1024);
+        let z_t = ctx_tiled
+            .from_host_f32_as_bf16(&z_data, [1, cfg.z_dim, lat_h, lat_w])
+            .unwrap();
+        assert_eq!(ctx_tiled.scratch().cursor(), 0);
+        let out_t = vae
+            .decode_nchw_row_strips(
+                &ctx_tiled,
+                &z_t,
+                &RowStripConfig::default().with_max_strip_rows(2),
+            )
+            .unwrap();
+        let tiled_cursor = ctx_tiled.scratch().cursor();
+        let tiled_hw = ctx_tiled.scratch().high_water_bytes();
+
+        assert_eq!(out_t.shape(), &[1, 4, img_h, img_w]);
+        assert_eq!(
+            tiled_cursor, expected_out_aligned,
+            "outer bump-arena cursor must hold ONLY the final output canvas (got {tiled_cursor} B vs {expected_out_aligned} B)"
+        );
+        assert!(
+            tiled_hw < untiled_hw,
+            "row-strip tiled scratch high-water ({tiled_hw} B) must be strictly lower than untiled ({untiled_hw} B)"
         );
     }
 }
