@@ -211,16 +211,27 @@ unsafe impl Send for CudaDriver {}
 unsafe impl Sync for CudaDriver {}
 
 impl CudaDriver {
-    /// Load `libcuda.so.1` (Linux) or `nvcuda.dll` (Windows) and resolve context/stream/graph/mem entrypoints.
+    /// Load `nvcuda.dll` (Windows) or `libcuda.so.1` / `libcuda.so` (Linux) and resolve
+    /// context/stream/graph/mem entrypoints.
     pub fn load() -> Result<Self> {
-        let candidate = if cfg!(target_os = "windows") {
-            "nvcuda.dll"
-        } else {
-            "libcuda.so.1"
-        };
-        // SAFETY: Opening the system CUDA driver library with standard OS search semantics.
-        let lib = unsafe { Library::new(candidate) }.map_err(|e| {
-            Error::CudaUnavailable(format!("failed to load {candidate}: {e}"))
+        let candidates = crate::kernels::cuda_driver_library_candidates();
+        let mut errors = Vec::new();
+        let mut loaded = None;
+        for &candidate in candidates {
+            // SAFETY: Opening the system CUDA driver library with standard OS search semantics.
+            match unsafe { Library::new(candidate) } {
+                Ok(lib) => {
+                    loaded = Some(lib);
+                    break;
+                }
+                Err(e) => errors.push(format!("{candidate}: {e}")),
+            }
+        }
+        let lib = loaded.ok_or_else(|| {
+            Error::CudaUnavailable(format!(
+                "failed to load CUDA driver library ({})",
+                errors.join("; ")
+            ))
         })?;
         macro_rules! sym {
             ($name:literal, $ty:ty) => {{
@@ -1568,27 +1579,25 @@ pub struct CublasLt {
 }
 
 impl CublasLt {
-    /// Load `libcublasLt` dynamically (CUDA 13 or 12) and eagerly initialize its handle.
+    /// Load `cuBLASLt` dynamically (`cublasLt64_13.dll`/`cublasLt64_12.dll` on Windows;
+    /// `libcublasLt.so.13`/`libcublasLt.so.12`/`libcublasLt.so` on Linux) and eagerly initialize
+    /// its handle.
     pub fn load() -> Result<Self> {
-        let candidates: &[&str] = if cfg!(target_os = "windows") {
-            &["cublasLt64_13.dll", "cublasLt64_12.dll"]
-        } else {
-            &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"]
-        };
-        let mut last_err = String::new();
+        let candidates = crate::kernels::cublaslt_library_candidates();
+        let mut errors = Vec::new();
         let mut loaded = None;
-        for name in candidates {
+        for &name in candidates {
             // SAFETY: Standard OS dynamic library load of NVIDIA cuBLASLt.
-            match unsafe { Library::new(*name) } {
+            match unsafe { Library::new(name) } {
                 Ok(lib) => {
                     loaded = Some(lib);
                     break;
                 }
-                Err(e) => last_err = e.to_string(),
+                Err(e) => errors.push(format!("{name}: {e}")),
             }
         }
         let lib = loaded.ok_or_else(|| {
-            Error::CudaUnavailable(format!("failed to load cuBLASLt ({last_err})"))
+            Error::CudaUnavailable(format!("failed to load cuBLASLt ({})", errors.join("; ")))
         })?;
         macro_rules! sym {
             ($name:literal, $ty:ty) => {{
@@ -2286,9 +2295,17 @@ pub struct StrassenKernelOps {
 }
 
 impl StrassenKernelOps {
-    /// Load `libstrassen_kernels_sm{arch}.so` and verify all required `strassen_*_bf16` entrypoints exist.
+    /// Load `strassen_kernels_sm{arch}.{dll,so}` and verify all required `strassen_*_bf16` entrypoints exist.
     pub fn load(path: &Path) -> Result<Self> {
         let sidecar = KernelSidecarBundle::load(path)?;
+        let _ = sidecar.require_elementwise()?;
+        Ok(Self { sidecar })
+    }
+
+    /// Auto-discover and load the OS-appropriate sidecar for `arch` (`STRASSEN_SIDECAR_PATH`,
+    /// exe directory, `~/.cozy/runtime/strassen/`, `crates/strassen/kernels/`).
+    pub fn discover_and_load(arch: crate::kernels::SmArch) -> Result<Self> {
+        let sidecar = KernelSidecarBundle::discover_and_load(arch)?;
         let _ = sidecar.require_elementwise()?;
         Ok(Self { sidecar })
     }
@@ -4429,6 +4446,22 @@ impl StrassenConvVaeOps {
             cudnn_conv2d_ready,
             cudnn_sdpa_ready,
         })
+    }
+
+    /// Auto-discover and load the OS-appropriate Conv2d/VAE sidecar for `arch`.
+    pub fn discover_and_load(arch: crate::kernels::SmArch) -> Result<Self> {
+        let path = crate::kernels::discover_sidecar_path(arch).ok_or_else(|| {
+            let searched: Vec<String> = crate::kernels::sidecar_search_candidates(arch)
+                .into_iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            Error::Kernel(format!(
+                "could not locate {} (searched: {})",
+                arch.sidecar_filename(),
+                searched.join(", ")
+            ))
+        })?;
+        Self::load(&path)
     }
 
     #[inline]

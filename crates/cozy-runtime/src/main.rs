@@ -1,7 +1,8 @@
-//! `cozy-runtime` persistent `executor-api` GPU worker binary (`xs-232`).
+//! `cozy-runtime` persistent `executor-api` GPU worker binary (`xs-232`, `xs-235`).
 //!
 //! Usage:
-//! - `cozy-runtime --socket <UNIX_SOCKET> [--vram-gib 6.0] [--arch sm120]`
+//! - `cozy-runtime --connect <ENDPOINT> [--vram-gib 6.0] [--arch sm120]`
+//! - `cozy-runtime --socket <PATH> [--vram-gib 6.0] [--arch sm120]`
 //! - `cozy-runtime --kernels [--arch sm120] [--json]`
 //! - `cozy-runtime --inspect-plan <CHECKPOINT.cozytensors|DIR> [--vram-gib 6.0] [--width 1024] [--height 1024] [--frames 1] [--steps 50] [--turbo] [--arch sm120] [--json]`
 
@@ -26,8 +27,14 @@ use strassen::models::DenoiseGeometry;
     about = "Persistent zero-Python Rust executor-api GPU worker (TensorFS + strassen::alloc VMM + per-block cuGraphLaunch)"
 )]
 struct Cli {
-    /// Connect to a TensorD `executor-api` Unix socket and run the persistent worker loop.
-    #[arg(long = "socket", alias = "serve-socket", value_name = "SOCKET")]
+    /// Connect to a Calcifer/TensorD `executor-api` listener endpoint (Unix domain socket on
+    /// Linux/macOS, Windows Named Pipe on Windows) and run the persistent worker loop.
+    #[arg(long = "connect", value_name = "ENDPOINT", conflicts_with = "socket")]
+    connect: Option<PathBuf>,
+
+    /// Bind a standalone `executor-api` IPC listener at `<PATH>` (Unix domain socket on
+    /// Linux/macOS, Windows Named Pipe on Windows) for standalone testing.
+    #[arg(long = "socket", alias = "serve-socket", value_name = "PATH", conflicts_with = "connect")]
     socket: Option<PathBuf>,
 
     /// Print the native CUDA kernel inventory for `--arch` (reused from `cozy-runtime/kernels/csrc/`).
@@ -185,27 +192,26 @@ fn run(cli: Cli) -> strassen::Result<()> {
         return Ok(());
     }
 
+    if let Some(endpoint) = cli.connect {
+        let cfg = ServerConfig {
+            default_vram_bytes: vram_bytes,
+            target_arch: arch,
+            transport_challenge: cli.challenge,
+        };
+        return cozy_runtime::server::serve_connect(&endpoint, cfg);
+    }
+
     if let Some(socket) = cli.socket {
-        #[cfg(unix)]
-        {
-            let cfg = ServerConfig {
-                default_vram_bytes: vram_bytes,
-                target_arch: arch,
-                transport_challenge: cli.challenge,
-            };
-            return cozy_runtime::server::serve_unix_socket(&socket, cfg);
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = socket;
-            return Err(strassen::Error::Config(
-                "Unix socket serve mode is only available on Unix targets".into(),
-            ));
-        }
+        let cfg = ServerConfig {
+            default_vram_bytes: vram_bytes,
+            target_arch: arch,
+            transport_challenge: cli.challenge,
+        };
+        return cozy_runtime::server::serve_listen(&socket, cfg);
     }
 
     Err(strassen::Error::Config(
-        "specify one of `--socket <SOCKET>`, `--kernels [--arch <SM>]`, or `--inspect-plan <PATH>`"
+        "specify one of `--connect <ENDPOINT>`, `--socket <PATH>`, `--kernels [--arch <SM>]`, or `--inspect-plan <PATH>`"
             .into(),
     ))
 }

@@ -7,6 +7,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, c_char, c_int, c_void};
+#[cfg(not(target_os = "windows"))]
 use std::path::{Path, PathBuf};
 
 use libloading::Library;
@@ -125,61 +126,72 @@ unsafe impl Sync for NcclLib {}
 impl NcclLib {
     /// Dynamically load `libnccl.so.2`, checking explicit env overrides, standard loader paths,
     /// and common CUDA / system / conda / wheel library directories when `LD_LIBRARY_PATH` is unset.
+    ///
+    /// On Windows, returns [`Error::Unsupported`] because NVIDIA NCCL is Linux-only.
     pub fn load() -> Result<Self> {
-        let candidates = discover_nccl_candidates();
-        let mut errors = Vec::new();
-        let mut loaded: Option<(Library, String)> = None;
+        #[cfg(target_os = "windows")]
+        {
+            Err(Error::Unsupported(
+                "NCCL multi-GPU Ulysses is Linux-only".to_owned(),
+            ))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let candidates = discover_nccl_candidates();
+            let mut errors = Vec::new();
+            let mut loaded: Option<(Library, String)> = None;
 
-        for candidate in candidates {
-            // SAFETY: Loading NVIDIA's `libnccl.so.2` shared library using OS dynamic loader.
-            match unsafe { Library::new(&candidate) } {
-                Ok(lib) => {
-                    loaded = Some((lib, candidate));
-                    break;
-                }
-                Err(err) => {
-                    if errors.len() < 4 {
-                        errors.push(format!("{candidate}: {err}"));
+            for candidate in candidates {
+                // SAFETY: Loading NVIDIA's `libnccl.so.2` shared library using OS dynamic loader.
+                match unsafe { Library::new(&candidate) } {
+                    Ok(lib) => {
+                        loaded = Some((lib, candidate));
+                        break;
+                    }
+                    Err(err) => {
+                        if errors.len() < 4 {
+                            errors.push(format!("{candidate}: {err}"));
+                        }
                     }
                 }
             }
+
+            let (lib, loaded_from) = loaded.ok_or_else(|| {
+                Error::CudaUnavailable(format!(
+                    "failed to dynamically load libnccl.so.2 (set STRASSEN_NCCL_PATH or LD_LIBRARY_PATH): {}",
+                    errors.join("; ")
+                ))
+            })?;
+
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {{
+                    // SAFETY: Symbol names and C-ABI signatures match NVIDIA `nccl.h` 2.x.
+                    let s = unsafe { lib.get::<$ty>($name) }.map_err(|e| {
+                        Error::CudaUnavailable(format!(
+                            "missing NCCL symbol {} in {loaded_from}: {e}",
+                            String::from_utf8_lossy($name)
+                        ))
+                    })?;
+                    *s
+                }};
+            }
+
+            Ok(Self {
+                nccl_get_version: sym!(b"ncclGetVersion\0", FnNcclGetVersion),
+                nccl_get_error_string: sym!(b"ncclGetErrorString\0", FnNcclGetErrorString),
+                nccl_comm_init_all: sym!(b"ncclCommInitAll\0", FnNcclCommInitAll),
+                nccl_comm_destroy: sym!(b"ncclCommDestroy\0", FnNcclCommDestroy),
+                nccl_group_start: sym!(b"ncclGroupStart\0", FnNcclGroupStart),
+                nccl_group_end: sym!(b"ncclGroupEnd\0", FnNcclGroupEnd),
+                nccl_send: sym!(b"ncclSend\0", FnNcclSend),
+                nccl_recv: sym!(b"ncclRecv\0", FnNcclRecv),
+                nccl_all_reduce: sym!(b"ncclAllReduce\0", FnNcclAllReduce),
+                nccl_all_gather: sym!(b"ncclAllGather\0", FnNcclAllGather),
+                nccl_broadcast: sym!(b"ncclBroadcast\0", FnNcclBroadcast),
+                loaded_from,
+                _lib: lib,
+            })
         }
-
-        let (lib, loaded_from) = loaded.ok_or_else(|| {
-            Error::CudaUnavailable(format!(
-                "failed to dynamically load libnccl.so.2 (set STRASSEN_NCCL_PATH or LD_LIBRARY_PATH): {}",
-                errors.join("; ")
-            ))
-        })?;
-
-        macro_rules! sym {
-            ($name:literal, $ty:ty) => {{
-                // SAFETY: Symbol names and C-ABI signatures match NVIDIA `nccl.h` 2.x.
-                let s = unsafe { lib.get::<$ty>($name) }.map_err(|e| {
-                    Error::CudaUnavailable(format!(
-                        "missing NCCL symbol {} in {loaded_from}: {e}",
-                        String::from_utf8_lossy($name)
-                    ))
-                })?;
-                *s
-            }};
-        }
-
-        Ok(Self {
-            nccl_get_version: sym!(b"ncclGetVersion\0", FnNcclGetVersion),
-            nccl_get_error_string: sym!(b"ncclGetErrorString\0", FnNcclGetErrorString),
-            nccl_comm_init_all: sym!(b"ncclCommInitAll\0", FnNcclCommInitAll),
-            nccl_comm_destroy: sym!(b"ncclCommDestroy\0", FnNcclCommDestroy),
-            nccl_group_start: sym!(b"ncclGroupStart\0", FnNcclGroupStart),
-            nccl_group_end: sym!(b"ncclGroupEnd\0", FnNcclGroupEnd),
-            nccl_send: sym!(b"ncclSend\0", FnNcclSend),
-            nccl_recv: sym!(b"ncclRecv\0", FnNcclRecv),
-            nccl_all_reduce: sym!(b"ncclAllReduce\0", FnNcclAllReduce),
-            nccl_all_gather: sym!(b"ncclAllGather\0", FnNcclAllGather),
-            nccl_broadcast: sym!(b"ncclBroadcast\0", FnNcclBroadcast),
-            loaded_from,
-            _lib: lib,
-        })
     }
 
     /// Library name or path from which `libnccl.so.2` was loaded.
@@ -620,6 +632,7 @@ fn validate_device_list(devices: &[c_int]) -> Result<()> {
 }
 
 /// Build an ordered list of candidate `libnccl.so.2` names/paths without invoking any subprocess.
+#[cfg(not(target_os = "windows"))]
 fn discover_nccl_candidates() -> Vec<String> {
     let mut out = Vec::new();
     let mut push_unique = |candidate: String| {
@@ -739,10 +752,21 @@ mod tests {
         assert!(validate_device_list(&[0, 1, 2, 3, 4, 5, 6]).is_ok());
     }
 
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn discover_nccl_candidates_includes_standard_sonames() {
         let candidates = discover_nccl_candidates();
         assert!(candidates.iter().any(|c| c == "libnccl.so.2"));
         assert!(candidates.iter().any(|c| c == "libnccl.so"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn nccl_load_returns_unsupported_on_windows() {
+        let err = NcclLib::load().err().expect("NCCL must fail cleanly on Windows");
+        assert!(
+            matches!(err, Error::Unsupported(ref msg) if msg.contains("Linux-only")),
+            "expected Unsupported Linux-only error, got {err:?}"
+        );
     }
 }

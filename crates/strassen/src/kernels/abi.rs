@@ -1067,6 +1067,23 @@ impl KernelSidecarBundle {
         })
     }
 
+    /// Auto-discover and open the OS-appropriate per-SM kernel sidecar library for `arch`
+    /// (`STRASSEN_SIDECAR_PATH`, exe directory, `~/.cozy/runtime/strassen/`, `crates/strassen/kernels/`).
+    pub fn discover_and_load(arch: crate::kernels::SmArch) -> Result<Self> {
+        let path = crate::kernels::discover_sidecar_path(arch).ok_or_else(|| {
+            let searched: Vec<String> = crate::kernels::sidecar_search_candidates(arch)
+                .into_iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            Error::Kernel(format!(
+                "could not locate {} (searched: {})",
+                arch.sidecar_filename(),
+                searched.join(", ")
+            ))
+        })?;
+        Self::load(&path)
+    }
+
     /// Whether the loaded sidecar exports all required BF16 elementwise/norm/RoPE/SDPA/Euler ops.
     #[inline]
     pub fn has_elementwise(&self) -> bool {
@@ -1228,6 +1245,61 @@ mod tests {
             assert!(
                 cudnn_src.contains(sym),
                 "strassen_cudnn.cu is missing expected C-ABI entrypoint `{sym}`"
+            );
+        }
+    }
+
+    #[test]
+    fn csrc_defines_cross_platform_export_macro_and_win32_cudnn_loader() {
+        let files = [
+            ("strassen_elementwise.cu", include_str!("../../csrc/strassen_elementwise.cu")),
+            ("strassen_cudnn.cu", include_str!("../../csrc/strassen_cudnn.cu")),
+            ("strassen_conv_vae.cu", include_str!("../../csrc/strassen_conv_vae.cu")),
+            ("strassen_cozy_shim.cu", include_str!("../../csrc/strassen_cozy_shim.cu")),
+        ];
+        for (name, src) in files {
+            assert!(
+                src.contains("#define STRASSEN_EXPORT __declspec(dllexport)"),
+                "{name} must export symbols with __declspec(dllexport) on _WIN32"
+            );
+            assert!(
+                src.contains("#define STRASSEN_EXPORT __attribute__((visibility(\"default\")))"),
+                "{name} must export symbols with default visibility on Unix"
+            );
+            // Every top-level C-ABI entrypoint inside `extern "C"` must carry `STRASSEN_EXPORT`.
+            let extern_c = src
+                .split("extern \"C\" {")
+                .nth(1)
+                .unwrap_or_else(|| panic!("{name} missing extern \"C\" block"));
+            for line in extern_c.lines() {
+                let trimmed = line.trim_start();
+                if (trimmed.starts_with("int strassen_") || trimmed.starts_with("int cozy_"))
+                    && trimmed.contains('(')
+                {
+                    panic!("{name} has unexported C-ABI entrypoint: {trimmed}");
+                }
+            }
+            assert!(
+                extern_c.contains("STRASSEN_EXPORT int "),
+                "{name} extern \"C\" block has no STRASSEN_EXPORT entrypoints"
+            );
+        }
+
+        let cudnn_src = include_str!("../../csrc/strassen_cudnn.cu");
+        for required in [
+            "#ifdef _WIN32",
+            "LoadLibraryA",
+            "GetProcAddress",
+            "cudnn64_9.dll",
+            "cudnn_graph64_9.dll",
+            "cudnn_ops64_9.dll",
+            "cudnn_cnn64_9.dll",
+            "dlopen",
+            "dlsym",
+        ] {
+            assert!(
+                cudnn_src.contains(required),
+                "strassen_cudnn.cu missing cross-platform cuDNN token `{required}`"
             );
         }
     }

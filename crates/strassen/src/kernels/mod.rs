@@ -19,7 +19,11 @@ pub mod catalog;
 pub use catalog::{
     KernelCategory, KernelDescriptor, KernelRegistry, NATIVE_KERNEL_INVENTORY, SmArch,
     TARGET_BUNDLE_FOOTPRINT_MAX_MIB, TARGET_BUNDLE_FOOTPRINT_MIN_MIB,
-    TARGET_PER_SM_SIDECAR_MAX_MIB, TARGET_PER_SM_SIDECAR_MIN_MIB,
+    TARGET_PER_SM_SIDECAR_MAX_MIB, TARGET_PER_SM_SIDECAR_MIN_MIB, cublaslt_library_candidates,
+    cublaslt_library_candidates_for_os, cuda_driver_library_candidates,
+    cuda_driver_library_candidates_for_os, cudnn_library_candidates,
+    cudnn_library_candidates_for_os, discover_sidecar_path, sidecar_search_candidates,
+    sidecar_search_candidates_with,
 };
 
 use serde::{Deserialize, Serialize};

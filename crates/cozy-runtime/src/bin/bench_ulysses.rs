@@ -1018,11 +1018,26 @@ mod cuda_bench {
         }
         let runtime = CudaBlockGraphRuntime::new_on_device(0, 0).map_err(|e| e.to_string())?;
         let sm = runtime.sm_code().map_err(|e| e.to_string())?;
-        let name = format!("libstrassen_kernels_sm{sm}.so");
+        let arch = strassen::kernels::SmArch::from_sm_code(sm);
+        if let Some(arch) = arch
+            && let Some(found) = strassen::kernels::discover_sidecar_path(arch)
+        {
+            return Ok(found);
+        }
+        let name = arch.map_or_else(
+            || {
+                if cfg!(target_os = "windows") {
+                    format!("strassen_kernels_sm{sm}.dll")
+                } else {
+                    format!("libstrassen_kernels_sm{sm}.so")
+                }
+            },
+            strassen::kernels::SmArch::sidecar_filename,
+        );
         for dir in [
             PathBuf::from("."),
             PathBuf::from("target/release"),
-            PathBuf::from("crates/kernels"),
+            PathBuf::from("crates/strassen/kernels"),
         ] {
             let candidate = dir.join(&name);
             if candidate.is_file() {
@@ -1030,7 +1045,7 @@ mod cuda_bench {
             }
         }
         Err(format!(
-            "could not auto-discover {name}; pass `--sidecar ./libstrassen_kernels_sm{sm}.so` explicitly"
+            "could not auto-discover {name}; pass `--sidecar ./{name}` explicitly"
         ))
     }
 

@@ -81,6 +81,8 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("CUDA execution unavailable: {0}")]
     CudaUnavailable(String),
+    #[error("unsupported: {0}")]
+    Unsupported(String),
 }
 
 /// Offline inspection report produced by `--inspect-plan` on a `tensorfs` checkpoint.

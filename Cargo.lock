@@ -761,6 +761,7 @@ dependencies = [
  "flux-2",
  "ltx-2-5",
  "minimax-h3",
+ "platform",
  "qwen-image-2",
  "sdxl",
  "serde",

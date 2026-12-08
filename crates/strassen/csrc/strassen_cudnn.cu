@@ -13,7 +13,23 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
+
+#ifdef _WIN32
+#define STRASSEN_EXPORT __declspec(dllexport)
+#else
+#define STRASSEN_EXPORT __attribute__((visibility("default")))
+#endif
 
 #include <cmath>
 #include <cstddef>
@@ -265,11 +281,16 @@ inline int align_for_nhwc(int channels, uintptr_t ptr) {
 }
 
 // ---------------------------------------------------------------------------
-// Dynamic symbol table loaded from libcudnn.so.9 (+ split cuDNN 9 libs)
+// Dynamic symbol table loaded from cuDNN 9 (Windows DLLs or Linux .so.9)
 // ---------------------------------------------------------------------------
 
 struct CudnnApi {
-    void* libs[4] = {nullptr, nullptr, nullptr, nullptr};
+#ifdef _WIN32
+    using LibHandle = HMODULE;
+#else
+    using LibHandle = void*;
+#endif
+    LibHandle libs[4] = {nullptr, nullptr, nullptr, nullptr};
     int num_libs = 0;
 
     // Core
@@ -329,7 +350,11 @@ struct CudnnApi {
     template <typename Fn>
     bool load_sym(const char* name, Fn& out) {
         for (int i = 0; i < num_libs; ++i) {
+#ifdef _WIN32
+            FARPROC p = GetProcAddress(libs[i], name);
+#else
             void* p = dlsym(libs[i], name);
+#endif
             if (p != nullptr) {
                 out = reinterpret_cast<Fn>(p);
                 return true;
@@ -338,11 +363,15 @@ struct CudnnApi {
         return false;
     }
 
-    void try_dlopen(const char* soname) {
+    void try_dlopen(const char* name) {
         if (num_libs >= 4) {
             return;
         }
-        void* h = dlopen(soname, RTLD_LAZY | RTLD_GLOBAL);
+#ifdef _WIN32
+        HMODULE h = LoadLibraryA(name);
+#else
+        void* h = dlopen(name, RTLD_LAZY | RTLD_GLOBAL);
+#endif
         if (h != nullptr) {
             libs[num_libs++] = h;
         }
@@ -355,6 +384,12 @@ struct CudnnApi {
         init_attempted = true;
 
         // Load cuDNN 9 umbrella + split libraries (works with both system packages and wheels).
+#ifdef _WIN32
+        try_dlopen("cudnn64_9.dll");
+        try_dlopen("cudnn_graph64_9.dll");
+        try_dlopen("cudnn_ops64_9.dll");
+        try_dlopen("cudnn_cnn64_9.dll");
+#else
         try_dlopen("libcudnn.so.9");
         if (num_libs == 0) {
             try_dlopen("libcudnn.so");
@@ -362,6 +397,7 @@ struct CudnnApi {
         try_dlopen("libcudnn_graph.so.9");
         try_dlopen("libcudnn_cnn.so.9");
         try_dlopen("libcudnn_ops.so.9");
+#endif
 
         if (num_libs == 0) {
             return;
@@ -1278,7 +1314,7 @@ int execute_conv2d_classic_locked(
 
 extern "C" {
 
-int strassen_cudnn_sdpa_available() {
+STRASSEN_EXPORT int strassen_cudnn_sdpa_available() {
     auto& g = strassen_cudnn::state();
     std::lock_guard<std::mutex> lock(g.mu);
     g.api.ensure_loaded();
@@ -1289,7 +1325,7 @@ int strassen_cudnn_sdpa_available() {
     return strassen_cudnn::ensure_device_handle_locked(g, dev, true) != nullptr ? 1 : 0;
 }
 
-int strassen_cudnn_sdpa_prepare(
+STRASSEN_EXPORT int strassen_cudnn_sdpa_prepare(
     int batch,
     int heads,
     int seq_q,
@@ -1335,7 +1371,7 @@ int strassen_cudnn_sdpa_prepare(
                                 : static_cast<int>(cudaErrorNotSupported);
 }
 
-int strassen_cudnn_sdpa_bf16(
+STRASSEN_EXPORT int strassen_cudnn_sdpa_bf16(
     const void* q,
     const void* k,
     const void* v,
@@ -1450,7 +1486,7 @@ int strassen_cudnn_sdpa_bf16(
     return rc;
 }
 
-int strassen_cudnn_conv2d_available() {
+STRASSEN_EXPORT int strassen_cudnn_conv2d_available() {
     auto& g = strassen_cudnn::state();
     std::lock_guard<std::mutex> lock(g.mu);
     g.api.ensure_loaded();
@@ -1461,7 +1497,7 @@ int strassen_cudnn_conv2d_available() {
     return strassen_cudnn::ensure_device_handle_locked(g, dev, true) != nullptr ? 1 : 0;
 }
 
-int strassen_cudnn_conv2d_nhwc_prepare(
+STRASSEN_EXPORT int strassen_cudnn_conv2d_nhwc_prepare(
     int n,
     int c_in,
     int h_in,
@@ -1514,7 +1550,7 @@ int strassen_cudnn_conv2d_nhwc_prepare(
                                 : static_cast<int>(cudaErrorNotSupported);
 }
 
-int strassen_cudnn_conv2d_prepare(
+STRASSEN_EXPORT int strassen_cudnn_conv2d_prepare(
     int n,
     int c_in,
     int h_in,
@@ -1563,7 +1599,7 @@ int strassen_cudnn_conv2d_prepare(
                : static_cast<int>(cudaErrorNotSupported);
 }
 
-int strassen_cudnn_conv2d_nhwc_bf16(
+STRASSEN_EXPORT int strassen_cudnn_conv2d_nhwc_bf16(
     const void* x_nhwc,
     const void* w_nhwc,
     void* y_nhwc,
@@ -1628,7 +1664,7 @@ int strassen_cudnn_conv2d_nhwc_bf16(
         workspace, workspace_bytes, capturing, stream);
 }
 
-int strassen_cudnn_conv2d_bf16(
+STRASSEN_EXPORT int strassen_cudnn_conv2d_bf16(
     const void* x,
     const void* w,
     void* y,

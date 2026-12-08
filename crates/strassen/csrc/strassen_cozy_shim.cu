@@ -9,6 +9,12 @@
 
 #include "gemm/int8.h"
 
+#ifdef _WIN32
+#define STRASSEN_EXPORT __declspec(dllexport)
+#else
+#define STRASSEN_EXPORT __attribute__((visibility("default")))
+#endif
+
 namespace {
 
 struct FixedWorkspace {
@@ -28,7 +34,7 @@ void* allocate_fixed_workspace(size_t bytes, void* context) {
 
 extern "C" {
 
-int cozy_int8_rotate_quantize(
+STRASSEN_EXPORT int cozy_int8_rotate_quantize(
     const void* x,
     bool x_half,
     int8_t* q,
@@ -42,7 +48,7 @@ int cozy_int8_rotate_quantize(
         x, x_half, q, scales, m, k, prologue != nullptr ? *prologue : empty, stream));
 }
 
-int cozy_fp8_quantize(
+STRASSEN_EXPORT int cozy_fp8_quantize(
     const void* x,
     bool x_half,
     void* q,
@@ -56,7 +62,7 @@ int cozy_fp8_quantize(
         x, x_half, q, scales, m, k, prologue != nullptr ? *prologue : empty, stream));
 }
 
-int cozy_int8_mma_sync_gemm(
+STRASSEN_EXPORT int cozy_int8_mma_sync_gemm(
     const int8_t* q,
     const int8_t* w,
     const float* scales,
@@ -79,7 +85,7 @@ int cozy_int8_mma_sync_gemm(
         q, w, scales, w_scale, bias, out, ldo, out_half, m, n, k, sms, config, ws, stream));
 }
 
-int cozy_int8_gemv(
+STRASSEN_EXPORT int cozy_int8_gemv(
     const void* x,
     bool x_half,
     const int8_t* w,

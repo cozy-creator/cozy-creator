@@ -20,6 +20,8 @@
 //! - `norm/`: Fused Q/K RMSNorm + Split-Half / Interleaved RoPE (`rms_rope.cu`, `rope_device.cuh`).
 //! - `conv/`: 2D/3D VAE `conv8`, `norm_pad`, `conv8_stats`, `conv8_quant`, `conv8_temporal`.
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 use super::QuantLane;
@@ -135,13 +137,26 @@ impl SmArch {
         }
     }
 
-    /// Canonical per-SM C-ABI sidecar shared library file name loaded at runtime via `libloading`
-    /// (`libstrassen_kernels_sm{86,89,90,120}.so` on Unix, `strassen_kernels_sm{...}.dll` on Windows).
-    pub fn sidecar_filename(self) -> String {
-        if cfg!(target_os = "windows") {
+    /// Canonical per-SM C-ABI sidecar shared library file name for an explicit target OS
+    /// (`strassen_kernels_sm{code}.dll` on Windows, `libstrassen_kernels_sm{code}.so` on Unix).
+    pub fn sidecar_filename_for_os(self, is_windows: bool) -> String {
+        if is_windows {
             format!("strassen_kernels_sm{}.dll", self.sm_code())
         } else {
             format!("libstrassen_kernels_sm{}.so", self.sm_code())
+        }
+    }
+
+    /// Canonical per-SM C-ABI sidecar shared library file name loaded at runtime via `libloading`
+    /// (`libstrassen_kernels_sm{86,89,90,120}.so` on Unix, `strassen_kernels_sm{...}.dll` on Windows).
+    pub fn sidecar_filename(self) -> String {
+        #[cfg(target_os = "windows")]
+        {
+            self.sidecar_filename_for_os(true)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.sidecar_filename_for_os(false)
         }
     }
 
@@ -149,6 +164,176 @@ impl SmArch {
     pub fn elementwise_fatbin_filename(self) -> String {
         format!("strassen_elementwise_sm{}.fatbin", self.sm_code())
     }
+}
+
+/// Ordered CUDA Driver dynamic library candidates for an explicit target OS.
+///
+/// - Windows: `["nvcuda.dll"]`
+/// - Linux / Unix: `["libcuda.so.1", "libcuda.so"]`
+pub const fn cuda_driver_library_candidates_for_os(is_windows: bool) -> &'static [&'static str] {
+    if is_windows {
+        &["nvcuda.dll"]
+    } else {
+        &["libcuda.so.1", "libcuda.so"]
+    }
+}
+
+/// Ordered CUDA Driver dynamic library candidates for the current target OS.
+pub const fn cuda_driver_library_candidates() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        cuda_driver_library_candidates_for_os(true)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        cuda_driver_library_candidates_for_os(false)
+    }
+}
+
+/// Ordered cuBLASLt dynamic library candidates for an explicit target OS.
+///
+/// - Windows: `["cublasLt64_13.dll", "cublasLt64_12.dll"]`
+/// - Linux / Unix: `["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"]`
+pub const fn cublaslt_library_candidates_for_os(is_windows: bool) -> &'static [&'static str] {
+    if is_windows {
+        &["cublasLt64_13.dll", "cublasLt64_12.dll"]
+    } else {
+        &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"]
+    }
+}
+
+/// Ordered cuBLASLt dynamic library candidates for the current target OS.
+pub const fn cublaslt_library_candidates() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        cublaslt_library_candidates_for_os(true)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        cublaslt_library_candidates_for_os(false)
+    }
+}
+
+/// Ordered cuDNN 9 dynamic library candidates for an explicit target OS.
+///
+/// - Windows: `["cudnn64_9.dll", "cudnn_graph64_9.dll", "cudnn_ops64_9.dll", "cudnn_cnn64_9.dll"]`
+/// - Linux / Unix: `["libcudnn.so.9", "libcudnn.so", "libcudnn_graph.so.9", "libcudnn_cnn.so.9", "libcudnn_ops.so.9"]`
+pub const fn cudnn_library_candidates_for_os(is_windows: bool) -> &'static [&'static str] {
+    if is_windows {
+        &[
+            "cudnn64_9.dll",
+            "cudnn_graph64_9.dll",
+            "cudnn_ops64_9.dll",
+            "cudnn_cnn64_9.dll",
+        ]
+    } else {
+        &[
+            "libcudnn.so.9",
+            "libcudnn.so",
+            "libcudnn_graph.so.9",
+            "libcudnn_cnn.so.9",
+            "libcudnn_ops.so.9",
+        ]
+    }
+}
+
+/// Ordered cuDNN 9 dynamic library candidates for the current target OS.
+pub const fn cudnn_library_candidates() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        cudnn_library_candidates_for_os(true)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        cudnn_library_candidates_for_os(false)
+    }
+}
+
+/// Build the ordered list of Strassen kernel sidecar search paths for `arch` using explicit
+/// inputs (for deterministic cross-OS testing without mutating process environment variables):
+///
+/// 1. `STRASSEN_SIDECAR_PATH` (`env_override`, file path or directory containing the sidecar)
+/// 2. Executable directory (`<exe_dir>/<sidecar_filename>`)
+/// 3. User runtime cache (`<home>/.cozy/runtime/strassen/<sidecar_filename>`)
+/// 4. Workspace checkout (`crates/strassen/kernels/<sidecar_filename>`)
+pub fn sidecar_search_candidates_with(
+    arch: SmArch,
+    is_windows: bool,
+    env_override: Option<&Path>,
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let filename = arch.sidecar_filename_for_os(is_windows);
+    let mut out = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !path.as_os_str().is_empty() && !out.contains(&path) {
+            out.push(path);
+        }
+    };
+
+    if let Some(override_path) = env_override
+        && !override_path.as_os_str().is_empty()
+    {
+        if override_path.is_dir() {
+            push_unique(override_path.join(&filename));
+        } else {
+            push_unique(override_path.to_path_buf());
+        }
+    }
+
+    if let Some(dir) = exe_dir {
+        push_unique(dir.join(&filename));
+    }
+
+    if let Some(home) = home_dir {
+        push_unique(
+            home.join(".cozy")
+                .join("runtime")
+                .join("strassen")
+                .join(&filename),
+        );
+    }
+
+    push_unique(
+        PathBuf::from("crates")
+            .join("strassen")
+            .join("kernels")
+            .join(&filename),
+    );
+
+    out
+}
+
+/// Ordered candidate filesystem paths for locating `arch`'s Strassen kernel sidecar on the
+/// current host (`STRASSEN_SIDECAR_PATH`, exe directory, `~/.cozy/runtime/strassen/`, and
+/// `crates/strassen/kernels/`).
+pub fn sidecar_search_candidates(arch: SmArch) -> Vec<PathBuf> {
+    let env_override = std::env::var_os("STRASSEN_SIDECAR_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let home_dir = std::env::home_dir();
+    #[cfg(target_os = "windows")]
+    let is_windows = true;
+    #[cfg(not(target_os = "windows"))]
+    let is_windows = false;
+
+    sidecar_search_candidates_with(
+        arch,
+        is_windows,
+        env_override.as_deref(),
+        exe_dir.as_deref(),
+        home_dir.as_deref(),
+    )
+}
+
+/// Return the first existing Strassen kernel sidecar file on disk for `arch`.
+pub fn discover_sidecar_path(arch: SmArch) -> Option<PathBuf> {
+    sidecar_search_candidates(arch)
+        .into_iter()
+        .find(|p| p.is_file())
 }
 
 /// Functional category of a native CUDA kernel.
@@ -747,5 +932,137 @@ mod tests {
         assert!(SmArch::Sm90.prefers_cudnn_sdpa());
         assert_eq!(SmArch::from_sm_code(100), Some(SmArch::Sm100));
         assert_eq!(SmArch::from_sm_code(120), Some(SmArch::Sm120));
+    }
+
+    #[test]
+    fn os_aware_cuda_cublas_cudnn_library_candidates() {
+        assert_eq!(cuda_driver_library_candidates_for_os(true), &["nvcuda.dll"]);
+        assert_eq!(
+            cuda_driver_library_candidates_for_os(false),
+            &["libcuda.so.1", "libcuda.so"]
+        );
+
+        assert_eq!(
+            cublaslt_library_candidates_for_os(true),
+            &["cublasLt64_13.dll", "cublasLt64_12.dll"]
+        );
+        assert_eq!(
+            cublaslt_library_candidates_for_os(false),
+            &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"]
+        );
+
+        assert_eq!(
+            cudnn_library_candidates_for_os(true),
+            &[
+                "cudnn64_9.dll",
+                "cudnn_graph64_9.dll",
+                "cudnn_ops64_9.dll",
+                "cudnn_cnn64_9.dll",
+            ]
+        );
+        assert_eq!(
+            cudnn_library_candidates_for_os(false),
+            &[
+                "libcudnn.so.9",
+                "libcudnn.so",
+                "libcudnn_graph.so.9",
+                "libcudnn_cnn.so.9",
+                "libcudnn_ops.so.9",
+            ]
+        );
+
+        // Verify current-OS wrappers agree with `cfg!(target_os = "windows")`.
+        assert_eq!(
+            cuda_driver_library_candidates(),
+            cuda_driver_library_candidates_for_os(cfg!(target_os = "windows"))
+        );
+        assert_eq!(
+            cublaslt_library_candidates(),
+            cublaslt_library_candidates_for_os(cfg!(target_os = "windows"))
+        );
+        assert_eq!(
+            cudnn_library_candidates(),
+            cudnn_library_candidates_for_os(cfg!(target_os = "windows"))
+        );
+    }
+
+    #[test]
+    fn sidecar_filename_and_search_candidates_cover_windows_and_linux() {
+        assert_eq!(
+            SmArch::Sm89.sidecar_filename_for_os(true),
+            "strassen_kernels_sm89.dll"
+        );
+        assert_eq!(
+            SmArch::Sm89.sidecar_filename_for_os(false),
+            "libstrassen_kernels_sm89.so"
+        );
+        assert_eq!(
+            SmArch::Sm120.sidecar_filename_for_os(true),
+            "strassen_kernels_sm120.dll"
+        );
+        assert_eq!(
+            SmArch::Sm120.sidecar_filename_for_os(false),
+            "libstrassen_kernels_sm120.so"
+        );
+
+        let win_override = Path::new("C:/custom/strassen_kernels_sm89.dll");
+        let win_exe = Path::new("C:/Program Files/Cozy/bin");
+        let win_home = Path::new("C:/Users/alice");
+        let win_paths = sidecar_search_candidates_with(
+            SmArch::Sm89,
+            true,
+            Some(win_override),
+            Some(win_exe),
+            Some(win_home),
+        );
+        assert_eq!(
+            win_paths,
+            vec![
+                win_override.to_path_buf(),
+                win_exe.join("strassen_kernels_sm89.dll"),
+                win_home
+                    .join(".cozy")
+                    .join("runtime")
+                    .join("strassen")
+                    .join("strassen_kernels_sm89.dll"),
+                PathBuf::from("crates")
+                    .join("strassen")
+                    .join("kernels")
+                    .join("strassen_kernels_sm89.dll"),
+            ]
+        );
+
+        let linux_override = Path::new("/opt/strassen/libstrassen_kernels_sm90.so");
+        let linux_exe = Path::new("/usr/local/bin");
+        let linux_home = Path::new("/home/alice");
+        let linux_paths = sidecar_search_candidates_with(
+            SmArch::Sm90,
+            false,
+            Some(linux_override),
+            Some(linux_exe),
+            Some(linux_home),
+        );
+        assert_eq!(
+            linux_paths,
+            vec![
+                linux_override.to_path_buf(),
+                linux_exe.join("libstrassen_kernels_sm90.so"),
+                linux_home
+                    .join(".cozy")
+                    .join("runtime")
+                    .join("strassen")
+                    .join("libstrassen_kernels_sm90.so"),
+                PathBuf::from("crates")
+                    .join("strassen")
+                    .join("kernels")
+                    .join("libstrassen_kernels_sm90.so"),
+            ]
+        );
+
+        // Directory override appends the target OS sidecar filename.
+        let dir = tempfile::tempdir().unwrap();
+        let dir_paths =
+            sidecar_search_candidates_with(SmArch::Sm86, true, Some(dir.path()), None, None);
+        assert_eq!(dir_paths[0], dir.path().join("strassen_kernels_sm86.dll"));
     }
 }
