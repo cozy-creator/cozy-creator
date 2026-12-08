@@ -31,8 +31,9 @@ pub use config::{
 pub use model::{
     MOSSImageTransformer, MossDiTBlock, MossEndpoint, MossForwardMode, MossImagePipeline,
     MossPinnedModules, MossRefKvCache, MossStepState, MossVae, TextBlock, TextProjection,
-    build_moss_rope_table, moss_image_positions, moss_joint_positions, moss_reference_positions,
-    moss_step_geometry_hash, moss_text_positions, moss_timestep_sinusoidal_bf16, moss_vae_config,
+    build_moss_rope_table, moss_cfg_geometry_hash, moss_image_positions, moss_joint_positions,
+    moss_reference_positions, moss_step_geometry_hash, moss_text_positions,
+    moss_timestep_sinusoidal_bf16, moss_vae_config,
 };
 pub use strassen::scheduler::{
     MOSS_DEFAULT_SHIFT, MOSS_DEFAULT_TRAIN_TIMESTEPS, MOSS_DEFAULT_TRAINING_SHIFT,

@@ -23,9 +23,9 @@ use crate::config::{
 };
 use crate::model::{
     MOSSImageTransformer, MossEndpoint, MossForwardMode, MossImagePipeline, MossRefKvCache,
-    MossStepState, MossVae, build_moss_rope_table, deterministic_bf16_vec, moss_image_positions,
-    moss_joint_positions, moss_reference_positions, moss_step_geometry_hash, moss_text_positions,
-    moss_timestep_sinusoidal_bf16, moss_vae_config,
+    MossStepState, MossVae, build_moss_rope_table, deterministic_bf16_vec, moss_cfg_geometry_hash,
+    moss_image_positions, moss_joint_positions, moss_reference_positions, moss_step_geometry_hash,
+    moss_text_positions, moss_timestep_sinusoidal_bf16, moss_vae_config,
 };
 use crate::{LayoutRegion, MOSS_MAX_TEXT_TOKENS, compile_layout_prompt, pixel_box};
 
@@ -1210,4 +1210,190 @@ fn encode_text_stages_host_context_and_validates_dtype_length_and_guidance() {
         pipe.generate(&req_long_npe, &mut cb),
         Err(strassen::Error::Config(_))
     ));
+}
+
+#[test]
+fn fused_denoise_step_cfg_uses_single_step_graph_and_matches_two_pass_cfg() {
+    let cfg = tiny_config(vec![1]);
+    let engine = Engine::cpu(SmArch::Sm89);
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).expect("ctx");
+
+    // 1. Verify `moss_cfg_geometry_hash` covers cond/uncond lengths, ref_kv_len, skip set, and mode.
+    let h_base = moss_cfg_geometry_hash(4, 5, 3, 2, 32, &[1]);
+    assert_ne!(h_base, moss_cfg_geometry_hash(4, 6, 3, 2, 32, &[1]));
+    assert_ne!(h_base, moss_cfg_geometry_hash(4, 5, 4, 2, 32, &[1]));
+    assert_ne!(h_base, moss_cfg_geometry_hash(4, 5, 3, 0, 32, &[1]));
+    assert_ne!(h_base, moss_cfg_geometry_hash(4, 5, 3, 2, 32, &[2]));
+    assert_ne!(
+        h_base,
+        moss_step_geometry_hash(MossForwardMode::Denoise, 4, 5, 2, 32, false, &[1])
+    );
+    assert_eq!(h_base, moss_cfg_geometry_hash(4, 5, 3, 2, 32, &[1, 1]));
+
+    // 2. Compare single-pass fused `denoise_step_cfg` against separate two-pass `forward_velocity`
+    // with distinct prompt lengths (`5` vs `3`), `uncond_skip_layers = [1]`, and `t = 0` ref KV cache.
+    let loader_a = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 808);
+    let mut model_fused = MOSSImageTransformer::load(cfg.clone(), &loader_a).expect("load fused");
+    let loader_b = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 808);
+    let mut model_split = MOSSImageTransformer::load(cfg.clone(), &loader_b).expect("load split");
+
+    let (rows, cols) = (2usize, 2usize);
+    let img_tokens = rows * cols;
+    let (cond_txt, uncond_txt) = (5usize, 3usize);
+    let ref_tokens = 2usize;
+
+    let rope_c =
+        build_moss_rope_table(&ctx, &cfg, &moss_joint_positions(rows, cols, cond_txt)).unwrap();
+    let rope_u =
+        build_moss_rope_table(&ctx, &cfg, &moss_joint_positions(rows, cols, uncond_txt)).unwrap();
+    let rope_ref =
+        build_moss_rope_table(&ctx, &cfg, &moss_reference_positions(&[(1, 2)])).unwrap();
+
+    let mut state_fused = MossStepState::allocate(
+        &ctx,
+        &cfg,
+        img_tokens,
+        cond_txt,
+        rope_c.clone(),
+        Some(uncond_txt),
+        Some(rope_u.clone()),
+    )
+    .unwrap();
+    let mut state_split = MossStepState::allocate(
+        &ctx,
+        &cfg,
+        img_tokens,
+        cond_txt,
+        rope_c,
+        Some(uncond_txt),
+        Some(rope_u),
+    )
+    .unwrap();
+
+    ctx.begin_step();
+    let init_lat = deterministic_bf16_vec(12, img_tokens * cfg.latent_channels, 0.25);
+    let ref_bytes = deterministic_bf16_vec(13, ref_tokens * cfg.latent_channels, 0.25);
+    let pos_bytes = deterministic_bf16_vec(14, cond_txt * cfg.text_dim, 0.2);
+    let neg_bytes = deterministic_bf16_vec(15, uncond_txt * cfg.text_dim, 0.2);
+
+    ctx.upload_bf16_into(&mut state_fused.latent_x, &init_lat)
+        .unwrap();
+    ctx.upload_bf16_into(&mut state_split.latent_x, &init_lat)
+        .unwrap();
+
+    let mut ref_lat = ctx
+        .alloc_persistent([ref_tokens, cfg.latent_channels], DType::Bf16)
+        .unwrap();
+    ctx.upload_bf16_into(&mut ref_lat, &ref_bytes).unwrap();
+    let ref_kv = model_fused
+        .precompute_ref_kv(&mut ctx, &ref_lat, &rope_ref, None)
+        .unwrap();
+
+    let pos_t = Tensor::from_host_bf16(&pos_bytes, [cond_txt, cfg.text_dim]).unwrap();
+    let neg_t = Tensor::from_host_bf16(&neg_bytes, [uncond_txt, cfg.text_dim]).unwrap();
+    model_fused
+        .encode_text_into(&ctx, &pos_t, &mut state_fused.text_hidden_cond)
+        .unwrap();
+    model_fused
+        .encode_text_into(
+            &ctx,
+            &neg_t,
+            state_fused.text_hidden_uncond.as_mut().unwrap(),
+        )
+        .unwrap();
+    model_split
+        .encode_text_into(&ctx, &pos_t, &mut state_split.text_hidden_cond)
+        .unwrap();
+    model_split
+        .encode_text_into(
+            &ctx,
+            &neg_t,
+            state_split.text_hidden_uncond.as_mut().unwrap(),
+        )
+        .unwrap();
+
+    // 2a. Eager CPU bit-exact parity across 3 steps: single-pass fused `denoise_step_cfg`
+    // matches separate two-pass `forward_velocity` + `cfg_blend` + `euler_step_in_place` bit-for-bit!
+    let schedule = [(900.0_f32, -0.3_f32), (600.0, -0.3), (300.0, -0.3)];
+    let runs_before = model_fused.blocks.total_runs();
+    for (step_idx, &(timestep, dt)) in schedule.iter().enumerate() {
+        model_fused
+            .denoise_step_cfg(
+                &mut ctx,
+                &mut state_fused,
+                None,
+                timestep,
+                3.0,
+                dt,
+                Some(&ref_kv),
+                step_idx,
+                schedule.len(),
+            )
+            .expect("fused denoise_step_cfg eager");
+
+        // Reference two-pass CFG on `model_split` (uncond -> cond -> cfg_blend -> euler).
+        model_split
+            .forward_velocity(
+                &mut ctx,
+                &mut state_split,
+                None,
+                timestep,
+                true,
+                Some(&ref_kv),
+                step_idx,
+                schedule.len(),
+            )
+            .unwrap();
+        model_split
+            .forward_velocity(
+                &mut ctx,
+                &mut state_split,
+                None,
+                timestep,
+                false,
+                Some(&ref_kv),
+                step_idx,
+                schedule.len(),
+            )
+            .unwrap();
+        ctx.scope(|s| {
+            let uncond = state_split.pred_uncond.as_ref().unwrap();
+            let guided = nn::cfg_blend(s, uncond, &state_split.pred_out, 3.0)?;
+            nn::copy_into(s, &guided, &mut state_split.pred_out)?;
+            nn::euler_step_in_place(s, &mut state_split.latent_x, &state_split.pred_out, dt)
+        })
+        .unwrap();
+    }
+
+    let n = cfg.num_layers as u64;
+    // Each block streamed ONCE per CFG step (3 * num_layers, NOT 6 * num_layers).
+    assert_eq!(model_fused.blocks.total_runs() - runs_before, 3 * n);
+    assert_eq!(
+        ctx.to_host_bytes(&state_fused.latent_x).unwrap(),
+        ctx.to_host_bytes(&state_split.latent_x).unwrap(),
+        "single-pass fused denoise_step_cfg must match two-pass CFG bit-for-bit"
+    );
+
+    // 2b. Single `StepGraph` lifecycle across 3 CFG steps: warmup -> capture -> replay, 0 invalidations!
+    let mut graph = StepGraph::new(true);
+    for (step_idx, &(timestep, dt)) in schedule.iter().enumerate() {
+        model_fused
+            .denoise_step_cfg(
+                &mut ctx,
+                &mut state_fused,
+                Some(&mut graph),
+                timestep,
+                3.0,
+                dt,
+                Some(&ref_kv),
+                step_idx,
+                schedule.len(),
+            )
+            .expect("fused denoise_step_cfg with single StepGraph");
+    }
+    let stats = graph.stats();
+    assert_eq!(stats.warmups, n);
+    assert_eq!(stats.captures, n);
+    assert_eq!(stats.replays, n);
+    assert_eq!(stats.invalidations, 0);
 }

@@ -56,6 +56,7 @@ pub enum MossEndpoint {
 pub enum MossForwardMode {
     Denoise = 0,
     RefKvPrecompute = 1,
+    DenoiseCfg = 2,
 }
 
 /// Deterministic 64-bit `StepGraph` geometry hash capturing mode, image/text/ref sequence lengths,
@@ -85,6 +86,32 @@ pub fn moss_step_geometry_hash(
     } else {
         dims.push(0);
     }
+    geometry_hash(&dims)
+}
+
+/// Deterministic 64-bit `StepGraph` geometry hash for a fused single-pass CFG step
+/// ([`MossForwardMode::DenoiseCfg`]), capturing both conditional and unconditional text lengths,
+/// reference KV length, image tokens, hidden dim, and canonical `uncond_skip_layers`.
+pub fn moss_cfg_geometry_hash(
+    img_tokens: usize,
+    cond_txt_tokens: usize,
+    uncond_txt_tokens: usize,
+    ref_kv_len: usize,
+    dim: usize,
+    uncond_skip_layers: &[usize],
+) -> u64 {
+    let mut sorted = uncond_skip_layers.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut dims = Vec::with_capacity(7 + sorted.len());
+    dims.push(MossForwardMode::DenoiseCfg as usize);
+    dims.push(img_tokens);
+    dims.push(cond_txt_tokens);
+    dims.push(uncond_txt_tokens);
+    dims.push(ref_kv_len);
+    dims.push(dim);
+    dims.push(sorted.len());
+    dims.extend(sorted);
     geometry_hash(&dims)
 }
 
@@ -971,15 +998,17 @@ impl MOSSImageTransformer {
         ctx.scope(|s| nn::euler_step_in_place(s, &mut state.latent_x, &state.pred_out, dt))
     }
 
-    /// Execute one CFG Euler denoising step with `UNCOND_SKIP` active on the negative branch:
-    /// `pred = uncond + guidance * (cond - uncond)`, `latent_x += dt * pred`.
+    /// Execute one fused CFG Euler denoising step with `UNCOND_SKIP` active on the negative branch:
+    /// both `cond` and `uncond` streams traverse each streamed block in turn inside a single
+    /// [`StreamedBlocks::for_each_with_geometry`] pass (eliminating `StepGraph` slot collisions,
+    /// avoiding empty graphs on skipped layers, and streaming each block once per step), then
+    /// blends `pred = uncond + guidance * (cond - uncond)` and updates `latent_x += dt * pred`.
     #[allow(clippy::too_many_arguments)]
     pub fn denoise_step_cfg(
         &mut self,
         ctx: &mut StepCtx,
         state: &mut MossStepState,
-        graphs_cond: Option<&mut StepGraph>,
-        graphs_uncond: Option<&mut StepGraph>,
+        graphs: Option<&mut StepGraph>,
         timestep: f32,
         guidance: f32,
         dt: f32,
@@ -993,30 +1022,136 @@ impl MOSSImageTransformer {
                     .into(),
             ));
         }
+        if let Some(cache) = ref_kv
+            && (cache.num_layers() != self.config.num_layers
+                || cache.num_heads != self.config.num_heads
+                || cache.head_dim != self.config.head_dim)
+        {
+            return Err(strassen::Error::Config(format!(
+                "MossRefKvCache mismatch: cache(layers={}, heads={}, head_dim={}) != model({}, {}, {})",
+                cache.num_layers(),
+                cache.num_heads,
+                cache.head_dim,
+                self.config.num_layers,
+                self.config.num_heads,
+                self.config.head_dim
+            )));
+        }
 
-        // Unconditional pass (skips `uncond_skip_layers`, writes `state.pred_uncond`).
-        self.forward_velocity(
-            ctx,
-            state,
-            graphs_uncond,
-            timestep,
-            true,
-            ref_kv,
-            step_idx,
-            total_steps,
-        )?;
+        let d = self.config.dim;
+        let img_tokens = state.img_tokens;
+        let cond_txt_tokens = state.cond_txt_tokens;
+        let uncond_txt_tokens = state.uncond_txt_tokens;
+        let ref_kv_len = ref_kv.map_or(0, |c| c.ref_tokens);
+        let geom_cfg = moss_cfg_geometry_hash(
+            img_tokens,
+            cond_txt_tokens,
+            uncond_txt_tokens,
+            ref_kv_len,
+            d,
+            &self.config.uncond_skip_layers,
+        );
 
-        // Conditional pass (runs all 42 layers, writes `state.pred_out`).
-        self.forward_velocity(
-            ctx,
-            state,
-            graphs_cond,
-            timestep,
-            false,
-            ref_kv,
-            step_idx,
-            total_steps,
-        )?;
+        ctx.begin_step();
+
+        // 1. Pinned prefix computed ONCE: timestep modulation + shared `video_embedder(latent_x)`
+        // assembled into both `joint_hidden_cond` and `joint_hidden_uncond`.
+        let t_bytes = moss_timestep_sinusoidal_bf16(timestep, self.config.freq_dim);
+        ctx.upload_bf16_into(&mut state.t_sin, &t_bytes)?;
+
+        let text_cond = &state.text_hidden_cond;
+        let text_uncond = state.text_hidden_uncond.as_ref().expect("checked has_cfg");
+        let joint_cond = &mut state.joint_hidden_cond;
+        let joint_uncond = state.joint_hidden_uncond.as_mut().expect("checked has_cfg");
+
+        self.pinned.with_pinned(ctx, |p| {
+            ctx.scope(|s| {
+                let h0 = p.time_embedding_0.forward(s, &state.t_sin)?;
+                let time = p
+                    .time_embedding_2
+                    .forward_with_prologue(s, &h0, LinearPrologue::Silu)?;
+                p.shared_block_modulation
+                    .forward_into(s, &time, &mut state.mod_block)?;
+                p.video_head_modulation
+                    .forward_into(s, &time, &mut state.mod_head)?;
+
+                let mut img_cond_dst = joint_cond.narrow(0, 0, img_tokens)?;
+                let mut txt_cond_dst = joint_cond.narrow(0, img_tokens, cond_txt_tokens)?;
+                p.video_embedder
+                    .forward_into(s, &state.latent_x, &mut img_cond_dst)?;
+                nn::copy_into(s, text_cond, &mut txt_cond_dst)?;
+
+                let mut img_uncond_dst = joint_uncond.narrow(0, 0, img_tokens)?;
+                let mut txt_uncond_dst = joint_uncond.narrow(0, img_tokens, uncond_txt_tokens)?;
+                nn::copy_into(s, &img_cond_dst, &mut img_uncond_dst)?;
+                nn::copy_into(s, text_uncond, &mut txt_uncond_dst)
+            })
+        })?;
+
+        // 2. Single streamed pass over all 42 DiT blocks: each block executes `cond` unconditionally
+        // and `uncond` unless `idx` is in `uncond_skip_layers` (default `{22}`).
+        let mod_block = &state.mod_block;
+        let rope_cond = &state.rope_cond;
+        let rope_uncond = state.rope_uncond.as_ref().expect("checked has_cfg");
+        let skip_layers = &self.config.uncond_skip_layers;
+        self.blocks
+            .for_each_with_geometry(ctx, geom_cfg, graphs, |c, idx, block| {
+                let kv_cond = ref_kv.map(|cache| KvCacheOp::StaticPrefix {
+                    k_prefix: &cache.k_layers[idx],
+                    v_prefix: &cache.v_layers[idx],
+                });
+                block.forward(
+                    c,
+                    joint_cond,
+                    mod_block,
+                    rope_cond,
+                    kv_cond,
+                    idx,
+                    step_idx,
+                    total_steps,
+                )?;
+                if !skip_layers.contains(&idx) {
+                    let kv_uncond = ref_kv.map(|cache| KvCacheOp::StaticPrefix {
+                        k_prefix: &cache.k_layers[idx],
+                        v_prefix: &cache.v_layers[idx],
+                    });
+                    block.forward(
+                        c,
+                        joint_uncond,
+                        mod_block,
+                        rope_uncond,
+                        kv_uncond,
+                        idx,
+                        step_idx,
+                        total_steps,
+                    )?;
+                }
+                Ok(())
+            })?;
+
+        // 3. Pinned velocity head on both image token slices + CFG blend + Euler update.
+        let pred_cond = &mut state.pred_out;
+        let pred_uncond = state.pred_uncond.as_mut().expect("checked has_cfg");
+        self.pinned.with_pinned(ctx, |p| {
+            ctx.scope(|s| {
+                let head_shift = state.mod_head.narrow(1, 0, d)?;
+                let head_scale = state.mod_head.narrow(1, d, d)?;
+
+                let img_cond = joint_cond.narrow(0, 0, img_tokens)?;
+                let normed_cond =
+                    p.final_norm_video
+                        .forward_adaln(s, &img_cond, &head_shift, &head_scale)?;
+                p.final_linear_video
+                    .forward_into(s, &normed_cond, pred_cond)?;
+
+                let img_uncond = joint_uncond.narrow(0, 0, img_tokens)?;
+                let normed_uncond =
+                    p.final_norm_video
+                        .forward_adaln(s, &img_uncond, &head_shift, &head_scale)?;
+                p.final_linear_video
+                    .forward_into(s, &normed_uncond, pred_uncond)
+            })
+        })?;
 
         ctx.scope(|s| {
             let uncond = state.pred_uncond.as_ref().expect("checked has_cfg");
@@ -1564,8 +1699,7 @@ impl Pipeline for MossImagePipeline {
         let total_steps = sigmas.len().saturating_sub(1);
         let time_scale = self.schedule.num_train_timesteps.max(1) as f64;
         let graphs_enabled = self.use_graphs && self.engine.is_cuda();
-        let mut graph_cond = StepGraph::new(graphs_enabled);
-        let mut graph_uncond = StepGraph::new(graphs_enabled);
+        let mut graph = StepGraph::new(graphs_enabled);
 
         for (step_idx, win) in sigmas.windows(2).enumerate() {
             ctx.check_cancelled()?;
@@ -1575,8 +1709,7 @@ impl Pipeline for MossImagePipeline {
                 self.transformer.denoise_step_cfg(
                     &mut ctx,
                     &mut state,
-                    Some(&mut graph_cond),
-                    Some(&mut graph_uncond),
+                    Some(&mut graph),
                     timestep,
                     req.guidance,
                     dt,
@@ -1588,7 +1721,7 @@ impl Pipeline for MossImagePipeline {
                 self.transformer.denoise_step(
                     &mut ctx,
                     &mut state,
-                    Some(&mut graph_cond),
+                    Some(&mut graph),
                     timestep,
                     dt,
                     ref_kv.as_ref(),
