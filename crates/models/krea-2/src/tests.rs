@@ -319,11 +319,11 @@ fn zero_centered_rmsnorm_six_param_modulation_order_and_sigmoid_gate_semantics()
     let engine = tiny_cpu_engine();
     let cfg = Krea2Config {
         variant: Krea2Variant::Custom,
-        dim: 16,
+        dim: 32,
         num_heads: 4,
         num_kv_heads: 1, // GQA 4Q:1KV
-        head_dim: 4,
-        intermediate: 16,
+        head_dim: 8,
+        intermediate: 32,
         num_layers: 1,
         in_channels: 4,
         out_channels: 4,
@@ -336,20 +336,10 @@ fn zero_centered_rmsnorm_six_param_modulation_order_and_sigmoid_gate_semantics()
         text_intermediate: 8,
         num_layerwise_text_blocks: 1,
         num_refiner_text_blocks: 1,
-        axes_dims_rope: [2, 2, 0], // check below: wait, all axes must be > 0!
+        axes_dims_rope: [2, 2, 4],
         rope_theta: 1000.0,
         eps: 1e-5,
         text_select_layers: vec![2, 5],
-    };
-    // Ensure valid positive even 3D axes (`head_dim = 8 -> [2, 2, 4]`, `dim = 32`).
-    let cfg = Krea2Config {
-        dim: 32,
-        num_heads: 4,
-        num_kv_heads: 1,
-        head_dim: 8,
-        intermediate: 32,
-        axes_dims_rope: [2, 2, 4],
-        ..cfg
     };
     let manifest_loader = WeightLoader::manifest();
     Krea2Transformer2DModel::load(&cfg, &manifest_loader).expect("manifest load");
@@ -1187,4 +1177,366 @@ fn negative_error_config_validation_for_zero_dims_mismatched_channels_and_invali
         |_, _, _| {},
     );
     assert!(matches!(res, Err(Error::Config(_))));
+
+    // Zero batch/channels refused by pack/unpack.
+    let zero_b = ctx.alloc([0, 4, 4, 4], DType::Bf16).expect("zero_b");
+    assert!(matches!(pack_krea2_latents(&ctx, &zero_b, 2), Err(Error::Config(_))));
+    let zero_c = ctx.alloc([1, 0, 4, 4], DType::Bf16).expect("zero_c");
+    assert!(matches!(pack_krea2_latents(&ctx, &zero_c, 2), Err(Error::Config(_))));
+    let zero_b_packed = ctx.alloc([0, 4, 16], DType::Bf16).expect("zero_b_packed");
+    assert!(matches!(
+        unpack_krea2_latents(&ctx, &zero_b_packed, 2, 2, 2),
+        Err(Error::Config(_))
+    ));
+}
+
+#[test]
+fn regression_cfg_single_step_graph_no_slot_collision_and_cpu_no_block_skip() {
+    let engine = tiny_cpu_engine();
+    let cfg = Krea2Config::tiny_test();
+
+    // 1. Single-pass CFG (`forward_cfg_with_fused_text_into`) shares ONE StepGraph with zero
+    //    slot collisions and zero invalidations across 4 steps, even when pos_len != neg_len.
+    let mut model = build_tiny_model(&engine, 808);
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).expect("ctx");
+    let (lat_tmp, pos_tmp) = make_tiny_inputs(&ctx, &cfg, 1, 3, 2, 2, 0.2);
+    let (_, neg_tmp) = make_tiny_inputs(&ctx, &cfg, 1, 2, 2, 2, 1.3);
+
+    let mut latents = ctx.alloc_persistent(lat_tmp.dim_vec(), DType::Bf16).unwrap();
+    strassen::v1::nn::copy_into(&ctx, &lat_tmp, &mut latents).unwrap();
+    let fp_tmp = model.fuse_text(&ctx, &pos_tmp, None).unwrap();
+    let mut fused_pos = ctx.alloc_persistent(fp_tmp.dim_vec(), DType::Bf16).unwrap();
+    strassen::v1::nn::copy_into(&ctx, &fp_tmp, &mut fused_pos).unwrap();
+    let fn_tmp = model.fuse_text(&ctx, &neg_tmp, None).unwrap();
+    let mut fused_neg = ctx.alloc_persistent(fn_tmp.dim_vec(), DType::Bf16).unwrap();
+    strassen::v1::nn::copy_into(&ctx, &fn_tmp, &mut fused_neg).unwrap();
+
+    let persist_r = |c: &StepCtx, seq_t: usize| {
+        let r = build_krea2_rope(c, &cfg, seq_t, 2, 2, &[]).unwrap();
+        let mut cp = c.alloc_persistent(r.cos().dim_vec(), DType::F32).unwrap();
+        let mut sp = c.alloc_persistent(r.sin().dim_vec(), DType::F32).unwrap();
+        strassen::v1::nn::copy_into(c, r.cos(), &mut cp).unwrap();
+        strassen::v1::nn::copy_into(c, r.sin(), &mut sp).unwrap();
+        strassen::v1::nn::RopeTable::from_cos_sin(cp, sp, r.rotary_dim(), r.layout()).unwrap()
+    };
+    let rope_pos = persist_r(&ctx, 3);
+    let rope_neg = persist_r(&ctx, 2);
+
+    let mut v_cond = ctx.alloc_persistent([1, 4, cfg.out_channels], DType::Bf16).unwrap();
+    let mut v_uncond = ctx.alloc_persistent([1, 4, cfg.out_channels], DType::Bf16).unwrap();
+    let mut cfg_graph = StepGraph::new(true);
+    let cond = Krea2ForwardConditioning::base();
+
+    for step in 0..4 {
+        ctx.begin_step();
+        model
+            .forward_cfg_with_fused_text_into(
+                &mut ctx,
+                &latents,
+                &fused_pos,
+                Some(&fused_neg),
+                &[1.0 - 0.2 * (step as f32)],
+                &rope_pos,
+                Some(&rope_neg),
+                &cond,
+                Some(&mut cfg_graph),
+                &mut v_cond,
+                Some(&mut v_uncond),
+            )
+            .expect("single-graph CFG step");
+    }
+    let stats = cfg_graph.stats();
+    assert_eq!(stats.warmups, cfg.num_layers as u64);
+    assert_eq!(stats.captures, cfg.num_layers as u64);
+    assert_eq!(stats.replays, (cfg.num_layers * 2) as u64);
+    assert_eq!(stats.invalidations, 0);
+
+    // 2. On CPU, `Krea2Pipeline::denoise` with default `graphs_enabled = true` MUST NOT silently
+    //    skip blocks on Step 2+ (must be bit-identical to `with_graphs_enabled(false)`), and
+    //    consecutive `denoise()` calls across fresh arenas must both succeed identically.
+    let mut pipe_default = Krea2Pipeline::new(build_tiny_model(&engine, 808), None);
+    let mut pipe_eager =
+        Krea2Pipeline::new(build_tiny_model(&engine, 808), None).with_graphs_enabled(false);
+    let params = Krea2GenerateParams::raw(32, 32)
+        .with_steps(4)
+        .with_guidance(3.5);
+
+    let mut ctx_a = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
+    let (lat_a, pos_a) = make_tiny_inputs(&ctx_a, &cfg, 1, 3, 2, 2, 0.2);
+    let (_, neg_a) = make_tiny_inputs(&ctx_a, &cfg, 1, 2, 2, 2, 1.3);
+    let out_default_1 = pipe_default
+        .denoise(
+            &mut ctx_a,
+            &lat_a,
+            &pos_a,
+            Some(&neg_a),
+            &params,
+            &Krea2ForwardConditioning::base(),
+            |_, _, _| {},
+        )
+        .expect("default denoise #1");
+
+    let mut ctx_b = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
+    let (lat_b, pos_b) = make_tiny_inputs(&ctx_b, &cfg, 1, 3, 2, 2, 0.2);
+    let (_, neg_b) = make_tiny_inputs(&ctx_b, &cfg, 1, 2, 2, 2, 1.3);
+    let out_eager = pipe_eager
+        .denoise(
+            &mut ctx_b,
+            &lat_b,
+            &pos_b,
+            Some(&neg_b),
+            &params,
+            &Krea2ForwardConditioning::base(),
+            |_, _, _| {},
+        )
+        .expect("eager denoise");
+
+    // Second consecutive call on `pipe_default` with a brand-new StepCtx arena must succeed
+    // cleanly and produce identical latents (proving per-call StepGraph scoping).
+    let mut ctx_c = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
+    let (lat_c, pos_c) = make_tiny_inputs(&ctx_c, &cfg, 1, 3, 2, 2, 0.2);
+    let (_, neg_c) = make_tiny_inputs(&ctx_c, &cfg, 1, 2, 2, 2, 1.3);
+    let out_default_2 = pipe_default
+        .denoise(
+            &mut ctx_c,
+            &lat_c,
+            &pos_c,
+            Some(&neg_c),
+            &params,
+            &Krea2ForwardConditioning::base(),
+            |_, _, _| {},
+        )
+        .expect("default denoise #2");
+
+    let v1 = out_default_1.latents.to_host_f32(&ctx_a).unwrap();
+    let v_eager = out_eager.latents.to_host_f32(&ctx_b).unwrap();
+    let v2 = out_default_2.latents.to_host_f32(&ctx_c).unwrap();
+    assert_eq!(v1, v_eager, "CPU denoise must never skip blocks on Step 2+");
+    assert_eq!(v1, v2, "consecutive denoise calls must be deterministic & safe");
+    assert_eq!(pipe_default.last_graph_stats().replays, 0);
+}
+
+#[test]
+fn regression_denoise_persists_scratch_depth_edit_and_row_bias_conditioning() {
+    let engine = tiny_cpu_engine();
+    let cfg = Krea2Config::tiny_test();
+    let mut transformer = build_tiny_model(&engine, 909);
+    let depth_ov = build_tiny_depth_override(&engine, &cfg, 910);
+    transformer.set_img_in_override(Some(depth_ov)).unwrap();
+    let mut pipe = Krea2Pipeline::new(transformer, None);
+    let params = Krea2GenerateParams::raw(32, 32)
+        .with_steps(3)
+        .with_guidance(3.5);
+
+    // 1. Scratch-backed `channel_control` (depth) + `row_bias` + `neg_row_bias` +
+    //    `text_row_bias` + `neg_text_row_bias` across mismatched CFG text lengths (pos=3, neg=2).
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
+    let (latents, pos_text) = make_tiny_inputs(&ctx, &cfg, 1, 3, 2, 2, 0.1);
+    let (_, neg_text) = make_tiny_inputs(&ctx, &cfg, 1, 2, 2, 2, 0.9);
+    let depth_ctrl_vals: Vec<f32> = (0..4 * cfg.in_channels)
+        .map(|i| ((i as f32) * 0.21).sin() * 0.3)
+        .collect();
+    // Explicitly scratch-allocated (NOT persistent) — `denoise()` must persist them before `begin_step()`.
+    let depth_ctrl = ctx
+        .from_host_f32_as_bf16(&depth_ctrl_vals, [1, 4, cfg.in_channels])
+        .unwrap();
+    let pos_bias = Krea2RowBias::from_key_valid_mask(&ctx, &[true, true, false], 4).unwrap();
+    let neg_bias = Krea2RowBias::from_key_valid_mask(&ctx, &[true, true], 4).unwrap();
+    let pos_txt_bias = Krea2RowBias::from_key_valid_mask(&ctx, &[true, true, false], 0).unwrap();
+    let neg_txt_bias = Krea2RowBias::from_key_valid_mask(&ctx, &[true, true], 0).unwrap();
+
+    // Missing `neg_text_row_bias` under mismatched pos/neg text lengths must return `Error::Config`.
+    let missing_neg_tb = pipe.denoise(
+        &mut ctx,
+        &latents,
+        &pos_text,
+        Some(&neg_text),
+        &params,
+        &Krea2ForwardConditioning::base()
+            .with_builtin(Krea2BuiltinAdapter::Depth)
+            .with_channel_control(&depth_ctrl)
+            .with_text_row_bias(&pos_txt_bias),
+        |_, _, _| {},
+    );
+    assert!(matches!(missing_neg_tb, Err(Error::Config(_))));
+
+    // Missing `neg_row_bias` under mismatched pos/neg text lengths must return `Error::Config`.
+    let missing_neg_rb = pipe.denoise(
+        &mut ctx,
+        &latents,
+        &pos_text,
+        Some(&neg_text),
+        &params,
+        &Krea2ForwardConditioning::base()
+            .with_builtin(Krea2BuiltinAdapter::Depth)
+            .with_channel_control(&depth_ctrl)
+            .with_row_bias(&pos_bias),
+        |_, _, _| {},
+    );
+    assert!(matches!(missing_neg_rb, Err(Error::Config(_))));
+
+    // Providing both `row_bias`/`neg_row_bias` and `text_row_bias`/`neg_text_row_bias` succeeds across all 3 steps!
+    let depth_out = pipe
+        .denoise(
+            &mut ctx,
+            &latents,
+            &pos_text,
+            Some(&neg_text),
+            &params,
+            &Krea2ForwardConditioning::base()
+                .with_builtin(Krea2BuiltinAdapter::Depth)
+                .with_channel_control(&depth_ctrl)
+                .with_row_bias(&pos_bias)
+                .with_neg_row_bias(&neg_bias)
+                .with_text_row_bias(&pos_txt_bias)
+                .with_neg_text_row_bias(&neg_txt_bias),
+            |_, _, _| {},
+        )
+        .expect("multi-step depth denoise with scratch-backed conditioning");
+    assert!(
+        depth_out
+            .latents
+            .to_host_f32(&ctx)
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite())
+    );
+
+    // 2. Scratch-backed `ref_latents` (`edit` mode) + `row_bias` across 3 steps.
+    let mut ctx_edit = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
+    let (lat_e, pos_e) = make_tiny_inputs(&ctx_edit, &cfg, 1, 3, 2, 2, 0.3);
+    let ref_e = ctx_edit
+        .from_host_f32_as_bf16(&vec![0.15f32; 4 * cfg.in_channels], [1, 4, cfg.in_channels])
+        .unwrap();
+    let edit_bias = Krea2RowBias::from_ranges(
+        &ctx_edit,
+        11,
+        11,
+        &[RowBiasRange {
+            q_start: 3,
+            q_end: 7,
+            k_start: 7,
+            k_end: 11,
+            bias: 0.5,
+        }],
+    )
+    .unwrap();
+    let edit_out = pipe
+        .denoise(
+            &mut ctx_edit,
+            &lat_e,
+            &pos_e,
+            None,
+            &Krea2GenerateParams::turbo(32, 32).with_steps(3),
+            &Krea2ForwardConditioning::base()
+                .with_builtin(Krea2BuiltinAdapter::Edit)
+                .with_ref_latents(&ref_e, vec![(2, 2)])
+                .with_row_bias(&edit_bias),
+            |_, _, _| {},
+        )
+        .expect("multi-step edit denoise with scratch-backed ref_latents and row_bias");
+    assert!(
+        edit_out
+            .latents
+            .to_host_f32(&ctx_edit)
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite())
+    );
+
+    // 3. Validate `ref_latents` / `ref_grid_shapes` consistency and `geometry_hash` sensitivity
+    //    to `row_bias` dims and `arena_id`.
+    let mut m_check = build_tiny_model(&engine, 911);
+    let mut ctx1 = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+    let ctx2 = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+    let (l1, t1) = make_tiny_inputs(&ctx1, &cfg, 1, 3, 2, 2, 0.0);
+    let r1 = ctx1
+        .from_host_f32_as_bf16(&vec![0.1f32; 4 * cfg.in_channels], [1, 4, cfg.in_channels])
+        .unwrap();
+
+    // Non-empty `ref_grid_shapes` when `ref_latents` is None -> Error::Config.
+    let mut stray_grid = Krea2ForwardConditioning::base();
+    stray_grid.ref_grid_shapes = vec![(2, 2)];
+    assert!(matches!(
+        m_check.forward(&mut ctx1, &l1, &t1, &[0.5], 2, 2, &stray_grid, None),
+        Err(Error::Config(_))
+    ));
+    // Mismatched `ref_grid_shapes` sum (3 != 4) -> Error::Config.
+    assert!(matches!(
+        m_check.forward(
+            &mut ctx1,
+            &l1,
+            &t1,
+            &[0.5],
+            2,
+            2,
+            &Krea2ForwardConditioning::base().with_ref_latents(&r1, vec![(1, 3)]),
+            None
+        ),
+        Err(Error::Config(_))
+    ));
+    // Empty `ref_grid_shapes` when `ref_latents` is Some -> Error::Config.
+    assert!(matches!(
+        m_check.forward(
+            &mut ctx1,
+            &l1,
+            &t1,
+            &[0.5],
+            2,
+            2,
+            &Krea2ForwardConditioning::base().with_ref_latents(&r1, vec![]),
+            None
+        ),
+        Err(Error::Config(_))
+    ));
+
+    // Geometry hash MUST change when `arena_id` changes OR when `row_bias` shape changes.
+    let rb_1d = Krea2RowBias::from_key_valid_mask(&ctx1, &[true, true, true], 4).unwrap();
+    let rb_2d = Krea2RowBias::from_ranges(&ctx1, 7, 7, &[]).unwrap();
+    let h_arena1 = m_check.compute_geometry_hash(
+        &ctx1,
+        1,
+        3,
+        0,
+        4,
+        0,
+        cfg.in_channels,
+        &Krea2ForwardConditioning::base(),
+        None,
+    );
+    let h_arena2 = m_check.compute_geometry_hash(
+        &ctx2,
+        1,
+        3,
+        0,
+        4,
+        0,
+        cfg.in_channels,
+        &Krea2ForwardConditioning::base(),
+        None,
+    );
+    assert_ne!(h_arena1, h_arena2, "geometry_hash must include scratch arena_id");
+    let h_rb1 = m_check.compute_geometry_hash(
+        &ctx1,
+        1,
+        3,
+        0,
+        4,
+        0,
+        cfg.in_channels,
+        &Krea2ForwardConditioning::base().with_row_bias(&rb_1d),
+        None,
+    );
+    let h_rb2 = m_check.compute_geometry_hash(
+        &ctx1,
+        1,
+        3,
+        0,
+        4,
+        0,
+        cfg.in_channels,
+        &Krea2ForwardConditioning::base().with_row_bias(&rb_2d),
+        None,
+    );
+    assert_ne!(h_rb1, h_rb2, "geometry_hash must include row_bias shape");
 }

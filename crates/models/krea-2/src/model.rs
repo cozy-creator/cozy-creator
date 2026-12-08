@@ -128,9 +128,20 @@ pub struct Krea2ForwardConditioning<'a> {
     /// Patch grid `(grid_h, grid_w)` for each concatenated reference image in `ref_latents`.
     pub ref_grid_shapes: Vec<(usize, usize)>,
     /// Optional additive attention logit bias for DiT self-attention (`AttnSpec::with_row_bias`).
+    ///
+    /// Under CFG with equal positive and negative text lengths (`pos_text_len == neg_text_len`),
+    /// this bias is shared across both branches unless [`Self::neg_row_bias`] is explicitly set.
+    /// When `pos_text_len != neg_text_len`, callers must provide [`Self::neg_row_bias`] explicitly.
     pub row_bias: Option<&'a Tensor>,
+    /// Optional negative-branch additive attention logit bias for DiT self-attention under CFG.
+    pub neg_row_bias: Option<&'a Tensor>,
     /// Optional additive attention logit bias for `text_fusion.refiner_blocks`.
+    ///
+    /// Under CFG with `pos_text_len != neg_text_len`, callers must provide
+    /// [`Self::neg_text_row_bias`] explicitly when `text_row_bias` is set.
     pub text_row_bias: Option<&'a Tensor>,
+    /// Optional negative-branch additive attention logit bias for `text_fusion.refiner_blocks` under CFG.
+    pub neg_text_row_bias: Option<&'a Tensor>,
     /// Current denoising step index (forwarded into `AttnSpec::with_step`).
     pub step_idx: usize,
     /// Total denoising step count (forwarded into `AttnSpec::with_total_steps`).
@@ -172,8 +183,18 @@ impl<'a> Krea2ForwardConditioning<'a> {
         self
     }
 
+    pub fn with_neg_row_bias(mut self, neg_row_bias: &'a Tensor) -> Self {
+        self.neg_row_bias = Some(neg_row_bias);
+        self
+    }
+
     pub fn with_text_row_bias(mut self, text_row_bias: &'a Tensor) -> Self {
         self.text_row_bias = Some(text_row_bias);
+        self
+    }
+
+    pub fn with_neg_text_row_bias(mut self, neg_text_row_bias: &'a Tensor) -> Self {
+        self.neg_text_row_bias = Some(neg_text_row_bias);
         self
     }
 
@@ -1051,18 +1072,21 @@ impl Krea2Transformer2DModel {
         })
     }
 
-    /// Compute the full `StepGraph` geometry hash covering batch, sequence lengths, channel mode,
-    /// built-in adapter mode, `img_in.modules_to_save`, `row_bias`, and active `LoraSet`.
+    /// Compute the full `StepGraph` geometry hash covering scratch arena identity, batch,
+    /// positive/negative sequence lengths, channel mode, built-in adapter mode,
+    /// `img_in.modules_to_save`, `row_bias` / `neg_row_bias` shapes, and active `LoraSet`.
     #[allow(clippy::too_many_arguments)]
     pub fn compute_geometry_hash(
         &self,
         ctx: &StepCtx,
         batch: usize,
         text_seq_len: usize,
+        neg_text_seq_len: usize,
         img_seq_len: usize,
         ref_seq_len: usize,
         eff_in_channels: usize,
         cond: &Krea2ForwardConditioning<'_>,
+        effective_neg_row_bias: Option<&Tensor>,
     ) -> u64 {
         let ov_channels = self
             .img_in_override
@@ -1072,21 +1096,42 @@ impl Krea2Transformer2DModel {
             .img_in_override
             .as_ref()
             .map_or(0, |ov| ov.adapter.mode_id());
-        geometry_hash(&[
+        let arena_id = ctx.scratch().arena_id();
+        let mut dims = Vec::with_capacity(28);
+        dims.extend_from_slice(&[
+            (arena_id & 0xffff_ffff) as usize,
+            (arena_id >> 32) as usize,
             batch,
             text_seq_len,
+            neg_text_seq_len,
             img_seq_len,
             ref_seq_len,
             self.config.dim,
             eff_in_channels,
             cond.mode.mode_id(),
             usize::from(cond.channel_control.is_some()),
-            usize::from(cond.row_bias.is_some()),
             ov_channels,
             ov_adapter,
             ctx.loras().len(),
             lora_set_fingerprint(ctx),
-        ])
+        ]);
+        match cond.row_bias {
+            Some(rb) => {
+                dims.push(1);
+                dims.push(rb.ndim());
+                dims.extend_from_slice(rb.shape());
+            }
+            None => dims.push(0),
+        }
+        match effective_neg_row_bias {
+            Some(nrb) => {
+                dims.push(1);
+                dims.push(nrb.ndim());
+                dims.extend_from_slice(nrb.shape());
+            }
+            None => dims.push(0),
+        }
+        geometry_hash(&dims)
     }
 
     /// Execute one DiT forward pass using pre-fused text embeddings `[B, S_txt, dim]` and a
@@ -1119,10 +1164,8 @@ impl Krea2Transformer2DModel {
         Ok(out)
     }
 
-    /// Execute one DiT forward pass directly into caller-provided `out` (`[B, S_img, out_channels]`).
-    ///
-    /// Using a persistent `out` buffer keeps the scratch cursor identical across CFG branches and
-    /// denoising steps for zero-drift [`StepGraph`] capture & replay.
+    /// Execute one single-branch DiT forward pass directly into caller-provided `out`
+    /// (`[B, S_img, out_channels]`).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_with_fused_text_into(
         &mut self,
@@ -1135,18 +1178,54 @@ impl Krea2Transformer2DModel {
         graph: Option<&mut StepGraph>,
         out: &mut Tensor,
     ) -> Result<()> {
+        self.forward_cfg_with_fused_text_into(
+            ctx,
+            latents,
+            fused_text,
+            None,
+            timesteps,
+            rope,
+            None,
+            cond,
+            graph,
+            out,
+            None,
+        )
+    }
+
+    /// Execute positive (and optional negative CFG) branches through every streamed DiT block
+    /// inside a **single** `blocks.for_each_with_geometry` pass and a **single** [`StepGraph`].
+    ///
+    /// Running both CFG branches per block inside one `StepGraph` pass avoids CUDA Graph slot
+    /// collisions on `Engine::graph_slot_for(block_id, phase_id, seg_idx)` and streams each
+    /// transformer block once per step instead of twice under CFG.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_cfg_with_fused_text_into(
+        &mut self,
+        ctx: &mut StepCtx,
+        latents: &Tensor,
+        fused_pos: &Tensor,
+        fused_neg: Option<&Tensor>,
+        timesteps: &[f32],
+        rope_pos: &RopeTable,
+        rope_neg: Option<&RopeTable>,
+        cond: &Krea2ForwardConditioning<'_>,
+        graph: Option<&mut StepGraph>,
+        v_cond_out: &mut Tensor,
+        v_uncond_out: Option<&mut Tensor>,
+    ) -> Result<()> {
         latents.validate_live()?;
-        fused_text.validate_live()?;
-        out.validate_live()?;
-        if latents.ndim() != 3 || fused_text.ndim() != 3 {
+        fused_pos.validate_live()?;
+        v_cond_out.validate_live()?;
+        if latents.ndim() != 3 || fused_pos.ndim() != 3 {
             return Err(Error::Config(format!(
                 "Krea2Transformer2DModel expects 3D latents and fused_text, got latents={:?}, fused_text={:?}",
                 latents.shape(),
-                fused_text.shape()
+                fused_pos.shape()
             )));
         }
         let (b, img_seq_len, lat_c) = (latents.dim(0)?, latents.dim(1)?, latents.dim(2)?);
-        let (tb, text_seq_len, td) = (fused_text.dim(0)?, fused_text.dim(1)?, fused_text.dim(2)?);
+        let (tb, text_seq_len, td) = (fused_pos.dim(0)?, fused_pos.dim(1)?, fused_pos.dim(2)?);
         if b == 0 || img_seq_len == 0 || text_seq_len == 0 {
             return Err(Error::Config(format!(
                 "Krea2Transformer2DModel requires positive batch ({b}), img_seq_len ({img_seq_len}), and text_seq_len ({text_seq_len})"
@@ -1155,7 +1234,7 @@ impl Krea2Transformer2DModel {
         if tb != b || td != self.config.dim {
             return Err(Error::Config(format!(
                 "Krea2Transformer2DModel fused_text shape {:?} incompatible with batch={b}, dim={}",
-                fused_text.shape(),
+                fused_pos.shape(),
                 self.config.dim
             )));
         }
@@ -1165,22 +1244,74 @@ impl Krea2Transformer2DModel {
                 timesteps.len()
             )));
         }
-        if latents.dtype() != fused_text.dtype() {
+        if latents.dtype() != fused_pos.dtype() {
             return Err(Error::Config(format!(
                 "Krea2Transformer2DModel dtype mismatch: latents={}, fused_text={}",
                 latents.dtype(),
-                fused_text.dtype()
+                fused_pos.dtype()
             )));
         }
         let expected_out = [b, img_seq_len, self.config.out_channels];
-        if out.shape() != expected_out || out.dtype() != latents.dtype() {
+        if v_cond_out.shape() != expected_out || v_cond_out.dtype() != latents.dtype() {
             return Err(Error::Config(format!(
                 "Krea2Transformer2DModel out buffer {:?} ({}) != expected {expected_out:?} ({})",
-                out.shape(),
-                out.dtype(),
+                v_cond_out.shape(),
+                v_cond_out.dtype(),
                 latents.dtype()
             )));
         }
+
+        let (neg_text_seq_len, effective_neg_rope, effective_neg_row_bias) = match fused_neg {
+            Some(neg) => {
+                neg.validate_live()?;
+                if neg.ndim() != 3 {
+                    return Err(Error::Config(format!(
+                        "Krea2Transformer2DModel expects 3D fused_neg, got {:?}",
+                        neg.shape()
+                    )));
+                }
+                let (nb, nseq, nd) = (neg.dim(0)?, neg.dim(1)?, neg.dim(2)?);
+                if nb != b || nseq == 0 || nd != self.config.dim || neg.dtype() != latents.dtype() {
+                    return Err(Error::Config(format!(
+                        "Krea2Transformer2DModel fused_neg shape {:?} ({}) incompatible with [B={b}, >0, D={}] ({})",
+                        neg.shape(),
+                        neg.dtype(),
+                        self.config.dim,
+                        latents.dtype()
+                    )));
+                }
+                let Some(ref u_out) = v_uncond_out else {
+                    return Err(Error::Config(
+                        "Krea2Transformer2DModel CFG negative branch requires v_uncond_out buffer"
+                            .into(),
+                    ));
+                };
+                u_out.validate_live()?;
+                if u_out.shape() != expected_out || u_out.dtype() != latents.dtype() {
+                    return Err(Error::Config(format!(
+                        "Krea2Transformer2DModel v_uncond_out {:?} ({}) != expected {expected_out:?} ({})",
+                        u_out.shape(),
+                        u_out.dtype(),
+                        latents.dtype()
+                    )));
+                }
+                let eff_neg_bias = match (cond.neg_row_bias, cond.row_bias) {
+                    (Some(nbias), _) => {
+                        nbias.validate_live()?;
+                        Some(nbias)
+                    }
+                    (None, Some(pbias)) if nseq == text_seq_len => Some(pbias),
+                    (None, Some(_)) => {
+                        return Err(Error::Config(format!(
+                            "Krea2 CFG with row_bias and mismatched text lengths (pos={text_seq_len}, neg={nseq}) requires explicit cond.neg_row_bias"
+                        )));
+                    }
+                    (None, None) => None,
+                };
+                (nseq, Some(rope_neg.unwrap_or(rope_pos)), eff_neg_bias)
+            }
+            None => (0, None, None),
+        };
 
         // Resolve image input projection (`img_in` vs widened `img_in.modules_to_save`).
         let (use_override, eff_in_channels) = match cond.channel_control {
@@ -1239,7 +1370,7 @@ impl Krea2Transformer2DModel {
             }
         };
 
-        // Validate optional sequence-concatenated reference latents.
+        // Validate optional sequence-concatenated reference latents and matching `ref_grid_shapes`.
         let ref_seq_len = if let Some(ref_lat) = cond.ref_latents {
             ref_lat.validate_live()?;
             if ref_lat.ndim() != 3
@@ -1255,32 +1386,78 @@ impl Krea2Transformer2DModel {
                     latents.dtype()
                 )));
             }
-            ref_lat.dim(1)?
+            let rlen = ref_lat.dim(1)?;
+            if rlen == 0 {
+                return Err(Error::Config(
+                    "Krea2 ref_latents sequence length must be > 0 when ref_latents is Some".into(),
+                ));
+            }
+            if cond.ref_grid_shapes.is_empty() {
+                return Err(Error::Config(
+                    "Krea2 ref_latents requires non-empty cond.ref_grid_shapes summing to ref_seq_len".into(),
+                ));
+            }
+            let mut grid_total = 0usize;
+            for &(rh, rw) in &cond.ref_grid_shapes {
+                if rh == 0 || rw == 0 {
+                    return Err(Error::Config(format!(
+                        "Krea2 ref_grid_shapes entry ({rh}, {rw}) must be positive"
+                    )));
+                }
+                let n = rh.checked_mul(rw).ok_or_else(|| {
+                    Error::Config("Krea2 ref_grid_shapes product overflow".into())
+                })?;
+                grid_total = grid_total.checked_add(n).ok_or_else(|| {
+                    Error::Config("Krea2 ref_grid_shapes sum overflow".into())
+                })?;
+            }
+            if grid_total != rlen {
+                return Err(Error::Config(format!(
+                    "Krea2 ref_grid_shapes total tokens ({grid_total}) != ref_latents seq_len ({rlen})"
+                )));
+            }
+            rlen
         } else {
+            if !cond.ref_grid_shapes.is_empty() {
+                return Err(Error::Config(
+                    "Krea2 cond.ref_grid_shapes must be empty when cond.ref_latents is None".into(),
+                ));
+            }
             0
         };
 
-        let total_seq_len = text_seq_len + img_seq_len + ref_seq_len;
-        if rope.seq_len() < total_seq_len {
+        let total_pos_seq = text_seq_len + img_seq_len + ref_seq_len;
+        if rope_pos.seq_len() < total_pos_seq {
             return Err(Error::Config(format!(
-                "Krea2 RopeTable seq_len {} < combined sequence length {total_seq_len} (text={text_seq_len}, img={img_seq_len}, ref={ref_seq_len})",
-                rope.seq_len()
+                "Krea2 RopeTable seq_len {} < combined sequence length {total_pos_seq} (text={text_seq_len}, img={img_seq_len}, ref={ref_seq_len})",
+                rope_pos.seq_len()
             )));
+        }
+        if let Some(r_neg) = effective_neg_rope {
+            let total_neg_seq = neg_text_seq_len + img_seq_len + ref_seq_len;
+            if r_neg.seq_len() < total_neg_seq {
+                return Err(Error::Config(format!(
+                    "Krea2 negative RopeTable seq_len {} < combined sequence length {total_neg_seq} (neg_text={neg_text_seq_len}, img={img_seq_len}, ref={ref_seq_len})",
+                    r_neg.seq_len()
+                )));
+            }
         }
 
         let geom_hash = self.compute_geometry_hash(
             ctx,
             b,
             text_seq_len,
+            neg_text_seq_len,
             img_seq_len,
             ref_seq_len,
             eff_in_channels,
             cond,
+            effective_neg_row_bias,
         );
         let dtype = latents.dtype();
 
         ctx.scope_mut(|s| {
-            // 1. Timestep embedding & shared 6-param modulation vector.
+            // 1. Timestep embedding & shared 6-param modulation vector (shared across CFG branches).
             let (temb, temb_mod) = self.pinned.with_pinned(s, |p| {
                 let temb = p.time_embed.forward(s, timesteps, dtype)?;
                 let temb_act = nn::gelu_tanh(s, &temb)?;
@@ -1288,7 +1465,7 @@ impl Krea2Transformer2DModel {
                 Ok((temb, temb_mod))
             })?;
 
-            // 2. Project image latents (base `img_in` or widened `img_in.modules_to_save`).
+            // 2. Project image latents once (shared across CFG branches).
             let img_proj = if use_override {
                 let ov = self
                     .img_in_override
@@ -1305,40 +1482,76 @@ impl Krea2Transformer2DModel {
                 self.pinned.with_pinned(s, |p| p.img_in.forward(s, latents))?
             };
 
-            // 3. Build single-stream `[text, image, ref?]` sequence.
-            let mut hidden = if let Some(ref_lat) = cond.ref_latents {
-                let ref_proj = self
-                    .pinned
-                    .with_pinned(s, |p| p.img_in.forward(s, ref_lat))?;
-                nn::cat(s, &[fused_text, &img_proj, &ref_proj], 1)?
+            let ref_proj = if let Some(ref_lat) = cond.ref_latents {
+                Some(
+                    self.pinned
+                        .with_pinned(s, |p| p.img_in.forward(s, ref_lat))?,
+                )
             } else {
-                nn::cat(s, &[fused_text, &img_proj], 1)?
+                None
             };
 
-            // 4. Stream through all 28 GQA gated DiT blocks (with `StepGraph` warmup/capture/replay).
+            // 3. Build single-stream `[text, image, ref?]` sequence(s).
+            let mut hidden_pos = match &ref_proj {
+                Some(rp) => nn::cat(s, &[fused_pos, &img_proj, rp], 1)?,
+                None => nn::cat(s, &[fused_pos, &img_proj], 1)?,
+            };
+            let mut hidden_neg = match fused_neg {
+                Some(f_neg) => Some(match &ref_proj {
+                    Some(rp) => nn::cat(s, &[f_neg, &img_proj, rp], 1)?,
+                    None => nn::cat(s, &[f_neg, &img_proj], 1)?,
+                }),
+                None => None,
+            };
+
+            // 4. Stream through all 28 GQA gated DiT blocks ONCE per step (both CFG branches in turn).
             let step_idx = cond.step_idx;
             let total_steps = cond.total_steps.max(1);
-            let row_bias = cond.row_bias;
+            let pos_row_bias = cond.row_bias;
             self.blocks
                 .for_each_with_geometry(s, geom_hash, graph, |c, idx, blk| {
                     blk.forward_in_place(
                         c,
-                        &mut hidden,
+                        &mut hidden_pos,
                         &temb_mod,
-                        rope,
-                        row_bias,
+                        rope_pos,
+                        pos_row_bias,
                         idx,
                         step_idx,
                         total_steps,
-                    )
+                    )?;
+                    if let (Some(hn), Some(r_neg)) = (hidden_neg.as_mut(), effective_neg_rope) {
+                        blk.forward_in_place(
+                            c,
+                            hn,
+                            &temb_mod,
+                            r_neg,
+                            effective_neg_row_bias,
+                            idx,
+                            step_idx,
+                            total_steps,
+                        )?;
+                    }
+                    Ok(())
                 })?;
 
-            // 5. Slice image tokens (`text_seq_len..text_seq_len + img_seq_len`) & run `final_layer`.
-            let img_hidden = nn::contiguous(s, &hidden.narrow(1, text_seq_len, img_seq_len)?)?;
-            let vel = self
+            // 5. Slice image tokens and run `final_layer` for positive (and optional negative) branch.
+            let img_hidden_pos =
+                nn::contiguous(s, &hidden_pos.narrow(1, text_seq_len, img_seq_len)?)?;
+            let vel_pos = self
                 .pinned
-                .with_pinned(s, |p| p.final_layer.forward(s, &img_hidden, &temb))?;
-            nn::copy_into(s, &vel, out)
+                .with_pinned(s, |p| p.final_layer.forward(s, &img_hidden_pos, &temb))?;
+            nn::copy_into(s, &vel_pos, v_cond_out)?;
+
+            if let (Some(hn), Some(u_out)) = (hidden_neg.as_ref(), v_uncond_out) {
+                let img_hidden_neg =
+                    nn::contiguous(s, &hn.narrow(1, neg_text_seq_len, img_seq_len)?)?;
+                let vel_neg = self
+                    .pinned
+                    .with_pinned(s, |p| p.final_layer.forward(s, &img_hidden_neg, &temb))?;
+                nn::copy_into(s, &vel_neg, u_out)?;
+            }
+            Ok(())
         })
     }
 

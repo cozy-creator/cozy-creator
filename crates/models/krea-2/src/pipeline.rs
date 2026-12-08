@@ -58,6 +58,11 @@ pub fn pack_krea2_latents(ctx: &StepCtx, z_nchw: &Tensor, patch_size: usize) -> 
         return Err(Error::Config("pack_krea2_latents patch_size must be >= 1".into()));
     }
     let (b, c, h_lat, w_lat) = (z_nchw.dim(0)?, z_nchw.dim(1)?, z_nchw.dim(2)?, z_nchw.dim(3)?);
+    if b == 0 || c == 0 {
+        return Err(Error::Config(format!(
+            "pack_krea2_latents requires positive batch ({b}) and channels ({c})"
+        )));
+    }
     if h_lat == 0 || w_lat == 0 || !h_lat.is_multiple_of(patch_size) || !w_lat.is_multiple_of(patch_size) {
         return Err(Error::Config(format!(
             "pack_krea2_latents spatial dims ({h_lat}, {w_lat}) must be non-zero multiples of patch_size {patch_size}"
@@ -104,6 +109,11 @@ pub fn unpack_krea2_latents(
         )));
     }
     let (b, seq, packed_c) = (packed.dim(0)?, packed.dim(1)?, packed.dim(2)?);
+    if b == 0 {
+        return Err(Error::Config(
+            "unpack_krea2_latents requires positive batch size".into(),
+        ));
+    }
     let expected_seq = grid_h
         .checked_mul(grid_w)
         .ok_or_else(|| Error::Config("unpack_krea2_latents grid_h * grid_w overflow".into()))?;
@@ -285,10 +295,8 @@ pub struct Krea2DenoiseOutput {
     pub latents: Tensor,
     /// Executed sigma schedule (`steps + 1` entries).
     pub sigmas: Vec<f64>,
-    /// Positive-branch `StepGraph` statistics after the denoising run.
-    pub pos_graph_stats: GraphStats,
-    /// Negative-branch `StepGraph` statistics after the denoising run (when CFG is active).
-    pub neg_graph_stats: GraphStats,
+    /// Per-call `StepGraph` statistics after the denoising run (covers both CFG branches when active).
+    pub graph_stats: GraphStats,
 }
 
 /// End-to-end output of [`Krea2Pipeline::generate`] (latents + optional decoded image).
@@ -299,37 +307,33 @@ pub struct Krea2GenerateOutput {
     pub image: Option<DecodedImage>,
 }
 
-/// End-to-end Krea 2 inference pipeline combining [`Krea2Transformer2DModel`], dual-branch
-/// [`StepGraph`] caching (positive + negative CFG streams), `Krea2ShiftSchedule`, Krea CFG,
-/// and optional shared 194-tensor [`AutoencoderKLQwenImage`](Krea2Vae).
+/// End-to-end Krea 2 inference pipeline combining [`Krea2Transformer2DModel`], per-call
+/// single-pass [`StepGraph`] caching (running both CFG branches per streamed block),
+/// `Krea2ShiftSchedule`, Krea CFG, and optional shared 194-tensor [`AutoencoderKLQwenImage`](Krea2Vae).
 pub struct Krea2Pipeline {
     pub transformer: Krea2Transformer2DModel,
     pub vae: Option<Krea2Vae>,
-    pos_graph: StepGraph,
-    neg_graph: StepGraph,
+    last_graph_stats: GraphStats,
     graphs_enabled: bool,
 }
 
 impl Krea2Pipeline {
     /// Create a new Krea 2 pipeline with optional attached 194-tensor `AutoencoderKLQwenImage`.
     ///
-    /// `StepGraph` capture/replay is enabled by default on CUDA and can be toggled explicitly
-    /// via [`Self::with_graphs_enabled`].
+    /// `StepGraph` capture/replay is enabled by default on CUDA (and automatically runs eagerly
+    /// on CPU so CPU execution never skips blocks on Step 2+); toggle via [`Self::with_graphs_enabled`].
     pub fn new(transformer: Krea2Transformer2DModel, vae: Option<Krea2Vae>) -> Self {
         Self {
             transformer,
             vae,
-            pos_graph: StepGraph::new(true),
-            neg_graph: StepGraph::new(true),
+            last_graph_stats: GraphStats::default(),
             graphs_enabled: true,
         }
     }
 
-    /// Enable or disable per-block [`StepGraph`] capture/replay.
+    /// Enable or disable per-block [`StepGraph`] capture/replay on CUDA.
     pub fn with_graphs_enabled(mut self, enabled: bool) -> Self {
         self.graphs_enabled = enabled;
-        self.pos_graph = StepGraph::new(enabled);
-        self.neg_graph = StepGraph::new(enabled);
         self
     }
 
@@ -344,14 +348,9 @@ impl Krea2Pipeline {
         vae_scale * (self.transformer.config.patch_size.max(1) as u32)
     }
 
-    /// Current positive-branch [`StepGraph`] statistics.
-    pub fn pos_graph_stats(&self) -> GraphStats {
-        self.pos_graph.stats()
-    }
-
-    /// Current negative-branch [`StepGraph`] statistics.
-    pub fn neg_graph_stats(&self) -> GraphStats {
-        self.neg_graph.stats()
+    /// [`StepGraph`] statistics from the most recent [`Self::denoise`] call.
+    pub fn last_graph_stats(&self) -> GraphStats {
+        self.last_graph_stats
     }
 
     /// Build Krea 2's sigma schedule for `params`.
@@ -359,9 +358,13 @@ impl Krea2Pipeline {
         params.schedule(self.pixel_stride())
     }
 
-    /// Run a single Krea 2 denoising step (positive + optional negative CFG branch via
+    /// Run a single Krea 2 denoising step (positive + optional negative CFG branch inside a single
+    /// block-streaming pass via [`Krea2Transformer2DModel::forward_cfg_with_fused_text_into`] +
     /// [`krea_cfg_combine_tensor`]) and update `latents` in-place via Euler integration:
     /// `latents += (sigma_next - sigma) * v_pred`.
+    ///
+    /// `step_graph` is only engaged when `self.graphs_enabled && ctx.engine().is_cuda()`, preventing
+    /// silent CPU block-skipping on Step 2+.
     #[allow(clippy::too_many_arguments)]
     pub fn denoise_step(
         &mut self,
@@ -375,8 +378,9 @@ impl Krea2Pipeline {
         sigma_next: f64,
         guidance: f32,
         cond: &Krea2ForwardConditioning<'_>,
+        step_graph: Option<&mut StepGraph>,
         v_cond_buf: &mut Tensor,
-        v_uncond_buf: Option<&mut Tensor>,
+        mut v_uncond_buf: Option<&mut Tensor>,
     ) -> Result<()> {
         if !guidance.is_finite() || !(0.0..=KREA2_MAX_GUIDANCE).contains(&guidance) {
             return Err(Error::Config(format!(
@@ -391,47 +395,40 @@ impl Krea2Pipeline {
                 "Krea 2 CFG (guidance > 0) requires negative prompt embeddings".into(),
             ));
         }
+        if use_cfg && v_uncond_buf.is_none() {
+            return Err(Error::Config(
+                "Krea 2 CFG requires a persistent v_uncond output buffer".into(),
+            ));
+        }
 
-        let pos_graph = if self.graphs_enabled {
-            Some(&mut self.pos_graph)
+        let active_graph = if self.graphs_enabled && ctx.engine().is_cuda() {
+            step_graph
         } else {
             None
         };
+
         ctx.begin_step();
-        self.transformer.forward_with_fused_text_into(
+        self.transformer.forward_cfg_with_fused_text_into(
             ctx,
             latents,
             fused_pos,
+            if use_cfg { fused_neg } else { None },
             &timesteps,
             rope_pos,
+            if use_cfg { rope_neg } else { None },
             cond,
-            pos_graph,
+            active_graph,
             v_cond_buf,
+            if use_cfg {
+                v_uncond_buf.as_deref_mut()
+            } else {
+                None
+            },
         )?;
 
         let dt = (sigma_next - sigma) as f32;
         if use_cfg {
-            let neg_text = fused_neg.expect("validated fused_neg");
-            let neg_rope = rope_neg.unwrap_or(rope_pos);
-            let neg_buf = v_uncond_buf.ok_or_else(|| {
-                Error::Config("Krea 2 CFG requires a persistent v_uncond output buffer".into())
-            })?;
-            let neg_graph = if self.graphs_enabled {
-                Some(&mut self.neg_graph)
-            } else {
-                None
-            };
-            ctx.begin_step();
-            self.transformer.forward_with_fused_text_into(
-                ctx,
-                latents,
-                neg_text,
-                &timesteps,
-                neg_rope,
-                cond,
-                neg_graph,
-                neg_buf,
-            )?;
+            let neg_buf = v_uncond_buf.as_deref().expect("validated v_uncond_buf");
             ctx.scope(|s| {
                 let pred = krea_cfg_combine_tensor(s, v_cond_buf, neg_buf, guidance)?;
                 nn::euler_step_in_place(s, latents, &pred, dt)
@@ -443,8 +440,11 @@ impl Krea2Pipeline {
 
     /// Execute the full Krea 2 multi-step denoising loop:
     /// 1. Pre-fuses positive (and optional negative) tapped text states once before the loop.
-    /// 2. Pre-builds 3D interleaved RoPE tables once before the loop.
-    /// 3. Runs `params.steps` Euler steps over `Krea2ShiftSchedule` with Krea CFG and `StepGraph`.
+    /// 2. Pre-builds 3D interleaved RoPE tables and persists all step-invariant conditioning
+    ///    tensors (`channel_control`, `ref_latents`, `row_bias`, `neg_row_bias`) so
+    ///    `ctx.begin_step()` never invalidates scratch-backed inputs.
+    /// 3. Runs `params.steps` Euler steps over `Krea2ShiftSchedule` with Krea CFG and a fresh
+    ///    per-call [`StepGraph`] (scoped strictly to this call's persistent buffers, active on CUDA).
     #[allow(clippy::too_many_arguments)]
     pub fn denoise(
         &mut self,
@@ -478,23 +478,39 @@ impl Krea2Pipeline {
         let batch = initial_latents.dim(0)?;
         let dtype = initial_latents.dtype();
         let out_c = self.transformer.config.out_channels;
+        let pos_text_len = positive_text.dim(1)?;
 
-        // Allocate persistent step-invariant state buffers so `ctx.begin_step()` resets transient
-        // scratch cleanly to 0 on every step for deterministic `StepGraph` capture & replay.
-        let mut latents = ctx.alloc_persistent(initial_latents.dim_vec(), dtype)?;
-        nn::copy_into(ctx, initial_latents, &mut latents)?;
+        // Allocate persistent step-invariant state buffers BEFORE the loop so `ctx.begin_step()`
+        // resets transient scratch cleanly to 0 on every step without invalidating caller inputs.
+        let mut latents = persist_tensor(ctx, initial_latents)?;
+
+        let channel_control_p = match cond.channel_control {
+            Some(ctrl) => Some(persist_tensor(ctx, ctrl)?),
+            None => None,
+        };
+        let ref_latents_p = match cond.ref_latents {
+            Some(rl) => Some(persist_tensor(ctx, rl)?),
+            None => None,
+        };
+        let row_bias_p = match cond.row_bias {
+            Some(rb) => Some(persist_tensor(ctx, rb)?),
+            None => None,
+        };
+        let neg_row_bias_p = match cond.neg_row_bias {
+            Some(nrb) => Some(persist_tensor(ctx, nrb)?),
+            None => None,
+        };
 
         let fused_pos_tmp = self
             .transformer
             .fuse_text(ctx, positive_text, cond.text_row_bias)?;
-        let mut fused_pos = ctx.alloc_persistent(fused_pos_tmp.dim_vec(), fused_pos_tmp.dtype())?;
-        nn::copy_into(ctx, &fused_pos_tmp, &mut fused_pos)?;
+        let fused_pos = persist_tensor(ctx, &fused_pos_tmp)?;
 
         let rope_pos = {
             let r_tmp = build_krea2_rope(
                 ctx,
                 &self.transformer.config,
-                positive_text.dim(1)?,
+                pos_text_len,
                 grid_h,
                 grid_w,
                 &cond.ref_grid_shapes,
@@ -504,14 +520,23 @@ impl Krea2Pipeline {
 
         let (fused_neg, rope_neg) = if use_cfg {
             let neg_in = negative_text.expect("validated negative_text");
-            let fused_neg_tmp = self.transformer.fuse_text(ctx, neg_in, cond.text_row_bias)?;
-            let mut f_neg =
-                ctx.alloc_persistent(fused_neg_tmp.dim_vec(), fused_neg_tmp.dtype())?;
-            nn::copy_into(ctx, &fused_neg_tmp, &mut f_neg)?;
+            let neg_text_len = neg_in.dim(1)?;
+            let neg_text_bias = match (cond.neg_text_row_bias, cond.text_row_bias) {
+                (Some(nb), _) => Some(nb),
+                (None, Some(pb)) if neg_text_len == pos_text_len => Some(pb),
+                (None, Some(_)) => {
+                    return Err(Error::Config(format!(
+                        "Krea2Pipeline::denoise CFG with text_row_bias and mismatched text lengths (pos={pos_text_len}, neg={neg_text_len}) requires explicit cond.neg_text_row_bias"
+                    )));
+                }
+                (None, None) => None,
+            };
+            let fused_neg_tmp = self.transformer.fuse_text(ctx, neg_in, neg_text_bias)?;
+            let f_neg = persist_tensor(ctx, &fused_neg_tmp)?;
             let r_neg_tmp = build_krea2_rope(
                 ctx,
                 &self.transformer.config,
-                neg_in.dim(1)?,
+                neg_text_len,
                 grid_h,
                 grid_w,
                 &cond.ref_grid_shapes,
@@ -529,16 +554,22 @@ impl Krea2Pipeline {
             None
         };
 
+        // Scoped per-call StepGraph: bound strictly to this call's persistent buffers (preventing
+        // cross-call stale-VA UAF on CUDA) and disabled on CPU (preventing silent block skips).
+        let mut step_graph = StepGraph::new(self.graphs_enabled && ctx.engine().is_cuda());
+
         let total_steps = sigmas.len().saturating_sub(1);
         for (step_idx, win) in sigmas.windows(2).enumerate() {
             ctx.check_cancelled()?;
             let step_cond = Krea2ForwardConditioning {
                 mode: cond.mode,
-                channel_control: cond.channel_control,
-                ref_latents: cond.ref_latents,
+                channel_control: channel_control_p.as_ref(),
+                ref_latents: ref_latents_p.as_ref(),
                 ref_grid_shapes: cond.ref_grid_shapes.clone(),
-                row_bias: cond.row_bias,
-                text_row_bias: cond.text_row_bias,
+                row_bias: row_bias_p.as_ref(),
+                neg_row_bias: neg_row_bias_p.as_ref(),
+                text_row_bias: None,
+                neg_text_row_bias: None,
                 step_idx,
                 total_steps,
             };
@@ -553,17 +584,20 @@ impl Krea2Pipeline {
                 win[1],
                 params.guidance,
                 &step_cond,
+                Some(&mut step_graph),
                 &mut v_cond_buf,
                 v_uncond_buf.as_mut(),
             )?;
             on_step(step_idx, total_steps, win[0]);
         }
 
+        let graph_stats = step_graph.stats();
+        self.last_graph_stats = graph_stats;
+
         Ok(Krea2DenoiseOutput {
             latents,
             sigmas,
-            pos_graph_stats: self.pos_graph.stats(),
-            neg_graph_stats: self.neg_graph.stats(),
+            graph_stats,
         })
     }
 
@@ -679,11 +713,18 @@ impl Krea2Pipeline {
     }
 }
 
+/// Copy a scratch-allocated tensor into a persistent buffer that survives `ctx.begin_step()`.
+fn persist_tensor(ctx: &StepCtx, src: &Tensor) -> Result<Tensor> {
+    src.validate_live()?;
+    let src_c = nn::contiguous(ctx, src)?;
+    let mut dst = ctx.alloc_persistent(src_c.dim_vec(), src_c.dtype())?;
+    nn::copy_into(ctx, &src_c, &mut dst)?;
+    Ok(dst.with_layout(src.layout()))
+}
+
 /// Copy a scratch-allocated [`nn::RopeTable`] into persistent buffers that survive `ctx.begin_step()`.
 fn persist_rope(ctx: &StepCtx, rope: &nn::RopeTable) -> Result<nn::RopeTable> {
-    let mut cos_p = ctx.alloc_persistent(rope.cos().dim_vec(), rope.cos().dtype())?;
-    let mut sin_p = ctx.alloc_persistent(rope.sin().dim_vec(), rope.sin().dtype())?;
-    nn::copy_into(ctx, rope.cos(), &mut cos_p)?;
-    nn::copy_into(ctx, rope.sin(), &mut sin_p)?;
+    let cos_p = persist_tensor(ctx, rope.cos())?;
+    let sin_p = persist_tensor(ctx, rope.sin())?;
     nn::RopeTable::from_cos_sin(cos_p, sin_p, rope.rotary_dim(), rope.layout())
 }
