@@ -12,11 +12,24 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod audio_vae;
 pub mod connectors;
+pub mod mel;
 pub mod runner;
 pub mod upsampler;
 pub mod video_vae;
+pub mod vocoder;
 
+pub use audio_vae::{
+    AudioCausalityAxis, AudioNormType, AutoencoderKLLTX2Audio,
+    LTX25_AUDIO_VAE_DECODER_TENSOR_COUNT, LTX25_AUDIO_VAE_ENCODER_TENSOR_COUNT,
+    LTX25_AUDIO_VAE_GROUP_NORM_GROUPS, LTX25_AUDIO_VAE_LATENT_DOWNSAMPLE_FACTOR,
+    LTX25_AUDIO_VAE_NORM_EPS, LTX25_AUDIO_VAE_STATS_TENSOR_COUNT, LTX25_AUDIO_VAE_TENSOR_COUNT,
+    Ltx25AudioPosterior, Ltx25AudioVaeConfig, audio_pixel_norm_2d,
+    denormalize_audio_latents_packed, looks_like_ltx25_audio_vae_component,
+    normalize_audio_latents_packed, patchify_audio_latents, unpatchify_audio_latents,
+    upsample_nearest_2x_f32,
+};
 pub use connectors::{
     LTX25_CONNECTOR_TENSORS_PER_BLOCK, LTX25_CONNECTORS_CAPTION_CHANNELS,
     LTX25_CONNECTORS_DEFAULT_LEARNABLE_REGISTERS, LTX25_CONNECTORS_DEFAULT_ROPE_BASE_SEQ_LEN,
@@ -26,6 +39,15 @@ pub use connectors::{
     Ltx25TextConnectors, build_connector_1d_rope_tables, is_quantizable_ltx25_connector_key,
     looks_like_ltx25_connectors_component, ltx25_connector_tensor_lane,
     replace_padded_with_learnable_registers, replace_padded_with_learnable_registers_into,
+};
+pub use mel::{
+    LTX25_MEL_DEFAULT_CHANNELS, LTX25_MEL_DEFAULT_HOP_LENGTH, LTX25_MEL_DEFAULT_N_FFT,
+    LTX25_MEL_DEFAULT_N_MELS, LTX25_MEL_DEFAULT_SAMPLE_RATE, LTX25_MEL_DEFAULT_WIN_LENGTH,
+    LTX25_MEL_LOG_CLAMP_MIN, LTX25_RESAMPLE_DEFAULT_LOWPASS_FILTER_WIDTH,
+    LTX25_RESAMPLE_DEFAULT_ROLLOFF, LTX25_RESAMPLE_KAISER_DEFAULT_BETA, Ltx25MelConfig,
+    ResampleWindow, StftPadMode, bessel_i0, hann_window_periodic, kaiser_sinc_filter1d,
+    resample_waveform, resample_waveform_with_params, slaney_mel_filterbank, stft_magnitude,
+    waveform_to_log_mel_f32, waveform_to_log_mel_tensor,
 };
 pub use upsampler::{
     LTX25_LATENT_UPSAMPLER_GROUP_NORM_EPS, LTX25_LATENT_UPSAMPLER_GROUP_NORM_GROUPS,
@@ -42,6 +64,14 @@ pub use video_vae::{
     Ltx25VideoTileConfig, Ltx25VideoVaeConfig, SpatialPaddingMode, blend_h, blend_v,
     denormalize_latents_5d, depth_to_space_3d, looks_like_ltx25_video_vae_component,
     normalize_latents_5d, patchify_3d, per_channel_rms_norm_3d, space_to_depth_3d, unpatchify_3d,
+};
+pub use vocoder::{
+    LTX25_VOCODER_BASE_TENSOR_COUNT, LTX25_VOCODER_BWE_TENSOR_COUNT,
+    LTX25_VOCODER_INPUT_SAMPLE_RATE, LTX25_VOCODER_MEL_LOG_CLAMP_MIN,
+    LTX25_VOCODER_MEL_STFT_TENSOR_COUNT, LTX25_VOCODER_OUTPUT_SAMPLE_RATE,
+    LTX25_VOCODER_WITH_BWE_TENSOR_COUNT, LTX2VocoderWithBWE, Ltx25VocoderConfig,
+    Ltx25VocoderWithBweConfig, VocoderActFn, VocoderFinalActFn, hann_upsample_sinc_filter1d,
+    looks_like_ltx25_vocoder_component,
 };
 
 use serde::{Deserialize, Serialize};
