@@ -775,6 +775,8 @@ pub fn resolve_canvas_dimensions(
         return native;
     }
     let ratio = if let Some((rw, rh)) = aspect_ratio
+        && rw.is_finite()
+        && rh.is_finite()
         && rw > 0.0
         && rh > 0.0
     {
@@ -807,10 +809,21 @@ pub fn snap_retake_grid(width: u32, height: u32) -> (u32, u32) {
 /// Clamp `duration_s` to `[1.0, 20.0]` and snap onto LTX-2.5's `8k + 1` causal frame grid
 /// (capped at `481` frames).
 pub fn snap_duration_frames(duration_s: f64, fps: f64) -> u32 {
-    let clamped = duration_s.clamp(LTX25_MIN_DURATION_SECS, LTX25_MAX_DURATION_SECS);
+    let clamped = if duration_s.is_finite() {
+        duration_s.clamp(LTX25_MIN_DURATION_SECS, LTX25_MAX_DURATION_SECS)
+    } else {
+        LTX25_MIN_DURATION_SECS
+    };
+    let eff_fps = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        crate::LTX25_FPS
+    };
     let stride = f64::from(LTX25_VAE_TEMPORAL_STRIDE);
-    let k = ((clamped * fps) / stride).ceil().max(1.0) as u32;
-    (k * LTX25_VAE_TEMPORAL_STRIDE + 1).min(LTX25_CANVAS_MAX_FRAMES as u32)
+    let k = ((clamped * eff_fps) / stride).ceil().clamp(1.0, f64::from(u32::MAX)) as u32;
+    k.saturating_mul(LTX25_VAE_TEMPORAL_STRIDE)
+        .saturating_add(1)
+        .min(LTX25_CANVAS_MAX_FRAMES as u32)
 }
 
 /// Complete geometry and schedule plan for LTX-2.5's 2-stage generation pipeline:
@@ -1187,10 +1200,17 @@ pub fn run_two_stage_av(
         .with_cancel(cb.cancel_token());
 
     // 1. Project Gemma 4 hidden states through LTX2TextConnectors -> (video_embeds, audio_embeds).
-    let conn_out = connectors.forward(&mut ctx, text_encoder_hidden_states, text_attention_mask)?;
-    let text_tokens = conn_out.video_embeds.dim(1)?;
-    let text_v_f32 = ctx.to_host_f32(&conn_out.video_embeds)?;
-    let text_a_f32 = ctx.to_host_f32(&conn_out.audio_embeds)?;
+    //    Scoped so `ctx.scratch().cursor()` returns to 0 between stages.
+    let (text_tokens, text_v_f32, text_a_f32) = ctx.scope_mut(|s| {
+        let conn_out = connectors
+            .forward(s, text_encoder_hidden_states, text_attention_mask)
+            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+        let tokens = conn_out.video_embeds.dim(1)?;
+        let tv = s.to_host_f32(&conn_out.video_embeds)?;
+        let ta = s.to_host_f32(&conn_out.audio_embeds)?;
+        Ok((tokens, tv, ta))
+    })?;
+    debug_assert_eq!(ctx.scratch().cursor(), 0);
 
     let cfg = pipeline.config().clone();
     let v_c = cfg.in_channels as usize;
@@ -1221,8 +1241,21 @@ pub fn run_two_stage_av(
     if req.i2v
         && let Some(ff_low) = first_frame_pixels_low_res
     {
-        let encoded = video_vae.encode(&ctx, ff_low, None)?;
-        let enc_f32 = ctx.to_host_f32(&encoded)?;
+        let expected_s1_shape = [1, v_c, 1, s1_grid.latent_height, s1_grid.latent_width];
+        let enc_f32 = ctx.scope(|s| -> strassen::Result<Result<Vec<f32>>> {
+            let encoded = match video_vae.encode(s, ff_low, None) {
+                Ok(t) => t,
+                Err(e) => return Ok(Err(e)),
+            };
+            if encoded.shape() != expected_s1_shape {
+                return Ok(Err(Ltx25Error::Config(format!(
+                    "first_frame_pixels_low_res encoded shape {:?} does not match expected Stage 1 frame-0 latent shape {expected_s1_shape:?}",
+                    encoded.shape()
+                ))));
+            }
+            Ok(Ok(s.to_host_f32(&encoded)?))
+        })??;
+        debug_assert_eq!(ctx.scratch().cursor(), 0);
         let packed_f0 = pack_video_latents_5d_to_2d_f32(
             &enc_f32,
             v_c,
@@ -1278,56 +1311,74 @@ pub fn run_two_stage_av(
         s1_grid.latent_height,
         s1_grid.latent_width,
     )?;
-    let (stage1_video_latents_5d, upscaled_video_latents_5d, s2_clean_v_packed) = ctx.scope(|s| {
-        let s1_norm_t = s.from_host_f32(
-            &s1_v_5d_norm,
-            [1, v_c, s1_grid.latent_frames, s1_grid.latent_height, s1_grid.latent_width],
-        )?;
-        let s1_denorm_t = video_vae
-            .denormalize_latents(s, &s1_norm_t)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-        let s1_denorm_host = s.to_host_f32(&s1_denorm_t)?;
+    type UpscaleStageTriple = (Vec<f32>, Vec<f32>, Vec<f32>);
+    let (stage1_video_latents_5d, upscaled_video_latents_5d, s2_clean_v_packed) = ctx.scope(
+        |s| -> strassen::Result<Result<UpscaleStageTriple>> {
+            let s1_norm_t = s.from_host_f32_as_bf16(
+                &s1_v_5d_norm,
+                [1, v_c, s1_grid.latent_frames, s1_grid.latent_height, s1_grid.latent_width],
+            )?;
+            let s1_denorm_t = match video_vae.denormalize_latents(s, &s1_norm_t) {
+                Ok(t) => t,
+                Err(e) => return Ok(Err(e)),
+            };
+            let s1_denorm_host = s.to_host_f32(&s1_denorm_t)?;
 
-        let up_denorm_t = upsampler
-            .upsample_latents(s, &s1_denorm_t, false, None)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-        let mut up_denorm_host = s.to_host_f32(&up_denorm_t)?;
+            let up_denorm_t = match upsampler.upsample_latents(s, &s1_denorm_t, false, None) {
+                Ok(t) => t,
+                Err(e) => return Ok(Err(e)),
+            };
+            let mut up_denorm_host = s.to_host_f32(&up_denorm_t)?;
 
-        // Stage 2 I2V replaces frame 0 with the full-res encoded picture (matches model.py:226-234).
-        if req.i2v
-            && let Some(ff_full) = first_frame_pixels_full_res
-        {
-            let first_full = video_vae
-                .encode_unnormalized(s, ff_full, None)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
-            let first_host = s.to_host_f32(&first_full)?;
-            let spatial = s2_grid.latent_height * s2_grid.latent_width;
-            let frame_stride = s2_grid.latent_frames * spatial;
-            for c in 0..v_c {
-                let dst = c * frame_stride;
-                let src = c * spatial;
-                up_denorm_host[dst..dst + spatial].copy_from_slice(&first_host[src..src + spatial]);
+            // Stage 2 I2V replaces frame 0 with the full-res encoded picture (matches model.py:226-234).
+            if req.i2v
+                && let Some(ff_full) = first_frame_pixels_full_res
+            {
+                let expected_s2_f0_shape = [1, v_c, 1, s2_grid.latent_height, s2_grid.latent_width];
+                let first_full = match video_vae.encode_unnormalized(s, ff_full, None) {
+                    Ok(t) => t,
+                    Err(e) => return Ok(Err(e)),
+                };
+                if first_full.shape() != expected_s2_f0_shape {
+                    return Ok(Err(Ltx25Error::Config(format!(
+                        "first_frame_pixels_full_res encoded shape {:?} does not match expected Stage 2 frame-0 latent shape {expected_s2_f0_shape:?}",
+                        first_full.shape()
+                    ))));
+                }
+                let first_host = s.to_host_f32(&first_full)?;
+                let spatial = s2_grid.latent_height * s2_grid.latent_width;
+                let frame_stride = s2_grid.latent_frames * spatial;
+                for c in 0..v_c {
+                    let dst = c * frame_stride;
+                    let src = c * spatial;
+                    up_denorm_host[dst..dst + spatial]
+                        .copy_from_slice(&first_host[src..src + spatial]);
+                }
             }
-        }
 
-        let up_for_norm = s.from_host_f32(
-            &up_denorm_host,
-            [1, v_c, s2_grid.latent_frames, s2_grid.latent_height, s2_grid.latent_width],
-        )?;
-        let up_norm_t = video_vae
-            .normalize_latents(s, &up_for_norm)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-        let up_norm_host = s.to_host_f32(&up_norm_t)?;
-        let packed = pack_video_latents_5d_to_2d_f32(
-            &up_norm_host,
-            v_c,
-            s2_grid.latent_frames,
-            s2_grid.latent_height,
-            s2_grid.latent_width,
-        )
-        .map_err(|e| strassen::Error::Config(e.to_string()))?;
-        Ok((s1_denorm_host, up_denorm_host, packed))
-    })?;
+            let up_for_norm = s.from_host_f32_as_bf16(
+                &up_denorm_host,
+                [1, v_c, s2_grid.latent_frames, s2_grid.latent_height, s2_grid.latent_width],
+            )?;
+            let up_norm_t = match video_vae.normalize_latents(s, &up_for_norm) {
+                Ok(t) => t,
+                Err(e) => return Ok(Err(e)),
+            };
+            let up_norm_host = s.to_host_f32(&up_norm_t)?;
+            let packed = match pack_video_latents_5d_to_2d_f32(
+                &up_norm_host,
+                v_c,
+                s2_grid.latent_frames,
+                s2_grid.latent_height,
+                s2_grid.latent_width,
+            ) {
+                Ok(p) => p,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Ok((s1_denorm_host, up_denorm_host, packed)))
+        },
+    )??;
+    debug_assert_eq!(ctx.scratch().cursor(), 0);
 
     // 4. Re-noise Stage 2 video & audio latents to stage2_noise_scale and run Stage 2 refine.
     let s2_v_ch_mask = s2_mask.video_channel_mask(v_c);
@@ -1380,7 +1431,7 @@ pub fn run_two_stage_av(
         decoded_audio_shape,
         decoded_audio_waveform_f32,
     ) = ctx.scope(|s| {
-        let v_norm_t = s.from_host_f32(
+        let v_norm_t = s.from_host_f32_as_bf16(
             &final_v_5d_norm,
             [1, v_c, s2_grid.latent_frames, s2_grid.latent_height, s2_grid.latent_width],
         )?;
@@ -1484,10 +1535,16 @@ pub fn run_canvas_av(
         .with_attn_policy(attn_policy.clone())
         .with_cancel(cb.cancel_token());
 
-    let conn_out = connectors.forward(&mut ctx, text_encoder_hidden_states, text_attention_mask)?;
-    let text_tokens = conn_out.video_embeds.dim(1)?;
-    let text_v_f32 = ctx.to_host_f32(&conn_out.video_embeds)?;
-    let text_a_f32 = ctx.to_host_f32(&conn_out.audio_embeds)?;
+    let (text_tokens, text_v_f32, text_a_f32) = ctx.scope_mut(|s| {
+        let conn_out = connectors
+            .forward(s, text_encoder_hidden_states, text_attention_mask)
+            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+        let tokens = conn_out.video_embeds.dim(1)?;
+        let tv = s.to_host_f32(&conn_out.video_embeds)?;
+        let ta = s.to_host_f32(&conn_out.audio_embeds)?;
+        Ok((tokens, tv, ta))
+    })?;
+    debug_assert_eq!(ctx.scratch().cursor(), 0);
 
     let cfg = pipeline.config().clone();
     let grid = mask.grid;
@@ -2151,9 +2208,13 @@ pub fn unequal_ulysses_cross_attention_tensor(
             continue;
         }
         let local_o = ctx.scope(|s| {
-            let qt = s.from_host_f32(&q_heads[r], [1, plan.seq_q(), h_r, plan.head_dim()])?;
-            let kt = s.from_host_f32(&k_heads[r], [1, plan.seq_kv(), h_r, plan.head_dim()])?;
-            let vt = s.from_host_f32(&v_heads[r], [1, plan.seq_kv(), h_r, plan.head_dim()])?;
+            let upload = |data: &[f32], shape: [usize; 4]| match out_dtype {
+                DType::Bf16 => s.from_host_f32_as_bf16(data, shape),
+                _ => s.from_host_f32(data, shape),
+            };
+            let qt = upload(&q_heads[r], [1, plan.seq_q(), h_r, plan.head_dim()])?;
+            let kt = upload(&k_heads[r], [1, plan.seq_kv(), h_r, plan.head_dim()])?;
+            let vt = upload(&v_heads[r], [1, plan.seq_kv(), h_r, plan.head_dim()])?;
             let attn = Attention::new(h_r, plan.head_dim());
             let ot = attn.forward(s, &qt, &kt, &vt, build_spec())?;
             s.to_host_f32(&ot)
@@ -2396,6 +2457,17 @@ mod tests {
         assert_eq!((w_720, h_720), (1280, 704));
         assert_eq!(snap_duration_frames(5.0, 24.0), 121);
         assert_eq!(snap_duration_frames(30.0, 24.0), 481);
+        // Non-finite aspect ratio and extreme fps/NaN duration must not panic or overflow.
+        assert_eq!(
+            resolve_canvas_dimensions(Ltx25Resolution::P1080, Some((f64::NAN, 9.0)), None),
+            (1920, 1088)
+        );
+        assert_eq!(
+            resolve_canvas_dimensions(Ltx25Resolution::P720, Some((f64::INFINITY, 1.0)), None),
+            (1280, 704)
+        );
+        assert_eq!(snap_duration_frames(5.0, 1e12), 481);
+        assert_eq!(snap_duration_frames(f64::NAN, 24.0), 25);
 
         let plan = Ltx25TwoStagePlan::from_pixels(121, h_1080, w_1080, LTX25_FPS).unwrap();
         assert_eq!(plan.stage1_grid.pixel_height, 544);
@@ -2759,6 +2831,142 @@ mod tests {
         // Audio was locked (audio_span = None) -> round-trip stays numerically anchored to clean_a!
         for (a, b) in canvas_out.audio_latents_4d.iter().zip(clean_a.iter()) {
             assert!((a - b).abs() < 1e-4, "locked audio drifted: got {a}, expected {b}");
+        }
+
+        // Regression test (Blocking Fix #3): mismatched I2V first_frame_pixels_low_res and
+        // first_frame_pixels_full_res shapes must fail loudly with `Ltx25Error::Config`.
+        let mut i2v_req = req.clone();
+        i2v_req.i2v = true;
+        // `tiny_vae_config` has spatial compression 4 (patch 2 * spatial 2), so 8x8 -> 2x2 latent,
+        // which mismatches Stage 1's expected 1x1 latent shape `[1, 4, 1, 1, 1]`.
+        let wrong_low_px = ctx
+            .from_host_f32_as_bf16(&[0.0_f32; 3 * 8 * 8], [1, 3, 1, 8, 8])
+            .unwrap();
+        let err_low = run_two_stage_av(
+            &mut connectors,
+            &mut pipeline,
+            &upsampler,
+            &video_vae,
+            &audio_vae,
+            &vocoder,
+            &text_in,
+            &text_mask,
+            Some(&wrong_low_px),
+            None,
+            &i2v_req,
+            &mut cb,
+        );
+        assert!(
+            matches!(err_low, Err(Ltx25Error::Config(_))),
+            "expected Config error for mismatched low-res first frame, got {err_low:?}"
+        );
+
+        // Passing a 4x4 pixel frame (encodes to 1x1 latent) for Stage 2 full-res (expects 2x2)
+        // must also return `Err(Ltx25Error::Config)`.
+        let ok_low_px = ctx
+            .from_host_f32_as_bf16(&[0.0_f32; 3 * 4 * 4], [1, 3, 1, 4, 4])
+            .unwrap();
+        let err_full = run_two_stage_av(
+            &mut connectors,
+            &mut pipeline,
+            &upsampler,
+            &video_vae,
+            &audio_vae,
+            &vocoder,
+            &text_in,
+            &text_mask,
+            Some(&ok_low_px),
+            Some(&ok_low_px),
+            &i2v_req,
+            &mut cb,
+        );
+        assert!(
+            matches!(err_full, Err(Ltx25Error::Config(_))),
+            "expected Config error for mismatched full-res first frame, got {err_full:?}"
+        );
+
+        // Matching Stage 1 (4x4 -> 1x1) and Stage 2 (8x8 -> 2x2) I2V first frames succeed cleanly.
+        let i2v_out = run_two_stage_av(
+            &mut connectors,
+            &mut pipeline,
+            &upsampler,
+            &video_vae,
+            &audio_vae,
+            &vocoder,
+            &text_in,
+            &text_mask,
+            Some(&ok_low_px),
+            Some(&wrong_low_px),
+            &i2v_req,
+            &mut cb,
+        )
+        .unwrap();
+        assert_eq!(i2v_out.final_video_latents_5d.len(), 16);
+    }
+
+    #[test]
+    fn unequal_ulysses_cross_attention_tensor_preserves_bf16_dtype_and_parity() {
+        let (sq, skv, h, d) = (13, 5, 8, 16);
+        let q_full = counter_gaussian_f32(sq * h * d, Ltx25NoiseDraw::new(101, 0, 0));
+        let k_full = counter_gaussian_f32(skv * h * d, Ltx25NoiseDraw::new(102, 0, 0));
+        let v_full = counter_gaussian_f32(skv * h * d, Ltx25NoiseDraw::new(103, 0, 0));
+        let scale = 1.0 / (d as f32).sqrt();
+        let ref_out =
+            reference_cross_sdpa_f32(&q_full, &k_full, &v_full, sq, skv, h, d, scale).unwrap();
+
+        let engine = Engine::cpu(SmArch::Sm89);
+        let ctx = StepCtx::with_engine(engine, 8 * 1024 * 1024).unwrap();
+
+        for ws in [1_usize, 2, 4] {
+            let plan = UnequalUlyssesPlan::new(ws, sq, skv, h, d, true).unwrap();
+            let q_shards = shard_cross_modal_sequence(&plan.q_plan, &q_full).unwrap();
+            let k_shards = shard_cross_modal_sequence(&plan.kv_plan, &k_full).unwrap();
+            let v_shards = shard_cross_modal_sequence(&plan.kv_plan, &v_full).unwrap();
+
+            let qt_shards: Vec<Tensor> = (0..ws)
+                .map(|r| {
+                    ctx.from_host_f32_as_bf16(&q_shards[r], [1, plan.q_plan.seq_count(r), h, d])
+                        .unwrap()
+                })
+                .collect();
+            let kt_shards: Vec<Tensor> = (0..ws)
+                .map(|r| {
+                    ctx.from_host_f32_as_bf16(&k_shards[r], [1, plan.kv_plan.seq_count(r), h, d])
+                        .unwrap()
+                })
+                .collect();
+            let vt_shards: Vec<Tensor> = (0..ws)
+                .map(|r| {
+                    ctx.from_host_f32_as_bf16(&v_shards[r], [1, plan.kv_plan.seq_count(r), h, d])
+                        .unwrap()
+                })
+                .collect();
+
+            let ot_shards = unequal_ulysses_cross_attention_tensor(
+                &ctx,
+                &plan,
+                &qt_shards,
+                &kt_shards,
+                &vt_shards,
+                Some(scale),
+            )
+            .unwrap();
+            assert!(ot_shards.iter().all(|t| t.dtype() == DType::Bf16));
+
+            let host_shards: Vec<Vec<f32>> = ot_shards
+                .iter()
+                .map(|t| ctx.to_host_f32(t).unwrap())
+                .collect();
+            let gathered = gather_cross_modal_sequence(&plan.q_plan, &host_shards).unwrap();
+            let max_diff = gathered
+                .iter()
+                .zip(ref_out.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 5e-2,
+                "BF16 unequal Ulysses parity failed for ws={ws}: max_diff={max_diff}"
+            );
         }
     }
 }

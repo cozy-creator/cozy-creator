@@ -13,14 +13,14 @@
 //!   audio crossfade / waveform splicer.
 //! - Hardened `ffmpeg`/`ffprobe` packet-copy MP4 splicer: explicit `file:<path>` args +
 //!   `-protocol_whitelist file`, zero shell interpolation, `O_NOFOLLOW` + `create_new` + symlink
-//!   rejection, path-aliasing guard, drained `stderr` via `Command::output()`, and RAII temp
-//!   cleanup (`TempFileGuard`).
+//!   rejection, private `0700` temp workdir (`TempDirGuard`), path-aliasing guard, and drained
+//!   `stderr` via `Command::output()`.
 
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_2;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -151,7 +151,7 @@ pub fn plan_pickup(done: usize, new_frames: usize) -> Result<EditPiece> {
         ));
     }
     let carry = aligned_down_8k1(LTX25_PICKUP_CARRY_FRAMES.min(done));
-    let rounded_new = 8 * new_frames.max(1).div_ceil(8);
+    let rounded_new = 8_usize.saturating_mul(new_frames.max(1).div_ceil(8));
     let max_new = LTX25_CANVAS_MAX_FRAMES.saturating_sub(carry);
     let eff_new = rounded_new.min(max_new);
     if eff_new == 0 {
@@ -454,7 +454,10 @@ pub fn detect_shot_changes_with_config(
             continue;
         }
         let left_anchor = i.saturating_sub(cfg.flash_guard_frames);
-        let right_anchor = (i + 1 + cfg.flash_guard_frames).min(last);
+        let right_anchor = i
+            .saturating_add(1)
+            .saturating_add(cfg.flash_guard_frames)
+            .min(last);
         if changed(left_anchor, i + 1) && changed(i, right_anchor) {
             cuts.push(i + 1);
         }
@@ -923,28 +926,44 @@ fn comparable_path_key(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn unique_temp_path(parent: &Path, tag: &str, ext: &str) -> PathBuf {
-    let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    parent.join(format!(".cozy_ltx25_{tag}_{pid}_{id}.{ext}"))
-}
-
-struct TempFileGuard {
+struct TempDirGuard {
     path: PathBuf,
-    active: bool,
 }
 
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, active: true }
+impl TempDirGuard {
+    /// Atomically create a private (`0700` on Unix) temporary working directory under `parent`,
+    /// retrying on `AlreadyExists` to defeat predictable-filename symlink pre-creation races.
+    fn create_private(parent: &Path, tag: &str) -> Result<Self> {
+        let pid = std::process::id();
+        for _ in 0..1024 {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = parent.join(format!(".cozy_ltx25_{tag}_{pid}_{id}"));
+            let mut builder = DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { path: dir }),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(Ltx25Error::Runtime(format!(
+            "failed to create unique private temp directory under {}",
+            parent.display()
+        )))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
     }
 }
 
-impl Drop for TempFileGuard {
+impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        if self.active {
-            let _ = fs::remove_file(&self.path);
-        }
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -1093,7 +1112,8 @@ pub fn probe_mp4(path: &Path) -> Result<Mp4Probe> {
 ///   under `-protocol_whitelist file`.
 /// - Refuses NUL bytes, symlinks (`O_NOFOLLOW` + `symlink_metadata`), and output path aliasing.
 /// - Drains `stderr` cleanly via `Command::output()` (no pipe deadlock).
-/// - Cleans up every temporary segment and concat manifest via RAII [`TempFileGuard`]s.
+/// - Places all temporary segments and concat manifest inside a private `0700` working
+///   subdirectory cleaned up via an RAII `TempDirGuard`.
 pub fn splice_mp4_packet_copy(
     source_mp4: &Path,
     replacement_mp4: &Path,
@@ -1138,13 +1158,14 @@ pub fn splice_mp4_packet_copy(
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
-    let mut guards: Vec<TempFileGuard> = Vec::new();
+    // Place all intermediate files in a private `0700` temp subdirectory created atomically
+    // via `DirBuilder::create` (eliminating predictable-filename symlink races in shared dirs).
+    let work_dir = TempDirGuard::create_private(parent, "splice")?;
     let mut parts: Vec<PathBuf> = Vec::new();
     let src_arg = ffmpeg_file_arg(source_mp4)?;
 
     if start_frame > 0 {
-        let prefix_path = unique_temp_path(parent, "splice_pre", "mp4");
-        guards.push(TempFileGuard::new(prefix_path.clone()));
+        let prefix_path = work_dir.path().join("prefix.mp4");
         let prefix_arg = ffmpeg_file_arg(&prefix_path)?;
         let start_ts = OsString::from(format!("{:.9}", f64::from(start_frame) / f64::from(fps)));
         run_ffmpeg_checked(&[
@@ -1170,8 +1191,7 @@ pub fn splice_mp4_packet_copy(
 
     let total_frames = src_probe.frame_count.unwrap_or(0) as u32;
     if total_frames == 0 || end_frame < total_frames {
-        let suffix_path = unique_temp_path(parent, "splice_suf", "mp4");
-        guards.push(TempFileGuard::new(suffix_path.clone()));
+        let suffix_path = work_dir.path().join("suffix.mp4");
         let suffix_arg = ffmpeg_file_arg(&suffix_path)?;
         let end_ts = OsString::from(format!("{:.9}", f64::from(end_frame) / f64::from(fps)));
         run_ffmpeg_checked(&[
@@ -1195,8 +1215,7 @@ pub fn splice_mp4_packet_copy(
         }
     }
 
-    let list_path = unique_temp_path(parent, "splice_concat", "txt");
-    guards.push(TempFileGuard::new(list_path.clone()));
+    let list_path = work_dir.path().join("concat.txt");
     {
         let mut f = create_new_file_no_follow(&list_path)?;
         for p in &parts {
@@ -1227,7 +1246,7 @@ pub fn splice_mp4_packet_copy(
         out_arg.as_os_str(),
     ])?;
 
-    drop(guards);
+    drop(work_dir);
     Ok(())
 }
 
@@ -1540,5 +1559,50 @@ mod tests {
         let _ = fs::remove_file(&rep);
         let _ = fs::remove_file(&out);
         let _ = fs::remove_dir(&tmp_dir);
+    }
+
+    #[test]
+    fn shot_change_detector_and_plan_pickup_handle_usize_max_without_overflow() {
+        // Blocking Fix #5: `flash_guard_frames = usize::MAX` must saturate cleanly without panic.
+        let (w, h) = (16, 16);
+        let frames: Vec<Vec<u8>> = (0..10)
+            .map(|i| {
+                if i < 5 {
+                    solid_rgb8(w, h, [10, 20, 220])
+                } else {
+                    solid_rgb8(w, h, [230, 30, 10])
+                }
+            })
+            .collect();
+        let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+        let cfg = ShotCutConfig {
+            flash_guard_frames: usize::MAX,
+            ..ShotCutConfig::default()
+        };
+        let cuts = detect_shot_changes_with_config(&refs, w as u32, h as u32, cfg).unwrap();
+        assert_eq!(cuts, vec![5]);
+
+        // Nit #1: `plan_pickup` with `usize::MAX` new_frames must saturate cleanly to max canvas.
+        let p = plan_pickup(25, usize::MAX).unwrap();
+        assert_eq!(p.frames, LTX25_CANVAS_MAX_FRAMES);
+        assert_eq!(p.before(), 25);
+
+        // Nit #3: private temp workdir is created with `0700` permissions and removed on drop.
+        let base = std::env::temp_dir().join(format!("ltx25_priv_dir_{}", std::process::id()));
+        let _ = fs::create_dir_all(&base);
+        let dir_path = {
+            let guard = TempDirGuard::create_private(&base, "test").unwrap();
+            let p = guard.path().to_path_buf();
+            assert!(p.is_dir());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700);
+            }
+            p
+        };
+        assert!(!dir_path.exists());
+        let _ = fs::remove_dir(&base);
     }
 }
