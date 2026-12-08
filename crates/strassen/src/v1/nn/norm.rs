@@ -127,12 +127,6 @@ impl RMSNorm {
             let x_va = cuda.resolve_va(&x_c)?;
             let out_va = cuda.resolve_va(&out)?;
             if x_c.dtype() == DType::F32 {
-                if self.zero_center && self.weight.is_some() {
-                    return Err(Error::Unsupported(
-                        "CUDA FP32 zero_center RMSNorm is not yet exported by sidecar; use BF16"
-                            .into(),
-                    ));
-                }
                 if shift.is_some() || scale.is_some() {
                     return Err(Error::Unsupported(
                         "CUDA FP32 RMSNorm::forward_adaln is not yet exported by sidecar; use non-AdaLN FP32 RMSNorm or BF16".into(),
@@ -150,15 +144,27 @@ impl RMSNorm {
                     }
                     None => None,
                 };
-                cuda.ops().rmsnorm_fp32(
-                    x_va,
-                    w_va,
-                    out_va,
-                    rows as i64,
-                    cols as i32,
-                    self.eps,
-                    cuda.compute_stream(),
-                )?;
+                if self.zero_center && w_va.is_some() {
+                    cuda.ops().zero_center_rms_norm_f32(
+                        x_va,
+                        w_va,
+                        out_va,
+                        rows as i64,
+                        cols as i32,
+                        self.eps,
+                        cuda.compute_stream(),
+                    )?;
+                } else {
+                    cuda.ops().rmsnorm_fp32(
+                        x_va,
+                        w_va,
+                        out_va,
+                        rows as i64,
+                        cols as i32,
+                        self.eps,
+                        cuda.compute_stream(),
+                    )?;
+                }
                 return Ok(out);
             }
             if x_c.dtype() != DType::Bf16 {
@@ -188,13 +194,11 @@ impl RMSNorm {
                 None => None,
             };
             if self.zero_center && w_va.is_some() {
-                // `(x / rms) * (weight + 1.0) == (x / rms) * weight + (x / rms)` — 100% GPU,
-                // zero host roundtrip, and CUDA Graph capture safe!
+                // Prefer single-pass `strassen_zero_center_rms_norm_bf16` (1 launch, zero scratch);
+                // gracefully fall back to 2-pass `rms_norm(w) + rms_norm(1)` on older sidecars.
                 let mut zc_out = out;
-                ctx.scope(|s| {
-                    let unit = s.alloc_like(&x_c)?;
-                    let unit_va = cuda.resolve_va(&unit)?;
-                    cuda.ops().rms_norm_bf16(
+                if cuda.ops().has_zero_center_rms_norm_bf16() {
+                    cuda.ops().zero_center_rms_norm_bf16(
                         x_va,
                         w_va,
                         out_va,
@@ -203,17 +207,31 @@ impl RMSNorm {
                         self.eps,
                         cuda.compute_stream(),
                     )?;
-                    cuda.ops().rms_norm_bf16(
-                        x_va,
-                        None,
-                        unit_va,
-                        rows as i64,
-                        cols as i32,
-                        self.eps,
-                        cuda.compute_stream(),
-                    )?;
-                    add_in_place(s, &mut zc_out, &unit)
-                })?;
+                } else {
+                    ctx.scope(|s| {
+                        let unit = s.alloc_like(&x_c)?;
+                        let unit_va = cuda.resolve_va(&unit)?;
+                        cuda.ops().rms_norm_bf16(
+                            x_va,
+                            w_va,
+                            out_va,
+                            rows as i64,
+                            cols as i32,
+                            self.eps,
+                            cuda.compute_stream(),
+                        )?;
+                        cuda.ops().rms_norm_bf16(
+                            x_va,
+                            None,
+                            unit_va,
+                            rows as i64,
+                            cols as i32,
+                            self.eps,
+                            cuda.compute_stream(),
+                        )?;
+                        add_in_place(s, &mut zc_out, &unit)
+                    })?;
+                }
                 if let (Some(sh), Some(sc)) = (shift, scale) {
                     return affine_modulate(ctx, &zc_out, sh, sc);
                 }

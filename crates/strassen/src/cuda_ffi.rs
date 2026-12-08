@@ -4164,6 +4164,30 @@ impl StrassenKernelOps {
         self.sidecar.has_audio_f32()
     }
 
+    /// Whether the loaded sidecar exports single-pass BF16 zero-center RMSNorm.
+    #[inline]
+    pub fn has_zero_center_rms_norm_bf16(&self) -> bool {
+        self.ew().zero_center_rms_norm_bf16.is_some()
+    }
+
+    /// Whether the loaded sidecar exports `strassen_cast_dtype`.
+    #[inline]
+    pub fn has_cast_dtype(&self) -> bool {
+        self.sidecar.has_cast_dtype()
+    }
+
+    /// Whether the loaded sidecar exports `strassen_copy_strided`.
+    #[inline]
+    pub fn has_copy_strided(&self) -> bool {
+        self.sidecar.has_copy_strided()
+    }
+
+    /// Whether the loaded sidecar exports dense FP32/BF16 `Conv3d`.
+    #[inline]
+    pub fn has_conv3d_dense(&self) -> bool {
+        self.sidecar.has_conv3d_dense()
+    }
+
     /// Whether the loaded sidecar exports `strassen_fused_qk_rmsnorm_rope_bf16`.
     #[inline]
     pub fn has_fused_qk_rmsnorm_rope(&self) -> bool {
@@ -4835,6 +4859,524 @@ impl StrassenKernelOps {
                 output_padding,
                 dilation,
                 groups,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Elementwise dtype cast across F32 (`0`), BF16 (`1`), and FP16 (`2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cast_dtype(
+        &self,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        count: i64,
+        src_dtype: i32,
+        dst_dtype: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let vae = self.sidecar.require_vae_3d()?;
+        let Some(func) = vae.cast_dtype else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_cast_dtype; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid device buffers matching `count`, `src_dtype`, and `dst_dtype`.
+        check_cu("strassen_cast_dtype", unsafe {
+            func(
+                src as *const c_void,
+                dst as *mut c_void,
+                count,
+                src_dtype,
+                dst_dtype,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// General ND strided-to-contiguous copy (up to 6D, `elem_bytes` in `{1, 2, 4, 8}`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_strided(
+        &self,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        shape: &[i64],
+        strides: &[i64],
+        elem_bytes: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if shape.len() != strides.len() || shape.len() > 6 {
+            return Err(Error::Config(format!(
+                "copy_strided invalid shape/strides ranks: shape={}, strides={}",
+                shape.len(),
+                strides.len()
+            )));
+        }
+        let vae = self.sidecar.require_vae_3d()?;
+        let Some(func) = vae.copy_strided else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_copy_strided; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        let shape_ptr = if shape.is_empty() {
+            std::ptr::null()
+        } else {
+            shape.as_ptr()
+        };
+        let strides_ptr = if strides.is_empty() {
+            std::ptr::null()
+        } else {
+            strides.as_ptr()
+        };
+        // SAFETY: `shape` and `strides` point to valid host slices of length `shape.len() <= 6`,
+        // copied by value inside the C launcher before kernel launch; device buffers are validated by caller.
+        check_cu("strassen_copy_strided", unsafe {
+            func(
+                src as *const c_void,
+                dst as *mut c_void,
+                shape.len() as i32,
+                shape_ptr,
+                strides_ptr,
+                elem_bytes,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Dense NCDHW FP32 3D convolution with optional bias and asymmetric temporal padding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv3d_f32(
+        &self,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        n: i32,
+        c_in: i32,
+        t_in: i32,
+        h_in: i32,
+        w_in: i32,
+        c_out: i32,
+        kt: i32,
+        kh: i32,
+        kw: i32,
+        stride_t: i32,
+        stride_h: i32,
+        stride_w: i32,
+        pad_t_left: i32,
+        pad_t_right: i32,
+        pad_h: i32,
+        pad_w: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let vae = self.sidecar.require_vae_3d()?;
+        let Some(func) = vae.conv3d_f32 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_conv3d_f32; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const f32);
+        // SAFETY: Caller supplies valid FP32 device buffers matching the validated NCDHW Conv3d geometry.
+        check_cu("strassen_conv3d_f32", unsafe {
+            func(
+                x as *const f32,
+                weight as *const f32,
+                bias_ptr,
+                out as *mut f32,
+                n,
+                c_in,
+                t_in,
+                h_in,
+                w_in,
+                c_out,
+                kt,
+                kh,
+                kw,
+                stride_t,
+                stride_h,
+                stride_w,
+                pad_t_left,
+                pad_t_right,
+                pad_h,
+                pad_w,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Dense NCDHW BF16 3D convolution with FP32 accumulation, optional bias, and asymmetric temporal padding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv3d_bf16(
+        &self,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        n: i32,
+        c_in: i32,
+        t_in: i32,
+        h_in: i32,
+        w_in: i32,
+        c_out: i32,
+        kt: i32,
+        kh: i32,
+        kw: i32,
+        stride_t: i32,
+        stride_h: i32,
+        stride_w: i32,
+        pad_t_left: i32,
+        pad_t_right: i32,
+        pad_h: i32,
+        pad_w: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let vae = self.sidecar.require_vae_3d()?;
+        let Some(func) = vae.conv3d_bf16 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_conv3d_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid BF16 device buffers matching the validated NCDHW Conv3d geometry.
+        check_cu("strassen_conv3d_bf16", unsafe {
+            func(
+                x as *const c_void,
+                weight as *const c_void,
+                bias_ptr,
+                out as *mut c_void,
+                n,
+                c_in,
+                t_in,
+                h_in,
+                w_in,
+                c_out,
+                kt,
+                kh,
+                kw,
+                stride_t,
+                stride_h,
+                stride_w,
+                pad_t_left,
+                pad_t_right,
+                pad_h,
+                pad_w,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Single-pass zero-center FP32 RMSNorm: `(1 + weight) * rms_norm(x)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn zero_center_rms_norm_f32(
+        &self,
+        x: CuDevicePtr,
+        weight: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        rows: i64,
+        dim: i32,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let vae = self.sidecar.require_vae_3d()?;
+        let Some(func) = vae.zero_center_rms_norm_f32 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_zero_center_rms_norm_f32; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const f32);
+        // SAFETY: Caller supplies valid FP32 device buffers matching `(rows, dim)`.
+        check_cu("strassen_zero_center_rms_norm_f32", unsafe {
+            func(
+                x as *const f32,
+                w_ptr,
+                out as *mut f32,
+                rows,
+                dim,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Single-pass zero-center BF16 RMSNorm: `(1 + weight) * rms_norm(x)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn zero_center_rms_norm_bf16(
+        &self,
+        x: CuDevicePtr,
+        weight: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        rows: i64,
+        dim: i32,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.ew().zero_center_rms_norm_bf16 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_zero_center_rms_norm_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid BF16 device buffers matching `(rows, dim)`.
+        check_cu("strassen_zero_center_rms_norm_bf16", unsafe {
+            func(
+                x as *const c_void,
+                w_ptr,
+                out as *mut c_void,
+                rows,
+                dim,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Strict-FP32 in-place elementwise addition: `x += y`.
+    pub fn add_f32_inplace(
+        &self,
+        x: CuDevicePtr,
+        y: CuDevicePtr,
+        count: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let audio = self.sidecar.require_audio_f32()?;
+        let Some(func) = audio.add_f32_inplace else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_add_f32_inplace; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid FP32 device buffers of `count` elements.
+        check_cu("strassen_add_f32_inplace", unsafe {
+            func(x as *mut f32, y as *const f32, count, stream.raw())
+        })
+    }
+
+    /// Strict-FP32 in-place scalar multiplication: `x *= scale`.
+    pub fn scale_f32_inplace(
+        &self,
+        x: CuDevicePtr,
+        scale: f32,
+        count: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let audio = self.sidecar.require_audio_f32()?;
+        let Some(func) = audio.scale_f32_inplace else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_scale_f32_inplace; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies a valid FP32 device buffer of `count` elements.
+        check_cu("strassen_scale_f32_inplace", unsafe {
+            func(x as *mut f32, scale, count, stream.raw())
+        })
+    }
+
+    /// Strict-FP32 in-place clamp: `x = clamp(x, min_val, max_val)`.
+    pub fn clamp_f32_inplace(
+        &self,
+        x: CuDevicePtr,
+        min_val: f32,
+        max_val: f32,
+        count: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let audio = self.sidecar.require_audio_f32()?;
+        let Some(func) = audio.clamp_f32_inplace else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_clamp_f32_inplace; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies a valid FP32 device buffer of `count` elements.
+        check_cu("strassen_clamp_f32_inplace", unsafe {
+            func(x as *mut f32, min_val, max_val, count, stream.raw())
+        })
+    }
+
+    /// BF16 in-place clamp: `x = clamp(x, min_val, max_val)`.
+    pub fn clamp_bf16_inplace(
+        &self,
+        x: CuDevicePtr,
+        min_val: f32,
+        max_val: f32,
+        count: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.ew().clamp_bf16_inplace else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_clamp_bf16_inplace; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies a valid BF16 device buffer of `count` elements.
+        check_cu("strassen_clamp_bf16_inplace", unsafe {
+            func(x as *mut c_void, min_val, max_val, count, stream.raw())
+        })
+    }
+
+    /// Strict-FP32 SiLU activation: `out = x / (1 + exp(-x))`.
+    pub fn silu_f32(
+        &self,
+        x: CuDevicePtr,
+        out: CuDevicePtr,
+        count: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let audio = self.sidecar.require_audio_f32()?;
+        let Some(func) = audio.silu_f32 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_silu_f32; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid FP32 device buffers of `count` elements.
+        check_cu("strassen_silu_f32", unsafe {
+            func(x as *const f32, out as *mut f32, count, stream.raw())
+        })
+    }
+
+    /// 1D boundary-replicate pad on `[B, C, L]` (`elem_bytes` in `{1, 2, 4, 8}`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pad_1d_replicate(
+        &self,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        batch: i32,
+        channels: i32,
+        l_in: i32,
+        pad_left: i32,
+        pad_right: i32,
+        elem_bytes: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let audio = self.sidecar.require_audio_f32()?;
+        let Some(func) = audio.pad_1d_replicate else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_pad_1d_replicate; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid `[batch, channels, l_in]` and `[batch, channels, l_in + pad_left + pad_right]` device buffers.
+        check_cu("strassen_pad_1d_replicate", unsafe {
+            func(
+                src as *const c_void,
+                dst as *mut c_void,
+                batch,
+                channels,
+                l_in,
+                pad_left,
+                pad_right,
+                elem_bytes,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Strict-FP32 Kaiser-sinc 1D upsample or downsample with shared filter `[filter_len]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kaiser_sinc_resample1d_f32(
+        &self,
+        x: CuDevicePtr,
+        filter: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        channels: i32,
+        l_in: i32,
+        filter_len: i32,
+        ratio: i32,
+        upsample: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let audio = self.sidecar.require_audio_f32()?;
+        let Some(func) = audio.kaiser_sinc_resample1d_f32 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_kaiser_sinc_resample1d_f32; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid FP32 input, filter, and output device buffers matching geometry.
+        check_cu("strassen_kaiser_sinc_resample1d_f32", unsafe {
+            func(
+                x as *const f32,
+                filter as *const f32,
+                out as *mut f32,
+                batch,
+                channels,
+                l_in,
+                filter_len,
+                ratio,
+                i32::from(upsample),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// BF16 SiTU activation (`(4 * tanh(g / 4) * sig(g)) * (25 * tanh(u / 25))`), packed or split.
+    #[allow(clippy::too_many_arguments)]
+    pub fn situ_bf16(
+        &self,
+        gate_up: CuDevicePtr,
+        up: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        rows: i64,
+        inner_dim: i32,
+        in_row_stride: i64,
+        out_row_stride: i64,
+        gate_first: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.ew().situ_bf16 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_situ_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        let up_ptr = up.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid BF16 device buffers matching `(rows, inner_dim)` and strides.
+        check_cu("strassen_situ_bf16", unsafe {
+            func(
+                gate_up as *const c_void,
+                up_ptr,
+                out as *mut c_void,
+                rows,
+                inner_dim,
+                in_row_stride,
+                out_row_stride,
+                i32::from(gate_first),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// BF16 gated sigmoid multiply: `out = x * sigmoid(gate)`.
+    pub fn sigmoid_mul_bf16(
+        &self,
+        x: CuDevicePtr,
+        gate: CuDevicePtr,
+        out: CuDevicePtr,
+        count: i64,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.ew().sigmoid_mul_bf16 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_sigmoid_mul_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid BF16 device buffers of `count` elements.
+        check_cu("strassen_sigmoid_mul_bf16", unsafe {
+            func(
+                x as *const c_void,
+                gate as *const c_void,
+                out as *mut c_void,
+                count,
                 stream.raw(),
             )
         })

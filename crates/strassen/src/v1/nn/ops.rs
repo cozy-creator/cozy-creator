@@ -29,17 +29,28 @@ pub fn silu(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
-        if x_c.dtype() != DType::Bf16 {
-            return Err(Error::Unsupported(format!(
-                "CUDA nn::silu currently requires BF16 (got {})",
-                x_c.dtype()
-            )));
-        }
         let cuda = ctx.engine().cuda_inner()?;
         let x_va = cuda.resolve_va(&x_c)?;
         let out_va = cuda.resolve_va(&out)?;
-        cuda.ops()
-            .silu_bf16(x_va, out_va, x_c.numel() as i64, cuda.compute_stream())?;
+        match x_c.dtype() {
+            DType::Bf16 => cuda.ops().silu_bf16(
+                x_va,
+                out_va,
+                x_c.numel() as i64,
+                cuda.compute_stream(),
+            )?,
+            DType::F32 => cuda.ops().silu_f32(
+                x_va,
+                out_va,
+                x_c.numel() as i64,
+                cuda.compute_stream(),
+            )?,
+            dt => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA nn::silu requires BF16 or F32 (got {dt})"
+                )));
+            }
+        }
         return Ok(out);
     }
 
@@ -238,6 +249,200 @@ pub fn swiglu_split(ctx: &StepCtx, gate: &Tensor, up: &Tensor) -> Result<Tensor>
         .iter()
         .zip(u_vals.iter())
         .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+        .collect();
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+#[inline]
+pub(crate) fn situ_scalar(g: f32, u: f32) -> f32 {
+    let sig_g = 1.0 / (1.0 + (-g).exp());
+    let soft_g = 4.0 * (g * 0.25).tanh() * sig_g;
+    let soft_u = 25.0 * (u / 25.0).tanh();
+    soft_g * soft_u
+}
+
+/// Fused SiTU activation over `[..., 2 * inner_dim] -> [..., inner_dim]` (`moss-image` / `krea-2`):
+/// `(4 * tanh(g / 4) * sigmoid(g)) * (25 * tanh(u / 25))`.
+///
+/// - When `gate_first == true`: `g = x[..., :inner]`, `u = x[..., inner:]`.
+/// - When `gate_first == false`: `u = x[..., :inner]`, `g = x[..., inner:]`.
+pub fn situ(ctx: &StepCtx, x: &Tensor, gate_first: bool) -> Result<Tensor> {
+    x.validate_live()?;
+    if x.ndim() == 0 {
+        return Err(Error::Config("nn::situ requires rank >= 1".into()));
+    }
+    let last = x.dim(-1)?;
+    if last == 0 || !last.is_multiple_of(2) {
+        return Err(Error::Config(format!(
+            "nn::situ requires even positive last dim, got {last} in shape {:?}",
+            x.shape()
+        )));
+    }
+    let inner = last / 2;
+    let x_c = contiguous(ctx, x)?;
+    let mut out_shape = x_c.dim_vec();
+    out_shape.as_mut_slice()[x_c.ndim() - 1] = inner;
+    let out = ctx.alloc(out_shape, x_c.dtype())?;
+    let rows = x_c.numel() / last;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        if x_c.dtype() != DType::Bf16 {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::situ currently requires BF16 (got {})",
+                x_c.dtype()
+            )));
+        }
+        let cuda = ctx.engine().cuda_inner()?;
+        cuda.ops().situ_bf16(
+            cuda.resolve_va(&x_c)?,
+            None,
+            cuda.resolve_va(&out)?,
+            rows as i64,
+            inner as i32,
+            last as i64,
+            inner as i64,
+            gate_first,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let mut res = Vec::with_capacity(rows * inner);
+    for r in 0..rows {
+        let row = &vals[r * last..(r + 1) * last];
+        for c in 0..inner {
+            let (g, u) = if gate_first {
+                (row[c], row[inner + c])
+            } else {
+                (row[inner + c], row[c])
+            };
+            res.push(situ_scalar(g, u));
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+/// Fused SiTU activation over separate `gate` and `up` tensors of identical shape and dtype:
+/// `out = (4 * tanh(gate / 4) * sigmoid(gate)) * (25 * tanh(up / 25))`.
+pub fn situ_split(ctx: &StepCtx, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+    gate.validate_live()?;
+    up.validate_live()?;
+    if gate.ndim() == 0 {
+        return Err(Error::Config("nn::situ_split requires rank >= 1".into()));
+    }
+    if gate.shape() != up.shape() {
+        return Err(Error::Config(format!(
+            "nn::situ_split shape mismatch: gate={:?}, up={:?}",
+            gate.shape(),
+            up.shape()
+        )));
+    }
+    if gate.dtype() != up.dtype() {
+        return Err(Error::Config(format!(
+            "nn::situ_split dtype mismatch: gate={}, up={}",
+            gate.dtype(),
+            up.dtype()
+        )));
+    }
+    let inner = gate.dim(-1)?;
+    if inner == 0 {
+        return Err(Error::Config(format!(
+            "nn::situ_split requires positive last dim, got shape {:?}",
+            gate.shape()
+        )));
+    }
+    let gate_c = contiguous(ctx, gate)?;
+    let up_c = contiguous(ctx, up)?;
+    let out = ctx.alloc_like(&gate_c)?;
+    #[cfg(feature = "cuda")]
+    let rows = gate_c.numel() / inner;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        if gate_c.dtype() != DType::Bf16 {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::situ_split currently requires BF16 (got {})",
+                gate_c.dtype()
+            )));
+        }
+        let cuda = ctx.engine().cuda_inner()?;
+        cuda.ops().situ_bf16(
+            cuda.resolve_va(&gate_c)?,
+            Some(cuda.resolve_va(&up_c)?),
+            cuda.resolve_va(&out)?,
+            rows as i64,
+            inner as i32,
+            inner as i64,
+            inner as i64,
+            true,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let g_vals = ctx.engine().read_tensor_f32_cpu(&gate_c)?;
+    let u_vals = ctx.engine().read_tensor_f32_cpu(&up_c)?;
+    let res: Vec<f32> = g_vals
+        .iter()
+        .zip(u_vals.iter())
+        .map(|(&g, &u)| situ_scalar(g, u))
+        .collect();
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+/// Elementwise sigmoid-gated multiply (`moss-image` / `krea-2`):
+/// `out = x * sigmoid(gate)`.
+pub fn sigmoid_mul(ctx: &StepCtx, x: &Tensor, gate: &Tensor) -> Result<Tensor> {
+    x.validate_live()?;
+    gate.validate_live()?;
+    if x.shape() != gate.shape() {
+        return Err(Error::Config(format!(
+            "nn::sigmoid_mul shape mismatch: x={:?}, gate={:?}",
+            x.shape(),
+            gate.shape()
+        )));
+    }
+    if x.dtype() != gate.dtype() {
+        return Err(Error::Config(format!(
+            "nn::sigmoid_mul dtype mismatch: x={}, gate={}",
+            x.dtype(),
+            gate.dtype()
+        )));
+    }
+    let x_c = contiguous(ctx, x)?;
+    let g_c = contiguous(ctx, gate)?;
+    let out = ctx.alloc_like(&x_c)?;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        if x_c.dtype() != DType::Bf16 {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::sigmoid_mul currently requires BF16 (got {})",
+                x_c.dtype()
+            )));
+        }
+        let cuda = ctx.engine().cuda_inner()?;
+        cuda.ops().sigmoid_mul_bf16(
+            cuda.resolve_va(&x_c)?,
+            cuda.resolve_va(&g_c)?,
+            cuda.resolve_va(&out)?,
+            x_c.numel() as i64,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let g_vals = ctx.engine().read_tensor_f32_cpu(&g_c)?;
+    let res: Vec<f32> = x_vals
+        .iter()
+        .zip(g_vals.iter())
+        .map(|(&xv, &gv)| xv / (1.0 + (-gv).exp()))
         .collect();
     ctx.engine().write_tensor_f32_cpu(&out, &res)?;
     Ok(out)
@@ -910,32 +1115,46 @@ pub fn add_in_place(ctx: &StepCtx, x: &mut Tensor, y: &Tensor) -> Result<()> {
                 "CUDA add_in_place requires contiguous tensors".into(),
             ));
         }
-        if x.dtype() != DType::Bf16 {
-            return Err(Error::Unsupported(format!(
-                "CUDA add_in_place currently requires BF16 (got {})",
-                x.dtype()
-            )));
-        }
         let cuda = ctx.engine().cuda_inner()?;
         let x_va = cuda.resolve_va(x)?;
         let y_va = cuda.resolve_va(y)?;
-        if let Some(conv_ops) = cuda.conv_vae_ops() {
-            conv_ops.add_residual_bf16(x_va, x_va, y_va, x.numel(), cuda.compute_stream())?;
-            return Ok(());
+        match x.dtype() {
+            DType::F32 => {
+                cuda.ops()
+                    .add_f32_inplace(x_va, y_va, x.numel() as i64, cuda.compute_stream())?;
+                return Ok(());
+            }
+            DType::Bf16 => {
+                if let Some(conv_ops) = cuda.conv_vae_ops() {
+                    conv_ops.add_residual_bf16(
+                        x_va,
+                        x_va,
+                        y_va,
+                        x.numel(),
+                        cuda.compute_stream(),
+                    )?;
+                    return Ok(());
+                }
+                let cols = x.dim(-1)?;
+                let rows = x.numel() / cols.max(1);
+                cuda.ops().fused_gate_residual_bf16(
+                    x_va,
+                    x_va,
+                    y_va,
+                    None,
+                    rows as i64,
+                    cols as i32,
+                    rows.max(1) as i64,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(());
+            }
+            dt => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA add_in_place requires BF16 or F32 (got {dt})"
+                )));
+            }
         }
-        let cols = x.dim(-1)?;
-        let rows = x.numel() / cols.max(1);
-        cuda.ops().fused_gate_residual_bf16(
-            x_va,
-            x_va,
-            y_va,
-            None,
-            rows as i64,
-            cols as i32,
-            rows.max(1) as i64,
-            cuda.compute_stream(),
-        )?;
-        return Ok(());
     }
 
     let mut x_vals = ctx.engine().read_tensor_f32_cpu(x)?;
@@ -952,25 +1171,94 @@ pub fn scale_in_place(ctx: &StepCtx, x: &mut Tensor, scale: f32) -> Result<()> {
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
-        if !x.is_contiguous() || x.dtype() != DType::Bf16 {
+        if !x.is_contiguous() {
             return Err(Error::Unsupported(format!(
-                "CUDA scale_in_place requires contiguous BF16 (got contiguous={}, dtype={})",
-                x.is_contiguous(),
+                "CUDA scale_in_place requires contiguous tensor (got contiguous=false, dtype={})",
                 x.dtype()
             )));
         }
         let cuda = ctx.engine().cuda_inner()?;
-        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
-            Error::Kernel("CUDA sidecar missing strassen_conv_vae bundle for scale_in_place".into())
-        })?;
         let x_va = cuda.resolve_va(x)?;
-        conv_ops.scale_bf16(x_va, x_va, scale, x.numel(), cuda.compute_stream())?;
-        return Ok(());
+        match x.dtype() {
+            DType::F32 => {
+                cuda.ops()
+                    .scale_f32_inplace(x_va, scale, x.numel() as i64, cuda.compute_stream())?;
+                return Ok(());
+            }
+            DType::Bf16 => {
+                let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                    Error::Kernel(
+                        "CUDA sidecar missing strassen_conv_vae bundle for scale_in_place".into(),
+                    )
+                })?;
+                conv_ops.scale_bf16(x_va, x_va, scale, x.numel(), cuda.compute_stream())?;
+                return Ok(());
+            }
+            dt => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA scale_in_place requires BF16 or F32 (got {dt})"
+                )));
+            }
+        }
     }
 
     let mut x_vals = ctx.engine().read_tensor_f32_cpu(x)?;
     for v in &mut x_vals {
         *v *= scale;
+    }
+    ctx.engine().write_tensor_f32_cpu(x, &x_vals)
+}
+
+/// In-place elementwise clamp: `x = clamp(x, min, max)` (CPU & CUDA for F32 and BF16).
+pub fn clamp_in_place(ctx: &StepCtx, x: &mut Tensor, min: f32, max: f32) -> Result<()> {
+    x.validate_live()?;
+    if min.is_nan() || max.is_nan() || min > max {
+        return Err(Error::Config(format!(
+            "clamp_in_place invalid bounds: min={min}, max={max} (requires min <= max)"
+        )));
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        if !x.is_contiguous() {
+            return Err(Error::Config(
+                "CUDA clamp_in_place requires a contiguous tensor".into(),
+            ));
+        }
+        let cuda = ctx.engine().cuda_inner()?;
+        let x_va = cuda.resolve_va(x)?;
+        match x.dtype() {
+            DType::F32 => {
+                cuda.ops().clamp_f32_inplace(
+                    x_va,
+                    min,
+                    max,
+                    x.numel() as i64,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(());
+            }
+            DType::Bf16 => {
+                cuda.ops().clamp_bf16_inplace(
+                    x_va,
+                    min,
+                    max,
+                    x.numel() as i64,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(());
+            }
+            dt => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA clamp_in_place requires F32 or BF16 (got {dt})"
+                )));
+            }
+        }
+    }
+
+    let mut x_vals = ctx.engine().read_tensor_f32_cpu(x)?;
+    for v in &mut x_vals {
+        *v = v.clamp(min, max);
     }
     ctx.engine().write_tensor_f32_cpu(x, &x_vals)
 }
@@ -1235,10 +1523,13 @@ pub fn contiguous(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
-        // Common 2D/4D strided-view materialization (e.g. inner narrow along last dim).
+        let out = ctx.alloc(x.dim_vec(), x.dtype())?;
+        if x.numel() == 0 {
+            return Ok(out);
+        }
+        let eb = x.dtype().byte_size();
+        // Fast path: 2D row-strided view (e.g. inner narrow along last dim).
         if x.ndim() == 2 && x.strides()[1] == 1 {
-            let out = ctx.alloc(x.dim_vec(), x.dtype())?;
-            let eb = x.dtype().byte_size();
             let width_bytes = x.shape()[1] * eb;
             let src_pitch = x.strides()[0] * eb;
             let src_va = cuda.resolve_va(x)?;
@@ -1255,11 +1546,30 @@ pub fn contiguous(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
             )?;
             return Ok(out);
         }
-        return Err(Error::Unsupported(format!(
-            "CUDA general non-contiguous materialization for shape {:?} strides {:?} is not yet supported; use Layout::Nchw/Nhwc to_layout or contiguous views",
-            x.shape(),
-            x.strides()
-        )));
+        if x.ndim() > crate::v1::tensor::MAX_NDIM || !matches!(eb, 1 | 2 | 4 | 8) {
+            return Err(Error::Unsupported(format!(
+                "CUDA strided contiguous copy does not support rank {} or elem_bytes={eb}",
+                x.ndim()
+            )));
+        }
+        let mut shape_i64 = [0i64; crate::v1::tensor::MAX_NDIM];
+        let mut strides_i64 = [0i64; crate::v1::tensor::MAX_NDIM];
+        for (i, (&d, &s)) in x.shape().iter().zip(x.strides().iter()).enumerate() {
+            shape_i64[i] = d as i64;
+            strides_i64[i] = s as i64;
+        }
+        let ndim = x.ndim();
+        let src_va = cuda.resolve_va(x)?;
+        let dst_va = cuda.resolve_va(&out)?;
+        cuda.ops().copy_strided(
+            src_va,
+            dst_va,
+            &shape_i64[..ndim],
+            &strides_i64[..ndim],
+            eb as i32,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
     }
 
     let out = ctx.alloc(x.dim_vec(), x.dtype())?;
@@ -1443,10 +1753,32 @@ pub fn to_dtype(ctx: &StepCtx, x: &Tensor, dtype: DType) -> Result<Tensor> {
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
-        return Err(Error::Unsupported(format!(
-            "CUDA runtime dtype cast {} -> {dtype} is not yet exported by the kernel sidecar",
-            x.dtype()
-        )));
+        let dtype_code = |dt: DType| -> Result<i32> {
+            match dt {
+                DType::F32 => Ok(0),
+                DType::Bf16 => Ok(1),
+                DType::Fp16 => Ok(2),
+                other => Err(Error::Unsupported(format!(
+                    "CUDA runtime dtype cast does not support {other} (supported: F32, BF16, FP16)"
+                ))),
+            }
+        };
+        let src_code = dtype_code(x.dtype())?;
+        let dst_code = dtype_code(dtype)?;
+        let x_c = contiguous(ctx, x)?;
+        let out = ctx.alloc(x_c.dim_vec(), dtype)?.with_layout(x_c.layout());
+        if x_c.numel() > 0 {
+            let cuda = ctx.engine().cuda_inner()?;
+            cuda.ops().cast_dtype(
+                cuda.resolve_va(&x_c)?,
+                cuda.resolve_va(&out)?,
+                x_c.numel() as i64,
+                src_code,
+                dst_code,
+                cuda.compute_stream(),
+            )?;
+        }
+        return Ok(out);
     }
 
     let out = ctx.alloc(x.dim_vec(), dtype)?.with_layout(x.layout());
@@ -1701,6 +2033,198 @@ pub fn cfg_blend(ctx: &StepCtx, uncond: &Tensor, cond: &Tensor, guidance: f32) -
         .zip(c_vals.iter())
         .map(|(&u, &c)| u + guidance * (c - u))
         .collect();
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+/// 1D boundary-replicate padding on `[B, C, L] -> [B, C, L + pad_left + pad_right]`.
+pub fn pad_1d_replicate(
+    ctx: &StepCtx,
+    x: &Tensor,
+    pad_left: usize,
+    pad_right: usize,
+) -> Result<Tensor> {
+    x.validate_live()?;
+    if x.ndim() != 3 {
+        return Err(Error::Config(format!(
+            "nn::pad_1d_replicate expects 3D [B, C, L], got shape {:?}",
+            x.shape()
+        )));
+    }
+    let (b, c, l_in) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
+    if l_in == 0 {
+        return Err(Error::Config(
+            "nn::pad_1d_replicate requires non-empty temporal length L >= 1".into(),
+        ));
+    }
+    if pad_left == 0 && pad_right == 0 {
+        return contiguous(ctx, x);
+    }
+    let l_out = l_in
+        .checked_add(pad_left)
+        .and_then(|v| v.checked_add(pad_right))
+        .ok_or_else(|| Error::Config("nn::pad_1d_replicate output length overflow".into()))?;
+    let x_c = contiguous(ctx, x)?;
+    let out = ctx.alloc([b, c, l_out], x_c.dtype())?;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let eb = x_c.dtype().byte_size();
+        if !matches!(eb, 1 | 2 | 4 | 8) {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::pad_1d_replicate does not support dtype {} (elem_bytes={eb})",
+                x_c.dtype()
+            )));
+        }
+        let cuda = ctx.engine().cuda_inner()?;
+        cuda.ops().pad_1d_replicate(
+            cuda.resolve_va(&x_c)?,
+            cuda.resolve_va(&out)?,
+            b as i32,
+            c as i32,
+            l_in as i32,
+            pad_left as i32,
+            pad_right as i32,
+            eb as i32,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let mut res = vec![0.0f32; b * c * l_out];
+    for bi in 0..b {
+        for ci in 0..c {
+            let src_base = (bi * c + ci) * l_in;
+            let dst_base = (bi * c + ci) * l_out;
+            for ox in 0..l_out {
+                let ix = (ox as isize - pad_left as isize).clamp(0, (l_in - 1) as isize) as usize;
+                res[dst_base + ox] = vals[src_base + ix];
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+/// Strict-FP32 BigVGAN / DAC Kaiser-sinc 1D upsampling (`upsample == true`) or downsampling
+/// (`upsample == false`) on `[B, C, L]` using shared 1D low-pass filter `filter` (`[K]` or `[1, 1, K]`).
+pub fn kaiser_sinc_resample1d(
+    ctx: &StepCtx,
+    x: &Tensor,
+    filter: &Tensor,
+    ratio: usize,
+    upsample: bool,
+) -> Result<Tensor> {
+    x.validate_live()?;
+    filter.validate_live()?;
+    if x.ndim() != 3 {
+        return Err(Error::Config(format!(
+            "nn::kaiser_sinc_resample1d expects 3D [B, C, L], got shape {:?}",
+            x.shape()
+        )));
+    }
+    let (b, c, l_in) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
+    let filter_len = filter.numel();
+    if l_in == 0 || ratio == 0 || filter_len == 0 {
+        return Err(Error::Config(format!(
+            "nn::kaiser_sinc_resample1d invalid params: l_in={l_in}, ratio={ratio}, filter_len={filter_len}"
+        )));
+    }
+    if upsample && filter_len < ratio {
+        return Err(Error::Config(format!(
+            "nn::kaiser_sinc_resample1d upsample requires filter_len ({filter_len}) >= ratio ({ratio})"
+        )));
+    }
+    let l_out = if upsample {
+        l_in.checked_mul(ratio)
+            .ok_or_else(|| Error::Config("nn::kaiser_sinc_resample1d output length overflow".into()))?
+    } else {
+        (l_in - 1) / ratio + 1
+    };
+    let x_c = contiguous(ctx, x)?;
+    let f_c = contiguous(ctx, filter)?;
+    let out = ctx.alloc([b, c, l_out], x_c.dtype())?;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        if x_c.dtype() != DType::F32 || f_c.dtype() != DType::F32 {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::kaiser_sinc_resample1d requires strict F32 tensors (got x={}, filter={})",
+                x_c.dtype(),
+                f_c.dtype()
+            )));
+        }
+        let cuda = ctx.engine().cuda_inner()?;
+        cuda.ops().kaiser_sinc_resample1d_f32(
+            cuda.resolve_va(&x_c)?,
+            cuda.resolve_va(&f_c)?,
+            cuda.resolve_va(&out)?,
+            b as i32,
+            c as i32,
+            l_in as i32,
+            filter_len as i32,
+            ratio as i32,
+            upsample,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let f_vals = ctx.engine().read_tensor_f32_cpu(&f_c)?;
+    let mut res = vec![0.0f32; b * c * l_out];
+    if upsample {
+        let pad = filter_len / ratio - 1;
+        let trim_left = pad * ratio + (filter_len - ratio) / 2;
+        let l_pad = l_in + 2 * pad;
+        let scale = ratio as f32;
+        for bi in 0..b {
+            for ci in 0..c {
+                let x_row = &x_vals[(bi * c + ci) * l_in..(bi * c + ci + 1) * l_in];
+                let o_row = &mut res[(bi * c + ci) * l_out..(bi * c + ci + 1) * l_out];
+                for (ox, slot) in o_row.iter_mut().enumerate() {
+                    let ox_full = ox + trim_left;
+                    let mut acc = 0.0f32;
+                    for (ki, &fk) in f_vals.iter().enumerate() {
+                        if ox_full < ki {
+                            continue;
+                        }
+                        let num = ox_full - ki;
+                        if !num.is_multiple_of(ratio) {
+                            continue;
+                        }
+                        let ix_pad = num / ratio;
+                        if ix_pad >= l_pad {
+                            continue;
+                        }
+                        let ix = (ix_pad as isize - pad as isize).clamp(0, (l_in - 1) as isize)
+                            as usize;
+                        acc += x_row[ix] * fk;
+                    }
+                    *slot = acc * scale;
+                }
+            }
+        }
+    } else {
+        let even = usize::from(filter_len.is_multiple_of(2));
+        let pad_left = filter_len / 2 - even;
+        for bi in 0..b {
+            for ci in 0..c {
+                let x_row = &x_vals[(bi * c + ci) * l_in..(bi * c + ci + 1) * l_in];
+                let o_row = &mut res[(bi * c + ci) * l_out..(bi * c + ci + 1) * l_out];
+                for (ox, slot) in o_row.iter_mut().enumerate() {
+                    let base_ix = (ox * ratio) as isize - pad_left as isize;
+                    let mut acc = 0.0f32;
+                    for (ki, &fk) in f_vals.iter().enumerate() {
+                        let ix = (base_ix + ki as isize).clamp(0, (l_in - 1) as isize) as usize;
+                        acc += x_row[ix] * fk;
+                    }
+                    *slot = acc;
+                }
+            }
+        }
+    }
     ctx.engine().write_tensor_f32_cpu(&out, &res)?;
     Ok(out)
 }

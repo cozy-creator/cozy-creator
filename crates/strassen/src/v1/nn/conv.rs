@@ -909,10 +909,109 @@ impl Conv3d {
                     Ok(out)
                 });
             }
-            return Err(Error::Unsupported(format!(
-                "CUDA dense Conv3d for {:?} requires quantized conv8_3d (lane={effective_lane:?}) or dedicated BF16 Conv3d sidecar kernel",
-                self.weight.key
-            )));
+            if is_ndhwc {
+                return Err(Error::Unsupported(format!(
+                    "CUDA dense Conv3d for {:?} requires NCDHW layout (got Layout::Nhwc; use quantized conv8_3d for NDHWC)",
+                    self.weight.key
+                )));
+            }
+            let x_c = contiguous(ctx, x)?;
+            let out = ctx.alloc([n, c_out, t_out, h_out, w_out], x_c.dtype())?;
+            let x_va = cuda.resolve_va(&x_c)?;
+            let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+            let out_va = cuda.resolve_va(&out)?;
+            let bias_va = match &self.bias {
+                Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
+                None => None,
+            };
+            match x_c.dtype() {
+                DType::F32 => {
+                    if self.weight.dtype != DType::F32 {
+                        return Err(Error::Config(format!(
+                            "CUDA dense F32 Conv3d {:?} requires F32 weight (got {})",
+                            self.weight.key, self.weight.dtype
+                        )));
+                    }
+                    if let Some(ref b) = self.bias
+                        && b.dtype != DType::F32
+                    {
+                        return Err(Error::Config(format!(
+                            "CUDA dense F32 Conv3d {:?} requires F32 bias (got {})",
+                            self.weight.key, b.dtype
+                        )));
+                    }
+                    cuda.ops().conv3d_f32(
+                        x_va,
+                        w_va,
+                        bias_va,
+                        out_va,
+                        n as i32,
+                        c_in as i32,
+                        t_in as i32,
+                        h_in as i32,
+                        w_in as i32,
+                        c_out as i32,
+                        cfg.kernel.0 as i32,
+                        cfg.kernel.1 as i32,
+                        cfg.kernel.2 as i32,
+                        cfg.stride.0 as i32,
+                        cfg.stride.1 as i32,
+                        cfg.stride.2 as i32,
+                        pt_l as i32,
+                        pt_r as i32,
+                        ph as i32,
+                        pw as i32,
+                        cuda.compute_stream(),
+                    )?;
+                    return Ok(out);
+                }
+                DType::Bf16 => {
+                    if self.weight.dtype != DType::Bf16 {
+                        return Err(Error::Config(format!(
+                            "CUDA dense BF16 Conv3d {:?} requires BF16 weight (got {})",
+                            self.weight.key, self.weight.dtype
+                        )));
+                    }
+                    if let Some(ref b) = self.bias
+                        && b.dtype != DType::Bf16
+                    {
+                        return Err(Error::Config(format!(
+                            "CUDA dense BF16 Conv3d {:?} requires BF16 bias (got {})",
+                            self.weight.key, b.dtype
+                        )));
+                    }
+                    cuda.ops().conv3d_bf16(
+                        x_va,
+                        w_va,
+                        bias_va,
+                        out_va,
+                        n as i32,
+                        c_in as i32,
+                        t_in as i32,
+                        h_in as i32,
+                        w_in as i32,
+                        c_out as i32,
+                        cfg.kernel.0 as i32,
+                        cfg.kernel.1 as i32,
+                        cfg.kernel.2 as i32,
+                        cfg.stride.0 as i32,
+                        cfg.stride.1 as i32,
+                        cfg.stride.2 as i32,
+                        pt_l as i32,
+                        pt_r as i32,
+                        ph as i32,
+                        pw as i32,
+                        cuda.compute_stream(),
+                    )?;
+                    return Ok(out);
+                }
+                dt => {
+                    return Err(Error::Unsupported(format!(
+                        "CUDA dense Conv3d for {:?} requires F32 or BF16 (got {dt})",
+                        self.weight.key
+                    )));
+                }
+            }
         }
 
         let x_c = contiguous(ctx, x)?;
