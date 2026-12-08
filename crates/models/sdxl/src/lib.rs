@@ -870,6 +870,10 @@ impl SdxlUnet {
     /// immediately before `up_blocks`).
     ///
     /// When `residuals` is `None`, execution is bit-exact identical to [`Self::forward`].
+    ///
+    /// Note: passing `graphs: Some(&mut StepGraph)` together with `residuals: Some(_)` requires
+    /// the residual buffers in `residuals` to occupy deterministic virtual addresses across
+    /// captured/replayed steps (e.g. persistent buffers or identical scratch-arena offsets).
     pub fn forward_with_controlnet(
         &mut self,
         ctx: &mut StepCtx,
@@ -933,6 +937,10 @@ impl SdxlUnet {
     /// Unlike [`Self::denoise_step`], this does not call `ctx.begin_step()` so caller-allocated
     /// scratch-backed `residuals` remain live throughout the step; all UNet intermediates are
     /// reclaimed via lexical `ctx.scope` frames.
+    ///
+    /// Note: passing `graphs: Some(&mut StepGraph)` together with `residuals: Some(_)` requires
+    /// the residual buffers in `residuals` to occupy deterministic virtual addresses across
+    /// captured/replayed steps (e.g. persistent buffers or identical scratch-arena offsets).
     #[allow(clippy::too_many_arguments)]
     pub fn denoise_step_with_controlnet(
         &mut self,

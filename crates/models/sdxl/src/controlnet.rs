@@ -293,6 +293,16 @@ pub fn preprocess_control_rgb_u8(
         .checked_mul(src_height)
         .and_then(|px| px.checked_mul(3))
         .ok_or_else(|| SdxlError::Config("control image dimensions overflow".into()))?;
+    let plane = dst_width
+        .checked_mul(dst_height)
+        .ok_or_else(|| SdxlError::Config("control output dimensions overflow".into()))?;
+    let dst_len = plane
+        .checked_mul(3)
+        .ok_or_else(|| SdxlError::Config("control output buffer size overflow".into()))?;
+    let _ = src_height
+        .checked_mul(dst_width)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| SdxlError::Config("control resize buffer size overflow".into()))?;
     if rgb.len() != expected {
         return Err(SdxlError::Config(format!(
             "RGB control buffer length {} != expected {} ({src_width}x{src_height}x3)",
@@ -302,9 +312,9 @@ pub fn preprocess_control_rgb_u8(
     }
 
     let src_f32: Vec<f32> = rgb.iter().map(|&b| f32::from(b) / 255.0).collect();
-    let resized = resize_bicubic_interleaved_f32(&src_f32, src_width, src_height, dst_width, dst_height, 3);
-    let plane = dst_height * dst_width;
-    let mut chw = vec![0.0f32; 3 * plane];
+    let resized =
+        resize_bicubic_interleaved_f32(&src_f32, src_width, src_height, dst_width, dst_height, 3);
+    let mut chw = vec![0.0f32; dst_len];
     for y in 0..dst_height {
         for x in 0..dst_width {
             let idx = y * dst_width + x;
@@ -340,6 +350,16 @@ pub fn preprocess_control_inpaint_rgba_u8(
         .checked_mul(src_height)
         .and_then(|px| px.checked_mul(4))
         .ok_or_else(|| SdxlError::Config("inpaint control image dimensions overflow".into()))?;
+    let plane = dst_width
+        .checked_mul(dst_height)
+        .ok_or_else(|| SdxlError::Config("inpaint output dimensions overflow".into()))?;
+    let _ = plane
+        .checked_mul(4)
+        .ok_or_else(|| SdxlError::Config("inpaint output buffer size overflow".into()))?;
+    let _ = src_height
+        .checked_mul(dst_width)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| SdxlError::Config("inpaint resize buffer size overflow".into()))?;
     if rgba.len() != expected {
         return Err(SdxlError::Config(format!(
             "RGBA inpaint buffer length {} != expected {} ({src_width}x{src_height}x4)",
@@ -349,8 +369,8 @@ pub fn preprocess_control_inpaint_rgba_u8(
     }
 
     let src_f32: Vec<f32> = rgba.iter().map(|&b| f32::from(b) / 255.0).collect();
-    let resized = resize_bicubic_interleaved_f32(&src_f32, src_width, src_height, dst_width, dst_height, 4);
-    let plane = dst_height * dst_width;
+    let resized =
+        resize_bicubic_interleaved_f32(&src_f32, src_width, src_height, dst_width, dst_height, 4);
     let mut chw = vec![0.0f32; 3 * plane];
     let mut redraw_mask = vec![0.0f32; plane];
     for y in 0..dst_height {
@@ -632,6 +652,7 @@ impl ControlNetUnionConfig {
         let mut cond_block_outs: Vec<(usize, u64)> = Vec::new();
         let mut cond_conv_in_out: Option<u64> = None;
         let mut control_add_in_dim: Option<u64> = None;
+        let mut tensor_num_control_type: Option<usize> = None;
 
         for t in &component.tensors {
             match (t.key.as_str(), t.shape.as_slice()) {
@@ -651,6 +672,7 @@ impl ControlNetUnionConfig {
                     control_add_in_dim = Some(cai);
                 }
                 ("task_embedding", &[n_types, trans_c]) => {
+                    tensor_num_control_type = Some(n_types as usize);
                     cfg.num_control_type = n_types as usize;
                     cfg.num_trans_channel = trans_c as usize;
                 }
@@ -742,8 +764,16 @@ impl ControlNetUnionConfig {
         if let Some(v) = get_u64("norm_num_groups") {
             cfg.norm_num_groups = v as usize;
         }
-        if let Some(v) = get_u64("num_control_type") {
+        if let Some(v) = get_u64("num_control_type")
+            && tensor_num_control_type.is_none()
+        {
             cfg.num_control_type = v as usize;
+        }
+        if let Some(cai) = control_add_in_dim
+            && cfg.num_control_type > 0
+            && (cai as usize).is_multiple_of(cfg.num_control_type)
+        {
+            cfg.addition_time_embed_dim = (cai as usize) / cfg.num_control_type;
         }
         if let Some(v) = get_u64("num_trans_head") {
             cfg.num_trans_head = v as usize;
@@ -916,7 +946,14 @@ impl ResidualAttentionMlp {
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
         ctx.scoped_out(x.dim_vec(), x.dtype(), |s, out| {
             let h = self.c_fc.forward(s, x)?;
-            let act = apply_clip_activation(s, &h, ClipActivation::QuickGelu)?;
+            let act = if h.dtype() == DType::Bf16 {
+                let mut gate = s.alloc_like(&h)?;
+                nn::copy_into(s, &h, &mut gate)?;
+                nn::scale_in_place(s, &mut gate, 1.702)?;
+                nn::sigmoid_mul(s, &h, &gate)?
+            } else {
+                apply_clip_activation(s, &h, ClipActivation::QuickGelu)?
+            };
             self.c_proj.forward_into(s, &act, out)
         })
     }
@@ -1079,7 +1116,8 @@ fn sdpa_f32_fallback(
     upload_f32_with_dtype(ctx, &out_vals, [n, l, h, d], dtype)
 }
 
-/// Upload an `f32` slice into `ctx` matching `dtype` (`Bf16` or `F32`).
+/// Upload an `f32` slice into `ctx`'s scratch arena matching `dtype` (`Bf16` or `F32`),
+/// avoiding any per-step persistent device allocation/free churn.
 fn upload_f32_with_dtype<const R: usize>(
     ctx: &StepCtx,
     values: &[f32],
@@ -1087,7 +1125,16 @@ fn upload_f32_with_dtype<const R: usize>(
     dtype: DType,
 ) -> strassen::Result<Tensor> {
     match dtype {
-        DType::Bf16 => ctx.from_host_f32_as_bf16(values, shape),
+        DType::Bf16 => {
+            let mut bytes = Vec::with_capacity(values.len() * 2);
+            for &v in values {
+                bytes.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            }
+            let host = Tensor::from_host_bf16(&bytes, shape)?;
+            let mut dst = ctx.alloc(shape, DType::Bf16)?;
+            nn::copy_into(ctx, &host, &mut dst)?;
+            Ok(dst)
+        }
         DType::F32 => {
             let host = Tensor::from_host_f32(values, shape)?;
             let mut dst = ctx.alloc(shape, DType::F32)?;
@@ -1100,10 +1147,63 @@ fn upload_f32_with_dtype<const R: usize>(
     }
 }
 
-/// Spatial mean pool `[B, C, H, W] -> [B, C]` accumulated in FP32.
+/// Choose `(num_heads, head_dim)` factoring `channels` with the largest divisor `head_dim <= 256`
+/// (e.g. `320 -> (2, 160)`).
+#[inline]
+fn spatial_mean_head_dims(channels: usize) -> (usize, usize) {
+    for d in (1..=channels.min(256)).rev() {
+        if channels.is_multiple_of(d) {
+            return (channels / d, d);
+        }
+    }
+    (channels, 1)
+}
+
+/// Compute exact FP32-accumulated spatial mean `[B, C, H, W] -> [B, C]` natively on GPU via
+/// `nn::Attention` with a zero query `Q` (`[B, 1, H_att, D_att]`), so `softmax(0) = 1 / (H * W)`
+/// averages `V = x.view([B, C, HW]).transpose(1, 2)` with zero PCIe D2H transfers.
+fn spatial_mean_nchw_via_attention(ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
+    let (b, c, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
+    let hw = h * w;
+    let (h_att, d_att) = spatial_mean_head_dims(c);
+    ctx.scoped_out([b, c], x.dtype(), |s, out| {
+        let kv = x
+            .contiguous(s)?
+            .view([b, c, hw])?
+            .transpose(1, 2)?
+            .contiguous(s)?
+            .view([b, hw, h_att, d_att])?;
+        let zero_bytes = vec![0u8; b * h_att * d_att * 2];
+        let q_host = Tensor::from_host_bf16(&zero_bytes, [b, 1, h_att, d_att])?;
+        let mut q = s.alloc([b, 1, h_att, d_att], DType::Bf16)?;
+        nn::copy_into(s, &q_host, &mut q)?;
+        let attn = Attention::new(h_att, d_att);
+        let mean_4d = attn.forward(
+            s,
+            &q,
+            &kv,
+            &kv,
+            AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+        )?;
+        let mean_2d = mean_4d.view([b, c])?;
+        nn::copy_into(s, &mean_2d, out)
+    })
+}
+
+/// Spatial mean pool `[B, C, H, W] -> [B, C]` accumulated in FP32 (GPU-native via `nn::Attention`
+/// with zero query on CUDA BF16, zero-copy-safe `H*W == 1` fast path, CPU loop otherwise).
 fn spatial_mean_nchw(ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
     let (b, c, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
     let hw = h * w;
+    if hw == 1 {
+        return ctx.scoped_out([b, c], x.dtype(), |s, out| {
+            let flat = x.contiguous(s)?.view([b, c])?;
+            nn::copy_into(s, &flat, out)
+        });
+    }
+    if ctx.engine().is_cuda() && x.dtype() == DType::Bf16 {
+        return spatial_mean_nchw_via_attention(ctx, x);
+    }
     let inv_hw = 1.0f64 / (hw as f64);
     let vals = ctx.to_host_f32(&x.contiguous(ctx)?)?;
     let mut means = Vec::with_capacity(b * c);
@@ -2584,5 +2684,81 @@ mod tests {
         for (&a, &b) in ref_v.iter().zip(fb_v.iter()) {
             assert!((a - b).abs() < 1e-2, "sdpa fallback drift: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn gpu_attention_spatial_mean_scratch_upload_and_config_edge_cases() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let ctx = StepCtx::with_engine(engine, 2 * 1024 * 1024).unwrap();
+        ctx.begin_step();
+
+        // 1. upload_f32_with_dtype allocates strictly in scratch (never persistent storage)
+        let uploaded = upload_f32_with_dtype(&ctx, &[1.0, -2.0, 0.5, 0.25], [2, 2], DType::Bf16).unwrap();
+        assert!(matches!(
+            uploaded.storage(),
+            strassen::v1::tensor::StorageRef::Scratch { .. }
+        ));
+
+        // 2. Attention-based spatial_mean_nchw matches direct FP32 spatial mean (C=320 & tiny C=4)
+        assert_eq!(spatial_mean_head_dims(320), (2, 160));
+        for &(b, c, h, w) in &[(2usize, 320usize, 4usize, 4usize), (2, 4, 3, 5)] {
+            let vals = deterministic_f32_vec(71 ^ (c as u64), b * c * h * w, 1.5);
+            let x = upload_f32_with_dtype(&ctx, &vals, [b, c, h, w], DType::Bf16)
+                .unwrap()
+                .with_layout(Layout::Nchw);
+            let ref_mean = ctx.to_host_f32(&spatial_mean_nchw(&ctx, &x).unwrap()).unwrap();
+            let attn_mean = ctx
+                .to_host_f32(&spatial_mean_nchw_via_attention(&ctx, &x).unwrap())
+                .unwrap();
+            assert_eq!(ref_mean.len(), b * c);
+            assert_eq!(attn_mean.len(), b * c);
+            for (i, (&r, &a)) in ref_mean.iter().zip(attn_mean.iter()).enumerate() {
+                assert!(
+                    (r - a).abs() <= 0.02 * r.abs().max(0.1),
+                    "spatial_mean_nchw_via_attention mismatch at {i} for ({b},{c},{h},{w}): ref={r}, attn={a}"
+                );
+            }
+        }
+
+        // 3. H*W == 1 fast path produces independent scratch copy without aliasing input
+        let x1 = upload_f32_with_dtype(&ctx, &[1.0, 2.0, 3.0, 4.0], [1, 4, 1, 1], DType::Bf16)
+            .unwrap()
+            .with_layout(Layout::Nchw);
+        let mut m1 = spatial_mean_nchw(&ctx, &x1).unwrap();
+        assert_eq!(ctx.to_host_f32(&m1).unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+        nn::scale_in_place(&ctx, &mut m1, 2.0).unwrap();
+        assert_eq!(ctx.to_host_f32(&x1).unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+
+        // 4. Stale v1 JSON `num_control_type: 6` is overridden by ProMax `task_embedding` [8, 320]
+        let promax_expected = ControlNetUnionModel::expected_tensors_for(&ControlNetUnionConfig::promax_1_0());
+        let mut stale_cfg = Config::new();
+        stale_cfg.insert("num_control_type".into(), serde_json::json!(6));
+        let stale_comp = Component {
+            name: "model".into(),
+            class: ClassRef::new("diffusers", "0.36.0", "ControlNetUnionModel"),
+            config: stale_cfg,
+            tensors: promax_expected
+                .into_iter()
+                .map(|t| TfTensor {
+                    key: t.key,
+                    dtype: Dtype::F16,
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: Dtype::F16.byte_len(&t.shape).unwrap_or(0),
+                    }),
+                    shape: t.shape,
+                })
+                .collect(),
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let inferred = ControlNetUnionConfig::from_component(&stale_comp).unwrap();
+        assert_eq!(inferred.num_control_type, 8);
+        assert_eq!(inferred.addition_time_embed_dim, 256);
+
+        // 5. Destination dimension overflow is refused cleanly via SdxlError::Config
+        assert!(preprocess_control_rgb_u8(&[0u8; 3], 1, 1, usize::MAX, 2).is_err());
+        assert!(preprocess_control_inpaint_rgba_u8(&[0u8; 4], 1, 1, usize::MAX, 2).is_err());
     }
 }
