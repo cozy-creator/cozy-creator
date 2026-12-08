@@ -1,0 +1,2097 @@
+//! Strict-FP32 MiniMax-H3 Audio VAE (`AutoencoderKLMiniMaxH3Audio`) on `strassen::v1`.
+//!
+//! Architecture (1,087 FP32 checkpoint tensors, exact bijection with
+//! `crates/tensorfs/families/minimax-h3.json` and Diffusers `AutoencoderKLMiniMaxH3Audio`):
+//! - **Waveform-in / waveform-out at 32 kHz stereo (`batch = 2`)**, `hop = 800` samples/tick
+//!   (`40 Hz` latent ticks), **NO mel spectrogram, NO separate vocoder**.
+//! - **STRICT FP32 THROUGHOUT (`DType::F32` enforced loudly):** BF16/FP16 downcasting causes
+//!   ~20 dB quieter distorted decodes on weight-normed convolutions & Snake activations.
+//! - **Weight-norm folding at load time:** `w = weight_g * weight_v / ||weight_v||_2` along
+//!   `dim = 0` (per output channel for `Conv1d`, per input channel for `ConvTranspose1d`).
+//! - **Encoder (`H3AudioEncoder`):**
+//!   - DAC 5-stage strided `Conv1d` (`strides = [2, 4, 4, 5, 5]`, `hop = 800`) + dilated residual
+//!     units (`d = 1, 3, 9`) + `Snake1d`
+//!   - `pre_block` (8-head causal self-attention with head mean-pool +
+//!     `adaptive_avg_pool1d(head_dim -> latent_channels)` + LayerNorm + tanh-GeGLU MLP)
+//!   - `mean_proj(32 -> 32)` -> posterior **mean** (`.mode()`, NEVER sampled) ->
+//!     per-channel `(z - latents_mean) / latents_std` -> stereo channel-major `[2 * N_aud, 32]`.
+//! - **Decoder (`H3AudioDecoder`):**
+//!   - Unpack `[2 * N_aud, 32]` -> `[2, 32, N_aud]` -> denormalize `z * latents_std + latents_mean`
+//!   - `dec_in_proj(32 -> 2048)` -> BigVGAN `conv_pre` -> 7-stage `ConvTranspose1d`
+//!     (`upsample_rates = [5, 5, 2, 2, 2, 2, 2]`, `kernel_sizes = [9, 9, 4, 4, 4, 4, 4]`)
+//!   - Each stage runs 3 parallel `AMPBlock1` (`k = 3, 7, 11`, `d = 1, 3, 5`) with anti-aliased
+//!     `Activation1d(SnakeBeta)`: 2× Kaiser-sinc replicate-padded upsample (`k = 12`) ->
+//!     `SnakeBeta(exp(alpha), exp(beta))` -> 2× Kaiser-sinc replicate-padded downsample (`k = 12`)
+//!   - Final `Activation1d` -> bias-free `conv_post` -> `clamp(-1.0, 1.0)` -> 32 kHz stereo F32 PCM.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use strassen::v1::ctx::StepCtx;
+use strassen::v1::nn::{
+    Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, PadMode1d, add_in_place, cat,
+    copy_into, scale_in_place, snake_beta, snake1d,
+};
+use strassen::v1::tensor::{DType, Tensor};
+use strassen::v1::weights::{WeightLoader, WeightManifest, WeightTensor};
+
+use crate::{
+    H3_AUDIO_CHANNELS, H3_AUDIO_LATENTS_PER_SECOND, H3_AUDIO_SAMPLING_RATE, MinimaxH3Error, Result,
+};
+
+/// Exact canonical tensor count of `AutoencoderKLMiniMaxH3Audio` in
+/// `crates/tensorfs/families/minimax-h3.json`.
+pub const H3_AUDIO_VAE_CANONICAL_TENSOR_COUNT: usize = 1087;
+
+/// Official 32-channel per-channel audio latent means (`model-config.json`).
+pub const H3_AUDIO_LATENTS_MEAN: [f32; 32] = [
+    -0.020_211_687,
+    0.387_646_65,
+    -0.043_982_798,
+    -0.285_915_14,
+    0.081_796_86,
+    -0.357_826_4,
+    0.040_623_81,
+    -0.015_525_345,
+    -0.223_362_48,
+    0.182_100_68,
+    0.294_177_86,
+    -0.079_011_68,
+    -0.056_815_074,
+    -0.369_902_82,
+    -0.316_163_15,
+    0.590_595_1,
+    -0.052_139_57,
+    0.013_673_16,
+    -0.036_916_48,
+    0.097_326_61,
+    -0.339_466_24,
+    -0.306_856_78,
+    -0.245_045_99,
+    -0.034_698_524,
+    0.028_680_322,
+    -0.212_177_8,
+    -0.167_826_31,
+    0.322_128_8,
+    -0.122_305_59,
+    0.435_660_5,
+    -0.050_259_92,
+    0.397_925_82,
+];
+
+/// Official 32-channel per-channel audio latent standard deviations (`model-config.json`).
+pub const H3_AUDIO_LATENTS_STD: [f32; 32] = [
+    1.689_552_4,
+    2.762_637_4,
+    1.794_534_4,
+    1.680_168_2,
+    1.639_022_7,
+    2.778_829_8,
+    1.765_909,
+    1.619_975_8,
+    2.633_652_4,
+    1.853_935_7,
+    2.505_649_8,
+    1.811_019_2,
+    1.957_965_8,
+    1.668_549_8,
+    1.492_247,
+    3.298_670_3,
+    1.949_180_5,
+    1.872_000_3,
+    1.833_408,
+    1.648_807,
+    1.617_695_8,
+    1.913_145,
+    1.569_524_5,
+    1.694_366,
+    1.831_842_1,
+    1.554_063_8,
+    1.934_493,
+    1.599_198_2,
+    1.718_046,
+    1.630_722,
+    1.866_122_6,
+    1.561_376_8,
+];
+
+const LAYER_NORM_EPS: f32 = 1e-5;
+
+/// Complete structural hyperparameters of `AutoencoderKLMiniMaxH3Audio`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct H3AudioVaeConfig {
+    pub sampling_rate: u32,
+    pub encoder_dim: usize,
+    pub encoder_rates: Vec<usize>,
+    pub latent_dim: usize,
+    pub latent_channels: usize,
+    pub num_attention_heads: usize,
+    pub mlp_ratio: usize,
+    pub decoder_dim: usize,
+    pub decoder_rates: Vec<usize>,
+    pub decoder_kernel_sizes: Vec<usize>,
+    pub resblock_kernel_sizes: Vec<usize>,
+    pub resblock_dilation_sizes: Vec<Vec<usize>>,
+    pub activation_upsample_ratio: usize,
+    pub activation_kernel_size: usize,
+    pub latents_mean: Vec<f32>,
+    pub latents_std: Vec<f32>,
+}
+
+impl Default for H3AudioVaeConfig {
+    fn default() -> Self {
+        Self::canonical()
+    }
+}
+
+impl H3AudioVaeConfig {
+    /// Canonical MiniMax-H3 Audio VAE config matching `crates/tensorfs/families/minimax-h3.json`
+    /// and `model-config.json` (1,087 FP32 tensors, 32 kHz, hop = 800, 40 Hz latent rate).
+    pub fn canonical() -> Self {
+        Self {
+            sampling_rate: H3_AUDIO_SAMPLING_RATE,
+            encoder_dim: 64,
+            encoder_rates: vec![2, 4, 4, 5, 5],
+            latent_dim: 2048,
+            latent_channels: 32,
+            num_attention_heads: 8,
+            mlp_ratio: 2,
+            decoder_dim: 1024,
+            decoder_rates: vec![5, 5, 2, 2, 2, 2, 2],
+            decoder_kernel_sizes: vec![9, 9, 4, 4, 4, 4, 4],
+            resblock_kernel_sizes: vec![3, 7, 11],
+            resblock_dilation_sizes: vec![vec![1, 3, 5], vec![1, 3, 5], vec![1, 3, 5]],
+            activation_upsample_ratio: 2,
+            activation_kernel_size: 12,
+            latents_mean: H3_AUDIO_LATENTS_MEAN.to_vec(),
+            latents_std: H3_AUDIO_LATENTS_STD.to_vec(),
+        }
+    }
+
+    /// Tiny-channel configuration preserving the exact 5-stage DAC (`[2, 4, 4, 5, 5]`) and
+    /// 7-stage BigVGAN (`[5, 5, 2, 2, 2, 2, 2]`) `hop = 800` topology for fast CPU unit tests.
+    pub fn tiny_hop800() -> Self {
+        Self {
+            sampling_rate: H3_AUDIO_SAMPLING_RATE,
+            encoder_dim: 1,
+            encoder_rates: vec![2, 4, 4, 5, 5],
+            latent_dim: 16,
+            latent_channels: 4,
+            num_attention_heads: 2,
+            mlp_ratio: 2,
+            decoder_dim: 128,
+            decoder_rates: vec![5, 5, 2, 2, 2, 2, 2],
+            decoder_kernel_sizes: vec![9, 9, 4, 4, 4, 4, 4],
+            resblock_kernel_sizes: vec![3, 7, 11],
+            resblock_dilation_sizes: vec![vec![1, 3, 5], vec![1, 3, 5], vec![1, 3, 5]],
+            activation_upsample_ratio: 2,
+            activation_kernel_size: 12,
+            latents_mean: vec![0.0; 4],
+            latents_std: vec![1.0; 4],
+        }
+    }
+
+    /// Total waveform-to-latent hop length (`prod(encoder_rates)` = 800 for canonical).
+    #[inline]
+    pub fn hop_length(&self) -> usize {
+        self.encoder_rates.iter().copied().product()
+    }
+
+    /// Latent frames per second (`sampling_rate / hop_length` = 40 for canonical).
+    #[inline]
+    pub fn latents_per_second(&self) -> u32 {
+        self.sampling_rate
+            .checked_div(self.hop_length() as u32)
+            .unwrap_or(H3_AUDIO_LATENTS_PER_SECOND)
+    }
+
+    /// Validate structural invariants of the audio VAE configuration.
+    pub fn validate(&self) -> Result<()> {
+        if self.sampling_rate == 0 {
+            return Err(MinimaxH3Error::Config(
+                "audio VAE sampling_rate must be positive".into(),
+            ));
+        }
+        if self.encoder_dim == 0 || self.encoder_rates.is_empty() {
+            return Err(MinimaxH3Error::Config(
+                "audio VAE encoder_dim and encoder_rates must be non-empty/positive".into(),
+            ));
+        }
+        if self.decoder_dim == 0 || self.decoder_rates.is_empty() {
+            return Err(MinimaxH3Error::Config(
+                "audio VAE decoder_dim and decoder_rates must be non-empty/positive".into(),
+            ));
+        }
+        if self.decoder_rates.len() != self.decoder_kernel_sizes.len() {
+            return Err(MinimaxH3Error::Config(format!(
+                "decoder_rates len ({}) != decoder_kernel_sizes len ({})",
+                self.decoder_rates.len(),
+                self.decoder_kernel_sizes.len()
+            )));
+        }
+        let enc_hop: usize = self.encoder_rates.iter().copied().product();
+        let dec_hop: usize = self.decoder_rates.iter().copied().product();
+        if enc_hop == 0 || enc_hop != dec_hop {
+            return Err(MinimaxH3Error::Config(format!(
+                "encoder hop ({enc_hop}) must be positive and equal decoder hop ({dec_hop})"
+            )));
+        }
+        if self.latent_dim == 0
+            || self.latent_channels == 0
+            || !self.latent_dim.is_multiple_of(self.latent_channels)
+        {
+            return Err(MinimaxH3Error::Config(format!(
+                "latent_dim ({}) must be a positive multiple of latent_channels ({})",
+                self.latent_dim, self.latent_channels
+            )));
+        }
+        if self.num_attention_heads == 0 || !self.latent_dim.is_multiple_of(self.num_attention_heads)
+        {
+            return Err(MinimaxH3Error::Config(format!(
+                "latent_dim ({}) must be divisible by num_attention_heads ({})",
+                self.latent_dim, self.num_attention_heads
+            )));
+        }
+        if self.mlp_ratio == 0 {
+            return Err(MinimaxH3Error::Config(
+                "audio VAE mlp_ratio must be >= 1".into(),
+            ));
+        }
+        let min_dec_divisor = 1usize
+            .checked_shl(self.decoder_rates.len() as u32)
+            .ok_or_else(|| MinimaxH3Error::Config("too many decoder stages".into()))?;
+        if !self.decoder_dim.is_multiple_of(min_dec_divisor) {
+            return Err(MinimaxH3Error::Config(format!(
+                "decoder_dim ({}) must be divisible by 2^{} ({min_dec_divisor})",
+                self.decoder_dim,
+                self.decoder_rates.len()
+            )));
+        }
+        for (&r, &k) in self.decoder_rates.iter().zip(self.decoder_kernel_sizes.iter()) {
+            if r == 0 || k < r || !(k - r).is_multiple_of(2) {
+                return Err(MinimaxH3Error::Config(format!(
+                    "decoder upsample kernel ({k}) and rate ({r}) must satisfy k >= r and even (k - r)"
+                )));
+            }
+        }
+        if self.resblock_kernel_sizes.is_empty()
+            || self.resblock_kernel_sizes.len() != self.resblock_dilation_sizes.len()
+        {
+            return Err(MinimaxH3Error::Config(
+                "resblock_kernel_sizes and resblock_dilation_sizes must have equal non-zero length"
+                    .into(),
+            ));
+        }
+        for (&rk, dils) in self
+            .resblock_kernel_sizes
+            .iter()
+            .zip(self.resblock_dilation_sizes.iter())
+        {
+            if rk == 0 || rk.is_multiple_of(2) {
+                return Err(MinimaxH3Error::Config(format!(
+                    "resblock kernel size ({rk}) must be a positive odd integer"
+                )));
+            }
+            if dils.is_empty() || dils.contains(&0) {
+                return Err(MinimaxH3Error::Config(format!(
+                    "resblock dilation sizes ({dils:?}) must be non-empty with all dilations >= 1"
+                )));
+            }
+        }
+        if self.activation_upsample_ratio == 0
+            || self.activation_kernel_size < self.activation_upsample_ratio
+            || !self
+                .activation_kernel_size
+                .is_multiple_of(self.activation_upsample_ratio)
+        {
+            return Err(MinimaxH3Error::Config(format!(
+                "activation_kernel_size ({}) must be a positive multiple of activation_upsample_ratio ({})",
+                self.activation_kernel_size, self.activation_upsample_ratio
+            )));
+        }
+        if self.latents_mean.len() != self.latent_channels
+            || self.latents_std.len() != self.latent_channels
+        {
+            return Err(MinimaxH3Error::Config(format!(
+                "latents_mean ({}) and latents_std ({}) must match latent_channels ({})",
+                self.latents_mean.len(),
+                self.latents_std.len(),
+                self.latent_channels
+            )));
+        }
+        if self.latents_std.iter().any(|&s| !s.is_finite() || s <= 0.0) {
+            return Err(MinimaxH3Error::Config(
+                "latents_std entries must all be finite and strictly positive".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Output channel width at the end of the DAC encoder stack (`encoder_dim * 2^stages`).
+    pub fn encoder_final_channels(&self) -> usize {
+        self.encoder_dim << self.encoder_rates.len()
+    }
+
+    /// Output channel width after the final BigVGAN upsample stage (`decoder_dim / 2^stages`).
+    pub fn decoder_final_channels(&self) -> usize {
+        self.decoder_dim >> self.decoder_rates.len()
+    }
+}
+
+// ============================================================================
+// Strict FP32 Enforcement, Weight-Norm Folding & Kaiser-Sinc Filter Math
+// ============================================================================
+
+/// Enforce strict `DType::F32` on any audio VAE tensor — refuses BF16/F16 loudly.
+pub fn enforce_strict_f32(tensor: &Tensor, label: &str) -> Result<()> {
+    if tensor.dtype() != DType::F32 {
+        return Err(MinimaxH3Error::Config(format!(
+            "MiniMax-H3 Audio VAE requires strict DType::F32 for {label} (got {}); BF16/FP16 degrades output by ~20 dB and is refused",
+            tensor.dtype()
+        )));
+    }
+    Ok(())
+}
+
+/// Fail loudly on CUDA `Engine`s until `strassen::v1` adds CUDA host-folded weight region binding
+/// and CUDA strict-F32 `add_in_place`/`scale_in_place`/`clamp` (tracked in PR-K1), rather than
+/// half-uploading weights and failing opaquely in `"__ungrouped__"`.
+fn enforce_cpu_execution(ctx: &StepCtx, op: &str) -> Result<()> {
+    if ctx.engine().is_cuda() {
+        return Err(MinimaxH3Error::Strassen(strassen::Error::Unsupported(
+            format!(
+                "{op}: CUDA execution for H3AudioVae requires strassen::v1 CUDA host-folded weight region binding and CUDA strict-F32 add_in_place/scale_in_place/clamp (tracked in PR-K1); execute on Engine::cpu"
+            ),
+        )));
+    }
+    Ok(())
+}
+
+/// Fold PyTorch `torch.nn.utils.weight_norm(..., dim=0)` at load time:
+/// `w[i, ...] = (weight_g[i] / ||weight_v[i, ...]||_2) * weight_v[i, ...]`.
+///
+/// Works identically for `Conv1d` (`dim0 = out_channels`, `inner_stride = in_channels * kernel`)
+/// and `ConvTranspose1d` (`dim0 = in_channels`, `inner_stride = out_channels * kernel`).
+pub fn fold_weight_norm_dim0(
+    weight_g: &[f32],
+    weight_v: &[f32],
+    dim0: usize,
+    inner_stride: usize,
+) -> Result<Vec<f32>> {
+    if weight_g.len() != dim0 {
+        return Err(MinimaxH3Error::Config(format!(
+            "weight_g length {} != dim0 {dim0}",
+            weight_g.len()
+        )));
+    }
+    let expected_v = dim0
+        .checked_mul(inner_stride)
+        .ok_or_else(|| MinimaxH3Error::Config("weight_v size overflow".into()))?;
+    if weight_v.len() != expected_v {
+        return Err(MinimaxH3Error::Config(format!(
+            "weight_v length {} != dim0 ({dim0}) * inner_stride ({inner_stride}) = {expected_v}",
+            weight_v.len()
+        )));
+    }
+    let mut folded = vec![0.0f32; expected_v];
+    for i in 0..dim0 {
+        let row = &weight_v[i * inner_stride..(i + 1) * inner_stride];
+        let mut sq_sum = 0.0f64;
+        for &v in row {
+            let vf = f64::from(v);
+            sq_sum += vf * vf;
+        }
+        let norm = sq_sum.sqrt();
+        let scale = if norm > 0.0 {
+            f64::from(weight_g[i]) / norm
+        } else {
+            0.0
+        };
+        let dst = &mut folded[i * inner_stride..(i + 1) * inner_stride];
+        for (o, &v) in dst.iter_mut().zip(row.iter()) {
+            *o = (f64::from(v) * scale) as f32;
+        }
+    }
+    Ok(folded)
+}
+
+/// Modified Bessel function of the first kind of order 0 (`I_0(x)`), accurate to full `f64`
+/// machine precision across Kaiser window `beta` values.
+fn bessel_i0(x: f64) -> f64 {
+    let half_x = 0.5 * x;
+    let half_x_sq = half_x * half_x;
+    let mut sum = 1.0f64;
+    let mut term = 1.0f64;
+    for k in 1..=50 {
+        let kf = k as f64;
+        term *= half_x_sq / (kf * kf);
+        sum += term;
+        if term <= 1e-16 * sum {
+            break;
+        }
+    }
+    sum
+}
+
+/// Kaiser-windowed sinc low-pass filter (`[kernel_size]`), arithmetically identical to
+/// `autoencoder_kl_minimax_h3_audio.py::kaiser_sinc_filter1d` (`alias-free-torch`).
+pub fn kaiser_sinc_filter1d(cutoff: f64, half_width: f64, kernel_size: usize) -> Vec<f32> {
+    if kernel_size == 0 {
+        return Vec::new();
+    }
+    let half_size = (kernel_size / 2) as f64;
+    let attenuation = 2.285 * (half_size - 1.0) * std::f64::consts::PI * (4.0 * half_width) + 7.95;
+    let beta = if attenuation > 50.0 {
+        0.1102 * (attenuation - 8.7)
+    } else if attenuation >= 21.0 {
+        0.5842 * (attenuation - 21.0).powf(0.4) + 0.07886 * (attenuation - 21.0)
+    } else {
+        0.0
+    };
+    let denom = bessel_i0(beta);
+    let mut filter = Vec::with_capacity(kernel_size);
+    let mut sum = 0.0f64;
+    for n in 0..kernel_size {
+        let w = if kernel_size == 1 {
+            1.0
+        } else {
+            let ratio = 2.0 * (n as f64) / ((kernel_size - 1) as f64) - 1.0;
+            let arg = (1.0 - ratio * ratio).max(0.0).sqrt();
+            bessel_i0(beta * arg) / denom
+        };
+        let t = if kernel_size.is_multiple_of(2) {
+            (n as f64) - half_size + 0.5
+        } else {
+            (n as f64) - half_size
+        };
+        let x = 2.0 * cutoff * t;
+        let sinc = if x.abs() < 1e-12 {
+            1.0
+        } else {
+            let px = std::f64::consts::PI * x;
+            px.sin() / px
+        };
+        let val = 2.0 * cutoff * w * sinc;
+        filter.push(val);
+        sum += val;
+    }
+    let inv_sum = if sum.abs() > 0.0 { 1.0 / sum } else { 1.0 };
+    filter.into_iter().map(|v| (v * inv_sum) as f32).collect()
+}
+
+// ============================================================================
+// Checkpoint Weight Manifest Declaration (Exact 1,087-Key Bijection)
+// ============================================================================
+
+/// Declared checkpoint weight handles for `AutoencoderKLMiniMaxH3Audio` (exact 1,087 keys in
+/// canonical config, strict `DType::F32`).
+#[derive(Debug, Clone)]
+pub struct H3AudioVaeDeclaredWeights {
+    pub total_tensors: usize,
+    pub weights: Vec<WeightTensor>,
+}
+
+fn push_wn_conv1d_weights(
+    loader: &WeightLoader,
+    out: &mut Vec<WeightTensor>,
+    prefix: &str,
+    out_c: usize,
+    in_c: usize,
+    k: usize,
+    has_bias: bool,
+) -> Result<()> {
+    let p = loader.pp(prefix);
+    if has_bias {
+        out.push(p.tensor_dtype("bias", [out_c], DType::F32)?);
+    }
+    out.push(p.tensor_dtype("weight_g", [out_c, 1, 1], DType::F32)?);
+    out.push(p.tensor_dtype("weight_v", [out_c, in_c, k], DType::F32)?);
+    Ok(())
+}
+
+/// Declare all checkpoint weights of `AutoencoderKLMiniMaxH3Audio` onto `loader` in strict
+/// `DType::F32`, matching `crates/tensorfs/families/minimax-h3.json` 1-to-1.
+pub fn declare_audio_vae_weights(
+    cfg: &H3AudioVaeConfig,
+    loader: &WeightLoader,
+) -> Result<H3AudioVaeDeclaredWeights> {
+    cfg.validate()?;
+    let mut out = Vec::with_capacity(H3_AUDIO_VAE_CANONICAL_TENSOR_COUNT);
+
+    // --- 1. DAC Encoder (147 tensors in canonical config) ---
+    push_wn_conv1d_weights(loader, &mut out, "encoder.block.0", cfg.encoder_dim, 1, 7, true)?;
+    let mut ch = cfg.encoder_dim;
+    for (stage_idx, &stride) in cfg.encoder_rates.iter().enumerate() {
+        let block_idx = stage_idx + 1;
+        let out_c = ch * 2;
+        for res_idx in 0..3 {
+            let base = format!("encoder.block.{block_idx}.block.{res_idx}.block");
+            out.push(loader.tensor_dtype(&format!("{base}.0.alpha"), [1, ch, 1], DType::F32)?);
+            push_wn_conv1d_weights(loader, &mut out, &format!("{base}.1"), ch, ch, 7, true)?;
+            out.push(loader.tensor_dtype(&format!("{base}.2.alpha"), [1, ch, 1], DType::F32)?);
+            push_wn_conv1d_weights(loader, &mut out, &format!("{base}.3"), ch, ch, 1, true)?;
+        }
+        out.push(loader.tensor_dtype(
+            &format!("encoder.block.{block_idx}.block.3.alpha"),
+            [1, ch, 1],
+            DType::F32,
+        )?);
+        push_wn_conv1d_weights(
+            loader,
+            &mut out,
+            &format!("encoder.block.{block_idx}.block.4"),
+            out_c,
+            ch,
+            2 * stride,
+            true,
+        )?;
+        ch = out_c;
+    }
+    let post_snake_idx = cfg.encoder_rates.len() + 1;
+    let post_conv_idx = cfg.encoder_rates.len() + 2;
+    out.push(loader.tensor_dtype(
+        &format!("encoder.block.{post_snake_idx}.alpha"),
+        [1, ch, 1],
+        DType::F32,
+    )?);
+    push_wn_conv1d_weights(
+        loader,
+        &mut out,
+        &format!("encoder.block.{post_conv_idx}"),
+        cfg.latent_dim,
+        ch,
+        3,
+        true,
+    )?;
+
+    // --- 2. pre_block + latent projections (28 tensors) ---
+    let ld = cfg.latent_dim;
+    let lc = cfg.latent_channels;
+    let mlp_h = lc * cfg.mlp_ratio;
+
+    for (name, shape) in [
+        ("pre_block.norm1.weight", vec![ld]),
+        ("pre_block.norm1.bias", vec![ld]),
+        ("pre_block.attn.qkv.weight", vec![3 * ld, ld]),
+        ("pre_block.attn.q_bias", vec![ld]),
+        ("pre_block.attn.zero_k_bias", vec![ld]),
+        ("pre_block.attn.v_bias", vec![ld]),
+        ("pre_block.attn.proj.weight", vec![lc, lc]),
+        ("pre_block.attn.proj.bias", vec![lc]),
+        ("pre_block.proj.weight", vec![lc, ld]),
+        ("pre_block.proj.bias", vec![lc]),
+        ("pre_block.norm3.weight", vec![ld]),
+        ("pre_block.norm3.bias", vec![ld]),
+        ("pre_block.norm2.weight", vec![lc]),
+        ("pre_block.norm2.bias", vec![lc]),
+        ("pre_block.mlp.norm.weight", vec![lc]),
+        ("pre_block.mlp.norm.bias", vec![lc]),
+        ("pre_block.mlp.w0.weight", vec![mlp_h, lc]),
+        ("pre_block.mlp.w0.bias", vec![mlp_h]),
+        ("pre_block.mlp.w1.weight", vec![mlp_h, lc]),
+        ("pre_block.mlp.w1.bias", vec![mlp_h]),
+        ("pre_block.mlp.w2.weight", vec![lc, mlp_h]),
+        ("pre_block.mlp.w2.bias", vec![lc]),
+        ("mean_proj.weight", vec![lc, lc, 1]),
+        ("mean_proj.bias", vec![lc]),
+        ("logs_proj.weight", vec![lc, lc, 1]),
+        ("logs_proj.bias", vec![lc]),
+        ("dec_in_proj.weight", vec![ld, lc, 1]),
+        ("dec_in_proj.bias", vec![ld]),
+    ] {
+        out.push(loader.tensor_dtype(name, shape.as_slice(), DType::F32)?);
+    }
+
+    // --- 3. BigVGAN Decoder (912 tensors in canonical config) ---
+    push_wn_conv1d_weights(loader, &mut out, "decoder.conv_pre", cfg.decoder_dim, ld, 7, true)?;
+
+    let act_k = cfg.activation_kernel_size;
+    let num_kernels = cfg.resblock_kernel_sizes.len();
+    for (i, &k_up) in cfg.decoder_kernel_sizes.iter().enumerate() {
+        let in_c = cfg.decoder_dim >> i;
+        let out_c = cfg.decoder_dim >> (i + 1);
+        let up_p = loader.pp(format!("decoder.ups.{i}.0"));
+        out.push(up_p.tensor_dtype("bias", [out_c], DType::F32)?);
+        out.push(up_p.tensor_dtype("weight_g", [in_c, 1, 1], DType::F32)?);
+        out.push(up_p.tensor_dtype("weight_v", [in_c, out_c, k_up], DType::F32)?);
+
+        for j in 0..num_kernels {
+            let rb_idx = i * num_kernels + j;
+            let rk = cfg.resblock_kernel_sizes[j];
+            let num_dil = cfg.resblock_dilation_sizes[j].len();
+            for d_idx in 0..num_dil {
+                push_wn_conv1d_weights(
+                    loader,
+                    &mut out,
+                    &format!("decoder.resblocks.{rb_idx}.convs1.{d_idx}"),
+                    out_c,
+                    out_c,
+                    rk,
+                    true,
+                )?;
+                push_wn_conv1d_weights(
+                    loader,
+                    &mut out,
+                    &format!("decoder.resblocks.{rb_idx}.convs2.{d_idx}"),
+                    out_c,
+                    out_c,
+                    rk,
+                    true,
+                )?;
+            }
+            for a_idx in 0..(2 * num_dil) {
+                let ap = loader.pp(format!("decoder.resblocks.{rb_idx}.activations.{a_idx}"));
+                out.push(ap.tensor_dtype("act.alpha", [out_c], DType::F32)?);
+                out.push(ap.tensor_dtype("act.beta", [out_c], DType::F32)?);
+                out.push(ap.tensor_dtype("upsample.filter", [1, 1, act_k], DType::F32)?);
+                out.push(ap.tensor_dtype("downsample.lowpass.filter", [1, 1, act_k], DType::F32)?);
+            }
+        }
+    }
+
+    let final_c = cfg.decoder_final_channels();
+    let act_post = loader.pp("decoder.activation_post");
+    out.push(act_post.tensor_dtype("act.alpha", [final_c], DType::F32)?);
+    out.push(act_post.tensor_dtype("act.beta", [final_c], DType::F32)?);
+    out.push(act_post.tensor_dtype("upsample.filter", [1, 1, act_k], DType::F32)?);
+    out.push(act_post.tensor_dtype("downsample.lowpass.filter", [1, 1, act_k], DType::F32)?);
+
+    // Note: `decoder.conv_post` has NO bias in MiniMax-H3 Audio VAE!
+    push_wn_conv1d_weights(loader, &mut out, "decoder.conv_post", 1, final_c, 7, false)?;
+
+    Ok(H3AudioVaeDeclaredWeights {
+        total_tensors: out.len(),
+        weights: out,
+    })
+}
+
+/// Build the single-source-of-truth [`WeightManifest`] for `AutoencoderKLMiniMaxH3Audio`.
+pub fn audio_vae_weight_manifest(cfg: &H3AudioVaeConfig) -> Result<WeightManifest> {
+    let loader = WeightLoader::manifest();
+    loader.pinned_group("audio_vae", |l| {
+        declare_audio_vae_weights(cfg, l).map_err(|e| strassen::Error::Config(e.to_string()))
+    })?;
+    Ok(loader.finish_manifest())
+}
+
+// ============================================================================
+// Executable Strict-FP32 Layers on `strassen::v1::nn`
+// ============================================================================
+
+/// Encode an `f32` slice into little-endian raw bytes for `WeightLoader::from_host_bytes_map`.
+fn f32_to_le_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes
+}
+
+/// Build a materialized strict-FP32 [`Conv1d`] from folded FP32 weights + optional bias.
+fn build_f32_conv1d(
+    key_prefix: &str,
+    cfg: Conv1dConfig,
+    weight: &[f32],
+    bias: Option<&[f32]>,
+) -> Result<Conv1d> {
+    if cfg.dtype != DType::F32 {
+        return Err(MinimaxH3Error::Config(format!(
+            "audio VAE Conv1d {key_prefix:?} must use DType::F32 (got {})",
+            cfg.dtype
+        )));
+    }
+    let mut map = BTreeMap::new();
+    map.insert(format!("{key_prefix}.weight"), f32_to_le_bytes(weight));
+    if let Some(b) = bias {
+        map.insert(format!("{key_prefix}.bias"), f32_to_le_bytes(b));
+    }
+    let loader = WeightLoader::from_host_bytes_map(map, 0);
+    Ok(loader.conv1d(key_prefix, cfg)?)
+}
+
+/// Build a materialized strict-FP32 [`ConvTranspose1d`] from folded FP32 weights + optional bias.
+fn build_f32_conv_transpose1d(
+    key_prefix: &str,
+    cfg: ConvTranspose1dConfig,
+    weight: &[f32],
+    bias: Option<&[f32]>,
+) -> Result<ConvTranspose1d> {
+    if cfg.dtype != DType::F32 {
+        return Err(MinimaxH3Error::Config(format!(
+            "audio VAE ConvTranspose1d {key_prefix:?} must use DType::F32 (got {})",
+            cfg.dtype
+        )));
+    }
+    let mut map = BTreeMap::new();
+    map.insert(format!("{key_prefix}.weight"), f32_to_le_bytes(weight));
+    if let Some(b) = bias {
+        map.insert(format!("{key_prefix}.bias"), f32_to_le_bytes(b));
+    }
+    let loader = WeightLoader::from_host_bytes_map(map, 0);
+    Ok(loader.conv_transpose1d(key_prefix, cfg)?)
+}
+
+/// Replicate-pad a 3D `[B, C, L]` F32 tensor on left & right along axis 2 via `strassen::v1::nn::cat`.
+fn replicate_pad_1d(ctx: &StepCtx, x: &Tensor, pad_left: usize, pad_right: usize) -> Result<Tensor> {
+    enforce_strict_f32(x, "replicate_pad_1d input")?;
+    if pad_left == 0 && pad_right == 0 {
+        return Ok(x.clone());
+    }
+    let len = x.dim(2)?;
+    if len == 0 {
+        return Err(MinimaxH3Error::Geometry(
+            "replicate_pad_1d cannot pad empty time axis".into(),
+        ));
+    }
+    let left_edge = x.narrow(2, 0, 1)?;
+    let right_edge = x.narrow(2, len - 1, 1)?;
+    let mut parts: Vec<&Tensor> = Vec::with_capacity(pad_left + 1 + pad_right);
+    for _ in 0..pad_left {
+        parts.push(&left_edge);
+    }
+    parts.push(x);
+    for _ in 0..pad_right {
+        parts.push(&right_edge);
+    }
+    Ok(cat(ctx, &parts, 2)?)
+}
+
+/// Materialize an `f32` slice into a bump-allocated scratch `Tensor` (zero persistent handle leak).
+fn scratch_from_f32(ctx: &StepCtx, vals: &[f32], shape: &[usize]) -> Result<Tensor> {
+    let host = Tensor::from_host_f32(vals, shape)?;
+    let mut dst = ctx.alloc(shape, DType::F32)?;
+    copy_into(ctx, &host, &mut dst)?;
+    Ok(dst)
+}
+
+/// Strict-FP32 elementwise add `a + b` allocated from scratch (never leaks persistent buffers).
+fn f32_add(ctx: &StepCtx, a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    enforce_strict_f32(a, "f32_add lhs")?;
+    enforce_strict_f32(b, "f32_add rhs")?;
+    if a.shape() != b.shape() {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "f32_add shape mismatch: {:?} vs {:?}",
+            a.shape(),
+            b.shape()
+        )));
+    }
+    let a_c = a.contiguous(ctx)?;
+    let b_c = b.contiguous(ctx)?;
+    let mut out = ctx.alloc_like(&a_c)?;
+    copy_into(ctx, &a_c, &mut out)?;
+    add_in_place(ctx, &mut out, &b_c)?;
+    Ok(out)
+}
+
+/// Strict-FP32 scalar multiply `x * scale` allocated from scratch (never leaks persistent buffers).
+fn f32_scale(ctx: &StepCtx, x: &Tensor, scale: f32) -> Result<Tensor> {
+    enforce_strict_f32(x, "f32_scale input")?;
+    let x_c = x.contiguous(ctx)?;
+    let mut out = ctx.alloc_like(&x_c)?;
+    copy_into(ctx, &x_c, &mut out)?;
+    scale_in_place(ctx, &mut out, scale)?;
+    Ok(out)
+}
+
+/// Strict-FP32 clamp to `[min_val, max_val]` allocated from scratch (never leaks persistent buffers).
+fn f32_clamp(ctx: &StepCtx, x: &Tensor, min_val: f32, max_val: f32) -> Result<Tensor> {
+    enforce_strict_f32(x, "f32_clamp input")?;
+    let xv = ctx.to_host_f32(&x.contiguous(ctx)?)?;
+    let out: Vec<f32> = xv.into_iter().map(|v| v.clamp(min_val, max_val)).collect();
+    scratch_from_f32(ctx, &out, x.shape())
+}
+
+/// Strict-FP32 affine LayerNorm over the last dimension (`eps = 1e-5`).
+fn f32_layer_norm(
+    x: &[f32],
+    rows: usize,
+    dim: usize,
+    weight: &[f32],
+    bias: &[f32],
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * dim];
+    let inv_dim = 1.0f64 / (dim as f64);
+    for r in 0..rows {
+        let row = &x[r * dim..(r + 1) * dim];
+        let mean: f64 = row.iter().map(|&v| f64::from(v)).sum::<f64>() * inv_dim;
+        let var: f64 = row
+            .iter()
+            .map(|&v| {
+                let d = f64::from(v) - mean;
+                d * d
+            })
+            .sum::<f64>()
+            * inv_dim;
+        let inv_std = 1.0f64 / (var + f64::from(LAYER_NORM_EPS)).sqrt();
+        let dst = &mut out[r * dim..(r + 1) * dim];
+        for c in 0..dim {
+            let norm = (f64::from(row[c]) - mean) * inv_std;
+            dst[c] = (norm * f64::from(weight[c]) + f64::from(bias[c])) as f32;
+        }
+    }
+    out
+}
+
+/// Strict-FP32 dense linear projection `[rows, in_f] @ [out_f, in_f]^T + bias`.
+fn f32_linear(
+    x: &[f32],
+    rows: usize,
+    in_f: usize,
+    out_f: usize,
+    weight: &[f32],
+    bias: &[f32],
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * out_f];
+    for r in 0..rows {
+        let xr = &x[r * in_f..(r + 1) * in_f];
+        let yr = &mut out[r * out_f..(r + 1) * out_f];
+        for oc in 0..out_f {
+            let wr = &weight[oc * in_f..(oc + 1) * in_f];
+            let mut acc = f64::from(bias[oc]);
+            for ic in 0..in_f {
+                acc += f64::from(xr[ic]) * f64::from(wr[ic]);
+            }
+            yr[oc] = acc as f32;
+        }
+    }
+    out
+}
+
+/// Exact tanh-approximate GELU (`nn.GELU(approximate="tanh")`).
+#[inline]
+fn gelu_tanh_f32(x: f32) -> f32 {
+    const SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
+    let xf = f64::from(x);
+    let inner = SQRT_2_OVER_PI * (xf + 0.044_715 * xf * xf * xf);
+    (0.5 * xf * (1.0 + inner.tanh())) as f32
+}
+
+/// Exact PyTorch `F.adaptive_avg_pool1d` along the last dimension (`in_len -> out_len`).
+fn adaptive_avg_pool1d_last(x: &[f32], rows: usize, in_len: usize, out_len: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * out_len];
+    for r in 0..rows {
+        let src = &x[r * in_len..(r + 1) * in_len];
+        let dst = &mut out[r * out_len..(r + 1) * out_len];
+        for (o, slot) in dst.iter_mut().enumerate().take(out_len) {
+            let start = (o * in_len) / out_len;
+            let end = ((o + 1) * in_len).div_ceil(out_len).min(in_len);
+            let count = (end - start).max(1);
+            let sum: f64 = src[start..end].iter().map(|&v| f64::from(v)).sum();
+            *slot = (sum / (count as f64)) as f32;
+        }
+    }
+    out
+}
+
+/// Anti-aliased `Activation1d(SnakeBeta)` module used throughout the BigVGAN decoder.
+#[derive(Debug, Clone)]
+struct Activation1dSnakeBeta {
+    ratio: usize,
+    pad: usize,
+    pad_left: usize,
+    upsample: ConvTranspose1d,
+    alpha: Tensor,
+    beta: Tensor,
+    downsample: Conv1d,
+}
+
+struct Activation1dSpec<'a> {
+    prefix: &'a str,
+    channels: usize,
+    ratio: usize,
+    kernel_size: usize,
+    alpha: &'a [f32],
+    beta: &'a [f32],
+    up_filter: &'a [f32],
+    down_filter: &'a [f32],
+}
+
+impl Activation1dSnakeBeta {
+    fn from_weights(spec: Activation1dSpec<'_>, ctx: &StepCtx) -> Result<Self> {
+        let Activation1dSpec {
+            prefix,
+            channels,
+            ratio,
+            kernel_size,
+            alpha: alpha_vals,
+            beta: beta_vals,
+            up_filter,
+            down_filter,
+        } = spec;
+        if up_filter.len() != kernel_size || down_filter.len() != kernel_size {
+            return Err(MinimaxH3Error::Config(format!(
+                "{prefix}: Kaiser-sinc filter len mismatch (expected {kernel_size})"
+            )));
+        }
+        // Fold `* ratio` into the upsample depthwise transposed conv filter.
+        let mut up_tiled = Vec::with_capacity(channels * kernel_size);
+        let r_f = ratio as f32;
+        for _ in 0..channels {
+            for &tap in up_filter {
+                up_tiled.push(tap * r_f);
+            }
+        }
+        let upsample = build_f32_conv_transpose1d(
+            &format!("{prefix}.upsample"),
+            ConvTranspose1dConfig::new(channels, channels, kernel_size)
+                .with_stride(ratio)
+                .with_padding(0)
+                .with_groups(channels)
+                .with_bias(false)
+                .with_dtype(DType::F32),
+            &up_tiled,
+            None,
+        )?;
+
+        let mut down_tiled = Vec::with_capacity(channels * kernel_size);
+        for _ in 0..channels {
+            down_tiled.extend_from_slice(down_filter);
+        }
+        let even = usize::from(kernel_size.is_multiple_of(2));
+        let lp_pad_left = kernel_size / 2 - even;
+        let lp_pad_right = kernel_size / 2;
+        let downsample = build_f32_conv1d(
+            &format!("{prefix}.downsample.lowpass"),
+            Conv1dConfig::new(channels, channels, kernel_size)
+                .with_stride(ratio)
+                .with_asymmetric_padding(lp_pad_left, lp_pad_right)
+                .with_pad_mode(PadMode1d::Replicate)
+                .with_groups(channels)
+                .with_bias(false)
+                .with_dtype(DType::F32),
+            &down_tiled,
+            None,
+        )?;
+
+        let pad = kernel_size / ratio - 1;
+        let pad_left = pad * ratio + (kernel_size - ratio) / 2;
+        let alpha = ctx.from_host_f32(alpha_vals, [1, channels, 1])?;
+        let beta = ctx.from_host_f32(beta_vals, [1, channels, 1])?;
+
+        Ok(Self {
+            ratio,
+            pad,
+            pad_left,
+            upsample,
+            alpha,
+            beta,
+            downsample,
+        })
+    }
+
+    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+        enforce_strict_f32(x, "Activation1dSnakeBeta input")?;
+        let l_in = x.dim(2)?;
+        let padded = replicate_pad_1d(ctx, x, self.pad, self.pad)?;
+        let up_full = self.upsample.forward(ctx, &padded)?;
+        let up = up_full
+            .narrow(2, self.pad_left, l_in * self.ratio)?
+            .contiguous(ctx)?;
+        let act = snake_beta(ctx, &up, &self.alpha, &self.beta, true)?;
+        Ok(self.downsample.forward(ctx, &act)?)
+    }
+}
+
+/// DAC dilated residual unit: `Snake1d -> Conv1d(k=7, d) -> Snake1d -> Conv1d(k=1) + shortcut`.
+#[derive(Debug, Clone)]
+struct EncoderResidualUnit {
+    snake1: Tensor,
+    conv1: Conv1d,
+    snake2: Tensor,
+    conv2: Conv1d,
+}
+
+impl EncoderResidualUnit {
+    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+        let h = snake1d(ctx, x, &self.snake1, None)?;
+        let h = self.conv1.forward(ctx, &h)?;
+        let h = snake1d(ctx, &h, &self.snake2, None)?;
+        let res = self.conv2.forward(ctx, &h)?;
+        let x_len = x.dim(2)?;
+        let r_len = res.dim(2)?;
+        let shortcut = if x_len > r_len {
+            let pad = (x_len - r_len) / 2;
+            x.narrow(2, pad, r_len)?.contiguous(ctx)?
+        } else {
+            x.clone()
+        };
+        f32_add(ctx, &shortcut, &res)
+    }
+}
+
+/// One DAC encoder downsampling stage: 3 residual units (`d = 1, 3, 9`) -> `Snake1d` -> strided `Conv1d`.
+#[derive(Debug, Clone)]
+struct EncoderStage {
+    res_units: [EncoderResidualUnit; 3],
+    snake: Tensor,
+    down_conv: Conv1d,
+}
+
+impl EncoderStage {
+    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+        let mut h = x.clone();
+        for unit in &self.res_units {
+            h = unit.forward(ctx, &h)?;
+        }
+        let h = snake1d(ctx, &h, &self.snake, None)?;
+        Ok(self.down_conv.forward(ctx, &h)?)
+    }
+}
+
+/// Strict-FP32 `pre_block` causal-attention + tanh-GeGLU projection (`latent_dim -> latent_channels`).
+#[derive(Debug, Clone)]
+struct AudioPreBlock {
+    in_dim: usize,
+    out_dim: usize,
+    num_heads: usize,
+    mlp_hidden: usize,
+    norm1_w: Vec<f32>,
+    norm1_b: Vec<f32>,
+    qkv_w: Vec<f32>,
+    qkv_b: Vec<f32>, // concat(q_bias, zero_k_bias, v_bias)
+    attn_proj_w: Vec<f32>,
+    attn_proj_b: Vec<f32>,
+    proj_w: Vec<f32>,
+    proj_b: Vec<f32>,
+    norm3_w: Vec<f32>,
+    norm3_b: Vec<f32>,
+    norm2_w: Vec<f32>,
+    norm2_b: Vec<f32>,
+    mlp_norm_w: Vec<f32>,
+    mlp_norm_b: Vec<f32>,
+    mlp_w0_w: Vec<f32>,
+    mlp_w0_b: Vec<f32>,
+    mlp_w1_w: Vec<f32>,
+    mlp_w1_b: Vec<f32>,
+    mlp_w2_w: Vec<f32>,
+    mlp_w2_b: Vec<f32>,
+}
+
+impl AudioPreBlock {
+    /// Forward over `[B, latent_dim, T]` -> `[B, latent_channels, T]` in strict FP32.
+    fn forward(&self, ctx: &StepCtx, x_bct: &Tensor) -> Result<Tensor> {
+        enforce_strict_f32(x_bct, "pre_block input")?;
+        let (batch, c_in, seq_len) = (x_bct.dim(0)?, x_bct.dim(1)?, x_bct.dim(2)?);
+        if c_in != self.in_dim {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "pre_block input channels {c_in} != expected {}",
+                self.in_dim
+            )));
+        }
+
+        // Transpose [B, C, T] -> [B, T, C] in host F32.
+        let bct = ctx.to_host_f32(&x_bct.contiguous(ctx)?)?;
+        let mut btc = vec![0.0f32; batch * seq_len * c_in];
+        for b in 0..batch {
+            for c in 0..c_in {
+                for t in 0..seq_len {
+                    btc[(b * seq_len + t) * c_in + c] = bct[(b * c_in + c) * seq_len + t];
+                }
+            }
+        }
+
+        let rows = batch * seq_len;
+        // 1. Shortcut branch: proj(norm3(x))
+        let n3 = f32_layer_norm(&btc, rows, self.in_dim, &self.norm3_w, &self.norm3_b);
+        let shortcut = f32_linear(
+            &n3,
+            rows,
+            self.in_dim,
+            self.out_dim,
+            &self.proj_w,
+            &self.proj_b,
+        );
+
+        // 2. Causal attention branch: attn(norm1(x))
+        let n1 = f32_layer_norm(&btc, rows, self.in_dim, &self.norm1_w, &self.norm1_b);
+        let qkv = f32_linear(
+            &n1,
+            rows,
+            self.in_dim,
+            3 * self.in_dim,
+            &self.qkv_w,
+            &self.qkv_b,
+        );
+        let head_dim = self.in_dim / self.num_heads;
+        let scale = 1.0f64 / (head_dim as f64).sqrt();
+
+        // Compute causal SDPA and immediately mean-pool across heads -> [B, T, head_dim].
+        let mut head_mean = vec![0.0f32; rows * head_dim];
+        let inv_heads = 1.0f64 / (self.num_heads as f64);
+        let mut scores = vec![0.0f64; seq_len];
+
+        for b in 0..batch {
+            for tq in 0..seq_len {
+                let mut pooled = vec![0.0f64; head_dim];
+                for h in 0..self.num_heads {
+                    let q_base = ((b * seq_len + tq) * 3) * self.in_dim + h * head_dim;
+                    let mut max_s = f64::NEG_INFINITY;
+                    for (tk, slot) in scores.iter_mut().enumerate().take(tq + 1) {
+                        let k_base = ((b * seq_len + tk) * 3 + 1) * self.in_dim + h * head_dim;
+                        let mut dot = 0.0f64;
+                        for d in 0..head_dim {
+                            dot += f64::from(qkv[q_base + d]) * f64::from(qkv[k_base + d]);
+                        }
+                        let s = dot * scale;
+                        *slot = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                    let mut sum_exp = 0.0f64;
+                    for slot in scores.iter_mut().take(tq + 1) {
+                        let e = (*slot - max_s).exp();
+                        *slot = e;
+                        sum_exp += e;
+                    }
+                    let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+                    for (tk, &w_raw) in scores.iter().enumerate().take(tq + 1) {
+                        let prob = w_raw * inv_sum * inv_heads;
+                        let v_base = ((b * seq_len + tk) * 3 + 2) * self.in_dim + h * head_dim;
+                        for d in 0..head_dim {
+                            pooled[d] += prob * f64::from(qkv[v_base + d]);
+                        }
+                    }
+                }
+                let dst = &mut head_mean[(b * seq_len + tq) * head_dim..(b * seq_len + tq + 1) * head_dim];
+                for d in 0..head_dim {
+                    dst[d] = pooled[d] as f32;
+                }
+            }
+        }
+
+        // adaptive_avg_pool1d(head_dim -> out_dim) then attn.proj(out_dim -> out_dim)
+        let pooled_out = adaptive_avg_pool1d_last(&head_mean, rows, head_dim, self.out_dim);
+        let attn_out = f32_linear(
+            &pooled_out,
+            rows,
+            self.out_dim,
+            self.out_dim,
+            &self.attn_proj_w,
+            &self.attn_proj_b,
+        );
+
+        // First residual: h1 = shortcut + attn_out
+        let h1: Vec<f32> = shortcut
+            .iter()
+            .zip(attn_out.iter())
+            .map(|(&a, &b)| a + b)
+            .collect();
+
+        // 3. Second residual: h1 + mlp(norm2(h1)) where mlp applies mlp.norm -> gelu_tanh(w0) * w1 -> w2
+        let n2 = f32_layer_norm(&h1, rows, self.out_dim, &self.norm2_w, &self.norm2_b);
+        let mn = f32_layer_norm(
+            &n2,
+            rows,
+            self.out_dim,
+            &self.mlp_norm_w,
+            &self.mlp_norm_b,
+        );
+        let gate_pre = f32_linear(
+            &mn,
+            rows,
+            self.out_dim,
+            self.mlp_hidden,
+            &self.mlp_w0_w,
+            &self.mlp_w0_b,
+        );
+        let up = f32_linear(
+            &mn,
+            rows,
+            self.out_dim,
+            self.mlp_hidden,
+            &self.mlp_w1_w,
+            &self.mlp_w1_b,
+        );
+        let gated: Vec<f32> = gate_pre
+            .iter()
+            .zip(up.iter())
+            .map(|(&g, &u)| gelu_tanh_f32(g) * u)
+            .collect();
+        let mlp_out = f32_linear(
+            &gated,
+            rows,
+            self.mlp_hidden,
+            self.out_dim,
+            &self.mlp_w2_w,
+            &self.mlp_w2_b,
+        );
+
+        // Transpose back [B, T, out_dim] -> [B, out_dim, T].
+        let mut out_bct = vec![0.0f32; batch * self.out_dim * seq_len];
+        for b in 0..batch {
+            for t in 0..seq_len {
+                let row_base = (b * seq_len + t) * self.out_dim;
+                for c in 0..self.out_dim {
+                    out_bct[(b * self.out_dim + c) * seq_len + t] =
+                        h1[row_base + c] + mlp_out[row_base + c];
+                }
+            }
+        }
+        scratch_from_f32(ctx, &out_bct, &[batch, self.out_dim, seq_len])
+    }
+}
+
+/// Posterior output of [`H3AudioEncoder::encode_mono`] (`mean` and `logs`, both strict `DType::F32`).
+///
+/// MiniMax-H3 ALWAYS consumes `mode()` (`mean`) — NEVER sampled!
+#[derive(Debug, Clone)]
+pub struct AudioPosterior {
+    pub mean: Tensor,
+    pub logs: Tensor,
+}
+
+impl AudioPosterior {
+    /// Deterministic posterior mode (bit-for-bit `mean_proj` output; never sampled).
+    #[inline]
+    pub fn mode(&self) -> &Tensor {
+        &self.mean
+    }
+}
+
+/// Strict-FP32 MiniMax-H3 DAC Audio Encoder (`encoder` + `pre_block` + `mean_proj` / `logs_proj`).
+#[derive(Debug, Clone)]
+pub struct H3AudioEncoder {
+    hop_length: usize,
+    conv_in: Conv1d,
+    stages: Vec<EncoderStage>,
+    post_snake: Tensor,
+    conv_out: Conv1d,
+    pre_block: AudioPreBlock,
+    mean_proj: Conv1d,
+    logs_proj: Conv1d,
+}
+
+impl H3AudioEncoder {
+    /// Encode a mono batch `[B, 1, samples]` (`DType::F32`, right-padded to a multiple of
+    /// `hop_length`) into [`AudioPosterior`] (`[B, latent_channels, ceil(samples / hop)]`).
+    pub fn encode_mono(&self, ctx: &StepCtx, sample: &Tensor) -> Result<AudioPosterior> {
+        enforce_cpu_execution(ctx, "H3AudioEncoder::encode_mono")?;
+        enforce_strict_f32(sample, "H3AudioEncoder::encode_mono input")?;
+        if sample.ndim() != 3 || sample.dim(1)? != 1 {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "H3AudioEncoder::encode_mono expects [B, 1, samples], got {:?}",
+                sample.shape()
+            )));
+        }
+        let samples = sample.dim(2)?;
+        if samples == 0 {
+            return Err(MinimaxH3Error::Geometry(
+                "H3AudioEncoder::encode_mono requires non-empty waveform".into(),
+            ));
+        }
+        let rem = samples % self.hop_length;
+        let padded = if rem != 0 {
+            let right_pad = self.hop_length - rem;
+            let batch = sample.dim(0)?;
+            let zeros = scratch_from_f32(ctx, &vec![0.0f32; batch * right_pad], &[batch, 1, right_pad])?;
+            cat(ctx, &[sample, &zeros], 2)?
+        } else {
+            sample.clone()
+        };
+
+        let mut h = self.conv_in.forward(ctx, &padded)?;
+        for stage in &self.stages {
+            h = stage.forward(ctx, &h)?;
+        }
+        let h = snake1d(ctx, &h, &self.post_snake, None)?;
+        let h = self.conv_out.forward(ctx, &h)?;
+        let h = self.pre_block.forward(ctx, &h)?;
+        let mean = self.mean_proj.forward(ctx, &h)?;
+        let logs = self.logs_proj.forward(ctx, &h)?;
+        Ok(AudioPosterior { mean, logs })
+    }
+}
+
+/// BigVGAN anti-aliased multi-periodicity residual block (`AMPBlock1`).
+#[derive(Debug, Clone)]
+struct AmpBlock1 {
+    convs1: Vec<Conv1d>,
+    convs2: Vec<Conv1d>,
+    acts1: Vec<Activation1dSnakeBeta>,
+    acts2: Vec<Activation1dSnakeBeta>,
+}
+
+impl AmpBlock1 {
+    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+        let mut h = x.clone();
+        for i in 0..self.convs1.len() {
+            let r = self.acts1[i].forward(ctx, &h)?;
+            let r = self.convs1[i].forward(ctx, &r)?;
+            let r = self.acts2[i].forward(ctx, &r)?;
+            let r = self.convs2[i].forward(ctx, &r)?;
+            h = f32_add(ctx, &h, &r)?;
+        }
+        Ok(h)
+    }
+}
+
+/// Strict-FP32 MiniMax-H3 BigVGAN Audio Decoder (`dec_in_proj` + 7-stage upsampler + `AMPBlock1`s).
+#[derive(Debug, Clone)]
+pub struct H3AudioDecoder {
+    num_kernels: usize,
+    dec_in_proj: Conv1d,
+    conv_pre: Conv1d,
+    ups: Vec<ConvTranspose1d>,
+    resblocks: Vec<AmpBlock1>,
+    activation_post: Activation1dSnakeBeta,
+    conv_post: Conv1d,
+}
+
+impl H3AudioDecoder {
+    /// Decode denormalized audio latents `[B, latent_channels, N_aud]` (`DType::F32`) into
+    /// `[B, 1, N_aud * hop_length]` waveform clamped to `[-1.0, 1.0]`.
+    pub fn decode_mono(&self, ctx: &StepCtx, latents: &Tensor) -> Result<Tensor> {
+        enforce_cpu_execution(ctx, "H3AudioDecoder::decode_mono")?;
+        enforce_strict_f32(latents, "H3AudioDecoder::decode_mono input")?;
+        if latents.ndim() != 3 {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "H3AudioDecoder::decode_mono expects [B, latent_channels, N_aud], got {:?}",
+                latents.shape()
+            )));
+        }
+        let mut h = self.dec_in_proj.forward(ctx, latents)?;
+        h = self.conv_pre.forward(ctx, &h)?;
+
+        let inv_k = 1.0f32 / (self.num_kernels as f32);
+        for (i, up) in self.ups.iter().enumerate() {
+            h = up.forward(ctx, &h)?;
+            let mut acc: Option<Tensor> = None;
+            for j in 0..self.num_kernels {
+                let rb_out = self.resblocks[i * self.num_kernels + j].forward(ctx, &h)?;
+                acc = match acc {
+                    None => Some(rb_out),
+                    Some(prev) => Some(f32_add(ctx, &prev, &rb_out)?),
+                };
+            }
+            let sum = acc.ok_or_else(|| {
+                MinimaxH3Error::Config("BigVGAN decoder stage has zero resblocks".into())
+            })?;
+            h = f32_scale(ctx, &sum, inv_k)?;
+        }
+
+        let h = self.activation_post.forward(ctx, &h)?;
+        let h = self.conv_post.forward(ctx, &h)?;
+        f32_clamp(ctx, &h, -1.0, 1.0)
+    }
+}
+
+/// Complete Strict-FP32 MiniMax-H3 Audio VAE (`AutoencoderKLMiniMaxH3Audio`).
+#[derive(Debug, Clone)]
+pub struct H3AudioVae {
+    config: H3AudioVaeConfig,
+    encoder: H3AudioEncoder,
+    decoder: H3AudioDecoder,
+}
+
+impl H3AudioVae {
+    /// Return the underlying [`H3AudioVaeConfig`].
+    #[inline]
+    pub fn config(&self) -> &H3AudioVaeConfig {
+        &self.config
+    }
+
+    /// Access the encoder directly.
+    #[inline]
+    pub fn encoder(&self) -> &H3AudioEncoder {
+        &self.encoder
+    }
+
+    /// Access the decoder directly.
+    #[inline]
+    pub fn decoder(&self) -> &H3AudioDecoder {
+        &self.decoder
+    }
+
+    /// Build the exact checkpoint [`WeightManifest`] for `config` (1,087 keys in canonical config).
+    pub fn manifest(config: &H3AudioVaeConfig) -> Result<WeightManifest> {
+        audio_vae_weight_manifest(config)
+    }
+
+    /// Load `H3AudioVae` from raw checkpoint FP32 tensors (`weight_g` / `weight_v` keys matching
+    /// `crates/tensorfs/families/minimax-h3.json`), folding all weight-norm pairs at load time.
+    pub fn from_f32_weights(
+        config: H3AudioVaeConfig,
+        weights: &BTreeMap<String, Vec<f32>>,
+        ctx: &StepCtx,
+    ) -> Result<Self> {
+        enforce_cpu_execution(ctx, "H3AudioVae::from_f32_weights")?;
+        config.validate()?;
+        let manifest = audio_vae_weight_manifest(&config)?;
+        for entry in &manifest.weights {
+            let vals = weights.get(&entry.key).ok_or_else(|| {
+                MinimaxH3Error::Config(format!(
+                    "audio VAE checkpoint missing required FP32 tensor {:?}",
+                    entry.key
+                ))
+            })?;
+            let expected = entry.shape.numel()?;
+            if vals.len() != expected {
+                return Err(MinimaxH3Error::Config(format!(
+                    "audio VAE tensor {:?} has {} elements, expected {} (shape {:?})",
+                    entry.key,
+                    vals.len(),
+                    expected,
+                    entry.shape.as_slice()
+                )));
+            }
+        }
+
+        let get = |key: &str| -> Result<&[f32]> {
+            weights
+                .get(key)
+                .map(Vec::as_slice)
+                .ok_or_else(|| MinimaxH3Error::Config(format!("missing audio VAE tensor {key:?}")))
+        };
+
+        let load_wn_conv1d = |prefix: &str, cfg: Conv1dConfig| -> Result<Conv1d> {
+            let g = get(&format!("{prefix}.weight_g"))?;
+            let v = get(&format!("{prefix}.weight_v"))?;
+            let folded = fold_weight_norm_dim0(
+                g,
+                v,
+                cfg.out_channels,
+                (cfg.in_channels / cfg.groups) * cfg.kernel,
+            )?;
+            let bias = if cfg.bias {
+                Some(get(&format!("{prefix}.bias"))?)
+            } else {
+                None
+            };
+            build_f32_conv1d(prefix, cfg, &folded, bias)
+        };
+
+        let load_wn_conv_t1d =
+            |prefix: &str, cfg: ConvTranspose1dConfig| -> Result<ConvTranspose1d> {
+                let g = get(&format!("{prefix}.weight_g"))?;
+                let v = get(&format!("{prefix}.weight_v"))?;
+                let folded = fold_weight_norm_dim0(
+                    g,
+                    v,
+                    cfg.in_channels,
+                    (cfg.out_channels / cfg.groups) * cfg.kernel,
+                )?;
+                let bias = if cfg.bias {
+                    Some(get(&format!("{prefix}.bias"))?)
+                } else {
+                    None
+                };
+                build_f32_conv_transpose1d(prefix, cfg, &folded, bias)
+            };
+
+        // --- Build Encoder ---
+        let conv_in = load_wn_conv1d(
+            "encoder.block.0",
+            Conv1dConfig::new(1, config.encoder_dim, 7)
+                .with_padding(3)
+                .with_dtype(DType::F32),
+        )?;
+        let mut stages = Vec::with_capacity(config.encoder_rates.len());
+        let mut ch = config.encoder_dim;
+        for (stage_idx, &stride) in config.encoder_rates.iter().enumerate() {
+            let block_idx = stage_idx + 1;
+            let out_c = ch * 2;
+            let mut units = Vec::with_capacity(3);
+            for (res_idx, dilation) in [1usize, 3, 9].into_iter().enumerate() {
+                let base = format!("encoder.block.{block_idx}.block.{res_idx}.block");
+                let snake1 = ctx.from_host_f32(get(&format!("{base}.0.alpha"))?, [1, ch, 1])?;
+                let conv1 = load_wn_conv1d(
+                    &format!("{base}.1"),
+                    Conv1dConfig::new(ch, ch, 7)
+                        .with_dilation(dilation)
+                        .with_padding(3 * dilation)
+                        .with_dtype(DType::F32),
+                )?;
+                let snake2 = ctx.from_host_f32(get(&format!("{base}.2.alpha"))?, [1, ch, 1])?;
+                let conv2 = load_wn_conv1d(
+                    &format!("{base}.3"),
+                    Conv1dConfig::new(ch, ch, 1).with_dtype(DType::F32),
+                )?;
+                units.push(EncoderResidualUnit {
+                    snake1,
+                    conv1,
+                    snake2,
+                    conv2,
+                });
+            }
+            let res_units: [EncoderResidualUnit; 3] = units.try_into().map_err(|_| {
+                MinimaxH3Error::Config("expected 3 encoder residual units per stage".into())
+            })?;
+            let snake = ctx.from_host_f32(
+                get(&format!("encoder.block.{block_idx}.block.3.alpha"))?,
+                [1, ch, 1],
+            )?;
+            let down_conv = load_wn_conv1d(
+                &format!("encoder.block.{block_idx}.block.4"),
+                Conv1dConfig::new(ch, out_c, 2 * stride)
+                    .with_stride(stride)
+                    .with_padding(stride.div_ceil(2))
+                    .with_dtype(DType::F32),
+            )?;
+            stages.push(EncoderStage {
+                res_units,
+                snake,
+                down_conv,
+            });
+            ch = out_c;
+        }
+        let post_snake_idx = config.encoder_rates.len() + 1;
+        let post_conv_idx = config.encoder_rates.len() + 2;
+        let post_snake = ctx.from_host_f32(
+            get(&format!("encoder.block.{post_snake_idx}.alpha"))?,
+            [1, ch, 1],
+        )?;
+        let conv_out = load_wn_conv1d(
+            &format!("encoder.block.{post_conv_idx}"),
+            Conv1dConfig::new(ch, config.latent_dim, 3)
+                .with_padding(1)
+                .with_dtype(DType::F32),
+        )?;
+
+        // --- Build pre_block ---
+        let mut qkv_b = Vec::with_capacity(3 * config.latent_dim);
+        qkv_b.extend_from_slice(get("pre_block.attn.q_bias")?);
+        qkv_b.extend_from_slice(get("pre_block.attn.zero_k_bias")?);
+        qkv_b.extend_from_slice(get("pre_block.attn.v_bias")?);
+
+        let pre_block = AudioPreBlock {
+            in_dim: config.latent_dim,
+            out_dim: config.latent_channels,
+            num_heads: config.num_attention_heads,
+            mlp_hidden: config.latent_channels * config.mlp_ratio,
+            norm1_w: get("pre_block.norm1.weight")?.to_vec(),
+            norm1_b: get("pre_block.norm1.bias")?.to_vec(),
+            qkv_w: get("pre_block.attn.qkv.weight")?.to_vec(),
+            qkv_b,
+            attn_proj_w: get("pre_block.attn.proj.weight")?.to_vec(),
+            attn_proj_b: get("pre_block.attn.proj.bias")?.to_vec(),
+            proj_w: get("pre_block.proj.weight")?.to_vec(),
+            proj_b: get("pre_block.proj.bias")?.to_vec(),
+            norm3_w: get("pre_block.norm3.weight")?.to_vec(),
+            norm3_b: get("pre_block.norm3.bias")?.to_vec(),
+            norm2_w: get("pre_block.norm2.weight")?.to_vec(),
+            norm2_b: get("pre_block.norm2.bias")?.to_vec(),
+            mlp_norm_w: get("pre_block.mlp.norm.weight")?.to_vec(),
+            mlp_norm_b: get("pre_block.mlp.norm.bias")?.to_vec(),
+            mlp_w0_w: get("pre_block.mlp.w0.weight")?.to_vec(),
+            mlp_w0_b: get("pre_block.mlp.w0.bias")?.to_vec(),
+            mlp_w1_w: get("pre_block.mlp.w1.weight")?.to_vec(),
+            mlp_w1_b: get("pre_block.mlp.w1.bias")?.to_vec(),
+            mlp_w2_w: get("pre_block.mlp.w2.weight")?.to_vec(),
+            mlp_w2_b: get("pre_block.mlp.w2.bias")?.to_vec(),
+        };
+
+        let lc = config.latent_channels;
+        let ld = config.latent_dim;
+        let mean_proj = build_f32_conv1d(
+            "mean_proj",
+            Conv1dConfig::new(lc, lc, 1).with_dtype(DType::F32),
+            get("mean_proj.weight")?,
+            Some(get("mean_proj.bias")?),
+        )?;
+        let logs_proj = build_f32_conv1d(
+            "logs_proj",
+            Conv1dConfig::new(lc, lc, 1).with_dtype(DType::F32),
+            get("logs_proj.weight")?,
+            Some(get("logs_proj.bias")?),
+        )?;
+        let dec_in_proj = build_f32_conv1d(
+            "dec_in_proj",
+            Conv1dConfig::new(lc, ld, 1).with_dtype(DType::F32),
+            get("dec_in_proj.weight")?,
+            Some(get("dec_in_proj.bias")?),
+        )?;
+
+        let encoder = H3AudioEncoder {
+            hop_length: config.hop_length(),
+            conv_in,
+            stages,
+            post_snake,
+            conv_out,
+            pre_block,
+            mean_proj,
+            logs_proj,
+        };
+
+        // --- Build BigVGAN Decoder ---
+        let conv_pre = load_wn_conv1d(
+            "decoder.conv_pre",
+            Conv1dConfig::new(ld, config.decoder_dim, 7)
+                .with_padding(3)
+                .with_dtype(DType::F32),
+        )?;
+
+        let mut ups = Vec::with_capacity(config.decoder_rates.len());
+        let num_kernels = config.resblock_kernel_sizes.len();
+        let mut resblocks = Vec::with_capacity(config.decoder_rates.len() * num_kernels);
+        let act_r = config.activation_upsample_ratio;
+        let act_k = config.activation_kernel_size;
+
+        for (i, (&rate, &k_up)) in config
+            .decoder_rates
+            .iter()
+            .zip(config.decoder_kernel_sizes.iter())
+            .enumerate()
+        {
+            let in_c = config.decoder_dim >> i;
+            let out_c = config.decoder_dim >> (i + 1);
+            ups.push(load_wn_conv_t1d(
+                &format!("decoder.ups.{i}.0"),
+                ConvTranspose1dConfig::new(in_c, out_c, k_up)
+                    .with_stride(rate)
+                    .with_padding((k_up - rate) / 2)
+                    .with_dtype(DType::F32),
+            )?);
+
+            for j in 0..num_kernels {
+                let rb_idx = i * num_kernels + j;
+                let rk = config.resblock_kernel_sizes[j];
+                let dils = &config.resblock_dilation_sizes[j];
+                let mut convs1 = Vec::with_capacity(dils.len());
+                let mut convs2 = Vec::with_capacity(dils.len());
+                let mut acts1 = Vec::with_capacity(dils.len());
+                let mut acts2 = Vec::with_capacity(dils.len());
+
+                for (d_idx, &d) in dils.iter().enumerate() {
+                    convs1.push(load_wn_conv1d(
+                        &format!("decoder.resblocks.{rb_idx}.convs1.{d_idx}"),
+                        Conv1dConfig::new(out_c, out_c, rk)
+                            .with_dilation(d)
+                            .with_padding((rk * d - d) / 2)
+                            .with_dtype(DType::F32),
+                    )?);
+                    convs2.push(load_wn_conv1d(
+                        &format!("decoder.resblocks.{rb_idx}.convs2.{d_idx}"),
+                        Conv1dConfig::new(out_c, out_c, rk)
+                            .with_dilation(1)
+                            .with_padding((rk - 1) / 2)
+                            .with_dtype(DType::F32),
+                    )?);
+                    let a1_prefix = format!("decoder.resblocks.{rb_idx}.activations.{}", 2 * d_idx);
+                    acts1.push(Activation1dSnakeBeta::from_weights(
+                        Activation1dSpec {
+                            prefix: &a1_prefix,
+                            channels: out_c,
+                            ratio: act_r,
+                            kernel_size: act_k,
+                            alpha: get(&format!("{a1_prefix}.act.alpha"))?,
+                            beta: get(&format!("{a1_prefix}.act.beta"))?,
+                            up_filter: get(&format!("{a1_prefix}.upsample.filter"))?,
+                            down_filter: get(&format!("{a1_prefix}.downsample.lowpass.filter"))?,
+                        },
+                        ctx,
+                    )?);
+                    let a2_prefix =
+                        format!("decoder.resblocks.{rb_idx}.activations.{}", 2 * d_idx + 1);
+                    acts2.push(Activation1dSnakeBeta::from_weights(
+                        Activation1dSpec {
+                            prefix: &a2_prefix,
+                            channels: out_c,
+                            ratio: act_r,
+                            kernel_size: act_k,
+                            alpha: get(&format!("{a2_prefix}.act.alpha"))?,
+                            beta: get(&format!("{a2_prefix}.act.beta"))?,
+                            up_filter: get(&format!("{a2_prefix}.upsample.filter"))?,
+                            down_filter: get(&format!("{a2_prefix}.downsample.lowpass.filter"))?,
+                        },
+                        ctx,
+                    )?);
+                }
+                resblocks.push(AmpBlock1 {
+                    convs1,
+                    convs2,
+                    acts1,
+                    acts2,
+                });
+            }
+        }
+
+        let final_c = config.decoder_final_channels();
+        let activation_post = Activation1dSnakeBeta::from_weights(
+            Activation1dSpec {
+                prefix: "decoder.activation_post",
+                channels: final_c,
+                ratio: act_r,
+                kernel_size: act_k,
+                alpha: get("decoder.activation_post.act.alpha")?,
+                beta: get("decoder.activation_post.act.beta")?,
+                up_filter: get("decoder.activation_post.upsample.filter")?,
+                down_filter: get("decoder.activation_post.downsample.lowpass.filter")?,
+            },
+            ctx,
+        )?;
+        let conv_post = load_wn_conv1d(
+            "decoder.conv_post",
+            Conv1dConfig::new(final_c, 1, 7)
+                .with_padding(3)
+                .with_bias(false)
+                .with_dtype(DType::F32),
+        )?;
+
+        let decoder = H3AudioDecoder {
+            num_kernels,
+            dec_in_proj,
+            conv_pre,
+            ups,
+            resblocks,
+            activation_post,
+            conv_post,
+        };
+
+        Ok(Self {
+            config,
+            encoder,
+            decoder,
+        })
+    }
+
+    /// Construct a deterministic synthetic strict-FP32 `H3AudioVae` (with authentic Kaiser-sinc
+    /// filters and well-conditioned small weights) for offline unit tests and smoke checks.
+    pub fn synthetic(config: H3AudioVaeConfig, seed: u64, ctx: &StepCtx) -> Result<Self> {
+        let manifest = audio_vae_weight_manifest(&config)?;
+        let kaiser = kaiser_sinc_filter1d(
+            0.5 / (config.activation_upsample_ratio as f64),
+            0.6 / (config.activation_upsample_ratio as f64),
+            config.activation_kernel_size,
+        );
+        let mut weights = BTreeMap::new();
+        let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut next_small = || -> f32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let u = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+            (u - 0.5) * 0.1
+        };
+
+        for entry in &manifest.weights {
+            let numel = entry.shape.numel()?;
+            let vals = if entry.key.ends_with(".upsample.filter")
+                || entry.key.ends_with(".downsample.lowpass.filter")
+            {
+                kaiser.clone()
+            } else if entry.key.ends_with(".weight_g")
+                || entry.key.ends_with(".norm1.weight")
+                || entry.key.ends_with(".norm2.weight")
+                || entry.key.ends_with(".norm3.weight")
+                || entry.key.ends_with(".mlp.norm.weight")
+                || (entry.key.starts_with("encoder.") && entry.key.ends_with(".alpha"))
+            {
+                vec![1.0f32; numel]
+            } else if entry.key.ends_with(".zero_k_bias")
+                || entry.key.ends_with(".act.alpha")
+                || entry.key.ends_with(".act.beta")
+                || entry.key.ends_with(".bias")
+            {
+                vec![0.0f32; numel]
+            } else {
+                (0..numel).map(|_| next_small()).collect()
+            };
+            weights.insert(entry.key.clone(), vals);
+        }
+        Self::from_f32_weights(config, &weights, ctx)
+    }
+
+    /// Encode stereo 32 kHz FP32 PCM `[2, samples]` into normalized, channel-major packed
+    /// posterior-mean latents `[2 * N_aud, latent_channels]` (left rows `0..N_aud`, then right
+    /// rows `N_aud..2*N_aud`), NEVER sampling the posterior!
+    pub fn encode_stereo(&self, ctx: &StepCtx, stereo_pcm: &Tensor) -> Result<Tensor> {
+        enforce_cpu_execution(ctx, "H3AudioVae::encode_stereo")?;
+        enforce_strict_f32(stereo_pcm, "H3AudioVae::encode_stereo input")?;
+        if stereo_pcm.ndim() != 2 || stereo_pcm.dim(0)? != H3_AUDIO_CHANNELS as usize {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "encode_stereo expects 2D [2, samples], got {:?}",
+                stereo_pcm.shape()
+            )));
+        }
+        let samples = stereo_pcm.dim(1)?;
+        let mono_batch = stereo_pcm.contiguous(ctx)?.view([2, 1, samples])?;
+        let posterior = self.encoder.encode_mono(ctx, &mono_batch)?;
+        // Always posterior mean (`.mode()`, NEVER sampled).
+        let mean = posterior.mode();
+        let lc = self.config.latent_channels;
+        let n_aud = mean.dim(2)?;
+        let raw = ctx.to_host_f32(&mean.contiguous(ctx)?)?;
+
+        // Normalize per channel and pack channel-major: [2, lc, n_aud] -> [2 * n_aud, lc].
+        let mut packed = vec![0.0f32; 2 * n_aud * lc];
+        for ch in 0..2 {
+            for t in 0..n_aud {
+                let row = ch * n_aud + t;
+                for c in 0..lc {
+                    let z = raw[(ch * lc + c) * n_aud + t];
+                    packed[row * lc + c] =
+                        (z - self.config.latents_mean[c]) / self.config.latents_std[c];
+                }
+            }
+        }
+        scratch_from_f32(ctx, &packed, &[2 * n_aud, lc])
+    }
+
+    /// Decode channel-major packed normalized stereo latents `[2 * N_aud, latent_channels]` into
+    /// 32 kHz stereo FP32 PCM `[2, N_aud * hop_length]` clamped to `[-1.0, 1.0]`.
+    pub fn decode_stereo(&self, ctx: &StepCtx, packed_latents: &Tensor) -> Result<Tensor> {
+        enforce_cpu_execution(ctx, "H3AudioVae::decode_stereo")?;
+        enforce_strict_f32(packed_latents, "H3AudioVae::decode_stereo input")?;
+        let lc = self.config.latent_channels;
+        if packed_latents.ndim() != 2 || packed_latents.dim(1)? != lc {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "decode_stereo expects 2D [2 * N_aud, {lc}], got {:?}",
+                packed_latents.shape()
+            )));
+        }
+        let rows = packed_latents.dim(0)?;
+        if rows == 0 || !rows.is_multiple_of(H3_AUDIO_CHANNELS as usize) {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "decode_stereo row count ({rows}) must be a positive even integer"
+            )));
+        }
+        let n_aud = rows / 2;
+        let packed = ctx.to_host_f32(&packed_latents.contiguous(ctx)?)?;
+
+        // Unpack [2 * n_aud, lc] -> [2, lc, n_aud] and denormalize z * std + mean.
+        let mut denorm = vec![0.0f32; 2 * lc * n_aud];
+        for ch in 0..2 {
+            for t in 0..n_aud {
+                let row = ch * n_aud + t;
+                for c in 0..lc {
+                    let z = packed[row * lc + c];
+                    denorm[(ch * lc + c) * n_aud + t] =
+                        z * self.config.latents_std[c] + self.config.latents_mean[c];
+                }
+            }
+        }
+        let latents = scratch_from_f32(ctx, &denorm, &[2, lc, n_aud])?;
+        let decoded = self.decoder.decode_mono(ctx, &latents)?;
+        let out_samples = decoded.dim(2)?;
+        Ok(decoded.contiguous(ctx)?.view([2, out_samples])?)
+    }
+}
+
+/// Verify that [`H3AudioVaeConfig::canonical`] matches the exact 1,087 tensor keys and shapes
+/// expected by `AutoencoderKLMiniMaxH3Audio`.
+pub fn verify_audio_vae_manifest_against_keys(
+    config: &H3AudioVaeConfig,
+    expected_keys_and_shapes: &[(String, Vec<usize>)],
+) -> Result<()> {
+    let manifest = audio_vae_weight_manifest(config)?;
+    let actual: BTreeMap<String, Vec<usize>> = manifest
+        .weights
+        .iter()
+        .map(|w| (w.key.clone(), w.shape.as_slice().to_vec()))
+        .collect();
+    let expected: BTreeMap<String, Vec<usize>> = expected_keys_and_shapes.iter().cloned().collect();
+
+    let missing: Vec<&String> = expected.keys().filter(|k| !actual.contains_key(*k)).collect();
+    let extra: Vec<&String> = actual.keys().filter(|k| !expected.contains_key(*k)).collect();
+    let mut mismatched = Vec::new();
+    for (k, exp_shape) in &expected {
+        if let Some(act_shape) = actual.get(k)
+            && act_shape != exp_shape
+        {
+            mismatched.push(format!("{k}: actual={act_shape:?} expected={exp_shape:?}"));
+        }
+    }
+    if !missing.is_empty() || !extra.is_empty() || !mismatched.is_empty() {
+        return Err(MinimaxH3Error::Config(format!(
+            "Audio VAE manifest mismatch: missing={} ({:?}), extra={} ({:?}), shape_mismatch={} ({:?})",
+            missing.len(),
+            &missing[..missing.len().min(5)],
+            extra.len(),
+            &extra[..extra.len().min(5)],
+            mismatched.len(),
+            &mismatched[..mismatched.len().min(5)],
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::H3_AUDIO_HOP_LENGTH;
+    use std::path::PathBuf;
+
+    #[test]
+    fn canonical_audio_vae_manifest_matches_minimax_h3_json_1087_keys() {
+        let json_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tensorfs/families/minimax-h3.json");
+        let raw = std::fs::read_to_string(&json_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", json_path.display()));
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+        let keys_arr = parsed["components"]["audio_vae"]["keys"]
+            .as_array()
+            .expect("audio_vae.keys array");
+        assert_eq!(keys_arr.len(), H3_AUDIO_VAE_CANONICAL_TENSOR_COUNT);
+
+        let expected: Vec<(String, Vec<usize>)> = keys_arr
+            .iter()
+            .map(|entry| {
+                let pair = entry.as_array().expect("[key, shape]");
+                let key = pair[0].as_str().expect("key str").to_owned();
+                let shape: Vec<usize> = pair[1]
+                    .as_array()
+                    .expect("shape array")
+                    .iter()
+                    .map(|d| d.as_u64().expect("dim u64") as usize)
+                    .collect();
+                (key, shape)
+            })
+            .collect();
+
+        let cfg = H3AudioVaeConfig::canonical();
+        let manifest = H3AudioVae::manifest(&cfg).expect("canonical manifest");
+        assert_eq!(manifest.weights.len(), H3_AUDIO_VAE_CANONICAL_TENSOR_COUNT);
+        assert!(
+            manifest.weights.iter().all(|w| w.dtype == DType::F32),
+            "all 1,087 audio VAE weights must be declared DType::F32"
+        );
+        verify_audio_vae_manifest_against_keys(&cfg, &expected)
+            .expect("exact 1,087-key bijection with minimax-h3.json");
+    }
+
+    #[test]
+    fn strict_fp32_enforcement_refuses_bf16_and_f16_loudly() {
+        let ctx = StepCtx::new(4 * 1024 * 1024);
+        ctx.begin_step();
+        let cfg = H3AudioVaeConfig::tiny_hop800();
+        let vae = H3AudioVae::synthetic(cfg, 42, &ctx).expect("synthetic tiny audio VAE");
+
+        let bf16_pcm = ctx
+            .from_host_f32_as_bf16(&vec![0.0f32; 2 * 800], [2, 800])
+            .expect("bf16 tensor");
+        let err = vae
+            .encode_stereo(&ctx, &bf16_pcm)
+            .expect_err("BF16 input to encode_stereo must be refused");
+        assert!(
+            err.to_string().contains("DType::F32"),
+            "unexpected error: {err}"
+        );
+
+        let bf16_lat = ctx
+            .from_host_f32_as_bf16(&[0.0f32; 2 * 4], [2, 4])
+            .expect("bf16 latents");
+        let err = vae
+            .decode_stereo(&ctx, &bf16_lat)
+            .expect_err("BF16 input to decode_stereo must be refused");
+        assert!(
+            err.to_string().contains("DType::F32"),
+            "unexpected error: {err}"
+        );
+
+        let f16_t = Tensor::from_host_bytes(vec![0u8; 2 * 8], [2, 4], DType::Fp16).unwrap();
+        let err = enforce_strict_f32(&f16_t, "test_f16").expect_err("FP16 must be refused");
+        assert!(err.to_string().contains("DType::F32"));
+    }
+
+    #[test]
+    fn weight_norm_folding_dim0_is_exact() {
+        // 2 output channels, inner_stride = 3:
+        // ch 0: v = [3, 4, 0], ||v|| = 5, g = 10 -> w = [6, 8, 0]
+        // ch 1: v = [0, 0, 2], ||v|| = 2, g = -3 -> w = [0, 0, -3]
+        let g = [10.0f32, -3.0];
+        let v = [3.0f32, 4.0, 0.0, 0.0, 0.0, 2.0];
+        let folded = fold_weight_norm_dim0(&g, &v, 2, 3).expect("fold weight_norm");
+        let expected = [6.0f32, 8.0, 0.0, 0.0, 0.0, -3.0];
+        for (a, b) in folded.iter().zip(expected.iter()) {
+            assert!((a - b).abs() < 1e-6, "got {a}, expected {b}");
+        }
+    }
+
+    #[test]
+    fn kaiser_sinc_filter1d_matches_pytorch_alias_free_reference() {
+        // Exact reference from Diffusers `kaiser_sinc_filter1d(0.25, 0.3, 12)`.
+        let expected = [
+            0.002_028_96f32,
+            0.009_389_47,
+            -0.025_543_46,
+            -0.057_657_38,
+            0.128_572_58,
+            0.443_209_8,
+            0.443_209_8,
+            0.128_572_58,
+            -0.057_657_38,
+            -0.025_543_46,
+            0.009_389_47,
+            0.002_028_96,
+        ];
+        let actual = kaiser_sinc_filter1d(0.25, 0.3, 12);
+        assert_eq!(actual.len(), expected.len());
+        let sum: f32 = actual.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6, "filter sum {sum} != 1.0");
+        for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (a - e).abs() < 1e-6,
+                "kaiser_sinc tap {i}: got {a}, expected {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn tiny_hop800_audio_vae_encode_decode_roundtrip_and_clamping() {
+        let ctx = StepCtx::new(8 * 1024 * 1024);
+        ctx.begin_step();
+        let cfg = H3AudioVaeConfig::tiny_hop800();
+        assert_eq!(cfg.hop_length(), H3_AUDIO_HOP_LENGTH as usize);
+        let lc = cfg.latent_channels;
+        let vae = H3AudioVae::synthetic(cfg, 1337, &ctx).expect("build tiny hop=800 audio VAE");
+
+        // Stereo 2 ticks = 1,600 samples per channel (left = 440 Hz sine, right = 660 Hz cosine).
+        let n_ticks = 2usize;
+        let samples = n_ticks * (H3_AUDIO_HOP_LENGTH as usize);
+        let mut pcm = Vec::with_capacity(2 * samples);
+        for t in 0..samples {
+            let phase = 2.0 * std::f32::consts::PI * 440.0 * (t as f32) / 32_000.0;
+            pcm.push(0.5 * phase.sin());
+        }
+        for t in 0..samples {
+            let phase = 2.0 * std::f32::consts::PI * 660.0 * (t as f32) / 32_000.0;
+            pcm.push(0.5 * phase.cos());
+        }
+        let pcm_t = ctx.from_host_f32(&pcm, [2, samples]).expect("upload pcm");
+
+        // Encode: [2, 1600] -> [2 * 2, 4] = [4, 4]
+        let latents = vae.encode_stereo(&ctx, &pcm_t).expect("encode_stereo");
+        assert_eq!(latents.dtype(), DType::F32);
+        assert_eq!(latents.shape(), &[2 * n_ticks, lc]);
+        let lat_vals = ctx.to_host_f32(&latents).expect("download latents");
+        assert!(lat_vals.iter().all(|v| v.is_finite()));
+
+        // Determinism check: posterior mean (`.mode()`) must be bit-identical across calls.
+        let latents_2 = vae.encode_stereo(&ctx, &pcm_t).expect("encode_stereo 2");
+        assert_eq!(lat_vals, ctx.to_host_f32(&latents_2).unwrap());
+
+        // Decode: [4, 4] -> [2, 1600]
+        let decoded = vae.decode_stereo(&ctx, &latents).expect("decode_stereo");
+        assert_eq!(decoded.dtype(), DType::F32);
+        assert_eq!(decoded.shape(), &[2, samples]);
+        let dec_vals = ctx.to_host_f32(&decoded).expect("download decoded");
+        assert!(dec_vals.iter().all(|&v| v.is_finite() && (-1.0..=1.0).contains(&v)));
+
+        // Non-multiple-of-800 input is right-padded to ceil(samples / 800) ticks.
+        let short_pcm = ctx
+            .from_host_f32(&pcm[..2 * 850], [2, 850])
+            .expect("upload 850-sample stereo");
+        let short_lat = vae.encode_stereo(&ctx, &short_pcm).expect("encode 850");
+        assert_eq!(short_lat.shape(), &[2 * 2, lc]);
+    }
+
+    #[test]
+    fn config_validation_rejects_zero_mlp_ratio_even_kernel_and_zero_dilation() {
+        let mut bad_mlp = H3AudioVaeConfig::tiny_hop800();
+        bad_mlp.mlp_ratio = 0;
+        assert!(bad_mlp.validate().is_err());
+
+        let mut bad_even_k = H3AudioVaeConfig::tiny_hop800();
+        bad_even_k.resblock_kernel_sizes[0] = 4;
+        assert!(bad_even_k.validate().is_err());
+
+        let mut bad_zero_k = H3AudioVaeConfig::tiny_hop800();
+        bad_zero_k.resblock_kernel_sizes[0] = 0;
+        assert!(bad_zero_k.validate().is_err());
+
+        let mut bad_dil = H3AudioVaeConfig::tiny_hop800();
+        bad_dil.resblock_dilation_sizes[0] = vec![1, 0, 5];
+        assert!(bad_dil.validate().is_err());
+    }
+}
