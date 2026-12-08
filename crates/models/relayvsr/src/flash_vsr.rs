@@ -463,46 +463,50 @@ impl FlashVsr {
         let dtype = latent.dtype();
         let dim = self.config.dim;
 
-        let mut x = ctx.alloc([batch, tokens, dim], dtype)?;
-        self.shared.with_pinned(ctx, |shared| {
-            let encoded = shared.condition_encoder.forward(ctx, latent)?;
-            let typed = add_broadcast_token_bias(
-                ctx,
-                &encoded,
-                shared.condition_type_embedding.as_tensor(),
+        let cond_kv = ctx.scope_mut(|cond_ctx| {
+            let mut x = cond_ctx.alloc([batch, tokens, dim], dtype)?;
+            self.shared.with_pinned(cond_ctx, |shared| {
+                let encoded = shared.condition_encoder.forward(cond_ctx, latent)?;
+                let typed = add_broadcast_token_bias(
+                    cond_ctx,
+                    &encoded,
+                    shared.condition_type_embedding.as_tensor(),
+                )?;
+                nn::copy_into(cond_ctx, &typed, &mut x)
+            })?;
+
+            let rope = build_flash_rope_table(
+                cond_ctx,
+                self.config.rope_spans,
+                self.config.rope_theta,
+                h,
+                w,
+                &[0],
             )?;
-            nn::copy_into(ctx, &typed, &mut x)
-        })?;
+            let cond_windows = [self.config.cond_window];
+            let mut cond_kv: Vec<(Tensor, Tensor)> = Vec::with_capacity(self.config.depth);
 
-        let rope = build_flash_rope_table(
-            ctx,
-            self.config.rope_spans,
-            self.config.rope_theta,
-            h,
-            w,
-            &[0],
-        )?;
-        let cond_windows = [self.config.cond_window];
-        let mut cond_kv: Vec<(Tensor, Tensor)> = Vec::with_capacity(self.config.depth);
+            self.blocks.for_each(cond_ctx, None, |s, _idx, block| {
+                s.scope(|bs| {
+                    let h_norm = block.attention_norm.forward(bs, &x)?;
+                    let (mut q, mut k, v) = block.attention.project(bs, &h_norm, true)?;
+                    // Persist unrotated normalized (k, v) before applying RoPE.
+                    cond_kv.push((persist_tensor(bs, &k)?, persist_tensor(bs, &v)?));
 
-        self.blocks.for_each(ctx, None, |s, _idx, block| {
-            s.scope(|bs| {
-                let h_norm = block.attention_norm.forward(bs, &x)?;
-                let (mut q, mut k, v) = block.attention.project(bs, &h_norm, true)?;
-                // Persist unrotated normalized (k, v) before applying RoPE.
-                cond_kv.push((persist_tensor(bs, &k)?, persist_tensor(bs, &v)?));
+                    rope.apply_in_place(bs, &mut q, None)?;
+                    rope.apply_in_place(bs, &mut k, None)?;
+                    let y = local_attention(bs, &q, &k, &v, h, w, &cond_windows)?;
+                    let attn_out = block.attention.out_proj(bs, &y)?;
+                    nn::add_in_place(bs, &mut x, &attn_out)?;
 
-                rope.apply_in_place(bs, &mut q, None)?;
-                rope.apply_in_place(bs, &mut k, None)?;
-                let y = local_attention(bs, &q, &k, &v, h, w, &cond_windows)?;
-                let attn_out = block.attention.out_proj(bs, &y)?;
-                nn::add_in_place(bs, &mut x, &attn_out)?;
+                    let ff_in = block.feed_forward_norm.forward(bs, &x)?;
+                    let ff_out = block.feed_forward.forward(bs, &ff_in)?;
+                    nn::add_in_place(bs, &mut x, &ff_out)?;
+                    Ok(())
+                })
+            })?;
 
-                let ff_in = block.feed_forward_norm.forward(bs, &x)?;
-                let ff_out = block.feed_forward.forward(bs, &ff_in)?;
-                nn::add_in_place(bs, &mut x, &ff_out)?;
-                Ok(())
-            })
+            Ok(cond_kv)
         })?;
 
         Ok(FlashCondition {

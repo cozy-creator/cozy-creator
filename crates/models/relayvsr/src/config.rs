@@ -232,6 +232,12 @@ impl WanVsrConfig {
                 self.ring_keyframes, self.temporal_rope_training_frames
             )));
         }
+        if self.ring_keyframes > self.temporal_rope_training_frames {
+            return Err(Error::Config(format!(
+                "WanVsrConfig ring_keyframes ({}) must be <= temporal_rope_training_frames ({})",
+                self.ring_keyframes, self.temporal_rope_training_frames
+            )));
+        }
         if !self.fixed_timestep.is_finite() || self.fixed_timestep < 0.0 {
             return Err(Error::Config(format!(
                 "WanVsrConfig fixed_timestep {} must be finite and non-negative",
@@ -310,11 +316,26 @@ impl WanVsrConfig {
         let ffn_dim = ffn_w[0] as usize;
 
         let lq1 = shape_of("lq_proj.conv1.weight")?;
+        if lq1.len() != 4 {
+            return Err(Error::Config(format!(
+                "WanVSR lq_proj.conv1.weight expected 4D shape, got {lq1:?}"
+            )));
+        }
         let lq2 = shape_of("lq_proj.conv2.weight")?;
+        if lq2.len() != 4 {
+            return Err(Error::Config(format!(
+                "WanVSR lq_proj.conv2.weight expected 4D shape, got {lq2:?}"
+            )));
+        }
         let lq_proj_hidden_dim1 = lq1[0] as usize;
         let lq_proj_hidden_dim2 = lq2[0] as usize;
 
         let proj_out = shape_of("proj_out.weight")?;
+        if proj_out.len() != 2 {
+            return Err(Error::Config(format!(
+                "WanVSR proj_out.weight expected 2D shape, got {proj_out:?}"
+            )));
+        }
         let patch_prod = patch_size[0]
             .checked_mul(patch_size[1])
             .and_then(|v| v.checked_mul(patch_size[2]))
@@ -601,16 +622,26 @@ impl FlashVsrConfig {
                 .ok_or_else(|| Error::Weights(format!("FlashVSR component missing tensor {key:?}")))
         };
 
-        let c0 = shape_of("lr_encoder.layers.0.weight")?;
-        let c2 = shape_of("lr_encoder.layers.2.weight")?;
-        let c4 = shape_of("lr_encoder.layers.4.weight")?;
-        let c6 = shape_of("lr_encoder.layers.6.weight")?;
-        let cond_proj = shape_of("condition_encoder.projection.weight")?;
-        let key_w = shape_of("backbone.blocks.0.attention.key.weight")?;
-        let knorm = shape_of("backbone.blocks.0.attention.key_norm.weight")?;
-        let down_w = shape_of("backbone.blocks.0.feed_forward.down.weight")?;
-        let sp_w = shape_of("spatial_head.0.weight")?;
-        let res_w = shape_of("residual_projection.weight")?;
+        let expect_rank = |key: &str, rank: usize| -> Result<&[u64]> {
+            let sh = shape_of(key)?;
+            if sh.len() != rank {
+                return Err(Error::Config(format!(
+                    "FlashVSR {key} expected {rank}D shape, got {sh:?}"
+                )));
+            }
+            Ok(sh)
+        };
+
+        let c0 = expect_rank("lr_encoder.layers.0.weight", 4)?;
+        let c2 = expect_rank("lr_encoder.layers.2.weight", 4)?;
+        let c4 = expect_rank("lr_encoder.layers.4.weight", 4)?;
+        let c6 = expect_rank("lr_encoder.layers.6.weight", 4)?;
+        let cond_proj = expect_rank("condition_encoder.projection.weight", 4)?;
+        let key_w = expect_rank("backbone.blocks.0.attention.key.weight", 2)?;
+        let knorm = expect_rank("backbone.blocks.0.attention.key_norm.weight", 1)?;
+        let down_w = expect_rank("backbone.blocks.0.feed_forward.down.weight", 2)?;
+        let sp_w = expect_rank("spatial_head.0.weight", 2)?;
+        let res_w = expect_rank("residual_projection.weight", 2)?;
 
         let dim = c6[0] as usize;
         let head_dim = knorm[0] as usize;

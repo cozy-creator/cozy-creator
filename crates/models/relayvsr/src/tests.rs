@@ -514,8 +514,19 @@ fn tiny_wan_vsr_ring_flash_vsr_history_and_end_to_end_pipeline() {
     let lat_b = ctx
         .from_host_f32(&rng.next_gaussian_vec(cfg.flash.condition_channels * 4 * 4), [1, cfg.flash.condition_channels, 4, 4])
         .unwrap();
+    let scratch_before_cond = ctx.scratch().cursor();
     let cond_a = pipe.flash.condition(&mut ctx, &lat_a).unwrap();
+    assert_eq!(
+        ctx.scratch().cursor(),
+        scratch_before_cond,
+        "FlashVsr::condition must not leak outer scratch"
+    );
     let cond_b = pipe.flash.condition(&mut ctx, &lat_b).unwrap();
+    assert_eq!(
+        ctx.scratch().cursor(),
+        scratch_before_cond,
+        "repeated FlashVsr::condition calls must keep outer scratch bounded at zero delta"
+    );
     assert_eq!(cond_a.num_blocks(), cfg.flash.depth);
     assert_eq!((cond_a.height(), cond_a.width()), (4, 4));
 
@@ -592,13 +603,52 @@ fn tiny_wan_vsr_ring_flash_vsr_history_and_end_to_end_pipeline() {
             ctx.from_host_f32_as_bf16(&vals, [1, 3, 16, 16]).unwrap()
         })
         .collect();
+    let scratch_before_pipe = ctx.scratch().cursor();
     let (bf_out, bf_kf) = pipe_bf
         .upscale_padded_tensors(&mut ctx, &bf_frames, &opts)
         .unwrap();
+    assert_eq!(
+        ctx.scratch().cursor(),
+        scratch_before_pipe,
+        "RelayVsrPipeline::upscale_padded_tensors must leak zero outer scratch"
+    );
     assert_eq!(bf_out.len(), 3);
     assert_eq!(bf_kf, 2);
     assert_eq!(bf_out[0].dtype(), DType::Bf16);
     assert!(ctx.to_host_f32(&bf_out[0]).unwrap().iter().all(|v| v.is_finite()));
+
+    // 5. Mixed-dtype input casting: F32 padded frames into BF16 pipeline cleanly cast to BF16.
+    let (cast_out, cast_kf) = pipe_bf
+        .upscale_padded_tensors(&mut ctx, &padded_frames[..3], &opts)
+        .unwrap();
+    assert_eq!(cast_out.len(), 3);
+    assert_eq!(cast_kf, 2);
+    assert_eq!(cast_out[0].dtype(), DType::Bf16);
+    assert!(ctx.to_host_f32(&cast_out[0]).unwrap().iter().all(|v| v.is_finite()));
+
+    // 6. Streaming inline RGB8 upscale across 2 windows (zero outer scratch leak).
+    let rgb_inputs: Vec<RgbFrame> = (0..4)
+        .map(|i| RgbFrame::new(16, 16, vec![(i * 40) as u8; 16 * 16 * 3]).unwrap())
+        .collect();
+    let rgb_opts = UpscaleOptions {
+        resolution: Resolution::Hd1080p,
+        aspect_ratio: None,
+        window_size: 3,
+        seed: 7,
+    };
+    let scratch_before_rgb = ctx.scratch().cursor();
+    let rgb_res = pipe
+        .upscale_rgb_frames(&mut ctx, &rgb_inputs[..2], &rgb_opts)
+        .unwrap();
+    assert_eq!(
+        ctx.scratch().cursor(),
+        scratch_before_rgb,
+        "RelayVsrPipeline::upscale_rgb_frames must leak zero outer scratch"
+    );
+    assert_eq!(rgb_res.frames.len(), 2);
+    assert_eq!(rgb_res.keyframes_generated, 2);
+    assert!(rgb_res.warnings.is_empty());
+    assert_eq!((rgb_res.frames[0].width, rgb_res.frames[0].height), (1080, 1080));
 }
 
 #[test]
@@ -685,6 +735,11 @@ fn invalid_configs_windows_and_shapes_fail_loudly_with_error_config() {
 
     let mut bad_wan = WanVsrConfig::tiny_test();
     bad_wan.ring_keyframes = 0;
+    assert!(matches!(bad_wan.validate(), Err(Error::Config(_))));
+
+    let mut bad_wan = WanVsrConfig::tiny_test();
+    bad_wan.ring_keyframes = 9;
+    bad_wan.temporal_rope_training_frames = 8;
     assert!(matches!(bad_wan.validate(), Err(Error::Config(_))));
 
     // 2. FlashVsrConfig negative cases.
@@ -781,4 +836,88 @@ fn invalid_configs_windows_and_shapes_fail_loudly_with_error_config() {
         Err(Error::Config(_))
     ));
     assert!(matches!(KvRingCache::new(0), Err(Error::Config(_))));
+
+    // 6. Temporal RoPE underflow guard in WanVsr::keyframe (external oversized ring vs training_frames).
+    let mut short_rope_wan_cfg = WanVsrConfig::tiny_test();
+    short_rope_wan_cfg.ring_keyframes = 2;
+    short_rope_wan_cfg.temporal_rope_training_frames = 2;
+    let mut short_wan = WanVsr::load(
+        &WeightLoader::synthetic(QuantLane::Bf16, 3),
+        &short_rope_wan_cfg,
+    )
+    .unwrap();
+    let mut oversized_ring = KvRingCache::new(4).unwrap();
+    let ok_up = ctx.from_host_f32(&[0.0f32; 3 * 64 * 64], [1, 3, 64, 64]).unwrap();
+    let _ = short_wan
+        .keyframe(&mut ctx, &ok_up, &noise, &mut oversized_ring)
+        .unwrap();
+    let _ = short_wan
+        .keyframe(&mut ctx, &ok_up, &noise, &mut oversized_ring)
+        .unwrap();
+    // At f = 2, origin = 1, slots = [0, 1, 2] -> slot 0 < origin 1 must return Error::Config (no underflow panic).
+    assert!(matches!(
+        short_wan.keyframe(&mut ctx, &ok_up, &noise, &mut oversized_ring),
+        Err(Error::Config(_))
+    ));
+
+    // 7. RelayVsrPipeline unsupported dtype refusal (load + from_modules).
+    assert!(matches!(
+        RelayVsrPipeline::load(
+            &WeightLoader::synthetic(QuantLane::Bf16, 1),
+            &WeightLoader::synthetic(QuantLane::Bf16, 2),
+            &cfg,
+            DType::Fp16,
+        ),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        RelayVsrPipeline::from_modules(wan, flash, DType::Fp16),
+        Err(Error::Config(_))
+    ));
+
+    // 8. Malformed RgbFrame & malformed component tensor ranks return Error::Config (never panic).
+    let zero_rgb = RgbFrame {
+        width: 0,
+        height: 4,
+        rgb: Vec::new(),
+    };
+    assert!(matches!(
+        frame_rgb8_to_padded_tensor(&ctx, &zero_rgb, DType::F32),
+        Err(Error::Config(_))
+    ));
+    let truncated_rgb = RgbFrame {
+        width: 4,
+        height: 4,
+        rgb: vec![0u8; 5],
+    };
+    assert!(matches!(
+        frame_rgb8_to_padded_tensor(&ctx, &truncated_rgb, DType::F32),
+        Err(Error::Config(_))
+    ));
+
+    let mut bad_wan_shapes: BTreeMap<String, Vec<u64>> = WanVsrConfig::canonical()
+        .expected_tensors()
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.key, t.shape))
+        .collect();
+    bad_wan_shapes.insert("lq_proj.conv1.weight".into(), vec![]);
+    let bad_wan_comp = component_from_shapes("wan", "WanVSR", &bad_wan_shapes);
+    assert!(matches!(
+        WanVsrConfig::from_component(&bad_wan_comp),
+        Err(Error::Config(_))
+    ));
+
+    let mut bad_flash_shapes: BTreeMap<String, Vec<u64>> = FlashVsrConfig::canonical()
+        .expected_tensors()
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.key, t.shape))
+        .collect();
+    bad_flash_shapes.insert("backbone.blocks.0.attention.key_norm.weight".into(), vec![]);
+    let bad_flash_comp = component_from_shapes("flash", "FlashVSR", &bad_flash_shapes);
+    assert!(matches!(
+        FlashVsrConfig::from_component(&bad_flash_comp),
+        Err(Error::Config(_))
+    ));
 }

@@ -194,6 +194,21 @@ pub fn frame_rgb8_to_padded_tensor(
 ) -> Result<Tensor> {
     let w = frame.width;
     let h = frame.height;
+    if w == 0 || h == 0 {
+        return Err(Error::Config(format!(
+            "frame_rgb8_to_padded_tensor requires positive dimensions, got ({w}, {h})"
+        )));
+    }
+    let expected_rgb = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| Error::Config("frame_rgb8_to_padded_tensor rgb byte length overflow".into()))?;
+    if frame.rgb.len() != expected_rgb {
+        return Err(Error::Config(format!(
+            "frame_rgb8_to_padded_tensor rgb length {} != expected {expected_rgb} for {w}x{h}x3",
+            frame.rgb.len()
+        )));
+    }
     let pad_w = (FRAME_STRIDE - (w % FRAME_STRIDE)) % FRAME_STRIDE;
     let pad_h = (FRAME_STRIDE - (h % FRAME_STRIDE)) % FRAME_STRIDE;
     let out_w = w
@@ -256,8 +271,16 @@ pub fn bilinear_upsample_2d(
 
     let x_c = nn::contiguous(ctx, x)?;
     let vals = ctx.to_host_f32(&x_c)?;
-    let in_hw = in_h * in_w;
-    let out_hw = out_h * out_w;
+    let in_hw = in_h
+        .checked_mul(in_w)
+        .ok_or_else(|| Error::Config("bilinear_upsample_2d in_h * in_w overflow".into()))?;
+    let out_hw = out_h
+        .checked_mul(out_w)
+        .ok_or_else(|| Error::Config("bilinear_upsample_2d out_h * out_w overflow".into()))?;
+    let out_numel = b
+        .checked_mul(c)
+        .and_then(|v| v.checked_mul(out_hw))
+        .ok_or_else(|| Error::Config("bilinear_upsample_2d output numel overflow".into()))?;
 
     let build_axis = |in_len: usize, out_len: usize| -> Vec<(usize, usize, f32)> {
         let max_i = (in_len - 1) as f64;
@@ -275,7 +298,7 @@ pub fn bilinear_upsample_2d(
     let y_map = build_axis(in_h, out_h);
     let x_map = build_axis(in_w, out_w);
 
-    let mut out_vals = vec![0.0f32; b * c * out_hw];
+    let mut out_vals = vec![0.0f32; out_numel];
     for bi in 0..b {
         for ci in 0..c {
             let src_base = (bi * c + ci) * in_hw;
@@ -476,6 +499,15 @@ pub struct RelayVsrPipeline {
     pub dtype: DType,
 }
 
+fn validate_pipeline_dtype(dtype: DType) -> Result<()> {
+    if !matches!(dtype, DType::F32 | DType::Bf16) {
+        return Err(Error::Config(format!(
+            "RelayVsrPipeline only supports DType::F32 or DType::Bf16, got {dtype}"
+        )));
+    }
+    Ok(())
+}
+
 impl RelayVsrPipeline {
     /// Load both `WanVSR` (834 tensors) and `FlashVSR` (200 tensors) through `WeightLoader`s.
     pub fn load(
@@ -484,6 +516,7 @@ impl RelayVsrPipeline {
         config: &RelayVsrConfig,
         dtype: DType,
     ) -> Result<Self> {
+        validate_pipeline_dtype(dtype)?;
         config.validate()?;
         let wan = WanVsr::load(wan_loader, &config.wan)?;
         let flash = FlashVsr::load(flash_loader, &config.flash)?;
@@ -492,6 +525,7 @@ impl RelayVsrPipeline {
 
     /// Construct from already-loaded [`WanVsr`] and [`FlashVsr`] modules.
     pub fn from_modules(wan: WanVsr, flash: FlashVsr, dtype: DType) -> Result<Self> {
+        validate_pipeline_dtype(dtype)?;
         if wan.config.out_channels != flash.config.condition_channels {
             return Err(Error::Config(format!(
                 "RelayVsrPipeline mismatch: wan.out_channels ({}) != flash.condition_channels ({})",
@@ -533,7 +567,8 @@ impl RelayVsrPipeline {
         let noise_vals = rng.next_gaussian_vec(noise_numel);
 
         let latent = ctx.scope_mut(|s| {
-            let upsampled_4x = bilinear_upsample_2d(s, padded_frame, h4, w4)?;
+            let frame_cast = nn::to_dtype(s, padded_frame, self.dtype)?;
+            let upsampled_4x = bilinear_upsample_2d(s, &frame_cast, h4, w4)?;
             let noise = upload_f32_in_dtype(
                 s,
                 &noise_vals,
@@ -561,23 +596,59 @@ impl RelayVsrPipeline {
             return Ok((Vec::new(), 0));
         }
 
+        let mut outputs: Vec<Tensor> = Vec::with_capacity(frames.len());
+        let target_dtype = self.dtype;
+        let keyframes_generated = self.stream_windows(
+            ctx,
+            frames.len(),
+            options,
+            |s, idx| {
+                let cast = nn::to_dtype(s, &frames[idx], target_dtype)?;
+                persist_tensor(s, &cast)
+            },
+            |s, upscaled| {
+                outputs.push(persist_tensor(s, upscaled)?);
+                Ok(())
+            },
+        )?;
+        Ok((outputs, keyframes_generated))
+    }
+
+    /// Shared streaming window state machine: holds at most `O(window_size)` persistent padded LR
+    /// frames in flight, generates one `WanVSR` keyframe every `window_size - 1` frames, and
+    /// invokes `emit` inline on each decoded 4× frame inside a bounded scratch scope.
+    fn stream_windows<LoadFn, EmitFn>(
+        &mut self,
+        ctx: &mut StepCtx,
+        frame_count: usize,
+        options: &UpscaleOptions,
+        mut load_padded: LoadFn,
+        mut emit: EmitFn,
+    ) -> Result<usize>
+    where
+        LoadFn: FnMut(&StepCtx, usize) -> Result<Tensor>,
+        EmitFn: FnMut(&StepCtx, &Tensor) -> Result<()>,
+    {
+        if frame_count == 0 {
+            return Ok(0);
+        }
+
         let mut rng = DeterministicNoiseRng::new(options.seed);
         let mut ring = self.wan.new_ring()?;
-        let mut outputs: Vec<Tensor> = Vec::with_capacity(frames.len());
         let mut keyframes_generated = 0usize;
 
-        let mut start_frame = persist_tensor(ctx, &frames[0])?;
         ctx.check_cancelled()?;
+        let mut start_frame = ctx.scope(|s| load_padded(s, 0))?;
         let mut start_cond = self.make_keyframe_condition(ctx, &start_frame, &mut ring, &mut rng)?;
         keyframes_generated += 1;
 
-        let mut pending: Vec<Tensor> = Vec::new();
-        let mut is_first_window = true;
         let stride = options.window_size - 1;
+        let mut pending: Vec<Tensor> = Vec::with_capacity(stride);
+        let mut is_first_window = true;
 
-        for frame in &frames[1..] {
+        for idx in 1..frame_count {
             ctx.check_cancelled()?;
-            pending.push(persist_tensor(ctx, frame)?);
+            pending.push(ctx.scope(|s| load_padded(s, idx))?);
             if pending.len() == stride {
                 let end_cond = self.make_keyframe_condition(
                     ctx,
@@ -586,14 +657,14 @@ impl RelayVsrPipeline {
                     &mut rng,
                 )?;
                 keyframes_generated += 1;
-                self.decode_window(
+                self.decode_window_inline(
                     ctx,
                     &start_frame,
                     &pending,
                     &start_cond,
                     &end_cond,
                     is_first_window,
-                    &mut outputs,
+                    &mut emit,
                 )?;
                 is_first_window = false;
                 start_frame = pending.pop().expect("non-empty pending");
@@ -609,22 +680,22 @@ impl RelayVsrPipeline {
             } else {
                 start_cond.clone()
             };
-            self.decode_window(
+            self.decode_window_inline(
                 ctx,
                 &start_frame,
                 &pending,
                 &start_cond,
                 &end_cond,
                 is_first_window,
-                &mut outputs,
+                &mut emit,
             )?;
         }
 
-        Ok((outputs, keyframes_generated))
+        Ok(keyframes_generated)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn decode_window(
+    fn decode_window_inline<EmitFn>(
         &mut self,
         ctx: &mut StepCtx,
         start_frame: &Tensor,
@@ -632,8 +703,11 @@ impl RelayVsrPipeline {
         start_cond: &FlashCondition,
         end_cond: &FlashCondition,
         is_first_window: bool,
-        outputs: &mut Vec<Tensor>,
-    ) -> Result<()> {
+        emit: &mut EmitFn,
+    ) -> Result<()>
+    where
+        EmitFn: FnMut(&StepCtx, &Tensor) -> Result<()>,
+    {
         let mut history = FlashHistory::empty();
         let total_in_window = 1 + pending.len();
         for offset in 0..total_in_window {
@@ -643,25 +717,21 @@ impl RelayVsrPipeline {
             } else {
                 &pending[offset - 1]
             };
-            let (upscaled, next_history) = ctx.scope_mut(|s| {
+            let next_history = ctx.scope_mut(|s| {
                 let (up, hist) = self.flash.decode(s, frame, start_cond, end_cond, &history)?;
-                let up_persist = if offset == 0 && !is_first_window {
-                    None
-                } else {
-                    Some(persist_tensor(s, &up)?)
-                };
-                Ok((up_persist, hist))
+                if !(offset == 0 && !is_first_window) {
+                    emit(s, &up)?;
+                }
+                Ok(hist)
             })?;
             history = next_history;
-            if let Some(up) = upscaled {
-                outputs.push(up);
-            }
         }
         Ok(())
     }
 
     /// End-to-end RGB8 streaming video super-resolution (`1080p` / `1440p` / `2160p`), matching
-    /// `relayvsr::__init__::upscale` (including resolution bypass warning when already large enough).
+    /// `relayvsr::__init__::upscale` (including resolution bypass warning when already large enough)
+    /// while finishing each frame inline per window so persistent device memory stays `O(window_size)`.
     pub fn upscale_rgb_frames(
         &mut self,
         ctx: &mut StepCtx,
@@ -678,11 +748,26 @@ impl RelayVsrPipeline {
         }
         let src_w = frames[0].width;
         let src_h = frames[0].height;
+        if src_w == 0 || src_h == 0 {
+            return Err(Error::Config(format!(
+                "upscale_rgb_frames requires positive frame dimensions, got ({src_w}, {src_h})"
+            )));
+        }
+        let expected_rgb = src_w
+            .checked_mul(src_h)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| Error::Config("upscale_rgb_frames rgb byte length overflow".into()))?;
         for (idx, f) in frames.iter().enumerate() {
             if f.width != src_w || f.height != src_h {
                 return Err(Error::Config(format!(
                     "upscale_rgb_frames frame {idx} size ({}, {}) != first frame ({src_w}, {src_h})",
                     f.width, f.height
+                )));
+            }
+            if f.rgb.len() != expected_rgb {
+                return Err(Error::Config(format!(
+                    "upscale_rgb_frames frame {idx} rgb length {} != expected {expected_rgb}",
+                    f.rgb.len()
                 )));
             }
         }
@@ -699,23 +784,22 @@ impl RelayVsrPipeline {
             });
         }
 
-        let mut padded_tensors: Vec<Tensor> = Vec::with_capacity(frames.len());
-        for frame in frames {
-            let t = ctx.scope(|s| {
-                let padded = frame_rgb8_to_padded_tensor(s, frame, self.dtype)?;
+        let mut finished: Vec<RgbFrame> = Vec::with_capacity(frames.len());
+        let target_dtype = self.dtype;
+        let keyframes_generated = self.stream_windows(
+            ctx,
+            frames.len(),
+            options,
+            |s, idx| {
+                let padded = frame_rgb8_to_padded_tensor(s, &frames[idx], target_dtype)?;
                 persist_tensor(s, &padded)
-            })?;
-            padded_tensors.push(t);
-        }
-
-        let (upscaled_4x, keyframes_generated) =
-            self.upscale_padded_tensors(ctx, &padded_tensors, options)?;
-
-        let mut finished: Vec<RgbFrame> = Vec::with_capacity(upscaled_4x.len());
-        for up in &upscaled_4x {
-            let rgb = ctx.scope(|s| finish_frame_to_rgb8(s, up, src_w, src_h, fitted, canvas))?;
-            finished.push(rgb);
-        }
+            },
+            |s, upscaled_4x| {
+                let rgb = finish_frame_to_rgb8(s, upscaled_4x, src_w, src_h, fitted, canvas)?;
+                finished.push(rgb);
+                Ok(())
+            },
+        )?;
 
         Ok(UpscaleResult {
             frames: finished,

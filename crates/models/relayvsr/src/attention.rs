@@ -353,6 +353,19 @@ fn truncated_axis_groups(len: usize, run_wins: &[usize]) -> Vec<TruncatedAxisGro
     groups
 }
 
+/// Expand grouped-query K/V heads `[B, S, hk, D]` -> `[B, S, hq, D]` using pure
+/// `strassen::v1::nn` device ops so CPU and CUDA execute identical unmasked MHA SDPA.
+fn expand_gqa_kv(ctx: &StepCtx, kv: &Tensor, hq: usize, hk: usize) -> Result<Tensor> {
+    if hq == hk {
+        return Ok(kv.clone());
+    }
+    let group = hq / hk;
+    let (b, seq, d) = (kv.dim(0)?, kv.dim(1)?, kv.dim(3)?);
+    let kv_5d = nn::contiguous(ctx, kv)?.view([b, seq, hk, 1, d])?;
+    let reps: Vec<&Tensor> = vec![&kv_5d; group];
+    nn::cat(ctx, &reps, 3)?.view([b, seq, hq, d])
+}
+
 /// Exact half-open truncated 2D grouped-query local attention (`FlashVSR`).
 ///
 /// - `q`: `[B, height * width, hq, head_dim]`
@@ -439,18 +452,40 @@ pub fn local_attention(
         )));
     }
 
-    let attn = Attention::gqa(hq, hk, head_dim)?;
+    if !hq.is_multiple_of(hk) {
+        return Err(Error::Config(format!(
+            "local_attention heads {hq} must be divisible by kv_heads {hk}"
+        )));
+    }
+
+    let attn = Attention::new(hq, head_dim);
     let runs = coalesce_plane_runs(windows);
 
     // Fast path: every query sees the full spatial extent of every plane.
     if runs.iter().all(|r| r.wh / 2 >= height && r.ww / 2 >= width) {
-        return attn.forward(
-            ctx,
-            q,
-            k,
-            v,
-            AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
-        );
+        if hq == hk {
+            return attn.forward(
+                ctx,
+                q,
+                k,
+                v,
+                AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+            );
+        }
+        return ctx
+            .scoped_out([batch, hw, hq, head_dim], q.dtype(), |s, out| {
+                let k_exp = expand_gqa_kv(s, k, hq, hk)?;
+                let v_exp = expand_gqa_kv(s, v, hq, hk)?;
+                attn.forward_into(
+                    s,
+                    q,
+                    &k_exp,
+                    &v_exp,
+                    AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+                    out,
+                )
+            })
+            .map(|t| t.with_layout(Layout::Bshd));
     }
 
     let run_wh: Vec<usize> = runs.iter().map(|r| r.wh).collect();
@@ -540,11 +575,13 @@ pub fn local_attention(
                                 )
                             };
 
+                            let k_exp = expand_gqa_kv(tile_scope, &k_box, hq, hk)?;
+                            let v_exp = expand_gqa_kv(tile_scope, &v_box, hq, hk)?;
                             let y_flat = attn.forward(
                                 tile_scope,
                                 &q_box,
-                                &k_box,
-                                &v_box,
+                                &k_exp,
+                                &v_exp,
                                 AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
                             )?;
                             let y_5d = y_flat.view([batch, yg.q_len, xg.q_len, hq, head_dim])?;

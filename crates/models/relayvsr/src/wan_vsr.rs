@@ -563,8 +563,24 @@ impl WanVsr {
         let f = ring.count();
         let slots = ring.slots();
         let origin = f.saturating_sub(self.config.temporal_rope_training_frames.saturating_sub(1));
-        let q_frames = [f - origin];
-        let k_frames: Vec<usize> = slots.iter().map(|&s| s - origin).collect();
+        let q_rel = f.checked_sub(origin).ok_or_else(|| {
+            Error::Config(format!(
+                "WanVsr::keyframe temporal RoPE underflow: frame={f} < origin={origin}"
+            ))
+        })?;
+        let q_frames = [q_rel];
+        let k_frames: Vec<usize> = slots
+            .iter()
+            .map(|&s| {
+                s.checked_sub(origin).ok_or_else(|| {
+                    Error::Config(format!(
+                        "WanVsr::keyframe temporal RoPE underflow: slot={s} < origin={origin} (ring.context={}, temporal_rope_training_frames={})",
+                        ring.context(),
+                        self.config.temporal_rope_training_frames
+                    ))
+                })
+            })
+            .collect::<Result<Vec<usize>>>()?;
         let q_rope = build_wan_rope_table(ctx, self.config.rope_spans, ph, pw, &q_frames)?;
         let k_rope = build_wan_rope_table(ctx, self.config.rope_spans, ph, pw, &k_frames)?;
 
