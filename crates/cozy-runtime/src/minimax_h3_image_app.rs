@@ -1,0 +1,765 @@
+//! Real prompt-conditioned `minimax-h3-image` handler (`xs-238` Tier 1).
+//!
+//! Wires `cozy-runtime`'s `ModelFamily::MinimaxH3Image` execution to:
+//! - Live `cozy-llama` IPC Qwen3-VL layer-50 (`l_out-49`) multimodal hidden-state extraction via
+//!   [`crate::llm_client`] (supporting up to 16 reference pictures) or precomputed `.safetensors`
+//!   override (refusing silent fallback!).
+//! - [`minimax_h3::MinimaxH3ImagePipeline`] (6-step PDD flow-matching DiT with 6 FP32 output heads
+//!   `pdd_proj_out.{0..5}`, no CFG, exact FP64 `[text | ref_pic_0..k | target_image]` packing,
+//!   exact Diffusers single-stream RNG draw order).
+//! - Shared 4-for-1 [`minimax_h3::H3ImageVaeBridge`] (`H3VaeEncoder` + `H3ViTDecoder(Image2d)`) +
+//!   PNG / lossless WebP output encoding.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use minimax_h3::image_h3::{
+    H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_GRID, H3_IMAGE_MAX_PICTURES, H3_IMAGE_MAX_SIDE,
+    H3_IMAGE_MIN_SIDE, H3_IMAGE_STEPS, H3_IMAGE_VAE_SHORT_EDGES, H3_IMAGE_VISION_SHORT_EDGES,
+    H3ImageVaeBridge, MinimaxH3ImageConfig, MinimaxH3ImagePipeline, bound_short_edge,
+    build_h3_image_packed_layout, draw_h3_image_rng, pack_h3_image_latents, reference_latent_grid,
+    unpatchify_h3_image_rows,
+};
+use minimax_h3::ref2va::DeterministicNormalRng;
+use serde_json::Value;
+use strassen::adapter::{AttentionPolicy, QuantPolicy};
+use strassen::ctx::StepCtx;
+use strassen::{Error, Result};
+
+use crate::llm_client::{
+    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage,
+    resolve_minimax_h3_image_hidden_states_cached,
+};
+use crate::media_io::{
+    ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
+};
+use crate::minimax_h3_app::resize_rgb8;
+use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+
+#[cfg(feature = "cuda")]
+use minimax_h3::image_h3::MinimaxH3ImageWeights;
+#[cfg(feature = "cuda")]
+use minimax_h3::video_vae::decoder::{H3ViTDecoder, H3ViTDecoderConfig};
+#[cfg(feature = "cuda")]
+use minimax_h3::video_vae::encoder::{H3VaeEncoder, H3VaeEncoderConfig};
+#[cfg(feature = "cuda")]
+use strassen::engine::{Engine, EngineConfig};
+#[cfg(feature = "cuda")]
+use strassen::v1::weights::WeightLoader;
+#[cfg(feature = "cuda")]
+use tensorfs::store::Checkpoint;
+
+/// Validated `minimax-h3-image` request parsed during `PrepareRequest` / `Invoke`.
+#[derive(Debug, Clone)]
+pub struct MinimaxH3ImageRequest {
+    pub prompt: String,
+    pub width: u32,
+    pub height: u32,
+    pub megapixels: f64,
+    pub aspect_ratio: Option<String>,
+    pub references: Vec<ImageInputSource>,
+    pub seed: u64,
+    pub num_images: u32,
+    pub output_format: ImageFormat,
+    pub hidden_states_path: Option<PathBuf>,
+}
+
+impl MinimaxH3ImageRequest {
+    /// Parse and validate a `minimax-h3-image` request payload.
+    pub fn from_payload(
+        payload: &Value,
+        _entrypoint: &str,
+        inputs_map: &BTreeMap<String, PathBuf>,
+    ) -> std::result::Result<Self, String> {
+        let empty = serde_json::Map::new();
+        let obj = match payload {
+            Value::Object(m) => m,
+            Value::Null => &empty,
+            _ => return Err("minimax-h3-image request payload must be a JSON object".into()),
+        };
+        let canonical = MinimaxH3ImageConfig::canonical();
+
+        let prompt = match obj.get("prompt") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return Err("`prompt` must be a string".into()),
+        };
+
+        let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
+            None => H3_IMAGE_DEFAULT_MEGAPIXELS,
+            Some(v) => {
+                let mp = v
+                    .as_f64()
+                    .ok_or_else(|| "`megapixels` must be a number in [4.0, 20.0]".to_owned())?;
+                if !mp.is_finite()
+                    || mp < canonical.min_megapixels
+                    || mp > canonical.max_megapixels
+                {
+                    return Err(format!(
+                        "minimax-h3-image `megapixels` ({mp}) must be in [{}..={}]",
+                        canonical.min_megapixels, canonical.max_megapixels
+                    ));
+                }
+                mp
+            }
+        };
+
+        let aspect_ratio = match obj.get("aspect_ratio") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+            Some(Value::String(_)) => None,
+            Some(_) => return Err("`aspect_ratio` must be a string like \"16:9\"".into()),
+        };
+
+        let (width, height) = match (
+            obj.get("width").filter(|v| !v.is_null()),
+            obj.get("height").filter(|v| !v.is_null()),
+        ) {
+            (Some(wv), Some(hv)) => {
+                let w = wv
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| "`width` must be a positive integer".to_owned())?;
+                let h = hv
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| "`height` must be a positive integer".to_owned())?;
+                if !(H3_IMAGE_MIN_SIDE..=H3_IMAGE_MAX_SIDE).contains(&w)
+                    || !(H3_IMAGE_MIN_SIDE..=H3_IMAGE_MAX_SIDE).contains(&h)
+                {
+                    return Err(format!(
+                        "minimax-h3-image dimensions ({w}x{h}) must be within {H3_IMAGE_MIN_SIDE}..={H3_IMAGE_MAX_SIDE}"
+                    ));
+                }
+                if !w.is_multiple_of(H3_IMAGE_GRID) || !h.is_multiple_of(H3_IMAGE_GRID) {
+                    return Err(format!(
+                        "minimax-h3-image dimensions ({w}x{h}) must be multiples of {H3_IMAGE_GRID}"
+                    ));
+                }
+                (w, h)
+            }
+            (None, None) => {
+                let (aw, ah) = match aspect_ratio.as_deref() {
+                    Some(ar) => parse_aspect_pair(ar)?,
+                    None => (1.0, 1.0),
+                };
+                canonical
+                    .snap_canvas(aw, ah, megapixels)
+                    .map_err(|e| e.to_string())?
+            }
+            _ => {
+                return Err(
+                    "minimax-h3-image requires either both `width` and `height`, or neither (`aspect_ratio`/`megapixels`)"
+                        .into(),
+                );
+            }
+        };
+
+        let mut references = Vec::new();
+        if let Some(arr_val) = obj
+            .get("pictures")
+            .or_else(|| obj.get("references"))
+            .or_else(|| obj.get("reference_images"))
+            .filter(|v| !v.is_null())
+        {
+            let arr = arr_val
+                .as_array()
+                .ok_or_else(|| "`pictures`/`references` must be a JSON array".to_owned())?;
+            if arr.len() > H3_IMAGE_MAX_PICTURES {
+                return Err(format!(
+                    "minimax-h3-image accepts at most {H3_IMAGE_MAX_PICTURES} reference pictures (got {})",
+                    arr.len()
+                ));
+            }
+            for (i, item) in arr.iter().enumerate() {
+                references.push(ImageInputSource::from_json(
+                    item,
+                    inputs_map,
+                    &format!("pictures[{i}]"),
+                )?);
+            }
+        } else if let Some(single) = obj.get("image").filter(|v| !v.is_null()) {
+            references.push(ImageInputSource::from_json(single, inputs_map, "image")?);
+        }
+
+        let seed = match obj.get("seed").filter(|v| !v.is_null()) {
+            None => 42u64,
+            Some(v) => v
+                .as_u64()
+                .or_else(|| v.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
+                .ok_or_else(|| "`seed` must be a non-negative integer".to_owned())?,
+        };
+
+        let num_images = match obj
+            .get("num_images")
+            .or_else(|| obj.get("batch_size"))
+            .filter(|v| !v.is_null())
+        {
+            None => 1u32,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| (1..=16).contains(&n))
+                .ok_or_else(|| "`num_images` must be in 1..=16".to_owned())?,
+        };
+
+        let output_format = match obj.get("output_format").and_then(Value::as_str) {
+            Some(s) => ImageFormat::parse(s)?,
+            None => ImageFormat::Png,
+        };
+
+        let hidden_states_path = obj
+            .get("hidden_states_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        Ok(Self {
+            prompt,
+            width,
+            height,
+            megapixels,
+            aspect_ratio,
+            references,
+            seed,
+            num_images,
+            output_format,
+            hidden_states_path,
+        })
+    }
+
+    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+        for r in &mut self.references {
+            r.resolve_inputs(inputs_map);
+        }
+    }
+
+    pub(crate) fn to_generation_params(&self) -> GenerationParams {
+        GenerationParams {
+            prompt: self.prompt.clone(),
+            negative_prompt: String::new(),
+            width: self.width,
+            height: self.height,
+            steps: H3_IMAGE_STEPS,
+            guidance_scale: 1.0,
+            seed: self.seed,
+            num_images: self.num_images,
+            turbo: true,
+            aspect_ratio: self.aspect_ratio.clone(),
+        }
+    }
+
+    pub fn summary_features(&self) -> BTreeMap<String, Value> {
+        let mut f = BTreeMap::new();
+        f.insert("width".into(), Value::from(self.width));
+        f.insert("height".into(), Value::from(self.height));
+        f.insert("steps".into(), Value::from(H3_IMAGE_STEPS));
+        f.insert("megapixels".into(), Value::from(self.megapixels));
+        f.insert("seed".into(), Value::from(self.seed));
+        f.insert("num_images".into(), Value::from(self.num_images));
+        f.insert("reference_count".into(), Value::from(self.references.len()));
+        f.insert("output_format".into(), Value::from(self.output_format.as_str()));
+        if let Some(ref ar) = self.aspect_ratio {
+            f.insert("aspect_ratio".into(), Value::from(ar.as_str()));
+        }
+        f
+    }
+}
+
+fn parse_aspect_pair(raw: &str) -> std::result::Result<(f64, f64), String> {
+    let Some((ws, hs)) = raw.split_once(':') else {
+        return Err(format!("invalid `aspect_ratio` {raw:?}; expected `W:H`"));
+    };
+    let w: f64 = ws
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid `aspect_ratio` width in {raw:?}"))?;
+    let h: f64 = hs
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid `aspect_ratio` height in {raw:?}"))?;
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return Err(format!(
+            "`aspect_ratio` {raw:?} components must be finite and positive"
+        ));
+    }
+    Ok((w, h))
+}
+
+/// Fetch and validate real `minimax-h3-image` Qwen3-VL layer-50 (`l_out-49`) embeddings via
+/// `cozy-llama` IPC or precomputed `.safetensors` override (refusing silent fallback!).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_minimax_h3_image_conditioning_cached(
+    prompt: &str,
+    ref_images_rgb: &[(u32, u32, Vec<u8>)],
+    expected_hidden_dim: usize,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+) -> Result<ExtractedHiddenStates> {
+    let mut llm_refs = Vec::with_capacity(ref_images_rgb.len());
+    for (w, h, rgb) in ref_images_rgb {
+        let (vw, vh) = bound_short_edge(*w, *h, H3_IMAGE_VISION_SHORT_EDGES)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        let resized = resize_rgb8(rgb, *w, *h, vw, vh);
+        llm_refs.push(LlmRefMedia::Image(LlmRgbImage::new(vw, vh, resized)?));
+    }
+    let hs = resolve_minimax_h3_image_hidden_states_cached(
+        llm_cfg,
+        llm_cache,
+        precomputed_override,
+        prompt,
+        llm_refs,
+        expected_hidden_dim,
+    )?;
+    if hs.hidden_dim != expected_hidden_dim {
+        return Err(Error::Config(format!(
+            "minimax-h3-image Qwen3-VL hidden_dim ({}) != expected ({expected_hidden_dim})",
+            hs.hidden_dim
+        )));
+    }
+    Ok(hs)
+}
+
+/// Execute `minimax-h3-image` end-to-end against pre-built [`MinimaxH3ImagePipeline`] and
+/// [`H3ImageVaeBridge`] (works identically on both CPU and CUDA engines!).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
+    request_id: &str,
+    req: &MinimaxH3ImageRequest,
+    pipeline: &mut MinimaxH3ImagePipeline,
+    vae_bridge: &mut H3ImageVaeBridge,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<(Vec<GeneratedImage>, bool, u64)> {
+    let cfg = pipeline.config().clone();
+    let ratio = vae_bridge.encoder.config.spatial_compression_ratio() as u32;
+    let target_lat_h = req.height / ratio;
+    let target_lat_w = req.width / ratio;
+    if target_lat_h == 0 || target_lat_w == 0 || !target_lat_h.is_multiple_of(2) || !target_lat_w.is_multiple_of(2) {
+        return Err(Error::Config(format!(
+            "minimax-h3-image target latent grid ({target_lat_h}x{target_lat_w}) must be positive and even"
+        )));
+    }
+
+    // 1. Decode reference pictures and bound for VAE / Vision encoders.
+    let mut ref_decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
+    let mut ref_vae_resized: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
+    let mut ref_raw_grids: Vec<(u32, u32)> = Vec::with_capacity(req.references.len());
+    for src in &req.references {
+        let (w, h, rgb) = src.decode_rgb()?;
+        let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VAE_SHORT_EDGES)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        let vae_rgb = resize_rgb8(&rgb, w, h, vw, vh);
+        let grid = reference_latent_grid(vw, vh).map_err(|e| Error::Config(e.to_string()))?;
+        ref_raw_grids.push(grid);
+        ref_vae_resized.push((vw, vh, vae_rgb));
+        ref_decoded.push((w, h, rgb));
+    }
+
+    // 2. Extract real Qwen3-VL layer-50 conditioning via `cozy-llama` or precomputed override.
+    let text_hs = prepare_minimax_h3_image_conditioning_cached(
+        &req.prompt,
+        &ref_decoded,
+        cfg.dit.text_dim as usize,
+        llm_cfg,
+        llm_cache,
+        req.hidden_states_path.as_deref(),
+    )?;
+
+    let engine = Arc::clone(pipeline.engine());
+    let mut vae_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
+
+    let num_images = req.num_images.max(1);
+    let total_steps_all = (H3_IMAGE_STEPS as u64) * u64::from(num_images);
+    let mut images = Vec::with_capacity(num_images as usize);
+    let mut peak_vram_bytes = 0u64;
+
+    for img_idx in 0..num_images {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok((Vec::new(), true, peak_vram_bytes));
+        }
+        let img_seed = req.seed.wrapping_add(u64::from(img_idx));
+        let mut rng = DeterministicNormalRng::new(img_seed);
+        let draws = draw_h3_image_rng(&mut rng, &ref_raw_grids, target_lat_h, target_lat_w)
+            .map_err(|e| Error::Config(e.to_string()))?;
+
+        // 3. Encode each reference picture with exact Diffusers posterior noise.
+        let mut ref_latents_owned: Vec<(u32, u32, Vec<f32>)> =
+            Vec::with_capacity(ref_vae_resized.len());
+        let mut ref_even_grids: Vec<(u32, u32)> = Vec::with_capacity(ref_vae_resized.len());
+        for (idx, (vw, vh, vae_rgb)) in ref_vae_resized.iter().enumerate() {
+            let lat_t = vae_bridge
+                .encode_reference_rgb8(
+                    &vae_ctx,
+                    vae_rgb,
+                    *vw as usize,
+                    *vh as usize,
+                    &draws.posterior_noise[idx].2,
+                    true,
+                )
+                .map_err(|e| Error::Kernel(format!("minimax-h3-image ref VAE encode: {e}")))?;
+            let lh = lat_t.dim(2)? as u32;
+            let lw = lat_t.dim(3)? as u32;
+            let vals = vae_ctx.to_host_f32(&lat_t.contiguous(&vae_ctx)?)?;
+            ref_even_grids.push((lh, lw));
+            ref_latents_owned.push((lh, lw, vals));
+        }
+
+        // 4. Build exact FP64 packed layout + pack `[ref_pic_0..k | target_image]` latents.
+        let layout = build_h3_image_packed_layout(
+            &text_hs.token_tags,
+            &ref_even_grids,
+            target_lat_h,
+            target_lat_w,
+        )
+        .map_err(|e| Error::Config(e.to_string()))?;
+
+        let ref_slices: Vec<(u32, u32, &[f32])> = ref_latents_owned
+            .iter()
+            .map(|(h, w, v)| (*h, *w, v.as_slice()))
+            .collect();
+        let ref_noise_slices: Vec<(u32, u32, &[f32])> = draws
+            .reference_noise
+            .iter()
+            .map(|(h, w, v)| (*h, *w, v.as_slice()))
+            .collect();
+        let (packed_image_rows, ref_row_count) = pack_h3_image_latents(
+            &ref_slices,
+            &ref_noise_slices,
+            &draws.target_noise,
+            target_lat_h,
+            target_lat_w,
+        )
+        .map_err(|e| Error::Config(e.to_string()))?;
+
+        let patch_dim = cfg.dit.video_patch_dim() as usize;
+        let (ref_rows_f32, target_rows_f32) = packed_image_rows.split_at(ref_row_count * patch_dim);
+
+        // 5. Execute 6-step PDD denoising.
+        let mut cbs = IpcStepCallbacks::new(
+            request_id,
+            "denoising",
+            u64::from(img_idx) * (H3_IMAGE_STEPS as u64),
+            Some(total_steps_all),
+            Arc::clone(&cancel_flag),
+            writer,
+        );
+        let denoise_res = pipeline.denoise_6step(
+            &layout,
+            &text_hs.hidden_states_bf16,
+            ref_rows_f32,
+            target_rows_f32,
+            QuantPolicy::auto(),
+            AttentionPolicy::auto(),
+            &mut cbs,
+        );
+        if let Some(io_err) = cbs.take_io_error() {
+            return Err(Error::Io(io_err));
+        }
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok((Vec::new(), true, peak_vram_bytes));
+        }
+        let (denoised_rows, _step_ms) = denoise_res?;
+        if let Some((used, _)) = engine.mem_info() {
+            peak_vram_bytes = peak_vram_bytes.max(used);
+        }
+
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok((Vec::new(), true, peak_vram_bytes));
+        }
+
+        // 6. Unpatchify -> shared `H3ViTDecoder(Image2d)` decode -> PNG/WebP encode.
+        let decode_t0 = Instant::now();
+        let latent_4d = unpatchify_h3_image_rows(&denoised_rows, target_lat_h, target_lat_w)
+            .map_err(|e| Error::Kernel(e.to_string()))?;
+        let lc = cfg.dit.in_channels as usize;
+        let z_t = vae_ctx.from_host_f32(
+            &latent_4d,
+            [1, lc, target_lat_h as usize, target_lat_w as usize],
+        )?;
+        let chunk = vae_bridge
+            .decode_image_rgb8(&mut vae_ctx, &z_t, true)
+            .map_err(|e| Error::Kernel(format!("minimax-h3-image VAE decode: {e}")))?;
+        let encoded = encode_rgb_with_format(
+            &chunk.data,
+            chunk.width as u32,
+            chunk.height as u32,
+            req.output_format,
+        )?;
+        let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
+        send_progress_frame(
+            writer,
+            request_id,
+            "decoding",
+            u64::from(img_idx) + 1,
+            u64::from(num_images),
+            decode_ms,
+            total_steps_all + u64::from(img_idx) + 1,
+        )?;
+        images.push(GeneratedImage {
+            png_bytes: encoded,
+            width: chunk.width as u32,
+            height: chunk.height as u32,
+            seed: img_seed,
+        });
+    }
+
+    Ok((images, false, peak_vram_bytes))
+}
+
+/// Live CUDA GPU execution for `ModelFamily::MinimaxH3Image`.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
+    request_id: &str,
+    req: &MinimaxH3ImageRequest,
+    primary_checkpoint: Arc<Checkpoint>,
+    vae_checkpoint: Option<Arc<Checkpoint>>,
+    device: i32,
+    vram_budget_bytes: u64,
+    sidecar_path: &Path,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<(Vec<GeneratedImage>, bool, u64)> {
+    let (vae_ck, vae_comp_name) = if let Some(vck) = vae_checkpoint {
+        let name = if vck.header().component("vae").is_some() {
+            "vae"
+        } else {
+            "video_vae"
+        };
+        (vck, name)
+    } else if primary_checkpoint.header().component("vae").is_some() {
+        (Arc::clone(&primary_checkpoint), "vae")
+    } else if primary_checkpoint.header().component("video_vae").is_some() {
+        (Arc::clone(&primary_checkpoint), "video_vae")
+    } else {
+        return Err(Error::Config(
+            "minimax-h3-image is missing required `vae`/`video_vae` component in Load.models".into(),
+        ));
+    };
+
+    let engine = Engine::cuda(
+        EngineConfig::new()
+            .with_device(device)
+            .with_sidecar_path(sidecar_path)
+            .with_vmm_streaming(true)
+            .with_vram_budget_bytes(vram_budget_bytes),
+    )?;
+
+    let dit_comp = primary_checkpoint
+        .component("transformer")
+        .map_err(|e| Error::Weights(e.to_string()))?;
+    let cfg = MinimaxH3ImageConfig::from_component(dit_comp)
+        .map_err(|e| Error::Config(e.to_string()))?;
+    let dit_loader = WeightLoader::from_checkpoint_live(
+        Arc::clone(&engine),
+        Arc::clone(&primary_checkpoint),
+        "transformer",
+        QuantPolicy::auto(),
+    )?
+    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+    let weights = MinimaxH3ImageWeights::load(&cfg, &dit_loader)?;
+    let mut pipeline = MinimaxH3ImagePipeline::new(Arc::clone(&engine), weights);
+
+    let vae_loader = WeightLoader::from_checkpoint_live(
+        Arc::clone(&engine),
+        vae_ck,
+        vae_comp_name,
+        QuantPolicy::force_bf16(),
+    )?;
+    let encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &vae_loader)
+        .map_err(|e| Error::Config(format!("minimax-h3-image VAE encoder init: {e}")))?;
+    let decoder = H3ViTDecoder::load(H3ViTDecoderConfig::image_2d(), &vae_loader)
+        .map_err(|e| Error::Config(format!("minimax-h3-image VAE 2D decoder init: {e}")))?;
+    let mut vae_bridge =
+        H3ImageVaeBridge::new(encoder, decoder).map_err(|e| Error::Config(e.to_string()))?;
+
+    execute_minimax_h3_image_with_components(
+        request_id,
+        req,
+        &mut pipeline,
+        &mut vae_bridge,
+        llm_cfg,
+        llm_cache,
+        cancel_flag,
+        writer,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use minimax_h3::video_vae::decoder::{H3DecoderMode, H3ViTDecoder, H3ViTDecoderConfig};
+    use minimax_h3::video_vae::encoder::{H3VaeEncoder, H3VaeEncoderConfig};
+    use minimax_h3::{MinimaxH3Config, MinimaxH3Modulation, MinimaxH3Variant};
+    use platform::ipc::LocalListener;
+    use serde_json::json;
+    use strassen::engine::Engine;
+    use strassen::kernels::{QuantLane, SmArch};
+    use strassen::v1::weights::WeightLoader;
+
+    use super::*;
+
+    #[test]
+    fn minimax_h3_image_request_validation_cozy_llama_and_real_6step_cpu_pipeline() {
+        // 1. Validate canonical 16 MP aspect snapping & refusal of out-of-range megapixels.
+        let req_16mp = MinimaxH3ImageRequest::from_payload(
+            &json!({"prompt": "emerald teapot", "aspect_ratio": "16:9", "megapixels": 16.0}),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!((req_16mp.width, req_16mp.height), (5472, 3072));
+        assert!(
+            MinimaxH3ImageRequest::from_payload(
+                &json!({"megapixels": 2.0}),
+                "generate",
+                &BTreeMap::new()
+            )
+            .is_err()
+        );
+
+        // 2. End-to-end 6-step PDD CPU pipeline + mock `cozy-llama` Qwen3-VL server + H3ImageVaeBridge!
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("h3-img-llm.ipc");
+        let listener = LocalListener::bind(&sock).unwrap();
+        let srv = crate::llm_client::tests::spawn_mock_cozy_llama_server(
+            listener,
+            32,
+            4,
+            vec![1; 4],
+            vec![49],
+        );
+        let llm_cfg = LlmClientConfig {
+            endpoint: Some(sock),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut dit = MinimaxH3Config::fl2va();
+        dit.variant = MinimaxH3Variant::Custom;
+        dit.modulation = MinimaxH3Modulation::Full;
+        dit.hidden_size = 32;
+        dit.num_attention_heads = 2;
+        dit.attention_head_dim = 16;
+        dit.ffn_dim = 64;
+        dit.num_layers = 1;
+        dit.num_refiner_layers = 1;
+        dit.in_channels = 24;
+        dit.audio_in_channels = 0;
+        dit.text_dim = 32;
+        dit.freq_dim = 16;
+        dit.time_embed_hidden_dim = 32;
+        dit.time_embed_dim = 32;
+        dit.rope_freq_dim = 2; // rotary_dim = 2 * 3 * 2 = 12 <= 16
+
+        let enc_cfg = H3VaeEncoderConfig {
+            in_channels: 3,
+            latent_channels: 24,
+            block_out_channels: vec![8, 8],
+            layers_per_block: 1,
+            spatial_downsample_factors: vec![2, 2],
+            temporal_downsample_factors: vec![2, 2],
+            norm_num_groups: 4,
+            norm_eps: 1e-6,
+            clip_length: 5,
+            token_drop: 1,
+            tile_size: 16,
+            min_overlap: 4,
+            tile_batch_size: 2,
+            latents_mean: vec![0.0; 24],
+            latents_std: vec![1.0; 24],
+        };
+        let dec_cfg = H3ViTDecoderConfig {
+            mode: H3DecoderMode::Image2d,
+            latent_channels: 24,
+            out_channels: 3,
+            num_layers: 1,
+            num_attention_heads: 2,
+            attention_head_dim: 16,
+            ffn_mult: 2,
+            num_register_tokens: 1,
+            rope_dim_ratio: 0.5,
+            rope_theta: 10000.0,
+            norm_eps: 1e-6,
+            patch_size_t: 1,
+            patch_size_s: 4,
+            clip_length: 1,
+            token_drop: 0,
+            tile_size: 16,
+            min_overlap: 4,
+            tile_batch_size: 2,
+            latents_mean: vec![0.0; 24],
+            latents_std: vec![1.0; 24],
+        };
+        let mut h3_img_cfg = MinimaxH3ImageConfig::canonical();
+        h3_img_cfg.dit = dit;
+        h3_img_cfg.vae_encoder = enc_cfg.clone();
+        h3_img_cfg.vae_decoder = dec_cfg.clone();
+
+        let mut pipeline = MinimaxH3ImagePipeline::synthetic(
+            Arc::clone(&engine),
+            h3_img_cfg,
+            QuantLane::Bf16,
+            19,
+        )
+        .unwrap();
+        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 23);
+        let encoder = H3VaeEncoder::load(enc_cfg, &vae_loader).unwrap();
+        let decoder = H3ViTDecoder::load(dec_cfg, &vae_loader).unwrap();
+        let mut bridge = H3ImageVaeBridge::new(encoder, decoder).unwrap();
+
+        let req = MinimaxH3ImageRequest {
+            prompt: "hand-blown glass lantern".into(),
+            width: 8,
+            height: 8,
+            megapixels: 16.0,
+            aspect_ratio: Some("1:1".into()),
+            references: Vec::new(),
+            seed: 9,
+            num_images: 1,
+            output_format: ImageFormat::Png,
+            hidden_states_path: None,
+        };
+        let mut sink = Vec::new();
+        let (images, cancelled, _peak) = execute_minimax_h3_image_with_components(
+            "req-h3-img-1",
+            &req,
+            &mut pipeline,
+            &mut bridge,
+            &llm_cfg,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            &mut sink,
+        )
+        .unwrap();
+        srv.join().unwrap();
+
+        assert!(!cancelled);
+        assert_eq!(images.len(), 1);
+        assert_eq!((images[0].width, images[0].height), (8, 8));
+        assert_eq!(&images[0].png_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        // Refuses silent fallback when no cozy-llama socket or precomputed file is set.
+        assert!(
+            prepare_minimax_h3_image_conditioning_cached(
+                "missing llm",
+                &[],
+                32,
+                &LlmClientConfig::default(),
+                None,
+                None,
+            )
+            .is_err()
+        );
+    }
+}

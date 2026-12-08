@@ -20,11 +20,25 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use strassen::adapter::{AttentionPolicy, QuantPolicy};
+use strassen::engine::Engine;
+use strassen::graph::BlockGraphSpec;
+use strassen::kernels::QuantLane;
+use strassen::model::RunCallbacks;
+use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily};
+use strassen::nn::{
+    AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable, add_in_place, cat,
+    gate_residual_in_place, silu, swiglu, to_dtype,
+};
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{WeightLoader, WeightManifest, WeightTensor};
+use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor};
+use tensorfs::format::Component;
 
 use crate::pdd::{AdalnTableLayout, H3_PDD8_HEAD_ROW_CHUNK, PddOutputHeadBank};
 use crate::ref2va::{GaussianRng, StepTimestepPlan, frame_position_grid};
@@ -36,8 +50,8 @@ use crate::video_vae::tiling::{
 };
 use crate::{
     H3_CANVAS_MULTIPLE, H3_KEYFRAME_NOISE_AUG, H3_MODALITY_NUM, H3_PATCH_SIZE, H3_TEXT_TAG,
-    H3_VAE_SPATIAL_COMPRESSION, H3_VIDEO_TAG, MinimaxH3Config, MinimaxH3Error, Result,
-    patchify_video_latents,
+    H3_VAE_SPATIAL_COMPRESSION, H3_VIDEO_TAG, MinimaxH3Config, MinimaxH3Error, MinimaxH3Model,
+    Result, build_h3_rope_tables, patchify_video_latents, timestep_sinusoidal_f32,
 };
 
 /// Default Hub reference for `minimax-h3-image`.
@@ -1021,6 +1035,780 @@ impl H3ImageVaeBridge {
             width: w,
             data,
         })
+    }
+}
+
+// ============================================================================
+// Checkpoint Detection, DitArchitecture, & 6-Step PDD Image DiT Pipeline
+// ============================================================================
+
+/// Structural heuristic identifying a `MiniMaxH3ImageTransformer2DModel` component
+/// (disjoint from `minimax-h3` video: has `pdd_proj_out.0.weight`, no `audio_proj_in.weight`).
+pub fn looks_like_minimax_h3_image_component(component: &Component) -> bool {
+    let has_audio_in = component
+        .tensors
+        .iter()
+        .any(|t| t.key == "audio_proj_in.weight");
+    let has_pdd_head0 = component
+        .tensors
+        .iter()
+        .any(|t| t.key == "pdd_proj_out.0.weight");
+    let has_refiner = component
+        .tensors
+        .iter()
+        .any(|t| t.key == "token_refiner.final_norm.weight");
+    let has_adaln = component.tensors.iter().any(|t| {
+        t.key == "transformer_blocks.0.adaln_proj.linear.weight"
+            || t.key == "transformer_blocks.0.adaln_proj.table"
+    });
+    !has_audio_in && has_pdd_head0 && has_refiner && has_adaln
+}
+
+impl MinimaxH3ImageConfig {
+    /// Parse a `MiniMaxH3ImageTransformer2DModel` configuration from a `cozytensors/1` component.
+    pub fn from_component(component: &Component) -> Result<Self> {
+        let mut cfg = Self::canonical();
+        let mut dit = MinimaxH3Config::from_component(component)?;
+        dit.audio_in_channels = 0;
+        cfg.dit = dit;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+/// `MiniMaxH3ImageTransformer2DModel` topology descriptor implementing [`DitArchitecture`]
+/// (`ModelFamily::MinimaxH3Image`).
+#[derive(Debug, Clone)]
+pub struct MinimaxH3ImageModel {
+    pub config: MinimaxH3ImageConfig,
+}
+
+impl MinimaxH3ImageModel {
+    pub fn new(config: MinimaxH3ImageConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn canonical() -> Self {
+        Self::new(MinimaxH3ImageConfig::canonical())
+    }
+
+    pub fn from_component(component: &Component) -> Result<Self> {
+        Ok(Self::new(MinimaxH3ImageConfig::from_component(component)?))
+    }
+
+    pub fn manifest(&self) -> Result<WeightManifest> {
+        h3_image_dit_weight_manifest(&self.config)
+    }
+
+    fn inner_video_model(&self) -> MinimaxH3Model {
+        MinimaxH3Model::new(self.config.dit.clone())
+    }
+}
+
+impl DitArchitecture for MinimaxH3ImageModel {
+    fn family(&self) -> ModelFamily {
+        ModelFamily::MinimaxH3Image
+    }
+
+    fn variant_name(&self) -> String {
+        let canon = MinimaxH3ImageConfig::canonical().dit;
+        if self.config.dit.hidden_size == canon.hidden_size
+            && self.config.dit.num_layers == canon.num_layers
+            && self.config.dit.num_attention_heads == canon.num_attention_heads
+        {
+            "minimax-h3-image".into()
+        } else {
+            format!(
+                "minimax-h3-image-custom-{}L-d{}",
+                self.config.dit.num_layers, self.config.dit.hidden_size
+            )
+        }
+    }
+
+    fn component_name(&self) -> &'static str {
+        "transformer"
+    }
+
+    fn class_names(&self) -> &'static [&'static str] {
+        &["MiniMaxH3ImageTransformer2DModel"]
+    }
+
+    fn expected_tensors(&self) -> Vec<ExpectedTensor> {
+        self.manifest()
+            .map(|m| m.to_expected_tensors())
+            .unwrap_or_default()
+    }
+
+    fn block_groups(&self) -> Vec<BlockGroupSpec> {
+        self.manifest()
+            .map(|m| m.to_block_group_specs())
+            .unwrap_or_default()
+    }
+
+    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
+        let tokens = geom.total_sequence_tokens(H3_IMAGE_GRID);
+        self.inner_video_model()
+            .estimate_activation_bytes_for_tokens(geom.batch, tokens)
+    }
+
+    fn default_schedule(&self, _geom: &DenoiseGeometry, _steps: usize, _turbo: bool) -> Vec<f64> {
+        H3_IMAGE_SIGMAS.to_vec()
+    }
+
+    fn block_graph_spec(
+        &self,
+        block_index: usize,
+        geom: &DenoiseGeometry,
+        lane: QuantLane,
+    ) -> BlockGraphSpec {
+        let seq_len = geom.total_sequence_tokens(H3_IMAGE_GRID);
+        let plan = self.inner_video_model().block_plan(block_index, seq_len, lane);
+        BlockGraphSpec {
+            block_index: plan.block_index,
+            name: plan.name,
+            region_bytes: plan.weight_bytes,
+            estimated_ms: 12.0,
+            ops: plan.ops,
+        }
+    }
+}
+
+/// Refiner block inside `MiniMaxH3ImageTransformer2DModel`.
+#[derive(Debug)]
+struct H3ImageRefinerBlock {
+    norm1: RMSNorm,
+    norm2: RMSNorm,
+    norm_q: RMSNorm,
+    norm_k: RMSNorm,
+    to_q: Linear,
+    to_k: Linear,
+    to_v: Linear,
+    to_out: Linear,
+    ff_in: Linear,
+    ff_out: Linear,
+    attn: Attention,
+}
+
+impl H3ImageRefinerBlock {
+    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
+        let h1 = self.norm1.forward(ctx, x)?;
+        let q = self.to_q.forward(ctx, &h1)?;
+        let k = self.to_k.forward(ctx, &h1)?;
+        let v = self.to_v.forward(ctx, &h1)?;
+        let seq = x.dim(0)?;
+        let (heads, hd) = (self.attn.heads, self.attn.head_dim);
+        let q = self.norm_q.forward(ctx, &q.view([1, seq, heads, hd])?)?;
+        let k = self.norm_k.forward(ctx, &k.view([1, seq, heads, hd])?)?;
+        let v = v.view([1, seq, heads, hd])?;
+        let attn_out = self.attn.forward(ctx, &q, &k, &v, AttnSpec::new())?;
+        let proj = self
+            .to_out
+            .forward(ctx, &attn_out.view([seq, heads * hd])?)?;
+        let mut cur = x.clone();
+        add_in_place(ctx, &mut cur, &proj)?;
+        let h2 = self.norm2.forward(ctx, &cur)?;
+        let ffn = self
+            .ff_out
+            .forward(ctx, &swiglu(ctx, &self.ff_in.forward(ctx, &h2)?, false)?)?;
+        add_in_place(ctx, &mut cur, &ffn)?;
+        Ok(cur)
+    }
+}
+
+/// Pinned non-block weights for `MiniMaxH3ImageTransformer2DModel`.
+#[derive(Debug)]
+pub struct MinimaxH3ImagePinned {
+    proj_in_w: WeightTensor,
+    proj_in_b: WeightTensor,
+    context_embedder: Linear,
+    time_linear_1_w: WeightTensor,
+    time_linear_1_b: WeightTensor,
+    time_linear_2_w: WeightTensor,
+    time_linear_2_b: WeightTensor,
+    refiner_blocks: Vec<H3ImageRefinerBlock>,
+    refiner_final_norm: RMSNorm,
+    norm_out_linear: Linear,
+    pdd_heads: Vec<(WeightTensor, WeightTensor)>,
+}
+
+/// Single streamed transformer block for `MiniMaxH3ImageTransformer2DModel`.
+#[derive(Debug)]
+pub struct MinimaxH3ImageBlock {
+    adaln_linear: Linear,
+    norm_q: RMSNorm,
+    norm_k: RMSNorm,
+    to_q: Linear,
+    to_k: Linear,
+    to_v: Linear,
+    to_out: Linear,
+    ff_in: Linear,
+    ff_out: Linear,
+    attn: Attention,
+}
+
+/// Loaded weights for `MiniMaxH3ImageTransformer2DModel`.
+#[derive(Debug)]
+pub struct MinimaxH3ImageWeights {
+    pub config: MinimaxH3ImageConfig,
+    pub pinned: PinnedModule<MinimaxH3ImagePinned>,
+    pub blocks: StreamedBlocks<MinimaxH3ImageBlock>,
+}
+
+impl MinimaxH3ImageWeights {
+    /// Load `MiniMaxH3ImageTransformer2DModel` weights from `loader`, matching
+    /// [`h3_image_dit_weight_manifest`] 1-to-1.
+    pub fn load(config: &MinimaxH3ImageConfig, loader: &WeightLoader) -> strassen::Result<Self> {
+        config
+            .validate()
+            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+        let dit = &config.dit;
+        let hidden = dit.hidden_size as usize;
+        let inner = dit.attn_inner_dim() as usize;
+        let heads = dit.num_attention_heads as usize;
+        let hd = dit.attention_head_dim as usize;
+        let ffn = dit.ffn_dim as usize;
+        let patch_dim = dit.video_patch_dim() as usize;
+        let text_dim = dit.text_dim as usize;
+        let freq_dim = dit.freq_dim as usize;
+        let t_hid = dit.time_embed_hidden_dim as usize;
+        let t_dim = dit.time_embed_dim as usize;
+        let adaln_out = (6 * dit.hidden_size * H3_MODALITY_NUM) as usize;
+
+        let pinned = loader.pinned_group("h3_image_dit_pinned", |g| {
+            let proj_in_w = g.tensor_dtype("proj_in.weight", [hidden, patch_dim], DType::F32)?;
+            let proj_in_b = g.tensor_dtype("proj_in.bias", [hidden], DType::F32)?;
+            let context_embedder = g.linear_bias("context_embedder", text_dim, hidden)?;
+            let time_linear_1_w =
+                g.tensor_dtype("time_embedder.linear_1.weight", [t_hid, freq_dim], DType::F32)?;
+            let time_linear_1_b =
+                g.tensor_dtype("time_embedder.linear_1.bias", [t_hid], DType::F32)?;
+            let time_linear_2_w =
+                g.tensor_dtype("time_embedder.linear_2.weight", [t_dim, t_hid], DType::F32)?;
+            let time_linear_2_b =
+                g.tensor_dtype("time_embedder.linear_2.bias", [t_dim], DType::F32)?;
+            let mut refiner_blocks = Vec::with_capacity(dit.num_refiner_layers);
+            for i in 0..dit.num_refiner_layers {
+                let rb = g.pp(format!("token_refiner.refiner_blocks.{i}"));
+                let ra = rb.pp("attn");
+                let rf = rb.pp("ff.net");
+                refiner_blocks.push(H3ImageRefinerBlock {
+                    norm1: rb.rms_norm("norm1", hidden, dit.norm_eps)?,
+                    norm2: rb.rms_norm("norm2", hidden, dit.norm_eps)?,
+                    norm_q: ra.rms_norm("norm_q", hd, dit.qk_norm_eps)?,
+                    norm_k: ra.rms_norm("norm_k", hd, dit.qk_norm_eps)?,
+                    to_q: ra.linear("to_q", hidden, inner)?,
+                    to_k: ra.linear("to_k", hidden, inner)?,
+                    to_v: ra.linear("to_v", hidden, inner)?,
+                    to_out: ra.linear("to_out.0", inner, hidden)?,
+                    ff_in: rf.linear("0.proj", hidden, 2 * ffn)?,
+                    ff_out: rf.linear("2", ffn, hidden)?,
+                    attn: Attention::new(heads, hd),
+                });
+            }
+            let refiner_final_norm = g
+                .pp("token_refiner")
+                .rms_norm("final_norm", hidden, dit.norm_eps)?;
+            let norm_out_linear = g.linear_bias("norm_out.linear", t_dim, 2 * hidden)?;
+            let mut pdd_heads = Vec::with_capacity(config.num_pdd_heads);
+            for i in 0..config.num_pdd_heads {
+                let p = g.pp(format!("pdd_proj_out.{i}"));
+                let w = p.tensor_dtype("weight", [patch_dim, hidden], DType::F32)?;
+                let b = p.tensor_dtype("bias", [patch_dim], DType::F32)?;
+                pdd_heads.push((w, b));
+            }
+            Ok(MinimaxH3ImagePinned {
+                proj_in_w,
+                proj_in_b,
+                context_embedder,
+                time_linear_1_w,
+                time_linear_1_b,
+                time_linear_2_w,
+                time_linear_2_b,
+                refiner_blocks,
+                refiner_final_norm,
+                norm_out_linear,
+                pdd_heads,
+            })
+        })?;
+
+        let blocks = loader.streamed_blocks(
+            dit.num_layers,
+            |i| format!("h3_image_block_{i}"),
+            |i, g| {
+                let b = g.pp(format!("transformer_blocks.{i}"));
+                let ba = b.pp("attn");
+                let bf = b.pp("ff.net");
+                Ok(MinimaxH3ImageBlock {
+                    adaln_linear: b.pp("adaln_proj").linear_bias("linear", t_dim, adaln_out)?,
+                    norm_q: ba.rms_norm("norm_q", hd, dit.qk_norm_eps)?,
+                    norm_k: ba.rms_norm("norm_k", hd, dit.qk_norm_eps)?,
+                    to_q: ba.linear("to_q", hidden, inner)?,
+                    to_k: ba.linear("to_k", hidden, inner)?,
+                    to_v: ba.linear("to_v", hidden, inner)?,
+                    to_out: ba.linear("to_out.0", inner, hidden)?,
+                    ff_in: bf.linear("0.proj", hidden, 2 * ffn)?,
+                    ff_out: bf.linear("2", ffn, hidden)?,
+                    attn: Attention::new(heads, hd),
+                })
+            },
+        )?;
+
+        Ok(Self {
+            config: config.clone(),
+            pinned,
+            blocks,
+        })
+    }
+}
+
+fn fp32_linear_host(
+    ctx: &StepCtx,
+    input: &Tensor,
+    w: &Tensor,
+    b: &Tensor,
+) -> strassen::Result<Vec<f32>> {
+    let rows = input.dim(0)?;
+    let in_dim = input.dim(1)?;
+    let out_dim = w.dim(0)?;
+    let x = ctx.to_host_f32(&input.contiguous(ctx)?)?;
+    let wv = ctx.to_host_f32(&w.contiguous(ctx)?)?;
+    let bv = ctx.to_host_f32(&b.contiguous(ctx)?)?;
+    let mut out = vec![0.0f32; rows * out_dim];
+    for r in 0..rows {
+        let xr = &x[r * in_dim..(r + 1) * in_dim];
+        for o in 0..out_dim {
+            let wr = &wv[o * in_dim..(o + 1) * in_dim];
+            let mut acc = f64::from(bv[o]);
+            for k in 0..in_dim {
+                acc += f64::from(xr[k]) * f64::from(wr[k]);
+            }
+            out[r * out_dim + o] = acc as f32;
+        }
+    }
+    Ok(out)
+}
+
+fn unit_rms_norm_adaln(
+    ctx: &StepCtx,
+    x: &Tensor,
+    shift: &Tensor,
+    scale: &Tensor,
+    eps: f32,
+) -> strassen::Result<Tensor> {
+    let rows = x.dim(0)?;
+    let dim = x.dim(1)?;
+    let xv = ctx.to_host_f32(&x.contiguous(ctx)?)?;
+    let sh = ctx.to_host_f32(&shift.contiguous(ctx)?)?;
+    let sc = ctx.to_host_f32(&scale.contiguous(ctx)?)?;
+    let mut out = vec![0.0f32; rows * dim];
+    for r in 0..rows {
+        let row = &xv[r * dim..(r + 1) * dim];
+        let mean_sq = row
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
+            / (dim.max(1) as f64);
+        let inv_rms = 1.0 / (mean_sq + f64::from(eps)).sqrt();
+        for c in 0..dim {
+            let normed = f64::from(row[c]) * inv_rms;
+            out[r * dim + c] = (normed * (1.0 + f64::from(sc[c])) + f64::from(sh[c])) as f32;
+        }
+    }
+    ctx.from_host_f32_as_bf16(&out, [rows, dim])
+}
+
+/// End-to-end 6-step PDD image DiT pipeline for `minimax-h3-image` (`MiniMaxH3ImageTransformer2DModel`).
+#[derive(Debug)]
+pub struct MinimaxH3ImagePipeline {
+    engine: Arc<Engine>,
+    weights: MinimaxH3ImageWeights,
+    scratch_bytes: usize,
+}
+
+impl MinimaxH3ImagePipeline {
+    pub fn new(engine: Arc<Engine>, weights: MinimaxH3ImageWeights) -> Self {
+        Self {
+            engine,
+            weights,
+            scratch_bytes: 64 * 1024 * 1024,
+        }
+    }
+
+    pub fn synthetic(
+        engine: Arc<Engine>,
+        config: MinimaxH3ImageConfig,
+        lane: QuantLane,
+        seed: u64,
+    ) -> strassen::Result<Self> {
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), lane, seed);
+        let weights = MinimaxH3ImageWeights::load(&config, &loader)?;
+        Ok(Self::new(engine, weights))
+    }
+
+    pub fn with_scratch_bytes(mut self, bytes: usize) -> Self {
+        self.scratch_bytes = bytes;
+        self
+    }
+
+    pub fn config(&self) -> &MinimaxH3ImageConfig {
+        &self.weights.config
+    }
+
+    pub fn engine(&self) -> &Arc<Engine> {
+        &self.engine
+    }
+
+    /// Execute the exact 6-step PDD denoising loop for `minimax-h3-image`:
+    /// - `text_hidden_bf16`: `[text_tokens, text_dim]` BF16 Qwen3-VL layer-50 embeddings.
+    /// - `reference_rows_f32`: `[ref_rows, patch_dim]` FP32 noised reference rows (empty for T2I).
+    /// - `target_rows_f32`: `[target_rows, patch_dim]` FP32 initial unit Gaussian target rows.
+    ///
+    /// Returns `(denoised_target_rows_f32, step_ms_vec)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_6step(
+        &mut self,
+        layout: &H3ImagePackedLayout,
+        text_hidden_bf16: &[u8],
+        reference_rows_f32: &[f32],
+        target_rows_f32: &[f32],
+        quant_policy: QuantPolicy,
+        attn_policy: AttentionPolicy,
+        cb: &mut dyn RunCallbacks,
+    ) -> strassen::Result<(Vec<f32>, Vec<f64>)> {
+        let dit = &self.weights.config.dit;
+        let hidden = dit.hidden_size as usize;
+        let patch_dim = dit.video_patch_dim() as usize;
+        let text_dim = dit.text_dim as usize;
+        let freq_dim = dit.freq_dim as usize;
+        let heads = dit.num_attention_heads as usize;
+        let hd = dit.attention_head_dim as usize;
+        let text_tokens = layout.text_indices.len();
+        let ref_rows = layout.image_indices.len().saturating_sub(layout.output_indices.len());
+        let target_rows = layout.output_indices.len();
+
+        if text_hidden_bf16.len() != text_tokens * text_dim * 2 {
+            return Err(strassen::Error::Config(format!(
+                "minimax-h3-image text_hidden_bf16 bytes ({}) != [{text_tokens}, {text_dim}] BF16",
+                text_hidden_bf16.len()
+            )));
+        }
+        if reference_rows_f32.len() != ref_rows * patch_dim {
+            return Err(strassen::Error::Config(format!(
+                "minimax-h3-image reference_rows_f32 len ({}) != [{ref_rows}, {patch_dim}]",
+                reference_rows_f32.len()
+            )));
+        }
+        if target_rows_f32.len() != target_rows * patch_dim {
+            return Err(strassen::Error::Config(format!(
+                "minimax-h3-image target_rows_f32 len ({}) != [{target_rows}, {patch_dim}]",
+                target_rows_f32.len()
+            )));
+        }
+
+        let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.scratch_bytes)?
+            .with_quant_policy(quant_policy)
+            .with_attn_policy(attn_policy)
+            .with_cancel(cb.cancel_token());
+
+        // 1. Precompute exact FP64 rotary cos/sin tables over `[text | ref | target]`.
+        let (cos_f32, sin_f32) =
+            build_h3_rope_tables(&layout.position_ids, dit.rope_freq_dim, dit.rope_theta);
+        let half_rot = dit.rotary_dim() / 2;
+        let rope = RopeTable::from_cos_sin(
+            ctx.from_host_f32(&cos_f32, [layout.total_tokens, half_rot])?,
+            ctx.from_host_f32(&sin_f32, [layout.total_tokens, half_rot])?,
+            dit.rotary_dim(),
+            RopeLayout::SplitHalf,
+        )?;
+
+        // 2. Embed text once (`context_embedder -> token_refiner -> final_norm`) and optional
+        //    noised reference rows once (`proj_in` FP32 -> BF16).
+        let text_raw = ctx.from_host_bf16(text_hidden_bf16, [text_tokens, text_dim])?;
+        let mut text_emb = self.weights.pinned.context_embedder.forward(&ctx, &text_raw)?;
+        for rb in &self.weights.pinned.refiner_blocks {
+            text_emb = rb.forward(&ctx, &text_emb)?;
+        }
+        let text_emb = self.weights.pinned.refiner_final_norm.forward(&ctx, &text_emb)?;
+
+        let ref_emb = if ref_rows > 0 {
+            let ref_t = ctx.from_host_f32(reference_rows_f32, [ref_rows, patch_dim])?;
+            let ref_h_f32 = fp32_linear_host(
+                &ctx,
+                &ref_t,
+                self.weights.pinned.proj_in_w.as_tensor(),
+                self.weights.pinned.proj_in_b.as_tensor(),
+            )?;
+            Some(ctx.from_host_f32_as_bf16(&ref_h_f32, [ref_rows, hidden])?)
+        } else {
+            None
+        };
+
+        // Load FP32 PDD head bank once onto host for strict-FP32 per-step output projection.
+        let mut head_pairs = Vec::with_capacity(self.weights.pinned.pdd_heads.len());
+        for (w, b) in &self.weights.pinned.pdd_heads {
+            head_pairs.push((
+                ctx.to_host_f32(&w.as_tensor().contiguous(&ctx)?)?,
+                ctx.to_host_f32(&b.as_tensor().contiguous(&ctx)?)?,
+            ));
+        }
+        let pdd_bank = H3ImagePddHeads::from_per_step_weights(patch_dim, hidden, head_pairs)
+            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+
+        let mut target_x = target_rows_f32.to_vec();
+        let mut step_ms = Vec::with_capacity(H3_IMAGE_STEPS);
+
+        // 3. Exact 6-step PDD flow-matching denoising loop.
+        for (step_idx, &sigma) in H3_IMAGE_SIGMAS.iter().enumerate().take(H3_IMAGE_STEPS) {
+            if cb.cancel_token().load(Ordering::Acquire) {
+                return Ok((target_x, step_ms));
+            }
+            let step_t0 = Instant::now();
+            let step_plan = h3_image_step_timesteps(layout, step_idx)
+                .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
+
+            // Embed step timesteps (`t_step` + optional `NOISE_AUG = 0.999`) in strict FP32.
+            let num_ts = step_plan.unique_timesteps.len();
+            let mut sin_all = Vec::with_capacity(num_ts * freq_dim);
+            for &tv in &step_plan.unique_timesteps {
+                sin_all.extend_from_slice(&timestep_sinusoidal_f32(tv, freq_dim));
+            }
+            let t_sin = ctx.from_host_f32(&sin_all, [num_ts, freq_dim])?;
+            let t1_f32 = fp32_linear_host(
+                &ctx,
+                &t_sin,
+                self.weights.pinned.time_linear_1_w.as_tensor(),
+                self.weights.pinned.time_linear_1_b.as_tensor(),
+            )?;
+            let t1_silu: Vec<f32> = t1_f32
+                .into_iter()
+                .map(|v| v / (1.0 + (-v).exp()))
+                .collect();
+            let t1_t = ctx.from_host_f32(&t1_silu, [num_ts, dit.time_embed_hidden_dim as usize])?;
+            let t2_f32 = fp32_linear_host(
+                &ctx,
+                &t1_t,
+                self.weights.pinned.time_linear_2_w.as_tensor(),
+                self.weights.pinned.time_linear_2_b.as_tensor(),
+            )?;
+            let temb = ctx.from_host_f32_as_bf16(&t2_f32, [num_ts, dit.time_embed_dim as usize])?;
+            let temb_silu = silu(&ctx, &temb)?;
+
+            // Embed current target image latents through FP32 `proj_in`.
+            let target_t = ctx.from_host_f32(&target_x, [target_rows, patch_dim])?;
+            let target_h_f32 = fp32_linear_host(
+                &ctx,
+                &target_t,
+                self.weights.pinned.proj_in_w.as_tensor(),
+                self.weights.pinned.proj_in_b.as_tensor(),
+            )?;
+            let target_emb = ctx.from_host_f32_as_bf16(&target_h_f32, [target_rows, hidden])?;
+
+            let packed_hidden = if let Some(ref re) = ref_emb {
+                cat(&ctx, &[&text_emb, re, &target_emb], 0)?
+            } else {
+                cat(&ctx, &[&text_emb, &target_emb], 0)?
+            };
+
+            let text_len = text_tokens;
+            let ref_start = text_len;
+            let target_start = text_len + ref_rows;
+            let seq = layout.total_tokens;
+
+            // Stream through all DiT blocks via `StreamedBlocks::for_each`.
+            self.weights.blocks.for_each(&mut ctx, None, |s, _blk_idx, blk| {
+                if cb.cancel_token().load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let mod_all = blk.adaln_linear.forward(s, &temb_silu)?;
+                let mod_4d = mod_all.view([num_ts, H3_MODALITY_NUM as usize, 6, hidden])?;
+                let slice_param = |t_slot: usize, tag: u8, slot: usize| -> strassen::Result<Tensor> {
+                    mod_4d
+                        .narrow(0, t_slot, 1)?
+                        .squeeze(0)?
+                        .narrow(0, usize::from(tag), 1)?
+                        .squeeze(0)?
+                        .narrow(0, slot, 1)?
+                        .squeeze(0)
+                };
+
+                // Pre-attention unit-RMSNorm + AdaLN modulation per segment.
+                let mut norm1_parts = Vec::with_capacity(3);
+                norm1_parts.push(unit_rms_norm_adaln(
+                    s,
+                    &packed_hidden.narrow(0, 0, text_len)?,
+                    &slice_param(0, H3_IMAGE_TEXT_TAG, 0)?,
+                    &slice_param(0, H3_IMAGE_TEXT_TAG, 1)?,
+                    dit.norm_eps,
+                )?);
+                if ref_rows > 0 {
+                    let ref_t_slot = step_plan.timestep_indices[ref_start];
+                    norm1_parts.push(unit_rms_norm_adaln(
+                        s,
+                        &packed_hidden.narrow(0, ref_start, ref_rows)?,
+                        &slice_param(ref_t_slot, H3_IMAGE_TAG, 0)?,
+                        &slice_param(ref_t_slot, H3_IMAGE_TAG, 1)?,
+                        dit.norm_eps,
+                    )?);
+                }
+                norm1_parts.push(unit_rms_norm_adaln(
+                    s,
+                    &packed_hidden.narrow(0, target_start, target_rows)?,
+                    &slice_param(0, H3_IMAGE_TAG, 0)?,
+                    &slice_param(0, H3_IMAGE_TAG, 1)?,
+                    dit.norm_eps,
+                )?);
+                let norm1_refs: Vec<&Tensor> = norm1_parts.iter().collect();
+                let h_attn_in = cat(s, &norm1_refs, 0)?;
+
+                let q = blk.to_q.forward(s, &h_attn_in)?;
+                let k = blk.to_k.forward(s, &h_attn_in)?;
+                let v = blk.to_v.forward(s, &h_attn_in)?;
+                let mut q4 = q.view([1, seq, heads, hd])?;
+                let mut k4 = k.view([1, seq, heads, hd])?;
+                rope.apply_qk_in_place(
+                    s,
+                    &mut q4,
+                    &mut k4,
+                    Some(&blk.norm_q),
+                    Some(&blk.norm_k),
+                )?;
+                let v4 = v.view([1, seq, heads, hd])?;
+                let attn_out = blk.attn.forward(s, &q4, &k4, &v4, AttnSpec::new())?;
+                let attn_proj = blk
+                    .to_out
+                    .forward(s, &attn_out.view([seq, heads * hd])?)?;
+
+                // Gated residual for attention.
+                {
+                    let mut h_txt = packed_hidden.narrow(0, 0, text_len)?;
+                    let d_txt = attn_proj.narrow(0, 0, text_len)?;
+                    gate_residual_in_place(
+                        s,
+                        &mut h_txt,
+                        &d_txt,
+                        Some(&slice_param(0, H3_IMAGE_TEXT_TAG, 2)?),
+                    )?;
+                }
+                if ref_rows > 0 {
+                    let ref_t_slot = step_plan.timestep_indices[ref_start];
+                    let mut h_ref = packed_hidden.narrow(0, ref_start, ref_rows)?;
+                    let d_ref = attn_proj.narrow(0, ref_start, ref_rows)?;
+                    gate_residual_in_place(
+                        s,
+                        &mut h_ref,
+                        &d_ref,
+                        Some(&slice_param(ref_t_slot, H3_IMAGE_TAG, 2)?),
+                    )?;
+                }
+                {
+                    let mut h_tgt = packed_hidden.narrow(0, target_start, target_rows)?;
+                    let d_tgt = attn_proj.narrow(0, target_start, target_rows)?;
+                    gate_residual_in_place(
+                        s,
+                        &mut h_tgt,
+                        &d_tgt,
+                        Some(&slice_param(0, H3_IMAGE_TAG, 2)?),
+                    )?;
+                }
+
+                // Pre-FFN unit-RMSNorm + AdaLN modulation + SwiGLU FFN.
+                let mut norm2_parts = Vec::with_capacity(3);
+                norm2_parts.push(unit_rms_norm_adaln(
+                    s,
+                    &packed_hidden.narrow(0, 0, text_len)?,
+                    &slice_param(0, H3_IMAGE_TEXT_TAG, 3)?,
+                    &slice_param(0, H3_IMAGE_TEXT_TAG, 4)?,
+                    dit.norm_eps,
+                )?);
+                if ref_rows > 0 {
+                    let ref_t_slot = step_plan.timestep_indices[ref_start];
+                    norm2_parts.push(unit_rms_norm_adaln(
+                        s,
+                        &packed_hidden.narrow(0, ref_start, ref_rows)?,
+                        &slice_param(ref_t_slot, H3_IMAGE_TAG, 3)?,
+                        &slice_param(ref_t_slot, H3_IMAGE_TAG, 4)?,
+                        dit.norm_eps,
+                    )?);
+                }
+                norm2_parts.push(unit_rms_norm_adaln(
+                    s,
+                    &packed_hidden.narrow(0, target_start, target_rows)?,
+                    &slice_param(0, H3_IMAGE_TAG, 3)?,
+                    &slice_param(0, H3_IMAGE_TAG, 4)?,
+                    dit.norm_eps,
+                )?);
+                let norm2_refs: Vec<&Tensor> = norm2_parts.iter().collect();
+                let h_ffn_in = cat(s, &norm2_refs, 0)?;
+                let ffn_out = blk.ff_out.forward(
+                    s,
+                    &swiglu(s, &blk.ff_in.forward(s, &h_ffn_in)?, false)?,
+                )?;
+
+                // Gated residual for FFN.
+                {
+                    let mut h_txt = packed_hidden.narrow(0, 0, text_len)?;
+                    let d_txt = ffn_out.narrow(0, 0, text_len)?;
+                    gate_residual_in_place(
+                        s,
+                        &mut h_txt,
+                        &d_txt,
+                        Some(&slice_param(0, H3_IMAGE_TEXT_TAG, 5)?),
+                    )?;
+                }
+                if ref_rows > 0 {
+                    let ref_t_slot = step_plan.timestep_indices[ref_start];
+                    let mut h_ref = packed_hidden.narrow(0, ref_start, ref_rows)?;
+                    let d_ref = ffn_out.narrow(0, ref_start, ref_rows)?;
+                    gate_residual_in_place(
+                        s,
+                        &mut h_ref,
+                        &d_ref,
+                        Some(&slice_param(ref_t_slot, H3_IMAGE_TAG, 5)?),
+                    )?;
+                }
+                {
+                    let mut h_tgt = packed_hidden.narrow(0, target_start, target_rows)?;
+                    let d_tgt = ffn_out.narrow(0, target_start, target_rows)?;
+                    gate_residual_in_place(
+                        s,
+                        &mut h_tgt,
+                        &d_tgt,
+                        Some(&slice_param(0, H3_IMAGE_TAG, 5)?),
+                    )?;
+                }
+                Ok(())
+            })?;
+
+            if cb.cancel_token().load(Ordering::Acquire) {
+                return Ok((target_x, step_ms));
+            }
+
+            // 4. Final `norm_out` + strict-FP32 `pdd_proj_out.{step_idx}` + exact Euler step.
+            let norm_out_mod = self
+                .weights
+                .pinned
+                .norm_out_linear
+                .forward(&ctx, &temb_silu.narrow(0, 0, 1)?)?
+                .squeeze(0)?;
+            let out_scale = norm_out_mod.narrow(0, 0, hidden)?;
+            let out_shift = norm_out_mod.narrow(0, hidden, hidden)?;
+            let tgt_hidden = packed_hidden.narrow(0, target_start, target_rows)?;
+            let tgt_normed =
+                unit_rms_norm_adaln(&ctx, &tgt_hidden, &out_shift, &out_scale, dit.final_norm_eps)?;
+            let tgt_normed_f32 = to_dtype(&ctx, &tgt_normed, DType::F32)?;
+            let pred_t = pdd_bank
+                .project_step_tensor(&ctx, step_idx, &tgt_normed_f32)
+                .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
+            let pred_f32 = ctx.to_host_f32(&pred_t.contiguous(&ctx)?)?;
+            h3_image_euler_step_f32(&mut target_x, &pred_f32, step_idx)
+                .map_err(|e| strassen::Error::Schedule(e.to_string()))?;
+
+            let ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+            step_ms.push(ms);
+            cb.on_progress(step_idx + 1, H3_IMAGE_STEPS, sigma);
+        }
+
+        Ok((target_x, step_ms))
     }
 }
 
