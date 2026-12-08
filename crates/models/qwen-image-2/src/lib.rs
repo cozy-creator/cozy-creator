@@ -11,9 +11,25 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod keep;
+pub mod pdd;
 pub mod runner;
 pub mod vae;
 
+pub use keep::{
+    KEEP_ALIGNED_GAIN, KEEP_BLUR_SIGMA, KEEP_CHANGED_DELTA_E, KEEP_GLOBAL_FRACTION,
+    KEEP_GLOBAL_SHIFT, KEEP_GROW_FRACTION, KEEP_MAX_UPSCALE, KEEP_MEASURE_SIDE, KEEP_MIN_STILL,
+    KEEP_RATIO_TOLERANCE, KEEP_STILL_DELTA_E, KEEP_TRANSPARENT_THRESHOLD, KeepUnchangedConfig,
+    Kept, SourceImage, is_transparent, keep_unchanged, keep_unchanged_and_postprocess,
+    keep_unchanged_with_config,
+};
+pub use pdd::{
+    BoundPddOutputHeads, FunAccPddOverlay, PddOutputHeads, PeftLoraConfig, QWEN2_FUN_ACC_DEFAULT_REF,
+    QWEN2_FUN_ACC_LORA_RANK, QWEN2_FUN_ACC_SITE_COUNT, QWEN2_PDD_HEADS_KEY,
+    QWEN2_PDD_PROJ_OUT_SHAPE, QWEN2_RESTORE_LORA_DEFAULT_REF, Qwen2AdapterStack, Qwen2LoraSiteSpec,
+    RestoreLoraOverlay, build_synthetic_qwen2_lora, pdd_euler_step_f32_in_place,
+    qwen2_lora_site_map, qwen2_lora_sites,
+};
 pub use vae::{
     DecodedImage, PixelFormat, QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS, QWEN_IMAGE_RGB_LATENTS_MEAN,
     QWEN_IMAGE_RGB_LATENTS_STD, QWEN2_VAE_ALPHA_NOISE_BAND, QWEN2_VAE_DEFAULT_STRIP_BUDGET_BYTES,
@@ -721,6 +737,240 @@ pub fn build_t2i_layout_and_rope(
     Ok((meta, cos, sin))
 }
 
+/// One contiguous source slice used to assemble the interleaved `[prefix_len, D]` hidden state
+/// without host round-trips (`nn::cat` over text and reference-image runs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrefixScatterRun {
+    /// Contiguous rows of `txt_in(prompt_embeds)[src_start..src_start + len]`.
+    Text { src_start: usize, len: usize },
+    /// Contiguous rows of `img_in(reference_latents)[src_start..src_start + len]`.
+    ReferenceImage { src_start: usize, len: usize },
+}
+
+/// Complete `[prefix; target]` sequence layout derived once per request (mirrors
+/// `packages/qwen-image-2/qwen_image_2/_prepared.py::{_Layout, _Joint}`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Qwen2JointLayout {
+    pub expanded_image_mask: Vec<bool>,
+    pub token_metadata: TokenMetadata,
+    pub prefix_runs: Vec<PrefixScatterRun>,
+    pub total_len: usize,
+    pub prefix_len: usize,
+    pub target_len: usize,
+    pub reference_tokens: usize,
+    /// Per-token key validity mask over `0..total_len` when `encoder_hidden_states_mask` is
+    /// provided (`true` for all image tokens and valid text tokens, `false` for padded text).
+    pub key_valid: Option<Vec<bool>>,
+    pub rope_cos: Vec<f32>,
+    pub rope_sin: Vec<f32>,
+}
+
+/// Derive the interleaved `[prefix; target]` sequence layout, scatter runs, optional padded-prompt
+/// `key_valid` mask, and 3-axis M-RoPE tables once per request.
+pub fn build_joint_layout(
+    prompt_len: usize,
+    target_grid: (u32, u32),
+    reference_grids: &[(u32, u32)],
+    image_pad_mask: Option<&[bool]>,
+    encoder_hidden_states_mask: Option<&[bool]>,
+    axes_dims: [usize; 3],
+) -> Result<Qwen2JointLayout> {
+    let target_len = (target_grid.0 as usize) * (target_grid.1 as usize);
+    if target_len == 0 || !target_len.is_multiple_of(QWEN2_IMG_TOKENS_PER_SLOT) {
+        return Err(QwenImage2Error::Layout(format!(
+            "target latent grid {:?} ({target_len} tokens) must be a non-zero multiple of {QWEN2_IMG_TOKENS_PER_SLOT}",
+            target_grid
+        )));
+    }
+    let mut reference_tokens = 0usize;
+    for &(rh, rw) in reference_grids {
+        let rt = (rh as usize) * (rw as usize);
+        if rt == 0 || !rt.is_multiple_of(QWEN2_IMG_TOKENS_PER_SLOT) {
+            return Err(QwenImage2Error::Layout(format!(
+                "reference latent grid ({rh}, {rw}) ({rt} tokens) must be a non-zero multiple of {QWEN2_IMG_TOKENS_PER_SLOT}"
+            )));
+        }
+        reference_tokens = reference_tokens.checked_add(rt).ok_or_else(|| {
+            QwenImage2Error::Layout("reference token count overflow".into())
+        })?;
+    }
+
+    let slots: Vec<bool> = match image_pad_mask {
+        Some(mask) => {
+            if mask.len() != prompt_len {
+                return Err(QwenImage2Error::Layout(format!(
+                    "image_pad_mask length ({}) != prompt_embeds length ({prompt_len})",
+                    mask.len()
+                )));
+            }
+            let ref_slots = mask.iter().filter(|&&b| b).count();
+            if ref_slots * QWEN2_IMG_TOKENS_PER_SLOT != reference_tokens {
+                return Err(QwenImage2Error::Layout(format!(
+                    "image_pad_mask marks {} reference image tokens ({ref_slots} slots × {QWEN2_IMG_TOKENS_PER_SLOT}), but reference_grids has {reference_tokens} tokens",
+                    ref_slots * QWEN2_IMG_TOKENS_PER_SLOT
+                )));
+            }
+            mask.to_vec()
+        }
+        None => {
+            if reference_tokens != 0 {
+                return Err(QwenImage2Error::Layout(format!(
+                    "reference_grids has {reference_tokens} tokens but image_pad_mask was omitted"
+                )));
+            }
+            vec![false; prompt_len]
+        }
+    };
+
+    if let Some(txt_mask) = encoder_hidden_states_mask
+        && txt_mask.len() != prompt_len
+    {
+        return Err(QwenImage2Error::Layout(format!(
+            "encoder_hidden_states_mask length ({}) != prompt_embeds length ({prompt_len})",
+            txt_mask.len()
+        )));
+    }
+
+    let mut img_mask = Vec::with_capacity(slots.len() + target_len / QWEN2_IMG_TOKENS_PER_SLOT);
+    img_mask.extend_from_slice(&slots);
+    img_mask.resize(slots.len() + target_len / QWEN2_IMG_TOKENS_PER_SLOT, true);
+
+    let expanded = expand_image_pad_mask(&img_mask);
+    let mut img_shapes: Vec<(u32, u32, u32)> = reference_grids
+        .iter()
+        .map(|&(h, w)| (1u32, h, w))
+        .collect();
+    img_shapes.push((1u32, target_grid.0, target_grid.1));
+
+    let token_metadata = build_token_metadata(&expanded, &img_shapes)?;
+    let total_len = expanded.len();
+    let prefix_len = token_metadata.prefix_len;
+    if prefix_len + target_len != total_len
+        || token_metadata.target_token_mask[..prefix_len].iter().any(|&b| b)
+        || token_metadata.target_token_mask[prefix_len..].iter().any(|&b| !b)
+    {
+        return Err(QwenImage2Error::Layout(
+            "target image tokens must form a contiguous trailing block after prefix".into(),
+        ));
+    }
+
+    // Build contiguous prefix scatter runs from `slots`.
+    let mut prefix_runs = Vec::new();
+    let mut i = 0usize;
+    let mut ref_cursor = 0usize;
+    while i < slots.len() {
+        let is_img = slots[i];
+        let start = i;
+        while i < slots.len() && slots[i] == is_img {
+            i += 1;
+        }
+        let run_slots = i - start;
+        if is_img {
+            let len = run_slots * QWEN2_IMG_TOKENS_PER_SLOT;
+            prefix_runs.push(PrefixScatterRun::ReferenceImage {
+                src_start: ref_cursor,
+                len,
+            });
+            ref_cursor += len;
+        } else {
+            prefix_runs.push(PrefixScatterRun::Text {
+                src_start: start,
+                len: run_slots,
+            });
+        }
+    }
+    debug_assert_eq!(ref_cursor, reference_tokens);
+
+    let key_valid = encoder_hidden_states_mask.map(|text_mask| {
+        let mut kv = vec![true; total_len];
+        let mut exp_pos = 0usize;
+        for (slot_idx, &is_img) in slots.iter().enumerate() {
+            if is_img {
+                exp_pos += QWEN2_IMG_TOKENS_PER_SLOT;
+            } else {
+                kv[exp_pos] = text_mask[slot_idx];
+                exp_pos += 1;
+            }
+        }
+        kv
+    });
+
+    let coords = build_qwen2_rope_ids(&img_shapes, &expanded)?;
+    let (rope_cos, rope_sin) = build_qwen2_rope_tables(&coords, axes_dims, QWEN2_ROPE_THETA);
+
+    Ok(Qwen2JointLayout {
+        expanded_image_mask: expanded,
+        token_metadata,
+        prefix_runs,
+        total_len,
+        prefix_len,
+        target_len,
+        reference_tokens,
+        key_valid,
+        rope_cos,
+        rope_sin,
+    })
+}
+
+/// Truncate a flow-matching sigma schedule `[s_0, ..., s_{N-1}, 0.0]` for img2img `strength` in
+/// `0.0..=1.0`, returning `(first_step_index, truncated_sigmas)`.
+///
+/// Matches `packages/qwen-image-2/qwen_image_2/model.py`:
+/// - `first = max((sigmas[:-1] > strength).sum() - 1, 0)`
+/// - `sigmas[first] = min(sigmas[first], strength)`
+pub fn truncate_img2img_schedule(sigmas: &[f64], strength: f64) -> Result<(usize, Vec<f64>)> {
+    if sigmas.len() < 2 {
+        return Err(QwenImage2Error::Config(format!(
+            "sigma schedule must have at least 2 entries, got {}",
+            sigmas.len()
+        )));
+    }
+    if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+        return Err(QwenImage2Error::Config(format!(
+            "img2img strength must be finite and in [0.0, 1.0], got {strength}"
+        )));
+    }
+    let above = sigmas[..sigmas.len() - 1]
+        .iter()
+        .filter(|&&s| s > strength)
+        .count();
+    let first = above.saturating_sub(1);
+    let mut out = sigmas[first..].to_vec();
+    out[0] = out[0].min(strength);
+    Ok((first, out))
+}
+
+/// Blend clean VAE `start` latents with initial noise at `sigma` in FP32 and round back to BF16:
+/// `((1 - sigma) * start.float() + sigma * noise.float()).to(bf16)`.
+pub fn blend_img2img_start_bf16(
+    start_bf16: &[u8],
+    noise_bf16: &[u8],
+    sigma: f64,
+) -> Result<Vec<u8>> {
+    if start_bf16.len() != noise_bf16.len() || !start_bf16.len().is_multiple_of(2) {
+        return Err(QwenImage2Error::Config(format!(
+            "img2img start ({} B) and noise ({} B) must have equal even BF16 byte lengths",
+            start_bf16.len(),
+            noise_bf16.len()
+        )));
+    }
+    let s = sigma as f32;
+    let inv = 1.0 - s;
+    let mut out = Vec::with_capacity(start_bf16.len());
+    for (&sb, &nb) in start_bf16
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(noise_bf16.as_chunks::<2>().0.iter())
+    {
+        let sv = bf16_bits_to_f32(u16::from_le_bytes(sb));
+        let nv = bf16_bits_to_f32(u16::from_le_bytes(nb));
+        let mixed = inv * sv + s * nv;
+        out.extend_from_slice(&f32_to_bf16_bits(mixed).to_le_bytes());
+    }
+    Ok(out)
+}
+
 // ============================================================================
 // Shifted Flow-Matching Scheduler & Fun Acc 4-Step PDD Turbo
 // ============================================================================
@@ -1234,45 +1484,89 @@ pub fn causal_sdpa_segment_bf16(
     heads: usize,
     head_dim: usize,
 ) -> Vec<u8> {
+    block_causal_sdpa_segment_bf16(
+        q_bf16, k_bf16, v_bf16, start, end, end, heads, head_dim, true, None,
+    )
+}
+
+/// Exact BF16 segment SDPA (accumulated in F32) supporting:
+/// - **Causal text segments** (`is_causal = true`): query `start + q_rel` attends to keys
+///   `0..=(start + q_rel)` (masked by `key_valid` when present).
+/// - **Bidirectional image / target segments** (`is_causal = false`): every query in
+///   `start..end` attends to keys `0..key_end` (masked by `key_valid` when present).
+#[allow(clippy::too_many_arguments)]
+pub fn block_causal_sdpa_segment_bf16(
+    q_bf16: &[u8],
+    k_bf16: &[u8],
+    v_bf16: &[u8],
+    start: usize,
+    end: usize,
+    key_end: usize,
+    heads: usize,
+    head_dim: usize,
+    is_causal: bool,
+    key_valid: Option<&[bool]>,
+) -> Vec<u8> {
     let seg_len = end.saturating_sub(start);
     let stride = heads * head_dim;
-    let decode = |raw: &[u8]| -> Vec<f32> {
-        raw[..end * stride * 2]
+    let decode = |raw: &[u8], rows: usize| -> Vec<f32> {
+        raw[..rows * stride * 2]
             .as_chunks::<2>()
             .0
             .iter()
             .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
             .collect()
     };
-    let (qf, kf, vf) = (decode(q_bf16), decode(k_bf16), decode(v_bf16));
+    let qf = decode(q_bf16, end);
+    let kf = decode(k_bf16, key_end);
+    let vf = decode(v_bf16, key_end);
     let scale = 1.0 / (head_dim as f32).sqrt();
     let mut out = vec![0u8; seg_len * stride * 2];
-    let mut scores = vec![0.0_f32; end];
+    let mut scores = vec![f32::NEG_INFINITY; key_end];
     let mut acc = vec![0.0_f32; head_dim];
 
     for q_rel in 0..seg_len {
-        let k_limit = start + q_rel + 1;
+        let k_limit = if is_causal {
+            (start + q_rel + 1).min(key_end)
+        } else {
+            key_end
+        };
         for h in 0..heads {
             let qr = &qf[(start + q_rel) * stride + h * head_dim..][..head_dim];
             let mut max_s = f32::NEG_INFINITY;
             for (kp, slot) in scores.iter_mut().enumerate().take(k_limit) {
+                if let Some(kv) = key_valid
+                    && !kv[kp]
+                {
+                    *slot = f32::NEG_INFINITY;
+                    continue;
+                }
                 let kr = &kf[kp * stride + h * head_dim..][..head_dim];
                 let s: f32 = qr.iter().zip(kr).map(|(a, b)| a * b).sum::<f32>() * scale;
                 *slot = s;
                 max_s = max_s.max(s);
             }
-            let mut denom = 0.0_f32;
-            for s in scores.iter_mut().take(k_limit) {
-                *s = (*s - max_s).exp();
-                denom += *s;
-            }
-            let inv = if denom > 0.0 { 1.0 / denom } else { 0.0 };
             acc.fill(0.0);
-            for (kp, &p) in scores.iter().enumerate().take(k_limit) {
-                let w = p * inv;
-                let vr = &vf[kp * stride + h * head_dim..][..head_dim];
-                for (a, &v) in acc.iter_mut().zip(vr) {
-                    *a += w * v;
+            if max_s.is_finite() {
+                let mut denom = 0.0_f32;
+                for s in scores.iter_mut().take(k_limit) {
+                    if s.is_finite() {
+                        *s = (*s - max_s).exp();
+                        denom += *s;
+                    } else {
+                        *s = 0.0;
+                    }
+                }
+                let inv = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+                for (kp, &p) in scores.iter().enumerate().take(k_limit) {
+                    if p == 0.0 {
+                        continue;
+                    }
+                    let w = p * inv;
+                    let vr = &vf[kp * stride + h * head_dim..][..head_dim];
+                    for (a, &v) in acc.iter_mut().zip(vr) {
+                        *a += w * v;
+                    }
                 }
             }
             let base = (q_rel * stride + h * head_dim) * 2;
