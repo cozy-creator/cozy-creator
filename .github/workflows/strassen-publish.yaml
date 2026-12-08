@@ -444,7 +444,7 @@ jobs:
             Write-Host "Downloading CUDA 13.2 network installer..."
             curl.exe -fsSL --retry 5 --retry-all-errors -o $Installer $Url
             if ($LASTEXITCODE -ne 0) { throw "Failed to download CUDA 13.2 network installer" }
-            $Proc = Start-Process -FilePath $Installer -ArgumentList "-s", "nvcc_13.2", "cudart_13.2" -Wait -PassThru
+            $Proc = Start-Process -FilePath $Installer -ArgumentList "-s", "nvcc_13.2", "cudart_13.2", "crt_13.2", "cccl_13.2" -Wait -PassThru
             if ($Proc.ExitCode -ne 0) { throw "CUDA 13.2 installer exited with code $($Proc.ExitCode)" }
             Remove-Item -Force $Installer -ErrorAction SilentlyContinue
           }
