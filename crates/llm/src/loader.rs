@@ -4,12 +4,15 @@
 //! (typed KV entries + tensor descriptors + TensorFS chunk `Location`s) without writing any
 //! GGUF file to disk.
 //!
-//! Supports both:
+//! Supports three component layouts:
 //! 1. Native `tfs import` GGUF checkpoints (`ggml.<type>` encoded tensors + plain tensors +
 //!    optional `<file>.gguf.json` asset with canonical KV and tensor-to-part mapping, including
 //!    llama.cpp's Q/K row permutation).
 //! 2. Raw `ggml` lane checkpoints (`component.config["gguf"]` KV map + `ggml.<type>` or plain
 //!    tensors directly in construction order).
+//! 3. HuggingFace-imported TensorFS checkpoints without pre-baked `config["gguf"]` metadata
+//!    (synthesized in-memory via [`crate::hf_gguf`], excluding vision-only tensors and
+//!    synthesizing `output_norm.weight` for pre-norm checkpoints).
 
 use std::collections::BTreeMap;
 
@@ -534,12 +537,17 @@ pub(crate) fn write_gguf_string(s: &str, out: &mut Vec<u8>) {
 
 /// Returns `true` when `key` belongs strictly to a multimodal vision encoder / projector
 /// (handled by [`crate::mmproj`] / `libmtmd`, never required by `llama_model`'s text graph).
-fn is_vision_only_tensor_key(key: &str) -> bool {
+pub(crate) fn is_vision_only_tensor_key(key: &str) -> bool {
     key.starts_with("model.visual.")
         || key.starts_with("visual.")
+        || key.starts_with("model.vision_tower.")
         || key.starts_with("vision_tower.")
+        || key.starts_with("model.vision_model.")
         || key.starts_with("vision_model.")
+        || key.starts_with("model.multi_modal_projector.")
         || key.starts_with("multi_modal_projector.")
+        || key.starts_with("model.embed_vision.")
+        || key.starts_with("embed_vision.")
         || key.starts_with("v.")
         || key.starts_with("mm.")
 }
@@ -566,6 +574,20 @@ pub enum TensorReadMode {
         cozy_key: String,
         logical_dtype: Dtype,
     },
+    /// Read a 1D `BF16` or `F16` `Body::Data` tensor from [`MappedTensor::sources`] and promote
+    /// elements on-the-fly to `GGML_TYPE_F32` (required by `llama.cpp` CUDA/CPU kernels for 1D
+    /// RMSNorm weights and biases).
+    PromoteDirectToF32 { source_dtype: Dtype },
+    /// Decode a 1D `BF16` or `F16` `Body::Encoded` tensor via [`Checkpoint::read`] and promote
+    /// elements on-the-fly to `GGML_TYPE_F32`.
+    PromoteEncodedToF32 {
+        component: String,
+        cozy_key: String,
+        logical_dtype: Dtype,
+    },
+    /// Synthesize a 1D `F32` tensor filled with `1.0_f32` (used when an early-exit pre-norm
+    /// HuggingFace checkpoint such as `cozy_h3.output == "pre_norm"` omits `output_norm.weight`).
+    SyntheticOnesF32,
 }
 
 /// One tensor mapped from a `cozytensors` checkpoint into `libllama`.
@@ -621,7 +643,25 @@ pub struct TruncationSummary {
 /// Map a HuggingFace Transformers tensor key to its canonical `llama.cpp` GGUF tensor name
 /// (and optional Q/K row-permutation KV suffix) for `arch` using `tensorfs::gguf_names`.
 pub fn map_hf_tensor_to_gguf(arch: &str, hf_key: &str) -> Option<UpstreamToGguf> {
-    gguf_names::map_upstream_to_gguf(arch, hf_key)
+    if let Some(mapped) = gguf_names::map_upstream_to_gguf(arch, hf_key) {
+        return Some(mapped);
+    }
+    if arch == "mistral3" && !hf_key.starts_with("language_model.") {
+        let prefixed = format!("language_model.{hf_key}");
+        if let Some(mapped) = gguf_names::map_upstream_to_gguf(arch, &prefixed) {
+            return Some(mapped);
+        }
+    }
+    if matches!(arch, "qwen3vl" | "qwen35" | "gemma4")
+        && let Some(rest) = hf_key.strip_prefix("model.")
+        && !rest.starts_with("language_model.")
+    {
+        let prefixed = format!("model.language_model.{rest}");
+        if let Some(mapped) = gguf_names::map_upstream_to_gguf(arch, &prefixed) {
+            return Some(mapped);
+        }
+    }
+    None
 }
 
 /// Extract the 0-based language-model transformer block index from a GGUF tensor name
@@ -730,8 +770,17 @@ impl GgufMetadataPlan {
                 LoadError::Metadata(format!("failed to parse {asset_name}: {e}"))
             })?;
             Self::from_import_meta(ck, meta)?
+        } else if component.config.get("gguf").and_then(Json::as_object).is_some() {
+            // Path B1: direct `cozytensors` `ggml.*` / plain component with explicit `config["gguf"]`.
+            Self::from_direct_component(component)?
+        } else if crate::hf_gguf::detect_hf_arch(component).is_some()
+            || crate::hf_gguf::has_hf_config_markers(component)
+        {
+            // Path B2: HuggingFace-imported TensorFS component without pre-baked `config["gguf"]`;
+            // synthesize architecture + tokenizer GGUF KVs in memory via `crate::hf_gguf`.
+            Self::from_hf_component(ck, component)?
         } else {
-            // Path B: direct `cozytensors` `ggml.*` / plain component with `config["gguf"]` KV map.
+            // Path B3: bare `cozytensors` `ggml.*` / plain component with no `gguf` or HF config.
             Self::from_direct_component(component)?
         };
 
@@ -848,9 +897,98 @@ impl GgufMetadataPlan {
                 _ => None,
             });
 
+        let (tensors, tensor_index) =
+            Self::populate_component_tensors(component, &kv, arch_name.as_deref(), false, None)?;
+
+        Ok(Self {
+            version: 3,
+            kv,
+            tensors,
+            tensor_index,
+        })
+    }
+
+    fn from_hf_component(ck: &Checkpoint, component: &Component) -> Result<Self> {
+        let synth = crate::hf_gguf::synthesize_hf_gguf_metadata(ck, component)?;
+        let arch_name = synth.arch.gguf_arch();
+
+        let (mut tensors, mut tensor_index) = Self::populate_component_tensors(
+            component,
+            &synth.kv,
+            Some(arch_name),
+            true,
+            Some(synth.block_count),
+        )?;
+
+        // Pre-norm early-exit checkpoints (e.g. `cozy_h3.output == "pre_norm"`) omit
+        // `output_norm.weight`, which `llama.cpp` `b12466` requires during `load_arch_tensors`.
+        // Synthesize an identity all-1.0 F32 `[embedding_length]` norm tensor so the model loads
+        // cleanly while leaving pre-norm hidden states (`l_out-{layer}`) untouched.
+        if !tensor_index.contains_key("output_norm.weight") {
+            let f32_ty = GgmlType::by_name("f32").expect("f32 is a built-in ggml type");
+            let nbytes = f32_ty
+                .bytes(synth.embedding_length)
+                .ok_or_else(|| LoadError::Metadata("output_norm.weight byte length overflow".into()))?;
+            let idx = tensors.len();
+            tensor_index.insert("output_norm.weight".to_owned(), idx);
+            tensors.push(MappedTensor {
+                llama_name: "output_norm.weight".to_owned(),
+                ggml_type_id: f32_ty.id,
+                ggml_type_name: f32_ty.name.to_owned(),
+                ne: vec![synth.embedding_length],
+                nbytes,
+                sources: Vec::new(),
+                permute_heads: None,
+                read_mode: TensorReadMode::SyntheticOnesF32,
+            });
+        }
+
+        Ok(Self {
+            version: 3,
+            kv: synth.kv,
+            tensors,
+            tensor_index,
+        })
+    }
+
+    fn populate_component_tensors(
+        component: &Component,
+        kv: &[(String, GgufValue)],
+        arch_name: Option<&str>,
+        skip_all_vision: bool,
+        block_cap: Option<usize>,
+    ) -> Result<(Vec<MappedTensor>, BTreeMap<String, usize>)> {
         let mut tensors = Vec::with_capacity(component.tensors.len());
         let mut tensor_index = BTreeMap::new();
         for tensor in &component.tensors {
+            // In HF-synthesized text loading, exclude ALL vision-only tensors (`model.visual.*`,
+            // `visual.*`, `vision_tower.*`, `multi_modal_projector.*`, `v.*`, `mm.*`) cleanly —
+            // they belong strictly in `crate::mmproj`, never in the text LLM `gguf_context`.
+            if skip_all_vision && is_vision_only_tensor_key(&tensor.key) {
+                continue;
+            }
+
+            let (llama_name, permute_heads) = if let Some(arch) = arch_name
+                && let Some(mapped) = map_hf_tensor_to_gguf(arch, &tensor.key)
+            {
+                let heads = match mapped.permute_kv.as_deref() {
+                    Some(kv_suffix) => Some(resolve_permute_heads(kv, arch, kv_suffix)?),
+                    None => None,
+                };
+                (mapped.gguf_name, heads)
+            } else {
+                (tensor.key.clone(), None)
+            };
+
+            if skip_all_vision && is_vision_only_tensor_key(&llama_name) {
+                continue;
+            }
+            if let Some(cap) = block_cap
+                && parse_gguf_block_index(&llama_name).is_some_and(|bid| bid >= cap)
+            {
+                continue;
+            }
+
             // Vision-only tensors such as Qwen3-VL's 5D `model.visual.patch_embed.proj.weight`
             // or FP8-quantized ViT weights cannot be represented directly in llama.cpp's text
             // `gguf_context`; they are synthesized separately into `mmproj` by `crate::mmproj`.
@@ -859,24 +997,48 @@ impl GgufMetadataPlan {
                 Err(_) if is_vision_only_tensor_key(&tensor.key) => continue,
                 Err(err) => return Err(err),
             };
-            let ty = resolved.ggml_type;
+            let mut ty = resolved.ggml_type;
             let extras = resolved.companions;
             if tensor.shape.len() > GGML_MAX_DIMS && is_vision_only_tensor_key(&tensor.key) {
                 continue;
             }
             let ne = cozy_shape_to_ggml_ne(&tensor.key, ty, &tensor.shape)?;
             let numel: u64 = ne.iter().product();
-            let nbytes = ty.bytes(numel).expect("validated by cozy_shape_to_ggml_ne");
+            let src_nbytes = ty.bytes(numel).expect("validated by cozy_shape_to_ggml_ne");
+            // In `llama.cpp`, 1D norm & bias tensors must be `GGML_TYPE_F32` (never `BF16`/`F16`);
+            // keeping 1D norms as `BF16` pushes them off CUDA0 onto CPU and triggers
+            // `ggml-cpu/binary-ops.cpp` aborts on `dst: f32, src0: f32, src1: bf16`.
+            let promote_1d_f32 = skip_all_vision
+                && tensor.shape.len() == 1
+                && matches!(tensor.dtype, Dtype::BF16 | Dtype::F16);
+            let mut nbytes = src_nbytes;
             let (sources, read_mode) = match resolved.source {
                 ResolvedSource::Direct(loc) => {
-                    if loc.length != nbytes {
+                    if loc.length != src_nbytes {
                         return Err(LoadError::ByteLengthMismatch {
                             tensor: tensor.key.clone(),
-                            expected: nbytes,
+                            expected: src_nbytes,
                             found: loc.length,
                         });
                     }
-                    (vec![loc], TensorReadMode::Direct)
+                    if promote_1d_f32 {
+                        let f32_ty = GgmlType::by_name("f32").expect("f32 is a built-in ggml type");
+                        nbytes = f32_ty.bytes(numel).ok_or_else(|| LoadError::InvalidShape {
+                            tensor: tensor.key.clone(),
+                            shape: tensor.shape.clone(),
+                            ggml_type: f32_ty.name.to_owned(),
+                            detail: "promoted f32 byte length overflows u64".into(),
+                        })?;
+                        ty = f32_ty;
+                        (
+                            vec![loc],
+                            TensorReadMode::PromoteDirectToF32 {
+                                source_dtype: tensor.dtype.clone(),
+                            },
+                        )
+                    } else {
+                        (vec![loc], TensorReadMode::Direct)
+                    }
                 }
                 ResolvedSource::TranscodeEncodedToQ8_0 { logical_dtype } => (
                     Vec::new(),
@@ -886,26 +1048,35 @@ impl GgufMetadataPlan {
                         logical_dtype,
                     },
                 ),
-                ResolvedSource::DecodeEncodedLogical { logical_dtype } => (
-                    Vec::new(),
-                    TensorReadMode::DecodeEncodedLogical {
-                        component: component.name.clone(),
-                        cozy_key: tensor.key.clone(),
-                        logical_dtype,
-                    },
-                ),
-            };
-
-            let (llama_name, permute_heads) = if let Some(arch) = arch_name.as_deref()
-                && let Some(mapped) = map_hf_tensor_to_gguf(arch, &tensor.key)
-            {
-                let heads = match mapped.permute_kv.as_deref() {
-                    Some(kv_suffix) => Some(resolve_permute_heads(&kv, arch, kv_suffix)?),
-                    None => None,
-                };
-                (mapped.gguf_name, heads)
-            } else {
-                (tensor.key.clone(), None)
+                ResolvedSource::DecodeEncodedLogical { logical_dtype } => {
+                    if promote_1d_f32 && matches!(logical_dtype, Dtype::BF16 | Dtype::F16) {
+                        let f32_ty = GgmlType::by_name("f32").expect("f32 is a built-in ggml type");
+                        nbytes = f32_ty.bytes(numel).ok_or_else(|| LoadError::InvalidShape {
+                            tensor: tensor.key.clone(),
+                            shape: tensor.shape.clone(),
+                            ggml_type: f32_ty.name.to_owned(),
+                            detail: "promoted f32 byte length overflows u64".into(),
+                        })?;
+                        ty = f32_ty;
+                        (
+                            Vec::new(),
+                            TensorReadMode::PromoteEncodedToF32 {
+                                component: component.name.clone(),
+                                cozy_key: tensor.key.clone(),
+                                logical_dtype,
+                            },
+                        )
+                    } else {
+                        (
+                            Vec::new(),
+                            TensorReadMode::DecodeEncodedLogical {
+                                component: component.name.clone(),
+                                cozy_key: tensor.key.clone(),
+                                logical_dtype,
+                            },
+                        )
+                    }
+                }
             };
 
             if tensor_index.contains_key(&llama_name) {
@@ -985,12 +1156,7 @@ impl GgufMetadataPlan {
             }
         }
 
-        Ok(Self {
-            version: 3,
-            kv,
-            tensors,
-            tensor_index,
-        })
+        Ok((tensors, tensor_index))
     }
 
     /// Return `general.architecture` from the plan's GGUF KV table if present.
@@ -1265,6 +1431,56 @@ impl GgufMetadataPlan {
                 }
                 pack_logical_to_q8_0(logical_dtype, &decoded, dst, llama_name)?;
             }
+            TensorReadMode::PromoteDirectToF32 { source_dtype } => {
+                let mut src_total = 0usize;
+                for loc in &info.sources {
+                    let len = usize::try_from(loc.length).map_err(|_| {
+                        LoadError::Metadata(format!(
+                            "source chunk length {} overflows usize for `{llama_name}`",
+                            loc.length
+                        ))
+                    })?;
+                    src_total = src_total.checked_add(len).ok_or_else(|| {
+                        LoadError::Metadata(format!("source byte length overflow for `{llama_name}`"))
+                    })?;
+                }
+                if src_total.checked_mul(2) != Some(dst.len()) {
+                    return Err(LoadError::ByteLengthMismatch {
+                        tensor: llama_name.to_owned(),
+                        expected: (dst.len() / 2) as u64,
+                        found: src_total as u64,
+                    });
+                }
+                let mut raw = vec![0u8; src_total];
+                let mut cursor = 0usize;
+                for loc in &info.sources {
+                    let len = loc.length as usize;
+                    ck.bytes_into(loc, &mut raw[cursor..cursor + len])?;
+                    cursor += len;
+                }
+                promote_16bit_to_f32(source_dtype, &raw, dst, llama_name)?;
+            }
+            TensorReadMode::PromoteEncodedToF32 {
+                component,
+                cozy_key,
+                logical_dtype,
+            } => {
+                let decoded = ck.read(component, cozy_key)?;
+                promote_16bit_to_f32(logical_dtype, &decoded, dst, llama_name)?;
+            }
+            TensorReadMode::SyntheticOnesF32 => {
+                if !dst.len().is_multiple_of(4) {
+                    return Err(LoadError::ByteLengthMismatch {
+                        tensor: llama_name.to_owned(),
+                        expected: (dst.len() as u64).next_multiple_of(4),
+                        found: dst.len() as u64,
+                    });
+                }
+                let one = 1.0f32.to_le_bytes();
+                for chunk in dst.as_chunks_mut::<4>().0 {
+                    *chunk = one;
+                }
+            }
         }
         Ok(())
     }
@@ -1304,6 +1520,43 @@ impl GgufMetadataPlan {
         out.resize(padded, 0);
         Ok(out)
     }
+}
+
+/// Promote contiguous `BF16` or `F16` bytes into `F32` little-endian bytes (`dst.len() == src.len() * 2`).
+fn promote_16bit_to_f32(
+    source_dtype: &Dtype,
+    src: &[u8],
+    dst: &mut [u8],
+    tensor_name: &str,
+) -> Result<()> {
+    if !src.len().is_multiple_of(2) || src.len().checked_mul(2) != Some(dst.len()) {
+        return Err(LoadError::ByteLengthMismatch {
+            tensor: tensor_name.to_owned(),
+            expected: (src.len() as u64).saturating_mul(2),
+            found: dst.len() as u64,
+        });
+    }
+    match source_dtype {
+        Dtype::BF16 => {
+            for (in_pair, out_quad) in src.as_chunks::<2>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
+                let f = decode::elem::bf16(u16::from_le_bytes(*in_pair));
+                *out_quad = f.to_le_bytes();
+            }
+        }
+        Dtype::F16 => {
+            for (in_pair, out_quad) in src.as_chunks::<2>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
+                let f = decode::elem::f16(u16::from_le_bytes(*in_pair));
+                *out_quad = f.to_le_bytes();
+            }
+        }
+        other => {
+            return Err(LoadError::UnsupportedEncoding {
+                tensor: tensor_name.to_owned(),
+                detail: format!("cannot promote dtype {other} to f32 (expected BF16 or F16)"),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Pack contiguous decoded logical tensor bytes (`F32`, `F16`, or `BF16`) into 34-byte
