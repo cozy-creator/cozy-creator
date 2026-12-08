@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use strassen::v1::ctx::StepCtx;
+use strassen::v1::engine::Engine;
 use strassen::v1::nn::{
     Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, add_in_place, cat,
     clamp_in_place, copy_into, kaiser_sinc_resample1d, pad_1d_replicate, scale_in_place,
@@ -725,6 +726,7 @@ fn scratch_from_f32(ctx: &StepCtx, vals: &[f32], shape: &[usize]) -> Result<Tens
 
 /// Strict-FP32 elementwise add `a + b` allocated from scratch via native `nn::add_in_place`
 /// (zero host round-trips on CUDA).
+#[cfg(test)]
 fn f32_add(ctx: &StepCtx, a: &Tensor, b: &Tensor) -> Result<Tensor> {
     enforce_strict_f32(a, "f32_add lhs")?;
     enforce_strict_f32(b, "f32_add rhs")?;
@@ -745,6 +747,7 @@ fn f32_add(ctx: &StepCtx, a: &Tensor, b: &Tensor) -> Result<Tensor> {
 
 /// Strict-FP32 scalar multiply `x * scale` allocated from scratch via native `nn::scale_in_place`
 /// (zero host round-trips on CUDA).
+#[cfg(test)]
 fn f32_scale(ctx: &StepCtx, x: &Tensor, scale: f32) -> Result<Tensor> {
     enforce_strict_f32(x, "f32_scale input")?;
     let x_c = x.contiguous(ctx)?;
@@ -756,6 +759,7 @@ fn f32_scale(ctx: &StepCtx, x: &Tensor, scale: f32) -> Result<Tensor> {
 
 /// Strict-FP32 clamp to `[min_val, max_val]` allocated from scratch via native `nn::clamp_in_place`
 /// (zero host round-trips on CUDA).
+#[cfg(test)]
 fn f32_clamp(ctx: &StepCtx, x: &Tensor, min_val: f32, max_val: f32) -> Result<Tensor> {
     enforce_strict_f32(x, "f32_clamp input")?;
     let x_c = x.contiguous(ctx)?;
@@ -885,15 +889,21 @@ impl Activation1dSnakeBeta {
 
     fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
         enforce_strict_f32(x, "Activation1dSnakeBeta input")?;
-        let up = kaiser_sinc_resample1d(ctx, x, self.up_filter.as_tensor(), self.ratio, true)?;
-        let act = snake_beta(ctx, &up, self.alpha.as_tensor(), self.beta.as_tensor(), true)?;
-        Ok(kaiser_sinc_resample1d(
-            ctx,
-            &act,
-            self.down_filter.as_tensor(),
-            self.ratio,
-            false,
-        )?)
+        let (b, c, l) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
+        if l == 0 {
+            return Err(MinimaxH3Error::Geometry(
+                "Activation1dSnakeBeta requires non-empty temporal length L >= 1".into(),
+            ));
+        }
+        // Rewind 2x-upsampled intermediates (`up`, `act`, `down`) immediately so BigVGAN
+        // activations never accumulate multi-GiB scratch across 7 upsample stages.
+        Ok(ctx.scoped_out([b, c, l], DType::F32, |s, out| {
+            let up = kaiser_sinc_resample1d(s, x, self.up_filter.as_tensor(), self.ratio, true)?;
+            let act = snake_beta(s, &up, self.alpha.as_tensor(), self.beta.as_tensor(), true)?;
+            let down =
+                kaiser_sinc_resample1d(s, &act, self.down_filter.as_tensor(), self.ratio, false)?;
+            copy_into(s, &down, out)
+        })?)
     }
 }
 
@@ -908,19 +918,23 @@ struct EncoderResidualUnit {
 
 impl EncoderResidualUnit {
     fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let h = snake1d(ctx, x, self.snake1.as_tensor(), None)?;
-        let h = self.conv1.forward(ctx, &h)?;
-        let h = snake1d(ctx, &h, self.snake2.as_tensor(), None)?;
-        let res = self.conv2.forward(ctx, &h)?;
-        let x_len = x.dim(2)?;
-        let r_len = res.dim(2)?;
-        let shortcut = if x_len > r_len {
-            let pad = (x_len - r_len) / 2;
-            x.narrow(2, pad, r_len)?.contiguous(ctx)?
-        } else {
-            x.clone()
-        };
-        f32_add(ctx, &shortcut, &res)
+        let (b, c, x_len) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
+        let l1 = self.conv1.output_len(x_len)?;
+        let r_len = self.conv2.output_len(l1)?;
+        Ok(ctx.scoped_out([b, c, r_len], DType::F32, |s, out| {
+            let h = snake1d(s, x, self.snake1.as_tensor(), None)?;
+            let h = self.conv1.forward(s, &h)?;
+            let h = snake1d(s, &h, self.snake2.as_tensor(), None)?;
+            let res = self.conv2.forward(s, &h)?;
+            let shortcut = if x_len > r_len {
+                let pad = (x_len - r_len) / 2;
+                x.narrow(2, pad, r_len)?.contiguous(s)?
+            } else {
+                x.contiguous(s)?
+            };
+            copy_into(s, &shortcut, out)?;
+            add_in_place(s, out, &res)
+        })?)
     }
 }
 
@@ -934,12 +948,24 @@ struct EncoderStage {
 
 impl EncoderStage {
     fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let mut h = x.clone();
+        let mut l = x.dim(2)?;
         for unit in &self.res_units {
-            h = unit.forward(ctx, &h)?;
+            l = unit.conv2.output_len(unit.conv1.output_len(l)?)?;
         }
-        let h = snake1d(ctx, &h, self.snake.as_tensor(), None)?;
-        Ok(self.down_conv.forward(ctx, &h)?)
+        let out_l = self.down_conv.output_len(l)?;
+        let b = x.dim(0)?;
+        let out_c = self.down_conv.config.out_channels;
+        Ok(ctx.scoped_out([b, out_c, out_l], DType::F32, |s, out| {
+            let mut h = x.clone();
+            for unit in &self.res_units {
+                h = unit
+                    .forward(s, &h)
+                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+            }
+            let h = snake1d(s, &h, self.snake.as_tensor(), None)?;
+            let down = self.down_conv.forward(s, &h)?;
+            copy_into(s, &down, out)
+        })?)
     }
 }
 
@@ -1154,6 +1180,23 @@ impl AudioPosterior {
     }
 }
 
+/// RAII guard releasing a single bound audio VAE weight group from `Engine` when the last
+/// clone of [`H3AudioEncoder`] / [`H3AudioDecoder`] drops (token-guarded so dropping an older
+/// instance never evicts a newer reload on the same engine).
+#[derive(Debug)]
+struct WeightGroupReleaseGuard {
+    engine: Arc<Engine>,
+    group: &'static str,
+    token: u64,
+}
+
+impl Drop for WeightGroupReleaseGuard {
+    fn drop(&mut self) {
+        self.engine
+            .release_weight_group_if_token(self.group, self.token);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct H3AudioEncoderWeights {
     conv_in: Conv1d,
@@ -1171,6 +1214,7 @@ pub struct H3AudioEncoder {
     hop_length: usize,
     pinned: PinnedModule<H3AudioEncoderWeights>,
     pre_block: AudioPreBlock,
+    _region_guard: Arc<WeightGroupReleaseGuard>,
 }
 
 impl H3AudioEncoder {
@@ -1245,13 +1289,22 @@ struct AmpBlock1 {
 
 impl AmpBlock1 {
     fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let mut h = x.clone();
+        enforce_strict_f32(x, "AmpBlock1 input")?;
+        let x_c = x.contiguous(ctx)?;
+        let mut h = ctx.alloc_like(&x_c)?;
+        copy_into(ctx, &x_c, &mut h)?;
         for i in 0..self.convs1.len() {
-            let r = self.acts1[i].forward(ctx, &h)?;
-            let r = self.convs1[i].forward(ctx, &r)?;
-            let r = self.acts2[i].forward(ctx, &r)?;
-            let r = self.convs2[i].forward(ctx, &r)?;
-            h = f32_add(ctx, &h, &r)?;
+            ctx.scope(|s| {
+                let r = self.acts1[i]
+                    .forward(s, &h)
+                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                let r = self.convs1[i].forward(s, &r)?;
+                let r = self.acts2[i]
+                    .forward(s, &r)
+                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                let r = self.convs2[i].forward(s, &r)?;
+                add_in_place(s, &mut h, &r)
+            })?;
         }
         Ok(h)
     }
@@ -1272,8 +1325,10 @@ struct H3AudioDecoderWeights {
 /// with zero host round-trips during GPU decoding.
 #[derive(Debug, Clone)]
 pub struct H3AudioDecoder {
+    hop_length: usize,
     num_kernels: usize,
     pinned: PinnedModule<H3AudioDecoderWeights>,
+    _region_guard: Arc<WeightGroupReleaseGuard>,
 }
 
 impl H3AudioDecoder {
@@ -1293,12 +1348,27 @@ impl H3AudioDecoder {
                 latents.shape()
             )));
         }
-        let mut out: Option<Result<Tensor>> = None;
-        self.pinned.with_pinned(ctx, |w| {
-            out = Some(self.decode_mono_pinned(ctx, w, latents));
-            Ok(())
+        let batch = latents.dim(0)?;
+        let n_aud = latents.dim(2)?;
+        let out_samples = n_aud
+            .checked_mul(self.hop_length)
+            .ok_or_else(|| MinimaxH3Error::Geometry("decode_mono output sample count overflow".into()))?;
+        let mut inner_err: Option<MinimaxH3Error> = None;
+        let out = ctx.scoped_out([batch, 1, out_samples], DType::F32, |s, dst| {
+            self.pinned.with_pinned(s, |w| {
+                match self.decode_mono_pinned(s, w, latents) {
+                    Ok(pcm) => copy_into(s, &pcm.contiguous(s)?, dst),
+                    Err(e) => {
+                        inner_err = Some(e);
+                        Ok(())
+                    }
+                }
+            })
         })?;
-        out.expect("with_pinned executes closure exactly once")
+        if let Some(err) = inner_err {
+            return Err(err);
+        }
+        Ok(out)
     }
 
     fn decode_mono_pinned(
@@ -1307,29 +1377,53 @@ impl H3AudioDecoder {
         w: &H3AudioDecoderWeights,
         latents: &Tensor,
     ) -> Result<Tensor> {
-        let mut h = w.dec_in_proj.forward(ctx, latents)?;
-        h = w.conv_pre.forward(ctx, &h)?;
+        let b = latents.dim(0)?;
+        let l0 = w
+            .conv_pre
+            .output_len(w.dec_in_proj.output_len(latents.dim(2)?)?)?;
+        let mut h = ctx.scoped_out([b, w.conv_pre.config.out_channels, l0], DType::F32, |s, out| {
+            let p = w.dec_in_proj.forward(s, latents)?;
+            let c = w.conv_pre.forward(s, &p)?;
+            copy_into(s, &c, out)
+        })?;
 
+        if self.num_kernels == 0 {
+            return Err(MinimaxH3Error::Config(
+                "BigVGAN decoder stage has zero resblocks".into(),
+            ));
+        }
         let inv_k = 1.0f32 / (self.num_kernels as f32);
         for (i, up) in w.ups.iter().enumerate() {
-            h = up.forward(ctx, &h)?;
-            let mut acc: Option<Tensor> = None;
-            for j in 0..self.num_kernels {
-                let rb_out = w.resblocks[i * self.num_kernels + j].forward(ctx, &h)?;
-                acc = match acc {
-                    None => Some(rb_out),
-                    Some(prev) => Some(f32_add(ctx, &prev, &rb_out)?),
-                };
-            }
-            let sum = acc.ok_or_else(|| {
-                MinimaxH3Error::Config("BigVGAN decoder stage has zero resblocks".into())
+            let out_l = up.output_len(h.dim(2)?)?;
+            let out_c = up.config.out_channels;
+            h = ctx.scoped_out([b, out_c, out_l], DType::F32, |s, stage_out| {
+                let up_h = up.forward(s, &h)?;
+                for j in 0..self.num_kernels {
+                    s.scope(|s2| {
+                        let rb_out = w.resblocks[i * self.num_kernels + j]
+                            .forward(s2, &up_h)
+                            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                        if j == 0 {
+                            copy_into(s2, &rb_out, stage_out)
+                        } else {
+                            add_in_place(s2, stage_out, &rb_out)
+                        }
+                    })?;
+                }
+                scale_in_place(s, stage_out, inv_k)
             })?;
-            h = f32_scale(ctx, &sum, inv_k)?;
         }
 
-        let h = w.activation_post.forward(ctx, &h)?;
-        let h = w.conv_post.forward(ctx, &h)?;
-        f32_clamp(ctx, &h, -1.0, 1.0)
+        let out_l = w.conv_post.output_len(h.dim(2)?)?;
+        Ok(ctx.scoped_out([b, 1, out_l], DType::F32, |s, out| {
+            let a = w
+                .activation_post
+                .forward(s, &h)
+                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+            let c = w.conv_post.forward(s, &a)?;
+            copy_into(s, &c, out)?;
+            clamp_in_place(s, out, -1.0, 1.0)
+        })?)
     }
 }
 
@@ -1809,14 +1903,29 @@ impl H3AudioVae {
             mlp_w2_b: get("pre_block.mlp.w2.bias")?.to_vec(),
         };
 
+        let engine = Arc::clone(ctx.engine());
+        let encoder_token = engine.mark_weight_group("audio_vae_encoder");
+        let decoder_token = engine.mark_weight_group("audio_vae_decoder");
+
         let encoder = H3AudioEncoder {
             hop_length: config.hop_length(),
             pinned: encoder_pinned,
             pre_block,
+            _region_guard: Arc::new(WeightGroupReleaseGuard {
+                engine: Arc::clone(&engine),
+                group: "audio_vae_encoder",
+                token: encoder_token,
+            }),
         };
         let decoder = H3AudioDecoder {
+            hop_length: config.hop_length(),
             num_kernels,
             pinned: decoder_pinned,
+            _region_guard: Arc::new(WeightGroupReleaseGuard {
+                engine,
+                group: "audio_vae_decoder",
+                token: decoder_token,
+            }),
         };
 
         Ok(Self {
@@ -1876,6 +1985,9 @@ impl H3AudioVae {
     /// Encode stereo 32 kHz FP32 PCM `[2, samples]` into normalized, channel-major packed
     /// posterior-mean latents `[2 * N_aud, latent_channels]` (left rows `0..N_aud`, then right
     /// rows `N_aud..2*N_aud`), NEVER sampling the posterior!
+    ///
+    /// Processes left and right channels in separate lexical scratch scopes so all intermediate
+    /// activations from channel 0 rewind cleanly before channel 1 runs (halving peak GPU VRAM).
     pub fn encode_stereo(&self, ctx: &StepCtx, stereo_pcm: &Tensor) -> Result<Tensor> {
         enforce_strict_f32(stereo_pcm, "H3AudioVae::encode_stereo input")?;
         if stereo_pcm.ndim() != 2 || stereo_pcm.dim(0)? != H3_AUDIO_CHANNELS as usize {
@@ -1885,21 +1997,48 @@ impl H3AudioVae {
             )));
         }
         let samples = stereo_pcm.dim(1)?;
-        let mono_batch = stereo_pcm.contiguous(ctx)?.view([2, 1, samples])?;
-        let posterior = self.encoder.encode_mono(ctx, &mono_batch)?;
-        // Always posterior mean (`.mode()`, NEVER sampled).
-        let mean = posterior.mode();
         let lc = self.config.latent_channels;
-        let n_aud = mean.dim(2)?;
-        let raw = ctx.to_host_f32(&mean.contiguous(ctx)?)?;
+        let mut channel_means: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+        let mut n_aud_opt: Option<usize> = None;
 
+        for (ch, slot) in channel_means.iter_mut().enumerate() {
+            let mut ch_res: Option<Result<(usize, Vec<f32>)>> = None;
+            ctx.scope(|s| {
+                let mono = stereo_pcm
+                    .narrow(0, ch, 1)?
+                    .contiguous(s)?
+                    .view([1, 1, samples])?;
+                let res = self.encoder.encode_mono(s, &mono).and_then(|posterior| {
+                    // Always posterior mean (`.mode()`, NEVER sampled).
+                    let mean = posterior.mode();
+                    let n_aud = mean.dim(2)?;
+                    let raw = s.to_host_f32(&mean.contiguous(s)?)?;
+                    Ok((n_aud, raw))
+                });
+                ch_res = Some(res);
+                Ok(())
+            })?;
+            let (n_aud, raw) = ch_res.expect("scope executes closure exactly once")?;
+            if let Some(prev) = n_aud_opt {
+                if prev != n_aud {
+                    return Err(MinimaxH3Error::Geometry(format!(
+                        "encode_stereo channel {ch} latent length {n_aud} != channel 0 length {prev}"
+                    )));
+                }
+            } else {
+                n_aud_opt = Some(n_aud);
+            }
+            *slot = raw;
+        }
+
+        let n_aud = n_aud_opt.unwrap_or(0);
         // Normalize per channel and pack channel-major: [2, lc, n_aud] -> [2 * n_aud, lc].
         let mut packed = vec![0.0f32; 2 * n_aud * lc];
-        for ch in 0..2 {
+        for (ch, raw) in channel_means.iter().enumerate() {
             for t in 0..n_aud {
                 let row = ch * n_aud + t;
                 for c in 0..lc {
-                    let z = raw[(ch * lc + c) * n_aud + t];
+                    let z = raw[c * n_aud + t];
                     packed[row * lc + c] =
                         (z - self.config.latents_mean[c]) / self.config.latents_std[c];
                 }
@@ -1910,6 +2049,10 @@ impl H3AudioVae {
 
     /// Decode channel-major packed normalized stereo latents `[2 * N_aud, latent_channels]` into
     /// 32 kHz stereo FP32 PCM `[2, N_aud * hop_length]` clamped to `[-1.0, 1.0]`.
+    ///
+    /// Processes left and right channels in separate lexical scratch scopes directly into the
+    /// pre-allocated `[2, out_samples]` output tensor so channel 0 intermediates rewind cleanly
+    /// before channel 1 runs (halving peak GPU VRAM with zero host PCM bounce).
     pub fn decode_stereo(&self, ctx: &StepCtx, packed_latents: &Tensor) -> Result<Tensor> {
         enforce_strict_f32(packed_latents, "H3AudioVae::decode_stereo input")?;
         let lc = self.config.latent_channels;
@@ -1927,23 +2070,54 @@ impl H3AudioVae {
         }
         let n_aud = rows / 2;
         let packed = ctx.to_host_f32(&packed_latents.contiguous(ctx)?)?;
+        let out_samples = n_aud
+            .checked_mul(self.config.hop_length())
+            .ok_or_else(|| {
+                MinimaxH3Error::Geometry("decode_stereo output sample count overflow".into())
+            })?;
+        let out = ctx.alloc([H3_AUDIO_CHANNELS as usize, out_samples], DType::F32)?;
 
-        // Unpack [2 * n_aud, lc] -> [2, lc, n_aud] and denormalize z * std + mean.
-        let mut denorm = vec![0.0f32; 2 * lc * n_aud];
-        for ch in 0..2 {
+        for ch in 0..(H3_AUDIO_CHANNELS as usize) {
+            let mut denorm = vec![0.0f32; lc * n_aud];
             for t in 0..n_aud {
                 let row = ch * n_aud + t;
                 for c in 0..lc {
                     let z = packed[row * lc + c];
-                    denorm[(ch * lc + c) * n_aud + t] =
+                    denorm[c * n_aud + t] =
                         z * self.config.latents_std[c] + self.config.latents_mean[c];
                 }
             }
+            let mut ch_err: Option<MinimaxH3Error> = None;
+            ctx.scope(|s| {
+                let latents = match scratch_from_f32(s, &denorm, &[1, lc, n_aud]) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        ch_err = Some(e);
+                        return Ok(());
+                    }
+                };
+                let decoded = match self.decoder.decode_mono(s, &latents) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        ch_err = Some(e);
+                        return Ok(());
+                    }
+                };
+                let dec_samples = decoded.dim(2)?;
+                if dec_samples != out_samples {
+                    ch_err = Some(MinimaxH3Error::Geometry(format!(
+                        "decode_stereo channel {ch} decoded {dec_samples} samples != expected {out_samples}"
+                    )));
+                    return Ok(());
+                }
+                let mut dst_ch = out.narrow(0, ch, 1)?.view([1, 1, out_samples])?;
+                copy_into(s, &decoded.contiguous(s)?, &mut dst_ch)
+            })?;
+            if let Some(err) = ch_err {
+                return Err(err);
+            }
         }
-        let latents = scratch_from_f32(ctx, &denorm, &[2, lc, n_aud])?;
-        let decoded = self.decoder.decode_mono(ctx, &latents)?;
-        let out_samples = decoded.dim(2)?;
-        Ok(decoded.contiguous(ctx)?.view([2, out_samples])?)
+        Ok(out)
     }
 }
 
@@ -2259,5 +2433,218 @@ mod tests {
             strassen::v1::tensor::StorageRef::Scratch { .. }
         ));
         assert_eq!(dec.shape(), &[2, 1, H3_AUDIO_HOP_LENGTH as usize]);
+    }
+
+    #[test]
+    fn audio_pre_block_enforces_strict_f32_causality_and_returns_scratch_tensor() {
+        let ctx = StepCtx::new(4 * 1024 * 1024);
+        ctx.begin_step();
+        let cfg = H3AudioVaeConfig::tiny_hop800();
+        let vae = H3AudioVae::synthetic(cfg.clone(), 9001, &ctx).expect("synthetic tiny VAE");
+        let pre = &vae.encoder().pre_block;
+
+        // BF16 / F16 rejected loudly.
+        let bf16_in = ctx
+            .from_host_f32_as_bf16(&vec![0.1; cfg.latent_dim * 3], [1, cfg.latent_dim, 3])
+            .unwrap();
+        let err = pre
+            .forward(&ctx, &bf16_in)
+            .expect_err("AudioPreBlock must reject BF16");
+        assert!(err.to_string().contains("DType::F32"), "got: {err}");
+
+        let f16_in = Tensor::from_host_bytes(
+            vec![0u8; 2 * cfg.latent_dim * 3],
+            [1, cfg.latent_dim, 3],
+            DType::Fp16,
+        )
+        .unwrap();
+        let err = pre
+            .forward(&ctx, &f16_in)
+            .expect_err("AudioPreBlock must reject FP16");
+        assert!(err.to_string().contains("DType::F32"), "got: {err}");
+
+        // Build two sequences identical at t=0,1 and differing only at t=2 (causal check).
+        let seq_len = 3usize;
+        let mut x1 = vec![0.0f32; cfg.latent_dim * seq_len];
+        for c in 0..cfg.latent_dim {
+            for t in 0..seq_len {
+                x1[c * seq_len + t] = ((c as f32) * 0.13 + (t as f32) * 0.37).sin();
+            }
+        }
+        let mut x2 = x1.clone();
+        for c in 0..cfg.latent_dim {
+            x2[c * seq_len + 2] += if c.is_multiple_of(2) { 1.5 } else { -1.5 };
+        }
+        let t1 = scratch_from_f32(&ctx, &x1, &[1, cfg.latent_dim, seq_len]).unwrap();
+        let t2 = scratch_from_f32(&ctx, &x2, &[1, cfg.latent_dim, seq_len]).unwrap();
+
+        let y1 = pre.forward(&ctx, &t1).expect("pre_block forward 1");
+        let y2 = pre.forward(&ctx, &t2).expect("pre_block forward 2");
+        assert_eq!(y1.dtype(), DType::F32);
+        assert_eq!(y1.shape(), &[1, cfg.latent_channels, seq_len]);
+        assert!(matches!(
+            y1.storage(),
+            strassen::v1::tensor::StorageRef::Scratch { .. }
+        ));
+
+        let v1 = ctx.to_host_f32(&y1).unwrap();
+        let v2 = ctx.to_host_f32(&y2).unwrap();
+        // Causal SDPA invariant: t=0 and t=1 must be bit-identical despite mutating t=2.
+        for c in 0..cfg.latent_channels {
+            for t in 0..2 {
+                assert_eq!(
+                    v1[c * seq_len + t],
+                    v2[c * seq_len + t],
+                    "causal leak at c={c}, t={t}"
+                );
+            }
+        }
+        // t=2 must actually change.
+        let mut diff_t2 = 0.0f32;
+        for c in 0..cfg.latent_channels {
+            diff_t2 = diff_t2.max((v1[c * seq_len + 2] - v2[c * seq_len + 2]).abs());
+        }
+        assert!(diff_t2 > 1e-4, "expected t=2 output to differ, max diff={diff_t2}");
+    }
+
+    #[test]
+    fn stereo_channel_scoped_encode_decode_matches_batched_mono_and_rewinds_scratch() {
+        let ctx = StepCtx::new(4 * 1024 * 1024);
+        ctx.begin_step();
+        let cfg = H3AudioVaeConfig::tiny_hop800();
+        let lc = cfg.latent_channels;
+        let vae = H3AudioVae::synthetic(cfg.clone(), 4242, &ctx).expect("synthetic tiny VAE");
+
+        let n_ticks = 2usize;
+        let samples = n_ticks * cfg.hop_length();
+        let mut pcm = Vec::with_capacity(2 * samples);
+        for t in 0..samples {
+            pcm.push(0.4 * (2.0 * std::f32::consts::PI * 330.0 * (t as f32) / 32_000.0).sin());
+        }
+        for t in 0..samples {
+            pcm.push(0.35 * (2.0 * std::f32::consts::PI * 550.0 * (t as f32) / 32_000.0).cos());
+        }
+        let pcm_t = ctx.from_host_f32(&pcm, [2, samples]).unwrap();
+
+        // 1. Compare channel-scoped encode_stereo against batched B=2 encode_mono.
+        let stereo_lat = vae.encode_stereo(&ctx, &pcm_t).expect("encode_stereo");
+        let stereo_vals = ctx.to_host_f32(&stereo_lat).unwrap();
+
+        let mono_batch = pcm_t.view([2, 1, samples]).unwrap();
+        let batched_post = vae.encoder().encode_mono(&ctx, &mono_batch).expect("encode_mono B=2");
+        let batched_raw = ctx.to_host_f32(&batched_post.mode().contiguous(&ctx).unwrap()).unwrap();
+        for ch in 0..2 {
+            for t in 0..n_ticks {
+                for c in 0..lc {
+                    let expected = (batched_raw[(ch * lc + c) * n_ticks + t]
+                        - cfg.latents_mean[c])
+                        / cfg.latents_std[c];
+                    let actual = stereo_vals[(ch * n_ticks + t) * lc + c];
+                    assert!(
+                        (actual - expected).abs() < 1e-6,
+                        "encode_stereo mismatch ch={ch} t={t} c={c}: actual={actual} expected={expected}"
+                    );
+                }
+            }
+        }
+
+        // 2. Compare channel-scoped decode_stereo against batched B=2 decode_mono.
+        let stereo_dec = vae.decode_stereo(&ctx, &stereo_lat).expect("decode_stereo");
+        let stereo_pcm = ctx.to_host_f32(&stereo_dec).unwrap();
+
+        let mut denorm = vec![0.0f32; 2 * lc * n_ticks];
+        for ch in 0..2 {
+            for t in 0..n_ticks {
+                for c in 0..lc {
+                    denorm[(ch * lc + c) * n_ticks + t] =
+                        stereo_vals[(ch * n_ticks + t) * lc + c] * cfg.latents_std[c]
+                            + cfg.latents_mean[c];
+                }
+            }
+        }
+        let denorm_t = ctx.from_host_f32(&denorm, [2, lc, n_ticks]).unwrap();
+        let batched_dec = vae.decoder().decode_mono(&ctx, &denorm_t).expect("decode_mono B=2");
+        let batched_pcm = ctx.to_host_f32(&batched_dec).unwrap();
+        assert_eq!(stereo_pcm.len(), batched_pcm.len());
+        for (i, (&a, &b)) in stereo_pcm.iter().zip(batched_pcm.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "decode_stereo mismatch at sample {i}: actual={a} expected={b}"
+            );
+        }
+
+        // 3. Verify scratch cursor rewinds cleanly inside scopes across repeated decode calls.
+        ctx.begin_step();
+        let cursor_start = ctx.scratch().cursor();
+        assert_eq!(cursor_start, 0);
+        let lat_persist = ctx.from_host_f32(&stereo_vals, [2 * n_ticks, lc]).unwrap();
+        let hw_after_first = ctx
+            .scope(|s| {
+                let _ = vae
+                    .decode_stereo(s, &lat_persist)
+                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                Ok(s.scratch().high_water_bytes())
+            })
+            .unwrap();
+        assert_eq!(ctx.scratch().cursor(), 0, "scope must rewind scratch cursor to 0");
+        let hw_after_second = ctx
+            .scope(|s| {
+                let _ = vae
+                    .decode_stereo(s, &lat_persist)
+                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                Ok(s.scratch().high_water_bytes())
+            })
+            .unwrap();
+        assert_eq!(ctx.scratch().cursor(), 0);
+        assert_eq!(
+            hw_after_first, hw_after_second,
+            "repeated scoped decode_stereo must reuse identical scratch high-water without growth"
+        );
+    }
+
+    #[test]
+    fn dropping_and_reloading_audio_vae_releases_engine_weights_without_breaking_subsequent_calls() {
+        let engine = Engine::cpu(strassen::kernels::SmArch::Sm120);
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
+        ctx.begin_step();
+        let cfg = H3AudioVaeConfig::tiny_hop800();
+        let lc = cfg.latent_channels;
+        assert_eq!(engine.weight_region_count(), 0);
+
+        // 1. Load -> use -> drop must return engine weight region count to 0.
+        {
+            let vae = H3AudioVae::synthetic(cfg.clone(), 11, &ctx).unwrap();
+            assert!(engine.weight_region_count() > 0);
+            let lat = ctx.from_host_f32(&vec![0.05; 2 * lc], [2, lc]).unwrap();
+            let pcm = vae.decode_stereo(&ctx, &lat).unwrap();
+            assert_eq!(pcm.shape(), &[2, cfg.hop_length()]);
+        }
+        assert_eq!(
+            engine.weight_region_count(),
+            0,
+            "dropping H3AudioVae must release all encoder/decoder weight groups from engine"
+        );
+
+        // 2. Overlapping reload on the same engine: dropping vae1 must NOT break vae2.
+        let vae1 = H3AudioVae::synthetic(cfg.clone(), 12, &ctx).unwrap();
+        let vae2 = H3AudioVae::synthetic(cfg.clone(), 13, &ctx).unwrap();
+        let count_while_both = engine.weight_region_count();
+        assert!(count_while_both > 0);
+        drop(vae1);
+        assert_eq!(
+            engine.weight_region_count(),
+            count_while_both,
+            "dropping superseded vae1 must not evict vae2's weight bindings"
+        );
+
+        let lat = ctx.from_host_f32(&vec![0.05; 2 * lc], [2, lc]).unwrap();
+        let pcm2 = vae2.decode_stereo(&ctx, &lat).expect("vae2 still works after vae1 drop");
+        assert_eq!(pcm2.shape(), &[2, cfg.hop_length()]);
+        drop(vae2);
+        assert_eq!(
+            engine.weight_region_count(),
+            0,
+            "dropping vae2 must release all remaining audio VAE weight bindings"
+        );
     }
 }
