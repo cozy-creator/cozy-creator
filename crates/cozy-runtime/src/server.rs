@@ -291,6 +291,9 @@ impl ExecutorSession {
         if config.llm_client.companion_root.is_none() {
             config.llm_client.companion_root = config.root.clone();
         }
+        if config.cpu_smoke_mode {
+            config.llm_client.auto_spawn = false;
+        }
         let vram_budget_bytes = config.default_vram_bytes;
         Self {
             config,

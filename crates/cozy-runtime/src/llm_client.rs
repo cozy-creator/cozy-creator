@@ -2065,14 +2065,54 @@ fn create_companion_socket_dir(spool_root: Option<&Path>) -> Result<(PathBuf, Pa
 }
 
 fn read_stderr_excerpt(stderr_path: &Path) -> String {
+    use std::io::{Seek as _, SeekFrom};
+
     const MAX_EXCERPT_BYTES: u64 = 4096;
-    let Ok(bytes) = read_file_no_symlink_bounded(stderr_path, MAX_EXCERPT_BYTES) else {
+    let Ok(link_meta) = fs::symlink_metadata(stderr_path) else {
         return String::new();
     };
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return String::new();
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0x20000);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0x0100);
+    }
+    let Ok(mut file) = opts.open(stderr_path) else {
+        return String::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    if !meta.is_file() {
+        return String::new();
+    }
+    let truncated = meta.len() > MAX_EXCERPT_BYTES;
+    if truncated
+        && file
+            .seek(SeekFrom::End(-(MAX_EXCERPT_BYTES as i64)))
+            .is_err()
+    {
+        return String::new();
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_EXCERPT_BYTES) as usize);
+    if file.take(MAX_EXCERPT_BYTES).read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
     let text = String::from_utf8_lossy(&bytes);
     let trimmed = text.trim();
     if trimmed.is_empty() {
         String::new()
+    } else if truncated {
+        format!("; stderr (tail): ...{trimmed}")
     } else {
         format!("; stderr: {trimmed}")
     }
@@ -2136,6 +2176,9 @@ fn spawn_companion_llama_with(
             bin.display()
         ))
     })?;
+    // Release parent's stderr `File` handle immediately so removing `socket_dir` on Windows
+    // error paths is never blocked by an open handle inside `cmd`.
+    drop(cmd);
 
     // Transfer ownership of `socket_dir` from `cleanup_guard` into `ManagedLlamaProcess` so any
     // failure during readiness wait or handshake kills + reaps the child and deletes `socket_dir`.
@@ -3206,6 +3249,18 @@ pub(crate) mod tests {
         let msg = err.to_string();
         assert!(msg.contains("exited early"), "msg={msg}");
         assert!(msg.contains("simulated startup error"), "msg={msg}");
+
+        // 1b. Verbose stderr (> 4 KiB) still surfaces the trailing error excerpt instead of empty.
+        let verbose_stderr = dir.path().join("verbose-stderr.log");
+        let mut big = "startup-log-line\n".repeat(400);
+        big.push_str("FATAL: tail sentinel error after 6KiB");
+        fs::write(&verbose_stderr, &big).unwrap();
+        let excerpt = read_stderr_excerpt(&verbose_stderr);
+        assert!(
+            excerpt.contains("FATAL: tail sentinel error after 6KiB"),
+            "expected tail excerpt for >4 KiB stderr, got: {excerpt}"
+        );
+        assert!(excerpt.contains("stderr (tail):"));
 
         // 2. Auto-spawn config with missing explicit companion binary fails loudly without fallback.
         let missing_cfg = LlmClientConfig {
