@@ -18,6 +18,11 @@
 #error "llama_shim.cpp requires llama.cpp src/llama-ext.h in the include path (-I$LLAMA_SRC_DIR/src)"
 #endif
 
+#ifdef COZY_HAS_MTMD
+#include "mtmd.h"
+#include "mtmd-helper.h"
+#endif
+
 // --------------------------------------------------------------------------- Rust ffi.rs mirrors
 
 struct cozy_ggml_init_params {
@@ -209,6 +214,58 @@ COZY_CHECK_FIELD(cozy_llama_batch, llama_batch, logits);
 
 COZY_CHECK_LAYOUT(cozy_llama_sampler_chain_params, llama_sampler_chain_params);
 COZY_CHECK_FIELD(cozy_llama_sampler_chain_params, llama_sampler_chain_params, no_perf);
+
+#ifdef COZY_HAS_MTMD
+struct cozy_mtmd_input_text {
+    const char * text;
+    size_t       text_len;
+    bool         add_special;
+    bool         parse_special;
+};
+
+struct cozy_mtmd_context_params {
+    bool                             use_gpu;
+    ggml_backend_dev_t               device;
+    bool                             print_timings;
+    int                              n_threads;
+    const char *                     image_marker;
+    const char *                     media_marker;
+    enum llama_flash_attn_type       flash_attn_type;
+    bool                             warmup;
+    int                              image_min_tokens;
+    int                              image_max_tokens;
+    ggml_backend_sched_eval_callback cb_eval;
+    void *                           cb_eval_user_data;
+    int32_t                          batch_max_tokens;
+    mtmd_progress_callback           progress_callback;
+    void *                           progress_callback_user_data;
+};
+
+static_assert(sizeof(enum mtmd_input_chunk_type) == sizeof(int), "mtmd_input_chunk_type width");
+
+COZY_CHECK_LAYOUT(cozy_mtmd_input_text, mtmd_input_text);
+COZY_CHECK_FIELD(cozy_mtmd_input_text, mtmd_input_text, text);
+COZY_CHECK_FIELD(cozy_mtmd_input_text, mtmd_input_text, text_len);
+COZY_CHECK_FIELD(cozy_mtmd_input_text, mtmd_input_text, add_special);
+COZY_CHECK_FIELD(cozy_mtmd_input_text, mtmd_input_text, parse_special);
+
+COZY_CHECK_LAYOUT(cozy_mtmd_context_params, mtmd_context_params);
+COZY_CHECK_FIELD(cozy_mtmd_context_params, mtmd_context_params, use_gpu);
+COZY_CHECK_FIELD(cozy_mtmd_context_params, mtmd_context_params, device);
+COZY_CHECK_FIELD(cozy_mtmd_context_params, mtmd_context_params, print_timings);
+COZY_CHECK_FIELD(cozy_mtmd_context_params, mtmd_context_params, n_threads);
+COZY_CHECK_FIELD(cozy_mtmd_context_params, mtmd_context_params, image_marker);
+COZY_CHECK_FIELD(cozy_mtmd_context_params, mtmd_context_params, media_marker);
+COZY_CHECK_FIELD(cozy_mtmd_context_params, mtmd_context_params, flash_attn_type);
+COZY_CHECK_FIELD(cozy_mtmd_context_params, mtmd_context_params, warmup);
+COZY_CHECK_FIELD(cozy_mtmd_context_params, mtmd_context_params, image_min_tokens);
+COZY_CHECK_FIELD(cozy_mtmd_context_params, mtmd_context_params, image_max_tokens);
+COZY_CHECK_FIELD(cozy_mtmd_context_params, mtmd_context_params, cb_eval);
+COZY_CHECK_FIELD(cozy_mtmd_context_params, mtmd_context_params, cb_eval_user_data);
+COZY_CHECK_FIELD(cozy_mtmd_context_params, mtmd_context_params, batch_max_tokens);
+COZY_CHECK_FIELD(cozy_mtmd_context_params, mtmd_context_params, progress_callback);
+COZY_CHECK_FIELD(cozy_mtmd_context_params, mtmd_context_params, progress_callback_user_data);
+#endif
 
 // --------------------------------------------------------------------------- C-ABI memory breakdown
 

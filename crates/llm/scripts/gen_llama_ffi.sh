@@ -180,6 +180,7 @@ ALLOW_FUNCTIONS=(
   ggml_get_name
   ggml_nbytes
   ggml_backend_tensor_set
+  ggml_backend_tensor_get
   gguf_init_empty
   gguf_free
   gguf_add_tensor
@@ -213,6 +214,8 @@ ALLOW_FUNCTIONS=(
   llama_n_batch
   llama_model_get_vocab
   llama_model_n_ctx_train
+  llama_model_n_embd
+  llama_model_n_layer
   llama_model_size
   llama_model_n_params
   llama_model_desc
@@ -231,6 +234,12 @@ ALLOW_FUNCTIONS=(
   llama_batch_get_one
   llama_decode
   llama_get_logits_ith
+  llama_set_embeddings
+  llama_get_embeddings
+  llama_get_embeddings_ith
+  llama_get_embeddings_seq
+  llama_set_embeddings_layer_inp
+  llama_get_embeddings_layer_inp
   llama_synchronize
   llama_sampler_chain_default_params
   llama_sampler_chain_init

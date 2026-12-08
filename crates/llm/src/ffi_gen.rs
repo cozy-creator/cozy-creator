@@ -270,6 +270,14 @@ unsafe extern "C" {
         size: usize,
     );
 }
+unsafe extern "C" {
+    pub fn ggml_backend_tensor_get(
+        tensor: *const ggml_tensor,
+        data: *mut ::std::os::raw::c_void,
+        offset: usize,
+        size: usize,
+    );
+}
 pub type ggml_backend_sched_eval_callback = ::std::option::Option<
     unsafe extern "C" fn(
         t: *mut ggml_tensor,
@@ -906,6 +914,12 @@ unsafe extern "C" {
     pub fn llama_model_n_ctx_train(model: *const llama_model) -> i32;
 }
 unsafe extern "C" {
+    pub fn llama_model_n_embd(model: *const llama_model) -> i32;
+}
+unsafe extern "C" {
+    pub fn llama_model_n_layer(model: *const llama_model) -> i32;
+}
+unsafe extern "C" {
     pub fn llama_vocab_n_tokens(vocab: *const llama_vocab) -> i32;
 }
 unsafe extern "C" {
@@ -941,6 +955,24 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn llama_get_logits_ith(ctx: *mut llama_context, i: i32) -> *mut f32;
+}
+unsafe extern "C" {
+    pub fn llama_set_embeddings(ctx: *mut llama_context, embeddings: bool);
+}
+unsafe extern "C" {
+    pub fn llama_get_embeddings(ctx: *mut llama_context) -> *mut f32;
+}
+unsafe extern "C" {
+    pub fn llama_get_embeddings_ith(ctx: *mut llama_context, i: i32) -> *mut f32;
+}
+unsafe extern "C" {
+    pub fn llama_get_embeddings_seq(ctx: *mut llama_context, seq_id: llama_seq_id) -> *mut f32;
+}
+unsafe extern "C" {
+    pub fn llama_set_embeddings_layer_inp(ctx: *mut llama_context, lid: u32, value: bool);
+}
+unsafe extern "C" {
+    pub fn llama_get_embeddings_layer_inp(ctx: *mut llama_context, lid: u32) -> *mut f32;
 }
 unsafe extern "C" {
     pub fn llama_vocab_is_eog(vocab: *const llama_vocab, token: llama_token) -> bool;
