@@ -1,0 +1,40 @@
+//! PyTorch-familiar, zero-unsafe neural network layer surface (`strassen::nn`).
+//!
+//! Strictly `#![forbid(unsafe_code)]`, zero raw pointers, zero `varena` or `cuda_ffi` exposure:
+//! - [`Linear`] & [`LinearPrologue`]: unified BF16/FP16/INT8/FP8/SVDQ + fused prologues + LoRAs.
+//! - [`Conv2d`], [`Conv3d`], [`Conv1d`], [`ConvTranspose1d`]: cuDNN 9 NHWC/NCHW, overlap tiling,
+//!   causal temporal halo cache, quantized `conv8_3d`, and strict-FP32 audio vocoder convs.
+//! - [`RMSNorm`], [`LayerNorm`], [`GroupNorm`], [`LayerScale`], [`AdalnTable`].
+//! - [`RopeTable`] & [`RopeLayout`]: 1D / N-D multi-axis RoPE with fused QK-RMSNorm + RoPE.
+//! - [`Attention`], [`AttnSpec`], [`KvCacheOp`], [`UlyssesMode`]: MHA/GQA/cross-attn/KV-cache +
+//!   transparent 1×–8× Ulysses Sequence Parallelism.
+//! - Activations, residuals, spatial & layout ops (`silu`, `gelu_tanh`, `swiglu`, `geglu`,
+//!   `snake1d`, `gate_residual_in_place`, `add_in_place`, `scale_in_place`,
+//!   `upsample_nearest_2d`, `euler_step_in_place`, `cat`, `to_layout`, `to_dtype`, `contiguous`).
+
+#![forbid(unsafe_code)]
+
+pub mod attention;
+pub mod conv;
+pub mod linear;
+pub mod norm;
+pub mod ops;
+pub mod rope;
+
+#[cfg(test)]
+mod tests;
+
+pub use attention::{AttnSpec, Attention, KvCacheOp, UlyssesMode};
+pub use conv::{
+    CausalConvCache, Conv1d, Conv1dConfig, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose1dConfig,
+    SpatialTileConfig,
+};
+pub use linear::{Linear, LinearPrologue};
+pub use norm::{AdalnTable, GroupNorm, LayerNorm, LayerScale, RMSNorm};
+pub use ops::{
+    GateMode, add_in_place, cat, contiguous, euler_step_in_place, gate_residual_in_place,
+    gate_residual_in_place_with_mode, geglu, gelu_tanh, scale_in_place, silu, snake1d, swiglu,
+    to_dtype, to_layout, upsample_nearest_2d,
+};
+pub use rope::{RopeLayout, RopeTable};
+pub use crate::v1::weights::{CausalPad3d, Conv2dConfig, Conv3dConfig};

@@ -50,6 +50,13 @@ pub type CuDevicePtr = u64;
 #[derive(Debug, Clone, Copy)]
 pub struct StreamHandle(CuStream);
 
+// SAFETY: CUDA `CUstream` is an opaque driver handle safe to send across threads and submit
+// work to concurrently when synchronized by the caller's stream-ordering discipline.
+unsafe impl Send for StreamHandle {}
+// SAFETY: `StreamHandle` is a Copy opaque handle with no interior mutability in Rust;
+// CUDA driver API stream calls are thread-safe.
+unsafe impl Sync for StreamHandle {}
+
 impl StreamHandle {
     /// Raw opaque `CUstream` pointer.
     #[inline]
@@ -576,6 +583,108 @@ impl CudaDriver {
         })
     }
 
+    /// Safe device-to-device async copy on a live [`StreamHandle`] (capturable inside a CUDA graph).
+    pub fn dtod_on_stream(
+        &self,
+        dst: CuDevicePtr,
+        src: CuDevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if dst == 0 || src == 0 {
+            return Err(Error::Kernel("null device pointer in dtod_on_stream".into()));
+        }
+        if stream.raw().is_null() {
+            return Err(Error::Kernel("null stream handle in dtod_on_stream".into()));
+        }
+        // SAFETY: Non-null device addresses and live `StreamHandle` validated above.
+        unsafe { self.memcpy_dtod_async(dst, src, bytes, stream.raw()) }
+    }
+
+    /// Safe strided 2D device-to-device async copy on a live [`StreamHandle`]
+    /// (capturable inside a CUDA graph).
+    #[allow(clippy::too_many_arguments)]
+    pub fn memcpy_2d_dtod_on_stream(
+        &self,
+        dst: CuDevicePtr,
+        dst_pitch: usize,
+        dst_x_bytes: usize,
+        src: CuDevicePtr,
+        src_pitch: usize,
+        src_x_bytes: usize,
+        width_bytes: usize,
+        height: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if width_bytes == 0 || height == 0 {
+            return Ok(());
+        }
+        if dst == 0 || src == 0 {
+            return Err(Error::Kernel(
+                "null device pointer in memcpy_2d_dtod_on_stream".into(),
+            ));
+        }
+        if stream.raw().is_null() {
+            return Err(Error::Kernel(
+                "null stream handle in memcpy_2d_dtod_on_stream".into(),
+            ));
+        }
+        // SAFETY: Non-null device addresses and live `StreamHandle` validated above.
+        unsafe {
+            self.memcpy_2d_dtod_async(
+                dst,
+                dst_pitch,
+                dst_x_bytes,
+                src,
+                src_pitch,
+                src_x_bytes,
+                width_bytes,
+                height,
+                stream.raw(),
+            )
+        }
+    }
+
+    /// Safe async byte-fill (`cuMemsetD8Async`) on a live [`StreamHandle`]
+    /// (capturable inside a CUDA graph).
+    pub fn memset_d8_on_stream(
+        &self,
+        dst: CuDevicePtr,
+        value: u8,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if dst == 0 {
+            return Err(Error::Kernel(
+                "null device pointer in memset_d8_on_stream".into(),
+            ));
+        }
+        if stream.raw().is_null() {
+            return Err(Error::Kernel(
+                "null stream handle in memset_d8_on_stream".into(),
+            ));
+        }
+        // SAFETY: Non-null device address and live `StreamHandle` validated above.
+        unsafe { self.memset_d8_async(dst, value, bytes, stream.raw()) }
+    }
+
+    /// Safe stream synchronization (`cuStreamSynchronize`) on a live [`StreamHandle`].
+    pub fn synchronize_stream(&self, stream: StreamHandle) -> Result<()> {
+        if stream.raw().is_null() {
+            return Err(Error::Kernel(
+                "null stream handle in synchronize_stream".into(),
+            ));
+        }
+        // SAFETY: Non-null live `StreamHandle` validated above.
+        unsafe { self.stream_synchronize(stream.raw()) }
+    }
+
     /// # Safety
     /// `dst_device` and `src_device` must be valid device buffers for `byte_count` bytes on `stream`.
     pub unsafe fn memcpy_dtod_async(
@@ -1044,6 +1153,11 @@ pub struct CudaBlockGraphRuntime {
     compute_done_events: Vec<CuEvent>,
     block_graphs: Vec<Option<CuGraphExec>>,
 }
+
+// SAFETY: `CudaBlockGraphRuntime` owns its retained CUDA primary context, non-blocking streams,
+// events, and `CUgraphExec` handles exclusively; CUDA driver handles are safe to transfer across
+// threads (and serialized via `Mutex` when shared).
+unsafe impl Send for CudaBlockGraphRuntime {}
 
 impl CudaBlockGraphRuntime {
     /// Initialize the runtime on CUDA device `0`, retaining and activating its primary context.
@@ -1578,6 +1692,13 @@ pub struct CublasLt {
     matmul: FnCublasLtMatmul,
     plan_cache: Mutex<HashMap<CublasLtPlanKey, CachedCublasLtPlan>>,
 }
+
+// SAFETY: `CublasLt` owns its immutable `cublasLtHandle_t` and loaded `Library` exclusively until
+// `Drop`, and protects its descriptor/heuristic cache behind a `Mutex`.
+unsafe impl Send for CublasLt {}
+// SAFETY: `cublasLtMatmul` and heuristic queries are safe to invoke on a shared immutable handle
+// across streams while `plan_cache` is internally synchronized by `Mutex`.
+unsafe impl Sync for CublasLt {}
 
 impl CublasLt {
     /// Load `cuBLASLt` dynamically (`cublasLt64_13.dll`/`cublasLt64_12.dll` on Windows;

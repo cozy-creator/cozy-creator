@@ -1,0 +1,872 @@
+//! Normalization, LayerScale, and pre-baked AdaLN table modules (`strassen::nn`).
+//!
+//! Includes [`RMSNorm`], [`LayerNorm`], [`GroupNorm`] (with fused SiLU & time-isolated 5D video
+//! mode), [`LayerScale`], and [`AdalnTable`], all strictly `#![forbid(unsafe_code)]`.
+
+#![forbid(unsafe_code)]
+
+use crate::v1::ctx::StepCtx;
+use crate::v1::nn::ops::{contiguous, resolve_rows_per_mod};
+#[cfg(feature = "cuda")]
+use crate::v1::tensor::DType;
+use crate::v1::tensor::Tensor;
+use crate::v1::weights::WeightTensor;
+use crate::{Error, Result};
+
+/// Root-Mean-Square normalization (`[... , dim] -> [..., dim]`), supporting optional affine
+/// `weight` and fused AdaLN modulation (`forward_adaln`) in both BF16 and FP32.
+#[derive(Debug, Clone)]
+pub struct RMSNorm {
+    pub weight: Option<WeightTensor>,
+    pub dim: usize,
+    pub eps: f32,
+}
+
+impl RMSNorm {
+    /// Construct a weight-free (non-affine) `RMSNorm`.
+    pub fn no_affine(dim: usize, eps: f32) -> Self {
+        Self {
+            weight: None,
+            dim,
+            eps,
+        }
+    }
+
+    /// Standard RMSNorm: `out = (x / sqrt(mean(x^2) + eps)) * weight?`.
+    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+        self.forward_impl(ctx, x, None, None)
+    }
+
+    /// Fused RMSNorm + AdaLN modulation:
+    /// `out = (RMSNorm(x, eps) * weight?) * (1 + scale) + shift`.
+    ///
+    /// Supports `[D]`, `[1, D]`, per-frame `[F, D]`, and per-token `[S, D]` modulation shapes.
+    pub fn forward_adaln(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        shift: &Tensor,
+        scale: &Tensor,
+    ) -> Result<Tensor> {
+        self.forward_impl(ctx, x, Some(shift), Some(scale))
+    }
+
+    fn forward_impl(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        shift: Option<&Tensor>,
+        scale: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        x.validate_live()?;
+        if x.ndim() == 0 {
+            return Err(Error::Config("RMSNorm requires rank >= 1".into()));
+        }
+        let cols = x.dim(-1)?;
+        if cols != self.dim {
+            return Err(Error::Config(format!(
+                "RMSNorm last dim {cols} != configured dim {}",
+                self.dim
+            )));
+        }
+        let x_c = contiguous(ctx, x)?;
+        let out = ctx.alloc_like(&x_c)?;
+        let rows = x_c.numel() / cols;
+
+        let (shift_rows, rows_per_shift) = match shift {
+            Some(s) => {
+                s.validate_live()?;
+                resolve_rows_per_mod("RMSNorm::forward_adaln(shift)", rows, cols, s)?
+            }
+            None => (0, rows.max(1) as i64),
+        };
+        let (scale_rows, rows_per_scale) = match scale {
+            Some(s) => {
+                s.validate_live()?;
+                resolve_rows_per_mod("RMSNorm::forward_adaln(scale)", rows, cols, s)?
+            }
+            None => (0, rows.max(1) as i64),
+        };
+        if shift.is_some() && scale.is_some() && rows_per_shift != rows_per_scale {
+            return Err(Error::Config(format!(
+                "RMSNorm::forward_adaln shift rows ({shift_rows}) != scale rows ({scale_rows})"
+            )));
+        }
+        let rows_per_mod = if shift.is_some() {
+            rows_per_shift
+        } else {
+            rows_per_scale
+        };
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            if x_c.dtype() != DType::Bf16 {
+                return Err(Error::Unsupported(format!(
+                    "CUDA RMSNorm currently requires BF16 (got {})",
+                    x_c.dtype()
+                )));
+            }
+            let cuda = ctx.engine().cuda_inner()?;
+            let x_va = cuda.resolve_va(&x_c)?;
+            let out_va = cuda.resolve_va(&out)?;
+            let w_va = match &self.weight {
+                Some(w) => Some(cuda.resolve_va(w.as_tensor())?),
+                None => None,
+            };
+            let sh_c = match shift {
+                Some(s) => Some(contiguous(ctx, s)?),
+                None => None,
+            };
+            let sc_c = match scale {
+                Some(s) => Some(contiguous(ctx, s)?),
+                None => None,
+            };
+            let sh_va = match &sh_c {
+                Some(s) => Some(cuda.resolve_va(s)?),
+                None => None,
+            };
+            let sc_va = match &sc_c {
+                Some(s) => Some(cuda.resolve_va(s)?),
+                None => None,
+            };
+            if sh_va.is_none() && sc_va.is_none() {
+                cuda.ops().rms_norm_bf16(
+                    x_va,
+                    w_va,
+                    out_va,
+                    rows as i64,
+                    cols as i32,
+                    self.eps,
+                    cuda.compute_stream(),
+                )?;
+            } else {
+                cuda.ops().fused_adaln_rmsnorm_bf16(
+                    out_va,
+                    x_va,
+                    w_va,
+                    sh_va,
+                    sc_va,
+                    rows as i64,
+                    cols as i32,
+                    rows_per_mod,
+                    self.eps,
+                    cuda.compute_stream(),
+                )?;
+            }
+            return Ok(out);
+        }
+
+        let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+        let w_vals = match &self.weight {
+            Some(w) => Some(ctx.engine().read_weight_f32_cpu(w)?),
+            None => None,
+        };
+        let sh_vals = match shift {
+            Some(s) => Some(ctx.engine().read_tensor_f32_cpu(s)?),
+            None => None,
+        };
+        let sc_vals = match scale {
+            Some(s) => Some(ctx.engine().read_tensor_f32_cpu(s)?),
+            None => None,
+        };
+        let rpm = rows_per_mod.max(1) as usize;
+        let mut res = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            let row = &x_vals[r * cols..(r + 1) * cols];
+            let mut sum_sq = 0.0f32;
+            for &v in row {
+                sum_sq += v * v;
+            }
+            let inv_rms = 1.0f32 / (sum_sq / (cols as f32) + self.eps).sqrt();
+            let mr_sh = if shift_rows > 0 {
+                (r / rpm).min(shift_rows - 1)
+            } else {
+                0
+            };
+            let mr_sc = if scale_rows > 0 {
+                (r / rpm).min(scale_rows - 1)
+            } else {
+                0
+            };
+            for c in 0..cols {
+                let mut v = row[c] * inv_rms;
+                if let Some(ref w) = w_vals {
+                    v *= w[c];
+                }
+                if let Some(ref sc) = sc_vals {
+                    v *= 1.0 + sc[mr_sc * cols + c];
+                }
+                if let Some(ref sh) = sh_vals {
+                    v += sh[mr_sh * cols + c];
+                }
+                res[r * cols + c] = v;
+            }
+        }
+        ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+        Ok(out)
+    }
+}
+
+/// Layer Normalization (`[..., dim] -> [..., dim]`), supporting optional affine parameters and
+/// fused AdaLN modulation (`forward_adaln`).
+#[derive(Debug, Clone)]
+pub struct LayerNorm {
+    pub weight: Option<WeightTensor>,
+    pub bias: Option<WeightTensor>,
+    pub dim: usize,
+    pub eps: f32,
+    pub affine: bool,
+}
+
+impl LayerNorm {
+    /// Construct a weight-free (non-affine) `LayerNorm` (used in FLUX.2 / Qwen / DiT AdaLN).
+    pub fn no_affine(dim: usize, eps: f32) -> Self {
+        Self {
+            weight: None,
+            bias: None,
+            dim,
+            eps,
+            affine: false,
+        }
+    }
+
+    /// Standard LayerNorm: `out = LayerNorm(x, eps) * weight? + bias?`.
+    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+        self.forward_impl(ctx, x, None, None)
+    }
+
+    /// Fused LayerNorm + AdaLN modulation:
+    /// `out = (LayerNorm(x, eps) * weight? + bias?) * (1 + scale) + shift`.
+    ///
+    /// Supports broadcast `[D]`, `[1, D]`, per-frame `[F, D]`, and per-token `[S, D]`.
+    pub fn forward_adaln(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        shift: &Tensor,
+        scale: &Tensor,
+    ) -> Result<Tensor> {
+        self.forward_impl(ctx, x, Some(shift), Some(scale))
+    }
+
+    fn forward_impl(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        shift: Option<&Tensor>,
+        scale: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        x.validate_live()?;
+        if x.ndim() == 0 {
+            return Err(Error::Config("LayerNorm requires rank >= 1".into()));
+        }
+        let cols = x.dim(-1)?;
+        if cols != self.dim {
+            return Err(Error::Config(format!(
+                "LayerNorm last dim {cols} != configured dim {}",
+                self.dim
+            )));
+        }
+        let x_c = contiguous(ctx, x)?;
+        let out = ctx.alloc_like(&x_c)?;
+        let rows = x_c.numel() / cols;
+
+        let (shift_rows, rows_per_shift) = match shift {
+            Some(s) => {
+                s.validate_live()?;
+                resolve_rows_per_mod("LayerNorm::forward_adaln(shift)", rows, cols, s)?
+            }
+            None => (0, rows.max(1) as i64),
+        };
+        let (scale_rows, rows_per_scale) = match scale {
+            Some(s) => {
+                s.validate_live()?;
+                resolve_rows_per_mod("LayerNorm::forward_adaln(scale)", rows, cols, s)?
+            }
+            None => (0, rows.max(1) as i64),
+        };
+        if shift.is_some() && scale.is_some() && rows_per_shift != rows_per_scale {
+            return Err(Error::Config(format!(
+                "LayerNorm::forward_adaln shift rows ({shift_rows}) != scale rows ({scale_rows})"
+            )));
+        }
+        let rows_per_mod = if shift.is_some() {
+            rows_per_shift
+        } else {
+            rows_per_scale
+        };
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            if x_c.dtype() != DType::Bf16 {
+                return Err(Error::Unsupported(format!(
+                    "CUDA LayerNorm currently requires BF16 (got {})",
+                    x_c.dtype()
+                )));
+            }
+            let cuda = ctx.engine().cuda_inner()?;
+            let x_va = cuda.resolve_va(&x_c)?;
+            let out_va = cuda.resolve_va(&out)?;
+            let w_va = match &self.weight {
+                Some(w) => Some(cuda.resolve_va(w.as_tensor())?),
+                None => None,
+            };
+            let b_va = match &self.bias {
+                Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
+                None => None,
+            };
+            let sh_c = match shift {
+                Some(s) => Some(contiguous(ctx, s)?),
+                None => None,
+            };
+            let sc_c = match scale {
+                Some(s) => Some(contiguous(ctx, s)?),
+                None => None,
+            };
+            let sh_va = match &sh_c {
+                Some(s) => Some(cuda.resolve_va(s)?),
+                None => None,
+            };
+            let sc_va = match &sc_c {
+                Some(s) => Some(cuda.resolve_va(s)?),
+                None => None,
+            };
+            if sh_va.is_none()
+                && sc_va.is_none()
+                && !cuda.ops().has_fused_adaln_layernorm()
+                && let Some(conv_ops) = cuda.conv_vae_ops()
+            {
+                conv_ops.layer_norm_affine_bf16(
+                    x_va,
+                    w_va,
+                    b_va,
+                    out_va,
+                    rows,
+                    cols,
+                    self.eps,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(out);
+            }
+            cuda.ops().fused_adaln_layernorm_bf16(
+                out_va,
+                x_va,
+                w_va,
+                b_va,
+                sh_va,
+                sc_va,
+                rows as i64,
+                cols as i32,
+                rows_per_mod,
+                self.eps,
+                cuda.compute_stream(),
+            )?;
+            return Ok(out);
+        }
+
+        let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+        let w_vals = match &self.weight {
+            Some(w) => Some(ctx.engine().read_weight_f32_cpu(w)?),
+            None => None,
+        };
+        let b_vals = match &self.bias {
+            Some(b) => Some(ctx.engine().read_weight_f32_cpu(b)?),
+            None => None,
+        };
+        let sh_vals = match shift {
+            Some(s) => Some(ctx.engine().read_tensor_f32_cpu(s)?),
+            None => None,
+        };
+        let sc_vals = match scale {
+            Some(s) => Some(ctx.engine().read_tensor_f32_cpu(s)?),
+            None => None,
+        };
+        let rpm = rows_per_mod.max(1) as usize;
+        let mut res = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            let row = &x_vals[r * cols..(r + 1) * cols];
+            let mean = row.iter().copied().sum::<f32>() / (cols as f32);
+            let var = row
+                .iter()
+                .map(|&v| {
+                    let d = v - mean;
+                    d * d
+                })
+                .sum::<f32>()
+                / (cols as f32);
+            let inv_std = 1.0f32 / (var + self.eps).sqrt();
+            let mr_sh = if shift_rows > 0 {
+                (r / rpm).min(shift_rows - 1)
+            } else {
+                0
+            };
+            let mr_sc = if scale_rows > 0 {
+                (r / rpm).min(scale_rows - 1)
+            } else {
+                0
+            };
+            for c in 0..cols {
+                let mut v = (row[c] - mean) * inv_std;
+                if let Some(ref w) = w_vals {
+                    v *= w[c];
+                }
+                if let Some(ref b) = b_vals {
+                    v += b[c];
+                }
+                if let Some(ref sc) = sc_vals {
+                    v *= 1.0 + sc[mr_sc * cols + c];
+                }
+                if let Some(ref sh) = sh_vals {
+                    v += sh[mr_sh * cols + c];
+                }
+                res[r * cols + c] = v;
+            }
+        }
+        ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+        Ok(out)
+    }
+}
+
+/// Group Normalization over `[N, C, H, W]` or `[N, C, L]` with fused SiLU (`forward_silu`) and
+/// time-isolated 5D video VAE support (`forward_time_isolated`).
+#[derive(Debug, Clone)]
+pub struct GroupNorm {
+    pub weight: WeightTensor,
+    pub bias: WeightTensor,
+    pub groups: usize,
+    pub channels: usize,
+    pub eps: f32,
+}
+
+impl GroupNorm {
+    /// Standard GroupNorm on `[N, C, ...]` (rank >= 3).
+    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+        self.forward_inner(ctx, x, false)
+    }
+
+    /// Fused GroupNorm + SiLU activation (SDXL / FLUX.2 VAE ResNet blocks).
+    pub fn forward_silu(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+        self.forward_inner(ctx, x, true)
+    }
+
+    /// Time-isolated GroupNorm on 5D video latents `[B, C, T, H, W]`:
+    /// folds `T` into `B` (`[B*T, C, H, W]`) so normalization statistics are computed strictly
+    /// per-frame with zero temporal leakage across frames (critical for causal 3D Video VAEs!).
+    pub fn forward_time_isolated(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        apply_silu: bool,
+    ) -> Result<Tensor> {
+        x.validate_live()?;
+        if x.ndim() != 5 {
+            return Err(Error::Config(format!(
+                "GroupNorm::forward_time_isolated expects 5D [B, C, T, H, W], got {:?}",
+                x.shape()
+            )));
+        }
+        let (b, c, t, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?, x.dim(4)?);
+        if c != self.channels {
+            return Err(Error::Config(format!(
+                "GroupNorm channels {c} != configured {}",
+                self.channels
+            )));
+        }
+        ctx.scoped_out([b, c, t, h, w], x.dtype(), |s, out| {
+            #[cfg(feature = "cuda")]
+            if s.engine().is_cuda() {
+                let x_c = contiguous(s, x)?;
+                let cuda = s.engine().cuda_inner()?;
+                let eb = x_c.dtype().byte_size();
+                let hw_bytes = h * w * eb;
+                let thw_bytes = t * hw_bytes;
+                let c_thw_bytes = c * thw_bytes;
+                let c_hw_bytes = c * hw_bytes;
+
+                let folded = s.alloc([b * t, c, h, w], x_c.dtype())?;
+                let x_va = cuda.resolve_va(&x_c)?;
+                let folded_va = cuda.resolve_va(&folded)?;
+
+                // Transpose [B, C, T, H, W] -> [B*T, C, H, W] via lock-free 2D D2D copies!
+                for bi in 0..b {
+                    let b_src = x_va + (bi * c_thw_bytes) as u64;
+                    for ti in 0..t {
+                        let dst_frame = folded_va + ((bi * t + ti) * c_hw_bytes) as u64;
+                        cuda.memcpy_2d_dtod_async(
+                            dst_frame,
+                            hw_bytes,
+                            0,
+                            b_src,
+                            thw_bytes,
+                            ti * hw_bytes,
+                            hw_bytes,
+                            c,
+                        )?;
+                    }
+                }
+
+                let normed = self.forward_inner(s, &folded, apply_silu)?;
+                let normed_va = cuda.resolve_va(&normed)?;
+                let out_va = cuda.resolve_va(out)?;
+
+                // Transpose back [B*T, C, H, W] -> [B, C, T, H, W] via lock-free 2D D2D copies!
+                for bi in 0..b {
+                    let b_dst = out_va + (bi * c_thw_bytes) as u64;
+                    for ti in 0..t {
+                        let src_frame = normed_va + ((bi * t + ti) * c_hw_bytes) as u64;
+                        cuda.memcpy_2d_dtod_async(
+                            b_dst,
+                            thw_bytes,
+                            ti * hw_bytes,
+                            src_frame,
+                            hw_bytes,
+                            0,
+                            hw_bytes,
+                            c,
+                        )?;
+                    }
+                }
+                return Ok(());
+            }
+
+            // CPU path: [B, C, T, H, W] -> [B, T, C, H, W] -> [B*T, C, H, W]
+            let btchw = x.permute(&[0, 2, 1, 3, 4])?.contiguous(s)?;
+            let folded = btchw.view([b * t, c, h, w])?;
+            let normed = self.forward_inner(s, &folded, apply_silu)?;
+            let restored = normed.view([b, t, c, h, w])?.permute(&[0, 2, 1, 3, 4])?;
+            let restored_c = contiguous(s, &restored)?;
+            let vals = s.engine().read_tensor_f32_cpu(&restored_c)?;
+            s.engine().write_tensor_f32_cpu(out, &vals)
+        })
+    }
+
+    fn forward_inner(&self, ctx: &StepCtx, x: &Tensor, apply_silu: bool) -> Result<Tensor> {
+        x.validate_live()?;
+        if x.ndim() < 3 {
+            return Err(Error::Config(format!(
+                "GroupNorm expects rank >= 3 [N, C, ...], got {:?}",
+                x.shape()
+            )));
+        }
+        let batch = x.dim(0)?;
+        let channels = x.dim(1)?;
+        if channels != self.channels {
+            return Err(Error::Config(format!(
+                "GroupNorm channels {channels} != configured {}",
+                self.channels
+            )));
+        }
+        if self.groups == 0 || !channels.is_multiple_of(self.groups) {
+            return Err(Error::Config(format!(
+                "GroupNorm channels {channels} not divisible by groups {}",
+                self.groups
+            )));
+        }
+        let hw: usize = x.shape()[2..].iter().copied().product();
+        let x_c = contiguous(ctx, x)?;
+        let out = ctx.alloc_like(&x_c)?;
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            if x_c.dtype() != DType::Bf16 {
+                return Err(Error::Unsupported(format!(
+                    "CUDA GroupNorm currently requires BF16 (got {})",
+                    x_c.dtype()
+                )));
+            }
+            let cuda = ctx.engine().cuda_inner()?;
+            let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                Error::Kernel("CUDA sidecar missing strassen_conv_vae bundle for GroupNorm".into())
+            })?;
+            let x_va = cuda.resolve_va(&x_c)?;
+            let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+            let b_va = cuda.resolve_va(self.bias.as_tensor())?;
+            let out_va = cuda.resolve_va(&out)?;
+            conv_ops.group_norm_bf16(
+                x_va,
+                Some(w_va),
+                Some(b_va),
+                out_va,
+                batch,
+                channels,
+                hw,
+                self.groups,
+                self.eps,
+                apply_silu,
+                cuda.compute_stream(),
+            )?;
+            return Ok(out);
+        }
+
+        let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+        let w_vals = ctx.engine().read_weight_f32_cpu(&self.weight)?;
+        let b_vals = ctx.engine().read_weight_f32_cpu(&self.bias)?;
+        let c_per_g = channels / self.groups;
+        let group_size = c_per_g * hw;
+        let mut res = vec![0.0f32; x_vals.len()];
+        for n in 0..batch {
+            for g in 0..self.groups {
+                let c_start = g * c_per_g;
+                let mut sum = 0.0f32;
+                for c in c_start..c_start + c_per_g {
+                    let base = (n * channels + c) * hw;
+                    for i in 0..hw {
+                        sum += x_vals[base + i];
+                    }
+                }
+                let mean = sum / (group_size.max(1) as f32);
+                let mut var_sum = 0.0f32;
+                for c in c_start..c_start + c_per_g {
+                    let base = (n * channels + c) * hw;
+                    for i in 0..hw {
+                        let d = x_vals[base + i] - mean;
+                        var_sum += d * d;
+                    }
+                }
+                let inv_std = 1.0f32 / (var_sum / (group_size.max(1) as f32) + self.eps).sqrt();
+                for c in c_start..c_start + c_per_g {
+                    let base = (n * channels + c) * hw;
+                    let w = w_vals[c];
+                    let b = b_vals[c];
+                    for i in 0..hw {
+                        let mut v = (x_vals[base + i] - mean) * inv_std * w + b;
+                        if apply_silu {
+                            v = v / (1.0 + (-v).exp());
+                        }
+                        res[base + i] = v;
+                    }
+                }
+            }
+        }
+        ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+        Ok(out)
+    }
+}
+
+/// Learnable per-channel residual scale (`x += scale * y`).
+#[derive(Debug, Clone)]
+pub struct LayerScale {
+    pub scale: WeightTensor,
+    pub dim: usize,
+}
+
+impl LayerScale {
+    /// Apply `x += self.scale * y` in-place over `[..., dim]`.
+    pub fn apply_residual_in_place(
+        &self,
+        ctx: &StepCtx,
+        x: &mut Tensor,
+        y: &Tensor,
+    ) -> Result<()> {
+        x.validate_live()?;
+        y.validate_live()?;
+        if x.shape() != y.shape() {
+            return Err(Error::Config(format!(
+                "LayerScale::apply_residual_in_place shape mismatch: x={:?}, y={:?}",
+                x.shape(),
+                y.shape()
+            )));
+        }
+        let cols = x.dim(-1)?;
+        if cols != self.dim {
+            return Err(Error::Config(format!(
+                "LayerScale last dim {cols} != configured dim {}",
+                self.dim
+            )));
+        }
+        let rows = x.numel() / cols;
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            if !x.is_contiguous() || !y.is_contiguous() || x.dtype() != DType::Bf16 {
+                return Err(Error::Unsupported(
+                    "CUDA LayerScale requires contiguous BF16 tensors".into(),
+                ));
+            }
+            let cuda = ctx.engine().cuda_inner()?;
+            let x_va = cuda.resolve_va(x)?;
+            let y_va = cuda.resolve_va(y)?;
+            let s_va = cuda.resolve_va(self.scale.as_tensor())?;
+            cuda.ops().fused_gate_residual_bf16(
+                x_va,
+                x_va,
+                y_va,
+                Some(s_va),
+                rows as i64,
+                cols as i32,
+                rows.max(1) as i64,
+                cuda.compute_stream(),
+            )?;
+            return Ok(());
+        }
+
+        let mut x_vals = ctx.engine().read_tensor_f32_cpu(x)?;
+        let y_vals = ctx.engine().read_tensor_f32_cpu(y)?;
+        let s_vals = ctx.engine().read_weight_f32_cpu(&self.scale)?;
+        for r in 0..rows {
+            for (c, &sv) in s_vals.iter().enumerate().take(cols) {
+                let idx = r * cols + c;
+                x_vals[idx] += sv * y_vals[idx];
+            }
+        }
+        ctx.engine().write_tensor_f32_cpu(x, &x_vals)
+    }
+}
+
+/// Pre-baked AdaLN modulation parameter table of shape `[num_rows, num_params, dim]`
+/// (used by MiniMax-H3 Turbo / Regen-2K / LTX-2.5 `scale_shift_table`).
+#[derive(Debug, Clone)]
+pub struct AdalnTable {
+    pub table: WeightTensor,
+    pub num_rows: usize,
+    pub num_params: usize,
+    pub dim: usize,
+}
+
+impl AdalnTable {
+    /// Look up row `row_idx` (e.g. timestep/step slot) and return `num_params` `[dim]` modulation
+    /// tensors in scratch memory.
+    pub fn lookup(&self, ctx: &StepCtx, row_idx: usize) -> Result<Vec<Tensor>> {
+        if row_idx >= self.num_rows {
+            return Err(Error::Config(format!(
+                "AdalnTable::lookup row {row_idx} out of bounds for num_rows={}",
+                self.num_rows
+            )));
+        }
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            let row = self
+                .table
+                .as_tensor()
+                .narrow(0, row_idx, 1)?
+                .squeeze(0)?;
+            let mut out = Vec::with_capacity(self.num_params);
+            for p in 0..self.num_params {
+                out.push(row.narrow(0, p, 1)?.squeeze(0)?);
+            }
+            return Ok(out);
+        }
+
+        let all = ctx.engine().read_weight_f32_cpu(&self.table)?;
+        let row_stride = self.num_params * self.dim;
+        let row_slice = &all[row_idx * row_stride..(row_idx + 1) * row_stride];
+        let mut out = Vec::with_capacity(self.num_params);
+        for p in 0..self.num_params {
+            let t = ctx.alloc([self.dim], self.table.dtype)?;
+            ctx.engine()
+                .write_tensor_f32_cpu(&t, &row_slice[p * self.dim..(p + 1) * self.dim])?;
+            out.push(t);
+        }
+        Ok(out)
+    }
+
+    /// Add table row 0 (`[num_params, dim]`) to an optional timestep embedding `temb` across
+    /// `frames`, returning param-major `[num_params, frames, dim]` so each parameter slice `p` is
+    /// a contiguous `[frames, dim]` modulation tensor (matches `strassen_add_table_mod_bf16` bit-for-bit).
+    ///
+    /// Accepted `temb` layouts:
+    /// - `[frames, dim]` (`broadcast_temb = true`: broadcast across all `num_params`)
+    /// - `[frames, num_params, dim]` (`broadcast_temb = false`: per-parameter timestep embedding)
+    pub fn add_to_temb(
+        &self,
+        ctx: &StepCtx,
+        temb: Option<&Tensor>,
+        frames: usize,
+    ) -> Result<Tensor> {
+        if frames == 0 {
+            return Err(Error::Config(
+                "AdalnTable::add_to_temb requires frames >= 1".into(),
+            ));
+        }
+        let broadcast_temb = match temb {
+            Some(te) => {
+                te.validate_live()?;
+                let n = te.numel();
+                let bcast_elems = frames * self.dim;
+                let full_elems = frames * self.num_params * self.dim;
+                if n == bcast_elems {
+                    true
+                } else if n == full_elems {
+                    false
+                } else {
+                    return Err(Error::Config(format!(
+                        "AdalnTable::add_to_temb temb shape {:?} (numel={n}) must be [frames={frames}, dim={}] ({bcast_elems}) or [frames={frames}, num_params={}, dim={}] ({full_elems})",
+                        te.shape(),
+                        self.dim,
+                        self.num_params,
+                        self.dim
+                    )));
+                }
+            }
+            None => false,
+        };
+        let out = ctx.alloc([self.num_params, frames, self.dim], self.table.dtype)?;
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            if self.table.dtype != DType::Bf16 {
+                return Err(Error::Unsupported(format!(
+                    "CUDA AdalnTable::add_to_temb currently requires BF16 table (got {})",
+                    self.table.dtype
+                )));
+            }
+            if let Some(t) = temb
+                && t.dtype() != DType::Bf16
+            {
+                return Err(Error::Unsupported(format!(
+                    "CUDA AdalnTable::add_to_temb currently requires BF16 temb (got {})",
+                    t.dtype()
+                )));
+            }
+            let cuda = ctx.engine().cuda_inner()?;
+            let te_c = match temb {
+                Some(t) => Some(contiguous(ctx, t)?),
+                None => None,
+            };
+            let te_va = match &te_c {
+                Some(t) => Some(cuda.resolve_va(t)?),
+                None => None,
+            };
+            let tbl_va = cuda.resolve_va(self.table.as_tensor())?;
+            let out_va = cuda.resolve_va(&out)?;
+            cuda.ops().add_table_mod_bf16(
+                te_va,
+                tbl_va,
+                out_va,
+                frames as i64,
+                self.num_params as i32,
+                self.dim as i32,
+                broadcast_temb,
+                cuda.compute_stream(),
+            )?;
+            return Ok(out);
+        }
+
+        let tbl = ctx.engine().read_weight_f32_cpu(&self.table)?;
+        let te_vals = match temb {
+            Some(t) => Some(ctx.engine().read_tensor_f32_cpu(t)?),
+            None => None,
+        };
+        let mut res = vec![0.0f32; self.num_params * frames * self.dim];
+        // Matches `add_table_mod_bf16_kernel`: output is param-major `[num_params, frames, dim]`
+        // and reads row 0 of `table` (`table[p * dim + d]`).
+        for p in 0..self.num_params {
+            for f in 0..frames {
+                for d in 0..self.dim {
+                    let mut v = tbl[p * self.dim + d];
+                    if let Some(ref te) = te_vals {
+                        let te_idx = if broadcast_temb {
+                            f * self.dim + d
+                        } else {
+                            (f * self.num_params + p) * self.dim + d
+                        };
+                        v += te[te_idx];
+                    }
+                    res[(p * frames + f) * self.dim + d] = v;
+                }
+            }
+        }
+        ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+        Ok(out)
+    }
+}

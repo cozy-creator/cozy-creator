@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::kernels::SmArch;
 use crate::v1::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
+use crate::v1::engine::{Engine, ProcessGroup, decode_bytes_to_f32, encode_f32_to_bytes};
 use crate::v1::tensor::{DType, IntoShape, PersistentHandle, Tensor};
 use crate::{Error, Result};
 
@@ -156,6 +158,17 @@ impl ScratchArena {
     /// During warmup (unfrozen), the arena grows once if capacity is exceeded; while frozen
     /// (CUDA graph capture), overflow fails loudly so base addresses never move mid-capture.
     pub fn alloc_bytes(&self, byte_len: usize) -> Result<ScratchAllocation> {
+        self.alloc_bytes_with_grow(byte_len, |_, _, _| Ok(()))
+    }
+
+    /// Atomic bump-allocation that invokes `ensure_backing(arena_id, live_prefix_bytes, new_cap)`
+    /// BEFORE committing any mutation to `capacity_bytes`, `cursor`, `high_water_bytes`, or
+    /// `alloc_count`, guaranteeing zero arena/backing state desync if backing allocation fails.
+    pub(crate) fn alloc_bytes_with_grow(
+        &self,
+        byte_len: usize,
+        ensure_backing: impl FnOnce(u64, usize, usize) -> Result<()>,
+    ) -> Result<ScratchAllocation> {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let aligned = if byte_len == 0 {
             0
@@ -170,7 +183,7 @@ impl ScratchArena {
         let end = offset
             .checked_add(aligned)
             .ok_or_else(|| Error::Schedule("scratch arena byte offset overflow".into()))?;
-        if end > st.capacity_bytes {
+        let new_capacity = if end > st.capacity_bytes {
             if st.frozen {
                 return Err(Error::Schedule(format!(
                     "scratch arena {} overflow while frozen/capturing: requested end {end} B > capacity {} B",
@@ -181,8 +194,12 @@ impl ScratchArena {
                 .checked_next_power_of_two()
                 .and_then(checked_align_up_256)
                 .unwrap_or(end);
-            st.capacity_bytes = grown;
-        }
+            ensure_backing(self.inner.arena_id, offset, grown)?;
+            grown
+        } else {
+            st.capacity_bytes
+        };
+        st.capacity_bytes = new_capacity;
         st.cursor = end;
         if end > st.high_water_bytes {
             st.high_water_bytes = end;
@@ -329,10 +346,12 @@ pub struct StepTelemetry {
     pub host_transfers: u64,
 }
 
-/// Unified per-step execution context carrying scratch arena, policies, LoRAs, cancellation,
-/// CUDA graph capture guards, and telemetry.
+/// Unified per-step execution context carrying execution [`Engine`], scratch arena, multi-GPU
+/// Ulysses [`ProcessGroup`], policies, LoRAs, cancellation, CUDA graph capture guards, and telemetry.
 #[derive(Debug)]
 pub struct StepCtx {
+    engine: Arc<Engine>,
+    dist: Option<Arc<ProcessGroup>>,
     scratch: ScratchArena,
     quant_policy: QuantPolicy,
     attn_policy: AttentionPolicy,
@@ -351,11 +370,15 @@ impl Default for StepCtx {
 }
 
 impl StepCtx {
-    /// Construct a new `StepCtx` with `scratch_capacity_bytes` initial bump reservation.
+    /// Construct a new CPU-backed `StepCtx` with `scratch_capacity_bytes` initial bump reservation.
     pub fn new(scratch_capacity_bytes: usize) -> Self {
+        let engine = Engine::cpu(SmArch::Sm89);
         let scratch = ScratchArena::new(scratch_capacity_bytes);
         let cap = scratch.capacity_bytes();
+        let _ = engine.ensure_scratch_capacity(scratch.arena_id(), 0, cap);
         Self {
+            engine,
+            dist: None,
             scratch,
             quant_policy: QuantPolicy::auto(),
             attn_policy: AttentionPolicy::auto(),
@@ -369,6 +392,36 @@ impl StepCtx {
                 ..StepTelemetry::default()
             }),
         }
+    }
+
+    /// Construct a `StepCtx` bound to a live CUDA or CPU [`Engine`] with an initial scratch slab.
+    pub fn with_engine(engine: Arc<Engine>, scratch_capacity_bytes: usize) -> Result<Self> {
+        let scratch = ScratchArena::new(scratch_capacity_bytes);
+        let cap = scratch.capacity_bytes();
+        engine.ensure_scratch_capacity(scratch.arena_id(), 0, cap)?;
+        let vram_budget_bytes = engine.vram_budget_bytes();
+        Ok(Self {
+            engine,
+            dist: None,
+            scratch,
+            quant_policy: QuantPolicy::auto(),
+            attn_policy: AttentionPolicy::auto(),
+            loras: LoraSet::empty_arc(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            capturing: Arc::new(AtomicBool::new(false)),
+            vram_budget_bytes,
+            next_persistent_id: AtomicU64::new(1),
+            telemetry: Mutex::new(StepTelemetry {
+                scratch_capacity_bytes: cap,
+                ..StepTelemetry::default()
+            }),
+        })
+    }
+
+    /// Attach a multi-GPU Ulysses [`ProcessGroup`] (1×–8× sequence parallelism).
+    pub fn with_dist(mut self, dist: Arc<ProcessGroup>) -> Self {
+        self.dist = Some(dist);
+        self
     }
 
     pub fn with_quant_policy(mut self, policy: QuantPolicy) -> Self {
@@ -408,7 +461,12 @@ impl StepCtx {
     pub fn alloc(&self, shape: impl IntoShape, dtype: DType) -> Result<Tensor> {
         let shape = shape.into_shape()?;
         let byte_len = shape.byte_len(dtype)?;
-        let alloc = self.scratch.alloc_bytes(byte_len)?;
+        let alloc = self
+            .scratch
+            .alloc_bytes_with_grow(byte_len, |arena_id, live_prefix, new_cap| {
+                self.engine
+                    .ensure_scratch_capacity(arena_id, live_prefix, new_cap)
+            })?;
         Tensor::from_scratch(
             alloc.arena_id,
             alloc.byte_offset,
@@ -436,7 +494,8 @@ impl StepCtx {
         let shape = shape.into_shape()?;
         let byte_len = shape.byte_len(dtype)?;
         let id = self.next_persistent_id.fetch_add(1, Ordering::Relaxed);
-        let handle = Arc::new(PersistentHandle::new(id, byte_len, None));
+        let backing = self.engine.alloc_persistent_backing(byte_len)?;
+        let handle = Arc::new(PersistentHandle::with_backing(id, byte_len, None, backing));
         Tensor::from_persistent(handle, shape, dtype)
     }
 
@@ -538,27 +597,199 @@ impl StepCtx {
         }
     }
 
-    /// Upload a host BF16 buffer into a tensor; rejected loudly while CUDA graph capture is active.
+    /// Upload a host BF16 buffer into a device/engine-backed persistent tensor; rejected loudly
+    /// while CUDA graph capture is active.
     pub fn from_host_bf16(&self, data: &[u8], shape: impl IntoShape) -> Result<Tensor> {
         self.reject_if_capturing("from_host_bf16")?;
+        let shape = shape.into_shape()?;
+        let expected_bytes = shape.byte_len(DType::Bf16)?;
+        if data.len() != expected_bytes {
+            return Err(Error::Config(format!(
+                "from_host_bf16 byte length {} does not match shape {:?} bf16 ({expected_bytes} B)",
+                data.len(),
+                shape.as_slice()
+            )));
+        }
         self.record_host_transfer();
-        Tensor::from_host_bf16(data, shape)
+        let id = self.next_persistent_id.fetch_add(1, Ordering::Relaxed);
+        let backing = self.engine.upload_persistent_bytes(data)?;
+        let handle = Arc::new(PersistentHandle::with_backing(
+            id,
+            expected_bytes,
+            None,
+            backing,
+        ));
+        Tensor::from_persistent(handle, shape, DType::Bf16)
     }
 
-    /// Upload a host F32 buffer into a tensor; rejected loudly while CUDA graph capture is active.
+    /// Upload a host F32 buffer into a device/engine-backed persistent tensor; rejected loudly
+    /// while CUDA graph capture is active.
     pub fn from_host_f32(&self, data: &[f32], shape: impl IntoShape) -> Result<Tensor> {
         self.reject_if_capturing("from_host_f32")?;
+        let shape = shape.into_shape()?;
+        let expected_elems = shape.numel()?;
+        if data.len() != expected_elems {
+            return Err(Error::Config(format!(
+                "from_host_f32 length {} does not match shape {:?} ({expected_elems} elems)",
+                data.len(),
+                shape.as_slice()
+            )));
+        }
+        let bytes = encode_f32_to_bytes(data, DType::F32)?;
         self.record_host_transfer();
-        Tensor::from_host_f32(data, shape)
+        let id = self.next_persistent_id.fetch_add(1, Ordering::Relaxed);
+        let backing = self.engine.upload_persistent_bytes(&bytes)?;
+        let handle = Arc::new(PersistentHandle::with_backing(
+            id,
+            bytes.len(),
+            None,
+            backing,
+        ));
+        Tensor::from_persistent(handle, shape, DType::F32)
     }
 
-    /// Download a host-backed tensor's contiguous bytes; rejected loudly while CUDA graph capture
-    /// is active or if a scratch tensor has escaped its scope.
+    /// Upload a host F32 slice encoded as BF16 into a device/engine-backed persistent tensor.
+    pub fn from_host_f32_as_bf16(&self, data: &[f32], shape: impl IntoShape) -> Result<Tensor> {
+        let shape = shape.into_shape()?;
+        let expected_elems = shape.numel()?;
+        if data.len() != expected_elems {
+            return Err(Error::Config(format!(
+                "from_host_f32_as_bf16 length {} does not match shape {:?} ({expected_elems} elems)",
+                data.len(),
+                shape.as_slice()
+            )));
+        }
+        let bytes = encode_f32_to_bytes(data, DType::Bf16)?;
+        self.from_host_bf16(&bytes, shape)
+    }
+
+    /// Download a tensor's contiguous bytes from GPU or CPU storage; rejected loudly while CUDA
+    /// graph capture is active or if a scratch tensor has escaped its scope.
     pub fn to_host_bytes(&self, tensor: &Tensor) -> Result<Vec<u8>> {
         self.reject_if_capturing("to_host_bytes")?;
         tensor.validate_live()?;
         self.record_host_transfer();
-        Ok(tensor.host_bytes()?.to_vec())
+        self.engine.download_tensor_bytes(tensor)
+    }
+
+    /// Download and decode a contiguous tensor as `Vec<f32>`.
+    pub fn to_host_f32(&self, tensor: &Tensor) -> Result<Vec<f32>> {
+        let bytes = self.to_host_bytes(tensor)?;
+        decode_bytes_to_f32(&bytes, tensor.dtype())
+    }
+
+    /// Shard a full-sequence tensor onto this rank's local sequence slice under Ulysses SP.
+    ///
+    /// Zero-copy no-op when `world_size() == 1`. Uses axis `0` for 2D/3D tensors (`[S, D]` /
+    /// `[S, H, D]`) and axis `1` for 4D tensors (`[B, S, H, D]`).
+    pub fn shard_sequence(&self, full: &Tensor) -> Result<Tensor> {
+        full.validate_live()?;
+        let seq_dim: isize = if full.ndim() == 4 { 1 } else { 0 };
+        self.shard_sequence_dim(full, seq_dim)
+    }
+
+    /// Shard `full` along explicit sequence axis `seq_dim` for this rank's Ulysses SP slice.
+    pub fn shard_sequence_dim(&self, full: &Tensor, seq_dim: isize) -> Result<Tensor> {
+        full.validate_live()?;
+        let Some(ref pg) = self.dist else {
+            return Ok(full.clone());
+        };
+        if !pg.is_distributed() {
+            return Ok(full.clone());
+        }
+        let seq_len = full.dim(seq_dim)?;
+        let plan = pg.ulysses_plan(seq_len, 1, 1)?;
+        let start = plan.seq_offset(pg.rank());
+        let len = plan.seq_count(pg.rank());
+        full.narrow(seq_dim, start, len)
+    }
+
+    /// Gather this rank's local sequence shard back into the full sequence tensor.
+    ///
+    /// Zero-copy no-op when `world_size() == 1`. When `world_size() > 1`, requires equal-sized
+    /// shards across ranks and rejects 4D inputs with `batch > 1` loudly (since `ncclAllGather`
+    /// concatenates along the outer axis).
+    pub fn gather_sequence(&self, local: &Tensor) -> Result<Tensor> {
+        local.validate_live()?;
+        let Some(ref pg) = self.dist else {
+            return Ok(local.clone());
+        };
+        if !pg.is_distributed() {
+            return Ok(local.clone());
+        }
+        if local.ndim() == 4 && local.dim(0)? != 1 {
+            return Err(Error::Unsupported(format!(
+                "gather_sequence on 4D [B, S, H, D] tensor requires batch=1 (got shape {:?}); gather [S, H, D] or per-batch slice instead",
+                local.shape()
+            )));
+        }
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let local_c = local.contiguous(self)?;
+            let mut full_shape = local_c.dim_vec();
+            let seq_axis = if full_shape.len() == 4 { 1 } else { 0 };
+            full_shape.as_mut_slice()[seq_axis] = full_shape[seq_axis]
+                .checked_mul(pg.world_size())
+                .ok_or_else(|| Error::Config("gather_sequence output shape overflow".into()))?;
+            let out = self.alloc(full_shape, local_c.dtype())?;
+            let cuda = self.engine.cuda_inner()?;
+            let send_va = cuda.resolve_va(&local_c)?;
+            let recv_va = cuda.resolve_va(&out)?;
+            pg.all_gather_bytes(&self.engine, send_va, recv_va, local_c.byte_len())?;
+            return Ok(out);
+        }
+        Err(Error::Unsupported(format!(
+            "gather_sequence with world_size={} requires a live multi-GPU NCCL ProcessGroup",
+            pg.world_size()
+        )))
+    }
+
+    /// Gather this rank's local sequence shard when the global sequence length is explicitly
+    /// known (validates even divisibility for `ncclAllGather` and rejects uneven shards loudly).
+    pub fn gather_sequence_exact(&self, local: &Tensor, global_seq_len: usize) -> Result<Tensor> {
+        local.validate_live()?;
+        let Some(ref pg) = self.dist else {
+            return Ok(local.clone());
+        };
+        if !pg.is_distributed() {
+            return Ok(local.clone());
+        }
+        if !global_seq_len.is_multiple_of(pg.world_size()) {
+            return Err(Error::Unsupported(format!(
+                "gather_sequence_exact requires global_seq_len ({global_seq_len}) divisible by world_size ({}); uneven NCCL AllGather requires padded shards",
+                pg.world_size()
+            )));
+        }
+        let seq_axis = if local.ndim() == 4 { 1 } else { 0 };
+        let expected_local = global_seq_len / pg.world_size();
+        if local.dim(seq_axis)? != expected_local {
+            return Err(Error::Config(format!(
+                "gather_sequence_exact local seq len {} != expected {expected_local} (global={global_seq_len}, world_size={})",
+                local.dim(seq_axis)?,
+                pg.world_size()
+            )));
+        }
+        self.gather_sequence(local)
+    }
+
+    #[inline]
+    pub fn engine(&self) -> &Arc<Engine> {
+        &self.engine
+    }
+
+    #[inline]
+    pub fn dist(&self) -> Option<&Arc<ProcessGroup>> {
+        self.dist.as_ref()
+    }
+
+    #[inline]
+    pub fn world_size(&self) -> usize {
+        self.dist.as_ref().map_or(1, |d| d.world_size())
+    }
+
+    #[inline]
+    pub fn rank(&self) -> usize {
+        self.dist.as_ref().map_or(0, |d| d.rank())
     }
 
     /// Validate that `tensor` is still live (has not escaped a rewound scratch scope).
