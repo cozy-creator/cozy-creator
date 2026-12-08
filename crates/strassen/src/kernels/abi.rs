@@ -1556,10 +1556,12 @@ mod tests {
             "#ifdef STRASSEN_HAVE_SVDQ",
             "#ifdef STRASSEN_HAVE_CONV8",
             "#ifdef STRASSEN_HAVE_RMS_ROPE",
+            "cudaErrorInvalidValue",
+            "catch (...)",
         ] {
             assert!(
                 shim_src.contains(guard),
-                "strassen_cozy_shim.cu is missing compile-time guard `{guard}`"
+                "strassen_cozy_shim.cu is missing guard/exception-safety token `{guard}`"
             );
         }
 

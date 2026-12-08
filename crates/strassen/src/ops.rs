@@ -348,7 +348,8 @@ pub fn select_quant_linear_backend(
     match lane {
         QuantLane::Int8ConvRot
             if !matches!(arch, SmArch::Sm103)
-                && (caps.has_int8_tma_gemm || caps.has_int8_convrot) =>
+                && ((matches!(arch, SmArch::Sm90 | SmArch::Sm100) && caps.has_int8_tma_gemm)
+                    || caps.has_int8_convrot) =>
         {
             LinearBackend::CozyInt8ConvRot
         }
@@ -436,6 +437,397 @@ pub const fn svdq_shape_fits(n: usize, k: usize, r: usize) -> bool {
         && matches!(r, 32 | 64 | 128)
 }
 
+/// Validate `rms_rope.cu` parameters matching `cozy-runtime/kernels/csrc/norm.cpp` and
+/// `dtype_dispatch.cuh` so invalid dtype codes, null `k_scale`, or unsupported head/rotary
+/// dimensions are rejected in Rust before entering C++.
+///
+/// Returns `Ok(has_k)` where `has_k` is `true` iff `(has_k_in, has_k_scale, has_k_out)` are all
+/// `true` and `false` iff all three are `false`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_rms_rope_params(
+    has_k_in: bool,
+    has_k_scale: bool,
+    has_k_out: bool,
+    head_dim: i64,
+    rot_dim: i64,
+    input_dtype_code: i32,
+    freqs_dtype_code: i32,
+    scale_dtype_code: i32,
+) -> Result<bool> {
+    let has_k = match (has_k_in, has_k_scale, has_k_out) {
+        (true, true, true) => true,
+        (false, false, false) => false,
+        _ => {
+            return Err(Error::Config(format!(
+                "cozy_rms_rope requires (k, k_scale, k_out) to be all Some or all None (got k={has_k_in}, k_scale={has_k_scale}, k_out={has_k_out})"
+            )));
+        }
+    };
+    if input_dtype_code != 1 && input_dtype_code != 2 {
+        return Err(Error::Config(format!(
+            "cozy_rms_rope invalid input_dtype_code={input_dtype_code} (expected 1=FP16 or 2=BF16)"
+        )));
+    }
+    if !(0..=2).contains(&freqs_dtype_code) {
+        return Err(Error::Config(format!(
+            "cozy_rms_rope invalid freqs_dtype_code={freqs_dtype_code} (expected 0=FP32, 1=FP16, or 2=BF16)"
+        )));
+    }
+    if !(0..=2).contains(&scale_dtype_code) {
+        return Err(Error::Config(format!(
+            "cozy_rms_rope invalid scale_dtype_code={scale_dtype_code} (expected 0=FP32, 1=FP16, or 2=BF16)"
+        )));
+    }
+    if head_dim < 32 || head_dim % 32 != 0 || head_dim > i64::from(i32::MAX) {
+        return Err(Error::Config(format!(
+            "cozy_rms_rope invalid head_dim={head_dim} (must be a positive multiple of 32 <= i32::MAX)"
+        )));
+    }
+    if rot_dim <= 0 || rot_dim > head_dim || rot_dim % 2 != 0 {
+        return Err(Error::Config(format!(
+            "cozy_rms_rope invalid rot_dim={rot_dim} for head_dim={head_dim} (must be even and in 2..=head_dim)"
+        )));
+    }
+    Ok(has_k)
+}
+
+/// Validate a [`crate::kernels::abi::CozyInt8Prologue`] against `cozy-runtime/kernels/csrc/gemm.cpp`
+/// invariants and return `Ok(reads_packed_2k)`, which is `true` when the activation reads packed
+/// `[M, 2*K]` rows (`ACT_SITU`, or `ACT_SWIGLU` with `up.is_null()`).
+pub fn validate_prologue(prologue: &crate::kernels::abi::CozyInt8Prologue) -> Result<bool> {
+    use crate::kernels::abi::CozyInt8Prologue as P;
+    if !(P::NORM_NONE..=P::NORM_RMS).contains(&prologue.norm) {
+        return Err(Error::Config(format!(
+            "invalid CozyInt8Prologue norm={} (expected 0..=2)",
+            prologue.norm
+        )));
+    }
+    if !(P::ACT_NONE..=P::ACT_SWIGLU).contains(&prologue.activation) {
+        return Err(Error::Config(format!(
+            "invalid CozyInt8Prologue activation={} (expected 0..=4)",
+            prologue.activation
+        )));
+    }
+    if prologue.rows_per_entry < 1 {
+        return Err(Error::Config(format!(
+            "invalid CozyInt8Prologue rows_per_entry={} (must be >= 1)",
+            prologue.rows_per_entry
+        )));
+    }
+    let is_gated = matches!(prologue.activation, P::ACT_SITU | P::ACT_SWIGLU);
+    if is_gated
+        && (prologue.norm != P::NORM_NONE
+            || !prologue.scale.is_null()
+            || !prologue.shift.is_null())
+    {
+        return Err(Error::Config(
+            "gated CozyInt8Prologue (SiTU/SwiGLU) cannot combine with norm, scale, or shift".into(),
+        ));
+    }
+    if !prologue.up.is_null() && prologue.activation != P::ACT_SWIGLU {
+        return Err(Error::Config(
+            "CozyInt8Prologue.up may only be non-null when activation == ACT_SWIGLU".into(),
+        ));
+    }
+    let reads_packed_2k = prologue.activation == P::ACT_SITU
+        || (prologue.activation == P::ACT_SWIGLU && prologue.up.is_null());
+    Ok(reads_packed_2k)
+}
+
+/// Validate shapes, alignment, prologue invariants, and `i32` bounds for `linear_fp8` and
+/// `linear_int8_best`. Returns validated `(m, n, k)` as `(i32, i32, i32)`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_quant_linear_shapes(
+    op_name: &str,
+    x_dims: &[usize],
+    w_dims: &[usize],
+    out_dims: &[usize],
+    q_act_numel: usize,
+    act_scales_numel: usize,
+    w_scale_numel: usize,
+    k_align: usize,
+    prologue: Option<&crate::kernels::abi::CozyInt8Prologue>,
+) -> Result<(i32, i32, i32)> {
+    let reads_packed_2k = match prologue {
+        Some(p) => validate_prologue(p)?,
+        None => false,
+    };
+    if x_dims.len() != 2 || w_dims.len() != 2 || out_dims.len() != 2 {
+        return Err(Error::Config(format!(
+            "{op_name} expects 2D x/w/out views (got x={x_dims:?}, w={w_dims:?}, out={out_dims:?})"
+        )));
+    }
+    let (m, x_k) = (x_dims[0], x_dims[1]);
+    let (n, k) = (w_dims[0], w_dims[1]);
+    if m == 0 || n == 0 || k == 0 {
+        return Err(Error::Config(format!(
+            "{op_name} requires positive dimensions (got m={m}, n={n}, k={k})"
+        )));
+    }
+    let expected_x_k = if reads_packed_2k {
+        k.checked_mul(2).ok_or_else(|| {
+            Error::Config(format!("{op_name} gated input width overflow for k={k}"))
+        })?
+    } else {
+        k
+    };
+    let mk = m.checked_mul(k).ok_or_else(|| {
+        Error::Config(format!("{op_name} activation element count overflow ({m} * {k})"))
+    })?;
+    if x_k != expected_x_k
+        || out_dims != [m, n]
+        || q_act_numel < mk
+        || act_scales_numel < m
+        || w_scale_numel < n
+        || k_align == 0
+        || !k.is_multiple_of(k_align)
+        || k > 32_768
+    {
+        return Err(Error::Config(format!(
+            "{op_name} shape mismatch: x=[{m},{x_k}] (expected x_k={expected_x_k}), w=[{n},{k}] (align={k_align}), out={out_dims:?}, q_act={q_act_numel} (need >= {mk}), act_scales={act_scales_numel}, w_scale={w_scale_numel}"
+        )));
+    }
+    let m_i32 = i32::try_from(m)
+        .map_err(|_| Error::Config(format!("{op_name} m={m} exceeds i32::MAX")))?;
+    let n_i32 = i32::try_from(n)
+        .map_err(|_| Error::Config(format!("{op_name} n={n} exceeds i32::MAX")))?;
+    let k_i32 = i32::try_from(k)
+        .map_err(|_| Error::Config(format!("{op_name} k={k} exceeds i32::MAX")))?;
+    Ok((m_i32, n_i32, k_i32))
+}
+
+/// Validate `conv8_quant` voxel partitioning (`per_n >= 1`, `voxels >= 0`, `voxels % per_n == 0`).
+pub fn validate_conv8_quant_params(voxels: i64, per_n: i64) -> Result<()> {
+    if per_n < 1 || voxels < 0 || voxels % per_n != 0 {
+        return Err(Error::Config(format!(
+            "conv8_quant invalid voxels/per_n: voxels={voxels}, per_n={per_n} (requires per_n >= 1, voxels >= 0, voxels % per_n == 0)"
+        )));
+    }
+    Ok(())
+}
+
+/// Validated `i32` dimensions for `strassen_conv8` (`conv/conv8.cu`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conv8ValidatedDims {
+    pub n: i32,
+    pub d: i32,
+    pub h: i32,
+    pub wd: i32,
+    pub c: i32,
+    pub k_out: i32,
+    pub z: i32,
+    pub p: i32,
+    pub q_out: i32,
+}
+
+/// Validate all `conv.cpp:84-87` NDHWC `conv8` invariants (kernel extents, padding, channel/filter
+/// alignment, exact spatial padding equations, `n*z*p*q <= i32::MAX`, and scale buffer sizes).
+#[allow(clippy::too_many_arguments)]
+pub fn validate_conv8_3d_shapes(
+    x_dims: &[usize],
+    w_dims: &[usize],
+    out_dims: &[usize],
+    x_scales_numel: usize,
+    w_scales_numel: usize,
+    kernel_trs: (i32, i32, i32),
+    pad_trs: (i32, i32, i32),
+    ws_tap: bool,
+) -> Result<Conv8ValidatedDims> {
+    if x_dims.len() != 5 || w_dims.len() != 3 || out_dims.len() != 5 {
+        return Err(Error::Config(format!(
+            "conv8_3d expects 5D NDHWC x_q/out and 3D [K, taps, C] w_q (got x_q={x_dims:?}, w_q={w_dims:?}, out={out_dims:?})"
+        )));
+    }
+    let (t, r, s) = kernel_trs;
+    let (pt, pr, ps) = pad_trs;
+    if !(1..=8).contains(&t) || !(1..=8).contains(&r) || !(1..=8).contains(&s) {
+        return Err(Error::Config(format!(
+            "conv8_3d kernel_trs={kernel_trs:?} must have each extent in 1..=8"
+        )));
+    }
+    if pt < 0 || pr < 0 || ps < 0 {
+        return Err(Error::Config(format!(
+            "conv8_3d pad_trs={pad_trs:?} must be non-negative"
+        )));
+    }
+    let (n, d, h, wd, c) = (x_dims[0], x_dims[1], x_dims[2], x_dims[3], x_dims[4]);
+    let (k_out, taps, w_c) = (w_dims[0], w_dims[1], w_dims[2]);
+    let (out_n, z, p, q_out, out_k) = (
+        out_dims[0],
+        out_dims[1],
+        out_dims[2],
+        out_dims[3],
+        out_dims[4],
+    );
+    if n == 0 || d == 0 || h == 0 || wd == 0 || c == 0 || k_out == 0 || z == 0 || p == 0 || q_out == 0
+    {
+        return Err(Error::Config(format!(
+            "conv8_3d requires strictly positive dimensions (got x_q={x_dims:?}, w_q={w_dims:?}, out={out_dims:?})"
+        )));
+    }
+    if !c.is_multiple_of(64) || !k_out.is_multiple_of(8) {
+        return Err(Error::Config(format!(
+            "conv8_3d requires c % 64 == 0 and k_out % 8 == 0 (got c={c}, k_out={k_out})"
+        )));
+    }
+    let expected_taps = (t as usize) * (r as usize) * (s as usize);
+    if w_c != c || taps != expected_taps || out_n != n || out_k != k_out {
+        return Err(Error::Config(format!(
+            "conv8_3d shape mismatch: x_q={x_dims:?}, w_q={w_dims:?} (expected taps={expected_taps}), out={out_dims:?}"
+        )));
+    }
+
+    let to_i32 = |name: &str, v: usize| -> Result<i32> {
+        i32::try_from(v)
+            .map_err(|_| Error::Config(format!("conv8_3d {name}={v} exceeds i32::MAX")))
+    };
+    let dims = Conv8ValidatedDims {
+        n: to_i32("n", n)?,
+        d: to_i32("d", d)?,
+        h: to_i32("h", h)?,
+        wd: to_i32("wd", wd)?,
+        c: to_i32("c", c)?,
+        k_out: to_i32("k_out", k_out)?,
+        z: to_i32("z", z)?,
+        p: to_i32("p", p)?,
+        q_out: to_i32("q_out", q_out)?,
+    };
+
+    let out_voxels = n
+        .checked_mul(z)
+        .and_then(|v| v.checked_mul(p))
+        .and_then(|v| v.checked_mul(q_out))
+        .ok_or_else(|| Error::Config("conv8_3d output voxel count n*z*p*q overflowed".into()))?;
+    if out_voxels > i32::MAX as usize {
+        return Err(Error::Config(format!(
+            "conv8_3d output voxel count n*z*p*q={out_voxels} exceeds i32::MAX"
+        )));
+    }
+
+    // Exact conv.cpp:85-86 stride-1 padding equations:
+    // z + t - 1 - 2*pt == d, p + r - 1 - 2*pr == h, q + s - 1 - 2*ps == w
+    let pad_ok = |out_ext: i32, kern: i32, pad: i32, in_ext: i32| -> bool {
+        i64::from(out_ext) + i64::from(kern) - 1 - 2 * i64::from(pad) == i64::from(in_ext)
+    };
+    if !pad_ok(dims.z, t, pt, dims.d)
+        || !pad_ok(dims.p, r, pr, dims.h)
+        || !pad_ok(dims.q_out, s, ps, dims.wd)
+    {
+        return Err(Error::Config(format!(
+            "conv8_3d spatial/padding mismatch: in=({d},{h},{wd}), out=({z},{p},{q_out}), kernel={kernel_trs:?}, pad={pad_trs:?}"
+        )));
+    }
+
+    let in_voxels = n
+        .checked_mul(d)
+        .and_then(|v| v.checked_mul(h))
+        .and_then(|v| v.checked_mul(wd))
+        .ok_or_else(|| Error::Config("conv8_3d input voxel count n*d*h*w overflowed".into()))?;
+    if x_scales_numel < in_voxels {
+        return Err(Error::Config(format!(
+            "conv8_3d x_scales too small: got {x_scales_numel}, need >= {in_voxels}"
+        )));
+    }
+    let req_w_scales = if ws_tap {
+        k_out
+            .checked_mul(taps)
+            .ok_or_else(|| Error::Config("conv8_3d w_scales count overflowed".into()))?
+    } else {
+        k_out
+    };
+    if w_scales_numel < req_w_scales {
+        return Err(Error::Config(format!(
+            "conv8_3d w_scales too small: got {w_scales_numel}, need >= {req_w_scales} (ws_tap={ws_tap})"
+        )));
+    }
+    Ok(dims)
+}
+
+/// Validate shapes, `i32` bounds, and minimum buffer sizes for `linear_svdq` (`gemm/svdq.h`).
+/// Returns validated `(m, n, k, rank)` as `(i32, i32, i32, i32)`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_svdq_shapes(
+    x_dims: &[usize],
+    out_dims: &[usize],
+    rank: usize,
+    p_numel: usize,
+    gx_numel: usize,
+    gw_numel: usize,
+    act_bytes: usize,
+    ascales_numel: usize,
+    la_numel: usize,
+    w_bytes: usize,
+    wscales_numel: usize,
+    down_numel: usize,
+    up_numel: usize,
+) -> Result<(i32, i32, i32, i32)> {
+    if x_dims.len() != 2 || out_dims.len() != 2 {
+        return Err(Error::Config(format!(
+            "linear_svdq expects 2D x and out views (got x={x_dims:?}, out={out_dims:?})"
+        )));
+    }
+    let (m, k) = (x_dims[0], x_dims[1]);
+    let n = out_dims[1];
+    if m == 0 || out_dims[0] != m || !svdq_shape_fits(n, k, rank) {
+        return Err(Error::Config(format!(
+            "linear_svdq shape/rank unsupported: x=[{m},{k}], out={out_dims:?}, rank={rank} (requires m>0, N%128==0, K%64==0, R in {{32,64,128}})"
+        )));
+    }
+    let m_i32 = i32::try_from(m)
+        .map_err(|_| Error::Config(format!("linear_svdq m={m} exceeds i32::MAX")))?;
+    let n_i32 = i32::try_from(n)
+        .map_err(|_| Error::Config(format!("linear_svdq n={n} exceeds i32::MAX")))?;
+    let k_i32 = i32::try_from(k)
+        .map_err(|_| Error::Config(format!("linear_svdq k={k} exceeds i32::MAX")))?;
+    let r_i32 = i32::try_from(rank)
+        .map_err(|_| Error::Config(format!("linear_svdq rank={rank} exceeds i32::MAX")))?;
+
+    if p_numel < k || gx_numel < 1 || gw_numel < 1 {
+        return Err(Error::Config(format!(
+            "linear_svdq scale buffer too small: p={p_numel} (need >= {k}), gx={gx_numel} (need >= 1), gw={gw_numel} (need >= 1)"
+        )));
+    }
+    let rows_m = m
+        .div_ceil(256)
+        .checked_mul(256)
+        .ok_or_else(|| Error::Config(format!("linear_svdq padded rows overflow for m={m}")))?;
+    let req_act_bytes = rows_m
+        .checked_mul(k / 2)
+        .ok_or_else(|| Error::Config("linear_svdq act byte count overflow".into()))?;
+    let req_ascales = rows_m
+        .checked_mul(k / 16)
+        .ok_or_else(|| Error::Config("linear_svdq ascales count overflow".into()))?;
+    let req_la = rows_m
+        .checked_mul(rank)
+        .ok_or_else(|| Error::Config("linear_svdq la count overflow".into()))?;
+    let req_w_bytes = n
+        .checked_mul(k / 2)
+        .ok_or_else(|| Error::Config("linear_svdq w byte count overflow".into()))?;
+    let req_wscales = n
+        .checked_mul(k / 16)
+        .ok_or_else(|| Error::Config("linear_svdq wscales count overflow".into()))?;
+    let req_down = rank
+        .checked_mul(k)
+        .ok_or_else(|| Error::Config("linear_svdq down count overflow".into()))?;
+    let req_up = n
+        .checked_mul(rank)
+        .ok_or_else(|| Error::Config("linear_svdq up count overflow".into()))?;
+
+    if act_bytes < req_act_bytes
+        || ascales_numel < req_ascales
+        || la_numel < req_la
+        || w_bytes < req_w_bytes
+        || wscales_numel < req_wscales
+        || down_numel < req_down
+        || up_numel < req_up
+    {
+        return Err(Error::Config(format!(
+            "linear_svdq buffer too small (rows_m={rows_m}, n={n}, k={k}, r={rank}): act={act_bytes}B/{req_act_bytes}B, ascales={ascales_numel}/{req_ascales}, la={la_numel}/{req_la}, w={w_bytes}B/{req_w_bytes}B, wscales={wscales_numel}/{req_wscales}, down={down_numel}/{req_down}, up={up_numel}/{req_up}"
+        )));
+    }
+    Ok((m_i32, n_i32, k_i32, r_i32))
+}
+
 /// High-level GPU operator helpers over [`crate::tensor::TensorView`], [`crate::cuda_ffi::CublasLt`],
 /// and [`crate::cuda_ffi::StrassenKernelOps`].
 #[cfg(feature = "cuda")]
@@ -444,7 +836,8 @@ pub mod gpu {
     use crate::kernels::SmArch;
     use crate::ops::{
         Fp8GemmFamily, Int8GemmBackend, QuantKernelCapabilities, SdpaBackend, select_conv8_config,
-        select_fp8_gemm_family, select_int8_gemm_backend, select_sdpa_backend, svdq_shape_fits,
+        select_fp8_gemm_family, select_int8_gemm_backend, select_sdpa_backend,
+        validate_conv8_3d_shapes, validate_quant_linear_shapes, validate_svdq_shapes,
     };
     use crate::tensor::{DType, TensorView};
     use crate::{Error, Result};
@@ -979,33 +1372,18 @@ pub mod gpu {
                 w_scale.dtype()
             )));
         }
-        if x.dims().len() != 2 || w.dims().len() != 2 || out.dims().len() != 2 {
-            return Err(Error::Config(format!(
-                "linear_fp8 expects 2D x/w/out views (got x={:?}, w={:?}, out={:?})",
-                x.dims(),
-                w.dims(),
-                out.dims()
-            )));
-        }
-        let (m, k) = (x.dims()[0], x.dims()[1]);
-        let (n, wk) = (w.dims()[0], w.dims()[1]);
-        if wk != k
-            || out.dims() != [m, n]
-            || q_act.numel() < m * k
-            || act_scales.numel() < m
-            || w_scale.numel() < n
-            || k == 0
-            || !k.is_multiple_of(16)
-            || k > 32_768
-        {
-            return Err(Error::Config(format!(
-                "linear_fp8 shape mismatch: x=[{m},{k}], w=[{n},{wk}], out={:?}, q_act={}, act_scales={}, w_scale={}",
-                out.dims(),
-                q_act.numel(),
-                act_scales.numel(),
-                w_scale.numel()
-            )));
-        }
+        let (m_i32, n_i32, k_i32) = validate_quant_linear_shapes(
+            "linear_fp8",
+            x.dims(),
+            w.dims(),
+            out.dims(),
+            q_act.numel(),
+            act_scales.numel(),
+            w_scale.numel(),
+            16,
+            prologue,
+        )?;
+        let n = n_i32 as usize;
         if let Some(b) = bias
             && (b.dtype() != out.dtype() || b.numel() != n)
         {
@@ -1021,8 +1399,8 @@ pub mod gpu {
             x_half,
             q_act.ptr(),
             act_scales.ptr(),
-            m as i32,
-            k as i32,
+            m_i32,
+            k_i32,
             prologue,
             stream,
         )?;
@@ -1033,11 +1411,11 @@ pub mod gpu {
             w_scale.ptr(),
             bias.map(TensorView::ptr),
             out.ptr(),
-            n as i64,
+            i64::from(n_i32),
             out_half,
-            m as i32,
-            n as i32,
-            k as i32,
+            m_i32,
+            n_i32,
+            k_i32,
             sms,
             config,
             stream,
@@ -1083,30 +1461,18 @@ pub mod gpu {
                 w_scale.dtype()
             )));
         }
-        if x.dims().len() != 2 || w.dims().len() != 2 || out.dims().len() != 2 {
-            return Err(Error::Config(format!(
-                "linear_int8_best expects 2D x/w/out views (got x={:?}, w={:?}, out={:?})",
-                x.dims(),
-                w.dims(),
-                out.dims()
-            )));
-        }
-        let (m, k) = (x.dims()[0], x.dims()[1]);
-        let (n, wk) = (w.dims()[0], w.dims()[1]);
-        if wk != k
-            || out.dims() != [m, n]
-            || q_act.numel() < m * k
-            || act_scales.numel() < m
-            || w_scale.numel() < n
-        {
-            return Err(Error::Config(format!(
-                "linear_int8_best shape mismatch: x=[{m},{k}], w=[{n},{wk}], out={:?}, q_act={}, act_scales={}, w_scale={}",
-                out.dims(),
-                q_act.numel(),
-                act_scales.numel(),
-                w_scale.numel()
-            )));
-        }
+        let (m_i32, n_i32, k_i32) = validate_quant_linear_shapes(
+            "linear_int8_best",
+            x.dims(),
+            w.dims(),
+            out.dims(),
+            q_act.numel(),
+            act_scales.numel(),
+            w_scale.numel(),
+            256,
+            prologue,
+        )?;
+        let (m, n, k) = (m_i32 as usize, n_i32 as usize, k_i32 as usize);
         if let Some(b) = bias
             && (b.dtype() != out.dtype() || b.numel() != n)
         {
@@ -1141,9 +1507,9 @@ pub mod gpu {
                 bias.map(TensorView::ptr),
                 out.ptr(),
                 out_half,
-                m as i32,
-                n as i32,
-                k as i32,
+                m_i32,
+                n_i32,
+                k_i32,
                 sms,
                 stream,
             )?;
@@ -1156,8 +1522,8 @@ pub mod gpu {
                 x_half,
                 q_act.ptr(),
                 act_scales.ptr(),
-                m as i32,
-                k as i32,
+                m_i32,
+                k_i32,
                 p,
                 stream,
             )?;
@@ -1168,8 +1534,8 @@ pub mod gpu {
                 true,
                 q_act.ptr(),
                 act_scales.ptr(),
-                m as i32,
-                k as i32,
+                m_i32,
+                k_i32,
                 &empty,
                 stream,
             )?;
@@ -1178,8 +1544,8 @@ pub mod gpu {
                 x.ptr(),
                 q_act.ptr(),
                 act_scales.ptr(),
-                m as i32,
-                k as i32,
+                m_i32,
+                k_i32,
                 None,
                 stream,
             )?;
@@ -1194,11 +1560,11 @@ pub mod gpu {
                     w_scale.ptr(),
                     bias.map(TensorView::ptr),
                     out.ptr(),
-                    n as i64,
+                    i64::from(n_i32),
                     out_half,
-                    m as i32,
-                    n as i32,
-                    k as i32,
+                    m_i32,
+                    n_i32,
+                    k_i32,
                     sms,
                     config,
                     workspace,
@@ -1213,11 +1579,11 @@ pub mod gpu {
                     w_scale.ptr(),
                     bias.map(TensorView::ptr),
                     out.ptr(),
-                    n as i64,
+                    i64::from(n_i32),
                     out_half,
-                    m as i32,
-                    n as i32,
-                    k as i32,
+                    m_i32,
+                    n_i32,
+                    k_i32,
                     sms,
                     config,
                     workspace,
@@ -1260,21 +1626,6 @@ pub mod gpu {
         }
         let x_half = is_half_dtype(x.dtype())?;
         let out_half = is_half_dtype(out.dtype())?;
-        if x.dims().len() != 2 || out.dims().len() != 2 {
-            return Err(Error::Config(format!(
-                "linear_svdq expects 2D x and out views (got x={:?}, out={:?})",
-                x.dims(),
-                out.dims()
-            )));
-        }
-        let (m, k) = (x.dims()[0], x.dims()[1]);
-        let n = out.dims()[1];
-        if out.dims()[0] != m || !svdq_shape_fits(n, k, rank) {
-            return Err(Error::Config(format!(
-                "linear_svdq shape/rank unsupported: x=[{m},{k}], out={:?}, rank={rank} (requires N%128==0, K%64==0, R in {{32,64,128}})",
-                out.dims()
-            )));
-        }
         if p.dtype() != DType::F32 || gx.dtype() != DType::F32 || gw.dtype() != DType::F32 {
             return Err(Error::Config(format!(
                 "linear_svdq requires F32 p/gx/gw scales (got p={}, gx={}, gw={})",
@@ -1283,6 +1634,30 @@ pub mod gpu {
                 gw.dtype()
             )));
         }
+        if down.dtype() != DType::Bf16 || up.dtype() != DType::Bf16 || la.dtype() != DType::Bf16 {
+            return Err(Error::Config(format!(
+                "linear_svdq requires BF16 down/up/la low-rank factors (got down={}, up={}, la={})",
+                down.dtype(),
+                up.dtype(),
+                la.dtype()
+            )));
+        }
+        let (m_i32, n_i32, k_i32, r_i32) = validate_svdq_shapes(
+            x.dims(),
+            out.dims(),
+            rank,
+            p.numel(),
+            gx.numel(),
+            gw.numel(),
+            act.byte_len(),
+            ascales.numel(),
+            la.numel(),
+            w.byte_len(),
+            wscales.numel(),
+            down.numel(),
+            up.numel(),
+        )?;
+        let n = n_i32 as usize;
         if let Some(ct) = c
             && (ct.dtype() != DType::F32 || ct.numel() != n)
         {
@@ -1311,9 +1686,9 @@ pub mod gpu {
             act.ptr(),
             ascales.ptr(),
             la.ptr(),
-            m as i32,
-            k as i32,
-            rank as i32,
+            m_i32,
+            k_i32,
+            r_i32,
             stream,
         )?;
         ops.svdq_gemm(
@@ -1329,10 +1704,10 @@ pub mod gpu {
             bias.map(TensorView::ptr),
             out.ptr(),
             out_half,
-            m as i32,
-            n as i32,
-            k as i32,
-            rank as i32,
+            m_i32,
+            n_i32,
+            k_i32,
+            r_i32,
             stream,
         )
     }
@@ -1384,38 +1759,17 @@ pub mod gpu {
                 w_scales.dtype()
             )));
         }
-        if x_q.dims().len() != 5 || w_q.dims().len() != 3 || out.dims().len() != 5 {
-            return Err(Error::Config(format!(
-                "conv8_3d expects 5D NDHWC x_q/out and 3D [K, taps, C] w_q (got x_q={:?}, w_q={:?}, out={:?})",
-                x_q.dims(),
-                w_q.dims(),
-                out.dims()
-            )));
-        }
-        let (n, d, h, wd, c) = (
-            x_q.dims()[0],
-            x_q.dims()[1],
-            x_q.dims()[2],
-            x_q.dims()[3],
-            x_q.dims()[4],
-        );
-        let (k_out, taps, w_c) = (w_q.dims()[0], w_q.dims()[1], w_q.dims()[2]);
-        let (out_n, z, p, q_out, out_k) = (
-            out.dims()[0],
-            out.dims()[1],
-            out.dims()[2],
-            out.dims()[3],
-            out.dims()[4],
-        );
-        let expected_taps = (kernel_trs.0 as usize) * (kernel_trs.1 as usize) * (kernel_trs.2 as usize);
-        if w_c != c || taps != expected_taps || out_n != n || out_k != k_out {
-            return Err(Error::Config(format!(
-                "conv8_3d shape mismatch: x_q={:?}, w_q={:?} (expected taps={expected_taps}), out={:?}",
-                x_q.dims(),
-                w_q.dims(),
-                out.dims()
-            )));
-        }
+        let dims = validate_conv8_3d_shapes(
+            x_q.dims(),
+            w_q.dims(),
+            out.dims(),
+            x_scales.numel(),
+            w_scales.numel(),
+            kernel_trs,
+            pad_trs,
+            ws_tap,
+        )?;
+        let k_out = dims.k_out as usize;
         if let Some(b) = bias
             && (b.dtype() != DType::F32 || b.numel() != k_out)
         {
@@ -1451,21 +1805,21 @@ pub mod gpu {
                 bias.map(TensorView::ptr),
                 residual.map(TensorView::ptr),
                 out.ptr(),
-                n as i32,
-                d as i32,
-                h as i32,
-                wd as i32,
-                c as i32,
-                k_out as i32,
+                dims.n,
+                dims.d,
+                dims.h,
+                dims.wd,
+                dims.c,
+                dims.k_out,
                 kernel_trs.0,
                 kernel_trs.1,
                 kernel_trs.2,
                 pad_trs.0,
                 pad_trs.1,
                 pad_trs.2,
-                z as i32,
-                p as i32,
-                q_out as i32,
+                dims.z,
+                dims.p,
+                dims.q_out,
                 ws_tap,
                 out_half,
                 cfg,
@@ -1476,7 +1830,8 @@ pub mod gpu {
             }
         }
         Err(Error::Unsupported(format!(
-            "conv8_3d shape (C={c}, K={k_out}) not supported by any conv8 tile config on {arch:?}"
+            "conv8_3d shape (C={}, K={}) not supported by any conv8 tile config on {arch:?}",
+            dims.c, dims.k_out
         )))
     }
 }
@@ -1969,6 +2324,34 @@ mod tests {
             select_quant_linear_backend(SmArch::Sm90, QuantLane::Int8ConvRot, all_caps),
             LinearBackend::CozyInt8ConvRot
         );
+        // TMA-only capability (`has_int8_tma_gemm && !has_int8_convrot`) must only enable
+        // CozyInt8ConvRot on SM90/SM100, never on SM80/SM86/SM89/SM120/SM121.
+        let tma_only = QuantKernelCapabilities {
+            has_int8_tma_gemm: true,
+            ..empty_caps
+        };
+        assert_eq!(
+            select_quant_linear_backend(SmArch::Sm90, QuantLane::Int8ConvRot, tma_only),
+            LinearBackend::CozyInt8ConvRot
+        );
+        assert_eq!(
+            select_quant_linear_backend(SmArch::Sm100, QuantLane::Int8ConvRot, tma_only),
+            LinearBackend::CozyInt8ConvRot
+        );
+        for sm in [
+            SmArch::Sm80,
+            SmArch::Sm86,
+            SmArch::Sm89,
+            SmArch::Sm103,
+            SmArch::Sm120,
+            SmArch::Sm121,
+        ] {
+            assert_eq!(
+                select_quant_linear_backend(sm, QuantLane::Int8ConvRot, tma_only),
+                LinearBackend::CublasLtBf16,
+                "TMA-only INT8 capability must not select CozyInt8ConvRot on {sm:?}"
+            );
+        }
 
         // 5. Conv8 3D config selection (excludes sm_103).
         assert_eq!(select_conv8_config(SmArch::Sm80, true), Some(2));
@@ -1988,6 +2371,417 @@ mod tests {
         assert!(!svdq_shape_fits(64, 64, 32));
         assert!(!svdq_shape_fits(128, 32, 32));
         assert!(!svdq_shape_fits(128, 64, 16));
+    }
+
+    #[test]
+    fn xs234_slice3_prologue_and_gated_linear_shape_validation() {
+        use crate::kernels::abi::CozyInt8Prologue as P;
+        let non_null = (&0u8 as *const u8).cast::<std::ffi::c_void>();
+
+        // Valid standard LayerNorm + AdaLN + GELU prologue reads [M, K].
+        let adaln = P {
+            scale: non_null,
+            shift: non_null,
+            norm: P::NORM_LAYER,
+            activation: P::ACT_GELU,
+            ..P::default()
+        };
+        assert!(!validate_prologue(&adaln).unwrap());
+        assert_eq!(
+            validate_quant_linear_shapes(
+                "linear_fp8",
+                &[64, 1024],
+                &[2048, 1024],
+                &[64, 2048],
+                64 * 1024,
+                64,
+                2048,
+                16,
+                Some(&adaln),
+            )
+            .unwrap(),
+            (64, 2048, 1024)
+        );
+
+        // Gated packed halves: ACT_SITU or ACT_SWIGLU with up=null require x=[M, 2*K] while w=[N, K], q_act=[M, K].
+        let situ = P {
+            activation: P::ACT_SITU,
+            ..P::default()
+        };
+        assert!(validate_prologue(&situ).unwrap());
+        assert_eq!(
+            validate_quant_linear_shapes(
+                "linear_int8_best",
+                &[32, 2048],
+                &[512, 1024],
+                &[32, 512],
+                32 * 1024,
+                32,
+                512,
+                256,
+                Some(&situ),
+            )
+            .unwrap(),
+            (32, 512, 1024)
+        );
+        // Reject un-doubled x=[M, K] for packed gated prologue.
+        assert!(
+            validate_quant_linear_shapes(
+                "linear_int8_best",
+                &[32, 1024],
+                &[512, 1024],
+                &[32, 512],
+                32 * 1024,
+                32,
+                512,
+                256,
+                Some(&situ),
+            )
+            .is_err()
+        );
+
+        // Unpacked SwiGLU with explicit `up != null` reads x=[M, K].
+        let swiglu_up = P {
+            activation: P::ACT_SWIGLU,
+            up: non_null,
+            ..P::default()
+        };
+        assert!(!validate_prologue(&swiglu_up).unwrap());
+        assert!(
+            validate_quant_linear_shapes(
+                "linear_fp8",
+                &[16, 512],
+                &[256, 512],
+                &[16, 256],
+                16 * 512,
+                16,
+                256,
+                16,
+                Some(&swiglu_up),
+            )
+            .is_ok()
+        );
+
+        // Reject invalid prologue combinations.
+        assert!(validate_prologue(&P { norm: 3, ..P::default() }).is_err());
+        assert!(validate_prologue(&P { activation: 5, ..P::default() }).is_err());
+        assert!(validate_prologue(&P { rows_per_entry: 0, ..P::default() }).is_err());
+        assert!(
+            validate_prologue(&P {
+                activation: P::ACT_SWIGLU,
+                norm: P::NORM_RMS,
+                ..P::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_prologue(&P {
+                activation: P::ACT_SITU,
+                scale: non_null,
+                ..P::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_prologue(&P {
+                activation: P::ACT_GELU,
+                up: non_null,
+                ..P::default()
+            })
+            .is_err()
+        );
+
+        // Reject zero m / n / overflowed dims.
+        assert!(
+            validate_quant_linear_shapes(
+                "linear_fp8",
+                &[0, 256],
+                &[256, 256],
+                &[0, 256],
+                0,
+                0,
+                256,
+                16,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_quant_linear_shapes(
+                "linear_fp8",
+                &[usize::MAX, 256],
+                &[256, 256],
+                &[usize::MAX, 256],
+                usize::MAX,
+                usize::MAX,
+                256,
+                16,
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn xs234_slice3_conv8_svdq_and_rms_rope_validation_guards() {
+        // 1. rms_rope: (k, k_scale, k_out) must be all-Some or all-None; dtypes & head/rot dims validated.
+        assert!(validate_rms_rope_params(true, true, true, 128, 128, 2, 0, 2).unwrap());
+        assert!(!validate_rms_rope_params(false, false, false, 64, 32, 1, 2, 0).unwrap());
+        // Partial K tuple (e.g. k + k_out without k_scale) must be rejected to prevent GPU null deref!
+        assert!(validate_rms_rope_params(true, false, true, 128, 128, 2, 0, 2).is_err());
+        assert!(validate_rms_rope_params(false, true, false, 128, 128, 2, 0, 2).is_err());
+        assert!(validate_rms_rope_params(true, true, false, 128, 128, 2, 0, 2).is_err());
+        // Invalid dtype codes & head_dim/rot_dim rejected before entering C++ DISPATCH_*_DTYPE.
+        assert!(validate_rms_rope_params(false, false, false, 128, 128, 0, 0, 0).is_err());
+        assert!(validate_rms_rope_params(false, false, false, 128, 128, 2, 3, 0).is_err());
+        assert!(validate_rms_rope_params(false, false, false, 128, 128, 2, 0, -1).is_err());
+        assert!(validate_rms_rope_params(false, false, false, 48, 48, 2, 0, 0).is_err());
+        assert!(validate_rms_rope_params(false, false, false, 128, 130, 2, 0, 0).is_err());
+        assert!(validate_rms_rope_params(false, false, false, 128, 63, 2, 0, 0).is_err());
+
+        // 2. conv8_quant voxel partitioning checks.
+        assert!(validate_conv8_quant_params(1024, 256).is_ok());
+        assert!(validate_conv8_quant_params(0, 1).is_ok());
+        assert!(validate_conv8_quant_params(1024, 0).is_err());
+        assert!(validate_conv8_quant_params(-8, 4).is_err());
+        assert!(validate_conv8_quant_params(100, 30).is_err());
+
+        // 3. conv8_3d exact conv.cpp:84-87 invariants.
+        // Valid 3x3x3 same-padded conv: d=4, h=8, w=8, pad=(1,1,1) -> z=4, p=8, q=8.
+        let valid = validate_conv8_3d_shapes(
+            &[2, 4, 8, 8, 512],
+            &[256, 27, 512],
+            &[2, 4, 8, 8, 256],
+            2 * 4 * 8 * 8,
+            256 * 27,
+            (3, 3, 3),
+            (1, 1, 1),
+            true,
+        )
+        .unwrap();
+        assert_eq!((valid.n, valid.c, valid.k_out), (2, 512, 256));
+        // Reject kernel > 8, negative pad, c % 64 != 0, k % 8 != 0, bad padding equation, small scales.
+        assert!(
+            validate_conv8_3d_shapes(
+                &[1, 9, 8, 8, 512],
+                &[64, 9, 512],
+                &[1, 1, 8, 8, 64],
+                9 * 8 * 8,
+                64,
+                (9, 1, 1),
+                (0, 0, 0),
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_conv8_3d_shapes(
+                &[1, 4, 8, 8, 512],
+                &[64, 27, 512],
+                &[1, 4, 8, 8, 64],
+                4 * 8 * 8,
+                64 * 27,
+                (3, 3, 3),
+                (-1, 1, 1),
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_conv8_3d_shapes(
+                &[1, 4, 8, 8, 96],
+                &[64, 27, 96],
+                &[1, 4, 8, 8, 64],
+                4 * 8 * 8,
+                64 * 27,
+                (3, 3, 3),
+                (1, 1, 1),
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_conv8_3d_shapes(
+                &[1, 4, 8, 8, 512],
+                &[60, 27, 512],
+                &[1, 4, 8, 8, 60],
+                4 * 8 * 8,
+                60 * 27,
+                (3, 3, 3),
+                (1, 1, 1),
+                true,
+            )
+            .is_err()
+        );
+        // Padding equation violation: z + t - 1 - 2*pt = 5 + 3 - 1 - 2 = 5 != d (4).
+        assert!(
+            validate_conv8_3d_shapes(
+                &[1, 4, 8, 8, 512],
+                &[64, 27, 512],
+                &[1, 5, 8, 8, 64],
+                4 * 8 * 8,
+                64 * 27,
+                (3, 3, 3),
+                (1, 1, 1),
+                true,
+            )
+            .is_err()
+        );
+        // Undersized x_scales / w_scales.
+        assert!(
+            validate_conv8_3d_shapes(
+                &[2, 4, 8, 8, 512],
+                &[256, 27, 512],
+                &[2, 4, 8, 8, 256],
+                2 * 4 * 8 * 8 - 1,
+                256 * 27,
+                (3, 3, 3),
+                (1, 1, 1),
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_conv8_3d_shapes(
+                &[2, 4, 8, 8, 512],
+                &[256, 27, 512],
+                &[2, 4, 8, 8, 256],
+                2 * 4 * 8 * 8,
+                256, // too small when ws_tap=true (needs 256*27)
+                (3, 3, 3),
+                (1, 1, 1),
+                true,
+            )
+            .is_err()
+        );
+        // Output voxels > i32::MAX rejected.
+        assert!(
+            validate_conv8_3d_shapes(
+                &[1024, 1024, 1024, 4, 64],
+                &[64, 1, 64],
+                &[1024, 1024, 1024, 4, 64],
+                usize::MAX,
+                64,
+                (1, 1, 1),
+                (0, 0, 0),
+                false,
+            )
+            .is_err()
+        );
+
+        // 4. linear_svdq shape & buffer size validation (rows_m = ceil(m/256)*256).
+        // m=300 -> rows_m=512, n=256, k=128, rank=64.
+        let rows_m = 512usize;
+        assert_eq!(
+            validate_svdq_shapes(
+                &[300, 128],
+                &[300, 256],
+                64,
+                128,
+                1,
+                1,
+                rows_m * 128 / 2,
+                rows_m * 128 / 16,
+                rows_m * 64,
+                256 * 128 / 2,
+                256 * 128 / 16,
+                64 * 128,
+                256 * 64,
+            )
+            .unwrap(),
+            (300, 256, 128, 64)
+        );
+        // Reject m=0, undersized act (not padded to rows_m), undersized p/gx/gw/la/w/down/up.
+        assert!(
+            validate_svdq_shapes(
+                &[0, 128],
+                &[0, 256],
+                64,
+                128,
+                1,
+                1,
+                rows_m * 128 / 2,
+                rows_m * 128 / 16,
+                rows_m * 64,
+                256 * 128 / 2,
+                256 * 128 / 16,
+                64 * 128,
+                256 * 64,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_svdq_shapes(
+                &[300, 128],
+                &[300, 256],
+                64,
+                128,
+                1,
+                1,
+                300 * 128 / 2, // unpadded m instead of rows_m=512
+                rows_m * 128 / 16,
+                rows_m * 64,
+                256 * 128 / 2,
+                256 * 128 / 16,
+                64 * 128,
+                256 * 64,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_svdq_shapes(
+                &[300, 128],
+                &[300, 256],
+                64,
+                127, // p < k
+                1,
+                1,
+                rows_m * 128 / 2,
+                rows_m * 128 / 16,
+                rows_m * 64,
+                256 * 128 / 2,
+                256 * 128 / 16,
+                64 * 128,
+                256 * 64,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_svdq_shapes(
+                &[300, 128],
+                &[300, 256],
+                64,
+                128,
+                0, // gx < 1
+                1,
+                rows_m * 128 / 2,
+                rows_m * 128 / 16,
+                rows_m * 64,
+                256 * 128 / 2,
+                256 * 128 / 16,
+                64 * 128,
+                256 * 64,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_svdq_shapes(
+                &[300, 128],
+                &[300, 256],
+                64,
+                128,
+                1,
+                1,
+                rows_m * 128 / 2,
+                rows_m * 128 / 16,
+                rows_m * 64,
+                256 * 128 / 2,
+                256 * 128 / 16,
+                64 * 128,
+                256 * 64 - 1, // up too small
+            )
+            .is_err()
+        );
     }
 
     fn to_bf16(xs: &[f32]) -> Vec<u16> {

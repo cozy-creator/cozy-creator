@@ -3508,6 +3508,7 @@ impl StrassenKernelOps {
         sms: i32,
         stream: StreamHandle,
     ) -> Result<()> {
+        crate::ops::validate_conv8_quant_params(voxels, per_n)?;
         let func = self.sidecar.quant().conv8_quant.ok_or_else(|| {
             Error::Kernel(
                 "loaded sidecar does not export strassen_conv8_quant; rebuild with COZY_RUNTIME_DIR"
@@ -3647,7 +3648,16 @@ impl StrassenKernelOps {
         split_half: bool,
         stream: StreamHandle,
     ) -> Result<()> {
-        let has_k = k.is_some() && k_out.is_some();
+        let has_k = crate::ops::validate_rms_rope_params(
+            k.is_some(),
+            k_scale.is_some(),
+            k_out.is_some(),
+            head_dim,
+            rot_dim,
+            input_dtype_code,
+            freqs_dtype_code,
+            scale_dtype_code,
+        )?;
         let k_ptr = k.map_or(std::ptr::null(), |p| p as *const c_void);
         let ks_ptr = k_scale.map_or(std::ptr::null(), |p| p as *const c_void);
         let ko_ptr = k_out.map_or(std::ptr::null_mut(), |p| p as *mut c_void);

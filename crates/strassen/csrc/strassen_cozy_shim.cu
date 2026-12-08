@@ -386,13 +386,29 @@ STRASSEN_EXPORT int strassen_rms_rope(
     bool has_k,
     bool split_half,
     cudaStream_t stream) {
-    launch_rms_rope_kernel(
-        q, k, freqs, q_scale, k_scale, q_out, k_out, batch, dim1, dim2, head_dim, rot_dim,
-        freqs_batch, freqs_dim1, freqs_dim2, q_s0, q_s1, q_s2, q_s3, k_s0, k_s1, k_s2, k_s3,
-        qo_s0, qo_s1, qo_s2, qo_s3, ko_s0, ko_s1, ko_s2, ko_s3, f_s0, f_s1, f_s2, f_s3, f_s4,
-        f_s5, qs_stride, ks_stride, epsilon, input_dtype_code, freqs_dtype_code, scale_dtype_code,
-        has_k, split_half, stream);
-    return static_cast<int>(cudaGetLastError());
+    // Pre-validate dtype codes and head/rotary dimensions before entering `rms_rope.cu`,
+    // whose `DISPATCH_*_DTYPE` / `CUDA_CHECK` macros may throw `std::runtime_error`.
+    if ((input_dtype_code != 1 && input_dtype_code != 2) ||
+        freqs_dtype_code < 0 || freqs_dtype_code > 2 ||
+        scale_dtype_code < 0 || scale_dtype_code > 2 ||
+        head_dim < 32 || (head_dim % 32) != 0 ||
+        rot_dim <= 0 || rot_dim > head_dim || (rot_dim % 2) != 0 ||
+        q == nullptr || freqs == nullptr || q_scale == nullptr || q_out == nullptr ||
+        (has_k && (k == nullptr || k_scale == nullptr || k_out == nullptr))) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    try {
+        launch_rms_rope_kernel(
+            q, k, freqs, q_scale, k_scale, q_out, k_out, batch, dim1, dim2, head_dim, rot_dim,
+            freqs_batch, freqs_dim1, freqs_dim2, q_s0, q_s1, q_s2, q_s3, k_s0, k_s1, k_s2, k_s3,
+            qo_s0, qo_s1, qo_s2, qo_s3, ko_s0, ko_s1, ko_s2, ko_s3, f_s0, f_s1, f_s2, f_s3, f_s4,
+            f_s5, qs_stride, ks_stride, epsilon, input_dtype_code, freqs_dtype_code,
+            scale_dtype_code, has_k, split_half, stream);
+        return static_cast<int>(cudaGetLastError());
+    } catch (...) {
+        const cudaError_t err = cudaGetLastError();
+        return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
+    }
 }
 #endif
 

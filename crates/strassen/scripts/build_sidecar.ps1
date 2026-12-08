@@ -129,6 +129,7 @@ try {
         if ([string]::IsNullOrWhiteSpace($CozyCsrc)) {
             throw "CozyRuntimeDir '$CozyRuntimeDir' does not contain kernels\csrc or gemm\ sources"
         }
+        $CozyCsrc = (Resolve-Path -LiteralPath $CozyCsrc).Path
         $CozyKernelsRoot = Split-Path -Parent $CozyCsrc
         $CozyRepoRoot = Split-Path -Parent $CozyKernelsRoot
 
