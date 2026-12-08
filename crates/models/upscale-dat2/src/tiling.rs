@@ -90,7 +90,7 @@ pub fn passes(
     let target_short = target.0.min(target.1);
     let mut count = 1usize;
     let mut short = width.min(height).saturating_mul(net_scale);
-    while short.saturating_mul(2) <= target_short {
+    while short <= target_short / 2 {
         count += 1;
         short = short.saturating_mul(net_scale);
     }
@@ -268,14 +268,16 @@ pub fn rgb8_to_nchw_f32(rgb: &[u8], width: usize, height: usize) -> Result<Vec<f
     let pixels = width
         .checked_mul(height)
         .ok_or_else(|| Error::Config("rgb8_to_nchw_f32 dimension overflow".into()))?;
-    if rgb.len() != pixels * 3 {
+    let expected = pixels
+        .checked_mul(3)
+        .ok_or_else(|| Error::Config("rgb8_to_nchw_f32 byte length overflow".into()))?;
+    if rgb.len() != expected {
         return Err(Error::Config(format!(
-            "rgb8_to_nchw_f32 expected {} bytes for {width}x{height} RGB8, got {}",
-            pixels * 3,
+            "rgb8_to_nchw_f32 expected {expected} bytes for {width}x{height} RGB8, got {}",
             rgb.len()
         )));
     }
-    let mut nchw = vec![0.0f32; pixels * 3];
+    let mut nchw = vec![0.0f32; expected];
     let inv255 = 1.0f32 / 255.0f32;
     let (r_plane, rest) = nchw.split_at_mut(pixels);
     let (g_plane, b_plane) = rest.split_at_mut(pixels);
@@ -292,17 +294,19 @@ pub fn nchw_f32_to_rgb8(nchw: &[f32], width: usize, height: usize) -> Result<Vec
     let pixels = width
         .checked_mul(height)
         .ok_or_else(|| Error::Config("nchw_f32_to_rgb8 dimension overflow".into()))?;
-    if nchw.len() != pixels * 3 {
+    let expected = pixels
+        .checked_mul(3)
+        .ok_or_else(|| Error::Config("nchw_f32_to_rgb8 element length overflow".into()))?;
+    if nchw.len() != expected {
         return Err(Error::Config(format!(
-            "nchw_f32_to_rgb8 expected {} floats for {width}x{height} NCHW, got {}",
-            pixels * 3,
+            "nchw_f32_to_rgb8 expected {expected} floats for {width}x{height} NCHW, got {}",
             nchw.len()
         )));
     }
     let r_plane = &nchw[0..pixels];
     let g_plane = &nchw[pixels..2 * pixels];
-    let b_plane = &nchw[2 * pixels..3 * pixels];
-    let mut rgb = vec![0u8; pixels * 3];
+    let b_plane = &nchw[2 * pixels..expected];
+    let mut rgb = vec![0u8; expected];
     for i in 0..pixels {
         rgb[3 * i] = (r_plane[i].clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
         rgb[3 * i + 1] = (g_plane[i].clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
@@ -511,7 +515,16 @@ pub fn resize_lanczos3_plane_u8(
     dst_w: usize,
     dst_h: usize,
 ) -> Result<Vec<u8>> {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != src_w * src_h {
+    let expected_src = src_w
+        .checked_mul(src_h)
+        .ok_or_else(|| Error::Config("resize_lanczos3_plane_u8 src dimension overflow".into()))?;
+    let horiz_len = src_h
+        .checked_mul(dst_w)
+        .ok_or_else(|| Error::Config("resize_lanczos3_plane_u8 intermediate dimension overflow".into()))?;
+    let dst_len = dst_h
+        .checked_mul(dst_w)
+        .ok_or_else(|| Error::Config("resize_lanczos3_plane_u8 dst dimension overflow".into()))?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != expected_src {
         return Err(Error::Config(format!(
             "resize_lanczos3_plane_u8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
             src.len()
@@ -525,7 +538,7 @@ pub fn resize_lanczos3_plane_u8(
     let wy = build_lanczos3_axis_weights(src_h, dst_h);
 
     // Horizontal pass: [src_h, src_w] -> [src_h, dst_w] in f64
-    let mut horiz = vec![0.0f64; src_h * dst_w];
+    let mut horiz = vec![0.0f64; horiz_len];
     for r in 0..src_h {
         let srow = &src[r * src_w..(r + 1) * src_w];
         let drow = &mut horiz[r * dst_w..(r + 1) * dst_w];
@@ -543,7 +556,7 @@ pub fn resize_lanczos3_plane_u8(
     }
 
     // Vertical pass: [src_h, dst_w] -> [dst_h, dst_w]
-    let mut dst = vec![0u8; dst_h * dst_w];
+    let mut dst = vec![0u8; dst_len];
     let mut w_off = 0usize;
     for r in 0..dst_h {
         let start = wy.starts[r];
@@ -569,7 +582,19 @@ pub fn resize_lanczos3_rgb8(
     dst_w: usize,
     dst_h: usize,
 ) -> Result<Vec<u8>> {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != src_w * src_h * 3 {
+    let expected_src = src_w
+        .checked_mul(src_h)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| Error::Config("resize_lanczos3_rgb8 src dimension overflow".into()))?;
+    let horiz_len = src_h
+        .checked_mul(dst_w)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| Error::Config("resize_lanczos3_rgb8 intermediate dimension overflow".into()))?;
+    let dst_len = dst_h
+        .checked_mul(dst_w)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| Error::Config("resize_lanczos3_rgb8 dst dimension overflow".into()))?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != expected_src {
         return Err(Error::Config(format!(
             "resize_lanczos3_rgb8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
             src.len()
@@ -582,7 +607,7 @@ pub fn resize_lanczos3_rgb8(
     let wx = build_lanczos3_axis_weights(src_w, dst_w);
     let wy = build_lanczos3_axis_weights(src_h, dst_h);
 
-    let mut horiz = vec![0.0f64; src_h * dst_w * 3];
+    let mut horiz = vec![0.0f64; horiz_len];
     for r in 0..src_h {
         let srow = &src[r * src_w * 3..(r + 1) * src_w * 3];
         let drow = &mut horiz[r * dst_w * 3..(r + 1) * dst_w * 3];
@@ -605,7 +630,7 @@ pub fn resize_lanczos3_rgb8(
         }
     }
 
-    let mut dst = vec![0u8; dst_h * dst_w * 3];
+    let mut dst = vec![0u8; dst_len];
     let mut w_off = 0usize;
     for r in 0..dst_h {
         let start = wy.starts[r];

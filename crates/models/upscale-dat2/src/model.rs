@@ -550,6 +550,11 @@ impl SpatialAttention {
         let hd = c / nh;
         let h_sp = self.h_sp;
         let w_sp = self.w_sp;
+        if !h.is_multiple_of(h_sp) || !w.is_multiple_of(w_sp) {
+            return Err(Error::Config(format!(
+                "SpatialAttention: padded spatial size ({h}, {w}) must be divisible by window ({h_sp}, {w_sp})"
+            )));
+        }
         let win_n = h_sp * w_sp;
         let n_wy = h / h_sp;
         let n_wx = w / w_sp;
@@ -1121,10 +1126,25 @@ impl SpatialGate {
     }
 
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor, h: usize, w: usize) -> Result<Tensor> {
+        if x.ndim() != 3 {
+            return Err(Error::Config(format!(
+                "SpatialGate expects 3D [B, H*W, 2*half_dim] input, got {:?}",
+                x.shape()
+            )));
+        }
         let b = x.dim(0)?;
         let l = x.dim(1)?;
+        let c = x.dim(2)?;
         let half = self.half_dim;
         let full = half * 2;
+        if l != h * w || c != full {
+            return Err(Error::Config(format!(
+                "SpatialGate: input shape {:?} does not match expected [B, {}*{}, {full}]",
+                x.shape(),
+                h,
+                w
+            )));
+        }
         let vals = ctx.to_host_f32(x)?;
 
         let mut x1 = vec![0.0f32; b * l * half];
@@ -1589,9 +1609,9 @@ impl Dat2Model {
             )));
         }
         let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
-        if c != self.config.in_chans || h == 0 || w == 0 {
+        if b == 0 || c != self.config.in_chans || h == 0 || w == 0 {
             return Err(Error::Config(format!(
-                "Dat2Model::forward invalid shape {:?} (expected in_chans={})",
+                "Dat2Model::forward invalid shape {:?} (expected non-empty batch/spatial and in_chans={})",
                 x.shape(),
                 self.config.in_chans
             )));
@@ -1668,6 +1688,11 @@ impl Dat2Model {
     ) -> Result<Tensor> {
         self.guard_runtime_ctx(ctx)?;
         self.verify_rpe_biases(ctx)?;
+        if tile <= overlap || align == 0 {
+            return Err(Error::Config(format!(
+                "Dat2Model::forward_tiled_with requires tile ({tile}) > overlap ({overlap}) and align ({align}) > 0"
+            )));
+        }
         x.validate_live()?;
         if x.ndim() != 4 || x.dim(0)? != 1 {
             return Err(Error::Config(format!(

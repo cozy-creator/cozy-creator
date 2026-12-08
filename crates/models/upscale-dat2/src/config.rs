@@ -194,6 +194,14 @@ impl Dat2Config {
                 self.split_size
             )));
         }
+        let min_sp = self.split_size.0.min(self.split_size.1);
+        let max_sp = self.split_size.0.max(self.split_size.1);
+        if !max_sp.is_multiple_of(min_sp) {
+            return Err(Error::Config(format!(
+                "DAT2 split_size {:?} must satisfy max(split_size) % min(split_size) == 0 so orthogonal windows tile padded feature maps cleanly",
+                self.split_size
+            )));
+        }
         let ffn_hidden = self.ffn_hidden_dim();
         if !self.expansion_factor.is_finite()
             || self.expansion_factor <= 0.0
@@ -445,7 +453,10 @@ impl Dat2Config {
         let qkv_bias = get("layers.0.blocks.0.attn.qkv.bias").is_some();
 
         let img_size = match get("layers.0.blocks.2.attn.attn_mask_0") {
-            Some(mask) if mask.len() >= 2 => (mask[0] * mask[1]).isqrt(),
+            Some(mask) if mask.len() >= 2 => mask[0]
+                .checked_mul(mask[1])
+                .ok_or_else(|| Error::Config("DAT attn_mask_0 size overflow".into()))?
+                .isqrt(),
             _ => 64,
         };
 
@@ -491,7 +502,12 @@ fn infer_split_size(
     rel_pos_index_shape: Option<&[usize]>,
 ) -> Result<(usize, usize)> {
     let (offsets, index) = match (rpe_biases_shape, rel_pos_index_shape) {
-        (Some(o), Some(i)) if !o.is_empty() && !i.is_empty() => (o, i),
+        (Some(o), Some(i)) if o.len() == 2 && o[1] == 2 && i.len() == 2 && i[0] == i[1] => (o, i),
+        (Some(o), Some(i)) => {
+            return Err(Error::Config(format!(
+                "DAT rpe_biases ({o:?}) must have shape [M, 2] and relative_position_index ({i:?}) must have square shape [P, P]"
+            )));
+        }
         _ => {
             return Err(Error::Config(
                 "DAT network without rpe_biases and relative_position_index is not supported"

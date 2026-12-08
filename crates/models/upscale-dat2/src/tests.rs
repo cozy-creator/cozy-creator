@@ -504,3 +504,46 @@ fn dat2_tiled_vs_untiled_parity_and_rpe_transposed_refusal() {
         "expected transposed refusal, got: {err}"
     );
 }
+
+#[test]
+fn hardening_rejects_invalid_tile_params_and_non_divisible_split_size() {
+    // 1) Non-divisible split_size (6, 8) and (8, 6) MUST be refused cleanly by Dat2Config::validate.
+    let mut bad_cfg = Dat2Config::tiny_test();
+    bad_cfg.split_size = (6, 8);
+    assert!(
+        bad_cfg.validate().is_err(),
+        "split_size (6, 8) must fail validation"
+    );
+    bad_cfg.split_size = (8, 6);
+    assert!(
+        bad_cfg.validate().is_err(),
+        "split_size (8, 6) must fail validation"
+    );
+
+    // 2) forward_tiled_with MUST return Err(Error::Config) (not panic) for tile <= overlap or align == 0.
+    let cfg = Dat2Config::tiny_test();
+    let engine = Engine::cpu(SmArch::Sm89);
+    let wl = WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 99);
+    let model = Dat2Model::from_loader(&wl, cfg).unwrap();
+    let ctx = StepCtx::with_engine(engine, 16 * 1024 * 1024).unwrap();
+    let x = ctx
+        .from_host_f32(&vec![0.5f32; 3 * 20 * 20], [1, 3, 20, 20])
+        .unwrap();
+
+    assert!(
+        model.forward_tiled_with(&ctx, &x, 8, 8, 4).is_err(),
+        "tile == overlap must return Err"
+    );
+    assert!(
+        model.forward_tiled_with(&ctx, &x, 4, 8, 4).is_err(),
+        "tile < overlap must return Err"
+    );
+    assert!(
+        model.forward_tiled_with(&ctx, &x, 16, 4, 0).is_err(),
+        "align == 0 must return Err"
+    );
+
+    // 3) passes() terminates cleanly even at target == (usize::MAX, usize::MAX).
+    let max_passes = passes(256, 256, (usize::MAX, usize::MAX), 4).unwrap();
+    assert!(max_passes >= 1);
+}
