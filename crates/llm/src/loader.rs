@@ -422,9 +422,21 @@ impl GgufValue {
     }
 }
 
-fn write_gguf_string(s: &str, out: &mut Vec<u8>) {
+pub(crate) fn write_gguf_string(s: &str, out: &mut Vec<u8>) {
     out.extend_from_slice(&(s.len() as u64).to_le_bytes());
     out.extend_from_slice(s.as_bytes());
+}
+
+/// Returns `true` when `key` belongs strictly to a multimodal vision encoder / projector
+/// (handled by [`crate::mmproj`] / `libmtmd`, never required by `llama_model`'s text graph).
+fn is_vision_only_tensor_key(key: &str) -> bool {
+    key.starts_with("model.visual.")
+        || key.starts_with("visual.")
+        || key.starts_with("vision_tower.")
+        || key.starts_with("vision_model.")
+        || key.starts_with("multi_modal_projector.")
+        || key.starts_with("v.")
+        || key.starts_with("mm.")
 }
 
 // --------------------------------------------------------------------------- Tensor descriptor & plan
@@ -708,10 +720,20 @@ impl GgufMetadataPlan {
         let mut tensors = Vec::with_capacity(component.tensors.len());
         let mut tensor_index = BTreeMap::new();
         for tensor in &component.tensors {
-            let resolved = resolve_tensor_ggml(tensor)?;
+            // Vision-only tensors such as Qwen3-VL's 5D `model.visual.patch_embed.proj.weight`
+            // or FP8-quantized ViT weights cannot be represented directly in llama.cpp's text
+            // `gguf_context`; they are synthesized separately into `mmproj` by `crate::mmproj`.
+            let resolved = match resolve_tensor_ggml(tensor) {
+                Ok(r) => r,
+                Err(_) if is_vision_only_tensor_key(&tensor.key) => continue,
+                Err(err) => return Err(err),
+            };
             let ty = resolved.ggml_type;
             let loc = resolved.primary;
             let extras = resolved.companions;
+            if tensor.shape.len() > GGML_MAX_DIMS && is_vision_only_tensor_key(&tensor.key) {
+                continue;
+            }
             let ne = cozy_shape_to_ggml_ne(&tensor.key, ty, &tensor.shape)?;
             let numel: u64 = ne.iter().product();
             let nbytes = ty.bytes(numel).expect("validated by cozy_shape_to_ggml_ne");
@@ -1998,5 +2020,54 @@ mod tests {
             ),
             other => panic!("expected rope.dimension_sections array preserved, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn direct_component_skips_5d_and_fp8_vision_only_tensors_for_text_llm_plan() {
+        let mut kv = serde_json::Map::new();
+        kv.insert(
+            "general.architecture".into(),
+            serde_json::json!({"type": "STRING", "value": "qwen3vl"}),
+        );
+        let mut config = Config::new();
+        config.insert("gguf".into(), Json::Object(kv));
+
+        let comp = Component {
+            name: "text_encoder".into(),
+            class: ClassRef::new("cozy", "0", "ggml"),
+            config,
+            tensors: vec![
+                plain_f32_tensor("model.language_model.embed_tokens.weight", vec![8, 4]),
+                // 5D Conv3D patch embedding (handled by `crate::mmproj`).
+                Tensor {
+                    key: "model.visual.patch_embed.proj.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 3, 2, 2, 2],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 4 * 3 * 2 * 2 * 2 * 2,
+                    }),
+                },
+                // Plain FP8 ViT weight (handled by `crate::mmproj`).
+                Tensor {
+                    key: "model.visual.blocks.0.attn.qkv.weight".into(),
+                    dtype: Dtype::F8_E4M3,
+                    shape: vec![12, 4],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 48,
+                    }),
+                },
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+
+        let plan = GgufMetadataPlan::from_direct_component(&comp)
+            .expect("5D and FP8 vision-only tensors must not break text-LLM load plan");
+        assert!(plan.tensor("token_embd.weight").is_some());
+        assert_eq!(plan.tensors.len(), 1);
     }
 }

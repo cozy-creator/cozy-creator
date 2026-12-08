@@ -10,7 +10,9 @@
 //! - [`allocator`]: `extern "C"` alloc/free/release callbacks bridging `ggml-cuda` into `varena`'s
 //!   unified GPU memory budget alongside diffusion pipelines.
 //! - [`loader`]: TensorFS `cozytensors` → in-memory GGUF metadata & tensor-fill bridge (never
-//!   writes a GGUF file to disk).
+//!   writes a GGUF file to disk for the text LLM).
+//! - [`mmproj`]: Automatic zero-Python TensorFS → cached `mmproj` GGUF v3 synthesizer for
+//!   `libmtmd` vision encoders (`Qwen3VL` / `Qwen3.5` `qwen3vl_merger` and `Pixtral`).
 //! - [`vision`]: 100% safe `libmtmd` multimodal vision/video wrapper and exact Qwen3-VL /
 //!   MiniMax-H3 prompt & per-token modality-tag builder (`t2va`, `fl2va`, `ref2va`).
 //! - [`engine`]: Real `libllama` tokenize / chunked prefill / decode / stop-sequence streaming
@@ -28,5 +30,6 @@ pub mod engine;
 pub mod ffi;
 mod ffi_gen;
 pub mod loader;
+pub mod mmproj;
 pub mod server;
 pub mod vision;

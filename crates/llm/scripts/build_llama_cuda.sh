@@ -73,13 +73,13 @@ if command -v ninja >/dev/null 2>&1; then
 fi
 
 TOOLS_FLAG="OFF"
-TARGETS=(llama ggml ggml-base ggml-cuda)
+TARGETS=(llama ggml ggml-base ggml-cuda mtmd)
 if [[ "${BUILD_TOOLS}" == "1" ]]; then
   TOOLS_FLAG="ON"
   TARGETS+=(llama-cli llama-server)
 fi
 
-echo "==> Configuring CMake (CUDA_ARCH=${CUDA_ARCH}, BUILD_TOOLS=${TOOLS_FLAG})"
+echo "==> Configuring CMake (CUDA_ARCH=${CUDA_ARCH}, BUILD_TOOLS=${TOOLS_FLAG}, BUILD_MTMD=ON)"
 cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" "${CMAKE_GEN_ARGS[@]}" \
   -DCMAKE_BUILD_TYPE=Release \
   -DGGML_CUDA=ON \
@@ -90,7 +90,8 @@ cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" "${CMAKE_GEN_ARGS[@]}" \
   -DLLAMA_BUILD_EXAMPLES=OFF \
   -DLLAMA_USE_PREBUILT_UI=OFF \
   -DLLAMA_BUILD_UI=OFF \
-  -DLLAMA_BUILD_TOOLS="${TOOLS_FLAG}"
+  -DLLAMA_BUILD_TOOLS="${TOOLS_FLAG}" \
+  -DLLAMA_BUILD_MTMD=ON
 
 echo "==> Building targets: ${TARGETS[*]} (-j ${JOBS})"
 cmake --build "${BUILD_DIR}" -j "${JOBS}" --target "${TARGETS[@]}"
@@ -111,11 +112,28 @@ for lib in "${REQUIRED_LIBS[@]}"; do
   fi
 done
 
+MTMD_LIB=""
+if [[ -e "${LIB_DIR}/libmtmd.so" ]]; then
+  MTMD_LIB="${LIB_DIR}/libmtmd.so"
+elif [[ -e "${LIB_DIR}/libmtmd.a" ]]; then
+  MTMD_LIB="${LIB_DIR}/libmtmd.a"
+else
+  FOUND_MTMD="$(find "${BUILD_DIR}" -maxdepth 4 \( -name 'libmtmd.so' -o -name 'libmtmd.a' \) -print -quit || true)"
+  if [[ -n "${FOUND_MTMD}" ]]; then
+    MTMD_LIB="${FOUND_MTMD}"
+  fi
+fi
+if [[ -z "${MTMD_LIB}" ]]; then
+  echo "error: expected libmtmd.so or libmtmd.a was not produced under ${BUILD_DIR}" >&2
+  exit 1
+fi
+
 VARENA_LIB_DIR="${REPO_ROOT}/target/release"
 
 cat <<EOF
 
 ==> Build succeeded! Shared libraries verified in: ${LIB_DIR}
+    libmtmd verified at: ${MTMD_LIB}
 
 Export these environment variables and build cozy-llm:
 
