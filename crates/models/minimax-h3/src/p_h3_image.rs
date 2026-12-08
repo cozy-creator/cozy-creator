@@ -24,9 +24,16 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
+use strassen::graph::BlockGraphSpec;
+use strassen::kernels::QuantLane;
+use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily};
+use strassen::scheduler::bf16_bits_to_f32;
+use strassen::v1::adapter::f16_bits_to_f32;
 use strassen::v1::ctx::StepCtx;
 use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::{WeightLoader, WeightManifest, WeightTensor};
+use tensorfs::format::{Component, Dtype as TensorFsDtype};
+use tensorfs::store::Checkpoint;
 
 use crate::image_h3::unpatchify_h3_image_rows;
 use crate::pdd::AdalnTableLayout;
@@ -39,7 +46,7 @@ use crate::video_vae::tiling::{
 };
 use crate::{
     H3_AUDIO_TAG, H3_CANVAS_MULTIPLE, H3_KEYFRAME_NOISE_AUG, H3_PATCH_SIZE, H3_TEXT_TAG,
-    H3_VIDEO_FLOW_SHIFT, H3_VIDEO_TAG, MinimaxH3Config, MinimaxH3Error, Result,
+    H3_VIDEO_FLOW_SHIFT, H3_VIDEO_TAG, MinimaxH3Config, MinimaxH3Error, MinimaxH3Model, Result,
     patchify_video_latents,
 };
 
@@ -149,6 +156,146 @@ impl TextConnectorConfig {
             ));
         }
         Ok(())
+    }
+
+    /// Infer [`TextConnectorConfig`] from a `cozytensors/1` `text_connector` [`Component`].
+    pub fn from_component(component: &Component) -> Result<Self> {
+        let proj = component
+            .tensors
+            .iter()
+            .find(|t| t.key == "proj.weight")
+            .ok_or_else(|| {
+                MinimaxH3Error::Config("p-h3-image text_connector missing `proj.weight`".into())
+            })?;
+        if proj.shape.len() != 2 || proj.shape[0] == 0 || proj.shape[1] == 0 {
+            return Err(MinimaxH3Error::Config(format!(
+                "p-h3-image text_connector `proj.weight` must be 2D [out, in], got {:?}",
+                proj.shape
+            )));
+        }
+        let out_channels = proj.shape[0] as usize;
+        let in_dim = proj.shape[1] as usize;
+        let n_layers = PH3_IMAGE_TEXT_LAYERS.len();
+        if !in_dim.is_multiple_of(n_layers) {
+            return Err(MinimaxH3Error::Config(format!(
+                "p-h3-image text_connector input_dim ({in_dim}) is not divisible by {n_layers} layers"
+            )));
+        }
+        let cfg = Self {
+            text_layers: PH3_IMAGE_TEXT_LAYERS.to_vec(),
+            text_hidden_size: in_dim / n_layers,
+            out_channels,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+/// Structural heuristic identifying a `p-h3-image` FP32 `text_connector` component
+/// (checks all 6 required keys: `input_mean`, `input_std`, `proj.weight`, `output_mean`,
+/// `output_std`, `sink_embedding`).
+pub fn looks_like_ph3_text_connector_component(component: &Component) -> bool {
+    let has = |key: &str| component.tensors.iter().any(|t| t.key == key);
+    has("input_mean")
+        && has("input_std")
+        && has("proj.weight")
+        && has("output_mean")
+        && has("output_std")
+        && has("sink_embedding")
+}
+
+/// `p-h3-image` topology descriptor implementing [`DitArchitecture`] (`ModelFamily::PH3Image`).
+///
+/// Wraps the shared 638-tensor [`MinimaxH3Model`] (`MiniMaxH3Transformer3DModel`, including
+/// `audio_proj_in.weight` / `audio_proj_out` for the 4 dummy stereo audio rows) with
+/// `ModelFamily::PH3Image` identity and the fixed 8-step `PH3_IMAGE_SIGMAS` schedule.
+#[derive(Debug, Clone)]
+pub struct PH3ImageModel {
+    pub config: PH3ImageConfig,
+}
+
+impl PH3ImageModel {
+    pub fn new(config: PH3ImageConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn canonical() -> Self {
+        Self::new(PH3ImageConfig::canonical())
+    }
+
+    pub fn from_component(component: &Component) -> Result<Self> {
+        let mut cfg = PH3ImageConfig::canonical();
+        cfg.dit = MinimaxH3Config::from_component(component)?;
+        cfg.validate()?;
+        Ok(Self::new(cfg))
+    }
+
+    fn inner_video_model(&self) -> MinimaxH3Model {
+        MinimaxH3Model::new(self.config.dit.clone())
+    }
+}
+
+impl DitArchitecture for PH3ImageModel {
+    fn family(&self) -> ModelFamily {
+        ModelFamily::PH3Image
+    }
+
+    fn variant_name(&self) -> String {
+        let canon = PH3ImageConfig::canonical().dit;
+        if self.config.dit.hidden_size == canon.hidden_size
+            && self.config.dit.num_layers == canon.num_layers
+            && self.config.dit.num_attention_heads == canon.num_attention_heads
+        {
+            "p-h3-image".into()
+        } else {
+            format!(
+                "p-h3-image-custom-{}L-d{}",
+                self.config.dit.num_layers, self.config.dit.hidden_size
+            )
+        }
+    }
+
+    fn component_name(&self) -> &'static str {
+        "transformer"
+    }
+
+    fn class_names(&self) -> &'static [&'static str] {
+        &["PH3ImageTransformer2DModel", "MiniMaxH3Transformer3DModel"]
+    }
+
+    fn expected_tensors(&self) -> Vec<ExpectedTensor> {
+        self.inner_video_model().expected_tensors()
+    }
+
+    fn block_groups(&self) -> Vec<BlockGroupSpec> {
+        self.inner_video_model().block_groups()
+    }
+
+    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
+        let tokens = geom.total_sequence_tokens(PH3_IMAGE_GRID) + self.config.dummy_audio_rows();
+        self.inner_video_model()
+            .estimate_activation_bytes_for_tokens(geom.batch, tokens)
+    }
+
+    fn default_schedule(&self, _geom: &DenoiseGeometry, _steps: usize, _turbo: bool) -> Vec<f64> {
+        PH3_IMAGE_SIGMAS.to_vec()
+    }
+
+    fn block_graph_spec(
+        &self,
+        block_index: usize,
+        geom: &DenoiseGeometry,
+        lane: QuantLane,
+    ) -> BlockGraphSpec {
+        let seq_len = geom.total_sequence_tokens(PH3_IMAGE_GRID) + self.config.dummy_audio_rows();
+        let plan = self.inner_video_model().block_plan(block_index, seq_len, lane);
+        BlockGraphSpec {
+            block_index: plan.block_index,
+            name: plan.name,
+            region_bytes: plan.weight_bytes,
+            estimated_ms: 12.0,
+            ops: plan.ops,
+        }
     }
 }
 
@@ -454,6 +601,40 @@ impl TextConnector {
             take("output_std")?,
             take("sink_embedding")?,
         )
+    }
+
+    /// Load a strict-FP32 [`TextConnector`] directly from a `cozytensors/1` [`Checkpoint`]
+    /// component (supports F32, BF16, and F16 stored weights, upcasting to FP32).
+    pub fn from_checkpoint(checkpoint: &Checkpoint, component_name: &str) -> Result<Self> {
+        let comp = checkpoint.component(component_name).map_err(|e| {
+            MinimaxH3Error::Config(format!(
+                "TextConnector missing component {component_name:?}: {e}"
+            ))
+        })?;
+        let config = TextConnectorConfig::from_component(comp)?;
+        let mut map = BTreeMap::new();
+        for key in [
+            "input_mean",
+            "input_std",
+            "proj.weight",
+            "output_mean",
+            "output_std",
+            "sink_embedding",
+        ] {
+            let meta = comp
+                .tensors
+                .iter()
+                .find(|t| t.key == key)
+                .ok_or_else(|| MinimaxH3Error::Config(format!("TextConnector missing {key:?}")))?;
+            let raw = checkpoint.read(component_name, key).map_err(|e| {
+                MinimaxH3Error::Config(format!(
+                    "TextConnector failed to read {component_name}.{key}: {e}"
+                ))
+            })?;
+            let vals = decode_tensorfs_bytes_to_f32(&meta.dtype, &raw, key)?;
+            map.insert(key.to_owned(), vals);
+        }
+        Self::from_f32_map(config, &map)
     }
 
     /// Forward over the pre-selected layer hidden states (`selected_layers.len() == config.text_layers.len()`,
@@ -1420,5 +1601,107 @@ mod tests {
             .decode_image_rgb8(&mut ctx, &f32_lat, false)
             .unwrap();
         assert_eq!(direct_f32.data, decoded_f32.data);
+    }
+
+    #[test]
+    fn ph3_text_connector_detection_and_dit_architecture_identity() {
+        use tensorfs::format::{Body, ClassRef, Config, Location, Tensor as TfTensor};
+
+        let manifest = TextConnector::manifest(&TextConnectorConfig::canonical()).unwrap();
+        let tensors: Vec<TfTensor> = manifest
+            .weights
+            .iter()
+            .map(|w| TfTensor {
+                key: w.key.clone(),
+                dtype: TensorFsDtype::F32,
+                shape: w.shape.as_slice().iter().map(|&d| d as u64).collect(),
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: 0,
+                }),
+            })
+            .collect();
+        let comp = Component {
+            name: "text_connector".into(),
+            class: ClassRef::new("cozy", "0.29.0", "PH3ImageTextConnector"),
+            config: Config::new(),
+            tensors: tensors.clone(),
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        assert!(looks_like_ph3_text_connector_component(&comp));
+        let parsed = TextConnectorConfig::from_component(&comp).unwrap();
+        assert_eq!(parsed, TextConnectorConfig::canonical());
+
+        // Dropping any of the 6 required keys rejects detection.
+        let mut incomplete = comp;
+        incomplete.tensors.retain(|t| t.key != "sink_embedding");
+        assert!(!looks_like_ph3_text_connector_component(&incomplete));
+
+        // PH3ImageModel implements DitArchitecture with ModelFamily::PH3Image & 638 H3 tensors.
+        let model = PH3ImageModel::canonical();
+        assert_eq!(model.family(), ModelFamily::PH3Image);
+        assert_eq!(model.variant_name(), "p-h3-image");
+        assert_eq!(model.component_name(), "transformer");
+        assert_eq!(model.expected_tensors().len(), 638);
+        assert_eq!(
+            model.default_schedule(&DenoiseGeometry::image_1024(), 8, true),
+            PH3_IMAGE_SIGMAS.to_vec()
+        );
+    }
+}
+
+fn decode_tensorfs_bytes_to_f32(
+    dtype: &TensorFsDtype,
+    raw: &[u8],
+    key: &str,
+) -> Result<Vec<f32>> {
+    match dtype {
+        TensorFsDtype::F32 => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(MinimaxH3Error::Config(format!(
+                    "TextConnector {key} F32 byte length {} not divisible by 4",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect())
+        }
+        TensorFsDtype::BF16 => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(MinimaxH3Error::Config(format!(
+                    "TextConnector {key} BF16 byte length {} not divisible by 2",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
+                .collect())
+        }
+        TensorFsDtype::F16 => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(MinimaxH3Error::Config(format!(
+                    "TextConnector {key} F16 byte length {} not divisible by 2",
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f16_bits_to_f32(u16::from_le_bytes(c)))
+                .collect())
+        }
+        other => Err(MinimaxH3Error::Config(format!(
+            "TextConnector {key} unsupported dtype {other:?} (expected F32/BF16/F16)"
+        ))),
     }
 }

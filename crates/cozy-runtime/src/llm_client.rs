@@ -504,6 +504,127 @@ impl LlmHiddenStateQuery {
         }
     }
 
+    /// Build a `p-h3-image` Qwen3-VL-4B hidden-state request tapping HF hidden-state layers
+    /// `[12, 18, 24, 30, 35]` (`hf_hidden_state_index = true`, `concat_layers = true`) with up to
+    /// [`minimax_h3::PH3_IMAGE_MAX_PICTURES`] (8) multimodal reference images.
+    pub fn p_h3_image_qwen3_vl(
+        prompt: impl Into<String>,
+        references: Vec<LlmRefMedia>,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        let mode = if references.is_empty() {
+            Qwen3VlMode::T2va
+        } else {
+            Qwen3VlMode::Ref2va
+        };
+        Self {
+            prompt: prompt.into(),
+            layers: minimax_h3::PH3_IMAGE_TEXT_LAYERS.to_vec(),
+            gemma4_all_layers: None,
+            packing: None,
+            hf_hidden_state_index: true,
+            concat_layers: true,
+            add_special_tokens: false,
+            parse_special: true,
+            qwen3vl_mode: Some(mode),
+            references,
+            pad_multiple: None,
+            max_length: None,
+            drop_idx: 0,
+            return_image_pad_mask: false,
+            expected_hidden_dim,
+        }
+    }
+
+    /// Build a `flux-3-klein` Qwen3-VL-4B hidden-state request tapping HF hidden-state layers
+    /// `FLUX3_TEXT_LAYERS` `[4, 8, 12, 16, 20, 24, 28, 32]` (`hf_hidden_state_index = true`,
+    /// `concat_layers = true`, `pad_multiple = Some(80)`, `max_length = Some(4096)`).
+    pub fn flux3_klein_qwen3_vl(
+        prompt: impl Into<String>,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        Self {
+            prompt: prompt.into(),
+            layers: flux_3_klein::FLUX3_TEXT_LAYERS.to_vec(),
+            gemma4_all_layers: None,
+            packing: None,
+            hf_hidden_state_index: true,
+            concat_layers: true,
+            add_special_tokens: false,
+            parse_special: true,
+            qwen3vl_mode: None,
+            references: Vec::new(),
+            pad_multiple: Some(flux_3_klein::FLUX3_PAD_MULTIPLE),
+            max_length: Some(flux_3_klein::FLUX3_MAX_TEXT_TOKENS),
+            drop_idx: 0,
+            return_image_pad_mask: false,
+            expected_hidden_dim,
+        }
+    }
+
+    /// Build a `krea-2` Qwen3-VL-4B hidden-state request tapping 0-based decoder layer outputs
+    /// `KREA2_TEXT_LAYER_OUT_INDICES` `[1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34]`
+    /// (`hf_hidden_state_index = false`, `drop_idx = 34`, `max_length = Some(546)`,
+    /// `concat_layers = true`) formatted with `KREA2_PROMPT_PREFIX + prompt + KREA2_PROMPT_SUFFIX`.
+    pub fn krea2_qwen3_vl(
+        prompt: impl Into<String>,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        let formatted = format!(
+            "{}{}{}",
+            krea_2::KREA2_PROMPT_PREFIX,
+            prompt.into(),
+            krea_2::KREA2_PROMPT_SUFFIX
+        );
+        Self {
+            prompt: formatted,
+            layers: krea_2::KREA2_TEXT_LAYER_OUT_INDICES.to_vec(),
+            gemma4_all_layers: None,
+            packing: None,
+            hf_hidden_state_index: false,
+            concat_layers: true,
+            add_special_tokens: false,
+            parse_special: true,
+            qwen3vl_mode: None,
+            references: Vec::new(),
+            pad_multiple: None,
+            max_length: Some(krea_2::KREA2_PREFIX_TOKENS + krea_2::KREA2_MAX_TEXT_TOKENS),
+            drop_idx: krea_2::KREA2_PREFIX_TOKENS,
+            return_image_pad_mask: false,
+            expected_hidden_dim,
+        }
+    }
+
+    /// Build a `moss-image` Qwen3.5-9B `FinalNorm` (`layers = []`) hidden-state request using
+    /// MOSS-Image's chat template `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n`
+    /// (`add_special_tokens = false`, `parse_special = true`, `max_length = Some(4096)`).
+    pub fn moss_image_qwen35(
+        prompt: impl Into<String>,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        let formatted = format!(
+            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n",
+            prompt.into()
+        );
+        Self {
+            prompt: formatted,
+            layers: Vec::new(),
+            gemma4_all_layers: None,
+            packing: None,
+            hf_hidden_state_index: false,
+            concat_layers: true,
+            add_special_tokens: false,
+            parse_special: true,
+            qwen3vl_mode: None,
+            references: Vec::new(),
+            pad_multiple: None,
+            max_length: Some(moss_image::MOSS_MAX_TEXT_TOKENS),
+            drop_idx: 0,
+            return_image_pad_mask: false,
+            expected_hidden_dim,
+        }
+    }
+
     /// Serialize into the exact `PrepareRequest.payload` JSON object accepted by
     /// `crates/llm/src/server.rs::HiddenStateRequest::from_payload`.
     pub fn to_prepare_payload(&self) -> Value {
@@ -1416,6 +1537,232 @@ pub fn resolve_minimax_h3_image_hidden_states(
         precomputed_override,
         prompt,
         references,
+        expected_hidden_dim,
+    )
+}
+
+/// Resolve `p-h3-image` Qwen3-VL-4B concatenated layers `[12, 18, 24, 30, 35]` hidden states via
+/// `cozy-llama` or precomputed `.safetensors` override (refusing silent fallback!).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_p_h3_image_hidden_states_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    references: Vec<LlmRefMedia>,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    if references.len() > minimax_h3::PH3_IMAGE_MAX_PICTURES {
+        return Err(Error::Config(format!(
+            "p-h3-image accepts at most {} multimodal references (got {})",
+            minimax_h3::PH3_IMAGE_MAX_PICTURES,
+            references.len()
+        )));
+    }
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::p_h3_image_qwen3_vl(
+            prompt,
+            references,
+            Some(expected_hidden_dim),
+        );
+        return match client_cache {
+            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
+    }
+    if eff.allow_synthetic_fallback {
+        return Ok(synthetic_hidden_states(
+            prompt,
+            16,
+            expected_hidden_dim,
+            &["hf-12", "hf-18", "hf-24", "hf-30", "hf-35"],
+        ));
+    }
+    Err(Error::Config(format!(
+        "p-h3-image Qwen3-VL-4B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
+}
+
+/// Convenience wrapper for [`resolve_p_h3_image_hidden_states_cached`] without a persistent cache.
+pub fn resolve_p_h3_image_hidden_states(
+    config: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    references: Vec<LlmRefMedia>,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    resolve_p_h3_image_hidden_states_cached(
+        config,
+        None,
+        precomputed_override,
+        prompt,
+        references,
+        expected_hidden_dim,
+    )
+}
+
+/// Resolve `flux-3-klein` Qwen3-VL-4B concatenated layers `[4, 8, 12, 16, 20, 24, 28, 32]` hidden
+/// states via `cozy-llama` or precomputed `.safetensors` override (refusing silent fallback!).
+pub fn resolve_flux3_klein_hidden_states_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::flux3_klein_qwen3_vl(prompt, Some(expected_hidden_dim));
+        return match client_cache {
+            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
+    }
+    if eff.allow_synthetic_fallback {
+        return Ok(synthetic_hidden_states(
+            prompt,
+            flux_3_klein::FLUX3_PAD_MULTIPLE,
+            expected_hidden_dim,
+            &["hf-4", "hf-8", "hf-12", "hf-16", "hf-20", "hf-24", "hf-28", "hf-32"],
+        ));
+    }
+    Err(Error::Config(format!(
+        "FLUX.3 Klein Qwen3-VL-4B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
+}
+
+/// Convenience wrapper for [`resolve_flux3_klein_hidden_states_cached`] without a persistent cache.
+pub fn resolve_flux3_klein_hidden_states(
+    config: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    resolve_flux3_klein_hidden_states_cached(
+        config,
+        None,
+        precomputed_override,
+        prompt,
+        expected_hidden_dim,
+    )
+}
+
+/// Resolve `krea-2` Qwen3-VL-4B 12-layer tapped hidden states via `cozy-llama` or precomputed
+/// `.safetensors` override (refusing silent fallback!).
+pub fn resolve_krea2_hidden_states_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::krea2_qwen3_vl(prompt, Some(expected_hidden_dim));
+        return match client_cache {
+            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
+    }
+    if eff.allow_synthetic_fallback {
+        return Ok(synthetic_hidden_states(
+            prompt,
+            16,
+            expected_hidden_dim,
+            &[
+                "l_out-1", "l_out-4", "l_out-7", "l_out-10", "l_out-13", "l_out-16",
+                "l_out-19", "l_out-22", "l_out-25", "l_out-28", "l_out-31", "l_out-34",
+            ],
+        ));
+    }
+    Err(Error::Config(format!(
+        "Krea 2 Qwen3-VL-4B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
+}
+
+/// Convenience wrapper for [`resolve_krea2_hidden_states_cached`] without a persistent cache.
+pub fn resolve_krea2_hidden_states(
+    config: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    resolve_krea2_hidden_states_cached(
+        config,
+        None,
+        precomputed_override,
+        prompt,
+        expected_hidden_dim,
+    )
+}
+
+/// Resolve `moss-image` Qwen3.5-9B `FinalNorm` hidden states via `cozy-llama` or precomputed
+/// `.safetensors` override (refusing silent fallback!).
+pub fn resolve_moss_image_hidden_states_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::moss_image_qwen35(prompt, Some(expected_hidden_dim));
+        return match client_cache {
+            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
+    }
+    if eff.allow_synthetic_fallback {
+        return Ok(synthetic_hidden_states(
+            prompt,
+            16,
+            expected_hidden_dim,
+            &["result_norm"],
+        ));
+    }
+    Err(Error::Config(format!(
+        "MOSS-Image Qwen3.5-9B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
+}
+
+/// Convenience wrapper for [`resolve_moss_image_hidden_states_cached`] without a persistent cache.
+pub fn resolve_moss_image_hidden_states(
+    config: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    resolve_moss_image_hidden_states_cached(
+        config,
+        None,
+        precomputed_override,
+        prompt,
         expected_hidden_dim,
     )
 }
@@ -3309,5 +3656,72 @@ pub(crate) mod tests {
             }
         }
         let _ = pid;
+    }
+
+    #[test]
+    fn tier2_hidden_state_queries_match_exact_layer_and_prompt_contracts() {
+        // 1. p-h3-image Qwen3-VL-4B: HF layers [12, 18, 24, 30, 35], concat_layers=true, <=8 refs.
+        let ph3 = LlmHiddenStateQuery::p_h3_image_qwen3_vl("lantern", vec![], Some(12_800));
+        assert_eq!(ph3.layers, vec![12, 18, 24, 30, 35]);
+        assert!(ph3.hf_hidden_state_index);
+        assert!(ph3.concat_layers);
+        assert!(!ph3.add_special_tokens);
+        assert!(ph3.parse_special);
+        assert_eq!(ph3.qwen3vl_mode, Some(Qwen3VlMode::T2va));
+
+        // Refuse > 8 references loudly.
+        let too_many_refs: Vec<LlmRefMedia> = (0..9)
+            .map(|_| LlmRefMedia::Image(LlmRgbImage::new(2, 2, vec![0u8; 12]).unwrap()))
+            .collect();
+        assert!(
+            resolve_p_h3_image_hidden_states(
+                &LlmClientConfig::default(),
+                None,
+                "too many",
+                too_many_refs,
+                12_800
+            )
+            .is_err()
+        );
+
+        // 2. flux-3-klein Qwen3-VL-4B: HF layers [4,8,12,16,20,24,28,32], pad_multiple=80, max_length=4096.
+        let f3 = LlmHiddenStateQuery::flux3_klein_qwen3_vl("emerald teapot", Some(20_480));
+        assert_eq!(f3.layers, vec![4, 8, 12, 16, 20, 24, 28, 32]);
+        assert!(f3.hf_hidden_state_index);
+        assert!(f3.concat_layers);
+        assert_eq!(f3.pad_multiple, Some(80));
+        assert_eq!(f3.max_length, Some(4096));
+
+        // 3. krea-2 Qwen3-VL-4B: l_out indices [1,4,7,...,34], hf=false, drop_idx=34, max_length=546.
+        let k2 = LlmHiddenStateQuery::krea2_qwen3_vl("alpine lake", Some(30_720));
+        assert_eq!(k2.layers, vec![1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34]);
+        assert!(!k2.hf_hidden_state_index);
+        assert!(k2.concat_layers);
+        assert!(!k2.add_special_tokens);
+        assert!(k2.parse_special);
+        assert_eq!(k2.drop_idx, 34);
+        assert_eq!(k2.max_length, Some(546));
+        assert!(k2.prompt.starts_with(krea_2::KREA2_PROMPT_PREFIX));
+        assert!(k2.prompt.ends_with(krea_2::KREA2_PROMPT_SUFFIX));
+        assert!(k2.prompt.contains("alpine lake"));
+
+        // 4. moss-image Qwen3.5-9B: FinalNorm (layers=[]), chat template, max_length=4096.
+        let moss = LlmHiddenStateQuery::moss_image_qwen35("ceramic vase", Some(4096));
+        assert!(moss.layers.is_empty());
+        assert!(!moss.hf_hidden_state_index);
+        assert!(!moss.add_special_tokens);
+        assert!(moss.parse_special);
+        assert_eq!(moss.max_length, Some(4096));
+        assert_eq!(
+            moss.prompt,
+            "<|im_start|>user\nceramic vase<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+
+        // 5. Zero silent fallback across all 4 resolvers when no endpoint / precomputed file is set.
+        let empty = LlmClientConfig::default();
+        assert!(resolve_p_h3_image_hidden_states(&empty, None, "p", vec![], 12_800).is_err());
+        assert!(resolve_flux3_klein_hidden_states(&empty, None, "p", 20_480).is_err());
+        assert!(resolve_krea2_hidden_states(&empty, None, "p", 30_720).is_err());
+        assert!(resolve_moss_image_hidden_states(&empty, None, "p", 4096).is_err());
     }
 }

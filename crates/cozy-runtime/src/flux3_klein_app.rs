@@ -1,0 +1,603 @@
+//! Real prompt-conditioned `flux-3-klein` handler (`xs-238` Tier 2).
+//!
+//! Wires `cozy-runtime`'s `ModelFamily::Flux3Klein` execution to:
+//! - Live `cozy-llama` IPC Qwen3-VL-4B HF layers `[4, 8, 12, 16, 20, 24, 28, 32]` hidden-state
+//!   extraction (`pad_multiple = 80`, `max_length = 4096`) via [`crate::llm_client`] or
+//!   precomputed `.safetensors` override (refusing silent fallback!).
+//! - [`flux_3_klein::Flux3KleinPipeline`] (43 parallel blocks, FP32 Q/K RMSNorm + 4D interleaved
+//!   RoPE, condition caching, `flow_map` target timestep embedder, `Flux3AlphaSchedule`, multi-ref
+//!   edit & upscale).
+//! - Shared `AutoencoderKLFlux2` ([`flux_3_klein::Flux2Vae`]) + PNG / lossless WebP output encoding.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use flux_3_klein::{
+    FLUX3_BASE_DEFAULT_GUIDANCE, FLUX3_BASE_DEFAULT_STEPS, FLUX3_MAX_REFERENCES,
+    FLUX3_TURBO_DEFAULT_STEPS, FLUX3_UPSCALE_DEFAULT_DENOISE, Flux3KleinPipeline,
+};
+use serde_json::Value;
+use strassen::adapter::{AttentionPolicy, QuantPolicy};
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::model::{GenerateRequest, Pipeline, ReferenceMedia, ReferenceRole, TaskKind};
+use strassen::v1::tensor::DType;
+use strassen::{Error, Result};
+
+use crate::llm_client::{
+    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig,
+    resolve_flux3_klein_hidden_states_cached,
+};
+use crate::media_io::{
+    ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
+};
+use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+
+#[cfg(feature = "cuda")]
+use flux_3_klein::{Flux2Vae, Flux3KleinConfig, Flux3Transformer2DModel};
+#[cfg(feature = "cuda")]
+use strassen::engine::EngineConfig;
+#[cfg(feature = "cuda")]
+use strassen::v1::weights::WeightLoader;
+#[cfg(feature = "cuda")]
+use tensorfs::store::Checkpoint;
+
+/// FLUX.3 Klein request extensions parsed alongside [`GenerationParams`].
+#[derive(Debug, Clone)]
+pub struct Flux3KleinRequestExtras {
+    pub references: Vec<ImageInputSource>,
+    pub init_image: Option<ImageInputSource>,
+    pub denoise: f64,
+    pub upscale: bool,
+    pub output_format: ImageFormat,
+    pub hidden_states_path: Option<PathBuf>,
+    pub negative_hidden_states_path: Option<PathBuf>,
+}
+
+impl Default for Flux3KleinRequestExtras {
+    fn default() -> Self {
+        Self {
+            references: Vec::new(),
+            init_image: None,
+            denoise: 1.0,
+            upscale: false,
+            output_format: ImageFormat::Png,
+            hidden_states_path: None,
+            negative_hidden_states_path: None,
+        }
+    }
+}
+
+impl Flux3KleinRequestExtras {
+    /// Parse FLUX.3 Klein extensions from a `PrepareRequest` / `Invoke` payload.
+    pub fn from_payload(
+        payload: &Value,
+        entrypoint: &str,
+        inputs_map: &BTreeMap<String, PathBuf>,
+    ) -> std::result::Result<Self, String> {
+        let upscale = entrypoint.to_ascii_lowercase().contains("upscale")
+            || payload
+                .as_object()
+                .and_then(|o| o.get("upscale"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let Some(obj) = payload.as_object() else {
+            return Ok(Self {
+                upscale,
+                denoise: if upscale {
+                    FLUX3_UPSCALE_DEFAULT_DENOISE
+                } else {
+                    1.0
+                },
+                ..Self::default()
+            });
+        };
+
+        let mut references = Vec::new();
+        if let Some(arr_val) = obj
+            .get("references")
+            .or_else(|| obj.get("reference_images"))
+            .or_else(|| obj.get("pictures"))
+            .filter(|v| !v.is_null())
+        {
+            let arr = arr_val
+                .as_array()
+                .ok_or_else(|| "`references` must be a JSON array".to_owned())?;
+            if arr.len() > FLUX3_MAX_REFERENCES {
+                return Err(format!(
+                    "FLUX.3 Klein supports at most {FLUX3_MAX_REFERENCES} reference images (got {})",
+                    arr.len()
+                ));
+            }
+            for (i, item) in arr.iter().enumerate() {
+                references.push(ImageInputSource::from_json(
+                    item,
+                    inputs_map,
+                    &format!("references[{i}]"),
+                )?);
+            }
+        }
+
+        let init_image = obj
+            .get("init_image")
+            .or_else(|| obj.get("image"))
+            .filter(|v| !v.is_null())
+            .map(|v| ImageInputSource::from_json(v, inputs_map, "init_image"))
+            .transpose()?;
+
+        let denoise = match obj
+            .get("denoise")
+            .or_else(|| obj.get("strength"))
+            .filter(|v| !v.is_null())
+        {
+            None => {
+                if upscale {
+                    FLUX3_UPSCALE_DEFAULT_DENOISE
+                } else {
+                    1.0
+                }
+            }
+            Some(v) => {
+                let d = v
+                    .as_f64()
+                    .ok_or_else(|| "`denoise` must be a number in (0.0, 1.0]".to_owned())?;
+                if !d.is_finite() || d <= 0.0 || d > 1.0 {
+                    return Err(format!("`denoise` ({d}) must be finite and in (0.0, 1.0]"));
+                }
+                d
+            }
+        };
+
+        let output_format = match obj.get("output_format").and_then(Value::as_str) {
+            Some(s) => ImageFormat::parse(s)?,
+            None => ImageFormat::Png,
+        };
+
+        let hidden_states_path = obj
+            .get("hidden_states_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let negative_hidden_states_path = obj
+            .get("negative_hidden_states_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        Ok(Self {
+            references,
+            init_image,
+            denoise,
+            upscale,
+            output_format,
+            hidden_states_path,
+            negative_hidden_states_path,
+        })
+    }
+
+    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+        for r in &mut self.references {
+            r.resolve_inputs(inputs_map);
+        }
+        if let Some(ref mut src) = self.init_image {
+            src.resolve_inputs(inputs_map);
+        }
+    }
+
+    pub fn default_steps(variant: &str, turbo: bool) -> usize {
+        if turbo || variant.contains("distilled") || variant.contains("turbo") {
+            FLUX3_TURBO_DEFAULT_STEPS
+        } else {
+            FLUX3_BASE_DEFAULT_STEPS
+        }
+    }
+
+    pub fn default_guidance(variant: &str, turbo: bool) -> f32 {
+        if turbo || variant.contains("distilled") || variant.contains("turbo") {
+            1.0
+        } else {
+            FLUX3_BASE_DEFAULT_GUIDANCE
+        }
+    }
+}
+
+/// Fetch and validate real FLUX.3 Klein Qwen3-VL-4B hidden states via `cozy-llama` IPC or
+/// precomputed `.safetensors` override (refusing silent fallback!).
+pub fn prepare_flux3_klein_conditioning_cached(
+    prompt: &str,
+    expected_hidden_dim: usize,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+) -> Result<ExtractedHiddenStates> {
+    let hs = resolve_flux3_klein_hidden_states_cached(
+        llm_cfg,
+        llm_cache,
+        precomputed_override,
+        prompt,
+        expected_hidden_dim,
+    )?;
+    if hs.hidden_dim != expected_hidden_dim {
+        return Err(Error::Config(format!(
+            "FLUX.3 Klein Qwen3-VL hidden_dim ({}) != expected ({expected_hidden_dim})",
+            hs.hidden_dim
+        )));
+    }
+    Ok(hs)
+}
+
+/// Execute FLUX.3 Klein end-to-end against an already-constructed [`Flux3KleinPipeline`]
+/// (with wired [`flux_3_klein::Flux2Vae`]). Works identically on both CPU and CUDA engines.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
+    request_id: &str,
+    engine: Arc<Engine>,
+    pipeline: &mut Flux3KleinPipeline,
+    params: &GenerationParams,
+    extras: &Flux3KleinRequestExtras,
+    llm_cfg: &LlmClientConfig,
+    mut llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<(Vec<GeneratedImage>, bool, u64)> {
+    let cfg = pipeline.transformer().config.clone();
+    let expected_dim = cfg.joint_attention_dim;
+
+    // 1. Extract positive (and optional negative for base CFG) Qwen3-VL-4B conditioning.
+    let pos_hs = prepare_flux3_klein_conditioning_cached(
+        &params.prompt,
+        expected_dim,
+        llm_cfg,
+        llm_cache.as_deref_mut(),
+        extras.hidden_states_path.as_deref(),
+    )?;
+    let use_cfg = !cfg.flow_map && params.guidance_scale > 1.0;
+    let neg_hs = if use_cfg {
+        Some(prepare_flux3_klein_conditioning_cached(
+            &params.negative_prompt,
+            expected_dim,
+            llm_cfg,
+            llm_cache,
+            extras.negative_hidden_states_path.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
+    // 2. Decode optional reference images & StartFrame.
+    let mut ref_media: Vec<ReferenceMedia> = Vec::with_capacity(
+        extras.references.len() + usize::from(extras.init_image.is_some()),
+    );
+    if let Some(ref init_src) = extras.init_image {
+        let (w, h, rgb) = init_src.decode_rgb()?;
+        let mut media = ReferenceMedia::image(ReferenceRole::StartFrame, rgb, w, h);
+        media.weight = extras.denoise as f32;
+        ref_media.push(media);
+    }
+    for src in &extras.references {
+        let (w, h, rgb) = src.decode_rgb()?;
+        ref_media.push(ReferenceMedia::image(ReferenceRole::Subject, rgb, w, h));
+    }
+
+    let task = if extras.upscale {
+        TaskKind::Upscale
+    } else if !extras.references.is_empty() || extras.init_image.is_some() {
+        TaskKind::ImageEdit
+    } else {
+        TaskKind::TextToImage
+    };
+
+    let io_ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024)?;
+    let pos_t = {
+        let mut t = io_ctx.alloc_persistent([pos_hs.seq_len, expected_dim], DType::Bf16)?;
+        io_ctx.upload_bf16_into(&mut t, &pos_hs.hidden_states_bf16)?;
+        t
+    };
+    let neg_t = match neg_hs {
+        Some(ref hs) => {
+            let mut t = io_ctx.alloc_persistent([hs.seq_len, expected_dim], DType::Bf16)?;
+            io_ctx.upload_bf16_into(&mut t, &hs.hidden_states_bf16)?;
+            Some(t)
+        }
+        None => None,
+    };
+
+    let num_images = params.num_images.max(1);
+    let steps_per_img = params.steps.max(1) as u64;
+    let total_steps_all = steps_per_img * u64::from(num_images);
+    let mut images = Vec::with_capacity(num_images as usize);
+    let mut peak_vram_bytes = 0u64;
+
+    for img_idx in 0..num_images {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok((Vec::new(), true, peak_vram_bytes));
+        }
+        let img_seed = params.seed.wrapping_add(u64::from(img_idx));
+        let mut gen_req = GenerateRequest::text_to_image(
+            params.width,
+            params.height,
+            params.steps.max(1),
+        );
+        gen_req.task = task;
+        gen_req.prompt = Some(params.prompt.clone());
+        gen_req.neg_prompt = (!params.negative_prompt.is_empty())
+            .then(|| params.negative_prompt.clone());
+        gen_req.guidance = params.guidance_scale;
+        gen_req.seed = img_seed;
+        gen_req.turbo = params.turbo || cfg.flow_map;
+        gen_req.references = ref_media.clone();
+        gen_req.prompt_embeds = Some(pos_t.clone());
+        gen_req.neg_prompt_embeds = neg_t.clone();
+        gen_req.quant_policy = QuantPolicy::auto();
+        gen_req.attn_policy = AttentionPolicy::auto();
+
+        let mut cbs = IpcStepCallbacks::new(
+            request_id,
+            "denoising",
+            u64::from(img_idx) * steps_per_img,
+            Some(total_steps_all),
+            Arc::clone(&cancel_flag),
+            writer,
+        );
+        let gen_res = pipeline.generate(&gen_req, &mut cbs);
+        if let Some(io_err) = cbs.take_io_error() {
+            return Err(Error::Io(io_err));
+        }
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok((Vec::new(), true, peak_vram_bytes));
+        }
+        let out = gen_res?;
+        peak_vram_bytes = peak_vram_bytes.max(out.telemetry.scratch_high_water_bytes as u64);
+        if let Some((used, _)) = engine.mem_info() {
+            peak_vram_bytes = peak_vram_bytes.max(used);
+        }
+
+        let decode_t0 = Instant::now();
+        let img = out.images.first().ok_or_else(|| {
+            Error::Config(
+                "Flux3KleinPipeline returned no decoded image (missing AutoencoderKLFlux2 VAE)"
+                    .into(),
+            )
+        })?;
+        let shape = img.shape();
+        if shape.len() != 3 || shape[2] != 3 || img.dtype() != DType::U8 {
+            return Err(Error::Config(format!(
+                "FLUX.3 Klein decoded tensor expected [H, W, 3] U8, got shape={shape:?} dtype={}",
+                img.dtype()
+            )));
+        }
+        let rgb = io_ctx.to_host_bytes(img)?;
+        let out_h = shape[0] as u32;
+        let out_w = shape[1] as u32;
+        let encoded = encode_rgb_with_format(&rgb, out_w, out_h, extras.output_format)?;
+        let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
+        send_progress_frame(
+            writer,
+            request_id,
+            "decoding",
+            u64::from(img_idx) + 1,
+            u64::from(num_images),
+            decode_ms,
+            total_steps_all + u64::from(img_idx) + 1,
+        )?;
+        images.push(GeneratedImage {
+            png_bytes: encoded,
+            width: out_w,
+            height: out_h,
+            seed: img_seed,
+        });
+    }
+
+    Ok((images, false, peak_vram_bytes))
+}
+
+/// Live CUDA GPU execution for `ModelFamily::Flux3Klein`.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
+    request_id: &str,
+    primary_checkpoint: Arc<Checkpoint>,
+    vae_checkpoint: Option<Arc<Checkpoint>>,
+    device: i32,
+    vram_budget_bytes: u64,
+    sidecar_path: &Path,
+    params: &GenerationParams,
+    extras: &Flux3KleinRequestExtras,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<(Vec<GeneratedImage>, bool, u64)> {
+    let vae_source = vae_checkpoint
+        .or_else(|| {
+            primary_checkpoint
+                .header()
+                .component("vae")
+                .is_some()
+                .then(|| Arc::clone(&primary_checkpoint))
+        })
+        .ok_or_else(|| {
+            Error::Config(
+                "FLUX.3 Klein checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models"
+                    .into(),
+            )
+        })?;
+
+    let engine = Engine::cuda(
+        EngineConfig::new()
+            .with_device(device)
+            .with_sidecar_path(sidecar_path)
+            .with_vmm_streaming(true)
+            .with_vram_budget_bytes(vram_budget_bytes),
+    )?;
+
+    let dit_comp = primary_checkpoint
+        .component("transformer")
+        .map_err(|e| Error::Weights(e.to_string()))?;
+    let dit_cfg =
+        Flux3KleinConfig::from_component(dit_comp).map_err(|e| Error::Config(e.to_string()))?;
+    let dit_loader = WeightLoader::from_checkpoint_live(
+        Arc::clone(&engine),
+        Arc::clone(&primary_checkpoint),
+        "transformer",
+        QuantPolicy::auto(),
+    )?
+    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+    let transformer = Flux3Transformer2DModel::load(dit_cfg, &dit_loader)?;
+    let vae = Flux2Vae::from_checkpoint(Arc::clone(&engine), vae_source)?;
+
+    let mut pipeline = Flux3KleinPipeline::new(Arc::clone(&engine), transformer, true).with_vae(vae);
+    if extras.init_image.is_some() {
+        pipeline = pipeline.with_start_denoise(extras.denoise);
+    }
+
+    execute_flux3_klein_with_pipeline(
+        request_id,
+        engine,
+        &mut pipeline,
+        params,
+        extras,
+        llm_cfg,
+        llm_cache,
+        cancel_flag,
+        writer,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use flux_3_klein::{FLUX3_TEXT_LAYERS, Flux2Vae, Flux3KleinConfig, Flux3Transformer2DModel};
+    use platform::ipc::LocalListener;
+    use sdxl::vae::{VaeConfig, VaeDecoder, VaeEncoder};
+    use serde_json::json;
+    use strassen::engine::Engine;
+    use strassen::kernels::{QuantLane, SmArch};
+    use strassen::v1::weights::WeightLoader;
+
+    use super::*;
+
+    #[test]
+    fn flux3_klein_request_validation_cozy_llama_and_real_cpu_pipeline() {
+        let extras = Flux3KleinRequestExtras::from_payload(
+            &json!({"denoise": 0.75, "output_format": "webp"}),
+            "upscale",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(extras.upscale);
+        assert_eq!(extras.denoise, 0.75);
+        assert_eq!(extras.output_format, ImageFormat::Webp);
+
+        // Refuse > 10 references loudly.
+        let eleven: Vec<Value> = (0..11).map(|i| json!(format!("img-{i}.png"))).collect();
+        assert!(
+            Flux3KleinRequestExtras::from_payload(
+                &json!({"references": eleven}),
+                "generate",
+                &BTreeMap::new()
+            )
+            .is_err()
+        );
+
+        // End-to-end tiny CPU Flux3KleinPipeline + Flux2Vae + mock cozy-llama!
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("flux3-llm.ipc");
+        let listener = LocalListener::bind(&sock).unwrap();
+        let srv = crate::llm_client::tests::spawn_mock_cozy_llama_server(
+            listener,
+            32,
+            8,
+            vec![1; 8],
+            FLUX3_TEXT_LAYERS.to_vec(),
+        );
+        let llm_cfg = LlmClientConfig {
+            endpoint: Some(sock),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let dit_cfg = Flux3KleinConfig {
+            dim: 32,
+            num_heads: 2,
+            head_dim: 16,
+            mlp_ratio: 2.0,
+            in_channels: 16,
+            cond_in_channels: 16,
+            out_channels: 16,
+            joint_attention_dim: 32,
+            timestep_channels: 16,
+            num_mode_blocks: 1,
+            num_single_blocks: 1,
+            eps: 1e-6,
+            rope_theta: 2000.0,
+            axes_dims_rope: [4, 4, 4, 4],
+            flow_map: true,
+        };
+        let dit_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 41);
+        let transformer = Flux3Transformer2DModel::load(dit_cfg, &dit_loader).unwrap();
+
+        let vae_cfg = VaeConfig {
+            latent_channels: 4,
+            block_out_channels: vec![8, 8],
+            layers_per_block: 1,
+            norm_num_groups: 4,
+            has_batch_norm: false,
+            ..VaeConfig::flux2()
+        };
+        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 43);
+        let enc = VaeEncoder::load(vae_cfg.clone(), &vae_loader).unwrap();
+        let dec = VaeDecoder::load(vae_cfg.clone(), &vae_loader).unwrap();
+        let vae = Flux2Vae::new(vae_cfg, Some(enc), Some(dec), None, None).unwrap();
+
+        let mut pipeline = Flux3KleinPipeline::new(Arc::clone(&engine), transformer, false)
+            .with_vae(vae);
+        let params = GenerationParams {
+            prompt: "brushed brass compass".into(),
+            negative_prompt: String::new(),
+            width: 8,
+            height: 8,
+            steps: 2,
+            guidance_scale: 1.0,
+            seed: 7,
+            num_images: 1,
+            turbo: true,
+            aspect_ratio: None,
+        };
+        let mut sink = Vec::new();
+        let (images, cancelled, _peak) = execute_flux3_klein_with_pipeline(
+            "req-flux3-1",
+            engine,
+            &mut pipeline,
+            &params,
+            &Flux3KleinRequestExtras::default(),
+            &llm_cfg,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            &mut sink,
+        )
+        .unwrap();
+        srv.join().unwrap();
+
+        assert!(!cancelled);
+        assert_eq!(images.len(), 1);
+        assert_eq!((images[0].width, images[0].height), (8, 8));
+        assert_eq!(&images[0].png_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        // Refuses silent fallback when no cozy-llama socket or precomputed file is set.
+        assert!(
+            prepare_flux3_klein_conditioning_cached(
+                "missing llm",
+                32,
+                &LlmClientConfig::default(),
+                None,
+                None,
+            )
+            .is_err()
+        );
+    }
+}

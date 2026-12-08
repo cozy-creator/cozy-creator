@@ -36,6 +36,8 @@ use crate::dispatch::{ResolvedModel, resolve_model};
 #[cfg(feature = "cuda")]
 use crate::flux2_app;
 use crate::flux2_app::parse_flux2_precomputed_path;
+use crate::flux3_klein_app::Flux3KleinRequestExtras;
+use crate::krea2_app::Krea2RequestExtras;
 use crate::llm_client::{CozyLlamaClient, LlmClientConfig};
 use crate::ltx25_app::{
     Ltx25Request, run_ltx25_synthetic_pipeline, write_ltx25_spool_outputs,
@@ -45,10 +47,15 @@ use crate::minimax_h3_app::{
     MinimaxH3Request, run_minimax_h3_synthetic_pipeline, write_minimax_h3_spool_outputs,
 };
 use crate::minimax_h3_image_app::MinimaxH3ImageRequest;
+use crate::moss_image_app::MossImageRequestExtras;
 use crate::orbit_app::{
     OrbitRequest, is_orbit_request, run_orbit_synthetic_pipeline, write_orbit_spool_outputs,
 };
+use crate::p_h3_image_app::PH3ImageRequest;
 use crate::qwen_image_2_app::QwenImage2RequestExtras;
+use crate::relayvsr_app::{
+    RelayVsrRequest, run_relayvsr_synthetic_pipeline, write_relayvsr_spool_outputs,
+};
 use crate::sdxl_app::SdxlRequestExtras;
 use crate::upscale_dat2_app::{
     UpscaleDat2Request, run_upscale_dat2_synthetic_pipeline, write_upscale_dat2_spool_outputs,
@@ -182,6 +189,10 @@ struct LoadedConstruction {
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     connectors_checkpoint: Option<Arc<Checkpoint>>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    text_connector_checkpoint: Option<Arc<Checkpoint>>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    flash_vsr_checkpoint: Option<Arc<Checkpoint>>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     latent_upsampler_checkpoint: Option<Arc<Checkpoint>>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     vocoder_checkpoint: Option<Arc<Checkpoint>>,
@@ -249,8 +260,13 @@ struct PreparedCall {
     minimax_h3: Option<MinimaxH3Request>,
     orbit: Option<OrbitRequest>,
     minimax_h3_image: Option<MinimaxH3ImageRequest>,
+    p_h3_image: Option<PH3ImageRequest>,
     ltx25: Option<Ltx25Request>,
     qwen_image_2_extras: QwenImage2RequestExtras,
+    flux3_klein_extras: Flux3KleinRequestExtras,
+    krea2_extras: Krea2RequestExtras,
+    moss_image_extras: MossImageRequestExtras,
+    relayvsr: Option<RelayVsrRequest>,
     upscale_dat2: Option<UpscaleDat2Request>,
     birefnet: Option<BiRefNetRequest>,
     sdxl_extras: SdxlRequestExtras,
@@ -480,6 +496,8 @@ impl ExecutorSession {
         let mut audio_vae_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut pdd8_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut connectors_checkpoint: Option<Arc<Checkpoint>> = None;
+        let mut text_connector_checkpoint: Option<Arc<Checkpoint>> = None;
+        let mut flash_vsr_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut latent_upsampler_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut vocoder_checkpoint: Option<Arc<Checkpoint>> = None;
         let mut text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
@@ -520,6 +538,32 @@ impl ExecutorSession {
                         .any(ltx_2_5::looks_like_ltx25_connectors_component))
             {
                 connectors_checkpoint = Some(Arc::clone(&ck));
+            }
+            if text_connector_checkpoint.is_none()
+                && (ck
+                    .header()
+                    .component("text_connector")
+                    .is_some_and(minimax_h3::looks_like_ph3_text_connector_component)
+                    || ck
+                        .header()
+                        .components()
+                        .iter()
+                        .any(minimax_h3::looks_like_ph3_text_connector_component))
+            {
+                text_connector_checkpoint = Some(Arc::clone(&ck));
+            }
+            if flash_vsr_checkpoint.is_none()
+                && (ck
+                    .header()
+                    .component(relayvsr::FLASH_COMPONENT_NAME)
+                    .is_some_and(relayvsr::looks_like_flash_vsr_component)
+                    || ck
+                        .header()
+                        .components()
+                        .iter()
+                        .any(relayvsr::looks_like_flash_vsr_component))
+            {
+                flash_vsr_checkpoint = Some(Arc::clone(&ck));
             }
             if latent_upsampler_checkpoint.is_none()
                 && (ck.header().component("latent_upsampler").is_some()
@@ -586,12 +630,29 @@ impl ExecutorSession {
             );
         }
 
-        let Some((primary_checkpoint, model)) = primary else {
+        let Some((primary_checkpoint, mut model)) = primary else {
             let detail = first_arch_err
                 .map(|e| e.to_string())
-                .unwrap_or_else(|| "no supported Tier-1 model found in load bindings".into());
+                .unwrap_or_else(|| "no supported Tier-1/Tier-2 model found in load bindings".into());
             return refusal("load", "unsupported_architecture", &detail);
         };
+
+        // If a separate `Load.models` binding carries a `p-h3-image` FP32 `text_connector`
+        // alongside the shared 638-tensor H3 DiT (and no `audio_vae`), upgrade `MinimaxH3` ->
+        // `PH3Image`.
+        if model.family() == ModelFamily::MinimaxH3
+            && text_connector_checkpoint.is_some()
+            && audio_vae_checkpoint.is_none()
+            && primary_checkpoint.header().component("audio_vae").is_none()
+            && let Some(dit_comp) = primary_checkpoint.header().component("transformer")
+        {
+            match minimax_h3::PH3ImageModel::from_component(dit_comp) {
+                Ok(ph3_model) => {
+                    model = ResolvedModel::Dit(Box::new(ph3_model));
+                }
+                Err(e) => return refusal("load", "unsupported_architecture", &e.to_string()),
+            }
+        }
 
         let header = primary_checkpoint.header();
         let (dit_plan, stored_bytes, dominant_lane) = if let Some(arch) = model.as_dit() {
@@ -617,12 +678,20 @@ impl ExecutorSession {
                     text_tokens: 128,
                     reference_tokens: 0,
                 },
-                ModelFamily::MinimaxH3Image => DenoiseGeometry {
+                ModelFamily::MinimaxH3Image | ModelFamily::PH3Image => DenoiseGeometry {
                     width: 1024,
                     height: 1024,
                     frames: 1,
                     batch: 1,
                     text_tokens: 128,
+                    reference_tokens: 0,
+                },
+                ModelFamily::RelayVsr => DenoiseGeometry {
+                    width: 512,
+                    height: 512,
+                    frames: 1,
+                    batch: 1,
+                    text_tokens: 0,
                     reference_tokens: 0,
                 },
                 _ => DenoiseGeometry::image_1024(),
@@ -698,6 +767,8 @@ impl ExecutorSession {
                 audio_vae_checkpoint,
                 pdd8_checkpoint,
                 connectors_checkpoint,
+                text_connector_checkpoint,
+                flash_vsr_checkpoint,
                 latent_upsampler_checkpoint,
                 vocoder_checkpoint,
                 text_encoder_binding,
@@ -837,8 +908,13 @@ impl ExecutorSession {
                     minimax_h3: None,
                     orbit: Some(orbit_req),
                     minimax_h3_image: None,
+                    p_h3_image: None,
                     ltx25: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
+                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
+                    krea2_extras: Krea2RequestExtras::default(),
+                    moss_image_extras: MossImageRequestExtras::default(),
+                    relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
                     sdxl_extras: SdxlRequestExtras::default(),
@@ -901,8 +977,13 @@ impl ExecutorSession {
                     minimax_h3: Some(h3_req),
                     orbit: None,
                     minimax_h3_image: None,
+                    p_h3_image: None,
                     ltx25: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
+                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
+                    krea2_extras: Krea2RequestExtras::default(),
+                    moss_image_extras: MossImageRequestExtras::default(),
+                    relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
                     sdxl_extras: SdxlRequestExtras::default(),
@@ -963,8 +1044,80 @@ impl ExecutorSession {
                     minimax_h3: None,
                     orbit: None,
                     minimax_h3_image: Some(img_req),
+                    p_h3_image: None,
                     ltx25: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
+                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
+                    krea2_extras: Krea2RequestExtras::default(),
+                    moss_image_extras: MossImageRequestExtras::default(),
+                    relayvsr: None,
+                    upscale_dat2: None,
+                    birefnet: None,
+                    sdxl_extras: SdxlRequestExtras::default(),
+                    precomputed_hidden_states: None,
+                    cancelled,
+                },
+            );
+            return make_prepare_ok(prep.request_id, features);
+        }
+
+        if family == ModelFamily::PH3Image {
+            let ph3_req = match PH3ImageRequest::from_payload(
+                &prep.payload.0,
+                &prep.entrypoint,
+                &BTreeMap::new(),
+            ) {
+                Ok(r) => r,
+                Err(detail) => return make_prepare_err(prep.request_id, detail),
+            };
+            if matches!(output_schema, OutputSchema::Single(_)) && ph3_req.num_images > 1 {
+                return make_prepare_err(
+                    prep.request_id,
+                    format!(
+                        "entrypoint {:?} declares a single-image output schema and cannot return num_images={}",
+                        prep.entrypoint, ph3_req.num_images
+                    ),
+                );
+            }
+            let geometry = DenoiseGeometry {
+                width: ph3_req.width,
+                height: ph3_req.height,
+                frames: 1,
+                batch: 1,
+                text_tokens: 128,
+                reference_tokens: ph3_req.references.len() as u32,
+            };
+            let timesteps = loaded
+                .model
+                .as_dit()
+                .map(|a| a.default_schedule(&geometry, minimax_h3::PH3_IMAGE_STEPS, true))
+                .unwrap_or_else(|| minimax_h3::PH3_IMAGE_SIGMAS.to_vec());
+            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
+            let mut features = ph3_req.summary_features();
+            features.insert("block_count".into(), Value::from(block_count));
+            if let Some(mode) = residency_mode {
+                features.insert("residency_mode".into(), mode);
+            }
+            let params = ph3_req.to_generation_params();
+            self.prepared.insert(
+                prep.request_id.clone(),
+                PreparedCall {
+                    construction: prep.construction,
+                    params,
+                    geometry,
+                    timesteps,
+                    prompt_tokens: None,
+                    negative_tokens: None,
+                    minimax_h3: None,
+                    orbit: None,
+                    minimax_h3_image: None,
+                    p_h3_image: Some(ph3_req),
+                    ltx25: None,
+                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
+                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
+                    krea2_extras: Krea2RequestExtras::default(),
+                    moss_image_extras: MossImageRequestExtras::default(),
+                    relayvsr: None,
                     upscale_dat2: None,
                     birefnet: None,
                     sdxl_extras: SdxlRequestExtras::default(),
@@ -1027,8 +1180,68 @@ impl ExecutorSession {
                     minimax_h3: None,
                     orbit: None,
                     minimax_h3_image: None,
+                    p_h3_image: None,
                     ltx25: Some(ltx_req),
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
+                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
+                    krea2_extras: Krea2RequestExtras::default(),
+                    moss_image_extras: MossImageRequestExtras::default(),
+                    relayvsr: None,
+                    upscale_dat2: None,
+                    birefnet: None,
+                    sdxl_extras: SdxlRequestExtras::default(),
+                    precomputed_hidden_states: None,
+                    cancelled,
+                },
+            );
+            return make_prepare_ok(prep.request_id, features);
+        }
+
+        if family == ModelFamily::RelayVsr {
+            let rvsr_req = match RelayVsrRequest::from_payload(
+                &prep.payload.0,
+                &prep.entrypoint,
+                &BTreeMap::new(),
+            ) {
+                Ok(r) => r,
+                Err(detail) => return make_prepare_err(prep.request_id, detail),
+            };
+            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
+            let mut features = rvsr_req.summary_features();
+            features.insert("block_count".into(), Value::from(block_count));
+            if let Some(mode) = residency_mode {
+                features.insert("residency_mode".into(), mode);
+            }
+            self.prepared.insert(
+                prep.request_id.clone(),
+                PreparedCall {
+                    construction: prep.construction,
+                    params: GenerationParams {
+                        prompt: String::new(),
+                        negative_prompt: String::new(),
+                        width: 0,
+                        height: 0,
+                        steps: 1,
+                        guidance_scale: 1.0,
+                        seed: rvsr_req.seed,
+                        num_images: 1,
+                        turbo: false,
+                        aspect_ratio: rvsr_req.aspect_ratio.map(|_| "16:9".to_owned()),
+                    },
+                    geometry: DenoiseGeometry::image_1024(),
+                    timesteps: Vec::new(),
+                    prompt_tokens: None,
+                    negative_tokens: None,
+                    minimax_h3: None,
+                    orbit: None,
+                    minimax_h3_image: None,
+                    p_h3_image: None,
+                    ltx25: None,
+                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
+                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
+                    krea2_extras: Krea2RequestExtras::default(),
+                    moss_image_extras: MossImageRequestExtras::default(),
+                    relayvsr: Some(rvsr_req),
                     upscale_dat2: None,
                     birefnet: None,
                     sdxl_extras: SdxlRequestExtras::default(),
@@ -1073,8 +1286,13 @@ impl ExecutorSession {
                     minimax_h3: None,
                     orbit: None,
                     minimax_h3_image: None,
+                    p_h3_image: None,
                     ltx25: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
+                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
+                    krea2_extras: Krea2RequestExtras::default(),
+                    moss_image_extras: MossImageRequestExtras::default(),
+                    relayvsr: None,
                     upscale_dat2: Some(dat2_req),
                     birefnet: None,
                     sdxl_extras: SdxlRequestExtras::default(),
@@ -1119,8 +1337,13 @@ impl ExecutorSession {
                     minimax_h3: None,
                     orbit: None,
                     minimax_h3_image: None,
+                    p_h3_image: None,
                     ltx25: None,
                     qwen_image_2_extras: QwenImage2RequestExtras::default(),
+                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
+                    krea2_extras: Krea2RequestExtras::default(),
+                    moss_image_extras: MossImageRequestExtras::default(),
+                    relayvsr: None,
                     upscale_dat2: None,
                     birefnet: Some(biref_req),
                     sdxl_extras: SdxlRequestExtras::default(),
@@ -1147,12 +1370,49 @@ impl ExecutorSession {
         } else {
             QwenImage2RequestExtras::default()
         };
-        let precomputed_hidden_states = if family == ModelFamily::Flux2 {
-            parse_flux2_precomputed_path(&prep.payload.0)
-        } else if family == ModelFamily::QwenImage2 {
-            qwen_image_2_extras.hidden_states_path.clone()
+        let flux3_klein_extras = if family == ModelFamily::Flux3Klein {
+            match Flux3KleinRequestExtras::from_payload(
+                &prep.payload.0,
+                &prep.entrypoint,
+                &BTreeMap::new(),
+            ) {
+                Ok(ex) => ex,
+                Err(detail) => return make_prepare_err(prep.request_id, detail),
+            }
         } else {
-            None
+            Flux3KleinRequestExtras::default()
+        };
+        let krea2_extras = if family == ModelFamily::Krea2 {
+            match Krea2RequestExtras::from_payload(
+                &prep.payload.0,
+                &prep.entrypoint,
+                &BTreeMap::new(),
+            ) {
+                Ok(ex) => ex,
+                Err(detail) => return make_prepare_err(prep.request_id, detail),
+            }
+        } else {
+            Krea2RequestExtras::default()
+        };
+        let moss_image_extras = if family == ModelFamily::MossImage {
+            match MossImageRequestExtras::from_payload(
+                &prep.payload.0,
+                &prep.entrypoint,
+                &BTreeMap::new(),
+            ) {
+                Ok(ex) => ex,
+                Err(detail) => return make_prepare_err(prep.request_id, detail),
+            }
+        } else {
+            MossImageRequestExtras::default()
+        };
+        let precomputed_hidden_states = match family {
+            ModelFamily::Flux2 => parse_flux2_precomputed_path(&prep.payload.0),
+            ModelFamily::QwenImage2 => qwen_image_2_extras.hidden_states_path.clone(),
+            ModelFamily::Flux3Klein => flux3_klein_extras.hidden_states_path.clone(),
+            ModelFamily::Krea2 => krea2_extras.hidden_states_path.clone(),
+            ModelFamily::MossImage => moss_image_extras.hidden_states_path.clone(),
+            _ => None,
         };
 
         let mut params =
@@ -1262,6 +1522,43 @@ impl ExecutorSession {
                 features.insert("keep_unchanged".into(), Value::from(true));
             }
         }
+        if family == ModelFamily::Flux3Klein {
+            features.insert(
+                "output_format".into(),
+                Value::from(flux3_klein_extras.output_format.as_str()),
+            );
+            features.insert(
+                "reference_count".into(),
+                Value::from(flux3_klein_extras.references.len()),
+            );
+            if flux3_klein_extras.upscale {
+                features.insert("upscale".into(), Value::from(true));
+                features.insert("denoise".into(), Value::from(flux3_klein_extras.denoise));
+            }
+        }
+        if family == ModelFamily::Krea2 {
+            features.insert(
+                "output_format".into(),
+                Value::from(krea2_extras.output_format.as_str()),
+            );
+            features.insert(
+                "reference_count".into(),
+                Value::from(krea2_extras.reference_images.len()),
+            );
+        }
+        if family == ModelFamily::MossImage {
+            features.insert(
+                "output_format".into(),
+                Value::from(moss_image_extras.output_format.as_str()),
+            );
+            features.insert(
+                "reference_count".into(),
+                Value::from(moss_image_extras.references.len()),
+            );
+            if !moss_image_extras.regions.is_empty() {
+                features.insert("region_count".into(), Value::from(moss_image_extras.regions.len()));
+            }
+        }
         self.prepared.insert(
             prep.request_id.clone(),
             PreparedCall {
@@ -1274,8 +1571,13 @@ impl ExecutorSession {
                 minimax_h3: None,
                 orbit: None,
                 minimax_h3_image: None,
+                p_h3_image: None,
                 ltx25: None,
                 qwen_image_2_extras,
+                flux3_klein_extras,
+                krea2_extras,
+                moss_image_extras,
+                relayvsr: None,
                 upscale_dat2: None,
                 birefnet: None,
                 sdxl_extras,
@@ -1782,6 +2084,82 @@ impl ExecutorSession {
             ));
         }
 
+        if family == ModelFamily::RelayVsr {
+            let mut rvsr_req = match prepared.and_then(|p| p.relayvsr) {
+                Some(r) => r,
+                None => match RelayVsrRequest::from_payload(
+                    &json!({}),
+                    &invoke.entrypoint,
+                    &input_paths,
+                ) {
+                    Ok(r) => r,
+                    Err(detail) => {
+                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                        return Ok(refusal("invoke", "invalid_request", &detail));
+                    }
+                },
+            };
+            rvsr_req.resolve_inputs(&input_paths);
+            let work_dir = invoke.spool.join(format!("relayvsr-work-{}", invoke.request_id));
+            if let Err(e) = fs::create_dir_all(&work_dir) {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(refusal(
+                    "invoke",
+                    "spool_error",
+                    &format!("failed to create relayvsr work dir: {e}"),
+                ));
+            }
+            let rvsr_res = if cpu_smoke_mode {
+                run_relayvsr_synthetic_pipeline(
+                    &invoke.request_id,
+                    &rvsr_req,
+                    &work_dir,
+                    &cancel_flag,
+                    writer,
+                )
+                .map_err(map_strassen_invoke_err)
+            } else {
+                run_relayvsr_gpu_dispatch(
+                    loaded,
+                    &invoke,
+                    &devices,
+                    vram_budget_bytes,
+                    target_arch,
+                    target_arch_explicit,
+                    sidecar_override.as_deref(),
+                    &rvsr_req,
+                    &work_dir,
+                    Arc::clone(&cancel_flag),
+                    writer,
+                )
+            };
+            let _ = fs::remove_dir_all(&work_dir);
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            let rvsr_out = match rvsr_res {
+                Ok(out) => out,
+                Err(err) => {
+                    return invoke_error_to_frame(
+                        err,
+                        invoke.request_id,
+                        &variant_name,
+                        block_count,
+                        verified_peak_vram,
+                        t0,
+                    );
+                }
+            };
+            if rvsr_out.cancelled {
+                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+            }
+            return Ok(finalize_spool_result(
+                write_relayvsr_spool_outputs(&invoke, &variant_name, &rvsr_req, &rvsr_out),
+                &invoke,
+                rvsr_out.peak_vram_bytes.max(verified_peak_vram),
+                !cpu_smoke_mode && !devices.is_empty(),
+                t0,
+            ));
+        }
+
         let (
             params,
             timesteps,
@@ -1790,7 +2168,11 @@ impl ExecutorSession {
             _geometry,
             mut sdxl_extras,
             mut qwen2_extras,
+            mut flux3_klein_extras,
+            mut krea2_extras,
+            mut moss_image_extras,
             mut h3_image_req,
+            mut ph3_image_req,
             precomputed_hidden_states,
         ) = match prepared {
             Some(p) => (
@@ -1801,7 +2183,11 @@ impl ExecutorSession {
                 p.geometry,
                 p.sdxl_extras,
                 p.qwen_image_2_extras,
+                p.flux3_klein_extras,
+                p.krea2_extras,
+                p.moss_image_extras,
                 p.minimax_h3_image,
+                p.p_h3_image,
                 p.precomputed_hidden_states,
             ),
             None => {
@@ -1834,7 +2220,52 @@ impl ExecutorSession {
                         geom,
                         SdxlRequestExtras::default(),
                         QwenImage2RequestExtras::default(),
+                        Flux3KleinRequestExtras::default(),
+                        Krea2RequestExtras::default(),
+                        MossImageRequestExtras::default(),
                         Some(img_req),
+                        None,
+                        None,
+                    )
+                } else if family == ModelFamily::PH3Image {
+                    let ph3_req = match PH3ImageRequest::from_payload(
+                        &json!({}),
+                        &invoke.entrypoint,
+                        &input_paths,
+                    ) {
+                        Ok(r) => r,
+                        Err(detail) => {
+                            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                            return Ok(refusal("invoke", "invalid_request", &detail));
+                        }
+                    };
+                    let p = ph3_req.to_generation_params();
+                    let geom = DenoiseGeometry {
+                        width: p.width,
+                        height: p.height,
+                        frames: 1,
+                        batch: 1,
+                        text_tokens: 128,
+                        reference_tokens: 0,
+                    };
+                    let ts = loaded
+                        .model
+                        .as_dit()
+                        .map(|a| a.default_schedule(&geom, p.steps, true))
+                        .unwrap_or_else(|| minimax_h3::PH3_IMAGE_SIGMAS.to_vec());
+                    (
+                        p,
+                        ts,
+                        None,
+                        None,
+                        geom,
+                        SdxlRequestExtras::default(),
+                        QwenImage2RequestExtras::default(),
+                        Flux3KleinRequestExtras::default(),
+                        Krea2RequestExtras::default(),
+                        MossImageRequestExtras::default(),
+                        None,
+                        Some(ph3_req),
                         None,
                     )
                 } else {
@@ -1866,6 +2297,10 @@ impl ExecutorSession {
                         geom,
                         SdxlRequestExtras::default(),
                         QwenImage2RequestExtras::default(),
+                        Flux3KleinRequestExtras::default(),
+                        Krea2RequestExtras::default(),
+                        MossImageRequestExtras::default(),
+                        None,
                         None,
                         None,
                     )
@@ -1875,7 +2310,13 @@ impl ExecutorSession {
 
         sdxl_extras.resolve_inputs(&input_paths);
         qwen2_extras.resolve_inputs(&input_paths);
+        flux3_klein_extras.resolve_inputs(&input_paths);
+        krea2_extras.resolve_inputs(&input_paths);
+        moss_image_extras.resolve_inputs(&input_paths);
         if let Some(ref mut r) = h3_image_req {
+            r.resolve_inputs(&input_paths);
+        }
+        if let Some(ref mut r) = ph3_image_req {
             r.resolve_inputs(&input_paths);
         }
 
@@ -1927,7 +2368,11 @@ impl ExecutorSession {
                 &params,
                 &sdxl_extras,
                 &qwen2_extras,
+                &flux3_klein_extras,
+                &krea2_extras,
+                &moss_image_extras,
                 h3_image_req.as_ref(),
+                ph3_image_req.as_ref(),
                 &llm_client_cfg,
                 Some(llm_cache),
                 precomputed_hidden_states.as_deref(),
@@ -1958,7 +2403,13 @@ impl ExecutorSession {
 
         let image_format = match family {
             ModelFamily::QwenImage2 => qwen2_extras.output_format,
+            ModelFamily::Flux3Klein => flux3_klein_extras.output_format,
+            ModelFamily::Krea2 => krea2_extras.output_format,
+            ModelFamily::MossImage => moss_image_extras.output_format,
             ModelFamily::MinimaxH3Image => h3_image_req
+                .as_ref()
+                .map_or(ImageFormat::Png, |r| r.output_format),
+            ModelFamily::PH3Image => ph3_image_req
                 .as_ref()
                 .map_or(ImageFormat::Png, |r| r.output_format),
             _ => ImageFormat::Png,
@@ -2054,8 +2505,12 @@ impl ExecutorSession {
 fn llm_construction_name(family: ModelFamily, snapshot: &Path) -> String {
     let prefix = match family {
         ModelFamily::MinimaxH3 | ModelFamily::MinimaxH3Image => "h3-text",
+        ModelFamily::PH3Image => "ph3-text",
         ModelFamily::Flux2 => "flux2-text",
+        ModelFamily::Flux3Klein => "flux3-text",
         ModelFamily::QwenImage2 => "qwen2-text",
+        ModelFamily::Krea2 => "krea2-text",
+        ModelFamily::MossImage => "moss-text",
         ModelFamily::Ltx25 => "ltx25-text",
         _ => "text",
     };
@@ -2083,8 +2538,12 @@ fn resolve_llm_client_config(
         family,
         ModelFamily::MinimaxH3
             | ModelFamily::MinimaxH3Image
+            | ModelFamily::PH3Image
             | ModelFamily::Flux2
+            | ModelFamily::Flux3Klein
             | ModelFamily::QwenImage2
+            | ModelFamily::Krea2
+            | ModelFamily::MossImage
             | ModelFamily::Ltx25
     ) && let Some((snapshot, store, component)) = text_encoder_binding
     {
@@ -2605,6 +3064,64 @@ fn run_upscale_dat2_gpu_dispatch<W: Write>(
 
 #[cfg(not(feature = "cuda"))]
 #[allow(clippy::too_many_arguments)]
+fn run_relayvsr_gpu_dispatch<W: Write>(
+    loaded: &LoadedConstruction,
+    _invoke: &executor_api::Invoke,
+    _devices: &str,
+    _vram_budget_bytes: u64,
+    _target_arch: SmArch,
+    _target_arch_explicit: bool,
+    _sidecar_override: Option<&Path>,
+    _req: &RelayVsrRequest,
+    _work_dir: &Path,
+    _cancel_flag: Arc<AtomicBool>,
+    _writer: &mut W,
+) -> std::result::Result<crate::relayvsr_app::RelayVsrOutput, InvokeError> {
+    Err(InvokeError::CudaUnavailable(format!(
+        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {}",
+        loaded.variant_name(),
+    )))
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn run_relayvsr_gpu_dispatch<W: Write>(
+    loaded: &LoadedConstruction,
+    invoke: &executor_api::Invoke,
+    devices: &str,
+    vram_budget_bytes: u64,
+    target_arch: SmArch,
+    target_arch_explicit: bool,
+    sidecar_override: Option<&Path>,
+    req: &RelayVsrRequest,
+    work_dir: &Path,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> std::result::Result<crate::relayvsr_app::RelayVsrOutput, InvokeError> {
+    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
+        loaded,
+        devices,
+        target_arch,
+        target_arch_explicit,
+        sidecar_override,
+    )?;
+    crate::relayvsr_app::run_relayvsr_real_gpu_pipeline(
+        &invoke.request_id,
+        req,
+        Arc::clone(&loaded.primary_checkpoint),
+        loaded.flash_vsr_checkpoint.clone(),
+        device_ordinal,
+        vram_budget_bytes,
+        &sidecar_path,
+        work_dir,
+        cancel_flag,
+        writer,
+    )
+    .map_err(map_strassen_invoke_err)
+}
+
+#[cfg(not(feature = "cuda"))]
+#[allow(clippy::too_many_arguments)]
 fn run_birefnet_gpu_dispatch<W: Write>(
     loaded: &LoadedConstruction,
     _invoke: &executor_api::Invoke,
@@ -2832,7 +3349,11 @@ fn run_gpu_pipeline<W: Write + Send>(
     _params: &GenerationParams,
     _sdxl_extras: &SdxlRequestExtras,
     _qwen2_extras: &QwenImage2RequestExtras,
+    _flux3_klein_extras: &Flux3KleinRequestExtras,
+    _krea2_extras: &Krea2RequestExtras,
+    _moss_image_extras: &MossImageRequestExtras,
     _h3_image_req: Option<&MinimaxH3ImageRequest>,
+    _ph3_image_req: Option<&PH3ImageRequest>,
     _llm_cfg: &LlmClientConfig,
     _llm_cache: Option<&mut Option<CozyLlamaClient>>,
     _precomputed_override: Option<&Path>,
@@ -2859,7 +3380,11 @@ fn run_gpu_pipeline<W: Write + Send>(
     params: &GenerationParams,
     sdxl_extras: &SdxlRequestExtras,
     qwen2_extras: &QwenImage2RequestExtras,
+    flux3_klein_extras: &Flux3KleinRequestExtras,
+    krea2_extras: &Krea2RequestExtras,
+    moss_image_extras: &MossImageRequestExtras,
     h3_image_req: Option<&MinimaxH3ImageRequest>,
+    ph3_image_req: Option<&PH3ImageRequest>,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&mut Option<CozyLlamaClient>>,
     precomputed_override: Option<&Path>,
@@ -2974,6 +3499,111 @@ fn run_gpu_pipeline<W: Write + Send>(
                     device_ordinal,
                     vram_budget_bytes,
                     &sidecar_path,
+                    llm_cfg,
+                    llm_cache,
+                    cancel_flag,
+                    writer,
+                )
+                .map_err(map_strassen_invoke_err)?;
+            Ok(ExecutionOutcome {
+                images,
+                cancelled,
+                peak_vram_bytes,
+            })
+        }
+        ModelFamily::PH3Image => {
+            let owned_req;
+            let req_ref = match ph3_image_req {
+                Some(r) => r,
+                None => {
+                    owned_req = PH3ImageRequest::from_payload(
+                        &json!({}),
+                        &invoke.entrypoint,
+                        &BTreeMap::new(),
+                    )
+                    .map_err(InvokeError::ExecutionFailed)?;
+                    &owned_req
+                }
+            };
+            let (images, cancelled, peak_vram_bytes) =
+                crate::p_h3_image_app::run_p_h3_image_real_gpu_pipeline(
+                    &invoke.request_id,
+                    req_ref,
+                    Arc::clone(&loaded.primary_checkpoint),
+                    loaded.text_connector_checkpoint.clone(),
+                    loaded.vae_checkpoint.clone(),
+                    device_ordinal,
+                    vram_budget_bytes,
+                    &sidecar_path,
+                    llm_cfg,
+                    llm_cache,
+                    cancel_flag,
+                    writer,
+                )
+                .map_err(map_strassen_invoke_err)?;
+            Ok(ExecutionOutcome {
+                images,
+                cancelled,
+                peak_vram_bytes,
+            })
+        }
+        ModelFamily::Flux3Klein => {
+            let (images, cancelled, peak_vram_bytes) =
+                crate::flux3_klein_app::run_flux3_klein_real_gpu_pipeline(
+                    &invoke.request_id,
+                    Arc::clone(&loaded.primary_checkpoint),
+                    loaded.vae_checkpoint.clone(),
+                    device_ordinal,
+                    vram_budget_bytes,
+                    &sidecar_path,
+                    params,
+                    flux3_klein_extras,
+                    llm_cfg,
+                    llm_cache,
+                    cancel_flag,
+                    writer,
+                )
+                .map_err(map_strassen_invoke_err)?;
+            Ok(ExecutionOutcome {
+                images,
+                cancelled,
+                peak_vram_bytes,
+            })
+        }
+        ModelFamily::Krea2 => {
+            let (images, cancelled, peak_vram_bytes) =
+                crate::krea2_app::run_krea2_real_gpu_pipeline(
+                    &invoke.request_id,
+                    Arc::clone(&loaded.primary_checkpoint),
+                    loaded.vae_checkpoint.clone(),
+                    device_ordinal,
+                    vram_budget_bytes,
+                    &sidecar_path,
+                    params,
+                    krea2_extras,
+                    llm_cfg,
+                    llm_cache,
+                    cancel_flag,
+                    writer,
+                )
+                .map_err(map_strassen_invoke_err)?;
+            Ok(ExecutionOutcome {
+                images,
+                cancelled,
+                peak_vram_bytes,
+            })
+        }
+        ModelFamily::MossImage => {
+            let (images, cancelled, peak_vram_bytes) =
+                crate::moss_image_app::run_moss_image_real_gpu_pipeline(
+                    &invoke.request_id,
+                    Arc::clone(&loaded.primary_checkpoint),
+                    loaded.vae_checkpoint.clone(),
+                    device_ordinal,
+                    vram_budget_bytes,
+                    &sidecar_path,
+                    params,
+                    moss_image_extras,
                     llm_cfg,
                     llm_cache,
                     cancel_flag,
@@ -3393,6 +4023,10 @@ fn parse_generation_params(
     let alignment = match family {
         ModelFamily::Sdxl => sdxl::SDXL_LATENT_SCALE * 4,
         ModelFamily::QwenImage2 => qwen_image_2::QWEN2_SIZE_MULTIPLE,
+        ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_GRID,
+        ModelFamily::Flux3Klein => flux_3_klein::FLUX3_PATCH_PX,
+        ModelFamily::Krea2 => krea_2::KREA2_PIXEL_STRIDE,
+        ModelFamily::MossImage => moss_image::MOSS_PATCH_PX,
         _ => flux_2::FLUX2_PATCH_PX,
     };
     if !(64..=4096).contains(&width) || !(64..=4096).contains(&height) {
@@ -3412,6 +4046,10 @@ fn parse_generation_params(
     let default_steps = if turbo {
         match family {
             ModelFamily::QwenImage2 => QwenImage2RequestExtras::default_steps(true),
+            ModelFamily::Flux3Klein => Flux3KleinRequestExtras::default_steps(variant, true),
+            ModelFamily::Krea2 => Krea2RequestExtras::default_steps(variant, true),
+            ModelFamily::MossImage => MossImageRequestExtras::default_steps(),
+            ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
             _ if variant.contains("klein") => 4,
             _ => 8,
         }
@@ -3419,6 +4057,10 @@ fn parse_generation_params(
         match family {
             ModelFamily::Sdxl => sdxl::scheduler::SDXL_DEFAULT_STEPS,
             ModelFamily::QwenImage2 => QwenImage2RequestExtras::default_steps(false),
+            ModelFamily::Flux3Klein => Flux3KleinRequestExtras::default_steps(variant, false),
+            ModelFamily::Krea2 => Krea2RequestExtras::default_steps(variant, false),
+            ModelFamily::MossImage => MossImageRequestExtras::default_steps(),
+            ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
             _ => 28,
         }
     };
@@ -3441,6 +4083,10 @@ fn parse_generation_params(
     let default_guidance = match family {
         ModelFamily::Sdxl => sdxl::scheduler::SDXL_DEFAULT_GUIDANCE,
         ModelFamily::Flux2 if variant.contains("klein") => 1.0,
+        ModelFamily::Flux3Klein => Flux3KleinRequestExtras::default_guidance(variant, turbo),
+        ModelFamily::Krea2 => Krea2RequestExtras::default_guidance(variant, turbo),
+        ModelFamily::MossImage => MossImageRequestExtras::default_guidance(),
+        ModelFamily::PH3Image => 1.0,
         _ => 4.0,
     };
     let guidance_raw = obj.get("guidance_scale").or_else(|| obj.get("guidance"));
@@ -6276,5 +6922,352 @@ mod tests {
         assert!(!cfg.target_arch_explicit);
         assert!(cfg.llm_client.auto_spawn);
         assert!(!cfg.llm_client.allow_synthetic_fallback);
+    }
+
+    fn build_synthetic_dit_header_cbor(arch: &dyn DitArchitecture) -> Vec<u8> {
+        let mut cursor = 0u64;
+        let mut tensors = Vec::new();
+        for exp in arch.expected_tensors() {
+            cursor = align_chunk(cursor);
+            let dtype = Dtype::BF16;
+            let len = dtype.byte_len(&exp.shape).unwrap();
+            tensors.push(Tensor {
+                key: exp.key,
+                dtype,
+                shape: exp.shape,
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: cursor,
+                    length: len,
+                }),
+            });
+            cursor += len;
+        }
+        cursor = align_chunk(cursor);
+        let chunk = ObjectRef {
+            sha256: "d".repeat(64),
+            length: cursor,
+        };
+        let comp = Component {
+            name: arch.component_name().into(),
+            class: ClassRef::new("diffusers", "0.36.0", arch.class_names()[0]),
+            config: Config::new(),
+            tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let header = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
+        header.to_cbor().unwrap()
+    }
+
+    fn build_synthetic_ph3_text_connector_cbor() -> Vec<u8> {
+        let manifest =
+            minimax_h3::TextConnector::manifest(&minimax_h3::TextConnectorConfig::canonical())
+                .unwrap();
+        let mut cursor = 0u64;
+        let mut tensors = Vec::new();
+        for w in &manifest.weights {
+            cursor = align_chunk(cursor);
+            let shape: Vec<u64> = w.shape.as_slice().iter().map(|&d| d as u64).collect();
+            let len = Dtype::F32.byte_len(&shape).unwrap();
+            tensors.push(Tensor {
+                key: w.key.clone(),
+                dtype: Dtype::F32,
+                shape,
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: cursor,
+                    length: len,
+                }),
+            });
+            cursor += len;
+        }
+        cursor = align_chunk(cursor);
+        let chunk = ObjectRef {
+            sha256: "e".repeat(64),
+            length: cursor,
+        };
+        let comp = Component {
+            name: "text_connector".into(),
+            class: ClassRef::new("cozy", "0.29.0", "PH3ImageTextConnector"),
+            config: Config::new(),
+            tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let header = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
+        header.to_cbor().unwrap()
+    }
+
+    #[test]
+    fn tier2_llm_client_config_and_separate_ph3_text_connector_upgrade_and_lifecycle() {
+        // 1. Verify `llm_construction_name` & `resolve_llm_client_config` for all 4 LLM-backed
+        //    Tier-2 families and confirm `RelayVsr` does NOT bind `cozy-llama`.
+        let snap = PathBuf::from("sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789");
+        let binding = (snap.clone(), Some(PathBuf::from("/store")), "text_encoder".to_owned());
+        for (fam, expected_prefix) in [
+            (ModelFamily::PH3Image, "ph3-text-abcdef012345"),
+            (ModelFamily::Flux3Klein, "flux3-text-abcdef012345"),
+            (ModelFamily::Krea2, "krea2-text-abcdef012345"),
+            (ModelFamily::MossImage, "moss-text-abcdef012345"),
+        ] {
+            let cfg = resolve_llm_client_config(
+                &LlmClientConfig::default(),
+                "cuda:0",
+                fam,
+                Some(&binding),
+            );
+            assert_eq!(cfg.model_snapshot.as_ref(), Some(&snap));
+            assert_eq!(cfg.construction, expected_prefix);
+            assert_eq!(cfg.devices, "cuda:0");
+        }
+        let rvsr_cfg = resolve_llm_client_config(
+            &LlmClientConfig::default(),
+            "cuda:0",
+            ModelFamily::RelayVsr,
+            Some(&binding),
+        );
+        assert!(rvsr_cfg.model_snapshot.is_none());
+
+        // 2. Separate `Load.models` binding carrying `text_connector` alongside H3 transformer
+        //    upgrades `MinimaxH3` -> `PH3Image` and runs PrepareRequest + Invoke (`cpu_smoke_mode`).
+        let dir = tempfile::tempdir().unwrap();
+        let dit_dir = dir.path().join("h3_dit");
+        let conn_dir = dir.path().join("ph3_conn");
+        fs::create_dir_all(&dit_dir).unwrap();
+        fs::create_dir_all(&conn_dir).unwrap();
+        fs::write(
+            dit_dir.join("model.cozytensors"),
+            build_synthetic_dit_header_cbor(&minimax_h3::MinimaxH3Model::fl2va()),
+        )
+        .unwrap();
+        fs::write(
+            conn_dir.join("model.cozytensors"),
+            build_synthetic_ph3_text_connector_cbor(),
+        )
+        .unwrap();
+
+        let ph3_spool = dir.path().join("ph3_spool");
+        fs::create_dir_all(&ph3_spool).unwrap();
+        let load_ph3 = Command::Load(Box::new(Load {
+            construction: "ph3".into(),
+            tensorfs: None,
+            actor: String::new(),
+            devices: "cuda:0".into(),
+            sequence_parallel_degree: 1,
+            models: vec![
+                Binding {
+                    snapshot: dit_dir.display().to_string(),
+                    ..Default::default()
+                },
+                Binding {
+                    snapshot: conn_dir.display().to_string(),
+                    ..Default::default()
+                },
+            ],
+            attention_pin: String::new(),
+        }));
+        let ph3_invoke = match sample_invoke_command("req-ph3-smoke", &ph3_spool) {
+            Command::Invoke(mut inv) => {
+                inv.construction = "ph3".into();
+                inv.entrypoint = "generate".into();
+                Command::Invoke(inv)
+            }
+            _ => unreachable!(),
+        };
+        let frames = round_trip_commands(
+            vec![
+                Command::Hello,
+                sample_start_command(),
+                load_ph3,
+                Command::PrepareRequest(PrepareRequest {
+                    request_id: "req-ph3-smoke".into(),
+                    construction: "ph3".into(),
+                    entrypoint: "generate".into(),
+                    payload: Json(json!({
+                        "prompt": "cobalt glass teapot",
+                        "width": 256,
+                        "height": 256
+                    })),
+                    attention_kernel: String::new(),
+                    bits: 8,
+                    input_metadata: BTreeMap::new(),
+                }),
+                ph3_invoke,
+            ],
+            ServerConfig {
+                cpu_smoke_mode: true,
+                default_vram_bytes: 64 * 1024 * 1024 * 1024,
+                ..ServerConfig::default()
+            },
+        );
+        let load_frame = frames.iter().find(|f| f.reply == "load").unwrap();
+        assert!(load_frame.ok, "load_frame={load_frame:?}");
+        assert_eq!(load_frame.fields["family"], json!("p-h3-image"));
+        let inv_frame = frames.iter().find(|f| f.reply == "invoke").unwrap();
+        assert!(inv_frame.ok, "inv_frame={inv_frame:?}");
+        assert!(ph3_spool.join("image-0").is_file());
+
+        // 3. Tier-2 image families (`flux-3-klein`, `krea-2`, `moss-image`) Load -> Prepare -> Invoke.
+        let tier2_models: Vec<(&str, Box<dyn DitArchitecture>, &str)> = vec![
+            (
+                "flux3",
+                Box::new(flux_3_klein::Flux3KleinModel::distilled()),
+                "flux3-klein",
+            ),
+            ("krea2", Box::new(krea_2::Krea2Model::turbo()), "krea2"),
+            (
+                "moss",
+                Box::new(moss_image::MossImageModel::production()),
+                "moss-image",
+            ),
+        ];
+        for (name, arch, expected_family_json) in tier2_models {
+            let ck_dir = dir.path().join(format!("ck_{name}"));
+            let spool = dir.path().join(format!("spool_{name}"));
+            fs::create_dir_all(&ck_dir).unwrap();
+            fs::create_dir_all(&spool).unwrap();
+            fs::write(
+                ck_dir.join("model.cozytensors"),
+                build_synthetic_dit_header_cbor(arch.as_ref()),
+            )
+            .unwrap();
+            let req_id = format!("req-{name}");
+            let inv_cmd = match sample_invoke_command(&req_id, &spool) {
+                Command::Invoke(mut inv) => {
+                    inv.construction = name.into();
+                    inv.entrypoint = "generate".into();
+                    Command::Invoke(inv)
+                }
+                _ => unreachable!(),
+            };
+            let frames = round_trip_commands(
+                vec![
+                    Command::Hello,
+                    sample_start_command(),
+                    Command::Load(Box::new(Load {
+                        construction: name.into(),
+                        tensorfs: None,
+                        actor: String::new(),
+                        devices: "cuda:0".into(),
+                        sequence_parallel_degree: 1,
+                        models: vec![Binding {
+                            snapshot: ck_dir.display().to_string(),
+                            ..Default::default()
+                        }],
+                        attention_pin: String::new(),
+                    })),
+                    Command::PrepareRequest(PrepareRequest {
+                        request_id: req_id,
+                        construction: name.into(),
+                        entrypoint: "generate".into(),
+                        payload: Json(json!({
+                            "prompt": "ceramic lantern",
+                            "width": 64,
+                            "height": 64,
+                            "steps": 2
+                        })),
+                        attention_kernel: String::new(),
+                        bits: 8,
+                        input_metadata: BTreeMap::new(),
+                    }),
+                    inv_cmd,
+                ],
+                ServerConfig {
+                    cpu_smoke_mode: true,
+                    default_vram_bytes: 64 * 1024 * 1024 * 1024,
+                    ..ServerConfig::default()
+                },
+            );
+            let load_f = frames.iter().find(|f| f.reply == "load").unwrap();
+            assert!(load_f.ok, "{name} load failed: {load_f:?}");
+            assert_eq!(load_f.fields["family"], json!(expected_family_json));
+            let inv_f = frames.iter().find(|f| f.reply == "invoke").unwrap();
+            assert!(inv_f.ok, "{name} invoke failed: {inv_f:?}");
+            assert!(spool.join("image-0").is_file());
+        }
+
+        // 4. `relayvsr` Load -> PrepareRequest (and Invoke -> video-0 if ffmpeg available).
+        let rvsr_dir = dir.path().join("ck_relayvsr");
+        let rvsr_spool = dir.path().join("spool_relayvsr");
+        fs::create_dir_all(&rvsr_dir).unwrap();
+        fs::create_dir_all(&rvsr_spool).unwrap();
+        let rvsr_arch = relayvsr::RelayVsrModel::canonical();
+        fs::write(
+            rvsr_dir.join("model.cozytensors"),
+            build_synthetic_dit_header_cbor(&rvsr_arch),
+        )
+        .unwrap();
+        let frame_rgb = vec![100u8; 8 * 8 * 3];
+        let mut rvsr_cmds = vec![
+            Command::Hello,
+            sample_start_command(),
+            Command::Load(Box::new(Load {
+                construction: "rvsr".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    snapshot: rvsr_dir.display().to_string(),
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+            })),
+            Command::PrepareRequest(PrepareRequest {
+                request_id: "req-rvsr-smoke".into(),
+                construction: "rvsr".into(),
+                entrypoint: "upscale".into(),
+                payload: Json(json!({
+                    "video": {
+                        "width": 8,
+                        "height": 8,
+                        "fps": 24.0,
+                        "frames_rgb_base64": [
+                            crate::llm_client::encode_base64(&frame_rgb),
+                            crate::llm_client::encode_base64(&frame_rgb),
+                        ]
+                    },
+                    "resolution": "1080p",
+                    "window_size": 4
+                })),
+                attention_kernel: String::new(),
+                bits: 8,
+                input_metadata: BTreeMap::new(),
+            }),
+        ];
+        let run_rvsr_invoke = minimax_h3::mux::ffmpeg_available();
+        if run_rvsr_invoke {
+            let rvsr_inv = match sample_invoke_command("req-rvsr-smoke", &rvsr_spool) {
+                Command::Invoke(mut inv) => {
+                    inv.construction = "rvsr".into();
+                    inv.entrypoint = "upscale".into();
+                    Command::Invoke(inv)
+                }
+                _ => unreachable!(),
+            };
+            rvsr_cmds.push(rvsr_inv);
+        }
+        let rvsr_frames = round_trip_commands(
+            rvsr_cmds,
+            ServerConfig {
+                cpu_smoke_mode: true,
+                default_vram_bytes: 64 * 1024 * 1024 * 1024,
+                ..ServerConfig::default()
+            },
+        );
+        let rvsr_load = rvsr_frames.iter().find(|f| f.reply == "load").unwrap();
+        assert!(rvsr_load.ok, "relayvsr load failed: {rvsr_load:?}");
+        assert_eq!(rvsr_load.fields["family"], json!("relay-vsr"));
+        let rvsr_prep = rvsr_frames
+            .iter()
+            .find(|f| f.reply == "prepare_request")
+            .unwrap();
+        assert!(rvsr_prep.ok, "relayvsr prepare failed: {rvsr_prep:?}");
+        if run_rvsr_invoke {
+            let rvsr_inv = rvsr_frames.iter().find(|f| f.reply == "invoke").unwrap();
+            assert!(rvsr_inv.ok, "relayvsr invoke failed: {rvsr_inv:?}");
+            assert!(rvsr_spool.join("video-0").is_file());
+        }
     }
 }
