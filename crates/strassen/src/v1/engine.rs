@@ -1319,9 +1319,9 @@ impl CudaEngineInner {
     /// Abort an actively open capture segment (called strictly when `segment_open == true`)
     /// and release `cap_guard`.
     pub(crate) fn abort_capture_segment(&self, cap_guard: Option<varena::GlobalCaptureGuard>) {
-        if let Ok(rt) = self.runtime.lock() {
-            rt.abort_stream_capture();
-        }
+        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        rt.abort_stream_capture();
+        drop(rt);
         drop(cap_guard);
     }
 
@@ -1338,18 +1338,44 @@ impl CudaEngineInner {
 // ProcessGroup (Transparent 1x..8x Ulysses Sequence Parallelism)
 // ============================================================================
 
-/// NCCL multi-GPU state owned by [`ProcessGroup`].
-///
-/// Field declaration order enforces exact safe Rust teardown:
-/// 1. `world` drops FIRST so NCCL communicators revoke/destroy while `workspaces` (`DeviceBuf`s)
-///    and the CUDA primary context are still live (preventing peer GPU page faults / Xid errors).
-/// 2. `workspaces` (`DeviceBuf`s) drops SECOND (`cuMemFree` only after NCCL communicators close).
-/// 3. `engine` (retaining the CUDA primary context) drops LAST.
 #[cfg(feature = "cuda")]
-struct NcclGroupState {
-    world: Arc<NcclWorld>,
-    workspaces: Mutex<HashMap<(usize, usize, usize, usize), UlyssesRankWorkspace>>,
-    engine: Mutex<Option<Arc<Engine>>>,
+enum CliqueWorldHandle {
+    Owned(Box<NcclWorld>),
+    Shared(Arc<NcclWorld>),
+}
+
+#[cfg(feature = "cuda")]
+impl std::ops::Deref for CliqueWorldHandle {
+    type Target = NcclWorld;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(w) => w,
+            Self::Shared(w) => w,
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+type RankWorkspaceMap = HashMap<(usize, usize, usize, usize), UlyssesRankWorkspace>;
+
+/// Shared multi-GPU NCCL clique state owned jointly by ALL ranks' [`ProcessGroup`] handles.
+///
+/// Field declaration order enforces exact safe Rust teardown when the FINAL `Arc<NcclCliqueState>`
+/// drops (strictly after every rank thread has exited):
+/// 1. `world` drops FIRST — destroying/aborting EVERY rank's NCCL communicator while ALL ranks'
+///    `UlyssesRankWorkspace` `DeviceBuf`s and ALL ranks' CUDA primary contexts are still live
+///    (preventing peer GPU page faults / Xid errors when ranks drop in arbitrary order).
+/// 2. `workspaces` drops SECOND — freeing every rank's `DeviceBuf`s (`cuMemFree`) only after all
+///    NCCL communicators have closed.
+/// 3. `engines` drops LAST — releasing every rank's retained CUDA primary context only after all
+///    communicators and workspace device buffers have been freed.
+#[cfg(feature = "cuda")]
+struct NcclCliqueState {
+    world: CliqueWorldHandle,
+    workspaces: Vec<Mutex<RankWorkspaceMap>>,
+    engines: Vec<Mutex<Option<Arc<Engine>>>>,
 }
 
 /// Multi-GPU process group powering transparent 1×–8× Ulysses Sequence Parallelism inside
@@ -1358,7 +1384,7 @@ pub struct ProcessGroup {
     world_size: usize,
     rank: usize,
     #[cfg(feature = "cuda")]
-    nccl: Option<NcclGroupState>,
+    clique: Option<Arc<NcclCliqueState>>,
 }
 
 impl fmt::Debug for ProcessGroup {
@@ -1377,7 +1403,7 @@ impl ProcessGroup {
             world_size: 1,
             rank: 0,
             #[cfg(feature = "cuda")]
-            nccl: None,
+            clique: None,
         })
     }
 
@@ -1392,7 +1418,7 @@ impl ProcessGroup {
             world_size,
             rank,
             #[cfg(feature = "cuda")]
-            nccl: None,
+            clique: None,
         }))
     }
 
@@ -1425,10 +1451,24 @@ impl ProcessGroup {
         }
         #[cfg(feature = "cuda")]
         {
-            let world = Arc::new(NcclWorld::new(devices)?);
-            (0..devices.len())
-                .map(|rank| Self::nccl(Arc::clone(&world), rank))
-                .collect()
+            let world = NcclWorld::new(devices)?;
+            let world_size = world.world_size();
+            let clique = Arc::new(NcclCliqueState {
+                world: CliqueWorldHandle::Owned(Box::new(world)),
+                workspaces: (0..world_size)
+                    .map(|_| Mutex::new(HashMap::new()))
+                    .collect(),
+                engines: (0..world_size).map(|_| Mutex::new(None)).collect(),
+            });
+            Ok((0..world_size)
+                .map(|rank| {
+                    Arc::new(Self {
+                        world_size,
+                        rank,
+                        clique: Some(Arc::clone(&clique)),
+                    })
+                })
+                .collect())
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -1449,24 +1489,29 @@ impl ProcessGroup {
                 "ProcessGroup rank {rank} out of bounds for NcclWorld world_size {world_size}"
             )));
         }
+        let clique = Arc::new(NcclCliqueState {
+            world: CliqueWorldHandle::Shared(world),
+            workspaces: (0..world_size)
+                .map(|_| Mutex::new(HashMap::new()))
+                .collect(),
+            engines: (0..world_size).map(|_| Mutex::new(None)).collect(),
+        });
         Ok(Arc::new(Self {
             world_size,
             rank,
-            nccl: Some(NcclGroupState {
-                world,
-                workspaces: Mutex::new(HashMap::new()),
-                engine: Mutex::new(None),
-            }),
+            clique: Some(clique),
         }))
     }
 
     /// Revoke all NCCL communicators in this clique on cancellation (`ncclCommRevoke` + poll
-    /// `ncclCommGetAsyncError` + fallback `ncclCommAbort` on timeout) so peer GPUs never hit
-    /// page faults / Xid errors when aborting mid-All-to-All. No-op on single-GPU or CPU.
+    /// `ncclCommGetAsyncError` + local `ncclCommAbort` on this rank when needed) so peer GPUs
+    /// never hit page faults / Xid errors when aborting mid-All-to-All. No-op on single-GPU or CPU.
     pub fn revoke_on_cancel(&self, #[allow(unused_variables)] timeout: Duration) -> Result<()> {
         #[cfg(feature = "cuda")]
-        if let Some(ref nccl) = self.nccl {
-            return nccl.world.revoke_and_wait(timeout);
+        if let Some(ref clique) = self.clique {
+            return clique
+                .world
+                .revoke_and_wait_for_rank(Some(self.rank), timeout);
         }
         Ok(())
     }
@@ -1474,8 +1519,8 @@ impl ProcessGroup {
     /// Linked NCCL library version integer when backed by a live NCCL clique (`None` on single-GPU/CPU).
     pub fn nccl_version(&self) -> Option<i32> {
         #[cfg(feature = "cuda")]
-        if let Some(ref nccl) = self.nccl {
-            return Some(nccl.world.version());
+        if let Some(ref clique) = self.clique {
+            return Some(clique.world.version());
         }
         None
     }
@@ -1523,12 +1568,12 @@ impl ProcessGroup {
         scale: f32,
     ) -> Result<()> {
         let cuda = engine.cuda_inner()?;
-        let nccl = self.nccl.as_ref().ok_or_else(|| {
+        let clique = self.clique.as_ref().ok_or_else(|| {
             Error::Config(
                 "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
             )
         })?;
-        let comm = nccl.world.rank(self.rank)?;
+        let comm = clique.world.rank(self.rank)?;
         let key = (global_seq_len, num_heads, head_dim, 2usize);
         let rt = cuda.runtime.try_lock().map_err(|_| {
             Error::Schedule(
@@ -1536,10 +1581,14 @@ impl ProcessGroup {
                     .into(),
             )
         })?;
-        let mut ws_map = nccl.workspaces.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ws_map = clique.workspaces[self.rank]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let std::collections::hash_map::Entry::Vacant(e) = ws_map.entry(key) {
             {
-                let mut eng_slot = nccl.engine.lock().unwrap_or_else(|e| e.into_inner());
+                let mut eng_slot = clique.engines[self.rank]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if eng_slot.is_none() {
                     *eng_slot = Some(Arc::clone(engine));
                 }
@@ -1571,12 +1620,12 @@ impl ProcessGroup {
         send_bytes: usize,
     ) -> Result<()> {
         let cuda = engine.cuda_inner()?;
-        let nccl = self.nccl.as_ref().ok_or_else(|| {
+        let clique = self.clique.as_ref().ok_or_else(|| {
             Error::Config(
                 "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
             )
         })?;
-        let comm = nccl.world.rank(self.rank)?;
+        let comm = clique.world.rank(self.rank)?;
         comm.all_gather(
             send_va,
             recv_va,

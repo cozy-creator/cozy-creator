@@ -1813,6 +1813,7 @@ fn strassen_v1_boundary_lock_enforced_across_all_model_crates() {
     let forbidden = [
         "cuda_ffi",
         "nccl_ffi",
+        "kernels::abi",
         "DeviceBuf",
         "CuDevicePtr",
         "strassen::alloc",
@@ -1849,13 +1850,18 @@ fn strassen_v1_boundary_lock_enforced_across_all_model_crates() {
         let lib_text = std::fs::read_to_string(&lib_rs)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", lib_rs.display()));
         assert!(
-            lib_text.contains("#![forbid(unsafe_code)]"),
-            "{} MUST declare `#![forbid(unsafe_code)]`",
+            lib_text.lines().any(|l| l.trim() == "#![forbid(unsafe_code)]"),
+            "{} MUST declare a top-level `#![forbid(unsafe_code)]` crate attribute",
             lib_rs.display()
         );
 
         let mut rs_files = Vec::new();
-        walk_rs(&src_dir, &mut rs_files);
+        for subdir in ["src", "tests", "benches"] {
+            let dir = crate_dir.join(subdir);
+            if dir.is_dir() {
+                walk_rs(&dir, &mut rs_files);
+            }
+        }
         for file in rs_files {
             checked_files += 1;
             let is_bin = file.components().any(|c| c.as_os_str() == "bin");

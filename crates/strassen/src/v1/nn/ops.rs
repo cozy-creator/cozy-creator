@@ -278,6 +278,9 @@ pub fn affine_modulate(
     let (scale_rows, rows_per_scale) =
         resolve_rows_per_mod("nn::affine_modulate(scale)", rows, cols, scale)?;
     let out = ctx.alloc_like(&x_c)?;
+    if rows == 0 || cols == 0 {
+        return Ok(out);
+    }
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -291,8 +294,13 @@ pub fn affine_modulate(
         copy_into(ctx, &x_c, &mut out_mut)?;
         gate_residual_in_place(ctx, &mut out_mut, &x_c, Some(scale))?;
         let sh_c = contiguous(ctx, shift)?;
-        if shift_rows == rows && sh_c.shape() == out_mut.shape() {
-            add_in_place(ctx, &mut out_mut, &sh_c)?;
+        if shift_rows == rows {
+            let sh_view = if sh_c.shape() == out_mut.shape() {
+                sh_c
+            } else {
+                sh_c.view(out_mut.dim_vec())?
+            };
+            add_in_place(ctx, &mut out_mut, &sh_view)?;
         } else {
             let cuda = ctx.engine().cuda_inner()?;
             let out_va = cuda.resolve_va(&out_mut)?;

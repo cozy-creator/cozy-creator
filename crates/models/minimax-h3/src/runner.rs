@@ -487,6 +487,7 @@ impl MinimaxH3Block {
                     let v_u = ub.v.clone();
                     let out_u = ub.out.clone();
                     s_attn.no_graph(move |ec| {
+                        let live_step = ec.step_index().saturating_sub(1) as usize;
                         let mut dst = out_u.clone();
                         ec.scope(|sc| {
                             let res = attn_mod.forward(
@@ -496,7 +497,7 @@ impl MinimaxH3Block {
                                 &v_u,
                                 AttnSpec::new()
                                     .with_layer(idx)
-                                    .with_step(step_idx)
+                                    .with_step(live_step)
                                     .with_total_steps(total_steps)
                                     .with_global_seq(global_seq_len)
                                     .with_ulysses(UlyssesMode::Auto),
@@ -1481,9 +1482,29 @@ pub fn run_cuda_benchmark(
                     }
                     let pg_rank = Arc::clone(pg);
                     scope.spawn(move || {
-                        let res = run_cuda_benchmark(&rank_cfg, Some(Arc::clone(&pg_rank)));
-                        if res.is_err() {
-                            let _ = pg_rank.revoke_on_cancel(std::time::Duration::from_secs(5));
+                        struct RevokeOnUnwind {
+                            pg: Arc<ProcessGroup>,
+                            armed: bool,
+                        }
+                        impl Drop for RevokeOnUnwind {
+                            fn drop(&mut self) {
+                                if self.armed {
+                                    let _ = self
+                                        .pg
+                                        .revoke_on_cancel(std::time::Duration::from_secs(5));
+                                }
+                            }
+                        }
+
+                        // RAII guard ensures BOTH `Err` returns AND panics revoke the NCCL clique
+                        // cleanly so peer rank threads never deadlock.
+                        let mut guard = RevokeOnUnwind {
+                            pg: Arc::clone(&pg_rank),
+                            armed: true,
+                        };
+                        let res = run_cuda_benchmark(&rank_cfg, Some(pg_rank));
+                        if res.is_ok() {
+                            guard.armed = false;
                         }
                         res
                     })

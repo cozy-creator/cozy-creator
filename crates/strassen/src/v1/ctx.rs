@@ -564,6 +564,14 @@ impl StepCtx {
         step
     }
 
+    /// Current 1-based step index incremented by [`Self::begin_step`] (`0` before the first step).
+    pub fn step_index(&self) -> u64 {
+        self.telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .step_index
+    }
+
     /// Allocate a 256B-aligned temporary tensor from the deterministic bump scratch arena.
     pub fn alloc(&self, shape: impl IntoShape, dtype: DType) -> Result<Tensor> {
         let shape = shape.into_shape()?;
@@ -634,11 +642,20 @@ impl StepCtx {
     /// capture region (e.g., for multi-GPU NCCL Ulysses All-to-All, dynamic host transfers, or
     /// Sol sparse-attention planning):
     /// - On outermost `0 -> 1` entry during capture: finishes & launches the open CUDA graph
-    ///   segment, clears `is_capturing()`, unfreezes `ScratchArena`, drops `varena::GlobalCaptureGuard`,
-    ///   and records `f` as a replayable `GraphSegment::Eager` thunk (never holding `cuda.runtime`!).
+    ///   segment, clears `is_capturing()`, drops `varena::GlobalCaptureGuard`, and records `f` as a
+    ///   replayable `GraphSegment::Eager` thunk (never holding `cuda.runtime`!).
+    /// - Keeps `ScratchArena` **frozen** across `no_graph` and during segmented replay so eager
+    ///   allocations can NEVER reallocate/free the scratch slab whose device VA is already baked
+    ///   into earlier graph segments (`from_host_*`, `to_host_*`, `alloc_persistent`, and NCCL are
+    ///   gated on `is_capturing()`, not `scratch.is_frozen()`, and Step 0 Warmup already sized the
+    ///   scratch slab).
+    /// - **Closure lifetime invariant:** Tensors captured by `f` across `StepGraph` replays MUST be
+    ///   persistent (`ctx.alloc_persistent`) or host-backed — never scratch tensors from an
+    ///   enclosing scope whose epoch expires before Step 2+ replay. Any temporary scratch allocated
+    ///   inside `f` must be wrapped in `c.scope(...)`.
     /// - Supports nested `no_graph` calls cleanly (`no_graph_depth`).
-    /// - On outermost `1 -> 0` exit when `f` returns `Ok(())`: re-freezes `ScratchArena`, restores
-    ///   `is_capturing() == true`, and begins the next CUDA graph segment.
+    /// - On outermost `1 -> 0` exit when `f` returns `Ok(())`: restores `is_capturing() == true`
+    ///   and begins the next CUDA graph segment.
     /// - On error or panic inside `f`: never calls `cuStreamEndCapture` on an uncaptured stream
     ///   and leaves the owning `StepGraph` slot cleanly in `GraphState::WarmedUp`.
     pub fn no_graph<F>(&mut self, f: F) -> Result<()>
@@ -661,7 +678,8 @@ impl StepCtx {
         };
 
         // Outermost 0 -> 1 transition during an active StepGraph capture: close & launch the open
-        // graph segment, release capture guards, and record `thunk` on the replay tape.
+        // graph segment, release capture guards (while keeping `ScratchArena` frozen so Segment 0's
+        // baked scratch VA can never be freed/moved!), and record `thunk` on the replay tape.
         let mut broke_capture = false;
         if prev_depth == 0 {
             let mut cap_slot = self
@@ -676,24 +694,30 @@ impl StepCtx {
                     #[cfg(feature = "cuda")]
                     if self.engine.is_cuda() {
                         let cuda = self.engine.cuda_inner()?;
-                        let slot =
-                            cuda.graph_slot_for((st.block_id, st.phase_id, st.next_seg_idx))?;
+                        let slot = st.current_slot.take().ok_or_else(|| {
+                            st.failed = true;
+                            Error::Schedule(
+                                "StepGraph internal error: missing active CUDA slot for open segment"
+                                    .into(),
+                            )
+                        })?;
                         let guard = st.varena_guard.take();
                         let end_res = cuda.end_and_launch_capture_segment(slot, guard);
                         if let Err(err) = end_res {
                             self.capturing.store(false, Ordering::Release);
-                            self.scratch.unfreeze();
                             st.failed = true;
                             return Err(err);
                         }
                         st.segments.push(GraphSegment::Graph(Some(slot)));
                         st.segment_cursors.push(cursor_now);
                     } else {
+                        st.current_slot = None;
                         st.segments.push(GraphSegment::Graph(None));
                         st.segment_cursors.push(cursor_now);
                     }
                     #[cfg(not(feature = "cuda"))]
                     {
+                        st.current_slot = None;
                         st.segments.push(GraphSegment::Graph(None));
                         st.segment_cursors.push(cursor_now);
                     }
@@ -707,14 +731,13 @@ impl StepCtx {
                 st.segments.push(GraphSegment::Eager(Arc::clone(&thunk)));
                 st.segment_cursors.push(cursor_now);
                 self.capturing.store(false, Ordering::Release);
-                self.scratch.unfreeze();
             }
         }
         if broke_capture {
             self.record_timeline_event("graph_break_enter", None);
         }
 
-        // Execute user eager thunk with ZERO capture/runtime locks held!
+        // Execute user eager thunk with ZERO capture/runtime locks held (ScratchArena stays frozen!).
         let res = thunk(self);
         drop(depth_guard);
 
@@ -729,16 +752,17 @@ impl StepCtx {
                     st.failed = true;
                     return res;
                 }
+                if st.failed {
+                    return res;
+                }
                 // Outermost 1 -> 0 transition on Ok: re-enter capture for the next segment!
                 self.capturing.store(true, Ordering::Release);
-                self.scratch.freeze();
                 #[cfg(feature = "cuda")]
                 if self.engine.is_cuda() {
                     let cuda = match self.engine.cuda_inner() {
                         Ok(c) => c,
                         Err(err) => {
                             self.capturing.store(false, Ordering::Release);
-                            self.scratch.unfreeze();
                             st.failed = true;
                             return Err(err);
                         }
@@ -748,7 +772,6 @@ impl StepCtx {
                             Ok(s) => s,
                             Err(err) => {
                                 self.capturing.store(false, Ordering::Release);
-                                self.scratch.unfreeze();
                                 st.failed = true;
                                 return Err(err);
                             }
@@ -756,20 +779,22 @@ impl StepCtx {
                     match cuda.begin_capture_segment(next_slot) {
                         Ok(guard) => {
                             st.varena_guard = guard;
+                            st.current_slot = Some(next_slot);
                             st.segment_open = true;
                         }
                         Err(err) => {
                             self.capturing.store(false, Ordering::Release);
-                            self.scratch.unfreeze();
                             st.failed = true;
                             return Err(err);
                         }
                     }
                 } else {
+                    st.current_slot = None;
                     st.segment_open = true;
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
+                    st.current_slot = None;
                     st.segment_open = true;
                 }
             }
