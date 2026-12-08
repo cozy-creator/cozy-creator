@@ -193,6 +193,24 @@ mod tests {
         assert_eq!(t1024.lengths, vec![256; 5]);
         assert_eq!(t1024.overlaps, vec![64, 64, 64, 64]);
         assert_eq!(t1024.starts.last().unwrap() + t1024.lengths.last().unwrap(), 1024);
+
+        // Negative tests: non-multiple-of-16 lengths (< 256 and > 256) and misaligned tile/overlap.
+        assert!(matches!(
+            split_tiles(250, SPATIAL_RATIO),
+            Err(crate::MinimaxH3Error::Geometry(_))
+        ));
+        assert!(matches!(
+            split_tiles(260, SPATIAL_RATIO),
+            Err(crate::MinimaxH3Error::Geometry(_))
+        ));
+        assert!(matches!(
+            split_tiles_with(320, 250, 64, SPATIAL_RATIO),
+            Err(crate::MinimaxH3Error::Geometry(_))
+        ));
+        assert!(matches!(
+            split_tiles_with(320, 256, 60, SPATIAL_RATIO),
+            Err(crate::MinimaxH3Error::Geometry(_))
+        ));
     }
 
     #[test]
@@ -332,6 +350,16 @@ mod tests {
         // Verify exact 1/4/4/4/4 VAE phase pattern across 10 latent indices.
         let spans: Vec<usize> = (0..10).map(|i| p37.latent_frame_span(i)).collect();
         assert_eq!(spans, vec![1, 4, 4, 4, 4, 1, 4, 4, 4, 4]);
+
+        // Negative test: token_drop >= tokens_chunk_size must fail loudly.
+        assert!(matches!(
+            TemporalDecodePlan::with_params(12, 17, 4, 5),
+            Err(crate::MinimaxH3Error::Geometry(_))
+        ));
+        assert!(matches!(
+            TemporalDecodePlan::with_params(12, 17, 4, 7),
+            Err(crate::MinimaxH3Error::Geometry(_))
+        ));
     }
 
     // ------------------------------------------------------------------------
@@ -350,26 +378,38 @@ mod tests {
             assert!((a - b).abs() < 1e-5, "latent round-trip mismatch: {a} vs {b}");
         }
 
-        // ImageNet RGB8 normalize <-> denormalize round-trip (note truncation vs rounding <= 1 LSB).
-        let rgb8: Vec<u8> = (0..2 * 4 * 4 * 3).map(|i| ((i * 37) % 256) as u8).collect();
-        let norm = normalize_rgb8_frames_to_ncthw(&rgb8, 2, 4, 4).unwrap();
-        let back = denormalize_ncthw_to_rgb8_frames(&norm, 2, 4, 4).unwrap();
-        for (&a, &b) in rgb8.iter().zip(back.iter()) {
-            assert!(
-                a.abs_diff(b) <= 1,
-                "RGB8 round-trip diff > 1: {a} vs {b}"
-            );
-        }
+        // ImageNet RGB8 normalize <-> denormalize exact 0-LSB round-trip across all 0..=255 bytes.
+        let rgb8: Vec<u8> = (0..(256 * 3)).map(|i| (i % 256) as u8).collect();
+        let norm = normalize_rgb8_frames_to_ncthw(&rgb8, 1, 16, 16).unwrap();
+        let back = denormalize_ncthw_to_rgb8_frames(&norm, 1, 16, 16).unwrap();
+        assert_eq!(back, rgb8, "RGB8 normalize/denormalize must round-trip with 0-LSB error");
 
-        // FP16 round-trip exact cases: 0.0, -0.0, 1.0, -1.5, pi quantization, subnormal, overflow.
-        assert_eq!(round_trip_f16_f32(0.0), 0.0);
-        assert_eq!(round_trip_f16_f32(1.0), 1.0);
+        // FP16 round-trip & IEEE-754 binary16 RNE subnormal / boundary bit-exact tests.
+        assert_eq!(f32_to_f16_bits(0.0), 0x0000);
+        assert_eq!(f32_to_f16_bits(-0.0), 0x8000);
+        assert_eq!(f16_bits_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(f32_to_f16_bits(1.0), 0x3C00);
         assert_eq!(round_trip_f16_f32(-1.5), -1.5);
         assert!((round_trip_f16_f32(std::f32::consts::PI) - 3.140_625).abs() < 1e-6);
+
+        let two_m25 = 2.0f32.powi(-25);
+        assert_eq!(f32_to_f16_bits(two_m25), 0x0000); // exact tie -> even 0
+        assert_eq!(f32_to_f16_bits(-two_m25), 0x8000); // exact tie -> even -0
+        assert_eq!(f32_to_f16_bits(1.5 * two_m25), 0x0001); // > 2^-25 -> smallest +subnormal
+        assert_eq!(f32_to_f16_bits(-1.5 * two_m25), 0x8001); // < -2^-25 -> smallest -subnormal
+        assert_eq!(f16_bits_to_f32(0x0001), 2.0f32.powi(-24));
+        assert_eq!(f16_bits_to_f32(0x8001), -2.0f32.powi(-24));
+
+        assert_eq!(f32_to_f16_bits(65_504.0), 0x7BFF); // max finite binary16
+        assert_eq!(f32_to_f16_bits(65_520.0), 0x7C00); // RNE tie-to-even overflows to +Inf
+        assert!(round_trip_f16_f32(65_520.0).is_infinite());
         assert!(round_trip_f16_f32(100_000.0).is_infinite());
         assert_eq!(round_trip_f16_f32(1e-9), 0.0);
-        let sub = round_trip_f16_f32(6.0e-8);
-        assert!(sub > 0.0 && sub < 1e-6);
+
+        let nan_bits = f32_to_f16_bits(f32::NAN);
+        assert_eq!(nan_bits & 0x7C00, 0x7C00);
+        assert_ne!(nan_bits & 0x03FF, 0);
+        assert!(f16_bits_to_f32(nan_bits).is_nan());
 
         // Deterministic posterior sampling with seed=42 and logvar clamping to [-30, 20].
         let moments = vec![
@@ -648,19 +688,23 @@ mod tests {
             .collect();
         let z = ctx.from_host_f32(&lat_data, [1, 4, 12, 4, 4]).unwrap();
 
+        let cursor_before = ctx.scratch().cursor();
         let mut chunk_lengths = Vec::new();
         let total = dec
-            .decode_video_streaming(&mut ctx, &z, false, |_c, chunk| {
+            .decode_video_streaming(&mut ctx, &z, false, |c, chunk| {
                 assert_eq!(chunk.dim(0)?, 1);
                 assert_eq!(chunk.dim(1)?, 3);
                 assert_eq!(chunk.dim(3)?, 8);
                 assert_eq!(chunk.dim(4)?, 8);
+                // Per-window scratch scope must rewind cleanly before emitting each chunk!
+                assert_eq!(c.scratch().cursor(), cursor_before);
                 chunk_lengths.push(chunk.dim(2)?);
                 Ok(())
             })
             .unwrap();
         assert_eq!(total, 39);
         assert_eq!(chunk_lengths, vec![17, 17, 5]);
+        assert_eq!(ctx.scratch().cursor(), cursor_before);
 
         let full = dec.decode_video(&mut ctx, &z, false).unwrap();
         assert_eq!(full.shape(), &[1, 3, 39, 8, 8]);

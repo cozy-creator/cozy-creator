@@ -226,12 +226,22 @@ pub fn split_tiles_with(
             "split_tiles min_overlap ({min_overlap}) must be strictly less than tile_size ({tile_size})"
         )));
     }
+    if !length.is_multiple_of(align) {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "split_tiles length ({length}) must be a multiple of align ({align})"
+        )));
+    }
     if tile_size >= length {
         return Ok(TilePlan {
             starts: vec![0],
             lengths: vec![length],
             overlaps: Vec::new(),
         });
+    }
+    if !tile_size.is_multiple_of(align) || !min_overlap.is_multiple_of(align) {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "split_tiles tile_size ({tile_size}) and min_overlap ({min_overlap}) must be multiples of align ({align}) when length ({length}) > tile_size"
+        )));
     }
 
     let mut num_tiles = length.div_ceil(tile_size);
@@ -502,6 +512,11 @@ impl TemporalDecodePlan {
 
         let frame_pre_padding = (temporal_ratio - (clip_length % temporal_ratio)) % temporal_ratio;
         let tokens_chunk_size = clip_length.div_ceil(temporal_ratio);
+        if token_drop >= tokens_chunk_size {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "TemporalDecodePlan token_drop ({token_drop}) must be strictly less than tokens_chunk_size ({tokens_chunk_size})"
+            )));
+        }
         let token_overlap =
             (tokens_chunk_size - (token_drop % tokens_chunk_size)) % tokens_chunk_size;
         let frame_overlap = (token_overlap * temporal_ratio).saturating_sub(frame_pre_padding);
@@ -792,7 +807,7 @@ pub fn normalize_rgb8_frames_to_ncthw(
 
 /// Convert ImageNet-normalized FP32 `[1, 3, T, H, W]` (or `[3, T, H, W]`) values back to
 /// interleaved `RGB8` (`[T, H, W, 3]`):
-/// `((val * PIXEL_STD[c] + PIXEL_MEAN[c]).clamp(0, 1) * 255.0).clamp(0, 255) as u8`.
+/// `((val * PIXEL_STD[c] + PIXEL_MEAN[c]).clamp(0, 1) * 255.0).round().clamp(0, 255) as u8`.
 pub fn denormalize_ncthw_to_rgb8_frames(
     ncthw: &[f32],
     frames: usize,
@@ -823,7 +838,7 @@ pub fn denormalize_ncthw_to_rgb8_frames(
                 for c in 0..3 {
                     let unnorm = (ncthw[c * thw + src_spatial] * PIXEL_STD[c] + PIXEL_MEAN[c])
                         .clamp(0.0, 1.0);
-                    out[dst + c] = (unnorm * 255.0).clamp(0.0, 255.0) as u8;
+                    out[dst + c] = (unnorm * 255.0).round().clamp(0.0, 255.0) as u8;
                 }
             }
         }
@@ -851,8 +866,8 @@ pub fn f32_to_f16_bits(val: f32) -> u16 {
     if unbiased > 15 {
         return sign | 0x7C00; // Overflow -> Inf
     }
-    if unbiased < -24 {
-        return sign; // Underflow -> signed zero
+    if unbiased < -25 {
+        return sign; // Strictly below half the smallest subnormal (2^-25) -> signed zero
     }
     if unbiased < -14 {
         // Subnormal binary16.

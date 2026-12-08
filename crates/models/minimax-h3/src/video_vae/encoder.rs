@@ -7,7 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 use strassen::v1::ctx::StepCtx;
-use strassen::v1::nn::{Conv3d, Conv3dConfig, GroupNorm, add_in_place, cat, causal_pad3d};
+use strassen::v1::nn::{
+    Conv3d, Conv3dConfig, GroupNorm, add_in_place, cat, causal_pad3d, copy_into,
+};
 use strassen::v1::tensor::Tensor;
 use strassen::v1::weights::{PinnedModule, WeightLoader};
 
@@ -246,16 +248,27 @@ impl H3ResnetBlock3d {
     }
 
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let h = self.norm1.forward_time_isolated(ctx, x, true)?;
-        let h = self.conv1.forward(ctx, &h)?;
-        let h = self.norm2.forward_time_isolated(ctx, &h, true)?;
-        let mut h = self.conv2.forward(ctx, &h)?;
-        let residual = match &self.conv_shortcut {
-            Some(sc) => sc.forward(ctx, x)?,
-            None => x.clone(),
-        };
-        add_in_place(ctx, &mut h, &residual)?;
-        Ok(h)
+        let (b, t, h_dim, w_dim) = (x.dim(0)?, x.dim(2)?, x.dim(3)?, x.dim(4)?);
+        let out_ch = self.conv2.conv.config.out_channels;
+        let out = ctx.scoped_out([b, out_ch, t, h_dim, w_dim], x.dtype(), |s, out| {
+            let h = self.norm1.forward_time_isolated(s, x, true)?;
+            let h = self
+                .conv1
+                .forward(s, &h)
+                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+            let h = self.norm2.forward_time_isolated(s, &h, true)?;
+            let mut h = self
+                .conv2
+                .forward(s, &h)
+                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+            let residual = match &self.conv_shortcut {
+                Some(sc) => sc.forward(s, x)?,
+                None => x.clone(),
+            };
+            add_in_place(s, &mut h, &residual)?;
+            copy_into(s, &h, out)
+        })?;
+        Ok(out)
     }
 }
 

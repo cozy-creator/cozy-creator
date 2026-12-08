@@ -644,7 +644,7 @@ impl H3ViTDecoder {
                 let reg_list = p.register_tokens.lookup(s, 0)?;
                 let mut suffix_parts: Vec<Tensor> = Vec::with_capacity(num_suffix);
                 for r in reg_list {
-                    let r_cast = to_dtype(s, &r, act_dtype)?;
+                    let r_cast = cast_dtype_cuda_safe(s, &r, act_dtype)?;
                     suffix_parts.push(r_cast.view([1, 1, dim])?);
                 }
                 let cls_zeros = upload_tensor_matching_dtype(
@@ -829,46 +829,56 @@ impl H3ViTDecoder {
         let num_sub = usize::from(plan.token_drop > 0) + 1;
 
         for win in &plan.windows {
-            let z_win = z_padded
-                .narrow(2, win.latent_start, win.latent_len())?
-                .contiguous(ctx)?;
-            let clip = self.decode_clip(ctx, &z_win, use_tiling)?;
-            let clip_t = clip.dim(2)?;
-            for j in 0..num_sub {
-                let frame_start = j * plan.chunk_num_frames;
-                let frame_end = (frame_start + plan.chunk_num_frames).min(clip_t);
-                let raw_len = frame_end.saturating_sub(frame_start);
-                if raw_len <= plan.frame_pre_padding {
-                    continue;
-                }
-                let trimmed = clip
-                    .narrow(
-                        2,
-                        frame_start + plan.frame_pre_padding,
-                        raw_len - plan.frame_pre_padding,
-                    )?
+            let mut ready_chunks: Vec<Tensor> = Vec::new();
+            {
+                let _win_scope = ctx.scratch().enter_scope();
+                let z_win = z_padded
+                    .narrow(2, win.latent_start, win.latent_len())?
                     .contiguous(ctx)?;
-                if j == 0 {
-                    let piece = match overlap.take() {
-                        Some(prev) => blend_tensors(ctx, &prev, &trimmed, plan.frame_overlap, -3)?,
-                        None => trimmed,
-                    };
-                    held_frames += piece.dim(2)?;
-                    held.push_back(piece);
-                    while let Some(front) = held.front() {
-                        let front_t = front.dim(2)?;
-                        if held_frames - front_t >= plan.pad_frames {
-                            let ready = held.pop_front().unwrap();
-                            held_frames -= front_t;
-                            emitted_frames += front_t;
-                            on_chunk(ctx, ready)?;
-                        } else {
-                            break;
-                        }
+                let clip = self.decode_clip(ctx, &z_win, use_tiling)?;
+                let clip_t = clip.dim(2)?;
+                for j in 0..num_sub {
+                    let frame_start = j * plan.chunk_num_frames;
+                    let frame_end = (frame_start + plan.chunk_num_frames).min(clip_t);
+                    let raw_len = frame_end.saturating_sub(frame_start);
+                    if raw_len <= plan.frame_pre_padding {
+                        continue;
                     }
-                } else {
-                    overlap = Some(trimmed);
+                    let trimmed = clip
+                        .narrow(
+                            2,
+                            frame_start + plan.frame_pre_padding,
+                            raw_len - plan.frame_pre_padding,
+                        )?
+                        .contiguous(ctx)?;
+                    if j == 0 {
+                        let piece = match overlap.take() {
+                            Some(prev) => {
+                                blend_tensors(ctx, &prev, &trimmed, plan.frame_overlap, -3)?
+                            }
+                            None => trimmed,
+                        };
+                        let piece_p = persist_tensor(ctx, &piece)?;
+                        held_frames += piece_p.dim(2)?;
+                        held.push_back(piece_p);
+                        while let Some(front) = held.front() {
+                            let front_t = front.dim(2)?;
+                            if held_frames - front_t >= plan.pad_frames {
+                                let ready = held.pop_front().unwrap();
+                                held_frames -= front_t;
+                                emitted_frames += front_t;
+                                ready_chunks.push(ready);
+                            } else {
+                                break;
+                            }
+                        }
+                    } else {
+                        overlap = Some(persist_tensor(ctx, &trimmed)?);
+                    }
                 }
+            }
+            for ready in ready_chunks {
+                on_chunk(ctx, ready)?;
             }
         }
 
@@ -993,8 +1003,39 @@ impl H3ViTDecoder {
     }
 }
 
+/// Materialize `src` into a persistent tensor so it safely outlives a window scratch scope.
+fn persist_tensor(ctx: &StepCtx, src: &Tensor) -> Result<Tensor> {
+    let src_c = src.contiguous(ctx)?;
+    let mut dst = ctx.alloc_persistent(src_c.dim_vec(), src_c.dtype())?;
+    copy_into(ctx, &src_c, &mut dst)?;
+    Ok(dst)
+}
+
+/// Cast `x` to `target` dtype on both CPU (native `to_dtype`) and CUDA (host round-trip
+/// fallback until a native CUDA dtype cast kernel is exported in `strassen::v1::nn::ops`).
+fn cast_dtype_cuda_safe(
+    ctx: &StepCtx,
+    x: &Tensor,
+    target: DType,
+) -> strassen::Result<Tensor> {
+    if x.dtype() == target {
+        return x.contiguous(ctx);
+    }
+    if ctx.engine().is_cuda() {
+        let vals = ctx.to_host_f32(&x.contiguous(ctx)?)?;
+        return match target {
+            DType::F32 => ctx.from_host_f32(&vals, x.shape()),
+            DType::Bf16 => ctx.from_host_f32_as_bf16(&vals, x.shape()),
+            other => Err(strassen::Error::Unsupported(format!(
+                "unsupported VAE cast target dtype {other}; expected f32 or bf16"
+            ))),
+        };
+    }
+    to_dtype(ctx, x, target)
+}
+
 /// Apply FP32 `RMSNorm` cleanly (zero-cost when `act_dtype == F32`; upcasts to `F32` and
-/// casts back to `act_dtype` on CPU when `act_dtype == Bf16`).
+/// casts back to `act_dtype` on both CPU and CUDA when `act_dtype != F32`).
 fn rms_norm_fp32_preserve_dtype(
     ctx: &StepCtx,
     norm: &RMSNorm,
@@ -1004,9 +1045,9 @@ fn rms_norm_fp32_preserve_dtype(
     if act_dtype == DType::F32 {
         return norm.forward(ctx, x);
     }
-    let x_f32 = to_dtype(ctx, x, DType::F32)?;
+    let x_f32 = cast_dtype_cuda_safe(ctx, x, DType::F32)?;
     let y_f32 = norm.forward(ctx, &x_f32)?;
-    to_dtype(ctx, &y_f32, act_dtype)
+    cast_dtype_cuda_safe(ctx, &y_f32, act_dtype)
 }
 
 /// Apply `LayerNorm` cleanly with FP32 precision preservation.
