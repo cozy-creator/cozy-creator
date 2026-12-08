@@ -1019,9 +1019,12 @@ impl RopeTable {
 
 fn validate_rope_inner_strides(name: &str, t: &Tensor, head_dim: usize) -> Result<()> {
     let strides = t.strides();
-    if strides[3] != 1 || (t.shape()[2] > 1 && strides[2] != head_dim) {
+    if strides[3] != 1
+        || (t.shape()[2] > 1 && strides[2] != head_dim)
+        || (t.shape()[0] > 1 && strides[0] != t.shape()[1] * strides[1])
+    {
         return Err(Error::Config(format!(
-            "RopeTable {name} requires packed [H, D] inner strides (got shape={:?}, strides={:?}); call contiguous(ctx) first",
+            "RopeTable {name} requires packed [H, D] inner strides and contiguous batch stride (got shape={:?}, strides={:?}); call contiguous(ctx) first",
             t.shape(),
             strides
         )));

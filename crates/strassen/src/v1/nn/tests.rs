@@ -1574,4 +1574,35 @@ fn conv1d_f32_replicate_dilated_and_conv_transpose1d_f32_adjoint_parity() {
         1e-6,
         "Conv1d PadMode1d::Reflect",
     );
+
+    // Negative test: Conv1d l_in == 0 MUST fail cleanly instead of underflowing `(l_in - 1)`
+    assert!(lpf.output_len(0).is_err());
+    let empty_1d = ctx.alloc([1, 2, 0], DType::F32).unwrap();
+    assert!(lpf.forward(&ctx, &empty_1d).is_err());
+    assert!(refl.output_len(0).is_err());
+}
+
+#[test]
+fn rope_rejects_batched_non_contiguous_sequence_narrow() {
+    let ctx = StepCtx::new(128 * 1024);
+    ctx.begin_step();
+
+    // [B=2, S=6, H=2, D=8], then narrow along S to [2, 4, 2, 8] ->
+    // strides = [96, 16, 8, 1], so strides[0] (96) != shape[1] * strides[1] (4 * 16 = 64).
+    let q_full = ctx.from_host_f32(&vec![1.0f32; 2 * 6 * 2 * 8], [2, 6, 2, 8]).unwrap();
+    let k_full = ctx.from_host_f32(&vec![1.0f32; 2 * 6 * 2 * 8], [2, 6, 2, 8]).unwrap();
+    let mut q_narrow = q_full.narrow(1, 0, 4).unwrap();
+    let mut k_narrow = k_full.narrow(1, 0, 4).unwrap();
+    let rope = nn::RopeTable::from_1d(&ctx, 4, 8, 100.0, nn::RopeLayout::Interleaved).unwrap();
+
+    assert!(
+        rope.apply_qk_in_place(&ctx, &mut q_narrow, &mut k_narrow, None, None)
+            .is_err(),
+        "batched sequence-narrowed tensor must be rejected by validate_rope_inner_strides"
+    );
+    assert!(
+        rope.apply_qk_with_suffix_in_place(&ctx, &mut q_narrow, Some(&mut k_narrow), 1)
+            .is_err(),
+        "batched sequence-narrowed tensor must be rejected by apply_qk_with_suffix_in_place"
+    );
 }

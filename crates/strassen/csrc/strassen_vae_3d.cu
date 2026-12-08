@@ -148,61 +148,62 @@ __global__ void causal_pad3d_kernel(
 
 template <int kWarpsPerBlock>
 __global__ void rmsnorm_fp32_warp_kernel(
-    const float* __restrict__ x,
+    const float* x,
     const float* __restrict__ weight,
-    float* __restrict__ out,
+    float* out,
     int64_t rows,
     int dim,
     float eps) {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
-    const int64_t row = static_cast<int64_t>(blockIdx.x) * kWarpsPerBlock + warp;
-    if (row >= rows) {
-        return;
-    }
-    const float* row_in = x + row * static_cast<int64_t>(dim);
-    float* row_out = out + row * static_cast<int64_t>(dim);
+    const int64_t row_stride = static_cast<int64_t>(gridDim.x) * kWarpsPerBlock;
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * kWarpsPerBlock + warp;
+         row < rows;
+         row += row_stride) {
+        const float* row_in = x + row * static_cast<int64_t>(dim);
+        float* row_out = out + row * static_cast<int64_t>(dim);
 
-    float sum_sq = 0.0f;
-    for (int c = lane; c < dim; c += kWarpSize) {
-        const float v = row_in[c];
-        sum_sq = fmaf(v, v, sum_sq);
-    }
-    sum_sq = warp_reduce_sum(sum_sq);
-    const float inv_rms = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
+        float sum_sq = 0.0f;
+        for (int c = lane; c < dim; c += kWarpSize) {
+            const float v = row_in[c];
+            sum_sq = fmaf(v, v, sum_sq);
+        }
+        sum_sq = warp_reduce_sum(sum_sq);
+        const float inv_rms = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
 
-    for (int c = lane; c < dim; c += kWarpSize) {
-        const float w = weight != nullptr ? weight[c] : 1.0f;
-        row_out[c] = row_in[c] * inv_rms * w;
+        for (int c = lane; c < dim; c += kWarpSize) {
+            const float w = weight != nullptr ? weight[c] : 1.0f;
+            row_out[c] = row_in[c] * inv_rms * w;
+        }
     }
 }
 
 __global__ void rmsnorm_fp32_block_kernel(
-    const float* __restrict__ x,
+    const float* x,
     const float* __restrict__ weight,
-    float* __restrict__ out,
+    float* out,
     int64_t rows,
     int dim,
     float eps) {
     __shared__ float smem[32];
-    const int64_t row = static_cast<int64_t>(blockIdx.x);
-    if (row >= rows) {
-        return;
-    }
-    const float* row_in = x + row * static_cast<int64_t>(dim);
-    float* row_out = out + row * static_cast<int64_t>(dim);
+    for (int64_t row = static_cast<int64_t>(blockIdx.x);
+         row < rows;
+         row += static_cast<int64_t>(gridDim.x)) {
+        const float* row_in = x + row * static_cast<int64_t>(dim);
+        float* row_out = out + row * static_cast<int64_t>(dim);
 
-    float sum_sq = 0.0f;
-    for (int c = threadIdx.x; c < dim; c += blockDim.x) {
-        const float v = row_in[c];
-        sum_sq = fmaf(v, v, sum_sq);
-    }
-    sum_sq = block_reduce_sum(sum_sq, smem);
-    const float inv_rms = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
+        float sum_sq = 0.0f;
+        for (int c = threadIdx.x; c < dim; c += blockDim.x) {
+            const float v = row_in[c];
+            sum_sq = fmaf(v, v, sum_sq);
+        }
+        sum_sq = block_reduce_sum(sum_sq, smem);
+        const float inv_rms = rsqrtf(sum_sq / static_cast<float>(dim) + eps);
 
-    for (int c = threadIdx.x; c < dim; c += blockDim.x) {
-        const float w = weight != nullptr ? weight[c] : 1.0f;
-        row_out[c] = row_in[c] * inv_rms * w;
+        for (int c = threadIdx.x; c < dim; c += blockDim.x) {
+            const float w = weight != nullptr ? weight[c] : 1.0f;
+            row_out[c] = row_in[c] * inv_rms * w;
+        }
     }
 }
 
@@ -212,8 +213,8 @@ __global__ void rmsnorm_fp32_block_kernel(
 
 template <typename T>
 __global__ void layerscale_residual_kernel(
-    T* __restrict__ x,
-    const T* __restrict__ y,
+    T* x,
+    const T* y,
     const float* __restrict__ scale,
     int64_t rows,
     int dim) {
@@ -372,7 +373,7 @@ STRASSEN_EXPORT int strassen_rmsnorm_fp32(
     int dim,
     float eps,
     cudaStream_t stream) {
-    if (rows < 0 || dim <= 0 || eps < 0.0f) {
+    if (rows < 0 || dim <= 0 || !(eps >= 0.0f)) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     if (rows == 0) {
@@ -383,15 +384,14 @@ STRASSEN_EXPORT int strassen_rmsnorm_fp32(
     }
     if (dim <= 256) {
         constexpr int kWarps = 4;
-        const int64_t blocks = (rows + kWarps - 1) / kWarps;
+        const unsigned int blocks = strassen_vae3d::grid_1d(rows, kWarps);
         strassen_vae3d::rmsnorm_fp32_warp_kernel<kWarps>
-            <<<static_cast<unsigned int>(blocks), kWarps * 32, 0, stream>>>(
-                x, weight, out, rows, dim, eps);
+            <<<blocks, kWarps * 32, 0, stream>>>(x, weight, out, rows, dim, eps);
     } else {
         constexpr int kThreads = 256;
+        const unsigned int blocks = strassen_vae3d::grid_1d(rows, 1);
         strassen_vae3d::rmsnorm_fp32_block_kernel
-            <<<static_cast<unsigned int>(rows), kThreads, 0, stream>>>(
-                x, weight, out, rows, dim, eps);
+            <<<blocks, kThreads, 0, stream>>>(x, weight, out, rows, dim, eps);
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -457,12 +457,17 @@ STRASSEN_EXPORT int strassen_vit_rope_nd_f32_bf16(
         || (is_fp32 != 0 && is_fp32 != 1)) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
+    const int64_t default_stride = static_cast<int64_t>(heads) * head_dim;
+    if (q_seq_stride < 0 || (q_seq_stride > 0 && q_seq_stride < default_stride)
+        || (k != nullptr
+            && (k_seq_stride < 0 || (k_seq_stride > 0 && k_seq_stride < default_stride)))) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
     const int rot_seq = seq - num_suffix_tokens;
     if (rot_seq == 0) {
         return static_cast<int>(cudaSuccess);
     }
     const int half_rot = rot_dim >> 1;
-    const int64_t default_stride = static_cast<int64_t>(heads) * head_dim;
     const int64_t eff_q = q_seq_stride > 0 ? q_seq_stride : default_stride;
     const int64_t eff_k = k_seq_stride > 0 ? k_seq_stride : default_stride;
     const int64_t total_pairs =

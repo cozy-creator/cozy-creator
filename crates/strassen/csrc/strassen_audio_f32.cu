@@ -126,28 +126,29 @@ __global__ void conv1d_f32_kernel(
         const int64_t w_oc_base = static_cast<int64_t>(oc) * cin_per_group;
 
         float acc = bias != nullptr ? bias[oc] : 0.0f;
-        const int ix_start = ox * stride - pad_left;
+        const int64_t ix_start = static_cast<int64_t>(ox) * stride - pad_left;
+        const int64_t l_in_64 = static_cast<int64_t>(l_in);
 
         for (int ic_l = 0; ic_l < cin_per_group; ++ic_l) {
-            const float* x_row = x + (x_batch_base + ic_base + ic_l) * static_cast<int64_t>(l_in);
+            const float* x_row = x + (x_batch_base + ic_base + ic_l) * l_in_64;
             const float* w_row = weight + (w_oc_base + ic_l) * static_cast<int64_t>(kernel);
             for (int k = 0; k < kernel; ++k) {
-                int ix = ix_start + k * dilation;
+                int64_t ix = ix_start + static_cast<int64_t>(k) * dilation;
                 if (pad_mode == 0) {
-                    if (ix < 0 || ix >= l_in) {
+                    if (ix < 0 || ix >= l_in_64) {
                         continue;
                     }
                 } else if (pad_mode == 1) {
                     if (ix < 0) {
                         ix = 0;
-                    } else if (ix >= l_in) {
-                        ix = l_in - 1;
+                    } else if (ix >= l_in_64) {
+                        ix = l_in_64 - 1;
                     }
                 } else {
                     if (ix < 0) {
                         ix = -ix;
-                    } else if (ix >= l_in) {
-                        ix = 2 * (l_in - 1) - ix;
+                    } else if (ix >= l_in_64) {
+                        ix = 2 * (l_in_64 - 1) - ix;
                     }
                 }
                 acc = fmaf(x_row[ix], w_row[k], acc);
@@ -194,21 +195,22 @@ __global__ void conv_transpose1d_f32_kernel(
         const int64_t x_batch_base = static_cast<int64_t>(b) * c_in;
 
         float acc = bias != nullptr ? bias[oc] : 0.0f;
-        const int ox_pad = ox + padding;
+        const int64_t ox_pad = static_cast<int64_t>(ox) + padding;
+        const int64_t l_in_64 = static_cast<int64_t>(l_in);
 
         for (int ic_l = 0; ic_l < cin_per_group; ++ic_l) {
             const int ic = ic_base + ic_l;
-            const float* x_row = x + (x_batch_base + ic) * static_cast<int64_t>(l_in);
+            const float* x_row = x + (x_batch_base + ic) * l_in_64;
             const float* w_row =
                 weight + (static_cast<int64_t>(ic) * cout_per_group + oc_l)
                              * static_cast<int64_t>(kernel);
             for (int k = 0; k < kernel; ++k) {
-                const int num = ox_pad - k * dilation;
+                const int64_t num = ox_pad - static_cast<int64_t>(k) * dilation;
                 if (num < 0 || (num % stride) != 0) {
                     continue;
                 }
-                const int ix = num / stride;
-                if (ix >= l_in) {
+                const int64_t ix = num / stride;
+                if (ix >= l_in_64) {
                     continue;
                 }
                 acc = fmaf(x_row[ix], w_row[k], acc);
@@ -307,10 +309,11 @@ STRASSEN_EXPORT int strassen_conv1d_f32(
     if (padded_len < eff_k) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    const int l_out = static_cast<int>((padded_len - eff_k) / stride + 1);
-    if (l_out <= 0) {
+    const int64_t l_out_64 = (padded_len - eff_k) / stride + 1;
+    if (l_out_64 <= 0 || l_out_64 > INT32_MAX) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
+    const int l_out = static_cast<int>(l_out_64);
     const int64_t total = static_cast<int64_t>(batch) * c_out * l_out;
     constexpr int kThreads = 256;
     const unsigned int blocks = strassen_audio::grid_1d(total, kThreads);
@@ -365,7 +368,11 @@ STRASSEN_EXPORT int strassen_conv_transpose1d_f32(
     if (term <= sub) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    const int l_out = static_cast<int>(term - sub);
+    const int64_t l_out_64 = term - sub;
+    if (l_out_64 > INT32_MAX) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int l_out = static_cast<int>(l_out_64);
     const int64_t total = static_cast<int64_t>(batch) * c_out * l_out;
     constexpr int kThreads = 256;
     const unsigned int blocks = strassen_audio::grid_1d(total, kThreads);

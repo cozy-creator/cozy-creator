@@ -1124,7 +1124,7 @@ impl Conv1d {
         let (pad_left, pad_right) = cfg.pad_left_right();
         let eff_k = cfg.dilation * (cfg.kernel.saturating_sub(1)) + 1;
         let num = l_in + pad_left + pad_right;
-        if cfg.stride == 0 || num < eff_k {
+        if l_in == 0 || cfg.stride == 0 || num < eff_k {
             return Err(Error::Config(format!(
                 "Conv1d {:?}: invalid length l_in={l_in} for kernel={}, stride={}, pad=({pad_left},{pad_right}), dilation={}",
                 self.weight.key, cfg.kernel, cfg.stride, cfg.dilation
