@@ -136,12 +136,29 @@ class Proof:
         return (hashlib.sha256(self.installed.read_bytes()).hexdigest() == self.candidate_sha
                 and status.status == 200 and row(status.body).get("version") == self.candidate_version)
 
-    def call(self, method: str, path: str, body: Json = None, raw: bytes | None = None) -> Reply:
-        session = Session(self.context)
+    def refresh_context(self) -> bool:
         try:
-            return session.call(method, path, body, raw)
-        finally:
-            session.close()
+            holder = load(self.home / "calcifer/calcifer.lock.holder")
+            self.context = Context(text(holder["address"]), text(holder["token"]))
+            return True
+        except (OSError, ValueError, KeyError):
+            return False
+
+    def call(self, method: str, path: str, body: Json = None, raw: bytes | None = None) -> Reply:
+        for attempt in range(2):
+            try:
+                session = Session(self.context)
+            except (OSError, http.client.HTTPException) as error:
+                reply = Reply(0, {"error": {"code": "fixture_transport", "message": type(error).__name__}})
+            else:
+                try:
+                    reply = session.call(method, path, body, raw)
+                finally:
+                    session.close()
+            if attempt == 0 and reply.status in (0, 401) and self.refresh_context():
+                continue
+            return reply
+        return Reply(0, {"error": {"code": "fixture_transport", "message": "retry_exhausted"}})
 
     def command(self, label: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
         result = subprocess.run([str(self.cli), *arguments], capture_output=True, text=True, check=False)
@@ -160,11 +177,15 @@ class Proof:
                 status = machine.get("status")
                 reach = machine.get("reach")
                 has_remote = isinstance(reach, str) and bool(reach.strip())
-                if self.ready.is_file():
+                machine_address = machine.get("address")
+                is_in_process = isinstance(machine_address, str) and machine_address.startswith("in-process://")
+                if is_in_process:
+                    listener_ok = has_remote if opened else not has_remote
+                elif self.ready.is_file():
                     address = text(load(self.ready)["address"])
                     listener_ok = address.startswith("0.0.0.0:" if opened else "127.0.0.1:")
                 else:
-                    listener_ok = has_remote if opened else not has_remote
+                    listener_ok = False
                 if isinstance(status, dict) and machine.get("state") == "ready" and status.get("phase") == "ready" and listener_ok:
                     return status
             time.sleep(0.025)
@@ -230,6 +251,7 @@ class Proof:
             authorized = self.call("PUT", path, {})
             reply = updating.result()
             state, code, number, watch_exit = self.terminal(reply, f"episode-{index}-update")
+            self.refresh_context()
             status_results = statuses.result()
         after = self.wait_ready(True)
         installed = hashlib.sha256(self.installed.read_bytes()).hexdigest()

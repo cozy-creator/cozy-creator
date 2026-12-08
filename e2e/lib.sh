@@ -465,6 +465,7 @@ machine_reaped() {
 calcifer_restart_adopts() {
   local pid how calcifer began took standalone='' ready="$HOME/.cozy/machine/var/lib/cozy/engine/api-ready.json"
   machine_stop || true
+  rm -f "$ready"
   cozy machine serve > "$OUT/adopts-standalone.log" 2>&1 < /dev/null &
   standalone=$!
   for _ in $(seq 60); do
@@ -473,7 +474,7 @@ calcifer_restart_adopts() {
     sleep 0.5
   done
   machine_ready
-  pid=$(machine_pid) || { kill "$standalone" 2>/dev/null || true; check "no process holds the local machine's root"; return; }
+  pid=$(machine_pid) || { kill "$standalone" 2>/dev/null || true; rm -f "$ready"; check "no process holds the local machine's root"; return; }
   for how in term kill; do
     [ $how = kill ] || [ "$RUNNER_OS" != Windows ] || continue
     calcifer=$(calcifer_pid)
@@ -493,6 +494,7 @@ calcifer_restart_adopts() {
   machine_stop || true
   kill "$standalone" 2>/dev/null || true
   wait "$standalone" 2>/dev/null || true
+  rm -f "$ready"
 }
 
 # cl-646: an idle executor that is killed leaves Engine's pool and is reaped at once: gone from ps within a
