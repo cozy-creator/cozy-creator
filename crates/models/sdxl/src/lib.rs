@@ -10,11 +10,17 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod clip;
 pub mod png;
 pub mod runner;
 pub mod scheduler;
 pub mod vae;
 
+pub use crate::clip::{
+    ClipActivation, ClipTextConfig, ClipTextEncoder, ClipTextEncoderModel, ClipTextEncoderOutput,
+    SdxlClipTokenizerPair, SdxlConditioning, SdxlEncodedPrompt, SdxlPromptEncoder,
+    SdxlTokenizedPrompt,
+};
 pub use crate::scheduler::{
     DpmSolverMultistepConfig, DpmSolverMultistepScheduler, FinalSigmasType, PredictionType,
 };
