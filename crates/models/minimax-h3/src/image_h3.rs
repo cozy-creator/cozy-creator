@@ -1,0 +1,1234 @@
+//! `minimax-h3-image` — 4-for-1 MiniMax-H3 Image Model (`MiniMaxH3ImageTransformer2DModel` +
+//! shared `H3VaeEncoder` + shared `H3ViTDecoder(Image2d)`).
+//!
+//! Exact Rust port of `packages/minimax-h3-image/minimax_h3_image/{__init__,model,transformer}.py`
+//! and Diffusers `modular_pipelines/minimax_h3_image`:
+//! - Canvas rules: `GRID = 32`, side `[512..=8192]`, megapixels `[4.0..=20.0]` (default `16.0`),
+//!   aspect ratio `[9/21..=21/9]`, up to `MAX_PICTURES = 16` reference images.
+//! - Fixed 6-step PDD sigma schedule (no CFG):
+//!   `[1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132, 0.0]`.
+//! - 99% shared H3 DiT topology: removes `audio_proj_in`, `audio_proj_out`, and `proj_out`;
+//!   adds 6 strict-FP32 output heads `pdd_proj_out.{0..5}.{weight,bias}` (`[96, 5376]` + `[96]`).
+//! - Exact FP64 `[text | ref_pic_0..k | target_image]` packed sequence (NO audio rows; references
+//!   noised to `NOISE_AUG = 0.999` and held fixed across all 6 steps).
+//! - Exact Diffusers single-stream RNG draw order:
+//!   1. `posterior_noise[0..k]` (`[1, 24, raw_h_i, raw_w_i]`),
+//!   2. `target_noise` (`[1, 24, 1, target_h, target_w]`),
+//!   3. `reference_noise[0..k]` (`[1, 24, (raw_h_i / 2) * 2, (raw_w_i / 2) * 2]`).
+//! - Wired directly to the shared 4-for-1 [`H3VaeEncoder`] and [`H3ViTDecoder`] in
+//!   [`H3DecoderMode::Image2d`] mode (24L, dim 1024, 2D RoPE, `Conv2d post_quant_conv`, `patch_size_t = 1`).
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use serde::{Deserialize, Serialize};
+use strassen::v1::ctx::StepCtx;
+use strassen::v1::tensor::{DType, Tensor};
+use strassen::v1::weights::{WeightLoader, WeightManifest, WeightTensor};
+
+use crate::pdd::{AdalnTableLayout, H3_PDD8_HEAD_ROW_CHUNK, PddOutputHeadBank};
+use crate::ref2va::{GaussianRng, StepTimestepPlan, frame_position_grid};
+use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoder, H3ViTDecoderConfig, Rgb8FrameChunk};
+use crate::video_vae::encoder::{H3VaeEncoder, H3VaeEncoderConfig};
+use crate::video_vae::tiling::{
+    denormalize_ncthw_to_rgb8_frames, normalize_rgb8_frames_to_ncthw, round_trip_f16_tensor,
+    upload_tensor_matching_dtype,
+};
+use crate::{
+    H3_CANVAS_MULTIPLE, H3_KEYFRAME_NOISE_AUG, H3_MODALITY_NUM, H3_PATCH_SIZE, H3_TEXT_TAG,
+    H3_VAE_SPATIAL_COMPRESSION, H3_VIDEO_TAG, MinimaxH3Config, MinimaxH3Error, Result,
+    patchify_video_latents,
+};
+
+/// Default Hub reference for `minimax-h3-image`.
+pub const H3_IMAGE_DEFAULT_REF: &str = "minimaxai/minimax-h3-image@0.1.1";
+/// Shared MiniMax-H3 Qwen3-VL-32B text encoder ref (unchanged from `minimax-h3`).
+pub const H3_IMAGE_TEXT_ENCODER_REF: &str = "minimaxai/minimax-h3@1.0.0-rc.8";
+/// Default Hub reference for the Qwen3.8-27B prompt expander.
+pub const H3_IMAGE_EXPANDER_REF: &str = "minimaxai/minimax-h3-image-pe@0.1.0";
+
+/// Maximum reference images accepted by `minimax-h3-image` (`16`).
+pub const H3_IMAGE_MAX_PICTURES: usize = 16;
+/// Canvas pixel grid multiple (`16` VAE cell × `2` patch = `32`).
+pub const H3_IMAGE_GRID: u32 = H3_CANVAS_MULTIPLE;
+/// Supported per-side canvas bounds (`[512..=8192]` px).
+pub const H3_IMAGE_MIN_SIDE: u32 = 512;
+pub const H3_IMAGE_MAX_SIDE: u32 = 8192;
+/// Supported canvas area bounds in binary megapixels (`[4.0..=20.0]` MP, default `16.0` MP).
+pub const H3_IMAGE_MIN_MEGAPIXELS: f64 = 4.0;
+pub const H3_IMAGE_MAX_MEGAPIXELS: f64 = 20.0;
+pub const H3_IMAGE_DEFAULT_MEGAPIXELS: f64 = 16.0;
+/// Supported canvas aspect ratio bounds (`[9/21..=21/9]`).
+pub const H3_IMAGE_MIN_ASPECT: f64 = 9.0 / 21.0;
+pub const H3_IMAGE_MAX_ASPECT: f64 = 21.0 / 9.0;
+/// Binary megapixel (`1 << 20 = 1_048_576` pixels).
+pub const H3_IMAGE_MEGAPIXEL: f64 = (1u32 << 20) as f64;
+
+/// VAE latent channel width (`24`) and `(t, h, w)` patch size (`[1, 2, 2]`).
+pub const H3_IMAGE_LATENT_CHANNELS: usize = 24;
+pub const H3_IMAGE_PATCH_SIZE: [u32; 3] = H3_PATCH_SIZE;
+/// Reference picture conditioning noise level (`t = 0.999`), held fixed across all 6 steps.
+pub const H3_IMAGE_NOISE_AUG: f32 = H3_KEYFRAME_NOISE_AUG;
+/// Qwen3-VL-32B hidden-state layer read by `minimax-h3-image` (layer 50 of 64, pre-norm).
+pub const H3_IMAGE_TEXT_LAYER: usize = 50;
+/// Maximum prompt / label token budget.
+pub const H3_IMAGE_MAX_TOKENS: usize = 4096;
+/// Reference short-edge clamping bounds for the VAE encoder (`[1024, 2048]`) and Qwen vision tower (`[1024, 1024]`).
+pub const H3_IMAGE_VAE_SHORT_EDGES: (u32, u32) = (1024, 2048);
+pub const H3_IMAGE_VISION_SHORT_EDGES: (u32, u32) = (1024, 1024);
+
+/// Packed-row modality tags (`IMAGE_TAG = 0`, `TEXT_TAG = 1`; no audio rows).
+pub const H3_IMAGE_TAG: u8 = H3_VIDEO_TAG;
+pub const H3_IMAGE_TEXT_TAG: u8 = H3_TEXT_TAG;
+
+/// Fixed 6-step PDD sampling grid (`pdd_config.json`), one FP32 output head per step, no CFG.
+pub const H3_IMAGE_STEPS: usize = 6;
+pub const H3_IMAGE_SIGMAS: [f64; 7] = [
+    1.0,
+    0.967_523_694_038_391_1,
+    0.887_548_506_259_918_2,
+    0.75,
+    0.532_773_911_952_972_4,
+    0.232_008_874_416_351_32,
+    0.0,
+];
+
+// ============================================================================
+// Configuration, Canvas Snapping & Reference Sizing
+// ============================================================================
+
+/// Complete configuration for `minimax-h3-image` (4-for-1 H3 DiT + shared VAE encoder/2D decoder).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MinimaxH3ImageConfig {
+    pub dit: MinimaxH3Config,
+    pub num_pdd_heads: usize,
+    pub max_pictures: usize,
+    pub grid: u32,
+    pub min_side: u32,
+    pub max_side: u32,
+    pub min_megapixels: f64,
+    pub max_megapixels: f64,
+    pub default_megapixels: f64,
+    pub min_aspect: f64,
+    pub max_aspect: f64,
+    pub noise_aug: f32,
+    pub vae_short_edges: (u32, u32),
+    pub vision_short_edges: (u32, u32),
+    pub vae_encoder: H3VaeEncoderConfig,
+    pub vae_decoder: H3ViTDecoderConfig,
+}
+
+impl Default for MinimaxH3ImageConfig {
+    fn default() -> Self {
+        Self::canonical()
+    }
+}
+
+impl MinimaxH3ImageConfig {
+    /// Canonical `minimax-h3-image` configuration matching `minimaxai/minimax-h3-image@0.1.1`.
+    pub fn canonical() -> Self {
+        let mut dit = MinimaxH3Config::fl2va();
+        dit.audio_in_channels = 0;
+        Self {
+            dit,
+            num_pdd_heads: H3_IMAGE_STEPS,
+            max_pictures: H3_IMAGE_MAX_PICTURES,
+            grid: H3_IMAGE_GRID,
+            min_side: H3_IMAGE_MIN_SIDE,
+            max_side: H3_IMAGE_MAX_SIDE,
+            min_megapixels: H3_IMAGE_MIN_MEGAPIXELS,
+            max_megapixels: H3_IMAGE_MAX_MEGAPIXELS,
+            default_megapixels: H3_IMAGE_DEFAULT_MEGAPIXELS,
+            min_aspect: H3_IMAGE_MIN_ASPECT,
+            max_aspect: H3_IMAGE_MAX_ASPECT,
+            noise_aug: H3_IMAGE_NOISE_AUG,
+            vae_short_edges: H3_IMAGE_VAE_SHORT_EDGES,
+            vision_short_edges: H3_IMAGE_VISION_SHORT_EDGES,
+            vae_encoder: H3VaeEncoderConfig::canonical(),
+            vae_decoder: H3ViTDecoderConfig::image_2d(),
+        }
+    }
+
+    /// Validate structural invariants of `MinimaxH3ImageConfig`.
+    pub fn validate(&self) -> Result<()> {
+        if self.num_pdd_heads != H3_IMAGE_STEPS {
+            return Err(MinimaxH3Error::Config(format!(
+                "minimax-h3-image requires num_pdd_heads == {H3_IMAGE_STEPS} (got {})",
+                self.num_pdd_heads
+            )));
+        }
+        if self.max_pictures == 0 || self.grid == 0 || !self.grid.is_multiple_of(H3_VAE_SPATIAL_COMPRESSION) {
+            return Err(MinimaxH3Error::Config(format!(
+                "invalid minimax-h3-image grid={} or max_pictures={}",
+                self.grid, self.max_pictures
+            )));
+        }
+        if self.min_side == 0 || self.min_side > self.max_side {
+            return Err(MinimaxH3Error::Config(format!(
+                "invalid minimax-h3-image side bounds [{}..={}]",
+                self.min_side, self.max_side
+            )));
+        }
+        if !self.min_megapixels.is_finite()
+            || !self.max_megapixels.is_finite()
+            || self.min_megapixels <= 0.0
+            || self.min_megapixels > self.max_megapixels
+        {
+            return Err(MinimaxH3Error::Config(format!(
+                "invalid minimax-h3-image megapixel bounds [{}..={}]",
+                self.min_megapixels, self.max_megapixels
+            )));
+        }
+        if !self.min_aspect.is_finite()
+            || !self.max_aspect.is_finite()
+            || self.min_aspect <= 0.0
+            || self.min_aspect > self.max_aspect
+        {
+            return Err(MinimaxH3Error::Config(format!(
+                "invalid minimax-h3-image aspect bounds [{}..={}]",
+                self.min_aspect, self.max_aspect
+            )));
+        }
+        if self.vae_decoder.mode != H3DecoderMode::Image2d {
+            return Err(MinimaxH3Error::Config(format!(
+                "minimax-h3-image requires H3DecoderMode::Image2d (got {:?})",
+                self.vae_decoder.mode
+            )));
+        }
+        self.vae_encoder.validate()?;
+        self.vae_decoder.validate()?;
+        Ok(())
+    }
+
+    /// Snap an aspect ratio `(aspect_w, aspect_h)` at `megapixels` onto the 32-px grid, validating
+    /// that `megapixels ∈ [min_megapixels, max_megapixels]`, `aspect ∈ [min_aspect, max_aspect]`,
+    /// and resulting sides lie in `[min_side, max_side]`.
+    pub fn snap_canvas(&self, aspect_w: f64, aspect_h: f64, megapixels: f64) -> Result<(u32, u32)> {
+        if !aspect_w.is_finite() || !aspect_h.is_finite() || aspect_w <= 0.0 || aspect_h <= 0.0 {
+            return Err(MinimaxH3Error::InvalidRequest(format!(
+                "minimax-h3-image aspect ratio ({aspect_w}:{aspect_h}) must be positive and finite"
+            )));
+        }
+        if !megapixels.is_finite()
+            || megapixels < self.min_megapixels
+            || megapixels > self.max_megapixels
+        {
+            return Err(MinimaxH3Error::InvalidRequest(format!(
+                "minimax-h3-image megapixels ({megapixels}) must be in [{}..={}]",
+                self.min_megapixels, self.max_megapixels
+            )));
+        }
+        let ratio = aspect_w / aspect_h;
+        if ratio < self.min_aspect - 1e-9 || ratio > self.max_aspect + 1e-9 {
+            return Err(MinimaxH3Error::InvalidRequest(format!(
+                "minimax-h3-image aspect ratio ({ratio:.4}) outside [{:.4}..={:.4}] (9:21..=21:9)",
+                self.min_aspect, self.max_aspect
+            )));
+        }
+        let pixels = megapixels * H3_IMAGE_MEGAPIXEL;
+        let g = f64::from(self.grid);
+        let w = ((((pixels * ratio).sqrt() / g).round_ties_even() as u32) * self.grid)
+            .clamp(self.min_side, self.max_side);
+        let h = ((((pixels / ratio).sqrt() / g).round_ties_even() as u32) * self.grid)
+            .clamp(self.min_side, self.max_side);
+        Ok((w, h))
+    }
+
+    /// Fit an arbitrary `(aspect_w, aspect_h)` and `megapixels` into the allowed bounds (clamping
+    /// aspect into `[9/21..=21/9]` and megapixels into `[4.0..=20.0]`, matching `Sizes.fit`).
+    pub fn fit_canvas(&self, aspect_w: f64, aspect_h: f64, megapixels: f64) -> Result<(u32, u32)> {
+        if !aspect_w.is_finite() || !aspect_h.is_finite() || aspect_w <= 0.0 || aspect_h <= 0.0 {
+            return Err(MinimaxH3Error::InvalidRequest(format!(
+                "minimax-h3-image aspect ratio ({aspect_w}:{aspect_h}) must be positive and finite"
+            )));
+        }
+        if !megapixels.is_finite() || megapixels <= 0.0 {
+            return Err(MinimaxH3Error::InvalidRequest(format!(
+                "minimax-h3-image megapixels ({megapixels}) must be positive and finite"
+            )));
+        }
+        let ratio = (aspect_w / aspect_h).clamp(self.min_aspect, self.max_aspect);
+        let mp = megapixels.clamp(self.min_megapixels, self.max_megapixels);
+        let pixels = mp * H3_IMAGE_MEGAPIXEL;
+        let g = f64::from(self.grid);
+        let w = ((((pixels * ratio).sqrt() / g).round_ties_even() as u32) * self.grid)
+            .clamp(self.min_side, self.max_side);
+        let h = ((((pixels / ratio).sqrt() / g).round_ties_even() as u32) * self.grid)
+            .clamp(self.min_side, self.max_side);
+        Ok((w, h))
+    }
+}
+
+/// Diffusers `bound_short_edge` (`minimax_h3_image/model.py::bounded`):
+/// if `min(width, height) ∈ [edges.0, edges.1]`, keeps `(width, height)` unchanged; otherwise
+/// scales to the nearer bound with both sides snapped to `H3_IMAGE_GRID = 32`.
+pub fn bound_short_edge(width: u32, height: u32, edges: (u32, u32)) -> Result<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "bound_short_edge requires positive dimensions, got ({width}x{height})"
+        )));
+    }
+    if edges.0 == 0 || edges.0 > edges.1 {
+        return Err(MinimaxH3Error::Config(format!(
+            "bound_short_edge invalid edges {edges:?}"
+        )));
+    }
+    let short = width.min(height);
+    if short >= edges.0 && short <= edges.1 {
+        return Ok((width, height));
+    }
+    let target = if short < edges.0 { edges.0 } else { edges.1 };
+    let scale = f64::from(target) / f64::from(short);
+    let g = f64::from(H3_IMAGE_GRID);
+    let w = (((f64::from(width) * scale / g).round_ties_even() as u32) * H3_IMAGE_GRID)
+        .max(H3_IMAGE_GRID);
+    let h = (((f64::from(height) * scale / g).round_ties_even() as u32) * H3_IMAGE_GRID)
+        .max(H3_IMAGE_GRID);
+    Ok((w, h))
+}
+
+/// Compute a reference picture's raw VAE latent `(latent_height, latent_width)` after bounding its
+/// short edge to `H3_IMAGE_VAE_SHORT_EDGES` (`1024..=2048`) and cropping to whole 16-px VAE cells.
+pub fn reference_latent_grid(width: u32, height: u32) -> Result<(u32, u32)> {
+    let (bw, bh) = bound_short_edge(width, height, H3_IMAGE_VAE_SHORT_EDGES)?;
+    let lat_h = bh / H3_VAE_SPATIAL_COMPRESSION;
+    let lat_w = bw / H3_VAE_SPATIAL_COMPRESSION;
+    if lat_h < 2 || lat_w < 2 {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "reference image ({width}x{height} -> {bw}x{bh}) produces latent grid ({lat_h}x{lat_w}) smaller than 2x2 patch"
+        )));
+    }
+    Ok((lat_h, lat_w))
+}
+
+// ============================================================================
+// Fixed 6-Step Schedule (No CFG), AdaLN Tables & Euler Update
+// ============================================================================
+
+/// Each of the 6 fixed sampling timesteps `t_i = f32(1.0 - sigma_i)`.
+pub fn h3_image_timesteps() -> [f32; H3_IMAGE_STEPS] {
+    let mut out = [0.0f32; H3_IMAGE_STEPS];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = (1.0f64 - H3_IMAGE_SIGMAS[i]) as f32;
+    }
+    out
+}
+
+/// Exact float32 sigma grid walked by the 6 Euler steps (`[f32(1 - t_0), ..., f32(1 - t_5), 0.0]`),
+/// matching `minimax_h3_image/model.py::sigmas()`.
+pub fn h3_image_sigmas_f32() -> [f32; H3_IMAGE_STEPS + 1] {
+    let ts = h3_image_timesteps();
+    let mut out = [0.0f32; H3_IMAGE_STEPS + 1];
+    for i in 0..H3_IMAGE_STEPS {
+        out[i] = 1.0f32 - ts[i];
+    }
+    out[H3_IMAGE_STEPS] = 0.0f32;
+    out
+}
+
+/// Exact first-use [`AdalnTableLayout`] for `minimax-h3-image`'s 6 steps (`table_keys()` in
+/// `minimax_h3_image/model.py`): each step's `(t, IMAGE_TAG=0)` and `(t, TEXT_TAG=1)` rows plus
+/// the reference pictures' `(0.999, IMAGE_TAG=0)` row.
+pub fn h3_image_adaln_table_layout() -> Result<AdalnTableLayout> {
+    let mut timesteps: Vec<f32> = Vec::new();
+    let mut block_keys: Vec<(usize, u8)> = Vec::new();
+    let mut seen_blocks: Vec<(u32, u8)> = Vec::new();
+
+    let canonical_bits = |v: f32| if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
+
+    for t in h3_image_timesteps() {
+        for (ts, tag) in [
+            (t, H3_IMAGE_TAG),
+            (t, H3_IMAGE_TEXT_TAG),
+            (H3_IMAGE_NOISE_AUG, H3_IMAGE_TAG),
+        ] {
+            let bits = canonical_bits(ts);
+            let t_row = match timesteps.iter().position(|&x| canonical_bits(x) == bits) {
+                Some(idx) => idx,
+                None => {
+                    timesteps.push(ts);
+                    timesteps.len() - 1
+                }
+            };
+            if !seen_blocks.contains(&(bits, tag)) {
+                seen_blocks.push((bits, tag));
+                block_keys.push((t_row, tag));
+            }
+        }
+    }
+    AdalnTableLayout::new(timesteps, block_keys)
+}
+
+/// One step's deduplicated FP32 Euler update on target image patch tokens:
+/// `x_target += (sigma_i - sigma_{i+1}) * v` (no CFG, exact match to `model.py` line 240).
+pub fn h3_image_euler_step_f32(
+    target_latents: &mut [f32],
+    velocity: &[f32],
+    step_idx: usize,
+) -> Result<()> {
+    if step_idx >= H3_IMAGE_STEPS {
+        return Err(MinimaxH3Error::Schedule(format!(
+            "minimax-h3-image step_idx {step_idx} out of bounds (expected 0..{H3_IMAGE_STEPS})"
+        )));
+    }
+    if target_latents.len() != velocity.len() {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "h3_image_euler_step_f32 len mismatch: latents={} vs velocity={}",
+            target_latents.len(),
+            velocity.len()
+        )));
+    }
+    let sigmas = h3_image_sigmas_f32();
+    let dt = sigmas[step_idx] - sigmas[step_idx + 1];
+    for (x, &v) in target_latents.iter_mut().zip(velocity.iter()) {
+        *x += dt * v;
+    }
+    Ok(())
+}
+
+// ============================================================================
+// 6 FP32 `pdd_proj_out.{0..5}` Output Heads & DiT Manifest
+// ============================================================================
+
+/// Six strict-FP32 per-step output heads (`pdd_proj_out.{0..5}.{weight,bias}`) for
+/// `MiniMaxH3ImageTransformer2DModel`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct H3ImagePddHeads {
+    bank: PddOutputHeadBank,
+}
+
+impl H3ImagePddHeads {
+    /// Declare all 6 FP32 `pdd_proj_out.{0..5}.{weight,bias}` tensors on `loader`.
+    pub fn declare_weights(
+        config: &MinimaxH3ImageConfig,
+        loader: &WeightLoader,
+    ) -> Result<Vec<(WeightTensor, WeightTensor)>> {
+        config.validate()?;
+        let hidden = config.dit.hidden_size as usize;
+        let patch_dim = config.dit.video_patch_dim() as usize;
+        let mut out = Vec::with_capacity(config.num_pdd_heads);
+        for i in 0..config.num_pdd_heads {
+            let p = loader.pp(format!("pdd_proj_out.{i}"));
+            let w = p.tensor_dtype("weight", [patch_dim, hidden], DType::F32)?;
+            let b = p.tensor_dtype("bias", [patch_dim], DType::F32)?;
+            out.push((w, b));
+        }
+        Ok(out)
+    }
+
+    /// Build from 6 separate `(weight, bias)` FP32 parameter pairs (`pdd_proj_out.{0..5}`).
+    pub fn from_per_step_weights(
+        out_features: usize,
+        in_features: usize,
+        heads: Vec<(Vec<f32>, Vec<f32>)>,
+    ) -> Result<Self> {
+        if heads.len() != H3_IMAGE_STEPS {
+            return Err(MinimaxH3Error::Config(format!(
+                "H3ImagePddHeads requires exactly {H3_IMAGE_STEPS} heads, got {}",
+                heads.len()
+            )));
+        }
+        let mut weights = Vec::with_capacity(H3_IMAGE_STEPS * out_features * in_features);
+        let mut biases = Vec::with_capacity(H3_IMAGE_STEPS * out_features);
+        for (i, (w, b)) in heads.into_iter().enumerate() {
+            if w.len() != out_features * in_features {
+                return Err(MinimaxH3Error::Config(format!(
+                    "pdd_proj_out.{i}.weight len {} != [{out_features}, {in_features}]",
+                    w.len()
+                )));
+            }
+            if b.len() != out_features {
+                return Err(MinimaxH3Error::Config(format!(
+                    "pdd_proj_out.{i}.bias len {} != [{out_features}]",
+                    b.len()
+                )));
+            }
+            weights.extend_from_slice(&w);
+            biases.extend_from_slice(&b);
+        }
+        let bank = PddOutputHeadBank::new(
+            "pdd_proj_out",
+            H3_IMAGE_STEPS,
+            out_features,
+            in_features,
+            weights,
+            biases,
+        )?;
+        Ok(Self { bank })
+    }
+
+    /// Load from a checkpoint map keyed by `pdd_proj_out.{0..5}.{weight,bias}`.
+    pub fn from_f32_map(
+        out_features: usize,
+        in_features: usize,
+        map: &BTreeMap<String, Vec<f32>>,
+    ) -> Result<Self> {
+        let mut heads = Vec::with_capacity(H3_IMAGE_STEPS);
+        for i in 0..H3_IMAGE_STEPS {
+            let w_key = format!("pdd_proj_out.{i}.weight");
+            let b_key = format!("pdd_proj_out.{i}.bias");
+            let w = map
+                .get(&w_key)
+                .ok_or_else(|| MinimaxH3Error::Config(format!("missing {w_key:?}")))?
+                .clone();
+            let b = map
+                .get(&b_key)
+                .ok_or_else(|| MinimaxH3Error::Config(format!("missing {b_key:?}")))?
+                .clone();
+            heads.push((w, b));
+        }
+        Self::from_per_step_weights(out_features, in_features, heads)
+    }
+
+    /// Number of step heads (`6`).
+    #[inline]
+    pub fn num_heads(&self) -> usize {
+        self.bank.evaluations
+    }
+
+    /// Project normalized target-image rows `[rows, hidden]` through head `step_idx` (`0..6`) in strict FP32.
+    pub fn project_step_f32(
+        &self,
+        step_idx: usize,
+        input: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f32>> {
+        self.bank
+            .forward_f32_chunked(step_idx, input, rows, H3_PDD8_HEAD_ROW_CHUNK)
+    }
+
+    /// Project a `strassen::v1::tensor::Tensor` through head `step_idx` (`0..6`), returning `DType::F32`.
+    pub fn project_step_tensor(
+        &self,
+        ctx: &StepCtx,
+        step_idx: usize,
+        normed: &Tensor,
+    ) -> Result<Tensor> {
+        self.bank.forward_tensor(ctx, step_idx, normed)
+    }
+}
+
+/// Build the single-source-of-truth [`WeightManifest`] for `MiniMaxH3ImageTransformer2DModel`:
+/// 99% shared H3 DiT, with `audio_proj_in`, `audio_proj_out`, and `proj_out` removed and
+/// 6 FP32 `pdd_proj_out.{0..5}.{weight,bias}` heads added.
+pub fn h3_image_dit_weight_manifest(config: &MinimaxH3ImageConfig) -> Result<WeightManifest> {
+    config.validate()?;
+    let dit = &config.dit;
+    let hidden = dit.hidden_size as usize;
+    let inner = dit.attn_inner_dim() as usize;
+    let ffn = dit.ffn_dim as usize;
+    let patch_dim = dit.video_patch_dim() as usize;
+    let text_dim = dit.text_dim as usize;
+    let freq_dim = dit.freq_dim as usize;
+    let t_hid = dit.time_embed_hidden_dim as usize;
+    let t_dim = dit.time_embed_dim as usize;
+    let adaln_out = (6 * dit.hidden_size * H3_MODALITY_NUM) as usize;
+    let head_dim = dit.attention_head_dim as usize;
+
+    let loader = WeightLoader::manifest();
+    loader.pinned_group("h3_image_dit_pinned", |g| {
+        // FP32 roots (`_keep_in_fp32_modules = ["proj_in", "time_embedder", "pdd_proj_out", "rope"]`)
+        g.tensor_dtype("proj_in.weight", [hidden, patch_dim], DType::F32)?;
+        g.tensor_dtype("proj_in.bias", [hidden], DType::F32)?;
+        g.linear_bias("context_embedder", text_dim, hidden)?;
+        g.tensor_dtype("time_embedder.linear_1.weight", [t_hid, freq_dim], DType::F32)?;
+        g.tensor_dtype("time_embedder.linear_1.bias", [t_hid], DType::F32)?;
+        g.tensor_dtype("time_embedder.linear_2.weight", [t_dim, t_hid], DType::F32)?;
+        g.tensor_dtype("time_embedder.linear_2.bias", [t_dim], DType::F32)?;
+        for i in 0..dit.num_refiner_layers {
+            let rb = g.pp(format!("token_refiner.refiner_blocks.{i}"));
+            rb.rms_norm("norm1", hidden, dit.norm_eps)?;
+            rb.rms_norm("norm2", hidden, dit.norm_eps)?;
+            rb.pp("attn").rms_norm("norm_q", head_dim, dit.qk_norm_eps)?;
+            rb.pp("attn").rms_norm("norm_k", head_dim, dit.qk_norm_eps)?;
+            rb.pp("attn").linear("to_q", hidden, inner)?;
+            rb.pp("attn").linear("to_k", hidden, inner)?;
+            rb.pp("attn").linear("to_v", hidden, inner)?;
+            rb.pp("attn.to_out").linear("0", inner, hidden)?;
+            rb.pp("ff.net.0").linear("proj", hidden, 2 * ffn)?;
+            rb.pp("ff.net").linear("2", ffn, hidden)?;
+        }
+        g.rms_norm("token_refiner.final_norm", hidden, dit.norm_eps)?;
+        g.linear_bias("norm_out.linear", t_dim, 2 * hidden)?;
+        H3ImagePddHeads::declare_weights(config, g)
+            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+        Ok(())
+    })?;
+
+    loader.streamed_blocks(
+        dit.num_layers,
+        |i| format!("h3_image_block_{i}"),
+        |i, g| {
+            let b = g.pp(format!("transformer_blocks.{i}"));
+            b.pp("adaln_proj").linear_bias("linear", t_dim, adaln_out)?;
+            b.pp("attn").rms_norm("norm_q", head_dim, dit.qk_norm_eps)?;
+            b.pp("attn").rms_norm("norm_k", head_dim, dit.qk_norm_eps)?;
+            b.pp("attn").linear("to_q", hidden, inner)?;
+            b.pp("attn").linear("to_k", hidden, inner)?;
+            b.pp("attn").linear("to_v", hidden, inner)?;
+            b.pp("attn.to_out").linear("0", inner, hidden)?;
+            b.pp("ff.net.0").linear("proj", hidden, 2 * ffn)?;
+            b.pp("ff.net").linear("2", ffn, hidden)?;
+            Ok(())
+        },
+    )?;
+
+    Ok(loader.finish_manifest())
+}
+
+// ============================================================================
+// Exact FP64 `[text | ref_pic_0..k | target_image]` Packing & RNG Draw Order
+// ============================================================================
+
+/// Complete packed sequence layout for `minimax-h3-image`: `[text | ref_pic_0..k | target_image]`
+/// with ZERO audio rows and exact FP64 rotary position IDs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct H3ImagePackedLayout {
+    /// Exact FP64 `(t, h, w)` rotary coordinates `[total_tokens, 3]`.
+    pub position_ids: Vec<[f64; 3]>,
+    /// Per-token modality tag (`0 = image`, `1 = text`).
+    pub token_tags: Vec<u8>,
+    /// Slice of text tokens (`0..text_tokens`).
+    pub text_indices: Range<usize>,
+    /// Slice of all image tokens (`text_tokens..total_tokens`, refs followed by target).
+    pub image_indices: Range<usize>,
+    /// Slice of target-image tokens projected by `pdd_proj_out.{step}` (`text_tokens + reference_rows..total_tokens`).
+    pub output_indices: Range<usize>,
+    /// Number of reference-picture patch rows (noised at `t = 0.999`).
+    pub reference_rows: usize,
+    /// Number of target-image patch rows.
+    pub target_rows: usize,
+    /// Total packed sequence length (`text_tokens + reference_rows + target_rows`).
+    pub total_tokens: usize,
+}
+
+/// Build the exact `minimax-h3-image` packed sequence (`Diffusers::build_image_packed_sequence`):
+/// - `[text | ref_pic_0 | ... | ref_pic_{k-1} | target_image]` (zero audio rows).
+/// - `ref_latent_grids`: `(even_h, even_w)` latent grids for each reference (`<= 16`).
+/// - `target_latent_h`, `target_latent_w`: even latent dimensions of the target canvas (`height/16`, `width/16`).
+pub fn build_h3_image_packed_layout(
+    text_tags: &[u8],
+    ref_latent_grids: &[(u32, u32)],
+    target_latent_h: u32,
+    target_latent_w: u32,
+) -> Result<H3ImagePackedLayout> {
+    if text_tags.is_empty() {
+        return Err(MinimaxH3Error::Geometry(
+            "minimax-h3-image requires at least 1 text token".into(),
+        ));
+    }
+    if text_tags.iter().any(|&t| t > H3_IMAGE_TEXT_TAG) {
+        return Err(MinimaxH3Error::InvalidRequest(
+            "minimax-h3-image text_tags must only contain IMAGE_TAG (0) or TEXT_TAG (1)".into(),
+        ));
+    }
+    if ref_latent_grids.len() > H3_IMAGE_MAX_PICTURES {
+        return Err(MinimaxH3Error::InvalidRequest(format!(
+            "minimax-h3-image supports at most {H3_IMAGE_MAX_PICTURES} reference pictures, got {}",
+            ref_latent_grids.len()
+        )));
+    }
+    let patch_h = H3_IMAGE_PATCH_SIZE[1];
+    let patch_w = H3_IMAGE_PATCH_SIZE[2];
+    if target_latent_h == 0
+        || target_latent_w == 0
+        || !target_latent_h.is_multiple_of(patch_h)
+        || !target_latent_w.is_multiple_of(patch_w)
+    {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "target latent grid ({target_latent_h}x{target_latent_w}) must be positive multiples of ({patch_h}x{patch_w})"
+        )));
+    }
+    let mut reference_rows = 0usize;
+    for (idx, &(rh, rw)) in ref_latent_grids.iter().enumerate() {
+        if rh == 0 || rw == 0 || !rh.is_multiple_of(patch_h) || !rw.is_multiple_of(patch_w) {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "reference {idx} latent grid ({rh}x{rw}) must be positive multiples of ({patch_h}x{patch_w})"
+            )));
+        }
+        reference_rows += ((rh / patch_h) * (rw / patch_w)) as usize;
+    }
+    let texts = text_tags.len();
+    let target_rows = ((target_latent_h / patch_h) * (target_latent_w / patch_w)) as usize;
+    let total_tokens = texts + reference_rows + target_rows;
+
+    let mut position_ids = vec![[0.0f64; 3]; total_tokens];
+    for (i, slot) in position_ids.iter_mut().enumerate().take(texts) {
+        slot[0] = i as f64;
+    }
+
+    let mut cursor = texts;
+    let mut time = texts as f64;
+    for &(rh, rw) in ref_latent_grids {
+        let (grid, _) = frame_position_grid(rh, rw, patch_h, patch_w);
+        for &(hv, wv) in &grid {
+            position_ids[cursor] = [time, hv, wv];
+            cursor += 1;
+        }
+        time += 1.0;
+    }
+    let (target_grid, _) = frame_position_grid(target_latent_h, target_latent_w, patch_h, patch_w);
+    for &(hv, wv) in &target_grid {
+        position_ids[cursor] = [time, hv, wv];
+        cursor += 1;
+    }
+    debug_assert_eq!(cursor, total_tokens);
+
+    let mut token_tags = Vec::with_capacity(total_tokens);
+    token_tags.extend_from_slice(text_tags);
+    token_tags.resize(total_tokens, H3_IMAGE_TAG);
+
+    Ok(H3ImagePackedLayout {
+        position_ids,
+        token_tags,
+        text_indices: 0..texts,
+        image_indices: texts..total_tokens,
+        output_indices: (texts + reference_rows)..total_tokens,
+        reference_rows,
+        target_rows,
+        total_tokens,
+    })
+}
+
+/// Build the deduplicated FP32 per-row timestep plan for `minimax-h3-image` step `step_idx` (`0..6`):
+/// text & target-image rows receive `t = f32(1 - sigma_i)`; reference-picture rows receive
+/// `H3_IMAGE_NOISE_AUG = 0.999`.
+pub fn h3_image_step_timesteps(
+    layout: &H3ImagePackedLayout,
+    step_idx: usize,
+) -> Result<StepTimestepPlan> {
+    if step_idx >= H3_IMAGE_STEPS {
+        return Err(MinimaxH3Error::Schedule(format!(
+            "minimax-h3-image step_idx {step_idx} out of bounds (expected 0..{H3_IMAGE_STEPS})"
+        )));
+    }
+    let t = h3_image_timesteps()[step_idx];
+    let mut row_ts = vec![t; layout.total_tokens];
+    let ref_start = layout.image_indices.start;
+    let ref_end = ref_start + layout.reference_rows;
+    for slot in &mut row_ts[ref_start..ref_end] {
+        *slot = H3_IMAGE_NOISE_AUG;
+    }
+    let mut unique: Vec<f32> = Vec::new();
+    for &v in &row_ts {
+        if !unique.iter().any(|&u| u.to_bits() == v.to_bits()) {
+            unique.push(v);
+        }
+    }
+    unique.sort_by(|a, b| a.total_cmp(b));
+    let timestep_indices: Vec<usize> = row_ts
+        .iter()
+        .map(|&v| {
+            unique
+                .iter()
+                .position(|&u| u.to_bits() == v.to_bits())
+                .expect("unique timestep present")
+        })
+        .collect();
+    Ok(StepTimestepPlan {
+        unique_timesteps: unique,
+        timestep_indices,
+    })
+}
+
+/// Exact single-stream RNG draw outputs for `minimax-h3-image`, preserving Diffusers' exact draw order:
+/// 1. Each reference picture's VAE posterior sample noise (`[1, 24, raw_h_i, raw_w_i]`),
+/// 2. Target image initial noise (`[1, 24, 1, target_h, target_w]`),
+/// 3. Each reference picture's conditioning noise (`[1, 24, (raw_h_i / 2) * 2, (raw_w_i / 2) * 2]`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct H3ImageRngDraws {
+    pub posterior_noise: Vec<(u32, u32, Vec<f32>)>,
+    pub target_noise: Vec<f32>,
+    pub reference_noise: Vec<(u32, u32, Vec<f32>)>,
+}
+
+/// Draw all Gaussian tensors from one [`GaussianRng`] in `minimax-h3-image`'s exact Diffusers order.
+pub fn draw_h3_image_rng<R: GaussianRng>(
+    rng: &mut R,
+    ref_raw_latent_grids: &[(u32, u32)],
+    target_latent_h: u32,
+    target_latent_w: u32,
+) -> Result<H3ImageRngDraws> {
+    if ref_raw_latent_grids.len() > H3_IMAGE_MAX_PICTURES {
+        return Err(MinimaxH3Error::InvalidRequest(format!(
+            "minimax-h3-image supports at most {H3_IMAGE_MAX_PICTURES} reference pictures, got {}",
+            ref_raw_latent_grids.len()
+        )));
+    }
+    // 1. Posterior sample noise for each reference picture at its raw 16-px latent grid.
+    let mut posterior_noise = Vec::with_capacity(ref_raw_latent_grids.len());
+    for (idx, &(rh, rw)) in ref_raw_latent_grids.iter().enumerate() {
+        let label = format!("ref_{idx}_posterior");
+        let vals = rng.draw_normal(&label, &[1, H3_IMAGE_LATENT_CHANNELS, rh as usize, rw as usize]);
+        posterior_noise.push((rh, rw, vals));
+    }
+    // 2. Target image initial noise `[1, 24, 1, target_h, target_w]`.
+    let target_noise = rng.draw_normal(
+        "target_image",
+        &[
+            1,
+            H3_IMAGE_LATENT_CHANNELS,
+            1,
+            target_latent_h as usize,
+            target_latent_w as usize,
+        ],
+    );
+    // 3. Conditioning noise for each reference picture cropped to even patch multiples.
+    let mut reference_noise = Vec::with_capacity(ref_raw_latent_grids.len());
+    for (idx, &(rh, rw)) in ref_raw_latent_grids.iter().enumerate() {
+        let eh = (rh / 2) * 2;
+        let ew = (rw / 2) * 2;
+        let label = format!("ref_{idx}_noise");
+        let vals = rng.draw_normal(&label, &[1, H3_IMAGE_LATENT_CHANNELS, eh as usize, ew as usize]);
+        reference_noise.push((eh, ew, vals));
+    }
+    Ok(H3ImageRngDraws {
+        posterior_noise,
+        target_noise,
+        reference_noise,
+    })
+}
+
+/// Mix each normalized reference latent with its conditioning noise at `NOISE_AUG = 0.999`
+/// (`0.999 * ref + 0.001 * noise`), patchify `(1, 2, 2)`, and concatenate `[refs | target_noise]`
+/// into flat `[reference_rows + target_rows, 96]` FP32 patch rows.
+pub fn pack_h3_image_latents(
+    references: &[(u32, u32, &[f32])],
+    reference_noise: &[(u32, u32, &[f32])],
+    target_noise: &[f32],
+    target_latent_h: u32,
+    target_latent_w: u32,
+) -> Result<(Vec<f32>, usize)> {
+    if references.len() != reference_noise.len() {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "references len ({}) != reference_noise len ({})",
+            references.len(),
+            reference_noise.len()
+        )));
+    }
+    let level = H3_IMAGE_NOISE_AUG;
+    let inv_level = 1.0f32 - level;
+    let mut rows = Vec::new();
+    let mut ref_row_count = 0usize;
+
+    for (idx, (&(rh, rw, r_vals), &(nh, nw, n_vals))) in
+        references.iter().zip(reference_noise.iter()).enumerate()
+    {
+        if rh != nh || rw != nw || r_vals.len() != n_vals.len() {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "reference {idx} latent/noise shape mismatch: ({rh}x{rw}, {}) vs ({nh}x{nw}, {})",
+                r_vals.len(),
+                n_vals.len()
+            )));
+        }
+        let mixed: Vec<f32> = r_vals
+            .iter()
+            .zip(n_vals.iter())
+            .map(|(&lat, &eps)| level * lat + inv_level * eps)
+            .collect();
+        let patched = patchify_video_latents(
+            &mixed,
+            H3_IMAGE_LATENT_CHANNELS,
+            1,
+            rh as usize,
+            rw as usize,
+        )?;
+        ref_row_count += ((rh / 2) * (rw / 2)) as usize;
+        rows.extend_from_slice(&patched);
+    }
+
+    let target_patched = patchify_video_latents(
+        target_noise,
+        H3_IMAGE_LATENT_CHANNELS,
+        1,
+        target_latent_h as usize,
+        target_latent_w as usize,
+    )?;
+    rows.extend_from_slice(&target_patched);
+    Ok((rows, ref_row_count))
+}
+
+/// Invert `(1, 2, 2)` patchification on target image rows `[target_rows, 96]` back to
+/// `[1, 24, latent_h, latent_w]` (matching `minimax_h3_image/model.py::_unpatchify`).
+pub fn unpatchify_h3_image_rows(
+    rows: &[f32],
+    latent_h: u32,
+    latent_w: u32,
+) -> Result<Vec<f32>> {
+    let (lh, lw) = (latent_h as usize, latent_w as usize);
+    if lh == 0 || lw == 0 || !lh.is_multiple_of(2) || !lw.is_multiple_of(2) {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "unpatchify_h3_image_rows expects positive even latent dims, got ({lh}x{lw})"
+        )));
+    }
+    let gh = lh / 2;
+    let gw = lw / 2;
+    let patch_dim = H3_IMAGE_LATENT_CHANNELS * 4;
+    let expected = gh * gw * patch_dim;
+    if rows.len() != expected {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "unpatchify_h3_image_rows input len {} != expected {expected} ([{}, {patch_dim}])",
+            rows.len(),
+            gh * gw
+        )));
+    }
+    let mut out = vec![0.0f32; H3_IMAGE_LATENT_CHANNELS * lh * lw];
+    for py in 0..gh {
+        for px in 0..gw {
+            let tok = &rows[(py * gw + px) * patch_dim..(py * gw + px + 1) * patch_dim];
+            for c in 0..H3_IMAGE_LATENT_CHANNELS {
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let dst = (c * lh + py * 2 + dy) * lw + px * 2 + dx;
+                        out[dst] = tok[c * 4 + dy * 2 + dx];
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Shared 4-for-1 VAE Wiring (`H3VaeEncoder` + `H3ViTDecoder(Image2d)`)
+// ============================================================================
+
+/// Shared 4-for-1 VAE bridge for `minimax-h3-image`:
+/// - Encodes reference RGB8 images through [`H3VaeEncoder`] with caller-supplied posterior noise,
+///   FP16 round-trip, even-patch cropping, and per-channel `(z - mean) / std` normalization.
+/// - Decodes normalized `[1, 24, H_lat, W_lat]` image latents through [`H3ViTDecoder`] in
+///   [`H3DecoderMode::Image2d`] mode into interleaved `RGB8` [`Rgb8FrameChunk`].
+#[derive(Debug)]
+pub struct H3ImageVaeBridge {
+    pub encoder: H3VaeEncoder,
+    pub decoder: H3ViTDecoder,
+}
+
+impl H3ImageVaeBridge {
+    /// Wrap a loaded [`H3VaeEncoder`] and [`H3ViTDecoder`], enforcing `H3DecoderMode::Image2d`.
+    pub fn new(encoder: H3VaeEncoder, decoder: H3ViTDecoder) -> Result<Self> {
+        if decoder.config.mode != H3DecoderMode::Image2d {
+            return Err(MinimaxH3Error::Config(format!(
+                "H3ImageVaeBridge requires H3DecoderMode::Image2d (got {:?})",
+                decoder.config.mode
+            )));
+        }
+        Ok(Self { encoder, decoder })
+    }
+
+    /// Encode one reference RGB8 image (`[height, width, 3]`, already bounded to `VAE_EDGES`)
+    /// using the exact Diffusers `MiniMaxH3ImageEditVaeEncoderStep`:
+    /// crop to 16-px cells -> ImageNet normalize -> `H3VaeEncoder` -> posterior sample with
+    /// `posterior_noise` -> FP16 round-trip -> crop to even `(2×2)` patches -> `(z - mean) / std`.
+    pub fn encode_reference_rgb8(
+        &self,
+        ctx: &StepCtx,
+        rgb8: &[u8],
+        width: usize,
+        height: usize,
+        posterior_noise: &[f32],
+        use_tiling: bool,
+    ) -> Result<Tensor> {
+        let ratio = self.encoder.config.spatial_compression_ratio();
+        let crop_h = (height / ratio) * ratio;
+        let crop_w = (width / ratio) * ratio;
+        if crop_h < 2 * ratio || crop_w < 2 * ratio {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "reference image ({width}x{height}) crops to ({crop_w}x{crop_h}) < {}x{}",
+                2 * ratio,
+                2 * ratio
+            )));
+        }
+        // Crop to whole 16-px cells before ImageNet normalization.
+        let mut cropped = Vec::with_capacity(crop_h * crop_w * 3);
+        for y in 0..crop_h {
+            let row_start = y * width * 3;
+            cropped.extend_from_slice(&rgb8[row_start..row_start + crop_w * 3]);
+        }
+        let norm_vals = normalize_rgb8_frames_to_ncthw(&cropped, 1, crop_h, crop_w)?;
+        let act_dtype = self.encoder.weights.conv_in.conv.weight.dtype;
+        let pixels =
+            upload_tensor_matching_dtype(ctx, &norm_vals, &[1, 3, 1, crop_h, crop_w], act_dtype)?;
+        let moments = self.encoder.encode_clip(ctx, &pixels, use_tiling)?;
+        let (lat_h, lat_w) = (moments.dim(3)?, moments.dim(4)?);
+        let lc = self.encoder.config.latent_channels;
+        let expected_noise = lc * lat_h * lat_w;
+        if posterior_noise.len() != expected_noise {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "encode_reference_rgb8 posterior_noise len {} != expected {expected_noise} ([1, {lc}, 1, {lat_h}, {lat_w}])",
+                posterior_noise.len(),
+            )));
+        }
+        // Sample `mu + exp(0.5 * clamp(logvar, -30, 20)) * posterior_noise` in strict FP32.
+        let m_vals = ctx.to_host_f32(&moments.contiguous(ctx)?)?;
+        let (mu, logvar) = m_vals.split_at(expected_noise);
+        let sampled_vals: Vec<f32> = (0..expected_noise)
+            .map(|i| mu[i] + (0.5 * logvar[i].clamp(-30.0, 20.0)).exp() * posterior_noise[i])
+            .collect();
+        let sampled = ctx.from_host_f32(&sampled_vals, [1, lc, 1, lat_h, lat_w])?;
+        let f16_rt = round_trip_f16_tensor(ctx, &sampled)?;
+        let even_h = (lat_h / 2) * 2;
+        let even_w = (lat_w / 2) * 2;
+        let cropped_lat = f16_rt
+            .narrow(3, 0, even_h)?
+            .narrow(4, 0, even_w)?
+            .contiguous(ctx)?;
+        let stats = self.encoder.config.latent_stats()?;
+        let norm_5d = stats.normalize_tensor(ctx, &cropped_lat)?;
+        Ok(norm_5d
+            .contiguous(ctx)?
+            .view([1, self.encoder.config.latent_channels, even_h, even_w])?)
+    }
+
+    /// Decode normalized `[1, 24, H_lat, W_lat]` image latents through shared `H3ViTDecoder(Image2d)`
+    /// into interleaved `RGB8` bytes (`[1, H_lat * 16, W_lat * 16, 3]`).
+    pub fn decode_image_rgb8(
+        &mut self,
+        ctx: &mut StepCtx,
+        z_normalized_4d: &Tensor,
+        use_tiling: bool,
+    ) -> Result<Rgb8FrameChunk> {
+        if z_normalized_4d.ndim() != 4 {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "H3ImageVaeBridge::decode_image_rgb8 expects 4D [1, 24, H, W], got {:?}",
+                z_normalized_4d.shape()
+            )));
+        }
+        let stats = self.decoder.config.latent_stats()?;
+        let z_denorm = stats.denormalize_tensor(ctx, z_normalized_4d)?;
+        let decoded = self.decoder.decode_clip(ctx, &z_denorm, use_tiling)?;
+        let (h, w) = (decoded.dim(2)?, decoded.dim(3)?);
+        let vals = ctx.to_host_f32(&decoded.contiguous(ctx)?)?;
+        let data = denormalize_ncthw_to_rgb8_frames(&vals, 1, h, w)?;
+        Ok(Rgb8FrameChunk {
+            num_frames: 1,
+            height: h,
+            width: w,
+            data,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ref2va::DeterministicNormalRng;
+
+    #[test]
+    fn h3_image_canvas_snapping_bounds_and_short_edge_clamping() {
+        let cfg = MinimaxH3ImageConfig::canonical();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.max_pictures, 16);
+        assert_eq!(cfg.grid, 32);
+
+        // Official 16 MP presets from `minimax_h3_image/__init__.py`:
+        // 1:1 -> 4096x4096, 16:9 -> 5472x3072, 21:9 -> 6272x2688.
+        assert_eq!(cfg.snap_canvas(1.0, 1.0, 16.0).unwrap(), (4096, 4096));
+        assert_eq!(cfg.snap_canvas(16.0, 9.0, 16.0).unwrap(), (5472, 3072));
+        assert_eq!(cfg.snap_canvas(21.0, 9.0, 16.0).unwrap(), (6272, 2688));
+        assert_eq!(cfg.snap_canvas(9.0, 21.0, 16.0).unwrap(), (2688, 6272));
+
+        // Reject out-of-range megapixels (< 4 or > 20) and aspect (> 21:9 or < 9:21).
+        assert!(cfg.snap_canvas(1.0, 1.0, 3.9).is_err());
+        assert!(cfg.snap_canvas(1.0, 1.0, 20.1).is_err());
+        assert!(cfg.snap_canvas(25.0, 9.0, 16.0).is_err());
+        assert!(cfg.snap_canvas(9.0, 25.0, 16.0).is_err());
+
+        // `fit_canvas` clamps cleanly into `[4..=20]` MP and `[9/21..=21/9]`.
+        let (fw, fh) = cfg.fit_canvas(30.0, 9.0, 16.0).unwrap();
+        assert_eq!((fw, fh), (6272, 2688));
+
+        // `bound_short_edge`: preserves size within [1024..=2048], scales smaller/larger onto 32-grid.
+        assert_eq!(bound_short_edge(1536, 1024, H3_IMAGE_VAE_SHORT_EDGES).unwrap(), (1536, 1024));
+        assert_eq!(bound_short_edge(512, 512, H3_IMAGE_VAE_SHORT_EDGES).unwrap(), (1024, 1024));
+        assert_eq!(bound_short_edge(4096, 4096, H3_IMAGE_VAE_SHORT_EDGES).unwrap(), (2048, 2048));
+        assert_eq!(reference_latent_grid(1024, 1024).unwrap(), (64, 64));
+    }
+
+    #[test]
+    fn h3_image_6_step_schedule_adaln_tables_and_euler_step() {
+        let ts = h3_image_timesteps();
+        let sigmas = h3_image_sigmas_f32();
+        assert_eq!(ts.len(), 6);
+        assert_eq!(sigmas.len(), 7);
+        assert_eq!(ts[0], 0.0f32);
+        assert_eq!(sigmas[0], 1.0f32);
+        assert_eq!(sigmas[6], 0.0f32);
+        for i in 0..6 {
+            assert!(sigmas[i] > sigmas[i + 1], "sigmas must strictly decrease");
+            assert!((ts[i] - (1.0f32 - sigmas[i])).abs() < 1e-6);
+        }
+
+        // AdaLN table covers all 6 steps for IMAGE_TAG & TEXT_TAG plus NOISE_AUG=0.999 for IMAGE_TAG.
+        let layout = h3_image_adaln_table_layout().unwrap();
+        assert_eq!(layout.num_timesteps(), 7); // 6 step timesteps + 0.999
+        assert_eq!(layout.num_block_rows(), 13); // 6*2 + 1 (0.999, IMAGE_TAG)
+
+        // Euler step updates target rows in FP32 without CFG.
+        let mut x = vec![1.0f32, -0.5, 0.25, 0.0];
+        let v = vec![0.5f32, 1.0, -2.0, 4.0];
+        let dt0 = sigmas[0] - sigmas[1];
+        h3_image_euler_step_f32(&mut x, &v, 0).unwrap();
+        assert!((x[0] - (1.0 + dt0 * 0.5)).abs() < 1e-6);
+        assert!((x[3] - (dt0 * 4.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn h3_image_16_ref_packing_rng_order_and_6_head_fp32_output() {
+        // Pack 16 references (max allowed) + target image with ZERO audio rows.
+        let ref_grids: Vec<(u32, u32)> = (0..16).map(|_| (4u32, 4u32)).collect();
+        let text_tags = vec![H3_IMAGE_TEXT_TAG, H3_IMAGE_TEXT_TAG, H3_IMAGE_IMAGE_TAG_CHECK];
+        let packed = build_h3_image_packed_layout(&text_tags, &ref_grids, 4, 4).unwrap();
+        assert_eq!(packed.reference_rows, 16 * 4);
+        assert_eq!(packed.target_rows, 4);
+        assert_eq!(packed.total_tokens, 3 + 64 + 4);
+        assert_eq!(packed.text_indices, 0..3);
+        assert_eq!(packed.image_indices, 3..71);
+        assert_eq!(packed.output_indices, 67..71);
+        // Check FP64 rotary times: text 0,1,2 -> ref 0 at 3.0 -> ... -> ref 15 at 18.0 -> target at 19.0.
+        assert_eq!(packed.position_ids[0][0], 0.0);
+        assert_eq!(packed.position_ids[2][0], 2.0);
+        assert_eq!(packed.position_ids[3][0], 3.0);
+        assert_eq!(packed.position_ids[66][0], 18.0);
+        assert_eq!(packed.position_ids[67][0], 19.0);
+        assert!(packed.token_tags[3..].iter().all(|&t| t == H3_IMAGE_TAG));
+
+        // 17 references must be refused loudly.
+        let too_many: Vec<(u32, u32)> = (0..17).map(|_| (4u32, 4u32)).collect();
+        assert!(build_h3_image_packed_layout(&text_tags, &too_many, 4, 4).is_err());
+
+        // Step timesteps assign NOISE_AUG = 0.999 to reference rows and `t_step` to text/target rows.
+        let step0 = h3_image_step_timesteps(&packed, 0).unwrap();
+        assert_eq!(step0.unique_timesteps, vec![0.0f32, H3_IMAGE_NOISE_AUG]);
+        assert_eq!(step0.timestep_indices[0], 0); // text
+        assert_eq!(step0.timestep_indices[3], 1); // ref_0 -> 0.999
+        assert_eq!(step0.timestep_indices[67], 0); // target -> 0.0
+
+        // Verify exact single-stream RNG draw order: posterior[0..k], target, ref_noise[0..k].
+        let raw_grids = [(5u32, 4u32), (4u32, 5u32)];
+        let mut rng_a = DeterministicNormalRng::new(999);
+        let draws = draw_h3_image_rng(&mut rng_a, &raw_grids, 4, 4).unwrap();
+        let mut rng_b = DeterministicNormalRng::new(999);
+        assert_eq!(draws.posterior_noise[0].2, rng_b.draw_normal("p0", &[1, 24, 5, 4]));
+        assert_eq!(draws.posterior_noise[1].2, rng_b.draw_normal("p1", &[1, 24, 4, 5]));
+        assert_eq!(draws.target_noise, rng_b.draw_normal("t", &[1, 24, 1, 4, 4]));
+        assert_eq!(draws.reference_noise[0].2, rng_b.draw_normal("r0", &[1, 24, 4, 4]));
+        assert_eq!(draws.reference_noise[1].2, rng_b.draw_normal("r1", &[1, 24, 4, 4]));
+        assert_eq!(
+            rng_a.trace.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+            vec!["ref_0_posterior", "ref_1_posterior", "target_image", "ref_0_noise", "ref_1_noise"]
+        );
+
+        // Verify pack + unpatchify round-trip on target image rows.
+        let ref0 = vec![1.0f32; 24 * 4 * 4];
+        let (packed_lat, ref_rows) = pack_h3_image_latents(
+            &[(4, 4, &ref0)],
+            &[(4, 4, &draws.reference_noise[0].2)],
+            &draws.target_noise,
+            4,
+            4,
+        )
+        .unwrap();
+        assert_eq!(ref_rows, 4);
+        let unpatched = unpatchify_h3_image_rows(&packed_lat[ref_rows * 96..], 4, 4).unwrap();
+        assert_eq!(unpatched, draws.target_noise);
+
+        // Verify 6-head FP32 output selection (`pdd_proj_out.{0..5}`) + DiT manifest excludes audio heads.
+        let mut heads = Vec::new();
+        for s in 0..6 {
+            let mut w = vec![0.0f32; 4 * 8];
+            for o in 0..4 {
+                w[o * 8 + o] = (s + 1) as f32;
+            }
+            let b = vec![(s as f32) * 10.0; 4];
+            heads.push((w, b));
+        }
+        let bank = H3ImagePddHeads::from_per_step_weights(4, 8, heads).unwrap();
+        assert_eq!(bank.num_heads(), 6);
+        let x = [1.0f32, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0];
+        let y0 = bank.project_step_f32(0, &x, 1).unwrap();
+        let y5 = bank.project_step_f32(5, &x, 1).unwrap();
+        assert_eq!(y0, vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(y5, vec![56.0, 62.0, 68.0, 74.0]);
+        assert!(bank.project_step_f32(6, &x, 1).is_err());
+
+        let manifest = h3_image_dit_weight_manifest(&MinimaxH3ImageConfig::canonical()).unwrap();
+        assert!(!manifest.weights.iter().any(|w| w.key.contains("audio_proj")));
+        assert!(!manifest.weights.iter().any(|w| w.key == "proj_out.weight"));
+        for i in 0..6 {
+            let wk = format!("pdd_proj_out.{i}.weight");
+            let bk = format!("pdd_proj_out.{i}.bias");
+            let w_entry = manifest.weights.iter().find(|w| w.key == wk).unwrap();
+            let b_entry = manifest.weights.iter().find(|w| w.key == bk).unwrap();
+            assert_eq!(w_entry.dtype, DType::F32);
+            assert_eq!(b_entry.dtype, DType::F32);
+            assert_eq!(w_entry.shape.as_slice(), &[96, 5376]);
+            assert_eq!(b_entry.shape.as_slice(), &[96]);
+        }
+    }
+
+    const H3_IMAGE_IMAGE_TAG_CHECK: u8 = H3_IMAGE_TAG;
+
+    #[test]
+    fn h3_image_vae_bridge_roundtrips_shared_encoder_and_image2d_decoder() {
+        use strassen::kernels::QuantLane;
+
+        let enc_cfg = H3VaeEncoderConfig {
+            in_channels: 3,
+            latent_channels: 4,
+            block_out_channels: vec![4, 8],
+            layers_per_block: 1,
+            spatial_downsample_factors: vec![2, 2],
+            temporal_downsample_factors: vec![2, 2],
+            norm_num_groups: 2,
+            norm_eps: 1e-6,
+            clip_length: 5,
+            token_drop: 1,
+            tile_size: 16,
+            min_overlap: 8,
+            tile_batch_size: 2,
+            latents_mean: vec![0.0; 4],
+            latents_std: vec![1.0; 4],
+        };
+        let dec_cfg = H3ViTDecoderConfig {
+            mode: H3DecoderMode::Image2d,
+            latent_channels: 4,
+            out_channels: 3,
+            num_layers: 1,
+            num_attention_heads: 2,
+            attention_head_dim: 8,
+            ffn_mult: 2,
+            num_register_tokens: 2,
+            rope_theta: 100.0,
+            rope_dim_ratio: 0.5,
+            norm_eps: 1e-5,
+            patch_size_t: 1,
+            patch_size_s: 4,
+            clip_length: 1,
+            token_drop: 0,
+            tile_size: 16,
+            min_overlap: 8,
+            tile_batch_size: 2,
+            latents_mean: vec![0.0; 4],
+            latents_std: vec![1.0; 4],
+        };
+        let loader = WeightLoader::synthetic(QuantLane::Bf16, 4242);
+        let encoder = H3VaeEncoder::load(enc_cfg, &loader).unwrap();
+        let decoder = H3ViTDecoder::load(dec_cfg, &loader).unwrap();
+        let mut bridge = H3ImageVaeBridge::new(encoder, decoder).unwrap();
+
+        let mut ctx = StepCtx::new(32 * 1024 * 1024);
+        ctx.begin_step();
+        let rgb8: Vec<u8> = (0..16 * 16 * 3).map(|i| ((i * 13) % 256) as u8).collect();
+        let noise = vec![0.0f32; 4 * 4 * 4];
+        let lat = bridge
+            .encode_reference_rgb8(&ctx, &rgb8, 16, 16, &noise, false)
+            .unwrap();
+        assert_eq!(lat.shape(), &[1, 4, 4, 4]);
+        let decoded = bridge.decode_image_rgb8(&mut ctx, &lat, false).unwrap();
+        assert_eq!(decoded.num_frames, 1);
+        assert_eq!(decoded.width, 16);
+        assert_eq!(decoded.height, 16);
+        assert_eq!(decoded.data.len(), 16 * 16 * 3);
+    }
+}
