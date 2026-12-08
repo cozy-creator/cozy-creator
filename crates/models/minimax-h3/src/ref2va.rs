@@ -192,8 +192,11 @@ fn fill_audio_positions(
     width_grid: &[f64],
     audio_channels: usize,
 ) {
-    let w_left = width_grid[0];
-    let w_right = *width_grid.last().unwrap_or(&w_left);
+    if num_audio_latents == 0 || audio_channels == 0 {
+        return;
+    }
+    let w_left = width_grid.first().copied().unwrap_or(0.0);
+    let w_right = width_grid.last().copied().unwrap_or(w_left);
     for ch in 0..audio_channels {
         let w_coord = if ch == 0 { w_left } else { w_right };
         let base = start + ch * num_audio_latents;
@@ -465,7 +468,29 @@ impl Ref2VaPackedPlan {
         let mut num_ref_video_rows = 0usize;
         let mut num_ref_audio_rows = 0usize;
         for r in references {
-            if let Some([tf, lh, lw]) = r.visual_shape {
+            if !r.has_audio && r.audio_rows > 0 {
+                return Err(MinimaxH3Error::Geometry(format!(
+                    "reference of kind {:?} has has_audio=false with non-zero audio_rows ({})",
+                    r.kind, r.audio_rows
+                )));
+            }
+            if r.kind == RefKind::Audio {
+                if r.visual_shape.is_some() {
+                    return Err(MinimaxH3Error::Geometry(
+                        "audio reference must not specify visual_shape".into(),
+                    ));
+                }
+                if !r.has_audio {
+                    return Err(MinimaxH3Error::Geometry(
+                        "audio reference must set has_audio=true".into(),
+                    ));
+                }
+            } else if let Some([tf, lh, lw]) = r.visual_shape {
+                if lh == 0 || lw == 0 {
+                    return Err(MinimaxH3Error::Geometry(format!(
+                        "reference latent spatial dims ({lh}, {lw}) must be positive"
+                    )));
+                }
                 if !lh.is_multiple_of(patch_h) || !lw.is_multiple_of(patch_w) {
                     return Err(MinimaxH3Error::Geometry(format!(
                         "reference latent spatial dims ({lh}, {lw}) must be divisible by patch ({patch_h}, {patch_w})"
@@ -473,7 +498,7 @@ impl Ref2VaPackedPlan {
                 }
                 num_ref_video_rows +=
                     (tf as usize) * ((lh / patch_h) as usize) * ((lw / patch_w) as usize);
-            } else if matches!(r.kind, RefKind::Image | RefKind::Video) {
+            } else {
                 return Err(MinimaxH3Error::Geometry(format!(
                     "reference of kind {:?} missing visual_shape",
                     r.kind
@@ -728,6 +753,11 @@ impl Ref2VaPackedPlan {
         guide_video_rows: &[f32],
         guide_audio_rows: Option<&[f32]>,
     ) -> Result<usize> {
+        if !self.row_timestep_plan.is_empty() {
+            return Err(MinimaxH3Error::Schedule(
+                "apply_guide_rows must be called before build_timestep_plan".into(),
+            ));
+        }
         if !guide_video_rows.len().is_multiple_of(self.video_patch_dim) {
             return Err(MinimaxH3Error::Geometry(
                 "guide_video_rows length must be a multiple of video_patch_dim".into(),
@@ -831,6 +861,11 @@ impl Ref2VaPackedPlan {
         anchor_video_rows: &[f32],
         anchor: KeyframeAnchor,
     ) -> Result<usize> {
+        if !self.row_timestep_plan.is_empty() {
+            return Err(MinimaxH3Error::Schedule(
+                "apply_anchor_rows must be called before build_timestep_plan".into(),
+            ));
+        }
         if !anchor_video_rows.len().is_multiple_of(self.video_patch_dim) {
             return Err(MinimaxH3Error::Geometry(
                 "anchor_video_rows length must be a multiple of video_patch_dim".into(),
@@ -2048,5 +2083,27 @@ mod tests {
         // Condition video row sits at t = 0.999 (slot 2), tag = 0 -> adaln row = 2*3 + 0 = 6.
         let cond_vid_row = plan.video_indices[0];
         assert_eq!(adaln[cond_vid_row], 2 * 3 + usize::from(H3_VIDEO_TAG));
+
+        // Calling apply_guide_rows / apply_anchor_rows after build_timestep_plan must be refused.
+        assert!(matches!(
+            plan.apply_guide_rows(&[0.0_f32; 4 * 8], None),
+            Err(MinimaxH3Error::Schedule(_))
+        ));
+        assert!(matches!(
+            plan.apply_anchor_rows(&[0.0_f32; 4 * 8], KeyframeAnchor::First),
+            Err(MinimaxH3Error::Schedule(_))
+        ));
+
+        // Malformed RefLayoutEntry (zero spatial dim, inconsistent has_audio=false with audio_rows>0) refused.
+        let bad_zero_dim = [RefLayoutEntry::image(0, 4)];
+        assert!(Ref2VaPackedPlan::build(&text_tags, &bad_zero_dim, 64, 64, 22, H3_PATCH_SIZE, 8, 4).is_err());
+        let bad_audio_mismatch = [RefLayoutEntry {
+            kind: RefKind::Audio,
+            has_audio: false,
+            is_public: true,
+            visual_shape: None,
+            audio_rows: 8,
+        }];
+        assert!(Ref2VaPackedPlan::build(&text_tags, &bad_audio_mismatch, 64, 64, 22, H3_PATCH_SIZE, 8, 4).is_err());
     }
 }

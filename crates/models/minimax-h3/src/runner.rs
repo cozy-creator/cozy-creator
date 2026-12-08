@@ -1274,12 +1274,14 @@ impl MinimaxH3Pipeline {
                     )?;
                     // Preserve already-evolved target video & audio latents on device whenever
                     // this rank's target slice is unchanged (always true on single-GPU!).
+                    // Never silently reset denoised latents back to step-0 noise mid-loop on
+                    // either CPU or CUDA; re-uploading from `plan` is only valid at `step_idx == 0`.
                     let same_tv = same_modality_coverage(&prev_target_v_runs, &stage.target_video_runs);
                     let same_ta = same_modality_coverage(&prev_target_a_runs, &stage.target_audio_runs);
                     if !same_tv || !same_ta {
-                        if world_size > 1 && self.engine.is_cuda() {
+                        if step_idx > 0 {
                             return Err(strassen::Error::Unsupported(
-                                "ClipRows::release() shifted target rows across live multi-GPU Ulysses ranks; release before dense steps or run single-GPU".into(),
+                                "ClipRows::release() shifted target rows across multi-rank Ulysses shards mid-loop; release at step 0 or run single-GPU".into(),
                             ));
                         }
                         target_video = upload_runs_bf16(
@@ -1323,15 +1325,15 @@ impl MinimaxH3Pipeline {
                 stage.s_start,
                 stage.s_len,
             );
-            let gh = geometry_hash(&[
+            let gh = ref2va_step_geometry_hash(
                 plan.total_tokens(),
                 stage.s_len,
                 h,
                 stage.eff_chunk,
                 world_size,
                 num_slots,
-                segments.len(),
-            ]);
+                &segments,
+            );
 
             let mut temb_silu = temb_silu_backing.narrow(0, 0, num_slots)?;
             let mut norm_out_mod = norm_out_mod_backing.narrow(0, 0, num_slots)?;
@@ -1631,6 +1633,34 @@ fn same_modality_coverage(a: &[PackedRun], b: &[PackedRun]) -> bool {
         flat_b.extend(r.modality_offset..r.modality_offset + r.len);
     }
     flat_a == flat_b
+}
+
+fn ref2va_step_geometry_hash(
+    total_tokens: usize,
+    s_len: usize,
+    h: usize,
+    eff_chunk: usize,
+    world_size: usize,
+    num_slots: usize,
+    segments: &[PackedSegment],
+) -> u64 {
+    let mut dims = Vec::with_capacity(7 + segments.len() * 4);
+    dims.extend_from_slice(&[
+        total_tokens,
+        s_len,
+        h,
+        eff_chunk,
+        world_size,
+        num_slots,
+        segments.len(),
+    ]);
+    for seg in segments {
+        dims.push(seg.start);
+        dims.push(seg.len);
+        dims.push(seg.t_slot);
+        dims.push(usize::from(seg.tag));
+    }
+    geometry_hash(&dims)
 }
 
 fn build_step_segments(
@@ -3004,5 +3034,77 @@ mod tests {
                     .all(|v| v.is_finite())
             );
         }
+
+        // 6. Verify `ref2va_step_geometry_hash` distinguishes swapped `t_slot` assignments even
+        //    when `segments.len()` and all `(start, len, tag)` match (e.g. `t_audio` crossing `0.999`).
+        let segs_before = [
+            PackedSegment { start: 0, len: 4, t_slot: 0, tag: H3_TEXT_TAG },
+            PackedSegment { start: 4, len: 8, t_slot: 2, tag: H3_VIDEO_TAG },
+            PackedSegment { start: 12, len: 10, t_slot: 1, tag: H3_AUDIO_TAG },
+            PackedSegment { start: 22, len: 28, t_slot: 0, tag: H3_VIDEO_TAG },
+        ];
+        let segs_swapped = [
+            PackedSegment { start: 0, len: 4, t_slot: 0, tag: H3_TEXT_TAG },
+            PackedSegment { start: 4, len: 8, t_slot: 1, tag: H3_VIDEO_TAG },
+            PackedSegment { start: 12, len: 10, t_slot: 2, tag: H3_AUDIO_TAG },
+            PackedSegment { start: 22, len: 28, t_slot: 0, tag: H3_VIDEO_TAG },
+        ];
+        assert_eq!(segs_before.len(), segs_swapped.len());
+        let gh_before = ref2va_step_geometry_hash(50, 50, 16, 50, 1, 4, &segs_before);
+        let gh_swapped = ref2va_step_geometry_hash(50, 50, 16, 50, 1, 4, &segs_swapped);
+        assert_ne!(
+            gh_before, gh_swapped,
+            "StepGraph geometry_hash must invalidate when segment t_slot ordering changes"
+        );
+
+        // 7. Verify mid-loop `ClipRows::release()` at `step_idx > 0` on multi-rank Ulysses
+        //    refuses loudly instead of silently resetting denoised latents on CPU!
+        let mut plan_ulysses_release = Ref2VaPackedPlan::build(
+            &text_tags,
+            &refs,
+            64,
+            64,
+            22,
+            H3_PATCH_SIZE,
+            cfg.video_patch_dim() as usize,
+            cfg.audio_in_channels as usize,
+        )
+        .unwrap();
+        let mut rng_u = DeterministicNormalRng::new(101);
+        pack_ref2va_noised_latents(
+            &mut plan_ulysses_release,
+            &mut rng_u,
+            &[
+                VisualConditionLatent { shape: [1, 2, 1, 4, 4], data: &img_cond },
+                VisualConditionLatent { shape: [1, 2, 7, 4, 4], data: &vid_cond },
+            ],
+            &[&vid_aud, &sa_aud],
+            None,
+            &[],
+            2,
+        )
+        .unwrap();
+        plan_ulysses_release.build_timestep_plan(&schedule).unwrap();
+        let mut clips_u = ClipRows::new(&plan_ulysses_release, &refs, 0).unwrap();
+        let pg0 = ProcessGroup::simulated_cpu(2, 0).unwrap();
+        let mut pipe_u =
+            MinimaxH3Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 77, false)
+                .unwrap()
+                .with_dist(pg0)
+                .with_scratch_bytes(8 * 1024 * 1024);
+        let mut cb_u = NoopCallbacks::new();
+        let err_u = pipe_u
+            .denoise_ref2va(
+                &mut plan_ulysses_release,
+                Some(&mut clips_u),
+                &schedule,
+                &prompt_embeds,
+                QuantPolicy::auto(),
+                AttentionPolicy::auto(),
+                &mut cb_u,
+            )
+            .err()
+            .expect("mid-loop ClipRows::release shifting multi-rank shards must fail loudly on CPU");
+        assert!(matches!(err_u, strassen::Error::Unsupported(_)), "got {err_u:?}");
     }
 }

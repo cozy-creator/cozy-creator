@@ -74,7 +74,7 @@ pub struct Rational {
     pub den: i64,
 }
 
-fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let t = a % b;
         a = b;
@@ -106,7 +106,7 @@ impl Rational {
         if n == 0 {
             return Ok(Self::ZERO);
         }
-        let g = gcd_u64(n.unsigned_abs(), d.unsigned_abs()) as i64;
+        let g = gcd_u128(u128::from(n.unsigned_abs()), u128::from(d.unsigned_abs())) as i64;
         Ok(Self {
             num: n / g,
             den: d / g,
@@ -172,8 +172,11 @@ impl Add for Rational {
     fn add(self, rhs: Self) -> Self {
         let num = i128::from(self.num) * i128::from(rhs.den)
             + i128::from(rhs.num) * i128::from(self.den);
+        if num == 0 {
+            return Self::ZERO;
+        }
         let den = i128::from(self.den) * i128::from(rhs.den);
-        let g = gcd_u64(num.unsigned_abs() as u64, den.unsigned_abs() as u64) as i128;
+        let g = gcd_u128(num.unsigned_abs(), den.unsigned_abs()) as i128;
         Self {
             num: (num / g) as i64,
             den: (den / g) as i64,
@@ -195,8 +198,11 @@ impl Mul for Rational {
     type Output = Self;
     fn mul(self, rhs: Self) -> Self {
         let num = i128::from(self.num) * i128::from(rhs.num);
+        if num == 0 {
+            return Self::ZERO;
+        }
         let den = i128::from(self.den) * i128::from(rhs.den);
-        let g = gcd_u64(num.unsigned_abs() as u64, den.unsigned_abs() as u64) as i128;
+        let g = gcd_u128(num.unsigned_abs(), den.unsigned_abs()) as i128;
         Self {
             num: (num / g) as i64,
             den: (den / g) as i64,
@@ -539,11 +545,14 @@ impl AVContext {
 
     /// Canvas `(height, width)` in pixels of the carried picture window, if present.
     pub fn canvas(&self) -> Option<(u32, u32)> {
-        self.video.as_ref().map(|v| {
-            (
-                (v.shape[3] as u32) * H3_VAE_SPATIAL_COMPRESSION,
-                (v.shape[4] as u32) * H3_VAE_SPATIAL_COMPRESSION,
-            )
+        self.video.as_ref().and_then(|v| {
+            let h = u32::try_from(v.shape[3])
+                .ok()?
+                .checked_mul(H3_VAE_SPATIAL_COMPRESSION)?;
+            let w = u32::try_from(v.shape[4])
+                .ok()?
+                .checked_mul(H3_VAE_SPATIAL_COMPRESSION)?;
+            Some((h, w))
         })
     }
 
@@ -582,18 +591,27 @@ impl AVContext {
             ));
         }
         if let Some(ref v) = self.video {
-            let expected: usize = v.shape.iter().copied().product();
+            if v.shape[0] != 1
+                || v.shape[1] != VIDEO_LATENT_CHANNELS
+                || !CONTEXT_LATENT_FRAMES.contains(&v.shape[2])
+            {
+                return Err(refuse_continuation(
+                    "context picture is outside the qualified H3 window or canvas",
+                ));
+            }
+            let expected: usize = v
+                .shape
+                .iter()
+                .copied()
+                .try_fold(1usize, usize::checked_mul)
+                .ok_or_else(|| refuse_continuation("context video shape overflows element count"))?;
             if v.data.len() != expected || !v.data.iter().all(|x| x.is_finite()) {
                 return Err(refuse_continuation(
                     "context video must hold finite float32 latents matching its shape",
                 ));
             }
             let canvas = self.canvas();
-            if v.shape[0] != 1
-                || v.shape[1] != VIDEO_LATENT_CHANNELS
-                || !CONTEXT_LATENT_FRAMES.contains(&v.shape[2])
-                || canvas.is_none_or(|(h, w)| !carries(h, w))
-            {
+            if canvas.is_none_or(|(h, w)| !carries(h, w)) {
                 return Err(refuse_continuation(
                     "context picture is outside the qualified H3 window or canvas",
                 ));
@@ -751,6 +769,7 @@ impl AVContext {
             .to_owned();
 
         let mut parsed: BTreeMap<&str, (Vec<usize>, Vec<f32>)> = BTreeMap::new();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
         for (key, val) in &root {
             if key == "__metadata__" {
                 continue;
@@ -778,24 +797,28 @@ impl AVContext {
                 .ok_or_else(|| refuse_continuation("missing tensor shape"))?;
             let mut shape = Vec::with_capacity(shape_arr.len());
             for dim in shape_arr {
-                let d = dim
+                let d_u64 = dim
                     .as_u64()
                     .ok_or_else(|| refuse_continuation("invalid tensor dimension"))?;
-                shape.push(d as usize);
+                let d = usize::try_from(d_u64)
+                    .map_err(|_| refuse_continuation("tensor dimension overflows usize"))?;
+                shape.push(d);
             }
             let offsets = obj
                 .get("data_offsets")
                 .and_then(serde_json::Value::as_array)
                 .filter(|a| a.len() == 2)
                 .ok_or_else(|| refuse_continuation("missing tensor data_offsets"))?;
-            let start = offsets[0]
+            let start_u64 = offsets[0]
                 .as_u64()
-                .ok_or_else(|| refuse_continuation("invalid start offset"))?
-                as usize;
-            let end = offsets[1]
+                .ok_or_else(|| refuse_continuation("invalid start offset"))?;
+            let end_u64 = offsets[1]
                 .as_u64()
-                .ok_or_else(|| refuse_continuation("invalid end offset"))?
-                as usize;
+                .ok_or_else(|| refuse_continuation("invalid end offset"))?;
+            let start = usize::try_from(start_u64)
+                .map_err(|_| refuse_continuation("start offset overflows usize"))?;
+            let end = usize::try_from(end_u64)
+                .map_err(|_| refuse_continuation("end offset overflows usize"))?;
 
             let elems: usize = shape
                 .iter()
@@ -809,6 +832,14 @@ impl AVContext {
                     "tensor data_offsets out of bounds or disagree with shape",
                 ));
             }
+            for &(prev_start, prev_end) in &ranges {
+                if start < prev_end && prev_start < end {
+                    return Err(refuse_continuation(
+                        "context tensor data_offsets overlap",
+                    ));
+                }
+            }
+            ranges.push((start, end));
             let raw = &body[start..end];
             let mut values = Vec::with_capacity(elems);
             for chunk in raw.as_chunks::<4>().0 {
@@ -990,6 +1021,11 @@ pub fn align_context_rows(
             return Err(refuse_continuation(
                 "suffix packed picture geometry is inconsistent",
             ));
+        }
+        if sample_frames < H3_LATENTS_PER_CHUNK {
+            return Err(refuse_continuation(format!(
+                "sample_frames ({sample_frames}) must be >= {H3_LATENTS_PER_CHUNK} when aligning a suffix"
+            )));
         }
         let suf_frames_lat = sv.shape[2];
         let per_frame = held / suf_frames_lat;
@@ -1574,6 +1610,59 @@ mod tests {
             sample_provenance(),
         )
         .is_err());
+
+        // 6. Crafted-header overflow regression (`[0, 24, 7, 2, 268435456]`, `data_offsets = [0, 0]`)
+        //    must return clean `Err(InvalidRequest)` instead of panicking in `canvas()` / `validate()`.
+        let crafted_header = serde_json::json!({
+            "__metadata__": {
+                "schema": CONTEXT_SCHEMA,
+                "audio_offset": "0",
+                "provenance": sample_provenance(),
+            },
+            "video": {
+                "dtype": "F32",
+                "shape": [0, 24, 7, 2, 268_435_456_u64],
+                "data_offsets": [0, 0],
+            }
+        });
+        let hdr_bytes = serde_json::to_vec(&crafted_header).unwrap();
+        let mut crafted = Vec::with_capacity(8 + hdr_bytes.len());
+        crafted.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        crafted.extend_from_slice(&hdr_bytes);
+        assert!(matches!(
+            AVContext::decode_safetensors(&crafted),
+            Err(MinimaxH3Error::InvalidRequest(_))
+        ));
+
+        // 7. Overlapping `video` and `audio` `data_offsets` intervals must be rejected cleanly.
+        let v_bytes = 24 * 7 * 4 * 4 * 4;
+        let a_bytes = 80 * 32 * 4;
+        let overlap_header = serde_json::json!({
+            "__metadata__": {
+                "schema": CONTEXT_SCHEMA,
+                "audio_offset": "0",
+                "provenance": sample_provenance(),
+            },
+            "video": {
+                "dtype": "F32",
+                "shape": [1, 24, 7, 4, 4],
+                "data_offsets": [0, v_bytes],
+            },
+            "audio": {
+                "dtype": "F32",
+                "shape": [80, 32],
+                "data_offsets": [0, a_bytes],
+            }
+        });
+        let oh_bytes = serde_json::to_vec(&overlap_header).unwrap();
+        let mut overlap_payload = Vec::with_capacity(8 + oh_bytes.len() + v_bytes);
+        overlap_payload.extend_from_slice(&(oh_bytes.len() as u64).to_le_bytes());
+        overlap_payload.extend_from_slice(&oh_bytes);
+        overlap_payload.resize(8 + oh_bytes.len() + v_bytes, 0);
+        assert!(matches!(
+            AVContext::decode_safetensors(&overlap_payload),
+            Err(MinimaxH3Error::InvalidRequest(_))
+        ));
     }
 
     #[test]
