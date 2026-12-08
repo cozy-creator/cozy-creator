@@ -18,6 +18,8 @@ pub enum ModelFamily {
     Flux3Klein,
     MinimaxH3,
     MinimaxH3Image,
+    #[serde(rename = "p-h3-image")]
+    PH3Image,
     QwenImage2,
     Ltx25,
     Sdxl,

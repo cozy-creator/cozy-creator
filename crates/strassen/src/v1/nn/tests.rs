@@ -2392,6 +2392,8 @@ fn xs238_t2_model_family_variants_and_v1_reexports() {
     use crate::v1::{ModelFamily, scheduler};
 
     for (variant, expected_json) in [
+        (ModelFamily::PH3Image, "\"p-h3-image\""),
+        (ModelFamily::Flux3Klein, "\"flux3-klein\""),
         (ModelFamily::Krea2, "\"krea2\""),
         (ModelFamily::MossImage, "\"moss-image\""),
         (ModelFamily::RelayVsr, "\"relay-vsr\""),

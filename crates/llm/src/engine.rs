@@ -3463,7 +3463,7 @@ pub mod live {
                         }
                         let imask = self.compute_text_image_pad_mask(&tokens, spec);
                         let need_all_logits =
-                            matches!(spec.targets.as_slice(), [HiddenStateTarget::FinalNorm]);
+                            spec.targets.contains(&HiddenStateTarget::FinalNorm);
                         if self.prefill_text_tokens_with_positions(
                             &mut tokens,
                             pos_ids.as_deref(),
@@ -3491,8 +3491,7 @@ pub mod live {
                         }
                     }
                     let imask = self.compute_text_image_pad_mask(&tokens, spec);
-                    let need_all_logits =
-                        matches!(spec.targets.as_slice(), [HiddenStateTarget::FinalNorm]);
+                    let need_all_logits = spec.targets.contains(&HiddenStateTarget::FinalNorm);
                     if self.prefill_text_tokens_with_positions(
                         &mut tokens,
                         pos_ids.as_deref(),
@@ -3949,6 +3948,39 @@ mod tests {
         assert_eq!(out.shape, [2, 3]);
         assert_eq!(out.captured_layers, vec!["result_norm"]);
         assert_eq!(out.token_tags, vec![TOKEN_TAG_TEXT, TOKEN_TAG_TEXT]);
+
+        // Mixed decoder LayerOut + FinalNorm (p-h3-image layers 12,18,24,30 + result_norm).
+        let mixed_targets = [
+            HiddenStateTarget::LayerOut(12),
+            HiddenStateTarget::LayerOut(18),
+            HiddenStateTarget::LayerOut(24),
+            HiddenStateTarget::LayerOut(30),
+            HiddenStateTarget::FinalNorm,
+        ];
+        let mut mixed = HiddenStateCaptureState::new(&mixed_targets).expect("mixed capture");
+        for (i, name) in ["l_out-12", "l_out-18", "l_out-24", "l_out-30", "result_norm"]
+            .iter()
+            .enumerate()
+        {
+            assert!(mixed.should_observe(name));
+            let base = (i + 1) as f32;
+            mixed
+                .record_f32_rows(name, 2, 2, &[base, base + 0.5, base + 1.0, base + 1.5])
+                .expect("record mixed");
+        }
+        let mixed_out = mixed
+            .assemble(
+                HiddenStateDtype::F32,
+                true,
+                vec![TOKEN_TAG_TEXT, TOKEN_TAG_VISION],
+                HiddenStateStats::default(),
+            )
+            .expect("assemble mixed");
+        assert_eq!(mixed_out.shape, [2, 10]);
+        assert_eq!(
+            mixed_out.captured_layers,
+            vec!["l_out-12", "l_out-18", "l_out-24", "l_out-30", "result_norm"]
+        );
     }
 
     #[test]

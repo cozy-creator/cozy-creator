@@ -1,6 +1,7 @@
-//! Tier-1 model family identification & dispatch across `crates/models/*`
-//! (`flux-2`, `minimax-h3`, `minimax-h3-image`, `orbit`, `ltx-2-5`, `qwen-image-2`,
-//! `sdxl`, `upscale-dat2`, `birefnet`).
+//! Tier-1 & Tier-2 model family identification & dispatch across `crates/models/*`
+//! (`flux-2`, `flux-3-klein`, `minimax-h3`, `minimax-h3-image`, `p-h3-image`, `orbit`,
+//! `ltx-2-5`, `qwen-image-2`, `krea-2`, `moss-image`, `relayvsr`, `sdxl`,
+//! `upscale-dat2`, `birefnet`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -64,13 +65,44 @@ impl ResolvedModel {
     }
 }
 
-fn try_resolve_dit_component(comp: &Component) -> Result<Option<Box<dyn DitArchitecture>>> {
+fn try_resolve_dit_component(
+    comp: &Component,
+    header: &Header,
+) -> Result<Option<Box<dyn DitArchitecture>>> {
     if flux_2::looks_like_flux2_component(comp) {
         let model =
             flux_2::Flux2Model::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
         return Ok(Some(Box::new(model)));
     }
+    if flux_3_klein::looks_like_flux3_klein_component(comp) {
+        let model = flux_3_klein::Flux3KleinModel::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if krea_2::looks_like_krea2_component(comp) {
+        let model =
+            krea_2::Krea2Model::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if moss_image::looks_like_moss_image_component(comp) {
+        let model = moss_image::MossImageModel::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
     if minimax_h3::looks_like_minimax_h3_component(comp) {
+        // `p-h3-image` shares the 638-tensor `MiniMaxH3Transformer3DModel` (including
+        // `audio_proj_in.weight` for 4 dummy audio rows). Disambiguate when the checkpoint carries
+        // a `p-h3-image` FP32 `text_connector` component and no `audio_vae`.
+        let has_ph3_connector = header
+            .components()
+            .iter()
+            .any(minimax_h3::looks_like_ph3_text_connector_component);
+        let has_audio_vae = header.component("audio_vae").is_some();
+        if has_ph3_connector && !has_audio_vae {
+            let model = minimax_h3::PH3ImageModel::from_component(comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            return Ok(Some(Box::new(model)));
+        }
         let model = minimax_h3::MinimaxH3Model::from_component(comp)
             .map_err(|e| Error::Config(e.to_string()))?;
         return Ok(Some(Box::new(model)));
@@ -93,6 +125,27 @@ fn try_resolve_dit_component(comp: &Component) -> Result<Option<Box<dyn DitArchi
     if sdxl::looks_like_sdxl_unet(comp) {
         let model =
             sdxl::SdxlModel::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
+    if relayvsr::looks_like_wan_vsr_component(comp) {
+        let wan = relayvsr::WanVsrConfig::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        let flash_comp = header
+            .component(relayvsr::FLASH_COMPONENT_NAME)
+            .filter(|c| relayvsr::looks_like_flash_vsr_component(c))
+            .or_else(|| {
+                header
+                    .components()
+                    .iter()
+                    .find(|c| relayvsr::looks_like_flash_vsr_component(c))
+            });
+        let flash = match flash_comp {
+            Some(fc) => relayvsr::FlashVsrConfig::from_component(fc)
+                .map_err(|e| Error::Config(e.to_string()))?,
+            None => relayvsr::FlashVsrConfig::canonical(),
+        };
+        let model = relayvsr::RelayVsrModel::new(relayvsr::RelayVsrConfig { wan, flash })
+            .map_err(|e| Error::Config(e.to_string()))?;
         return Ok(Some(Box::new(model)));
     }
     Ok(None)
@@ -286,29 +339,40 @@ fn try_resolve_non_dit_component(comp: &Component) -> Result<Option<ResolvedMode
 
 /// Identify the DiT/UNet architecture described by a `cozytensors/1` [`Header`].
 ///
-/// Dispatches cleanly across all Tier-1 DiT/UNet Rust models in `crates/models/*`:
+/// Dispatches cleanly across all Tier-1 + Tier-2 DiT/UNet Rust models in `crates/models/*`:
 /// - `flux-2` (`Flux2Transformer2DModel`)
+/// - `flux-3-klein` (`Flux3Transformer2DModel`)
 /// - `minimax-h3` (`MiniMaxH3Transformer3DModel`, also backing `orbit`)
 /// - `minimax-h3-image` (`MiniMaxH3ImageTransformer2DModel`)
+/// - `p-h3-image` (`PH3ImageTransformer2DModel` + FP32 `text_connector`)
 /// - `ltx-2-5` (`LTX2VideoTransformer3DModel`)
 /// - `qwen-image-2` (`QwenImage21Transformer2DModel`)
+/// - `krea-2` (`Krea2Transformer2DModel`)
+/// - `moss-image` (`MOSSImageTransformer`)
+/// - `relayvsr` (`WanVSR` component `"wan"` + companion `FlashVSR` `"flash"`)
 /// - `sdxl` (`UNet2DConditionModel`)
 pub fn resolve_architecture(header: &Header) -> Result<Box<dyn DitArchitecture>> {
     if let Some(comp) = header.component("transformer")
-        && let Some(arch) = try_resolve_dit_component(comp)?
+        && let Some(arch) = try_resolve_dit_component(comp, header)?
     {
         return Ok(arch);
     }
 
     if let Some(comp) = header.component("unet")
-        && let Some(arch) = try_resolve_dit_component(comp)?
+        && let Some(arch) = try_resolve_dit_component(comp, header)?
+    {
+        return Ok(arch);
+    }
+
+    if let Some(comp) = header.component(relayvsr::WAN_COMPONENT_NAME)
+        && let Some(arch) = try_resolve_dit_component(comp, header)?
     {
         return Ok(arch);
     }
 
     // Fallback scan across all components in case a checkpoint uses a non-standard component key.
     for comp in header.components() {
-        if let Some(arch) = try_resolve_dit_component(comp)? {
+        if let Some(arch) = try_resolve_dit_component(comp, header)? {
             return Ok(arch);
         }
     }
@@ -319,22 +383,28 @@ pub fn resolve_architecture(header: &Header) -> Result<Box<dyn DitArchitecture>>
         .map(|c| format!("{}:{}", c.name, c.class.name))
         .collect();
     Err(Error::UnsupportedArchitecture(format!(
-        "no supported Tier-1 DiT/UNet model component found in checkpoint (components: {})",
+        "no supported Tier-1/Tier-2 DiT/UNet model component found in checkpoint (components: {})",
         names.join(", ")
     )))
 }
 
-/// Resolve any supported Tier-1 model (DiT/UNet OR standalone non-DiT vision models
+/// Resolve any supported Tier-1/Tier-2 model (DiT/UNet OR standalone non-DiT vision models
 /// `upscale-dat2` and `birefnet`) from a `cozytensors/1` [`Header`].
 pub fn resolve_model(header: &Header) -> Result<ResolvedModel> {
     if let Some(comp) = header.component("transformer")
-        && let Some(arch) = try_resolve_dit_component(comp)?
+        && let Some(arch) = try_resolve_dit_component(comp, header)?
     {
         return Ok(ResolvedModel::Dit(arch));
     }
 
     if let Some(comp) = header.component("unet")
-        && let Some(arch) = try_resolve_dit_component(comp)?
+        && let Some(arch) = try_resolve_dit_component(comp, header)?
+    {
+        return Ok(ResolvedModel::Dit(arch));
+    }
+
+    if let Some(comp) = header.component(relayvsr::WAN_COMPONENT_NAME)
+        && let Some(arch) = try_resolve_dit_component(comp, header)?
     {
         return Ok(ResolvedModel::Dit(arch));
     }
@@ -346,7 +416,7 @@ pub fn resolve_model(header: &Header) -> Result<ResolvedModel> {
     }
 
     for comp in header.components() {
-        if let Some(arch) = try_resolve_dit_component(comp)? {
+        if let Some(arch) = try_resolve_dit_component(comp, header)? {
             return Ok(ResolvedModel::Dit(arch));
         }
         if let Some(model) = try_resolve_non_dit_component(comp)? {
@@ -360,24 +430,30 @@ pub fn resolve_model(header: &Header) -> Result<ResolvedModel> {
         .map(|c| format!("{}:{}", c.name, c.class.name))
         .collect();
     Err(Error::UnsupportedArchitecture(format!(
-        "no supported Tier-1 model component found in checkpoint (components: {})",
+        "no supported Tier-1/Tier-2 model component found in checkpoint (components: {})",
         names.join(", ")
     )))
 }
 
 /// Identify the [`ModelFamily`] described by a `cozytensors/1` [`Header`] across all Tier-1
-/// models (DiT/UNet and standalone vision models).
+/// and Tier-2 models (DiT/UNet and standalone vision models).
 pub fn resolve_model_family(header: &Header) -> Result<ModelFamily> {
     Ok(resolve_model(header)?.family())
 }
 
-/// All Tier-1 model families wired into `cozy-runtime` (`orbit` orchestrates over `MinimaxH3`).
+/// All Tier-1 and Tier-2 model families wired into `cozy-runtime`
+/// (`orbit` orchestrates over `MinimaxH3`; `llm` runs via `cozy-llama`).
 pub const SUPPORTED_MODEL_FAMILIES: &[ModelFamily] = &[
     ModelFamily::Flux2,
+    ModelFamily::Flux3Klein,
     ModelFamily::MinimaxH3,
     ModelFamily::MinimaxH3Image,
+    ModelFamily::PH3Image,
     ModelFamily::Ltx25,
     ModelFamily::QwenImage2,
+    ModelFamily::Krea2,
+    ModelFamily::MossImage,
+    ModelFamily::RelayVsr,
     ModelFamily::Sdxl,
     ModelFamily::UpscaleDat2,
     ModelFamily::BiRefNet,
@@ -494,9 +570,13 @@ mod tests {
     }
 
     #[test]
-    fn dispatches_all_tier1_dit_and_non_dit_model_families() {
+    fn dispatches_all_tier1_and_tier2_dit_and_non_dit_model_families() {
         let cases: Vec<(ModelFamily, Box<dyn DitArchitecture>)> = vec![
             (ModelFamily::Flux2, Box::new(flux_2::Flux2Model::klein_4b())),
+            (
+                ModelFamily::Flux3Klein,
+                Box::new(flux_3_klein::Flux3KleinModel::distilled()),
+            ),
             (
                 ModelFamily::MinimaxH3,
                 Box::new(minimax_h3::MinimaxH3Model::fl2va()),
@@ -513,6 +593,18 @@ mod tests {
                 ModelFamily::QwenImage2,
                 Box::new(qwen_image_2::QwenImage2Model::base_21()),
             ),
+            (
+                ModelFamily::Krea2,
+                Box::new(krea_2::Krea2Model::turbo()),
+            ),
+            (
+                ModelFamily::MossImage,
+                Box::new(moss_image::MossImageModel::production()),
+            ),
+            (
+                ModelFamily::RelayVsr,
+                Box::new(relayvsr::RelayVsrModel::canonical()),
+            ),
             (ModelFamily::Sdxl, Box::new(sdxl::SdxlModel::base_1_0())),
         ];
 
@@ -523,6 +615,71 @@ mod tests {
             assert_eq!(resolved.component_name(), model.component_name());
             assert_eq!(resolve_model_family(&header).unwrap(), expected_family);
         }
+
+        // `p-h3-image` vs `minimax-h3` disambiguation:
+        // Shared 638-tensor H3 DiT + FP32 `text_connector` (without `audio_vae`) -> `PH3Image`.
+        let ph3_arch = minimax_h3::PH3ImageModel::canonical();
+        let ph3_base = header_for_arch(&ph3_arch);
+        let conn_manifest =
+            minimax_h3::TextConnector::manifest(&minimax_h3::TextConnectorConfig::canonical())
+                .unwrap();
+        let conn_hdr = header_from_manifest(
+            "text_connector",
+            "PH3ImageTextConnector",
+            &conn_manifest,
+        );
+        let ph3_comps = vec![
+            ph3_base.components()[0].clone(),
+            conn_hdr.components()[0].clone(),
+        ];
+        let ph3_chunks = vec![
+            ph3_base.chunks[0].clone(),
+            conn_hdr.chunks[0].clone(),
+        ];
+        let mut ph3_comps_reindexed = ph3_comps;
+        for t in &mut ph3_comps_reindexed[1].tensors {
+            if let Body::Data(ref mut loc) = t.body {
+                loc.chunk = 1;
+            }
+        }
+        let ph3_header =
+            Header::new(ph3_chunks, None, ph3_comps_reindexed, Metadata::new()).unwrap();
+        assert_eq!(resolve_model_family(&ph3_header).unwrap(), ModelFamily::PH3Image);
+        assert_eq!(
+            resolve_architecture(&ph3_header).unwrap().family(),
+            ModelFamily::PH3Image
+        );
+
+        // Same transformer WITHOUT `text_connector` stays `ModelFamily::MinimaxH3`.
+        assert_eq!(resolve_model_family(&ph3_base).unwrap(), ModelFamily::MinimaxH3);
+
+        // RelayVSR paired with companion `flash` component in same Header.
+        let rvsr_canon = relayvsr::RelayVsrModel::canonical();
+        let wan_hdr = header_for_arch(&rvsr_canon);
+        let flash_hdr = header_from_manifest(
+            relayvsr::FLASH_COMPONENT_NAME,
+            "FlashVSR",
+            &rvsr_canon.flash_manifest().unwrap(),
+        );
+        let mut rvsr_comps = vec![
+            wan_hdr.components()[0].clone(),
+            flash_hdr.components()[0].clone(),
+        ];
+        for t in &mut rvsr_comps[1].tensors {
+            if let Body::Data(ref mut loc) = t.body {
+                loc.chunk = 1;
+            }
+        }
+        let rvsr_paired = Header::new(
+            vec![wan_hdr.chunks[0].clone(), flash_hdr.chunks[0].clone()],
+            None,
+            rvsr_comps,
+            Metadata::new(),
+        )
+        .unwrap();
+        let rvsr_resolved = resolve_architecture(&rvsr_paired).unwrap();
+        assert_eq!(rvsr_resolved.family(), ModelFamily::RelayVsr);
+        assert_eq!(rvsr_resolved.component_name(), relayvsr::WAN_COMPONENT_NAME);
 
         // Non-DiT Tier-1: `upscale-dat2`
         let dat2_wl = WeightLoader::manifest();
@@ -548,5 +705,6 @@ mod tests {
             resolve_model_family(&biref_header).unwrap(),
             ModelFamily::BiRefNet
         );
+        assert_eq!(SUPPORTED_MODEL_FAMILIES.len(), 13);
     }
 }
