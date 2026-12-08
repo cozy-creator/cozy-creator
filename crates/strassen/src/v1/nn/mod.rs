@@ -32,9 +32,10 @@ pub use conv::{
 pub use linear::{Linear, LinearPrologue};
 pub use norm::{AdalnTable, GroupNorm, LayerNorm, LayerScale, RMSNorm};
 pub use ops::{
-    GateMode, add_in_place, cat, causal_pad3d, contiguous, euler_step_in_place,
-    gate_residual_in_place, gate_residual_in_place_with_mode, geglu, gelu_tanh, scale_in_place,
-    silu, snake_beta, snake1d, swiglu, to_dtype, to_layout, upsample_nearest_2d,
+    GateMode, add_in_place, broadcast_channel_add_in_place, cat, causal_pad3d, cfg_blend,
+    contiguous, copy_into, euler_step_in_place, gate_residual_in_place,
+    gate_residual_in_place_with_mode, geglu, gelu_tanh, scale_in_place, silu, snake_beta, snake1d,
+    swiglu, to_dtype, to_layout, upsample_nearest_2d,
 };
 pub use rope::{RopeLayout, RopeTable};
 pub use crate::v1::weights::{CausalPad3d, Conv2dConfig, Conv3dConfig};

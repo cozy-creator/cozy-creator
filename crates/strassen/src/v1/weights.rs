@@ -473,6 +473,20 @@ impl<M> PinnedModule<M> {
         }
         Ok(None)
     }
+
+    /// Execute `f(&self)` with the pinned shared weight region guaranteed resident on GPU
+    /// (acquires and fences the VMM pin on CUDA; zero-cost direct call on CPU).
+    pub fn with_pinned<R>(&self, ctx: &StepCtx, f: impl FnOnce(&M) -> Result<R>) -> Result<R> {
+        #[cfg(feature = "cuda")]
+        let _pin = if ctx.engine().is_cuda() {
+            self.acquire_pin(ctx)?
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cuda"))]
+        let _ = ctx;
+        f(&self.inner)
+    }
 }
 
 impl<M> Deref for PinnedModule<M> {
@@ -1810,32 +1824,57 @@ fn build_cuda_region_layout(
             match &t_hdr.body {
                 Body::Data(loc) => {
                     let off = align_up_256(cursor);
+                    let src_dtype = t_hdr.dtype.name();
+                    let (role, stored_dtype, len) = if e.dtype == DType::Bf16
+                        && !src_dtype.eq_ignore_ascii_case("BF16")
+                    {
+                        ("convert_bf16".to_owned(), "bf16".to_owned(), e.logical_bytes)
+                    } else if e.dtype == DType::F32 && !src_dtype.eq_ignore_ascii_case("F32") {
+                        ("convert_f32".to_owned(), "f32".to_owned(), e.logical_bytes)
+                    } else {
+                        (String::new(), src_dtype.to_owned(), loc.length)
+                    };
                     parts.push(BoundPart {
-                        role: String::new(),
-                        dtype: t_hdr.dtype.name().to_owned(),
+                        role,
+                        dtype: stored_dtype,
                         shape: shape_u64.clone(),
                         region_offset: off,
-                        length: loc.length,
+                        length: len,
                         chunk: loc.chunk,
                         chunk_offset: loc.offset,
                     });
-                    cursor = off + loc.length;
-                    t_stored = loc.length;
+                    cursor = off + len;
+                    t_stored = len;
                 }
                 Body::Encoded { parts: enc_parts, .. } => {
-                    for p in enc_parts {
+                    if e.lane == QuantLane::Bf16 {
                         let off = align_up_256(cursor);
                         parts.push(BoundPart {
-                            role: p.role.clone(),
-                            dtype: p.dtype.name().to_owned(),
-                            shape: p.shape.clone(),
+                            role: "decoded_bf16".to_owned(),
+                            dtype: "bf16".to_owned(),
+                            shape: shape_u64.clone(),
                             region_offset: off,
-                            length: p.length,
-                            chunk: p.chunk,
-                            chunk_offset: p.offset,
+                            length: e.logical_bytes,
+                            chunk: 0,
+                            chunk_offset: 0,
                         });
-                        cursor = off + p.length;
-                        t_stored += p.length;
+                        cursor = off + e.logical_bytes;
+                        t_stored = e.logical_bytes;
+                    } else {
+                        for p in enc_parts {
+                            let off = align_up_256(cursor);
+                            parts.push(BoundPart {
+                                role: p.role.clone(),
+                                dtype: p.dtype.name().to_owned(),
+                                shape: p.shape.clone(),
+                                region_offset: off,
+                                length: p.length,
+                                chunk: p.chunk,
+                                chunk_offset: p.offset,
+                            });
+                            cursor = off + p.length;
+                            t_stored += p.length;
+                        }
                     }
                 }
             }

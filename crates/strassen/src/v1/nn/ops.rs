@@ -1282,3 +1282,156 @@ pub(crate) fn replace_last_dim(shape: &[usize], new_last: usize) -> Result<DimVe
     dv.as_mut_slice()[shape.len() - 1] = new_last;
     Ok(dv)
 }
+
+/// Copy `src` into destination tensor `dst` (same shape and dtype, CUDA Graph capture safe).
+pub fn copy_into(ctx: &StepCtx, src: &Tensor, dst: &mut Tensor) -> Result<()> {
+    src.validate_live()?;
+    dst.validate_live()?;
+    if src.shape() != dst.shape() || src.dtype() != dst.dtype() {
+        return Err(Error::Config(format!(
+            "nn::copy_into mismatch: src={:?} ({}), dst={:?} ({})",
+            src.shape(),
+            src.dtype(),
+            dst.shape(),
+            dst.dtype()
+        )));
+    }
+    if src.numel() == 0 {
+        return Ok(());
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        if !dst.is_contiguous() {
+            return Err(Error::Config(
+                "CUDA nn::copy_into requires contiguous destination tensor".into(),
+            ));
+        }
+        let src_c = contiguous(ctx, src)?;
+        let cuda = ctx.engine().cuda_inner()?;
+        let src_va = cuda.resolve_va(&src_c)?;
+        let dst_va = cuda.resolve_va(dst)?;
+        if src_c.dtype() == DType::Bf16
+            && let Some(conv_ops) = cuda.conv_vae_ops()
+        {
+            return conv_ops.scale_bf16(src_va, dst_va, 1.0, src_c.numel(), cuda.compute_stream());
+        }
+        return cuda.dtod_async(dst_va, src_va, src_c.byte_len());
+    }
+
+    let vals = ctx.engine().read_tensor_f32_cpu(src)?;
+    ctx.engine().write_tensor_f32_cpu(dst, &vals)
+}
+
+/// Broadcast-add per-channel `[B, C]` `bias` into 4D NCHW `[B, C, H, W]` tensor `x` in-place
+/// (used by SDXL / UNet ResNet `time_emb_proj` addition).
+pub fn broadcast_channel_add_in_place(ctx: &StepCtx, x: &mut Tensor, bias: &Tensor) -> Result<()> {
+    x.validate_live()?;
+    bias.validate_live()?;
+    if x.ndim() != 4 {
+        return Err(Error::Config(format!(
+            "nn::broadcast_channel_add_in_place expects 4D [B, C, H, W], got {:?}",
+            x.shape()
+        )));
+    }
+    let (batch, channels, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
+    if bias.numel() != batch * channels || x.dtype() != bias.dtype() {
+        return Err(Error::Config(format!(
+            "nn::broadcast_channel_add_in_place mismatch: x={:?} ({}), bias={:?} ({})",
+            x.shape(),
+            x.dtype(),
+            bias.shape(),
+            bias.dtype()
+        )));
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        if !x.is_contiguous() || x.dtype() != DType::Bf16 {
+            return Err(Error::Unsupported(
+                "CUDA broadcast_channel_add_in_place requires contiguous BF16 tensors".into(),
+            ));
+        }
+        let bias_c = contiguous(ctx, bias)?;
+        let cuda = ctx.engine().cuda_inner()?;
+        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+            Error::Kernel(
+                "CUDA sidecar missing strassen_conv_vae bundle for broadcast_channel_add_in_place"
+                    .into(),
+            )
+        })?;
+        return conv_ops.broadcast_time_emb_add_bf16(
+            cuda.resolve_va(x)?,
+            cuda.resolve_va(&bias_c)?,
+            batch,
+            channels,
+            h * w,
+            cuda.compute_stream(),
+        );
+    }
+
+    let mut x_vals = ctx.engine().read_tensor_f32_cpu(x)?;
+    let b_vals = ctx.engine().read_tensor_f32_cpu(bias)?;
+    let hw = h * w;
+    for b in 0..batch {
+        for c in 0..channels {
+            let add = b_vals[b * channels + c];
+            let base = (b * channels + c) * hw;
+            for i in 0..hw {
+                x_vals[base + i] += add;
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(x, &x_vals)
+}
+
+/// Classifier-free guidance blend: `out = uncond + guidance * (cond - uncond)`.
+pub fn cfg_blend(ctx: &StepCtx, uncond: &Tensor, cond: &Tensor, guidance: f32) -> Result<Tensor> {
+    uncond.validate_live()?;
+    cond.validate_live()?;
+    if uncond.shape() != cond.shape() || uncond.dtype() != cond.dtype() {
+        return Err(Error::Config(format!(
+            "nn::cfg_blend mismatch: uncond={:?} ({}), cond={:?} ({})",
+            uncond.shape(),
+            uncond.dtype(),
+            cond.shape(),
+            cond.dtype()
+        )));
+    }
+    let u_c = contiguous(ctx, uncond)?;
+    let c_c = contiguous(ctx, cond)?;
+    let out = ctx.alloc_like(&u_c)?;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        if u_c.dtype() != DType::Bf16 {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::cfg_blend requires BF16 (got {})",
+                u_c.dtype()
+            )));
+        }
+        let cuda = ctx.engine().cuda_inner()?;
+        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+            Error::Kernel("CUDA sidecar missing strassen_conv_vae bundle for nn::cfg_blend".into())
+        })?;
+        conv_ops.cfg_blend_bf16(
+            cuda.resolve_va(&u_c)?,
+            cuda.resolve_va(&c_c)?,
+            cuda.resolve_va(&out)?,
+            guidance,
+            u_c.numel(),
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let u_vals = ctx.engine().read_tensor_f32_cpu(&u_c)?;
+    let c_vals = ctx.engine().read_tensor_f32_cpu(&c_c)?;
+    let res: Vec<f32> = u_vals
+        .iter()
+        .zip(c_vals.iter())
+        .map(|(&u, &c)| u + guidance * (c - u))
+        .collect();
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}

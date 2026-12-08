@@ -964,10 +964,25 @@ pub mod varena_bind {
 
         let mut disk_bytes_read = 0u64;
         for tensor in &layout.tensors {
-            let is_decoded_bf16 =
-                tensor.parts.len() == 1 && tensor.parts[0].role == "decoded_bf16";
-            if is_decoded_bf16 {
-                let bytes = checkpoint.read(component, &tensor.key)?;
+            let single_role = if tensor.parts.len() == 1 {
+                tensor.parts[0].role.as_str()
+            } else {
+                ""
+            };
+            if matches!(single_role, "decoded_bf16" | "convert_bf16" | "convert_f32") {
+                let raw = checkpoint.read(component, &tensor.key)?;
+                disk_bytes_read = disk_bytes_read.saturating_add(raw.len() as u64);
+                let src_dtype = checkpoint
+                    .header()
+                    .component(component)
+                    .and_then(|c| c.tensors.iter().find(|t| t.key == tensor.key))
+                    .map(|t| t.dtype.name())
+                    .unwrap_or("BF16");
+                let bytes = match single_role {
+                    "convert_bf16" => convert_raw_to_bf16(src_dtype, &raw)?,
+                    "convert_f32" => convert_raw_to_f32(src_dtype, &raw)?,
+                    _ => raw,
+                };
                 let off = primary_part_offset(tensor)?;
                 let end = off.checked_add(bytes.len()).ok_or_else(|| {
                     Error::Weights(format!("tensor {:?} decoded offset overflow", tensor.key))
@@ -980,7 +995,6 @@ pub mod varena_bind {
                     )));
                 }
                 dst[off..end].copy_from_slice(&bytes);
-                disk_bytes_read = disk_bytes_read.saturating_add(bytes.len() as u64);
             } else {
                 for part in &tensor.parts {
                     let off = usize::try_from(part.region_offset).map_err(|_| {
@@ -1017,6 +1031,81 @@ pub mod varena_bind {
             PackedHostRegion::Pageable(Arc::new(vec_opt.expect("pageable fallback")))
         };
         Ok((region, disk_bytes_read))
+    }
+
+    fn f16_to_f32(bits: u16) -> f32 {
+        let sign = u32::from((bits >> 15) & 1);
+        let exp = u32::from((bits >> 10) & 0x1f);
+        let frac = u32::from(bits & 0x3ff);
+        let f32_bits = if exp == 0 {
+            if frac == 0 {
+                sign << 31
+            } else {
+                let mut e = -14i32;
+                let mut f = frac;
+                while (f & 0x400) == 0 {
+                    f <<= 1;
+                    e -= 1;
+                }
+                f &= 0x3ff;
+                (sign << 31) | (((e + 127) as u32) << 23) | (f << 13)
+            }
+        } else if exp == 31 {
+            (sign << 31) | (0xff << 23) | (frac << 13)
+        } else {
+            (sign << 31) | ((exp + 112) << 23) | (frac << 13)
+        };
+        f32::from_bits(f32_bits)
+    }
+
+    fn convert_raw_to_bf16(src_dtype: &str, raw: &[u8]) -> Result<Vec<u8>> {
+        match src_dtype.to_ascii_uppercase().as_str() {
+            "BF16" => Ok(raw.to_vec()),
+            "F16" | "FP16" => {
+                let mut out = Vec::with_capacity(raw.len());
+                for &c in raw.as_chunks::<2>().0 {
+                    let v = f16_to_f32(u16::from_le_bytes(c));
+                    out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                }
+                Ok(out)
+            }
+            "F32" | "FP32" => {
+                let mut out = Vec::with_capacity(raw.len() / 2);
+                for &c in raw.as_chunks::<4>().0 {
+                    let v = f32::from_le_bytes(c);
+                    out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                }
+                Ok(out)
+            }
+            other => Err(Error::Weights(format!(
+                "unsupported checkpoint weight dtype {other:?} for BF16 conversion"
+            ))),
+        }
+    }
+
+    fn convert_raw_to_f32(src_dtype: &str, raw: &[u8]) -> Result<Vec<u8>> {
+        match src_dtype.to_ascii_uppercase().as_str() {
+            "F32" | "FP32" => Ok(raw.to_vec()),
+            "BF16" => {
+                let mut out = Vec::with_capacity(raw.len() * 2);
+                for &c in raw.as_chunks::<2>().0 {
+                    let v = crate::scheduler::bf16_bits_to_f32(u16::from_le_bytes(c));
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                Ok(out)
+            }
+            "F16" | "FP16" => {
+                let mut out = Vec::with_capacity(raw.len() * 2);
+                for &c in raw.as_chunks::<2>().0 {
+                    let v = f16_to_f32(u16::from_le_bytes(c));
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                Ok(out)
+            }
+            other => Err(Error::Weights(format!(
+                "unsupported checkpoint weight dtype {other:?} for F32 conversion"
+            ))),
+        }
     }
 
     type SyntheticPinnedPlan = (Arc<PinnedHostBuf>, Vec<(usize, Arc<PinnedHostBuf>)>);

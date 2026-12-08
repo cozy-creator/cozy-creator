@@ -44,6 +44,18 @@ pub const DEFAULT_CUBLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 /// Default maximum per-block/phase `CUgraphExec` slots managed by an [`Engine`].
 pub const DEFAULT_MAX_GRAPH_SLOTS: usize = 256;
 
+/// Vendor-neutral VMM streaming & DMA telemetry snapshot returned by [`Engine::vmm_telemetry`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VmmTelemetry {
+    pub resident_bytes: u64,
+    pub filled_bytes: u64,
+    pub evictions: u64,
+    pub active_regions: usize,
+    pub leaked_pages: u64,
+    pub h2d_bytes_moved: u64,
+}
+
 /// Configuration for initializing a live CUDA [`Engine`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -98,6 +110,12 @@ impl EngineConfig {
 
     pub fn with_use_varena(mut self, use_varena: bool) -> Self {
         self.use_varena = use_varena;
+        self
+    }
+
+    /// Alias for [`Self::with_use_varena`] using vendor-neutral VMM streaming terminology.
+    pub fn with_vmm_streaming(mut self, enabled: bool) -> Self {
+        self.use_varena = enabled;
         self
     }
 
@@ -371,6 +389,88 @@ impl Engine {
         }
     }
 
+    /// Alias for [`Self::use_varena`] using vendor-neutral VMM streaming terminology.
+    #[inline]
+    pub fn use_vmm_streaming(&self) -> bool {
+        self.use_varena()
+    }
+
+    /// Query `(used_bytes, total_bytes)` of GPU device memory (`None` on CPU).
+    pub fn mem_info(&self) -> Option<(u64, u64)> {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend
+            && let Ok(rt) = c.runtime.lock()
+            && let Ok((free, total)) = rt.mem_info()
+        {
+            return Some((total.saturating_sub(free) as u64, total as u64));
+        }
+        None
+    }
+
+    /// Number of cached cuBLASLt matmul plans (`0` on CPU).
+    pub fn cublas_cached_plans(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend {
+            return c.cublas.cached_plan_count();
+        }
+        0
+    }
+
+    /// Snapshot live VMM residency & DMA telemetry (`None` when VMM streaming is disabled or on CPU).
+    pub fn vmm_telemetry(&self) -> Option<VmmTelemetry> {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend
+            && let Some(vdev) = c.varena_device
+            && let Ok(st) = vdev.stats()
+        {
+            let gran = vdev.granularity().max(1);
+            let h2d = c
+                .varena_upload
+                .as_ref()
+                .map_or(0, |u| u.h2d_bytes_moved());
+            return Some(VmmTelemetry {
+                resident_bytes: st.resident_bytes as u64,
+                filled_bytes: st.filled_bytes,
+                evictions: st.evictions,
+                active_regions: st.regions,
+                leaked_pages: (st.resident_bytes / gran) as u64,
+                h2d_bytes_moved: h2d,
+            });
+        }
+        None
+    }
+
+    /// Query VMM device residency telemetry for `device` (useful after dropping a runner to verify
+    /// zero leaked regions/pages).
+    pub fn vmm_device_telemetry(#[allow(unused_variables)] device: i32) -> Option<VmmTelemetry> {
+        #[cfg(feature = "cuda")]
+        if let Ok(vdev) = varena::Device::open(device)
+            && let Ok(st) = vdev.stats()
+        {
+            let gran = vdev.granularity().max(1);
+            return Some(VmmTelemetry {
+                resident_bytes: st.resident_bytes as u64,
+                filled_bytes: st.filled_bytes,
+                evictions: st.evictions,
+                active_regions: st.regions,
+                leaked_pages: (st.resident_bytes / gran) as u64,
+                h2d_bytes_moved: 0,
+            });
+        }
+        None
+    }
+
+    /// Reclaim idle VMM driver pages on GPU (e.g. between UNet denoising and VAE decoding on
+    /// constrained 6 GiB GPUs). No-op on CPU or when VMM streaming is disabled.
+    pub fn reclaim_driver_room(&self) {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend
+            && c.varena_device.is_some()
+        {
+            let _ = varena::make_driver_room(c.device);
+        }
+    }
+
     /// Synchronize the compute stream (no-op on CPU).
     pub fn sync_compute(&self) -> Result<()> {
         match &self.backend {
@@ -471,6 +571,59 @@ impl Engine {
                     buf.upload_sync(data, cuda.compute_stream)?;
                 }
                 Ok(PersistentBacking::Cuda(Arc::new(buf), Arc::clone(self)))
+            }
+        }
+    }
+
+    /// Upload contiguous host bytes into an existing persistent tensor in-place (preserving its
+    /// device VA so captured CUDA graphs stay valid across steps and warm-runner calls).
+    pub(crate) fn upload_into_persistent(&self, dst: &Tensor, data: &[u8]) -> Result<()> {
+        dst.validate_live()?;
+        if !dst.is_contiguous() {
+            return Err(Error::Config(
+                "upload_into_persistent requires a contiguous persistent tensor".into(),
+            ));
+        }
+        if data.len() != dst.byte_len() {
+            return Err(Error::Config(format!(
+                "upload_into_persistent byte length {} != tensor byte_len {}",
+                data.len(),
+                dst.byte_len()
+            )));
+        }
+        let StorageRef::Persistent(handle) = dst.storage() else {
+            return Err(Error::Config(
+                "upload_into_persistent requires a Persistent tensor".into(),
+            ));
+        };
+        let off = dst.view_byte_offset();
+        match &self.backend {
+            EngineBackend::Cpu(_) => {
+                let buf = handle.cpu_buf().ok_or_else(|| {
+                    Error::Config("persistent tensor missing CPU buffer backing".into())
+                })?;
+                let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                let end = off.checked_add(data.len()).ok_or_else(|| {
+                    Error::Config("upload_into_persistent offset overflow".into())
+                })?;
+                if end > guard.len() {
+                    return Err(Error::Config(format!(
+                        "upload_into_persistent slice [{off}..{end}) exceeds {} B buffer",
+                        guard.len()
+                    )));
+                }
+                guard[off..end].copy_from_slice(data);
+                Ok(())
+            }
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => {
+                let buf = handle.cuda_buf().ok_or_else(|| {
+                    Error::Config("persistent tensor missing CUDA DeviceBuf backing".into())
+                })?;
+                if !data.is_empty() {
+                    buf.upload_at_sync(off, data, cuda.compute_stream)?;
+                }
+                Ok(())
             }
         }
     }

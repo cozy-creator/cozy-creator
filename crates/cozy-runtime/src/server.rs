@@ -1229,9 +1229,8 @@ fn run_flux2_gpu_pipeline<W: Write>(
 ) -> std::result::Result<ExecutionOutcome, InvokeError> {
     use flux_2::runner::gpu::Flux2GpuRunner;
     use flux_2::runner::{AttnBackend, BenchWeightLane, Flux2BenchConfig, Flux2BenchVariant};
-    use sdxl::cuda_ops::StrassenConvVaeOps;
     use sdxl::vae::gpu::AutoencoderKlGpuDecoder;
-    use strassen::cuda_ffi::{CublasLt, CudaBlockGraphRuntime};
+    use strassen::engine::{Engine, EngineConfig};
 
     // Never silently fall back to synthetic random VAE weights on a real checkpoint.
     let vae_source_ck: Arc<Checkpoint> = if let Some(ref vck) = loaded.vae_checkpoint {
@@ -1293,7 +1292,7 @@ fn run_flux2_gpu_pipeline<W: Write>(
             guidance: Some(params.guidance_scale),
             seed: img_seed,
             vram_limit_bytes: Some(vram_budget_bytes),
-            use_varena: true,
+            use_vmm: true,
             use_graphs: true,
             attn_backend: AttnBackend::Auto,
             weight_lane: BenchWeightLane::Auto,
@@ -1397,13 +1396,14 @@ fn run_flux2_gpu_pipeline<W: Write>(
     }
 
     // Phase 3: Allocate a single `AutoencoderKLFlux2` decoder instance and decode all batch latents.
-    let vae_runtime = CudaBlockGraphRuntime::new_on_device(device, 0)
-        .map_err(|e| InvokeError::ExecutionFailed(format!("VAE CUDA runtime init: {e}")))?;
-    let vae_cublas = CublasLt::load()
-        .map_err(|e| InvokeError::ExecutionFailed(format!("VAE cuBLASLt load: {e}")))?;
-    let vae_ops = StrassenConvVaeOps::load(sidecar_path)
-        .map_err(|e| InvokeError::ExecutionFailed(format!("VAE sidecar load: {e}")))?;
-    let vae_decoder = AutoencoderKlGpuDecoder::from_checkpoint(&vae_runtime, &vae_source_ck)
+    let vae_engine = Engine::cuda(
+        EngineConfig::new()
+            .with_device(device)
+            .with_sidecar_path(sidecar_path)
+            .with_vmm_streaming(false),
+    )
+    .map_err(|e| InvokeError::ExecutionFailed(format!("VAE CUDA engine init: {e}")))?;
+    let vae_decoder = AutoencoderKlGpuDecoder::from_checkpoint(vae_engine, vae_source_ck)
         .map_err(|e| InvokeError::ExecutionFailed(format!("FLUX.2 VAE init: {e}")))?;
 
     let mut images = Vec::with_capacity(denoised_latents.len());
@@ -1419,14 +1419,7 @@ fn run_flux2_gpu_pipeline<W: Write>(
         }
         let decode_t0 = Instant::now();
         let (rgb, vrep) = vae_decoder
-            .decode_host_f32(
-                &vae_runtime,
-                &vae_cublas,
-                &vae_ops,
-                &latent_f32,
-                params.width,
-                params.height,
-            )
+            .decode_host_f32(&latent_f32, params.width, params.height)
             .map_err(|e| InvokeError::ExecutionFailed(format!("FLUX.2 VAE decode: {e}")))?;
         peak_vram_bytes = peak_vram_bytes.max(vrep.peak_vram_bytes);
 
@@ -1521,7 +1514,7 @@ fn run_sdxl_gpu_pipeline<W: Write>(
             karras: false,
             seed: img_seed,
             vram_limit_bytes: Some(vram_budget_bytes),
-            use_varena: true,
+            use_vmm: true,
             use_graphs: true,
             load_inputs: None,
             dump_latent: None,
@@ -1540,7 +1533,7 @@ fn run_sdxl_gpu_pipeline<W: Write>(
         let generated = runner
             .run_with_progress(
                 &cfg,
-                loaded.vae_checkpoint.as_deref(),
+                loaded.vae_checkpoint.clone(),
                 Some(cancel_flag),
                 |step, _per_img_total, step_ms| {
                     let global_step = step_offset + (step as u64);
