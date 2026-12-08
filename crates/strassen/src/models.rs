@@ -17,6 +17,7 @@ pub enum ModelFamily {
     Flux2,
     Flux3Klein,
     MinimaxH3,
+    MinimaxH3Image,
     QwenImage2,
     Ltx25,
     Sdxl,

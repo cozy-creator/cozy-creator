@@ -50,10 +50,12 @@ pub use continuation::{
 pub use image_h3::{
     H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_DEFAULT_REF, H3_IMAGE_GRID, H3_IMAGE_MAX_PICTURES,
     H3_IMAGE_NOISE_AUG, H3_IMAGE_SIGMAS, H3_IMAGE_STEPS, H3ImagePackedLayout, H3ImagePddHeads,
-    H3ImageRngDraws, H3ImageVaeBridge, MinimaxH3ImageConfig, bound_short_edge,
-    build_h3_image_packed_layout, draw_h3_image_rng, h3_image_adaln_table_layout,
-    h3_image_dit_weight_manifest, h3_image_euler_step_f32, h3_image_sigmas_f32,
-    h3_image_step_timesteps, h3_image_timesteps, pack_h3_image_latents, reference_latent_grid,
+    H3ImageRngDraws, H3ImageVaeBridge, MinimaxH3ImageBlock, MinimaxH3ImageConfig,
+    MinimaxH3ImageModel, MinimaxH3ImagePinned, MinimaxH3ImagePipeline, MinimaxH3ImageWeights,
+    bound_short_edge, build_h3_image_packed_layout, draw_h3_image_rng,
+    h3_image_adaln_table_layout, h3_image_dit_weight_manifest, h3_image_euler_step_f32,
+    h3_image_sigmas_f32, h3_image_step_timesteps, h3_image_timesteps,
+    looks_like_minimax_h3_image_component, pack_h3_image_latents, reference_latent_grid,
     unpatchify_h3_image_rows,
 };
 pub use orbit::{

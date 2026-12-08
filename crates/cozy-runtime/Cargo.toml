@@ -21,18 +21,22 @@ path = "src/bin/bench_ulysses.rs"
 
 [features]
 default = []
-# Real CUDA Driver / cuBLASLt / NCCL / Strassen kernel sidecar + varena VMM GPU execution across all flagship models.
+# Real CUDA Driver / cuBLASLt / NCCL / Strassen kernel sidecar + varena VMM GPU execution across all Tier-1 models.
 cuda = [
     "strassen/cuda",
+    "birefnet/cuda",
     "flux-2/cuda",
     "minimax-h3/cuda",
     "ltx-2-5/cuda",
     "qwen-image-2/cuda",
     "sdxl/cuda",
+    "upscale-dat2/cuda",
 ]
 
 [dependencies]
+birefnet = { path = "../models/birefnet" }
 clap.workspace = true
+flate2.workspace = true
 platform = { workspace = true, features = ["seams-core"] }
 strassen = { path = "../strassen" }
 executor-api.workspace = true
@@ -41,6 +45,7 @@ ltx-2-5 = { path = "../models/ltx-2.5" }
 minimax-h3 = { path = "../models/minimax-h3" }
 qwen-image-2 = { path = "../models/qwen-image-2" }
 sdxl = { path = "../models/sdxl" }
+upscale-dat2 = { path = "../models/upscale-dat2" }
 serde.workspace = true
 serde_json.workspace = true
 tensorfs = { workspace = true, default-features = false }
