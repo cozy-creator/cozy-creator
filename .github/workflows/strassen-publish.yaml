@@ -336,7 +336,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     container:
       image: nvidia/cuda:13.2.0-devel-ubuntu24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     permissions:
       attestations: write
       contents: read
@@ -358,6 +358,24 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Checkout pinned cozy-runtime kernels
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: cozy-creator/cozy-runtime
+          ref: b0aa48046191e42d6f70b10334f1e1b95dc15e3c
+          path: third_party/cozy-runtime
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pinned NVIDIA CUTLASS
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: NVIDIA/cutlass
+          ref: 098de2a652cf8f00fd70b2df54051c7eccbb855a
+          path: third_party/cutlass
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Build per-SM Linux CUDA sidecars
         shell: bash
         env:
@@ -370,13 +388,44 @@ jobs:
           bundle_dir="dist/strassen-sidecars-$TARGET"
           mkdir -p "$bundle_dir"
 
-          # Builds standalone elementwise/cuDNN/VAE CUDA sidecars (COZY_RUNTIME_DIR is optional;
-          # optional int8.convrot/quant kernels require COZY_RUNTIME_DIR + CUTLASS_DIR).
+          # Builds full per-SM CUDA sidecars (elementwise/cuDNN/VAE + pinned cozy-runtime
+          # quantized/Conv8/W4A8/SVDQ + CUTLASS INT8/TMA/FP8 GEMM kernels).
           # Invoke via `bash` in case actions/checkout REST fallback drops +x.
           for sm in ${SM_ARCHES//,/ }; do
             out="$bundle_dir/libstrassen_kernels_sm${sm}.so"
-            bash ./crates/strassen/scripts/build_sidecar.sh --arch "sm${sm}" --out "$out"
+            bash ./crates/strassen/scripts/build_sidecar.sh \
+              --arch "sm${sm}" \
+              --out "$out" \
+              --cozy-runtime-dir "$PWD/third_party/cozy-runtime" \
+              --cutlass-dir "$PWD/third_party/cutlass"
             chmod 0755 "$out"
+
+            # Verify expected quantized/CUTLASS symbols were compiled into the sidecar.
+            exported_syms="$(nm -D --defined-only "$out" | awk '$2 == "T" { print $3 }')"
+            required_syms=(
+              cozy_int8_rotate_quantize
+              strassen_fp8_quantize
+              strassen_int8_gemv
+              strassen_rms_rope
+            )
+            if [ "$sm" != "103" ]; then
+              required_syms+=(cozy_int8_mma_sync_gemm strassen_w4a8_gemm strassen_conv8)
+            fi
+            case "$sm" in
+              90|100) required_syms+=(strassen_int8_tma_gemm) ;;
+            esac
+            case "$sm" in
+              90|100|103|120|121) required_syms+=(strassen_fp8_gemm) ;;
+            esac
+            case "$sm" in
+              120|121) required_syms+=(strassen_svdq_quantize strassen_svdq_gemm) ;;
+            esac
+            for sym in "${required_syms[@]}"; do
+              if ! printf '%s\n' "$exported_syms" | grep -qx "$sym"; then
+                echo "::error::$out is missing expected exported symbol '$sym' for sm${sm}"
+                exit 1
+              fi
+            done
 
             # Verify zero Python / PyTorch linkage.
             ldd "$out" || true
@@ -419,7 +468,7 @@ jobs:
     name: sidecars (windows-x86_64)
     needs: [plan]
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       attestations: write
       contents: read
@@ -431,6 +480,24 @@ jobs:
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          persist-credentials: false
+
+      - name: Checkout pinned cozy-runtime kernels
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: cozy-creator/cozy-runtime
+          ref: b0aa48046191e42d6f70b10334f1e1b95dc15e3c
+          path: third_party/cozy-runtime
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pinned NVIDIA CUTLASS
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: NVIDIA/cutlass
+          ref: 098de2a652cf8f00fd70b2df54051c7eccbb855a
+          path: third_party/cutlass
+          fetch-depth: 1
           persist-credentials: false
 
       - name: Install CUDA 13.2 redistrib toolchain (SHA-256 verified)
@@ -499,12 +566,40 @@ jobs:
           $BundleDir = Join-Path $PWD "dist\strassen-sidecars-$Target"
           New-Item -ItemType Directory -Force -Path $BundleDir | Out-Null
 
-          # Builds standalone elementwise/cuDNN/VAE CUDA sidecars (COZY_RUNTIME_DIR is optional;
-          # optional int8.convrot/quant kernels require COZY_RUNTIME_DIR + CUTLASS_DIR).
+          # Builds full per-SM Windows CUDA sidecars (elementwise/cuDNN/VAE + pinned cozy-runtime
+          # quantized/Conv8/W4A8/SVDQ + CUTLASS mma.sync INT8 GEMM; TMA GEMMs remain Linux-only
+          # due to MSVC C2719).
+          $CozyRuntimeDir = Join-Path $PWD "third_party\cozy-runtime"
+          $CutlassDir = Join-Path $PWD "third_party\cutlass"
           foreach ($Sm in @("86", "89", "120")) {
             $OutDll = Join-Path $BundleDir "strassen_kernels_sm$Sm.dll"
-            & .\crates\strassen\scripts\build_sidecar.ps1 -Arch "sm$Sm" -Out $OutDll
+            & .\crates\strassen\scripts\build_sidecar.ps1 `
+              -Arch "sm$Sm" `
+              -Out $OutDll `
+              -CozyRuntimeDir $CozyRuntimeDir `
+              -CutlassDir $CutlassDir
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            # Verify expected quantized/CUTLASS symbols were exported from the DLL.
+            $ExportsText = (& dumpbin /EXPORTS $OutDll | Out-String)
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin /EXPORTS failed for $OutDll" }
+            $RequiredSyms = @(
+              "cozy_int8_rotate_quantize",
+              "strassen_fp8_quantize",
+              "strassen_int8_gemv",
+              "strassen_rms_rope",
+              "cozy_int8_mma_sync_gemm",
+              "strassen_w4a8_gemm",
+              "strassen_conv8"
+            )
+            if ($Sm -eq "120" -or $Sm -eq "121") {
+              $RequiredSyms += @("strassen_svdq_quantize", "strassen_svdq_gemm")
+            }
+            foreach ($Sym in $RequiredSyms) {
+              if ($ExportsText -notmatch "(?m)\b$([regex]::Escape($Sym))\b") {
+                throw "$OutDll is missing expected exported symbol '$Sym' for sm$Sm"
+              }
+            }
 
             $IndivName = "strassen_kernels_sm$Sm-windows-x86_64.dll"
             $IndivPath = Join-Path $PWD "dist\$IndivName"
