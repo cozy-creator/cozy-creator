@@ -1312,6 +1312,17 @@ impl Conv1d {
                 }
                 let x_c = contiguous(ctx, x)?;
                 let out = ctx.alloc([n, c_out, l_out], DType::F32)?;
+                if out.numel() == 0 {
+                    return Ok(out);
+                }
+                let to_i32 = |v: usize, label: &str| -> Result<i32> {
+                    i32::try_from(v).map_err(|_| {
+                        Error::Config(format!(
+                            "CUDA strict-F32 Conv1d {:?} {label}={v} exceeds i32::MAX",
+                            self.weight.key
+                        ))
+                    })
+                };
                 let cuda = ctx.engine().cuda_inner()?;
                 let bias_va = match &self.bias {
                     Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
@@ -1322,16 +1333,16 @@ impl Conv1d {
                     cuda.resolve_va(self.weight.as_tensor())?,
                     bias_va,
                     cuda.resolve_va(&out)?,
-                    n as i32,
-                    c_in as i32,
-                    l_in as i32,
-                    c_out as i32,
-                    self.config.kernel as i32,
-                    self.config.stride as i32,
-                    pad_left as i32,
-                    pad_right as i32,
-                    self.config.dilation as i32,
-                    self.config.groups as i32,
+                    to_i32(n, "batch")?,
+                    to_i32(c_in, "c_in")?,
+                    to_i32(l_in, "l_in")?,
+                    to_i32(c_out, "c_out")?,
+                    to_i32(self.config.kernel, "kernel")?,
+                    to_i32(self.config.stride, "stride")?,
+                    to_i32(pad_left, "pad_left")?,
+                    to_i32(pad_right, "pad_right")?,
+                    to_i32(self.config.dilation, "dilation")?,
+                    to_i32(self.config.groups, "groups")?,
                     self.config.pad_mode.to_c_code(),
                     cuda.compute_stream(),
                 )?;
@@ -1537,7 +1548,7 @@ impl ConvTranspose1d {
             + cfg.output_padding
             + 1;
         let sub = 2 * cfg.padding;
-        if term < sub {
+        if term <= sub {
             return Err(Error::Config(format!(
                 "ConvTranspose1d {:?}: padding {} too large for l_in={l_in}",
                 self.weight.key, cfg.padding
@@ -1592,6 +1603,17 @@ impl ConvTranspose1d {
                 }
                 let x_c = contiguous(ctx, x)?;
                 let out = ctx.alloc([n, c_out, l_out], DType::F32)?;
+                if out.numel() == 0 {
+                    return Ok(out);
+                }
+                let to_i32 = |v: usize, label: &str| -> Result<i32> {
+                    i32::try_from(v).map_err(|_| {
+                        Error::Config(format!(
+                            "CUDA strict-F32 ConvTranspose1d {:?} {label}={v} exceeds i32::MAX",
+                            self.weight.key
+                        ))
+                    })
+                };
                 let cuda = ctx.engine().cuda_inner()?;
                 let bias_va = match &self.bias {
                     Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
@@ -1602,16 +1624,16 @@ impl ConvTranspose1d {
                     cuda.resolve_va(self.weight.as_tensor())?,
                     bias_va,
                     cuda.resolve_va(&out)?,
-                    n as i32,
-                    c_in as i32,
-                    l_in as i32,
-                    c_out as i32,
-                    self.config.kernel as i32,
-                    self.config.stride as i32,
-                    self.config.padding as i32,
-                    self.config.output_padding as i32,
-                    self.config.dilation as i32,
-                    self.config.groups as i32,
+                    to_i32(n, "batch")?,
+                    to_i32(c_in, "c_in")?,
+                    to_i32(l_in, "l_in")?,
+                    to_i32(c_out, "c_out")?,
+                    to_i32(self.config.kernel, "kernel")?,
+                    to_i32(self.config.stride, "stride")?,
+                    to_i32(self.config.padding, "padding")?,
+                    to_i32(self.config.output_padding, "output_padding")?,
+                    to_i32(self.config.dilation, "dilation")?,
+                    to_i32(self.config.groups, "groups")?,
                     cuda.compute_stream(),
                 )?;
                 return Ok(out);

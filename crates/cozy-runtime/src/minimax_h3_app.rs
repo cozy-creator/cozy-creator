@@ -1211,11 +1211,31 @@ fn build_h3_adapter_stack_for_trunk(
     })
 }
 
-/// Load `H3AudioVae` (strict FP32 CPU) from a TensorFS `Checkpoint`'s `"audio_vae"` component.
+/// Initial scratch slab reservation (256 MiB) for strict-FP32 CUDA Audio VAE execution.
+pub const H3_AUDIO_VAE_CUDA_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
+/// Initial scratch slab reservation (64 MiB) for strict-FP32 CPU Audio VAE fallback.
+pub const H3_AUDIO_VAE_CPU_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
+
+/// Build the strict-FP32 [`StepCtx`] for `H3AudioVae`:
+/// - When `engine.is_cuda()` (under `--features cuda`), binds to `engine` via
+///   [`StepCtx::with_engine`] with a 256 MiB initial scratch slab so `H3AudioVae` weights and
+///   ops execute natively on GPU (`strassen_audio_f32.cu`) in strict `DType::F32` (never BF16/FP16).
+/// - When `!engine.is_cuda()`, falls back to a dedicated strict-FP32 CPU [`StepCtx::new`].
+pub fn build_audio_vae_step_ctx(engine: &Arc<Engine>) -> Result<StepCtx> {
+    #[cfg(feature = "cuda")]
+    if engine.is_cuda() {
+        return StepCtx::with_engine(Arc::clone(engine), H3_AUDIO_VAE_CUDA_SCRATCH_BYTES);
+    }
+    let _ = engine;
+    Ok(StepCtx::new(H3_AUDIO_VAE_CPU_SCRATCH_BYTES))
+}
+
+/// Load `H3AudioVae` (strict `DType::F32` on `audio_ctx`'s CUDA or CPU engine) from a TensorFS
+/// `Checkpoint`'s `"audio_vae"` component.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub fn load_audio_vae_from_checkpoint(
     checkpoint: &Checkpoint,
-    audio_cpu_ctx: &StepCtx,
+    audio_ctx: &StepCtx,
 ) -> Result<H3AudioVae> {
     let comp = checkpoint
         .component("audio_vae")
@@ -1240,7 +1260,7 @@ pub fn load_audio_vae_from_checkpoint(
             .map_err(|e| Error::Weights(format!("decode audio_vae.{}: {e}", tensor.key)))?;
         weights.insert(tensor.key.clone(), vals);
     }
-    H3AudioVae::from_f32_weights(H3AudioVaeConfig::canonical(), &weights, audio_cpu_ctx)
+    H3AudioVae::from_f32_weights(H3AudioVaeConfig::canonical(), &weights, audio_ctx)
         .map_err(|e| Error::Config(format!("H3AudioVae::from_f32_weights failed: {e}")))
 }
 
@@ -1260,8 +1280,9 @@ struct DecodedRefMedia {
 ///
 /// - Uses `StepCtx::with_engine(Arc::clone(pipeline.engine()), ...)` for GPU-resident Video VAE
 ///   encoding/decoding and downloading DiT outputs.
-/// - Uses `audio_ctx` (CPU `StepCtx`) matching the exact context that loaded `audio_vae` for
-///   strict-FP32 `H3AudioVae::encode_stereo` / `decode_stereo`.
+/// - Uses `audio_ctx` (strict-FP32 CUDA `StepCtx` backed by `pipeline.engine()` on GPU, or CPU
+///   `StepCtx` fallback when `!engine.is_cuda()`) matching the exact context that loaded
+///   `audio_vae` for strict-FP32 `H3AudioVae::encode_stereo` / `decode_stereo`.
 /// - When `allow_synthetic_fallbacks == false` (live GPU mode), refuses loudly if required VAE
 ///   components are missing instead of silently emitting all-zero audio or placeholder frames.
 #[allow(clippy::too_many_arguments)]
@@ -1774,18 +1795,27 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
             .map_err(|e| Error::Config(format!("unpatchify_video_latents failed: {e}")))?;
     let target_audio_packed_f32 = device_ctx.to_host_f32(&denoise.target_audio)?;
 
-    // 7. Decode 32 kHz stereo audio (`H3AudioVae::decode_stereo` strict FP32 on `audio_ctx`).
+    // 7. Decode 32 kHz stereo audio (`H3AudioVae::decode_stereo` strict FP32 on `audio_ctx`),
+    //    rewinding scratch cleanly before and after so guide-encode intermediates never linger.
     let decode_t0 = Instant::now();
     let (audio_left, audio_right) = if let Some(avae) = audio_vae {
         let rows = denoise.target_audio.dim(0)?;
         let cols = denoise.target_audio.dim(1)?;
-        let aud_f32 = audio_ctx.from_host_f32(&target_audio_packed_f32, [rows, cols])?;
-        let pcm = avae
-            .decode_stereo(audio_ctx, &aud_f32)
-            .map_err(|e| Error::Config(format!("H3AudioVae::decode_stereo failed: {e}")))?;
-        let pcm_f32 = audio_ctx.to_host_f32(&pcm)?;
-        let samples = pcm.dim(1)?;
-        (pcm_f32[..samples].to_vec(), pcm_f32[samples..2 * samples].to_vec())
+        audio_ctx.begin_step();
+        let decoded_stereo = audio_ctx.scope(|s| {
+            let aud_f32 = s.from_host_f32(&target_audio_packed_f32, [rows, cols])?;
+            let pcm = avae
+                .decode_stereo(s, &aud_f32)
+                .map_err(|e| Error::Config(format!("H3AudioVae::decode_stereo failed: {e}")))?;
+            let pcm_f32 = s.to_host_f32(&pcm)?;
+            let samples = pcm.dim(1)?;
+            Ok((
+                pcm_f32[..samples].to_vec(),
+                pcm_f32[samples..2 * samples].to_vec(),
+            ))
+        })?;
+        audio_ctx.begin_step();
+        decoded_stereo
     } else if allow_synthetic_fallbacks {
         let samples = ((req.num_frames as usize) * (H3_AUDIO_SAMPLING_RATE as usize))
             / (H3_FPS as usize);
@@ -2181,8 +2211,9 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
     let mut video_decoder = H3ViTDecoder::load(H3ViTDecoderConfig::video_3d(), &v_dec_loader)
         .map_err(|e| Error::Config(format!("H3ViTDecoder::load failed: {e}")))?;
 
-    // Load required Audio VAE on a dedicated strict-FP32 CPU `StepCtx` (matches H3AudioVae's
-    // strict FP32 CPU execution contract on `3776653f8a` without crashing on CUDA).
+    // Load required Audio VAE on a strict-FP32 CUDA `StepCtx` backed by `engine` (falling back
+    // to CPU `StepCtx::new` only when `!engine.is_cuda()`). Strict `DType::F32` is enforced
+    // throughout (never BF16/FP16).
     let audio_vae_ck = checkpoints
         .audio_vae
         .as_ref()
@@ -2198,8 +2229,8 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
                 "MiniMax-H3 GPU invoke missing required `audio_vae` checkpoint component; refusing silent zero-audio fallback".into(),
             )
         })?;
-    let audio_cpu_ctx = StepCtx::new(64 * 1024 * 1024);
-    let audio_vae = load_audio_vae_from_checkpoint(audio_vae_ck, &audio_cpu_ctx)?;
+    let audio_ctx = build_audio_vae_step_ctx(&engine)?;
+    let audio_vae = load_audio_vae_from_checkpoint(audio_vae_ck, &audio_ctx)?;
 
     let mut out = execute_minimax_h3_with_components_inner(
         request_id,
@@ -2208,7 +2239,7 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
         Some(&video_encoder),
         Some(&mut video_decoder),
         Some(&audio_vae),
-        &audio_cpu_ctx,
+        &audio_ctx,
         llm_cfg,
         llm_cache,
         effective_pdd8_bytes,
@@ -2889,11 +2920,16 @@ fn encode_audio_condition_rows(
         let mut stereo = vec![0.0f32; 2 * padded];
         stereo[..n_samples].copy_from_slice(&left[..n_samples]);
         stereo[padded..padded + n_samples].copy_from_slice(&right[..n_samples]);
-        let pcm = ctx.from_host_f32(&stereo, [2, padded])?;
-        let packed = avae
-            .encode_stereo(ctx, &pcm)
-            .map_err(|e| Error::Config(format!("H3AudioVae::encode_stereo failed: {e}")))?;
-        return ctx.to_host_f32(&packed);
+        ctx.begin_step();
+        let encoded = ctx.scope(|s| {
+            let pcm = s.from_host_f32(&stereo, [2, padded])?;
+            let packed = avae
+                .encode_stereo(s, &pcm)
+                .map_err(|e| Error::Config(format!("H3AudioVae::encode_stereo failed: {e}")))?;
+            s.to_host_f32(&packed)
+        });
+        ctx.begin_step();
+        return encoded;
     }
     if !allow_synthetic_fallbacks {
         return Err(Error::Config(
@@ -4412,5 +4448,40 @@ mod tests {
                 assert_eq!(right[t * a_channels + c], (200 + t * 10 + c) as f32);
             }
         }
+    }
+
+    #[test]
+    fn audio_vae_context_selection_falls_back_to_cpu_when_engine_is_not_cuda_and_rewinds_scratch() {
+        assert_eq!(H3_AUDIO_VAE_CUDA_SCRATCH_BYTES, 256 * 1024 * 1024);
+        assert_eq!(H3_AUDIO_VAE_CPU_SCRATCH_BYTES, 64 * 1024 * 1024);
+
+        let cpu_engine = Engine::cpu(SmArch::Sm120);
+        assert!(!cpu_engine.is_cuda());
+        let audio_ctx = build_audio_vae_step_ctx(&cpu_engine).expect("build CPU audio_ctx");
+        assert!(
+            !audio_ctx.engine().is_cuda(),
+            "non-CUDA engine must fall back to CPU StepCtx"
+        );
+        assert_eq!(
+            audio_ctx.scratch().capacity_bytes(),
+            H3_AUDIO_VAE_CPU_SCRATCH_BYTES
+        );
+
+        // Verify encode_audio_condition_rows rewinds audio_ctx scratch to 0 across calls.
+        let tiny_cfg = H3AudioVaeConfig::tiny_hop800();
+        let lc = tiny_cfg.latent_channels;
+        let vae = H3AudioVae::synthetic(tiny_cfg, 77, &audio_ctx).expect("synthetic tiny audio VAE");
+        let left = vec![0.25f32; 800];
+        let right = vec![-0.25f32; 800];
+        let rows = encode_audio_condition_rows(Some(&vae), &audio_ctx, &left, &right, lc, false)
+            .expect("encode_audio_condition_rows");
+        assert_eq!(rows.len(), 2 * lc);
+        assert_eq!(
+            audio_ctx.scratch().cursor(),
+            0,
+            "encode_audio_condition_rows must rewind audio_ctx scratch cursor to 0"
+        );
+        let step_after_encode = audio_ctx.step_index();
+        assert!(step_after_encode >= 2);
     }
 }

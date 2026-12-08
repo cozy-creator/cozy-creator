@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -214,6 +215,8 @@ pub struct Engine {
     device_ordinal: i32,
     sm_count: i32,
     vram_budget_bytes: u64,
+    next_weight_group_token: AtomicU64,
+    weight_group_tokens: Mutex<HashMap<String, u64>>,
     pub(crate) backend: EngineBackend,
 }
 
@@ -228,6 +231,8 @@ impl Engine {
             device_ordinal: -1,
             sm_count: 1,
             vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
+            next_weight_group_token: AtomicU64::new(1),
+            weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Cpu(CpuEngineInner::default()),
         })
     }
@@ -240,6 +245,8 @@ impl Engine {
             device_ordinal: -1,
             sm_count: 1,
             vram_budget_bytes,
+            next_weight_group_token: AtomicU64::new(1),
+            weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Cpu(CpuEngineInner::default()),
         })
     }
@@ -313,6 +320,8 @@ impl Engine {
             device_ordinal: config.device,
             sm_count,
             vram_budget_bytes,
+            next_weight_group_token: AtomicU64::new(1),
+            weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
                 lora_cache: Mutex::new(HashMap::new()),
                 conv_im2col_buf: Mutex::new(None),
@@ -472,6 +481,10 @@ impl Engine {
     /// Call after dropping model handles (e.g. UNet) and before loading the next stage (e.g. VAE)
     /// on memory-constrained GPUs (6 GiB floor) so 100% of prior weight VRAM is returned.
     pub fn clear_weight_regions(&self) {
+        self.weight_group_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         match &self.backend {
             EngineBackend::Cpu(cpu) => {
                 cpu.weight_bufs
@@ -521,6 +534,107 @@ impl Engine {
         }
     }
 
+    /// Record a unique ownership generation token for a newly bound weight group so
+    /// [`Self::release_weight_group_if_token`] only drops the exact binding owned by the caller
+    /// and never evicts a newer reload of the same group name.
+    pub fn mark_weight_group(&self, group: &str) -> u64 {
+        let token = self.next_weight_group_token.fetch_add(1, Ordering::Relaxed);
+        self.weight_group_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(group.to_owned(), token);
+        token
+    }
+
+    /// Release a single named weight group (`group`) from this engine if its active binding still
+    /// matches `token` (returning `true` if released).
+    ///
+    /// On CUDA, drains `compute_stream`, `copy_stream`, and `varena_upload` strictly before
+    /// dropping the `BoundBlockRegion` while leaving all other models' weight regions and captured
+    /// graphs untouched.
+    pub fn release_weight_group_if_token(&self, group: &str, token: u64) -> bool {
+        let should_release = {
+            let mut tokens = self
+                .weight_group_tokens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if tokens.get(group).copied() == Some(token) {
+                tokens.remove(group);
+                true
+            } else {
+                false
+            }
+        };
+        if !should_release {
+            return false;
+        }
+        self.release_weight_group_backing(group)
+    }
+
+    /// Unconditionally release a single named weight group (`group`) from this engine, draining
+    /// GPU streams before dropping its backing region.
+    pub fn release_weight_group(&self, group: &str) -> bool {
+        self.weight_group_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(group);
+        self.release_weight_group_backing(group)
+    }
+
+    fn release_weight_group_backing(&self, group: &str) -> bool {
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => {
+                let mut bufs = cpu.weight_bufs.lock().unwrap_or_else(|e| e.into_inner());
+                let before = bufs.len();
+                bufs.retain(|(g, _), _| g != group);
+                let removed_bufs = bufs.len() != before;
+                drop(bufs);
+                let mut seeds = cpu.weight_seeds.lock().unwrap_or_else(|e| e.into_inner());
+                let before_s = seeds.len();
+                seeds.retain(|(g, _), _| g != group);
+                removed_bufs || seeds.len() != before_s
+            }
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => {
+                let removed = {
+                    let mut regions = cuda
+                        .weight_regions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    regions.remove(group)
+                };
+                if let Some(region) = removed {
+                    let _ = cuda.sync_compute_stream();
+                    let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
+                    if let Some(ref upload) = cuda.varena_upload {
+                        let _ = upload.sync_copy_stream();
+                    }
+                    drop(region);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Number of currently bound weight regions (CUDA) or weight entries (CPU) on this engine.
+    pub fn weight_region_count(&self) -> usize {
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => cpu
+                .weight_bufs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => cuda
+                .weight_regions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+        }
+    }
+
     /// Free the backing scratch slab associated with `arena_id` (called by `Drop for StepCtx`).
     ///
     /// On CUDA, synchronizes `compute_stream` strictly BEFORE dropping the `DeviceBuf` so no
@@ -561,23 +675,6 @@ impl Engine {
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => cuda
                 .scratch_slabs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .len(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn weight_region_count(&self) -> usize {
-        match &self.backend {
-            EngineBackend::Cpu(cpu) => cpu
-                .weight_bufs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .len(),
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => cuda
-                .weight_regions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .len(),
@@ -2221,6 +2318,26 @@ mod tests {
 
         engine.clear_weight_regions();
         assert_eq!(engine.weight_region_count(), 0);
+    }
+
+    #[test]
+    fn release_weight_group_if_token_prevents_stale_drop_from_evicting_reloaded_group() {
+        let engine = Engine::cpu(SmArch::Sm120);
+        engine.register_cpu_weight("audio_vae_encoder".into(), "w0".into(), Arc::new(vec![1u8; 16]));
+        engine.register_cpu_weight("other_group".into(), "w1".into(), Arc::new(vec![2u8; 16]));
+        let tok1 = engine.mark_weight_group("audio_vae_encoder");
+        assert_eq!(engine.weight_region_count(), 2);
+
+        // Reloading the same group updates the token; dropping the stale token is a no-op.
+        engine.register_cpu_weight("audio_vae_encoder".into(), "w0".into(), Arc::new(vec![3u8; 16]));
+        let tok2 = engine.mark_weight_group("audio_vae_encoder");
+        assert_ne!(tok1, tok2);
+        assert!(!engine.release_weight_group_if_token("audio_vae_encoder", tok1));
+        assert_eq!(engine.weight_region_count(), 2);
+
+        // Releasing with the current token frees only the target group and leaves other groups intact.
+        assert!(engine.release_weight_group_if_token("audio_vae_encoder", tok2));
+        assert_eq!(engine.weight_region_count(), 1);
     }
 
     #[test]
