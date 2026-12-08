@@ -32,6 +32,7 @@
 pub mod audio_vae;
 pub mod mux;
 pub mod runner;
+pub mod video_vae;
 
 use std::collections::BTreeMap;
 
