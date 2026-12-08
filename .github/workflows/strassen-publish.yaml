@@ -150,7 +150,8 @@ jobs:
             git \
             curl \
             ca-certificates \
-            pkg-config
+            pkg-config \
+            patchelf
           rm -rf /var/lib/apt/lists/*
           git config --global --add safe.directory "$PWD"
 
@@ -185,6 +186,9 @@ jobs:
           nvcc --version
 
           # 1. Build patched llama.cpp (b12466) with CUDA + libmtmd shared libraries.
+          #    Set SOURCE_DATE_EPOCH=0 so llama.cpp defaults GGML_NATIVE=OFF (portable x86_64
+          #    libggml-cpu.so instead of runner-specific -march=native / AVX-512).
+          SOURCE_DATE_EPOCH=0 \
           BUILD_TOOLS=0 \
           CMAKE_CUDA_ARCHITECTURES="${SM_ARCHES//,/;}" \
           LLAMA_BUILD_ROOT="$PWD/build-llama" \
@@ -221,12 +225,16 @@ jobs:
           VARENA_LIB_DIR="$PWD/target/$TARGET/release" \
           cargo rustc --release --locked --target "$TARGET" \
             -p cozy-llm --bin cozy-llama --features cuda,llama -- \
+            -C 'link-arg=-Wl,--disable-new-dtags' \
             -C 'link-arg=-Wl,-rpath,$ORIGIN' \
             -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/cozy/strassen' \
             -C "link-arg=-Wl,-rpath-link,$LIB_DIR" \
             -C "link-arg=-Wl,-rpath-link,$cuda_stub_dir"
 
-          # 4. Stage cozy-llama and llama.cpp shared libraries (preserving version symlinks).
+          # 4. Stage cozy-llama and llama.cpp shared libraries (preserving version symlinks)
+          #    and rewrite every staged .so RPATH to '$ORIGIN' so transitive deps like
+          #    libggml.so.0 -> libggml-cpu.so.0 resolve under empty LD_LIBRARY_PATH without
+          #    leaking ephemeral CI build or CUDA stub paths.
           stage="dist/cozy-llama-bundle-$TARGET"
           rm -rf "$stage"
           mkdir -p "$stage"
@@ -239,23 +247,30 @@ jobs:
             base="$(basename "$lib")"
             if [ ! -L "$stage/$base" ]; then
               chmod 0755 "$stage/$base"
+              patchelf --force-rpath --set-rpath '$ORIGIN' "$stage/$base"
             fi
           done
 
-          # 5. Verify dynamic linkage under target Ubuntu 24.04 + CUDA 13.2 ABI.
-          verify_ld_path="$stage:$PWD/target/$TARGET/release:/usr/local/cuda/lib64:$cuda_stub_dir"
-          echo "=== readelf -d cozy-llama (RPATH/RUNPATH/NEEDED) ==="
-          readelf -d "$stage/cozy-llama" | grep -E 'NEEDED|RPATH|RUNPATH' || true
-          if readelf -d "$stage/cozy-llama" | grep -E 'RPATH|RUNPATH' | grep -F "$cuda_stub_dir"; then
-            echo "::error::cozy-llama RPATH/RUNPATH leaked temporary CUDA stub dir"
-            exit 1
-          fi
+          # 5. Verify relocatable dynamic linkage under target Ubuntu 24.04 + CUDA 13.2 ABI
+          #    WITHOUT $stage in LD_LIBRARY_PATH (proving $ORIGIN RPATH resolves all bundled
+          #    direct + transitive deps like libggml-cpu.so.0 under .env_clear()).
+          verify_ld_path="$PWD/target/$TARGET/release:/usr/local/cuda/lib64:$cuda_stub_dir"
+          for elf in "$stage/cozy-llama" "$stage"/libllama*.so* "$stage"/libmtmd*.so* "$stage"/libggml*.so*; do
+            [ -L "$elf" ] && continue
+            rpath_lines="$(readelf -d "$elf" | grep -E 'RPATH|RUNPATH' || true)"
+            echo "=== readelf -d $elf (RPATH/RUNPATH) ==="
+            printf '%s\n' "$rpath_lines"
+            if printf '%s\n' "$rpath_lines" | grep -F -e "$PWD/build-llama" -e "$cuda_stub_dir" -e '/stubs'; then
+              echo "::error::$elf RPATH/RUNPATH leaked ephemeral build or CUDA stub path"
+              exit 1
+            fi
+          done
 
-          echo "=== ldd cozy-llama ==="
+          echo "=== ldd cozy-llama (without stage in LD_LIBRARY_PATH) ==="
           ldd_out="$(LD_LIBRARY_PATH="$verify_ld_path" ldd "$stage/cozy-llama")"
           printf '%s\n' "$ldd_out"
 
-          required_libs=(libllama.so libggml.so libggml-cuda.so libvarena.so)
+          required_libs=(libllama.so libggml.so libggml-cpu.so libggml-cuda.so libvarena.so)
           mtmd_shared=("$stage"/libmtmd*.so*)
           if [ "${#mtmd_shared[@]}" -gt 0 ]; then
             required_libs+=(libmtmd.so)
@@ -269,6 +284,21 @@ jobs:
 
           if printf '%s\n' "$ldd_out" | grep -F 'not found'; then
             echo "::error::cozy-llama has unresolved dynamic libraries"
+            exit 1
+          fi
+
+          # Also verify split container layout (bin/cozy-llama + lib/cozy/strassen/*.so) under
+          # empty stage LD_LIBRARY_PATH.
+          split_dir="$(mktemp -d)"
+          mkdir -p "$split_dir/bin" "$split_dir/lib/cozy/strassen"
+          cp "$stage/cozy-llama" "$split_dir/bin/cozy-llama"
+          cp -P "$stage"/lib*.so* "$split_dir/lib/cozy/strassen/"
+          cp "target/$TARGET/release/libvarena.so" "$split_dir/lib/cozy/strassen/"
+          split_ldd="$(LD_LIBRARY_PATH="/usr/local/cuda/lib64:$cuda_stub_dir" ldd "$split_dir/bin/cozy-llama")"
+          rm -rf "$split_dir"
+          if printf '%s\n' "$split_ldd" | grep -F 'not found'; then
+            echo "::error::split container layout (bin/ + lib/cozy/strassen/) has unresolved dynamic libraries:"
+            printf '%s\n' "$split_ldd"
             exit 1
           fi
 
@@ -441,7 +471,7 @@ jobs:
                 [ -z "$dep" ] && continue
                 case "$dep" in
                   libllama*.so* | libmtmd*.so* | libggml*.so* | libvarena.so*)
-                    if [ ! -e "$stage/$dep" ] && [ ! -L "$stage/$dep" ]; then
+                    if [ ! -e "$stage/$dep" ]; then
                       echo "::error::$bin requires bundled library '$dep' missing from $stage"
                       exit 1
                     fi
