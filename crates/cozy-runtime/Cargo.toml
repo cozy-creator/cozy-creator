@@ -33,6 +33,7 @@ cuda = [
 
 [dependencies]
 clap.workspace = true
+platform = { workspace = true, features = ["seams-core"] }
 strassen = { path = "../strassen" }
 executor-api.workspace = true
 flux-2 = { path = "../models/flux-2" }

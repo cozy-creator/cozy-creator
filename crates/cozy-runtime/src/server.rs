@@ -1,5 +1,7 @@
 //! Drop-in `executor-api` IPC server speaking TensorD's exact 4-byte big-endian length-prefixed
-//! JSON wire protocol (`crates/tensord/src/seam.rs`).
+//! JSON wire protocol (`executor_api::{read_frame, write_frame, Frame, Hello, Outcome, ...}`) over
+//! cross-platform `platform::ipc` transport (Unix domain sockets on Linux/macOS, overlapped Windows
+//! Named Pipes on Windows).
 //!
 //! Handles every `executor_api::Command` (`Hello`, `Start`, `Load`, `PrepareRequest`, `Cancel`,
 //! `Invoke`, `Map`, `Release`, `Preview`, `Fork`) with zero Python or PyTorch runtime overhead.
@@ -11,62 +13,27 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use executor_api::{Command, Level, LoadFacts, Metrics};
-use serde_json::{Map as JsonMap, Value, json};
+pub use executor_api::{MAX_FRAME, read_frame, write_frame};
+use executor_api::{Command, Frame, Hello, Level, LoadFacts, Metrics, Outcome, SEALED_ENV_NAMES};
+use platform::ipc::{LocalListener, LocalStream};
+use platform::process::{Birth, Exact};
+use serde::Serialize;
+use serde_json::Value;
 use tensorfs::format::ObjectRef;
 use tensorfs::store::{Checkpoint, Store};
 
+use crate::dispatch::resolve_architecture;
 use strassen::graph::{
     BlockStreamSchedule, ScheduleVerification, VmmBudget, build_block_stream_schedule,
     verify_schedule,
 };
-use strassen::kernels::{KernelRegistry, SmArch};
+use strassen::kernels::{KernelRegistry, QuantLane, SmArch};
 use strassen::models::{DenoiseGeometry, DitArchitecture};
-use crate::dispatch::resolve_architecture;
 use strassen::weights::{CheckpointResolver, ResolvedModelWeights};
 use strassen::{Error, Result};
 
-/// Maximum wire frame length (256 MiB), matching `crates/tensord/src/seam.rs::MAX_FRAME`.
-pub const MAX_FRAME: usize = 256 << 20;
-
 /// Default consumer-GPU VRAM budget (6 GiB) when TensorD does not supply a cap.
 pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
-
-/// Read one 4-byte big-endian length-prefixed frame body. Returns `Ok(None)` on clean EOF
-/// between frames, matching `crates/tensord/src/seam.rs::read_body`.
-pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
-    let mut header = [0u8; 4];
-    if reader.read(&mut header[..1])? == 0 {
-        return Ok(None);
-    }
-    reader.read_exact(&mut header[1..])?;
-    let length = u32::from_be_bytes(header) as usize;
-    if length == 0 || length > MAX_FRAME {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("frame length {length} outside 1..={MAX_FRAME}"),
-        ));
-    }
-    let mut bytes = Vec::with_capacity(length.min(1 << 20));
-    reader.take(length as u64).read_to_end(&mut bytes)?;
-    if bytes.len() < length {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    Ok(Some(bytes))
-}
-
-/// Write one 4-byte big-endian length-prefixed frame body, matching `seam::write_body`.
-pub fn write_frame<W: Write>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
-    if bytes.len() > MAX_FRAME {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("frame of {} B exceeds {MAX_FRAME} B guard", bytes.len()),
-        ));
-    }
-    writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
-    writer.write_all(bytes)?;
-    writer.flush()
-}
 
 /// Configuration for the `cozy-runtime` executor server process.
 #[derive(Debug, Clone)]
@@ -84,6 +51,21 @@ impl Default for ServerConfig {
             transport_challenge: String::new(),
         }
     }
+}
+
+#[derive(Serialize)]
+struct StartFields {
+    executor: &'static str,
+    target_arch: SmArch,
+    vram_budget_bytes: u64,
+    native_kernels: usize,
+    fatbin_budget_mib: u64,
+}
+
+#[derive(Serialize)]
+struct LoadFields {
+    variant: String,
+    lane: QuantLane,
 }
 
 struct LoadedConstruction {
@@ -138,9 +120,9 @@ impl ExecutorSession {
     }
 
     /// Process a single decoded `executor_api::Command`.
-    /// Returns `Some(reply_json)` for commands that expect a reply, and `None` for out-of-band
+    /// Returns `Some(Frame)` for commands that expect a reply, and `None` for out-of-band
     /// commands (`Cancel`, `Preview`, `Release`).
-    pub fn handle_command(&mut self, cmd: Command) -> Option<Value> {
+    pub fn handle_command(&mut self, cmd: Command) -> Option<Frame> {
         match cmd {
             Command::Hello => Some(self.on_hello()),
             Command::Start(start) => Some(self.on_start(start)),
@@ -168,24 +150,32 @@ impl ExecutorSession {
         }
     }
 
-    fn on_hello(&self) -> Value {
+    fn on_hello(&self) -> Frame {
         let pid = std::process::id();
-        json!({
-            "reply": "hello",
-            "ok": true,
-            "transport_challenge": self.config.transport_challenge,
-            "pid": pid,
-            "ppid": 0u32,
-            "pgid": pid,
-            "runtime_version": format!("cozy-runtime/{}", env!("CARGO_PKG_VERSION")),
-            "tensorfs_version": tensorfs::VERSION,
-            "sealed": {},
-            "previews": 1u32,
-            "releases": 1u32,
-        })
+        let ppid = platform::process::parent_of(pid).unwrap_or(0);
+        let sealed = SEALED_ENV_NAMES
+            .iter()
+            .map(|&name| (name.to_owned(), std::env::var(name).unwrap_or_default()))
+            .collect();
+        Frame {
+            reply: "hello".into(),
+            ok: true,
+            hello: Hello {
+                transport_challenge: self.config.transport_challenge.clone(),
+                pid,
+                ppid,
+                pgid: pid,
+                runtime_version: format!("cozy-runtime/{}", env!("CARGO_PKG_VERSION")),
+                tensorfs_version: tensorfs::VERSION.to_owned(),
+                sealed,
+                previews: 1,
+                releases: 1,
+            },
+            ..Frame::default()
+        }
     }
 
-    fn on_start(&mut self, start: executor_api::Start) -> Value {
+    fn on_start(&mut self, start: executor_api::Start) -> Frame {
         self.started = true;
         self.devices = start.devices;
         self.application = start.application;
@@ -206,34 +196,39 @@ impl ExecutorSession {
                 .to_owned()
         };
         let reg = KernelRegistry::native_inventory();
-        json!({
-            "reply": "start",
-            "ok": true,
-            "quiescent": true,
-            "kernels_absent": kernels_absent,
-            "stages": [["init_registry", 0.1]],
-            "fields": {
-                "executor": "cozy-runtime",
-                "target_arch": self.config.target_arch,
-                "vram_budget_bytes": self.vram_budget_bytes,
-                "native_kernels": reg.descriptors().len(),
-                "fatbin_budget_mib": reg.total_estimated_fatbin_mib(),
-            }
+        let stages = serde_json::to_value([("init_registry", 0.1_f64)]).unwrap_or(Value::Null);
+        let fields = serde_json::to_value(StartFields {
+            executor: "cozy-runtime",
+            target_arch: self.config.target_arch,
+            vram_budget_bytes: self.vram_budget_bytes,
+            native_kernels: reg.descriptors().len(),
+            fatbin_budget_mib: reg.total_estimated_fatbin_mib(),
         })
+        .unwrap_or(Value::Null);
+        Frame {
+            reply: "start".into(),
+            ok: true,
+            quiescent: true,
+            kernels_absent,
+            stages,
+            fields,
+            ..Frame::default()
+        }
     }
 
-    fn on_load(&mut self, load: executor_api::Load) -> Value {
+    fn on_load(&mut self, load: executor_api::Load) -> Frame {
         let t0 = Instant::now();
         if !self.started {
             return refusal("load", "not_started", "executor received load before start");
         }
         if self.constructions.contains_key(&load.construction) {
-            return json!({
-                "reply": "load",
-                "ok": true,
-                "reused": true,
-                "quiescent": true,
-            });
+            return Frame {
+                reply: "load".into(),
+                ok: true,
+                reused: true,
+                quiescent: true,
+                ..Frame::default()
+            };
         }
         let Some(binding) = load
             .models
@@ -316,20 +311,23 @@ impl ExecutorSession {
             device_total_bytes: Some(self.vram_budget_bytes as i64),
             ..Default::default()
         };
-        json!({
-            "reply": "load",
-            "ok": true,
-            "reused": false,
-            "quiescent": true,
-            "facts": facts,
-            "fields": {
-                "variant": variant,
-                "lane": dominant_lane,
-            }
+        let fields = serde_json::to_value(LoadFields {
+            variant,
+            lane: dominant_lane,
         })
+        .unwrap_or(Value::Null);
+        Frame {
+            reply: "load".into(),
+            ok: true,
+            reused: false,
+            quiescent: true,
+            facts: Some(facts),
+            fields,
+            ..Frame::default()
+        }
     }
 
-    fn on_prepare(&mut self, prep: executor_api::PrepareRequest) -> Value {
+    fn on_prepare(&mut self, prep: executor_api::PrepareRequest) -> Frame {
         let Some(loaded) = self.constructions.get(&prep.construction) else {
             return refusal(
                 "prepare_request",
@@ -374,16 +372,15 @@ impl ExecutorSession {
             .or_insert_with(|| Arc::new(AtomicBool::new(false)))
             .clone();
 
-        let mut features = JsonMap::new();
-        features.insert("width".into(), json!(width));
-        features.insert("height".into(), json!(height));
-        features.insert("steps".into(), json!(steps));
-        features.insert("turbo".into(), json!(turbo));
-        features.insert("block_count".into(), json!(loaded.weights.blocks.len()));
-        features.insert(
-            "residency_mode".into(),
-            json!(loaded.default_schedule.mode),
-        );
+        let mut features = BTreeMap::new();
+        features.insert("width".into(), Value::from(width));
+        features.insert("height".into(), Value::from(height));
+        features.insert("steps".into(), Value::from(steps));
+        features.insert("turbo".into(), Value::from(turbo));
+        features.insert("block_count".into(), Value::from(loaded.weights.blocks.len()));
+        if let Ok(mode) = serde_json::to_value(loaded.default_schedule.mode) {
+            features.insert("residency_mode".into(), mode);
+        }
 
         self.prepared.insert(
             prep.request_id.clone(),
@@ -397,12 +394,13 @@ impl ExecutorSession {
                 cancelled,
             },
         );
-        json!({
-            "reply": "prepare_request",
-            "ok": true,
-            "request_id": prep.request_id,
-            "features": features,
-        })
+        Frame {
+            reply: "prepare_request".into(),
+            ok: true,
+            request_id: prep.request_id,
+            features,
+            ..Frame::default()
+        }
     }
 
     fn on_cancel(&mut self, request_id: &str) {
@@ -429,7 +427,7 @@ impl ExecutorSession {
         }
     }
 
-    fn on_map(&mut self, map: executor_api::Map) -> Value {
+    fn on_map(&mut self, map: executor_api::Map) -> Frame {
         let Some(loaded) = self.constructions.get_mut(&map.construction) else {
             return refusal(
                 "map",
@@ -438,15 +436,16 @@ impl ExecutorSession {
             );
         };
         loaded.warm_level = Some(map.level);
-        json!({
-            "reply": "map",
-            "ok": true,
-            "prepared": map.payload.is_some(),
-            "quiescent": true,
-        })
+        Frame {
+            reply: "map".into(),
+            ok: true,
+            prepared: Some(map.payload.is_some()),
+            quiescent: true,
+            ..Frame::default()
+        }
     }
 
-    fn on_invoke(&mut self, invoke: executor_api::Invoke) -> Value {
+    fn on_invoke(&mut self, invoke: executor_api::Invoke) -> Frame {
         let t0 = Instant::now();
         let was_cancelled = self
             .cancelled_ids
@@ -454,23 +453,24 @@ impl ExecutorSession {
             .is_some_and(|flag| flag.load(Ordering::Acquire));
         let prepared = self.prepared.remove(&invoke.request_id);
         if was_cancelled {
-            return json!({
-                "reply": "invoke",
-                "ok": true,
-                "request_id": invoke.request_id,
-                "quiescent": true,
-                "outcome": {
-                    "terminal": "cancelled",
-                    "origin": "request",
-                    "code": "cancelled",
-                    "message": "cancelled cleanly before block launch",
-                    "traceback": "",
-                },
-                "metrics": Metrics {
+            return Frame {
+                reply: "invoke".into(),
+                ok: true,
+                request_id: invoke.request_id,
+                quiescent: true,
+                outcome: Some(Outcome {
+                    terminal: "cancelled".into(),
+                    origin: "request".into(),
+                    code: "cancelled".into(),
+                    message: "cancelled cleanly before block launch".into(),
+                    traceback: String::new(),
+                }),
+                metrics: Some(Metrics {
                     handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
                     ..Default::default()
-                },
-            });
+                }),
+                ..Frame::default()
+            };
         }
 
         let Some(loaded) = self.constructions.get(&invoke.construction) else {
@@ -507,24 +507,25 @@ impl ExecutorSession {
                 loaded.weights.blocks.len(),
             )
         };
-        json!({
-            "reply": "invoke",
-            "ok": true,
-            "request_id": invoke.request_id,
-            "quiescent": true,
-            "outcome": {
-                "terminal": "refused",
-                "origin": "runtime",
-                "code": "cuda_kernels_unavailable",
-                "message": detail,
-                "traceback": "",
-            },
-            "metrics": Metrics {
+        Frame {
+            reply: "invoke".into(),
+            ok: true,
+            request_id: invoke.request_id,
+            quiescent: true,
+            outcome: Some(Outcome {
+                terminal: "refused".into(),
+                origin: "runtime".into(),
+                code: "cuda_kernels_unavailable".into(),
+                message: detail,
+                traceback: String::new(),
+            }),
+            metrics: Some(Metrics {
                 handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
                 peak_vram_bytes: Some(loaded.verification.peak_total_vram_bytes as i64),
                 ..Default::default()
-            },
-        })
+            }),
+            ..Frame::default()
+        }
     }
 }
 
@@ -534,27 +535,75 @@ pub fn serve_stream<R: Read, W: Write>(
     writer: &mut W,
     session: &mut ExecutorSession,
 ) -> Result<()> {
-    while let Some(raw) = read_frame(reader)? {
+    while let Some(raw) = read_frame(&mut *reader)? {
         let reply = match Command::decode(&raw) {
             Ok(cmd) => session.handle_command(cmd),
             Err(err) => Some(refusal("unknown", "decode_error", &err)),
         };
         if let Some(frame) = reply {
-            let encoded = serde_json::to_vec(&frame)?;
-            write_frame(writer, &encoded)?;
+            write_frame(&mut *writer, &frame)?;
         }
     }
     Ok(())
 }
 
-/// Connect to a Unix domain socket created by TensorD and serve `executor-api` commands.
-#[cfg(unix)]
-pub fn serve_unix_socket(socket_path: &Path, config: ServerConfig) -> Result<()> {
-    let stream = std::os::unix::net::UnixStream::connect(socket_path)?;
+/// Serve `executor-api` commands over an already-connected cross-platform `platform::ipc::LocalStream`
+/// (Unix domain socket on Linux/macOS, overlapped Named Pipe on Windows).
+pub fn serve_ipc_stream(stream: LocalStream, config: ServerConfig) -> Result<()> {
     let mut reader = stream.try_clone()?;
     let mut writer = stream;
     let mut session = ExecutorSession::new(config);
     serve_stream(&mut reader, &mut writer, &mut session)
+}
+
+fn connect_local_stream(endpoint: &Path) -> io::Result<LocalStream> {
+    #[cfg(unix)]
+    {
+        LocalStream::connect(endpoint)
+    }
+    #[cfg(windows)]
+    {
+        LocalStream::connect(endpoint).map_err(io::Error::from)
+    }
+}
+
+/// Connect to Calcifer/TensorD's listening IPC endpoint (Unix socket on Linux/macOS, Windows Named
+/// Pipe via `platform::ipc` on Windows) and serve `executor-api` commands until clean EOF.
+pub fn serve_connect(endpoint: &Path, config: ServerConfig) -> Result<()> {
+    let stream = connect_local_stream(endpoint)?;
+    serve_ipc_stream(stream, config)
+}
+
+/// Accept one connection from a bound cross-platform `platform::ipc::LocalListener` and serve
+/// `executor-api` commands until clean EOF.
+pub fn serve_listen_once(listener: &LocalListener, config: ServerConfig) -> Result<()> {
+    let own = Birth::own()
+        .and_then(|birth| Exact::open(&birth))
+        .map_err(io::Error::from)?
+        .ok_or_else(|| io::Error::other("failed to open current process handle for IPC accept"))?;
+    let Some(stream) = listener.accept_unless(&own).map_err(io::Error::from)? else {
+        return Ok(());
+    };
+    serve_ipc_stream(stream, config)
+}
+
+/// Bind a cross-platform `platform::ipc::LocalListener` at `endpoint` (Unix domain socket on
+/// Linux/macOS, Windows Named Pipe on Windows), accept one client connection, and serve
+/// `executor-api` commands until clean EOF (standalone server mode for testing).
+pub fn serve_listen(endpoint: &Path, config: ServerConfig) -> Result<()> {
+    let listener = LocalListener::bind(endpoint).map_err(io::Error::from)?;
+    #[cfg(unix)]
+    struct SocketCleanup<'a>(&'a Path);
+    #[cfg(unix)]
+    impl Drop for SocketCleanup<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
+    #[cfg(unix)]
+    let _cleanup = SocketCleanup(endpoint);
+
+    serve_listen_once(&listener, config)
 }
 
 fn open_binding_checkpoint(binding: &executor_api::Binding) -> Result<Checkpoint> {
@@ -577,9 +626,7 @@ fn open_binding_checkpoint(binding: &executor_api::Binding) -> Result<Checkpoint
             .join(&digest[..2.min(digest.len())])
             .join(&digest[2.min(digest.len())..4.min(digest.len())])
             .join(digest);
-        let len = std::fs::metadata(&blob_path)
-            .map_err(Error::Io)?
-            .len();
+        let len = std::fs::metadata(&blob_path).map_err(Error::Io)?.len();
         let obj = ObjectRef {
             sha256: digest.to_owned(),
             length: len,
@@ -592,15 +639,16 @@ fn open_binding_checkpoint(binding: &executor_api::Binding) -> Result<Checkpoint
     )))
 }
 
-fn refusal(reply: &str, code: &str, detail: &str) -> Value {
-    json!({
-        "reply": reply,
-        "ok": false,
-        "code": code,
-        "detail": detail,
-        "terminal": "refused",
-        "origin": "runtime",
-    })
+fn refusal(reply: &str, code: &str, detail: &str) -> Frame {
+    Frame {
+        reply: reply.into(),
+        ok: false,
+        code: code.into(),
+        detail: detail.into(),
+        terminal: "refused".into(),
+        origin: "runtime".into(),
+        ..Frame::default()
+    }
 }
 
 #[cfg(test)]
@@ -612,6 +660,7 @@ mod tests {
         Binding, Cancel, Command, Frame, Invoke, Json, Load, Map, PrepareRequest, Preview, Release,
         Start,
     };
+    use serde_json::json;
     use tensorfs::format::{
         Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef, Tensor,
     };
@@ -661,11 +710,71 @@ mod tests {
         header.to_cbor().unwrap()
     }
 
+    fn sample_start_command() -> Command {
+        Command::Start(Start {
+            devices: "cuda:0".into(),
+            application: "flux-2".into(),
+            package_interface: Default::default(),
+            sequence_parallel_degree: 1,
+            import_only: false,
+            call_interfaces: vec![],
+            constructions: vec![],
+            memo: None,
+            gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
+            shared: false,
+            display_limit: vec![],
+            display_pace: None,
+            dev: false,
+        })
+    }
+
+    fn sample_load_command(header_path: &Path) -> Command {
+        Command::Load(Box::new(Load {
+            construction: "c1".into(),
+            tensorfs: None,
+            actor: String::new(),
+            devices: "cuda:0".into(),
+            sequence_parallel_degree: 1,
+            models: vec![Binding {
+                model_class: "Flux2Transformer2DModel".into(),
+                snapshot: header_path.to_string_lossy().into_owned(),
+                ..Default::default()
+            }],
+            attention_pin: String::new(),
+        }))
+    }
+
+    fn sample_invoke_command(request_id: &str, spool: &Path) -> Command {
+        Command::Invoke(Box::new(Invoke {
+            tensorfs: None,
+            max_output_bytes: 16 << 20,
+            request_id: request_id.into(),
+            construction: "c1".into(),
+            entrypoint: "generate_turbo".into(),
+            spool: spool.to_path_buf(),
+            deadline_s: None,
+            attention_kernel: String::new(),
+            attention_capture: String::new(),
+            bits: 8,
+            inputs: BTreeMap::new(),
+            trees: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            unbound: BTreeMap::new(),
+            weights: BTreeMap::new(),
+            destination: String::new(),
+            actor: String::new(),
+            operation: String::new(),
+            family: String::new(),
+            display_limit: vec![],
+            scratch: None,
+            store: None,
+        }))
+    }
+
     fn round_trip_commands(commands: Vec<Command>, cfg: ServerConfig) -> Vec<Frame> {
         let mut inbound = Vec::new();
         for cmd in &commands {
-            let body = serde_json::to_vec(cmd).unwrap();
-            write_frame(&mut inbound, &body).unwrap();
+            write_frame(&mut inbound, cmd).unwrap();
         }
         let mut reader = Cursor::new(inbound);
         let mut outbound = Vec::new();
@@ -679,6 +788,76 @@ mod tests {
             frames.push(frame);
         }
         frames
+    }
+
+    fn drive_ipc_handshake_and_shutdown(
+        mut client: LocalStream,
+        header_path: &Path,
+        spool: &Path,
+        expected_challenge: &str,
+    ) {
+        let mut client_reader = client.try_clone().unwrap();
+
+        let mut send_and_recv = |cmd: &Command| -> Frame {
+            write_frame(&mut client, cmd).unwrap();
+            let raw = read_frame(&mut client_reader)
+                .unwrap()
+                .expect("expected reply frame from cozy-runtime");
+            serde_json::from_slice(&raw).unwrap()
+        };
+
+        // 1. Hello
+        let hello = send_and_recv(&Command::Hello);
+        assert_eq!(hello.reply, "hello");
+        assert!(hello.ok);
+        assert_eq!(hello.hello.transport_challenge, expected_challenge);
+        assert_eq!(hello.hello.pid, std::process::id());
+        assert_eq!(hello.hello.pgid, std::process::id());
+        assert_eq!(hello.hello.previews, 1);
+        assert_eq!(hello.hello.releases, 1);
+        assert_eq!(hello.hello.tensorfs_version, tensorfs::VERSION);
+        for &name in SEALED_ENV_NAMES {
+            assert!(
+                hello.hello.sealed.contains_key(name),
+                "hello.sealed missing {name}"
+            );
+        }
+
+        // 2. Start
+        let start = send_and_recv(&sample_start_command());
+        assert_eq!(start.reply, "start");
+        assert!(start.ok);
+        assert!(start.quiescent);
+
+        // 3. Load
+        let load = send_and_recv(&sample_load_command(header_path));
+        assert_eq!(load.reply, "load");
+        assert!(load.ok);
+        assert!(load.quiescent);
+        assert!(load.facts.is_some());
+
+        // 4. Invoke (typed Outcome + Metrics)
+        let invoke = send_and_recv(&sample_invoke_command("req-ipc-1", spool));
+        assert_eq!(invoke.reply, "invoke");
+        assert!(invoke.ok);
+        assert_eq!(invoke.request_id, "req-ipc-1");
+        let outcome = invoke.outcome.expect("invoke must return typed Outcome");
+        assert_eq!(outcome.terminal, "refused");
+        assert_eq!(outcome.origin, "runtime");
+        assert_eq!(outcome.code, "cuda_kernels_unavailable");
+        assert!(invoke.metrics.is_some());
+
+        // 5. Release (OOB) + clean EOF shutdown
+        write_frame(
+            &mut client,
+            &Command::Release(Release {
+                constructions: vec!["c1".into()],
+            }),
+        )
+        .unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        drop(client_reader);
+        drop(client);
     }
 
     #[test]
@@ -706,34 +885,8 @@ mod tests {
         // Now drive the exact `executor-api` IPC wire protocol end-to-end.
         let commands = vec![
             Command::Hello,
-            Command::Start(Start {
-                devices: "cuda:0".into(),
-                application: "flux-2".into(),
-                package_interface: Default::default(),
-                sequence_parallel_degree: 1,
-                import_only: false,
-                call_interfaces: vec![],
-                constructions: vec![],
-                memo: None,
-                gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
-                shared: false,
-                display_limit: vec![],
-                display_pace: None,
-                dev: false,
-            }),
-            Command::Load(Box::new(Load {
-                construction: "c1".into(),
-                tensorfs: None,
-                actor: String::new(),
-                devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
-                models: vec![Binding {
-                    model_class: "Flux2Transformer2DModel".into(),
-                    snapshot: header_path.to_string_lossy().into_owned(),
-                    ..Default::default()
-                }],
-                attention_pin: String::new(),
-            })),
+            sample_start_command(),
+            sample_load_command(&header_path),
             Command::Map(Map {
                 construction: "c1".into(),
                 level: Level::Gpu,
@@ -755,30 +908,7 @@ mod tests {
             Command::Cancel(Cancel {
                 request_id: "req-1".into(),
             }),
-            Command::Invoke(Box::new(Invoke {
-                tensorfs: None,
-                max_output_bytes: 16 << 20,
-                request_id: "req-1".into(),
-                construction: "c1".into(),
-                entrypoint: "generate_turbo".into(),
-                spool: dir.path().to_path_buf(),
-                deadline_s: None,
-                attention_kernel: String::new(),
-                attention_capture: String::new(),
-                bits: 8,
-                inputs: BTreeMap::new(),
-                trees: BTreeMap::new(),
-                sources: BTreeMap::new(),
-                unbound: BTreeMap::new(),
-                weights: BTreeMap::new(),
-                destination: String::new(),
-                actor: String::new(),
-                operation: String::new(),
-                family: String::new(),
-                display_limit: vec![],
-                scratch: None,
-                store: None,
-            })),
+            sample_invoke_command("req-1", dir.path()),
             Command::Release(Release {
                 constructions: vec!["c1".into()],
             }),
@@ -812,5 +942,49 @@ mod tests {
             replies[5].outcome.as_ref().map(|o| o.terminal.as_str()),
             Some("cancelled")
         );
+    }
+
+    #[test]
+    fn cross_platform_ipc_connect_mode_round_trip_hello_start_load_invoke_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("model.cozytensors");
+        std::fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+
+        // Engine/Calcifer binds LocalListener; cozy-runtime dials via `serve_connect`.
+        let endpoint = dir.path().join("engine.ipc");
+        let listener = LocalListener::bind(&endpoint).unwrap();
+        let cfg = ServerConfig {
+            transport_challenge: "xs235-connect-nonce".into(),
+            ..ServerConfig::default()
+        };
+        let ep_clone = endpoint.clone();
+        let worker = std::thread::spawn(move || serve_connect(&ep_clone, cfg));
+
+        let own = Exact::open(&Birth::own().unwrap()).unwrap().unwrap();
+        let peer = listener.accept_unless(&own).unwrap().unwrap();
+        drive_ipc_handshake_and_shutdown(peer, &header_path, dir.path(), "xs235-connect-nonce");
+
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn cross_platform_ipc_listen_mode_round_trip_hello_start_load_invoke_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("model.cozytensors");
+        std::fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+
+        // Standalone `--socket` server binds LocalListener; test client dials via `LocalStream::connect`.
+        let endpoint = dir.path().join("standalone.ipc");
+        let listener = LocalListener::bind(&endpoint).unwrap();
+        let cfg = ServerConfig {
+            transport_challenge: "xs235-listen-nonce".into(),
+            ..ServerConfig::default()
+        };
+        let worker = std::thread::spawn(move || serve_listen_once(&listener, cfg));
+
+        let client = connect_local_stream(&endpoint).unwrap();
+        drive_ipc_handshake_and_shutdown(client, &header_path, dir.path(), "xs235-listen-nonce");
+
+        worker.join().unwrap().unwrap();
     }
 }

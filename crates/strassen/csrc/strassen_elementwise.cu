@@ -20,6 +20,12 @@
 #include <cmath>
 #include <cstdint>
 
+#ifdef _WIN32
+#define STRASSEN_EXPORT __declspec(dllexport)
+#else
+#define STRASSEN_EXPORT __attribute__((visibility("default")))
+#endif
+
 namespace strassen {
 namespace {
 
@@ -1511,7 +1517,7 @@ __global__ void fused_rmsnorm_rope_split_per_head_bf16_kernel(
 
 extern "C" {
 
-int strassen_rms_norm_bf16(
+STRASSEN_EXPORT int strassen_rms_norm_bf16(
     const void* x,
     const void* weight,
     void* out,
@@ -1539,7 +1545,7 @@ int strassen_rms_norm_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_qk_rms_norm_bf16(
+STRASSEN_EXPORT int strassen_qk_rms_norm_bf16(
     const void* x,
     const void* weight,
     void* out,
@@ -1569,7 +1575,7 @@ int strassen_qk_rms_norm_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_adaln_modulate_bf16(
+STRASSEN_EXPORT int strassen_adaln_modulate_bf16(
     const void* x,
     const void* shift,
     const void* scale,
@@ -1595,7 +1601,7 @@ int strassen_adaln_modulate_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_gated_residual_bf16(
+STRASSEN_EXPORT int strassen_gated_residual_bf16(
     void* x,
     const void* sub,
     const void* gate,
@@ -1619,7 +1625,7 @@ int strassen_gated_residual_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_silu_bf16(
+STRASSEN_EXPORT int strassen_silu_bf16(
     const void* x,
     void* out,
     int64_t count,
@@ -1636,7 +1642,7 @@ int strassen_silu_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_silu_mul_bf16(
+STRASSEN_EXPORT int strassen_silu_mul_bf16(
     const void* gate_up,
     const void* up,
     void* out,
@@ -1667,7 +1673,7 @@ int strassen_silu_mul_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_rope_4d_bf16(
+STRASSEN_EXPORT int strassen_rope_4d_bf16(
     void* q,
     void* k,
     const float* cos_table,
@@ -1704,7 +1710,7 @@ int strassen_rope_4d_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_flash_sdpa_bf16_scalar(
+STRASSEN_EXPORT int strassen_flash_sdpa_bf16_scalar(
     const void* q,
     const void* k,
     const void* v,
@@ -1757,7 +1763,7 @@ int strassen_flash_sdpa_bf16_scalar(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_flash_sdpa_bf16(
+STRASSEN_EXPORT int strassen_flash_sdpa_bf16(
     const void* q,
     const void* k,
     const void* v,
@@ -1836,7 +1842,7 @@ int strassen_flash_sdpa_bf16(
         stream);
 }
 
-int strassen_euler_step_bf16(
+STRASSEN_EXPORT int strassen_euler_step_bf16(
     void* x,
     const void* pred,
     float dt,
@@ -1855,7 +1861,7 @@ int strassen_euler_step_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_add_bias_bf16(
+STRASSEN_EXPORT int strassen_add_bias_bf16(
     void* y,
     const void* bias,
     int64_t rows,
@@ -1875,7 +1881,7 @@ int strassen_add_bias_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_add_table_mod_bf16(
+STRASSEN_EXPORT int strassen_add_table_mod_bf16(
     const void* temb,
     const void* table,
     void* out,
@@ -1901,7 +1907,7 @@ int strassen_add_table_mod_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_rms_adaln_modulate_bf16(
+STRASSEN_EXPORT int strassen_rms_adaln_modulate_bf16(
     const void* x,
     const void* shift,
     const void* scale,
@@ -1928,7 +1934,7 @@ int strassen_rms_adaln_modulate_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_affine_modulate_bf16(
+STRASSEN_EXPORT int strassen_affine_modulate_bf16(
     const void* x,
     const void* shift,
     const void* scale,
@@ -1955,7 +1961,7 @@ int strassen_affine_modulate_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_rope_split_per_head_bf16(
+STRASSEN_EXPORT int strassen_rope_split_per_head_bf16(
     void* q,
     void* k,
     const float* cos_table,
@@ -1990,7 +1996,7 @@ int strassen_rope_split_per_head_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_attn_head_gate_bf16(
+STRASSEN_EXPORT int strassen_attn_head_gate_bf16(
     void* attn_out,
     const void* gate_logits,
     int64_t tokens,
@@ -2012,7 +2018,7 @@ int strassen_attn_head_gate_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_gelu_tanh_bf16(
+STRASSEN_EXPORT int strassen_gelu_tanh_bf16(
     const void* x,
     void* out,
     int64_t count,
@@ -2029,7 +2035,7 @@ int strassen_gelu_tanh_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_fused_adaln_rmsnorm_bf16(
+STRASSEN_EXPORT int strassen_fused_adaln_rmsnorm_bf16(
     void* out,
     const void* x,
     const void* weight_opt,
@@ -2060,7 +2066,7 @@ int strassen_fused_adaln_rmsnorm_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_fused_adaln_layernorm_bf16(
+STRASSEN_EXPORT int strassen_fused_adaln_layernorm_bf16(
     void* out,
     const void* x,
     const void* weight_opt,
@@ -2093,7 +2099,7 @@ int strassen_fused_adaln_layernorm_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_fused_gate_residual_bf16(
+STRASSEN_EXPORT int strassen_fused_gate_residual_bf16(
     void* out,
     const void* residual,
     const void* x,
@@ -2138,7 +2144,7 @@ int strassen_fused_gate_residual_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_fused_qk_rmsnorm_rope_bf16(
+STRASSEN_EXPORT int strassen_fused_qk_rmsnorm_rope_bf16(
     void* q,
     void* k,
     const void* q_weight,
@@ -2193,7 +2199,7 @@ int strassen_fused_qk_rmsnorm_rope_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_fused_rmsnorm_rope_split_per_head_bf16(
+STRASSEN_EXPORT int strassen_fused_rmsnorm_rope_split_per_head_bf16(
     void* q,
     void* k,
     const void* q_weight,

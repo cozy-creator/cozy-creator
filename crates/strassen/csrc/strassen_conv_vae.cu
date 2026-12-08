@@ -12,6 +12,12 @@
 #include <cmath>
 #include <cstdint>
 
+#ifdef _WIN32
+#define STRASSEN_EXPORT __declspec(dllexport)
+#else
+#define STRASSEN_EXPORT __attribute__((visibility("default")))
+#endif
+
 namespace strassen_conv {
 namespace {
 
@@ -624,7 +630,7 @@ __global__ void flux2_unpatchify_bn_bf16_kernel(
 
 extern "C" {
 
-int strassen_group_norm_bf16(
+STRASSEN_EXPORT int strassen_group_norm_bf16(
     const void* x,
     const void* weight,
     const void* bias,
@@ -654,7 +660,7 @@ int strassen_group_norm_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_im2col_nchw_strip_bf16(
+STRASSEN_EXPORT int strassen_im2col_nchw_strip_bf16(
     const void* x,
     void* col,
     int batch,
@@ -701,7 +707,7 @@ int strassen_im2col_nchw_strip_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_bias_nhwc_to_nchw_strip_bf16(
+STRASSEN_EXPORT int strassen_bias_nhwc_to_nchw_strip_bf16(
     const void* src_nhwc,
     const void* bias,
     void* dst_nchw,
@@ -731,7 +737,7 @@ int strassen_bias_nhwc_to_nchw_strip_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_nchw_to_nhwc_bf16(
+STRASSEN_EXPORT int strassen_nchw_to_nhwc_bf16(
     const void* src,
     void* dst,
     int batch,
@@ -759,7 +765,7 @@ int strassen_nchw_to_nhwc_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_nhwc_to_nchw_bf16(
+STRASSEN_EXPORT int strassen_nhwc_to_nchw_bf16(
     const void* src,
     void* dst,
     int batch,
@@ -787,7 +793,7 @@ int strassen_nhwc_to_nchw_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_add_nchw_bias_bf16(
+STRASSEN_EXPORT int strassen_add_nchw_bias_bf16(
     void* y,
     const void* bias,
     int batch,
@@ -809,7 +815,7 @@ int strassen_add_nchw_bias_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_layer_norm_affine_bf16(
+STRASSEN_EXPORT int strassen_layer_norm_affine_bf16(
     const void* x,
     const void* weight,
     const void* bias,
@@ -833,7 +839,7 @@ int strassen_layer_norm_affine_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_geglu_bf16(
+STRASSEN_EXPORT int strassen_geglu_bf16(
     const void* proj,
     void* out,
     int64_t rows,
@@ -853,7 +859,7 @@ int strassen_geglu_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_broadcast_time_emb_add_bf16(
+STRASSEN_EXPORT int strassen_broadcast_time_emb_add_bf16(
     void* x,
     const void* temb,
     int batch,
@@ -875,7 +881,7 @@ int strassen_broadcast_time_emb_add_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_upsample_nearest_2x_bf16(
+STRASSEN_EXPORT int strassen_upsample_nearest_2x_bf16(
     const void* src,
     void* dst,
     int batch,
@@ -899,7 +905,7 @@ int strassen_upsample_nearest_2x_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_channel_concat_bf16(
+STRASSEN_EXPORT int strassen_channel_concat_bf16(
     const void* a,
     const void* b,
     void* out,
@@ -925,7 +931,7 @@ int strassen_channel_concat_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_add_residual_bf16(
+STRASSEN_EXPORT int strassen_add_residual_bf16(
     void* dst,
     const void* a,
     const void* b,
@@ -944,7 +950,7 @@ int strassen_add_residual_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_scale_bf16(
+STRASSEN_EXPORT int strassen_scale_bf16(
     const void* src,
     void* dst,
     float scale,
@@ -963,7 +969,7 @@ int strassen_scale_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_cfg_blend_bf16(
+STRASSEN_EXPORT int strassen_cfg_blend_bf16(
     const void* uncond,
     const void* cond,
     void* out,
@@ -984,7 +990,7 @@ int strassen_cfg_blend_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_flash_sdpa_hd512_bf16(
+STRASSEN_EXPORT int strassen_flash_sdpa_hd512_bf16(
     const void* q,
     const void* k,
     const void* v,
@@ -1022,7 +1028,7 @@ int strassen_flash_sdpa_hd512_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int strassen_flux2_unpatchify_bn_bf16(
+STRASSEN_EXPORT int strassen_flux2_unpatchify_bn_bf16(
     const void* tokens_bf16,
     const float* running_mean_f32,
     const float* running_var_f32,
