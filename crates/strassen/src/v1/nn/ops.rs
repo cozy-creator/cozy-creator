@@ -1007,9 +1007,7 @@ pub fn gate_residual_in_place_with_mode(
             )));
         }
         let cuda = ctx.engine().cuda_inner()?;
-        let x_va = cuda.resolve_va(x)?;
-        let y_va = cuda.resolve_va(y)?;
-        let g_va = match gate {
+        let g_c = match gate {
             Some(g) => {
                 if g.dtype() != DType::Bf16 {
                     return Err(Error::Unsupported(format!(
@@ -1017,9 +1015,15 @@ pub fn gate_residual_in_place_with_mode(
                         g.dtype()
                     )));
                 }
-                let g_c = contiguous(ctx, g)?;
-                Some(cuda.resolve_va(&g_c)?)
+                Some(contiguous(ctx, g)?)
             }
+            None => None,
+        };
+        // Resolve `x_va` and `y_va` strictly AFTER `g_c` contiguous allocation!
+        let x_va = cuda.resolve_va(x)?;
+        let y_va = cuda.resolve_va(y)?;
+        let g_va = match &g_c {
+            Some(g) => Some(cuda.resolve_va(g)?),
             None => None,
         };
         match mode {
@@ -1441,12 +1445,12 @@ pub fn cat(ctx: &StepCtx, tensors: &[&Tensor], dim: isize) -> Result<Tensor> {
         }
         // Fast path 2: outer-axis (axis == 0) concat via async D2D copy.
         if axis == 0 {
-            let out_va = cuda.resolve_va(&out)?;
             let mut byte_cursor = 0u64;
             for t in tensors {
                 let tc = contiguous(ctx, t)?;
                 let nbytes = tc.byte_len();
                 if nbytes > 0 {
+                    let out_va = cuda.resolve_va(&out)?;
                     let src_va = cuda.resolve_va(&tc)?;
                     if dtype == DType::Bf16
                         && let Some(conv_ops) = cuda.conv_vae_ops()
@@ -1471,12 +1475,12 @@ pub fn cat(ctx: &StepCtx, tensors: &[&Tensor], dim: isize) -> Result<Tensor> {
         let inner_elems: usize = out_shape.as_slice()[axis + 1..].iter().copied().product();
         let elem_bytes = dtype.byte_size();
         let dst_pitch = total_axis * inner_elems * elem_bytes;
-        let out_va = cuda.resolve_va(&out)?;
         let mut axis_offset = 0usize;
         for t in tensors {
             let tc = contiguous(ctx, t)?;
             let width_bytes = tc.shape()[axis] * inner_elems * elem_bytes;
             if width_bytes > 0 && outer > 0 {
+                let out_va = cuda.resolve_va(&out)?;
                 let src_va = cuda.resolve_va(&tc)?;
                 cuda.memcpy_2d_dtod_async(
                     out_va,

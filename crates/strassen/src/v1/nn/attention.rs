@@ -534,7 +534,7 @@ impl Attention {
             if let Some(gate) = spec.head_gate {
                 let g_c = contiguous(ctx, gate)?;
                 cuda.ops().attn_head_gate_bf16(
-                    out_t_va,
+                    cuda.resolve_va(&out_target)?,
                     cuda.resolve_va(&g_c)?,
                     (b * s_q) as i64,
                     h_q as i32,
@@ -567,7 +567,6 @@ impl Attention {
         } else {
             (ctx.alloc([b, s_q, h_q, d], out.dtype())?, true)
         };
-        let out_va = cuda.resolve_va(&out_target)?;
         let o_stride = out_target.strides()[1] as i64;
 
         if d > 256 {
@@ -583,7 +582,7 @@ impl Attention {
                 cuda.resolve_va(&q_c)?,
                 cuda.resolve_va(&k_c)?,
                 cuda.resolve_va(&v_c)?,
-                out_va,
+                cuda.resolve_va(&out_target)?,
                 b,
                 h_q,
                 s_q,
@@ -593,6 +592,7 @@ impl Attention {
                 cuda.compute_stream(),
             )?;
         } else {
+            let out_va = cuda.resolve_va(&out_target)?;
             let q_va = cuda.resolve_va(q)?;
             let k_va = cuda.resolve_va(k)?;
             let v_va = cuda.resolve_va(v)?;
@@ -671,7 +671,7 @@ impl Attention {
         if let Some(gate) = spec.head_gate {
             let g_c = contiguous(ctx, gate)?;
             cuda.ops().attn_head_gate_bf16(
-                out_va,
+                cuda.resolve_va(&out_target)?,
                 cuda.resolve_va(&g_c)?,
                 (b * s_q) as i64,
                 h_q as i32,

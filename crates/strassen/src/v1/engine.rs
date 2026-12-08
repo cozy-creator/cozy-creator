@@ -625,11 +625,9 @@ impl Engine {
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 let mut slabs = cuda.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
-                let needs_alloc = slabs
-                    .get(&arena_id)
-                    .is_none_or(|buf| buf.bytes() < capacity_bytes);
-                if needs_alloc {
-                    let alloc_len = capacity_bytes.max(256);
+                let prev_cap = slabs.get(&arena_id).map_or(0, |buf| buf.bytes());
+                if prev_cap < capacity_bytes {
+                    let alloc_len = next_cuda_scratch_capacity(prev_cap, capacity_bytes);
                     let new_buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
                     if let Some(old_buf) = slabs.get(&arena_id) {
                         let copy_len = live_prefix_bytes.min(old_buf.bytes()).min(new_buf.bytes());
@@ -1109,17 +1107,22 @@ impl CudaEngineInner {
                         slice.key, region.stable_va
                     ))
                 })?;
-                let end = rel
-                    .checked_add(view_off as u64)
-                    .and_then(|v| v.checked_add(span_bytes as u64))
-                    .ok_or_else(|| Error::Weights("weight region span overflow".into()))?;
+                let is_quantized = region
+                    .tensor_lane(&slice.key)
+                    .and_then(crate::kernels::QuantLane::scheme_name)
+                    .is_some();
+                let phys_bytes = region.tensor_primary_bytes(&slice.key);
                 let region_cap = region.layout.aligned_bytes.max(256);
-                if end > region_cap {
-                    return Err(Error::Weights(format!(
-                        "weight {:?} span [{rel}+{}..{end}) exceeds bound region {:?} size {region_cap} B",
-                        slice.key, view_off, slice.group
-                    )));
-                }
+                validate_weight_region_span(
+                    &slice.key,
+                    &slice.group,
+                    rel,
+                    view_off,
+                    span_bytes,
+                    is_quantized,
+                    phys_bytes,
+                    region_cap,
+                )?;
                 Ok(base + view_off as u64)
             }
             StorageRef::Host(_) => Err(Error::Config(
@@ -2081,6 +2084,72 @@ fn synthesize_weight_f32(key: &str, seed: u64, numel: usize, shape: &[usize]) ->
     out
 }
 
+/// Compute the CUDA scratch slab byte size when allocating or growing a scratch arena:
+/// - Initial allocation (`prev_cap == 0`): respects requested `capacity_bytes` (minimum 256 B).
+/// - Reallocation growth (`prev_cap > 0`): doubles geometrically (`max(capacity_bytes, prev_cap * 2)`).
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+fn next_cuda_scratch_capacity(prev_cap: usize, capacity_bytes: usize) -> usize {
+    if prev_cap == 0 {
+        capacity_bytes.max(256)
+    } else {
+        capacity_bytes.max(prev_cap.saturating_mul(2))
+    }
+}
+
+/// Validate a bound weight slice `[rel + view_off ..)` against both its physical primary payload
+/// (`phys_bytes`) and its owning region (`region_cap`).
+///
+/// - Quantized weights (`is_quantized == true`) unconditionally refuse any non-zero `view_off`
+///   and validate against `phys_bytes` (falling back to `span_bytes` only if unknown).
+/// - Unquantized weights (`is_quantized == false`) never clamp `span_bytes` to `phys_bytes`; they
+///   validate `view_off + span_bytes <= phys_bytes` (when known) AND
+///   `rel + view_off + span_bytes <= region_cap`.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+fn validate_weight_region_span(
+    key: &str,
+    group: &str,
+    rel: u64,
+    view_off: usize,
+    span_bytes: usize,
+    is_quantized: bool,
+    phys_bytes: Option<u64>,
+    region_cap: u64,
+) -> Result<()> {
+    let view_off_u64 = view_off as u64;
+    let span_u64 = span_bytes as u64;
+    let effective_span = if is_quantized {
+        if view_off != 0 {
+            return Err(Error::Weights(format!(
+                "weight {key:?} cannot apply non-zero view_byte_offset {view_off} to quantized payload"
+            )));
+        }
+        phys_bytes.unwrap_or(span_u64)
+    } else {
+        if let Some(phys) = phys_bytes {
+            let view_end = view_off_u64
+                .checked_add(span_u64)
+                .ok_or_else(|| Error::Weights("weight view span overflow".into()))?;
+            if view_end > phys {
+                return Err(Error::Weights(format!(
+                    "weight {key:?} view span [{view_off}..{view_end}) exceeds primary payload size {phys} B"
+                )));
+            }
+        }
+        span_u64
+    };
+    let end = rel
+        .checked_add(view_off_u64)
+        .and_then(|v| v.checked_add(effective_span))
+        .ok_or_else(|| Error::Weights("weight region span overflow".into()))?;
+    if end > region_cap {
+        return Err(Error::Weights(format!(
+            "weight {key:?} span [{rel}+{view_off}..{end}) exceeds bound region {group:?} size {region_cap} B"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2152,5 +2221,60 @@ mod tests {
 
         engine.clear_weight_regions();
         assert_eq!(engine.weight_region_count(), 0);
+    }
+
+    #[test]
+    fn cuda_scratch_growth_respects_initial_capacity_and_grows_geometrically() {
+        // Initial allocation (`prev_cap == 0`) respects exact requested size (clamped to 256 B),
+        // never inflating tiny 64 KiB / 64 MiB contexts to 256 MiB.
+        assert_eq!(next_cuda_scratch_capacity(0, 16), 256);
+        assert_eq!(next_cuda_scratch_capacity(0, 64 * 1024), 64 * 1024);
+        assert_eq!(
+            next_cuda_scratch_capacity(0, 64 * 1024 * 1024),
+            64 * 1024 * 1024
+        );
+        // Subsequent reallocations (`prev_cap > 0`) grow geometrically (at least 2x).
+        assert_eq!(
+            next_cuda_scratch_capacity(64 * 1024, 70 * 1024),
+            128 * 1024
+        );
+        assert_eq!(
+            next_cuda_scratch_capacity(64 * 1024, 300 * 1024),
+            300 * 1024
+        );
+    }
+
+    #[test]
+    fn weight_region_span_validation_enforces_quantized_and_unquantized_bounds() {
+        // 1. Quantized weight (e.g. FP8: logical BF16 span = 2048 B, physical = 1024 B):
+        //    - view_off == 0 validates against exact physical bytes (1024 B) and succeeds.
+        validate_weight_region_span("w_fp8", "block_0", 256, 0, 2048, true, Some(1024), 1280)
+            .expect("quantized weight with view_off=0 should validate against physical bytes");
+        //    - Non-zero view_off on quantized weight is unconditionally refused, even when
+        //      narrowed logical span <= phys!
+        let err_q =
+            validate_weight_region_span("w_fp8", "block_0", 256, 64, 512, true, Some(1024), 4096)
+                .expect_err("narrowed view on quantized weight must be refused");
+        assert!(matches!(err_q, Error::Weights(_)), "got {err_q:?}");
+        //    - Quantized physical payload exceeding region_cap is refused.
+        let err_q_cap =
+            validate_weight_region_span("w_fp8", "block_0", 512, 0, 2048, true, Some(1024), 1280)
+                .expect_err("quantized physical payload exceeding region_cap must be refused");
+        assert!(matches!(err_q_cap, Error::Weights(_)), "got {err_q_cap:?}");
+
+        // 2. Unquantized weight (e.g. BF16: physical = 1024 B):
+        //    - Valid narrowed view within physical payload succeeds.
+        validate_weight_region_span("w_bf16", "block_0", 256, 512, 512, false, Some(1024), 4096)
+            .expect("valid narrowed unquantized view should succeed");
+        //    - Out-of-bounds view (`view_off + span > phys`) is NEVER clamped and MUST fail!
+        let err_u =
+            validate_weight_region_span("w_bf16", "block_0", 256, 512, 1024, false, Some(1024), 4096)
+                .expect_err("out-of-bounds unquantized view exceeding phys must be refused");
+        assert!(matches!(err_u, Error::Weights(_)), "got {err_u:?}");
+        //    - Full span exceeding phys (`span > phys`) is NEVER clamped and MUST fail!
+        let err_u2 =
+            validate_weight_region_span("w_bf16", "block_0", 256, 0, 2048, false, Some(1024), 4096)
+                .expect_err("unquantized span exceeding phys must be refused");
+        assert!(matches!(err_u2, Error::Weights(_)), "got {err_u2:?}");
     }
 }

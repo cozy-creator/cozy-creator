@@ -942,6 +942,16 @@ pub mod varena_bind {
             self.tensor_lanes.get(key).copied()
         }
 
+        /// Return the physical byte length of tensor `key`'s primary payload (`""` or `"weight"`).
+        pub fn tensor_primary_bytes(&self, key: &str) -> Option<u64> {
+            let t = self.layout.tensors.iter().find(|t| t.key == key)?;
+            t.parts
+                .iter()
+                .find(|p| p.role.is_empty() || p.role == "weight")
+                .or_else(|| t.parts.first())
+                .map(|p| p.length)
+        }
+
         /// Ensure this region's physical pages are resident and pinned for `stream`.
         pub fn acquire_pin(&self, stream: StreamHandle) -> Result<ActiveRegionPin> {
             match &self.backing {

@@ -108,7 +108,7 @@ COMMON_FLAGS=(
     "-Xcompiler" "-fPIC"
 )
 COMMON_A_FLAGS=(
-    "-arch=sm_${ARCH}a"
+    "-gencode=arch=compute_${ARCH}a,code=sm_${ARCH}a"
     "-std=c++17"
     "-O3"
     "-Xcompiler" "-fPIC"

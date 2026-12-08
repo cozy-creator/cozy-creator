@@ -97,7 +97,7 @@ try {
         "-Xcompiler", "/EHsc"
     )
     $CommonAFlags = @(
-        "-arch=sm_${NormArch}a",
+        "-gencode=arch=compute_${NormArch}a,code=sm_${NormArch}a",
         "-std=c++17",
         "-O3",
         "-Xcompiler", "/MD",
