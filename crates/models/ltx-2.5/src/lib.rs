@@ -14,6 +14,8 @@
 
 pub mod connectors;
 pub mod runner;
+pub mod upsampler;
+pub mod video_vae;
 
 pub use connectors::{
     LTX25_CONNECTOR_TENSORS_PER_BLOCK, LTX25_CONNECTORS_CAPTION_CHANNELS,
@@ -24,6 +26,22 @@ pub use connectors::{
     Ltx25TextConnectors, build_connector_1d_rope_tables, is_quantizable_ltx25_connector_key,
     looks_like_ltx25_connectors_component, ltx25_connector_tensor_lane,
     replace_padded_with_learnable_registers, replace_padded_with_learnable_registers_into,
+};
+pub use upsampler::{
+    LTX25_LATENT_UPSAMPLER_GROUP_NORM_EPS, LTX25_LATENT_UPSAMPLER_GROUP_NORM_GROUPS,
+    LTX25_LATENT_UPSAMPLER_TENSOR_COUNT, LTX2LatentUpsamplerModel, Ltx25LatentUpsamplerConfig,
+    looks_like_ltx25_latent_upsampler_component, pixel_shuffle_2d, pixel_unshuffle_2d,
+};
+pub use video_vae::{
+    AutoencoderKLLTX2Video, LTX25_VIDEO_VAE_DECODER_TENSOR_COUNT,
+    LTX25_VIDEO_VAE_DEFAULT_RMS_EPS, LTX25_VIDEO_VAE_DEFAULT_TILE_SAMPLE_MIN_HEIGHT,
+    LTX25_VIDEO_VAE_DEFAULT_TILE_SAMPLE_MIN_WIDTH,
+    LTX25_VIDEO_VAE_DEFAULT_TILE_SAMPLE_STRIDE_HEIGHT,
+    LTX25_VIDEO_VAE_DEFAULT_TILE_SAMPLE_STRIDE_WIDTH, LTX25_VIDEO_VAE_ENCODER_TENSOR_COUNT,
+    LTX25_VIDEO_VAE_STATS_TENSOR_COUNT, LTX25_VIDEO_VAE_TENSOR_COUNT, Ltx25VideoScaleMode,
+    Ltx25VideoTileConfig, Ltx25VideoVaeConfig, SpatialPaddingMode, blend_h, blend_v,
+    denormalize_latents_5d, depth_to_space_3d, looks_like_ltx25_video_vae_component,
+    normalize_latents_5d, patchify_3d, per_channel_rms_norm_3d, space_to_depth_3d, unpatchify_3d,
 };
 
 use serde::{Deserialize, Serialize};
