@@ -585,6 +585,135 @@ pub type FnStrassenFusedGateResidualBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+/// xs-234 Slice 4: Qwen-Image-2 `GateMode::Tanh` fused residual
+/// (`out = residual + tanh(gate) * x`, exported by `strassen_elementwise.cu`).
+pub type FnStrassenFusedTanhGateResidualBf16 = unsafe extern "C" fn(
+    out: *mut c_void,
+    residual: *const c_void,
+    x: *const c_void,
+    gate: *const c_void,
+    rows: i64,
+    cols: c_int,
+    rows_per_gate: i64,
+    stream: CuStream,
+) -> CuResult;
+
+/// xs-234 Slice 4 / xs-238: 4-for-1 MiniMax-H3 Video/Image VAE kernels (`strassen_vae_3d.cu`).
+pub type FnStrassenCausalPad3dBf16F32 = unsafe extern "C" fn(
+    src: *const c_void,
+    dst: *mut c_void,
+    n: c_int,
+    c: c_int,
+    t_in: c_int,
+    h_in: c_int,
+    w_in: c_int,
+    pad_t_left: c_int,
+    pad_l: c_int,
+    pad_r: c_int,
+    pad_t: c_int,
+    pad_b: c_int,
+    is_fp32: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnStrassenRmsNormFp32 = unsafe extern "C" fn(
+    x: *const f32,
+    weight: *const f32,
+    out: *mut f32,
+    rows: i64,
+    dim: c_int,
+    eps: f32,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnStrassenLayerScaleResidualBf16F32 = unsafe extern "C" fn(
+    x: *mut c_void,
+    y: *const c_void,
+    scale: *const f32,
+    rows: i64,
+    dim: c_int,
+    act_is_fp32: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnStrassenVitRopeNdF32Bf16 = unsafe extern "C" fn(
+    q: *mut c_void,
+    k: *mut c_void,
+    cos_table: *const f32,
+    sin_table: *const f32,
+    batch: c_int,
+    seq: c_int,
+    num_suffix_tokens: c_int,
+    heads: c_int,
+    head_dim: c_int,
+    rot_dim: c_int,
+    q_seq_stride: i64,
+    k_seq_stride: i64,
+    interleaved: c_int,
+    is_fp32: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// xs-234 Slice 4 / xs-238: strict-FP32 Audio VAE / Vocoder kernels (`strassen_audio_f32.cu`).
+pub type FnStrassenSnake1dF32 = unsafe extern "C" fn(
+    x: *const f32,
+    alpha: *const f32,
+    out: *mut f32,
+    batch: c_int,
+    channels: c_int,
+    length: i64,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnStrassenSnakeBetaF32 = unsafe extern "C" fn(
+    x: *const f32,
+    alpha: *const f32,
+    beta: *const f32,
+    out: *mut f32,
+    batch: c_int,
+    channels: c_int,
+    length: i64,
+    alpha_logscale: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnStrassenConv1dF32 = unsafe extern "C" fn(
+    x: *const f32,
+    weight: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    batch: c_int,
+    c_in: c_int,
+    l_in: c_int,
+    c_out: c_int,
+    kernel: c_int,
+    stride: c_int,
+    pad_left: c_int,
+    pad_right: c_int,
+    dilation: c_int,
+    groups: c_int,
+    pad_mode: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnStrassenConvTranspose1dF32 = unsafe extern "C" fn(
+    x: *const f32,
+    weight: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    batch: c_int,
+    c_in: c_int,
+    l_in: c_int,
+    c_out: c_int,
+    kernel: c_int,
+    stride: c_int,
+    padding: c_int,
+    output_padding: c_int,
+    dilation: c_int,
+    groups: c_int,
+    stream: CuStream,
+) -> CuResult;
+
 pub type FnStrassenFusedQkRmsNormRopeBf16 = unsafe extern "C" fn(
     q: *mut c_void,
     k: *mut c_void,
@@ -1005,6 +1134,7 @@ pub(crate) struct StrassenElementwiseBundle {
     pub(crate) fused_adaln_rmsnorm_bf16: Option<FnStrassenFusedAdalnRmsNormBf16>,
     pub(crate) fused_adaln_layernorm_bf16: Option<FnStrassenFusedAdalnLayerNormBf16>,
     pub(crate) fused_gate_residual_bf16: Option<FnStrassenFusedGateResidualBf16>,
+    pub(crate) fused_tanh_gate_residual_bf16: Option<FnStrassenFusedTanhGateResidualBf16>,
     pub(crate) fused_qk_rmsnorm_rope_bf16: Option<FnStrassenFusedQkRmsNormRopeBf16>,
     pub(crate) fused_rmsnorm_rope_split_per_head_bf16:
         Option<FnStrassenFusedRmsNormRopeSplitPerHeadBf16>,
@@ -1057,6 +1187,12 @@ impl StrassenElementwiseBundle {
                     .map(|s| *s),
                 fused_gate_residual_bf16: lib
                     .get::<FnStrassenFusedGateResidualBf16>(b"strassen_fused_gate_residual_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                fused_tanh_gate_residual_bf16: lib
+                    .get::<FnStrassenFusedTanhGateResidualBf16>(
+                        b"strassen_fused_tanh_gate_residual_bf16\0",
+                    )
                     .ok()
                     .map(|s| *s),
                 fused_qk_rmsnorm_rope_bf16: lib
@@ -1252,10 +1388,85 @@ impl StrassenQuantOpsBundle {
     }
 }
 
+/// Optional 4-for-1 MiniMax-H3 Video/Image VAE kernel bundle resolved from
+/// `crates/strassen/csrc/strassen_vae_3d.cu`.
+///
+/// Deliberately neither `Clone` nor `Copy` and held privately inside [`KernelSidecarBundle`]
+/// so resolved function pointers can never outlive the loaded `Library`.
+#[cfg(feature = "cuda")]
+pub(crate) struct StrassenVae3dBundle {
+    pub(crate) causal_pad3d_bf16_f32: FnStrassenCausalPad3dBf16F32,
+    pub(crate) rmsnorm_fp32: FnStrassenRmsNormFp32,
+    pub(crate) layerscale_residual_bf16_f32: FnStrassenLayerScaleResidualBf16F32,
+    pub(crate) vit_rope_nd_f32_bf16: FnStrassenVitRopeNdF32Bf16,
+}
+
+#[cfg(feature = "cuda")]
+impl StrassenVae3dBundle {
+    fn try_from_library(lib: &Library) -> Option<Self> {
+        // SAFETY: All symbols match the exact `extern "C"` signatures in `strassen_vae_3d.cu`.
+        unsafe {
+            Some(Self {
+                causal_pad3d_bf16_f32: *lib
+                    .get::<FnStrassenCausalPad3dBf16F32>(b"strassen_causal_pad3d_bf16_f32\0")
+                    .ok()?,
+                rmsnorm_fp32: *lib
+                    .get::<FnStrassenRmsNormFp32>(b"strassen_rmsnorm_fp32\0")
+                    .ok()?,
+                layerscale_residual_bf16_f32: *lib
+                    .get::<FnStrassenLayerScaleResidualBf16F32>(
+                        b"strassen_layerscale_residual_bf16_f32\0",
+                    )
+                    .ok()?,
+                vit_rope_nd_f32_bf16: *lib
+                    .get::<FnStrassenVitRopeNdF32Bf16>(b"strassen_vit_rope_nd_f32_bf16\0")
+                    .ok()?,
+            })
+        }
+    }
+}
+
+/// Optional strict-FP32 Audio VAE / Vocoder kernel bundle resolved from
+/// `crates/strassen/csrc/strassen_audio_f32.cu`.
+///
+/// Deliberately neither `Clone` nor `Copy` and held privately inside [`KernelSidecarBundle`]
+/// so resolved function pointers can never outlive the loaded `Library`.
+#[cfg(feature = "cuda")]
+pub(crate) struct StrassenAudioF32Bundle {
+    pub(crate) snake1d_f32: FnStrassenSnake1dF32,
+    pub(crate) snake_beta_f32: FnStrassenSnakeBetaF32,
+    pub(crate) conv1d_f32: FnStrassenConv1dF32,
+    pub(crate) conv_transpose1d_f32: FnStrassenConvTranspose1dF32,
+}
+
+#[cfg(feature = "cuda")]
+impl StrassenAudioF32Bundle {
+    fn try_from_library(lib: &Library) -> Option<Self> {
+        // SAFETY: All symbols match the exact `extern "C"` signatures in `strassen_audio_f32.cu`.
+        unsafe {
+            Some(Self {
+                snake1d_f32: *lib
+                    .get::<FnStrassenSnake1dF32>(b"strassen_snake1d_f32\0")
+                    .ok()?,
+                snake_beta_f32: *lib
+                    .get::<FnStrassenSnakeBetaF32>(b"strassen_snake_beta_f32\0")
+                    .ok()?,
+                conv1d_f32: *lib
+                    .get::<FnStrassenConv1dF32>(b"strassen_conv1d_f32\0")
+                    .ok()?,
+                conv_transpose1d_f32: *lib
+                    .get::<FnStrassenConvTranspose1dF32>(b"strassen_conv_transpose1d_f32\0")
+                    .ok()?,
+            })
+        }
+    }
+}
+
 /// Dynamically loaded handle to a per-SM C-ABI kernel sidecar shared library
 /// (`libstrassen_kernels_sm{86,89,90,120}.so`, wrapping `strassen_elementwise.cu`, `strassen_cudnn.cu`,
-/// `strassen_conv_vae.cu`, and optional `cozy-runtime/kernels/csrc/` C++ host launchers via thin
-/// `extern "C"` shims — zero Python/PyTorch, zero `include_bytes!`).
+/// `strassen_conv_vae.cu`, `strassen_vae_3d.cu`, `strassen_audio_f32.cu`, and optional
+/// `cozy-runtime/kernels/csrc/` C++ host launchers via thin `extern "C"` shims — zero Python/PyTorch,
+/// zero `include_bytes!`).
 ///
 /// All resolved function pointers are kept private and borrowed strictly through `&self`
 /// accessors inside `strassen` so no function pointer can ever outlive the backing `Library`.
@@ -1266,13 +1477,16 @@ pub struct KernelSidecarBundle {
     cudnn: Option<StrassenCudnnBundle>,
     ltx_ops: Option<StrassenLtxOpsBundle>,
     conv_vae: Option<StrassenConvVaeBundle>,
+    vae_3d: Option<StrassenVae3dBundle>,
+    audio_f32: Option<StrassenAudioF32Bundle>,
     quant: StrassenQuantOpsBundle,
 }
 
 #[cfg(feature = "cuda")]
 impl KernelSidecarBundle {
     /// Open a precompiled C-ABI kernel sidecar library built from `strassen_elementwise.cu`,
-    /// `strassen_cudnn.cu`, and `strassen_conv_vae.cu` (plus optional `cozy-runtime/kernels/csrc/` wrappers).
+    /// `strassen_cudnn.cu`, `strassen_conv_vae.cu`, `strassen_vae_3d.cu`, and `strassen_audio_f32.cu`
+    /// (plus optional `cozy-runtime/kernels/csrc/` wrappers).
     pub fn load(path: &Path) -> Result<Self> {
         // SAFETY: Loading a user/deployment-supplied native Strassen kernel library.
         let lib = unsafe { Library::new(path) }.map_err(|e| {
@@ -1285,6 +1499,8 @@ impl KernelSidecarBundle {
         let cudnn = StrassenCudnnBundle::try_from_library(&lib);
         let ltx_ops = StrassenLtxOpsBundle::try_from_library(&lib);
         let conv_vae = StrassenConvVaeBundle::try_from_library(&lib);
+        let vae_3d = StrassenVae3dBundle::try_from_library(&lib);
+        let audio_f32 = StrassenAudioF32Bundle::try_from_library(&lib);
         let quant = StrassenQuantOpsBundle::from_library(&lib);
         Ok(Self {
             _lib: lib,
@@ -1292,6 +1508,8 @@ impl KernelSidecarBundle {
             cudnn,
             ltx_ops,
             conv_vae,
+            vae_3d,
+            audio_f32,
             quant,
         })
     }
@@ -1409,6 +1627,26 @@ impl KernelSidecarBundle {
         })
     }
 
+    /// Whether the loaded sidecar exports `strassen_fused_tanh_gate_residual_bf16` (`GateMode::Tanh`).
+    #[inline]
+    pub fn has_fused_tanh_gate_residual(&self) -> bool {
+        self.elementwise
+            .as_ref()
+            .is_some_and(|e| e.fused_tanh_gate_residual_bf16.is_some())
+    }
+
+    /// Whether the loaded sidecar exports all 4-for-1 H3 3D Video/2D ViT VAE kernels (`strassen_vae_3d.cu`).
+    #[inline]
+    pub fn has_vae_3d(&self) -> bool {
+        self.vae_3d.is_some()
+    }
+
+    /// Whether the loaded sidecar exports all strict-FP32 Audio VAE / Vocoder kernels (`strassen_audio_f32.cu`).
+    #[inline]
+    pub fn has_audio_f32(&self) -> bool {
+        self.audio_f32.is_some()
+    }
+
     /// Whether the loaded sidecar exports cuDNN 9 NHWC Graph Conv2d (`strassen_cudnn_conv2d_nhwc_bf16`).
     #[inline]
     pub fn has_cudnn_conv2d_nhwc(&self) -> bool {
@@ -1422,6 +1660,26 @@ impl KernelSidecarBundle {
         self.elementwise.as_ref().ok_or_else(|| {
             Error::Kernel(
                 "loaded sidecar library is missing required strassen_*_bf16 symbols; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            )
+        })
+    }
+
+    /// Borrow the optional 4-for-1 H3 3D Video/2D ViT VAE function table tied to `&self`.
+    pub(crate) fn require_vae_3d(&self) -> Result<&StrassenVae3dBundle> {
+        self.vae_3d.as_ref().ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar library is missing strassen_vae_3d symbols; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            )
+        })
+    }
+
+    /// Borrow the optional strict-FP32 Audio VAE / Vocoder function table tied to `&self`.
+    pub(crate) fn require_audio_f32(&self) -> Result<&StrassenAudioF32Bundle> {
+        self.audio_f32.as_ref().ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar library is missing strassen_audio_f32 symbols; rebuild with crates/strassen/scripts/build_sidecar.sh"
                     .into(),
             )
         })
@@ -1474,6 +1732,24 @@ mod tests {
         );
         assert_eq!(size_of::<FnStrassenFusedGateResidualBf16>(), size_of::<usize>());
         assert_eq!(
+            size_of::<FnStrassenFusedTanhGateResidualBf16>(),
+            size_of::<usize>()
+        );
+        assert_eq!(size_of::<FnStrassenCausalPad3dBf16F32>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenRmsNormFp32>(), size_of::<usize>());
+        assert_eq!(
+            size_of::<FnStrassenLayerScaleResidualBf16F32>(),
+            size_of::<usize>()
+        );
+        assert_eq!(size_of::<FnStrassenVitRopeNdF32Bf16>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenSnake1dF32>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenSnakeBetaF32>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenConv1dF32>(), size_of::<usize>());
+        assert_eq!(
+            size_of::<FnStrassenConvTranspose1dF32>(),
+            size_of::<usize>()
+        );
+        assert_eq!(
             size_of::<FnStrassenFusedQkRmsNormRopeBf16>(),
             size_of::<usize>()
         );
@@ -1505,12 +1781,39 @@ mod tests {
             "int strassen_fused_adaln_rmsnorm_bf16(",
             "int strassen_fused_adaln_layernorm_bf16(",
             "int strassen_fused_gate_residual_bf16(",
+            "int strassen_fused_tanh_gate_residual_bf16(",
             "int strassen_fused_qk_rmsnorm_rope_bf16(",
             "int strassen_fused_rmsnorm_rope_split_per_head_bf16(",
         ] {
             assert!(
                 ew_src.contains(sym),
                 "strassen_elementwise.cu is missing expected C-ABI entrypoint `{sym}`"
+            );
+        }
+
+        let vae3d_src = include_str!("../../csrc/strassen_vae_3d.cu");
+        for sym in [
+            "STRASSEN_EXPORT int strassen_causal_pad3d_bf16_f32(",
+            "STRASSEN_EXPORT int strassen_rmsnorm_fp32(",
+            "STRASSEN_EXPORT int strassen_layerscale_residual_bf16_f32(",
+            "STRASSEN_EXPORT int strassen_vit_rope_nd_f32_bf16(",
+        ] {
+            assert!(
+                vae3d_src.contains(sym),
+                "strassen_vae_3d.cu is missing expected STRASSEN_EXPORT C-ABI entrypoint `{sym}`"
+            );
+        }
+
+        let audio_src = include_str!("../../csrc/strassen_audio_f32.cu");
+        for sym in [
+            "STRASSEN_EXPORT int strassen_snake1d_f32(",
+            "STRASSEN_EXPORT int strassen_snake_beta_f32(",
+            "STRASSEN_EXPORT int strassen_conv1d_f32(",
+            "STRASSEN_EXPORT int strassen_conv_transpose1d_f32(",
+        ] {
+            assert!(
+                audio_src.contains(sym),
+                "strassen_audio_f32.cu is missing expected STRASSEN_EXPORT C-ABI entrypoint `{sym}`"
             );
         }
 
@@ -1567,6 +1870,8 @@ mod tests {
 
         let build_sh = include_str!("../../scripts/build_sidecar.sh");
         for token in [
+            "strassen_vae_3d.cu",
+            "strassen_audio_f32.cu",
             "gemm_fp8.cu",
             "gemm_tma.cu",
             "svdq.cu",
@@ -1580,12 +1885,14 @@ mod tests {
         ] {
             assert!(
                 build_sh.contains(token),
-                "build_sidecar.sh missing xs-234 Slice 3 build token `{token}`"
+                "build_sidecar.sh missing xs-234 Slice 3/4 build token `{token}`"
             );
         }
 
         let build_ps1 = include_str!("../../scripts/build_sidecar.ps1");
         for token in [
+            "strassen_vae_3d.cu",
+            "strassen_audio_f32.cu",
             "svdq.cu",
             "conv8.cu",
             "rms_rope.cu",
@@ -1595,7 +1902,7 @@ mod tests {
         ] {
             assert!(
                 build_ps1.contains(token),
-                "build_sidecar.ps1 missing xs-234 Slice 3 build token `{token}`"
+                "build_sidecar.ps1 missing xs-234 Slice 3/4 build token `{token}`"
             );
         }
     }
@@ -1606,6 +1913,8 @@ mod tests {
             ("strassen_elementwise.cu", include_str!("../../csrc/strassen_elementwise.cu")),
             ("strassen_cudnn.cu", include_str!("../../csrc/strassen_cudnn.cu")),
             ("strassen_conv_vae.cu", include_str!("../../csrc/strassen_conv_vae.cu")),
+            ("strassen_vae_3d.cu", include_str!("../../csrc/strassen_vae_3d.cu")),
+            ("strassen_audio_f32.cu", include_str!("../../csrc/strassen_audio_f32.cu")),
             ("strassen_cozy_shim.cu", include_str!("../../csrc/strassen_cozy_shim.cu")),
         ];
         for (name, src) in files {
@@ -1669,6 +1978,8 @@ mod tests {
             assert!(StrassenCudnnBundle::try_from_library(&this_lib).is_none());
             assert!(StrassenLtxOpsBundle::try_from_library(&this_lib).is_none());
             assert!(StrassenConvVaeBundle::try_from_library(&this_lib).is_none());
+            assert!(StrassenVae3dBundle::try_from_library(&this_lib).is_none());
+            assert!(StrassenAudioF32Bundle::try_from_library(&this_lib).is_none());
 
             let quant = StrassenQuantOpsBundle::from_library(&this_lib);
             assert!(quant.rms_rope_c.is_none());
@@ -1691,8 +2002,13 @@ mod tests {
                 cudnn: None,
                 ltx_ops: None,
                 conv_vae: None,
+                vae_3d: None,
+                audio_f32: None,
                 quant,
             };
+            assert!(!bundle.has_fused_tanh_gate_residual());
+            assert!(!bundle.has_vae_3d());
+            assert!(!bundle.has_audio_f32());
             assert!(!bundle.has_int8_convrot());
             assert!(!bundle.has_fp8_gemm());
             assert!(!bundle.has_int8_tma_gemm());

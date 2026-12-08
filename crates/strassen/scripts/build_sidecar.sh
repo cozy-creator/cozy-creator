@@ -136,6 +136,18 @@ echo "[strassen-kernels] compiling strassen_conv_vae.cu for sm_${ARCH} (Conv2d/G
     -o "${BUILD_TMP}/strassen_conv_vae.o"
 OBJS+=("${BUILD_TMP}/strassen_conv_vae.o")
 
+echo "[strassen-kernels] compiling strassen_vae_3d.cu for sm_${ARCH} (4-for-1 H3 3D Video/2D ViT VAE, exact IEEE fp32)..."
+"${NVCC}" "${COMMON_FLAGS[@]}" \
+    -c "${CSRC_DIR}/strassen_vae_3d.cu" \
+    -o "${BUILD_TMP}/strassen_vae_3d.o"
+OBJS+=("${BUILD_TMP}/strassen_vae_3d.o")
+
+echo "[strassen-kernels] compiling strassen_audio_f32.cu for sm_${ARCH} (strict-FP32 Audio VAE/Vocoder, exact IEEE fp32)..."
+"${NVCC}" "${COMMON_FLAGS[@]}" \
+    -c "${CSRC_DIR}/strassen_audio_f32.cu" \
+    -o "${BUILD_TMP}/strassen_audio_f32.o"
+OBJS+=("${BUILD_TMP}/strassen_audio_f32.o")
+
 resolve_cozy_csrc() {
     local base="$1"
     if [[ -d "${base}/gemm" ]]; then

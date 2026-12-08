@@ -1303,6 +1303,65 @@ __global__ void fused_gate_residual_bf16x2_kernel(
     out[idx] = __floats2bfloat162_rn(fmaf(g0, x0, r0), fmaf(g1, x1, r1));
 }
 
+__global__ void fused_tanh_gate_residual_bf16_kernel(
+    __nv_bfloat16* out,
+    const __nv_bfloat16* residual,
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ gate,
+    int64_t rows,
+    int cols,
+    int64_t rows_per_gate) {
+    const int64_t total = rows * static_cast<int64_t>(cols);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int64_t row = idx / cols;
+        const int col = static_cast<int>(idx % cols);
+        const float rv = bf16_to_f32(residual[idx]);
+        const float xv = bf16_to_f32(x[idx]);
+        float gv = 1.0f;
+        if (gate != nullptr) {
+            const int64_t g_row = rows_per_gate > 0 ? (row / rows_per_gate) : 0;
+            gv = tanhf(bf16_to_f32(gate[g_row * static_cast<int64_t>(cols) + col]));
+        }
+        out[idx] = f32_to_bf16(fmaf(gv, xv, rv));
+    }
+}
+
+__global__ void fused_tanh_gate_residual_bf16x2_kernel(
+    __nv_bfloat162* out,
+    const __nv_bfloat162* residual,
+    const __nv_bfloat162* __restrict__ x,
+    const __nv_bfloat162* __restrict__ gate,
+    int64_t rows,
+    int cols2,
+    int64_t rows_per_gate) {
+    const int64_t total = rows * static_cast<int64_t>(cols2);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int64_t row = idx / cols2;
+        const int col2 = static_cast<int>(idx % cols2);
+        const __nv_bfloat162 r2 = residual[idx];
+        const __nv_bfloat162 x2 = x[idx];
+        const float r0 = __low2float(r2);
+        const float r1 = __high2float(r2);
+        const float x0 = __low2float(x2);
+        const float x1 = __high2float(x2);
+        float g0 = 1.0f;
+        float g1 = 1.0f;
+        if (gate != nullptr) {
+            const int64_t g_row = rows_per_gate > 0 ? (row / rows_per_gate) : 0;
+            const __nv_bfloat162 g2 = gate[g_row * static_cast<int64_t>(cols2) + col2];
+            g0 = tanhf(__low2float(g2));
+            g1 = tanhf(__high2float(g2));
+        }
+        out[idx] = __floats2bfloat162_rn(fmaf(g0, x0, r0), fmaf(g1, x1, r1));
+    }
+}
+
 template <int kWarpsPerBlock>
 __global__ void fused_qk_rmsnorm_rope_bf16_kernel(
     __nv_bfloat16* q,
@@ -2133,6 +2192,62 @@ STRASSEN_EXPORT int strassen_fused_gate_residual_bf16(
         const int64_t total = rows * static_cast<int64_t>(cols);
         const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
         strassen::fused_gate_residual_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+            static_cast<__nv_bfloat16*>(out),
+            static_cast<const __nv_bfloat16*>(residual),
+            static_cast<const __nv_bfloat16*>(x),
+            static_cast<const __nv_bfloat16*>(gate),
+            rows,
+            cols,
+            rows_per_gate);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_fused_tanh_gate_residual_bf16(
+    void* out,
+    const void* residual,
+    const void* x,
+    const void* gate,
+    int64_t rows,
+    int cols,
+    int64_t rows_per_gate,
+    cudaStream_t stream) {
+    if (rows < 0 || cols < 0 || rows_per_gate < 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (rows == 0 || cols == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (out == nullptr || residual == nullptr || x == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    constexpr int kThreads = 256;
+    constexpr int64_t kMaxBlocks = 1048576;
+    const uintptr_t align_mask =
+        reinterpret_cast<uintptr_t>(out)
+        | reinterpret_cast<uintptr_t>(residual)
+        | reinterpret_cast<uintptr_t>(x)
+        | reinterpret_cast<uintptr_t>(gate);
+    if ((cols & 1) == 0 && (align_mask & 3u) == 0u) {
+        const int cols2 = cols >> 1;
+        const int64_t total2 = rows * static_cast<int64_t>(cols2);
+        const int64_t raw_blocks = (total2 + kThreads - 1) / kThreads;
+        const unsigned int blocks =
+            static_cast<unsigned int>(raw_blocks < kMaxBlocks ? raw_blocks : kMaxBlocks);
+        strassen::fused_tanh_gate_residual_bf16x2_kernel<<<blocks, kThreads, 0, stream>>>(
+            static_cast<__nv_bfloat162*>(out),
+            static_cast<const __nv_bfloat162*>(residual),
+            static_cast<const __nv_bfloat162*>(x),
+            static_cast<const __nv_bfloat162*>(gate),
+            rows,
+            cols2,
+            rows_per_gate);
+    } else {
+        const int64_t total = rows * static_cast<int64_t>(cols);
+        const int64_t raw_blocks = (total + kThreads - 1) / kThreads;
+        const unsigned int blocks =
+            static_cast<unsigned int>(raw_blocks < kMaxBlocks ? raw_blocks : kMaxBlocks);
+        strassen::fused_tanh_gate_residual_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
             static_cast<__nv_bfloat16*>(out),
             static_cast<const __nv_bfloat16*>(residual),
             static_cast<const __nv_bfloat16*>(x),
