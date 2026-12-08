@@ -12,7 +12,19 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod connectors;
 pub mod runner;
+
+pub use connectors::{
+    LTX25_CONNECTOR_TENSORS_PER_BLOCK, LTX25_CONNECTORS_CAPTION_CHANNELS,
+    LTX25_CONNECTORS_DEFAULT_LEARNABLE_REGISTERS, LTX25_CONNECTORS_DEFAULT_ROPE_BASE_SEQ_LEN,
+    LTX25_CONNECTORS_PINNED_TENSOR_COUNT, LTX25_CONNECTORS_QUANTIZABLE_TENSOR_COUNT,
+    LTX25_CONNECTORS_TENSOR_COUNT, LTX25_CONNECTORS_TEXT_PROJ_IN_FACTOR, Ltx25ConnectorAttn,
+    Ltx25ConnectorBlock, Ltx25ConnectorOutput, Ltx25ConnectorsConfig, Ltx25ConnectorsPinned,
+    Ltx25TextConnectors, build_connector_1d_rope_tables, is_quantizable_ltx25_connector_key,
+    looks_like_ltx25_connectors_component, ltx25_connector_tensor_lane,
+    replace_padded_with_learnable_registers, replace_padded_with_learnable_registers_into,
+};
 
 use serde::{Deserialize, Serialize};
 use strassen::graph::{
