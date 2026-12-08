@@ -12,6 +12,7 @@ members = [
     "crates/cozy-runtime",
     "crates/strassen",
     "crates/executor-api",
+    "crates/llm",
     "crates/models/flux-2",
     "crates/models/ltx-2.5",
     "crates/models/minimax-h3",

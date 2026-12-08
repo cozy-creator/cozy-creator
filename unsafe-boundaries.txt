@@ -1,5 +1,10 @@
 # Every Rust file that writes `unsafe` (xs-067). scripts/memory-safety.sh fails when a file outside this list gains
 # one, or a listed file no longer has any: an addition is reviewed as a new FFI boundary.
+crates/llm/src/allocator.rs
+crates/llm/src/engine.rs
+crates/llm/src/ffi.rs
+crates/llm/src/ffi_gen.rs
+crates/llm/src/loader.rs
 crates/platform/src/alarm/macos.rs
 crates/platform/src/alarm/windows.rs
 crates/platform/src/contain/host_memory_macos.rs
