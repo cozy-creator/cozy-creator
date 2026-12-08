@@ -244,6 +244,19 @@ if [[ -n "${COZY_CSRC}" ]]; then
         SHIM_FLAGS+=("-DSTRASSEN_HAVE_SVDQ")
     fi
 
+    # w4a8.cu targets group-16 W4A8 ConvRot-256 mma.sync across sm_80..sm_121 (excluding sm_103).
+    if [[ "${ARCH}" != "103" && -f "${COZY_CSRC}/gemm/w4a8.cu" ]]; then
+        echo "[strassen-kernels] compiling cozy-runtime gemm/w4a8.cu (W4A8 ConvRot) for sm_${ARCH}..."
+        "${NVCC}" "${COMMON_FLAGS[@]}" \
+            --expt-relaxed-constexpr \
+            -I"${COZY_CSRC}" \
+            -I"${COZY_CSRC}/gemm" \
+            -c "${COZY_CSRC}/gemm/w4a8.cu" \
+            -o "${BUILD_TMP}/w4a8.o"
+        OBJS+=("${BUILD_TMP}/w4a8.o")
+        SHIM_FLAGS+=("-DSTRASSEN_HAVE_W4A8")
+    fi
+
     if [[ -n "${CUTLASS_DIR}" && -f "${CUTLASS_DIR}/include/cutlass/cutlass.h" ]]; then
         CUTLASS_INCLUDES=(
             "-I${COZY_CSRC}"

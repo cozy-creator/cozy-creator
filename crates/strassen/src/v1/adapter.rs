@@ -78,6 +78,20 @@ impl QuantPolicy {
         }
     }
 
+    pub fn force_nvfp4() -> Self {
+        Self {
+            preference: QuantPreference::ForceNvfp4,
+            layer_overrides: BTreeMap::new(),
+        }
+    }
+
+    pub fn force_w4a8() -> Self {
+        Self {
+            preference: QuantPreference::ForceW4A8,
+            layer_overrides: BTreeMap::new(),
+        }
+    }
+
     /// Force every quantizable layer to execute in the specified [`QuantLane`] (unless overridden
     /// via [`Self::with_layer_override`]).
     pub fn force(lane: QuantLane) -> Self {

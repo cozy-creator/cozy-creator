@@ -1268,13 +1268,23 @@ pub mod varena_bind {
                 let mut p = runtime.alloc_pinned_host(ones.len())?;
                 p.as_mut_slice().copy_from_slice(&ones);
                 overrides.push((off, Arc::new(p)));
-            } else if tensor.lane == QuantLane::Int8ConvRot
+            } else if matches!(tensor.lane, QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot)
                 && let Some(scale_part) = tensor.parts.iter().find(|p| p.role == "scale")
             {
                 let elems = scale_part.shape.first().copied().unwrap_or(0) as usize;
                 let scales = f32_constant_bytes(0.00025, elems);
                 let off = usize::try_from(scale_part.region_offset).map_err(|_| {
                     Error::Weights(format!("scale offset overflow for {:?}", tensor.key))
+                })?;
+                let mut p = runtime.alloc_pinned_host(scales.len())?;
+                p.as_mut_slice().copy_from_slice(&scales);
+                overrides.push((off, Arc::new(p)));
+            } else if tensor.lane == QuantLane::Nvfp4
+                && let Some(scale2_part) = tensor.parts.iter().find(|p| p.role == "scale_2")
+            {
+                let scales = f32_constant_bytes(0.00025, 1);
+                let off = usize::try_from(scale2_part.region_offset).map_err(|_| {
+                    Error::Weights(format!("scale_2 offset overflow for {:?}", tensor.key))
                 })?;
                 let mut p = runtime.alloc_pinned_host(scales.len())?;
                 p.as_mut_slice().copy_from_slice(&scales);
@@ -1799,6 +1809,58 @@ mod tests {
                         },
                     }
                 }
+                QuantLane::W4A8ConvRot => {
+                    let rows = exp.shape[0];
+                    let cols = exp.shape[1];
+                    cursor = align_chunk(cursor);
+                    let w_shape = vec![rows, cols / 2];
+                    let w_len = rows * (cols / 2);
+                    let w_part = Part {
+                        role: "weight".into(),
+                        dtype: Dtype::U8,
+                        shape: w_shape,
+                        chunk: 0,
+                        offset: cursor,
+                        length: w_len,
+                    };
+                    cursor += w_len;
+                    cursor = align_chunk(cursor);
+                    let gs_shape = vec![rows, cols / 16];
+                    let gs_len = Dtype::F8_E4M3.byte_len(&gs_shape).unwrap();
+                    let gs_part = Part {
+                        role: "group_scale".into(),
+                        dtype: Dtype::F8_E4M3,
+                        shape: gs_shape,
+                        chunk: 0,
+                        offset: cursor,
+                        length: gs_len,
+                    };
+                    cursor += gs_len;
+                    cursor = align_chunk(cursor);
+                    let s_shape = vec![rows];
+                    let s_len = Dtype::F32.byte_len(&s_shape).unwrap();
+                    let s_part = Part {
+                        role: "scale".into(),
+                        dtype: Dtype::F32,
+                        shape: s_shape,
+                        chunk: 0,
+                        offset: cursor,
+                        length: s_len,
+                    };
+                    cursor += s_len;
+                    Tensor {
+                        key: exp.key,
+                        dtype: Dtype::BF16,
+                        shape: exp.shape,
+                        body: Body::Encoded {
+                            encoding: Encoding {
+                                scheme: "w4a8.convrot".into(),
+                                params: Metadata::new(),
+                            },
+                            parts: vec![w_part, gs_part, s_part],
+                        },
+                    }
+                }
                 other => unreachable!("unexpected test lane {other:?}"),
             };
             tensors.push(tensor);
@@ -1827,6 +1889,7 @@ mod tests {
             QuantLane::Int8ConvRot,
             QuantLane::Fp8Rowwise,
             QuantLane::Nvfp4,
+            QuantLane::W4A8ConvRot,
         ] {
             let header = make_test_header_for_lane(&model, lane);
             let resolved = CheckpointResolver::resolve(&header, &model).unwrap();
@@ -1841,10 +1904,10 @@ mod tests {
                     }
                 }
             }
-            if lane == QuantLane::Nvfp4 {
+            if matches!(lane, QuantLane::Nvfp4 | QuantLane::W4A8ConvRot) {
                 assert!(
                     resolved.total_stored_bytes * 3 < resolved.total_logical_bytes,
-                    "expected NVFP4 stored bytes ({}) << logical bytes ({})",
+                    "expected {lane:?} stored bytes ({}) << logical bytes ({})",
                     resolved.total_stored_bytes,
                     resolved.total_logical_bytes
                 );
@@ -1868,6 +1931,27 @@ mod tests {
         let bad = Header::new(header.chunks.clone(), None, vec![comp], Metadata::new()).unwrap();
         let err = CheckpointResolver::resolve(&bad, &model).unwrap_err();
         assert!(err.to_string().contains("scale_2"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn refuses_missing_w4a8_group_scale_part() {
+        let model = TestDitArch { blocks: 4 };
+        let header = make_test_header_for_lane(&model, QuantLane::W4A8ConvRot);
+        let mut comp = header.component("transformer").unwrap().clone();
+        let target = comp
+            .tensors
+            .iter_mut()
+            .find(|t| t.key == "blocks.0.attn.to_out.weight")
+            .unwrap();
+        if let Body::Encoded { parts, .. } = &mut target.body {
+            parts.retain(|p| p.role != "group_scale");
+        }
+        let bad = Header::new(header.chunks.clone(), None, vec![comp], Metadata::new()).unwrap();
+        let err = CheckpointResolver::resolve(&bad, &model).unwrap_err();
+        assert!(
+            err.to_string().contains("group_scale"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

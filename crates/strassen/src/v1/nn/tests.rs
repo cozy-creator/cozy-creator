@@ -2382,3 +2382,403 @@ fn xs238_weight_loader_from_host_bytes_on_engine_validates_strictly() {
     assert!(m_loader.tensor_dtype("p", [4], DType::F32).is_err());
     assert!(m_loader.tensor_dtype("p", [2, 2], DType::Bf16).is_err());
 }
+
+// ============================================================================
+// 10. xs-238 Tier-2 Strassen v1 Ops (`PR-T2-OPS`)
+// ============================================================================
+
+#[test]
+fn xs238_t2_model_family_variants_and_v1_reexports() {
+    use crate::v1::{ModelFamily, scheduler};
+
+    for (variant, expected_json) in [
+        (ModelFamily::Krea2, "\"krea2\""),
+        (ModelFamily::MossImage, "\"moss-image\""),
+        (ModelFamily::RelayVsr, "\"relay-vsr\""),
+        (ModelFamily::BiRefNet, "\"bi-ref-net\""),
+        (ModelFamily::UpscaleDat2, "\"upscale-dat2\""),
+    ] {
+        let encoded = serde_json::to_string(&variant).unwrap();
+        assert_eq!(encoded, expected_json);
+        let decoded: ModelFamily = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, variant);
+    }
+
+    // Verify scheduler re-export through `strassen::v1::scheduler`.
+    let f3 = scheduler::Flux3AlphaSchedule::default().sigmas(4);
+    assert_eq!(f3.len(), 5);
+    assert_eq!(f3[0], 1.0);
+    assert_eq!(f3[4], 0.0);
+    let moss = scheduler::MossSnappedSchedule::default().sigmas(8);
+    assert_eq!(moss.len(), 9);
+    let krea = scheduler::Krea2ShiftSchedule::turbo().sigmas(8);
+    assert_eq!(krea.len(), 9);
+}
+
+#[test]
+fn xs238_t2_rmsnorm2d_f32_and_bf16_matches_reference() {
+    let (_eng, ctx) = xs238_cpu_ctx();
+
+    // [B=1, C=3, H=2, W=2]
+    let x_vals = vec![
+        // c=0
+        1.0_f32, 2.0, -1.0, 0.5,
+        // c=1
+        -2.0, 0.0, 3.0, 1.5,
+        // c=2
+        2.0, -2.0, 0.0, -1.0,
+    ];
+    let w_vals = vec![1.5_f32, 0.5, 2.0];
+    let b_vals = vec![0.25_f32, -0.5, 1.0];
+    let eps = 1e-6_f32;
+
+    // Exact reference: per-pixel RMS across channels C=3.
+    let mut exp_no_bias = vec![0.0f32; x_vals.len()];
+    let mut exp_with_bias = vec![0.0f32; x_vals.len()];
+    for sp in 0..4 {
+        let mut sq = 0.0f32;
+        for c in 0..3 {
+            let v = x_vals[c * 4 + sp];
+            sq += v * v;
+        }
+        let inv_rms = 1.0 / (sq / 3.0 + eps).sqrt();
+        for c in 0..3 {
+            let idx = c * 4 + sp;
+            let nb = x_vals[idx] * inv_rms * w_vals[c];
+            exp_no_bias[idx] = nb;
+            exp_with_bias[idx] = nb + b_vals[c];
+        }
+    }
+
+    // 1. F32 via WeightLoader::rms_norm_2d_dtype + optional bias
+    let mut map_f32 = BTreeMap::new();
+    map_f32.insert(
+        "lq.norm1.weight".to_owned(),
+        encode_f32_to_bytes(&w_vals, DType::F32).unwrap(),
+    );
+    map_f32.insert(
+        "lq.norm1.bias".to_owned(),
+        encode_f32_to_bytes(&b_vals, DType::F32).unwrap(),
+    );
+    let loader_f32 = WeightLoader::from_host_bytes_map(map_f32, 0);
+    let norm_f32 = loader_f32
+        .pp("lq")
+        .rms_norm_2d_dtype("norm1", 3, eps, DType::F32)
+        .unwrap();
+    let x_f32 = ctx.from_host_f32(&x_vals, [1, 3, 2, 2]).unwrap();
+    let y_f32 = norm_f32.forward(&ctx, &x_f32).unwrap();
+    assert_eq!(y_f32.shape(), &[1, 3, 2, 2]);
+    assert_eq!(y_f32.layout(), Layout::Nchw);
+    assert_close(&ctx.to_host_f32(&y_f32).unwrap(), &exp_no_bias, 1e-6, "RMSNorm2d f32");
+
+    let bias_wt = loader_f32
+        .pp("lq")
+        .tensor_dtype("norm1.bias", [3, 1, 1], DType::F32)
+        .unwrap();
+    let norm_bias = norm_f32.with_bias(bias_wt).unwrap();
+    let y_bias = norm_bias.forward(&ctx, &x_f32).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&y_bias).unwrap(),
+        &exp_with_bias,
+        1e-6,
+        "RMSNorm2d f32 + [C,1,1] bias",
+    );
+
+    // 2. BF16 with WanVSR-style [C, 1, 1] weight shape
+    let mut map_bf16 = BTreeMap::new();
+    map_bf16.insert(
+        "norm.weight".to_owned(),
+        encode_f32_to_bytes(&w_vals, DType::Bf16).unwrap(),
+    );
+    let loader_bf16 = WeightLoader::from_host_bytes_map(map_bf16, 0);
+    let wt_c11 = loader_bf16.tensor("norm.weight", [3, 1, 1]).unwrap();
+    let norm_bf16 = nn::RMSNorm2d::from_weight(wt_c11, 3, eps).unwrap();
+    let x_bf16 = xs238_from_bf16(&ctx, &x_vals, [1, 3, 2, 2]);
+    let y_bf16 = norm_bf16.forward(&ctx, &x_bf16).unwrap();
+    assert_close(&ctx.to_host_f32(&y_bf16).unwrap(), &exp_no_bias, 2e-2, "RMSNorm2d bf16");
+
+    // 3. No-affine and shape validation errors
+    let na = nn::RMSNorm2d::no_affine(3, eps);
+    let y_na = na.forward(&ctx, &x_f32).unwrap();
+    assert_eq!(y_na.shape(), &[1, 3, 2, 2]);
+    let bad_rank = ctx.from_host_f32(&[1.0, 2.0, 3.0], [1, 3]).unwrap();
+    assert!(na.forward(&ctx, &bad_rank).is_err());
+    let bad_ch = ctx.from_host_f32(&[1.0; 8], [1, 2, 2, 2]).unwrap();
+    assert!(na.forward(&ctx, &bad_ch).is_err());
+}
+
+#[test]
+fn xs238_t2_pixel_shuffle_and_unshuffle_2d_exact_roundtrip() {
+    let (_eng, ctx) = xs238_cpu_ctx();
+
+    // Exact PyTorch F.pixel_shuffle check on [B=1, C=8, H=2, W=2] with r=2 -> [1, 2, 4, 4]
+    let vals: Vec<f32> = (0..32).map(|i| i as f32).collect();
+    let x = ctx.from_host_f32(&vals, [1, 8, 2, 2]).unwrap();
+    let shuffled = nn::pixel_shuffle_2d(&ctx, &x, 2).unwrap();
+    assert_eq!(shuffled.shape(), &[1, 2, 4, 4]);
+    assert_eq!(shuffled.layout(), Layout::Nchw);
+    let got = ctx.to_host_f32(&shuffled).unwrap();
+    // For c_out=0: sub-channels 0..4 are (rh=0,rw=0)=0, (0,1)=1, (1,0)=2, (1,1)=3.
+    // Row 0 of output c=0: [ch0(0,0)=0, ch1(0,0)=4, ch0(0,1)=1, ch1(0,1)=5]
+    // Row 1 of output c=0: [ch2(0,0)=8, ch3(0,0)=12, ch2(0,1)=9, ch3(0,1)=13]
+    assert_eq!(&got[0..4], &[0.0, 4.0, 1.0, 5.0]);
+    assert_eq!(&got[4..8], &[8.0, 12.0, 9.0, 13.0]);
+    assert_eq!(&got[8..12], &[2.0, 6.0, 3.0, 7.0]);
+    assert_eq!(&got[12..16], &[10.0, 14.0, 11.0, 15.0]);
+
+    // Roundtrip: pixel_unshuffle_2d(pixel_shuffle_2d(x, 2), 2) == x bit-for-bit!
+    let roundtrip = nn::pixel_unshuffle_2d(&ctx, &shuffled, 2).unwrap();
+    assert_eq!(roundtrip.shape(), &[1, 8, 2, 2]);
+    assert_eq!(ctx.to_host_f32(&roundtrip).unwrap(), vals);
+
+    // WanVSR factor-16 unshuffle -> FlashVSR factor-16 shuffle roundtrip in BF16!
+    let frame_vals: Vec<f32> = (0..3 * 16 * 16).map(|i| ((i % 29) as f32) * 0.25).collect();
+    let frame = xs238_from_bf16(&ctx, &frame_vals, [1, 3, 16, 16]);
+    let unshuf16 = nn::pixel_unshuffle_2d(&ctx, &frame, 16).unwrap();
+    assert_eq!(unshuf16.shape(), &[1, 3 * 256, 1, 1]);
+    let shuf16 = nn::pixel_shuffle_2d(&ctx, &unshuf16, 16).unwrap();
+    assert_eq!(shuf16.shape(), &[1, 3, 16, 16]);
+    assert_eq!(
+        ctx.to_host_f32(&shuf16).unwrap(),
+        ctx.to_host_f32(&frame).unwrap()
+    );
+
+    // Factor 1 identity & invalid factor / divisibility errors
+    assert_eq!(
+        ctx.to_host_f32(&nn::pixel_shuffle_2d(&ctx, &x, 1).unwrap()).unwrap(),
+        vals
+    );
+    assert_eq!(
+        ctx.to_host_f32(&nn::pixel_unshuffle_2d(&ctx, &x, 1).unwrap()).unwrap(),
+        vals
+    );
+    assert!(nn::pixel_shuffle_2d(&ctx, &x, 0).is_err());
+    assert!(nn::pixel_shuffle_2d(&ctx, &x, 3).is_err()); // 8 % 9 != 0
+    assert!(nn::pixel_unshuffle_2d(&ctx, &x, 0).is_err());
+    assert!(nn::pixel_unshuffle_2d(&ctx, &x, 4).is_err()); // 2 % 4 != 0
+}
+
+#[test]
+fn xs238_t2_interpolate_2d_bicubic_matches_pytorch() {
+    let (_eng, ctx) = xs238_cpu_ctx();
+
+    // Verified directly against `torch.nn.functional.interpolate(arange(1..25).reshape(1,2,3,4), (5,6), mode="bicubic")`.
+    let vals: Vec<f32> = (1..=24).map(|i| i as f32).collect();
+    let x = ctx.from_host_f32(&vals, [1, 2, 3, 4]).unwrap();
+
+    let y_false = nn::interpolate_2d_bicubic(&ctx, &x, 5, 6, false).unwrap();
+    assert_eq!(y_false.shape(), &[1, 2, 5, 6]);
+    assert_eq!(y_false.layout(), Layout::Nchw);
+    let got_false = ctx.to_host_f32(&y_false).unwrap();
+    assert_close(
+        &got_false[0..6],
+        &[0.529_195, 1.022_25, 1.828_963, 2.403_038, 3.209_751, 3.702_806],
+        1e-4,
+        "bicubic align_corners=false row 0",
+    );
+    assert_close(
+        &got_false[24..30],
+        &[9.297_198, 9.790_252, 10.596_965, 11.171_041, 11.977_752, 12.470_81],
+        1e-4,
+        "bicubic align_corners=false row 4",
+    );
+
+    let y_true = nn::interpolate_2d_bicubic(&ctx, &x, 5, 6, true).unwrap();
+    let got_true = ctx.to_host_f32(&y_true).unwrap();
+    assert_close(
+        &got_true[0..6],
+        &[1.0, 1.504, 2.248_001, 2.752_001, 3.496_001, 4.0],
+        1e-4,
+        "bicubic align_corners=true row 0",
+    );
+    assert_close(
+        &got_true[24..30],
+        &[9.0, 9.503_999, 10.248_002, 10.752_002, 11.496_001, 12.0],
+        1e-4,
+        "bicubic align_corners=true row 4",
+    );
+
+    // Constant image is preserved exactly by partition-of-unity Keys weights, including BF16
+    let dc = xs238_from_bf16(&ctx, &[2.5f32; 2 * 4 * 4], [1, 2, 4, 4]);
+    let dc_up = nn::interpolate_2d_bicubic(&ctx, &dc, 16, 16, false).unwrap();
+    assert_eq!(dc_up.shape(), &[1, 2, 16, 16]);
+    assert_close(
+        &ctx.to_host_f32(&dc_up).unwrap(),
+        &[2.5f32; 2 * 16 * 16],
+        1e-2,
+        "bicubic 4x constant BF16",
+    );
+
+    // Same-size fast path & invalid size checks
+    let same = nn::interpolate_2d_bicubic(&ctx, &x, 3, 4, false).unwrap();
+    assert_eq!(ctx.to_host_f32(&same).unwrap(), vals);
+    assert!(nn::interpolate_2d_bicubic(&ctx, &x, 0, 4, false).is_err());
+    assert!(nn::interpolate_2d_bicubic(&ctx, &x, 4, 0, false).is_err());
+
+    // Capture guard rejects up front before allocating any scratch
+    use std::sync::atomic::Ordering;
+    let cursor_before = ctx.scratch().cursor();
+    let flag = ctx.capturing_flag();
+    flag.store(true, Ordering::Release);
+    let cap_err = nn::interpolate_2d_bicubic(&ctx, &x, 5, 6, false);
+    flag.store(false, Ordering::Release);
+    assert!(cap_err.is_err(), "interpolate_2d_bicubic must reject graph capture");
+    assert_eq!(
+        ctx.scratch().cursor(),
+        cursor_before,
+        "interpolate_2d_bicubic capture guard must not allocate scratch"
+    );
+
+    // Non-contiguous inputs must not leak temporary `contiguous(s, x)` scratch into caller frame
+    let x_t = x.permute(&[0, 1, 3, 2]).unwrap(); // [1, 2, 4, 3] non-contiguous
+    let before_bicubic = ctx.scratch().cursor();
+    let out_nc = nn::interpolate_2d_bicubic(&ctx, &x_t, 2, 2, false).unwrap();
+    let aligned_out = (out_nc.byte_len().div_ceil(256)) * 256;
+    assert_eq!(ctx.scratch().cursor() - before_bicubic, aligned_out);
+
+    let x_shuf_src = ctx
+        .from_host_f32(&(0..32).map(|i| i as f32).collect::<Vec<_>>(), [1, 2, 2, 8])
+        .unwrap();
+    let x_shuf_nc = x_shuf_src.permute(&[0, 3, 1, 2]).unwrap(); // [1, 8, 2, 2] non-contiguous
+    let before_ps = ctx.scratch().cursor();
+    let ps_nc = nn::pixel_shuffle_2d(&ctx, &x_shuf_nc, 2).unwrap();
+    let aligned_ps = (ps_nc.byte_len().div_ceil(256)) * 256;
+    assert_eq!(ctx.scratch().cursor() - before_ps, aligned_ps);
+
+    let ps_t = ps_nc.permute(&[0, 1, 3, 2]).unwrap(); // [1, 2, 4, 4] non-contiguous
+    let before_pu = ctx.scratch().cursor();
+    let pu_nc = nn::pixel_unshuffle_2d(&ctx, &ps_t, 2).unwrap();
+    let aligned_pu = (pu_nc.byte_len().div_ceil(256)) * 256;
+    assert_eq!(ctx.scratch().cursor() - before_pu, aligned_pu);
+
+    let norm2d = nn::RMSNorm2d::no_affine(8, 1e-6);
+    let before_n2d = ctx.scratch().cursor();
+    let n2d_nc = norm2d.forward(&ctx, &x_shuf_nc).unwrap();
+    let aligned_n2d = (n2d_nc.byte_len().div_ceil(256)) * 256;
+    assert_eq!(ctx.scratch().cursor() - before_n2d, aligned_n2d);
+}
+
+#[test]
+fn xs238_t2_attention_row_bias_gqa_and_masked_rows() {
+    let (_eng, ctx) = xs238_cpu_ctx();
+
+    // Krea 2-style GQA (4 query heads, 2 KV heads, head_dim = 2), S_q = 2, S_k = 3
+    let attn = nn::Attention::gqa(4, 2, 2).unwrap();
+    let q = ctx.from_host_f32(&[1.0f32; 2 * 4 * 2], [1, 2, 4, 2]).unwrap();
+    let k = ctx.from_host_f32(&[0.5f32; 3 * 2 * 2], [1, 3, 2, 2]).unwrap();
+    // Distinct values at key positions k=0 (10.0), k=1 (20.0), k=2 (30.0)
+    let mut v_vals = Vec::with_capacity(3 * 2 * 2);
+    for ki in 0..3 {
+        let base = ((ki + 1) * 10) as f32;
+        for _h in 0..2 {
+            v_vals.push(base);
+            v_vals.push(base + 1.0);
+        }
+    }
+    let v = ctx.from_host_f32(&v_vals, [1, 3, 2, 2]).unwrap();
+
+    // 1. [1, 1, 1, S_k] Krea 2 RowBias isolating only key 2 (`[-inf, -inf, 0.0]`)
+    let bias_k2 = ctx
+        .from_host_f32(&[f32::NEG_INFINITY, f32::NEG_INFINITY, 0.0], [1, 1, 1, 3])
+        .unwrap();
+    let out_k2 = attn
+        .forward(&ctx, &q, &k, &v, nn::AttnSpec::new().with_row_bias(&bias_k2))
+        .unwrap();
+    let got_k2 = ctx.to_host_f32(&out_k2).unwrap();
+    for tok in 0..(2 * 4) {
+        assert_close(&got_k2[tok * 2..tok * 2 + 2], &[30.0, 31.0], 1e-5, "RowBias isolate key 2");
+    }
+
+    // 2. [1, 1, S_q, S_k] per-query bias: q=0 attends only to key 0, q=1 attends equally to keys 0 & 1
+    let bias_per_q = ctx
+        .from_host_f32(
+            &[
+                0.0,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                0.0,
+                0.0,
+                f32::NEG_INFINITY,
+            ],
+            [1, 1, 2, 3],
+        )
+        .unwrap();
+    let out_pq = attn
+        .forward(
+            &ctx,
+            &q,
+            &k,
+            &v,
+            nn::AttnSpec::new().with_row_bias(&bias_per_q),
+        )
+        .unwrap();
+    let got_pq = ctx.to_host_f32(&out_pq).unwrap();
+    for h in 0..4 {
+        assert_close(&got_pq[h * 2..h * 2 + 2], &[10.0, 11.0], 1e-5, "q0 -> k0");
+        assert_close(
+            &got_pq[(4 + h) * 2..(4 + h) * 2 + 2],
+            &[15.0, 16.0],
+            1e-5,
+            "q1 -> mean(k0,k1)",
+        );
+    }
+
+    // 3. 1D [S_k] bias with all -inf produces finite zeros (never NaN)
+    let all_masked = ctx.from_host_f32(&[f32::NEG_INFINITY; 3], [3]).unwrap();
+    let out_zero = attn
+        .forward(
+            &ctx,
+            &q,
+            &k,
+            &v,
+            nn::AttnSpec::new().with_row_bias(&all_masked),
+        )
+        .unwrap();
+    let got_zero = ctx.to_host_f32(&out_zero).unwrap();
+    assert!(got_zero.iter().all(|&x| x == 0.0));
+
+    // 4. Invalid row_bias shape fails loudly
+    let bad_bias = ctx.from_host_f32(&[0.0; 4], [1, 1, 1, 4]).unwrap();
+    assert!(
+        attn.forward(&ctx, &q, &k, &v, nn::AttnSpec::new().with_row_bias(&bad_bias))
+            .is_err()
+    );
+}
+
+#[test]
+fn xs238_t2_quant_policy_and_loader_w4a8_nvfp4() {
+    use crate::v1::adapter::QuantPolicy;
+    use crate::v1::weights::CheckpointSpec;
+
+    let ck = CheckpointSpec::from_keys("transformer", vec!["x_in.weight".into()])
+        .with_lane("block.0.w4a8.weight", QuantLane::W4A8ConvRot)
+        .with_lane("block.0.nvfp4.weight", QuantLane::Nvfp4);
+
+    let loader_auto = WeightLoader::from_checkpoint(ck.clone(), QuantPolicy::auto())
+        .with_target_arch(SmArch::Sm120);
+    assert_eq!(
+        loader_auto
+            .linear("block.0.w4a8", 256, 256)
+            .unwrap()
+            .weight
+            .lane,
+        QuantLane::W4A8ConvRot
+    );
+    assert_eq!(
+        loader_auto
+            .linear("block.0.nvfp4", 256, 256)
+            .unwrap()
+            .weight
+            .lane,
+        QuantLane::Nvfp4
+    );
+
+    assert_eq!(
+        QuantPolicy::force_w4a8().resolve_lane("any", QuantLane::Bf16, SmArch::Sm89),
+        QuantLane::W4A8ConvRot
+    );
+    assert_eq!(
+        QuantPolicy::force_nvfp4().resolve_lane("any", QuantLane::Bf16, SmArch::Sm120),
+        QuantLane::Nvfp4
+    );
+}

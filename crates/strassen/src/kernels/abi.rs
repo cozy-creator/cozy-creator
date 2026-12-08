@@ -156,6 +156,42 @@ pub type FnCozySvdqGemm = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+/// xs-238: Group-16 W4A8 ConvRot-256 `mma.sync` GEMM (`strassen_w4a8_gemm` / `cozy_w4a8_gemm`,
+/// wrapping `cozy_int8::w4a8_gemm` from `gemm/w4a8.cu`).
+pub type FnStrassenW4A8Gemm = unsafe extern "C" fn(
+    q: *const i8,
+    w: *const u8,
+    s: *const u8,
+    codebook: *const f32,
+    scales: *const f32,
+    w_scale: *const f32,
+    bias: *const c_void,
+    out: *mut c_void,
+    out_half: bool,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    config: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// xs-238: Block-scaled plain NVFP4 GEMM (`strassen_nvfp4_gemm` / `cozy_nvfp4_gemm`, optional
+/// sidecar entrypoint for plain `nvfp4` weights without SVDQ low-rank factors).
+pub type FnStrassenNvfp4Gemm = unsafe extern "C" fn(
+    x: *const c_void,
+    x_half: bool,
+    w: *const u8,
+    w_scale: *const u8,
+    w_scale_2: *const f32,
+    bias: *const c_void,
+    out: *mut c_void,
+    out_half: bool,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    stream: CuStream,
+) -> CuResult;
+
 pub type FnCozyRmsRope = unsafe extern "C" fn(
     q: *const c_void,
     k: *const c_void,
@@ -1482,6 +1518,8 @@ pub(crate) struct StrassenQuantOpsBundle {
     pub(crate) fp8_gemm: Option<FnStrassenFp8Gemm>,
     pub(crate) svdq_quantize: Option<FnCozySvdqQuantize>,
     pub(crate) svdq_gemm: Option<FnCozySvdqGemm>,
+    pub(crate) w4a8_gemm: Option<FnStrassenW4A8Gemm>,
+    pub(crate) nvfp4_gemm: Option<FnStrassenNvfp4Gemm>,
     pub(crate) conv8: Option<FnStrassenConv8>,
     pub(crate) conv8_quant: Option<FnStrassenConv8Quant>,
 }
@@ -1537,6 +1575,24 @@ impl StrassenQuantOpsBundle {
                         .ok()
                         .map(|s| *s)
                 });
+            let w4a8_gemm = lib
+                .get::<FnStrassenW4A8Gemm>(b"strassen_w4a8_gemm\0")
+                .ok()
+                .map(|s| *s)
+                .or_else(|| {
+                    lib.get::<FnStrassenW4A8Gemm>(b"cozy_w4a8_gemm\0")
+                        .ok()
+                        .map(|s| *s)
+                });
+            let nvfp4_gemm = lib
+                .get::<FnStrassenNvfp4Gemm>(b"strassen_nvfp4_gemm\0")
+                .ok()
+                .map(|s| *s)
+                .or_else(|| {
+                    lib.get::<FnStrassenNvfp4Gemm>(b"cozy_nvfp4_gemm\0")
+                        .ok()
+                        .map(|s| *s)
+                });
             let conv8 = lib
                 .get::<FnStrassenConv8>(b"strassen_conv8\0")
                 .ok()
@@ -1578,6 +1634,8 @@ impl StrassenQuantOpsBundle {
                     .map(|s| *s),
                 svdq_quantize,
                 svdq_gemm,
+                w4a8_gemm,
+                nvfp4_gemm,
                 conv8,
                 conv8_quant,
             }
@@ -1841,6 +1899,18 @@ impl KernelSidecarBundle {
         self.quant.svdq_quantize.is_some() && self.quant.svdq_gemm.is_some()
     }
 
+    /// Whether the loaded sidecar exports group-16 W4A8 ConvRot-256 (`strassen_w4a8_gemm` + rotate quantizer).
+    #[inline]
+    pub fn has_w4a8(&self) -> bool {
+        self.quant.int8_rotate_quantize.is_some() && self.quant.w4a8_gemm.is_some()
+    }
+
+    /// Whether the loaded sidecar exports plain block-scaled NVFP4 GEMM (`strassen_nvfp4_gemm`).
+    #[inline]
+    pub fn has_nvfp4(&self) -> bool {
+        self.quant.nvfp4_gemm.is_some()
+    }
+
     /// Whether the loaded sidecar exports NDHWC INT8 3D convolution (`strassen_conv8` + `strassen_conv8_quant`).
     #[inline]
     pub fn has_conv8(&self) -> bool {
@@ -2102,6 +2172,8 @@ mod tests {
         );
         assert_eq!(size_of::<FnStrassenSituBf16>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenSigmoidMulBf16>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenW4A8Gemm>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenNvfp4Gemm>(), size_of::<usize>());
 
         let default_prologue = CozyInt8Prologue::default();
         assert_eq!(default_prologue.norm, CozyInt8Prologue::NORM_NONE);
@@ -2197,6 +2269,7 @@ mod tests {
             "STRASSEN_EXPORT int strassen_int8_tma_gemm(",
             "STRASSEN_EXPORT int strassen_svdq_quantize(",
             "STRASSEN_EXPORT int strassen_svdq_gemm(",
+            "STRASSEN_EXPORT int strassen_w4a8_gemm(",
             "STRASSEN_EXPORT int strassen_conv8(",
             "STRASSEN_EXPORT int strassen_conv8_quant(",
             "STRASSEN_EXPORT int strassen_rms_rope(",
@@ -2210,6 +2283,7 @@ mod tests {
             "#ifdef STRASSEN_HAVE_FP8_GEMM",
             "#ifdef STRASSEN_HAVE_TMA_GEMM",
             "#ifdef STRASSEN_HAVE_SVDQ",
+            "#ifdef STRASSEN_HAVE_W4A8",
             "#ifdef STRASSEN_HAVE_CONV8",
             "#ifdef STRASSEN_HAVE_RMS_ROPE",
             "cudaErrorInvalidValue",
@@ -2228,11 +2302,13 @@ mod tests {
             "gemm_fp8.cu",
             "gemm_tma.cu",
             "svdq.cu",
+            "w4a8.cu",
             "conv8.cu",
             "rms_rope.cu",
             "-DSTRASSEN_HAVE_FP8_GEMM",
             "-DSTRASSEN_HAVE_TMA_GEMM",
             "-DSTRASSEN_HAVE_SVDQ",
+            "-DSTRASSEN_HAVE_W4A8",
             "-DSTRASSEN_HAVE_CONV8",
             "-DSTRASSEN_HAVE_RMS_ROPE",
         ] {
@@ -2247,9 +2323,11 @@ mod tests {
             "strassen_vae_3d.cu",
             "strassen_audio_f32.cu",
             "svdq.cu",
+            "w4a8.cu",
             "conv8.cu",
             "rms_rope.cu",
             "-DSTRASSEN_HAVE_SVDQ",
+            "-DSTRASSEN_HAVE_W4A8",
             "-DSTRASSEN_HAVE_CONV8",
             "-DSTRASSEN_HAVE_RMS_ROPE",
         ] {
@@ -2346,6 +2424,8 @@ mod tests {
             assert!(quant.fp8_gemm.is_none());
             assert!(quant.svdq_quantize.is_none());
             assert!(quant.svdq_gemm.is_none());
+            assert!(quant.w4a8_gemm.is_none());
+            assert!(quant.nvfp4_gemm.is_none());
             assert!(quant.conv8.is_none());
             assert!(quant.conv8_quant.is_none());
 
@@ -2373,6 +2453,8 @@ mod tests {
             assert!(!bundle.has_int8_tma_gemm());
             assert!(!bundle.has_int8_gemv());
             assert!(!bundle.has_svdq());
+            assert!(!bundle.has_w4a8());
+            assert!(!bundle.has_nvfp4());
             assert!(!bundle.has_conv8());
             assert!(!bundle.has_rotate_prologue());
             assert!(!bundle.has_rms_rope());

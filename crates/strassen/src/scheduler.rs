@@ -1,5 +1,6 @@
 //! Exact flow-matching & rectified-flow timestep schedules and Euler sampler math
-//! matching Cozy's flagship DiTs (`flux-2`, `flux.3-klein`, `minimax-h3`, `qwen-image-2`, `ltx-2.5`).
+//! matching Cozy's flagship DiTs (`flux-2`, `flux.3-klein`, `minimax-h3`, `qwen-image-2`,
+//! `ltx-2.5`, `moss-image`, `krea-2`).
 
 use serde::{Deserialize, Serialize};
 
@@ -8,6 +9,27 @@ use serde::{Deserialize, Serialize};
 pub const FLUX2_TURBO_SIGMAS: [f64; 8] = [
     1.0, 0.6509, 0.4374, 0.2932, 0.1893, 0.1108, 0.0495, 0.00031,
 ];
+
+/// BFL FLUX.3 Klein constant alpha time shift (`packages/flux-3-klein/flux_3_klein/klein.py::ALPHA`).
+pub const FLUX3_DEFAULT_ALPHA: f64 = 16.0;
+
+/// MOSS-Image default training grid size (`packages/moss-image/moss_image/model.py::MossScheduler`).
+pub const MOSS_DEFAULT_TRAIN_TIMESTEPS: usize = 1000;
+/// MOSS-Image default inference shift (`shift = 5.0`).
+pub const MOSS_DEFAULT_SHIFT: f64 = 5.0;
+/// MOSS-Image default training grid shift (`training_shift = 1.0`).
+pub const MOSS_DEFAULT_TRAINING_SHIFT: f64 = 1.0;
+
+/// Krea 2 default dynamic-shift base image sequence length (`256` tokens).
+pub const KREA2_BASE_IMAGE_SEQ_LEN: usize = 256;
+/// Krea 2 default dynamic-shift max image sequence length (`6400` tokens).
+pub const KREA2_MAX_IMAGE_SEQ_LEN: usize = 6400;
+/// Krea 2 default dynamic-shift base shift (`0.5`).
+pub const KREA2_BASE_SHIFT: f64 = 0.5;
+/// Krea 2 default dynamic-shift max shift (`1.15`).
+pub const KREA2_MAX_SHIFT: f64 = 1.15;
+/// Krea 2 Turbo (distilled TDM) fixed exponential shift `mu` (`1.15`).
+pub const KREA2_DISTILLED_MU: f64 = 1.15;
 
 /// Supported rectified-flow / flow-matching schedule laws across Cozy's flagship DiTs.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -20,6 +42,14 @@ pub enum FlowScheduleKind {
     /// General rectified-flow shift (`shift * t / (1 + (shift - 1) * t)`): MiniMax H3,
     /// Qwen-Image-2, and LTX-2.5.
     RectifiedShift { shift: f64 },
+    /// MOSS-Image snapped schedule: shifted inference grid snapped to nearest training sigma.
+    MossSnapped {
+        num_train_timesteps: usize,
+        shift: f64,
+        training_shift: f64,
+    },
+    /// Krea 2 dynamic exponential time shift (`Raw` resolution-dependent or `Turbo` fixed `mu=1.15`).
+    Krea2Shift { image_tokens: usize, distilled: bool },
 }
 
 /// Exact BFL / Diffusers `compute_empirical_mu(image_seq_len, num_steps)` used by FLUX.2.
@@ -98,6 +128,234 @@ pub fn shifted_linear_schedule(steps: usize, shift: f64) -> Vec<f64> {
         .collect()
 }
 
+/// Exact FLUX.3 Klein alpha-shifted schedule (`alpha * t / (1 + (alpha - 1) * t)` over
+/// `linspace(1.0, 0.0, steps + 1)`, matching `packages/flux-3-klein/flux_3_klein/klein.py::schedule`).
+pub fn alpha_shift_schedule(steps: usize, alpha: f64) -> Vec<f64> {
+    shifted_linear_schedule(steps, alpha)
+}
+
+/// Reusable FLUX.3 alpha-shifted timestep schedule builder (`alpha = 16.0` by default).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Flux3AlphaSchedule {
+    pub alpha: f64,
+}
+
+impl Default for Flux3AlphaSchedule {
+    fn default() -> Self {
+        Self {
+            alpha: FLUX3_DEFAULT_ALPHA,
+        }
+    }
+}
+
+impl Flux3AlphaSchedule {
+    pub fn new(alpha: f64) -> Self {
+        Self { alpha }
+    }
+
+    /// Generate `steps + 1` monotonically decreasing sigmas from `1.0` to `0.0`.
+    pub fn sigmas(&self, steps: usize) -> Vec<f64> {
+        alpha_shift_schedule(steps, self.alpha)
+    }
+}
+
+/// Exact MOSS-Image snapped sigma schedule (`packages/moss-image/moss_image/model.py::MossScheduler`):
+/// builds the shifted inference grid `shift * v / (1 + (shift - 1) * v)` over `linspace(1, lower, steps)`
+/// with `lower = shift / (total + shift - 1)`, snaps each value to the nearest point on the
+/// `num_train_timesteps`-step `training_shift` grid (tie-breaking toward the smaller value),
+/// deduplicates consecutive identical entries, and appends terminal `0.0`.
+pub fn moss_snapped_schedule(
+    steps: usize,
+    num_train_timesteps: usize,
+    shift: f64,
+    training_shift: f64,
+) -> Vec<f64> {
+    let total = num_train_timesteps.max(1);
+    let n = steps.max(1);
+
+    let build_grid = |count: usize, sh: f64| -> Vec<f64> {
+        let lower = sh / ((total as f64) + sh - 1.0);
+        (0..count)
+            .map(|i| {
+                let v = if count <= 1 {
+                    1.0
+                } else {
+                    1.0 + (lower - 1.0) * (i as f64) / ((count - 1) as f64)
+                };
+                (sh * v) / (1.0 + (sh - 1.0) * v)
+            })
+            .collect()
+    };
+
+    let raw_sigmas = build_grid(n, shift);
+    let mut training = build_grid(total, training_shift);
+    training.reverse(); // ascending order for binary search
+
+    let mut snapped = Vec::with_capacity(n + 1);
+    for s in raw_sigmas {
+        let upper = training
+            .partition_point(|&v| v < s)
+            .min(total - 1);
+        let lower = upper.saturating_sub(1);
+        let chosen_idx = if (s - training[lower]).abs() <= (training[upper] - s).abs() {
+            lower
+        } else {
+            upper
+        };
+        let chosen = training[chosen_idx];
+        if snapped.last().copied() != Some(chosen) {
+            snapped.push(chosen);
+        }
+    }
+    snapped.push(0.0);
+    snapped
+}
+
+/// Reusable MOSS-Image snapped schedule builder (`1000`-step `training_shift = 1.0` grid, `shift = 5.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MossSnappedSchedule {
+    pub num_train_timesteps: usize,
+    pub shift: f64,
+    pub training_shift: f64,
+}
+
+impl Default for MossSnappedSchedule {
+    fn default() -> Self {
+        Self {
+            num_train_timesteps: MOSS_DEFAULT_TRAIN_TIMESTEPS,
+            shift: MOSS_DEFAULT_SHIFT,
+            training_shift: MOSS_DEFAULT_TRAINING_SHIFT,
+        }
+    }
+}
+
+impl MossSnappedSchedule {
+    pub fn new(num_train_timesteps: usize, shift: f64, training_shift: f64) -> Self {
+        Self {
+            num_train_timesteps,
+            shift,
+            training_shift,
+        }
+    }
+
+    /// Generate snapped decreasing sigmas ending in `0.0`.
+    pub fn sigmas(&self, steps: usize) -> Vec<f64> {
+        moss_snapped_schedule(steps, self.num_train_timesteps, self.shift, self.training_shift)
+    }
+
+    /// Model timesteps (`sigma * num_train_timesteps`) for each active denoising step (excluding terminal `0.0`).
+    pub fn timesteps(&self, steps: usize) -> Vec<f64> {
+        let sigmas = self.sigmas(steps);
+        let scale = self.num_train_timesteps.max(1) as f64;
+        sigmas[..sigmas.len().saturating_sub(1)]
+            .iter()
+            .map(|&s| s * scale)
+            .collect()
+    }
+}
+
+/// Exact Krea 2 / Diffusers linear resolution shift `calculate_shift`
+/// (`diffusers.pipelines.krea2.pipeline_krea2.calculate_shift`).
+pub fn krea2_calculate_shift(
+    image_seq_len: usize,
+    base_seq_len: usize,
+    max_seq_len: usize,
+    base_shift: f64,
+    max_shift: f64,
+) -> f64 {
+    let denom = (max_seq_len as f64) - (base_seq_len as f64);
+    if denom.abs() < f64::EPSILON {
+        return base_shift;
+    }
+    let m = (max_shift - base_shift) / denom;
+    let b = base_shift - m * (base_seq_len as f64);
+    (image_seq_len as f64) * m + b
+}
+
+/// Exact Krea 2 exponential time-shifted sigma schedule (`packages/krea-2/krea_2/model.py::Krea2.denoise`):
+/// `sigmas = linspace(1.0, 1.0 / steps, steps)` mapped via `exponential_time_shift(mu, t)` plus
+/// terminal `0.0`, where `mu = 1.15` when `distilled` (`Turbo`) and linear `calculate_shift` when Raw.
+pub fn krea2_schedule(steps: usize, image_tokens: usize, distilled: bool) -> Vec<f64> {
+    let sched = if distilled {
+        Krea2ShiftSchedule::turbo()
+    } else {
+        Krea2ShiftSchedule::raw(image_tokens)
+    };
+    sched.sigmas(steps)
+}
+
+/// Reusable Krea 2 dynamic exponential time-shift schedule builder (Raw & distilled Turbo).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Krea2ShiftSchedule {
+    pub image_tokens: usize,
+    pub distilled: bool,
+    pub base_seq_len: usize,
+    pub max_seq_len: usize,
+    pub base_shift: f64,
+    pub max_shift: f64,
+    pub distilled_mu: f64,
+}
+
+impl Krea2ShiftSchedule {
+    /// Raw Krea 2 schedule with resolution-dependent `mu` (`base=256..6400 -> 0.5..1.15`).
+    pub fn raw(image_tokens: usize) -> Self {
+        Self {
+            image_tokens,
+            distilled: false,
+            base_seq_len: KREA2_BASE_IMAGE_SEQ_LEN,
+            max_seq_len: KREA2_MAX_IMAGE_SEQ_LEN,
+            base_shift: KREA2_BASE_SHIFT,
+            max_shift: KREA2_MAX_SHIFT,
+            distilled_mu: KREA2_DISTILLED_MU,
+        }
+    }
+
+    /// Distilled Krea 2 Turbo schedule with fixed `mu = 1.15`.
+    pub fn turbo() -> Self {
+        Self {
+            image_tokens: 0,
+            distilled: true,
+            base_seq_len: KREA2_BASE_IMAGE_SEQ_LEN,
+            max_seq_len: KREA2_MAX_IMAGE_SEQ_LEN,
+            base_shift: KREA2_BASE_SHIFT,
+            max_shift: KREA2_MAX_SHIFT,
+            distilled_mu: KREA2_DISTILLED_MU,
+        }
+    }
+
+    /// Effective exponential shift parameter `mu`.
+    pub fn mu(&self) -> f64 {
+        if self.distilled {
+            self.distilled_mu
+        } else {
+            krea2_calculate_shift(
+                self.image_tokens,
+                self.base_seq_len,
+                self.max_seq_len,
+                self.base_shift,
+                self.max_shift,
+            )
+        }
+    }
+
+    /// Generate `steps + 1` monotonically decreasing sigmas from `1.0` to `0.0`.
+    pub fn sigmas(&self, steps: usize) -> Vec<f64> {
+        let n = steps.max(1);
+        let mu = self.mu();
+        let mut out = Vec::with_capacity(n + 1);
+        for i in 0..n {
+            let t = if n == 1 {
+                1.0
+            } else {
+                1.0 - (i as f64) * (1.0 - 1.0 / (n as f64)) / ((n - 1) as f64)
+            };
+            out.push(exponential_time_shift(mu, t));
+        }
+        out.push(0.0);
+        out
+    }
+}
+
 /// Build a timestep vector for any supported flagship DiT schedule law.
 pub fn build_schedule(kind: FlowScheduleKind, steps: usize) -> Vec<f64> {
     match kind {
@@ -111,8 +369,17 @@ pub fn build_schedule(kind: FlowScheduleKind, steps: usize) -> Vec<f64> {
                 flux2_schedule(steps, image_tokens, None)
             }
         }
-        FlowScheduleKind::Flux3Alpha { alpha } => shifted_linear_schedule(steps, alpha),
+        FlowScheduleKind::Flux3Alpha { alpha } => alpha_shift_schedule(steps, alpha),
         FlowScheduleKind::RectifiedShift { shift } => shifted_linear_schedule(steps, shift),
+        FlowScheduleKind::MossSnapped {
+            num_train_timesteps,
+            shift,
+            training_shift,
+        } => moss_snapped_schedule(steps, num_train_timesteps, shift, training_shift),
+        FlowScheduleKind::Krea2Shift {
+            image_tokens,
+            distilled,
+        } => krea2_schedule(steps, image_tokens, distilled),
     }
 }
 
@@ -167,6 +434,16 @@ pub fn apply_cfg(uncond: &[f32], cond: &[f32], guidance: f32, out: &mut [f32]) {
     assert_eq!(uncond.len(), out.len());
     for i in 0..out.len() {
         out[i] = uncond[i] + guidance * (cond[i] - uncond[i]);
+    }
+}
+
+/// Krea 2 classifier-free guidance velocity combine (`packages/krea-2/krea_2/model.py::Krea2.denoise`):
+/// `v_cond + guidance * (v_cond - v_uncond)` (identity `v_cond` when `guidance == 0.0`).
+pub fn krea_cfg_combine(v_cond: &[f32], v_uncond: &[f32], guidance: f32, out: &mut [f32]) {
+    assert_eq!(v_cond.len(), v_uncond.len());
+    assert_eq!(v_cond.len(), out.len());
+    for i in 0..out.len() {
+        out[i] = v_cond[i] + guidance * (v_cond[i] - v_uncond[i]);
     }
 }
 
@@ -296,5 +573,151 @@ mod tests {
         denoised_preview_latent(&x, &pred, 0.4, &mut preview);
         assert!((preview[0] - 1.8).abs() < 1e-6);
         assert!((preview[1] - (-0.9)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn flux3_alpha_schedule_matches_python_reference() {
+        // Verified against `packages/flux-3-klein/flux_3_klein/klein.py::schedule(16)` with ALPHA=16.0.
+        let s_default = Flux3AlphaSchedule::default().sigmas(16);
+        let s_fn = alpha_shift_schedule(16, FLUX3_DEFAULT_ALPHA);
+        let s_enum = build_schedule(
+            FlowScheduleKind::Flux3Alpha {
+                alpha: FLUX3_DEFAULT_ALPHA,
+            },
+            16,
+        );
+        assert_eq!(s_default, s_fn);
+        assert_eq!(s_default, s_enum);
+        assert_eq!(s_default.len(), 17);
+        assert_eq!(s_default[0], 1.0);
+        assert_eq!(*s_default.last().unwrap(), 0.0);
+        let expected_head = [
+            1.0_f64,
+            0.995_850_622_406_639,
+            0.991_150_442_477_876_1,
+            0.985_781_990_521_327,
+            0.979_591_836_734_693_9,
+        ];
+        for (i, &want) in expected_head.iter().enumerate() {
+            assert!(
+                (s_default[i] - want).abs() < 1e-12,
+                "flux3[{i}] = {}, want {want}",
+                s_default[i]
+            );
+        }
+        assert!((s_default[14] - 0.695_652_173_913_043_5).abs() < 1e-12);
+        assert!((s_default[15] - 0.516_129_032_258_064_5).abs() < 1e-12);
+        for w in s_default.windows(2) {
+            assert!(w[0] > w[1]);
+        }
+    }
+
+    #[test]
+    fn moss_snapped_schedule_matches_python_reference() {
+        // Verified against `packages/moss-image/moss_image/model.py::MossScheduler` (1000, 5.0, 1.0).
+        let sched = MossSnappedSchedule::default();
+        let s8 = sched.sigmas(8);
+        let expected_8 = [
+            1.0, 0.968, 0.926, 0.871, 0.791, 0.671, 0.463, 0.024, 0.0,
+        ];
+        assert_eq!(s8.len(), expected_8.len());
+        for (i, &want) in expected_8.iter().enumerate() {
+            assert!(
+                (s8[i] - want).abs() < 1e-6,
+                "moss_8[{i}] = {}, want {want}",
+                s8[i]
+            );
+        }
+
+        let s50 = sched.sigmas(50);
+        let s50_enum = build_schedule(
+            FlowScheduleKind::MossSnapped {
+                num_train_timesteps: MOSS_DEFAULT_TRAIN_TIMESTEPS,
+                shift: MOSS_DEFAULT_SHIFT,
+                training_shift: MOSS_DEFAULT_TRAINING_SHIFT,
+            },
+            50,
+        );
+        assert_eq!(s50, s50_enum);
+        assert_eq!(s50.len(), 51);
+        for (i, &want) in [1.0, 0.996, 0.992, 0.987, 0.983].iter().enumerate() {
+            assert!((s50[i] - want).abs() < 1e-6);
+        }
+        assert!((s50[47] - 0.193).abs() < 1e-6);
+        assert!((s50[48] - 0.115).abs() < 1e-6);
+        assert!((s50[49] - 0.024).abs() < 1e-6);
+        assert_eq!(s50[50], 0.0);
+        for w in s50.windows(2) {
+            assert!(w[0] > w[1]);
+        }
+
+        let t8 = sched.timesteps(8);
+        assert_eq!(t8.len(), 8);
+        assert!((t8[0] - 1000.0).abs() < 1e-4);
+        assert!((t8[7] - 24.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn krea2_shift_schedule_and_cfg_match_python_reference() {
+        // Verified against `packages/krea-2/krea_2/model.py::Krea2.denoise` & diffusers `Krea2Pipeline`.
+        let raw_52 = Krea2ShiftSchedule::raw(4096).sigmas(52);
+        let raw_enum = build_schedule(
+            FlowScheduleKind::Krea2Shift {
+                image_tokens: 4096,
+                distilled: false,
+            },
+            52,
+        );
+        assert_eq!(raw_52, raw_enum);
+        assert_eq!(raw_52.len(), 53);
+        let exp_raw_head = [
+            1.0,
+            0.992_139_935,
+            0.984_095_573,
+            0.975_860_238,
+            0.967_426_956,
+        ];
+        for (i, &want) in exp_raw_head.iter().enumerate() {
+            assert!(
+                (raw_52[i] - want).abs() < 1e-6,
+                "krea2_raw_52[{i}] = {}, want {want}",
+                raw_52[i]
+            );
+        }
+        assert!((raw_52[50] - 0.090_082_69).abs() < 1e-6);
+        assert!((raw_52[51] - 0.046_283_74).abs() < 1e-6);
+        assert_eq!(raw_52[52], 0.0);
+
+        let turbo_8 = Krea2ShiftSchedule::turbo().sigmas(8);
+        let turbo_fn = krea2_schedule(8, 16384, true);
+        assert_eq!(turbo_8, turbo_fn);
+        let exp_turbo_8 = [
+            1.0,
+            0.956_723_69,
+            0.904_530_76,
+            0.840_348_78,
+            0.759_510_93,
+            0.654_566_76,
+            0.512_844_15,
+            0.310_901_08,
+            0.0,
+        ];
+        assert_eq!(turbo_8.len(), exp_turbo_8.len());
+        for (i, &want) in exp_turbo_8.iter().enumerate() {
+            assert!(
+                (turbo_8[i] - want).abs() < 1e-6,
+                "krea2_turbo_8[{i}] = {}, want {want}",
+                turbo_8[i]
+            );
+        }
+
+        // Krea 2 CFG combine: `v_cond + guidance * (v_cond - v_uncond)`.
+        let v_cond = [3.0_f32, -1.0, 0.5];
+        let v_uncond = [1.0_f32, -3.0, 0.5];
+        let mut out = [0.0_f32; 3];
+        krea_cfg_combine(&v_cond, &v_uncond, 0.0, &mut out);
+        assert_eq!(out, v_cond);
+        krea_cfg_combine(&v_cond, &v_uncond, 3.5, &mut out);
+        assert_eq!(out, [10.0, 6.0, 0.5]);
     }
 }

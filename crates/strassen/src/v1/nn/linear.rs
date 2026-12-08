@@ -2,6 +2,7 @@
 //!
 //! Strictly `#![forbid(unsafe_code)]`: transparently dispatches `cuBLASLt` (BF16/FP16),
 //! `int8.convrot` (`linear_int8_best` + fused `CozyInt8Prologue`), `fp8.rowwise` (`linear_fp8`),
+//! `w4a8.convrot` (`linear_w4a8` + fused `CozyInt8Prologue`), `nvfp4` (`linear_nvfp4`),
 //! `svdq.nvfp4` (`linear_svdq`), bias addition, and active runtime [`crate::v1::adapter::LoraSet`]
 //! low-rank deltas without any model-side branching.
 
@@ -299,7 +300,7 @@ impl Linear {
             // NOT plain SiLU, so `LinearPrologue::Silu` always materializes cleanly via `nn::silu`.
             let can_fuse_quant_prologue = matches!(
                 effective_lane,
-                QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise
+                QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise | QuantLane::W4A8ConvRot
             ) && matches!(
                 &prologue,
                 LinearPrologue::None
@@ -415,7 +416,71 @@ impl Linear {
                         cuda.compute_stream(),
                     )?;
                 }
-                _ => {
+                QuantLane::W4A8ConvRot => {
+                    if !k.is_multiple_of(256) {
+                        return Err(Error::Config(format!(
+                            "Linear {:?} W4A8ConvRot requires in_features ({k}) divisible by 256",
+                            self.name()
+                        )));
+                    }
+                    if n < 8 || !n.is_multiple_of(8) {
+                        return Err(Error::Config(format!(
+                            "Linear {:?} W4A8ConvRot requires out_features ({n}) >= 8 and divisible by 8",
+                            self.name()
+                        )));
+                    }
+                    let q_act = s.alloc([m, k], DType::I8)?;
+                    let act_scales = s.alloc([m], DType::F32)?;
+                    let q_view = TensorView::new(cuda.resolve_va(&q_act)?, DType::I8, vec![m, k])?;
+                    let as_view =
+                        TensorView::new(cuda.resolve_va(&act_scales)?, DType::F32, vec![m])?;
+                    let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+                    let gs_va = cuda.resolve_weight_part_va(&self.weight, "group_scale")?;
+                    let ws_va = cuda.resolve_weight_part_va(&self.weight, "scale")?;
+                    let cb_view = match cuda.resolve_weight_part_va(&self.weight, "codebook") {
+                        Ok(va) => Some(TensorView::new(va, DType::F32, vec![16])?),
+                        Err(_) => None,
+                    };
+                    gpu_ops::linear_w4a8(
+                        cuda.ops(),
+                        arch,
+                        &x_view,
+                        &q_view,
+                        &as_view,
+                        &TensorView::new(w_va, DType::U8, vec![n, k / 2])?,
+                        &TensorView::new(gs_va, DType::U8, vec![n, k / 16])?,
+                        &TensorView::new(ws_va, DType::F32, vec![n])?,
+                        cb_view.as_ref(),
+                        bias_view.as_ref(),
+                        &out_view,
+                        quant_prologue_opt.as_ref(),
+                        -1,
+                        cuda.compute_stream(),
+                    )?;
+                }
+                QuantLane::Nvfp4 => {
+                    if !k.is_multiple_of(16) {
+                        return Err(Error::Config(format!(
+                            "Linear {:?} Nvfp4 requires in_features ({k}) divisible by 16",
+                            self.name()
+                        )));
+                    }
+                    let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+                    let ws_va = cuda.resolve_weight_part_va(&self.weight, "scale")?;
+                    let ws2_va = cuda.resolve_weight_part_va(&self.weight, "scale_2")?;
+                    gpu_ops::linear_nvfp4(
+                        cuda.ops(),
+                        arch,
+                        &x_view,
+                        &TensorView::new(w_va, DType::U8, vec![n, k / 2])?,
+                        &TensorView::new(ws_va, DType::U8, vec![n, k / 16])?,
+                        &TensorView::new(ws2_va, DType::F32, vec![1])?,
+                        bias_view.as_ref(),
+                        &out_view,
+                        cuda.compute_stream(),
+                    )?;
+                }
+                QuantLane::Bf16 | QuantLane::Fp16 => {
                     let w_va = cuda.resolve_va(self.weight.as_tensor())?;
                     let w_view = TensorView::new(w_va, self.weight.dtype, vec![n, k])?;
                     gpu_ops::linear_bf16(
@@ -428,6 +493,12 @@ impl Linear {
                         cuda.cublas_workspace(),
                         cuda.compute_stream(),
                     )?;
+                }
+                other => {
+                    return Err(Error::Unsupported(format!(
+                        "CUDA Linear {:?} lane {other:?} is not yet wired for native quantized execution on {arch:?}; use QuantPolicy::force_bf16() or a supported quantized lane",
+                        self.name()
+                    )));
                 }
             }
 

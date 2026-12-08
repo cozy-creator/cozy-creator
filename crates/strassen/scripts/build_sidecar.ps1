@@ -222,6 +222,23 @@ try {
             $ShimFlags.Add("-DSTRASSEN_HAVE_SVDQ")
         }
 
+        # w4a8.cu targets group-16 W4A8 ConvRot-256 mma.sync across sm_80..sm_121 (excluding sm_103).
+        $W4a8Src = Join-Path $CozyCsrc "gemm\w4a8.cu"
+        if ($NormArch -ne "103" -and (Test-Path -LiteralPath $W4a8Src -PathType Leaf)) {
+            Write-Host "[strassen-kernels] compiling cozy-runtime gemm\w4a8.cu (W4A8 ConvRot) for sm_$NormArch..."
+            $ObjW4a8 = Join-Path $BuildTmp "w4a8.obj"
+            Invoke-Nvcc ($CommonFlags + @(
+                "--expt-relaxed-constexpr",
+                "-Xcompiler", "/Zc:__cplusplus",
+                "-I$CozyCsrc",
+                "-I$(Join-Path $CozyCsrc 'gemm')",
+                "-c", $W4a8Src,
+                "-o", $ObjW4a8
+            ))
+            $Objs.Add($ObjW4a8)
+            $ShimFlags.Add("-DSTRASSEN_HAVE_W4A8")
+        }
+
         if (-not [string]::IsNullOrWhiteSpace($CutlassDir) -and (Test-Path -LiteralPath (Join-Path $CutlassDir "include\cutlass\cutlass.h") -PathType Leaf)) {
             $GemmSm80Src = Join-Path $CozyCsrc "gemm\gemm_sm80.cu"
             if ($NormArch -ne "103" -and (Test-Path -LiteralPath $GemmSm80Src -PathType Leaf)) {

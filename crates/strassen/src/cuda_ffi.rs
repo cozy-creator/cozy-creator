@@ -20,8 +20,9 @@ pub use crate::kernels::abi::{
     FnCozySvdqQuantize, FnStrassenCausalPad3dBf16F32, FnStrassenConv1dF32, FnStrassenConv8,
     FnStrassenConv8Quant, FnStrassenConvTranspose1dF32, FnStrassenFp8Gemm,
     FnStrassenFusedTanhGateResidualBf16, FnStrassenInt8TmaGemm,
-    FnStrassenLayerScaleResidualBf16F32, FnStrassenRmsNormFp32, FnStrassenRmsRope,
-    FnStrassenSnake1dF32, FnStrassenSnakeBetaF32, FnStrassenVitRopeNdF32Bf16, KernelSidecarBundle,
+    FnStrassenLayerScaleResidualBf16F32, FnStrassenNvfp4Gemm, FnStrassenRmsNormFp32,
+    FnStrassenRmsRope, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32, FnStrassenVitRopeNdF32Bf16,
+    FnStrassenW4A8Gemm, KernelSidecarBundle,
 };
 use crate::kernels::abi::{StrassenConvVaeBundle, StrassenElementwiseBundle, StrassenLtxOpsBundle};
 use libloading::Library;
@@ -2540,6 +2541,18 @@ impl StrassenKernelOps {
         self.sidecar.has_svdq()
     }
 
+    /// Whether the loaded sidecar exports group-16 W4A8 ConvRot-256 (`strassen_w4a8_gemm` + rotate quantizer).
+    #[inline]
+    pub fn has_w4a8(&self) -> bool {
+        self.sidecar.has_w4a8()
+    }
+
+    /// Whether the loaded sidecar exports plain block-scaled NVFP4 GEMM (`strassen_nvfp4_gemm`).
+    #[inline]
+    pub fn has_nvfp4(&self) -> bool {
+        self.sidecar.has_nvfp4()
+    }
+
     /// Whether the loaded sidecar exports NDHWC INT8 3D convolution (`strassen_conv8` + `strassen_conv8_quant`).
     #[inline]
     pub fn has_conv8(&self) -> bool {
@@ -3656,6 +3669,99 @@ impl StrassenKernelOps {
                 n,
                 k,
                 r,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Execute group-16 W4A8 ConvRot-256 `mma.sync` GEMM (`strassen_w4a8_gemm` / `cozy_w4a8_gemm`):
+    /// `out[m, n] = (q[m, k] @ unpack(w[n, k/2], group_scale[n, k/16], codebook?)^T) * scales[m] * w_scale[n] + bias[n]?`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn w4a8_gemm(
+        &self,
+        q: CuDevicePtr,
+        w: CuDevicePtr,
+        group_scale: CuDevicePtr,
+        codebook: Option<CuDevicePtr>,
+        scales: CuDevicePtr,
+        w_scale: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        out_half: bool,
+        m: i32,
+        n: i32,
+        k: i32,
+        config: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().w4a8_gemm.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_w4a8_gemm/cozy_w4a8_gemm; rebuild with COZY_RUNTIME_DIR (sm80..sm121 except sm103)"
+                    .into(),
+            )
+        })?;
+        let cb_ptr = codebook.map_or(std::ptr::null(), |p| p as *const f32);
+        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid I8/U8/F32/BF16/FP16 device pointers matching `(m, n, k)` on `stream`.
+        check_cu("strassen_w4a8_gemm", unsafe {
+            func(
+                q as *const i8,
+                w as *const u8,
+                group_scale as *const u8,
+                cb_ptr,
+                scales as *const f32,
+                w_scale as *const f32,
+                bias_ptr,
+                out as *mut c_void,
+                out_half,
+                m,
+                n,
+                k,
+                config,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Execute plain block-scaled NVFP4 GEMM (`strassen_nvfp4_gemm` / `cozy_nvfp4_gemm`):
+    /// `out[m, n] = (x[m, k] @ dequant(w[n, k/2], w_scale[n, k/16], w_scale_2[1])^T) + bias[n]?`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvfp4_gemm(
+        &self,
+        x: CuDevicePtr,
+        x_half: bool,
+        w: CuDevicePtr,
+        w_scale: CuDevicePtr,
+        w_scale_2: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        out_half: bool,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().nvfp4_gemm.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_nvfp4_gemm/cozy_nvfp4_gemm; plain NVFP4 linear kernel unavailable on this sidecar"
+                    .into(),
+            )
+        })?;
+        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid NVFP4/BF16/FP16/F32 device pointers matching `(m, n, k)` on `stream`.
+        check_cu("strassen_nvfp4_gemm", unsafe {
+            func(
+                x as *const c_void,
+                x_half,
+                w as *const u8,
+                w_scale as *const u8,
+                w_scale_2 as *const f32,
+                bias_ptr,
+                out as *mut c_void,
+                out_half,
+                m,
+                n,
+                k,
                 stream.raw(),
             )
         })

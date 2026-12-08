@@ -2246,3 +2246,246 @@ pub fn kaiser_sinc_resample1d(
     ctx.engine().write_tensor_f32_cpu(&out, &res)?;
     Ok(out)
 }
+
+/// 2D PixelShuffle (`F.pixel_shuffle`) over `[B, C * r * r, H, W] -> [B, C, H * r, W * r]`.
+///
+/// Works identically on CPU and CUDA (100% CUDA Graph safe via 6D view + permute + `copy_strided`).
+pub fn pixel_shuffle_2d(
+    ctx: &StepCtx,
+    x: &Tensor,
+    upscale_factor: usize,
+) -> Result<Tensor> {
+    x.validate_live()?;
+    if upscale_factor == 0 {
+        return Err(Error::Config(
+            "nn::pixel_shuffle_2d upscale_factor must be >= 1".into(),
+        ));
+    }
+    if x.ndim() != 4 {
+        return Err(Error::Config(format!(
+            "nn::pixel_shuffle_2d expects 4D [B, C, H, W], got {:?}",
+            x.shape()
+        )));
+    }
+    if upscale_factor == 1 {
+        return Ok(contiguous(ctx, x)?.with_layout(Layout::Nchw));
+    }
+    let (b, c_in, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
+    let r2 = upscale_factor
+        .checked_mul(upscale_factor)
+        .ok_or_else(|| Error::Config("nn::pixel_shuffle_2d upscale_factor^2 overflow".into()))?;
+    if !c_in.is_multiple_of(r2) {
+        return Err(Error::Config(format!(
+            "nn::pixel_shuffle_2d channels {c_in} must be divisible by upscale_factor^2 ({r2})"
+        )));
+    }
+    let c_out = c_in / r2;
+    let h_out = h
+        .checked_mul(upscale_factor)
+        .ok_or_else(|| Error::Config("nn::pixel_shuffle_2d output height overflow".into()))?;
+    let w_out = w
+        .checked_mul(upscale_factor)
+        .ok_or_else(|| Error::Config("nn::pixel_shuffle_2d output width overflow".into()))?;
+
+    ctx.scoped_out([b, c_out, h_out, w_out], x.dtype(), |s, out| {
+        let x_c = contiguous(s, x)?;
+        let reshaped = x_c.view([b, c_out, upscale_factor, upscale_factor, h, w])?;
+        let permuted = reshaped.permute(&[0, 1, 4, 2, 5, 3])?;
+        let mut out_6d = out.view([b, c_out, h, upscale_factor, w, upscale_factor])?;
+        copy_into(s, &permuted, &mut out_6d)
+    })
+    .map(|t| t.with_layout(Layout::Nchw))
+}
+
+/// 2D PixelUnshuffle (`F.pixel_unshuffle`) over `[B, C, H, W] -> [B, C * r * r, H / r, W / r]`.
+///
+/// Exact inverse of [`pixel_shuffle_2d`]. Works identically on CPU and CUDA (100% CUDA Graph safe
+/// via 6D view + permute + `copy_strided`).
+pub fn pixel_unshuffle_2d(
+    ctx: &StepCtx,
+    x: &Tensor,
+    downscale_factor: usize,
+) -> Result<Tensor> {
+    x.validate_live()?;
+    if downscale_factor == 0 {
+        return Err(Error::Config(
+            "nn::pixel_unshuffle_2d downscale_factor must be >= 1".into(),
+        ));
+    }
+    if x.ndim() != 4 {
+        return Err(Error::Config(format!(
+            "nn::pixel_unshuffle_2d expects 4D [B, C, H, W], got {:?}",
+            x.shape()
+        )));
+    }
+    if downscale_factor == 1 {
+        return Ok(contiguous(ctx, x)?.with_layout(Layout::Nchw));
+    }
+    let (b, c, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
+    if !h.is_multiple_of(downscale_factor) || !w.is_multiple_of(downscale_factor) {
+        return Err(Error::Config(format!(
+            "nn::pixel_unshuffle_2d spatial dims ({h}, {w}) must be divisible by downscale_factor {downscale_factor}"
+        )));
+    }
+    let r2 = downscale_factor
+        .checked_mul(downscale_factor)
+        .ok_or_else(|| Error::Config("nn::pixel_unshuffle_2d downscale_factor^2 overflow".into()))?;
+    let c_out = c
+        .checked_mul(r2)
+        .ok_or_else(|| Error::Config("nn::pixel_unshuffle_2d output channels overflow".into()))?;
+    let h_out = h / downscale_factor;
+    let w_out = w / downscale_factor;
+
+    ctx.scoped_out([b, c_out, h_out, w_out], x.dtype(), |s, out| {
+        let x_c = contiguous(s, x)?;
+        let reshaped = x_c.view([b, c, h_out, downscale_factor, w_out, downscale_factor])?;
+        let permuted = reshaped.permute(&[0, 1, 3, 5, 2, 4])?;
+        let mut out_6d = out.view([b, c, downscale_factor, downscale_factor, h_out, w_out])?;
+        copy_into(s, &permuted, &mut out_6d)
+    })
+    .map(|t| t.with_layout(Layout::Nchw))
+}
+
+#[inline]
+fn bicubic_keys_weight(d: f64) -> f64 {
+    // PyTorch `F.interpolate(..., mode="bicubic")` uses Keys cubic kernel with a = -0.75.
+    const A: f64 = -0.75;
+    let ad = d.abs();
+    if ad <= 1.0 {
+        ((A + 2.0) * ad - (A + 3.0)) * ad * ad + 1.0
+    } else if ad < 2.0 {
+        ((A * ad - 5.0 * A) * ad + 8.0 * A) * ad - 4.0 * A
+    } else {
+        0.0
+    }
+}
+
+/// 2D bicubic spatial interpolation (`F.interpolate(..., mode="bicubic")`) over 4D NCHW
+/// `[B, C, H_in, W_in] -> [B, C, out_h, out_w]`.
+///
+/// Matches PyTorch's Keys cubic kernel (`a = -0.75`) for both `align_corners = false` and
+/// `align_corners = true`. On CUDA, executes safely outside graph capture (and fails loudly with
+/// `Error::Schedule` if invoked inside CUDA graph capture).
+pub fn interpolate_2d_bicubic(
+    ctx: &StepCtx,
+    x: &Tensor,
+    out_h: usize,
+    out_w: usize,
+    align_corners: bool,
+) -> Result<Tensor> {
+    x.validate_live()?;
+    if x.ndim() != 4 {
+        return Err(Error::Config(format!(
+            "nn::interpolate_2d_bicubic expects 4D [B, C, H, W], got {:?}",
+            x.shape()
+        )));
+    }
+    if out_h == 0 || out_w == 0 {
+        return Err(Error::Config(format!(
+            "nn::interpolate_2d_bicubic requires positive output size, got ({out_h}, {out_w})"
+        )));
+    }
+    let (b, c, in_h, in_w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
+    if in_h == 0 || in_w == 0 {
+        return Err(Error::Config(format!(
+            "nn::interpolate_2d_bicubic requires positive input spatial dims, got ({in_h}, {in_w})"
+        )));
+    }
+    if ctx.is_capturing() {
+        return Err(Error::Schedule(
+            "nn::interpolate_2d_bicubic cannot execute inside a CUDA graph capture segment; wrap it in ctx.no_graph(...)"
+                .into(),
+        ));
+    }
+    if out_h == in_h && out_w == in_w {
+        return Ok(contiguous(ctx, x)?.with_layout(Layout::Nchw));
+    }
+
+    ctx.scoped_out([b, c, out_h, out_w], x.dtype(), |s, out| {
+        if out.numel() == 0 {
+            return Ok(());
+        }
+        let x_c = contiguous(s, x)?;
+        let x_vals = {
+            #[cfg(feature = "cuda")]
+            if s.engine().is_cuda() {
+                s.to_host_f32(&x_c)?
+            } else {
+                s.engine().read_tensor_f32_cpu(&x_c)?
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                s.engine().read_tensor_f32_cpu(&x_c)?
+            }
+        };
+
+        let build_taps = |in_len: usize, out_len: usize| -> Vec<([usize; 4], [f64; 4])> {
+            let max_i = (in_len - 1) as isize;
+            (0..out_len)
+                .map(|o| {
+                    let src = if align_corners {
+                        if out_len > 1 {
+                            (o as f64) * ((in_len - 1) as f64) / ((out_len - 1) as f64)
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        ((o as f64) + 0.5) * (in_len as f64) / (out_len as f64) - 0.5
+                    };
+                    let base = src.floor() as isize;
+                    let t = src - (base as f64);
+                    let idx = [
+                        (base - 1).clamp(0, max_i) as usize,
+                        base.clamp(0, max_i) as usize,
+                        (base + 1).clamp(0, max_i) as usize,
+                        (base + 2).clamp(0, max_i) as usize,
+                    ];
+                    let w = [
+                        bicubic_keys_weight(t + 1.0),
+                        bicubic_keys_weight(t),
+                        bicubic_keys_weight(1.0 - t),
+                        bicubic_keys_weight(2.0 - t),
+                    ];
+                    (idx, w)
+                })
+                .collect()
+        };
+
+        let y_taps = build_taps(in_h, out_h);
+        let x_taps = build_taps(in_w, out_w);
+
+        let mut res = vec![0.0f32; b * c * out_h * out_w];
+        let in_hw = in_h * in_w;
+        let out_hw = out_h * out_w;
+        for bi in 0..b {
+            for ci in 0..c {
+                let src_plane = &x_vals[(bi * c + ci) * in_hw..(bi * c + ci + 1) * in_hw];
+                let dst_plane = &mut res[(bi * c + ci) * out_hw..(bi * c + ci + 1) * out_hw];
+                for (oy, (ys, wy)) in y_taps.iter().enumerate() {
+                    let dst_row = &mut dst_plane[oy * out_w..(oy + 1) * out_w];
+                    for (ox, (xs, wx)) in x_taps.iter().enumerate() {
+                        let mut acc = 0.0f64;
+                        for ky in 0..4 {
+                            let row_off = ys[ky] * in_w;
+                            let row_val = wx[0] * f64::from(src_plane[row_off + xs[0]])
+                                + wx[1] * f64::from(src_plane[row_off + xs[1]])
+                                + wx[2] * f64::from(src_plane[row_off + xs[2]])
+                                + wx[3] * f64::from(src_plane[row_off + xs[3]]);
+                            acc += wy[ky] * row_val;
+                        }
+                        dst_row[ox] = acc as f32;
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "cuda")]
+        if s.engine().is_cuda() {
+            let bytes = crate::v1::engine::encode_f32_to_bytes(&res, out.dtype())?;
+            return s.upload_bytes_into(out, &bytes);
+        }
+
+        s.engine().write_tensor_f32_cpu(out, &res)
+    })
+    .map(|t| t.with_layout(Layout::Nchw))
+}
