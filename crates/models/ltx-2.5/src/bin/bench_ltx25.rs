@@ -14,15 +14,15 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::Parser;
-use strassen::kernels::{QuantLane, SmArch};
 use ltx_2_5::runner::Ltx25BenchConfig;
 use ltx_2_5::{LTX25_FPS, LTX25_GPU_TIERS_GIB, Ltx25LatentGrid, Ltx25Model, Result};
+use strassen::kernels::{QuantLane, SmArch};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "bench_ltx25",
     version,
-    about = "Zero-Python Rust LTX-2.5 22B audio-video DiT CUDA/cuBLASLt/varena benchmark & parity runner"
+    about = "Zero-Python Rust LTX-2.5 22B audio-video DiT strassen v1 benchmark & parity runner"
 )]
 struct Cli {
     /// Real `tensorfs` `.cozytensors` file or model folder to load transformer weights from.
@@ -95,19 +95,19 @@ struct Cli {
     #[arg(long, default_value_t = 42)]
     seed: u64,
 
-    /// Optional `varena` VMM VRAM cap in GiB (e.g. `6.0`, `8.0`, `24.0`).
+    /// Optional VMM VRAM cap in GiB (e.g. `6.0`, `8.0`, `24.0`).
     #[arg(long = "vram-gib")]
     vram_gib: Option<f64>,
 
-    /// Disable `varena` VMM streaming and allocate standalone `DeviceBuf`s.
-    #[arg(long = "no-varena")]
-    no_varena: bool,
+    /// Disable VMM block streaming.
+    #[arg(long = "no-vmm")]
+    no_vmm: bool,
 
-    /// Disable per-block `CUgraphExec` capture/replay (eager launch A/B mode).
+    /// Disable per-block CUDA Graph capture/replay (eager launch A/B mode).
     #[arg(long = "no-graphs")]
     no_graphs: bool,
 
-    /// Offline CPU mode: print verified `varena` block-group streaming plans for 6/8/24/32/141/180 GiB GPUs.
+    /// Offline CPU mode: print verified VMM block-group streaming plans for 6/8/24/32/141/180 GiB GPUs.
     #[arg(long = "plan-tiers")]
     plan_tiers: bool,
 
@@ -203,7 +203,7 @@ fn run(cli: Cli, process_init_ms: f64) -> Result<()> {
         i2v: cli.i2v,
         seed: cli.seed,
         vram_limit_bytes,
-        use_varena: !cli.no_varena,
+        use_vmm: !cli.no_vmm,
         use_graphs: !cli.no_graphs,
         dump_latent: cli.dump_latent,
         dump_audio_latent: cli.dump_audio_latent,
@@ -215,13 +215,12 @@ fn run(cli: Cli, process_init_ms: f64) -> Result<()> {
 
 #[cfg(feature = "cuda")]
 fn run_gpu(cfg: Ltx25BenchConfig, json: bool) -> Result<()> {
-    let mut runner = ltx_2_5::runner::gpu::Ltx25GpuRunner::build(&cfg)?;
-    let report = runner.run_benchmark(&cfg)?;
+    let report = ltx_2_5::runner::run_cuda_benchmark(&cfg)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "LTX-2.5 GPU Benchmark: {} (SM{}, {}x{}x{} @ {:.0} fps -> {}v + {}a + {}t tokens, {} steps, {} blocks, varena={}, graphs={}, i2v={})",
+            "LTX-2.5 GPU Benchmark: {} (SM{}, {}x{}x{} @ {:.0} fps -> {}v + {}a + {}t tokens, {} steps, {} blocks, vmm={}, graphs={}, i2v={})",
             report.variant,
             report.sm_code,
             report.width,
@@ -233,7 +232,7 @@ fn run_gpu(cfg: Ltx25BenchConfig, json: bool) -> Result<()> {
             report.text_tokens,
             report.steps,
             report.blocks,
-            report.use_varena,
+            report.use_vmm,
             report.use_graphs,
             report.i2v_per_frame,
         );

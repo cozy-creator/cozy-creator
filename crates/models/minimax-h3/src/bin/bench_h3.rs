@@ -1,11 +1,11 @@
-//! Real CUDA/cuBLASLt/`cozy_int8`/NCCL Ulysses SP/`varena` GPU benchmark & parity runner for
-//! MiniMax-H3 (`bench_h3`).
+//! Zero-Python Rust MiniMax-H3 joint audio-video DiT multi-GPU Ulysses runner & benchmark
+//! built cleanly on `strassen::v1` (`bench_h3`).
 //!
 //! Examples:
 //! - Offline VMM streaming & Ulysses plan (CPU-only, no GPU needed):
 //!   `bench_h3 --inspect-plan --duration 15 --gpus 7 --vram-gib 24 --lane nvfp4`
-//! - Synthetic 15s 1344x768 7× GPU Ulysses Sequence Parallelism benchmark:
-//!   `bench_h3 --synthetic --duration 15 --gpus 7 --lane auto --sidecar ./libstrassen_kernels_sm90.so --json`
+//! - Synthetic 15s 1344x768 chunked 6 GiB VRAM benchmark:
+//!   `bench_h3 --synthetic --duration 15 --vram-gib 6.0 --lane auto --sidecar ./libstrassen_kernels_sm89.so --json`
 //! - Real TensorFS checkpoint parity run against Python `packages/minimax-h3`:
 //!   `bench_h3 --store /path/to/minimax-h3 --load-inputs /tmp/h3_in --dump-latent /tmp/h3_out.f32 --sidecar ./libstrassen_kernels_sm89.so`
 
@@ -17,17 +17,17 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use strassen::kernels::QuantLane;
-use minimax_h3::runner::{H3BenchConfig, H3ExecutionLane, H3UlyssesTopology};
+use minimax_h3::runner::{H3BenchConfig, H3UlyssesTopology, parse_quant_policy};
 use minimax_h3::{
     H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, H3_TURBO_EVALUATIONS, H3SequenceGeometry, KeyframeAnchor,
     MinimaxH3Model, MinimaxH3Variant, frames_for_duration,
 };
+use strassen::kernels::QuantLane;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "bench_h3",
-    about = "Zero-Python Rust MiniMax-H3 joint audio-video DiT multi-GPU Ulysses runner & benchmark"
+    about = "Zero-Python Rust MiniMax-H3 joint audio-video DiT strassen v1 runner & benchmark"
 )]
 struct Cli {
     /// Path to a local TensorFS `cozytensors` MiniMax-H3 checkpoint directory.
@@ -53,6 +53,14 @@ struct Cli {
     /// Number of GPUs for Ulysses Sequence Parallelism (`1, 2, 4, 7, 8`, or any `P >= 1`).
     #[arg(long, default_value_t = 1)]
     gpus: usize,
+
+    /// Optional explicit Ulysses world size override (`--world-size`).
+    #[arg(long = "world-size")]
+    world_size: Option<usize>,
+
+    /// Local Ulysses rank ordinal (`0..world_size`, default `0`).
+    #[arg(long, default_value_t = 0)]
+    rank: usize,
 
     /// Video canvas width in pixels (multiple of 32; default 1344).
     #[arg(long, default_value_t = H3_DEFAULT_WIDTH)]
@@ -87,7 +95,7 @@ struct Cli {
     #[arg(long)]
     no_turbo: bool,
 
-    /// VRAM limit in GiB enforced via `varena::set_limit` (e.g. 6, 8, 24, 32, 141, 180).
+    /// VRAM limit in GiB (e.g. 6.0, 8.0, 24.0, 32.0, 141.0, 180.0).
     #[arg(long)]
     vram_gib: Option<f64>,
 
@@ -95,11 +103,11 @@ struct Cli {
     #[arg(long)]
     chunk_tokens: Option<usize>,
 
-    /// Disable `varena` VMM streaming and allocate weights in standalone `DeviceBuf`s.
-    #[arg(long)]
-    no_varena: bool,
+    /// Disable VMM block streaming.
+    #[arg(long = "no-vmm")]
+    no_vmm: bool,
 
-    /// Disable per-block `CUgraphExec` capture/replay (execute eagerly).
+    /// Disable per-block CUDA Graph capture/replay (execute eagerly).
     #[arg(long)]
     no_graphs: bool,
 
@@ -115,7 +123,7 @@ struct Cli {
     #[arg(long)]
     dump_latent: Option<PathBuf>,
 
-    /// Precision lane (`auto|bf16|int8` for GPU execution; `--inspect-plan` also accepts `fp8|nvfp4|w4a8`).
+    /// Precision lane (`auto|bf16|int8|fp8|nvfp4`).
     #[arg(long, default_value = "auto")]
     lane: String,
 
@@ -164,8 +172,9 @@ fn parse_inspect_lane(raw: &str) -> Result<QuantLane, String> {
 
 fn run(cli: Cli) -> Result<(), String> {
     let _ = cli.json;
-    if cli.gpus == 0 {
-        return Err("--gpus must be >= 1".into());
+    let world_size = cli.world_size.unwrap_or(cli.gpus);
+    if world_size == 0 {
+        return Err("--gpus / --world-size must be >= 1".into());
     }
     let variant = MinimaxH3Variant::parse(&cli.variant).map_err(|e| e.to_string())?;
     let keyframe_anchors = parse_keyframes(cli.keyframes.as_deref())?;
@@ -196,7 +205,7 @@ fn run(cli: Cli) -> Result<(), String> {
             _ => MinimaxH3Model::fl2va(),
         };
         let ulysses =
-            H3UlyssesTopology::build(cli.gpus, &geom, &model.config).map_err(|e| e.to_string())?;
+            H3UlyssesTopology::build(world_size, &geom, &model.config).map_err(|e| e.to_string())?;
         let budget = vram_limit_bytes.unwrap_or(24 * (1u64 << 30));
         let eff_chunk = cli
             .chunk_tokens
@@ -205,7 +214,7 @@ fn run(cli: Cli) -> Result<(), String> {
         let payload = serde_json::json!({
             "model": model.variant_name(),
             "component": model.component_name(),
-            "gpus": cli.gpus,
+            "gpus": world_size,
             "head_shards": ulysses.plan.head_counts(),
             "seq_shards": ulysses.plan.seq_counts(),
             "p2p_total_bytes_per_step": ulysses.plan.total_attention_p2p_bytes(2) * model.config.num_layers,
@@ -222,7 +231,7 @@ fn run(cli: Cli) -> Result<(), String> {
         return Ok(());
     }
 
-    let lane = H3ExecutionLane::parse(&cli.lane).map_err(|e| e.to_string())?;
+    let quant_policy = parse_quant_policy(&cli.lane).map_err(|e| e.to_string())?;
     let config = H3BenchConfig {
         variant,
         store_path: cli.store,
@@ -230,7 +239,9 @@ fn run(cli: Cli) -> Result<(), String> {
         sidecar_path: cli.sidecar,
         device: cli.device,
         gpus: cli.gpus,
-        lane,
+        world_size: cli.world_size,
+        rank: cli.rank,
+        quant_policy,
         width: cli.width,
         height: cli.height,
         num_frames,
@@ -241,7 +252,7 @@ fn run(cli: Cli) -> Result<(), String> {
         seed: cli.seed,
         vram_limit_bytes,
         chunk_tokens: cli.chunk_tokens,
-        use_varena: !cli.no_varena,
+        use_vmm: !cli.no_vmm,
         use_graphs: !cli.no_graphs,
         load_inputs: cli.load_inputs,
         dump_latent: cli.dump_latent,
@@ -252,9 +263,7 @@ fn run(cli: Cli) -> Result<(), String> {
 
 #[cfg(feature = "cuda")]
 fn run_gpu(config: H3BenchConfig) -> Result<(), String> {
-    use minimax_h3::runner::gpu::run_h3_benchmark;
-
-    let report = run_h3_benchmark(&config).map_err(|e| e.to_string())?;
+    let report = minimax_h3::runner::run_cuda_benchmark(&config, None).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     println!("{json}");
     Ok(())
