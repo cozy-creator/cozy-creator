@@ -46,7 +46,9 @@ pub enum LinearPrologue<'a> {
     SwiGlu {
         gate_first: bool,
     },
-    /// Gated SiTU (`(4 * tanh(g/4) * sig(g)) * (25 * tanh(u/25))`) over packed `[..., 2 * K]`.
+    /// Gated SiTU (`(4 * tanh(g/4) * sig(g)) * (25 * tanh(u/25))`) over packed `[..., 2 * K]`
+    /// laid out as `[up | gate]` (`up = x[..., :K]`, `gate = x[..., K:]`), matching
+    /// `CozyInt8Prologue::ACT_SITU`.
     SiTU,
     GeluTanh,
     Silu,
@@ -554,7 +556,7 @@ fn apply_prologue_tensor(
             Ok(normed)
         }
         LinearPrologue::SwiGlu { gate_first } => swiglu(ctx, x, gate_first),
-        LinearPrologue::SiTU => situ(ctx, x, true),
+        LinearPrologue::SiTU => situ(ctx, x, false),
         LinearPrologue::GeluTanh => gelu_tanh(ctx, x),
         LinearPrologue::Silu => silu(ctx, x),
     }

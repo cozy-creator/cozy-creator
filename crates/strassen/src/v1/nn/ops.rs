@@ -2066,6 +2066,9 @@ pub fn pad_1d_replicate(
         .ok_or_else(|| Error::Config("nn::pad_1d_replicate output length overflow".into()))?;
     let x_c = contiguous(ctx, x)?;
     let out = ctx.alloc([b, c, l_out], x_c.dtype())?;
+    if out.numel() == 0 {
+        return Ok(out);
+    }
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -2076,15 +2079,20 @@ pub fn pad_1d_replicate(
                 x_c.dtype()
             )));
         }
+        let to_i32 = |v: usize, label: &str| -> Result<i32> {
+            i32::try_from(v).map_err(|_| {
+                Error::Config(format!("CUDA nn::pad_1d_replicate {label}={v} exceeds i32::MAX"))
+            })
+        };
         let cuda = ctx.engine().cuda_inner()?;
         cuda.ops().pad_1d_replicate(
             cuda.resolve_va(&x_c)?,
             cuda.resolve_va(&out)?,
-            b as i32,
-            c as i32,
-            l_in as i32,
-            pad_left as i32,
-            pad_right as i32,
+            to_i32(b, "batch")?,
+            to_i32(c, "channels")?,
+            to_i32(l_in, "l_in")?,
+            to_i32(pad_left, "pad_left")?,
+            to_i32(pad_right, "pad_right")?,
             eb as i32,
             cuda.compute_stream(),
         )?;
@@ -2145,6 +2153,9 @@ pub fn kaiser_sinc_resample1d(
     let x_c = contiguous(ctx, x)?;
     let f_c = contiguous(ctx, filter)?;
     let out = ctx.alloc([b, c, l_out], x_c.dtype())?;
+    if out.numel() == 0 {
+        return Ok(out);
+    }
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -2155,16 +2166,23 @@ pub fn kaiser_sinc_resample1d(
                 f_c.dtype()
             )));
         }
+        let to_i32 = |v: usize, label: &str| -> Result<i32> {
+            i32::try_from(v).map_err(|_| {
+                Error::Config(format!(
+                    "CUDA nn::kaiser_sinc_resample1d {label}={v} exceeds i32::MAX"
+                ))
+            })
+        };
         let cuda = ctx.engine().cuda_inner()?;
         cuda.ops().kaiser_sinc_resample1d_f32(
             cuda.resolve_va(&x_c)?,
             cuda.resolve_va(&f_c)?,
             cuda.resolve_va(&out)?,
-            b as i32,
-            c as i32,
-            l_in as i32,
-            filter_len as i32,
-            ratio as i32,
+            to_i32(b, "batch")?,
+            to_i32(c, "channels")?,
+            to_i32(l_in, "l_in")?,
+            to_i32(filter_len, "filter_len")?,
+            to_i32(ratio, "ratio")?,
             upsample,
             cuda.compute_stream(),
         )?;

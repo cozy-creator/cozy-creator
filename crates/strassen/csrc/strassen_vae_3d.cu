@@ -318,8 +318,8 @@ __global__ void vit_rope_nd_kernel(
 
 template <typename SrcT, typename DstT>
 __global__ void cast_dtype_kernel(
-    const SrcT* __restrict__ src,
-    DstT* __restrict__ dst,
+    const SrcT* src,
+    DstT* dst,
     int64_t count) {
     const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;

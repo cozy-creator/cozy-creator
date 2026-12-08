@@ -1702,9 +1702,9 @@ __global__ void situ_bf16_kernel(
 }
 
 __global__ void sigmoid_mul_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ gate,
-    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* gate,
+    __nv_bfloat16* out,
     int64_t count) {
     const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -2581,7 +2581,7 @@ STRASSEN_EXPORT int strassen_situ_bf16(
     int64_t out_row_stride,
     int gate_first,
     cudaStream_t stream) {
-    if (rows < 0 || inner_dim <= 0) {
+    if (rows < 0 || inner_dim <= 0 || in_row_stride < 0 || out_row_stride < 0) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     if (rows == 0) {
@@ -2591,8 +2591,8 @@ STRASSEN_EXPORT int strassen_situ_bf16(
         return static_cast<int>(cudaErrorInvalidValue);
     }
     const int64_t eff_in_stride =
-        in_row_stride > 0 ? in_row_stride : (up != nullptr ? inner_dim : 2LL * inner_dim);
-    const int64_t eff_out_stride = out_row_stride > 0 ? out_row_stride : inner_dim;
+        in_row_stride == 0 ? (up != nullptr ? inner_dim : 2LL * inner_dim) : in_row_stride;
+    const int64_t eff_out_stride = out_row_stride == 0 ? inner_dim : out_row_stride;
     const int64_t total = rows * static_cast<int64_t>(inner_dim);
     constexpr int kThreads = 256;
     const unsigned int blocks = strassen::grid_1d_ew(total, kThreads);

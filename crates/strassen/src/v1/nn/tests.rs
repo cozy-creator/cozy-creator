@@ -2144,18 +2144,19 @@ fn xs238_situ_sigmoid_mul_and_linear_prologue_situ() {
         .collect();
     assert_close(&ctx.to_host_f32(&sm).unwrap(), &exp_sm, 1e-6, "sigmoid_mul");
 
-    // Linear::forward_with_prologue(..., LinearPrologue::SiTU)
+    // Linear::forward_with_prologue(..., LinearPrologue::SiTU) expects `[up | gate]` (`gate_first = false`),
+    // matching `CozyInt8Prologue::ACT_SITU`.
     let mut map = BTreeMap::new();
-    // Identity [2, 2] linear weight so output == situ(x, true)
+    // Identity [2, 2] linear weight so output == situ(x, false)
     map.insert(
         "proj.weight".to_owned(),
         encode_f32_to_bytes(&[1.0, 0.0, 0.0, 1.0], DType::Bf16).unwrap(),
     );
     let loader = WeightLoader::from_host_bytes_map(map, 0);
     let lin = loader.linear("proj", 2, 2).unwrap();
-    let x_gf_bf16 = xs238_from_bf16(&ctx, &packed_gf, [2, 4]);
+    let x_uf_bf16 = xs238_from_bf16(&ctx, &packed_uf, [2, 4]);
     let lin_out = lin
-        .forward_with_prologue(&ctx, &x_gf_bf16, nn::LinearPrologue::SiTU)
+        .forward_with_prologue(&ctx, &x_uf_bf16, nn::LinearPrologue::SiTU)
         .unwrap();
     assert_eq!(lin_out.shape(), &[2, 2]);
     let expected_bf16: Vec<f32> = expected
@@ -2166,7 +2167,7 @@ fn xs238_situ_sigmoid_mul_and_linear_prologue_situ() {
         &ctx.to_host_f32(&lin_out).unwrap(),
         &expected_bf16,
         0.0,
-        "LinearPrologue::SiTU exact BF16",
+        "LinearPrologue::SiTU exact BF16 ([up | gate])",
     );
 }
 
@@ -2300,6 +2301,15 @@ fn xs238_pad_1d_replicate_and_kaiser_sinc_resample1d() {
         1e-5,
         "kaiser_sinc downsample DC",
     );
+
+    // Zero-batch / zero-channel early-return parity
+    let empty_1d = ctx.alloc([0, 2, 4], DType::F32).unwrap();
+    let empty_pad = nn::pad_1d_replicate(&ctx, &empty_1d, 2, 2).unwrap();
+    assert_eq!(empty_pad.shape(), &[0, 2, 8]);
+    let empty_up = nn::kaiser_sinc_resample1d(&ctx, &empty_1d, &f_t, 2, true).unwrap();
+    assert_eq!(empty_up.shape(), &[0, 2, 8]);
+    let empty_dn = nn::kaiser_sinc_resample1d(&ctx, &empty_1d, &f_t, 2, false).unwrap();
+    assert_eq!(empty_dn.shape(), &[0, 2, 2]);
 }
 
 #[test]

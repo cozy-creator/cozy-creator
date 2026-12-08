@@ -231,8 +231,8 @@ __global__ void conv_transpose1d_f32_kernel(
 // ============================================================================
 
 __global__ void add_f32_inplace_kernel(
-    float* __restrict__ x,
-    const float* __restrict__ y,
+    float* x,
+    const float* y,
     int64_t count) {
     const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;

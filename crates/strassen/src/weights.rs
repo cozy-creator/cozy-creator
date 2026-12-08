@@ -1160,6 +1160,23 @@ pub mod varena_bind {
             vec_opt.as_mut().expect("pageable fallback buffer").as_mut_slice()
         };
 
+        fill_host_map_region_bytes(layout, dst, host_tensors, fallback_seed)?;
+
+        if let Some(p) = pinned_opt {
+            Ok(PackedHostRegion::Pinned(Arc::new(p)))
+        } else {
+            Ok(PackedHostRegion::Pageable(Arc::new(
+                vec_opt.expect("pageable fallback"),
+            )))
+        }
+    }
+
+    pub(super) fn fill_host_map_region_bytes(
+        layout: &BlockRegionLayout,
+        dst: &mut [u8],
+        host_tensors: &BTreeMap<String, Arc<Vec<u8>>>,
+        fallback_seed: Option<u64>,
+    ) -> Result<()> {
         for tensor in &layout.tensors {
             let off = primary_part_offset(tensor)?;
             let expected_len = usize::try_from(tensor.logical_bytes).map_err(|_| {
@@ -1191,7 +1208,11 @@ pub mod varena_bind {
                 }
                 dst[off..end].copy_from_slice(bytes);
             } else if let Some(seed) = fallback_seed {
-                if tensor.logical_shape.len() == 1 {
+                let is_one_byte_dtype = tensor.logical_dtype.eq_ignore_ascii_case("i8")
+                    || tensor.logical_dtype.eq_ignore_ascii_case("u8")
+                    || tensor.logical_dtype.eq_ignore_ascii_case("fp8_e4m3")
+                    || tensor.logical_dtype.eq_ignore_ascii_case("fp8_e5m2");
+                if tensor.logical_shape.len() == 1 && !is_one_byte_dtype {
                     let elems = tensor.logical_shape[0] as usize;
                     let fill = if tensor.logical_dtype.eq_ignore_ascii_case("f32") {
                         f32_constant_bytes(1.0, elems)
@@ -1200,7 +1221,12 @@ pub mod varena_bind {
                     };
                     if fill.len() == expected_len {
                         dst[off..end].copy_from_slice(&fill);
+                        continue;
                     }
+                }
+                if is_one_byte_dtype || !expected_len.is_multiple_of(2) {
+                    let tile = build_synthetic_i8_tile(seed, expected_len);
+                    dst[off..end].copy_from_slice(&tile[..expected_len]);
                 } else {
                     let tile = build_synthetic_bf16_tile(seed, expected_len);
                     dst[off..end].copy_from_slice(&tile[..expected_len]);
@@ -1212,14 +1238,7 @@ pub mod varena_bind {
                 )));
             }
         }
-
-        if let Some(p) = pinned_opt {
-            Ok(PackedHostRegion::Pinned(Arc::new(p)))
-        } else {
-            Ok(PackedHostRegion::Pageable(Arc::new(
-                vec_opt.expect("pageable fallback"),
-            )))
-        }
+        Ok(())
     }
 
     type SyntheticPinnedPlan = (Arc<PinnedHostBuf>, Vec<(usize, Arc<PinnedHostBuf>)>);
@@ -1908,5 +1927,76 @@ mod tests {
         let err = convert_packed_tensor_bytes("decoded_bf16", "F32", f32_raw, 8, "w.mismatch")
             .unwrap_err();
         assert!(err.to_string().contains("planned part length"), "unexpected error: {err}");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn host_map_region_fill_handles_odd_length_2d_synthetic_fallback() {
+        use std::sync::Arc;
+
+        // Regression test: odd-length 2D tensor (`[3, 3]` u8 -> 9 bytes) with synthetic fallback
+        // must never panic by slicing an even-length BF16 tile (which previously yielded 8 bytes).
+        let layout = BlockRegionLayout {
+            name: "odd_test".into(),
+            kind: BlockGroupKind::PinnedShared,
+            aligned_bytes: 512,
+            raw_stored_bytes: 17,
+            logical_bytes: 17,
+            dominant_lane: QuantLane::Bf16,
+            tensors: vec![
+                BoundTensor {
+                    key: "explicit.f32".into(),
+                    logical_dtype: "f32".into(),
+                    logical_shape: vec![2],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: 8,
+                    logical_bytes: 8,
+                    parts: vec![BoundPart {
+                        role: String::new(),
+                        dtype: "f32".into(),
+                        shape: vec![2],
+                        region_offset: 0,
+                        length: 8,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    }],
+                },
+                BoundTensor {
+                    key: "missing.u8_2d".into(),
+                    logical_dtype: "u8".into(),
+                    logical_shape: vec![3, 3],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: 9,
+                    logical_bytes: 9,
+                    parts: vec![BoundPart {
+                        role: String::new(),
+                        dtype: "u8".into(),
+                        shape: vec![3, 3],
+                        region_offset: 256,
+                        length: 9,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    }],
+                },
+            ],
+        };
+
+        let mut host = BTreeMap::new();
+        let explicit_bytes: Vec<u8> = [1.5f32, -2.25f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        host.insert("explicit.f32".to_owned(), Arc::new(explicit_bytes.clone()));
+
+        let mut dst = vec![0u8; 512];
+        varena_bind::fill_host_map_region_bytes(&layout, &mut dst, &host, Some(42)).unwrap();
+        assert_eq!(&dst[0..8], explicit_bytes.as_slice());
+        assert!(dst[256..265].iter().any(|&b| b != 0));
+
+        // Without fallback_seed (strict mode), missing tensor fails loudly.
+        let mut strict_dst = vec![0u8; 512];
+        assert!(
+            varena_bind::fill_host_map_region_bytes(&layout, &mut strict_dst, &host, None).is_err()
+        );
     }
 }

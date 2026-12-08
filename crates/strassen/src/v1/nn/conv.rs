@@ -924,6 +924,30 @@ impl Conv3d {
                 Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
                 None => None,
             };
+            let to_i32 = |v: usize, label: &str| -> Result<i32> {
+                i32::try_from(v).map_err(|_| {
+                    Error::Config(format!(
+                        "CUDA dense Conv3d {:?} {label}={v} exceeds i32::MAX",
+                        self.weight.key
+                    ))
+                })
+            };
+            let n_i = to_i32(n, "n")?;
+            let c_in_i = to_i32(c_in, "c_in")?;
+            let t_in_i = to_i32(t_in, "t_in")?;
+            let h_in_i = to_i32(h_in, "h_in")?;
+            let w_in_i = to_i32(w_in, "w_in")?;
+            let c_out_i = to_i32(c_out, "c_out")?;
+            let kt_i = to_i32(cfg.kernel.0, "kt")?;
+            let kh_i = to_i32(cfg.kernel.1, "kh")?;
+            let kw_i = to_i32(cfg.kernel.2, "kw")?;
+            let st_i = to_i32(cfg.stride.0, "stride_t")?;
+            let sh_i = to_i32(cfg.stride.1, "stride_h")?;
+            let sw_i = to_i32(cfg.stride.2, "stride_w")?;
+            let ptl_i = to_i32(pt_l, "pad_t_left")?;
+            let ptr_i = to_i32(pt_r, "pad_t_right")?;
+            let ph_i = to_i32(ph, "pad_h")?;
+            let pw_i = to_i32(pw, "pad_w")?;
             match x_c.dtype() {
                 DType::F32 => {
                     if self.weight.dtype != DType::F32 {
@@ -945,22 +969,22 @@ impl Conv3d {
                         w_va,
                         bias_va,
                         out_va,
-                        n as i32,
-                        c_in as i32,
-                        t_in as i32,
-                        h_in as i32,
-                        w_in as i32,
-                        c_out as i32,
-                        cfg.kernel.0 as i32,
-                        cfg.kernel.1 as i32,
-                        cfg.kernel.2 as i32,
-                        cfg.stride.0 as i32,
-                        cfg.stride.1 as i32,
-                        cfg.stride.2 as i32,
-                        pt_l as i32,
-                        pt_r as i32,
-                        ph as i32,
-                        pw as i32,
+                        n_i,
+                        c_in_i,
+                        t_in_i,
+                        h_in_i,
+                        w_in_i,
+                        c_out_i,
+                        kt_i,
+                        kh_i,
+                        kw_i,
+                        st_i,
+                        sh_i,
+                        sw_i,
+                        ptl_i,
+                        ptr_i,
+                        ph_i,
+                        pw_i,
                         cuda.compute_stream(),
                     )?;
                     return Ok(out);
@@ -985,22 +1009,22 @@ impl Conv3d {
                         w_va,
                         bias_va,
                         out_va,
-                        n as i32,
-                        c_in as i32,
-                        t_in as i32,
-                        h_in as i32,
-                        w_in as i32,
-                        c_out as i32,
-                        cfg.kernel.0 as i32,
-                        cfg.kernel.1 as i32,
-                        cfg.kernel.2 as i32,
-                        cfg.stride.0 as i32,
-                        cfg.stride.1 as i32,
-                        cfg.stride.2 as i32,
-                        pt_l as i32,
-                        pt_r as i32,
-                        ph as i32,
-                        pw as i32,
+                        n_i,
+                        c_in_i,
+                        t_in_i,
+                        h_in_i,
+                        w_in_i,
+                        c_out_i,
+                        kt_i,
+                        kh_i,
+                        kw_i,
+                        st_i,
+                        sh_i,
+                        sw_i,
+                        ptl_i,
+                        ptr_i,
+                        ph_i,
+                        pw_i,
                         cuda.compute_stream(),
                     )?;
                     return Ok(out);
