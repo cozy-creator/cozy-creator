@@ -29,20 +29,17 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-#[cfg(feature = "cuda")]
-mod chunked;
-#[cfg(feature = "cuda")]
-pub mod ptx_ops;
 pub mod runner;
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use strassen::graph::BlockGraphSpec;
+use strassen::kernels::{BlockKernelOp, QuantLane};
 use strassen::models::{
     BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
 };
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use serde::{Deserialize, Serialize};
+use strassen::v1::weights::{WeightLoader, WeightManifest};
 use tensorfs::format::Component;
 
 /// Fixed frame rate of MiniMax-H3 (24 fps).
@@ -1312,10 +1309,10 @@ pub fn h3_block_attention_requires_exact(block_index: usize) -> bool {
 }
 
 // ============================================================================
-// Block Plan & `varena` Double-Buffered VMM Streaming Decomposition
+// Block Plan & Double-Buffered VMM Streaming Decomposition
 // ============================================================================
 
-/// Logical block group category for MiniMax-H3 `varena` VMM residency.
+/// Logical block group category for MiniMax-H3 VMM residency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum H3BlockGroupKind {
@@ -1323,11 +1320,11 @@ pub enum H3BlockGroupKind {
     PinnedShared,
     /// One text token refiner block (`token_refiner.refiner_blocks.{0,1}` — runs once per request).
     RefinerBlock,
-    /// One main DiT block (`transformer_blocks.{0..49}` — streamed via double-buffered `varena` VMM).
+    /// One main DiT block (`transformer_blocks.{0..49}` — streamed via double-buffered VMM).
     StreamedBlock,
 }
 
-/// Logical grouping of MiniMax-H3 tensors into a `varena` `Region`.
+/// Logical grouping of MiniMax-H3 tensors into a streamed residency group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct H3BlockGroup {
     pub name: String,
@@ -1347,7 +1344,7 @@ pub struct BlockPlan {
     pub ops: Vec<BlockKernelOp>,
 }
 
-/// Full double-buffered `varena` VMM streaming plan for a target GPU VRAM budget
+/// Full double-buffered VMM streaming plan for a target GPU VRAM budget
 /// (6 GiB, 8 GiB RTX 3070, 24 GiB 4090, 32 GiB 5090, 141 GiB H200, 180 GiB B200).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VmmStreamingPlan {
@@ -1442,345 +1439,94 @@ impl MinimaxH3Model {
         &["MiniMaxH3Transformer3DModel"]
     }
 
-    /// The 18 pinned non-block tensors (input/output heads, `time_embedder`, `token_refiner.final_norm`, `norm_out`).
+    /// Build the authoritative [`WeightManifest`] via `WeightLoader::manifest()` dry-run
+    /// (single source of truth shared between manifest validation and live CPU/CUDA loading).
+    pub fn manifest(&self) -> WeightManifest {
+        let loader = WeightLoader::manifest();
+        let _ = crate::runner::MinimaxH3Weights::load(&self.config, &loader)
+            .expect("MinimaxH3Weights manifest dry-run must succeed");
+        loader.finish_manifest()
+    }
+
+    /// All 638 canonical transformer tensors derived directly from [`Self::manifest`].
+    pub fn expected_tensors(&self) -> Vec<ExpectedTensor> {
+        self.manifest().to_expected_tensors()
+    }
+
+    /// The 18 pinned non-block tensors (derived from [`Self::manifest`]).
     pub fn pinned_expected(&self) -> Vec<ExpectedTensor> {
-        let h = self.config.hidden_size;
-        let v_dim = self.config.video_patch_dim();
-        let a_dim = self.config.audio_in_channels;
-        let t_dim = self.config.text_dim;
-        let f_dim = self.config.freq_dim;
-        let th_dim = self.config.time_embed_hidden_dim;
-        let te_dim = self.config.time_embed_dim;
-
-        let mut out = vec![
-            ExpectedTensor {
-                key: "audio_proj_in.bias".into(),
-                shape: vec![h],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "audio_proj_in.weight".into(),
-                shape: vec![h, a_dim],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "audio_proj_out.bias".into(),
-                shape: vec![a_dim],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "audio_proj_out.weight".into(),
-                shape: vec![a_dim, h],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "context_embedder.bias".into(),
-                shape: vec![h],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "context_embedder.weight".into(),
-                shape: vec![h, t_dim],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "norm_out.norm.weight".into(),
-                shape: vec![h],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "proj_in.bias".into(),
-                shape: vec![h],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "proj_in.weight".into(),
-                shape: vec![h, v_dim],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "proj_out.bias".into(),
-                shape: vec![v_dim],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "proj_out.weight".into(),
-                shape: vec![v_dim, h],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: "token_refiner.final_norm.weight".into(),
-                shape: vec![h],
-                quantizable: false,
-                optional: false,
-            },
-        ];
-
-        if self.config.modulation == MinimaxH3Modulation::Full {
-            out.extend([
-                ExpectedTensor {
-                    key: "norm_out.linear.bias".into(),
-                    shape: vec![2 * h],
-                    quantizable: false,
-                    optional: false,
-                },
-                ExpectedTensor {
-                    key: "norm_out.linear.weight".into(),
-                    shape: vec![2 * h, te_dim],
-                    quantizable: false,
-                    optional: false,
-                },
-                ExpectedTensor {
-                    key: "time_embedder.linear_1.bias".into(),
-                    shape: vec![th_dim],
-                    quantizable: false,
-                    optional: false,
-                },
-                ExpectedTensor {
-                    key: "time_embedder.linear_1.weight".into(),
-                    shape: vec![th_dim, f_dim],
-                    quantizable: false,
-                    optional: false,
-                },
-                ExpectedTensor {
-                    key: "time_embedder.linear_2.bias".into(),
-                    shape: vec![te_dim],
-                    quantizable: false,
-                    optional: false,
-                },
-                ExpectedTensor {
-                    key: "time_embedder.linear_2.weight".into(),
-                    shape: vec![te_dim, th_dim],
-                    quantizable: false,
-                    optional: false,
-                },
-            ]);
-        }
-
-        out
+        self.expected_tensors()
+            .into_iter()
+            .filter(|t| {
+                !t.key.starts_with("token_refiner.refiner_blocks.")
+                    && !t.key.starts_with("transformer_blocks.")
+            })
+            .collect()
     }
 
     /// The 10 tensors in one text token refiner block (`token_refiner.refiner_blocks.{idx}`).
     pub fn refiner_block_expected(&self, idx: usize) -> Vec<ExpectedTensor> {
-        let h = self.config.hidden_size;
-        let inner = self.config.attn_inner_dim();
-        let hd = self.config.attention_head_dim;
-        let ff = self.config.ffn_dim;
-        let p = format!("token_refiner.refiner_blocks.{idx}");
-        vec![
-            ExpectedTensor {
-                key: format!("{p}.attn.norm_k.weight"),
-                shape: vec![hd],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.norm_q.weight"),
-                shape: vec![hd],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.to_k.weight"),
-                shape: vec![inner, h],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.to_out.0.weight"),
-                shape: vec![h, inner],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.to_q.weight"),
-                shape: vec![inner, h],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.to_v.weight"),
-                shape: vec![inner, h],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.ff.net.0.proj.weight"),
-                shape: vec![2 * ff, h],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.ff.net.2.weight"),
-                shape: vec![h, ff],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.norm1.weight"),
-                shape: vec![h],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.norm2.weight"),
-                shape: vec![h],
-                quantizable: false,
-                optional: false,
-            },
-        ]
+        let prefix = format!("token_refiner.refiner_blocks.{idx}.");
+        self.expected_tensors()
+            .into_iter()
+            .filter(|t| t.key.starts_with(&prefix))
+            .collect()
     }
 
     /// The 12 tensors in one main DiT block (`transformer_blocks.{idx}`).
     pub fn transformer_block_expected(&self, idx: usize) -> Vec<ExpectedTensor> {
-        let h = self.config.hidden_size;
-        let inner = self.config.attn_inner_dim();
-        let hd = self.config.attention_head_dim;
-        let ff = self.config.ffn_dim;
-        let te_dim = self.config.time_embed_dim;
-        let adaln_out = self.config.adaln_out_dim();
-        let p = format!("transformer_blocks.{idx}");
-
-        let mut out = vec![
-            ExpectedTensor {
-                key: format!("{p}.attn.norm_k.weight"),
-                shape: vec![hd],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.norm_q.weight"),
-                shape: vec![hd],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.to_k.weight"),
-                shape: vec![inner, h],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.to_out.0.weight"),
-                shape: vec![h, inner],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.to_q.weight"),
-                shape: vec![inner, h],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.attn.to_v.weight"),
-                shape: vec![inner, h],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.ff.net.0.proj.weight"),
-                shape: vec![2 * ff, h],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.ff.net.2.weight"),
-                shape: vec![h, ff],
-                quantizable: true,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.norm1.weight"),
-                shape: vec![h],
-                quantizable: false,
-                optional: false,
-            },
-            ExpectedTensor {
-                key: format!("{p}.norm2.weight"),
-                shape: vec![h],
-                quantizable: false,
-                optional: false,
-            },
-        ];
-
-        if self.config.modulation == MinimaxH3Modulation::Full {
-            out.push(ExpectedTensor {
-                key: format!("{p}.adaln_proj.linear.bias"),
-                shape: vec![adaln_out],
-                quantizable: false,
-                optional: false,
-            });
-            out.push(ExpectedTensor {
-                key: format!("{p}.adaln_proj.linear.weight"),
-                shape: vec![adaln_out, te_dim],
-                quantizable: false,
-                optional: false,
-            });
-        }
-
-        out
+        let prefix = format!("transformer_blocks.{idx}.");
+        self.expected_tensors()
+            .into_iter()
+            .filter(|t| t.key.starts_with(&prefix))
+            .collect()
     }
 
-    /// All 638 canonical transformer tensors (18 pinned + 2×10 refiner + 50×12 main blocks).
-    pub fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-        let mut all = self.pinned_expected();
-        for i in 0..self.config.num_refiner_layers {
-            all.extend(self.refiner_block_expected(i));
-        }
-        for i in 0..self.config.num_layers {
-            all.extend(self.transformer_block_expected(i));
-        }
-        all
-    }
-
-    /// Detailed `varena` block-group decomposition separating `PinnedShared`, `RefinerBlock`,
-    /// and `StreamedBlock` regions.
+    /// Detailed VMM block-group decomposition separating `PinnedShared`, `RefinerBlock`,
+    /// and `StreamedBlock` regions (derived from [`Self::manifest`]).
     pub fn h3_block_groups(&self) -> Vec<H3BlockGroup> {
+        let manifest = self.manifest();
+        let mut pinned_keys = Vec::new();
+        let mut refiner_keys: Vec<Vec<String>> = vec![Vec::new(); self.config.num_refiner_layers];
+        let mut streamed = Vec::with_capacity(self.config.num_layers);
+
+        for g in manifest.groups {
+            if g.kind == BlockGroupKind::PinnedShared {
+                for key in g.weights {
+                    if let Some(rest) = key.strip_prefix("token_refiner.refiner_blocks.")
+                        && let Some((idx_s, _)) = rest.split_once('.')
+                        && let Ok(idx) = idx_s.parse::<usize>()
+                        && idx < refiner_keys.len()
+                    {
+                        refiner_keys[idx].push(key);
+                    } else {
+                        pinned_keys.push(key);
+                    }
+                }
+            } else {
+                streamed.push(H3BlockGroup {
+                    name: g.name,
+                    kind: H3BlockGroupKind::StreamedBlock,
+                    tensor_keys: g.weights,
+                });
+            }
+        }
+
         let mut groups =
             Vec::with_capacity(1 + self.config.num_refiner_layers + self.config.num_layers);
         groups.push(H3BlockGroup {
             name: "pinned_shared".into(),
             kind: H3BlockGroupKind::PinnedShared,
-            tensor_keys: self
-                .pinned_expected()
-                .into_iter()
-                .map(|t| t.key)
-                .collect(),
+            tensor_keys: pinned_keys,
         });
-        for i in 0..self.config.num_refiner_layers {
+        for (i, keys) in refiner_keys.into_iter().enumerate() {
             groups.push(H3BlockGroup {
                 name: format!("token_refiner.refiner_blocks.{i}"),
                 kind: H3BlockGroupKind::RefinerBlock,
-                tensor_keys: self
-                    .refiner_block_expected(i)
-                    .into_iter()
-                    .map(|t| t.key)
-                    .collect(),
+                tensor_keys: keys,
             });
         }
-        for i in 0..self.config.num_layers {
-            groups.push(H3BlockGroup {
-                name: format!("transformer_blocks.{i}"),
-                kind: H3BlockGroupKind::StreamedBlock,
-                tensor_keys: self
-                    .transformer_block_expected(i)
-                    .into_iter()
-                    .map(|t| t.key)
-                    .collect(),
-            });
-        }
+        groups.extend(streamed);
         groups
     }
 
@@ -1950,7 +1696,7 @@ impl MinimaxH3Model {
         }
     }
 
-    /// Plan double-buffered `varena` VMM streaming across consumer (6/8 GiB RTX 3070, 24 GiB 4090,
+    /// Plan double-buffered VMM streaming across consumer (6/8 GiB RTX 3070, 24 GiB 4090,
     /// 32 GiB 5090) and datacenter (141 GiB H200, 180 GiB B200) VRAM budgets.
     pub fn plan_vmm_streaming(
         &self,
@@ -2030,8 +1776,7 @@ impl MinimaxH3Model {
     }
 }
 
-/// Implement `strassen`'s [`DitArchitecture`] trait so `CheckpointResolver::resolve`,
-/// `CheckpointResolver::synthetic_bf16`, and `BoundBlockRegion` work directly on `MinimaxH3Model`.
+/// Implement `strassen`'s [`DitArchitecture`] trait cleanly via [`MinimaxH3Model::manifest`].
 impl DitArchitecture for MinimaxH3Model {
     fn family(&self) -> ModelFamily {
         ModelFamily::MinimaxH3
@@ -2054,34 +1799,7 @@ impl DitArchitecture for MinimaxH3Model {
     }
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
-        // Pack pinned + 2 text refiner blocks into the pinned region (refiner runs once per
-        // request on text tokens only), and stream all 50 main DiT blocks individually via varena.
-        let mut pinned_keys: Vec<String> = self
-            .pinned_expected()
-            .into_iter()
-            .map(|t| t.key)
-            .collect();
-        for i in 0..self.config.num_refiner_layers {
-            pinned_keys.extend(self.refiner_block_expected(i).into_iter().map(|t| t.key));
-        }
-        let mut groups = Vec::with_capacity(1 + self.config.num_layers);
-        groups.push(BlockGroupSpec {
-            name: "pinned_shared".into(),
-            kind: BlockGroupKind::PinnedShared,
-            tensor_keys: pinned_keys,
-        });
-        for i in 0..self.config.num_layers {
-            groups.push(BlockGroupSpec {
-                name: format!("transformer_blocks.{i}"),
-                kind: BlockGroupKind::StreamedBlock,
-                tensor_keys: self
-                    .transformer_block_expected(i)
-                    .into_iter()
-                    .map(|t| t.key)
-                    .collect(),
-            });
-        }
-        groups
+        self.manifest().to_block_group_specs()
     }
 
     fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {

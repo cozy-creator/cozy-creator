@@ -1,13 +1,4 @@
-//! `bench-qwen2`: Zero-Python Rust Qwen-Image 2.1 1 MP & 4 MP (`2048×2048`) CUDA/cuBLASLt/`varena`
-//! GPU benchmark & parity runner (`crates/models/qwen-image-2`).
-//!
-//! Examples:
-//! - Offline VMM plan matrix (6/8/24/32/141/180 GiB):
-//!   `bench-qwen2 --inspect-plan --width 2048 --height 2048 --json`
-//! - Real GPU synthetic 4 MP 6 GiB (`qwen4mp-6g`) VMM streaming benchmark:
-//!   `bench-qwen2 --synthetic --width 2048 --height 2048 --steps 4 --turbo --vram-gib 6.0 --json`
-//! - Real TensorFS checkpoint parity test against Python `packages/qwen-image-2`:
-//!   `bench-qwen2 --store /path/to/qwen-image-2.1 --width 1024 --height 1024 --steps 4 --load-inputs /tmp/in --dump-latent /tmp/out.f32 --json`
+//! `bench_qwen2`: Zero-Python Rust Qwen-Image 2.1 (`strassen` v1) benchmark & parity binary.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -16,23 +7,23 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use strassen::ops::{AttnBackend, BenchWeightLane};
-use strassen::models::DenoiseGeometry;
-use strassen::kernels::{QuantLane, SmArch};
 use qwen_image_2::runner::Qwen2BenchConfig;
 use qwen_image_2::{
     QWEN2_DEFAULT_STEPS, QwenImage2Error, QwenImage2Model, Result, plan_vmm_for_vram_gib,
     plan_vmm_matrix,
 };
+use strassen::kernels::{QuantLane, SmArch};
+use strassen::models::DenoiseGeometry;
+use strassen::ops::{AttnBackend, BenchWeightLane};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "bench-qwen2",
     version,
-    about = "Zero-Python Rust Qwen-Image 2.1 (1 MP & 4 MP) CUDA/cuBLASLt/varena GPU runner & benchmark"
+    about = "Zero-Python Rust Qwen-Image 2.1 (1 MP & 4 MP) strassen v1 GPU runner & benchmark"
 )]
 struct Cli {
-    /// Print verified offline `varena` VMM streaming plan(s) for Qwen-Image 2.1 without a GPU.
+    /// Print verified offline VMM streaming plan(s) for Qwen-Image 2.1 without a GPU.
     #[arg(long = "inspect-plan")]
     inspect_plan: bool,
 
@@ -40,7 +31,7 @@ struct Cli {
     #[arg(long, default_value = "auto")]
     lane: String,
 
-    /// Attention backend (`auto` = cuDNN 9 on sm_90/100/103 & FA2 on sm_80/86/89/120, `fa2`, `cudnn`, or `scalar`).
+    /// Attention backend (`auto`, `fa2`, `cudnn`, or `scalar`).
     #[arg(long = "attn-backend", default_value = "auto")]
     attn_backend: String,
 
@@ -48,7 +39,7 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     store: Option<PathBuf>,
 
-    /// Use deterministic synthetic BF16 weights (benchmark without downloading a checkpoint).
+    /// Use deterministic synthetic BF16 weights.
     #[arg(long)]
     synthetic: bool,
 
@@ -56,8 +47,7 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     sidecar: Option<PathBuf>,
 
-    /// Directory holding raw parity inputs (`latents.{bf16,f32,bin}`, `prompt_embeds.{bf16,f32,bin}`,
-    /// optional `meta.json` and `sigmas.json`) for exact numerical parity against Python.
+    /// Directory holding raw parity inputs (`latents`, `prompt_embeds`, optional `meta.json`, `sigmas.json`).
     #[arg(long = "load-inputs", value_name = "DIR")]
     load_inputs: Option<PathBuf>,
 
@@ -69,11 +59,11 @@ struct Cli {
     #[arg(long, default_value_t = 0)]
     device: i32,
 
-    /// Output image width in pixels (must be a multiple of 32; 1024 for 1 MP, 2048 for 4 MP).
+    /// Output image width in pixels (must be a multiple of 32).
     #[arg(long, default_value_t = 1024)]
     width: u32,
 
-    /// Output image height in pixels (must be a multiple of 32; 1024 for 1 MP, 2048 for 4 MP).
+    /// Output image height in pixels (must be a multiple of 32).
     #[arg(long, default_value_t = 1024)]
     height: u32,
 
@@ -81,7 +71,7 @@ struct Cli {
     #[arg(long = "text-tokens", default_value_t = 128)]
     text_tokens: u32,
 
-    /// Denoising steps (default: 40; ignored when `--turbo` is set, which uses 4 Fun Acc sigmas).
+    /// Denoising steps (default: 40; ignored when `--turbo` is set).
     #[arg(long, default_value_t = QWEN2_DEFAULT_STEPS)]
     steps: usize,
 
@@ -93,19 +83,19 @@ struct Cli {
     #[arg(long, default_value_t = 42)]
     seed: u64,
 
-    /// Optional GPU VRAM capacity cap in GiB (e.g. `6.0` for `qwen4mp-6g` VMM streaming).
+    /// Optional GPU VRAM capacity cap in GiB (e.g. `6.0` for `qwen4mp-6g` streaming).
     #[arg(long = "vram-gib")]
     vram_gib: Option<f64>,
 
-    /// Disable `varena` VMM residency and allocate weights with direct `cuMemAlloc_v2`.
-    #[arg(long = "no-varena")]
-    no_varena: bool,
+    /// Disable VMM streaming residency.
+    #[arg(long = "no-vmm")]
+    no_vmm: bool,
 
-    /// Disable per-block `CUgraphExec` capture/replay (run eager launches for A/B timing).
+    /// Disable per-block CUDA Graph capture/replay (run eager launches for A/B timing).
     #[arg(long = "no-graphs")]
     no_graphs: bool,
 
-    /// Target NVIDIA SM architecture (`sm80`, `sm86`, `sm89`, `sm90`, `sm100`, `sm120`, `sm121`).
+    /// Target NVIDIA SM architecture (`sm80`..`sm121`).
     #[arg(long, default_value = "sm89")]
     arch: String,
 
@@ -127,14 +117,13 @@ fn main() -> ExitCode {
 
 fn resolve_default_sidecar(arch: SmArch) -> PathBuf {
     let fname = arch.sidecar_filename();
-    let candidates = [
+    for c in [
         PathBuf::from(&fname),
         PathBuf::from("crates/kernels/target").join(&fname),
         PathBuf::from("target").join(&fname),
-    ];
-    for c in &candidates {
+    ] {
         if c.exists() {
-            return c.clone();
+            return c;
         }
     }
     PathBuf::from(fname)
@@ -156,7 +145,6 @@ fn parse_lane(raw: &str) -> Result<QuantLane> {
 
 fn run(cli: Cli) -> Result<()> {
     let arch = SmArch::parse(&cli.arch)?;
-
     if cli.inspect_plan {
         let lane = parse_lane(&cli.lane)?;
         let model = QwenImage2Model::base_21();
@@ -168,10 +156,9 @@ fn run(cli: Cli) -> Result<()> {
             text_tokens: cli.text_tokens,
             reference_tokens: 0,
         };
-        let plans = if let Some(gib) = cli.vram_gib {
-            vec![plan_vmm_for_vram_gib(&model, gib, &geom, lane)?]
-        } else {
-            plan_vmm_matrix(&model, &geom, lane)?
+        let plans = match cli.vram_gib {
+            Some(gib) => vec![plan_vmm_for_vram_gib(&model, gib, &geom, lane)?],
+            None => plan_vmm_matrix(&model, &geom, lane)?,
         };
         if cli.json {
             println!("{}", serde_json::to_string_pretty(&plans)?);
@@ -199,19 +186,10 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
-    let weight_lane = BenchWeightLane::parse(&cli.lane)?;
-    let attn_backend = AttnBackend::parse(&cli.attn_backend)?;
-    let sidecar_path = cli
-        .sidecar
-        .unwrap_or_else(|| resolve_default_sidecar(arch));
-    let vram_limit_bytes = cli
-        .vram_gib
-        .map(|gib| (gib * 1024.0 * 1024.0 * 1024.0) as u64);
-
     let cfg = Qwen2BenchConfig {
         store_path: cli.store,
         synthetic: cli.synthetic,
-        sidecar_path,
+        sidecar_path: cli.sidecar.unwrap_or_else(|| resolve_default_sidecar(arch)),
         load_inputs: cli.load_inputs,
         dump_latent: cli.dump_latent,
         device: cli.device,
@@ -221,83 +199,38 @@ fn run(cli: Cli) -> Result<()> {
         steps: cli.steps,
         turbo: cli.turbo,
         seed: cli.seed,
-        vram_limit_bytes,
-        use_varena: !cli.no_varena,
+        vram_limit_bytes: cli.vram_gib.map(|g| (g * 1024.0 * 1024.0 * 1024.0) as u64),
+        use_vmm: !cli.no_vmm,
         use_graphs: !cli.no_graphs,
-        weight_lane,
-        attn_backend,
+        weight_lane: BenchWeightLane::parse(&cli.lane)?,
+        attn_backend: AttnBackend::parse(&cli.attn_backend)?,
     };
-
-    run_gpu_benchmark(cfg, cli.json)
+    run_gpu_benchmark(&cfg, cli.json)
 }
 
 #[cfg(feature = "cuda")]
-fn run_gpu_benchmark(cfg: Qwen2BenchConfig, json: bool) -> Result<()> {
-    let mut runner = qwen_image_2::runner::gpu::QwenImage2GpuRunner::build(&cfg)?;
-    let report = runner.run_benchmark(&cfg)?;
+fn run_gpu_benchmark(cfg: &Qwen2BenchConfig, json: bool) -> Result<()> {
+    let report = qwen_image_2::runner::run_cuda_benchmark(cfg)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        let gib = 1024.0 * 1024.0 * 1024.0;
         println!(
-            "Qwen-Image 2.1 GPU Bench ({} | sm_{} | lane={} | attn={} | {}x{} [{} img + {} txt] | {} steps | varena={} graphs={} synthetic={})",
+            "Qwen-Image 2.1 GPU Bench ({} | sm_{} | {}x{} | {} steps | total={:.1} ms | steady={:.1} ms | l2={:.4})",
             report.model,
             report.sm_code,
-            report.weight_lane,
-            report.attn_backend,
             report.width,
             report.height,
-            report.img_tokens,
-            report.txt_tokens,
             report.steps,
-            report.use_varena,
-            report.use_graphs,
-            report.synthetic_weights,
-        );
-        println!(
-            "  Init: process={:.1} ms | disk={:.1} ms ({:.2} GiB @ {:.2} GB/s) | upload={:.1} ms | capture={:.1} ms",
-            report.process_init_ms,
-            report.disk_load_ms,
-            report.disk_bytes_read as f64 / gib,
-            report.disk_gbps,
-            report.initial_upload_ms,
-            report.graph_capture_ms,
-        );
-        println!(
-            "  Denoise: total={:.1} ms | step0={:.1} ms | steady={:.1} ms | mean_block={:.2} ms | stall={:.1} ms",
             report.total_denoise_ms,
-            report.step0_ms,
             report.steady_step_ms,
-            report.mean_block_ms,
-            report.prefetch_stall_ms,
-        );
-        println!(
-            "  Memory: peak_vram={:.2}/{:.2} GiB | weights={:.2} GiB | act={:.2} GiB | kv={:.1} MiB (gpu={}) | h2d={:.2} GiB | evicts={} | rss={:.2} GiB",
-            report.peak_vram_gib,
-            report.total_vram_bytes as f64 / gib,
-            report.weight_bytes as f64 / gib,
-            report.activation_bytes as f64 / gib,
-            report.kv_cache_bytes as f64 / (1024.0 * 1024.0),
-            report.kv_cache_on_gpu,
-            report.h2d_bytes_moved as f64 / gib,
-            report.evictions,
-            report.peak_host_rss_bytes as f64 / gib,
-        );
-        println!(
-            "  Latent: elems={} non_finite={} l2={:.4} min={:.4} max={:.4} mean={:.6}",
-            report.latent_stats.elements,
-            report.non_finite_count,
             report.latent_l2_norm,
-            report.latent_stats.min,
-            report.latent_stats.max,
-            report.latent_stats.mean,
         );
     }
     Ok(())
 }
 
 #[cfg(not(feature = "cuda"))]
-fn run_gpu_benchmark(_cfg: Qwen2BenchConfig, _json: bool) -> Result<()> {
+fn run_gpu_benchmark(_cfg: &Qwen2BenchConfig, _json: bool) -> Result<()> {
     Err(QwenImage2Error::Executor(
         strassen::Error::CudaUnavailable(
             "bench-qwen2 GPU execution requires rebuilding with `--features cuda`".into(),
