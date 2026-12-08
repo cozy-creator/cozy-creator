@@ -226,6 +226,7 @@ ALLOW_FUNCTIONS=(
   llama_vocab_bos
   llama_vocab_eos
   llama_vocab_eot
+  llama_vocab_pad
   llama_tokenize
   llama_token_to_piece
   llama_vocab_is_eog
@@ -245,6 +246,7 @@ ALLOW_FUNCTIONS=(
   llama_sampler_chain_init
   llama_sampler_chain_add
   llama_sampler_init_greedy
+  llama_sampler_init_penalties
   llama_sampler_init_top_k
   llama_sampler_init_temp
   llama_sampler_init_top_p

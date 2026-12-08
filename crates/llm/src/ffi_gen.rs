@@ -987,6 +987,9 @@ unsafe extern "C" {
     pub fn llama_vocab_eot(vocab: *const llama_vocab) -> llama_token;
 }
 unsafe extern "C" {
+    pub fn llama_vocab_pad(vocab: *const llama_vocab) -> llama_token;
+}
+unsafe extern "C" {
     pub fn llama_tokenize(
         vocab: *const llama_vocab,
         text: *const ::std::os::raw::c_char,
@@ -1146,6 +1149,15 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn llama_sampler_init_temp(t: f32) -> *mut llama_sampler;
+}
+unsafe extern "C" {
+    pub fn llama_sampler_init_penalties(
+        n_vocab: i32,
+        penalty_last_n: i32,
+        penalty_repeat: f32,
+        penalty_freq: f32,
+        penalty_present: f32,
+    ) -> *mut llama_sampler;
 }
 unsafe extern "C" {
     pub fn llama_sampler_sample(

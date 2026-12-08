@@ -17,9 +17,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use tensorfs::format::decode::ggml::Type as GgmlType;
 use tensorfs::format::{Body, Component, Dtype, Location, Part, Tensor};
+use tensorfs::gguf_names;
 use tensorfs::store::Checkpoint;
 
 use crate::ffi::{gguf_type, GgufTypeId};
+
+pub use tensorfs::gguf_names::UpstreamToGguf;
 
 /// Maximum tensor rank supported by ggml (`GGML_MAX_DIMS`).
 pub const GGML_MAX_DIMS: usize = 4;
@@ -446,6 +449,83 @@ pub struct MappedTensor {
     pub permute_heads: Option<u64>,
 }
 
+/// Options controlling in-memory [`GgufMetadataPlan`] construction and early-exit pruning.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadPlanOptions {
+    /// Optional 1-based transformer layer cap (`max_layer`): retains layers `0..max_layer`,
+    /// drops `blk.{i}.*` tensors with `i >= max_layer`, and trims `<arch>.block_count` (plus
+    /// per-layer KV arrays) so trailing layers are never loaded or allocated.
+    ///
+    /// Examples: FLUX.2 Mistral3 `Some(30)` (of 40), Klein Qwen3 `Some(27)` (of 36),
+    /// MiniMax-H3 Qwen3-VL `Some(50)` (of 64).
+    #[serde(default)]
+    pub max_layer: Option<usize>,
+    /// Omit `output.weight` / `output.bias` (`lm_head`) from the load plan when loading strictly
+    /// for hidden-state extraction (retains `output_norm.*`).
+    #[serde(default)]
+    pub skip_lm_head: bool,
+}
+
+/// Summary of tensors and bytes pruned by [`GgufMetadataPlan::apply_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TruncationSummary {
+    pub original_layers: Option<usize>,
+    pub kept_layers: Option<usize>,
+    pub dropped_tensors: usize,
+    pub dropped_bytes: u64,
+    pub skipped_lm_head: bool,
+}
+
+/// Map a HuggingFace Transformers tensor key to its canonical `llama.cpp` GGUF tensor name
+/// (and optional Q/K row-permutation KV suffix) for `arch` using `tensorfs::gguf_names`.
+pub fn map_hf_tensor_to_gguf(arch: &str, hf_key: &str) -> Option<UpstreamToGguf> {
+    gguf_names::map_upstream_to_gguf(arch, hf_key)
+}
+
+/// Extract the 0-based language-model transformer block index from a GGUF tensor name
+/// (`blk.<N>.<rest>` → `Some(N)`). Vision blocks (`v.blk.*`) return `None`.
+pub fn parse_gguf_block_index(llama_name: &str) -> Option<usize> {
+    let rest = llama_name.strip_prefix("blk.")?;
+    let (digits, _) = rest.split_once('.')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok()
+}
+
+fn kv_u64(kv: &[(String, GgufValue)], key: &str) -> Option<u64> {
+    kv.iter().find(|(k, _)| k == key).and_then(|(_, v)| match v {
+        GgufValue::Uint8(n) => Some(u64::from(*n)),
+        GgufValue::Uint16(n) => Some(u64::from(*n)),
+        GgufValue::Uint32(n) => Some(u64::from(*n)),
+        GgufValue::Uint64(n) => Some(*n),
+        GgufValue::Int32(n) if *n >= 0 => Some(*n as u64),
+        GgufValue::Int64(n) if *n >= 0 => Some(*n as u64),
+        _ => None,
+    })
+}
+
+fn resolve_permute_heads(
+    kv: &[(String, GgufValue)],
+    arch: &str,
+    kv_suffix: &str,
+) -> Result<u64> {
+    let full = format!("{arch}.{kv_suffix}");
+    let found = kv_u64(kv, &full).or_else(|| {
+        if kv_suffix == "attention.head_count_kv" {
+            kv_u64(kv, &format!("{arch}.attention.head_count"))
+        } else {
+            None
+        }
+    });
+    match found {
+        Some(n) if n > 0 => Ok(n),
+        _ => Err(LoadError::Metadata(format!(
+            "missing positive `{full}` KV entry required to permute Q/K rows for `{arch}`"
+        ))),
+    }
+}
+
 /// Complete in-memory GGUF metadata + tensor byte map derived from a TensorFS checkpoint.
 #[derive(Clone, Debug, Default)]
 pub struct GgufMetadataPlan {
@@ -479,6 +559,16 @@ impl GgufMetadataPlan {
     ///
     /// Never writes any GGUF file to disk.
     pub fn from_checkpoint(ck: &Checkpoint, component_name: Option<&str>) -> Result<Self> {
+        Self::from_checkpoint_with_options(ck, component_name, &LoadPlanOptions::default())
+    }
+
+    /// Build an in-memory GGUF load plan from a TensorFS [`Checkpoint`] with optional early-exit
+    /// layer truncation (`max_layer`) and `lm_head` omission (`skip_lm_head`).
+    pub fn from_checkpoint_with_options(
+        ck: &Checkpoint,
+        component_name: Option<&str>,
+        opts: &LoadPlanOptions,
+    ) -> Result<Self> {
         let component = match component_name {
             Some(name) => ck.component(name)?,
             None => ck
@@ -488,7 +578,7 @@ impl GgufMetadataPlan {
         };
 
         // Path A: native `tfs import` GGUF record (`*.gguf.json` asset).
-        if let Some((asset_name, _)) = component
+        let mut plan = if let Some((asset_name, _)) = component
             .assets
             .iter()
             .find(|(name, _)| name.to_ascii_lowercase().ends_with(".gguf.json"))
@@ -497,11 +587,16 @@ impl GgufMetadataPlan {
             let meta: GgufImportMeta = serde_json::from_slice(&raw).map_err(|e| {
                 LoadError::Metadata(format!("failed to parse {asset_name}: {e}"))
             })?;
-            return Self::from_import_meta(ck, meta);
-        }
+            Self::from_import_meta(ck, meta)?
+        } else {
+            // Path B: direct `cozytensors` `ggml.*` / plain component with `config["gguf"]` KV map.
+            Self::from_direct_component(component)?
+        };
 
-        // Path B: direct `cozytensors` `ggml.*` / plain component with `config["gguf"]` KV map.
-        Self::from_direct_component(component)
+        if opts.max_layer.is_some() || opts.skip_lm_head {
+            plan.apply_options(opts)?;
+        }
+        Ok(plan)
     }
 
     fn from_import_meta(ck: &Checkpoint, meta: GgufImportMeta) -> Result<Self> {
@@ -602,6 +697,14 @@ impl GgufMetadataPlan {
             }
         }
 
+        let arch_name: Option<String> = kv
+            .iter()
+            .find(|(k, _)| k == "general.architecture")
+            .and_then(|(_, v)| match v {
+                GgufValue::String(s) => Some(s.clone()),
+                _ => None,
+            });
+
         let mut tensors = Vec::with_capacity(component.tensors.len());
         let mut tensor_index = BTreeMap::new();
         for tensor in &component.tensors {
@@ -619,21 +722,40 @@ impl GgufMetadataPlan {
                     found: loc.length,
                 });
             }
+
+            let (llama_name, permute_heads) = if let Some(arch) = arch_name.as_deref()
+                && let Some(mapped) = map_hf_tensor_to_gguf(arch, &tensor.key)
+            {
+                let heads = match mapped.permute_kv.as_deref() {
+                    Some(kv_suffix) => Some(resolve_permute_heads(&kv, arch, kv_suffix)?),
+                    None => None,
+                };
+                (mapped.gguf_name, heads)
+            } else {
+                (tensor.key.clone(), None)
+            };
+
+            if tensor_index.contains_key(&llama_name) {
+                return Err(LoadError::Metadata(format!(
+                    "duplicate GGUF tensor name `{llama_name}` (from `{}`)",
+                    tensor.key
+                )));
+            }
             let idx = tensors.len();
-            tensor_index.insert(tensor.key.clone(), idx);
+            tensor_index.insert(llama_name.clone(), idx);
             tensors.push(MappedTensor {
-                llama_name: tensor.key.clone(),
+                llama_name: llama_name.clone(),
                 ggml_type_id: ty.id,
                 ggml_type_name: ty.name.to_owned(),
                 ne,
                 nbytes,
                 sources: vec![loc],
-                permute_heads: None,
+                permute_heads,
             });
 
             // Companion parts (e.g. `ggml.nvfp4` `.scale` / `.input_scale`).
             for part in extras {
-                let extra_name = format!("{}.{}", tensor.key, part.role);
+                let extra_name = format!("{llama_name}.{}", part.role);
                 let extra_ty = ggml_type_for_plain_dtype(&part.dtype).ok_or_else(|| {
                     LoadError::UnsupportedEncoding {
                         tensor: extra_name.clone(),
@@ -693,6 +815,151 @@ impl GgufMetadataPlan {
             kv,
             tensors,
             tensor_index,
+        })
+    }
+
+    /// Return `general.architecture` from the plan's GGUF KV table if present.
+    pub fn architecture(&self) -> Option<&str> {
+        self.kv.iter().find_map(|(k, v)| match (k.as_str(), v) {
+            ("general.architecture", GgufValue::String(s)) => Some(s.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Return `<arch>.block_count` from the plan's GGUF KV table if present.
+    pub fn block_count(&self) -> Option<usize> {
+        let arch = self.architecture()?;
+        let key = format!("{arch}.block_count");
+        kv_u64(&self.kv, &key).and_then(|n| usize::try_from(n).ok())
+    }
+
+    /// Apply early-exit layer truncation and optional `lm_head` (`output.*`) removal in place.
+    pub fn apply_options(&mut self, opts: &LoadPlanOptions) -> Result<TruncationSummary> {
+        self.truncate_layers(opts.max_layer, opts.skip_lm_head)
+    }
+
+    /// Prune trailing transformer blocks (`blk.{i}.*` with `i >= max_layer`) and/or `output.*`
+    /// (`lm_head`) from this load plan in place, updating `<arch>.block_count` and any matching
+    /// per-layer KV arrays so `libllama` never allocates or evaluates dropped layers.
+    pub fn truncate_layers(
+        &mut self,
+        max_layer: Option<usize>,
+        skip_lm_head: bool,
+    ) -> Result<TruncationSummary> {
+        if let Some(0) = max_layer {
+            return Err(LoadError::Metadata(
+                "max_layer must be >= 1 when truncating transformer layers".into(),
+            ));
+        }
+
+        let arch = self.architecture().map(str::to_owned);
+        let original_layers = self.block_count();
+        let mut kept_layers = original_layers;
+
+        if let Some(cap) = max_layer {
+            if let Some(arch_name) = arch.as_deref() {
+                let block_key = format!("{arch_name}.block_count");
+                let arch_prefix = format!("{arch_name}.");
+                let mut trimmed_from: Option<usize> = None;
+
+                for (k, v) in &mut self.kv {
+                    if *k == block_key {
+                        let cur = match *v {
+                            GgufValue::Uint32(n) => Some(n as usize),
+                            GgufValue::Uint64(n) => usize::try_from(n).ok(),
+                            GgufValue::Int32(n) if n >= 0 => Some(n as usize),
+                            GgufValue::Int64(n) if n >= 0 => usize::try_from(n).ok(),
+                            _ => None,
+                        };
+                        if let Some(orig) = cur {
+                            if cap < orig {
+                                trimmed_from = Some(orig);
+                                kept_layers = Some(cap);
+                                *v = match *v {
+                                    GgufValue::Uint32(_) => GgufValue::Uint32(
+                                        u32::try_from(cap).map_err(|_| {
+                                            LoadError::Metadata("max_layer exceeds u32".into())
+                                        })?,
+                                    ),
+                                    GgufValue::Uint64(_) => GgufValue::Uint64(cap as u64),
+                                    GgufValue::Int32(_) => GgufValue::Int32(
+                                        i32::try_from(cap).map_err(|_| {
+                                            LoadError::Metadata("max_layer exceeds i32".into())
+                                        })?,
+                                    ),
+                                    GgufValue::Int64(_) => GgufValue::Int64(cap as i64),
+                                    _ => unreachable!(),
+                                };
+                            } else {
+                                kept_layers = Some(orig);
+                            }
+                        }
+                    }
+                }
+
+                // Trim per-layer KV arrays (e.g. per-layer head counts, FFN dims, SWA masks)
+                // whose length matches the original `block_count`, skipping known non-per-layer
+                // architecture arrays such as `<arch>.rope.dimension_sections` (e.g. M-RoPE 3/4-axis
+                // section widths, which can happen to equal `block_count` in tiny test fixtures).
+                if let Some(orig) = trimmed_from {
+                    for (k, v) in &mut self.kv {
+                        let Some(suffix) = k.strip_prefix(&arch_prefix) else {
+                            continue;
+                        };
+                        if matches!(
+                            suffix,
+                            "rope.dimension_sections" | "rope.scaling.factors"
+                        ) {
+                            continue;
+                        }
+                        if let GgufValue::Array { values, .. } = v
+                            && values.len() == orig
+                        {
+                            values.truncate(cap);
+                        }
+                    }
+                }
+            } else {
+                kept_layers = Some(cap);
+            }
+        }
+
+        let mut dropped_tensors = 0usize;
+        let mut dropped_bytes = 0u64;
+        let mut skipped_lm_head = false;
+        let mut kept = Vec::with_capacity(self.tensors.len());
+        let mut index = BTreeMap::new();
+
+        for tensor in self.tensors.drain(..) {
+            let drop_for_layer = max_layer.is_some_and(|cap| {
+                parse_gguf_block_index(&tensor.llama_name).is_some_and(|bid| bid >= cap)
+            });
+            let is_lm_head =
+                tensor.llama_name == "output.weight" || tensor.llama_name == "output.bias";
+            let drop_for_head = skip_lm_head && is_lm_head;
+
+            if drop_for_layer || drop_for_head {
+                dropped_tensors += 1;
+                dropped_bytes = dropped_bytes.saturating_add(tensor.nbytes);
+                if drop_for_head {
+                    skipped_lm_head = true;
+                }
+            } else {
+                let idx = kept.len();
+                index.insert(tensor.llama_name.clone(), idx);
+                kept.push(tensor);
+            }
+        }
+
+        self.tensors = kept;
+        self.tensor_index = index;
+
+        Ok(TruncationSummary {
+            original_layers,
+            kept_layers,
+            dropped_tensors,
+            dropped_bytes,
+            skipped_lm_head,
         })
     }
 
@@ -1531,5 +1798,205 @@ mod tests {
             matches!(err, LoadError::ByteLengthMismatch { found: 6, .. }),
             "unexpected error: {err}"
         );
+    }
+
+    fn plain_f32_tensor(key: &str, shape: Vec<u64>) -> Tensor {
+        let numel: u64 = shape.iter().product();
+        Tensor {
+            key: key.to_owned(),
+            dtype: Dtype::F32,
+            shape,
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 0,
+                length: numel * 4,
+            }),
+        }
+    }
+
+    #[test]
+    fn direct_component_maps_hf_names_for_mistral3_qwen3vl_qwen35_and_gemma4() {
+        // 1. mistral3 with Q/K row permutation resolved from KV.
+        let mut kv = serde_json::Map::new();
+        kv.insert("general.architecture".into(), serde_json::json!({"type": "STRING", "value": "mistral3"}));
+        kv.insert("mistral3.attention.head_count".into(), serde_json::json!({"type": "UINT32", "value": 4}));
+        kv.insert("mistral3.attention.head_count_kv".into(), serde_json::json!({"type": "UINT32", "value": 2}));
+        let mut config = Config::new();
+        config.insert("gguf".into(), Json::Object(kv));
+        let comp = Component {
+            name: "text_encoder".into(),
+            class: ClassRef::new("cozy", "0", "ggml"),
+            config,
+            tensors: vec![
+                plain_f32_tensor("language_model.model.embed_tokens.weight", vec![8, 4]),
+                plain_f32_tensor("language_model.model.layers.0.self_attn.q_proj.weight", vec![8, 4]),
+                plain_f32_tensor("language_model.model.layers.0.self_attn.k_proj.weight", vec![4, 4]),
+                plain_f32_tensor("language_model.lm_head.weight", vec![8, 4]),
+                plain_f32_tensor("vision_tower.patch_conv.weight", vec![4, 4]),
+                plain_f32_tensor("multi_modal_projector.linear_1.weight", vec![4, 4]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let plan = GgufMetadataPlan::from_direct_component(&comp).expect("mistral3 plan");
+        assert_eq!(plan.architecture(), Some("mistral3"));
+        assert_eq!(plan.tensor("token_embd.weight").unwrap().ne, vec![4, 8]);
+        assert_eq!(plan.tensor("blk.0.attn_q.weight").unwrap().permute_heads, Some(4));
+        assert_eq!(plan.tensor("blk.0.attn_k.weight").unwrap().permute_heads, Some(2));
+        assert!(plan.tensor("output.weight").is_some());
+        assert!(plan.tensor("v.patch_embd.weight").is_some());
+        assert!(plan.tensor("mm.1.weight").is_some());
+
+        // 2. qwen35 hybrid Gated DeltaNet bare `A_log` + `dt_bias` + full-attn.
+        let mut kv35 = serde_json::Map::new();
+        kv35.insert("general.architecture".into(), serde_json::json!({"type": "STRING", "value": "qwen35"}));
+        let mut cfg35 = Config::new();
+        cfg35.insert("gguf".into(), Json::Object(kv35));
+        let comp35 = Component {
+            name: "model".into(),
+            class: ClassRef::new("cozy", "0", "ggml"),
+            config: cfg35,
+            tensors: vec![
+                plain_f32_tensor("model.language_model.layers.0.linear_attn.A_log", vec![4]),
+                plain_f32_tensor("model.language_model.layers.0.linear_attn.dt_bias", vec![4]),
+                plain_f32_tensor("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", vec![12, 4]),
+                plain_f32_tensor("model.language_model.layers.0.linear_attn.in_proj_z.weight", vec![4, 4]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let plan35 = GgufMetadataPlan::from_direct_component(&comp35).expect("qwen35 plan");
+        assert!(plan35.tensor("blk.0.ssm_a").is_some());
+        assert!(plan35.tensor("blk.0.ssm_dt.bias").is_some());
+        assert!(plan35.tensor("blk.0.attn_qkv.weight").is_some());
+        assert!(plan35.tensor("blk.0.attn_gate.weight").is_some());
+
+        // 3. gemma4 `layer_scalar` maps to `blk.{bid}.layer_output_scale.weight`.
+        let mut kvg4 = serde_json::Map::new();
+        kvg4.insert("general.architecture".into(), serde_json::json!({"type": "STRING", "value": "gemma4"}));
+        let mut cfgg4 = Config::new();
+        cfgg4.insert("gguf".into(), Json::Object(kvg4));
+        let compg4 = Component {
+            name: "text_encoder".into(),
+            class: ClassRef::new("cozy", "0", "ggml"),
+            config: cfgg4,
+            tensors: vec![
+                plain_f32_tensor("model.language_model.embed_tokens.weight", vec![8, 4]),
+                plain_f32_tensor("model.language_model.layers.47.layer_scalar", vec![1]),
+                plain_f32_tensor("model.language_model.layers.47.pre_feedforward_layernorm.weight", vec![4]),
+                plain_f32_tensor("model.language_model.layers.47.post_feedforward_layernorm.weight", vec![4]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let plang4 = GgufMetadataPlan::from_direct_component(&compg4).expect("gemma4 plan");
+        assert!(plang4.tensor("token_embd.weight").is_some());
+        assert!(plang4.tensor("blk.47.layer_output_scale.weight").is_some());
+        assert!(plang4.tensor("blk.47.ffn_norm.weight").is_some());
+        assert!(plang4.tensor("blk.47.post_ffw_norm.weight").is_some());
+    }
+
+    #[test]
+    fn truncate_layers_drops_trailing_blocks_lm_head_and_trims_per_layer_kv() {
+        let mut kv = serde_json::Map::new();
+        kv.insert("general.architecture".into(), serde_json::json!({"type": "STRING", "value": "mistral3"}));
+        kv.insert("mistral3.block_count".into(), serde_json::json!({"type": "UINT32", "value": 40}));
+        kv.insert(
+            "mistral3.attention.head_count".into(),
+            serde_json::json!({"type": "array", "sub": "UINT32", "value": vec![32u32; 40]}),
+        );
+        let mut config = Config::new();
+        config.insert("gguf".into(), Json::Object(kv));
+
+        let mut tensors = vec![
+            plain_f32_tensor("token_embd.weight", vec![8, 4]),
+            plain_f32_tensor("output_norm.weight", vec![4]),
+            plain_f32_tensor("output.weight", vec![8, 4]),
+            plain_f32_tensor("v.blk.35.attn_q.weight", vec![4, 4]), // vision block must survive
+        ];
+        for i in 0..40usize {
+            tensors.push(plain_f32_tensor(&format!("blk.{i}.attn_norm.weight"), vec![4]));
+        }
+
+        let comp = Component {
+            name: "model".into(),
+            class: ClassRef::new("cozy", "0", "ggml"),
+            config,
+            tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+
+        let mut plan = GgufMetadataPlan::from_direct_component(&comp).expect("plan");
+        assert_eq!(plan.block_count(), Some(40));
+        assert!(plan.truncate_layers(Some(0), false).is_err());
+
+        // FLUX.2 Mistral3 early exit at layer 30 of 40 + skip lm_head.
+        let summary = plan
+            .apply_options(&LoadPlanOptions {
+                max_layer: Some(30),
+                skip_lm_head: true,
+            })
+            .expect("truncate");
+        assert_eq!(summary.original_layers, Some(40));
+        assert_eq!(summary.kept_layers, Some(30));
+        assert_eq!(summary.dropped_tensors, 11); // blk.30..39 (10) + output.weight (1)
+        assert!(summary.skipped_lm_head);
+        assert_eq!(plan.block_count(), Some(30));
+        assert!(plan.tensor("blk.29.attn_norm.weight").is_some());
+        assert!(plan.tensor("blk.30.attn_norm.weight").is_none());
+        assert!(plan.tensor("output.weight").is_none());
+        assert!(plan.tensor("output_norm.weight").is_some(), "output_norm must stay");
+        assert!(plan.tensor("v.blk.35.attn_q.weight").is_some(), "vision blocks must stay");
+
+        // Per-layer KV array trimmed from 40 to 30.
+        let (_, head_arr) = plan
+            .kv
+            .iter()
+            .find(|(k, _)| k == "mistral3.attention.head_count")
+            .unwrap();
+        match head_arr {
+            GgufValue::Array { values, .. } => assert_eq!(values.len(), 30),
+            other => panic!("expected array, got {other:?}"),
+        }
+
+        // Non-per-layer `<arch>.rope.dimension_sections` must NEVER be trimmed even if its length
+        // happens to equal `block_count` (e.g., 3-layer test fixture with 3 M-RoPE sections).
+        let mut kv_mrope = serde_json::Map::new();
+        kv_mrope.insert("general.architecture".into(), serde_json::json!({"type": "STRING", "value": "qwen3vl"}));
+        kv_mrope.insert("qwen3vl.block_count".into(), serde_json::json!({"type": "UINT32", "value": 3}));
+        kv_mrope.insert(
+            "qwen3vl.rope.dimension_sections".into(),
+            serde_json::json!({"type": "array", "sub": "INT32", "value": [24, 20, 20]}),
+        );
+        let mut cfg_mrope = Config::new();
+        cfg_mrope.insert("gguf".into(), Json::Object(kv_mrope));
+        let comp_mrope = Component {
+            name: "model".into(),
+            class: ClassRef::new("cozy", "0", "ggml"),
+            config: cfg_mrope,
+            tensors: vec![
+                plain_f32_tensor("blk.0.attn_norm.weight", vec![4]),
+                plain_f32_tensor("blk.1.attn_norm.weight", vec![4]),
+                plain_f32_tensor("blk.2.attn_norm.weight", vec![4]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let mut plan_mrope = GgufMetadataPlan::from_direct_component(&comp_mrope).unwrap();
+        plan_mrope.truncate_layers(Some(2), false).unwrap();
+        assert_eq!(plan_mrope.block_count(), Some(2));
+        let (_, rope_secs) = plan_mrope
+            .kv
+            .iter()
+            .find(|(k, _)| k == "qwen3vl.rope.dimension_sections")
+            .unwrap();
+        match rope_secs {
+            GgufValue::Array { values, .. } => assert_eq!(
+                values,
+                &vec![GgufValue::Int32(24), GgufValue::Int32(20), GgufValue::Int32(20)]
+            ),
+            other => panic!("expected rope.dimension_sections array preserved, got {other:?}"),
+        }
     }
 }

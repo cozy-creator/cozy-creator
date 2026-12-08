@@ -727,6 +727,84 @@ pub fn build_token_tags_from_mtmd_chunks(
     tags
 }
 
+/// Build the Qwen-Image-2 TI2I reference-image prefix (`<image1><__media__> <image2><__media__> ...`)
+/// matching `qwen-image-2/qwen_image_2/model.py::_fit_prompt` (`<image{n}><|vision_start|><|image_pad|><|vision_end|>`
+/// with each vision span replaced by `libmtmd`'s `media_marker`).
+///
+/// Returns an empty string when `image_count == 0`.
+pub fn build_qwen_image2_ti2i_prefix(image_count: usize, media_marker: &str) -> Result<String, VisionError> {
+    if media_marker.is_empty() {
+        return Err(VisionError::InvalidPrompt(
+            "media_marker must not be empty".into(),
+        ));
+    }
+    if image_count == 0 {
+        return Ok(String::new());
+    }
+    let mut out = String::new();
+    for i in 1..=image_count {
+        if i > 1 {
+            out.push(' ');
+        }
+        out.push_str(&format!("<image{i}>{media_marker}"));
+    }
+    Ok(out)
+}
+
+/// Format a Qwen-Image-2 chat-template prompt (`<|im_start|>system\n...<|im_end|>\n<|im_start|>user\n...<|im_end|>\n<|im_start|>assistant\n`)
+/// for either T2I (`image_count == 0`) or TI2I (`image_count > 0`) conditioning.
+///
+/// Matches Diffusers `QwenImage21Pipeline` / `qwen-image-2`:
+/// - An empty `user_prompt` is rendered as `" "` so tokenization never collapses the user turn.
+/// - When `image_count > 0`, prepends `<image1>{media_marker} ... <imageN>{media_marker}` before
+///   the user prompt inside the user turn.
+pub fn format_qwen_image2_prompt(
+    system_prompt: &str,
+    user_prompt: &str,
+    image_count: usize,
+    media_marker: &str,
+) -> Result<String, VisionError> {
+    let prefix = build_qwen_image2_ti2i_prefix(image_count, media_marker)?;
+    let body = if user_prompt.is_empty() { " " } else { user_prompt };
+    Ok(format!(
+        "<|im_start|>system\n{system_prompt}<|im_end|>\n<|im_start|>user\n{prefix}{body}<|im_end|>\n<|im_start|>assistant\n"
+    ))
+}
+
+/// Derive a boolean `image_pad_mask` (`true` for `<|image_pad|>` vision tokens, `false` for all
+/// text tokens including `<|vision_start|>` and `<|vision_end|>`) from `libmtmd` chunk spans.
+///
+/// Unlike [`build_token_tags_from_mtmd_chunks`] (MiniMax-H3, which tags the entire
+/// `[<|vision_start|>, pad..., <|vision_end|>]` run as vision), Qwen-Image-2's `image_pad_mask`
+/// matches `token == _img_token_id` (`<|image_pad|>`) exclusively.
+pub fn build_image_pad_mask_from_mtmd_chunks(
+    spans: &[RawChunkSpan],
+    image_pad_token: Option<LlamaToken>,
+) -> Vec<bool> {
+    let total: usize = spans.iter().map(|s| s.n_tokens).sum();
+    let mut mask = Vec::with_capacity(total);
+    for span in spans {
+        match span.kind {
+            MtmdInputChunkType::Image => {
+                mask.extend(std::iter::repeat_n(true, span.n_tokens));
+            }
+            MtmdInputChunkType::Text => {
+                if let Some(pad_id) = image_pad_token
+                    && span.text_tokens.len() == span.n_tokens
+                {
+                    mask.extend(span.text_tokens.iter().map(|&tok| tok == pad_id));
+                } else {
+                    mask.extend(std::iter::repeat_n(false, span.n_tokens));
+                }
+            }
+            MtmdInputChunkType::Audio => {
+                mask.extend(std::iter::repeat_n(false, span.n_tokens));
+            }
+        }
+    }
+    mask
+}
+
 // --------------------------------------------------------------------------- Multimodal IPC payloads
 
 /// JSON image payload accepted in `Command::Invoke` (`generate` and `encode_hidden_states`).
@@ -1362,6 +1440,58 @@ mod tests {
             build_token_tags_from_mtmd_chunks(&spans, Some(VISION_START), Some(VISION_END));
         // 4 label tokens (1) + vision_start (0) + 4 image_pad (0) + vision_end (0) + "hello" (1)
         assert_eq!(tags, vec![1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1]);
+
+        // Qwen-Image-2 `image_pad_mask` marks ONLY image-pad tokens (NOT vision_start/vision_end).
+        const IMAGE_PAD: LlamaToken = 151_655;
+        let pad_mask = build_image_pad_mask_from_mtmd_chunks(&spans, Some(IMAGE_PAD));
+        assert_eq!(
+            pad_mask,
+            vec![false, false, false, false, false, true, true, true, true, false, false]
+        );
+    }
+
+    #[test]
+    fn qwen_image2_prompt_templates_and_image_pad_mask_match_spec() {
+        assert_eq!(
+            build_qwen_image2_ti2i_prefix(0, DEFAULT_MEDIA_MARKER).unwrap(),
+            ""
+        );
+        assert_eq!(
+            build_qwen_image2_ti2i_prefix(2, DEFAULT_MEDIA_MARKER).unwrap(),
+            "<image1><__media__> <image2><__media__>"
+        );
+        assert!(build_qwen_image2_ti2i_prefix(1, "").is_err());
+
+        let t2i = format_qwen_image2_prompt("Describe the image.", "", 0, DEFAULT_MEDIA_MARKER)
+            .expect("t2i");
+        assert_eq!(
+            t2i,
+            "<|im_start|>system\nDescribe the image.<|im_end|>\n<|im_start|>user\n <|im_end|>\n<|im_start|>assistant\n"
+        );
+
+        let ti2i = format_qwen_image2_prompt(
+            "Edit the image.",
+            "Make the sky sunset orange.",
+            2,
+            DEFAULT_MEDIA_MARKER,
+        )
+        .expect("ti2i");
+        assert_eq!(
+            ti2i,
+            "<|im_start|>system\nEdit the image.<|im_end|>\n<|im_start|>user\n<image1><__media__> <image2><__media__>Make the sky sunset orange.<|im_end|>\n<|im_start|>assistant\n"
+        );
+
+        // Literal `<|image_pad|>` tokens inside a text span are also marked `true`.
+        const IMAGE_PAD: LlamaToken = 151_655;
+        let spans = vec![RawChunkSpan {
+            kind: MtmdInputChunkType::Text,
+            n_tokens: 4,
+            text_tokens: vec![1, IMAGE_PAD, IMAGE_PAD, 2],
+        }];
+        assert_eq!(
+            build_image_pad_mask_from_mtmd_chunks(&spans, Some(IMAGE_PAD)),
+            vec![false, true, true, false]
+        );
     }
 
     #[test]

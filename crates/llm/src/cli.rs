@@ -92,6 +92,22 @@ struct Cli {
     #[arg(long, default_value_t = 1.0)]
     top_p: f32,
 
+    /// Optional top-k sampling cutoff (`0` / omitted = disabled).
+    #[arg(long)]
+    top_k: Option<i32>,
+
+    /// Optional presence penalty wired into `llama_sampler_init_penalties` (e.g. `1.5`).
+    #[arg(long)]
+    presence_penalty: Option<f32>,
+
+    /// Optional 1-based transformer layer cap (`max_layer`): prunes trailing layers `>= max_layer`.
+    #[arg(long)]
+    max_layer: Option<usize>,
+
+    /// Omit `output.weight` / `output.bias` (`lm_head`) at load time (hidden-state extraction).
+    #[arg(long)]
+    skip_lm_head: bool,
+
     /// RNG seed for stochastic sampling (`temperature > 0.0`).
     #[arg(long, default_value_t = 0)]
     seed: u32,
@@ -220,6 +236,8 @@ fn engine_config_from_cli(cli: &Cli) -> EngineConfig {
         main_gpu: cli.device,
         n_threads: cli.n_threads,
         mmproj_path: cli.mmproj.clone(),
+        max_layer: cli.max_layer,
+        skip_lm_head: cli.skip_lm_head,
         ..EngineConfig::default()
     }
 }
@@ -352,6 +370,16 @@ fn run_generate(cli: &Cli) -> Result<(), String> {
     if !cli.top_p.is_finite() || cli.top_p <= 0.0 || cli.top_p > 1.0 {
         return Err("--top-p must be in (0.0, 1.0]".into());
     }
+    if let Some(k) = cli.top_k
+        && k < 0
+    {
+        return Err("--top-k must be >= 0".into());
+    }
+    if let Some(p) = cli.presence_penalty
+        && !p.is_finite()
+    {
+        return Err("--presence-penalty must be finite".into());
+    }
 
     let config = engine_config_from_cli(cli);
     let budget_bytes = cli.budget_mb.map(|mb| mb.saturating_mul(1024 * 1024));
@@ -390,8 +418,15 @@ fn run_generate(cli: &Cli) -> Result<(), String> {
         let t_plan = Instant::now();
         let (ck, resolved_id) =
             resolve_store_checkpoint(store_dir, cli.header.as_deref(), cli.model_ref.as_deref())?;
-        let plan = GgufMetadataPlan::from_checkpoint(&ck, cli.component.as_deref())
-            .map_err(|e| format!("metadata plan: {e}"))?;
+        let plan = GgufMetadataPlan::from_checkpoint_with_options(
+            &ck,
+            cli.component.as_deref(),
+            &crate::loader::LoadPlanOptions {
+                max_layer: config.max_layer,
+                skip_lm_head: config.skip_lm_head,
+            },
+        )
+        .map_err(|e| format!("metadata plan: {e}"))?;
         let metadata_plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
         let mut eng = LlamaEngine::load_from_checkpoint(
             &ck,
@@ -416,6 +451,8 @@ fn run_generate(cli: &Cli) -> Result<(), String> {
         max_tokens: cli.max_tokens,
         temperature: cli.temperature,
         top_p: cli.top_p,
+        top_k: cli.top_k,
+        presence_penalty: cli.presence_penalty,
         seed: cli.seed,
         stop: cli.stop.clone(),
         multimodal: None,

@@ -13,6 +13,8 @@ pub mod err;
 pub mod failure;
 pub use failure::{Failure, Kind, Result};
 pub mod format;
+/// Bidirectional GGUF ↔ HuggingFace tensor-name maps (`import/gguf_names.json`).
+pub mod gguf_names;
 pub mod home;
 /// The read engine: byte ranges of files into host destinations, with a pluggable
 /// [`io::FillDestination`] hook for device backends such as `tensorfs-cuda` (xs-055).
