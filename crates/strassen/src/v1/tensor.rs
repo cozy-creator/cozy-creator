@@ -1302,6 +1302,75 @@ impl Tensor {
         Ok(out)
     }
 
+    /// Zero-copy O(1) expansion of axis `dim` into multiple dimensions `sizes` whose product equals
+    /// `self.shape()[dim]` (matching PyTorch `Tensor.unflatten`, works on both contiguous and
+    /// strided views).
+    pub fn unflatten(&self, dim: isize, sizes: &[usize]) -> Result<Tensor> {
+        self.validate_live()?;
+        let n = self.ndim();
+        let axis = normalize_axis(dim, n)?;
+        if sizes.is_empty() {
+            return Err(Error::Config(
+                "unflatten requires a non-empty sizes slice".into(),
+            ));
+        }
+        let new_ndim = n - 1 + sizes.len();
+        if new_ndim > MAX_NDIM {
+            return Err(Error::Config(format!(
+                "unflatten rank {new_ndim} exceeds maximum supported rank {MAX_NDIM}"
+            )));
+        }
+        let expected_axis_len = self.shape[axis];
+        let prod = sizes
+            .iter()
+            .try_fold(1usize, |acc, &s| acc.checked_mul(s))
+            .ok_or_else(|| {
+                Error::Config(format!("unflatten sizes {sizes:?} overflow usize product"))
+            })?;
+        if prod != expected_axis_len {
+            return Err(Error::Config(format!(
+                "unflatten sizes {sizes:?} (product {prod}) do not match axis {axis} length {expected_axis_len} for shape {:?}",
+                self.shape.as_slice()
+            )));
+        }
+        let base_stride = self.strides[axis];
+        let mut expanded_strides = [0usize; MAX_NDIM];
+        let mut cur_stride = base_stride;
+        for j in (0..sizes.len()).rev() {
+            expanded_strides[j] = cur_stride;
+            cur_stride = cur_stride
+                .checked_mul(sizes[j])
+                .ok_or_else(|| Error::Config("unflatten stride overflow".into()))?;
+        }
+        let mut new_shape = DimVec::new();
+        let mut new_strides = DimVec::new();
+        for i in 0..axis {
+            new_shape.push(self.shape[i])?;
+            new_strides.push(self.strides[i])?;
+        }
+        for j in 0..sizes.len() {
+            new_shape.push(sizes[j])?;
+            new_strides.push(expanded_strides[j])?;
+        }
+        for i in (axis + 1)..n {
+            new_shape.push(self.shape[i])?;
+            new_strides.push(self.strides[i])?;
+        }
+        let mut out = Tensor {
+            storage: self.storage.clone(),
+            byte_offset: self.byte_offset,
+            shape: new_shape,
+            strides: new_strides,
+            dtype: self.dtype,
+            layout: Layout::Contiguous,
+            epoch_tracker: self.epoch_tracker.clone(),
+        };
+        if !out.is_contiguous() {
+            out.layout = Layout::Strided;
+        }
+        Ok(out)
+    }
+
     /// Materialize a contiguous copy in `ctx` scratch if non-contiguous (zero-cost clone if
     /// already contiguous).
     pub fn contiguous(&self, ctx: &StepCtx) -> Result<Tensor> {
@@ -1493,5 +1562,29 @@ mod tests {
         let unsq = sq.unsqueeze(0).unwrap().unsqueeze(-1).unwrap();
         assert_eq!(unsq.shape(), &[1, 8, 1]);
         assert!(unsq.is_contiguous());
+    }
+
+    #[test]
+    fn unflatten_zero_copy_contiguous_and_strided() {
+        let t = sample_host_tensor([2, 12, 4]);
+        let u = t.unflatten(1, &[3, 4]).unwrap();
+        assert_eq!(u.shape(), &[2, 3, 4, 4]);
+        assert_eq!(u.strides(), &[48, 16, 4, 1]);
+        assert!(u.is_contiguous());
+
+        // Negative axis & strided input (O(1) zero-copy without requiring contiguity!)
+        let tr = t.transpose(0, 1).unwrap(); // shape [12, 2, 4], strides [4, 48, 1]
+        assert!(!tr.is_contiguous());
+        let u_strided = tr.unflatten(-3, &[3, 4]).unwrap();
+        assert_eq!(u_strided.shape(), &[3, 4, 2, 4]);
+        assert_eq!(u_strided.strides(), &[16, 4, 48, 1]);
+        assert!(!u_strided.is_contiguous());
+
+        // Error cases: empty sizes, mismatched product, rank overflow
+        assert!(t.unflatten(1, &[]).is_err());
+        assert!(t.unflatten(1, &[3, 5]).is_err());
+        assert!(t.unflatten(1, &[2, 2, 3, 1, 1]).is_err()); // 2 + 5 = 7 > MAX_NDIM(6)
+        assert_eq!(DType::I64.byte_size(), 8);
+        assert_eq!(DType::I64.as_str(), "i64");
     }
 }

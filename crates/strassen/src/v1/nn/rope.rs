@@ -540,6 +540,12 @@ impl RopeTable {
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
+            if norm_q.is_some_and(|n| n.zero_center) || norm_k.is_some_and(|n| n.zero_center) {
+                return Err(Error::Unsupported(
+                    "CUDA fused QK-RMSNorm+RoPE does not support zero_center RMSNorm; apply norm.forward() before RopeTable::apply_qk_in_place(..., None, None)"
+                        .into(),
+                ));
+            }
             if q.dtype() != DType::Bf16 && q.dtype() != DType::F32 {
                 return Err(Error::Unsupported(format!(
                     "CUDA RopeTable requires BF16 or F32 (got {})",
@@ -648,6 +654,7 @@ impl RopeTable {
                 None => None,
             };
             let full_width_norm = norm.is_some_and(|n| n.dim == t_heads * head_dim);
+            let zero_center = norm.is_some_and(|n| n.zero_center);
             let norm_eps = norm.map_or(eps, |n| n.eps);
 
             for b in 0..batch {
@@ -661,7 +668,9 @@ impl RopeTable {
                         }
                         let inv = 1.0f32 / (sq / (width as f32) + norm_eps).sqrt();
                         for i in 0..width {
-                            let w = norm_w.as_ref().map_or(1.0, |v| v[i]);
+                            let w = norm_w
+                                .as_ref()
+                                .map_or(1.0, |v| if zero_center { 1.0 + v[i] } else { v[i] });
                             vals[tok_base + i] = vals[tok_base + i] * inv * w;
                         }
                     }
@@ -674,7 +683,9 @@ impl RopeTable {
                             }
                             let inv = 1.0f32 / (sq / (head_dim as f32) + norm_eps).sqrt();
                             for d in 0..head_dim {
-                                let w = norm_w.as_ref().map_or(1.0, |v| v[d]);
+                                let w = norm_w
+                                    .as_ref()
+                                    .map_or(1.0, |v| if zero_center { 1.0 + v[d] } else { v[d] });
                                 vals[base + d] = vals[base + d] * inv * w;
                             }
                         }

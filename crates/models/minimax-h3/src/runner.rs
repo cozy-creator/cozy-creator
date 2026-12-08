@@ -19,7 +19,7 @@ use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, T
 use strassen::models::ModelFamily;
 use strassen::nn::{
     AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode, add_in_place, cat,
-    euler_step_in_place, gate_residual_in_place, silu, swiglu,
+    copy_into, euler_step_in_place, gate_residual_in_place, silu, swiglu,
 };
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::v1::graph::{StepGraph, geometry_hash};
@@ -390,11 +390,21 @@ fn gate_residual_chunk(
     Ok(())
 }
 
+/// Persistent Q/K/V/O buffers allocated ONLY for multi-GPU CUDA Ulysses (`world_size > 1`) so
+/// `StepCtx::no_graph(...)` can execute NCCL All-to-All between captured CUDA graph segments
+/// with fixed step-invariant VAs (0 extra VRAM on single-GPU 6 GiB runs).
+struct UlyssesAttnBuffers {
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    out: Tensor,
+}
+
 impl MinimaxH3Block {
     #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
-        ctx: &StepCtx,
+        ctx: &mut StepCtx,
         idx: usize,
         step_idx: usize,
         total_steps: usize,
@@ -404,6 +414,7 @@ impl MinimaxH3Block {
         rope: &RopeTable,
         segments: &[PackedSegment],
         chunk_rows: usize,
+        ulysses_bufs: Option<&UlyssesAttnBuffers>,
     ) -> strassen::Result<()> {
         let s_r = packed_hidden.dim(0)?;
         if s_r == 0 {
@@ -412,7 +423,7 @@ impl MinimaxH3Block {
         let eff_chunk = chunk_rows.clamp(1, s_r);
         let (heads, hd) = (self.attn.attn.heads, self.attn.attn.head_dim);
 
-        ctx.scope(|s| {
+        ctx.scope_mut(|s| {
             // Phase 1 (`adaln`): [num_t_slots, te_dim] -> [num_t_slots * 3, 6, H]
             let adaln_mod = match &self.adaln.linear {
                 Some(lin) => {
@@ -427,10 +438,15 @@ impl MinimaxH3Block {
 
             // Phase 2 (`attn`): chunked norm1 + QKV + partial RoPE -> full/Ulysses SDPA -> chunked to_out + residual.
             // Scoped so Q/K/V/attn_out rewind BEFORE Phase 3 (FFN) begins!
-            s.scope(|s_attn| {
-                let q_full = s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?;
-                let k_full = s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?;
-                let v_full = s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?;
+            s.scope_mut(|s_attn| {
+                let (q_full, k_full, v_full) = match ulysses_bufs {
+                    Some(ub) => (ub.q.clone(), ub.k.clone(), ub.v.clone()),
+                    None => (
+                        s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?,
+                        s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?,
+                        s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?,
+                    ),
+                };
 
                 s_attn.chunked(s_r, eff_chunk, |cs, range| {
                     let len = range.end - range.start;
@@ -462,28 +478,50 @@ impl MinimaxH3Block {
                     )
                 })?;
 
-                // Transparent 1x-8x Ulysses SP on CUDA; on CPU simulated ranks run local SDPA cleanly.
-                let ulysses_mode = if s_attn.engine().is_cuda() {
-                    UlyssesMode::Auto
+                // Transparent 1x-8x Ulysses SP on CUDA (via breakable CUDA graph `no_graph` when
+                // world_size > 1); on single-GPU or CPU simulated ranks run inline inside graph!
+                let attn_out = if let Some(ub) = ulysses_bufs {
+                    let attn_mod = self.attn.attn;
+                    let q_u = ub.q.clone();
+                    let k_u = ub.k.clone();
+                    let v_u = ub.v.clone();
+                    let out_u = ub.out.clone();
+                    s_attn.no_graph(move |ec| {
+                        let mut dst = out_u.clone();
+                        ec.scope(|sc| {
+                            let res = attn_mod.forward(
+                                sc,
+                                &q_u,
+                                &k_u,
+                                &v_u,
+                                AttnSpec::new()
+                                    .with_layer(idx)
+                                    .with_step(step_idx)
+                                    .with_total_steps(total_steps)
+                                    .with_global_seq(global_seq_len)
+                                    .with_ulysses(UlyssesMode::Auto),
+                            )?;
+                            copy_into(sc, &res, &mut dst)
+                        })
+                    })?;
+                    ub.out.view([s_r, self.inner_dim])?
                 } else {
-                    UlyssesMode::Disabled
+                    self.attn
+                        .attn
+                        .forward(
+                            s_attn,
+                            &q_full,
+                            &k_full,
+                            &v_full,
+                            AttnSpec::new()
+                                .with_layer(idx)
+                                .with_step(step_idx)
+                                .with_total_steps(total_steps)
+                                .with_global_seq(global_seq_len)
+                                .with_ulysses(UlyssesMode::Disabled),
+                        )?
+                        .view([s_r, self.inner_dim])?
                 };
-                let attn_out = self
-                    .attn
-                    .attn
-                    .forward(
-                        s_attn,
-                        &q_full,
-                        &k_full,
-                        &v_full,
-                        AttnSpec::new()
-                            .with_layer(idx)
-                            .with_step(step_idx)
-                            .with_total_steps(total_steps)
-                            .with_global_seq(global_seq_len)
-                            .with_ulysses(ulysses_mode),
-                    )?
-                    .view([s_r, self.inner_dim])?;
 
                 s_attn.chunked(s_r, eff_chunk, |cs, range| {
                     let a_sub = attn_out.narrow(0, range.start, range.end - range.start)?;
@@ -833,13 +871,6 @@ impl MinimaxH3Pipeline {
             for rb in &self.weights.pinned.refiner_blocks {
                 rb.forward(&ctx, &mut rt)?;
             }
-            let p_slice = prompt_t.narrow(0, shard.text.modality_offset, shard.text.len)?;
-            // Prime `packed_hidden[text]` with finite values before step 0 so in-place zeroing is NaN-free on CUDA.
-            let mut dst = packed_hidden.narrow(0, shard.text.local_offset, shard.text.len)?;
-            self.weights
-                .pinned
-                .context_embedder
-                .forward_into(&ctx, &p_slice, &mut dst)?;
             Some(rt.narrow(0, shard.text.modality_offset, shard.text.len)?)
         } else {
             None
@@ -849,6 +880,19 @@ impl MinimaxH3Pipeline {
             [num_t_slots, te_dim],
         )?;
         let mut norm_out_mod = ctx.alloc_persistent([num_t_slots, 2 * h], DType::Bf16)?;
+
+        let ulysses_bufs = if world_size > 1 && self.engine.is_cuda() && s_r > 0 {
+            let heads = cfg.num_attention_heads as usize;
+            let hd = cfg.attention_head_dim as usize;
+            Some(UlyssesAttnBuffers {
+                q: ctx.alloc_persistent([1, s_r, heads, hd], DType::Bf16)?,
+                k: ctx.alloc_persistent([1, s_r, heads, hd], DType::Bf16)?,
+                v: ctx.alloc_persistent([1, s_r, heads, hd], DType::Bf16)?,
+                out: ctx.alloc_persistent([1, s_r, heads, hd], DType::Bf16)?,
+            })
+        } else {
+            None
+        };
 
         let mut step_graph = StepGraph::new(self.use_graphs);
         let gh = geometry_hash(&[geom.total_tokens, s_r, h, eff_chunk, world_size]);
@@ -886,9 +930,7 @@ impl MinimaxH3Pipeline {
                     ctx.scope(|s| {
                         let h1 = silu(s, &tl1.forward(s, &t_sin)?)?;
                         let act = silu(s, &tl2.forward(s, &h1)?)?;
-                        let prev = temb_silu.clone();
-                        euler_step_in_place(s, &mut temb_silu, &prev, -1.0)?;
-                        add_in_place(s, &mut temb_silu, &act)
+                        copy_into(s, &act, &mut temb_silu)
                     })?;
                 }
 
@@ -898,9 +940,7 @@ impl MinimaxH3Pipeline {
                             let normed = self.weights.pinned.refiner_final_norm.forward(s, rt_slice)?;
                             let mut dst =
                                 packed_hidden.narrow(0, shard.text.local_offset, shard.text.len)?;
-                            let prev = dst.clone();
-                            euler_step_in_place(s, &mut dst, &prev, -1.0)?;
-                            add_in_place(s, &mut dst, &normed)
+                            copy_into(s, &normed, &mut dst)
                         })?;
                     }
                     if let Some(ref cl) = cond_lat {
@@ -948,6 +988,7 @@ impl MinimaxH3Pipeline {
                         &rope_local,
                         &segments,
                         eff_chunk,
+                        ulysses_bufs.as_ref(),
                     )
                 },
             )?;
@@ -1415,29 +1456,69 @@ pub fn run_cuda_benchmark(
 
     let init_t0 = Instant::now();
     let world_size = cfg.world_size.unwrap_or(cfg.gpus).max(1);
-    if world_size > 1 && dist.is_none() {
-        return Err(strassen::Error::Unsupported(
-            "multi-GPU CUDA execution requires an initialized strassen::engine::ProcessGroup \
-             (strassen v1 does not yet expose a safe ProcessGroup::init_all(devices) constructor)"
-                .into(),
-        )
-        .into());
-    }
     if !cfg.synthetic && cfg.store_path.is_none() {
         return Err(MinimaxH3Error::Config(
             "specify either --store <PATH> or --synthetic".into(),
         ));
     }
-    if !cfg.use_vmm {
-        return Err(strassen::Error::Unsupported(
-            "--no-vmm requires EngineConfig::with_vmm_streaming (pending strassen v1 rename)".into(),
-        )
-        .into());
+
+    // Multi-GPU Ulysses entry point: initialize a safe `ProcessGroup::init_all(&devices)` clique
+    // natively through `strassen::v1` and execute one OS thread per GPU rank.
+    if world_size > 1 && dist.is_none() {
+        let devices: Vec<i32> = (0..world_size).map(|i| cfg.device + i as i32).collect();
+        let groups = ProcessGroup::init_all(&devices)?;
+        let nccl_version = groups[0].nccl_version();
+        let rank_reports: Vec<Result<H3BenchReport>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = groups
+                .iter()
+                .enumerate()
+                .map(|(rank, pg)| {
+                    let mut rank_cfg = cfg.clone();
+                    rank_cfg.device = devices[rank];
+                    rank_cfg.rank = rank;
+                    if rank > 0 {
+                        rank_cfg.dump_latent = None;
+                    }
+                    let pg_rank = Arc::clone(pg);
+                    scope.spawn(move || {
+                        let res = run_cuda_benchmark(&rank_cfg, Some(Arc::clone(&pg_rank)));
+                        if res.is_err() {
+                            let _ = pg_rank.revoke_on_cancel(std::time::Duration::from_secs(5));
+                        }
+                        res
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(MinimaxH3Error::Config(
+                            "MiniMax-H3 Ulysses rank worker thread panicked".into(),
+                        ))
+                    })
+                })
+                .collect()
+        });
+        let mut reports = Vec::with_capacity(world_size);
+        for res in rank_reports {
+            reports.push(res?);
+        }
+        let peak_by_rank: Vec<f64> = reports.iter().map(|r| r.peak_vram_gib).collect();
+        let max_peak = peak_by_rank.iter().copied().fold(0.0_f64, f64::max);
+        let mut primary = reports.into_iter().next().expect("world_size >= 2");
+        primary.devices = devices;
+        primary.nccl_version = nccl_version;
+        primary.peak_vram_gib_by_rank = peak_by_rank;
+        primary.peak_vram_gib_per_gpu = max_peak;
+        primary.peak_vram_gib = max_peak;
+        return Ok(primary);
     }
 
     let mut eng_cfg = EngineConfig::new()
         .with_device(cfg.device)
-        .with_sidecar_path(cfg.sidecar_path.clone());
+        .with_sidecar_path(cfg.sidecar_path.clone())
+        .with_vmm_streaming(cfg.use_vmm);
     if let Some(lim) = cfg.vram_limit_bytes {
         eng_cfg = eng_cfg.with_vram_budget_bytes(lim);
     }
@@ -1513,6 +1594,7 @@ pub fn run_cuda_benchmark(
         None
     };
 
+    let nccl_version = dist.as_ref().and_then(|pg| pg.nccl_version());
     let mut pipe = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, cfg.use_graphs)
         .with_chunk_tokens(cfg.chunk_tokens);
     if let Some(pg) = dist {
@@ -1573,7 +1655,7 @@ pub fn run_cuda_benchmark(
         sm_code: engine.arch().sm_code(),
         gpus: world_size,
         devices: (0..world_size).map(|i| cfg.device + i as i32).collect(),
-        nccl_version: None,
+        nccl_version,
         lane: lane_report_name(resolved_lane).to_owned(),
         sdpa_backend: "strassen-v1".into(),
         head_shards: topo.plan.head_counts().to_vec(),

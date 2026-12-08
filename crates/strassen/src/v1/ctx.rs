@@ -7,14 +7,17 @@
 #![forbid(unsafe_code)]
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 use crate::kernels::SmArch;
 use crate::v1::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
-use crate::v1::engine::{Engine, ProcessGroup, decode_bytes_to_f32, encode_f32_to_bytes};
+use crate::v1::engine::{
+    Engine, ProcessGroup, VmmTelemetry, decode_bytes_to_f32, encode_f32_to_bytes,
+};
+use crate::v1::graph::{ActiveCaptureState, EagerThunk, GraphSegment};
 use crate::v1::tensor::{DType, IntoShape, PersistentHandle, Tensor};
 use crate::{Error, Result};
 
@@ -291,6 +294,25 @@ impl ScratchArena {
         }
     }
 
+    /// Temporarily advance the bump cursor to `target_bytes` during segmented `StepGraph`
+    /// eager-thunk replay so eager allocations never overwrite live pre-break scratch tensors.
+    pub(crate) fn advance_cursor_for_replay(&self, target_bytes: usize) -> Result<()> {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if target_bytes > st.capacity_bytes {
+            return Err(Error::Schedule(format!(
+                "StepGraph replay eager-segment cursor {target_bytes} B exceeds scratch capacity {} B",
+                st.capacity_bytes
+            )));
+        }
+        if target_bytes > st.cursor {
+            st.cursor = target_bytes;
+            if target_bytes > st.high_water_bytes {
+                st.high_water_bytes = target_bytes;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn tracker(&self) -> Arc<ScratchEpochTracker> {
         Arc::clone(&self.inner)
     }
@@ -330,6 +352,21 @@ impl Drop for Scope {
     }
 }
 
+/// One lightweight `memory_viz`-style arena/VMM timeline event recorded when
+/// [`StepCtx::with_timeline`] is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryTimelineEvent {
+    pub seq: u64,
+    pub step: u64,
+    pub kind: String,
+    pub cursor_bytes: usize,
+    pub high_water_bytes: usize,
+    pub vmm_resident_bytes: u64,
+    pub vmm_evictions: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
 /// Structured execution & memory telemetry collected across a [`StepCtx`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -344,6 +381,18 @@ pub struct StepTelemetry {
     pub graph_captures: u64,
     pub graph_replays: u64,
     pub host_transfers: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmm: Option<VmmTelemetry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timeline: Vec<MemoryTimelineEvent>,
+}
+
+impl StepTelemetry {
+    /// Export this telemetry snapshot (including scratch high-water, VMM residency/evictions, and
+    /// any recorded `memory_viz`-style timeline events) as pretty-printed JSON.
+    pub fn to_timeline_json(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
 }
 
 /// Unified per-step execution context carrying execution [`Engine`], scratch arena, multi-GPU
@@ -358,6 +407,9 @@ pub struct StepCtx {
     loras: Arc<LoraSet>,
     cancel: Arc<AtomicBool>,
     capturing: Arc<AtomicBool>,
+    no_graph_depth: Arc<AtomicUsize>,
+    active_capture: Arc<Mutex<Option<ActiveCaptureState>>>,
+    timeline_enabled: Arc<AtomicBool>,
     vram_budget_bytes: u64,
     next_persistent_id: AtomicU64,
     telemetry: Mutex<StepTelemetry>,
@@ -391,6 +443,9 @@ impl StepCtx {
             loras: LoraSet::empty_arc(),
             cancel: Arc::new(AtomicBool::new(false)),
             capturing: Arc::new(AtomicBool::new(false)),
+            no_graph_depth: Arc::new(AtomicUsize::new(0)),
+            active_capture: Arc::new(Mutex::new(None)),
+            timeline_enabled: Arc::new(AtomicBool::new(false)),
             vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
             next_persistent_id: AtomicU64::new(1),
             telemetry: Mutex::new(StepTelemetry {
@@ -415,6 +470,9 @@ impl StepCtx {
             loras: LoraSet::empty_arc(),
             cancel: Arc::new(AtomicBool::new(false)),
             capturing: Arc::new(AtomicBool::new(false)),
+            no_graph_depth: Arc::new(AtomicUsize::new(0)),
+            active_capture: Arc::new(Mutex::new(None)),
+            timeline_enabled: Arc::new(AtomicBool::new(false)),
             vram_budget_bytes,
             next_persistent_id: AtomicU64::new(1),
             telemetry: Mutex::new(StepTelemetry {
@@ -455,11 +513,54 @@ impl StepCtx {
         self
     }
 
+    /// Enable lightweight `memory_viz`-style arena scope & VMM pin/eviction timeline recording
+    /// on this [`StepCtx`] (disabled by default for zero overhead).
+    pub fn with_timeline(self, enabled: bool) -> Self {
+        self.timeline_enabled.store(enabled, Ordering::Release);
+        self
+    }
+
+    /// Toggle lightweight timeline recording at runtime.
+    pub fn set_timeline_enabled(&self, enabled: bool) {
+        self.timeline_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Record one timeline event if timeline tracing is enabled on this context.
+    pub fn record_timeline_event(&self, kind: &str, label: Option<&str>) {
+        if !self.timeline_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let vmm = self.engine.vmm_telemetry();
+        let cursor_bytes = self.scratch.cursor();
+        let high_water_bytes = self.scratch.high_water_bytes();
+        let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = t.timeline.len() as u64;
+        let step = t.step_index;
+        t.timeline.push(MemoryTimelineEvent {
+            seq,
+            step,
+            kind: kind.to_owned(),
+            cursor_bytes,
+            high_water_bytes,
+            vmm_resident_bytes: vmm.map_or(0, |v| v.resident_bytes),
+            vmm_evictions: vmm.map_or(0, |v| v.evictions),
+            label: label.map(str::to_owned),
+        });
+    }
+
+    /// Export current [`StepTelemetry`] + recorded timeline events as pretty-printed JSON.
+    pub fn export_timeline_json(&self) -> Result<String> {
+        self.telemetry().to_timeline_json()
+    }
+
     /// Reset scratch bump cursor to `0` for a fresh denoising step.
     pub fn begin_step(&self) -> u64 {
         let step = self.scratch.begin_step();
-        let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-        t.step_index = step;
+        {
+            let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            t.step_index = step;
+        }
+        self.record_timeline_event("begin_step", None);
         step
     }
 
@@ -509,7 +610,196 @@ impl StepCtx {
     /// rewinds cleanly on exit (even if `f` returns an error), and its epoch is invalidated.
     pub fn scope<R>(&self, f: impl FnOnce(&StepCtx) -> Result<R>) -> Result<R> {
         let _guard = self.scratch.enter_scope();
-        f(self)
+        self.record_timeline_event("scope_enter", None);
+        let res = f(self);
+        drop(_guard);
+        self.record_timeline_event("scope_exit", None);
+        res
+    }
+
+    /// Mutable variant of [`Self::scope`] allowing [`Self::no_graph`] calls inside a lexical
+    /// scratch scope while still rewinding every temporary allocation on exit or panic.
+    pub fn scope_mut<R>(&mut self, f: impl FnOnce(&mut StepCtx) -> Result<R>) -> Result<R> {
+        let _guard = self.scratch.enter_scope();
+        self.record_timeline_event("scope_enter", None);
+        let res = f(self);
+        drop(_guard);
+        self.record_timeline_event("scope_exit", None);
+        res
+    }
+
+    /// Breakable CUDA Graph escape hatch (`Capturing -> Eager -> Capturing`).
+    ///
+    /// Executes `f(self)` eagerly even when invoked inside an active [`crate::v1::graph::StepGraph`]
+    /// capture region (e.g., for multi-GPU NCCL Ulysses All-to-All, dynamic host transfers, or
+    /// Sol sparse-attention planning):
+    /// - On outermost `0 -> 1` entry during capture: finishes & launches the open CUDA graph
+    ///   segment, clears `is_capturing()`, unfreezes `ScratchArena`, drops `varena::GlobalCaptureGuard`,
+    ///   and records `f` as a replayable `GraphSegment::Eager` thunk (never holding `cuda.runtime`!).
+    /// - Supports nested `no_graph` calls cleanly (`no_graph_depth`).
+    /// - On outermost `1 -> 0` exit when `f` returns `Ok(())`: re-freezes `ScratchArena`, restores
+    ///   `is_capturing() == true`, and begins the next CUDA graph segment.
+    /// - On error or panic inside `f`: never calls `cuStreamEndCapture` on an uncaptured stream
+    ///   and leaves the owning `StepGraph` slot cleanly in `GraphState::WarmedUp`.
+    pub fn no_graph<F>(&mut self, f: F) -> Result<()>
+    where
+        F: Fn(&mut StepCtx) -> Result<()> + Send + Sync + 'static,
+    {
+        struct NoGraphDepthGuard {
+            depth: Arc<AtomicUsize>,
+        }
+        impl Drop for NoGraphDepthGuard {
+            fn drop(&mut self) {
+                self.depth.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        let thunk: EagerThunk = Arc::new(f);
+        let prev_depth = self.no_graph_depth.fetch_add(1, Ordering::AcqRel);
+        let depth_guard = NoGraphDepthGuard {
+            depth: Arc::clone(&self.no_graph_depth),
+        };
+
+        // Outermost 0 -> 1 transition during an active StepGraph capture: close & launch the open
+        // graph segment, release capture guards, and record `thunk` on the replay tape.
+        let mut broke_capture = false;
+        if prev_depth == 0 {
+            let mut cap_slot = self
+                .active_capture
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut st) = *cap_slot {
+                broke_capture = true;
+                let cursor_now = self.scratch.cursor();
+                if st.segment_open {
+                    st.segment_open = false;
+                    #[cfg(feature = "cuda")]
+                    if self.engine.is_cuda() {
+                        let cuda = self.engine.cuda_inner()?;
+                        let slot =
+                            cuda.graph_slot_for((st.block_id, st.phase_id, st.next_seg_idx))?;
+                        let guard = st.varena_guard.take();
+                        let end_res = cuda.end_and_launch_capture_segment(slot, guard);
+                        if let Err(err) = end_res {
+                            self.capturing.store(false, Ordering::Release);
+                            self.scratch.unfreeze();
+                            st.failed = true;
+                            return Err(err);
+                        }
+                        st.segments.push(GraphSegment::Graph(Some(slot)));
+                        st.segment_cursors.push(cursor_now);
+                    } else {
+                        st.segments.push(GraphSegment::Graph(None));
+                        st.segment_cursors.push(cursor_now);
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    {
+                        st.segments.push(GraphSegment::Graph(None));
+                        st.segment_cursors.push(cursor_now);
+                    }
+                    st.next_seg_idx = st.next_seg_idx.checked_add(1).ok_or_else(|| {
+                        st.failed = true;
+                        Error::Schedule(
+                            "StepGraph exceeded maximum 65535 segments in one block".into(),
+                        )
+                    })?;
+                }
+                st.segments.push(GraphSegment::Eager(Arc::clone(&thunk)));
+                st.segment_cursors.push(cursor_now);
+                self.capturing.store(false, Ordering::Release);
+                self.scratch.unfreeze();
+            }
+        }
+        if broke_capture {
+            self.record_timeline_event("graph_break_enter", None);
+        }
+
+        // Execute user eager thunk with ZERO capture/runtime locks held!
+        let res = thunk(self);
+        drop(depth_guard);
+
+        if broke_capture {
+            self.record_timeline_event("graph_break_exit", None);
+            let mut cap_slot = self
+                .active_capture
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut st) = *cap_slot {
+                if res.is_err() {
+                    st.failed = true;
+                    return res;
+                }
+                // Outermost 1 -> 0 transition on Ok: re-enter capture for the next segment!
+                self.capturing.store(true, Ordering::Release);
+                self.scratch.freeze();
+                #[cfg(feature = "cuda")]
+                if self.engine.is_cuda() {
+                    let cuda = match self.engine.cuda_inner() {
+                        Ok(c) => c,
+                        Err(err) => {
+                            self.capturing.store(false, Ordering::Release);
+                            self.scratch.unfreeze();
+                            st.failed = true;
+                            return Err(err);
+                        }
+                    };
+                    let next_slot =
+                        match cuda.graph_slot_for((st.block_id, st.phase_id, st.next_seg_idx)) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                self.capturing.store(false, Ordering::Release);
+                                self.scratch.unfreeze();
+                                st.failed = true;
+                                return Err(err);
+                            }
+                        };
+                    match cuda.begin_capture_segment(next_slot) {
+                        Ok(guard) => {
+                            st.varena_guard = guard;
+                            st.segment_open = true;
+                        }
+                        Err(err) => {
+                            self.capturing.store(false, Ordering::Release);
+                            self.scratch.unfreeze();
+                            st.failed = true;
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    st.segment_open = true;
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    st.segment_open = true;
+                }
+            }
+        }
+
+        res
+    }
+
+    /// Current nesting depth of active [`Self::no_graph`] blocks (`0` when not inside `no_graph`).
+    #[inline]
+    pub fn no_graph_depth(&self) -> usize {
+        self.no_graph_depth.load(Ordering::Acquire)
+    }
+
+    /// Execute a recorded [`EagerThunk`] during segmented [`crate::v1::graph::StepGraph`] replay
+    /// while maintaining exact `no_graph_depth` nesting semantics (panic-safe RAII decrement).
+    pub(crate) fn run_replayed_eager_thunk(&mut self, thunk: &EagerThunk) -> Result<()> {
+        struct ReplayDepthGuard {
+            depth: Arc<AtomicUsize>,
+        }
+        impl Drop for ReplayDepthGuard {
+            fn drop(&mut self) {
+                self.depth.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.no_graph_depth.fetch_add(1, Ordering::AcqRel);
+        let _guard = ReplayDepthGuard {
+            depth: Arc::clone(&self.no_graph_depth),
+        };
+        thunk(self)
     }
 
     /// Execute `f` with a newly allocated output tensor living in the **parent** scratch frame
@@ -761,6 +1051,11 @@ impl StepCtx {
         if !pg.is_distributed() {
             return Ok(local.clone());
         }
+        if self.is_capturing() {
+            return Err(Error::Schedule(
+                "gather_sequence (NCCL AllGather) cannot run inside a CUDA graph capture segment; wrap it in ctx.no_graph(...)".into(),
+            ));
+        }
         if local.ndim() == 4 && local.dim(0)? != 1 {
             return Err(Error::Unsupported(format!(
                 "gather_sequence on 4D [B, S, H, D] tensor requires batch=1 (got shape {:?}); gather [S, H, D] or per-batch slice instead",
@@ -797,6 +1092,11 @@ impl StepCtx {
         };
         if !pg.is_distributed() {
             return Ok(local.clone());
+        }
+        if self.is_capturing() {
+            return Err(Error::Schedule(
+                "gather_sequence (NCCL AllGather) cannot run inside a CUDA graph capture segment; wrap it in ctx.no_graph(...)".into(),
+            ));
         }
         if !global_seq_len.is_multiple_of(pg.world_size()) {
             return Err(Error::Unsupported(format!(
@@ -889,7 +1189,7 @@ impl StepCtx {
         self.vram_budget_bytes
     }
 
-    /// Snapshot current execution & scratch telemetry.
+    /// Snapshot current execution & scratch telemetry (including live VMM telemetry if active).
     pub fn telemetry(&self) -> StepTelemetry {
         let mut snap = self
             .telemetry
@@ -900,6 +1200,7 @@ impl StepCtx {
         snap.scratch_capacity_bytes = self.scratch.capacity_bytes();
         snap.scratch_allocations = self.scratch.alloc_count();
         snap.scope_entries = self.scratch.scope_entries();
+        snap.vmm = self.engine.vmm_telemetry();
         snap
     }
 
@@ -919,6 +1220,10 @@ impl StepCtx {
 
     pub(crate) fn capturing_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.capturing)
+    }
+
+    pub(crate) fn active_capture_slot(&self) -> Arc<Mutex<Option<ActiveCaptureState>>> {
+        Arc::clone(&self.active_capture)
     }
 
     pub(crate) fn record_block_executed(&self) {
@@ -1144,6 +1449,31 @@ mod tests {
             ctx.scratch().cursor(),
             pre_cursor,
             "scoped_out must rewind parent cursor on panic"
+        );
+    }
+
+    #[test]
+    fn step_telemetry_timeline_json_export() {
+        let ctx = StepCtx::new(64 * 1024).with_timeline(true);
+        ctx.begin_step();
+        ctx.scope(|s| {
+            let _a = s.alloc([32, 32], DType::Bf16)?;
+            s.record_timeline_event("vmm_pin", Some("block_0"));
+            Ok(())
+        })
+        .unwrap();
+        let json = ctx.export_timeline_json().unwrap();
+        let parsed: StepTelemetry = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.step_index, 1);
+        assert!(parsed.scratch_high_water_bytes >= 32 * 32 * 2);
+        assert!(parsed.timeline.iter().any(|e| e.kind == "begin_step"));
+        assert!(parsed.timeline.iter().any(|e| e.kind == "scope_enter"));
+        assert!(parsed.timeline.iter().any(|e| e.kind == "scope_exit"));
+        assert!(
+            parsed
+                .timeline
+                .iter()
+                .any(|e| e.kind == "vmm_pin" && e.label.as_deref() == Some("block_0"))
         );
     }
 }

@@ -15,6 +15,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
 
 use crate::dist::UlyssesPlan;
 use crate::kernels::SmArch;
@@ -45,7 +48,7 @@ pub const DEFAULT_CUBLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_GRAPH_SLOTS: usize = 256;
 
 /// Vendor-neutral VMM streaming & DMA telemetry snapshot returned by [`Engine::vmm_telemetry`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct VmmTelemetry {
     pub resident_bytes: u64,
@@ -64,7 +67,7 @@ pub struct EngineConfig {
     pub arch_override: Option<SmArch>,
     pub sidecar_path: Option<PathBuf>,
     pub vram_budget_bytes: Option<u64>,
-    pub use_varena: bool,
+    pub use_vmm_streaming: bool,
     pub cublas_workspace_bytes: usize,
     pub max_graph_slots: usize,
 }
@@ -76,7 +79,7 @@ impl Default for EngineConfig {
             arch_override: None,
             sidecar_path: None,
             vram_budget_bytes: None,
-            use_varena: true,
+            use_vmm_streaming: true,
             cublas_workspace_bytes: DEFAULT_CUBLAS_WORKSPACE_BYTES,
             max_graph_slots: DEFAULT_MAX_GRAPH_SLOTS,
         }
@@ -108,14 +111,9 @@ impl EngineConfig {
         self
     }
 
-    pub fn with_use_varena(mut self, use_varena: bool) -> Self {
-        self.use_varena = use_varena;
-        self
-    }
-
-    /// Alias for [`Self::with_use_varena`] using vendor-neutral VMM streaming terminology.
+    /// Enable or disable demand-paged CUDA VMM weight streaming (enabled by default).
     pub fn with_vmm_streaming(mut self, enabled: bool) -> Self {
-        self.use_varena = enabled;
+        self.use_vmm_streaming = enabled;
         self
     }
 
@@ -131,12 +129,14 @@ impl EngineConfig {
 }
 
 type CpuWeightMap = HashMap<(String, String), Arc<Vec<u8>>>;
+type CpuWeightSeedMap = HashMap<(String, String), u64>;
 
 /// CPU in-memory slab & weight storage backing [`Engine::cpu`].
 #[derive(Debug, Default)]
 pub(crate) struct CpuEngineInner {
     scratch_slabs: Mutex<HashMap<u64, Vec<u8>>>,
     weight_bufs: Mutex<CpuWeightMap>,
+    weight_seeds: Mutex<CpuWeightSeedMap>,
 }
 
 #[cfg(feature = "cuda")]
@@ -159,7 +159,7 @@ pub(crate) struct CudaEngineInner {
     cublas_workspace: DeviceBuf,
     scratch_slabs: Mutex<HashMap<u64, DeviceBuf>>,
     weight_regions: Mutex<HashMap<String, Arc<BoundBlockRegion>>>,
-    graph_slots: Mutex<HashMap<(usize, u16), usize>>,
+    graph_slots: Mutex<HashMap<(usize, u16, u16), usize>>,
     next_graph_slot: Mutex<usize>,
     max_graph_slots: usize,
     cublas: CublasLt,
@@ -193,7 +193,7 @@ impl fmt::Debug for CudaEngineInner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CudaEngineInner")
             .field("device", &self.device)
-            .field("use_varena", &self.varena_device.is_some())
+            .field("use_vmm_streaming", &self.varena_device.is_some())
             .field("max_graph_slots", &self.max_graph_slots)
             .finish()
     }
@@ -262,7 +262,7 @@ impl Engine {
             }
         };
 
-        let varena_device = if config.use_varena {
+        let varena_device = if config.use_vmm_streaming {
             varena::activate(config.device, false).map_err(map_varena_err)?;
             if let Some(limit) = config.vram_budget_bytes {
                 let lim_usize = usize::try_from(limit).map_err(|_| {
@@ -374,8 +374,9 @@ impl Engine {
         !self.is_cuda()
     }
 
+    /// Returns `true` when CUDA demand-paged VMM streaming is enabled on this engine.
     #[inline]
-    pub fn use_varena(&self) -> bool {
+    pub fn use_vmm_streaming(&self) -> bool {
         #[cfg(feature = "cuda")]
         {
             matches!(
@@ -387,12 +388,6 @@ impl Engine {
         {
             false
         }
-    }
-
-    /// Alias for [`Self::use_varena`] using vendor-neutral VMM streaming terminology.
-    #[inline]
-    pub fn use_vmm_streaming(&self) -> bool {
-        self.use_varena()
     }
 
     /// Query `(used_bytes, total_bytes)` of GPU device memory (`None` on CPU).
@@ -480,6 +475,10 @@ impl Engine {
         match &self.backend {
             EngineBackend::Cpu(cpu) => {
                 cpu.weight_bufs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                cpu.weight_seeds
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
@@ -807,6 +806,18 @@ impl Engine {
             EngineBackend::Cpu(cpu) => {
                 let mut map = cpu.weight_bufs.lock().unwrap_or_else(|e| e.into_inner());
                 map.insert((group, key), bytes);
+            }
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(_) => {}
+        }
+    }
+
+    /// Register deterministic synthetic fallback seed for `(group, key)` on a CPU engine.
+    pub(crate) fn register_cpu_weight_seed(&self, group: String, key: String, seed: u64) {
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => {
+                let mut map = cpu.weight_seeds.lock().unwrap_or_else(|e| e.into_inner());
+                map.insert((group, key), seed);
             }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(_) => {}
@@ -1237,8 +1248,8 @@ impl CudaEngineInner {
         Ok(pair)
     }
 
-    /// Assign or retrieve a dense `CUgraphExec` slot index for `(block_id, phase_id)`.
-    pub(crate) fn graph_slot_for(&self, key: (usize, u16)) -> Result<usize> {
+    /// Assign or retrieve a dense `CUgraphExec` slot index for `(block_id, phase_id, seg_idx)`.
+    pub(crate) fn graph_slot_for(&self, key: (usize, u16, u16)) -> Result<usize> {
         let mut slots = self.graph_slots.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&slot) = slots.get(&key) {
             return Ok(slot);
@@ -1256,31 +1267,62 @@ impl CudaEngineInner {
         Ok(slot)
     }
 
-    /// Capture a `CUgraphExec` into `slot` (wrapped in `varena::enter_capture` when `varena` is active)
-    /// and immediately launch it so the capture step also produces its GPU output.
+    /// Begin capturing a graph segment into `slot` without retaining `self.runtime`'s mutex across
+    /// user recording code (enables breakable CUDA graphs via `StepCtx::no_graph`).
     ///
-    /// Synchronizes `compute_stream` before replacing an existing `CUgraphExec` handle so no
+    /// Synchronizes `compute_stream` before overwriting an existing `CUgraphExec` handle so no
     /// in-flight replay of the old graph is destroyed while still executing on GPU.
-    pub(crate) fn capture_and_launch_graph(
+    pub(crate) fn begin_capture_segment(
         &self,
         slot: usize,
-        record: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Option<varena::GlobalCaptureGuard>> {
+        let has_prior = {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            rt.block_graph(slot).is_some()
+        };
+        if has_prior {
+            self.sync_compute_stream()?;
+        }
         let cap_guard = if self.varena_device.is_some() {
             Some(varena::enter_capture(self.device).map_err(map_varena_err)?)
         } else {
             None
         };
-        let mut rt = self.runtime.try_lock().map_err(|_| {
-            Error::Schedule("nested or concurrent CUDA graph capture on the same Engine".into())
-        })?;
-        if rt.block_graph(slot).is_some() {
-            self.sync_compute_stream()?;
+        let res = {
+            let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            rt.begin_stream_capture()
+        };
+        if let Err(err) = res {
+            drop(cap_guard);
+            return Err(err);
         }
-        let res = rt.capture_block_graph(slot, record);
+        Ok(cap_guard)
+    }
+
+    /// End the currently open capture segment, store its instantiated `CUgraphExec` in `slot`,
+    /// drop `cap_guard`, and immediately launch the segment so the capture step also executes.
+    pub(crate) fn end_and_launch_capture_segment(
+        &self,
+        slot: usize,
+        cap_guard: Option<varena::GlobalCaptureGuard>,
+    ) -> Result<()> {
+        let end_res = {
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            rt.end_and_store_block_graph(slot)
+        };
         drop(cap_guard);
-        res?;
+        end_res?;
+        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.launch_block_graph(slot)
+    }
+
+    /// Abort an actively open capture segment (called strictly when `segment_open == true`)
+    /// and release `cap_guard`.
+    pub(crate) fn abort_capture_segment(&self, cap_guard: Option<varena::GlobalCaptureGuard>) {
+        if let Ok(rt) = self.runtime.lock() {
+            rt.abort_stream_capture();
+        }
+        drop(cap_guard);
     }
 
     /// Replay a previously captured `CUgraphExec` slot on the compute stream.
@@ -1298,12 +1340,15 @@ impl CudaEngineInner {
 
 /// NCCL multi-GPU state owned by [`ProcessGroup`].
 ///
-/// Field declaration order guarantees `workspaces` (`DeviceBuf`s) and `world` drop strictly
-/// BEFORE `engine` (and its retained CUDA primary context).
+/// Field declaration order enforces exact safe Rust teardown:
+/// 1. `world` drops FIRST so NCCL communicators revoke/destroy while `workspaces` (`DeviceBuf`s)
+///    and the CUDA primary context are still live (preventing peer GPU page faults / Xid errors).
+/// 2. `workspaces` (`DeviceBuf`s) drops SECOND (`cuMemFree` only after NCCL communicators close).
+/// 3. `engine` (retaining the CUDA primary context) drops LAST.
 #[cfg(feature = "cuda")]
 struct NcclGroupState {
-    workspaces: Mutex<HashMap<(usize, usize, usize, usize), UlyssesRankWorkspace>>,
     world: Arc<NcclWorld>,
+    workspaces: Mutex<HashMap<(usize, usize, usize, usize), UlyssesRankWorkspace>>,
     engine: Mutex<Option<Arc<Engine>>>,
 }
 
@@ -1351,8 +1396,52 @@ impl ProcessGroup {
         }))
     }
 
+    /// Safe multi-GPU constructor initializing a full clique of [`ProcessGroup`] handles across
+    /// `devices` without exposing `strassen::nccl_ffi` to model crates.
+    ///
+    /// - Returns a single no-op [`ProcessGroup::single`] when `devices.len() == 1`.
+    /// - Under `--features cuda` with `devices.len() > 1`, initializes a shared `NcclWorld`
+    ///   clique via `ncclCommInitAll` and returns one `Arc<ProcessGroup>` per rank.
+    pub fn init_all(devices: &[i32]) -> Result<Vec<Arc<Self>>> {
+        if devices.is_empty() {
+            return Err(Error::Config(
+                "ProcessGroup::init_all requires at least 1 CUDA device".into(),
+            ));
+        }
+        for (idx, &dev) in devices.iter().enumerate() {
+            if dev < 0 {
+                return Err(Error::Config(format!(
+                    "ProcessGroup::init_all invalid negative device ordinal {dev} at rank {idx}"
+                )));
+            }
+            if devices[..idx].contains(&dev) {
+                return Err(Error::Config(format!(
+                    "ProcessGroup::init_all duplicate device ordinal {dev} in {devices:?}"
+                )));
+            }
+        }
+        if devices.len() == 1 {
+            return Ok(vec![Self::single()]);
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let world = Arc::new(NcclWorld::new(devices)?);
+            (0..devices.len())
+                .map(|rank| Self::nccl(Arc::clone(&world), rank))
+                .collect()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Err(Error::CudaUnavailable(format!(
+                "ProcessGroup::init_all with {} devices requires --features cuda",
+                devices.len()
+            )))
+        }
+    }
+
     /// Live NCCL-backed multi-GPU process group for one rank inside an [`NcclWorld`].
     #[cfg(feature = "cuda")]
+    #[doc(hidden)]
     pub fn nccl(world: Arc<NcclWorld>, rank: usize) -> Result<Arc<Self>> {
         let world_size = world.world_size();
         if rank >= world_size {
@@ -1364,11 +1453,31 @@ impl ProcessGroup {
             world_size,
             rank,
             nccl: Some(NcclGroupState {
-                workspaces: Mutex::new(HashMap::new()),
                 world,
+                workspaces: Mutex::new(HashMap::new()),
                 engine: Mutex::new(None),
             }),
         }))
+    }
+
+    /// Revoke all NCCL communicators in this clique on cancellation (`ncclCommRevoke` + poll
+    /// `ncclCommGetAsyncError` + fallback `ncclCommAbort` on timeout) so peer GPUs never hit
+    /// page faults / Xid errors when aborting mid-All-to-All. No-op on single-GPU or CPU.
+    pub fn revoke_on_cancel(&self, #[allow(unused_variables)] timeout: Duration) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(ref nccl) = self.nccl {
+            return nccl.world.revoke_and_wait(timeout);
+        }
+        Ok(())
+    }
+
+    /// Linked NCCL library version integer when backed by a live NCCL clique (`None` on single-GPU/CPU).
+    pub fn nccl_version(&self) -> Option<i32> {
+        #[cfg(feature = "cuda")]
+        if let Some(ref nccl) = self.nccl {
+            return Some(nccl.world.version());
+        }
+        None
     }
 
     #[inline]
@@ -1534,21 +1643,36 @@ fn read_contiguous_bytes_cpu(
         }
         StorageRef::Weight(slice) => {
             let map = cpu.weight_bufs.lock().unwrap_or_else(|e| e.into_inner());
-            let buf = map
+            if let Some(buf) = map.get(&(slice.group.clone(), slice.key.clone())) {
+                let end = view_off + byte_len;
+                return buf.get(view_off..end).map(|s| s.to_vec()).ok_or_else(|| {
+                    Error::Weights(format!(
+                        "weight slice [{view_off}..{end}) out of bounds for {} B buffer",
+                        buf.len()
+                    ))
+                });
+            }
+            drop(map);
+            let seed = cpu
+                .weight_seeds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .get(&(slice.group.clone(), slice.key.clone()))
+                .copied()
+                .unwrap_or(0x57A5_5E11);
+            let total_elems = slice.byte_len / tensor.dtype().byte_size().max(1);
+            let vals = synthesize_weight_f32(&slice.key, seed, total_elems, tensor.shape());
+            let synth_bytes = encode_f32_to_bytes(&vals, tensor.dtype())?;
+            let end = view_off + byte_len;
+            synth_bytes
+                .get(view_off..end)
+                .map(|s| s.to_vec())
                 .ok_or_else(|| {
                     Error::Weights(format!(
-                        "weight {:?} (group {:?}) has no CPU host bytes registered",
-                        slice.key, slice.group
+                        "synthetic weight slice [{view_off}..{end}) out of bounds for {} B buffer",
+                        synth_bytes.len()
                     ))
-                })?;
-            let end = view_off + byte_len;
-            buf.get(view_off..end).map(|s| s.to_vec()).ok_or_else(|| {
-                Error::Weights(format!(
-                    "weight slice [{view_off}..{end}) out of bounds for {} B buffer",
-                    buf.len()
-                ))
-            })
+                })
         }
     }
 }
@@ -1630,15 +1754,21 @@ fn read_strided_f32_cpu(cpu: &CpuEngineInner, tensor: &Tensor) -> Result<Vec<f32
         }
         StorageRef::Weight(slice) => {
             let map = cpu.weight_bufs.lock().unwrap_or_else(|e| e.into_inner());
-            let buf = map
+            if let Some(buf) = map.get(&(slice.group.clone(), slice.key.clone())) {
+                return extract(buf, 0);
+            }
+            drop(map);
+            let seed = cpu
+                .weight_seeds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .get(&(slice.group.clone(), slice.key.clone()))
-                .ok_or_else(|| {
-                    Error::Weights(format!(
-                        "weight {:?} (group {:?}) has no CPU host bytes registered",
-                        slice.key, slice.group
-                    ))
-                })?;
-            extract(buf, 0)
+                .copied()
+                .unwrap_or(0x57A5_5E11);
+            let total_elems = slice.byte_len / dtype.byte_size().max(1);
+            let vals = synthesize_weight_f32(&slice.key, seed, total_elems, shape);
+            let synth_bytes = encode_f32_to_bytes(&vals, dtype)?;
+            extract(&synth_bytes, 0)
         }
     }
 }
@@ -1753,6 +1883,9 @@ fn decode_one_f32(chunk: &[u8], dtype: DType) -> Result<f32> {
         DType::I8 => Ok((chunk[0] as i8) as f32),
         DType::U8 => Ok(f32::from(chunk[0])),
         DType::I32 => Ok(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f32),
+        DType::I64 => Ok(i64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]) as f32),
         other => Err(Error::Unsupported(format!(
             "CPU f32 decode does not support dtype {other}"
         ))),
@@ -1794,6 +1927,10 @@ fn encode_one_f32(v: f32, dtype: DType, dst: &mut [u8]) -> Result<()> {
         }
         DType::I32 => {
             dst.copy_from_slice(&(v.round() as i32).to_le_bytes());
+            Ok(())
+        }
+        DType::I64 => {
+            dst.copy_from_slice(&(v.round() as i64).to_le_bytes());
             Ok(())
         }
         other => Err(Error::Unsupported(format!(
@@ -1922,6 +2059,28 @@ mod tests {
         assert_eq!(plan.head_count(2), 4);
         assert!(ProcessGroup::simulated_cpu(4, 4).is_err());
         assert!(ProcessGroup::simulated_cpu(0, 0).is_err());
+
+        // Safe ProcessGroup::init_all validation + single-device fast path + revoke_on_cancel no-op
+        assert!(ProcessGroup::init_all(&[]).is_err());
+        assert!(ProcessGroup::init_all(&[-1]).is_err());
+        assert!(ProcessGroup::init_all(&[0, 1, 0]).is_err());
+        let single_vec = ProcessGroup::init_all(&[0]).unwrap();
+        assert_eq!(single_vec.len(), 1);
+        assert_eq!(single_vec[0].world_size(), 1);
+        assert_eq!(single_vec[0].rank(), 0);
+        assert_eq!(single_vec[0].nccl_version(), None);
+        assert!(single_vec[0].revoke_on_cancel(Duration::from_millis(10)).is_ok());
+
+        // EngineConfig::with_vmm_streaming
+        let cfg = EngineConfig::new().with_vmm_streaming(false);
+        assert!(!cfg.use_vmm_streaming);
+        assert!(!engine.use_vmm_streaming());
+
+        // DType::I64 encode/decode roundtrip
+        let enc = encode_f32_to_bytes(&[42.0, -7.0], DType::I64).unwrap();
+        assert_eq!(enc.len(), 16);
+        let dec = decode_bytes_to_f32(&enc, DType::I64).unwrap();
+        assert_eq!(dec, vec![42.0, -7.0]);
     }
 
     #[test]

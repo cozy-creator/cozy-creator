@@ -306,7 +306,7 @@ impl VaeDecoderInner {
             let packed = cfg.packed_latent_channels() as usize;
             let bn = w.pp("bn");
             (
-                Some(bn.tensor_dtype("num_batches_tracked", [], strassen::v1::tensor::DType::I32)?),
+                Some(bn.tensor_dtype("num_batches_tracked", [], strassen::v1::tensor::DType::I64)?),
                 Some(bn.tensor_dtype("running_mean", [packed], strassen::v1::tensor::DType::F32)?),
                 Some(bn.tensor_dtype("running_var", [packed], strassen::v1::tensor::DType::F32)?),
             )

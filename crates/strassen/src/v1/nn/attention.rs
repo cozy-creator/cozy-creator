@@ -463,6 +463,11 @@ impl Attention {
             } else {
                 (ctx.alloc([b, s_q, h_q, d], out.dtype())?, true)
             };
+            if ctx.is_capturing() {
+                return Err(Error::Schedule(
+                    "Ulysses NCCL All-to-All cannot execute inside a CUDA graph capture segment; wrap attention in ctx.no_graph(...)".into(),
+                ));
+            }
             let out_t_va = cuda.resolve_va(&out_target)?;
             pg.ulysses_sdpa_bf16(
                 ctx.engine(),

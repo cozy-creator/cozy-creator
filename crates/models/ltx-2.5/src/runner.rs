@@ -14,14 +14,14 @@ use strassen::kernels::QuantLane;
 use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, TaskKind};
 use strassen::models::ModelFamily;
 use strassen::nn::{
-    AdalnTable, AttnSpec, Attention, LayerNorm, LayerScale, Linear, RMSNorm, RopeLayout, RopeTable,
-    cat, euler_step_in_place, gate_residual_in_place, gelu_tanh, silu,
+    AdalnTable, AttnSpec, Attention, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable,
+    affine_modulate, euler_step_in_place, gate_residual_in_place, gelu_tanh, silu,
 };
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::tensor::LatentStats;
 use strassen::v1::graph::{StepGraph, geometry_hash};
 use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader};
+use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
 
 use crate::{
     LTX25_FPS, Ltx25Config, Ltx25Error, Ltx25LatentGrid, Ltx25Model, Ltx25ScheduleKind,
@@ -82,22 +82,6 @@ impl AdaLnSingle {
     }
 }
 
-/// Wrap a 2D `[num_params, dim]` LTX-2.5 table tensor into `strassen::nn::AdalnTable`.
-fn load_2d_adaln_table(
-    loader: &WeightLoader,
-    name: &str,
-    num_params: usize,
-    dim: usize,
-) -> strassen::Result<AdalnTable> {
-    let table = loader.tensor(name, [num_params, dim])?;
-    Ok(AdalnTable {
-        table,
-        num_rows: 1,
-        num_params,
-        dim,
-    })
-}
-
 /// Pinned shared embedders, modulation MLPs, keyframe pos emb, and output heads (59 tensors).
 #[derive(Debug, Clone)]
 pub struct Ltx25Pinned {
@@ -111,7 +95,7 @@ pub struct Ltx25Pinned {
     pub av_ca_audio_gate: AdaLnSingle,
     pub prompt_adaln: Option<AdaLnSingle>,
     pub audio_prompt_adaln: Option<AdaLnSingle>,
-    pub keyframes_abs_pos_embedding: Option<LayerScale>,
+    pub keyframes_abs_pos_embedding: Option<WeightTensor>,
     pub scale_shift_table: AdalnTable,
     pub audio_scale_shift_table: AdalnTable,
     pub proj_out: Linear,
@@ -275,27 +259,11 @@ struct StepInputs<'a> {
     temb_ca_a: &'a Tensor,
     text_v: &'a Tensor,
     text_a: &'a Tensor,
-    ones_txt_v: &'a Tensor,
-    ones_txt_a: &'a Tensor,
     v_rope: &'a RopeTable,
     a_rope: &'a RopeTable,
     ca_v_rope: &'a RopeTable,
     ca_a_rope: &'a RopeTable,
     mod_frames: usize,
-}
-
-/// Affine modulation `out = x * (1 + scale) + shift` built from `strassen::nn` primitives.
-fn affine_modulate_prompt(
-    ctx: &StepCtx,
-    x: &Tensor,
-    shift: &Tensor,
-    scale: &Tensor,
-    ones: &Tensor,
-) -> strassen::Result<Tensor> {
-    let mut out = cat(ctx, &[x], 0)?;
-    gate_residual_in_place(ctx, &mut out, x, Some(scale))?;
-    gate_residual_in_place(ctx, &mut out, ones, Some(shift))?;
-    Ok(out)
 }
 
 impl Ltx25Block {
@@ -364,7 +332,7 @@ impl Ltx25Block {
                     let mp = ptbl.add_to_temb(sub, inp.temb_prompt_v, 1)?;
                     let sh = mp.narrow(0, 0, 1)?.squeeze(0)?;
                     let sc = mp.narrow(0, 1, 1)?.squeeze(0)?;
-                    affine_modulate_prompt(sub, inp.text_v, &sh, &sc, inp.ones_txt_v)?
+                    affine_modulate(sub, inp.text_v, &sh, &sc)?
                 } else {
                     inp.text_v.clone()
                 };
@@ -386,7 +354,7 @@ impl Ltx25Block {
                     let mp = ptbl.add_to_temb(sub, inp.temb_prompt_a, 1)?;
                     let sh = mp.narrow(0, 0, 1)?.squeeze(0)?;
                     let sc = mp.narrow(0, 1, 1)?.squeeze(0)?;
-                    affine_modulate_prompt(sub, inp.text_a, &sh, &sc, inp.ones_txt_a)?
+                    affine_modulate(sub, inp.text_a, &sh, &sc)?
                 } else {
                     inp.text_a.clone()
                 };
@@ -513,13 +481,12 @@ impl Ltx25Weights {
                     (None, None)
                 };
             let keyframes_abs_pos_embedding = if cfg.use_keyframes_abs_pos_embedding {
-                let scale = l.tensor("keyframes_abs_pos_embedding", [1, vd])?;
-                Some(LayerScale { scale, dim: vd })
+                Some(l.tensor("keyframes_abs_pos_embedding", [1, vd])?)
             } else {
                 None
             };
-            let scale_shift_table = load_2d_adaln_table(l, "scale_shift_table", 2, vd)?;
-            let audio_scale_shift_table = load_2d_adaln_table(l, "audio_scale_shift_table", 2, ad)?;
+            let scale_shift_table = l.adaln_table_2d("scale_shift_table", 2, vd)?;
+            let audio_scale_shift_table = l.adaln_table_2d("audio_scale_shift_table", 2, ad)?;
             let proj_out = l.linear_bias_no_quant("proj_out", vd, cfg.out_channels as usize)?;
             let audio_proj_out =
                 l.linear_bias_no_quant("audio_proj_out", ad, cfg.audio_out_channels as usize)?;
@@ -547,27 +514,22 @@ impl Ltx25Weights {
             |i| format!("transformer_blocks.{i}"),
             |i, l| {
                 let p = l.pp(format!("transformer_blocks.{i}"));
-            let scale_shift_table = load_2d_adaln_table(&p, "scale_shift_table", v_mod, vd)?;
+            let scale_shift_table = p.adaln_table_2d("scale_shift_table", v_mod, vd)?;
             let audio_scale_shift_table =
-                load_2d_adaln_table(&p, "audio_scale_shift_table", a_mod, ad)?;
+                p.adaln_table_2d("audio_scale_shift_table", a_mod, ad)?;
             let (prompt_scale_shift_table, audio_prompt_scale_shift_table) =
                 if cfg.prompt_modulation() {
                     (
-                        Some(load_2d_adaln_table(&p, "prompt_scale_shift_table", 2, vd)?),
-                        Some(load_2d_adaln_table(
-                            &p,
-                            "audio_prompt_scale_shift_table",
-                            2,
-                            ad,
-                        )?),
+                        Some(p.adaln_table_2d("prompt_scale_shift_table", 2, vd)?),
+                        Some(p.adaln_table_2d("audio_prompt_scale_shift_table", 2, ad)?),
                     )
                 } else {
                     (None, None)
                 };
             let video_ca_table =
-                load_2d_adaln_table(&p, "video_a2v_cross_attn_scale_shift_table", 5, vd)?;
+                p.adaln_table_2d("video_a2v_cross_attn_scale_shift_table", 5, vd)?;
             let audio_ca_table =
-                load_2d_adaln_table(&p, "audio_a2v_cross_attn_scale_shift_table", 5, ad)?;
+                p.adaln_table_2d("audio_a2v_cross_attn_scale_shift_table", 5, ad)?;
 
             let attn1 = Ltx25Attn::load(
                 &p,
@@ -785,8 +747,6 @@ impl Ltx25Pipeline {
             ctx.from_host_bf16(audio_latent_bf16, [ta, cfg.audio_in_channels as usize])?;
         let text_v = ctx.from_host_bf16(text_video_bf16, [text_tokens, vd])?;
         let text_a = ctx.from_host_bf16(text_audio_bf16, [text_tokens, ad])?;
-        let ones_txt_v = ctx.from_host_f32_as_bf16(&vec![1.0f32; text_tokens * vd], [text_tokens, vd])?;
-        let ones_txt_a = ctx.from_host_f32_as_bf16(&vec![1.0f32; text_tokens * ad], [text_tokens, ad])?;
         let ones_f0 = if i2v && cfg.use_keyframes_abs_pos_embedding {
             Some(ctx.from_host_f32_as_bf16(
                 &vec![1.0f32; grid.tokens_per_frame() * vd],
@@ -893,7 +853,7 @@ impl Ltx25Pipeline {
                         (&self.weights.pinned.keyframes_abs_pos_embedding, &ones_f0)
                 {
                     let mut f0 = video_hidden.narrow(0, 0, grid.tokens_per_frame())?;
-                    kf.apply_residual_in_place(&ctx, &mut f0, ones0)?;
+                    gate_residual_in_place(&ctx, &mut f0, ones0, Some(kf.as_tensor()))?;
                 }
                 self.weights
                     .pinned
@@ -980,8 +940,6 @@ impl Ltx25Pipeline {
                 temb_ca_a: &temb_ca_a,
                 text_v: &text_v,
                 text_a: &text_a,
-                ones_txt_v: &ones_txt_v,
-                ones_txt_a: &ones_txt_a,
                 v_rope: &v_rope,
                 a_rope: &a_rope,
                 ca_v_rope: &ca_v_rope,
@@ -1295,16 +1253,10 @@ pub fn run_cuda_benchmark(cfg: &Ltx25BenchConfig) -> Result<Ltx25BenchReport> {
             "specify either --store <PATH> or --synthetic".into(),
         ));
     }
-    if !cfg.use_vmm {
-        return Err(strassen::Error::Unsupported(
-            "--no-vmm requires EngineConfig::with_vmm_streaming (pending strassen v1 rename)".into(),
-        )
-        .into());
-    }
-
     let mut eng_cfg = EngineConfig::new()
         .with_device(cfg.device)
-        .with_sidecar_path(cfg.sidecar_path.clone());
+        .with_sidecar_path(cfg.sidecar_path.clone())
+        .with_vmm_streaming(cfg.use_vmm);
     if let Some(lim) = cfg.vram_limit_bytes {
         eng_cfg = eng_cfg.with_vram_budget_bytes(lim);
     }

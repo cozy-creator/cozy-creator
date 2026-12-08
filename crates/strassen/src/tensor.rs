@@ -100,6 +100,7 @@ pub enum DType {
     U8,
     Fp8E4m3,
     I32,
+    I64,
 }
 
 impl DType {
@@ -110,6 +111,7 @@ impl DType {
             Self::I8 | Self::U8 | Self::Fp8E4m3 => 1,
             Self::Bf16 | Self::Fp16 => 2,
             Self::F32 | Self::I32 => 4,
+            Self::I64 => 8,
         }
     }
 
@@ -124,6 +126,7 @@ impl DType {
             Self::U8 => "u8",
             Self::Fp8E4m3 => "fp8_e4m3",
             Self::I32 => "i32",
+            Self::I64 => "i64",
         }
     }
 }

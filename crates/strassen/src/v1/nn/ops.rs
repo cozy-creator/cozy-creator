@@ -171,6 +171,181 @@ pub fn swiglu(ctx: &StepCtx, x: &Tensor, gate_first: bool) -> Result<Tensor> {
     Ok(out)
 }
 
+/// Fused SwiGLU activation over separate `gate` and `up` tensors of identical shape and dtype:
+/// `out = silu(gate) * up` (calls `silu_mul_bf16` directly on CUDA with zero `nn::cat` copy!).
+pub fn swiglu_split(ctx: &StepCtx, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+    gate.validate_live()?;
+    up.validate_live()?;
+    if gate.ndim() == 0 {
+        return Err(Error::Config("nn::swiglu_split requires rank >= 1".into()));
+    }
+    if gate.shape() != up.shape() {
+        return Err(Error::Config(format!(
+            "nn::swiglu_split shape mismatch: gate={:?}, up={:?}",
+            gate.shape(),
+            up.shape()
+        )));
+    }
+    if gate.dtype() != up.dtype() {
+        return Err(Error::Config(format!(
+            "nn::swiglu_split dtype mismatch: gate={}, up={}",
+            gate.dtype(),
+            up.dtype()
+        )));
+    }
+    let inner = gate.dim(-1)?;
+    if inner == 0 {
+        return Err(Error::Config(format!(
+            "nn::swiglu_split requires positive last dim, got shape {:?}",
+            gate.shape()
+        )));
+    }
+    let gate_c = contiguous(ctx, gate)?;
+    let up_c = contiguous(ctx, up)?;
+    let out = ctx.alloc_like(&gate_c)?;
+    #[cfg(feature = "cuda")]
+    let rows = gate_c.numel() / inner;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        if gate_c.dtype() != DType::Bf16 {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::swiglu_split currently requires BF16 (got {})",
+                gate_c.dtype()
+            )));
+        }
+        let cuda = ctx.engine().cuda_inner()?;
+        let gate_va = cuda.resolve_va(&gate_c)?;
+        let up_va = cuda.resolve_va(&up_c)?;
+        let out_va = cuda.resolve_va(&out)?;
+        cuda.ops().silu_mul_bf16(
+            gate_va,
+            Some(up_va),
+            out_va,
+            rows as i64,
+            inner as i32,
+            inner as i64,
+            inner as i64,
+            true,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let g_vals = ctx.engine().read_tensor_f32_cpu(&gate_c)?;
+    let u_vals = ctx.engine().read_tensor_f32_cpu(&up_c)?;
+    let res: Vec<f32> = g_vals
+        .iter()
+        .zip(u_vals.iter())
+        .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+        .collect();
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+/// Pure affine AdaLN modulation without normalization:
+/// `out = x * (1 + scale) + shift`.
+///
+/// Supports broadcast `[D]`, `[1, D]`, per-frame `[F, D]`, and per-token `[S, D]` modulation
+/// shapes on both CPU and CUDA (100% CUDA Graph safe, zero host `ones` tensor required).
+pub fn affine_modulate(
+    ctx: &StepCtx,
+    x: &Tensor,
+    shift: &Tensor,
+    scale: &Tensor,
+) -> Result<Tensor> {
+    x.validate_live()?;
+    shift.validate_live()?;
+    scale.validate_live()?;
+    if x.ndim() == 0 {
+        return Err(Error::Config(
+            "nn::affine_modulate requires rank >= 1".into(),
+        ));
+    }
+    if x.dtype() != shift.dtype() || x.dtype() != scale.dtype() {
+        return Err(Error::Config(format!(
+            "nn::affine_modulate dtype mismatch: x={}, shift={}, scale={}",
+            x.dtype(),
+            shift.dtype(),
+            scale.dtype()
+        )));
+    }
+    let cols = x.dim(-1)?;
+    let x_c = contiguous(ctx, x)?;
+    let rows = x_c.numel() / cols.max(1);
+    let (shift_rows, rows_per_shift) =
+        resolve_rows_per_mod("nn::affine_modulate(shift)", rows, cols, shift)?;
+    let (scale_rows, rows_per_scale) =
+        resolve_rows_per_mod("nn::affine_modulate(scale)", rows, cols, scale)?;
+    let out = ctx.alloc_like(&x_c)?;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        if x_c.dtype() != DType::Bf16 {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::affine_modulate currently requires BF16 (got {})",
+                x_c.dtype()
+            )));
+        }
+        let mut out_mut = out;
+        copy_into(ctx, &x_c, &mut out_mut)?;
+        gate_residual_in_place(ctx, &mut out_mut, &x_c, Some(scale))?;
+        let sh_c = contiguous(ctx, shift)?;
+        if shift_rows == rows && sh_c.shape() == out_mut.shape() {
+            add_in_place(ctx, &mut out_mut, &sh_c)?;
+        } else {
+            let cuda = ctx.engine().cuda_inner()?;
+            let out_va = cuda.resolve_va(&out_mut)?;
+            let sh_va = cuda.resolve_va(&sh_c)?;
+            let rpf = rows_per_shift.max(1) as usize;
+            let row_bytes = (cols * DType::Bf16.byte_size()) as u64;
+            for f in 0..shift_rows {
+                let dst_va = out_va + (f * rpf) as u64 * row_bytes;
+                let bias_va = sh_va + f as u64 * row_bytes;
+                if cuda
+                    .ops()
+                    .add_bias_bf16(
+                        dst_va,
+                        bias_va,
+                        rpf as i64,
+                        cols as i32,
+                        cuda.compute_stream(),
+                    )
+                    .is_err()
+                {
+                    let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                        Error::Kernel(
+                            "CUDA sidecar missing strassen_add_bias_bf16 for nn::affine_modulate"
+                                .into(),
+                        )
+                    })?;
+                    conv_ops.add_bias_bf16(dst_va, bias_va, rpf, cols, cuda.compute_stream())?;
+                }
+            }
+        }
+        return Ok(out_mut);
+    }
+
+    let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let sh_vals = ctx.engine().read_tensor_f32_cpu(shift)?;
+    let sc_vals = ctx.engine().read_tensor_f32_cpu(scale)?;
+    let rps_sh = rows_per_shift.max(1) as usize;
+    let rps_sc = rows_per_scale.max(1) as usize;
+    let mut res = Vec::with_capacity(x_vals.len());
+    for r in 0..rows {
+        let mr_sh = (r / rps_sh).min(shift_rows - 1);
+        let mr_sc = (r / rps_sc).min(scale_rows - 1);
+        for c in 0..cols {
+            let xv = x_vals[r * cols + c];
+            let sc = sc_vals[mr_sc * cols + c];
+            let sh = sh_vals[mr_sh * cols + c];
+            res.push(xv * (1.0 + sc) + sh);
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
 /// Fused GeGLU activation over `[..., 2 * inner_dim] -> [..., inner_dim]`:
 /// `x[..., :inner] * gelu_erf(x[..., inner:])` (exact `GELU(approximate="none")`, matching
 /// CUDA `geglu_bf16_kernel` in `strassen_conv_vae.cu`).

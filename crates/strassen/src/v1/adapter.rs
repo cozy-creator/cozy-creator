@@ -29,6 +29,8 @@ pub enum QuantPreference {
     ForceFp16,
     ForceInt8,
     ForceFp8,
+    ForceFp8Tensorwise,
+    ForceNvfp4,
     ForceSvdq,
     ForceW4A8,
 }
@@ -76,6 +78,25 @@ impl QuantPolicy {
         }
     }
 
+    /// Force every quantizable layer to execute in the specified [`QuantLane`] (unless overridden
+    /// via [`Self::with_layer_override`]).
+    pub fn force(lane: QuantLane) -> Self {
+        let preference = match lane {
+            QuantLane::Bf16 => QuantPreference::ForceBf16,
+            QuantLane::Fp16 => QuantPreference::ForceFp16,
+            QuantLane::Fp8Rowwise => QuantPreference::ForceFp8,
+            QuantLane::Fp8Tensorwise => QuantPreference::ForceFp8Tensorwise,
+            QuantLane::Int8ConvRot => QuantPreference::ForceInt8,
+            QuantLane::Nvfp4 => QuantPreference::ForceNvfp4,
+            QuantLane::SvdqNvfp4 => QuantPreference::ForceSvdq,
+            QuantLane::W4A8ConvRot => QuantPreference::ForceW4A8,
+        };
+        Self {
+            preference,
+            layer_overrides: BTreeMap::new(),
+        }
+    }
+
     pub fn with_layer_override(
         mut self,
         key_or_prefix: impl Into<String>,
@@ -116,6 +137,8 @@ impl QuantPolicy {
             QuantPreference::ForceFp16 => QuantLane::Fp16,
             QuantPreference::ForceInt8 => QuantLane::Int8ConvRot,
             QuantPreference::ForceFp8 => QuantLane::Fp8Rowwise,
+            QuantPreference::ForceFp8Tensorwise => QuantLane::Fp8Tensorwise,
+            QuantPreference::ForceNvfp4 => QuantLane::Nvfp4,
             QuantPreference::ForceSvdq => QuantLane::SvdqNvfp4,
             QuantPreference::ForceW4A8 => QuantLane::W4A8ConvRot,
         }
