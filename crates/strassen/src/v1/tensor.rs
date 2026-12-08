@@ -7,14 +7,19 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::ops::{Deref, Index, Range};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+#[cfg(feature = "cuda")]
+use crate::cuda_ffi::DeviceBuf;
 pub use crate::tensor::DType;
-use crate::v1::ctx::ScratchEpochTracker;
+use crate::v1::ctx::{ScratchEpochTracker, StepCtx};
+#[cfg(feature = "cuda")]
+use crate::v1::engine::Engine;
 use crate::{Error, Result};
 
 /// Maximum supported tensor rank for inline stack-allocated [`DimVec`] shapes and strides.
@@ -563,12 +568,53 @@ pub enum Layout {
     Strided,
 }
 
+/// Internal backing storage owned by a [`PersistentHandle`].
+///
+/// Under `--features cuda`, the `Cuda` variant declares `Arc<DeviceBuf>` BEFORE `Arc<Engine>` so
+/// Rust's field drop order guarantees the `DeviceBuf` (`cuMemFree_v2`) drops strictly BEFORE the
+/// `Engine`'s retained CUDA primary context.
+#[derive(Clone, Default)]
+pub(crate) enum PersistentBacking {
+    #[default]
+    Empty,
+    Cpu(Arc<Mutex<Vec<u8>>>),
+    #[cfg(feature = "cuda")]
+    Cuda(Arc<DeviceBuf>, #[allow(dead_code)] Arc<Engine>),
+}
+
 /// Safe opaque handle to a persistent allocation (no raw pointers exposed).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub struct PersistentHandle {
     id: u64,
     byte_len: usize,
     label: Option<String>,
+    backing: PersistentBacking,
+}
+
+impl fmt::Debug for PersistentHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersistentHandle")
+            .field("id", &self.id)
+            .field("byte_len", &self.byte_len)
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
+impl PartialEq for PersistentHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.byte_len == other.byte_len && self.label == other.label
+    }
+}
+
+impl Eq for PersistentHandle {}
+
+impl Hash for PersistentHandle {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+        self.byte_len.hash(state);
+        self.label.hash(state);
+    }
 }
 
 impl PersistentHandle {
@@ -578,6 +624,36 @@ impl PersistentHandle {
             id,
             byte_len,
             label,
+            backing: PersistentBacking::Empty,
+        }
+    }
+
+    pub(crate) fn with_backing(
+        id: u64,
+        byte_len: usize,
+        label: Option<String>,
+        backing: PersistentBacking,
+    ) -> Self {
+        Self {
+            id,
+            byte_len,
+            label,
+            backing,
+        }
+    }
+
+    pub(crate) fn cpu_buf(&self) -> Option<&Arc<Mutex<Vec<u8>>>> {
+        match &self.backing {
+            PersistentBacking::Cpu(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn cuda_buf(&self) -> Option<&Arc<DeviceBuf>> {
+        match &self.backing {
+            PersistentBacking::Cuda(b, _) => Some(b),
+            _ => None,
         }
     }
 
@@ -798,6 +874,29 @@ impl Tensor {
     #[inline]
     pub fn byte_len(&self) -> usize {
         self.numel() * self.dtype.byte_size()
+    }
+
+    /// Total spanned byte footprint relative to `view_byte_offset()` covering the highest
+    /// addressable element of this tensor (equals `byte_len()` for contiguous tensors, and
+    /// `((sum_i (shape[i] - 1) * strides[i]) + 1) * elem_bytes` for non-empty strided views).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn storage_span_bytes(&self) -> Result<usize> {
+        if self.numel() == 0 {
+            return Ok(0);
+        }
+        let mut max_elem: usize = 0;
+        for (&dim, &stride) in self.shape.as_slice().iter().zip(self.strides.as_slice().iter()) {
+            let term = (dim - 1)
+                .checked_mul(stride)
+                .ok_or_else(|| Error::Config("tensor storage span element overflow".into()))?;
+            max_elem = max_elem
+                .checked_add(term)
+                .ok_or_else(|| Error::Config("tensor storage span element overflow".into()))?;
+        }
+        max_elem
+            .checked_add(1)
+            .and_then(|elems| elems.checked_mul(self.dtype.byte_size()))
+            .ok_or_else(|| Error::Config("tensor storage span byte overflow".into()))
     }
 
     /// View byte offset relative to the start of `storage`.
@@ -1201,6 +1300,38 @@ impl Tensor {
             out.layout = Layout::Strided;
         }
         Ok(out)
+    }
+
+    /// Materialize a contiguous copy in `ctx` scratch if non-contiguous (zero-cost clone if
+    /// already contiguous).
+    pub fn contiguous(&self, ctx: &StepCtx) -> Result<Tensor> {
+        crate::v1::nn::contiguous(ctx, self)
+    }
+
+    /// Convert layout (e.g. `Layout::Nchw <-> Layout::Nhwc`) into a contiguous scratch tensor.
+    pub fn to_layout(&self, ctx: &StepCtx, layout: Layout) -> Result<Tensor> {
+        crate::v1::nn::to_layout(ctx, self, layout)
+    }
+
+    /// Cast element dtype into a contiguous scratch tensor (zero-cost clone if dtype matches
+    /// and already contiguous).
+    pub fn to_dtype(&self, ctx: &StepCtx, dtype: DType) -> Result<Tensor> {
+        crate::v1::nn::to_dtype(ctx, self, dtype)
+    }
+
+    /// Concatenate `tensors` along `dim` into a contiguous scratch tensor.
+    pub fn cat(ctx: &StepCtx, tensors: &[&Tensor], dim: isize) -> Result<Tensor> {
+        crate::v1::nn::cat(ctx, tensors, dim)
+    }
+
+    /// Download this tensor's contiguous bytes to host memory (rejected loudly during capture).
+    pub fn to_host_bytes(&self, ctx: &StepCtx) -> Result<Vec<u8>> {
+        ctx.to_host_bytes(self)
+    }
+
+    /// Download and decode this tensor's values as `Vec<f32>` (rejected loudly during capture).
+    pub fn to_host_f32(&self, ctx: &StepCtx) -> Result<Vec<f32>> {
+        ctx.to_host_f32(self)
     }
 }
 

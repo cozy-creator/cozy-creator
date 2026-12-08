@@ -1,0 +1,1600 @@
+//! Safe execution engine & multi-GPU Ulysses [`ProcessGroup`] (`strassen::v1::engine`).
+//!
+//! Encapsulates 100% of CUDA primary-context ownership, `cuBLASLt`, precompiled sidecar kernel
+//! handles (`StrassenKernelOps` + `StrassenConvVaeOps`), `varena` VMM device/upload plumbing,
+//! deterministic scratch slabs, and persistent device allocations behind a `#![forbid(unsafe_code)]`
+//! API.
+//!
+//! On CPU-only builds (or whenever [`Engine::cpu`] is selected for offline testing), provides an
+//! in-memory byte-slab execution backend so every `strassen::nn` module, scratch rewind invariant,
+//! and numerical parity check runs deterministically without a GPU.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use crate::dist::UlyssesPlan;
+use crate::kernels::SmArch;
+use crate::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+use crate::v1::ctx::DEFAULT_VRAM_BUDGET_BYTES;
+use crate::v1::tensor::{DType, PersistentBacking, StorageRef, Tensor};
+use crate::v1::weights::WeightTensor;
+use crate::{Error, Result};
+
+#[cfg(feature = "cuda")]
+use crate::cuda_ffi::varena_bridge::{VarenaUploadContext, map_varena_err};
+#[cfg(feature = "cuda")]
+use crate::cuda_ffi::{
+    CuDevice, CuDevicePtr, CublasLt, CudaBlockGraphRuntime, CudaDriver, DeviceBuf,
+    StrassenConvVaeOps, StrassenKernelOps, StreamHandle,
+};
+#[cfg(feature = "cuda")]
+use crate::dist::gpu::UlyssesRankWorkspace;
+#[cfg(feature = "cuda")]
+use crate::nccl_ffi::{NcclDataType, NcclWorld};
+#[cfg(feature = "cuda")]
+use crate::weights::varena_bind::BoundBlockRegion;
+
+/// Default cuBLASLt workspace size (32 MiB — matches Ada/Hopper/Blackwell Tensor Core optimal tiles).
+pub const DEFAULT_CUBLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Default maximum per-block/phase `CUgraphExec` slots managed by an [`Engine`].
+pub const DEFAULT_MAX_GRAPH_SLOTS: usize = 256;
+
+/// Configuration for initializing a live CUDA [`Engine`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct EngineConfig {
+    pub device: i32,
+    pub arch_override: Option<SmArch>,
+    pub sidecar_path: Option<PathBuf>,
+    pub vram_budget_bytes: Option<u64>,
+    pub use_varena: bool,
+    pub cublas_workspace_bytes: usize,
+    pub max_graph_slots: usize,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            device: 0,
+            arch_override: None,
+            sidecar_path: None,
+            vram_budget_bytes: None,
+            use_varena: true,
+            cublas_workspace_bytes: DEFAULT_CUBLAS_WORKSPACE_BYTES,
+            max_graph_slots: DEFAULT_MAX_GRAPH_SLOTS,
+        }
+    }
+}
+
+impl EngineConfig {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_device(mut self, device: i32) -> Self {
+        self.device = device;
+        self
+    }
+
+    pub fn with_arch_override(mut self, arch: SmArch) -> Self {
+        self.arch_override = Some(arch);
+        self
+    }
+
+    pub fn with_sidecar_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.sidecar_path = Some(path.into());
+        self
+    }
+
+    pub fn with_vram_budget_bytes(mut self, bytes: u64) -> Self {
+        self.vram_budget_bytes = Some(bytes);
+        self
+    }
+
+    pub fn with_use_varena(mut self, use_varena: bool) -> Self {
+        self.use_varena = use_varena;
+        self
+    }
+
+    pub fn with_cublas_workspace_bytes(mut self, bytes: usize) -> Self {
+        self.cublas_workspace_bytes = bytes;
+        self
+    }
+
+    pub fn with_max_graph_slots(mut self, slots: usize) -> Self {
+        self.max_graph_slots = slots;
+        self
+    }
+}
+
+type CpuWeightMap = HashMap<(String, String), Arc<Vec<u8>>>;
+
+/// CPU in-memory slab & weight storage backing [`Engine::cpu`].
+#[derive(Debug, Default)]
+pub(crate) struct CpuEngineInner {
+    scratch_slabs: Mutex<HashMap<u64, Vec<u8>>>,
+    weight_bufs: Mutex<CpuWeightMap>,
+}
+
+#[cfg(feature = "cuda")]
+type LoraBufCache = HashMap<String, (Arc<DeviceBuf>, Arc<DeviceBuf>)>;
+
+/// Live CUDA backend owned by [`Engine`] under `--features cuda`.
+///
+/// Field declaration order enforces exact safe Rust teardown order:
+/// 1. `Drop::drop` explicitly destroys all `CUgraphExec` handles on `runtime` FIRST while
+///    sidecar fatbins (`ops`, `conv_vae_ops`) and `cublas` are still loaded.
+/// 2. GPU buffers (`lora_cache`, `conv_im2col_buf`, `conv_out_buf`, `cublas_workspace`,
+///    `scratch_slabs`) and `weight_regions` (`varena::Region` / standalone `DeviceBuf`) drop.
+/// 3. `cublas`, `ops`, `conv_vae_ops`, `varena_upload` drop.
+/// 4. `runtime` (retaining the CUDA primary context) drops LAST.
+#[cfg(feature = "cuda")]
+pub(crate) struct CudaEngineInner {
+    lora_cache: Mutex<LoraBufCache>,
+    conv_im2col_buf: Mutex<Option<DeviceBuf>>,
+    conv_out_buf: Mutex<Option<DeviceBuf>>,
+    cublas_workspace: DeviceBuf,
+    scratch_slabs: Mutex<HashMap<u64, DeviceBuf>>,
+    weight_regions: Mutex<HashMap<String, Arc<BoundBlockRegion>>>,
+    graph_slots: Mutex<HashMap<(usize, u16), usize>>,
+    next_graph_slot: Mutex<usize>,
+    max_graph_slots: usize,
+    cublas: CublasLt,
+    ops: StrassenKernelOps,
+    conv_vae_ops: Option<StrassenConvVaeOps>,
+    varena_upload: Option<Arc<VarenaUploadContext>>,
+    varena_device: Option<&'static varena::Device>,
+    device: CuDevice,
+    compute_stream: StreamHandle,
+    copy_stream: StreamHandle,
+    driver: Arc<CudaDriver>,
+    runtime: Mutex<CudaBlockGraphRuntime>,
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for CudaEngineInner {
+    fn drop(&mut self) {
+        // Destroy all captured `CUgraphExec` handles BEFORE `ops` / `conv_vae_ops` / `cublas`
+        // unload their dynamically loaded fatbins!
+        if let Ok(mut rt) = self.runtime.lock() {
+            rt.destroy_block_graphs();
+        }
+        if let Some(ref upload) = self.varena_upload {
+            let _ = upload.sync_copy_stream();
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl fmt::Debug for CudaEngineInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CudaEngineInner")
+            .field("device", &self.device)
+            .field("use_varena", &self.varena_device.is_some())
+            .field("max_graph_slots", &self.max_graph_slots)
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum EngineBackend {
+    Cpu(CpuEngineInner),
+    #[cfg(feature = "cuda")]
+    Cuda(Box<CudaEngineInner>),
+}
+
+/// Unified safe execution engine wrapping either a live CUDA runtime (`--features cuda`) or a
+/// deterministic CPU reference/dry-run backend ([`Engine::cpu`]).
+#[derive(Debug)]
+pub struct Engine {
+    arch: SmArch,
+    device_ordinal: i32,
+    sm_count: i32,
+    vram_budget_bytes: u64,
+    pub(crate) backend: EngineBackend,
+}
+
+impl Engine {
+    /// Construct a deterministic CPU reference & dry-run execution engine targeting `arch`.
+    ///
+    /// Available on both CPU-only and `--features cuda` builds so unit tests and offline
+    /// verification never require touching a physical GPU.
+    pub fn cpu(arch: SmArch) -> Arc<Self> {
+        Arc::new(Self {
+            arch,
+            device_ordinal: -1,
+            sm_count: 1,
+            vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
+            backend: EngineBackend::Cpu(CpuEngineInner::default()),
+        })
+    }
+
+    /// Construct a CPU engine with an explicit VRAM budget override (useful for testing
+    /// 6 GiB streaming & chunking heuristics offline).
+    pub fn cpu_with_vram_budget(arch: SmArch, vram_budget_bytes: u64) -> Arc<Self> {
+        Arc::new(Self {
+            arch,
+            device_ordinal: -1,
+            sm_count: 1,
+            vram_budget_bytes,
+            backend: EngineBackend::Cpu(CpuEngineInner::default()),
+        })
+    }
+
+    /// Initialize a live CUDA execution engine with primary context, `cuBLASLt`, precompiled
+    /// per-SM kernel sidecars, and optional `varena` VMM residency management.
+    #[cfg(feature = "cuda")]
+    pub fn cuda(config: EngineConfig) -> Result<Arc<Self>> {
+        // Query SM compute capability BEFORE `varena::activate` so no primary context is retained early.
+        let arch = match config.arch_override {
+            Some(a) => a,
+            None => {
+                let sm_code = CudaBlockGraphRuntime::query_device_sm_code(config.device)?;
+                SmArch::from_sm_code(sm_code).ok_or_else(|| {
+                    Error::UnsupportedArchitecture(format!(
+                        "unsupported CUDA compute capability sm_{sm_code} on device {}",
+                        config.device
+                    ))
+                })?
+            }
+        };
+
+        let varena_device = if config.use_varena {
+            varena::activate(config.device, false).map_err(map_varena_err)?;
+            if let Some(limit) = config.vram_budget_bytes {
+                let lim_usize = usize::try_from(limit).map_err(|_| {
+                    Error::Config(format!("vram_budget_bytes {limit} exceeds usize"))
+                })?;
+                varena::set_limit(config.device, Some(lim_usize)).map_err(map_varena_err)?;
+            }
+            Some(varena::Device::open(config.device).map_err(map_varena_err)?)
+        } else {
+            None
+        };
+
+        let runtime =
+            CudaBlockGraphRuntime::new_on_device(config.device, config.max_graph_slots)?;
+        let sm_count = runtime.sm_count()?;
+        let device = runtime.device();
+        let compute_stream = runtime.compute_stream_handle();
+        let copy_stream = runtime.copy_stream_handle();
+        let driver = runtime.driver_arc();
+
+        let cublas = CublasLt::load()?;
+        let ops = match &config.sidecar_path {
+            Some(path) => StrassenKernelOps::load(path)?,
+            None => StrassenKernelOps::discover_and_load(arch)?,
+        };
+        let conv_vae_ops = match &config.sidecar_path {
+            Some(path) => StrassenConvVaeOps::load(path).ok(),
+            None => StrassenConvVaeOps::discover_and_load(arch).ok(),
+        };
+
+        let cublas_workspace = runtime.alloc_buf(config.cublas_workspace_bytes.max(1024 * 1024))?;
+        let varena_upload = if varena_device.is_some() {
+            Some(Arc::new(VarenaUploadContext::from_runtime(&runtime)?))
+        } else {
+            None
+        };
+
+        let vram_budget_bytes = match config.vram_budget_bytes {
+            Some(lim) => lim,
+            None => runtime
+                .mem_info()
+                .map(|(_, total)| total as u64)
+                .unwrap_or(DEFAULT_VRAM_BUDGET_BYTES),
+        };
+
+        Ok(Arc::new(Self {
+            arch,
+            device_ordinal: config.device,
+            sm_count,
+            vram_budget_bytes,
+            backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
+                lora_cache: Mutex::new(HashMap::new()),
+                conv_im2col_buf: Mutex::new(None),
+                conv_out_buf: Mutex::new(None),
+                cublas_workspace,
+                scratch_slabs: Mutex::new(HashMap::new()),
+                weight_regions: Mutex::new(HashMap::new()),
+                graph_slots: Mutex::new(HashMap::new()),
+                next_graph_slot: Mutex::new(0),
+                max_graph_slots: config.max_graph_slots,
+                cublas,
+                ops,
+                conv_vae_ops,
+                varena_upload,
+                varena_device,
+                device,
+                compute_stream,
+                copy_stream,
+                driver,
+                runtime: Mutex::new(runtime),
+            })),
+        }))
+    }
+
+    #[inline]
+    pub fn arch(&self) -> SmArch {
+        self.arch
+    }
+
+    #[inline]
+    pub fn device_ordinal(&self) -> i32 {
+        self.device_ordinal
+    }
+
+    #[inline]
+    pub fn sm_count(&self) -> i32 {
+        self.sm_count
+    }
+
+    #[inline]
+    pub fn vram_budget_bytes(&self) -> u64 {
+        self.vram_budget_bytes
+    }
+
+    #[inline]
+    pub fn is_cuda(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            matches!(self.backend, EngineBackend::Cuda(_))
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn is_cpu(&self) -> bool {
+        !self.is_cuda()
+    }
+
+    #[inline]
+    pub fn use_varena(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            matches!(
+                &self.backend,
+                EngineBackend::Cuda(c) if c.varena_device.is_some()
+            )
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    /// Synchronize the compute stream (no-op on CPU).
+    pub fn sync_compute(&self) -> Result<()> {
+        match &self.backend {
+            EngineBackend::Cpu(_) => Ok(()),
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(c) => c.sync_compute_stream(),
+        }
+    }
+
+    /// Synchronize the async H2D copy stream (no-op on CPU).
+    pub fn sync_copy(&self) -> Result<()> {
+        match &self.backend {
+            EngineBackend::Cpu(_) => Ok(()),
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(c) => c.driver.synchronize_stream(c.copy_stream),
+        }
+    }
+
+    /// Ensure scratch slab `arena_id` has at least `capacity_bytes` of backing storage.
+    ///
+    /// When growing an existing CUDA slab, copies the live prefix `[0..live_prefix_bytes)` into
+    /// the new `DeviceBuf` and synchronizes `compute_stream` strictly BEFORE dropping the old
+    /// `DeviceBuf` so in-flight kernels never observe a use-after-free.
+    pub(crate) fn ensure_scratch_capacity(
+        &self,
+        arena_id: u64,
+        #[allow(unused_variables)] live_prefix_bytes: usize,
+        capacity_bytes: usize,
+    ) -> Result<()> {
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => {
+                let mut slabs = cpu.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
+                let buf = slabs.entry(arena_id).or_default();
+                if buf.len() < capacity_bytes {
+                    buf.resize(capacity_bytes, 0);
+                }
+                Ok(())
+            }
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => {
+                let mut slabs = cuda.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
+                let needs_alloc = slabs
+                    .get(&arena_id)
+                    .is_none_or(|buf| buf.bytes() < capacity_bytes);
+                if needs_alloc {
+                    let alloc_len = capacity_bytes.max(256);
+                    let new_buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
+                    if let Some(old_buf) = slabs.get(&arena_id) {
+                        let copy_len = live_prefix_bytes.min(old_buf.bytes()).min(new_buf.bytes());
+                        if copy_len > 0 {
+                            cuda.dtod_async(new_buf.ptr(), old_buf.ptr(), copy_len)?;
+                        }
+                        // Drain compute_stream strictly BEFORE dropping `old_buf` so any prior
+                        // in-flight kernels reading/writing `old_buf` complete first!
+                        cuda.sync_compute_stream()?;
+                    }
+                    slabs.insert(arena_id, new_buf);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Allocate backing storage for a persistent tensor of `byte_len` bytes.
+    pub(crate) fn alloc_persistent_backing(
+        self: &Arc<Self>,
+        byte_len: usize,
+    ) -> Result<PersistentBacking> {
+        match &self.backend {
+            EngineBackend::Cpu(_) => Ok(PersistentBacking::Cpu(Arc::new(Mutex::new(vec![
+                0u8;
+                byte_len
+            ])))),
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => {
+                let alloc_len = byte_len.max(256);
+                let buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
+                Ok(PersistentBacking::Cuda(Arc::new(buf), Arc::clone(self)))
+            }
+        }
+    }
+
+    /// Upload contiguous host bytes into persistent backing storage (GPU `DeviceBuf` on CUDA,
+    /// mutable CPU buffer on CPU).
+    pub(crate) fn upload_persistent_bytes(
+        self: &Arc<Self>,
+        data: &[u8],
+    ) -> Result<PersistentBacking> {
+        match &self.backend {
+            EngineBackend::Cpu(_) => Ok(PersistentBacking::Cpu(Arc::new(Mutex::new(
+                data.to_vec(),
+            )))),
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => {
+                let alloc_len = data.len().max(256);
+                let buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
+                if !data.is_empty() {
+                    buf.upload_sync(data, cuda.compute_stream)?;
+                }
+                Ok(PersistentBacking::Cuda(Arc::new(buf), Arc::clone(self)))
+            }
+        }
+    }
+
+    /// Register host weight bytes for `(group, key)` on a CPU engine.
+    pub(crate) fn register_cpu_weight(&self, group: String, key: String, bytes: Arc<Vec<u8>>) {
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => {
+                let mut map = cpu.weight_bufs.lock().unwrap_or_else(|e| e.into_inner());
+                map.insert((group, key), bytes);
+            }
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(_) => {}
+        }
+    }
+
+    /// Download a tensor's logical contiguous bytes to host memory (works on both CPU & CUDA).
+    pub(crate) fn download_tensor_bytes(&self, tensor: &Tensor) -> Result<Vec<u8>> {
+        tensor.validate_live()?;
+        if !tensor.is_contiguous() {
+            return Err(Error::Config(
+                "to_host_bytes requires a contiguous tensor; call tensor.contiguous(ctx) first"
+                    .into(),
+            ));
+        }
+        let byte_len = tensor.byte_len();
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => read_contiguous_bytes_cpu(cpu, tensor, byte_len),
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => match tensor.storage() {
+                StorageRef::Host(buf) => {
+                    let start = tensor.view_byte_offset();
+                    let end = start + byte_len;
+                    buf.get(start..end).map(|s| s.to_vec()).ok_or_else(|| {
+                        Error::Config(format!(
+                            "host tensor slice [{start}..{end}) out of bounds for {} B buffer",
+                            buf.len()
+                        ))
+                    })
+                }
+                _ => {
+                    if byte_len == 0 {
+                        return Ok(Vec::new());
+                    }
+                    let src_va = cuda.resolve_va(tensor)?;
+                    let tmp = DeviceBuf::alloc(Arc::clone(&cuda.driver), byte_len)?;
+                    cuda.dtod_async(tmp.ptr(), src_va, byte_len)?;
+                    let mut out = vec![0u8; byte_len];
+                    tmp.download_sync(&mut out, cuda.compute_stream)?;
+                    Ok(out)
+                }
+            },
+        }
+    }
+
+    /// Read any CPU-backed tensor (contiguous OR strided, any supported dtype) into logical
+    /// row-major `Vec<f32>`.
+    pub(crate) fn read_tensor_f32_cpu(&self, tensor: &Tensor) -> Result<Vec<f32>> {
+        tensor.validate_live()?;
+        #[allow(clippy::infallible_destructuring_match)]
+        let cpu = match &self.backend {
+            EngineBackend::Cpu(c) => c,
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(_) => {
+                return Err(Error::Config(
+                    "read_tensor_f32_cpu called on CUDA engine".into(),
+                ));
+            }
+        };
+        read_strided_f32_cpu(cpu, tensor)
+    }
+
+    /// Write logical row-major `f32` values into a mutable CPU-backed tensor (`Scratch` or
+    /// `Persistent`), respecting `shape`, `strides`, `view_byte_offset`, and `dtype`.
+    pub(crate) fn write_tensor_f32_cpu(&self, tensor: &Tensor, values: &[f32]) -> Result<()> {
+        tensor.validate_live()?;
+        let expected = tensor.numel();
+        if values.len() != expected {
+            return Err(Error::Config(format!(
+                "write_tensor_f32_cpu length mismatch: got {}, expected {} for shape {:?}",
+                values.len(),
+                expected,
+                tensor.shape()
+            )));
+        }
+        #[allow(clippy::infallible_destructuring_match)]
+        let cpu = match &self.backend {
+            EngineBackend::Cpu(c) => c,
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(_) => {
+                return Err(Error::Config(
+                    "write_tensor_f32_cpu called on CUDA engine".into(),
+                ));
+            }
+        };
+        write_strided_f32_cpu(cpu, tensor, values)
+    }
+
+    /// Read a [`WeightTensor`]'s logical `f32` values on CPU (uses explicit host data if present,
+    /// engine weight registry if registered, or deterministic small synthetic weights).
+    pub(crate) fn read_weight_f32_cpu(&self, w: &WeightTensor) -> Result<Vec<f32>> {
+        if let Some(bytes) = w.host_bytes() {
+            return decode_bytes_to_f32(bytes, w.dtype);
+        }
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => {
+                let map = cpu.weight_bufs.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(bytes) = map.get(&(w.group.clone(), w.key.clone())) {
+                    return decode_bytes_to_f32(bytes, w.dtype);
+                }
+            }
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(_) => {}
+        }
+        // Deterministic well-conditioned synthetic weights for offline CPU forward passes.
+        let numel = w.shape.numel()?;
+        let seed = w.synthetic_seed().unwrap_or(0x57A5_5E11);
+        let values = synthesize_weight_f32(&w.key, seed, numel, w.shape.as_slice());
+        // Quantize-roundtrip through w.dtype so BF16/FP16 synthetic weights match stored precision.
+        let encoded = encode_f32_to_bytes(&values, w.dtype)?;
+        decode_bytes_to_f32(&encoded, w.dtype)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn cuda_inner(&self) -> Result<&CudaEngineInner> {
+        match &self.backend {
+            EngineBackend::Cuda(c) => Ok(c),
+            EngineBackend::Cpu(_) => Err(Error::CudaUnavailable(
+                "operation requires a CUDA Engine (this StepCtx is backed by Engine::cpu)".into(),
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl CudaEngineInner {
+    #[inline]
+    pub(crate) fn device(&self) -> CuDevice {
+        self.device
+    }
+
+    #[inline]
+    pub(crate) fn compute_stream(&self) -> StreamHandle {
+        self.compute_stream
+    }
+
+    #[inline]
+    pub(crate) fn copy_stream(&self) -> StreamHandle {
+        self.copy_stream
+    }
+
+    #[inline]
+    pub(crate) fn cublas(&self) -> &CublasLt {
+        &self.cublas
+    }
+
+    #[inline]
+    pub(crate) fn ops(&self) -> &StrassenKernelOps {
+        &self.ops
+    }
+
+    #[inline]
+    pub(crate) fn conv_vae_ops(&self) -> Option<&StrassenConvVaeOps> {
+        self.conv_vae_ops.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn cublas_workspace(&self) -> &DeviceBuf {
+        &self.cublas_workspace
+    }
+
+    #[inline]
+    pub(crate) fn varena_device(&self) -> Option<&'static varena::Device> {
+        self.varena_device
+    }
+
+    #[inline]
+    pub(crate) fn varena_upload(&self) -> Option<Arc<VarenaUploadContext>> {
+        self.varena_upload.clone()
+    }
+
+    #[inline]
+    pub(crate) fn runtime(&self) -> &Mutex<CudaBlockGraphRuntime> {
+        &self.runtime
+    }
+
+    /// Lock-free async D2D copy on `compute_stream` (safe during CUDA Graph capture!).
+    pub(crate) fn dtod_async(&self, dst: CuDevicePtr, src: CuDevicePtr, bytes: usize) -> Result<()> {
+        self.driver
+            .dtod_on_stream(dst, src, bytes, self.compute_stream)
+    }
+
+    /// Lock-free strided 2D async D2D copy on `compute_stream` (safe during CUDA Graph capture!).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn memcpy_2d_dtod_async(
+        &self,
+        dst: CuDevicePtr,
+        dst_pitch: usize,
+        dst_x_bytes: usize,
+        src: CuDevicePtr,
+        src_pitch: usize,
+        src_x_bytes: usize,
+        width_bytes: usize,
+        height: usize,
+    ) -> Result<()> {
+        self.driver.memcpy_2d_dtod_on_stream(
+            dst,
+            dst_pitch,
+            dst_x_bytes,
+            src,
+            src_pitch,
+            src_x_bytes,
+            width_bytes,
+            height,
+            self.compute_stream,
+        )
+    }
+
+    /// Lock-free async byte-fill (`cuMemsetD8Async`) on `compute_stream` (safe during capture!).
+    pub(crate) fn memset_d8_async(&self, dst: CuDevicePtr, value: u8, bytes: usize) -> Result<()> {
+        self.driver
+            .memset_d8_on_stream(dst, value, bytes, self.compute_stream)
+    }
+
+    /// Synchronize `compute_stream` directly through `CudaDriver` (no runtime mutex needed).
+    pub(crate) fn sync_compute_stream(&self) -> Result<()> {
+        self.driver.synchronize_stream(self.compute_stream)
+    }
+
+    pub(crate) fn register_weight_region(&self, group: String, region: Arc<BoundBlockRegion>) {
+        let mut map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(group, region);
+    }
+
+    /// Resolve a `Tensor` to its CUDA device virtual address (including `view_byte_offset()`),
+    /// validating that `[offset .. offset + storage_span_bytes)` stays strictly within the backing
+    /// `DeviceBuf` / scratch slab / `varena::Region`.
+    pub(crate) fn resolve_va(&self, tensor: &Tensor) -> Result<CuDevicePtr> {
+        tensor.validate_live()?;
+        let view_off = tensor.view_byte_offset();
+        let span_bytes = tensor.storage_span_bytes()?;
+        match tensor.storage() {
+            StorageRef::Scratch {
+                arena_id,
+                byte_offset,
+                ..
+            } => {
+                let slabs = self.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
+                let slab = slabs.get(arena_id).ok_or_else(|| {
+                    Error::Schedule(format!(
+                        "scratch arena {arena_id} has no CUDA slab backing on this Engine"
+                    ))
+                })?;
+                let start = byte_offset
+                    .checked_add(view_off)
+                    .ok_or_else(|| Error::Schedule("scratch byte offset overflow".into()))?;
+                let end = start
+                    .checked_add(span_bytes)
+                    .ok_or_else(|| Error::Schedule("scratch byte span overflow".into()))?;
+                if end > slab.bytes() {
+                    return Err(Error::Schedule(format!(
+                        "scratch tensor span [{start}..{end}) exceeds CUDA slab capacity {} B",
+                        slab.bytes()
+                    )));
+                }
+                slab.ptr_at(start)
+            }
+            StorageRef::Persistent(handle) => {
+                let buf = handle.cuda_buf().ok_or_else(|| {
+                    Error::Schedule(format!(
+                        "persistent tensor id={} has no CUDA DeviceBuf backing",
+                        handle.id()
+                    ))
+                })?;
+                let end = view_off
+                    .checked_add(span_bytes)
+                    .ok_or_else(|| Error::Schedule("persistent tensor span overflow".into()))?;
+                if end > buf.bytes() {
+                    return Err(Error::Schedule(format!(
+                        "persistent tensor id={} span [{view_off}..{end}) exceeds DeviceBuf size {} B",
+                        handle.id(),
+                        buf.bytes()
+                    )));
+                }
+                buf.ptr_at(view_off)
+            }
+            StorageRef::Weight(slice) => {
+                let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
+                let region = map.get(&slice.group).ok_or_else(|| {
+                    Error::Weights(format!(
+                        "weight group {:?} (key {:?}) is not bound on this CUDA Engine",
+                        slice.group, slice.key
+                    ))
+                })?;
+                let base = region.tensor_va(&slice.key)?;
+                let rel = base.checked_sub(region.stable_va).ok_or_else(|| {
+                    Error::Weights(format!(
+                        "weight {:?} VA {base:#x} precedes region base {:#x}",
+                        slice.key, region.stable_va
+                    ))
+                })?;
+                let end = rel
+                    .checked_add(view_off as u64)
+                    .and_then(|v| v.checked_add(span_bytes as u64))
+                    .ok_or_else(|| Error::Weights("weight region span overflow".into()))?;
+                let region_cap = region.layout.aligned_bytes.max(256);
+                if end > region_cap {
+                    return Err(Error::Weights(format!(
+                        "weight {:?} span [{rel}+{}..{end}) exceeds bound region {:?} size {region_cap} B",
+                        slice.key, view_off, slice.group
+                    )));
+                }
+                Ok(base + view_off as u64)
+            }
+            StorageRef::Host(_) => Err(Error::Config(
+                "cannot pass a Host-only Tensor directly to a CUDA kernel; upload with ctx.from_host_bf16 / ctx.from_host_f32 first"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Resolve a named encoded part (e.g. `"scale"`, `"wscales"`, `"down"`, `"up"`) of a bound weight.
+    pub(crate) fn resolve_weight_part_va(&self, w: &WeightTensor, role: &str) -> Result<CuDevicePtr> {
+        let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
+        let region = map.get(&w.group).ok_or_else(|| {
+            Error::Weights(format!(
+                "weight group {:?} (key {:?}) is not bound on this CUDA Engine",
+                w.group, w.key
+            ))
+        })?;
+        region.tensor_part_va(&w.key, role)
+    }
+
+    /// Query the stored shape of a named encoded part (e.g. SVDQ `"down"` `[rank, K]`) on a bound weight.
+    pub(crate) fn resolve_weight_part_shape(&self, w: &WeightTensor, role: &str) -> Result<Vec<u64>> {
+        let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
+        let region = map.get(&w.group).ok_or_else(|| {
+            Error::Weights(format!(
+                "weight group {:?} (key {:?}) is not bound on this CUDA Engine",
+                w.group, w.key
+            ))
+        })?;
+        let tensor = region
+            .layout
+            .tensors
+            .iter()
+            .find(|t| t.key == w.key)
+            .ok_or_else(|| {
+                Error::Weights(format!(
+                    "weight {:?} not found in region {:?}",
+                    w.key, w.group
+                ))
+            })?;
+        let part = tensor
+            .parts
+            .iter()
+            .find(|p| p.role == role)
+            .ok_or_else(|| {
+                Error::Weights(format!(
+                    "weight {:?} missing encoded part role {role:?} in region {:?}",
+                    w.key, w.group
+                ))
+            })?;
+        Ok(part.shape.clone())
+    }
+
+    /// Ensure cached `im2col` & `conv_out` scratch buffers exist for `StrassenConvVaeOps::conv2d_bf16`.
+    ///
+    /// Rejects buffer growth during CUDA graph capture and synchronizes `compute_stream` before
+    /// replacing any previously allocated buffer so in-flight kernels never observe a UAF.
+    pub(crate) fn with_conv2d_scratch<R>(
+        &self,
+        min_im2col_bytes: usize,
+        min_out_bytes: usize,
+        is_capturing: bool,
+        f: impl FnOnce(&DeviceBuf, &DeviceBuf) -> Result<R>,
+    ) -> Result<R> {
+        let mut im2col = self.conv_im2col_buf.lock().unwrap_or_else(|e| e.into_inner());
+        if im2col.as_ref().is_none_or(|b| b.bytes() < min_im2col_bytes) {
+            if is_capturing {
+                return Err(Error::Schedule(format!(
+                    "Conv2d im2col scratch growth ({min_im2col_bytes} B) is forbidden during CUDA graph capture; warm up before capture"
+                )));
+            }
+            if im2col.is_some() {
+                self.sync_compute_stream()?;
+            }
+            let cap = min_im2col_bytes.max(16 * 1024 * 1024);
+            *im2col = Some(DeviceBuf::alloc(Arc::clone(&self.driver), cap)?);
+        }
+        let mut out_b = self.conv_out_buf.lock().unwrap_or_else(|e| e.into_inner());
+        if out_b.as_ref().is_none_or(|b| b.bytes() < min_out_bytes) {
+            if is_capturing {
+                return Err(Error::Schedule(format!(
+                    "Conv2d output scratch growth ({min_out_bytes} B) is forbidden during CUDA graph capture; warm up before capture"
+                )));
+            }
+            if out_b.is_some() {
+                self.sync_compute_stream()?;
+            }
+            let cap = min_out_bytes.max(16 * 1024 * 1024);
+            *out_b = Some(DeviceBuf::alloc(Arc::clone(&self.driver), cap)?);
+        }
+        f(
+            im2col.as_ref().expect("im2col just allocated"),
+            out_b.as_ref().expect("conv_out just allocated"),
+        )
+    }
+
+    /// Fetch or upload BF16 GPU `(down_A, up_B)` buffers for a runtime LoRA delta.
+    pub(crate) fn get_or_upload_lora_bf16(
+        &self,
+        cache_key: &str,
+        down_f32: &[f32],
+        up_f32: &[f32],
+        is_capturing: bool,
+    ) -> Result<(Arc<DeviceBuf>, Arc<DeviceBuf>)> {
+        {
+            let map = self.lora_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pair) = map.get(cache_key) {
+                return Ok((Arc::clone(&pair.0), Arc::clone(&pair.1)));
+            }
+        }
+        if is_capturing {
+            return Err(Error::Schedule(format!(
+                "runtime LoRA {cache_key:?} was not warmed up prior to CUDA graph capture"
+            )));
+        }
+        let down_bytes = encode_f32_to_bytes(down_f32, DType::Bf16)?;
+        let up_bytes = encode_f32_to_bytes(up_f32, DType::Bf16)?;
+        let down_buf = DeviceBuf::alloc(Arc::clone(&self.driver), down_bytes.len().max(256))?;
+        let up_buf = DeviceBuf::alloc(Arc::clone(&self.driver), up_bytes.len().max(256))?;
+        down_buf.upload_sync(&down_bytes, self.compute_stream)?;
+        up_buf.upload_sync(&up_bytes, self.compute_stream)?;
+        let pair = (Arc::new(down_buf), Arc::new(up_buf));
+        let mut map = self.lora_cache.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(cache_key.to_owned(), (Arc::clone(&pair.0), Arc::clone(&pair.1)));
+        Ok(pair)
+    }
+
+    /// Assign or retrieve a dense `CUgraphExec` slot index for `(block_id, phase_id)`.
+    pub(crate) fn graph_slot_for(&self, key: (usize, u16)) -> Result<usize> {
+        let mut slots = self.graph_slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&slot) = slots.get(&key) {
+            return Ok(slot);
+        }
+        let mut next = self.next_graph_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if *next >= self.max_graph_slots {
+            return Err(Error::Schedule(format!(
+                "StepGraph exceeded Engine max_graph_slots ({}); increase EngineConfig::max_graph_slots",
+                self.max_graph_slots
+            )));
+        }
+        let slot = *next;
+        *next += 1;
+        slots.insert(key, slot);
+        Ok(slot)
+    }
+
+    /// Capture a `CUgraphExec` into `slot` (wrapped in `varena::enter_capture` when `varena` is active)
+    /// and immediately launch it so the capture step also produces its GPU output.
+    ///
+    /// Synchronizes `compute_stream` before replacing an existing `CUgraphExec` handle so no
+    /// in-flight replay of the old graph is destroyed while still executing on GPU.
+    pub(crate) fn capture_and_launch_graph(
+        &self,
+        slot: usize,
+        record: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let cap_guard = if self.varena_device.is_some() {
+            Some(varena::enter_capture(self.device).map_err(map_varena_err)?)
+        } else {
+            None
+        };
+        let mut rt = self.runtime.try_lock().map_err(|_| {
+            Error::Schedule("nested or concurrent CUDA graph capture on the same Engine".into())
+        })?;
+        if rt.block_graph(slot).is_some() {
+            self.sync_compute_stream()?;
+        }
+        let res = rt.capture_block_graph(slot, record);
+        drop(cap_guard);
+        res?;
+        rt.launch_block_graph(slot)
+    }
+
+    /// Replay a previously captured `CUgraphExec` slot on the compute stream.
+    pub(crate) fn launch_graph(&self, slot: usize) -> Result<()> {
+        let rt = self.runtime.try_lock().map_err(|_| {
+            Error::Schedule("cannot launch CUDA graph while capture holds runtime lock".into())
+        })?;
+        rt.launch_block_graph(slot)
+    }
+}
+
+// ============================================================================
+// ProcessGroup (Transparent 1x..8x Ulysses Sequence Parallelism)
+// ============================================================================
+
+/// NCCL multi-GPU state owned by [`ProcessGroup`].
+///
+/// Field declaration order guarantees `workspaces` (`DeviceBuf`s) and `world` drop strictly
+/// BEFORE `engine` (and its retained CUDA primary context).
+#[cfg(feature = "cuda")]
+struct NcclGroupState {
+    workspaces: Mutex<HashMap<(usize, usize, usize, usize), UlyssesRankWorkspace>>,
+    world: Arc<NcclWorld>,
+    engine: Mutex<Option<Arc<Engine>>>,
+}
+
+/// Multi-GPU process group powering transparent 1×–8× Ulysses Sequence Parallelism inside
+/// [`crate::v1::nn::Attention`] and [`crate::v1::ctx::StepCtx`].
+pub struct ProcessGroup {
+    world_size: usize,
+    rank: usize,
+    #[cfg(feature = "cuda")]
+    nccl: Option<NcclGroupState>,
+}
+
+impl fmt::Debug for ProcessGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProcessGroup")
+            .field("world_size", &self.world_size)
+            .field("rank", &self.rank)
+            .finish()
+    }
+}
+
+impl ProcessGroup {
+    /// Single-rank (1× GPU or CPU) no-op process group.
+    pub fn single() -> Arc<Self> {
+        Arc::new(Self {
+            world_size: 1,
+            rank: 0,
+            #[cfg(feature = "cuda")]
+            nccl: None,
+        })
+    }
+
+    /// Simulated multi-rank process group for offline CPU Ulysses sharding/planning tests.
+    pub fn simulated_cpu(world_size: usize, rank: usize) -> Result<Arc<Self>> {
+        if world_size == 0 || rank >= world_size {
+            return Err(Error::Config(format!(
+                "invalid ProcessGroup rank={rank} for world_size={world_size}"
+            )));
+        }
+        Ok(Arc::new(Self {
+            world_size,
+            rank,
+            #[cfg(feature = "cuda")]
+            nccl: None,
+        }))
+    }
+
+    /// Live NCCL-backed multi-GPU process group for one rank inside an [`NcclWorld`].
+    #[cfg(feature = "cuda")]
+    pub fn nccl(world: Arc<NcclWorld>, rank: usize) -> Result<Arc<Self>> {
+        let world_size = world.world_size();
+        if rank >= world_size {
+            return Err(Error::Config(format!(
+                "ProcessGroup rank {rank} out of bounds for NcclWorld world_size {world_size}"
+            )));
+        }
+        Ok(Arc::new(Self {
+            world_size,
+            rank,
+            nccl: Some(NcclGroupState {
+                workspaces: Mutex::new(HashMap::new()),
+                world,
+                engine: Mutex::new(None),
+            }),
+        }))
+    }
+
+    #[inline]
+    pub fn world_size(&self) -> usize {
+        self.world_size
+    }
+
+    #[inline]
+    pub fn rank(&self) -> usize {
+        self.rank
+    }
+
+    #[inline]
+    pub fn is_distributed(&self) -> bool {
+        self.world_size > 1
+    }
+
+    /// Build a validated [`UlyssesPlan`] for global sequence length `seq_len`, total attention
+    /// heads `num_heads`, and `head_dim`.
+    pub fn ulysses_plan(
+        &self,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<UlyssesPlan> {
+        UlyssesPlan::new(self.world_size, seq_len, num_heads, head_dim)
+    }
+
+    /// Execute transparent 1×–8× Ulysses BF16 Flash Attention on CUDA:
+    /// `all_to_all_qkv_seq_to_heads` -> local `flash_sdpa` on `H_rank` heads -> `all_to_all_heads_to_seq`.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ulysses_sdpa_bf16(
+        &self,
+        engine: &Arc<Engine>,
+        q_seq_va: CuDevicePtr,
+        k_seq_va: CuDevicePtr,
+        v_seq_va: CuDevicePtr,
+        o_seq_va: CuDevicePtr,
+        global_seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+        scale: f32,
+    ) -> Result<()> {
+        let cuda = engine.cuda_inner()?;
+        let nccl = self.nccl.as_ref().ok_or_else(|| {
+            Error::Config(
+                "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
+            )
+        })?;
+        let comm = nccl.world.rank(self.rank)?;
+        let key = (global_seq_len, num_heads, head_dim, 2usize);
+        let rt = cuda.runtime.try_lock().map_err(|_| {
+            Error::Schedule(
+                "cannot execute Ulysses NCCL All-to-All while CUDA graph capture holds runtime lock"
+                    .into(),
+            )
+        })?;
+        let mut ws_map = nccl.workspaces.lock().unwrap_or_else(|e| e.into_inner());
+        if let std::collections::hash_map::Entry::Vacant(e) = ws_map.entry(key) {
+            {
+                let mut eng_slot = nccl.engine.lock().unwrap_or_else(|e| e.into_inner());
+                if eng_slot.is_none() {
+                    *eng_slot = Some(Arc::clone(engine));
+                }
+            }
+            let plan = UlyssesPlan::new(self.world_size, global_seq_len, num_heads, head_dim)?;
+            let ws = UlyssesRankWorkspace::new(&rt, plan, self.rank, 2)?;
+            e.insert(ws);
+        }
+        let ws = ws_map.get(&key).expect("workspace just inserted");
+        ws.ulysses_flash_sdpa_bf16(
+            &rt,
+            Some(&comm),
+            cuda.ops(),
+            q_seq_va,
+            k_seq_va,
+            v_seq_va,
+            o_seq_va,
+            scale,
+        )
+    }
+
+    /// Gather equal-sized per-rank sequence shards on CUDA via `ncclAllGather`.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn all_gather_bytes(
+        &self,
+        engine: &Engine,
+        send_va: CuDevicePtr,
+        recv_va: CuDevicePtr,
+        send_bytes: usize,
+    ) -> Result<()> {
+        let cuda = engine.cuda_inner()?;
+        let nccl = self.nccl.as_ref().ok_or_else(|| {
+            Error::Config(
+                "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
+            )
+        })?;
+        let comm = nccl.world.rank(self.rank)?;
+        comm.all_gather(
+            send_va,
+            recv_va,
+            send_bytes,
+            NcclDataType::Uint8,
+            cuda.compute_stream(),
+        )
+    }
+}
+
+// ============================================================================
+// CPU Byte / Dtype / Strided Access Helpers
+// ============================================================================
+
+fn read_contiguous_bytes_cpu(
+    cpu: &CpuEngineInner,
+    tensor: &Tensor,
+    byte_len: usize,
+) -> Result<Vec<u8>> {
+    let view_off = tensor.view_byte_offset();
+    match tensor.storage() {
+        StorageRef::Host(buf) => {
+            let end = view_off + byte_len;
+            buf.get(view_off..end).map(|s| s.to_vec()).ok_or_else(|| {
+                Error::Config(format!(
+                    "host tensor slice [{view_off}..{end}) out of bounds for {} B buffer",
+                    buf.len()
+                ))
+            })
+        }
+        StorageRef::Scratch {
+            arena_id,
+            byte_offset,
+            ..
+        } => {
+            let slabs = cpu.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
+            let slab = slabs.get(arena_id).ok_or_else(|| {
+                Error::Schedule(format!("scratch arena {arena_id} not initialized on CPU Engine"))
+            })?;
+            let start = byte_offset + view_off;
+            let end = start + byte_len;
+            slab.get(start..end).map(|s| s.to_vec()).ok_or_else(|| {
+                Error::Schedule(format!(
+                    "scratch slice [{start}..{end}) out of bounds for {} B slab",
+                    slab.len()
+                ))
+            })
+        }
+        StorageRef::Persistent(handle) => {
+            let buf_lock = handle.cpu_buf().ok_or_else(|| {
+                Error::Config(format!(
+                    "persistent tensor id={} has no CPU backing buffer",
+                    handle.id()
+                ))
+            })?;
+            let buf = buf_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let end = view_off + byte_len;
+            buf.get(view_off..end).map(|s| s.to_vec()).ok_or_else(|| {
+                Error::Config(format!(
+                    "persistent tensor slice [{view_off}..{end}) out of bounds for {} B buffer",
+                    buf.len()
+                ))
+            })
+        }
+        StorageRef::Weight(slice) => {
+            let map = cpu.weight_bufs.lock().unwrap_or_else(|e| e.into_inner());
+            let buf = map
+                .get(&(slice.group.clone(), slice.key.clone()))
+                .ok_or_else(|| {
+                    Error::Weights(format!(
+                        "weight {:?} (group {:?}) has no CPU host bytes registered",
+                        slice.key, slice.group
+                    ))
+                })?;
+            let end = view_off + byte_len;
+            buf.get(view_off..end).map(|s| s.to_vec()).ok_or_else(|| {
+                Error::Weights(format!(
+                    "weight slice [{view_off}..{end}) out of bounds for {} B buffer",
+                    buf.len()
+                ))
+            })
+        }
+    }
+}
+
+fn read_strided_f32_cpu(cpu: &CpuEngineInner, tensor: &Tensor) -> Result<Vec<f32>> {
+    let view_off = tensor.view_byte_offset();
+    let dtype = tensor.dtype();
+    let shape = tensor.shape();
+    let strides = tensor.strides();
+    let numel = tensor.numel();
+    let elem_bytes = dtype.byte_size();
+
+    let extract = |base: &[u8], base_off: usize| -> Result<Vec<f32>> {
+        if tensor.is_contiguous() {
+            let start = base_off + view_off;
+            let end = start + numel * elem_bytes;
+            let slice = base.get(start..end).ok_or_else(|| {
+                Error::Config(format!(
+                    "CPU tensor read [{start}..{end}) out of bounds for {} B buffer",
+                    base.len()
+                ))
+            })?;
+            return decode_bytes_to_f32(slice, dtype);
+        }
+        let mut out = Vec::with_capacity(numel);
+        if numel == 0 {
+            return Ok(out);
+        }
+        let ndim = shape.len();
+        let mut coords = vec![0usize; ndim];
+        for _ in 0..numel {
+            let mut elem_idx = 0usize;
+            for d in 0..ndim {
+                elem_idx += coords[d] * strides[d];
+            }
+            let pos = base_off + view_off + elem_idx * elem_bytes;
+            let bytes = base.get(pos..pos + elem_bytes).ok_or_else(|| {
+                Error::Config(format!(
+                    "strided CPU tensor read at [{pos}..{}) out of bounds for {} B buffer",
+                    pos + elem_bytes,
+                    base.len()
+                ))
+            })?;
+            out.push(decode_one_f32(bytes, dtype)?);
+            // Increment multi-dimensional coordinates in row-major order.
+            for d in (0..ndim).rev() {
+                coords[d] += 1;
+                if coords[d] < shape[d] {
+                    break;
+                }
+                coords[d] = 0;
+            }
+        }
+        Ok(out)
+    };
+
+    match tensor.storage() {
+        StorageRef::Host(buf) => extract(buf, 0),
+        StorageRef::Scratch {
+            arena_id,
+            byte_offset,
+            ..
+        } => {
+            let slabs = cpu.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
+            let slab = slabs.get(arena_id).ok_or_else(|| {
+                Error::Schedule(format!("scratch arena {arena_id} not initialized on CPU Engine"))
+            })?;
+            extract(slab, *byte_offset)
+        }
+        StorageRef::Persistent(handle) => {
+            let buf_lock = handle.cpu_buf().ok_or_else(|| {
+                Error::Config(format!(
+                    "persistent tensor id={} has no CPU backing buffer",
+                    handle.id()
+                ))
+            })?;
+            let buf = buf_lock.lock().unwrap_or_else(|e| e.into_inner());
+            extract(&buf, 0)
+        }
+        StorageRef::Weight(slice) => {
+            let map = cpu.weight_bufs.lock().unwrap_or_else(|e| e.into_inner());
+            let buf = map
+                .get(&(slice.group.clone(), slice.key.clone()))
+                .ok_or_else(|| {
+                    Error::Weights(format!(
+                        "weight {:?} (group {:?}) has no CPU host bytes registered",
+                        slice.key, slice.group
+                    ))
+                })?;
+            extract(buf, 0)
+        }
+    }
+}
+
+fn write_strided_f32_cpu(cpu: &CpuEngineInner, tensor: &Tensor, values: &[f32]) -> Result<()> {
+    let view_off = tensor.view_byte_offset();
+    let dtype = tensor.dtype();
+    let shape = tensor.shape();
+    let strides = tensor.strides();
+    let numel = tensor.numel();
+    let elem_bytes = dtype.byte_size();
+
+    let commit = |base: &mut [u8], base_off: usize| -> Result<()> {
+        let base_len = base.len();
+        if tensor.is_contiguous() {
+            let encoded = encode_f32_to_bytes(values, dtype)?;
+            let start = base_off + view_off;
+            let end = start + encoded.len();
+            let dst = base.get_mut(start..end).ok_or_else(|| {
+                Error::Config(format!(
+                    "CPU tensor write [{start}..{end}) out of bounds for {base_len} B buffer"
+                ))
+            })?;
+            dst.copy_from_slice(&encoded);
+            return Ok(());
+        }
+        if numel == 0 {
+            return Ok(());
+        }
+        let ndim = shape.len();
+        let mut coords = vec![0usize; ndim];
+        for &val in values {
+            let mut elem_idx = 0usize;
+            for d in 0..ndim {
+                elem_idx += coords[d] * strides[d];
+            }
+            let pos = base_off + view_off + elem_idx * elem_bytes;
+            let dst = base.get_mut(pos..pos + elem_bytes).ok_or_else(|| {
+                Error::Config(format!(
+                    "strided CPU tensor write at [{pos}..{}) out of bounds for {base_len} B buffer",
+                    pos + elem_bytes
+                ))
+            })?;
+            encode_one_f32(val, dtype, dst)?;
+            for d in (0..ndim).rev() {
+                coords[d] += 1;
+                if coords[d] < shape[d] {
+                    break;
+                }
+                coords[d] = 0;
+            }
+        }
+        Ok(())
+    };
+
+    match tensor.storage() {
+        StorageRef::Scratch {
+            arena_id,
+            byte_offset,
+            ..
+        } => {
+            let mut slabs = cpu.scratch_slabs.lock().unwrap_or_else(|e| e.into_inner());
+            let slab = slabs.get_mut(arena_id).ok_or_else(|| {
+                Error::Schedule(format!("scratch arena {arena_id} not initialized on CPU Engine"))
+            })?;
+            commit(slab, *byte_offset)
+        }
+        StorageRef::Persistent(handle) => {
+            let buf_lock = handle.cpu_buf().ok_or_else(|| {
+                Error::Config(format!(
+                    "persistent tensor id={} has no mutable CPU backing buffer",
+                    handle.id()
+                ))
+            })?;
+            let mut buf = buf_lock.lock().unwrap_or_else(|e| e.into_inner());
+            commit(&mut buf, 0)
+        }
+        StorageRef::Host(_) => Err(Error::Config(
+            "cannot mutate an immutable StorageRef::Host tensor in-place; upload via ctx.from_host_f32 / ctx.from_host_bf16 or allocate with ctx.alloc / ctx.alloc_persistent"
+                .into(),
+        )),
+        StorageRef::Weight(slice) => Err(Error::Weights(format!(
+            "cannot mutate immutable weight tensor {:?}",
+            slice.key
+        ))),
+    }
+}
+
+/// Decode little-endian element bytes of `dtype` into `Vec<f32>`.
+pub(crate) fn decode_bytes_to_f32(bytes: &[u8], dtype: DType) -> Result<Vec<f32>> {
+    let eb = dtype.byte_size();
+    if !bytes.len().is_multiple_of(eb) {
+        return Err(Error::Config(format!(
+            "byte length {} is not a multiple of {dtype} element size ({eb})",
+            bytes.len()
+        )));
+    }
+    let count = bytes.len() / eb;
+    let mut out = Vec::with_capacity(count);
+    for chunk in bytes.chunks_exact(eb) {
+        out.push(decode_one_f32(chunk, dtype)?);
+    }
+    Ok(out)
+}
+
+#[inline]
+fn decode_one_f32(chunk: &[u8], dtype: DType) -> Result<f32> {
+    match dtype {
+        DType::F32 => Ok(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])),
+        DType::Bf16 => Ok(bf16_bits_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]))),
+        DType::Fp16 => Ok(f16_bits_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]))),
+        DType::I8 => Ok((chunk[0] as i8) as f32),
+        DType::U8 => Ok(f32::from(chunk[0])),
+        DType::I32 => Ok(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f32),
+        other => Err(Error::Unsupported(format!(
+            "CPU f32 decode does not support dtype {other}"
+        ))),
+    }
+}
+
+/// Encode `f32` values into little-endian bytes of `dtype`.
+pub(crate) fn encode_f32_to_bytes(values: &[f32], dtype: DType) -> Result<Vec<u8>> {
+    let eb = dtype.byte_size();
+    let mut out = vec![0u8; values.len() * eb];
+    for (i, &v) in values.iter().enumerate() {
+        encode_one_f32(v, dtype, &mut out[i * eb..(i + 1) * eb])?;
+    }
+    Ok(out)
+}
+
+#[inline]
+fn encode_one_f32(v: f32, dtype: DType, dst: &mut [u8]) -> Result<()> {
+    match dtype {
+        DType::F32 => {
+            dst.copy_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        DType::Bf16 => {
+            dst.copy_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            Ok(())
+        }
+        DType::Fp16 => {
+            dst.copy_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+            Ok(())
+        }
+        DType::I8 => {
+            dst[0] = (v.round().clamp(-128.0, 127.0) as i8) as u8;
+            Ok(())
+        }
+        DType::U8 => {
+            dst[0] = v.round().clamp(0.0, 255.0) as u8;
+            Ok(())
+        }
+        DType::I32 => {
+            dst.copy_from_slice(&(v.round() as i32).to_le_bytes());
+            Ok(())
+        }
+        other => Err(Error::Unsupported(format!(
+            "CPU f32 encode does not support dtype {other}"
+        ))),
+    }
+}
+
+/// IEEE-754 binary16 -> binary32 decode (exact, pure safe Rust).
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let frac = u32::from(bits & 0x03ff);
+    let f32_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (frac << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+/// IEEE-754 binary32 -> binary16 round-to-nearest-even (pure safe Rust).
+fn f32_to_f16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 255 {
+        return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    if unbiased < -24 {
+        return sign;
+    }
+    if unbiased < -14 {
+        let shift = (-14 - unbiased) as u32;
+        let mant = (0x0080_0000 | frac) >> (shift + 13);
+        return sign | (mant as u16);
+    }
+    let half_exp = ((unbiased + 15) as u16) << 10;
+    let round_bit = (frac >> 12) & 1;
+    let half_frac = (frac >> 13) as u16;
+    sign | (half_exp + half_frac + round_bit as u16)
+}
+
+/// Deterministic small well-conditioned synthetic weights for offline CPU forward passes.
+/// Norms (`*norm*.weight`) default near `1.0`; projections scale by `1 / sqrt(fan_in)`.
+fn synthesize_weight_f32(key: &str, seed: u64, numel: usize, shape: &[usize]) -> Vec<f32> {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ seed;
+    for b in key.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let is_norm_weight = (key.contains("norm") || key.contains("scale"))
+        && key.ends_with(".weight")
+        && shape.len() == 1;
+    let is_bias = key.ends_with(".bias");
+    let scale = if is_norm_weight {
+        0.05f32
+    } else if is_bias {
+        0.02f32
+    } else {
+        let fan_in = shape.get(1).copied().unwrap_or(shape[0].max(1)).max(1) as f32;
+        0.5 / fan_in.sqrt()
+    };
+    let mut state = h.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut out = Vec::with_capacity(numel);
+    for _ in 0..numel {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        // Map top 24 bits into [-1.0, 1.0]
+        let u = ((z >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0;
+        let val = if is_norm_weight {
+            1.0 + u * scale
+        } else {
+            u * scale
+        };
+        out.push(val);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_engine_and_process_group_basics() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        assert!(engine.is_cpu());
+        assert!(!engine.is_cuda());
+        assert_eq!(engine.arch(), SmArch::Sm89);
+        assert!(engine.sync_compute().is_ok());
+        assert!(engine.sync_copy().is_ok());
+
+        let pg1 = ProcessGroup::single();
+        assert_eq!(pg1.world_size(), 1);
+        assert_eq!(pg1.rank(), 0);
+        assert!(!pg1.is_distributed());
+
+        let pg4 = ProcessGroup::simulated_cpu(4, 2).unwrap();
+        assert_eq!(pg4.world_size(), 4);
+        assert_eq!(pg4.rank(), 2);
+        assert!(pg4.is_distributed());
+        let plan = pg4.ulysses_plan(128, 16, 64).unwrap();
+        assert_eq!(plan.seq_count(2), 32);
+        assert_eq!(plan.head_count(2), 4);
+        assert!(ProcessGroup::simulated_cpu(4, 4).is_err());
+        assert!(ProcessGroup::simulated_cpu(0, 0).is_err());
+    }
+}

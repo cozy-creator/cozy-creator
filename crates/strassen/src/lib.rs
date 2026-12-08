@@ -46,7 +46,7 @@ pub mod tokenizer;
 pub mod v1;
 pub mod weights;
 
-pub use v1::{adapter, ctx, model};
+pub use v1::{adapter, ctx, engine, model, nn};
 
 use serde::{Deserialize, Serialize};
 use tensorfs::format::Header;

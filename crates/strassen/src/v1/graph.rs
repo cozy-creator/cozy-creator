@@ -92,6 +92,8 @@ struct GraphEntry {
     cursor_start: usize,
     cursor_end: usize,
     replays: u64,
+    #[cfg(feature = "cuda")]
+    cuda_slot: Option<usize>,
 }
 
 /// RAII guard ensuring `capturing` and scratch-arena `frozen` flags are always cleared
@@ -241,19 +243,54 @@ impl StepGraph {
                         cursor_start,
                         cursor_end,
                         replays: 0,
+                        #[cfg(feature = "cuda")]
+                        cuda_slot: None,
                     },
                 );
                 self.stats.warmups += 1;
                 Ok(GraphRunOutcome::Warmup)
             }
             Some(entry) if entry.state == GraphState::WarmedUp => {
-                // Step 1: Capture under strict capture-mode guards.
+                // Step 1: Capture under strict capture-mode guards (+ live `CUgraphExec` +
+                // `varena::enter_capture` when backed by a live CUDA `Engine`).
                 let cursor_start = ctx.scratch().cursor();
-                let capture_result = {
-                    let _guard = CaptureGuard::enter(ctx)?;
-                    record(ctx)
+                #[cfg(feature = "cuda")]
+                let captured_cuda_slot = if ctx.engine().is_cuda() {
+                    let engine = Arc::clone(ctx.engine());
+                    let cuda = engine.cuda_inner()?;
+                    let slot_idx = cuda.graph_slot_for(slot)?;
+                    let capture_result = {
+                        let _guard = CaptureGuard::enter(ctx)?;
+                        cuda.capture_and_launch_graph(slot_idx, || {
+                            record(ctx)?;
+                            let cursor_end = ctx.scratch().cursor();
+                            if cursor_end != cursor_start {
+                                return Err(Error::Schedule(format!(
+                                    "StepGraph capture for block {} phase {} left scratch cursor at {cursor_end} B != start {cursor_start} B (wrap block intermediates in ctx.scope)",
+                                    key.block_id, key.phase_id
+                                )));
+                            }
+                            Ok(())
+                        })
+                    };
+                    capture_result?;
+                    Some(slot_idx)
+                } else {
+                    let capture_result = {
+                        let _guard = CaptureGuard::enter(ctx)?;
+                        record(ctx)
+                    };
+                    capture_result?;
+                    None
                 };
-                capture_result?;
+                #[cfg(not(feature = "cuda"))]
+                {
+                    let capture_result = {
+                        let _guard = CaptureGuard::enter(ctx)?;
+                        record(ctx)
+                    };
+                    capture_result?;
+                }
                 let cursor_end = ctx.scratch().cursor();
                 if cursor_end != cursor_start {
                     return Err(Error::Schedule(format!(
@@ -264,6 +301,10 @@ impl StepGraph {
                 entry.state = GraphState::Captured;
                 entry.cursor_start = cursor_start;
                 entry.cursor_end = cursor_end;
+                #[cfg(feature = "cuda")]
+                {
+                    entry.cuda_slot = captured_cuda_slot;
+                }
                 self.stats.captures += 1;
                 ctx.record_graph_capture();
                 Ok(GraphRunOutcome::Captured)
@@ -282,6 +323,11 @@ impl StepGraph {
                         "StepGraph replay for block {} phase {} cannot replay an un-scoped graph that left scratch cursor at {} B != start {} B",
                         key.block_id, key.phase_id, entry.cursor_end, entry.cursor_start
                     )));
+                }
+                #[cfg(feature = "cuda")]
+                if let Some(cuda_slot) = entry.cuda_slot {
+                    let cuda = ctx.engine().cuda_inner()?;
+                    cuda.launch_graph(cuda_slot)?;
                 }
                 entry.replays += 1;
                 self.stats.replays += 1;
