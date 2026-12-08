@@ -12,6 +12,7 @@
 
 pub mod clip;
 pub mod controlnet;
+pub mod ip_adapter;
 pub mod png;
 pub mod runner;
 pub mod scheduler;
@@ -30,6 +31,23 @@ pub use crate::controlnet::{
     ResidualAttentionBlock, ResidualAttentionMlp, build_control_type_vector,
     encode_control_type_embedding_bf16, looks_like_sdxl_controlnet_union,
     preprocess_control_inpaint_rgba_u8, preprocess_control_rgb_u8,
+};
+pub use crate::ip_adapter::{
+    CLIP_IMAGE_MEAN, CLIP_IMAGE_STD, CLIP_VISION_IMAGE_SIZE, CLIP_VISION_NUM_PATCHES,
+    CLIP_VISION_NUM_TOKENS, CLIP_VISION_PATCH_SIZE, CLIP_VISION_VIT_H_TENSOR_COUNT,
+    ClipVisionAttention, ClipVisionConfig, ClipVisionEmbeddings, ClipVisionEncoder,
+    ClipVisionEncoderLayer, ClipVisionEncoderModel, ClipVisionEncoderOutput, ClipVisionMlp,
+    ClipVisionPinned, IP_ADAPTER_PLUS_SDXL_ATTN_TENSOR_COUNT, IP_ADAPTER_PLUS_SDXL_NUM_SITES,
+    IP_ADAPTER_PLUS_SDXL_RAW_TOTAL_TENSOR_COUNT,
+    IP_ADAPTER_PLUS_SDXL_RESAMPLER_DIFFUSERS_TENSOR_COUNT,
+    IP_ADAPTER_PLUS_SDXL_RESAMPLER_RAW_TENSOR_COUNT, IpAdapterAttnModel, IpAdapterAttnModules,
+    IpAdapterAttnSite, IpAdapterAttnWeights, IpAdapterConditioning, IpAdapterLayout,
+    IpAdapterPlusEncoder, IpAdapterScale, IpAdapterSiteSpec, IpAdapterSteering,
+    PerceiverAttentionBlock, PerceiverKvProj, PerceiverResampler, PerceiverResamplerConfig,
+    PerceiverResamplerModel, PerceiverResamplerModules, clip_shortest_edge_resize_hw,
+    looks_like_clip_vision_vit_h, preprocess_clip_image_rgb_u8, preprocess_clip_images_rgb_u8,
+    reject_unsupported_ip_adapter_component, reject_unsupported_ip_adapter_keys,
+    sdxl_ip_adapter_site_map,
 };
 pub use crate::scheduler::{
     DpmSolverMultistepConfig, DpmSolverMultistepScheduler, FinalSigmasType, PredictionType,
@@ -261,7 +279,7 @@ pub fn looks_like_sdxl_unet(component: &Component) -> bool {
 }
 
 /// One sequential streamed execution stage in the SDXL UNet (`0..13`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SdxlStageKind {
     Down0Conv,
     Down1Stage0,
@@ -442,6 +460,23 @@ impl BasicTransformerBlock {
         hw: usize,
         text_tokens: usize,
     ) -> strassen::Result<()> {
+        self.forward_in_place_with_ip_adapter(ctx, x, prompt_embeds, batch, hw, text_tokens, None)
+    }
+
+    /// Execute self-attention, cross-attention (with optional IP-Adapter `to_k_ip`/`to_v_ip`
+    /// steering), and GEGLU FFN in place. When `ip_site` is `None` or its scale is `0.0`, no
+    /// extra projections or SDPA calls are launched (zero overhead, bit-exact with baseline).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_in_place_with_ip_adapter(
+        &self,
+        ctx: &StepCtx,
+        x: &mut Tensor,
+        prompt_embeds: &Tensor,
+        batch: usize,
+        hw: usize,
+        text_tokens: usize,
+        ip_site: Option<(&IpAdapterAttnSite, &Tensor, usize, f32)>,
+    ) -> strassen::Result<()> {
         let (h, hd) = (self.attn.heads, self.attn.head_dim);
         let c = h * hd;
         let rows = batch * hw;
@@ -455,13 +490,27 @@ impl BasicTransformerBlock {
             let proj = self.attn1_out.forward(s, &ao)?;
             nn::add_in_place(s, x, &proj)
         })?;
-        // Cross-attention
+        // Cross-attention (+ optional IP-Adapter Plus decoupled cross-attention steering)
         ctx.scope(|s| {
             let n = self.norm2.forward(s, x)?;
             let q = self.attn2_q.forward(s, &n)?.view([batch, hw, h, hd])?;
             let k = self.attn2_k.forward(s, prompt_embeds)?.view([batch, text_tokens, h, hd])?;
             let v = self.attn2_v.forward(s, prompt_embeds)?.view([batch, text_tokens, h, hd])?;
-            let ao = self.attn.forward(s, &q, &k, &v, AttnSpec::new())?.view([rows, c])?;
+            let mut ao = self.attn.forward(s, &q, &k, &v, AttnSpec::new())?.view([rows, c])?;
+            if let Some((site, ip_tokens, ip_len, ip_scale)) = ip_site
+                && ip_scale != 0.0
+            {
+                let k_ip = site.to_k_ip.forward(s, ip_tokens)?.view([batch, ip_len, h, hd])?;
+                let v_ip = site.to_v_ip.forward(s, ip_tokens)?.view([batch, ip_len, h, hd])?;
+                let mut ip_ao = self
+                    .attn
+                    .forward(s, &q, &k_ip, &v_ip, AttnSpec::new())?
+                    .view([rows, c])?;
+                if (ip_scale - 1.0).abs() > f32::EPSILON {
+                    nn::scale_in_place(s, &mut ip_ao, ip_scale)?;
+                }
+                nn::add_in_place(s, &mut ao, &ip_ao)?;
+            }
             let proj = self.attn2_out.forward(s, &ao)?;
             nn::add_in_place(s, x, &proj)
         })?;
@@ -522,14 +571,52 @@ impl Transformer2DModel {
         prompt_embeds: &Tensor,
         text_tokens: usize,
     ) -> strassen::Result<Tensor> {
+        self.forward_with_ip_adapter(ctx, x, prompt_embeds, text_tokens, None)
+    }
+
+    /// Execute `Transformer2DModel` with optional per-stage IP-Adapter Plus cross-attention sites.
+    pub fn forward_with_ip_adapter(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        prompt_embeds: &Tensor,
+        text_tokens: usize,
+        ip: Option<(SdxlStageKind, &[IpAdapterAttnSite], &Tensor, usize, &IpAdapterScale)>,
+    ) -> strassen::Result<Tensor> {
         let (b, c, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
         let hw = h * w;
+        if let Some((_, sites, _, _, _)) = ip
+            && sites.len() != self.blocks.len()
+        {
+            return Err(strassen::Error::Config(format!(
+                "Transformer2DModel IP-Adapter site count {} != block count {}",
+                sites.len(),
+                self.blocks.len()
+            )));
+        }
         ctx.scoped_out([b, c, h, w], x.dtype(), |s, out| {
             let normed = self.norm.forward(s, x)?.with_layout(Layout::Nchw);
             let flat = normed.to_layout(s, Layout::Nhwc)?.view([b * hw, c])?;
             let mut hidden = self.proj_in.forward(s, &flat)?;
-            for tb in &self.blocks {
-                tb.forward_in_place(s, &mut hidden, prompt_embeds, b, hw, text_tokens)?;
+            for (blk_idx, tb) in self.blocks.iter().enumerate() {
+                let ip_site = ip.map(|(stage_kind, sites, ip_tokens, ip_len, scale)| {
+                    let site = &sites[blk_idx];
+                    (
+                        site,
+                        ip_tokens,
+                        ip_len,
+                        scale.scale_for(stage_kind, site.site_ordinal),
+                    )
+                });
+                tb.forward_in_place_with_ip_adapter(
+                    s,
+                    &mut hidden,
+                    prompt_embeds,
+                    b,
+                    hw,
+                    text_tokens,
+                    ip_site,
+                )?;
             }
             let mut proj = self
                 .proj_out
@@ -883,16 +970,65 @@ impl SdxlUnet {
         timestep: f64,
         residuals: Option<&ControlNetResiduals>,
     ) -> strassen::Result<Tensor> {
+        self.forward_with_conditioning(ctx, state, graphs, sample, timestep, residuals, None)
+    }
+
+    /// Run the SDXL UNet forward pass with optional [`IpAdapterSteering`] across all 70 `attn2`
+    /// cross-attention sites. When `ip_adapter` is `None` or all site scales are `0.0`, execution
+    /// is bit-exact identical to [`Self::forward`].
+    ///
+    /// Note: passing `graphs: Some(&mut StepGraph)` together with `ip_adapter: Some(_)` requires
+    /// `ip_adapter.image_tokens` to occupy a deterministic virtual address across captured/replayed
+    /// steps (e.g. a persistent buffer or identical scratch-arena offset).
+    pub fn forward_with_ip_adapter(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        sample: &Tensor,
+        timestep: f64,
+        ip_adapter: Option<&IpAdapterSteering<'_>>,
+    ) -> strassen::Result<Tensor> {
+        self.forward_with_conditioning(ctx, state, graphs, sample, timestep, None, ip_adapter)
+    }
+
+    /// Run the SDXL UNet forward pass with optional [`ControlNetResiduals`] and/or
+    /// [`IpAdapterSteering`], returning raw noise prediction `[batch, out_channels, h0, w0]`.
+    ///
+    /// Note: passing `graphs: Some(&mut StepGraph)` together with `residuals: Some(_)` and/or
+    /// `ip_adapter: Some(_)` requires the residual buffers in `residuals` and
+    /// `ip_adapter.image_tokens` to occupy deterministic virtual addresses across
+    /// captured/replayed steps (e.g. persistent buffers or identical scratch-arena offsets).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_conditioning(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        sample: &Tensor,
+        timestep: f64,
+        residuals: Option<&ControlNetResiduals>,
+        ip_adapter: Option<&IpAdapterSteering<'_>>,
+    ) -> strassen::Result<Tensor> {
         sample.validate_live()?;
         let (b, h0, w0) = (state.batch, state.h0, state.w0);
         let expected_in = [b, self.config.in_channels as usize, h0, w0];
         if sample.shape() != expected_in.as_slice() {
             return Err(strassen::Error::Config(format!(
-                "SdxlUnet::forward_with_controlnet sample shape {:?} != expected {expected_in:?}",
+                "SdxlUnet::forward_with_conditioning sample shape {:?} != expected {expected_in:?}",
                 sample.shape()
             )));
         }
-        self.run_unet_stages(ctx, state, graphs, Some(sample), timestep, None, residuals)?;
+        self.run_unet_stages(
+            ctx,
+            state,
+            graphs,
+            Some(sample),
+            timestep,
+            None,
+            residuals,
+            ip_adapter,
+        )?;
 
         let c0 = self.config.block_out_channels[0] as usize;
         let out_c = self.config.out_channels as usize;
@@ -920,7 +1056,7 @@ impl SdxlUnet {
         guidance: f32,
     ) -> strassen::Result<()> {
         ctx.begin_step();
-        self.denoise_step_with_controlnet(
+        self.denoise_step_with_conditioning(
             ctx,
             state,
             graphs,
@@ -928,6 +1064,7 @@ impl SdxlUnet {
             sigma,
             sigma_next,
             guidance,
+            None,
             None,
         )
     }
@@ -953,7 +1090,87 @@ impl SdxlUnet {
         guidance: f32,
         residuals: Option<&ControlNetResiduals>,
     ) -> strassen::Result<()> {
-        self.run_unet_stages(ctx, state, graphs, None, timestep, Some(sigma), residuals)?;
+        self.denoise_step_with_conditioning(
+            ctx,
+            state,
+            graphs,
+            timestep,
+            sigma,
+            sigma_next,
+            guidance,
+            residuals,
+            None,
+        )
+    }
+
+    /// Execute one complete SDXL denoising step with optional [`IpAdapterSteering`].
+    ///
+    /// Unlike [`Self::denoise_step`], this does not call `ctx.begin_step()` so caller-allocated
+    /// scratch-backed `ip_adapter.image_tokens` remain live throughout the step; all UNet
+    /// intermediates are reclaimed via lexical `ctx.scope` frames.
+    ///
+    /// Note: passing `graphs: Some(&mut StepGraph)` together with `ip_adapter: Some(_)` requires
+    /// `ip_adapter.image_tokens` to occupy a deterministic virtual address across captured/replayed
+    /// steps (e.g. a persistent buffer or identical scratch-arena offset).
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_step_with_ip_adapter(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        timestep: f64,
+        sigma: f64,
+        sigma_next: f64,
+        guidance: f32,
+        ip_adapter: Option<&IpAdapterSteering<'_>>,
+    ) -> strassen::Result<()> {
+        self.denoise_step_with_conditioning(
+            ctx,
+            state,
+            graphs,
+            timestep,
+            sigma,
+            sigma_next,
+            guidance,
+            None,
+            ip_adapter,
+        )
+    }
+
+    /// Execute one complete SDXL denoising step with optional [`ControlNetResiduals`] and/or
+    /// [`IpAdapterSteering`].
+    ///
+    /// Unlike [`Self::denoise_step`], this does not call `ctx.begin_step()` so caller-allocated
+    /// scratch-backed `residuals` and `ip_adapter.image_tokens` remain live throughout the step;
+    /// all UNet intermediates are reclaimed via lexical `ctx.scope` frames.
+    ///
+    /// Note: passing `graphs: Some(&mut StepGraph)` together with `residuals: Some(_)` and/or
+    /// `ip_adapter: Some(_)` requires the residual buffers in `residuals` and
+    /// `ip_adapter.image_tokens` to occupy deterministic virtual addresses across
+    /// captured/replayed steps (e.g. persistent buffers or identical scratch-arena offsets).
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_step_with_conditioning(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        timestep: f64,
+        sigma: f64,
+        sigma_next: f64,
+        guidance: f32,
+        residuals: Option<&ControlNetResiduals>,
+        ip_adapter: Option<&IpAdapterSteering<'_>>,
+    ) -> strassen::Result<()> {
+        self.run_unet_stages(
+            ctx,
+            state,
+            graphs,
+            None,
+            timestep,
+            Some(sigma),
+            residuals,
+            ip_adapter,
+        )?;
 
         let c0 = self.config.block_out_channels[0] as usize;
         let (b, h0, w0) = (state.batch, state.h0, state.w0);
@@ -985,6 +1202,7 @@ impl SdxlUnet {
         timestep: f64,
         sigma_for_latent: Option<f64>,
         residuals: Option<&ControlNetResiduals>,
+        ip_adapter: Option<&IpAdapterSteering<'_>>,
     ) -> strassen::Result<()> {
         let [c0, c1, c2] = [
             self.config.block_out_channels[0] as usize,
@@ -995,9 +1213,37 @@ impl SdxlUnet {
         if let Some(res) = residuals {
             res.validate_for_unet(&self.config, b, h0, w0)?;
         }
+        let validated_ip = match ip_adapter {
+            Some(ip) => {
+                let (flat_tokens, ip_len) = ip.validate_for_unet(&self.config, b)?;
+                if ip.scale.is_all_zero() {
+                    None
+                } else {
+                    Some((ip, flat_tokens, ip_len))
+                }
+            }
+            None => None,
+        };
         let (h1, w1) = ((h0 / 2).max(1), (w0 / 2).max(1));
         let (h2, w2) = ((h1 / 2).max(1), (w1 / 2).max(1));
-        let geom = geometry_hash(&[b, h0, w0, tt, c0, c1, c2, usize::from(residuals.is_some())]);
+        let ip_len_geom = validated_ip.as_ref().map_or(0, |(_, _, l)| *l);
+        let ip_scale_fp = validated_ip
+            .as_ref()
+            .map_or(0u64, |(ip, _, _)| ip.scale.fingerprint());
+        let geom = geometry_hash(&[
+            b,
+            h0,
+            w0,
+            tt,
+            c0,
+            c1,
+            c2,
+            usize::from(residuals.is_some()),
+            usize::from(validated_ip.is_some()),
+            ip_len_geom,
+            (ip_scale_fp & 0xffff_ffff) as usize,
+            (ip_scale_fp >> 32) as usize,
+        ]);
 
         // 1. Pinned prefix: time_embedding, add_embedding, conv_in -> cur_a + skip[0].
         let single_t = sdxl_sinusoidal_embedding_bf16(timestep, c0);
@@ -1065,6 +1311,15 @@ impl SdxlUnet {
         let cur_b = &mut state.cur_b;
         let skips = &mut state.skips;
 
+        #[cfg(feature = "cuda")]
+        let _ip_pin = match validated_ip.as_ref() {
+            Some((ip, _, _)) if ctx.engine().is_cuda() => ip.weights.pinned.acquire_pin(ctx)?,
+            _ => None,
+        };
+        let ip_ctx_info = validated_ip.as_ref().map(|(ip, flat_tokens, ip_len)| {
+            (&*ip.weights.pinned, flat_tokens, *ip_len, &ip.scale)
+        });
+
         self.stages.for_each_with_geometry(ctx, geom, graphs, |c, idx, stage| {
             let (ci, hi, wi, co, ho, wo) = io_dims[idx];
             let (src_flat, dst_flat) = if idx.is_multiple_of(2) {
@@ -1074,6 +1329,10 @@ impl SdxlUnet {
             };
             let src = SdxlStepState::view_flat(src_flat, b, ci, hi, wi)?;
             let mut dst = SdxlStepState::view_flat(dst_flat, b, co, ho, wo)?;
+            let stage_kind = SdxlStageKind::ALL[idx];
+            let ip_stage = ip_ctx_info.map(|(mods, ip_tokens, ip_len, scale)| {
+                (stage_kind, mods.stage_sites(idx), ip_tokens, ip_len, scale)
+            });
 
             c.scope(|s| {
                 let out = match stage {
@@ -1088,7 +1347,9 @@ impl SdxlUnet {
                     }
                     SdxlStage::CrossDown(blk) => {
                         let h = blk.resnet.forward(s, &src, emb_silu)?;
-                        let h = blk.attn.forward(s, &h, prompt_embeds, tt)?;
+                        let h =
+                            blk.attn
+                                .forward_with_ip_adapter(s, &h, prompt_embeds, tt, ip_stage)?;
                         nn::copy_into(s, &h, &mut skips[blk.skip_out])?;
                         if let (Some(ds), Some(dskip)) = (&blk.downsample, blk.down_skip_out) {
                             let d = ds.forward(s, &h)?;
@@ -1100,7 +1361,9 @@ impl SdxlUnet {
                     }
                     SdxlStage::Mid(blk) => {
                         let h = blk.res0.forward(s, &src, emb_silu)?;
-                        let h = blk.attn.forward(s, &h, prompt_embeds, tt)?;
+                        let h =
+                            blk.attn
+                                .forward_with_ip_adapter(s, &h, prompt_embeds, tt, ip_stage)?;
                         let mut h = blk.res1.forward(s, &h, emb_silu)?;
                         if let Some(res) = residuals {
                             nn::add_in_place(s, &mut h, &res.mid_block_res_sample)?;
@@ -1116,7 +1379,9 @@ impl SdxlUnet {
                         let cat = Tensor::cat(s, &[&src, &skips[blk.skip_in]], 1)?
                             .with_layout(Layout::Nchw);
                         let h = blk.resnet.forward(s, &cat, emb_silu)?;
-                        let h = blk.attn.forward(s, &h, prompt_embeds, tt)?;
+                        let h =
+                            blk.attn
+                                .forward_with_ip_adapter(s, &h, prompt_embeds, tt, ip_stage)?;
                         if let Some(ref us) = blk.upsample {
                             let up = nn::upsample_nearest_2d(s, &h, 2)?;
                             us.forward(s, &up)?

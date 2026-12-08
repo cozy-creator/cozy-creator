@@ -194,7 +194,7 @@ fn cubic_weight(x: f64) -> f64 {
 }
 
 /// Separable 2-pass bicubic resize of interleaved `[H, W, C]` f32 pixels in `[0.0, 1.0]`.
-fn resize_bicubic_interleaved_f32(
+pub(crate) fn resize_bicubic_interleaved_f32(
     src: &[f32],
     src_w: usize,
     src_h: usize,
