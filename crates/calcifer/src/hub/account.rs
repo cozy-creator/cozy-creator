@@ -360,7 +360,7 @@ async fn erase(api: &Api, hub: &Origin, everywhere: bool) -> Result<SignedOut, R
     }
     match revoked {
         Some(Err(e)) => {
-            let code = refusal(hub, e).0.code;
+            let code = refusal(hub, e).0.into_code();
             out.notes.push(format!("The Hub at {hub} didn't confirm it revoked this computer's key ({code}), but Cozy deleted the key here."));
         }
         None => out.notes.push(

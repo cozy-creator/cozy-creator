@@ -590,7 +590,7 @@ pub(crate) async fn takes(api: &Arc<Api>, on: &[On], offers: &[Offer], job: Opti
             Some(offer) => why.push(format!("{name} can't run it ({})", offer.refusal.as_ref().map_or("no reason given", |reason| reason.message.as_str()))),
             None => match api.machines.reach(name).await {
                 Ok(_) => return Ok((machine, None)),
-                Err(e) => why.push(e.message),
+                Err(e) => why.push(e.into_message()),
             },
         }
     }
@@ -612,9 +612,9 @@ async fn picture(api: &Arc<Api>, on: &On, update: bool) -> Result<Picture, Strin
     let machines = &api.machines;
     // Stopped, it starts now: what that takes is in its finish, counted from its answer.
     if text == "local" {
-        machines.local_up().await.map_err(|e| e.message)?;
+        machines.local_up().await.map_err(|e| e.into_message())?;
     }
-    let (row, link) = machines.linked(text).map_err(|e| e.message)?;
+    let (row, link) = machines.linked(text).map_err(|e| e.into_message())?;
     if let Some(broken) = machines.broken(&row.name) {
         return Err(format!("it isn't working ({})", broken.message));
     }
@@ -635,7 +635,7 @@ async fn picture(api: &Arc<Api>, on: &On, update: bool) -> Result<Picture, Strin
     if update
         && !same_minor(&frame.version, own)
         && !rc_version()
-        && let Some(run) = machines.current(&row.name).await.map_err(|e| e.message)?
+        && let Some(run) = machines.current(&row.name).await.map_err(|e| e.into_message())?
     {
         return Err(format!("it's updating to cozy {own} first (run {})", run.name));
     }

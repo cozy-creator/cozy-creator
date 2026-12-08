@@ -104,12 +104,11 @@ impl Error {
                 retry_after_s,
                 metadata,
             } => (
-                Refusal {
-                    retry_after_s,
-                    metadata,
-                    status: (status == 429).then_some(status),
-                    ..Refusal::new(Kind::of_http(status), code.clone(), message).cause(code)
-                },
+                Refusal::new(Kind::of_http(status), code.clone(), message)
+                    .cause(code)
+                    .with_retry_after_s(retry_after_s)
+                    .with_metadata(metadata)
+                    .with_status((status == 429).then_some(status)),
                 remedy,
             ),
             Self::Call(message) => {

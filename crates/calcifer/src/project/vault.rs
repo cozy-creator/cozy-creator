@@ -1,5 +1,5 @@
 //! Optional local encrypted project sessions. A registered path never becomes a plaintext fallback mount.
-use std::{collections::{BTreeMap, BTreeSet, HashMap}, fs, io::Read as _, marker::PhantomData, path::{Path as FsPath, PathBuf}, sync::{Arc, LazyLock, Mutex, PoisonError, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime}};
+use std::{collections::{BTreeMap, BTreeSet, HashMap}, fs, io::Read as _, marker::PhantomData, path::{Path as FsPath, PathBuf}, sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, Weak, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime}};
 use axum::{body::Bytes, extract::{Path, State, rejection::BytesRejection}, http::{HeaderValue, header}, response::{IntoResponse, Response}};
 use api::{calcifer::project::{VaultAsk, VaultChanged, VaultStatus}, error::{Error, Kind}};
 use project_mount::{MountOptions, Mounted, Provider};
@@ -31,8 +31,8 @@ impl std::hash::Hash for MountIdentity {
 }
 static SESSIONS: LazyLock<Mutex<BTreeMap<PathBuf, Held>>> = LazyLock::new(Mutex::default);
 static ROOTS: LazyLock<Mutex<BTreeMap<PathBuf, PathBuf>>> = LazyLock::new(Mutex::default);
-/// Each project's vault operation, one at a time: kept for Calcifer's life, as what holds one borrows it (`Operating`).
-static OPERATIONS: LazyLock<Mutex<BTreeMap<PathBuf, &'static Mutex<()>>>> = LazyLock::new(Mutex::default);
+/// Each project's vault operation, one at a time: weakly held so deleted or renamed projects never leak memory.
+static OPERATIONS: LazyLock<Mutex<HashMap<PathBuf, Weak<OperationLock>>>> = LazyLock::new(Mutex::default);
 static CONVERTING: LazyLock<Mutex<BTreeSet<PathBuf>>> = LazyLock::new(Mutex::default);
 /// What wakes the vault clock (`start`) before its next deadline: a session began or is closing, its mount ended, work on its project
 /// began or ended (`stir`). A wall-clock alarm, which a suspend or a clock change doesn't put off.
@@ -165,7 +165,10 @@ fn unusable(e: project_mount::Error) -> Error {
 fn unusable_for_creation(e: project_mount::Error) -> Error {
     let refused = unusable(e);
     match refused.code == "vault_dependency_missing" {
-        true => Error { message: format!("{}; or create the project unencrypted", refused.message), ..refused }.next("cozy new --unencrypted <directory>"),
+        true => {
+            let message = format!("{}; or create the project unencrypted", refused.message);
+            refused.with_message(message).next("cozy new --unencrypted <directory>")
+        }
         false => refused,
     }
 }
@@ -308,32 +311,83 @@ fn work_view(root: &FsPath) -> Result<PathBuf, Error> {
     platform::durable::canonical(session.mount.view()).map_err(provider)
 }
 
-fn operation(root: &FsPath) -> &'static Mutex<()> {
-    *OPERATIONS.lock().expect("vault operations").entry(root.to_owned()).or_insert_with(|| Box::leak(Box::default()))
+#[derive(Default)]
+struct OperationLock {
+    held: Mutex<bool>,
+    free: Condvar,
+}
+
+impl OperationLock {
+    fn lock(&self) {
+        let mut held = self.held.lock().expect("vault operation");
+        while *held {
+            held = self.free.wait(held).expect("vault operation");
+        }
+        *held = true;
+    }
+
+    fn try_lock(&self) -> bool {
+        let mut held = self.held.lock().expect("vault operation");
+        if *held {
+            return false;
+        }
+        *held = true;
+        true
+    }
+
+    fn unlock(&self) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        *held = false;
+        self.free.notify_one();
+    }
+}
+
+fn operation(root: &FsPath) -> Arc<OperationLock> {
+    let mut operations = OPERATIONS.lock().expect("vault operations");
+    operations.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = operations.get(root).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let created = Arc::new(OperationLock::default());
+    operations.insert(root.to_owned(), Arc::downgrade(&created));
+    created
 }
 
 /// `root`'s vault operation, held until dropped. An operation's end wakes the vault clock, which looks at a vault one held then;
 /// the clock's own look wakes nothing (`wakes`), or it would wake itself.
-struct Operating { guard: Option<std::sync::MutexGuard<'static, ()>>, wakes: bool }
+struct Operating {
+    root: PathBuf,
+    lock: Option<Arc<OperationLock>>,
+    wakes: bool,
+}
 
 impl Drop for Operating {
     fn drop(&mut self) {
-        drop(self.guard.take());
+        if let Some(lock) = self.lock.take() {
+            lock.unlock();
+            let weak = Arc::downgrade(&lock);
+            drop(lock);
+            if weak.strong_count() == 0 {
+                let mut operations = OPERATIONS.lock().unwrap_or_else(PoisonError::into_inner);
+                if operations.get(&self.root).is_some_and(|entry| entry.strong_count() == 0) {
+                    operations.remove(&self.root);
+                }
+            }
+        }
         if self.wakes { wake_clock(); }
     }
 }
 
 fn operating(root: &FsPath) -> Operating {
-    Operating { guard: Some(operation(root).lock().expect("vault operation")), wakes: true }
+    let lock = operation(root);
+    lock.lock();
+    Operating { root: root.to_owned(), lock: Some(lock), wakes: true }
 }
 
 /// [`operating`] now or not at all: what goes on without the operation while one is going (the clock's look, a recovery in a view).
 fn operating_now(root: &FsPath) -> Option<Operating> {
-    match operation(root).try_lock() {
-        Ok(guard) => Some(Operating { guard: Some(guard), wakes: false }),
-        Err(std::sync::TryLockError::WouldBlock) => None,
-        Err(std::sync::TryLockError::Poisoned(_)) => panic!("vault operation poisoned"),
-    }
+    let lock = operation(root);
+    lock.try_lock().then(|| Operating { root: root.to_owned(), lock: Some(lock), wakes: false })
 }
 
 /// Who holds a project's gate or asks for it: its tokio task (inside `block_in_place` and `spawn_blocking` too), else its thread (the
@@ -3208,4 +3262,31 @@ pub(crate) fn revocable(body: axum::body::Body, token: Arc<AtomicBool>) -> axum:
         if !token.load(Ordering::Acquire) { body.take(); }
         match body.as_mut() { Some(body) => body.poll_next_unpin(cx), None => std::task::Poll::Ready(None) }
     }))
+}
+
+#[cfg(test)]
+mod operation_lock_tests {
+    use super::*;
+
+    #[test]
+    fn operations_map_prunes_dead_weak_entries_and_serializes_same_path() {
+        let prefix = format!("vault-op-weak-test-{}", std::process::id());
+        let paths: Vec<PathBuf> = (0..64)
+            .map(|i| PathBuf::from(format!("/tmp/{prefix}-{i}")))
+            .collect();
+
+        for path in &paths {
+            let guard = operating_now(path).expect("first lock succeeds");
+            assert!(operating_now(path).is_none(), "second concurrent try_lock must fail");
+            drop(guard);
+        }
+
+        let remaining = OPERATIONS
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.to_string_lossy().contains(&prefix))
+            .count();
+        assert_eq!(remaining, 0, "dropped operations must not leak entries in OPERATIONS");
+    }
 }

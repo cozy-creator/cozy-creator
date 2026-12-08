@@ -291,7 +291,7 @@ impl Machines {
         }
         let read = match self.hubs.anonymous(&hub) {
             Ok(client) => client.get_software().await.map_err(|e| e.to_string()),
-            Err(e) => Err(e.message),
+            Err(e) => Err(e.into_message()),
         };
         match (read, kept) {
             (Ok(read), _) => {
@@ -350,7 +350,7 @@ impl Machines {
                 }
             }
         }
-        let (updating, _) = self.update(&key, name, ask).await.map_err(|e| refused(e.message))?;
+        let (updating, _) = self.update(&key, name, ask).await.map_err(|e| refused(e.into_message()))?;
         Ok(updating.run)
     }
 
@@ -371,7 +371,7 @@ impl Machines {
         };
         match self.upgrade(&upgrade).await {
             Ok(_) => Some(Refloor::Moved(upgrade.note().message)),
-            Err(e) => elsewhere(e.message),
+            Err(e) => elsewhere(e.into_message()),
         }
     }
 

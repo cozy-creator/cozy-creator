@@ -128,7 +128,7 @@ fn missing(error: Error, package: &str, name: &str, hub: &Origin) -> Refusal {
     if error.kind != Kind::NotFound {
         return Refusal(error);
     }
-    let cause = error.cause.clone().unwrap_or(error.code);
+    let cause = error.cause.clone().unwrap_or_else(|| error.code.clone());
     Refusal(
         Error::not_found("package_not_found", format!("There's no package called {package} on {hub}."))
             .remedy("Check the name.")

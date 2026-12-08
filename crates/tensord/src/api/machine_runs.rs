@@ -50,6 +50,7 @@ pub(crate) async fn follow(
             else { tracing::warn!("run {id}: its log can't be read: {error}"); }
             // An outcome that can't be made never can be: said as its outcome, the run ends (cl-773).
             if matches!(error.code.as_str(), "custody_corrupt" | "result_unreadable") {
+                let error = error.into_inner();
                 let reason = v1::Reason { code: error.code, message: error.message, origin: "machine".into(), ..Default::default() };
                 let outcome = v1::Outcome { status: "failed".into(), reason: Some(reason), ..Default::default() };
                 let _ = sender.send(Ok(v1::RunEvent { sequence: cursor + 1, at_ms: 0, event: v1::Event::Outcome(outcome) })).await;

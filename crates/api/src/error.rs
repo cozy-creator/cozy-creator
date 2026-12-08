@@ -28,13 +28,10 @@ pub enum Kind {
     Internal,
 }
 
-/// A typed refusal: its class, stable code and message, with an optional remedy and next commands.
-#[derive(
-    Clone, Debug, Deserialize, Serialize, PartialEq, Eq, thiserror::Error,
-)]
+/// A typed refusal's payload: its class, stable code and message, with an optional remedy and next commands.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(rename = "ErrorBody"))]
-#[error("{code}: {message}")]
-pub struct Error {
+pub struct ErrorInner {
     pub kind: Kind,
     pub code: String,
     pub message: String,
@@ -58,6 +55,105 @@ pub struct Error {
     pub status: Option<u16>,
 }
 
+/// A typed refusal: boxed to keep `Result<T, Error>` stack frames small (8 bytes on 64-bit targets)
+/// while preserving flat JSON wire format and field access via `Deref<Target = ErrorInner>`.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct Error(Box<ErrorInner>);
+
+impl std::fmt::Debug for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.0.code, self.0.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl std::ops::Deref for Error {
+    type Target = ErrorInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Error {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Error {
+    /// Boxes an [`ErrorInner`] payload.
+    pub fn from_inner(inner: ErrorInner) -> Self {
+        Self(Box::new(inner))
+    }
+
+    /// Unboxes this error's payload so callers can move owned fields without cloning.
+    pub fn into_inner(self) -> ErrorInner {
+        *self.0
+    }
+
+    /// Consumes the error and returns its human-readable message without cloning.
+    pub fn into_message(self) -> String {
+        self.0.message
+    }
+
+    /// Consumes the error and returns its stable code without cloning.
+    pub fn into_code(self) -> String {
+        self.0.code
+    }
+}
+
+#[cfg(feature = "ts")]
+impl ts_rs::TS for Error {
+    type WithoutGenerics = <ErrorInner as ts_rs::TS>::WithoutGenerics;
+    type OptionInnerType = <ErrorInner as ts_rs::TS>::OptionInnerType;
+
+    fn name(cfg: &ts_rs::Config) -> String {
+        <ErrorInner as ts_rs::TS>::name(cfg)
+    }
+    fn inline(cfg: &ts_rs::Config) -> String {
+        <ErrorInner as ts_rs::TS>::inline(cfg)
+    }
+    fn inline_flattened(cfg: &ts_rs::Config) -> String {
+        <ErrorInner as ts_rs::TS>::inline_flattened(cfg)
+    }
+    fn decl(cfg: &ts_rs::Config) -> String {
+        <ErrorInner as ts_rs::TS>::decl(cfg)
+    }
+    fn decl_concrete(cfg: &ts_rs::Config) -> String {
+        <ErrorInner as ts_rs::TS>::decl_concrete(cfg)
+    }
+    fn ident(cfg: &ts_rs::Config) -> String {
+        <ErrorInner as ts_rs::TS>::ident(cfg)
+    }
+    fn docs() -> Option<String> {
+        Some("/**\n * A typed refusal: its class, stable code and message, with an optional remedy and next commands.\n */\n".to_owned())
+    }
+    fn output_path() -> Option<std::path::PathBuf> {
+        <ErrorInner as ts_rs::TS>::output_path()
+    }
+    fn visit_dependencies(v: &mut impl ts_rs::TypeVisitor)
+    where
+        Self: 'static,
+    {
+        <ErrorInner as ts_rs::TS>::visit_dependencies(v);
+    }
+    fn visit_generics(v: &mut impl ts_rs::TypeVisitor)
+    where
+        Self: 'static,
+    {
+        <ErrorInner as ts_rs::TS>::visit_generics(v);
+    }
+}
+
 /// Calcifer's refusal while it stops (a restart): the ask was not carried out, or goes on under its key, so it is sent
 /// again to the next Calcifer.
 pub const STOPPING: &str = "calcifer_stopping";
@@ -72,7 +168,7 @@ pub struct Envelope {
 impl Error {
     /// A refusal with no remedy, next commands, cause, wait or metadata.
     pub fn new(kind: Kind, code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
+        Self(Box::new(ErrorInner {
             kind,
             code: code.into(),
             message: message.into(),
@@ -82,7 +178,7 @@ impl Error {
             retry_after_s: None,
             metadata: None,
             status: None,
-        }
+        }))
     }
 
     /// A refusal of a typed payload, its schema or its bounds.
@@ -145,6 +241,36 @@ impl Error {
         self
     }
 
+    pub fn with_message(mut self, message: impl Into<String>) -> Self {
+        self.message = message.into();
+        self
+    }
+
+    pub fn with_remedy(mut self, remedy: Option<String>) -> Self {
+        self.remedy = remedy;
+        self
+    }
+
+    pub fn with_next(mut self, next: Vec<String>) -> Self {
+        self.next = next;
+        self
+    }
+
+    pub fn with_retry_after_s(mut self, retry_after_s: Option<u64>) -> Self {
+        self.retry_after_s = retry_after_s;
+        self
+    }
+
+    pub fn with_metadata(mut self, metadata: Option<serde_json::Value>) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    pub fn with_status(mut self, status: Option<u16>) -> Self {
+        self.status = status;
+        self
+    }
+
     /// Whether asking again may be answered: a machine or the Hub gave no answer, a slow one, or failed on its side, or another
     /// program holds a project's file (`file_held`, which the page waits out too). Any other refusal is final.
     pub fn transient(&self) -> bool {
@@ -186,5 +312,35 @@ impl Kind {
             507 => Kind::Capacity,
             _ => Kind::Unavailable,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_is_boxed_to_pointer_size() {
+        assert_eq!(std::mem::size_of::<Error>(), std::mem::size_of::<usize>());
+    }
+
+    #[test]
+    fn error_json_wire_format_is_flat_and_roundtrips() {
+        let original = Error::unavailable("rate_limited", "try later")
+            .remedy("wait a moment")
+            .next("cozy doctor")
+            .cause("upstream_429")
+            .with_retry_after_s(Some(12));
+        let json = serde_json::to_value(Envelope { error: original.clone() }).unwrap();
+        assert_eq!(json["error"]["kind"], "unavailable");
+        assert_eq!(json["error"]["code"], "rate_limited");
+        assert_eq!(json["error"]["message"], "try later");
+        assert_eq!(json["error"]["remedy"], "wait a moment");
+        assert_eq!(json["error"]["next"], serde_json::json!(["cozy doctor"]));
+        assert_eq!(json["error"]["cause"], "upstream_429");
+        assert_eq!(json["error"]["retry_after_s"], 12);
+        let decoded: Envelope = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.error, original);
+        assert_eq!(decoded.error.to_string(), "rate_limited: try later");
     }
 }

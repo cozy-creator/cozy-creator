@@ -359,7 +359,7 @@ async fn no_login(ctx: &Context, m: &Machine) -> Error {
 /// The line `machine ls` and `status` show where this OS runs no models itself (no `local`).
 pub(crate) fn local_note() -> Option<String> {
     let off = api::calcifer::local_usable("local").err()?;
-    Some(format!("{}: {}", off.message, off.remedy.unwrap_or_default()))
+    Some(format!("{}: {}", off.message, off.remedy.as_deref().unwrap_or_default()))
 }
 
 /// Money as people read it: `$3.19`.
