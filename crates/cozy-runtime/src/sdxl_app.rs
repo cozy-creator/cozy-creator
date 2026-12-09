@@ -21,7 +21,9 @@ use std::time::Instant;
 
 #[cfg(feature = "cuda")]
 use sdxl::clip::{ClipTextConfig, ClipTextEncoder, SdxlClipTokenizerPair};
-use sdxl::clip::SdxlPromptEncoder;
+use sdxl::clip::{
+    CLIP_1_PAD_TOKEN_ID, CLIP_2_PAD_TOKEN_ID, SdxlPromptEncoder, load_clip_bpe_tokenizer,
+};
 use sdxl::png::{encode_png_rgb, f32_chw_to_rgb_u8};
 use sdxl::scheduler::{
     DpmSolverMultistepScheduler, SDXL_DPMPP_DEFAULT_STEPS, sdxl_pack_add_embedding_input_bf16,
@@ -41,7 +43,6 @@ use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
 #[cfg(feature = "cuda")]
 use strassen::engine::Engine;
-#[cfg(feature = "cuda")]
 use strassen::tokenizer::Tokenizer;
 use strassen::v1::tensor::{Layout, Tensor};
 #[cfg(feature = "cuda")]
@@ -344,18 +345,78 @@ pub fn try_load_sdxl_prompt_encoder(
         .map_err(|e| Error::Config(e.to_string()))
 }
 
+fn parse_pad_token_from_json(bytes: &[u8]) -> Option<String> {
+    let val: Value = serde_json::from_slice(bytes).ok()?;
+    let pad = val.get("pad_token")?;
+    if let Some(s) = pad.as_str() {
+        return Some(s.to_owned());
+    }
+    pad.get("content")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Load a CLIP [`Tokenizer`] from a checkpoint component's assets:
+/// 1. Prefers `tokenizer.json` (or `*/tokenizer.json`) when present.
+/// 2. Falls back to standard HuggingFace CLIP BPE `vocab.json` + `merges.txt` (the layout stored
+///    in TensorFS `stabilityai/sdxl` `tokenizer` and `tokenizer_2` components), reading `pad_token`
+///    from `special_tokens_map.json` / `tokenizer_config.json` when present.
+pub fn load_clip_tokenizer_from_assets<F>(
+    asset_names: &[&str],
+    comp_name: &str,
+    mut read_asset: F,
+) -> Option<Tokenizer>
+where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
+    let find_suffix = |suffix: &str| -> Option<&str> {
+        let slashed = format!("/{suffix}");
+        asset_names
+            .iter()
+            .copied()
+            .find(|&name| name == suffix || name.ends_with(&slashed))
+    };
+
+    if let Some(tok_json_name) = find_suffix("tokenizer.json")
+        && let Some(bytes) = read_asset(tok_json_name)
+        && let Ok(tok) = Tokenizer::from_json_bytes(&bytes)
+    {
+        return Some(tok);
+    }
+
+    let vocab_name = find_suffix("vocab.json")?;
+    let merges_name = find_suffix("merges.txt")?;
+    let vocab_bytes = read_asset(vocab_name)?;
+    let merges_bytes = read_asset(merges_name)?;
+
+    let is_tok2 = comp_name.ends_with("_2");
+    let default_pad_id = if is_tok2 {
+        CLIP_2_PAD_TOKEN_ID
+    } else {
+        CLIP_1_PAD_TOKEN_ID
+    };
+    let default_pad_token = if is_tok2 { "!" } else { "<|endoftext|>" };
+
+    let pad_token = find_suffix("special_tokens_map.json")
+        .and_then(&mut read_asset)
+        .and_then(|b| parse_pad_token_from_json(&b))
+        .or_else(|| {
+            find_suffix("tokenizer_config.json")
+                .and_then(&mut read_asset)
+                .and_then(|b| parse_pad_token_from_json(&b))
+        })
+        .unwrap_or_else(|| default_pad_token.to_owned());
+
+    load_clip_bpe_tokenizer(&vocab_bytes, &merges_bytes, &pad_token, default_pad_id).ok()
+}
+
 #[cfg(feature = "cuda")]
 fn load_component_tokenizer(ck: &Checkpoint, comp_name: &str) -> Option<Tokenizer> {
     let comp = ck.header().component(comp_name)?;
-    for asset_name in comp.assets.keys() {
-        if (asset_name == "tokenizer.json" || asset_name.ends_with("/tokenizer.json"))
-            && let Ok(bytes) = ck.asset(&comp.name, asset_name)
-            && let Ok(tok) = Tokenizer::from_json_bytes(&bytes)
-        {
-            return Some(tok);
-        }
-    }
-    None
+    let names: Vec<&str> = comp.assets.keys().map(String::as_str).collect();
+    load_clip_tokenizer_from_assets(&names, comp_name, |asset_name| {
+        ck.asset(&comp.name, asset_name).ok()
+    })
 }
 
 /// Convert interleaved RGB8 `[H, W, 3]` pixels into `[-1, 1]` NCHW FP32 `[1, 3, H, W]` for
@@ -1035,5 +1096,71 @@ mod tests {
         assert!(
             SdxlRequestExtras::from_payload(&json!({ "strength": 1.5 }), &BTreeMap::new()).is_err()
         );
+    }
+
+    #[test]
+    fn sdxl_load_clip_tokenizer_from_vocab_and_merges_and_json_fallback() {
+        let vocab = serde_json::to_vec(&json!({
+            "!": 0,
+            "a</w>": 1,
+            "c": 2,
+            "a": 3,
+            "t</w>": 4,
+            "ca": 5,
+            "cat</w>": 6,
+            "<|startoftext|>": 49406,
+            "<|endoftext|>": 49407
+        }))
+        .unwrap();
+        let merges = b"#version: 0.2\nc a\nca t</w>\n".to_vec();
+        let special_1 = serde_json::to_vec(&json!({
+            "bos_token": "<|startoftext|>",
+            "eos_token": "<|endoftext|>",
+            "pad_token": "<|endoftext|>"
+        }))
+        .unwrap();
+        let special_2 = serde_json::to_vec(&json!({
+            "bos_token": "<|startoftext|>",
+            "eos_token": "<|endoftext|>",
+            "pad_token": { "content": "!" }
+        }))
+        .unwrap();
+
+        let mut assets_1: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+        assets_1.insert("vocab.json", vocab.clone());
+        assets_1.insert("merges.txt", merges.clone());
+        assets_1.insert("special_tokens_map.json", special_1);
+
+        let names_1: Vec<&str> = assets_1.keys().copied().collect();
+        let tok1 = load_clip_tokenizer_from_assets(&names_1, "tokenizer", |k| {
+            assets_1.get(k).cloned()
+        })
+        .expect("CLIP BPE tokenizer_1 must load from vocab.json + merges.txt without tokenizer.json");
+
+        let mut assets_2: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+        assets_2.insert("tokenizer_2/vocab.json", vocab);
+        assets_2.insert("tokenizer_2/merges.txt", merges);
+        assets_2.insert("tokenizer_2/special_tokens_map.json", special_2);
+
+        let names_2: Vec<&str> = assets_2.keys().copied().collect();
+        let tok2 = load_clip_tokenizer_from_assets(&names_2, "tokenizer_2", |k| {
+            assets_2.get(k).cloned()
+        })
+        .expect("CLIP BPE tokenizer_2 must load from nested vocab.json + merges.txt");
+
+        let pair = sdxl::clip::SdxlClipTokenizerPair::from_tokenizers(tok1, tok2)
+            .with_max_len(8)
+            .unwrap();
+        let enc = pair.encode("a cat");
+        assert_eq!(enc.input_ids_1.len(), 8);
+        assert_eq!(enc.input_ids_2.len(), 8);
+        assert_eq!(enc.input_ids_1[0], 49406);
+        assert_eq!(enc.input_ids_1[1], 1); // "a</w>"
+        assert_eq!(enc.input_ids_1[2], 6); // "cat</w>"
+        assert_eq!(enc.input_ids_1[3], 49407); // EOS
+        assert_eq!(enc.input_ids_1[4], 49407); // CLIP-1 pad = EOS
+        assert_eq!(enc.input_ids_2[3], 49407); // EOS
+        assert_eq!(enc.input_ids_2[4], 0); // CLIP-2 pad = "!" (0)
+        assert_eq!(enc.eos_pos_2, 3);
     }
 }

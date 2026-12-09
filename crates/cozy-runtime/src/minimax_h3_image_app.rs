@@ -530,22 +530,29 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, bool, u64)> {
-    let (vae_ck, vae_comp_name) = if let Some(vck) = vae_checkpoint {
-        let name = if vck.header().component("vae").is_some() {
-            "vae"
-        } else {
-            "video_vae"
-        };
-        (vck, name)
-    } else if primary_checkpoint.header().component("vae").is_some() {
-        (Arc::clone(&primary_checkpoint), "vae")
-    } else if primary_checkpoint.header().component("video_vae").is_some() {
-        (Arc::clone(&primary_checkpoint), "video_vae")
-    } else {
-        return Err(Error::Config(
-            "minimax-h3-image is missing required `vae`/`video_vae` component in Load.models".into(),
-        ));
+    let find_comp = |names: &[&str]| -> Option<(Arc<Checkpoint>, String)> {
+        for ck in vae_checkpoint.iter().chain(std::iter::once(&primary_checkpoint)) {
+            for &name in names {
+                if ck.header().component(name).is_some() {
+                    return Some((Arc::clone(ck), name.to_owned()));
+                }
+            }
+        }
+        None
     };
+
+    let (enc_ck, enc_comp_name) = find_comp(&["vae_encoder", "vae", "video_vae"]).ok_or_else(|| {
+        Error::Config(
+            "minimax-h3-image is missing required `vae_encoder`/`vae`/`video_vae` component in Load.models"
+                .into(),
+        )
+    })?;
+    let (dec_ck, dec_comp_name) = find_comp(&["vae_decoder", "vae", "video_vae"]).ok_or_else(|| {
+        Error::Config(
+            "minimax-h3-image is missing required `vae_decoder`/`vae`/`video_vae` component in Load.models"
+                .into(),
+        )
+    })?;
 
     let engine = Engine::cuda(
         EngineConfig::new()
@@ -570,15 +577,21 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
     let weights = MinimaxH3ImageWeights::load(&cfg, &dit_loader)?;
     let mut pipeline = MinimaxH3ImagePipeline::new(Arc::clone(&engine), weights);
 
-    let vae_loader = WeightLoader::from_checkpoint_live(
+    let enc_loader = WeightLoader::from_checkpoint_live(
         Arc::clone(&engine),
-        vae_ck,
-        vae_comp_name,
+        enc_ck,
+        &enc_comp_name,
         QuantPolicy::force_bf16(),
     )?;
-    let encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &vae_loader)
+    let dec_loader = WeightLoader::from_checkpoint_live(
+        Arc::clone(&engine),
+        dec_ck,
+        &dec_comp_name,
+        QuantPolicy::auto(),
+    )?;
+    let encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &enc_loader)
         .map_err(|e| Error::Config(format!("minimax-h3-image VAE encoder init: {e}")))?;
-    let decoder = H3ViTDecoder::load(H3ViTDecoderConfig::image_2d(), &vae_loader)
+    let decoder = H3ViTDecoder::load(H3ViTDecoderConfig::image_2d(), &dec_loader)
         .map_err(|e| Error::Config(format!("minimax-h3-image VAE 2D decoder init: {e}")))?;
     let mut vae_bridge =
         H3ImageVaeBridge::new(encoder, decoder).map_err(|e| Error::Config(e.to_string()))?;

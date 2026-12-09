@@ -316,16 +316,16 @@ impl H3ViTDecoderBlock {
 
         let norm1 = loader.rms_norm_dtype("norm1", dim, eps, DType::F32)?;
         let attn_l = loader.pp("attn");
-        let to_q = attn_l.linear_bias_no_quant("to_q", dim, dim)?;
-        let to_k = attn_l.linear_bias_no_quant("to_k", dim, dim)?;
-        let to_v = attn_l.linear_bias_no_quant("to_v", dim, dim)?;
-        let to_out = attn_l.pp("to_out").linear_bias_no_quant("0", dim, dim)?;
+        let to_q = attn_l.linear_bias("to_q", dim, dim)?;
+        let to_k = attn_l.linear_bias("to_k", dim, dim)?;
+        let to_v = attn_l.linear_bias("to_v", dim, dim)?;
+        let to_out = attn_l.pp("to_out").linear_bias("0", dim, dim)?;
         let scale1 = loader.layer_scale_dtype("scale1", dim, DType::F32)?;
 
         let norm2 = loader.rms_norm_dtype("norm2", dim, eps, DType::F32)?;
         let ff_l = loader.pp("ff.net");
-        let ff_proj = ff_l.pp("0").linear_bias_no_quant("proj", dim, 2 * ffn_dim)?;
-        let ff_down = ff_l.linear_bias_no_quant("2", ffn_dim, dim)?;
+        let ff_proj = ff_l.pp("0").linear_bias("proj", dim, 2 * ffn_dim)?;
+        let ff_down = ff_l.linear_bias("2", ffn_dim, dim)?;
         let scale2 = loader.layer_scale_dtype("scale2", dim, DType::F32)?;
 
         Ok(Self {

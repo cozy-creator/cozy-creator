@@ -533,7 +533,7 @@ pub(crate) fn execute_krea2_with_pipeline<W: Write + Send>(
         None
     };
 
-    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 256 * 1024 * 1024)?
         .with_quant_policy(QuantPolicy::auto())
         .with_attn_policy(AttentionPolicy::auto())
         .with_cancel(Arc::clone(&cancel_flag));
@@ -607,6 +607,7 @@ pub(crate) fn execute_krea2_with_pipeline<W: Write + Send>(
 
         let mut last_step_at = Instant::now();
         let mut io_err: Option<std::io::Error> = None;
+        let strip_cfg = qwen_image_2::vae::RowStripConfig::default();
         let gen_res = pipeline.generate(
             &mut ctx,
             &init_latents,
@@ -614,7 +615,7 @@ pub(crate) fn execute_krea2_with_pipeline<W: Write + Send>(
             neg_t.as_ref(),
             &krea_params,
             &cond,
-            None,
+            Some(&strip_cfg),
             |step_idx, _total, _sigma| {
                 if io_err.is_some() || cancel_flag.load(Ordering::Acquire) {
                     return;

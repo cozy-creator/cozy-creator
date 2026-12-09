@@ -921,3 +921,53 @@ fn invalid_configs_windows_and_shapes_fail_loudly_with_error_config() {
         Err(Error::Config(_))
     ));
 }
+
+#[test]
+fn relayvsr_cuda_spatial_macro_tiling_bounds_launches_and_covers_all_queries() {
+    use crate::attention::{coalesce_shifted_axis_groups, coalesce_truncated_axis_groups};
+
+    // FlashVSR 384x256 -> 64x96 latent grid with cond=[48,48], video=[24,24]:
+    // exact per-pixel grouping would create 64*96 = 6,144 launches/layer; macro-tiling bounds
+    // it to <= 96 tiles/layer while covering every query coordinate exactly once and containing
+    // every query's own coordinate inside its key window!
+    let y_trunc = coalesce_truncated_axis_groups(64, &[48, 24]);
+    let x_trunc = coalesce_truncated_axis_groups(96, &[48, 24]);
+    assert!(
+        y_trunc.len() * x_trunc.len() <= 96,
+        "expected <= 96 FlashVSR tiles on 64x96, got {}x{}={}",
+        y_trunc.len(),
+        x_trunc.len(),
+        y_trunc.len() * x_trunc.len()
+    );
+    let mut cursor = 0usize;
+    for g in &y_trunc {
+        assert_eq!(g.q_start, cursor);
+        assert!(g.q_len > 0);
+        for &(k_start, k_len) in &g.run_ranges {
+            assert!(k_start <= g.q_start);
+            assert!(k_start + k_len >= g.q_start + g.q_len);
+            assert!(k_start + k_len <= 64);
+        }
+        cursor += g.q_len;
+    }
+    assert_eq!(cursor, 64);
+
+    // 4K FlashVSR (136x240) stays bounded to <= 16*16 = 256 tiles.
+    let y_4k = coalesce_truncated_axis_groups(136, &[48, 24]);
+    let x_4k = coalesce_truncated_axis_groups(240, &[48, 24]);
+    assert!(y_4k.len() <= 16 && x_4k.len() <= 16);
+
+    // WanVSR 32x48 with window [22, 40]: coalesced shifted groups cover every query exactly once.
+    let y_shift = coalesce_shifted_axis_groups(32, 22);
+    let x_shift = coalesce_shifted_axis_groups(48, 40);
+    assert!(y_shift.len() * x_shift.len() <= 32);
+    let mut sc = 0usize;
+    for g in &y_shift {
+        assert_eq!(g.q_start, sc);
+        assert!(g.k_start <= g.q_start);
+        assert!(g.k_start + g.k_len >= g.q_start + g.q_len);
+        assert!(g.k_start + g.k_len <= 32);
+        sc += g.q_len;
+    }
+    assert_eq!(sc, 32);
+}

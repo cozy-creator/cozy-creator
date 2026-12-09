@@ -1299,6 +1299,13 @@ impl LoneFrameConv {
         }
     }
 
+    fn weight_dtype(&self) -> DType {
+        match self {
+            Self::Conv2d(c) => c.weight.dtype,
+            Self::Causal3d(c) => c.weight.dtype,
+        }
+    }
+
     fn forward(&self, ctx: &StepCtx, x_nchw: &Tensor) -> strassen::Result<Tensor> {
         match self {
             Self::Conv2d(c) => c.forward(ctx, &x_nchw.clone().with_layout(Layout::Nchw)),
@@ -1489,8 +1496,13 @@ impl QwenImage21AttentionBlock {
         let (n, c, h, w) = (x_nchw.dim(0)?, x_nchw.dim(1)?, x_nchw.dim(2)?, x_nchw.dim(3)?);
         let seq = h * w;
         ctx.scoped_out([n, c, h, w], x_nchw.dtype(), |s, out| {
+            // Run 1x1 `to_qkv` and `proj` in NCHW layout so CUDA takes the safe NCHW `conv2d_bf16`
+            // path (resolves VAs after all scratch allocs + cuBLASLt fallback) instead of the
+            // NHWC cuDNN path whose weight-transpose scratch alloc can invalidate pre-resolved VAs.
             let normed_nhwc = self.norm.forward_nhwc(s, x_nchw)?;
-            let qkv_nhwc = self.to_qkv.forward(s, &normed_nhwc)?;
+            let normed_nchw = nn::to_layout(s, &normed_nhwc, Layout::Nchw)?;
+            let qkv_nchw = self.to_qkv.forward(s, &normed_nchw)?;
+            let qkv_nhwc = nn::to_layout(s, &qkv_nchw, Layout::Nhwc)?;
             let qkv_2d = qkv_nhwc.view([n * seq, 3 * c])?;
             let q = qkv_2d.narrow(1, 0, c)?.contiguous(s)?.view([n, seq, 1, c])?;
             let k = qkv_2d.narrow(1, c, c)?.contiguous(s)?.view([n, seq, 1, c])?;
@@ -1512,8 +1524,8 @@ impl QwenImage21AttentionBlock {
                 )?
             };
             let ao = ao_bshd.view([n, h, w, c])?.with_layout(Layout::Nhwc);
-            let proj_nhwc = self.proj.forward(s, &ao)?;
-            let mut proj_nchw = nn::to_layout(s, &proj_nhwc, Layout::Nchw)?;
+            let ao_nchw = nn::to_layout(s, &ao, Layout::Nchw)?;
+            let mut proj_nchw = self.proj.forward(s, &ao_nchw)?;
             nn::add_in_place(s, &mut proj_nchw, x_nchw)?;
             nn::copy_into(s, &proj_nchw, out)
         })
@@ -2078,6 +2090,12 @@ impl QwenImage21Vae {
             decoder,
             manifest,
         })
+    }
+
+    /// Stored weight dtype of the decoder (`post_quant_conv.weight`, typically `DType::Bf16`).
+    #[inline]
+    pub fn weight_dtype(&self) -> DType {
+        self.decoder.post_quant_conv.weight_dtype()
     }
 
     /// Single-source-of-truth [`WeightManifest`] derived directly from [`Self::load`].
