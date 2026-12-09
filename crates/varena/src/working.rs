@@ -18,6 +18,8 @@ mod cache;
 pub mod checks;
 mod observer;
 mod escape;
+mod host;
+pub use host::{fallback, release_host, set_fallback};
 pub use escape::{EscapeRecord, Verdict, escapes_take, pass_mark, set_site, site_id};
 pub use observer::{WorkingBlock, WorkingObserver, WorkingSegment, WorkingSnapshot, observe_working, working_snapshot};
 pub use cache::{Cache, CacheStats};
@@ -136,6 +138,8 @@ pub struct WorkingStats {
     pub reclaim_longest_ns: u64,
     pub reclaim_longest_step: u64,
     pub reclaim_step_ns: [u64; crate::reclaim::STEPS],
+    /// Of the reclaim order's time, what it waited on the GPU's work (in no step's figure).
+    pub reclaim_gpu_wait_ns: u64,
     pub event_queries: u64,
     pub event_records: u64,
     pub event_waits: u64,
@@ -156,6 +160,16 @@ pub struct WorkingStats {
     pub cache_pending_bytes: usize,
     pub cache_ready_bytes: usize,
     pub caches: usize,
+    /// The last resort (`host`): pinned host memory its segments hold now and at most, the segments
+    /// pinned, the allocations served there and their bytes, and those host memory refused too.
+    pub host_working_bytes: usize,
+    pub host_working_peak: usize,
+    pub host_working_allocs: u64,
+    pub host_working_served: u64,
+    pub host_working_served_bytes: u64,
+    pub host_working_refusals: u64,
+    /// Refusals on a thread with a cheaper way out (`set_fallback`): its caller answered them.
+    pub answered_ooms: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,6 +206,10 @@ struct Block {
     reusable_on: Option<u64>,
     // A live eager block's (birth pass, site) in `escape`'s tally.
     tally: Option<(u32, u32)>,
+    // In pinned host memory (`host`): it takes no room on the card and counts in nothing that judges it.
+    host: bool,
+    // The pool's `capture_generation` that allocated this block (0: eager or freed).
+    capture_generation: u64,
 }
 
 impl Segment {
@@ -200,7 +218,7 @@ impl Segment {
         let chunks = (0..bytes).step_by(chunk)
             .map(|offset| Chunk { offset, bytes: chunk.min(bytes - offset), handle: None })
             .collect();
-        Self { bytes, size_class, chunks, pool, phase_blocks: 0, touched: 0, guard: 0 }
+        Self { bytes, size_class, chunks, pool, phase_blocks: 0, touched: 0, guard: 0, host: false }
     }
 
     fn backed(&self) -> bool {
@@ -236,11 +254,15 @@ impl Block {
             life: Life::Ready,
             reusable_on: None,
             tally: None,
+            host: false,
+            capture_generation: 0,
         }
     }
 
     fn charge(&self) -> usize {
-        if self.life != Life::Ready || self.reusable_on.is_some() {
+        if self.host {
+            0
+        } else if self.life != Life::Ready || self.reusable_on.is_some() {
             self.capacity
         } else {
             0
@@ -274,6 +296,8 @@ struct Segment {
     touched: u64,
     // Unmapped VA after it (`checks::guard`), which goes back with it.
     guard: usize,
+    // One pinned host allocation (`host`), at its own address: goes whole, never by `trim_ready`.
+    host: bool,
 }
 
 #[derive(Default)]
@@ -296,6 +320,9 @@ struct Pool {
     primed: BTreeSet<u64>,
     // The largest allocation this capture's pool had no room for (`pool_short`).
     short: usize,
+    // Incremented on every capture begun in this pool, so a failed or rejected capture can prove
+    // none of its uninitialized blocks escaped into external state (`pool_capture_live`).
+    capture_generation: u64,
     waits: Waits,
 }
 
@@ -343,6 +370,8 @@ pub(crate) struct State {
     escapes: escape::Escapes,
     /// The last allocation refused here, as it found the card (`refusal`).
     refusal: Option<Refusal>,
+    /// Free blocks of host segments by (capacity, address): only the last resort takes them.
+    host_free: BTreeSet<(usize, u64)>,
     /// Small weight regions packed back to back, their pages shared (cr-317).
     pub(crate) packs: crate::Packs,
 }
@@ -363,6 +392,8 @@ pub struct Refusal {
     pub caches: usize,
     /// Every lever of the reclaim order was tried first; false for a graph pool's own shortfall.
     pub offered: bool,
+    /// Host memory refused it too, as the last resort found it.
+    pub host: Option<crate::HostShort>,
 }
 
 impl Refusal {
@@ -372,12 +403,13 @@ impl Refusal {
         Self {
             requested,
             capacity: owner.total.load(Ordering::Acquire).min(owner.capacity()),
-            working_live: state.blocks.values().filter(|b| b.life == Life::Live && !b.scratch).map(|b| b.capacity).sum(),
+            working_live: state.working_live(),
             pinned: owner.held.load(Ordering::Acquire),
             weights_resident: owner.pages.load(Ordering::Acquire),
             pools: state.segments.values().filter(|s| s.pool.is_some() && s.backed()).map(|s| s.bytes).sum(),
             caches: caches.cache_mapped_bytes,
             offered,
+            host: None,
         }
     }
 }
@@ -389,8 +421,17 @@ pub fn refusal(device: i32) -> Result<Option<Refusal>> {
 }
 
 impl State {
+    /// Working bytes live now: allocated and not freed, scratch aside.
+    pub(crate) fn working_live(&self) -> usize {
+        self.blocks.values().filter(|b| b.life == Life::Live && !b.scratch && !b.host).map(|b| b.capacity).sum()
+    }
+
     /// A free block onto its list, and a run's onto the cut index too. The block is in the table.
     fn list(&mut self, key: (Option<PoolId>, usize, Option<u64>), ptr: u64) {
+        if self.blocks.get(&ptr).is_some_and(|block| block.host) {
+            self.host_free.insert((key.1, ptr));
+            return;
+        }
         self.free.entry(key).or_default().push(ptr);
         if key.0.is_none() && self.blocks.get(&ptr).is_some_and(|block| self.segments[&block.segment].size_class > LARGE) {
             self.runs.insert((key.1, ptr));
@@ -398,6 +439,7 @@ impl State {
     }
 
     fn unlist(&mut self, key: (Option<PoolId>, usize, Option<u64>), ptr: u64) {
+        self.host_free.remove(&(key.1, ptr));
         self.runs.remove(&(key.1, ptr));
         if let Some(slots) = self.free.get_mut(&key) {
             if let Some(index) = slots.iter().rposition(|listed| *listed == ptr) {
@@ -468,6 +510,9 @@ impl State {
 
     /// What of this segment could go back now.
     fn releasable(&self, base: u64, segment: &Segment) -> usize {
+        if segment.host {
+            return 0;
+        }
         segment.chunks.iter()
             .filter(|chunk| chunk.handle.is_some() && self.chunk_free(base, chunk))
             .map(|chunk| chunk.bytes)
@@ -701,9 +746,6 @@ fn size_class(bytes: usize, page: usize) -> Result<usize> {
 
 // The size class of Torch's small RNG tensors.
 const AUXILIARY_CLASS: usize = 512;
-/// How large a block a whole module may be before its children bind instead. Eviction takes whole
-/// units, and a smaller one moves fewer bytes for more calls.
-pub const UNIT_BYTES: usize = 512 << 20;
 
 /// A pool's size for a capture from an eager pass's measured peak: a capture can't grow it.
 pub fn pool_bytes(peak: usize) -> usize {
@@ -828,6 +870,7 @@ impl Device {
         for (ptr, ..) in ready {
             Self::merge_run(state, ptr);
         }
+        self.reap_retired_unmapped(state)?;
         Ok(())
     }
 
@@ -916,7 +959,7 @@ impl Device {
     /// A wholly free completed slab page of another class becomes this class's: it is one handle.
     fn reslab(state: &mut State, class: usize) -> Option<()> {
         let (base, bytes) = state.segments.iter()
-            .filter(|(_, segment)| segment.pool.is_none() && segment.size_class <= LARGE && segment.size_class != class && segment.backed())
+            .filter(|(_, segment)| segment.pool.is_none() && !segment.host && segment.size_class <= LARGE && segment.size_class != class && segment.backed())
             .find(|(base, segment)| state.blocks.range(**base..**base + segment.bytes as u64)
                 .all(|(_, block)| block.life == Life::Ready && block.reusable_on.is_none()))
             .map(|(base, segment)| (*base, segment.bytes))?;
@@ -996,6 +1039,7 @@ impl Device {
                     });
                     block.life = Life::Live;
                     block.scratch = false;
+                    block.capture_generation = 0;
                     block.stream = stream;
                     block.origin_retired = false;
                     block.requested = requested;
@@ -1299,7 +1343,7 @@ impl Device {
         let mut candidates = Vec::new();
         let mut large = Vec::new();
         for (base, segment) in &state.segments {
-            if preserve.contains(base) {
+            if preserve.contains(base) || segment.host {
                 continue;
             }
             if exclude.is_some() && segment.pool == exclude {
@@ -1571,7 +1615,7 @@ fn alloc_inner(device: i32, bytes: usize, stream: u64, pool: Option<PoolId>, bou
             // outside capture; under one it needs a free block there (`Error::CaptureMap`).
             pool = None;
         }
-        if let Some(pool) = pool {
+        let capture_generation = if let Some(pool) = pool {
             let session = state
                 .pools
                 .get(&pool)
@@ -1581,13 +1625,19 @@ fn alloc_inner(device: i32, bytes: usize, stream: u64, pool: Option<PoolId>, bou
                     "allocation stream is not routed to this capture",
                 ));
             }
-        }
+            session.capture_generation
+        } else {
+            0
+        };
         if let Some(ptr) = Device::take(&mut state, class, bytes, stream, pool, || owner.over(exact) != 0) {
-            state.blocks.get_mut(&ptr).expect("taken block").workspace = workspace;
+            let block = state.blocks.get_mut(&ptr).expect("taken block");
+            block.workspace = workspace;
+            block.capture_generation = capture_generation;
             return Ok(Device::activate(&mut state, ptr, bytes, escape::current(device)));
         }
         if let Some(id) = pool {
             if let Some(ptr) = Device::fit_pool(&mut state, id, class, bytes, stream) {
+                state.blocks.get_mut(&ptr).expect("fitted pool block").capture_generation = capture_generation;
                 return Ok(Device::activate(&mut state, ptr, bytes, escape::UNNAMED));
             }
             state.stats.ooms += 1;
@@ -1628,10 +1678,28 @@ fn alloc_inner(device: i32, bytes: usize, stream: u64, pool: Option<PoolId>, bou
         })();
         result.map_err(|failure| owner.fail_allocation(&mut state, failure))
     });
-    if matches!(result, Err(Error::OutOfMemory { .. } | Error::Exhausted { .. })) {
+    let refused = matches!(result, Err(Error::OutOfMemory { .. } | Error::Exhausted { .. }));
+    // The last resort, for what nothing cheaper answers in a request; never a library's workspace, which
+    // Torch keeps for good on its stream and every graph there would bind.
+    let mut host = None;
+    if refused && !workspace && !fallback() && owner.in_request() {
+        match owner.last_resort(device, class, bytes, stream)? {
+            Ok(ptr) => {
+                // The card was short for this leaf's level: the next selection knows.
+                let mut state = owner.lock()?;
+                split::refused(&mut state, bytes, stream);
+                return Ok(ptr);
+            }
+            Err(short) => host = short,
+        }
+    }
+    if refused {
         let mut state = owner.lock()?;
         state.stats.ooms += 1;
-        state.refusal = Some(Refusal::read(owner, &state, bytes, true));
+        if fallback() {
+            state.stats.answered_ooms += 1;
+        }
+        state.refusal = Some(Refusal { host, ..Refusal::read(owner, &state, bytes, true) });
         state.escapes.refused(owner.owned().saturating_add(bytes), escape::room_held(owner));
         split::refused(&mut state, bytes, stream);
     }
@@ -1686,6 +1754,7 @@ fn free_inner(device: i32, ptr: u64, stream: u64) -> Result<()> {
         return Ok(());
     }
     block.workspace = false;
+    block.capture_generation = 0;
     let (pool, run) = (segments[&block.segment].pool, segments[&block.segment].size_class > LARGE);
     // The original stream is already tracked unless explicitly retired. Torch supplies
     // that original handle again on free; never reintroduce it after retirement.
@@ -1720,7 +1789,8 @@ fn free_inner(device: i32, ptr: u64, stream: u64) -> Result<()> {
         || (block.life == Life::Captured && block.reusable_on.is_some());
     let class = block.capacity;
     let reusable_on = block.reusable_on;
-    let observed = measured.then(|| (block.charge(), block.phase, block.segment));
+    let host = block.host;
+    let observed = (measured && !host).then(|| (block.charge(), block.phase, block.segment));
     if let Some(key) = block.tally.take() {
         state.escapes.died(key, class);
     }
@@ -1734,7 +1804,9 @@ fn free_inner(device: i32, ptr: u64, stream: u64) -> Result<()> {
     if reusable && run {
         Device::merge_run(&mut state, ptr);
     }
-    state.stats.allocated_bytes -= requested;
+    if !host {
+        state.stats.allocated_bytes -= requested;
+    }
     state.stats.frees += 1;
     Ok(())
 }
@@ -1791,7 +1863,9 @@ fn retire_native_inner(device: i32, ptr: u64, completed: bool) -> Result<()> {
     let phase = block.phase;
     let segment = block.segment;
     let tally = block.tally.take();
+    let host = block.host;
     block.requested = 0;
+    block.capture_generation = 0;
     block.life = if completed {
         Life::Ready
     } else {
@@ -1810,20 +1884,24 @@ fn retire_native_inner(device: i32, ptr: u64, completed: bool) -> Result<()> {
     if completed {
         state.list((None, capacity, None), ptr);
     }
-    state.phase_changed(
-        capacity,
-        if completed { 0 } else { capacity },
-        phase,
-        phase,
-        segment,
-    );
+    if !host {
+        state.phase_changed(
+            capacity,
+            if completed { 0 } else { capacity },
+            phase,
+            phase,
+            segment,
+        );
+    }
     if state.phases.active.is_some() {
         split::refresh(&mut state);
     }
     if completed {
         Device::merge_run(&mut state, ptr);
     }
-    state.stats.allocated_bytes -= requested;
+    if !host {
+        state.stats.allocated_bytes -= requested;
+    }
     state.stats.frees += 1;
     Ok(())
 }
@@ -2390,24 +2468,13 @@ pub fn stats(device: i32) -> Result<WorkingStats> {
     let mut stats = state.stats;
     stats.room_moves = owner.room_epoch();
     stats.room_outside_moves = owner.room_outside.load(Ordering::Relaxed);
-    stats.allocated_capacity = state
-        .blocks
-        .values()
-        .filter(|b| b.life == Life::Live)
-        .map(|b| b.capacity)
-        .sum();
-    stats.pending_bytes = state
-        .blocks
-        .values()
+    let card = || state.blocks.values().filter(|b| !b.host);
+    stats.allocated_capacity = card().filter(|b| b.life == Life::Live).map(|b| b.capacity).sum();
+    stats.pending_bytes = card()
         .filter(|b| b.life != Life::Live && (b.life != Life::Ready || b.reusable_on.is_some()))
         .map(|b| b.capacity)
         .sum();
-    stats.free_bytes = state
-        .blocks
-        .values()
-        .filter(|b| b.life == Life::Ready && b.reusable_on.is_none())
-        .map(|b| b.capacity)
-        .sum();
+    stats.free_bytes = card().filter(|b| b.life == Life::Ready && b.reusable_on.is_none()).map(|b| b.capacity).sum();
     stats.reclaimable_bytes = state.reusable_eager_pages();
     let unmapped: usize = state.segments.values().map(Segment::unbacked).sum();
     stats.unassigned_bytes = (stats.mapped_bytes + unmapped)
@@ -2437,6 +2504,7 @@ pub fn stats(device: i32) -> Result<WorkingStats> {
         stats.reclaim_longest_step,
     ) = owner.driver().times();
     stats.reclaim_step_ns = owner.driver().reclaim_steps();
+    stats.reclaim_gpu_wait_ns = owner.driver().gpu_wait_ns();
     (stats.observed_mapped, stats.observed_retired, stats.observed_ns) = observer::observed();
     Ok(stats)
 }
@@ -2450,6 +2518,23 @@ pub fn ooms(device: i32) -> Result<u64> {
     Ok(owner.lock()?.stats.ooms)
 }
 
+/// Allocations the last resort served on `device` (`host`), one integer read: a pass whose count moved
+/// held memory on the host that a graph of it would need on the card.
+pub fn hosted(device: i32) -> Result<u64> {
+    let Some(owner) = existing(device)? else {
+        return Ok(0);
+    };
+    Ok(owner.lock()?.stats.host_working_served)
+}
+
+/// Of `ooms`, those on a thread whose caller had a cheaper way out (`set_fallback`), which answered them.
+pub fn answered(device: i32) -> Result<u64> {
+    let Some(owner) = existing(device)? else {
+        return Ok(0);
+    };
+    Ok(owner.lock()?.stats.answered_ooms)
+}
+
 pub fn reset_peak(device: i32) -> Result<()> {
     let Some(owner) = existing(device)? else {
         return Ok(());
@@ -2457,6 +2542,7 @@ pub fn reset_peak(device: i32) -> Result<()> {
     let mut state = owner.lock()?;
     state.stats.allocated_peak = state.stats.allocated_bytes;
     state.stats.mapped_peak = state.stats.mapped_bytes;
+    state.stats.host_working_peak = state.stats.host_working_bytes;
     Ok(())
 }
 
@@ -2502,6 +2588,55 @@ pub fn pool_close(device: i32, id: PoolId) -> Result<()> {
     Ok(())
 }
 
+fn begin_pool_reserve(
+    state: &mut State,
+    pool: PoolId,
+    bytes: usize,
+    wanted: usize,
+    now: u64,
+) -> Result<(bool, bool, usize, usize)> {
+    let session = state.pools.entry(pool).or_default();
+    let next_generation = if bytes != 0 {
+        Some(
+            session
+                .capture_generation
+                .checked_add(1)
+                .ok_or(Error::Invalid("graph capture generation overflow"))?,
+        )
+    } else {
+        None
+    };
+    let prior_in_use = session.in_use;
+    let prior_prepared = session.prepared;
+    session.in_use = true;
+    session.last_use = now;
+    if session.references == 0 {
+        session.prepared = true;
+    }
+    if let Some(generation) = next_generation {
+        session.capture_generation = generation;
+    }
+    let unbacked: usize = state
+        .segments
+        .values()
+        .filter(|s| s.pool == Some(pool))
+        .map(Segment::unbacked)
+        .sum();
+    let grow = if wanted != 0 && Device::pool_room(state, pool) < wanted {
+        wanted
+    } else {
+        0
+    };
+    Ok((prior_in_use, prior_prepared, unbacked, grow))
+}
+
+fn rollback_pool_reserve(state: &mut State, pool: PoolId, prior_in_use: bool, prior_prepared: bool) {
+    if let Some(session) = state.pools.get_mut(&pool) {
+        session.in_use = prior_in_use;
+        session.prepared = prior_prepared;
+    }
+}
+
 /// The pool mapped, with one free run of at least `bytes` for a capture: a block never spans two
 /// segments (`fit_pool`), so a pool that has no such run gets a whole new segment of `bytes`, never
 /// just the difference from its total (Klein's upsampler LM on a 4090, var-017: a 22 MiB pool grown
@@ -2514,16 +2649,9 @@ pub fn pool_reserve(device: i32, pool: PoolId, bytes: usize) -> Result<usize> {
     let wanted = rounded(bytes, owner.page())?;
     let keep = Protect { pool: Some(pool), ..Default::default() };
     let scramble = bytes == 0 && checks::before_use(owner, device, pool)?;
-    let (unbacked, grow) = {
+    let (prior_in_use, prior_prepared, unbacked, grow) = {
         let mut state = owner.lock()?;
-        let session = state.pools.entry(pool).or_default();
-        session.in_use = true;
-        session.last_use = owner.next_use();
-        if session.references == 0 {
-            session.prepared = true;
-        }
-        let unbacked: usize = state.segments.values().filter(|s| s.pool == Some(pool)).map(Segment::unbacked).sum();
-        (unbacked, if wanted != 0 && Device::pool_room(&state, pool) < wanted { wanted } else { 0 })
+        begin_pool_reserve(&mut state, pool, bytes, wanted, owner.next_use())?
     };
     let need = grow + unbacked;
     // A recording in no request, an idle period's, is a guess: it takes only room already free,
@@ -2532,48 +2660,56 @@ pub fn pool_reserve(device: i32, pool: PoolId, bytes: usize) -> Result<usize> {
     let guess = crate::cooperative::in_request(device) == Some(false);
     #[cfg(not(target_os = "linux"))]
     let guess = false;
-    // Its new pages take completed free working pages' place first, whatever the card has free: a
-    // recorded program is what runs from now on, and mapped beside them its pool summed with
-    // them (SDXL uncapped on a 4090: a 2.7 GiB pool beside 3.7 GiB of eager pages, 11.6 GiB). At
-    // idle no call is running that would reuse any of them, so they all go.
-    if bytes != 0 && need != 0 {
-        release_completed(device, if guess { usize::MAX } else { need }, usize::MAX, Some(pool))?;
-    }
-    let reserve = || {
-        let gate = crate::gate(device)?;
-        gate.not_capturing()?;
-        let mut state = owner.lock()?;
-        let _context = owner.driver().enter()?;
-        let result = (|| -> crate::AllocationResult<usize> {
-            let have = pool_back(owner, &mut state, pool)?;
-            if wanted == 0 {  // a replay's or a token's use: nothing to make room for
-                return Ok(have);
-            }
-            owner.poll(&mut state)?;  // a settled free joins its run
-            if Device::pool_room(&state, pool) >= wanted {
-                return Ok(have);
-            }
-            owner.map(&mut state, wanted, Some(pool), 0)?;
-            Ok(have + wanted)
-        })();
-        result.map_err(|failure| owner.fail_allocation(&mut state, failure))
-    };
-    let mapped = if guess {
-        match reserve() {
-            Ok(mapped) => mapped,
-            Err(failure) if failure.is_oom() => {
-                release_completed(device, need, usize::MAX, Some(pool))?;
-                reserve()?
-            }
-            Err(failure) => return Err(failure.into()),
+    let result: Result<usize> = (|| {
+        // Its new pages take completed free working pages' place first, whatever the card has free: a
+        // recorded program is what runs from now on, and mapped beside them its pool summed with
+        // them (SDXL uncapped on a 4090: a 2.7 GiB pool beside 3.7 GiB of eager pages, 11.6 GiB). At
+        // idle no call is running that would reuse any of them, so they all go.
+        if bytes != 0 && need != 0 {
+            release_completed(device, if guess { usize::MAX } else { need }, usize::MAX, Some(pool))?;
         }
-    } else {
-        reclaim::acquire(device, need, Wait::Yes, keep, reserve)?
-    };
-    if scramble {
-        checks::scramble(owner, pool)?;
+        let reserve = || {
+            let gate = crate::gate(device)?;
+            gate.not_capturing()?;
+            let mut state = owner.lock()?;
+            let _context = owner.driver().enter()?;
+            let result = (|| -> crate::AllocationResult<usize> {
+                let have = pool_back(owner, &mut state, pool)?;
+                if wanted == 0 {  // a replay's or a token's use: nothing to make room for
+                    return Ok(have);
+                }
+                owner.poll(&mut state)?;  // a settled free joins its run
+                if Device::pool_room(&state, pool) >= wanted {
+                    return Ok(have);
+                }
+                owner.map(&mut state, wanted, Some(pool), 0)?;
+                Ok(have + wanted)
+            })();
+            result.map_err(|failure| owner.fail_allocation(&mut state, failure))
+        };
+        let mapped = if guess {
+            match reserve() {
+                Ok(mapped) => mapped,
+                Err(failure) if failure.is_oom() => {
+                    release_completed(device, need, usize::MAX, Some(pool))?;
+                    reserve()?
+                }
+                Err(failure) => return Err(failure.into()),
+            }
+        } else {
+            reclaim::acquire(device, need, Wait::Yes, keep, reserve)?
+        };
+        if scramble {
+            checks::scramble(owner, pool)?;
+        }
+        Ok(mapped)
+    })();
+    if result.is_err()
+        && let Ok(mut state) = owner.lock()
+    {
+        rollback_pool_reserve(&mut state, pool, prior_in_use, prior_prepared);
     }
-    Ok(mapped)
+    result
 }
 
 /// The next capture on this pool is this module's own. Torch's lazily created RNG tensors,
@@ -2617,6 +2753,18 @@ fn pool_back(owner: &Device, state: &mut State, id: PoolId) -> crate::Allocation
     Ok(bases.iter().map(|(_, bytes, _)| bytes).sum())
 }
 
+/// Of `ptrs`, each that starts a live block of ordinary working memory: in no graph pool. What a
+/// capture's ops read there a replay reads again, so its graph holds it (`tensorfs.varena.torch.graph`,
+/// var-034). A Region's pages, a graph pool's blocks and anything else are not.
+pub fn eager_blocks(device: i32, ptrs: &[u64]) -> Result<Vec<u64>> {
+    let Some(owner) = existing(device)? else {
+        return Ok(Vec::new());
+    };
+    let state = owner.lock()?;
+    Ok(ptrs.iter().copied().filter(|ptr| state.blocks.get(ptr).is_some_and(|block| block.life == Life::Live
+        && state.segments.get(&block.segment).is_some_and(|segment| segment.pool.is_none()))).collect())
+}
+
 /// The owner declares the allocations it holds here dead between uses of this pool: nothing
 /// reads them outside `pool_reserve` .. `pool_record_stream(end)`. The core may then release
 /// the pool's pages when idle, keeping its VA, blocks and graph. Any other live allocation
@@ -2645,6 +2793,34 @@ pub fn pool_scratch(device: i32, id: PoolId, held: &[u64]) -> Result<()> {
     }
     pool.scratch = true;
     Ok(())
+}
+
+/// Live allocations born in `id`'s latest capture session that are neither marked scratch nor
+/// listed in `held`: `(blocks, bytes)`. After a rejected or failed capture clears its own inputs
+/// and outputs (or for a kept graph, beside its declared `held` tensors), any block remaining here
+/// is an uninitialized capture-pool tensor that escaped into caller or external state (var-039).
+pub fn pool_capture_live(device: i32, id: PoolId, held: &[u64]) -> Result<(usize, usize)> {
+    let Some(owner) = existing(device)? else {
+        return Ok((0, 0));
+    };
+    let state = owner.lock()?;
+    let Some(generation) = state.pools.get(&id).map(|pool| pool.capture_generation).filter(|&g| g != 0) else {
+        return Ok((0, 0));
+    };
+    let (mut blocks, mut bytes) = (0usize, 0usize);
+    for (base, segment) in state.segments.iter().filter(|(_, segment)| segment.pool == Some(id)) {
+        for (ptr, block) in state.blocks.range(*base..*base + segment.bytes as u64) {
+            if block.life == Life::Live
+                && !block.scratch
+                && block.capture_generation == generation
+                && !held.contains(ptr)
+            {
+                blocks += 1;
+                bytes += block.capacity;
+            }
+        }
+    }
+    Ok((blocks, bytes))
 }
 
 /// Torch's cached library workspace sizes on this device. Never initializes CUDA.
@@ -2696,6 +2872,10 @@ pub fn pool_begin(device: i32, pool: PoolId, stream: u64) -> Result<()> {
         .checked_add(1)
         .ok_or(Error::Invalid("graph reference overflow"))?;
     pool.capture = Some(guard);
+    pool.capture_generation = pool
+        .capture_generation
+        .checked_add(1)
+        .ok_or(Error::Invalid("graph capture generation overflow"))?;
     pool.armed = false;
     pool.prepared = false;
     pool.routing = true;
@@ -2861,4 +3041,79 @@ pub fn pool_release(device: i32, id: PoolId) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_reserve_rollback_restores_fresh_pool_flags() {
+        let mut state = State::default();
+        let pool: PoolId = (1, 2);
+
+        let (prior_in_use, prior_prepared, unbacked, grow) =
+            begin_pool_reserve(&mut state, pool, 4 << 20, 4 << 20, 10).expect("begin");
+        assert!(!prior_in_use);
+        assert!(!prior_prepared);
+        assert_eq!(unbacked, 0);
+        assert_eq!(grow, 4 << 20);
+        assert!(state.pools[&pool].in_use);
+        assert!(state.pools[&pool].prepared);
+
+        // Simulate OOM rollback.
+        rollback_pool_reserve(&mut state, pool, prior_in_use, prior_prepared);
+        assert!(!state.pools[&pool].in_use);
+        assert!(!state.pools[&pool].prepared);
+    }
+
+    #[test]
+    fn pool_reserve_rollback_restores_idle_scratch_pool_reclaimability() {
+        let mut state = State::default();
+        let pool: PoolId = (3, 4);
+        state.pools.insert(
+            pool,
+            Pool {
+                scratch: true,
+                references: 1,
+                in_use: false,
+                prepared: false,
+                ..Pool::default()
+            },
+        );
+
+        let (prior_in_use, prior_prepared, ..) =
+            begin_pool_reserve(&mut state, pool, 0, 0, 20).expect("begin");
+        assert!(!prior_in_use);
+        assert!(!prior_prepared);
+        assert!(state.pools[&pool].in_use);
+        assert!(!state.pools[&pool].prepared);
+
+        // On OOM rollback, scratch pool returns to idle (!in_use && !prepared).
+        rollback_pool_reserve(&mut state, pool, prior_in_use, prior_prepared);
+        let restored = &state.pools[&pool];
+        assert!(!restored.in_use);
+        assert!(!restored.prepared);
+        assert!(restored.scratch && !restored.in_use && !restored.unmapped && !restored.prepared && restored.capture.is_none());
+    }
+
+    #[test]
+    fn pool_reserve_generation_overflow_does_not_mutate_flags() {
+        let mut state = State::default();
+        let pool: PoolId = (5, 6);
+        state.pools.insert(
+            pool,
+            Pool {
+                capture_generation: u64::MAX,
+                in_use: false,
+                prepared: false,
+                ..Pool::default()
+            },
+        );
+
+        let err = begin_pool_reserve(&mut state, pool, 2 << 20, 2 << 20, 30);
+        assert!(err.is_err());
+        assert!(!state.pools[&pool].in_use);
+        assert!(!state.pools[&pool].prepared);
+    }
 }

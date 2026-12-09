@@ -1,5 +1,5 @@
 //! The Linux trigger: PSI on the system or this cgroup, inotify on each limited cgroup v2's
-//! `memory.events`, and an eventfd TensorD's own events write.
+//! `memory.events`, and an eventfd Engine's own events write.
 use super::{HostMode, WINDOW};
 use rustix::{
     event::{EventfdFlags, PollFd, PollFlags, eventfd, poll},
@@ -22,7 +22,7 @@ pub struct Pressure {
     nudge: Nudge,
 }
 
-/// TensorD's own events wake the watcher for a look: the only wakeups where the kernel allows
+/// Engine's own events wake the watcher for a look: the only wakeups where the kernel allows
 /// none, and ones between the kernel's (cgroup v1 is read on every look, as v2 is).
 #[derive(Clone)]
 pub struct Nudge(Arc<OwnedFd>);

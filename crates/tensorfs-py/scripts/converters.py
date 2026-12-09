@@ -55,7 +55,7 @@ import numpy.typing as npt
 import torch
 from diffusers.loaders import lora_conversion_utils, single_file_utils
 from diffusers.utils import state_dict_utils
-from transformers import AutoConfig, AutoModelForImageTextToText
+from transformers import AutoConfig
 
 PINS = {"diffusers": "0.41.0", "transformers": "5.16.1"}
 ROOT = Path(__file__).resolve().parents[1]
@@ -1495,6 +1495,69 @@ def h3_latent_upscaler() -> Table[TableRow]:
             "components": [{"name": "upscaler", "rows": [(k,) for k in census]}]}
 
 
+# ------------------------------------------------------------------ IP-Adapter (SDXL)
+
+IP_ADAPTER = VECTORS / "ip-adapter-headers"  # hf://h94/IP-Adapter@018e402774aeeddd60609b4ecdb7e298259dc729/sdxl_models
+
+
+def ip_adapter_sdxl(unet_config: Config) -> Table[TableRow]:
+    """h94's SDXL IP-Adapter Plus file (`image_proj.*`, `ip_adapter.N.*`) as Diffusers' own loader reads it
+    (`UNet2DConditionLoadersMixin._convert_ip_adapter_image_proj_to_diffusers`, `_convert_ip_adapter_attn_to_diffusers`):
+    `image_proj` is `IPAdapterPlusImageProjection`'s state_dict (each `to_kv`'s rows halved into `to_k` and `to_v`), with
+    its constructor's arguments as its config; `ip_adapter` keeps each cross-attention's `N.to_k_ip`/`N.to_v_ip`, in the
+    order Diffusers gives them to the UNet's processors (N = 1, 3, 5, … over `attn_processors`). Both run here on a meta
+    SDXL UNet over index stand-ins of the banked header, their loads captured."""
+    from diffusers import UNet2DConditionModel
+
+    keys = header(IP_ADAPTER / "ip-adapter-plus_sdxl_vit-h.safetensors.header")
+    stand: dict[str, torch.Tensor] = {k: torch.arange(math.prod(shape)).reshape(shape) for k, (_, shape) in keys.items()}
+    owner = {t.untyped_storage().data_ptr(): k for k, t in stand.items()}
+    parts: dict[str, dict[str, torch.Tensor]] = {"image_proj": {}, "ip_adapter": {}}
+    for k, t in stand.items():
+        part, rest = k.split(".", 1)
+        parts[part][rest] = t
+    loaded: list[tuple[torch.nn.Module, dict[str, torch.Tensor]]] = []
+    real = torch.nn.Module.load_state_dict
+
+    def capture(module: torch.nn.Module, state: dict[str, torch.Tensor], *_: object, **__: object) -> None:
+        loaded.append((module, dict(state)))
+
+    with torch.device("meta"):
+        unet = UNet2DConditionModel.from_config(unet_config)  # type: ignore[no-untyped-call]  # diffusers' from_config is untyped
+    torch.nn.Module.load_state_dict = capture  # type: ignore[method-assign,assignment]  # the loads are what this reads
+    try:
+        projection = unet._convert_ip_adapter_image_proj_to_diffusers(parts["image_proj"], low_cpu_mem_usage=False)
+        processors = unet._convert_ip_adapter_attn_to_diffusers([parts], low_cpu_mem_usage=False)
+    finally:
+        torch.nn.Module.load_state_dict = real  # type: ignore[method-assign]
+
+    def rows(state: dict[str, torch.Tensor], prefix: str) -> list[TableRow]:
+        out: list[TableRow] = []
+        for target, value in state.items():
+            source = owner[value.untyped_storage().data_ptr()]
+            shape = keys[source][1]
+            cols = math.prod(shape[1:])
+            ops = row_ops((value.reshape(len(value), -1)[:, 0] // cols).numpy(), shape)
+            local = source.removeprefix(prefix)
+            out.append((target,) if local == target and ops is None else (target, local) if ops is None else (target, local, ops))
+        return out
+
+    (proj_module, captured), *sites = loaded
+    assert proj_module is projection and sorted(captured) == sorted(projection.state_dict()), "image_proj"
+    proj_state = {k: captured[k] for k in projection.state_dict()}  # construction order
+    assert {id(m) for m, _ in sites} <= {id(m) for m in processors.values()}, "each site is a UNet processor's"
+    site_rows: list[TableRow] = [(owner[v.untyped_storage().data_ptr()].removeprefix("ip_adapter."),)
+                                 for _, state in sites for v in state.values()]
+    assert sorted(site_rows) == sorted((k,) for k in parts["ip_adapter"]), "every ip_adapter weight is one processor's"
+    p: Any = projection  # type: ignore[explicit-any]  # diffusers' modules type their attributes Tensor | Module
+    config = {"_class_name": type(p).__name__, "embed_dims": p.proj_in.in_features, "output_dims": p.proj_out.out_features,
+              "hidden_dims": p.latents.shape[2], "depth": len(p.layers), "dim_head": 64, "heads": p.layers[0].attn.heads,
+              "num_queries": p.latents.shape[1], "ffn_ratio": p.layers[0].ff[1].net[0].proj.out_features // p.latents.shape[2]}
+    return {"name": "ipadapter.sdxl", "files": {"image_proj/config.json": config},
+            "components": [{"name": "image_proj", "prefix": "image_proj.", "rows": rows(proj_state, "image_proj.")},
+                           {"name": "ip_adapter", "prefix": "ip_adapter.", "rows": site_rows}]}
+
+
 # ------------------------------------------------------------------ RelayVSR
 
 RELAYVSR = "e856773350f53036d825404c9ea9228e6dffadca"  # kopperx/RelayVSR, Apache-2.0
@@ -1608,55 +1671,6 @@ def ideogram4() -> Table[TableRow]:
     return {"name": "ideogram4.fp8", "keep_config": True, "components": [component]}
 
 
-#: Qwen3.5-architecture MoE checkpoints whose experts are stored fused, one table per key set.
-QWEN_MOE = {"qwen3.6-35b-a3b.experts": "Qwen/Qwen3.6-35B-A3B@995ad96eacd98c81ed38be0c5b274b04031597b0"}
-#: A fused tensor's role, and the per-expert Linear it becomes in cozy-runtime's `moe.RoutedExpert`.
-QWEN_EXPERTS = {"gate_up_proj": "gate_and_up_proj", "down_proj": "down_proj"}
-
-
-def qwen_moe(name: str, pinned: str) -> Table[TableRow | RepeatedRow]:
-    """Every key as stored, except each layer's fused experts (`experts.gate_up_proj` [E, 2I, H],
-    `experts.down_proj` [E, H, I]), which become one row per expert, `experts.{e}.gate_and_up_proj.weight`
-    and `.down_proj.weight`: the blocks cozy-runtime's `moe.split` builds, which its weight paging moves one
-    expert at a time. The source's config stays the construction config (`keep_config`). Targets are the
-    census of Transformers' model plus the multi-token-prediction layer cozy-runtime's `lm.Draft` adds
-    (`mtp.*`, one decoder layer at the first full-attention index), experts split."""
-    repo, _, commit = pinned.partition("@")
-    index: dict[str, str] = json.loads(fetch(f"{HF}/{repo}/resolve/{commit}/model.safetensors.index.json"))["weight_map"]
-    config: Config = json.loads(fetch(f"{HF}/{repo}/resolve/{commit}/config.json"))
-    text = config["text_config"]
-    experts, inner, hidden = text["num_experts"], text["moe_intermediate_size"], text["hidden_size"]
-    fused: dict[str, list[int]] = {"gate_up_proj": [experts, 2 * inner, hidden], "down_proj": [experts, hidden, inner]}
-    with torch.device("meta"):
-        model = AutoModelForImageTextToText.from_config(AutoConfig.for_model(**config))  # type: ignore[no-untyped-call]  # Transformers leaves it untyped
-        space = sys.modules[type(model).__module__]
-        layer = space.Qwen3_5MoeDecoderLayer(model.config.text_config, text["layer_types"].index("full_attention"))
-    census = [*model.state_dict(), "mtp.fc.weight", "mtp.pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_hidden.weight",
-              *(f"mtp.layers.0.{k}" for k in layer.state_dict()), "mtp.norm.weight"]
-    assert set(census) == set(index), sorted(set(census) ^ set(index))[:5]
-    rows: list[TableRow | RepeatedRow] = []
-    expect: dict[str, list[int]] = {}
-    targets: list[str] = []
-    for key in census:
-        stem, _, role = key.rpartition(".")
-        if not (stem.endswith(".experts") and role in QWEN_EXPERTS):
-            rows.append(row(key, key))
-            targets.append(key)
-            continue
-        shape = fused[role]
-        expect[key] = shape
-        ops: Ops = {"take": [0, ["{e}"]], "shape": shape[1:]}
-        rows.append((f"{stem}.{{e}}.{QWEN_EXPERTS[role]}.weight", key, ops, {"e": experts}))
-        stand_in = np.arange(math.prod(shape[:2]) * 2).reshape(shape[0], shape[1], 2)
-        for e in range(experts):
-            got = apply(stand_in, {"take": [0, [e]], "shape": [shape[1], 2]})
-            assert (got == stand_in[e]).all(), (key, e)
-            targets.append(f"{stem}.{e}.{QWEN_EXPERTS[role]}.weight")
-    assert len(targets) == len(set(targets)) == len(index) + len(expect) * (experts - 1)
-    return {"name": name, "keep_config": True,
-            "components": [{"name": "model", "expect": dict(sorted(expect.items())), "rows": rows}]}
-
-
 # ------------------------------------------------------------------ Qwen3.5-9B as a pipeline's text encoder
 
 QWEN35_9B = "hf://Qwen/Qwen3.5-9B@c202236235762e1c871ad0ccb60c8ee5ba337b9a"
@@ -1725,9 +1739,9 @@ def generate() -> dict[str, Generated]:
         "ltx2.lora": ltx2_lora(),
         "seedvr2": seedvr2(),
         "h3.latent_upscaler": h3_latent_upscaler(),
+        "ipadapter.sdxl": ip_adapter_sdxl(vars(unet)),
         "relayvsr": relayvsr(),
         "ideogram4.fp8": ideogram4(),
-        **{name: qwen_moe(name, pinned) for name, pinned in QWEN_MOE.items()},
         **{name: qwen35_encoder(name) for name in QWEN35_ENCODERS},
     }
 

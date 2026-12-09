@@ -75,8 +75,8 @@ impl Tensor {
     /// A variant's sketches, one `dims`-vector per block.
     pub(crate) fn sketches(&self, variant: &str, dims: usize) -> Option<Vec<Vec<f64>>> {
         let bytes = base64::engine::general_purpose::STANDARD.decode(self.sketch.get(variant)?).ok()?;
-        let values: Vec<f64> = (bytes.chunks_exact(2))
-            .map(|b| crate::format::decode::elem::f16(u16::from_le_bytes([b[0], b[1]])) as f64)
+        let values: Vec<f64> = (bytes.as_chunks::<2>().0.iter())
+            .map(|&b| crate::format::decode::elem::f16(u16::from_le_bytes(b)) as f64)
             .collect();
         (values.len() == dims * self.blocks.len()).then(|| values.chunks(dims).map(<[f64]>::to_vec).collect())
     }

@@ -1,5 +1,5 @@
-//! TensorD ↔ executor seam: the commands TensorD sends a Runtime executor, the replies, progress
-//! and requests the executor sends back, and TensorD's answers. One definition for both sides.
+//! Engine ↔ executor seam: the commands Engine sends a Runtime executor, the replies, progress
+//! and requests the executor sends back, and Engine's answers. One definition for both sides.
 //!
 //! The Runtime keeps no copy: it reads and builds these through the tensorfs wheel's
 //! `tensorfs.executor` (the `python` feature). Declared optional fields take their defaults;
@@ -16,6 +16,86 @@ use serde_json::Value;
 
 /// The result document's spool name.
 pub const RESULT_DOCUMENT: &str = "result.canonical";
+
+/// Not a size rule: the most one length prefix may make a reader allocate, on the executor seam
+/// (matching Engine's `seam::MAX_FRAME` and Runtime's `seam.MAX_FRAME`).
+pub const MAX_FRAME: usize = 256 * 1024 * 1024;
+
+/// Environment variable names that Engine's launch seal imposes on an executor and verifies in
+/// its `hello` reply (`Hello::sealed`).
+pub const SEALED_ENV_NAMES: &[&str] = &[
+    "CUDA_VISIBLE_DEVICES",
+    "CUDA_DEVICE_ORDER",
+    "OMP_NUM_THREADS",
+    "COZY_HOME",
+    "TMPDIR",
+    "CUDA_CACHE_PATH",
+    "PYTHONPYCACHEPREFIX",
+    "TORCH_EXTENSIONS_DIR",
+    "TORCHINDUCTOR_CACHE_DIR",
+    "COZY_KERNEL_CACHE",
+    "TRITON_CACHE_DIR",
+    "PYTORCH_KERNEL_CACHE_PATH",
+    "FLASH_ATTENTION_CUTE_DSL_CACHE_DIR",
+    "FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED",
+    "TENSORFS_HOME",
+    "TENSORFS_LOCAL_ORIGINS",
+    "NCCL_NVLS_ENABLE",
+];
+
+/// Reads one 4-byte big-endian length-prefixed frame body from `reader`.
+///
+/// Returns `Ok(None)` on a clean EOF between frames; mid-frame EOF returns
+/// [`std::io::ErrorKind::UnexpectedEof`]. Rejects lengths outside `1..=MAX_FRAME` without
+/// pre-allocating more than 1 MiB upfront.
+pub fn read_frame<R: std::io::Read>(mut reader: R) -> std::io::Result<Option<Vec<u8>>> {
+    let mut header = [0u8; 4];
+    loop {
+        match reader.read(&mut header[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    reader.read_exact(&mut header[1..])?;
+    let length = u32::from_be_bytes(header) as usize;
+    if length == 0 || length > MAX_FRAME {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("frame length {length} outside 1..={MAX_FRAME}"),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(length.min(1 << 20));
+    std::io::Read::read_to_end(&mut std::io::Read::take(&mut reader, length as u64), &mut bytes)?;
+    if bytes.len() < length {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(Some(bytes))
+}
+
+/// Writes one 4-byte big-endian length-prefixed JSON frame for `value` to `writer` and flushes.
+pub fn write_frame<W: std::io::Write, T: Serialize + ?Sized>(
+    mut writer: W,
+    value: &T,
+) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    write_frame_bytes(&mut writer, &bytes)?;
+    writer.flush()
+}
+
+/// Writes raw frame `bytes` with a 4-byte big-endian length prefix to `writer`.
+pub fn write_frame_bytes<W: std::io::Write>(mut writer: W, bytes: &[u8]) -> std::io::Result<()> {
+    if bytes.is_empty() || bytes.len() > MAX_FRAME {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("a {} B frame is outside 1..={MAX_FRAME} B", bytes.len()),
+        ));
+    }
+    writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    writer.write_all(bytes)
+}
 
 // --------------------------------------------------------------------------- commands
 
@@ -43,7 +123,7 @@ pub enum Command {
 }
 
 impl Command {
-    /// Every `cmd` TensorD sends.
+    /// Every `cmd` Engine sends.
     pub const NAMES: [&'static str; 10] =
         ["hello", "start", "load", "prepare_request", "cancel", "invoke", "map", "fork", "preview", "release"];
 
@@ -318,7 +398,7 @@ pub struct Fork {
     pub environment: BTreeMap<String, String>,
 }
 
-/// A checkpoint whose header lives only in TensorD's memory (an adapter view composed by
+/// A checkpoint whose header lives only in Engine's memory (an adapter view composed by
 /// reference): the executor opens it from these bytes (`tensorfs.view`), never from the store.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
@@ -355,7 +435,7 @@ pub struct Binding {
     pub view: Option<View>,
     /// A group's placeable components and the GPU that keeps each, an index within the group
     /// (0: GPU 0, the serial scope's; g: GPU g keeps it resident for the group), decided by
-    /// TensorD at Load.
+    /// Engine at Load.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub homes: BTreeMap<String, u32>,
 }
@@ -428,7 +508,7 @@ pub struct InputFile {
 // --------------------------------------------------------------------------- the executor's frames
 
 /// A frame the executor sends unasked: `progress` or `request`; a reply has none.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
     Progress,
@@ -438,7 +518,7 @@ pub enum Event {
 }
 
 /// What a `progress` frame carries: a progress update, a retained `log` observation or a preview.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Progress,
@@ -454,24 +534,33 @@ pub enum Kind {
 }
 
 /// An executor's `hello` reply: who it is, its versions and its seal.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Hello {
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub transport_challenge: String,
+    #[serde(skip_serializing_if = "is_zero")]
     pub pid: u32,
+    #[serde(skip_serializing_if = "is_zero")]
     pub ppid: u32,
+    #[serde(skip_serializing_if = "is_zero")]
     pub pgid: u32,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub runtime_version: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub tensorfs_version: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub sealed: BTreeMap<String, String>,
     /// It takes `preview` (cr-282): 1; 0 for an executor that makes none.
+    #[serde(skip_serializing_if = "is_zero")]
     pub previews: u32,
     /// It takes `release` (tfs-303): 1; 0 for one that keeps every construction it loaded.
+    #[serde(skip_serializing_if = "is_zero")]
     pub releases: u32,
 }
 
 /// One preview of a call's latents (`author.preview`): the step it shows, and its picture.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PreviewFrame {
     /// The step it shows, of `total` (0 of 0: before the first).
@@ -487,7 +576,7 @@ pub struct PreviewFrame {
 }
 
 /// Words a call's text output made since its last (`Context._text`): appended to what came before.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TextFrame {
     /// The result's field, and the item of it: 0 for a single output, from 1 a list's.
@@ -497,24 +586,24 @@ pub struct TextFrame {
 }
 
 /// The result document the invoke wrote to its spool (`RESULT_DOCUMENT`): its digest and length.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultRef {
     pub digest: String,
     pub length: u64,
 }
 
 /// An invocation's typed outcome: its terminal, origin, code and message.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
     pub terminal: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub origin: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub code: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
     /// The raising traceback of a failed invocation (diagnostics, never a terminal field).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub traceback: String,
 }
 
@@ -530,7 +619,7 @@ pub struct Output {
     pub size_bytes: Option<u64>,
 }
 
-/// A saved output TensorD encodes after the reply: its raw spool snapshot, codec and facts.
+/// A saved output Engine encodes after the reply: its raw spool snapshot, codec and facts.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct HostFrame {
     pub handle: String,
@@ -603,9 +692,10 @@ pub struct PublishPart {
 
 /// One decode per frame of whatever the executor sends (a reply, progress or a request); only
 /// consumed business fields are represented, and every one is optional.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Frame {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub event: Option<Event>,
     /// A request or progress frame whose fields did not decode: why. A request is refused alone
     /// under its own sequence number and a progress frame is dropped; the executor goes on.
@@ -614,83 +704,123 @@ pub struct Frame {
     /// A `request` frame's request, decoded from the same members (`Request::decode`).
     #[serde(skip)]
     pub request: Option<Request>,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub reply: String,
+    #[serde(skip_serializing_if = "is_false")]
     pub ok: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub code: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub detail: String,
     /// A refusal's own terminal (`refused`/`failed`) and origin (`request`/`author`/`runtime`).
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub terminal: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub origin: String,
     /// A traced command refusal's raising traceback.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub traceback: String,
     #[serde(flatten)]
     pub hello: Hello,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<Outcome>,
+    #[serde(skip_serializing_if = "is_false")]
     pub quiescent: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub poisoned: String,
+    #[serde(skip_serializing_if = "is_false")]
     pub reused: bool,
     /// Map: this explicit program was prepared now. None is weight-only warming.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub prepared: Option<bool>,
     /// `start` of a group (degree > 1): the follower ranks' pids, rank 1 first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub follower_pids: Vec<u32>,
     /// `start` on a CUDA device: why its Runtime serves it none of its native kernels (the pure wheel, or kernels that don't
     /// load); empty: it does (cl-913).
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub kernels_absent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub result_ref: Option<ResultRef>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<Output>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub frames: Vec<HostFrame>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub request_id: String,
+    #[serde(skip_serializing_if = "is_zero")]
     pub seq: u64,
+    #[serde(skip_serializing_if = "is_unknown_kind")]
     pub kind: Kind,
+    #[serde(skip_serializing_if = "is_false")]
     pub descriptor: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
     /// `load` and `invoke` telemetry: one of a shape this side does not read is absent, never the
     /// reply's failure.
-    #[serde(deserialize_with = "lenient")]
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub facts: Option<LoadFacts>,
-    #[serde(deserialize_with = "lenient")]
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub metrics: Option<Metrics>,
     /// `invoke`: varena's record of the request (`Stats`), kept whole; another frame's `memory`
     /// of another shape reads as absent.
-    #[serde(deserialize_with = "lenient")]
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub memory: Option<serde_json::Map<String, Value>>,
     /// `invoke`: the Runtime's residency report, relayed into the run's measurements; one of
     /// another shape reads as absent.
-    #[serde(deserialize_with = "lenient")]
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub residency: Option<Residency>,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub stage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
     /// What `position` counts: empty for steps, `tokens` for a decode's, whose `total` is only its cap.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub unit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stage_fraction: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub step_ms: Option<f64>,
+    #[serde(skip_serializing_if = "is_zero")]
     pub advance: u64,
     /// `progress`: the child call whose stage a job relays.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub call_request: Option<String>,
     /// A `preview` progress frame's picture.
-    #[serde(deserialize_with = "lenient")]
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub preview: Option<PreviewFrame>,
     /// A `text` progress frame's words.
-    #[serde(deserialize_with = "lenient")]
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub text: Option<TextFrame>,
     /// A retained observation (`kind` log): `name` is its message, `value` its level and `fields`
     /// its scalars.
+    #[serde(skip_serializing_if = "Value::is_null")]
     pub value: Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
     pub fields: Value,
     /// PrepareRequest: the request's normalized features (its shape).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub features: BTreeMap<String, Value>,
     /// `start`: the executor's legs, `[[name, ms], ...]`; read leniently.
+    #[serde(skip_serializing_if = "Value::is_null")]
     pub stages: Value,
     /// `invoke`: the executor's stage and step tracks, its ranks' execution records and its
     /// observation tail; read leniently, kept as the run's measurements.
+    #[serde(skip_serializing_if = "Value::is_null")]
     pub attribution: Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
     pub execution: Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
     pub observations: Value,
     /// `invoke`: some attention site of the call applied the request's pin.
+    #[serde(skip_serializing_if = "is_false")]
     pub attention_applied: bool,
     /// `invoke`: the rows of how the request was served other than as sent; read row by row.
+    #[serde(skip_serializing_if = "Value::is_null")]
     pub adjustments: Value,
 }
 
@@ -722,12 +852,12 @@ impl Frame {
 
 // --------------------------------------------------------------------------- the executor's requests
 
-/// One request an executor makes of TensorD during a call, tagged by `kind`, sent as
+/// One request an executor makes of Engine during a call, tagged by `kind`, sent as
 /// `{"event": "request", "seq": N, **request}` and answered under its `seq`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Request {
-    /// The socket TensorD nudges when one of this attempt's calls moves (an fd follows the answer).
+    /// The socket Engine nudges when one of this attempt's calls moves (an fd follows the answer).
     ChildEvents(ChildEvents),
     ChildCall(ChildCall),
     ChildPoll(ChildPoll),
@@ -735,9 +865,9 @@ pub enum Request {
     ChildForget(ChildForget),
     /// A deviceless root's GPUs end (`Context.release_gpus()`).
     GpuRelease(GpuRelease),
-    /// A hint about a future call: TensorD may prepare its weights.
+    /// A hint about a future call: Engine may prepare its weights.
     ModelPrefetch(ModelPrefetch),
-    /// A model this call reads now: TensorD fetches what of it isn't here before every other download, and answers once
+    /// A model this call reads now: Engine fetches what of it isn't here before every other download, and answers once
     /// it has, so the executor reads it from disk.
     ModelNeed(ModelNeed),
     /// Show one asset to the run's owner now, as a product of a declared output.
@@ -807,7 +937,7 @@ pub struct ChildForget {
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct GpuRelease {}
 
-/// A future call's callee and its model choices, for TensorD to prepare.
+/// A future call's callee and its model choices, for Engine to prepare.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct ModelPrefetch {
@@ -853,8 +983,8 @@ pub struct Publish {
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 pub struct CheckpointItem {
     pub output: String,
-    /// Historical executor frame spelling is retained during the supported protocol cohort.
-    #[serde(rename = "repo_id", alias = "model_id")]
+    /// Runtime 0.48 (TensorFS 0.27) names it `repo_id`: read either, as a machine not yet updated sends it (skew both ways, cl-1326).
+    #[serde(alias = "repo_id")]
     pub model_id: String,
     /// The commit (its tree id).
     pub revision: String,
@@ -919,9 +1049,9 @@ impl Request {
     }
 }
 
-// --------------------------------------------------------------------------- TensorD's answers
+// --------------------------------------------------------------------------- Engine's answers
 
-/// TensorD's answer to one executor request, under its `seq`.
+/// Engine's answer to one executor request, under its `seq`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
 #[serde(default)]
@@ -1054,6 +1184,9 @@ fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
 fn is_false(value: &bool) -> bool {
     !*value
 }
+fn is_unknown_kind(kind: &Kind) -> bool {
+    *kind == Kind::Unknown
+}
 fn is_zero_ms(value: &f64) -> bool {
     *value == 0.0
 }
@@ -1161,17 +1294,9 @@ mod python {
         changes: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<T> {
         let error = |e: &dyn std::fmt::Display| PyValueError::new_err(e.to_string());
-        // The canonical Python name crosses the unchanged supported executor protocol.
-        // Remove this keyword bridge with the TensorFS 0.25 naming cut.
-        if let Some(changes) = changes {
-            if changes.contains("model_id")? && changes.contains("repo_id")? {
-                return Err(PyValueError::new_err("use model_id, not both model_id and repo_id"));
-            }
-        }
         let mut given = vec![];
         for (key, value) in changes.into_iter().flat_map(|d| d.iter()) {
             let (key, value) = (key.extract::<String>()?, json_of(&value)?);
-            let key = if key == "model_id" { "repo_id".to_owned() } else { key };
             fields.insert(key.clone(), value.clone());
             given.push((key, value));
         }
@@ -1252,7 +1377,7 @@ mod python {
     }
     methods!(
         Binding, MemoSettings, Construction, CallInterface, InputMetadata, InputFile,
-        ByteGrant, CallProgress, Answer, PublishPart, SavedFile
+        ByteGrant, CallProgress, Answer, PublishPart, SavedFile, DisplayPace, View, TensorFSOptions
     );
 
     macro_rules! request_methods {
@@ -1326,7 +1451,7 @@ mod python {
     );
 }
 
-/// Public TensorFS transport options. TensorD forwards a supplied token without acquiring one: at
+/// Public TensorFS transport options. Engine forwards a supplied token without acquiring one: at
 /// the run's Hub, the run capability its computer minted, never an account's sign-in.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "tensorfs.executor", frozen, eq, get_all, skip_from_py_object))]
@@ -1371,23 +1496,137 @@ pub mod base64_bytes {
 }
 
 #[cfg(test)]
-mod checkpoint_name_tests {
+mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
-    fn checkpoint_identity_source_name_preserves_the_executor_frame() {
-        let modern = serde_json::json!({"output": "model", "model_id": "local/derived-test", "revision": "sha256:abc"});
-        let legacy = serde_json::json!({"output": "model", "repo_id": "local/derived-test", "revision": "sha256:abc"});
-        let new: CheckpointItem = serde_json::from_value(modern).unwrap();
-        let old: CheckpointItem = serde_json::from_value(legacy).unwrap();
-        assert_eq!(new, old);
-        assert_eq!(new.model_id, "local/derived-test");
-        let frame = serde_json::to_value(Request::CheckpointItem(new)).unwrap();
-        assert_eq!(frame["kind"], "checkpoint_item");
-        assert_eq!(frame["repo_id"], "local/derived-test");
-        assert!(frame.get("model_id").is_none());
-        assert!(serde_json::from_value::<CheckpointItem>(serde_json::json!({
-            "output": "model", "model_id": "one/model", "repo_id": "other/model", "revision": "sha256:abc"
-        })).is_err());
+    fn frame_and_reply_types_round_trip_through_wire_helpers() {
+        let mut sealed = BTreeMap::new();
+        sealed.insert("CUDA_VISIBLE_DEVICES".into(), "0".into());
+        sealed.insert("TENSORFS_HOME".into(), "/var/tensorfs".into());
+        let hello_frame = Frame {
+            reply: "hello".into(),
+            ok: true,
+            hello: Hello {
+                transport_challenge: "nonce-123".into(),
+                pid: 42,
+                ppid: 1,
+                pgid: 42,
+                runtime_version: "0.50.0".into(),
+                tensorfs_version: "0.28.0".into(),
+                sealed: sealed.clone(),
+                previews: 1,
+                releases: 1,
+            },
+            ..Frame::default()
+        };
+        let progress_frame = Frame {
+            event: Some(Event::Progress),
+            request_id: "req-1".into(),
+            kind: Kind::Preview,
+            preview: Some(PreviewFrame {
+                position: 3,
+                total: 10,
+                media_type: "image/jpeg".into(),
+                width: 64,
+                height: 64,
+                frames: 1,
+                data: vec![0xff, 0xd8, 0xff],
+            }),
+            text: Some(TextFrame {
+                output: "caption".into(),
+                index: 0,
+                delta: "hello".into(),
+            }),
+            ..Frame::default()
+        };
+        let invoke_reply = Frame {
+            reply: "invoke".into(),
+            ok: true,
+            outcome: Some(Outcome {
+                terminal: "completed".into(),
+                origin: String::new(),
+                code: String::new(),
+                message: String::new(),
+                traceback: String::new(),
+            }),
+            result_ref: Some(ResultRef {
+                digest: "sha256:abcd".into(),
+                length: 128,
+            }),
+            quiescent: true,
+            ..Frame::default()
+        };
+
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &hello_frame).unwrap();
+        write_frame(&mut wire, &progress_frame).unwrap();
+        write_frame(&mut wire, &invoke_reply).unwrap();
+
+        let mut cursor = Cursor::new(wire);
+        let raw_hello = read_frame(&mut cursor).unwrap().unwrap();
+        let decoded_hello: Frame = serde_json::from_slice(&raw_hello).unwrap();
+        assert_eq!(decoded_hello.reply, "hello");
+        assert!(decoded_hello.ok);
+        assert_eq!(decoded_hello.hello, hello_frame.hello);
+
+        let raw_progress = read_frame(&mut cursor).unwrap().unwrap();
+        let decoded_progress: Frame = serde_json::from_slice(&raw_progress).unwrap();
+        assert_eq!(decoded_progress.event, Some(Event::Progress));
+        assert_eq!(decoded_progress.kind, Kind::Preview);
+        assert_eq!(decoded_progress.preview, progress_frame.preview);
+        assert_eq!(decoded_progress.text, progress_frame.text);
+        // Non-hello frames must not bloat JSON with empty hello defaults.
+        let progress_json: Value = serde_json::from_slice(&raw_progress).unwrap();
+        assert!(progress_json.get("transport_challenge").is_none());
+
+        let raw_invoke = read_frame(&mut cursor).unwrap().unwrap();
+        let decoded_invoke: Frame = serde_json::from_slice(&raw_invoke).unwrap();
+        assert_eq!(decoded_invoke.reply, "invoke");
+        assert!(decoded_invoke.ok);
+        assert_eq!(decoded_invoke.outcome, invoke_reply.outcome);
+        assert_eq!(decoded_invoke.result_ref, invoke_reply.result_ref);
+        assert!(decoded_invoke.quiescent);
+
+        // Clean EOF after the last frame returns None.
+        assert_eq!(read_frame(&mut cursor).unwrap(), None);
+    }
+
+    #[test]
+    fn frame_io_guards_lengths_and_eof() {
+        assert_eq!(read_frame(Cursor::new(Vec::<u8>::new())).unwrap(), None);
+        // Truncated header
+        assert_eq!(
+            read_frame(Cursor::new(vec![0u8, 0])).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        // Zero length
+        assert_eq!(
+            read_frame(Cursor::new(0u32.to_be_bytes().to_vec())).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        // Over MAX_FRAME
+        let over = (MAX_FRAME as u32 + 1).to_be_bytes().to_vec();
+        assert_eq!(
+            read_frame(Cursor::new(over)).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        // Truncated body
+        let mut truncated = 10u32.to_be_bytes().to_vec();
+        truncated.extend_from_slice(b"abc");
+        assert_eq!(
+            read_frame(Cursor::new(truncated)).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        // Empty write rejected
+        assert_eq!(
+            write_frame_bytes(Vec::new(), &[]).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(SEALED_ENV_NAMES.contains(&"CUDA_VISIBLE_DEVICES"));
+        assert!(SEALED_ENV_NAMES.contains(&"TENSORFS_HOME"));
+        assert!(SEALED_ENV_NAMES.contains(&"NCCL_NVLS_ENABLE"));
     }
 }
+

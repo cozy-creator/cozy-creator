@@ -339,7 +339,7 @@ FAMILIES: list[Spec] = [
         "optional": {"transformer": [f"target_timestep_embedder.linear_{n}.weight" for n in (1, 2)]},
         "sources": ["flux3klein.lora"],
         # The base DiT, a checkpoint of its own: one pinned to it is that variant, so a LoRA trained on one adapts
-        # the other with a warning (tensord adapter.rs).
+        # the other with a warning (engine adapter.rs).
         "variants": {"transformer_base": ("transformer", "hf://black-forest-labs/flux-3-image-klein-base@1469d27cfb9bb1bd81d3a93f5a023b39dbf136e4")},
         # AI-Toolkit writes only `ss_base_model_version=flux3`, for either DiT; a file that names its checkpoint
         # (`base_model`: ausboss's AI-Toolkit LoRAs, Wan2GP's flux3 trainer) says which.

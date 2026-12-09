@@ -14,10 +14,6 @@ use crate::api::{Api, Refusal, parse};
 #[path = "vault_operation_tests.rs"]
 mod tests;
 
-pub(crate) const TABLES: &str = "CREATE TABLE IF NOT EXISTS vault_operations (
-    id TEXT PRIMARY KEY, binding TEXT NOT NULL, state TEXT NOT NULL
-) STRICT;";
-
 // A client acknowledges its terminal reply. A lost client cannot retain a recovery
 // secret indefinitely; normal vault locking also removes it immediately.
 const RESULT_LIFETIME: Duration = Duration::from_secs(15 * 60);
@@ -101,7 +97,7 @@ pub(super) async fn acknowledge(Path((named, id)): Path<(String, String)>) -> Re
 
 pub(super) async fn write(State(api): State<Arc<Api>>, Path((named, id)): Path<(String, String)>, Extension(lease): Extension<crate::api::MutationLease>, body: Result<Bytes, BytesRejection>) -> Result<Response, Refusal> {
     if !valid_id(&id) { return Err(Refusal(Error::new(Kind::Usage, "vault_operation_id", "Use a unique operation ID of 16 to 128 letters, numbers, dashes or underscores."))); }
-    let ask: VaultAsk = parse(&body?)?;
+    let ask = super::vault::ScrubAsk(parse(&body?)?);
     if !matches!(ask.action.as_str(), "encrypt" | "unlock" | "lock" | "decrypt" | "passphrase" | "recovery" | "rotate") {
         return Err(Refusal(Error::new(Kind::Usage, "vault_action", "Cozy doesn't know that lock action.")));
     }
@@ -208,7 +204,7 @@ fn sanitize(event: &mut VaultEvent, operation: &Operation) {
     }
 }
 
-fn perform(api: &Arc<Api>, id: &str, operation: &Operation, mut ask: VaultAsk) -> Result<VaultChanged, Error> {
+fn perform(api: &Arc<Api>, id: &str, operation: &Operation, mut ask: super::vault::ScrubAsk) -> Result<VaultChanged, Error> {
     let root = super::vault::location(api, &operation.named)?;
     *operation.root.lock().expect("vault operation root") = Some(root.clone());
     let mut progress = Progress::with_operation(operation.events.clone(), id.to_owned(), operation.binding.clone());

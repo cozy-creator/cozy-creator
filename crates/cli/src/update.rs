@@ -83,13 +83,10 @@ async fn update(ctx: &Context, wanted: Option<&str>) -> Result<Option<PathBuf>, 
         Ok(false) => Step::NotRunning,
         Err(e) if e.code == "not_ported" => Step::NotPorted,
         Err(e) => {
-            return Err(Error {
-                remedy: Some(format!(
-                    "{} is cozy {version} now; `cozy doctor` restarts Calcifer on it",
-                    installed.binary.display()
-                )),
-                ..e
-            });
+            return Err(e.remedy(format!(
+                "{} is cozy {version} now; `cozy doctor` restarts Calcifer on it",
+                installed.binary.display()
+            )));
         }
     };
     let machine = match crate::machine::adopt(ctx)? {

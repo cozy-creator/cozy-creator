@@ -322,36 +322,98 @@ impl SourcePolicy {
             code: if crate::descriptors::exhausted(&error) { Code::FD_HEADROOM } else { Code::HUB_UNREACHABLE },
             detail: format!("{host}: name resolution failed ({error}); an address this module cannot check is not an address it will connect to"),
         })?;
-        if addrs.is_empty() {
-            return refuse(Code::HUB_UNREACHABLE, format!("{host} resolved to nothing"));
-        }
-        if !local {
-            let named = host.parse::<IpAddr>().is_err();
-            for addr in &addrs {
-                // Fake-IP DNS (some datacenters' transparent proxies) answers every name in
-                // 198.18/15 and forwards to the real host. Over https the certificate must
-                // verify for `host`, which authenticates the peer, and 198.18/15 is no
-                // internal-service range; plaintext and IP literals stay strict.
-                if https && named && fake_ip(addr.ip()) {
-                    continue;
-                }
-                let why = blocked(addr.ip());
-                if !why.is_empty() {
-                    return refuse(
-                        Code::SOURCE_NOT_ALLOWED,
-                        format!(
-                            "{host} resolves to {}, which is {why} and not a public \
-                             address. EVERY answer is checked, not the first: a name with \
-                             one public answer and one 169.254.169.254 is the \
-                             metadata-service bypass with an extra step",
-                            addr.ip()
-                        ),
-                    );
-                }
-            }
-        }
+        check_addresses(host, &addrs, https, local)?;
         Ok(addrs)
     }
+}
+
+fn check_addresses(host: &str, addrs: &[SocketAddr], https: bool, local: bool) -> Result<()> {
+    if addrs.is_empty() {
+        return refuse(Code::HUB_UNREACHABLE, format!("{host} resolved to nothing"));
+    }
+    if !local {
+        let named = host.parse::<IpAddr>().is_err();
+        for addr in addrs {
+            // Fake-IP DNS (some datacenters' transparent proxies) answers every name in
+            // 198.18/15 and forwards to the real host. Over https the certificate must
+            // verify for `host`, which authenticates the peer, and 198.18/15 is no
+            // internal-service range; plaintext and IP literals stay strict.
+            if https && named && fake_ip(addr.ip()) {
+                continue;
+            }
+            let why = blocked(addr.ip());
+            if !why.is_empty() {
+                return refuse(
+                    Code::SOURCE_NOT_ALLOWED,
+                    format!(
+                        "{host} resolves to {}, which is {why} and not a public \
+                         address. EVERY answer is checked, not the first: a name with \
+                         one public answer and one 169.254.169.254 is the \
+                         metadata-service bypass with an extra step",
+                        addr.ip()
+                    ),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolves `host` fresh (no long-lived cache) and checks every answer against the one address
+/// predicate, admitting non-public answers only when `host` belongs to a declared local origin.
+pub(crate) fn resolve_checked(host: &str) -> Result<Vec<SocketAddr>> {
+    let addrs = resolve(host, 0).map_err(|error| crate::err::Refusal {
+        code: if crate::descriptors::exhausted(&error) { Code::FD_HEADROOM } else { Code::HUB_UNREACHABLE },
+        detail: format!("{host}: name resolution failed ({error}); an address this module cannot check is not an address it will connect to"),
+    })?;
+    check_addresses(host, &addrs, true, local_host(host))?;
+    Ok(addrs)
+}
+
+/// Synchronous origin check (no DNS lookup): must be a bare `http(s)` origin with no userinfo,
+/// path, query or fragment. Plaintext `http` and non-public IP literals or `localhost` are
+/// admitted only when this process's operator declared the exact origin local ([`declare_local`]).
+pub fn check_origin(origin: &str) -> Result<()> {
+    let trimmed = origin.trim_end_matches('/');
+    let (scheme, _) = split_url(trimmed)?;
+    let parsed = super::net::Url::parse(trimmed)
+        .map_err(|error| crate::err::Refusal { code: Code::SOURCE_NOT_ALLOWED, detail: format!("invalid origin: {error}") })?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return refuse(Code::SOURCE_NOT_ALLOWED, format!("{origin:?} is not a bare origin"));
+    }
+    if is_local(trimmed) {
+        return Ok(());
+    }
+    if scheme != "https" {
+        return refuse(
+            Code::SOURCE_NOT_ALLOWED,
+            format!("{origin}: plain http only to an origin this computer's operator declared local (`local_origins`)"),
+        );
+    }
+    let Some(raw_host) = parsed.host_str() else {
+        return refuse(Code::SOURCE_NOT_ALLOWED, "origin has no host");
+    };
+    let unbracketed = raw_host.trim_matches(['[', ']']);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        let why = blocked(ip);
+        if !why.is_empty() {
+            return refuse(Code::SOURCE_NOT_ALLOWED, format!("{ip} is {why} and not a public address"));
+        }
+    } else {
+        let domain = unbracketed.trim_end_matches('.').to_ascii_lowercase();
+        if domain == "localhost" || domain.ends_with(".localhost") {
+            return refuse(
+                Code::SOURCE_NOT_ALLOWED,
+                format!("{domain} is loopback and not declared local (`local_origins`)"),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The host a base URL names — what a caller scopes a credential to, and what naming a

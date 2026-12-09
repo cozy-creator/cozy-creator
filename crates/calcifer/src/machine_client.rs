@@ -5,7 +5,7 @@
 //! carries TCP keepalive, which the peer's kernel answers however busy its process is, so only a
 //! host or path that is gone ends one; bulk callers judge their lanes by measured progress. With a
 //! stream open, an HTTP/2 PING its server's connection task answers (however busy its work is):
-//! a TensorD that can't exit (cl-977) leaves its connections open in the kernel, and only an
+//! an engine that can't exit (cl-977) leaves its connections open in the kernel, and only an
 //! unanswered PING ends them, so its runs are attached again at the service after it.
 use std::{
     sync::{Arc, Mutex},
@@ -41,7 +41,7 @@ const CAP_SECONDS: i64 = 300;
 /// connection ends once `PROBES` in a row go unanswered by the peer's kernel.
 const PROBE: Duration = Duration::from_secs(20);
 const PROBES: u32 = 3;
-/// How long a machine has to say its frame: one that's connected but doesn't answer (its TensorD alive and stuck) is slow, and
+/// How long a machine has to say its frame: one that's connected but doesn't answer (its engine alive and stuck) is slow, and
 /// its last picture stands, never a wait with no end (xs-199: a walk's quote waited on one forever).
 const STATUS_WAIT: Duration = Duration::from_secs(15);
 
@@ -758,8 +758,8 @@ pub(crate) async fn presented_leaf(address: &str) -> Result<Vec<u8>, Error> {
 /// TLS that admits exactly the leaf whose sha256 is the pin, whatever its name or dates say.
 fn tls(pinned: Arc<Pinned>) -> rustls::ClientConfig {
     rustls::ClientConfig::builder_with_provider(pinned.provider.clone())
-        .with_safe_default_protocol_versions()
-        .expect("aws-lc-rs offers the default protocol versions")
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("aws-lc-rs offers TLS 1.3")
         .dangerous()
         .with_custom_certificate_verifier(pinned)
         .with_no_client_auth()

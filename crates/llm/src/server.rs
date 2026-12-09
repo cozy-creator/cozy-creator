@@ -1,0 +1,3117 @@
+//! `executor-api` IPC server for `cozy-llama` (`crates/llm`).
+//!
+//! Speaks TensorD's exact 4-byte big-endian length-prefixed JSON wire seam (`crates/tensord/src/seam.rs`)
+//! over cross-platform `platform::ipc` transport (Unix domain sockets on Linux/macOS, overlapped
+//! Windows Named Pipes on Windows), making `cozy-llama` a drop-in zero-Python native executor binary
+//! for text/multimodal generation (`generate`/`chat`) and intermediate hidden-state extraction
+//! (`encode_hidden_states`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Instant;
+
+use base64::Engine as _;
+use executor_api::{
+    Command, Invoke, Load, LoadFacts, Map, PrepareRequest, Release, Start, RESULT_DOCUMENT,
+};
+#[cfg(any(feature = "llama", test))]
+use executor_api::{Metrics, Output};
+use platform::ipc::{LocalListener, LocalStream};
+use platform::process::{Birth, Exact};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tensorfs::sha256::hex_digest;
+use tensorfs::store::{Checkpoint, Store};
+
+use crate::allocator::{AccountingBackend, AllocError, AllocatorBridge};
+#[cfg(feature = "cuda")]
+use crate::allocator::VarenaBackend;
+#[cfg(any(feature = "llama", test))]
+use crate::engine::{
+    encode_hidden_states_safetensors, write_hidden_states_to_spool, GenerationOutput,
+    HiddenStateOutput,
+};
+use crate::engine::{
+    gemma4_all_layer_targets, parse_first_device, peak_host_rss_bytes, resolve_safe_spool_path,
+    write_file_no_symlink, EngineConfig, HiddenStateDtype, HiddenStatePacking, HiddenStateSpec,
+    HiddenStateSpoolFormat, HiddenStateTarget, RightPadConfig, LTX2_DEFAULT_NORM_EPS,
+    LTX2_DEFAULT_NORM_SCALE_FACTOR,
+};
+#[cfg(feature = "llama")]
+use crate::engine::live::LlamaEngine;
+use crate::ffi::MemoryBreakdown;
+use crate::loader::{open_checkpoint_by_id, GgufMetadataPlan, LoadPlanOptions};
+use crate::mmproj::{checkpoint_has_vision_encoder, ensure_cached_mmproj};
+use crate::vision::MultimodalPayload;
+
+pub use executor_api::{MAX_FRAME, SEALED_ENV_NAMES, read_frame, write_frame};
+
+/// Normalized LLM generation request extracted during `PrepareRequest` (zero GPU work).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GenerationRequest {
+    pub prompt: String,
+    pub max_tokens: u32,
+    pub temperature: f32,
+    pub top_p: f32,
+    /// Optional top-k sampling cutoff (e.g. `Some(20)` for `qwen-image-2` PE-T2I/I2I).
+    #[serde(default)]
+    pub top_k: Option<i32>,
+    /// Optional presence penalty wired into `llama_sampler_init_penalties` (e.g. `Some(1.5)` for
+    /// `flux.3-klein` t2i upsampler and `qwen-image-2` PE-T2I).
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    pub seed: u32,
+    pub stop: Vec<String>,
+    /// Optional `libmtmd` multimodal image/video conditioning payload (`ask`/`write`/`caption`).
+    #[serde(default)]
+    pub multimodal: Option<MultimodalPayload>,
+}
+
+/// Normalized intermediate hidden-state extraction request (`mode: "encode_hidden_states"`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HiddenStateRequest {
+    pub prompt: String,
+    pub spec: HiddenStateSpec,
+    /// Optional `libmtmd` multimodal image/video/Qwen3-VL conditioning payload.
+    #[serde(default)]
+    pub multimodal: Option<MultimodalPayload>,
+}
+
+/// Prepared request variants accepted by `ExecutorServer` (`generate`/`chat` vs
+/// `encode_hidden_states`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PreparedRequest {
+    Generate(GenerationRequest),
+    EncodeHiddenStates(HiddenStateRequest),
+}
+
+impl PreparedRequest {
+    /// Parse a `PrepareRequest` payload & entrypoint into either text/multimodal generation or
+    /// intermediate hidden-state extraction.
+    pub fn from_prepare(entrypoint: &str, payload: &Value) -> Result<Self, String> {
+        let obj = payload
+            .as_object()
+            .ok_or_else(|| "invoke payload must be a JSON object".to_owned())?;
+        let mode = obj.get("mode").and_then(Value::as_str);
+        match mode {
+            Some("encode_hidden_states") => {
+                Ok(Self::EncodeHiddenStates(HiddenStateRequest::from_payload(payload)?))
+            }
+            Some("generate") | Some("chat") => {
+                Ok(Self::Generate(GenerationRequest::from_payload(payload)?))
+            }
+            Some(other) => Err(format!(
+                "unsupported mode `{other}` (expected `generate`, `chat`, or `encode_hidden_states`)"
+            )),
+            None if entrypoint == "encode_hidden_states" => {
+                Ok(Self::EncodeHiddenStates(HiddenStateRequest::from_payload(payload)?))
+            }
+            None => Ok(Self::Generate(GenerationRequest::from_payload(payload)?)),
+        }
+    }
+}
+
+impl HiddenStateRequest {
+    /// Validate and normalize an `encode_hidden_states` payload during `PrepareRequest`.
+    pub fn from_payload(payload: &Value) -> Result<Self, String> {
+        let obj = payload
+            .as_object()
+            .ok_or_else(|| "encode_hidden_states payload must be a JSON object".to_owned())?;
+
+        let prompt = obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "encode_hidden_states payload requires string `prompt`".to_owned())?
+            .to_owned();
+
+        let hf_index = obj
+            .get("hf_hidden_state_index")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let mut layer_indices: Vec<usize> = Vec::new();
+        if let Some(single) = obj.get("layer_idx").filter(|v| !v.is_null()) {
+            let idx = single
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| "layer_idx must be a non-negative integer".to_owned())?;
+            layer_indices.push(idx);
+        }
+        if let Some(arr_val) = obj.get("layers").filter(|v| !v.is_null()) {
+            let arr = arr_val
+                .as_array()
+                .ok_or_else(|| "layers must be an array of non-negative integers".to_owned())?;
+            for item in arr {
+                let idx = item
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| "layers entries must be non-negative integers".to_owned())?;
+                layer_indices.push(idx);
+            }
+        }
+
+        let include_final_norm = obj
+            .get("include_final_norm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        /// Upper bound on `gemma4_all_layers` to prevent DoS via untrusted huge `Vec::with_capacity`.
+        const MAX_GEMMA4_ALL_LAYERS: usize = 4096;
+        let mut targets = if let Some(n_val) = obj.get("gemma4_all_layers").filter(|v| !v.is_null()) {
+            let n = n_val
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0 && n <= MAX_GEMMA4_ALL_LAYERS)
+                .ok_or_else(|| {
+                    format!(
+                        "gemma4_all_layers must be an integer in 1..={MAX_GEMMA4_ALL_LAYERS}"
+                    )
+                })?;
+            gemma4_all_layer_targets(n)
+        } else if layer_indices.is_empty() {
+            vec![HiddenStateTarget::FinalNorm]
+        } else {
+            layer_indices
+                .into_iter()
+                .map(|idx| {
+                    if hf_index {
+                        HiddenStateTarget::from_hf_hidden_state(idx)
+                    } else {
+                        HiddenStateTarget::LayerOut(idx)
+                    }
+                })
+                .collect()
+        };
+        if include_final_norm && !targets.contains(&HiddenStateTarget::FinalNorm) {
+            targets.push(HiddenStateTarget::FinalNorm);
+        }
+
+        let dtype = match obj.get("dtype").filter(|v| !v.is_null()) {
+            None => HiddenStateDtype::Bf16,
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| "dtype must be a string (`bf16` or `f32`)".to_owned())?;
+                HiddenStateDtype::parse(s).map_err(|e| e.to_string())?
+            }
+        };
+        let format = match obj.get("format").filter(|v| !v.is_null()) {
+            None => HiddenStateSpoolFormat::Safetensors,
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| "format must be a string (`safetensors` or `bin`)".to_owned())?;
+                HiddenStateSpoolFormat::parse(s).map_err(|e| e.to_string())?
+            }
+        };
+        let concat_layers = obj
+            .get("concat_layers")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let add_special_tokens = obj
+            .get("add_special_tokens")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let parse_special = obj
+            .get("parse_special")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let output_filename = match obj.get("output_filename").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => Some(
+                v.as_str()
+                    .ok_or_else(|| "output_filename must be a string".to_owned())?
+                    .to_owned(),
+            ),
+        };
+        let max_layer = match obj.get("max_layer").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "max_layer must be a positive integer".to_owned())?,
+            ),
+        };
+        let right_pad = match obj.get("pad_multiple").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let pad_multiple = v
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "pad_multiple must be a positive integer".to_owned())?;
+                let max_length = match obj.get("max_length").filter(|v| !v.is_null()) {
+                    None => 4096usize,
+                    Some(mv) => mv
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| "max_length must be a positive integer".to_owned())?,
+                };
+                let pad_position_id = match obj.get("pad_position_id").filter(|v| !v.is_null()) {
+                    None => 1i32,
+                    Some(pv) => pv
+                        .as_i64()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .ok_or_else(|| "pad_position_id must be a 32-bit integer".to_owned())?,
+                };
+                let pad_token_id = match obj.get("pad_token_id").filter(|v| !v.is_null()) {
+                    None => None,
+                    Some(tv) => Some(
+                        tv.as_i64()
+                            .and_then(|n| i32::try_from(n).ok())
+                            .ok_or_else(|| "pad_token_id must be a 32-bit integer".to_owned())?,
+                    ),
+                };
+                Some(RightPadConfig {
+                    pad_multiple,
+                    max_length,
+                    pad_position_id,
+                    pad_token_id,
+                })
+            }
+        };
+        let position_ids = match obj.get("position_ids").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let arr = v
+                    .as_array()
+                    .ok_or_else(|| "position_ids must be an array of 32-bit integers".to_owned())?;
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let pos = item
+                        .as_i64()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .ok_or_else(|| "position_ids entries must be 32-bit integers".to_owned())?;
+                    out.push(pos);
+                }
+                Some(out)
+            }
+        };
+        let drop_idx = match obj.get("drop_idx").filter(|v| !v.is_null()) {
+            None => 0usize,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| "drop_idx must be a non-negative integer".to_owned())?,
+        };
+        let return_image_pad_mask = obj
+            .get("return_image_pad_mask")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let packing = match obj.get("packing").filter(|v| !v.is_null()) {
+            None => HiddenStatePacking::Default,
+            Some(Value::String(s)) => match s.as_str() {
+                "default" => HiddenStatePacking::Default,
+                "gemma_ltx2_normalized" => {
+                    let scale_factor = match obj.get("scale_factor").filter(|v| !v.is_null()) {
+                        None => LTX2_DEFAULT_NORM_SCALE_FACTOR,
+                        Some(sv) => sv
+                            .as_f64()
+                            .ok_or_else(|| "scale_factor must be a number".to_owned())?
+                            as f32,
+                    };
+                    let eps = match obj.get("eps").filter(|v| !v.is_null()) {
+                        None => LTX2_DEFAULT_NORM_EPS,
+                        Some(ev) => ev
+                            .as_f64()
+                            .ok_or_else(|| "eps must be a number".to_owned())?
+                            as f32,
+                    };
+                    HiddenStatePacking::GemmaLtx2Normalized { scale_factor, eps }
+                }
+                "gemma_interleaved" => HiddenStatePacking::GemmaInterleaved,
+                other => {
+                    return Err(format!(
+                        "unsupported packing `{other}` (expected `default`, `gemma_ltx2_normalized`, or `gemma_interleaved`)"
+                    ));
+                }
+            },
+            Some(v) => serde_json::from_value::<HiddenStatePacking>(v.clone())
+                .map_err(|e| format!("invalid `packing` specification: {e}"))?,
+        };
+
+        let spec = HiddenStateSpec {
+            targets,
+            dtype,
+            concat_layers,
+            add_special_tokens,
+            parse_special,
+            format,
+            output_filename,
+            max_layer,
+            right_pad,
+            position_ids,
+            drop_idx,
+            return_image_pad_mask,
+            packing,
+        };
+        // Validate filename, target uniqueness, max_layer, right_pad, and packing eagerly.
+        spec.validate().map_err(|e| e.to_string())?;
+
+        let multimodal = MultimodalPayload::from_json_object(obj)?;
+        Ok(Self {
+            prompt,
+            spec,
+            multimodal,
+        })
+    }
+}
+
+impl GenerationRequest {
+    /// Validate and normalize a request payload during `PrepareRequest`.
+    pub fn from_payload(payload: &Value) -> Result<Self, String> {
+        let obj = payload
+            .as_object()
+            .ok_or_else(|| "invoke payload must be a JSON object".to_owned())?;
+
+        let prompt = if let Some(p) = obj.get("prompt").and_then(Value::as_str) {
+            p.to_owned()
+        } else if let Some(messages) = obj.get("messages").and_then(Value::as_array) {
+            format_chat_messages(messages)?
+        } else {
+            return Err("payload requires string `prompt` or array `messages`".into());
+        };
+
+        let max_tokens = match obj.get("max_tokens") {
+            None | Some(Value::Null) => 256,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| "max_tokens must be a positive integer".to_owned())?,
+        };
+        let temperature = match obj.get("temperature") {
+            None | Some(Value::Null) => 0.0,
+            Some(v) => {
+                let t = v
+                    .as_f64()
+                    .ok_or_else(|| "temperature must be a number".to_owned())? as f32;
+                if !t.is_finite() || t < 0.0 {
+                    return Err("temperature must be finite and >= 0".into());
+                }
+                t
+            }
+        };
+        let top_p = match obj.get("top_p") {
+            None | Some(Value::Null) => 1.0,
+            Some(v) => {
+                let p = v
+                    .as_f64()
+                    .ok_or_else(|| "top_p must be a number".to_owned())? as f32;
+                if !p.is_finite() || p <= 0.0 || p > 1.0 {
+                    return Err("top_p must be in (0, 1]".into());
+                }
+                p
+            }
+        };
+        let top_k = match obj.get("top_k") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let k = v
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .filter(|&n| n >= 0)
+                    .ok_or_else(|| "top_k must be a non-negative 32-bit integer".to_owned())?;
+                Some(k)
+            }
+        };
+        let presence_penalty = match obj.get("presence_penalty") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let p = v
+                    .as_f64()
+                    .ok_or_else(|| "presence_penalty must be a number".to_owned())?
+                    as f32;
+                if !p.is_finite() {
+                    return Err("presence_penalty must be finite".into());
+                }
+                Some(p)
+            }
+        };
+        let seed = match obj.get("seed") {
+            None | Some(Value::Null) => 0,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "seed must be an unsigned 32-bit integer".to_owned())?,
+        };
+        let stop = match obj.get("stop") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| "stop entries must be strings".to_owned())
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(_) => return Err("stop must be a string or list of strings".into()),
+        };
+
+        let multimodal = MultimodalPayload::from_json_object(obj)?;
+
+        Ok(Self {
+            prompt,
+            max_tokens,
+            temperature,
+            top_p,
+            top_k,
+            presence_penalty,
+            seed,
+            stop,
+            multimodal,
+        })
+    }
+}
+
+fn format_chat_messages(messages: &[Value]) -> Result<String, String> {
+    let mut out = String::new();
+    for msg in messages {
+        let obj = msg
+            .as_object()
+            .ok_or_else(|| "each message must be an object".to_owned())?;
+        let role = obj
+            .get("role")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "message missing string `role`".to_owned())?;
+        let content = obj
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "message missing string `content`".to_owned())?;
+        out.push_str("<|im_start|>");
+        out.push_str(role);
+        out.push('\n');
+        out.push_str(content);
+        out.push_str("<|im_end|>\n");
+    }
+    out.push_str("<|im_start|>assistant\n");
+    Ok(out)
+}
+
+/// Loaded construction held in memory across requests until `Release` or process exit.
+pub struct LoadedConstruction {
+    pub snapshot: String,
+    pub checkpoint: Checkpoint,
+    pub plan: GgufMetadataPlan,
+    pub weight_bytes: u64,
+    /// Trusted `mmproj` GGUF path (explicit CLI `--mmproj` or auto-synthesized under
+    /// `<root>/mmproj-cache/` from the checkpoint's vision encoder).
+    pub mmproj_path: Option<PathBuf>,
+    #[cfg(feature = "llama")]
+    pub engine: LlamaEngine,
+}
+
+#[cfg(test)]
+type TestInvokeHook = Box<
+    dyn FnMut(
+            &GenerationRequest,
+            &AtomicBool,
+            &mut dyn FnMut(&str) -> io::Result<()>,
+        ) -> io::Result<GenerationOutput>
+        + Send,
+>;
+
+#[cfg(test)]
+type TestHiddenStateHook = Box<
+    dyn FnMut(&HiddenStateRequest, &AtomicBool) -> Result<HiddenStateOutput, crate::engine::EngineError>
+        + Send,
+>;
+
+/// Stateful executor handling `executor_api::Command` messages from TensorD.
+pub struct ExecutorServer {
+    root: PathBuf,
+    allocator: Arc<AllocatorBridge>,
+    engine_config: EngineConfig,
+    #[cfg(all(feature = "cuda", feature = "llama"))]
+    use_live_varena: bool,
+    #[cfg(feature = "cuda")]
+    varena: Option<Arc<VarenaBackend>>,
+    #[cfg(all(feature = "cuda", feature = "llama"))]
+    installed_cuda_device: Option<i32>,
+    devices: String,
+    shared: bool,
+    constructions: HashMap<String, LoadedConstruction>,
+    prepared: HashMap<String, (String, PreparedRequest)>,
+    canceled: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    #[cfg(test)]
+    test_invoke_hook: Option<TestInvokeHook>,
+    #[cfg(test)]
+    test_hidden_state_hook: Option<TestHiddenStateHook>,
+}
+
+impl ExecutorServer {
+    pub fn new(root: PathBuf, allocator: Arc<AllocatorBridge>) -> Self {
+        Self::new_with_config(root, allocator, EngineConfig::default())
+    }
+
+    pub fn new_with_config(
+        root: PathBuf,
+        allocator: Arc<AllocatorBridge>,
+        engine_config: EngineConfig,
+    ) -> Self {
+        Self {
+            root,
+            allocator,
+            engine_config,
+            #[cfg(all(feature = "cuda", feature = "llama"))]
+            use_live_varena: false,
+            #[cfg(feature = "cuda")]
+            varena: None,
+            #[cfg(all(feature = "cuda", feature = "llama"))]
+            installed_cuda_device: None,
+            devices: String::new(),
+            shared: false,
+            constructions: HashMap::new(),
+            prepared: HashMap::new(),
+            canceled: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            test_invoke_hook: None,
+            #[cfg(test)]
+            test_hidden_state_hook: None,
+        }
+    }
+
+    pub fn with_default_allocator(root: PathBuf) -> Self {
+        let bridge = AllocatorBridge::new(Arc::new(AccountingBackend::new()), None);
+        Self::new(root, bridge)
+    }
+
+    /// Create an executor configured for live `varena` + `ggml-cuda` execution when built with
+    /// `--features cuda,llama` (falling back to the default allocator on CPU-only builds).
+    pub fn with_live_runtime(root: PathBuf, engine_config: EngineConfig) -> Self {
+        let bridge = AllocatorBridge::new(Arc::new(AccountingBackend::new()), None);
+        #[cfg_attr(not(all(feature = "cuda", feature = "llama")), allow(unused_mut))]
+        let mut srv = Self::new_with_config(root, bridge, engine_config);
+        #[cfg(all(feature = "cuda", feature = "llama"))]
+        {
+            srv.use_live_varena = true;
+        }
+        srv
+    }
+
+    pub fn allocator(&self) -> &Arc<AllocatorBridge> {
+        &self.allocator
+    }
+
+    /// Return a shared handle to the live cancellation map so an out-of-band reader thread can
+    /// interrupt an in-flight `Invoke` immediately upon receiving `Command::Cancel`.
+    pub fn cancel_registry(&self) -> Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> {
+        Arc::clone(&self.canceled)
+    }
+
+    /// Explicitly release all loaded models/contexts (strict order: context -> model), verify
+    /// `active_allocations == 0`, and uninstall the `varena` allocator from `ggml-cuda`.
+    pub fn shutdown(&mut self) -> Result<(), AllocError> {
+        // 1. Free every loaded `LlamaEngine` (each `Drop` frees context before model).
+        self.constructions.clear();
+
+        // 2. Verify zero live allocations and uninstall from `ggml-cuda`.
+        #[cfg(all(feature = "cuda", feature = "llama"))]
+        if let Some(device) = self.installed_cuda_device {
+            self.allocator.uninstall_from_ggml_cuda(device)?;
+            self.installed_cuda_device = None;
+        }
+        let snap = self.allocator.snapshot();
+        if snap.active_allocations > 0 {
+            return Err(AllocError::ActiveAllocations {
+                device: self.engine_config.main_gpu,
+                active: snap.active_allocations,
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cuda", feature = "llama"))]
+    fn ensure_varena_installed(&mut self, device: i32, budget: Option<u64>) -> Result<(), String> {
+        if !self.use_live_varena {
+            return Ok(());
+        }
+        if let Some(existing) = self.installed_cuda_device {
+            if existing != device {
+                return Err(format!(
+                    "varena allocator already installed on device {existing}, cannot switch to device {device}"
+                ));
+            }
+            self.allocator.set_budget(budget);
+            return Ok(());
+        }
+        let varena = Arc::new(
+            VarenaBackend::open_device_auto(device)
+                .map_err(|e| format!("open varena on device {device}: {e}"))?,
+        );
+        let bridge = AllocatorBridge::new(varena.clone(), budget);
+        // MUST install external allocator BEFORE `llama_backend_init()` / first ggml-cuda buffer.
+        bridge.install_on_ggml_cuda(device);
+        crate::engine::live::init_backend();
+        self.allocator = bridge;
+        self.varena = Some(varena);
+        self.installed_cuda_device = Some(device);
+        self.engine_config.main_gpu = device;
+        Ok(())
+    }
+
+    /// Serve commands from a connected IPC stream until clean EOF or I/O error.
+    pub fn serve<S: Read + Write>(&mut self, stream: &mut S) -> io::Result<()> {
+        while let Some(raw) = read_frame(&mut *stream)? {
+            let cmd = match Command::decode(&raw) {
+                Ok(cmd) => cmd,
+                Err(err) => {
+                    write_frame(&mut *stream, &invalid_command_reply(err))?;
+                    continue;
+                }
+            };
+            if let Some(reply) = self.handle(cmd, stream)? {
+                write_frame(&mut *stream, &reply)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Serve commands using a dedicated reader thread so out-of-band `Command::Cancel` frames
+    /// interrupt an active `Invoke` within one decode token instead of blocking behind generation.
+    pub fn serve_split<R: Read + Send + 'static, W: Write>(
+        &mut self,
+        mut reader: R,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        enum ReaderMsg {
+            Command(Command),
+            InvalidCommand(String),
+            Eof,
+            IoError(io::Error),
+        }
+
+        let (tx, rx) = mpsc::channel::<ReaderMsg>();
+        let cancel_reg = self.cancel_registry();
+        let reader_handle = std::thread::Builder::new()
+            .name("cozy-llama-ipc-reader".into())
+            .spawn(move || loop {
+                match read_frame(&mut reader) {
+                    Ok(None) => {
+                        let _ = tx.send(ReaderMsg::Eof);
+                        break;
+                    }
+                    Ok(Some(raw)) => match Command::decode(&raw) {
+                        Ok(Command::Cancel(cancel)) => {
+                            mark_cancelled(&cancel_reg, &cancel.request_id);
+                            if tx.send(ReaderMsg::Command(Command::Cancel(cancel))).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(cmd) => {
+                            if tx.send(ReaderMsg::Command(cmd)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            if tx.send(ReaderMsg::InvalidCommand(err)).is_err() {
+                                break;
+                            }
+                        }
+                    },
+                    Err(err) => {
+                        let _ = tx.send(ReaderMsg::IoError(err));
+                        break;
+                    }
+                }
+            })?;
+
+        let mut result = Ok(());
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                ReaderMsg::Command(cmd) => match self.handle(cmd, writer) {
+                    Ok(Some(reply)) => {
+                        if let Err(err) = write_frame(&mut *writer, &reply) {
+                            result = Err(err);
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        result = Err(err);
+                        break;
+                    }
+                },
+                ReaderMsg::InvalidCommand(err) => {
+                    if let Err(io_err) = write_frame(&mut *writer, &invalid_command_reply(err)) {
+                        result = Err(io_err);
+                        break;
+                    }
+                }
+                ReaderMsg::Eof => break,
+                ReaderMsg::IoError(err) => {
+                    result = Err(err);
+                    break;
+                }
+            }
+        }
+        drop(rx);
+        if result.is_ok() {
+            let _ = reader_handle.join();
+        }
+        result
+    }
+
+    /// Serve commands over a connected cross-platform `platform::ipc::LocalStream` (Unix domain
+    /// socket on Linux/macOS, overlapped Windows Named Pipe on Windows) with concurrent `Cancel`
+    /// reading.
+    pub fn serve_ipc(&mut self, mut stream: LocalStream) -> io::Result<()> {
+        let reader = stream.try_clone()?;
+        let res = self.serve_split(reader, &mut stream);
+        if res.is_err() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        res
+    }
+
+    /// Connect to a TensorD / Calcifer listening IPC endpoint (Unix domain socket on Linux/macOS,
+    /// Windows Named Pipe via `platform::ipc` on Windows) and serve `executor-api` commands until
+    /// clean EOF.
+    pub fn serve_connect(&mut self, endpoint: &Path) -> io::Result<()> {
+        let stream = connect_local_stream(endpoint)?;
+        self.serve_ipc(stream)
+    }
+
+    /// Accept one connection from a bound cross-platform `platform::ipc::LocalListener` and serve
+    /// `executor-api` commands until clean EOF.
+    pub fn serve_listen_once(&mut self, listener: &LocalListener) -> io::Result<()> {
+        let own = Birth::own()
+            .and_then(|birth| Exact::open(&birth))
+            .map_err(io::Error::from)?
+            .ok_or_else(|| io::Error::other("failed to open current process handle for IPC accept"))?;
+        let Some(stream) = listener.accept_unless(&own).map_err(io::Error::from)? else {
+            return Ok(());
+        };
+        self.serve_ipc(stream)
+    }
+
+    /// Bind a standalone cross-platform `platform::ipc::LocalListener` at `endpoint`, accept one
+    /// client connection, and serve `executor-api` commands until clean EOF.
+    pub fn serve_listen(&mut self, endpoint: &Path) -> io::Result<()> {
+        let listener = LocalListener::bind(endpoint).map_err(io::Error::from)?;
+        #[cfg(unix)]
+        struct SocketCleanup<'a>(&'a Path);
+        #[cfg(unix)]
+        impl Drop for SocketCleanup<'_> {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0);
+            }
+        }
+        #[cfg(unix)]
+        let _cleanup = SocketCleanup(endpoint);
+
+        self.serve_listen_once(&listener)
+    }
+
+    /// Serve commands over a connected Unix domain socket with concurrent `Cancel` reading.
+    #[cfg(unix)]
+    pub fn serve_unix(&mut self, stream: std::os::unix::net::UnixStream) -> io::Result<()> {
+        self.serve_ipc(stream)
+    }
+
+    /// Dispatch a single decoded [`Command`]. Out-of-band commands (`Cancel`, `Preview`,
+    /// `Release`) return `Ok(None)`.
+    pub fn handle<W: Write>(&mut self, cmd: Command, writer: &mut W) -> io::Result<Option<Value>> {
+        match cmd {
+            Command::Hello => Ok(Some(self.on_hello())),
+            Command::Start(start) => Ok(Some(self.on_start(start))),
+            Command::Load(load) => Ok(Some(self.on_load(*load))),
+            Command::PrepareRequest(req) => Ok(Some(self.on_prepare(req))),
+            Command::Cancel(cancel) => {
+                self.prepared.remove(&cancel.request_id);
+                clear_and_mark_cancelled(&self.canceled, &cancel.request_id);
+                Ok(None)
+            }
+            Command::Invoke(invoke) => Ok(Some(self.on_invoke(*invoke, writer)?)),
+            Command::Map(map) => Ok(Some(self.on_map(map))),
+            Command::Release(release) => {
+                self.on_release(release);
+                Ok(None)
+            }
+            Command::Preview(_) => Ok(None),
+            Command::Fork(_) => Ok(Some(json!({
+                "reply": "fork",
+                "ok": false,
+                "code": "capability_unavailable",
+                "detail": "cozy-llama is a native Rust executor and does not fork-warm",
+                "terminal": "refused",
+                "origin": "runtime",
+            }))),
+        }
+    }
+
+    fn memory_snapshot(&self, breakdown: Option<&MemoryBreakdown>) -> Value {
+        let snap = self.allocator.snapshot();
+        let mut memory = serde_json::Map::new();
+        memory.insert(
+            "allocator".into(),
+            serde_json::to_value(&snap).unwrap_or(Value::Null),
+        );
+        if let Some(rss) = peak_host_rss_bytes() {
+            memory.insert("peak_host_rss_bytes".into(), json!(rss));
+        }
+        if let Some(breakdown) = breakdown {
+            memory.insert(
+                "llama_breakdown".into(),
+                serde_json::to_value(breakdown).unwrap_or(Value::Null),
+            );
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(v) = &self.varena
+            && let Some(vt) = v.telemetry_json(self.engine_config.main_gpu)
+        {
+            memory.insert("varena".into(), vt);
+        }
+        Value::Object(memory)
+    }
+
+    fn on_hello(&self) -> Value {
+        let pid = std::process::id();
+        let (ppid, pgid) = process_ids(pid);
+        let mut sealed = BTreeMap::new();
+        for &name in SEALED_ENV_NAMES {
+            if let Ok(val) = std::env::var(name) {
+                sealed.insert(name.to_owned(), val);
+            }
+        }
+        json!({
+            "reply": "hello",
+            "ok": true,
+            "pid": pid,
+            "ppid": ppid,
+            "pgid": pgid,
+            "runtime_version": format!("cozy-llama/{}", env!("CARGO_PKG_VERSION")),
+            "tensorfs_version": tensorfs::VERSION,
+            "sealed": sealed,
+            "previews": 0,
+            "releases": 1,
+            "memory": self.memory_snapshot(None),
+        })
+    }
+
+    fn on_start(&mut self, start: Start) -> Value {
+        let t0 = Instant::now();
+        self.devices = start.devices;
+        self.shared = start.shared;
+
+        let display_min = start.display_limit.iter().copied().filter(|&n| n > 0).min();
+        let start_budget = match (start.gpu_memory_limit, display_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let budget = start_budget.or_else(|| self.allocator.snapshot().budget_bytes);
+
+        if self.devices.is_empty() {
+            self.engine_config.n_gpu_layers = 0;
+        } else {
+            self.engine_config.main_gpu = parse_first_device(&self.devices);
+        }
+
+        #[cfg(all(feature = "cuda", feature = "llama"))]
+        if !start.import_only && !self.devices.is_empty() {
+            let device = self.engine_config.main_gpu;
+            if let Err(err) = self.ensure_varena_installed(device, budget) {
+                return refusal("start", "cuda_init_failed", err);
+            }
+        } else {
+            self.allocator.set_budget(budget);
+        }
+
+        #[cfg(not(all(feature = "cuda", feature = "llama")))]
+        {
+            self.allocator.set_budget(budget);
+        }
+
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        json!({
+            "reply": "start",
+            "ok": true,
+            "stages": [["cozy_llama_init", elapsed_ms]],
+        })
+    }
+
+    fn on_load(&mut self, load: Load) -> Value {
+        if self.constructions.contains_key(&load.construction) {
+            return json!({
+                "reply": "load",
+                "ok": true,
+                "reused": true,
+                "facts": LoadFacts::default(),
+            });
+        }
+        let t0 = Instant::now();
+        let Some(binding) = load.models.first() else {
+            return refusal("load", "invalid_load", "load command contained no model bindings");
+        };
+        if binding.snapshot.is_empty() && binding.view.is_none() {
+            return refusal(
+                "load",
+                "invalid_load",
+                "binding has neither snapshot digest nor inline view",
+            );
+        }
+
+        #[cfg(all(feature = "cuda", feature = "llama"))]
+        if !load.devices.is_empty() {
+            let device = parse_first_device(&load.devices);
+            let budget = self.allocator.snapshot().budget_bytes;
+            if let Err(err) = self.ensure_varena_installed(device, budget) {
+                return refusal("load", "cuda_init_failed", err);
+            }
+        }
+
+        let store_path = if binding.store.is_empty() {
+            self.root.clone()
+        } else {
+            PathBuf::from(&binding.store)
+        };
+        let store = match Store::open(&store_path) {
+            Ok(s) => s,
+            Err(err) => {
+                return refusal("load", "store_open_failed", format!("open store: {err}"));
+            }
+        };
+
+        let checkpoint = match open_binding_checkpoint(&store, binding) {
+            Ok(ck) => ck,
+            Err(err) => return refusal("load", "checkpoint_open_failed", err),
+        };
+
+        let component = binding.components.first().map(String::as_str);
+        let plan_opts = LoadPlanOptions {
+            max_layer: self.engine_config.max_layer,
+            skip_lm_head: self.engine_config.skip_lm_head,
+        };
+        let t_plan = Instant::now();
+        let plan = match GgufMetadataPlan::from_checkpoint_with_options(
+            &checkpoint,
+            component,
+            &plan_opts,
+        ) {
+            Ok(p) => p,
+            Err(err) => return refusal("load", "metadata_plan_failed", err.to_string()),
+        };
+        let metadata_plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
+
+        let weight_bytes = plan.total_weight_bytes();
+
+        // Automatically synthesize & cache a `libmtmd`-compatible `mmproj` GGUF v3 under the
+        // trusted executor `<root>/mmproj-cache/` whenever no explicit `--mmproj` was configured
+        // and the TensorFS checkpoint contains a supported multimodal vision encoder.
+        let mut mmproj_synth_ms: Option<f64> = None;
+        let resolved_mmproj: Option<PathBuf> = if let Some(explicit) = &self.engine_config.mmproj_path
+        {
+            Some(explicit.clone())
+        } else if checkpoint_has_vision_encoder(&checkpoint, component) {
+            let t_mmproj = Instant::now();
+            match ensure_cached_mmproj(&checkpoint, component, &self.root) {
+                Ok(res) => {
+                    mmproj_synth_ms = Some(t_mmproj.elapsed().as_secs_f64() * 1000.0);
+                    tracing::info!(
+                        path = %res.path.display(),
+                        cache_hit = res.cache_hit,
+                        tensors = res.tensor_count,
+                        bytes = res.bytes_on_disk,
+                        "resolved TensorFS mmproj vision projector"
+                    );
+                    Some(res.path)
+                }
+                Err(err) => {
+                    return refusal("load", "mmproj_synthesis_failed", err.to_string());
+                }
+            }
+        } else {
+            None
+        };
+
+        #[cfg(feature = "llama")]
+        let engine = {
+            let mut load_config = self.engine_config.clone();
+            if load_config.mmproj_path.is_none()
+                && let Some(auto_mmproj) = &resolved_mmproj
+            {
+                if crate::vision::MtmdVisionContext::is_available() {
+                    load_config.mmproj_path = Some(auto_mmproj.clone());
+                } else {
+                    tracing::warn!(
+                        path = %auto_mmproj.display(),
+                        "auto-synthesized mmproj skipped because cozy-llama was compiled without libmtmd"
+                    );
+                }
+            }
+            match LlamaEngine::load_from_checkpoint(
+                &checkpoint,
+                &plan,
+                &load_config,
+                Some(self.allocator.clone()),
+            ) {
+                Ok(mut eng) => {
+                    eng.set_metadata_plan_ms(metadata_plan_ms);
+                    eng
+                }
+                Err(err) => return refusal("load", "model_load_failed", err.to_string()),
+            }
+        };
+
+        let prepare_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let snap = self.allocator.snapshot();
+        #[cfg(feature = "llama")]
+        let (filled_bytes, stages) = {
+            let lt = engine.load_timings();
+            let mut st = vec![("metadata_plan_ms".to_owned(), lt.metadata_plan_ms)];
+            if let Some(mm_ms) = mmproj_synth_ms {
+                st.push(("mmproj_synth_ms".to_owned(), mm_ms));
+            }
+            if let Some(d2h) = lt.disk_to_host_ms {
+                st.push(("disk_to_host_ms".to_owned(), d2h));
+            }
+            if let Some(h2d) = lt.host_to_device_ms {
+                st.push(("host_to_device_ms".to_owned(), h2d));
+            }
+            st.push(("model_load_ms".to_owned(), lt.model_load_ms));
+            st.push(("context_init_ms".to_owned(), lt.context_init_ms));
+            (Some(engine.filled_bytes()), st)
+        };
+        #[cfg(not(feature = "llama"))]
+        let (filled_bytes, stages) = {
+            let mut st = vec![("metadata_plan_ms".to_owned(), metadata_plan_ms)];
+            if let Some(mm_ms) = mmproj_synth_ms {
+                st.push(("mmproj_synth_ms".to_owned(), mm_ms));
+            }
+            (None, st)
+        };
+
+        #[cfg(feature = "cuda")]
+        let (device_free_bytes, device_total_bytes) = self
+            .varena
+            .as_ref()
+            .and_then(|v| v.room(self.engine_config.main_gpu).ok())
+            .map_or((None, None), |r| {
+                (Some(r.free as i64), Some(r.capacity as i64))
+            });
+        #[cfg(not(feature = "cuda"))]
+        let (device_free_bytes, device_total_bytes) = (None, None);
+
+        let facts = LoadFacts {
+            prepare_ms: Some(prepare_ms),
+            stages,
+            filled_bytes,
+            device_free_bytes,
+            device_total_bytes,
+            allocator_bytes: Some(snap.live_bytes as i64),
+            reserved_bytes: snap.budget_bytes.map(|b| b as i64),
+            rss_bytes: peak_host_rss_bytes().map(|b| b as i64),
+            ..LoadFacts::default()
+        };
+
+        self.constructions.insert(
+            load.construction,
+            LoadedConstruction {
+                snapshot: binding.snapshot.clone(),
+                checkpoint,
+                plan,
+                weight_bytes,
+                mmproj_path: resolved_mmproj,
+                #[cfg(feature = "llama")]
+                engine,
+            },
+        );
+
+        json!({
+            "reply": "load",
+            "ok": true,
+            "reused": false,
+            "facts": facts,
+        })
+    }
+
+    fn on_prepare(&mut self, req: PrepareRequest) -> Value {
+        match PreparedRequest::from_prepare(&req.entrypoint, &req.payload.0) {
+            Ok(parsed) => {
+                let features = match &parsed {
+                    PreparedRequest::Generate(gen_req) => {
+                        let visual_count = gen_req
+                            .multimodal
+                            .as_ref()
+                            .map_or(0, MultimodalPayload::raw_visual_count);
+                        let mut feat = json!({
+                            "mode": "generate",
+                            "max_tokens": gen_req.max_tokens,
+                            "temperature": gen_req.temperature,
+                            "top_p": gen_req.top_p,
+                            "prompt_chars": gen_req.prompt.len(),
+                            "visual_inputs": visual_count,
+                        });
+                        if let Some(map) = feat.as_object_mut() {
+                            if let Some(k) = gen_req.top_k {
+                                map.insert("top_k".into(), json!(k));
+                            }
+                            if let Some(p) = gen_req.presence_penalty {
+                                map.insert("presence_penalty".into(), json!(p));
+                            }
+                        }
+                        feat
+                    }
+                    PreparedRequest::EncodeHiddenStates(hs_req) => {
+                        let visual_count = hs_req
+                            .multimodal
+                            .as_ref()
+                            .map_or(0, MultimodalPayload::raw_visual_count);
+                        let layers: Vec<String> = hs_req
+                            .spec
+                            .targets
+                            .iter()
+                            .map(|t| t.tensor_name())
+                            .collect();
+                        json!({
+                            "mode": "encode_hidden_states",
+                            "prompt_chars": hs_req.prompt.len(),
+                            "layers": layers,
+                            "dtype": hs_req.spec.dtype.as_str(),
+                            "format": hs_req.spec.format.as_str(),
+                            "visual_inputs": visual_count,
+                        })
+                    }
+                };
+                self.prepared
+                    .insert(req.request_id.clone(), (req.construction, parsed));
+                json!({
+                    "reply": "prepare_request",
+                    "ok": true,
+                    "request_id": req.request_id,
+                    "features": features,
+                })
+            }
+            Err(detail) => json!({
+                "reply": "prepare_request",
+                "ok": false,
+                "request_id": req.request_id,
+                "code": "invalid_request",
+                "detail": detail,
+                "terminal": "refused",
+                "origin": "request",
+            }),
+        }
+    }
+
+    fn on_map(&self, map: Map) -> Value {
+        if !self.constructions.contains_key(&map.construction) {
+            return json!({
+                "reply": "map",
+                "ok": false,
+                "request_id": map.request_id,
+                "code": "construction_not_loaded",
+                "detail": format!("construction `{}` is not loaded", map.construction),
+                "terminal": "refused",
+                "origin": "runtime",
+            });
+        }
+        json!({
+            "reply": "map",
+            "ok": true,
+            "request_id": map.request_id,
+            "prepared": false,
+        })
+    }
+
+    fn on_release(&mut self, release: Release) {
+        for id in release.constructions {
+            self.constructions.remove(&id);
+        }
+    }
+
+    fn on_invoke<W: Write>(&mut self, invoke: Invoke, writer: &mut W) -> io::Result<Value> {
+        let Some((prepared_construction, req)) = self.prepared.remove(&invoke.request_id) else {
+            return Ok(invoke_failure(
+                &invoke.request_id,
+                "refused",
+                "request",
+                "request_not_prepared",
+                "invoke arrived without a matching prepare_request",
+            ));
+        };
+        if prepared_construction != invoke.construction {
+            return Ok(invoke_failure(
+                &invoke.request_id,
+                "refused",
+                "request",
+                "construction_mismatch",
+                "invoke construction differs from prepare_request",
+            ));
+        }
+        if !self.constructions.contains_key(&invoke.construction) {
+            return Ok(invoke_failure(
+                &invoke.request_id,
+                "refused",
+                "runtime",
+                "construction_not_loaded",
+                format!("construction `{}` is not loaded", invoke.construction),
+            ));
+        }
+
+        let cancel_flag = acquire_cancel_flag(&self.canceled, &invoke.request_id);
+
+        match req {
+            PreparedRequest::Generate(gen_req) => {
+                #[cfg(test)]
+                if let Some(mut hook) = self.test_invoke_hook.take() {
+                    let alloc_at_start = self.allocator.snapshot().live_bytes;
+                    let request_id = invoke.request_id.clone();
+                    let mut emit =
+                        |delta: &str| send_text_delta(writer, &request_id, "text", 0, delta);
+                    let res = hook(&gen_req, &cancel_flag, &mut emit);
+                    self.test_invoke_hook = Some(hook);
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+                    let output = res?;
+                    return self.finish_invoke_reply(&invoke, alloc_at_start, &output);
+                }
+
+                #[cfg(not(feature = "llama"))]
+                {
+                    let _ = (gen_req, writer, cancel_flag);
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+                    Ok(invoke_failure(
+                        &invoke.request_id,
+                        "failed",
+                        "runtime",
+                        "llama_backend_unavailable",
+                        "cozy-llama binary was compiled without `--features llama`",
+                    ))
+                }
+
+                #[cfg(feature = "llama")]
+                {
+                    let alloc_at_start = self.allocator.snapshot().live_bytes;
+                    let request_id = invoke.request_id.clone();
+                    let loaded = self
+                        .constructions
+                        .get_mut(&invoke.construction)
+                        .expect("construction presence verified above");
+                    let gen_result =
+                        loaded
+                            .engine
+                            .generate(&gen_req, Some(&cancel_flag), |delta| {
+                                send_text_delta(writer, &request_id, "text", 0, delta)
+                            });
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+
+                    let output = match gen_result {
+                        Ok(out) => out,
+                        Err(crate::engine::EngineError::StreamIo(io_err)) => return Err(io_err),
+                        Err(err) => {
+                            return Ok(invoke_failure(
+                                &invoke.request_id,
+                                "failed",
+                                "runtime",
+                                "llama_generate_failed",
+                                err.to_string(),
+                            ));
+                        }
+                    };
+
+                    self.finish_invoke_reply(&invoke, alloc_at_start, &output)
+                }
+            }
+            PreparedRequest::EncodeHiddenStates(hs_req) => {
+                #[cfg(test)]
+                if let Some(mut hook) = self.test_hidden_state_hook.take() {
+                    let alloc_at_start = self.allocator.snapshot().live_bytes;
+                    let res = hook(&hs_req, &cancel_flag);
+                    self.test_hidden_state_hook = Some(hook);
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+                    let output = match res {
+                        Ok(out) => out,
+                        Err(err) => {
+                            return Ok(invoke_failure(
+                                &invoke.request_id,
+                                "failed",
+                                "runtime",
+                                "llama_hidden_state_failed",
+                                err.to_string(),
+                            ));
+                        }
+                    };
+                    return self.finish_hidden_state_reply(
+                        &invoke,
+                        alloc_at_start,
+                        &hs_req.spec,
+                        &output,
+                    );
+                }
+
+                #[cfg(not(feature = "llama"))]
+                {
+                    let _ = (hs_req, writer, cancel_flag);
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+                    Ok(invoke_failure(
+                        &invoke.request_id,
+                        "failed",
+                        "runtime",
+                        "llama_backend_unavailable",
+                        "cozy-llama binary was compiled without `--features llama`",
+                    ))
+                }
+
+                #[cfg(feature = "llama")]
+                {
+                    let alloc_at_start = self.allocator.snapshot().live_bytes;
+                    let loaded = self
+                        .constructions
+                        .get_mut(&invoke.construction)
+                        .expect("construction presence verified above");
+                    let hs_result = loaded.engine.extract_hidden_states(
+                        &hs_req.prompt,
+                        &hs_req.spec,
+                        hs_req.multimodal.as_ref(),
+                        Some(&cancel_flag),
+                    );
+                    clear_cancel_flag(&self.canceled, &invoke.request_id);
+
+                    let output = match hs_result {
+                        Ok(out) => out,
+                        Err(err) => {
+                            return Ok(invoke_failure(
+                                &invoke.request_id,
+                                "failed",
+                                "runtime",
+                                "llama_hidden_state_failed",
+                                err.to_string(),
+                            ));
+                        }
+                    };
+
+                    self.finish_hidden_state_reply(&invoke, alloc_at_start, &hs_req.spec, &output)
+                }
+            }
+        }
+    }
+
+    #[cfg(any(feature = "llama", test))]
+    fn finish_hidden_state_reply(
+        &self,
+        invoke: &Invoke,
+        alloc_at_start: u64,
+        spec: &HiddenStateSpec,
+        output: &HiddenStateOutput,
+    ) -> io::Result<Value> {
+        let base_name = match spec.resolved_filename() {
+            Ok(name) => name,
+            Err(err) => {
+                return Ok(invoke_failure(
+                    &invoke.request_id,
+                    "refused",
+                    "request",
+                    "invalid_spool_path",
+                    err.to_string(),
+                ));
+            }
+        };
+
+        // Check `invoke.max_output_bytes` BEFORE writing any artifact bytes to disk.
+        let encoded_len = match spec.format {
+            HiddenStateSpoolFormat::Safetensors => match encode_hidden_states_safetensors(output) {
+                Ok(b) => b.len() as u64,
+                Err(err) => {
+                    return Ok(invoke_failure(
+                        &invoke.request_id,
+                        "failed",
+                        "runtime",
+                        "spool_encode_failed",
+                        err.to_string(),
+                    ));
+                }
+            },
+            HiddenStateSpoolFormat::Bin => match output.bytes() {
+                Some(b) => b.len() as u64,
+                None => {
+                    return Ok(invoke_failure(
+                        &invoke.request_id,
+                        "failed",
+                        "runtime",
+                        "spool_encode_failed",
+                        "hidden_states output has no in-memory bytes to write",
+                    ));
+                }
+            },
+        };
+        if invoke.max_output_bytes > 0 && encoded_len > invoke.max_output_bytes {
+            return Ok(invoke_failure(
+                &invoke.request_id,
+                "failed",
+                "runtime",
+                "output_too_large",
+                format!(
+                    "encoded hidden-state bytes ({encoded_len}) exceed max_output_bytes ({})",
+                    invoke.max_output_bytes
+                ),
+            ));
+        }
+
+        // Exact TensorD spool naming convention (`crates/tensord/src/device_executor.rs::spool_name`):
+        // `attempt:<request_id>/tensor/<name>` -> `<spool>/tensor-<name>`.
+        let asset_ref = format!("attempt:{}/tensor/{base_name}", invoke.request_id);
+        let spool_filename = format!("tensor-{base_name}");
+        let media_type = match spec.format {
+            HiddenStateSpoolFormat::Safetensors => "application/x-safetensors",
+            HiddenStateSpoolFormat::Bin => "application/octet-stream",
+        };
+
+        let receipt = match write_hidden_states_to_spool(
+            &invoke.spool,
+            &spool_filename,
+            spec.format,
+            output,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                return Ok(invoke_failure(
+                    &invoke.request_id,
+                    "failed",
+                    "runtime",
+                    "spool_write_failed",
+                    err.to_string(),
+                ));
+            }
+        };
+
+        let mut doc = json!({
+            "mode": "encode_hidden_states",
+            "shape": [output.shape[0], output.shape[1]],
+            "dtype": output.dtype.as_str(),
+            "captured_layers": output.captured_layers,
+            "token_tags": output.token_tags,
+            "artifact": {
+                "asset_ref": asset_ref,
+                "filename": receipt.filename,
+                "format": receipt.format.as_str(),
+                "media_type": media_type,
+                "digest": receipt.digest,
+                "length": receipt.length,
+            },
+            "usage": {
+                "prompt_tokens": output.stats.prompt_tokens,
+                "vision_tokens": output.stats.vision_tokens,
+                "text_tokens": output.stats.text_tokens,
+            },
+            "timing": {
+                "encode_ms": output.stats.encode_ms,
+            },
+        });
+        if let Some(map) = doc.as_object_mut() {
+            if let Some(ref mask) = output.attention_mask {
+                map.insert("attention_mask".into(), json!(mask));
+            }
+            if let Some(ref imask) = output.image_pad_mask {
+                map.insert("image_pad_mask".into(), json!(imask));
+            }
+        }
+        let (digest, length) = write_result_document(&invoke.spool, &doc)?;
+
+        let outputs = vec![Output {
+            output_id: "hidden_states".into(),
+            asset_ref,
+            kind: "tensor".into(),
+            media_type: media_type.into(),
+            size_bytes: Some(receipt.length),
+        }];
+
+        let snap = self.allocator.snapshot();
+        let memory = self.memory_snapshot(output.stats.memory_breakdown.as_ref());
+
+        let metrics = Metrics {
+            handler_ms: Some(output.stats.encode_ms),
+            peak_vram_bytes: Some(snap.peak_bytes as i64),
+            allocated_at_start_bytes: Some(alloc_at_start as i64),
+            working_peak_vram_bytes: Some(snap.peak_bytes as i64),
+            rss_at_end_bytes: peak_host_rss_bytes().map(|b| b as i64),
+            gpu_count: Some(u32::from(self.engine_config.n_gpu_layers != 0)),
+            ..Metrics::default()
+        };
+
+        Ok(json!({
+            "reply": "invoke",
+            "ok": true,
+            "request_id": invoke.request_id,
+            "quiescent": true,
+            "outcome": {
+                "terminal": "succeeded",
+            },
+            "result_ref": {
+                "digest": digest,
+                "length": length,
+            },
+            "outputs": outputs,
+            "max_output_bytes": (invoke.max_output_bytes > 0).then_some(invoke.max_output_bytes),
+            "metrics": metrics,
+            "memory": memory,
+        }))
+    }
+
+    #[cfg(any(feature = "llama", test))]
+    fn finish_invoke_reply(
+        &self,
+        invoke: &Invoke,
+        alloc_at_start: u64,
+        output: &GenerationOutput,
+    ) -> io::Result<Value> {
+        let doc = json!({
+            "text": output.text,
+            "finish_reason": output.stats.finish_reason,
+            "usage": {
+                "prompt_tokens": output.stats.prompt_tokens,
+                "completion_tokens": output.stats.generated_tokens,
+                "total_tokens": output.stats.prompt_tokens + output.stats.generated_tokens,
+            },
+            "timing": {
+                "ttft_ms": output.stats.ttft_ms,
+                "prefill_ms": output.stats.prefill_ms,
+                "decode_ms": output.stats.decode_ms,
+                "total_ms": output.stats.total_ms,
+                "prompt_tok_per_s": output.stats.prompt_tok_per_s,
+                "decode_tok_per_s": output.stats.decode_tok_per_s,
+            },
+        });
+        let (digest, length) = write_result_document(&invoke.spool, &doc)?;
+
+        let snap = self.allocator.snapshot();
+        let memory = self.memory_snapshot(output.stats.memory_breakdown.as_ref());
+
+        let metrics = Metrics {
+            handler_ms: Some(output.stats.total_ms),
+            peak_vram_bytes: Some(snap.peak_bytes as i64),
+            allocated_at_start_bytes: Some(alloc_at_start as i64),
+            working_peak_vram_bytes: Some(snap.peak_bytes as i64),
+            rss_at_end_bytes: peak_host_rss_bytes().map(|b| b as i64),
+            gpu_count: Some(u32::from(self.engine_config.n_gpu_layers != 0)),
+            ..Metrics::default()
+        };
+
+        let outcome = if output.stats.finish_reason == "cancelled" {
+            json!({
+                "terminal": "canceled",
+                "origin": "request",
+                "code": "canceled",
+                "message": "request canceled",
+            })
+        } else {
+            json!({
+                "terminal": "succeeded",
+            })
+        };
+
+        Ok(json!({
+            "reply": "invoke",
+            "ok": true,
+            "request_id": invoke.request_id,
+            "quiescent": true,
+            "outcome": outcome,
+            "result_ref": {
+                "digest": digest,
+                "length": length,
+            },
+            "metrics": metrics,
+            "memory": memory,
+        }))
+    }
+}
+
+impl Drop for ExecutorServer {
+    fn drop(&mut self) {
+        if let Err(err) = self.shutdown() {
+            tracing::error!("cozy-llama shutdown error: {err}");
+        }
+    }
+}
+
+/// Emit one streaming text delta frame (`executor_api::Event::Progress`, `kind: "text"`).
+pub fn send_text_delta<W: Write>(
+    writer: &mut W,
+    request_id: &str,
+    output: &str,
+    index: u32,
+    delta: &str,
+) -> io::Result<()> {
+    write_frame(
+        writer,
+        &json!({
+            "event": "progress",
+            "request_id": request_id,
+            "kind": "text",
+            "text": {
+                "output": output,
+                "index": index,
+                "delta": delta,
+            }
+        }),
+    )
+}
+
+/// Write the canonical result JSON to `<spool>/result.canonical` (validated against traversal
+/// and symlinks with atomic `O_NOFOLLOW` open) and return `(sha256:<hex>, len)`.
+pub fn write_result_document(spool: &Path, doc: &Value) -> io::Result<(String, u64)> {
+    let path = resolve_safe_spool_path(spool, RESULT_DOCUMENT)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let bytes = serde_json::to_vec(doc)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    write_file_no_symlink(&path, &bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let digest = format!("sha256:{}", hex_digest(&bytes));
+    Ok((digest, bytes.len() as u64))
+}
+
+fn open_binding_checkpoint(
+    store: &Store,
+    binding: &executor_api::Binding,
+) -> Result<Checkpoint, String> {
+    if let Some(view) = &binding.view {
+        let header = base64::engine::general_purpose::STANDARD
+            .decode(&view.header)
+            .map_err(|e| format!("decode view header base64: {e}"))?;
+        let own = view
+            .own
+            .iter()
+            .map(|b64| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("decode view own base64: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return store
+            .view(&header, &own)
+            .map_err(|e| format!("open memory view: {e}"));
+    }
+
+    open_checkpoint_by_id(store, &binding.snapshot)
+}
+
+fn mark_cancelled(registry: &Mutex<HashMap<String, Arc<AtomicBool>>>, request_id: &str) {
+    let mut map = registry.lock().expect("cancel registry lock poisoned");
+    map.entry(request_id.to_owned())
+        .and_modify(|flag| flag.store(true, Ordering::Release))
+        .or_insert_with(|| Arc::new(AtomicBool::new(true)));
+}
+
+fn acquire_cancel_flag(
+    registry: &Mutex<HashMap<String, Arc<AtomicBool>>>,
+    request_id: &str,
+) -> Arc<AtomicBool> {
+    let mut map = registry.lock().expect("cancel registry lock poisoned");
+    map.entry(request_id.to_owned())
+        .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+        .clone()
+}
+
+fn clear_cancel_flag(registry: &Mutex<HashMap<String, Arc<AtomicBool>>>, request_id: &str) {
+    let mut map = registry.lock().expect("cancel registry lock poisoned");
+    map.remove(request_id);
+}
+
+fn clear_and_mark_cancelled(registry: &Mutex<HashMap<String, Arc<AtomicBool>>>, request_id: &str) {
+    let mut map = registry.lock().expect("cancel registry lock poisoned");
+    if let Some(flag) = map.remove(request_id) {
+        flag.store(true, Ordering::Release);
+    }
+}
+
+fn invalid_command_reply(detail: String) -> Value {
+    json!({
+        "reply": "",
+        "ok": false,
+        "code": "invalid_command",
+        "detail": detail,
+        "terminal": "refused",
+        "origin": "request",
+    })
+}
+
+fn refusal(reply: &str, code: &str, detail: impl Into<String>) -> Value {
+    json!({
+        "reply": reply,
+        "ok": false,
+        "code": code,
+        "detail": detail.into(),
+        "terminal": "refused",
+        "origin": "runtime",
+    })
+}
+
+fn invoke_failure(
+    request_id: &str,
+    terminal: &str,
+    origin: &str,
+    code: &str,
+    message: impl Into<String>,
+) -> Value {
+    json!({
+        "reply": "invoke",
+        "ok": false,
+        "request_id": request_id,
+        "quiescent": true,
+        "outcome": {
+            "terminal": terminal,
+            "origin": origin,
+            "code": code,
+            "message": message.into(),
+        },
+    })
+}
+
+fn connect_local_stream(endpoint: &Path) -> io::Result<LocalStream> {
+    #[cfg(unix)]
+    {
+        LocalStream::connect(endpoint)
+    }
+    #[cfg(windows)]
+    {
+        LocalStream::connect(endpoint).map_err(io::Error::from)
+    }
+}
+
+fn process_ids(pid: u32) -> (u32, u32) {
+    let ppid = platform::process::parent_of(pid).unwrap_or(0);
+    #[cfg(unix)]
+    let pgid = rustix::process::getpgrp().as_raw_pid() as u32;
+    #[cfg(not(unix))]
+    let pgid = pid;
+    (ppid, pgid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use executor_api::{Cancel, Frame, Json as ExecJson};
+    use std::io::Cursor;
+
+    #[test]
+    fn frame_round_trip_matches_seam_wire_format() {
+        let mut wire = Vec::new();
+        let payload = json!({"cmd": "hello"});
+        write_frame(&mut wire, &payload).expect("write");
+        let len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
+        assert_eq!(len, wire.len() - 4);
+
+        let mut cursor = Cursor::new(wire);
+        let read = read_frame(&mut cursor).expect("read").expect("some");
+        let cmd = Command::decode(&read).expect("decode Command::Hello");
+        assert_eq!(cmd.name(), "hello");
+    }
+
+    #[test]
+    fn hello_start_prepare_cancel_lifecycle_decodes_as_executor_api_frames() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut server = ExecutorServer::with_default_allocator(dir.path().to_path_buf());
+        let mut sink = Vec::new();
+
+        // 1. Hello
+        let hello_val = server
+            .handle(Command::Hello, &mut sink)
+            .expect("hello")
+            .expect("reply");
+        let hello: Frame = serde_json::from_value(hello_val).expect("parse Frame");
+        assert!(hello.ok);
+        assert_eq!(hello.reply, "hello");
+        assert_eq!(hello.hello.pid, std::process::id());
+        assert_eq!(hello.hello.releases, 1);
+
+        // 2. Start with budget
+        let start = Start {
+            devices: "0".into(),
+            application: "llm".into(),
+            package_interface: PathBuf::new(),
+            sequence_parallel_degree: 1,
+            import_only: false,
+            call_interfaces: Vec::new(),
+            constructions: Vec::new(),
+            memo: None,
+            gpu_memory_limit: Some(8 << 30),
+            shared: true,
+            display_limit: vec![6 << 30],
+            display_pace: None,
+            dev: false,
+        };
+        let start_val = server
+            .handle(Command::Start(start), &mut sink)
+            .expect("start")
+            .expect("reply");
+        assert_eq!(start_val["ok"], true);
+        assert_eq!(server.allocator().snapshot().budget_bytes, Some(6 << 30));
+
+        // 3. PrepareRequest + Cancel
+        let prep = PrepareRequest {
+            request_id: "req-1".into(),
+            construction: "c-1".into(),
+            entrypoint: "generate".into(),
+            payload: ExecJson(json!({
+                "prompt": "Hello lighthouse",
+                "max_tokens": 64,
+                "temperature": 0.0
+            })),
+            attention_kernel: String::new(),
+            bits: 0,
+            input_metadata: BTreeMap::new(),
+        };
+        let prep_val = server
+            .handle(Command::PrepareRequest(prep), &mut sink)
+            .expect("prepare")
+            .expect("reply");
+        assert_eq!(prep_val["ok"], true);
+        assert_eq!(prep_val["features"]["max_tokens"], 64);
+
+        let cancel_reply = server
+            .handle(
+                Command::Cancel(Cancel {
+                    request_id: "req-1".into(),
+                }),
+                &mut sink,
+            )
+            .expect("cancel");
+        assert!(cancel_reply.is_none());
+    }
+
+    #[cfg(not(feature = "llama"))]
+    #[test]
+    fn load_map_release_round_trips_real_tensorfs_ggml_checkpoint() {
+        use executor_api::{Binding, Level};
+        use tensorfs::format::decode::ggml::Type as GgmlType;
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Encoding, Header, Part, Tensor};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let chunk = vec![0xABu8; 4096];
+        let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
+
+        let q8_0 = GgmlType::by_name("q8_0").expect("q8_0");
+        let mut gguf_kv = serde_json::Map::new();
+        gguf_kv.insert(
+            "general.architecture".into(),
+            json!({"type": "STRING", "value": "qwen35"}),
+        );
+        let mut config = Config::new();
+        config.insert("gguf".into(), Value::Object(gguf_kv));
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config,
+                tensors: vec![Tensor {
+                    key: "blk.0.attn_q.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![1, 32],
+                    body: Body::Encoded {
+                        encoding: Encoding {
+                            scheme: "ggml.q8_0".into(),
+                            params: BTreeMap::from([("block_size".into(), q8_0.block.into())]),
+                        },
+                        parts: vec![Part {
+                            role: "blocks".into(),
+                            dtype: Dtype::U8,
+                            shape: vec![1, 1, 34],
+                            chunk: 0,
+                            offset: 0,
+                            length: 34,
+                        }],
+                    },
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .expect("header");
+        let header_ref = store
+            .put_bytes(&header.to_cbor().expect("cbor"))
+            .expect("put header");
+
+        let mut server = ExecutorServer::with_default_allocator(dir.path().to_path_buf());
+        let mut sink = Vec::new();
+
+        let load = Load {
+            construction: "c-qwen".into(),
+            tensorfs: None,
+            actor: String::new(),
+            devices: "0".into(),
+            sequence_parallel_degree: 1,
+            models: vec![Binding {
+                store: dir.path().to_string_lossy().into_owned(),
+                snapshot: header_ref.id(),
+                components: vec!["model".into()],
+                ..Binding::default()
+            }],
+            attention_pin: String::new(),
+        };
+        let load_reply = server
+            .handle(Command::Load(Box::new(load.clone())), &mut sink)
+            .expect("load")
+            .expect("reply");
+        assert_eq!(load_reply["ok"], true);
+        assert_eq!(load_reply["reused"], false);
+        // No GPU weight transfer has occurred in Slice 1 `on_load`; must not report fake filled_bytes.
+        assert!(load_reply["facts"]["filled_bytes"].is_null());
+
+        // PrepareRequest + Invoke on the loaded construction must refuse honestly (never ok: true).
+        let prep_reply = server
+            .handle(
+                Command::PrepareRequest(PrepareRequest {
+                    request_id: "req-invoke".into(),
+                    construction: "c-qwen".into(),
+                    entrypoint: "generate".into(),
+                    payload: ExecJson(json!({"prompt": "Hello"})),
+                    attention_kernel: String::new(),
+                    bits: 0,
+                    input_metadata: BTreeMap::new(),
+                }),
+                &mut sink,
+            )
+            .expect("prepare")
+            .expect("reply");
+        assert_eq!(prep_reply["ok"], true);
+
+        let invoke: Invoke = serde_json::from_value(json!({
+            "request_id": "req-invoke",
+            "construction": "c-qwen",
+            "entrypoint": "generate",
+            "spool": dir.path().join("spool"),
+        }))
+        .expect("deserialize Invoke");
+        let invoke_reply = server
+            .handle(Command::Invoke(Box::new(invoke)), &mut sink)
+            .expect("invoke")
+            .expect("reply");
+        assert_eq!(invoke_reply["ok"], false);
+        assert_eq!(invoke_reply["outcome"]["terminal"], "failed");
+        assert_eq!(invoke_reply["outcome"]["code"], "llama_backend_unavailable");
+
+        // Second Load of same construction reuses cached state.
+        let reuse_reply = server
+            .handle(Command::Load(Box::new(load)), &mut sink)
+            .expect("reuse")
+            .expect("reply");
+        assert_eq!(reuse_reply["ok"], true);
+        assert_eq!(reuse_reply["reused"], true);
+
+        // Map succeeds while loaded.
+        let map_reply = server
+            .handle(
+                Command::Map(Map {
+                    construction: "c-qwen".into(),
+                    level: Level::Gpu,
+                    ..Map::default()
+                }),
+                &mut sink,
+            )
+            .expect("map")
+            .expect("reply");
+        assert_eq!(map_reply["ok"], true);
+
+        // Release unloads the construction (no reply); subsequent Map refuses.
+        assert!(server
+            .handle(
+                Command::Release(Release {
+                    constructions: vec!["c-qwen".into()],
+                }),
+                &mut sink,
+            )
+            .expect("release")
+            .is_none());
+        let map_after = server
+            .handle(
+                Command::Map(Map {
+                    construction: "c-qwen".into(),
+                    level: Level::Gpu,
+                    ..Map::default()
+                }),
+                &mut sink,
+            )
+            .expect("map after release")
+            .expect("reply");
+        assert_eq!(map_after["ok"], false);
+        assert_eq!(map_after["code"], "construction_not_loaded");
+    }
+
+    #[test]
+    fn text_delta_frame_and_result_document_match_executor_api_contract() {
+        use executor_api::{Event, Kind};
+
+        let mut wire = Vec::new();
+        send_text_delta(&mut wire, "req-42", "text", 0, "hello ").expect("send delta");
+        let mut cursor = Cursor::new(wire);
+        let raw = read_frame(&mut cursor).expect("read").expect("frame");
+        let frame: Frame = serde_json::from_slice(&raw).expect("decode Frame");
+        assert_eq!(frame.event, Some(Event::Progress));
+        assert_eq!(frame.kind, Kind::Text);
+        assert_eq!(frame.request_id, "req-42");
+        let text = frame.text.expect("text payload");
+        assert_eq!(text.output, "text");
+        assert_eq!(text.index, 0);
+        assert_eq!(text.delta, "hello ");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc = json!({"text": "hello world", "finish_reason": "stop"});
+        let (digest, len) = write_result_document(dir.path(), &doc).expect("write doc");
+        assert!(digest.starts_with("sha256:"));
+        assert!(len > 0);
+        let read_back: Value =
+            serde_json::from_slice(&fs::read(dir.path().join(RESULT_DOCUMENT)).expect("read"))
+                .expect("json");
+        assert_eq!(read_back, doc);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let spool_sym = dir.path().join("spool-sym-result");
+            fs::create_dir(&spool_sym).expect("mkdir");
+            let outside = dir.path().join("outside-canon.json");
+            fs::write(&outside, b"keep").expect("write outside");
+            symlink(&outside, spool_sym.join(RESULT_DOCUMENT)).expect("symlink");
+            assert!(write_result_document(&spool_sym, &doc).is_err());
+            assert_eq!(fs::read(&outside).expect("outside untouched"), b"keep");
+        }
+    }
+
+    #[test]
+    fn cross_platform_ipc_hello_start_prepare_cancel_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut client, server_stream) = platform::ipc::pair().expect("ipc pair");
+        let root = dir.path().to_path_buf();
+
+        let handle = std::thread::spawn(move || {
+            let mut server = ExecutorServer::with_default_allocator(root);
+            server.serve_ipc(server_stream).expect("serve_ipc");
+            server.shutdown().expect("shutdown");
+        });
+
+        // 1. Hello
+        write_frame(&mut client, &json!({"cmd": "hello"})).expect("write hello");
+        let hello: Frame =
+            serde_json::from_slice(&read_frame(&mut client).expect("read").expect("frame"))
+                .expect("decode hello");
+        assert!(hello.ok);
+        assert_eq!(hello.reply, "hello");
+        assert_eq!(hello.hello.releases, 1);
+        let mem = hello.memory.expect("hello includes memory snapshot");
+        assert_eq!(mem["allocator"]["active_allocations"], 0);
+
+        // 2. Start
+        write_frame(
+            &mut client,
+            &json!({"cmd": "start", "devices": "", "application": "llm"}),
+        )
+        .expect("write start");
+        let start_val: Value =
+            serde_json::from_slice(&read_frame(&mut client).expect("read").expect("frame"))
+                .expect("decode start");
+        assert_eq!(start_val["ok"], true);
+
+        // 3. PrepareRequest + out-of-band Cancel + clean EOF
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "prepare_request",
+                "request_id": "req-pre",
+                "construction": "c-none",
+                "entrypoint": "generate",
+                "payload": {"prompt": "hi", "max_tokens": 16}
+            }),
+        )
+        .expect("write prepare");
+        let prep_val: Value =
+            serde_json::from_slice(&read_frame(&mut client).expect("read").expect("frame"))
+                .expect("decode prepare");
+        assert_eq!(prep_val["ok"], true);
+
+        write_frame(&mut client, &json!({"cmd": "cancel", "request_id": "req-pre"}))
+            .expect("write cancel");
+        drop(client);
+        handle.join().expect("server thread exited cleanly");
+    }
+
+    #[cfg(not(feature = "llama"))]
+    #[test]
+    fn cross_platform_ipc_streaming_invoke_and_mid_stream_cancel() {
+        use std::time::Duration;
+
+        use executor_api::{Event, Kind};
+        use tensorfs::format::decode::ggml::Type as GgmlType;
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Encoding, Header, Part, Tensor,
+        };
+
+        use crate::engine::GenerationStats;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let chunk = vec![0x5Au8; 4096];
+        let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
+
+        let q8_0 = GgmlType::by_name("q8_0").expect("q8_0");
+        let mut gguf_kv = serde_json::Map::new();
+        gguf_kv.insert(
+            "general.architecture".into(),
+            json!({"type": "STRING", "value": "qwen2"}),
+        );
+        let mut config = Config::new();
+        config.insert("gguf".into(), Value::Object(gguf_kv));
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config,
+                tensors: vec![Tensor {
+                    key: "blk.0.attn_q.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![1, 32],
+                    body: Body::Encoded {
+                        encoding: Encoding {
+                            scheme: "ggml.q8_0".into(),
+                            params: BTreeMap::from([("block_size".into(), q8_0.block.into())]),
+                        },
+                        parts: vec![Part {
+                            role: "blocks".into(),
+                            dtype: Dtype::U8,
+                            shape: vec![1, 1, 34],
+                            chunk: 0,
+                            offset: 0,
+                            length: 34,
+                        }],
+                    },
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .expect("header");
+        let header_ref = store
+            .put_bytes(&header.to_cbor().expect("cbor"))
+            .expect("put header");
+
+        let (mut client, server_stream) = platform::ipc::pair().expect("ipc pair");
+        let root = dir.path().to_path_buf();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = ExecutorServer::with_default_allocator(root);
+            server.test_invoke_hook = Some(Box::new(|req, cancel, on_delta| {
+                let mut text = String::new();
+                let mut tokens = Vec::new();
+                let mut finish_reason = "length";
+                for step in 0..req.max_tokens {
+                    if cancel.load(Ordering::Acquire) {
+                        finish_reason = "cancelled";
+                        break;
+                    }
+                    let piece = format!("t{step} ");
+                    text.push_str(&piece);
+                    tokens.push(step as i32);
+                    on_delta(&piece)?;
+                    // Yield briefly so concurrent Cancel arrives mid-stream during long requests.
+                    if req.max_tokens > 10 {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                let n = tokens.len() as u32;
+                Ok(GenerationOutput {
+                    text,
+                    tokens,
+                    stats: GenerationStats {
+                        prompt_tokens: 4,
+                        generated_tokens: n,
+                        decode_steps: n.saturating_sub(1),
+                        ttft_ms: 1.0,
+                        prefill_ms: 1.0,
+                        decode_ms: 5.0,
+                        total_ms: 6.0,
+                        prompt_tok_per_s: 4000.0,
+                        decode_tok_per_s: 200.0,
+                        finish_reason: finish_reason.to_owned(),
+                        memory_breakdown: None,
+                    },
+                })
+            }));
+            server.serve_ipc(server_stream).expect("serve_ipc");
+            server.shutdown().expect("shutdown");
+        });
+
+        let read_json = |s: &mut LocalStream| -> Value {
+            let raw = read_frame(s).expect("read frame").expect("non-eof frame");
+            serde_json::from_slice(&raw).expect("valid json")
+        };
+
+        // 1. Hello + Start + Load
+        write_frame(&mut client, &json!({"cmd": "hello"})).expect("hello");
+        assert_eq!(read_json(&mut client)["ok"], true);
+
+        write_frame(
+            &mut client,
+            &json!({"cmd": "start", "devices": "", "application": "llm"}),
+        )
+        .expect("start");
+        assert_eq!(read_json(&mut client)["ok"], true);
+
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "load",
+                "construction": "c-stream",
+                "devices": "",
+                "models": [{
+                    "store": dir.path().to_string_lossy(),
+                    "snapshot": header_ref.id(),
+                    "components": ["model"],
+                }],
+            }),
+        )
+        .expect("load");
+        let load_reply = read_json(&mut client);
+        assert_eq!(load_reply["ok"], true);
+        assert_eq!(load_reply["reused"], false);
+
+        // 2. First Invoke: full streaming completion + canonical result verification.
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "prepare_request",
+                "request_id": "req-full",
+                "construction": "c-stream",
+                "entrypoint": "generate",
+                "payload": {"prompt": "Hello", "max_tokens": 4, "temperature": 0.0}
+            }),
+        )
+        .expect("prepare full");
+        assert_eq!(read_json(&mut client)["ok"], true);
+
+        let spool1 = dir.path().join("spool-1");
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "invoke",
+                "request_id": "req-full",
+                "construction": "c-stream",
+                "entrypoint": "generate",
+                "spool": spool1,
+            }),
+        )
+        .expect("invoke full");
+
+        let mut deltas1 = Vec::new();
+        let reply1 = loop {
+            let val = read_json(&mut client);
+            if val.get("event").and_then(Value::as_str) == Some("progress") {
+                let frame: Frame = serde_json::from_value(val).expect("decode progress");
+                assert_eq!(frame.event, Some(Event::Progress));
+                assert_eq!(frame.kind, Kind::Text);
+                assert_eq!(frame.request_id, "req-full");
+                deltas1.push(frame.text.expect("text").delta);
+            } else {
+                break val;
+            }
+        };
+        assert_eq!(deltas1, vec!["t0 ", "t1 ", "t2 ", "t3 "]);
+        assert_eq!(reply1["ok"], true);
+        assert_eq!(reply1["quiescent"], true);
+        assert_eq!(reply1["outcome"]["terminal"], "succeeded");
+        let canon1: Value = serde_json::from_slice(
+            &fs::read(spool1.join(RESULT_DOCUMENT)).expect("read canonical 1"),
+        )
+        .expect("json");
+        assert_eq!(canon1["text"], "t0 t1 t2 t3 ");
+        assert_eq!(canon1["finish_reason"], "length");
+
+        // 3. Second Invoke: interrupt mid-stream with concurrent Cancel after 3 deltas!
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "prepare_request",
+                "request_id": "req-cancel",
+                "construction": "c-stream",
+                "entrypoint": "generate",
+                "payload": {"prompt": "Count forever", "max_tokens": 200, "temperature": 0.0}
+            }),
+        )
+        .expect("prepare cancel");
+        assert_eq!(read_json(&mut client)["ok"], true);
+
+        let spool2 = dir.path().join("spool-2");
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "invoke",
+                "request_id": "req-cancel",
+                "construction": "c-stream",
+                "entrypoint": "generate",
+                "spool": spool2,
+            }),
+        )
+        .expect("invoke cancel");
+
+        let mut deltas2 = Vec::new();
+        let mut cancel_sent = false;
+        let reply2 = loop {
+            let val = read_json(&mut client);
+            if val.get("event").and_then(Value::as_str) == Some("progress") {
+                let frame: Frame = serde_json::from_value(val).expect("decode progress");
+                deltas2.push(frame.text.expect("text").delta);
+                if deltas2.len() == 3 && !cancel_sent {
+                    write_frame(
+                        &mut client,
+                        &json!({"cmd": "cancel", "request_id": "req-cancel"}),
+                    )
+                    .expect("send mid-stream cancel");
+                    cancel_sent = true;
+                }
+            } else {
+                break val;
+            }
+        };
+        assert!(cancel_sent, "must have sent cancel mid-stream");
+        assert!(
+            deltas2.len() >= 3 && deltas2.len() < 20,
+            "cancel must interrupt generation well before 200 tokens, got {}",
+            deltas2.len()
+        );
+        assert_eq!(reply2["ok"], true);
+        assert_eq!(reply2["quiescent"], true);
+        assert_eq!(reply2["outcome"]["terminal"], "canceled");
+        let canon2: Value = serde_json::from_slice(
+            &fs::read(spool2.join(RESULT_DOCUMENT)).expect("read canonical 2"),
+        )
+        .expect("json");
+        assert_eq!(canon2["finish_reason"], "cancelled");
+        assert_eq!(canon2["text"], deltas2.concat());
+
+        // 4. Third Invoke after cancel succeeds cleanly (no stale cancel state).
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "prepare_request",
+                "request_id": "req-after",
+                "construction": "c-stream",
+                "entrypoint": "generate",
+                "payload": {"prompt": "Again", "max_tokens": 2, "temperature": 0.0}
+            }),
+        )
+        .expect("prepare after");
+        assert_eq!(read_json(&mut client)["ok"], true);
+
+        let spool3 = dir.path().join("spool-3");
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "invoke",
+                "request_id": "req-after",
+                "construction": "c-stream",
+                "entrypoint": "generate",
+                "spool": spool3,
+            }),
+        )
+        .expect("invoke after");
+        let reply3 = loop {
+            let val = read_json(&mut client);
+            if val.get("event").is_none() {
+                break val;
+            }
+        };
+        assert_eq!(reply3["ok"], true);
+        assert_eq!(reply3["outcome"]["terminal"], "succeeded");
+
+        // 5. Release -> Map refuses + Hello reports 0 active allocations -> EOF clean exit.
+        write_frame(
+            &mut client,
+            &json!({"cmd": "release", "constructions": ["c-stream"]}),
+        )
+        .expect("release");
+        write_frame(
+            &mut client,
+            &json!({"cmd": "map", "construction": "c-stream", "level": "gpu"}),
+        )
+        .expect("map");
+        let map_reply = read_json(&mut client);
+        assert_eq!(map_reply["ok"], false);
+        assert_eq!(map_reply["code"], "construction_not_loaded");
+
+        write_frame(&mut client, &json!({"cmd": "hello"})).expect("hello after release");
+        let hello_after = read_json(&mut client);
+        assert_eq!(hello_after["ok"], true);
+        assert_eq!(hello_after["memory"]["allocator"]["active_allocations"], 0);
+        assert_eq!(hello_after["memory"]["allocator"]["live_bytes"], 0);
+
+        drop(client);
+        server_thread.join().expect("server exited cleanly");
+    }
+
+    #[test]
+    fn cross_platform_ipc_connect_and_listen_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = dir.path().join("llm-connect.ipc");
+        let listener = LocalListener::bind(&endpoint).expect("bind LocalListener");
+        let ep_clone = endpoint.clone();
+        let root = dir.path().to_path_buf();
+
+        let worker = std::thread::spawn(move || {
+            let mut server = ExecutorServer::with_default_allocator(root);
+            server.serve_connect(&ep_clone).expect("serve_connect");
+            server.shutdown().expect("shutdown");
+        });
+
+        let own = Exact::open(&Birth::own().unwrap()).unwrap().unwrap();
+        let mut peer = listener.accept_unless(&own).unwrap().unwrap();
+        write_frame(&mut peer, &json!({"cmd": "hello"})).expect("hello");
+        let hello: Frame =
+            serde_json::from_slice(&read_frame(&mut peer).unwrap().unwrap()).unwrap();
+        assert!(hello.ok);
+        assert_eq!(hello.reply, "hello");
+        assert_eq!(hello.hello.pid, std::process::id());
+        let _ = peer.shutdown(std::net::Shutdown::Both);
+        drop(peer);
+        worker.join().expect("connect worker exited cleanly");
+    }
+
+    #[cfg(not(feature = "llama"))]
+    #[test]
+    fn cross_platform_ipc_encode_hidden_states_and_multimodal_generate() {
+        use tensorfs::format::decode::ggml::Type as GgmlType;
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Encoding, Header, Part, Tensor,
+        };
+
+        use crate::engine::{GenerationStats, HiddenStateCaptureState, HiddenStateStats};
+        use crate::vision::{DEFAULT_MEDIA_MARKER, TOKEN_TAG_TEXT, TOKEN_TAG_VISION};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+        let chunk = vec![0x3Cu8; 4096];
+        let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
+
+        let q8_0 = GgmlType::by_name("q8_0").expect("q8_0");
+        let mut gguf_kv = serde_json::Map::new();
+        gguf_kv.insert(
+            "general.architecture".into(),
+            json!({"type": "STRING", "value": "qwen3vl"}),
+        );
+        let mut config = Config::new();
+        config.insert("gguf".into(), Value::Object(gguf_kv));
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config,
+                tensors: vec![Tensor {
+                    key: "blk.0.attn_q.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![1, 32],
+                    body: Body::Encoded {
+                        encoding: Encoding {
+                            scheme: "ggml.q8_0".into(),
+                            params: BTreeMap::from([("block_size".into(), q8_0.block.into())]),
+                        },
+                        parts: vec![Part {
+                            role: "blocks".into(),
+                            dtype: Dtype::U8,
+                            shape: vec![1, 1, 34],
+                            chunk: 0,
+                            offset: 0,
+                            length: 34,
+                        }],
+                    },
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .expect("header");
+        let header_ref = store
+            .put_bytes(&header.to_cbor().expect("cbor"))
+            .expect("put header");
+
+        let (mut client, server_stream) = platform::ipc::pair().expect("ipc pair");
+        let root = dir.path().to_path_buf();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = ExecutorServer::with_default_allocator(root);
+            server.test_hidden_state_hook = Some(Box::new(|hs_req, _cancel| {
+                let mut cap = HiddenStateCaptureState::new(&hs_req.spec.targets)?;
+                let mut tags = vec![TOKEN_TAG_TEXT, TOKEN_TAG_TEXT];
+                if let Some(mm) = &hs_req.multimodal {
+                    let (mm_prompt, bitmaps, plan) =
+                        mm.build_prompt_and_bitmaps(&hs_req.prompt, DEFAULT_MEDIA_MARKER)?;
+                    assert!(!mm_prompt.is_empty());
+                    if let Some(p) = plan {
+                        assert_eq!(bitmaps.len(), p.media_bitmap_count);
+                        tags = vec![TOKEN_TAG_TEXT, TOKEN_TAG_VISION, TOKEN_TAG_VISION, TOKEN_TAG_TEXT];
+                    }
+                }
+                let seq_len = tags.len();
+                let hidden_dim = 4usize;
+                for name in cap.target_names().to_vec() {
+                    let vals: Vec<f32> = (0..seq_len * hidden_dim).map(|i| i as f32 * 0.5).collect();
+                    cap.record_f32_rows(&name, hidden_dim, seq_len, &vals)?;
+                }
+                cap.assemble(
+                    hs_req.spec.dtype,
+                    hs_req.spec.concat_layers,
+                    tags,
+                    HiddenStateStats {
+                        encode_ms: 2.5,
+                        ..HiddenStateStats::default()
+                    },
+                )
+            }));
+            server.test_invoke_hook = Some(Box::new(|gen_req, _cancel, on_delta| {
+                let mm = gen_req
+                    .multimodal
+                    .as_ref()
+                    .expect("multimodal payload attached");
+                let (mm_prompt, bitmaps, _plan) =
+                    mm.build_prompt_and_bitmaps(&gen_req.prompt, DEFAULT_MEDIA_MARKER)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+                let reply = format!("seen {} frame(s): {}", bitmaps.len(), mm_prompt);
+                on_delta(&reply)?;
+                Ok(GenerationOutput {
+                    text: reply,
+                    tokens: vec![1, 2, 3],
+                    stats: GenerationStats {
+                        prompt_tokens: 10,
+                        generated_tokens: 3,
+                        decode_steps: 2,
+                        ttft_ms: 1.0,
+                        prefill_ms: 1.0,
+                        decode_ms: 1.0,
+                        total_ms: 2.0,
+                        prompt_tok_per_s: 10000.0,
+                        decode_tok_per_s: 2000.0,
+                        finish_reason: "stop".into(),
+                        memory_breakdown: None,
+                    },
+                })
+            }));
+            server.serve_ipc(server_stream).expect("serve_ipc");
+            server.shutdown().expect("shutdown");
+        });
+
+        let read_json = |s: &mut LocalStream| -> Value {
+            let raw = read_frame(s).expect("read frame").expect("non-eof frame");
+            serde_json::from_slice(&raw).expect("valid json")
+        };
+
+        // 1. Hello reports `cozy-llama/<version>`.
+        write_frame(&mut client, &json!({"cmd": "hello"})).expect("hello");
+        let hello = read_json(&mut client);
+        assert_eq!(hello["ok"], true);
+        assert!(
+            hello["runtime_version"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("cozy-llama/")),
+            "expected cozy-llama runtime_version, got {}",
+            hello["runtime_version"]
+        );
+
+        // 2. Start + Load
+        write_frame(
+            &mut client,
+            &json!({"cmd": "start", "devices": "", "application": "llm"}),
+        )
+        .expect("start");
+        assert_eq!(read_json(&mut client)["ok"], true);
+
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "load",
+                "construction": "c-qwen3vl",
+                "devices": "",
+                "models": [{
+                    "store": dir.path().to_string_lossy(),
+                    "snapshot": header_ref.id(),
+                    "components": ["model"],
+                }],
+            }),
+        )
+        .expect("load");
+        assert_eq!(read_json(&mut client)["ok"], true);
+
+        // 3. `encode_hidden_states` with Qwen3-VL fl2va keyframe + `layer_idx: 50` (BF16 safetensors).
+        let img_b64 = base64::engine::general_purpose::STANDARD.encode(vec![128u8; 2 * 2 * 3]);
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "prepare_request",
+                "request_id": "req-hs-50",
+                "construction": "c-qwen3vl",
+                "entrypoint": "encode_hidden_states",
+                "payload": {
+                    "mode": "encode_hidden_states",
+                    "prompt": "A ship sails into fog.",
+                    "layer_idx": 50,
+                    "dtype": "bf16",
+                    "format": "safetensors",
+                    "qwen3vl_mode": "fl2va",
+                    "images": [{"width": 2, "height": 2, "rgb_base64": img_b64}]
+                }
+            }),
+        )
+        .expect("prepare hs");
+        let prep_hs = read_json(&mut client);
+        assert_eq!(prep_hs["ok"], true);
+        assert_eq!(prep_hs["features"]["mode"], "encode_hidden_states");
+        assert_eq!(prep_hs["features"]["layers"], json!(["l_out-50"]));
+
+        let spool_hs = dir.path().join("spool-hs-50");
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "invoke",
+                "request_id": "req-hs-50",
+                "construction": "c-qwen3vl",
+                "entrypoint": "encode_hidden_states",
+                "spool": spool_hs,
+                "max_output_bytes": 1024 * 1024,
+            }),
+        )
+        .expect("invoke hs");
+        let reply_hs = read_json(&mut client);
+        assert_eq!(reply_hs["ok"], true);
+        assert_eq!(reply_hs["outcome"]["terminal"], "succeeded");
+        let frame_hs: Frame = serde_json::from_value(reply_hs.clone()).expect("decode Frame");
+        assert_eq!(frame_hs.max_output_bytes, Some(1024 * 1024));
+        assert_eq!(frame_hs.outputs.len(), 1);
+        assert_eq!(frame_hs.outputs[0].output_id, "hidden_states");
+        assert_eq!(frame_hs.outputs[0].kind, "tensor");
+        assert_eq!(frame_hs.outputs[0].media_type, "application/x-safetensors");
+        assert_eq!(
+            frame_hs.outputs[0].asset_ref,
+            "attempt:req-hs-50/tensor/hidden_states.safetensors"
+        );
+
+        let canon_hs: Value = serde_json::from_slice(
+            &fs::read(spool_hs.join(RESULT_DOCUMENT)).expect("read hs canonical"),
+        )
+        .expect("json");
+        assert_eq!(canon_hs["mode"], "encode_hidden_states");
+        assert_eq!(canon_hs["shape"], json!([4, 4]));
+        assert_eq!(canon_hs["dtype"], "bf16");
+        assert_eq!(canon_hs["captured_layers"], json!(["l_out-50"]));
+        assert_eq!(canon_hs["token_tags"], json!([1, 0, 0, 1]));
+        assert_eq!(
+            canon_hs["artifact"]["asset_ref"],
+            "attempt:req-hs-50/tensor/hidden_states.safetensors"
+        );
+        let artifact_name = canon_hs["artifact"]["filename"].as_str().expect("filename");
+        assert_eq!(artifact_name, "tensor-hidden_states.safetensors");
+        let artifact_meta = fs::metadata(spool_hs.join(artifact_name)).expect("artifact exists");
+        assert_eq!(frame_hs.outputs[0].size_bytes, Some(artifact_meta.len()));
+
+        // 3b. Enforce `max_output_bytes`: tiny cap must fail cleanly without writing artifact.
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "prepare_request",
+                "request_id": "req-hs-cap",
+                "construction": "c-qwen3vl",
+                "entrypoint": "encode_hidden_states",
+                "payload": {
+                    "mode": "encode_hidden_states",
+                    "prompt": "Tiny cap test",
+                    "layer_idx": 50,
+                    "dtype": "bf16",
+                }
+            }),
+        )
+        .expect("prepare cap");
+        assert_eq!(read_json(&mut client)["ok"], true);
+        let spool_cap = dir.path().join("spool-hs-cap");
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "invoke",
+                "request_id": "req-hs-cap",
+                "construction": "c-qwen3vl",
+                "entrypoint": "encode_hidden_states",
+                "spool": spool_cap,
+                "max_output_bytes": 4,
+            }),
+        )
+        .expect("invoke cap");
+        let reply_cap = read_json(&mut client);
+        assert_eq!(reply_cap["ok"], false);
+        assert_eq!(reply_cap["outcome"]["code"], "output_too_large");
+        assert!(!spool_cap.join("tensor-hidden_states.safetensors").exists());
+
+        // 3c. PrepareRequest must refuse untrusted `mmproj_path` in request payloads.
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "prepare_request",
+                "request_id": "req-mmproj-reject",
+                "construction": "c-qwen3vl",
+                "entrypoint": "encode_hidden_states",
+                "payload": {
+                    "mode": "encode_hidden_states",
+                    "prompt": "Try loading arbitrary file",
+                    "mmproj_path": "/etc/passwd"
+                }
+            }),
+        )
+        .expect("prepare mmproj reject");
+        let prep_reject = read_json(&mut client);
+        assert_eq!(prep_reject["ok"], false);
+        assert_eq!(prep_reject["code"], "invalid_request");
+
+        // 4. Multimodal `generate` (`caption` over image + 2 video frames).
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "prepare_request",
+                "request_id": "req-mm-gen",
+                "construction": "c-qwen3vl",
+                "entrypoint": "caption",
+                "payload": {
+                    "mode": "generate",
+                    "prompt": "Describe what happens.",
+                    "max_tokens": 32,
+                    "images": [{"width": 2, "height": 2, "rgb_base64": img_b64}],
+                    "videos": [{
+                        "frames": [
+                            {"width": 2, "height": 2, "rgb_base64": img_b64},
+                            {"width": 2, "height": 2, "rgb_base64": img_b64}
+                        ],
+                        "sample_fps": 2.0
+                    }]
+                }
+            }),
+        )
+        .expect("prepare mm gen");
+        let prep_mm = read_json(&mut client);
+        assert_eq!(prep_mm["ok"], true);
+        assert_eq!(prep_mm["features"]["visual_inputs"], 3);
+
+        let spool_mm = dir.path().join("spool-mm-gen");
+        write_frame(
+            &mut client,
+            &json!({
+                "cmd": "invoke",
+                "request_id": "req-mm-gen",
+                "construction": "c-qwen3vl",
+                "entrypoint": "caption",
+                "spool": spool_mm,
+            }),
+        )
+        .expect("invoke mm gen");
+        let mut mm_deltas = Vec::new();
+        let reply_mm = loop {
+            let val = read_json(&mut client);
+            if val.get("event").and_then(Value::as_str) == Some("progress") {
+                mm_deltas.push(val["text"]["delta"].as_str().unwrap().to_owned());
+            } else {
+                break val;
+            }
+        };
+        assert_eq!(reply_mm["ok"], true);
+        assert_eq!(reply_mm["outcome"]["terminal"], "succeeded");
+        let combined = mm_deltas.concat();
+        assert!(combined.contains("seen 3 frame(s)"), "{combined}");
+
+        drop(client);
+        server_thread.join().expect("server exited cleanly");
+    }
+
+    #[test]
+    fn prepare_request_parses_presence_penalty_top_k_max_layer_padding_drop_idx_and_gemma4() {
+        // 1. GenerationRequest with presence_penalty=1.5 + top_k=20 (Qwen-Image-2 PE-T2I / Klein upsampler).
+        let gen_req = GenerationRequest::from_payload(&json!({
+            "prompt": "Rewrite this prompt.",
+            "max_tokens": 512,
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "top_k": 20,
+            "presence_penalty": 1.5,
+            "seed": 7,
+        }))
+        .expect("parse gen req");
+        assert_eq!(gen_req.top_k, Some(20));
+        assert_eq!(gen_req.presence_penalty, Some(1.5));
+
+        // Reject invalid top_k and non-numeric presence_penalty.
+        assert!(GenerationRequest::from_payload(&json!({
+            "prompt": "hi",
+            "top_k": -1,
+        }))
+        .is_err());
+        assert!(GenerationRequest::from_payload(&json!({
+            "prompt": "hi",
+            "presence_penalty": "high",
+        }))
+        .is_err());
+
+        // 2. HiddenStateRequest for flux.3-klein (pad_multiple=80, max_length=4096, pad_position_id=1, max_layer=32).
+        let klein_hs = HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "a red fox",
+            "layers": [3, 7, 11, 15, 19, 23, 27, 31],
+            "max_layer": 32,
+            "pad_multiple": 80,
+            "max_length": 4096,
+            "pad_position_id": 1,
+        }))
+        .expect("parse klein hs");
+        assert_eq!(klein_hs.spec.max_layer, Some(32));
+        assert_eq!(klein_hs.spec.right_pad, Some(RightPadConfig::flux3_klein()));
+
+        // Reject layer >= max_layer and mutually exclusive pad_multiple + position_ids.
+        assert!(HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "hi",
+            "layers": [32],
+            "max_layer": 32,
+        }))
+        .is_err());
+        assert!(HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "hi",
+            "pad_multiple": 80,
+            "position_ids": [0, 1],
+        }))
+        .is_err());
+
+        // 3. HiddenStateRequest for Qwen-Image-2 (`drop_idx` + `return_image_pad_mask`).
+        let qi2_hs = HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "Describe the image.",
+            "layer_idx": 35,
+            "drop_idx": 34,
+            "return_image_pad_mask": true,
+        }))
+        .expect("parse qi2 hs");
+        assert_eq!(qi2_hs.spec.drop_idx, 34);
+        assert!(qi2_hs.spec.return_image_pad_mask);
+
+        // 4. HiddenStateRequest for Gemma 4 12B (`gemma4_all_layers=48` + `gemma_ltx2_normalized`).
+        let g4_hs = HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "A serene mountain lake at dawn.",
+            "gemma4_all_layers": 48,
+            "packing": "gemma_ltx2_normalized",
+            "scale_factor": 8.0,
+            "eps": 1e-6,
+        }))
+        .expect("parse gemma4 hs");
+        assert_eq!(g4_hs.spec.targets.len(), 49);
+        assert_eq!(g4_hs.spec.targets[0], HiddenStateTarget::InputEmbeddings);
+        assert_eq!(g4_hs.spec.targets[48], HiddenStateTarget::LayerOut(47));
+
+        // 5. HiddenStateRequest for p-h3-image (`layers=[12,18,24,30]` + `include_final_norm=true`).
+        let ph3_hs = HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "emerald lantern",
+            "layers": [12, 18, 24, 30],
+            "hf_hidden_state_index": false,
+            "include_final_norm": true,
+            "concat_layers": true,
+        }))
+        .expect("parse p-h3-image hs");
+        assert_eq!(
+            ph3_hs.spec.targets,
+            vec![
+                HiddenStateTarget::LayerOut(12),
+                HiddenStateTarget::LayerOut(18),
+                HiddenStateTarget::LayerOut(24),
+                HiddenStateTarget::LayerOut(30),
+                HiddenStateTarget::FinalNorm,
+            ]
+        );
+        assert_eq!(
+            ph3_hs
+                .spec
+                .targets
+                .iter()
+                .map(|t| t.tensor_name())
+                .collect::<Vec<_>>(),
+            vec!["l_out-12", "l_out-18", "l_out-24", "l_out-30", "result_norm"]
+        );
+        // Empty layers + include_final_norm=true must not duplicate FinalNorm.
+        let final_only = HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "hello",
+            "layers": [],
+            "include_final_norm": true,
+        }))
+        .expect("parse final-only hs");
+        assert_eq!(final_only.spec.targets, vec![HiddenStateTarget::FinalNorm]);
+        assert_eq!(
+            g4_hs.spec.packing,
+            HiddenStatePacking::GemmaLtx2Normalized {
+                scale_factor: 8.0,
+                eps: 1e-6,
+            }
+        );
+
+        // Reject absurdly large `gemma4_all_layers` (DoS cap before allocation) and `0`.
+        assert!(HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "hi",
+            "gemma4_all_layers": 0,
+        }))
+        .is_err());
+        assert!(HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "hi",
+            "gemma4_all_layers": 1_000_000_000u64,
+        }))
+        .is_err());
+
+        // 5. Security invariant: untrusted `mmproj_path` in invoke payload stays refused.
+        assert!(HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "hi",
+            "mmproj_path": "/etc/passwd",
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn on_load_auto_synthesizes_and_caches_mmproj_for_qwen3vl_checkpoint() {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Tensor};
+
+        let store_dir = tempfile::tempdir().expect("store dir");
+        let root_dir = tempfile::tempdir().expect("root dir");
+        let store = Store::open(store_dir.path()).expect("open store");
+
+        let mut buf = Vec::new();
+        let mut tensors = Vec::new();
+        let mut push_f32 = |key: &str, shape: Vec<u64>, vals: &[f32]| {
+            let aligned = buf.len().next_multiple_of(4096);
+            buf.resize(aligned, 0);
+            let offset = buf.len() as u64;
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            tensors.push(Tensor {
+                key: key.to_owned(),
+                dtype: Dtype::F32,
+                shape,
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset,
+                    length: (vals.len() * 4) as u64,
+                }),
+            });
+        };
+
+        // Text + vision tensors (including 5D patch_embed.proj.weight).
+        push_f32("model.language_model.embed_tokens.weight", vec![8, 6], &[0.1; 48]);
+        push_f32("model.visual.patch_embed.proj.weight", vec![4, 3, 2, 2, 2], &[0.5; 96]);
+        push_f32("model.visual.patch_embed.proj.bias", vec![4], &[0.0; 4]);
+        push_f32("model.visual.pos_embed.weight", vec![16, 4], &[0.25; 64]);
+        push_f32("model.visual.merger.norm.weight", vec![4], &[1.0; 4]);
+        push_f32("model.visual.merger.norm.bias", vec![4], &[0.0; 4]);
+        push_f32("model.visual.merger.linear_fc1.weight", vec![16, 16], &[0.25; 256]);
+        push_f32("model.visual.merger.linear_fc1.bias", vec![16], &[0.0; 16]);
+        push_f32("model.visual.merger.linear_fc2.weight", vec![6, 16], &[0.25; 96]);
+        push_f32("model.visual.merger.linear_fc2.bias", vec![6], &[0.0; 6]);
+
+        let chunk_ref = store.put_bytes(&buf).expect("put chunk");
+        let mut gguf_kv = serde_json::Map::new();
+        gguf_kv.insert(
+            "general.architecture".into(),
+            json!({"type": "STRING", "value": "qwen3vl"}),
+        );
+        let mut config = Config::new();
+        config.insert("gguf".into(), Value::Object(gguf_kv));
+        config.insert(
+            "architectures".into(),
+            json!(["Qwen3VLForConditionalGeneration"]),
+        );
+        config.insert(
+            "vision_config".into(),
+            json!({
+                "depth": 1,
+                "hidden_size": 4,
+                "intermediate_size": 8,
+                "num_heads": 2,
+                "out_hidden_size": 6,
+                "patch_size": 2,
+                "spatial_merge_size": 2,
+                "num_position_embeddings": 16,
+            }),
+        );
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "text_encoder".into(),
+                class: ClassRef::new("cozy", "0", "ggml"),
+                config,
+                tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .expect("header");
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+
+        let mut server = ExecutorServer::with_default_allocator(root_dir.path().to_path_buf());
+        let mut sink = Vec::new();
+
+        let load_cmd = Command::decode(
+            &serde_json::to_vec(&json!({
+                "cmd": "load",
+                "construction": "c-auto-mmproj",
+                "models": [{
+                    "name": "text_encoder",
+                    "store": store_dir.path().to_string_lossy(),
+                    "snapshot": format!("sha256:{}", header_ref.sha256),
+                    "components": ["text_encoder"],
+                }],
+            }))
+            .unwrap(),
+        )
+        .expect("decode load");
+
+        let reply = server
+            .handle(load_cmd, &mut sink)
+            .expect("handle load")
+            .expect("load reply");
+        assert_eq!(reply["ok"], true, "load reply: {reply}");
+
+        let loaded = server
+            .constructions
+            .get("c-auto-mmproj")
+            .expect("loaded construction");
+        let mmproj_path = loaded
+            .mmproj_path
+            .as_ref()
+            .expect("auto-synthesized mmproj path");
+        assert!(
+            mmproj_path.starts_with(
+                root_dir
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .join(crate::mmproj::MMPROJ_CACHE_DIR)
+            ),
+            "mmproj must live under trusted <root>/mmproj-cache/, got {}",
+            mmproj_path.display()
+        );
+        assert!(mmproj_path.is_file());
+        assert_eq!(&fs::read(mmproj_path).unwrap()[0..4], b"GGUF");
+        // EngineConfig template must remain unmutated so subsequent text-only models stay clean.
+        assert!(server.engine_config.mmproj_path.is_none());
+    }
+}

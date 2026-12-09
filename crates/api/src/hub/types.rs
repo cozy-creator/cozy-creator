@@ -591,9 +591,14 @@ pub struct PackageRelease {
     /// What its wheel requires (`Requires-Dist`): the Runtime it runs on among them.
     #[serde(default)]
     pub requirements: Vec<String>,
-    /// Its publisher's benchmarks (cl-1024); absent from a Hub before them.
+    /// Its publisher's benchmarks (cl-1024) that a cozy before cl-1279 reads right: unbudgeted GPU rows, one lane a card and request;
+    /// absent from a Hub before them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub benchmarks: Option<Vec<PackageBenchmark>>,
+    /// Every one of them, each field whole: budgeted, every lane, CPU rows, memory (th-421). Absent from a Hub before them, where
+    /// `benchmarks` is all there is. The Hub derives both from the one list a publication declares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benchmark_rows: Option<Vec<PackageBenchmark>>,
 }
 
 /// One of a release's benchmarks (cl-1024), as the Hub serves it and a publication declares it.
@@ -756,10 +761,6 @@ pub struct RentalRequest {
     pub fallbacks: Vec<RentalFallback>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    /// Retained only when replaying a rental request recorded by an older client.
-    #[doc(hidden)]
-    #[serde(rename = "image", skip_serializing_if = "Option::is_none")]
-    pub legacy_image: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accelerator_count: Option<i64>,
     /// SHA-256 of the media token, 64 lowercase hex.
@@ -774,6 +775,9 @@ pub struct RentalRequest {
     /// The price an hour agreed to: an order dearer than it rents nothing, and the refusal says the new price.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_usd_micros_per_hour: Option<i64>,
+    /// Optional worker container image override (e.g. `"strassen-cu132-linux-x86"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 /// The SSH key a development rental lets root log in with.
@@ -784,7 +788,7 @@ pub struct RentalDevelopment {
 }
 
 /// A product a rental may be bought as instead, at its GPU count (absent: one).
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RentalFallback {
     pub sku: String,
@@ -980,8 +984,9 @@ pub struct ReportedModel {
 pub struct ReportedSoftware {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub cozy: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub tensord: String,
+    /// External TensorHub `/v1/reports` JSON key (kept on the wire until Hub renames `ReportedSoftware`).
+    #[serde(rename = "tensord", skip_serializing_if = "String::is_empty")]
+    pub engine: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub runtime: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -1140,5 +1145,27 @@ mod model_representation_tests {
     fn conflicting_new_and_old_checkpoint_fields_are_not_silently_combined() {
         let value = serde_json::json!({"model": {"org": "author", "name": "adapter"}, "checkpoints": [], "commits": []});
         assert!(serde_json::from_value::<ModelCard>(value).is_err());
+    }
+
+    #[test]
+    fn rental_request_image_serde_is_wire_backward_compatible() {
+        let base = RentalRequest {
+            name: "rent-00112233".into(),
+            sku: "rtx-5090".into(),
+            ..Default::default()
+        };
+        let wire_none = serde_json::to_value(&base).unwrap();
+        assert!(wire_none.get("image").is_none());
+        let parsed_none: RentalRequest = serde_json::from_value(wire_none).unwrap();
+        assert_eq!(parsed_none.image, None);
+
+        let with_image = RentalRequest {
+            image: Some("strassen-cu132-linux-x86".into()),
+            ..base
+        };
+        let wire_some = serde_json::to_value(&with_image).unwrap();
+        assert_eq!(wire_some["image"], "strassen-cu132-linux-x86");
+        let parsed_some: RentalRequest = serde_json::from_value(wire_some).unwrap();
+        assert_eq!(parsed_some.image.as_deref(), Some("strassen-cu132-linux-x86"));
     }
 }

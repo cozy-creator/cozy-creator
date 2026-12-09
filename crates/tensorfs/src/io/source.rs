@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Relaxed}};
 use std::sync::{Arc, Mutex};
 
 pub use super::{ItemSource, ObjectRange};
-use super::{Copy, Dst, Issued, ReadControl, ReadOpts, ReadStats, Src};
+use super::{Copy, Dst, FillDestination, Issued, ReadControl, ReadOpts, ReadStats, Src};
 use crate::failure::{Failure, Kind};
 use crate::format::ObjectRef;
 
@@ -201,16 +201,15 @@ impl Source {
         issued: Option<Issued>,
     ) -> Result<ReadStats> {
         // SAFETY: identical source/destination contract; ordinary reads are not canceled.
-        unsafe { self.read_controlled(placements, threads, mode, tally, issued, None) }
+        unsafe { self.read_placements_with(placements, threads, mode, tally, issued, None, None, None) }
     }
 
-    /// The same bounded device read with cooperative cancellation between staged pieces.
+    /// The same bounded read with cooperative cancellation between pieces.
     /// Already submitted copies are joined before an ordinary cancellation is returned.
     ///
     /// # Safety
-    /// The destination and owner requirements are exactly `read_placements`'s. On an error,
-    /// retain device destinations until `io::drain` proves completion; never infer it from
-    /// cancellation alone. Host destinations are read on TensorFS threads and stop between pieces.
+    /// The destination and owner requirements are exactly `read_placements`'s.
+    /// Host destinations are read on TensorFS threads and stop between pieces.
     pub unsafe fn read_placements_cancelable(
         &self,
         placements: &[Placement],
@@ -220,7 +219,7 @@ impl Source {
         cancel: &ReadControl,
     ) -> Result<ReadStats> {
         // SAFETY: identical checked read contract, with no issue observer.
-        unsafe { self.read_placements_cancelable_observed(placements, threads, mode, tally, cancel, None) }
+        unsafe { self.read_placements_with(placements, threads, mode, tally, None, Some(cancel), None, None) }
     }
 
     /// The same checked cancelable read, with an optional issue-time observer.
@@ -239,7 +238,28 @@ impl Source {
         issued: Option<Issued>,
     ) -> Result<ReadStats> {
         // SAFETY: the caller retains the same sources and destinations through checked completion.
-        unsafe { self.read_controlled(placements, threads, mode, tally, issued, Some(cancel)) }
+        unsafe { self.read_placements_with(placements, threads, mode, tally, issued, Some(cancel), None, None) }
+    }
+
+    /// Transfer placements with an injected `cache_budget` and optional [`FillDestination`] backend
+    /// (such as `tensorfs_cuda::CudaFill` for GPU destinations).
+    ///
+    /// # Safety
+    /// Exactly the source/destination contract of [`Source::read_placements`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn read_placements_with(
+        &self,
+        placements: &[Placement],
+        threads: usize,
+        mode: Mode,
+        tally: &IoTally,
+        issued: Option<Issued>,
+        cancel: Option<&ReadControl>,
+        cache_budget: Option<u64>,
+        destination: Option<&dyn FillDestination>,
+    ) -> Result<ReadStats> {
+        // SAFETY: the caller retains the same sources and destinations through checked completion.
+        unsafe { self.read_controlled(placements, threads, mode, tally, issued, cancel, cache_budget, destination) }
     }
 
     fn plan_placements(&self, placements: &[Placement<'_>]) -> Result<ReadPlan> {
@@ -347,6 +367,7 @@ impl Source {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn read_controlled(
         &self,
         placements: &[Placement],
@@ -355,6 +376,8 @@ impl Source {
         tally: &IoTally,
         issued: Option<Issued>,
         cancel: Option<&ReadControl>,
+        cache_budget: Option<u64>,
+        destination: Option<&dyn FillDestination>,
     ) -> Result<ReadStats> {
         let plan = self.plan_placements(placements)?;
         let copies = plan.copies.iter().map(OwnedCopy::borrowed).collect();
@@ -380,15 +403,20 @@ impl Source {
         let opts = ReadOpts {
             threads,
             direct: self.direct_io && mode == Mode::Cache,
+            cache_budget,
             ..ReadOpts::default()
         };
         // SAFETY: item ranges and destination bounds checked above; caller supplies exclusivity.
-        let mut stats = match cancel {
-            // SAFETY: the same checked items and destinations stay owned for both engine calls.
-            Some(cancel) => unsafe { super::read_staged_cancelable(&copies, &opts, cancel, issued.map(|_| &run_issued as Issued)) }?,
-            // SAFETY: as above; ordinary reads keep their existing issue observer.
-            None => unsafe { super::read_staged(&copies, &opts, issued.map(|_| &run_issued as Issued)) }?,
-        };
+        let mut stats = unsafe {
+            super::read_with(
+                &copies,
+                &opts,
+                true,
+                issued.map(|_| &run_issued as Issued),
+                cancel,
+                destination,
+            )
+        }?;
         stats.bytes = plan.bytes;
         tally.direct_bytes.fetch_add(stats.direct, Relaxed);
         tally.inline_bytes.fetch_add(plan.inline, Relaxed);

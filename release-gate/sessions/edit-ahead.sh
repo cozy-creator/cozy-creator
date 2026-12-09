@@ -1,7 +1,7 @@
 # edit-ahead (cl-1123; Paul, 11-17: "I just attached qwen image 2.1, to an image, and typed up a prompt, but it didn't pre-fetch the
 # iTi prompt-enhancer until I pushed render"): a picture box, approved as an import is, with Qwen Image 2.1 put on it and an edit
 # typed, is a draft its machine gets ready for; so is a text-to-image box. Qwen Image 2 from a packages checkout (a dev home, as Paul's
-# laptop is), every step through this runner's cozy and its Calcifer, on the session's TensorD; evidence is the machine's own log
+# laptop is), every step through this runner's cozy and its Calcifer, on the session's Engine; evidence is the machine's own log
 # and records.
 # 0. The rental has qwen-image-2 installed, as one that has run it has (Paul's hougetsu had): a cold one installs it before it can
 #    plan an item of it, which the first run says (44188035440: a cold runner's first guess took 9.1 s, the rental's install 10.2 s).
@@ -18,7 +18,7 @@
 #   ahead_min how long a box may take to be ready ahead (default 30; a red run's 3 ends sooner)
 . "$(dirname "$0")/lib.sh"
 fail() {
-  [ -z "${NAME:-}" ] || cozy machine logs "$NAME" --since 2h -n 0 > "$OUT/tensord-$NAME.log" 2>&1
+  [ -z "${NAME:-}" ] || cozy machine logs "$NAME" --since 2h -n 0 > "$OUT/engine-$NAME.log" 2>&1
   cozy machine logs local calcifer --lines 20000 > "$OUT/calcifer.log" 2>&1
   say "FAIL: $*"; RC=1; exit 1
 }
@@ -54,7 +54,7 @@ record() {
   n=$(run_page asset "$1" | jq -r '.versions[-1].runs[-1] // empty')
   [ -n "$n" ] && (cd "$RUN_PROJECT" && cozy --json --full run watch "$n" --once) > "$2" 2>&1
 }
-# ours: $NAME on the open RC's builds once, then on the session's TensorD (`V`), which carries the change (needs-ahead.sh).
+# ours: $NAME on the open RC's builds once, then on the session's Engine (`V`), which carries the change (needs-ahead.sh).
 version() { cozy --json machine show "$NAME" 2> /dev/null | jq -r '.status.version // empty'; }
 ours() {
   local tries=0 runs
@@ -63,11 +63,11 @@ ours() {
     step rc machine update "$NAME" -y || fail "$NAME didn't move to the open RC's builds"
   fi
   while runs=$(version); [ "$runs" != "$V" ]; do
-    [ "$tries" -lt 3 ] || fail "$NAME doesn't keep the session's TensorD $V: it runs ${runs:-nothing it says}"
-    step tensord machine update "$NAME" --tensord "$(command -v cozy)" -y || fail "$NAME refused the session's TensorD"
+    [ "$tries" -lt 3 ] || fail "$NAME doesn't keep the session's Engine $V: it runs ${runs:-nothing it says}"
+    step engine machine update "$NAME" --engine "$(command -v cozy)" -y || fail "$NAME refused the session's Engine"
     sleep 30; tries=$((tries + 1))
   done
-  say "$NAME runs the session's TensorD $V"
+  say "$NAME runs the session's Engine $V"
 }
 # page: a page shows this project, as the page's own fetch asks it (cl-985): its boxes are guessed while it does.
 page() {
@@ -84,10 +84,10 @@ page() {
   curl -fsS -X PUT "${headers[@]}" -H "Origin: http://$addr" -H 'Content-Type: application/json' -d "$(jq -nc --arg id "$id" '{projects: [$id]}')" \
     "http://$addr/v1/events/$stream" > "$OUT/show.json" 2>&1 || fail "the page couldn't show the project: $(tail -c 300 "$OUT/show.json")"
 }
-# planned <since ms> <rule>: from TensorD's log, when the first prepare item after <since> whose rules hold for <rule> was planned,
+# planned <since ms> <rule>: from Engine's log, when the first prepare item after <since> whose rules hold for <rule> was planned,
 # the rules it logged, and when the machine first fetched at a prepare item's order after it (Unix ms each; the pod's clock).
 planned() {
-  python3 -I - "$OUT/tensord-$NAME.log" "$1" "$2" <<'PY'
+  python3 -I - "$OUT/engine-$NAME.log" "$1" "$2" <<'PY'
 import datetime, re, sys
 log, since, rule = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 def ms(stamp):
@@ -124,15 +124,15 @@ ready_ahead() {
 MISMATCH=()
 # judged <box> <since ms> <rule> <what>: <box>'s item planned with <rule> needed within 3 s of <what> at <since>.
 judged() {
-  cozy machine logs "$NAME" --since 2h -n 0 > "$OUT/tensord-$NAME.log" 2>&1 || true
+  cozy machine logs "$NAME" --since 2h -n 0 > "$OUT/engine-$NAME.log" 2>&1 || true
   local at fetched rules
   read -r at fetched rules <<< "$(planned "$2" "$3")"
   say "$1, $4 at $2 (Unix ms): planned on $NAME $((at - $2)) ms later ($rules); first fetched ahead $((fetched - $2)) ms after"
   [ "$at" -gt 0 ] && [ $((at - $2)) -le 3000 ] || MISMATCH+=("$1's item with $3 needed was planned $((at - $2)) ms after $4")
 }
-# fetched <from ms> <to ms>: how many objects TensorD's log says it started fetching between them (the pod's clock).
+# fetched <from ms> <to ms>: how many objects Engine's log says it started fetching between them (the pod's clock).
 fetched() {
-  python3 -I - "$OUT/tensord-$NAME.log" "$1" "$2" <<'PY'
+  python3 -I - "$OUT/engine-$NAME.log" "$1" "$2" <<'PY'
 import datetime, sys
 log, since, until = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 n = 0
@@ -153,11 +153,11 @@ rendered() {
   say "$1: placed $(jq -c .placed "$OUT/$1-run.json"); weights $(jq -c .measurements.weights "$OUT/$1-run.json")"
   jq -e '.placed.fetch_bytes == 0' "$OUT/$1-run.json" > /dev/null || MISMATCH+=("$1's quote counts $(jq -r .placed.fetch_bytes "$OUT/$1-run.json") bytes to download")
   jq -e '.measurements.weights.needs == 0' "$OUT/$1-run.json" > /dev/null || MISMATCH+=("$1 waited for $(jq -r .measurements.weights.needs "$OUT/$1-run.json") bytes")
-  cozy machine logs "$NAME" --since 2h -n 0 > "$OUT/tensord-$NAME.log" 2>&1 || true
+  cozy machine logs "$NAME" --since 2h -n 0 > "$OUT/engine-$NAME.log" 2>&1 || true
   n=$(fetched "$began" "$ended")
   say "$1: $NAME started $n fetches while it rendered ($began to $ended Unix ms)"
   [ "$n" = 0 ] || MISMATCH+=("$NAME fetched $n objects while $1 rendered")
-  adopted=$(grep -E "run run-[0-9a-f]+ (is the request|names)" "$OUT/tensord-$NAME.log" | tail -1 | sed 's/.*INFO tensord::ahead: //')
+  adopted=$(grep -E "run run-[0-9a-f]+ (is the request|names)" "$OUT/engine-$NAME.log" | tail -1 | sed 's/.*INFO engine::ahead: //')
   say "$1's run on $NAME: ${adopted:-named no predicted request}"
   [[ $adopted == *"is the request"*"takes what it made ready"* && $adopted != "${ADOPTED:-}" ]] || MISMATCH+=("$1's render didn't adopt its item: ${adopted:-it named none}")
   ADOPTED=$adopted
@@ -195,7 +195,7 @@ run_page add draw --tool qwen-image-2/image --fields '{"instructions": "A red bi
   fail "draw: $(tail -c 300 "$OUT/draw-add.json")"
 ready_ahead draw "$T2I" "$OUT/draw-ready.json"
 judged draw "$ADD_MS" expander_t2i "added"
-grep -E "cozy:prepare:.*its rules hold for [^;]*expander_t2i" "$OUT/tensord-$NAME.log" | grep -q 'not for {[^}]*"expander_i2i"' || MISMATCH+=("draw's item didn't rule out expander_i2i")
+grep -E "cozy:prepare:.*its rules hold for [^;]*expander_t2i" "$OUT/engine-$NAME.log" | grep -q 'not for {[^}]*"expander_i2i"' || MISMATCH+=("draw's item didn't rule out expander_i2i")
 rendered draw
 cozy machine logs local calcifer --lines 20000 > "$OUT/calcifer.log" 2>&1 || true
 say "Calcifer on why a box isn't guessed: $(grep -o "[^/ ]* isn't guessed: .*" "$OUT/calcifer.log" | sort | uniq -c | sed 's/^ *//' | paste -sd ';' -)"

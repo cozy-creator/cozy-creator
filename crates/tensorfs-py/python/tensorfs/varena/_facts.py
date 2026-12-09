@@ -24,6 +24,17 @@ class DeviceStats(TypedDict):
     context_joins: int
     driver_physical_ooms: int
     event_waits: int
+    #: this process's bytes on the card outside its books (context, kernel modules, local memory,
+    #: libraries' handles), as last measured; 0 where it can't be
+    out_of_books_bytes: int
+    #: what every map leaves free for the driver's own allocations still expected
+    driver_room_bytes: int
+    #: that room as the last request began
+    driver_room_begin_bytes: int
+    #: this process's context's measured cost; 0 where NVML could not read the card
+    context_bytes: int
+    #: the most a process of this model set held outside its books here, as learned; 0 for a new set
+    out_of_books_learned_bytes: int
     reclaimed_by_reason: ReclaimedByReason
     poisoned: bool
 
@@ -62,6 +73,7 @@ class PagesStats(TypedDict):
     persisted_bytes: int
     persist_skipped: int
     persist_failed: int
+    persist_ns: int
 
 
 class PlanPhase(TypedDict):
@@ -74,6 +86,29 @@ class PlanFacts(TypedDict):
     device: int
     scope: str
     phases: list[PlanPhase]
+
+
+class CacheStats(TypedDict):
+    reserved_bytes: int
+    mapped_bytes: int
+    live_bytes: int
+    pending_bytes: int
+    ready_bytes: int
+
+
+class HostCacheStats(TypedDict):
+    reserved_bytes: int
+    mapped_bytes: int
+
+
+class HostAddressing(TypedDict):
+    attribute: int | None
+    attribute_error: str | None
+    same_address: bool | None
+    registration_error: str | None
+    supported: bool
+    in_place: bool
+    why: str | None
 
 
 class CacheOwnerFacts(TypedDict):
@@ -119,6 +154,10 @@ class Refusal(TypedDict):
     pools: int
     caches: int
     offered: int
+    #: host memory refused it too (varena's last resort): bytes wanted, free under the limit, the limit; 0 when not
+    host_wanted: int
+    host_free: int
+    host_limit: int
 
 
 class WorkingStats(TypedDict):
@@ -150,6 +189,7 @@ class WorkingStats(TypedDict):
     reclaim_ns: int
     reclaim_longest_ns: int
     reclaim_longest_step: int
+    reclaim_gpu_wait_ns: int
     reclaim_completed_working_ns: int
     reclaim_contentless_ns: int
     reclaim_idle_pools_ns: int
@@ -175,6 +215,16 @@ class WorkingStats(TypedDict):
     cache_mapped_bytes: int
     cache_live_bytes: int
     cache_pending_bytes: int
+    #: the last resort: pinned host memory its segments hold now and at most, segments pinned,
+    #: allocations served there and their bytes, and those host memory refused too
+    host_working_bytes: int
+    host_working_peak: int
+    host_working_allocs: int
+    host_working_served: int
+    host_working_served_bytes: int
+    host_working_refusals: int
+    #: refusals on a thread whose caller had a cheaper way out (`torch.fallback`), which answered them
+    answered_ooms: int
 
 
 class SplitContext(TypedDict):

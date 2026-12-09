@@ -34,9 +34,9 @@ rent
 pod() { timeout "${T:-120}" cozy machine ssh "$NAME" "$@"; }
 for i in $(seq 1 20); do pod true < /dev/null > /dev/null 2>&1 && break; [ "$i" = 20 ] && fail "no SSH into $NAME"; sleep 15; done
 T=60 pod "cat > /tmp/fault.py" < "$HERE/fixtures/io-fault/fault.py" || fail "fault.py"
-step update machine update "$NAME" --tensord "$(command -v cozy)" --runtime "$RT" --tensorfs "${TF[${names[0]}]}" -y || fail "the update"
+step update machine update "$NAME" --engine "$(command -v cozy)" --runtime "$RT" --tensorfs "${TF[${names[0]}]}" -y || fail "the update"
 step install package install "$SOURCE/sdxl" --on "$NAME" || fail "the install"
-py=$(T=60 pod "ls -t /var/lib/cozy/tensord/generations/*/env/bin/python | head -1" < /dev/null 2> /dev/null | tail -1)
+py=$(T=60 pod "ls -t /var/lib/cozy/engine/generations/*/env/bin/python | head -1" < /dev/null 2> /dev/null | tail -1)
 [[ $py == /var/lib/cozy/* ]] || fail "no executor environment: $py"
 for a in "${names[@]}"; do
   T=300 pod "rm -rf /tmp/tf-$a && mkdir -p /tmp/tf-$a && cat > /tmp/tf-$a.whl && $py -m zipfile -e /tmp/tf-$a.whl /tmp/tf-$a" < "${TF[$a]}" ||

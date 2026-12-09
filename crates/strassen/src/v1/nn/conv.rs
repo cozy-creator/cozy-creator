@@ -1,0 +1,1702 @@
+//! 2D, Causal 3D Video, and strict-FP32 1D / Transposed-1D Convolutions (`strassen::nn`).
+//!
+//! Strictly `#![forbid(unsafe_code)]`:
+//! - [`Conv2d`]: cuDNN 9 NHWC/NCHW Graph Tensor Core dispatch + strip-tiled `im2col + cuBLASLt`
+//!   fallback, plus [`Conv2d::forward_tiled`] overlap-blended spatial tiling for 6 GiB VAEs.
+//! - [`Conv3d`]: symmetric & causal 3D convolutions with [`CausalConvCache`] temporal halo
+//!   streaming + quantized `conv8_3d` dispatch when stored in `int8.convrot`.
+//! - [`Conv1d`] & [`ConvTranspose1d`]: strict-FP32 capable 1D audio / vocoder convolutions.
+
+#![forbid(unsafe_code)]
+
+use serde::{Deserialize, Serialize};
+
+use crate::v1::ctx::StepCtx;
+use crate::v1::nn::ops::{cat, contiguous};
+use crate::v1::tensor::{DType, Layout, Tensor};
+use crate::v1::weights::{CausalPad3d, Conv2dConfig, Conv3dConfig, WeightTensor};
+use crate::{Error, Result};
+
+#[cfg(feature = "cuda")]
+use crate::kernels::QuantLane;
+#[cfg(feature = "cuda")]
+use crate::ops::gpu as gpu_ops;
+#[cfg(feature = "cuda")]
+use crate::tensor::TensorView;
+
+/// Spatial overlap-tiling configuration for [`Conv2d::forward_tiled`] on 6 GiB VAEs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SpatialTileConfig {
+    pub tile_height: usize,
+    pub tile_width: usize,
+    pub overlap_y: usize,
+    pub overlap_x: usize,
+}
+
+impl SpatialTileConfig {
+    pub fn new(
+        tile_height: usize,
+        tile_width: usize,
+        overlap_y: usize,
+        overlap_x: usize,
+    ) -> Result<Self> {
+        if tile_height == 0 || tile_width == 0 {
+            return Err(Error::Config(
+                "SpatialTileConfig tile_height and tile_width must be >= 1".into(),
+            ));
+        }
+        if overlap_y >= tile_height || overlap_x >= tile_width {
+            return Err(Error::Config(format!(
+                "SpatialTileConfig overlap ({overlap_y}, {overlap_x}) must be strictly smaller than tile ({tile_height}, {tile_width})"
+            )));
+        }
+        Ok(Self {
+            tile_height,
+            tile_width,
+            overlap_y,
+            overlap_x,
+        })
+    }
+}
+
+/// 2D Convolution (`[N, C_in, H, W]` NCHW or `[N, H, W, C_in]` NHWC).
+#[derive(Debug, Clone)]
+pub struct Conv2d {
+    pub weight: WeightTensor,
+    pub bias: Option<WeightTensor>,
+    pub config: Conv2dConfig,
+    pub lora_target: String,
+}
+
+impl Conv2d {
+    /// Compute output spatial `(h_out, w_out)` for input `(h_in, w_in)`.
+    pub fn output_hw(&self, h_in: usize, w_in: usize) -> Result<(usize, usize)> {
+        let cfg = self.config;
+        let eff_kh = cfg.dilation.0 * (cfg.kernel.0.saturating_sub(1)) + 1;
+        let eff_kw = cfg.dilation.1 * (cfg.kernel.1.saturating_sub(1)) + 1;
+        let h_num = h_in + 2 * cfg.padding.0;
+        let w_num = w_in + 2 * cfg.padding.1;
+        if cfg.stride.0 == 0 || cfg.stride.1 == 0 || h_num < eff_kh || w_num < eff_kw {
+            return Err(Error::Config(format!(
+                "Conv2d {:?}: invalid spatial geometry in=({h_in},{w_in}), kernel={:?}, stride={:?}, pad={:?}, dilation={:?}",
+                self.weight.key, cfg.kernel, cfg.stride, cfg.padding, cfg.dilation
+            )));
+        }
+        Ok((
+            (h_num - eff_kh) / cfg.stride.0 + 1,
+            (w_num - eff_kw) / cfg.stride.1 + 1,
+        ))
+    }
+
+    /// Execute 2D convolution on `[N, C_in, H, W]` (NCHW) or `[N, H, W, C_in]` (NHWC).
+    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+        x.validate_live()?;
+        if x.ndim() != 4 {
+            return Err(Error::Config(format!(
+                "Conv2d {:?} expects 4D input, got {:?}",
+                self.weight.key,
+                x.shape()
+            )));
+        }
+        let is_nhwc = x.layout() == Layout::Nhwc;
+        let (n, c_in, h_in, w_in) = if is_nhwc {
+            (x.dim(0)?, x.dim(3)?, x.dim(1)?, x.dim(2)?)
+        } else {
+            (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?)
+        };
+        if c_in != self.config.in_channels {
+            return Err(Error::Config(format!(
+                "Conv2d {:?} input channels {c_in} != configured {}",
+                self.weight.key, self.config.in_channels
+            )));
+        }
+        let (h_out, w_out) = self.output_hw(h_in, w_in)?;
+        let c_out = self.config.out_channels;
+        let x_c = contiguous(ctx, x)?;
+        let out_shape = if is_nhwc {
+            [n, h_out, w_out, c_out]
+        } else {
+            [n, c_out, h_out, w_out]
+        };
+        let out = ctx
+            .alloc(out_shape, x_c.dtype())?
+            .with_layout(if is_nhwc { Layout::Nhwc } else { Layout::Nchw });
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            return self.forward_cuda(ctx, &x_c, &out, is_nhwc, n, c_in, h_in, w_in, h_out, w_out);
+        }
+
+        self.forward_cpu(ctx, &x_c, &out, is_nhwc, n, c_in, h_in, w_in, h_out, w_out)?;
+        Ok(out)
+    }
+
+    /// Execute overlap-tiled 2D convolution over `[N, C_in, H, W]` with smooth linear ramp
+    /// blending across tile overlap margins (keeps peak activation scratch bounded on 6 GiB VAEs).
+    pub fn forward_tiled(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        tile: SpatialTileConfig,
+    ) -> Result<Tensor> {
+        x.validate_live()?;
+        if x.ndim() != 4 {
+            return Err(Error::Config(format!(
+                "Conv2d::forward_tiled expects 4D [N, C, H, W], got {:?}",
+                x.shape()
+            )));
+        }
+        if x.layout() == Layout::Nhwc {
+            return Err(Error::Unsupported(
+                "Conv2d::forward_tiled currently expects NCHW layout; convert with to_layout(Layout::Nchw) first".into(),
+            ));
+        }
+        let (n, c_in, h_in, w_in) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
+        if c_in != self.config.in_channels {
+            return Err(Error::Config(format!(
+                "Conv2d::forward_tiled input channels {c_in} != configured {}",
+                self.config.in_channels
+            )));
+        }
+        // Fast path: input already fits inside one tile.
+        if h_in <= tile.tile_height && w_in <= tile.tile_width {
+            return self.forward(ctx, x);
+        }
+        if self.config.stride != (1, 1) {
+            return Err(Error::Unsupported(
+                "Conv2d::forward_tiled currently requires stride=(1, 1) for exact overlap alignment"
+                    .into(),
+            ));
+        }
+
+        let (h_out, w_out) = self.output_hw(h_in, w_in)?;
+        if h_out != h_in || w_out != w_in {
+            return Err(Error::Unsupported(format!(
+                "Conv2d::forward_tiled requires same-padding geometry (h_out==h_in && w_out==w_in), got in=({h_in},{w_in}) -> out=({h_out},{w_out})"
+            )));
+        }
+        let (pad_y, pad_x) = self.config.padding;
+        if h_in > tile.tile_height && tile.overlap_y < 2 * pad_y {
+            return Err(Error::Config(format!(
+                "Conv2d::forward_tiled overlap_y ({}) must be >= 2 * padding.0 ({}) to eliminate interior tile-border zero-padding contamination",
+                tile.overlap_y,
+                2 * pad_y
+            )));
+        }
+        if w_in > tile.tile_width && tile.overlap_x < 2 * pad_x {
+            return Err(Error::Config(format!(
+                "Conv2d::forward_tiled overlap_x ({}) must be >= 2 * padding.1 ({}) to eliminate interior tile-border zero-padding contamination",
+                tile.overlap_x,
+                2 * pad_x
+            )));
+        }
+        let c_out = self.config.out_channels;
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            return Err(Error::Unsupported(
+                "CUDA Conv2d::forward_tiled spatial overlap blending for inputs larger than tile size is not yet implemented; use Conv2d::forward or increase tile size"
+                    .into(),
+            ));
+        }
+
+        let out = ctx.alloc([n, c_out, h_out, w_out], x.dtype())?.with_layout(Layout::Nchw);
+        let mut acc = vec![0.0f64; n * c_out * h_out * w_out];
+        let mut wsum = vec![0.0f64; h_out * w_out];
+
+        let step_y = tile.tile_height - tile.overlap_y;
+        let step_x = tile.tile_width - tile.overlap_x;
+        let mut y0 = 0usize;
+        loop {
+            let y1 = (y0 + tile.tile_height).min(h_in);
+            let tile_y0 = y1.saturating_sub(tile.tile_height);
+            let mut x0 = 0usize;
+            loop {
+                let x1 = (x0 + tile.tile_width).min(w_in);
+                let tile_x0 = x1.saturating_sub(tile.tile_width);
+                let th = y1 - tile_y0;
+                let tw = x1 - tile_x0;
+
+                ctx.scope(|s| {
+                    let patch = x
+                        .narrow(2, tile_y0, th)?
+                        .narrow(3, tile_x0, tw)?
+                        .contiguous(s)?;
+                    let patch_out = self.forward(s, &patch)?;
+                    let p_vals = s.engine().read_tensor_f32_cpu(&patch_out)?;
+                    let ph = patch_out.dim(2)?;
+                    let pw = patch_out.dim(3)?;
+
+                    // Feathering weights in [0, 1] along tile edges that border another tile.
+                    for py in 0..ph {
+                        let gy = tile_y0 + py;
+                        if gy >= h_out {
+                            continue;
+                        }
+                        let wy = tile_blend_weight(
+                            py,
+                            ph,
+                            tile_y0 > 0,
+                            y1 < h_in,
+                            tile.overlap_y,
+                            pad_y,
+                        );
+                        for px in 0..pw {
+                            let gx = tile_x0 + px;
+                            if gx >= w_out {
+                                continue;
+                            }
+                            let wx = tile_blend_weight(
+                                px,
+                                pw,
+                                tile_x0 > 0,
+                                x1 < w_in,
+                                tile.overlap_x,
+                                pad_x,
+                            );
+                            let wt = wy * wx;
+                            wsum[gy * w_out + gx] += wt;
+                            for bi in 0..n {
+                                for ci in 0..c_out {
+                                    let src_idx = ((bi * c_out + ci) * ph + py) * pw + px;
+                                    let dst_idx = ((bi * c_out + ci) * h_out + gy) * w_out + gx;
+                                    acc[dst_idx] += f64::from(p_vals[src_idx]) * wt;
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+
+                if x1 >= w_in {
+                    break;
+                }
+                x0 += step_x;
+            }
+            if y1 >= h_in {
+                break;
+            }
+            y0 += step_y;
+        }
+
+        let mut res = vec![0.0f32; n * c_out * h_out * w_out];
+        for bi in 0..n {
+            for ci in 0..c_out {
+                for gy in 0..h_out {
+                    for gx in 0..w_out {
+                        let idx = ((bi * c_out + ci) * h_out + gy) * w_out + gx;
+                        let denom = wsum[gy * w_out + gx].max(1e-12);
+                        res[idx] = (acc[idx] / denom) as f32;
+                    }
+                }
+            }
+        }
+        ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_cpu(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        out: &Tensor,
+        is_nhwc: bool,
+        n: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        h_out: usize,
+        w_out: usize,
+    ) -> Result<()> {
+        let cfg = self.config;
+        let x_vals = ctx.engine().read_tensor_f32_cpu(x)?;
+        let w_vals = ctx.engine().read_weight_f32_cpu(&self.weight)?;
+        let b_vals = match &self.bias {
+            Some(b) => Some(ctx.engine().read_weight_f32_cpu(b)?),
+            None => None,
+        };
+        let c_out = cfg.out_channels;
+        let groups = cfg.groups;
+        let cin_g = c_in / groups;
+        let cout_g = c_out / groups;
+        let (kh, kw) = cfg.kernel;
+        let (sh, sw) = cfg.stride;
+        let (ph, pw) = cfg.padding;
+        let (dh, dw) = cfg.dilation;
+
+        let mut y = vec![0.0f32; n * c_out * h_out * w_out];
+        for bi in 0..n {
+            for g in 0..groups {
+                for oc_l in 0..cout_g {
+                    let oc = g * cout_g + oc_l;
+                    let bias_val = b_vals.as_ref().map_or(0.0f64, |b| f64::from(b[oc]));
+                    for oh in 0..h_out {
+                        for ow in 0..w_out {
+                            let mut acc = bias_val;
+                            for ic_l in 0..cin_g {
+                                let ic = g * cin_g + ic_l;
+                                for ky in 0..kh {
+                                    let iy_s = (oh * sh + ky * dh) as isize - ph as isize;
+                                    if iy_s < 0 || iy_s >= h_in as isize {
+                                        continue;
+                                    }
+                                    let iy = iy_s as usize;
+                                    for kx in 0..kw {
+                                        let ix_s = (ow * sw + kx * dw) as isize - pw as isize;
+                                        if ix_s < 0 || ix_s >= w_in as isize {
+                                            continue;
+                                        }
+                                        let ix = ix_s as usize;
+                                        let x_idx = if is_nhwc {
+                                            ((bi * h_in + iy) * w_in + ix) * c_in + ic
+                                        } else {
+                                            ((bi * c_in + ic) * h_in + iy) * w_in + ix
+                                        };
+                                        let w_idx = ((oc * cin_g + ic_l) * kh + ky) * kw + kx;
+                                        acc += f64::from(x_vals[x_idx]) * f64::from(w_vals[w_idx]);
+                                    }
+                                }
+                            }
+                            let y_idx = if is_nhwc {
+                                ((bi * h_out + oh) * w_out + ow) * c_out + oc
+                            } else {
+                                ((bi * c_out + oc) * h_out + oh) * w_out + ow
+                            };
+                            y[y_idx] = acc as f32;
+                        }
+                    }
+                }
+            }
+        }
+        ctx.engine().write_tensor_f32_cpu(out, &y)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_cuda(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        out: &Tensor,
+        is_nhwc: bool,
+        n: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        h_out: usize,
+        w_out: usize,
+    ) -> Result<Tensor> {
+        let cfg = self.config;
+        if x.dtype() != DType::Bf16 {
+            return Err(Error::Unsupported(format!(
+                "CUDA Conv2d currently requires BF16 (got {})",
+                x.dtype()
+            )));
+        }
+        if cfg.groups != 1 {
+            return Err(Error::Unsupported(format!(
+                "CUDA Conv2d currently supports groups=1 (got groups={})",
+                cfg.groups
+            )));
+        }
+        let cuda = ctx.engine().cuda_inner()?;
+        let x_va = cuda.resolve_va(x)?;
+        let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+        let out_va = cuda.resolve_va(out)?;
+        let bias_va = match &self.bias {
+            Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
+            None => None,
+        };
+
+        if is_nhwc {
+            let x_view = TensorView::new(x_va, DType::Bf16, vec![n, h_in, w_in, c_in])?;
+            let y_view =
+                TensorView::new(out_va, DType::Bf16, vec![n, h_out, w_out, cfg.out_channels])?;
+            if self.weight.as_tensor().layout() == Layout::Nhwc {
+                let w_view = TensorView::new(
+                    w_va,
+                    DType::Bf16,
+                    vec![cfg.out_channels, cfg.kernel.0, cfg.kernel.1, c_in],
+                )?;
+                gpu_ops::conv2d_cudnn_nhwc_bf16(
+                    cuda.ops(),
+                    &x_view,
+                    &w_view,
+                    &y_view,
+                    (cfg.stride.0 as i32, cfg.stride.1 as i32),
+                    (cfg.padding.0 as i32, cfg.padding.1 as i32),
+                    (cfg.dilation.0 as i32, cfg.dilation.1 as i32),
+                    cuda.cublas_workspace(),
+                    cuda.compute_stream(),
+                )?;
+            } else {
+                // Weights are stored OIHW [C_out, C_in, kH, kW]; transpose to OHWI
+                // [C_out, kH, kW, C_in] in temporary scratch before cuDNN NHWC conv.
+                let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                    Error::Kernel(
+                        "CUDA Conv2d NHWC with OIHW weights requires strassen_conv_vae nchw_to_nhwc_bf16"
+                            .into(),
+                    )
+                })?;
+                ctx.scope(|s| {
+                    let w_ohwi = s
+                        .alloc(
+                            [cfg.out_channels, cfg.kernel.0, cfg.kernel.1, c_in],
+                            DType::Bf16,
+                        )?
+                        .with_layout(Layout::Nhwc);
+                    let w_ohwi_va = cuda.resolve_va(&w_ohwi)?;
+                    conv_ops.nchw_to_nhwc_bf16(
+                        w_va,
+                        w_ohwi_va,
+                        cfg.out_channels,
+                        c_in,
+                        cfg.kernel.0 * cfg.kernel.1,
+                        cuda.compute_stream(),
+                    )?;
+                    let w_view = TensorView::new(
+                        w_ohwi_va,
+                        DType::Bf16,
+                        vec![cfg.out_channels, cfg.kernel.0, cfg.kernel.1, c_in],
+                    )?;
+                    gpu_ops::conv2d_cudnn_nhwc_bf16(
+                        cuda.ops(),
+                        &x_view,
+                        &w_view,
+                        &y_view,
+                        (cfg.stride.0 as i32, cfg.stride.1 as i32),
+                        (cfg.padding.0 as i32, cfg.padding.1 as i32),
+                        (cfg.dilation.0 as i32, cfg.dilation.1 as i32),
+                        cuda.cublas_workspace(),
+                        cuda.compute_stream(),
+                    )
+                })?;
+            }
+            if let Some(b_va) = bias_va {
+                cuda.ops().add_bias_bf16(
+                    out_va,
+                    b_va,
+                    (n * h_out * w_out) as i64,
+                    cfg.out_channels as i32,
+                    cuda.compute_stream(),
+                )?;
+            }
+            return Ok(out.clone());
+        }
+
+        // NCHW path: prefer `StrassenConvVaeOps::conv2d_bf16` (cuDNN9 + strip-tiled im2col fallback).
+        if let Some(conv_ops) = cuda.conv_vae_ops()
+            && cfg.stride.0 == cfg.stride.1
+            && cfg.padding.0 == cfg.padding.1
+            && cfg.dilation == (1, 1)
+        {
+            let (min_col, min_out) = crate::cuda_ffi::conv2d_im2col_min_scratch_bytes(
+                n,
+                c_in,
+                cfg.out_channels,
+                cfg.kernel.0,
+                cfg.kernel.1,
+                w_out,
+            )?;
+            cuda.with_conv2d_scratch(min_col, min_out, ctx.is_capturing(), |im2col, conv_out| {
+                conv_ops.conv2d_bf16(
+                    cuda.cublas(),
+                    x_va,
+                    w_va,
+                    bias_va,
+                    out_va,
+                    n,
+                    c_in,
+                    h_in,
+                    w_in,
+                    cfg.out_channels,
+                    cfg.kernel.0,
+                    cfg.kernel.1,
+                    cfg.padding.0,
+                    cfg.stride.0,
+                    im2col,
+                    conv_out,
+                    cuda.cublas_workspace(),
+                    cuda.compute_stream(),
+                )
+            })?;
+            return Ok(out.clone());
+        }
+
+        // General NCHW cuDNN9 fallback (supports asymmetric stride/padding/dilation).
+        let x_view = TensorView::new(x_va, DType::Bf16, vec![n, c_in, h_in, w_in])?;
+        let w_view = TensorView::new(
+            w_va,
+            DType::Bf16,
+            vec![cfg.out_channels, c_in, cfg.kernel.0, cfg.kernel.1],
+        )?;
+        let y_view =
+            TensorView::new(out_va, DType::Bf16, vec![n, cfg.out_channels, h_out, w_out])?;
+        gpu_ops::conv2d_cudnn_bf16(
+            cuda.ops(),
+            &x_view,
+            &w_view,
+            &y_view,
+            (cfg.stride.0 as i32, cfg.stride.1 as i32),
+            (cfg.padding.0 as i32, cfg.padding.1 as i32),
+            (cfg.dilation.0 as i32, cfg.dilation.1 as i32),
+            cuda.cublas_workspace(),
+            cuda.compute_stream(),
+        )?;
+        if let Some(b_va) = bias_va {
+            let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                Error::Kernel(
+                    "CUDA Conv2d NCHW bias requires strassen_conv_vae add_nchw_bias_bf16".into(),
+                )
+            })?;
+            conv_ops.add_nchw_bias_bf16(
+                out_va,
+                b_va,
+                n,
+                cfg.out_channels,
+                h_out * w_out,
+                cuda.compute_stream(),
+            )?;
+        }
+        Ok(out.clone())
+    }
+}
+
+fn tile_blend_weight(
+    pos: usize,
+    tile_len: usize,
+    has_prev: bool,
+    has_next: bool,
+    overlap: usize,
+    pad: usize,
+) -> f64 {
+    // Discard pixels within `pad` of an interior tile border where per-tile zero padding
+    // differs from the true neighboring pixels in the adjacent tile.
+    if has_prev && pos < pad {
+        return 0.0;
+    }
+    if has_next && pos + pad >= tile_len {
+        return 0.0;
+    }
+    if overlap <= 2 * pad {
+        return 1.0;
+    }
+    let ramp = (overlap - 2 * pad) as f64;
+    let mut w = 1.0f64;
+    if has_prev && pos < overlap - pad {
+        w = w.min(((pos - pad) as f64 + 0.5) / ramp);
+    }
+    if has_next && pos + (overlap - pad) >= tile_len {
+        let from_end = tile_len - 1 - pos;
+        w = w.min(((from_end - pad) as f64 + 0.5) / ramp);
+    }
+    w.max(1e-4)
+}
+
+/// Persistent temporal halo cache for causal 3D video VAE chunked streaming
+/// ([`Conv3d::forward_causal_chunk`]).
+#[derive(Debug, Clone, Default)]
+pub struct CausalConvCache {
+    halo: Option<Tensor>,
+}
+
+impl CausalConvCache {
+    pub fn new() -> Self {
+        Self { halo: None }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.halo.is_none()
+    }
+
+    pub fn reset(&mut self) {
+        self.halo = None;
+    }
+
+    pub fn halo(&self) -> Option<&Tensor> {
+        self.halo.as_ref()
+    }
+
+    pub fn set_halo(&mut self, halo: Tensor) {
+        self.halo = Some(halo);
+    }
+}
+
+/// 3D Video Convolution (`[N, C_in, T, H, W]` NCDHW or quantized `conv8_3d` NDHWC), supporting
+/// both symmetric and causal temporal padding plus chunked streaming via [`CausalConvCache`].
+#[derive(Debug, Clone)]
+pub struct Conv3d {
+    pub weight: WeightTensor,
+    pub bias: Option<WeightTensor>,
+    pub config: Conv3dConfig,
+    pub lora_target: String,
+}
+
+impl Conv3d {
+    /// Compute output `(t_out, h_out, w_out)` for input `(t_in, h_in, w_in)`.
+    pub fn output_thw(&self, t_in: usize, h_in: usize, w_in: usize) -> Result<(usize, usize, usize)> {
+        self.output_thw_for_padding(t_in, h_in, w_in, self.config.padding)
+    }
+
+    fn output_thw_for_padding(
+        &self,
+        t_in: usize,
+        h_in: usize,
+        w_in: usize,
+        padding: CausalPad3d,
+    ) -> Result<(usize, usize, usize)> {
+        let cfg = self.config;
+        #[allow(unused_variables)]
+        let (pt_l, pt_r, ph, pw) = match padding {
+            CausalPad3d::Symmetric { pad_t, pad_h, pad_w } => (pad_t, pad_t, pad_h, pad_w),
+            CausalPad3d::Causal {
+                pad_t_left,
+                pad_h,
+                pad_w,
+            } => (pad_t_left, 0, pad_h, pad_w),
+        };
+        let t_num = t_in + pt_l + pt_r;
+        let h_num = h_in + 2 * ph;
+        let w_num = w_in + 2 * pw;
+        if cfg.stride.0 == 0
+            || cfg.stride.1 == 0
+            || cfg.stride.2 == 0
+            || t_num < cfg.kernel.0
+            || h_num < cfg.kernel.1
+            || w_num < cfg.kernel.2
+        {
+            return Err(Error::Config(format!(
+                "Conv3d {:?}: invalid geometry in=({t_in},{h_in},{w_in}), kernel={:?}, stride={:?}, pad={:?}",
+                self.weight.key, cfg.kernel, cfg.stride, padding
+            )));
+        }
+        Ok((
+            (t_num - cfg.kernel.0) / cfg.stride.0 + 1,
+            (h_num - cfg.kernel.1) / cfg.stride.1 + 1,
+            (w_num - cfg.kernel.2) / cfg.stride.2 + 1,
+        ))
+    }
+
+    /// Execute full 3D convolution on `[N, C_in, T, H, W]` (or quantized `conv8_3d` on CUDA).
+    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+        self.forward_with_padding(ctx, x, self.config.padding)
+    }
+
+    /// Execute one causal temporal chunk `[N, C_in, T_chunk, H, W]`, prepending the temporal halo
+    /// from `cache` (zero-padded on the first chunk) and persisting the trailing `pad_t_left`
+    /// frames into `cache` so chunked decoding matches full-sequence causal decoding bit-for-bit.
+    pub fn forward_causal_chunk(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        cache: &mut CausalConvCache,
+    ) -> Result<Tensor> {
+        x.validate_live()?;
+        if x.ndim() != 5 {
+            return Err(Error::Config(format!(
+                "Conv3d::forward_causal_chunk expects 5D [N, C, T, H, W], got {:?}",
+                x.shape()
+            )));
+        }
+        let (pad_t_left, pad_h, pad_w) = match self.config.padding {
+            CausalPad3d::Causal {
+                pad_t_left,
+                pad_h,
+                pad_w,
+            } => (pad_t_left, pad_h, pad_w),
+            CausalPad3d::Symmetric { .. } => {
+                return Err(Error::Config(format!(
+                    "Conv3d {:?}::forward_causal_chunk requires CausalPad3d::Causal config",
+                    self.weight.key
+                )));
+            }
+        };
+        if pad_t_left == 0 {
+            return self.forward(ctx, x);
+        }
+
+        let (n, c, _t_chunk, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?, x.dim(4)?);
+        let x_c = contiguous(ctx, x)?;
+
+        // Build full padded input [N, C, pad_t_left + T_chunk, H, W] from cache (or zeros on chunk 0).
+        let x_padded = match cache.halo() {
+            Some(prev_halo) => cat(ctx, &[prev_halo, &x_c], 2)?,
+            None => {
+                let zeros = ctx.alloc([n, c, pad_t_left, h, w], x_c.dtype())?;
+                if ctx.engine().is_cpu() {
+                    let z = vec![0.0f32; zeros.numel()];
+                    ctx.engine().write_tensor_f32_cpu(&zeros, &z)?;
+                }
+                #[cfg(feature = "cuda")]
+                if ctx.engine().is_cuda() {
+                    let cuda = ctx.engine().cuda_inner()?;
+                    let z_va = cuda.resolve_va(&zeros)?;
+                    cuda.memset_d8_async(z_va, 0, zeros.byte_len())?;
+                }
+                cat(ctx, &[&zeros, &x_c], 2)?
+            }
+        };
+
+        // Update persistent halo with the trailing `pad_t_left` frames of `x_padded`, reusing
+        // the existing persistent buffer when shape/dtype already match (avoids per-chunk
+        // persistent allocation leaks and remains CUDA-graph-capture-safe!).
+        let total_t = x_padded.dim(2)?;
+        let halo_shape = [n, c, pad_t_left, h, w];
+        let next_halo = match cache.halo() {
+            Some(existing)
+                if existing.shape() == halo_shape
+                    && existing.dtype() == x_c.dtype()
+                    && existing.is_contiguous() =>
+            {
+                existing.clone()
+            }
+            _ => {
+                let allocated = ctx.alloc_persistent(halo_shape, x_c.dtype())?;
+                cache.set_halo(allocated.clone());
+                allocated
+            }
+        };
+        if ctx.engine().is_cpu() {
+            let tail_view = x_padded.narrow(2, total_t - pad_t_left, pad_t_left)?;
+            let tail_vals = ctx.engine().read_tensor_f32_cpu(&tail_view)?;
+            ctx.engine().write_tensor_f32_cpu(&next_halo, &tail_vals)?;
+        }
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            // `x_padded` is contiguous [N, C, total_t, H, W]; copy the trailing `pad_t_left`
+            // frames across all `N * C` planes in a single lock-free 2D D2D copy on `compute_stream`.
+            let cuda = ctx.engine().cuda_inner()?;
+            let eb = x_c.dtype().byte_size();
+            let width_bytes = pad_t_left * h * w * eb;
+            let src_pitch = total_t * h * w * eb;
+            let src_x_bytes = (total_t - pad_t_left) * h * w * eb;
+            let height = n * c;
+            if width_bytes > 0 && height > 0 {
+                cuda.memcpy_2d_dtod_async(
+                    cuda.resolve_va(&next_halo)?,
+                    width_bytes,
+                    0,
+                    cuda.resolve_va(&x_padded)?,
+                    src_pitch,
+                    src_x_bytes,
+                    width_bytes,
+                    height,
+                )?;
+            }
+        }
+
+        // Run convolution with zero temporal padding (halo already prepended!).
+        self.forward_with_padding(
+            ctx,
+            &x_padded,
+            CausalPad3d::Causal {
+                pad_t_left: 0,
+                pad_h,
+                pad_w,
+            },
+        )
+    }
+
+    fn forward_with_padding(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        padding: CausalPad3d,
+    ) -> Result<Tensor> {
+        x.validate_live()?;
+        if x.ndim() != 5 {
+            return Err(Error::Config(format!(
+                "Conv3d {:?} expects 5D [N, C, T, H, W], got {:?}",
+                self.weight.key,
+                x.shape()
+            )));
+        }
+        let cfg = self.config;
+        let is_ndhwc = x.layout() == Layout::Nhwc;
+        let (n, c_in, t_in, h_in, w_in) = if is_ndhwc {
+            (x.dim(0)?, x.dim(4)?, x.dim(1)?, x.dim(2)?, x.dim(3)?)
+        } else {
+            (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?, x.dim(4)?)
+        };
+        if c_in != cfg.in_channels {
+            return Err(Error::Config(format!(
+                "Conv3d {:?} input channels {c_in} != configured {}",
+                self.weight.key, cfg.in_channels
+            )));
+        }
+        #[allow(unused_variables)]
+        let (pt_l, pt_r, ph, pw) = match padding {
+            CausalPad3d::Symmetric { pad_t, pad_h, pad_w } => (pad_t, pad_t, pad_h, pad_w),
+            CausalPad3d::Causal {
+                pad_t_left,
+                pad_h,
+                pad_w,
+            } => (pad_t_left, 0, pad_h, pad_w),
+        };
+        let (t_out, h_out, w_out) = self.output_thw_for_padding(t_in, h_in, w_in, padding)?;
+        let c_out = cfg.out_channels;
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            let cuda = ctx.engine().cuda_inner()?;
+            let arch = ctx.engine().arch();
+            let effective_lane = ctx
+                .quant_policy()
+                .resolve_lane(&self.weight.key, self.weight.lane, arch);
+            if effective_lane == QuantLane::Int8ConvRot
+                && cuda.ops().has_conv8()
+                && cfg.stride == (1, 1, 1)
+                && pt_l == pt_r
+            {
+                if !is_ndhwc {
+                    return Err(Error::Config(format!(
+                        "CUDA quantized Conv3d {:?} (conv8_3d) requires NDHWC input tagged with Layout::Nhwc ([N, T, H, W, C_in]), got layout {:?}",
+                        self.weight.key,
+                        x.layout()
+                    )));
+                }
+                let out = ctx
+                    .alloc([n, t_out, h_out, w_out, c_out], x.dtype())?
+                    .with_layout(Layout::Nhwc);
+                return ctx.scope(|s| {
+                    let voxels = n * t_in * h_in * w_in;
+                    let x_q = s.alloc([n, t_in, h_in, w_in, c_in], DType::I8)?;
+                    let x_scales = s.alloc([voxels], DType::F32)?;
+                    let x_c = contiguous(s, x)?;
+                    cuda.ops().conv8_quant(
+                        cuda.resolve_va(&x_c)?,
+                        0,
+                        0,
+                        cuda.resolve_va(&x_q)?,
+                        cuda.resolve_va(&x_scales)?,
+                        voxels as i64,
+                        c_in as i64,
+                        false,
+                        x_c.dtype() == DType::Fp16,
+                        s.engine().sm_count(),
+                        cuda.compute_stream(),
+                    )?;
+                    let trs = cfg.kernel.0 * cfg.kernel.1 * cfg.kernel.2;
+                    let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+                    let ws_va = cuda.resolve_weight_part_va(&self.weight, "scale")?;
+                    let bias_view = match &self.bias {
+                        Some(b) => Some(TensorView::new(
+                            cuda.resolve_va(b.as_tensor())?,
+                            b.dtype,
+                            vec![c_out],
+                        )?),
+                        None => None,
+                    };
+                    gpu_ops::conv8_3d(
+                        cuda.ops(),
+                        arch,
+                        &TensorView::new(
+                            cuda.resolve_va(&x_q)?,
+                            DType::I8,
+                            vec![n, t_in, h_in, w_in, c_in],
+                        )?,
+                        &TensorView::new(cuda.resolve_va(&x_scales)?, DType::F32, vec![voxels])?,
+                        &TensorView::new(w_va, DType::I8, vec![c_out, trs, c_in])?,
+                        &TensorView::new(ws_va, DType::F32, vec![c_out])?,
+                        bias_view.as_ref(),
+                        None,
+                        &TensorView::new(
+                            cuda.resolve_va(&out)?,
+                            out.dtype(),
+                            vec![n, t_out, h_out, w_out, c_out],
+                        )?,
+                        (cfg.kernel.0 as i32, cfg.kernel.1 as i32, cfg.kernel.2 as i32),
+                        (pt_l as i32, ph as i32, pw as i32),
+                        false,
+                        cuda.compute_stream(),
+                    )?;
+                    Ok(out)
+                });
+            }
+            if is_ndhwc {
+                return Err(Error::Unsupported(format!(
+                    "CUDA dense Conv3d for {:?} requires NCDHW layout (got Layout::Nhwc; use quantized conv8_3d for NDHWC)",
+                    self.weight.key
+                )));
+            }
+            let x_c = contiguous(ctx, x)?;
+            let out = ctx.alloc([n, c_out, t_out, h_out, w_out], x_c.dtype())?;
+            let x_va = cuda.resolve_va(&x_c)?;
+            let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+            let out_va = cuda.resolve_va(&out)?;
+            let bias_va = match &self.bias {
+                Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
+                None => None,
+            };
+            let to_i32 = |v: usize, label: &str| -> Result<i32> {
+                i32::try_from(v).map_err(|_| {
+                    Error::Config(format!(
+                        "CUDA dense Conv3d {:?} {label}={v} exceeds i32::MAX",
+                        self.weight.key
+                    ))
+                })
+            };
+            let n_i = to_i32(n, "n")?;
+            let c_in_i = to_i32(c_in, "c_in")?;
+            let t_in_i = to_i32(t_in, "t_in")?;
+            let h_in_i = to_i32(h_in, "h_in")?;
+            let w_in_i = to_i32(w_in, "w_in")?;
+            let c_out_i = to_i32(c_out, "c_out")?;
+            let kt_i = to_i32(cfg.kernel.0, "kt")?;
+            let kh_i = to_i32(cfg.kernel.1, "kh")?;
+            let kw_i = to_i32(cfg.kernel.2, "kw")?;
+            let st_i = to_i32(cfg.stride.0, "stride_t")?;
+            let sh_i = to_i32(cfg.stride.1, "stride_h")?;
+            let sw_i = to_i32(cfg.stride.2, "stride_w")?;
+            let ptl_i = to_i32(pt_l, "pad_t_left")?;
+            let ptr_i = to_i32(pt_r, "pad_t_right")?;
+            let ph_i = to_i32(ph, "pad_h")?;
+            let pw_i = to_i32(pw, "pad_w")?;
+            match x_c.dtype() {
+                DType::F32 => {
+                    if self.weight.dtype != DType::F32 {
+                        return Err(Error::Config(format!(
+                            "CUDA dense F32 Conv3d {:?} requires F32 weight (got {})",
+                            self.weight.key, self.weight.dtype
+                        )));
+                    }
+                    if let Some(ref b) = self.bias
+                        && b.dtype != DType::F32
+                    {
+                        return Err(Error::Config(format!(
+                            "CUDA dense F32 Conv3d {:?} requires F32 bias (got {})",
+                            self.weight.key, b.dtype
+                        )));
+                    }
+                    cuda.ops().conv3d_f32(
+                        x_va,
+                        w_va,
+                        bias_va,
+                        out_va,
+                        n_i,
+                        c_in_i,
+                        t_in_i,
+                        h_in_i,
+                        w_in_i,
+                        c_out_i,
+                        kt_i,
+                        kh_i,
+                        kw_i,
+                        st_i,
+                        sh_i,
+                        sw_i,
+                        ptl_i,
+                        ptr_i,
+                        ph_i,
+                        pw_i,
+                        cuda.compute_stream(),
+                    )?;
+                    return Ok(out);
+                }
+                DType::Bf16 => {
+                    if self.weight.dtype != DType::Bf16 {
+                        return Err(Error::Config(format!(
+                            "CUDA dense BF16 Conv3d {:?} requires BF16 weight (got {})",
+                            self.weight.key, self.weight.dtype
+                        )));
+                    }
+                    if let Some(ref b) = self.bias
+                        && b.dtype != DType::Bf16
+                    {
+                        return Err(Error::Config(format!(
+                            "CUDA dense BF16 Conv3d {:?} requires BF16 bias (got {})",
+                            self.weight.key, b.dtype
+                        )));
+                    }
+                    cuda.ops().conv3d_bf16(
+                        x_va,
+                        w_va,
+                        bias_va,
+                        out_va,
+                        n_i,
+                        c_in_i,
+                        t_in_i,
+                        h_in_i,
+                        w_in_i,
+                        c_out_i,
+                        kt_i,
+                        kh_i,
+                        kw_i,
+                        st_i,
+                        sh_i,
+                        sw_i,
+                        ptl_i,
+                        ptr_i,
+                        ph_i,
+                        pw_i,
+                        cuda.compute_stream(),
+                    )?;
+                    return Ok(out);
+                }
+                dt => {
+                    return Err(Error::Unsupported(format!(
+                        "CUDA dense Conv3d for {:?} requires F32 or BF16 (got {dt})",
+                        self.weight.key
+                    )));
+                }
+            }
+        }
+
+        let x_c = contiguous(ctx, x)?;
+        let out_shape = if is_ndhwc {
+            [n, t_out, h_out, w_out, c_out]
+        } else {
+            [n, c_out, t_out, h_out, w_out]
+        };
+        let out = ctx
+            .alloc(out_shape, x_c.dtype())?
+            .with_layout(if is_ndhwc {
+                Layout::Nhwc
+            } else {
+                Layout::Contiguous
+            });
+        let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+        let w_vals = ctx.engine().read_weight_f32_cpu(&self.weight)?;
+        let b_vals = match &self.bias {
+            Some(b) => Some(ctx.engine().read_weight_f32_cpu(b)?),
+            None => None,
+        };
+        let (kt, kh, kw) = cfg.kernel;
+        let (st, sh, sw) = cfg.stride;
+        let mut y = vec![0.0f32; n * c_out * t_out * h_out * w_out];
+
+        for bi in 0..n {
+            for oc in 0..c_out {
+                let bias_val = b_vals.as_ref().map_or(0.0f64, |b| f64::from(b[oc]));
+                for ot in 0..t_out {
+                    for oh in 0..h_out {
+                        for ow in 0..w_out {
+                            let mut acc = bias_val;
+                            for ic in 0..c_in {
+                                for dt in 0..kt {
+                                    let it_s = (ot * st + dt) as isize - pt_l as isize;
+                                    if it_s < 0 || it_s >= t_in as isize {
+                                        continue;
+                                    }
+                                    let it = it_s as usize;
+                                    for dy in 0..kh {
+                                        let iy_s = (oh * sh + dy) as isize - ph as isize;
+                                        if iy_s < 0 || iy_s >= h_in as isize {
+                                            continue;
+                                        }
+                                        let iy = iy_s as usize;
+                                        for dx in 0..kw {
+                                            let ix_s = (ow * sw + dx) as isize - pw as isize;
+                                            if ix_s < 0 || ix_s >= w_in as isize {
+                                                continue;
+                                            }
+                                            let ix = ix_s as usize;
+                                            let x_idx = if is_ndhwc {
+                                                ((((bi * t_in + it) * h_in + iy) * w_in + ix)
+                                                    * c_in)
+                                                    + ic
+                                            } else {
+                                                ((((bi * c_in + ic) * t_in + it) * h_in + iy)
+                                                    * w_in)
+                                                    + ix
+                                            };
+                                            let w_idx =
+                                                (((oc * c_in + ic) * kt + dt) * kh + dy) * kw + dx;
+                                            acc += f64::from(x_vals[x_idx])
+                                                * f64::from(w_vals[w_idx]);
+                                        }
+                                    }
+                                }
+                            }
+                            let y_idx = if is_ndhwc {
+                                ((((bi * t_out + ot) * h_out + oh) * w_out + ow) * c_out) + oc
+                            } else {
+                                ((((bi * c_out + oc) * t_out + ot) * h_out + oh) * w_out) + ow
+                            };
+                            y[y_idx] = acc as f32;
+                        }
+                    }
+                }
+            }
+        }
+        ctx.engine().write_tensor_f32_cpu(&out, &y)?;
+        Ok(out)
+    }
+}
+
+/// Boundary padding mode for 1D audio / vocoder convolutions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PadMode1d {
+    /// Zero-pad outside `[0, L)`.
+    #[default]
+    Zero,
+    /// Replicate boundary samples (`x[0]` / `x[L - 1]`), used by BigVGAN Kaiser-sinc `k=12` filters.
+    Replicate,
+    /// Reflect interior samples around boundaries (`pad_left < L && pad_right < L`).
+    Reflect,
+}
+
+impl PadMode1d {
+    #[cfg(feature = "cuda")]
+    #[inline]
+    pub(crate) fn to_c_code(self) -> i32 {
+        match self {
+            Self::Zero => 0,
+            Self::Replicate => 1,
+            Self::Reflect => 2,
+        }
+    }
+}
+
+/// 1D Convolution configuration (strict-FP32 capable for Audio VAE / LTX vocoder).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Conv1dConfig {
+    pub in_channels: usize,
+    pub out_channels: usize,
+    pub kernel: usize,
+    pub stride: usize,
+    pub padding: usize,
+    pub pad_right: Option<usize>,
+    pub pad_mode: PadMode1d,
+    pub dilation: usize,
+    pub groups: usize,
+    pub bias: bool,
+    pub dtype: DType,
+}
+
+impl Conv1dConfig {
+    /// Construct a strict-FP32 1D convolution config (default `DType::F32` for audio fidelity).
+    pub fn new(in_channels: usize, out_channels: usize, kernel: usize) -> Self {
+        Self {
+            in_channels,
+            out_channels,
+            kernel,
+            stride: 1,
+            padding: 0,
+            pad_right: None,
+            pad_mode: PadMode1d::Zero,
+            dilation: 1,
+            groups: 1,
+            bias: true,
+            dtype: DType::F32,
+        }
+    }
+
+    pub fn with_stride(mut self, stride: usize) -> Self {
+        self.stride = stride;
+        self
+    }
+
+    pub fn with_padding(mut self, padding: usize) -> Self {
+        self.padding = padding;
+        self.pad_right = None;
+        self
+    }
+
+    /// Configure asymmetric left/right padding `(pad_left, pad_right)` (e.g. `(5, 6)` for even-kernel
+    /// `k=12` Kaiser-sinc low-pass filters).
+    pub fn with_asymmetric_padding(mut self, pad_left: usize, pad_right: usize) -> Self {
+        self.padding = pad_left;
+        self.pad_right = Some(pad_right);
+        self
+    }
+
+    pub fn with_pad_mode(mut self, pad_mode: PadMode1d) -> Self {
+        self.pad_mode = pad_mode;
+        self
+    }
+
+    /// Effective `(pad_left, pad_right)` padding pair.
+    #[inline]
+    pub fn pad_left_right(&self) -> (usize, usize) {
+        (self.padding, self.pad_right.unwrap_or(self.padding))
+    }
+
+    pub fn with_dilation(mut self, dilation: usize) -> Self {
+        self.dilation = dilation;
+        self
+    }
+
+    pub fn with_groups(mut self, groups: usize) -> Self {
+        self.groups = groups;
+        self
+    }
+
+    pub fn with_bias(mut self, bias: bool) -> Self {
+        self.bias = bias;
+        self
+    }
+
+    pub fn with_dtype(mut self, dtype: DType) -> Self {
+        self.dtype = dtype;
+        self
+    }
+}
+
+/// 1D Convolution (`[N, C_in, L] -> [N, C_out, L_out]`), strict-FP32 capable.
+#[derive(Debug, Clone)]
+pub struct Conv1d {
+    pub weight: WeightTensor,
+    pub bias: Option<WeightTensor>,
+    pub config: Conv1dConfig,
+    pub lora_target: String,
+}
+
+impl Conv1d {
+    pub fn output_len(&self, l_in: usize) -> Result<usize> {
+        let cfg = self.config;
+        let (pad_left, pad_right) = cfg.pad_left_right();
+        let eff_k = cfg.dilation * (cfg.kernel.saturating_sub(1)) + 1;
+        let num = l_in + pad_left + pad_right;
+        if l_in == 0 || cfg.stride == 0 || num < eff_k {
+            return Err(Error::Config(format!(
+                "Conv1d {:?}: invalid length l_in={l_in} for kernel={}, stride={}, pad=({pad_left},{pad_right}), dilation={}",
+                self.weight.key, cfg.kernel, cfg.stride, cfg.dilation
+            )));
+        }
+        if cfg.pad_mode == PadMode1d::Reflect
+            && ((pad_left > 0 && pad_left >= l_in) || (pad_right > 0 && pad_right >= l_in))
+        {
+            return Err(Error::Config(format!(
+                "Conv1d {:?}: reflect pad=({pad_left},{pad_right}) must be strictly < l_in={l_in}",
+                self.weight.key
+            )));
+        }
+        Ok((num - eff_k) / cfg.stride + 1)
+    }
+
+    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+        x.validate_live()?;
+        if x.ndim() != 3 {
+            return Err(Error::Config(format!(
+                "Conv1d {:?} expects 3D [N, C_in, L], got {:?}",
+                self.weight.key,
+                x.shape()
+            )));
+        }
+        if x.dtype() != self.config.dtype {
+            return Err(Error::Config(format!(
+                "Conv1d {:?} strict dtype check failed: input is {}, expected {}",
+                self.weight.key,
+                x.dtype(),
+                self.config.dtype
+            )));
+        }
+        let (n, c_in, l_in) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
+        if c_in != self.config.in_channels {
+            return Err(Error::Config(format!(
+                "Conv1d {:?} input channels {c_in} != configured {}",
+                self.weight.key, self.config.in_channels
+            )));
+        }
+        let l_out = self.output_len(l_in)?;
+        let c_out = self.config.out_channels;
+        #[allow(unused_variables)]
+        let (pad_left, pad_right) = self.config.pad_left_right();
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            if self.config.dtype == DType::F32 {
+                if self.weight.dtype != DType::F32 {
+                    return Err(Error::Config(format!(
+                        "CUDA strict-F32 Conv1d {:?} requires F32 weight (got {})",
+                        self.weight.key, self.weight.dtype
+                    )));
+                }
+                if let Some(ref b) = self.bias
+                    && b.dtype != DType::F32
+                {
+                    return Err(Error::Config(format!(
+                        "CUDA strict-F32 Conv1d {:?} requires F32 bias (got {})",
+                        self.weight.key, b.dtype
+                    )));
+                }
+                let x_c = contiguous(ctx, x)?;
+                let out = ctx.alloc([n, c_out, l_out], DType::F32)?;
+                if out.numel() == 0 {
+                    return Ok(out);
+                }
+                let to_i32 = |v: usize, label: &str| -> Result<i32> {
+                    i32::try_from(v).map_err(|_| {
+                        Error::Config(format!(
+                            "CUDA strict-F32 Conv1d {:?} {label}={v} exceeds i32::MAX",
+                            self.weight.key
+                        ))
+                    })
+                };
+                let cuda = ctx.engine().cuda_inner()?;
+                let bias_va = match &self.bias {
+                    Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
+                    None => None,
+                };
+                cuda.ops().conv1d_f32(
+                    cuda.resolve_va(&x_c)?,
+                    cuda.resolve_va(self.weight.as_tensor())?,
+                    bias_va,
+                    cuda.resolve_va(&out)?,
+                    to_i32(n, "batch")?,
+                    to_i32(c_in, "c_in")?,
+                    to_i32(l_in, "l_in")?,
+                    to_i32(c_out, "c_out")?,
+                    to_i32(self.config.kernel, "kernel")?,
+                    to_i32(self.config.stride, "stride")?,
+                    to_i32(pad_left, "pad_left")?,
+                    to_i32(pad_right, "pad_right")?,
+                    to_i32(self.config.dilation, "dilation")?,
+                    to_i32(self.config.groups, "groups")?,
+                    self.config.pad_mode.to_c_code(),
+                    cuda.compute_stream(),
+                )?;
+                return Ok(out);
+            }
+            if self.config.dtype == DType::Bf16
+                && self.config.groups == 1
+                && self.config.dilation == 1
+                && self.config.pad_mode == PadMode1d::Zero
+                && pad_left == pad_right
+            {
+                let x_4d = contiguous(ctx, x)?.view([n, c_in, 1, l_in])?;
+                let out_4d = ctx.alloc([n, c_out, 1, l_out], DType::Bf16)?;
+                let cuda = ctx.engine().cuda_inner()?;
+                let x_view = TensorView::new(cuda.resolve_va(&x_4d)?, DType::Bf16, vec![n, c_in, 1, l_in])?;
+                let w_view = TensorView::new(
+                    cuda.resolve_va(self.weight.as_tensor())?,
+                    DType::Bf16,
+                    vec![c_out, c_in, 1, self.config.kernel],
+                )?;
+                let y_view = TensorView::new(cuda.resolve_va(&out_4d)?, DType::Bf16, vec![n, c_out, 1, l_out])?;
+                gpu_ops::conv2d_cudnn_bf16(
+                    cuda.ops(),
+                    &x_view,
+                    &w_view,
+                    &y_view,
+                    (1, self.config.stride as i32),
+                    (0, pad_left as i32),
+                    (1, 1),
+                    cuda.cublas_workspace(),
+                    cuda.compute_stream(),
+                )?;
+                if let Some(ref b) = self.bias {
+                    let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                        Error::Kernel(
+                            "CUDA Conv1d bias requires strassen_conv_vae add_nchw_bias_bf16".into(),
+                        )
+                    })?;
+                    conv_ops.add_nchw_bias_bf16(
+                        cuda.resolve_va(&out_4d)?,
+                        cuda.resolve_va(b.as_tensor())?,
+                        n,
+                        c_out,
+                        l_out,
+                        cuda.compute_stream(),
+                    )?;
+                }
+                return out_4d.view([n, c_out, l_out]);
+            }
+            return Err(Error::Unsupported(format!(
+                "CUDA Conv1d does not support dtype={} groups={} dilation={} pad_mode={:?} pad=({pad_left},{pad_right})",
+                self.config.dtype, self.config.groups, self.config.dilation, self.config.pad_mode
+            )));
+        }
+
+        let x_c = contiguous(ctx, x)?;
+        let out = ctx.alloc([n, c_out, l_out], x_c.dtype())?;
+        let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+        let w_vals = ctx.engine().read_weight_f32_cpu(&self.weight)?;
+        let b_vals = match &self.bias {
+            Some(b) => Some(ctx.engine().read_weight_f32_cpu(b)?),
+            None => None,
+        };
+        let cfg = self.config;
+        let cin_g = c_in / cfg.groups;
+        let cout_g = c_out / cfg.groups;
+        let mut y = vec![0.0f32; n * c_out * l_out];
+        for bi in 0..n {
+            for g in 0..cfg.groups {
+                for oc_l in 0..cout_g {
+                    let oc = g * cout_g + oc_l;
+                    let bias_v = b_vals.as_ref().map_or(0.0f64, |b| f64::from(b[oc]));
+                    for ox in 0..l_out {
+                        let mut acc = bias_v;
+                        for ic_l in 0..cin_g {
+                            let ic = g * cin_g + ic_l;
+                            for k in 0..cfg.kernel {
+                                let ix_s = (ox * cfg.stride + k * cfg.dilation) as isize
+                                    - pad_left as isize;
+                                let ix = match cfg.pad_mode {
+                                    PadMode1d::Zero => {
+                                        if ix_s < 0 || ix_s >= l_in as isize {
+                                            continue;
+                                        }
+                                        ix_s as usize
+                                    }
+                                    PadMode1d::Replicate => {
+                                        ix_s.clamp(0, (l_in - 1) as isize) as usize
+                                    }
+                                    PadMode1d::Reflect => {
+                                        if ix_s < 0 {
+                                            (-ix_s) as usize
+                                        } else if ix_s >= l_in as isize {
+                                            (2 * (l_in as isize - 1) - ix_s) as usize
+                                        } else {
+                                            ix_s as usize
+                                        }
+                                    }
+                                };
+                                let x_idx = (bi * c_in + ic) * l_in + ix;
+                                let w_idx = (oc * cin_g + ic_l) * cfg.kernel + k;
+                                acc += f64::from(x_vals[x_idx]) * f64::from(w_vals[w_idx]);
+                            }
+                        }
+                        y[(bi * c_out + oc) * l_out + ox] = acc as f32;
+                    }
+                }
+            }
+        }
+        ctx.engine().write_tensor_f32_cpu(&out, &y)?;
+        Ok(out)
+    }
+}
+
+/// 1D Transposed Convolution configuration (strict-FP32 capable for Audio VAE / LTX vocoder).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ConvTranspose1dConfig {
+    pub in_channels: usize,
+    pub out_channels: usize,
+    pub kernel: usize,
+    pub stride: usize,
+    pub padding: usize,
+    pub output_padding: usize,
+    pub dilation: usize,
+    pub groups: usize,
+    pub bias: bool,
+    pub dtype: DType,
+}
+
+impl ConvTranspose1dConfig {
+    pub fn new(in_channels: usize, out_channels: usize, kernel: usize) -> Self {
+        Self {
+            in_channels,
+            out_channels,
+            kernel,
+            stride: 1,
+            padding: 0,
+            output_padding: 0,
+            dilation: 1,
+            groups: 1,
+            bias: true,
+            dtype: DType::F32,
+        }
+    }
+
+    pub fn with_stride(mut self, stride: usize) -> Self {
+        self.stride = stride;
+        self
+    }
+
+    pub fn with_padding(mut self, padding: usize) -> Self {
+        self.padding = padding;
+        self
+    }
+
+    pub fn with_output_padding(mut self, output_padding: usize) -> Self {
+        self.output_padding = output_padding;
+        self
+    }
+
+    pub fn with_dilation(mut self, dilation: usize) -> Self {
+        self.dilation = dilation;
+        self
+    }
+
+    pub fn with_groups(mut self, groups: usize) -> Self {
+        self.groups = groups;
+        self
+    }
+
+    pub fn with_bias(mut self, bias: bool) -> Self {
+        self.bias = bias;
+        self
+    }
+
+    pub fn with_dtype(mut self, dtype: DType) -> Self {
+        self.dtype = dtype;
+        self
+    }
+}
+
+/// 1D Transposed Convolution (`[N, C_in, L] -> [N, C_out, L_out]`), weight shape
+/// `[in_channels, out_channels / groups, kernel]`, strict-FP32 capable.
+#[derive(Debug, Clone)]
+pub struct ConvTranspose1d {
+    pub weight: WeightTensor,
+    pub bias: Option<WeightTensor>,
+    pub config: ConvTranspose1dConfig,
+    pub lora_target: String,
+}
+
+impl ConvTranspose1d {
+    pub fn output_len(&self, l_in: usize) -> Result<usize> {
+        let cfg = self.config;
+        if l_in == 0 || cfg.stride == 0 {
+            return Err(Error::Config(format!(
+                "ConvTranspose1d {:?}: invalid l_in={l_in}, stride={}",
+                self.weight.key, cfg.stride
+            )));
+        }
+        let term = (l_in - 1) * cfg.stride + cfg.dilation * (cfg.kernel.saturating_sub(1))
+            + cfg.output_padding
+            + 1;
+        let sub = 2 * cfg.padding;
+        if term <= sub {
+            return Err(Error::Config(format!(
+                "ConvTranspose1d {:?}: padding {} too large for l_in={l_in}",
+                self.weight.key, cfg.padding
+            )));
+        }
+        Ok(term - sub)
+    }
+
+    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+        x.validate_live()?;
+        if x.ndim() != 3 {
+            return Err(Error::Config(format!(
+                "ConvTranspose1d {:?} expects 3D [N, C_in, L], got {:?}",
+                self.weight.key,
+                x.shape()
+            )));
+        }
+        if x.dtype() != self.config.dtype {
+            return Err(Error::Config(format!(
+                "ConvTranspose1d {:?} strict dtype check failed: input is {}, expected {}",
+                self.weight.key,
+                x.dtype(),
+                self.config.dtype
+            )));
+        }
+        let (n, c_in, l_in) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
+        if c_in != self.config.in_channels {
+            return Err(Error::Config(format!(
+                "ConvTranspose1d {:?} input channels {c_in} != configured {}",
+                self.weight.key, self.config.in_channels
+            )));
+        }
+        let l_out = self.output_len(l_in)?;
+        let c_out = self.config.out_channels;
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            if self.config.dtype == DType::F32 {
+                if self.weight.dtype != DType::F32 {
+                    return Err(Error::Config(format!(
+                        "CUDA strict-F32 ConvTranspose1d {:?} requires F32 weight (got {})",
+                        self.weight.key, self.weight.dtype
+                    )));
+                }
+                if let Some(ref b) = self.bias
+                    && b.dtype != DType::F32
+                {
+                    return Err(Error::Config(format!(
+                        "CUDA strict-F32 ConvTranspose1d {:?} requires F32 bias (got {})",
+                        self.weight.key, b.dtype
+                    )));
+                }
+                let x_c = contiguous(ctx, x)?;
+                let out = ctx.alloc([n, c_out, l_out], DType::F32)?;
+                if out.numel() == 0 {
+                    return Ok(out);
+                }
+                let to_i32 = |v: usize, label: &str| -> Result<i32> {
+                    i32::try_from(v).map_err(|_| {
+                        Error::Config(format!(
+                            "CUDA strict-F32 ConvTranspose1d {:?} {label}={v} exceeds i32::MAX",
+                            self.weight.key
+                        ))
+                    })
+                };
+                let cuda = ctx.engine().cuda_inner()?;
+                let bias_va = match &self.bias {
+                    Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
+                    None => None,
+                };
+                cuda.ops().conv_transpose1d_f32(
+                    cuda.resolve_va(&x_c)?,
+                    cuda.resolve_va(self.weight.as_tensor())?,
+                    bias_va,
+                    cuda.resolve_va(&out)?,
+                    to_i32(n, "batch")?,
+                    to_i32(c_in, "c_in")?,
+                    to_i32(l_in, "l_in")?,
+                    to_i32(c_out, "c_out")?,
+                    to_i32(self.config.kernel, "kernel")?,
+                    to_i32(self.config.stride, "stride")?,
+                    to_i32(self.config.padding, "padding")?,
+                    to_i32(self.config.output_padding, "output_padding")?,
+                    to_i32(self.config.dilation, "dilation")?,
+                    to_i32(self.config.groups, "groups")?,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(out);
+            }
+            return Err(Error::Unsupported(format!(
+                "CUDA ConvTranspose1d requires strict F32 (got {}; never silently downcasts FP32 to BF16)",
+                self.config.dtype
+            )));
+        }
+
+        let x_c = contiguous(ctx, x)?;
+        let out = ctx.alloc([n, c_out, l_out], x_c.dtype())?;
+        let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+        let w_vals = ctx.engine().read_weight_f32_cpu(&self.weight)?;
+        let b_vals = match &self.bias {
+            Some(b) => Some(ctx.engine().read_weight_f32_cpu(b)?),
+            None => None,
+        };
+        let cfg = self.config;
+        let cin_g = c_in / cfg.groups;
+        let cout_g = c_out / cfg.groups;
+        let mut y = vec![0.0f64; n * c_out * l_out];
+        if let Some(ref b) = b_vals {
+            for bi in 0..n {
+                for oc in 0..c_out {
+                    let bv = f64::from(b[oc]);
+                    for ox in 0..l_out {
+                        y[(bi * c_out + oc) * l_out + ox] = bv;
+                    }
+                }
+            }
+        }
+        for bi in 0..n {
+            for g in 0..cfg.groups {
+                for ic_l in 0..cin_g {
+                    let ic = g * cin_g + ic_l;
+                    for ix in 0..l_in {
+                        let xv = f64::from(x_vals[(bi * c_in + ic) * l_in + ix]);
+                        for oc_l in 0..cout_g {
+                            let oc = g * cout_g + oc_l;
+                            for k in 0..cfg.kernel {
+                                let ox_s = (ix * cfg.stride + k * cfg.dilation) as isize
+                                    - cfg.padding as isize;
+                                if ox_s < 0 || ox_s >= l_out as isize {
+                                    continue;
+                                }
+                                let ox = ox_s as usize;
+                                let w_idx = (ic * cout_g + oc_l) * cfg.kernel + k;
+                                y[(bi * c_out + oc) * l_out + ox] += xv * f64::from(w_vals[w_idx]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let y_f32: Vec<f32> = y.into_iter().map(|v| v as f32).collect();
+        ctx.engine().write_tensor_f32_cpu(&out, &y_f32)?;
+        Ok(out)
+    }
+}

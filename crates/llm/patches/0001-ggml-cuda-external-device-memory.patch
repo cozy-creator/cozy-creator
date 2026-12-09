@@ -1,0 +1,266 @@
+diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
+index 1cd81ee..27e4ed1 100644
+--- a/ggml/include/ggml-cuda.h
++++ b/ggml/include/ggml-cuda.h
+@@ -33,6 +33,26 @@ GGML_BACKEND_API bool ggml_backend_cuda_allreduce_tensor(ggml_backend_t * backen
+ // pinned host buffer for use with the CPU backend for faster copies between CPU and GPU
+ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type(void);
+ 
++// External device memory, for an application that owns the GPU's memory itself (one allocator per process).
++// alloc returns `size` bytes on `device`, or NULL when it has none to give; free gives them back once the device has
++// finished with them. Set before the device's first backend or buffer: every allocation ggml-cuda makes on it (its
++// buffers, its pool and cuBLAS's workspace) then comes from `allocator`. NULL goes back to cudaMalloc.
++typedef struct ggml_backend_cuda_allocator {
++    void * (*alloc)(void * ctx, int device, size_t size);
++    void   (*free) (void * ctx, int device, void * ptr, size_t size);
++    void * ctx;
++} ggml_backend_cuda_allocator;
++GGML_BACKEND_API void ggml_backend_cuda_set_allocator(int device, const ggml_backend_cuda_allocator * allocator);
++
++// A CUDA buffer type whose buffers the caller places: alloc_n gets every tensor of an allocation before any is placed
++// and returns their buffer, made of ggml_backend_cuda_buffer_from_ptr buffers (several: ggml_backend_multi_buffer_alloc_buffer).
++typedef ggml_backend_buffer_t (*ggml_backend_cuda_place_fn)(void * ctx, ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors);
++GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type_placed(int device, ggml_backend_cuda_place_fn alloc_n, void * ctx);
++// A buffer of `buft` (a CUDA buffer type) over `size` bytes at `ptr` that the caller owns and fills: ggml writes nothing
++// there on its own, and calls release(release_ctx) when it frees the buffer.
++GGML_BACKEND_API ggml_backend_buffer_t ggml_backend_cuda_buffer_from_ptr(ggml_backend_buffer_type_t buft, void * ptr, size_t size,
++                                                                          void (*release)(void *), void * release_ctx);
++
+ GGML_BACKEND_API int  ggml_backend_cuda_get_device_count(void);
+ GGML_BACKEND_API void ggml_backend_cuda_get_device_description(int device, char * description, size_t description_size);
+ GGML_BACKEND_API void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total);
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index bfbd6b6..0c3fed7 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1378,6 +1378,9 @@ struct ggml_tensor_extra_gpu {
+ struct ggml_cuda_graph;
+ struct ggml_cuda_stream_context;
+ 
++// device memory from the application's allocator when it set one (ggml_backend_cuda_set_allocator), else cudaMalloc
++cudaError_t ggml_cuda_device_malloc_external(void ** ptr, size_t size, int device);
++
+ struct ggml_backend_cuda_context {
+     int device;
+     std::string name;
+@@ -1445,7 +1448,7 @@ struct ggml_backend_cuda_context {
+                 cublas_workspace_sizes[device] = (cc >= GGML_CUDA_CC_HOPPER) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
+ #endif
+             }
+-            CUDA_CHECK(cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
++            CUDA_CHECK(ggml_cuda_device_malloc_external(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device], device));
+             CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
+ #endif
+         }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index cdd889c..5108239 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -191,8 +191,33 @@ static int ggml_cuda_op_offload_min_batch() {
+     return min_batch;
+ }
+ 
++static ggml_backend_cuda_allocator ggml_cuda_allocators[GGML_CUDA_MAX_DEVICES] = {};
++
++void ggml_backend_cuda_set_allocator(int device, const ggml_backend_cuda_allocator * allocator) {
++    GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
++    if (allocator != nullptr) {
++        GGML_ASSERT(allocator->alloc != nullptr && allocator->free != nullptr);
++    }
++    ggml_cuda_allocators[device] = allocator ? *allocator : ggml_backend_cuda_allocator{};
++}
++
++static bool ggml_cuda_allocator_set(int device) {
++    return device >= 0 && device < GGML_CUDA_MAX_DEVICES &&
++           ggml_cuda_allocators[device].alloc != nullptr &&
++           ggml_cuda_allocators[device].free != nullptr;
++}
++
+ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
+     ggml_cuda_set_device(device);
++    if (ggml_cuda_allocator_set(device)) {
++        if (size == 0) {
++            *ptr = nullptr;
++            return cudaSuccess;
++        }
++        const ggml_backend_cuda_allocator & a = ggml_cuda_allocators[device];
++        *ptr = a.alloc(a.ctx, device, size);
++        return *ptr ? cudaSuccess : cudaErrorMemoryAllocation;
++    }
+     cudaError_t err;
+     if (ggml_cuda_unified_memory_enabled()) {
+         err = cudaMallocManaged(ptr, size);
+@@ -221,6 +246,24 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
+     return err;
+ }
+ 
++static cudaError_t ggml_cuda_device_free(void * ptr, size_t size, int device) {
++    if (ptr == nullptr) {
++        return cudaSuccess;
++    }
++    ggml_cuda_set_device(device);
++    if (ggml_cuda_allocator_set(device)) {
++        cudaError_t err = cudaDeviceSynchronize();
++        const ggml_backend_cuda_allocator & a = ggml_cuda_allocators[device];
++        a.free(a.ctx, device, ptr, size);
++        return err;
++    }
++    return cudaFree(ptr);
++}
++
++cudaError_t ggml_cuda_device_malloc_external(void ** ptr, size_t size, int device) {
++    return ggml_cuda_device_malloc(ptr, size, device);
++}
++
+ #if defined(GGML_USE_HIP)
+ static int ggml_cuda_parse_id(const char * devName) {
+     // A list of possible Target IDs can be found under the rocclr/clr repo in device.cpp
+@@ -475,7 +518,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+         for (int i = 0; i < MAX_BUFFERS; ++i) {
+             ggml_cuda_buffer & b = buffer_pool[i];
+             if (b.ptr != nullptr) {
+-                CUDA_CHECK(cudaFree(b.ptr));
++                CUDA_CHECK(ggml_cuda_device_free(b.ptr, b.size, device));
+                 pool_size -= b.size;
+                 b.ptr  = nullptr;
+                 b.size = 0;
+@@ -573,8 +616,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+             }
+         }
+         GGML_LOG_DEBUG(GGML_CUDA_NAME " buffer pool full, increase MAX_CUDA_BUFFERS\n");
+-        ggml_cuda_set_device(device);
+-        CUDA_CHECK(cudaFree(ptr));
++        CUDA_CHECK(ggml_cuda_device_free(ptr, size, device));
+         pool_size -= size;
+         invalidate_cuda_graphs();
+     }
+@@ -766,8 +808,7 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
+     }
+ 
+     void free(void * ptr, size_t size) override {
+-        ggml_cuda_set_device(device);
+-        CUDA_CHECK(cudaFree(ptr));
++        CUDA_CHECK(ggml_cuda_device_free(ptr, size, device));
+         pool_size -= size;
+     }
+ };
+@@ -779,7 +820,7 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
+         return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_debug(device));
+     }
+ #if defined(GGML_USE_VMM)
+-    if (ggml_cuda_info().devices[device].vmm) {
++    if (ggml_cuda_info().devices[device].vmm && !ggml_cuda_allocator_set(device)) {
+         return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm(device));
+     }
+ #endif // defined(GGML_USE_VMM)
+@@ -927,7 +968,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+                 CUBLAS_CHECK(cublasDestroy(cublas_handles[i][j]));
+             }
+             if (cublas_workspaces[i][j] != nullptr) {
+-                CUDA_CHECK(cudaFree(cublas_workspaces[i][j]));
++                CUDA_CHECK(ggml_cuda_device_free(cublas_workspaces[i][j], cublas_workspace_sizes[i], i));
+             }
+         }
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+@@ -944,15 +985,26 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+ struct ggml_backend_cuda_buffer_context {
+     int device;
+     void * dev_ptr = nullptr;
++    size_t size = 0;
+     std::string name;
++    // the caller's memory (ggml_backend_cuda_buffer_from_ptr): released through it, never written on ggml's own
++    void (*release)(void *) = nullptr;
++    void * release_ctx = nullptr;
++    bool external = false;
+ 
+-    ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
+-        device(device), dev_ptr(dev_ptr),
++    ggml_backend_cuda_buffer_context(int device, void * dev_ptr, size_t size) :
++        device(device), dev_ptr(dev_ptr), size(size),
+         name(GGML_CUDA_NAME + std::to_string(device)) {
+     }
+ 
+     ~ggml_backend_cuda_buffer_context() {
+-        CUDA_CHECK(cudaFree(dev_ptr));
++        if (external) {
++            if (release) {
++                release(release_ctx);
++            }
++            return;
++        }
++        CUDA_CHECK(ggml_cuda_device_free(dev_ptr, size, device));
+     }
+ };
+ 
+@@ -978,7 +1030,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
+         return GGML_STATUS_SUCCESS;
+     }
+ 
+-    if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
++    if (!ctx->external && ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+         // initialize padding to 0 to avoid possible NaN values
+         const size_t original_size = ggml_nbytes(tensor);
+         const size_t padded_size = ggml_backend_buft_get_alloc_size(buffer->buft, tensor);
+@@ -1183,6 +1235,9 @@ static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
+ struct ggml_backend_cuda_buffer_type_context {
+     int device;
+     std::string name;
++    // a placed buffer type's (ggml_backend_cuda_buffer_type_placed)
++    ggml_backend_cuda_place_fn place = nullptr;
++    void * place_ctx = nullptr;
+ };
+ 
+ static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
+@@ -1209,7 +1264,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
+         return nullptr;
+     }
+ 
+-    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
++    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr, size);
+ 
+     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+ }
+@@ -1276,6 +1331,43 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+     return &ggml_backend_cuda_buffer_types[device];
+ }
+ 
++static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_placed_alloc_n(ggml_backend_buffer_type_t buft, ggml_tensor ** tensors, int n_tensors) {
++    ggml_backend_cuda_buffer_type_context * ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
++    return ctx->place(ctx->place_ctx, buft, tensors, n_tensors);
++}
++
++static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_placed_alloc(ggml_backend_buffer_type_t buft, size_t size) {
++    GGML_UNUSED(size);
++    GGML_LOG_ERROR("%s: a placed buffer type allocates only its tensors (alloc_buffer_n)\n", ggml_backend_buft_name(buft));
++    return nullptr;
++}
++
++ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type_placed(int device, ggml_backend_cuda_place_fn alloc_n, void * ctx) {
++    if (device < 0 || device >= ggml_backend_cuda_get_device_count() || alloc_n == nullptr) {
++        return nullptr;
++    }
++    ggml_backend_buffer_type_i iface = ggml_backend_cuda_buffer_type_interface;
++    iface.alloc_buffer   = ggml_backend_cuda_buffer_type_placed_alloc;
++    iface.alloc_buffer_n = ggml_backend_cuda_buffer_type_placed_alloc_n;
++    auto * buft_ctx = new ggml_backend_cuda_buffer_type_context{device, GGML_CUDA_NAME + std::to_string(device) + "_Placed", alloc_n, ctx};
++    return new ggml_backend_buffer_type{
++        /* .iface    = */ iface,
++        /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
++        /* .context  = */ buft_ctx,
++    };
++}
++
++ggml_backend_buffer_t ggml_backend_cuda_buffer_from_ptr(ggml_backend_buffer_type_t buft, void * ptr, size_t size,
++                                                         void (*release)(void *), void * release_ctx) {
++    GGML_ASSERT(ggml_backend_buft_is_cuda(buft));
++    ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
++    auto * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, ptr, size);
++    ctx->external    = true;
++    ctx->release     = release;
++    ctx->release_ctx = release_ctx;
++    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
++}
++
+ // Communication context for multi-GPU AllReduce during tensor parallelism.
+ //
+ // Created once per meta backend instance.  Resources for the selected mode

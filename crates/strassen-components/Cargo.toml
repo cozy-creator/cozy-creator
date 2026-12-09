@@ -1,0 +1,31 @@
+[package]
+name = "strassen-components"
+description = "Shared cross-model neural, scheduler, manifest, RoPE, and deterministic fixture components for Cozy's Rust model runtimes over crates/strassen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "strassen_components"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar execution forwarded to strassen.
+cuda = ["strassen/cuda"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+strassen = { path = "../strassen" }
+strassen-media.workspace = true
+tensorfs = { workspace = true, default-features = false }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

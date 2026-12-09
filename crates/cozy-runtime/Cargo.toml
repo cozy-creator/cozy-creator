@@ -1,0 +1,70 @@
+[package]
+name = "cozy-runtime"
+description = "Persistent zero-Python Rust executor-api GPU worker process dispatching Cozy's flagship models over crates/strassen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "cozy_runtime"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cozy-runtime"
+path = "src/main.rs"
+
+[[bin]]
+name = "bench_ulysses"
+path = "src/bin/bench_ulysses.rs"
+
+[features]
+default = []
+# Real CUDA Driver / cuBLASLt / NCCL / Strassen kernel sidecar + varena VMM GPU execution across all Tier-1 + Tier-2 models.
+cuda = [
+    "strassen/cuda",
+    "strassen-components/cuda",
+    "birefnet/cuda",
+    "flux-2/cuda",
+    "flux-3-klein/cuda",
+    "krea-2/cuda",
+    "minimax-h3/cuda",
+    "moss-image/cuda",
+    "ltx-2-5/cuda",
+    "qwen-image-2/cuda",
+    "relayvsr/cuda",
+    "sdxl/cuda",
+    "upscale-dat2/cuda",
+]
+
+[dependencies]
+birefnet = { path = "../models/birefnet" }
+clap.workspace = true
+platform = { workspace = true, features = ["seams-core"] }
+strassen = { path = "../strassen" }
+strassen-components.workspace = true
+strassen-media.workspace = true
+executor-api.workspace = true
+flux-2 = { path = "../models/flux-2" }
+flux-3-klein = { path = "../models/flux-3-klein" }
+krea-2 = { path = "../models/krea-2" }
+ltx-2-5 = { path = "../models/ltx-2.5" }
+minimax-h3 = { path = "../models/minimax-h3" }
+moss-image = { path = "../models/moss-image" }
+qwen-image-2 = { path = "../models/qwen-image-2" }
+relayvsr = { path = "../models/relayvsr" }
+sdxl = { path = "../models/sdxl" }
+upscale-dat2 = { path = "../models/upscale-dat2" }
+serde.workspace = true
+serde_json.workspace = true
+tensorfs = { workspace = true, default-features = false }
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

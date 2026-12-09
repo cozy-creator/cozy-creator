@@ -692,8 +692,8 @@ impl Keybag {
     }
 }
 
-/// A passphrase slot's lanes: the machine's, at most `KDF_MAX_LANES`. The same work in parallel,
-/// stored with the slot so any machine opens it.
+/// A passphrase slot's lanes: the machine's, at most `KDF_MAX_LANES`, stored with the slot so any
+/// machine opens it.
 fn machine_lanes() -> u32 {
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     u32::try_from(cores).unwrap_or(KDF_MAX_LANES).clamp(1, KDF_MAX_LANES)

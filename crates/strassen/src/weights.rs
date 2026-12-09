@@ -1,0 +1,2628 @@
+//! Direct in-process `tensorfs` `cozytensors` weight resolver and `varena` `Region` binder.
+//!
+//! Supports Cozy's production weight lanes (`bf16`, `fp16`, `fp8.rowwise`, `fp8.tensorwise`,
+//! `int8.convrot`, `nvfp4`, `svdq.nvfp4`, `w4a8.convrot`), validates every logical shape,
+//! dtype, and encoded part role against a [`DitArchitecture`], and packs each block's tensors
+//! into 256-byte-aligned `varena` `Region` layouts for zero-copy streaming into stable VAs.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use tensorfs::format::{Body, Dtype, Header, Location, Tensor};
+
+use crate::models::{BlockGroupKind, DitArchitecture, ExpectedTensor};
+use crate::{Error, Result};
+
+pub use crate::kernels::QuantLane;
+
+/// Alignment of tensor parts inside a packed `varena` `Region` (matches
+/// `varena_client::Gpu::region_parts` and CUDA TMA/vectorized load alignment).
+pub const VARENA_PART_ALIGN: u64 = 256;
+
+/// Detect the quantization lane from a `tensorfs::format::Tensor`.
+pub fn quant_lane_from_tensor(tensor: &Tensor) -> Result<QuantLane> {
+    match &tensor.body {
+        Body::Data(_) => match tensor.dtype {
+            Dtype::BF16 => Ok(QuantLane::Bf16),
+            Dtype::F16 => Ok(QuantLane::Fp16),
+            Dtype::F32 => Ok(QuantLane::Bf16), // small f32 buffers (e.g. norms/bn) ride in unquantized lane
+            Dtype::I64 | Dtype::I32 => Ok(QuantLane::Bf16), // integer index/counter buffers (e.g. relative_position_index, bn.num_batches_tracked) ride verbatim in unquantized lane
+            Dtype::F8_E4M3 | Dtype::F8_E5M2 => Ok(QuantLane::Fp8Tensorwise),
+            ref other => Err(Error::Weights(format!(
+                "tensor {:?}: unsupported plain dtype {other}",
+                tensor.key
+            ))),
+        },
+        Body::Encoded { encoding, .. } => match encoding.scheme.as_str() {
+            "int8.convrot" => Ok(QuantLane::Int8ConvRot),
+            "fp8.rowwise" => Ok(QuantLane::Fp8Rowwise),
+            "fp8.tensorwise" => Ok(QuantLane::Fp8Tensorwise),
+            "nvfp4" => Ok(QuantLane::Nvfp4),
+            "svdq.nvfp4" => Ok(QuantLane::SvdqNvfp4),
+            "w4a8.convrot" => Ok(QuantLane::W4A8ConvRot),
+            other => Err(Error::Weights(format!(
+                "tensor {:?}: unsupported quantization scheme {other:?}",
+                tensor.key
+            ))),
+        },
+    }
+}
+
+/// One stored byte range belonging to a resolved tensor (plain data or one encoded part).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundPart {
+    /// Empty `""` for plain `Body::Data`, or the encoded part's role (`"weight"`, `"scale"`, etc.).
+    pub role: String,
+    pub dtype: String,
+    pub shape: Vec<u64>,
+    /// Offset in bytes inside the owning `varena` `Region` (256-byte aligned).
+    pub region_offset: u64,
+    pub length: u64,
+    /// Source location inside the `cozytensors` chunk table.
+    pub chunk: u64,
+    pub chunk_offset: u64,
+}
+
+/// One validated tensor bound into a `varena` `Region`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundTensor {
+    pub key: String,
+    pub logical_dtype: String,
+    pub logical_shape: Vec<u64>,
+    pub lane: QuantLane,
+    pub stored_bytes: u64,
+    pub logical_bytes: u64,
+    pub parts: Vec<BoundPart>,
+}
+
+/// Packed layout of one `varena` `Region` (either the pinned shared group or one DiT block).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockRegionLayout {
+    pub name: String,
+    pub kind: BlockGroupKind,
+    /// Packed aligned total size in bytes to reserve/map in `varena`.
+    pub aligned_bytes: u64,
+    pub raw_stored_bytes: u64,
+    pub logical_bytes: u64,
+    pub dominant_lane: QuantLane,
+    pub tensors: Vec<BoundTensor>,
+}
+
+/// Complete resolved weight plan for a flagship DiT checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedModelWeights {
+    pub component: String,
+    pub dominant_lane: QuantLane,
+    pub total_tensors: usize,
+    pub total_stored_bytes: u64,
+    pub total_logical_bytes: u64,
+    pub pinned: BlockRegionLayout,
+    pub blocks: Vec<BlockRegionLayout>,
+}
+
+impl ResolvedModelWeights {
+    /// Repack all pinned and block regions using each tensor's logical BF16 byte size
+    /// (preserving `chunk`/`chunk_offset` when already plain BF16, and resizing encoded tensors
+    /// so TensorFS decoded BF16 bytes fit without overflow).
+    pub fn repack_logical_bf16(&self) -> Self {
+        self.repack_for_execution(false)
+    }
+
+    /// Repack all pinned and block regions for GPU execution: keeps plain BF16/FP16 tensors
+    /// verbatim, keeps native `int8.convrot` (`weight` I8 + `scale` F32) tensors verbatim when
+    /// `allow_int8_convrot` is true, and repacks any other encoded tensors as decoded logical BF16.
+    pub fn repack_for_execution(&self, allow_int8_convrot: bool) -> Self {
+        let repack_layout = |layout: &BlockRegionLayout| -> BlockRegionLayout {
+            let tensors = layout
+                .tensors
+                .iter()
+                .map(|t| {
+                    if (t.parts.len() == 1 && t.parts[0].role.is_empty())
+                        || (allow_int8_convrot && t.lane == QuantLane::Int8ConvRot)
+                    {
+                        t.clone()
+                    } else {
+                        BoundTensor {
+                            key: t.key.clone(),
+                            logical_dtype: "bf16".into(),
+                            logical_shape: t.logical_shape.clone(),
+                            lane: QuantLane::Bf16,
+                            stored_bytes: t.logical_bytes,
+                            logical_bytes: t.logical_bytes,
+                            parts: vec![BoundPart {
+                                role: "decoded_bf16".into(),
+                                dtype: "bf16".into(),
+                                shape: t.logical_shape.clone(),
+                                region_offset: 0,
+                                length: t.logical_bytes,
+                                chunk: 0,
+                                chunk_offset: 0,
+                            }],
+                        }
+                    }
+                })
+                .collect();
+            pack_region(&layout.name, layout.kind, tensors)
+        };
+        let pinned = repack_layout(&self.pinned);
+        let blocks: Vec<BlockRegionLayout> = self.blocks.iter().map(repack_layout).collect();
+        let total_stored_bytes =
+            pinned.raw_stored_bytes + blocks.iter().map(|b| b.raw_stored_bytes).sum::<u64>();
+        let dominant_lane = blocks
+            .first()
+            .map_or(QuantLane::Bf16, |b| b.dominant_lane);
+        Self {
+            component: self.component.clone(),
+            dominant_lane,
+            total_tensors: self.total_tensors,
+            total_stored_bytes,
+            total_logical_bytes: self.total_logical_bytes,
+            pinned,
+            blocks,
+        }
+    }
+}
+
+/// Round `offset` up to the next multiple of `VARENA_PART_ALIGN` (256 bytes).
+#[inline]
+pub fn align_up_256(offset: u64) -> u64 {
+    let mask = VARENA_PART_ALIGN - 1;
+    (offset + mask) & !mask
+}
+
+/// Resolves and validates a `tensorfs::format::Header` against a [`DitArchitecture`].
+pub struct CheckpointResolver;
+
+impl CheckpointResolver {
+    /// Build a synthetic BF16 `ResolvedModelWeights` layout directly from a [`DitArchitecture`]
+    /// without needing a `.cozytensors` file on disk (used for `--bench-flux2 --synthetic` and
+    /// unit tests).
+    pub fn synthetic_bf16(arch: &dyn DitArchitecture) -> Result<ResolvedModelWeights> {
+        let expected = arch.expected_tensors();
+        let expected_by_key: BTreeMap<&str, &ExpectedTensor> =
+            expected.iter().map(|e| (e.key.as_str(), e)).collect();
+
+        let mut pinned_tensors = Vec::new();
+        let mut blocks = Vec::new();
+
+        for group in arch.block_groups() {
+            let mut group_tensors = Vec::new();
+            for key in &group.tensor_keys {
+                let Some(exp) = expected_by_key.get(key.as_str()).copied() else {
+                    return Err(Error::Weights(format!(
+                        "internal architecture mismatch: group {:?} references unknown key {:?}",
+                        group.name, key
+                    )));
+                };
+                let elem_count: u64 = exp.shape.iter().copied().product();
+                let byte_len = elem_count.checked_mul(2).ok_or_else(|| {
+                    Error::Weights(format!("synthetic tensor {:?} size overflow", exp.key))
+                })?;
+                group_tensors.push(BoundTensor {
+                    key: exp.key.clone(),
+                    logical_dtype: "bf16".into(),
+                    logical_shape: exp.shape.clone(),
+                    lane: QuantLane::Bf16,
+                    stored_bytes: byte_len,
+                    logical_bytes: byte_len,
+                    parts: vec![BoundPart {
+                        role: String::new(),
+                        dtype: "bf16".into(),
+                        shape: exp.shape.clone(),
+                        region_offset: 0,
+                        length: byte_len,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    }],
+                });
+            }
+            let layout = pack_region(&group.name, group.kind, group_tensors);
+            if group.kind == BlockGroupKind::StreamedBlock {
+                blocks.push(layout);
+            } else {
+                pinned_tensors.extend(layout.tensors);
+            }
+        }
+
+        let pinned = pack_region("pinned_shared", BlockGroupKind::PinnedShared, pinned_tensors);
+        let total_tensors =
+            pinned.tensors.len() + blocks.iter().map(|b| b.tensors.len()).sum::<usize>();
+        let total_stored_bytes =
+            pinned.raw_stored_bytes + blocks.iter().map(|b| b.raw_stored_bytes).sum::<u64>();
+        let total_logical_bytes =
+            pinned.logical_bytes + blocks.iter().map(|b| b.logical_bytes).sum::<u64>();
+
+        Ok(ResolvedModelWeights {
+            component: arch.component_name().to_owned(),
+            dominant_lane: QuantLane::Bf16,
+            total_tensors,
+            total_stored_bytes,
+            total_logical_bytes,
+            pinned,
+            blocks,
+        })
+    }
+
+    /// Build a synthetic `int8.convrot` `ResolvedModelWeights` layout directly from a
+    /// [`DitArchitecture`]: quantizable 2D block linears use `(weight: i8 [N, K], scale: f32 [N])`,
+    /// while pinned shared tensors and 1D norms stay BF16.
+    pub fn synthetic_int8_convrot(arch: &dyn DitArchitecture) -> Result<ResolvedModelWeights> {
+        let expected = arch.expected_tensors();
+        let expected_by_key: BTreeMap<&str, &ExpectedTensor> =
+            expected.iter().map(|e| (e.key.as_str(), e)).collect();
+
+        let mut pinned_tensors = Vec::new();
+        let mut blocks = Vec::new();
+
+        for group in arch.block_groups() {
+            let mut group_tensors = Vec::new();
+            for key in &group.tensor_keys {
+                let Some(exp) = expected_by_key.get(key.as_str()).copied() else {
+                    return Err(Error::Weights(format!(
+                        "internal architecture mismatch: group {:?} references unknown key {:?}",
+                        group.name, key
+                    )));
+                };
+                let elem_count: u64 = exp.shape.iter().copied().product();
+                let logical_bytes = elem_count.checked_mul(2).ok_or_else(|| {
+                    Error::Weights(format!("synthetic tensor {:?} size overflow", exp.key))
+                })?;
+                if group.kind == BlockGroupKind::StreamedBlock
+                    && exp.quantizable
+                    && exp.shape.len() == 2
+                {
+                    let rows = exp.shape[0];
+                    let w_bytes = elem_count;
+                    let s_bytes = rows.checked_mul(4).ok_or_else(|| {
+                        Error::Weights(format!("synthetic scale {:?} size overflow", exp.key))
+                    })?;
+                    group_tensors.push(BoundTensor {
+                        key: exp.key.clone(),
+                        logical_dtype: "bf16".into(),
+                        logical_shape: exp.shape.clone(),
+                        lane: QuantLane::Int8ConvRot,
+                        stored_bytes: w_bytes + s_bytes,
+                        logical_bytes,
+                        parts: vec![
+                            BoundPart {
+                                role: "weight".into(),
+                                dtype: "i8".into(),
+                                shape: exp.shape.clone(),
+                                region_offset: 0,
+                                length: w_bytes,
+                                chunk: 0,
+                                chunk_offset: 0,
+                            },
+                            BoundPart {
+                                role: "scale".into(),
+                                dtype: "f32".into(),
+                                shape: vec![rows],
+                                region_offset: 0,
+                                length: s_bytes,
+                                chunk: 0,
+                                chunk_offset: 0,
+                            },
+                        ],
+                    });
+                } else {
+                    group_tensors.push(BoundTensor {
+                        key: exp.key.clone(),
+                        logical_dtype: "bf16".into(),
+                        logical_shape: exp.shape.clone(),
+                        lane: QuantLane::Bf16,
+                        stored_bytes: logical_bytes,
+                        logical_bytes,
+                        parts: vec![BoundPart {
+                            role: String::new(),
+                            dtype: "bf16".into(),
+                            shape: exp.shape.clone(),
+                            region_offset: 0,
+                            length: logical_bytes,
+                            chunk: 0,
+                            chunk_offset: 0,
+                        }],
+                    });
+                }
+            }
+            let layout = pack_region(&group.name, group.kind, group_tensors);
+            if group.kind == BlockGroupKind::StreamedBlock {
+                blocks.push(layout);
+            } else {
+                pinned_tensors.extend(layout.tensors);
+            }
+        }
+
+        let pinned = pack_region("pinned_shared", BlockGroupKind::PinnedShared, pinned_tensors);
+        let total_tensors =
+            pinned.tensors.len() + blocks.iter().map(|b| b.tensors.len()).sum::<usize>();
+        let total_stored_bytes =
+            pinned.raw_stored_bytes + blocks.iter().map(|b| b.raw_stored_bytes).sum::<u64>();
+        let total_logical_bytes =
+            pinned.logical_bytes + blocks.iter().map(|b| b.logical_bytes).sum::<u64>();
+
+        Ok(ResolvedModelWeights {
+            component: arch.component_name().to_owned(),
+            dominant_lane: QuantLane::Int8ConvRot,
+            total_tensors,
+            total_stored_bytes,
+            total_logical_bytes,
+            pinned,
+            blocks,
+        })
+    }
+
+    /// Validate every required tensor key, logical shape, dtype, and encoded part role in
+    /// `header`, then pack pinned shared weights and per-block weights into 256-byte-aligned
+    /// `varena` `Region` layouts.
+    pub fn resolve(
+        header: &Header,
+        arch: &dyn DitArchitecture,
+    ) -> Result<ResolvedModelWeights> {
+        let component_name = arch.component_name();
+        let component = header.component(component_name).ok_or_else(|| {
+            Error::Weights(format!(
+                "checkpoint missing component {component_name:?} required by {}",
+                arch.variant_name()
+            ))
+        })?;
+
+        let by_key: BTreeMap<&str, &Tensor> = component
+            .tensors
+            .iter()
+            .map(|t| (t.key.as_str(), t))
+            .collect();
+
+        let expected = arch.expected_tensors();
+        let expected_by_key: BTreeMap<&str, &ExpectedTensor> =
+            expected.iter().map(|e| (e.key.as_str(), e)).collect();
+
+        // Validate every expected tensor exists and matches shape + lane constraints.
+        let mut validated: BTreeMap<String, BoundTensor> = BTreeMap::new();
+        for exp in &expected {
+            let Some(tensor) = by_key.get(exp.key.as_str()).copied() else {
+                if exp.optional {
+                    continue;
+                }
+                return Err(Error::Weights(format!(
+                    "{component_name}: missing required tensor {:?}",
+                    exp.key
+                )));
+            };
+            let bound = validate_tensor(component_name, tensor, exp)?;
+            validated.insert(exp.key.clone(), bound);
+        }
+
+        // Pack into `BlockRegionLayout`s according to the architecture's block groups.
+        let mut pinned_tensors = Vec::new();
+        let mut blocks = Vec::new();
+        let mut lane_counts: BTreeMap<QuantLane, usize> = BTreeMap::new();
+
+        for group in arch.block_groups() {
+            let mut group_tensors = Vec::new();
+            for key in &group.tensor_keys {
+                if let Some(t) = validated.get(key) {
+                    group_tensors.push(t.clone());
+                } else if expected_by_key
+                    .get(key.as_str())
+                    .is_some_and(|e| e.optional)
+                {
+                    continue;
+                } else {
+                    return Err(Error::Weights(format!(
+                        "internal architecture mismatch: group {:?} references unresolved key {:?}",
+                        group.name, key
+                    )));
+                }
+            }
+            let layout = pack_region(&group.name, group.kind, group_tensors);
+            if group.kind == BlockGroupKind::StreamedBlock {
+                for t in &layout.tensors {
+                    if t.logical_shape.len() == 2 {
+                        *lane_counts.entry(t.lane).or_insert(0) += 1;
+                    }
+                }
+                blocks.push(layout);
+            } else {
+                pinned_tensors.extend(layout.tensors);
+            }
+        }
+
+        let pinned = pack_region("pinned_shared", BlockGroupKind::PinnedShared, pinned_tensors);
+        let dominant_lane = lane_counts
+            .into_iter()
+            .max_by_key(|(_, count)| *count)
+            .map(|(lane, _)| lane)
+            .unwrap_or(QuantLane::Bf16);
+
+        let total_tensors = pinned.tensors.len() + blocks.iter().map(|b| b.tensors.len()).sum::<usize>();
+        let total_stored_bytes =
+            pinned.raw_stored_bytes + blocks.iter().map(|b| b.raw_stored_bytes).sum::<u64>();
+        let total_logical_bytes =
+            pinned.logical_bytes + blocks.iter().map(|b| b.logical_bytes).sum::<u64>();
+
+        Ok(ResolvedModelWeights {
+            component: component_name.to_owned(),
+            dominant_lane,
+            total_tensors,
+            total_stored_bytes,
+            total_logical_bytes,
+            pinned,
+            blocks,
+        })
+    }
+}
+
+fn validate_tensor(
+    component: &str,
+    tensor: &Tensor,
+    expected: &ExpectedTensor,
+) -> Result<BoundTensor> {
+    if tensor.shape != expected.shape {
+        return Err(Error::Weights(format!(
+            "{component}/{}: shape mismatch: found {:?}, expected {:?}",
+            tensor.key, tensor.shape, expected.shape
+        )));
+    }
+    let lane = quant_lane_from_tensor(tensor)?;
+    if !expected.quantizable && lane != QuantLane::Bf16 && lane != QuantLane::Fp16 {
+        return Err(Error::Weights(format!(
+            "{component}/{}: non-quantizable tensor must stay unquantized (found {lane:?})",
+            tensor.key
+        )));
+    }
+    let logical_bytes = tensor.dtype.byte_len(&tensor.shape).ok_or_else(|| {
+        Error::Weights(format!(
+            "{component}/{}: invalid logical size for {} {:?}",
+            tensor.key, tensor.dtype, tensor.shape
+        ))
+    })?;
+
+    let mut parts = Vec::new();
+    let mut stored_bytes = 0u64;
+    match &tensor.body {
+        Body::Data(loc) => {
+            stored_bytes = loc.length;
+            parts.push(part_from_loc("", &tensor.dtype, &tensor.shape, *loc));
+        }
+        Body::Encoded { encoding, parts: stored_parts } => {
+            for req_role in lane.required_part_roles() {
+                if !stored_parts.iter().any(|p| p.role == *req_role) {
+                    return Err(Error::Weights(format!(
+                        "{component}/{}: encoding {} missing required part role {req_role:?}",
+                        tensor.key, encoding.scheme
+                    )));
+                }
+            }
+            for p in stored_parts {
+                stored_bytes = stored_bytes.saturating_add(p.length);
+                parts.push(part_from_loc(&p.role, &p.dtype, &p.shape, p.at()));
+            }
+        }
+    }
+
+    Ok(BoundTensor {
+        key: tensor.key.clone(),
+        logical_dtype: tensor.dtype.name().to_owned(),
+        logical_shape: tensor.shape.clone(),
+        lane,
+        stored_bytes,
+        logical_bytes,
+        parts,
+    })
+}
+
+fn part_from_loc(role: &str, dtype: &Dtype, shape: &[u64], loc: Location) -> BoundPart {
+    BoundPart {
+        role: role.to_owned(),
+        dtype: dtype.name().to_owned(),
+        shape: shape.to_vec(),
+        region_offset: 0,
+        length: loc.length,
+        chunk: loc.chunk,
+        chunk_offset: loc.offset,
+    }
+}
+
+fn pack_region(
+    name: &str,
+    kind: BlockGroupKind,
+    mut tensors: Vec<BoundTensor>,
+) -> BlockRegionLayout {
+    let mut cursor = 0u64;
+    let mut raw_stored_bytes = 0u64;
+    let mut logical_bytes = 0u64;
+    let mut lane_counts: BTreeMap<QuantLane, usize> = BTreeMap::new();
+
+    for t in &mut tensors {
+        raw_stored_bytes = raw_stored_bytes.saturating_add(t.stored_bytes);
+        logical_bytes = logical_bytes.saturating_add(t.logical_bytes);
+        if t.logical_shape.len() == 2 {
+            *lane_counts.entry(t.lane).or_insert(0) += 1;
+        }
+        for part in &mut t.parts {
+            cursor = align_up_256(cursor);
+            part.region_offset = cursor;
+            cursor = cursor.saturating_add(part.length);
+        }
+    }
+
+    let aligned_bytes = align_up_256(cursor);
+    let dominant_lane = lane_counts
+        .into_iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(l, _)| l)
+        .unwrap_or(QuantLane::Bf16);
+
+    BlockRegionLayout {
+        name: name.to_owned(),
+        kind,
+        aligned_bytes,
+        raw_stored_bytes,
+        logical_bytes,
+        dominant_lane,
+        tensors,
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub mod varena_bind {
+    //! Live `varena::Region` & standalone `DeviceBuf` weight binding for `--features cuda`.
+
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use tensorfs::store::Checkpoint;
+
+    use super::{BlockRegionLayout, BoundTensor, QuantLane};
+    use crate::cuda_ffi::varena_bridge::{
+        VarenaUploadContext, map_varena_err, release_pin_fenced, use_region_on,
+    };
+    use crate::cuda_ffi::{
+        CuDevicePtr, CudaBlockGraphRuntime, DeviceBuf, PinnedHostBuf, StreamHandle,
+    };
+    use crate::scheduler::f32_to_bf16_bits;
+    use crate::{Error, Result};
+
+    /// Maximum cumulative host page-locked (pinned) memory reserved for packed checkpoint blocks
+    /// (12 GiB fits full Klein-4B/9B in pinned RAM while protecting 32B/64 GiB hosts from mlock exhaustion).
+    pub const DEFAULT_PINNED_HOST_BUDGET_BYTES: usize = 12 * 1024 * 1024 * 1024;
+
+    /// Underlying GPU storage backing one packed weight region (pinned shared or one DiT block).
+    pub enum RegionBacking {
+        /// `varena` VMM stable virtual-address region backed by a [`varena::Source`].
+        Varena(Arc<varena::Region>),
+        /// Standalone `cuMemAlloc_v2` device buffer (zero VMM streaming; full-resident mode).
+        Standalone(DeviceBuf),
+    }
+
+    /// Pre-packed host memory backing one checkpoint weight region for fast PCIe refills.
+    enum PackedHostRegion {
+        Pinned(Arc<PinnedHostBuf>),
+        Pageable(Arc<Vec<u8>>),
+    }
+
+    /// Active residency guard for one weight region during kernel execution or graph capture.
+    pub struct ActiveRegionPin {
+        pin: Option<varena::Pin>,
+        stream: StreamHandle,
+    }
+
+    impl Drop for ActiveRegionPin {
+        fn drop(&mut self) {
+            if let Some(pin) = self.pin.take() {
+                release_pin_fenced(pin, self.stream);
+            }
+        }
+    }
+
+    /// Stable virtual-address reservation descriptor for one packed weight region (pinned or block).
+    pub struct BoundBlockRegion {
+        pub layout: BlockRegionLayout,
+        pub stable_va: CuDevicePtr,
+        tensor_offsets: BTreeMap<String, u64>,
+        tensor_part_offsets: BTreeMap<(String, String), u64>,
+        tensor_lanes: BTreeMap<String, QuantLane>,
+        backing: RegionBacking,
+    }
+
+    impl BoundBlockRegion {
+        /// Build a `varena`-backed region that pre-packs real checkpoint tensors ONCE from disk
+        /// into pinned (or pageable-staged) host RAM for full-speed overlapped async PCIe refills.
+        ///
+        /// Returns `(region, disk_bytes_read)`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn from_checkpoint_varena(
+            runtime: &CudaBlockGraphRuntime,
+            device: &'static varena::Device,
+            upload: Arc<VarenaUploadContext>,
+            checkpoint: &Checkpoint,
+            component: &str,
+            layout: BlockRegionLayout,
+            set_name: &str,
+            pinned_budget_remaining: &mut usize,
+        ) -> Result<(Self, u64)> {
+            let (tensor_offsets, tensor_part_offsets, tensor_lanes) =
+                build_tensor_maps(&layout);
+            let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
+                Error::Weights(format!(
+                    "region {:?} size {} exceeds usize",
+                    layout.name, layout.aligned_bytes
+                ))
+            })?;
+            let alloc_len = aligned_len.max(256);
+
+            // Pre-read & pack the entire region ONCE from TensorFS into contiguous host memory.
+            let (host_region, disk_bytes_read) = pack_checkpoint_region_host(
+                runtime,
+                checkpoint,
+                component,
+                &layout,
+                alloc_len,
+                pinned_budget_remaining,
+            )?;
+
+            let source = Arc::new(CheckpointRegionSource {
+                upload,
+                host: host_region,
+            });
+            let region = device
+                .region_in(alloc_len, source, Some(set_name))
+                .map_err(map_varena_err)?;
+            let stable_va = region.ptr();
+            Ok((
+                Self {
+                    layout,
+                    stable_va,
+                    tensor_offsets,
+                    tensor_part_offsets,
+                    tensor_lanes,
+                    backing: RegionBacking::Varena(region),
+                },
+                disk_bytes_read,
+            ))
+        }
+
+        /// Build a `varena`-backed region backed by pre-generated pinned deterministic synthetic
+        /// weights (matching `from_synthetic_standalone` bit-for-bit, with zero CPU work on refills).
+        pub fn from_synthetic_varena(
+            runtime: &CudaBlockGraphRuntime,
+            device: &'static varena::Device,
+            upload: Arc<VarenaUploadContext>,
+            layout: BlockRegionLayout,
+            seed: u64,
+            set_name: &str,
+        ) -> Result<Self> {
+            let (tensor_offsets, tensor_part_offsets, tensor_lanes) =
+                build_tensor_maps(&layout);
+            let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
+                Error::Weights(format!(
+                    "region {:?} size {} exceeds usize",
+                    layout.name, layout.aligned_bytes
+                ))
+            })?;
+            let alloc_len = aligned_len.max(256);
+            let (tile, overrides) = build_synthetic_pinned_plan(runtime, &layout, alloc_len, seed)?;
+
+            let source = Arc::new(SyntheticRegionSource {
+                upload,
+                tile,
+                overrides,
+            });
+            let region = device
+                .region_in(alloc_len, source, Some(set_name))
+                .map_err(map_varena_err)?;
+            let stable_va = region.ptr();
+            Ok(Self {
+                layout,
+                stable_va,
+                tensor_offsets,
+                tensor_part_offsets,
+                tensor_lanes,
+                backing: RegionBacking::Varena(region),
+            })
+        }
+
+        /// Build a standalone `DeviceBuf`-backed region loaded eagerly from a `tensorfs` checkpoint.
+        ///
+        /// Returns `(region, disk_bytes_read, h2d_bytes_uploaded)`.
+        pub fn from_checkpoint_standalone(
+            runtime: &CudaBlockGraphRuntime,
+            checkpoint: &Checkpoint,
+            component: &str,
+            layout: BlockRegionLayout,
+        ) -> Result<(Self, u64, u64)> {
+            let (tensor_offsets, tensor_part_offsets, tensor_lanes) =
+                build_tensor_maps(&layout);
+            let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
+                Error::Weights(format!(
+                    "region {:?} size {} exceeds usize",
+                    layout.name, layout.aligned_bytes
+                ))
+            })?;
+            let alloc_len = aligned_len.max(256);
+            let mut zero_budget = 0usize;
+            let (host_region, disk_bytes_read) = pack_checkpoint_region_host(
+                runtime,
+                checkpoint,
+                component,
+                &layout,
+                alloc_len,
+                &mut zero_budget,
+            )?;
+            let buf = runtime.alloc_buf(alloc_len)?;
+            let host_slice: &[u8] = match &host_region {
+                PackedHostRegion::Pinned(p) => p.as_slice(),
+                PackedHostRegion::Pageable(v) => v.as_slice(),
+            };
+            buf.upload_sync(host_slice, runtime.copy_stream_handle())?;
+            let stable_va = buf.ptr();
+            Ok((
+                Self {
+                    layout,
+                    stable_va,
+                    tensor_offsets,
+                    tensor_part_offsets,
+                    tensor_lanes,
+                    backing: RegionBacking::Standalone(buf),
+                },
+                disk_bytes_read,
+                host_slice.len() as u64,
+            ))
+        }
+
+        /// Build a standalone `DeviceBuf`-backed region populated with deterministic synthetic weights.
+        ///
+        /// Returns `(region, h2d_bytes_uploaded)`.
+        pub fn from_synthetic_standalone(
+            runtime: &CudaBlockGraphRuntime,
+            layout: BlockRegionLayout,
+            seed: u64,
+        ) -> Result<(Self, u64)> {
+            let (tensor_offsets, tensor_part_offsets, tensor_lanes) =
+                build_tensor_maps(&layout);
+            let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
+                Error::Weights(format!(
+                    "region {:?} size {} exceeds usize",
+                    layout.name, layout.aligned_bytes
+                ))
+            })?;
+            let alloc_len = aligned_len.max(256);
+            let buf = runtime.alloc_buf(alloc_len)?;
+            let (tile, overrides) = build_synthetic_pinned_plan(runtime, &layout, alloc_len, seed)?;
+            let mut h2d_bytes = 0u64;
+            let mut offset = 0usize;
+            while offset < alloc_len {
+                let n = (alloc_len - offset).min(tile.len());
+                buf.upload_at_sync(offset, &tile.as_slice()[..n], runtime.copy_stream_handle())?;
+                offset += n;
+                h2d_bytes += n as u64;
+            }
+            for (off, ov) in &overrides {
+                if *off + ov.len() <= alloc_len {
+                    buf.upload_at_sync(*off, ov.as_slice(), runtime.copy_stream_handle())?;
+                    h2d_bytes += ov.len() as u64;
+                }
+            }
+            let stable_va = buf.ptr();
+            Ok((
+                Self {
+                    layout,
+                    stable_va,
+                    tensor_offsets,
+                    tensor_part_offsets,
+                    tensor_lanes,
+                    backing: RegionBacking::Standalone(buf),
+                },
+                h2d_bytes,
+            ))
+        }
+
+        /// Build a `varena`-backed GPU weight region from in-memory host weight tensors (e.g.
+        /// load-time weight-norm folded FP32 `Conv1d`/`ConvTranspose1d` tensors for `H3AudioVae`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn from_host_bytes_varena(
+            runtime: &CudaBlockGraphRuntime,
+            device: &'static varena::Device,
+            upload: Arc<VarenaUploadContext>,
+            layout: BlockRegionLayout,
+            host_tensors: &BTreeMap<String, Arc<Vec<u8>>>,
+            fallback_seed: Option<u64>,
+            set_name: &str,
+            pinned_budget_remaining: &mut usize,
+        ) -> Result<Self> {
+            let (tensor_offsets, tensor_part_offsets, tensor_lanes) =
+                build_tensor_maps(&layout);
+            let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
+                Error::Weights(format!(
+                    "region {:?} size {} exceeds usize",
+                    layout.name, layout.aligned_bytes
+                ))
+            })?;
+            let alloc_len = aligned_len.max(256);
+            let host_region = pack_host_map_region_host(
+                runtime,
+                &layout,
+                alloc_len,
+                host_tensors,
+                fallback_seed,
+                pinned_budget_remaining,
+            )?;
+            let source = Arc::new(CheckpointRegionSource {
+                upload,
+                host: host_region,
+            });
+            let region = device
+                .region_in(alloc_len, source, Some(set_name))
+                .map_err(map_varena_err)?;
+            let stable_va = region.ptr();
+            Ok(Self {
+                layout,
+                stable_va,
+                tensor_offsets,
+                tensor_part_offsets,
+                tensor_lanes,
+                backing: RegionBacking::Varena(region),
+            })
+        }
+
+        /// Build a standalone `DeviceBuf`-backed GPU weight region eagerly uploaded from in-memory
+        /// host weight tensors (e.g. load-time folded FP32 weights). Returns `(region, h2d_bytes)`.
+        pub fn from_host_bytes_standalone(
+            runtime: &CudaBlockGraphRuntime,
+            layout: BlockRegionLayout,
+            host_tensors: &BTreeMap<String, Arc<Vec<u8>>>,
+            fallback_seed: Option<u64>,
+        ) -> Result<(Self, u64)> {
+            let (tensor_offsets, tensor_part_offsets, tensor_lanes) =
+                build_tensor_maps(&layout);
+            let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
+                Error::Weights(format!(
+                    "region {:?} size {} exceeds usize",
+                    layout.name, layout.aligned_bytes
+                ))
+            })?;
+            let alloc_len = aligned_len.max(256);
+            let mut zero_budget = 0usize;
+            let host_region = pack_host_map_region_host(
+                runtime,
+                &layout,
+                alloc_len,
+                host_tensors,
+                fallback_seed,
+                &mut zero_budget,
+            )?;
+            let buf = runtime.alloc_buf(alloc_len)?;
+            let host_slice: &[u8] = match &host_region {
+                PackedHostRegion::Pinned(p) => p.as_slice(),
+                PackedHostRegion::Pageable(v) => v.as_slice(),
+            };
+            buf.upload_sync(host_slice, runtime.copy_stream_handle())?;
+            let stable_va = buf.ptr();
+            Ok((
+                Self {
+                    layout,
+                    stable_va,
+                    tensor_offsets,
+                    tensor_part_offsets,
+                    tensor_lanes,
+                    backing: RegionBacking::Standalone(buf),
+                },
+                host_slice.len() as u64,
+            ))
+        }
+
+        /// Return the stable GPU virtual address for tensor `key`'s primary payload (`""` or `"weight"`).
+        pub fn tensor_va(&self, key: &str) -> Result<CuDevicePtr> {
+            let off = self.tensor_offsets.get(key).copied().ok_or_else(|| {
+                Error::Weights(format!(
+                    "tensor {key:?} not bound in region {:?}",
+                    self.layout.name
+                ))
+            })?;
+            Ok(self.stable_va + off)
+        }
+
+        /// Return the stable GPU virtual address for a named encoded part (`role`, e.g. `"scale"`).
+        pub fn tensor_part_va(&self, key: &str, role: &str) -> Result<CuDevicePtr> {
+            let off = self
+                .tensor_part_offsets
+                .get(&(key.to_owned(), role.to_owned()))
+                .copied()
+                .ok_or_else(|| {
+                    Error::Weights(format!(
+                        "tensor {key:?} part {role:?} not bound in region {:?}",
+                        self.layout.name
+                    ))
+                })?;
+            Ok(self.stable_va + off)
+        }
+
+        /// Return the quantization lane of tensor `key` inside this region.
+        pub fn tensor_lane(&self, key: &str) -> Option<QuantLane> {
+            self.tensor_lanes.get(key).copied()
+        }
+
+        /// Return the physical byte length of tensor `key`'s primary payload (`""` or `"weight"`).
+        pub fn tensor_primary_bytes(&self, key: &str) -> Option<u64> {
+            let t = self.layout.tensors.iter().find(|t| t.key == key)?;
+            t.parts
+                .iter()
+                .find(|p| p.role.is_empty() || p.role == "weight")
+                .or_else(|| t.parts.first())
+                .map(|p| p.length)
+        }
+
+        /// Ensure this region's physical pages are resident and pinned for `stream`.
+        pub fn acquire_pin(&self, stream: StreamHandle) -> Result<ActiveRegionPin> {
+            match &self.backing {
+                RegionBacking::Varena(region) => {
+                    let pin = use_region_on(region, stream)?;
+                    Ok(ActiveRegionPin {
+                        pin: Some(pin),
+                        stream,
+                    })
+                }
+                RegionBacking::Standalone(_) => Ok(ActiveRegionPin { pin: None, stream }),
+            }
+        }
+
+        /// Lock-free check whether this region already holds or has prefetched GPU contents.
+        pub fn holds_contents(&self) -> bool {
+            match &self.backing {
+                RegionBacking::Varena(region) => region.holds_contents(),
+                RegionBacking::Standalone(_) => true,
+            }
+        }
+
+        /// Mark this region as high priority (kept resident ahead of streamed blocks).
+        pub fn set_high(&self, high: bool) -> Result<()> {
+            if let RegionBacking::Varena(region) = &self.backing {
+                region.set_high(high).map_err(map_varena_err)?;
+            }
+            Ok(())
+        }
+
+        /// Clone the underlying `Arc<varena::Region>` when backed by `varena` VMM.
+        pub fn varena_region(&self) -> Option<Arc<varena::Region>> {
+            match &self.backing {
+                RegionBacking::Varena(region) => Some(Arc::clone(region)),
+                RegionBacking::Standalone(_) => None,
+            }
+        }
+
+        /// Whether this region is backed by `varena` VMM.
+        pub fn is_varena(&self) -> bool {
+            matches!(self.backing, RegionBacking::Varena(_))
+        }
+    }
+
+    type TensorMaps = (
+        BTreeMap<String, u64>,
+        BTreeMap<(String, String), u64>,
+        BTreeMap<String, QuantLane>,
+    );
+
+    fn build_tensor_maps(layout: &BlockRegionLayout) -> TensorMaps {
+        let mut primary = BTreeMap::new();
+        let mut parts = BTreeMap::new();
+        let mut lanes = BTreeMap::new();
+        for t in &layout.tensors {
+            lanes.insert(t.key.clone(), t.lane);
+            for p in &t.parts {
+                parts.insert((t.key.clone(), p.role.clone()), p.region_offset);
+            }
+            if let Some(p) = t
+                .parts
+                .iter()
+                .find(|p| p.role.is_empty() || p.role == "weight")
+            {
+                primary.insert(t.key.clone(), p.region_offset);
+            } else if let Some(p) = t.parts.first() {
+                primary.insert(t.key.clone(), p.region_offset);
+            }
+        }
+        (primary, parts, lanes)
+    }
+
+    fn primary_part_offset(tensor: &BoundTensor) -> Result<usize> {
+        super::primary_part_offset(tensor)
+    }
+
+    fn pack_checkpoint_region_host(
+        runtime: &CudaBlockGraphRuntime,
+        checkpoint: &Checkpoint,
+        component: &str,
+        layout: &BlockRegionLayout,
+        alloc_len: usize,
+        pinned_budget_remaining: &mut usize,
+    ) -> Result<(PackedHostRegion, u64)> {
+        let mut pinned_opt = if *pinned_budget_remaining >= alloc_len {
+            match runtime.alloc_pinned_host_zeroed(alloc_len) {
+                Ok(buf) => {
+                    *pinned_budget_remaining -= alloc_len;
+                    Some(buf)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let mut vec_opt = if pinned_opt.is_none() {
+            Some(vec![0u8; alloc_len])
+        } else {
+            None
+        };
+
+        let dst: &mut [u8] = if let Some(ref mut p) = pinned_opt {
+            p.as_mut_slice()
+        } else {
+            vec_opt.as_mut().expect("pageable fallback buffer").as_mut_slice()
+        };
+
+        let disk_bytes_read =
+            super::pack_checkpoint_region_bytes(checkpoint, component, layout, dst)?;
+
+        let region = if let Some(p) = pinned_opt {
+            PackedHostRegion::Pinned(Arc::new(p))
+        } else {
+            PackedHostRegion::Pageable(Arc::new(vec_opt.expect("pageable fallback")))
+        };
+        Ok((region, disk_bytes_read))
+    }
+
+    fn pack_host_map_region_host(
+        runtime: &CudaBlockGraphRuntime,
+        layout: &BlockRegionLayout,
+        alloc_len: usize,
+        host_tensors: &BTreeMap<String, Arc<Vec<u8>>>,
+        fallback_seed: Option<u64>,
+        pinned_budget_remaining: &mut usize,
+    ) -> Result<PackedHostRegion> {
+        let mut pinned_opt = if *pinned_budget_remaining >= alloc_len {
+            match runtime.alloc_pinned_host_zeroed(alloc_len) {
+                Ok(buf) => {
+                    *pinned_budget_remaining -= alloc_len;
+                    Some(buf)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let mut vec_opt = if pinned_opt.is_none() {
+            Some(vec![0u8; alloc_len])
+        } else {
+            None
+        };
+
+        let dst: &mut [u8] = if let Some(ref mut p) = pinned_opt {
+            p.as_mut_slice()
+        } else {
+            vec_opt.as_mut().expect("pageable fallback buffer").as_mut_slice()
+        };
+
+        fill_host_map_region_bytes(layout, dst, host_tensors, fallback_seed)?;
+
+        if let Some(p) = pinned_opt {
+            Ok(PackedHostRegion::Pinned(Arc::new(p)))
+        } else {
+            Ok(PackedHostRegion::Pageable(Arc::new(
+                vec_opt.expect("pageable fallback"),
+            )))
+        }
+    }
+
+    pub(super) fn fill_host_map_region_bytes(
+        layout: &BlockRegionLayout,
+        dst: &mut [u8],
+        host_tensors: &BTreeMap<String, Arc<Vec<u8>>>,
+        fallback_seed: Option<u64>,
+    ) -> Result<()> {
+        for tensor in &layout.tensors {
+            let off = primary_part_offset(tensor)?;
+            let expected_len = usize::try_from(tensor.logical_bytes).map_err(|_| {
+                Error::Weights(format!(
+                    "tensor {:?} logical_bytes {} exceeds usize",
+                    tensor.key, tensor.logical_bytes
+                ))
+            })?;
+            let end = off.checked_add(expected_len).ok_or_else(|| {
+                Error::Weights(format!("tensor {:?} host-map offset overflow", tensor.key))
+            })?;
+            if end > dst.len() {
+                return Err(Error::Weights(format!(
+                    "tensor {:?} range [{off}..{end}) exceeds region {} B",
+                    tensor.key,
+                    dst.len()
+                )));
+            }
+            if let Some(bytes) = host_tensors.get(&tensor.key) {
+                if bytes.len() != expected_len {
+                    return Err(Error::Weights(format!(
+                        "host weight {:?} byte length {} != expected {} B (dtype={}, shape={:?})",
+                        tensor.key,
+                        bytes.len(),
+                        expected_len,
+                        tensor.logical_dtype,
+                        tensor.logical_shape
+                    )));
+                }
+                dst[off..end].copy_from_slice(bytes);
+            } else if let Some(seed) = fallback_seed {
+                let is_one_byte_dtype = tensor.logical_dtype.eq_ignore_ascii_case("i8")
+                    || tensor.logical_dtype.eq_ignore_ascii_case("u8")
+                    || tensor.logical_dtype.eq_ignore_ascii_case("fp8_e4m3")
+                    || tensor.logical_dtype.eq_ignore_ascii_case("fp8_e5m2");
+                if tensor.logical_shape.len() == 1 && !is_one_byte_dtype {
+                    let elems = tensor.logical_shape[0] as usize;
+                    let fill = if tensor.logical_dtype.eq_ignore_ascii_case("f32") {
+                        f32_constant_bytes(1.0, elems)
+                    } else {
+                        bf16_constant_bytes(1.0, elems)
+                    };
+                    if fill.len() == expected_len {
+                        dst[off..end].copy_from_slice(&fill);
+                        continue;
+                    }
+                }
+                if is_one_byte_dtype || !expected_len.is_multiple_of(2) {
+                    let tile = build_synthetic_i8_tile(seed, expected_len);
+                    dst[off..end].copy_from_slice(&tile[..expected_len]);
+                } else {
+                    let tile = build_synthetic_bf16_tile(seed, expected_len);
+                    dst[off..end].copy_from_slice(&tile[..expected_len]);
+                }
+            } else {
+                return Err(Error::Weights(format!(
+                    "host weight map is missing required tensor {:?}",
+                    tensor.key
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    type SyntheticPinnedPlan = (Arc<PinnedHostBuf>, Vec<(usize, Arc<PinnedHostBuf>)>);
+
+    fn build_synthetic_pinned_plan(
+        runtime: &CudaBlockGraphRuntime,
+        layout: &BlockRegionLayout,
+        alloc_len: usize,
+        seed: u64,
+    ) -> Result<SyntheticPinnedPlan> {
+        let tile_size = alloc_len.min(4 * 1024 * 1024);
+        let tile_bytes = if layout.dominant_lane == QuantLane::Int8ConvRot {
+            build_synthetic_i8_tile(seed, tile_size)
+        } else {
+            build_synthetic_bf16_tile(seed, tile_size)
+        };
+        let mut pinned_tile = runtime.alloc_pinned_host(tile_bytes.len())?;
+        pinned_tile.as_mut_slice().copy_from_slice(&tile_bytes);
+        let tile = Arc::new(pinned_tile);
+
+        let mut overrides: Vec<(usize, Arc<PinnedHostBuf>)> = Vec::new();
+        for tensor in &layout.tensors {
+            if tensor.logical_shape.len() == 1 {
+                let elems = tensor.logical_shape[0] as usize;
+                let ones_opt = if tensor.logical_dtype.eq_ignore_ascii_case("bf16") {
+                    Some(bf16_constant_bytes(1.0, elems))
+                } else if tensor.logical_dtype.eq_ignore_ascii_case("f32") {
+                    Some(f32_constant_bytes(1.0, elems))
+                } else {
+                    None
+                };
+                if let Some(ones) = ones_opt {
+                    let off = primary_part_offset(tensor)?;
+                    let mut p = runtime.alloc_pinned_host(ones.len())?;
+                    p.as_mut_slice().copy_from_slice(&ones);
+                    overrides.push((off, Arc::new(p)));
+                }
+            } else if matches!(tensor.lane, QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot)
+                && let Some(scale_part) = tensor.parts.iter().find(|p| p.role == "scale")
+            {
+                let elems = scale_part.shape.first().copied().unwrap_or(0) as usize;
+                let scales = f32_constant_bytes(0.00025, elems);
+                let off = usize::try_from(scale_part.region_offset).map_err(|_| {
+                    Error::Weights(format!("scale offset overflow for {:?}", tensor.key))
+                })?;
+                let mut p = runtime.alloc_pinned_host(scales.len())?;
+                p.as_mut_slice().copy_from_slice(&scales);
+                overrides.push((off, Arc::new(p)));
+            } else if tensor.lane == QuantLane::Nvfp4
+                && let Some(scale2_part) = tensor.parts.iter().find(|p| p.role == "scale_2")
+            {
+                let scales = f32_constant_bytes(0.00025, 1);
+                let off = usize::try_from(scale2_part.region_offset).map_err(|_| {
+                    Error::Weights(format!("scale_2 offset overflow for {:?}", tensor.key))
+                })?;
+                let mut p = runtime.alloc_pinned_host(scales.len())?;
+                p.as_mut_slice().copy_from_slice(&scales);
+                overrides.push((off, Arc::new(p)));
+            }
+        }
+        Ok((tile, overrides))
+    }
+
+    fn bf16_constant_bytes(value: f32, elems: usize) -> Vec<u8> {
+        let bits = f32_to_bf16_bits(value).to_le_bytes();
+        let mut out = Vec::with_capacity(elems * 2);
+        for _ in 0..elems {
+            out.extend_from_slice(&bits);
+        }
+        out
+    }
+
+    fn f32_constant_bytes(value: f32, elems: usize) -> Vec<u8> {
+        let bits = value.to_le_bytes();
+        let mut out = Vec::with_capacity(elems * 4);
+        for _ in 0..elems {
+            out.extend_from_slice(&bits);
+        }
+        out
+    }
+
+    fn build_synthetic_bf16_tile(seed: u64, byte_len: usize) -> Vec<u8> {
+        let elems = byte_len / 2;
+        let mut out = Vec::with_capacity(elems * 2);
+        let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..elems {
+            // Deterministic xorshift64* small zero-mean BF16 values in [-0.008, +0.008]
+            // so 56-layer synthetic matmuls remain finite and non-trivial.
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let sample = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            let unit = ((sample >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0;
+            let bits = f32_to_bf16_bits(unit * 0.008).to_le_bytes();
+            out.extend_from_slice(&bits);
+        }
+        out
+    }
+
+    fn build_synthetic_i8_tile(seed: u64, byte_len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(byte_len);
+        let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..byte_len {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let sample = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            // Small zero-mean signed int8 values in [-32, +31].
+            let val = (((sample >> 58) as i32) - 32) as i8;
+            out.push(val as u8);
+        }
+        out
+    }
+
+    struct CheckpointRegionSource {
+        upload: Arc<VarenaUploadContext>,
+        host: PackedHostRegion,
+    }
+
+    impl varena::Source for CheckpointRegionSource {
+        fn fill(
+            &self,
+            fill: varena::Fill,
+            consumer: Option<u64>,
+        ) -> varena::Result<Option<varena::Pin>> {
+            match &self.host {
+                PackedHostRegion::Pinned(buf) => {
+                    self.upload.fill_from_pinned(fill, Arc::clone(buf), consumer)
+                }
+                PackedHostRegion::Pageable(bytes) => self.upload.fill_from_pageable(fill, bytes),
+            }
+        }
+
+        fn ahead(&self) -> bool {
+            self.upload.is_ahead_enabled()
+        }
+    }
+
+    struct SyntheticRegionSource {
+        upload: Arc<VarenaUploadContext>,
+        tile: Arc<PinnedHostBuf>,
+        overrides: Vec<(usize, Arc<PinnedHostBuf>)>,
+    }
+
+    impl varena::Source for SyntheticRegionSource {
+        fn fill(
+            &self,
+            fill: varena::Fill,
+            consumer: Option<u64>,
+        ) -> varena::Result<Option<varena::Pin>> {
+            self.upload.fill_from_tiled_pinned(
+                fill,
+                Arc::clone(&self.tile),
+                &self.overrides,
+                consumer,
+            )
+        }
+
+        fn ahead(&self) -> bool {
+            self.upload.is_ahead_enabled()
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1);
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let frac = u32::from(bits & 0x3ff);
+    let f32_bits = if exp == 0 {
+        if frac == 0 {
+            sign << 31
+        } else {
+            let mut e = -14i32;
+            let mut f = frac;
+            while (f & 0x400) == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            f &= 0x3ff;
+            (sign << 31) | (((e + 127) as u32) << 23) | (f << 13)
+        }
+    } else if exp == 31 {
+        (sign << 31) | (0xff << 23) | (frac << 13)
+    } else {
+        (sign << 31) | ((exp + 112) << 23) | (frac << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+#[allow(dead_code)]
+pub(crate) fn convert_raw_to_bf16(src_dtype: &str, raw: Vec<u8>) -> Result<Vec<u8>> {
+    match src_dtype.to_ascii_uppercase().as_str() {
+        "BF16" => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(Error::Weights(format!(
+                    "BF16 checkpoint tensor byte length {} is not a multiple of 2",
+                    raw.len()
+                )));
+            }
+            Ok(raw)
+        }
+        "F16" | "FP16" => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(Error::Weights(format!(
+                    "F16 checkpoint tensor byte length {} is not a multiple of 2",
+                    raw.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(raw.len());
+            for &c in raw.as_chunks::<2>().0 {
+                let v = f16_to_f32(u16::from_le_bytes(c));
+                out.extend_from_slice(&crate::scheduler::f32_to_bf16_bits(v).to_le_bytes());
+            }
+            Ok(out)
+        }
+        "F32" | "FP32" => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(Error::Weights(format!(
+                    "F32 checkpoint tensor byte length {} is not a multiple of 4",
+                    raw.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(raw.len() / 2);
+            for &c in raw.as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(c);
+                out.extend_from_slice(&crate::scheduler::f32_to_bf16_bits(v).to_le_bytes());
+            }
+            Ok(out)
+        }
+        other => Err(Error::Weights(format!(
+            "unsupported checkpoint weight dtype {other:?} for BF16 conversion"
+        ))),
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn convert_raw_to_f32(src_dtype: &str, raw: Vec<u8>) -> Result<Vec<u8>> {
+    match src_dtype.to_ascii_uppercase().as_str() {
+        "F32" | "FP32" => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(Error::Weights(format!(
+                    "F32 checkpoint tensor byte length {} is not a multiple of 4",
+                    raw.len()
+                )));
+            }
+            Ok(raw)
+        }
+        "BF16" => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(Error::Weights(format!(
+                    "BF16 checkpoint tensor byte length {} is not a multiple of 2",
+                    raw.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(raw.len() * 2);
+            for &c in raw.as_chunks::<2>().0 {
+                let v = crate::scheduler::bf16_bits_to_f32(u16::from_le_bytes(c));
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        "F16" | "FP16" => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(Error::Weights(format!(
+                    "F16 checkpoint tensor byte length {} is not a multiple of 2",
+                    raw.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(raw.len() * 2);
+            for &c in raw.as_chunks::<2>().0 {
+                let v = f16_to_f32(u16::from_le_bytes(c));
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        other => Err(Error::Weights(format!(
+            "unsupported checkpoint weight dtype {other:?} for F32 conversion"
+        ))),
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn primary_part_offset(tensor: &BoundTensor) -> Result<usize> {
+    let part = tensor
+        .parts
+        .iter()
+        .find(|p| p.role.is_empty() || p.role == "weight")
+        .or_else(|| tensor.parts.first())
+        .ok_or_else(|| Error::Weights(format!("tensor {:?} has no stored parts", tensor.key)))?;
+    usize::try_from(part.region_offset)
+        .map_err(|_| Error::Weights(format!("tensor {:?} offset overflow", tensor.key)))
+}
+
+fn pack_conversion_worker_count(job_count: usize) -> usize {
+    if job_count <= 1 {
+        return 1;
+    }
+    let avail = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(16);
+    let env_cap = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    env_cap.map_or(avail, |n| avail.min(n)).min(job_count).max(1)
+}
+
+#[allow(dead_code)]
+pub(crate) fn pack_checkpoint_region_bytes(
+    checkpoint: &tensorfs::store::Checkpoint,
+    component: &str,
+    layout: &BlockRegionLayout,
+    dst: &mut [u8],
+) -> Result<u64> {
+    let max_workers = pack_conversion_worker_count(layout.tensors.len());
+    pack_checkpoint_region_bytes_with_workers(checkpoint, component, layout, dst, max_workers)
+}
+
+#[allow(dead_code)]
+fn pack_checkpoint_region_bytes_with_workers(
+    checkpoint: &tensorfs::store::Checkpoint,
+    component: &str,
+    layout: &BlockRegionLayout,
+    dst: &mut [u8],
+    max_workers: usize,
+) -> Result<u64> {
+    struct ConvertedJob<'a> {
+        off: usize,
+        end: usize,
+        expected_len: u64,
+        key: &'a str,
+        role: &'a str,
+        src_dtype: &'a str,
+    }
+
+    let mut disk_bytes_read = 0u64;
+    let mut converted_jobs: Vec<ConvertedJob<'_>> = Vec::new();
+    let mut direct_copies: Vec<(usize, usize, Location)> = Vec::new();
+    let mut all_ranges: Vec<(usize, usize)> = Vec::new();
+
+    let comp_header = checkpoint.header().component(component);
+
+    for tensor in &layout.tensors {
+        let single_role = if tensor.parts.len() == 1 {
+            tensor.parts[0].role.as_str()
+        } else {
+            ""
+        };
+        if matches!(single_role, "decoded_bf16" | "convert_bf16" | "convert_f32") {
+            let off = primary_part_offset(tensor)?;
+            let expected_len = tensor.parts[0].length;
+            let len = usize::try_from(expected_len).map_err(|_| {
+                Error::Weights(format!("tensor {:?} decoded length overflow", tensor.key))
+            })?;
+            let end = off.checked_add(len).ok_or_else(|| {
+                Error::Weights(format!("tensor {:?} decoded offset overflow", tensor.key))
+            })?;
+            if end > dst.len() {
+                return Err(Error::Weights(format!(
+                    "tensor {:?} decoded bytes [{off}..{end}] exceed region {}",
+                    tensor.key,
+                    dst.len()
+                )));
+            }
+            let src_dtype = comp_header
+                .and_then(|c| c.tensors.iter().find(|t| t.key == tensor.key))
+                .map(|t| t.dtype.name())
+                .unwrap_or("BF16");
+            converted_jobs.push(ConvertedJob {
+                off,
+                end,
+                expected_len,
+                key: tensor.key.as_str(),
+                role: single_role,
+                src_dtype,
+            });
+            all_ranges.push((off, end));
+        } else {
+            for part in &tensor.parts {
+                let off = usize::try_from(part.region_offset).map_err(|_| {
+                    Error::Weights(format!("tensor {:?} part offset overflow", tensor.key))
+                })?;
+                let len = usize::try_from(part.length).map_err(|_| {
+                    Error::Weights(format!("tensor {:?} part length overflow", tensor.key))
+                })?;
+                let end = off.checked_add(len).ok_or_else(|| {
+                    Error::Weights(format!("tensor {:?} part range overflow", tensor.key))
+                })?;
+                if end > dst.len() {
+                    return Err(Error::Weights(format!(
+                        "tensor {:?} part {:?} [{off}..{end}] exceeds region {}",
+                        tensor.key,
+                        part.role,
+                        dst.len()
+                    )));
+                }
+                let loc = Location {
+                    chunk: part.chunk,
+                    offset: part.chunk_offset,
+                    length: part.length,
+                };
+                direct_copies.push((off, end, loc));
+                all_ranges.push((off, end));
+                disk_bytes_read = disk_bytes_read.saturating_add(part.length);
+            }
+        }
+    }
+
+    // Validate mutual non-overlap across BOTH converted-tensor ranges and direct-copy ranges.
+    if all_ranges.len() > 1 {
+        all_ranges.sort_unstable_by_key(|&(off, end)| (off, end));
+        let mut prev_end = 0usize;
+        for &(off, end) in &all_ranges {
+            if off < prev_end {
+                return Err(Error::Weights(format!(
+                    "region {:?} has overlapping part ranges: previous end {prev_end} > next offset {off} ([{off}..{end}])",
+                    layout.name
+                )));
+            }
+            prev_end = end;
+        }
+    }
+
+    if !converted_jobs.is_empty() {
+        let workers = max_workers.min(converted_jobs.len()).max(1);
+        if workers <= 1 {
+            for job in &converted_jobs {
+                let raw = checkpoint.read(component, job.key)?;
+                disk_bytes_read = disk_bytes_read.saturating_add(raw.len() as u64);
+                let bytes = convert_packed_tensor_bytes(
+                    job.role,
+                    job.src_dtype,
+                    raw,
+                    job.expected_len,
+                    job.key,
+                )?;
+                dst[job.off..job.end].copy_from_slice(&bytes);
+            }
+        } else {
+            converted_jobs.sort_unstable_by_key(|j| (j.off, j.end));
+            // Split `dst` into disjoint mutable slices matching each converted job's validated range.
+            let mut cursor = 0usize;
+            let mut rest: &mut [u8] = dst;
+            let mut assigned: Vec<(ConvertedJob<'_>, &mut [u8])> =
+                Vec::with_capacity(converted_jobs.len());
+            for job in converted_jobs {
+                let gap = job.off - cursor;
+                let len = job.end - job.off;
+                let (_, after_gap) = rest.split_at_mut(gap);
+                let (slot, tail) = after_gap.split_at_mut(len);
+                rest = tail;
+                cursor = job.end;
+                assigned.push((job, slot));
+            }
+            // Round-robin distribute jobs across worker buckets to balance large and small tensors.
+            let mut buckets: Vec<Vec<(ConvertedJob<'_>, &mut [u8])>> =
+                (0..workers).map(|_| Vec::new()).collect();
+            for (idx, item) in assigned.into_iter().enumerate() {
+                buckets[idx % workers].push(item);
+            }
+            let converted_bytes: Result<u64> = std::thread::scope(|s| {
+                let handles: Vec<_> = buckets
+                    .into_iter()
+                    .filter(|b| !b.is_empty())
+                    .map(|bucket| {
+                        s.spawn(move || -> Result<u64> {
+                            let mut local_bytes = 0u64;
+                            for (job, slot) in bucket {
+                                let raw = checkpoint.read(component, job.key)?;
+                                local_bytes = local_bytes.saturating_add(raw.len() as u64);
+                                let bytes = convert_packed_tensor_bytes(
+                                    job.role,
+                                    job.src_dtype,
+                                    raw,
+                                    job.expected_len,
+                                    job.key,
+                                )?;
+                                slot.copy_from_slice(&bytes);
+                            }
+                            Ok(local_bytes)
+                        })
+                    })
+                    .collect();
+                let mut total = 0u64;
+                for h in handles {
+                    let b = h.join().map_err(|_| {
+                        Error::Weights(format!(
+                            "worker panicked while converting region {:?} tensors",
+                            layout.name
+                        ))
+                    })??;
+                    total = total.saturating_add(b);
+                }
+                Ok(total)
+            });
+            disk_bytes_read = disk_bytes_read.saturating_add(converted_bytes?);
+        }
+    }
+
+    if !direct_copies.is_empty() {
+        direct_copies.sort_unstable_by_key(|&(off, end, _)| (off, end));
+        let mut cursor = 0usize;
+        let mut rest: &mut [u8] = dst;
+        let mut targets: Vec<(&Location, &mut [u8])> = Vec::with_capacity(direct_copies.len());
+        for (off, end, loc) in &direct_copies {
+            let gap = *off - cursor;
+            let len = *end - *off;
+            let (_, after_gap) = rest.split_at_mut(gap);
+            let (slot, tail) = after_gap.split_at_mut(len);
+            targets.push((loc, slot));
+            rest = tail;
+            cursor = *end;
+        }
+        checkpoint.read_targets_host(&mut targets)?;
+    }
+
+    Ok(disk_bytes_read)
+}
+
+#[allow(dead_code)]
+pub(crate) fn convert_packed_tensor_bytes(
+    role: &str,
+    src_dtype: &str,
+    raw: Vec<u8>,
+    expected_part_len: u64,
+    tensor_key: &str,
+) -> Result<Vec<u8>> {
+    let bytes = match role {
+        "decoded_bf16" | "convert_bf16" => convert_raw_to_bf16(src_dtype, raw)?,
+        "convert_f32" => convert_raw_to_f32(src_dtype, raw)?,
+        other => {
+            return Err(Error::Weights(format!(
+                "unsupported packed conversion role {other:?} for tensor {tensor_key:?}"
+            )));
+        }
+    };
+    if bytes.len() as u64 != expected_part_len {
+        return Err(Error::Weights(format!(
+            "tensor {tensor_key:?} converted byte length {} != planned part length {expected_part_len} (role={role:?}, src_dtype={src_dtype:?})",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use tensorfs::format::{
+        Body, ClassRef, Component, Config, Dtype, Encoding, Header, Location, Metadata, ObjectRef,
+        Part, Tensor, Value,
+    };
+
+    use super::*;
+    use crate::graph::BlockGraphSpec;
+    use crate::models::{BlockGroupSpec, DenoiseGeometry, ExpectedTensor, ModelFamily};
+
+    struct TestDitArch {
+        blocks: usize,
+    }
+
+    impl DitArchitecture for TestDitArch {
+        fn family(&self) -> ModelFamily {
+            ModelFamily::Flux2
+        }
+
+        fn variant_name(&self) -> String {
+            "test-dit".into()
+        }
+
+        fn component_name(&self) -> &'static str {
+            "transformer"
+        }
+
+        fn class_names(&self) -> &'static [&'static str] {
+            &["TestDitModel"]
+        }
+
+        fn expected_tensors(&self) -> Vec<ExpectedTensor> {
+            let mut out = vec![ExpectedTensor {
+                key: "x_embedder.weight".into(),
+                shape: vec![256, 64],
+                quantizable: false,
+                optional: false,
+            }];
+            for i in 0..self.blocks {
+                out.push(ExpectedTensor {
+                    key: format!("blocks.{i}.attn.to_q.weight"),
+                    shape: vec![256, 256],
+                    quantizable: true,
+                    optional: false,
+                });
+                out.push(ExpectedTensor {
+                    key: format!("blocks.{i}.attn.to_out.weight"),
+                    shape: vec![256, 256],
+                    quantizable: true,
+                    optional: false,
+                });
+                out.push(ExpectedTensor {
+                    key: format!("blocks.{i}.norm.weight"),
+                    shape: vec![256],
+                    quantizable: false,
+                    optional: false,
+                });
+            }
+            out
+        }
+
+        fn block_groups(&self) -> Vec<BlockGroupSpec> {
+            let mut groups = vec![BlockGroupSpec {
+                name: "pinned_shared".into(),
+                kind: BlockGroupKind::PinnedShared,
+                tensor_keys: vec!["x_embedder.weight".into()],
+            }];
+            for i in 0..self.blocks {
+                groups.push(BlockGroupSpec {
+                    name: format!("block_{i}"),
+                    kind: BlockGroupKind::StreamedBlock,
+                    tensor_keys: vec![
+                        format!("blocks.{i}.attn.to_q.weight"),
+                        format!("blocks.{i}.attn.to_out.weight"),
+                        format!("blocks.{i}.norm.weight"),
+                    ],
+                });
+            }
+            groups
+        }
+
+        fn estimate_activation_bytes(&self, _geom: &DenoiseGeometry) -> u64 {
+            16 * 1024 * 1024
+        }
+
+        fn default_schedule(&self, _geom: &DenoiseGeometry, steps: usize, _turbo: bool) -> Vec<f64> {
+            (0..=steps).map(|i| 1.0 - (i as f64 / steps.max(1) as f64)).collect()
+        }
+
+        fn block_graph_spec(
+            &self,
+            block_index: usize,
+            _geom: &DenoiseGeometry,
+            _lane: QuantLane,
+        ) -> BlockGraphSpec {
+            BlockGraphSpec {
+                block_index,
+                name: format!("block_{block_index}"),
+                region_bytes: 0,
+                estimated_ms: 1.0,
+                ops: Vec::new(),
+            }
+        }
+    }
+
+    fn align_chunk(offset: u64) -> u64 {
+        let align = tensorfs::format::layout::ALIGN;
+        (offset + align - 1) & !(align - 1)
+    }
+
+    fn make_test_header_for_lane(model: &TestDitArch, lane: QuantLane) -> Header {
+        let mut cursor = 0u64;
+        let mut tensors = Vec::new();
+        for exp in model.expected_tensors() {
+            let eff_lane = if exp.quantizable { lane } else { QuantLane::Bf16 };
+            let tensor = match eff_lane {
+                QuantLane::Bf16 | QuantLane::Fp16 => {
+                    cursor = align_chunk(cursor);
+                    let dtype = Dtype::BF16;
+                    let len = dtype.byte_len(&exp.shape).unwrap();
+                    let loc = Location {
+                        chunk: 0,
+                        offset: cursor,
+                        length: len,
+                    };
+                    cursor += len;
+                    Tensor {
+                        key: exp.key,
+                        dtype,
+                        shape: exp.shape,
+                        body: Body::Data(loc),
+                    }
+                }
+                QuantLane::Int8ConvRot => {
+                    let rows = exp.shape[0];
+                    cursor = align_chunk(cursor);
+                    let w_len = Dtype::I8.byte_len(&exp.shape).unwrap();
+                    let w_part = Part {
+                        role: "weight".into(),
+                        dtype: Dtype::I8,
+                        shape: exp.shape.clone(),
+                        chunk: 0,
+                        offset: cursor,
+                        length: w_len,
+                    };
+                    cursor += w_len;
+                    cursor = align_chunk(cursor);
+                    let s_shape = vec![rows];
+                    let s_len = Dtype::F32.byte_len(&s_shape).unwrap();
+                    let s_part = Part {
+                        role: "scale".into(),
+                        dtype: Dtype::F32,
+                        shape: s_shape,
+                        chunk: 0,
+                        offset: cursor,
+                        length: s_len,
+                    };
+                    cursor += s_len;
+                    let mut params = Metadata::new();
+                    params.insert("rotation".into(), Value::Str("kron_regular_h4".into()));
+                    params.insert("rotation_size".into(), Value::Int(256));
+                    Tensor {
+                        key: exp.key,
+                        dtype: Dtype::BF16,
+                        shape: exp.shape,
+                        body: Body::Encoded {
+                            encoding: Encoding {
+                                scheme: "int8.convrot".into(),
+                                params,
+                            },
+                            parts: vec![w_part, s_part],
+                        },
+                    }
+                }
+                QuantLane::Fp8Rowwise => {
+                    let rows = exp.shape[0];
+                    cursor = align_chunk(cursor);
+                    let w_len = Dtype::F8_E4M3.byte_len(&exp.shape).unwrap();
+                    let w_part = Part {
+                        role: "weight".into(),
+                        dtype: Dtype::F8_E4M3,
+                        shape: exp.shape.clone(),
+                        chunk: 0,
+                        offset: cursor,
+                        length: w_len,
+                    };
+                    cursor += w_len;
+                    cursor = align_chunk(cursor);
+                    let s_shape = vec![rows];
+                    let s_len = Dtype::F32.byte_len(&s_shape).unwrap();
+                    let s_part = Part {
+                        role: "scale".into(),
+                        dtype: Dtype::F32,
+                        shape: s_shape,
+                        chunk: 0,
+                        offset: cursor,
+                        length: s_len,
+                    };
+                    cursor += s_len;
+                    Tensor {
+                        key: exp.key,
+                        dtype: Dtype::BF16,
+                        shape: exp.shape,
+                        body: Body::Encoded {
+                            encoding: Encoding {
+                                scheme: "fp8.rowwise".into(),
+                                params: Metadata::new(),
+                            },
+                            parts: vec![w_part, s_part],
+                        },
+                    }
+                }
+                QuantLane::Nvfp4 => {
+                    let rows = exp.shape[0];
+                    let cols = exp.shape[1];
+                    cursor = align_chunk(cursor);
+                    let w_len = Dtype::F4.byte_len(&exp.shape).unwrap();
+                    let w_part = Part {
+                        role: "weight".into(),
+                        dtype: Dtype::F4,
+                        shape: exp.shape.clone(),
+                        chunk: 0,
+                        offset: cursor,
+                        length: w_len,
+                    };
+                    cursor += w_len;
+                    cursor = align_chunk(cursor);
+                    let s_shape = vec![rows, cols / 16];
+                    let s_len = Dtype::F8_E4M3.byte_len(&s_shape).unwrap();
+                    let s_part = Part {
+                        role: "scale".into(),
+                        dtype: Dtype::F8_E4M3,
+                        shape: s_shape,
+                        chunk: 0,
+                        offset: cursor,
+                        length: s_len,
+                    };
+                    cursor += s_len;
+                    cursor = align_chunk(cursor);
+                    let g_shape = vec![1];
+                    let g_len = Dtype::F32.byte_len(&g_shape).unwrap();
+                    let g_part = Part {
+                        role: "scale_2".into(),
+                        dtype: Dtype::F32,
+                        shape: g_shape,
+                        chunk: 0,
+                        offset: cursor,
+                        length: g_len,
+                    };
+                    cursor += g_len;
+                    let mut params = Metadata::new();
+                    params.insert("block_size".into(), Value::Int(16));
+                    params.insert("global_scale".into(), Value::Str("multiply".into()));
+                    params.insert("nibble_order".into(), Value::Str("low_first".into()));
+                    Tensor {
+                        key: exp.key,
+                        dtype: Dtype::BF16,
+                        shape: exp.shape,
+                        body: Body::Encoded {
+                            encoding: Encoding {
+                                scheme: "nvfp4".into(),
+                                params,
+                            },
+                            parts: vec![w_part, s_part, g_part],
+                        },
+                    }
+                }
+                QuantLane::W4A8ConvRot => {
+                    let rows = exp.shape[0];
+                    let cols = exp.shape[1];
+                    cursor = align_chunk(cursor);
+                    let w_shape = vec![rows, cols / 2];
+                    let w_len = rows * (cols / 2);
+                    let w_part = Part {
+                        role: "weight".into(),
+                        dtype: Dtype::U8,
+                        shape: w_shape,
+                        chunk: 0,
+                        offset: cursor,
+                        length: w_len,
+                    };
+                    cursor += w_len;
+                    cursor = align_chunk(cursor);
+                    let gs_shape = vec![rows, cols / 16];
+                    let gs_len = Dtype::F8_E4M3.byte_len(&gs_shape).unwrap();
+                    let gs_part = Part {
+                        role: "group_scale".into(),
+                        dtype: Dtype::F8_E4M3,
+                        shape: gs_shape,
+                        chunk: 0,
+                        offset: cursor,
+                        length: gs_len,
+                    };
+                    cursor += gs_len;
+                    cursor = align_chunk(cursor);
+                    let s_shape = vec![rows];
+                    let s_len = Dtype::F32.byte_len(&s_shape).unwrap();
+                    let s_part = Part {
+                        role: "scale".into(),
+                        dtype: Dtype::F32,
+                        shape: s_shape,
+                        chunk: 0,
+                        offset: cursor,
+                        length: s_len,
+                    };
+                    cursor += s_len;
+                    Tensor {
+                        key: exp.key,
+                        dtype: Dtype::BF16,
+                        shape: exp.shape,
+                        body: Body::Encoded {
+                            encoding: Encoding {
+                                scheme: "w4a8.convrot".into(),
+                                params: Metadata::new(),
+                            },
+                            parts: vec![w_part, gs_part, s_part],
+                        },
+                    }
+                }
+                other => unreachable!("unexpected test lane {other:?}"),
+            };
+            tensors.push(tensor);
+        }
+        cursor = align_chunk(cursor);
+        let chunk = ObjectRef {
+            sha256: "a".repeat(64),
+            length: cursor,
+        };
+        let comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("diffusers", "0.36.0", "TestDitModel"),
+            config: Config::new(),
+            tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap()
+    }
+
+    #[test]
+    fn resolves_dit_across_bf16_int8_fp8_and_nvfp4_with_256b_alignment() {
+        let model = TestDitArch { blocks: 8 };
+        for lane in [
+            QuantLane::Bf16,
+            QuantLane::Int8ConvRot,
+            QuantLane::Fp8Rowwise,
+            QuantLane::Nvfp4,
+            QuantLane::W4A8ConvRot,
+        ] {
+            let header = make_test_header_for_lane(&model, lane);
+            let resolved = CheckpointResolver::resolve(&header, &model).unwrap();
+            assert_eq!(resolved.total_tensors, 1 + 8 * 3);
+            assert_eq!(resolved.blocks.len(), 8);
+            assert_eq!(resolved.dominant_lane, lane);
+            for region in std::iter::once(&resolved.pinned).chain(resolved.blocks.iter()) {
+                assert_eq!(region.aligned_bytes % VARENA_PART_ALIGN, 0);
+                for t in &region.tensors {
+                    for p in &t.parts {
+                        assert_eq!(p.region_offset % VARENA_PART_ALIGN, 0);
+                    }
+                }
+            }
+            if matches!(lane, QuantLane::Nvfp4 | QuantLane::W4A8ConvRot) {
+                assert!(
+                    resolved.total_stored_bytes * 3 < resolved.total_logical_bytes,
+                    "expected {lane:?} stored bytes ({}) << logical bytes ({})",
+                    resolved.total_stored_bytes,
+                    resolved.total_logical_bytes
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_missing_nvfp4_scale2_part() {
+        let model = TestDitArch { blocks: 4 };
+        let header = make_test_header_for_lane(&model, QuantLane::Nvfp4);
+        let mut comp = header.component("transformer").unwrap().clone();
+        let target = comp
+            .tensors
+            .iter_mut()
+            .find(|t| t.key == "blocks.0.attn.to_out.weight")
+            .unwrap();
+        if let Body::Encoded { parts, .. } = &mut target.body {
+            parts.retain(|p| p.role != "scale_2");
+        }
+        let bad = Header::new(header.chunks.clone(), None, vec![comp], Metadata::new()).unwrap();
+        let err = CheckpointResolver::resolve(&bad, &model).unwrap_err();
+        assert!(err.to_string().contains("scale_2"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn refuses_missing_w4a8_group_scale_part() {
+        let model = TestDitArch { blocks: 4 };
+        let header = make_test_header_for_lane(&model, QuantLane::W4A8ConvRot);
+        let mut comp = header.component("transformer").unwrap().clone();
+        let target = comp
+            .tensors
+            .iter_mut()
+            .find(|t| t.key == "blocks.0.attn.to_out.weight")
+            .unwrap();
+        if let Body::Encoded { parts, .. } = &mut target.body {
+            parts.retain(|p| p.role != "group_scale");
+        }
+        let bad = Header::new(header.chunks.clone(), None, vec![comp], Metadata::new()).unwrap();
+        let err = CheckpointResolver::resolve(&bad, &model).unwrap_err();
+        assert!(
+            err.to_string().contains("group_scale"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn packed_tensor_conversion_handles_decoded_bf16_validates_alignment_and_exact_length() {
+        // 1. decoded_bf16 with F32 source converts cleanly to BF16 (2 elems -> 4 bytes)
+        let f32_raw: Vec<u8> = [1.0f32, -2.5f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let bf16_from_f32 =
+            convert_packed_tensor_bytes("decoded_bf16", "F32", f32_raw.clone(), 4, "w.f32").unwrap();
+        assert_eq!(bf16_from_f32.len(), 4);
+        assert_eq!(
+            crate::scheduler::bf16_bits_to_f32(u16::from_le_bytes([bf16_from_f32[0], bf16_from_f32[1]])),
+            1.0
+        );
+        assert_eq!(
+            crate::scheduler::bf16_bits_to_f32(u16::from_le_bytes([bf16_from_f32[2], bf16_from_f32[3]])),
+            -2.5
+        );
+
+        // 2. decoded_bf16 with F16 source converts cleanly to BF16
+        let f16_raw: Vec<u8> = [0x3c00u16, 0xbc00u16]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let bf16_from_f16 =
+            convert_packed_tensor_bytes("decoded_bf16", "F16", f16_raw.clone(), 4, "w.f16").unwrap();
+        assert_eq!(
+            crate::scheduler::bf16_bits_to_f32(u16::from_le_bytes([bf16_from_f16[0], bf16_from_f16[1]])),
+            1.0
+        );
+        assert_eq!(
+            crate::scheduler::bf16_bits_to_f32(u16::from_le_bytes([bf16_from_f16[2], bf16_from_f16[3]])),
+            -1.0
+        );
+
+        // 3. decoded_bf16 with BF16 source is zero-copy passthrough
+        let bf16_pass =
+            convert_packed_tensor_bytes("decoded_bf16", "BF16", bf16_from_f32.clone(), 4, "w.bf16")
+                .unwrap();
+        assert_eq!(bf16_pass, bf16_from_f32);
+
+        // 4. convert_f32 with F16 and BF16 sources
+        let f32_from_f16 =
+            convert_packed_tensor_bytes("convert_f32", "F16", f16_raw, 8, "bn.f16").unwrap();
+        assert_eq!(f32::from_le_bytes(f32_from_f16[0..4].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(f32_from_f16[4..8].try_into().unwrap()), -1.0);
+
+        // 5. Reject unaligned remainder bytes instead of silently dropping them
+        assert!(convert_packed_tensor_bytes("convert_bf16", "F16", vec![0u8; 3], 2, "odd.f16").is_err());
+        assert!(convert_packed_tensor_bytes("convert_bf16", "F32", vec![0u8; 6], 2, "odd.f32").is_err());
+        assert!(convert_packed_tensor_bytes("convert_f32", "BF16", vec![0u8; 3], 4, "odd.bf16").is_err());
+        assert!(convert_packed_tensor_bytes("convert_f32", "F32", vec![0u8; 5], 4, "odd.f32").is_err());
+
+        // 6. Reject length mismatch against planned part.length (never clobber adjacent tensor)
+        let err = convert_packed_tensor_bytes("decoded_bf16", "F32", f32_raw, 8, "w.mismatch")
+            .unwrap_err();
+        assert!(err.to_string().contains("planned part length"), "unexpected error: {err}");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn host_map_region_fill_handles_odd_length_2d_synthetic_fallback() {
+        use std::sync::Arc;
+
+        // Regression test: odd-length 2D tensor (`[3, 3]` u8 -> 9 bytes) with synthetic fallback
+        // must never panic by slicing an even-length BF16 tile (which previously yielded 8 bytes).
+        let layout = BlockRegionLayout {
+            name: "odd_test".into(),
+            kind: BlockGroupKind::PinnedShared,
+            aligned_bytes: 512,
+            raw_stored_bytes: 17,
+            logical_bytes: 17,
+            dominant_lane: QuantLane::Bf16,
+            tensors: vec![
+                BoundTensor {
+                    key: "explicit.f32".into(),
+                    logical_dtype: "f32".into(),
+                    logical_shape: vec![2],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: 8,
+                    logical_bytes: 8,
+                    parts: vec![BoundPart {
+                        role: String::new(),
+                        dtype: "f32".into(),
+                        shape: vec![2],
+                        region_offset: 0,
+                        length: 8,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    }],
+                },
+                BoundTensor {
+                    key: "missing.u8_2d".into(),
+                    logical_dtype: "u8".into(),
+                    logical_shape: vec![3, 3],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: 9,
+                    logical_bytes: 9,
+                    parts: vec![BoundPart {
+                        role: String::new(),
+                        dtype: "u8".into(),
+                        shape: vec![3, 3],
+                        region_offset: 256,
+                        length: 9,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    }],
+                },
+            ],
+        };
+
+        let mut host = BTreeMap::new();
+        let explicit_bytes: Vec<u8> = [1.5f32, -2.25f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        host.insert("explicit.f32".to_owned(), Arc::new(explicit_bytes.clone()));
+
+        let mut dst = vec![0u8; 512];
+        varena_bind::fill_host_map_region_bytes(&layout, &mut dst, &host, Some(42)).unwrap();
+        assert_eq!(&dst[0..8], explicit_bytes.as_slice());
+        assert!(dst[256..265].iter().any(|&b| b != 0));
+
+        // Without fallback_seed (strict mode), missing tensor fails loudly.
+        let mut strict_dst = vec![0u8; 512];
+        assert!(
+            varena_bind::fill_host_map_region_bytes(&layout, &mut strict_dst, &host, None).is_err()
+        );
+    }
+
+    #[test]
+    fn quant_lane_accepts_plain_i64_and_i32_buffers() {
+        let scalar_i64 = Tensor {
+            key: "bn.num_batches_tracked".into(),
+            dtype: Dtype::I64,
+            shape: vec![],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 0,
+                length: 8,
+            }),
+        };
+        assert_eq!(quant_lane_from_tensor(&scalar_i64).unwrap(), QuantLane::Bf16);
+
+        let index_i64 = Tensor {
+            key: "bb.layers.0.blocks.0.attn.relative_position_index".into(),
+            dtype: Dtype::I64,
+            shape: vec![49, 49],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 4096,
+                length: 49 * 49 * 8,
+            }),
+        };
+        assert_eq!(quant_lane_from_tensor(&index_i64).unwrap(), QuantLane::Bf16);
+
+        let index_i32 = Tensor {
+            key: "pos_idx".into(),
+            dtype: Dtype::I32,
+            shape: vec![16],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 32768,
+                length: 16 * 4,
+            }),
+        };
+        assert_eq!(quant_lane_from_tensor(&index_i32).unwrap(), QuantLane::Bf16);
+
+        let unsupported_f64 = Tensor {
+            key: "unsupported_extra".into(),
+            dtype: Dtype::F64,
+            shape: vec![1],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 36864,
+                length: 8,
+            }),
+        };
+        let err = quant_lane_from_tensor(&unsupported_f64).unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported plain dtype F64"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn pack_checkpoint_region_bytes_batches_multipart_reads_and_rejects_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+
+        // Two chunks (12 KiB each) with deterministic distinct byte patterns and 4 KiB-aligned offsets.
+        let c0: Vec<u8> = (0u32..12288).map(|i| ((i * 7 + 5) % 251) as u8).collect();
+        let mut c1: Vec<u8> = (0u32..12288).map(|i| ((i * 13 + 19) % 241) as u8).collect();
+        // Put two exact F32 values at offset 4096 in chunk 1 for the convert_bf16 tensor.
+        let conv_f32: Vec<u8> = [1.5f32, -3.25f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        c1[4096..4104].copy_from_slice(&conv_f32);
+
+        let o0 = store.put_bytes(&c0).unwrap();
+        let o1 = store.put_bytes(&c1).unwrap();
+
+        let weight_loc = Location {
+            chunk: 0,
+            offset: 0,
+            length: 192,
+        };
+        let scale_loc = Location {
+            chunk: 1,
+            offset: 0,
+            length: 32,
+        };
+        let plain_loc = Location {
+            chunk: 0,
+            offset: 4096,
+            length: 96,
+        };
+        let conv_loc = Location {
+            chunk: 1,
+            offset: 4096,
+            length: 8,
+        };
+
+        let comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("test", "1", "BatchPack"),
+            config: Config::default(),
+            tensors: vec![
+                Tensor {
+                    key: "blocks.0.attn.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![16, 12],
+                    body: Body::Encoded {
+                        encoding: Encoding {
+                            scheme: "int8.convrot".into(),
+                            params: BTreeMap::new(),
+                        },
+                        parts: vec![
+                            Part {
+                                role: "weight".into(),
+                                dtype: Dtype::I8,
+                                shape: vec![16, 12],
+                                chunk: weight_loc.chunk,
+                                offset: weight_loc.offset,
+                                length: weight_loc.length,
+                            },
+                            Part {
+                                role: "scale".into(),
+                                dtype: Dtype::F32,
+                                shape: vec![8],
+                                chunk: scale_loc.chunk,
+                                offset: scale_loc.offset,
+                                length: scale_loc.length,
+                            },
+                        ],
+                    },
+                },
+                Tensor {
+                    key: "blocks.0.norm.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![48],
+                    body: Body::Data(plain_loc),
+                },
+                Tensor {
+                    key: "blocks.0.conv.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![2],
+                    body: Body::Data(conv_loc),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        };
+        let header = Header::new(vec![o0, o1], None, vec![comp], Metadata::new()).unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint_by_digest(&header_ref.sha256).unwrap();
+
+        // Intentionally place region offsets out of order (768, 256, 0, 1024) to verify sorting.
+        let layout = BlockRegionLayout {
+            name: "block_0".into(),
+            kind: BlockGroupKind::StreamedBlock,
+            aligned_bytes: 1280,
+            raw_stored_bytes: 192 + 32 + 96 + 4,
+            logical_bytes: 192 + 32 + 96 + 4,
+            dominant_lane: QuantLane::Int8ConvRot,
+            tensors: vec![
+                BoundTensor {
+                    key: "blocks.0.attn.weight".into(),
+                    logical_dtype: "BF16".into(),
+                    logical_shape: vec![16, 12],
+                    lane: QuantLane::Int8ConvRot,
+                    stored_bytes: 224,
+                    logical_bytes: 384,
+                    parts: vec![
+                        BoundPart {
+                            role: "weight".into(),
+                            dtype: "I8".into(),
+                            shape: vec![16, 12],
+                            region_offset: 768,
+                            length: 192,
+                            chunk: weight_loc.chunk,
+                            chunk_offset: weight_loc.offset,
+                        },
+                        BoundPart {
+                            role: "scale".into(),
+                            dtype: "F32".into(),
+                            shape: vec![8],
+                            region_offset: 256,
+                            length: 32,
+                            chunk: scale_loc.chunk,
+                            chunk_offset: scale_loc.offset,
+                        },
+                    ],
+                },
+                BoundTensor {
+                    key: "blocks.0.norm.weight".into(),
+                    logical_dtype: "BF16".into(),
+                    logical_shape: vec![48],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: 96,
+                    logical_bytes: 96,
+                    parts: vec![BoundPart {
+                        role: String::new(),
+                        dtype: "BF16".into(),
+                        shape: vec![48],
+                        region_offset: 0,
+                        length: 96,
+                        chunk: plain_loc.chunk,
+                        chunk_offset: plain_loc.offset,
+                    }],
+                },
+                BoundTensor {
+                    key: "blocks.0.conv.weight".into(),
+                    logical_dtype: "BF16".into(),
+                    logical_shape: vec![2],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: 4,
+                    logical_bytes: 4,
+                    parts: vec![BoundPart {
+                        role: "convert_bf16".into(),
+                        dtype: "BF16".into(),
+                        shape: vec![2],
+                        region_offset: 1024,
+                        length: 4,
+                        chunk: conv_loc.chunk,
+                        chunk_offset: conv_loc.offset,
+                    }],
+                },
+            ],
+        };
+
+        let mut dst = vec![0u8; 1280];
+        let bytes_read = pack_checkpoint_region_bytes(&ck, "transformer", &layout, &mut dst).unwrap();
+        assert_eq!(bytes_read, 192 + 32 + 96 + 8);
+
+        // Verify byte-for-byte match for every packed slot and zeroed gaps.
+        assert_eq!(&dst[0..96], &c0[4096..4096 + 96]);
+        assert!(dst[96..256].iter().all(|&b| b == 0));
+        assert_eq!(&dst[256..256 + 32], &c1[0..32]);
+        assert!(dst[288..768].iter().all(|&b| b == 0));
+        assert_eq!(&dst[768..768 + 192], &c0[0..192]);
+        assert!(dst[960..1024].iter().all(|&b| b == 0));
+        let expected_bf16 = convert_packed_tensor_bytes(
+            "convert_bf16",
+            "F32",
+            conv_f32,
+            4,
+            "blocks.0.conv.weight",
+        )
+        .unwrap();
+        assert_eq!(&dst[1024..1028], expected_bf16.as_slice());
+        assert!(dst[1028..].iter().all(|&b| b == 0));
+
+        // Overlapping direct-copy ranges must fail loudly with Error::Weights.
+        let mut overlapping = layout.clone();
+        overlapping.tensors[0].parts[1].region_offset = 64; // overlaps [0..96]
+        let mut overlap_dst = vec![0u8; 1280];
+        let err = pack_checkpoint_region_bytes(&ck, "transformer", &overlapping, &mut overlap_dst)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("overlapping"),
+            "expected overlap error, got: {err}"
+        );
+
+        // Converted range overlapping a direct-copy range must also fail loudly.
+        let mut conv_overlap = layout.clone();
+        conv_overlap.tensors[2].parts[0].region_offset = 768; // overlaps [768..960]
+        let mut conv_overlap_dst = vec![0u8; 1280];
+        let err2 = pack_checkpoint_region_bytes(
+            &ck,
+            "transformer",
+            &conv_overlap,
+            &mut conv_overlap_dst,
+        )
+        .unwrap_err();
+        assert!(
+            err2.to_string().contains("overlapping"),
+            "expected converted/direct overlap error, got: {err2}"
+        );
+    }
+
+    #[test]
+    fn pack_checkpoint_region_bytes_parallel_conversion_matches_sequential_bit_for_bit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+
+        let mut chunk = vec![0u8; 6 * 4096];
+        let mut comp_tensors = Vec::new();
+        let mut bound_tensors = Vec::new();
+        for idx in 0..6usize {
+            let vals: Vec<f32> = (0..16)
+                .map(|j| ((idx * 16 + j) as f32) * 0.125 - 3.0)
+                .collect();
+            let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let chunk_off = (idx * 4096) as u64;
+            chunk[chunk_off as usize..chunk_off as usize + raw.len()].copy_from_slice(&raw);
+            let key = format!("layers.{idx}.weight");
+            comp_tensors.push(Tensor {
+                key: key.clone(),
+                dtype: Dtype::F32,
+                shape: vec![16],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: chunk_off,
+                    length: raw.len() as u64,
+                }),
+            });
+            // Place in reverse order to also verify sorting before disjoint slice splitting.
+            let reg_off = ((5 - idx) * 256) as u64;
+            bound_tensors.push(BoundTensor {
+                key,
+                logical_dtype: "BF16".into(),
+                logical_shape: vec![16],
+                lane: QuantLane::Bf16,
+                stored_bytes: 32,
+                logical_bytes: 32,
+                parts: vec![BoundPart {
+                    role: "convert_bf16".into(),
+                    dtype: "BF16".into(),
+                    shape: vec![16],
+                    region_offset: reg_off,
+                    length: 32,
+                    chunk: 0,
+                    chunk_offset: chunk_off,
+                }],
+            });
+        }
+
+        let obj = store.put_bytes(&chunk).unwrap();
+        let comp = Component {
+            name: "unet".into(),
+            class: ClassRef::new("test", "1", "ParallelPack"),
+            config: Config::default(),
+            tensors: comp_tensors,
+            assets: BTreeMap::new(),
+            ..Default::default()
+        };
+        let header = Header::new(vec![obj], None, vec![comp], Metadata::new()).unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint_by_digest(&header_ref.sha256).unwrap();
+
+        let layout = BlockRegionLayout {
+            name: "parallel_conv".into(),
+            kind: BlockGroupKind::StreamedBlock,
+            aligned_bytes: 6 * 256,
+            raw_stored_bytes: 6 * 32,
+            logical_bytes: 6 * 32,
+            dominant_lane: QuantLane::Bf16,
+            tensors: bound_tensors,
+        };
+
+        let mut seq_dst = vec![0u8; 6 * 256];
+        let mut par_dst = vec![0u8; 6 * 256];
+        let seq_bytes =
+            pack_checkpoint_region_bytes_with_workers(&ck, "unet", &layout, &mut seq_dst, 1)
+                .unwrap();
+        let par_bytes =
+            pack_checkpoint_region_bytes_with_workers(&ck, "unet", &layout, &mut par_dst, 4)
+                .unwrap();
+        assert_eq!(seq_bytes, 6 * 64);
+        assert_eq!(par_bytes, seq_bytes);
+        assert_eq!(par_dst, seq_dst);
+    }
+}

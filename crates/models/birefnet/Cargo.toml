@@ -1,0 +1,26 @@
+[package]
+name = "birefnet"
+description = "BiRefNet (Swin-L + ASPPDeformable DCNv2 + BiRefNet Decoder) background removal architecture on strassen v1"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "birefnet"
+path = "src/lib.rs"
+
+[features]
+default = []
+cuda = ["strassen/cuda", "strassen-components/cuda"]
+
+[dependencies]
+serde.workspace = true
+strassen = { path = "../../strassen" }
+strassen-components.workspace = true
+strassen-media.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

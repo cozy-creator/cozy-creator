@@ -19,15 +19,19 @@
 #   first arm that runs each function once: the arm after it starts cold with every weight on disk.
 # - Two builds compared run in both orders (A B B A), checked before renting, unless params say `"order": "one-way"`
 #   (an output-only proof).
+# - Engine's call memo answers a memoizable request it has answered before on the same Runtime and TensorFS, whatever the
+#   memory cap or Engine (call_memo.rs; no reset reaches it): a cell asking what an earlier one asked of the same pair takes
+#   the next seed (each `seed:=N` + the times it was asked), a compared pair asking the same of the same pair is refused
+#   before renting, and any cell the memo still answered fails the session: its seconds are no measure.
 # Each cell also keeps the pod's model listing before and after it (<cell>-models-before/after.json), its run's
-# has/needs/extras, and the pod's TensorD log after it (<cell>-tensord.log); tensord-now.log is that log as it stood a minute ago.
+# has/needs/extras, and the pod's Engine log after it (<cell>-engine.log); engine-now.log is that log as it stood a minute ago.
 # params:
 #   cells      [{"name", "tree" (a packages_refs name; absent, `target` is a published `<package>/<function>[@release]`,
 #              run from the packages directory: an unchanged release on a candidate Runtime), "target"
 #              ("<package>/<function>"), "args" ([inputs and flags]),
 #              "update" (optional: {"runtime", "tensorfs"}, each a wheel URL, `artifact:<run id>/<name>` of a
 #              cozy-creator run (a dev-build's tensorfs-wheel-<sha>) or, for runtime, a cozy-runtime dev-build
-#              run id, "tensord": true (this session's cozy as the pod's TensorD: a dev build's, `cozy` a run id,
+#              run id, "engine": true (this session's cozy as the pod's Engine: a dev build's, `cozy` a run id,
 #              which the open RC's Runtime needs, `rc_runtime_needs_rc_cozy`), and "gpu_memory_limit" (`10GiB`,
 #              `off`: the development VRAM cap); the pod's `machine update` before this cell, so cells before and
 #              after compare two pairs; it starts an arm: see Arms)}];
@@ -46,6 +50,10 @@
 #              the runner, for a video tool's input) and `{out:<cell>}` an earlier cell's image or video;
 #              two failed cells stop the session
 #              "floor_mb_s", "floor_after_s" (optional: this cell's slow-host floor, lib.sh `step`; the session's by default);
+#              "host_free_gib" (optional: for this cell a root shell's program holds the pod's host RAM but this many GiB
+#              free, as Engine reads free (the tightest of MemAvailable and each cgroup limit on its path), as a computer
+#              whose other programs hold its memory: a short host tier, cr-305 (see `ram`); it ends after the cell, which
+#              fails if any of it ended before; a host with over 256 GiB more than that free is refused);
 #   compare    [["A", "B"], …]: the result digests, else the decoded frames of every stream, and the video's PSNR; and
 #              their seconds, cold or warm (pairs.tsv)
 #   order      optional: `abba` (default: each two builds compared run in both orders) or `one-way`
@@ -63,7 +71,8 @@ CELLS=$(param cells '[]') COMPARE=$(param compare '[]') FREE_GIB=$(param free_gi
 [[ -z $FREE_GIB || $FREE_GIB =~ ^[0-9]+([.][0-9]+)?$ ]] || fail "free_gib $FREE_GIB"
 [[ $GPUS =~ ^[1-8]$ ]] || fail "gpus $GPUS"
 FLOOR0=$FLOOR_MBS AFTER0=$FLOOR_AFTER
-VRAM=$(cd "$(dirname "$0")/../suites/bench" && pwd)/vram.py
+# Absolute, before any cd: the cells run from $OUT, where a path from $0 (relative) names nothing.
+SUITE=$(cd "$(dirname "$0")/../suites/bench" && pwd) VRAM=$SUITE/vram.py
 [ -z "$FREE_GIB" ] || [ -f "$VRAM" ] || fail "no suites/bench/vram.py"
 # ssh for the holder and for what holds the GPU when a cell fails (`gpu`)
 [ -f ~/.ssh/id_ed25519.pub ] || ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519 || fail "ssh-keygen"
@@ -86,7 +95,7 @@ for k in "${names[@]}"; do
 done
 jq -e --argjson n "$(jq -c 'map(.name)' <<<"$CELLS")" 'all(.[]; length == 2 and all(.[]; . as $x | $n | index($x)))' <<<"$COMPARE" >/dev/null ||
   fail "compare names cells that are not there"
-# Arms (see Arms): each update starts one; its build is the Runtime, TensorFS and TensorD its update names over the arm's
+# Arms (see Arms): each update starts one; its build is the Runtime, TensorFS and Engine its update names over the arm's
 # before it, its cap aside. ARMS maps each cell to its arm, build, warm-up mark and whether its arm keeps derived state.
 ARMS=$(jq -c 'reduce .[] as $c ({n: 0, build: {}, keep: false, out: {}};
   (if $c.update then .n += 1 | .build += ($c.update | del(.gpu_memory_limit)) | .keep = ($c.keep_state // false) else . end)
@@ -100,18 +109,35 @@ oneway=$(jq -r --argjson a "$ARMS" '[.[] | [$a[.[0]], $a[.[1]]] | select(.[0].bu
   | . as $seen | map(select([.[1], .[0]] as $r | any($seen[]; . == $r) | not) | "\(.[0]) before \(.[1])") | join("; ")' <<<"$COMPARE")
 [ -z "$oneway" ] || [ "$ORDER" = one-way ] ||
   fail "builds compared in one order only (run them A B B A, or say order one-way): $oneway"
+# memokey <cell> [arg...]: what Engine's call memo keys the cell's request on, as far as a session can say: its Runtime and
+# TensorFS (not the cap, not Engine), its packages tree, target and arguments (its own, or those given).
+memokey() {
+  local k=$1 p='[]'; shift
+  # The arguments as one JSON list (NUL-separated): jq would read one that starts with `--` (`--lane`) as its own option.
+  [ $# = 0 ] || p=$(printf '%s\0' "$@" | jq -Rsc 'split("\u0000")[:-1]')
+  jq -r --arg k "$k" --argjson a "$ARMS" --argjson p "$p" 'map(select(.name == $k)) | first
+    | [($a[$k].build | fromjson | del(.engine) | tojson), (.tree // ""), .target,
+       ((if ($p | length) > 0 then $p else .args end) | join("\u0001"))] | join("\u0002")' <<<"$CELLS"
+}
+same=$(jq -r '.[] | "\(.[0]) \(.[1])"' <<<"$COMPARE" | while read -r a b; do [ "$(memokey "$a")" != "$(memokey "$b")" ] || echo "$a vs $b"; done | paste -sd';')
+[ -z "$same" ] || fail "compared pairs ask the same request of the same Runtime and TensorFS, which Engine's call memo answers from the first (it keys no memory cap): $same"
 # Each update's wheels, fetched before renting so a missing one costs nothing.
 wheel() { wheel_from "$OUT/wheels/$1-$2" "$3"; }
 declare -A UPDATE=()
 for k in "${names[@]}"; do
-  w=()
+  w=(); unset got; declare -A got=()
   for kind in runtime tensorfs; do
     src=$(jq -r --arg k "$k" --arg t "$kind" 'map(select(.name==$k)) | first | .update[$t] // empty' <<<"$CELLS"); [ -n "$src" ] || continue
     f=$(wheel "$k" "$kind" "$src") && [ -n "$f" ] || fail "cell $k: no $kind wheel from $src"
-    say "cell $k: updates $kind to ${f##*/}"; w+=("--$kind" "$f")
+    say "cell $k: updates $kind to ${f##*/}"; w+=("--$kind" "$f"); got[$kind]=$f
   done
-  if [ "$(jq -r --arg k "$k" 'map(select(.name==$k)) | first | .update.tensord // false' <<<"$CELLS")" = true ]; then
-    say "cell $k: updates TensorD to this session's $(cozy --version)"; w+=(--tensord "$(command -v cozy)")
+  # Both named: they install together, and over the cell's package lock, before anything is rented.
+  if [ -n "${got[runtime]:-}" ] && [ -n "${got[tensorfs]:-}" ]; then
+    c=$(jq -c --arg k "$k" 'map(select(.name==$k)) | first' <<<"$CELLS"); tree=$(jq -r '.tree // empty' <<<"$c")
+    installs_together "cell $k" "${got[runtime]}" "${got[tensorfs]}" "${tree:+$PACKAGES/$tree/$(jq -r '.target | ltrimstr("./") | split("/") | first' <<<"$c")}"
+  fi
+  if [ "$(jq -r --arg k "$k" 'map(select(.name==$k)) | first | .update.engine // false' <<<"$CELLS")" = true ]; then
+    say "cell $k: updates Engine to this session's $(cozy --version)"; w+=(--engine "$(command -v cozy)")
   fi
   cap=$(jq -r --arg k "$k" 'map(select(.name==$k)) | first | .update.gpu_memory_limit // empty' <<<"$CELLS")
   [[ -z $cap || $cap =~ ^([0-9]+[MG]iB|off)$ ]] || fail "cell $k: gpu_memory_limit $cap"
@@ -175,11 +201,11 @@ listeners() { timeout 60 cozy machine ssh "$NAME" "if command -v ss > /dev/null;
 echo -e "utc\tshow_ms\tshow_rc\tstate\trun\trunshow_ms\trunshow_rc\tstatus\tunreachable" > "$OUT/probe.tsv"
 ( p=0; while :; do
     # Every 5 min the pod's own GPU readings (gpu-pod.log: a stalled cell's other holder is named there); each minute its listeners,
-    # and its TensorD log as it stands (tensord-now.log): a cell cut by a cancel keeps no <cell>-tensord.log, and 44139328775's
+    # and its engine log as it stands (engine-now.log): a cell cut by a cancel keeps no <cell>-engine.log, and 44139328775's
     # 42 minutes at 0 B left none to read (cl-1189).
     [ $((p % 20)) != 10 ] || readings
     [ $((p++ % 4)) != 0 ] || { k=$(cat "$OUT/current" 2>/dev/null); [ -z "$k" ] || listeners | sed "s/^/$k /" >> "$OUT/listeners.log"
-      [ -z "$NAME" ] || { timeout 60 cozy machine logs "$NAME" -n 0 > "$OUT/tensord-now.log.next" 2>&1 && mv "$OUT/tensord-now.log.next" "$OUT/tensord-now.log"; }; }
+      [ -z "$NAME" ] || { timeout 60 cozy machine logs "$NAME" -n 0 > "$OUT/engine-now.log.next" 2>&1 && mv "$OUT/engine-now.log.next" "$OUT/engine-now.log"; }; }
     t=$(date +%s%3N); s=$(timeout 120 cozy machine show "$RID" --json 2>&1); src=$?; sm=$(( $(date +%s%3N) - t ))
     k=$(cat "$OUT/current" 2>/dev/null); N=''; [ -z "$k" ] || N=$(current "$k")
     rs='' rms='' rrc='' rst=''
@@ -209,7 +235,7 @@ weights() { jq -r '[.calls[]? | select(.measurements.memory.stats.varena? != nul
   + ", read ahead \($t.read_ahead // "-") \(($t.read_ahead_bytes // 0) / 1e8 | floor / 10) GB refused \($t.read_ahead_refused // "-"), persisted \($t.persisted // "-") "
   + "\(($t.persisted_bytes // 0) / 1e8 | floor / 10) GB skipped \($t.persist_skipped // "-") failed \($t.persist_failed // "-")"] | join("; ")' "$OUT/$1.json" 2>/dev/null; }
 # hold <cell> <on|off>: suites/bench/vram.py from a root shell takes all of GPU 0 but FREE_GIB, or ends. A package can't
-# hold it (the Runtime refuses one that starts a process), and TensorD takes a GPU out of service that another program
+# hold it (the Runtime refuses one that starts a process), and Engine takes a GPU out of service that another program
 # holds memory on when it starts, so the holder ends before each update's restart and starts again after it.
 hold() {
   local script
@@ -241,6 +267,155 @@ EOS
   [[ ${held:-x} =~ ^[0-9]+$ ]] || fail "$1: no holder: $(head -c 300 "$OUT/hold-$1-$2.txt")"
   say "$1: holder $((held >> 20)) MiB held, $((free >> 20)) MiB left free"
 }
+# ram <cell> <GiB|off>: a root shell's program holds the pod's host RAM but GiB, or ends. Free is what Engine reads
+# (platform contain/host_memory_linux.rs `available_outside`): MemAvailable, or less where a cgroup limit on the holder's
+# path (v1 or v2, any parent) leaves less room, inactive clean page cache counted free; the tightest is its bound. It
+# fills against the live reading until free is the target, then holds still through the cell, logging free every 10 s.
+# Each GiB is its own process, far below the score the Runtime gives an executor (>= 500, trampoline.py): the kernel's OOM
+# victim is the run, as on a computer of many smaller programs, not the holder. `off` fails the cell if any of it ended.
+RAM_HOLDER='import mmap, os, signal, sys, time
+GIB, BLOCK = 1 << 30, 64 << 20
+leave, ready, log = int(float(sys.argv[1]) * GIB), sys.argv[2], sys.argv[3]
+def meminfo(field):
+    return next(int(l.split()[1]) * 1024 for l in open("/proc/meminfo") if l.startswith(field + ":"))
+def number(path):
+    try:
+        n = int(open(path).read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+    return n if 0 < n < 1 << 60 else None
+def cgroups():
+    lines = open("/proc/self/cgroup").read().splitlines()
+    if os.path.isfile("/sys/fs/cgroup/cgroup.controllers"):
+        rel = next((l[3:] for l in lines if l.startswith("0::")), None)
+        top, limits, usage = "/sys/fs/cgroup", ("memory.high", "memory.max"), "memory.current"
+    else:
+        rel = next((l.split(":", 2)[2] for l in lines if "memory" in l.split(":", 2)[1].split(",")), None)
+        mount = next(((f[3].rstrip("/"), f[4]) for f in (l.split() for l in open("/proc/self/mountinfo"))
+                      if f[f.index("-") + 1] == "cgroup" and "memory" in f[f.index("-") + 3].split(",")), None)
+        if mount is None or rel is None:
+            return []
+        rel = rel[len(mount[0]):] if rel.startswith(mount[0]) else rel
+        top, limits, usage = mount[1], ("memory.limit_in_bytes",), "memory.usage_in_bytes"
+    if rel is None:
+        return []
+    path, at = [], os.path.normpath(os.path.join(top, rel.lstrip("/")))
+    while True:
+        path.append((at, limits, usage))
+        if at == top or not at.startswith(top + "/"):
+            return path
+        at = os.path.dirname(at)
+def ours(cgroup):  # the machine own containment: its limits are the machine, not the computer
+    return any(c.startswith("cozy-executor-") or (len(c) == 21 and c.startswith("cozy-")
+               and all(x in "0123456789abcdefABCDEF" for x in c[5:])) for c in cgroup.split("/"))
+def cache(cgroup):
+    try:
+        s = dict(l.split()[:2] for l in open(cgroup + "/memory.stat") if len(l.split()) > 1)
+    except OSError:
+        return 0
+    row = lambda *names: next((int(s[k]) for n in names for k in ("total_" + n, n) if k in s), 0)
+    return max(row("inactive_file") - row("file_dirty", "dirty") - row("file_writeback", "writeback"), 0)
+def free():
+    total = meminfo("MemTotal")
+    room, bound = meminfo("MemAvailable"), f"MemAvailable (MemTotal {total / GIB:.1f} GiB)"
+    for cgroup, limits, usage in cgroups():
+        limit = min((n for n in (number(f"{cgroup}/{name}") for name in limits) if n), default=None)
+        if limit is not None and not ours(cgroup):
+            r = max(limit - max((number(f"{cgroup}/{usage}") or 0) - cache(cgroup), 0), 0)
+            if r < room:
+                room, bound = r, f"cgroup {cgroup} limit {limit / GIB:.1f} GiB"
+    return room, bound
+PATTERN, pieces = b"\1" * BLOCK, []
+def end(why):
+    for pid, _ in pieces:
+        os.kill(pid, signal.SIGKILL)
+    sys.exit(why)
+def take(n):
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        m = mmap.mmap(-1, n, flags=mmap.MAP_PRIVATE)
+        for at in range(0, n, BLOCK):
+            m[at:at + min(BLOCK, n - at)] = PATTERN[:min(BLOCK, n - at)]
+        os.write(w, b"1")
+        while True:
+            signal.pause()
+    os.close(w)
+    wrote = os.read(r, 1)
+    os.close(r)
+    if not wrote:
+        os.waitpid(pid, 0)
+        end(f"the kernel ended a holder piece at {sum(n for _, n in pieces) / GIB:.1f} GiB held: a limit under {free()[1]}")
+    pieces.append((pid, n))
+def give(n):
+    while n > 0 and pieces:
+        pid, size = pieces.pop()
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        if size > n:
+            take(size - n)
+        n -= size
+room, bound = free()
+if room - leave > 256 * GIB:  # writing it takes minutes and can starve the pod: a host this large is the wrong host
+    sys.exit(f"{(room - leave) / GIB:.0f} GiB to hold under {bound}: rent a host with less memory for this cell")
+still, until = 0, None
+while still < 3 and (until is None or time.time() < until):
+    room, bound = free()
+    over = (room - leave) // BLOCK * BLOCK
+    if over > 0:
+        take(min(GIB, over))
+    elif over < -BLOCK and pieces:
+        give(-over)
+        until = until or time.time() + 30
+    else:
+        until, still = until or time.time() + 30, still + 1
+        time.sleep(1)
+        continue
+    still = 0
+held, gone = sum(n for _, n in pieces), set()
+open(ready + ".tmp", "w").write(f"{os.getpid()} {held} {room} {len(pieces)} {bound}\n")
+os.replace(ready + ".tmp", ready)
+while True:
+    gone |= {pid for pid, _ in pieces if pid not in gone and os.waitpid(pid, os.WNOHANG)[0]}
+    with open(log, "a") as f:
+        f.write(f"{int(time.time())} {free()[0]} {sum(n for pid, n in pieces if pid not in gone)}\n")
+    time.sleep(10)'
+ram() {
+  local script try code held='' left='' pieces='' bound='' state lo hi n lost
+  if [ "$2" = off ]; then
+    # the first try's time is the end: a later try after a dropped ssh reads the same
+    script='[ -s /var/tmp/ab-ram.end ] || date +%s > /var/tmp/ab-ram.end
+pgrep -f /var/tmp/ab-ram.py | xargs -r kill; rm -f /var/tmp/ab-ram.ready; cat /var/tmp/ab-ram.end /var/tmp/ab-ram.log 2> /dev/null; sleep 2'
+  else
+    script="pgrep -f /var/tmp/ab-ram.py | xargs -r kill; i=0; while pgrep -f /var/tmp/ab-ram.py > /dev/null && [ \$i -lt 120 ]; do sleep 0.5; i=\$((i + 1)); done
+echo $(base64 -w0 <<< "$RAM_HOLDER") | base64 -d > /var/tmp/ab-ram.py && rm -f /var/tmp/ab-ram.ready /var/tmp/ab-ram.log /var/tmp/ab-ram.end
+setsid nohup python3 /var/tmp/ab-ram.py $2 /var/tmp/ab-ram.ready /var/tmp/ab-ram.log > /var/tmp/ab-ram.out 2>&1 < /dev/null &
+i=0; while [ ! -s /var/tmp/ab-ram.ready ] && [ \$i -lt 600 ] && pgrep -f /var/tmp/ab-ram.py > /dev/null; do sleep 0.5; i=\$((i + 1)); done
+cat /var/tmp/ab-ram.ready 2> /dev/null || tail -c 300 /var/tmp/ab-ram.out"
+  fi
+  gib() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1073741824 }'; }
+  for try in 1 2 3; do
+    cozy machine ssh "$NAME" "echo $(base64 -w0 <<< "$script") | base64 -d | sh" > "$OUT/ram-$1-$2.txt" 2>&1; code=$?
+    if [ "$2" = off ]; then
+      [ "$code" = 0 ] || { say "$1: host holder off, try $try: exit $code $(head -c 200 "$OUT/ram-$1-$2.txt")"; sleep 10; continue; }
+      # Held to the end: a reading within 30 s of it, every piece still there in each.
+      read -r state lo hi n lost < <(awk -v held="$RAM_HELD" '!/^[0-9 ]+$/ { next } NF == 1 && !end { end = $1; next }
+        NF == 3 { n++; f = $2 / 1073741824; if (n == 1 || f < lo) lo = f; if (f > hi) hi = f; if (held - $3 > lost) lost = held - $3; last = $1 }
+        END { printf "%s %.1f %.1f %d %.0f\n", (n && end && end - last <= 30) ? "held" : "ended", lo, hi, n, lost }' "$OUT/ram-$1-$2.txt")
+      [ "$state" = held ] || fail "$1: the host holder ended during the cell: its host tier wasn't short"
+      [ "$lost" = 0 ] || fail "$1: the kernel ended $(gib "$lost") GiB of the host holder during the cell: its host tier wasn't short"
+      say "$1: host holder held all $(gib "$RAM_HELD") GiB through the cell, free $lo to $hi GiB over $n readings"
+      return 0
+    fi
+    read -r _ held left pieces bound < <(tail -1 "$OUT/ram-$1-$2.txt"); [[ ${held:-x} =~ ^[0-9]+$ ]] && break
+    ! grep -q "rent a host" "$OUT/ram-$1-$2.txt" || break
+    say "$1: host holder $2, try $try: exit $code $(head -c 200 "$OUT/ram-$1-$2.txt")"; sleep 10
+  done
+  [ "$2" != off ] || fail "$1: the host holder did not end"
+  [[ ${held:-x} =~ ^[0-9]+$ ]] || fail "$1: no host holder: $(head -c 300 "$OUT/ram-$1-$2.txt")"
+  RAM_HELD=$held
+  say "$1: host holder $(gib "$held") GiB held in $pieces pieces, $(gib "$left") GiB left free ($2 asked) under $bound"
+}
 # cellstate <name>: the record's LoRA bake blocks, derived bytes filled and persisted pages (the run's own measurements and
 # its calls', every GPU), and whether the call memo answered it, tab-separated.
 cellstate() { jq -r '. as $r | [.measurements, (.calls[]?.measurements)] | map(select(. != null) | .memory.stats.varena[]?.stats // empty) as $v
@@ -248,8 +423,8 @@ cellstate() { jq -r '. as $r | [.measurements, (.calls[]?.measurements)] | map(s
      ($v | map(.baked_pages.persisted // 0) | max // 0), (($r.memo.memoized // false) or ([$r.calls[]?.memoized] | any) | tostring)] | @tsv' \
   "$OUT/$1.json" 2>/dev/null; }
 printf 'cell\tarm\ttemperature\tbake_blocks\tderived_bytes\tpersisted\tmemoized\texec_s\tdownloaded\n' > "$OUT/states.tsv"
-fails=0
-declare -A MADE=() SEEN=()
+fails=0 memoized=0
+declare -A MADE=() SEEN=() ASKED=()
 for k in "${names[@]}"; do
   c=$(jq -c --arg k "$k" 'map(select(.name==$k)) | first' <<<"$CELLS"); mapfile -t args < <(jq -r '.args[]' <<<"$c")
   FLOOR_MBS=$(jq -r --arg d "$FLOOR0" '.floor_mb_s // $d' <<<"$c") FLOOR_AFTER=$(jq -r --arg d "$AFTER0" '.floor_after_s // $d' <<<"$c")
@@ -293,21 +468,37 @@ for k in "${names[@]}"; do
   # wait_s: the executor left idle this long before the cell (an idle period's work runs); its record says whether it did
   w=$(jq -r '.wait_s // 0' <<<"$c"); [[ $w =~ ^[0-9]+$ ]] || fail "cell $k: wait_s $w"
   [ "$w" = 0 ] || { say "$k: the machine left idle ${w}s"; sleep "$w"; }
+  hg=$(jq -r '.host_free_gib // empty' <<<"$c"); [[ -z $hg || $hg =~ ^[0-9]+([.][0-9]+)?$ ]] || fail "cell $k: host_free_gib $hg"
+  [ -z "$hg" ] || ram "$k" "$hg"
   echo "$k" > "$OUT/current"
   say "$k: GPU before: $(gpu | paste -sd';')"
   tree=$(jq -r '.tree // empty' <<<"$c") target=$(jq -r .target <<<"$c")
   held "$k" before
   cd "$PACKAGES/$tree" || fail "no tree for $k"
   [ -z "$tree" ] || target=./$target
+  # A request this session already asked of this Runtime and TensorFS, as asked (a moved seed counts), takes the next seed none
+  # of them asked: the call memo would answer it.
+  key=$(memokey "$k" "${args[@]}"); [ -n "$key" ] || fail "$k: no call-memo key for its request"
+  if [ -n "${ASKED[$key]:-}" ] && ! printf '%s\n' "${args[@]}" | grep -q '^seed:=[0-9][0-9]*$'; then
+    say "$k: asked before of this Runtime and TensorFS, with no seed to move: the call memo may answer it"
+  elif [ -n "${ASKED[$key]:-}" ]; then
+    while [ -n "${ASKED[$key]:-}" ]; do
+      mapfile -t args < <(printf '%s\n' "${args[@]}" | awk '/^seed:=[0-9]+$/ {split($0, a, "="); print "seed:=" a[2] + 1; next} {print}')
+      key=$(memokey "$k" "${args[@]}"); [ -n "$key" ] || fail "$k: no call-memo key for its request"
+    done
+    say "$k: asked before of this Runtime and TensorFS: $(printf '%s\n' "${args[@]}" | grep -m1 '^seed:=')"
+  fi
+  ASKED[$key]=1
   say "$k: start"  # what each process held as it started: gpu-pod.log's last reading before this (cr-297)
   step "$k" run "$target" "${args[@]}" --on "$NAME"; code=$?
+  [ -z "$hg" ] || ram "$k" off
   N=$(runno "$k"); [ -n "$N" ] || N=$(current "$k")  # a failed run's output names it only in its first line
   # `step` runs every cell from the session's project (lib.sh RUN_PROJECT): its runs are known there alone.
   cd "$RUN_PROJECT" || fail "no $RUN_PROJECT"
   if [ -n "$N" ]; then cozy run watch "$N" --once --json --full > "$OUT/$k.json" 2>/dev/null; cozy run watch "$N" --once -o "$OUT/$k.out" > /dev/null 2>&1; fi
   cd "$OUT" || fail "no $OUT"
   held "$k" after
-  cozy machine logs "$NAME" -n 0 > "$OUT/$k-tensord.log" 2>&1
+  cozy machine logs "$NAME" -n 0 > "$OUT/$k-engine.log" 2>&1
   st=$(jq -r '.status // "none"' "$OUT/$k.json" 2>/dev/null); st=${st:-none}
   MADE[$k]=$(ls "$OUT/$k.out"/* 2> /dev/null | grep -E '[.](png|webp|jpg|mp4)$' | sort | head -1)
   say "$k run ${N:-none} ${st:-none} (exit $code): $(summary "$k")"
@@ -341,6 +532,7 @@ for k in "${names[@]}"; do
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$k" "$(jq -r --arg k "$k" '.[$k].arm' <<<"$ARMS")" "$temp" "${bake:-0}" "${derived:-0}" \
     "${persisted:-0}" "${memo:-false}" "$(jq -r '(.execution_ms // 0) / 1000' "$OUT/$k.json" 2>/dev/null)" "$fetched" >> "$OUT/states.tsv"
   say "$k state: $temp, bake ${bake:-0}, derived $(( ${derived:-0} / 1000000000 )) GB, persisted ${persisted:-0}, memoized ${memo:-false}, fetched weights $fetched"
+  [ "${memo:-false}" != true ] || { memoized=$((memoized + 1)); say "$k: MEMOIZED: the call memo answered it, so its seconds are no measure"; }
   want=$(jq -r '.expect // "completed"' <<<"$c")
   if [ "$st" != completed ]; then
     why=$(jq -r '.reason.message // .reason // empty' "$OUT/$k.json" 2>/dev/null)
@@ -360,7 +552,7 @@ psnr() { ffmpeg -nostdin -i "$(file "$1")" -i "$(file "$2")" -lavfi '[0:v][1:v]p
 # judge <a> <b>: the bench's same-seed rule (suites/bench/media.py) on the two cells' outputs: `like`, or why not.
 judge() {
   local fa fb; fa=$(file "$1") fb=$(file "$2"); [ -s "$fa" ] && [ -s "$fb" ] || { echo "no output to judge"; return; }
-  uv run -q --no-project --with numpy python3 - "$(dirname "$0")/../suites/bench" "$fa" "$fb" "$1" 2>&1 <<'PY' | tail -1
+  uv run -q --no-project --with numpy python3 - "$SUITE" "$fa" "$fb" "$1" 2>&1 <<'PY' | tail -1
 import sys; sys.path.insert(0, sys.argv[1]); import media
 why = media.differs(media.pair(sys.argv[2], sys.argv[3]), sys.argv[4] + "'s output (same request and seed)")
 print('like' if not why else 'DIFFERS: ' + '; '.join(why))
@@ -407,4 +599,5 @@ done < <(jq -r '.[] | "\(.[0]) \(.[1])"' <<<"$COMPARE")
 for t in cold warm; do
   say "$t pairs (a s, b s, b vs a): $(awk -F'\t' -v t="$t" '$1 == t && $7 == "yes" {printf "%s %s %s %s %s; ", $2, $3, $4, $5, $6}' "$OUT/pairs.tsv")"
 done
-[ "$fails" = 0 ] && [ "$differ" = 0 ] && [ "$unfair" = 0 ] || fail "$fails cells did not complete, $differ pairs differ, $unfair pairs not comparable"
+[ "$fails" = 0 ] && [ "$differ" = 0 ] && [ "$unfair" = 0 ] && [ "$memoized" = 0 ] ||
+  fail "$fails cells did not complete, $differ pairs differ, $unfair pairs not comparable, $memoized cells answered by the call memo"

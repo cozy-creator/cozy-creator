@@ -3,21 +3,29 @@
 // goes into the prompt that mentions it as words, in place, as a Text box's words do, never as a file. On project/llm.py (local, CPU, it
 // answers with what it was asked): `answer` is an LLM box and `reply`'s prompt says "<answer> …". Render on answer, then on reply (a
 // render makes only what it names, cl-1192); reply's run is sent the answer's words in place, with no reference; a new answer moves what
-// reply reads and nothing says reply is out of date, as with a new picture; `<answer.1>` reads version 1 whatever comes after. The page's `<` offers LLM boxes in any prompt, as
-// words (SDXL's, which takes no picture), and reply's prompt shows its mention as a chip with no picture under it. The `<` list and
-// reply's prompt are kept at 1440×900 and 1920×1080, on paper and dark.
+// reply reads and nothing says reply is out of date, as with a new picture; `<answer.1>` reads version 1 whatever comes after. The page's
+// `<` offers LLM boxes in any prompt, as words (SDXL's, beside the picture it reads since sdxl 0.15, se-175), and reply's prompt shows its
+// mention as a chip with no picture under it. The `<` list and reply's prompt are kept at 1440×900 and 1920×1080, on paper and dark. A take's note
+// shows a picture of an image or a video only: an LLM's words land with none and no `/thumbs` asked of them (#4031 asked one of each, and
+// its 400s were console errors), a still lands with its own, and `/thumbs` refuses a text file at once. The Assets drawer's rows ask the
+// same: a picture's row draws its thumbnail, and a box of words' asks none (it asked of every asset but a sound's).
+const { randomUUID } = require('crypto');
 const { mkdirSync } = require('fs');
 const { join } = require('path');
 const { test, expect, themed, canvasIdle, canvasVisible, fixtureTool, focus, png } = require('./fixtures');
 const { fit, leave } = require('./hands');
 
 const LLM = fixtureTool('llm.py/ask');
-/** SDXL's Image, which the isolated Hub holds for every web job (setup.js SEED): its words take words, no file. */
+const STILL = `${fixtureTool('tool.py')}/still`;
+/** SDXL's Image, which the isolated Hub holds for every web job (setup.js SEED): its words take words and pictures. */
 const SDXL = 'sdxl/image';
 const RUN_MS = 240_000;
 
 test('llm-reads', async ({ page, project, api }) => {
-  test.setTimeout(360_000);
+  test.setTimeout(480_000);
+  // Every thumbnail the page asks for, by its path.
+  const thumbs = [];
+  page.on('request', (request) => { const { pathname } = new URL(request.url()); if (pathname.includes('/thumbs/')) thumbs.push(pathname.toLowerCase()); });
   await project.add({ name: 'answer', tool: LLM, kind: 'text', fields: { instructions: 'Say hello.' }, at: { x: 0, y: 0 } });
   await project.add({ name: 'reply', tool: LLM, kind: 'text', fields: { instructions: '<answer> Then say goodbye.' }, at: { x: 720, y: 0 } });
   await project.import(png(120), { name: 'coast', at: { x: 0, y: 360 } });
@@ -114,7 +122,7 @@ test('llm-reads', async ({ page, project, api }) => {
       if (!(await typed.evaluate((el) => el === document.activeElement))) await typed.click();
       await page.keyboard.press('ControlOrMeta+a');
       await page.keyboard.type('Like <');
-      await expect(offered.getByRole('option'), "SDXL's words: the LLM boxes, and not coast, a picture").toHaveText(['answer', 'fixed', 'reply']);
+      await expect(offered.getByRole('option'), "SDXL's words: the LLM boxes, and coast, a picture it reads").toHaveText(['answer', 'coast', 'fixed', 'reply']);
       await canvasIdle(page);
     };
     await ask();
@@ -135,5 +143,46 @@ test('llm-reads', async ({ page, project, api }) => {
     await shown();
     await leave(page);
     await look('reply-prompt', shown);
+  });
+
+  await test.step("a take's note: words show no picture and ask for none, a still shows its own, and /thumbs refuses words at once", async () => {
+    const ready = (name) => page.locator('[data-note]').filter({ hasText: new RegExp(`of ${name} is ready`) });
+    const renderHere = (name) => api.call('POST', project.at('/runs'), { names: [name], on: ['local'] }, { headers: { 'Idempotency-Key': randomUUID() } });
+    await renderHere('answer');
+    await expect(ready('answer'), "answer's take is said").toBeVisible({ timeout: RUN_MS });
+    await expect.soft(ready('answer').locator('.note-picture'), 'with no picture').toHaveCount(0);
+    const words = (await Promise.all(['answer', 'reply', 'fixed'].map((name) => project.asset(name))))
+      .flatMap((asset) => asset.prefixes.map((take) => take.main?.sha256)).filter(Boolean).map((sha) => sha.replace(/^sha256:/, '').toLowerCase());
+    expect(words.length, 'the LLM takes are files').toBeGreaterThanOrEqual(5);
+    expect.soft(thumbs.filter((at) => words.some((hex) => at.includes(hex))), 'no thumbnail asked of words').toEqual([]);
+
+    await project.add({ name: 'still', tool: STILL, kind: 'image', fields: { instructions: 'a still' }, at: { x: 1440, y: 360 } });
+    await renderHere('still');
+    await expect(ready('still'), "still's take is said").toBeVisible({ timeout: RUN_MS });
+    await expect.soft(ready('still').locator('img.note-picture'), 'with its picture').toBeVisible({ timeout: 60_000 });
+    const picture = (await project.asset('still')).prefixes.at(-1)?.main?.sha256?.replace(/^sha256:/, '').toLowerCase();
+    expect.soft(thumbs.some((at) => picture && at.includes(picture)), "its thumbnail was asked").toBe(true);
+
+    const asked = await api.raw('GET', project.at(`/thumbs/${words[0]}`));
+    const said = await asked.json().catch(() => null);
+    expect.soft({ status: asked.status, code: said?.error?.code }, `a text file's thumbnail is refused at once: ${JSON.stringify(said)}`).toEqual({ status: 400, code: 'thumb_unsupported' });
+    console.log(`llm-reads thumbs: ${asked.status} ${said?.error?.message}`);
+  });
+
+  await test.step("the Assets drawer: a picture's row draws its thumbnail, and a box of words' asks none", async () => {
+    const menu = page.locator('details.main-menu');
+    const drawer = page.locator('aside.drawer');
+    const before = thumbs.length;
+    if ((await menu.getAttribute('open')) === null) await menu.locator('summary').click();
+    await menu.locator('nav').getByRole('link', { name: 'Assets', exact: true }).click();
+    for (const name of ['answer', 'reply', 'fixed', 'coast', 'still']) await expect(drawer.locator(`.assetrow[data-asset="${name}"]`), `${name} is listed`).toBeVisible();
+    for (const name of ['coast', 'still']) {
+      const row = drawer.locator(`.assetrow[data-asset="${name}"] .asset-thumb img`);
+      await expect.poll(() => row.evaluate((img) => img.complete && img.naturalWidth > 0).catch(() => false), { message: `${name}'s row draws its thumbnail`, timeout: 60_000 }).toBe(true);
+    }
+    for (const name of ['answer', 'reply', 'fixed']) await expect.soft(drawer.locator(`.assetrow[data-asset="${name}"] .asset-thumb img`), `${name}'s row has no picture`).toHaveCount(0);
+    const shown = (await Promise.all(['answer', 'reply', 'fixed'].map((name) => project.asset(name)))).map((asset) => asset.sha256?.replace(/^sha256:/, '').toLowerCase()).filter(Boolean);
+    expect(shown.length, 'each box of words shows a file').toBe(3);
+    expect.soft(thumbs.slice(before).filter((at) => shown.some((hex) => at.includes(hex))), "no thumbnail asked of a box of words' row").toEqual([]);
   });
 });

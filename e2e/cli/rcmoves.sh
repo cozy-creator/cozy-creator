@@ -150,7 +150,7 @@ rm_down stand-b
 }
 
 # rc_held (cl-1236, from #3824's review): a rental released itself under the run waiting for its update. Calcifer holds a run in its
-# own journal while the machine updates, so TensorD sees no job, and since cl-1203 an update restarts no idle clock: one that
+# own journal while the machine updates, so Engine sees no job, and since cl-1203 an update restarts no idle clock: one that
 # outlasted the deadline released the rental on the restarted service's first pass, before the run was sent, and it requeued (a new
 # rental bought). stand-c, a stood-in rental whose image is this cozy on PyPI's newest Runtime and TensorFS, ages a minute idle, then
 # is updated by hand to the RC's cozy, which Calcifer stages to it through the relay; a render asked of it meanwhile waits for that.
@@ -172,7 +172,7 @@ for _ in $(seq 360); do rm_show stand-c > "$d/show-ready.json" && J '.status.pha
 J '.status.phase == "ready"' "$d/show-ready.json" || { check "rc held: stand-c wasn't ready in 3 min: $(tail -c 600 "$d/machine.log")"; rm_down stand-c; return; }
 sleep 60
 printf '[machine]\nidle_seconds = 150\n' > "$d/home/.cozy/config.toml"
-(timeout 600 "$COZY" --json machine update stand-c --tensord "$td" -y) > "$d/update.json" 2> "$d/update.err" &
+(timeout 600 "$COZY" --json machine update stand-c --engine "$td" -y) > "$d/update.json" 2> "$d/update.err" &
 updater=$!
 for _ in $(seq 240); do
   rm_show stand-c > "$d/show-update.json" || true

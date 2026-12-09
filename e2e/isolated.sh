@@ -3,9 +3,9 @@
 # A suite against its own isolated Hub. Signed in as that Hub's admin, it first publishes there what the suite reads
 # from a Hub, as production holds it. The cli suite's shards read, at the root, from run.sh's --packages checkout,
 # qwen-image-2, minimax-h3, sdxl and birefnet, and a stand-in minimax-h3-tools (hub_away locks it from the
-# root index, hub_dependency calls its echo); then the models their cells download: BiRefNet's weights from the Hugging Face
-# revision production mirrors, and random weights for queued_download's two. macOS and Windows run no models and need no
-# weights: their shards take the packages alone. Imports stages Hub-dependent locks against its own published dependencies.
+# root index, hub_dependency calls its echo), after the models their cells download: BiRefNet's weights from the Hugging Face
+# revision production mirrors, and random weights for queued_download's two; and a 1 MiB stand-in for each other default of the
+# packages (th-412). macOS and Windows run no models, so no machine there could publish their defaults: their shards take nothing. Imports stages Hub-dependent locks against its own published dependencies.
 # Then this computer's cozy is removed, and the suite starts as on a fresh runner, signed out, in
 # this process's place: nothing of this script is left for the suite's own removal of cozy to find.
 set -euo pipefail
@@ -32,6 +32,7 @@ mkdir -p "$seed"
 log() { echo "$(date -u +%H:%M:%SZ) isolated Hub: $*"; }
 cozy() { "$cozy_bin" "$@"; }
 J() { jq -e "$@" > /dev/null; }
+. "$here/standins.sh"
 if [ -n "${COZY_TEST_SEED_SDK:-}" ]; then
   export E2E_SEED_COHORT=$seed/cohort.json
   cohort_args=(--cohort "$COZY_TEST_SEED_SDK" --origin "$COZY_TEST_HUB_ORIGIN")
@@ -54,6 +55,7 @@ publish() {
     [ -n "${COZY_TEST_SEED_SDK:-}" ] || { echo "no selected SDK reached isolated package seeding" >&2; return 1; }
     uv run -q --no-project "$here/seed_sdk.py" pin --project "$copy" "${cohort_args[@]}" || return 1
   fi
+  standin_defaults "$1" || return 1
   (cd "$copy" && cozy --json package publish --root -y) > "$seed/publish-${1##*/}.json" 2>&1 \
     || { echo "publishing ${1##*/} at the isolated Hub's root failed: $(tail -c 600 "$seed/publish-${1##*/}.json")" >&2; return 1; }
   if [ "${2:-}" = cohort ]; then
@@ -147,15 +149,15 @@ final() {
 }
 
 # rc_floor (rc_floor, xs-194): the historical weightless relay as `e2e-rcfloor` 0.1.0, whose floor only the open RC meets
-# (cozy-runtime>=0.48.0.dev0,<0.49) and which names no Runtime wheel: publishing it locks the RC's newest build, whatever that
+# (cozy-runtime>=0.50.0.dev0,<0.51) and which names no Runtime wheel: publishing it locks the RC's newest build, whatever that
 # build's author API. What it said is exported, a refusal too, for the cell to judge.
 rc_floor() {
   local copy=$seed/packages/e2e-rcfloor account
   account=$(cozy --json whoami | jq -r '.account // empty')
   rm -rf "$copy" && mkdir -p "$seed/packages" && historical_relay "$copy"
-  sed -i -e 's/^name = "e2e-relay"$/name = "e2e-rcfloor"/' -e 's/"cozy-runtime[^"]*"/"cozy-runtime>=0.48.0.dev0,<0.49"/' "$copy/pyproject.toml"
+  sed -i -e 's/^name = "e2e-relay"$/name = "e2e-rcfloor"/' -e 's/"cozy-runtime[^"]*"/"cozy-runtime>=0.50.0.dev0,<0.51"/' "$copy/pyproject.toml"
   export E2E_RCFLOOR_PUBLISHED=$seed/publish-e2e-rcfloor.json E2E_RCFLOOR=$account/e2e-rcfloor
-  if (cd "$copy" && cozy --json package publish -y) > "$E2E_RCFLOOR_PUBLISHED" 2>&1; then log "published $E2E_RCFLOOR 0.1.0 (cozy-runtime>=0.48.0.dev0)"
+  if (cd "$copy" && cozy --json package publish -y) > "$E2E_RCFLOOR_PUBLISHED" 2>&1; then log "published $E2E_RCFLOOR 0.1.0 (cozy-runtime>=0.50.0.dev0)"
   else log "publishing e2e-rcfloor was refused: $(tail -c 300 "$E2E_RCFLOOR_PUBLISHED" | tr '\n' ' ')"; fi
 }
 
@@ -173,6 +175,30 @@ oldcall() {
     export E2E_OLDCALL_REFUSED
     log "publishing e2e-oldcall was refused: $E2E_OLDCALL_REFUSED"
   fi
+}
+
+# fields (bench_fields, cl-1279): the hub suite's weightless echo as the admin's account's `e2e-fields` 0.1.0, its benchmarks.json
+# carrying a field no cozy reads, `e2e_unread`, in rows 0, 1 and 3 and in row 1's `ran_on`, as 0.28's rows (`lane`, `cold_ms`) came to a
+# 0.27 cozy; and in row 2 a 300-byte note, over the Hub's 200, its 200th byte inside a 2-byte character (packages #1063's 401-byte
+# note). What publishing it said is exported, a refusal too, for the cell to judge.
+fields() {
+  local copy=$seed/packages/e2e-fields account
+  account=$(cozy --json whoami | jq -r '.account // empty')
+  rm -rf "$copy" && mkdir -p "$seed/packages" && cp -r "$here/../release-gate/suites/hub/pkg" "$copy"
+  sed -i 's/^name = "ci-hub-pkg"$/name = "e2e-fields"/' "$copy/pyproject.toml"
+  local note
+  note="x$(printf 'é%.0s' $(seq 149))y"
+  cat > "$copy/benchmarks.json" <<JSON
+[
+  {"function": "echo", "gpu": "NVIDIA GeForce RTX 4090", "gpus": 1, "request": {}, "warm_ms": 20, "e2e_unread": 1},
+  {"function": "echo", "gpu": "NVIDIA GeForce RTX 5090", "gpus": 1, "request": {}, "warm_ms": 15, "e2e_unread": 2, "ran_on": {"cozy": "0.28.0", "e2e_unread": "x"}},
+  {"function": "echo", "gpu": "NVIDIA L4", "gpus": 1, "request": {}, "warm_ms": 60, "note": "$note"},
+  {"function": "echo", "gpu": "NVIDIA A100-SXM4-80GB", "gpus": 1, "request": {}, "warm_ms": 18, "e2e_unread": 3}
+]
+JSON
+  export E2E_FIELDS_PUBLISHED=$seed/publish-e2e-fields.json E2E_FIELDS=$account/e2e-fields
+  if (cd "$copy" && cozy --json package publish -y) > "$E2E_FIELDS_PUBLISHED" 2>&1; then log "published $E2E_FIELDS 0.1.0"
+  else log "publishing e2e-fields was refused: $(tail -c 300 "$E2E_FIELDS_PUBLISHED" | tr '\n' ' ')"; fi
 }
 
 # next (self_update, cl-978): the hub suite's weightless echo as the admin's account's `e2e-next` 0.1.0, needing the Latest's Runtime
@@ -208,19 +234,6 @@ final_model() {
   rm -f "$seed/final-model.safetensors"
 }
 
-# mirror <source> <org/name> <lane> <release> <page> [upload flags...]: a model uploaded by this computer's machine and
-# published, as an admin mirrors an author's model.
-mirror() {
-  local name=${2//\//-} commit
-  cozy --json model upload "$1" "$2" --lane "$3" --mirror "$5" --on local -y "${@:6}" > "$seed/upload-$name.json" 2>&1 \
-    || { echo "uploading $2 failed: $(tail -c 600 "$seed/upload-$name.json")" >&2; return 1; }
-  commit=$(python3 "$here/model-details.py" "$2" | jq -r '.checkpoints[0].checkpoint // empty')
-  [ -n "$commit" ] || { echo "$2 has no commit after its upload" >&2; return 1; }
-  cozy --json model publish "$2" "$4" "$commit" -y > "$seed/publish-$name.json" 2>&1 \
-    || { echo "publishing $2 $4 failed: $(tail -c 600 "$seed/publish-$name.json")" >&2; return 1; }
-  log "published $2@$4 ($3, $commit)"
-}
-
 # standin_lora <file> <org/name> <page> <family> [--trigger <words>]...: a LoRA uploaded, published at 0.1.0, its family (none
 # when empty) and triggers named, as an admin mirrors an author's LoRA. $FORMAT: its --source-format, else detected; $LANE its
 # lane, else f16.
@@ -237,34 +250,6 @@ standin_lora() {
   [ -n "$family" ] || return 0
   cozy --json lora edit "$lora" --family "$family" "$@" > "$seed/edit-${lora##*/}.json" 2>&1 \
     || { echo "naming $lora's family failed: $(tail -c 600 "$seed/edit-${lora##*/}.json")" >&2; return 1; }
-}
-
-# random_weights <file> <MiB> [part]: one F16 tensor per 64 MiB of random finite values, written as it is made: no chunk repeats.
-# With `part`, its metadata names it: a config the Runtime constructs from.
-random_weights() {
-  python3 -I - "$1" "$2" "${3:-}" <<'PY'
-import json, os, struct, sys
-path, mib, part = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-FINITE = bytes(b & 0xBF for b in range(256))  # a high byte without its exponent's top bit: no Inf or NaN
-size, tensors = 64 << 20, -(-int(sys.argv[2]) // 64)
-header, offset = {}, 0
-for i in range(tensors):
-    n = min(size, (mib << 20) - offset)
-    header[f"w.{i}"] = {"dtype": "F16", "shape": [n // 2], "data_offsets": [offset, offset + n]}
-    offset += n
-if part:
-    header["__metadata__"] = {"part": part}
-raw = json.dumps(header).encode()
-raw += b" " * (-len(raw) % 8)
-with open(path, "wb") as out:
-    out.write(struct.pack("<Q", len(raw)) + raw)
-    left = offset
-    while left:
-        chunk = bytearray(os.urandom(min(left, 8 << 20)))
-        chunk[1::2] = chunk[1::2].translate(FINITE)
-        out.write(chunk)
-        left -= len(chunk)
-PY
 }
 
 # part_weights <file> <part> <seed> <n>: one F32 tensor `w` of n seeded values, its metadata `part` and `size`: a component's
@@ -284,11 +269,13 @@ PY
 # The web suite's jobs (cl-973) and one of its cells by hand (web-<cell>, web/<cell>.spec.js) take one seed.
 key=$suite:$shard
 case $shard in
-  web-1 | web-2 | web-3 | web-2d | web-2d-solo | web-engines | web-solo | web-native | web-opens-busy) key=cli:web-suite ;;
+  web-1 | web-2 | web-3 | web-2d | web-2d-solo | web-engines | web-media | web-solo | web-native | web-opens-busy) key=cli:web-suite ;;
   web-*) [ ! -f "$here/cli/web/${shard#web-}.spec.js" ] || key=cli:web-suite ;;
 esac
 case $key in
   cli:entrypoints | cli:executors | cli:projectdb-cancel | cli:local-wake | cli:containment | cli:containment-web | cli:projectvault-static | cli:projectvault-static-distros) needs='' ;;
+  # Native shards: no machine there uploads a model, so none could publish a package's defaults (th-412), and their cells read none.
+  cli:projectvault-native | cli:notraces) needs='' ;;
   # forward's run that moves local's Runtime for its project (cl-1055).
   cli:selfupdate) needs='next scratch' ;;
   # llm_write's Qwen3.5 0.8B (xs-204), which llm_stream and responses_sdk run too (xs-209).
@@ -298,8 +285,9 @@ case $key in
   # project_runtime's probe (cl-1055).
   cli:local-code) needs='packages birefnet scratch' ;;
   # commands shows a LoRA's modules (lora show, xs-183), fits a lane on a slot's components (lane_fit, xs-191) and composes a
-  # model of one component with another's (xs-190).
-  cli:commands) needs='packages birefnet loras fits parts lorabase uninstall ltxlora' ;;
+  # model of one component with another's (xs-190); bench_fields reads e2e-fields' publication (cl-1279).
+  cli:commands) needs='packages birefnet loras fits parts lorabase uninstall ltxlora fields' ;;
+  cli:bench-fields) needs='fields' ;;
   cli:follow) needs='packages downloads' ;;
   cli:lines) needs='packages birefnet downloads' ;;
   cli:idle) needs='packages downloads' ;;
@@ -308,20 +296,24 @@ case $key in
   cli:ondemand-share) needs='packages birefnet downloads spare' ;;
   cli:ondemand-ramp | cli:slow-link) needs='packages spare' ;;
   cli:lora-slot) needs='packages lorabase' ;;
+  # lora_metadata uploads its own LoRAs (cl-1287).
+  cli:lora-metadata) needs='' ;;
   cli:ondemand-enhancers) needs='packages enhancer enhancers' ;;
   cli:disk) needs='packages disk' ;;
   # A tool whose model a small disk has no room for (cl-1175).
   cli:disk-room) needs='packages room' ;;
-  # H3's Models & LoRAs, Qwen's VAE slot and heavy.py's BiRefNet; macOS and Windows run no models.
-  cli:web-suite) needs='packages birefnet loras vaes'; [ "${RUNNER_OS:-Linux}" = Linux ] || needs='packages' ;;
+  # H3's Models & LoRAs, Qwen's VAE slot and heavy.py's BiRefNet; macOS and Windows, nothing: their cells list no Hub tool (th-412).
+  cli:web-suite) needs='packages birefnet loras vaes'; [ "${RUNNER_OS:-Linux}" = Linux ] || needs='' ;;
   cli:env-cost) needs='packages birefnet' ;;
+  # estimate_plan runs and plans local code alone: its fixtures, and the checkout's H3 and Qwen Image 2 (cl-1286).
+  cli:estimate) needs='' ;;
   # plan_fetch quotes a fine-tune composed of a base's parts (cl-1071).
   cli:plan) needs='packages birefnet downloads composed' ;;
   # plan_queue's shot reads BiRefNet's weights (cl-1107).
   cli:queue) needs='packages birefnet' ;;
   # A published tool of two models that share a VAE, which a box's machine fetches before any render (cl-1104).
-  cli:prefetch | cli:prefetch-retry) needs='packages pre' ;;
-  cli:) needs='packages birefnet qwen downloads spare loras vaes fits parts composed lorabase calls uninstall ltxlora pre' ;;
+  cli:prefetch | cli:prefetch-retry | cli:prefetch-order) needs='packages pre slow' ;;
+  cli:) needs='packages birefnet qwen downloads spare loras vaes fits parts composed lorabase calls uninstall ltxlora pre fields slow' ;;
   # shared_scratch's probe and its warm BiRefNet (cl-984).
   cli:projectvault) needs='packages birefnet scratch' ;;
   cli:*) needs='packages' ;;
@@ -332,6 +324,8 @@ case $key in
   cpu:*) needs='' ;;
   *) echo "isolated.sh runs the cli, imports or cpu suite, not '$suite'" >&2; exit 2 ;;
 esac
+# web-shared-install's package besides, whose environment takes a wheel its cell sends slowly (cl-1218).
+[ "$suite:$shard" != cli:web-shared-install ] || needs+=' slow'
 
 # hub_dependencies [package dir...]: the checkout's packages that those packages' `tensorhub` sources name (every
 # package's when none is named), by directory.
@@ -379,7 +373,7 @@ seed_packages() {
 }
 
 # CPU's cells run through the installed candidate, signed in as this Hub's admin: each package's tiny models are mirrored
-# here under its default refs and its functions run on the local machine (cpu/real.py).
+# here under its default refs, every other default a stand-in, and its functions run on the local machine (cpu/real.py).
 if [ "$suite" = cpu ]; then
   project=$seed/project
   mkdir -p "$project"
@@ -389,9 +383,6 @@ if [ "$suite" = cpu ]; then
   dependencies=''
   [ -z "$packages" ] || dependencies=$(hub_dependencies ${only//,/ })
   if [ -n "$dependencies" ]; then
-    for dependency in $dependencies; do
-      publish "$packages/$dependency" cohort || { echo "$dependency could not be seeded from the selected cohort" >&2; exit 1; }
-    done
     sudo cp "${COZY_TEST_HUB_CA:?}" /usr/local/share/ca-certificates/cozy-test-hub.crt && sudo update-ca-certificates > "$seed/ca.log" 2>&1
     systemctl --user set-environment SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
     systemctl --user restart cozy-calcifer > "$seed/calcifer-restart.log" 2>&1 || true
@@ -403,9 +394,21 @@ if [ "$suite" = cpu ]; then
   [ -z "$tensorfs" ] || update+=(--tensorfs "$tensorfs")
   [ ${#update[@]} -eq 0 ] || cozy --json machine update local "${update[@]}" -y > "$seed/machine-update.json" 2>&1 \
     || { echo "the cpu suite's machine refused the candidates: $(tail -c 600 "$seed/machine-update.json")" >&2; exit 1; }
-  (cd "$project" && cozy --json new --unencrypted > /dev/null)
+  (cd "$project" && cozy --json new --unencrypted . > /dev/null)
+  # Models first (th-412), as production holds them: the tiny builds this shard's cells read, at their releases (run.sh
+  # --mirror); then a stand-in for every other default those packages declare (a call resolves each of its function's
+  # defaults, needed or not); then the dependencies that default to them. A package the first pass fails is its cells' to report.
+  GITHUB_STEP_SUMMARY='' bash "$here/cpu/run.sh" "$@" --cozy "$cozy_bin" --project "$project" --mirror > "$seed/cpu-mirror.log" 2>&1 || true
+  sed -n 's/^PASS \([^ ]*\) - mirror\/\([^ ]*\) .*/\2 (\1'"'"'s tiny build)/p' "$seed/cpu-mirror.log" | while read -r line; do log "published $line"; done
+  grep '^FAIL' "$seed/cpu-mirror.log" | while read -r line; do log "tiny builds: $line"; done || true
+  for p in $(sed -n 's/^PASS \([^ ]*\) - tiny-weights .*/\1/p' "$seed/cpu-mirror.log"); do
+    (cd "$project" && standin_defaults "$packages/$p") || log "stand-ins: $p's other defaults weren't all stood in for"
+  done
+  for dependency in $dependencies; do
+    publish "$packages/$dependency" cohort || { echo "$dependency could not be seeded from the selected cohort" >&2; exit 1; }
+  done
   log "the cpu suite starts against its owned Hub with the installed candidate"
-  exec bash "$here/cpu/run.sh" "$@" --cozy "$cozy_bin" --project "$project"
+  exec bash "$here/cpu/run.sh" "$@" --cozy "$cozy_bin" --project "$project" --mirrored
 fi
 
 if [ "$suite" = imports ]; then
@@ -413,7 +416,7 @@ if [ "$suite" = imports ]; then
   staged=$seed/import-packages report=$seed/imports-fixture.json
   python3 "$here/imports/fixture.py" prepare --source "$packages" --staged "$staged" --report "$report"
   mkdir -p "$seed/project"
-  (cd "$seed/project" && cozy --json new --unencrypted > /dev/null)
+  (cd "$seed/project" && cozy --json new --unencrypted . > /dev/null)
   # Calcifer's private lock operation and its uv must trust the fixture during regeneration too.
   sudo cp "${COZY_TEST_HUB_CA:?}" /usr/local/share/ca-certificates/cozy-test-hub.crt
   sudo update-ca-certificates > "$seed/imports-ca.log" 2>&1
@@ -443,6 +446,10 @@ if [[ " $needs " == *" next "* ]]; then
   next
   needs=${needs/next/} && needs=${needs# }
 fi
+if [[ " $needs " == *" fields "* ]]; then
+  fields
+  needs=${needs/fields/} && needs=${needs% }
+fi
 # The probe alone (selfupdate's forward, cl-1055), without the first-party packages.
 if [ "$needs" = scratch ]; then
   publish "$here/cli/scratch"
@@ -451,51 +458,7 @@ fi
 if [ -n "$needs" ]; then
   [ -n "$packages" ] || { echo "the isolated Hub's first-party packages come from run.sh's --packages checkout" >&2; exit 2; }
   mkdir -p "$seed/project"
-  cd "$seed/project" && cozy --json new --unencrypted > /dev/null
-  # A stand-in for the root index's minimax-h3-tools, which the packages no longer hold (combined into minimax-h3).
-  tools=$seed/minimax-h3-tools
-  rm -rf "$tools" && cp -r "$here/../release-gate/suites/hub/pkg" "$tools"
-  # Its module by its name, as a package's is: local code imports it (hub_dependency, cl-871). sed without -i: BSD's
-  # (macOS) takes a suffix there.
-  mv "$tools/ci_hub_pkg" "$tools/minimax_h3_tools"
-  for f in pyproject.toml package.toml; do
-    sed -e 's/^name = "ci-hub-pkg"/name = "minimax-h3-tools"/' -e 's/ci_hub_pkg/minimax_h3_tools/g' "$tools/$f" > "$tools/$f.next" && mv "$tools/$f.next" "$tools/$f"
-  done
-  # Weightless (App only) and on a stable floor, as on the RC: published for every platform, so a consumer's universal lock
-  # resolves it on each (hub_away's Windows-only dependency). A cohort pin would lock it to this runner alone.
-  publish "$tools"
-  # run_overhead (cl-1172) runs only echo and the LLM Write tool.
-  [ "$key" = cli:overhead ] || seed_packages qwen-image-2 minimax-h3 sdxl birefnet || exit 1
-  # The LLM Write tool the page's stream and the Responses API run by name (xs-209): qwen3's, or qwen3.5's before it.
-  case $key in
-    cli:runs | cli:overhead | cli:) for p in qwen3 qwen3.5; do [ ! -d "$packages/$p" ] || { publish "$packages/$p" cohort; break; }; done ;;
-  esac
-  [[ " $needs " != *" scratch "* ]] || publish "$here/cli/scratch"
-  # MOSS Image, which takes words only: a mention it can't use is crossed out (cl-944). Qwen Image 1, named apart from Qwen Image 2.1 (cl-1182).
-  # LTX-2.5, whose words are its `prompt`: a tool swap carries them (cl-1200).
-  case $key in cli: | cli:web-suite) publish "$packages/moss-image" cohort && publish "$packages/qwen-image" cohort && publish "$packages/ltx-2.5" cohort ;; esac
-  # Every other first-party package, as production's catalog holds them: what the palette lists (cl-896). Orbit's lock takes minimax-h3
-  # from the root index, under the Hub's own CA, as relay's does. One refused is the cell's to find missing.
-  if [[ " $needs " == *" catalog "* ]]; then
-    trust_hub
-    for dir in "$packages"/*/; do
-      dir=${dir%/}
-      grep -q '^\[project.entry-points."cozy.application"\]' "$dir/pyproject.toml" 2> /dev/null || continue
-      seed_packages "${dir##*/}" || { echo "${dir##*/} could not be seeded from the selected cohort" >&2; exit 1; }
-    done
-  fi
-  case $shard in
-    local-code | hubdown | '')
-      # Its lock reads the Hub's index, under the Hub's own CA: Calcifer's uv takes the system's bundle once restarted.
-      sudo cp "${COZY_TEST_HUB_CA:?}" /usr/local/share/ca-certificates/cozy-test-hub.crt && sudo update-ca-certificates > "$seed/ca.log" 2>&1
-      systemctl --user set-environment SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-      systemctl --user restart cozy-calcifer > "$seed/calcifer-restart.log" 2>&1 || true
-      relay
-      held
-      final
-      rc_floor
-      oldcall ;;
-  esac
+  cd "$seed/project" && cozy --json new --unencrypted . > /dev/null
   if [[ " $needs " == *" birefnet "* || " $needs " == *" qwen "* || " $needs " == *" downloads "* || " $needs " == *" loras "* || " $needs " == *" parts "* \
     || " $needs " == *" disk "* || " $needs " == *" room "* || " $needs " == *" lorabase "* || " $needs " == *" ltxlora "* || " $needs " == *" enhancer "* ]]; then
     update=()
@@ -755,15 +718,44 @@ PYH3
         || { echo "naming $model's family failed: $(tail -c 600 "$seed/edit-${model#e2e/}.json")" >&2; exit 1; }
     done
     publish "$here/cli/project/prefetched"
-    # prefetch_disk's slow install: its lock pins the wheel its server makes the same each time, served fast while it publishes.
+    # prefetch_yields' swap (cl-1281): e2e/pre-lora-a, the default of e2e-prefetched-lora's `lora` slot, and e2e/pre-lora-b, what a
+    # box swaps it for; 128 MiB each in PEFT's names, random so no chunk of one is the other's, 13 s each at the swap's 10 MB/s.
+    for l in a b; do
+      python3 -I - "$seed/pre-lora-$l.safetensors" <<'PY'
+import json, os, struct, sys
+FINITE = bytes(b & 0xBF for b in range(256))  # a high byte without its exponent's top bit: no Inf or NaN
+rank, width, blocks = 16, 131072, 16
+header, offset = {}, 0
+for i in range(blocks):
+    for key, shape in ((f"blocks.{i}.proj.lora_A.weight", [rank, width]), (f"blocks.{i}.proj.lora_B.weight", [width, rank])):
+        header[key] = {"dtype": "F16", "shape": shape, "data_offsets": [offset, offset + rank * width * 2]}
+        offset += rank * width * 2
+raw = json.dumps(header).encode()
+raw += b" " * (-len(raw) % 8)
+with open(sys.argv[1], "wb") as out:
+    out.write(struct.pack("<Q", len(raw)) + raw)
+    left = offset
+    while left:
+        chunk = bytearray(os.urandom(min(left, 8 << 20)))
+        chunk[1::2] = chunk[1::2].translate(FINITE)
+        out.write(chunk)
+        left -= len(chunk)
+PY
+      standin_lora "$seed/pre-lora-$l.safetensors:transformer" "e2e/pre-lora-$l" "$page" '' || exit 1
+    done
+    publish "$here/cli/project/prefetchedlora"
+    log "published e2e/pre-a@0.1.0 (transformer, vae), e2e/pre-b@0.1.0 (its transformer, e2e/pre-a's vae), e2e/pre-ask@0.1.0, e2e/pre-req@0.1.0, e2e/pre-lora-a@0.1.0, e2e/pre-lora-b@0.1.0, e2e-prefetched and e2e-prefetched-lora"
+    rm -f "$seed"/pre-*.safetensors
+  fi
+  if [[ " $needs " == *" slow "* ]]; then
+    # prefetch_disk's and web-shared-install's slow install (cl-1104, cl-1218): its lock pins the wheel its server makes the same each
+    # time, served fast while it publishes.
     python3 "$here/cli/project/slowinstall/wheel.py" "$seed/slow-wheel" > "$seed/slow-wheel.log" 2>&1 &
     slow_wheel=$!
     for _ in $(seq 100); do curl -fsI http://127.0.0.1:47104/e2e_slow_wheel-0.0.0-py3-none-any.whl > /dev/null 2>&1 && break; sleep 0.2; done
-    publish "$here/cli/project/slowinstall" || log "e2e-slow-install wasn't published: prefetch_disk's install line is not judged"
+    publish "$here/cli/project/slowinstall" || log "e2e-slow-install wasn't published: what installs it is not judged"
     kill "$slow_wheel" 2> /dev/null || true
     rm -rf "$seed/slow-wheel"
-    log "published e2e/pre-a@0.1.0 (transformer, vae), e2e/pre-b@0.1.0 (its transformer, e2e/pre-a's vae), e2e/pre-ask@0.1.0, e2e/pre-req@0.1.0, e2e-prefetched and e2e-slow-install"
-    rm -f "$seed"/pre-*.safetensors
   fi
   if [[ " $needs " == *" fits "* ]]; then
     # lane_fit (xs-191): fitting/vae is fitting/whole (an 8 MiB `model`) with a 1 MiB `vae` added, as
@@ -819,6 +811,53 @@ PY
       && log "published liconstudio/licon-msr-v2@0.1.0 (an LTX-2.5 reference LoRA with slot embeddings)" \
       || log "liconstudio/licon-msr-v2: $(tail -c 400 "$seed/upload-licon-msr-v2.json" 2> /dev/null)"
   fi
+  # The packages, once every model release they default to is public: the Hub refuses a package whose default isn't (th-412).
+  # A stand-in for the root index's minimax-h3-tools, which the packages no longer hold (combined into minimax-h3).
+  tools=$seed/minimax-h3-tools
+  rm -rf "$tools" && cp -r "$here/../release-gate/suites/hub/pkg" "$tools"
+  # Its module by its name, as a package's is: local code imports it (hub_dependency, cl-871). sed without -i: BSD's
+  # (macOS) takes a suffix there.
+  mv "$tools/ci_hub_pkg" "$tools/minimax_h3_tools"
+  for f in pyproject.toml package.toml; do
+    sed -e 's/^name = "ci-hub-pkg"/name = "minimax-h3-tools"/' -e 's/ci_hub_pkg/minimax_h3_tools/g' "$tools/$f" > "$tools/$f.next" && mv "$tools/$f.next" "$tools/$f"
+  done
+  # Weightless (App only) and on a stable floor, as on the RC: published for every platform, so a consumer's universal lock
+  # resolves it on each (hub_away's Windows-only dependency). A cohort pin would lock it to this runner alone.
+  publish "$tools"
+  # run_overhead (cl-1172) runs only echo and the LLM Write tool.
+  [ "$key" = cli:overhead ] || seed_packages qwen-image-2 minimax-h3 sdxl birefnet || exit 1
+  # The LLM Write tool the page's stream and the Responses API run by name (xs-209): qwen3's, or qwen3.5's before it.
+  case $key in
+    cli:runs | cli:overhead | cli:) for p in qwen3 qwen3.5; do [ ! -d "$packages/$p" ] || { publish "$packages/$p" cohort; break; }; done ;;
+  esac
+  [[ " $needs " != *" scratch "* ]] || publish "$here/cli/scratch"
+  # MOSS Image (cl-944). Qwen Image 1, named apart from Qwen Image 2.1 (cl-1182).
+  # LTX-2.5, whose words are its `prompt`: a tool swap carries them (cl-1200).
+  case $key in cli: | cli:web-suite) publish "$packages/moss-image" cohort && publish "$packages/qwen-image" cohort && publish "$packages/ltx-2.5" cohort ;; esac
+  # E2E Words, an image tool that reads no picture, as a third party's may (se-175): its `<` offers none and strikes one through.
+  case $key in cli: | cli:web-suite) publish "$here/cli/web/words" cohort ;; esac
+  # Every other first-party package, as production's catalog holds them: what the palette lists (cl-896). Orbit's lock takes minimax-h3
+  # from the root index, under the Hub's own CA, as relay's does. One refused is the cell's to find missing.
+  if [[ " $needs " == *" catalog "* ]]; then
+    trust_hub
+    for dir in "$packages"/*/; do
+      dir=${dir%/}
+      grep -q '^\[project.entry-points."cozy.application"\]' "$dir/pyproject.toml" 2> /dev/null || continue
+      seed_packages "${dir##*/}" || { echo "${dir##*/} could not be seeded from the selected cohort" >&2; exit 1; }
+    done
+  fi
+  case $shard in
+    local-code | hubdown | '')
+      # Its lock reads the Hub's index, under the Hub's own CA: Calcifer's uv takes the system's bundle once restarted.
+      sudo cp "${COZY_TEST_HUB_CA:?}" /usr/local/share/ca-certificates/cozy-test-hub.crt && sudo update-ca-certificates > "$seed/ca.log" 2>&1
+      systemctl --user set-environment SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+      systemctl --user restart cozy-calcifer > "$seed/calcifer-restart.log" 2>&1 || true
+      relay
+      held
+      final
+      rc_floor
+      oldcall ;;
+  esac
   cd "$start"
 fi
 

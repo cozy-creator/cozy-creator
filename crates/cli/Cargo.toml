@@ -8,19 +8,16 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-rpassword = "7"
 anstream.workspace = true
 anstyle.workspace = true
 base64.workspace = true
 bytes.workspace = true
-# `cozy doctor --fix` fetches what Calcifer otherwise fetches at first need, with its code (cl-1030).
-calcifer.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 comfy-table.workspace = true
 crossterm.workspace = true
 platform = { workspace = true, features = ["fetch"] }
-api = { workspace = true, features = ["update"] }
+api = { workspace = true, features = ["tools", "update"] }
 futures-util = { workspace = true, features = ["alloc"] }
 getrandom.workspace = true
 hex.workspace = true
@@ -42,6 +39,9 @@ toon-format = { version = "0.7.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["termios"] }
+
+[target.'cfg(windows)'.dependencies]
+rpassword = "7"
 
 
 [lints]

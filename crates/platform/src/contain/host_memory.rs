@@ -2,7 +2,6 @@
 //! every decision, never cached: a budget fixed at boot describes a machine nobody else is on.
 //! Linux ports Runtime `proctree.host_memory` (cgroup v1 and v2, every parent, and
 //! `MemAvailable`); macOS reads the VM statistics, Windows the global memory status.
-use serde::Serialize;
 use std::io;
 
 #[cfg_attr(target_os = "linux", path = "host_memory_linux.rs")]
@@ -10,11 +9,12 @@ use std::io;
 #[cfg_attr(windows, path = "host_memory_windows.rs")]
 mod sys;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "seams-core"))]
 pub(crate) use sys::{cgroups, events, number};
 
 /// The memory this process can still allocate now, and the figures that bound it.
-#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "seams-core", derive(serde::Serialize))]
 pub struct HostMemory {
     /// Bytes left before the tightest limit on this process's cgroup path, or the host's
     /// available memory when that is tighter. -1: unreadable (never 0).
@@ -68,7 +68,8 @@ pub const STALLED: f32 = 10.0;
 /// How much this process waits on memory: PSI `some avg10`, percent, the most of the system's
 /// and of each limited cgroup v2 on its path (a limit stalls only what is under it). Limit events
 /// are no measure: page cache filling a limit counts one per reclaim. 0 where unreadable.
-#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "seams-core", derive(serde::Serialize))]
 pub struct Stall {
     pub some_avg10: f32,
 }
@@ -103,7 +104,8 @@ pub fn read() -> HostMemory {
 /// One process's resident and proportional set sizes: Linux's PSS counts a shared sealed layout
 /// once across every process that maps it; macOS gives its physical footprint and Windows its
 /// private commit there, with no shared part.
-#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "seams-core", derive(serde::Serialize))]
 pub struct ProcessMemory {
     pub rss: u64,
     pub pss: u64,

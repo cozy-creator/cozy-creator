@@ -7,6 +7,7 @@ tracker as `benchmarks/<sku>/<YYYY-MM>.jsonl`, so a new version is compared with
     ledger.py backfill <artifact id>         a run's ledger.jsonl that could not be pushed (no key, or the push kept racing)
     ledger.py query --sku SKU [--target PKG/FN]
     ledger.py compare <rows.jsonl> [--against runtime=0.46.0]   each row against the newest comparable recorded row
+    ledger.py seconds --sku SKU [--establish] <gate dir> <cell>...   a suite's time row: its cells against the SKU's fastest figure
     ledger.py throttled <record.json>...     a line for each run whose GPU was held back (its times aren't its card's)
     ledger.py ask [--stop N] [--harness DIGEST] <target> <args>   a gate cell's request, its files by content (gate.sh `cell`)
     ledger.py skip <gate dir> <rows.jsonl> <cell> <target> <ask> [--packages DIR]   SKIP and the row it stands on, or why it runs
@@ -16,13 +17,16 @@ tracker as `benchmarks/<sku>/<YYYY-MM>.jsonl`, so a new version is compared with
 field has a reader: `compare` (workload, state, phases, host), `skip` (versions, request) or the report (memory, outcome)."""
 from __future__ import annotations
 
-import argparse, datetime, fcntl, fnmatch, hashlib, io, json, os, re, subprocess, sys, tempfile, time, urllib.error, urllib.request, zipfile
-from collections.abc import Iterator
+import argparse, datetime, fcntl, fnmatch, hashlib, io, json, os, re, statistics, subprocess, sys, tempfile, time, urllib.error, urllib.request, zipfile
+from collections.abc import Iterator, Mapping
 from typing import TypeAlias, cast
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import perf_judge  # noqa: E402
 
 JSON: TypeAlias = str | int | float | bool | None | list['JSON'] | dict[str, 'JSON']
 
-NOISE = 0.05  # Paul 11-15: within 5% is a tie
+NOISE = perf_judge.BAR  # unified 5% bar (perf_judge.py)
 HOST_BOUND = ('start_s', 'construct_s', 'load_s')  # the execution's disk, host CPU and H2D-link phases
 Row = dict[str, JSON]
 
@@ -60,20 +64,17 @@ def measurements(rec: dict[str, JSON]) -> list[dict[str, JSON]]:
 # machine's own "slowed down" (platform::gpu's LOADED_MS and HOT_SHARE, Calcifer's slow.rs). Not `throttled_share`: that counts
 # every driver limit, and a healthy card at full load sits at its own rated power cap (every rtx-3090 host on record reads
 # 0.45-0.99 there).
-LOADED_MS, HOT = 20_000, 0.5
+LOADED_MS, HOT = perf_judge.LOADED_MS, perf_judge.HOT_SHARE
 
 
 def throttled(rec: dict[str, JSON]) -> str:
     """Why this run's times aren't its card's: each loaded GPU that was held back, or '' when none was."""
-    said: dict[int, str] = {}
-    for m in measurements(rec):
-        for d in (obj(x) for x in arr(obj(m.get('memory')).get('driver'))):
-            heat, capped = (num(d.get(k)) or 0 for k in ('heat_share', 'capped_share'))
-            if (num(d.get('busy_ms')) or 0) >= LOADED_MS and max(heat, capped) > HOT:
-                gpu = int(num(d.get('gpu')) or 0)
-                said[gpu] = (f"GPU {gpu} held back {max(heat, capped):.0%} of its run by {'heat' if heat > HOT else 'its host power limit'} "
-                             f"({d.get('sm_mhz_mean')} of {d.get('sm_mhz_limit')} MHz, {d.get('temperature_max_c')} C)")
-    return '; '.join(said[g] for g in sorted(said))
+    driver_rows: list[Mapping[str, object]] = [
+        cast(Mapping[str, object], obj(x))
+        for m in measurements(rec)
+        for x in arr(obj(m.get('memory')).get('driver'))
+    ]
+    return perf_judge.throttled_reason(driver_rows)
 
 
 def phases(rec: dict[str, JSON]) -> dict[str, JSON]:
@@ -160,7 +161,7 @@ def versions(rec: dict[str, JSON], package: str, built: dict[str, JSON]) -> dict
     does not name), the package's code, each model's release, manifest and lane, the attention table and the kernels picked."""
     v: dict[str, JSON] = {}
     for m in measurements(rec):
-        for k in ('tensord', 'runtime', 'tensorfs'):
+        for k in ('engine', 'runtime', 'tensorfs'):
             v.setdefault(k, obj(m.get('software')).get(k))
     target = text(rec.get('target')) or ''
     v['package'] = target.split('@', 1)[1] if '@' in target else package
@@ -182,15 +183,31 @@ def versions(rec: dict[str, JSON], package: str, built: dict[str, JSON]) -> dict
     return v
 
 
-def workload(rec: dict[str, JSON], cap: str | None) -> dict[str, JSON]:
-    """What was asked: the function, the request without its seed (a digest), the seed, its shape, the GPUs and VRAM cap."""
+# The request's units: what an estimate scales a row's time by.
+UNITS = ('width', 'height', 'megapixels', 'aspect_ratio', 'resolution', 'to', 'steps', 'frames', 'fps', 'turbo')
+
+
+def defaults(d: str, package: str, function: str) -> dict[str, JSON]:
+    """The function's own defaults, from the interface the gate described it by (interfaces.sh --out, <d>/interfaces/)."""
+    doc = obj(load(os.path.join(d, 'interfaces', f'{package}.json')))
+    entry = next((obj(e) for e in arr(doc.get('entrypoints')) if obj(e).get('name') == function), {})
+    out = {text(obj(f).get('name')): obj(f).get('default') for f in arr(obj(entry.get('request')).get('fields')) if 'default' in obj(f)}
+    out.update({k.split('/', 1)[1]: v for k, v in obj(obj(entry.get('invocable')).get('defaults')).items() if k.startswith('request/')})
+    return {k: v for k, v in out.items() if k and v is not None}
+
+
+def workload(rec: dict[str, JSON], cap: str | None, d: str | None = None) -> dict[str, JSON]:
+    """What was asked: the function, the request without its seed (a digest), the seed, its shape (every unit, the function's
+    defaults filling what the request left out), the GPUs and VRAM cap."""
     target = (text(rec.get('target')) or '').split('@', 1)[0]
     parts = [p for p in target.split('/') if p not in ('local', '_', '.')]
     req = obj(rec.get('request'))
     inp = dict(obj(req.get('input')))
     seed = inp.pop('seed', req.get('seed'))
-    shape: dict[str, JSON] = {k: inp[k] for k in ('width', 'height', 'megapixels', 'aspect_ratio', 'steps', 'frames', 'turbo') if k in inp}
-    seconds = sum(num(obj(b).get('duration')) or 0 for b in arr(inp.get('beats'))) or num(inp.get('duration'))
+    package, function = (parts[-2] if len(parts) >= 2 else target), (parts[-1] if parts else '')
+    told = {**(defaults(d, package, function) if d else {}), **inp}
+    shape: dict[str, JSON] = {k: told[k] for k in UNITS if told.get(k) is not None}
+    seconds = sum(num(obj(b).get('duration')) or 0 for b in arr(told.get('beats'))) or num(told.get('duration')) or num(told.get('duration_s'))
     if seconds:
         shape['seconds'] = seconds
     degree = max([num(obj(m.get('execution')).get('degree')) or 1 for m in measurements(rec)] or [1])
@@ -203,7 +220,7 @@ def workload(rec: dict[str, JSON], cap: str | None) -> dict[str, JSON]:
         if isinstance(v, list):
             return [form(x) for x in v]
         return '·' if isinstance(v, str) and (' ' in v or '\n' in v or v.startswith('<')) else v
-    return {'package': parts[-2] if len(parts) >= 2 else target, 'function': parts[-1] if parts else '', 'seed': seed,
+    return {'package': package, 'function': function, 'seed': seed,
             'request': 'sha256:' + hashlib.sha256(json.dumps(inp, sort_keys=True).encode()).hexdigest()[:32],
             'form': 'sha256:' + hashlib.sha256(json.dumps(form(inp), sort_keys=True).encode()).hexdigest()[:32],
             'shape': shape, 'gpus': int(degree), 'cap': cap}
@@ -287,7 +304,7 @@ def rows(d: str, source: str, run: str | None, packages: str | None, cap: str | 
         rec = obj(load(file(name + '.json')))
         if not rec or 'number' not in rec or target.startswith('/') or name.endswith(('-weights', '-weights-off')):
             continue  # not a run record, or a suite's own driver (kernels, gemm) rather than a package's function
-        w = workload(rec, caps.get(name) or arm_caps.get(arm(name)) or cap)
+        w = workload(rec, caps.get(name) or arm_caps.get(arm(name)) or cap, d)
         w['ask'] = asks.get(name)
         st = state(rec)
         fn = f"{arm(name)} {w['package']}/{w['function']}"
@@ -305,6 +322,9 @@ def rows(d: str, source: str, run: str | None, packages: str | None, cap: str | 
             ph['download_s'] = round((b - a) / 1000, 3)
         peaks = [num(obj(x).get('peak_bytes')) or 0 for m in measurements(rec) for x in arr(obj(m.get('memory')).get('driver'))]
         procs = [num(obj(m.get('memory')).get('peak_allocated_bytes')) or 0 for m in measurements(rec)]
+        # varena's measure of each process's bytes outside its books (context, modules, local memory), NVML's.
+        books = [num(obj(obj(obj(v).get('stats')).get('weight_residency')).get('out_of_books_bytes')) or 0
+                 for m in measurements(rec) for v in arr(obj(obj(m.get('memory')).get('stats')).get('varena'))]
         machine = by_name.get(text(rec.get('machine'))) or (machines[0] if machines else {})
         at = num(rec.get('created_at_ms'))
         yield {
@@ -314,7 +334,8 @@ def rows(d: str, source: str, run: str | None, packages: str | None, cap: str | 
             'sku': sku or text(obj(machine.get('rental')).get('sku')) or re.sub(r'^(nvidia )?(geforce )?', '', str(rec.get('gpu') or '').lower()).replace(' ', '-'),
             'workload': w, 'versions': versions(rec, tree(packages, commits.get(name) or text(cand.get('packages_ref')), pkgdir(target) or str(w['package'])), gate),
             'state': st, 'phases': ph,
-            'memory': {'peak_vram_gib': round(max(peaks or [0]) / 2**30, 2), 'peak_allocated_gib': round(max(procs or [0]) / 2**30, 2)},
+            'memory': {'peak_vram_gib': round(max(peaks or [0]) / 2**30, 2), 'peak_allocated_gib': round(max(procs or [0]) / 2**30, 2),
+                       'out_of_books_bytes': int(max(books or [0]))},
             'host': host(rec, machine),
             'outcome': {'status': rec.get('status'), 'verdict': verdict.get(name),
                         'output': [obj(o).get('sha256') for o in arr(rec.get('output')) if obj(o).get('sha256')]},
@@ -412,7 +433,12 @@ def recorded(repo: str, sku: str) -> list[Row]:
 
 
 # Comparing: a candidate row against the newest recorded row of the same SKU, function, request form, GPUs, cap and state.
-UNFIT = {'cold_shared_state', 'local_stage_memo_miss', 'fetched_weights', 'no_ballast', 'host_throttled'}
+
+
+def fit(r: Row) -> bool:
+    """Whether a row may be a base or a figure: one with any flaw (what its run said makes its time no measure: a cold shared state,
+    fetched weights, a held-back GPU, a run that ran elsewhere, cl-1316) never is, by one rule for every comparison."""
+    return not arr(r.get('flaws'))
 
 
 def key(r: Row) -> tuple[str, ...]:
@@ -422,41 +448,96 @@ def key(r: Row) -> tuple[str, ...]:
     st = obj(r.get('state'))
     src = obj(r.get('source'))
     cell = src.get('cell') if src.get('kind') == 'gate' else ''
-    return tuple(str(x) for x in (r.get('sku'), w.get('package'), w.get('function'), w.get('form'), w.get('gpus'), w.get('cap'),
-                                  st.get('temperature'), st.get('reset'), cell))
+    cap = w.get('cap')  # an uncapped cell's: `off` from gate.sh's --cap, null from a session's
+    return tuple(str(x) for x in (r.get('sku'), w.get('package'), w.get('function'), w.get('form'), w.get('gpus'),
+                                  'off' if cap in (None, 'off') else cap, st.get('temperature'), st.get('reset'), cell))
 
 
-def classify(cand: Row, base: Row) -> str:
-    """noise, host, regression or improvement, or undecided (naming the same-host A/B that decides it)."""
+def median_row(rs: list[Row], window: int = perf_judge.ROLLING_WINDOW) -> tuple[Row, float, int]:
+    """Rolling-window median row over the last `window` clean runs, plus sd_of_median for execution_s."""
+    recent = rs[-window:]
+    exec_vals = [v for r in recent if (v := num(obj(r.get('phases')).get('execution_s'))) is not None and v > 0]
+    sd_base = perf_judge.rolling_baseline(exec_vals, window=window).sd_median if exec_vals else perf_judge.SD_FLOOR
+    out: Row = dict(recent[-1])
+    out_phases: dict[str, JSON] = {}
+    for k in HOST_BOUND + ('execution_s',):
+        vals = [v for r in recent if (v := num(obj(r.get('phases')).get(k))) is not None]
+        if vals:
+            out_phases[k] = round(float(statistics.median(vals)), 3)
+    out['phases'] = out_phases
+    out_host: dict[str, JSON] = dict(obj(recent[-1].get('host')))
+    if len(recent) > 1:
+        # A rolling median spans multiple hosts unless every run ran on the same machine.
+        machines = {text(obj(r.get('host')).get('machine')) for r in recent}
+        if len(machines) > 1:
+            out_host.pop('machine', None)
+    for hk in ('sm_mhz_mean', 'disk_gbps', 'h2d_gbps'):
+        hvals = [v for r in recent if (v := num(obj(r.get('host')).get(hk))) is not None and v > 0]
+        if hvals:
+            out_host[hk] = round(float(statistics.median(hvals)), 3)
+    out['host'] = out_host
+    return out, sd_base, len(recent)
+
+
+def classify(cand: Row, base: Row, sd_base: float = perf_judge.SD_FLOOR) -> str:
+    """noise, host, regression or improvement, or undecided (naming the same-host A/B that decides it).
+
+    Uses the unified statistical model from perf_judge.py:
+    - band = max(BAR, 3 * sqrt(sd_base^2 + sd_cand^2 + pod_sd^2))
+    - SM-clock normalization for GPU-bound work whenever both sides report SM clocks (uncapped, cross-host)
+    - host_links_explain() for multi-link host-bound attribution
+    """
     pc, pb = obj(cand.get('phases')), obj(base.get('phases'))
     a, b = num(pb.get('execution_s')), num(pc.get('execution_s'))
     if not a or not b:
         return 'undecided: no execution time on one side'
-    gap = b / a - 1
-    if abs(gap) <= NOISE:
-        return f'noise ({gap:+.1%})'
-    kind = 'regression' if gap > 0 else 'improvement'
     hc, hb = obj(cand.get('host')), obj(base.get('host'))
-    if hc.get('machine') and hc.get('machine') == hb.get('machine'):
-        return f'{kind} ({gap:+.1%}, same machine)'
+    same_machine = bool(hc.get('machine') and hc.get('machine') == hb.get('machine'))
+    cap = obj(cand.get('workload')).get('cap')
+    capped = cap not in (None, 'off', '')
+    host_c = sum(num(pc.get(k)) or 0.0 for k in HOST_BOUND)
+    host_b = sum(num(pb.get(k)) or 0.0 for k in HOST_BOUND)
+    gpu_c = max(0.0, b - host_c)
+    c_mhz, b_mhz = num(hc.get('sm_mhz_mean')), num(hb.get('sm_mhz_mean'))
+    raw_ratio, cal_ratio, scaled = perf_judge.clock_scale_ratio(
+        b,
+        a,
+        cand_mhz=c_mhz,
+        base_mhz=b_mhz,
+        gpu_part=gpu_c,
+        same_pod=same_machine,
+        capped=capped,
+    )
+    pod_sd = 0.0 if same_machine else (perf_judge.POD_SD if scaled else perf_judge.POD_SD_UNSCALED)
+    band = perf_judge.threshold_ratio(sd_base, perf_judge.SD_FLOOR, pod_sd, bar=NOISE)
+    gap = raw_ratio - 1.0
+    cal_gap = cal_ratio - 1.0
+    if abs(gap) <= band:
+        return f'noise ({gap:+.1%}, band ±{band:.1%})'
+    if scaled and abs(cal_gap) <= band:
+        assert c_mhz is not None and b_mhz is not None
+        return f'host ({gap:+.1%}: SM clock {c_mhz:.0f} against {b_mhz:.0f} MHz, calibrated {cal_gap:+.1%} within ±{band:.1%})'
+    effective_gap = cal_gap if scaled else gap
+    kind = 'regression' if effective_gap > 0 else 'improvement'
+    if same_machine:
+        return f'{kind} ({gap:+.1%}, same machine, band ±{band:.1%})'
     if not hc or not hb:
         return f'undecided ({gap:+.1%}): no host fingerprint; run a same-host A/B (sessions/ab.sh, A B B A)'
-    bound = sum((num(pc.get(k)) or 0) - (num(pb.get(k)) or 0) for k in HOST_BOUND)
-    rest = (b - a) - bound
-    links = {k: (num(hc.get(k)) or 0) / (num(hb.get(k)) or 1) for k in ('disk_gbps', 'h2d_gbps') if hb.get(k) and hc.get(k)}
+    bound = host_c - host_b
+    cal_gpu_c = gpu_c * (c_mhz / b_mhz) if (scaled and c_mhz and b_mhz) else gpu_c
+    gpu_b = max(0.0, a - host_b)
+    rest = cal_gpu_c - gpu_b
+    links = {k: (num(hc.get(k)) or 0.0) / (num(hb.get(k)) or 1.0) for k in ('disk_gbps', 'h2d_gbps') if hb.get(k) and hc.get(k)}
     said = ', '.join(f'{k[:-5]} {x:.2f}x' for k, x in links.items())
-    if abs(rest) <= NOISE * a:
-        # Only host-bound phases moved: the host explains it when its links moved the same way (slower link, slower phase).
-        if links and all((x < 1) == (bound > 0) for x in links.values()):
+    if abs(rest) <= band * a:
+        # Only host-bound phases moved: attribute to the host when any measured link explains the shift.
+        if perf_judge.host_links_explain(bound, links):
             return f'host ({gap:+.1%}: host-bound phases {bound:+.1f} s, links {said})'
         return f'undecided ({gap:+.1%}: host-bound phases {bound:+.1f} s, links {said or "unread"}); run a same-host A/B'
-    if abs(bound) <= NOISE * a:
-        # Only GPU-bound phases moved: a throttled side's SM clock explains what it scales away.
-        clocks = [num(h.get('sm_mhz_mean')) for h in (hc, hb)]
-        throttled = any((num(h.get('throttled_share')) or 0) > 0.3 for h in (hc, hb))
-        if throttled and clocks[0] and clocks[1] and abs(b * clocks[0] / clocks[1] / a - 1) <= NOISE:
-            return f'host ({gap:+.1%}: SM clock {clocks[0]:.0f} against {clocks[1]:.0f} MHz, throttled)'
-        return f'{kind} ({gap:+.1%}: {rest:+.1f} s in GPU-bound phases)'
+    if abs(bound) <= band * a:
+        # Only GPU-bound phases moved (already SM-clock-normalized above when clocks were present).
+        scale_note = f', SM clock {c_mhz:.0f} vs {b_mhz:.0f} MHz' if (scaled and c_mhz and b_mhz) else ''
+        return f'{kind} ({effective_gap:+.1%}: {rest:+.1f} s in GPU-bound phases{scale_note}, band ±{band:.1%})'
     return f'undecided ({gap:+.1%}: host-bound {bound:+.1f} s and GPU-bound {rest:+.1f} s both moved); run a same-host A/B'
 
 
@@ -467,29 +548,93 @@ def compare(path: str, repo: str, against: list[str]) -> None:
         sku = str(c.get('sku'))
         if sku not in recorded_by:
             recorded_by[sku] = [r for r in recorded(repo, sku) if obj(r.get('outcome')).get('status') == 'completed'
-                                and not obj(r.get('state')).get('memoized') and not set(map(str, arr(r.get('flaws')))) & UNFIT]
+                                and not obj(r.get('state')).get('memoized') and fit(r)]
         st = obj(c.get('state'))
         if st.get('temperature') == 'warmup' or st.get('memoized'):
             continue
         mine = obj(c.get('versions'))
         base = [r for r in recorded_by[sku] if key(r) == key(c) and r.get('id') != c.get('id')
                 and all(str(obj(r.get('versions')).get(k)) == v for k, v in (a.split('=', 1) for a in against))
-                and {k: obj(r.get('versions')).get(k) for k in ('tensord', 'runtime', 'tensorfs', 'package')}
-                != {k: mine.get(k) for k in ('tensord', 'runtime', 'tensorfs', 'package')}]
+                and {k: obj(r.get('versions')).get(k) for k in ('engine', 'runtime', 'tensorfs', 'package')}
+                != {k: mine.get(k) for k in ('engine', 'runtime', 'tensorfs', 'package')}]
         w = obj(c.get('workload'))
         name = f"{sku} {w.get('package')}/{w.get('function')} {obj(c.get('source')).get('cell')} {st.get('temperature')}"
         if 'host_throttled' in arr(c.get('flaws')):
-            print(f'{name}: void: its GPU was held back, so its times are no measure of this build; run it again on another host')
+            print(f'{name}: inconclusive (host_throttled): GPU held back, times are no measure of this build; run again on another host')
             continue
         if not base:
             print(f'{name}: no comparable row recorded')
             continue
-        # The newest run's comparable rows, averaged: an A/B's two orders, or a gate's one row.
-        run = obj(base[-1].get('source')).get('run')
-        same = [r for r in base if obj(r.get('source')).get('run') == run]
-        mean: Row = dict(same[-1])
-        mean['phases'] = {k: sum(num(obj(r.get('phases')).get(k)) or 0 for r in same) / len(same) for k in HOST_BOUND + ('execution_s',)}
-        print(f'{name}: {classify(c, mean)} against {", ".join(str(r.get("id")) for r in same)}')
+        # Per-run averages sorted chronologically, then rolling median of the last ROLLING_WINDOW clean runs.
+        by_run: dict[str, list[Row]] = {}
+        for r in base:
+            by_run.setdefault(str(obj(r.get('source')).get('run')), []).append(r)
+        per_run: list[Row] = []
+        for rs in by_run.values():
+            avg: Row = dict(rs[-1])
+            avg['phases'] = {k: sum(num(obj(r.get('phases')).get(k)) or 0.0 for r in rs) / len(rs) for k in HOST_BOUND + ('execution_s',)}
+            per_run.append(avg)
+        per_run.sort(key=lambda r: str(r.get('at') or ''))
+        med, sd_base, n_base = median_row(per_run)
+        print(f'{name}: {classify(c, med, sd_base=sd_base)} against rolling median (n={n_base}, newest {med.get("id")})')
+
+
+def summed(rs: list[Row]) -> Row:
+    """One run's rows as one for `classify`: their host-bound phases and execution summed, the first's host."""
+    out: Row = dict(rs[0])
+    out['phases'] = {k: sum(num(obj(r.get('phases')).get(k)) or 0 for r in rs) for k in HOST_BOUND + ('execution_s',)}
+    return out
+
+
+def seconds(d: str, repo: str, sku: str, cells: list[str], establish: bool) -> str:
+    """A suite's time row (PASS, FAIL or SKIP and why): its warm cells in gate output `d` (cold ones only when none is
+    warm) against the rolling median of the last ROLLING_WINDOW clean gate runs recorded on `sku` under the same key
+    (`key`), judged by `classify` (unified perf_judge.py 3-sigma + SM-clock model):
+    - noise, improvement, or host-explained shift -> PASS
+    - host_throttled or undecided -> SKIP (inconclusive/warn, never a false code-regression FAIL)
+    - confirmed GPU/code regression -> FAIL
+    A card with no history FAILs unless --establish records one."""
+    named = ' '.join(cells)
+    mine = {str(obj(r.get('source')).get('cell')): r for r in rows(d, 'gate', None, None, None, {}, sku)}
+    if lost := [c for c in cells if c not in mine]:
+        return f"FAIL {named}: no run record of {' '.join(lost)}"
+    if memo := [c for c in cells if obj(mine[c].get('state')).get('memoized')]:
+        return f"FAIL {named}: served from the memo, which times nothing ({' '.join(memo)})"
+    if held := '; '.join(f'{c}: {why}' for c in cells if (why := throttled(obj(load(os.path.join(d, c + '.json')))))):
+        return f'SKIP {named}: inconclusive (host_throttled), GPU held back; run on another host ({held})'
+    warm = [c for c in cells if obj(mine[c].get('state')).get('temperature') == 'warm']
+    judged = warm or cells
+    try:
+        ledger = recorded(repo, sku)
+    except SystemExit as e:
+        return f"FAIL {named}: ledger unreachable ({' '.join(str(e).split())[:300]})"
+    runs: dict[str, dict[str, Row]] = {}
+    for r in ledger:
+        src = obj(r.get('source'))
+        c = str(src.get('cell'))
+        if (src.get('kind') == 'gate' and c in judged and key(r) == key(mine[c]) and obj(r.get('outcome')).get('status') == 'completed'
+                and obj(r.get('outcome')).get('verdict') != 'FAIL' and not obj(r.get('state')).get('memoized')
+                and fit(r)):
+            runs.setdefault(str(src.get('run')), {})[c] = r
+    cand = summed([mine[c] for c in judged])
+    said = f"{len(judged)} {'warm' if warm else 'cold'} cells' exec {num(obj(cand.get('phases')).get('execution_s')) or 0:.1f} s on {sku}"
+    whole = sorted(
+        (summed(list(got.values())) for got in runs.values() if set(got) == set(judged)),
+        key=lambda r: str(r.get('at') or ''),
+    )
+    if not whole:
+        if establish:
+            return f'SKIP {said}: no figure yet; this --establish run records it'
+        return f'FAIL {named}: {said}, no figure on {sku} for them; a gate with --establish records one'
+    base, sd_base, n_base = median_row(whole)
+    how = classify(cand, base, sd_base=sd_base)
+    msg = (f"{said} against rolling median {num(obj(base.get('phases')).get('execution_s')) or 0:.1f} s "
+           f"(n={n_base}, newest run {obj(base.get('source')).get('run')}): {how}")
+    if how.startswith(('noise', 'improvement', 'host')):
+        return f'PASS {msg}'
+    if how.startswith('regression'):
+        return f'FAIL {named}: {msg}'
+    return f'SKIP {named}: inconclusive ({msg})'
 
 
 # Skipping (design §4): a gate cell whose request and versions match a row of its last PASS on the SKU.
@@ -533,7 +678,7 @@ def skip(d: str, path: str, name: str, target: str, asked: str, packages: str | 
         print(f'{name}: runs: its code is not a committed package of the --packages checkout')
         return False
     passed = sorted((r for r in (json.loads(l) for l in open(path) if l.strip()) if obj(r.get('source')).get('cell') == name
-                     and obj(r.get('outcome')).get('verdict') == 'PASS' and not arr(r.get('flaws'))), key=lambda r: str(r.get('at')))
+                     and obj(r.get('outcome')).get('verdict') == 'PASS' and fit(r)), key=lambda r: str(r.get('at')))
     same = [r for r in passed if obj(r.get('workload')).get('ask') == asked]
     if not same:
         print(f'{name}: runs: ' + (f'its request differs from its last PASS, {passed[-1].get("id")}' if passed else 'no PASS of it is recorded'))
@@ -632,6 +777,12 @@ def main() -> None:
     c.add_argument('rows')
     c.add_argument('--against', action='append', default=[], help='VERSION=VALUE the base rows must have (runtime=0.46.0)')
     c.add_argument('--repo')
+    sc = sub.add_parser('seconds')
+    sc.add_argument('dir')
+    sc.add_argument('cells', nargs='+')
+    sc.add_argument('--sku', required=True)
+    sc.add_argument('--repo')
+    sc.add_argument('--establish', action='store_true', help="gate.sh's --establish: a card with no figure records one")
     t = sub.add_parser('throttled')
     t.add_argument('records', nargs='+')
     a = sub.add_parser('ask')
@@ -668,6 +819,8 @@ def main() -> None:
                 print(json.dumps(row, sort_keys=True))
     elif args.cmd == 'compare':
         compare(args.rows, repo_url(args.repo), args.against)
+    elif args.cmd == 'seconds':
+        print(seconds(args.dir, repo_url(args.repo), args.sku, args.cells, args.establish))
     elif args.cmd == 'throttled':
         for path in args.records:
             if why := throttled(obj(load(path))):

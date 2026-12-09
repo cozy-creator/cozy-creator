@@ -1,0 +1,1124 @@
+//! Real prompt-conditioned Qwen-Image 2.1 handler (`xs-238` Tier 1).
+//!
+//! Wires `cozy-runtime`'s `ModelFamily::QwenImage2` execution to:
+//! - Live `cozy-llama` IPC Qwen3-VL hidden-state extraction via [`crate::llm_client`]
+//!   (with optional `drop_idx`, `return_image_pad_mask`, and multimodal reference images) or
+//!   precomputed `.safetensors` override (refusing silent fallback!).
+//! - [`qwen_image_2::runner::QwenImage2Pipeline`] (32-layer MMDiT with prefix KV-cache, multi-ref
+//!   I2I edit, img2img canvas blending, Fun Acc 4-step PDD, and stacked LoRAs).
+//! - [`qwen_image_2::QwenImage21Vae`] row-strip tiled decode + optional `keep_unchanged` +
+//!   RGB/RGBA PNG or lossless WebP output encoding.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use qwen_image_2::runner::{Qwen2DenoiseOptions, QwenImage2Pipeline};
+use qwen_image_2::{
+    FunAccPddOverlay, PixelFormat, QWEN2_DEFAULT_STEPS, QWEN2_FUN_ACC_SIGMAS, QWEN2_PDD_HEADS_KEY,
+    QWEN2_SIZE_MULTIPLE, QWEN2_VAE_SCALE_FACTOR, Qwen2AdapterStack, QwenImage2SchedulerConfig,
+    SourceImage, build_qwen2_schedule, load_qwen2_lora_from_checkpoint,
+};
+use serde_json::Value;
+use strassen::adapter::{AttentionPolicy, QuantPolicy, parse_lora_key};
+use strassen::scheduler::f32_to_bf16_bits;
+use strassen::{Error, Result};
+use tensorfs::store::Checkpoint;
+
+use crate::llm_client::{
+    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage,
+    resolve_qwen_image_2_hidden_states_cached,
+};
+use crate::media_io::{
+    ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
+    encode_rgba_with_format,
+};
+use crate::sdxl_app::deterministic_gaussian_f32;
+use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+
+#[cfg(feature = "cuda")]
+use qwen_image_2::runner::QwenImage2Weights;
+#[cfg(feature = "cuda")]
+use qwen_image_2::{QwenImage21Vae, QwenImage21VaeConfig, QwenImage2Config};
+#[cfg(feature = "cuda")]
+use strassen::engine::{Engine, EngineConfig};
+#[cfg(feature = "cuda")]
+use strassen::v1::weights::WeightLoader;
+
+/// Qwen-Image 2.1 request extensions parsed alongside [`GenerationParams`].
+#[derive(Debug, Clone)]
+pub struct QwenImage2RequestExtras {
+    pub reference_images: Vec<ImageInputSource>,
+    pub init_image: Option<ImageInputSource>,
+    pub strength: f64,
+    pub keep_unchanged: bool,
+    pub drop_idx: usize,
+    pub output_format: ImageFormat,
+    pub hidden_states_path: Option<PathBuf>,
+}
+
+impl Default for QwenImage2RequestExtras {
+    fn default() -> Self {
+        Self {
+            reference_images: Vec::new(),
+            init_image: None,
+            strength: 0.75,
+            keep_unchanged: false,
+            drop_idx: 0,
+            output_format: ImageFormat::Png,
+            hidden_states_path: None,
+        }
+    }
+}
+
+impl QwenImage2RequestExtras {
+    /// Parse Qwen-Image 2.1 extensions from a `PrepareRequest` / `Invoke` payload.
+    pub fn from_payload(
+        payload: &Value,
+        inputs_map: &BTreeMap<String, PathBuf>,
+    ) -> std::result::Result<Self, String> {
+        let Some(obj) = payload.as_object() else {
+            return Ok(Self::default());
+        };
+        let mut reference_images = Vec::new();
+        if let Some(arr_val) = obj
+            .get("reference_images")
+            .or_else(|| obj.get("references"))
+            .or_else(|| obj.get("pictures"))
+            .filter(|v| !v.is_null())
+        {
+            let arr = arr_val
+                .as_array()
+                .ok_or_else(|| "`reference_images` must be a JSON array".to_owned())?;
+            if arr.len() > 8 {
+                return Err(format!(
+                    "Qwen-Image 2.1 supports at most 8 reference images (got {})",
+                    arr.len()
+                ));
+            }
+            for (i, item) in arr.iter().enumerate() {
+                let src = ImageInputSource::from_json(
+                    item,
+                    inputs_map,
+                    &format!("reference_images[{i}]"),
+                )?;
+                reference_images.push(src);
+            }
+        }
+
+        let init_image = obj
+            .get("init_image")
+            .or_else(|| obj.get("image"))
+            .filter(|v| !v.is_null())
+            .map(|v| ImageInputSource::from_json(v, inputs_map, "init_image"))
+            .transpose()?;
+
+        let strength = match obj.get("strength").filter(|v| !v.is_null()) {
+            None => 0.75,
+            Some(v) => {
+                let s = v
+                    .as_f64()
+                    .ok_or_else(|| "`strength` must be a number in (0.0, 1.0]".to_owned())?;
+                if !s.is_finite() || s <= 0.0 || s > 1.0 {
+                    return Err(format!("`strength` ({s}) must be finite and in (0.0, 1.0]"));
+                }
+                s
+            }
+        };
+
+        let keep_unchanged = obj
+            .get("keep_unchanged")
+            .and_then(Value::as_bool)
+            .unwrap_or(!reference_images.is_empty());
+
+        let drop_idx = match obj.get("drop_idx").filter(|v| !v.is_null()) {
+            None => 0usize,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| "`drop_idx` must be a non-negative integer".to_owned())?,
+        };
+
+        let output_format = match obj.get("output_format").and_then(Value::as_str) {
+            Some(s) => ImageFormat::parse(s)?,
+            None => ImageFormat::Png,
+        };
+
+        let hidden_states_path = obj
+            .get("hidden_states_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        Ok(Self {
+            reference_images,
+            init_image,
+            strength,
+            keep_unchanged,
+            drop_idx,
+            output_format,
+            hidden_states_path,
+        })
+    }
+
+    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+        for r in &mut self.reference_images {
+            r.resolve_inputs(inputs_map);
+        }
+        if let Some(ref mut src) = self.init_image {
+            src.resolve_inputs(inputs_map);
+        }
+    }
+
+    pub fn default_steps(turbo: bool) -> usize {
+        if turbo {
+            QWEN2_FUN_ACC_SIGMAS.len().saturating_sub(1)
+        } else {
+            QWEN2_DEFAULT_STEPS
+        }
+    }
+}
+
+/// Kind of Qwen-Image 2.1 adapter checkpoint bound in `Load.models`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) enum QwenImage2AdapterKind {
+    /// Alibaba PAI Fun Acc PDD Turbo overlay (`proj_out.heads` and/or `pdd_config.json`).
+    FunAccPdd,
+    /// Standard PEFT / Diffusers LoRA targeting Qwen-Image 2.1 `"transformer"` linears.
+    StandardLora,
+}
+
+/// Bound TensorFS adapter slot resolved from `Load.models` for a Qwen-Image 2.1 invocation.
+#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) struct QwenImage2AdapterSlot {
+    pub(crate) slot_name: String,
+    pub(crate) kind: QwenImage2AdapterKind,
+    pub(crate) checkpoint: Arc<Checkpoint>,
+    pub(crate) sha256: String,
+}
+
+/// Extract active Qwen-Image 2.1 adapter checkpoint slot(s) from bound `Load.models` slots.
+///
+/// Inspects non-primary checkpoints carrying a `"transformer"` component and classifies each as:
+/// - [`QwenImage2AdapterKind::FunAccPdd`] when `"proj_out.heads"` (or `"transformer.proj_out.heads"`)
+///   or asset `"pdd_config.json"` / `"transformer/pdd_config.json"` is present;
+/// - [`QwenImage2AdapterKind::StandardLora`] when PEFT/Diffusers LoRA factor tensors are present.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn extract_qwen_image_2_adapter_slots<'a>(
+    primary_checkpoint: &Arc<Checkpoint>,
+    slots: impl IntoIterator<Item = (&'a str, &'a Arc<Checkpoint>)>,
+) -> Vec<QwenImage2AdapterSlot> {
+    let primary_sha = &primary_checkpoint.id().sha256;
+    let mut out = Vec::new();
+    for (slot_name, ck) in slots {
+        if Arc::ptr_eq(ck, primary_checkpoint) || &ck.id().sha256 == primary_sha {
+            continue;
+        }
+        let Some(tf) = ck.header().component("transformer") else {
+            continue;
+        };
+        let has_pdd_heads = tf
+            .tensors
+            .iter()
+            .any(|t| t.key == "proj_out.heads" || t.key == QWEN2_PDD_HEADS_KEY);
+        let has_pdd_config = tf.assets.contains_key("pdd_config.json")
+            || tf.assets.contains_key("transformer/pdd_config.json");
+        let kind = if has_pdd_heads || has_pdd_config {
+            QwenImage2AdapterKind::FunAccPdd
+        } else if tf.tensors.iter().any(|t| parse_lora_key(&t.key).is_some()) {
+            QwenImage2AdapterKind::StandardLora
+        } else {
+            continue;
+        };
+        out.push(QwenImage2AdapterSlot {
+            slot_name: slot_name.to_owned(),
+            kind,
+            checkpoint: Arc::clone(ck),
+            sha256: ck.id().sha256.clone(),
+        });
+    }
+    out.sort_by(|a, b| {
+        a.slot_name
+            .cmp(&b.slot_name)
+            .then_with(|| a.sha256.cmp(&b.sha256))
+    });
+    out
+}
+
+/// Load bound Qwen-Image 2.1 adapter slots into a [`Qwen2AdapterStack`].
+///
+/// - When `turbo == true` and a Fun Acc PDD slot is bound, loads [`FunAccPddOverlay::from_checkpoint`]
+///   and attaches it via [`Qwen2AdapterStack::set_fun_acc`] (failing loudly on any error).
+/// - Standard LoRA slots are loaded via [`load_qwen2_lora_from_checkpoint`] and attached to the stack
+///   with globally unique adapter names (`"{slot_name}:{sha256}"`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn load_qwen_image_2_adapter_stack(
+    adapter_slots: &[QwenImage2AdapterSlot],
+    turbo: bool,
+) -> Result<Qwen2AdapterStack> {
+    let mut adapters = Qwen2AdapterStack::empty();
+    for slot in adapter_slots {
+        match slot.kind {
+            QwenImage2AdapterKind::FunAccPdd => {
+                if !turbo {
+                    continue;
+                }
+                let mut overlay =
+                    FunAccPddOverlay::from_checkpoint(&slot.checkpoint, 1.0).map_err(|e| {
+                        Error::Weights(format!(
+                            "failed to load Qwen-Image 2.1 Fun Acc PDD slot {:?} ({}): {e}",
+                            slot.slot_name, slot.sha256
+                        ))
+                    })?;
+                overlay.lora.name = format!("{}:{}", slot.slot_name, slot.sha256);
+                adapters.set_fun_acc(overlay);
+            }
+            QwenImage2AdapterKind::StandardLora => {
+                let adapter_name = format!("{}:{}", slot.slot_name, slot.sha256);
+                let adapter =
+                    load_qwen2_lora_from_checkpoint(&slot.checkpoint, adapter_name, 1.0).map_err(
+                        |e| {
+                            Error::Weights(format!(
+                                "failed to load Qwen-Image 2.1 LoRA slot {:?} ({}): {e}",
+                                slot.slot_name, slot.sha256
+                            ))
+                        },
+                    )?;
+                adapters.push_caller_lora(adapter);
+            }
+        }
+    }
+    Ok(adapters)
+}
+
+/// Fetch and validate real Qwen-Image 2.1 Qwen3-VL conditioning via `cozy-llama` IPC or
+/// precomputed `.safetensors` override (refusing silent fallback!).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_qwen_image_2_conditioning_cached(
+    prompt: &str,
+    ref_images_rgb: &[(u32, u32, Vec<u8>)],
+    drop_idx: usize,
+    expected_hidden_dim: usize,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+) -> Result<ExtractedHiddenStates> {
+    let mut llm_refs = Vec::with_capacity(ref_images_rgb.len());
+    for (w, h, rgb) in ref_images_rgb {
+        llm_refs.push(LlmRefMedia::Image(LlmRgbImage::new(*w, *h, rgb.clone())?));
+    }
+    let hs = resolve_qwen_image_2_hidden_states_cached(
+        llm_cfg,
+        llm_cache,
+        precomputed_override,
+        prompt,
+        llm_refs,
+        drop_idx,
+        expected_hidden_dim,
+    )?;
+    if hs.hidden_dim != expected_hidden_dim {
+        return Err(Error::Config(format!(
+            "Qwen-Image 2.1 Qwen3-VL hidden_dim ({}) != expected ({expected_hidden_dim})",
+            hs.hidden_dim
+        )));
+    }
+    Ok(hs)
+}
+
+/// Execute Qwen-Image 2.1 end-to-end against an already-constructed [`QwenImage2Pipeline`]
+/// (with wired [`qwen_image_2::QwenImage21Vae`]). Works identically on both CPU and CUDA engines.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
+    request_id: &str,
+    pipeline: &mut QwenImage2Pipeline,
+    params: &GenerationParams,
+    extras: &QwenImage2RequestExtras,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<(Vec<GeneratedImage>, bool, u64)> {
+    let cfg = pipeline.config().clone();
+    let vae_scale = pipeline
+        .vae()
+        .map(|v| v.config.spatial_scale_factor())
+        .unwrap_or(QWEN2_VAE_SCALE_FACTOR);
+    let align = vae_scale.max(QWEN2_SIZE_MULTIPLE.min(vae_scale * 2));
+    if !params.width.is_multiple_of(align) || !params.height.is_multiple_of(align) {
+        return Err(Error::Config(format!(
+            "Qwen-Image 2.1 dimensions ({}x{}) must be multiples of {align}",
+            params.width, params.height
+        )));
+    }
+
+    // 1. Decode optional reference images (snapped to Diffusers 1024x1024 area / 32-aligned dims)
+    //    and img2img init canvas (resized to output canvas dimensions if needed).
+    let mut ref_sources: Vec<SourceImage> = Vec::with_capacity(extras.reference_images.len());
+    let mut ref_rgb_for_llm: Vec<(u32, u32, Vec<u8>)> =
+        Vec::with_capacity(extras.reference_images.len());
+    for src in &extras.reference_images {
+        let (w, h, rgba) = src.decode_rgba()?;
+        let (target_w, target_h) = calculate_qwen2_reference_dimensions(w, h)?;
+        let (resized_rgba, resized_rgb) = resize_rgba8_and_rgb8(&rgba, w, h, target_w, target_h)?;
+        ref_rgb_for_llm.push((target_w, target_h, resized_rgb));
+        ref_sources.push(
+            SourceImage::rgba8(target_w as usize, target_h as usize, resized_rgba)
+                .map_err(|e| Error::Config(e.to_string()))?,
+        );
+    }
+
+    let init_source = match extras.init_image {
+        Some(ref src) => {
+            let (w, h, rgba) = src.decode_rgba()?;
+            let final_rgba = if (w, h) != (params.width, params.height) {
+                resize_rgba8_and_rgb8(&rgba, w, h, params.width, params.height)?.0
+            } else {
+                rgba
+            };
+            Some(
+                SourceImage::rgba8(params.width as usize, params.height as usize, final_rgba)
+                    .map_err(|e| Error::Config(e.to_string()))?,
+            )
+        }
+        None => None,
+    };
+
+    // 2. Extract real Qwen3-VL conditioning via `cozy-llama` or precomputed override.
+    let text_hs = prepare_qwen_image_2_conditioning_cached(
+        &params.prompt,
+        &ref_rgb_for_llm,
+        extras.drop_idx,
+        cfg.context_in_dim as usize,
+        llm_cfg,
+        llm_cache,
+        extras.hidden_states_path.as_deref(),
+    )?;
+
+    // 3. Encode optional reference images & img2img start canvas via wired QwenImage21Vae.
+    let (ref_grids, ref_latents_bf16) = if !ref_sources.is_empty() {
+        let refs: Vec<&SourceImage> = ref_sources.iter().collect();
+        let (grids, bytes) = pipeline
+            .encode_reference_images(&refs)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        (grids, Some(bytes))
+    } else {
+        (Vec::new(), None)
+    };
+    let start_latents_bf16 = match init_source {
+        Some(ref img) => Some(
+            pipeline
+                .encode_canvas(img)
+                .map_err(|e| Error::Config(e.to_string()))?,
+        ),
+        None => None,
+    };
+
+    let h_lat = (params.height / vae_scale) as usize;
+    let w_lat = (params.width / vae_scale) as usize;
+    let img_tokens = h_lat * w_lat;
+    let in_c = cfg.packed_in_channels() as usize;
+
+    let sigmas = if params.turbo {
+        pipeline
+            .adapters()
+            .pdd_plan()
+            .map(|plan| plan.sigmas.clone())
+            .unwrap_or_else(|| QWEN2_FUN_ACC_SIGMAS.to_vec())
+    } else {
+        build_qwen2_schedule(
+            &QwenImage2SchedulerConfig::base_21(),
+            params.steps.max(1),
+            img_tokens,
+        )
+    };
+    let steps_per_img = sigmas.len().saturating_sub(1).max(1) as u64;
+    let num_images = params.num_images.max(1);
+    let total_steps_all = steps_per_img * u64::from(num_images);
+
+    let attn_mask_bool: Option<Vec<bool>> = text_hs
+        .attention_mask
+        .as_ref()
+        .map(|m| m.iter().map(|&b| b != 0).collect());
+
+    let mut images = Vec::with_capacity(num_images as usize);
+    let mut peak_vram_bytes = 0u64;
+
+    for img_idx in 0..num_images {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok((Vec::new(), true, peak_vram_bytes));
+        }
+        let img_seed = params.seed.wrapping_add(u64::from(img_idx));
+        let noise_f32 = deterministic_gaussian_f32(img_seed ^ 0x5157_454e_3200_0001, img_tokens * in_c);
+        let latents_bf16: Vec<u8> = noise_f32
+            .iter()
+            .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
+            .collect();
+
+        let opts = Qwen2DenoiseOptions {
+            reference_latents_bf16: ref_latents_bf16.as_deref(),
+            reference_grids: &ref_grids,
+            image_pad_mask: text_hs.image_pad_mask.as_deref(),
+            encoder_hidden_states_mask: attn_mask_bool.as_deref(),
+            start_latents_bf16: start_latents_bf16.as_deref(),
+            strength: extras.strength,
+            ..Qwen2DenoiseOptions::default()
+        };
+
+        let mut cbs = IpcStepCallbacks::new(
+            request_id,
+            "denoising",
+            u64::from(img_idx) * steps_per_img,
+            Some(total_steps_all),
+            Arc::clone(&cancel_flag),
+            writer,
+        );
+
+        let denoise_res = pipeline.denoise_with_options(
+            &latents_bf16,
+            &text_hs.hidden_states_bf16,
+            params.width,
+            params.height,
+            text_hs.seq_len,
+            &sigmas,
+            QuantPolicy::auto(),
+            AttentionPolicy::auto(),
+            &opts,
+            &mut cbs,
+        );
+        if let Some(io_err) = cbs.take_io_error() {
+            return Err(Error::Io(io_err));
+        }
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok((Vec::new(), true, peak_vram_bytes));
+        }
+        let (denoised_latents, _step_ms, telemetry, _kv_spec) = denoise_res?;
+        peak_vram_bytes = peak_vram_bytes.max(telemetry.scratch_high_water_bytes as u64);
+
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok((Vec::new(), true, peak_vram_bytes));
+        }
+
+        let decode_t0 = Instant::now();
+        let keep_src = if extras.keep_unchanged {
+            init_source.as_ref().or_else(|| ref_sources.first())
+        } else {
+            None
+        };
+        let (decoded, _kept) = pipeline
+            .decode_with_keep_unchanged(
+                &denoised_latents,
+                params.width,
+                params.height,
+                keep_src,
+                None,
+                None,
+            )
+            .map_err(|e| Error::Kernel(format!("Qwen-Image 2.1 VAE decode: {e}")))?;
+
+        let encoded_bytes = match decoded.format {
+            PixelFormat::Rgb8 => encode_rgb_with_format(
+                &decoded.data,
+                decoded.width,
+                decoded.height,
+                extras.output_format,
+            )?,
+            PixelFormat::Rgba8 => encode_rgba_with_format(
+                &decoded.data,
+                decoded.width,
+                decoded.height,
+                extras.output_format,
+            )?,
+        };
+        let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok((Vec::new(), true, peak_vram_bytes));
+        }
+        send_progress_frame(
+            writer,
+            request_id,
+            "decoding",
+            u64::from(img_idx) + 1,
+            u64::from(num_images),
+            decode_ms,
+            total_steps_all + u64::from(img_idx) + 1,
+        )?;
+        images.push(GeneratedImage {
+            png_bytes: encoded_bytes,
+            width: decoded.width,
+            height: decoded.height,
+            seed: img_seed,
+        });
+    }
+
+    Ok((images, false, peak_vram_bytes))
+}
+
+/// Live CUDA GPU execution for `ModelFamily::QwenImage2` wired to real `cozy-llama` Qwen3-VL
+/// hidden states, `QwenImage2Pipeline`, and `QwenImage21Vae`.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
+    request_id: &str,
+    primary_checkpoint: Arc<Checkpoint>,
+    vae_checkpoint: Option<Arc<Checkpoint>>,
+    adapter_slots: &[QwenImage2AdapterSlot],
+    device: i32,
+    vram_budget_bytes: u64,
+    sidecar_path: &Path,
+    params: &GenerationParams,
+    extras: &QwenImage2RequestExtras,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<(Vec<GeneratedImage>, bool, u64)> {
+    let vae_source = vae_checkpoint
+        .or_else(|| {
+            primary_checkpoint
+                .header()
+                .component("vae")
+                .is_some()
+                .then(|| Arc::clone(&primary_checkpoint))
+        })
+        .ok_or_else(|| {
+            Error::Config(
+                "Qwen-Image 2.1 checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models"
+                    .into(),
+            )
+        })?;
+
+    let engine = Engine::cuda(
+        EngineConfig::new()
+            .with_device(device)
+            .with_sidecar_path(sidecar_path)
+            .with_vmm_streaming(true)
+            .with_vram_budget_bytes(vram_budget_bytes),
+    )?;
+
+    let dit_comp = primary_checkpoint
+        .component("transformer")
+        .map_err(|e| Error::Weights(e.to_string()))?;
+    let dit_cfg = QwenImage2Config::from_component(dit_comp)
+        .map_err(|e| Error::Config(e.to_string()))?;
+
+    let dit_loader = WeightLoader::from_checkpoint_live(
+        Arc::clone(&engine),
+        Arc::clone(&primary_checkpoint),
+        "transformer",
+        QuantPolicy::auto(),
+    )?
+    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+    let weights = QwenImage2Weights::load(&dit_cfg, &dit_loader)?;
+
+    let vae_comp = vae_source
+        .component("vae")
+        .map_err(|e| Error::Weights(e.to_string()))?;
+    let vae_cfg = QwenImage21VaeConfig::from_component(vae_comp)
+        .unwrap_or_else(|_| QwenImage21VaeConfig::qwen_image_21());
+    let vae_loader = WeightLoader::from_checkpoint_live(
+        Arc::clone(&engine),
+        vae_source,
+        "vae",
+        QuantPolicy::force_bf16(),
+    )?;
+    let vae = Arc::new(
+        QwenImage21Vae::load(vae_cfg, &vae_loader)
+            .map_err(|e| Error::Weights(format!("Qwen-Image 2.1 VAE load failed: {e}")))?,
+    );
+
+    let adapters = load_qwen_image_2_adapter_stack(adapter_slots, params.turbo)?;
+    let mut pipeline = QwenImage2Pipeline::new(engine, weights, true)
+        .with_vae(vae)
+        .with_adapters(adapters);
+    execute_qwen_image_2_with_pipeline(
+        request_id,
+        &mut pipeline,
+        params,
+        extras,
+        llm_cfg,
+        llm_cache,
+        cancel_flag,
+        writer,
+    )
+}
+
+const QWEN2_REFERENCE_TARGET_AREA: f64 = (1024 * 1024) as f64;
+const QWEN2_REFERENCE_ALIGN: u32 = 32;
+
+/// Diffusers `calculate_dimensions(1024 * 1024, w / h)` snapped to multiples of `32` (min `32`).
+pub(crate) fn calculate_qwen2_reference_dimensions(width: u32, height: u32) -> Result<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return Err(Error::Config(format!(
+            "Qwen-Image 2.1 reference image has zero dimension: {width}x{height}"
+        )));
+    }
+    let ratio = f64::from(width) / f64::from(height);
+    let raw_w = (QWEN2_REFERENCE_TARGET_AREA * ratio).sqrt();
+    let raw_h = raw_w / ratio;
+    let align_f = f64::from(QWEN2_REFERENCE_ALIGN);
+    let snapped_w = ((raw_w / align_f).round() as u32)
+        .saturating_mul(QWEN2_REFERENCE_ALIGN)
+        .max(QWEN2_REFERENCE_ALIGN);
+    let snapped_h = ((raw_h / align_f).round() as u32)
+        .saturating_mul(QWEN2_REFERENCE_ALIGN)
+        .max(QWEN2_REFERENCE_ALIGN);
+    Ok((snapped_w, snapped_h))
+}
+
+fn resize_rgba8_and_rgb8(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let pixels = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .ok_or_else(|| Error::Config("Qwen-Image 2.1 image pixel count overflow".into()))?;
+    let expected_rgba = pixels
+        .checked_mul(4)
+        .ok_or_else(|| Error::Config("Qwen-Image 2.1 RGBA byte length overflow".into()))?;
+    if rgba.len() != expected_rgba {
+        return Err(Error::Config(format!(
+            "Qwen-Image 2.1 RGBA buffer length {} != expected {expected_rgba} for {src_w}x{src_h}",
+            rgba.len()
+        )));
+    }
+    let mut rgb = Vec::with_capacity(pixels * 3);
+    let mut alpha = Vec::with_capacity(pixels);
+    for px in rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&px[..3]);
+        alpha.push(px[3]);
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok((rgba.to_vec(), rgb));
+    }
+    let resized_rgb = strassen_media::resize::resize_lanczos3_rgb8(
+        &rgb,
+        src_w as usize,
+        src_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+        strassen_media::resize::RoundingMode::TiesToEven,
+    )
+    .map_err(|e| Error::Config(format!("Qwen-Image 2.1 RGB resize failed: {e}")))?;
+    let resized_alpha = strassen_media::resize::resize_lanczos3_plane_u8(
+        &alpha,
+        src_w as usize,
+        src_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+        strassen_media::resize::RoundingMode::TiesToEven,
+    )
+    .map_err(|e| Error::Config(format!("Qwen-Image 2.1 alpha resize failed: {e}")))?;
+    let dst_pixels = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .ok_or_else(|| Error::Config("Qwen-Image 2.1 resized pixel count overflow".into()))?;
+    let mut resized_rgba = Vec::with_capacity(dst_pixels * 4);
+    for (i, px) in resized_rgb.as_chunks::<3>().0.iter().enumerate() {
+        resized_rgba.extend_from_slice(px);
+        resized_rgba.push(resized_alpha[i]);
+    }
+    Ok((resized_rgba, resized_rgb))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use platform::ipc::LocalListener;
+    use qwen_image_2::{
+        QWEN2_VAE_RMS_NORM_EPS, QwenImage21Vae, QwenImage21VaeConfig, QwenImage2Config,
+        QwenImage2Variant, QwenImageVaeVariant,
+    };
+    use strassen::engine::Engine;
+    use strassen::kernels::{QuantLane, SmArch};
+    use strassen::v1::weights::WeightLoader;
+
+    use super::*;
+
+    #[test]
+    fn qwen_image_2_cozy_llama_conditioning_and_real_pipeline_cpu_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("qwen2-llm.ipc");
+        let listener = LocalListener::bind(&sock).unwrap();
+        let srv = crate::llm_client::tests::spawn_mock_cozy_llama_server(
+            listener,
+            32,
+            8,
+            vec![1; 8],
+            vec![],
+        );
+        let llm_cfg = LlmClientConfig {
+            endpoint: Some(sock),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let dit_cfg = QwenImage2Config {
+            variant: QwenImage2Variant::Custom,
+            patch_size: 1,
+            in_channels: 4,
+            out_channels: 4,
+            num_layers: 1,
+            num_attention_heads: 2,
+            attention_head_dim: 16,
+            context_in_dim: 32,
+            timestep_embed_dim: 16,
+            mlp_ratio: 2,
+            axes_dims_rope: [4, 6, 6],
+            eps: 1e-6,
+            causal_condition: true,
+        };
+        // Tiny 16x-scale residual RGBA VAE (`stages=4` -> 2^4 = 16x, `z_dim=4`)
+        // matching canonical `QWEN2_VAE_SCALE_FACTOR = 16` and `QWEN2_SIZE_MULTIPLE = 32`.
+        let vae_cfg = QwenImage21VaeConfig {
+            variant: QwenImageVaeVariant::Custom,
+            in_channels: 4,
+            out_channels: 4,
+            z_dim: 4,
+            base_dim: 4,
+            decoder_base_dim: 4,
+            dim_mult: vec![1, 2, 2, 2, 2],
+            num_res_blocks: 1,
+            temperal_downsample: vec![false, false, false, false],
+            is_residual: true,
+            conv_weights_2d: true,
+            patch_size: None,
+            norm_eps: QWEN2_VAE_RMS_NORM_EPS,
+            latents_mean: vec![0.0; 4],
+            latents_std: vec![1.0; 4],
+        };
+        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 17);
+        let vae = Arc::new(QwenImage21Vae::load(vae_cfg, &vae_loader).unwrap());
+        let mut pipeline =
+            QwenImage2Pipeline::synthetic(Arc::clone(&engine), dit_cfg, QuantLane::Bf16, 11, false)
+                .unwrap()
+                .with_vae(vae);
+
+        let params = GenerationParams {
+            prompt: "ceramic teapot on warm oak".into(),
+            negative_prompt: String::new(),
+            width: 32,
+            height: 32,
+            steps: 2,
+            guidance_scale: 4.0,
+            seed: 42,
+            num_images: 1,
+            turbo: false,
+            aspect_ratio: None,
+        };
+        let extras = QwenImage2RequestExtras::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut sink = Vec::new();
+        let (images, cancelled, _peak) = execute_qwen_image_2_with_pipeline(
+            "req-qwen2-1",
+            &mut pipeline,
+            &params,
+            &extras,
+            &llm_cfg,
+            None,
+            cancel,
+            &mut sink,
+        )
+        .unwrap();
+        srv.join().unwrap();
+
+        assert!(!cancelled);
+        assert_eq!(images.len(), 1);
+        assert_eq!((images[0].width, images[0].height), (32, 32));
+        assert_eq!(&images[0].png_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        // Refuses silent fallback when no cozy-llama socket or precomputed file is configured!
+        assert!(
+            prepare_qwen_image_2_conditioning_cached(
+                "missing llm",
+                &[],
+                0,
+                32,
+                &LlmClientConfig::default(),
+                None,
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn qwen_image_2_reference_dimensions_snap_1500x2000_to_896x1184_multiple_of_32() {
+        let (w, h) = calculate_qwen2_reference_dimensions(1500, 2000).unwrap();
+        assert_eq!((w, h), (896, 1184));
+        assert_eq!(w % 32, 0);
+        assert_eq!(h % 32, 0);
+        assert_eq!(w % 16, 0);
+        assert_eq!(h % 16, 0);
+
+        // Square input snaps to 1024x1024; extreme aspect ratios clamp to min 32; zero dims fail.
+        assert_eq!(calculate_qwen2_reference_dimensions(1024, 1024).unwrap(), (1024, 1024));
+        let (min_w, min_h) = calculate_qwen2_reference_dimensions(1, 5000).unwrap();
+        assert!(min_w >= 32 && min_w % 32 == 0);
+        assert!(min_h >= 32 && min_h % 32 == 0);
+        assert!(calculate_qwen2_reference_dimensions(0, 100).is_err());
+
+        // Resizing RGBA8 produces aligned RGBA + RGB buffers with alpha preserved.
+        let src_rgba = [64u8, 128, 192, 200].repeat(15 * 20);
+        let (out_rgba, out_rgb) = resize_rgba8_and_rgb8(&src_rgba, 15, 20, 32, 64).unwrap();
+        assert_eq!(out_rgba.len(), 32 * 64 * 4);
+        assert_eq!(out_rgb.len(), 32 * 64 * 3);
+        assert!(out_rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 200));
+    }
+
+    #[test]
+    fn qwen_image_2_keep_unchanged_defaults_to_has_references_and_respects_explicit_override() {
+        let inputs = BTreeMap::new();
+        // Omitted + no references -> false
+        let t2i = QwenImage2RequestExtras::from_payload(&serde_json::json!({}), &inputs).unwrap();
+        assert!(!t2i.keep_unchanged);
+
+        // Omitted + reference_images present -> true
+        let ti2i = QwenImage2RequestExtras::from_payload(
+            &serde_json::json!({
+                "reference_images": ["ref.png"]
+            }),
+            &inputs,
+        )
+        .unwrap();
+        assert!(ti2i.keep_unchanged);
+
+        // Explicit `keep_unchanged: false` with reference_images -> false
+        let ti2i_false = QwenImage2RequestExtras::from_payload(
+            &serde_json::json!({
+                "reference_images": ["ref.png"],
+                "keep_unchanged": false
+            }),
+            &inputs,
+        )
+        .unwrap();
+        assert!(!ti2i_false.keep_unchanged);
+
+        // Explicit `keep_unchanged: true` with no references -> true
+        let t2i_true = QwenImage2RequestExtras::from_payload(
+            &serde_json::json!({
+                "keep_unchanged": true
+            }),
+            &inputs,
+        )
+        .unwrap();
+        assert!(t2i_true.keep_unchanged);
+    }
+
+    #[test]
+    fn qwen_image_2_adapter_slot_extraction_and_fun_acc_pdd_stack_loading() {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype as TfDtype, Header, Location, Metadata,
+            Tensor as TfTensor,
+        };
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let bf16 = |vals: &[f32]| -> Vec<u8> {
+            vals.iter()
+                .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
+                .collect()
+        };
+
+        // 1. Primary base checkpoint (must be skipped by slot extraction).
+        let base_obj = store.put_bytes(&[0u8; 64]).unwrap();
+        let base_comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("qwen-image-2", "1", "QwenImage21Transformer2DModel"),
+            config: Config::default(),
+            tensors: vec![TfTensor {
+                key: "img_in.weight".into(),
+                dtype: TfDtype::BF16,
+                shape: vec![8, 4],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: 64,
+                }),
+            }],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        };
+        let base_hdr =
+            Header::new(vec![base_obj], None, vec![base_comp], Metadata::new()).unwrap();
+        let base_ref = store.put_bytes(&base_hdr.to_cbor().unwrap()).unwrap();
+        let primary_ck = Arc::new(store.checkpoint_by_digest(&base_ref.sha256).unwrap());
+
+        // 2. Fun Acc PDD checkpoint (`proj_out.heads` + `pdd_config.json` + LoRA pair).
+        let (steps, out_c, d, r) = (4usize, 4usize, 8usize, 2usize);
+        let mut fun_chunk = Vec::new();
+        let mut push = |vals: &[f32]| -> (u64, u64) {
+            let rem = fun_chunk.len() % 4096;
+            if rem != 0 {
+                fun_chunk.resize(fun_chunk.len() + (4096 - rem), 0);
+            }
+            let off = fun_chunk.len() as u64;
+            let raw = bf16(vals);
+            fun_chunk.extend_from_slice(&raw);
+            (off, raw.len() as u64)
+        };
+        let (h_off, h_len) = push(&vec![0.1_f32; steps * out_c * d]);
+        let (a_off, a_len) = push(&vec![0.25_f32; r * d]);
+        let (b_off, b_len) = push(&vec![-0.25_f32; d * r]);
+        let fun_obj = store.put_bytes(&fun_chunk).unwrap();
+        let pdd_json = serde_json::json!({
+            "pdd_num_steps": 4,
+            "pdd_block_size": 1,
+            "pdd_sigmas": [1.0, 0.85, 0.65, 0.35, 0.0],
+        });
+        let pdd_asset = store
+            .put_bytes(&serde_json::to_vec(&pdd_json).unwrap())
+            .unwrap();
+        let mut fun_cfg = Config::new();
+        fun_cfg.insert("r".into(), serde_json::json!(r));
+        fun_cfg.insert("lora_alpha".into(), serde_json::json!(4.0));
+        let mut fun_assets = BTreeMap::new();
+        fun_assets.insert("pdd_config.json".into(), pdd_asset);
+        let fun_comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("qwenimage21.lora", "1", "FunAccPdd"),
+            config: fun_cfg,
+            tensors: vec![
+                TfTensor {
+                    key: "proj_out.heads".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![steps as u64, out_c as u64, d as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: h_off,
+                        length: h_len,
+                    }),
+                },
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_q.lora_A.weight".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![r as u64, d as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: a_off,
+                        length: a_len,
+                    }),
+                },
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_q.lora_B.weight".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![d as u64, r as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: b_off,
+                        length: b_len,
+                    }),
+                },
+            ],
+            assets: fun_assets,
+            ..Default::default()
+        };
+        let fun_hdr =
+            Header::new(vec![fun_obj.clone()], None, vec![fun_comp], Metadata::new()).unwrap();
+        let fun_ref = store.put_bytes(&fun_hdr.to_cbor().unwrap()).unwrap();
+        let fun_ck = Arc::new(store.checkpoint_by_digest(&fun_ref.sha256).unwrap());
+
+        // 3. Standard LoRA checkpoint (no `proj_out.heads`, no `pdd_config.json`).
+        let std_comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("qwenimage21.lora", "1", "RestoreLora"),
+            config: Config::default(),
+            tensors: vec![
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_k.lora_A.weight".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![r as u64, d as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: a_off,
+                        length: a_len,
+                    }),
+                },
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_k.lora_B.weight".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![d as u64, r as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: b_off,
+                        length: b_len,
+                    }),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        };
+        let std_hdr =
+            Header::new(vec![fun_obj.clone()], None, vec![std_comp], Metadata::new()).unwrap();
+        let std_ref = store.put_bytes(&std_hdr.to_cbor().unwrap()).unwrap();
+        let std_ck = Arc::new(store.checkpoint_by_digest(&std_ref.sha256).unwrap());
+
+        let slots = extract_qwen_image_2_adapter_slots(
+            &primary_ck,
+            [
+                ("model", &primary_ck),
+                ("turbo_lora", &fun_ck),
+                ("restore_lora", &std_ck),
+            ],
+        );
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].slot_name, "restore_lora");
+        assert_eq!(slots[0].kind, QwenImage2AdapterKind::StandardLora);
+        assert_eq!(slots[1].slot_name, "turbo_lora");
+        assert_eq!(slots[1].kind, QwenImage2AdapterKind::FunAccPdd);
+
+        // Turbo=true attaches BOTH Fun Acc PDD (with custom sigmas) AND standard LoRA.
+        let turbo_stack = load_qwen_image_2_adapter_stack(&slots, true).unwrap();
+        assert_eq!(
+            turbo_stack.pdd_plan().unwrap().sigmas,
+            vec![1.0, 0.85, 0.65, 0.35, 0.0]
+        );
+        assert!(turbo_stack.pdd_heads().is_some());
+        assert_eq!(turbo_stack.caller_loras.len(), 1);
+        assert_eq!(turbo_stack.compose_lora_set().len(), 2);
+
+        // Turbo=false skips Fun Acc PDD while keeping standard LoRA.
+        let base_stack = load_qwen_image_2_adapter_stack(&slots, false).unwrap();
+        assert!(base_stack.pdd_plan().is_none());
+        assert!(base_stack.pdd_heads().is_none());
+        assert_eq!(base_stack.caller_loras.len(), 1);
+
+        // Broken Fun Acc PDD slot (has proj_out.heads but missing pdd_config.json) fails loudly!
+        let broken_comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("qwenimage21.lora", "1", "FunAccPdd"),
+            config: Config::default(),
+            tensors: vec![TfTensor {
+                key: "proj_out.heads".into(),
+                dtype: TfDtype::BF16,
+                shape: vec![steps as u64, out_c as u64, d as u64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: h_off,
+                    length: h_len,
+                }),
+            }],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        };
+        let broken_hdr =
+            Header::new(vec![fun_obj], None, vec![broken_comp], Metadata::new()).unwrap();
+        let broken_ref = store.put_bytes(&broken_hdr.to_cbor().unwrap()).unwrap();
+        let broken_ck = Arc::new(store.checkpoint_by_digest(&broken_ref.sha256).unwrap());
+        let broken_slots =
+            extract_qwen_image_2_adapter_slots(&primary_ck, [("turbo_lora", &broken_ck)]);
+        assert_eq!(broken_slots.len(), 1);
+        assert_eq!(broken_slots[0].kind, QwenImage2AdapterKind::FunAccPdd);
+        assert!(load_qwen_image_2_adapter_stack(&broken_slots, true).is_err());
+    }
+}

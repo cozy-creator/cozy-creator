@@ -1,64 +1,75 @@
-//! This computer's machine, `local`: always recorded, never enabled. Anything that uses it starts
-//! its TensorD (`cozy machine serve`) when none runs, detached from Calcifer and from Calcifer's
-//! service, so a Calcifer restart never ends it. TensorD exits by itself after 15
-//! minutes idle; its executors give their memory back after 5. One start at a time here, and
-//! TensorD's lock on its root keeps one machine per root whoever starts it.
+//! This computer's machine, `local`: always recorded, never enabled. Anything that uses it boots
+//! an in-process [`engine::in_process::InProcessHost`] directly inside Calcifer (zero child
+//! `engine` process, zero loopback HTTP/TLS/SSE/Cozy-Cap serialization for local runs), while
+//! attaching to an already-running external `cozy machine serve` when one already holds the
+//! machine root (such as a rental pod's image machine). Its executors give their memory back
+//! after 5 minutes idle and the in-process machine stops after 15 minutes idle until used again.
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
-use platform::{
-    lock::{Kind as LockKind, LockFile},
-    paths::Home,
-    service::{ServiceSpec, Services},
-    watch::{Watcher, Writes},
-};
 use api::{
     config,
     error::{Error, Kind},
 };
+use platform::{
+    lock::{Kind as LockKind, LockFile},
+    paths::Home,
+    watch::{Watcher, Writes},
+};
+use engine::in_process::{InProcessHost, InProcessMachine, LocalBootOptions};
 use tracing::{info, warn};
-
-use api::machine::Booting;
 
 use crate::store::Endpoint;
 
-/// How long this computer's machine may take to serve once started (cl-977), and then how long it may stay on one step of its start
-/// (`booting.step`, cl-1066): a start that moves on keeps being waited for (runs never stuck, Paul 11-15). Past it, it isn't
-/// answering, and local takes no work until it serves or exits. TensorD's own waits on the way are bounded well below it: 70 s for its
-/// root's lock, 60 s for a fresh process to open its GPUs, 60 s per executor stuck in the kernel.
+/// How long an already-running external Engine holding this computer's machine root may take to
+/// publish its `api-ready.json` before `local` refuses it as not answering (cl-977).
 pub(crate) const START: Duration = Duration::from_secs(300);
-
-pub(crate) struct Local {
-    root: PathBuf,
-    home: Home,
-    services: Services,
-    pub(crate) starting: tokio::sync::Mutex<()>,
-    /// A start past `START` with no answer: its process, when, and the answer it waits for (cl-977).
-    silent: Arc<Mutex<Option<Silent>>>,
-}
-
-struct Silent {
-    pid: u32,
-    began: Instant,
-    before: Option<SystemTime>,
-    /// What was stuck when it was judged silent (`stuck_now`).
-    stuck: String,
-}
 
 /// How long the look at what's stuck may take: a read on a filesystem that stopped answering waits for good.
 const LOOK: Duration = Duration::from_secs(2);
 
+/// How `local` came up for Calcifer: either hosted directly in-process inside Calcifer, or
+/// attached to an already-running external `cozy machine serve` process (e.g. a rental pod image).
+pub(crate) enum StartedLocal {
+    InProcess {
+        endpoint: Endpoint,
+        machine: InProcessMachine,
+    },
+    External(Endpoint),
+}
+
+struct HostSlot {
+    generation: u64,
+    host: Arc<InProcessHost>,
+}
+
+pub(crate) struct Local {
+    root: PathBuf,
+    home: Home,
+    config: config::Config,
+    pub(crate) starting: tokio::sync::Mutex<()>,
+    next_generation: AtomicU64,
+    /// Live or shutting-down in-process Engine host. Remains populated until `host.shutdown()`
+    /// finishes releasing `agent.lock`, so `external_running()` never misclassifies our own
+    /// shutting-down host as an external `cozy machine serve`.
+    hosted: Mutex<Option<HostSlot>>,
+}
+
 impl Local {
-    pub(crate) fn new(home: &Home, user_home: &Path, config: &config::Config) -> Self {
+    pub(crate) fn new(home: &Home, _user_home: &Path, config: &config::Config) -> Self {
         Self {
             root: config.machine.root(home),
             home: home.clone(),
-            services: Services::new(home, user_home),
+            config: config.clone(),
             starting: tokio::sync::Mutex::new(()),
-            silent: Arc::default(),
+            next_generation: AtomicU64::new(1),
+            hosted: Mutex::default(),
         }
     }
 
@@ -66,44 +77,75 @@ impl Local {
         self.root.join("var/lib/cozy/machine/agent.lock")
     }
 
-    /// Where TensorD keeps the births of each vault view's processes (cl-1064).
+    /// Where Engine keeps the births of each vault view's processes (cl-1064).
     pub(crate) fn births(&self) -> PathBuf {
-        self.root.join("var/lib/cozy/tensord/private-executors")
+        self.root.join("var/lib/cozy/engine/private-executors")
     }
 
     fn ready(&self) -> PathBuf {
-        self.root.join("var/lib/cozy/tensord/api-ready.json")
+        self.root.join("var/lib/cozy/engine/api-ready.json")
     }
 
     fn start_log(&self) -> PathBuf {
         self.root.join("var/lib/cozy/machine/start.log")
     }
 
-    /// Whether a TensorD holds this computer's machine root now.
-    pub(crate) fn running(&self) -> bool {
-        held(&self.lock())
+    /// Returns the live in-process Engine host and its monotonic generation if one is running
+    /// inside Calcifer (not stopped). Does NOT clear `self.hosted` on a stopped host; cleanup
+    /// clears `self.hosted` only after `agent.lock` is released.
+    pub(crate) fn in_process(&self) -> Option<(u64, Arc<InProcessHost>)> {
+        let hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
+        hosted
+            .as_ref()
+            .filter(|slot| !slot.host.is_stopped())
+            .map(|slot| (slot.generation, slot.host.clone()))
     }
 
-    /// Where the running TensorD serves, as its `api-ready.json` says.
+    /// The generation of the currently tracked in-process host (live or shutting down), if any.
+    pub(crate) fn host_generation(&self) -> Option<u64> {
+        self.hosted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|slot| slot.generation)
+    }
+
+    /// Whether an external `cozy machine serve` process (not this Calcifer's live or shutting-down
+    /// in-process host) currently holds this computer's machine root.
+    pub(crate) fn external_running(&self) -> bool {
+        self.hosted.lock().unwrap_or_else(|e| e.into_inner()).is_none() && held(&self.lock())
+    }
+
+    /// Whether this computer's machine is currently running (either hosted live in-process inside
+    /// Calcifer or externally holding `agent.lock`).
+    pub(crate) fn running(&self) -> bool {
+        self.in_process().is_some() || self.external_running()
+    }
+
+    /// Where an externally running Engine serves, as its `api-ready.json` says.
     pub(crate) fn endpoint(&self) -> Result<Endpoint, Error> {
         crate::machines::endpoint_of(&self.ready())
     }
 
-    /// Where other computers reach the running TensorD, as its `api-ready.json` says: none on
-    /// loopback, or when none runs.
+    /// Where other computers reach this computer's machine: from the live in-process host's
+    /// optional remote listener when hosted in-process, else from an external Engine's
+    /// `api-ready.json`. None when purely local / loopback or stopped.
     pub(crate) fn reach(&self) -> Option<String> {
+        if let Some((_, host)) = self.in_process() {
+            return host.reach();
+        }
         #[derive(serde::Deserialize)]
         struct Ready {
             reach: Option<String>,
         }
         let ready: Ready = serde_json::from_slice(&std::fs::read(self.ready()).ok()?).ok()?;
-        ready.reach.filter(|_| self.running())
+        ready.reach.filter(|_| self.external_running())
     }
 
-    /// Where the running TensorD serves; none when none runs. One that holds the root and hasn't written where yet (another start's)
-    /// is waited for at most `START`, by its answer's file.
+    /// Where an already-running external Engine serves; none when none runs externally. One that
+    /// holds the root and hasn't written where yet is waited for at most `START`, by its answer's file.
     pub(crate) async fn serving(&self) -> Result<Option<Endpoint>, Error> {
-        if !self.running() {
+        if !self.external_running() {
             return Ok(None);
         }
         if let Ok(endpoint) = self.endpoint() {
@@ -123,34 +165,22 @@ impl Local {
         };
         match tokio::time::timeout(START, answered).await {
             Ok(endpoint) => Ok(endpoint),
-            Err(_) if !self.running() => Ok(None),
+            Err(_) if !self.external_running() => Ok(None),
             Err(_) => Err(not_answering(began, &self.stuck(None))),
         }
     }
 
-    /// Wakes `woke` as TensorD writes where it serves.
+    /// Wakes `woke` as an external Engine writes where it serves.
     fn watch(&self, woke: impl FnMut() + Send + 'static) -> Result<Watcher, Error> {
         let dir = self.ready().parent().expect("a file has a directory").to_owned();
         let failed = |e: String| Error::new(Kind::Internal, "watch_failed", format!("{}: {e}", dir.display()));
         // Before its first start the directory isn't there yet.
         std::fs::create_dir_all(&dir).map_err(|e| failed(e.to_string()))?;
-        Watcher::new("local-answer", &[(&dir, Writes::Named(&["api-ready.json"]))], woke).map_err(|e| failed(e.to_string()))
+        Watcher::new("local-answer", &[(&dir, Writes::Named(&["api-ready.json"]))], woke)
+            .map_err(|e| failed(e.to_string()))
     }
 
-    /// A start that hasn't answered past `START` (cl-977), judged now: still silent, its refusal; once it served or exited, none.
-    pub(crate) fn silent(&self) -> Option<Error> {
-        let mut silent = self.silent.lock().unwrap();
-        let started = silent.as_ref()?;
-        let answered = served_at(&self.ready()) > started.before && self.running();
-        let exited = platform::process::Birth::of(started.pid).map_or(true, |birth| birth.ended().unwrap_or(true));
-        if answered || exited {
-            *silent = None;
-            return None;
-        }
-        Some(not_answering(started.began, &started.stuck))
-    }
-
-    /// What is stuck now (`stuck_now`), for a start that isn't answering.
+    /// What is stuck now (`stuck_now`), for an external start that isn't answering.
     fn stuck(&self, pid: Option<u32>) -> String {
         stuck_now(self.root.clone(), self.start_log(), pid)
     }
@@ -162,219 +192,229 @@ impl Local {
         text.lines().any(|line| !line.split('#').next().unwrap_or_default().trim().is_empty())
     }
 
-    /// Starts TensorD from the installed `cozy` and waits until it serves: its `api-ready.json`
-    /// written after the start while it holds its root. A start that exits first is refused with
-    /// its log. One whose step hasn't moved for `START` is refused `machine_not_answering` (cl-977), told to `silent`; it is judged
-    /// again as it answers (`answered` gets where it serves) or at the next use. It is waited for and judged on a task of its own,
-    /// whether or not the caller still waits (cl-1066); one the caller left that serves goes to `answered` too. `key` reads its step.
-    pub(crate) async fn start(
+    /// Starts `local` in-process inside Calcifer via [`InProcessHost::boot_local`], or attaches
+    /// to an already-running external `cozy machine serve` (such as a rental pod's image machine).
+    /// Must be called while holding [`Self::starting`].
+    pub(crate) async fn start_or_attach(
         &self,
         key: PathBuf,
-        answered: impl FnOnce(Endpoint) + Send + 'static,
-        silent: impl FnOnce(Error) + Send + 'static,
-    ) -> Result<Endpoint, Error> {
+        make_hooks: impl FnOnce(u64) -> (Arc<dyn Fn(i32) + Send + Sync>, Arc<dyn Fn() + Send + Sync>),
+    ) -> Result<StartedLocal, Error> {
+        // Finish tearing down any previously idle-stopped host first so its `agent.lock` is
+        // cleanly released before checking `external_running()` or booting a new host.
+        let stale = {
+            let hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
+            hosted
+                .as_ref()
+                .filter(|slot| slot.host.is_stopped())
+                .map(|slot| slot.host.clone())
+        };
+        if let Some(host) = stale {
+            let stopping = host.clone();
+            let _ = tokio::task::spawn_blocking(move || stopping.shutdown()).await;
+            let mut hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
+            if hosted.as_ref().is_some_and(|slot| Arc::ptr_eq(&slot.host, &host)) {
+                *hosted = None;
+            }
+        }
+        if let Some((_, host)) = self.in_process() {
+            return Ok(StartedLocal::InProcess {
+                endpoint: endpoint_of_host(&host),
+                machine: host.machine(),
+            });
+        }
+        if let Some(endpoint) = self.serving().await? {
+            return Ok(StartedLocal::External(endpoint));
+        }
         let log = self.start_log();
         let failed = |why: String| start_failed(&log, why);
         // A pod's machine is its image's, a rental with a Hub and an idle clock. One this starts would
         // own its root as neither.
         if config::image_machine() {
-            return Err(failed("on a rental, its image starts the machine, and it isn't running now".into()));
+            return Err(failed(
+                "on a rental, its image starts the machine, and it isn't running now".into(),
+            ));
         }
-        let program = self.home.launcher().ok_or_else(|| {
-            failed(format!("there's no cozy installed in {}", self.home.root().display()))
-        })?;
-        let dir = log.parent().expect("a log has a directory");
-        std::fs::create_dir_all(dir).map_err(|e| failed(format!("{}: {e}", dir.display())))?;
-        let before = served_at(&self.ready());
-        let spec = ServiceSpec {
-            name: "tensord".into(),
-            program,
-            args: vec!["machine".into(), "serve".into()],
-            log: Some(log.clone()),
-        };
-        let mut child = self.services.detach(&spec).map_err(|e| failed(e.to_string()))?;
-        let pid = child.pid();
-        // A health event: Calcifer's own machine start, by its process alone.
-        info!(target: "cozy.service_health", pid, "starting this computer's machine");
-        let mut wait = Answer {
-            lock: self.lock(),
-            ready: self.ready(),
-            before,
-            exited: Default::default(),
-            woke: Arc::new(tokio::sync::Notify::new()),
-            _watch: None,
-        };
-        // Calcifer reaps it when it exits, idle or ended: a thread of its own, which Calcifer's exit never waits for, so the machine
-        // outlives Calcifer.
-        let (exited, woke) = (wait.exited.clone(), wait.woke.clone());
-        std::thread::Builder::new()
-            .name("reap-tensord".into())
-            .spawn(move || {
-                let status = child.wait().map_err(|e| e.to_string());
-                *exited.lock().unwrap() = Some(status);
-                woke.notify_one();
-            })
-            .map_err(|e| failed(e.to_string()))?;
-        let woke = wait.woke.clone();
-        wait._watch = Some(self.watch(move || woke.notify_one()).map_err(|e| failed(e.message))?);
+        let actor_public_key = crate::machines::signer(&key)?.verifying_key().to_bytes();
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let (on_restart, on_idle_stop) = make_hooks(generation);
         let began = Instant::now();
-        let (told, heard) = tokio::sync::oneshot::channel();
-        let (judged, root, ready, start_log) = (self.silent.clone(), self.root.clone(), self.ready(), log.clone());
-        tokio::spawn(async move {
-            // Slow is no hang (runs never stuck, Paul 11-15): it is waited for while its start moves on (`booting.step`, cl-1066), and
-            // judged silent once it has stayed on one step for `START`, or its step can't be read. Its process tree's CPU and I/O are no
-            // measure: its booting listener answers each look while a step sits in the kernel.
-            let mut due = began + START;
-            let mut last = None;
-            let served = loop {
-                match tokio::time::timeout_at(due.into(), wait.served()).await {
-                    Ok(served) => break Some(served),
-                    Err(_) => match booting(&ready, &key).await {
-                        Some(Booting { on_step_ms: Some(ms), .. }) if Duration::from_millis(ms) < START => {
-                            due = Instant::now() + START - Duration::from_millis(ms);
-                        }
-                        // An older machine says only how far it got: moved since the last look, it has another `START`.
-                        Some(Booting { on_step_ms: None, progress, .. }) if last.replace(progress).is_none_or(|was| was != progress) => {
-                            due = Instant::now() + START;
-                        }
-                        _ => break None,
-                    },
-                }
-            };
-            let result = match served {
-                Some(Ok(endpoint)) => {
-                    info!(ms = began.elapsed().as_millis() as u64, "this computer's machine serves");
-                    Ok(endpoint)
-                }
-                Some(Err(why)) => Err(start_failed(&start_log, why)),
-                None => {
-                    let stuck = stuck_now(root, start_log.clone(), Some(pid));
-                    let refusal = not_answering(began, &stuck);
-                    warn!("{}", refusal.message);
-                    *judged.lock().unwrap() = Some(Silent { pid, began, before, stuck });
-                    silent(refusal.clone());
-                    Err(refusal)
-                }
-            };
-            let late = result.as_ref().is_err_and(|refusal| refusal.code == "machine_not_answering");
-            match told.send(result) {
-                // Its caller left: where it serves is recorded all the same.
-                Err(Ok(endpoint)) => answered(endpoint),
-                _ if late => {
-                    // Its answer, or its exit, judged as each comes: no deadline now, and nothing read.
-                    if let Ok(endpoint) = wait.served().await {
-                        info!(s = began.elapsed().as_secs(), "this computer's machine serves, late");
-                        answered(endpoint);
-                    }
-                }
-                _ => {}
+        let host = InProcessHost::boot_local(LocalBootOptions {
+            home: self.home.clone(),
+            config: self.effective_config(),
+            actor_public_key,
+            enable_webrtc: true,
+            enable_remote_listener: true,
+            on_restart: Some(on_restart),
+            on_idle_stop: Some(on_idle_stop),
+        })
+        .await
+        .map_err(|e| failed(e.to_string()))?;
+        info!(
+            target: "cozy.service_health",
+            ms = began.elapsed().as_millis() as u64,
+            worker_id = %host.worker_id(),
+            generation,
+            "this computer's machine serves in-process"
+        );
+        let endpoint = endpoint_of_host(&host);
+        let machine = host.machine();
+        *self.hosted.lock().unwrap_or_else(|e| e.into_inner()) = Some(HostSlot { generation, host });
+        Ok(StartedLocal::InProcess { endpoint, machine })
+    }
+
+    /// Shuts down the tracked in-process host asynchronously on the blocking pool, while the
+    /// caller holds [`Self::starting`]. Keeps `self.hosted` populated until `host.shutdown()`
+    /// finishes releasing `agent.lock`.
+    ///
+    /// When `expected_generation` is `Some(gen)`, returns `false` without touching the host if a
+    /// different generation is currently hosted (preventing a stale idle/exit/restart event for
+    /// Host #1 from tearing down a newly booted Host #2).
+    pub(crate) async fn shutdown_locked(&self, expected_generation: Option<u64>) -> bool {
+        let host = {
+            let hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
+            match (hosted.as_ref(), expected_generation) {
+                (Some(slot), Some(expected)) if slot.generation == expected => Some(slot.host.clone()),
+                (Some(_), Some(_)) | (None, Some(_)) => return false,
+                (Some(slot), None) => Some(slot.host.clone()),
+                (None, None) => None,
             }
-        });
-        heard.await.unwrap_or_else(|_| Err(failed("its start was abandoned".into())))
+        };
+        if let Some(host) = host {
+            let stopping = host.clone();
+            let _ = tokio::task::spawn_blocking(move || stopping.shutdown()).await;
+            let mut hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
+            if hosted.as_ref().is_some_and(|slot| Arc::ptr_eq(&slot.host, &host)) {
+                *hosted = None;
+            }
+        }
+        true
+    }
+
+    /// Synchronous shutdown for Calcifer process teardown (`Machines::close`). Keeps
+    /// `self.hosted` populated until `host.shutdown()` releases `agent.lock`.
+    pub(crate) fn shutdown(&self) {
+        let host = {
+            let hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
+            hosted.as_ref().map(|slot| slot.host.clone())
+        };
+        if let Some(host) = host {
+            host.shutdown();
+            let mut hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
+            if hosted.as_ref().is_some_and(|slot| Arc::ptr_eq(&slot.host, &host)) {
+                *hosted = None;
+            }
+        }
+    }
+
+    /// Builds the config for an in-process boot, overlaying mutable machine settings
+    /// (`gpu_memory_limit`, `mode`) from `<home>/config.toml` when present while preserving
+    /// this `Local`'s root, store, and test settings.
+    fn effective_config(&self) -> config::Config {
+        let mut cfg = self.config.clone();
+        if let Ok(raw) = std::fs::read_to_string(self.home.config())
+            && let Ok(disk) = toml::from_str::<config::Config>(&raw)
+        {
+            cfg.machine.gpu_memory_limit = disk.machine.gpu_memory_limit;
+            cfg.machine.mode = disk.machine.mode;
+        }
+        cfg
+    }
+}
+
+fn endpoint_of_host(host: &InProcessHost) -> Endpoint {
+    Endpoint {
+        worker_id: host.worker_id().to_owned(),
+        address: host.machine().identity(),
+        pin: host.cert_pin(),
     }
 }
 
 /// `machine_start_failed`: why, and where its log is.
 fn start_failed(log: &Path, why: String) -> Error {
-    let message = format!("This computer's machine didn't start: {why}. Its log is at {}.", log.display());
+    let message = format!(
+        "This computer's machine didn't start: {why}. Its log is at {}.",
+        log.display()
+    );
     Error::new(Kind::Unavailable, "machine_start_failed", message).next("cozy doctor")
-}
-
-/// How far a start has got, as its booting listener answers (`booting`); none when it can't be read within `LOOK`. It answers where
-/// the last one served (`api-ready.json`): the same port and certificate, kept with the root.
-async fn booting(ready: &Path, key: &Path) -> Option<Booting> {
-    let endpoint = crate::machines::endpoint_of(ready).ok()?;
-    let link = crate::link::Link::new(&endpoint, crate::machines::signer(key).ok()?).ok()?;
-    tokio::time::timeout(LOOK, link.status()).await.ok()?.ok()?.booting
-}
-
-/// What a start waits on: TensorD's answer (`api-ready.json`, newer than `before`, while it holds its root) or its exit, each of
-/// which wakes `woke`.
-struct Answer {
-    lock: PathBuf,
-    ready: PathBuf,
-    before: Option<SystemTime>,
-    exited: Arc<Mutex<Option<Result<std::process::ExitStatus, String>>>>,
-    woke: Arc<tokio::sync::Notify>,
-    _watch: Option<Watcher>,
-}
-
-impl Answer {
-    async fn served(&mut self) -> Result<Endpoint, String> {
-        loop {
-            if served_at(&self.ready) > self.before && held(&self.lock) {
-                return crate::machines::endpoint_of(&self.ready).map_err(|e| e.message);
-            }
-            match self.exited.lock().unwrap().as_ref() {
-                // Another start holds the root: it serves soon, or lets go.
-                Some(Ok(status)) if status.success() && held(&self.lock) => {}
-                Some(Ok(status)) => return Err(format!("the machine exited ({status}) before it was ready")),
-                Some(Err(why)) => return Err(why.clone()),
-                None => {}
-            }
-            self.woke.notified().await;
-        }
-    }
 }
 
 /// `machine_not_answering`: how long since it started, what is stuck, and the next command.
 fn not_answering(began: Instant, stuck: &str) -> Error {
-    let message = format!("This computer's TensorD isn't answering: it still isn't ready {}s after it started{stuck}.", began.elapsed().as_secs());
+    let message = format!(
+        "This computer's Engine isn't answering: it still isn't ready {}s after it started{stuck}.",
+        began.elapsed().as_secs()
+    );
     Error::new(Kind::Unavailable, "machine_not_answering", message)
         .remedy("This computer takes no work until it's ready. Run it on another machine, or rent one.")
         .next("cozy machine logs local")
 }
 
-/// What is stuck: an earlier TensorD that can't exit (`stuck.json`), a process of this start's in the kernel, its log's last line.
+/// What is stuck: an earlier Engine that can't exit (`stuck.json`), a process of this start's in the kernel, its log's last line.
 /// Read on a thread of its own and waited for at most `LOOK`: the files may be on a filesystem that stopped answering.
 fn stuck_now(root: PathBuf, log: PathBuf, pid: Option<u32>) -> String {
     let (said, heard) = std::sync::mpsc::channel();
     let looking = std::thread::Builder::new().name("local-stuck".into()).spawn(move || {
-        let mut stuck = stuck_before(&root.join("var/lib/cozy/tensord/update/stuck.json"));
+        let mut stuck = stuck_before(&root.join("var/lib/cozy/engine/update/stuck.json"));
         for member in pid.map(platform::process::tree).unwrap_or_default() {
             let pid = member.birth().pid;
             if let Some(wchan) = platform::process::in_kernel(pid) {
-                let at = Some(&wchan).filter(|w| !w.is_empty()).map(|w| format!(" at {w}")).unwrap_or_default();
+                let at = Some(&wchan)
+                    .filter(|w| !w.is_empty())
+                    .map(|w| format!(" at {w}"))
+                    .unwrap_or_default();
                 stuck += &format!("; process {pid} is stuck in the kernel{at}");
             }
         }
-        if let Some(line) = std::fs::read_to_string(&log).ok().as_deref().and_then(platform::process::last_line) {
+        if let Some(line) = std::fs::read_to_string(&log)
+            .ok()
+            .as_deref()
+            .and_then(platform::process::last_line)
+        {
             stuck += &format!("; its log ends with: {line}");
         }
         let _ = said.send(stuck);
     });
     match looking {
-        Ok(_) => heard.recv_timeout(LOOK).unwrap_or_else(|_| format!("; its files didn't answer a read within {}s", LOOK.as_secs())),
+        Ok(_) => heard
+            .recv_timeout(LOOK)
+            .unwrap_or_else(|_| format!("; its files didn't answer a read within {}s", LOOK.as_secs())),
         Err(_) => String::new(),
     }
 }
 
-/// Whether a TensorD holds the machine root whose lock is at `lock`.
+/// Whether an engine holds the machine root whose lock is at `lock`.
 fn held(lock: &Path) -> bool {
     lock.exists() && matches!(LockFile::new(lock).try_lock(LockKind::Exclusive), Ok(None))
 }
 
-/// The TensorDs before this one that can't exit, as their stable parent recorded them (`tensord::machine::stuck`), each still there.
+/// The engines before this one that can't exit, as their stable parent recorded them (`engine::machine::stuck`), each still there.
 fn stuck_before(record: &Path) -> String {
     let Ok(raw) = std::fs::read(record) else { return String::new() };
     let Ok(all) = serde_json::from_slice::<Vec<serde_json::Value>>(&raw) else { return String::new() };
     let mut said = String::new();
     for stuck in all {
-        let Ok(birth) = serde_json::from_value::<platform::process::Birth>(stuck["birth"].clone()) else { continue };
+        let Ok(birth) = serde_json::from_value::<platform::process::Birth>(stuck["birth"].clone()) else {
+            continue;
+        };
         let same = platform::process::Birth::of(birth.pid).is_ok_and(|now| now == birth);
         if !same || (platform::process::threads(birth.pid).is_empty() && birth.ended().unwrap_or(true)) {
             continue;
         }
-        let thread = stuck["threads"].as_array().and_then(|threads| threads.iter().find(|t| t["state"] == "D"));
-        let at = thread.and_then(|t| t["wchan"].as_str()).filter(|w| !w.is_empty()).map(|w| format!(" at {w}")).unwrap_or_default();
-        said += &format!("; the previous TensorD (process {}) can't exit and is stuck in the kernel{at}", birth.pid);
+        let thread = stuck["threads"]
+            .as_array()
+            .and_then(|threads| threads.iter().find(|t| t["state"] == "D"));
+        let at = thread
+            .and_then(|t| t["wchan"].as_str())
+            .filter(|w| !w.is_empty())
+            .map(|w| format!(" at {w}"))
+            .unwrap_or_default();
+        said += &format!(
+            "; the previous Engine (process {}) can't exit and is stuck in the kernel{at}",
+            birth.pid
+        );
     }
     said
-}
-
-/// When the machine last wrote that it serves: its `api-ready.json`'s mtime.
-fn served_at(ready: &Path) -> Option<SystemTime> {
-    std::fs::metadata(ready).and_then(|m| m.modified()).ok()
 }
 
 impl Local {
@@ -383,8 +423,9 @@ impl Local {
         self.home.keys().join("authorized")
     }
 
-    /// Adds (`add`) or takes back `key` in `keys_file`: true when the file changed. TensorD reads
-    /// the file again at its next call.
+    /// Adds (`add`) or takes back `key` in `keys_file`: true when the file changed. An in-process
+    /// host updates its optional remote listener immediately; an external Engine reads the file
+    /// again at its next call.
     pub(crate) fn authorize(&self, key: &str, add: bool) -> Result<bool, Error> {
         valid_key(key)?;
         let file = self.keys_file();
@@ -414,7 +455,13 @@ impl Local {
         };
         let dir = file.parent().expect("a keys file has a directory");
         platform::durable::private_dir(dir).map_err(|e| keys_error(&file, std::io::Error::other(e)))?;
-        platform::durable::replace(&file, text.as_bytes(), 0o600).map_err(|e| keys_error(&file, std::io::Error::other(e)))?;
+        platform::durable::replace(&file, text.as_bytes(), 0o600)
+            .map_err(|e| keys_error(&file, std::io::Error::other(e)))?;
+        if let Some((_, host)) = self.in_process()
+            && let Err(e) = host.sync_remote_listener()
+        {
+            warn!("updating in-process local remote listener after authorization change: {e}");
+        }
         Ok(true)
     }
 
@@ -447,5 +494,165 @@ fn valid_key(key: &str) -> Result<(), Error> {
             format!("{key:?} isn't a valid computer key (32 bytes of unpadded base64url)."),
         )
         .next("on that computer: cozy machine show local (its `controller key`)")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Calcifer, machines::Machines, store::Sent};
+    use api::{ids::Digest, machine as v1};
+    use sha2::{Digest as _, Sha256};
+
+    #[tokio::test]
+    async fn calcifer_hosts_local_in_process_without_loopback_http_and_shuts_down_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let root = dir.path().join("machine-root");
+        let store_dir = dir.path().join("tensorfs-store");
+
+        let mut cfg = config::Config::default();
+        cfg.machine.root = Some(root.clone());
+        cfg.machine.store = Some(store_dir.clone());
+        cfg.machine.visible_devices = Some(String::new());
+
+        let calcifer = Calcifer::open(&home.calcifer()).unwrap();
+        let machines = Machines::start(calcifer.clone(), home.clone(), dir.path(), &cfg);
+
+        // Boot `local` directly inside Calcifer with zero child process and zero loopback HTTP.
+        machines.local_up().await.unwrap();
+        assert!(machines.local_runs());
+        assert!(machines.local.in_process().is_some());
+        assert!(!machines.local.external_running());
+        assert!(
+            !root.join("var/lib/cozy/engine/api-ready.json").exists(),
+            "in-process local machine must not start a loopback HTTP server or write api-ready.json"
+        );
+
+        let row = machines.store().machine("local").unwrap().unwrap();
+        let endpoint = row.endpoint.expect("in-process endpoint recorded");
+        assert_eq!(endpoint.worker_id, "local");
+        assert_eq!(endpoint.address, "in-process://local");
+
+        let link = calcifer.link("local").unwrap().expect("in-process link attached");
+        assert_eq!(link.worker(), "in-process://local");
+
+        // `status` directly in-process.
+        let frame = link.status().await.unwrap();
+        assert_eq!(frame.worker_id, "local");
+        assert_eq!(frame.phase, "ready");
+        assert!(frame.webrtc.is_some(), "str0m WebRTC player listener remains available");
+
+        // `machines.show("local")` observes the live in-process status.
+        let shown = machines.show("local").await.unwrap();
+        assert_eq!(shown.name, "local");
+        assert_eq!(shown.address.as_deref(), Some("in-process://local"));
+        assert_eq!(shown.status.as_ref().map(|s| s.phase.as_str()), Some("ready"));
+
+        // `runs` directly in-process.
+        let listed = link.runs(0, 10).await.unwrap();
+        assert!(listed.runs.is_empty());
+
+        // `put_objects` (via Link::write_many) + `held_many` directly in-process.
+        let payload = b"calcifer in-process local object";
+        let file = dir.path().join("input.bin");
+        std::fs::write(&file, payload).unwrap();
+        let digest_bytes: [u8; 32] = Sha256::digest(payload).into();
+        let digest = Digest::from_bytes(digest_bytes);
+        let landed = link
+            .write_many(vec![(digest, payload.len() as u64, file)])
+            .await
+            .unwrap();
+        assert_eq!(landed.len(), 1);
+        assert_eq!(v1::held_bytes(&landed[0]), payload.len() as u64);
+
+        let held = link.held_many(&[digest]).await.unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(v1::held_bytes(&held[0]), payload.len() as u64);
+
+        // `cancel` directly in-process.
+        let sent = Sent::for_test("run-in-process-cancel");
+        let canceled = link.cancel(&sent).await.unwrap();
+        assert_eq!(canceled.state, "canceled");
+
+        // Graceful shutdown clears link, stops the in-process host, and releases root/store locks.
+        machines.close();
+        calcifer.close();
+        assert!(machines.local.in_process().is_none());
+        assert!(!machines.local.running());
+        assert!(
+            calcifer.link("local").unwrap().is_none(),
+            "persisted in-process endpoint must never dial TCP after shutdown"
+        );
+
+        // A subsequent Calcifer + Machines on the exact same root immediately boots cleanly.
+        let calcifer2 = Calcifer::open(&home.calcifer()).unwrap();
+        let machines2 = Machines::start(calcifer2.clone(), home, dir.path(), &cfg);
+        assert!(
+            calcifer2.link("local").unwrap().is_none(),
+            "fresh Calcifer does not return a stale link before local_up"
+        );
+        machines2.local_up().await.unwrap();
+        let frame2 = calcifer2.link("local").unwrap().unwrap().status().await.unwrap();
+        assert_eq!(frame2.phase, "ready");
+        assert_eq!(frame2.boot_id, frame.boot_id);
+        machines2.close();
+        calcifer2.close();
+    }
+
+    #[tokio::test]
+    async fn stale_generation_stop_cannot_tear_down_newer_in_process_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let root = dir.path().join("machine-root");
+        let store_dir = dir.path().join("tensorfs-store");
+
+        let mut cfg = config::Config::default();
+        cfg.machine.root = Some(root.clone());
+        cfg.machine.store = Some(store_dir);
+        cfg.machine.visible_devices = Some(String::new());
+
+        let calcifer = Calcifer::open(&home.calcifer()).unwrap();
+        let machines = Machines::start(calcifer.clone(), home, dir.path(), &cfg);
+
+        // Boot Host #1.
+        machines.local_up().await.unwrap();
+        let gen1 = machines.local.host_generation().expect("host 1 generation");
+        assert!(machines.local_runs());
+
+        // Stop Host #1 cleanly with its matching generation, then boot Host #2.
+        assert!(machines.local_stopped_if(Some(gen1)).await);
+        assert!(!machines.local_runs());
+        assert!(calcifer.link("local").unwrap().is_none());
+
+        machines.local_up().await.unwrap();
+        let gen2 = machines.local.host_generation().expect("host 2 generation");
+        assert!(gen2 > gen1);
+        assert!(machines.local_runs());
+
+        // A lagging callback/watcher for Host #1 (or an external `None` watcher) MUST NOT
+        // stop or clear the newly booted Host #2.
+        assert!(!machines.local_stopped_if(Some(gen1)).await);
+        assert!(!machines.local_stopped_if(None).await);
+        assert!(machines.local_runs());
+        assert_eq!(machines.local.host_generation(), Some(gen2));
+        let frame = calcifer.link("local").unwrap().unwrap().status().await.unwrap();
+        assert_eq!(frame.phase, "ready");
+
+        // Stopping with Host #2's matching generation tears it down cleanly and releases agent.lock.
+        assert!(machines.local_stopped_if(Some(gen2)).await);
+        assert!(!machines.local_runs());
+        assert!(machines.local.host_generation().is_none());
+        assert!(calcifer.link("local").unwrap().is_none());
+        let lock_path = root.join("var/lib/cozy/machine/agent.lock");
+        assert!(
+            LockFile::new(&lock_path).try_lock(LockKind::Exclusive).unwrap().is_some(),
+            "agent.lock must be released once local_stopped_if finishes"
+        );
+
+        machines.close();
+        calcifer.close();
     }
 }

@@ -1,7 +1,7 @@
 //! What a model is, from its header: only a LoRA's factors or weights of its own, its family, and what it holds. A model's family is the
 //! label its owner gives it on the Hub, else what its header verifies as; a slot takes models of its default's family (Paul, 11-12). The
 //! Hub's catalog carries only the label, so headers are read here, for a box's choices and a model's details; the picker reads none.
-//! A header is small and never changes, so each is read once, and only what it says is kept, in `state.db`'s `headers`.
+//! A header is small and never changes, so each is read once and cached in memory for the process's lifetime.
 use std::{
     collections::{BTreeSet, HashMap},
     sync::{Mutex, OnceLock},
@@ -21,7 +21,7 @@ use api::{
 };
 use tensorfs::{
     Endpoint,
-    family::{self, Facts, parts::Reads},
+    family::{Facts, parts::Reads},
     format::{Header, ObjectRef},
 };
 
@@ -34,47 +34,23 @@ const READS: usize = 16;
 /// A header, by its Hub and sha256.
 type Key = (String, String);
 
-/// What's been read while TensorFS's families are these, and what of it isn't in `state.db` yet.
-struct Read {
-    facts: HashMap<Key, Facts>,
-    unkept: Vec<(Key, Facts)>,
-}
+/// What's been read for the process's lifetime.
+static READ: OnceLock<Mutex<HashMap<Key, Facts>>> = OnceLock::new();
 
-static READ: OnceLock<Mutex<Read>> = OnceLock::new();
-
-fn read_so_far(api: &Api) -> &'static Mutex<Read> {
-    READ.get_or_init(|| {
-        let facts = api.calcifer.store().header_facts(family::facts_digest()).unwrap_or_else(|why| {
-            tracing::warn!("{why}: model headers are read again");
-            HashMap::new()
-        });
-        Mutex::new(Read { facts, unkept: vec![] })
-    })
+fn read_so_far() -> &'static Mutex<HashMap<Key, Facts>> {
+    READ.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn key(hub: &Origin, header: &types::ObjectRef) -> Key {
     (hub.to_string(), header.sha256.clone())
 }
 
-fn kept(api: &Api, key: &Key) -> Option<Facts> {
-    read_so_far(api).lock().expect("read lock").facts.get(key).cloned()
+fn kept(key: &Key) -> Option<Facts> {
+    read_so_far().lock().expect("read lock").get(key).cloned()
 }
 
-fn keep(api: &Api, key: Key, facts: Facts) {
-    let mut read = read_so_far(api).lock().expect("read lock");
-    read.facts.insert(key.clone(), facts.clone());
-    read.unkept.push((key, facts));
-}
-
-/// What's been read since goes in `state.db`, in one transaction. Lost, it's read again.
-fn save(api: &Api) {
-    let unkept = std::mem::take(&mut read_so_far(api).lock().expect("read lock").unkept);
-    if unkept.is_empty() {
-        return;
-    }
-    if let Err(why) = api.calcifer.store().keep_header_facts(family::facts_digest(), &unkept) {
-        tracing::debug!("keeping what headers said: {why}");
-    }
+fn keep(key: Key, facts: Facts) {
+    read_so_far().lock().expect("read lock").insert(key, facts);
 }
 
 /// Its newest release's plainest lane, else, to its members, its newest checkpoint.
@@ -85,15 +61,15 @@ fn header_of(card: &types::ModelCard) -> Option<&types::ObjectRef> {
 }
 
 /// What `header` is. One that can't be read says nothing, and a later list asks again.
-async fn read(api: &Api, endpoint: &Endpoint, hub: &Origin, header: &types::ObjectRef) -> Option<Facts> {
+async fn read(endpoint: &Endpoint, hub: &Origin, header: &types::ObjectRef) -> Option<Facts> {
     let key = key(hub, header);
-    if let Some(facts) = kept(api, &key) {
+    if let Some(facts) = kept(&key) {
         return Some(facts);
     }
     let object = ObjectRef { sha256: header.sha256.clone(), length: header.length as u64 };
     let bytes = (endpoint.document(&object).await).inspect_err(|why| tracing::debug!("header {}: {}", header.sha256, why.detail)).ok()?;
     let facts = Facts::of(&Header::from_cbor(&bytes).ok()?)?;
-    keep(api, key, facts.clone());
+    keep(key, facts.clone());
     Some(facts)
 }
 
@@ -110,19 +86,17 @@ pub(super) fn family(label: Option<String>, weights: Option<&str>) -> (Option<St
 /// What one card's header says.
 pub(super) async fn of_card(api: &Api, hub: &Origin, card: &types::ModelCard) -> Option<Facts> {
     let header = header_of(card)?;
-    if let Some(facts) = kept(api, &key(hub, header)) {
+    if let Some(facts) = kept(&key(hub, header)) {
         return Some(facts);
     }
     let endpoint = distribution(&reader(api, hub).ok()?, hub).await.ok()?;
-    let facts = read(api, &endpoint, hub, header).await;
-    save(api);
-    facts
+    read(&endpoint, hub, header).await
 }
 
 /// Each row says what it is, from the card it was read from; and what each header said.
 pub(super) async fn said(api: &Api, hub: &Origin, cards: &[types::ModelCard], models: &mut [FoundModel]) -> Vec<Option<Facts>> {
     let headers: Vec<Option<types::ObjectRef>> = cards.iter().map(|card| header_of(card).cloned()).collect();
-    let unread = headers.iter().flatten().any(|header| kept(api, &key(hub, header)).is_none());
+    let unread = headers.iter().flatten().any(|header| kept(&key(hub, header)).is_none());
     let endpoint = match (unread, reader(api, hub)) {
         (true, Ok(client)) => distribution(&client, hub).await.ok(),
         _ => None,
@@ -131,14 +105,11 @@ pub(super) async fn said(api: &Api, hub: &Origin, cards: &[types::ModelCard], mo
     let reads = headers.into_iter().map(|header| async move {
         let header = header?;
         match endpoint {
-            Some(endpoint) => read(api, endpoint, hub, &header).await,
-            None => kept(api, &key(hub, &header)),
+            Some(endpoint) => read(endpoint, hub, &header).await,
+            None => kept(&key(hub, &header)),
         }
     });
     let facts: Vec<Option<Facts>> = stream::iter(reads).buffered(READS).collect().await;
-    if unread {
-        save(api);
-    }
     for (row, facts) in models.iter_mut().zip(&facts) {
         let weights = facts.as_ref().and_then(|facts| facts.family.as_deref());
         (row.family, row.family_from) = family(row.family.take(), weights);
@@ -182,7 +153,7 @@ fn keep_families(api: &Api) {
 }
 
 /// A declared default: its family label or header, and its real checkpoint kind.
-async fn named(api: &Api, client: &Client, endpoint: &Endpoint, hub: &Origin, default: &str) -> Option<DefaultModel> {
+async fn named(client: &Client, endpoint: &Endpoint, hub: &Origin, default: &str) -> Option<DefaultModel> {
     let reference = ModelRef::parse(default).ok()?;
     let model_id = match &reference {
         ModelRef::Hub { model, .. } | ModelRef::Checkpoint { model, .. } => model,
@@ -190,7 +161,7 @@ async fn named(api: &Api, client: &Client, endpoint: &Endpoint, hub: &Origin, de
     };
     let card = (client.get_model(&model_id.org, &model_id.name).await).inspect_err(|why| tracing::debug!("{default}: {why}")).ok()?;
     let facts = match reference_header(&card, &reference) {
-        Some(header) => read(api, endpoint, hub, header).await,
+        Some(header) => read(endpoint, hub, header).await,
         None => None,
     };
     Some(DefaultModel {
@@ -214,16 +185,16 @@ fn reference_header<'a>(card: &'a types::ModelCard, reference: &ModelRef) -> Opt
     }
 }
 
-/// The release a named one resolves to: the newest public one of its series after it, as TensorD resolves it
-/// (`api::release::newest_fix`).
-fn newest_fix<'a>(release: &'a str, card: &'a types::ModelCard) -> &'a str {
+/// The release a named one resolves to: the newest public one of its series after it, as Engine resolves it
+/// (`api::release::newest_fix`). What a quote reads of a slot's model too (`project::fit`), so it names what its machine holds.
+pub(crate) fn newest_fix<'a>(release: &'a str, card: &'a types::ModelCard) -> &'a str {
     let public = card.releases.iter().filter(|held| held.visibility == api::model_ref::ReleaseVisibility::Public).map(|held| held.version.as_str());
     api::release::newest_fix(release, public).unwrap_or(release)
 }
 
 /// What `reference` is, as the run that names it loads it: a named release as the newest fix it resolves to, an unnamed one as the
 /// newest, a checkpoint as itself. None: it isn't a Hub model, or its card or header can't be read now.
-async fn held(api: &Api, client: &Client, endpoint: Option<&Endpoint>, hub: &Origin, reference: &str) -> Option<(types::ModelCard, Facts)> {
+async fn held(client: &Client, endpoint: Option<&Endpoint>, hub: &Origin, reference: &str) -> Option<(types::ModelCard, Facts)> {
     let parsed = ModelRef::parse(reference).ok()?;
     let model = match &parsed {
         ModelRef::Hub { model, .. } | ModelRef::Checkpoint { model, .. } => model,
@@ -236,8 +207,8 @@ async fn held(api: &Api, client: &Client, endpoint: Option<&Endpoint>, hub: &Ori
     };
     let header = reference_header(&card, &parsed)?;
     let facts = match endpoint {
-        Some(endpoint) => read(api, endpoint, hub, header).await,
-        None => kept(api, &key(hub, header)),
+        Some(endpoint) => read(endpoint, hub, header).await,
+        None => kept(&key(hub, header)),
     }?;
     Some((card, facts))
 }
@@ -275,58 +246,53 @@ pub(crate) async fn check_choices(api: &Api, hub: &str, slots: &[(&str, &Slot)],
     let Ok(client) = reader(api, &origin) else { return Ok(()) };
     let endpoint = distribution(&client, &origin).await.ok();
     let (client, endpoint, hub) = (&client, endpoint.as_ref(), &origin);
-    let result = async {
-        for (slot, choice) in chosen {
-            let default = slot.default.as_deref().unwrap_or_default();
-            let Some((default_card, default_facts)) = held(api, client, endpoint, hub, default).await else { continue };
-            let named = &choice.slot;
-            let same_family = |want: &str, reference: &str, card: &types::ModelCard, facts: &Facts| match adapts(card, facts) {
-                Some(got) if !got.eq_ignore_ascii_case(want) => Err(Error::new(Kind::Validation, "model_choice_family", format!("{named} takes {want} LoRAs, but {reference} is for {got}."))),
-                _ => Ok(()),
-            };
-            if let Some(reference) = choice.reference.as_deref()
-                && let Some((card, facts)) = held(api, client, endpoint, hub, reference).await
-            {
-                match (default_facts.lora, facts.lora) {
-                    (false, true) => {
-                        return Err(Error::new(Kind::Validation, "model_choice_kind", format!("{named} takes a model, but {reference} is a LoRA. Add it as a LoRA instead."))
-                            .next(format!("cozy run … --lora {named}={reference}")));
-                    }
-                    (false, false) => {
-                        let labelled = |card: &types::ModelCard, facts: &Facts| family(card.model.family.clone(), facts.family.as_deref()).0;
-                        if let Some((want, got)) = labelled(&default_card, &default_facts).zip(labelled(&card, &facts)).filter(|(want, got)| !want.eq_ignore_ascii_case(got)) {
-                            return Err(Error::new(Kind::Validation, "model_choice_family", format!("{named} takes a {want} model, but {reference} is {got}.")));
-                        }
-                    }
-                    (true, false) => {
-                        return Err(Error::new(Kind::Validation, "model_choice_kind", format!("{named} takes a LoRA, but {reference} is a model.")));
-                    }
-                    (true, true) => {
-                        if let Some(want) = adapts(&default_card, &default_facts) {
-                            same_family(&want, reference, &card, &facts)?;
-                        }
-                        if let Some(why) = default_facts.parts.keeps_lacking(&facts.parts, reads(slot)) {
-                            return Err(Error::new(Kind::Validation, "model_choice_unloadable", format!("{named} can't load {reference}: {why}.")));
-                        }
+    for (slot, choice) in chosen {
+        let default = slot.default.as_deref().unwrap_or_default();
+        let Some((default_card, default_facts)) = held(client, endpoint, hub, default).await else { continue };
+        let named = &choice.slot;
+        let same_family = |want: &str, reference: &str, card: &types::ModelCard, facts: &Facts| match adapts(card, facts) {
+            Some(got) if !got.eq_ignore_ascii_case(want) => Err(Error::new(Kind::Validation, "model_choice_family", format!("{named} takes {want} LoRAs, but {reference} is for {got}."))),
+            _ => Ok(()),
+        };
+        if let Some(reference) = choice.reference.as_deref()
+            && let Some((card, facts)) = held(client, endpoint, hub, reference).await
+        {
+            match (default_facts.lora, facts.lora) {
+                (false, true) => {
+                    return Err(Error::new(Kind::Validation, "model_choice_kind", format!("{named} takes a model, but {reference} is a LoRA. Add it as a LoRA instead."))
+                        .next(format!("cozy run … --lora {named}={reference}")));
+                }
+                (false, false) => {
+                    let labelled = |card: &types::ModelCard, facts: &Facts| family(card.model.family.clone(), facts.family.as_deref()).0;
+                    if let Some((want, got)) = labelled(&default_card, &default_facts).zip(labelled(&card, &facts)).filter(|(want, got)| !want.eq_ignore_ascii_case(got)) {
+                        return Err(Error::new(Kind::Validation, "model_choice_family", format!("{named} takes a {want} model, but {reference} is {got}.")));
                     }
                 }
-            }
-            for adapter in &choice.adapters {
-                let Some((card, facts)) = held(api, client, endpoint, hub, &adapter.reference).await else { continue };
-                if !facts.lora {
-                    return Err(Error::new(Kind::Validation, "model_choice_kind", format!("{} is a model, not a LoRA for {named}. Choose it as the model instead.", adapter.reference))
-                        .next(format!("cozy run … --model {named}={}", adapter.reference)));
+                (true, false) => {
+                    return Err(Error::new(Kind::Validation, "model_choice_kind", format!("{named} takes a LoRA, but {reference} is a model.")));
                 }
-                if let Some(want) = adapts(&default_card, &default_facts) {
-                    same_family(&want, &adapter.reference, &card, &facts)?;
+                (true, true) => {
+                    if let Some(want) = adapts(&default_card, &default_facts) {
+                        same_family(&want, reference, &card, &facts)?;
+                    }
+                    if let Some(why) = default_facts.parts.keeps_lacking(&facts.parts, reads(slot)) {
+                        return Err(Error::new(Kind::Validation, "model_choice_unloadable", format!("{named} can't load {reference}: {why}.")));
+                    }
                 }
             }
         }
-        Ok::<(), Error>(())
+        for adapter in &choice.adapters {
+            let Some((card, facts)) = held(client, endpoint, hub, &adapter.reference).await else { continue };
+            if !facts.lora {
+                return Err(Error::new(Kind::Validation, "model_choice_kind", format!("{} is a model, not a LoRA for {named}. Choose it as the model instead.", adapter.reference))
+                    .next(format!("cozy run … --model {named}={}", adapter.reference)));
+            }
+            if let Some(want) = adapts(&default_card, &default_facts) {
+                same_family(&want, &adapter.reference, &card, &facts)?;
+            }
+        }
     }
-    .await;
-    save(api);
-    result
+    Ok(())
 }
 
 /// Each declared slot says the family and kind of its default checkpoint, as read so far: a list never waits on the Hub for them.
@@ -349,11 +315,10 @@ pub(crate) fn families(api: &std::sync::Arc<Api>, hub: &str, tools: &mut [Tool])
                 let Ok(endpoint) = distribution(&client, &origin).await else { return };
                 let (api, client, endpoint, origin) = (&api, &client, &endpoint, &origin);
                 let reads = unread.into_iter().map(|default| async move {
-                    let model = named(api, client, endpoint, origin, &default).await.unwrap_or_default();
+                    let model = named(client, endpoint, origin, &default).await.unwrap_or_default();
                     (default, model)
                 });
                 let reads: Vec<(String, DefaultModel)> = stream::iter(reads).buffered(READS).collect().await;
-                save(api);
                 let changed = {
                     let mut held = named_so_far(api).lock().expect("named lock");
                     let mut changed = false;

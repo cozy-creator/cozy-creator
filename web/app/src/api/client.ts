@@ -168,6 +168,8 @@ export interface Hooks {
 }
 
 const project = (id: string) => `/v1/projects/${encodeURIComponent(id)}`
+/** A file's thumbnail and preview path, one spelling for one file (Calcifer reads either): one URL, so one cache entry and one asking. */
+const fileOf = (sha256: string) => sha256.replace(/^sha256:/i, "").toLowerCase()
 const vaultOperation = (id: string, operation: string) => `/v1/projects/${encodeURIComponent(id)}/vault/operations/${operation}`
 const namedRun = (name: string) => `/v1/runs/${encodeURIComponent(name)}`
 export type ProjectRun = { project: string; run: string | number }
@@ -293,11 +295,10 @@ export class Client {
 
   /** The projects the tabs on `stream` show, which Calcifer holds open while it lasts, and whether one shows a machine's view: the stream
    *  hears runs only of these. One that ended is told again on the next. */
-  async show(stream: string, projects: string[], machines: boolean, gpus: boolean, signal: AbortSignal): Promise<ProjectShowReply | null> {
+  async show(stream: string, projects: string[], machines: boolean, gpus: boolean, signal: AbortSignal): Promise<ProjectShowReply> {
     const body = JSON.stringify({ projects, machines, gpus })
     const response = await this.send(`/v1/events/${encodeURIComponent(stream)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body }, { once: signal })
-    // Older services confirm completion without saying which Readers they could install.
-    return response.status === 204 ? null : response.json()
+    return response.json()
   }
 
   // Files
@@ -510,9 +511,15 @@ export class Client {
     return this.write("POST", `${project(id)}/unpin`, { name }, undefined, write)
   }
 
-  /** A new version of each of `names`, on these machines; none: Calcifer's to say (cl-894). A `pickup` goes with this one render of one box. */
-  render(id: string, names: string[], on: string[], key: string, also: Pick<Runs, "pickup" | "takes"> = {}, once?: AbortSignal): Promise<Asked> {
+  /** A new version of each of `names`, on these machines; none: Calcifer's to say (cl-894). A `pickup` goes with this one render of one box.
+   *  On `new[:sku]`, `agreed` is the price agreed to (`renderQuote`): Calcifer orders that one rental and renders there (cl-1066). */
+  render(id: string, names: string[], on: string[], key: string, also: Pick<Runs, "pickup" | "takes" | "agreed"> = {}, once?: AbortSignal): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, { once })
+  }
+
+  /** What a render of `names` on `new[:sku]` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
+  renderQuote(id: string, names: string[], on: string): Promise<RunQuote | null> {
+    return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on] })
   }
 
   /** The machines the project's runs and renders go to, each to whichever finishes first; none: any. */
@@ -637,12 +644,12 @@ export class Client {
    *  `strip` frames or a waveform (a sound's, or with `wave` a video's) that wide. */
   thumb(id: string, sha256: string, w?: number, strip?: number, wave?: boolean): string {
     const asked = [w ? `w=${w}` : "", strip ? `strip=${strip}` : "", wave ? "wave=true" : ""].filter(Boolean).join("&")
-    return `${project(id)}/thumbs/${encodeURIComponent(sha256)}?${asked}`
+    return `${project(id)}/thumbs/${fileOf(sha256)}?${asked}`
   }
 
-  /** A video's preview: a few seconds of it, small and silent. */
+  /** A short, silent video preview or a playable copy of an audio file. */
   preview(id: string, sha256: string): string {
-    return `${project(id)}/thumbs/${encodeURIComponent(sha256)}?preview=true`
+    return `${project(id)}/thumbs/${fileOf(sha256)}?preview=true`
   }
 
   file(id: string, file: string): string {

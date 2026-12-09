@@ -1,4 +1,4 @@
-"""Replay restricted capabilities through a real, owned TensorD; Calcifer must not widen them."""
+"""Replay restricted capabilities through a real, owned Engine; Calcifer must not widen them."""
 from __future__ import annotations
 
 import argparse
@@ -293,8 +293,10 @@ class Fixture:
                 end = time.monotonic() + 120
                 while child.poll() is None and time.monotonic() < end:
                     for line in log.read_bytes()[offset:].decode(errors="replace").splitlines():
-                        if "development device enrollment code" in line:
-                            code = json.loads(line)["code"]
+                        if "development device enrollment code" in line or "authkit: message (development log sender)" in line:
+                            found = str(json.loads(line).get("code") or "")
+                            if found:
+                                code = found
                     if code:
                         break
                     time.sleep(0.2)
@@ -403,7 +405,7 @@ class Fixture:
                   origin_checkpoint=self.args.a_checkpoints.split(",")[0], succeeds=True)
         # Replay the exact legacy format using a real anonymous answer's hardware and an
         # owner's real private-B answer. This is persisted v4 pollution, not a fake origin.
-        database = Path.home() / ".cozy/machine/var/lib/cozy/tensord/execution/executions.sqlite3"
+        database = Path.home() / ".cozy/machine/var/lib/cozy/engine/execution/executions.sqlite3"
         assert database.is_file(), "fresh local fixture journal is absent"
         with sqlite3.connect(database, timeout=30) as connection:
             rows = []

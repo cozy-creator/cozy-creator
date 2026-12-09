@@ -79,16 +79,17 @@ async fn list_tools(api: &Arc<Api>, asked: Asked) -> Result<Json<Tools>, Refusal
     let hub = runs::hub(api, asked.hub.as_deref().unwrap_or_default());
     let q = asked.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
     let mine = mine(api)?;
-    let local = match asked.project.as_deref() {
+    let (local, named) = match asked.project.as_deref() {
         Some(named) => {
             let root = project::named(api, named).map_err(Refusal)?;
             let scope = private_io::of_output(&project::landing(&root)).map_err(Refusal)?;
             private_io::context(scope, async {
-                let named = project::local_code_named(api, named)?;
-                Ok::<_, Refusal>(Box::pin(read_local(api, &hub, named)).await)
+                let local = project::local_code_named(api, named)?;
+                let tools = project::tools_named(api, named)?;
+                Ok::<_, Refusal>((Box::pin(read_local(api, &hub, local)).await, tools))
             }).await?
         }
-        None => vec![],
+        None => (vec![], BTreeSet::new()),
     };
     // A dev home's checkout's first-party packages are their source's, not the Hub's (xs-195), read once per state of it (cl-1126).
     let source = crate::source_tools::listed(api, &hub);
@@ -98,8 +99,9 @@ async fn list_tools(api: &Arc<Api>, asked: Asked) -> Result<Json<Tools>, Refusal
     let listed = catalog.iter().filter(|tool| !installed.contains(&tool.package) && !checkout::holds(&tool.package)).cloned();
     let mut tools: Vec<Tool> = std::iter::once(tool::edit()).chain(local).chain(source).chain(held).chain(listed).collect();
     tools.extend(on_your_list(api, &hub, &mine, &tools));
-    // Taken off is off at rest, and a search still finds it, as what a box of it asks for must.
-    tools.retain(|tool| q.map_or_else(|| !mine.without.contains(&tool.id), |q| says(tool, q)));
+    tools.extend(named_by_boxes(api, &hub, &named, &tools));
+    // Taken off is off at rest, but not for a project whose boxes name it; a search still finds it.
+    tools.retain(|tool| q.map_or_else(|| !mine.without.contains(&tool.id) || named.contains(&tool.id), |q| says(tool, q)));
     if let Some(q) = q {
         let listed: BTreeSet<String> = tools.iter().map(|tool| tool.package.clone()).collect();
         // A Hub that doesn't answer leaves the search with what's listed.
@@ -115,11 +117,6 @@ async fn list_tools(api: &Arc<Api>, asked: Asked) -> Result<Json<Tools>, Refusal
 /// Your changes to the list: yours, not a project's, kept in `state.db`.
 fn mine(api: &Api) -> Result<ToolList, Refusal> {
     Ok(api.calcifer.store().tool_list()?)
-}
-
-/// Whether a package kept on your list is a path, as an earlier cozy kept local code there: it's no Hub's, and not listed.
-fn is_local(package: &str) -> bool {
-    Path::new(package).is_absolute()
 }
 
 /// A package as the Hub's paths name it.
@@ -176,16 +173,28 @@ pub(crate) async fn browse(State(api): State<Arc<Api>>, query: Result<Query<Brow
     Ok(Json(Browsed { packages, older }))
 }
 
-/// The tools of each package you added that `listed` lacks, by its newest card kept here: nothing's installed by listing it, and the list
-/// never waits on the Hub. One with none kept is read behind the list (`read_newest`), and joins it once read.
+/// The tools of each package you added that `listed` lacks (`newest_tools`).
 fn on_your_list(api: &Arc<Api>, hub: &str, mine: &ToolList, listed: &[Tool]) -> Vec<Tool> {
+    let lacking = mine.packages.iter().filter(|package| !listed.iter().any(|tool| tool.package == shown(package)));
+    newest_tools(api, hub, lacking.cloned())
+}
+
+/// The packages of the tools a project's boxes name that `listed` lacks, each a box's tool once more (`newest_tools`): a box of a package
+/// the Hub doesn't list is drawn as its tool, with no search per box.
+fn named_by_boxes(api: &Arc<Api>, hub: &str, named: &BTreeSet<String>, listed: &[Tool]) -> Vec<Tool> {
+    let lacking = named.iter().filter(|id| !listed.iter().any(|tool| &tool.id == *id)).filter_map(|id| api::target::Published::parse(id).ok());
+    newest_tools(api, hub, lacking.map(|published| published.package).collect::<BTreeSet<_>>())
+}
+
+/// Each package's tools by its newest card kept here: nothing's installed by listing it, and the list never waits on the Hub. One with
+/// none kept is read behind the list (`read_newest`), and joins it once read (`tools.changed`).
+fn newest_tools(api: &Arc<Api>, hub: &str, packages: impl IntoIterator<Item = String>) -> Vec<Tool> {
     let root = api.machines.hubs.home().root();
-    let lacking = mine.packages.iter().filter(|package| !is_local(package) && !listed.iter().any(|tool| tool.package == shown(package)));
     let mut wanted = vec![];
-    for package in lacking {
-        match newest_by(cards::kept_releases(root, hub, package), |release| release) {
-            Some(release) => wanted.push((package.clone(), release)),
-            None => read_newest(api, hub, package),
+    for package in packages {
+        match newest_by(cards::kept_releases(root, hub, &package), |release| release) {
+            Some(release) => wanted.push((package, release)),
+            None => read_newest(api, hub, &package),
         }
     }
     kept_tools(api, hub, wanted)
@@ -304,11 +313,24 @@ fn reading(api: &Arc<Api>, hub: &str, scope: Option<private_io::Scope>, path: Pa
     }
     let (api, hub, began, held) = (api.clone(), hub.to_owned(), Instant::now(), key.clone());
     let task = tokio::spawn(private_io::context(scope.clone(), async move {
-        let _turn = LOCAL_READS.acquire().await;
-        match staged(&api, scope.as_ref(), &path) {
-            Ok(code) => Box::pin(local_code::read_source(&api, &code, &hub)).await,
-            Err(why) => Err(why),
-        }
+        // Its turn, then its project now or not at all: waiting for the project holding a turn would hold up every other project's
+        // reads behind one project's lock (cl-1025). Behind one, it waits its turn on the project holding none, then asks again.
+        let root = scope.as_ref().map(|scope| vault::logical(&scope.storage.view_root));
+        let (_turn, admitted) = loop {
+            let turn = LOCAL_READS.acquire().await;
+            let Some(root) = &root else { break (turn, None) };
+            match vault::try_admit_root(root)? {
+                Some(read) => break (turn, Some(read)),
+                None => {
+                    drop(turn);
+                    drop(vault::admit_root(root).await?);
+                }
+            }
+        };
+        // Held while its code is copied in, not while it's read: a lock waits for the copy alone.
+        let code = staged(&api, &path);
+        drop(admitted);
+        Box::pin(local_code::read_source(&api, &code?, &hub)).await
     }));
     let read = async move {
         let described = task.await.ok();
@@ -323,9 +345,8 @@ fn reading(api: &Arc<Api>, hub: &str, scope: Option<private_io::Scope>, path: Pa
     read
 }
 
-/// `path`'s code copied into its project, which holds still meanwhile: a lock under way refuses the read, and one asked waits.
-fn staged(api: &Api, scope: Option<&private_io::Scope>, path: &Path) -> Result<api::code::LocalCode, Error> {
-    let _admitted = scope.map(|scope| vault::try_admit_root(&vault::logical(&scope.storage.view_root))).transpose()?;
+/// `path`'s code copied into its project, which holds still meanwhile: its caller holds a read of the project.
+fn staged(api: &Api, path: &Path) -> Result<api::code::LocalCode, Error> {
     local_code::own(api, path)
 }
 
@@ -445,7 +466,7 @@ impl Listing {
                 crate::events::tools_changed();
             }
             if let Ok(mine) = api.calcifer.store().tool_list() {
-                for package in mine.packages.iter().filter(|package| !is_local(package) && !tools.iter().any(|tool| tool.package == shown(package))) {
+                for package in mine.packages.iter().filter(|package| !tools.iter().any(|tool| tool.package == shown(package))) {
                     read_newest(&api, &hub, package);
                 }
             }
@@ -550,10 +571,15 @@ pub(crate) async fn fields_of(api: &Arc<Api>, tool: &str, dir: &Path) -> Option<
     tool_of(api, tool, dir).await.ok().map(|held| held.fields)
 }
 
+/// `tool` as Calcifer declares it itself, with no package read: the Edit. None: its package declares it.
+pub(crate) fn declared_here(tool: &str) -> Option<Tool> {
+    (api::calcifer::node::plain(tool.trim()).trim_start_matches("_/") == tool::EDIT).then(tool::edit)
+}
+
 /// `tool` as `GET /v1/tools` lists it, read as a run of it on this computer would be, from its package's declarations: nothing of it runs.
 pub(crate) async fn tool_of(api: &Arc<Api>, tool: &str, dir: &Path) -> Result<Tool, Error> {
-    if api::calcifer::node::plain(tool.trim()).trim_start_matches("_/") == tool::EDIT {
-        return Ok(tool::edit());
+    if let Some(own) = declared_here(tool) {
+        return Ok(own);
     }
     let hub = api.machines.hubs.default_origin();
     let found = match target::describe(api, &hub, tool, None, Some(dir), &runs::default_on(api)).await {

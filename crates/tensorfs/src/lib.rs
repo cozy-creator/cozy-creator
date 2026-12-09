@@ -3,18 +3,22 @@
 #![deny(unreachable_pub)]
 
 // Unsafe code is denied by default and allowed only at the explicit native boundary modules.
-#![deny(unsafe_code)]
+#![deny(unsafe_code, clippy::undocumented_unsafe_blocks)]
 
 /// File descriptor headroom: how many a process may hold open, and what's left.
 pub(crate) mod descriptors;
+/// Derived weights (merged LoRAs) in the OS's temporary storage, under a cap (cl-1318).
+pub mod derived;
 pub mod err;
 pub mod failure;
 pub use failure::{Failure, Kind, Result};
 pub mod format;
+/// Bidirectional GGUF ↔ HuggingFace tensor-name maps (`import/gguf_names.json`).
+pub mod gguf_names;
 pub mod home;
-/// The read engine: byte ranges of files into host or device destinations (xs-055).
+/// The read engine: byte ranges of files into host destinations, with a pluggable
+/// [`io::FillDestination`] hook for device backends such as `tensorfs-cuda` (xs-055).
 pub mod io;
-pub mod kernels;
 /// A header's precision family, by the lane rule's table (spec §7).
 pub mod precision;
 pub mod sha256;

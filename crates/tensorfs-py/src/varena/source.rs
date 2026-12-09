@@ -1,5 +1,5 @@
 //! TensorFS as varena's Source: a Region's bytes from its host page, else its derived page on disk
-//! (a derive made it in an earlier process: `Store::derived`), else each stored object range from
+//! (a derive made it in an earlier process: `tensorfs::derived`), else each stored object range from
 //! where it already is (another set's resident Region on this GPU, that set's kept page, or its
 //! own bytes the tier read ahead), else the store (fetched if a caller is waiting), then its
 //! derive on the thread that called `use`. A worker running ahead of demand never sees Python:
@@ -14,6 +14,7 @@ use std::time::Instant;
 use pyo3::{exceptions::PyRuntimeError, ffi, prelude::*};
 use tensorfs::io::source::{IoTally, Item, ItemSource, Mode, Placement, Source as Store};
 use tensorfs::io::{self, Dst, ObjectRange, ReadControl, ReadOpts, Src};
+use tensorfs_cuda::{cuda, source as cuda_source};
 
 use super::pages::{self, Held, Page, Persisting, PyPages, Row, Tier, WINDOW};
 use super::{Consumers, PyUse};
@@ -38,6 +39,8 @@ pub(super) fn take_failure(py: Python<'_>) -> Option<PyErr> {
 
 struct Stored {
     items: Vec<Item>,
+    /// Each part's offset in the Region, by `component/key#role` (`#value`: plain data).
+    places: BTreeMap<String, usize>,
     /// Chunks on this machine only: all a worker may touch.
     local: Arc<Store>,
     /// Fetches what it lacks, for a caller who is waiting.
@@ -56,7 +59,7 @@ impl OnDisk {
     /// Its bytes into `dst`, which holds the whole page.
     pub(super) fn read(&self, dst: Dst, threads: usize) -> Result<tensorfs::io::ReadStats, tensorfs::io::source::Error> {
         // SAFETY: the caller's destination is exclusive and holds the page; the items tile it.
-        unsafe { self.source.read_items(&self.items, 0, dst, threads, Mode::Cache, &IoTally::default()) }
+        unsafe { cuda_source::read_items(&self.source, &self.items, 0, dst, threads, Mode::Cache, &IoTally::default()) }
     }
 }
 
@@ -97,18 +100,18 @@ fn storage(error: tensorfs::io::source::Error) -> (varena::Error, Option<Failed>
     if read.source.kind() == std::io::ErrorKind::Interrupted {
         return (varena::Error::Busy, None);
     }
-    if let Some(cuda) = read.source.get_ref().and_then(|e| e.downcast_ref::<io::cuda::Error>()) {
+    if let Some(cuda) = read.source.get_ref().and_then(|e| e.downcast_ref::<cuda::Error>()) {
         return (device(cuda.clone()), None);
     }
     let failure = tensorfs::Failure::from(read.source);
     (varena::Error::Callback(failure.to_string()), Some(Failed::Storage(failure)))
 }
 
-fn device(error: io::cuda::Error) -> varena::Error {
+fn device(error: cuda::Error) -> varena::Error {
     match error {
-        io::cuda::Error::Allocation(error) => error,
-        io::cuda::Error::Cuda { op, code, .. } => varena::Error::Cuda { operation: op, code },
-        io::cuda::Error::CudaUnavailable(detail) => varena::Error::Unsupported(detail),
+        cuda::Error::Allocation(error) => error,
+        cuda::Error::Cuda { op, code, .. } => varena::Error::Cuda { operation: op, code },
+        cuda::Error::CudaUnavailable(detail) => varena::Error::Unsupported(detail),
     }
 }
 
@@ -121,7 +124,7 @@ pub(super) fn decline(fill: varena::Fill) {
 
 /// A failed read: only a drain proves its writers done, and nothing unproven is released.
 pub(super) fn abort(fill: varena::Fill, error: varena::Error) -> varena::Error {
-    if let Err(drain) = io::drain(fill.device()) {
+    if let Err(drain) = tensorfs_cuda::drain(fill.device()) {
         let detail = format!("fill completion is unproven: {drain}");
         fill.target().poison(detail.clone());
         std::mem::forget(fill);
@@ -170,21 +173,23 @@ impl Inner {
         self.page.as_deref()
     }
 
-    /// Its slot's page `page` on disk, or with none the one used last, under whatever overlay.
+    /// Its slot's page `page` on disk, or with none the one used last, under whatever overlay
+    /// (`tensorfs::derived`, the OS's temporary storage).
     fn derived_page(&self, page: Option<&str>) -> Option<OnDisk> {
-        let (slot, stored) = (self.slot.as_ref()?, self.stored.as_ref()?);
-        let found = stored.checkpoint.derived(slot, page, true);
-        let (derived, source) = found.inspect_err(|error| tracing::warn!("a derived page could not be looked up: {error}")).ok()??;
-        if derived.object.length != self.bytes as u64 {
+        let slot = self.slot.as_ref().filter(|_| self.stored.is_some())?;
+        let found = tensorfs::derived::find(slot, page);
+        let found = found.inspect_err(|error| tracing::warn!("a derived page could not be looked up: {error}")).ok()??;
+        if found.len != self.bytes as u64 {
             return None;
         }
+        let object = tensorfs::format::ObjectRef { sha256: found.page.clone(), length: found.len };
         let items = vec![Item {
             offset: 0,
-            len: derived.object.length,
-            source: ItemSource::Object(ObjectRange { off: 0, len: derived.object.length, obj: derived.object }),
+            len: found.len,
+            source: ItemSource::Object(ObjectRange { off: 0, len: found.len, obj: object.clone() }),
             part_end: true,
         }];
-        Some(OnDisk { page: derived.page, items, source })
+        Some(OnDisk { page: found.page, items, source: Store::files(vec![(object, found.file)], true, 0) })
     }
 
     /// The page its slot's block was derived as last, under whatever overlay: what a read ahead
@@ -228,7 +233,7 @@ impl Inner {
         let stored = self.stored.as_ref().ok_or("a page with no stored bytes")?;
         let dst = Dst::Host { ptr: page, len: self.bytes };
         // SAFETY: the tier's unshared page holds `bytes` bytes, which the items tile.
-        unsafe { stored.local.read_items(&stored.items, 0, dst, threads, Mode::Cache, &IoTally::default()) }
+        unsafe { cuda_source::read_items(&stored.local, &stored.items, 0, dst, threads, Mode::Cache, &IoTally::default()) }
             .map(drop).map_err(|error| error.to_string())
     }
 
@@ -250,7 +255,7 @@ impl Inner {
         let dst = Dst::Device { device: fill.device(), ptr: fill.ptr(), len: fill.len(), stream: 0 };
         let placements = [Placement { items: &disk.items, origin: 0, dst }];
         // SAFETY: the Fill is exclusive; `abort` drains before a failed fill's pages are released.
-        let read = unsafe { disk.source.read_placements_cancelable(&placements, READERS, Mode::Cache, &IoTally::default(), &control) };
+        let read = unsafe { cuda_source::read_placements_cancelable(&disk.source, &placements, READERS, Mode::Cache, &IoTally::default(), &control) };
         *self.reading.lock().unwrap_or_else(|e| e.into_inner()) = None;
         read?;
         self.row(self.bytes as u64, "derived", ahead, began);
@@ -287,7 +292,7 @@ impl Inner {
             dst: Dst::Device { device: fill.device(), ptr: fill.ptr() + at as u64, len, stream: 0 },
         }).collect();
         // SAFETY: the Fill is exclusive, and the caller holds the page through this read.
-        unsafe { io::read(&copies, &ReadOpts::default()) }.map(drop)
+        unsafe { tensorfs_cuda::read(&copies, &ReadOpts::default()) }.map(drop)
     }
 
     /// Its stored bytes, each item from where it already is: another set's resident Region on this
@@ -372,14 +377,14 @@ impl Inner {
                 let began = Instant::now();
                 // SAFETY: the Fill is exclusive and the copies disjoint; each source is a pinned
                 // Region or a kept page that `sources` holds until the read proves them done.
-                unsafe { io::read(copies, &ReadOpts::default()) }?;
+                unsafe { tensorfs_cuda::read(copies, &ReadOpts::default()) }?;
                 if bytes != 0 {
                     self.row(bytes, origin, ahead, began);
                 }
             }
             Ok(())
         })();
-        if copied.is_err() && io::drain(device).is_err() {
+        if copied.is_err() && tensorfs_cuda::drain(device).is_err() {
             std::mem::forget(sources); // Unproven: their pins and pages stay with the poisoned fill.
             return copied.map_err(Into::into);
         }
@@ -405,12 +410,61 @@ impl Inner {
         // keeps them, so a refill never asks the network (cl-1081). Only a first read may fetch.
         let source = if ahead || refilled { &stored.local } else { &stored.fetching };
         // SAFETY: the Fill is exclusive; `abort` drains before a failed fill's pages are released.
-        let read = unsafe { source.read_placements_cancelable(&placements, READERS, mode, &IoTally::default(), &control) };
+        let read = unsafe { cuda_source::read_placements_cancelable(source, &placements, READERS, mode, &IoTally::default(), &control) };
         *self.reading.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let stats = read?;
         self.row(stats.bytes, "store", ahead, began);
         self.tier.read_source(&self.set, self.block, &stats);
         Ok(())
+    }
+
+    /// A page the tier keeps for this refill of its stored bytes (`Tier::keeping`), when each byte
+    /// comes from the store: it is read again, so it reads into RAM once. A first fill reads onto
+    /// the card alone (`read`), at the store's rate: nothing says it is read again.
+    fn refill_page<'a>(self: &'a Arc<Self>, stored: &Stored, fill: &varena::Fill) -> Option<(&'a str, Page)> {
+        let key = self.page.as_deref()?;
+        if !fill.target().refilled() || fill.len() != self.bytes || !self.stored_bytes() {
+            return None;
+        }
+        if self.tier.holders(self, &stored.items).iter().any(|held| !held.is_empty()) {
+            return None;
+        }
+        Some((key, self.tier.keeping(key, &self.set, self.bytes)?))
+    }
+
+    /// Its stored bytes into `page`, kept as `key`'s, then onto the card from it, one DMA: the next
+    /// refill reads no store. A failed read leaves the page a spare.
+    fn read_kept(&self, stored: &Stored, fill: &varena::Fill, key: &str, page: Page, ahead: bool) -> Result<(), tensorfs::io::source::Error> {
+        let began = Instant::now();
+        let control = Arc::new(ReadControl::default());
+        *self.reading.lock().unwrap_or_else(|e| e.into_inner()) = Some(control.clone());
+        let placements = [Placement { items: &stored.items, origin: 0, dst: Dst::Host { ptr: page.ptr(), len: self.bytes } }];
+        // SAFETY: the tier's unshared page holds `bytes` bytes, which the items tile; padding is zeroed.
+        // A refill reads this disk (`read`'s rule).
+        let read = unsafe { cuda_source::read_placements_cancelable(&stored.local, &placements, READERS, Mode::Buffered, &IoTally::default(), &control) };
+        *self.reading.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let stats = match read {
+            Ok(stats) => stats,
+            Err(error) => {
+                self.tier.spare(page); // Never unregistered on a fill's thread.
+                return Err(error);
+            }
+        };
+        let page = self.tier.keep_read(key, &self.set, page);
+        self.from_page(fill, &page)?;
+        self.row(stats.bytes, "store", ahead, began);
+        self.tier.read_source(&self.set, self.block, &stats);
+        Ok(())
+    }
+
+    /// A refill through its kept page (`read_kept`), published.
+    fn fill_kept(&self, stored: &Stored, fill: varena::Fill, key: &str, page: Page, consumer: Option<u64>) -> varena::Result<Option<varena::Pin>> {
+        let ahead = consumer.is_none();
+        if let Err(error) = self.read_kept(stored, &fill, key, page, ahead) {
+            let (error, failed) = storage(error);
+            return Err(self.failed(fill, error, failed, ahead));
+        }
+        publish(fill, consumer)
     }
 
     /// Where `other`'s stored bytes are now: its Region on this GPU, pinned while ready (no use of
@@ -489,10 +543,9 @@ impl Inner {
                 if changed || self.stored.is_none() {
                     if let Some(key) = &self.page {
                         let kept = self.keep(key, py, &view, spare.take())?;
-                        if let (Some(_), Some(slot), Some(stored), true) = (kept, &self.slot, &self.stored, changed) {
+                        if let (Some(_), Some(slot), Some(_), true) = (kept, &self.slot, &self.stored, changed) {
                             self.tier.persist(Persisting {
-                                checkpoint: stored.checkpoint.clone(), slot: slot.clone(), key: key.clone(),
-                                set: self.set.clone(), len: self.bytes, source: this.clone(),
+                                slot: slot.clone(), key: key.clone(), set: self.set.clone(), len: self.bytes, source: this.clone(),
                             });
                         }
                     }
@@ -599,12 +652,17 @@ impl varena::Source for PageSource {
                 Err(error) => {
                     let (error, failed) = storage(error);
                     // A page gone from disk, or unreadable, is made again: never a failed request.
-                    if ahead || !matches!(error, varena::Error::Callback(_)) || io::drain(fill.device()).is_err() {
+                    if ahead || !matches!(error, varena::Error::Callback(_)) || tensorfs_cuda::drain(fill.device()).is_err() {
                         return Err(this.failed(fill, error, failed, ahead));
                     }
                     tracing::warn!("a derived page is made again: {error}");
                     *this.disk.lock().unwrap_or_else(|e| e.into_inner()) = Disk::Absent;
                 }
+            }
+        }
+        if let (None, Some(stored)) = (derive, &this.stored) {
+            if let Some((key, page)) = this.refill_page(stored, &fill) {
+                return this.fill_kept(stored, fill, key, page, consumer);
             }
         }
         // A derive's stored bytes the tier read ahead (`Tier::read_ahead`), else the store's.
@@ -681,7 +739,16 @@ pub(super) fn fill_together(batch: &[(Arc<varena::Region>, Arc<Inner>)], consume
                     continue;
                 }
             };
-            let Some((store, mode)) = inner.together(&fill) else {
+            let together = inner.together(&fill);
+            // A refill the tier keeps reads alone, through its page.
+            if let (Some(_), Some(stored)) = (&together, &inner.stored) {
+                if let Some((key, page)) = inner.refill_page(stored, &fill) {
+                    let kept = inner.fill_kept(stored, fill, key, page, Some(consumer));
+                    out[index] = Some(kept.and_then(|pin| pin.ok_or(varena::Error::Invalid("a published fill returned no pin"))));
+                    continue;
+                }
+            }
+            let Some((store, mode)) = together else {
                 let alone = <PageSource as varena::Source>::fill(&PageSource(Arc::clone(inner)), fill, Some(consumer));
                 out[index] = Some(alone.and_then(|pin| pin.ok_or(varena::Error::Invalid("a Source returned no pin to its consumer"))));
                 continue;
@@ -738,7 +805,7 @@ fn read_together(store: &Store, mode: Mode, fills: Vec<(usize, Arc<Inner>, varen
     }).collect();
     // SAFETY: each Fill is exclusive and the Regions disjoint; a failed read drains (`abort`)
     // before any Fill's pages are released.
-    let read = unsafe { store.read_placements_cancelable(&placements, READERS, mode, &IoTally::default(), &control) };
+    let read = unsafe { cuda_source::read_placements_cancelable(store, &placements, READERS, mode, &IoTally::default(), &control) };
     drop(placements);
     for (_, inner, _) in &fills {
         *inner.reading.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -862,9 +929,10 @@ impl PySource {
         let stored = match checkpoint {
             Some(checkpoint) if !parts.is_empty() => {
                 let core = checkpoint.core(py)?;
+                let places = parts.iter().map(|(name, offset, _)| (name.clone(), *offset)).collect();
                 let items = items_of(&core, parts, bytes)?;
                 let (local, fetching) = pages.tier.stores(&core);
-                Some(Stored { items, local, fetching, checkpoint: core })
+                Some(Stored { items, places, local, fetching, checkpoint: core })
             }
             _ => None,
         };
@@ -901,6 +969,83 @@ impl PySource {
         // SAFETY: as above.
         py.detach(|| unsafe { stored.fetching.read_items(&stored.items, 0, dst, READERS, Mode::Buffered, &IoTally::default()) })
             .map(drop).map_err(|error| PyRuntimeError::new_err(error.to_string()))
+    }
+
+    /// Rows of the tensors it places, as `Checkpoint.read_rows` reads them (tfs-303): by DMA from
+    /// its kept page where that page holds its stored bytes (a CUDA out on the tier's device),
+    /// else from the store. Its page is never made here (`Pages.read_ahead` keeps one). Returns
+    /// the bytes served from its page and from the store.
+    #[pyo3(signature = (reads, *, stream = None))]
+    fn read_rows(&self, py: Python<'_>, reads: &Bound<'_, PyAny>, stream: Option<usize>) -> PyResult<(u64, u64)> {
+        let this = &self.inner;
+        let stored = this.stored.as_ref().ok_or_else(|| PyRuntimeError::new_err("a Source with no stored bytes"))?;
+        let parsed = crate::rows::Reads::parse(py, stored.checkpoint.header(), reads, stream)?;
+        let mut at = Vec::with_capacity(parsed.wants.len());
+        for want in &parsed.wants {
+            let role = if want.role.is_empty() { "value" } else { want.role.as_str() };
+            let name = format!("{}/{}#{role}", want.component, want.key);
+            let place = stored.places.get(&name).ok_or_else(|| PyRuntimeError::new_err(format!("this Source does not place {name}")))?;
+            at.push(*place as u64 + want.offset);
+        }
+        let page = py.detach(|| {
+            let key = this.page.as_ref().filter(|_| this.stored_bytes())?;
+            this.tier.take(key, &this.set, this.bytes, false)
+        });
+        let (mut copies, mut windows, mut moved) = (Vec::new(), Vec::new(), (0u64, 0u64));
+        for (want, &at) in parsed.wants.iter().zip(&at) {
+            let len = want.dst.len();
+            let here = match want.dst {
+                Dst::Host { .. } => true,
+                Dst::Device { device, .. } => device == this.tier.device(),
+            };
+            match page.as_ref().filter(|_| here) {
+                Some(page) => {
+                    // No copy spans two of the page's registered windows: CUDA refuses it.
+                    let mut done = 0;
+                    while done < len {
+                        let offset = at as usize + done;
+                        let n = (WINDOW - offset % WINDOW).min(len - done);
+                        // SAFETY: `offset..offset + n` lies inside the page, which is held through the read.
+                        let src = Src::Host(unsafe { page.ptr().add(offset) });
+                        copies.push(io::Copy { src, dst: part(want.dst, done, n) });
+                        done += n;
+                    }
+                    moved.0 += len as u64;
+                }
+                None => {
+                    windows.push((window(&stored.items, at, len as u64), at, want.dst));
+                    moved.1 += len as u64;
+                }
+            }
+        }
+        let read = py.detach(|| -> Result<(), String> {
+            if !copies.is_empty() {
+                // SAFETY: each out is exclusive and held exported by `parsed`; the page is held.
+                unsafe { tensorfs_cuda::read(&copies, &ReadOpts::default()) }.map_err(|error| error.to_string())?;
+            }
+            if !windows.is_empty() {
+                let placements: Vec<Placement> = (windows.iter())
+                    .map(|(items, origin, dst)| Placement { items, origin: *origin, dst: *dst })
+                    .collect();
+                // SAFETY: as above; each window's items lie inside its out.
+                unsafe { cuda_source::read_placements(&stored.fetching, &placements, READERS, Mode::Buffered, &IoTally::default(), None) }
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        });
+        drop(copies);
+        py.detach(|| drop(page)); // Its last holder unregisters it, which waits on the device.
+        let finished = parsed.finish(py, read.is_ok());
+        read.map_err(PyRuntimeError::new_err)?;
+        finished.map(|()| moved)
+    }
+}
+
+/// `len` bytes of `dst` from `at`.
+fn part(dst: Dst, at: usize, len: usize) -> Dst {
+    match dst {
+        Dst::Host { ptr, .. } => Dst::Host { ptr: ptr.wrapping_add(at), len },
+        Dst::Device { device, ptr, stream, .. } => Dst::Device { device, ptr: ptr + at as u64, len, stream },
     }
 }
 

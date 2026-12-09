@@ -16,7 +16,7 @@
 # catalog, package publish, install and run, new weights uploaded by the machine (the workload writer, as pods
 # upload), publish, download, delete. A client older than --cozy-min that names its version (`cozy/<version>`, from
 # 0.23.0) must instead be refused at every step with the typed client_too_old naming `cozy update`. Any 5xx fails.
-# --candidates takes e2e/candidates' $CANDIDATES: its --tensord file (or version) or its --release's Linux archive is the
+# --candidates takes e2e/candidates' $CANDIDATES: its --engine file (or version) or its --release's Linux archive is the
 # client, with its --runtime and --tensorfs. --command runs a focused suite instead of the cells: `FILE OUT COZY RUNTIME
 # TENSORFS ARGS...`, signed in, as the Hub's admin with --admin. --software RUNTIME,TENSORFS[,COZY] pins the Hub's software (what
 # `cozy machine update <machine>` naming nothing moves a machine to, and the cozy that updates itself for a package, cl-978). A
@@ -37,7 +37,7 @@ while [ $# -gt 0 ]; do
       for ((i = 0; i + 1 < ${#cand[@]}; i += 2)); do
         v=${cand[i + 1]}
         case ${cand[i]} in
-          --tensord) if [ -f "$v" ]; then BIN=$(realpath "$v"); else CLIENT=${v#v}; fi;;
+          --engine) if [ -f "$v" ]; then BIN=$(realpath "$v"); else CLIENT=${v#v}; fi;;
           --runtime) RT=$v; if [ -f "$RT" ]; then RT=$(realpath "$RT"); fi;;
           --tensorfs) TF=$v; if [ -f "$TF" ]; then TF=$(realpath "$TF"); fi;;
           --release) RELEASE=$(realpath "$v") || exit 2;;
@@ -78,7 +78,7 @@ expect() { printf '%s\t%s\t%s\n' "$1" "$2" "$(tr '\n\t' '  ' <<< "$3" | cut -c1-
 die() { expect "skew $1" FAIL "$2"; verdict; }
 verdict() {
   local fails passes
-  [ -z "$PRIVATE_ARTIFACTS" ] && [ -n "$CLIENT_READY" ] && [ "$OS" = Linux ] && command -v cozy > /dev/null && for l in tensord calcifer; do timeout 30 cozy machine logs local $l -n 0 > machine-$l.log 2>&1; done
+  [ -z "$PRIVATE_ARTIFACTS" ] && [ -n "$CLIENT_READY" ] && [ "$OS" = Linux ] && command -v cozy > /dev/null && for l in engine calcifer; do timeout 30 cozy machine logs local $l -n 0 > machine-$l.log 2>&1; done
   fails=$(grep -c $'\tFAIL\t' expect.tsv) passes=$(grep -c $'\tPASS\t' expect.tsv)
   grep $'\tFAIL\t' expect.tsv | cut -f1,3 | sed 's/^/FAIL /' | tee verdict.txt
   if [ "$fails" = 0 ] && [ "$passes" -gt 0 ]; then echo "VERDICT PASS: cozy $CLIENT × the Hub at $(cat hub.version 2>/dev/null) ($passes cells)" | tee -a verdict.txt; exit 0; fi
@@ -234,6 +234,9 @@ hub=("$WORK/tensorhub$EXE" --config "$(native "$CONFIG")"
   ${SOFTWARE:+--set software.cozy=$(cut -s -d, -f3 <<< "$SOFTWARE")})
 (umask 077; printf '%s\0' "${hub[@]}" > "$WORK/hub-command.argv")
 export COZY_TEST_HUB_COMMAND_FILE=$WORK/hub-command.argv
+# AuthKit requires keys.json inside auth.keys_path (tensorhub v0.44+ / AuthKit v1.65+); keys.go writes
+# a fresh ES256 signing key (0600 on Unix, read-only 0444 on Windows, where Go reads writable files as 0666).
+go run "$(native "$E2E/skew/keys.go")" "$(native "$WORK/authkit")" > authkit-keys.log 2>&1 || die hub "AuthKit keys.json: $(tail -c 300 authkit-keys.log)"
 "${hub[@]}" migrate > hub-migrate.log 2>&1 || die hub "migrate: $(tail -c 300 hub-migrate.log)"
 # AuthKit refuses a TOTP key that is group or world writable, and Go reads every writable Windows file as 0666: the
 # development key it would write is written here, read-only (0444; readable is a warning only).
@@ -319,14 +322,14 @@ bound=$(command -v timeout || command -v gtimeout || true)
 # question this harness doesn't answer can't hang the job.
 {
   for _ in $(seq 120); do
-    code=$(grep -h 'development device enrollment code' hub.log | grep -o '"code":"[^"]*"' | tail -1 | cut -d'"' -f4)
+    code=$(grep -hE 'development device enrollment code|authkit: message \(development log sender\)' hub.log | grep -oE '"code":"[^"]+"' | tail -1 | cut -d'"' -f4)
     [ -z "$code" ] || { printf '%s\nciskew%s\n' "$code" "$RANDOM"; break; }
     grep -q '"error"' login.out 2>/dev/null && break  # refused before a code: nothing to type
     sleep 1
   done
 } | { [ -z "$PUBLICATION_LOG" ] || { printf '%s\x1f' --json login ci@skew.test; printf '\x1e'; } >> "$PUBLICATION_LOG"; ${bound:+$bound 600} "$COZY_BIN" --json login ci@skew.test; } > login.out 2>&1
 login=${PIPESTATUS[1]}
-code=$(grep -h 'development device enrollment code' hub.log | grep -o '"code":"[^"]*"' | tail -1 | cut -d'"' -f4)
+code=$(grep -hE 'development device enrollment code|authkit: message \(development log sender\)' hub.log | grep -oE '"code":"[^"]+"' | tail -1 | cut -d'"' -f4)
 if [ -n "$REFUSE" ]; then
   [ "$login" != 0 ] && grep -q '"client_too_old"' login.out && grep -q 'cozy update' login.out &&
     expect "skew login" PASS "cozy $CLIENT < clients.cozy_min $MIN: login refused, client_too_old" ||

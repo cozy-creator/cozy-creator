@@ -1,5 +1,5 @@
 //! A log read as a tail or followed as it grows (`tail -F`): across a rotation and a daily roll,
-//! no line is missed or read twice. TensorD's logs and Calcifer's.
+//! no line is missed or read twice. Engine's logs and Calcifer's.
 use std::{
     fmt,
     fs::{self, File},

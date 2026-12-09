@@ -136,6 +136,13 @@ impl Drop for Held {
         if self.published.load(Ordering::Relaxed) {
             let _ = fs::remove_file(&self.holder);
         }
+        // Explicitly release the kernel lock before closing the descriptor: on Unix, a
+        // concurrent `fork()` before `execve()` temporarily duplicates the open file
+        // description (even with `O_CLOEXEC`), so `close(2)` alone leaves `flock(2)` held
+        // until the child execs or exits; `LOCK_UN` releases it immediately.
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+        }
     }
 }
 
@@ -182,17 +189,21 @@ mod sys {
         }
     }
 
-    /// Released when the descriptor closes.
+    /// Released when the descriptor unlocks and closes.
     pub(super) struct DirLock {
-        _directory: File,
+        directory: File,
+    }
+
+    impl Drop for DirLock {
+        fn drop(&mut self) {
+            let _ = self.directory.unlock();
+        }
     }
 
     pub(super) fn dir(path: &Path) -> Result<DirLock> {
         let directory = File::open(path)?;
         directory.lock()?;
-        Ok(DirLock {
-            _directory: directory,
-        })
+        Ok(DirLock { directory })
     }
 
 }
@@ -251,17 +262,22 @@ mod sys {
             .encode_utf16()
             .chain([0])
             .collect();
-        // SAFETY: a NUL-terminated name; the handle is closed on drop.
+        // SAFETY: a NUL-terminated name; closed below on wait failure or on `DirLock::drop`.
         let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if mutex.is_null() {
             return Err(io::Error::last_os_error().into());
         }
-        let lock = DirLock(mutex);
         // An abandoned mutex (its holder died) is granted to the waiter.
-        // SAFETY: the mutex created above, whose handle `lock` keeps open through the wait.
+        // Only construct `DirLock` (whose Drop calls `ReleaseMutex`) once ownership is acquired.
+        // SAFETY: the live mutex handle created above.
         match unsafe { WaitForSingleObject(mutex, INFINITE) } {
-            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(lock),
-            _ => Err(io::Error::last_os_error().into()),
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(DirLock(mutex)),
+            _ => {
+                let error = io::Error::last_os_error();
+                // SAFETY: `mutex` is not owned by this thread; close without releasing it.
+                unsafe { CloseHandle(mutex) };
+                Err(error.into())
+            }
         }
     }
 
@@ -275,4 +291,33 @@ mod sys {
         }
     }
 
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_drop_releases_flock_even_with_duplicated_open_file_description() {
+        let dir = std::env::temp_dir().join(format!(
+            "cozy-platform-lock-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let lock = LockFile::new(dir.join("agent.lock"));
+        let held = lock.try_lock(Kind::Exclusive).unwrap().expect("initial lock");
+        // Simulate a concurrent fork() before execve(): duplicate the open file description.
+        let dup = held.file.as_ref().unwrap().try_clone().unwrap();
+        drop(held);
+        assert!(
+            lock.try_lock(Kind::Exclusive).unwrap().is_some(),
+            "Held::drop must release flock(2) via LOCK_UN even while a duplicate fd exists"
+        );
+        drop(dup);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

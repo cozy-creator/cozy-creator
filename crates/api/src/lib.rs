@@ -1,7 +1,8 @@
 //! The types of every cozy API, and nothing that speaks one. `calcifer` is Calcifer's HTTP API, which the CLI and
-//! the page call; `machine` is a machine's (TensorD's), which Calcifer calls; the rest are the pieces and formats
+//! the page call; `machine` is a machine's (Engine's), which Calcifer calls; the rest are the pieces and formats
 //! they share. No HTTP, TLS or async runtime: each client brings its own. The exceptions are the `hub` feature, the Hub's
-//! client, which Calcifer and TensorD both speak through, and `update`, cozy's own update, which the CLI and Calcifer share.
+//! client, which Calcifer and Engine both speak through, `tools`, on-demand tool fetching, and `update`, cozy's own update,
+//! which the CLI and Calcifer share.
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
@@ -24,6 +25,8 @@ pub mod prerelease;
 pub mod release;
 pub mod stage;
 pub mod target;
+#[cfg(feature = "tools")]
+pub mod tools;
 pub mod tree;
 #[cfg(feature = "update")]
 pub mod update;

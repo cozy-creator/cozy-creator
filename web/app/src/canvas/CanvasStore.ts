@@ -4,9 +4,11 @@ import { ApiError, type Client, type Write } from "../api/client"
 import { type Action, keepLastWord, type LastWord, lastWordsOf, lost, type OutboxPort } from "../api/outbox"
 import { nextProjectOrder } from "../api/projectOrder"
 import type {
+  Agreed,
   Ahead,
   ToolField as BoxField,
   Imported,
+  NoGpu,
   NoRoom,
   AssetDeleted,
   AssetPatch,
@@ -21,6 +23,7 @@ import type {
   RentFor,
   Card,
   Run,
+  RunQuote,
   Splice,
   Standing,
   Tool,
@@ -41,9 +44,10 @@ import { bodyBox, bodyWidth, canvasBox, faceOf, heightFor, hexOf, madeHere, make
 import { mentionsIn, rowsIn, textsIn } from "./text"
 import { clipOf, wire } from "./timeline/model"
 import { PageHistory, type Target } from "./history"
-import { comingOff, goingOn, holdsPictures, readsBox, startsFrom, type ToolStep, wontGoOn } from "./toolchange"
+import { comingOff, goingOn, holdsPictures, readsBox, readsFrom, startsFrom, type ToolStep, wontGoOn } from "./toolchange"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
 import { endTrimmed, mergeValue, same, spliceOf, wordsChanged } from "./words"
+import { chose } from "./triggers"
 import { plainProject } from "../app/view"
 
 /** The body width in this geometry publication; the node width may be an opened envelope. */
@@ -83,6 +87,8 @@ export interface ElementView {
   queued?: boolean
   /** Queued, none of its machines has room on its disk for its models (cl-1175): how much room it lacks. */
   noRoom?: NoRoom
+  /** Queued, its machines have no GPU and nothing measured says it runs without one (cl-1279): why. */
+  noGpu?: NoGpu
   /** What reading the project said of it. */
   warnings?: string[]
   /** A piece of a cut was clicked: where to play from. `at` is seconds, `ask` tells one click from the next. */
@@ -123,6 +129,8 @@ export interface ElementView {
   waiting?: Also
   /** Its Slow here notice is open, under its fields (cl-1004). */
   slowOpen?: boolean
+  /** Waiting for a machine, its Render on a new rental is open under it (cl-1066). */
+  newOpen?: boolean
   /** Seconds into a video, scrubbed to. */
   scrub?: number
   /** Its ratio while it's being reshaped. */
@@ -220,8 +228,9 @@ const GAP_BESIDE = 48
 const NOT_THERE = Symbol("the box went before its turn came")
 const NOT_YET = Number.POSITIVE_INFINITY
 
-/** What goes with one render: a pickup, and its take's id, made at the click (cl-945). */
-type Also = { pickup?: Pickup; take?: string }
+/** What goes with one render: a pickup, its take's id, made at the click (cl-945), and a new rental it goes to (`new[:sku]`) at the price
+ *  agreed (cl-1066). */
+export type Also = { pickup?: Pickup; take?: string; on?: string; agreed?: Agreed }
 /** A box's failure when its machine shut down under its run (Calcifer's `MACHINE_LOST`, cl-1085): its note offers Retry. */
 const MACHINE_LOST = "machine_lost"
 const TYPING_PAUSE_MS = 300
@@ -254,7 +263,7 @@ const SAYS_ITSELF = ["it stands", "nothing to do", "stays pinned"]
 const stood = (job: Job) => job.state === "done" && job.run == null && job.number != null && job.seconds == null && Boolean(job.why) && !SAYS_ITSELF.includes(job.why!)
 
 /** What the state says of one element: an asset, or an entity. */
-type Placed = Pick<ElementView, "name" | "asset" | "entity" | "linked" | "queued" | "noRoom" | "warnings">
+type Placed = Pick<ElementView, "name" | "asset" | "entity" | "linked" | "queued" | "noRoom" | "noGpu" | "warnings">
 
 const viewOf = (element: Placed): ElementView => ({ ...element })
 
@@ -328,8 +337,6 @@ export class CanvasStore {
   focusZoomBy?: (direction: number) => void
   focusZoomTo?: (scale: number) => void
   focusFit?: () => void
-  /** Zoomed this far out a box is its picture, its name and marks for its stack, which is all that can be seen: thousands are drawn at once. */
-  readonly far = signal(false)
   /** Its boxes drawn once. What hangs on each, the line under it, its meter and its corner, comes the paint after: none of them takes room
    *  in it, and the frame a project opens in is its boxes alone (cl-982). */
   readonly drawn = signal(false)
@@ -349,8 +356,8 @@ export class CanvasStore {
   askMachine: () => void = () => {}
   /** Opens Rent, with a GPU that holds it chosen when one is known. */
   rent: (pick?: RentFor | null) => void = () => {}
-  /** Shows download `download` on `machine`, in its drawer (cl-1205): where a box's "Waiting for … to download" leads. */
-  showDownload: (machine: string, download: string) => void = () => {}
+  /** Shows download or install `on` on `machine`, in its drawer (cl-1205, cl-1218): where a box's "Waiting for download" leads. */
+  showWaited: (machine: string, on: string) => void = () => {}
   /** Each open box's typical render time where it would go now, by name, as Calcifer last said (cl-1004). */
   readonly estimates = signal<ReadonlyMap<string, BoxEstimate>>(new Map())
   /** The machines a render may go to, as text: an estimate is asked again when they change. */
@@ -449,31 +456,28 @@ export class CanvasStore {
   private adding = 0
   private seen = false
   private selected: Set<string>
-  /** The boxes with More open. */
-  private moreOpen: Set<string>
   private named = new Set<() => void>()
+  private readonly lifecycle = new AbortController()
   /** The project was read for the first time; whether it held anything. */
   onFirstRead?: (held: boolean) => void
   /** Elements with no row were just placed. */
   onPlaced?: () => void
-  /** More was opened or shut. */
-  onMore?: (names: string[]) => void
 
-  constructor(client: Client, outbox: OutboxPort, projectId: string | null, selected: Iterable<string>, moreOpen: Iterable<string>) {
+  constructor(client: Client, outbox: OutboxPort, projectId: string | null, selected: Iterable<string>) {
     this.client = client
     this.outbox = outbox
     this.projectId = projectId
     this.history = new PageHistory(client, () => this.projectId)
     this.selected = new Set(selected)
-    this.moreOpen = new Set(moreOpen)
     // What's typed goes as the tab is hidden, as the page is about to go (`beforeunload`: Firefox ends what's in flight as soon as it starts to
     // navigate, before `pagehide`), and once more as it goes, which is its last word (cl-904, cl-973). Back from the browser's cache, it goes on.
-    document.addEventListener("visibilitychange", () => document.visibilityState === "hidden" && this.flush(true))
-    addEventListener("beforeunload", () => this.flush(true))
-    addEventListener("pagehide", () => this.leaving())
+    const { signal } = this.lifecycle
+    document.addEventListener("visibilitychange", () => document.visibilityState === "hidden" && this.flush(true), { signal })
+    addEventListener("beforeunload", () => this.flush(true), { signal })
+    addEventListener("pagehide", () => this.leaving(), { signal })
     addEventListener("pageshow", (event) => {
       if (event.persisted) this.gone = false
-    })
+    }, { signal })
   }
 
   get active() { return !this.retired }
@@ -493,18 +497,6 @@ export class CanvasStore {
     if (this.retired) return
     this.viewport = viewport
     if (this.state && this.rows) this.reconcile()
-    // Restore any cards that arrived while this viewport was attaching.
-    setTimeout(() => {
-      if (this.viewport !== viewport) return
-      viewport.replaceNodes((() => {
-        const nodes = viewport.getNodes()
-        const there = new Set(nodes.map((node) => node.id))
-        return [
-          ...nodes,
-          ...[...this.ids].filter(([, id]) => !there.has(id)).flatMap(([name, id]) => (this.rows?.has(name) ? [this.node(name, this.rows.get(name)!, this.selected.has(name), id)] : [])),
-        ]
-      })())
-    })
   }
 
   /** Its canvas goes, and the store stays for when it's drawn again: nothing is open or held in a drag by then. */
@@ -539,6 +531,7 @@ export class CanvasStore {
   retire() {
     if (this.retired) return
     this.retired = true
+    this.lifecycle.abort()
     for (const pause of this.pauses.values()) clearTimeout(pause)
     this.pauses.clear()
     for (const view of this.views.values()) {
@@ -560,7 +553,7 @@ export class CanvasStore {
     this.early.clear(); this.offers.clear(); this.dropTargets.clear(); this.carets.clear(); this.ids.clear(); this.namesById.clear(); this.served.clear()
     this.poses.clear(); this.owners.clear(); this.deleting.clear(); this.own.clear(); this.landings.clear(); this.masks.clear(); this.unsettled.clear()
     this.movedAt.clear(); this.moving.clear(); this.movingFrom.clear(); this.movingEdits.clear(); this.movingSince.clear(); this.renames.clear(); this.renamedAt.clear()
-    this.selected.clear(); this.moreOpen.clear(); this.tools.set(new Map())
+    this.selected.clear(); this.tools.set(new Map())
     for (const listeners of this.subscribers.values()) for (const listener of listeners) listener()
     for (const told of [...this.hearing]) told()
     this.subscribers.clear(); this.named.clear(); this.hearing.clear()
@@ -702,19 +695,20 @@ export class CanvasStore {
   }
 
   /** Writing its next take in its frame, the caret in its words, which takes them again when it's already there. The words are those last written, word
-   * for word (cl-909), from the take looked at: their first take of its own is that one, `<self.N>` (Paul 11-06). Words with none stay as they are; `lead`
-   * puts it first. */
+   * for word (cl-909), from the take looked at: their first take of its own is that one, `<self.N>` (Paul 11-06), where its tool reads it (`selfOf`).
+   * Words with none stay as they are; `lead` puts it first. A slot holds the take, or what was put there by hand unless it's the take that's edited. */
   writeNext(name: string, lead = false) {
     const view = this.get(name)
     const asset = view?.asset
     if (!view || !asset?.tool) return
     if (this.inPlace?.name === this.resolveName(name)) this.focusFit?.()
-    const field = this.promptOf(asset.tool)
+    const { field, slot } = this.selfOf(asset)
     const said = this.valueOf(name, field)
     const words = typeof said === "string" ? said : ""
     const number = shownOf(view)?.number
     const self = `<${SELF}.${number}>`
-    const next = /^\s*(<self\.\d+>\s*)?$/i.test(words) ? `${self} ` : /<self\.\d+>/i.test(words) ? words.replace(/<self\.\d+>/i, self) : lead ? `${self} ${words}` : words
+    const next = slot ? (!words.trim() || /^\s*<self\.\d+>\s*$/i.test(words) || lead ? self : words)
+      : /^\s*(<self\.\d+>\s*)?$/i.test(words) ? `${self} ` : /<self\.\d+>/i.test(words) ? words.replace(/<self\.\d+>/i, self) : lead ? `${self} ${words}` : words
     if (number !== undefined && next !== words) this.setDraft(name, field, next)
     this.focusing = name
     this.patch(name, { hereWords: true })
@@ -728,6 +722,14 @@ export class CanvasStore {
   /** The field a tool's next take is written in: its main text. */
   private promptOf(tool: string): string {
     return mainText(this.tools.get().get(tool)?.fields ?? [])?.field ?? "instructions"
+  }
+
+  /** Where a box's take, `<self.N>`, goes in its tool's fields: where the tool reads a box of its kind, as putting it on one starts it there
+   *  (`readsFrom`, Calcifer's `with_tool`): its first required slot of that kind (Upscale's `image`), else its main text (Qwen Image's). */
+  private selfOf(asset: Asset): { field: string; slot: boolean } {
+    const tool = this.tools.get().get(asset.tool ?? "")
+    const read = tool ? readsFrom(tool, asset.kind) : undefined
+    return read?.type === "slot" ? { field: read.field, slot: true } : { field: this.promptOf(asset.tool ?? ""), slot: false }
   }
 
   /** The boxes whose fields mention `key`. */
@@ -972,6 +974,7 @@ export class CanvasStore {
     // Queued: its turn not come, as the walk's queue says, or a take of it not sent yet, as its row lists it (cl-945).
     const queued = new Set([...(state.queue ?? []).filter((item) => !item.running).map((item) => item.name), ...state.assets.filter((asset) => asset.takes?.some((take) => take.queued)).map((asset) => asset.name)])
     const noRoom = new Map((state.queue ?? []).flatMap((item) => (item.no_room ? [[item.name, item.no_room] as const] : [])))
+    const noGpu = new Map((state.queue ?? []).flatMap((item) => (item.no_gpu ? [[item.name, item.no_gpu] as const] : [])))
     const warnings = warningsOf(state).byElement
     this.owners.clear()
     const said = (view: ElementView, name: string) => {
@@ -998,6 +1001,7 @@ export class CanvasStore {
         }
         if (Boolean(view.queued) !== queued.has(asset.name)) change.queued = queued.has(asset.name)
         if (view.noRoom?.line !== noRoom.get(asset.name)?.line) change.noRoom = noRoom.get(asset.name)
+        if (view.noGpu?.line !== noGpu.get(asset.name)?.line) change.noGpu = noGpu.get(asset.name)
         if (view.canceling && !asset.making?.length && !asset.takes?.length && !queued.has(asset.name)) change.canceling = undefined
         if (view.pending !== undefined && view.pending < this.began) change.pending = undefined
         if (answered) change.asked = undefined
@@ -1012,6 +1016,9 @@ export class CanvasStore {
         if (view.over && over?.length !== view.over.length) change.over = over?.length ? over : undefined
         let landing: VersionPrefix | undefined
         if (view.asset !== asset || view.landed) {
+          // What its tool's rules chose moved by a write of this page's (cl-1281): the triggers go with it.
+          const mine = Boolean(view.writing) || view.pending === NOT_YET || (asset.etag != null && (asset.etag === view.known || Boolean(this.own.get(asset.name)?.has(asset.etag))))
+          chose(this, asset.name, view.asset?.chosen, asset.chosen, mine)
           Object.assign(change, { asset: asked(asset, over), landed: undefined })
           if (!asset.making?.length) change.run = undefined
           const newest = asset.prefixes?.at(-1)?.number
@@ -1047,12 +1054,14 @@ export class CanvasStore {
           this.patch(asset.name, change)
           this.reshape(asset.name)
         }
-        if (landing && !this.lookedAt(asset.name, landing.number)) this.sayLater(asset.name, landing.id || undefined, landing.number, landing.main?.sha256)
+        // Its note shows a picture of an image or a video only, as the take says its file is: a text tool's words have none to ask for.
+        const pictured = landing?.main && ["image", "video"].includes(landing.main.field) ? landing.main.sha256 : undefined
+        if (landing && !this.lookedAt(asset.name, landing.number)) this.sayLater(asset.name, landing.id || undefined, landing.number, pictured)
       } else if (this.adding === 0 && !this.renames.has(asset.name)) {
         // While an import is being asked, a new name may be that import's: its answer says, then this runs again. A box's old name while
         // its rename is on its way is that box, under its new name here: never another box of it (e2e 44094179191: `named` was drawn again
         // beside `renamed`, which went).
-        fresh.push({ name: asset.name, asset, queued: queued.has(asset.name), noRoom: noRoom.get(asset.name), warnings: warnings.get(asset.name) })
+        fresh.push({ name: asset.name, asset, queued: queued.has(asset.name), noRoom: noRoom.get(asset.name), noGpu: noGpu.get(asset.name), warnings: warnings.get(asset.name) })
       }
     }
     const standing = new Map(state.assets.map((asset) => [asset.name, asset.failure ? ("failed" as const) : asset.standing]))
@@ -1432,7 +1441,7 @@ export class CanvasStore {
     this.view(name, number === asset.version ? undefined : number)
     if (asset.kind === "image") return
     if (!asset.tool || asset.timeline) return
-    const field = this.promptOf(asset.tool)
+    const { field } = this.selfOf(asset)
     const words = this.valueOf(name, field)
     if (typeof words !== "string") return
     const next = words.replace(/<(self)\.\d+>/i, (_, self) => `<${self}.${number}>`)
@@ -1453,7 +1462,7 @@ export class CanvasStore {
     const edit = this.step(`Selected version ${number} of ${key}`, [key])
     this.over(key, { pinned: true, approved: number, version: number }, (served, write) => this.client.approve(this.projectId!, served, String(number), write), "select that version of", edit)
     if (view?.hereWords && asset.tool) {
-      const field = this.promptOf(asset.tool)
+      const { field } = this.selfOf(asset)
       const words = this.valueOf(key, field)
       if (typeof words === "string") {
         const next = words.replace(/<(self)\.\d+>/i, (_, self) => `<${self}.${number}>`)
@@ -1583,7 +1592,7 @@ export class CanvasStore {
     also = { ...also, take }
     if (!view.taking?.some((held) => held.id === take)) this.patch(key, { taking: [...(view.taking ?? []), { id: take, until: NOT_YET }] })
     const local = madeHere(asset.tool)
-    const on = local ? ["local"] : this.machines()
+    const on = also.on ? [also.on] : local ? ["local"] : this.machines()
     const saved = this.save(key)
     if (!on.length) {
       this.patch(key, { waiting: also })
@@ -1605,7 +1614,7 @@ export class CanvasStore {
     const once = `take-${crypto.randomUUID()}`
     this.act(key, {
       // None named but here: Calcifer places it, as a `cozy run` naming none.
-      send: async (served, write) => ((await saved) ? this.client.render(this.projectId!, [served], local ? on : [], once, { pickup: also.pickup, takes: [take] }, write.once) : null),
+      send: async (served, write) => ((await saved) ? this.client.render(this.projectId!, [served], local || also.on ? on : [], once, { pickup: also.pickup, takes: [take], ...(also.agreed ? { agreed: also.agreed } : {}) }, write.once) : null),
       done: (answer) => {
         settle(answer ? nextProjectOrder() : undefined)
         this.readAfter([id])
@@ -1615,6 +1624,15 @@ export class CanvasStore {
         say(`Couldn't render ${name}`, error)
       },
     })
+  }
+
+  /** What a render of `name` on `on` (`new[:sku]`) would rent, and its price, as it stands once what's typed is saved: null, it sends nothing to
+   *  a machine (cl-1066). Its Render on a new rental agrees to it (`run` with `on` and `agreed`). */
+  async renderQuote(name: string, on: string): Promise<RunQuote | null> {
+    const key = this.resolveName(name)
+    const id = this.ids.get(key)
+    if (!this.projectId || !(await this.save(key))) throw new Error(`${name} isn't saved yet`)
+    return this.client.renderQuote(this.projectId, [this.served.get(id ?? "") ?? key], on)
   }
 
   /** `name`'s render failed, said. One its machine's shutdown stopped offers Retry (Paul, 11-16, cl-1085): "you push the retry button and
@@ -1979,7 +1997,8 @@ export class CanvasStore {
     const starting = { ...startingFields(tool), node_kind: tool.makes }
     // Its mention as Calcifer writes it (`reads`), sent too: it writes none twice.
     const fields = { ...starting, ...startsFrom(tool, asset.kind, starting, `<${from}>`, true) }
-    const row: Asset = { name: "", standing: "missing", kind: tool.makes, noun: tool.makes === "video" ? "take" : "version", tool: tool.id, versions: 0, status: "", fields }
+    // Made here, it holds none of what its tool's rules choose yet: they're brought in (cl-1281).
+    const row: Asset = { name: "", standing: "missing", kind: tool.makes, noun: tool.makes === "video" ? "take" : "version", tool: tool.id, versions: 0, status: "", fields, chosen: [] }
     const at = { x: Math.round(pose.x + pose.w + GAP_BESIDE), y: Math.round(pose.y) }
     const once = `asset-${crypto.randomUUID()}`
     const name = this.place(asName(tool.name || tool.label), { asset: row }, at, (clear, write, pushes) =>
@@ -2086,7 +2105,7 @@ export class CanvasStore {
     } }
     if (landed.length > 1) return void say(`${landed.length} renders are ready: ${[...new Set(landed.map((one) => one.name))].join(", ")}`, undefined, { action: view })
     const noun = this.get(name)?.asset?.noun ?? "take"
-    say(`${noun.charAt(0).toUpperCase()}${noun.slice(1)} ${number} of ${name} is ready`, undefined, { action: view, picture: sha256 && this.projectId ? this.client.thumb(this.projectId, sha256) : undefined })
+    say(`${noun.charAt(0).toUpperCase()}${noun.slice(1)} ${number} of ${name} is ready`, undefined, { action: view, picture: sha256 && this.projectId ? { project: this.projectId, sha256 } : undefined })
   }
 
   /** Stops one of its takes, by its id (cl-945), gone from the box at once, and its others go on: one sent, its run; one queued, that take. */
@@ -2161,7 +2180,6 @@ export class CanvasStore {
     }
     this.masks.delete(name)
     this.shapes.delete(name)
-    if (this.moreOpen.delete(name)) this.onMore?.([...this.moreOpen])
     this.notify(name)
     if (id) this.viewport?.removeNodes([id])
   }
@@ -2189,10 +2207,6 @@ export class CanvasStore {
     const shape = this.shapes.get(from)
     this.shapes.delete(from)
     if (shape) this.shapes.set(to, shape)
-    if (this.moreOpen.delete(from)) {
-      this.moreOpen.add(to)
-      this.onMore?.([...this.moreOpen])
-    }
     const row = this.rows?.get(from)
     if (row) {
       this.rows!.delete(from)
@@ -2210,19 +2224,6 @@ export class CanvasStore {
   }
 
   // A node's inputs
-
-  /** Whether its More is open: as it was left, box by box. */
-  showsMore(name: string): boolean {
-    return this.moreOpen.has(this.resolveName(name))
-  }
-
-  setMore(name: string, open: boolean) {
-    const key = this.resolveName(name)
-    if (open) this.moreOpen.add(key)
-    else this.moreOpen.delete(key)
-    this.patch(key, {})
-    this.onMore?.([...this.moreOpen])
-  }
 
   /** What a control shows: what's typed, else what was sent, else what it holds. */
   valueOf(name: string, field: string): unknown {
@@ -2785,7 +2786,6 @@ export class CanvasStore {
 
   /** A note saying what `edit` did, its Undo the history's: one that's undone goes. */
   private offer(edit: string, message: string): number {
-    if (!this.history.kept.get()) return say(message)
     const note = say(message, undefined, { action: { label: "Undo", run: () => this.undo({ edit }) } })
     this.offers.set(edit, note)
     return note
@@ -2855,7 +2855,7 @@ export class CanvasStore {
 
   private historyStep(target: Target, back: boolean) {
     const id = this.projectId
-    if (!id || !this.history.kept.get()) return
+    if (!id) return
     const words = this.history.wordsOf(target)
     const shown = this.showStep(target, back)
     this.history.mark(target, back)

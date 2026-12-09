@@ -108,7 +108,7 @@ fn base(input: &Input, bases: &[(&str, &[&Planned])], out: &mut Checked) -> Resu
             }
         },
     };
-    let Some(fam) = named.iter().copied().find(|fam| form(*fam)).or(named.first().copied()) else {
+    let Some(fam) = named.iter().copied().find(|fam| form(fam)).or(named.first().copied()) else {
         return Ok(());
     };
     let converted = by_table.is_some();
@@ -337,11 +337,10 @@ fn whole(set: &SourceSet, read: &Reading) -> Result<Vec<u8>> {
 /// Little-endian elements of `dtype` as f64; none for a dtype the probe does not read.
 fn values(dtype: &Dtype, bytes: &[u8]) -> Option<Vec<f64>> {
     use crate::format::decode::elem;
-    let two = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]);
     Some(match dtype {
-        Dtype::F32 => bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64).collect(),
-        Dtype::BF16 => bytes.chunks_exact(2).map(|b| elem::bf16(two(b)) as f64).collect(),
-        Dtype::F16 => bytes.chunks_exact(2).map(|b| elem::f16(two(b)) as f64).collect(),
+        Dtype::F32 => bytes.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b) as f64).collect(),
+        Dtype::BF16 => bytes.as_chunks::<2>().0.iter().map(|&b| elem::bf16(u16::from_le_bytes(b)) as f64).collect(),
+        Dtype::F16 => bytes.as_chunks::<2>().0.iter().map(|&b| elem::f16(u16::from_le_bytes(b)) as f64).collect(),
         Dtype::F8_E4M3 => bytes.iter().map(|b| elem::e4m3(*b) as f64).collect(),
         Dtype::F8_E5M2 => bytes.iter().map(|b| elem::e5m2(*b) as f64).collect(),
         Dtype::I8 => bytes.iter().map(|b| *b as i8 as f64).collect(),

@@ -1,5 +1,5 @@
 //! `~/.cozy/config.toml`, loaded once per process and shared by the CLI,
-//! Calcifer and the machine (TensorD). Sources, each over the last: the file, the environment
+//! Calcifer and the machine (Engine). Sources, each over the last: the file, the environment
 //! (credentials and locations only: two model-source tokens, the Hub and where releases come
 //! from, and a pod's machine contract). The home is always `<user home>/.cozy`. A key this
 //! build does not read is named once and ignored, so a file another version wrote never disables
@@ -96,7 +96,7 @@ pub struct CalciferConfig {
     pub report_seconds: Option<u32>,
 }
 
-/// `[machine]`: this computer's machine (TensorD, `cozy machine serve`), which judges these. A
+/// `[machine]`: this computer's machine (Engine, `cozy machine serve`), which judges these. A
 /// pod's launcher gives the same settings through the environment ([`ENV`]).
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -143,9 +143,6 @@ pub struct MachineConfig {
     /// Tests only: recorded GPU readings (JSON lines of `platform::gpu::Sample`) every call reads in place of its GPUs' own,
     /// so a throttling host's go through the real path (cl-913). The Hub is never told of them.
     pub gpu_samples: Option<PathBuf>,
-    /// Dev only, read with `dev = true` (crates/cli/DEV.md): a dedicated rental runs a loaded prediction ahead as if it were
-    /// sent (cl-1123 D). Off by default (Paul 11-18: "I would stop short at actually doing the full run").
-    pub speculate: bool,
 }
 
 /// How a machine shares its computer (`machine.mode`).
@@ -170,7 +167,7 @@ impl MachineConfig {
     /// This computer's machine root: `root`, else a worker image's `/` once a machine booted
     /// there (on a pod, a shell's `cozy` reaches the machine the image started, whatever its
     /// environment), else `~/.cozy/machine`. Its API's endpoint is
-    /// `<root>/var/lib/cozy/tensord/api-ready.json`.
+    /// `<root>/var/lib/cozy/engine/api-ready.json`.
     pub fn root(&self, home: &Home) -> PathBuf {
         self.root.clone().unwrap_or_else(|| match image_machine() {
             true => PathBuf::from("/"),
@@ -349,7 +346,7 @@ impl Default for Origin {
 
 impl<'de> Deserialize<'de> for Origin {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Self::parse(&String::deserialize(d)?).map_err(|e| serde::de::Error::custom(e.message))
+        Self::parse(&String::deserialize(d)?).map_err(|e| serde::de::Error::custom(&e.message))
     }
 }
 
@@ -503,11 +500,15 @@ impl Config {
         }
     }
 
-    /// Declares what this process fetches at a loopback or private address: `local_origins`, the Hub
-    /// and where releases come from. Once, before any fetch.
+    /// Declares what this process fetches at a loopback or private address: `local_origins`, the Hub,
+    /// a rental machine's configured Hub origin, and where releases come from. Once, before any fetch.
     #[cfg(feature = "hub")]
     pub fn declare_local(&self) -> Result<(), Error> {
-        let configured = [Some(self.hub_url.as_str()), self.download_url.as_ref().map(Url::as_str)];
+        let configured = [
+            Some(self.hub_url.as_str()),
+            self.download_url.as_ref().map(Url::as_str),
+            self.machine.hub_origin.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        ];
         let origins = self.local_origins.iter().map(String::as_str).chain(configured.into_iter().flatten());
         tensorfs::fetch::declare_local(origins)
             .map_err(|e| Error::new(Kind::Usage, "config_invalid", format!("`local_origins`: {}", e.detail)))

@@ -33,10 +33,7 @@ fn main() {
         .as_str()
         .expect("securefs is pinned for this release target");
     let bytes = fs::read(&archive).expect("read the prepared securefs archive");
-    assert_eq!(
-        format!("{:x}", Sha256::digest(&bytes)),
-        expected,
-        "securefs archive checksum mismatch"
-    );
+    let actual: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(actual, expected, "securefs archive checksum mismatch");
     fs::write(output.join("securefs.zip"), bytes).expect("embed the verified helper archive");
 }

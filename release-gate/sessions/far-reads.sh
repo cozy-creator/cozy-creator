@@ -5,12 +5,12 @@
 #   1. lanes:  a 2 MiB and a 26 MiB result (fixtures/far-reads/made.py), each read cold (its lanes idle 95 s) and then twice
 #              warm: the seconds its read took, the connections that carried it and how many were new, the round trip, and
 #              when its first 64 KiB, its first MiB, a quarter and half of it had come. Where the first second goes.
-#   2. logs:   the pod's TensorD log, grown to `log_mb` MB with its own lines, read whole three times: the seconds, and the
+#   2. logs:   the pod's Engine log, grown to `log_mb` MB with its own lines, read whole three times: the seconds, and the
 #              bytes the pod's connections brought for it.
 #   3. beside: the 26 MiB result read three times alone, then three times with whole-log reads going beside it.
 #   4. window: the log's last 30 s asked for (`--lines 0 --since 30s`): its text's bytes and the bytes brought for it.
 # 2 to 4 run in each arm: `after`, this session's cozy here and on the pod, and with `base`, `before`, that build on both.
-# Between the arms the builds are mixed both ways (the older Calcifer on the newer TensorD, then the reverse): each reads the log whole.
+# Between the arms the builds are mixed both ways (the older Calcifer on the newer Engine, then the reverse): each reads the log whole.
 # With `police_mbit`, 2 and 3 run again with the pod's bytes into this runner policed to that rate (tc ingress): a slow link's
 # stand-in, said as one. Nothing fails on a speed: it reports, and fails only when a read or an arm doesn't happen.
 # params:
@@ -40,7 +40,7 @@ if [ -n "$BASE" ]; then
   install -m 0755 "$(find "$BIN/base-dl" -name cozy-linux-x86_64 | head -1)" "$BIN/before-cozy" || fail "no cozy-linux-x86_64 in run $BASE"
   say "before: $("$BIN/before-cozy" --version), after: $(cozy --version)"
 fi
-# A dev home: its rental follows the open RC's builds (the Runtime an RC TensorD needs), as skew-upload's does.
+# A dev home: its rental follows the open RC's builds (the Runtime an RC Engine needs), as skew-upload's does.
 cfg=$HOME/.cozy/config.toml
 mkdir -p "${cfg%/*}" && touch "$cfg" || fail "no $cfg"
 { echo 'dev = true'; grep -v '^dev *=' "$cfg" || true; } > "$cfg.new" && mv "$cfg.new" "$cfg" || fail "dev = true not written"
@@ -91,14 +91,14 @@ made() {
   if [[ $label == lanes-* ]]; then python3 -I "$READ" trim "$OUT/$label.ss" "$birth" "$last"; else rm -f "$OUT/$label.ss"; fi
 }
 
-# grown: the pod's TensorD log at LOG_MB MB, its own lines again and again (gzip looks back 32 KiB: a copy further off packs no
+# grown: the pod's Engine log at LOG_MB MB, its own lines again and again (gzip looks back 32 KiB: a copy further off packs no
 # better than the lines themselves).
 grown() {
   local script said
   script=$(cat <<EOS
 d=/var/lib/cozy/machine/logs
-f=\$(ls -t "\$d"/tensord.*.log 2> /dev/null | head -1)
-[ -n "\$f" ] || { echo "no TensorD log in \$d"; exit 1; }
+f=\$(ls -t "\$d"/engine.*.log 2> /dev/null | head -1)
+[ -n "\$f" ] || { echo "no Engine log in \$d"; exit 1; }
 cp "\$f" /tmp/far-reads.lines || exit 1
 [ -z "\$(tail -c 1 /tmp/far-reads.lines)" ] || echo >> /tmp/far-reads.lines
 n=0
@@ -108,7 +108,7 @@ EOS
 )
   said=$(pod "echo $(base64 -w0 <<< "$script") | base64 -d | sh" 2>&1)
   grep -q '^grown ' <<< "$said" || fail "the pod's log wasn't grown: $(tail -c 300 <<< "$said")"
-  say "the pod's TensorD log: $(grep '^grown ' <<< "$said") B of its own lines$([ "$(awk '/^grown /{print $4}' <<< "$said")" -ge 32768 ] || echo ' (under gzip'"'"'s 32 KiB look-back: its ratio flatters)')"
+  say "the pod's Engine log: $(grep '^grown ' <<< "$said") B of its own lines$([ "$(awk '/^grown /{print $4}' <<< "$said")" -ge 32768 ] || echo ' (under gzip'"'"'s 32 KiB look-back: its ratio flatters)')"
 }
 
 # logs <label> [times]: the whole log read three times: each one's seconds, its text's bytes and the bytes the pod's connections brought.
@@ -172,13 +172,13 @@ police() {
     sudo tc filter add dev "$DEV" parent ffff: protocol ip u32 match ip src "$IP"/32 police rate "${1}mbit" burst 512k drop flowid :1 2>> "$OUT/tc.err"
 }
 
-# arm <label> <cozy>: that build as this runner's Calcifer and the pod's TensorD, then 2 and 3, and again policed.
+# arm <label> <cozy>: that build as this runner's Calcifer and the pod's Engine, then 2 and 3, and again policed.
 arm() {
   local label=$1 bin=$2
   if [ "$(cozy --version)" != "$("$bin" --version)" ]; then
     install -m 0755 "$bin" "$COZY_BIN" && cozy restart > "$OUT/restart-$label.txt" 2>&1 || fail "$label: cozy restart: $(tail -c 300 "$OUT/restart-$label.txt")"
   fi
-  step "update-$label" machine update "$NAME" --tensord "$bin" -y || fail "$label: the pod refused its TensorD"
+  step "update-$label" machine update "$NAME" --engine "$bin" -y || fail "$label: the pod refused its engine"
   POD=$("$bin" --version | awk '{print $2}')
   for _ in $(seq 180); do
     cozy machine show "$NAME" --json > "$OUT/show-$label.json" 2> /dev/null
@@ -187,7 +187,7 @@ arm() {
   done
   [ "$(jq -r '.status.version // empty' "$OUT/show-$label.json")" = "$("$bin" --version | awk '{print $2}')" ] ||
     fail "$label: the pod runs $(jq -r '.status.version' "$OUT/show-$label.json"), not $("$bin" --version)"
-  say "$label: Calcifer $(cozy --version | awk '{print $2}'), TensorD $(jq -r '.status.version' "$OUT/show-$label.json")"
+  say "$label: Calcifer $(cozy --version | awk '{print $2}'), Engine $(jq -r '.status.version' "$OUT/show-$label.json")"
   made "$label-first" 0.25 || fail "$label: the fixture didn't run"
   if [ "$label" = after ]; then
     # 1. lanes: cold, then warm.
@@ -216,10 +216,10 @@ arm() {
 POD=''
 arm after "$BIN/after-cozy"
 if [ -n "$BASE" ]; then
-  runner "$BIN/before-cozy"; say "mixed: Calcifer $(cozy --version | awk '{print $2}'), TensorD $POD"; logs mixed-older-calcifer 1
+  runner "$BIN/before-cozy"; say "mixed: Calcifer $(cozy --version | awk '{print $2}'), Engine $POD"; logs mixed-older-calcifer 1
   arm before "$BIN/before-cozy"
-  runner "$BIN/after-cozy"; say "mixed: Calcifer $(cozy --version | awk '{print $2}'), TensorD $POD"; logs mixed-newer-calcifer 1; window mixed-newer-calcifer
+  runner "$BIN/after-cozy"; say "mixed: Calcifer $(cozy --version | awk '{print $2}'), Engine $POD"; logs mixed-newer-calcifer 1; window mixed-newer-calcifer
 fi
-cozy machine logs "$NAME" tensord --since 30m -n 2000 > "$OUT/tensord.log" 2>&1
-{ echo "## far-reads on $NAME ($SKU), $IP"; grep -E ' (lanes|after|before|mixed)[a-z0-9-]*: |the pod.s TensorD log|FAIL' "$R" | sed 's/^/- /'; } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+cozy machine logs "$NAME" engine --since 30m -n 2000 > "$OUT/engine.log" 2>&1
+{ echo "## far-reads on $NAME ($SKU), $IP"; grep -E ' (lanes|after|before|mixed)[a-z0-9-]*: |the pod.s Engine log|FAIL' "$R" | sed 's/^/- /'; } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 exit "$RC"

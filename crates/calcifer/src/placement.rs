@@ -2,8 +2,9 @@
 //! quotes every machine itself (cl-967, Paul 11-12) from the Status it pushes (`Picture`), with the estimator the machine packs its own
 //! queue by (`api::estimate::quote`): the jobs a machine may take packed with its queue as if all were sent there now; each job goes to
 //! the soonest finish of those that can run it at all, on a tie one measured before one not and a rental before this computer (Paul,
-//! 11-05). Only a machine on this cozy's minor is quoted (`Machines::current`). A quote reserves nothing: two clients that pick one
-//! machine are settled by its queue. This computer's `local`, which stops after 15 idle minutes, starts to be quoted, so its finish counts
+//! 11-05). A machine whose finish is unknown (nothing measured times it there) never competes with one whose finish is known; with no
+//! machine known, the one that starts soonest (cl-1279, 11-19). Only a machine on this cozy's minor is quoted (`Machines::current`). A
+//! quote reserves nothing: two clients that pick one machine are settled by its queue. This computer's `local`, which stops after 15 idle minutes, starts to be quoted, so its finish counts
 //! its start (cl-894). A rental on its way is quoted as it will picture itself once it serves (`coming`, cl-915): a job may wait for one
 //! that finishes it sooner than any machine up now. A `new` run weighs a rental against them (`runs::instead_of_renting`).
 use std::{
@@ -40,7 +41,8 @@ pub(crate) struct Job {
     pub size: JobSize,
     /// The user's GPU count; 0: the machine chooses.
     pub gpus: u32,
-    /// It builds a model on a GPU, itself or a call it makes (`Interface::needs_gpu`): a machine with none can't run it.
+    /// It builds a model on a GPU, itself or a call it makes (`Interface::needs_gpu`): a machine with none takes it only on a time
+    /// that stands on something (`api::estimate::quote`).
     pub gpu: bool,
     /// The machines it may go to.
     pub on: Vec<On>,
@@ -49,6 +51,8 @@ pub(crate) struct Job {
     pub scope: Option<crate::private_io::Scope>,
     /// Local code's folder (a packages checkout's, or a project's `./dir`): its `benchmarks.json` is its benchmarks until it's published.
     pub source: Option<std::path::PathBuf>,
+    /// Its request as its function's estimate reads it (cl-1286): its size, and its cost on each machine (`formula`). None: no request.
+    pub cost: Option<Arc<::needs::Cost>>,
 }
 
 /// When one machine would run one job, on this computer's clock.
@@ -60,8 +64,9 @@ pub(crate) struct Offer {
     /// Its disk lacks this much for its weights, after all its store could free (cl-1175): it can't run it there.
     pub short_bytes: u64,
     pub width: u32,
-    pub start_at_ms: i64,
-    pub finish_at_ms: i64,
+    /// When it would start and finish there. None: unknown, as its time there is, or that of a run it waits for.
+    pub start_at_ms: Option<i64>,
+    pub finish_at_ms: Option<i64>,
     pub prepare_ms: u64,
     pub queue_position: u32,
     /// The runs its machine holds now, running or waiting, every client's (and those already sent to one on its way): of machines
@@ -74,25 +79,39 @@ pub(crate) struct Offer {
     pub fetch_bytes: u64,
     /// When it was quoted.
     pub quoted_at_ms: i64,
+    /// Its request's size, and its time on one GPU there by its function's own formula (cl-1286).
+    pub size: JobSize,
+    pub formula_ms: Option<f64>,
     /// When its machine should serve, for one on its way (cl-915); none for one that serves.
     pub ready_at_ms: Option<i64>,
 }
 
 impl Offer {
+    /// Its machine has no GPU, and nothing measured says its job runs without one (`api::estimate::NO_GPU`, cl-1279).
+    pub(crate) fn no_gpu(&self) -> bool {
+        self.refusal.as_ref().is_some_and(|reason| reason.code == api::estimate::NO_GPU)
+    }
+
+    /// Its machine can't run it, by what that machine has (cl-1279, Paul 11-18: "why are you trying to place jobs on a machine that
+    /// cannot run them?"): no room on its disk for its weights (cl-1175), or no GPU. Nothing of it is ever sent there.
+    pub(crate) fn unable(&self) -> bool {
+        self.short_bytes > 0 || self.no_gpu()
+    }
+
     /// What a job held for a machine on its way says (cl-915): `waits for pluto, ready in about 2 min`. None for one that serves.
     pub(crate) fn waits_for(&self, now: i64) -> Option<String> {
         let at = self.ready_at_ms?;
         Some(format!("waits for {}, ready {}", self.machine, within(at - now)))
     }
 
-    /// How long past its preparation it waits for GPUs, from `now`.
-    pub(crate) fn waits_ms(&self, now: i64) -> i64 {
-        (self.start_at_ms - now - self.prepare_ms as i64).max(0)
+    /// How long past its preparation it waits for GPUs, from `now`. None: unknown.
+    pub(crate) fn waits_ms(&self, now: i64) -> Option<i64> {
+        self.start_at_ms.map(|start| (start - now - self.prepare_ms as i64).max(0))
     }
 
     /// As `POST /v1/run-estimates` answers it, from `now`: one that can't run there has no times.
     pub(crate) fn shown(&self, now: i64) -> MachineEstimate {
-        let from = |at: i64| self.fits.then(|| (at - now).max(0) as u64);
+        let from = |at: Option<i64>| at.filter(|_| self.fits).map(|at| (at - now).max(0) as u64);
         MachineEstimate {
             machine: self.machine.to_string(),
             job: 0,
@@ -105,6 +124,8 @@ impl Offer {
             queue_position: self.queue_position,
             basis: self.basis,
             ready_ms: self.ready_at_ms.map(|at| (at - now).max(0) as u64),
+            size: self.size.values.clone(),
+            formula_ms: self.formula_ms.map(|ms| ms.round() as u64),
         }
     }
 
@@ -119,11 +140,14 @@ impl Offer {
             warm: self.warm,
             prepare_ms: self.prepare_ms,
             fetch_bytes: self.fetch_bytes,
+            size: self.size.values.clone(),
+            formula_ms: self.formula_ms.map(|ms| ms.round() as u64),
         }
     }
 
     pub(crate) fn quoted(&self) -> crate::eta::Quoted {
-        crate::eta::Quoted { start_at: self.start_at_ms as f64, finish_at: self.finish_at_ms as f64, basis: self.basis }
+        let at = |ms: Option<i64>| ms.map(|ms| ms as f64);
+        crate::eta::Quoted { start_at: at(self.start_at_ms), finish_at: at(self.finish_at_ms), basis: self.basis }
     }
 }
 
@@ -294,27 +318,29 @@ pub(crate) async fn pictures(api: &Arc<Api>, machines: &[On], update: bool, now:
     .await
 }
 
-/// A job's time on one GPU of a machine's kind where that machine's frame times none of it (`prior`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// This computer's runs of a job's function at one GPU on a machine, else on others of its kind (`prior`): what it is timed by where
+/// that machine's frame times none of it.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Prior {
-    pub ms: u64,
-    /// How many of that machine's own runs it is (a project's, which its frame never times, cl-1047): its quote is Measured. 0: runs
+    pub runs: Vec<v1::TimedRun>,
+    /// How many of them are that machine's own (a project's, which its frame never times, cl-1047): its quote is Measured. 0: runs
     /// elsewhere.
-    pub runs: u32,
+    pub own: u32,
 }
 
-/// What a run of `job` takes on one GPU of `picture`'s kind, as runs like it took: what it is timed by where its frame times none of it.
-/// In its project's scope (`Job::scope`), whose runs here only it keeps (cl-1047).
+/// The runs like `job` this computer has on `picture`'s machine, else on its card: what it is timed by where its frame times none of it,
+/// scaled to its size as the machine's own runs are (`api::estimate::time`). In its project's scope (`Job::scope`), whose runs here only
+/// it keeps (cl-1047).
 pub(crate) async fn prior(api: &Arc<Api>, picture: &Picture, job: &Job) -> Prior {
     let timed = async {
         match &picture.ready_at_ms {
             Some(_) => match api.machines.coming(&picture.name, now_ms()) {
-                Some(coming) => Prior { ms: crate::coming::card_time(api, &coming.way, &job.target, &job.size).0 as u64, runs: 0 },
+                Some(coming) => Prior { runs: api.calcifer.card_runs(&job.target, &coming.way.card), own: 0 },
                 None => Prior::default(),
             },
             None => {
-                let (ms, runs) = api.calcifer.prior_ms(&job.target, &picture.name, &job.size);
-                Prior { ms, runs }
+                let (runs, own) = api.calcifer.prior_runs(&job.target, &picture.name);
+                Prior { runs, own }
             }
         }
     };
@@ -341,13 +367,52 @@ pub(crate) fn asked(job: &Job, prior: Prior) -> v1::EstimateJob {
         key: job.key.clone(),
         function: job.function.clone(),
         models: job.models.clone(),
-        size: job.size,
+        size: job.size.clone(),
         gpus: job.gpus,
         gpu: job.gpu,
-        prior_ms: prior.ms,
-        prior_runs: prior.runs,
-        after_ms: 0,
+        prior: prior.runs,
+        prior_runs: prior.own,
+        ..Default::default()
     }
+}
+
+/// The machine `picture` pictures as an estimate reads it (`needs::Card`), for a job of `models`: its first GPU and the memory a run
+/// may use of it, as its quote reads them (`api::estimate::Machine`); the GPUs side by side in service; with none, its host's memory;
+/// and what the job runs there (`runs_of`). A machine says nothing of its CPU.
+pub(crate) fn card(picture: &Picture, models: &[v1::ModelRef]) -> ::needs::Card {
+    let frame = &picture.frame;
+    let runs = api::estimate::runs_of(models);
+    ::needs::Card {
+        gpu: frame.gpus.first().map(|gpu| gpu.name.clone()).unwrap_or_default(),
+        gpus: frame.serving_gpus,
+        memory_bytes: if frame.gpus.is_empty() { frame.memory_bytes } else { api::estimate::card_memory(frame) },
+        lane: runs.lane.to_owned(),
+        model: runs.model.to_owned(),
+        picked: runs.picked,
+        ..Default::default()
+    }
+}
+
+/// `ask` timed on `picture`'s machine by its function's own formula (`cost`, cl-1286), where it declares one that gives a time there;
+/// else the quote's own default times it, as `Cost::on`'s does. And that formula's time there at each size its runs ran (on this
+/// machine, on the caller's others, and this computer's: `prior`), which they are scaled to its size by, as its rows are (`Shape`).
+pub(crate) fn formula(ask: &mut v1::EstimateJob, cost: Option<&::needs::Cost>, picture: &Picture) {
+    let Some(cost) = cost.filter(|cost| cost.timed()) else { return };
+    let card = card(picture, &ask.models);
+    let estimated = cost.on(&ask.function, &card, &picture.references);
+    (ask.formula_ms, ask.formula_basis) = match estimated.declared {
+        true => (estimated.ms, Some(estimated.basis)),
+        false => (None, None),
+    };
+    ask.formula_at = vec![];
+    if ask.formula_ms.is_none() {
+        return;
+    }
+    let timed_as = api::estimate::timed_as(&picture.frame, &ask.function, &picture.references);
+    let here = picture.frame.times.iter().flatten().filter(|timed| !timed_as.is_empty() && timed.function == timed_as);
+    let away = picture.references.timed.get(&timed_as).into_iter().flatten().map(|(_, runs)| runs);
+    let sizes = here.flat_map(|timed| &timed.runs).chain(away.flatten()).chain(&ask.prior).map(|run| &run.size);
+    ask.formula_at = cost.formula_at(&ask.function, &card, &picture.references, sizes);
 }
 
 /// When `picture`'s machine would run each of `jobs` were they all sent there now, after its queue and what is ahead of it there; one on
@@ -360,15 +425,15 @@ pub(crate) fn quote(picture: &Picture, jobs: &[v1::EstimateJob], now: i64) -> Ve
     let quotes = api::estimate::quote(&picture.frame, now, &asks, &picture.references);
     let load = (picture.frame.queue.as_ref().map_or(0, Vec::len) + picture.ahead.len()) as u32;
     let at = |ms: u64| now + ms as i64;
-    (quotes.into_iter().skip(picture.ahead.len()).take(jobs.len()))
-        .map(|quote| Offer {
+    (quotes.into_iter().skip(picture.ahead.len()).take(jobs.len()).zip(jobs))
+        .map(|(quote, job)| Offer {
             machine: picture.on.clone(),
             fits: quote.fits,
             refusal: quote.refusal,
             short_bytes: quote.short_bytes,
             width: quote.width,
-            start_at_ms: at(quote.start_ms),
-            finish_at_ms: at(quote.finish_ms),
+            start_at_ms: quote.start_ms.map(at),
+            finish_at_ms: quote.finish_ms.map(at),
             prepare_ms: quote.prepare_ms,
             queue_position: quote.queue_position,
             load,
@@ -377,6 +442,8 @@ pub(crate) fn quote(picture: &Picture, jobs: &[v1::EstimateJob], now: i64) -> Ve
             fetch_bytes: quote.fetch_bytes,
             quoted_at_ms: now,
             ready_at_ms: picture.ready_at_ms,
+            size: job.size.clone(),
+            formula_ms: job.formula_ms,
         })
         .collect()
 }
@@ -425,7 +492,7 @@ fn last_picture(api: &Arc<Api>, on: &On, name: &str) -> Result<Picture, String> 
     Ok(Picture { on: on.clone(), name: name.to_owned(), frame: linked(api, name, frame), ready_at_ms: None, ahead: vec![], references: Arc::default() })
 }
 
-/// Whether `frame` is its machine's whole picture: TensorD answers its status while it starts with its identity and boot step alone
+/// Whether `frame` is its machine's whole picture: Engine answers its status while it starts with its identity and boot step alone
 /// (`booting`), no GPUs, queue or installs (cl-1107, the user-flow: cibo, starting at 01:38:15 and again at 01:46:46 for an update, was
 /// quoted from that as a machine with no GPU and nothing held, a minute of work, and took request 3, then request 4's move).
 fn whole(frame: &v1::StatusFrame) -> bool {
@@ -455,6 +522,7 @@ async fn offered(api: &Arc<Api>, jobs: &[Job], machines: &[On], pictured: &[Resu
                 let mut asks = vec![];
                 for &at in &mine {
                     let mut ask = asked(&jobs[at], prior(api, picture, &jobs[at]).await);
+                    formula(&mut ask, jobs[at].cost.as_deref(), picture);
                     api::estimate::learn_reads(frames, &mut ask);
                     asks.push(ask);
                 }
@@ -481,23 +549,30 @@ async fn offered(api: &Arc<Api>, jobs: &[Job], machines: &[On], pictured: &[Resu
 /// The soonest finish of `offers` that can run there at all (release owner, 11-09: one that can't has no finish); of those within a tie
 /// of it, a machine that serves before one on its way, one on its own measured runs before one that isn't, a rental before this
 /// computer, the one holding fewest runs (every client's, cl-1224), then the sooner: never the first listed for being first (cl-1073).
+/// A finish unknown never competes with a known one (Paul, 11-19: no made-up number): only where no machine's finish is known, the
+/// soonest start of those, tied as finishes are (fit, free soonest, rentals before local), else the first that can run it.
 pub(crate) fn soonest(offers: &[Offer], now: i64) -> Option<&Offer> {
     let fits = || offers.iter().filter(|offer| offer.fits);
-    let first = fits().map(|offer| offer.finish_at_ms).min()?;
+    let timed: Vec<&Offer> = fits().filter(|offer| offer.finish_at_ms.is_some()).collect();
+    let (pool, when): (Vec<&Offer>, fn(&Offer) -> Option<i64>) = match timed.is_empty() {
+        false => (timed, |offer| offer.finish_at_ms),
+        true => (fits().collect(), |offer| offer.start_at_ms),
+    };
+    let rank = |offer: &&Offer| (offer.ready_at_ms.is_some(), offer.basis != Basis::Measured, offer.machine.is_local(), offer.load);
+    let Some(first) = pool.iter().filter_map(|offer| when(offer)).min() else { return pool.into_iter().min_by_key(rank) };
     let tie = (((first - now).max(0) as f64 * TIE) as i64).max(1000);
-    let tied = || fits().filter(|offer| offer.finish_at_ms <= first + tie);
-    let rank = |offer: &&Offer| (offer.ready_at_ms.is_some(), offer.basis != Basis::Measured, offer.machine.is_local(), offer.load, offer.finish_at_ms);
-    tied().min_by_key(rank)
+    pool.into_iter().filter(|offer| when(offer).is_some_and(|at| at <= first + tie)).min_by_key(|offer| (rank(offer), when(offer)))
 }
 
 /// Where a job goes that no machine of `on` quoted a finish for. A run named to one place goes there, which refuses it as it does;
 /// of several machines, the first, a rental before this computer, that can take a run at all (one booting or updating waits there).
-/// With none of them, where a run naming none would go, said once (fix, don't refuse; cl-1066): refused only when nothing can take it.
-pub(crate) async fn takes(api: &Arc<Api>, on: &[On], offers: &[Offer]) -> Result<(On, Option<String>), Error> {
-    // One whose disk has no room for its weights is never sent them (cl-1175): none of them would start to download.
-    let roomless = |machine: &On| offers.iter().any(|offer| offer.short_bytes > 0 && offer.machine == *machine);
-    let kept: Vec<On> = on.iter().filter(|machine| !roomless(machine)).cloned().collect();
-    if let (true, Some(refused)) = (kept.is_empty(), no_room(offers).filter(|_| !on.is_empty())) {
+/// With none of them, where a run naming none would go, said once (fix, don't refuse; cl-1066): the soonest of those to finish `job`
+/// as each quotes it, so never one that can't run it (cl-1279). Refused only when nothing can take it.
+pub(crate) async fn takes(api: &Arc<Api>, on: &[On], offers: &[Offer], job: Option<&Job>) -> Result<(On, Option<String>), Error> {
+    // One that can't run it is never sent it (cl-1175, cl-1279): nothing of it would start to download there.
+    let unable = |machine: &On| offers.iter().any(|offer| offer.unable() && offer.machine == *machine);
+    let kept: Vec<On> = on.iter().filter(|machine| !unable(machine)).cloned().collect();
+    if let (true, Some(refused)) = (kept.is_empty(), cant(offers).filter(|_| !on.is_empty())) {
         return Err(refused);
     }
     let on = kept.as_slice();
@@ -515,16 +590,17 @@ pub(crate) async fn takes(api: &Arc<Api>, on: &[On], offers: &[Offer]) -> Result
             Some(offer) => why.push(format!("{name} can't run it ({})", offer.refusal.as_ref().map_or("no reason given", |reason| reason.message.as_str()))),
             None => match api.machines.reach(name).await {
                 Ok(_) => return Ok((machine, None)),
-                Err(e) => why.push(e.message),
+                Err(e) => why.push(e.into_message()),
             },
         }
     }
     let said = format!("None of {} can take this run: {}.", names.join(", "), why.join("; "));
-    // Where a render naming none goes, this computer and this account's rentals alone, never a rental it would buy: the first there now.
-    for other in api.machines.fallback().into_iter().filter(|other| !on.contains(other) && !roomless(other)) {
-        let On::Machine(name) = &other else { continue };
-        if api.machines.reach(name).await.is_ok() {
-            return Ok((other.clone(), Some(format!("{said} It goes to {name}."))));
+    // Where a render naming none goes, this computer and this account's rentals alone, never a rental it would buy.
+    let others: Vec<On> = api.machines.fallback().into_iter().filter(|other| !on.contains(other) && matches!(other, On::Machine(_))).collect();
+    if let (Some(job), false) = (job, others.is_empty()) {
+        let (quoted, _) = Box::pin(self::offers(api, std::slice::from_ref(&Job { on: others, ..job.clone() }), false)).await;
+        if let Some(offer) = quoted.first().and_then(|quoted| soonest(quoted, now_ms())) {
+            return Ok((offer.machine.clone(), Some(format!("{said} It goes to {}.", offer.machine))));
         }
     }
     Err(Error::new(Kind::Unavailable, "machines_unavailable", said).remedy("Bring one of them back, or pick other machines.").next("cozy machine ls"))
@@ -536,9 +612,9 @@ async fn picture(api: &Arc<Api>, on: &On, update: bool) -> Result<Picture, Strin
     let machines = &api.machines;
     // Stopped, it starts now: what that takes is in its finish, counted from its answer.
     if text == "local" {
-        machines.local_up().await.map_err(|e| e.message)?;
+        machines.local_up().await.map_err(|e| e.into_message())?;
     }
-    let (row, link) = machines.linked(text).map_err(|e| e.message)?;
+    let (row, link) = machines.linked(text).map_err(|e| e.into_message())?;
     if let Some(broken) = machines.broken(&row.name) {
         return Err(format!("it isn't working ({})", broken.message));
     }
@@ -559,7 +635,7 @@ async fn picture(api: &Arc<Api>, on: &On, update: bool) -> Result<Picture, Strin
     if update
         && !same_minor(&frame.version, own)
         && !rc_version()
-        && let Some(run) = machines.current(&row.name).await.map_err(|e| e.message)?
+        && let Some(run) = machines.current(&row.name).await.map_err(|e| e.into_message())?
     {
         return Err(format!("it's updating to cozy {own} first (run {})", run.name));
     }
@@ -586,7 +662,11 @@ pub(crate) fn said(offer: &Offer, now: i64) -> String {
         0 => String::new(),
         s => format!("; {s} s preparing{fetch}"),
     };
-    format!("{} finishes in {} s ({:?}{warm}{preparing}){ready}", offer.machine, (offer.finish_at_ms - now).max(0) / 1000, offer.basis)
+    match (offer.finish_at_ms, offer.start_at_ms) {
+        (Some(finish), _) => format!("{} finishes in {} s ({:?}{warm}{preparing}){ready}", offer.machine, (finish - now).max(0) / 1000, offer.basis),
+        (None, Some(start)) => format!("{} starts in {} s, its time unknown ({:?}{warm}{preparing}){ready}", offer.machine, (start - now).max(0) / 1000, offer.basis),
+        (None, None) => format!("{}: when unknown, after a run untimed ({:?}{warm}{preparing}){ready}", offer.machine, offer.basis),
+    }
 }
 
 /// How soon, for people: `in under a minute`, `in about 2 min`, `in about 1.5 h`.
@@ -616,10 +696,34 @@ pub(crate) fn no_room_line(offer: &Offer, verb: &str) -> String {
     }
 }
 
-/// `no_room_line` as a refusal, for what isn't held to wait for room: none of its weights downloaded anywhere. None: each has room.
-pub(crate) fn no_room(offers: &[Offer]) -> Option<Error> {
-    let offer = roomless(offers)?;
-    Some(Error::new(Kind::Unavailable, "machine_disk_full", no_room_line(offer, "run")).remedy("Free up disk space, or run it on a new rental with --on new."))
+/// The machine of `offers` that can't run a job (`Offer::unable`): this computer's first, else one without a GPU for it, else the one
+/// shortest of room. None: each can.
+pub(crate) fn unable(offers: &[Offer]) -> Option<&Offer> {
+    offers.iter().filter(|offer| offer.unable()).min_by_key(|offer| (!offer.machine.is_local(), offer.short_bytes))
+}
+
+/// What a job says that only a machine with no GPU could take, where nothing measured says it runs without one (cl-1279), once: why,
+/// and a rental.
+pub(crate) fn no_gpu_line(offer: &Offer, verb: &str) -> String {
+    let here = if offer.machine.is_local() { "This computer".to_owned() } else { offer.machine.to_string() };
+    format!("{here} has no GPU, and nothing measured says this runs without one: {verb} it on a new rental.")
+}
+
+/// What a job none of whose machines can run it says, once (`Offer::unable`): `no_gpu_line`, else `no_room_line`.
+pub(crate) fn unable_line(offer: &Offer, verb: &str) -> String {
+    match offer.no_gpu() {
+        true => no_gpu_line(offer, verb),
+        false => no_room_line(offer, verb),
+    }
+}
+
+/// `unable_line` as a refusal, for what isn't held to wait: nothing of it downloaded anywhere. None: each of `offers` can run it.
+pub(crate) fn cant(offers: &[Offer]) -> Option<Error> {
+    let offer = unable(offers)?;
+    Some(match offer.no_gpu() {
+        true => Error::new(Kind::Unavailable, "machine_no_gpu", no_gpu_line(offer, "run")).remedy("Run it on a machine with a GPU, or a new rental with --on new."),
+        false => Error::new(Kind::Unavailable, "machine_disk_full", no_room_line(offer, "run")).remedy("Free up disk space, or run it on a new rental with --on new."),
+    })
 }
 
 /// A job placed on `to` because `short`'s disk has no room for its weights, in a line (cl-1175).

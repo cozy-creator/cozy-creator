@@ -1,0 +1,1085 @@
+//! Pure-Rust image resampling (Lanczos-3 with flat `AxisWeights`, bilinear, Catmull-Rom bicubic,
+//! area/box downsampling) with explicit [`RoundingMode`], plus crop/restore/replicate-pad helpers.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{MediaError, Result};
+
+/// Quantization rounding mode when converting floating-point resampled pixels to `u8`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoundingMode {
+    /// Standard round-half-away-from-zero (`f64::round`, e.g. `flux-2`, `minimax-h3-app`).
+    #[default]
+    HalfAwayFromZero,
+    /// IEEE-754 banker's rounding (`f64::round_ties_even`, matching Python/Pillow/NumPy in
+    /// `upscale-dat2` and `birefnet`).
+    TiesToEven,
+}
+
+impl RoundingMode {
+    #[inline]
+    pub fn round_f64_to_u8(self, v: f64) -> u8 {
+        if !v.is_finite() {
+            return 0;
+        }
+        let clamped = v.clamp(0.0, 255.0);
+        match self {
+            Self::HalfAwayFromZero => clamped.round() as u8,
+            Self::TiesToEven => clamped.round_ties_even() as u8,
+        }
+    }
+
+    #[inline]
+    pub fn round_f32_to_u8(self, v: f32) -> u8 {
+        if !v.is_finite() {
+            return 0;
+        }
+        let clamped = v.clamp(0.0, 255.0);
+        match self {
+            Self::HalfAwayFromZero => clamped.round() as u8,
+            Self::TiesToEven => clamped.round_ties_even() as u8,
+        }
+    }
+}
+
+/// Axis-aligned pixel bounding box for crop/restore operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CropRegion {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+// ============================================================================
+// Flat `AxisWeights` & Separable Lanczos-3 Resampling (Zero Per-Pixel Allocs)
+// ============================================================================
+
+#[inline]
+fn sinc(x: f64) -> f64 {
+    if x.abs() < 1e-12 {
+        1.0
+    } else {
+        let px = std::f64::consts::PI * x;
+        px.sin() / px
+    }
+}
+
+#[inline]
+fn lanczos3_kernel(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 3.0 {
+        sinc(ax) * sinc(ax / 3.0)
+    } else {
+        0.0
+    }
+}
+
+struct AxisWeights {
+    starts: Vec<usize>,
+    counts: Vec<usize>,
+    weights: Vec<f64>,
+}
+
+fn build_lanczos3_axis_weights(src_len: usize, dst_len: usize) -> AxisWeights {
+    let scale = (src_len as f64) / (dst_len as f64);
+    let filter_scale = scale.max(1.0);
+    let support = 3.0 * filter_scale;
+
+    let mut starts = Vec::with_capacity(dst_len);
+    let mut counts = Vec::with_capacity(dst_len);
+    let mut weights = Vec::with_capacity(dst_len * ((2.0 * support).ceil() as usize + 2));
+
+    for dst_i in 0..dst_len {
+        let center = (dst_i as f64 + 0.5) * scale;
+        let xmin = ((center - support).floor() as isize).max(0) as usize;
+        let xmax = ((center + support).ceil() as isize).min(src_len as isize) as usize;
+        let start_offset = weights.len();
+        let mut sum = 0.0_f64;
+        for src_i in xmin..xmax {
+            let w = lanczos3_kernel(((src_i as f64) + 0.5 - center) / filter_scale);
+            weights.push(w);
+            sum += w;
+        }
+        let count = xmax.saturating_sub(xmin);
+        if sum.abs() > 1e-15 {
+            for w in &mut weights[start_offset..start_offset + count] {
+                *w /= sum;
+            }
+        } else if count > 0 {
+            let uniform = 1.0 / (count as f64);
+            for w in &mut weights[start_offset..start_offset + count] {
+                *w = uniform;
+            }
+        }
+        starts.push(xmin);
+        counts.push(count);
+    }
+
+    AxisWeights {
+        starts,
+        counts,
+        weights,
+    }
+}
+
+/// Separable Lanczos-3 resize (`a = 3`, matching PIL `Image.Resampling.LANCZOS`) for a single `u8` plane.
+pub fn resize_lanczos3_plane_u8(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    rounding: RoundingMode,
+) -> Result<Vec<u8>> {
+    let expected_src = src_w
+        .checked_mul(src_h)
+        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_plane_u8 src overflow".into()))?;
+    let horiz_len = src_h
+        .checked_mul(dst_w)
+        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_plane_u8 horiz overflow".into()))?;
+    let dst_len = dst_h
+        .checked_mul(dst_w)
+        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_plane_u8 dst overflow".into()))?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != expected_src {
+        return Err(MediaError::Geometry(format!(
+            "resize_lanczos3_plane_u8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
+            src.len()
+        )));
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(src.to_vec());
+    }
+
+    let wx = build_lanczos3_axis_weights(src_w, dst_w);
+    let wy = build_lanczos3_axis_weights(src_h, dst_h);
+
+    let mut horiz = vec![0.0_f64; horiz_len];
+    for r in 0..src_h {
+        let srow = &src[r * src_w..(r + 1) * src_w];
+        let drow = &mut horiz[r * dst_w..(r + 1) * dst_w];
+        let mut w_off = 0usize;
+        for (c, out_px) in drow.iter_mut().enumerate().take(dst_w) {
+            let start = wx.starts[c];
+            let count = wx.counts[c];
+            let mut acc = 0.0_f64;
+            for k in 0..count {
+                acc += f64::from(srow[start + k]) * wx.weights[w_off + k];
+            }
+            w_off += count;
+            *out_px = acc;
+        }
+    }
+
+    let mut dst = vec![0u8; dst_len];
+    let mut w_off = 0usize;
+    for r in 0..dst_h {
+        let start = wy.starts[r];
+        let count = wy.counts[r];
+        let drow = &mut dst[r * dst_w..(r + 1) * dst_w];
+        for (c, out_px) in drow.iter_mut().enumerate().take(dst_w) {
+            let mut acc = 0.0_f64;
+            for k in 0..count {
+                acc += horiz[(start + k) * dst_w + c] * wy.weights[w_off + k];
+            }
+            *out_px = rounding.round_f64_to_u8(acc);
+        }
+        w_off += count;
+    }
+    Ok(dst)
+}
+
+/// Separable Lanczos-3 resize (`a = 3`, matching PIL `Image.Resampling.LANCZOS`) for packed RGB8.
+pub fn resize_lanczos3_rgb8(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    rounding: RoundingMode,
+) -> Result<Vec<u8>> {
+    let expected_src = src_w
+        .checked_mul(src_h)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_rgb8 src overflow".into()))?;
+    let horiz_len = src_h
+        .checked_mul(dst_w)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_rgb8 horiz overflow".into()))?;
+    let dst_len = dst_h
+        .checked_mul(dst_w)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_rgb8 dst overflow".into()))?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != expected_src {
+        return Err(MediaError::Geometry(format!(
+            "resize_lanczos3_rgb8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
+            src.len()
+        )));
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(src.to_vec());
+    }
+
+    let wx = build_lanczos3_axis_weights(src_w, dst_w);
+    let wy = build_lanczos3_axis_weights(src_h, dst_h);
+
+    let mut horiz = vec![0.0_f64; horiz_len];
+    for r in 0..src_h {
+        let srow = &src[r * src_w * 3..(r + 1) * src_w * 3];
+        let drow = &mut horiz[r * dst_w * 3..(r + 1) * dst_w * 3];
+        let mut w_off = 0usize;
+        for c in 0..dst_w {
+            let start = wx.starts[c];
+            let count = wx.counts[c];
+            let (mut a0, mut a1, mut a2) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for k in 0..count {
+                let w = wx.weights[w_off + k];
+                let idx = (start + k) * 3;
+                a0 += f64::from(srow[idx]) * w;
+                a1 += f64::from(srow[idx + 1]) * w;
+                a2 += f64::from(srow[idx + 2]) * w;
+            }
+            w_off += count;
+            drow[c * 3] = a0;
+            drow[c * 3 + 1] = a1;
+            drow[c * 3 + 2] = a2;
+        }
+    }
+
+    let mut dst = vec![0u8; dst_len];
+    let mut w_off = 0usize;
+    for r in 0..dst_h {
+        let start = wy.starts[r];
+        let count = wy.counts[r];
+        let drow = &mut dst[r * dst_w * 3..(r + 1) * dst_w * 3];
+        for c in 0..dst_w {
+            let (mut a0, mut a1, mut a2) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for k in 0..count {
+                let w = wy.weights[w_off + k];
+                let idx = ((start + k) * dst_w + c) * 3;
+                a0 += horiz[idx] * w;
+                a1 += horiz[idx + 1] * w;
+                a2 += horiz[idx + 2] * w;
+            }
+            drow[c * 3] = rounding.round_f64_to_u8(a0);
+            drow[c * 3 + 1] = rounding.round_f64_to_u8(a1);
+            drow[c * 3 + 2] = rounding.round_f64_to_u8(a2);
+        }
+        w_off += count;
+    }
+    Ok(dst)
+}
+
+/// Separable Lanczos-3 resize for planar CHW `[channels, src_h, src_w]` `f32` in `[0, 1]`
+/// (clamping outputs to `[0.0, 1.0]`).
+pub fn resize_lanczos3_chw_f32(
+    src: &[f32],
+    channels: usize,
+    src_h: usize,
+    src_w: usize,
+    dst_h: usize,
+    dst_w: usize,
+) -> Result<Vec<f32>> {
+    let expected = channels
+        .checked_mul(src_h)
+        .and_then(|v| v.checked_mul(src_w))
+        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_chw_f32 src overflow".into()))?;
+    let tmp_len = channels
+        .checked_mul(src_h)
+        .and_then(|v| v.checked_mul(dst_w))
+        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_chw_f32 tmp overflow".into()))?;
+    let out_len = channels
+        .checked_mul(dst_h)
+        .and_then(|v| v.checked_mul(dst_w))
+        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_chw_f32 out overflow".into()))?;
+    if channels == 0 || src_h == 0 || src_w == 0 || dst_h == 0 || dst_w == 0 || src.len() != expected
+    {
+        return Err(MediaError::Geometry(format!(
+            "resize_lanczos3_chw_f32 invalid shape: len={} for [{channels}, {src_h}, {src_w}] -> [{channels}, {dst_h}, {dst_w}]",
+            src.len()
+        )));
+    }
+    if src_h == dst_h && src_w == dst_w {
+        return Ok(src.to_vec());
+    }
+
+    let wx = build_lanczos3_axis_weights(src_w, dst_w);
+    let wy = build_lanczos3_axis_weights(src_h, dst_h);
+
+    let mut tmp = vec![0.0_f64; tmp_len];
+    for c in 0..channels {
+        let s_base = c * src_h * src_w;
+        let t_base = c * src_h * dst_w;
+        for r in 0..src_h {
+            let srow = &src[s_base + r * src_w..s_base + (r + 1) * src_w];
+            let drow = &mut tmp[t_base + r * dst_w..t_base + (r + 1) * dst_w];
+            let mut w_off = 0usize;
+            for (x, out_px) in drow.iter_mut().enumerate().take(dst_w) {
+                let start = wx.starts[x];
+                let count = wx.counts[x];
+                let mut acc = 0.0_f64;
+                for k in 0..count {
+                    acc += f64::from(srow[start + k]) * wx.weights[w_off + k];
+                }
+                w_off += count;
+                *out_px = acc;
+            }
+        }
+    }
+
+    let mut out = vec![0.0_f32; out_len];
+    for c in 0..channels {
+        let t_base = c * src_h * dst_w;
+        let o_base = c * dst_h * dst_w;
+        let mut w_off = 0usize;
+        for r in 0..dst_h {
+            let start = wy.starts[r];
+            let count = wy.counts[r];
+            let orow = &mut out[o_base + r * dst_w..o_base + (r + 1) * dst_w];
+            for (x, out_px) in orow.iter_mut().enumerate().take(dst_w) {
+                let mut acc = 0.0_f64;
+                for k in 0..count {
+                    acc += tmp[t_base + (start + k) * dst_w + x] * wy.weights[w_off + k];
+                }
+                *out_px = (acc as f32).clamp(0.0, 1.0);
+            }
+            w_off += count;
+        }
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Bilinear Resampling (`align_corners = false` / `true`)
+// ============================================================================
+
+/// Bilinear RGB8 image resize (`src_w x src_h` -> `dst_w x dst_h`, `align_corners = false`)
+/// with explicit [`RoundingMode`].
+pub fn resize_bilinear_rgb8(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    rounding: RoundingMode,
+) -> Result<Vec<u8>> {
+    let expected_src = src_w
+        .checked_mul(src_h)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_rgb8 src overflow".into()))?;
+    let out_len = dst_w
+        .checked_mul(dst_h)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_rgb8 dst overflow".into()))?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != expected_src {
+        return Err(MediaError::Geometry(format!(
+            "resize_bilinear_rgb8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
+            src.len()
+        )));
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(src.to_vec());
+    }
+
+    let mut x_coords = Vec::with_capacity(dst_w);
+    for x in 0..dst_w {
+        let sx = ((x as f64 + 0.5) * (src_w as f64) / (dst_w as f64) - 0.5)
+            .clamp(0.0, (src_w - 1) as f64);
+        let x0 = sx.floor() as usize;
+        let x1 = (x0 + 1).min(src_w - 1);
+        let wx = sx - (x0 as f64);
+        x_coords.push((x0, x1, wx));
+    }
+
+    let mut out = vec![0u8; out_len];
+    for y in 0..dst_h {
+        let sy = ((y as f64 + 0.5) * (src_h as f64) / (dst_h as f64) - 0.5)
+            .clamp(0.0, (src_h - 1) as f64);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let wy = sy - (y0 as f64);
+        let row0 = y0 * src_w * 3;
+        let row1 = y1 * src_w * 3;
+        let dst_row = y * dst_w * 3;
+        for (x, &(x0, x1, wx)) in x_coords.iter().enumerate() {
+            let i00 = row0 + x0 * 3;
+            let i10 = row0 + x1 * 3;
+            let i01 = row1 + x0 * 3;
+            let i11 = row1 + x1 * 3;
+            let dst_off = dst_row + x * 3;
+            for c in 0..3 {
+                let top = f64::from(src[i00 + c]) * (1.0 - wx) + f64::from(src[i10 + c]) * wx;
+                let bot = f64::from(src[i01 + c]) * (1.0 - wx) + f64::from(src[i11 + c]) * wx;
+                out[dst_off + c] = rounding.round_f64_to_u8(top * (1.0 - wy) + bot * wy);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Bilinear interpolation over `num_planes` contiguous `[in_h, in_w]` `f32` planes
+/// (matching PyTorch `F.interpolate(..., mode="bilinear", align_corners=...)`).
+pub fn bilinear_interpolate_planes_f32(
+    src: &[f32],
+    num_planes: usize,
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+    align_corners: bool,
+) -> Result<Vec<f32>> {
+    let in_hw = in_h
+        .checked_mul(in_w)
+        .ok_or_else(|| MediaError::Geometry("bilinear_interpolate in_hw overflow".into()))?;
+    let expected = num_planes
+        .checked_mul(in_hw)
+        .ok_or_else(|| MediaError::Geometry("bilinear_interpolate input overflow".into()))?;
+    if in_h == 0 || in_w == 0 || out_h == 0 || out_w == 0 || src.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "bilinear_interpolate invalid shape: len={} for {num_planes}x{in_h}x{in_w} -> {out_h}x{out_w}",
+            src.len()
+        )));
+    }
+    if in_h == out_h && in_w == out_w {
+        return Ok(src.to_vec());
+    }
+    let out_hw = out_h
+        .checked_mul(out_w)
+        .ok_or_else(|| MediaError::Geometry("bilinear_interpolate out_hw overflow".into()))?;
+    let out_len = num_planes
+        .checked_mul(out_hw)
+        .ok_or_else(|| MediaError::Geometry("bilinear_interpolate output overflow".into()))?;
+
+    let mut y_coords = Vec::with_capacity(out_h);
+    for oy in 0..out_h {
+        let sy = if align_corners {
+            if out_h == 1 {
+                0.0
+            } else {
+                (oy as f64) * ((in_h - 1) as f64) / ((out_h - 1) as f64)
+            }
+        } else {
+            (((oy as f64) + 0.5) * (in_h as f64) / (out_h as f64) - 0.5)
+                .clamp(0.0, (in_h - 1) as f64)
+        };
+        let y0 = (sy.floor() as usize).min(in_h - 1);
+        let y1 = (y0 + 1).min(in_h - 1);
+        let wy = sy - (y0 as f64);
+        y_coords.push((y0, y1, wy));
+    }
+
+    let mut x_coords = Vec::with_capacity(out_w);
+    for ox in 0..out_w {
+        let sx = if align_corners {
+            if out_w == 1 {
+                0.0
+            } else {
+                (ox as f64) * ((in_w - 1) as f64) / ((out_w - 1) as f64)
+            }
+        } else {
+            (((ox as f64) + 0.5) * (in_w as f64) / (out_w as f64) - 0.5)
+                .clamp(0.0, (in_w - 1) as f64)
+        };
+        let x0 = (sx.floor() as usize).min(in_w - 1);
+        let x1 = (x0 + 1).min(in_w - 1);
+        let wx = sx - (x0 as f64);
+        x_coords.push((x0, x1, wx));
+    }
+
+    let mut out = vec![0.0_f32; out_len];
+    for p in 0..num_planes {
+        let s_base = p * in_hw;
+        let o_base = p * out_hw;
+        for (oy, &(y0, y1, wy)) in y_coords.iter().enumerate() {
+            let r0 = s_base + y0 * in_w;
+            let r1 = s_base + y1 * in_w;
+            let dst_row = o_base + oy * out_w;
+            for (ox, &(x0, x1, wx)) in x_coords.iter().enumerate() {
+                let v00 = f64::from(src[r0 + x0]);
+                let v01 = f64::from(src[r0 + x1]);
+                let v10 = f64::from(src[r1 + x0]);
+                let v11 = f64::from(src[r1 + x1]);
+                let top = v00 * (1.0 - wx) + v01 * wx;
+                let bot = v10 * (1.0 - wx) + v11 * wx;
+                out[dst_row + ox] = (top * (1.0 - wy) + bot * wy) as f32;
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Separable Catmull-Rom / Keys Bicubic Resampling (`a = -0.5`, Pillow BICUBIC)
+// ============================================================================
+
+#[inline]
+fn cubic_weight_keys_neg_half(x: f64) -> f64 {
+    const A: f64 = -0.5;
+    let ax = x.abs();
+    if ax <= 1.0 {
+        ((A + 2.0) * ax - (A + 3.0)) * ax * ax + 1.0
+    } else if ax < 2.0 {
+        (((A * ax - 5.0 * A) * ax + 8.0 * A) * ax) - 4.0 * A
+    } else {
+        0.0
+    }
+}
+
+struct IndexedAxisWeights {
+    counts: Vec<usize>,
+    indices: Vec<usize>,
+    weights: Vec<f64>,
+}
+
+fn build_bicubic_axis_weights(in_len: usize, out_len: usize) -> IndexedAxisWeights {
+    let scale = (in_len as f64) / (out_len as f64);
+    let filter_scale = scale.max(1.0);
+    let support = 2.0 * filter_scale;
+
+    let mut counts = Vec::with_capacity(out_len);
+    let mut indices = Vec::with_capacity(out_len * ((2.0 * support).ceil() as usize + 2));
+    let mut weights = Vec::with_capacity(out_len * ((2.0 * support).ceil() as usize + 2));
+
+    for out_i in 0..out_len {
+        let center = (out_i as f64 + 0.5) * scale - 0.5;
+        let left = (center - support).floor() as isize;
+        let right = (center + support).ceil() as isize;
+        let start_off = weights.len();
+        let mut w_sum = 0.0_f64;
+        for idx in left..=right {
+            let w = cubic_weight_keys_neg_half((idx as f64 - center) / filter_scale);
+            if w != 0.0 {
+                let clamped = idx.clamp(0, (in_len - 1) as isize) as usize;
+                indices.push(clamped);
+                weights.push(w);
+                w_sum += w;
+            }
+        }
+        let count = weights.len() - start_off;
+        if w_sum.abs() > 1e-12 {
+            for w in &mut weights[start_off..start_off + count] {
+                *w /= w_sum;
+            }
+            counts.push(count);
+        } else {
+            indices.truncate(start_off);
+            weights.truncate(start_off);
+            let nearest = center.round().clamp(0.0, (in_len - 1) as f64) as usize;
+            indices.push(nearest);
+            weights.push(1.0);
+            counts.push(1);
+        }
+    }
+
+    IndexedAxisWeights {
+        counts,
+        indices,
+        weights,
+    }
+}
+
+/// Separable 2-pass Catmull-Rom / Keys (`a = -0.5`) bicubic resize of interleaved `[H, W, C]`
+/// `f32` pixels in `[0.0, 1.0]` (matching Pillow `Resampling.BICUBIC`, output clamped to `[0, 1]`).
+pub fn resize_bicubic_interleaved_f32(
+    src: &[f32],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    channels: usize,
+) -> Result<Vec<f32>> {
+    let expected = src_w
+        .checked_mul(src_h)
+        .and_then(|v| v.checked_mul(channels))
+        .ok_or_else(|| MediaError::Geometry("resize_bicubic src size overflow".into()))?;
+    let tmp_len = src_h
+        .checked_mul(dst_w)
+        .and_then(|v| v.checked_mul(channels))
+        .ok_or_else(|| MediaError::Geometry("resize_bicubic tmp size overflow".into()))?;
+    let dst_len = dst_h
+        .checked_mul(dst_w)
+        .and_then(|v| v.checked_mul(channels))
+        .ok_or_else(|| MediaError::Geometry("resize_bicubic dst size overflow".into()))?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || channels == 0 || src.len() != expected
+    {
+        return Err(MediaError::Geometry(format!(
+            "resize_bicubic invalid dims: src={src_w}x{src_h}x{channels} (len={}), dst={dst_w}x{dst_h}",
+            src.len()
+        )));
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(src.iter().map(|&v| v.clamp(0.0, 1.0)).collect());
+    }
+
+    let h_taps = build_bicubic_axis_weights(src_w, dst_w);
+    let v_taps = build_bicubic_axis_weights(src_h, dst_h);
+
+    let mut tmp = vec![0.0_f32; tmp_len];
+    for y in 0..src_h {
+        let mut off = 0usize;
+        for (x, &count) in h_taps.counts.iter().enumerate() {
+            let dst_base = (y * dst_w + x) * channels;
+            for c in 0..channels {
+                let mut acc = 0.0_f64;
+                for k in 0..count {
+                    let sx = h_taps.indices[off + k];
+                    let w = h_taps.weights[off + k];
+                    acc += f64::from(src[(y * src_w + sx) * channels + c]) * w;
+                }
+                tmp[dst_base + c] = acc as f32;
+            }
+            off += count;
+        }
+    }
+
+    let mut dst = vec![0.0_f32; dst_len];
+    let mut off = 0usize;
+    for (y, &count) in v_taps.counts.iter().enumerate() {
+        for x in 0..dst_w {
+            let dst_base = (y * dst_w + x) * channels;
+            for c in 0..channels {
+                let mut acc = 0.0_f64;
+                for k in 0..count {
+                    let sy = v_taps.indices[off + k];
+                    let w = v_taps.weights[off + k];
+                    acc += f64::from(tmp[(sy * dst_w + x) * channels + c]) * w;
+                }
+                dst[dst_base + c] = (acc as f32).clamp(0.0, 1.0);
+            }
+        }
+        off += count;
+    }
+
+    Ok(dst)
+}
+
+// ============================================================================
+// Area / Box Downsampling
+// ============================================================================
+
+/// Downsample an RGB8 image proportionally so `w * h <= max_pixels` using exact integer box/area
+/// averaging (used by `orbit` backdrop classification).
+pub fn downsample_rgb8_max_pixels(
+    rgb8: &[u8],
+    width: usize,
+    height: usize,
+    max_pixels: usize,
+) -> Result<(Vec<u8>, usize, usize)> {
+    let expected = width
+        .checked_mul(height)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("downsample_rgb8_max_pixels size overflow".into()))?;
+    if width == 0 || height == 0 || max_pixels == 0 || rgb8.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "downsample_rgb8_max_pixels invalid args: {width}x{height} (len={}), max_pixels={max_pixels}",
+            rgb8.len()
+        )));
+    }
+    if width.saturating_mul(height) <= max_pixels {
+        return Ok((rgb8.to_vec(), width, height));
+    }
+    let scale = ((max_pixels as f64) / ((width as f64) * (height as f64))).sqrt();
+    let mut dst_w = ((width as f64) * scale).floor().max(1.0) as usize;
+    let mut dst_h = ((height as f64) * scale).floor().max(1.0) as usize;
+    while dst_w.saturating_mul(dst_h) > max_pixels {
+        if dst_w >= dst_h && dst_w > 1 {
+            dst_w -= 1;
+        } else if dst_h > 1 {
+            dst_h -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut out = vec![0u8; dst_w * dst_h * 3];
+    for dy in 0..dst_h {
+        let y0 = dy * height / dst_h;
+        let y1 = ((dy + 1) * height / dst_h).max(y0 + 1).min(height);
+        for dx in 0..dst_w {
+            let x0 = dx * width / dst_w;
+            let x1 = ((dx + 1) * width / dst_w).max(x0 + 1).min(width);
+            let mut sum = [0u64; 3];
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let off = (sy * width + sx) * 3;
+                    sum[0] += u64::from(rgb8[off]);
+                    sum[1] += u64::from(rgb8[off + 1]);
+                    sum[2] += u64::from(rgb8[off + 2]);
+                    count += 1;
+                }
+            }
+            let dst_off = (dy * dst_w + dx) * 3;
+            for c in 0..3 {
+                out[dst_off + c] = ((sum[c] + count / 2) / count) as u8;
+            }
+        }
+    }
+    Ok((out, dst_w, dst_h))
+}
+
+/// Area interpolation matching PyTorch `F.interpolate(..., mode="area")` on planar CHW `f32`.
+pub fn resize_area_chw_f32(
+    src: &[f32],
+    channels: usize,
+    src_h: usize,
+    src_w: usize,
+    dst_h: usize,
+    dst_w: usize,
+) -> Result<Vec<f32>> {
+    let expected = channels
+        .checked_mul(src_h)
+        .and_then(|v| v.checked_mul(src_w))
+        .ok_or_else(|| MediaError::Geometry("resize_area_chw_f32 src overflow".into()))?;
+    let out_len = channels
+        .checked_mul(dst_h)
+        .and_then(|v| v.checked_mul(dst_w))
+        .ok_or_else(|| MediaError::Geometry("resize_area_chw_f32 dst overflow".into()))?;
+    if channels == 0 || src_h == 0 || src_w == 0 || dst_h == 0 || dst_w == 0 || src.len() != expected
+    {
+        return Err(MediaError::Geometry(format!(
+            "resize_area_chw_f32 invalid shape: len={} for [{channels}, {src_h}, {src_w}] -> [{channels}, {dst_h}, {dst_w}]",
+            src.len()
+        )));
+    }
+    if src_h == dst_h && src_w == dst_w {
+        return Ok(src.to_vec());
+    }
+    let mut out = vec![0.0_f32; out_len];
+    let y_bounds: Vec<(usize, usize)> = (0..dst_h)
+        .map(|dy| {
+            let y0 = (dy * src_h) / dst_h;
+            let y1 = ((dy + 1) * src_h).div_ceil(dst_h).max(y0 + 1).min(src_h);
+            (y0, y1)
+        })
+        .collect();
+    let x_bounds: Vec<(usize, usize)> = (0..dst_w)
+        .map(|dx| {
+            let x0 = (dx * src_w) / dst_w;
+            let x1 = ((dx + 1) * src_w).div_ceil(dst_w).max(x0 + 1).min(src_w);
+            (x0, x1)
+        })
+        .collect();
+    for c in 0..channels {
+        let s_base = c * src_h * src_w;
+        let o_base = c * dst_h * dst_w;
+        for (dy, &(y0, y1)) in y_bounds.iter().enumerate() {
+            for (dx, &(x0, x1)) in x_bounds.iter().enumerate() {
+                let mut sum = 0.0_f64;
+                for sy in y0..y1 {
+                    let row = &src[s_base + sy * src_w..s_base + (sy + 1) * src_w];
+                    for &v in &row[x0..x1] {
+                        sum += f64::from(v);
+                    }
+                }
+                let area = ((y1 - y0) * (x1 - x0)) as f64;
+                out[o_base + dy * dst_w + dx] = (sum / area) as f32;
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Crop, Restore, Center-Crop & Replicate-Pad Helpers
+// ============================================================================
+
+/// Crop an interleaved 8-bit RGB image `[height * width * 3]` to `region`.
+pub fn crop_rgb_u8(
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    region: CropRegion,
+) -> Result<Vec<u8>> {
+    let expected = width
+        .checked_mul(height)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("RGB crop dimensions overflow".into()))?;
+    if rgb.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "RGB buffer length {} != expected {} ({width}x{height}x3)",
+            rgb.len(),
+            expected
+        )));
+    }
+    if region.width == 0
+        || region.height == 0
+        || region.x.saturating_add(region.width) > width
+        || region.y.saturating_add(region.height) > height
+    {
+        return Err(MediaError::Geometry(format!(
+            "crop region {region:?} out of bounds for {width}x{height}"
+        )));
+    }
+    let mut out = Vec::with_capacity(region.width * region.height * 3);
+    for dy in 0..region.height {
+        let src_start = ((region.y + dy) * width + region.x) * 3;
+        let src_end = src_start + region.width * 3;
+        out.extend_from_slice(&rgb[src_start..src_end]);
+    }
+    Ok(out)
+}
+
+/// Paste a cropped RGB patch `[region.height * region.width * 3]` back into a copy of `base_rgb`
+/// at `region`.
+pub fn restore_rgb_u8(
+    base_rgb: &[u8],
+    width: usize,
+    height: usize,
+    patch_rgb: &[u8],
+    region: CropRegion,
+) -> Result<Vec<u8>> {
+    let expected_base = width
+        .checked_mul(height)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("RGB restore base dimensions overflow".into()))?;
+    let expected_patch = region
+        .width
+        .checked_mul(region.height)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("RGB restore patch dimensions overflow".into()))?;
+    if base_rgb.len() != expected_base {
+        return Err(MediaError::Geometry(format!(
+            "base RGB length {} != expected {}",
+            base_rgb.len(),
+            expected_base
+        )));
+    }
+    if patch_rgb.len() != expected_patch {
+        return Err(MediaError::Geometry(format!(
+            "patch RGB length {} != expected {}",
+            patch_rgb.len(),
+            expected_patch
+        )));
+    }
+    if region.width == 0
+        || region.height == 0
+        || region.x.saturating_add(region.width) > width
+        || region.y.saturating_add(region.height) > height
+    {
+        return Err(MediaError::Geometry(format!(
+            "restore region {region:?} out of bounds for {width}x{height}"
+        )));
+    }
+
+    let mut out = base_rgb.to_vec();
+    for dy in 0..region.height {
+        let dst_start = ((region.y + dy) * width + region.x) * 3;
+        let src_start = dy * region.width * 3;
+        out[dst_start..dst_start + region.width * 3]
+            .copy_from_slice(&patch_rgb[src_start..src_start + region.width * 3]);
+    }
+    Ok(out)
+}
+
+/// Center-crop an interleaved RGB8 buffer (`[src_h, src_w, 3]`) to `(dst_w, dst_h)`.
+pub fn center_crop_rgb_u8(
+    rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<u8>> {
+    if dst_w > src_w || dst_h > src_h || dst_w == 0 || dst_h == 0 {
+        return Err(MediaError::Geometry(format!(
+            "invalid center crop {dst_w}x{dst_h} from {src_w}x{src_h}"
+        )));
+    }
+    let region = CropRegion {
+        x: ((src_w - dst_w) / 2) as usize,
+        y: ((src_h - dst_h) / 2) as usize,
+        width: dst_w as usize,
+        height: dst_h as usize,
+    };
+    crop_rgb_u8(rgb, src_w as usize, src_h as usize, region)
+}
+
+/// Replicate-pad an NCHW `[1, C, H, W]` buffer on the bottom/right whenever `H < min_side || W < min_side`.
+///
+/// Returns `(padded_nchw, padded_h, padded_w)`. Matches `F.pad(x, (0, pad_w, 0, pad_h), mode="replicate")`.
+pub fn replicate_pad_nchw_f32(
+    nchw: &[f32],
+    channels: usize,
+    height: usize,
+    width: usize,
+    min_side: usize,
+) -> Result<(Vec<f32>, usize, usize)> {
+    let expected = channels
+        .checked_mul(height)
+        .and_then(|v| v.checked_mul(width))
+        .ok_or_else(|| MediaError::Geometry("replicate_pad_nchw_f32 size overflow".into()))?;
+    if height == 0 || width == 0 || nchw.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "replicate_pad_nchw_f32 invalid input: len={}, shape=[1, {channels}, {height}, {width}]",
+            nchw.len()
+        )));
+    }
+    let out_h = height.max(min_side);
+    let out_w = width.max(min_side);
+    if out_h == height && out_w == width {
+        return Ok((nchw.to_vec(), out_h, out_w));
+    }
+    let out_len = channels
+        .checked_mul(out_h)
+        .and_then(|v| v.checked_mul(out_w))
+        .ok_or_else(|| MediaError::Geometry("replicate_pad_nchw_f32 out overflow".into()))?;
+    let mut out = vec![0.0_f32; out_len];
+    for c in 0..channels {
+        let src_c = &nchw[c * height * width..(c + 1) * height * width];
+        let dst_c = &mut out[c * out_h * out_w..(c + 1) * out_h * out_w];
+        for r in 0..out_h {
+            let sr = r.min(height - 1);
+            let src_row = &src_c[sr * width..(sr + 1) * width];
+            let dst_row = &mut dst_c[r * out_w..(r + 1) * out_w];
+            dst_row[..width].copy_from_slice(src_row);
+            let edge_val = src_row[width - 1];
+            dst_row[width..].fill(edge_val);
+        }
+    }
+    Ok((out, out_h, out_w))
+}
+
+/// Padding mirror mode for [`pad_rgb8`] (matching NumPy `numpy.pad`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PadMode {
+    /// Mirror around the edge pixel without repeating it (`numpy.pad(..., mode="reflect")`:
+    /// `..., 2, 1, | 0, 1, 2, ...`).
+    Reflect,
+    /// Mirror including the edge pixel (`numpy.pad(..., mode="symmetric")`:
+    /// `..., 1, 0, | 0, 1, 2, ...`).
+    Symmetric,
+}
+
+#[inline]
+fn map_pad_coord(i: i64, n: i64, mode: PadMode) -> usize {
+    if n <= 1 {
+        return 0;
+    }
+    let mut idx = i;
+    match mode {
+        PadMode::Reflect => {
+            while idx < 0 || idx >= n {
+                if idx < 0 {
+                    idx = -idx;
+                } else {
+                    idx = 2 * (n - 1) - idx;
+                }
+            }
+        }
+        PadMode::Symmetric => {
+            while idx < 0 || idx >= n {
+                if idx < 0 {
+                    idx = -idx - 1;
+                } else {
+                    idx = 2 * n - 1 - idx;
+                }
+            }
+        }
+    }
+    idx as usize
+}
+
+/// Reflect- or symmetric-pad an interleaved RGB8 image `[src_h, src_w, 3]` into `[dst_h, dst_w, 3]`
+/// with `(left, top)` offsets, matching `numpy.pad(..., mode="reflect" | "symmetric")`.
+pub fn pad_rgb8(
+    rgb: &[u8],
+    src_size: (u32, u32),
+    dst_size: (u32, u32),
+    offset: (u32, u32),
+    mode: PadMode,
+) -> Result<Vec<u8>> {
+    let (src_w, src_h) = src_size;
+    let (dst_w, dst_h) = dst_size;
+    let (left, top) = offset;
+    let (sw, sh, dw, dh) = (src_w as usize, src_h as usize, dst_w as usize, dst_h as usize);
+    let expected_src = sw
+        .checked_mul(sh)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("pad_rgb8 src dimensions overflow".into()))?;
+    let dst_len = dw
+        .checked_mul(dh)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("pad_rgb8 dst dimensions overflow".into()))?;
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || rgb.len() != expected_src {
+        return Err(MediaError::Geometry(format!(
+            "pad_rgb8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
+            rgb.len()
+        )));
+    }
+    let mut out = vec![0u8; dst_len];
+    for y in 0..dh {
+        let sy = map_pad_coord(y as i64 - i64::from(top), sh as i64, mode);
+        for x in 0..dw {
+            let sx = map_pad_coord(x as i64 - i64::from(left), sw as i64, mode);
+            let src_off = (sy * sw + sx) * 3;
+            let dst_off = (y * dw + x) * 3;
+            out[dst_off..dst_off + 3].copy_from_slice(&rgb[src_off..src_off + 3]);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resizers_preserve_constant_fields_and_rounding_modes() {
+        assert_eq!(RoundingMode::HalfAwayFromZero.round_f64_to_u8(2.5), 3);
+        assert_eq!(RoundingMode::TiesToEven.round_f64_to_u8(2.5), 2);
+        assert_eq!(RoundingMode::TiesToEven.round_f64_to_u8(3.5), 4);
+
+        let solid = [42u8, 128, 200].repeat(4 * 4);
+        let l_rgb = resize_lanczos3_rgb8(&solid, 4, 4, 8, 6, RoundingMode::TiesToEven).unwrap();
+        assert_eq!(l_rgb, [42u8, 128, 200].repeat(8 * 6));
+
+        let b_rgb =
+            resize_bilinear_rgb8(&solid, 4, 4, 8, 6, RoundingMode::HalfAwayFromZero).unwrap();
+        assert_eq!(b_rgb, [42u8, 128, 200].repeat(8 * 6));
+
+        let plane = vec![77u8; 4 * 4];
+        let l_p = resize_lanczos3_plane_u8(&plane, 4, 4, 6, 5, RoundingMode::TiesToEven).unwrap();
+        assert_eq!(l_p, vec![77u8; 6 * 5]);
+
+        let f32_solid = vec![0.5f32; 4 * 4 * 3];
+        let bic = resize_bicubic_interleaved_f32(&f32_solid, 4, 4, 7, 5, 3).unwrap();
+        assert!(bic.iter().all(|&v| (v - 0.5).abs() < 1e-5));
+
+        let (down, dw, dh) = downsample_rgb8_max_pixels(&solid, 4, 4, 4).unwrap();
+        assert!(dw * dh <= 4);
+        assert_eq!(down, [42u8, 128, 200].repeat(dw * dh));
+
+        let cropped = center_crop_rgb_u8(&solid, 4, 4, 2, 2).unwrap();
+        assert_eq!(cropped.len(), 2 * 2 * 3);
+        let (padded, ph, pw) = replicate_pad_nchw_f32(&[1.0, 2.0, 3.0, 4.0], 1, 2, 2, 4).unwrap();
+        assert_eq!((ph, pw), (4, 4));
+        assert_eq!(padded[3], 2.0);
+        assert_eq!(padded[3 * 4 + 3], 4.0);
+
+        // Reflect vs Symmetric RGB8 padding
+        let row = [10u8, 0, 0, 20, 0, 0, 30, 0, 0];
+        let refl = pad_rgb8(&row, (3, 1), (5, 1), (1, 0), PadMode::Reflect).unwrap();
+        assert_eq!(
+            [refl[0], refl[3], refl[6], refl[9], refl[12]],
+            [20, 10, 20, 30, 20]
+        );
+        let symm = pad_rgb8(&row, (3, 1), (5, 1), (1, 0), PadMode::Symmetric).unwrap();
+        assert_eq!(
+            [symm[0], symm[3], symm[6], symm[9], symm[12]],
+            [10, 10, 20, 30, 30]
+        );
+        // 1x1 edge case must never panic or underflow in either mode, and zero dims must fail.
+        let px1 = [7u8, 8, 9];
+        assert_eq!(
+            pad_rgb8(&px1, (1, 1), (4, 4), (1, 1), PadMode::Reflect).unwrap(),
+            px1.repeat(16)
+        );
+        assert_eq!(
+            pad_rgb8(&px1, (1, 1), (4, 4), (1, 1), PadMode::Symmetric).unwrap(),
+            px1.repeat(16)
+        );
+        assert!(pad_rgb8(&[], (0, 1), (4, 4), (0, 0), PadMode::Reflect).is_err());
+        assert!(pad_rgb8(&px1, (1, 1), (0, 4), (0, 0), PadMode::Symmetric).is_err());
+    }
+}

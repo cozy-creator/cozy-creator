@@ -18,7 +18,26 @@ use nvml_wrapper::{
     error::NvmlError,
     struct_wrappers::device::{MemoryInfo, ProcessInfo},
 };
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, OnceLock},
+};
+
+static NVML: OnceLock<Nvml> = OnceLock::new();
+static NVML_INIT: Mutex<()> = Mutex::new(());
+
+/// Returns the process-wide NVML handle, initializing it once on first success.
+pub(super) fn nvml() -> std::result::Result<&'static Nvml, NvmlError> {
+    if let Some(nvml) = NVML.get() {
+        return Ok(nvml);
+    }
+    let _guard = NVML_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(nvml) = NVML.get() {
+        return Ok(nvml);
+    }
+    let initialized = Nvml::init()?;
+    Ok(NVML.get_or_init(|| initialized))
+}
 
 /// One GPU: machine.proto `Gpu` fields 1-6, plus the memory class.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,7 +97,7 @@ pub fn probe(visible: Option<&str>) -> (Vec<Gpu>, Vec<String>) {
     if let Some(gpus) = apple() {
         return (gpus, vec![]);
     }
-    let nvml = match Nvml::init() {
+    let nvml = match nvml() {
         Ok(nvml) => nvml,
         Err(
             NvmlError::LibloadingError(_) | NvmlError::DriverNotLoaded | NvmlError::LibraryNotFound,
@@ -129,7 +148,7 @@ pub fn probe(visible: Option<&str>) -> (Vec<Gpu>, Vec<String>) {
 /// NVLink, as NVML reports peer access; false for fewer than two, or when NVML cannot say.
 pub fn nvlinked(entries: &[&str]) -> bool {
     use nvml_wrapper::enum_wrappers::device::{P2pCapabilitiesIndex, P2pStatus};
-    let Ok(nvml) = Nvml::init() else { return false };
+    let Ok(nvml) = nvml() else { return false };
     let devices: Option<Vec<_>> = entries
         .iter()
         .map(|entry| match entry.parse::<u32>() {
@@ -155,10 +174,10 @@ fn apple() -> Option<Vec<Gpu>> {
     None
 }
 
-/// One GPU opened for repeated reads (TensorD's memory sampler reads it every second). NVML
-/// stays loaded while it lives.
+/// One GPU opened for repeated reads (Engine's memory sampler reads it every second). Shares
+/// the process-wide NVML handle.
 pub struct Device {
-    nvml: Nvml,
+    nvml: &'static Nvml,
     index: u32,
 }
 
@@ -178,7 +197,7 @@ pub struct Reading {
 impl Device {
     /// `entry` as `CUDA_VISIBLE_DEVICES` spells it: an index, or a `GPU-…` UUID.
     pub fn open(entry: &str) -> Result<Self> {
-        let nvml = Nvml::init().map_err(failed("init"))?;
+        let nvml = nvml().map_err(failed("init"))?;
         let device = match entry.parse::<u32>() {
             Ok(index) => nvml.device_by_index(index),
             Err(_) => nvml.device_by_uuid(entry),
@@ -522,11 +541,27 @@ enum Source {
     Recorded(Vec<Vec<Sample>>),
 }
 
+/// Per-row source owned alongside its `Used` record so filtering out an unreadable GPU can never
+/// shift subsequent rows onto a different device.
+enum RowSource {
+    Live(Device),
+    Recorded(Vec<Sample>),
+}
+
+struct Row {
+    source: RowSource,
+    used: Used,
+    clocks: Clocks,
+    limit: u32,
+    next: usize,
+    said: bool,
+}
+
 /// A call's GPUs, read every 100 ms on a thread of its own from [`Peak::watch`] until
 /// [`Peak::end`] (or its drop). A GPU NVML cannot open is left out.
 pub struct Peak {
-    stop: std::sync::mpsc::Sender<()>,
-    thread: std::thread::JoinHandle<Vec<Used>>,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<Vec<Used>>>,
 }
 
 impl Peak {
@@ -554,64 +589,93 @@ impl Peak {
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let thread = std::thread::Builder::new().name("gpu-peak".into()).spawn(move || {
             let source = source();
-            // Each GPU's row, readings, card maximum, place in its recording, and whether it was said slowed.
-            let mut rows: Vec<(Used, Clocks, u32, usize, bool)> = match &source {
-                Source::Live(devices) => devices.iter()
+            // Each GPU's row owns its device/recording source so filtering never misaligns indices.
+            let mut rows: Vec<Row> = match source {
+                Source::Live(devices) => devices
+                    .into_iter()
                     .filter_map(|d| {
                         let bytes = d.used().ok()?;
                         let gpu = d.nvml.device_by_index(d.index).ok();
                         let limit = gpu.as_ref().and_then(|gpu| gpu.max_clock_info(Clock::SM).ok()).unwrap_or(0);
                         let watts = |mw: std::result::Result<u32, NvmlError>| mw.map_or(0, |mw| mw / 1000);
                         let power = gpu.as_ref().map_or((0, 0), |gpu| (watts(gpu.enforced_power_limit()), watts(gpu.power_management_limit_default())));
-                        Some((Used { gpu: d.index, before_bytes: bytes, peak_bytes: bytes, ..Used::default() }, Clocks::new(power), limit, 0, false))
+                        let index = d.index;
+                        Some(Row {
+                            source: RowSource::Live(d),
+                            used: Used { gpu: index, before_bytes: bytes, peak_bytes: bytes, ..Used::default() },
+                            clocks: Clocks::new(power),
+                            limit,
+                            next: 0,
+                            said: false,
+                        })
                     })
                     .collect(),
-                Source::Recorded(gpus) => gpus.iter()
+                Source::Recorded(gpus) => gpus
+                    .into_iter()
+                    .filter(|samples| !samples.is_empty())
                     .map(|samples| {
                         let first = &samples[0];
                         let power = (first.power_limit_w, first.power_default_w);
-                        (Used { gpu: first.gpu, before_bytes: first.used_bytes, peak_bytes: first.used_bytes, ..Used::default() }, Clocks::new(power), first.sm_mhz_limit, 0, false)
+                        let used = Used { gpu: first.gpu, before_bytes: first.used_bytes, peak_bytes: first.used_bytes, ..Used::default() };
+                        let limit = first.sm_mhz_limit;
+                        Row {
+                            source: RowSource::Recorded(samples),
+                            used,
+                            clocks: Clocks::new(power),
+                            limit,
+                            next: 0,
+                            said: false,
+                        }
                     })
                     .collect(),
             };
             while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(std::time::Duration::from_millis(EVERY_MS)) {
-                for (at, (row, clocks, limit, next, said)) in rows.iter_mut().enumerate() {
-                    match &source {
-                        Source::Live(devices) => {
-                            row.peak_bytes = row.peak_bytes.max(devices[at].used().unwrap_or(0));
-                            clocks.read(&devices[at]);
+                for row in &mut rows {
+                    match &row.source {
+                        RowSource::Live(device) => {
+                            row.used.peak_bytes = row.used.peak_bytes.max(device.used().unwrap_or(0));
+                            row.clocks.read(device);
                         }
-                        Source::Recorded(gpus) => {
-                            let sample = &gpus[at][*next % gpus[at].len()];
-                            *next += 1;
-                            row.peak_bytes = row.peak_bytes.max(sample.used_bytes);
-                            *limit = (*limit).max(sample.sm_mhz_limit);
-                            clocks.add(sample.sm_mhz, sample.reasons(), sample.temperature_c, sample.power_w * 1000);
+                        RowSource::Recorded(samples) => {
+                            let sample = &samples[row.next % samples.len()];
+                            row.next += 1;
+                            row.used.peak_bytes = row.used.peak_bytes.max(sample.used_bytes);
+                            row.limit = row.limit.max(sample.sm_mhz_limit);
+                            row.clocks.add(sample.sm_mhz, sample.reasons(), sample.temperature_c, sample.power_w * 1000);
                         }
                     }
-                    if let Some(hot) = hot.as_mut().filter(|_| !*said) {
-                        let mut now = row.clone();
-                        clocks.fill(&mut now, *limit);
+                    if let Some(hot) = hot.as_mut().filter(|_| !row.said) {
+                        let mut now = row.used.clone();
+                        row.clocks.fill(&mut now, row.limit);
                         if now.slowed() {
-                            *said = true;
+                            row.said = true;
                             hot(&now);
                         }
                     }
                 }
             }
             rows.into_iter()
-                .map(|(mut row, clocks, limit, ..)| {
-                    clocks.fill(&mut row, limit);
-                    row
+                .map(|mut row| {
+                    row.clocks.fill(&mut row.used, row.limit);
+                    row.used
                 })
                 .collect()
         });
-        thread.ok().map(|thread| Peak { stop, thread })
+        thread.ok().map(|thread| Peak { stop: Some(stop), thread: Some(thread) })
     }
 
-    pub fn end(self) -> Vec<Used> {
-        drop(self.stop);
-        self.thread.join().unwrap_or_default()
+    pub fn end(mut self) -> Vec<Used> {
+        self.stop.take();
+        self.thread.take().and_then(|thread| thread.join().ok()).unwrap_or_default()
+    }
+}
+
+impl Drop for Peak {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -637,5 +701,34 @@ fn failed(op: &'static str) -> impl FnOnce(NvmlError) -> Error {
     move |error| Error::Gpu {
         op,
         detail: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peak_replay_tracks_each_gpu_and_drops_cleanly() {
+        let samples = vec![
+            Sample { gpu: 0, used_bytes: 100, sm_mhz: 1500, sm_mhz_limit: 2000, ..Sample::default() },
+            Sample { gpu: 0, used_bytes: 400, sm_mhz: 1600, sm_mhz_limit: 2000, ..Sample::default() },
+            Sample { gpu: 2, used_bytes: 200, sm_mhz: 1700, sm_mhz_limit: 2100, ..Sample::default() },
+            Sample { gpu: 2, used_bytes: 900, sm_mhz: 1800, sm_mhz_limit: 2100, ..Sample::default() },
+        ];
+        let peak = Peak::replay(samples.clone(), None).expect("replay starts");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let used = peak.end();
+        assert_eq!(used.len(), 2);
+        assert_eq!(used[0].gpu, 0);
+        assert_eq!(used[0].before_bytes, 100);
+        assert_eq!(used[0].peak_bytes, 400);
+        assert_eq!(used[1].gpu, 2);
+        assert_eq!(used[1].before_bytes, 200);
+        assert_eq!(used[1].peak_bytes, 900);
+
+        // Dropping without calling `.end()` stops and joins the sampling thread cleanly.
+        let peak = Peak::replay(samples, None).expect("replay starts");
+        drop(peak);
     }
 }

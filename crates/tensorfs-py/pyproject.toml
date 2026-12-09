@@ -6,10 +6,11 @@ backend-path = ["backend"]
 
 [project]
 name = "tensorfs"
-version = "0.27.0"
+version = "0.29.0"
 description = "Load, store and share model weights: a self-describing tensor format, a deduplicating local store and the tfs CLI"
 readme = "README.md"
-license = "MIT"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
 authors = [{ name = "Cozy Creator" }]
 requires-python = ">=3.10"
 keywords = ["model weights", "tensors", "safetensors", "quantization", "pytorch", "diffusers"]
@@ -41,6 +42,10 @@ Issues = "https://github.com/cozy-creator/cozy-creator/issues"
 manifest-path = "Cargo.toml"
 module-name = "tensorfs._ext"
 python-source = "python"
+# `varena` emits both `dylib` and `rlib` so standalone CPU binaries (`cozy`, `tfs`) can statically
+# link `varena::ledger`. The Python extension MUST dynamically link `libvarena.so` so every
+# frontend in the process (Python + C/Rust ABI clients) shares one device registry.
+rustc-args = ["-C", "prefer-dynamic"]
 # Dependencies are included explicitly with their canonical SONAME. Automatic repair
 # must not rename the process-wide allocator and create a second instance.
 auditwheel = "skip"

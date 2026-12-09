@@ -1,11 +1,11 @@
-# xs-189: what an idle cozy costs. Calcifer and TensorD with nothing to do, again with an idle executor after one
+# xs-189: what an idle cozy costs. Calcifer and Engine with nothing to do, again with an idle executor after one
 # weightless run, again after a model's download, and again with the page open as Paul keeps it, on an unlocked encrypted
 # project and a plain one: each cozy process's CPU time and wakeups over 60 s, after 30 s to settle, and its threads by name
 # (idle.py; idle.json, idle-warm.json, idle-downloaded.json, idle-page.json). By dispatch: a PR that changes a loop puts its
 # before and after in its Proof.
 idle_cost() {
 [ "$RUNNER_OS" = Linux ] || return 0
-step "an idle Calcifer and TensorD: CPU time and wakeups over 60 s (xs-189)"
+step "an idle Calcifer (with in-process local Engine): CPU time and wakeups over 60 s (xs-189)"
 python3 "$here/idle.py" 30 60 "$OUT/idle.json" 2> "$OUT/idle.err" || check "idle: $(tail -c 300 "$OUT/idle.err")"
 step "the same with an idle executor (xs-189)"
 cell idle-warm "$here/weightless/reverse" "text=idle$RANDOM" || return 0
@@ -22,7 +22,7 @@ idle_page() {
 local dir=$OUT/idle-page pw=$OUT/playwright chrome page
 chrome=$(web_chrome)
 [ -n "$chrome" ] && [ -x "$chrome" ] || { check "idle-page: no Google Chrome on this runner (${chrome:-none})"; return; }
-npm install -s --prefix "$pw" playwright-core@1.55.0 > "$OUT/idle-npm.log" 2>&1 || { check "idle-page: npm install playwright-core failed: $(tail -c 300 "$OUT/idle-npm.log")"; return; }
+pw=$(web_playwright core "$pw" "$OUT/idle-npm.log") || { check "idle-page: npm install playwright-core failed: $(tail -c 300 "$OUT/idle-npm.log")"; return; }
 # The project-encryption driver, as the projectvault shard's job installs it.
 [ "${GITHUB_ACTIONS:-}" != true ] || bash "$here/install-vault-driver.sh" > "$OUT/idle-driver.log" 2>&1 \
   || { check "idle-page: the encryption driver didn't install: $(tail -c 300 "$OUT/idle-driver.log")"; return; }

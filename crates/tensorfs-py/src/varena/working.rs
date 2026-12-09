@@ -1,7 +1,7 @@
 //! Torch callbacks contain no Python; Rust owns allocation and completion state.
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use pyo3::{prelude::*, types::PyDict};
 
@@ -74,6 +74,10 @@ fn _varena_refusal(py: Python<'_>, device: i32) -> PyResult<Option<std::collecti
         ("pools", r.pools as u64),
         ("caches", r.caches as u64),
         ("offered", u64::from(r.offered)),
+        // Host memory refused it too (the last resort): what it wanted, had free, and its limit; 0 when not.
+        ("host_wanted", r.host.map_or(0, |host| host.wanted)),
+        ("host_free", r.host.map_or(0, |host| host.free)),
+        ("host_limit", r.host.map_or(0, |host| host.limit)),
     ].into_iter().collect()))
 }
 
@@ -320,13 +324,6 @@ fn _varena_working_initialize(py: Python<'_>, device: i32) -> PyResult<()> {
     .map_err(|e| super::raise(py, e))
 }
 
-/// Runtime's Start: this GPU's context and this process's row, in the machine's mode.
-/// How large a block a module may be before its children bind instead: one eviction unit.
-#[pyfunction]
-fn _varena_unit_bytes() -> usize {
-    varena::working::UNIT_BYTES
-}
-
 /// A pool's size for a capture from an eager pass's measured peak.
 #[pyfunction]
 fn _varena_pool_bytes(peak: usize) -> usize {
@@ -361,6 +358,8 @@ fn _varena_public_keep(object: Py<PyAny>) -> (usize, usize) {
 
 #[pyfunction]
 fn _varena_activate(py: Python<'_>, device: i32, shared: bool) -> PyResult<()> {
+    #[cfg(feature = "store")]
+    varena::set_host_admit(super::host::admit);
     py.detach(|| {
         check()?;
         varena::activate(device, shared)
@@ -369,12 +368,18 @@ fn _varena_activate(py: Python<'_>, device: i32, shared: bool) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn _varena_request_boundary(py: Python<'_>, device: i32, begin: bool) {
+#[pyo3(signature = (device, begin, work=None, completed=false))]
+fn _varena_request_boundary(py: Python<'_>, device: i32, begin: bool, work: Option<String>, completed: bool) {
     py.detach(|| {
-        varena::request_boundary(device, begin);
+        varena::request_boundary(device, begin, work.as_deref(), completed);
         #[cfg(feature = "store")]
         super::host::boundary(begin);
     });
+}
+
+#[pyfunction]
+fn _varena_make_driver_room(py: Python<'_>, device: i32) -> PyResult<bool> {
+    py.detach(|| varena::make_driver_room(device)).map_err(|e| super::raise(py, e))
 }
 
 #[pyfunction]
@@ -384,6 +389,43 @@ fn _varena_working_ooms(py: Python<'_>, device: i32) -> PyResult<u64> {
         varena::working::ooms(device)
     })
     .map_err(|e| super::raise(py, e))
+}
+
+#[pyfunction]
+fn _varena_working_hosted(py: Python<'_>, device: i32) -> PyResult<u64> {
+    py.detach(|| {
+        check()?;
+        varena::working::hosted(device)
+    })
+    .map_err(|e| super::raise(py, e))
+}
+
+#[pyfunction]
+fn _varena_working_answered(py: Python<'_>, device: i32) -> PyResult<u64> {
+    py.detach(|| {
+        check()?;
+        varena::working::answered(device)
+    })
+    .map_err(|e| super::raise(py, e))
+}
+
+/// Whether this thread's allocations have a cheaper way out than pinned host memory; the previous setting.
+#[pyfunction]
+fn _varena_fallback(on: bool) -> bool {
+    varena::working::set_fallback(on)
+}
+
+/// None when the machine's host memory takes `nbytes` more (idle executors asked first), else the line
+/// that refuses it.
+#[pyfunction]
+fn _varena_host_admit(py: Python<'_>, nbytes: u64) -> Option<String> {
+    #[cfg(feature = "store")]
+    return py.detach(|| super::host::admit(nbytes).err().map(|short| short.to_string()));
+    #[cfg(not(feature = "store"))]
+    {
+        let _ = (py, nbytes);
+        None
+    }
 }
 
 #[pyfunction]
@@ -431,6 +473,7 @@ fn _varena_working_stats(
         ("reclaim_ns", stats.reclaim_ns),
         ("reclaim_longest_ns", stats.reclaim_longest_ns),
         ("reclaim_longest_step", stats.reclaim_longest_step),
+        ("reclaim_gpu_wait_ns", stats.reclaim_gpu_wait_ns),
         ("reclaim_completed_working_ns", stats.reclaim_step_ns[0]),
         ("reclaim_contentless_ns", stats.reclaim_step_ns[1]),
         ("reclaim_idle_pools_ns", stats.reclaim_step_ns[2]),
@@ -458,6 +501,13 @@ fn _varena_working_stats(
         ("cache_pending_bytes", stats.cache_pending_bytes as u64),
         ("cache_ready_bytes", stats.cache_ready_bytes as u64),
         ("caches", stats.caches as u64),
+        ("host_working_bytes", stats.host_working_bytes as u64),
+        ("host_working_peak", stats.host_working_peak as u64),
+        ("host_working_allocs", stats.host_working_allocs),
+        ("host_working_served", stats.host_working_served),
+        ("host_working_served_bytes", stats.host_working_served_bytes),
+        ("host_working_refusals", stats.host_working_refusals),
+        ("answered_ooms", stats.answered_ooms),
     ]
     .into())
 }
@@ -526,11 +576,6 @@ fn _varena_escapes_take<'py>(py: Python<'py>, device: i32, failed: bool) -> PyRe
         row.set_item("refused", record.refused.as_ref().map(|refused| verdict(py, refused)).transpose()?)?;
         Ok(row)
     }).collect()
-}
-
-#[pyfunction]
-fn _varena_fail_create_after(py: Python<'_>, device: i32, n: u64, times: u64) -> PyResult<()> {
-    py.detach(|| varena::fail_create_after(device, n, times)).map_err(|e| super::raise(py, e))
 }
 
 #[pyfunction]
@@ -623,6 +668,29 @@ fn _varena_working_pool_scratch(py: Python<'_>, device: i32, pool: (u64, u64), h
     py.detach(|| {
         check()?;
         varena::working::pool_scratch(device, pool, &held)
+    })
+    .map_err(|e| super::raise(py, e))
+}
+
+#[pyfunction]
+fn _varena_working_pool_capture_live(
+    py: Python<'_>,
+    device: i32,
+    pool: (u64, u64),
+    held: Vec<u64>,
+) -> PyResult<(usize, usize)> {
+    py.detach(|| {
+        check()?;
+        varena::working::pool_capture_live(device, pool, &held)
+    })
+    .map_err(|e| super::raise(py, e))
+}
+
+#[pyfunction]
+fn _varena_working_eager_blocks(py: Python<'_>, device: i32, ptrs: Vec<u64>) -> PyResult<Vec<u64>> {
+    py.detach(|| {
+        check()?;
+        varena::working::eager_blocks(device, &ptrs)
     })
     .map_err(|e| super::raise(py, e))
 }
@@ -793,25 +861,6 @@ fn split_observation<'py>(
     Ok(row)
 }
 
-#[pyclass(name = "_VarenaCallbackScope", module = "tensorfs._ext", frozen)]
-struct CallbackScope {
-    guard: Mutex<Option<varena::GlobalCaptureGuard>>,
-}
-#[pymethods]
-impl CallbackScope {
-    #[new]
-    fn new(py: Python<'_>, device: i32) -> PyResult<Self> {
-        let guard =
-            varena::enter_external_callback(device).map_err(|error| super::raise(py, error))?;
-        Ok(Self {
-            guard: Mutex::new(Some(guard)),
-        })
-    }
-    fn close(&self) {
-        self.guard.lock().unwrap_or_else(|e| e.into_inner()).take();
-    }
-}
-
 #[pyfunction]
 #[pyo3(signature = (device, key = None, *, mode = "eager"))]
 fn _varena_phase_enter(
@@ -912,18 +961,18 @@ pub(super) fn install(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_varena_split_begin, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_split_refused, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_split_end, module)?)?;
-    module.add_class::<CallbackScope>()?;
     module.add_function(wrap_pyfunction!(_varena_phase_enter, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_phase_leave, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_phase_invalidate, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_phase_forget, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_working_set_limit, module)?)?;
-    module.add_function(wrap_pyfunction!(_varena_fail_create_after, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_working_retire_stream, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_working_pool_arm, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_working_pool_short, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_working_pool_close, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_working_pool_scratch, module)?)?;
+    module.add_function(wrap_pyfunction!(_varena_working_pool_capture_live, module)?)?;
+    module.add_function(wrap_pyfunction!(_varena_working_eager_blocks, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_working_library_workspaces, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_working_pool_retain, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_working_pool_release, module)?)?;
@@ -933,12 +982,16 @@ pub(super) fn install(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_varena_poisoned, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_set_checks, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_check_counts, module)?)?;
-    module.add_function(wrap_pyfunction!(_varena_unit_bytes, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_pool_bytes, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_public_keep, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_request_boundary, module)?)?;
+    module.add_function(wrap_pyfunction!(_varena_make_driver_room, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_working_stats, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_working_ooms, module)?)?;
+    module.add_function(wrap_pyfunction!(_varena_working_answered, module)?)?;
+    module.add_function(wrap_pyfunction!(_varena_working_hosted, module)?)?;
+    module.add_function(wrap_pyfunction!(_varena_fallback, module)?)?;
+    module.add_function(wrap_pyfunction!(_varena_host_admit, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_working_reset_peak, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_site_id, module)?)?;
     module.add_function(wrap_pyfunction!(_varena_set_site, module)?)?;

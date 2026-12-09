@@ -3,8 +3,7 @@
 
 use std::collections::{btree_map::Entry, BTreeMap};
 
-use super::Dst;
-use super::{Copy, ReadOpts, ReadStats, Src};
+use super::{Copy, Dst, FillDestination, ReadOpts, ReadStats, Src};
 use crate::format::{self, Body, Location, Tensor};
 use crate::store::{Checkpoint, Error, Result};
 
@@ -26,6 +25,21 @@ impl Checkpoint {
     /// # Safety
     /// As [`super::read`].
     pub unsafe fn read_into(&self, targets: &[Target], opts: &ReadOpts) -> Result<ReadStats> {
+        // SAFETY: per the contract.
+        unsafe { self.read_into_with(targets, opts, None) }
+    }
+
+    /// Every target's bytes through the engine ([`super::read_with`]), routing any non-host
+    /// destinations through `destination`.
+    ///
+    /// # Safety
+    /// As [`super::read_with`].
+    pub unsafe fn read_into_with(
+        &self,
+        targets: &[Target],
+        opts: &ReadOpts,
+        destination: Option<&dyn FillDestination>,
+    ) -> Result<ReadStats> {
         let mut spans: Vec<(usize, u64, Dst)> = Vec::new();
         for t in targets {
             let at = stored(self.tensor(t.component, t.key)?, t)?;
@@ -55,7 +69,7 @@ impl Checkpoint {
             .map(|&(chunk, offset, dst)| Copy { src: Src::File(&files[&chunk], offset), dst })
             .collect();
         // SAFETY: per the contract.
-        unsafe { super::read(&copies, opts) }.map_err(|e| Error::Io {
+        unsafe { super::read_with(&copies, opts, false, None, None, destination) }.map_err(|e| Error::Io {
             op: "read",
             path: self.chunk_path(spans[e.copy].0),
             source: e.source,

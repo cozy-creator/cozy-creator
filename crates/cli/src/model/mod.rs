@@ -144,7 +144,7 @@ pub(crate) struct Show {
 pub(crate) struct ModelShow {
     #[command(flatten)]
     show: Show,
-    // Dev-only (DEV.md): the lane a machine resolves, as TensorD asks the Hub for a slot (cl-1076).
+    // Dev-only (DEV.md): the lane a machine resolves, as Engine asks the Hub for a slot (cl-1076).
     /// Only the lane a machine with these GPUs resolves, by compute capability (8.9; several: one machine's).
     #[arg(long, value_name = "CC[,CC…]")]
     gpu: Option<String>,
@@ -231,7 +231,7 @@ fn local_alias(text: &str) -> Result<String, String> {
         Some(_) => return Err("Use a local name; installing does not create a Hub model".into()),
         None => text,
     };
-    let model_id = api::model_ref::ModelId::parse(&format!("local/{name}")).map_err(|error| error.message)?;
+    let model_id = api::model_ref::ModelId::parse(&format!("local/{name}")).map_err(|error| error.into_message())?;
     Ok(model_id.to_string())
 }
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # e2e/cpu/run.sh: every package's entry points on the CPU, with tiny random weights (README "cpu"): with --cozy through
-# `cozy run --on local` and real TensorD (real.py), else through the Runtime's real executor and a stand-in TensorD
+# `cozy run --on local` and real Engine (real.py), else through the Runtime's real executor and a stand-in Engine
 # (drive.py). No GPU, no rental, no sign-in.
 #
 #   e2e/cpu/run.sh --out DIR --packages DIR --runtime R --tensorfs T [--cozy BIN --project DIR --stage-code BIN] [--envs DIR]
 #                  [--only pkg,...] [--cells entry/cell,...] [--jobs N] [--shard K/N] [--refs DIR] [--helpers pkg,...] [--record]
-#                  [--keep] [--lock fresh] [--lanes-key FILE | --public-lanes]
+#                  [--keep] [--lock fresh] [--lanes-key FILE | --public-lanes] [--mirror | --mirrored]
 # R and T: a wheel, a source dir (the Runtime), an exact release version, or `lock` (what each package's lock pins).
 # --cozy: a cozy whose Calcifer is up, signed in to the suite's Hub as its admin, and --project a project folder of it: each
 # package's cells run through it (real.py), its code is also uploaded and locked (cli.sh), and each slot's default lane
@@ -13,18 +13,20 @@
 # --lock fresh (a release's smoke, promote.sh; needs --cozy, and R and T release versions): that cozy locks each package
 # first and it runs from that lock, which must pin R and T from PyPI. Its committed lock isn't compared.
 # --shard K/N runs every Nth package from the Kth, slowest first: N runners share the suite (e2e.yaml's cpu shards). With
-# --cozy, the packages a stand-in TensorD runs (drive.py) take shard 1 and the rest the others.
+# --cozy, the packages a stand-in Engine runs (drive.py) take shard 1 and the rest the others.
 # --keep keeps each package's tiny weights, inputs and outputs (else only logs and replies stay);
 # --refs reads (and --record writes) references elsewhere than refs/; --helpers installs those packages from the
 # checkout over the releases the locks pin (a helper not yet published). e2e/lib.sh's other candidate flags are ignored.
 # A helper locked to the Hub's index comes from the checkout, before uv can contact production.
 # --lanes-key FILE: lanes.py reads tensorhub.com as the CI account (an RC's run, its held defaults NOTEs); --public-lanes: as
 # anyone, a default that isn't public failing (the release, before any package final).
+# --mirror (isolated.sh's first pass, th-412): each package's tiny builds published at the releases its cells read, and no cell
+# run, so the packages that default to them can publish first. --mirrored: that pass ran, so no package builds or publishes again.
 #
 # One line per cell: PASS|FAIL|SKIP <package> <entry> <cell> <seconds>s[: first error line]; the summary last.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-OUT='' PACKAGES='' RUNTIME='' TENSORFS='' ENVS=${XDG_CACHE_HOME:-$HOME/.cache}/cozy-e2e-cpu ONLY='' CELLS='' JOBS=2 SHARD=1/1 RECORD='' REFS='' HELPERS='' KEEP='' COZY='' PROJECT='' LOCK=''
+OUT='' PACKAGES='' RUNTIME='' TENSORFS='' ENVS=${XDG_CACHE_HOME:-$HOME/.cache}/cozy-e2e-cpu ONLY='' CELLS='' JOBS=2 SHARD=1/1 RECORD='' REFS='' HELPERS='' KEEP='' COZY='' PROJECT='' LOCK='' MIRROR='' MIRRORED=''
 RUN_CODE_STAGE=${RUN_CODE_STAGE:-} LANES=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -35,7 +37,9 @@ while [ $# -gt 0 ]; do
     --public-lanes) LANES=(--public); shift; continue ;;
     --record) RECORD=--record; shift; continue ;;
     --keep) KEEP=1; shift; continue ;;
-    --tensord | --pod-tensord | --release) ;;
+    --mirror) MIRROR=1; shift; continue ;;
+    --mirrored) MIRRORED=1; shift; continue ;;
+    --engine | --pod-engine | --release) ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
   shift 2
@@ -60,7 +64,7 @@ if [ -n "$COZY" ]; then
   RUN_CODE_STAGE=$(abs "$RUN_CODE_STAGE")
   [ -x "$RUN_CODE_STAGE" ] || { echo "--stage-code must name the API stage-code executable" >&2; exit 2; }
 fi
-# Each cell's calls and on-demand reads against its function's needs rules (drive.py `missed`): the evaluator TensorD answers
+# Each cell's calls and on-demand reads against its function's needs rules (drive.py `missed`): the evaluator Engine answers
 # them with (crates/needs), here as its example.
 if [ -z "${NEEDS_ANSWERS:-}" ]; then
   cargo build --locked --manifest-path "$HERE/../../Cargo.toml" -p needs --example needs-answers --target-dir "$OUT/needs-build" \
@@ -70,11 +74,11 @@ fi
 NEEDS_ANSWERS=$(abs "$NEEDS_ANSWERS")
 mkdir -p "$ENVS"
 REFS=$(mkdir -p "${REFS:-$HERE/refs}" && cd "${REFS:-$HERE/refs}" && pwd)
-export PACKAGES RUNTIME TENSORFS ENVS OUT RECORD CELLS HERE REFS HELPERS KEEP COZY PROJECT RUN_CODE_STAGE NEEDS_ANSWERS LOCK
+export PACKAGES RUNTIME TENSORFS ENVS OUT RECORD CELLS HERE REFS HELPERS KEEP COZY PROJECT RUN_CODE_STAGE NEEDS_ANSWERS LOCK MIRROR MIRRORED
 
 # A package's fixture is tiny/<its name, - and . as _>.py. Every package in the checkout runs, or --only's.
 fixture() { local f=${1//-/_}; echo "$HERE/tiny/${f//./_}.py"; }
-# A fixture that patches release geometry (PATCH, WAIVE: se-149) runs in the stand-in TensorD (drive.py) until its package
+# A fixture that patches release geometry (PATCH, WAIVE: se-149) runs in the stand-in Engine (drive.py) until its package
 # takes a tiny geometry itself; with no cozy, every package does.
 standin() { [ -z "$COZY" ] || grep -qE '^(PATCH|WAIVE)\b' "$(fixture "$1")" 2> /dev/null; }
 export -f fixture standin
@@ -90,7 +94,7 @@ packages=$(for q in $packages; do if [ -f "$PACKAGES/$q/pyproject.toml" ]; then 
 packages=$(echo $packages)
 packages="$(for q in $SLOWEST; do [[ " $packages " != *" $q "* ]] || echo "$q"; done) $(for q in $packages; do [[ " $SLOWEST " == *" $q "* ]] || echo "$q"; done)"
 every() { local n=$1 k=$2 i=0 q; shift 2; for q; do [ $((i % n)) != $((k - 1)) ] || echo "$q"; i=$((i + 1)); done; }
-# A stand-in's executors run outside cozy's contained machine, so TensorD counts them as the computer's other programs and
+# A stand-in's executors run outside cozy's contained machine, so Engine counts them as the computer's other programs and
 # lowers the machine's limit to keep its reserve beside them: minimax-h3's two ranks and the typechecks left a
 # minimax-h3-image run 1.2 GB (xs-217). With two shards or more, they never share a runner with the machine's packages.
 apart=$(for q in $packages; do ! standin "$q" || echo "$q"; done)
@@ -108,6 +112,8 @@ one() {
   local p=$1 out=$OUT/$1 env=$ENVS/$1 t
   rm -rf "$out"; mkdir -p "$out"
   if [ ! -f "$(fixture "$p")" ]; then echo "FAIL $p - fixture 0s: no tiny/$(basename "$(fixture "$p")")"; return 1; fi
+  # A stand-in Engine's package (drive.py) publishes nothing.
+  if [ -n "$MIRROR" ] && standin "$p"; then return 0; fi
   local pkg=$PACKAGES/$p runtime=$RUNTIME tensorfs=$TENSORFS pinned
   if [ "$LOCK" = fresh ]; then
     # A release's question (promote.sh): the cozy under test locks it, from a copy, and it runs from that lock.
@@ -124,7 +130,7 @@ one() {
   # A package taking first-party packages from the Hub's index is read as an RC machine reads it from its checkout (xs-195):
   # those sources are its sibling folders, and it is locked so. One whose committed lock leaves such a sibling out, unpublished
   # (stage.py's unpublished.txt), is installed so too, as Calcifer installs it (cl-1211): that lock holds neither the sibling
-  # nor what it brings in (qwen-image-2 imports birefnet's model, xs-217).
+  # nor what it brings in (xs-217).
   local read=$PACKAGES/$p staged staging='' envpkg=$pkg
   if ! staged=$(uv run -q --no-project --with 'packaging>=24' python -I "$HERE/stage.py" "$PACKAGES" "$p" "$out/staged" "$RUNTIME" "$TENSORFS"); then
     staging="staging it from the checkout failed"
@@ -151,6 +157,14 @@ one() {
     "$env/bin/python" "$HERE/provenance.py" "$out/environment.json" "$RUNTIME" "$TENSORFS" "$(fixture "$p")" \
       > "$out/provenance.log" 2>&1 || { echo "FAIL $p - environment-provenance 0s: $(tail -n1 "$out/provenance.log")"; return 1; }
   fi
+  if [ -n "$MIRROR" ]; then
+    [ -z "$staging" ] || return 0
+    CUDA_VISIBLE_DEVICES= nice -n 19 "$env/bin/cozy-runtime" --json describe --dir "$read" > "$out/interface.json" 2> "$out/describe.err" \
+      && CUDA_VISIBLE_DEVICES= nice -n 19 "$env/bin/python" "$HERE/real.py" "$COZY" "$PROJECT" "$PACKAGES/$p" "$pkg" "$out/interface.json" \
+        "$(fixture "$p")" "$out" --refs "$REFS" ${CELLS:+--only "$CELLS"} --mirror-only 2> "$out/drive.err" \
+      || echo "FAIL $p - mirror 0s: $(cat "$out/describe.err" "$out/drive.err" 2> /dev/null | grep . | tail -n1 | cut -c1-300)"
+    return 0
+  fi
   # The driver and the package's fixture, strictly typed against the package's own environment, beside its cells (one
   # core for a minute, cold).
   (s=$SECONDS; code=0
@@ -175,12 +189,12 @@ one() {
     return 1
   fi
   echo "PASS $p - describe $((SECONDS - t))s"
-  # With a cozy, each cell runs as a person runs it (real.py: `cozy run <package dir>/<function> --on local`, real TensorD,
+  # With a cozy, each cell runs as a person runs it (real.py: `cozy run <package dir>/<function> --on local`, real Engine,
   # its tiny models published on the suite's Hub), but a stand-in's (`standin`).
   local driver=(drive.py "$PACKAGES/$p")
   standin "$p" || driver=(real.py "$COZY" "$PROJECT" "$PACKAGES/$p" "$pkg")
   CUDA_VISIBLE_DEVICES= nice -n 19 "$env/bin/python" "$HERE/${driver[0]}" "${driver[@]:1}" "$out/interface.json" \
-    "$(fixture "$p")" "$out" --refs "$REFS" ${CELLS:+--only "$CELLS"} $RECORD 2> "$out/drive.err" || true
+    "$(fixture "$p")" "$out" --refs "$REFS" ${CELLS:+--only "$CELLS"} $RECORD ${MIRRORED:+--mirrored} 2> "$out/drive.err" || true
   # The driver catches each cell's failure; a traceback of its own is one it did not, and every cell after it is lost.
   ! grep -q '^Traceback' "$out/drive.err" || echo "FAIL $p - drive 0s: $(grep -v '^\s*$' "$out/drive.err" | tail -n1 | cut -c1-300)"
   [ -z "$COZY" ] || "$HERE/cli.sh" "$COZY" "$PROJECT" "$PACKAGES/$p" "$out"
@@ -194,14 +208,14 @@ started=$SECONDS
 for q in $absent; do echo "SKIP $q - package 0s: not applicable: the packages under test ($commit) carry no $q" | tee -a "$OUT/cells.txt"; done
 # The lane each slot's default resolves to on each GPU family, through cozy against tensorhub.com's releases (lanes.py,
 # cl-1076); `--cells lanes` runs it alone.
-if [ -n "$COZY" ] && [ -n "$packages" ] && { [ -z "$CELLS" ] || [[ ",$CELLS," == *,lanes,* ]]; }; then
+if [ -z "$MIRROR" ] && [ -n "$COZY" ] && [ -n "$packages" ] && { [ -z "$CELLS" ] || [[ ",$CELLS," == *,lanes,* ]]; }; then
   python3 -I "$HERE/lanes.py" --cozy "$COZY" --project "$PROJECT" --packages "$PACKAGES" --out "$OUT/lanes" "${LANES[@]}" $packages \
     | tee -a "$OUT/cells.txt" || true
 fi
 if [ "$CELLS" != lanes ]; then
   printf '%s\n' $packages | xargs -P "$JOBS" -I{} bash -c 'one "$@"' _ {} | tee -a "$OUT/cells.txt" || true
   # Static: the TensorFS names the Runtime reads, against the candidate TensorFS (in any package's environment).
-  for q in $packages; do
+  [ -n "$MIRROR" ] || for q in $packages; do
     py=$ENVS/$q/bin/python
     [ -x "$py" ] || continue
     CUDA_VISIBLE_DEVICES= "$py" "$HERE/surface.py" "$("$py" -c 'import cozy_runtime, os; print(os.path.dirname(cozy_runtime.__file__))')" \
@@ -216,4 +230,4 @@ case ${cpu,,} in *amd*) refs="AMD's references" ;; *intel*) refs="Intel's refere
 said="cpu: $pass passed, $fail failed in $((SECONDS - started)) s on ${cpu:-an unnamed CPU} ($refs)"
 echo "$said"
 [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "### $said" >> "$GITHUB_STEP_SUMMARY"
-[ "$fail" = 0 ] && { [ "$pass" != 0 ] || [ -n "$absent" ]; }
+[ "$fail" = 0 ] && { [ -n "$MIRROR" ] || [ "$pass" != 0 ] || [ -n "$absent" ]; }

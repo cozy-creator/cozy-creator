@@ -172,7 +172,7 @@ idle_runs "$P" echo "$OUT/idle-echo.txt"
 grep -qx 'local completed' "$OUT/idle-echo.txt" || check "local idle: cozy run didn't run on local: $(tr '\n' ';' < "$OUT/idle-echo.txt")"
 }
 
-# gpu_use_follows (cl-1117; the user flow's 43996197790: kubera's drawer, open as it came up on its image's 0.25.0 TensorD, asked for its
+# gpu_use_follows (cl-1117; the user flow's 43996197790: kubera's drawer, open as it came up on its image's 0.25.0 Engine, asked for its
 # GPU use and was answered 404, a console error, and read nothing more after kubera updated). `GET /v1/machines/<name>/gpus` follows
 # the machine across its restarts and updates: one stream, open as the page's drawer opens it, reads stand-g's GPU use before stand-g's
 # machine stops and after its user's cozy starts it again. A stand-in has no GPU: each reading lists none.

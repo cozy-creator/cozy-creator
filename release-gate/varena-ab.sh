@@ -1,19 +1,19 @@
-# varena-ab.sh, a --cells hook: tensorfs-ab.sh's varena matrix for a change to TensorD and TensorFS together (a varena ledger
-# layout change, xs-189: a TensorD and an executor of different layouts don't meet), on one pod. An arm is a cozy binary and
+# varena-ab.sh, a --cells hook: tensorfs-ab.sh's varena matrix for a change to Engine and TensorFS together (a varena ledger
+# layout change, xs-189: an engine and an executor of different layouts don't meet), on one pod. An arm is a cozy binary and
 # a TensorFS wheel from one build, put on together by one `machine update`: the base (<cell>-released), e.g. the RC head's dev
 # build, and the candidate (<cell>). The same cells, prompts, seeds, caps and order (A B B A, each arm from a cold pod) as tensorfs-ab.sh. By hand, on a pod:
-#   AB_BASE_TENSORD=<cozy> AB_BASE_TENSORFS=<whl> AB_TENSORD=<cozy> AB_TENSORFS=<whl> \
+#   AB_BASE_ENGINE=<cozy> AB_BASE_TENSORFS=<whl> AB_ENGINE=<cozy> AB_TENSORFS=<whl> \
 #     gate.sh <SKU> --on <pod> --suite inputs --only varena-ab --establish --cells release-gate/varena-ab.sh
 # AB_SKIP="ab-h3-off …" leaves out rows a run already has.
 ONLY=  # the suites' --only chose their cells, not these
 AB_PASS=0  # the second pass of a row (A B B A) takes other seeds
 ab_version() { case $1 in *.whl) basename "$1" | cut -d- -f2 ;; *) "$1" --version | awk '{print $2}' ;; esac; }
-for f in "${AB_BASE_TENSORD:-}" "${AB_BASE_TENSORFS:-}" "${AB_TENSORD:-}" "${AB_TENSORFS:-}"; do
-  [ -f "$f" ] || { expect varena-ab FAIL "needs AB_BASE_TENSORD, AB_BASE_TENSORFS, AB_TENSORD and AB_TENSORFS files (${f:-unset})"; return 0; }
+for f in "${AB_BASE_ENGINE:-}" "${AB_BASE_TENSORFS:-}" "${AB_ENGINE:-}" "${AB_TENSORFS:-}"; do
+  [ -f "$f" ] || { expect varena-ab FAIL "needs AB_BASE_ENGINE, AB_BASE_TENSORFS, AB_ENGINE and AB_TENSORFS files (${f:-unset})"; return 0; }
 done
-chmod +x "$AB_BASE_TENSORD" "$AB_TENSORD"
-AB_BASE="$AB_BASE_TENSORD $AB_BASE_TENSORFS $(ab_version "$AB_BASE_TENSORD") $(ab_version "$AB_BASE_TENSORFS")"
-AB_CAND="$AB_TENSORD $AB_TENSORFS $(ab_version "$AB_TENSORD") $(ab_version "$AB_TENSORFS")"
+chmod +x "$AB_BASE_ENGINE" "$AB_ENGINE"
+AB_BASE="$AB_BASE_ENGINE $AB_BASE_TENSORFS $(ab_version "$AB_BASE_ENGINE") $(ab_version "$AB_BASE_TENSORFS")"
+AB_CAND="$AB_ENGINE $AB_TENSORFS $(ab_version "$AB_ENGINE") $(ab_version "$AB_TENSORFS")"
 [ "$(cut -d' ' -f3- <<< "$AB_BASE")" != "$(cut -d' ' -f3- <<< "$AB_CAND")" ] || { expect varena-ab FAIL "both arms are $(cut -d' ' -f3- <<< "$AB_BASE")"; return 0; }
 # ab_on <cozy> <tensorfs> <cozy version> <tensorfs version> <GiB|off>: a restart onto that pair under that cap, as `machine show` says.
 ab_on() {
@@ -22,7 +22,7 @@ ab_on() {
   # restart, and a settle after it (what the ended executors still wrote) must leave none (machines.sh `pod_derived`; 44006261838 compared a cold arm with a warm).
   [ -n "$(pod_derived "$CLI" "$M" reset)" ] || { log "varena-ab: no derived-state reset on $M (an --ssh rental)"; return 1; }
   [ "$5" = off ] || want=$(($5 << 30))
-  "$CLI" --json machine update "$M" --tensord "$1" --tensorfs "$2" --gpu-memory-limit "$([ "$5" = off ] && echo off || echo "${5}GiB")" -y \
+  "$CLI" --json machine update "$M" --engine "$1" --tensorfs "$2" --gpu-memory-limit "$([ "$5" = off ] && echo off || echo "${5}GiB")" -y \
     > ab-update.json 2> ab-update.log || { log "varena-ab: update to $3/$4 at $5: $(tail -c 300 ab-update.log | tr '\n' ' ')"; return 1; }
   for i in $(seq 36); do
     show=$("$CLI" --json machine show "$M" 2> /dev/null)

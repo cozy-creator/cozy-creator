@@ -75,6 +75,10 @@ pub(crate) async fn end(ctx: &Context, name: &str, force: bool) -> Result<ExitCo
 
 /// How long an end waits for its Hub to affirm the pod gone once it releases it (not while it waits for outputs to land).
 const RELEASE_WAIT: Duration = Duration::from_secs(300);
+/// The longest `torch` waits for `local` to be ready, as Calcifer waits on a start that moves (`local::START`).
+const TORCH_WAIT: Duration = Duration::from_secs(300);
+/// The pause before a stream that closed or fell behind is subscribed again, so one that keeps closing is no tight loop.
+const RESUBSCRIBE: Duration = Duration::from_millis(250);
 
 /// The machine an end was asked of, once its Hub affirms it gone: followed while it ends, and an error naming why for an end
 /// that failed, or one its Hub has not affirmed within `RELEASE_WAIT`. A change seen in passing is never the answer: what is
@@ -233,7 +237,7 @@ pub(crate) async fn keepalive(ctx: &Context, name: &str) -> Result<ExitCode, Err
     Ok(ExitCode::SUCCESS)
 }
 
-/// Updates a machine's Runtime, TensorFS and TensorD (its `cozy` binary) in one run and one
+/// Updates a machine's Runtime, TensorFS and Engine (its `cozy` binary) in one run and one
 /// restart (`POST /v1/machines/{name}/update`): each named as a release version, or a local path,
 /// a dev build sent from here (a wheel or a project to build here; a `cozy` binary or the
 /// cozy-creator checkout to build here). With none named, each moves to its Hub's target. The
@@ -244,7 +248,7 @@ pub(crate) async fn update(
     name: &str,
     runtime: Option<String>,
     tensorfs: Option<String>,
-    tensord: Option<String>,
+    engine: Option<String>,
     gpu_memory_limit: Option<u64>,
     mode: Option<api::config::MachineMode>,
 ) -> Result<ExitCode, Error> {
@@ -253,13 +257,13 @@ pub(crate) async fn update(
     let ask = MachineUpdate {
         runtime: component(ctx, runtime, "cozy_runtime").await?,
         tensorfs: component(ctx, tensorfs, "tensorfs").await?,
-        tensord: component(ctx, tensord, "").await?,
+        engine: component(ctx, engine, "").await?,
         gpu_memory_limit,
         mode,
         torch: false,
     };
-    let dev = matches!(ask.tensord, Some(Component::File(_)));
-    let named = ask.tensord.is_some();
+    let dev = matches!(ask.engine, Some(Component::File(_)));
+    let named = ask.engine.is_some();
     let path = format!("{}/update", route(name)?);
     let calcifer = ctx.calcifer().await?;
     let Updating { machine: m, run, .. } = calcifer.post(&path, &ask, Some(&mint_key())).await?;
@@ -302,7 +306,7 @@ pub(crate) async fn activate(ctx: &Context, version: &str) -> Result<bool, Error
         return Ok(false);
     }
     let ask = MachineUpdate {
-        tensord: Some(Component::Version(version.into())),
+        engine: Some(Component::Version(version.into())),
         torch: true,
         ..Default::default()
     };
@@ -316,14 +320,34 @@ pub(crate) async fn activate(ctx: &Context, version: &str) -> Result<bool, Error
 /// the command's: the first run installs it.
 pub(crate) async fn torch(ctx: &Context) -> String {
     let asked = async {
-        // `machine show local` starts it; the update goes once it serves, never waited on for long.
-        let began = std::time::Instant::now();
-        while machine(ctx, "local").await?.status.is_none_or(|status| status.phase != "ready") {
-            if began.elapsed() > Duration::from_secs(300) {
-                return Err(Error::new(Kind::Unavailable, "machine_unready", "local did not start within 5 minutes"));
+        // `machine show local` starts it, and answers once it serves or with Calcifer's own verdict (`machine_not_answering`). Its
+        // readiness then comes as `local`'s update on Calcifer's stream, subscribed before it's read; a stream that closed or fell
+        // behind is subscribed and read again, a moment later. Within `TORCH_WAIT`, as `local::START` waits on a start.
+        let calcifer = ctx.calcifer().await?;
+        let ready = async {
+            'ready: loop {
+                let mut changes = calcifer.changes().await?;
+                let mut local = machine(ctx, "local").await?;
+                loop {
+                    if local.status.as_ref().is_some_and(|status| status.phase == "ready") {
+                        break 'ready Ok(());
+                    }
+                    if local.state == MachineState::Stopped {
+                        return Err(Error::new(Kind::Unavailable, "machine_unready", "local stopped before it was ready"));
+                    }
+                    match changes.change().await {
+                        Some(calcifer::StreamEvent::MachineUpdated { machine }) if machine.name == "local" => local = *machine,
+                        Some(_) => {}
+                        None => {
+                            tokio::time::sleep(RESUBSCRIBE).await;
+                            continue 'ready;
+                        }
+                    }
+                }
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
+        };
+        tokio::time::timeout(TORCH_WAIT, ready).await
+            .map_err(|_| Error::new(Kind::Unavailable, "machine_unready", "local did not start within 5 minutes"))??;
         let ask = MachineUpdate { torch: true, ..Default::default() };
         let path = format!("{}/update", route("local")?);
         let Updating { machine: m, run, .. } = ctx.calcifer().await?.post(&path, &ask, Some(&mint_key())).await?;
@@ -519,20 +543,20 @@ fn stamp(wheel: &Path, local: &str) -> std::io::Result<PathBuf> {
 /// The machine's three components after an update.
 fn updated(ctx: &Context, name: &str, s: &MachineStatus) {
     if ctx.json {
-        output::json(&serde_json::json!({"machine": name, "tensord": s.version, "runtime": s.runtime, "tensorfs": s.tensorfs, "mode": s.mode}));
+        output::json(&serde_json::json!({"machine": name, "engine": s.version, "runtime": s.runtime, "tensorfs": s.tensorfs, "mode": s.mode}));
     } else {
         let build = if s.dev { " (dev build)" } else { "" };
-        output::say(ctx, &format!("{name} runs TensorD (cozy) {}{build}, Runtime {}, TensorFS {}, mode {}", s.version, s.runtime, s.tensorfs,
+        output::say(ctx, &format!("{name} runs Engine (cozy) {}{build}, Runtime {}, TensorFS {}, mode {}", s.version, s.runtime, s.tensorfs,
             if s.mode.is_empty() { "unknown" } else { &s.mode }));
     }
 }
 
 fn up_to_date(ctx: &Context, m: &Machine, s: &MachineStatus) -> Result<ExitCode, Error> {
     if ctx.json {
-        output::json(&serde_json::json!({"machine": m.name, "changed": false, "tensord": s.version, "runtime": s.runtime, "tensorfs": s.tensorfs, "mode": s.mode}));
+        output::json(&serde_json::json!({"machine": m.name, "changed": false, "engine": s.version, "runtime": s.runtime, "tensorfs": s.tensorfs, "mode": s.mode}));
     } else {
         output::say(ctx, &format!(
-            "{} runs TensorD (cozy) {}, Runtime {}, TensorFS {}: the Hub's target, nothing to update",
+            "{} runs Engine (cozy) {}, Runtime {}, TensorFS {}: the Hub's target, nothing to update",
             m.name, s.version, s.runtime, s.tensorfs
         ));
     }

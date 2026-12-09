@@ -320,7 +320,7 @@ def vault_work_sleep(payload: Request, out: Outputs) -> Answer:
     cli(args, "lock-before-maximum", "vault", "lock")
     deadline_ms = time.time() * 1000 + MAXIMUM * 1000
     script = unlock(args, "unlock-maximum", 0, MAXIMUM) / "vault-work-proof" / "sleeper.py"
-    # Not `token`: TensorD refuses a field of that name as a credential.
+    # Not `token`: Engine refuses a field of that name as a credential.
     mark = f"cl882-{time.time_ns()}"
     process, stdout = start(args, "past-maximum", script, OUTLIVES, mark, VIDEO_MB)
     # Each state as read by then (wall ms, Calcifer's clock too): the vault may lock as soon as the run settles.

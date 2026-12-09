@@ -86,31 +86,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "antlr4rust"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "003352ee03bab0eea34057cc541fa4362734220ca381343c7e9c35050c1fc942"
-dependencies = [
- "bit-set",
- "byteorder",
- "lazy_static",
- "murmur3",
- "once_cell",
- "parking_lot",
- "typed-arena",
- "uuid",
-]
-
-[[package]]
 name = "api"
-version = "0.27.1"
+version = "0.29.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
  "ed25519-dalek",
  "executor-api",
  "hex",
- "httpdate",
  "idna_adapter",
  "jiff",
  "pep440_rs",
@@ -124,13 +107,13 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "serde_path_to_error",
- "sha2 0.10.9",
+ "sha2",
  "tempfile",
  "tensorfs",
  "thiserror 2.0.21",
  "tokio",
  "toml",
- "toml_edit 0.22.27",
+ "toml_edit",
  "tracing",
  "ts-rs",
  "url",
@@ -155,7 +138,6 @@ dependencies = [
  "blake2",
  "cpufeatures 0.3.1",
  "password-hash",
- "rayon",
  "zeroize",
 ]
 
@@ -238,7 +220,7 @@ dependencies = [
  "rand 0.10.3",
  "rustc-hash",
  "serde",
- "sha2 0.11.1",
+ "sha2",
  "smol_str",
  "thiserror 2.0.21",
  "tinyvec",
@@ -341,12 +323,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
-name = "bit-set"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56d87354e4229f54a44f7bf2435906a4656dba36026ab6eaca629a2c436a691c"
+name = "birefnet"
+version = "0.29.0"
 dependencies = [
- "bit-vec 0.10.2",
+ "serde",
+ "strassen",
+ "strassen-components",
+ "strassen-media",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -355,16 +339,6 @@ version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
 dependencies = [
- "serde",
-]
-
-[[package]]
-name = "bit-vec"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72503af1e72be411d74ca45cd6b309878fcb35354e252fc2a3a8bda3a97082a0"
-dependencies = [
- "borsh",
  "serde",
 ]
 
@@ -386,16 +360,7 @@ version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
 dependencies = [
- "digest 0.11.3",
-]
-
-[[package]]
-name = "block-buffer"
-version = "0.10.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
-dependencies = [
- "generic-array",
+ "digest",
 ]
 
 [[package]]
@@ -413,22 +378,8 @@ version = "1.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "553c5d846a6ba5150c65e3b1b8ec073bcf1abc20f9b7220de384a4443ea4e20a"
 dependencies = [
- "borsh-derive",
  "bytes",
  "cfg_aliases",
-]
-
-[[package]]
-name = "borsh-derive"
-version = "1.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12cdfe656708a01f89b451a7d36466e6fe6c414de0aa18fc54f864f6f9ca9f56"
-dependencies = [
- "once_cell",
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 3.0.9",
 ]
 
 [[package]]
@@ -477,7 +428,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "calcifer"
-version = "0.27.1"
+version = "0.29.0"
 dependencies = [
  "api",
  "automerge",
@@ -485,8 +436,9 @@ dependencies = [
  "base64",
  "bytes",
  "ed25519-dalek",
+ "engine",
  "futures-util",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hex",
  "hyper",
  "hyper-util",
@@ -505,7 +457,7 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "serde_path_to_error",
- "sha2 0.10.9",
+ "sha2",
  "tempfile",
  "tensorfs",
  "thiserror 2.0.21",
@@ -513,7 +465,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "toml",
- "toml_edit 0.22.27",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -551,20 +503,6 @@ dependencies = [
  "cipher",
  "ctr",
  "subtle",
-]
-
-[[package]]
-name = "cel"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "044e21070125024b84c8058036de182400bd99212cab3faa4f19566f7733b6dc"
-dependencies = [
- "antlr4rust",
- "lazy_static",
- "nom 7.1.3",
- "pastey",
- "serde",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -654,20 +592,19 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "cli"
-version = "0.27.1"
+version = "0.29.0"
 dependencies = [
  "anstream",
  "anstyle",
  "api",
  "base64",
  "bytes",
- "calcifer",
  "clap",
  "clap_complete",
  "comfy-table",
  "crossterm",
  "futures-util",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hex",
  "jiff",
  "platform",
@@ -678,7 +615,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tempfile",
  "tensorfs",
  "tokio",
@@ -711,8 +648,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7b77c319abfd5219629c45c34c89ba945ed3c5e49fcde9d16b6c3885f118a730"
 dependencies = [
  "const-oid 0.9.6",
- "der",
- "spki",
+ "der 0.7.10",
+ "spki 0.7.3",
  "x509-cert",
 ]
 
@@ -796,15 +733,65 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "cozy"
-version = "0.27.1"
+version = "0.29.0"
 dependencies = [
  "api",
  "calcifer",
  "cli",
+ "engine",
  "mimalloc",
  "platform",
  "project-mount",
- "tensord",
+]
+
+[[package]]
+name = "cozy-llm"
+version = "0.29.0"
+dependencies = [
+ "base64",
+ "clap",
+ "executor-api",
+ "libloading 0.9.0",
+ "platform",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensorfs",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+ "varena-client",
+]
+
+[[package]]
+name = "cozy-runtime"
+version = "0.29.0"
+dependencies = [
+ "birefnet",
+ "clap",
+ "executor-api",
+ "flux-2",
+ "flux-3-klein",
+ "krea-2",
+ "ltx-2-5",
+ "minimax-h3",
+ "moss-image",
+ "platform",
+ "qwen-image-2",
+ "relayvsr",
+ "sdxl",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-components",
+ "strassen-media",
+ "tempfile",
+ "tensorfs",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+ "upscale-dat2",
 ]
 
 [[package]]
@@ -947,14 +934,14 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "4.1.3"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.2.17",
+ "cpufeatures 0.3.1",
  "curve25519-dalek-derive",
- "digest 0.10.7",
+ "digest",
  "fiat-crypto",
  "rustc_version",
  "subtle",
@@ -1093,7 +1080,18 @@ dependencies = [
  "const-oid 0.9.6",
  "der_derive",
  "flagset",
- "pem-rfc7468",
+ "pem-rfc7468 0.7.0",
+ "zeroize",
+]
+
+[[package]]
+name = "der"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
+dependencies = [
+ "const-oid 0.10.2",
+ "pem-rfc7468 1.0.0",
  "zeroize",
 ]
 
@@ -1152,21 +1150,11 @@ dependencies = [
 
 [[package]]
 name = "digest"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
-dependencies = [
- "block-buffer 0.10.4",
- "crypto-common 0.1.7",
-]
-
-[[package]]
-name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
- "block-buffer 0.12.1",
+ "block-buffer",
  "const-oid 0.10.2",
  "crypto-common 0.2.2",
  "ctutils",
@@ -1182,16 +1170,16 @@ dependencies = [
  "arrayvec",
  "aws-lc-rs",
  "ccm",
- "der",
+ "der 0.7.10",
  "log",
  "nom 8.0.0",
  "once_cell",
- "pkcs8",
+ "pkcs8 0.10.2",
  "rand 0.9.5",
  "rcgen",
  "sec1",
- "signature",
- "spki",
+ "signature 2.2.0",
+ "spki 0.7.3",
  "subtle",
  "time",
  "x509-cert",
@@ -1241,24 +1229,25 @@ checksum = "e1d926b4d407d372f141f93bb444696142c29d32962ccbd3531117cf3aa0bfa9"
 
 [[package]]
 name = "ed25519"
-version = "2.2.3"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
+checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
 dependencies = [
- "pkcs8",
- "signature",
+ "pkcs8 0.11.0",
+ "signature 3.0.0",
 ]
 
 [[package]]
 name = "ed25519-dalek"
-version = "2.2.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
+checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
  "serde",
- "sha2 0.10.9",
+ "sha2",
+ "signature 3.0.0",
  "subtle",
  "zeroize",
 ]
@@ -1268,6 +1257,53 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "engine"
+version = "0.29.0"
+dependencies = [
+ "api",
+ "aws-lc-rs",
+ "axum",
+ "base64",
+ "bytes",
+ "clap",
+ "ed25519-dalek",
+ "executor-api",
+ "futures-util",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "libc",
+ "needs",
+ "pep440_rs",
+ "platform",
+ "reqwest",
+ "rusqlite",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "serde_path_to_error",
+ "sha2",
+ "socket2",
+ "str0m",
+ "tempfile",
+ "tensorfs",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "toml_edit",
+ "tower-service",
+ "tracing",
+ "tracing-subscriber",
+ "varena",
+ "webpki-roots",
+ "zip",
+]
 
 [[package]]
 name = "enum-as-inner"
@@ -1334,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "executor-api"
-version = "0.27.1"
+version = "0.29.0"
 dependencies = [
  "base64",
  "pyo3",
@@ -1399,9 +1435,9 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fiat-crypto"
-version = "0.2.9"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "filetime"
@@ -1437,6 +1473,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "flux-2"
+version = "0.29.0"
+dependencies = [
+ "clap",
+ "sdxl",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-components",
+ "strassen-media",
+ "tensorfs",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "flux-3-klein"
+version = "0.29.0"
+dependencies = [
+ "flux-2",
+ "sdxl",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-components",
+ "strassen-media",
+ "tensorfs",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1450,9 +1516,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -2165,6 +2231,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "krea-2"
+version = "0.29.0"
+dependencies = [
+ "qwen-image-2",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-components",
+ "tensorfs",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2280,6 +2358,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "ltx-2-5"
+version = "0.29.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-components",
+ "strassen-media",
+ "tensorfs",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "machine-daemon"
+version = "0.29.0"
+dependencies = [
+ "api",
+ "clap",
+ "engine",
+ "tracing",
+]
+
+[[package]]
 name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2313,6 +2415,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
+name = "minimax-h3"
+version = "0.29.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-components",
+ "strassen-media",
+ "tensorfs",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2335,12 +2451,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "murmur3"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a198f9589efc03f544388dfc4a19fe8af4323662b62f598b8dcfdac62c14771c"
+name = "moss-image"
+version = "0.29.0"
 dependencies = [
- "byteorder",
+ "flux-2",
+ "sdxl",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-components",
+ "strassen-media",
+ "tensorfs",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2415,10 +2537,9 @@ dependencies = [
 
 [[package]]
 name = "needs"
-version = "0.27.1"
+version = "0.29.0"
 dependencies = [
  "api",
- "cel",
  "serde",
  "serde_json",
 ]
@@ -2649,12 +2770,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
-name = "pastey"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
-
-[[package]]
 name = "pem"
 version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2669,6 +2784,15 @@ name = "pem-rfc7468"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88b39c9bfcfc231068454382784bb460aae594343fb030d46e9f50a645418412"
+dependencies = [
+ "base64ct",
+]
+
+[[package]]
+name = "pem-rfc7468"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9"
 dependencies = [
  "base64ct",
 ]
@@ -2703,9 +2827,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs8"
@@ -2713,8 +2837,18 @@ version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
 dependencies = [
- "der",
- "spki",
+ "der 0.7.10",
+ "spki 0.7.3",
+]
+
+[[package]]
+name = "pkcs8"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
+dependencies = [
+ "der 0.8.3",
+ "spki 0.8.1",
 ]
 
 [[package]]
@@ -2725,19 +2859,20 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform"
-version = "0.27.1"
+version = "0.29.0"
 dependencies = [
  "flate2",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hex",
  "libc",
  "libloading 0.9.0",
  "libmimalloc-sys",
  "nvml-wrapper",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "sigstore-verify",
  "tar",
  "tempfile",
@@ -2802,15 +2937,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proc-macro-crate"
-version = "3.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
-dependencies = [
- "toml_edit 0.25.19+spec-1.1.0",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2821,15 +2947,15 @@ dependencies = [
 
 [[package]]
 name = "project-mount"
-version = "0.27.1"
+version = "0.29.0"
 dependencies = [
  "base64",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "platform",
  "plist",
  "rusqlite",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "thiserror 2.0.21",
  "zeroize",
  "zip",
@@ -2837,17 +2963,17 @@ dependencies = [
 
 [[package]]
 name = "project-vault"
-version = "0.27.1"
+version = "0.29.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",
  "base64",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hex",
  "platform",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "thiserror 2.0.21",
  "zeroize",
 ]
@@ -3020,6 +3146,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "qwen-image-2"
+version = "0.29.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-components",
+ "strassen-media",
+ "tensorfs",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "r-efi"
 version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3060,15 +3200,6 @@ checksum = "d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb"
 dependencies = [
  "ppv-lite86",
  "rand_core 0.9.5",
-]
-
-[[package]]
-name = "rand_core"
-version = "0.6.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
-dependencies = [
- "getrandom 0.2.17",
 ]
 
 [[package]]
@@ -3207,7 +3338,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
 dependencies = [
  "aws-lc-rs",
- "pem",
  "rustls-pki-types",
  "time",
  "x509-parser",
@@ -3227,6 +3357,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "relayvsr"
+version = "0.29.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-components",
+ "strassen-media",
+ "tensorfs",
 ]
 
 [[package]]
@@ -3511,13 +3653,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "sdxl"
+version = "0.29.0"
+dependencies = [
+ "clap",
+ "flate2",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-components",
+ "strassen-media",
+ "tensorfs",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "sec1"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3e97a565f76233a6003f9f5c54be1d9c5bdfa3eccfb189469f11ec4901c47dc"
 dependencies = [
  "base16ct",
- "der",
+ "der 0.7.10",
  "generic-array",
  "zeroize",
 ]
@@ -3657,24 +3814,13 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha2"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
- "digest 0.11.3",
+ "digest",
 ]
 
 [[package]]
@@ -3728,9 +3874,12 @@ name = "signature"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
-dependencies = [
- "rand_core 0.6.4",
-]
+
+[[package]]
+name = "signature"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
 
 [[package]]
 name = "sigstore-bundle"
@@ -3751,12 +3900,12 @@ checksum = "5cf3186b87f0bfbe7e2968e844d5e8053d36e9106601a0fe988aa5be928c314a"
 dependencies = [
  "aws-lc-rs",
  "const-oid 0.9.6",
- "der",
+ "der 0.7.10",
  "futures-io",
  "jiff",
  "rustls-pki-types",
  "sigstore-types",
- "spki",
+ "spki 0.7.3",
  "thiserror 2.0.21",
  "x509-cert",
 ]
@@ -3810,7 +3959,7 @@ checksum = "c51d5bafa5abd35c60e99249a954d7092376114b02d9b9acaa355e130a87c24e"
 dependencies = [
  "cms",
  "const-oid 0.9.6",
- "der",
+ "der 0.7.10",
  "hex",
  "jiff",
  "rustls-pki-types",
@@ -3927,7 +4076,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
 dependencies = [
  "base64ct",
- "der",
+ "der 0.7.10",
+]
+
+[[package]]
+name = "spki"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
+dependencies = [
+ "base64ct",
+ "der 0.8.3",
 ]
 
 [[package]]
@@ -3981,6 +4140,44 @@ dependencies = [
  "serde",
  "subtle",
  "time",
+]
+
+[[package]]
+name = "strassen"
+version = "0.29.0"
+dependencies = [
+ "libloading 0.9.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensorfs",
+ "thiserror 2.0.21",
+ "tracing",
+ "varena",
+]
+
+[[package]]
+name = "strassen-components"
+version = "0.29.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "tempfile",
+ "tensorfs",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "strassen-media"
+version = "0.29.0"
+dependencies = [
+ "flate2",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4113,56 +4310,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "tensord"
-version = "0.27.1"
-dependencies = [
- "api",
- "aws-lc-rs",
- "axum",
- "base64",
- "bytes",
- "clap",
- "ed25519-dalek",
- "executor-api",
- "futures-util",
- "getrandom 0.3.4",
- "http-body-util",
- "hyper",
- "hyper-util",
- "jiff",
- "libc",
- "needs",
- "pep440_rs",
- "platform",
- "rcgen",
- "reqwest",
- "rusqlite",
- "rustix",
- "rustls",
- "serde",
- "serde_json",
- "serde_json_canonicalizer",
- "serde_path_to_error",
- "sha2 0.10.9",
- "socket2",
- "str0m",
- "tempfile",
- "tensorfs",
- "tokio",
- "tokio-rustls",
- "toml",
- "toml_edit 0.22.27",
- "tower-service",
- "tracing",
- "tracing-subscriber",
- "varena-ledger",
- "webpki-roots",
- "zip",
-]
-
-[[package]]
 name = "tensorfs"
-version = "0.27.0"
+version = "0.29.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -4170,7 +4319,6 @@ dependencies = [
  "faer",
  "futures-util",
  "libc",
- "libloading 0.9.0",
  "pep440_rs",
  "platform",
  "pulp",
@@ -4183,20 +4331,31 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
- "varena",
- "varena-ledger",
  "webpki-roots",
 ]
 
 [[package]]
+name = "tensorfs-cuda"
+version = "0.29.0"
+dependencies = [
+ "libloading 0.9.0",
+ "platform",
+ "rustix",
+ "tensorfs",
+ "thiserror 2.0.21",
+ "tracing",
+ "varena",
+]
+
+[[package]]
 name = "tensorfs-py"
-version = "0.27.0"
+version = "0.29.0"
 dependencies = [
  "executor-api",
  "libc",
@@ -4206,10 +4365,10 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "tensorfs",
+ "tensorfs-cuda",
  "tracing",
  "tracing-subscriber",
  "varena",
- "varena-ledger",
 ]
 
 [[package]]
@@ -4388,8 +4547,8 @@ checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
 dependencies = [
  "serde",
  "serde_spanned",
- "toml_datetime 0.6.11",
- "toml_edit 0.22.27",
+ "toml_datetime",
+ "toml_edit",
 ]
 
 [[package]]
@@ -4402,15 +4561,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "toml_datetime"
-version = "1.1.3+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
-dependencies = [
- "serde_core",
-]
-
-[[package]]
 name = "toml_edit"
 version = "0.22.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4419,30 +4569,9 @@ dependencies = [
  "indexmap",
  "serde",
  "serde_spanned",
- "toml_datetime 0.6.11",
+ "toml_datetime",
  "toml_write",
- "winnow 0.7.15",
-]
-
-[[package]]
-name = "toml_edit"
-version = "0.25.19+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd43688c4858d7264ae1cf9a9f874a67c3feb74a883b1cd7bebd6a4ea8307218"
-dependencies = [
- "indexmap",
- "toml_datetime 1.1.3+spec-1.1.0",
- "toml_parser",
- "winnow 1.0.5",
-]
-
-[[package]]
-name = "toml_parser"
-version = "1.1.5+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
-dependencies = [
- "winnow 1.0.5",
+ "winnow",
 ]
 
 [[package]]
@@ -4580,12 +4709,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "typed-arena"
-version = "2.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6af6ae20167a9ece4bcb41af5b80f8a1f1df981f6391189ce00fd257af04126a"
-
-[[package]]
 name = "typed-path"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4645,10 +4768,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
+name = "upscale-dat2"
+version = "0.29.0"
+dependencies = [
+ "serde",
+ "strassen",
+ "strassen-media",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -4670,18 +4803,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
-name = "uuid"
-version = "1.29.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bed99139f7dac9b5cfe5f17be4d66dc7079a34dee1d74bcc77217119240e267c"
-dependencies = [
- "js-sys",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "varena"
-version = "0.27.0"
+version = "0.29.0"
 dependencies = [
  "libc",
  "libloading 0.9.0",
@@ -4689,7 +4812,6 @@ dependencies = [
  "nvml-wrapper-sys",
  "platform",
  "thiserror 2.0.21",
- "varena-ledger",
 ]
 
 [[package]]
@@ -4697,14 +4819,6 @@ name = "varena-client"
 version = "0.1.0"
 dependencies = [
  "libloading 0.9.0",
-]
-
-[[package]]
-name = "varena-ledger"
-version = "0.27.1"
-dependencies = [
- "libc",
- "platform",
 ]
 
 [[package]]
@@ -4989,15 +5103,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "winnow"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5022,8 +5127,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1301e935010a701ae5f8655edc0ad17c44bad3ac5ce8c39185f75453b720ae94"
 dependencies = [
  "const-oid 0.9.6",
- "der",
- "spki",
+ "der 0.7.10",
+ "spki 0.7.3",
  "tls_codec",
 ]
 
@@ -5051,7 +5156,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
 dependencies = [
- "bit-vec 0.9.1",
+ "bit-vec",
  "time",
 ]
 

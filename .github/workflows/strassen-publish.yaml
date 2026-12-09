@@ -1,0 +1,1091 @@
+name: strassen-publish
+# Native 3-OS Rust Strassen runtime (cozy-runtime, cozy-llm, libvarena) and per-SM CUDA sidecar
+# shared libraries (libstrassen_kernels_sm*.so / strassen_kernels_sm*.dll) with zero Python,
+# zero PyTorch, and zero Triton dependencies (xs-235).
+#
+# Usage:
+#   gh workflow run strassen-publish.yaml -R cozy-creator/cozy-creator --ref rc/0.29.0                                   # dry-run (artifacts only)
+#   gh workflow run strassen-publish.yaml -R cozy-creator/cozy-creator --ref rc/0.29.0 -f tag=strassen-rc-0.29.0         # rolling Strassen RC prerelease
+#   gh workflow run strassen-publish.yaml -R cozy-creator/cozy-creator --ref strassen-v0.29.0 -f tag=strassen-v0.29.0    # versioned candidate prerelease
+#   git tag strassen-v0.29.0 && git push origin strassen-v0.29.0                                                         # candidate prerelease
+#
+# Releases created here use the isolated `strassen-v*` / `strassen-rc-*` tag namespace (matching
+# tensorfs-publish.yaml's `tensorfs-v*` isolation) and are always GitHub prereleases
+# (`--prerelease --latest=false`), so they never race or collide with `cozy-publish.yaml` (`v*`)
+# or `rc-dev.yaml` (`rc-*`), and never disrupt `cozy update` (which follows latest).
+on:
+  push:
+    tags:
+      - 'strassen-v*'
+      - 'strassen-rc-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Strassen release tag (strassen-v* or strassen-rc-*, e.g. strassen-v0.29.0) or 'dry-run' for artifacts only"
+        required: true
+        default: dry-run
+        type: string
+      must_contain:
+        description: Comma-separated commits the release must contain
+        required: false
+        default: ''
+        type: string
+      build_llama:
+        description: "Linux x86_64 only: build patched llama.cpp (libllama/libmtmd/libggml-cuda) and link cozy-llama with --features cuda,llama"
+        required: false
+        default: true
+        type: boolean
+      sm_arches:
+        description: "Comma-separated Linux CUDA SM architectures to build"
+        required: false
+        default: '80,86,89,90,100,120'
+        type: string
+
+concurrency:
+  group: strassen-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      publishing: ${{ steps.resolve.outputs.publishing }}
+      version: ${{ steps.resolve.outputs.version }}
+      sm_arches: ${{ steps.resolve.outputs.sm_arches }}
+      sm_arches_slug: ${{ steps.resolve.outputs.sm_arches_slug }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: The release contains every must_contain commit
+        if: ${{ inputs.must_contain != '' }}
+        env:
+          MUST: ${{ inputs.must_contain }}
+        run: |
+          for sha in ${MUST//,/ }; do
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$GITHUB_SHA" -q .status)
+            case $status in
+              ahead | identical) echo "$sha is in $GITHUB_SHA" ;;
+              *) echo "::error::$sha is not in $GITHUB_SHA ($status)"; exit 1 ;;
+            esac
+          done
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - id: resolve
+        name: Resolve release tag and SM architecture set
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_SM_ARCHES: ${{ inputs.sm_arches }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ] && [ "$INPUT_TAG" != "dry-run" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag=""
+          fi
+          publishing="false"
+          if [ -n "$tag" ]; then
+            case "$tag" in
+              strassen-v* | strassen-rc-*) ;;
+              *)
+                echo "::error::tag '$tag' must be in the isolated strassen-v* or strassen-rc-* namespace (v* and rc-* belong to cozy-publish.yaml and rc-dev.yaml)"
+                exit 1
+                ;;
+            esac
+            publishing="true"
+          fi
+          ws_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          sha8="${GITHUB_SHA:0:8}"
+          version="${tag:-${ws_version}+g${sha8}}"
+          arches="${INPUT_SM_ARCHES:-80,86,89,90,100,120}"
+          for sm in ${arches//,/ }; do
+            case "$sm" in
+              80|86|89|90|100|103|120|121) ;;
+              *) echo "::error::unsupported SM architecture '$sm'"; exit 1 ;;
+            esac
+          done
+          sm_arches_slug="${arches//,/-}"
+          {
+            echo "tag=$tag"
+            echo "publishing=$publishing"
+            echo "version=$version"
+            echo "sm_arches=$arches"
+            echo "sm_arches_slug=$sm_arches_slug"
+          } >> "$GITHUB_OUTPUT"
+          echo "Strassen build plan: version=$version publishing=$publishing tag=${tag:-<dry-run>} linux_sms=$arches" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build-llama-linux:
+    name: llama (linux-x86_64)
+    needs: [plan]
+    if: ${{ github.event_name == 'push' || inputs.build_llama }}
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:13.2.0-devel-ubuntu24.04
+    timeout-minutes: 180
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install build prerequisites (zero Python)
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEBIAN_FRONTEND=noninteractive apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            ccache \
+            git \
+            curl \
+            ca-certificates \
+            pkg-config \
+            patchelf
+          rm -rf /var/lib/apt/lists/*
+          git config --global --add safe.directory "$PWD"
+
+      - name: Install Rust toolchain inside CUDA container
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain "$toolchain"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          else
+            rustup toolchain install "$toolchain" --profile minimal
+            rustup default "$toolchain"
+          fi
+          rustc --version
+          cargo --version
+
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: strassen-llama-linux-x86_64
+
+      - name: Restore/save prebuilt patched llama.cpp CUDA libraries
+        id: llama-prebuilt-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            build-llama/build/bin
+            build-llama/llama.cpp/include
+            build-llama/llama.cpp/src
+            build-llama/llama.cpp/ggml/include
+            build-llama/llama.cpp/tools/mtmd
+          key: llama-b12466-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}
+
+      - name: Restore ccache for llama.cpp CUDA compilation
+        if: ${{ steps.llama-prebuilt-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: build-llama-ccache
+          key: llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-
+            llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches_slug }}-
+
+      - name: Build patched llama.cpp CUDA shared libraries and cozy-llama
+        id: build-llama
+        shell: bash
+        env:
+          SM_ARCHES: ${{ needs.plan.outputs.sm_arches }}
+          TARGET: x86_64-unknown-linux-gnu
+          LLAMA_PREBUILT_HIT: ${{ steps.llama-prebuilt-cache.outputs.cache-hit }}
+          CCACHE_DIR: ${{ github.workspace }}/build-llama-ccache
+          CCACHE_MAXSIZE: 3G
+          CCACHE_COMPRESS: '1'
+          CCACHE_SLOPPINESS: time_macros
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: '1'
+        run: |
+          set -euo pipefail
+          nvcc --version
+
+          # Use -real (SASS-only) for every SM except the last, which keeps SASS+PTX
+          # (e.g. 80-real;86-real;89-real;90-real;100-real;120). Avoids embedding and
+          # compressing 5 redundant virtual PTX stages per translation unit while keeping
+          # full native SASS across all target SMs and forward PTX on the top SM.
+          IFS=',' read -r -a sm_list <<< "$SM_ARCHES"
+          cuda_arch_list=()
+          last_idx=$(( ${#sm_list[@]} - 1 ))
+          for i in "${!sm_list[@]}"; do
+            sm="${sm_list[$i]}"
+            if [ "$i" -lt "$last_idx" ]; then
+              cuda_arch_list+=("${sm}-real")
+            else
+              cuda_arch_list+=("${sm}")
+            fi
+          done
+          CUDA_ARCHES="$(IFS=';'; echo "${cuda_arch_list[*]}")"
+          echo "Using CMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHES} (prebuilt_cache_hit=${LLAMA_PREBUILT_HIT:-false})"
+
+          skip_if_built="0"
+          if [ "${LLAMA_PREBUILT_HIT:-}" = "true" ]; then
+            skip_if_built="1"
+          else
+            mkdir -p "$CCACHE_DIR"
+            ccache --zero-stats
+          fi
+
+          # 1. Build patched llama.cpp (b12466) with CUDA + libmtmd shared libraries.
+          #    Set SOURCE_DATE_EPOCH=0 so llama.cpp defaults GGML_NATIVE=OFF (portable x86_64
+          #    libggml-cpu.so instead of runner-specific -march=native / AVX-512).
+          SOURCE_DATE_EPOCH=0 \
+          BUILD_TOOLS=0 \
+          GGML_CUDA_FA_ALL_QUANTS=OFF \
+          USE_CCACHE=1 \
+          SKIP_IF_BUILT="$skip_if_built" \
+          CMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHES" \
+          LLAMA_BUILD_ROOT="$PWD/build-llama" \
+          JOBS=4 \
+          bash ./crates/llm/scripts/build_llama_cuda.sh
+
+          if [ "$skip_if_built" != "1" ]; then
+            ccache --show-stats
+          fi
+
+          LIB_DIR="$PWD/build-llama/build/bin"
+          if [ ! -e "$LIB_DIR/libllama.so" ]; then
+            found_lib="$(find "$PWD/build-llama/build" -maxdepth 3 -name 'libllama.so' -print -quit || true)"
+            [ -n "$found_lib" ] || { echo "::error::libllama.so not found under build-llama/build"; exit 1; }
+            LIB_DIR="$(dirname "$found_lib")"
+          fi
+          if [ ! -e "$LIB_DIR/libmtmd.so" ] && [ ! -e "$LIB_DIR/libmtmd.a" ]; then
+            found_mtmd="$(find "$PWD/build-llama/build" -maxdepth 4 \( -name 'libmtmd.so*' -o -name 'libmtmd.a' \) -print -quit || true)"
+            if [ -n "$found_mtmd" ]; then
+              cp -P "$(dirname "$found_mtmd")"/libmtmd* "$LIB_DIR/"
+            fi
+          fi
+
+          # 2. Build self-contained varena cdylib (statically linking libstd) so cozy-llama links
+          #    libvarena.so without an unresolved libstd-*.so dependency.
+          cargo rustc --release --locked --target "$TARGET" -p varena --lib --features cuda --crate-type cdylib
+
+          # 3. Build cozy-llama against patched llama.cpp + libmtmd + libvarena.
+          #    Provide libcuda.so.1 stub via link-time-only -rpath-link on GPU-less CI runners
+          #    (never written into DT_RUNPATH/DT_RPATH).
+          cuda_stub_dir="$(mktemp -d)"
+          trap 'rm -rf "$cuda_stub_dir"' EXIT
+          if [ -f /usr/local/cuda/lib64/stubs/libcuda.so ] && [ ! -e /usr/lib/x86_64-linux-gnu/libcuda.so.1 ]; then
+            ln -s /usr/local/cuda/lib64/stubs/libcuda.so "$cuda_stub_dir/libcuda.so.1"
+          fi
+
+          LLAMA_SRC_DIR="$PWD/build-llama/llama.cpp" \
+          LLAMA_LIB_DIR="$LIB_DIR" \
+          VARENA_LIB_DIR="$PWD/target/$TARGET/release" \
+          cargo rustc --release --locked --target "$TARGET" \
+            -p cozy-llm --bin cozy-llama --features cuda,llama -- \
+            -C 'link-arg=-Wl,--disable-new-dtags' \
+            -C 'link-arg=-Wl,-rpath,$ORIGIN' \
+            -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/cozy/strassen' \
+            -C "link-arg=-Wl,-rpath-link,$LIB_DIR" \
+            -C "link-arg=-Wl,-rpath-link,$cuda_stub_dir"
+
+          # 4. Stage cozy-llama and llama.cpp shared libraries (preserving version symlinks)
+          #    and rewrite every staged .so RPATH to '$ORIGIN' so transitive deps like
+          #    libggml.so.0 -> libggml-cpu.so.0 resolve under empty LD_LIBRARY_PATH without
+          #    leaking ephemeral CI build or CUDA stub paths.
+          stage="dist/cozy-llama-bundle-$TARGET"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp "target/$TARGET/release/cozy-llama" "$stage/cozy-llama"
+          chmod 0755 "$stage/cozy-llama"
+
+          shopt -s nullglob
+          for lib in "$LIB_DIR"/libllama*.so* "$LIB_DIR"/libmtmd*.so* "$LIB_DIR"/libggml*.so*; do
+            cp -P "$lib" "$stage/"
+            base="$(basename "$lib")"
+            if [ ! -L "$stage/$base" ]; then
+              chmod 0755 "$stage/$base"
+              patchelf --force-rpath --set-rpath '$ORIGIN' "$stage/$base"
+            fi
+          done
+
+          # 5. Verify relocatable dynamic linkage under target Ubuntu 24.04 + CUDA 13.2 ABI
+          #    WITHOUT $stage in LD_LIBRARY_PATH (proving $ORIGIN RPATH resolves all bundled
+          #    direct + transitive deps like libggml-cpu.so.0 under .env_clear()).
+          verify_ld_path="$PWD/target/$TARGET/release:/usr/local/cuda/lib64:$cuda_stub_dir"
+          for elf in "$stage/cozy-llama" "$stage"/libllama*.so* "$stage"/libmtmd*.so* "$stage"/libggml*.so*; do
+            [ -L "$elf" ] && continue
+            rpath_lines="$(readelf -d "$elf" | grep -E 'RPATH|RUNPATH' || true)"
+            echo "=== readelf -d $elf (RPATH/RUNPATH) ==="
+            printf '%s\n' "$rpath_lines"
+            if printf '%s\n' "$rpath_lines" | grep -F -e "$PWD/build-llama" -e "$cuda_stub_dir" -e '/stubs'; then
+              echo "::error::$elf RPATH/RUNPATH leaked ephemeral build or CUDA stub path"
+              exit 1
+            fi
+          done
+
+          echo "=== ldd cozy-llama (without stage in LD_LIBRARY_PATH) ==="
+          ldd_out="$(LD_LIBRARY_PATH="$verify_ld_path" ldd "$stage/cozy-llama")"
+          printf '%s\n' "$ldd_out"
+
+          required_libs=(libllama.so libggml.so libggml-cpu.so libggml-cuda.so libvarena.so)
+          mtmd_shared=("$stage"/libmtmd*.so*)
+          if [ "${#mtmd_shared[@]}" -gt 0 ]; then
+            required_libs+=(libmtmd.so)
+          fi
+          for req in "${required_libs[@]}"; do
+            if ! printf '%s\n' "$ldd_out" | grep -F "$req" >/dev/null; then
+              echo "::error::cozy-llama is missing expected dynamic library '$req'"
+              exit 1
+            fi
+          done
+
+          if printf '%s\n' "$ldd_out" | grep -F 'not found'; then
+            echo "::error::cozy-llama has unresolved dynamic libraries"
+            exit 1
+          fi
+
+          # Also verify split container layout (bin/cozy-llama + lib/cozy/strassen/*.so) under
+          # empty stage LD_LIBRARY_PATH.
+          split_dir="$(mktemp -d)"
+          mkdir -p "$split_dir/bin" "$split_dir/lib/cozy/strassen"
+          cp "$stage/cozy-llama" "$split_dir/bin/cozy-llama"
+          cp -P "$stage"/lib*.so* "$split_dir/lib/cozy/strassen/"
+          cp "target/$TARGET/release/libvarena.so" "$split_dir/lib/cozy/strassen/"
+          split_ldd="$(LD_LIBRARY_PATH="/usr/local/cuda/lib64:$cuda_stub_dir" ldd "$split_dir/bin/cozy-llama")"
+          rm -rf "$split_dir"
+          if printf '%s\n' "$split_ldd" | grep -F 'not found'; then
+            echo "::error::split container layout (bin/ + lib/cozy/strassen/) has unresolved dynamic libraries:"
+            printf '%s\n' "$split_ldd"
+            exit 1
+          fi
+
+          for bin in "$stage/cozy-llama" "$stage"/libllama*.so* "$stage"/libmtmd*.so* "$stage"/libggml*.so*; do
+            [ -L "$bin" ] && continue
+            bin_ldd="$(LD_LIBRARY_PATH="$verify_ld_path" ldd "$bin")"
+            if printf '%s\n' "$bin_ldd" | grep -iE 'libpython|libtorch'; then
+              echo "::error::$bin unexpectedly links Python or PyTorch"
+              exit 1
+            fi
+            if printf '%s\n' "$bin_ldd" | grep -F 'not found'; then
+              echo "::error::$bin has unresolved dynamic libraries"
+              exit 1
+            fi
+          done
+
+          # 6. Package symlink-preserving bundle tarball for build-native.
+          mkdir -p dist
+          tar -C "$stage" -czf "dist/cozy-llama-bundle-$TARGET.tar.gz" .
+          rm -rf "$stage"
+
+      - name: Save ccache for llama.cpp CUDA compilation
+        if: ${{ always() && steps.llama-prebuilt-cache.outputs.cache-hit != 'true' && steps.build-llama.outcome != 'skipped' }}
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: build-llama-ccache
+          key: llama-ccache-b12466-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload Linux CUDA cozy-llama bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: strassen-llama-linux-x86_64
+          path: dist/cozy-llama-bundle-x86_64-unknown-linux-gnu.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  build-native:
+    name: native (${{ matrix.name }})
+    needs: [plan, build-llama-linux]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && (needs.build-llama-linux.result == 'success' || needs.build-llama-linux.result == 'skipped') }}
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container && matrix.container.image || null }}
+    timeout-minutes: 90
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            runner: ubuntu-24.04
+            container:
+              image: quay.io/pypa/manylinux_2_28_x86_64
+            target: x86_64-unknown-linux-gnu
+            cuda: true
+            archive: tar.gz
+          - name: linux-aarch64
+            runner: ubuntu-24.04-arm
+            container:
+              image: quay.io/pypa/manylinux_2_28_aarch64
+            target: aarch64-unknown-linux-gnu
+            cuda: true
+            archive: tar.gz
+          - name: windows-x86_64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            cuda: true
+            archive: zip
+          - name: macos-aarch64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            cuda: false
+            archive: tar.gz
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - name: Enable Windows longpaths
+        if: runner.os == 'Windows'
+        shell: bash
+        run: git config --global core.longpaths true
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain inside manylinux container
+        if: ${{ matrix.container }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain "$toolchain"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          else
+            rustup toolchain install "$toolchain" --profile minimal
+            rustup default "$toolchain"
+          fi
+          rustc --version
+          cargo --version
+
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: strassen-native-${{ matrix.target }}
+
+      - name: Download prebuilt Linux CUDA cozy-llama bundle
+        if: ${{ matrix.name == 'linux-x86_64' && needs.build-llama-linux.result == 'success' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: strassen-llama-linux-x86_64
+          path: llama-bundle
+
+      - name: Build native Rust binaries (Linux CUDA)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          HAS_LLAMA_BUNDLE: ${{ matrix.name == 'linux-x86_64' && needs.build-llama-linux.result == 'success' }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          # 1. Build cozy-runtime with native Rust Strassen CUDA support (zero Python).
+          cargo build --release --locked --target "$TARGET" -p cozy-runtime --bin cozy-runtime --features cuda
+
+          # 2. Build self-contained libvarena.so via cdylib (statically linking libstd so
+          #    libvarena.so has zero libstd-*.so dependency on user machines).
+          cargo rustc --release --locked --target "$TARGET" -p varena --lib --features cuda --crate-type cdylib
+
+          # 3. Stage archive: strassen-runtime-<target>.tar.gz
+          stage="dist/strassen-runtime-$TARGET"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp "target/$TARGET/release/cozy-runtime" "$stage/cozy-runtime"
+          cp "target/$TARGET/release/libvarena.so" "$stage/libvarena.so"
+          chmod 0755 "$stage/cozy-runtime" "$stage/libvarena.so"
+
+          if [ "$HAS_LLAMA_BUNDLE" = "true" ]; then
+            # Unpack prebuilt CUDA cozy-llama + libllama/libmtmd/libggml* from build-llama-linux
+            # (built and ldd-verified under Ubuntu 24.04 + CUDA 13.2) and symlink cozy-llm -> cozy-llama.
+            bundle="llama-bundle/cozy-llama-bundle-$TARGET.tar.gz"
+            [ -f "$bundle" ] || { echo "::error::missing prebuilt cozy-llama bundle at $bundle"; exit 1; }
+            tar -xzf "$bundle" -C "$stage"
+            [ -x "$stage/cozy-llama" ] || { echo "::error::$bundle did not provide executable cozy-llama"; exit 1; }
+            ln -s cozy-llama "$stage/cozy-llm"
+
+            # Verify cozy-runtime and libvarena.so under manylinux ldd.
+            for bin in "$stage/cozy-runtime" "$stage/libvarena.so"; do
+              echo "=== ldd $bin ==="
+              bin_ldd="$(LD_LIBRARY_PATH="$stage" ldd "$bin")"
+              printf '%s\n' "$bin_ldd"
+              if printf '%s\n' "$bin_ldd" | grep -iE 'libpython|libtorch'; then
+                echo "::error::$bin unexpectedly links Python or PyTorch"
+                exit 1
+              fi
+              if printf '%s\n' "$bin_ldd" | grep -F 'not found'; then
+                echo "::error::$bin has unresolved dynamic libraries"
+                exit 1
+              fi
+              if printf '%s\n' "$bin_ldd" | grep -E 'libstd-[0-9a-f]+\.so'; then
+                echo "::error::$bin unexpectedly links dynamic Rust libstd"
+                exit 1
+              fi
+            done
+
+            # Verify bundled cozy-llama + llama.cpp shared libs via ELF DT_NEEDED
+            # (manylinux_2_28 lacks CUDA 13.2/glibc 2.39; full ldd ran in build-llama-linux).
+            shopt -s nullglob
+            for bin in "$stage/cozy-llama" "$stage"/libllama*.so* "$stage"/libmtmd*.so* "$stage"/libggml*.so*; do
+              [ -L "$bin" ] && continue
+              echo "=== readelf -d $bin (NEEDED) ==="
+              needed="$(readelf -d "$bin" | grep '(NEEDED)' || true)"
+              printf '%s\n' "$needed"
+              if printf '%s\n' "$needed" | grep -iE 'libpython|libtorch'; then
+                echo "::error::$bin unexpectedly links Python or PyTorch"
+                exit 1
+              fi
+              while IFS= read -r dep; do
+                [ -z "$dep" ] && continue
+                case "$dep" in
+                  libllama*.so* | libmtmd*.so* | libggml*.so* | libvarena.so*)
+                    if [ ! -e "$stage/$dep" ]; then
+                      echo "::error::$bin requires bundled library '$dep' missing from $stage"
+                      exit 1
+                    fi
+                    ;;
+                esac
+              done < <(printf '%s\n' "$needed" | sed -n 's/.*\[\([^]]*\)\].*/\1/p')
+            done
+          else
+            # Fallback (linux-aarch64, or linux-x86_64 when build_llama=false):
+            # build cozy-llm with varena CUDA allocator bridge (--features cuda).
+            # Pass rpath flags via `cargo rustc --` rather than RUSTFLAGS so Cargo does not
+            # recompile shared workspace/crates.io dependencies from steps 1-2.
+            export VARENA_LIB_DIR="$PWD/target/$TARGET/release"
+            cargo rustc --release --locked --target "$TARGET" -p cozy-llm --bin cozy-llm --features cuda -- \
+              -C 'link-arg=-Wl,-rpath,$ORIGIN' \
+              -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/cozy/strassen'
+            cp "target/$TARGET/release/cozy-llm" "$stage/cozy-llm"
+            chmod 0755 "$stage/cozy-llm"
+            if [ "$TARGET" = "x86_64-unknown-linux-gnu" ]; then
+              ln -s cozy-llm "$stage/cozy-llama"
+            fi
+
+            # Verify dynamic linkage (must not depend on Python or libtorch).
+            for bin in "$stage/cozy-runtime" "$stage/cozy-llm" "$stage/libvarena.so"; do
+              echo "=== ldd $bin ==="
+              bin_ldd="$(LD_LIBRARY_PATH="$stage" ldd "$bin")"
+              printf '%s\n' "$bin_ldd"
+              if printf '%s\n' "$bin_ldd" | grep -iE 'libpython|libtorch'; then
+                echo "::error::$bin unexpectedly links Python or PyTorch"
+                exit 1
+              fi
+              if printf '%s\n' "$bin_ldd" | grep -F 'not found'; then
+                echo "::error::$bin has unresolved dynamic libraries"
+                exit 1
+              fi
+              if printf '%s\n' "$bin_ldd" | grep -E 'libstd-[0-9a-f]+\.so'; then
+                echo "::error::$bin unexpectedly links dynamic Rust libstd"
+                exit 1
+              fi
+            done
+          fi
+
+          tar -C dist -czf "dist/strassen-runtime-$TARGET.tar.gz" "strassen-runtime-$TARGET"
+          (cd dist && sha256sum "strassen-runtime-$TARGET.tar.gz" > "strassen-runtime-$TARGET.tar.gz.sha256")
+          rm -rf "$stage"
+
+      - name: Build native Rust binaries (Windows x86_64 CUDA)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          # 1. Build cozy-runtime.exe with native Rust Strassen CUDA support.
+          cargo build --release --locked --target $env:TARGET -p cozy-runtime --bin cozy-runtime --features cuda
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 2. Build self-contained varena.dll (+ varena.dll.lib) via cdylib (statically linking std)
+          #    for cozy-llm linkage without a missing std-*.dll runtime dependency.
+          cargo rustc --release --locked --target $env:TARGET -p varena --lib --features cuda --crate-type cdylib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 3. Build cozy-llm.exe linked against varena.
+          #    On MSVC, `varena` (`--crate-type cdylib`) emits `varena.dll` + `varena.dll.lib`, whereas
+          #    `varena-client` links `#[link(name = "varena")]` (`varena.lib`). Copy the import lib
+          #    so MSVC's linker resolves `varena.lib` directly.
+          $VarenaDir = Join-Path $PWD "target\$($env:TARGET)\release"
+          $VarenaDllLib = Join-Path $VarenaDir "varena.dll.lib"
+          if (-not (Test-Path -LiteralPath $VarenaDllLib)) {
+            throw "Expected varena import library at $VarenaDllLib"
+          }
+          Copy-Item -LiteralPath $VarenaDllLib -Destination (Join-Path $VarenaDir "varena.lib") -Force
+          $env:VARENA_LIB_DIR = $VarenaDir
+          cargo build --release --locked --target $env:TARGET -p cozy-llm --bin cozy-llm --features cuda
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 4. Stage archive: strassen-runtime-x86_64-pc-windows-msvc.zip
+          $StageDir = Join-Path $PWD "dist\strassen-runtime-$($env:TARGET)"
+          New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+          Copy-Item "target\$($env:TARGET)\release\cozy-runtime.exe" $StageDir
+          Copy-Item "target\$($env:TARGET)\release\cozy-llm.exe" $StageDir
+          Copy-Item "target\$($env:TARGET)\release\varena.dll" $StageDir
+
+          $ZipName = "strassen-runtime-$($env:TARGET).zip"
+          $ZipPath = Join-Path $PWD "dist\$ZipName"
+          Compress-Archive -Path $StageDir -DestinationPath $ZipPath -Force
+          $Hash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$ZipPath.sha256", "$Hash  $ZipName`n", [System.Text.UTF8Encoding]::new($false))
+          Remove-Item -Recurse -Force $StageDir
+
+      - name: Build and verify cozy-runtime (macOS aarch64 CPU/client)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          # macOS MPS is deferred; verify CPU/client IPC & executor protocol and ship cozy-runtime.
+          cargo test --locked -p cozy-runtime --lib
+          cargo build --release --locked --target "$TARGET" -p cozy-runtime --bin cozy-runtime
+
+          stage="dist/strassen-runtime-$TARGET"
+          mkdir -p "$stage"
+          cp "target/$TARGET/release/cozy-runtime" "$stage/cozy-runtime"
+          chmod 0755 "$stage/cozy-runtime"
+
+          echo "=== otool -L cozy-runtime ==="
+          otool -L "$stage/cozy-runtime"
+
+          tar -C dist -czf "dist/strassen-runtime-$TARGET.tar.gz" "strassen-runtime-$TARGET"
+          (cd dist && shasum -a 256 "strassen-runtime-$TARGET.tar.gz" > "strassen-runtime-$TARGET.tar.gz.sha256")
+          rm -rf "$stage"
+
+      - name: Attest native runtime archive
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/strassen-runtime-${{ matrix.target }}.${{ matrix.archive }}
+
+      - name: Upload native runtime artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: strassen-native-${{ matrix.name }}
+          path: |
+            dist/strassen-runtime-${{ matrix.target }}.${{ matrix.archive }}
+            dist/strassen-runtime-${{ matrix.target }}.${{ matrix.archive }}.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  build-sidecars-linux:
+    name: sidecars (${{ matrix.name }})
+    needs: [plan]
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: nvidia/cuda:13.2.0-devel-ubuntu24.04
+    timeout-minutes: 120
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            arch_slug: linux-x86_64
+          - name: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch_slug: linux-aarch64
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned cozy-runtime kernels
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: cozy-creator/cozy-runtime
+          ref: b0aa48046191e42d6f70b10334f1e1b95dc15e3c
+          path: third_party/cozy-runtime
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pinned NVIDIA CUTLASS
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: NVIDIA/cutlass
+          ref: 098de2a652cf8f00fd70b2df54051c7eccbb855a
+          path: third_party/cutlass
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Build per-SM Linux CUDA sidecars
+        shell: bash
+        env:
+          SM_ARCHES: ${{ needs.plan.outputs.sm_arches }}
+          TARGET: ${{ matrix.target }}
+          ARCH_SLUG: ${{ matrix.arch_slug }}
+        run: |
+          set -euo pipefail
+          nvcc --version
+          bundle_dir="dist/strassen-sidecars-$TARGET"
+          mkdir -p "$bundle_dir"
+
+          # Builds full per-SM CUDA sidecars (elementwise/cuDNN/VAE + pinned cozy-runtime
+          # quantized/Conv8/W4A8/SVDQ + CUTLASS INT8/TMA/FP8 GEMM kernels).
+          # Invoke via `bash` in case actions/checkout REST fallback drops +x.
+          for sm in ${SM_ARCHES//,/ }; do
+            out="$bundle_dir/libstrassen_kernels_sm${sm}.so"
+            bash ./crates/strassen/scripts/build_sidecar.sh \
+              --arch "sm${sm}" \
+              --out "$out" \
+              --cozy-runtime-dir "$PWD/third_party/cozy-runtime" \
+              --cutlass-dir "$PWD/third_party/cutlass"
+            chmod 0755 "$out"
+
+            # Verify expected quantized/CUTLASS symbols were compiled into the sidecar.
+            exported_syms="$(nm -D --defined-only "$out" | awk '$2 == "T" { print $3 }')"
+            required_syms=(
+              cozy_int8_rotate_quantize
+              strassen_fp8_quantize
+              strassen_int8_gemv
+              strassen_rms_rope
+            )
+            if [ "$sm" != "103" ]; then
+              required_syms+=(cozy_int8_mma_sync_gemm strassen_w4a8_gemm strassen_conv8)
+            fi
+            case "$sm" in
+              90|100) required_syms+=(strassen_int8_tma_gemm) ;;
+            esac
+            case "$sm" in
+              90|100|103|120|121) required_syms+=(strassen_fp8_gemm) ;;
+            esac
+            case "$sm" in
+              120|121) required_syms+=(strassen_svdq_quantize strassen_svdq_gemm) ;;
+            esac
+            for sym in "${required_syms[@]}"; do
+              if ! printf '%s\n' "$exported_syms" | grep -qx "$sym"; then
+                echo "::error::$out is missing expected exported symbol '$sym' for sm${sm}"
+                exit 1
+              fi
+            done
+
+            # Verify zero Python / PyTorch linkage.
+            ldd "$out" || true
+            if ldd "$out" 2>/dev/null | grep -iE 'libpython|libtorch'; then
+              echo "::error::$out unexpectedly links Python or PyTorch"
+              exit 1
+            fi
+
+            # Also expose individual per-SM file for single-GPU local fetch.
+            indiv="dist/libstrassen_kernels_sm${sm}-${ARCH_SLUG}.so"
+            cp "$out" "$indiv"
+            (cd dist && sha256sum "libstrassen_kernels_sm${sm}-${ARCH_SLUG}.so" > "libstrassen_kernels_sm${sm}-${ARCH_SLUG}.so.sha256")
+          done
+
+          # Bundle all per-SM sidecars for Docker worker images (`strassen-cu132`).
+          tar -C dist -czf "dist/strassen-sidecars-$TARGET.tar.gz" "strassen-sidecars-$TARGET"
+          (cd dist && sha256sum "strassen-sidecars-$TARGET.tar.gz" > "strassen-sidecars-$TARGET.tar.gz.sha256")
+          rm -rf "$bundle_dir"
+
+      - name: Attest Linux sidecars
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            dist/strassen-sidecars-${{ matrix.target }}.tar.gz
+            dist/libstrassen_kernels_sm*-${{ matrix.arch_slug }}.so
+
+      - name: Upload Linux sidecar artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: strassen-sidecars-${{ matrix.name }}
+          path: |
+            dist/strassen-sidecars-${{ matrix.target }}.tar.gz
+            dist/strassen-sidecars-${{ matrix.target }}.tar.gz.sha256
+            dist/libstrassen_kernels_sm*-${{ matrix.arch_slug }}.so
+            dist/libstrassen_kernels_sm*-${{ matrix.arch_slug }}.so.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  build-sidecars-windows:
+    name: sidecars (windows-x86_64)
+    needs: [plan]
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    steps:
+      - name: Enable Windows longpaths
+        shell: bash
+        run: git config --global core.longpaths true
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned cozy-runtime kernels
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: cozy-creator/cozy-runtime
+          ref: b0aa48046191e42d6f70b10334f1e1b95dc15e3c
+          path: third_party/cozy-runtime
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pinned NVIDIA CUTLASS
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: NVIDIA/cutlass
+          ref: 098de2a652cf8f00fd70b2df54051c7eccbb855a
+          path: third_party/cutlass
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install CUDA 13.2 redistrib toolchain (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $CudaRoot = Join-Path $env:RUNNER_TEMP "cuda-13.2"
+          New-Item -ItemType Directory -Force -Path $CudaRoot | Out-Null
+          $Base = "https://developer.download.nvidia.com/compute/cuda/redist"
+          $Archives = @(
+            @{ Path = "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.2.51-archive.zip"; Sha256 = "a6bacac79adb923e310eb39f2b86d4d9e756c896d035dfead50c69403eca4661" },
+            @{ Path = "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.2.51-archive.zip"; Sha256 = "906b430b53e6396f7cbaa6874fbe7f9307a184e830b119a4ad3f58dc6e0165c6" },
+            @{ Path = "cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.2.51-archive.zip"; Sha256 = "02892bd6bc7ec832c5fc6fc794491803166ee8455bd87d52976c4b195b76c8e7" },
+            @{ Path = "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-13.2.27-archive.zip"; Sha256 = "fb61bbca384ea9e5722f3b77cfdd635c916f33593d187562510ce14831aa629a" },
+            @{ Path = "libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.2.51-archive.zip"; Sha256 = "ef2a24cf40f9394e2f13df5a8a7315c65325103006a53692cd12b8c48431e372" },
+            @{ Path = "libnvfatbin/windows-x86_64/libnvfatbin-windows-x86_64-13.2.51-archive.zip"; Sha256 = "f566db14bf16c4a0400e2f93378e2adb11cfac63da2cefc34274093326f30b5a" }
+          )
+          foreach ($Item in $Archives) {
+            $ZipPath = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileName($Item.Path))
+            $StageDir = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileNameWithoutExtension($Item.Path))
+            curl.exe -fsSL --retry 5 --retry-all-errors -o $ZipPath "$Base/$($Item.Path)"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download $($Item.Path)" }
+            $Actual = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($Actual -ne $Item.Sha256) { throw "SHA-256 mismatch for $($Item.Path): got $Actual expected $($Item.Sha256)" }
+            if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
+            Expand-Archive -Path $ZipPath -DestinationPath $StageDir -Force
+            $Inner = Get-ChildItem -Path $StageDir -Directory | Select-Object -First 1
+            if (-not $Inner) { throw "Unexpected archive layout in $($Item.Path)" }
+            Copy-Item -Path (Join-Path $Inner.FullName "*") -Destination $CudaRoot -Recurse -Force
+            Remove-Item -Recurse -Force $StageDir, $ZipPath -ErrorAction SilentlyContinue
+          }
+          $CudaBin = Join-Path $CudaRoot "bin"
+          $NvvmBin = Join-Path $CudaRoot "nvvm\bin"
+          if (-not (Test-Path (Join-Path $CudaBin "nvcc.exe"))) {
+            throw "nvcc.exe not found at $CudaBin after redistrib extraction"
+          }
+          if (-not (Test-Path (Join-Path $CudaRoot "include\crt\host_config.h"))) {
+            throw "include\crt\host_config.h not found under $CudaRoot"
+          }
+          "CUDA_PATH=$CudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $CudaBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $NvvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build per-SM Windows CUDA sidecars (sm86, sm89, sm120)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Load Visual Studio x64 MSVC toolchain environment without external actions.
+          $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $VsPath = & $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $VsPath) { throw "Visual Studio x64 C++ tools not found" }
+          $VsDevCmd = Join-Path $VsPath "Common7\Tools\VsDevCmd.bat"
+          # Pin Visual Studio 2022 toolset 14.44 carried by windows-2025 VS 2026 (matches
+          # cozy-runtime kernels/toolchain.env; avoids cudafe++ 0xC0000005 crash on MSVC 14.5x).
+          $EnvDump = cmd /c "`"$VsDevCmd`" -arch=amd64 -host_arch=amd64 -vcvars_ver=14.44 >nul && set"
+          foreach ($Line in $EnvDump) {
+            if ($Line -match '^([^=]+)=(.*)$') {
+              [System.Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process")
+            }
+          }
+
+          nvcc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $Target = "x86_64-pc-windows-msvc"
+          $BundleDir = Join-Path $PWD "dist\strassen-sidecars-$Target"
+          New-Item -ItemType Directory -Force -Path $BundleDir | Out-Null
+
+          # Builds full per-SM Windows CUDA sidecars (elementwise/cuDNN/VAE + pinned cozy-runtime
+          # quantized/Conv8/W4A8/SVDQ + CUTLASS mma.sync INT8 GEMM; TMA GEMMs remain Linux-only
+          # due to MSVC C2719).
+          $CozyRuntimeDir = Join-Path $PWD "third_party\cozy-runtime"
+          $CutlassDir = Join-Path $PWD "third_party\cutlass"
+          foreach ($Sm in @("86", "89", "120")) {
+            $OutDll = Join-Path $BundleDir "strassen_kernels_sm$Sm.dll"
+            & .\crates\strassen\scripts\build_sidecar.ps1 `
+              -Arch "sm$Sm" `
+              -Out $OutDll `
+              -CozyRuntimeDir $CozyRuntimeDir `
+              -CutlassDir $CutlassDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            # Verify expected quantized/CUTLASS symbols were exported from the DLL.
+            $ExportsText = (& dumpbin /EXPORTS $OutDll | Out-String)
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin /EXPORTS failed for $OutDll" }
+            $RequiredSyms = @(
+              "cozy_int8_rotate_quantize",
+              "strassen_fp8_quantize",
+              "strassen_int8_gemv",
+              "strassen_rms_rope",
+              "cozy_int8_mma_sync_gemm",
+              "strassen_w4a8_gemm",
+              "strassen_conv8"
+            )
+            if ($Sm -eq "120" -or $Sm -eq "121") {
+              $RequiredSyms += @("strassen_svdq_quantize", "strassen_svdq_gemm")
+            }
+            foreach ($Sym in $RequiredSyms) {
+              if ($ExportsText -notmatch "(?m)\b$([regex]::Escape($Sym))\b") {
+                throw "$OutDll is missing expected exported symbol '$Sym' for sm$Sm"
+              }
+            }
+
+            $IndivName = "strassen_kernels_sm$Sm-windows-x86_64.dll"
+            $IndivPath = Join-Path $PWD "dist\$IndivName"
+            Copy-Item $OutDll $IndivPath
+            $Hash = (Get-FileHash -Path $IndivPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            [System.IO.File]::WriteAllText("$IndivPath.sha256", "$Hash  $IndivName`n", [System.Text.UTF8Encoding]::new($false))
+          }
+
+          # Remove MSVC import/export artifacts (.lib/.exp) emitted by `nvcc --shared` before zipping.
+          Get-ChildItem -Path $BundleDir -Include *.lib, *.exp -File -Recurse | Remove-Item -Force
+
+          $ZipName = "strassen-sidecars-$Target.zip"
+          $ZipPath = Join-Path $PWD "dist\$ZipName"
+          Compress-Archive -Path $BundleDir -DestinationPath $ZipPath -Force
+          $ZipHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$ZipPath.sha256", "$ZipHash  $ZipName`n", [System.Text.UTF8Encoding]::new($false))
+          Remove-Item -Recurse -Force $BundleDir
+
+      - name: Attest Windows sidecars
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            dist/strassen-sidecars-x86_64-pc-windows-msvc.zip
+            dist/strassen_kernels_sm*-windows-x86_64.dll
+
+      - name: Upload Windows sidecar artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: strassen-sidecars-windows-x86_64
+          path: |
+            dist/strassen-sidecars-x86_64-pc-windows-msvc.zip
+            dist/strassen-sidecars-x86_64-pc-windows-msvc.zip.sha256
+            dist/strassen_kernels_sm*-windows-x86_64.dll
+            dist/strassen_kernels_sm*-windows-x86_64.dll.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: checksums & release
+    needs: [plan, build-native, build-sidecars-linux, build-sidecars-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      PUBLISHING: ${{ needs.plan.outputs.publishing }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - name: Download all Strassen build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: strassen-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate and verify STRASSEN-SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          # Verify every per-asset .sha256 produced on its build runner.
+          for sumfile in *.sha256; do
+            sha256sum --check --strict "$sumfile"
+          done
+          # Write unified manifest over all binary/sidecar release assets.
+          shopt -s nullglob
+          assets=(strassen-runtime-*.tar.gz strassen-runtime-*.zip strassen-sidecars-*.tar.gz strassen-sidecars-*.zip libstrassen_kernels_sm*.so strassen_kernels_sm*.dll)
+          [ "${#assets[@]}" -gt 0 ] || { echo "::error::no Strassen release assets found"; exit 1; }
+          LC_ALL=C sha256sum "${assets[@]}" | sort -k2 > STRASSEN-SHA256SUMS
+          cat STRASSEN-SHA256SUMS
+          {
+            echo "### Strassen assets ($VERSION)"
+            echo '```'
+            cat STRASSEN-SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - id: attest_sums
+        name: Attest STRASSEN-SHA256SUMS
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: release-assets/STRASSEN-SHA256SUMS
+
+      - name: Prepare Sigstore bundle
+        shell: bash
+        env:
+          BUNDLE: ${{ steps.attest_sums.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          jq -c . "$BUNDLE" > release-assets/STRASSEN-SHA256SUMS.sigstore.jsonl
+
+      - name: Upload checksum manifest artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: strassen-checksums-${{ github.sha }}
+          path: |
+            release-assets/STRASSEN-SHA256SUMS
+            release-assets/STRASSEN-SHA256SUMS.sigstore.jsonl
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload assets to GitHub prerelease
+        if: ${{ needs.plan.outputs.publishing == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --prerelease \
+              --latest=false \
+              --title "Strassen Native Runtime $TAG (candidate)" \
+              --notes "Native zero-Python Rust Strassen runtime (cozy-runtime, cozy-llm, libvarena) and per-SM CUDA sidecars built from $GITHUB_SHA (xs-235)."
+          fi
+
+          # Upload binaries, sidecars, and per-asset checksums first; publish STRASSEN-SHA256SUMS last.
+          # Skip intermediate staging artifacts (e.g. cozy-llama-bundle-*.tar.gz from strassen-llama-*).
+          upload_files=()
+          for f in *; do
+            case "$f" in
+              STRASSEN-SHA256SUMS | STRASSEN-SHA256SUMS.sigstore.jsonl | cozy-llama-bundle-*.tar.gz) continue ;;
+              *) upload_files+=("$f") ;;
+            esac
+          done
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber -- "${upload_files[@]}"
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber -- STRASSEN-SHA256SUMS.sigstore.jsonl
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber -- STRASSEN-SHA256SUMS
+
+          # Isolated strassen-v* / strassen-rc-* releases also expose standard SHA256SUMS.
+          cp STRASSEN-SHA256SUMS SHA256SUMS
+          cp STRASSEN-SHA256SUMS.sigstore.jsonl SHA256SUMS.sigstore.jsonl
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber -- SHA256SUMS.sigstore.jsonl SHA256SUMS

@@ -1,8 +1,9 @@
 //! The writer side of each scheme TensorFS produces (spec §6): its complete `Encoding`, and the
 //! versioned producers `quantize_measured` runs (fp8.rowwise, int8.convrot, nvfp4's minimum-error
-//! search, w4a8.convrot, SVDQuant's fit). Shared math: `elem` (f32 to element codes) and `affine`
-//! (codes to packed words, the inverse of the decode's unpack). A producer has an explicit
-//! numerical revision: stored encoding semantics do not identify a quantizer.
+//! search, w4a8.convrot, SVDQuant's fit, ggml's reference quantizers). Shared math: `elem` (f32 to
+//! element codes) and `affine` (codes to packed words, the inverse of the decode's unpack). A
+//! producer has an explicit numerical revision: stored encoding semantics do not identify a
+//! quantizer.
 
 use std::collections::BTreeMap;
 
@@ -13,6 +14,7 @@ pub(crate) mod affine;
 pub mod elem;
 
 mod fp8;
+mod ggml;
 mod int8;
 mod mxfp8;
 mod nvfp4;
@@ -20,6 +22,7 @@ mod svdq;
 mod w4a8;
 
 pub use fp8::FP8_ROWWISE_STRATEGY;
+pub use ggml::{GGML_REF_STRATEGY, written as ggml_written};
 pub use int8::CONVROT_STRATEGY;
 pub use nvfp4::MIN_SSE_STRATEGY;
 pub use nvfp4::{GlobalScale, NibbleOrder};
@@ -37,9 +40,6 @@ pub struct Input<'a> {
     /// The complete encoding to produce: every param its decode reads.
     pub encoding: &'a Encoding,
     pub arrays: &'a BTreeMap<&'a str, PartBytes<'a>>,
-}
-
-impl Input<'_> {
 }
 
 /// One encoded part, in the scheme's part order.
@@ -104,28 +104,9 @@ pub struct Quantized {
 
 /// A development build must not resume output from different numerical code under
 /// an unchanged package version. Production memoization still names its immutable wheel.
+/// Computed at build time (`build.rs`) so source files are never embedded in `.rodata`.
 pub fn implementation() -> String {
-    let mut hash = crate::sha256::Sha256::new();
-    for source in [
-        include_str!("mod.rs"),
-        include_str!("int8.rs"),
-        include_str!("fp8.rs"),
-        include_str!("w4a8.rs"),
-        include_str!("affine.rs"),
-        include_str!("nvfp4.rs"),
-        include_str!("svdq.rs"),
-        include_str!("svdq_fit.rs"),
-        include_str!("../../../Cargo.toml"),
-        include_str!("../../../../../Cargo.lock"),
-        include_str!("../../../../../vendor/faer/TENSORFS-PATCH.json"),
-        include_str!("../../../../../vendor/faer/src/linalg/svd/mod.rs"),
-        include_str!("elem.rs"),
-        include_str!("../decode/elem.rs"),
-    ] {
-        hash.update(&(source.len() as u64).to_le_bytes());
-        hash.update(source.as_bytes());
-    }
-    crate::sha256::hex(&hash.finish())
+    env!("TENSORFS_ENCODE_IMPL_HASH").to_owned()
 }
 
 /// The same versioned producer, including acceptance facts before publication.
@@ -135,6 +116,7 @@ pub fn quantize_measured(input: &Input, strategy: &str) -> Result<Quantized> {
         ("w4a8.convrot", W4A8_STRATEGY) => w4a8::fixed_measured(input),
         ("int8.convrot", CONVROT_STRATEGY) => int8::convrot_measured(input),
         ("nvfp4", MIN_SSE_STRATEGY) => nvfp4::min_sse(input),
+        (_, GGML_REF_STRATEGY) => ggml::reference(input),
         _ => Err(Error::Encode(format!(
             "no quantizer strategy {strategy:?} for {}",
             input.encoding.scheme
@@ -211,5 +193,42 @@ fn part(
         dtype,
         shape: shape.into_iter().map(|e| e as u64).collect(),
         bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::implementation;
+
+    #[test]
+    fn build_time_implementation_hash_matches_sha256() {
+        let got = implementation();
+        assert_eq!(got.len(), 64);
+        assert!(got.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut expected = crate::sha256::Sha256::new();
+        for rel in [
+            "src/format/encode/mod.rs",
+            "src/format/encode/int8.rs",
+            "src/format/encode/fp8.rs",
+            "src/format/encode/ggml.rs",
+            "src/format/encode/w4a8.rs",
+            "src/format/encode/affine.rs",
+            "src/format/encode/nvfp4.rs",
+            "src/format/encode/svdq.rs",
+            "src/format/encode/svdq_fit.rs",
+            "Cargo.toml",
+            "../../Cargo.lock",
+            "../../vendor/faer/TENSORFS-PATCH.json",
+            "../../vendor/faer/src/linalg/svd/mod.rs",
+            "src/format/encode/elem.rs",
+            "src/format/decode/elem.rs",
+        ] {
+            let bytes = std::fs::read(root.join(rel)).unwrap();
+            expected.update(&(bytes.len() as u64).to_le_bytes());
+            expected.update(&bytes);
+        }
+        assert_eq!(got, crate::sha256::hex(&expected.finish()));
     }
 }

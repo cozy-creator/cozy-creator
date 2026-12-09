@@ -1,5 +1,5 @@
 """e2e/cpu: one package's cells as a person runs them, `cozy run <package dir>/<function> --on local`, through Calcifer and
-the local machine's real TensorD, against the suite's isolated Hub (isolated.sh). The models its functions name by default,
+the local machine's real Engine, against the suite's isolated Hub (isolated.sh). The models its functions name by default,
 and each one a cell picks, are the fixture's tiny builds (`tiny/<package>.py`), uploaded and published there under those refs
 as an admin mirrors an author's model (isolated.sh `mirror`). Outputs are judged as the stand-in's are (drive.py `judged`).
 
@@ -49,7 +49,7 @@ def cozy(binary: str, project: Path, args: list[str], log: Path, timeout: float 
             if isinstance(row, dict) and isinstance(row.get("run"), dict)]
     last = runs[-1] if runs else {}
     # A call that read a model, or called a function, its needs rules said its request doesn't use: the rule is wrong, and
-    # that model came only when read (TensorD's `needs_rule_missed`, cl-1103).
+    # that model came only when read (Engine's `needs_rule_missed`, cl-1103).
     missed = [w for w in cast(list[dict[str, Json]], last.get("warnings") or []) if w.get("code") == "needs_rule_missed"]
     if missed:
         raise Failed(f"needs_rule_missed: {first_line(missed[0].get('message', ''))}")
@@ -256,7 +256,8 @@ def main() -> int:
     running = [c for c in cells if "skip" not in c and c.get("ranks", 1) == 1]
     started = time.monotonic()
     try:
-        manifests = tiny(fixture, package_dir, out, store) if running else {}
+        # --mirrored: run.sh --mirror published them, and a second build needn't be the same bytes (qwen3's MoE wasn't).
+        manifests = tiny(fixture, package_dir, out, store) if running and "--mirrored" not in flags else {}
         refs = wanted(interface, manifests, running)
         line(True, "-", "tiny-weights", started)
     except Exception as exc:
@@ -272,6 +273,8 @@ def main() -> int:
         except Exception as exc:
             line(False, "-", f"mirror/{ref}", started, first_line(exc) if isinstance(exc, Failed) else f"{type(exc).__name__}: {first_line(exc)}")
             return 1
+    if "--mirror-only" in flags:  # run.sh --mirror: published, no cell run
+        return 0
 
     ran: dict[str, Seen] = {}
     kept: dict[str, Files] = {}

@@ -2,12 +2,12 @@
 //! opened by its path, its assets as they stand and their versions (a video's are takes), the runs
 //! that make them, what happens as they go, and its files and cuts. The CLI's asset verbs
 //! are one client of it.
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::{Path, PathBuf}};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{calcifer::On, error::Error};
+use crate::{calcifer::On, error::{Error, Kind}};
 
 /// The canvas view, saved inside its project's database.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -17,8 +17,6 @@ pub struct ProjectView {
     pub viewport: Option<ProjectViewport>,
     #[serde(default)]
     pub selection: Vec<String>,
-    #[serde(default)]
-    pub more: Vec<String>,
 }
 
 /// Supplied view fields replace the corresponding saved fields.
@@ -29,8 +27,6 @@ pub struct ProjectViewPatch {
     pub viewport: Option<ProjectViewport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub more: Option<Vec<String>>,
 }
 
 /// A canvas position and zoom level.
@@ -123,7 +119,14 @@ pub struct Key {
 
 /// A run asked in no project (cl-1028): every run is kept in its project.
 pub fn unnamed() -> Error {
-    Error::new(crate::error::Kind::Usage, "not_in_a_project", "Run this from inside a project folder, or create a project first.").next("cozy new")
+    Error::new(Kind::Usage, "not_in_a_project", "Run this from inside a project folder, or create a project first.").next("cozy new <directory>")
+}
+
+/// A fresh encrypted project needs an empty destination.
+pub fn folder_not_empty(dir: &Path) -> Error {
+    Error::new(Kind::Conflict, "project_not_empty", format!("{} isn't empty. An encrypted project needs an empty folder.", dir.display()))
+        .next("cozy new <new-directory>")
+        .next("cozy new --unencrypted <directory>")
 }
 
 /// Where a card sits on a project's canvas: one row of its canvas.
@@ -193,6 +196,17 @@ pub struct Queued {
     /// None of its machines has room on its disk for its models (cl-1175): it waits, nothing of it downloaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_room: Option<NoRoom>,
+    /// Its machines have no GPU, and nothing measured says it runs without one (cl-1279): it waits, nothing of it sent or downloaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_gpu: Option<NoGpu>,
+}
+
+/// A render waiting because its machines have no GPU and nothing measured says its function runs without one (cl-1279).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct NoGpu {
+    /// Why, once: `This computer has no GPU, and nothing measured says this runs without one: render it on a new rental.`
+    pub line: String,
 }
 
 /// A render waiting because none of its machines has room on its disk for its models (cl-1175).
@@ -398,6 +412,16 @@ impl Unused {
     pub fn line(&self, of: &str) -> String {
         format!("{of}: <{}> was left out because {}", self.mention, self.why)
     }
+}
+
+/// A model a box's tool chose for it by its own rule (cl-1281): a slot of its function whose `needs` rule holds for the box's request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Chosen {
+    /// Its key in the box's `models`.
+    pub slot: String,
+    /// What it holds: the box's `models.<slot>.ref`, else the slot's default.
+    pub model: String,
 }
 
 /// An asset the project keeps versions of that it no longer names: the bytes `reclaim`
@@ -631,6 +655,9 @@ pub struct MainFile {
     pub width: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u64>,
+    /// A video's displayed width divided by its height, including pixel aspect and rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_aspect: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     /// A video's frames per second, for timecode.
@@ -765,6 +792,9 @@ pub struct Asset {
     pub width: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u64>,
+    /// A video's displayed width divided by its height, including pixel aspect and rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_aspect: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     /// Part of that file is fully transparent.
@@ -800,6 +830,10 @@ pub struct Asset {
     /// What its text mentions that its tool can't use, where: never sent, and shown struck through. Known once its package is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unused: Vec<Unused>,
+    /// The models its tool's rules chose for it (cl-1281): the page draws a LoRA's triggers among them as it draws those of a LoRA put
+    /// on it. None until its package is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen: Option<Vec<Chosen>>,
     /// An Edit's: its clips as they read now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeline: Option<TimelineNow>,
@@ -867,7 +901,7 @@ pub struct NewAsset {
     /// A person typed `name`: refused if the project has it, not numbered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exact: bool,
-    /// What the tool makes, or image/video/audio for an empty-tool container. Calcifer persists this as reserved `fields.node_kind`; intrinsic cozy/edit uses video_edit. Absent: infer the tool or text kind.
+    /// What the tool makes, or image/video/audio for an empty-tool container. Calcifer persists this as reserved `fields.node_kind`; intrinsic cozy/edit uses video. Absent: infer the tool or text kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// A box of another kind its tool was let go on (xs-204): its mention goes where the tool reads that kind, its first required slot of it,
@@ -1088,6 +1122,9 @@ pub struct Runs {
     /// from here to its version. Only for one box named; asked again with an id it already has, it's the same take. None: Calcifer's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub takes: Vec<String>,
+    /// With `on` `new[:sku]`, the price its asker agreed to (`POST /v1/projects/{id}/render-quotes`): one rental for all it sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agreed: Option<crate::calcifer::Agreed>,
 }
 
 fn one() -> u32 {
@@ -1141,8 +1178,9 @@ pub struct BoxEstimate {
     pub machine: String,
     /// Its GPU in a person's words: `RTX 4090`. Empty: none, so its CPU.
     pub card: String,
-    /// The run itself there, at the GPUs it would take: no queue, install, download or load. 0: unknown.
-    pub run_ms: u64,
+    /// The run itself there, at the GPUs it would take: no queue, install, download or load. None: unknown, nothing measured timing it
+    /// there.
+    pub run_ms: Option<u64>,
     pub basis: crate::machine::Basis,
     /// The tool's recommended GPU (the Hub's pick for its release), when a rented one runs it more than 3× faster and a minute sooner,
     /// or it would run here on a CPU.
@@ -1684,6 +1722,10 @@ pub struct VaultChanged {
     /// What a lock says when this computer's machine didn't answer it (cl-1064): its clean-up runs when it next answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owed: Option<String>,
+    /// What a lock says when another program holds this computer's project index open: the project's id stays in the index's
+    /// write log until that program closes (xs-220).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
 }
 
 /// A private vault-operation stream. Progress counts copied bytes and completed files, not an estimated percentage.

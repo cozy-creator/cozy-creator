@@ -221,15 +221,42 @@ pub(crate) fn reader(path: &Path) -> Result<Connection, Error> {
     Ok(conn)
 }
 
+/// Temporarily sets `busy_timeout(Duration::ZERO)` on `conn` and unconditionally restores `WAIT`
+/// on drop (even if the guarded work panics or returns early).
+struct BusyTimeoutGuard<'a> {
+    conn: &'a Connection,
+    restore: Option<std::time::Duration>,
+}
+
+impl<'a> BusyTimeoutGuard<'a> {
+    fn zero(conn: &'a Connection) -> rusqlite::Result<Self> {
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        Ok(Self { conn, restore: Some(WAIT) })
+    }
+
+    fn restore(mut self) -> rusqlite::Result<()> {
+        if let Some(wait) = self.restore.take() {
+            self.conn.busy_timeout(wait)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for BusyTimeoutGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(wait) = self.restore.take() {
+            let _ = self.conn.busy_timeout(wait);
+        }
+    }
+}
+
 /// Whether another program holds the write lock this moment, asked with no wait: `conn` takes it, and lets it go at once.
 pub(crate) fn locked_elsewhere(conn: &Connection) -> bool {
     let busy = |e: rusqlite::Error| matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked));
-    if conn.busy_timeout(std::time::Duration::ZERO).is_err() {
+    let Ok(_guard) = BusyTimeoutGuard::zero(conn) else {
         return false;
-    }
-    let held = conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_err_and(busy);
-    let _ = conn.busy_timeout(WAIT);
-    held
+    };
+    conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_err_and(busy)
 }
 
 /// Open an existing current-format project. Read-only validation precedes every writable pragma.
@@ -552,9 +579,9 @@ pub(crate) fn set_key(conn: &Connection, at: &Path, key: &str, fresh: bool) -> R
 /// holds it: the index keeps the key, and the next open writes it here (cl-987).
 pub(crate) fn set_key_now(conn: &Connection, at: &Path, key: &str, fresh: bool) -> Result<bool, Error> {
     if locked_elsewhere(conn) { return Ok(false); }
-    conn.busy_timeout(std::time::Duration::ZERO).map_err(|e| sql(at, e))?;
+    let guard = BusyTimeoutGuard::zero(conn).map_err(|e| sql(at, e))?;
     let done = set_key(conn, at, key, fresh);
-    conn.busy_timeout(WAIT).map_err(|e| sql(at, e))?;
+    guard.restore().map_err(|e| sql(at, e))?;
     match done {
         Err(error) if error.code == "file_held" => Ok(false),
         done => done.map(|()| true),
@@ -1278,5 +1305,40 @@ pub(crate) fn checkpoint(path: &Path) {
     let done = open(path).and_then(|conn| conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())).map_err(|error| sql(path, error)));
     if let Err(error) = done {
         tracing::warn!("{}: checkpoint: {error}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod busy_timeout_tests {
+    use super::*;
+
+    fn busy_timeout_ms(conn: &Connection) -> i64 {
+        conn.pragma_query_value(None, "busy_timeout", |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn busy_timeout_guard_restores_wait_on_normal_drop_and_panic() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.busy_timeout(WAIT).unwrap();
+        assert_eq!(busy_timeout_ms(&conn), WAIT.as_millis() as i64);
+
+        {
+            let guard = BusyTimeoutGuard::zero(&conn).unwrap();
+            assert_eq!(busy_timeout_ms(&conn), 0);
+            guard.restore().unwrap();
+        }
+        assert_eq!(busy_timeout_ms(&conn), WAIT.as_millis() as i64);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = BusyTimeoutGuard::zero(&conn).unwrap();
+            assert_eq!(busy_timeout_ms(&conn), 0);
+            panic!("simulated panic while busy_timeout == 0");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            busy_timeout_ms(&conn),
+            WAIT.as_millis() as i64,
+            "BusyTimeoutGuard::drop must restore WAIT after panic"
+        );
     }
 }

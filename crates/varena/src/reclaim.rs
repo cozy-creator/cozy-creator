@@ -28,7 +28,7 @@ pub(crate) const HIGH: u8 = 7;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
-    /// Peer service, owner collection and prefetch: completed memory only.
+    /// Peer service and owner collection: completed memory only.
     No,
     /// May also wait for GPU work already submitted and, before this process's weights go, an
     /// idle peer's answer; never on another thread, or on a process in a request.
@@ -48,8 +48,6 @@ pub(crate) struct Protect<'a> {
     /// A weight's demand, or a loop's working one, leaves the free pages the rest of this phase
     /// will use again: they would only map straight back. It takes weights first, these pages last.
     pub(crate) keep_phase: bool,
-    /// A guess must not take another guess.
-    pub(crate) speculative: bool,
     /// The caller's retry takes free working pages in place: what a wait completes is tried
     /// once before any working page goes.
     pub(crate) reuse_working: bool,
@@ -175,9 +173,9 @@ impl<'a> Sequence<'a> {
             return Ok(true);
         }
         while let Some(step) = ORDER.get(self.step).copied() {
-            let (index, started) = (self.step, Instant::now());
+            let (index, started, waited) = (self.step, Instant::now(), GPU_WAIT.get());
             let done = self.run(step, want, physical);
-            self.gpu.driver().note_reclaim(index, started.elapsed());
+            self.gpu.driver().note_reclaim(index, started.elapsed(), GPU_WAIT.get().saturating_sub(waited));
             if done? {
                 return Ok(true);
             }
@@ -216,11 +214,7 @@ impl<'a> Sequence<'a> {
                     self.maximum.saturating_sub(self.released), self.protect.pool)?;
                 Ok(self.released > released)
             }
-            Step::Weights => {
-                // A guess takes no other guess and no region this phase still needs.
-                let classes = if self.protect.speculative { UNPLANNED..=PHASE_FRESH } else { PREFETCHED..=PHASE_NEXT };
-                self.weights(want, classes, waiting, waiting)
-            }
+            Step::Weights => self.weights(want, PREFETCHED..=PHASE_NEXT, waiting, waiting),
             Step::PendingWorking if waiting => {
                 if self.protect.keep_phase && working::phase_known(self.device)? {
                     return Ok(false);
@@ -294,6 +288,27 @@ impl<'a> Sequence<'a> {
         gate.not_capturing()?;
         let mut state = self.gpu.lock()?;
         self.gpu.poll_fences(&mut state)?;
+        let start = self.released;
+        // Release any stranded packed spare handles not needed by this fill target.
+        let keep_spares = self.protect.into
+            .and_then(|to| state.entries.get(&to))
+            .filter(|to| to.handle.is_none())
+            .and_then(|to| to.packed.map(|at| state.packs.missing(at, to.bytes) / self.gpu.granularity()))
+            .unwrap_or(0);
+        if state.packs.spare_len() > keep_spares {
+            let granularity = self.gpu.granularity();
+            let budget = self.maximum.saturating_sub(self.released) / granularity;
+            let target = keep_spares.max(state.packs.spare_len().saturating_sub(budget));
+            if target < state.packs.spare_len() {
+                let _context = self.gpu.driver().enter()?;
+                let freed = state.packs.release_spare_to(self.gpu, target)
+                    .map_err(|error| crate::poison(&mut state, error))?;
+                self.released += freed;
+            }
+        }
+        if self.released - start >= want {
+            return Ok(Pass::default());
+        }
         let prefix = state.prefix(&order);
         let mut candidates: Vec<_> = state.entries.iter()
             .filter(|(id, entry)| entry.idle() && !self.protect.regions.is_some_and(|ids| ids.contains(id)))
@@ -301,7 +316,6 @@ impl<'a> Sequence<'a> {
             .filter(|(rank, ..)| classes.contains(&rank.0))
             .collect();
         candidates.sort_unstable();
-        let start = self.released;
         let mut pass = Pass::default();
         let mut pending: Vec<(u64, u8, u64, usize)> = Vec::new();
         for ((class, _), id, bytes) in candidates {
@@ -365,24 +379,39 @@ pub(crate) fn acquire<T>(
     mut try_map: impl FnMut() -> AllocationResult<T>,
 ) -> Result<T> {
     let mut sequence = Sequence::new(device, usize::MAX, wait, protect, ReclaimReason::Allocator)?;
+    struct SpareGuard {
+        gpu: &'static Device,
+        armed: bool,
+    }
+    impl Drop for SpareGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.gpu.drain_spare();
+            }
+        }
+    }
+    let mut spare_guard = SpareGuard { gpu: sequence.gpu, armed: false };
     let mut floor = 2usize << 20;
     let mut waiting: Option<Instant> = None;
     loop {
         let failure = match try_map() {
             Ok(value) => return Ok(value),
-            Err(AllocationFailure::ReserveShort(_)) => {
-                // The pages fit, not beside the driver's reserve: what is idle and done goes for it,
-                // with no wait on our own work and no owner; short of that, the demand takes the reserve.
-                if reserve(device, protect, wait != Wait::No)? {
+            Err(AllocationFailure::RoomShort(_)) => {
+                // The pages fit, not beside the driver's room: it is kept from what is idle and
+                // finished, with no wait on our own work and no owner; short of that, the demand takes it.
+                if protect.into.is_some() {
+                    spare_guard.armed = true;
+                }
+                if keep_room(device, protect, wait != Wait::No)? {
                     continue;
                 }
-                // Taken, the reserve may be the driver's already (a context's growth, a library's
+                // Taken, the room may be the driver's already (a context's growth, a library's
                 // workspace): a refusal then goes through the order below, waits and owners
                 // included, before the demand fails. var-021: RelayVSR's first keyframe on a 24 GB
-                // card wrote its K/V while the frame's own work still ran; nothing was done, so the
-                // reserve was taken, the driver refused 113 MB, and the run failed beside 14 GiB of
+                // card wrote its K/V while the frame's own work still ran; nothing was finished, so
+                // the room was taken, the driver refused 113 MB, and the run failed beside 14 GiB of
                 // idle weights and spillable K/V.
-                match crate::waived(&mut try_map) {
+                match crate::taking_room(&mut try_map) {
                     Ok(value) => return Ok(value),
                     Err(failure) if failure.is_oom() => failure,
                     Err(failure) => return Err(failure.into()),
@@ -395,6 +424,9 @@ pub(crate) fn acquire<T>(
         sequence.released = 0;
         let physical = !sequence.gpu.capped() || failure.physical_bytes().is_some()
             || sequence.gpu.peers_can_lift(want);
+        if protect.into.is_some() {
+            spare_guard.armed = true;
+        }
         if !sequence.advance(want, physical)? {
             // Nothing of ours is left to give. What came onto the card outside this process since
             // its quietest sample (a game's, a peer's) may go again: wait for it, and once the card
@@ -478,16 +510,45 @@ pub(crate) fn release(
     result.map(|()| sequence.evicted)
 }
 
-/// The driver's reserve for pages that fit but not beside it, in the one order with no wait on this
-/// process's GPU work and no owner. A demand (`ask`) asks idle peers before our weights go: they hold
+/// The driver's room for pages that fit but not beside it, kept from what is idle and finished: the
+/// one order with no wait on this process's GPU work and no owner. A demand (`ask`) asks idle peers before our weights go: they hold
 /// what nothing is about to use, and ours are read again. Without the ask an idle H3 executor kept
 /// 27 GB on a 5090 while SDXL beside it evicted and refilled 66 GB of its own weights a call (var-020).
 /// Whether anything came free.
-fn reserve(device: i32, protect: Protect<'_>, ask: bool) -> Result<bool> {
+fn keep_room(device: i32, protect: Protect<'_>, ask: bool) -> Result<bool> {
     if working::existing(device)?.is_none() {
         return Ok(false);
     }
-    let want = crate::DRIVER_RESERVE;
+    let want = crate::gpu(device)?.driver_room();
+    keep(device, protect, ask, want)
+}
+
+/// The card's free bytes made `want` for what the driver allocates on its own, by `keep_room`'s order:
+/// as a request begins with its room (`cooperative::request_boundary`) or a plan reveals a larger
+/// learned first-run growth (`cooperative::plan_seen`). Whether anything came free.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn free_for_driver(device: i32, want: usize) -> Result<bool> {
+    if want == 0 || working::existing(device)?.is_none() {
+        return Ok(false);
+    }
+    let short = want.saturating_sub(free_now(crate::gpu(device)?)?);
+    if short == 0 {
+        return Ok(false);
+    }
+    keep(device, Protect::default(), false, short)
+}
+
+/// Evicts up to `want` additional bytes for a library or driver allocation that was just refused
+/// (`make_driver_room`): unlike `free_for_driver`, never subtracts `free_now`, because the refused
+/// allocation already needed more than whatever was free on the card. Whether anything came free.
+pub(crate) fn evict_for_driver(device: i32, want: usize) -> Result<bool> {
+    if want == 0 || working::existing(device)?.is_none() {
+        return Ok(false);
+    }
+    keep(device, Protect::default(), false, want)
+}
+
+fn keep(device: i32, protect: Protect<'_>, ask: bool, want: usize) -> Result<bool> {
     let mut sequence = Sequence::new(device, usize::MAX, Wait::No, protect, ReclaimReason::Allocator)?;
     while sequence.released < want && sequence.step < ORDER.len() {
         let (step, left) = (ORDER[sequence.step], want - sequence.released);
@@ -513,10 +574,12 @@ pub(crate) fn release_high(device: i32, want: usize) -> Result<()> {
 }
 
 /// The prefetch rule: free >= bytes + what this phase's last pass still needs of working
-/// memory, where free counts completed free working pages and completed idle regions that
-/// reclaim would take anyway. With nothing measured yet, a first pass, it reads ahead only
-/// into room already free, and so does `free_only`: a fill past the one a use asked for. False
-/// declines with no IO and no waiting.
+/// memory. Short of that, a read-ahead takes what the region's demand fill would take, in its order:
+/// working pages beyond the phase's need, then the weights demand would evict (`ahead`). The eviction
+/// comes either way; ahead, the fill overlaps the work before it instead of waiting on it (var-033:
+/// a loop's kept prefix had crowded out Klein's read-ahead on an 8 GB card, 9.5% slower). With
+/// nothing measured yet, a first pass, it reads ahead only into room already free, and so does
+/// `free_only`: a fill past the one a use asked for. False declines with no IO and no waiting.
 pub(crate) fn prefetch_room(device: i32, bytes: usize, group: &BTreeSet<u64>, free_only: bool) -> Result<bool> {
     let Some((gap, reusable, excess, known)) = working::prefetch_gap(device)? else {
         return Ok(false);
@@ -524,41 +587,95 @@ pub(crate) fn prefetch_room(device: i32, bytes: usize, group: &BTreeSet<u64>, fr
     // Mapped free pages serve the phase's working demand first.
     let needed = bytes + gap.saturating_sub(reusable);
     let gpu = crate::gpu(device)?;
-    let into = group.first().copied();
-    let protect = Protect { regions: Some(group), speculative: true, keep_working: true, into, ..Default::default() };
-    let (room, idle) = {
-        let order = plan::order(device)?;
+    let room = {
         let gate = crate::gate(device)?;
         if gate.not_capturing().is_err() {
             return Ok(false);
         }
         let _context = gpu.driver().enter()?;
-        let room = gpu.spare(gpu.driver().memory_info()?.0).min(gpu.headroom());
-        let state = gpu.lock()?;
-        let prefix = state.prefix(&order);
-        let idle = state.entries.iter()
-            .filter(|(id, entry)| {
-                let class = state.rank(**id, entry, &order, prefix).0;
-                entry.idle() && (UNPLANNED..=PHASE_FRESH).contains(&class) && !group.contains(id)
-                    && gpu.completion(&state, **id) == Completion::Done
-            })
-            .map(|(_, entry)| entry.bytes)
-            .sum::<usize>();
-        (room, idle)
+        gpu.spare(gpu.driver().memory_info()?.0).min(gpu.headroom())
     };
     if needed <= room {
         return Ok(true);
     }
     let short = needed - room;
-    if !known || free_only || short > idle + excess {
+    if !known || free_only {
+        return Ok(false);
+    }
+    let into = group.first().copied();
+    let weights = short.saturating_sub(excess);
+    if weights > 0 && ahead(device, group, weights, into, false)? < weights {
         return Ok(false);
     }
     let trimmed = working::release_beyond_phase(device, short.min(excess), usize::MAX, None)?;
-    if trimmed < short {
-        let mut released = 0;
-        release(device, short - trimmed, usize::MAX, Wait::No, protect, ReclaimReason::Allocator, &mut released)?;
+    let left = short.saturating_sub(trimmed);
+    Ok(left == 0 || ahead(device, group, left, into, true)? >= left)
+}
+
+/// Of the weights the demand fill of `group` would evict, in its order (the weight classes by rank),
+/// those finished and not used before it: in the active phase, only what lies between the last use
+/// and the group's own plan position, a loop going round, comes first. A group the active phase
+/// doesn't name keeps the classes a guess may take. No wait: one still in use is passed over, as
+/// demand passes it within a class. The bytes found, up to `want`; `evict` takes them once they
+/// reach it.
+fn ahead(device: i32, group: &BTreeSet<u64>, want: usize, into: Option<u64>, evict: bool) -> Result<usize> {
+    let order = plan::order(device)?;
+    let gpu = crate::gpu(device)?;
+    let gate = crate::gate(device)?;
+    if gate.not_capturing().is_err() {
+        return Ok(0);
     }
-    Ok(true)
+    let mut state = gpu.lock()?;
+    gpu.poll_fences(&mut state)?;
+    let at = group.iter().filter_map(|id| match order.next_use(*id) {
+        Some((0, position)) => Some(position),
+        _ => None,
+    }).min();
+    let cursor = state.last_used.and_then(|id| match order.next_use(id) {
+        Some((0, position)) => Some(position),
+        _ => None,
+    });
+    // Used before the group: after the last use and before the group's position, round the loop.
+    let sooner = |position: u64| match (at, cursor) {
+        (Some(at), Some(cursor)) if cursor < at => cursor < position && position < at,
+        (Some(at), Some(cursor)) => position > cursor || position < at,
+        (Some(at), None) => position < at,
+        (None, _) => false,
+    };
+    let prefix = state.prefix(&order);
+    let classes = if at.is_some() { CONTENTLESS..=PHASE_NEXT } else { UNPLANNED..=PHASE_FRESH };
+    let mut candidates: Vec<_> = state.entries.iter()
+        .filter(|(id, entry)| entry.idle() && !group.contains(id))
+        .map(|(id, entry)| (state.rank(*id, entry, &order, prefix), *id, entry.bytes))
+        .filter(|(rank, ..)| rank.0 == CONTENTLESS || classes.contains(&rank.0))
+        .collect();
+    candidates.sort_unstable();
+    let (mut victims, mut found, mut busy) = (Vec::new(), 0usize, None);
+    for ((class, _), id, bytes) in candidates {
+        // A class with a victim still in use is as far as demand would go: it waits there before a
+        // dearer class (`weight_pass`), so a read-ahead, which never waits, stops there too.
+        if found >= want || busy.is_some_and(|busy| class > busy) {
+            break;
+        }
+        let later = class == CONTENTLESS || !matches!(order.next_use(id), Some((0, position)) if sooner(position));
+        if !later {
+            continue;
+        }
+        if gpu.completion(&state, id) == Completion::Done {
+            victims.push(id);
+            found += bytes;
+        } else {
+            busy.get_or_insert(class);
+        }
+    }
+    if evict && found >= want {
+        let _context = gpu.driver().enter()?;
+        let mut released = 0;
+        for id in victims {
+            gpu.evict(&mut state, id, ReclaimReason::Allocator, &mut released, into)?;
+        }
+    }
+    Ok(found.min(want))
 }
 
 /// Wait for this region's own abandoned users, outside every lock.
@@ -587,7 +704,13 @@ pub(crate) fn join(gpu: &Device) -> Result<()> {
     Ok(())
 }
 
+thread_local! {
+    /// This thread's time in `wait_outside`, which a reclaim step leaves out of its own.
+    static GPU_WAIT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
 pub(crate) fn wait_outside(gpu: &Device, events: &[usize], join: bool) -> Result<()> {
+    let started = Instant::now();
     let result = (|| {
         let driver = gpu.driver();
         let _context = driver.enter()?;
@@ -601,6 +724,9 @@ pub(crate) fn wait_outside(gpu: &Device, events: &[usize], join: bool) -> Result
         }
         Ok(())
     })();
+    let waited = started.elapsed();
+    GPU_WAIT.set(GPU_WAIT.get() + waited);
+    gpu.driver().note_gpu_wait(waited);
     // A failed wait is a device fault: nothing here can prove completion any more.
     result.inspect_err(|error: &Error| {
         if let Ok(mut state) = gpu.state.lock() {
@@ -610,20 +736,33 @@ pub(crate) fn wait_outside(gpu: &Device, events: &[usize], join: bool) -> Result
 }
 
 /// Owner caches and peers: the only steps that wait on other threads or processes.
+/// Each step owns an independent `RECOVERY_BUDGET` deadline so a slow owner callback
+/// cannot starve peer recovery to 0 ms.
 #[derive(Default)]
 struct Recovery {
-    deadline: Option<Instant>,
+    cache_deadline: Option<Instant>,
+    peers_deadline: Option<Instant>,
     cache_request: Option<cache_owner::ShrinkRequest>,
     peers_done: bool,
 }
 
 impl Recovery {
+    fn cache_limit(&mut self, now: Instant) -> Instant {
+        *self.cache_deadline.get_or_insert_with(|| now + RECOVERY_BUDGET)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn peers_limit(&mut self, now: Instant) -> Instant {
+        *self.peers_deadline.get_or_insert_with(|| now + RECOVERY_BUDGET)
+    }
+
     /// Queue owner shrinks and wait for a release, for the shrink to finish, or for the last
     /// resort bound, on a physical card as under a local cap. No wait where owner callbacks
     /// cannot run: this thread is the dispatcher (no request) or holds the host lock.
     fn owner_caches(&mut self, device: i32, bytes: usize) -> Result<bool> {
-        let limit = *self.deadline.get_or_insert_with(|| Instant::now() + RECOVERY_BUDGET);
-        if Instant::now() >= limit || cache_owner::requestable(device)? == 0 {
+        let now = Instant::now();
+        let limit = self.cache_limit(now);
+        if now >= limit || cache_owner::requestable(device)? == 0 {
             return Ok(false);
         }
         let before = crate::released_bytes(device)?;
@@ -648,9 +787,9 @@ impl Recovery {
         }
         #[cfg(target_os = "linux")]
         {
-            let limit = *self.deadline.get_or_insert_with(|| Instant::now() + RECOVERY_BUDGET);
-            if crate::cooperative::recover(device, bytes, limit) == varena_ledger::Recovery::Retry {
-                self.deadline = None;
+            let limit = self.peers_limit(Instant::now());
+            if crate::cooperative::recover(device, bytes, limit) == crate::ledger::Recovery::Retry {
+                self.peers_deadline = None;
             } else {
                 self.peers_done = true;
             }
@@ -661,6 +800,37 @@ impl Recovery {
             let _ = (device, bytes);
             Ok(false)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_peers_deadline_is_independent_of_expired_cache_deadline() {
+        let mut recovery = Recovery::default();
+        let t0 = Instant::now();
+        let cache_limit = recovery.cache_limit(t0);
+        assert_eq!(cache_limit, t0 + RECOVERY_BUDGET);
+
+        // Simulate Step::OwnerCaches exhausting its full RECOVERY_BUDGET (e.g. a slow GIL callback).
+        let after_cache_timeout = cache_limit + Duration::from_millis(50);
+        assert!(after_cache_timeout >= recovery.cache_limit(after_cache_timeout));
+
+        // Entering Step::Peers must receive a fresh RECOVERY_BUDGET, never the expired cache deadline.
+        let peers_limit = recovery.peers_limit(after_cache_timeout);
+        assert_eq!(peers_limit, after_cache_timeout + RECOVERY_BUDGET);
+        assert!(peers_limit > after_cache_timeout);
+    }
+
+    #[test]
+    fn recovery_cache_deadline_persists_across_retries() {
+        let mut recovery = Recovery::default();
+        let t0 = Instant::now();
+        let first = recovery.cache_limit(t0);
+        let second = recovery.cache_limit(t0 + Duration::from_millis(250));
+        assert_eq!(first, second);
     }
 }
 

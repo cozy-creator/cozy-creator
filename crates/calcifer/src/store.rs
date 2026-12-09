@@ -11,8 +11,6 @@ use std::{
 };
 
 use crate::project::vault;
-mod hard_cut;
-pub(crate) use hard_cut::{hold, kept_path};
 use api::{
     calcifer::{Agreed, Call, Event, ItemStatus, Kind, Machine, MachineKind, MachineState, Memo, OutputItem, Reason, Retry, Run, Status, Warning},
     config::Origin,
@@ -190,6 +188,8 @@ pub(crate) enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("Calcifer's store is at version {0}, written by a newer cozy (this one reads {current}): run `cozy update` to go forward", current = VERSION)]
     Version(i64),
+    #[error("Calcifer's store is at version {0}, from a cozy before 0.26, which this one doesn't read: move it aside to start a new one")]
+    Older(i64),
     #[error("idempotency key {0:?} already names another submission")]
     Conflict(String),
     #[error("no machine named {0:?}")]
@@ -206,8 +206,6 @@ pub(crate) enum StoreError {
     ProjectKey(String),
     #[error("Calcifer's store could not flush its journal: {0}")]
     Flush(std::io::Error),
-    #[error("the legacy cut stopped and left Calcifer's store as it was: {0}")]
-    Cut(String),
 }
 
 pub(crate) type Result<T> = std::result::Result<T, StoreError>;
@@ -383,6 +381,11 @@ pub(crate) struct Sent(String);
 impl Sent {
     pub(crate) fn as_str(&self) -> &str {
         &self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(id: impl Into<String>) -> Self {
+        Self(id.into())
     }
 }
 
@@ -587,10 +590,15 @@ pub(crate) struct Store {
     writer: Mutex<Connection>,
     readers: Readers,
     durable: Durable,
+    /// state.db's own path: who holds its WAL open is asked of it (`empty_wal`).
+    path: std::path::PathBuf,
 }
 
 /// How many reads go on at once: a slow one (a scan on a cold, busy disk) holds up only itself (cl-1010).
 const READERS: usize = 8;
+
+/// state.db's WAL, emptied once a deletion takes what must leave no trace (cl-984, cl-1031).
+static WAL: platform::durable::wal::Wal = platform::durable::wal::Wal::new("state.db");
 
 /// The store's read connections. WAL lets each read while the writer commits.
 struct Readers {
@@ -608,6 +616,15 @@ impl Readers {
             Ok(reader)
         }).collect::<Result<_>>()?;
         Ok(Self { idle: Mutex::new(conns), returned: std::sync::Condvar::new() })
+    }
+
+    /// Every reader, once none reads: held, no read starts until they're let go.
+    fn all(&self) -> std::sync::MutexGuard<'_, Vec<Connection>> {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        while idle.len() < READERS {
+            idle = self.returned.wait(idle).unwrap_or_else(|e| e.into_inner());
+        }
+        idle
     }
 
     /// An idle reader, waited for while every one reads.
@@ -647,7 +664,7 @@ impl Drop for Reader<'_> {
 /// whose flush takes seconds a write waits one or two of them, not one per write queued ahead.
 /// The purger's due times are kept from the first start with `purge_due` on: that once, every known plaintext project is due, as each
 /// was at every start before; an encrypted one's never is (`project::purge`). Marked done by its own row, in the transaction that makes
-/// them due, so a store rebuilt with the table (the 0.25 hard cut) still takes them up once.
+/// them due.
 fn due_once(writer: &mut Connection) -> Result<()> {
     const STEP: &str = "purge_due";
     if writer.query_row("SELECT EXISTS (SELECT 1 FROM steps_done WHERE step = ?1)", [STEP], |row| row.get::<_, bool>(0))? {
@@ -769,7 +786,7 @@ fn keep_warm_set(tx: &Transaction<'_>, row: &RunRow) -> Result<()> {
     Ok(())
 }
 
-fn key_digest(key: &str) -> String {
+pub(crate) fn key_digest(key: &str) -> String {
     use sha2::{Digest as _, Sha256};
     hex::encode(Sha256::digest(key.as_bytes()))
 }
@@ -1424,7 +1441,8 @@ macro_rules! journal_methods {
                 let rental = match row.machine.as_deref() { Some(name) => self.rental(tx, name)?, None => false };
                 let reason = outcome.reason.clone().unwrap_or_default();
                 let machine = row.machine.clone().unwrap_or_default();
-                let elsewhere = reason.code == "gpu_lost" && rental;
+                // A run asked on its machine (`--on`) is sent again there only, never placed elsewhere (cl-1316).
+                let elsewhere = reason.code == "gpu_lost" && rental && !row.pinned;
                 let whither = match elsewhere {
                     true => "to a rental with GPUs in service".to_owned(),
                     false => format!("to {machine}, on GPUs in service"),
@@ -1514,7 +1532,10 @@ macro_rules! journal_methods {
     /// as a machine that doesn't answer may hold one it was sent.
     pub(crate) fn requeue(&self, id: &str, why: &str, unsent: bool) -> Result<Vec<Event>> {
         self.write(|tx| match run_in(tx, id)? {
-            Some(row) if row.state != State::Settled && (!unsent || row.state == State::Queued) => requeue_in(tx, &row, why),
+            Some(row) if row.state != State::Settled && (!unsent || row.state == State::Queued) => {
+                let served = match (row.pinned, row.machine.as_deref()) { (true, Some(name)) => self.served(tx, name)?, _ => false };
+                requeue_in(tx, &row, why, served)
+            }
             _ => Ok(vec![]),
         })
     }
@@ -1611,7 +1632,8 @@ macro_rules! journal_methods {
             let mut events = vec![];
             for row in rows {
                 let row = row?;
-                events.extend(requeue_in(tx, &row, why)?.into_iter().map(|event| (row.id.clone(), event)));
+                let served = match (row.pinned, row.machine.as_deref()) { (true, Some(name)) => self.served(tx, name)?, _ => false };
+                events.extend(requeue_in(tx, &row, why, served)?.into_iter().map(|event| (row.id.clone(), event)));
             }
             Ok(events)
         })
@@ -1931,6 +1953,9 @@ impl Store {
     fn rental(&self, tx: &Transaction, name: &str) -> Result<bool> {
         Ok(tx.query_row("SELECT kind FROM machines WHERE name = ?1", [name], |r| r.get::<_, String>(0)).optional()?.is_some_and(|kind| kind == "rental"))
     }
+    fn served(&self, tx: &Transaction, name: &str) -> Result<bool> {
+        Ok(tx.query_row("SELECT served FROM machines WHERE name = ?1", [name], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(false))
+    }
 
     pub(crate) fn machine_ended(&self, machine: &str, reason: &str) -> Result<Vec<(RunId, Event)>> {
         self.machine(machine)?.ok_or_else(|| StoreError::UnknownMachine(machine.into()))?;
@@ -1989,9 +2014,6 @@ impl Store {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         }
-        // A 0.24/0.25 store, or a 0.26 RC's: written again with its old history cut, before anything opens it (cl-1003).
-        let found = if path.exists() { Connection::open(path)?.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? } else { 0 };
-        if matches!(found, 7 | 8) { hard_cut::rebuild(path, found)?; }
         let mut writer = Connection::open(path)?;
         register_owner(&writer,None)?;
         let mode: String = writer.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
@@ -2012,7 +2034,8 @@ impl Store {
             }
             // One an RC build cut before cl-1028 has no job type on its runs.
             VERSION => task_column(&mut writer)?,
-            other => return Err(StoreError::Version(other)),
+            older if older < VERSION => return Err(StoreError::Older(older)),
+            newer => return Err(StoreError::Version(newer)),
         }
         run_list_indexes(&writer)?;
         writer.execute_batch("CREATE INDEX IF NOT EXISTS machines_live ON machines (name) WHERE state <> 'ended';")?;
@@ -2023,7 +2046,6 @@ impl Store {
         writer.execute_batch(crate::project::journal::PLACEMENTS)?;
         writer.execute_batch(crate::project::journal::RETRIES)?;
         writer.execute_batch(crate::maintenance_source::TABLES)?;
-        writer.execute_batch(crate::project::vault_operation::TABLES)?;
         writer.execute_batch(crate::state::TABLES)?;
         due_once(&mut writer)?;
         writer.execute_batch(MACHINE_LOGS)?;
@@ -2034,16 +2056,6 @@ impl Store {
         crate::state::project_names(&writer)?;
         crate::state::project_codes(&writer)?;
         crate::state::project_used(&writer)?;
-        // What older Calcifers kept beside the store, at every start until none is left (cl-1003): a cut stopped after its rename
-        // still loses them.
-        if let Some(home) = path.parent() {
-            let admitted: std::collections::HashSet<String> = {
-                let mut stmt = writer.prepare("SELECT tree FROM maintenance_source_admissions")?;
-                let trees = stmt.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<_>>()?;
-                trees
-            };
-            crate::legacy_cleanup::retire(home, &admitted);
-        }
         writer.pragma_update(None,"synchronous",if wal {"NORMAL"} else {"FULL"})?;
         private(path);
         let readers = Readers::open(path)?;
@@ -2051,10 +2063,13 @@ impl Store {
         let mut journal = path.as_os_str().to_owned();
         journal.push("-wal");
         if wal { checkpoint_beside(&mut writer, path)?; }
+        // What an earlier run owed its WAL (a reader outside Calcifer held a deletion's pages) goes now, before any read here.
+        WAL.empty(&writer);
         Ok(Self {
             writer: Mutex::new(writer),
             readers,
             durable: Durable { wal: wal.then(|| journal.into()), ..Durable::sqlite() },
+            path: path.to_path_buf(),
         })
     }
 
@@ -2148,6 +2163,23 @@ impl Store {
         }
     }
 
+    /// The WAL emptied once a deletion took what must leave no trace (cl-984, cl-1031): on a reader's connection, every reader
+    /// held so none reads meanwhile. A reader outside Calcifer that holds an older snapshot, or a write in flight, leaves it owed,
+    /// said once, and the next write empties it (`write`), or the next start. When another program holds it, what a person is
+    /// told: what still holds the deleted rows' pages, and until when.
+    pub(crate) fn empty_wal(&self) -> Option<String> {
+        let readers = self.readers.all();
+        let emptied = readers.first().is_none_or(|reader| WAL.empty(reader));
+        drop(readers);
+        if emptied {
+            return None;
+        }
+        // Only a holder the OS names: with none (or off Linux), the emptying may wait on a write of Calcifer's own, which retries it.
+        let (pid, name) = platform::durable::wal::holder(&self.path)?;
+        let who = if name.is_empty() { format!(" (pid {pid})") } else { format!(" ({name}, pid {pid})") };
+        Some(format!("another program{who} has this computer's project index open, so the project's id stays in the index's write log until that program closes"))
+    }
+
     /// One transaction, durable when it returns. Its flush can wait seconds on a busy disk's
     /// write-back: on a multi-thread runtime the worker says so first, so its other tasks (the
     /// API's among them) move on. The flush runs outside the writer lock: others commit meanwhile.
@@ -2167,6 +2199,11 @@ impl Store {
                 (value, self.durable.committed())
             };
             self.durable.wait(commit)?;
+            // An emptying the WAL owes is tried now the writer let go (`empty_wal`): by the first write after it became owed, then
+            // at most once a second.
+            if WAL.retry() {
+                self.empty_wal();
+            }
             Ok(value)
         };
         match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
@@ -2359,7 +2396,7 @@ impl Store {
     pub(crate) fn updated_since(&self, machine: &str, number: u64) -> Result<bool> {
         self.read(|db| {
             let sql = "SELECT EXISTS(SELECT 1 FROM runs WHERE machine = ?1 AND kind = 'update' AND state = 'settled' AND number > ?2)";
-            Ok(db.query_row(sql, params![machine, number], |r| r.get::<_, bool>(0))?)
+            Ok(db.query_row(sql, params![machine, number as i64], |r| r.get::<_, bool>(0))?)
         })
     }
 
@@ -3155,10 +3192,12 @@ fn retried(tx: &Transaction, id: &str, why: &str) -> Result<()> {
 
 /// Returns `row` to Calcifer's queue, its machine lost (cl-1132, Paul 11-17: "If that machine dies or disappears, it re-assigns that
 /// queued job to another machine"), saying `why` in its log. A call goes back to be placed wherever it finishes soonest
-/// (`Machines::place_unplaced`), never renting on its own; one its machine took, as its next attempt. Past its last attempt, or a
-/// machine's own job (an install, a warm set, an update: it was for that machine, and what asked for it places its work again), it
-/// fails in one line. One its asker canceled ends canceled.
-fn requeue_in(tx: &Transaction, row: &RunRow, why: &str) -> Result<Vec<Event>> {
+/// (`Machines::place_unplaced`), never renting on its own; one its machine took, as its next attempt. Past its last attempt, a
+/// machine's own job (an install, a warm set, an update: it was for that machine, and what asked for it places its work again), or a
+/// call its caller pinned to the machine (`--on <machine>`: it measures that machine, and another may be another session's: cl-1316),
+/// it fails in one line. A pin is to a machine: a rental whose order never filled (it never served) was none yet, so a call asked of
+/// it is placed again, as `--on new`'s is (Paul 11-19). One its asker canceled ends canceled.
+fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool) -> Result<Vec<Event>> {
     let id = row.id.as_str();
     if row.cancel_requested {
         return end(tx, id, Status::Canceled, Some(Reason { code: "canceled".into(), message: format!("canceled; {why}"), ..Default::default() }));
@@ -3173,6 +3212,13 @@ fn requeue_in(tx: &Transaction, row: &RunRow, why: &str) -> Result<Vec<Event>> {
         return lost(match taken {
             true => format!("{why}, so {run} stopped"),
             false => format!("{why} before it took {run}"),
+        });
+    }
+    if row.pinned && served {
+        let machine = row.machine.as_deref().unwrap_or("its machine");
+        return lost(match taken {
+            true => format!("{why}, so {run} stopped: it was asked on {machine} (--on), so it runs nowhere else"),
+            false => format!("{why} before it took {run}: it was asked on {machine} (--on), so it runs nowhere else"),
         });
     }
     if taken && row.attempt >= ATTEMPTS {
@@ -3570,6 +3616,9 @@ impl RunStore<'_> {
     }
     fn rental(&self, tx: &Transaction, name: &str) -> Result<bool> {
         match self { Self::Maintenance(store) => store.rental(tx, name), Self::Project(store) => store.rental(tx, name) }
+    }
+    fn served(&self, tx: &Transaction, name: &str) -> Result<bool> {
+        match self { Self::Maintenance(store) => store.served(tx, name), Self::Project(store) => store.served(tx, name) }
     }
 }
 

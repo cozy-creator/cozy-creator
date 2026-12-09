@@ -18,7 +18,8 @@
 //!    configs and tokenizers the source lacks (recorded as `filled`).
 //! 5. Check the planned model against its family ([`verify`], [`crate::family`]).
 //! 6. Land the rest of every member (the downloads resume from the headers), convert row by row
-//!    into the [`Sink`], then delete the tmp area.
+//!    into the [`Sink`], then delete the tmp area. A mostly-BF16 component's stray F32 tensors are stored as BF16
+//!    unless its class's published rule keeps them ([`keep`]).
 //!
 //! A GGUF file is one component of its own (`gguf`).
 
@@ -26,7 +27,9 @@ mod compose;
 pub mod base;
 pub(crate) mod carriers;
 pub(crate) mod engine;
+pub(crate) mod experts;
 pub mod gguf;
+mod keep;
 pub(crate) mod lora;
 pub(crate) mod order;
 pub mod remote;
@@ -883,10 +886,16 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
         pinned.push(listing.pinned.clone());
         let read = |m: &remote::Member| remote::Scope::new(req.access, req.stop).read_small(m);
         let ggufs: Vec<String> = (listing.members.iter()).map(|m| m.path.clone()).filter(|p| is_gguf(p)).collect();
-        let selected = remote::select(listing, req.source_variant, remote::Files::All, &read)?;
+        // One model's folder deeper in its repository is its component, named by its last part (`models/image_encoder`
+        // is `image_encoder`, as a top folder `vae` is `vae`); a file is its folder's.
+        let above = format!("{}/", folder(if listing.exact { folder(&listing.root) } else { listing.root.as_str() }));
+        let mut selected = remote::select(listing, req.source_variant, remote::Files::All, &read)?;
         if let (true, Some(taken)) = (ggufs.len() > 1, selected.iter().find(|m| is_gguf(&m.path))) {
             let others = ggufs.iter().filter(|p| **p != taken.path).map(String::as_str).collect::<Vec<_>>().join(", ");
             progress(&format!("warning: {} GGUF files: taking {}. Name another by its path to take it instead: {others}", ggufs.len(), taken.path), 0, 0);
+        }
+        for m in &mut selected {
+            m.path = m.path.strip_prefix(above.as_str()).unwrap_or(&m.path).to_owned();
         }
         for m in selected {
             match members.iter().find(|o| o.path == m.path) {
@@ -927,8 +936,15 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
     let read = |t: &source::Tensor| t.shape.is_empty() || matches!(t.dtype, Dtype::U8 | Dtype::I32 | Dtype::I64);
     set.read_ahead(|_, t| small(t) && read(t))?;
     let as_is = req.converter == Some(AS_IS);
+    // Transformers' stacked experts, one tensor per expert (`experts`), before any table reads the keys.
+    let mut split = false;
     if !as_is {
         carriers::fold(&mut set)?;
+        let experts = experts::split(&mut set)?;
+        if let Some(warning) = experts.warning() {
+            progress(&warning, 0, 0);
+        }
+        split = experts.any;
     }
 
     let tables = tables();
@@ -944,6 +960,7 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
         true => vec![AS_IS.to_owned()],
         false => recognized.formats(tables),
     };
+    formats.extend(split.then(|| experts::FORMAT.to_owned()));
     // The source's own Diffusers or Transformers layout is canonical by definition.
     let canonical = set.plain.iter().any(|p| {
         let (folder, name) = p.path.rsplit_once('/').unwrap_or(("", &p.path));
@@ -1084,6 +1101,10 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
     }
     for note in &ignored {
         progress(note, 0, 0);
+    }
+    // A mostly-BF16 component's stray F32 as BF16, unless its class's published rule keeps it (`keep`).
+    if let Some(note) = (!as_is).then(|| keep::narrow(&mut planned, &layout.components)).flatten() {
+        progress(&note, 0, 0);
     }
     stopped(req)?;
     // Nothing refused: the bulk lands, each download resuming from its header.

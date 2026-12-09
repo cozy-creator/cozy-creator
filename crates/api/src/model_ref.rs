@@ -76,7 +76,7 @@ impl fmt::Display for CheckpointId {
 impl<'de> serde::Deserialize<'de> for CheckpointId {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = <String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&value).map_err(|error| serde::de::Error::custom(error.message))
+        Self::parse(&value).map_err(|error| serde::de::Error::custom(&error.message))
     }
 }
 
@@ -124,7 +124,7 @@ pub fn label(flag: &str, value: &str) -> Result<String, Error> {
 
 /// `--lane`, as clap validates it.
 pub fn lane(value: &str) -> Result<String, String> {
-    label("--lane", value).map_err(|e| e.message)
+    label("--lane", value).map_err(|e| e.into_inner().message)
 }
 
 /// `REF[:COMPONENT,…]`: the reference and the components it names, none when it names none. The last `:` starts them when each

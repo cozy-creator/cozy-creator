@@ -27,10 +27,10 @@ use futures_util::stream::{FuturesUnordered, TryStreamExt};
 
 pub(crate) use endpoint::streaming_writer;
 pub use endpoint::{upload_checkpoint, Endpoint, Hardware, Payload, Resolved, Stream, UploadControl, Uploaded};
-pub use net::{http, pem_roots, shown, Client, STALL};
+pub use net::{checked_dns, http, pem_roots, shown, Client, STALL};
 pub(crate) use net::GetError;
 pub use origin::{Boxed, Location, Origin};
-pub use policy::{declare_local, is_local, local_origins, SourcePolicy};
+pub use policy::{check_origin, declare_local, is_local, local_origins, SourcePolicy};
 pub use token::{bearer, HeaderMap, Request, SigV4, TokenProvider};
 pub use volume::VolumeOrigin;
 
@@ -39,6 +39,16 @@ use crate::format::{self, Header, ObjectRef, Tree};
 pub use ask::{Backoff, ATTEMPTS};
 pub use download::{install_received, installing, starting, sustained, Fetching, Installing, Phase, Starting, Sustained, BACKGROUND, EMERGENCY, SOFTWARE};
 use download::{Shared, Task};
+
+/// Checks `url` against the one address predicate (scheme, shape, DNS resolution, IP classes),
+/// admitting plaintext http and non-public addresses only for origins declared local.
+pub async fn check_url(url: &str) -> Result<()> {
+    let checking = url.to_owned();
+    let policy = SourcePolicy { any_host: true, ..Default::default() };
+    tokio::task::spawn_blocking(move || policy.check(&checking))
+        .await
+        .map_err(|error| Refusal { code: Code::TRANSFER_FAILED, detail: format!("name resolution: {error}") })?
+}
 
 /// GET `url` from byte `from` into `sink`, for bytes the caller holds to a digest: any public host
 /// (or a declared local origin), redirects followed and each hop checked again. A weather answer or a transport failure is asked again from the byte reached,
@@ -113,10 +123,10 @@ pub async fn get_pinned_into(url: &str, part: &Path, moved: &mut (dyn FnMut(u64)
     };
     get_pinned(url, from, &mut sink).await.map_err(|e| e.to_string())?;
     file.rewind().map_err(failed)?;
-    let mut hash = sha2::Sha256::default();
+    let mut hash = crate::sha256::Sha256::new();
     std::io::copy(&mut file, &mut hash).map_err(failed)?;
     file.rewind().map_err(failed)?;
-    Ok((file, crate::sha256::hex(&sha2::Digest::finalize(hash))))
+    Ok((file, crate::sha256::hex(&hash.finish())))
 }
 
 /// GET a link a person wrote into `sink`, for a caller that judges what it gets itself: http or https, a public
@@ -257,6 +267,9 @@ pub struct Stats {
     pub receiving: std::time::Duration,
     /// Answers that were not 2xx, by status.
     pub statuses: std::collections::BTreeMap<u16, u64>,
+    /// Bytes read off the volume into the store, over the time any of them was coming: what its tier moves.
+    pub volume_read: u64,
+    pub volume_reading: std::time::Duration,
     pub volume_written: u64,
     pub volume_skipped: u64,
 }
@@ -302,6 +315,8 @@ impl Fetcher {
             received: counters.unpaced.load(Ordering::Relaxed),
             receiving: std::time::Duration::from_millis(counters.receiving_ms.load(Ordering::Relaxed)),
             statuses: counters.statuses.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
+            volume_read: counters.volume_read.load(Ordering::Relaxed),
+            volume_reading: std::time::Duration::from_millis(counters.volume_reading_ms.load(Ordering::Relaxed)),
             volume_written: counters.volume_written.load(Ordering::Relaxed),
             volume_skipped: counters.volume_skipped.load(Ordering::Relaxed),
         }

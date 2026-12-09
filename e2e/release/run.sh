@@ -6,14 +6,14 @@
 # --max-hourly an hour; each step is refused once its GPU time reached --max-usd, which ends
 # it: the CLI's quote names no storage or traffic, so the cap leaves them headroom). Synthetic package/model
 # publication and retained-output checks run separately on a disposable Hub (synthetic.sh). This live suite
-# requires that proof log and first puts --pod-tensord on the rental. On the rental: package install and list,
+# requires that proof log and first puts --pod-engine on the rental. On the rental: package install and list,
 # BiRefNet from a YAML request and with --file, each output landed here (one in a folder named with spaces and
-# non-ASCII), SDXL with a LoRA and its other function, a weights output read after TensorD restarts, machine ls, show and logs, keepalive, a run followed and canceled, an end while a run still goes,
+# non-ASCII), SDXL with a LoRA and its other function, a weights output read after Engine restarts, machine ls, show and logs, keepalive, a run followed and canceled, an end while a run still goes,
 # checked gone, and the ended rental in `machine ls --history`. The rental is ended in an EXIT
 # trap whatever fails; this script never creates a test repository on the live Hub. --quote stops at the rental's quote and rents nothing: the $0 pre-flight of every step before it.
 #   e2e/release/run.sh --out DIR [--key FILE | --installed] [--sku SKU] [--max-hourly USD] [--max-usd USD] [--quote] [--rent-wait S]
 #                      [--rent-lock FILE] [--release DIR] [--publication-log FILE]
-#                      [--tensord F|V] [--pod-tensord F|V] [--tensorfs F|V] [--runtime F|V]
+#                      [--engine F|V] [--pod-engine F|V] [--tensorfs F|V] [--runtime F|V]
 . "$(dirname "$0")/../lib.sh"
 parse "$@"
 here=$(cd "$(dirname "$0")" && pwd)
@@ -150,13 +150,13 @@ echo "rented $M ($SKU)"
 cozy --json machine show "$M" > "$OUT/rental.json" && J '.rental.disk_gb >= 60' "$OUT/rental.json" || check "machine rent --disk-gb 60: $(jq .rental.disk_gb "$OUT/rental.json") GB"
 cozy --json machine ls | J --arg m "$M" '.machines | any(.name == $m and .kind == "rental")' || check "machine ls does not list $M"
 cozy machine logs "$M" --lines 5 > "$OUT/rental-log.txt" && [ -s "$OUT/rental-log.txt" ] || check "machine logs $M --lines 5: nothing"
-# A release's TensorD reaches rentals in its image: the rental takes the candidate's first (gate.sh does the same).
-if [ -n "$POD_TENSORD" ]; then
-  step "the candidate TensorD on $M"
-  cozy --json machine update "$M" --tensord "$POD_TENSORD" -y > "$OUT/update-rental.json" 2>&1 \
-    || fail "machine update $M --tensord $POD_TENSORD: $(tail -c 400 "$OUT/update-rental.json")"
+# A release's Engine reaches rentals in its image: the rental takes the candidate's first (gate.sh does the same).
+if [ -n "$POD_ENGINE" ]; then
+  step "the candidate Engine on $M"
+  cozy --json machine update "$M" --engine "$POD_ENGINE" -y > "$OUT/update-rental.json" 2>&1 \
+    || fail "machine update $M --engine $POD_ENGINE: $(tail -c 400 "$OUT/update-rental.json")"
   echo "$M runs cozy $(cozy --json machine show "$M" | jq -r .status.version)"
-  # The rest of the set, as gate.sh puts it on: an update the candidate TensorD itself carries out (cl-841).
+  # The rest of the set, as gate.sh puts it on: an update the candidate Engine itself carries out (cl-841).
   if [ -n "$CAND_TFS$CAND_RT" ]; then
     step "the candidate TensorFS and Runtime on $M"
     was=$(cozy --json machine show "$M" | jq -c '.status | {version, runtime, tensorfs}')
@@ -164,7 +164,7 @@ if [ -n "$POD_TENSORD" ]; then
       || fail "machine update $M --tensorfs --runtime: $(tail -c 400 "$OUT/update-rental-set.json")"
     now=$(cozy --json machine show "$M" | jq -c '.status | {version, runtime, tensorfs}')
     jq -en --argjson a "$was" --argjson b "$now" '$a.version == $b.version and $b.runtime != null and $a != $b' > /dev/null \
-      || check "machine update $M --tensorfs --runtime changed nothing, or its TensorD: $was then $now"
+      || check "machine update $M --tensorfs --runtime changed nothing, or its engine: $was then $now"
     echo "$M: $was then $now"
   fi
 fi

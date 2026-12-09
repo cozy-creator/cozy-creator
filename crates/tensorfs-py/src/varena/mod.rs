@@ -1,12 +1,15 @@
 //! Process-local weight residency bindings. CUDA ownership remains in the Rust core.
 mod working;
 mod tensor_export;
+mod cache;
 mod cache_owner;
 mod plan;
 #[cfg(feature = "store")]
 mod continuation;
 #[cfg(feature = "store")]
 mod host;
+#[cfg(feature = "store")]
+mod host_cache;
 #[cfg(feature = "store")]
 mod pages;
 #[cfg(feature = "store")]
@@ -226,6 +229,14 @@ impl PyDevice {
         source::bind(&bound, &region);
         Ok(PyRegion { region: Deferred::new(region) })
     }
+    /// Refuses (`Exhausted`, nothing mapped) `regions` and `more` bytes not in a Region yet, held
+    /// at once, when no reclaim could ever give them room (`varena::Device::fits`).
+    #[pyo3(signature = (regions, more = 0))]
+    fn fits(&self, py: Python<'_>, regions: Vec<PyRef<'_, PyRegion>>, more: usize) -> PyResult<()> {
+        let device = self.owner()?;
+        let regions: Vec<Arc<varena::Region>> = regions.iter().map(|region| Arc::clone(&region.region)).collect();
+        py.detach(|| device.fits(&regions, more)).map_err(|e| raise(py, e))
+    }
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let device = self.owner()?;
         let stats = py.detach(|| device.stats()).map_err(|e| raise(py, e))?;
@@ -248,6 +259,12 @@ impl PyDevice {
             ("context_joins", stats.context_joins),
             ("driver_physical_ooms", stats.driver_physical_ooms),
             ("event_waits", stats.event_waits),
+            ("out_of_books_bytes", stats.out_of_books_bytes as u64),
+            ("driver_room_bytes", stats.driver_room_bytes as u64),
+            ("driver_room_begin_bytes", stats.driver_room_begin_bytes as u64),
+            ("out_of_books_begin_bytes", stats.out_of_books_begin_bytes as u64),
+            ("context_bytes", stats.context_bytes as u64),
+            ("out_of_books_learned_bytes", stats.out_of_books_learned_bytes as u64),
         ] {
             output.set_item(name, value)?;
         }
@@ -638,6 +655,20 @@ impl PyNoCapture {
     }
 }
 
+/// What more this process may hold in host RAM: the room the machine's host admission asks against
+/// (`host::room`). Negative: over it. `i64::MAX` where the figures are unreadable, and without the
+/// store, whose admission refuses nothing.
+#[pyfunction]
+fn _varena_host_room(py: Python<'_>) -> i64 {
+    #[cfg(feature = "store")]
+    return py.detach(|| host::room(&varena::ledger::host::budget()));
+    #[cfg(not(feature = "store"))]
+    {
+        let _ = py;
+        i64::MAX
+    }
+}
+
 /// Sets this process's room on `device` (None lifts it) and returns the pages it took back.
 #[pyfunction]
 fn _varena_core_identity() -> u64 {
@@ -684,9 +715,13 @@ fn _varena_fill(
 
 pub(super) fn install(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_varena_core_identity, module)?)?;
+    module.add_function(wrap_pyfunction!(_varena_host_room, module)?)?;
     #[cfg(feature = "store")]
     module.add_function(wrap_pyfunction!(_varena_fill, module)?)?;
     cache_owner::install(module)?;
+    cache::install(module)?;
+    #[cfg(feature = "store")]
+    host_cache::install(module)?;
     working::install(module)?;
     tensor_export::install(module)?;
     let poisoned = module.py().get_type::<VarenaPoisonedError>();

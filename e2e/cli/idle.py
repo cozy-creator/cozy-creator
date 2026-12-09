@@ -1,7 +1,8 @@
 """xs-189: what an idle cozy costs. After a settle, each cozy process's CPU time and wakeups (its threads' context
-switches, voluntary and not) over a window, and its threads by name: a line a process, the whole as JSON to <out>. No
-Calcifer or TensorD to measure says so on stderr and exits 1, as does a <role>=<n> bound one of that role's processes meets:
-n wakeups a second or more.
+switches, voluntary and not) over a window, and its threads by name: a line a process, the whole as JSON to <out>.
+Local's engine runs in-process inside Calcifer (so its threads and wakeups are measured on the `calcifer` process; any
+standalone `cozy machine serve` / `machine-daemon` is measured separately as `engine`). No Calcifer to measure says so
+on stderr and exits 1, as does a <role>=<n> bound one of that role's processes meets: n wakeups a second or more.
 
     idle.py <settle s> <window s> <out> [<role>=<wakeups a second> ...]
 """
@@ -71,6 +72,8 @@ def role(pid: int) -> str | None:
         return "executor"
     if argv and Path(argv[0]).name == "securefs":
         return "securefs"
+    if argv and Path(argv[0]).name == "machine-daemon":
+        return "engine"
     if not argv or not Path(argv[0]).name.startswith("cozy"):
         return None
     if argv[1:2] == ["__cozy_vault_provider"]:
@@ -78,7 +81,7 @@ def role(pid: int) -> str | None:
     if argv[1:] == ["calcifer"]:
         return "calcifer"
     if argv[1:3] == ["machine", "serve"]:
-        return "tensord"
+        return "engine"
     return f"cozy {' '.join(argv[1:3])}".strip()
 
 
@@ -160,7 +163,7 @@ out.write_text(json.dumps({"settle_s": settle, "window_s": window, "processes": 
 for r in reports:
     top = ", ".join(f"{n.name} x{n.threads} {n.wakeups}" for n in r.by_thread[:6])
     print(f"{r.role} (pid {r.pid}): {r.cpu_ms} ms CPU, {r.wakeups} wakeups ({r.wakeups_per_s}/s), {r.threads} threads; {top}")
-missing = {"calcifer", "tensord"} - {r.role for r in reports}
+missing = {"calcifer"} - {r.role for r in reports}
 if missing:
     print(f"no {' or '.join(sorted(missing))} process to measure", file=sys.stderr)
     sys.exit(1)

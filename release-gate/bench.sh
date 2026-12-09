@@ -1,7 +1,7 @@
 #!/bin/bash
 # The fixed benchmark suite in one command (suites/bench/README.md): each group of suites/bench/skus on a fresh pod of its
 # own (gate.sh --suite bench; the groups at once), then every group's table against the stored baseline and ComfyUI.
-#   bench.sh [--skus FILE] [--groups group,...] [--out DIR] [--comfyui] [gate.sh's candidate flags: --runtime F --tensorfs F --tensord F ...]
+#   bench.sh [--skus FILE] [--groups group,...] [--out DIR] [--comfyui] [gate.sh's candidate flags: --runtime F --tensorfs F --engine F ...]
 # --comfyui: after a group's cells, ComfyUI on the same pod for the cells with a ComfyUI cell (suites/bench/comfyui.sh; skus
 # sizes each pod's disk and hard stop for it), compared in comfyui.md (bench.py versus). Exit 1 on any FAIL. Each pod is
 # ended by its gate.sh, which reads it back gone.

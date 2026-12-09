@@ -4,8 +4,10 @@
 mypy
 cryptography
 h2
-# The Runtime of the open RC with the author API the fixtures use: its pure wheel, built from this commit.
-cozy-runtime @ https://github.com/cozy-creator/cozy-runtime/archive/ed1bebf4da1b4f0eb473153cec2135e89d0ef3ed.tar.gz
+# The Runtime of the open RC with the author API the fixtures use (#2295 Weights.ref; #2309's and #2322's bench ops): its pure wheel, built from this commit.
+cozy-runtime @ https://github.com/cozy-creator/cozy-runtime/archive/b069644c2477cf3d1778478f6c47335d71565a2f.tar.gz
+# The TensorFS build that Runtime floors on (tensorfs>=0.28.0.dev3432): the one its own [tool.uv.sources] names.
+tensorfs==0.28.0
 msgspec
 numpy
 pillow
@@ -15,6 +17,8 @@ torch @ https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp312-cp312-many
 triton
 diffusers
 transformers
+# e2e/cli/sampler compiles its JSON schemas with outlines (cr-351)
+outlines>=1.3,<1.4
 huggingface-hub
 opentimelineio
 cuda-python

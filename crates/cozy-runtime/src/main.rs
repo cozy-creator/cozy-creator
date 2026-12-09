@@ -1,0 +1,269 @@
+//! `cozy-runtime` persistent `executor-api` GPU worker binary (`xs-232`, `xs-235`).
+//!
+//! Usage:
+//! - `cozy-runtime --connect <ENDPOINT> [--vram-gib 6.0] [--arch sm120]`
+//! - `cozy-runtime --socket <PATH> [--vram-gib 6.0] [--arch sm120]`
+//! - `cozy-runtime --kernels [--arch sm120] [--json]`
+//! - `cozy-runtime --inspect-plan <CHECKPOINT.cozytensors|DIR> [--vram-gib 6.0] [--width 1024] [--height 1024] [--frames 1] [--steps 50] [--turbo] [--arch sm120] [--json]`
+
+#![forbid(unsafe_code)]
+#![deny(unreachable_pub)]
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Parser;
+use cozy_runtime::dispatch::inspect_checkpoint;
+use cozy_runtime::llm_client::LlmClientConfig;
+use cozy_runtime::server::ServerConfig;
+use strassen::kernels::{
+    KernelRegistry, SmArch, TARGET_BUNDLE_FOOTPRINT_MAX_MIB, TARGET_BUNDLE_FOOTPRINT_MIN_MIB,
+};
+use strassen::models::DenoiseGeometry;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "cozy-runtime",
+    version,
+    about = "Persistent zero-Python Rust executor-api GPU worker (TensorFS + strassen::alloc VMM + per-block cuGraphLaunch)"
+)]
+struct Cli {
+    /// Connect to a Calcifer/TensorD `executor-api` listener endpoint (Unix domain socket on
+    /// Linux/macOS, Windows Named Pipe on Windows) and run the persistent worker loop.
+    #[arg(long = "connect", value_name = "ENDPOINT", conflicts_with = "socket")]
+    connect: Option<PathBuf>,
+
+    /// Bind a standalone `executor-api` IPC listener at `<PATH>` (Unix domain socket on
+    /// Linux/macOS, Windows Named Pipe on Windows) for standalone testing.
+    #[arg(
+        long = "socket",
+        aliases = ["listen", "serve-socket"],
+        value_name = "PATH",
+        conflicts_with = "connect"
+    )]
+    socket: Option<PathBuf>,
+
+    /// Optional executor working root directory (for TensorD spawn parity).
+    #[arg(long = "root", value_name = "DIR")]
+    root: Option<PathBuf>,
+
+    /// Optional explicit path to the precompiled Strassen CUDA kernel sidecar (`libstrassen_kernels_sm*.so`).
+    #[arg(long = "sidecar", value_name = "PATH")]
+    sidecar: Option<PathBuf>,
+
+    /// Optional `cozy-llama` IPC endpoint (Unix domain socket or Windows Named Pipe) for Qwen3-VL /
+    /// Mistral / Qwen3 hidden-state extraction (`minimax-h3`, `flux-2`).
+    #[arg(long = "llm-socket", value_name = "ENDPOINT")]
+    llm_socket: Option<PathBuf>,
+
+    /// Optional precomputed hidden-state `.safetensors` override for deterministic offline parity.
+    #[arg(long = "precomputed-hidden-states", value_name = "PATH")]
+    precomputed_hidden_states: Option<PathBuf>,
+
+    /// Explicit opt-in deterministic CPU smoke/contract mode (no GPU required; for IPC contract testing).
+    #[arg(long = "cpu-smoke", hide = true)]
+    cpu_smoke: bool,
+
+    /// Print the native CUDA kernel inventory for `--arch` (reused from `cozy-runtime/kernels/csrc/`).
+    #[arg(long)]
+    kernels: bool,
+
+    /// Inspect a `.cozytensors` header file or model folder offline and verify its VMM streaming plan.
+    #[arg(long = "inspect-plan", value_name = "PATH")]
+    inspect_plan: Option<PathBuf>,
+
+    /// Target NVIDIA SM architecture (`sm80`, `sm86`, `sm89`, `sm90`, `sm100`, `sm103`, `sm120`, `sm121`).
+    /// When omitted, live CUDA workers auto-detect the GPU's SM capability at runtime; offline
+    /// `--kernels` and `--inspect-plan` modes default to `sm120`.
+    #[arg(long)]
+    arch: Option<String>,
+
+    /// Target GPU VRAM capacity cap in GiB (defaults to 6.0 GiB).
+    #[arg(long = "vram-gib")]
+    vram_gib: Option<f64>,
+
+    /// Output image/video width in pixels (default: 1024).
+    #[arg(long, default_value_t = 1024)]
+    width: u32,
+
+    /// Output image/video height in pixels (default: 1024).
+    #[arg(long, default_value_t = 1024)]
+    height: u32,
+
+    /// Output frame count (1 for image models; >1 for video DiTs).
+    #[arg(long, default_value_t = 1)]
+    frames: u32,
+
+    /// Prompt token count for `--inspect-plan` (default: 512).
+    #[arg(long = "text-tokens", default_value_t = 512)]
+    text_tokens: u32,
+
+    /// Denoising step count for `--inspect-plan` (default: 28).
+    #[arg(long, default_value_t = 28)]
+    steps: usize,
+
+    /// Use Turbo / distilled schedule for `--inspect-plan`.
+    #[arg(long)]
+    turbo: bool,
+
+    /// Optional transport challenge expected in `executor-api` `Hello`.
+    #[arg(long = "challenge", default_value = "")]
+    challenge: String,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+fn main() -> ExitCode {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .try_init();
+
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("cozy-runtime: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> strassen::Result<()> {
+    let explicit_arch = cli.arch.as_deref().map(SmArch::parse).transpose()?;
+    let arch = explicit_arch.unwrap_or(SmArch::Sm120);
+    let vram_gib = cli.vram_gib.unwrap_or(6.0);
+    if !vram_gib.is_finite() || vram_gib <= 0.0 {
+        return Err(strassen::Error::Config(format!(
+            "--vram-gib must be a positive finite number, got {vram_gib}"
+        )));
+    }
+    let vram_bytes = (vram_gib * 1024.0 * 1024.0 * 1024.0) as u64;
+
+    if cli.kernels {
+        let reg = KernelRegistry::native_inventory();
+        let supported: Vec<_> = reg
+            .descriptors()
+            .iter()
+            .filter(|k| k.supports_arch(arch))
+            .collect();
+        if cli.json {
+            let payload = serde_json::json!({
+                "target_arch": arch,
+                "sidecar_filename": arch.sidecar_filename(),
+                "total_kernels": reg.descriptors().len(),
+                "supported_on_arch": supported.len(),
+                "estimated_sidecar_mib": reg.estimated_sidecar_mib(arch),
+                "target_bundle_mib": [TARGET_BUNDLE_FOOTPRINT_MIN_MIB, TARGET_BUNDLE_FOOTPRINT_MAX_MIB],
+                "kernels": supported,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            println!(
+                "cozy-runtime kernel sidecar inventory for sm_{} ({}, {} / {} kernels, est. {} MiB):",
+                arch.sm_code(),
+                arch.sidecar_filename(),
+                supported.len(),
+                reg.descriptors().len(),
+                reg.estimated_sidecar_mib(arch),
+            );
+            for k in supported {
+                println!(
+                    "  - {:<24} [{:?}] {}",
+                    k.id,
+                    k.category,
+                    k.csrc_files.join(", ")
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(path) = cli.inspect_plan {
+        let geom = DenoiseGeometry {
+            width: cli.width,
+            height: cli.height,
+            frames: cli.frames.max(1),
+            batch: 1,
+            text_tokens: cli.text_tokens,
+            reference_tokens: 0,
+        };
+        let report = inspect_checkpoint(&path, vram_bytes, geom, cli.steps, cli.turbo, arch)?;
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            let gib = 1024.0 * 1024.0 * 1024.0;
+            println!(
+                "Model: {:?} ({}) | component={} | lane={:?} | arch=sm_{}",
+                report.family,
+                report.variant,
+                report.component,
+                report.dominant_lane,
+                report.target_arch.sm_code(),
+            );
+            println!(
+                "Weights: {} tensors | {:.2} GiB stored ({:.2} GiB logical) | {} blocks (max {:.1} MiB)",
+                report.total_tensors,
+                report.total_stored_bytes as f64 / gib,
+                report.total_logical_bytes as f64 / gib,
+                report.block_count,
+                report.max_block_bytes as f64 / (1024.0 * 1024.0),
+            );
+            println!(
+                "Schedule ({:.2} GiB cap): mode={:?} | max_concurrent_blocks={} | peak={:.2} GiB | verified={}",
+                vram_gib,
+                report.schedule_summary.mode,
+                report.schedule_summary.max_concurrent_blocks,
+                report.verification.peak_total_vram_bytes as f64 / gib,
+                report.verification.zero_budget_overflow && report.verification.zero_use_before_ready,
+            );
+        }
+        return Ok(());
+    }
+
+    let env_llm = LlmClientConfig::from_env();
+    let llm_client = LlmClientConfig {
+        endpoint: cli.llm_socket.or(env_llm.endpoint),
+        precomputed_safetensors: cli
+            .precomputed_hidden_states
+            .or(env_llm.precomputed_safetensors),
+        allow_synthetic_fallback: cli.cpu_smoke,
+        auto_spawn: !cli.cpu_smoke && env_llm.auto_spawn,
+        companion_root: cli.root.clone().or(env_llm.companion_root),
+        ..env_llm
+    };
+
+    if let Some(endpoint) = cli.connect {
+        let cfg = ServerConfig {
+            default_vram_bytes: vram_bytes,
+            target_arch: arch,
+            target_arch_explicit: explicit_arch.is_some(),
+            transport_challenge: cli.challenge,
+            root: cli.root,
+            sidecar_path: cli.sidecar,
+            cpu_smoke_mode: cli.cpu_smoke,
+            llm_client,
+        };
+        return cozy_runtime::server::serve_connect(&endpoint, cfg);
+    }
+
+    if let Some(socket) = cli.socket {
+        let cfg = ServerConfig {
+            default_vram_bytes: vram_bytes,
+            target_arch: arch,
+            target_arch_explicit: explicit_arch.is_some(),
+            transport_challenge: cli.challenge,
+            root: cli.root,
+            sidecar_path: cli.sidecar,
+            cpu_smoke_mode: cli.cpu_smoke,
+            llm_client,
+        };
+        return cozy_runtime::server::serve_listen(&socket, cfg);
+    }
+
+    Err(strassen::Error::Config(
+        "specify one of `--connect <ENDPOINT>`, `--socket/--listen <PATH>`, `--kernels [--arch <SM>]`, or `--inspect-plan <PATH>`"
+            .into(),
+    ))
+}

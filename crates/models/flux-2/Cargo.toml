@@ -1,0 +1,35 @@
+[package]
+name = "flux-2"
+description = "FLUX.2 flagship DiT topology (331-tensor Flux2Transformer2DModel, 4D RoPE, quantization policy) and CUDA/cuBLASLt/varena GPU runner for Strassen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "flux_2"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bench_flux2"
+path = "src/bin/bench_flux2.rs"
+
+[features]
+default = []
+# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + VMM GPU execution.
+cuda = ["strassen/cuda", "strassen-components/cuda", "sdxl/cuda"]
+
+[dependencies]
+clap.workspace = true
+sdxl = { path = "../sdxl" }
+strassen = { path = "../../strassen" }
+strassen-components.workspace = true
+strassen-media.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensorfs = { workspace = true, default-features = false }
+thiserror.workspace = true
+
+[lints]
+workspace = true

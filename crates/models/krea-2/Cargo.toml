@@ -1,0 +1,28 @@
+[package]
+name = "krea-2"
+description = "Krea 2 (Raw & Turbo) 12.8B single-stream DiT (430-tensor Krea2Transformer2DModel, TextFusion, 28 GQA gated blocks, 3D RoPE, 5 built-in LoRAs + depth img_in.modules_to_save, Krea CFG, shared 194-tensor AutoencoderKLQwenImage) on strassen v1"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "krea_2"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + varena VMM GPU execution.
+cuda = ["strassen/cuda", "strassen-components/cuda", "qwen-image-2/cuda"]
+
+[dependencies]
+qwen-image-2 = { path = "../qwen-image-2" }
+serde.workspace = true
+serde_json.workspace = true
+strassen = { path = "../../strassen" }
+strassen-components.workspace = true
+tensorfs = { workspace = true, default-features = false }
+
+[lints]
+workspace = true

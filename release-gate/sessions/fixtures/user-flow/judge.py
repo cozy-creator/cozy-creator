@@ -390,7 +390,7 @@ if renting:
           said_how + f"; its run waited for {fmt(needs1 / MIB if needs1 is not None else None, ' MiB')} of weights"
           + (f", its stream said {request1.dl_bytes / GB:.1f} GB downloading" if request1 and request1.dl_bytes else '') + ('; it installed' if installed1 else '; no install'))
 
-# ---- Lean, per machine: what landed (TensorD's `landed` lines), what it holds, what its runs loaded.
+# ---- Lean, per machine: what landed (Engine's `landed` lines), what it holds, what its runs loaded.
 held_rows: list[Held] = []
 for label, m in sorted(machines.items()):
     if not m.name:
@@ -399,7 +399,7 @@ for label, m in sorted(machines.items()):
     status, rental = obj(show.get('status')), obj(show.get('rental'))
     log = ''
     try:
-        with open(os.path.join(FLOW, 'machines', f'{label}-tensord.log'), errors='replace') as f:
+        with open(os.path.join(FLOW, 'machines', f'{label}-engine.log'), errors='replace') as f:
             log = f.read()
     except OSError:
         pass
@@ -439,7 +439,7 @@ for label, m in sorted(machines.items()):
              + (f" ({text(status.get('commit'))[:8]})" if status.get('commit') else ''))
     held_rows.append(h)
     if not landed:
-        check(f'{label} fetched nothing twice', None, 'no TensorD log of its downloads read')
+        check(f'{label} fetched nothing twice', None, 'no Engine log of its downloads read')
     else:
         check(f'{label} fetched nothing twice', not twice, ', '.join(f"{o[:19]} {len(v)}x {max(v) / MIB:.0f} MiB" for o, v in twice.items()) or f"{len(landed)} objects, {fetched / GB:.1f} GB")
     ran_here = [r for r in rows if r.label == label and r.record]
@@ -699,12 +699,13 @@ def take_now(run: Obj, on: Obj | None, machine_state: str) -> tuple[str, float |
         return 'Saving', share(num(arriving.get('bytes_done')), num(arriving.get('bytes_total'))) if arriving else None
     if machine_state == 'booting':
         return 'Starting up', None
-    # Waiting on downloads it says so, with no share of its own: each is its machine's, shown once there (cl-1205).
-    if (on and text(on.get('kind')) == 'download') or arr(obj(run.get('progress')).get('waiting_on')):
-        return 'Waiting for download', None
+    # Waiting on its machine's install or downloads it says so, with no share of its own: each is its machine's, shown once there
+    # (cl-1205, cl-1218). Its machine's list not here yet, its own stage says which.
     if on:
-        total = num(on.get('bytes_total'))
-        return 'Installing', ((num(on.get('bytes_done')) or 0.0) / total if total else None)
+        return ('Waiting for install' if text(on.get('kind')) == 'install' else 'Waiting for download'), None
+    if arr(obj(run.get('progress')).get('waiting_on')):
+        waited = text(obj(stage_of(text(obj(run.get('progress')).get('stage')))).get('phase'))
+        return ('Waiting for install' if waited == 'installing' else 'Waiting for download'), None
     if not run.get('machine') or status == 'queued' or run.get('machine_state') == 'queued' or run.get('queue_position') is not None:
         return 'Queued', None
     progress = run.get('progress')
@@ -739,9 +740,10 @@ def waits_on(machine: Obj, run: Obj) -> Obj | None:
     project = run.get('project_id') or None
     its = [obj(o) for o in arr(obj(machine).get('activity')) if (obj(o).get('project') or None) == project]
     number = run.get('number')
-    # Its downloads, as its progress names them (`downloadsOf`, cl-1205).
+    # What its progress names, installs first (`waitedOf`, cl-1205, cl-1218).
     ids = {text(i) for i in arr(obj(run.get('progress')).get('waiting_on'))}
     return next((o for o in its if o.get('kind') == 'install' and number in arr(o.get('runs'))), None) \
+        or next((o for o in its if o.get('kind') == 'install' and text(o.get('id')) in ids), None) \
         or next((o for o in its if o.get('kind') == 'download' and text(o.get('id')) in ids), None)
 
 

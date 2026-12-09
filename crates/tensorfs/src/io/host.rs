@@ -5,11 +5,11 @@ use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use platform::durable;
 
-use super::{Copy, Dst, Error, ReadControl, ReadOpts, ReadStats, Src};
+use super::{Cold, Copy, Dst, Error, ReadControl, ReadOpts, ReadStats, Src};
 use crate::format::layout::ALIGN;
 
 /// O_DIRECT's alignment of offsets, lengths and addresses.
@@ -18,6 +18,9 @@ const A: u64 = ALIGN;
 /// Neighbouring reads of one file this close merge into one read (through a bounce buffer when
 /// it goes O_DIRECT): a pack's small tensors cost one request, not one each.
 const MERGE_GAP: u64 = 64 << 10;
+
+/// Reads smaller than this run inline on the calling thread instead of dispatching to the pool.
+const PARALLEL_THRESHOLD: usize = 256 << 10;
 
 /// One copy's share of a piece.
 struct Seg {
@@ -28,7 +31,7 @@ struct Seg {
 }
 
 /// One read: segments of one file in file order, within one request (or one host range).
-struct Piece {
+struct Span {
     file: Option<usize>,
     segs: Range<usize>,
 }
@@ -40,14 +43,14 @@ struct Tally {
     bounced: AtomicU64,
 }
 
-/// `cold[i]`: copy `i` reads past the page cache (`super::cold`). `cancel` stops it between pieces
+/// `cold[i]`: how copy `i` reads (`super::cold`). `cancel` stops it between pieces
 /// and counts each finished piece as issued.
 ///
 /// # Safety
 /// As [`super::read`], for host destinations only.
 pub(super) unsafe fn fill(
     copies: &[Copy],
-    cold: &[bool],
+    cold: &[Cold],
     opts: &ReadOpts,
     cancel: Option<&ReadControl>,
 ) -> Result<ReadStats, Error> {
@@ -60,7 +63,7 @@ pub(super) unsafe fn fill(
         .ok_or_else(|| invalid(0, "read request alignment overflows"))?;
     let mut index: HashMap<*const File, usize> = HashMap::new();
     let mut files: Vec<&File> = Vec::new();
-    let (mut segs, mut pieces) = (Vec::<Seg>::new(), Vec::<Piece>::new());
+    let (mut segs, mut pieces, mut total_bytes) = (Vec::<Seg>::new(), Vec::<Span>::new(), 0usize);
     for (i, c) in copies.iter().enumerate() {
         let Dst::Host { ptr, len } = c.dst else { unreachable!("host copies only") };
         let (file, offset) = match c.src {
@@ -88,21 +91,23 @@ pub(super) unsafe fn fill(
                 && pieces.last().is_some_and(|p| {
                     let (first, last) = (&segs[p.segs.start], &segs[p.segs.end - 1]);
                     let last_end = last.offset + last.len as u64;
-                    p.file == file && cold[first.copy] == cold[i] && at >= last_end && at - last_end <= MERGE_GAP
+                    p.file == file && cold[first.copy] == cold[i] && !matches!(cold[i], Cold::Holes(_))
+                        && at >= last_end && at - last_end <= MERGE_GAP
                         && next - first.offset <= grid
                 });
-            segs.push(Seg { copy: i, offset: at, len: (next - at) as usize, dst: ptr as usize + (at - offset) as usize });
+            let seg_len = (next - at) as usize;
+            total_bytes = total_bytes.saturating_add(seg_len);
+            segs.push(Seg { copy: i, offset: at, len: seg_len, dst: ptr as usize + (at - offset) as usize });
             match joins {
                 true => pieces.last_mut().unwrap().segs.end += 1,
-                false => pieces.push(Piece { file, segs: segs.len() - 1..segs.len() }),
+                false => pieces.push(Span { file, segs: segs.len() - 1..segs.len() }),
             }
             at = next;
         }
     }
     let direct: Vec<OnceLock<Option<File>>> = files.iter().map(|_| OnceLock::new()).collect();
     let (tally, next, failed, error) = (Tally::default(), AtomicUsize::new(0), AtomicBool::new(false), Mutex::new(None));
-    let work = || {
-        let mut bounce = Bounce::default();
+    let work = |bounce: &mut Bounce| {
         while !failed.load(Relaxed) {
             let Some(p) = pieces.get(next.fetch_add(1, Relaxed)) else { return };
             let segs = &segs[p.segs.clone()];
@@ -123,9 +128,16 @@ pub(super) unsafe fn fill(
             };
             let (file, last) = (files[i], &segs[segs.len() - 1]);
             let (from, to) = (segs[0].offset, last.offset + last.len as u64);
-            let d = cold[segs[0].copy].then(|| direct[i].get_or_init(|| durable::open_direct(file).ok().flatten()).as_ref());
-            let r = match (d.flatten(), segs) {
-                (Some(d), [s]) => direct_piece(d, s.offset, dst(s), &mut bounce, &tally),
+            let open = || direct[i].get_or_init(|| durable::open_direct(file).ok().flatten()).as_ref();
+            let kind = &cold[segs[0].copy];
+            let r = match (kind.direct().then(open).flatten(), segs) {
+                // A partly held copy (never merged): its holes past the cache, the rest from it.
+                (_, [s]) if matches!(kind, Cold::Holes(_)) => read_parts(file, open, kind, s.offset, dst(s), bounce).map(|read| {
+                    tally.direct.fetch_add(read.direct, Relaxed);
+                    tally.bounced.fetch_add(read.bounced, Relaxed);
+                    tally.cached.fetch_add(read.cached, Relaxed);
+                }),
+                (Some(d), [s]) => direct_piece(d, s.offset, dst(s), bounce, &tally),
                 (Some(d), _) => bounce.fill(d, from, (to - from) as usize).map(|cover| {
                     for s in segs {
                         let at = (s.offset - from) as usize;
@@ -151,14 +163,14 @@ pub(super) unsafe fn fill(
             }
         }
     };
-    match opts.threads.clamp(1, pieces.len().max(1)) {
-        1 => work(),
-        n => std::thread::scope(|s| {
-            for _ in 1..n {
-                s.spawn(work);
-            }
-            work();
-        }),
+    let workers = if pieces.len() <= 1 || total_bytes < PARALLEL_THRESHOLD {
+        1
+    } else {
+        opts.threads.clamp(1, pieces.len())
+    };
+    match workers {
+        1 => work(&mut Bounce::default()),
+        n => pool::run(n - 1, &work),
     }
     if let Some(e) = error.into_inner().unwrap() {
         return Err(e);
@@ -173,6 +185,41 @@ pub(super) unsafe fn fill(
 
 fn invalid(copy: usize, detail: &str) -> Error {
     Error { copy, source: io::Error::new(io::ErrorKind::InvalidInput, detail) }
+}
+
+/// The bytes a read moved: past the page cache, of them through a bounce buffer, and through it.
+#[derive(Default)]
+pub struct Read {
+    pub direct: u64,
+    pub bounced: u64,
+    pub cached: u64,
+}
+
+/// `dst.len()` bytes of `file` at `at`, as `cold` says: each hole past the page cache through
+/// `direct` (an O_DIRECT description of the file; none: through the cache), the rest through it.
+/// Used by device staging backends (`tensorfs-cuda`) and host reads' partly held copies.
+pub fn read_parts<'f>(
+    file: &File,
+    direct: impl Fn() -> Option<&'f File>,
+    cold: &Cold,
+    at: u64,
+    dst: &mut [u8],
+    bounce: &mut Bounce,
+) -> io::Result<Read> {
+    let (tally, mut read) = (Tally::default(), Read::default());
+    for (from, to, past) in cold.parts(at, at + dst.len() as u64) {
+        let part = &mut dst[(from - at) as usize..(to - at) as usize];
+        match past.then(&direct).flatten() {
+            Some(d) => direct_piece(d, from, part, bounce, &tally)?,
+            None => {
+                read_exact_at(file, part, from)?;
+                read.cached += part.len() as u64;
+            }
+        }
+    }
+    read.direct = tally.direct.into_inner();
+    read.bounced = tally.bounced.into_inner();
+    Ok(read)
 }
 
 /// `dst.len()` bytes at `at` past the page cache: the aligned middle straight into `dst` when
@@ -242,7 +289,7 @@ pub(super) fn read_at(f: &File, buf: &mut [u8], at: u64) -> io::Result<usize> {
 /// One thread's aligned buffer for O_DIRECT reads its destination cannot take: zeroed, and one
 /// alignment longer than asked, so an aligned start always fits.
 #[derive(Default)]
-pub(super) struct Bounce {
+pub struct Bounce {
     buf: Vec<u8>,
 }
 
@@ -271,5 +318,265 @@ impl Bounce {
         }
         let at = self.buf.as_ptr().align_offset(a);
         &mut self.buf[at..at + len]
+    }
+}
+
+/// Reusable, fork-safe worker pool for parallel host reads. Each worker keeps its own aligned
+/// [`Bounce`] buffer across calls, avoiding repeated OS thread spawns and buffer churn.
+mod pool {
+    use super::{Bounce, Condvar, Mutex, A};
+    use std::any::Any;
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    use std::sync::PoisonError;
+
+    const MAX_WORKERS: usize = 32;
+    const MAX_RETAINED_BOUNCE: usize = (4 << 20) + A as usize;
+
+    struct Batch {
+        id: u64,
+        func: *const (dyn Fn(&mut Bounce) + Sync),
+        unclaimed: usize,
+        running: usize,
+        panic: Option<Box<dyn Any + Send>>,
+    }
+
+    // SAFETY: `func` points to a `Sync` closure that outlives every worker executing it because
+    // `DispatchGuard::drop` waits until `running == 0` before returning to the caller.
+    unsafe impl Send for Batch {}
+
+    struct PoolState {
+        next_id: u64,
+        workers: usize,
+        batches: Vec<Batch>,
+    }
+
+    struct Pool {
+        state: Mutex<PoolState>,
+        wake: Condvar,
+        done: Condvar,
+    }
+
+    impl Pool {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new(PoolState {
+                    next_id: 1,
+                    workers: 0,
+                    batches: Vec::new(),
+                }),
+                wake: Condvar::new(),
+                done: Condvar::new(),
+            }
+        }
+    }
+
+    struct DispatchGuard<'a> {
+        pool: &'a Pool,
+        id: Option<u64>,
+    }
+
+    impl Drop for DispatchGuard<'_> {
+        fn drop(&mut self) {
+            let Some(id) = self.id.take() else { return };
+            let mut state = self.pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(batch) = state.batches.iter_mut().find(|b| b.id == id) {
+                batch.unclaimed = 0;
+            }
+            while state.batches.iter().any(|b| b.id == id && b.running > 0) {
+                state = self.pool.done.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+            let panic = state
+                .batches
+                .iter()
+                .position(|b| b.id == id)
+                .and_then(|idx| state.batches.swap_remove(idx).panic);
+            drop(state);
+            if let Some(payload) = panic {
+                if !std::thread::panicking() {
+                    resume_unwind(payload);
+                }
+            }
+        }
+    }
+
+    pub(super) fn run(helpers: usize, work: &(dyn Fn(&mut Bounce) + Sync)) {
+        if helpers == 0 {
+            work(&mut Bounce::default());
+            return;
+        }
+        let Some(pool) = global() else {
+            work(&mut Bounce::default());
+            return;
+        };
+        // SAFETY: `DispatchGuard` guarantees all workers finish running `func` before `run`
+        // returns (including on unwind), so the erased lifetime never outlives `work`.
+        let func: *const (dyn Fn(&mut Bounce) + Sync) = unsafe {
+            std::mem::transmute::<&(dyn Fn(&mut Bounce) + Sync), &'static (dyn Fn(&mut Bounce) + Sync)>(work)
+        };
+        let desired = helpers.min(MAX_WORKERS);
+        let id = {
+            let mut state = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+            while state.workers < desired {
+                if std::thread::Builder::new()
+                    .name("tensorfs-io".into())
+                    .spawn(move || worker_loop(pool))
+                    .is_ok()
+                {
+                    state.workers += 1;
+                } else {
+                    break;
+                }
+            }
+            let grant = helpers.min(state.workers);
+            if grant > 0 {
+                let id = state.next_id;
+                state.next_id = state.next_id.wrapping_add(1).max(1);
+                state.batches.push(Batch {
+                    id,
+                    func,
+                    unclaimed: grant,
+                    running: 0,
+                    panic: None,
+                });
+                pool.wake.notify_all();
+                Some(id)
+            } else {
+                None
+            }
+        };
+        let _guard = DispatchGuard { pool, id };
+        work(&mut Bounce::default());
+    }
+
+    fn worker_loop(pool: &'static Pool) {
+        let mut bounce = Bounce::default();
+        loop {
+            let (id, func) = {
+                let mut state = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if let Some(batch) = state.batches.iter_mut().find(|b| b.unclaimed > 0) {
+                        batch.unclaimed -= 1;
+                        batch.running += 1;
+                        break (batch.id, batch.func);
+                    }
+                    state = pool.wake.wait(state).unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                // SAFETY: `batch.running > 0` keeps `DispatchGuard` waiting so `func` is valid.
+                unsafe { (*func)(&mut bounce) };
+            }));
+            if bounce.buf.capacity() > MAX_RETAINED_BOUNCE {
+                bounce = Bounce::default();
+            }
+            let mut state = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(batch) = state.batches.iter_mut().find(|b| b.id == id) {
+                if let Err(payload) = outcome {
+                    if batch.panic.is_none() {
+                        batch.panic = Some(payload);
+                    }
+                }
+                batch.running -= 1;
+                if batch.running == 0 {
+                    pool.done.notify_all();
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn global() -> Option<&'static Pool> {
+        use std::ptr;
+        use std::sync::atomic::{AtomicPtr, Ordering};
+        use std::sync::OnceLock;
+
+        static SLOT: AtomicPtr<Pool> = AtomicPtr::new(ptr::null_mut());
+        static REGISTERED: OnceLock<bool> = OnceLock::new();
+
+        extern "C" fn after_fork() {
+            // Only an atomic store: abandon the inherited pool (whose workers do not exist
+            // in the child and whose mutex may be locked by a vanished parent thread).
+            SLOT.store(ptr::null_mut(), Ordering::Release);
+        }
+
+        let registered = *REGISTERED.get_or_init(|| {
+            // SAFETY: `after_fork` has C ABI and performs only an atomic pointer store.
+            unsafe { libc::pthread_atfork(None, None, Some(after_fork)) == 0 }
+        });
+        if !registered {
+            return None;
+        }
+        let mut slot = SLOT.load(Ordering::Acquire);
+        if slot.is_null() {
+            let candidate = Box::into_raw(Box::new(Pool::new()));
+            slot = match SLOT.compare_exchange(ptr::null_mut(), candidate, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => candidate,
+                Err(published) => {
+                    // SAFETY: `candidate` was never published and belongs solely to this thread.
+                    unsafe { drop(Box::from_raw(candidate)); }
+                    published
+                }
+            };
+        }
+        // SAFETY: published pools live for the remainder of this process; fork children reset `SLOT`.
+        Some(unsafe { &*slot })
+    }
+
+    #[cfg(not(unix))]
+    fn global() -> Option<&'static Pool> {
+        use std::sync::OnceLock;
+        static POOL: OnceLock<&'static Pool> = OnceLock::new();
+        Some(*POOL.get_or_init(|| Box::leak(Box::new(Pool::new()))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn reusable_pool_handles_inline_parallel_and_concurrent_reads() {
+        // 3 MiB file split across 1 MiB pieces so parallel pool dispatch is exercised.
+        let payload: Vec<u8> = (0u32..(3 << 20)).map(|i| ((i.wrapping_mul(31) ^ (i >> 8)) & 0xff) as u8).collect();
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&payload).unwrap();
+        tmp.flush().unwrap();
+        let file = tmp.reopen().unwrap();
+
+        // 1. Tiny read (< PARALLEL_THRESHOLD) takes the inline fast path.
+        let mut tiny = vec![0u8; 4096];
+        let copy = Copy { src: Src::File(&file, 8192), dst: Dst::host(&mut tiny) };
+        // SAFETY: `tiny` is exclusively borrowed for this synchronous call.
+        let stats = unsafe { crate::io::read(&[copy], &ReadOpts::default()) }.unwrap();
+        assert_eq!(stats.bytes, 4096);
+        assert_eq!(tiny, &payload[8192..12288]);
+
+        // 2. Multi-piece large read (>= PARALLEL_THRESHOLD) uses the reusable worker pool.
+        let mut out = vec![0u8; payload.len()];
+        let copy = Copy { src: Src::File(&file, 0), dst: Dst::host(&mut out) };
+        let opts = ReadOpts { threads: 4, request: 512 << 10, ..ReadOpts::default() };
+        // SAFETY: `out` is exclusively borrowed for this synchronous call.
+        let stats = unsafe { crate::io::read(&[copy], &opts) }.unwrap();
+        assert_eq!(stats.bytes, payload.len() as u64);
+        assert_eq!(out, payload);
+
+        // 3. Concurrent callers sharing the global pool must complete without deadlock or corruption.
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let file = &file;
+                let payload = &payload;
+                let opts = opts.clone();
+                s.spawn(move || {
+                    for _ in 0..3 {
+                        let mut buf = vec![0u8; payload.len()];
+                        let copy = Copy { src: Src::File(file, 0), dst: Dst::host(&mut buf) };
+                        // SAFETY: `buf` is exclusively owned by this thread for the call.
+                        unsafe { crate::io::read(&[copy], &opts) }.unwrap();
+                        assert_eq!(&buf, payload);
+                    }
+                });
+            }
+        });
     }
 }

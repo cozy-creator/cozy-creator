@@ -1,4 +1,4 @@
-//! Linux: births from `/proc`, exact handles by pidfd (TensorD `process.rs`).
+//! Linux: births from `/proc`, exact handles by pidfd (Engine `process.rs`).
 #![allow(unsafe_code)]
 use super::{Birth, State, unix};
 use rustix::{

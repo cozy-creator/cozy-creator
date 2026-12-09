@@ -35,7 +35,7 @@ PY
       grep -q "_checksum_value=\"$sum\"" "$dir/cozy-installer.sh" || { echo "the installer carries no digest for $archive" >&2; return 1; }
       ;;
   esac
-  local port=$((20000 + RANDOM % 20000)) py=python3
+  local port=$(free_local_port) py=python3
   command -v python3 > /dev/null || py=python
   (cd "$dir" && exec "$py" -m http.server "$port" --bind 127.0.0.1 > "$OUT/fresh-server.log" 2>&1) &
   FRESH_URL=http://127.0.0.1:$port
@@ -98,9 +98,9 @@ fresh_no_terminal() {
 # `local` (cl-1030), `machine show local` says it, and the first run installs none. A container has no Runtime for a run.
 fresh_torch() {
   step "fresh: the installer installs the machine's PyTorch; the first run installs none"
-  local engine=$HOME/.cozy/machine/var/lib/cozy/tensord base torch before
+  local engine=$HOME/.cozy/machine/var/lib/cozy/engine base torch before
   # A first run's install is quick from a warm uv cache, too quick for its stage to reach the run's events: its machine's log says it.
-  installs() { cat "$HOME"/.cozy/machine/var/lib/cozy/machine/logs/tensord.*.log 2> /dev/null | grep -c "installed this machine's PyTorch" || true; }
+  installs() { cat "$HOME"/.cozy/machine/var/lib/cozy/machine/logs/engine.*.log 2> /dev/null | grep -c "installed this machine's PyTorch" || true; }
   [ -z "$(ls -d "$engine"/torch-*/pyvenv.cfg 2> /dev/null)" ] || { check "fresh: PyTorch: a base was here before the install, so it proves nothing"; return 0; }
   COZY_DOWNLOAD_URL="$FRESH_URL" sh "$OUT/fresh-release/cozy-installer.sh" < /dev/null > "$OUT/fresh-torch.txt" 2>&1 \
     || check "fresh: PyTorch: the installer failed: $(tail -c 400 "$OUT/fresh-torch.txt")"

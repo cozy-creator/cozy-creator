@@ -1,0 +1,50 @@
+[package]
+name = "cozy-llm"
+description = "Zero-Python Rust varena-backed llama.cpp executor (cozy-llama) with libmtmd multimodal vision and hidden-state extraction over TensorFS cozytensors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "cozy-llama"
+path = "src/main.rs"
+
+# Temporary compatibility alias kept until strassen-publish.yaml & tensord native_executor.rs
+# finish switching to `cozy-llama` in a dedicated follow-up cleanup PR.
+[[bin]]
+name = "cozy-llm"
+path = "src/bin/cozy_llm.rs"
+
+[features]
+default = []
+# Link libvarena via varena-client for live CUDA device allocations under varena's unified budget.
+cuda = ["dep:varena-client", "dep:libloading"]
+# Link patched libllama / libggml / libggml-base (and libggml-cuda when `cuda` is also enabled).
+llama = []
+
+[dependencies]
+base64.workspace = true
+clap.workspace = true
+executor-api.workspace = true
+libloading = { workspace = true, optional = true }
+platform = { workspace = true, features = ["seams-core"] }
+serde.workspace = true
+serde_json.workspace = true
+tensorfs.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+varena-client = { path = "../varena-client", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

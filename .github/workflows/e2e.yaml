@@ -6,17 +6,18 @@ name: e2e
 # every published first-party package release installs and imports on the candidate set. The GPU suites run in the
 # release gate, not here. `e2e` always reports.
 #   Required for merges into master: it runs on the merge queue's group (merge_group), on the final PR + branch
-#   state; on a pull request, and in an rc/* queue, `affected` and every suite are skipped and `e2e` passes at once:
-#   an RC merges on `build`, and its head runs every suite after (rc-e2e.yaml; Paul, 11-12). A queue entry's base
+#   state; on a pull request every suite is skipped and `e2e` passes at once. An RC merges on `build` alone
+#   (matching cozy-runtime and packages), so its `merge_group` skips `e2e.yaml`; full RC coverage runs nightly
+#   (rc-nightly.yaml) and on demand (rc-e2e.yaml / rc-os.yaml / manual dispatch). A queue entry's base
 #   (merge_group.base_sha) is the entry ahead of it, so it selects only its own PR's suites: the rulesets' ALLGREEN
 #   (here, cozy-runtime, packages) makes every entry pass its own. HEADGREEN let a later entry's green carry red ones ahead of it in (cl-677).
 #   Other repos (their own merge_group) and dispatches call it:
 #     uses: cozy-creator/cozy-creator/.github/workflows/e2e.yaml@master
 #     with: {repo: cozy-runtime, ref: <head sha>, base: <base sha>}     # or select: "<tokens>" instead of base
-# The candidate set (TensorD, TensorFS, the Runtime) is built from the change and the other repos' master
+# The candidate set (Engine, TensorFS, the Runtime) is built from the change and the other repos' master
 # (stack_ref, runtime_ref) and goes on through `cozy machine update local`; the rest is the release a person
 # would get from https://tensorhub.com/install.sh. On Linux each candidate is its own job, once, and the suites
-# run in shards that share it: TensorD and TensorFS come from an earlier cozy-creator e2e run that built the same
+# run in shards that share it: Engine and TensorFS come from an earlier cozy-creator e2e run that built the same
 # build inputs when one did (master's, for cozy-runtime and packages; a PR's own dispatch for its queue entry), so
 # only a change to them builds them.
 on:
@@ -49,7 +50,7 @@ on:
         type: string
         default: ''
       stack_ref:
-        description: The cozy-creator commit the candidate TensorD and TensorFS come from (the change's own, if cozy-creator's)
+        description: The cozy-creator commit the candidate Engine and TensorFS come from (the change's own, if cozy-creator's)
         type: string
         default: master
       runtime_ref:
@@ -60,8 +61,8 @@ on:
         description: The packages checkout beside the candidate set (the change's own, if packages); empty/default follows the RC sibling
         type: string
         default: master
-      tensord:
-        description: TensorD (cozy) to take instead of building it, an exact release version (a prerelease's too) `cozy machine update` fetches
+      engine:
+        description: Engine (cozy) to take instead of building it, an exact release version (a prerelease's too) `cozy machine update` fetches
         type: string
         default: ''
       tensorfs:
@@ -122,7 +123,7 @@ on:
       packages_ref:
         type: string
         default: master
-      tensord:
+      engine:
         type: string
         default: ''
       tensorfs:
@@ -198,16 +199,17 @@ concurrency:
 
 jobs:
   affected:
-    # On a pull request (here or a caller's) nothing runs: the merge queue's group is where e2e runs. Nor in an RC's
-    # queue: its head runs it once merged (rc-e2e.yaml).
-    if: github.event_name != 'pull_request' && !(github.event_name == 'merge_group' && startsWith(github.event.merge_group.base_ref, 'refs/heads/rc/'))
+    # On a pull request (here or a caller's) nothing runs: the merge queue's group is where e2e runs. An rc/* merge queue
+    # requires `build` alone (matching cozy-runtime and packages), so its groups skip e2e here; full RC coverage runs
+    # nightly (rc-nightly.yaml) and on demand.
+    if: github.event_name != 'pull_request' && (github.event_name != 'merge_group' || !startsWith(github.event.merge_group.base_ref, 'refs/heads/rc/'))
     runs-on: ubuntu-24.04
     # Last resort (tracker design/stalls.md): a runner that hangs sends no signal.
     timeout-minutes: 10
     outputs:
       selection: ${{ steps.changed.outputs.selection || steps.select.outputs.selection }}
-      cli_shards: ${{ steps.changed.outputs.shards }}
-      edge: ${{ steps.changed.outputs.edge || '[]' }}
+      cli_edge: ${{ steps.changed.outputs.edge_shards || '[]' }}
+      cli_rest: ${{ steps.changed.outputs.rest_shards || '[]' }}
       linux: ${{ steps.select.outputs.linux }}
       runners: ${{ steps.select.outputs.runners }}
       native_runners: ${{ steps.select.outputs.native_runners }}
@@ -228,7 +230,7 @@ jobs:
           BASE: ${{ inputs.base }}
           CREATOR: ${{ inputs.creator_ref }}
           STACK: ${{ inputs.stack_ref || 'master' }}
-          TENSORD: ${{ inputs.tensord }}
+          ENGINE: ${{ inputs.engine }}
           PUBLISH_RUN: ${{ inputs.publish_run }}
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.merge_group.head_sha }}
@@ -286,7 +288,7 @@ jobs:
           # taken release's tag, a publish run's commit, the change's when it is cozy-creator's, else stack_ref's.
           from_stack=
           if [ -z "$CREATOR" ]; then
-            if [ -n "$TENSORD" ]; then CREATOR=v$TENSORD
+            if [ -n "$ENGINE" ]; then CREATOR=v$ENGINE
             elif [ -n "$PUBLISH_RUN" ]; then CREATOR=$(gh api "repos/cozy-creator/cozy-creator/actions/runs/$PUBLISH_RUN" -q .head_sha)
             elif [ "$REPO" = cozy-creator ]; then CREATOR=$REF
             else CREATOR=$STACK from_stack=1; fi
@@ -413,7 +415,7 @@ jobs:
           echo "native_build=$(echo "$s" | jq 'any(.suites[]; . == "cli")')" >> "$GITHUB_OUTPUT"
           { echo "### e2e selection: $REPO ${REF:0:12}"; echo '```'; echo "$s" | jq .; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           echo "$s" | jq .
-      # cl-1128 (Paul, 11-17: "test the hardest cases first … test only so far as you need to"): on an RC push, the edge set and each
+      # cl-1128 (Paul, 11-17: "test the hardest cases first … test only so far as you need to"): on an RC run with shards=changed, the edge set and each
       # other shard (and cpu, imports) whose paths changed since it last went green on this RC (ci/suites.toml's
       # [cozy-creator.shards]), read from the RC's commits' rc-e2e check runs in one GraphQL query. Edge shards first.
       - id: changed
@@ -435,8 +437,10 @@ jobs:
                 + (if ($green | index("imports 1/2")) and ($green | index("imports 2/2")) then [{key: "imports", value: $oid}] else [] end)]
               | flatten | reverse | from_entries' "$RUNNER_TEMP/history.json" > "$RUNNER_TEMP/bases.json"
           picked=$(cd .creator && python3 ci/affected --shards "$REF" "$RUNNER_TEMP/bases.json")
-          echo "shards=$(jq -c .shards <<< "$picked")" >> "$GITHUB_OUTPUT"
-          echo "edge=$(python3 -c 'import json, tomllib; print(json.dumps(tomllib.load(open(".creator/ci/suites.toml", "rb"))["cozy-creator"]["shards"]["edge"]))')" >> "$GITHUB_OUTPUT"
+          edge=$(python3 -c 'import json, tomllib; print(json.dumps(tomllib.load(open(".creator/ci/suites.toml", "rb"))["cozy-creator"]["shards"]["edge"]))')
+          # The edge set runs first (`cli-edge`, fail-fast), the rest once it is green (`cli`).
+          echo "edge_shards=$(jq -c --argjson e "$edge" '[.shards[] | select(. as $s | $e | index($s))]' <<< "$picked")" >> "$GITHUB_OUTPUT"
+          echo "rest_shards=$(jq -c --argjson e "$edge" '[.shards[] | select(. as $s | $e | index($s) | not)]' <<< "$picked")" >> "$GITHUB_OUTPUT"
           echo "selection=$(jq -c --argjson picked "$picked" '.suites |= map(select((. != "cpu" and . != "imports") or ($picked.suites | index(.))))' <<< "$SELECTION")" >> "$GITHUB_OUTPUT"
           { echo "### What this RC run runs (cl-1128)"; echo '```'; jq -r '.why | to_entries[] | "\(.key): \(.value)"' <<< "$picked"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
       # skew's clients: `previous` is the previous minor's latest patch, from this cozy's own version.
@@ -460,7 +464,7 @@ jobs:
           echo "clients=[$out]" | tee -a "$GITHUB_OUTPUT"
 
   # One candidate a job (e2e/candidates/build.sh), each this run's candidate-<what>-<inputs> artifact for every Linux
-  # suite: TensorD and TensorFS reused from an earlier merge-group or dispatched run that built the same build inputs
+  # suite: Engine and TensorFS reused from an earlier merge-group or dispatched run that built the same build inputs
   # (a PR's own dispatch, when the PR is up to date), else built. A taken one (its version) builds nothing.
   candidate:
     name: candidate ${{ matrix.what }}
@@ -469,7 +473,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - { what: cozy, repo: cozy-creator, take: "${{ inputs.tensord || inputs.publish_run }}" }
+          - { what: cozy, repo: cozy-creator, take: "${{ inputs.engine || inputs.publish_run }}" }
           - { what: tensorfs, repo: cozy-creator, take: "${{ inputs.tensorfs }}" }
           - { what: runtime, repo: cozy-runtime, take: "${{ inputs.runtime }}" }
     runs-on: ubuntu-24.04
@@ -491,9 +495,9 @@ jobs:
           repository: cozy-creator/${{ matrix.repo }}
           ref: ${{ needs.affected.outputs.repo == matrix.repo && needs.affected.outputs.ref || matrix.repo == 'cozy-runtime' && needs.affected.outputs.runtime || needs.affected.outputs.stack }}
           path: .build
-          # TensorFS's version counts the commit's first-parent history (dev-version.sh): all of it, no trees.
-          fetch-depth: ${{ matrix.what != 'tensorfs' && 1 || 0 }}
-          filter: ${{ matrix.what == 'tensorfs' && 'tree:0' || '' }}
+          # TensorFS's and the Runtime's versions count the commit's first-parent history (dev-version.sh, build.sh): all of it, no trees.
+          fetch-depth: ${{ matrix.what == 'cozy' && 1 || 0 }}
+          filter: ${{ matrix.what != 'cozy' && 'tree:0' || '' }}
       - uses: astral-sh/setup-uv@v7
       # A dispatch on cozy-creator's master always builds: its Rust caches are the ones merge groups restore.
       - id: reuse
@@ -785,12 +789,14 @@ jobs:
           path: ${{ runner.temp }}/e2e
           retention-days: 14
 
-  cli:
+  # cl-1128, the coordinator 11-20 ("a red must read as red"): on an RC run the edge set runs first and fails fast, and the other
+  # shards run once it is green (`cli`). A red edge shard ends the run `failure`, the rest skipped.
+  cli-edge:
     name: cli ${{ matrix.shard }}
     needs: [affected, candidate, hub]
-    if: contains(fromJSON(needs.affected.outputs.selection).suites, 'cli') && inputs.shards != '[]' && (inputs.shards != 'changed' || needs.affected.outputs.cli_shards != '[]') && !(inputs.publish_run != '' && inputs.select == 'cli' && inputs.shards == '["projectvault"]' && needs.affected.outputs.repo == 'cozy-creator')
+    if: contains(fromJSON(needs.affected.outputs.selection).suites, 'cli') && inputs.shards == 'changed' && needs.affected.outputs.cli_edge != '[]'
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         # projectdb covers project.db and state.db; the older projectdb-* aliases repeat its calls.
         # web-1, web-2, web-3, web-2d and web-2d-solo (the canvas in 2D, as with no GPU), web-engines and web-solo are the web suite's lanes (cl-973), each its cells at once. Manual shard selections
@@ -800,7 +806,7 @@ jobs:
         # dev-start builds the change's cozy as a dev home does and starts it on a render walk (cl-1069: a dev build overflowed 2 MiB).
         # answers: Status answers while the journal's commits wait for the disk (cl-1202).
         # held-memo: a run repeated on another computer's machine is answered from its held memo (cl-1225).
-        shard: ${{ fromJSON(inputs.shards == 'changed' && needs.affected.outputs.cli_shards || inputs.shards || '["runs","executors","commands","follow","slow","stuck","web-1","web-2","web-3","web-2d","web-2d-solo","web-engines","web-solo","projectdb","projectvault","projectvault-nofuse","projectvault-static","local-code","ondemand","ondemand-share","ondemand-enhancers","plan","queue","prefetch","coming","lines","answers","held-memo","disk","disk-room","selfupdate","typed-calls","dev-start","hold-wins","rc-moves","any-places","log-since"]') }}
+        shard: ${{ fromJSON(needs.affected.outputs.cli_edge) }}
     runs-on: ubuntu-24.04
     # Last resort (tracker design/stalls.md): a runner that hangs or dies sends no signal. The suites fail on the
     # CLI's typed errors and exits, never on time. A web lane runs in under 10 min.
@@ -810,7 +816,7 @@ jobs:
         shell: bash
     env:
       BUILD: ${{ join(fromJSON(needs.affected.outputs.selection).build, ' ') }}
-    steps:
+    steps: &cli-steps
       - uses: actions/checkout@v5
         with:
           repository: cozy-creator/cozy-creator
@@ -825,12 +831,12 @@ jobs:
           ref: ${{ needs.affected.outputs.ref }}
           build: ${{ env.BUILD }}
           from: artifacts
-          tensord: ${{ inputs.tensord }}
+          engine: ${{ inputs.engine }}
           tensorfs: ${{ inputs.tensorfs }}
           runtime: ${{ inputs.runtime }}
           release: ${{ inputs.publish_run }}
-      # The project part's fixtures and probes (e2e/cli/project.sh) and llm_write's clip (xs-204); Calcifer, a service, fetches its own.
-      - if: (matrix.shard == 'commands' || startsWith(matrix.shard, 'commands@')) || (matrix.shard == 'runs' || startsWith(matrix.shard, 'runs@')) || (matrix.shard == 'web' || startsWith(matrix.shard, 'web@')) || startsWith(matrix.shard, 'web-') || (matrix.shard == 'local-code' || startsWith(matrix.shard, 'local-code@')) || (matrix.shard == 'coming' || startsWith(matrix.shard, 'coming@')) || (matrix.shard == 'control' || startsWith(matrix.shard, 'control@')) || startsWith(matrix.shard, 'projectvault') || startsWith(matrix.shard, 'projectdb') || startsWith(matrix.shard, 'project-stream')
+      # The project part's fixtures and probes (e2e/cli/project.sh), llm_write's clip (xs-204), given_take's and pickup_grid's (cl-1317); Calcifer, a service, fetches its own.
+      - if: (matrix.shard == 'commands' || startsWith(matrix.shard, 'commands@')) || (matrix.shard == 'runs' || startsWith(matrix.shard, 'runs@')) || matrix.shard == 'given-take' || matrix.shard == 'pickup-grid' || (matrix.shard == 'web' || startsWith(matrix.shard, 'web@')) || startsWith(matrix.shard, 'web-') || (matrix.shard == 'local-code' || startsWith(matrix.shard, 'local-code@')) || (matrix.shard == 'coming' || startsWith(matrix.shard, 'coming@')) || (matrix.shard == 'control' || startsWith(matrix.shard, 'control@')) || startsWith(matrix.shard, 'projectvault') || startsWith(matrix.shard, 'projectdb') || startsWith(matrix.shard, 'project-stream')
         uses: AnimMouse/setup-ffmpeg@v1
       # The HMR fixtures: containment's, web-access's dev mode through Calcifer (web/access.js) and web-playback's. Their Vite serves the web of the
       # cozy under test (the candidate's own commit), never the harness's: a harness from another commit would test another page.
@@ -855,7 +861,7 @@ jobs:
         working-directory: .web-src/web/app
         run: pnpm install --frozen-lockfile
       - name: Install the optional project-encryption filesystem driver
-        if: (startsWith(matrix.shard, 'projectvault') && !startsWith(matrix.shard, 'projectvault-nofuse') && !startsWith(matrix.shard, 'projectvault-static')) || startsWith(matrix.shard, 'hardcut') || matrix.shard == 'local-code' || (matrix.shard == 'prefetch' || startsWith(matrix.shard, 'prefetch@')) || (matrix.shard == 'web-engines' || startsWith(matrix.shard, 'web-engines@')) || (matrix.shard == 'web-vault' || startsWith(matrix.shard, 'web-vault@')) || (matrix.shard == 'web-drawers' || startsWith(matrix.shard, 'web-drawers@')) || (matrix.shard == 'web-project-settings' || startsWith(matrix.shard, 'web-project-settings@')) || (matrix.shard == 'web-p-code-only' || startsWith(matrix.shard, 'web-p-code-only@')) || (matrix.shard == 'web-vault-list' || startsWith(matrix.shard, 'web-vault-list@')) || (matrix.shard == 'web-outsider-run' || startsWith(matrix.shard, 'web-outsider-run@')) || (matrix.shard == 'web-solo' || startsWith(matrix.shard, 'web-solo@')) || startsWith(matrix.shard, 'web-2d-solo') || startsWith(matrix.shard, 'containment') || startsWith(matrix.shard, 'web-opens')
+        if: (startsWith(matrix.shard, 'projectvault') && !startsWith(matrix.shard, 'projectvault-nofuse') && !startsWith(matrix.shard, 'projectvault-static')) || matrix.shard == 'local-code' || (matrix.shard == 'prefetch' || startsWith(matrix.shard, 'prefetch@')) || (matrix.shard == 'web-engines' || startsWith(matrix.shard, 'web-engines@')) || (matrix.shard == 'web-vault' || startsWith(matrix.shard, 'web-vault@')) || (matrix.shard == 'web-drawers' || startsWith(matrix.shard, 'web-drawers@')) || (matrix.shard == 'web-project-settings' || startsWith(matrix.shard, 'web-project-settings@')) || (matrix.shard == 'web-p-code-only' || startsWith(matrix.shard, 'web-p-code-only@')) || (matrix.shard == 'web-vault-list' || startsWith(matrix.shard, 'web-vault-list@')) || (matrix.shard == 'web-outsider-run' || startsWith(matrix.shard, 'web-outsider-run@')) || (matrix.shard == 'web-shared-install' || startsWith(matrix.shard, 'web-shared-install@')) || (matrix.shard == 'web-solo' || startsWith(matrix.shard, 'web-solo@')) || startsWith(matrix.shard, 'web-2d-solo') || startsWith(matrix.shard, 'containment') || startsWith(matrix.shard, 'web-opens')
         run: bash .creator/e2e/cli/install-vault-driver.sh
       # cl-1000: the provider probe (e2e/vault-provider) projectvault-static's cells run, not embedding the provider, and FUSE 3 beside
       # libfuse.so.2, which the glibc securefs build it times the static one against loads.
@@ -884,6 +890,22 @@ jobs:
         with:
           name: fixture-hub
           path: ${{ runner.temp }}/fixture-hub
+      # Cache @playwright/test@1.55.0 and browser binaries across web and browser-checking shards (eliminating repeated live npm installs).
+      - id: pw-pkg
+        if: startsWith(matrix.shard, 'web') || startsWith(matrix.shard, 'commands') || startsWith(matrix.shard, 'disk-room') || startsWith(matrix.shard, 'prefetch') || startsWith(matrix.shard, 'projectdb') || startsWith(matrix.shard, 'runs') || matrix.shard == 'idle'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/playwright
+          key: playwright-pkg-${{ runner.os }}-${{ runner.arch }}-1.55.0
+      - name: Install Playwright package (cache miss)
+        if: (startsWith(matrix.shard, 'web') || startsWith(matrix.shard, 'commands') || startsWith(matrix.shard, 'disk-room') || startsWith(matrix.shard, 'prefetch') || startsWith(matrix.shard, 'projectdb') || startsWith(matrix.shard, 'runs') || matrix.shard == 'idle') && steps.pw-pkg.outputs.cache-hit != 'true'
+        run: npm install -s --prefix "$RUNNER_TEMP/playwright" @playwright/test@1.55.0
+      - id: pw-browsers
+        if: startsWith(matrix.shard, 'web-engines') || startsWith(matrix.shard, 'web-media')
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/playwright-browsers
+          key: playwright-browsers-${{ runner.os }}-${{ runner.arch }}-1.55.0-firefox
       # selfupdate (cl-978): the change built as a release of the line before the Latest, the cozy that updates itself. Built in
       # its own shard, so no other waits on it or fails with it; on a Rust cache of its own, saved by master's runs and restored
       # read-only elsewhere, so it builds what changed.
@@ -927,6 +949,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MODEL: ${{ contains(fromJSON(needs.affected.outputs.selection).suites, 'model') && '--model' || '' }}
           COZY_WEB_SOURCE: ${{ (startsWith(matrix.shard, 'containment') || startsWith(matrix.shard, 'web-access') || startsWith(matrix.shard, 'web-playback')) && format('{0}/.web-src', github.workspace) || '' }}
+          PLAYWRIGHT_DIR: ${{ runner.temp }}/playwright
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/playwright-browsers
         # Against its own isolated Hub, which e2e/isolated.sh seeds with what the shard reads from one. BiRefNet: a pin,
         # the change's packages, or packages master (the set's own).
         run: |
@@ -954,7 +978,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/e2e/cozy-logs" && cd ~/.cozy && find . -name '*.log' -size -20M | tar -cf - -T - | tar -xf - -C "$RUNNER_TEMP/e2e/cozy-logs" || true
           # The stand-ins' (other users' cozy on this runner, machineset.sh's stand_in): plan's resent red (44041520735) died on stand-b
-          # with nothing of stand-b's TensorD kept (cl-1128).
+          # with nothing of stand-b's engine kept (cl-1128).
           for home in /home/cozy-*; do
             sudo test -d "$home/.cozy" || continue
             mkdir -p "$RUNNER_TEMP/e2e/cozy-logs/${home##*/}"
@@ -979,18 +1003,37 @@ jobs:
         with:
           name: project-${{ matrix.shard }}-receipt
           path: ${{ runner.temp }}/e2e/containment/receipt.json
-      # Fail fast on the edge set (cl-1128): a red edge shard of an RC run ends the run's other jobs, its logs kept; rc-e2e's
-      # `since` still names what merged since green.
-      - name: An edge shard went red, so the run ends here
-        if: failure() && inputs.shards == 'changed' && contains(fromJSON(needs.affected.outputs.edge), matrix.shard)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          echo "### cli ${{ matrix.shard }} (edge) is red: the run's other jobs end" >> "$GITHUB_STEP_SUMMARY"
-          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
 
 
   # Each native runner builds or reuses cozy once for the CLI partitions.
+
+  cli:
+    name: cli ${{ matrix.shard }}
+    needs: [affected, candidate, hub, cli-edge]
+    if: ${{ !cancelled() && needs.affected.result == 'success' && needs.candidate.result == 'success' && needs.hub.result == 'success' && contains(fromJSON(needs.affected.outputs.selection).suites, 'cli') && inputs.shards != '[]' && (inputs.shards != 'changed' || ((needs.cli-edge.result == 'success' || needs.cli-edge.result == 'skipped') && needs.affected.outputs.cli_rest != '[]')) && !(inputs.publish_run != '' && inputs.select == 'cli' && inputs.shards == '["projectvault"]' && needs.affected.outputs.repo == 'cozy-creator') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # projectdb covers project.db and state.db; the older projectdb-* aliases repeat its calls.
+        # web-1, web-2, web-3, web-2d and web-2d-solo (the canvas in 2D, as with no GPU), web-engines, web-media, web-playback and web-solo are the web suite's lanes (cl-973), each its cells at once. Manual shard selections
+        # remain available.
+        # ondemand (ondemand-share its install's share of the link, ondemand-enhancers the enhancer a request's rule names), plan,
+        # prefetch, estimate, coming, lines, disk, disk-room and selfupdate guard features Paul asked for (xs-199): each on every RC run, as any cell.
+        # dev-start builds the change's cozy as a dev home does and starts it on a render walk (cl-1069: a dev build overflowed 2 MiB).
+        # answers: Status answers while the journal's commits wait for the disk (cl-1202).
+        # held-memo: a run repeated on another computer's machine is answered from its held memo (cl-1225).
+        shard: ${{ fromJSON(inputs.shards == 'changed' && needs.affected.outputs.cli_rest || inputs.shards || '["runs","executors","commands","follow","slow","stuck","web-1","web-2","web-3","web-2d","web-2d-solo","web-engines","web-media","web-playback","web-solo","projectdb","projectvault","projectvault-nofuse","projectvault-static","local-code","ondemand","ondemand-share","ondemand-enhancers","plan","queue","prefetch","estimate","coming","lines","answers","held-memo","disk","disk-room","selfupdate","typed-calls","dev-start","hold-wins","rc-moves","any-places","log-since"]') }}
+    runs-on: ubuntu-24.04
+    # Last resort (tracker design/stalls.md): a runner that hangs or dies sends no signal. The suites fail on the
+    # CLI's typed errors and exits, never on time. A web lane runs in under 10 min.
+    timeout-minutes: ${{ contains(fromJSON('["web-1","web-2","web-3","web-2d","web-engines","web-solo"]'), matrix.shard) && 20 || matrix.shard == 'web-2d-solo' && 40 || 90 }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUILD: ${{ join(fromJSON(needs.affected.outputs.selection).build, ' ') }}
+    steps: *cli-steps
+
   candidate-os:
     name: candidate ${{ matrix.runner }}
     needs: affected
@@ -1011,7 +1054,7 @@ jobs:
           ref: ${{ needs.affected.outputs.creator }}
           path: .creator
       - id: native
-        if: needs.affected.outputs.native_build == 'true' && inputs.tensord == '' && inputs.publish_run == ''
+        if: needs.affected.outputs.native_build == 'true' && inputs.engine == '' && inputs.publish_run == ''
         uses: ./.creator/e2e/candidates
         with:
           packages_ref: ${{ needs.affected.outputs.packages }}
@@ -1019,7 +1062,7 @@ jobs:
           ref: ${{ needs.affected.outputs.ref }}
           stack_ref: ${{ needs.affected.outputs.stack }}
           runtime_ref: ${{ needs.affected.outputs.runtime }}
-      - if: needs.affected.outputs.native_build == 'true' && inputs.tensord == '' && inputs.publish_run == ''
+      - if: needs.affected.outputs.native_build == 'true' && inputs.engine == '' && inputs.publish_run == ''
         env:
           SOURCE: ${{ needs.affected.outputs.repo == 'cozy-creator' && needs.affected.outputs.ref || needs.affected.outputs.stack }}
           ARTIFACT: ${{ steps.native.outputs.cozy_artifact }}
@@ -1030,7 +1073,7 @@ jobs:
             --arg artifact "$ARTIFACT" --arg version "$version" \
             '{source: $source, os: $os, arch: $arch, artifact: $artifact, version: $version}' \
             > "$RUNNER_TEMP/candidates/native-candidate.json"
-      - if: needs.affected.outputs.native_build == 'true' && inputs.tensord == '' && inputs.publish_run == ''
+      - if: needs.affected.outputs.native_build == 'true' && inputs.engine == '' && inputs.publish_run == ''
         uses: actions/upload-artifact@v4
         with:
           # Outside candidate-*: Linux suites download that set whole.
@@ -1077,7 +1120,7 @@ jobs:
           native_artifact: native-cozy-${{ matrix.runner }}
           stack_ref: ${{ needs.affected.outputs.stack }}
           runtime_ref: ${{ needs.affected.outputs.runtime }}
-          tensord: ${{ inputs.tensord }}
+          engine: ${{ inputs.engine }}
           tensorfs: ${{ inputs.tensorfs }}
           runtime: ${{ inputs.runtime }}
           release: ${{ inputs.publish_run }}
@@ -1095,9 +1138,29 @@ jobs:
         with:
           name: fixture-hub-${{ matrix.runner }}
           path: ${{ runner.temp }}/fixture-hub
+      - id: pw-pkg
+        if: startsWith(matrix.shard, 'web-')
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/playwright
+          key: playwright-pkg-${{ runner.os }}-${{ runner.arch }}-1.55.0
+      - name: Install Playwright package (cache miss)
+        if: startsWith(matrix.shard, 'web-') && steps.pw-pkg.outputs.cache-hit != 'true'
+        run: |
+          pw=$RUNNER_TEMP/playwright
+          [ "$RUNNER_OS" != Windows ] || pw=$(cygpath -m "$pw")
+          npm install -s --prefix "$pw" @playwright/test@1.55.0
+      - id: pw-browsers
+        if: runner.os == 'macOS' && startsWith(matrix.shard, 'web-')
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/playwright-browsers
+          key: playwright-browsers-${{ runner.os }}-${{ runner.arch }}-1.55.0-webkit
       - name: cli suite
         env:
           GH_TOKEN: ${{ github.token }}
+          PLAYWRIGHT_DIR: ${{ runner.temp }}/playwright
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/playwright-browsers
         run: |
           [ "$RUNNER_OS" = Windows ] || chmod +x "$RUNNER_TEMP/fixture-hub/tensorhub" "$RUNNER_TEMP/fixture-hub/minio"
           bash .creator/e2e/skew/run.sh --hub-bin "$RUNNER_TEMP/fixture-hub" --candidates "$CANDIDATES" --admin --out "$RUNNER_TEMP/e2e/hub" \
@@ -1141,7 +1204,7 @@ jobs:
           from: artifacts
           stack_ref: ${{ needs.affected.outputs.stack }}
           runtime_ref: ${{ needs.affected.outputs.runtime }}
-          tensord: ${{ inputs.tensord }}
+          engine: ${{ inputs.engine }}
           tensorfs: ${{ inputs.tensorfs }}
           runtime: ${{ inputs.runtime }}
           release: ${{ inputs.publish_run }}
@@ -1217,7 +1280,7 @@ jobs:
           ref: ${{ needs.affected.outputs.ref }}
           build: ${{ env.BUILD }}
           from: artifacts
-          tensord: ${{ inputs.tensord }}
+          engine: ${{ inputs.engine }}
           tensorfs: ${{ inputs.tensorfs }}
           runtime: ${{ inputs.runtime }}
           release: ${{ inputs.publish_run }}
@@ -1247,9 +1310,9 @@ jobs:
           retention-days: 14
 
   # The free CPU test (e2e/cpu): every package's entry points on tiny random weights, as a person runs them (cozy run --on
-  # local, real TensorD, its models mirrored on the owned Hub), outputs against stored references; each package uploaded and
+  # local, real Engine, its models mirrored on the owned Hub), outputs against stored references; each package uploaded and
   # locked through the candidate cozy. In shards of every Nth package, slowest first (run.sh --shard K/N): shard 1 holds the
-  # stand-in TensorD's packages (minimax-h3's cells alone fill its lane for ~30 min), apart from the machine's (xs-217). No
+  # stand-in Engine's packages (minimax-h3's cells alone fill its lane for ~30 min), apart from the machine's (xs-217). No
   # GPU or rental.
   cpu:
     name: cpu ${{ matrix.shard }}/${{ strategy.job-total }}
@@ -1291,7 +1354,7 @@ jobs:
           ref: ${{ needs.affected.outputs.ref }}
           build: ${{ env.BUILD }}
           from: artifacts
-          tensord: ${{ inputs.tensord }}
+          engine: ${{ inputs.engine }}
           tensorfs: ${{ inputs.tensorfs }}
           runtime: ${{ inputs.runtime }}
           release: ${{ inputs.publish_run }}
@@ -1432,7 +1495,7 @@ jobs:
           from: artifacts
           stack_ref: ${{ needs.affected.outputs.stack }}
           runtime_ref: ${{ needs.affected.outputs.runtime }}
-          tensord: ${{ inputs.tensord }}
+          engine: ${{ inputs.engine }}
           tensorfs: ${{ inputs.tensorfs }}
           runtime: ${{ inputs.runtime }}
           release: ${{ inputs.publish_run }}
@@ -1470,34 +1533,34 @@ jobs:
           retention-days: 14
 
   e2e:
-    if: always()
-    needs: [affected, candidate, candidate-os, projectvault-archive, hub, cli, cli-os, cli-release, imports, cpu, skew-candidate]
+    if: always() && (github.event_name != 'merge_group' || !startsWith(github.event.merge_group.base_ref, 'refs/heads/rc/'))
+    needs: [affected, candidate, candidate-os, projectvault-archive, hub, cli-edge, cli, cli-os, cli-release, imports, cpu, skew-candidate]
     runs-on: ubuntu-24.04
     # Last resort (tracker design/stalls.md): a runner that hangs sends no signal.
     timeout-minutes: 10
     steps:
       # Coverage (e2e/coverage.py) over every cli shard's calls: each command and flag has a test, and each PR-tier one ran.
       # A dispatch of some shards (`shards`) checks none.
-      # A taken TensorD is a release, not the CLI this checkout builds: no coverage.
-      - if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.tensord == '' && inputs.publish_run == '' && inputs.shards == ''
+      # A taken Engine is a release, not the CLI this checkout builds: no coverage.
+      - if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.engine == '' && inputs.publish_run == '' && inputs.shards == ''
         uses: actions/checkout@v5
         with:
           repository: cozy-creator/cozy-creator
           ref: ${{ needs.affected.outputs.creator }}
           path: .creator
-      - if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.tensord == '' && inputs.publish_run == '' && inputs.shards == ''
+      - if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.engine == '' && inputs.publish_run == '' && inputs.shards == ''
         uses: actions/download-artifact@v4
         with:
           pattern: e2e-cli-linux-*
           path: ${{ runner.temp }}/cli
-      - if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.tensord == '' && inputs.publish_run == '' && inputs.shards == ''
+      - if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.engine == '' && inputs.publish_run == '' && inputs.shards == ''
         uses: actions/download-artifact@v4
         with:
           pattern: candidate-cozy-*
           merge-multiple: true
           path: ${{ runner.temp }}/candidates
       - name: coverage
-        if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.tensord == '' && inputs.publish_run == '' && inputs.shards == ''
+        if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.engine == '' && inputs.publish_run == '' && inputs.shards == ''
         run: |
           chmod +x "$RUNNER_TEMP/candidates/cozy"
           python3 -I .creator/e2e/coverage.py check "$RUNNER_TEMP/candidates/cozy" .creator/e2e/coverage.toml --tiers pr \

@@ -21,8 +21,8 @@ use api::{
 
 use super::{
     Doc, Host, Project, Tool, Walk, binder, canvas, cancelled, deleted_why, stop_at_machines, find, folder, format, graph::{mention, name_key}, history::{self, Took}, keep_file, listed,
-    measure_soon, model, noun,
-    written::{Boxed, Start, Written},
+    measure_soon, model, noun, values,
+    written::{Boxed, Start, Words, Written},
 };
 use crate::api::{Api, Refusal, parse};
 
@@ -61,17 +61,19 @@ pub(super) async fn create(
     Path(id): Path<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<(StatusCode, Json<AssetMade>), Refusal> {
-    let mut asked: NewAsset = parse(&body?)?;
-    let project = api.projects.get(&api, &id)?;
-    let ready = ready_new(&api, &project.folder, &mut asked).await.map_err(Refusal)?;
-    // Its answer is kept with it, in its transaction (cl-885).
-    let folder = &project.folder;
-    let made = folder.act(|| {
-        let made = made(folder, &project.id, &asked, &ready)?;
-        super::keyed::answering(StatusCode::CREATED, &made);
-        Ok(made)
-    }).map_err(Refusal)?;
-    Ok((StatusCode::CREATED, Json(made)))
+    Box::pin(async move {
+        let mut asked: NewAsset = parse(&body?)?;
+        let project = api.projects.get(&api, &id)?;
+        let ready = ready_new(&api, &project.folder, &mut asked).await.map_err(Refusal)?;
+        // Its answer is kept with it, in its transaction (cl-885).
+        let folder = &project.folder;
+        let made = folder.act(|| {
+            let made = made(folder, &project.id, &asked, &ready)?;
+            super::keyed::answering(StatusCode::CREATED, &made);
+            Ok(made)
+        }).map_err(Refusal)?;
+        Ok((StatusCode::CREATED, Json(made)))
+    }).await
 }
 
 /// What a new box needs read before its transaction: what its tool makes and calls a box of it, its models checked.
@@ -92,7 +94,7 @@ pub(super) async fn ready_new(api: &Arc<Api>, folder: &folder::Folder, asked: &m
         format::new_name(name)?;
     }
     let no_tool = asked.tool.is_empty();
-    let declared = asked.kind.clone().or_else(|| hint.as_deref().map(format::node_media).map(str::to_owned));
+    let declared = asked.kind.clone().or(hint);
     let text_asset = no_tool && declared.as_deref().is_none_or(|kind| kind == format::TEXT);
     if text_asset && !asked.fields.contains_key(format::TEXT) {
         return Err(Error::new(Kind::Validation, "asset_says_nothing", "A box needs a tool, some text, or a kind of media.").remedy("Pick a tool, write some text, or make it an image, video or audio box."));
@@ -125,6 +127,22 @@ pub(super) async fn ready_new(api: &Arc<Api>, folder: &folder::Folder, asked: &m
 }
 
 /// The box `asked` makes, its row and what its drop pushed aside, in one transaction (or the act it's in).
+/// `fields` as `tool` declares them, checked as `cozy apply` checks them (`values::checked`), each kept as it's fixed, and what was said of
+/// them. Only a tool Calcifer declares itself, read with no package described: a package's is its release's, which `cozy apply` reads
+/// (#4042's review: one rule for the Edit's rate, shape and size on every write).
+fn declared_checked(tool: Option<&str>, fields: &mut Map<String, Value>) -> Result<Vec<String>, Error> {
+    let Some(declared) = tool.and_then(crate::toolbox::declared_here) else { return Ok(vec![]) };
+    let reads = values::reads_of(&declared.id);
+    let mut said = vec![];
+    for field in &declared.fields {
+        let Some(value) = fields.get(&field.field) else { continue };
+        let (kept, lines) = values::checked(field, value, reads).map_err(|why| Error::new(Kind::Validation, "field_invalid", why))?;
+        said.extend(lines);
+        fields.insert(field.field.clone(), kept);
+    }
+    Ok(said)
+}
+
 pub(super) fn made(folder: &folder::Folder, id: &str, asked: &NewAsset, ready: &NewReady) -> Result<AssetMade, Error> {
     let NewReady { text_asset, plain, said, wanted } = ready;
     folder.act(|| {
@@ -134,7 +152,7 @@ pub(super) fn made(folder: &folder::Folder, id: &str, asked: &NewAsset, ready: &
             if *text_asset {
                 format::refuse_tag(lock, wanted)?;
             }
-            Ok(format::free_of(|name| names.contains(&name_key(name)), lock, wanted))
+            Ok::<_, Error>(format::free_of(|name| names.contains(&name_key(name)), lock, wanted))
         })??;
         if asked.exact && free != *wanted {
             return Err(format::name_taken(&Doc::load(folder)?, wanted));
@@ -149,7 +167,9 @@ pub(super) fn made(folder: &folder::Folder, id: &str, asked: &NewAsset, ready: &
             canvas::set(folder, id, BTreeMap::from([(name.clone(), Some(card))]))?;
         }
         let kept = canvas::pushed(folder, id, asked.moves.clone(), &asked.placed)?;
-        folder.edit(|written| written.added(&name, &asked.tool, &asked.fields).map(drop))?;
+        let mut fields = asked.fields.clone();
+        declared_checked(Some(asked.tool.as_str()), &mut fields)?;
+        folder.edit(|written| written.added(&name, &asked.tool, &fields).map(drop))?;
         let etag = folder.reading_boxes(|written| written.get(&name).map(Boxed::etag))?.ok_or_else(|| own_lines(&name))?;
         Ok(AssetMade { name, etag, kept })
     })
@@ -223,58 +243,60 @@ pub(super) async fn copy(
 
 /// `GET /v1/projects/{id}/assets/{name}`: the asset and each of its versions.
 pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(String, String)>, Query(asked): Query<Asked>) -> Result<Json<AssetVersions>, Refusal> {
-    let project = api.projects.get(&api, &id)?;
-    let model = model::of(&api, &project).await.map_err(Refusal)?;
-    let (doc, lock) = (&model.doc, &model.lock);
-    let i = find(doc, &name).map_err(Refusal)?;
-    let asset = model.row(&project, i);
-    let pinned = asset.approved;
-    let recovered = authored_versions(&project, doc, lock, &model.stand, i);
-    let versions = (lock.asset(&asset.name).into_iter().flat_map(|held| &held.versions))
-        .map(|version| VersionRow {
-            number: version.number,
-            files: listed(lock, &version.files).into_iter().map(|(output, mut file)| {
-                file.metadata = version.metadata.get(&output).cloned().unwrap_or_default();
-                (output, file)
-            }).collect(),
-            made_by: version.tool.clone().or_else(|| asset.tool.clone()),
-            seed: version.seed,
-            runs: version.run.into_iter().collect(),
-            approved: Some(version.number) == pinned,
-            warnings: version.warnings.clone(),
-            pickup: version.pickup.clone(),
-            text: lock.asset(&asset.name).and_then(|held| held.text_of(version.number)).map(str::to_owned),
-            fields: version.fields.clone().or_else(|| recovered.get(&version.inputs).cloned()),
-            execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
-        })
-        .collect();
-    let discarded = lock.asset(&asset.name).into_iter().flat_map(|held| &held.discarded).map(|version| version.number).collect();
-    // What can't make the call, a package the Hub doesn't have among them, is said with no call: the asset and its versions still answer.
-    let (call, call_warnings) = match asked.call && doc.makes(i) && doc.tool(i).is_none() {
-        true => {
-            let bound = async {
-                let hub = api.machines.hubs.default_origin();
-                let on = [crate::runs::default_on(&api)];
-                // Read as a quote reads it: nothing installed, started or moved on any machine to show a call (cl-1115).
-                let package = Host::new(&api).foreseen(&hub, &doc.target(i), &project.folder.dir, &on).await?;
-                let function = package.maker()?.map(|maker| maker.function).unwrap_or_default();
-                let callable = package.callable(&function).ok_or_else(|| Error::new(Kind::NotFound, "callable_unknown", format!("{} has no function called {function}.", package.name)))?;
-                let (fields, reserved, stand, title) = (doc.inputs_of(i), package.reserved(), &model.stand, package.title());
-                // A mention of nothing is said, as a render would refuse it, and the rest of the call stands.
-                let missing = doc.missing_inputs(i, &reserved, lock);
-                let call = binder::Call { name: &asset.name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &Default::default(), pickup: None, inline: &[] };
-                let bound = binder::bind(&call)?;
-                let unused = bound.unused.iter().map(|unused| unused.line(&asset.name));
-                Ok::<_, Error>((bound.payload, missing.into_iter().chain(bound.warnings).chain(unused).collect::<Vec<String>>()))
-            };
-            match bound.await {
-                Ok((payload, said)) => (Some(serde_json::Value::Object(payload)), said),
-                Err(why) => (None, vec![why.message]),
+    Box::pin(async move {
+        let project = api.projects.get(&api, &id)?;
+        let model = model::of(&api, &project).await.map_err(Refusal)?;
+        let (doc, lock) = (&model.doc, &model.lock);
+        let i = find(doc, &name).map_err(Refusal)?;
+        let asset = model.row(&project, i);
+        let pinned = asset.approved;
+        let recovered = authored_versions(&project, doc, lock, &model.stand, i);
+        let versions = (lock.asset(&asset.name).into_iter().flat_map(|held| &held.versions))
+            .map(|version| VersionRow {
+                number: version.number,
+                files: listed(lock, &version.files).into_iter().map(|(output, mut file)| {
+                    file.metadata = version.metadata.get(&output).cloned().unwrap_or_default();
+                    (output, file)
+                }).collect(),
+                made_by: version.tool.clone().or_else(|| asset.tool.clone()),
+                seed: version.seed,
+                runs: version.run.into_iter().collect(),
+                approved: Some(version.number) == pinned,
+                warnings: version.warnings.clone(),
+                pickup: version.pickup.clone(),
+                text: lock.asset(&asset.name).and_then(|held| held.text_of(version.number)).map(str::to_owned),
+                fields: version.fields.clone().or_else(|| recovered.get(&version.inputs).cloned()),
+                execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
+            })
+            .collect();
+        let discarded = lock.asset(&asset.name).into_iter().flat_map(|held| &held.discarded).map(|version| version.number).collect();
+        // What can't make the call, a package the Hub doesn't have among them, is said with no call: the asset and its versions still answer.
+        let (call, call_warnings) = match asked.call && doc.makes(i) && doc.tool(i).is_none() {
+            true => {
+                let bound = async {
+                    let hub = api.machines.hubs.default_origin();
+                    let on = [crate::runs::default_on(&api)];
+                    // Read as a quote reads it: nothing installed, started or moved on any machine to show a call (cl-1115).
+                    let package = Host::new(&api).foreseen(&hub, &doc.target(i), &project.folder.dir, &on).await?;
+                    let function = package.maker()?.map(|maker| maker.function).unwrap_or_default();
+                    let callable = package.callable(&function).ok_or_else(|| Error::new(Kind::NotFound, "callable_unknown", format!("{} has no function called {function}.", package.name)))?;
+                    let (fields, reserved, stand, title) = (doc.inputs_of(i), package.reserved(), &model.stand, package.title());
+                    // A mention of nothing is said, as a render would refuse it, and the rest of the call stands.
+                    let missing = doc.missing_inputs(i, &reserved, lock);
+                    let call = binder::Call { name: &asset.name, tool: &doc.target(i), package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &Default::default(), pickup: None, inline: &[] };
+                    let bound = binder::bind(&call)?;
+                    let unused = bound.unused.iter().map(|unused| unused.line(&asset.name));
+                    Ok::<_, Error>((bound.payload, missing.into_iter().chain(bound.warnings).chain(unused).collect::<Vec<String>>()))
+                };
+                match bound.await {
+                    Ok((payload, said)) => (Some(serde_json::Value::Object(payload)), said),
+                    Err(why) => (None, vec![why.into_message()]),
+                }
             }
-        }
-        false => (None, vec![]),
-    };
-    Ok(Json(AssetVersions { asset, versions, heads: model.heads(), discarded, call, call_warnings }))
+            false => (None, vec![]),
+        };
+        Ok(Json(AssetVersions { asset, versions, heads: model.heads(), discarded, call, call_warnings }))
+    }).await
 }
 
 /// How many boxes one read may name: a page reads more than this whole.
@@ -309,34 +331,36 @@ pub(super) async fn patch(
     Path((id, name)): Path<(String, String)>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<AssetPatched>, Refusal> {
-    let asked: AssetPatch = parse(&body?)?;
-    let project = api.projects.get(&api, &id)?;
-    let folder = &project.folder;
-    let ready = ready_patch(&api, folder, &name, &asked).await.map_err(Refusal)?;
-    // What each field written came to, whole, and the heads it's at: what the page types on next.
-    let typed = asked.typed.iter().flat_map(|typed| typed.fields.keys().map(|path| path.split('.').next().unwrap_or(path)));
-    let fields: BTreeSet<&str> = asked.fields.keys().map(String::as_str).chain(typed).collect();
-    let came = |written: &Written| -> BTreeMap<String, Value> {
-        let held = written.get(&name);
-        fields.iter().map(|field| ((*field).to_owned(), held.and_then(|held| held.get(field)).cloned().unwrap_or(Value::Null))).collect()
-    };
-    // Its answer is kept with it, in its transaction, at the heads it commits (cl-885).
-    let mut patched = folder.act(|| {
-        let mut patched = patched(folder, &name, &asked, &ready)?;
-        match fields.is_empty() {
-            true => super::keyed::answering(StatusCode::OK, &patched),
-            false => {
-                patched.fields = folder.reading_boxes(came)?;
-                let said = patched.clone();
-                super::keyed::answering_at(StatusCode::OK, move |_, heads| AssetPatched { heads: heads.to_vec(), ..said.clone() });
+    Box::pin(async move {
+        let asked: AssetPatch = parse(&body?)?;
+        let project = api.projects.get(&api, &id)?;
+        let folder = &project.folder;
+        let ready = ready_patch(&api, folder, &name, &asked).await.map_err(Refusal)?;
+        // What each field written came to, whole, and the heads it's at: what the page types on next.
+        let typed = asked.typed.iter().flat_map(|typed| typed.fields.keys().map(|path| path.split('.').next().unwrap_or(path)));
+        let fields: BTreeSet<&str> = asked.fields.keys().map(String::as_str).chain(typed).collect();
+        let came = |written: &Written| -> BTreeMap<String, Value> {
+            let held = written.get(&name);
+            fields.iter().map(|field| ((*field).to_owned(), held.and_then(|held| held.get(field)).cloned().unwrap_or(Value::Null))).collect()
+        };
+        // Its answer is kept with it, in its transaction, at the heads it commits (cl-885).
+        let mut patched = folder.act(|| {
+            let mut patched = patched(folder, &name, &asked, &ready)?;
+            match fields.is_empty() {
+                true => super::keyed::answering(StatusCode::OK, &patched),
+                false => {
+                    patched.fields = folder.reading_boxes(came)?;
+                    let said = patched.clone();
+                    super::keyed::answering_at(StatusCode::OK, move |_, heads| AssetPatched { heads: heads.to_vec(), ..said.clone() });
+                }
             }
+            Ok(patched)
+        }).map_err(Refusal)?;
+        if !fields.is_empty() {
+            (patched.fields, patched.heads) = folder.reading_document(|written, heads| (came(written), heads)).map_err(Refusal)?;
         }
-        Ok(patched)
-    }).map_err(Refusal)?;
-    if !fields.is_empty() {
-        (patched.fields, patched.heads) = folder.reading_document(|written, heads| (came(written), heads)).map_err(Refusal)?;
-    }
-    Ok(Json(patched))
+        Ok(Json(patched))
+    }).await
 }
 
 /// What a write of `asked` to box `name` needs read before its transaction: its models checked, what a new tool makes, and where it starts.
@@ -344,6 +368,7 @@ pub(super) struct PatchReady {
     validated_tool: Option<String>,
     incoming: Option<String>,
     start: Option<Start>,
+    words: Words,
 }
 
 /// `asked` of box `name` read as `patch` reads it.
@@ -380,7 +405,18 @@ pub(super) async fn ready_patch(api: &Arc<Api>, folder: &folder::Folder, name: &
         (Some(tool), Some(Some((_, kind)))) if !tool.is_empty() => crate::toolbox::fields_of(api, tool, &folder.dir).await.and_then(|fields| start_of(&fields, kind, false)),
         _ => None,
     };
-    Ok(PatchReady { validated_tool, incoming, start })
+    // Where its words are now and where they go: each tool's main text (`tool::main_text`), as the page carries them.
+    let words = match asked.tool.as_deref() {
+        Some(tool) => {
+            let held = folder.written()?.get(name).and_then(|held| held.get("tool").and_then(Value::as_str).map(str::to_owned)).filter(|held| !held.is_empty());
+            let main = |fields: Option<Vec<tool::ToolField>>| fields.and_then(|fields| tool::main_text(&fields).map(|field| field.field.clone()));
+            let from = match held { Some(held) => main(crate::toolbox::fields_of(api, &held, &folder.dir).await), None => None };
+            let to = match tool.is_empty() { true => None, false => main(crate::toolbox::fields_of(api, tool, &folder.dir).await) };
+            Words { from, to }
+        }
+        None => Words::default(),
+    };
+    Ok(PatchReady { validated_tool, incoming, start, words })
 }
 
 /// Where a box of a tool with `fields` starts from a box of `kind` (`tool::reads_kind`).
@@ -423,7 +459,7 @@ async fn read_from(api: &Arc<Api>, folder: &folder::Folder, asked: &mut NewAsset
 
 /// `asked` written to box `name` in one transaction (or the act it's in).
 pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, ready: &PatchReady) -> Result<AssetPatched, Error> {
-    let PatchReady { validated_tool, incoming, start } = ready;
+    let PatchReady { validated_tool, incoming, start, words } = ready;
     let name = name.to_owned();
     folder.act(|| {
         let holds = match &asked.tool {
@@ -482,7 +518,7 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             // a model preserves the current container, including when its output is not cached yet.
             let next = format::node_kind(asked.fields.get(format::NODE_KIND))?.unwrap_or(&current);
             let plain = format::plain_tool(tool, folder);
-            if let Some(makes) = incoming.as_deref().filter(|kind| *kind != format::node_media(next)) {
+            if let Some(makes) = incoming.as_deref().filter(|kind| *kind != next) {
                 let mut refused = Error::new(Kind::Validation, "asset_tool_kind", format!("This {next} box can't use a model that makes {makes}."))
                     .remedy(format!("Choose a model that makes {next}, or put {tool} on a new {makes} box that mentions <{name}>."));
                 refused.metadata = Some(serde_json::json!({ "makes": makes, "node": next }));
@@ -493,12 +529,18 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
                 let clips: Vec<Value> = holds.filter(|number| *number > 0).map(|number| json!(format!("<self.{number}>"))).into_iter().collect();
                 fields.insert("tracks".to_owned(), json!([{"clips": clips}]));
             }
-            written.with_tool(&name, tool, *holds, start.clone(), &mut fields)?;
+            written.with_tool(&name, tool, *holds, start.clone(), words, &mut fields)?;
         } else if written.get(&name).and_then(|held| held.get("tool")).and_then(Value::as_str).is_some_and(|target| format::plain_tool(target, folder) == tool::EDIT) {
             fields.insert(format::NODE_KIND.to_owned(), Value::String("video".to_owned()));
         }
+        let tool_now = match &asked.tool {
+            Some(tool) => Some(tool.clone()),
+            None => written.get(&name).and_then(|held| held.get("tool")).and_then(Value::as_str).map(str::to_owned),
+        };
+        let said = declared_checked(tool_now.as_deref(), &mut fields)?;
         let mut edited = written.clone();
-        let warnings = edited.set(&name, &fields)?;
+        let mut warnings = edited.set(&name, &fields)?;
+        warnings.extend(said);
         folder.edit(|now| {
             *now = edited;
             Ok(())
@@ -655,25 +697,27 @@ pub(super) async fn discard(State(api): State<Arc<Api>>, Path((id, name, number)
 /// `POST /v1/projects/{id}/assets/{name}/versions`: a picture joins it as its next version, so versions of one thing live on one box. The file it held before that
 /// is a version first, and what's approved stays. The same file again is the version it is.
 pub(super) async fn join(State(api): State<Arc<Api>>, Path((id, name)): Path<(String, String)>, body: Result<Bytes, BytesRejection>) -> Result<Json<VersionMoved>, Refusal> {
-    let asked: NewVersion = parse(&body?)?;
-    let project = api.projects.get(&api, &id)?;
-    let folder = &project.folder;
-    let doc = Doc::load(folder).map_err(Refusal)?;
-    let i = find(&doc, &name).map_err(Refusal)?;
-    let asset = &doc.assets[i];
-    let name = asset.name.clone();
-    let kept = keep_file(folder, &asked.source).await?;
-    // Its answer is kept with it, in its transaction (cl-885), as `moving` says it.
-    let (number, already) = folder.act(|| {
-        let (number, already) = joined(folder, &doc, i, &kept)?;
-        folder.keep_shapes([&kept])?;
-        let noun = noun(&doc, &folder.lock()?, i);
-        super::keyed::answering(StatusCode::OK, &VersionMoved { already, ..moving(folder, &name, number, noun, false)? });
-        Ok((number, already))
-    }).map_err(Refusal)?;
-    measure_soon(&api, &project);
-    let noun = noun(&doc, &folder.lock().map_err(Refusal)?, i);
-    moved(&api, &project, name, number, noun, false).await.map(|Json(answer)| Json(VersionMoved { already, ..answer }))
+    Box::pin(async move {
+        let asked: NewVersion = parse(&body?)?;
+        let project = api.projects.get(&api, &id)?;
+        let folder = &project.folder;
+        let doc = Doc::load(folder).map_err(Refusal)?;
+        let i = find(&doc, &name).map_err(Refusal)?;
+        let asset = &doc.assets[i];
+        let name = asset.name.clone();
+        let kept = keep_file(folder, &asked.source).await?;
+        // Its answer is kept with it, in its transaction (cl-885), as `moving` says it.
+        let (number, already) = folder.act(|| {
+            let (number, already) = joined(folder, &doc, i, &kept)?;
+            folder.keep_shapes([&kept])?;
+            let noun = noun(&doc, &folder.lock()?, i);
+            super::keyed::answering(StatusCode::OK, &VersionMoved { already, ..moving(folder, &name, number, noun, false)? });
+            Ok((number, already))
+        }).map_err(Refusal)?;
+        measure_soon(&api, &project);
+        let noun = noun(&doc, &folder.lock().map_err(Refusal)?, i);
+        moved(&api, &project, name, number, noun, false).await.map(|Json(answer)| Json(VersionMoved { already, ..answer }))
+    }).await
 }
 
 /// `kept` the next version of asset `i` of `doc`, in one transaction (or the act it's in): its number, and whether a version held it already.

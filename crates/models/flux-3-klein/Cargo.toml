@@ -1,0 +1,31 @@
+[package]
+name = "flux-3-klein"
+description = "FLUX.3 Image Klein DiT topology (359/357-tensor Flux3Transformer2DModel, 43 uniform parallel blocks, FP32 Q/K RMSNorm + 4D interleaved RoPE, condition caching, flow_map, shared AutoencoderKLFlux2) on strassen v1"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "flux_3_klein"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar execution.
+cuda = ["strassen/cuda", "strassen-components/cuda", "flux-2/cuda", "sdxl/cuda"]
+
+[dependencies]
+flux-2 = { path = "../flux-2" }
+sdxl = { path = "../sdxl" }
+serde.workspace = true
+serde_json.workspace = true
+strassen = { path = "../../strassen" }
+strassen-components.workspace = true
+strassen-media.workspace = true
+tensorfs = { workspace = true, default-features = false }
+thiserror.workspace = true
+
+[lints]
+workspace = true

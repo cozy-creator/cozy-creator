@@ -1,9 +1,9 @@
 # lane-floor (cl-1076, se-143): each model resolves to the lane it must on a card that runs it, however little of the card
 # is free. Paul, 11-06 (xs-154 Q1): at the default 8-bit floor "the 8-bit lane always serves; memory never lowers it". Paul,
 # 11-16, on an RTX 5090 that held H3's nvfp4 lane: "we should be downloading the fp8 paths"; and (se-143) "make sure all
-# models are int8 convrot lanes by default. All of them, including text encoders, and prompt enhancers and such." TensorD
+# models are int8 convrot lanes by default. All of them, including text encoders, and prompt enhancers and such." Engine
 # asked the Hub with the card's free bytes, so a slot whose 8-bit lane outgrew them was served 4-bit. One card with FP4
-# tensor cores, the session's cozy as its TensorD: each probe's `target` runs until its `model`'s header lands, the lane is
+# tensor cores, the session's cozy as its engine: each probe's `target` runs until its `model`'s header lands, the lane is
 # read from `machine show`, and the run is canceled. Red before a fix (nvfp4), green after.
 # params:
 #   probes   [{"target", "model", "want", "args" ([`cozy run` inputs and flags]; `{ref}` is release-gate/ref), "tree" (a
@@ -35,7 +35,7 @@ rent
 jq -e '.status.gpus | length == 1 and (.[0].family | ltrimstr("sm") | tonumber) >= 100' "$OUT/show.json" > /dev/null ||
   fail "not one card with FP4 tensor cores: $(jq -c '[.status.gpus[] | {name, family}]' "$OUT/show.json")"
 CARD=$(jq -r '.status.gpus[0] | "\(.name) (\(.family), \(.memory_bytes / 1e9 | floor) GB)"' "$OUT/show.json")
-step update machine update "$NAME" --tensord "$(command -v cozy)" -y || fail "update"
+step update machine update "$NAME" --engine "$(command -v cozy)" -y || fail "update"
 [ -z "$RUNTIME" ] || step runtime machine update "$NAME" --runtime "$RUNTIME" -y || fail "the pod's Runtime"
 
 # probe <i>: the probe's target run until its model's header lands; prints the lane it resolved to.

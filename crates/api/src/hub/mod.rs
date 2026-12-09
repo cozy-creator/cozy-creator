@@ -24,6 +24,7 @@ pub fn http(ca_der: Option<&[u8]>) -> Result<reqwest::Client, String> {
     builder
         .user_agent(concat!("cozy/", env!("COZY_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(tensorfs::fetch::checked_dns())
         .read_timeout(tensorfs::fetch::STALL)
         .build()
         .map_err(|e| format!("the Hub's TLS: {e}"))
@@ -103,12 +104,11 @@ impl Error {
                 retry_after_s,
                 metadata,
             } => (
-                Refusal {
-                    retry_after_s,
-                    metadata,
-                    status: (status == 429).then_some(status),
-                    ..Refusal::new(Kind::of_http(status), code.clone(), message).cause(code)
-                },
+                Refusal::new(Kind::of_http(status), code.clone(), message)
+                    .cause(code)
+                    .with_retry_after_s(retry_after_s)
+                    .with_metadata(metadata)
+                    .with_status((status == 429).then_some(status)),
                 remedy,
             ),
             Self::Call(message) => {
@@ -134,6 +134,15 @@ impl Error {
     /// A call that got no answer, in a person's words: where it went and the innermost cause
     /// (`dns error: …`, `Connection refused`), not reqwest's "error sending request for url (…)".
     pub(crate) fn unanswered(error: &reqwest::Error) -> Self {
+        let mut walk: Option<&(dyn std::error::Error + 'static)> = Some(error);
+        while let Some(source) = walk {
+            if let Some(refusal) = source.downcast_ref::<tensorfs::err::Refusal>()
+                && refusal.code == tensorfs::err::Code::SOURCE_NOT_ALLOWED
+            {
+                return Self::Answer(refusal.detail.clone());
+            }
+            walk = source.source();
+        }
         let mut cause: &dyn std::error::Error = error;
         while let Some(next) = cause.source() {
             cause = next;

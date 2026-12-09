@@ -100,7 +100,7 @@ async fn prove(
     let Some(id) = sent.id.clone() else {
         let wait = sent.retry_after_s.unwrap_or_default();
         let said = format!("the Hub sends {} no code for another {wait} s", sent.email);
-        return Err(Error { retry_after_s: sent.retry_after_s, ..Error::unavailable("rate_limited", said).remedy("ask again then") });
+        return Err(Error::unavailable("rate_limited", said).remedy("ask again then").with_retry_after_s(sent.retry_after_s));
     };
     let said = match sent.retry_after_s {
         Some(wait) => format!("A code already went to {}: use it, or ask again in {wait} s. Code: ", sent.email),

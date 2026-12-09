@@ -1,0 +1,1504 @@
+//! Execution context, deterministic 256B-aligned bump scratch arena, lexical `Scope`, and
+//! O(chunk) VRAM streaming combinator (`strassen::ctx`).
+//!
+//! Eliminates manual `XxxScratch` structs and raw byte-offset math while guaranteeing
+//! bit-identical bump offsets across `begin_step()` replays (100% CUDA Graph safe).
+
+#![forbid(unsafe_code)]
+
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+use crate::kernels::SmArch;
+use crate::v1::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
+use crate::v1::engine::{
+    Engine, ProcessGroup, VmmTelemetry, decode_bytes_to_f32, encode_f32_to_bytes,
+};
+use crate::v1::graph::{ActiveCaptureState, EagerThunk, GraphSegment};
+use crate::v1::tensor::{DType, IntoShape, PersistentHandle, Tensor};
+use crate::{Error, Result};
+
+/// Alignment of every bump allocation inside [`ScratchArena`] (matches CUDA TMA / vectorized
+/// load alignment and `varena` part alignment).
+pub const SCRATCH_ALIGN: usize = 256;
+
+/// Default VRAM budget assumption (6 GiB consumer GPU floor) when none is explicitly configured.
+pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+
+/// Default initial scratch slab capacity (64 MiB logical reservation).
+pub const DEFAULT_SCRATCH_CAPACITY_BYTES: usize = 64 * 1024 * 1024;
+
+static NEXT_ARENA_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Checked round-up of `bytes` to the next multiple of [`SCRATCH_ALIGN`] (256 bytes).
+/// Returns `None` if rounding would overflow `usize`.
+#[inline]
+pub const fn checked_align_up_256(bytes: usize) -> Option<usize> {
+    let mask = SCRATCH_ALIGN - 1;
+    match bytes.checked_add(mask) {
+        Some(v) => Some(v & !mask),
+        None => None,
+    }
+}
+
+/// Round `bytes` up to the next multiple of [`SCRATCH_ALIGN`] (256 bytes), saturating to
+/// the largest 256-byte-aligned `usize` on overflow.
+#[inline]
+pub const fn align_up_256(bytes: usize) -> usize {
+    match checked_align_up_256(bytes) {
+        Some(v) => v,
+        None => usize::MAX & !(SCRATCH_ALIGN - 1),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScopeFrame {
+    epoch: u64,
+    mark_bytes: usize,
+}
+
+#[derive(Debug)]
+struct ScratchState {
+    capacity_bytes: usize,
+    cursor: usize,
+    high_water_bytes: usize,
+    frozen: bool,
+    step_index: u64,
+    next_epoch: u64,
+    alloc_count: u64,
+    scope_entries: u64,
+    frames: Vec<ScopeFrame>,
+}
+
+/// Shared live-epoch tracker referenced by scratch-backed [`Tensor`] handles to detect
+/// escaped scratch tensors after their owning [`Scope`] or step rewinds.
+#[derive(Debug)]
+pub(crate) struct ScratchEpochTracker {
+    arena_id: u64,
+    state: Mutex<ScratchState>,
+}
+
+impl ScratchEpochTracker {
+    pub(crate) fn is_epoch_live(&self, epoch: u64) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.frames.iter().any(|f| f.epoch == epoch)
+    }
+}
+
+/// Allocation receipt returned by [`ScratchArena::alloc_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScratchAllocation {
+    pub arena_id: u64,
+    pub byte_offset: usize,
+    pub byte_len: usize,
+    pub aligned_bytes: usize,
+    pub epoch: u64,
+}
+
+/// Deterministic 256-byte-aligned bump allocator with high-water tracking and lexical rewind.
+///
+/// Produces bit-identical offsets across `begin_step()` replays so captured CUDA graphs
+/// reuse stable virtual addresses without per-model scratch structs.
+#[derive(Debug, Clone)]
+pub struct ScratchArena {
+    inner: Arc<ScratchEpochTracker>,
+}
+
+impl ScratchArena {
+    /// Create a new scratch arena with `initial_capacity_bytes` (rounded up to 256B).
+    pub fn new(initial_capacity_bytes: usize) -> Self {
+        let arena_id = NEXT_ARENA_ID.fetch_add(1, Ordering::Relaxed);
+        let cap = align_up_256(initial_capacity_bytes);
+        let state = ScratchState {
+            capacity_bytes: cap,
+            cursor: 0,
+            high_water_bytes: 0,
+            frozen: false,
+            step_index: 0,
+            next_epoch: 2,
+            alloc_count: 0,
+            scope_entries: 0,
+            frames: vec![ScopeFrame {
+                epoch: 1,
+                mark_bytes: 0,
+            }],
+        };
+        Self {
+            inner: Arc::new(ScratchEpochTracker {
+                arena_id,
+                state: Mutex::new(state),
+            }),
+        }
+    }
+
+    /// Unique identifier of this arena instance.
+    #[inline]
+    pub fn arena_id(&self) -> u64 {
+        self.inner.arena_id
+    }
+
+    /// Reset the bump cursor to `0` for the next denoising step, invalidating all scratch
+    /// epochs from the previous step while preserving capacity and high-water statistics.
+    pub fn begin_step(&self) -> u64 {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.step_index += 1;
+        st.cursor = 0;
+        let root_epoch = st.next_epoch;
+        st.next_epoch += 1;
+        st.frames.clear();
+        st.frames.push(ScopeFrame {
+            epoch: root_epoch,
+            mark_bytes: 0,
+        });
+        st.step_index
+    }
+
+    /// Bump-allocate `byte_len` bytes aligned to [`SCRATCH_ALIGN`].
+    ///
+    /// During warmup (unfrozen), the arena grows once if capacity is exceeded; while frozen
+    /// (CUDA graph capture), overflow fails loudly so base addresses never move mid-capture.
+    pub fn alloc_bytes(&self, byte_len: usize) -> Result<ScratchAllocation> {
+        self.alloc_bytes_with_grow(byte_len, |_, _, _| Ok(()))
+    }
+
+    /// Atomic bump-allocation that invokes `ensure_backing(arena_id, live_prefix_bytes, new_cap)`
+    /// BEFORE committing any mutation to `capacity_bytes`, `cursor`, `high_water_bytes`, or
+    /// `alloc_count`, guaranteeing zero arena/backing state desync if backing allocation fails.
+    pub(crate) fn alloc_bytes_with_grow(
+        &self,
+        byte_len: usize,
+        ensure_backing: impl FnOnce(u64, usize, usize) -> Result<()>,
+    ) -> Result<ScratchAllocation> {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let aligned = if byte_len == 0 {
+            0
+        } else {
+            checked_align_up_256(byte_len).ok_or_else(|| {
+                Error::Schedule(format!(
+                    "scratch allocation size {byte_len} B overflows 256B alignment"
+                ))
+            })?
+        };
+        let offset = st.cursor;
+        let end = offset
+            .checked_add(aligned)
+            .ok_or_else(|| Error::Schedule("scratch arena byte offset overflow".into()))?;
+        let new_capacity = if end > st.capacity_bytes {
+            if st.frozen {
+                return Err(Error::Schedule(format!(
+                    "scratch arena {} overflow while frozen/capturing: requested end {end} B > capacity {} B",
+                    self.inner.arena_id, st.capacity_bytes
+                )));
+            }
+            let grown = end
+                .checked_next_power_of_two()
+                .and_then(checked_align_up_256)
+                .unwrap_or(end);
+            ensure_backing(self.inner.arena_id, offset, grown)?;
+            grown
+        } else {
+            st.capacity_bytes
+        };
+        st.capacity_bytes = new_capacity;
+        st.cursor = end;
+        if end > st.high_water_bytes {
+            st.high_water_bytes = end;
+        }
+        st.alloc_count += 1;
+        let epoch = st.frames.last().map_or(0, |f| f.epoch);
+        Ok(ScratchAllocation {
+            arena_id: self.inner.arena_id,
+            byte_offset: offset,
+            byte_len,
+            aligned_bytes: aligned,
+            epoch,
+        })
+    }
+
+    /// Enter a lexical scratch scope; when the returned [`Scope`] drops (including on early
+    /// error return), the bump cursor rewinds cleanly and the child epoch is invalidated.
+    pub fn enter_scope(&self) -> Scope {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = st.next_epoch;
+        st.next_epoch += 1;
+        let mark_bytes = st.cursor;
+        st.scope_entries += 1;
+        st.frames.push(ScopeFrame { epoch, mark_bytes });
+        Scope {
+            inner: Arc::clone(&self.inner),
+            epoch,
+            mark_bytes,
+        }
+    }
+
+    /// Freeze slab capacity prior to CUDA Graph capture (forbids growth).
+    pub fn freeze(&self) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.frozen = true;
+    }
+
+    /// Unfreeze slab capacity after CUDA Graph capture finishes.
+    pub fn unfreeze(&self) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.frozen = false;
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.frozen
+    }
+
+    pub fn cursor(&self) -> usize {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.cursor
+    }
+
+    pub fn high_water_bytes(&self) -> usize {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.high_water_bytes
+    }
+
+    pub fn reset_high_water(&self) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.high_water_bytes = st.cursor;
+    }
+
+    pub fn capacity_bytes(&self) -> usize {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.capacity_bytes
+    }
+
+    pub fn alloc_count(&self) -> u64 {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.alloc_count
+    }
+
+    pub fn scope_entries(&self) -> u64 {
+        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.scope_entries
+    }
+
+    pub fn is_epoch_live(&self, epoch: u64) -> bool {
+        self.inner.is_epoch_live(epoch)
+    }
+
+    /// Rewind the bump cursor back to `mark_bytes` without popping the active frame
+    /// (internal rollback helper used by [`StepCtx::scoped_out`] on error/panic).
+    pub(crate) fn rewind_cursor(&self, mark_bytes: usize) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if mark_bytes <= st.cursor {
+            st.cursor = mark_bytes;
+        }
+    }
+
+    /// Temporarily advance the bump cursor to `target_bytes` during segmented `StepGraph`
+    /// eager-thunk replay so eager allocations never overwrite live pre-break scratch tensors.
+    pub(crate) fn advance_cursor_for_replay(&self, target_bytes: usize) -> Result<()> {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if target_bytes > st.capacity_bytes {
+            return Err(Error::Schedule(format!(
+                "StepGraph replay eager-segment cursor {target_bytes} B exceeds scratch capacity {} B",
+                st.capacity_bytes
+            )));
+        }
+        if target_bytes > st.cursor {
+            st.cursor = target_bytes;
+            if target_bytes > st.high_water_bytes {
+                st.high_water_bytes = target_bytes;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn tracker(&self) -> Arc<ScratchEpochTracker> {
+        Arc::clone(&self.inner)
+    }
+}
+
+/// RAII lexical scratch scope guard. Rewinds the [`ScratchArena`] bump cursor and invalidates
+/// the child epoch on [`Drop`].
+#[derive(Debug)]
+pub struct Scope {
+    inner: Arc<ScratchEpochTracker>,
+    epoch: u64,
+    mark_bytes: usize,
+}
+
+impl Scope {
+    /// Epoch identifier of allocations made inside this scope.
+    #[inline]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Saved bump cursor offset that will be restored when this scope exits.
+    #[inline]
+    pub fn mark_bytes(&self) -> usize {
+        self.mark_bytes
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = st.frames.iter().rposition(|f| f.epoch == self.epoch) {
+            let mark = st.frames[pos].mark_bytes;
+            st.frames.truncate(pos);
+            st.cursor = mark;
+        }
+    }
+}
+
+/// One lightweight `memory_viz`-style arena/VMM timeline event recorded when
+/// [`StepCtx::with_timeline`] is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryTimelineEvent {
+    pub seq: u64,
+    pub step: u64,
+    pub kind: String,
+    pub cursor_bytes: usize,
+    pub high_water_bytes: usize,
+    pub vmm_resident_bytes: u64,
+    pub vmm_evictions: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Structured execution & memory telemetry collected across a [`StepCtx`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct StepTelemetry {
+    pub step_index: u64,
+    pub scratch_high_water_bytes: usize,
+    pub scratch_capacity_bytes: usize,
+    pub scratch_allocations: u64,
+    pub scope_entries: u64,
+    pub chunk_iterations: u64,
+    pub blocks_executed: u64,
+    pub graph_captures: u64,
+    pub graph_replays: u64,
+    pub host_transfers: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmm: Option<VmmTelemetry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timeline: Vec<MemoryTimelineEvent>,
+}
+
+impl StepTelemetry {
+    /// Export this telemetry snapshot (including scratch high-water, VMM residency/evictions, and
+    /// any recorded `memory_viz`-style timeline events) as pretty-printed JSON.
+    pub fn to_timeline_json(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+}
+
+/// Unified per-step execution context carrying execution [`Engine`], scratch arena, multi-GPU
+/// Ulysses [`ProcessGroup`], policies, LoRAs, cancellation, CUDA graph capture guards, and telemetry.
+#[derive(Debug)]
+pub struct StepCtx {
+    engine: Arc<Engine>,
+    dist: Option<Arc<ProcessGroup>>,
+    scratch: ScratchArena,
+    quant_policy: QuantPolicy,
+    attn_policy: AttentionPolicy,
+    loras: Arc<LoraSet>,
+    cancel: Arc<AtomicBool>,
+    capturing: Arc<AtomicBool>,
+    no_graph_depth: Arc<AtomicUsize>,
+    active_capture: Arc<Mutex<Option<ActiveCaptureState>>>,
+    timeline_enabled: Arc<AtomicBool>,
+    vram_budget_bytes: u64,
+    next_persistent_id: AtomicU64,
+    telemetry: Mutex<StepTelemetry>,
+}
+
+impl Default for StepCtx {
+    fn default() -> Self {
+        Self::new(DEFAULT_SCRATCH_CAPACITY_BYTES)
+    }
+}
+
+impl Drop for StepCtx {
+    fn drop(&mut self) {
+        self.engine.release_scratch_arena(self.scratch.arena_id());
+    }
+}
+
+impl StepCtx {
+    /// Construct a new CPU-backed `StepCtx` with `scratch_capacity_bytes` initial bump reservation.
+    pub fn new(scratch_capacity_bytes: usize) -> Self {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let scratch = ScratchArena::new(scratch_capacity_bytes);
+        let cap = scratch.capacity_bytes();
+        let _ = engine.ensure_scratch_capacity(scratch.arena_id(), 0, cap);
+        Self {
+            engine,
+            dist: None,
+            scratch,
+            quant_policy: QuantPolicy::auto(),
+            attn_policy: AttentionPolicy::auto(),
+            loras: LoraSet::empty_arc(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            capturing: Arc::new(AtomicBool::new(false)),
+            no_graph_depth: Arc::new(AtomicUsize::new(0)),
+            active_capture: Arc::new(Mutex::new(None)),
+            timeline_enabled: Arc::new(AtomicBool::new(false)),
+            vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
+            next_persistent_id: AtomicU64::new(1),
+            telemetry: Mutex::new(StepTelemetry {
+                scratch_capacity_bytes: cap,
+                ..StepTelemetry::default()
+            }),
+        }
+    }
+
+    /// Construct a `StepCtx` bound to a live CUDA or CPU [`Engine`] with an initial scratch slab.
+    pub fn with_engine(engine: Arc<Engine>, scratch_capacity_bytes: usize) -> Result<Self> {
+        let scratch = ScratchArena::new(scratch_capacity_bytes);
+        let cap = scratch.capacity_bytes();
+        engine.ensure_scratch_capacity(scratch.arena_id(), 0, cap)?;
+        let vram_budget_bytes = engine.vram_budget_bytes();
+        Ok(Self {
+            engine,
+            dist: None,
+            scratch,
+            quant_policy: QuantPolicy::auto(),
+            attn_policy: AttentionPolicy::auto(),
+            loras: LoraSet::empty_arc(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            capturing: Arc::new(AtomicBool::new(false)),
+            no_graph_depth: Arc::new(AtomicUsize::new(0)),
+            active_capture: Arc::new(Mutex::new(None)),
+            timeline_enabled: Arc::new(AtomicBool::new(false)),
+            vram_budget_bytes,
+            next_persistent_id: AtomicU64::new(1),
+            telemetry: Mutex::new(StepTelemetry {
+                scratch_capacity_bytes: cap,
+                ..StepTelemetry::default()
+            }),
+        })
+    }
+
+    /// Attach a multi-GPU Ulysses [`ProcessGroup`] (1×–8× sequence parallelism).
+    pub fn with_dist(mut self, dist: Arc<ProcessGroup>) -> Self {
+        self.dist = Some(dist);
+        self
+    }
+
+    pub fn with_quant_policy(mut self, policy: QuantPolicy) -> Self {
+        self.quant_policy = policy;
+        self
+    }
+
+    pub fn with_attn_policy(mut self, policy: AttentionPolicy) -> Self {
+        self.attn_policy = policy;
+        self
+    }
+
+    pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
+        self.loras = loras;
+        self
+    }
+
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    pub fn with_vram_budget_bytes(mut self, vram_budget_bytes: u64) -> Self {
+        self.vram_budget_bytes = vram_budget_bytes;
+        self
+    }
+
+    /// Enable lightweight `memory_viz`-style arena scope & VMM pin/eviction timeline recording
+    /// on this [`StepCtx`] (disabled by default for zero overhead).
+    pub fn with_timeline(self, enabled: bool) -> Self {
+        self.timeline_enabled.store(enabled, Ordering::Release);
+        self
+    }
+
+    /// Toggle lightweight timeline recording at runtime.
+    pub fn set_timeline_enabled(&self, enabled: bool) {
+        self.timeline_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Record one timeline event if timeline tracing is enabled on this context.
+    pub fn record_timeline_event(&self, kind: &str, label: Option<&str>) {
+        if !self.timeline_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let vmm = self.engine.vmm_telemetry();
+        let cursor_bytes = self.scratch.cursor();
+        let high_water_bytes = self.scratch.high_water_bytes();
+        let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = t.timeline.len() as u64;
+        let step = t.step_index;
+        t.timeline.push(MemoryTimelineEvent {
+            seq,
+            step,
+            kind: kind.to_owned(),
+            cursor_bytes,
+            high_water_bytes,
+            vmm_resident_bytes: vmm.map_or(0, |v| v.resident_bytes),
+            vmm_evictions: vmm.map_or(0, |v| v.evictions),
+            label: label.map(str::to_owned),
+        });
+    }
+
+    /// Export current [`StepTelemetry`] + recorded timeline events as pretty-printed JSON.
+    pub fn export_timeline_json(&self) -> Result<String> {
+        self.telemetry().to_timeline_json()
+    }
+
+    /// Reset scratch bump cursor to `0` for a fresh denoising step.
+    pub fn begin_step(&self) -> u64 {
+        let step = self.scratch.begin_step();
+        {
+            let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            t.step_index = step;
+        }
+        self.record_timeline_event("begin_step", None);
+        step
+    }
+
+    /// Current 1-based step index incremented by [`Self::begin_step`] (`0` before the first step).
+    pub fn step_index(&self) -> u64 {
+        self.telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .step_index
+    }
+
+    /// Allocate a 256B-aligned temporary tensor from the deterministic bump scratch arena.
+    pub fn alloc(&self, shape: impl IntoShape, dtype: DType) -> Result<Tensor> {
+        let shape = shape.into_shape()?;
+        let byte_len = shape.byte_len(dtype)?;
+        let alloc = self
+            .scratch
+            .alloc_bytes_with_grow(byte_len, |arena_id, live_prefix, new_cap| {
+                self.engine
+                    .ensure_scratch_capacity(arena_id, live_prefix, new_cap)
+            })?;
+        Tensor::from_scratch(
+            alloc.arena_id,
+            alloc.byte_offset,
+            alloc.byte_len,
+            alloc.epoch,
+            shape,
+            dtype,
+            self.scratch.tracker(),
+        )
+    }
+
+    /// Allocate a temporary scratch tensor matching `other`'s shape and dtype.
+    pub fn alloc_like(&self, other: &Tensor) -> Result<Tensor> {
+        other.validate_live()?;
+        self.alloc(other.dim_vec(), other.dtype())
+    }
+
+    /// Allocate a persistent tensor that survives across lexical scopes and denoising steps.
+    pub fn alloc_persistent(&self, shape: impl IntoShape, dtype: DType) -> Result<Tensor> {
+        if self.is_capturing() {
+            return Err(Error::Schedule(
+                "alloc_persistent is forbidden during CUDA graph capture; allocate persistent tensors before capture".into(),
+            ));
+        }
+        let shape = shape.into_shape()?;
+        let byte_len = shape.byte_len(dtype)?;
+        let id = self.next_persistent_id.fetch_add(1, Ordering::Relaxed);
+        let backing = self.engine.alloc_persistent_backing(byte_len)?;
+        let handle = Arc::new(PersistentHandle::with_backing(id, byte_len, None, backing));
+        Tensor::from_persistent(handle, shape, dtype)
+    }
+
+    /// Execute `f` inside a lexical scratch [`Scope`]. Every temporary `alloc()` made inside `f`
+    /// rewinds cleanly on exit (even if `f` returns an error), and its epoch is invalidated.
+    pub fn scope<R>(&self, f: impl FnOnce(&StepCtx) -> Result<R>) -> Result<R> {
+        let _guard = self.scratch.enter_scope();
+        self.record_timeline_event("scope_enter", None);
+        let res = f(self);
+        drop(_guard);
+        self.record_timeline_event("scope_exit", None);
+        res
+    }
+
+    /// Mutable variant of [`Self::scope`] allowing [`Self::no_graph`] calls inside a lexical
+    /// scratch scope while still rewinding every temporary allocation on exit or panic.
+    pub fn scope_mut<R>(&mut self, f: impl FnOnce(&mut StepCtx) -> Result<R>) -> Result<R> {
+        let _guard = self.scratch.enter_scope();
+        self.record_timeline_event("scope_enter", None);
+        let res = f(self);
+        drop(_guard);
+        self.record_timeline_event("scope_exit", None);
+        res
+    }
+
+    /// Breakable CUDA Graph escape hatch (`Capturing -> Eager -> Capturing`).
+    ///
+    /// Executes `f(self)` eagerly even when invoked inside an active [`crate::v1::graph::StepGraph`]
+    /// capture region (e.g., for multi-GPU NCCL Ulysses All-to-All, dynamic host transfers, or
+    /// Sol sparse-attention planning):
+    /// - On outermost `0 -> 1` entry during capture: finishes & launches the open CUDA graph
+    ///   segment, clears `is_capturing()`, drops `varena::GlobalCaptureGuard`, and records `f` as a
+    ///   replayable `GraphSegment::Eager` thunk (never holding `cuda.runtime`!).
+    /// - Keeps `ScratchArena` **frozen** across `no_graph` and during segmented replay so eager
+    ///   allocations can NEVER reallocate/free the scratch slab whose device VA is already baked
+    ///   into earlier graph segments (`from_host_*`, `to_host_*`, `alloc_persistent`, and NCCL are
+    ///   gated on `is_capturing()`, not `scratch.is_frozen()`, and Step 0 Warmup already sized the
+    ///   scratch slab).
+    /// - **Closure lifetime invariant:** Tensors captured by `f` across `StepGraph` replays MUST be
+    ///   persistent (`ctx.alloc_persistent`) or host-backed — never scratch tensors from an
+    ///   enclosing scope whose epoch expires before Step 2+ replay. Any temporary scratch allocated
+    ///   inside `f` must be wrapped in `c.scope(...)`.
+    /// - Supports nested `no_graph` calls cleanly (`no_graph_depth`).
+    /// - On outermost `1 -> 0` exit when `f` returns `Ok(())`: restores `is_capturing() == true`
+    ///   and begins the next CUDA graph segment.
+    /// - On error or panic inside `f`: never calls `cuStreamEndCapture` on an uncaptured stream
+    ///   and leaves the owning `StepGraph` slot cleanly in `GraphState::WarmedUp`.
+    pub fn no_graph<F>(&mut self, f: F) -> Result<()>
+    where
+        F: Fn(&mut StepCtx) -> Result<()> + Send + Sync + 'static,
+    {
+        struct NoGraphDepthGuard {
+            depth: Arc<AtomicUsize>,
+        }
+        impl Drop for NoGraphDepthGuard {
+            fn drop(&mut self) {
+                self.depth.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        let thunk: EagerThunk = Arc::new(f);
+        let prev_depth = self.no_graph_depth.fetch_add(1, Ordering::AcqRel);
+        let depth_guard = NoGraphDepthGuard {
+            depth: Arc::clone(&self.no_graph_depth),
+        };
+
+        // Outermost 0 -> 1 transition during an active StepGraph capture: close & launch the open
+        // graph segment, release capture guards (while keeping `ScratchArena` frozen so Segment 0's
+        // baked scratch VA can never be freed/moved!), and record `thunk` on the replay tape.
+        let mut broke_capture = false;
+        if prev_depth == 0 {
+            let mut cap_slot = self
+                .active_capture
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut st) = *cap_slot {
+                broke_capture = true;
+                let cursor_now = self.scratch.cursor();
+                if st.segment_open {
+                    st.segment_open = false;
+                    #[cfg(feature = "cuda")]
+                    if self.engine.is_cuda() {
+                        let cuda = self.engine.cuda_inner()?;
+                        let slot = st.current_slot.take().ok_or_else(|| {
+                            st.failed = true;
+                            Error::Schedule(
+                                "StepGraph internal error: missing active CUDA slot for open segment"
+                                    .into(),
+                            )
+                        })?;
+                        let guard = st.varena_guard.take();
+                        let end_res = cuda.end_and_launch_capture_segment(slot, guard);
+                        if let Err(err) = end_res {
+                            self.capturing.store(false, Ordering::Release);
+                            st.failed = true;
+                            return Err(err);
+                        }
+                        st.segments.push(GraphSegment::Graph(Some(slot)));
+                        st.segment_cursors.push(cursor_now);
+                    } else {
+                        st.current_slot = None;
+                        st.segments.push(GraphSegment::Graph(None));
+                        st.segment_cursors.push(cursor_now);
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    {
+                        st.current_slot = None;
+                        st.segments.push(GraphSegment::Graph(None));
+                        st.segment_cursors.push(cursor_now);
+                    }
+                    st.next_seg_idx = st.next_seg_idx.checked_add(1).ok_or_else(|| {
+                        st.failed = true;
+                        Error::Schedule(
+                            "StepGraph exceeded maximum 65535 segments in one block".into(),
+                        )
+                    })?;
+                }
+                st.segments.push(GraphSegment::Eager(Arc::clone(&thunk)));
+                st.segment_cursors.push(cursor_now);
+                self.capturing.store(false, Ordering::Release);
+            }
+        }
+        if broke_capture {
+            self.record_timeline_event("graph_break_enter", None);
+        }
+
+        // Execute user eager thunk with ZERO capture/runtime locks held (ScratchArena stays frozen!).
+        let res = thunk(self);
+        drop(depth_guard);
+
+        if broke_capture {
+            self.record_timeline_event("graph_break_exit", None);
+            let mut cap_slot = self
+                .active_capture
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut st) = *cap_slot {
+                if res.is_err() {
+                    st.failed = true;
+                    return res;
+                }
+                if st.failed {
+                    return res;
+                }
+                // Outermost 1 -> 0 transition on Ok: re-enter capture for the next segment!
+                self.capturing.store(true, Ordering::Release);
+                #[cfg(feature = "cuda")]
+                if self.engine.is_cuda() {
+                    let cuda = match self.engine.cuda_inner() {
+                        Ok(c) => c,
+                        Err(err) => {
+                            self.capturing.store(false, Ordering::Release);
+                            st.failed = true;
+                            return Err(err);
+                        }
+                    };
+                    let next_slot =
+                        match cuda.graph_slot_for((st.block_id, st.phase_id, st.next_seg_idx)) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                self.capturing.store(false, Ordering::Release);
+                                st.failed = true;
+                                return Err(err);
+                            }
+                        };
+                    match cuda.begin_capture_segment(next_slot) {
+                        Ok(guard) => {
+                            st.varena_guard = guard;
+                            st.current_slot = Some(next_slot);
+                            st.segment_open = true;
+                        }
+                        Err(err) => {
+                            self.capturing.store(false, Ordering::Release);
+                            st.failed = true;
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    st.current_slot = None;
+                    st.segment_open = true;
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    st.current_slot = None;
+                    st.segment_open = true;
+                }
+            }
+        }
+
+        res
+    }
+
+    /// Current nesting depth of active [`Self::no_graph`] blocks (`0` when not inside `no_graph`).
+    #[inline]
+    pub fn no_graph_depth(&self) -> usize {
+        self.no_graph_depth.load(Ordering::Acquire)
+    }
+
+    /// Execute a recorded [`EagerThunk`] during segmented [`crate::v1::graph::StepGraph`] replay
+    /// while maintaining exact `no_graph_depth` nesting semantics (panic-safe RAII decrement).
+    pub(crate) fn run_replayed_eager_thunk(&mut self, thunk: &EagerThunk) -> Result<()> {
+        struct ReplayDepthGuard {
+            depth: Arc<AtomicUsize>,
+        }
+        impl Drop for ReplayDepthGuard {
+            fn drop(&mut self) {
+                self.depth.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.no_graph_depth.fetch_add(1, Ordering::AcqRel);
+        let _guard = ReplayDepthGuard {
+            depth: Arc::clone(&self.no_graph_depth),
+        };
+        thunk(self)
+    }
+
+    /// Execute `f` with a newly allocated output tensor living in the **parent** scratch frame
+    /// while all inner intermediates rewind cleanly on exit (zero copy!).
+    ///
+    /// If `f` returns an error or panics, an RAII rollback guard rewinds the parent scratch
+    /// cursor back to its pre-`scoped_out` offset so zero scratch bytes leak.
+    pub fn scoped_out(
+        &self,
+        out_shape: impl IntoShape,
+        dtype: DType,
+        f: impl FnOnce(&StepCtx, &mut Tensor) -> Result<()>,
+    ) -> Result<Tensor> {
+        struct ScopedOutRollback<'a> {
+            arena: &'a ScratchArena,
+            pre_cursor: usize,
+            armed: bool,
+        }
+        impl Drop for ScopedOutRollback<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.arena.rewind_cursor(self.pre_cursor);
+                }
+            }
+        }
+
+        let mut rollback = ScopedOutRollback {
+            arena: &self.scratch,
+            pre_cursor: self.scratch.cursor(),
+            armed: true,
+        };
+        let mut out = self.alloc(out_shape, dtype)?;
+        self.scope(|s| f(s, &mut out))?;
+        out.validate_live()?;
+        rollback.armed = false;
+        Ok(out)
+    }
+
+    /// First-class row/sequence chunking combinator for 6 GiB VRAM streaming.
+    ///
+    /// Runs `f` over consecutive `start..end` ranges of width `<= max_chunk_rows`, each inside
+    /// a fresh lexical [`Scope`] so peak scratch usage is `O(max_chunk_rows)` rather than
+    /// `O(seq_len)`. Polls cancellation at every chunk boundary.
+    pub fn chunked(
+        &self,
+        seq_len: usize,
+        max_chunk_rows: usize,
+        mut f: impl FnMut(&StepCtx, Range<usize>) -> Result<()>,
+    ) -> Result<()> {
+        if max_chunk_rows == 0 {
+            return Err(Error::Config("chunked max_chunk_rows must be >= 1".into()));
+        }
+        if seq_len == 0 {
+            return Ok(());
+        }
+        let mut start = 0usize;
+        while start < seq_len {
+            self.check_cancelled()?;
+            let end = start.saturating_add(max_chunk_rows).min(seq_len);
+            self.scope(|s| f(s, start..end))?;
+            {
+                let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                t.chunk_iterations += 1;
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
+    /// Compute a conservative chunk row count derived from current scratch headroom and
+    /// VRAM budget so peak chunked working memory stays safely bounded on 6 GiB GPUs.
+    pub fn recommended_chunk_rows(&self, bytes_per_row: usize) -> usize {
+        if bytes_per_row == 0 {
+            return usize::MAX;
+        }
+        let vram_target = (self.vram_budget_bytes / 16) as usize;
+        let headroom = self
+            .scratch
+            .capacity_bytes()
+            .saturating_sub(self.scratch.cursor());
+        let budget = if headroom > 0 {
+            headroom.min(vram_target.max(SCRATCH_ALIGN))
+        } else {
+            vram_target.max(SCRATCH_ALIGN)
+        };
+        let raw_rows = (budget / bytes_per_row).max(1);
+        if raw_rows >= 64 {
+            (raw_rows / 64) * 64
+        } else {
+            raw_rows
+        }
+    }
+
+    /// Upload a host BF16 buffer into a device/engine-backed persistent tensor; rejected loudly
+    /// while CUDA graph capture is active.
+    pub fn from_host_bf16(&self, data: &[u8], shape: impl IntoShape) -> Result<Tensor> {
+        self.reject_if_capturing("from_host_bf16")?;
+        let shape = shape.into_shape()?;
+        let expected_bytes = shape.byte_len(DType::Bf16)?;
+        if data.len() != expected_bytes {
+            return Err(Error::Config(format!(
+                "from_host_bf16 byte length {} does not match shape {:?} bf16 ({expected_bytes} B)",
+                data.len(),
+                shape.as_slice()
+            )));
+        }
+        self.record_host_transfer();
+        let id = self.next_persistent_id.fetch_add(1, Ordering::Relaxed);
+        let backing = self.engine.upload_persistent_bytes(data)?;
+        let handle = Arc::new(PersistentHandle::with_backing(
+            id,
+            expected_bytes,
+            None,
+            backing,
+        ));
+        Tensor::from_persistent(handle, shape, DType::Bf16)
+    }
+
+    /// Upload a host F32 buffer into a device/engine-backed persistent tensor; rejected loudly
+    /// while CUDA graph capture is active.
+    pub fn from_host_f32(&self, data: &[f32], shape: impl IntoShape) -> Result<Tensor> {
+        self.reject_if_capturing("from_host_f32")?;
+        let shape = shape.into_shape()?;
+        let expected_elems = shape.numel()?;
+        if data.len() != expected_elems {
+            return Err(Error::Config(format!(
+                "from_host_f32 length {} does not match shape {:?} ({expected_elems} elems)",
+                data.len(),
+                shape.as_slice()
+            )));
+        }
+        let bytes = encode_f32_to_bytes(data, DType::F32)?;
+        self.record_host_transfer();
+        let id = self.next_persistent_id.fetch_add(1, Ordering::Relaxed);
+        let backing = self.engine.upload_persistent_bytes(&bytes)?;
+        let handle = Arc::new(PersistentHandle::with_backing(
+            id,
+            bytes.len(),
+            None,
+            backing,
+        ));
+        Tensor::from_persistent(handle, shape, DType::F32)
+    }
+
+    /// Upload a host F32 slice encoded as BF16 into a device/engine-backed persistent tensor.
+    pub fn from_host_f32_as_bf16(&self, data: &[f32], shape: impl IntoShape) -> Result<Tensor> {
+        let shape = shape.into_shape()?;
+        let expected_elems = shape.numel()?;
+        if data.len() != expected_elems {
+            return Err(Error::Config(format!(
+                "from_host_f32_as_bf16 length {} does not match shape {:?} ({expected_elems} elems)",
+                data.len(),
+                shape.as_slice()
+            )));
+        }
+        let bytes = encode_f32_to_bytes(data, DType::Bf16)?;
+        self.from_host_bf16(&bytes, shape)
+    }
+
+    /// Update an existing persistent BF16 tensor in-place from host bytes (preserving its VA
+    /// across denoising steps and warm-runner calls); rejected loudly during CUDA graph capture.
+    pub fn upload_bf16_into(&self, dst: &mut Tensor, data: &[u8]) -> Result<()> {
+        self.reject_if_capturing("upload_bf16_into")?;
+        if dst.dtype() != DType::Bf16 {
+            return Err(Error::Config(format!(
+                "upload_bf16_into requires BF16 destination tensor, got {}",
+                dst.dtype()
+            )));
+        }
+        self.record_host_transfer();
+        self.engine.upload_into_persistent(dst, data)
+    }
+
+    /// Update an existing persistent BF16 tensor in-place from an `f32` slice; rejected loudly
+    /// during CUDA graph capture.
+    pub fn upload_f32_as_bf16_into(&self, dst: &mut Tensor, data: &[f32]) -> Result<()> {
+        if data.len() != dst.numel() {
+            return Err(Error::Config(format!(
+                "upload_f32_as_bf16_into length {} != tensor numel {} (shape {:?})",
+                data.len(),
+                dst.numel(),
+                dst.shape()
+            )));
+        }
+        let bytes = encode_f32_to_bytes(data, DType::Bf16)?;
+        self.upload_bf16_into(dst, &bytes)
+    }
+
+    /// Upload contiguous host bytes into an existing contiguous `Persistent` or `Scratch` tensor
+    /// in-place; rejected loudly while CUDA graph capture is active.
+    pub(crate) fn upload_bytes_into(&self, dst: &mut Tensor, data: &[u8]) -> Result<()> {
+        self.reject_if_capturing("upload_bytes_into")?;
+        dst.validate_live()?;
+        self.record_host_transfer();
+        self.engine.upload_into_tensor_bytes(dst, data)
+    }
+
+    /// Download a tensor's contiguous bytes from GPU or CPU storage; rejected loudly while CUDA
+    /// graph capture is active or if a scratch tensor has escaped its scope.
+    pub fn to_host_bytes(&self, tensor: &Tensor) -> Result<Vec<u8>> {
+        self.reject_if_capturing("to_host_bytes")?;
+        tensor.validate_live()?;
+        self.record_host_transfer();
+        self.engine.download_tensor_bytes(tensor)
+    }
+
+    /// Download and decode a contiguous tensor as `Vec<f32>`.
+    pub fn to_host_f32(&self, tensor: &Tensor) -> Result<Vec<f32>> {
+        let bytes = self.to_host_bytes(tensor)?;
+        decode_bytes_to_f32(&bytes, tensor.dtype())
+    }
+
+    /// Shard a full-sequence tensor onto this rank's local sequence slice under Ulysses SP.
+    ///
+    /// Zero-copy no-op when `world_size() == 1`. Uses axis `0` for 2D/3D tensors (`[S, D]` /
+    /// `[S, H, D]`) and axis `1` for 4D tensors (`[B, S, H, D]`).
+    pub fn shard_sequence(&self, full: &Tensor) -> Result<Tensor> {
+        full.validate_live()?;
+        let seq_dim: isize = if full.ndim() == 4 { 1 } else { 0 };
+        self.shard_sequence_dim(full, seq_dim)
+    }
+
+    /// Shard `full` along explicit sequence axis `seq_dim` for this rank's Ulysses SP slice.
+    pub fn shard_sequence_dim(&self, full: &Tensor, seq_dim: isize) -> Result<Tensor> {
+        full.validate_live()?;
+        let Some(ref pg) = self.dist else {
+            return Ok(full.clone());
+        };
+        if !pg.is_distributed() {
+            return Ok(full.clone());
+        }
+        let seq_len = full.dim(seq_dim)?;
+        let plan = pg.ulysses_plan(seq_len, 1, 1)?;
+        let start = plan.seq_offset(pg.rank());
+        let len = plan.seq_count(pg.rank());
+        full.narrow(seq_dim, start, len)
+    }
+
+    /// Gather this rank's local sequence shard back into the full sequence tensor.
+    ///
+    /// Zero-copy no-op when `world_size() == 1`. When `world_size() > 1`, requires equal-sized
+    /// shards across ranks and rejects 4D inputs with `batch > 1` loudly (since `ncclAllGather`
+    /// concatenates along the outer axis).
+    pub fn gather_sequence(&self, local: &Tensor) -> Result<Tensor> {
+        local.validate_live()?;
+        let Some(ref pg) = self.dist else {
+            return Ok(local.clone());
+        };
+        if !pg.is_distributed() {
+            return Ok(local.clone());
+        }
+        if self.is_capturing() {
+            return Err(Error::Schedule(
+                "gather_sequence (NCCL AllGather) cannot run inside a CUDA graph capture segment; wrap it in ctx.no_graph(...)".into(),
+            ));
+        }
+        if local.ndim() == 4 && local.dim(0)? != 1 {
+            return Err(Error::Unsupported(format!(
+                "gather_sequence on 4D [B, S, H, D] tensor requires batch=1 (got shape {:?}); gather [S, H, D] or per-batch slice instead",
+                local.shape()
+            )));
+        }
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let local_c = local.contiguous(self)?;
+            let mut full_shape = local_c.dim_vec();
+            let seq_axis = if full_shape.len() == 4 { 1 } else { 0 };
+            full_shape.as_mut_slice()[seq_axis] = full_shape[seq_axis]
+                .checked_mul(pg.world_size())
+                .ok_or_else(|| Error::Config("gather_sequence output shape overflow".into()))?;
+            let out = self.alloc(full_shape, local_c.dtype())?;
+            let cuda = self.engine.cuda_inner()?;
+            let send_va = cuda.resolve_va(&local_c)?;
+            let recv_va = cuda.resolve_va(&out)?;
+            pg.all_gather_bytes(&self.engine, send_va, recv_va, local_c.byte_len())?;
+            return Ok(out);
+        }
+        Err(Error::Unsupported(format!(
+            "gather_sequence with world_size={} requires a live multi-GPU NCCL ProcessGroup",
+            pg.world_size()
+        )))
+    }
+
+    /// Gather this rank's local sequence shard when the global sequence length is explicitly
+    /// known (validates even divisibility for `ncclAllGather` and rejects uneven shards loudly).
+    pub fn gather_sequence_exact(&self, local: &Tensor, global_seq_len: usize) -> Result<Tensor> {
+        local.validate_live()?;
+        let Some(ref pg) = self.dist else {
+            return Ok(local.clone());
+        };
+        if !pg.is_distributed() {
+            return Ok(local.clone());
+        }
+        if self.is_capturing() {
+            return Err(Error::Schedule(
+                "gather_sequence (NCCL AllGather) cannot run inside a CUDA graph capture segment; wrap it in ctx.no_graph(...)".into(),
+            ));
+        }
+        if !global_seq_len.is_multiple_of(pg.world_size()) {
+            return Err(Error::Unsupported(format!(
+                "gather_sequence_exact requires global_seq_len ({global_seq_len}) divisible by world_size ({}); uneven NCCL AllGather requires padded shards",
+                pg.world_size()
+            )));
+        }
+        let seq_axis = if local.ndim() == 4 { 1 } else { 0 };
+        let expected_local = global_seq_len / pg.world_size();
+        if local.dim(seq_axis)? != expected_local {
+            return Err(Error::Config(format!(
+                "gather_sequence_exact local seq len {} != expected {expected_local} (global={global_seq_len}, world_size={})",
+                local.dim(seq_axis)?,
+                pg.world_size()
+            )));
+        }
+        self.gather_sequence(local)
+    }
+
+    #[inline]
+    pub fn engine(&self) -> &Arc<Engine> {
+        &self.engine
+    }
+
+    #[inline]
+    pub fn dist(&self) -> Option<&Arc<ProcessGroup>> {
+        self.dist.as_ref()
+    }
+
+    #[inline]
+    pub fn world_size(&self) -> usize {
+        self.dist.as_ref().map_or(1, |d| d.world_size())
+    }
+
+    #[inline]
+    pub fn rank(&self) -> usize {
+        self.dist.as_ref().map_or(0, |d| d.rank())
+    }
+
+    /// Validate that `tensor` is still live (has not escaped a rewound scratch scope).
+    pub fn validate_tensor(&self, tensor: &Tensor) -> Result<()> {
+        tensor.validate_live()
+    }
+
+    /// Poll the cancellation token, returning an error if cancelled.
+    pub fn check_cancelled(&self) -> Result<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(Error::Schedule("execution cancelled by caller".into()));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn cancel_token(&self) -> &Arc<AtomicBool> {
+        &self.cancel
+    }
+
+    #[inline]
+    pub fn is_capturing(&self) -> bool {
+        self.capturing.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn scratch(&self) -> &ScratchArena {
+        &self.scratch
+    }
+
+    #[inline]
+    pub fn quant_policy(&self) -> &QuantPolicy {
+        &self.quant_policy
+    }
+
+    #[inline]
+    pub fn attn_policy(&self) -> &AttentionPolicy {
+        &self.attn_policy
+    }
+
+    #[inline]
+    pub fn loras(&self) -> &Arc<LoraSet> {
+        &self.loras
+    }
+
+    #[inline]
+    pub fn vram_budget_bytes(&self) -> u64 {
+        self.vram_budget_bytes
+    }
+
+    /// Snapshot current execution & scratch telemetry (including live VMM telemetry if active).
+    pub fn telemetry(&self) -> StepTelemetry {
+        let mut snap = self
+            .telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        snap.scratch_high_water_bytes = self.scratch.high_water_bytes();
+        snap.scratch_capacity_bytes = self.scratch.capacity_bytes();
+        snap.scratch_allocations = self.scratch.alloc_count();
+        snap.scope_entries = self.scratch.scope_entries();
+        snap.vmm = self.engine.vmm_telemetry();
+        snap
+    }
+
+    fn reject_if_capturing(&self, op: &str) -> Result<()> {
+        if self.is_capturing() {
+            return Err(Error::Schedule(format!(
+                "host transfer {op} is forbidden during CUDA graph capture"
+            )));
+        }
+        Ok(())
+    }
+
+    fn record_host_transfer(&self) {
+        let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        t.host_transfers += 1;
+    }
+
+    pub(crate) fn capturing_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.capturing)
+    }
+
+    pub(crate) fn active_capture_slot(&self) -> Arc<Mutex<Option<ActiveCaptureState>>> {
+        Arc::clone(&self.active_capture)
+    }
+
+    pub(crate) fn record_block_executed(&self) {
+        let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        t.blocks_executed += 1;
+    }
+
+    pub(crate) fn record_graph_capture(&self) {
+        let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        t.graph_captures += 1;
+    }
+
+    pub(crate) fn record_graph_replay(&self) {
+        let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        t.graph_replays += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratch_arena_deterministic_offsets_across_step_replays() {
+        let ctx = StepCtx::new(1024 * 1024);
+        let run_step = |c: &StepCtx| -> Vec<usize> {
+            c.begin_step();
+            let mut offsets = Vec::new();
+            let a = c.alloc([64, 128], DType::Bf16).unwrap();
+            offsets.push(a.scratch_byte_offset().unwrap());
+            c.scope(|s| {
+                let b = s.alloc([32, 64], DType::F32).unwrap();
+                let d = s.alloc([17], DType::U8).unwrap(); // verifies 256B alignment
+                offsets.push(b.scratch_byte_offset().unwrap());
+                offsets.push(d.scratch_byte_offset().unwrap());
+                Ok(())
+            })
+            .unwrap();
+            let e = c.alloc([16, 16], DType::Bf16).unwrap();
+            offsets.push(e.scratch_byte_offset().unwrap());
+            offsets
+        };
+
+        let step1 = run_step(&ctx);
+        let step2 = run_step(&ctx);
+        let step3 = run_step(&ctx);
+        assert_eq!(step1, step2);
+        assert_eq!(step2, step3);
+        for &off in &step1 {
+            assert_eq!(off % SCRATCH_ALIGN, 0, "offset {off} must be 256B aligned");
+        }
+        // `e` after scope exit reuses exact offset of `b`!
+        assert_eq!(step1[3], step1[1]);
+    }
+
+    #[test]
+    fn scope_exact_rewind_scoped_out_parent_retention_and_escape_detection() {
+        let ctx = StepCtx::new(1024 * 1024);
+        ctx.begin_step();
+        assert_eq!(ctx.scratch().cursor(), 0);
+
+        // Escaping scratch tensor from scope() is caught deterministically on CPU!
+        let escaped = ctx
+            .scope(|s| {
+                let tmp = s.alloc([8, 16], DType::Bf16)?;
+                assert!(tmp.is_live());
+                assert!(tmp.validate_live().is_ok());
+                Ok(tmp)
+            })
+            .unwrap();
+        assert_eq!(
+            ctx.scratch().cursor(),
+            0,
+            "scope must rewind cursor to exact mark"
+        );
+        assert!(!escaped.is_live());
+        assert!(escaped.validate_live().is_err());
+        assert!(ctx.validate_tensor(&escaped).is_err());
+        assert!(escaped.view([128isize]).is_err());
+
+        // Error inside scope still rewinds cursor cleanly via RAII Drop!
+        let err_res: Result<()> = ctx.scope(|s| {
+            let _t = s.alloc([64, 64], DType::F32)?;
+            assert!(s.scratch().cursor() > 0);
+            Err(Error::Config("simulated error".into()))
+        });
+        assert!(err_res.is_err());
+        assert_eq!(ctx.scratch().cursor(), 0);
+
+        // scoped_out allocates `out` in parent frame and rewinds all inner intermediates!
+        let mut escaped_inner: Option<Tensor> = None;
+        let out = ctx
+            .scoped_out([16, 32], DType::Bf16, |s, out_t| {
+                assert!(out_t.is_live());
+                let inner = s.alloc([128, 128], DType::F32)?;
+                assert!(inner.is_live());
+                escaped_inner = Some(inner);
+                Ok(())
+            })
+            .unwrap();
+        let expected_cursor = align_up_256(16 * 32 * 2);
+        assert_eq!(ctx.scratch().cursor(), expected_cursor);
+        assert!(out.is_live());
+        assert!(out.validate_live().is_ok());
+        assert!(out.view([512isize]).is_ok());
+        // Inner intermediate escaped from scoped_out is invalidated!
+        let inner = escaped_inner.unwrap();
+        assert!(!inner.is_live());
+        assert!(inner.validate_live().is_err());
+
+        // begin_step invalidates previous step's parent-frame tensor too!
+        ctx.begin_step();
+        assert!(!out.is_live());
+        assert!(out.validate_live().is_err());
+
+        // Nested scopes: inner rewind invalidates inner only; outer remains live until outer exits!
+        let outer_t = ctx
+            .scope(|outer| {
+                let a = outer.alloc([4, 4], DType::Bf16)?;
+                let inner_escaped = outer.scope(|inner| inner.alloc([8, 8], DType::Bf16))?;
+                assert!(!inner_escaped.is_live());
+                assert!(a.is_live());
+                let like = outer.alloc_like(&a)?;
+                assert_eq!(like.shape(), a.shape());
+                assert_eq!(like.dtype(), a.dtype());
+                Ok(a)
+            })
+            .unwrap();
+        assert!(!outer_t.is_live());
+
+        // Persistent tensors survive begin_step() and scopes!
+        let p = ctx.alloc_persistent([2, 4], DType::F32).unwrap();
+        ctx.begin_step();
+        assert!(p.is_live());
+        assert!(p.validate_live().is_ok());
+    }
+
+    #[test]
+    fn chunked_enforces_o_chunk_peak_scratch_invariant() {
+        let ctx = StepCtx::new(4 * 1024 * 1024);
+        ctx.begin_step();
+
+        let seq_len = 109_000usize; // MiniMax-H3 scale token count
+        let max_chunk_rows = 2_048usize;
+        let dim = 256usize;
+        let mut covered = 0usize;
+        let mut chunks_seen = 0usize;
+
+        ctx.chunked(seq_len, max_chunk_rows, |s, range| {
+            let rows = range.end - range.start;
+            assert!(rows <= max_chunk_rows);
+            // Allocate two chunk-sized intermediates per chunk
+            let _a = s.alloc([rows, dim], DType::Bf16)?;
+            let _b = s.alloc([rows, dim], DType::Bf16)?;
+            covered += rows;
+            chunks_seen += 1;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(covered, seq_len);
+        assert_eq!(chunks_seen, seq_len.div_ceil(max_chunk_rows));
+        assert_eq!(ctx.scratch().cursor(), 0);
+        let expected_peak = 2 * align_up_256(max_chunk_rows * dim * 2);
+        assert_eq!(
+            ctx.scratch().high_water_bytes(),
+            expected_peak,
+            "peak scratch must be O(max_chunk_rows), NOT O(seq_len)"
+        );
+        let full_seq_bytes = 2 * seq_len * dim * 2;
+        assert!(ctx.scratch().high_water_bytes() * 40 < full_seq_bytes);
+
+        // recommended_chunk_rows returns a sensible positive multiple of 64
+        let rec = ctx.recommended_chunk_rows(dim * 2 * 4);
+        assert!(rec >= 64 && rec.is_multiple_of(64));
+
+        // chunked overflow guard: max_chunk_rows = usize::MAX must not overflow `start + max_chunk_rows`
+        let mut ranges = Vec::new();
+        ctx.chunked(10, usize::MAX, |_s, r| {
+            ranges.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ranges, vec![0..10]);
+    }
+
+    #[test]
+    fn align_up_overflow_and_scoped_out_rollback_on_error_and_panic() {
+        // Overflow-safe alignment & ScratchArena::new / alloc_bytes
+        assert_eq!(checked_align_up_256(usize::MAX), None);
+        assert_eq!(align_up_256(usize::MAX), usize::MAX & !(SCRATCH_ALIGN - 1));
+        let huge = ScratchArena::new(usize::MAX);
+        assert_eq!(huge.capacity_bytes(), usize::MAX & !(SCRATCH_ALIGN - 1));
+        assert!(huge.alloc_bytes(usize::MAX).is_err());
+
+        // scoped_out rolls back parent cursor on Err!
+        let ctx = StepCtx::new(64 * 1024);
+        ctx.begin_step();
+        let _prefix = ctx.alloc([8, 8], DType::Bf16).unwrap();
+        let pre_cursor = ctx.scratch().cursor();
+        assert!(pre_cursor > 0);
+
+        let err = ctx.scoped_out([32, 32], DType::F32, |s, _out| {
+            let _inner = s.alloc([16, 16], DType::F32)?;
+            Err(Error::Config("simulated scoped_out failure".into()))
+        });
+        assert!(err.is_err());
+        assert_eq!(
+            ctx.scratch().cursor(),
+            pre_cursor,
+            "scoped_out must rewind parent cursor on Err"
+        );
+
+        // scoped_out rolls back parent cursor on panic!
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ctx.scoped_out([32, 32], DType::F32, |s, _out| {
+                let _inner = s.alloc([16, 16], DType::F32)?;
+                panic!("simulated scoped_out panic");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            ctx.scratch().cursor(),
+            pre_cursor,
+            "scoped_out must rewind parent cursor on panic"
+        );
+    }
+
+    #[test]
+    fn step_telemetry_timeline_json_export() {
+        let ctx = StepCtx::new(64 * 1024).with_timeline(true);
+        ctx.begin_step();
+        ctx.scope(|s| {
+            let _a = s.alloc([32, 32], DType::Bf16)?;
+            s.record_timeline_event("vmm_pin", Some("block_0"));
+            Ok(())
+        })
+        .unwrap();
+        let json = ctx.export_timeline_json().unwrap();
+        let parsed: StepTelemetry = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.step_index, 1);
+        assert!(parsed.scratch_high_water_bytes >= 32 * 32 * 2);
+        assert!(parsed.timeline.iter().any(|e| e.kind == "begin_step"));
+        assert!(parsed.timeline.iter().any(|e| e.kind == "scope_enter"));
+        assert!(parsed.timeline.iter().any(|e| e.kind == "scope_exit"));
+        assert!(
+            parsed
+                .timeline
+                .iter()
+                .any(|e| e.kind == "vmm_pin" && e.label.as_deref() == Some("block_0"))
+        );
+    }
+}

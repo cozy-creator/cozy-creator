@@ -27,10 +27,58 @@ pub(crate) fn meminfo(field: &str) -> i64 {
     -1
 }
 
+struct MemInfo {
+    mem_total: i64,
+    mem_free: i64,
+    mem_available: i64,
+    shmem: i64,
+    swap_total: i64,
+    swap_free: i64,
+}
+
+fn parse_meminfo(text: &str) -> MemInfo {
+    let mut info = MemInfo {
+        mem_total: -1,
+        mem_free: -1,
+        mem_available: -1,
+        shmem: -1,
+        swap_total: -1,
+        swap_free: -1,
+    };
+    for line in text.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let target = match key {
+            "MemTotal" => &mut info.mem_total,
+            "MemFree" => &mut info.mem_free,
+            "MemAvailable" => &mut info.mem_available,
+            "Shmem" => &mut info.shmem,
+            "SwapTotal" => &mut info.swap_total,
+            "SwapFree" => &mut info.swap_free,
+            _ => continue,
+        };
+        if let Some(kib) = rest.split_whitespace().next().and_then(|v| v.parse::<i64>().ok()) {
+            *target = kib.saturating_mul(1024);
+        }
+    }
+    info
+}
+
+fn read_meminfo() -> MemInfo {
+    match fs::read_to_string("/proc/meminfo") {
+        Ok(text) => parse_meminfo(&text),
+        Err(_) => parse_meminfo(""),
+    }
+}
+
 /// (`SwapTotal`, `SwapFree`); 0 where unreadable.
 pub(super) fn swap() -> (u64, u64) {
-    let read = |field| u64::try_from(meminfo(field)).unwrap_or(0);
-    (read("SwapTotal"), read("SwapFree"))
+    let info = read_meminfo();
+    (
+        u64::try_from(info.swap_total).unwrap_or(0),
+        u64::try_from(info.swap_free).unwrap_or(0),
+    )
 }
 
 pub(super) fn stall() -> super::Stall {
@@ -55,6 +103,7 @@ pub(super) fn stall() -> super::Stall {
 }
 
 /// The sum of `names`' counts in a `memory.events`.
+#[cfg(feature = "seams-core")]
 pub(crate) fn events(text: &str, names: &[&str]) -> u64 {
     text.lines()
         .filter_map(|line| line.split_once(' '))
@@ -65,9 +114,14 @@ pub(crate) fn events(text: &str, names: &[&str]) -> u64 {
 
 pub(crate) fn number(path: &Path) -> Option<u64> {
     let text = fs::read_to_string(path).ok()?;
+    parse_cgroup_number(&text)
+}
+
+fn parse_cgroup_number(text: &str) -> Option<u64> {
     let text = text.trim();
-    // cgroup v2 spells "unlimited" `max`; v1 a page-rounded value near LONG_MAX
-    text.parse::<u64>().ok().filter(|&n| n > 0 && n < (1 << 60))
+    // cgroup v2 spells "unlimited" `max`; v1 a page-rounded value near LONG_MAX.
+    // 0 is a valid explicit limit (and valid memory.current).
+    text.parse::<u64>().ok().filter(|&n| n < (1 << 60))
 }
 
 /// (reclaimable, active, `shmem`) from a cgroup's `memory.stat`: the page cache the kernel gives
@@ -167,14 +221,20 @@ pub(super) fn limit() -> Option<u64> {
 /// reclaimable; a missing limit file is no limit, and a limit whose use is unreadable is all
 /// room) and the host's `MemAvailable`.
 pub(super) fn read() -> HostMemory {
-    let mem_available = meminfo("MemAvailable");
+    let info = read_meminfo();
+    let mem_available = info.mem_available;
+    let charged = if info.mem_total >= 0 && info.mem_free >= 0 {
+        info.mem_total.saturating_sub(info.mem_free).max(0)
+    } else {
+        0
+    };
     let mut best = HostMemory {
         available: mem_available,
-        shmem: meminfo("Shmem").max(0),
+        shmem: info.shmem.max(0),
         mem_available,
-        bound: total(),
+        bound: info.mem_total,
         active: 0,
-        charged: total() - meminfo("MemFree"),
+        charged,
     };
     let Some((path, limits, usage)) = cgroups() else {
         return best;
@@ -273,4 +333,48 @@ pub(super) fn process(pid: u32) -> io::Result<ProcessMemory> {
         pss: field("Pss"),
         pss_shmem: field("Pss_Shmem"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cgroup_number_accepts_zero_and_rejects_max() {
+        assert_eq!(parse_cgroup_number("0\n"), Some(0));
+        assert_eq!(parse_cgroup_number("4096\n"), Some(4096));
+        assert_eq!(parse_cgroup_number("max\n"), None);
+        assert_eq!(parse_cgroup_number(&format!("{}\n", 1u64 << 60)), None);
+        assert_eq!(parse_cgroup_number(""), None);
+    }
+
+    #[test]
+    fn parse_meminfo_single_pass_handles_complete_and_missing_fields() {
+        let sample = "\
+MemTotal:       16384000 kB
+MemFree:         4096000 kB
+MemAvailable:    8192000 kB
+Shmem:            128000 kB
+SwapTotal:       2048000 kB
+SwapFree:        1024000 kB
+";
+        let info = parse_meminfo(sample);
+        assert_eq!(info.mem_total, 16_384_000 * 1024);
+        assert_eq!(info.mem_free, 4_096_000 * 1024);
+        assert_eq!(info.mem_available, 8_192_000 * 1024);
+        assert_eq!(info.shmem, 128_000 * 1024);
+        assert_eq!(info.swap_total, 2_048_000 * 1024);
+        assert_eq!(info.swap_free, 1_024_000 * 1024);
+
+        let partial = "MemTotal: 1000 kB\n";
+        let info = parse_meminfo(partial);
+        assert_eq!(info.mem_total, 1000 * 1024);
+        assert_eq!(info.mem_free, -1);
+        let charged = if info.mem_total >= 0 && info.mem_free >= 0 {
+            info.mem_total.saturating_sub(info.mem_free).max(0)
+        } else {
+            0
+        };
+        assert_eq!(charged, 0);
+    }
 }

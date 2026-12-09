@@ -7,7 +7,14 @@ use std::{
     io::{IsTerminal, Write as _},
     path::Path,
     process::ExitCode,
+    sync::atomic::{AtomicBool, Ordering},
 };
+
+static JSON_MODE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_json_mode(enabled: bool) {
+    JSON_MODE.store(enabled, Ordering::Relaxed);
+}
 
 use anstyle::{AnsiColor, Style};
 use comfy_table::{ContentArrangement, presets};
@@ -69,40 +76,39 @@ pub(crate) fn json<T: Serialize + ?Sized>(document: &T) {
 }
 
 /// Print a structured document in the selected output format.
-pub(crate) fn document<T: Serialize + ?Sized>(ctx: &Context, value: &T) {
+pub(crate) fn document<T: Serialize + ?Sized>(ctx: &Context, value: &T) -> Result<(), Error> {
     if ctx.json {
         json(value);
+        Ok(())
     } else {
-        toon(value);
+        toon(value)
     }
 }
 
-fn toon<T: Serialize + ?Sized>(value: &T) {
-    match toon_format::encode_default(&value) {
-        Ok(text) => anstream::println!("{text}"),
-        Err(_) => { refuse(false, &encoding_error().error); }
-    }
+fn toon<T: Serialize + ?Sized>(value: &T) -> Result<(), Error> {
+    let text = toon_format::encode_default(&value).map_err(|_| encoding_error())?;
+    anstream::println!("{text}");
+    Ok(())
 }
 
-fn encoding_error() -> Envelope {
-    Envelope {
-        error: Error::new(api::error::Kind::Internal, "output_encoding", "could not format the command's response")
-            .next("cozy --help"),
-    }
+fn encoding_error() -> Error {
+    Error::new(
+        api::error::Kind::Internal,
+        "output_encoding",
+        "could not format the command's response",
+    )
+    .next("cozy --help")
 }
 
 /// Print selected fields with bounded text, or the complete document with `--full`.
-pub(crate) fn view<T: Serialize + ?Sized>(ctx: &Context, value: &T, paths: &[&str]) {
+pub(crate) fn view<T: Serialize + ?Sized>(ctx: &Context, value: &T, paths: &[&str]) -> Result<(), Error> {
     if ctx.full {
         return document(ctx, value);
     }
-    let value = match serde_json::to_value(value) {
-        Ok(value) => value,
-        Err(_) => { refuse(ctx.json, &encoding_error().error); return; }
-    };
+    let value = serde_json::to_value(value).map_err(|_| encoding_error())?;
     let mut value = pick(value, paths);
     truncate(&mut value, None);
-    document(ctx, &value);
+    document(ctx, &value)
 }
 
 /// `value` holding only what `paths` name (`machines.rental.sku`): a list is walked through, and a
@@ -255,8 +261,11 @@ pub(crate) fn say(ctx: &Context, message: &str) {
     }
 }
 
-/// A warning on stderr: the command goes on.
+/// A warning on stderr: the command goes on. Silent with `--json`.
 pub(crate) fn warn(message: &str) {
+    if JSON_MODE.load(Ordering::Relaxed) {
+        return;
+    }
     anstream::eprintln!("{WARN}warning{WARN:#}: {}", shown(message));
 }
 
@@ -568,5 +577,17 @@ mod tests {
         assert_eq!(restored.error, error);
         assert!(serialized.contains("\\n"));
         assert!(!human_error(&error).contains("metadata"));
+    }
+
+    #[test]
+    fn toon_propagates_encoding_errors_instead_of_swallowing() {
+        struct Unserializable;
+        impl serde::Serialize for Unserializable {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("cannot serialize"))
+            }
+        }
+        let error = super::toon(&Unserializable).unwrap_err();
+        assert_eq!(error.code, "output_encoding");
     }
 }

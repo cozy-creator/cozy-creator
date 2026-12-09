@@ -8,12 +8,12 @@ Paul, 2026-11-13 (cl-984): "1. project data is private 2. models / packages inst
 specific)". A project keeps its own data: its page state, run history, input and output files, and a run's scratch, encrypted
 where the project is; locking hides it, deleting removes it. Installed packages (one environment per package release, local
 code's by its lock), PyTorch, uv's cache and Pythons, models, LoRAs and Hub weights are the machine's, shared by every project.
-One TensorD engine serves every project: its executors take any project's runs, each run's inputs and outputs in its
-project's spool and store. TensorD's journal keeps a project run's row with its payloads in the project, and its object
+One Engine engine serves every project: its executors take any project's runs, each run's inputs and outputs in its
+project's spool and store. Engine's journal keeps a project run's row with its payloads in the project, and its object
 bookkeeping (uploads, uses, run objects, held memos) in `.vault-machine/objects.sqlite3`.
 
 Paul, 2026-11-15: once an encrypted project is locked "there is no traces of it on the computer elsewhere, in any way. There are
-no temp files leftover, no records of the prompts or the runs, etc." At lock, TensorD retires every machine journal row of the
+no temp files leftover, no records of the prompts or the runs, etc." At lock, Engine retires every machine journal row of the
 project's runs and every row its scope keyed, and Calcifer's index keeps only an opaque handle and the folder, so a list can offer
 Unlock. The list names it by the id and code in its own plaintext keybag (cl-1171), and the handle never leaves Calcifer; unlocking
 registers it again from its own project.db. The containment shard's lock scans prove it (`e2e/cli/containment`).

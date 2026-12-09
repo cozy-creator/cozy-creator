@@ -373,6 +373,19 @@ impl Checkpoint {
         Ok(unsafe { self.data.raw.read_into(targets, opts) }?)
     }
 
+    /// # Safety
+    /// Targets must satisfy the engine's exclusive destination/lifetime contract.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn read_into_store_with(
+        &self,
+        targets: &[Target<'_>],
+        opts: &ReadOpts,
+        destination: Option<&dyn crate::io::FillDestination>,
+    ) -> crate::store::Result<crate::io::ReadStats> {
+        // SAFETY: the caller's contract is `read_into_with`'s own.
+        unsafe { self.data.raw.read_into_with(targets, opts, destination) }
+    }
+
     pub(super) fn export_cozytensors(&self, dir: &Path) -> Result<Vec<String>> {
         let repo = self.export_paths()?;
         let repo_objects = match &self.data.tree {
@@ -428,27 +441,6 @@ impl Checkpoint {
         crate::io::source::Source::checkpoint(
             &crate::io::view::View::from(&self.data.raw), direct_io, self.clone(),
         )
-    }
-
-    /// Page `page` derived from this checkpoint's bytes for `slot`, or with none the one used last,
-    /// when it is here (`Store::derived`), with a read-engine source over its object.
-    pub fn derived(
-        &self, slot: &str, page: Option<&str>, direct_io: bool,
-    ) -> Result<Option<(crate::store::Derived, crate::io::source::Source)>> {
-        let Some(derived) = self.data.store.derived(slot, page)? else { return Ok(None) };
-        let file = match self.data.store.file(&derived.object) {
-            Ok(file) => file,
-            Err(crate::store::Error::Absent(_)) => return Ok(None), // Collected since the look.
-            Err(error) => return Err(error.into()),
-        };
-        let source = crate::io::source::Source::files(vec![(derived.object.clone(), file)], direct_io, 0);
-        Ok(Some((derived, source)))
-    }
-
-    /// Keeps each `(slot, page, bytes)`, cached in this checkpoint's lane (`Store::keep_derived`):
-    /// each one's object, or None where the disk had no room for it.
-    pub fn keep_derived(&self, pages: &[(&str, &str, &[u8])]) -> Result<Vec<Option<ObjectRef>>> {
-        Ok(self.data.store.keep_derived(self.id(), pages)?)
     }
 
     fn view(&self) -> crate::io::view::View {

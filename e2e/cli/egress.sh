@@ -1,17 +1,17 @@
 # e2e/cli/egress.sh: what a request can make a computer read (xs-196 D). Linux, the local machine.
 #   egress          No URL a run or a Hub answer names reaches a link-local, loopback or private address, at its first hop
 #                   or after a redirect from an origin this computer declared local (E2E_REDIRECT, lib.sh): Calcifer's link
-#                   import and TensorD's model sources alike. A run names no path on the machine as a model
+#                   import and Engine's model sources alike. A run names no path on the machine as a model
 #                   (local_model_path_refused). A failed fetch of a presigned URL says, and logs, none of its query.
 #   hostile_inputs  A video input that names other files or the network (a concat list, a DASH manifest, an HLS
 #                   playlist), sent as video/mp4 past Calcifer's sniff, is refused by the Runtime's decoder, which opens
 #                   none of them; a real clip beside them is read.
 #   private_weights A model the local machine just uploaded, private, read by a run (cl-1009, the release gate's qwen-lora flow):
-#                   its run capability puts its executor on TensorD's own Hub gateway (cl-675), an origin TensorD declares
+#                   its run capability puts its executor on Engine's own Hub gateway (cl-675), an origin Engine declares
 #                   local for its executors and nothing a run or Hub answer names. 0.26.0 refused it at the model's load.
 #   token_scope     The token `tensorfs.configure` was given reaches the default endpoint's origin and no other (xs-202, the
 #                   11-15 design audit: TensorFS 0.25.1 sent it to whatever endpoint a call named). The candidate TensorFS, no machine.
-# TensorD is asked as any client holding the machine's authorization asks it (egress.py, a key `machine authorize` admits).
+# Engine is asked as any client holding the machine's authorization asks it (egress.py, a key `machine authorize` admits).
 
 # redirector_start <log>: E2E_REDIRECT, which lib.sh declared local, answering /missing… 404 and anything else with a
 # redirect to the metadata address; each path asked goes in <log>.
@@ -19,7 +19,7 @@ REDIRECTOR=''
 redirector_start() {
   : > "$1"
   python3 -I - "${E2E_REDIRECT##*:}" "$1" <<'PY' &
-import http.server, sys
+import errno, http.server, sys, time
 port, log = int(sys.argv[1]), sys.argv[2]
 class Redirect(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -34,12 +34,31 @@ class Redirect(http.server.BaseHTTPRequestHandler):
     do_HEAD = do_GET
     def log_message(self, *_):
         pass
-http.server.ThreadingHTTPServer(("127.0.0.1", port), Redirect).serve_forever()
+for attempt in range(15):
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Redirect)
+        break
+    except OSError as err:
+        if err.errno != errno.EADDRINUSE or attempt == 14:
+            raise
+        time.sleep(0.2)
+server.serve_forever()
 PY
   REDIRECTOR=$!
-  for _ in $(seq 50); do curl -s -o /dev/null "$E2E_REDIRECT/missing-ready" && break; sleep 0.2; done
+  for _ in $(seq 50); do
+    kill -0 "$REDIRECTOR" 2> /dev/null || break
+    [ "$(curl -s -m 2 -o /dev/null -w '%{http_code}' "$E2E_REDIRECT/missing-ready" || true)" = 404 ] && return 0
+    sleep 0.2
+  done
+  redirector_stop
+  return 1
 }
-redirector_stop() { [ -z "$REDIRECTOR" ] || kill "$REDIRECTOR" 2> /dev/null || true; REDIRECTOR=''; }
+redirector_stop() {
+  [ -z "$REDIRECTOR" ] && return 0
+  kill "$REDIRECTOR" 2> /dev/null || true
+  wait "$REDIRECTOR" 2> /dev/null || true
+  REDIRECTOR=''
+}
 
 # machine_client <dir> <egress.py command and arguments…>: a fresh key authorized on local, egress.py run with it, the key
 # removed. Its answers go in <dir>/machine.json.
@@ -66,7 +85,7 @@ step "no fetch reaches the metadata address or the machine's files (xs-196 D)"
 [ -n "${E2E_REDIRECT:-}" ] || { check "egress: lib.sh declared no redirector (E2E_REDIRECT)"; return; }
 local dir=$OUT/egress secret=e2e-presigned-$RANDOM$RANDOM name source leaked
 rm -rf "$dir"; mkdir -p "$dir"
-redirector_start "$dir/asked.log"
+redirector_start "$dir/asked.log" || { check "egress: redirector did not start on $E2E_REDIRECT"; return; }
 
 # Calcifer: a link a person imports.
 for name in metadata redirect presigned; do
@@ -82,7 +101,7 @@ grep -q link-local "$dir/import-metadata.json" || check "egress: the metadata ad
 grep -q link-local "$dir/import-redirect.json" || check "egress: a redirect to the metadata address was not refused as link-local: $(head -c 300 "$dir/import-redirect.json")"
 grep -qx /picture.png "$dir/asked.log" || check "egress: the declared origin was never asked, so its redirect proves nothing: $(head -c 200 "$dir/asked.log")"
 
-# TensorD: model sources.
+# Engine: model sources.
 if machine_client "$dir" models "$E2E_REDIRECT" "$secret"; then
   for name in path added; do
     J --arg n "$name" '.[$n].refusal.code == "local_model_path_refused"' "$dir/machine.json" \
@@ -90,9 +109,9 @@ if machine_client "$dir" models "$E2E_REDIRECT" "$secret"; then
   done
   for name in metadata redirect; do
     J --arg n "$name" '.[$n].outcome.status == "failed" and (.[$n] | tostring | contains("link-local"))' "$dir/machine.json" \
-      || check "egress: TensorD's $name model source did not fail as link-local: $(jq -c --arg n "$name" '.[$n]' "$dir/machine.json" | head -c 400)"
+      || check "egress: Engine's $name model source did not fail as link-local: $(jq -c --arg n "$name" '.[$n]' "$dir/machine.json" | head -c 400)"
   done
-  grep -qx /model.safetensors "$dir/asked.log" || check "egress: TensorD never asked the declared origin, so its redirect proves nothing"
+  grep -qx /model.safetensors "$dir/asked.log" || check "egress: Engine never asked the declared origin, so its redirect proves nothing"
   J '.presigned.outcome.status == "failed"' "$dir/machine.json" || check "egress: the presigned source did not fail: $(jq -c .presigned "$dir/machine.json" | head -c 300)"
 fi
 redirector_stop
@@ -131,7 +150,7 @@ ffmpeg -v error -y -f lavfi -i testsrc2=size=160x120:rate=24:duration=2 -c:v lib
 printf "ffconcat version 1.0\nfile '%s'\n" "$dir/marker" > "$dir/concat.mp4"
 printf '<?xml version="1.0"?>\n<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT2S" minBufferTime="PT1S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">\n<Period><AdaptationSet mimeType="video/mp4"><Representation id="1" bandwidth="1000" codecs="avc1.42c00d" width="64" height="64"><BaseURL>%s/dash-segment.mp4</BaseURL><SegmentBase indexRange="0-100"/></Representation></AdaptationSet></Period></MPD>\n' "$E2E_REDIRECT" > "$dir/dash.mp4"
 printf '#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n%s/hls-segment.ts\n#EXT-X-ENDLIST\n' "$E2E_REDIRECT" > "$dir/hls.mp4"
-redirector_start "$dir/asked.log"
+redirector_start "$dir/asked.log" || { check "hostile inputs: redirector did not start on $E2E_REDIRECT"; return; }
 # The writer waits for a reader of the FIFO: $reader is its `timeout`, so the kill below ends it and its sh. It wrote nothing to the suite's
 # output: a subshell around it was killed alone, and the writer held the job step's pipe 900 s after the suite ended (cl-1128).
 timeout 900 sh -c 'echo read > "$1" && touch "$2"' _ "$dir/marker" "$dir/opened" > /dev/null 2>&1 < /dev/null & reader=$!
@@ -155,7 +174,7 @@ echo "hostile inputs: $(jq -c 'map_values(.refusal.code // .outcome.reason.code 
 }
 
 private_weights() {
-step "a run reads a model this machine just uploaded, private, through TensorD's gateway (cl-1009)"
+step "a run reads a model this machine just uploaded, private, through Engine's gateway (cl-1009)"
 [ -n "$LOCAL" ] || return 0
 [ -n "${E2E_HUB_LOG:-}" ] && [ -n "${E2E_HUB_EMAIL:-}" ] || { check "private weights: e2e/isolated.sh named no Hub log or email to sign in with"; return; }
 local dir=$OUT/private-weights account model commit

@@ -1,11 +1,11 @@
 """e2e/cpu: one package's cells through the Runtime's real executor on the CPU, with tiny random weights, and this
-driver standing in for TensorD: for a fixture that patches release geometry (PATCH, WAIVE: se-149), and for every package
+driver standing in for Engine: for a fixture that patches release geometry (PATCH, WAIVE: se-149), and for every package
 run without a cozy. With one, every other package's cells run for real (real.py), judged here (`judged`).
 
-Runs in the package's own environment (run.sh). It stands where TensorD stands: the executor process is the
-Runtime's (`python -m cozy_runtime.internal.executor`), and this sends it TensorD's frames (`executor-protocol`) over
+Runs in the package's own environment (run.sh). It stands where Engine stands: the executor process is the
+Runtime's (`python -m cozy_runtime.internal.executor`), and this sends it Engine's frames (`executor-protocol`) over
 the seam: hello, start, load, prepare_request, invoke, shutdown, with the bindings built from the package
-interface as `tensord/src/gpu_service.rs` builds them. The weights are the fixture's (`tiny/<package>.py`): the
+interface as `engine/src/gpu_service.rs` builds them. The weights are the fixture's (`tiny/<package>.py`): the
 model's real classes at a tiny config, written into a throwaway store by TensorFS's own import or writer.
 
     drive.py <package dir> <interface.json> <fixture.py> <out dir> [--refs DIR] [--only cell,...] [--record]
@@ -79,7 +79,7 @@ class Interface(TypedDict):
     entrypoints: list[Entrypoint]
 
 
-# TensorD's frames (`crates/executor-protocol`), the fields this driver sends.
+# Engine's frames (`crates/executor-protocol`), the fields this driver sends.
 class Binding(TypedDict):
     application: str
     package_interface: str
@@ -183,7 +183,7 @@ class Grant(TypedDict):
 
 
 class Answer(TypedDict):
-    """TensorD's answer to the executor's durable request `seq` (`author._executor_requests`): a verdict, and for a
+    """Engine's answer to the executor's durable request `seq` (`author._executor_requests`): a verdict, and for a
     call its state (`CallState`), for a memo its entry (`MemoEntry`, `MemoStored`)."""
 
     event: Literal["answer"]
@@ -204,10 +204,10 @@ class Answer(TypedDict):
 
 
 class Item(TypedDict):
-    """A weights output's local commit, as the executor names it to TensorD (`checkpoint_item`)."""
+    """A weights output's local commit, as the executor names it to Engine (`checkpoint_item`)."""
 
     output: str
-    repo_id: str
+    model_id: str
     revision: str
 
 
@@ -258,7 +258,7 @@ class Reply(TypedDict, total=False):
     digest: str
     size_bytes: int
     output: str
-    repo_id: str
+    model_id: str
     revision: str
     ok: bool
     code: str
@@ -311,7 +311,7 @@ class Executor:
         self.sock, _ = listening.accept()
         listening.close()
         self.items: list[Item] = []
-        #: TensorD's call broker for the attempt being invoked, when its function calls others
+        #: Engine's call broker for the attempt being invoked, when its function calls others
         self.broker: Broker | None = None
         #: The attempt's previews (cr-282) and what it said of its `preview` lines, when its hello says it makes them
         self.previewing = False
@@ -362,19 +362,19 @@ class Executor:
             elif got.get("event") == "progress" and str(got.get("name", "")).startswith("preview: "):
                 self.preview_said.append(str(got.get("name")))
             elif got.get("event") == "request" and got.get("kind") == "checkpoint_item":
-                # A weights output committed in the local store: TensorD records it (and uploads it only for a remote
+                # A weights output committed in the local store: Engine records it (and uploads it only for a remote
                 # destination, which no cell names).
-                self.items.append({"output": got.get("output", ""), "repo_id": got.get("repo_id", ""),
+                self.items.append({"output": got.get("output", ""), "model_id": got.get("model_id", ""),
                                    "revision": got.get("revision", "")})
                 self.send({"event": "answer", "seq": got.get("seq", 0), "ok": True, "code": "", "detail": ""})
             elif got.get("event") == "request" and got.get("kind") == "model_need":
                 # A model the call reads now (cl-966): its weights are all in the throwaway store and came from no Hub, so
-                # TensorD has nothing to fetch and answers at once (`Runs::need`).
+                # Engine has nothing to fetch and answers at once (`Runs::need`).
                 self.send({"event": "answer", "seq": got.get("seq", 0), "ok": True, "code": "", "detail": ""})
             elif got.get("event") == "request" and self.broker is not None and got.get("kind", "") in Broker.KINDS:
                 self.send(self.broker.answer(got))
             elif got.get("event") == "request":
-                raise Failed(f"the executor asked TensorD for {got.get('kind')}, which this driver does not stand in for")
+                raise Failed(f"the executor asked Engine for {got.get('kind')}, which this driver does not stand in for")
 
     def must(self, frame: Command, timeout: float = 900) -> Reply:
         reply = self.ask(frame, timeout)
@@ -408,9 +408,9 @@ type RunChild = Callable[[str, dict[str, Json], dict[str, tuple[Path, str]], str
 
 
 class Broker:
-    """TensorD's call broker (`tensord/src/calls.rs`) for one attempt: a child call runs to its end on the child executor
+    """Engine's call broker (`engine/src/calls.rs`) for one attempt: a child call runs to its end on the child executor
     before it is answered, so every poll finds it settled and the attempt never waits on a nudge (`child_events`). Its
-    outputs are projected into the caller's spool as TensorD projects them (`receive`): each named by its sha256, granted
+    outputs are projected into the caller's spool as Engine projects them (`receive`): each named by its sha256, granted
     by its result path, and held for a later child."""
 
     KINDS = frozenset({"child_call", "child_poll", "child_cancel", "child_forget", "gpu_release", "stage_memo_lookup",
@@ -473,7 +473,8 @@ class Broker:
             if choice.get("ref") is not None:
                 raise Failed(f"a call to {export} names a model for {parameter}; this driver binds a slot's default")
             loras[f"{export}.models.{parameter}"] = [
-                (str(lora["ref"]), float(cast(float, lora.get("strength", 1.0))))
+                # No strength: its release's, which a tiny fixture's LoRA has none of: 1 (cozy-runtime #2295).
+                (str(lora["ref"]), 1.0 if lora.get("strength") is None else float(cast(float, lora["strength"])))
                 for lora in cast(list[dict[str, Json]], choice.get("lora") or [])]
         files = {path: (self.held[digest], self.types.get(digest, "")) for path, digest in digests(request) if digest in self.held}
         child = f"{self.request}-call-{index}"
@@ -521,7 +522,7 @@ class Broker:
 def missed(interface: Path, function: str, request: dict[str, Json], reply: Reply, called: list[str]) -> list[str]:
     """What a call read on demand (the models its own request built: the Runtime's `execution.on_demand`) or called that its
     function's needs rules say its request doesn't use (cl-1103): each a miss, which a machine fetches only when it's read. The
-    rules are answered by TensorD's evaluator (crates/needs' needs-answers)."""
+    rules are answered by Engine's evaluator (crates/needs' needs-answers)."""
     answers = os.environ.get("NEEDS_ANSWERS", "")
     if not answers:
         return []
@@ -535,7 +536,7 @@ def missed(interface: Path, function: str, request: dict[str, Json], reply: Repl
 
 
 def encode(spool: Path, frames: list[dict[str, Json]]) -> None:
-    """An attempt's raw frames encoded into its spool by the Runtime's own encoder, as TensorD does before it grants an
+    """An attempt's raw frames encoded into its spool by the Runtime's own encoder, as Engine does before it grants an
     output (`device_executor.rs` Codec): each `<kind>-<name>` beside its `.raw`."""
     if not frames:
         return
@@ -599,8 +600,8 @@ def held(manifest: str, store: Path) -> list[str]:
 
 
 def compose(store: Path, base: str, loras: list[tuple[str, str, float]], runs: list[str]) -> str:
-    """A call's caller LoRAs (ref, checkpoint, strength) over its slot's model, as TensorD composes them
-    (`tensord/src/adapter.rs` compose), written whole into the store: each adapted linear's `weight` and `bias` as
+    """A call's caller LoRAs (ref, checkpoint, strength) over its slot's model, as Engine composes them
+    (`engine/src/adapter.rs` compose), written whole into the store: each adapted linear's `weight` and `bias` as
     `<path>.base_layer.*`, each LoRA's factors as `<path>.lora_{A,B}.adapter_<i>.weight`, and the graph as each adapted
     component's `model_adapters.json`. A LoRA's factor component adapts the model's component of its name when the call
     `runs` it, else each it runs that its layers fit (H3's `transformer` LoRA on Ref2VA's `transformer_ref`), at its
@@ -664,7 +665,7 @@ def compose(store: Path, base: str, loras: list[tuple[str, str, float]], runs: l
 
 def bindings(interface: Interface, interface_path: str, entry: Entrypoint, manifests: Mapping[str, str],
              store: Path, release: str, package: str, loras: Loras | None = None) -> list[Binding]:
-    """The entry point's constructed slots as TensorD binds them (`gpu_service.rs`, `Binding`), a slot with caller
+    """The entry point's constructed slots as Engine binds them (`gpu_service.rs`, `Binding`), a slot with caller
     LoRAs (`loras`, by its path) on their composition over its model (`compose`)."""
     rows: list[Binding] = []
     for slot in entry.get("models", []):
@@ -677,10 +678,11 @@ def bindings(interface: Interface, interface_path: str, entry: Entrypoint, manif
         wanted = slot.get("components") or sorted({c for use in slot.get("component_use", {}).values() for c in use})
         stacked = (loras or {}).get(slot["path"], [])
         if stacked:
-            missing = [lora for lora, _ in stacked if lora not in manifests]
+            # A LoRA by its ref, or by a held checkpoint a slot was bound to (`Weights.ref`, cl-1281).
+            missing = [lora for lora, _ in stacked if lora not in manifests and lora not in manifests.values()]
             if missing:
                 raise Failed(f"the fixture builds no LoRA {', '.join(missing)} for {slot['path']}")
-            manifest = compose(store, manifest, [(lora, manifests[lora], strength) for lora, strength in stacked], wanted)
+            manifest = compose(store, manifest, [(lora, manifests.get(lora, lora), strength) for lora, strength in stacked], wanted)
             ref = "+".join([ref, *(lora for lora, _ in stacked)])
         components = held(manifest, store)
         missing = [c for c in wanted if c not in components]
@@ -735,7 +737,7 @@ def differ(a: list[float], b: list[float]) -> tuple[float, float]:
 
 
 def raw_video(path: Path, facts: dict[str, Json]) -> dict[str, npt.NDArray[np.generic]]:
-    """The Runtime's sealed RGB8/planar-F32 snapshot, before TensorD's MP4 post phase."""
+    """The Runtime's sealed RGB8/planar-F32 snapshot, before Engine's MP4 post phase."""
     shape = facts.get("shape")
     if not isinstance(shape, list) or len(shape) != 4:
         raise Failed(f"{path.name} has no four-axis video shape")
@@ -1197,17 +1199,17 @@ def main() -> int:
     executors: dict[int, Executor] = {}
     loaded: set[tuple[int, str]] = set()
     module = interface["application"].split(":")[0]
-    #: the package's functions its orchestrators call, as TensorD lists them on a Start (`calls::call_interfaces`)
+    #: the package's functions its orchestrators call, as Engine lists them on a Start (`calls::call_interfaces`)
     calls: list[CallRow] = [{"module": module, "export": export, "self": True} for export in sorted(
         {str(call.get("function")) for row in interface["entrypoints"] for call in row.get("calls", [])})]
     children: dict[str, Executor] = {}
 
-    #: a call that constructs nothing loads one binding naming only its package, as TensorD sends it
+    #: a call that constructs nothing loads one binding naming only its package, as Engine sends it
     weightless: Binding = {"application": interface["application"], "package_interface": str(interface_path)}
 
     def run_child(export: str, request: dict[str, Json], files: dict[str, tuple[Path, str]], child: str,
                   loras: Loras) -> tuple[Reply, Path]:
-        """A child call through the child executor, as TensorD runs it on its own (GPU) executor: the callee's slots
+        """A child call through the child executor, as Engine runs it on its own (GPU) executor: the callee's slots
         bound (with the LoRAs the call stacks) and loaded once, its input files granted where its request names them."""
         row = entries.get(export)
         if row is None:
@@ -1298,9 +1300,13 @@ def main() -> int:
                 spool.mkdir(parents=True)
                 invoke: Invoke = {"cmd": "invoke", "request_id": request, "entrypoint": entry, "spool": str(spool),
                                   "construction": construction, "deadline_s": 1800, "inputs": granted}
-                if "sources" in cell:
-                    invoke |= {"sources": {k: manifests[ref] for k, ref in cell["sources"].items()},
-                               "weights": cell.get("weights", {}), "operation": f"{package}/{entry}"}
+                # Each raw Weights slot the fixture builds (its default, or the cell's choice), as Engine hands each one it
+                # holds (`gpu_service.rs`, `PlanSource`); one it builds none of goes unbound, as a slot its needs rule rules out.
+                sources = {slot["path"].rsplit(".", 1)[-1]: manifest for slot in row.get("models", [])
+                           if slot.get("weights") and (manifest := built(chosen, slot)) is not None}
+                sources |= {k: manifests[ref] for k, ref in cell.get("sources", {}).items()}
+                if sources or "sources" in cell:
+                    invoke |= {"sources": sources, "weights": cell.get("weights", {}), "operation": f"{package}/{entry}"}
                 executor.items.clear()
                 # A client watches every attempt's previews: each `preview` line runs on the loop's real layout. A tiny
                 # fixture's latents have a few channels, not its VAE's: that alone is what such a line may say.
@@ -1308,7 +1314,7 @@ def main() -> int:
                 executor.preview_said.clear()
                 if executor.previewing:
                     executor.send({"cmd": "preview", "request_id": request, "for_ms": 3_600_000})
-                # TensorD answers every attempt's durable requests: a call, a GPU release, a stage memo.
+                # Engine answers every attempt's durable requests: a call, a GPU release, a stage memo.
                 broker = executor.broker = Broker(request, spool, run_child, files_at)
                 executor.broker.held |= {g["digest"]: Path(g["local"]) for g in granted.values()}  # it may pass them on
                 executor.broker.types |= {g["digest"]: g["media_type"] for g in granted.values()}

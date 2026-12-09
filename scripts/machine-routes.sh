@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# TensorD's router and the machine API document (crates/tensord/api/openapi.yaml) name the same routes, by method and
+# The engine's router and the machine API document (crates/engine/api/openapi.yaml) name the same routes, by method and
 # path (parameter names aside), both ways; and every route the machine client calls is in the document.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-doc=$root/crates/tensord/api/openapi.yaml
-routers=("$root/crates/tensord/src/api/http.rs" "$root/crates/tensord/src/api/server.rs")
+doc=$root/crates/engine/api/openapi.yaml
+routers=("$root/crates/engine/src/api/http.rs" "$root/crates/engine/src/api/server.rs")
 client=$root/crates/calcifer/src/machine_client.rs
 shape() { sed -E 's/\{[^}]*\}/{}/g' | sort -u; }
 fail() { echo "machine-routes: $*" >&2; exit 1; }
@@ -39,8 +39,8 @@ called=$(resolve <<<"$calls" | shape)
 ! printf '%s\n%s\n' "$served" "$called" | grep -q '^?' || fail "a route names a path:: constant api::machine does not have"
 drift=
 differ() { [ -z "$2" ] || drift+=$(printf '\n%s:\n%s' "$1" "$2"); }
-differ "TensorD serves, the document lacks" "$(comm -23 <(echo "$served") <(echo "$documented"))"
-differ "the document has, TensorD does not serve" "$(comm -13 <(echo "$served") <(echo "$documented"))"
+differ "the engine serves, the document lacks" "$(comm -23 <(echo "$served") <(echo "$documented"))"
+differ "the document has, the engine does not serve" "$(comm -13 <(echo "$served") <(echo "$documented"))"
 differ "the client calls, the document lacks" "$(comm -23 <(echo "$called") <(echo "$documented"))"
 [ -z "$drift" ] || fail "the routes drifted:$drift"
-echo "machine-routes: TensorD serves the document's $(wc -l <<<"$documented") routes; the client calls $(wc -l <<<"$called") of them"
+echo "machine-routes: the engine serves the document's $(wc -l <<<"$documented") routes; the client calls $(wc -l <<<"$called") of them"

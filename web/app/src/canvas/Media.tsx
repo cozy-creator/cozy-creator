@@ -1,19 +1,22 @@
 import { useQuery } from "@tanstack/react-query"
+import { isControl } from "../ui/press"
 import { createPortal } from "react-dom"
 import { type CSSProperties, type PointerEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { parseLink, Player as MachinePlayer } from "../../../player/cozy-webrtc.js"
 import type { Client } from "../api/client"
 import { runFullQuery, runQuery } from "../api/queries"
-import { THUMB_TRIES, thumbPending, thumbWait, whenThumb } from "../api/thumbs"
-import type { Playback } from "../api/transport"
+import { type LatentWatch, watchLatent } from "../api/latents"
+import { type HeldPreview, heldPreview } from "../api/thumbs"
+import type { HeldMedia, Playback } from "../api/transport"
 import { useConnection } from "../app/Connection"
+import { mediaEpoch, retireMedia, useAskedImage } from "../app/media"
 import type { MainFile } from "../api/calcifer"
 import { useCanvasStore } from "./context"
 import type { ElementView } from "./CanvasStore"
 import { fieldsOf } from "./controls"
 import { Icon, type IconName } from "../ui/Icon"
 import { tabShown, useSignal } from "../ui/signal"
-import { aspectOf, faceOf, hexOf, makes, makingRun, type Shown, shownOf, valueIn, valuesOf, watched } from "./shown"
+import { aspectOf, faceOf, hexOf, makes, makingRun, sentPictures, type Shown, shownOf, valueIn, valuesOf, watched } from "./shown"
 import { chipWords, lineOf, mentionsIn, withMentions } from "./text"
 import { isSelf } from "./versions"
 import { streamedWords } from "./streamed"
@@ -37,19 +40,17 @@ const FULL = 2048
 /** A video's frames each, wherever a strip is drawn at rest: a box's hover, a clip. */
 const STRIP_WIDTH = 256
 
-const mediaEpoch = new Map<string, number>()
 const mediaKey = (project: string | null, key: string) => `${project ?? ""}\0${key}`
 /** A project's view closed (its vault locked): what this page drew of it is forgotten, and what it's still asking for is let go. */
 export function revokeProjectMedia(project: string) {
-  mediaEpoch.set(project, (mediaEpoch.get(project) ?? 0) + 1)
+  retireMedia(project)
   const prefix = `${project}\0`
   for (const key of arrived) if (key.startsWith(prefix)) arrived.delete(key)
 }
 
 /**
  * A thumbnail Calcifer keeps in the project, made as its file landed (cl-982): with no width, what the canvas and every list draw of a
- * picture or a video. Each is asked for at once, as reading it is all Calcifer does. One not made yet (202 thumb_pending) is asked again
- * when Calcifer says it's there, and one whose file is still on its way here, later each time, before it says there's none.
+ * picture or a video. Asked for as every file is (`useAskedImage`).
  */
 export function Thumb({
   sha256,
@@ -77,67 +78,18 @@ export function Thumb({
   onSize?: (aspect: number) => void
   onShown?: () => void
 }) {
-  const { client, bridge, privateViewEpoch, signedOut } = useConnection()
+  const { client } = useConnection()
   const store = useCanvasStore()
-  const [image, setImage] = useState<{ path: string; src: string; request: number; live: () => boolean; failed: () => void }>()
   const [loaded, setLoaded] = useState<string>()
-  const nextRequest = useRef(0)
-  const [failedPath, setFailedPath] = useState<string>()
   const projectId = store.projectId
   const width = exact ? cardWidth : strip ? STRIP_WIDTH : undefined
   const drawn = mediaKey(projectId, `${sha256}:${width ?? "picture"}`)
-  const base = projectId ? client.thumb(projectId, sha256, width, strip, wave) : undefined
-  const [tries, setTries] = useState<{ base?: string; n: number }>({ n: 0 })
-  const attempt = tries.base === base ? tries.n : 0
-  const path = base && attempt ? `${base}&try=${attempt}` : base
-  const latestPath = useRef(path)
-  latestPath.current = path
-  const retries = useRef<{ base?: string; errors: number; pending: number }>({ errors: 0, pending: 0 })
-  useEffect(() => {
-    if (!path || !projectId) return
-    let live = true, checking = false
-    let wait: (() => void) | undefined
-    let probe: AbortController | undefined
-    const epoch = mediaEpoch.get(projectId) ?? 0
-    const projectEpoch = bridge.projectEpoch(projectId)
-    const request = ++nextRequest.current
-    const current = () => live && !probe?.signal.aborted && nextRequest.current === request && latestPath.current === path
-      && store.active && store.projectId === projectId && !signedOut.get() && (mediaEpoch.get(projectId) ?? 0) === epoch && bridge.projectEpoch(projectId) === projectEpoch
-    if (retries.current.base !== base) retries.current = { base, errors: 0, pending: 0 }
-    const retry = retries.current
-    const failed = async (checkPending: boolean) => {
-      if (!current() || checking) return
-      checking = true
-      let pending = false
-      if (checkPending) {
-        probe = new AbortController()
-        try { pending = await thumbPending(client.transport, path, probe.signal) } catch { /* An unknown failure still uses the bounded error budget. */ }
-      }
-      if (!current()) return
-      if (pending) { retry.errors = 0; retry.pending = Math.min(5, retry.pending + 1) }
-      else if (++retry.errors >= THUMB_TRIES) { setFailedPath(path); return }
-      setImage(undefined)
-      wait = whenThumb(projectId, sha256, thumbWait(pending ? retry.pending : retry.errors), () => {
-        wait = undefined
-        if (current()) setTries({ base, n: attempt + 1 })
-      })
-    }
-    const stop = () => { live = false; probe?.abort(); wait?.() }
-    const unwatch = privateViewEpoch.subscribe(() => { if (bridge.projectEpoch(projectId) !== projectEpoch) stop() })
-    const unsign = signedOut.subscribe(() => { if (signedOut.get()) stop() })
-    void client.transport.src(path).then((src) => {
-      if (!current()) { if (src.startsWith("blob:")) URL.revokeObjectURL(src); return }
-      setFailedPath(undefined)
-      setImage({ path, src, request, live: current, failed: () => { void failed(true) } })
-    }, () => { void failed(false) })
-    return () => {
-      unwatch(); unsign(); stop()
-    }
-  }, [client, bridge, privateViewEpoch, signedOut, store, projectId, path])
+  const path = projectId ? client.thumb(projectId, sha256, width, strip, wave) : undefined
+  const image = useAskedImage(projectId, sha256, path, () => store.active && store.projectId === projectId)
   // A strip that can't be made leaves the poster under it as it was.
-  if (path && failedPath === path) return strip || wave ? null : <span className="media-note">No preview</span>
-  const waiting = pulse && loaded !== path ? <span className="thumb-wait" /> : null
-  if (!image || failedPath === image.path) return waiting
+  if (image.failed) return strip || wave ? null : <span className="media-note">No preview</span>
+  const waiting = pulse && loaded !== image.src ? <span className="thumb-wait" /> : null
+  if (!image.src) return waiting
   return (
     <>
     {waiting}
@@ -148,18 +100,13 @@ export function Thumb({
       className={`${className ?? ""} ${arrived.has(drawn) ? "" : "arrives"}`}
       draggable={false}
       style={frame === undefined ? undefined : { transform: `translateX(${(-frame * 100) / (strip ?? 1)}%)` }}
-      onError={() => {
-        if (image.path !== path || !image.live()) return
-        image.failed()
-      }}
+      onError={image.onError}
       onLoad={(event) => {
-        if (image.path !== path || !image.live()) return
         const { naturalWidth, naturalHeight } = event.currentTarget
         if (naturalWidth && naturalHeight) onSize?.(naturalWidth / naturalHeight)
-        retries.current.errors = 0
-        retries.current.pending = 0
+        image.onLoad()
         arrived.add(drawn)
-        setLoaded(image.path)
+        setLoaded(event.currentTarget.src)
         onShown?.()
       }}
     />
@@ -205,7 +152,7 @@ export function usePreview(video: boolean, initialHover?: PreviewHover) {
     const underPointer = () => {
       const element = target.current
       const hit = document.elementFromPoint(initialHover.x, initialHover.y)
-      return Boolean(element && hit && element.contains(hit) && !hit.closest("button,input,select,textarea,[contenteditable],.nm"))
+      return Boolean(element && hit && element.contains(hit) && !isControl(hit))
     }
     initialHover.signal.addEventListener("abort", end, { once: true })
     if (resting.current === undefined && underPointer()) {
@@ -242,60 +189,58 @@ export function usePreview(video: boolean, initialHover?: PreviewHover) {
   }
 }
 
-/** `path`'s bytes in this page's memory while it's shown (Transport.media, cl-1215): the URL for a `<video>`'s src, holding no connection to
- *  Calcifer as it plays, loops and seeks. Undefined until they're here; the last let go once the next is drawn in its place. */
-export function useHeldMedia(path: string | undefined): string | undefined {
+/** `path`'s URL for a `<video>` that shows it (`show`, Transport.media): asked of Calcifer in pieces, it holds no connection as it plays,
+ *  loops and seeks (cl-1220). Undefined until it's given; the last let go once the next is drawn in its place, its element emptied first
+ *  (cl-1314). */
+export function useHeldMedia(path: string | undefined): HeldMedia | undefined {
   const { client } = useConnection()
-  const [held, setHeld] = useState<{ path: string; url: string; release(): void } | null>(null)
+  const [held, setHeld] = useState<{ path: string; media: HeldMedia } | null>(null)
   useEffect(() => {
     if (!path) return
     let live = true
-    void client.transport.media(path).then((one) => {
-      if (live) setHeld({ path, ...one })
-      else one.release()
+    void client.transport.media(path).then((media) => {
+      if (live) setHeld({ path, media })
+      else media.release()
     }, () => {})
     return () => {
       live = false
     }
   }, [client, path])
-  useEffect(() => () => held?.release(), [held])
-  return held && held.path === path ? held.url : undefined
+  useEffect(() => () => held?.media.release(), [held])
+  return held && held.path === path ? held.media : undefined
 }
-
-/** Previews that couldn't play, by hash, and until when a hover doesn't ask again: a file still arriving has one soon. */
-const unpreviewable = new Map<string, number>()
-const PREVIEW_TRIES = 4
-const PREVIEW_AGAIN_MS = 30_000
 
 /**
  * A video's preview over its poster: a few seconds from the poster's frame on, silent and looping, which Calcifer made once as the file
- * landed. Nothing loads before the hover, it shows from its first frame, and it goes with the hover or with its tile.
+ * landed. Nothing loads before the hover, it shows from its first frame, and it goes with the hover or with its tile. One asked for before
+ * it's made waits for it (`heldPreview`).
  */
 export function Preview({ sha256 }: { sha256: string }) {
   const { client } = useConnection()
   const store = useCanvasStore()
   const [playing, setPlaying] = useState(false)
-  const [attempt, setAttempt] = useState(0)
-  const [failed, setFailed] = useState<string>()
+  const [held, setHeld] = useState<HeldMedia>()
   const element = useRef<HTMLVideoElement>(null)
-  const retry = useRef<number | undefined>(undefined)
-  useEffect(() => () => clearTimeout(retry.current), [])
+  const asking = useRef<HeldPreview>(undefined)
   const projectId = store.projectId
-  const [wanted] = useState(() => (unpreviewable.get(sha256) ?? 0) <= Date.now())
-  const path = projectId && wanted ? client.preview(projectId, sha256) : undefined
-  const held = useHeldMedia(path && (attempt ? `${path}&try=${attempt}` : path))
-  const src = held !== failed ? held : undefined
+  useEffect(() => {
+    if (!projectId) return
+    const preview = (asking.current = heldPreview(client.transport, projectId, sha256, client.preview(projectId, sha256), setHeld))
+    return () => preview.stop()
+  }, [client, projectId, sha256])
+  useEffect(() => () => held?.release(), [held])
+  const src = held?.url
   // Its bytes and decoder go with it, not when it's collected.
   useEffect(() => {
     const el = element.current
-    if (!el || !src) return
-    el.src = src
+    if (!el || !held) return
+    held.show(el)
     el.play().catch(() => {})
     return () => {
       el.removeAttribute("src")
       el.load()
     }
-  }, [src])
+  }, [held])
   if (!src) return null
   return (
     <video
@@ -309,10 +254,8 @@ export function Preview({ sha256 }: { sha256: string }) {
       onPlaying={() => setPlaying(true)}
       onError={(event) => {
         if (event.currentTarget.error?.code === MediaError.MEDIA_ERR_NETWORK) return
-        setFailed(src)
-        // Made on its first ask, or its file still arriving: asked again while the pointer rests, then not for a while.
-        if (attempt + 1 < PREVIEW_TRIES) retry.current = window.setTimeout(() => setAttempt(attempt + 1), 1000 * 2 ** attempt)
-        else unpreviewable.set(sha256, Date.now() + PREVIEW_AGAIN_MS)
+        setHeld(undefined)
+        asking.current?.failed()
       }}
     />
   )
@@ -374,13 +317,16 @@ export function viewable(view: ElementView | undefined): boolean {
   return shown.field === "image" ? !shown.absent && FILE.test(shown.path) : shown.field === "video" && Boolean(sourceOf(view, shown))
 }
 
-/** Played on click, or at once with `auto`: a file Calcifer serves, by its API path, played from this page's memory (cl-1215), or one straight from a machine. */
+/** Played on click, or at once with `auto`: a file Calcifer serves, by its API path, asked of it in pieces (cl-1220), or one straight from a machine. */
 /** `controller`: in Focus, the one transport and track drive it (cl-965), so it has no controls of its own, and a file opens at once to show
  *  its own frame at its own size, not the poster's small one stretched over it (cl-1080; Paul, 11-16). */
-export function Player({ field, path, machine, seek, auto, from, onTime, controller }: { field: string; path?: string; machine?: { project: string; run: number; output: string }; seek?: ElementView["seek"]; auto?: boolean; from?: number; onTime?(seconds: number): void; controller?: VideoPlayback }) {
+export function Player({ field, path, machine, sound, seek, auto, from, onTime, controller }: { field: string; path?: string; machine?: { project: string; run: number; output: string }; sound?: { project: string; sha256: string }; seek?: ElementView["seek"]; auto?: boolean; from?: number; onTime?(seconds: number): void; controller?: VideoPlayback }) {
   const { client, stream } = useConnection()
   const [state, setState] = useState<"idle" | "waiting" | "playing" | "unplayable">("idle")
   const [why, setWhy] = useState("This browser can't play it")
+  const [converted, setConverted] = useState(false)
+  const soundProject = sound?.project
+  const soundSha = sound?.sha256
   const element = useRef<HTMLVideoElement & HTMLAudioElement>(null)
   const stopRef = useRef<() => void>(() => {})
   const wanted = useRef<number | null>(from ?? null)
@@ -459,9 +405,29 @@ export function Player({ field, path, machine, seek, auto, from, onTime, control
     stopRef.current = stop
     const el = element.current
     if (!el) return stop()
-    // Every video in every tab plays at once: a file's bytes are in this page's memory, holding no connection to Calcifer (cl-1215; Paul,
+    // Every video in every tab plays at once: a file asked of Calcifer in pieces holds no connection to it (cl-1220; Paul,
     // 11-18: "why can't I have all 3 videos playing at the same time?").
-    void (path !== undefined ? client.transport.play(path, el) : fromMachine(client, machine!, el, waiting.signal, failed))
+    // A sound this browser can't decode plays Calcifer's FLAC copy of it (its `preview`), asked for as every preview is: one still being
+    // made waits for its `thumb` event, and one that can't be made can't be played.
+    const copy = (project: string, sha256: string) => new Promise<Playback>((resolve, reject) => {
+      let asked: HeldPreview | undefined, done = false
+      const end = (then: () => void) => { if (done) return; done = true; asked?.stop(); then() }
+      asked = heldPreview(client.transport, project, sha256, client.preview(project, sha256), (held) => {
+        if (done) return held.release()
+        end(() => {
+          held.show(el)
+          resolve({ stop: () => held.release() })
+        })
+      }, () => end(() => reject(new Error("This browser can't play it"))))
+      // Unavailable already, it was told so before it was held.
+      if (done) asked.stop()
+      waiting.signal.addEventListener("abort", () => end(() => reject(waiting.signal.reason)), { once: true })
+    })
+    const open = async () => {
+      if (path === undefined) return fromMachine(client, machine!, el, waiting.signal, failed)
+      return converted && soundProject && soundSha ? copy(soundProject, soundSha) : client.transport.play(path, el)
+    }
+    void open()
       .then((opened) => {
         if (waiting.signal.aborted) return opened.stop()
         playback = opened
@@ -475,7 +441,7 @@ export function Player({ field, path, machine, seek, auto, from, onTime, control
       .catch((error: unknown) => {
         if (!waiting.signal.aborted) failed(error instanceof Error ? error.message : String(error))
       })
-  }, [state, client, path, machine?.project, machine?.run, machine?.output])
+  }, [state, client, path, machine?.project, machine?.run, machine?.output, converted, soundProject, soundSha])
 
   if (state === "unplayable") return <span className="media-note over">{why}</span>
   if (state === "idle") {
@@ -493,6 +459,7 @@ export function Player({ field, path, machine, seek, auto, from, onTime, control
       <Tag
         ref={element}
         className={`live canvas-control ${field}`}
+        data-looked-at={field === "video" ? "" : undefined}
         controls={!controller}
         playsInline={field === "video"}
         preload={shows ? "auto" : "none"}
@@ -506,8 +473,14 @@ export function Player({ field, path, machine, seek, auto, from, onTime, control
         onEnded={field === "video" ? undefined : () => stopRef.current()}
         onError={() => {
           const el = element.current
-          // Bytes that didn't come are Calcifer's to fix by coming back. Bytes this browser can't decode, it can't.
-          if (path !== undefined && el?.getAttribute("src") && el.error?.code !== MediaError.MEDIA_ERR_NETWORK && stream.health.get().state === "live") setState("unplayable")
+          // A browser without this file's audio codec can use a playable project-local copy.
+          if (path !== undefined && el?.getAttribute("src") && el.error?.code !== MediaError.MEDIA_ERR_NETWORK && stream.health.get().state === "live") {
+            if (soundProject && soundSha && !converted && (el.error?.code === MediaError.MEDIA_ERR_DECODE || el.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED)) {
+              stopRef.current()
+              setConverted(true)
+              setState("waiting")
+            } else setState("unplayable")
+          }
         }}
       />
       {field === "audio" && <button type="button" className="stop canvas-control" aria-label="Stop" title="Stop" onClick={() => stopRef.current()}>
@@ -541,13 +514,8 @@ interface Way {
   rendering?: boolean
 }
 
-/** How often a rendering box asks its run's machine for a preview while none comes: the machine makes them only while asked, and this tab
- *  asks only while it's in view. */
-const PREVIEW_ASK_MS = 8000
-
-/** What its run is making, faded under how far it's got (cr-282): the newest picture its machine made of the latents. Asked for as
- *  each new one is made, and every few seconds while none is, which is what keeps the machine making them; an answer with no new
- *  one leaves the last in place. The take replaces it. */
+/** What its run is making, faded under how far it's got (cr-282): the newest picture its machine made of the latents, watched while its run
+ *  goes and this tab is seen (`watchLatent`, asked of Calcifer once for this and the board's card). The take replaces it. */
 function LatentPreview({ view, number }: { view: ElementView; number: number }) {
   const { client } = useConnection()
   const store = useCanvasStore()
@@ -559,42 +527,27 @@ function LatentPreview({ view, number }: { view: ElementView; number: number }) 
   const inView = useSignal(tabShown)
   const asking = running && inView
   const newest = run?.progress?.preview ?? 0
-  const [ask, setAsk] = useState(0)
   const [shown, setShown] = useState<{ url: string; tag: string }>()
-  const held = useRef<{ url: string; tag: string }>(undefined)
+  const watch = useRef<LatentWatch>(undefined)
   useEffect(() => {
-    if (asking) setAsk((n) => n + 1)
-  }, [asking, newest])
-  useEffect(() => {
-    if (!asking) return
-    const timer = setInterval(() => setAsk((n) => n + 1), PREVIEW_ASK_MS)
-    return () => clearInterval(timer)
-  }, [asking])
-  useEffect(() => {
-    if (!project || !asking || !ask) return
-    const epoch = mediaEpoch.get(project) ?? 0
-    const asked = new AbortController()
-    const tag = held.current?.tag
-    void (async () => {
-      const response = await client.transport.fetch(client.runPreview({ project, run: number }), { signal: asked.signal, headers: tag ? { "If-None-Match": tag } : {} })
-      const now = response.headers.get("etag")
-      if (response.status !== 200 || !now || now === tag) return
-      const blob = await response.blob()
-      if (asked.signal.aborted || !store.active || store.projectId !== project || (mediaEpoch.get(project) ?? 0) !== epoch) return
-      const picture = { url: URL.createObjectURL(blob), tag: now }
-      if (held.current) URL.revokeObjectURL(held.current.url)
-      held.current = picture
-      setShown(picture)
-    })().catch(() => {})
-    return () => asked.abort()
-  }, [client, store, project, number, asking, ask])
-  useEffect(() => {
-    setShown(undefined)
+    if (!project) return
+    const epoch = mediaEpoch(project)
+    let url: string | undefined
+    const watching = (watch.current = watchLatent(client, project, number, (picture) => {
+      if (!store.active || store.projectId !== project || mediaEpoch(project) !== epoch) return
+      if (url) URL.revokeObjectURL(url)
+      url = URL.createObjectURL(picture.blob)
+      setShown({ url, tag: picture.tag })
+    }))
     return () => {
-      if (held.current) URL.revokeObjectURL(held.current.url)
-      held.current = undefined
+      watching.stop()
+      watch.current = undefined
+      if (url) URL.revokeObjectURL(url)
+      setShown(undefined)
     }
-  }, [project, number])
+  }, [client, store, project, number])
+  useEffect(() => watch.current?.wanted(asking), [asking, project, number])
+  useEffect(() => watch.current?.newest(newest), [newest, project, number])
   if (!shown || !project || !store.active) return null
   return (
     <div className="latent-preview" data-preview={shown.tag}>
@@ -810,27 +763,6 @@ export function Spread({ pictures, cardWidth, className }: { pictures: SpreadPic
   )
 }
 
-/** The pictures and videos a run was sent, by their files, from every prompt it was sent (binder.rs `prompt`: a Shot's summary and its
- *  beats alike), each once: none when no prompt says anything of them. */
-function sentPictures(input: unknown): string[] | undefined {
-  const found = new Set<string>()
-  let said = false
-  const walk = (value: unknown) => {
-    if (Array.isArray(value)) return value.forEach(walk)
-    if (!value || typeof value !== "object") return
-    const references = (value as { references?: unknown }).references
-    if (Array.isArray(references)) {
-      said = true
-      for (const reference of references as ({ type?: unknown; file?: unknown } | null)[]) {
-        if ((reference?.type === "image" || reference?.type === "video") && typeof reference.file === "string" && /^(sha256:)?[0-9a-f]{64}$/i.test(reference.file)) found.add(reference.file)
-      }
-    }
-    Object.values(value).forEach(walk)
-  }
-  walk(input)
-  return said ? [...found] : undefined
-}
-
 /** An image or a video being made, at rest (cl-940; cl-947 for a video's summary, Paul 11-12): the pictures its run reads, full-bleed,
  *  each at full height side by side, and the start of the words it was sent (an image's prompt, a Shot's summary) over a scrim, its
  *  mentions marked as the editor marks them. The run's own words and pictures, not the box's since; with no run yet, the box's own, which
@@ -987,6 +919,7 @@ export function Media({ view, name, cardWidth, restWidth = cardWidth, children, 
           field={field}
           path={"path" in source ? client.file(store.projectId, source.path) : undefined}
           machine={"run" in source ? { ...source, project: store.projectId } : undefined}
+          sound={field === "audio" && here ? { project: store.projectId, sha256: here.sha256 } : undefined}
           seek={view.seek}
           onTime={field === "video" ? (seconds) => store.patch(name, { scrub: seconds }) : undefined}
           auto={playsOn !== undefined}
@@ -1017,10 +950,14 @@ function Glimpse({ glimpse, failed, open, playhead, controller }: { glimpse: Non
   const { client } = useConnection()
   const store = useCanvasStore()
   const [src, setSrc] = useState<string>()
-  // A video revision's bytes in the page's memory (cl-1215); the one before let go once this one is drawn in its place.
-  const [held, setHeld] = useState<{ release(): void } | null>(null)
+  // A video revision's URL (Transport.media), shown by its element; the one before let go once this one is drawn in its place, its element
+  // emptied first if it still showed it (cl-1314).
+  const [held, setHeld] = useState<Pick<HeldMedia, "show" | "release"> | null>(null)
   useEffect(() => () => held?.release(), [held])
   const element = useRef<HTMLVideoElement>(null)
+  useLayoutEffect(() => {
+    if (held && element.current) held.show(element.current)
+  }, [held])
   const resume = useRef<{ at: number; playing: boolean } | null>(null)
   // The revision its element plays: the newest may still be on its way.
   const playing = useRef(0)
@@ -1029,16 +966,16 @@ function Glimpse({ glimpse, failed, open, playhead, controller }: { glimpse: Non
     if (!store.projectId) { setSrc(undefined); return }
     let live = true
     const path = client.output({ project: store.projectId, run: glimpse.run }, glimpse.output, glimpse.index, glimpse.rev)
-    void (glimpse.media === "video" ? client.transport.media(path) : client.transport.src(path).then((url) => ({ url, release() {} }))).then(({ url, release }) => {
-      if (!live) return release()
+    void (glimpse.media === "video" ? client.transport.media(path) : client.transport.src(path).then((url) => ({ url, show() {}, release() {} }))).then((one) => {
+      if (!live) return one.release()
       // Where it is now, else where it last was: its element redrawn, or a revision before still on its way.
       const el = element.current
       const was = glimpsedAt.get(key)
       resume.current = el?.currentSrc && !resume.current ? { at: el.currentTime, playing: !el.paused }
         : was && was.rev < glimpse.rev ? { at: was.at, playing: was.playing } : resume.current
       playing.current = glimpse.rev
-      setHeld({ release })
-      setSrc(url)
+      setHeld(one)
+      setSrc(one.url)
     }, () => {})
     return () => {
       live = false
@@ -1079,6 +1016,7 @@ function Glimpse({ glimpse, failed, open, playhead, controller }: { glimpse: Non
             ref={element}
             src={src}
             className={open ? "canvas-control" : undefined}
+            data-looked-at={open ? "" : undefined}
             muted={!open}
             loop={!open}
             autoPlay={!open}

@@ -1,0 +1,2249 @@
+//! Zero-Python Rust SDXL flagship UNet (`UNet2DConditionModel`, 1,680 tensors) +
+//! shared Conv2d `AutoencoderKL` (SDXL `z=4`) & `AutoencoderKLFlux2` (`z=32`) VAE decoder
+//! built cleanly on `strassen::v1` (`#![forbid(unsafe_code)]`).
+//!
+//! Single source of truth: [`SdxlUnet::load`] drives both live execution (CPU & CUDA with
+//! automatic VMM streaming and per-stage `StepGraph` capture/replay) and offline checkpoint
+//! manifests ([`SdxlModel::expected_tensors`] / [`SdxlModel::block_groups`]).
+
+#![forbid(unsafe_code)]
+#![deny(unreachable_pub)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+pub mod clip;
+pub mod controlnet;
+pub mod inpaint;
+pub mod ip_adapter;
+pub mod options;
+pub mod png;
+pub mod runner;
+pub mod scheduler;
+pub mod vae;
+
+pub use crate::clip::{
+    ClipActivation, ClipTextConfig, ClipTextEncoder, ClipTextEncoderModel, ClipTextEncoderOutput,
+    SdxlClipTokenizerPair, SdxlConditioning, SdxlEncodedPrompt, SdxlPromptEncoder,
+    SdxlTokenizedPrompt,
+};
+pub use crate::inpaint::{
+    InpaintCropRegion, MaskBlurKernel, PreparedInpaintMasks, SDXL_INPAINT_BOX_BLUR_PASSES,
+    SDXL_INPAINT_DEFAULT_FADE_PX, SDXL_INPAINT_DEFAULT_GROW_PX, SDXL_INPAINT_MAX_BLUR_SIGMA,
+    SDXL_INPAINT_UNET_4CH, SDXL_INPAINT_UNET_9CH, SDXL_INPAINT_UNET_OUT_CH, SdxlInpaintConfig,
+    SdxlInpaintUnetMode,
+    blend_inpaint_latents_f32, blend_inpaint_latents_tensor, box_blur_mask_separable_f32,
+    build_inpaint_9ch_unet_input_f32, build_inpaint_9ch_unet_input_tensor,
+    composite_inpaint_chw_f32, composite_inpaint_rgb_u8, compute_padding_mask_crop, crop_rgb_u8,
+    dilate_mask_separable_f32, downsample_mask_area_f32, feather_inpaint_mask_f32,
+    gaussian_blur_mask_separable_f32, inpaint_blend_dpmpp_step_f32, inpaint_blend_euler_step_f32,
+    prepare_inpaint_masks, restore_rgb_u8, validate_inpaint_unet_channels,
+    validate_inpaint_unet_config,
+};
+pub use crate::options::{
+    SDXL_OWNER_DECISION_TAG, SDXL_RETIRED_FACEID_KEYS, SDXL_RETIRED_HIDIFFUSION_KEYS,
+    parse_sdxl_quant_policy, sdxl_clip_safe_quant_policy, sdxl_unet_default_quant_policy,
+    sdxl_vae_safe_quant_policy, validate_sdxl_option_keys, validate_sdxl_request_map,
+    validate_sdxl_request_options,
+};
+pub use crate::png::{
+    ImageOutputFormat, WEBP_VP8L_MAX_DIMENSION, WebpHeader, decode_webp_lossless_header,
+    decode_webp_lossless_rgba, encode_image_rgb, encode_png_rgb, encode_ppm_rgb, encode_webp_rgb,
+    encode_webp_rgba, write_image_rgb,
+};
+pub use crate::controlnet::{
+    CONTROLNET_UNION_BASE_NUM_TYPES, CONTROLNET_UNION_NUM_DOWN_RESIDUALS,
+    CONTROLNET_UNION_NUM_TYPES, CONTROLNET_UNION_PROMAX_TENSOR_COUNT, ControlNetCondition,
+    ControlNetConditioningEmbedding, ControlNetResiduals, ControlNetStage, ControlNetStageKind,
+    ControlNetUnionConfig, ControlNetUnionMode, ControlNetUnionModel, ControlNetUnionPinned,
+    ResidualAttentionBlock, ResidualAttentionMlp, build_control_type_vector,
+    encode_control_type_embedding_bf16, looks_like_sdxl_controlnet_union,
+    preprocess_control_inpaint_rgba_u8, preprocess_control_rgb_u8,
+};
+pub use crate::ip_adapter::{
+    CLIP_IMAGE_MEAN, CLIP_IMAGE_STD, CLIP_VISION_IMAGE_SIZE, CLIP_VISION_NUM_PATCHES,
+    CLIP_VISION_NUM_TOKENS, CLIP_VISION_PATCH_SIZE, CLIP_VISION_VIT_H_TENSOR_COUNT,
+    ClipVisionAttention, ClipVisionConfig, ClipVisionEmbeddings, ClipVisionEncoder,
+    ClipVisionEncoderLayer, ClipVisionEncoderModel, ClipVisionEncoderOutput, ClipVisionMlp,
+    ClipVisionPinned, IP_ADAPTER_PLUS_SDXL_ATTN_TENSOR_COUNT, IP_ADAPTER_PLUS_SDXL_NUM_SITES,
+    IP_ADAPTER_PLUS_SDXL_RAW_TOTAL_TENSOR_COUNT,
+    IP_ADAPTER_PLUS_SDXL_RESAMPLER_DIFFUSERS_TENSOR_COUNT,
+    IP_ADAPTER_PLUS_SDXL_RESAMPLER_RAW_TENSOR_COUNT, IpAdapterAttnModel, IpAdapterAttnModules,
+    IpAdapterAttnSite, IpAdapterAttnWeights, IpAdapterConditioning, IpAdapterLayout,
+    IpAdapterPlusEncoder, IpAdapterScale, IpAdapterSiteSpec, IpAdapterSteering,
+    PerceiverAttentionBlock, PerceiverKvProj, PerceiverResampler, PerceiverResamplerConfig,
+    PerceiverResamplerModel, PerceiverResamplerModules, clip_shortest_edge_resize_hw,
+    looks_like_clip_vision_vit_h, preprocess_clip_image_rgb_u8, preprocess_clip_images_rgb_u8,
+    reject_unsupported_ip_adapter_component, reject_unsupported_ip_adapter_keys,
+    sdxl_ip_adapter_site_map,
+};
+pub use crate::scheduler::{
+    DpmSolverMultistepConfig, DpmSolverMultistepScheduler, FinalSigmasType, PredictionType,
+};
+pub use crate::vae::{
+    VaeConfig, VaeDecoder, VaeDecoderModel, VaeEncoder, VaeEncoderModel, VaeTileConfig,
+    VaeVariant, check_finite_rgb, flux2_patchify_bn_f32, flux2_unpatchify_bn_f32,
+};
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tensorfs::format::Component;
+
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::graph::{
+    BlockGraphSpec, BlockStreamSchedule, ScheduleVerification, VmmBudget,
+    build_block_stream_schedule, verify_multi_step_schedule,
+};
+use strassen::kernels::{BlockKernelOp, QuantLane};
+use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, TaskKind};
+use strassen::models::{
+    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor, ModelFamily,
+};
+use strassen::nn::{
+    self, AttnSpec, Attention, Conv2d, Conv2dConfig, GroupNorm, LayerNorm, Linear, LinearPrologue,
+};
+use strassen::v1::graph::{StepGraph, geometry_hash};
+use strassen::v1::tensor::{DType, Layout, Tensor};
+use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
+use strassen::weights::CheckpointResolver;
+
+use crate::scheduler::{
+    SdxlSchedulerConfig, build_sdxl_schedule, scale_model_input_factor,
+    sdxl_pack_add_embedding_input_bf16, sdxl_sinusoidal_embedding_bf16, sdxl_time_ids,
+};
+
+/// Spatial latent downsample factor of SDXL's AutoencoderKL (`1024 -> 128`).
+pub const SDXL_LATENT_SCALE: u32 = 8;
+/// Default SDXL CLIP+OpenCLIP text prompt token length.
+pub const SDXL_DEFAULT_TEXT_TOKENS: u32 = 77;
+/// Default SDXL GroupNorm group count.
+pub const SDXL_NORM_NUM_GROUPS: usize = 32;
+/// Default SDXL ResNet GroupNorm epsilon (`1e-5`).
+pub const SDXL_RESNET_NORM_EPS: f32 = 1e-5;
+/// Default SDXL `Transformer2DModel` GroupNorm epsilon (`1e-6`).
+pub const SDXL_ATTN_GROUP_NORM_EPS: f32 = 1e-6;
+/// Default SDXL `BasicTransformerBlock` LayerNorm epsilon (`1e-5`).
+pub const SDXL_LAYER_NORM_EPS: f32 = 1e-5;
+
+/// Typed error surface for `sdxl`.
+#[derive(Debug, thiserror::Error)]
+pub enum SdxlError {
+    #[error("invalid SDXL configuration: {0}")]
+    Config(String),
+    #[error("SDXL weight error: {0}")]
+    Weights(String),
+    #[error("SDXL schedule error: {0}")]
+    Schedule(String),
+    #[error("SDXL CUDA execution error: {0}")]
+    Cuda(String),
+    #[error("tensorfs store error: {0}")]
+    Store(#[from] tensorfs::store::Error),
+    #[error("tensorfs format error: {0}")]
+    Format(#[from] tensorfs::format::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+impl From<strassen_media::MediaError> for SdxlError {
+    fn from(err: strassen_media::MediaError) -> Self {
+        match err {
+            strassen_media::MediaError::Config(msg)
+            | strassen_media::MediaError::Geometry(msg)
+            | strassen_media::MediaError::Codec(msg) => Self::Config(msg),
+            strassen_media::MediaError::Runtime(msg) => Self::Cuda(msg),
+            strassen_media::MediaError::Io(e) => Self::Io(e),
+            strassen_media::MediaError::Json(e) => Self::Json(e),
+        }
+    }
+}
+
+/// Crate-wide result alias for `sdxl`.
+pub type Result<T> = std::result::Result<T, SdxlError>;
+
+/// Exact structural hyperparameters of an SDXL `UNet2DConditionModel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SdxlConfig {
+    pub in_channels: u64,
+    pub out_channels: u64,
+    pub block_out_channels: [u64; 3],
+    pub transformer_layers_per_block: [usize; 3],
+    pub mid_block_transformer_layers: usize,
+    pub head_dim: u64,
+    pub cross_attention_dim: u64,
+    pub time_embed_dim: u64,
+    pub add_embed_in_dim: u64,
+    pub addition_time_embed_dim: usize,
+    pub layers_per_block: usize,
+    pub norm_num_groups: usize,
+}
+
+impl SdxlConfig {
+    pub fn base_1_0() -> Self {
+        Self {
+            in_channels: 4,
+            out_channels: 4,
+            block_out_channels: [320, 640, 1280],
+            transformer_layers_per_block: [0, 2, 10],
+            mid_block_transformer_layers: 10,
+            head_dim: 64,
+            cross_attention_dim: 2048,
+            time_embed_dim: 1280,
+            add_embed_in_dim: 2816,
+            addition_time_embed_dim: 256,
+            layers_per_block: 2,
+            norm_num_groups: SDXL_NORM_NUM_GROUPS,
+        }
+    }
+
+    /// Infer exact [`SdxlConfig`] from a `tensorfs::format::Component` (`component = "unet"`).
+    pub fn from_component(component: &Component) -> Result<Self> {
+        let mut cfg = Self::base_1_0();
+        let json: serde_json::Value =
+            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
+                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let (mut max_tb1, mut max_tb2, mut max_tbm) = (None, None, None);
+
+        for t in &component.tensors {
+            match (t.key.as_str(), t.shape.as_slice()) {
+                ("conv_in.weight", &[c0, ic, _, _]) => {
+                    cfg.block_out_channels[0] = c0;
+                    cfg.in_channels = ic;
+                }
+                ("conv_out.weight", &[oc, _, _, _]) => cfg.out_channels = oc,
+                ("down_blocks.1.resnets.0.conv1.weight", &[c1, _, _, _]) => cfg.block_out_channels[1] = c1,
+                ("down_blocks.2.resnets.0.conv1.weight", &[c2, _, _, _]) => cfg.block_out_channels[2] = c2,
+                ("time_embedding.linear_1.weight", &[te, _]) => cfg.time_embed_dim = te,
+                ("add_embedding.linear_1.weight", &[_, ai]) => cfg.add_embed_in_dim = ai,
+                ("down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_k.weight", &[_, cd]) => {
+                    cfg.cross_attention_dim = cd;
+                }
+                _ => {}
+            }
+            for (prefix, slot) in [
+                ("down_blocks.1.attentions.0.transformer_blocks.", &mut max_tb1),
+                ("down_blocks.2.attentions.0.transformer_blocks.", &mut max_tb2),
+                ("mid_block.attentions.0.transformer_blocks.", &mut max_tbm),
+            ] {
+                if let Some(idx) = t
+                    .key
+                    .strip_prefix(prefix)
+                    .and_then(|r| r.split_once('.'))
+                    .and_then(|(s, _)| s.parse::<usize>().ok())
+                {
+                    *slot = Some(slot.map_or(idx, |m: usize| m.max(idx)));
+                }
+            }
+        }
+        if let Some(m) = max_tb1 {
+            cfg.transformer_layers_per_block[1] = m + 1;
+        }
+        if let Some(m) = max_tb2 {
+            cfg.transformer_layers_per_block[2] = m + 1;
+        }
+        if let Some(m) = max_tbm {
+            cfg.mid_block_transformer_layers = m + 1;
+        }
+        let get_u64 = |k: &str| json.get(k).and_then(serde_json::Value::as_u64);
+        if let Some(v) = get_u64("in_channels") {
+            cfg.in_channels = v;
+        }
+        if let Some(v) = get_u64("out_channels") {
+            cfg.out_channels = v;
+        }
+        if let Some(v) = get_u64("cross_attention_dim") {
+            cfg.cross_attention_dim = v;
+        }
+        if let Some(v) = get_u64("addition_time_embed_dim") {
+            cfg.addition_time_embed_dim = v as usize;
+        }
+        if let Some(v) = get_u64("layers_per_block") {
+            cfg.layers_per_block = v as usize;
+        }
+        if let Some(v) = get_u64("norm_num_groups") {
+            cfg.norm_num_groups = v as usize;
+        }
+        if let Some(arr) = json.get("block_out_channels").and_then(serde_json::Value::as_array) {
+            let vals: Vec<u64> = arr.iter().filter_map(serde_json::Value::as_u64).collect();
+            if vals.len() == 3 {
+                cfg.block_out_channels = [vals[0], vals[1], vals[2]];
+            }
+        }
+        if let Some(arr) = json
+            .get("transformer_layers_per_block")
+            .and_then(serde_json::Value::as_array)
+        {
+            let vals: Vec<usize> = arr
+                .iter()
+                .filter_map(serde_json::Value::as_u64)
+                .map(|v| v as usize)
+                .collect();
+            if vals.len() == 3 {
+                cfg.transformer_layers_per_block = [0, vals[1], vals[2]];
+            }
+        }
+        if cfg.block_out_channels.contains(&0)
+            || cfg.head_dim == 0
+            || !cfg.block_out_channels[1].is_multiple_of(cfg.head_dim)
+            || !cfg.block_out_channels[2].is_multiple_of(cfg.head_dim)
+        {
+            return Err(SdxlError::Config(
+                "invalid SDXL UNet channel or head_dim dimensions".into(),
+            ));
+        }
+        Ok(cfg)
+    }
+
+    #[inline]
+    pub fn num_heads_for(&self, channels: u64) -> usize {
+        (channels / self.head_dim) as usize
+    }
+
+    #[inline]
+    pub fn num_streamed_stages(&self) -> usize {
+        13
+    }
+}
+
+/// Quick structural check identifying an SDXL `UNet2DConditionModel` component.
+pub fn looks_like_sdxl_unet(component: &Component) -> bool {
+    let has = |k: &str| component.tensors.iter().any(|t| t.key == k);
+    has("add_embedding.linear_1.weight")
+        && has("down_blocks.2.attentions.0.transformer_blocks.9.attn2.to_k.weight")
+        && component
+            .tensors
+            .iter()
+            .any(|t| t.key == "conv_in.weight" && t.shape.len() == 4)
+}
+
+/// One sequential streamed execution stage in the SDXL UNet (`0..13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SdxlStageKind {
+    Down0Conv,
+    Down1Stage0,
+    Down1Stage1,
+    Down2Stage0,
+    Down2Stage1,
+    MidBlock,
+    Up0Stage0,
+    Up0Stage1,
+    Up0Stage2,
+    Up1Stage0,
+    Up1Stage1,
+    Up1Stage2,
+    Up2Conv,
+}
+
+impl SdxlStageKind {
+    pub const ALL: [Self; 13] = [
+        Self::Down0Conv,
+        Self::Down1Stage0,
+        Self::Down1Stage1,
+        Self::Down2Stage0,
+        Self::Down2Stage1,
+        Self::MidBlock,
+        Self::Up0Stage0,
+        Self::Up0Stage1,
+        Self::Up0Stage2,
+        Self::Up1Stage0,
+        Self::Up1Stage1,
+        Self::Up1Stage2,
+        Self::Up2Conv,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Down0Conv => "down_blocks.0",
+            Self::Down1Stage0 => "down_blocks.1.stage0",
+            Self::Down1Stage1 => "down_blocks.1.stage1",
+            Self::Down2Stage0 => "down_blocks.2.stage0",
+            Self::Down2Stage1 => "down_blocks.2.stage1",
+            Self::MidBlock => "mid_block",
+            Self::Up0Stage0 => "up_blocks.0.stage0",
+            Self::Up0Stage1 => "up_blocks.0.stage1",
+            Self::Up0Stage2 => "up_blocks.0.stage2",
+            Self::Up1Stage0 => "up_blocks.1.stage0",
+            Self::Up1Stage1 => "up_blocks.1.stage1",
+            Self::Up1Stage2 => "up_blocks.1.stage2",
+            Self::Up2Conv => "up_blocks.2",
+        }
+    }
+}
+
+/// Verified VMM streaming plan for a target GPU VRAM tier.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SdxlVramPlan {
+    pub vram_gib: f64,
+    pub budget: VmmBudget,
+    pub schedule: BlockStreamSchedule,
+    pub verification: ScheduleVerification,
+    pub pinned_bytes: u64,
+    pub total_weight_bytes: u64,
+    pub max_stage_bytes: u64,
+}
+
+// ============================================================================
+// Strassen v1 declarative SDXL UNet blocks (single source of truth!)
+// ============================================================================
+
+/// SDXL UNet ResNet block (`norm1+silu -> conv1 + time_emb_proj -> norm2+silu -> conv2 + skip`).
+#[derive(Debug)]
+pub struct ResnetBlock2D {
+    pub norm1: GroupNorm,
+    pub conv1: Conv2d,
+    pub time_emb_proj: Linear,
+    pub norm2: GroupNorm,
+    pub conv2: Conv2d,
+    pub conv_shortcut: Option<Conv2d>,
+}
+
+impl ResnetBlock2D {
+    pub fn load(
+        w: &WeightLoader,
+        in_c: usize,
+        out_c: usize,
+        time_dim: usize,
+        groups: usize,
+    ) -> strassen::Result<Self> {
+        let conv_shortcut = if in_c != out_c {
+            Some(w.conv2d("conv_shortcut", Conv2dConfig::new(in_c, out_c, (1, 1)))?)
+        } else {
+            None
+        };
+        Ok(Self {
+            norm1: w.group_norm("norm1", groups, in_c, SDXL_RESNET_NORM_EPS)?,
+            conv1: w.conv2d("conv1", Conv2dConfig::new(in_c, out_c, (3, 3)).with_padding((1, 1)))?,
+            time_emb_proj: w.linear_bias("time_emb_proj", time_dim, out_c)?,
+            norm2: w.group_norm("norm2", groups, out_c, SDXL_RESNET_NORM_EPS)?,
+            conv2: w.conv2d("conv2", Conv2dConfig::new(out_c, out_c, (3, 3)).with_padding((1, 1)))?,
+            conv_shortcut,
+        })
+    }
+
+    pub fn forward(&self, ctx: &StepCtx, x: &Tensor, emb_silu: &Tensor) -> strassen::Result<Tensor> {
+        let (b, h, w) = (x.dim(0)?, x.dim(2)?, x.dim(3)?);
+        let out_c = self.conv2.config.out_channels;
+        ctx.scoped_out([b, out_c, h, w], x.dtype(), |s, out| {
+            let mut h1 = self.conv1.forward(s, &self.norm1.forward_silu(s, x)?)?;
+            let t = self.time_emb_proj.forward(s, emb_silu)?;
+            nn::broadcast_channel_add_in_place(s, &mut h1, &t)?;
+            let mut h2 = self.conv2.forward(s, &self.norm2.forward_silu(s, &h1)?)?;
+            if let Some(ref sc) = self.conv_shortcut {
+                let skip = sc.forward(s, x)?;
+                nn::add_in_place(s, &mut h2, &skip)?;
+            } else {
+                nn::add_in_place(s, &mut h2, x)?;
+            }
+            nn::copy_into(s, &h2, out)
+        })
+        .map(|t| t.with_layout(Layout::Nchw))
+    }
+}
+
+/// SDXL `BasicTransformerBlock` (self-attn + cross-attn + GEGLU FFN).
+#[derive(Debug)]
+pub struct BasicTransformerBlock {
+    pub norm1: LayerNorm,
+    pub attn1_q: Linear,
+    pub attn1_k: Linear,
+    pub attn1_v: Linear,
+    pub attn1_out: Linear,
+    pub norm2: LayerNorm,
+    pub attn2_q: Linear,
+    pub attn2_k: Linear,
+    pub attn2_v: Linear,
+    pub attn2_out: Linear,
+    pub norm3: LayerNorm,
+    pub ff_proj: Linear,
+    pub ff_out: Linear,
+    pub attn: Attention,
+}
+
+impl BasicTransformerBlock {
+    pub fn load(
+        w: &WeightLoader,
+        channels: usize,
+        cross_dim: usize,
+        heads: usize,
+        head_dim: usize,
+    ) -> strassen::Result<Self> {
+        let a1 = w.pp("attn1");
+        let a2 = w.pp("attn2");
+        let ff = w.pp("ff.net");
+        let ff_inner = channels * 4;
+        Ok(Self {
+            norm1: w.layer_norm("norm1", channels, SDXL_LAYER_NORM_EPS, true)?,
+            attn1_q: a1.linear("to_q", channels, channels)?,
+            attn1_k: a1.linear("to_k", channels, channels)?,
+            attn1_v: a1.linear("to_v", channels, channels)?,
+            attn1_out: a1.pp("to_out").linear_bias("0", channels, channels)?,
+            norm2: w.layer_norm("norm2", channels, SDXL_LAYER_NORM_EPS, true)?,
+            attn2_q: a2.linear("to_q", channels, channels)?,
+            attn2_k: a2.linear("to_k", cross_dim, channels)?,
+            attn2_v: a2.linear("to_v", cross_dim, channels)?,
+            attn2_out: a2.pp("to_out").linear_bias("0", channels, channels)?,
+            norm3: w.layer_norm("norm3", channels, SDXL_LAYER_NORM_EPS, true)?,
+            ff_proj: ff.pp("0").linear_bias("proj", channels, 2 * ff_inner)?,
+            ff_out: ff.linear_bias("2", ff_inner, channels)?,
+            attn: Attention::new(heads, head_dim),
+        })
+    }
+
+    pub fn forward_in_place(
+        &self,
+        ctx: &StepCtx,
+        x: &mut Tensor,
+        prompt_embeds: &Tensor,
+        batch: usize,
+        hw: usize,
+        text_tokens: usize,
+    ) -> strassen::Result<()> {
+        self.forward_in_place_with_ip_adapter(ctx, x, prompt_embeds, batch, hw, text_tokens, None)
+    }
+
+    /// Execute self-attention, cross-attention (with optional IP-Adapter `to_k_ip`/`to_v_ip`
+    /// steering), and GEGLU FFN in place. When `ip_site` is `None` or its scale is `0.0`, no
+    /// extra projections or SDPA calls are launched (zero overhead, bit-exact with baseline).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_in_place_with_ip_adapter(
+        &self,
+        ctx: &StepCtx,
+        x: &mut Tensor,
+        prompt_embeds: &Tensor,
+        batch: usize,
+        hw: usize,
+        text_tokens: usize,
+        ip_site: Option<(&IpAdapterAttnSite, &Tensor, usize, f32)>,
+    ) -> strassen::Result<()> {
+        let (h, hd) = (self.attn.heads, self.attn.head_dim);
+        let c = h * hd;
+        let rows = batch * hw;
+        // Self-attention
+        ctx.scope(|s| {
+            let n = self.norm1.forward(s, x)?;
+            let q = self.attn1_q.forward(s, &n)?.view([batch, hw, h, hd])?;
+            let k = self.attn1_k.forward(s, &n)?.view([batch, hw, h, hd])?;
+            let v = self.attn1_v.forward(s, &n)?.view([batch, hw, h, hd])?;
+            let ao = self.attn.forward(s, &q, &k, &v, AttnSpec::new())?.view([rows, c])?;
+            let proj = self.attn1_out.forward(s, &ao)?;
+            nn::add_in_place(s, x, &proj)
+        })?;
+        // Cross-attention (+ optional IP-Adapter Plus decoupled cross-attention steering)
+        ctx.scope(|s| {
+            let n = self.norm2.forward(s, x)?;
+            let q = self.attn2_q.forward(s, &n)?.view([batch, hw, h, hd])?;
+            let k = self.attn2_k.forward(s, prompt_embeds)?.view([batch, text_tokens, h, hd])?;
+            let v = self.attn2_v.forward(s, prompt_embeds)?.view([batch, text_tokens, h, hd])?;
+            let mut ao = self.attn.forward(s, &q, &k, &v, AttnSpec::new())?.view([rows, c])?;
+            if let Some((site, ip_tokens, ip_len, ip_scale)) = ip_site
+                && ip_scale != 0.0
+            {
+                let k_ip = site.to_k_ip.forward(s, ip_tokens)?.view([batch, ip_len, h, hd])?;
+                let v_ip = site.to_v_ip.forward(s, ip_tokens)?.view([batch, ip_len, h, hd])?;
+                let mut ip_ao = self
+                    .attn
+                    .forward(s, &q, &k_ip, &v_ip, AttnSpec::new())?
+                    .view([rows, c])?;
+                if (ip_scale - 1.0).abs() > f32::EPSILON {
+                    nn::scale_in_place(s, &mut ip_ao, ip_scale)?;
+                }
+                nn::add_in_place(s, &mut ao, &ip_ao)?;
+            }
+            let proj = self.attn2_out.forward(s, &ao)?;
+            nn::add_in_place(s, x, &proj)
+        })?;
+        // GEGLU FFN
+        ctx.scope(|s| {
+            let n = self.norm3.forward(s, x)?;
+            let g = nn::geglu(s, &self.ff_proj.forward(s, &n)?)?;
+            let o = self.ff_out.forward(s, &g)?;
+            nn::add_in_place(s, x, &o)
+        })
+    }
+}
+
+/// SDXL `Transformer2DModel` (`GroupNorm -> proj_in -> BasicTransformerBlocks -> proj_out + skip`).
+#[derive(Debug)]
+pub struct Transformer2DModel {
+    pub norm: GroupNorm,
+    pub proj_in: Linear,
+    pub blocks: Vec<BasicTransformerBlock>,
+    pub proj_out: Linear,
+}
+
+impl Transformer2DModel {
+    pub fn load(
+        w: &WeightLoader,
+        channels: usize,
+        cross_dim: usize,
+        num_layers: usize,
+        groups: usize,
+        head_dim: usize,
+    ) -> strassen::Result<Self> {
+        let heads = channels / head_dim;
+        let norm = w.group_norm("norm", groups, channels, SDXL_ATTN_GROUP_NORM_EPS)?;
+        let proj_in = w.linear_bias("proj_in", channels, channels)?;
+        let proj_out = w.linear_bias("proj_out", channels, channels)?;
+        let mut blocks = Vec::with_capacity(num_layers);
+        for tb in 0..num_layers {
+            blocks.push(BasicTransformerBlock::load(
+                &w.pp(format!("transformer_blocks.{tb}")),
+                channels,
+                cross_dim,
+                heads,
+                head_dim,
+            )?);
+        }
+        Ok(Self {
+            norm,
+            proj_in,
+            blocks,
+            proj_out,
+        })
+    }
+
+    pub fn forward(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        prompt_embeds: &Tensor,
+        text_tokens: usize,
+    ) -> strassen::Result<Tensor> {
+        self.forward_with_ip_adapter(ctx, x, prompt_embeds, text_tokens, None)
+    }
+
+    /// Execute `Transformer2DModel` with optional per-stage IP-Adapter Plus cross-attention sites.
+    pub fn forward_with_ip_adapter(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        prompt_embeds: &Tensor,
+        text_tokens: usize,
+        ip: Option<(SdxlStageKind, &[IpAdapterAttnSite], &Tensor, usize, &IpAdapterScale)>,
+    ) -> strassen::Result<Tensor> {
+        let (b, c, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
+        let hw = h * w;
+        if let Some((_, sites, _, _, _)) = ip
+            && sites.len() != self.blocks.len()
+        {
+            return Err(strassen::Error::Config(format!(
+                "Transformer2DModel IP-Adapter site count {} != block count {}",
+                sites.len(),
+                self.blocks.len()
+            )));
+        }
+        ctx.scoped_out([b, c, h, w], x.dtype(), |s, out| {
+            let normed = self.norm.forward(s, x)?.with_layout(Layout::Nchw);
+            let flat = normed.to_layout(s, Layout::Nhwc)?.view([b * hw, c])?;
+            let mut hidden = self.proj_in.forward(s, &flat)?;
+            for (blk_idx, tb) in self.blocks.iter().enumerate() {
+                let ip_site = ip.map(|(stage_kind, sites, ip_tokens, ip_len, scale)| {
+                    let site = &sites[blk_idx];
+                    (
+                        site,
+                        ip_tokens,
+                        ip_len,
+                        scale.scale_for(stage_kind, site.site_ordinal),
+                    )
+                });
+                tb.forward_in_place_with_ip_adapter(
+                    s,
+                    &mut hidden,
+                    prompt_embeds,
+                    b,
+                    hw,
+                    text_tokens,
+                    ip_site,
+                )?;
+            }
+            let mut proj = self
+                .proj_out
+                .forward(s, &hidden)?
+                .view([b, h, w, c])?
+                .with_layout(Layout::Nhwc)
+                .to_layout(s, Layout::Nchw)?;
+            nn::add_in_place(s, &mut proj, x)?;
+            nn::copy_into(s, &proj, out)
+        })
+        .map(|t| t.with_layout(Layout::Nchw))
+    }
+}
+
+/// Pinned shared SDXL embedders and input/output conv heads (`14` tensors).
+#[derive(Debug)]
+pub struct SdxlPinned {
+    pub conv_in: Conv2d,
+    pub time_1: Linear,
+    pub time_2: Linear,
+    pub add_1: Linear,
+    pub add_2: Linear,
+    pub conv_norm_out: GroupNorm,
+    pub conv_out: Conv2d,
+}
+
+impl SdxlPinned {
+    pub fn load(cfg: &SdxlConfig, w: &WeightLoader) -> strassen::Result<Self> {
+        let c0 = cfg.block_out_channels[0] as usize;
+        let te = cfg.time_embed_dim as usize;
+        let add_in = cfg.add_embed_in_dim as usize;
+        let t_emb = w.pp("time_embedding");
+        let a_emb = w.pp("add_embedding");
+        Ok(Self {
+            conv_in: w.conv2d(
+                "conv_in",
+                Conv2dConfig::new(cfg.in_channels as usize, c0, (3, 3)).with_padding((1, 1)),
+            )?,
+            time_1: t_emb.linear_bias_no_quant("linear_1", c0, te)?,
+            time_2: t_emb.linear_bias_no_quant("linear_2", te, te)?,
+            add_1: a_emb.linear_bias_no_quant("linear_1", add_in, te)?,
+            add_2: a_emb.linear_bias_no_quant("linear_2", te, te)?,
+            conv_norm_out: w.group_norm("conv_norm_out", cfg.norm_num_groups, c0, SDXL_RESNET_NORM_EPS)?,
+            conv_out: w.conv2d(
+                "conv_out",
+                Conv2dConfig::new(c0, cfg.out_channels as usize, (3, 3)).with_padding((1, 1)),
+            )?,
+        })
+    }
+}
+
+/// Plain convolutional `DownBlock2D` (`down_blocks.0`).
+#[derive(Debug)]
+pub struct DownBlock2D {
+    pub res0: ResnetBlock2D,
+    pub res1: ResnetBlock2D,
+    pub downsample: Conv2d,
+}
+
+/// One streamed `CrossAttnDownBlock2D` sub-stage (`down_blocks.{1,2}.stage{0,1}`).
+#[derive(Debug)]
+pub struct CrossAttnDownBlock2D {
+    pub resnet: ResnetBlock2D,
+    pub attn: Transformer2DModel,
+    pub downsample: Option<Conv2d>,
+    pub skip_out: usize,
+    pub down_skip_out: Option<usize>,
+}
+
+/// `UNetMidBlock2DCrossAttn` (`mid_block`).
+#[derive(Debug)]
+pub struct UNetMidBlock2DCrossAttn {
+    pub res0: ResnetBlock2D,
+    pub attn: Transformer2DModel,
+    pub res1: ResnetBlock2D,
+}
+
+/// One streamed `CrossAttnUpBlock2D` sub-stage (`up_blocks.{0,1}.stage{0,1,2}`).
+#[derive(Debug)]
+pub struct CrossAttnUpBlock2D {
+    pub resnet: ResnetBlock2D,
+    pub attn: Transformer2DModel,
+    pub upsample: Option<Conv2d>,
+    pub skip_in: usize,
+}
+
+/// Plain convolutional `UpBlock2D` (`up_blocks.2`).
+#[derive(Debug)]
+pub struct UpBlock2D {
+    pub res0: ResnetBlock2D,
+    pub res1: ResnetBlock2D,
+    pub res2: ResnetBlock2D,
+}
+
+/// One of the 13 sequential streamed SDXL UNet stages.
+#[derive(Debug)]
+pub enum SdxlStage {
+    Down0(Box<DownBlock2D>),
+    CrossDown(Box<CrossAttnDownBlock2D>),
+    Mid(Box<UNetMidBlock2DCrossAttn>),
+    CrossUp(Box<CrossAttnUpBlock2D>),
+    Up2(Box<UpBlock2D>),
+}
+
+impl SdxlStage {
+    fn load(kind: SdxlStageKind, cfg: &SdxlConfig, w: &WeightLoader) -> strassen::Result<Self> {
+        let [c0, c1, c2] = [
+            cfg.block_out_channels[0] as usize,
+            cfg.block_out_channels[1] as usize,
+            cfg.block_out_channels[2] as usize,
+        ];
+        let te = cfg.time_embed_dim as usize;
+        let cross = cfg.cross_attention_dim as usize;
+        let (l1, l2, lmid) = (
+            cfg.transformer_layers_per_block[1],
+            cfg.transformer_layers_per_block[2],
+            cfg.mid_block_transformer_layers,
+        );
+        let (g, hd) = (cfg.norm_num_groups, cfg.head_dim as usize);
+        let ds = |p: &str, c: usize| {
+            w.pp(p).conv2d(
+                "conv",
+                Conv2dConfig::new(c, c, (3, 3)).with_stride((2, 2)).with_padding((1, 1)),
+            )
+        };
+        let us = |p: &str, c: usize| {
+            w.pp(p).conv2d("conv", Conv2dConfig::new(c, c, (3, 3)).with_padding((1, 1)))
+        };
+
+        Ok(match kind {
+            SdxlStageKind::Down0Conv => Self::Down0(Box::new(DownBlock2D {
+                res0: ResnetBlock2D::load(&w.pp("down_blocks.0.resnets.0"), c0, c0, te, g)?,
+                res1: ResnetBlock2D::load(&w.pp("down_blocks.0.resnets.1"), c0, c0, te, g)?,
+                downsample: ds("down_blocks.0.downsamplers.0", c0)?,
+            })),
+            SdxlStageKind::Down1Stage0 => Self::CrossDown(Box::new(CrossAttnDownBlock2D {
+                resnet: ResnetBlock2D::load(&w.pp("down_blocks.1.resnets.0"), c0, c1, te, g)?,
+                attn: Transformer2DModel::load(&w.pp("down_blocks.1.attentions.0"), c1, cross, l1, g, hd)?,
+                downsample: None,
+                skip_out: 4,
+                down_skip_out: None,
+            })),
+            SdxlStageKind::Down1Stage1 => Self::CrossDown(Box::new(CrossAttnDownBlock2D {
+                resnet: ResnetBlock2D::load(&w.pp("down_blocks.1.resnets.1"), c1, c1, te, g)?,
+                attn: Transformer2DModel::load(&w.pp("down_blocks.1.attentions.1"), c1, cross, l1, g, hd)?,
+                downsample: Some(ds("down_blocks.1.downsamplers.0", c1)?),
+                skip_out: 5,
+                down_skip_out: Some(6),
+            })),
+            SdxlStageKind::Down2Stage0 => Self::CrossDown(Box::new(CrossAttnDownBlock2D {
+                resnet: ResnetBlock2D::load(&w.pp("down_blocks.2.resnets.0"), c1, c2, te, g)?,
+                attn: Transformer2DModel::load(&w.pp("down_blocks.2.attentions.0"), c2, cross, l2, g, hd)?,
+                downsample: None,
+                skip_out: 7,
+                down_skip_out: None,
+            })),
+            SdxlStageKind::Down2Stage1 => Self::CrossDown(Box::new(CrossAttnDownBlock2D {
+                resnet: ResnetBlock2D::load(&w.pp("down_blocks.2.resnets.1"), c2, c2, te, g)?,
+                attn: Transformer2DModel::load(&w.pp("down_blocks.2.attentions.1"), c2, cross, l2, g, hd)?,
+                downsample: None,
+                skip_out: 8,
+                down_skip_out: None,
+            })),
+            SdxlStageKind::MidBlock => Self::Mid(Box::new(UNetMidBlock2DCrossAttn {
+                res0: ResnetBlock2D::load(&w.pp("mid_block.resnets.0"), c2, c2, te, g)?,
+                attn: Transformer2DModel::load(&w.pp("mid_block.attentions.0"), c2, cross, lmid, g, hd)?,
+                res1: ResnetBlock2D::load(&w.pp("mid_block.resnets.1"), c2, c2, te, g)?,
+            })),
+            SdxlStageKind::Up0Stage0 => Self::CrossUp(Box::new(CrossAttnUpBlock2D {
+                resnet: ResnetBlock2D::load(&w.pp("up_blocks.0.resnets.0"), c2 + c2, c2, te, g)?,
+                attn: Transformer2DModel::load(&w.pp("up_blocks.0.attentions.0"), c2, cross, l2, g, hd)?,
+                upsample: None,
+                skip_in: 8,
+            })),
+            SdxlStageKind::Up0Stage1 => Self::CrossUp(Box::new(CrossAttnUpBlock2D {
+                resnet: ResnetBlock2D::load(&w.pp("up_blocks.0.resnets.1"), c2 + c2, c2, te, g)?,
+                attn: Transformer2DModel::load(&w.pp("up_blocks.0.attentions.1"), c2, cross, l2, g, hd)?,
+                upsample: None,
+                skip_in: 7,
+            })),
+            SdxlStageKind::Up0Stage2 => Self::CrossUp(Box::new(CrossAttnUpBlock2D {
+                resnet: ResnetBlock2D::load(&w.pp("up_blocks.0.resnets.2"), c2 + c1, c2, te, g)?,
+                attn: Transformer2DModel::load(&w.pp("up_blocks.0.attentions.2"), c2, cross, l2, g, hd)?,
+                upsample: Some(us("up_blocks.0.upsamplers.0", c2)?),
+                skip_in: 6,
+            })),
+            SdxlStageKind::Up1Stage0 => Self::CrossUp(Box::new(CrossAttnUpBlock2D {
+                resnet: ResnetBlock2D::load(&w.pp("up_blocks.1.resnets.0"), c2 + c1, c1, te, g)?,
+                attn: Transformer2DModel::load(&w.pp("up_blocks.1.attentions.0"), c1, cross, l1, g, hd)?,
+                upsample: None,
+                skip_in: 5,
+            })),
+            SdxlStageKind::Up1Stage1 => Self::CrossUp(Box::new(CrossAttnUpBlock2D {
+                resnet: ResnetBlock2D::load(&w.pp("up_blocks.1.resnets.1"), c1 + c1, c1, te, g)?,
+                attn: Transformer2DModel::load(&w.pp("up_blocks.1.attentions.1"), c1, cross, l1, g, hd)?,
+                upsample: None,
+                skip_in: 4,
+            })),
+            SdxlStageKind::Up1Stage2 => Self::CrossUp(Box::new(CrossAttnUpBlock2D {
+                resnet: ResnetBlock2D::load(&w.pp("up_blocks.1.resnets.2"), c1 + c0, c1, te, g)?,
+                attn: Transformer2DModel::load(&w.pp("up_blocks.1.attentions.2"), c1, cross, l1, g, hd)?,
+                upsample: Some(us("up_blocks.1.upsamplers.0", c1)?),
+                skip_in: 3,
+            })),
+            SdxlStageKind::Up2Conv => Self::Up2(Box::new(UpBlock2D {
+                res0: ResnetBlock2D::load(&w.pp("up_blocks.2.resnets.0"), c1 + c0, c0, te, g)?,
+                res1: ResnetBlock2D::load(&w.pp("up_blocks.2.resnets.1"), c0 + c0, c0, te, g)?,
+                res2: ResnetBlock2D::load(&w.pp("up_blocks.2.resnets.2"), c0 + c0, c0, te, g)?,
+            })),
+        })
+    }
+}
+
+/// Persistent fixed-VA buffers for SDXL UNet (`StepGraph`-safe across all 13 stages!).
+#[derive(Debug)]
+pub struct SdxlStepState {
+    pub latent_x: Tensor,
+    pub prompt_embeds: Tensor,
+    pub add_emb_in: Tensor,
+    pub t_sin: Tensor,
+    pub emb_silu: Tensor,
+    pub cur_a: Tensor,
+    pub cur_b: Tensor,
+    pub skips: Vec<Tensor>,
+    pub batch: usize,
+    pub h0: usize,
+    pub w0: usize,
+    pub text_tokens: usize,
+}
+
+impl SdxlStepState {
+    pub fn allocate(
+        ctx: &StepCtx,
+        cfg: &SdxlConfig,
+        batch: usize,
+        h0: usize,
+        w0: usize,
+        text_tokens: usize,
+    ) -> strassen::Result<Self> {
+        let (h1, w1) = ((h0 / 2).max(1), (w0 / 2).max(1));
+        let (h2, w2) = ((h1 / 2).max(1), (w1 / 2).max(1));
+        let [c0, c1, c2] = [
+            cfg.block_out_channels[0] as usize,
+            cfg.block_out_channels[1] as usize,
+            cfg.block_out_channels[2] as usize,
+        ];
+        let max_spatial = (c0 * h0 * w0)
+            .max(c1 * h1 * w1)
+            .max(c2 * h2 * w2)
+            .max(c1 * h0 * w0)
+            .max(c2 * h1 * w1);
+        let skip_shapes = [
+            [batch, c0, h0, w0],
+            [batch, c0, h0, w0],
+            [batch, c0, h0, w0],
+            [batch, c0, h1, w1],
+            [batch, c1, h1, w1],
+            [batch, c1, h1, w1],
+            [batch, c1, h2, w2],
+            [batch, c2, h2, w2],
+            [batch, c2, h2, w2],
+        ];
+        let mut skips = Vec::with_capacity(9);
+        for sh in skip_shapes {
+            skips.push(ctx.alloc_persistent(sh, DType::Bf16)?.with_layout(Layout::Nchw));
+        }
+        Ok(Self {
+            latent_x: ctx
+                .alloc_persistent([1, cfg.out_channels as usize, h0, w0], DType::Bf16)?
+                .with_layout(Layout::Nchw),
+            prompt_embeds: ctx.alloc_persistent(
+                [batch * text_tokens, cfg.cross_attention_dim as usize],
+                DType::Bf16,
+            )?,
+            add_emb_in: ctx.alloc_persistent([batch, cfg.add_embed_in_dim as usize], DType::Bf16)?,
+            t_sin: ctx.alloc_persistent([batch, c0], DType::Bf16)?,
+            emb_silu: ctx.alloc_persistent([batch, cfg.time_embed_dim as usize], DType::Bf16)?,
+            cur_a: ctx.alloc_persistent([batch * max_spatial], DType::Bf16)?,
+            cur_b: ctx.alloc_persistent([batch * max_spatial], DType::Bf16)?,
+            skips,
+            batch,
+            h0,
+            w0,
+            text_tokens,
+        })
+    }
+
+    fn view_flat(buf: &Tensor, b: usize, c: usize, h: usize, w: usize) -> strassen::Result<Tensor> {
+        Ok(buf
+            .narrow(0, 0, b * c * h * w)?
+            .view([b, c, h, w])?
+            .with_layout(Layout::Nchw))
+    }
+}
+
+/// Complete executable SDXL UNet on `strassen::v1` (runs identically on CPU & CUDA).
+#[derive(Debug)]
+pub struct SdxlUnet {
+    pub config: SdxlConfig,
+    pub pinned: PinnedModule<SdxlPinned>,
+    pub stages: StreamedBlocks<SdxlStage>,
+    pub manifest: WeightManifest,
+}
+
+impl SdxlUnet {
+    pub fn load(config: SdxlConfig, w: &WeightLoader) -> strassen::Result<Self> {
+        let pinned = w.pinned_group("pinned_shared", |g| SdxlPinned::load(&config, g))?;
+        let stages = w.streamed_blocks(
+            SdxlStageKind::ALL.len(),
+            |i| SdxlStageKind::ALL[i].name().to_owned(),
+            |i, loader| SdxlStage::load(SdxlStageKind::ALL[i], &config, loader),
+        )?;
+        let manifest = w.finish_manifest();
+        Ok(Self {
+            config,
+            pinned,
+            stages,
+            manifest,
+        })
+    }
+
+    /// Run the SDXL UNet forward pass on `sample` (`[batch, in_channels, h0, w0]`) without
+    /// ControlNet residuals, returning raw noise prediction `[batch, out_channels, h0, w0]`.
+    pub fn forward(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        sample: &Tensor,
+        timestep: f64,
+    ) -> strassen::Result<Tensor> {
+        self.forward_with_controlnet(ctx, state, graphs, sample, timestep, None)
+    }
+
+    /// Run the SDXL UNet forward pass on `sample` (`[batch, in_channels, h0, w0]`), optionally
+    /// injecting [`ControlNetResiduals`] (`down_block_res_samples[0..9]` added to the 9 UNet
+    /// down-block skip connections and `mid_block_res_sample` added to the `mid_block` output
+    /// immediately before `up_blocks`).
+    ///
+    /// When `residuals` is `None`, execution is bit-exact identical to [`Self::forward`].
+    ///
+    /// Note: passing `graphs: Some(&mut StepGraph)` together with `residuals: Some(_)` requires
+    /// the residual buffers in `residuals` to occupy deterministic virtual addresses across
+    /// captured/replayed steps (e.g. persistent buffers or identical scratch-arena offsets).
+    pub fn forward_with_controlnet(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        sample: &Tensor,
+        timestep: f64,
+        residuals: Option<&ControlNetResiduals>,
+    ) -> strassen::Result<Tensor> {
+        self.forward_with_conditioning(ctx, state, graphs, sample, timestep, residuals, None)
+    }
+
+    /// Run the SDXL UNet forward pass with optional [`IpAdapterSteering`] across all 70 `attn2`
+    /// cross-attention sites. When `ip_adapter` is `None` or all site scales are `0.0`, execution
+    /// is bit-exact identical to [`Self::forward`].
+    ///
+    /// Note: passing `graphs: Some(&mut StepGraph)` together with `ip_adapter: Some(_)` requires
+    /// `ip_adapter.image_tokens` to occupy a deterministic virtual address across captured/replayed
+    /// steps (e.g. a persistent buffer or identical scratch-arena offset).
+    pub fn forward_with_ip_adapter(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        sample: &Tensor,
+        timestep: f64,
+        ip_adapter: Option<&IpAdapterSteering<'_>>,
+    ) -> strassen::Result<Tensor> {
+        self.forward_with_conditioning(ctx, state, graphs, sample, timestep, None, ip_adapter)
+    }
+
+    /// Run the SDXL UNet forward pass with optional [`ControlNetResiduals`] and/or
+    /// [`IpAdapterSteering`], returning raw noise prediction `[batch, out_channels, h0, w0]`.
+    ///
+    /// Note: passing `graphs: Some(&mut StepGraph)` together with `residuals: Some(_)` and/or
+    /// `ip_adapter: Some(_)` requires the residual buffers in `residuals` and
+    /// `ip_adapter.image_tokens` to occupy deterministic virtual addresses across
+    /// captured/replayed steps (e.g. persistent buffers or identical scratch-arena offsets).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_conditioning(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        sample: &Tensor,
+        timestep: f64,
+        residuals: Option<&ControlNetResiduals>,
+        ip_adapter: Option<&IpAdapterSteering<'_>>,
+    ) -> strassen::Result<Tensor> {
+        sample.validate_live()?;
+        let (b, h0, w0) = (state.batch, state.h0, state.w0);
+        let expected_in = [b, self.config.in_channels as usize, h0, w0];
+        if sample.shape() != expected_in.as_slice() {
+            return Err(strassen::Error::Config(format!(
+                "SdxlUnet::forward_with_conditioning sample shape {:?} != expected {expected_in:?}",
+                sample.shape()
+            )));
+        }
+        self.run_unet_stages(
+            ctx,
+            state,
+            graphs,
+            Some(sample),
+            timestep,
+            None,
+            residuals,
+            ip_adapter,
+        )?;
+
+        let c0 = self.config.block_out_channels[0] as usize;
+        let out_c = self.config.out_channels as usize;
+        let final_cur = SdxlStepState::view_flat(&state.cur_b, b, c0, h0, w0)?;
+        self.pinned.with_pinned(ctx, |p| {
+            ctx.scoped_out([b, out_c, h0, w0], DType::Bf16, |s, out| {
+                let noise_out =
+                    p.conv_out.forward(s, &p.conv_norm_out.forward_silu(s, &final_cur)?)?;
+                nn::copy_into(s, &noise_out, out)
+            })
+            .map(|t| t.with_layout(Layout::Nchw))
+        })
+    }
+
+    /// Execute one complete SDXL denoising step (prefix -> 13 streamed stages -> suffix + CFG + Euler).
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_step(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        timestep: f64,
+        sigma: f64,
+        sigma_next: f64,
+        guidance: f32,
+    ) -> strassen::Result<()> {
+        ctx.begin_step();
+        self.denoise_step_with_conditioning(
+            ctx,
+            state,
+            graphs,
+            timestep,
+            sigma,
+            sigma_next,
+            guidance,
+            None,
+            None,
+        )
+    }
+
+    /// Execute one complete SDXL denoising step with optional [`ControlNetResiduals`] injection.
+    ///
+    /// Unlike [`Self::denoise_step`], this does not call `ctx.begin_step()` so caller-allocated
+    /// scratch-backed `residuals` remain live throughout the step; all UNet intermediates are
+    /// reclaimed via lexical `ctx.scope` frames.
+    ///
+    /// Note: passing `graphs: Some(&mut StepGraph)` together with `residuals: Some(_)` requires
+    /// the residual buffers in `residuals` to occupy deterministic virtual addresses across
+    /// captured/replayed steps (e.g. persistent buffers or identical scratch-arena offsets).
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_step_with_controlnet(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        timestep: f64,
+        sigma: f64,
+        sigma_next: f64,
+        guidance: f32,
+        residuals: Option<&ControlNetResiduals>,
+    ) -> strassen::Result<()> {
+        self.denoise_step_with_conditioning(
+            ctx,
+            state,
+            graphs,
+            timestep,
+            sigma,
+            sigma_next,
+            guidance,
+            residuals,
+            None,
+        )
+    }
+
+    /// Execute one complete SDXL denoising step with optional [`IpAdapterSteering`].
+    ///
+    /// Unlike [`Self::denoise_step`], this does not call `ctx.begin_step()` so caller-allocated
+    /// scratch-backed `ip_adapter.image_tokens` remain live throughout the step; all UNet
+    /// intermediates are reclaimed via lexical `ctx.scope` frames.
+    ///
+    /// Note: passing `graphs: Some(&mut StepGraph)` together with `ip_adapter: Some(_)` requires
+    /// `ip_adapter.image_tokens` to occupy a deterministic virtual address across captured/replayed
+    /// steps (e.g. a persistent buffer or identical scratch-arena offset).
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_step_with_ip_adapter(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        timestep: f64,
+        sigma: f64,
+        sigma_next: f64,
+        guidance: f32,
+        ip_adapter: Option<&IpAdapterSteering<'_>>,
+    ) -> strassen::Result<()> {
+        self.denoise_step_with_conditioning(
+            ctx,
+            state,
+            graphs,
+            timestep,
+            sigma,
+            sigma_next,
+            guidance,
+            None,
+            ip_adapter,
+        )
+    }
+
+    /// Execute one complete SDXL denoising step with optional [`ControlNetResiduals`] and/or
+    /// [`IpAdapterSteering`].
+    ///
+    /// Unlike [`Self::denoise_step`], this does not call `ctx.begin_step()` so caller-allocated
+    /// scratch-backed `residuals` and `ip_adapter.image_tokens` remain live throughout the step;
+    /// all UNet intermediates are reclaimed via lexical `ctx.scope` frames.
+    ///
+    /// Note: passing `graphs: Some(&mut StepGraph)` together with `residuals: Some(_)` and/or
+    /// `ip_adapter: Some(_)` requires the residual buffers in `residuals` and
+    /// `ip_adapter.image_tokens` to occupy deterministic virtual addresses across
+    /// captured/replayed steps (e.g. persistent buffers or identical scratch-arena offsets).
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_step_with_conditioning(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        timestep: f64,
+        sigma: f64,
+        sigma_next: f64,
+        guidance: f32,
+        residuals: Option<&ControlNetResiduals>,
+        ip_adapter: Option<&IpAdapterSteering<'_>>,
+    ) -> strassen::Result<()> {
+        if self.config.in_channels != self.config.out_channels {
+            return Err(strassen::Error::Config(format!(
+                "SdxlUnet::denoise_step requires in_channels == out_channels (got in_channels={}, out_channels={}); \
+                 for 9-ch inpainting UNets assemble the 9-ch sample via build_inpaint_9ch_unet_input_tensor \
+                 and call forward_with_conditioning",
+                self.config.in_channels, self.config.out_channels
+            )));
+        }
+        self.run_unet_stages(
+            ctx,
+            state,
+            graphs,
+            None,
+            timestep,
+            Some(sigma),
+            residuals,
+            ip_adapter,
+        )?;
+
+        let c0 = self.config.block_out_channels[0] as usize;
+        let (b, h0, w0) = (state.batch, state.h0, state.w0);
+        // 3. Pinned suffix (`conv_norm_out` + `conv_out` + CFG blend + Euler step).
+        let final_cur = SdxlStepState::view_flat(&state.cur_b, b, c0, h0, w0)?;
+        self.pinned.with_pinned(ctx, |p| {
+            ctx.scope(|s| {
+                let noise_out =
+                    p.conv_out.forward(s, &p.conv_norm_out.forward_silu(s, &final_cur)?)?;
+                let pred = if b == 2 {
+                    let uncond = noise_out.narrow(0, 0, 1)?;
+                    let cond = noise_out.narrow(0, 1, 1)?;
+                    nn::cfg_blend(s, &uncond, &cond, guidance)?
+                } else {
+                    noise_out
+                };
+                nn::euler_step_in_place(s, &mut state.latent_x, &pred, (sigma_next - sigma) as f32)
+            })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_unet_stages(
+        &mut self,
+        ctx: &mut StepCtx,
+        state: &mut SdxlStepState,
+        graphs: Option<&mut StepGraph>,
+        explicit_sample: Option<&Tensor>,
+        timestep: f64,
+        sigma_for_latent: Option<f64>,
+        residuals: Option<&ControlNetResiduals>,
+        ip_adapter: Option<&IpAdapterSteering<'_>>,
+    ) -> strassen::Result<()> {
+        let [c0, c1, c2] = [
+            self.config.block_out_channels[0] as usize,
+            self.config.block_out_channels[1] as usize,
+            self.config.block_out_channels[2] as usize,
+        ];
+        let (b, h0, w0, tt) = (state.batch, state.h0, state.w0, state.text_tokens);
+        if let Some(res) = residuals {
+            res.validate_for_unet(&self.config, b, h0, w0)?;
+        }
+        let validated_ip = match ip_adapter {
+            Some(ip) => {
+                let (flat_tokens, ip_len) = ip.validate_for_unet(&self.config, b)?;
+                if ip.scale.is_all_zero() {
+                    None
+                } else {
+                    Some((ip, flat_tokens, ip_len))
+                }
+            }
+            None => None,
+        };
+        let (h1, w1) = ((h0 / 2).max(1), (w0 / 2).max(1));
+        let (h2, w2) = ((h1 / 2).max(1), (w1 / 2).max(1));
+        let ip_len_geom = validated_ip.as_ref().map_or(0, |(_, _, l)| *l);
+        let ip_scale_fp = validated_ip
+            .as_ref()
+            .map_or(0u64, |(ip, _, _)| ip.scale.fingerprint());
+        let geom = geometry_hash(&[
+            b,
+            h0,
+            w0,
+            tt,
+            c0,
+            c1,
+            c2,
+            usize::from(residuals.is_some()),
+            usize::from(validated_ip.is_some()),
+            ip_len_geom,
+            (ip_scale_fp & 0xffff_ffff) as usize,
+            (ip_scale_fp >> 32) as usize,
+        ]);
+
+        // 1. Pinned prefix: time_embedding, add_embedding, conv_in -> cur_a + skip[0].
+        let single_t = sdxl_sinusoidal_embedding_bf16(timestep, c0);
+        let mut batch_t = Vec::with_capacity(single_t.len() * b);
+        for _ in 0..b {
+            batch_t.extend_from_slice(&single_t);
+        }
+        ctx.upload_bf16_into(&mut state.t_sin, &batch_t)?;
+
+        self.pinned.with_pinned(ctx, |p| {
+            ctx.scope(|s| {
+                let mut t_emb = p.time_2.forward_with_prologue(
+                    s,
+                    &p.time_1.forward(s, &state.t_sin)?,
+                    LinearPrologue::Silu,
+                )?;
+                let a_emb = p.add_2.forward_with_prologue(
+                    s,
+                    &p.add_1.forward(s, &state.add_emb_in)?,
+                    LinearPrologue::Silu,
+                )?;
+                nn::add_in_place(s, &mut t_emb, &a_emb)?;
+                let emb_s = nn::silu(s, &t_emb)?;
+                nn::copy_into(s, &emb_s, &mut state.emb_silu)?;
+
+                let conv0 = if let Some(sample_in) = explicit_sample {
+                    p.conv_in.forward(s, sample_in)?
+                } else {
+                    let sigma = sigma_for_latent.unwrap_or(0.0);
+                    let mut scaled = s.alloc_like(&state.latent_x)?;
+                    nn::copy_into(s, &state.latent_x, &mut scaled)?;
+                    nn::scale_in_place(s, &mut scaled, scale_model_input_factor(sigma))?;
+                    let sample_in = if b == 2 {
+                        Tensor::cat(s, &[&scaled, &scaled], 0)?.with_layout(Layout::Nchw)
+                    } else {
+                        scaled.with_layout(Layout::Nchw)
+                    };
+                    p.conv_in.forward(s, &sample_in)?
+                };
+                let mut cur0 = SdxlStepState::view_flat(&state.cur_a, b, c0, h0, w0)?;
+                nn::copy_into(s, &conv0, &mut cur0)?;
+                nn::copy_into(s, &conv0, &mut state.skips[0])
+            })
+        })?;
+
+        // 2. All 13 sequential stages via `StreamedBlocks` + `StepGraph` (ping-pong `cur_a` <-> `cur_b`).
+        let io_dims: [(usize, usize, usize, usize, usize, usize); 13] = [
+            (c0, h0, w0, c0, h1, w1), // 0: Down0Conv
+            (c0, h1, w1, c1, h1, w1), // 1: Down1Stage0
+            (c1, h1, w1, c1, h2, w2), // 2: Down1Stage1
+            (c1, h2, w2, c2, h2, w2), // 3: Down2Stage0
+            (c2, h2, w2, c2, h2, w2), // 4: Down2Stage1
+            (c2, h2, w2, c2, h2, w2), // 5: MidBlock
+            (c2, h2, w2, c2, h2, w2), // 6: Up0Stage0
+            (c2, h2, w2, c2, h2, w2), // 7: Up0Stage1
+            (c2, h2, w2, c2, h1, w1), // 8: Up0Stage2
+            (c2, h1, w1, c1, h1, w1), // 9: Up1Stage0
+            (c1, h1, w1, c1, h1, w1), // 10: Up1Stage1
+            (c1, h1, w1, c1, h0, w0), // 11: Up1Stage2
+            (c1, h0, w0, c0, h0, w0), // 12: Up2Conv
+        ];
+        let emb_silu = &state.emb_silu;
+        let prompt_embeds = &state.prompt_embeds;
+        let cur_a = &mut state.cur_a;
+        let cur_b = &mut state.cur_b;
+        let skips = &mut state.skips;
+
+        #[cfg(feature = "cuda")]
+        let _ip_pin = match validated_ip.as_ref() {
+            Some((ip, _, _)) if ctx.engine().is_cuda() => ip.weights.pinned.acquire_pin(ctx)?,
+            _ => None,
+        };
+        let ip_ctx_info = validated_ip.as_ref().map(|(ip, flat_tokens, ip_len)| {
+            (&*ip.weights.pinned, flat_tokens, *ip_len, &ip.scale)
+        });
+
+        self.stages.for_each_with_geometry(ctx, geom, graphs, |c, idx, stage| {
+            let (ci, hi, wi, co, ho, wo) = io_dims[idx];
+            let (src_flat, dst_flat) = if idx.is_multiple_of(2) {
+                (&*cur_a, &mut *cur_b)
+            } else {
+                (&*cur_b, &mut *cur_a)
+            };
+            let src = SdxlStepState::view_flat(src_flat, b, ci, hi, wi)?;
+            let mut dst = SdxlStepState::view_flat(dst_flat, b, co, ho, wo)?;
+            let stage_kind = SdxlStageKind::ALL[idx];
+            let ip_stage = ip_ctx_info.map(|(mods, ip_tokens, ip_len, scale)| {
+                (stage_kind, mods.stage_sites(idx), ip_tokens, ip_len, scale)
+            });
+
+            c.scope(|s| {
+                let out = match stage {
+                    SdxlStage::Down0(blk) => {
+                        let h = blk.res0.forward(s, &src, emb_silu)?;
+                        nn::copy_into(s, &h, &mut skips[1])?;
+                        let h = blk.res1.forward(s, &h, emb_silu)?;
+                        nn::copy_into(s, &h, &mut skips[2])?;
+                        let d = blk.downsample.forward(s, &h)?;
+                        nn::copy_into(s, &d, &mut skips[3])?;
+                        d
+                    }
+                    SdxlStage::CrossDown(blk) => {
+                        let h = blk.resnet.forward(s, &src, emb_silu)?;
+                        let h =
+                            blk.attn
+                                .forward_with_ip_adapter(s, &h, prompt_embeds, tt, ip_stage)?;
+                        nn::copy_into(s, &h, &mut skips[blk.skip_out])?;
+                        if let (Some(ds), Some(dskip)) = (&blk.downsample, blk.down_skip_out) {
+                            let d = ds.forward(s, &h)?;
+                            nn::copy_into(s, &d, &mut skips[dskip])?;
+                            d
+                        } else {
+                            h
+                        }
+                    }
+                    SdxlStage::Mid(blk) => {
+                        let h = blk.res0.forward(s, &src, emb_silu)?;
+                        let h =
+                            blk.attn
+                                .forward_with_ip_adapter(s, &h, prompt_embeds, tt, ip_stage)?;
+                        let mut h = blk.res1.forward(s, &h, emb_silu)?;
+                        if let Some(res) = residuals {
+                            nn::add_in_place(s, &mut h, &res.mid_block_res_sample)?;
+                            for (skip, delta) in
+                                skips.iter_mut().zip(res.down_block_res_samples.iter())
+                            {
+                                nn::add_in_place(s, skip, delta)?;
+                            }
+                        }
+                        h
+                    }
+                    SdxlStage::CrossUp(blk) => {
+                        let cat = Tensor::cat(s, &[&src, &skips[blk.skip_in]], 1)?
+                            .with_layout(Layout::Nchw);
+                        let h = blk.resnet.forward(s, &cat, emb_silu)?;
+                        let h =
+                            blk.attn
+                                .forward_with_ip_adapter(s, &h, prompt_embeds, tt, ip_stage)?;
+                        if let Some(ref us) = blk.upsample {
+                            let up = nn::upsample_nearest_2d(s, &h, 2)?;
+                            us.forward(s, &up)?
+                        } else {
+                            h
+                        }
+                    }
+                    SdxlStage::Up2(blk) => {
+                        let h = blk.res0.forward(
+                            s,
+                            &Tensor::cat(s, &[&src, &skips[2]], 1)?.with_layout(Layout::Nchw),
+                            emb_silu,
+                        )?;
+                        let h = blk.res1.forward(
+                            s,
+                            &Tensor::cat(s, &[&h, &skips[1]], 1)?.with_layout(Layout::Nchw),
+                            emb_silu,
+                        )?;
+                        blk.res2.forward(
+                            s,
+                            &Tensor::cat(s, &[&h, &skips[0]], 1)?.with_layout(Layout::Nchw),
+                            emb_silu,
+                        )?
+                    }
+                };
+                nn::copy_into(s, &out, &mut dst)
+            })
+        })
+    }
+}
+
+/// Standard [`strassen::model::Pipeline`] implementation for SDXL (`TextToImage`).
+pub struct SdxlPipeline {
+    engine: Arc<Engine>,
+    unet: SdxlUnet,
+    use_graphs: bool,
+}
+
+impl SdxlPipeline {
+    pub fn new(engine: Arc<Engine>, unet: SdxlUnet, use_graphs: bool) -> Self {
+        Self {
+            engine,
+            unet,
+            use_graphs,
+        }
+    }
+
+    pub fn unet(&self) -> &SdxlUnet {
+        &self.unet
+    }
+}
+
+impl Pipeline for SdxlPipeline {
+    fn family(&self) -> ModelFamily {
+        ModelFamily::Sdxl
+    }
+
+    fn variant(&self) -> &str {
+        "sdxl-base-1.0"
+    }
+
+    fn supported_tasks(&self) -> &[TaskKind] {
+        &[TaskKind::TextToImage]
+    }
+
+    fn generate(
+        &mut self,
+        req: &GenerateRequest,
+        cb: &mut dyn RunCallbacks,
+    ) -> strassen::Result<GenerateOutput> {
+        if !self.supports_task(req.task) {
+            return Err(strassen::Error::Unsupported(format!(
+                "SdxlPipeline does not support task {:?}",
+                req.task
+            )));
+        }
+        let mult = SDXL_LATENT_SCALE * 4;
+        if req.width == 0 || req.height == 0 || !req.width.is_multiple_of(mult) || !req.height.is_multiple_of(mult) {
+            return Err(strassen::Error::Config(format!(
+                "SDXL width ({}) and height ({}) must be non-zero multiples of {mult}",
+                req.width, req.height
+            )));
+        }
+        let batch = if req.guidance > 1.0 { 2usize } else { 1usize };
+        let h0 = (req.height / SDXL_LATENT_SCALE) as usize;
+        let w0 = (req.width / SDXL_LATENT_SCALE) as usize;
+        let cfg = self.unet.config.clone();
+        let text_tokens = req
+            .prompt_embeds
+            .as_ref()
+            .and_then(|t| t.dim(0).ok())
+            .map(|r| (r / batch).max(1))
+            .unwrap_or(SDXL_DEFAULT_TEXT_TOKENS as usize);
+
+        let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024 * 1024)?
+            .with_quant_policy(req.quant_policy.clone())
+            .with_attn_policy(req.attn_policy.clone())
+            .with_cancel(cb.cancel_token());
+        let mut state = SdxlStepState::allocate(&ctx, &cfg, batch, h0, w0, text_tokens)?;
+
+        let sched = build_sdxl_schedule(&SdxlSchedulerConfig::sdxl_base(), req.steps.max(1));
+        let lat_f32 = deterministic_f32_vec(
+            req.seed ^ 0x5344_584c_0001,
+            (cfg.in_channels as usize) * h0 * w0,
+            sched.init_noise_sigma as f32 * 0.5,
+        );
+        ctx.upload_f32_as_bf16_into(&mut state.latent_x, &lat_f32)?;
+
+        if let Some(ref pe) = req.prompt_embeds {
+            nn::copy_into(&ctx, pe, &mut state.prompt_embeds)?;
+        } else {
+            let p_f32 = deterministic_f32_vec(
+                req.seed ^ 0x5344_584c_0002,
+                batch * text_tokens * (cfg.cross_attention_dim as usize),
+                0.1,
+            );
+            ctx.upload_f32_as_bf16_into(&mut state.prompt_embeds, &p_f32)?;
+        }
+
+        let pooled_dim = (cfg.add_embed_in_dim as usize).saturating_sub(6 * cfg.addition_time_embed_dim);
+        let pooled = deterministic_f32_vec(req.seed ^ 0x5344_584c_0003, batch * pooled_dim, 0.1);
+        let tids = sdxl_time_ids(req.height, req.width);
+        let mut add_bytes = Vec::with_capacity(batch * (cfg.add_embed_in_dim as usize) * 2);
+        for bi in 0..batch {
+            add_bytes.extend_from_slice(&sdxl_pack_add_embedding_input_bf16(
+                &pooled[bi * pooled_dim..(bi + 1) * pooled_dim],
+                tids,
+                cfg.addition_time_embed_dim,
+            ));
+        }
+        ctx.upload_bf16_into(&mut state.add_emb_in, &add_bytes)?;
+
+        let total_steps = sched.timesteps.len();
+        let mut graph = StepGraph::new(self.use_graphs && self.engine.is_cuda());
+        for (step_idx, &t_val) in sched.timesteps.iter().enumerate() {
+            ctx.check_cancelled()?;
+            self.unet.denoise_step(
+                &mut ctx,
+                &mut state,
+                Some(&mut graph),
+                t_val,
+                sched.sigmas[step_idx],
+                sched.sigmas[step_idx + 1],
+                req.guidance,
+            )?;
+            cb.on_progress(step_idx + 1, total_steps, sched.sigmas[step_idx]);
+        }
+        self.engine.sync_compute()?;
+        let lat_bytes = ctx.to_host_bytes(&state.latent_x)?;
+        let lat_tensor = Tensor::from_host_bf16(&lat_bytes, [1, cfg.out_channels as usize, h0, w0])?;
+        Ok(GenerateOutput::new(ctx.telemetry()).with_latents(lat_tensor))
+    }
+}
+
+pub(crate) use strassen_components::fixture::deterministic_f32_vec;
+
+// ============================================================================
+// SdxlModel topology & DitArchitecture (powered by WeightLoader::manifest())
+// ============================================================================
+
+/// Complete SDXL `UNet2DConditionModel` architecture descriptor (1,680 tensors, 14 regions).
+#[derive(Debug, Clone)]
+pub struct SdxlModel {
+    pub config: SdxlConfig,
+}
+
+impl SdxlModel {
+    pub fn new(config: SdxlConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn base_1_0() -> Self {
+        Self::new(SdxlConfig::base_1_0())
+    }
+
+    pub fn from_component(component: &Component) -> Result<Self> {
+        Ok(Self::new(SdxlConfig::from_component(component)?))
+    }
+
+    /// Single-source-of-truth manifest derived directly from [`SdxlUnet::load`].
+    pub fn weight_manifest(&self) -> WeightManifest {
+        let loader = WeightLoader::manifest();
+        SdxlUnet::load(self.config.clone(), &loader)
+            .expect("valid SdxlConfig manifest dry-run")
+            .manifest
+    }
+
+    /// Expected tensors belonging to sequential stage `stage`.
+    pub fn stage_expected(&self, stage: SdxlStageKind) -> Vec<ExpectedTensor> {
+        let target = stage.name();
+        self.weight_manifest()
+            .weights
+            .into_iter()
+            .filter(|w| w.group == target)
+            .map(|w| ExpectedTensor {
+                key: w.key,
+                shape: w.shape.to_u64_vec(),
+                quantizable: w.quantizable,
+                optional: w.optional,
+            })
+            .collect()
+    }
+
+    /// Estimate peak UNet working activation + skip stack + Conv2d scratch bytes in BF16.
+    pub fn estimate_activation_bytes_for(&self, width: u32, height: u32, batch: u32) -> u64 {
+        let b = u64::from(batch.max(1));
+        let h0 = u64::from((height / SDXL_LATENT_SCALE).max(1));
+        let w0 = u64::from((width / SDXL_LATENT_SCALE).max(1));
+        let (h1, w1) = ((h0 / 2).max(1), (w0 / 2).max(1));
+        let (h2, w2) = ((h1 / 2).max(1), (w1 / 2).max(1));
+        let [c0, c1, c2] = self.config.block_out_channels;
+
+        let skips = b
+            * (3 * c0 * h0 * w0 + c0 * h1 * w1 + 2 * c1 * h1 * w1 + c1 * h2 * w2 + 2 * c2 * h2 * w2)
+            * 2;
+        let max_spatial = ((c1 + c0) * h0 * w0)
+            .max((c2 + c1) * h1 * w1)
+            .max((c2 + c2) * h2 * w2);
+        let max_attn = (c1 * h1 * w1).max(c2 * h2 * w2);
+        skips + 3 * b * max_spatial * 2 + b * max_attn * 36 + 128 * 1024 * 1024
+    }
+
+    /// Build and verify a multi-step VMM streaming schedule for a target GPU VRAM tier.
+    pub fn plan_for_vram_gib(
+        &self,
+        vram_gib: f64,
+        width: u32,
+        height: u32,
+        batch: u32,
+        steps: usize,
+        lane: QuantLane,
+    ) -> Result<SdxlVramPlan> {
+        let capacity_bytes = (vram_gib * 1024.0 * 1024.0 * 1024.0) as u64;
+        let geom = DenoiseGeometry {
+            width,
+            height,
+            frames: 1,
+            batch,
+            text_tokens: SDXL_DEFAULT_TEXT_TOKENS,
+            reference_tokens: 0,
+        };
+        let resolved = CheckpointResolver::synthetic_bf16(self)
+            .map_err(|e| SdxlError::Weights(e.to_string()))?;
+        let activation_bytes = self.estimate_activation_bytes(&geom);
+        let budget = VmmBudget::new(capacity_bytes, resolved.pinned.aligned_bytes, activation_bytes)
+            .map_err(|e| SdxlError::Schedule(e.to_string()))?;
+        let block_specs: Vec<BlockGraphSpec> = resolved
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(idx, layout)| {
+                let mut spec = self.block_graph_spec(idx, &geom, lane);
+                spec.region_bytes = layout.aligned_bytes;
+                spec
+            })
+            .collect();
+        let schedule = build_block_stream_schedule(&block_specs, &budget)
+            .map_err(|e| SdxlError::Schedule(e.to_string()))?;
+        let verification = verify_multi_step_schedule(&schedule, &block_specs, &budget, steps.max(1))
+            .map_err(|e| SdxlError::Schedule(e.to_string()))?;
+        let max_stage_bytes = resolved.blocks.iter().map(|b| b.aligned_bytes).max().unwrap_or(0);
+        Ok(SdxlVramPlan {
+            vram_gib,
+            budget,
+            schedule,
+            verification,
+            pinned_bytes: resolved.pinned.aligned_bytes,
+            total_weight_bytes: resolved.total_stored_bytes,
+            max_stage_bytes,
+        })
+    }
+}
+
+impl DitArchitecture for SdxlModel {
+    fn family(&self) -> ModelFamily {
+        ModelFamily::Sdxl
+    }
+
+    fn variant_name(&self) -> String {
+        "sdxl-base-1.0".into()
+    }
+
+    fn component_name(&self) -> &'static str {
+        "unet"
+    }
+
+    fn class_names(&self) -> &'static [&'static str] {
+        &["UNet2DConditionModel"]
+    }
+
+    fn expected_tensors(&self) -> Vec<ExpectedTensor> {
+        self.weight_manifest().to_expected_tensors()
+    }
+
+    fn block_groups(&self) -> Vec<BlockGroupSpec> {
+        self.weight_manifest().to_block_group_specs()
+    }
+
+    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
+        self.estimate_activation_bytes_for(geom.width, geom.height, geom.batch)
+    }
+
+    fn default_schedule(&self, _geom: &DenoiseGeometry, steps: usize, _turbo: bool) -> Vec<f64> {
+        build_sdxl_schedule(&SdxlSchedulerConfig::sdxl_base(), steps).timesteps
+    }
+
+    fn block_graph_spec(
+        &self,
+        block_index: usize,
+        geom: &DenoiseGeometry,
+        lane: QuantLane,
+    ) -> BlockGraphSpec {
+        let stage = SdxlStageKind::ALL
+            .get(block_index)
+            .copied()
+            .unwrap_or(SdxlStageKind::Up2Conv);
+        let h_lat = (geom.height / SDXL_LATENT_SCALE).max(1) as usize;
+        let w_lat = (geom.width / SDXL_LATENT_SCALE).max(1) as usize;
+        let [_, c1, c2] = self.config.block_out_channels;
+
+        let (seq_len, channels, layers, est_ms) = match stage {
+            SdxlStageKind::Down0Conv | SdxlStageKind::Up2Conv => (h_lat * w_lat, 320usize, 0, 2.5),
+            SdxlStageKind::Down1Stage0
+            | SdxlStageKind::Down1Stage1
+            | SdxlStageKind::Up1Stage0
+            | SdxlStageKind::Up1Stage1
+            | SdxlStageKind::Up1Stage2 => (
+                (h_lat / 2).max(1) * (w_lat / 2).max(1),
+                c1 as usize,
+                self.config.transformer_layers_per_block[1],
+                5.5,
+            ),
+            SdxlStageKind::Down2Stage0
+            | SdxlStageKind::Down2Stage1
+            | SdxlStageKind::MidBlock
+            | SdxlStageKind::Up0Stage0
+            | SdxlStageKind::Up0Stage1
+            | SdxlStageKind::Up0Stage2 => (
+                (h_lat / 4).max(1) * (w_lat / 4).max(1),
+                c2 as usize,
+                self.config.transformer_layers_per_block[2],
+                12.0,
+            ),
+        };
+        let heads = channels / (self.config.head_dim as usize);
+        let mut ops = Vec::new();
+        for l in 0..layers {
+            ops.push(BlockKernelOp::Attention {
+                label: format!("{}.self_attn_{l}", stage.name()),
+                heads,
+                head_dim: self.config.head_dim as usize,
+                seq_len,
+            });
+            ops.push(BlockKernelOp::Attention {
+                label: format!("{}.cross_attn_{l}", stage.name()),
+                heads,
+                head_dim: self.config.head_dim as usize,
+                seq_len: geom.text_tokens as usize,
+            });
+            ops.push(BlockKernelOp::GatedMlpResidual {
+                label: format!("{}.geglu_{l}", stage.name()),
+                hidden_dim: channels,
+                ff_dim: channels * 4,
+            });
+        }
+        if ops.is_empty() {
+            ops.push(BlockKernelOp::Linear {
+                label: format!("{}.conv_stage", stage.name()),
+                weight_key: format!("{}.resnets.0.conv1.weight", stage.name()),
+                in_features: channels * 9,
+                out_features: channels,
+                lane,
+            });
+        }
+        BlockGraphSpec {
+            block_index,
+            name: stage.name().into(),
+            region_bytes: 0,
+            estimated_ms: est_ms,
+            ops,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use flate2::read::ZlibDecoder;
+    use strassen::graph::ResidencyMode;
+    use strassen::kernels::SmArch;
+    use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfTensor};
+
+    use super::*;
+    use crate::png::{
+        convert_bytes_to_bf16, encode_png_rgb, encode_ppm_rgb, f16_bits_to_f32, f32_chw_to_rgb_u8,
+    };
+    use crate::scheduler::{
+        PredictionType, SdxlSchedulerConfig, TimestepSpacing, build_sdxl_schedule,
+        euler_discrete_step_f32, scale_model_input_factor, sdxl_added_time_embeds_f32,
+        sdxl_cfg_blend, sdxl_pack_add_embedding_input_bf16, sdxl_time_ids,
+    };
+    use crate::vae::{VaeConfig, VaeDecoder, VaeDecoderModel, VaeVariant, flux2_unpatchify_bn_f32};
+
+    fn load_family_keys(family: &str, component: &str) -> BTreeMap<String, Vec<u64>> {
+        let path = format!("{}/../../tensorfs/families/{family}.json", env!("CARGO_MANIFEST_DIR"));
+        let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let spec: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let mut map = BTreeMap::new();
+        for item in spec["components"][component]["keys"].as_array().unwrap() {
+            let k = item[0].as_str().unwrap().to_owned();
+            let shape: Vec<u64> = item[1].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+            map.insert(k, shape);
+        }
+        map
+    }
+
+    #[test]
+    fn sdxl_unet_expected_tensors_biject_100_percent_with_tensorfs_family_spec() {
+        let spec_map = load_family_keys("sdxl", "unet");
+        assert_eq!(spec_map.len(), 1680);
+
+        let model = SdxlModel::base_1_0();
+        let expected = model.expected_tensors();
+        assert_eq!(expected.len(), 1680);
+
+        let mut rust_map = BTreeMap::new();
+        for t in &expected {
+            assert!(rust_map.insert(t.key.clone(), t.shape.clone()).is_none(), "dup key: {}", t.key);
+        }
+        assert_eq!(rust_map, spec_map);
+
+        let groups = model.block_groups();
+        assert_eq!(groups.len(), 14);
+        let mut grouped_keys = BTreeMap::new();
+        for g in &groups {
+            for k in &g.tensor_keys {
+                assert!(grouped_keys.insert(k.clone(), g.name.clone()).is_none());
+            }
+        }
+        assert_eq!(grouped_keys.len(), 1680);
+    }
+
+    #[test]
+    fn sdxl_and_flux2_vae_decoder_tensors_biject_100_percent_with_tensorfs_family_specs() {
+        let sdxl_dec_spec: BTreeMap<String, Vec<u64>> = load_family_keys("sdxl", "vae")
+            .into_iter()
+            .filter(|(k, _)| !k.starts_with("encoder.") && !k.starts_with("quant_conv."))
+            .collect();
+        assert_eq!(sdxl_dec_spec.len(), 140);
+        let sdxl_map: BTreeMap<String, Vec<u64>> = VaeDecoderModel::sdxl()
+            .expected_tensors()
+            .into_iter()
+            .map(|t| (t.key, t.shape))
+            .collect();
+        assert_eq!(sdxl_map, sdxl_dec_spec);
+
+        let flux2_dec_spec: BTreeMap<String, Vec<u64>> = load_family_keys("flux-2", "vae")
+            .into_iter()
+            .filter(|(k, _)| !k.starts_with("encoder.") && !k.starts_with("quant_conv."))
+            .collect();
+        assert_eq!(flux2_dec_spec.len(), 143);
+        let flux2_map: BTreeMap<String, Vec<u64>> = VaeDecoderModel::flux2()
+            .expected_tensors()
+            .into_iter()
+            .map(|t| (t.key, t.shape))
+            .collect();
+        assert_eq!(flux2_map, flux2_dec_spec);
+    }
+
+    #[test]
+    fn from_component_infers_sdxl_unet_and_both_vae_configs() {
+        let make_comp = |class: &str, map: BTreeMap<String, Vec<u64>>| Component {
+            name: "comp".into(),
+            class: ClassRef::new("diffusers", "0.36.0", class),
+            config: Config::new(),
+            tensors: map
+                .into_iter()
+                .map(|(key, shape)| TfTensor {
+                    key,
+                    dtype: Dtype::BF16,
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: Dtype::BF16.byte_len(&shape).unwrap_or(0),
+                    }),
+                    shape,
+                })
+                .collect(),
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+
+        let unet_comp = make_comp("UNet2DConditionModel", load_family_keys("sdxl", "unet"));
+        assert!(looks_like_sdxl_unet(&unet_comp));
+        assert_eq!(SdxlConfig::from_component(&unet_comp).unwrap(), SdxlConfig::base_1_0());
+
+        let sdxl_vae_cfg = VaeConfig::from_component(&make_comp("AutoencoderKL", load_family_keys("sdxl", "vae"))).unwrap();
+        assert_eq!((sdxl_vae_cfg.variant, sdxl_vae_cfg.latent_channels, sdxl_vae_cfg.has_batch_norm), (VaeVariant::Sdxl, 4, false));
+
+        let flux2_vae_cfg = VaeConfig::from_component(&make_comp("AutoencoderKLFlux2", load_family_keys("flux-2", "vae"))).unwrap();
+        assert_eq!((flux2_vae_cfg.variant, flux2_vae_cfg.latent_channels, flux2_vae_cfg.has_batch_norm), (VaeVariant::Flux2, 32, true));
+    }
+
+    #[test]
+    fn vmm_block_decomposition_verified_across_6g_to_180g_gpus() {
+        let model = SdxlModel::base_1_0();
+        for vram_gib in [4.5_f64, 6.0, 8.0, 24.0, 32.0, 141.0, 180.0] {
+            let plan = model.plan_for_vram_gib(vram_gib, 1024, 1024, 2, 20, QuantLane::Bf16).unwrap();
+            assert!(plan.verification.zero_budget_overflow);
+            assert!(plan.verification.zero_use_before_ready);
+            assert!(plan.verification.wddm_safe);
+            assert_eq!(plan.verification.blocks_launched, 13 * 20);
+            if vram_gib >= 8.0 {
+                assert_eq!(plan.schedule.mode, ResidencyMode::FullResident);
+                assert_eq!(plan.schedule.summary().evict_ops, 0);
+            } else if vram_gib <= 5.0 {
+                assert_eq!(plan.schedule.mode, ResidencyMode::DoubleBufferedStreaming);
+                assert!(plan.verification.overlapped_prefetches > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn sdxl_scheduler_euler_karras_cfg_and_time_ids_are_exact() {
+        let sched = build_sdxl_schedule(&SdxlSchedulerConfig::sdxl_base(), 20);
+        assert_eq!((sched.timesteps.len(), sched.sigmas.len()), (20, 21));
+        assert_eq!(*sched.sigmas.last().unwrap(), 0.0);
+        for w in sched.sigmas.windows(2) {
+            assert!(w[0] > w[1]);
+        }
+        assert!(sched.init_noise_sigma > 10.0 && sched.init_noise_sigma < 16.0);
+
+        let karras = build_sdxl_schedule(&SdxlSchedulerConfig::sdxl_karras(), 20);
+        assert_eq!((karras.timesteps.len(), karras.sigmas.len()), (20, 21));
+        assert_eq!(*karras.sigmas.last().unwrap(), 0.0);
+        for w in karras.sigmas.windows(2) {
+            assert!(w[0] > w[1]);
+        }
+
+        let trailing = build_sdxl_schedule(
+            &SdxlSchedulerConfig {
+                timestep_spacing: TimestepSpacing::Trailing,
+                ..SdxlSchedulerConfig::sdxl_base()
+            },
+            20,
+        );
+        assert!((trailing.timesteps[0] - 999.0).abs() < 1e-6);
+
+        let x0 = [0.5_f32, -1.25, 0.75, 2.0];
+        let eps = [-0.4_f32, 0.8, 0.2, -0.6];
+        let mut x: Vec<f32> = x0.iter().zip(eps.iter()).map(|(&a, &e)| a + (sched.sigmas[0] as f32) * e).collect();
+        for w in sched.sigmas.windows(2) {
+            let factor = scale_model_input_factor(w[0]);
+            assert!(factor > 0.0 && factor <= 1.0);
+            euler_discrete_step_f32(&mut x, &eps, w[0], w[1], PredictionType::Epsilon);
+        }
+        for i in 0..4 {
+            assert!((x[i] - x0[i]).abs() < 1e-4);
+        }
+
+        let mut blended = [0.0_f32; 2];
+        sdxl_cfg_blend(&[1.0, -2.0], &[2.0, 0.0], 7.0, &mut blended);
+        assert_eq!(blended, [8.0, 12.0]);
+
+        let tids = sdxl_time_ids(1024, 1024);
+        assert_eq!(tids, [1024.0, 1024.0, 0.0, 0.0, 1024.0, 1024.0]);
+        let added = sdxl_added_time_embeds_f32(tids, 256);
+        assert_eq!(added.len(), 1536);
+        assert!(added.iter().all(|v| v.is_finite()));
+        assert_eq!(sdxl_pack_add_embedding_input_bf16(&vec![0.1; 1280], tids, 256).len(), 2816 * 2);
+    }
+
+    #[test]
+    fn pure_rust_png_ppm_and_fp16_conversion_round_trip() {
+        assert_eq!(f16_bits_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_bits_to_f32(0xbc00), -1.0);
+        assert_eq!(f16_bits_to_f32(0x0000), 0.0);
+        assert!((f16_bits_to_f32(0x3800) - 0.5).abs() < 1e-6);
+        let f16_raw: Vec<u8> = [0x3c00u16, 0xbc00u16].into_iter().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(convert_bytes_to_bf16("F16", &f16_raw).unwrap().len(), 4);
+
+        let chw = vec![-1.0_f32, 1.0, 0.0, f32::NAN, 0.0, -1.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.5];
+        let (rgb, stats) = f32_chw_to_rgb_u8(&chw, 2, 2).unwrap();
+        assert_eq!(stats.non_finite, 1);
+        assert_eq!(&rgb[0..3], &[0, 128, 255]);
+        assert_eq!(&rgb[3..6], &[255, 0, 128]);
+        assert_eq!(&rgb[9..12], &[0, 128, 191]);
+
+        let png = encode_png_rgb(&rgb, 2, 2).unwrap();
+        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&png[12..16], b"IHDR");
+        let idat_len = u32::from_be_bytes([png[33], png[34], png[35], png[36]]) as usize;
+        assert_eq!(&png[37..41], b"IDAT");
+        let mut scanlines = Vec::new();
+        ZlibDecoder::new(&png[41..41 + idat_len]).read_to_end(&mut scanlines).unwrap();
+        assert_eq!(scanlines.len(), 2 * (1 + 2 * 3));
+        assert_eq!(scanlines[0], 0);
+        assert_eq!(&scanlines[1..7], &rgb[0..6]);
+        assert_eq!(scanlines[7], 0);
+        assert_eq!(&scanlines[8..14], &rgb[6..12]);
+        let iend_off = 41 + idat_len + 4;
+        assert_eq!(&png[iend_off + 4..iend_off + 8], b"IEND");
+        let ppm = encode_ppm_rgb(&rgb, 2, 2).unwrap();
+        assert!(ppm.starts_with(b"P6\n2 2\n255\n"));
+        assert_eq!(ppm.len(), "P6\n2 2\n255\n".len() + 12);
+    }
+
+    fn mini_sdxl_config() -> SdxlConfig {
+        SdxlConfig {
+            in_channels: 4,
+            out_channels: 4,
+            block_out_channels: [4, 8, 16],
+            transformer_layers_per_block: [0, 1, 1],
+            mid_block_transformer_layers: 1,
+            head_dim: 4,
+            cross_attention_dim: 8,
+            time_embed_dim: 8,
+            add_embed_in_dim: 20, // 8 pooled + 6 * 2 time_ids
+            addition_time_embed_dim: 2,
+            layers_per_block: 2,
+            norm_num_groups: 2,
+        }
+    }
+
+    #[test]
+    fn cpu_e2e_sdxl_unet_and_vae_step_graph_rewind_determinism_and_cancellation() {
+        let cfg = mini_sdxl_config();
+
+        // 1. Manifest dry-run matches SdxlModel
+        let model = SdxlModel::new(cfg.clone());
+        assert_eq!(model.block_groups().len(), 14);
+        assert!(model.expected_tensors().len() > 100);
+
+        // 2. Real CPU UNet forward across all 13 stages with CFG batch=2 & StepGraph!
+        let run_unet = |seed: u64, graphs_on: bool| -> (Vec<f32>, u64, u64, u64) {
+            let engine = Engine::cpu(SmArch::Sm89);
+            let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, seed);
+            let mut unet = SdxlUnet::load(cfg.clone(), &loader).unwrap();
+            let mut ctx = StepCtx::with_engine(engine, 256 * 1024).unwrap();
+            let mut state = SdxlStepState::allocate(&ctx, &cfg, 2, 4, 4, 3).unwrap();
+            ctx.upload_f32_as_bf16_into(&mut state.latent_x, &deterministic_f32_vec(seed, 4 * 4 * 4, 0.5)).unwrap();
+            ctx.upload_f32_as_bf16_into(&mut state.prompt_embeds, &deterministic_f32_vec(seed ^ 2, 2 * 3 * 8, 0.1)).unwrap();
+            ctx.upload_f32_as_bf16_into(&mut state.add_emb_in, &deterministic_f32_vec(seed ^ 3, 2 * 20, 0.1)).unwrap();
+            let mut graph = StepGraph::new(graphs_on);
+            for &(t, s0, s1) in &[(900.0, 5.0, 3.0), (500.0, 3.0, 1.0), (100.0, 1.0, 0.0)] {
+                unet.denoise_step(&mut ctx, &mut state, Some(&mut graph), t, s0, s1, 7.0).unwrap();
+                assert_eq!(ctx.scratch().cursor(), 0, "0-byte scratch rewind after SDXL step");
+            }
+            let out = ctx.to_host_f32(&state.latent_x).unwrap();
+            let st = graph.stats();
+            (out, st.warmups, st.captures, st.replays)
+        };
+
+        let (out_g, w, cap, rep) = run_unet(77, true);
+        assert_eq!((w, cap, rep), (13, 13, 13));
+        assert!(out_g.iter().all(|v| v.is_finite()));
+
+        let (det_a, _, _, _) = run_unet(55, false);
+        let (det_b, _, _, _) = run_unet(55, false);
+        assert_eq!(det_a, det_b);
+        assert!(det_a.iter().any(|&v| v.abs() > 1e-4));
+
+        // 3. SdxlPipeline on_progress + cancellation
+        struct Cb {
+            seen: Vec<usize>,
+            cancel: Arc<AtomicBool>,
+            cancel_at: Option<usize>,
+        }
+        impl RunCallbacks for Cb {
+            fn on_progress(&mut self, step: usize, _total: usize, _sigma: f64) {
+                self.seen.push(step);
+                if self.cancel_at == Some(step) {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            fn cancel_token(&self) -> Arc<AtomicBool> {
+                Arc::clone(&self.cancel)
+            }
+        }
+        let engine = Engine::cpu(SmArch::Sm89);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 42);
+        let mut pipe = SdxlPipeline::new(engine, SdxlUnet::load(cfg.clone(), &loader).unwrap(), false);
+        assert_eq!(pipe.family(), ModelFamily::Sdxl);
+        assert!(pipe.supports_task(TaskKind::TextToImage));
+        let pe = Tensor::from_host_bf16(&[0u8; 2 * 3 * 8 * 2], [6, 8]).unwrap();
+        let req = GenerateRequest::text_to_image(32, 32, 2).with_guidance(7.0).with_prompt_embeds(pe);
+        let mut cb = Cb { seen: Vec::new(), cancel: Arc::new(AtomicBool::new(false)), cancel_at: None };
+        let res = pipe.generate(&req, &mut cb).unwrap();
+        assert_eq!(cb.seen, vec![1, 2]);
+        assert_eq!(res.latents.unwrap().shape(), &[1, 4, 4, 4]);
+
+        let mut cb_cancel = Cb { seen: Vec::new(), cancel: Arc::new(AtomicBool::new(false)), cancel_at: Some(1) };
+        assert!(pipe.generate(&req, &mut cb_cancel).is_err());
+        assert_eq!(cb_cancel.seen, vec![1]);
+
+        // 4. Mini Conv2d VAE CPU E2E (SDXL + FLUX.2 unpatchify+BN)
+        let mini_vae = VaeConfig {
+            block_out_channels: vec![4, 8],
+            layers_per_block: 1,
+            norm_num_groups: 2,
+            ..VaeConfig::sdxl()
+        };
+        let v_eng = Engine::cpu(SmArch::Sm89);
+        let v_dec = VaeDecoder::load(mini_vae, &WeightLoader::synthetic_on(Arc::clone(&v_eng), QuantLane::Bf16, 11)).unwrap();
+        let v_ctx = StepCtx::with_engine(v_eng, 256 * 1024).unwrap();
+        v_ctx.begin_step();
+        let z = v_ctx.from_host_f32_as_bf16(&deterministic_f32_vec(9, 4 * 4 * 4, 0.2), [1, 4, 4, 4]).unwrap().with_layout(Layout::Nchw);
+        let rgb = v_dec.decode_nchw(&v_ctx, &z, true).unwrap();
+        assert_eq!(rgb.shape(), &[1, 3, 8, 8]);
+        let vals = v_ctx.to_host_f32(&rgb).unwrap();
+        assert!(vals.iter().all(|v| v.is_finite()));
+
+        // FLUX.2 unpatchify + BN math check
+        let unp = flux2_unpatchify_bn_f32(&[1.0f32; 4 * 8], Some(&[0.5; 8]), Some(&[4.0; 8]), 2, 2, 2, 0.0);
+        assert_eq!(unp.len(), 2 * 4 * 4);
+        assert!(unp.iter().all(|&v| (v - 2.5).abs() < 1e-5));
+    }
+
+    #[test]
+    fn sdxl_unet_quant_policy_auto_fp8_int8_w4a8_and_vae_clip_safe_bf16() {
+        use strassen::v1::adapter::QuantPolicy;
+        use strassen::v1::weights::CheckpointSpec;
+
+        let cfg = SdxlConfig::base_1_0();
+        let base_manifest = SdxlModel::new(cfg.clone()).weight_manifest();
+        assert_eq!(base_manifest.weights.len(), 1680);
+        let all_keys: Vec<String> = base_manifest.weights.iter().map(|w| w.key.clone()).collect();
+        let quantizable_count = base_manifest.weights.iter().filter(|w| w.quantizable).count();
+        assert!(quantizable_count > 500, "SDXL UNet must expose quantizable linear weights");
+
+        // 1. Explicit QuantPolicy overrides (bf16, fp8, int8, w4a8) resolve every quantizable UNet
+        //    linear weight to the requested lane while keeping convs/norms/biases/time+add embeds BF16!
+        for (policy, expected_lane) in [
+            (QuantPolicy::force_bf16(), QuantLane::Bf16),
+            (QuantPolicy::force_fp8(), QuantLane::Fp8Rowwise),
+            (QuantPolicy::force_int8(), QuantLane::Int8ConvRot),
+            (QuantPolicy::force_w4a8(), QuantLane::W4A8ConvRot),
+        ] {
+            let spec = CheckpointSpec::from_keys("unet", all_keys.clone());
+            let loader = WeightLoader::from_checkpoint(spec, policy).with_target_arch(SmArch::Sm89);
+            let unet = SdxlUnet::load(cfg.clone(), &loader).unwrap();
+            let mut quant_matched = 0usize;
+            for w in &unet.manifest.weights {
+                if w.quantizable {
+                    assert_eq!(w.lane, expected_lane, "lane mismatch for quantizable UNet key {}", w.key);
+                    quant_matched += 1;
+                } else {
+                    assert_eq!(w.lane, QuantLane::Bf16, "non-quantizable UNet key {} must stay BF16", w.key);
+                }
+            }
+            assert_eq!(quant_matched, quantizable_count);
+            // Pinned time_embedding & add_embedding & conv_in/conv_out are strictly BF16
+            for pinned_key in [
+                "conv_in.weight",
+                "conv_out.weight",
+                "time_embedding.linear_1.weight",
+                "time_embedding.linear_2.weight",
+                "add_embedding.linear_1.weight",
+                "add_embedding.linear_2.weight",
+            ] {
+                let entry = unet.manifest.weights.iter().find(|w| w.key == pinned_key).unwrap();
+                assert!(!entry.quantizable);
+                assert_eq!(entry.lane, QuantLane::Bf16);
+            }
+        }
+
+        // 2. QuantPolicy::auto() preserves stored FP8 / INT8 / W4A8 checkpoint lanes on SM89!
+        for stored_lane in [QuantLane::Fp8Rowwise, QuantLane::Int8ConvRot, QuantLane::W4A8ConvRot] {
+            let mut spec = CheckpointSpec::from_keys("unet", all_keys.clone());
+            for w in &base_manifest.weights {
+                if w.quantizable {
+                    spec.tensor_lanes.insert(w.key.clone(), stored_lane);
+                }
+            }
+            let loader = WeightLoader::from_checkpoint(spec, sdxl_unet_default_quant_policy())
+                .with_target_arch(SmArch::Sm89);
+            let unet = SdxlUnet::load(cfg.clone(), &loader).unwrap();
+            for w in &unet.manifest.weights {
+                let want = if w.quantizable { stored_lane } else { QuantLane::Bf16 };
+                assert_eq!(w.lane, want, "QuantPolicy::auto() mismatch for {}", w.key);
+            }
+        }
+
+        // 3. VAE decoder (all non-quantizable) and CLIP safe BF16 policy stay strictly BF16
+        let vae_keys: Vec<String> = VaeDecoderModel::sdxl()
+            .expected_tensors()
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        let vae_spec = CheckpointSpec::from_keys("vae", vae_keys);
+        let vae_dec = VaeDecoder::load(
+            VaeConfig::sdxl(),
+            &WeightLoader::from_checkpoint(vae_spec, sdxl_vae_safe_quant_policy()),
+        )
+        .unwrap();
+        assert!(vae_dec.manifest.weights.iter().all(|w| w.lane == QuantLane::Bf16));
+
+        let clip_cfg = ClipTextConfig::sdxl_vit_l();
+        let clip_keys: Vec<String> = ClipTextEncoderModel::new(clip_cfg.clone())
+            .expected_tensors()
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        let mut clip_spec = CheckpointSpec::from_keys("text_encoder", clip_keys);
+        for k in clip_spec.available_keys.clone() {
+            clip_spec.tensor_lanes.insert(k, QuantLane::Int8ConvRot);
+        }
+        let clip_enc = ClipTextEncoder::load(
+            clip_cfg,
+            &WeightLoader::from_checkpoint(clip_spec, sdxl_clip_safe_quant_policy()),
+        )
+        .unwrap();
+        assert!(clip_enc.manifest.weights.iter().all(|w| w.lane == QuantLane::Bf16));
+    }
+}

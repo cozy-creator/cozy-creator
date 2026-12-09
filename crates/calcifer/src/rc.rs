@@ -61,12 +61,12 @@ pub(crate) struct Sums {
 }
 
 impl Sums {
-    /// The RC's build of `member` (`runtime`, `tensorfs`, `tensord`) for `platform`, and its URL.
+    /// The RC's build of `member` (`runtime`, `tensorfs`, `engine`) for `platform`, and its URL.
     pub(crate) fn build(&self, member: &str, platform: &str) -> Option<(Build, String)> {
         let (sums, repo, distribution) = match member {
             "runtime" => (&self.runtime, "cozy-runtime", "cozy_runtime"),
             "tensorfs" => (&self.creator, "cozy-creator", "tensorfs"),
-            "tensord" => (&self.creator, "cozy-creator", "cozy"),
+            "engine" => (&self.creator, "cozy-creator", "cozy"),
             _ => return None,
         };
         let build = prerelease::rc_build(sums, distribution, platform)?;
@@ -83,11 +83,20 @@ impl Sums {
 
     /// Each member of the RC a machine on `platform` running `[runtime, tensorfs, cozy]` doesn't run, with the RC's
     /// version of it. `local`'s cozy is the one installed here, never the RC's build of it (xs-195).
-    pub(crate) fn behind(&self, platform: &str, running: [&str; 3], local: bool) -> Vec<(&'static str, String)> {
-        ["runtime", "tensorfs", "tensord"]
+    /// On a zero-Python Strassen pod (`strassen == true`), `"runtime"` and `"tensorfs"` Python wheel members are
+    /// skipped so Calcifer only updates `"engine"` (`cozy` binary) and never pushes Python wheels onto it.
+    pub(crate) fn behind(
+        &self,
+        platform: &str,
+        running: [&str; 3],
+        local: bool,
+        strassen: bool,
+    ) -> Vec<(&'static str, String)> {
+        ["runtime", "tensorfs", "engine"]
             .into_iter()
             .zip(running)
-            .filter(|(member, _)| !(local && *member == "tensord"))
+            .filter(|(member, _)| !(local && *member == "engine"))
+            .filter(|(member, _)| !(strassen && matches!(*member, "runtime" | "tensorfs")))
             .filter_map(|(member, running)| {
                 let (build, _) = self.build(member, platform)?;
                 (build.version != running).then_some((member, build.version))
@@ -95,11 +104,13 @@ impl Sums {
             .collect()
     }
 
-    /// The RC's builds for `platform`, in words: `Runtime 0.47.0.dev2260 · TensorFS 0.27.0.dev3298 · cozy 5e6f7a8b`; `local`'s, no cozy.
-    fn said(&self, platform: &str, local: bool) -> String {
-        [("runtime", "Runtime"), ("tensorfs", "TensorFS"), ("tensord", "cozy")]
+    /// The RC's builds for `platform`, in words: `Runtime 0.47.0.dev2260 · TensorFS 0.27.0.dev3298 · cozy 5e6f7a8b`; `local`'s, no cozy;
+    /// Strassen pods, no Runtime/TensorFS Python wheels.
+    fn said(&self, platform: &str, local: bool, strassen: bool) -> String {
+        [("runtime", "Runtime"), ("tensorfs", "TensorFS"), ("engine", "cozy")]
             .into_iter()
-            .filter(|(member, _)| !(local && *member == "tensord"))
+            .filter(|(member, _)| !(local && *member == "engine"))
+            .filter(|(member, _)| !(strassen && matches!(*member, "runtime" | "tensorfs")))
             .filter_map(|(member, label)| Some(format!("{label} {}", prerelease::shown(&self.build(member, platform)?.0.version))))
             .collect::<Vec<_>>()
             .join(" · ")
@@ -261,7 +272,7 @@ pub(crate) async fn held_cozy(build: &Build, url: &str) -> Result<DevBuild, Erro
 
 /// The RC's `cozy` for a machine on `platform` held here (`held_cozy`); none to hold when the RC builds none for it.
 async fn rc_cozy(sums: &Sums, platform: &str) -> Result<(), Error> {
-    match sums.build("tensord", platform) {
+    match sums.build("engine", platform) {
         Some((build, url)) => held_cozy(&build, &url).await.map(drop),
         None => Ok(()),
     }
@@ -276,7 +287,7 @@ pub(crate) fn calcifers(key: &str) -> bool {
 /// computer (`cozy 0.27.0 (installed)`), which `local` runs anyway and `cozy update` moves it to, is none: it pins nothing.
 fn software(named: &str) -> bool {
     let installed = named.starts_with("cozy ") && named.ends_with(" (installed)");
-    !installed && ["runtime ", "tensorfs ", "tensord ", "cozy "].iter().any(|member| named.starts_with(member))
+    !installed && ["runtime ", "tensorfs ", "engine ", "cozy "].iter().any(|member| named.starts_with(member))
 }
 
 /// The hold an update under `key` named `target` gives its machine (`flagless`: nothing named): `Some(None)` lets it go, `Some(words)`
@@ -294,15 +305,15 @@ pub(crate) fn hold_of<'a>(key: &str, target: &'a str, flagless: bool) -> Option<
     }
 }
 
-/// The software a hold's words name, by member and version: `runtime 0.47.0`, `tensorfs 0.26.0 (prerelease)`, `tensord 0.27.0-dev+g… (RC)`,
-/// a wheel file by its version, `cozy 0.27.0-dev+g… (installed)` as `tensord`. A `cozy` named by its file alone names none.
+/// The software a hold's words name, by member and version: `runtime 0.47.0`, `tensorfs 0.26.0 (prerelease)`, `engine 0.27.0-dev+g… (RC)`,
+/// a wheel file by its version, `cozy 0.27.0-dev+g… (installed)` as `engine`. A `cozy` named by its file alone names none.
 fn held_versions(words: &str) -> Vec<(&'static str, &str)> {
     fn named(item: &str) -> Option<(&'static str, &str)> {
         let mut parts = item.split(' ');
         let member = match parts.next()? {
             "runtime" => "runtime",
             "tensorfs" => "tensorfs",
-            "tensord" | "cozy" => "tensord",
+            "engine" | "cozy" => "engine",
             _ => return None,
         };
         let named = parts.next()?;
@@ -450,8 +461,9 @@ impl Machines {
             return None;
         }
         let sums = self.rc.now().await.inspect_err(|e| warn!(machine = name, "the open RC's builds: {}", e.message)).ok()?;
-        let behind = sums.behind(&frame.platform, [frame.runtime.as_str(), frame.tensorfs.as_str(), frame.version.as_str()], local);
-        // `local` runs the cozy installed here (xs-195, cl-1029): once an install replaced it, its TensorD moves to it at rest, whether or not
+        let strassen = frame.executor_backend == "strassen";
+        let behind = sums.behind(&frame.platform, [frame.runtime.as_str(), frame.tensorfs.as_str(), frame.version.as_str()], local, strassen);
+        // `local` runs the cozy installed here (xs-195, cl-1029): once an install replaced it, its engine moves to it at rest, whether or not
         // the RC's Runtime and TensorFS moved too (the update carries it: `cozy X (installed)`).
         let installed = match local {
             true => crate::update::installed(self).await.filter(|installed| *installed != frame.version),
@@ -461,7 +473,7 @@ impl Machines {
             return None;
         }
         // Held before the move is made, never fetched between this look and its send.
-        if behind.iter().any(|(member, _)| *member == "tensord")
+        if behind.iter().any(|(member, _)| *member == "engine")
             && let Err(e) = rc_cozy(&sums, &frame.platform).await
         {
             warn!(machine = name, "to the open RC {}: {}", sums.rc, e.message);
@@ -590,13 +602,14 @@ impl Machines {
         let Some(sums) = self.rc.last() else {
             return follow("none", "its builds haven't been read yet".into());
         };
-        let said = sums.said(&frame.platform, local);
+        let strassen = frame.executor_backend == "strassen";
+        let said = sums.said(&frame.platform, local, strassen);
         if said.is_empty() {
             return follow("none", format!("rc-{} holds no build for {}", sums.rc, frame.platform));
         }
         // `local`'s cozy is the one installed here, as the follower last read it.
         let installed = local.then(|| crate::update::installed_known(self)).flatten().filter(|installed| *installed != frame.version);
-        let behind = sums.behind(&frame.platform, [frame.runtime.as_str(), frame.tensorfs.as_str(), frame.version.as_str()], local);
+        let behind = sums.behind(&frame.platform, [frame.runtime.as_str(), frame.tensorfs.as_str(), frame.version.as_str()], local, strassen);
         match (behind.is_empty(), installed) {
             (true, None) => follow("current", said),
             (current, Some(installed)) => {
@@ -614,6 +627,9 @@ impl Machines {
     /// (cl-1109): being on the RC takes no prerelease.
     pub(crate) fn takes_rc(&self, machine: &str, on: &api::calcifer::On) -> bool {
         if let Some(frame) = self.frame(machine) {
+            if frame.executor_backend == "strassen" {
+                return false;
+            }
             if prerelease::dev(&frame.runtime) {
                 return true;
             }
@@ -626,7 +642,58 @@ impl Machines {
     /// Whether `name` (on `frame`) runs the open RC's Runtime, or would were it not held by hand: a dev build now, or a rental of
     /// this dev home that follows the RC. Such a machine can move to the RC's build for a package that needs it (cl-952).
     pub(crate) fn rc_machine(&self, name: &str, frame: &v1::StatusFrame) -> bool {
+        if frame.executor_backend == "strassen" {
+            return false;
+        }
         prerelease::dev(&frame.runtime) || self.follows(name).is_some()
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_sums() -> Sums {
+        let sha = "a".repeat(64);
+        Sums {
+            rc: "0.29.0".into(),
+            runtime: format!("{sha}  cozy_runtime-0.49.0.dev100+g11223344-cp310-abi3-manylinux_2_28_x86_64.whl\n"),
+            creator: format!(
+                "{sha}  tensorfs-0.29.0.dev200+g11223344-cp310-abi3-manylinux_2_28_x86_64.whl\n\
+                 {sha}  cozy-0.29.0-dev+gdeadbeef-linux-x86_64\n"
+            ),
+        }
+    }
+
+    #[test]
+    fn sums_behind_skips_python_wheels_on_strassen_pods_and_keeps_engine() {
+        let sums = sample_sums();
+        // Zero-Python Strassen pod with empty runtime/tensorfs and older cozy binary:
+        // only `"engine"` is reported as behind; `"runtime"` and `"tensorfs"` are never pushed.
+        let behind = sums.behind("linux/x86_64", ["", "", "0.29.0-dev+g00000000"], false, true);
+        assert_eq!(behind, vec![("engine", "0.29.0-dev+gdeadbeef".to_owned())]);
+
+        // Once cozy binary matches the RC, Strassen pod has nothing behind (empty runtime/tensorfs ignored).
+        let current = sums.behind("linux/x86_64", ["", "", "0.29.0-dev+gdeadbeef"], false, true);
+        assert!(current.is_empty());
+
+        // `said` omits Runtime and TensorFS on Strassen pods.
+        assert_eq!(sums.said("linux/x86_64", false, true), "cozy deadbeef");
+
+        // Regular (non-Strassen) rental checks all three members.
+        let regular = sums.behind("linux/x86_64", ["", "", "0.29.0-dev+g00000000"], false, false);
+        assert_eq!(
+            regular,
+            vec![
+                ("runtime", "0.49.0.dev100+g11223344".to_owned()),
+                ("tensorfs", "0.29.0.dev200+g11223344".to_owned()),
+                ("engine", "0.29.0-dev+gdeadbeef".to_owned()),
+            ]
+        );
+
+        // Local Strassen machine skips both Python wheels and RC engine binary.
+        let local_strassen = sums.behind("linux/x86_64", ["", "", "0.29.0-dev+g00000000"], true, true);
+        assert!(local_strassen.is_empty());
+    }
 }

@@ -1,5 +1,5 @@
 # hold_wins (cl-1196). Found 11-17 on a rented RTX 4090, beerus: `cozy machine update beerus --runtime 0.47.0 --tensorfs 0.26.0
-# --tensord 0.26.0` held it by hand, and the RC update Calcifer queued at its boot ran anyway: beerus ended on 0.27.0-dev and Runtime
+# --engine 0.26.0` held it by hand, and the RC update Calcifer queued at its boot ran anyway: beerus ended on 0.27.0-dev and Runtime
 # 0.48.0.dev2319, while `machine ls` and `show` said "held by hand on runtime 0.47.0". The hand's update staged nothing and reached
 # beerus first; the RC's, staging the RC's 99 MB cozy over the laptop's uplink, came after, and beerus ran it next.
 # A dev home's rental (`dev = true`), stood in by `cozy machine serve --rental` on this runner against a stood-in Hub
@@ -34,7 +34,7 @@ released=$(curl -fsSL --retry 3 https://github.com/cozy-creator/cozy-creator/rel
   | jq -r '.releases[] | select(.app_name == "cozy") | .app_version')
 [ -n "$runtime" ] && [ -n "$tensorfs" ] && [ -n "$released" ] \
   || { check "hold wins: the newest releases: Runtime ${runtime:-?}, TensorFS ${tensorfs:-?}, cozy ${released:-?}"; return; }
-held="runtime $runtime, tensorfs $tensorfs, tensord $released"
+held="runtime $runtime, tensorfs $tensorfs, engine $released"
 key=$(cozy --json machine show local | jq -r '.controller_key // empty')
 [ -n "$key" ] || { check "hold wins: machine show local names no controller key"; return; }
 
@@ -86,7 +86,7 @@ done
 echo "hold wins: at stand-h's boot Calcifer queued $rc: $(jq -c --arg rc "$rc" '.jobs[] | select(.id == $rc) | {status, waiting, target}' "$d/show-rc.json")"
 
 code=0
-cozy --json machine update stand-h --runtime "$runtime" --tensorfs "$tensorfs" --tensord "$released" -y > "$d/hand.json" 2> "$d/hand.err" || code=$?
+cozy --json machine update stand-h --runtime "$runtime" --tensorfs "$tensorfs" --engine "$released" -y > "$d/hand.json" 2> "$d/hand.err" || code=$?
 [ "$code" = 0 ] || check "hold wins: the hand's update ($held): exit $code: $(tail -c 300 "$d/hand.json") $(tail -c 300 "$d/hand.err")"
 # Every update of it settled, and it ready on what the last left.
 for _ in $(seq 600); do
@@ -108,7 +108,7 @@ J --arg h "$held" '.held == $h and .unheld == null and .rc.state == "held"' "$d/
 
 # The store as beerus's was left: a hold naming a Runtime it doesn't run. The machine's word stands.
 systemctl --user stop cozy-calcifer || { check "hold wins: Calcifer didn't stop"; return; }
-hw_store "UPDATE machines SET held = 'runtime 0.1.0, tensorfs $tensorfs, tensord $released' WHERE name = 'stand-h'" \
+hw_store "UPDATE machines SET held = 'runtime 0.1.0, tensorfs $tensorfs, engine $released' WHERE name = 'stand-h'" \
   || { check "hold wins: stand-h's hold wasn't written"; return; }
 hw_start || return
 for _ in $(seq 120); do hw_show > "$d/show-off.json" && J '.status.runtime != null and .status.phase == "ready"' "$d/show-off.json" && break; sleep 1; done

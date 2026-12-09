@@ -1098,9 +1098,6 @@ code {
   min-height: 28px;
   padding: 0 10px;
 }
-.card .head .node-version-label {
-  font: calc(var(--t-body) * var(--ui)) / 1.25 var(--mono);
-}
 .tile-meter i {
   position: absolute;
   inset: 0;
@@ -1175,46 +1172,6 @@ code {
 .making-words .chip {
   text-shadow: none;
 }
-/* At rest, a render breathes around its box, outside its edge (cl-928, Paul 11-12): ambient, no progress. How far it is, is on its face. */
-.render-wave {
-  position: absolute;
-  inset: var(--head) 0 0;
-  border-radius: 2px;
-  pointer-events: none;
-  /* Its state dot's colour: blue running, grey queued (cl-958). */
-  --wave: var(--state-running);
-}
-.render-wave[data-state="queued"] {
-  --wave: var(--state-queued);
-}
-.render-wave::before,
-.render-wave::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  animation: render-wave 2.4s cubic-bezier(0.25, 0.6, 0.3, 1) infinite;
-}
-.render-wave::after {
-  animation-delay: 1.2s;
-}
-@keyframes render-wave {
-  0% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--wave, var(--mak)) 75%, transparent);
-  }
-  100% {
-    box-shadow: 0 0 0 calc(24px * var(--unzoom, 1)) color-mix(in srgb, var(--wave, var(--mak)) 0%, transparent);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .render-wave::before {
-    animation: none;
-    box-shadow: 0 0 0 calc(4px * var(--unzoom, 1)) color-mix(in srgb, var(--wave, var(--mak)) 60%, transparent);
-  }
-  .render-wave::after {
-    display: none;
-  }
-}
 /* A node's state, left of its name wherever it's shown (Paul, 11-12): grey queued, blue running, green new and not looked at (on each such
    take too, open), red failed; none when there's nothing to say. Its colours are tokens.css's, for both themes. */
 .state-dot,
@@ -1236,12 +1193,6 @@ code {
 }
 .state-dot.failed {
   background: var(--state-failed);
-}
-.card .head .state-dot {
-  font-size: calc(var(--t-title) * var(--ui));
-  width: 0.6em;
-  height: 0.6em;
-  margin: 0 0.1em 0.33em 0;
 }
 .focus-title .state-dot {
   width: 12px;
@@ -1524,26 +1475,7 @@ video.preview.on {
 .card.here .media {
   user-select: text;
 }
-/* At rest, its × and its state are drawn with its name. The × is always there, big enough to hit. */
-.card .head .iconb {
-  width: 30px;
-  height: 30px;
-  border-radius: 6px;
-}
-.card .head .iconb .icon {
-  width: 24px;
-  height: 24px;
-}
-.card .head .dot {
-  width: 7px;
-  height: 7px;
-  margin: 0 2px;
-}
-/* What it can do at its head and on its picture. */
-.card.here .head .iconb {
-  font-size: 22px;
-  border-radius: 5px;
-}
+/* What it can do on its picture. */
 .card.here .play .icon,
 .card.here .stop .icon {
   width: 20px;
@@ -1597,9 +1529,6 @@ video.preview.on {
   z-index: 5;
   animation: fade-in 120ms ease-out;
 }
-.card:has(> .here-side:not(:empty)) > .here-under {
-  width: max(calc(100% / var(--here)), calc(var(--surface-media-width, 100%) / var(--here) + var(--here-gap) + var(--side-width)));
-}
 /* A box worked on: its takes in a column beside the picture, the newest on top, the first's top on the picture's and the column as tall
    as it. A take's ring is drawn inside it, so nothing of one rises past the picture or is cut off by the column. */
 .here-side {
@@ -1620,7 +1549,6 @@ video.preview.on {
 .tool-groups,
 .browse,
 .here-under .takes,
-.take-out,
 .take-name .chip {
   touch-action: none;
 }
@@ -1735,7 +1663,6 @@ video.preview.on {
 }
 .here-all .row.actions,
 .here-all .edit-shown,
-.here-all .edit-more,
 .here-all .status,
 .here-all .desc-row,
 .here-all .desc-open,
@@ -1756,18 +1683,6 @@ video.preview.on {
   position: absolute;
   inset: 0;
   background: var(--card);
-}
-/* The big tile, picked up: a take leaves from here. It stops short of the corner, and gives way to what's playing. */
-.take-out {
-  position: absolute;
-  inset: 0 28px 28px 0;
-  cursor: grab;
-  z-index: 1;
-}
-.media:has(.live) .take-out,
-.media:has(.orbit) .take-out,
-.media.glimpsed .take-out {
-  display: none;
 }
 /* The one being looked at, and the one approved: each plain at a glance, on the row and the tile. */
 .here-under .takes {
@@ -1967,9 +1882,6 @@ video.preview.on {
   justify-content: flex-end;
   margin-top: 12px;
 }
-.edit-face .actions .more-toggle {
-  margin-right: auto;
-}
 .edit-face .actions .render-at {
   margin-left: auto;
 }
@@ -2007,10 +1919,12 @@ video.preview.on {
   width: 15px;
   height: 15px;
 }
-.status.slow-notice {
+.status.slow-notice,
+.status.new-notice {
+  position: relative;
   display: grid;
   gap: 8px;
-  max-width: 460px;
+  max-width: 560px;
   margin: 8px 0;
   padding: 12px 14px;
   border: 1px solid color-mix(in srgb, var(--ood) 45%, transparent);
@@ -2020,33 +1934,65 @@ video.preview.on {
   font-size: var(--body);
   line-height: 1.45;
 }
+.status.new-notice {
+  border-color: var(--line2);
+}
 .status.slow-notice p {
   margin: 0;
 }
-.status.slow-notice p:first-child {
+.status.slow-notice > p:first-child {
+  padding-right: 34px;
   color: var(--ood);
   font-weight: 600;
 }
-.status.slow-notice .row {
+.status.new-notice .on-new .row {
+  padding-right: 40px;
+}
+/* A notice's ✕, top right, clear of its first line. */
+.in-place-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  min-width: 30px;
+  height: 30px;
+  padding: 0;
+  justify-content: center;
+}
+.in-place-close .icon {
+  width: 16px;
+  height: 16px;
+}
+/* Render on a new rental, in place (cl-1066): the product, its stated price on the button that agrees to it, then what the quote says. */
+.on-new {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.on-new .row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding-top: 2px;
 }
-.status.slow-notice .tb {
+.on-new .row .field {
+  flex: 1 1 180px;
+  min-width: 0;
+  max-width: 260px;
+}
+.on-new .tb {
   height: auto;
   min-height: 34px;
-  padding: 0 14px;
+  padding: 4px 14px;
+  white-space: normal;
+  text-align: left;
 }
-.status.slow-notice .slow-close {
-  min-width: 34px;
-  margin-left: auto;
-  padding: 0;
-  justify-content: center;
+.on-new .quoted {
+  margin: 0;
+  font-size: var(--small);
 }
-.status.slow-notice .slow-close .icon {
-  width: 16px;
-  height: 16px;
+.on-new .quoted p {
+  margin: 2px 0 0;
 }
 .run {
   display: inline-flex;
@@ -3584,9 +3530,8 @@ a.tab:hover {
   background: var(--tint);
 }
 
-/* Its controls: what it asks for, Render, and all else when that's asked for. */
-.edit-shown,
-.edit-more {
+/* Its controls: what it asks for. */
+.edit-shown {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -3594,17 +3539,6 @@ a.tab:hover {
 }
 .edit-face .mention-text {
   min-height: 30px;
-}
-.edit-more {
-  border-top: 1px solid var(--line);
-  margin-top: 6px;
-}
-/* Names in a column, each on one line: a long one ends in an ellipsis, and its title says it all. */
-.edit-more .slide > .ctl-name:first-child {
-  flex: 0 0 26%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 /* Its name level with the first line of its words, not the middle of all it holds. */
 .slide.text-row {
@@ -3619,23 +3553,6 @@ a.tab:hover {
 }
 .text-box .mention-text:empty::before {
   content: none;
-}
-.more-toggle {
-  flex: 1 1 40px;
-  min-width: 40px;
-  display: flex;
-  justify-content: flex-end;
-  align-items: baseline;
-  gap: 6px;
-  padding: 4px 2px;
-  font-size: var(--small);
-  color: var(--faint);
-}
-.more-toggle:hover {
-  color: var(--ink);
-}
-.more-word {
-  flex: none;
 }
 .held-value {
   min-width: 0;
@@ -4155,24 +4072,7 @@ input[type="checkbox"] {
 .asset-menu > button:hover {
   background: var(--tint2);
 }
-.menu-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 2px 2px 2px 8px;
-  font-size: var(--body);
-}
-.menu-row .field {
-  flex: none;
-  width: 130px;
-  height: 26px;
-  font-size: var(--body);
-}
 /* Alive, and brief. Only what arrives moves, on the compositor, and coming back on screen isn't arriving. */
-.card.landing {
-  animation: land 260ms cubic-bezier(0.2, 0.9, 0.3, 1);
-}
 .media img.arrives {
   animation: fade-in 180ms ease-out;
 }
@@ -4181,19 +4081,6 @@ input[type="checkbox"] {
 }
 .drawer {
   animation: drawer-in 140ms cubic-bezier(0.2, 0.9, 0.3, 1);
-}
-@keyframes land {
-  0% {
-    opacity: 0;
-    transform: scale(0.82);
-  }
-  60% {
-    opacity: 1;
-    transform: scale(1.04);
-  }
-  100% {
-    transform: scale(1);
-  }
 }
 @keyframes fade-in {
   from {
@@ -4542,8 +4429,8 @@ p.warn.slow {
   margin: 8px 4px 2px;
 }
 
-/* A run waiting on downloads says so and leads to each, which alone shows how far it is (cl-1205): its words a link, the download's
-   row lit a moment. */
+/* A run waiting on downloads or an install says so and leads to each, which alone shows how far it is (cl-1205, cl-1218): its words
+   a link, that one's row lit a moment. */
 .activity .doing a.said.waits,
 .qrow a.said.waits {
   color: var(--ember2);
@@ -4553,7 +4440,7 @@ p.warn.slow {
 .qrow a.said.waits:hover {
   text-decoration: underline;
 }
-[data-download].lit {
+[data-operation].lit {
   animation: download-lit 1.4s ease-out;
 }
 @keyframes download-lit {
@@ -4565,7 +4452,7 @@ p.warn.slow {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  [data-download].lit {
+  [data-operation].lit {
     animation: none;
     outline: 2px solid var(--ember2);
   }

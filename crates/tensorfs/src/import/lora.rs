@@ -72,7 +72,7 @@ pub(crate) fn peft_key(key: &str) -> Option<String> {
 /// LyCORIS's adapters other than LoRA, by their factors' leaf names, and what they are called.
 const LYCORIS: [(&str, &str); 4] = [("lokr_", "LoKr"), ("hada_", "LoHa"), ("oft_", "OFT"), ("diff", "full-difference")];
 
-/// Why `group`, which no table claimed, is an adapter nothing can apply, or `None`: a LyCORIS kind TensorD and the
+/// Why `group`, which no table claimed, is an adapter nothing can apply, or `None`: a LyCORIS kind Engine and the
 /// Runtime don't apply (LoHa's Hadamard factors, OFT, full differences; they apply LoRA, DoRA and LoKr), a LoKr in
 /// names no table maps, or LoRA factors in kohya's flattened names, which only a converter table maps onto a model.
 pub(crate) fn unusable(group: &Group) -> Option<String> {
@@ -121,6 +121,7 @@ fn saved_key(key: &str, config: &Config) -> Option<String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod saved_tests {
     #[test]
     fn ordinary_saved_tensors_are_part_of_the_declared_adapter() {

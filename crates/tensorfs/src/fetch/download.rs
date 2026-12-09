@@ -9,7 +9,7 @@
 //! coming free and a range's due are the events. The bulk, with something always waiting to start, never sees it.
 //!
 //! - **Order.** The queue is a plain number, smaller first; equal numbers go in arrival order. Its
-//!   high 32 bits name a job (TensorD's: a run, in job order), its low ones a part within it. An
+//!   high 32 bits name a job (Engine's: a run, in job order), its low ones a part within it. An
 //!   object wanted twice is downloaded once, at the more urgent of its numbers. Requests take their
 //!   places in line as their object starts, so an object's ranges run together. A place that comes
 //!   free while an earlier job's object is still in flight takes the back half of its range instead
@@ -113,7 +113,7 @@ pub const EMERGENCY: u64 = 0;
 /// Software: an install's or a machine update's files. Never held or paced; weights yield to it (cl-1007).
 pub const SOFTWARE: u64 = 1;
 
-/// Background weights: every order from here on (TensorD's: fetched ahead, guesses, prepared, warm sets). They wait for
+/// Background weights: every order from here on (Engine's: fetched ahead, guesses, prepared, warm sets). They wait for
 /// every need (cl-1101).
 pub const BACKGROUND: u64 = 2 + (1 << 62);
 
@@ -238,7 +238,7 @@ pub struct Fetching {
 /// Downloaders made in this process, for their lines.
 static DOWNLOADERS: AtomicU64 = AtomicU64::new(0);
 
-/// The one link every downloader of this process shares, whichever store each fills (TensorD's: one per project's
+/// The one link every downloader of this process shares, whichever store each fills (Engine's: one per project's
 /// store): how many have an emergency under way, how many a need, how many calls start cold ([`starting`]), and each
 /// downloader, woken when the last one ends. While any has an emergency, every other downloader's requests wait as its
 /// own do; while any has a need or a call starts cold, every background weight does.
@@ -373,7 +373,7 @@ impl Drop for Installing {
 /// A call starting cold on this computer, until it drops ([`starting`]).
 pub struct Starting(());
 
-/// Until the guard drops, a call starts cold on this computer (TensorD's: its executor new or its models not loaded, until
+/// Until the guard drops, a call starts cold on this computer (Engine's: its executor new or its models not loaded, until
 /// its Load returns): no background weight of any downloader of the process starts, and one in flight gives way at its next
 /// bytes, as while a need downloads (cl-1118). They go on the moment the last such call has loaded.
 pub fn starting() -> Starting {
@@ -449,6 +449,23 @@ impl Pacer {
     }
 }
 
+/// How long `Share::earned` waits to pay off negative `tokens` at `rate` bytes/s.
+/// Returns `None` when `tokens` or `rate` is non-finite or non-positive so `Duration::from_secs_f64`
+/// can never panic; caps each sleep to `WINDOW` so pacing re-checks live allowance and flights.
+fn pace_wait(tokens: f64, rate: f64) -> Option<Duration> {
+    if !tokens.is_finite() || !rate.is_finite() || rate <= 0.0 {
+        return None;
+    }
+    if tokens >= 0.0 {
+        return Some(Duration::ZERO);
+    }
+    let secs = -tokens / rate;
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    Duration::try_from_secs_f64(secs.min(WINDOW.as_secs_f64())).ok()
+}
+
 #[derive(Default)]
 struct Install {
     /// Bytes/s its sockets received at its last word, and when that came; whether they can be read here.
@@ -508,17 +525,29 @@ impl Share {
             tokio::pin!(changed);
             changed.as_mut().enable();
             let allowance = f64::from_bits(self.allowance.load(Ordering::Acquire));
-            if allowance <= 0.0 {
+            if !allowance.is_finite() || allowance <= 0.0 {
                 *pacer = Pacer::default();
                 return true;
             }
             let rate = allowance / self.flights.load(Ordering::Acquire).max(1) as f64;
+            if !rate.is_finite() || rate <= 0.0 {
+                *pacer = Pacer::default();
+                return true;
+            }
             pacer.earn(rate);
+            if !pacer.tokens.is_finite() {
+                *pacer = Pacer::default();
+                return true;
+            }
             if pacer.tokens >= 0.0 {
                 return true;
             }
+            let Some(wait) = pace_wait(pacer.tokens, rate) else {
+                *pacer = Pacer::default();
+                return true;
+            };
             tokio::select! {
-                () = tokio::time::sleep(Duration::from_secs_f64(-pacer.tokens / rate)) => {}
+                () = tokio::time::sleep(wait) => {}
                 () = changed => return false,
             }
         }
@@ -538,6 +567,9 @@ impl Share {
     /// The weights read at `allowance` bytes/s on as many requests as that needs, two at least: one alone, its few packets
     /// in flight lost at a full queue, waits out TCP's retransmission timer with the weights at nothing.
     fn pace_at(&self, allowance: f64) {
+        if !allowance.is_finite() || allowance <= 0.0 {
+            return;
+        }
         let connection = f64::from_bits(self.connection.load(Ordering::Acquire));
         let cap = match connection > 0.0 {
             true => (allowance / connection).ceil().max(2.0) as usize,
@@ -855,6 +887,9 @@ pub(crate) struct Counters {
     pub received: AtomicU64,
     pub receiving_ms: AtomicU64,
     pub unpaced: AtomicU64,
+    /// Bytes read off the volume into the store, and the pacing windows (in ms) any of them came in: what its tier moves.
+    pub volume_read: AtomicU64,
+    pub volume_reading_ms: AtomicU64,
     pub volume_written: AtomicU64,
     pub volume_skipped: AtomicU64,
     /// Answers that were not 2xx, by status.
@@ -1152,6 +1187,8 @@ struct Pace {
     /// The last window received something: this one, if it did too, was spent whole on the transfer and measures it.
     flowing: bool,
     seen: u64,
+    /// The bytes read off the volume when it last looked.
+    volume_seen: u64,
     /// When it last doubled, and where what it measures began (a window with demand and bytes) with the bytes received then:
     /// a doubling's own requests' first bytes, or the settled level's hold. A window without either begins it again.
     doubled: Option<Instant>,
@@ -1426,6 +1463,11 @@ impl Shared {
             self.stats.unpaced.fetch_add(arrived, Ordering::Relaxed);
         }
         pace.seen = received;
+        let read = self.stats.volume_read.load(Ordering::Relaxed);
+        if read > pace.volume_seen {
+            self.stats.volume_reading_ms.fetch_add(WINDOW.as_millis() as u64, Ordering::Relaxed);
+        }
+        pace.volume_seen = read;
         if self.busy.load(Ordering::Acquire) == 0 {
             let gone = pace.level.saturating_sub(START.min(pace.max));
             self.shrink(&mut pace, gone);
@@ -1960,7 +2002,7 @@ impl Shared {
     }
 
     /// `task`'s object from the first tier that has it. Another process on this store fetching it
-    /// now (TensorD, for an executor's read) is waited for, so it downloads once on this machine.
+    /// now (Engine, for an executor's read) is waited for, so it downloads once on this machine.
     async fn fetch(self: &Arc<Self>, task: &Arc<Task>, permit: Slot) -> Result<Tier> {
         if self.store.reuse(&task.object).unwrap_or(false) {
             return Ok(Tier::Local);
@@ -2397,8 +2439,12 @@ impl Shared {
             file = back;
             // Ours on the link when the volume is across the network: never an install's download.
             SHARE.counted(task.priority.load(Ordering::Acquire), buffer.len());
+            let read = buffer.len() as u64;
             if let Err(refusal) = part.push(task, &buffer).await {
                 return FileRead::Failed(refusal);
+            }
+            if volume.is_some() {
+                self.stats.volume_read.fetch_add(read, Ordering::Relaxed);
             }
         }
         match part.flush().await {
@@ -2418,7 +2464,7 @@ impl Shared {
             if let Ok(_writing) = shared.write_backs.acquire().await {
                 if volume.answering() {
                     let store = Arc::clone(&shared.store);
-                    let wrote = tokio::task::spawn_blocking(move || volume.write(&*store, &object, replace)).await;
+                    let wrote = tokio::task::spawn_blocking(move || volume.write(&store, &object, replace)).await;
                     match wrote {
                         Ok(Wrote::Written) => shared.stats.volume_written.fetch_add(1, Ordering::Relaxed),
                         Ok(Wrote::Skipped) => shared.stats.volume_skipped.fetch_add(1, Ordering::Relaxed),
@@ -2427,6 +2473,41 @@ impl Shared {
                 }
             }
             shared.unbusy();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn share_earned_and_pace_wait_handle_nan_inf_zero_and_huge_values() {
+        assert_eq!(pace_wait(f64::NAN, 100.0), None);
+        assert_eq!(pace_wait(-10.0, f64::NAN), None);
+        assert_eq!(pace_wait(-10.0, 0.0), None);
+        assert_eq!(pace_wait(-10.0, -5.0), None);
+        assert_eq!(pace_wait(-10.0, f64::INFINITY), None);
+        assert_eq!(pace_wait(f64::NEG_INFINITY, 100.0), None);
+        assert_eq!(pace_wait(5.0, 100.0), Some(Duration::ZERO));
+        // Huge debt clamps safely to WINDOW without overflowing Duration.
+        assert_eq!(pace_wait(-1e300, 1.0), Some(WINDOW));
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            for bad_allowance in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -10.0, f64::MIN_POSITIVE] {
+                let share = Share::default();
+                share.flights.store(100, Ordering::Release);
+                share.allowance.store(bad_allowance.to_bits(), Ordering::Release);
+                let mut pacer = Pacer { tokens: -1024.0, at: Some(Instant::now()) };
+                assert!(share.earned(&mut pacer).await);
+            }
+            // Non-finite tokens must also never panic.
+            let share = Share::default();
+            share.flights.store(1, Ordering::Release);
+            share.allowance.store(1024.0f64.to_bits(), Ordering::Release);
+            let mut pacer = Pacer { tokens: f64::NAN, at: Some(Instant::now()) };
+            assert!(share.earned(&mut pacer).await);
         });
     }
 }

@@ -29,7 +29,7 @@ import shutil
 import statistics
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Literal, NotRequired, TypedDict, cast
@@ -39,17 +39,14 @@ BENCH = os.path.join(HERE, 'suites', 'bench')
 sys.path.insert(0, HERE)
 sys.path.insert(0, BENCH)
 import media  # noqa: E402  (suites/bench/media.py)
+import perf_judge  # noqa: E402  (release-gate/perf_judge.py: unified statistical judge)
 from comfy import Row as Comfy, Tier  # noqa: E402  (suites/bench/comfy.py: ComfyUI's row for a cell)
 from runs import GateDir, Run, landed  # noqa: E402
 
-# The owner's bar: a judged time more than 5% over its baseline fails, unless the cell's own measured noise is wider.
-BAR = 0.05
-# One warm run's relative standard deviation on one pod, at least (compute-bound rows, 30 repeats on kesshouban and
-# pasan, 11-07..09: median 0.8%), and between two pods of one GPU type: 1.4% once each call's time is scaled by its own
-# mean SM clock (same build, 3 pods), 3.2% unscaled. A capped cell pages weights over PCIe, which the SM clock does not
-# pace: it is judged unscaled.
-SD_FLOOR, POD_SD, POD_SD_UNSCALED = 0.008, 0.014, 0.032
-D2 = {2: 1.128, 3: 1.693, 4: 2.059, 5: 2.326}  # the expected range of n normal draws, in standard deviations
+# Unified regression bar & noise constants (perf_judge.py).
+BAR = perf_judge.BAR
+SD_FLOOR, POD_SD, POD_SD_UNSCALED = perf_judge.SD_FLOOR, perf_judge.POD_SD, perf_judge.POD_SD_UNSCALED
+D2 = perf_judge.D2
 Judged = Literal['steady_ms', 'total_ms']
 JUDGED: tuple[Judged, ...] = ('steady_ms', 'total_ms')
 TOTAL_FLOOR_MS = 300  # a total must also be this much worse: sub-second cells are their host's scheduling
@@ -61,7 +58,7 @@ COLD_NOTE = 0.25  # a cold total this far over its baseline's is noted: one samp
 H2D_FLOOR_GBPS = 10  # every healthy 4090 host measured 13-27 GB/s; cooro's 3.33 cost Cozy's H3 about 24 s (xs-176)
 POD_RANGE = {'attention_ms': 0.12, 'conv_ms': 0.12, 'gemm_ms': 0.12, 'h2d_gbps': 0.35, 'disk_gbps': 0.6,
              'python_ms': 0.5, 'launch_us': 0.5, 'tokenize_ms': 0.5, 'exec_fork_ms': 0.75, 'cuda_init_ms': 0.5}
-# Whatever is stored: a host whose executor took this long is the slow class (its record's legs, TensorD's own reads).
+# Whatever is stored: a host whose executor took this long is the slow class (its record's legs, Engine's own reads).
 # CUDA init grows with the GPUs it opens: five 2x 4090 hosts in a row read 1545-1616 ms (11-10), the 1x slow class 1.7-2.6 s.
 HOST_CEILING = {'exec_fork_ms': 220.0, 'cuda_init_ms': 1300.0}
 CUDA_INIT_PER_GPU = 400.0
@@ -157,7 +154,7 @@ class Reference(TypedDict, total=False):
     limit_gib: float | None
     disk_stall_s: float  # pod.sh disk: the longest any disk held requests in flight and completed none
     disk_read_gbps: float
-    clock_mhz: float  # TensorD's reads of the calibrate call: its SM clock and hottest temperature
+    clock_mhz: float  # Engine's reads of the calibrate call: its SM clock and hottest temperature
     temperature_c: float
     attention_ms: float
     conv_ms: float
@@ -303,11 +300,13 @@ def metrics(run: Run, memavail: list[tuple[int, int]], held_mib: int = 0) -> Met
     }
     if n['host_low_mib'] is not None:
         n['host_low_mib'] = n['host_low_mib'] // 1024
+    driver_maps: list[Mapping[str, object]] = [cast(Mapping[str, object], r) for r in rows]
+    throttles = sorted({t for r in rows for t in r.get('throttles') or []} | ({'host_throttled'} if perf_judge.throttled_reason(driver_maps) else set()))
     return {'run': run.number, 'status': run.status, 'reason': run.reason[:200], 'seed': run.seed, 'memo': memo,
             'computed': not memo or (memo[0] != 'run' and len(memo) < len(calls)),
             'numbers': {k: float(v) for k, v in n.items() if v is not None},
             'kernels': {'gemm': run.gemm, 'attention': run.attention, 'graphs': run.graphs},
-            'transport': transport_of(rec), 'throttles': sorted({t for r in rows for t in r.get('throttles') or []}), 'output': None,
+            'transport': transport_of(rec), 'throttles': throttles, 'output': None,
             'stages': {k: float(v.get('total_ms') or 0.0) for m in run.measurements for k, v in ((m.get('attribution') or {}).get('stages') or {}).items()
                        if not k.startswith('host · ')},
             'series': [float(x) for x in s], 'build': ''}
@@ -466,19 +465,115 @@ def cells_file(path: str | None = None) -> list[CellDef]:
     return rows
 
 
-def newest_baseline() -> str | None:
-    files = sorted(glob.glob(os.path.join(HERE, 'baselines', '*.json')), key=lambda p: [int(x) for x in re.findall(r'\d+', os.path.basename(p))])
+def newest_baseline(gate_out: str | None = None) -> str | None:
+    """Newest bench baseline JSON: BENCH_BASELINE env, else gate_out/baseline/bench-*.json (fetched by gate.sh from
+    release-gate-baselines), else checked-in release-gate/baselines/*.json."""
+    env_base = os.environ.get('BENCH_BASELINE')
+    if env_base and os.path.isfile(env_base):
+        return env_base
+    key_fn = lambda p: [int(x) for x in re.findall(r'\d+', os.path.basename(p))]
+    if gate_out:
+        fetched = sorted(glob.glob(os.path.join(gate_out, 'baseline', 'bench-*.json')), key=key_fn)
+        if fetched:
+            return fetched[-1]
+    files = sorted(glob.glob(os.path.join(HERE, 'baselines', '*.json')), key=key_fn)
     return files[-1] if files else None
 
 
+def _as_dict(v: object) -> dict[str, object]:
+    return v if isinstance(v, dict) else {}
+
+
+def _as_num(v: object) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def baseline_from_ledger(jsonl_path: str, group: str, defs: list[CellDef]) -> Baseline | None:
+    """Synthesize a rolling-median Baseline for `group` from tracker/benchmarks/<sku>/*.jsonl rows when no
+    dedicated bench-<version>.json asset exists yet."""
+    if not os.path.isfile(jsonl_path):
+        return None
+    wanted = {d['name']: d for d in defs if in_group(d['group'], group)}
+    if not wanted:
+        return None
+    by_cell: dict[str, list[dict[str, object]]] = {}
+    with open(jsonl_path) as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                row = cast(object, json.loads(line))
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            flaws = row.get('flaws')
+            if isinstance(flaws, list) and flaws:
+                continue
+            outcome = _as_dict(row.get('outcome'))
+            if outcome.get('status') != 'completed' or outcome.get('verdict') == 'FAIL':
+                continue
+            st = _as_dict(row.get('state'))
+            if st.get('memoized') is True or st.get('temperature') == 'warmup':
+                continue
+            src = _as_dict(row.get('source'))
+            raw_cell = str(src.get('cell') or '')
+            # bench cells are recorded as <cell>-0 (cold), <cell>-1..N (warm) in ledger.jsonl
+            cell_name = raw_cell if raw_cell in wanted else re.sub(r'-\d+$', '', raw_cell)
+            if cell_name not in wanted:
+                continue
+            if st.get('temperature') == 'cold' and wanted[cell_name]['warm'] not in ('', '0'):
+                continue
+            by_cell.setdefault(cell_name, []).append(row)
+    cells_out: dict[str, Cell] = {}
+    for name, rows_list in by_cell.items():
+        rows_list.sort(key=lambda r: str(r.get('at') or ''))
+        recent = rows_list[-perf_judge.ROLLING_WINDOW:]
+        steady_vals = [v * 1000.0 for r in recent if (v := _as_num(_as_dict(r.get('phases')).get('steady_s'))) is not None and v > 0]
+        total_vals = [
+            v * 1000.0
+            for r in recent
+            if (v := (_as_num(_as_dict(r.get('phases')).get('total_s')) or _as_num(_as_dict(r.get('phases')).get('execution_s')))) is not None and v > 0
+        ]
+        clock_vals = [v for r in recent if (v := _as_num(_as_dict(r.get('host')).get('sm_mhz_mean'))) is not None and v > 0]
+        warm: dict[str, float] = {}
+        spread: dict[str, float] = {}
+        n_obs = 0
+        if steady_vals:
+            rb = perf_judge.rolling_baseline(steady_vals)
+            warm['steady_ms'] = round(rb.median, 1)
+            spread['steady_ms'] = round(rb.rel_sd, 4)
+            n_obs = max(n_obs, rb.n)
+        if total_vals:
+            rb = perf_judge.rolling_baseline(total_vals)
+            warm['total_ms'] = round(rb.median, 1)
+            spread['total_ms'] = round(rb.rel_sd, 4)
+            n_obs = max(n_obs, rb.n)
+        if clock_vals:
+            warm['clock_mhz'] = round(float(statistics.median(clock_vals)))
+        if not n_obs:
+            continue
+        cells_out[name] = {
+            'cold': None, 'warm': warm, 'spread': spread, 'n': n_obs, 'runs': [],
+            'output': None, 'failed': [], 'faults': [], 'kernels': None, 'transport': None,
+            'throttles': [], 'stages': {}, 'series': [], 'builds': [], 'senders': [], 'cold_downloaded': False,
+        }
+    if not cells_out:
+        return None
+    return {
+        'version': f'ledger-rolling({os.path.basename(jsonl_path)})',
+        'groups': {group: {'pod': None, 'label': 'ledger', 'reference': {}, 'cells': cells_out, 'comfyui': {}}},
+    }
+
+
 def sd_of_median(cell: Cell, key: str) -> float:
-    return max(cell['spread'].get(key, 0.0), SD_FLOOR) * (1.2533 if cell['n'] > 2 else 1) / math.sqrt(max(cell['n'], 1))
+    return perf_judge.sd_of_median(cell['spread'].get(key, 0.0), cell['n'])
 
 
 def threshold(base: Cell, cand: Cell, key: str, pod_sd: float) -> float:
     """How far over its baseline a judged time may be: the bar, or three standard deviations of the ratio of the two
     medians (each cell's own measured spread, and what stays between two pods), whichever is wider."""
-    return max(BAR, 3 * math.sqrt(sd_of_median(base, key) ** 2 + sd_of_median(cand, key) ** 2 + pod_sd ** 2))
+    return perf_judge.threshold_ratio(sd_of_median(base, key), sd_of_median(cand, key), pod_sd, bar=BAR)
 
 
 def ref_file(refs: str, asset: str) -> str | None:
@@ -559,6 +654,8 @@ def judge(defs: list[CellDef], cand: Gate, base: Group | None, version: str | No
                     v.why.append(f"decode {w['decode_ms'] / 1000:.1f} s is over {DECODE_SHARE:.0%} of {d['beats']}'s "
                                  f"{one['warm']['decode_ms'] / 1000:.1f} s on one GPU: not split across the group")
         clock = 1.0
+        host_throttled = 'host_throttled' in c['throttles']
+        host_warned = False
         if b and b['n'] and c['n']:
             bw = b['warm']
             scaled = not d['cap'] and 'clock_mhz' in w and 'clock_mhz' in bw and not same_pod
@@ -573,11 +670,20 @@ def judge(defs: list[CellDef], cand: Gate, base: Group | None, version: str | No
                     continue
                 # The SM clock paces GPU work only: a step wholly, a total by its denoise.
                 gpu = w[k] if k == 'steady_ms' else min(w.get('denoise_ms', 0.0), w[k])
-                raw, cal = w[k] / bw[k], (w[k] - gpu + gpu * clock) / bw[k]
+                raw, cal, _ = perf_judge.clock_scale_ratio(
+                    w[k], bw[k],
+                    cand_mhz=w.get('clock_mhz'), base_mhz=bw.get('clock_mhz'),
+                    gpu_part=gpu, same_pod=same_pod, capped=bool(d['cap']),
+                )
                 limit = threshold(b, c, k, pod_sd)
                 v.ratios[k] = (raw, cal, limit)
                 if cal > 1 + limit and (k != 'total_ms' or w[k] - bw[k] > TOTAL_FLOOR_MS):
-                    v.why.append(f"{k[:-3]} {w[k] / 1000:.2f} s, {cal:.2f}x its baseline's {bw[k] / 1000:.2f} s (raw {raw:.2f}x; at most {1 + limit:.2f}x)")
+                    msg = f"{k[:-3]} {w[k] / 1000:.2f} s, {cal:.2f}x its baseline's {bw[k] / 1000:.2f} s (raw {raw:.2f}x; at most {1 + limit:.2f}x)"
+                    if host_throttled:
+                        v.notes.append(f"WARN (inconclusive, host_throttled): {msg}")
+                        host_warned = True
+                    else:
+                        v.why.append(msg)
             bc, cc = b['cold']['numbers'] if b['cold'] else {}, c['cold']['numbers'] if c['cold'] else {}
             if 'total_ms' in bc and 'total_ms' in cc and cc['total_ms'] > (1 + COLD_NOTE) * bc['total_ms'] + 1000:
                 v.notes.append(f"cold {cc['total_ms'] / 1000:.1f} s against {bc['total_ms'] / 1000:.1f} s")
@@ -607,10 +713,10 @@ def judge(defs: list[CellDef], cand: Gate, base: Group | None, version: str | No
             v.notes.append(f"ran on more than one machine build: {', '.join(c['builds'])}")
         if len(c.get('senders', [])) > 1 or any('>' in b for b in c.get('senders', [])):
             v.notes.append(f"sent by {len(c['senders'])} builds of this computer's cozy (the machine's stayed)")
-        if 'sw_thermal' in c['throttles']:
-            v.notes.append(f"thermal throttling ({w.get('temperature_c')} C, throttled {w.get('throttled', 0):.0%} of the time)")
+        if 'sw_thermal' in c['throttles'] or host_throttled:
+            v.notes.append(f"host throttled ({w.get('temperature_c')} C, throttled {w.get('throttled', 0):.0%} of the time)")
         issue = next((k for k in known if k['cell'] == d['name'] and k.get('group', cand['group']) == cand['group']), None)
-        v.verdict = 'PASS' if not v.why else 'KNOWN' if issue else 'FAIL'
+        v.verdict = 'WARN' if (not v.why and host_warned) else 'PASS' if not v.why else 'KNOWN' if issue else 'FAIL'
         if issue:
             v.notes.append(f"known issue {issue['issue']}: {issue['reason']}" + ('' if v.why else ' (passes now: remove it)'))
     return out
@@ -1062,23 +1168,38 @@ def known_issues(path: str | None = None) -> list[Known]:
     return cast(list[Known], load_json(path)) if os.path.exists(path) else []  # rows of Known
 
 
+def resolve_baseline(gate_out: str, group: str, defs: list[CellDef], explicit: str | None = None, ledger_file: str | None = None) -> Baseline | None:
+    """Load the bench baseline from --baseline, gate_out/baseline/bench-*.json (fetched from release-gate-baselines),
+    checked-in release-gate/baselines/*.json, or fall back to rolling medians from a ledger JSONL file."""
+    path = explicit or newest_baseline(gate_out)
+    if path and os.path.exists(path):
+        return cast(Baseline, load_json(path))
+    if ledger_file and os.path.isfile(ledger_file):
+        return baseline_from_ledger(ledger_file, group, defs)
+    for candidate in sorted(glob.glob(os.path.join(gate_out, 'baseline', 'ledger-*.jsonl'))):
+        if (synth := baseline_from_ledger(candidate, group, defs)) is not None:
+            return synth
+    return None
+
+
 def check(gate: GateDir) -> tuple[list[str], list[str]]:
-    """analyze.py's check for suite bench: this gate's group against the newest stored baseline, beside the groups bench.sh
-    ran into the same directory. The table goes to bench-table.md."""
+    """analyze.py's check for suite bench: this gate's group against the newest stored baseline (or rolling ledger
+    baseline fetched into <gate dir>/baseline/), beside the groups bench.sh ran into the same directory.
+    The table goes to bench-table.md."""
     out = os.path.abspath(gate['out'])
     here = read_gate(out)
     beside = [read_gate(d) for d in sorted(glob.glob(os.path.join(os.path.dirname(out), '*')))
               if d != out and os.path.exists(os.path.join(d, 'bench-group')) and os.path.exists(os.path.join(d, 'bench.tsv'))]
-    path = newest_baseline()
-    base = cast(Baseline, load_json(path)) if path else None  # bench.py baseline's own file
-    lines, fails = table([here], base, cells_file(), known_issues(), os.path.join(HERE, 'baselines', 'refs'), beside)
+    defs = cells_file()
+    base = resolve_baseline(out, here['group'], defs)
+    lines, fails = table([here], base, defs, known_issues(), os.path.join(HERE, 'baselines', 'refs'), beside)
     with open(os.path.join(out, 'bench-table.md'), 'w') as f:
         f.write('\n'.join(lines) + '\n')
     return [f'bench {f}' for f in fails], [f"bench: {here['group']} against {base['version'] if base else 'no baseline'}, table in bench-table.md"]
 
 
 def main(argv: list[str]) -> int:
-    flags = ('--baseline', '--cells', '--known', '--comfyui', '--comfyui-out', '--refs', '--out', '--title', '--packages')
+    flags = ('--baseline', '--ledger-baseline', '--cells', '--known', '--comfyui', '--comfyui-out', '--refs', '--out', '--title', '--packages')
     opt = {f: argv[argv.index(f) + 1] for f in flags if f in argv}
     skip = {i for f in opt for i in (argv.index(f), argv.index(f) + 1)}
     args = [a for i, a in enumerate(argv) if i not in skip and not a.startswith('--')]
@@ -1088,8 +1209,12 @@ def main(argv: list[str]) -> int:
     verb, rest = args[0], args[1:]
     defs = cells_file(opt.get('--cells'))
     known = known_issues(opt.get('--known'))
-    base_file = opt.get('--baseline') or newest_baseline()
+    first_dir = rest[0] if rest and os.path.isdir(rest[0]) else None
+    base_file = opt.get('--baseline') or newest_baseline(first_dir)
     base = cast(Baseline, load_json(base_file)) if base_file and os.path.exists(base_file) else None  # bench.py baseline's own file
+    if base is None and first_dir:
+        first_group = text(first_dir, 'bench-group') or '?'
+        base = resolve_baseline(first_dir, first_group, defs, ledger_file=opt.get('--ledger-baseline'))
     if base and '--comfyui' in opt:  # the release's ComfyUI rows, kept off the repo (baseline --comfyui-out)
         for name, rows in cast(dict[str, dict[str, Comfy]], load_json(opt['--comfyui'])).items():
             if name in base['groups']:

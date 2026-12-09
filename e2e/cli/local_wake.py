@@ -27,7 +27,7 @@ import uuid
 
 Json: TypeAlias = str | int | float | bool | None | list["Json"] | dict[str, "Json"]
 Row: TypeAlias = dict[str, Json]
-START = re.compile(r"starting this computer's machine pid=(\d+)")
+START = re.compile(r"this computer's machine serves in-process\b.*worker_id=(\S+).*generation=(\d+)")
 OWNER = re.compile(r"another machine owns the root .* \(pid (\d+)\)")
 
 
@@ -116,12 +116,12 @@ class Proof:
         self.root = Path(text(configured)).resolve() if configured else self.home / "machine"
         if not self.root.is_relative_to(self.home.resolve()):
             raise ValueError("the fixture machine root must belong to this fresh runner's Cozy home")
-        # Calcifer's closed health log names each start of this computer's machine (`starting … pid=`).
+        # Calcifer's closed health log names each in-process start of this computer's machine (`serves in-process`).
         self.log = self.home / "calcifer/health.log"
         if not self.log.is_file():
             raise ValueError("Calcifer keeps no health log to read its machine starts from")
         self.start_log = self.root / "var/lib/cozy/machine/start.log"
-        self.ready = self.root / "var/lib/cozy/tensord/api-ready.json"
+        self.ready = self.root / "var/lib/cozy/engine/api-ready.json"
         self.failures: list[Json] = []
         self.episodes: list[Json] = []
         self.exact_failure = False
@@ -136,12 +136,29 @@ class Proof:
         return (hashlib.sha256(self.installed.read_bytes()).hexdigest() == self.candidate_sha
                 and status.status == 200 and row(status.body).get("version") == self.candidate_version)
 
-    def call(self, method: str, path: str, body: Json = None, raw: bytes | None = None) -> Reply:
-        session = Session(self.context)
+    def refresh_context(self) -> bool:
         try:
-            return session.call(method, path, body, raw)
-        finally:
-            session.close()
+            holder = load(self.home / "calcifer/calcifer.lock.holder")
+            self.context = Context(text(holder["address"]), text(holder["token"]))
+            return True
+        except (OSError, ValueError, KeyError):
+            return False
+
+    def call(self, method: str, path: str, body: Json = None, raw: bytes | None = None) -> Reply:
+        for attempt in range(2):
+            try:
+                session = Session(self.context)
+            except (OSError, http.client.HTTPException) as error:
+                reply = Reply(0, {"error": {"code": "fixture_transport", "message": type(error).__name__}})
+            else:
+                try:
+                    reply = session.call(method, path, body, raw)
+                finally:
+                    session.close()
+            if attempt == 0 and reply.status in (0, 401) and self.refresh_context():
+                continue
+            return reply
+        return Reply(0, {"error": {"code": "fixture_transport", "message": "retry_exhausted"}})
 
     def command(self, label: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
         result = subprocess.run([str(self.cli), *arguments], capture_output=True, text=True, check=False)
@@ -158,8 +175,18 @@ class Proof:
             if reply.status == 200:
                 machine = row(reply.body)
                 status = machine.get("status")
-                address = text(load(self.ready)["address"]) if self.ready.is_file() else ""
-                if isinstance(status, dict) and machine.get("state") == "ready" and status.get("phase") == "ready" and address.startswith("0.0.0.0:" if opened else "127.0.0.1:"):
+                reach = machine.get("reach")
+                has_remote = isinstance(reach, str) and bool(reach.strip())
+                machine_address = machine.get("address")
+                is_in_process = isinstance(machine_address, str) and machine_address.startswith("in-process://")
+                if is_in_process:
+                    listener_ok = has_remote if opened else not has_remote
+                elif self.ready.is_file():
+                    address = text(load(self.ready)["address"])
+                    listener_ok = address.startswith("0.0.0.0:" if opened else "127.0.0.1:")
+                else:
+                    listener_ok = False
+                if isinstance(status, dict) and machine.get("state") == "ready" and status.get("phase") == "ready" and listener_ok:
                     return status
             time.sleep(0.025)
         raise ValueError("the actual worker did not finish its controller rebind")
@@ -194,26 +221,16 @@ class Proof:
         before = self.wait_ready(False)
         if not self.controller_is_candidate():
             raise ValueError("the fixture no longer runs the candidate Calcifer")
-        offset, start_offset = self.log.stat().st_size, self.start_log.stat().st_size
+        offset = self.log.stat().st_size
+        start_offset = self.start_log.stat().st_size if self.start_log.is_file() else 0
         sent = threading.Event()
+        authorize_started = threading.Event()
 
-        def update_after_start() -> Reply:
-            session = Session(self.context)  # Connected before the event: no CLI-spawn latency in the 8–21 ms race.
+        def update_concurrently() -> Reply:
+            session = Session(self.context)  # Connected before the event: no CLI-spawn latency in the race window.
             try:
-                deadline = time.monotonic() + 30
-                with self.log.open("rb") as stream:
-                    stream.seek(offset)
-                    pending = b""
-                    while time.monotonic() < deadline:
-                        lines = (pending + stream.read()).split(b"\n")
-                        pending = lines.pop()
-                        for raw in lines:
-                            line = raw.decode(errors="replace")
-                            match = START.search(line)
-                            if match:
-                                return session.call("POST", "/v1/machines/local/update", update, sent=sent)
-                        time.sleep(0.001)
-                return Reply(0, {"error": {"code": "fixture_no_automatic_start"}})
+                authorize_started.wait(30)
+                return session.call("POST", "/v1/machines/local/update", update, sent=sent)
             finally:
                 sent.set()
                 session.close()
@@ -228,19 +245,25 @@ class Proof:
             return replies
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            updating = pool.submit(update_after_start)
+            updating = pool.submit(update_concurrently)
             statuses = pool.submit(status_calls)
+            authorize_started.set()
             authorized = self.call("PUT", path, {})
             reply = updating.result()
             state, code, number, watch_exit = self.terminal(reply, f"episode-{index}-update")
+            self.refresh_context()
             status_results = statuses.result()
         after = self.wait_ready(True)
         installed = hashlib.sha256(self.installed.read_bytes()).hexdigest()
         completed_here = (state == "completed" and watch_exit == 0 and after.get("version") == self.expected_version
                           and after.get("commit") == self.expected_commit and installed == self.candidate_sha
                           and after.get("started_at_ms") != before.get("started_at_ms"))
-        starts: list[Json] = [int(match[1]) for match in START.finditer(self.log.read_bytes()[offset:].decode(errors="replace"))]
-        errors: list[Json] = [int(match[1]) for match in OWNER.finditer(self.start_log.read_bytes()[start_offset:].decode(errors="replace"))]
+        starts: list[Json] = [
+            {"worker_id": match[1], "generation": int(match[2])}
+            for match in START.finditer(self.log.read_bytes()[offset:].decode(errors="replace"))
+        ]
+        start_log_tail = self.start_log.read_bytes()[start_offset:].decode(errors="replace") if self.start_log.is_file() else ""
+        errors: list[Json] = [int(match[1]) for match in OWNER.finditer(start_log_tail)]
         owner_pid = load(self.root / "var/lib/cozy/machine/agent.lock.holder").get("pid")
         observed = (code == "machine_start_failed" and len(starts) >= 2 and owner_pid in errors
                     and after.get("started_at_ms") != before.get("started_at_ms"))
@@ -248,7 +271,7 @@ class Proof:
         self.episodes.append({"episode": index, "authorized_http": authorized.status, "update_http": reply.status,
                               "update_run": number, "update_state": state, "update_error": code,
                               "run_watch_exit": watch_exit,
-                              "status_replies": status_results, "start_pids": starts, "root_owner_refusals": errors,
+                              "status_replies": status_results, "in_process_starts": starts, "root_owner_refusals": errors,
                               "ready_root_owner_pid": owner_pid,
                               "before_started_at_ms": before.get("started_at_ms"), "after_started_at_ms": after.get("started_at_ms"),
                               "before_version": before.get("version"), "before_dev": before.get("dev"),
@@ -276,7 +299,7 @@ class Proof:
         staged = self.call("PUT", "/v1/files/" + digest, raw=binary)
         if staged.status not in (200, 201, 204):
             raise ValueError("the actual candidate binary was not staged")
-        update: Row = {"tensord": {"file": {"sha256": digest, "name": "cozy", "version": version}}}
+        update: Row = {"engine": {"file": {"sha256": digest, "name": "cozy", "version": version}}}
         try:
             for index in range(1, 6):
                 self.episode(index, key, update)

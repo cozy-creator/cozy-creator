@@ -1,7 +1,7 @@
 # grant_silent (cl-1189). Paul, 11-15: "runs never stuck": a run is failed only on evidence of a hang, never for slowness; a download
 # that moves no bytes for 43 minutes is a hang, and the product notices it and recovers: retry, another source, a clear one-line error.
 # cr-323's pod-session 44139328775 (chunhwa, 11-17) sat 42 minutes at "choosing the model for lone_probe.models.vae_encoder", its model
-# named by hash, until it was cancelled by hand: its capability granted a read the one TensorD held didn't, so its reads waited for a
+# named by hash, until it was cancelled by hand: its capability granted a read the one Engine held didn't, so its reads waited for a
 # redemption, and the renewal never asked again after one ask the Hub didn't answer, saying nothing. Here the isolated Hub's ingress
 # takes those redemptions and answers nothing (COZY_TEST_HUB_HOLD, e2e/skew/ingress.go): e2e/final-model 0.2.0-rc.1, installed on local
 # by its checkpoint's hash, says what it waits on with each attempt, and once they run out reads anonymously (it's public) and lands,
@@ -60,8 +60,8 @@ else
   run_show "$dir" grant "$(cat "$dir/grant.number" 2> /dev/null)"
 fi
 status=$(run_get "$dir" grant .status)
-cozy machine logs local --lines 0 --since 1h > "$dir/tensord.log" 2>&1 || true
-grep -E "redeem|capability" "$dir/tensord.log" | tail -n 12 | cut -c1-300 || true
+cozy machine logs local --lines 0 --since 1h > "$dir/engine.log" 2>&1 || true
+grep -E "redeem|capability" "$dir/engine.log" | tail -n 12 | cut -c1-300 || true
 [ "$held" -ge 1 ] || check "grant silent: the ingress held no redemption: the run read nothing under a capability, so this proves nothing"
 if [ "$took" -lt "$GRANT_S" ]; then
   [ "$status" = completed ] || check "grant silent: $model@$commit ended $status: $(run_get "$dir" grant '.reason.message' | head -c 300)"

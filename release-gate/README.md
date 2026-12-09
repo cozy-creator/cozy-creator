@@ -25,7 +25,7 @@ A session written for one issue's proof is deleted by the PR that closes the iss
 | `bench` | SDXL, FLUX.2, Qwen-Image 4 MP, Klein and H3 at 8 and 6 GiB (`rtx-4090x1.capped`); H3 Turbo 15 s uncapped against the ledger; each box tool at its defaults (`t-*`: the `benchmarks.json` a release carries); the ComfyUI matrix by hand (`matrix-skus`, `suites/bench/README.md`) | per group (`suites/bench/skus`) |
 | `graphs` | CUDA graphs replayed bit for bit on a dev machine: P-H3-Image, SDXL, Anima uncapped and at 6 GiB, Klein on cr-283's request, the describer's second call, H3's latent upscaler | rtx-4090 |
 | `execution` | prompt LMs decoding after another model with no capture refused (`prompt-lm`, xs-182) | rtx-4090 |
-| `multi-gpu` | H3 over two GPUs: two beat one, and a fine-tune fetched during the call; a run on GPU 1 alone records its own card (`h3-second`, cr-326). A GPU the machine says was slowed (heat or its host's power limit: `ledger.py throttled`) voids `h3-gpus-faster`, which fails to run again on another host, and its ledger rows carry `host_throttled`, never a base | one card per family, ×2 |
+| `multi-gpu` | LTX-2.5 text to video and a retake over two GPUs, completed with valid output (`ltx-u2-*`, se-177; the retake waits on var-040); H3 over two GPUs: a group's first and warm calls, and a fine-tune fetched during the call; a run on GPU 1 alone records its own card (`h3-second`, cr-326). Its times are benchmark ledger rows, no pass or fail (Paul 11-19: two GPUs are judged by their benchmarks, not a test). A GPU the machine says was slowed (heat or its host's power limit: `ledger.py throttled`) marks its rows `host_throttled`, never a base | one card per family, ×2 |
 | `consumer` | SDXL's fp8 lane on its float route, on a card below sm89 (`sdxl-fp8-float`, cr-338) | rtx-3060 |
 | `edit`, `upscale` | chained Qwen Image 2 edits keep the photo (se-153); each picture upscaler beats Lanczos on small JPEGs (se-147) | rtx-4090 |
 | `packages` | what a release changes, from the `--packages` checkout's source, plus what `--only` names | rtx-4090, rtx-5090 |
@@ -34,6 +34,7 @@ A session written for one issue's proof is deleted by the PR that closes the iss
 | `inputs` | each package's largest inputs, the LM-heavy ones again at an 8 GiB cap (cr-279); the suite the `*-ab.sh` hooks ride on | rtx-5060-ti, rtx-5090 |
 | `h3`, `runtime` | minimax-h3's generate, edit and upscale at their edges; H3's video VAE and latent upscaler at their stored times (`h3-vae`, `h3-upscaler`) | rtx-4090, rtx-5090 |
 | `hub` | TensorHub's deploy check: its contract, the account and one `cpu` pod per provider | cpu |
+| `capability` | $0, on a runner: a project's run on this computer's machine still reads the Hub under its run capability past the Hub's 15 min token (escaped in 0.26.0–0.27.1) | none |
 | `publish`, `checkpoints` | $0, on a runner: packages through the Hub-publish path on a throwaway Hub; published checkpoints carry what their tool reads | none |
 
 `attention` and `attention-corpus` are not tests: they measure the attention table the Runtime ships (xs-171,
@@ -52,16 +53,18 @@ A suite is `suites/<name>/`: `cells.sh` (sourced in gate.sh: `cell`, `pkg`, `pro
 
 1. Resolves its candidate set at $0 (`resolve.py`; `-f rent=false` or `gate.sh --preflight` stops there) and describes the
    suites' packages on the candidate Runtime (`interfaces.sh`).
-2. Rents one fresh machine of the SKU and puts the candidate on it: `--runtime`, `--tensorfs`, `--tensord`, `--packages`
+2. Rents one fresh machine of the SKU and puts the candidate on it: `--runtime`, `--tensorfs`, `--engine`, `--packages`
    (a checkout run from source), `--models` (held private releases).
 3. Runs each cell once, with new prompts and seeds, its weights downloaded first. A slow run goes on; a hung one stops
    (`--stall`, 15 min with nothing moving); a host too slow to finish before `--cap` is replaced, at most 5.
 4. Ends the rental and checks that it is gone.
-5. `analyze.py`: a cell passes when it completed, served the last PASS's kernels, produced a sane output and kept its
-   time and VRAM within the last PASS's spread. Any GPU fault in the machine's log fails the gate.
+5. `analyze.py` (unified via `perf_judge.py` with `bench.py` and `ledger.py`): a cell passes when it completed, served the
+   last PASS's kernels, produced a sane output and kept its time and VRAM within the rolling median's 3σ band (SM-clock
+   normalized on `steady_ms`; slow or throttled hosts report inconclusive WARN instead of a false code-regression FAIL).
+   Any GPU fault in the machine's log fails the gate.
 6. Appends a row per package run to the benchmark ledger (`ledger.py`: the tracker's `benchmarks/<sku>/<YYYY-MM>.jsonl`;
-   `ledger.py compare <rows>` calls each gap noise (5%), host, regression or improvement). `--skip-unchanged` skips a
-   cell whose last PASS asked the same of the same software.
+   `ledger.py compare <rows>` judges against the rolling median using the same `perf_judge.py` model). `--skip-unchanged`
+   skips a cell whose last PASS asked the same of the same software.
 
 Baselines are assets of the `release-gate-baselines` release (`gate-<SKU>-<suites>.json`); a PASS with `--publish`
 replaces them, and a SKU with none needs `--establish` once.
@@ -94,10 +97,14 @@ rental as it boots, in a dev home on the session's RC cozy (`cozy=<dev-build run
 which runs on the RC's Runtime; held by hand on the release pair, the code is refused `runtime_held` before any install. Both sends
 name the rental (the account's rentals are one pool, cl-1224).
 - **Memory work:** `ab` (cells from `packages_refs` checkouts or wheels on one pod, cold and warm, capped or with the card
-  held), `idle-held` (a second model beside an idle one, cl-1159), `vram-yield` (a game takes the card mid-call, xs-088).
+  held), `h3-layout-caps` (se-170: one H3 Upscale request uncapped and at 6 GiB, on two pods, keeps one window
+  layout).
 - **Models:** `model-ingest` puts a first-party model or an author's mirror on the Hub from a pod.
 - **One open issue each**, deleted when it closes: `at-rest`, `carry-ahead`, `edit-ahead`, `first-guess`, `load-ahead`,
-  `needs-ahead`, `nofit-local`, `submit-at-once` (cl-1123, cl-1202), `control-plane`, `derived-disk`, `egress`, `far-reads`,
-  `group-formation`, `h3-upscaler`, `h3-vae`, `install-share`, `io-fault`, `lane-floor`, `llm-stream`, `llm-tools`,
-  `llm-two-gpus`, `lm-construct`, `ltx-images`, `one-pool`, `orbit`, `upscale`, `user-flow` (xs-203: Paul's flow through
+  `needs-ahead`, `nofit-local`, `submit-at-once` (cl-1123, cl-1202), `cold-load` (cl-1318: time until inference starts
+  against the machine's disk and PCIe bound), `control-plane`, `egress`, `far-reads`,
+  `group-formation`, `install-share`, `io-fault`, `lane-floor`, `llm-stream`, `llm-tools`,
+  `llm-two-gpus`, `lm-construct`, `ltx-images`, `one-pool`, `orbit`, `user-flow` (xs-203: Paul's flow through
   the page on real rentals). `bundle` runs several on one rental; `gpu-reader` is `ab`'s helper.
+- **Local ad-hoc GPU checks:** `scripts/gpu-check.py` (manual-only local CLI using `~/.cozy` with `$0` pre-flight,
+  `--cap` budget guard, clean terminal summary table, and strict `rentals.count == 0` teardown verification).

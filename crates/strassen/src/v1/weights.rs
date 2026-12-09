@@ -1,0 +1,3167 @@
+//! Declarative weight loading, single-source-of-truth manifests, and automatic
+//! `StreamedBlocks<B>` scheduling (`strassen::v1::weights`).
+//!
+//! Replaces hand-duplicated `expected_tensors()` / `block_groups()` manifests in model
+//! `lib.rs` files and hides 100% of `varena` region packing, streaming policy selection,
+//! and cancellation polling behind a safe, zero-unsafe API.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use tensorfs::format::Header;
+
+use crate::graph::{VmmBudget, recommended_varena_lookahead_depth};
+use crate::kernels::{QuantLane, SmArch};
+use crate::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
+use crate::v1::adapter::{QuantPolicy, canonicalize_module_key};
+use crate::v1::ctx::{DEFAULT_VRAM_BUDGET_BYTES, StepCtx};
+use crate::v1::engine::Engine;
+use crate::v1::graph::{GraphKey, GraphState, StepGraph};
+use crate::v1::nn;
+use crate::v1::tensor::{DType, DimVec, IntoShape, Tensor, WeightSlice};
+use crate::weights::{align_up_256, quant_lane_from_tensor};
+use crate::{Error, Result};
+
+#[cfg(feature = "cuda")]
+use tensorfs::format::Body;
+#[cfg(feature = "cuda")]
+use tensorfs::store::Checkpoint;
+#[cfg(feature = "cuda")]
+use crate::cuda_ffi::varena_bridge::{VarenaUploadContext, map_varena_err};
+#[cfg(feature = "cuda")]
+use crate::weights::varena_bind::{
+    ActiveRegionPin, BoundBlockRegion, DEFAULT_PINNED_HOST_BUDGET_BYTES,
+};
+#[cfg(feature = "cuda")]
+use crate::weights::{BlockRegionLayout, BoundPart, BoundTensor};
+
+/// Automatic residency / streaming mode chosen for a [`StreamedBlocks`] sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StreamingPolicy {
+    /// All blocks fit simultaneously in the VRAM streaming window (zero evictions per step).
+    FullResident,
+    /// Adjacent blocks overlap via double-buffered async prefetch/eviction.
+    DoubleBuffered,
+    /// Tight VRAM window (or large blocks under `<= 6.25 GiB` cap): strict single-slot demand
+    /// streaming (prefetch -> execute -> evict).
+    SingleSlot,
+}
+
+/// Automatically select [`StreamingPolicy`] from VRAM capacity, pinned + activation footprint,
+/// and per-block aligned byte sizes.
+pub fn select_streaming_policy(
+    vram_budget_bytes: u64,
+    pinned_bytes: u64,
+    activation_bytes: u64,
+    block_bytes: &[u64],
+) -> Result<StreamingPolicy> {
+    let budget = VmmBudget::new(vram_budget_bytes, pinned_bytes, activation_bytes)?;
+    if block_bytes.is_empty() {
+        return Ok(StreamingPolicy::FullResident);
+    }
+    let max_block = block_bytes.iter().copied().max().unwrap_or(0);
+    if max_block > budget.stream_window_bytes {
+        return Err(Error::Schedule(format!(
+            "largest block ({max_block} B) exceeds available VRAM stream window ({} B)",
+            budget.stream_window_bytes
+        )));
+    }
+    let all_fit = block_bytes
+        .iter()
+        .try_fold(0u64, |acc, &b| acc.checked_add(b))
+        .is_some_and(|total| total <= budget.stream_window_bytes);
+    if all_fit {
+        return Ok(StreamingPolicy::FullResident);
+    }
+    let all_pairs_fit = block_bytes.windows(2).all(|w| {
+        w[0].checked_add(w[1])
+            .is_some_and(|s| s <= budget.stream_window_bytes)
+    });
+    let lookahead = recommended_varena_lookahead_depth(Some(vram_budget_bytes), max_block);
+    if all_pairs_fit && lookahead >= 2 {
+        Ok(StreamingPolicy::DoubleBuffered)
+    } else {
+        Ok(StreamingPolicy::SingleSlot)
+    }
+}
+
+/// 2D convolution configuration (`#[non_exhaustive]` for SemVer safety).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Conv2dConfig {
+    pub in_channels: usize,
+    pub out_channels: usize,
+    pub kernel: (usize, usize),
+    pub stride: (usize, usize),
+    pub padding: (usize, usize),
+    pub dilation: (usize, usize),
+    pub groups: usize,
+    pub bias: bool,
+}
+
+impl Conv2dConfig {
+    pub fn new(in_channels: usize, out_channels: usize, kernel: (usize, usize)) -> Self {
+        Self {
+            in_channels,
+            out_channels,
+            kernel,
+            stride: (1, 1),
+            padding: (0, 0),
+            dilation: (1, 1),
+            groups: 1,
+            bias: true,
+        }
+    }
+
+    pub fn with_stride(mut self, stride: (usize, usize)) -> Self {
+        self.stride = stride;
+        self
+    }
+
+    pub fn with_padding(mut self, padding: (usize, usize)) -> Self {
+        self.padding = padding;
+        self
+    }
+
+    pub fn with_dilation(mut self, dilation: (usize, usize)) -> Self {
+        self.dilation = dilation;
+        self
+    }
+
+    pub fn with_groups(mut self, groups: usize) -> Self {
+        self.groups = groups;
+        self
+    }
+
+    pub fn with_bias(mut self, bias: bool) -> Self {
+        self.bias = bias;
+        self
+    }
+}
+
+/// Temporal + spatial padding mode for 3D video convolutions (causal or symmetric).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CausalPad3d {
+    Symmetric {
+        pad_t: usize,
+        pad_h: usize,
+        pad_w: usize,
+    },
+    Causal {
+        pad_t_left: usize,
+        pad_h: usize,
+        pad_w: usize,
+    },
+}
+
+/// 3D video convolution configuration (`#[non_exhaustive]` for SemVer safety).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Conv3dConfig {
+    pub in_channels: usize,
+    pub out_channels: usize,
+    pub kernel: (usize, usize, usize),
+    pub stride: (usize, usize, usize),
+    pub padding: CausalPad3d,
+    pub bias: bool,
+}
+
+impl Conv3dConfig {
+    pub fn causal(
+        in_channels: usize,
+        out_channels: usize,
+        kernel: (usize, usize, usize),
+        pad_t_left: usize,
+        pad_h: usize,
+        pad_w: usize,
+    ) -> Self {
+        Self {
+            in_channels,
+            out_channels,
+            kernel,
+            stride: (1, 1, 1),
+            padding: CausalPad3d::Causal {
+                pad_t_left,
+                pad_h,
+                pad_w,
+            },
+            bias: true,
+        }
+    }
+
+    pub fn symmetric(
+        in_channels: usize,
+        out_channels: usize,
+        kernel: (usize, usize, usize),
+        padding: (usize, usize, usize),
+    ) -> Self {
+        Self {
+            in_channels,
+            out_channels,
+            kernel,
+            stride: (1, 1, 1),
+            padding: CausalPad3d::Symmetric {
+                pad_t: padding.0,
+                pad_h: padding.1,
+                pad_w: padding.2,
+            },
+            bias: true,
+        }
+    }
+
+    pub fn with_stride(mut self, stride: (usize, usize, usize)) -> Self {
+        self.stride = stride;
+        self
+    }
+
+    pub fn with_bias(mut self, bias: bool) -> Self {
+        self.bias = bias;
+        self
+    }
+}
+
+/// Metadata-validated checkpoint specification (built from a `cozytensors/1` [`Header`]
+/// or explicit key inventory).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointSpec {
+    pub component: String,
+    pub available_keys: BTreeSet<String>,
+    pub tensor_lanes: BTreeMap<String, QuantLane>,
+    /// Checkpoint tensors whose dtype/encoding cannot be resolved into a Strassen execution lane.
+    /// Recorded lazily so unrequested auxiliary metadata tensors never block model loading, while
+    /// requesting one fails loudly with the underlying error.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unsupported_keys: BTreeMap<String, String>,
+}
+
+impl CheckpointSpec {
+    /// Extract a `CheckpointSpec` from a parsed `tensorfs::format::Header` for `component`.
+    pub fn from_header(header: &Header, component: impl Into<String>) -> Result<Self> {
+        let component = component.into();
+        let comp = header.component(&component).ok_or_else(|| {
+            Error::Weights(format!("checkpoint header missing component {component:?}"))
+        })?;
+        let mut available_keys = BTreeSet::new();
+        let mut tensor_lanes = BTreeMap::new();
+        let mut unsupported_keys = BTreeMap::new();
+        for t in &comp.tensors {
+            match quant_lane_from_tensor(t) {
+                Ok(lane) => {
+                    available_keys.insert(t.key.clone());
+                    tensor_lanes.insert(t.key.clone(), lane);
+                }
+                Err(err) => {
+                    unsupported_keys.insert(t.key.clone(), err.to_string());
+                }
+            }
+        }
+        Ok(Self {
+            component,
+            available_keys,
+            tensor_lanes,
+            unsupported_keys,
+        })
+    }
+
+    /// Build a `CheckpointSpec` from an explicit set of available keys (defaulting to BF16).
+    pub fn from_keys(component: impl Into<String>, keys: impl IntoIterator<Item = String>) -> Self {
+        let mut available_keys = BTreeSet::new();
+        let mut tensor_lanes = BTreeMap::new();
+        for k in keys {
+            tensor_lanes.insert(k.clone(), QuantLane::Bf16);
+            available_keys.insert(k);
+        }
+        Self {
+            component: component.into(),
+            available_keys,
+            tensor_lanes,
+            unsupported_keys: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_lane(mut self, key: impl Into<String>, lane: QuantLane) -> Self {
+        let key = key.into();
+        self.available_keys.insert(key.clone());
+        self.tensor_lanes.insert(key, lane);
+        self
+    }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.available_keys.contains(key)
+    }
+
+    pub fn lane_for(&self, key: &str) -> QuantLane {
+        self.tensor_lanes
+            .get(key)
+            .copied()
+            .unwrap_or(QuantLane::Bf16)
+    }
+}
+
+fn default_bf16_lane() -> QuantLane {
+    QuantLane::Bf16
+}
+
+/// One declared weight entry emitted by [`WeightLoader`] (Single Source of Truth).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpectedWeight {
+    pub key: String,
+    pub shape: DimVec,
+    pub dtype: DType,
+    pub quantizable: bool,
+    pub optional: bool,
+    pub group: String,
+    pub sub_phase: Option<String>,
+    pub logical_bytes: u64,
+    pub lora_target: Option<String>,
+    #[serde(default = "default_bf16_lane")]
+    pub lane: QuantLane,
+}
+
+/// One logical weight group (either pinned shared or one streamed block) emitted by
+/// [`WeightLoader::pinned_group`] / [`WeightLoader::streamed_blocks`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockGroupManifest {
+    pub name: String,
+    pub kind: BlockGroupKind,
+    pub weights: Vec<String>,
+    pub sub_phases: Vec<String>,
+    pub logical_bytes: u64,
+    pub aligned_bytes: u64,
+}
+
+/// Complete single-source-of-truth manifest collected during a [`WeightLoader`] run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightManifest {
+    pub weights: Vec<ExpectedWeight>,
+    pub groups: Vec<BlockGroupManifest>,
+}
+
+impl WeightManifest {
+    /// Convert into legacy [`ExpectedTensor`] entries for `inspect_checkpoint` interop.
+    pub fn to_expected_tensors(&self) -> Vec<ExpectedTensor> {
+        self.weights
+            .iter()
+            .map(|w| ExpectedTensor {
+                key: w.key.clone(),
+                shape: w.shape.to_u64_vec(),
+                quantizable: w.quantizable,
+                optional: w.optional,
+            })
+            .collect()
+    }
+
+    /// Convert into legacy [`BlockGroupSpec`] entries for `DitArchitecture` interop.
+    pub fn to_block_group_specs(&self) -> Vec<BlockGroupSpec> {
+        self.groups
+            .iter()
+            .map(|g| BlockGroupSpec {
+                name: g.name.clone(),
+                kind: g.kind,
+                tensor_keys: g.weights.clone(),
+            })
+            .collect()
+    }
+
+    /// Total aligned bytes of all pinned shared groups.
+    pub fn pinned_bytes(&self) -> u64 {
+        self.groups
+            .iter()
+            .filter(|g| g.kind == BlockGroupKind::PinnedShared)
+            .map(|g| g.aligned_bytes)
+            .sum()
+    }
+
+    /// Largest aligned byte size among streamed blocks.
+    pub fn max_block_bytes(&self) -> u64 {
+        self.groups
+            .iter()
+            .filter(|g| g.kind == BlockGroupKind::StreamedBlock)
+            .map(|g| g.aligned_bytes)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Total logical bytes across every declared weight.
+    pub fn total_logical_bytes(&self) -> u64 {
+        self.weights.iter().map(|w| w.logical_bytes).sum()
+    }
+
+    /// Dominant execution [`QuantLane`] across quantizable weights (by logical byte share),
+    /// defaulting to [`QuantLane::Bf16`] when no quantized lane is active.
+    pub fn dominant_lane(&self) -> QuantLane {
+        let mut counts: BTreeMap<QuantLane, u64> = BTreeMap::new();
+        for w in &self.weights {
+            if !w.quantizable {
+                continue;
+            }
+            *counts.entry(w.lane).or_insert(0) = counts
+                .get(&w.lane)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(w.logical_bytes);
+        }
+        counts
+            .into_iter()
+            .max_by_key(|&(_, bytes)| bytes)
+            .map_or(QuantLane::Bf16, |(lane, _)| lane)
+    }
+}
+
+/// Safe handle to a declared model weight tensor (no raw pointers).
+#[derive(Debug, Clone)]
+pub struct WeightTensor {
+    pub key: String,
+    pub group: String,
+    pub sub_phase: Option<String>,
+    pub shape: DimVec,
+    pub dtype: DType,
+    pub quantizable: bool,
+    pub lane: QuantLane,
+    tensor: Tensor,
+    host_data: Option<Arc<Vec<u8>>>,
+    synthetic_seed: Option<u64>,
+}
+
+impl WeightTensor {
+    /// Underlying safe [`Tensor`] handle backed by [`crate::v1::tensor::StorageRef::Weight`].
+    #[inline]
+    pub fn as_tensor(&self) -> &Tensor {
+        &self.tensor
+    }
+
+    pub(crate) fn host_bytes(&self) -> Option<&[u8]> {
+        self.host_data.as_deref().map(Vec::as_slice)
+    }
+
+    pub(crate) fn synthetic_seed(&self) -> Option<u64> {
+        self.synthetic_seed
+    }
+}
+
+/// Type alias preserved for PR 1 compatibility (`LinearWeights` IS [`nn::Linear`]).
+pub type LinearWeights = nn::Linear;
+
+/// Type alias preserved for PR 1 compatibility (`Conv2dWeights` IS [`nn::Conv2d`]).
+pub type Conv2dWeights = nn::Conv2d;
+
+/// Type alias preserved for PR 1 compatibility (`Conv3dWeights` IS [`nn::Conv3d`]).
+pub type Conv3dWeights = nn::Conv3d;
+
+/// Type alias preserved for PR 1 compatibility (`RmsNormWeights` IS [`nn::RMSNorm`]).
+pub type RmsNormWeights = nn::RMSNorm;
+
+/// Type alias for 2D channel-wise RMSNorm weights ([`nn::RMSNorm2d`]).
+pub type RmsNorm2dWeights = nn::RMSNorm2d;
+
+/// Type alias preserved for PR 1 compatibility (`LayerNormWeights` IS [`nn::LayerNorm`]).
+pub type LayerNormWeights = nn::LayerNorm;
+
+/// Type alias preserved for PR 1 compatibility (`GroupNormWeights` IS [`nn::GroupNorm`]).
+pub type GroupNormWeights = nn::GroupNorm;
+
+/// Wrapper for a pinned shared module loaded via [`WeightLoader::pinned_group`].
+pub struct PinnedModule<M> {
+    pub manifest: BlockGroupManifest,
+    inner: M,
+    #[cfg(feature = "cuda")]
+    cuda_region: Option<Arc<BoundBlockRegion>>,
+    #[cfg(feature = "cuda")]
+    _engine: Option<Arc<Engine>>,
+}
+
+impl<M: fmt::Debug> fmt::Debug for PinnedModule<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedModule")
+            .field("manifest", &self.manifest)
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl<M: Clone> Clone for PinnedModule<M> {
+    fn clone(&self) -> Self {
+        Self {
+            manifest: self.manifest.clone(),
+            inner: self.inner.clone(),
+            #[cfg(feature = "cuda")]
+            cuda_region: self.cuda_region.clone(),
+            #[cfg(feature = "cuda")]
+            _engine: self._engine.clone(),
+        }
+    }
+}
+
+impl<M> PinnedModule<M> {
+    pub fn into_inner(self) -> M {
+        self.inner
+    }
+
+    /// Ensure the pinned shared weight region is resident on GPU for `ctx`'s compute stream
+    /// (returns an RAII pin guard on CUDA; no-op on CPU).
+    #[cfg(feature = "cuda")]
+    pub fn acquire_pin(&self, ctx: &StepCtx) -> Result<Option<ActiveRegionPin>> {
+        if let Some(ref reg) = self.cuda_region {
+            let cuda = ctx.engine().cuda_inner()?;
+            return Ok(Some(reg.acquire_pin(cuda.compute_stream())?));
+        }
+        Ok(None)
+    }
+
+    /// Execute `f(&self)` with the pinned shared weight region guaranteed resident on GPU
+    /// (acquires and fences the VMM pin on CUDA; zero-cost direct call on CPU).
+    pub fn with_pinned<R>(&self, ctx: &StepCtx, f: impl FnOnce(&M) -> Result<R>) -> Result<R> {
+        #[cfg(feature = "cuda")]
+        let _pin = if ctx.engine().is_cuda() {
+            self.acquire_pin(ctx)?
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cuda"))]
+        let _ = ctx;
+        f(&self.inner)
+    }
+}
+
+impl<M> Deref for PinnedModule<M> {
+    type Target = M;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+/// Wrapper for sub-block phased weights loaded via [`WeightLoader::sub_phase`] (e.g., MiniMax-H3
+/// `adaln` / `attn` / `ffn` phases for 6 GiB streaming).
+#[derive(Debug, Clone)]
+pub struct PhasedWeight<T> {
+    pub phase_name: String,
+    pub logical_bytes: u64,
+    pub aligned_bytes: u64,
+    inner: T,
+}
+
+impl<T> PhasedWeight<T> {
+    pub fn into_inner(self) -> T {
+        self.inner
+    }
+}
+
+impl<T> Deref for PhasedWeight<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+/// Operating mode of a [`WeightLoader`].
+#[derive(Clone)]
+enum LoaderMode {
+    Manifest,
+    Synthetic {
+        lane: QuantLane,
+        seed: u64,
+    },
+    HostMap {
+        tensors: Arc<BTreeMap<String, Arc<Vec<u8>>>>,
+        metadata: Option<Arc<BTreeMap<String, (DimVec, DType)>>>,
+        seed: Option<u64>,
+    },
+    Checkpoint {
+        spec: Arc<CheckpointSpec>,
+        policy: QuantPolicy,
+        #[cfg(feature = "cuda")]
+        live_checkpoint: Option<Arc<Checkpoint>>,
+    },
+}
+
+impl fmt::Debug for LoaderMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Manifest => write!(f, "Manifest"),
+            Self::Synthetic { lane, seed } => f
+                .debug_struct("Synthetic")
+                .field("lane", lane)
+                .field("seed", seed)
+                .finish(),
+            Self::HostMap { tensors, seed, .. } => f
+                .debug_struct("HostMap")
+                .field("count", &tensors.len())
+                .field("seed", seed)
+                .finish(),
+            Self::Checkpoint { spec, policy, .. } => f
+                .debug_struct("Checkpoint")
+                .field("component", &spec.component)
+                .field("policy", policy)
+                .finish(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+struct ActiveWeightEntry {
+    key: String,
+    shape: DimVec,
+    dtype: DType,
+    lane: QuantLane,
+    logical_bytes: u64,
+}
+
+#[derive(Debug)]
+struct ActiveGroup {
+    name: String,
+    kind: BlockGroupKind,
+    weights: Vec<String>,
+    entries: Vec<ActiveWeightEntry>,
+    sub_phases: Vec<String>,
+    logical_bytes: u64,
+    aligned_bytes: u64,
+}
+
+#[derive(Debug)]
+struct LoaderState {
+    mode: LoaderMode,
+    engine: Option<Arc<Engine>>,
+    #[cfg(feature = "cuda")]
+    pinned_host_budget_remaining: usize,
+    target_arch: SmArch,
+    vram_budget_bytes: u64,
+    activation_budget_bytes: u64,
+    weights: Vec<ExpectedWeight>,
+    groups: Vec<BlockGroupManifest>,
+    active_group: Option<ActiveGroup>,
+    active_sub_phase: Option<(String, u64, u64)>,
+}
+
+/// RAII guard for an active weight group (`pinned_group` / `streamed_blocks`).
+/// Rolls back `active_group`, `active_sub_phase`, and uncommitted `weights` on `Drop`
+/// unless explicitly committed via [`GroupGuard::commit`].
+struct GroupGuard {
+    state: Arc<Mutex<LoaderState>>,
+    weights_mark: usize,
+    committed: bool,
+}
+
+impl GroupGuard {
+    fn enter(state: &Arc<Mutex<LoaderState>>, name: &str, kind: BlockGroupKind) -> Result<Self> {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active_group.is_some() {
+            return Err(Error::Config(format!(
+                "nested weight group {name:?} inside another active group is not supported"
+            )));
+        }
+        let weights_mark = st.weights.len();
+        st.active_group = Some(ActiveGroup {
+            name: name.to_owned(),
+            kind,
+            weights: Vec::new(),
+            entries: Vec::new(),
+            sub_phases: Vec::new(),
+            logical_bytes: 0,
+            aligned_bytes: 0,
+        });
+        drop(st);
+        Ok(Self {
+            state: Arc::clone(state),
+            weights_mark,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<(BlockGroupManifest, Vec<ActiveWeightEntry>)> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let grp = st
+            .active_group
+            .take()
+            .ok_or_else(|| Error::Config("end_group called with no active group".into()))?;
+        let manifest = BlockGroupManifest {
+            name: grp.name,
+            kind: grp.kind,
+            weights: grp.weights,
+            sub_phases: grp.sub_phases,
+            logical_bytes: grp.logical_bytes,
+            aligned_bytes: grp.aligned_bytes,
+        };
+        st.groups.push(manifest.clone());
+        self.committed = true;
+        Ok((manifest, grp.entries))
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_group = None;
+            st.active_sub_phase = None;
+            st.weights.truncate(self.weights_mark);
+        }
+    }
+}
+
+/// RAII guard for a sub-block phase (`sub_phase`).
+/// Restores `active_sub_phase`, `weights`, and enclosing `active_group` marks on `Drop`
+/// unless explicitly committed via [`SubPhaseGuard::commit`].
+struct SubPhaseGuard {
+    state: Arc<Mutex<LoaderState>>,
+    weights_mark: usize,
+    group_mark: Option<(usize, usize, u64, u64)>,
+    committed: bool,
+}
+
+impl SubPhaseGuard {
+    fn enter(state: &Arc<Mutex<LoaderState>>, phase_name: &str) -> Result<Self> {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active_sub_phase.is_some() {
+            return Err(Error::Config(format!(
+                "nested sub_phase {phase_name:?} is not supported"
+            )));
+        }
+        let weights_mark = st.weights.len();
+        let group_mark = st.active_group.as_ref().map(|g| {
+            (
+                g.weights.len(),
+                g.sub_phases.len(),
+                g.logical_bytes,
+                g.aligned_bytes,
+            )
+        });
+        if let Some(ref mut grp) = st.active_group
+            && !grp.sub_phases.iter().any(|p| p == phase_name)
+        {
+            grp.sub_phases.push(phase_name.to_owned());
+        }
+        st.active_sub_phase = Some((phase_name.to_owned(), 0, 0));
+        drop(st);
+        Ok(Self {
+            state: Arc::clone(state),
+            weights_mark,
+            group_mark,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> (u64, u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.committed = true;
+        match st.active_sub_phase.take() {
+            Some((_, lb, ab)) => (lb, ab),
+            None => (0, 0),
+        }
+    }
+}
+
+impl Drop for SubPhaseGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_sub_phase = None;
+            st.weights.truncate(self.weights_mark);
+            if let (Some(grp), Some((w_len, sp_len, lb, ab))) =
+                (&mut st.active_group, self.group_mark)
+            {
+                grp.weights.truncate(w_len);
+                grp.entries.truncate(w_len);
+                grp.sub_phases.truncate(sp_len);
+                grp.logical_bytes = lb;
+                grp.aligned_bytes = ab;
+            }
+        }
+    }
+}
+
+/// RAII rollback guard for an entire [`WeightLoader::streamed_blocks`] sequence so partial
+/// blocks are never left committed in `groups`/`weights` if block `k` fails or panics.
+struct StreamedSequenceGuard {
+    state: Arc<Mutex<LoaderState>>,
+    weights_mark: usize,
+    groups_mark: usize,
+    committed: bool,
+}
+
+impl StreamedSequenceGuard {
+    fn enter(state: &Arc<Mutex<LoaderState>>) -> Self {
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let weights_mark = st.weights.len();
+        let groups_mark = st.groups.len();
+        drop(st);
+        Self {
+            state: Arc::clone(state),
+            weights_mark,
+            groups_mark,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for StreamedSequenceGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.weights.truncate(self.weights_mark);
+            st.groups.truncate(self.groups_mark);
+        }
+    }
+}
+
+/// Declarative checkpoint / synthetic / manifest dry-run weight loader.
+///
+/// Cloning or calling [`WeightLoader::pp`] shares the underlying manifest state so every
+/// declared weight and block group is recorded automatically in declaration order.
+#[derive(Debug, Clone)]
+pub struct WeightLoader {
+    prefix: String,
+    state: Arc<Mutex<LoaderState>>,
+}
+
+impl WeightLoader {
+    /// Dry-run manifest mode: builds [`ExpectedWeight`] and [`BlockGroupManifest`] without
+    /// touching disk or GPU.
+    pub fn manifest() -> Self {
+        Self::with_mode(LoaderMode::Manifest, None)
+    }
+
+    /// Deterministic synthetic weight mode (for offline testing and benchmarking).
+    pub fn synthetic(lane: QuantLane, seed: u64) -> Self {
+        Self::with_mode(LoaderMode::Synthetic { lane, seed }, None)
+    }
+
+    /// Live synthetic weight mode bound to an [`Engine`] (CPU or CUDA with automatic `varena`
+    /// region packing and streaming).
+    pub fn synthetic_on(engine: Arc<Engine>, lane: QuantLane, seed: u64) -> Self {
+        let arch = engine.arch();
+        let vram = engine.vram_budget_bytes();
+        Self::with_mode(LoaderMode::Synthetic { lane, seed }, Some(engine))
+            .with_target_arch(arch)
+            .with_vram_budget(vram, 512 * 1024 * 1024)
+    }
+
+    /// Host-buffer weight map mode for exact CPU numerical parity tests.
+    ///
+    /// Keys not present in `tensors` fall back to deterministic synthetic values from `seed`.
+    pub fn from_host_bytes_map(tensors: BTreeMap<String, Vec<u8>>, seed: u64) -> Self {
+        let wrapped = tensors
+            .into_iter()
+            .map(|(k, v)| (k, Arc::new(v)))
+            .collect::<BTreeMap<_, _>>();
+        Self::with_mode(
+            LoaderMode::HostMap {
+                tensors: Arc::new(wrapped),
+                metadata: None,
+                seed: Some(seed),
+            },
+            None,
+        )
+    }
+
+    /// Host-buffer weight map bound to an [`Engine`] (CPU or CUDA) with deterministic synthetic
+    /// fallback for keys absent from `tensors`.
+    pub fn from_host_bytes_map_on_engine(
+        engine: Arc<Engine>,
+        tensors: BTreeMap<String, Vec<u8>>,
+        seed: u64,
+    ) -> Self {
+        let arch = engine.arch();
+        let vram = engine.vram_budget_bytes();
+        let wrapped = tensors
+            .into_iter()
+            .map(|(k, v)| (k, Arc::new(v)))
+            .collect::<BTreeMap<_, _>>();
+        Self::with_mode(
+            LoaderMode::HostMap {
+                tensors: Arc::new(wrapped),
+                metadata: None,
+                seed: Some(seed),
+            },
+            Some(engine),
+        )
+        .with_target_arch(arch)
+        .with_vram_budget(vram, 512 * 1024 * 1024)
+    }
+
+    /// Strict host-folded weight loader bound to an [`Engine`] (CPU or CUDA).
+    ///
+    /// Validates every entry's byte length against `(shape, dtype)` upfront and, on a CUDA
+    /// [`Engine`], uploads every `pinned_group` / `streamed_blocks` weight group directly into a
+    /// GPU weight region (e.g. load-time weight-norm folded FP32 `Conv1d`/`ConvTranspose1d`
+    /// tensors for `H3AudioVae`). On a CPU [`Engine`], registers the host bytes directly just like
+    /// [`Self::from_host_bytes_map`].
+    pub fn from_host_bytes_on_engine(
+        engine: Arc<Engine>,
+        map: BTreeMap<String, (Vec<u8>, DimVec, DType)>,
+    ) -> Result<Self> {
+        let mut tensors = BTreeMap::new();
+        let mut metadata = BTreeMap::new();
+        for (key, (bytes, shape, dtype)) in map {
+            let expected = shape.byte_len(dtype)?;
+            if bytes.len() != expected {
+                return Err(Error::Weights(format!(
+                    "from_host_bytes_on_engine: weight {key:?} has {} bytes, expected {expected} for shape {:?} ({dtype})",
+                    bytes.len(),
+                    shape.as_slice()
+                )));
+            }
+            tensors.insert(key.clone(), Arc::new(bytes));
+            metadata.insert(key, (shape, dtype));
+        }
+        let arch = engine.arch();
+        let vram = engine.vram_budget_bytes();
+        Ok(Self::with_mode(
+            LoaderMode::HostMap {
+                tensors: Arc::new(tensors),
+                metadata: Some(Arc::new(metadata)),
+                seed: None,
+            },
+            Some(engine),
+        )
+        .with_target_arch(arch)
+        .with_vram_budget(vram, 512 * 1024 * 1024))
+    }
+
+    /// Checkpoint-backed mode validating presence of required keys and resolving optional keys.
+    pub fn from_checkpoint(checkpoint: CheckpointSpec, policy: QuantPolicy) -> Self {
+        Self::with_mode(
+            LoaderMode::Checkpoint {
+                spec: Arc::new(checkpoint),
+                policy,
+                #[cfg(feature = "cuda")]
+                live_checkpoint: None,
+            },
+            None,
+        )
+    }
+
+    /// Live GPU checkpoint loader binding every `pinned_group` and `streamed_blocks` sequence
+    /// directly into `varena` VMM (or standalone `DeviceBuf`) regions on `engine`.
+    #[cfg(feature = "cuda")]
+    pub fn from_checkpoint_live(
+        engine: Arc<Engine>,
+        checkpoint: Arc<Checkpoint>,
+        component: &str,
+        policy: QuantPolicy,
+    ) -> Result<Self> {
+        let spec = CheckpointSpec::from_header(checkpoint.header(), component)?;
+        let arch = engine.arch();
+        let vram = engine.vram_budget_bytes();
+        Ok(Self::with_mode(
+            LoaderMode::Checkpoint {
+                spec: Arc::new(spec),
+                policy,
+                live_checkpoint: Some(checkpoint),
+            },
+            Some(engine),
+        )
+        .with_target_arch(arch)
+        .with_vram_budget(vram, 512 * 1024 * 1024))
+    }
+
+    fn with_mode(mode: LoaderMode, engine: Option<Arc<Engine>>) -> Self {
+        Self {
+            prefix: String::new(),
+            state: Arc::new(Mutex::new(LoaderState {
+                mode,
+                engine,
+                #[cfg(feature = "cuda")]
+                pinned_host_budget_remaining: DEFAULT_PINNED_HOST_BUDGET_BYTES,
+                target_arch: SmArch::Sm89,
+                vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
+                activation_budget_bytes: 512 * 1024 * 1024,
+                weights: Vec::new(),
+                groups: Vec::new(),
+                active_group: None,
+                active_sub_phase: None,
+            })),
+        }
+    }
+
+    /// Configure the VRAM budget and activation estimate used by [`Self::streamed_blocks`]
+    /// to auto-select [`StreamingPolicy`].
+    pub fn with_vram_budget(self, vram_budget_bytes: u64, activation_budget_bytes: u64) -> Self {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.vram_budget_bytes = vram_budget_bytes;
+            st.activation_budget_bytes = activation_budget_bytes;
+        }
+        self
+    }
+
+    /// Configure the target GPU [`SmArch`] used by [`QuantPolicy::resolve_lane`] in checkpoint mode.
+    pub fn with_target_arch(self, arch: SmArch) -> Self {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.target_arch = arch;
+        }
+        self
+    }
+
+    /// Return the synthetic seed if in synthetic mode.
+    pub fn synthetic_seed(&self) -> Option<u64> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match st.mode {
+            LoaderMode::Synthetic { seed, .. } => Some(seed),
+            _ => None,
+        }
+    }
+
+    /// Current dotted prefix path.
+    #[inline]
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// Derive a child loader with `.prefix` appended (Candle `VarBuilder::pp` style).
+    pub fn pp(&self, segment: impl AsRef<str>) -> Self {
+        let seg = segment.as_ref().trim_matches('.');
+        let prefix = if seg.is_empty() {
+            self.prefix.clone()
+        } else if self.prefix.is_empty() {
+            seg.to_owned()
+        } else {
+            format!("{}.{seg}", self.prefix)
+        };
+        Self {
+            prefix,
+            state: Arc::clone(&self.state),
+        }
+    }
+
+    fn full_key(&self, name: &str) -> String {
+        let name = name.trim_matches('.');
+        if self.prefix.is_empty() {
+            name.to_owned()
+        } else if name.is_empty() {
+            self.prefix.clone()
+        } else {
+            format!("{}.{name}", self.prefix)
+        }
+    }
+
+    fn register_tensor(
+        &self,
+        key: String,
+        shape: DimVec,
+        dtype: DType,
+        quantizable: bool,
+        optional: bool,
+        lora_target: Option<String>,
+    ) -> Result<WeightTensor> {
+        let logical_bytes = shape.byte_len(dtype)? as u64;
+        let aligned_part = align_up_256(logical_bytes);
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (lane, host_data, synthetic_seed) = match &st.mode {
+            LoaderMode::Manifest => (QuantLane::Bf16, None, None),
+            LoaderMode::Synthetic { lane, seed } => (
+                if quantizable { *lane } else { QuantLane::Bf16 },
+                None,
+                Some(*seed),
+            ),
+            LoaderMode::HostMap {
+                tensors,
+                metadata,
+                seed,
+            } => {
+                if let Some(meta) = metadata
+                    && let Some(&(exp_shape, exp_dtype)) = meta.get(&key)
+                    && (exp_shape != shape || exp_dtype != dtype)
+                {
+                    return Err(Error::Weights(format!(
+                        "host weight {key:?} metadata mismatch: map has shape {:?} ({exp_dtype}), declared {:?} ({dtype})",
+                        exp_shape.as_slice(),
+                        shape.as_slice()
+                    )));
+                }
+                let found = tensors.get(&key).cloned();
+                if let Some(ref bytes) = found {
+                    if bytes.len() as u64 != logical_bytes {
+                        return Err(Error::Weights(format!(
+                            "host weight {key:?} byte length {} != expected {logical_bytes} for shape {:?} ({dtype})",
+                            bytes.len(),
+                            shape.as_slice()
+                        )));
+                    }
+                } else if seed.is_none() && !optional {
+                    return Err(Error::Weights(format!(
+                        "host weight map is missing required weight {key:?}"
+                    )));
+                }
+                (QuantLane::Bf16, found, *seed)
+            }
+            LoaderMode::Checkpoint { spec, policy, .. } => {
+                if let Some(reason) = spec.unsupported_keys.get(&key) {
+                    return Err(Error::Weights(reason.clone()));
+                }
+                if !optional && !spec.contains_key(&key) {
+                    return Err(Error::Weights(format!(
+                        "checkpoint component {:?} is missing required weight {key:?}",
+                        spec.component
+                    )));
+                }
+                let stored = spec.lane_for(&key);
+                let resolved = if quantizable {
+                    policy.resolve_lane(&key, stored, st.target_arch)
+                } else {
+                    QuantLane::Bf16
+                };
+                (resolved, None, None)
+            }
+        };
+
+        let (group_name, region_offset) = if let Some(ref mut grp) = st.active_group {
+            let off = usize::try_from(grp.aligned_bytes).map_err(|_| {
+                Error::Weights(format!(
+                    "weight group {:?} byte offset {} overflows usize",
+                    grp.name, grp.aligned_bytes
+                ))
+            })?;
+            let next_logical = grp
+                .logical_bytes
+                .checked_add(logical_bytes)
+                .ok_or_else(|| {
+                    Error::Weights(format!(
+                        "weight group {:?} logical byte size overflow",
+                        grp.name
+                    ))
+                })?;
+            let next_aligned = grp.aligned_bytes.checked_add(aligned_part).ok_or_else(|| {
+                Error::Weights(format!(
+                    "weight group {:?} aligned byte size overflow",
+                    grp.name
+                ))
+            })?;
+            grp.weights.push(key.clone());
+            grp.entries.push(ActiveWeightEntry {
+                key: key.clone(),
+                shape,
+                dtype,
+                lane,
+                logical_bytes,
+            });
+            grp.logical_bytes = next_logical;
+            grp.aligned_bytes = next_aligned;
+            (grp.name.clone(), off)
+        } else {
+            ("ungrouped".to_owned(), 0usize)
+        };
+
+        let sub_phase_name = if let Some((ref name, ref mut lb, ref mut ab)) = st.active_sub_phase {
+            *lb = lb.checked_add(logical_bytes).ok_or_else(|| {
+                Error::Weights(format!("sub_phase {name:?} logical byte size overflow"))
+            })?;
+            *ab = ab.checked_add(aligned_part).ok_or_else(|| {
+                Error::Weights(format!("sub_phase {name:?} aligned byte size overflow"))
+            })?;
+            Some(name.clone())
+        } else {
+            None
+        };
+
+        st.weights.push(ExpectedWeight {
+            key: key.clone(),
+            shape,
+            dtype,
+            quantizable,
+            optional,
+            group: group_name.clone(),
+            sub_phase: sub_phase_name.clone(),
+            logical_bytes,
+            lora_target,
+            lane,
+        });
+
+        if let (Some(engine), Some(bytes)) = (&st.engine, &host_data) {
+            engine.register_cpu_weight(group_name.clone(), key.clone(), Arc::clone(bytes));
+        } else if let (Some(engine), Some(seed)) = (&st.engine, synthetic_seed) {
+            engine.register_cpu_weight_seed(group_name.clone(), key.clone(), seed);
+        }
+
+        let slice = WeightSlice {
+            group: group_name.clone(),
+            key: key.clone(),
+            byte_offset: region_offset,
+            byte_len: logical_bytes as usize,
+        };
+        let tensor = Tensor::from_weight(slice, shape, dtype)?;
+        Ok(WeightTensor {
+            key,
+            group: group_name,
+            sub_phase: sub_phase_name,
+            shape,
+            dtype,
+            quantizable,
+            lane,
+            tensor,
+            host_data,
+            synthetic_seed,
+        })
+    }
+
+    fn key_present_for_optional(&self, key: &str) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &st.mode {
+            LoaderMode::Manifest | LoaderMode::Synthetic { .. } => true,
+            LoaderMode::HostMap { tensors, .. } => tensors.contains_key(key),
+            LoaderMode::Checkpoint { spec, .. } => spec.contains_key(key),
+        }
+    }
+
+    /// Declare a quantizable bias-free linear projection `<prefix>.<name>.weight` `[out_features, in_features]`.
+    pub fn linear(
+        &self,
+        name: &str,
+        in_features: usize,
+        out_features: usize,
+    ) -> Result<LinearWeights> {
+        self.build_linear(name, in_features, out_features, false, true, false)
+    }
+
+    /// Declare a quantizable linear projection with bias (`weight` + `bias`).
+    pub fn linear_bias(
+        &self,
+        name: &str,
+        in_features: usize,
+        out_features: usize,
+    ) -> Result<LinearWeights> {
+        self.build_linear(name, in_features, out_features, true, true, false)
+    }
+
+    /// Declare a non-quantizable (always BF16/FP16) linear projection.
+    pub fn linear_no_quant(
+        &self,
+        name: &str,
+        in_features: usize,
+        out_features: usize,
+    ) -> Result<LinearWeights> {
+        self.build_linear(name, in_features, out_features, false, false, false)
+    }
+
+    /// Declare an optional linear projection (absent on some variants, e.g. `guidance_embedder`
+    /// on FLUX.2 Klein).
+    pub fn optional_linear(
+        &self,
+        name: &str,
+        in_features: usize,
+        out_features: usize,
+    ) -> Result<Option<LinearWeights>> {
+        let module_path = self.full_key(name);
+        let weight_key = format!("{module_path}.weight");
+        if !self.key_present_for_optional(&weight_key) {
+            return Ok(None);
+        }
+        Ok(Some(self.build_linear(
+            name,
+            in_features,
+            out_features,
+            false,
+            true,
+            true,
+        )?))
+    }
+
+    fn build_linear(
+        &self,
+        name: &str,
+        in_features: usize,
+        out_features: usize,
+        has_bias: bool,
+        quantizable: bool,
+        optional: bool,
+    ) -> Result<LinearWeights> {
+        let module_path = self.full_key(name);
+        let lora_target = canonicalize_module_key(&module_path);
+        let weight = self.register_tensor(
+            format!("{module_path}.weight"),
+            DimVec::from_slice(&[out_features, in_features])?,
+            DType::Bf16,
+            quantizable,
+            optional,
+            Some(lora_target.clone()),
+        )?;
+        let bias = if has_bias {
+            Some(self.register_tensor(
+                format!("{module_path}.bias"),
+                DimVec::from_slice(&[out_features])?,
+                DType::Bf16,
+                false,
+                optional,
+                None,
+            )?)
+        } else {
+            None
+        };
+        Ok(LinearWeights {
+            weight,
+            bias,
+            in_features,
+            out_features,
+            quantizable,
+            lora_target,
+        })
+    }
+
+    /// Declare a 2D convolution layer (`weight` `[out_c, in_c / groups, kh, kw]` + optional `bias`).
+    pub fn conv2d(&self, name: &str, cfg: Conv2dConfig) -> Result<Conv2dWeights> {
+        if cfg.groups == 0
+            || !cfg.in_channels.is_multiple_of(cfg.groups)
+            || !cfg.out_channels.is_multiple_of(cfg.groups)
+        {
+            return Err(Error::Config(format!(
+                "conv2d {name:?}: in_channels {} and out_channels {} must both be divisible by groups {}",
+                cfg.in_channels, cfg.out_channels, cfg.groups
+            )));
+        }
+        let module_path = self.full_key(name);
+        let lora_target = canonicalize_module_key(&module_path);
+        let shape = DimVec::from_slice(&[
+            cfg.out_channels,
+            cfg.in_channels / cfg.groups,
+            cfg.kernel.0,
+            cfg.kernel.1,
+        ])?;
+        let weight = self.register_tensor(
+            format!("{module_path}.weight"),
+            shape,
+            DType::Bf16,
+            false,
+            false,
+            Some(lora_target.clone()),
+        )?;
+        let bias = if cfg.bias {
+            Some(self.register_tensor(
+                format!("{module_path}.bias"),
+                DimVec::from_slice(&[cfg.out_channels])?,
+                DType::Bf16,
+                false,
+                false,
+                None,
+            )?)
+        } else {
+            None
+        };
+        Ok(Conv2dWeights {
+            weight,
+            bias,
+            config: cfg,
+            lora_target,
+        })
+    }
+
+    /// Declare a 3D video convolution layer (`weight` `[out_c, in_c, kt, kh, kw]` + optional `bias`, BF16).
+    pub fn conv3d(&self, name: &str, cfg: Conv3dConfig) -> Result<Conv3dWeights> {
+        self.conv3d_dtype(name, cfg, DType::Bf16)
+    }
+
+    /// Declare a 3D video convolution layer (`weight` `[out_c, in_c, kt, kh, kw]` + optional `bias`)
+    /// with an explicit [`DType`] (e.g. `DType::F32` or `DType::Bf16`).
+    pub fn conv3d_dtype(
+        &self,
+        name: &str,
+        cfg: Conv3dConfig,
+        dtype: DType,
+    ) -> Result<Conv3dWeights> {
+        let module_path = self.full_key(name);
+        let lora_target = canonicalize_module_key(&module_path);
+        let shape = DimVec::from_slice(&[
+            cfg.out_channels,
+            cfg.in_channels,
+            cfg.kernel.0,
+            cfg.kernel.1,
+            cfg.kernel.2,
+        ])?;
+        let weight = self.register_tensor(
+            format!("{module_path}.weight"),
+            shape,
+            dtype,
+            false,
+            false,
+            Some(lora_target.clone()),
+        )?;
+        let bias = if cfg.bias {
+            Some(self.register_tensor(
+                format!("{module_path}.bias"),
+                DimVec::from_slice(&[cfg.out_channels])?,
+                dtype,
+                false,
+                false,
+                None,
+            )?)
+        } else {
+            None
+        };
+        Ok(Conv3dWeights {
+            weight,
+            bias,
+            config: cfg,
+            lora_target,
+        })
+    }
+
+    /// Declare an RMSNorm weight `[dim]` (BF16).
+    pub fn rms_norm(&self, name: &str, dim: usize, eps: f32) -> Result<nn::RMSNorm> {
+        self.rms_norm_dtype(name, dim, eps, DType::Bf16)
+    }
+
+    /// Declare an RMSNorm weight `[dim]` with an explicit [`DType`] (e.g. `DType::F32` for
+    /// 4-for-1 H3 ViT Decoder affine FP32 RMSNorm).
+    pub fn rms_norm_dtype(
+        &self,
+        name: &str,
+        dim: usize,
+        eps: f32,
+        dtype: DType,
+    ) -> Result<nn::RMSNorm> {
+        let module_path = self.full_key(name);
+        let weight = self.register_tensor(
+            format!("{module_path}.weight"),
+            DimVec::from_slice(&[dim])?,
+            dtype,
+            false,
+            false,
+            None,
+        )?;
+        Ok(nn::RMSNorm {
+            weight: Some(weight),
+            dim,
+            eps,
+            zero_center: false,
+        })
+    }
+
+    /// Declare a zero-centered RMSNorm (`(x / rms) * (1 + weight)`, used by Qwen-Image-2 / Gemma).
+    pub fn rms_norm_zero_center(&self, name: &str, dim: usize, eps: f32) -> Result<nn::RMSNorm> {
+        Ok(self.rms_norm(name, dim, eps)?.with_zero_center(true))
+    }
+
+    /// Declare a spatial 2D channel-wise [`nn::RMSNorm2d`] weight `[channels]` (BF16).
+    pub fn rms_norm_2d(&self, name: &str, channels: usize, eps: f32) -> Result<nn::RMSNorm2d> {
+        self.rms_norm_2d_dtype(name, channels, eps, DType::Bf16)
+    }
+
+    /// Declare a spatial 2D channel-wise [`nn::RMSNorm2d`] weight `[channels]` with explicit [`DType`].
+    pub fn rms_norm_2d_dtype(
+        &self,
+        name: &str,
+        channels: usize,
+        eps: f32,
+        dtype: DType,
+    ) -> Result<nn::RMSNorm2d> {
+        let module_path = self.full_key(name);
+        let weight = self.register_tensor(
+            format!("{module_path}.weight"),
+            DimVec::from_slice(&[channels])?,
+            dtype,
+            false,
+            false,
+            None,
+        )?;
+        Ok(nn::RMSNorm2d {
+            weight: Some(weight),
+            bias: None,
+            channels,
+            eps,
+        })
+    }
+
+    /// Declare a LayerNorm (with optional affine `weight` + `bias` of shape `[dim]`).
+    pub fn layer_norm(
+        &self,
+        name: &str,
+        dim: usize,
+        eps: f32,
+        affine: bool,
+    ) -> Result<LayerNormWeights> {
+        let module_path = self.full_key(name);
+        let (weight, bias) = if affine {
+            let w = self.register_tensor(
+                format!("{module_path}.weight"),
+                DimVec::from_slice(&[dim])?,
+                DType::Bf16,
+                false,
+                false,
+                None,
+            )?;
+            let b = self.register_tensor(
+                format!("{module_path}.bias"),
+                DimVec::from_slice(&[dim])?,
+                DType::Bf16,
+                false,
+                false,
+                None,
+            )?;
+            (Some(w), Some(b))
+        } else {
+            (None, None)
+        };
+        Ok(LayerNormWeights {
+            weight,
+            bias,
+            dim,
+            eps,
+            affine,
+        })
+    }
+
+    /// Declare a GroupNorm (`weight` + `bias` of shape `[channels]`).
+    pub fn group_norm(
+        &self,
+        name: &str,
+        groups: usize,
+        channels: usize,
+        eps: f32,
+    ) -> Result<GroupNormWeights> {
+        if groups == 0 || !channels.is_multiple_of(groups) {
+            return Err(Error::Config(format!(
+                "group_norm {name:?}: channels {channels} must be divisible by groups {groups}"
+            )));
+        }
+        let module_path = self.full_key(name);
+        let weight = self.register_tensor(
+            format!("{module_path}.weight"),
+            DimVec::from_slice(&[channels])?,
+            DType::Bf16,
+            false,
+            false,
+            None,
+        )?;
+        let bias = self.register_tensor(
+            format!("{module_path}.bias"),
+            DimVec::from_slice(&[channels])?,
+            DType::Bf16,
+            false,
+            false,
+            None,
+        )?;
+        Ok(GroupNormWeights {
+            weight,
+            bias,
+            groups,
+            channels,
+            eps,
+        })
+    }
+
+    /// Declare a raw parameter tensor at `<prefix>.<name>` (default BF16).
+    pub fn tensor(&self, name: &str, shape: impl IntoShape) -> Result<WeightTensor> {
+        self.tensor_dtype(name, shape, DType::Bf16)
+    }
+
+    /// Declare a raw parameter tensor at `<prefix>.<name>` with explicit [`DType`].
+    pub fn tensor_dtype(
+        &self,
+        name: &str,
+        shape: impl IntoShape,
+        dtype: DType,
+    ) -> Result<WeightTensor> {
+        let key = self.full_key(name);
+        let shape = shape.into_shape()?;
+        self.register_tensor(key, shape, dtype, false, false, None)
+    }
+
+    /// Declare a non-quantizable (always BF16) linear projection with bias.
+    pub fn linear_bias_no_quant(
+        &self,
+        name: &str,
+        in_features: usize,
+        out_features: usize,
+    ) -> Result<nn::Linear> {
+        self.build_linear(name, in_features, out_features, true, false, false)
+    }
+
+    /// Declare a strict-FP32-capable 1D convolution (`weight` `[out_c, in_c/groups, k]` + optional `bias`).
+    pub fn conv1d(&self, name: &str, cfg: nn::Conv1dConfig) -> Result<nn::Conv1d> {
+        if cfg.groups == 0
+            || !cfg.in_channels.is_multiple_of(cfg.groups)
+            || !cfg.out_channels.is_multiple_of(cfg.groups)
+        {
+            return Err(Error::Config(format!(
+                "conv1d {name:?}: in_channels {} and out_channels {} must both be divisible by groups {}",
+                cfg.in_channels, cfg.out_channels, cfg.groups
+            )));
+        }
+        let module_path = self.full_key(name);
+        let lora_target = canonicalize_module_key(&module_path);
+        let shape = DimVec::from_slice(&[
+            cfg.out_channels,
+            cfg.in_channels / cfg.groups,
+            cfg.kernel,
+        ])?;
+        let weight = self.register_tensor(
+            format!("{module_path}.weight"),
+            shape,
+            cfg.dtype,
+            false,
+            false,
+            Some(lora_target.clone()),
+        )?;
+        let bias = if cfg.bias {
+            Some(self.register_tensor(
+                format!("{module_path}.bias"),
+                DimVec::from_slice(&[cfg.out_channels])?,
+                cfg.dtype,
+                false,
+                false,
+                None,
+            )?)
+        } else {
+            None
+        };
+        Ok(nn::Conv1d {
+            weight,
+            bias,
+            config: cfg,
+            lora_target,
+        })
+    }
+
+    /// Declare a strict-FP32-capable 1D transposed convolution (`weight` `[in_c, out_c/groups, k]` + optional `bias`).
+    pub fn conv_transpose1d(
+        &self,
+        name: &str,
+        cfg: nn::ConvTranspose1dConfig,
+    ) -> Result<nn::ConvTranspose1d> {
+        if cfg.groups == 0
+            || !cfg.in_channels.is_multiple_of(cfg.groups)
+            || !cfg.out_channels.is_multiple_of(cfg.groups)
+        {
+            return Err(Error::Config(format!(
+                "conv_transpose1d {name:?}: in_channels {} and out_channels {} must both be divisible by groups {}",
+                cfg.in_channels, cfg.out_channels, cfg.groups
+            )));
+        }
+        let module_path = self.full_key(name);
+        let lora_target = canonicalize_module_key(&module_path);
+        let shape = DimVec::from_slice(&[
+            cfg.in_channels,
+            cfg.out_channels / cfg.groups,
+            cfg.kernel,
+        ])?;
+        let weight = self.register_tensor(
+            format!("{module_path}.weight"),
+            shape,
+            cfg.dtype,
+            false,
+            false,
+            Some(lora_target.clone()),
+        )?;
+        let bias = if cfg.bias {
+            Some(self.register_tensor(
+                format!("{module_path}.bias"),
+                DimVec::from_slice(&[cfg.out_channels])?,
+                cfg.dtype,
+                false,
+                false,
+                None,
+            )?)
+        } else {
+            None
+        };
+        Ok(nn::ConvTranspose1d {
+            weight,
+            bias,
+            config: cfg,
+            lora_target,
+        })
+    }
+
+    /// Declare a learnable per-channel residual [`nn::LayerScale`] vector `[dim]` (BF16).
+    pub fn layer_scale(&self, name: &str, dim: usize) -> Result<nn::LayerScale> {
+        self.layer_scale_dtype(name, dim, DType::Bf16)
+    }
+
+    /// Declare a learnable per-channel residual [`nn::LayerScale`] vector `[dim]` with an explicit
+    /// [`DType`] (e.g. `DType::F32` for 4-for-1 H3 ViT Decoder `scale1`/`scale2`).
+    pub fn layer_scale_dtype(
+        &self,
+        name: &str,
+        dim: usize,
+        dtype: DType,
+    ) -> Result<nn::LayerScale> {
+        let key = self.full_key(name);
+        let scale =
+            self.register_tensor(key, DimVec::from_slice(&[dim])?, dtype, false, false, None)?;
+        Ok(nn::LayerScale { scale, dim })
+    }
+
+    /// Declare a pre-baked [`nn::AdalnTable`] of shape `[num_rows, num_params, dim]`.
+    pub fn adaln_table(
+        &self,
+        name: &str,
+        num_rows: usize,
+        num_params: usize,
+        dim: usize,
+    ) -> Result<nn::AdalnTable> {
+        let key = self.full_key(name);
+        let table = self.register_tensor(
+            key,
+            DimVec::from_slice(&[num_rows, num_params, dim])?,
+            DType::Bf16,
+            false,
+            false,
+            None,
+        )?;
+        Ok(nn::AdalnTable {
+            table,
+            num_rows,
+            num_params,
+            dim,
+        })
+    }
+
+    /// Declare a single-row 2D `[num_params, dim]` [`nn::AdalnTable`] (e.g. LTX-2.5
+    /// `scale_shift_table` tensors stored without a leading row axis).
+    pub fn adaln_table_2d(
+        &self,
+        name: &str,
+        num_params: usize,
+        dim: usize,
+    ) -> Result<nn::AdalnTable> {
+        let key = self.full_key(name);
+        let table = self.register_tensor(
+            key,
+            DimVec::from_slice(&[num_params, dim])?,
+            DType::Bf16,
+            false,
+            false,
+            None,
+        )?;
+        Ok(nn::AdalnTable {
+            table,
+            num_rows: 1,
+            num_params,
+            dim,
+        })
+    }
+
+    /// Define a pinned shared weight group (embedders, shared modulations, final norm/proj).
+    pub fn pinned_group<M>(
+        &self,
+        name: &str,
+        build: impl FnOnce(&WeightLoader) -> Result<M>,
+    ) -> Result<PinnedModule<M>> {
+        let guard = GroupGuard::enter(&self.state, name, BlockGroupKind::PinnedShared)?;
+        let inner = build(self)?;
+        let (manifest, entries) = guard.commit()?;
+
+        #[cfg(feature = "cuda")]
+        let (cuda_region, engine_opt) = {
+            let maybe_engine = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.engine.clone()
+            };
+            if let Some(engine) = maybe_engine
+                && engine.is_cuda()
+            {
+                let reg = self.bind_cuda_group(&engine, &manifest, &entries, true)?;
+                (Some(reg), Some(engine))
+            } else {
+                (None, None)
+            }
+        };
+        #[cfg(not(feature = "cuda"))]
+        let _ = entries;
+
+        Ok(PinnedModule {
+            manifest,
+            inner,
+            #[cfg(feature = "cuda")]
+            cuda_region,
+            #[cfg(feature = "cuda")]
+            _engine: engine_opt,
+        })
+    }
+
+    /// Define a sub-block phase group (e.g. MiniMax-H3 `adaln` / `attn` / `ffn`) for extreme
+    /// 6 GiB streaming when one full transformer block exceeds the streaming window.
+    pub fn sub_phase<T>(
+        &self,
+        phase_name: &str,
+        build: impl FnOnce(&WeightLoader) -> Result<T>,
+    ) -> Result<PhasedWeight<T>> {
+        let guard = SubPhaseGuard::enter(&self.state, phase_name)?;
+        let inner = build(self)?;
+        let (logical_bytes, aligned_bytes) = guard.commit();
+        Ok(PhasedWeight {
+            phase_name: phase_name.to_owned(),
+            logical_bytes,
+            aligned_bytes,
+            inner,
+        })
+    }
+
+    /// Define a streamed sequence of transformer/UNet blocks.
+    ///
+    /// Records each block's 256B-aligned [`BlockGroupManifest`] and automatically selects
+    /// [`StreamingPolicy`] (`FullResident` vs `DoubleBuffered` vs `SingleSlot`) based on the
+    /// configured VRAM budget, pinned weight footprint, and block byte sizes. Under `--features cuda`
+    /// with a live CUDA [`Engine`], packs each block into a `varena` `Region` (or standalone
+    /// `DeviceBuf`) and prepares a deferred `varena::plan::Plan` automatically.
+    pub fn streamed_blocks<B>(
+        &self,
+        count: usize,
+        name_fn: impl Fn(usize) -> String,
+        build: impl Fn(usize, &WeightLoader) -> Result<B>,
+    ) -> Result<StreamedBlocks<B>> {
+        let seq_guard = StreamedSequenceGuard::enter(&self.state);
+        let mut blocks = Vec::with_capacity(count);
+        let mut manifests = Vec::with_capacity(count);
+        let mut all_entries = Vec::with_capacity(count);
+        for idx in 0..count {
+            let group_name = name_fn(idx);
+            let guard = GroupGuard::enter(&self.state, &group_name, BlockGroupKind::StreamedBlock)?;
+            let block = build(idx, self)?;
+            let (manifest, entries) = guard.commit()?;
+            blocks.push(block);
+            manifests.push(manifest);
+            all_entries.push(entries);
+        }
+
+        let (is_manifest_mode, vram_budget, activation_budget, pinned_bytes, engine_opt) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let pinned: u64 = st
+                .groups
+                .iter()
+                .filter(|g| g.kind == BlockGroupKind::PinnedShared)
+                .map(|g| g.aligned_bytes)
+                .sum();
+            (
+                matches!(st.mode, LoaderMode::Manifest),
+                st.vram_budget_bytes,
+                st.activation_budget_bytes,
+                pinned,
+                st.engine.clone(),
+            )
+        };
+        let block_sizes: Vec<u64> = manifests.iter().map(|m| m.aligned_bytes).collect();
+        let policy = if is_manifest_mode {
+            select_streaming_policy(vram_budget, pinned_bytes, activation_budget, &block_sizes)
+                .unwrap_or(StreamingPolicy::SingleSlot)
+        } else {
+            select_streaming_policy(vram_budget, pinned_bytes, activation_budget, &block_sizes)?
+        };
+
+        #[cfg(feature = "cuda")]
+        let cuda_streaming = if let Some(engine) = engine_opt
+            && engine.is_cuda()
+        {
+            let cuda = engine.cuda_inner()?;
+            let mut regions = Vec::with_capacity(manifests.len());
+            for (manifest, entries) in manifests.iter().zip(all_entries.iter()) {
+                let reg = self.bind_cuda_group(&engine, manifest, entries, false)?;
+                regions.push(reg);
+            }
+            let strict_single_slot = policy == StreamingPolicy::SingleSlot;
+            let plan_regions: Vec<Arc<varena::Region>> = regions
+                .iter()
+                .filter_map(|r| r.varena_region())
+                .collect();
+            let plan = if !strict_single_slot
+                && policy == StreamingPolicy::DoubleBuffered
+                && !plan_regions.is_empty()
+            {
+                let p = varena::plan::Plan::new(
+                    cuda.device(),
+                    vec![("denoise".to_owned(), plan_regions)],
+                )
+                .map_err(map_varena_err)?;
+                Some(p)
+            } else {
+                None
+            };
+            Some(CudaStreamedState {
+                plan,
+                regions,
+                upload: cuda.varena_upload(),
+                plan_activated: false,
+                strict_single_slot,
+                engine,
+            })
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cuda"))]
+        let _ = (all_entries, engine_opt);
+
+        seq_guard.commit();
+        Ok(StreamedBlocks {
+            blocks,
+            manifests,
+            policy,
+            total_runs: 0,
+            block_id_offset: 0,
+            phase_id: 0,
+            #[cfg(feature = "cuda")]
+            cuda_streaming,
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn bind_cuda_group(
+        &self,
+        engine: &Arc<Engine>,
+        manifest: &BlockGroupManifest,
+        entries: &[ActiveWeightEntry],
+        is_pinned: bool,
+    ) -> Result<Arc<BoundBlockRegion>> {
+        let cuda = engine.cuda_inner()?;
+        let (mode_snapshot, mut pinned_budget) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.mode.clone(), st.pinned_host_budget_remaining)
+        };
+        let layout = build_cuda_region_layout(manifest, entries, &mode_snapshot)?;
+
+        let region = {
+            let rt = cuda.runtime().lock().unwrap_or_else(|e| e.into_inner());
+            if let (Some(vdev), Some(upload)) = (cuda.varena_device(), cuda.varena_upload()) {
+                let set_name = if is_pinned { "pinned" } else { "denoise" };
+                match &mode_snapshot {
+                    LoaderMode::Checkpoint {
+                        spec,
+                        live_checkpoint: Some(ck),
+                        ..
+                    } => {
+                        let (reg, _disk_bytes) = BoundBlockRegion::from_checkpoint_varena(
+                            &rt,
+                            vdev,
+                            upload,
+                            ck,
+                            &spec.component,
+                            layout,
+                            set_name,
+                            &mut pinned_budget,
+                        )?;
+                        reg
+                    }
+                    LoaderMode::HostMap { tensors, seed, .. } => {
+                        BoundBlockRegion::from_host_bytes_varena(
+                            &rt,
+                            vdev,
+                            upload,
+                            layout,
+                            tensors,
+                            *seed,
+                            set_name,
+                            &mut pinned_budget,
+                        )?
+                    }
+                    LoaderMode::Synthetic { seed, .. } => BoundBlockRegion::from_synthetic_varena(
+                        &rt, vdev, upload, layout, *seed, set_name,
+                    )?,
+                    _ => BoundBlockRegion::from_synthetic_varena(
+                        &rt, vdev, upload, layout, 0, set_name,
+                    )?,
+                }
+            } else {
+                match &mode_snapshot {
+                    LoaderMode::Checkpoint {
+                        spec,
+                        live_checkpoint: Some(ck),
+                        ..
+                    } => {
+                        let (reg, _, _) = BoundBlockRegion::from_checkpoint_standalone(
+                            &rt,
+                            ck,
+                            &spec.component,
+                            layout,
+                        )?;
+                        reg
+                    }
+                    LoaderMode::HostMap { tensors, seed, .. } => {
+                        let (reg, _) = BoundBlockRegion::from_host_bytes_standalone(
+                            &rt, layout, tensors, *seed,
+                        )?;
+                        reg
+                    }
+                    LoaderMode::Synthetic { seed, .. } => {
+                        let (reg, _) =
+                            BoundBlockRegion::from_synthetic_standalone(&rt, layout, *seed)?;
+                        reg
+                    }
+                    _ => {
+                        let (reg, _) = BoundBlockRegion::from_synthetic_standalone(&rt, layout, 0)?;
+                        reg
+                    }
+                }
+            }
+        };
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pinned_host_budget_remaining = pinned_budget;
+        }
+        if is_pinned {
+            let _ = region.set_high(true);
+            let _warm = region.acquire_pin(cuda.copy_stream())?;
+            let _ = engine.sync_copy();
+        }
+        let arc_reg = Arc::new(region);
+        cuda.register_weight_region(manifest.name.clone(), Arc::clone(&arc_reg));
+        Ok(arc_reg)
+    }
+
+    /// Snapshot the complete single-source-of-truth [`WeightManifest`] collected so far.
+    pub fn finish_manifest(&self) -> WeightManifest {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        WeightManifest {
+            weights: st.weights.clone(),
+            groups: st.groups.clone(),
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn validate_checkpoint_tensor_numel(
+    key: &str,
+    ckpt_shape: &[u64],
+    expected_shape: &DimVec,
+    src_dtype: &str,
+    expected_dtype: DType,
+) -> Result<()> {
+    let expected_numel = expected_shape.numel()? as u64;
+    let ckpt_numel = ckpt_shape
+        .iter()
+        .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| {
+            Error::Weights(format!(
+                "tensor {key:?}: checkpoint shape {ckpt_shape:?} element count overflows u64"
+            ))
+        })?;
+    if ckpt_numel != expected_numel {
+        return Err(Error::Weights(format!(
+            "tensor {key:?}: checkpoint shape {ckpt_shape:?} ({ckpt_numel} elements, {src_dtype}) != expected shape {:?} ({expected_numel} elements, {expected_dtype})",
+            expected_shape.as_slice()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn build_cuda_region_layout(
+    manifest: &BlockGroupManifest,
+    entries: &[ActiveWeightEntry],
+    mode: &LoaderMode,
+) -> Result<BlockRegionLayout> {
+    let mut tensors = Vec::with_capacity(entries.len());
+    let mut cursor = 0u64;
+    let mut raw_stored_bytes = 0u64;
+    let mut logical_bytes = 0u64;
+    let mut dominant_lane = QuantLane::Bf16;
+
+    for e in entries {
+        if e.lane != QuantLane::Bf16 {
+            dominant_lane = e.lane;
+        }
+        let shape_u64 = e.shape.to_u64_vec();
+        let dtype_str = e.dtype.to_string();
+        let mut parts = Vec::new();
+        let mut t_stored = 0u64;
+
+        if let LoaderMode::Checkpoint {
+            spec,
+            live_checkpoint: Some(ck),
+            ..
+        } = mode
+            && let Some(comp) = ck.header().component(&spec.component)
+            && let Some(t_hdr) = comp.tensors.iter().find(|t| t.key == e.key)
+        {
+            match &t_hdr.body {
+                Body::Data(loc) => {
+                    let off = align_up_256(cursor);
+                    let src_dtype = t_hdr.dtype.name();
+                    validate_checkpoint_tensor_numel(
+                        &e.key,
+                        &t_hdr.shape,
+                        &e.shape,
+                        src_dtype,
+                        e.dtype,
+                    )?;
+                    let (role, stored_dtype, len) = if e.dtype == DType::Bf16
+                        && !src_dtype.eq_ignore_ascii_case("BF16")
+                    {
+                        ("convert_bf16".to_owned(), "bf16".to_owned(), e.logical_bytes)
+                    } else if e.dtype == DType::F32 && !src_dtype.eq_ignore_ascii_case("F32") {
+                        ("convert_f32".to_owned(), "f32".to_owned(), e.logical_bytes)
+                    } else {
+                        if loc.length != e.logical_bytes {
+                            return Err(Error::Weights(format!(
+                                "tensor {:?}: checkpoint plain dtype {src_dtype} byte length {} != expected {} B for {:?} ({})",
+                                e.key,
+                                loc.length,
+                                e.logical_bytes,
+                                e.shape.as_slice(),
+                                e.dtype
+                            )));
+                        }
+                        (String::new(), src_dtype.to_owned(), loc.length)
+                    };
+                    parts.push(BoundPart {
+                        role,
+                        dtype: stored_dtype,
+                        shape: shape_u64.clone(),
+                        region_offset: off,
+                        length: len,
+                        chunk: loc.chunk,
+                        chunk_offset: loc.offset,
+                    });
+                    cursor = off + len;
+                    t_stored = len;
+                }
+                Body::Encoded { parts: enc_parts, .. } => {
+                    if e.lane == QuantLane::Bf16 {
+                        validate_checkpoint_tensor_numel(
+                            &e.key,
+                            &t_hdr.shape,
+                            &e.shape,
+                            t_hdr.dtype.name(),
+                            e.dtype,
+                        )?;
+                        let off = align_up_256(cursor);
+                        let (role, stored_dtype) = if e.dtype == DType::F32 {
+                            ("convert_f32".to_owned(), "f32".to_owned())
+                        } else {
+                            ("decoded_bf16".to_owned(), "bf16".to_owned())
+                        };
+                        parts.push(BoundPart {
+                            role,
+                            dtype: stored_dtype,
+                            shape: shape_u64.clone(),
+                            region_offset: off,
+                            length: e.logical_bytes,
+                            chunk: 0,
+                            chunk_offset: 0,
+                        });
+                        cursor = off + e.logical_bytes;
+                        t_stored = e.logical_bytes;
+                    } else {
+                        for p in enc_parts {
+                            let off = align_up_256(cursor);
+                            parts.push(BoundPart {
+                                role: p.role.clone(),
+                                dtype: p.dtype.name().to_owned(),
+                                shape: p.shape.clone(),
+                                region_offset: off,
+                                length: p.length,
+                                chunk: p.chunk,
+                                chunk_offset: p.offset,
+                            });
+                            cursor = off + p.length;
+                            t_stored += p.length;
+                        }
+                    }
+                }
+            }
+        }
+
+        if parts.is_empty() {
+            match e.lane {
+                QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise if e.shape.len() == 2 => {
+                    let out_dim = e.shape[0] as u64;
+                    let in_dim = e.shape[1] as u64;
+                    let w_len = out_dim * in_dim;
+                    let w_off = align_up_256(cursor);
+                    parts.push(BoundPart {
+                        role: "weight".into(),
+                        dtype: if e.lane == QuantLane::Fp8Rowwise {
+                            "fp8_e4m3".into()
+                        } else {
+                            "i8".into()
+                        },
+                        shape: shape_u64.clone(),
+                        region_offset: w_off,
+                        length: w_len,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    });
+                    cursor = w_off + w_len;
+                    let s_len = out_dim * 4;
+                    let s_off = align_up_256(cursor);
+                    parts.push(BoundPart {
+                        role: "scale".into(),
+                        dtype: "f32".into(),
+                        shape: vec![out_dim],
+                        region_offset: s_off,
+                        length: s_len,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    });
+                    cursor = s_off + s_len;
+                    t_stored = w_len + s_len;
+                }
+                QuantLane::W4A8ConvRot if e.shape.len() == 2 => {
+                    let out_dim = e.shape[0] as u64;
+                    let in_dim = e.shape[1] as u64;
+                    if !in_dim.is_multiple_of(16) {
+                        return Err(Error::Weights(format!(
+                            "W4A8ConvRot weight {:?} requires in_dim ({in_dim}) divisible by 16 (got shape {:?})",
+                            e.key,
+                            e.shape.as_slice()
+                        )));
+                    }
+                    let w_len = out_dim * (in_dim / 2);
+                    let w_off = align_up_256(cursor);
+                    parts.push(BoundPart {
+                        role: "weight".into(),
+                        dtype: "u8".into(),
+                        shape: vec![out_dim, in_dim / 2],
+                        region_offset: w_off,
+                        length: w_len,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    });
+                    cursor = w_off + w_len;
+                    let gs_len = out_dim * (in_dim / 16);
+                    let gs_off = align_up_256(cursor);
+                    parts.push(BoundPart {
+                        role: "group_scale".into(),
+                        dtype: "fp8_e4m3".into(),
+                        shape: vec![out_dim, in_dim / 16],
+                        region_offset: gs_off,
+                        length: gs_len,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    });
+                    cursor = gs_off + gs_len;
+                    let s_len = out_dim * 4;
+                    let s_off = align_up_256(cursor);
+                    parts.push(BoundPart {
+                        role: "scale".into(),
+                        dtype: "f32".into(),
+                        shape: vec![out_dim],
+                        region_offset: s_off,
+                        length: s_len,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    });
+                    cursor = s_off + s_len;
+                    t_stored = w_len + gs_len + s_len;
+                }
+                QuantLane::Nvfp4 if e.shape.len() == 2 => {
+                    let out_dim = e.shape[0] as u64;
+                    let in_dim = e.shape[1] as u64;
+                    if !in_dim.is_multiple_of(16) {
+                        return Err(Error::Weights(format!(
+                            "Nvfp4 weight {:?} requires in_dim ({in_dim}) divisible by 16 (got shape {:?})",
+                            e.key,
+                            e.shape.as_slice()
+                        )));
+                    }
+                    let w_len = out_dim * (in_dim / 2);
+                    let w_off = align_up_256(cursor);
+                    parts.push(BoundPart {
+                        role: "weight".into(),
+                        dtype: "u8".into(),
+                        shape: vec![out_dim, in_dim / 2],
+                        region_offset: w_off,
+                        length: w_len,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    });
+                    cursor = w_off + w_len;
+                    let s_len = out_dim * (in_dim / 16);
+                    let s_off = align_up_256(cursor);
+                    parts.push(BoundPart {
+                        role: "scale".into(),
+                        dtype: "fp8_e4m3".into(),
+                        shape: vec![out_dim, in_dim / 16],
+                        region_offset: s_off,
+                        length: s_len,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    });
+                    cursor = s_off + s_len;
+                    let s2_len = 4;
+                    let s2_off = align_up_256(cursor);
+                    parts.push(BoundPart {
+                        role: "scale_2".into(),
+                        dtype: "f32".into(),
+                        shape: vec![1],
+                        region_offset: s2_off,
+                        length: s2_len,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    });
+                    cursor = s2_off + s2_len;
+                    t_stored = w_len + s_len + s2_len;
+                }
+                _ => {
+                    let off = align_up_256(cursor);
+                    parts.push(BoundPart {
+                        role: String::new(),
+                        dtype: dtype_str.clone(),
+                        shape: shape_u64.clone(),
+                        region_offset: off,
+                        length: e.logical_bytes,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    });
+                    cursor = off + e.logical_bytes;
+                    t_stored = e.logical_bytes;
+                }
+            }
+        }
+
+        raw_stored_bytes += t_stored;
+        logical_bytes += e.logical_bytes;
+        tensors.push(BoundTensor {
+            key: e.key.clone(),
+            logical_dtype: dtype_str,
+            logical_shape: shape_u64,
+            lane: e.lane,
+            stored_bytes: t_stored,
+            logical_bytes: e.logical_bytes,
+            parts,
+        });
+    }
+
+    Ok(BlockRegionLayout {
+        name: manifest.name.clone(),
+        kind: manifest.kind,
+        aligned_bytes: align_up_256(cursor),
+        raw_stored_bytes,
+        logical_bytes,
+        dominant_lane,
+        tensors,
+    })
+}
+
+/// Live CUDA `varena` streaming state owned by [`StreamedBlocks`].
+///
+/// Field declaration order guarantees exact safe Rust `Drop` teardown:
+/// `plan` -> `regions` -> `upload` -> `engine` (primary context drops LAST!).
+#[cfg(feature = "cuda")]
+struct CudaStreamedState {
+    plan: Option<Arc<varena::plan::Plan>>,
+    regions: Vec<Arc<BoundBlockRegion>>,
+    upload: Option<Arc<VarenaUploadContext>>,
+    plan_activated: bool,
+    strict_single_slot: bool,
+    engine: Arc<Engine>,
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for CudaStreamedState {
+    fn drop(&mut self) {
+        if let Some(ref plan) = self.plan {
+            let _ = plan.deactivate();
+        }
+        if let Some(ref upload) = self.upload {
+            let _ = upload.sync_copy_stream();
+        }
+        self.plan = None;
+    }
+}
+
+/// Ordered sequence of streamed model blocks with automatic [`StreamingPolicy`] selection,
+/// live `varena` `Region`/`Plan`/`Pin` lifecycle management (under `--features cuda`),
+/// cancellation polling at every block boundary, and transparent [`StepGraph`] integration.
+pub struct StreamedBlocks<B> {
+    blocks: Vec<B>,
+    manifests: Vec<BlockGroupManifest>,
+    policy: StreamingPolicy,
+    total_runs: u64,
+    block_id_offset: usize,
+    phase_id: u16,
+    #[cfg(feature = "cuda")]
+    cuda_streaming: Option<CudaStreamedState>,
+}
+
+impl<B: fmt::Debug> fmt::Debug for StreamedBlocks<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamedBlocks")
+            .field("blocks", &self.blocks)
+            .field("manifests", &self.manifests)
+            .field("policy", &self.policy)
+            .field("total_runs", &self.total_runs)
+            .field("block_id_offset", &self.block_id_offset)
+            .field("phase_id", &self.phase_id)
+            .finish()
+    }
+}
+
+impl<B> StreamedBlocks<B> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    /// Selected streaming policy (`FullResident`, `DoubleBuffered`, or `SingleSlot`).
+    #[inline]
+    pub fn policy(&self) -> StreamingPolicy {
+        self.policy
+    }
+
+    /// Per-block weight manifests in execution order.
+    #[inline]
+    pub fn block_manifests(&self) -> &[BlockGroupManifest] {
+        &self.manifests
+    }
+
+    /// Borrow block `idx`.
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<&B> {
+        self.blocks.get(idx)
+    }
+
+    /// Re-evaluate [`StreamingPolicy`] against an explicit VRAM budget (fails loudly if a single
+    /// block cannot fit in the streaming window) and synchronize live CUDA `varena` streaming state.
+    pub fn with_vram_budget(
+        mut self,
+        vram_budget_bytes: u64,
+        pinned_bytes: u64,
+        activation_bytes: u64,
+    ) -> Result<Self> {
+        let block_sizes: Vec<u64> = self.manifests.iter().map(|m| m.aligned_bytes).collect();
+        self.policy = select_streaming_policy(
+            vram_budget_bytes,
+            pinned_bytes,
+            activation_bytes,
+            &block_sizes,
+        )?;
+        #[cfg(feature = "cuda")]
+        if let Some(ref mut cs) = self.cuda_streaming {
+            let new_strict = self.policy == StreamingPolicy::SingleSlot;
+            cs.strict_single_slot = new_strict;
+            if self.policy != StreamingPolicy::DoubleBuffered {
+                if cs.plan_activated {
+                    if let Some(ref plan) = cs.plan {
+                        let _ = plan.deactivate();
+                    }
+                    if let Some(ref upload) = cs.upload {
+                        let _ = upload.sync_copy_stream();
+                    }
+                    cs.plan_activated = false;
+                }
+                if let Some(ref upload) = cs.upload {
+                    upload.set_ahead_enabled(false);
+                }
+                cs.plan = None;
+            } else if cs.plan.is_none() {
+                let cuda = cs.engine.cuda_inner()?;
+                let plan_regions: Vec<Arc<varena::Region>> = cs
+                    .regions
+                    .iter()
+                    .filter_map(|r| r.varena_region())
+                    .collect();
+                if !plan_regions.is_empty() {
+                    let p = varena::plan::Plan::new(
+                        cuda.device(),
+                        vec![("denoise".to_owned(), plan_regions)],
+                    )
+                    .map_err(map_varena_err)?;
+                    cs.plan = Some(p);
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    /// Total number of block executions completed across all steps.
+    #[inline]
+    pub fn total_runs(&self) -> u64 {
+        self.total_runs
+    }
+
+    /// Set a `StepGraph` `block_id` offset so multiple [`StreamedBlocks`] sequences (e.g.
+    /// double-stream + single-stream DiT blocks) can share one [`StepGraph`] without colliding.
+    pub fn with_block_id_offset(mut self, offset: usize) -> Self {
+        self.block_id_offset = offset;
+        self
+    }
+
+    /// Set a `StepGraph` `phase_id` so multiple [`StreamedBlocks`] sequences or stages can share
+    /// one [`StepGraph`] without colliding on `(block_id, 0)`.
+    pub fn with_phase_id(mut self, phase_id: u16) -> Self {
+        self.phase_id = phase_id;
+        self
+    }
+
+    #[inline]
+    pub fn block_id_offset(&self) -> usize {
+        self.block_id_offset
+    }
+
+    #[inline]
+    pub fn phase_id(&self) -> u16 {
+        self.phase_id
+    }
+
+    /// Execute every block in order with cancellation polling at every block boundary and
+    /// optional per-block [`StepGraph`] capture/replay (using `geometry_hash = 0`).
+    pub fn for_each(
+        &mut self,
+        ctx: &mut StepCtx,
+        graphs: Option<&mut StepGraph>,
+        f: impl FnMut(&mut StepCtx, usize, &B) -> Result<()>,
+    ) -> Result<()> {
+        self.for_each_with_geometry(ctx, 0, graphs, f)
+    }
+
+    /// Execute every block in order with an explicit `geometry_hash` for [`StepGraph`] keying.
+    ///
+    /// Under `--features cuda` with a live CUDA `Engine`:
+    /// - Acquires `varena::Pin` on `compute_stream` before each block and releases via fenced
+    ///   `release_pin_fenced` on drop.
+    /// - Keeps background `varena-ahead` / `plan.activate("denoise")` disabled while any block
+    ///   still needs CUDA Graph capture, activating lookahead strictly AFTER all blocks are
+    ///   captured (eliminating the H200 64 GB capture race permanently).
+    /// - Synchronizes compute stream between blocks in `StreamingPolicy::SingleSlot` mode so
+    ///   physical pages are immediately reclaimable on 6 GiB GPUs.
+    pub fn for_each_with_geometry(
+        &mut self,
+        ctx: &mut StepCtx,
+        geometry_hash: u64,
+        mut graphs: Option<&mut StepGraph>,
+        mut f: impl FnMut(&mut StepCtx, usize, &B) -> Result<()>,
+    ) -> Result<()> {
+        let _ = GraphState::Captured;
+        let block_id_offset = self.block_id_offset;
+        let phase_id = self.phase_id;
+        #[cfg(feature = "cuda")]
+        if let Some(ref mut cs) = self.cuda_streaming {
+            let graphs_enabled = graphs.as_ref().is_some_and(|g| g.is_enabled());
+            let all_captured_before = graphs_enabled
+                && (0..self.blocks.len()).all(|i| {
+                    let gid = block_id_offset + i;
+                    graphs.as_ref().is_some_and(|g| {
+                        g.state_of(gid, phase_id) == Some(GraphState::Captured)
+                            && g.geometry_of(gid, phase_id) == Some(geometry_hash)
+                    })
+                });
+            if !graphs_enabled && !cs.plan_activated {
+                if let Some(ref upload) = cs.upload {
+                    upload.set_async_enabled(true);
+                    upload.set_ahead_enabled(!cs.strict_single_slot);
+                }
+                if !cs.strict_single_slot
+                    && let Some(ref plan) = cs.plan
+                {
+                    plan.activate("denoise").map_err(map_varena_err)?;
+                }
+                cs.plan_activated = true;
+            } else if graphs_enabled && !all_captured_before {
+                // Keep async commit + lookahead disabled (and deactivate any previously active
+                // lookahead plan after a geometry change!) so `varena::enter_capture` NEVER races
+                // with `varena-ahead` producers!
+                if cs.plan_activated {
+                    if let Some(ref plan) = cs.plan {
+                        plan.deactivate().map_err(map_varena_err)?;
+                    }
+                    if let Some(ref upload) = cs.upload {
+                        upload.sync_copy_stream()?;
+                    }
+                    cs.plan_activated = false;
+                }
+                if let Some(ref upload) = cs.upload {
+                    upload.set_async_enabled(false);
+                    upload.set_ahead_enabled(false);
+                }
+            }
+        }
+
+        for (idx, block) in self.blocks.iter().enumerate() {
+            ctx.check_cancelled()?;
+            #[cfg(feature = "cuda")]
+            let active_pin = if let Some(ref cs) = self.cuda_streaming {
+                let cuda = cs.engine.cuda_inner()?;
+                let pin = cs.regions[idx].acquire_pin(cuda.compute_stream())?;
+                ctx.record_timeline_event("vmm_pin", Some(&self.manifests[idx].name));
+                Some(pin)
+            } else {
+                None
+            };
+
+            let run_res = if let Some(ref mut g) = graphs {
+                let key = GraphKey::new(block_id_offset + idx, phase_id, geometry_hash);
+                g.run(ctx, key, |c| f(c, idx, block)).map(|_| ())
+            } else {
+                f(ctx, idx, block)
+            };
+
+            #[cfg(feature = "cuda")]
+            {
+                if active_pin.is_some() {
+                    drop(active_pin);
+                    ctx.record_timeline_event("vmm_unpin", Some(&self.manifests[idx].name));
+                }
+                if let Some(ref cs) = self.cuda_streaming
+                    && cs.strict_single_slot
+                {
+                    cs.engine.sync_compute()?;
+                }
+            }
+
+            run_res?;
+            ctx.record_block_executed();
+            self.total_runs += 1;
+        }
+
+        // Deferred `plan.activate("denoise")` immediately AFTER all blocks finish capturing
+        // for the active `geometry_hash`!
+        #[cfg(feature = "cuda")]
+        if let Some(ref mut cs) = self.cuda_streaming
+            && !cs.plan_activated
+            && let Some(ref g) = graphs
+            && g.is_enabled()
+        {
+            let all_captured = (0..self.blocks.len()).all(|i| {
+                let gid = block_id_offset + i;
+                g.state_of(gid, phase_id) == Some(GraphState::Captured)
+                    && g.geometry_of(gid, phase_id) == Some(geometry_hash)
+            });
+            if all_captured {
+                if let Some(ref upload) = cs.upload {
+                    upload.set_async_enabled(true);
+                    upload.set_ahead_enabled(!cs.strict_single_slot);
+                }
+                if !cs.strict_single_slot
+                    && let Some(ref plan) = cs.plan
+                {
+                    plan.activate("denoise").map_err(map_varena_err)?;
+                }
+                cs.plan_activated = true;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v1::graph::geometry_hash;
+
+    struct DummyBlock {
+        q: LinearWeights,
+        norm: RmsNormWeights,
+        ff_phase: PhasedWeight<LinearWeights>,
+    }
+
+    #[test]
+    fn manifest_dry_run_single_source_of_truth() {
+        let w = WeightLoader::manifest();
+
+        let pinned = w
+            .pinned_group("pinned_shared", |g| {
+                let emb = g.linear_no_quant("x_embedder", 64, 128)?;
+                let opt = g.optional_linear("guidance_embedder", 128, 128)?;
+                let conv = g.conv2d("stem_conv", Conv2dConfig::new(4, 16, (3, 3)))?;
+                let conv3d = g.conv3d(
+                    "video_stem",
+                    Conv3dConfig::causal(16, 32, (3, 3, 3), 2, 1, 1),
+                )?;
+                let gn = g.group_norm("final_gn", 4, 16, 1e-6)?;
+                let ln = g.layer_norm("final_ln", 128, 1e-6, true)?;
+                let extra = g.tensor("pos_embed", [1, 16, 128])?;
+                Ok((emb, opt, conv, conv3d, gn, ln, extra))
+            })
+            .unwrap();
+        assert!(pinned.1.is_some());
+        assert_eq!(pinned.3.weight.shape.as_slice(), &[32, 16, 3, 3, 3]);
+
+        let blocks = w
+            .streamed_blocks(
+                3,
+                |i| format!("block_{i}"),
+                |i, loader| {
+                    let b = loader.pp(format!("transformer_blocks.{i}"));
+                    let q = b.pp("attn").linear("to_q", 128, 128)?;
+                    let norm = b.pp("attn").rms_norm("norm_q", 128, 1e-6)?;
+                    let ff_phase =
+                        b.sub_phase("ffn", |p| p.pp("ff").linear_bias("out", 256, 128))?;
+                    Ok(DummyBlock { q, norm, ff_phase })
+                },
+            )
+            .unwrap();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(
+            blocks.get(0).unwrap().q.weight.key,
+            "transformer_blocks.0.attn.to_q.weight"
+        );
+        assert_eq!(
+            blocks.get(0).unwrap().norm.weight.as_ref().unwrap().key,
+            "transformer_blocks.0.attn.norm_q.weight"
+        );
+        assert_eq!(blocks.get(0).unwrap().ff_phase.phase_name, "ffn");
+
+        let manifest = w.finish_manifest();
+        // 1 pinned + 3 streamed blocks = 4 groups
+        assert_eq!(manifest.groups.len(), 4);
+        assert_eq!(manifest.groups[0].kind, BlockGroupKind::PinnedShared);
+        assert_eq!(manifest.groups[1].kind, BlockGroupKind::StreamedBlock);
+        assert_eq!(manifest.groups[1].sub_phases, vec!["ffn".to_owned()]);
+
+        // Verify optional flag and LoRA target propagation
+        let opt_w = manifest
+            .weights
+            .iter()
+            .find(|x| x.key == "guidance_embedder.weight")
+            .unwrap();
+        assert!(opt_w.optional);
+        let q_w = manifest
+            .weights
+            .iter()
+            .find(|x| x.key == "transformer_blocks.2.attn.to_q.weight")
+            .unwrap();
+        assert!(q_w.quantizable);
+        assert_eq!(
+            q_w.lora_target.as_deref(),
+            Some("transformer_blocks.2.attn.to_q")
+        );
+
+        // Interop with legacy DitArchitecture ExpectedTensor / BlockGroupSpec
+        let legacy_tensors = manifest.to_expected_tensors();
+        let legacy_groups = manifest.to_block_group_specs();
+        assert_eq!(legacy_tensors.len(), manifest.weights.len());
+        assert_eq!(legacy_groups.len(), 4);
+    }
+
+    #[test]
+    fn streamed_blocks_auto_selects_full_resident_double_buffered_and_single_slot() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+
+        // 8 blocks of 400 MiB each (3.2 GiB total)
+        let blocks_400m = vec![400 * MIB; 8];
+
+        // 24 GiB GPU -> FullResident
+        assert_eq!(
+            select_streaming_policy(24 * GIB, 512 * MIB, GIB, &blocks_400m).unwrap(),
+            StreamingPolicy::FullResident
+        );
+
+        // 4 GiB GPU (pinned 512 MiB + act 512 MiB -> 3 GiB stream window < 3.2 GiB total,
+        // but pair 800 MiB <= 3 GiB and max_block 400 MiB <= 512 MiB) -> DoubleBuffered
+        assert_eq!(
+            select_streaming_policy(4 * GIB, 512 * MIB, 512 * MIB, &blocks_400m).unwrap(),
+            StreamingPolicy::DoubleBuffered
+        );
+
+        // 6 GiB GPU with FLUX.2 klein-9b 910 MiB blocks -> SingleSlot (strict <=6.25 GiB guard)
+        let blocks_910m = vec![910 * MIB; 8];
+        assert_eq!(
+            select_streaming_policy(6 * GIB, 512 * MIB, GIB, &blocks_910m).unwrap(),
+            StreamingPolicy::SingleSlot
+        );
+
+        // Tight 2.5 GiB GPU with 1.2 GiB blocks (pair 2.4 GiB > 1.5 GiB window, single fits) -> SingleSlot
+        let blocks_1200m = vec![1200 * MIB; 4];
+        assert_eq!(
+            select_streaming_policy(2560 * MIB, 512 * MIB, 512 * MIB, &blocks_1200m).unwrap(),
+            StreamingPolicy::SingleSlot
+        );
+
+        // Block larger than stream window -> loud Schedule error!
+        assert!(select_streaming_policy(2 * GIB, 512 * MIB, 512 * MIB, &blocks_1200m).is_err());
+    }
+
+    #[test]
+    fn streamed_blocks_for_each_integrates_step_graph_and_cancellation() {
+        let w = WeightLoader::synthetic(QuantLane::Bf16, 42);
+        let mut blocks = w
+            .streamed_blocks(
+                3,
+                |i| format!("block_{i}"),
+                |i, loader| loader.pp(format!("blocks.{i}")).linear("proj", 32, 32),
+            )
+            .unwrap();
+
+        let mut ctx = StepCtx::new(64 * 1024);
+        let mut graph = StepGraph::new(true);
+        let gh = geometry_hash(&[1, 16, 32]);
+
+        let mut calls = 0usize;
+        for _step in 0..3 {
+            ctx.begin_step();
+            blocks
+                .for_each_with_geometry(&mut ctx, gh, Some(&mut graph), |c, _idx, _b| {
+                    calls += 1;
+                    c.scope(|s| {
+                        let _t = s.alloc([16, 32], DType::Bf16)?;
+                        Ok(())
+                    })
+                })
+                .unwrap();
+        }
+        // 3 blocks * (step0 warmup + step1 capture) = 6 calls; step2 replayed all 3!
+        assert_eq!(calls, 6);
+        assert_eq!(graph.stats().warmups, 3);
+        assert_eq!(graph.stats().captures, 3);
+        assert_eq!(graph.stats().replays, 3);
+        assert_eq!(blocks.total_runs(), 9);
+
+        // Cancellation stops execution before the next block!
+        ctx.cancel_token()
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        ctx.begin_step();
+        let err = blocks.for_each(&mut ctx, None, |_, _, _| Ok(()));
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn checkpoint_mode_validates_required_and_skips_missing_optional() {
+        let ck = CheckpointSpec::from_keys("transformer", vec!["x_embedder.weight".into()])
+            .with_lane("proj.weight", QuantLane::Int8ConvRot);
+        let w_sm89 = WeightLoader::from_checkpoint(ck.clone(), QuantPolicy::auto())
+            .with_target_arch(SmArch::Sm89);
+        assert!(w_sm89.linear_no_quant("x_embedder", 16, 32).is_ok());
+        assert!(
+            w_sm89
+                .optional_linear("guidance_embedder", 32, 32)
+                .unwrap()
+                .is_none()
+        );
+        assert!(w_sm89.linear("missing_required", 16, 32).is_err());
+        assert_eq!(
+            w_sm89.linear("proj", 16, 32).unwrap().weight.lane,
+            QuantLane::Int8ConvRot
+        );
+
+        // Target arch Sm90 resolves Int8ConvRot -> Bf16 under QuantPolicy::auto()
+        let w_sm90 =
+            WeightLoader::from_checkpoint(ck, QuantPolicy::auto()).with_target_arch(SmArch::Sm90);
+        assert_eq!(
+            w_sm90.linear("proj", 16, 32).unwrap().weight.lane,
+            QuantLane::Bf16
+        );
+    }
+
+    #[test]
+    fn raii_rollback_on_error_and_panic_plus_strict_budget_and_conv2d_validation() {
+        let w = WeightLoader::manifest();
+
+        // conv2d rejects out_channels not divisible by groups
+        assert!(
+            w.conv2d("bad_conv", Conv2dConfig::new(4, 5, (3, 3)).with_groups(2))
+                .is_err()
+        );
+
+        // Failing pinned_group rolls back partial weights and leaves loader usable
+        let err: Result<PinnedModule<()>> = w.pinned_group("bad_pinned", |g| {
+            let _ = g.linear("partial_a", 16, 16)?;
+            Err(Error::Config("abort pinned".into()))
+        });
+        assert!(err.is_err());
+        assert!(w.finish_manifest().weights.is_empty());
+        assert!(w.finish_manifest().groups.is_empty());
+
+        // Panicking pinned_group & sub_phase unwind cleanly without poisoning active_group
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<PinnedModule<()>> = w.pinned_group("panic_pinned", |g| {
+                let _: Result<PhasedWeight<()>> = g.sub_phase("panic_phase", |p| {
+                    let _ = p.linear("partial_b", 16, 16)?;
+                    panic!("simulated panic in sub_phase");
+                });
+                Ok(())
+            });
+        }));
+        assert!(panicked.is_err());
+        assert!(w.finish_manifest().weights.is_empty());
+        assert!(w.finish_manifest().groups.is_empty());
+
+        // Subsequent group succeeds cleanly!
+        w.pinned_group("good_pinned", |g| {
+            let _ = g.linear("ok", 16, 16)?;
+            // Failing sub_phase inside an otherwise good group rolls back only the failed sub_phase!
+            let sub_err: Result<PhasedWeight<()>> = g.sub_phase("bad_sub", |p| {
+                let _ = p.linear("discarded", 16, 16)?;
+                Err(Error::Config("abort sub_phase".into()))
+            });
+            assert!(sub_err.is_err());
+            Ok(())
+        })
+        .unwrap();
+        let m = w.finish_manifest();
+        assert_eq!(m.groups.len(), 1);
+        assert_eq!(m.weights.len(), 1);
+        assert_eq!(m.weights[0].key, "ok.weight");
+        assert!(m.groups[0].sub_phases.is_empty());
+
+        // Synthetic mode propagates select_streaming_policy errors loudly (does not swallow into SingleSlot)
+        let tiny_vram = WeightLoader::synthetic(QuantLane::Bf16, 1).with_vram_budget(1024, 512);
+        let too_large = tiny_vram.streamed_blocks(
+            2,
+            |i| format!("b{i}"),
+            |i, l| l.pp(format!("b.{i}")).linear("big", 512, 512),
+        );
+        assert!(too_large.is_err());
+        assert!(tiny_vram.finish_manifest().groups.is_empty());
+
+        // Adjacent pair u64 overflow in select_streaming_policy must not wrap/misclassify
+        let huge = u64::MAX / 2 + 1024;
+        assert_eq!(
+            select_streaming_policy(u64::MAX, 0, 0, &[huge, huge]).unwrap(),
+            StreamingPolicy::SingleSlot
+        );
+    }
+
+    #[test]
+    fn checkpoint_spec_supports_plain_i64_and_ignores_unrequested_unsupported_metadata() {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Metadata, ObjectRef, Tensor as TfsTensor};
+
+        let tensors = vec![
+            TfsTensor {
+                key: "proj.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![8, 8],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: 128,
+                }),
+            },
+            TfsTensor {
+                key: "bn.num_batches_tracked".into(),
+                dtype: Dtype::I64,
+                shape: vec![],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 4096,
+                    length: 8,
+                }),
+            },
+            TfsTensor {
+                key: "layers.0.blocks.0.attn.attns.0.relative_position_index".into(),
+                dtype: Dtype::I64,
+                shape: vec![4, 4],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 8192,
+                    length: 16 * 8,
+                }),
+            },
+            TfsTensor {
+                key: "extra.unused_f64_meta".into(),
+                dtype: Dtype::F64,
+                shape: vec![2],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 12288,
+                    length: 16,
+                }),
+            },
+        ];
+        let header = Header::new(
+            vec![ObjectRef {
+                sha256: "b".repeat(64),
+                length: 16384,
+            }],
+            None,
+            vec![Component {
+                name: "vae".into(),
+                class: ClassRef::new("diffusers", "0.36.0", "AutoencoderKLFlux2"),
+                config: Config::new(),
+                tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+
+        let spec = CheckpointSpec::from_header(&header, "vae").expect("from_header with I64 and extra F64");
+        assert!(spec.contains_key("proj.weight"));
+        assert!(spec.contains_key("bn.num_batches_tracked"));
+        assert!(spec.contains_key("layers.0.blocks.0.attn.attns.0.relative_position_index"));
+        assert!(!spec.contains_key("extra.unused_f64_meta"));
+        assert!(spec.unsupported_keys.contains_key("extra.unused_f64_meta"));
+
+        // Loading requested BF16 + scalar I64 + 2D I64 tensors succeeds cleanly without touching unused F64 extra.
+        let wl = WeightLoader::from_checkpoint(spec, QuantPolicy::auto());
+        wl.pinned_group("shared", |g| {
+            let _ = g.linear_no_quant("proj", 8, 8)?;
+            let bn = g.tensor_dtype("bn.num_batches_tracked", [], DType::I64)?;
+            assert_eq!(bn.dtype, DType::I64);
+            assert!(bn.shape.is_empty());
+            let rpi = g.tensor_dtype(
+                "layers.0.blocks.0.attn.attns.0.relative_position_index",
+                [4, 4],
+                DType::I64,
+            )?;
+            assert_eq!(rpi.dtype, DType::I64);
+            assert_eq!(rpi.shape.as_slice(), &[4, 4]);
+            Ok(())
+        })
+        .expect("requested I64 tensors must load cleanly");
+
+        // Explicitly requesting the unsupported F64 key must still fail loudly.
+        let err = wl.tensor_dtype("extra.unused_f64_meta", [2], DType::F32).unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported plain dtype F64"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_checkpoint_tensor_numel_catches_shape_mismatch_with_clear_error() {
+        let expected_2048 = DimVec::from_slice(&[2048, 24]).unwrap();
+        let expected_1024 = DimVec::from_slice(&[1024, 24]).unwrap();
+
+        // Exact element count match succeeds (both for same-dtype and convert_bf16/convert_f32).
+        validate_checkpoint_tensor_numel(
+            "decoder.proj_in.weight",
+            &[2048, 24],
+            &expected_2048,
+            "F32",
+            DType::Bf16,
+        )
+        .expect("matching element count must succeed");
+
+        // Mismatched [2048, 24] vs [1024, 24] fails loudly with both shapes and element counts.
+        let err = validate_checkpoint_tensor_numel(
+            "decoder.proj_in.weight",
+            &[2048, 24],
+            &expected_1024,
+            "F32",
+            DType::Bf16,
+        )
+        .expect_err("mismatched element count must fail loudly");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("decoder.proj_in.weight")
+                && msg.contains("49152")
+                && msg.contains("24576")
+                && msg.contains("[2048, 24]")
+                && msg.contains("[1024, 24]"),
+            "unexpected error: {msg}"
+        );
+
+        // Overflowing checkpoint shape fails loudly.
+        let ovf = validate_checkpoint_tensor_numel(
+            "bad.overflow",
+            &[u64::MAX, 2],
+            &expected_1024,
+            "F32",
+            DType::F32,
+        )
+        .expect_err("overflowing shape must fail");
+        assert!(ovf.to_string().contains("overflow"));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn build_cuda_region_layout_rejects_shape_mismatch_on_convert_bf16_and_convert_f32() {
+        use std::collections::BTreeMap;
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata,
+            Tensor as TfsTensor,
+        };
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let raw_f32 = vec![0u8; 2048 * 24 * 4];
+        let raw_bf16 = vec![0u8; 2048 * 24 * 2];
+        let mut chunk = Vec::with_capacity(raw_f32.len() + raw_bf16.len() + 4096);
+        chunk.extend_from_slice(&raw_f32);
+        let pad = (4096 - (chunk.len() % 4096)) % 4096;
+        chunk.resize(chunk.len() + pad, 0);
+        let bf16_off = chunk.len() as u64;
+        chunk.extend_from_slice(&raw_bf16);
+        let chunk_ref = store.put_bytes(&chunk).unwrap();
+
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "vae".into(),
+                class: ClassRef::new("diffusers", "0.36.0", "AutoencoderKLMiniMaxH3Image"),
+                config: Config::new(),
+                tensors: vec![
+                    TfsTensor {
+                        key: "decoder.proj_in.weight".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![2048, 24],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: 0,
+                            length: raw_f32.len() as u64,
+                        }),
+                    },
+                    TfsTensor {
+                        key: "decoder.norm_out.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![2048, 24],
+                        body: Body::Data(Location {
+                            chunk: 0,
+                            offset: bf16_off,
+                            length: raw_bf16.len() as u64,
+                        }),
+                    },
+                ],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let ck = Arc::new(
+            store
+                .checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap())
+                .unwrap(),
+        );
+        let spec = Arc::new(CheckpointSpec::from_header(ck.header(), "vae").unwrap());
+        let mode = LoaderMode::Checkpoint {
+            spec,
+            policy: QuantPolicy::auto(),
+            live_checkpoint: Some(ck),
+        };
+        let manifest = BlockGroupManifest {
+            name: "vae_decoder_pinned".into(),
+            kind: BlockGroupKind::PinnedShared,
+            logical_bytes: 0,
+            aligned_bytes: 0,
+            weights: Vec::new(),
+            sub_phases: Vec::new(),
+        };
+
+        let bad_bf16_entry = ActiveWeightEntry {
+            key: "decoder.proj_in.weight".into(),
+            shape: DimVec::from_slice(&[1024, 24]).unwrap(),
+            dtype: DType::Bf16,
+            lane: QuantLane::Bf16,
+            logical_bytes: 1024 * 24 * 2,
+        };
+        let err = build_cuda_region_layout(&manifest, &[bad_bf16_entry], &mode)
+            .expect_err("convert_bf16 shape mismatch must fail loudly at layout time");
+        assert!(
+            err.to_string().contains("2048") && err.to_string().contains("1024"),
+            "unexpected error: {err}"
+        );
+
+        let bad_f32_entry = ActiveWeightEntry {
+            key: "decoder.norm_out.weight".into(),
+            shape: DimVec::from_slice(&[1024, 24]).unwrap(),
+            dtype: DType::F32,
+            lane: QuantLane::Bf16,
+            logical_bytes: 1024 * 24 * 4,
+        };
+        let err = build_cuda_region_layout(&manifest, &[bad_f32_entry], &mode)
+            .expect_err("convert_f32 shape mismatch must fail loudly at layout time");
+        assert!(
+            err.to_string().contains("2048") && err.to_string().contains("1024"),
+            "unexpected error: {err}"
+        );
+    }
+}

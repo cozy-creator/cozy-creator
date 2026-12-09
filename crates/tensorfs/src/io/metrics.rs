@@ -8,40 +8,18 @@ use std::os::unix::fs::MetadataExt;
 
 use super::probe;
 
-#[cfg(feature = "cuda")]
-mod gpu;
-#[cfg(feature = "cuda")]
-pub(crate) use gpu::h2d;
-#[cfg(feature = "cuda")]
-pub(crate) use gpu::pci_address;
-#[cfg(feature = "cuda")]
-use gpu::h2d_key;
-
 /// A run of reads from `files`, held to its volume's kept ceiling. Only a run the page cache had
-/// no part in measures the volume: one of a probe's size seeds the ceiling, any that beats it
-/// raises it.
+/// no part in measures the volume, and only to raise the ceiling a probe kept: a run's time holds
+/// what it waited for (another run's staging, its copies, a cancel), so its rate never seeds one.
 pub(crate) fn disk_run(files: &[&File], ns: u64, direct: u64, cached: u64) {
     let Some(volume) = files.first().and_then(|f| f.metadata().ok()).map(|m| volume(m.dev())) else {
         return;
     };
     let rate = direct as f64 / ns.max(1) as f64;
     let kept = probe::disk_known(volume).map(|(gbps, _)| gbps);
-    let measures = cached == 0 && (direct >= probe::KEEP || kept.is_some_and(|k| rate > k));
+    let measures = cached == 0 && kept.is_some_and(|k| rate > k);
     if measures {
         probe::disk_keep(volume, (rate, true));
-    }
-}
-
-/// A run of `bytes` copied to GPU `gpu` in `ns`: one faster than its kept H2D ceiling (none
-/// until `io::ceiling` measures it) raises it.
-#[cfg(feature = "cuda")]
-pub(crate) fn h2d_run(gpu: i32, bytes: u64, ns: u64) {
-    let key = h2d_key(gpu);
-    if let Some(kept) = key.as_deref().and_then(probe::known) {
-        let rate = bytes as f64 / ns.max(1) as f64;
-        if rate > kept[0] {
-            probe::keep(key.as_deref().unwrap(), &[rate, kept.get(1).copied().unwrap_or(1.0)]);
-        }
     }
 }
 

@@ -34,7 +34,7 @@ settled() {
 update_waiting() {
   (cozy --json machine update local --gpu-memory-limit off -y > "$OUT/$1.update.json" 2>&1; echo $? > "$OUT/$1.update.code") &
   updating=$!
-  # The machine names no project's run (TensorD says only "protected project execution"): a project run is other work.
+  # The machine names no project's run (Engine says only "protected project execution"): a project run is other work.
   local said="waiting for other work to end"
   for _ in $(seq 60); do
     cozy --json machine show local > "$OUT/$1.machine.json" 2> /dev/null || true
@@ -107,29 +107,9 @@ if launch halted silent seconds:=600; then
   echo "halted: the update said $(jq -c .status.update "$OUT/halted.machine.json") until run $n was canceled, then activated"
 fi
 
-step "a machine from before the one store moves its held outputs into the TensorFS store at its next start (cl-843)"
-# What such a machine kept beside its journal: an output a hold keeps, an object nothing holds, an upload under way.
-local E=$HOME/.cozy/machine/var/lib/cozy/tensord store=${TENSORFS_HOME:-$HOME/.cache/tensorfs} kept loose old
-old=$E/execution/objects
-printf 'a held output %s' "$RANDOM" > "$OUT/upgrade.kept"
-printf 'nothing holds this %s' "$RANDOM" > "$OUT/upgrade.loose"
-kept=$(sha256sum "$OUT/upgrade.kept" | cut -c1-64) loose=$(sha256sum "$OUT/upgrade.loose" | cut -c1-64)
-mkdir -p "$old/holds" "$old/${kept:0:2}" "$old/${loose:0:2}" "$E/writes/e2e"
-cp "$OUT/upgrade.kept" "$old/${kept:0:2}/$kept"
-cp "$OUT/upgrade.loose" "$old/${loose:0:2}/$loose"
-echo part > "$E/writes/e2e/$loose.part"
-jq -n --arg s "$kept" --argjson n "$(wc -c < "$OUT/upgrade.kept")" '{owner: "e2e-upgrade", roots: [{sha256: $s, length: $n}]}' > "$old/holds/tree-e2e.json"
-cozy --json machine update local --gpu-memory-limit off -y > "$OUT/upgrade.update.json" 2>&1 || check "upgrade: the restart failed: $(tail -c 300 "$OUT/upgrade.update.json")"
-machine_ready
-cmp -s "$OUT/upgrade.kept" "$store/blobs/${kept:0:2}/${kept:2:2}/$kept" || check "upgrade: the held output is not in the store: $(ls "$old" 2>&1 | head -5)"
-grep -qx "$kept" "$store/uses/$(printf e2e-upgrade | sha256sum | cut -c1-64)" || check "upgrade: no use keeps the held output"
-[ ! -e "$store/blobs/${loose:0:2}/${loose:2:2}/$loose" ] || check "upgrade: an object nothing held was moved"
-{ [ ! -e "$old" ] && [ ! -e "$E/writes" ]; } || check "upgrade: the old folders remain: $(ls -d "$old" "$E/writes" 2> /dev/null | tr '\n' ' ')"
-[ "$(ls -ld "$store" | cut -c1-10)" = drwx------ ] || check "upgrade: the store is not its owner's alone: $(ls -ld "$store")"
-# A second start finds nothing to move, and what it moved is still there.
-cozy --json machine update local --gpu-memory-limit off -y > "$OUT/upgrade.again.json" 2>&1 || check "upgrade: the second restart failed: $(tail -c 300 "$OUT/upgrade.again.json")"
-machine_ready
-cmp -s "$OUT/upgrade.kept" "$store/blobs/${kept:0:2}/${kept:2:2}/$kept" || check "upgrade: the held output did not outlive the next start"
+step "this machine's TensorFS store is its owner's alone"
+local store=${TENSORFS_HOME:-$HOME/.cache/tensorfs}
+[ "$(ls -ld "$store" | cut -c1-10)" = drwx------ ] || check "store: not its owner's alone: $(ls -ld "$store")"
 }
 
 # kept_install: the id of kept-gate's install once its build holds it (`installing local/kept-gate`), said each doubling wait
@@ -326,9 +306,9 @@ sudo tc qdisc del dev lo root || check "queued: the store's link wasn't restored
 
 # service_killed (cl-1268, the release coordinator 11-18: "the user-facing message on that path becomes one plain line in the product's
 # voice saying what happened and what to do"): a run whose machine's own service died under it, as a host's memory limit killed an
-# executor and TensorD's service on a runner (e2e 44302237049) and on W-S12's requeued run (pod-session 44338350009). local's service is
+# executor and Engine's service on a runner (e2e 44302237049) and on W-S12's requeued run (pod-session 44338350009). local's service is
 # stopped, the run's executor killed, then the service killed; its parent starts it again, and the new one finds the run's executor
-# ended. The run fails `machine_stopped` in one plain line naming local, with no custody words; those are in TensorD's log.
+# ended. The run fails `machine_stopped` in one plain line naming local, with no custody words; those are in Engine's log.
 service_killed() {
 step "a run whose machine's service died under it says so in one line (cl-1268)"
 [ "${RUNNER_OS:-Linux}" = Linux ] || { echo "service killed: Linux runners only"; return; }
@@ -336,7 +316,7 @@ local service parent executors pid said log=$HOME/.cozy/machine/var/lib/cozy/mac
 machine_ready
 launch killed silent seconds:=600 || return
 parent=$(machine_pid)
-service=$(ps -o pid=,stat=,comm= --ppid "$parent" | awk '$3 == "tensord" && $2 !~ /^Z/ { print $1 }' | tail -1)
+service=$(ps -o pid=,stat=,comm= --ppid "$parent" | awk '$3 == "engine" && $2 !~ /^Z/ { print $1 }' | tail -1)
 [ -n "$service" ] || { check "service killed: local's machine (pid $parent) has no live service"; settled killed 5; return; }
 kill -STOP "$service"
 executors=$(pgrep -f 'cozy_runtime[.]internal[.](executor|trampoline)' || true)
@@ -351,7 +331,7 @@ J '.status == "failed" and .reason.code == "machine_stopped"' "$OUT/killed.show.
   || check "service killed: run $n is $(jq -c '[.status, .reason.code]' "$OUT/killed.show.json"), not failed machine_stopped"
 [ "$said" = "local's worker stopped while this run was going, so the run did not finish. Nothing was saved from it; run it again." ] \
   || check "service killed: run $n doesn't say what happened in one plain line: $said"
-! grep -qiE 'custody|birth' <<< "$said" || check "service killed: run $n's message has TensorD's custody words: $said"
-cat "$log"/tensord.*.log 2> /dev/null | grep -q "owner lost before durable result custody" \
-  || check "service killed: TensorD's log doesn't keep how it knew run $n's executor had ended"
+! grep -qiE 'custody|birth' <<< "$said" || check "service killed: run $n's message has Engine's custody words: $said"
+cat "$log"/engine.*.log 2> /dev/null | grep -q "owner lost before durable result custody" \
+  || check "service killed: Engine's log doesn't keep how it knew run $n's executor had ended"
 }

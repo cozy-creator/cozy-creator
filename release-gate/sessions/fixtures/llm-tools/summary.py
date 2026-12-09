@@ -1,7 +1,7 @@
 """xs-204's and se-145's CLI cells (llm-tools.sh), each from its record (`cozy --json --full run watch <n> --once`, <dir>/<cell>.json):
 where it ran, its model and lane, total, start (its start to its first token: load, reading and prefill), answering (the stage) and
 tokens a second (steady decode), step 1 and steady (each step track of its run and calls: the decode's tokens where it reports them),
-peak VRAM (TensorD's NVML reads), kernels, and its answer whole. Then whether each answer describes what it was shown, or isn't refused.
+peak VRAM (Engine's NVML reads), kernels, and its answer whole. Then whether each answer describes what it was shown, or isn't refused.
 
   python3 summary.py <dir> <cell>[=<pattern>|!<pattern>] ...    (case-insensitive: =, its answer must match; !, must not)
 """

@@ -3,7 +3,7 @@
 # leaves nothing on this computer outside its folder (Paul 11-15: "once it's encrypted (locked) there is no traces of it on the
 # computer elsewhere, in any way"). Linux, its own shard (`projectvault-ended-logs`: the vault driver is installed for it).
 #   A stand-in machine (another user's cozy on this runner: the isolated Hub's docker rentals never serve here) runs an encrypted
-#   project's script, which fails naming a random marker: the machine's live TensorD log shows it. Ended, `cozy machine logs`
+#   project's script, which fails naming a random marker: the machine's live Engine log shows it. Ended, `cozy machine logs`
 #   still answers the machine's own lines Calcifer kept from its Status (none of them the marker), its tensorfs log names the
 #   next command, and once the project is locked no file outside it holds the marker.
 ended_logs() (
@@ -53,7 +53,7 @@ printf '{"text": "%s"}\n' "$marker" > "$view/input.json"
 in_project "$P" --json run "$view/fail.py/fail" --input "$view/input.json" --on "$name" 2>&1 | sed "s/$marker/<marker>/g" > "$OUT/ended-run.ndjson" || true
 grep -q '"status":"failed"\|"status": "failed"' "$OUT/ended-run.ndjson" || check "ended logs: the fixture's run on $name didn't fail: $(tail -c 400 "$OUT/ended-run.ndjson")"
 hits=$(cozy machine logs "$name" -n 0 2>&1 | grep -c "$marker" || true)
-[ "${hits:-0}" -gt 0 ] || check "ended logs: $name's live TensorD log doesn't show the run's failure (the cell proves nothing then)"
+[ "${hits:-0}" -gt 0 ] || check "ended logs: $name's live Engine log doesn't show the run's failure (the cell proves nothing then)"
 cozy machine logs "$name" -n 0 2>&1 | sed "s/$marker/<marker>/g" > "$OUT/ended-live.txt" || true
 
 step "ended: cozy machine logs answers the machine's own lines Calcifer kept"
@@ -71,7 +71,7 @@ echo "ended logs: $(wc -l < "$OUT/ended-kept.ndjson") kept line(s) of $name, $(w
 code=0
 cozy --json machine logs "$name" tensorfs > "$OUT/ended-tensorfs.json" 2>&1 || code=$?
 [ "$code" != 0 ] && J --arg n "$name" '.error.code == "machine_log_not_kept" and (.error.next | index("cozy machine logs " + $n))' "$OUT/ended-tensorfs.json" \
-  || check "ended logs: machine logs $name tensorfs, ended: exit $code, not a refusal naming its TensorD log: $(head -c 300 "$OUT/ended-tensorfs.json")"
+  || check "ended logs: machine logs $name tensorfs, ended: exit $code, not a refusal naming its engine log: $(head -c 300 "$OUT/ended-tensorfs.json")"
 
 step "locked: the project's run is in no file outside it"
 in_project "$P" --json vault lock > "$OUT/ended-lock.json" 2>&1 || check "ended logs: lock: $(head -c 300 "$OUT/ended-lock.json")"

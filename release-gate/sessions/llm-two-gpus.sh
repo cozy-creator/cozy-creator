@@ -1,9 +1,9 @@
 # llm-two-gpus (cl-1119): two LLMs on one 2-GPU rental each get a GPU of their own, and write long answers at once to the end.
 # Paul 11-17, on pod-session 43985932697 (2× RTX A6000), where Qwen3.6-35B-A3B went beside Qwen3.5-9B on GPU 0, to 48.2 of 48 GB,
 # while GPU 1 held 1 MiB, and then built a second executor on GPU 1 that ran out of memory alone: "this sounds like a scheduling
-# problem in TensorD, please investigate".
+# problem in Engine, please investigate".
 # A dev home on this runner's cozy, its packages from the packages_refs checkout `tree`: the rental moves to the RC's builds, then
-# to this session's cozy as its TensorD and the Runtime `runtime` names, held there for the session.
+# to this session's cozy as its engine and the Runtime `runtime` names, held there for the session.
 #   placed  qwen3's `write` on Qwen3.5-9B and on Qwen3.6-35B-A3B (se-145 folded the qwen3.5 and qwen3.6 packages into qwen3), a
 #           short question each (cold: install, download): each on a GPU of its own (its run's GPU uuid against nvidia-smi).
 #   writes  both write a long story at once (max_tokens 6000): both complete, each on its executor from `placed` (no second
@@ -58,14 +58,14 @@ for _ in $(seq 180); do
   sleep 5
 done
 [ "$(jq -r '.rc.state // empty' "$OUT/show-rc.json")" = current ] || fail "$NAME isn't on the RC's builds in 15 min: $(jq -c .rc "$OUT/show-rc.json")"
-step update machine update "$NAME" --tensord "$(command -v cozy)" --runtime "$WHEEL" -y || fail "update: $(tail -c 300 "$OUT/update.txt")"
+step update machine update "$NAME" --engine "$(command -v cozy)" --runtime "$WHEEL" -y || fail "update: $(tail -c 300 "$OUT/update.txt")"
 for _ in $(seq 120); do
   cozy machine show "$NAME" --json > "$OUT/show-held.json" 2> /dev/null
   [ "$(jq -r '.state // empty' "$OUT/show-held.json")" = ready ] && break
   sleep 5
 done
 on=$(jq -r '.status.version // empty' "$OUT/show-held.json") runtime=$(jq -r '.status.runtime // empty' "$OUT/show-held.json")
-[ "$on" = "$V" ] || fail "$NAME runs TensorD $on, not this session's $V"
+[ "$on" = "$V" ] || fail "$NAME runs Engine $on, not this session's $V"
 [[ ${WHEEL##*/} == *"-${runtime}-"* ]] || fail "$NAME runs Runtime $runtime, not ${WHEEL##*/}"
 say "under test: cozy $on · Runtime $runtime · TensorFS $(jq -r '.status.tensorfs' "$OUT/show-held.json") · held $(jq -r '.held // "no"' "$OUT/show-held.json")"
 

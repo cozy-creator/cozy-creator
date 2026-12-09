@@ -191,7 +191,7 @@ impl Needs {
         let failure = |error| {
             let error = hub_refusal(origin, error);
             if error.kind == Kind::Unavailable {
-                Denied::Unreachable(error.message)
+                Denied::Unreachable(error.into_message())
             } else {
                 refused(error)
             }
@@ -324,7 +324,7 @@ impl Machines {
         let mut needs = self.needs(&origin, machine, None);
         specs.iter().for_each(|spec| needs.add(spec));
         needs.models.retain(|model| facts.reads_privately(model));
-        let client = self.hubs.client(&origin).map_err(|e| e.message)?;
+        let client = self.hubs.client(&origin).map_err(|e| e.into_message())?;
         needs.private_releases(&client, &origin).await.map_err(denied)?;
         let capability = match needs.is_empty() {
             true => String::new(),
@@ -386,7 +386,7 @@ impl Machines {
         }
         let (_, link) = self
             .linked(machine)
-            .map_err(|error| Denied::Unreachable(error.message))?;
+            .map_err(|error| Denied::Unreachable(error.into_message()))?;
         let frame = link
             .status()
             .await
@@ -457,7 +457,7 @@ impl Hubs {
         self.facts_of(origin)
             .await
             .map_err(|error| match error.kind {
-                Kind::Unavailable => Denied::Unreachable(error.message),
+                Kind::Unavailable => Denied::Unreachable(error.into_message()),
                 _ => refused(error),
             })
     }
@@ -552,7 +552,7 @@ impl Hubs {
 }
 
 /// The existing outbound Hub context also names public model defaults resolved later by
-/// TensorD. Copying its transport acquires no credential and makes no network call.
+/// Engine. Copying its transport acquires no credential and makes no network call.
 pub(crate) fn anonymous_tensorfs(spec: &v1::RunSpec) -> Option<v1::TensorFSOptions> {
     let hub = spec.hub.as_ref().filter(|hub| !hub.origin.is_empty())?;
     Some(v1::TensorFSOptions {

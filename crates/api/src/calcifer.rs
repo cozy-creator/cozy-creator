@@ -84,6 +84,10 @@ pub struct SubmitRun {
     /// Its outputs that stay on its machine, by name: the result's `Latents` fields.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stays: Vec<String>,
+    /// Its machine is placement's pick (its project's machines, or where a run naming none goes), not its caller's: one that ends
+    /// places it again. A machine its caller named (`--on`, a render naming one) pins it there (cl-1316).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub placed: bool,
 }
 
 /// `POST /v1/run-quotes`: what a `new` run would rent, and its price; when the Hub placed it, why,
@@ -418,9 +422,10 @@ pub enum Status {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Placed {
     pub machine: String,
-    /// When it was quoted, and the finish the quote said, on this computer's clock.
+    /// When it was quoted, and the finish the quote said, on this computer's clock. None: unknown, nothing measured timing it there.
     pub quoted_at_ms: i64,
-    pub finish_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_at_ms: Option<i64>,
     pub basis: crate::machine::Basis,
     /// Its time is the function's warm one there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -431,6 +436,12 @@ pub struct Placed {
     /// Its weights' bytes it downloads there first.
     #[serde(default)]
     pub fetch_bytes: u64,
+    /// Its request's size as its plan read it (cl-1286): its function's own variables, else the guess.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub size: std::collections::BTreeMap<String, f64>,
+    /// Its time there on one GPU by its function's own formula (cl-1286); none: it declares none, or it gave none there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula_ms: Option<u64>,
 }
 
 /// One run as Calcifer holds it.
@@ -542,8 +553,8 @@ impl Run {
     /// is there, its id and number, its kind, its machine, its state and times, and how many steps it has gone. Nothing its project
     /// wrote or chose: not its project's name, nor its key (`KEY-N` is made from that name), its tool, its stage, its outputs or their
     /// files, its words, its log lines, why it waits or ended, what it asked. The one rule for both kinds of outsider: another project
-    /// on its computer (Calcifer's `Machines::picture_for`) and another computer on the account (TensorD's queue, `estimate::roots`,
-    /// which gives it no function, stage or models). Another run's words name it as TensorD's `others::Others` rules (cl-1223): by
+    /// on its computer (Calcifer's `Machines::picture_for`) and another computer on the account (the engine's queue, `estimate::roots`,
+    /// which gives it no function, stage or models). Another run's words name it as the engine's `others::Others` rules (cl-1223): by
     /// its id only to its own project's readers. Each field is said here, so one added to `Run` is decided, never passed on.
     pub fn outsider(&self) -> Run {
         Run {
@@ -875,8 +886,8 @@ pub struct Progress {
     /// none until its machine made one for a client asking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<u64>,
-    /// The downloads it waits on (cl-1205), by their `Operation::id` in its machine's `status.activity`: its box and row say it
-    /// waits and link there, and show no bytes of their own.
+    /// The downloads and installs it waits on (cl-1205, cl-1218), by their `Operation::id` in its machine's `status.activity`,
+    /// installs first: its box and row say it waits and link there, and show no bytes of their own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<String>,
 }
@@ -966,9 +977,15 @@ pub struct MachineEstimate {
     /// A machine on its way (a rental booting or ordered): when it should serve, part of `start_ms` (cl-915).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ready_ms: Option<u64>,
+    /// The request's size as its plan read it (cl-1286): its function's own variables, else the guess.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub size: std::collections::BTreeMap<String, f64>,
+    /// Its time there on one GPU by its function's own formula (cl-1286); none: it declares none, or it gave none there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formula_ms: Option<u64>,
 }
 
-/// A run waiting for GPUs another run or its machine's own work holds, as its machine says it (TensorD's `GpuAllocation` wait): how
+/// A run waiting for GPUs another run or its machine's own work holds, as its machine says it (the engine's `GpuAllocation` wait): how
 /// many, and about how long until they're free, as its machine times it (cl-1187); 0: it can't.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1342,7 +1359,7 @@ pub struct Machine {
     /// up, ending or ended, never offline in between (Paul 11-17).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Why nothing can run on it (cl-977): its own word (`stuck_in_driver`: the TensorD before its own can't exit, and its GPUs
+    /// Why nothing can run on it (cl-977): its own word (`stuck_in_driver`: the engine before its own can't exit, and its GPUs
     /// can't be opened), or this computer's (`silent_after_update`: a rental that hasn't answered since an update restarted it).
     /// It takes no work; a rental is released, by itself or by the computer that ordered it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1539,6 +1556,10 @@ pub struct MachineStatus {
     /// The PyTorch its packages use; empty from an older machine (`v1::StatusFrame::torch`).
     #[serde(default)]
     pub torch: String,
+    /// Native executor backend advertised by this machine (`"strassen"` on zero-Python Strassen
+    /// pods); empty from older machines or default Python/auto machines.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub executor_backend: String,
     pub started_at_ms: i64,
     /// When a rental releases itself, or this computer's machine exits, if it stays idle; none
     /// while it works or is kept up.
@@ -2263,6 +2284,9 @@ pub enum NewMachine {
         /// An OpenSSH public key root logs in with (`cozy machine ssh`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ssh_key: Option<String>,
+        /// Optional worker image override (e.g. `"strassen-cu132-linux-x86"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<String>,
     },
     Add {
         name: String,
@@ -2277,8 +2301,8 @@ pub enum NewMachine {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum MachineLog {
-    /// TensorD's own log.
-    Tensord,
+    /// The engine's own log.
+    Engine,
     Tensorfs,
     Memory,
 }
@@ -2293,7 +2317,7 @@ pub enum LogEvent {
 }
 
 /// `POST /v1/machines/{name}/update` (with an `Idempotency-Key`): the machine's Runtime, TensorFS
-/// and TensorD (its `cozy` binary) in one update run and one restart. Each is a release, or a file
+/// and engine (its `cozy` binary) in one update run and one restart. Each is a release, or a file
 /// on this computer (a dev build: a wheel, or a `cozy` binary). With none named, each moves to its
 /// Hub's target.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2304,7 +2328,7 @@ pub struct MachineUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tensorfs: Option<Component>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tensord: Option<Component>,
+    pub engine: Option<Component>,
     /// Development only: the most of each GPU's memory the machine uses, in bytes; 0 lifts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_memory_limit: Option<u64>,
@@ -2783,5 +2807,65 @@ pub fn fidelity(term: &str) -> Result<String, String> {
     match term.rsplit_once('=') {
         Some((asset, "auto" | "low" | "medium" | "high")) if !asset.is_empty() => Ok(term.into()),
         _ => Err("use LABEL-OR-INDEX=auto|low|medium|high".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_machine_rent_image_serde_is_wire_backward_compatible() {
+        // Legacy client payload without `image` deserializes cleanly as `image: None`.
+        let legacy = serde_json::json!({
+            "kind": "rent",
+            "sku": "rtx-5090"
+        });
+        let parsed: NewMachine = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            parsed,
+            NewMachine::Rent {
+                sku: "rtx-5090".into(),
+                hub: String::new(),
+                gpus: None,
+                disk_gb: None,
+                provider: None,
+                agreed: None,
+                ssh_key: None,
+                image: None,
+            }
+        );
+        // When `image` is `None`, it is omitted on the wire.
+        let wire_none = serde_json::to_value(&parsed).unwrap();
+        assert!(wire_none.get("image").is_none());
+
+        // When `image` is `Some`, it serializes and round-trips faithfully.
+        let with_image = NewMachine::Rent {
+            sku: "rtx-5090".into(),
+            hub: String::new(),
+            gpus: Some(1),
+            disk_gb: None,
+            provider: None,
+            agreed: None,
+            ssh_key: None,
+            image: Some("strassen-cu132-linux-x86".into()),
+        };
+        let wire_some = serde_json::to_value(&with_image).unwrap();
+        assert_eq!(wire_some["image"], "strassen-cu132-linux-x86");
+        let roundtrip: NewMachine = serde_json::from_value(wire_some).unwrap();
+        assert_eq!(roundtrip, with_image);
+    }
+
+    #[test]
+    fn machine_status_executor_backend_serde_is_wire_backward_compatible() {
+        let mut status = MachineStatus::default();
+        let wire_empty = serde_json::to_value(&status).unwrap();
+        assert!(wire_empty.get("executor_backend").is_none());
+
+        status.executor_backend = "strassen".into();
+        let wire_strassen = serde_json::to_value(&status).unwrap();
+        assert_eq!(wire_strassen["executor_backend"], "strassen");
+        let parsed: MachineStatus = serde_json::from_value(wire_strassen).unwrap();
+        assert_eq!(parsed.executor_backend, "strassen");
     }
 }

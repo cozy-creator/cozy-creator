@@ -63,9 +63,6 @@ pub enum Error {
     Encode(String),
 }
 
-impl Error {
-}
-
 /// A result that fails with a format `Error`.
 pub type Result<T> = std::result::Result<T, Error>;
 

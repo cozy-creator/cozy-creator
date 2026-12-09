@@ -9,29 +9,46 @@ members = [
     "crates/calcifer",
     "crates/cli",
     "crates/cozy",
+    "crates/cozy-runtime",
+    "crates/engine",
     "crates/executor-api",
+    "crates/llm",
+    "crates/machine-daemon",
+    "crates/models/birefnet",
+    "crates/models/flux-2",
+    "crates/models/flux-3-klein",
+    "crates/models/krea-2",
+    "crates/models/ltx-2.5",
+    "crates/models/minimax-h3",
+    "crates/models/moss-image",
+    "crates/models/qwen-image-2",
+    "crates/models/relayvsr",
+    "crates/models/sdxl",
+    "crates/models/upscale-dat2",
     "crates/needs",
     "crates/platform",
     "crates/project-vault",
     "crates/project-mount",
-    "crates/tensord",
+    "crates/strassen",
+    "crates/strassen-components",
+    "crates/strassen-media",
     "crates/tensorfs",
+    "crates/tensorfs-cuda",
     "crates/tensorfs-py",
     "crates/varena",
     "crates/varena-client",
-    "crates/varena-ledger",
 ]
 
 [workspace.package]
 # An RC branch carries the dev version of the minor it makes (cl-976; builds say `0.26.0-dev+g<sha8>`, crates/api/build.rs). A
 # freeze sets the RC's to the next minor's `-dev`; a release cut sets its plain X.Y.Z.
-# TensorFS's own (crates tensorfs, tensorfs-py and varena, and tensorfs-py's pyproject) moves the same way (xs-216): `0.27.0-dev`
-# and `0.27.0.dev0`, its builds `0.27.0.dev<n>+g<sha8>`, n the commit's first-parent count (crates/tensorfs-py/scripts/dev-version.sh),
+# TensorFS's own (crates tensorfs, tensorfs-py and varena, and tensorfs-py's pyproject) moves the same way (xs-216): `0.29.0-dev`
+# and `0.29.0.dev0`, its builds `0.29.0.dev<n>+g<sha8>`, n the commit's first-parent count (crates/tensorfs-py/scripts/dev-version.sh),
 # so the Runtime floors on a build (`tensorfs>=0.27.0.dev3298`). At a freeze the Runtime's range admits the next minor first.
-version = "0.27.1"
+version = "0.29.0"
 edition = "2024"
 rust-version = "1.99"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/cozy-creator/cozy-creator"
 homepage = "https://github.com/cozy-creator/cozy-creator"
 publish = false
@@ -46,11 +63,14 @@ needs = { path = "crates/needs" }
 platform = { path = "crates/platform", default-features = false }
 project-vault = { path = "crates/project-vault" }
 project-mount = { path = "crates/project-mount" }
-tensord = { path = "crates/tensord" }
+engine = { path = "crates/engine" }
+strassen-components = { path = "crates/strassen-components" }
+strassen-media = { path = "crates/strassen-media" }
 # Without `net` unless a member asks for it: api needs only the format.
 tensorfs = { path = "crates/tensorfs", default-features = false }
-varena = { path = "crates/varena" }
-varena-ledger = { path = "crates/varena-ledger" }
+tensorfs-cuda = { path = "crates/tensorfs-cuda" }
+# Pure-CPU `ledger` by default; GPU crates opt into `cuda` (+ `kernel-fork-guard`).
+varena = { path = "crates/varena", default-features = false }
 
 anstream = "1.0.0"
 anstyle = "1.0.14"
@@ -62,14 +82,13 @@ clap = { version = "4.6", features = ["derive"] }
 clap_complete = { version = "4.6.11", features = ["unstable-dynamic"] }
 comfy-table = "8.0.1"
 crossterm = { version = "0.29", features = ["event-stream"] }
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 flate2 = "1.1"
 futures-util = { version = "0.3.34", default-features = false }
-getrandom = "0.3"
+getrandom = "0.4"
 hex = "0.4"
 http = "1"
 http-body-util = "0.1.5"
-httpdate = "1"
 hyper = { version = "1.11", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 # `url`'s IDNA back end, chosen by this exact version: ASCII hostnames only (non-ASCII is refused, `xn--` works).
@@ -86,14 +105,14 @@ mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"]
 libmimalloc-sys = { version = "0.1.49", default-features = false }
 nvml-wrapper = "0.13"
 nvml-wrapper-sys = "0.10"
+pep440_rs = { version = "0.7.3", default-features = false }
 percent-encoding = "2.3"
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.13", default-features = false, features = ["form", "http2", "json", "query", "rustls", "stream"] }
 # No prepared-statement cache: nothing calls `prepare_cached`.
 rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 rustix = { version = "1.1.4", default-features = false, features = ["std"] }
-rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 saphyr = { version = "0.2.2", default-features = false }
 saphyr-parser = { version = "0.2.2", default-features = false }
 semver = "1"
@@ -102,7 +121,7 @@ serde_ignored = "0.1.14"
 serde_path_to_error = "0.1.20"
 serde_json = "1"
 serde_json_canonicalizer = "0.4"
-sha2 = "0.10"
+sha2 = "0.11"
 sigstore-verify = { version = "0.15", default-features = false, features = ["aws-lc-rs"] }
 tar = { version = "0.4", default-features = false }
 tempfile = "3"

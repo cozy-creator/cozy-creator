@@ -14,8 +14,8 @@ project-vault.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
-platform = { workspace = true, features = ["fetch", "allocator"] }
-api = { workspace = true, features = ["hub", "update"] }
+platform = { workspace = true, features = ["fetch", "allocator", "sqlite"] }
+api = { workspace = true, features = ["hub", "tools", "update"] }
 needs.workspace = true
 ed25519-dalek = { workspace = true, features = ["pem", "pkcs8"] }
 futures-util = { workspace = true, features = ["alloc"] }
@@ -24,7 +24,7 @@ hex.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util.workspace = true
 infer.workspace = true
-pep440_rs = { version = "0.7.3", default-features = false }
+pep440_rs.workspace = true
 reqwest.workspace = true
 rusqlite = { workspace = true, features = ["backup", "functions", "hooks"] }
 rustls.workspace = true
@@ -42,6 +42,7 @@ tokio-util.workspace = true
 url.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+engine.workspace = true
 tensorfs = { workspace = true, features = ["net"] }
 toml.workspace = true
 toml_edit.workspace = true

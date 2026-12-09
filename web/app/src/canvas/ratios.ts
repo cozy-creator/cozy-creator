@@ -1,7 +1,6 @@
+import { STANDARD_RATIOS } from "../api/calcifer"
 import { ratioOf } from "./shown"
 
-// Film and media's own ratios (Paul, 11-13): video, TV, photo and social as N:M, cinema as X.XX:1; the more common first, as a tie goes.
-export const STANDARD_RATIOS = ["16:9", "9:16", "1:1", "4:3", "3:4", "4:5", "5:4", "3:2", "2:3", "21:9", "9:21", "2:1", "1:2", "2.39:1", "1.85:1", "1.90:1", "1.43:1", "1.37:1", "1.66:1"]
 /** Scope, which people also call 2.35:1. */
 const ALSO: Record<string, number> = { "2.39:1": 2.35 }
 

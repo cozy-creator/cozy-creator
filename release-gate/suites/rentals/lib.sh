@@ -21,13 +21,13 @@ settled() {
     sleep 10
   done
 }
-# put_tensord <machine> <bin>: the candidate TensorD on a pod of the cell's own, after the RC follower's move at its boot (on
+# put_engine <machine> <bin>: the candidate Engine on a pod of the cell's own, after the RC follower's move at its boot (on
 # mucheng, 11-18, one queued before the candidate replaced it after); false unless the machine runs it then.
-put_tensord() {
+put_engine() {
   local want; want=$("$2" --version | awk '{print $2}')
   for _ in 1 2; do
     settled "$1"
-    "$CLI" machine update "$1" --tensord "$2" -y >>"$RT/tensord-$1.out" 2>&1
+    "$CLI" machine update "$1" --engine "$2" -y >>"$RT/engine-$1.out" 2>&1
     settled "$1"
     [ "$(show "$1" version)" = "$want" ] && return
   done
@@ -43,7 +43,7 @@ gone() {
 # keepalive now; each update sets the mode it has (`--mode dedicated`), which drains and restarts its service as an RC
 # update does, whatever the open RC's builds are. Red before cl-1203: each update restarted the idle clock.
 rental_idle_through_updates() {
-  local m=$1 r=$2 d0 now moved= updated=0
+  local m=$1 r=$2 d0 now moved= updated=0 used= i n q
   "$CLI" machine keepalive "$m" >"$RT/keepalive.out" 2>&1
   # Its Status carries the new deadline a moment later.
   for _ in 1 2 3 4 5 6; do
@@ -62,10 +62,21 @@ rental_idle_through_updates() {
       [ -z "$d" ] || [ "$d" = 0 ] || [ "$d" = "$d0" ] || { moved=$d; log "rental-idle-through-updates: an update moved $m's deadline to $(date -u -d "@$((d / 1000))" +%T)"; }
     fi
     gone "$r" && break
-    sleep 180
+    # A run anyone sends the rental is use, which restarts its clock: then the cell measures nothing (44413790657, a job
+    # from 22:59:19 to 23:04:29 on the account's shared pool). Its machine's own count, every 15 s.
+    for i in $(seq 12); do
+      n=$(show "$m" running) q=$(show "$m" queued); [[ $n =~ ^[0-9]+$ ]] || n=0; [[ $q =~ ^[0-9]+$ ]] || q=0; n=$((n + q))
+      [ "$n" = 0 ] || [ -n "$used" ] || { used="$n at $(date -u +%T)"; log "rental-idle-through-updates: $m holds $n runs at $(date -u +%T), none of this cell's"; }
+      gone "$r" && break 2
+      sleep 15
+    done
   done
   for _ in $(seq 12); do gone "$r" && break; sleep 10; done
-  if (( updated < 3 )); then
+  if [ -n "$used" ] && ! gone "$r"; then
+    # Void, never a FAIL nor a PASS: the escaped row still needs a pass (verify.sh --release).
+    expect "rental-idle-through-updates" SKIP "void: a run that isn't this cell's used $m in its idle window ($used), which restarts its clock by design: run it again"
+    "$CLI" machine end "$m" -y >>"$RT/end.out" 2>&1
+  elif (( updated < 3 )); then
     expect "rental-idle-through-updates" FAIL "only $updated of its updates went through, so the cell proves nothing: $(tail -c 200 "$RT/updates.out")"
     gone "$r" || "$CLI" machine end "$m" -y >>"$RT/end.out" 2>&1
   elif gone "$r"; then
@@ -82,7 +93,7 @@ rental_idle_through_updates() {
 # container is started again by vast and RunPod alike). The Hub confirms the stop with a second read and releases it
 # (th-404) and destroys it within 5 minutes, never shown offline (`ending: vast stopped it` while it closes). Red before
 # th-404: offline until 15 minutes after its last reach. A
-# candidate TensorD ($TDF) goes on the pod first.
+# candidate Engine ($TDF) goes on the pod first.
 rental_stop_closes() {
   local p=${1:-vast} m r t0 st seen=() offline= closed=
   [ -s "$KEY" ] || ssh-keygen -q -t ed25519 -N '' -C rentals-stop -f "$KEY"
@@ -109,13 +120,13 @@ rental_stop_closes() {
     [ -z "$r" ] || "$CLI" machine end "$r" -y >>"$RT/end.out" 2>&1
     return
   fi
-  if [ -n "${TDF:-}" ] && ! put_tensord "$m" "$TDF"; then
-    expect "rental-stop-closes" FAIL "$m does not run the candidate TensorD: $(show "$m" version); $(tail -c 200 "$RT/tensord-$m.out")"
+  if [ -n "${TDF:-}" ] && ! put_engine "$m" "$TDF"; then
+    expect "rental-stop-closes" FAIL "$m does not run the candidate Engine: $(show "$m" version); $(tail -c 200 "$RT/engine-$m.out")"
     "$CLI" machine end "$m" -y >>"$RT/end.out" 2>&1
     return
   fi
   local agent SSH_AUTH_SOCK SSH_AGENT_PID; agent=$(ssh-agent -s) && eval "$agent" >/dev/null && ssh-add -q "$KEY"
-  local ask="mkdir -p ~/.cozy && touch ~/.cozy/config.toml && { echo 'dev = true'; grep -v '^dev *=' ~/.cozy/config.toml || true; } > ~/.cozy/config.toml.new && mv ~/.cozy/config.toml.new ~/.cozy/config.toml && pkill -USR2 -P 1 -x tensord && echo asked"
+  local ask="mkdir -p ~/.cozy && touch ~/.cozy/config.toml && { echo 'dev = true'; grep -v '^dev *=' ~/.cozy/config.toml || true; } > ~/.cozy/config.toml.new && mv ~/.cozy/config.toml.new ~/.cozy/config.toml && pkill -USR2 -P 1 -x engine && echo asked"
   for _ in 1 2 3 4 5 6; do "$CLI" machine ssh "$m" -- "$ask" </dev/null >"$RT/stop.out" 2>&1 && grep -q asked "$RT/stop.out" && break; sleep 10; done
   ssh-agent -k >/dev/null 2>&1
   t0=$(date +%s)

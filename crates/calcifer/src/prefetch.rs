@@ -15,11 +15,12 @@
 //! plan that run and owns everything about being ready for it: its code, its downloads, its lane.
 //!
 //! Each list goes when it changes, and again once its machine starts again; the machine fetches, evicts and reports. A prepare item
-//! is no job there (`tensord::ahead`): behind every run's needs and guesses in its lines, never a rental's use, the first to go on a
-//! short disk. A guess that changes goes as the new list: its machine cancels what the list drops but what the next item reads too
-//! (Paul: "I switch to another checkpoint, then cancel the parts of that download which are not needed"). Each item's row moves with
-//! the downloads its machine's Status lists under it: an upcoming job's on its walk's board, a guess's on its boxes ("Ready on
-//! kamitsure"), and only while it is the guess.
+//! is no job there (`engine::ahead`): behind every run's needs and guesses in its lines, never a rental's use, the first to go on a
+//! short disk. A prepare list's order is the order its machine makes its items ready in (cl-1278): what a render named, then the
+//! guesses, the box touched last first (the likeliest rendered next), then demand elsewhere. A guess that changes goes as the new
+//! list: its machine cancels what the list drops but what the next item reads too (Paul: "I switch to another checkpoint, then
+//! cancel the parts of that download which are not needed"). Each item's row moves with the downloads its machine's Status lists
+//! under it: an upcoming job's on its walk's board, a guess's on its boxes ("Ready on kamitsure"), and only while it is the guess.
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -51,11 +52,11 @@ pub(crate) fn say(folder: &str, line: impl FnOnce() -> String) {
 /// How long a prepare item a render named stays listed for it at most, should its machine never answer the render.
 const PINNED: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// The prefixes the machine's runs of an upcoming and of a prepare list take (`tensord::ahead`).
+/// The prefixes the machine's runs of an upcoming and of a prepare list take (`engine::ahead`).
 pub(crate) const UPCOMING: &str = "cozy:upcoming:";
 pub(crate) const PREPARE: &str = "cozy:prepare:";
 
-/// A list item's run (`tensord::ahead`): a box's guess, or a job fetched ahead. No run of Calcifer's.
+/// A list item's run (`engine::ahead`): a box's guess, or a job fetched ahead. No run of Calcifer's.
 pub(crate) fn listed(id: &str) -> bool {
     id.starts_with(UPCOMING) || id.starts_with(PREPARE)
 }
@@ -69,7 +70,8 @@ pub(crate) struct Listed {
     pub project: Arc<Project>,
     /// Its box, which its row names.
     pub asset: String,
-    pub start_at_ms: i64,
+    /// When its plan starts it there; none: unknown, after every known one.
+    pub start_at_ms: Option<i64>,
     pub hub: String,
     pub item: v1::Predicted,
     /// `org/package/function`, as its row says it.
@@ -92,6 +94,8 @@ pub(crate) struct Guess {
     pub placed: Placed,
     /// Its box's draft request, hashed (`guess::draft`): edited, it is a new guess, and a failed one starts over.
     pub draft: u64,
+    /// When that draft was last new (`guess::touched`): the newest goes first on its machine's prepare list (cl-1278).
+    pub touched: std::time::Instant,
     /// The files its item's request reads (`spec.inputs`), carried to its machine ahead of its render (`Calcifer::carry_ahead`).
     pub files: Vec<crate::AheadFile>,
 }
@@ -106,11 +110,12 @@ struct Tries {
 }
 
 /// Where a guess's render would finish when it was placed (`placement::Offer`): on its machine, and on each other machine that serves
-/// and fits it, with how long that one's line held it from GPUs. What a machine's load moving could change of it (`Lists::could_move`).
+/// and fits it, with how long that one's line held it from GPUs, each unknown where nothing measured times it there. What a machine's
+/// load moving could change of it (`Lists::could_move`).
 #[derive(Clone, Default)]
 pub(crate) struct Placed {
-    pub finish_ms: i64,
-    pub others: HashMap<String, (i64, i64)>,
+    pub finish_ms: Option<i64>,
+    pub others: HashMap<String, (Option<i64>, Option<i64>)>,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -387,6 +392,8 @@ impl Lists {
             }
             guessed.retain(|guess| guess.machine != "local" || guess.project.upgrade().is_none_or(|project| !owed.iter().any(|folder| *folder == project.folder_root())));
         }
+        // The box touched last is the likeliest rendered next (cl-1278): each machine's guesses go newest first, the rest as they stood.
+        guessed.sort_by_key(|guess| std::cmp::Reverse(guess.touched));
         // What each machine's guesses read, carried there behind every run's carry (`Calcifer::carry_ahead`, cl-1123): each file of a
         // project once, with the boxes that read it.
         let mut files: HashMap<String, Vec<crate::AheadFile>> = HashMap::new();
@@ -417,20 +424,20 @@ impl Lists {
             let Some(frame) = machines.frame(&name) else { continue };
             let planned = if name == "local" { &planned_local } else { &planned };
             let mut upcoming: Vec<&Listed> = planned.get(&name).into_iter().flat_map(|lists| lists.values().flatten()).collect();
-            upcoming.sort_by_key(|listed| listed.start_at_ms);
-            // Its guesses, each once, then what demand elsewhere asks of it that no guess does: nothing of an encrypted project where
-            // its request may not go ahead (`Calcifer::sealed_from`, cl-1123).
+            upcoming.sort_by_key(|listed| (listed.start_at_ms.is_none(), listed.start_at_ms));
+            // Its list, each item once, in the order its machine makes them ready (cl-1278): what a render named, until the machine
+            // answers it (`answered`), the oldest first; its guesses, the box touched last first; then what demand elsewhere asks of
+            // it that no guess does: nothing of an encrypted project where its request may not go ahead (`Calcifer::sealed_from`,
+            // cl-1123).
             let mut prepare: Vec<(String, String, v1::Predicted)> = vec![];
+            lock(&self.pinned).retain(|_, pinned| pinned.since.elapsed() < PINNED);
+            let mut pinned: Vec<Pinned> = lock(&self.pinned).iter().filter(|((machine, _), _)| *machine == name).map(|(_, pinned)| pinned.clone()).collect();
+            pinned.sort_by_key(|pinned| pinned.since);
+            let pinned = pinned.into_iter().map(|pinned| (pinned.hub, v1::Predicted { key: String::new(), ..pinned.item }));
             let sealed = upcoming.is_empty().then(|| machines.calcifer.sealed_from(&name)).flatten();
             let asked = (guessed.iter().filter(|guess| guess.machine == name).map(|guess| (guess.hub.clone(), guess.item.clone())))
                 .chain(demand(&planned, &name, &frame, upcoming.is_empty(), sealed.as_deref()));
-            // And what a render named, until the machine answers it (`answered`).
-            lock(&self.pinned).retain(|_, pinned| pinned.since.elapsed() < PINNED);
-            let pinned: Vec<(String, v1::Predicted)> = (lock(&self.pinned).iter())
-                .filter(|((machine, _), _)| *machine == name)
-                .map(|(_, pinned)| (pinned.hub.clone(), v1::Predicted { key: String::new(), ..pinned.item.clone() }))
-                .collect();
-            for (hub, item) in asked.chain(pinned) {
+            for (hub, item) in pinned.chain(asked) {
                 let made = identity(&item);
                 if !prepare.iter().any(|(held, ..)| *held == made) {
                     prepare.push((made, hub, item));
@@ -614,9 +621,9 @@ impl Lists {
     }
 
     /// What of `machine`'s Status could change where a render goes (cl-1104, cl-1123): the runs in its line (each where it stands),
-    /// the update it may wait on, its phase and its GPUs out of service; and how long the weights its line waits for take at its
-    /// link. `load_moved` moves when one of the first changed, or that time by the move threshold (`plan::STAY_MS`), and each open
-    /// project's guesses are placed again. An install's or a model's download comes and goes in the line with each download, and
+    /// the update it may wait on, its phase and its GPUs out of service; and how long the weights its line waits for take there, as
+    /// a quote times them (`api::estimate::fetch_ms`). `load_moved` moves when one of the first changed, or that time by the move
+    /// threshold (`plan::STAY_MS`), and each open project's guesses are placed again. An install's or a model's download comes and goes in the line with each download, and
     /// its bytes tick down: neither moves it (44068453992: 26 of 30 rounds came of them, every 1–2 s).
     fn weigh(&self, machine: &str, frame: &v1::StatusFrame) {
         use std::hash::{Hash as _, Hasher as _};
@@ -633,9 +640,9 @@ impl Lists {
                 for root in &line {
                     (&root.run, &root.function, root.running, root.width, root.gpu_waits, root.started_at_unix_ms).hash(&mut hasher);
                 }
-                let bytes: u64 = queue.iter().filter(theirs).map(|root| root.bytes_left).sum();
+                let left = queue.iter().filter(theirs).map(|root| api::estimate::Fetch::of(root.bytes_left, root.drive_left)).sum();
                 let waits_ms = match frame.link_bytes_per_s > 0.0 {
-                    true => (bytes as f64 / frame.link_bytes_per_s * 1000.0) as i64,
+                    true => api::estimate::fetch_ms(left, frame.link_bytes_per_s / 1e3, frame.drive_bytes_per_s.unwrap_or(0.0) / 1e3) as i64,
                     false => 0,
                 };
                 (hasher.finish(), line.len(), waits_ms)
@@ -696,6 +703,7 @@ impl Lists {
             }
         }
         let sooner = crate::plan::finishes_clearly_sooner;
+        let by = |at: Option<i64>, ms: Option<i64>| Some(at? + ms?);
         let guessed = lock(&self.guessed);
         let guesses = guessed.get(project).map(Vec::as_slice).unwrap_or_default();
         for (machine, moved) in by_machine {
@@ -705,11 +713,11 @@ impl Lists {
                     match guess.machine == machine {
                         true => {
                             (moved.later && !placed.others.is_empty())
-                                || (moved.waits_ms > 0 && placed.others.values().any(|(other, _)| sooner(*other, placed.finish_ms + moved.waits_ms, now)))
+                                || (moved.waits_ms > 0 && placed.others.values().any(|(other, _)| sooner(*other, by(placed.finish_ms, Some(moved.waits_ms)), now)))
                         }
                         false => placed.others.get(&machine).is_some_and(|(finish, gpu_wait)| {
-                            (moved.fewer && sooner(finish - gpu_wait, placed.finish_ms, now))
-                                || (moved.waits_ms < 0 && sooner(finish + moved.waits_ms, placed.finish_ms, now))
+                            (moved.fewer && sooner(by(*finish, gpu_wait.map(|wait| -wait)), placed.finish_ms, now))
+                                || (moved.waits_ms < 0 && sooner(by(*finish, Some(moved.waits_ms)), placed.finish_ms, now))
                         }),
                     }
                 });
@@ -768,7 +776,7 @@ fn made_of(id: &str) -> String {
 }
 
 /// A guess's failure the next try may not repeat (retry-standard-api-practice): the network, a Hub or an index not answering, a
-/// download cut short, no room on the disk yet (its machine says when there is: `tensord::ahead::standing`), its preparation cut by
+/// download cut short, no room on the disk yet (its machine says when there is: `engine::ahead::standing`), its preparation cut by
 /// a restart. Any other is the request's or the package's, and stays.
 fn transient(code: &str) -> bool {
     matches!(code, "hub_unreachable" | "model_fetch_failed" | "model_download_failed" | "package_file_download_failed" | "machine_disk_full" | "preparation_interrupted")
@@ -835,7 +843,7 @@ async fn put(
     prepare: Option<Vec<(String, v1::Predicted)>>,
 ) -> Result<(), String> {
     let began = std::time::Instant::now();
-    let (_, link) = machines.linked(machine).map_err(|e| e.message)?;
+    let (_, link) = machines.linked(machine).map_err(|e| e.into_message())?;
     let mut access: HashMap<String, (Option<v1::HubAccess>, Option<String>)> = HashMap::new();
     for hub in hubs {
         if access.contains_key(&hub) {

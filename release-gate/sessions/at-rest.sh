@@ -7,14 +7,14 @@
 #    project locked, and what holds those words, its name or the folder's listed.
 # 2. Unlocked again, a draft box with distinctive words; a page shows the project until its guess is ready on local, its words are
 #    edited and guessed again, then the project locks with the page still showing it.
-# 3. Every file this computer keeps outside the project's folder (the home's .cozy: TensorD's journal, run records, tmp, both logs;
+# 3. Every file this computer keeps outside the project's folder (the home's .cozy: Engine's journal, run records, tmp, both logs;
 #    .config, .local, /tmp, the runner's temp) and the project's folder itself are searched for the draft's words (both), the box's
 #    name and the folder's name; each file holding one is listed, and file names too. The folder's name in a file that held it
 #    already at step 0 (where Calcifer keeps a locked project) is by design.
 # 4. Control: an unencrypted project's draft box is guessed onto local and gets ready, and Calcifer's log names its box.
 # It passes when the draft's words and box name are in no such file, the folder's name in none it wasn't in at step 0, the encrypted
 # draft and the plain one both got ready, and the machine lists neither item once their projects are gone from the page.
-# With `upgrade`, step 3b: this computer then moves to that dev-build's cozy (`cozy machine update local --tensord`), whose TensorD
+# With `upgrade`, step 3b: this computer then moves to that dev-build's cozy (`cozy machine update local --engine`), whose Engine
 # forgets what the build before kept of the drafts, and the search judged is the one after it.
 # params:
 #   tree     the packages_refs checkout (`-f packages_refs=pk=<packages ref>`, tree pk); e2e-boxed is put in it
@@ -22,7 +22,7 @@
 . "$(dirname "$0")/lib.sh"
 fail() {
   cozy machine logs local calcifer --lines 20000 > "$OUT/calcifer.log" 2>&1
-  cozy machine logs local tensord --since 2h -n 0 > "$OUT/tensord-local.log" 2>&1
+  cozy machine logs local engine --since 2h -n 0 > "$OUT/engine-local.log" 2>&1
   say "FAIL: $*"; RC=1; exit 1
 }
 TREE=$(param tree '') UPGRADE=$(param upgrade '')
@@ -173,7 +173,7 @@ AFTER=$(listed)
 say "local's list items with the page closed: $AFTER"
 [ "$(jq 'length' <<< "${AFTER:-[]}")" = 0 ] || MISMATCH+=("local still lists items once the encrypted project locked and its page closed: $AFTER")
 cozy machine logs local calcifer --lines 20000 > "$OUT/calcifer.log" 2>&1 || true
-cozy machine logs local tensord --since 2h -n 0 > "$OUT/tensord-local.log" 2>&1 || true
+cozy machine logs local engine --since 2h -n 0 > "$OUT/engine-local.log" 2>&1 || true
 say "step 3: what holds the words now, the project locked"
 found locked
 tables locked
@@ -181,7 +181,7 @@ tables locked
 holding() { awk -F'\t' -v a="$2" -v b="${3:-}" -v c="${4:-}" '{w=$2; sub(/^name: /, "", w)} w == a || w == b || w == c {print $1}' "$OUT/found-$1.txt" | sort -u; }
 JUDGED=locked
 if [ -n "$UPGRADE" ]; then
-  # 3b. This computer moves to `upgrade`'s cozy as a person's does (its TensorD, CLI and Calcifer), and what the build before left
+  # 3b. This computer moves to `upgrade`'s cozy as a person's does (its engine, CLI and Calcifer), and what the build before left
   # is searched for again.
   say "step 3b: this computer's machine moves to the cozy of dev-build $UPGRADE; what the build before left: $(holding locked "$DRAFT" "$EDITED" "$BOX" | sed "s|$HOME|~|" | paste -sd, -)"
   mkdir -p "$RUNNER_TEMP/upgrade" && gh run download "$UPGRADE" -R cozy-creator/cozy-creator -p 'cozy-*' -D "$RUNNER_TEMP/upgrade" > "$OUT/upgrade-download.txt" 2>&1 ||
@@ -189,19 +189,19 @@ if [ -n "$UPGRADE" ]; then
   NEW=$(find "$RUNNER_TEMP/upgrade" -name cozy-linux-x86_64 | head -1)
   [ -n "$NEW" ] && chmod 755 "$NEW" || fail "dev-build $UPGRADE has no cozy-linux-x86_64"
   NEW_V=$("$NEW" --version | awk '{print $2}')
-  cozy machine update local --tensord "$NEW" -y > "$OUT/upgrade.txt" 2>&1 || fail "machine update local: $(tail -c 300 "$OUT/upgrade.txt")"
+  cozy machine update local --engine "$NEW" -y > "$OUT/upgrade.txt" 2>&1 || fail "machine update local: $(tail -c 300 "$OUT/upgrade.txt")"
   began=$SECONDS
   until [ "$(cozy --json machine show local 2> /dev/null | jq -r '.status.version // empty')" = "$NEW_V" ]; do
     [ $((SECONDS - began)) -lt 300 ] || fail "local isn't on $NEW_V 300 s after its update: $(cozy --json machine show local 2>&1 | head -c 300)"
     sleep 2
   done
-  say "local runs TensorD $NEW_V after $((SECONDS - began)) s; the CLI is $(cozy --version | awk '{print $2}')"
-  cozy machine logs local tensord --since 2h -n 0 > "$OUT/tensord-local-upgraded.log" 2>&1 || true
-  say "TensorD at its start: $(grep -a "list items' runs forgotten" "$OUT/tensord-local-upgraded.log" | tail -1 | cut -c1-200)"
-  grep -aq "list items' runs forgotten" "$OUT/tensord-local-upgraded.log" || MISMATCH+=("the upgraded TensorD didn't say it forgot the list items' runs")
-  grep -aq "list items' runs forgotten: .*the journal rewritten" "$OUT/tensord-local-upgraded.log" || MISMATCH+=("the upgraded TensorD didn't rewrite its journal, which held the drafts")
+  say "local runs Engine $NEW_V after $((SECONDS - began)) s; the CLI is $(cozy --version | awk '{print $2}')"
+  cozy machine logs local engine --since 2h -n 0 > "$OUT/engine-local-upgraded.log" 2>&1 || true
+  say "Engine at its start: $(grep -a "list items' runs forgotten" "$OUT/engine-local-upgraded.log" | tail -1 | cut -c1-200)"
+  grep -aq "list items' runs forgotten" "$OUT/engine-local-upgraded.log" || MISMATCH+=("the upgraded Engine didn't say it forgot the list items' runs")
+  grep -aq "list items' runs forgotten: .*the journal rewritten" "$OUT/engine-local-upgraded.log" || MISMATCH+=("the upgraded Engine didn't rewrite its journal, which held the drafts")
   # The journal's raw bytes, its WAL's and its index's: none holds the draft's words or the box's name.
-  J=$HOME/.cozy/machine/var/lib/cozy/tensord/execution/executions.sqlite3
+  J=$HOME/.cozy/machine/var/lib/cozy/engine/execution/executions.sqlite3
   for f in "$J" "$J-wal" "$J-shm"; do
     [ -e "$f" ] || { say "  ${f##*/}: absent"; continue; }
     n=$(grep -caF -e "$DRAFT" -e "$EDITED" -e "$BOX" "$f")
@@ -227,10 +227,10 @@ ready "$PLAIN" 300 || MISMATCH+=("the unencrypted project's draft wasn't ready o
 unshown
 sleep 5
 cozy machine logs local calcifer --lines 20000 > "$OUT/calcifer.log" 2>&1 || true
-cozy machine logs local tensord --since 2h -n 0 > "$OUT/tensord-local.log" 2>&1 || true
+cozy machine logs local engine --since 2h -n 0 > "$OUT/engine-local.log" 2>&1 || true
 grep -aF "$PLAIN guessed on local" "$OUT/calcifer.log" | tail -1 | sed 's/^/  Calcifer: /' | tee -a "$R"
 grep -aqF "$PLAIN guessed on local" "$OUT/calcifer.log" || MISMATCH+=("Calcifer's log doesn't say the unencrypted project's box was guessed")
 say "local's list items with no page: $(listed)"
-say "TensorD on its list items: $(grep -acE 'cozy:prepare:.*(its request|dropped)' "$OUT/tensord-local.log") lines, e.g. $(grep -aE 'cozy:prepare:.*its request' "$OUT/tensord-local.log" | tail -1 | cut -c1-300)"
+say "Engine on its list items: $(grep -acE 'cozy:prepare:.*(its request|dropped)' "$OUT/engine-local.log") lines, e.g. $(grep -aE 'cozy:prepare:.*its request' "$OUT/engine-local.log" | tail -1 | cut -c1-300)"
 [ ${#MISMATCH[@]} = 0 ] || fail "what didn't match: ${MISMATCH[*]}"
 say "PASS: nothing of the encrypted project's draft (its words, its box's name, its folder's) is on this computer outside its vault once it locked; both drafts got ready on local"

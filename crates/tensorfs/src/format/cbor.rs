@@ -333,42 +333,17 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Passes over `n` well-formed items a newer writer may have added: this reader reads none of
-    /// them, so a null, float or tag among them means nothing here.
+    /// Passes over `n` trailing extension items a newer writer may have added (spec §9):
+    /// accepts strictly the deterministic CBOR value domain (unsigned and negative integers in
+    /// `[-2^63, 2^64)`, text strings, byte strings recursively, arrays, canonical text-keyed
+    /// maps, and `false`/`true`) and rejects `null`, `undefined`, floats, CBOR tags, and any
+    /// non-canonical encoding.
     fn skip(&mut self, n: u64, depth: usize) -> Result<()> {
         if depth > DEPTH {
             return invalid("items nested too deep");
         }
         for _ in 0..n {
             let at = self.at;
-            let Some(&first) = self.b.get(at) else {
-                return invalid(format!("truncated at byte {at}"));
-            };
-            let width = match first {
-                0xf6 | 0xf7 => Some(1),
-                0xf9 => Some(3),
-                0xfa => Some(5),
-                0xfb => Some(9),
-                _ => None,
-            };
-            if let Some(width) = width {
-                self.take(width)?;
-                continue;
-            }
-            if first >> 5 == 6 {
-                // A tag and the one item it tags: its head alone is what `head` refuses.
-                let extra = match first & 31 {
-                    0..=23 => 0,
-                    24 => 1,
-                    25 => 2,
-                    26 => 4,
-                    27 => 8,
-                    _ => return invalid(format!("reserved head {first:#x} at byte {at}")),
-                };
-                self.take(1 + extra)?;
-                self.skip(1, depth + 1)?;
-                continue;
-            }
             match self.head()? {
                 (BYTES, n) => drop(self.take(len(n)?)?),
                 (TEXT, _) => {
@@ -391,7 +366,8 @@ impl<'a> Reader<'a> {
                 (NINT, n) if n > i64::MAX as u64 => {
                     return invalid(format!("an integer below -2^63 at byte {at}"));
                 }
-                _ => {}
+                (UINT, _) | (NINT, _) | (SIMPLE, _) => {}
+                (other, _) => return invalid(format!("unsupported CBOR major type {other} at byte {at}")),
             }
         }
         Ok(())
@@ -683,4 +659,68 @@ fn tensor(r: &mut Reader, encodings: &[Encoding], cited: &mut usize) -> Result<T
         shape,
         body,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Takes a minimal canonical 6-element header CBOR (`0x86 ...`) and appends one trailing
+    /// extension element (`0x87 ... <ext>`).
+    fn header_with_trailing(ext: &[u8]) -> Vec<u8> {
+        let mut base = write(&Header::default()).unwrap();
+        assert_eq!(base[0], 0x86, "canonical default header starts with 6-element array");
+        base[0] = 0x87;
+        base.extend_from_slice(ext);
+        base
+    }
+
+    #[test]
+    fn skip_enforces_spec_section_9_strictly() {
+        // Valid trailing extensions per spec §9: uint, nint in [-2^63, -1], text, bytes
+        // (including recursively inside arrays/maps), canonical maps, arrays, and booleans.
+        let valid_cases: &[(&str, &[u8])] = &[
+            ("uint", &[0x18, 42]),
+            ("nint -1", &[0x20]),
+            ("nint -2^63", &[0x3b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+            ("bool false", &[0xf4]),
+            ("bool true", &[0xf5]),
+            ("text", &[0x62, b'o', b'k']),
+            ("bytes", &[0x43, 1, 2, 3]),
+            ("nested array with bytes", &[0x82, 0x42, 0xde, 0xad, 0x61, b'x']),
+            ("canonical map with bytes", &[0xa2, 0x61, b'a', 0x41, 0xff, 0x61, b'b', 0xf5]),
+        ];
+        for (label, ext) in valid_cases {
+            let bytes = header_with_trailing(ext);
+            assert!(
+                read(&bytes).is_ok(),
+                "expected valid spec §9 trailing extension {label:?} to be accepted"
+            );
+        }
+
+        // Forbidden trailing extensions per spec §9: null, undefined, floats, CBOR tags,
+        // non-shortest heads, integers < -2^63, and non-canonical maps.
+        let forbidden_cases: &[(&str, &[u8])] = &[
+            ("null", &[0xf6]),
+            ("undefined", &[0xf7]),
+            ("half float", &[0xf9, 0x3c, 0x00]),
+            ("single float", &[0xfa, 0x3f, 0x80, 0x00, 0x00]),
+            ("double float", &[0xfb, 0x3f, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+            ("cbor tag 0", &[0xc0, 0x61, b't']),
+            ("nested tag in array", &[0x81, 0xc1, 0x01]),
+            ("nested null in map", &[0xa1, 0x61, b'k', 0xf6]),
+            ("nested float in map", &[0xa1, 0x61, b'k', 0xf9, 0x3c, 0x00]),
+            ("non-shortest uint", &[0x18, 0x01]),
+            ("nint below -2^63", &[0x3b, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+            ("unordered map keys", &[0xa2, 0x61, b'b', 0x01, 0x61, b'a', 0x02]),
+            ("duplicate map keys", &[0xa2, 0x61, b'a', 0x01, 0x61, b'a', 0x02]),
+        ];
+        for (label, ext) in forbidden_cases {
+            let bytes = header_with_trailing(ext);
+            assert!(
+                read(&bytes).is_err(),
+                "expected forbidden spec §9 trailing extension {label:?} to be rejected"
+            );
+        }
+    }
 }

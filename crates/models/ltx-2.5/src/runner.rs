@@ -1,0 +1,1946 @@
+//! Strassen v1 LTX-2.5 22B dual-stream Audio+Video DiT (`LTX2VideoTransformer3DModel`) weights,
+//! 48-block bidirectional AV forward pass, `strassen::model::Pipeline`, and unified CPU/CUDA
+//! benchmark runner.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use strassen::adapter::{AttentionPolicy, QuantPolicy};
+use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
+use strassen::kernels::QuantLane;
+use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, TaskKind};
+use strassen::models::ModelFamily;
+use strassen::nn::{
+    AdalnTable, AttnSpec, Attention, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable,
+    UlyssesMode, affine_modulate, euler_step_in_place, gate_residual_in_place, gelu_tanh, silu,
+};
+use strassen::scheduler::f32_to_bf16_bits;
+use strassen::tensor::LatentStats;
+use strassen::v1::graph::{StepGraph, geometry_hash};
+use strassen::v1::tensor::{DType, Tensor};
+use strassen::v1::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
+pub use strassen_components::fixture::deterministic_bf16_vec;
+use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
+
+use crate::canvas::{
+    LTX25_AUDIO_NOISE_STREAM, LTX25_VIDEO_NOISE_STREAM, Ltx25NoiseDraw, TemporalRegionMask,
+    ancestral_euler_step,
+};
+use crate::{
+    LTX25_ANCESTRAL_SEED_OFFSET, LTX25_FPS, Ltx25Config, Ltx25Error, Ltx25LatentGrid, Ltx25Model,
+    Ltx25ScheduleKind, PerFrameModulationPlan, Result, build_audio_rope_tables,
+    build_cross_attn_audio_rope_tables, build_cross_attn_video_rope_tables, build_ltx25_schedule,
+    build_video_rope_tables,
+};
+
+// ============================================================================
+// Declarative v1 Model Weights & 48-Block Dual-Stream Audio+Video Forward Pass
+// ============================================================================
+
+/// LTX-2.5 `LTX2AdaLayerNormSingle` MLP (6 pinned tensors):
+/// `emb = linear_2(silu(linear_1(t_sin)))`, `out = linear(silu(emb))`.
+#[derive(Debug, Clone)]
+pub struct AdaLnSingle {
+    pub linear_1: Linear,
+    pub linear_2: Linear,
+    pub linear: Linear,
+}
+
+impl AdaLnSingle {
+    fn load(
+        loader: &WeightLoader,
+        prefix: &str,
+        td: usize,
+        dim: usize,
+        num_mod_params: usize,
+    ) -> strassen::Result<Self> {
+        let p = loader.pp(prefix);
+        let emb = p.pp("emb.timestep_embedder");
+        Ok(Self {
+            linear_1: emb.linear_bias_no_quant("linear_1", td, dim)?,
+            linear_2: emb.linear_bias_no_quant("linear_2", dim, dim)?,
+            linear: p.linear_bias_no_quant("linear", dim, num_mod_params * dim)?,
+        })
+    }
+
+    /// Execute `AdaLnSingle`, writing `out = linear(silu(emb))` into `mod_out` and optionally
+    /// writing `emb` into `emb_out` (used by final output `scale_shift_table` heads).
+    fn forward_into(
+        &self,
+        ctx: &StepCtx,
+        t_sin: &Tensor,
+        mut emb_out: Option<&mut Tensor>,
+        mod_out: &mut Tensor,
+    ) -> strassen::Result<()> {
+        ctx.scope(|s| {
+            let h1 = silu(s, &self.linear_1.forward(s, t_sin)?)?;
+            let emb = if let Some(ref mut eo) = emb_out {
+                self.linear_2.forward_into(s, &h1, eo)?;
+                (*eo).clone()
+            } else {
+                self.linear_2.forward(s, &h1)?
+            };
+            let h2 = silu(s, &emb)?;
+            self.linear.forward_into(s, &h2, mod_out)
+        })
+    }
+}
+
+/// Pinned shared embedders, modulation MLPs, keyframe pos emb, and output heads (59 tensors).
+#[derive(Debug, Clone)]
+pub struct Ltx25Pinned {
+    pub proj_in: Linear,
+    pub audio_proj_in: Linear,
+    pub time_embed: AdaLnSingle,
+    pub audio_time_embed: AdaLnSingle,
+    pub av_ca_video_ss: AdaLnSingle,
+    pub av_ca_video_gate: AdaLnSingle,
+    pub av_ca_audio_ss: AdaLnSingle,
+    pub av_ca_audio_gate: AdaLnSingle,
+    pub prompt_adaln: Option<AdaLnSingle>,
+    pub audio_prompt_adaln: Option<AdaLnSingle>,
+    pub keyframes_abs_pos_embedding: Option<WeightTensor>,
+    pub scale_shift_table: AdalnTable,
+    pub audio_scale_shift_table: AdalnTable,
+    pub proj_out: Linear,
+    pub audio_proj_out: Linear,
+}
+
+/// One `LTX2Attention` sub-layer (self-attn, text cross-attn, or audio↔video cross-modal attn).
+#[derive(Debug, Clone)]
+pub struct Ltx25Attn {
+    pub norm_q: RMSNorm,
+    pub norm_k: RMSNorm,
+    pub to_q: Linear,
+    pub to_k: Linear,
+    pub to_v: Linear,
+    pub to_out: Linear,
+    pub to_gate_logits: Option<Linear>,
+    pub attn: Attention,
+    pub inner_dim: usize,
+}
+
+impl Ltx25Attn {
+    #[allow(clippy::too_many_arguments)]
+    fn load(
+        loader: &WeightLoader,
+        name: &str,
+        q_dim: usize,
+        kv_dim: usize,
+        heads: usize,
+        head_dim: usize,
+        bias: bool,
+        out_bias: bool,
+        gated: bool,
+        eps: f32,
+    ) -> strassen::Result<Self> {
+        let p = loader.pp(name);
+        let inner = heads * head_dim;
+        let lin = |k: &str, in_d: usize, out_d: usize, b: bool| {
+            if b {
+                p.linear_bias(k, in_d, out_d)
+            } else {
+                p.linear(k, in_d, out_d)
+            }
+        };
+        let norm_q = p.rms_norm("norm_q", inner, eps)?;
+        let norm_k = p.rms_norm("norm_k", inner, eps)?;
+        let to_q = lin("to_q", q_dim, inner, bias)?;
+        let to_k = lin("to_k", kv_dim, inner, bias)?;
+        let to_v = lin("to_v", kv_dim, inner, bias)?;
+        let to_out = lin("to_out.0", inner, q_dim, out_bias)?;
+        let to_gate_logits = if gated {
+            Some(p.linear_bias_no_quant("to_gate_logits", q_dim, heads)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            norm_q,
+            norm_k,
+            to_q,
+            to_k,
+            to_v,
+            to_out,
+            to_gate_logits,
+            attn: Attention::new(heads, head_dim),
+            inner_dim: inner,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward(
+        &self,
+        ctx: &StepCtx,
+        q_in: &Tensor,
+        kv_in: &Tensor,
+        q_rope: Option<&RopeTable>,
+        k_rope: Option<&RopeTable>,
+        layer_idx: usize,
+        step_idx: usize,
+        total_steps: usize,
+        ulysses: UlyssesMode,
+    ) -> strassen::Result<Tensor> {
+        let seq_q = q_in.dim(0)?;
+        let seq_k = kv_in.dim(0)?;
+        let (h, hd) = (self.attn.heads, self.attn.head_dim);
+
+        let gate_logits = match &self.to_gate_logits {
+            Some(g) => Some(g.forward(ctx, q_in)?),
+            None => None,
+        };
+        let q_2d = self.to_q.forward(ctx, q_in)?;
+        let k_2d = self.to_k.forward(ctx, kv_in)?;
+        let v = self.to_v.forward(ctx, kv_in)?.view([1, seq_k, h, hd])?;
+
+        let (q, k) = match (q_rope, k_rope) {
+            (Some(qr), Some(kr)) => {
+                let mut q4 = q_2d.view([1, seq_q, h, hd])?;
+                let mut k4 = k_2d.view([1, seq_k, h, hd])?;
+                qr.apply_in_place(ctx, &mut q4, Some(&self.norm_q))?;
+                kr.apply_in_place(ctx, &mut k4, Some(&self.norm_k))?;
+                (q4, k4)
+            }
+            (Some(qr), None) => {
+                let mut q4 = q_2d.view([1, seq_q, h, hd])?;
+                let mut k4 = k_2d.view([1, seq_k, h, hd])?;
+                qr.apply_qk_in_place(ctx, &mut q4, &mut k4, Some(&self.norm_q), Some(&self.norm_k))?;
+                (q4, k4)
+            }
+            (None, _) => {
+                let q4 = self.norm_q.forward(ctx, &q_2d)?.view([1, seq_q, h, hd])?;
+                let k4 = self.norm_k.forward(ctx, &k_2d)?.view([1, seq_k, h, hd])?;
+                (q4, k4)
+            }
+        };
+
+        let mut spec = AttnSpec::new()
+            .with_layer(layer_idx)
+            .with_step(step_idx)
+            .with_total_steps(total_steps)
+            .with_ulysses(ulysses);
+        if let Some(ref gl) = gate_logits {
+            spec = spec.with_head_gate(gl);
+        }
+        let attn_out = self
+            .attn
+            .forward(ctx, &q, &k, &v, spec)?
+            .view([seq_q, self.inner_dim])?;
+        self.to_out.forward(ctx, &attn_out)
+    }
+}
+
+/// One of the 48 dual-stream Audio+Video transformer blocks (`transformer_blocks.{i}`, 84 tensors).
+#[derive(Debug, Clone)]
+pub struct Ltx25Block {
+    pub scale_shift_table: AdalnTable,
+    pub audio_scale_shift_table: AdalnTable,
+    pub prompt_scale_shift_table: Option<AdalnTable>,
+    pub audio_prompt_scale_shift_table: Option<AdalnTable>,
+    pub video_ca_table: AdalnTable,
+    pub audio_ca_table: AdalnTable,
+    pub attn1: Ltx25Attn,
+    pub attn2: Ltx25Attn,
+    pub audio_attn1: Ltx25Attn,
+    pub audio_attn2: Ltx25Attn,
+    pub a2v_attn: Ltx25Attn,
+    pub v2a_attn: Ltx25Attn,
+    pub ff_in: Linear,
+    pub ff_out: Linear,
+    pub audio_ff_in: Linear,
+    pub audio_ff_out: Linear,
+    pub video_dim: usize,
+    pub audio_dim: usize,
+    pub cross_attn_mod: bool,
+    pub audio_cross_attn_mod: bool,
+    pub eps: f32,
+}
+
+/// Per-step persistent modulation & conditioning views shared across all 48 blocks.
+struct StepInputs<'a> {
+    temb_v: &'a Tensor,
+    temb_a: &'a Tensor,
+    temb_prompt_v: Option<&'a Tensor>,
+    temb_prompt_a: Option<&'a Tensor>,
+    temb_ca_v: &'a Tensor,
+    temb_ca_a: &'a Tensor,
+    text_v: &'a Tensor,
+    text_a: &'a Tensor,
+    v_rope: &'a RopeTable,
+    a_rope: &'a RopeTable,
+    ca_v_rope: &'a RopeTable,
+    ca_a_rope: &'a RopeTable,
+    mod_frames: usize,
+    mod_audio_frames: usize,
+}
+
+impl Ltx25Block {
+    #[allow(clippy::too_many_arguments)]
+    fn forward(
+        &self,
+        ctx: &StepCtx,
+        idx: usize,
+        step_idx: usize,
+        total_steps: usize,
+        video_hidden: &mut Tensor,
+        audio_hidden: &mut Tensor,
+        inp: &StepInputs<'_>,
+    ) -> strassen::Result<()> {
+        let rms_v = RMSNorm::no_affine(self.video_dim, self.eps);
+        let rms_a = RMSNorm::no_affine(self.audio_dim, self.eps);
+
+        ctx.scope(|s| {
+            let mod_v = self
+                .scale_shift_table
+                .add_to_temb(s, Some(inp.temb_v), inp.mod_frames)?;
+            let mv = |slot: usize| mod_v.narrow(0, slot, 1)?.squeeze(0);
+            let (v_sh_msa, v_sc_msa, v_gt_msa) = (mv(0)?, mv(1)?, mv(2)?);
+            let (v_sh_mlp, v_sc_mlp, v_gt_mlp) = (mv(3)?, mv(4)?, mv(5)?);
+
+            let mod_a = self
+                .audio_scale_shift_table
+                .add_to_temb(s, Some(inp.temb_a), inp.mod_audio_frames)?;
+            let ma = |slot: usize| mod_a.narrow(0, slot, 1)?.squeeze(0);
+            let (a_sh_msa, a_sc_msa, a_gt_msa) = (ma(0)?, ma(1)?, ma(2)?);
+            let (a_sh_mlp, a_sc_mlp, a_gt_mlp) = (ma(3)?, ma(4)?, ma(5)?);
+
+            // 1.1 Video Self-Attention (`attn1`)
+            s.scope(|sub| {
+                let vn = rms_v.forward_adaln(sub, video_hidden, &v_sh_msa, &v_sc_msa)?;
+                let out = self.attn1.forward(
+                    sub,
+                    &vn,
+                    &vn,
+                    Some(inp.v_rope),
+                    None,
+                    idx,
+                    step_idx,
+                    total_steps,
+                    UlyssesMode::Auto,
+                )?;
+                gate_residual_in_place(sub, video_hidden, &out, Some(&v_gt_msa))
+            })?;
+
+            // 1.2 Audio Self-Attention (`audio_attn1`)
+            s.scope(|sub| {
+                let an = rms_a.forward_adaln(sub, audio_hidden, &a_sh_msa, &a_sc_msa)?;
+                let out = self.audio_attn1.forward(
+                    sub,
+                    &an,
+                    &an,
+                    Some(inp.a_rope),
+                    None,
+                    idx,
+                    step_idx,
+                    total_steps,
+                    UlyssesMode::Auto,
+                )?;
+                gate_residual_in_place(sub, audio_hidden, &out, Some(&a_gt_msa))
+            })?;
+
+            // 2.1 Video-Text Cross-Attention (`attn2`, replicated prompt KV -> local SDPA)
+            s.scope(|sub| {
+                let v_enc = if let Some(ref ptbl) = self.prompt_scale_shift_table {
+                    let mp = ptbl.add_to_temb(sub, inp.temb_prompt_v, 1)?;
+                    let sh = mp.narrow(0, 0, 1)?.squeeze(0)?;
+                    let sc = mp.narrow(0, 1, 1)?.squeeze(0)?;
+                    affine_modulate(sub, inp.text_v, &sh, &sc)?
+                } else {
+                    inp.text_v.clone()
+                };
+                let (vn, gate) = if self.cross_attn_mod {
+                    let (sh, sc, gt) = (mv(6)?, mv(7)?, mv(8)?);
+                    (rms_v.forward_adaln(sub, video_hidden, &sh, &sc)?, Some(gt))
+                } else {
+                    (rms_v.forward(sub, video_hidden)?, None)
+                };
+                let out = self.attn2.forward(
+                    sub,
+                    &vn,
+                    &v_enc,
+                    None,
+                    None,
+                    idx,
+                    step_idx,
+                    total_steps,
+                    UlyssesMode::Disabled,
+                )?;
+                gate_residual_in_place(sub, video_hidden, &out, gate.as_ref())
+            })?;
+
+            // 2.2 Audio-Text Cross-Attention (`audio_attn2`, replicated prompt KV -> local SDPA)
+            s.scope(|sub| {
+                let a_enc = if let Some(ref ptbl) = self.audio_prompt_scale_shift_table {
+                    let mp = ptbl.add_to_temb(sub, inp.temb_prompt_a, 1)?;
+                    let sh = mp.narrow(0, 0, 1)?.squeeze(0)?;
+                    let sc = mp.narrow(0, 1, 1)?.squeeze(0)?;
+                    affine_modulate(sub, inp.text_a, &sh, &sc)?
+                } else {
+                    inp.text_a.clone()
+                };
+                let (an, gate) = if self.audio_cross_attn_mod {
+                    let (sh, sc, gt) = (ma(6)?, ma(7)?, ma(8)?);
+                    (rms_a.forward_adaln(sub, audio_hidden, &sh, &sc)?, Some(gt))
+                } else {
+                    (rms_a.forward(sub, audio_hidden)?, None)
+                };
+                let out = self.audio_attn2.forward(
+                    sub,
+                    &an,
+                    &a_enc,
+                    None,
+                    None,
+                    idx,
+                    step_idx,
+                    total_steps,
+                    UlyssesMode::Disabled,
+                )?;
+                gate_residual_in_place(sub, audio_hidden, &out, gate.as_ref())
+            })?;
+
+            // 3. Bidirectional Audio<->Video Cross-Modal Attention (`a2v` + `v2a`)
+            // Row order: [0]=a2v_scale, [1]=a2v_shift, [2]=v2a_scale, [3]=v2a_shift, [4]=gate.
+            s.scope(|sub| {
+                let ca_v = self.video_ca_table.add_to_temb(sub, Some(inp.temb_ca_v), 1)?;
+                let ca_a = self.audio_ca_table.add_to_temb(sub, Some(inp.temb_ca_a), 1)?;
+                let cv = |slot: usize| ca_v.narrow(0, slot, 1)?.squeeze(0);
+                let ca = |slot: usize| ca_a.narrow(0, slot, 1)?.squeeze(0);
+
+                // Audio-to-Video (Q = video, KV = audio)
+                let (v_a2v_sc, v_a2v_sh, v_gate) = (cv(0)?, cv(1)?, cv(4)?);
+                let (a_a2v_sc, a_a2v_sh) = (ca(0)?, ca(1)?);
+                let vn_a2v = rms_v.forward_adaln(sub, video_hidden, &v_a2v_sh, &v_a2v_sc)?;
+                let an_a2v = rms_a.forward_adaln(sub, audio_hidden, &a_a2v_sh, &a_a2v_sc)?;
+                let a2v_out = self.a2v_attn.forward(
+                    sub,
+                    &vn_a2v,
+                    &an_a2v,
+                    Some(inp.ca_v_rope),
+                    Some(inp.ca_a_rope),
+                    idx,
+                    step_idx,
+                    total_steps,
+                    UlyssesMode::Disabled,
+                )?;
+                // Compute v2a BEFORE mutating video_hidden? Wait: canonical LTX-2.5 updates
+                // video_hidden after a2v, and v2a reads the ORIGINAL pre-a2v normalized states
+                // (`v_norm` and `a_norm` computed at section 3 entry)!
+                let (v_v2a_sc, v_v2a_sh) = (cv(2)?, cv(3)?);
+                let (a_v2a_sc, a_v2a_sh, a_gate) = (ca(2)?, ca(3)?, ca(4)?);
+                let vn_v2a = rms_v.forward_adaln(sub, video_hidden, &v_v2a_sh, &v_v2a_sc)?;
+                let an_v2a = rms_a.forward_adaln(sub, audio_hidden, &a_v2a_sh, &a_v2a_sc)?;
+                let v2a_out = self.v2a_attn.forward(
+                    sub,
+                    &an_v2a,
+                    &vn_v2a,
+                    Some(inp.ca_a_rope),
+                    Some(inp.ca_v_rope),
+                    idx,
+                    step_idx,
+                    total_steps,
+                    UlyssesMode::Disabled,
+                )?;
+                gate_residual_in_place(sub, video_hidden, &a2v_out, Some(&v_gate))?;
+                gate_residual_in_place(sub, audio_hidden, &v2a_out, Some(&a_gate))
+            })?;
+
+            // 4.1 Video Feedforward (`ff`: GELU-tanh)
+            s.scope(|sub| {
+                let vn = rms_v.forward_adaln(sub, video_hidden, &v_sh_mlp, &v_sc_mlp)?;
+                let h = gelu_tanh(sub, &self.ff_in.forward(sub, &vn)?)?;
+                let out = self.ff_out.forward(sub, &h)?;
+                gate_residual_in_place(sub, video_hidden, &out, Some(&v_gt_mlp))
+            })?;
+
+            // 4.2 Audio Feedforward (`audio_ff`: GELU-tanh)
+            s.scope(|sub| {
+                let an = rms_a.forward_adaln(sub, audio_hidden, &a_sh_mlp, &a_sc_mlp)?;
+                let h = gelu_tanh(sub, &self.audio_ff_in.forward(sub, &an)?)?;
+                let out = self.audio_ff_out.forward(sub, &h)?;
+                gate_residual_in_place(sub, audio_hidden, &out, Some(&a_gt_mlp))
+            })
+        })
+    }
+}
+
+/// Complete declarative LTX-2.5 model weights — single source of truth for both
+/// `WeightLoader::manifest()` dry-run validation (all 4,091 tensors) and live CPU/CUDA runs.
+#[derive(Debug)]
+pub struct Ltx25Weights {
+    pub config: Ltx25Config,
+    pub pinned: PinnedModule<Ltx25Pinned>,
+    pub blocks: StreamedBlocks<Ltx25Block>,
+}
+
+impl Ltx25Weights {
+    pub fn load(cfg: &Ltx25Config, loader: &WeightLoader) -> strassen::Result<Self> {
+        let vd = cfg.video_dim() as usize;
+        let ad = cfg.audio_dim() as usize;
+        let td = cfg.timestep_embed_dim as usize;
+        let v_ff = cfg.video_ff_dim() as usize;
+        let a_ff = cfg.audio_ff_dim() as usize;
+        let v_heads = cfg.num_attention_heads as usize;
+        let v_hd = cfg.attention_head_dim as usize;
+        let a_heads = cfg.audio_num_attention_heads as usize;
+        let a_hd = cfg.audio_attention_head_dim as usize;
+        let v_mod = cfg.video_mod_params() as usize;
+        let a_mod = cfg.audio_mod_params() as usize;
+        let eps = cfg.norm_eps;
+
+        let pinned = loader.pinned_group("pinned_shared", |l| {
+            let proj_in = l.linear_bias_no_quant("proj_in", cfg.in_channels as usize, vd)?;
+            let audio_proj_in =
+                l.linear_bias_no_quant("audio_proj_in", cfg.audio_in_channels as usize, ad)?;
+            let time_embed = AdaLnSingle::load(l, "time_embed", td, vd, v_mod)?;
+            let audio_time_embed = AdaLnSingle::load(l, "audio_time_embed", td, ad, a_mod)?;
+            let av_ca_video_ss =
+                AdaLnSingle::load(l, "av_cross_attn_video_scale_shift", td, vd, 4)?;
+            let av_ca_video_gate =
+                AdaLnSingle::load(l, "av_cross_attn_video_a2v_gate", td, vd, 1)?;
+            let av_ca_audio_ss =
+                AdaLnSingle::load(l, "av_cross_attn_audio_scale_shift", td, ad, 4)?;
+            let av_ca_audio_gate =
+                AdaLnSingle::load(l, "av_cross_attn_audio_v2a_gate", td, ad, 1)?;
+            let (prompt_adaln, audio_prompt_adaln) =
+                if cfg.prompt_modulation() && cfg.use_prompt_adaln_single {
+                    (
+                        Some(AdaLnSingle::load(l, "prompt_adaln", td, vd, 2)?),
+                        Some(AdaLnSingle::load(l, "audio_prompt_adaln", td, ad, 2)?),
+                    )
+                } else {
+                    (None, None)
+                };
+            let keyframes_abs_pos_embedding = if cfg.use_keyframes_abs_pos_embedding {
+                Some(l.tensor("keyframes_abs_pos_embedding", [1, vd])?)
+            } else {
+                None
+            };
+            let scale_shift_table = l.adaln_table_2d("scale_shift_table", 2, vd)?;
+            let audio_scale_shift_table = l.adaln_table_2d("audio_scale_shift_table", 2, ad)?;
+            let proj_out = l.linear_bias_no_quant("proj_out", vd, cfg.out_channels as usize)?;
+            let audio_proj_out =
+                l.linear_bias_no_quant("audio_proj_out", ad, cfg.audio_out_channels as usize)?;
+            Ok(Ltx25Pinned {
+                proj_in,
+                audio_proj_in,
+                time_embed,
+                audio_time_embed,
+                av_ca_video_ss,
+                av_ca_video_gate,
+                av_ca_audio_ss,
+                av_ca_audio_gate,
+                prompt_adaln,
+                audio_prompt_adaln,
+                keyframes_abs_pos_embedding,
+                scale_shift_table,
+                audio_scale_shift_table,
+                proj_out,
+                audio_proj_out,
+            })
+        })?;
+
+        let blocks = loader.streamed_blocks(
+            cfg.num_layers,
+            |i| format!("transformer_blocks.{i}"),
+            |i, l| {
+                let p = l.pp(format!("transformer_blocks.{i}"));
+            let scale_shift_table = p.adaln_table_2d("scale_shift_table", v_mod, vd)?;
+            let audio_scale_shift_table =
+                p.adaln_table_2d("audio_scale_shift_table", a_mod, ad)?;
+            let (prompt_scale_shift_table, audio_prompt_scale_shift_table) =
+                if cfg.prompt_modulation() {
+                    (
+                        Some(p.adaln_table_2d("prompt_scale_shift_table", 2, vd)?),
+                        Some(p.adaln_table_2d("audio_prompt_scale_shift_table", 2, ad)?),
+                    )
+                } else {
+                    (None, None)
+                };
+            let video_ca_table =
+                p.adaln_table_2d("video_a2v_cross_attn_scale_shift_table", 5, vd)?;
+            let audio_ca_table =
+                p.adaln_table_2d("audio_a2v_cross_attn_scale_shift_table", 5, ad)?;
+
+            let attn1 = Ltx25Attn::load(
+                &p,
+                "attn1",
+                vd,
+                vd,
+                v_heads,
+                v_hd,
+                cfg.attention_bias,
+                cfg.attention_out_bias,
+                cfg.gated_attn,
+                eps,
+            )?;
+            let attn2 = Ltx25Attn::load(
+                &p,
+                "attn2",
+                vd,
+                cfg.cross_attention_dim as usize,
+                v_heads,
+                v_hd,
+                cfg.attention_bias,
+                cfg.attention_out_bias,
+                cfg.gated_attn,
+                eps,
+            )?;
+            let audio_attn1 = Ltx25Attn::load(
+                &p,
+                "audio_attn1",
+                ad,
+                ad,
+                a_heads,
+                a_hd,
+                cfg.attention_bias,
+                cfg.attention_out_bias,
+                cfg.audio_gated_attn,
+                eps,
+            )?;
+            let audio_attn2 = Ltx25Attn::load(
+                &p,
+                "audio_attn2",
+                ad,
+                cfg.audio_cross_attention_dim as usize,
+                a_heads,
+                a_hd,
+                cfg.attention_bias,
+                cfg.attention_out_bias,
+                cfg.audio_gated_attn,
+                eps,
+            )?;
+            let a2v_attn = Ltx25Attn::load(
+                &p,
+                "audio_to_video_attn",
+                vd,
+                ad,
+                a_heads,
+                a_hd,
+                cfg.attention_bias,
+                cfg.attention_out_bias,
+                cfg.gated_attn,
+                eps,
+            )?;
+            let v2a_attn = Ltx25Attn::load(
+                &p,
+                "video_to_audio_attn",
+                ad,
+                vd,
+                a_heads,
+                a_hd,
+                cfg.attention_bias,
+                cfg.attention_out_bias,
+                cfg.audio_gated_attn,
+                eps,
+            )?;
+
+            let ff_in = if cfg.ff_bias {
+                p.linear_bias("ff.net.0.proj", vd, v_ff)?
+            } else {
+                p.linear("ff.net.0.proj", vd, v_ff)?
+            };
+            let ff_out = if cfg.ff_bias {
+                p.linear_bias("ff.net.2", v_ff, vd)?
+            } else {
+                p.linear("ff.net.2", v_ff, vd)?
+            };
+            let audio_ff_in = if cfg.audio_ff_bias {
+                p.linear_bias("audio_ff.net.0.proj", ad, a_ff)?
+            } else {
+                p.linear("audio_ff.net.0.proj", ad, a_ff)?
+            };
+            let audio_ff_out = if cfg.audio_ff_bias {
+                p.linear_bias("audio_ff.net.2", a_ff, ad)?
+            } else {
+                p.linear("audio_ff.net.2", a_ff, ad)?
+            };
+
+            Ok(Ltx25Block {
+                scale_shift_table,
+                audio_scale_shift_table,
+                prompt_scale_shift_table,
+                audio_prompt_scale_shift_table,
+                video_ca_table,
+                audio_ca_table,
+                attn1,
+                attn2,
+                audio_attn1,
+                audio_attn2,
+                a2v_attn,
+                v2a_attn,
+                ff_in,
+                ff_out,
+                audio_ff_in,
+                audio_ff_out,
+                video_dim: vd,
+                audio_dim: ad,
+                cross_attn_mod: cfg.cross_attn_mod,
+                audio_cross_attn_mod: cfg.audio_cross_attn_mod,
+                eps,
+            })
+        })?;
+
+        Ok(Self {
+            config: cfg.clone(),
+            pinned,
+            blocks,
+        })
+    }
+}
+
+// ============================================================================
+// Standard `strassen::model::Pipeline` Implementation (`Ltx25Pipeline`)
+// ============================================================================
+
+/// End-to-end LTX-2.5 dual-stream Audio+Video pipeline built cleanly on `strassen::v1`.
+pub struct Ltx25Pipeline {
+    engine: Arc<Engine>,
+    weights: Ltx25Weights,
+    variant_label: String,
+    use_graphs: bool,
+    scratch_bytes: usize,
+}
+
+/// Return tuple of [`Ltx25Pipeline::denoise_masked`]: `(video_latents_f32, audio_latents_f32,
+/// per_step_ms, step_telemetry)`.
+pub type MaskedDenoiseOutput = (Vec<f32>, Vec<f32>, Vec<f64>, strassen::ctx::StepTelemetry);
+
+impl Ltx25Pipeline {
+    pub fn new(engine: Arc<Engine>, weights: Ltx25Weights, use_graphs: bool) -> Self {
+        let variant_label = Ltx25Model::new(weights.config.clone()).variant_name();
+        Self {
+            engine,
+            weights,
+            variant_label,
+            use_graphs,
+            scratch_bytes: 128 * 1024 * 1024,
+        }
+    }
+
+    pub fn synthetic(
+        engine: Arc<Engine>,
+        config: Ltx25Config,
+        lane: QuantLane,
+        seed: u64,
+        use_graphs: bool,
+    ) -> strassen::Result<Self> {
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), lane, seed);
+        let weights = Ltx25Weights::load(&config, &loader)?;
+        Ok(Self::new(engine, weights, use_graphs))
+    }
+
+    pub fn with_scratch_bytes(mut self, bytes: usize) -> Self {
+        self.scratch_bytes = bytes;
+        self
+    }
+
+    pub fn config(&self) -> &Ltx25Config {
+        &self.weights.config
+    }
+
+    pub fn engine(&self) -> &Arc<Engine> {
+        &self.engine
+    }
+
+    /// Execute a full multi-step Audio+Video denoising pass (supports T2V and I2V per-frame AdaLN).
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise(
+        &mut self,
+        grid: &Ltx25LatentGrid,
+        video_latent_bf16: &[u8],
+        audio_latent_bf16: &[u8],
+        text_video_bf16: &[u8],
+        text_audio_bf16: &[u8],
+        text_tokens: usize,
+        sigmas: &[f64],
+        i2v: bool,
+        quant_policy: QuantPolicy,
+        attn_policy: AttentionPolicy,
+        cb: &mut dyn RunCallbacks,
+    ) -> strassen::Result<(Tensor, Tensor, Vec<f64>, strassen::ctx::StepTelemetry)> {
+        let cfg = self.weights.config.clone();
+        let (vd, ad, td) = (
+            cfg.video_dim() as usize,
+            cfg.audio_dim() as usize,
+            cfg.timestep_embed_dim as usize,
+        );
+        let (v_heads, v_hd) = (
+            cfg.num_attention_heads as usize,
+            cfg.attention_head_dim as usize,
+        );
+        let (a_heads, a_hd) = (
+            cfg.audio_num_attention_heads as usize,
+            cfg.audio_attention_head_dim as usize,
+        );
+        let (tv, ta) = (grid.video_tokens(), grid.audio_tokens());
+        let mod_frames = if i2v { grid.latent_frames } else { 1 };
+
+        let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.scratch_bytes)?
+            .with_quant_policy(quant_policy)
+            .with_attn_policy(attn_policy)
+            .with_cancel(cb.cancel_token());
+
+        let mut video_lat = ctx.from_host_bf16(video_latent_bf16, [tv, cfg.in_channels as usize])?;
+        let mut audio_lat =
+            ctx.from_host_bf16(audio_latent_bf16, [ta, cfg.audio_in_channels as usize])?;
+        let text_v = ctx.from_host_bf16(text_video_bf16, [text_tokens, vd])?;
+        let text_a = ctx.from_host_bf16(text_audio_bf16, [text_tokens, ad])?;
+        let ones_f0 = if i2v && cfg.use_keyframes_abs_pos_embedding {
+            Some(ctx.from_host_f32_as_bf16(
+                &vec![1.0f32; grid.tokens_per_frame() * vd],
+                [grid.tokens_per_frame(), vd],
+            )?)
+        } else {
+            None
+        };
+
+        // Precompute 3D video, 1D audio, and 1D cross-modal split-half per-head RoPE tables.
+        let (v_cos, v_sin) = build_video_rope_tables(
+            &cfg,
+            grid.latent_frames,
+            grid.latent_height,
+            grid.latent_width,
+            grid.fps,
+        );
+        let v_rope = RopeTable::from_cos_sin(
+            ctx.from_host_f32(&v_cos, [tv, v_heads, v_hd / 2])?,
+            ctx.from_host_f32(&v_sin, [tv, v_heads, v_hd / 2])?,
+            v_hd,
+            RopeLayout::SplitHalf,
+        )?;
+        let (a_cos, a_sin) = build_audio_rope_tables(&cfg, ta);
+        let a_rope = RopeTable::from_cos_sin(
+            ctx.from_host_f32(&a_cos, [ta, a_heads, a_hd / 2])?,
+            ctx.from_host_f32(&a_sin, [ta, a_heads, a_hd / 2])?,
+            a_hd,
+            RopeLayout::SplitHalf,
+        )?;
+        let (cav_cos, cav_sin) = build_cross_attn_video_rope_tables(
+            &cfg,
+            grid.latent_frames,
+            grid.latent_height,
+            grid.latent_width,
+            grid.fps,
+        );
+        let ca_v_rope = RopeTable::from_cos_sin(
+            ctx.from_host_f32(&cav_cos, [tv, a_heads, a_hd / 2])?,
+            ctx.from_host_f32(&cav_sin, [tv, a_heads, a_hd / 2])?,
+            a_hd,
+            RopeLayout::SplitHalf,
+        )?;
+        let (caa_cos, caa_sin) = build_cross_attn_audio_rope_tables(&cfg, ta);
+        let ca_a_rope = RopeTable::from_cos_sin(
+            ctx.from_host_f32(&caa_cos, [ta, a_heads, a_hd / 2])?,
+            ctx.from_host_f32(&caa_sin, [ta, a_heads, a_hd / 2])?,
+            a_hd,
+            RopeLayout::SplitHalf,
+        )?;
+
+        // Allocate fixed-address persistent buffers ONCE so StepGraph VAs remain 100% invariant.
+        let mut video_hidden = ctx.alloc_persistent([tv, vd], DType::Bf16)?;
+        let mut audio_hidden = ctx.alloc_persistent([ta, ad], DType::Bf16)?;
+        let mut temb_emb_v = ctx.alloc_persistent([mod_frames, vd], DType::Bf16)?;
+        let mut temb_v =
+            ctx.alloc_persistent([mod_frames, cfg.video_mod_params() as usize * vd], DType::Bf16)?;
+        let mut temb_emb_a = ctx.alloc_persistent([1, ad], DType::Bf16)?;
+        let mut temb_a =
+            ctx.alloc_persistent([1, cfg.audio_mod_params() as usize * ad], DType::Bf16)?;
+        let mut temb_prompt_v = if self.weights.pinned.prompt_adaln.is_some() {
+            Some(ctx.alloc_persistent([1, 2 * vd], DType::Bf16)?)
+        } else {
+            None
+        };
+        let mut temb_prompt_a = if self.weights.pinned.audio_prompt_adaln.is_some() {
+            Some(ctx.alloc_persistent([1, 2 * ad], DType::Bf16)?)
+        } else {
+            None
+        };
+        let temb_ca_v = ctx.alloc_persistent([1, 5 * vd], DType::Bf16)?;
+        let temb_ca_a = ctx.alloc_persistent([1, 5 * ad], DType::Bf16)?;
+
+        let mut step_graph = StepGraph::new(self.use_graphs);
+        let gh = geometry_hash(&[tv, ta, text_tokens, mod_frames, vd, ad]);
+        let num_steps = sigmas.len().saturating_sub(1);
+        let mut per_step_ms = Vec::with_capacity(num_steps);
+        let gate_factor = cfg.cross_attn_gate_scale_factor() as f32;
+
+        for (step_idx, win) in sigmas.windows(2).enumerate() {
+            ctx.check_cancelled()?;
+            let step_t0 = Instant::now();
+            ctx.begin_step();
+
+            let (sigma_now, sigma_next) = (win[0], win[1]);
+            let dt = (sigma_next - sigma_now) as f32;
+            let plan = if i2v {
+                PerFrameModulationPlan::image_to_video(grid, sigma_now, cfg.timestep_scale_multiplier)
+            } else {
+                PerFrameModulationPlan::uniform_t2v(sigma_now, cfg.timestep_scale_multiplier)
+            };
+
+            // 1. Prefix: input projections + optional frame-0 keyframe pos emb + timestep MLPs.
+            {
+                #[cfg(feature = "cuda")]
+                let _pin = self.weights.pinned.acquire_pin(&ctx)?;
+
+                self.weights
+                    .pinned
+                    .proj_in
+                    .forward_into(&ctx, &video_lat, &mut video_hidden)?;
+                if plan.mark_first_frame_keyframe
+                    && let (Some(kf), Some(ones0)) =
+                        (&self.weights.pinned.keyframes_abs_pos_embedding, &ones_f0)
+                {
+                    let mut f0 = video_hidden.narrow(0, 0, grid.tokens_per_frame())?;
+                    gate_residual_in_place(&ctx, &mut f0, ones0, Some(kf.as_tensor()))?;
+                }
+                self.weights
+                    .pinned
+                    .audio_proj_in
+                    .forward_into(&ctx, &audio_lat, &mut audio_hidden)?;
+
+                let t_v = ctx.from_host_bf16(
+                    &ltx25_timesteps_sinusoidal_bf16(&plan.frame_timesteps, td),
+                    [mod_frames, td],
+                )?;
+                self.weights.pinned.time_embed.forward_into(
+                    &ctx,
+                    &t_v,
+                    Some(&mut temb_emb_v),
+                    &mut temb_v,
+                )?;
+
+                let t_a = ctx.from_host_bf16(
+                    &ltx25_timesteps_sinusoidal_bf16(&[plan.audio_sigma], td),
+                    [1, td],
+                )?;
+                self.weights.pinned.audio_time_embed.forward_into(
+                    &ctx,
+                    &t_a,
+                    Some(&mut temb_emb_a),
+                    &mut temb_a,
+                )?;
+
+                let t_v_scalar = ctx.from_host_bf16(
+                    &ltx25_timesteps_sinusoidal_bf16(&[plan.video_sigma], td),
+                    [1, td],
+                )?;
+                if let (Some(pa), Some(buf)) =
+                    (&self.weights.pinned.prompt_adaln, &mut temb_prompt_v)
+                {
+                    pa.forward_into(&ctx, &t_v_scalar, None, buf)?;
+                }
+                if let (Some(pa), Some(buf)) =
+                    (&self.weights.pinned.audio_prompt_adaln, &mut temb_prompt_a)
+                {
+                    pa.forward_into(&ctx, &t_a, None, buf)?;
+                }
+
+                // Cross-modal AV modulation written directly into `[0..4*d]` and `[4*d..5*d]` slices
+                // of fixed persistent `temb_ca_v` and `temb_ca_a`!
+                let mut ca_v_ss = temb_ca_v.narrow(1, 0, 4 * vd)?;
+                let mut ca_v_gt = temb_ca_v.narrow(1, 4 * vd, vd)?;
+                let t_ca_v_gt = ctx.from_host_bf16(
+                    &ltx25_timesteps_sinusoidal_bf16(&[plan.audio_sigma * gate_factor], td),
+                    [1, td],
+                )?;
+                self.weights
+                    .pinned
+                    .av_ca_video_ss
+                    .forward_into(&ctx, &t_a, None, &mut ca_v_ss)?;
+                self.weights
+                    .pinned
+                    .av_ca_video_gate
+                    .forward_into(&ctx, &t_ca_v_gt, None, &mut ca_v_gt)?;
+
+                let mut ca_a_ss = temb_ca_a.narrow(1, 0, 4 * ad)?;
+                let mut ca_a_gt = temb_ca_a.narrow(1, 4 * ad, ad)?;
+                let t_ca_a_gt = ctx.from_host_bf16(
+                    &ltx25_timesteps_sinusoidal_bf16(&[plan.video_sigma * gate_factor], td),
+                    [1, td],
+                )?;
+                self.weights
+                    .pinned
+                    .av_ca_audio_ss
+                    .forward_into(&ctx, &t_v_scalar, None, &mut ca_a_ss)?;
+                self.weights
+                    .pinned
+                    .av_ca_audio_gate
+                    .forward_into(&ctx, &t_ca_a_gt, None, &mut ca_a_gt)?;
+            }
+
+            // 2. Execute all 48 dual-stream Audio+Video blocks via StreamedBlocks + StepGraph!
+            let step_inp = StepInputs {
+                temb_v: &temb_v,
+                temb_a: &temb_a,
+                temb_prompt_v: temb_prompt_v.as_ref(),
+                temb_prompt_a: temb_prompt_a.as_ref(),
+                temb_ca_v: &temb_ca_v,
+                temb_ca_a: &temb_ca_a,
+                text_v: &text_v,
+                text_a: &text_a,
+                v_rope: &v_rope,
+                a_rope: &a_rope,
+                ca_v_rope: &ca_v_rope,
+                ca_a_rope: &ca_a_rope,
+                mod_frames,
+                mod_audio_frames: 1,
+            };
+            self.weights.blocks.for_each_with_geometry(
+                &mut ctx,
+                gh,
+                Some(&mut step_graph),
+                |c, idx, blk| {
+                    blk.forward(
+                        c,
+                        idx,
+                        step_idx,
+                        num_steps,
+                        &mut video_hidden,
+                        &mut audio_hidden,
+                        &step_inp,
+                    )
+                },
+            )?;
+
+            // 3. Final output heads + rectified-flow Euler step (I2V holds frame 0 clean!).
+            {
+                #[cfg(feature = "cuda")]
+                let _pin = self.weights.pinned.acquire_pin(&ctx)?;
+                ctx.scope(|s| {
+                    let mf_v = self
+                        .weights
+                        .pinned
+                        .scale_shift_table
+                        .add_to_temb(s, Some(&temb_emb_v), mod_frames)?;
+                    let v_sh = mf_v.narrow(0, 0, 1)?.squeeze(0)?;
+                    let v_sc = mf_v.narrow(0, 1, 1)?.squeeze(0)?;
+                    let v_norm = LayerNorm::no_affine(vd, cfg.norm_eps)
+                        .forward_adaln(s, &video_hidden, &v_sh, &v_sc)?;
+                    let v_pred = self.weights.pinned.proj_out.forward(s, &v_norm)?;
+
+                    if i2v && grid.latent_frames > 1 {
+                        let skip = grid.tokens_per_frame();
+                        let mut v_tail = video_lat.narrow(0, skip, tv - skip)?;
+                        let p_tail = v_pred.narrow(0, skip, tv - skip)?;
+                        euler_step_in_place(s, &mut v_tail, &p_tail, dt)?;
+                    } else {
+                        euler_step_in_place(s, &mut video_lat, &v_pred, dt)?;
+                    }
+
+                    let mf_a = self
+                        .weights
+                        .pinned
+                        .audio_scale_shift_table
+                        .add_to_temb(s, Some(&temb_emb_a), 1)?;
+                    let a_sh = mf_a.narrow(0, 0, 1)?.squeeze(0)?;
+                    let a_sc = mf_a.narrow(0, 1, 1)?.squeeze(0)?;
+                    let a_norm = LayerNorm::no_affine(ad, cfg.norm_eps)
+                        .forward_adaln(s, &audio_hidden, &a_sh, &a_sc)?;
+                    let a_pred = self.weights.pinned.audio_proj_out.forward(s, &a_norm)?;
+                    euler_step_in_place(s, &mut audio_lat, &a_pred, dt)
+                })?;
+            }
+
+            self.engine.sync_compute()?;
+            if ctx.scratch().cursor() != 0 {
+                return Err(strassen::Error::Schedule(format!(
+                    "LTX-2.5 scratch arena leaked {} bytes at end of step {step_idx}",
+                    ctx.scratch().cursor()
+                )));
+            }
+            per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
+            cb.on_progress(step_idx, num_steps, sigma_now);
+        }
+
+        Ok((video_lat, audio_lat, per_step_ms, ctx.telemetry()))
+    }
+
+    /// Execute masked Audio+Video denoising with [`TemporalRegionMask`], per-frame video +
+    /// per-token audio AdaLN modulation, and strict-FP32 [`ancestral_euler_step`] updates
+    /// (`eta = 1.0` Stage 1 canvas / `eta = 0.0` Stage 2 refine).
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_masked(
+        &mut self,
+        mask: &TemporalRegionMask,
+        clean_video_f32: &[f32],
+        clean_audio_f32: &[f32],
+        initial_video_f32: &[f32],
+        initial_audio_f32: &[f32],
+        text_video_f32: &[f32],
+        text_audio_f32: &[f32],
+        text_tokens: usize,
+        sigmas: &[f64],
+        eta: f64,
+        seed: u64,
+        step_offset: usize,
+        quant_policy: QuantPolicy,
+        attn_policy: AttentionPolicy,
+        cb: &mut dyn RunCallbacks,
+    ) -> Result<MaskedDenoiseOutput> {
+        let cfg = self.weights.config.clone();
+        let grid = mask.grid;
+        let (vd, ad, td) = (
+            cfg.video_dim() as usize,
+            cfg.audio_dim() as usize,
+            cfg.timestep_embed_dim as usize,
+        );
+        let (v_c, a_c) = (cfg.in_channels as usize, cfg.audio_in_channels as usize);
+        let (v_heads, v_hd) = (
+            cfg.num_attention_heads as usize,
+            cfg.attention_head_dim as usize,
+        );
+        let (a_heads, a_hd) = (
+            cfg.audio_num_attention_heads as usize,
+            cfg.audio_attention_head_dim as usize,
+        );
+        let (tv, ta) = (grid.video_tokens(), grid.audio_tokens());
+
+        if clean_video_f32.len() != tv * v_c || initial_video_f32.len() != tv * v_c {
+            return Err(Ltx25Error::Grid(format!(
+                "denoise_masked video buffer len mismatch (expected {}, got clean={} init={})",
+                tv * v_c,
+                clean_video_f32.len(),
+                initial_video_f32.len()
+            )));
+        }
+        if clean_audio_f32.len() != ta * a_c || initial_audio_f32.len() != ta * a_c {
+            return Err(Ltx25Error::Grid(format!(
+                "denoise_masked audio buffer len mismatch (expected {}, got clean={} init={})",
+                ta * a_c,
+                clean_audio_f32.len(),
+                initial_audio_f32.len()
+            )));
+        }
+
+        let probe_plan = mask.modulation_plan(&cfg, sigmas.first().copied().unwrap_or(1.0));
+        let mod_frames = probe_plan.mod_rows;
+        let uniform_audio = mask
+            .audio_token_mask
+            .first()
+            .is_some_and(|&a0| mask.audio_token_mask.iter().all(|&m| (m - a0).abs() <= 1e-6));
+        let mod_audio_frames = if uniform_audio { 1 } else { ta };
+
+        let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.scratch_bytes)?
+            .with_quant_policy(quant_policy)
+            .with_attn_policy(attn_policy)
+            .with_cancel(cb.cancel_token());
+
+        let text_v = ctx.from_host_f32_as_bf16(text_video_f32, [text_tokens, vd])?;
+        let text_a = ctx.from_host_f32_as_bf16(text_audio_f32, [text_tokens, ad])?;
+        let ones_f0 = if mask.mark_first_frame_keyframe && cfg.use_keyframes_abs_pos_embedding {
+            Some(ctx.from_host_f32_as_bf16(
+                &vec![1.0_f32; grid.tokens_per_frame() * vd],
+                [grid.tokens_per_frame(), vd],
+            )?)
+        } else {
+            None
+        };
+
+        let (v_cos, v_sin) = build_video_rope_tables(
+            &cfg,
+            grid.latent_frames,
+            grid.latent_height,
+            grid.latent_width,
+            grid.fps,
+        );
+        let v_rope = RopeTable::from_cos_sin(
+            ctx.from_host_f32(&v_cos, [tv, v_heads, v_hd / 2])?,
+            ctx.from_host_f32(&v_sin, [tv, v_heads, v_hd / 2])?,
+            v_hd,
+            RopeLayout::SplitHalf,
+        )?;
+        let (a_cos, a_sin) = build_audio_rope_tables(&cfg, ta);
+        let a_rope = RopeTable::from_cos_sin(
+            ctx.from_host_f32(&a_cos, [ta, a_heads, a_hd / 2])?,
+            ctx.from_host_f32(&a_sin, [ta, a_heads, a_hd / 2])?,
+            a_hd,
+            RopeLayout::SplitHalf,
+        )?;
+        let (cav_cos, cav_sin) = build_cross_attn_video_rope_tables(
+            &cfg,
+            grid.latent_frames,
+            grid.latent_height,
+            grid.latent_width,
+            grid.fps,
+        );
+        let ca_v_rope = RopeTable::from_cos_sin(
+            ctx.from_host_f32(&cav_cos, [tv, a_heads, a_hd / 2])?,
+            ctx.from_host_f32(&cav_sin, [tv, a_heads, a_hd / 2])?,
+            a_hd,
+            RopeLayout::SplitHalf,
+        )?;
+        let (caa_cos, caa_sin) = build_cross_attn_audio_rope_tables(&cfg, ta);
+        let ca_a_rope = RopeTable::from_cos_sin(
+            ctx.from_host_f32(&caa_cos, [ta, a_heads, a_hd / 2])?,
+            ctx.from_host_f32(&caa_sin, [ta, a_heads, a_hd / 2])?,
+            a_hd,
+            RopeLayout::SplitHalf,
+        )?;
+
+        let mut video_hidden = ctx.alloc_persistent([tv, vd], DType::Bf16)?;
+        let mut audio_hidden = ctx.alloc_persistent([ta, ad], DType::Bf16)?;
+        let mut temb_emb_v = ctx.alloc_persistent([mod_frames, vd], DType::Bf16)?;
+        let mut temb_v =
+            ctx.alloc_persistent([mod_frames, cfg.video_mod_params() as usize * vd], DType::Bf16)?;
+        let mut temb_emb_a = ctx.alloc_persistent([mod_audio_frames, ad], DType::Bf16)?;
+        let mut temb_a = ctx.alloc_persistent(
+            [mod_audio_frames, cfg.audio_mod_params() as usize * ad],
+            DType::Bf16,
+        )?;
+        let mut temb_prompt_v = if self.weights.pinned.prompt_adaln.is_some() {
+            Some(ctx.alloc_persistent([1, 2 * vd], DType::Bf16)?)
+        } else {
+            None
+        };
+        let mut temb_prompt_a = if self.weights.pinned.audio_prompt_adaln.is_some() {
+            Some(ctx.alloc_persistent([1, 2 * ad], DType::Bf16)?)
+        } else {
+            None
+        };
+        let temb_ca_v = ctx.alloc_persistent([1, 5 * vd], DType::Bf16)?;
+        let temb_ca_a = ctx.alloc_persistent([1, 5 * ad], DType::Bf16)?;
+
+        let mut step_graph = StepGraph::new(self.use_graphs);
+        let gh = geometry_hash(&[tv, ta, text_tokens, mod_frames, mod_audio_frames, vd, ad]);
+        let num_steps = sigmas.len().saturating_sub(1);
+        let mut per_step_ms = Vec::with_capacity(num_steps);
+        let gate_factor = cfg.cross_attn_gate_scale_factor() as f32;
+
+        let v_ch_mask = mask.video_channel_mask(v_c);
+        let a_ch_mask = mask.audio_channel_mask(a_c);
+        let mut state_v = initial_video_f32.to_vec();
+        let mut state_a = initial_audio_f32.to_vec();
+        TemporalRegionMask::apply_hard_lock_f32(&mut state_v, clean_video_f32, &v_ch_mask)?;
+        TemporalRegionMask::apply_hard_lock_f32(&mut state_a, clean_audio_f32, &a_ch_mask)?;
+
+        for (step_idx, win) in sigmas.windows(2).enumerate() {
+            ctx.check_cancelled()?;
+            let step_t0 = Instant::now();
+            ctx.begin_step();
+
+            let (sigma_now, sigma_next) = (win[0], win[1]);
+            let plan = mask.modulation_plan(&cfg, sigma_now);
+
+            // 1. Prefix: input projections + optional frame-0 keyframe pos emb + timestep MLPs.
+            {
+                #[cfg(feature = "cuda")]
+                let _pin = self.weights.pinned.acquire_pin(&ctx)?;
+
+                ctx.scope(|s| {
+                    let video_lat_bf16 = s.from_host_f32_as_bf16(&state_v, [tv, v_c])?;
+                    let audio_lat_bf16 = s.from_host_f32_as_bf16(&state_a, [ta, a_c])?;
+
+                    self.weights
+                        .pinned
+                        .proj_in
+                        .forward_into(s, &video_lat_bf16, &mut video_hidden)?;
+                    if plan.mark_first_frame_keyframe
+                        && let (Some(kf), Some(ones0)) =
+                            (&self.weights.pinned.keyframes_abs_pos_embedding, &ones_f0)
+                    {
+                        let mut f0 = video_hidden.narrow(0, 0, grid.tokens_per_frame())?;
+                        gate_residual_in_place(s, &mut f0, ones0, Some(kf.as_tensor()))?;
+                    }
+                    self.weights
+                        .pinned
+                        .audio_proj_in
+                        .forward_into(s, &audio_lat_bf16, &mut audio_hidden)?;
+
+                    let t_v = s.from_host_bf16(
+                        &ltx25_timesteps_sinusoidal_bf16(&plan.frame_timesteps, td),
+                        [mod_frames, td],
+                    )?;
+                    self.weights.pinned.time_embed.forward_into(
+                        s,
+                        &t_v,
+                        Some(&mut temb_emb_v),
+                        &mut temb_v,
+                    )?;
+
+                    let audio_ts = if mod_audio_frames == 1 {
+                        vec![plan.audio_sigma]
+                    } else {
+                        mask.audio_token_timesteps(&cfg, sigma_now)
+                    };
+                    let t_a_rows = s.from_host_bf16(
+                        &ltx25_timesteps_sinusoidal_bf16(&audio_ts, td),
+                        [mod_audio_frames, td],
+                    )?;
+                    self.weights.pinned.audio_time_embed.forward_into(
+                        s,
+                        &t_a_rows,
+                        Some(&mut temb_emb_a),
+                        &mut temb_a,
+                    )?;
+
+                    let t_v_scalar = s.from_host_bf16(
+                        &ltx25_timesteps_sinusoidal_bf16(&[plan.video_sigma], td),
+                        [1, td],
+                    )?;
+                    let t_a_scalar = s.from_host_bf16(
+                        &ltx25_timesteps_sinusoidal_bf16(&[plan.audio_sigma], td),
+                        [1, td],
+                    )?;
+                    if let (Some(pa), Some(buf)) =
+                        (&self.weights.pinned.prompt_adaln, &mut temb_prompt_v)
+                    {
+                        pa.forward_into(s, &t_v_scalar, None, buf)?;
+                    }
+                    if let (Some(pa), Some(buf)) =
+                        (&self.weights.pinned.audio_prompt_adaln, &mut temb_prompt_a)
+                    {
+                        pa.forward_into(s, &t_a_scalar, None, buf)?;
+                    }
+
+                    let mut ca_v_ss = temb_ca_v.narrow(1, 0, 4 * vd)?;
+                    let mut ca_v_gt = temb_ca_v.narrow(1, 4 * vd, vd)?;
+                    let t_ca_v_gt = s.from_host_bf16(
+                        &ltx25_timesteps_sinusoidal_bf16(&[plan.audio_sigma * gate_factor], td),
+                        [1, td],
+                    )?;
+                    self.weights
+                        .pinned
+                        .av_ca_video_ss
+                        .forward_into(s, &t_a_scalar, None, &mut ca_v_ss)?;
+                    self.weights
+                        .pinned
+                        .av_ca_video_gate
+                        .forward_into(s, &t_ca_v_gt, None, &mut ca_v_gt)?;
+
+                    let mut ca_a_ss = temb_ca_a.narrow(1, 0, 4 * ad)?;
+                    let mut ca_a_gt = temb_ca_a.narrow(1, 4 * ad, ad)?;
+                    let t_ca_a_gt = s.from_host_bf16(
+                        &ltx25_timesteps_sinusoidal_bf16(&[plan.video_sigma * gate_factor], td),
+                        [1, td],
+                    )?;
+                    self.weights
+                        .pinned
+                        .av_ca_audio_ss
+                        .forward_into(s, &t_v_scalar, None, &mut ca_a_ss)?;
+                    self.weights
+                        .pinned
+                        .av_ca_audio_gate
+                        .forward_into(s, &t_ca_a_gt, None, &mut ca_a_gt)
+                })?;
+            }
+
+            // 2. Execute all dual-stream Audio+Video blocks via StreamedBlocks + StepGraph.
+            let step_inp = StepInputs {
+                temb_v: &temb_v,
+                temb_a: &temb_a,
+                temb_prompt_v: temb_prompt_v.as_ref(),
+                temb_prompt_a: temb_prompt_a.as_ref(),
+                temb_ca_v: &temb_ca_v,
+                temb_ca_a: &temb_ca_a,
+                text_v: &text_v,
+                text_a: &text_a,
+                v_rope: &v_rope,
+                a_rope: &a_rope,
+                ca_v_rope: &ca_v_rope,
+                ca_a_rope: &ca_a_rope,
+                mod_frames,
+                mod_audio_frames,
+            };
+            self.weights.blocks.for_each_with_geometry(
+                &mut ctx,
+                gh,
+                Some(&mut step_graph),
+                |c, idx, blk| {
+                    blk.forward(
+                        c,
+                        idx,
+                        step_idx,
+                        num_steps,
+                        &mut video_hidden,
+                        &mut audio_hidden,
+                        &step_inp,
+                    )
+                },
+            )?;
+
+            // 3. Final output heads -> FP32 velocities -> strict-FP32 ancestral Euler step.
+            let (v_vel_f32, a_vel_f32) = {
+                #[cfg(feature = "cuda")]
+                let _pin = self.weights.pinned.acquire_pin(&ctx)?;
+                ctx.scope(|s| {
+                    let mf_v = self
+                        .weights
+                        .pinned
+                        .scale_shift_table
+                        .add_to_temb(s, Some(&temb_emb_v), mod_frames)?;
+                    let v_sh = mf_v.narrow(0, 0, 1)?.squeeze(0)?;
+                    let v_sc = mf_v.narrow(0, 1, 1)?.squeeze(0)?;
+                    let v_norm = LayerNorm::no_affine(vd, cfg.norm_eps)
+                        .forward_adaln(s, &video_hidden, &v_sh, &v_sc)?;
+                    let v_pred = self.weights.pinned.proj_out.forward(s, &v_norm)?;
+                    let v_vel = s.to_host_f32(&v_pred)?;
+
+                    let mf_a = self.weights.pinned.audio_scale_shift_table.add_to_temb(
+                        s,
+                        Some(&temb_emb_a),
+                        mod_audio_frames,
+                    )?;
+                    let a_sh = mf_a.narrow(0, 0, 1)?.squeeze(0)?;
+                    let a_sc = mf_a.narrow(0, 1, 1)?.squeeze(0)?;
+                    let a_norm = LayerNorm::no_affine(ad, cfg.norm_eps)
+                        .forward_adaln(s, &audio_hidden, &a_sh, &a_sc)?;
+                    let a_pred = self.weights.pinned.audio_proj_out.forward(s, &a_norm)?;
+                    let a_vel = s.to_host_f32(&a_pred)?;
+                    Ok((v_vel, a_vel))
+                })?
+            };
+
+            let anc_seed = seed.wrapping_add(LTX25_ANCESTRAL_SEED_OFFSET);
+            let global_step = (step_offset + step_idx) as u64;
+            ancestral_euler_step(
+                &mut state_v,
+                &v_vel_f32,
+                clean_video_f32,
+                &v_ch_mask,
+                sigma_now,
+                sigma_next,
+                eta,
+                Ltx25NoiseDraw::new(anc_seed, global_step, LTX25_VIDEO_NOISE_STREAM),
+            )?;
+            ancestral_euler_step(
+                &mut state_a,
+                &a_vel_f32,
+                clean_audio_f32,
+                &a_ch_mask,
+                sigma_now,
+                sigma_next,
+                eta,
+                Ltx25NoiseDraw::new(anc_seed, global_step, LTX25_AUDIO_NOISE_STREAM),
+            )?;
+
+            self.engine.sync_compute()?;
+            if ctx.scratch().cursor() != 0 {
+                return Err(Ltx25Error::Dit(strassen::Error::Schedule(format!(
+                    "LTX-2.5 scratch arena leaked {} bytes at end of masked step {step_idx}",
+                    ctx.scratch().cursor()
+                ))));
+            }
+            per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
+            cb.on_progress(step_idx, num_steps, sigma_now);
+        }
+
+        Ok((state_v, state_a, per_step_ms, ctx.telemetry()))
+    }
+}
+
+impl Pipeline for Ltx25Pipeline {
+    fn family(&self) -> ModelFamily {
+        ModelFamily::Ltx25
+    }
+
+    fn variant(&self) -> &str {
+        &self.variant_label
+    }
+
+    fn supported_tasks(&self) -> &[TaskKind] {
+        &[
+            TaskKind::TextToVideo,
+            TaskKind::ImageToVideo,
+            TaskKind::AudioVideo,
+            TaskKind::VideoRetake,
+        ]
+    }
+
+    fn generate(
+        &mut self,
+        req: &GenerateRequest,
+        cb: &mut dyn RunCallbacks,
+    ) -> strassen::Result<GenerateOutput> {
+        if !self.supports_task(req.task) {
+            return Err(strassen::Error::Unsupported(format!(
+                "Ltx25Pipeline does not support task {:?}",
+                req.task
+            )));
+        }
+        let fps = req.fps.map(f64::from).unwrap_or(LTX25_FPS);
+        let grid = Ltx25LatentGrid::from_pixels(req.frames, req.height, req.width, fps)
+            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+        let cfg = &self.weights.config;
+        let (tv, ta) = (grid.video_tokens(), grid.audio_tokens());
+        let (vd, ad) = (cfg.video_dim() as usize, cfg.audio_dim() as usize);
+        let text_tokens = 8usize;
+
+        let video_bf16 = deterministic_bf16_vec(req.seed, tv * cfg.in_channels as usize, 1.0);
+        let audio_bf16 =
+            deterministic_bf16_vec(req.seed ^ 0x1111, ta * cfg.audio_in_channels as usize, 1.0);
+        let text_v_bf16 = deterministic_bf16_vec(req.seed ^ 0x2222, text_tokens * vd, 0.25);
+        let text_a_bf16 = deterministic_bf16_vec(req.seed ^ 0x3333, text_tokens * ad, 0.25);
+
+        let sigmas = build_ltx25_schedule(&Ltx25ScheduleKind::FullRectified {
+            steps: req.steps.max(1),
+            shift: 1.0,
+        });
+        let i2v = matches!(req.task, TaskKind::ImageToVideo | TaskKind::VideoRetake);
+        let (v_lat, a_lat, _, telemetry) = self.denoise(
+            &grid,
+            &video_bf16,
+            &audio_bf16,
+            &text_v_bf16,
+            &text_a_bf16,
+            text_tokens,
+            &sigmas,
+            i2v,
+            req.quant_policy.clone(),
+            req.attn_policy.clone(),
+            cb,
+        )?;
+        Ok(GenerateOutput::new(telemetry)
+            .with_latents(v_lat)
+            .with_audio(a_lat))
+    }
+}
+
+// ============================================================================
+// Benchmark & Parity Configuration, Helpers, and CUDA Entry Point
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct Ltx25BenchConfig {
+    pub store_path: Option<PathBuf>,
+    pub synthetic: bool,
+    pub load_inputs: Option<PathBuf>,
+    pub sidecar_path: PathBuf,
+    pub device: i32,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    pub fps: f64,
+    pub text_tokens: u32,
+    pub steps: Option<usize>,
+    pub refine: bool,
+    pub i2v: bool,
+    pub seed: u64,
+    pub vram_limit_bytes: Option<u64>,
+    pub use_vmm: bool,
+    pub use_graphs: bool,
+    pub dump_latent: Option<PathBuf>,
+    pub dump_audio_latent: Option<PathBuf>,
+    pub process_init_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Ltx25BenchReport {
+    pub variant: String,
+    pub sm_code: u32,
+    pub synthetic_weights: bool,
+    pub use_vmm: bool,
+    pub use_graphs: bool,
+    pub i2v_per_frame: bool,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    pub fps: f64,
+    pub video_tokens: usize,
+    pub audio_tokens: usize,
+    pub text_tokens: usize,
+    pub mod_frames: usize,
+    pub steps: usize,
+    pub blocks: usize,
+    pub weight_bytes: u64,
+    pub activation_bytes: u64,
+    pub process_init_ms: f64,
+    pub disk_load_ms: f64,
+    pub disk_bytes_read: u64,
+    pub disk_gbps: f64,
+    pub initial_upload_ms: f64,
+    pub graph_capture_ms: f64,
+    pub per_step_ms: Vec<f64>,
+    pub step0_ms: f64,
+    pub steady_step_ms: f64,
+    pub mean_block_ms: f64,
+    pub h2d_bytes_moved: u64,
+    pub h2d_bytes_per_step: Vec<u64>,
+    pub evictions: u64,
+    pub prefetch_stall_ms: f64,
+    pub peak_vram_bytes: u64,
+    pub peak_vram_gib: f64,
+    pub peak_host_rss_bytes: u64,
+    pub non_finite_count: usize,
+    pub latent_l2_norm: f64,
+    pub total_denoise_ms: f64,
+    pub audio_latent_l2_norm: f64,
+    pub video_latent_stats: LatentStats,
+    pub audio_latent_stats: LatentStats,
+    pub dumped_latent_path: Option<String>,
+    pub dumped_audio_latent_path: Option<String>,
+}
+
+/// Exact Diffusers `Timesteps(num_channels=dim, flip_sin_to_cos=True, downscale_freq_shift=0)`.
+pub fn ltx25_timesteps_sinusoidal_bf16(scaled_values: &[f32], dim: usize) -> Vec<u8> {
+    sinusoidal_timestep_embedding_bf16(
+        scaled_values,
+        dim,
+        SinusoidalTimestepConfig::unscaled_f64(),
+    )
+    .expect("ltx25_timesteps_sinusoidal_bf16 requires finite timesteps and positive even dim")
+}
+
+pub fn read_peak_host_rss_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    return rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0)
+                        .saturating_mul(1024);
+                }
+            }
+        }
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+pub fn load_input_tensor_bf16(path: &Path, expected_elems: usize) -> Result<Vec<u8>> {
+    let raw = std::fs::read(path)?;
+    if raw.len() == expected_elems * 2 {
+        return Ok(raw);
+    }
+    if raw.len() == expected_elems * 4 {
+        let mut out = Vec::with_capacity(expected_elems * 2);
+        for &[b0, b1, b2, b3] in raw.as_chunks::<4>().0 {
+            out.extend_from_slice(&f32_to_bf16_bits(f32::from_le_bytes([b0, b1, b2, b3])).to_le_bytes());
+        }
+        return Ok(out);
+    }
+    Err(Ltx25Error::Config(format!(
+        "input file {} has {} bytes, expected {} (bf16) or {} (f32) for {} elements",
+        path.display(),
+        raw.len(),
+        expected_elems * 2,
+        expected_elems * 4,
+        expected_elems
+    )))
+}
+
+#[cfg(feature = "cuda")]
+pub fn run_cuda_benchmark(cfg: &Ltx25BenchConfig) -> Result<Ltx25BenchReport> {
+    use std::fs::File;
+    use std::io::Write;
+
+    use strassen::engine::EngineConfig;
+    use strassen::model::NoopCallbacks;
+    use strassen::tensor::summarize_bf16_latent;
+    use tensorfs::store::Checkpoint;
+
+    if !cfg.synthetic && cfg.store_path.is_none() {
+        return Err(Ltx25Error::Config(
+            "specify either --store <PATH> or --synthetic".into(),
+        ));
+    }
+    let mut eng_cfg = EngineConfig::new()
+        .with_device(cfg.device)
+        .with_sidecar_path(cfg.sidecar_path.clone())
+        .with_vmm_streaming(cfg.use_vmm);
+    if let Some(lim) = cfg.vram_limit_bytes {
+        eng_cfg = eng_cfg.with_vram_budget_bytes(lim);
+    }
+    let engine = Engine::cuda(eng_cfg)?;
+    let load_t0 = Instant::now();
+
+    let (model_cfg, loader) = if let Some(ref store) = cfg.store_path {
+        let ck = Arc::new(Checkpoint::folder(store, None).map_err(strassen::Error::from)?);
+        let comp = ck.component("transformer").map_err(strassen::Error::from)?;
+        let mcfg = Ltx25Config::from_component(comp)?;
+        let ldr = WeightLoader::from_checkpoint_live(
+            Arc::clone(&engine),
+            ck,
+            "transformer",
+            QuantPolicy::auto(),
+        )?;
+        (mcfg, ldr)
+    } else {
+        (
+            Ltx25Config::ltx25_22b(),
+            WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, cfg.seed),
+        )
+    };
+    let weights = Ltx25Weights::load(&model_cfg, &loader)?;
+    let manifest = loader.finish_manifest();
+    let initial_upload_ms = load_t0.elapsed().as_secs_f64() * 1000.0;
+
+    let grid = Ltx25LatentGrid::from_pixels(cfg.frames, cfg.height, cfg.width, cfg.fps)?;
+    let (tv, ta, tt) = (grid.video_tokens(), grid.audio_tokens(), cfg.text_tokens as usize);
+    let (vd, ad) = (model_cfg.video_dim() as usize, model_cfg.audio_dim() as usize);
+
+    let (v_in, a_in, tv_in, ta_in) = if let Some(ref dir) = cfg.load_inputs {
+        (
+            load_input_tensor_bf16(&dir.join("video_latents.bin"), tv * model_cfg.in_channels as usize)?,
+            load_input_tensor_bf16(&dir.join("audio_latents.bin"), ta * model_cfg.audio_in_channels as usize)?,
+            load_input_tensor_bf16(&dir.join("video_prompt_embeds.bin"), tt * vd)?,
+            load_input_tensor_bf16(&dir.join("audio_prompt_embeds.bin"), tt * ad)?,
+        )
+    } else {
+        (
+            deterministic_bf16_vec(cfg.seed, tv * model_cfg.in_channels as usize, 1.0),
+            deterministic_bf16_vec(cfg.seed ^ 0x1111, ta * model_cfg.audio_in_channels as usize, 1.0),
+            deterministic_bf16_vec(cfg.seed ^ 0x2222, tt * vd, 0.25),
+            deterministic_bf16_vec(cfg.seed ^ 0x3333, tt * ad, 0.25),
+        )
+    };
+
+    let sigmas = resolve_sigmas(cfg)?;
+    let mut pipe = Ltx25Pipeline::new(Arc::clone(&engine), weights, cfg.use_graphs);
+    let mut cb = NoopCallbacks::new();
+    let (v_lat, a_lat, per_step_ms, telemetry) = pipe.denoise(
+        &grid,
+        &v_in,
+        &a_in,
+        &tv_in,
+        &ta_in,
+        tt,
+        &sigmas,
+        cfg.i2v,
+        QuantPolicy::auto(),
+        AttentionPolicy::auto(),
+        &mut cb,
+    )?;
+
+    let dl_ctx = StepCtx::with_engine(Arc::clone(&engine), 4096)?;
+    let (v_f32, video_latent_stats) = summarize_bf16_latent(&v_lat.to_host_bytes(&dl_ctx)?);
+    let (a_f32, audio_latent_stats) = summarize_bf16_latent(&a_lat.to_host_bytes(&dl_ctx)?);
+
+    let write_f32 = |path: &Path, vals: &[f32]| -> Result<String> {
+        let mut f = File::create(path)?;
+        for &v in vals {
+            f.write_all(&v.to_le_bytes())?;
+        }
+        Ok(path.display().to_string())
+    };
+    let dumped_latent_path = cfg
+        .dump_latent
+        .as_ref()
+        .map(|p| write_f32(p, &v_f32))
+        .transpose()?;
+    let dumped_audio_latent_path = cfg
+        .dump_audio_latent
+        .as_ref()
+        .map(|p| write_f32(p, &a_f32))
+        .transpose()?;
+
+    let total_denoise_ms: f64 = per_step_ms.iter().sum();
+    let step0_ms = per_step_ms.first().copied().unwrap_or(0.0);
+    let steady_step_ms = if per_step_ms.len() > 1 {
+        per_step_ms[1..].iter().sum::<f64>() / ((per_step_ms.len() - 1) as f64)
+    } else {
+        step0_ms
+    };
+    let mean_block_ms = steady_step_ms / (model_cfg.num_layers.max(1) as f64);
+    let peak_vram_bytes = telemetry.scratch_high_water_bytes as u64 + manifest.pinned_bytes();
+
+    Ok(Ltx25BenchReport {
+        variant: pipe.variant().to_owned(),
+        sm_code: engine.arch().sm_code(),
+        synthetic_weights: cfg.synthetic,
+        use_vmm: cfg.use_vmm,
+        use_graphs: cfg.use_graphs,
+        i2v_per_frame: cfg.i2v,
+        width: grid.pixel_width,
+        height: grid.pixel_height,
+        frames: grid.pixel_frames,
+        fps: grid.fps,
+        video_tokens: tv,
+        audio_tokens: ta,
+        text_tokens: tt,
+        mod_frames: if cfg.i2v { grid.latent_frames } else { 1 },
+        steps: per_step_ms.len(),
+        blocks: model_cfg.num_layers,
+        weight_bytes: manifest.total_logical_bytes(),
+        activation_bytes: telemetry.scratch_high_water_bytes as u64,
+        process_init_ms: cfg.process_init_ms,
+        disk_load_ms: 0.0,
+        disk_bytes_read: 0,
+        disk_gbps: 0.0,
+        initial_upload_ms,
+        graph_capture_ms: 0.0,
+        per_step_ms,
+        step0_ms,
+        steady_step_ms,
+        mean_block_ms,
+        h2d_bytes_moved: 0,
+        h2d_bytes_per_step: Vec::new(),
+        evictions: 0,
+        prefetch_stall_ms: 0.0,
+        peak_vram_bytes,
+        peak_vram_gib: peak_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        peak_host_rss_bytes: read_peak_host_rss_bytes(),
+        non_finite_count: video_latent_stats.non_finite + audio_latent_stats.non_finite,
+        latent_l2_norm: video_latent_stats.l2_norm,
+        total_denoise_ms,
+        audio_latent_l2_norm: audio_latent_stats.l2_norm,
+        video_latent_stats,
+        audio_latent_stats,
+        dumped_latent_path,
+        dumped_audio_latent_path,
+    })
+}
+
+#[cfg(feature = "cuda")]
+fn resolve_sigmas(config: &Ltx25BenchConfig) -> Result<Vec<f64>> {
+    if let Some(ref dir) = config.load_inputs {
+        let p = dir.join("sigmas.json");
+        if p.exists() {
+            let parsed: Vec<f64> = serde_json::from_str(&std::fs::read_to_string(&p)?)?;
+            if !parsed.is_empty() {
+                return Ok(build_ltx25_schedule(&Ltx25ScheduleKind::Custom {
+                    sigmas: parsed,
+                }));
+            }
+        }
+    }
+    let mut sched = if config.refine {
+        build_ltx25_schedule(&Ltx25ScheduleKind::DistilledRefine)
+    } else {
+        build_ltx25_schedule(&Ltx25ScheduleKind::DistilledStage1)
+    };
+    if let Some(steps) = config.steps {
+        let s = steps.max(1);
+        if s + 1 < sched.len() {
+            sched.truncate(s);
+            sched.push(0.0);
+        } else if s + 1 > sched.len() {
+            sched = build_ltx25_schedule(&Ltx25ScheduleKind::FullRectified {
+                steps: s,
+                shift: 1.0,
+            });
+        }
+    }
+    Ok(sched)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use strassen::kernels::SmArch;
+    use strassen::model::NoopCallbacks;
+    use strassen::tensor::summarize_bf16_latent;
+
+    use super::*;
+    use crate::{LTX25_PINNED_TENSOR_COUNT, LTX25_TENSORS_PER_BLOCK, Ltx25Variant};
+
+    fn mini_ltx25_config() -> Ltx25Config {
+        let mut cfg = Ltx25Config::ltx25_22b();
+        cfg.variant = Ltx25Variant::Custom;
+        cfg.in_channels = 8;
+        cfg.out_channels = 8;
+        cfg.num_attention_heads = 2;
+        cfg.attention_head_dim = 8;
+        cfg.cross_attention_dim = 16;
+        cfg.audio_in_channels = 8;
+        cfg.audio_out_channels = 8;
+        cfg.audio_num_attention_heads = 2;
+        cfg.audio_attention_head_dim = 4;
+        cfg.audio_cross_attention_dim = 8;
+        cfg.num_layers = 2;
+        cfg.timestep_embed_dim = 16;
+        cfg.mlp_ratio = 2;
+        cfg
+    }
+
+    #[test]
+    fn sinusoidal_timestep_encoding_matches_diffusers_flip_sin_to_cos() {
+        let raw = ltx25_timesteps_sinusoidal_bf16(&[0.0, 1000.0], 256);
+        assert_eq!(raw.len(), 2 * 256 * 2);
+        let (vals, stats) = summarize_bf16_latent(&raw);
+        assert_eq!(stats.non_finite, 0);
+        assert!((vals[0] - 1.0).abs() < 1e-6);
+        assert!((vals[127] - 1.0).abs() < 1e-6);
+        assert!(vals[128].abs() < 1e-6);
+        assert!(vals[255].abs() < 1e-6);
+        assert!((vals[256] - (1000.0_f64.cos() as f32)).abs() < 1e-2);
+        assert!((vals[256 + 128] - (1000.0_f64.sin() as f32)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn cpu_e2e_mini_ltx25_pipeline_t2v_and_i2v_deterministic_rewind_and_cancellation() {
+        let cfg = mini_ltx25_config();
+        let manifest = Ltx25Model::new(cfg.clone()).manifest();
+        assert_eq!(
+            manifest.weights.len(),
+            LTX25_PINNED_TENSOR_COUNT + 2 * LTX25_TENSORS_PER_BLOCK
+        );
+        assert_eq!(manifest.groups.len(), 1 + 2);
+
+        let engine = Engine::cpu(SmArch::Sm89);
+        let req_t2v = GenerateRequest::text_to_video(64, 64, 9, 24.0, 3).with_seed(99);
+
+        let mut p1 = Ltx25Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 42, true)
+            .unwrap()
+            .with_scratch_bytes(8 * 1024 * 1024);
+        assert_eq!(p1.family(), ModelFamily::Ltx25);
+        assert!(p1.supports_task(TaskKind::TextToVideo));
+        assert!(p1.supports_task(TaskKind::ImageToVideo));
+        assert!(p1.supports_task(TaskKind::AudioVideo));
+
+        let mut cb1 = NoopCallbacks::new();
+        let out1 = p1.generate(&req_t2v, &mut cb1).unwrap();
+        let ctx_read = StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
+        let v1 = out1.latents.as_ref().unwrap().to_host_f32(&ctx_read).unwrap();
+        let a1 = out1.audio.as_ref().unwrap().to_host_f32(&ctx_read).unwrap();
+        assert!(v1.iter().all(|v| v.is_finite()));
+        assert!(a1.iter().all(|v| v.is_finite()));
+        // 3 steps x 2 blocks: step 0 warmup, step 1 capture (2), step 2 replay (2).
+        assert_eq!(out1.telemetry.graph_captures, 2);
+        assert_eq!(out1.telemetry.graph_replays, 2);
+        assert_eq!(out1.telemetry.blocks_executed, 6);
+
+        // Determinism check against a fresh pipeline instance.
+        let mut p2 = Ltx25Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 42, true)
+            .unwrap()
+            .with_scratch_bytes(8 * 1024 * 1024);
+        let mut cb2 = NoopCallbacks::new();
+        let out2 = p2.generate(&req_t2v, &mut cb2).unwrap();
+        assert_eq!(v1, out2.latents.as_ref().unwrap().to_host_f32(&ctx_read).unwrap());
+        assert_eq!(a1, out2.audio.as_ref().unwrap().to_host_f32(&ctx_read).unwrap());
+
+        // I2V per-frame mode: 2 latent frames (9 pixels -> 2 frames); frame 0 stays clean!
+        let grid = Ltx25LatentGrid::from_pixels(9, 64, 64, 24.0).unwrap();
+        assert_eq!(grid.latent_frames, 2);
+        let init_v = deterministic_bf16_vec(7, grid.video_tokens() * 8, 1.0);
+        let init_a = deterministic_bf16_vec(8, grid.audio_tokens() * 8, 1.0);
+        let txt_v = deterministic_bf16_vec(9, 4 * 16, 0.25);
+        let txt_a = deterministic_bf16_vec(10, 4 * 8, 0.25);
+        let mut cb3 = NoopCallbacks::new();
+        let (v_i2v, a_i2v, per_step, _) = p2
+            .denoise(
+                &grid,
+                &init_v,
+                &init_a,
+                &txt_v,
+                &txt_a,
+                4,
+                &[1.0, 0.5, 0.0],
+                true,
+                QuantPolicy::auto(),
+                AttentionPolicy::auto(),
+                &mut cb3,
+            )
+            .unwrap();
+        assert_eq!(per_step.len(), 2);
+        let v_i2v_bytes = v_i2v.to_host_bytes(&ctx_read).unwrap();
+        let f0_bytes = grid.tokens_per_frame() * 8 * 2;
+        // Frame 0 is held clean across I2V Euler steps!
+        assert_eq!(&v_i2v_bytes[..f0_bytes], &init_v[..f0_bytes]);
+        assert!(a_i2v.to_host_f32(&ctx_read).unwrap().iter().all(|v| v.is_finite()));
+
+        // Cooperative cancellation stops execution immediately.
+        let cancel = Arc::new(AtomicBool::new(true));
+        let mut cb_cancel = NoopCallbacks::with_cancel(cancel);
+        assert!(p2.generate(&req_t2v, &mut cb_cancel).is_err());
+    }
+}

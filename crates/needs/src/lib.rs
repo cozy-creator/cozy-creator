@@ -1,7 +1,7 @@
 //! Which of a function's models a request needs (cl-1103; Paul, 11-16: "plan, without having to install packages and run
 //! arbitrary code"). A package says it in its interface: on a model slot or a called function, `needs` is one CEL boolean
 //! expression over `request`, the request as JSON with each field it leaves out at its declared default. Calcifer (a quote, what a
-//! box prepares) and TensorD (what a call fetches before it starts) read it here, with one evaluator. A slot with no rule is always
+//! box prepares) and Engine (what a call fetches before it starts) read it here, with one evaluator. A slot with no rule is always
 //! needed, and one whose rule gives no answer for a request is as one with none.
 //!
 //! What a call then wants of its models is one walk here too (`wants`, `resolved`): its slots by the rules' answers and, for a
@@ -9,17 +9,19 @@
 //! to quote a call and to tell a machine what to fetch ahead of one (Paul, 11-17: "calcifer says 'okay, I'm going to send machine-A
 //! this request, so I should tell it to download the required files'"); a machine walks it for a call sent with no such word. The
 //! two can't disagree on what a request needs.
+//!
+//! The same plan also says what the request costs (`estimate`, cl-1286): its size variables and, on a machine, its time and peaks.
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
-use std::{
-    collections::{BTreeSet, HashMap},
-    sync::Arc,
-};
+mod estimate;
+mod expr;
+pub use estimate::{Card, Cost, Declared, Estimated, OUTPUTS};
 
+use std::collections::{BTreeMap, BTreeSet};
 
 use api::interface::{Field, Struct, Type};
-use cel::common::ast::{operators, CallExpr, ComprehensionExpr, EntryExpr, Expr, IdedExpr, LiteralValue};
+use expr::{BinaryOp, Context, Expr, Literal, MacroKind, MapKey, Program, UnaryOp, Value as ExprValue};
 use serde::Deserialize as _;
 use serde_json::{Map, Value};
 
@@ -62,13 +64,10 @@ pub fn answers(entry: &Value, sent: &Value) -> Answers {
     if rules.is_empty() {
         return answers;
     }
-    let request = match Struct::deserialize(&entry["request"]) {
-        Ok(request) => match sent {
-            Value::Object(members) => Value::Object(fields(&request.fields, members)),
-            _ => Value::Object(fields(&request.fields, &Map::new())),
-        },
-        Err(error) => {
-            answers.unanswered = rules.into_iter().map(|(name, _)| (name, format!("its request can't be read: {error}"))).collect();
+    let request = match request(entry, sent) {
+        Ok(request) => request,
+        Err(why) => {
+            answers.unanswered = rules.into_iter().map(|(name, _)| (name, why.clone())).collect();
             return answers;
         }
     };
@@ -83,6 +82,35 @@ pub fn answers(entry: &Value, sent: &Value) -> Answers {
         };
     }
     answers
+}
+
+/// `sent` as `entry`'s expressions read it: its fields at their declared types, each it leaves out at its default; one sent as nothing
+/// is its defaults.
+fn request(entry: &Value, sent: &Value) -> Result<Value, String> {
+    let request = Struct::deserialize(&entry["request"]).map_err(|error| format!("its request can't be read: {error}"))?;
+    Ok(match sent {
+        Value::Object(members) => Value::Object(fields(&request.fields, members)),
+        _ => Value::Object(fields(&request.fields, &Map::new())),
+    })
+}
+
+/// One request's plan of a call (cl-1103, cl-1286; Paul, 11-18: "we give it a prediction, and it says 'I need x models, and inference
+/// will take y'"): what its rules say of it, what it wants of its models, and its cost (`Cost`: its size, and what it takes on a machine).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    pub answers: Answers,
+    pub wants: Wants,
+    pub cost: Cost,
+}
+
+/// The plan of a call of `entrypoint` in `document` (others as `wants`) with the request `sent`; none: a call sent with no request,
+/// whose rules answer nothing and whose size is unknown.
+pub fn plan(document: &Value, others: &[Other<'_>], entrypoint: &str, sent: Option<&Value>) -> Plan {
+    let Some(entry) = api::interface::entrypoint(document, entrypoint) else { return Plan::default() };
+    let answers = sent.map(|sent| answers(entry, sent)).unwrap_or_default();
+    let wants = wants(document, others, entrypoint, &answers);
+    let cost = sent.map(|sent| Cost::of(entry, sent)).unwrap_or_default();
+    Plan { answers, wants, cost }
 }
 
 /// Another package a walk goes into: its distribution, as a call names it (`calls[].package`), and its interface (an environment's
@@ -169,12 +197,12 @@ impl Wants {
 pub const ON_DEMAND: &str = "its on-demand models";
 
 /// What a call of `entrypoint` in the interface `document` wants of its models, by slot, given what its rules say of the request
-/// (`answers`; none, for a call sent with no request). A function that loads models waits for each slot but an on-demand one, and
-/// for one whose rule holds; one whose rule doesn't hold is never fetched; the rest of its on-demand slots are its extras. One that
-/// loads none and calls others (an orchestrator, H3's `generate`; Orbit, whose `render_shot` is H3's, one of `others`): for each
-/// function it calls (`callees`), what that one waits for is waited for when its rule says this request calls it, and is `either`
-/// when no rule answers, of which what they all read is waited for; the rest of each is an extra. A called function's own rules
-/// read its own request, which only its call brings (Orbit builds H3's in code): none of them answers here.
+/// (`answers`; none, for a call sent with no request): its own slots and its calls' (cl-1281). Of its own it waits for each slot but
+/// an on-demand one, and for one whose rule holds; one whose rule doesn't hold is never fetched; the rest of its on-demand slots are
+/// its extras. For each function it calls (`callees`: H3's `generate` calls its segments; Orbit's `render_shot` is H3's, one of
+/// `others`), what that one waits for is waited for when its rule says this request calls it, and is `either` when no rule answers,
+/// of which what they all read is waited for; the rest of each is an extra. A called function's own rules read its own request,
+/// which only its call brings (Orbit builds H3's in code): none of them answers here.
 pub fn wants(document: &Value, others: &[Other<'_>], entrypoint: &str, answers: &Answers) -> Wants {
     let mut wants = Wants::default();
     let Some(entry) = api::interface::entrypoint(document, entrypoint) else { return wants };
@@ -184,7 +212,6 @@ pub fn wants(document: &Value, others: &[Other<'_>], entrypoint: &str, answers: 
         if !extras.is_empty() {
             wants.extras.push((ON_DEMAND.to_owned(), extras));
         }
-        return wants;
     }
     let (packages, unasked) = (Packages { own: document, others }, Answers::default());
     for callee in callees(document, others, entrypoint, &answers.unneeded) {
@@ -231,15 +258,19 @@ fn split(entry: &Value, answers: &Answers, behind: &str) -> (Vec<String>, Vec<St
     (needed, extras)
 }
 
-/// The functions that construct a model and that `entrypoint` of `document`, loading none itself, calls: those its `calls` name (the
-/// Runtime's static reading, through its own helpers), its package's own or one of `others`' (cl-1123: Orbit's `render_shot`, H3's),
-/// and theirs in turn, in each package's order, its own first (cl-1077: H3's `edit` brought `upscale`'s upscaler). Another package's
-/// is named behind its distribution (`minimax-h3/ref2va_segment`). One that declares no `calls` may call any internal one of its
-/// package. One its rules say the request doesn't call (`uncalled`) is left out, and what only it reaches.
+/// The functions that construct a model and that `entrypoint` of `document` calls: those its `calls` name (the Runtime's static
+/// reading, through its own helpers), its package's own or one of `others`' (cl-1123: Orbit's `render_shot`, H3's), and theirs in
+/// turn, in each package's order, its own first (cl-1077: H3's `edit` brought `upscale`'s upscaler). Another package's is named
+/// behind its distribution (`minimax-h3/ref2va_segment`). One that declares no `calls` and has no model of its own may call any
+/// internal one of its package. One its rules say the request doesn't call (`uncalled`) is left out, and what only it reaches.
 pub fn callees(document: &Value, others: &[Other<'_>], entrypoint: &str, uncalled: &BTreeSet<String>) -> Vec<String> {
     let packages = Packages { own: document, others };
     let constructs = |entry: &Value| api::interface::models(entry).iter().any(|slot| slot["weights"].as_bool() != Some(true));
-    let reached = api::interface::entrypoint(document, entrypoint).filter(|entry| entry.get("calls").is_some()).map(|root| {
+    let root = api::interface::entrypoint(document, entrypoint);
+    if root.is_some_and(|entry| entry.get("calls").is_none() && !api::interface::models(entry).is_empty()) {
+        return vec![];
+    }
+    let reached = root.filter(|entry| entry.get("calls").is_some()).map(|root| {
         let (mut reached, mut pending) = (BTreeSet::new(), vec![(None, root)]);
         while let Some((package, entry)) = pending.pop() {
             for call in entry["calls"].as_array().into_iter().flatten() {
@@ -281,20 +312,21 @@ pub struct Resolved {
     pub extras: Vec<(String, Selected)>,
 }
 
-/// `wants` as checkpoints, each slot by `resolve` (its checkpoint and the components read of it; none: it reads nothing here): what
-/// the call waits for is what every function of its `either` reads, each one resolved whole (one that doesn't is left out), and
-/// each needed slot's; then each group of extras. Each checkpoint once in each, with the components any of its slots reads.
-pub fn resolved(wants: &Wants, resolve: impl Fn(&str) -> Option<(String, Vec<String>)>) -> Resolved {
+/// `wants` as checkpoints, each slot by `resolve`: its checkpoint with the components read of it, then each LoRA its request puts on
+/// it, whole (cl-1281: a slot's LoRAs are fetched as its model is); none: it reads nothing here. What the call waits for is what
+/// every function of its `either` reads, each one resolved whole (one that doesn't is left out), and each needed slot's; then each
+/// group of extras. Each checkpoint once in each, with the components any of its slots reads.
+pub fn resolved(wants: &Wants, resolve: impl Fn(&str) -> Option<Selected>) -> Resolved {
     let selected = |slots: &[String]| {
         let mut selected = Selected::new();
-        joined(&mut selected, slots.iter().filter_map(|slot| resolve(slot.as_str())).collect());
+        joined(&mut selected, slots.iter().filter_map(|slot| resolve(slot.as_str())).flatten().collect());
         selected
     };
     let each: Vec<Selected> = (wants.either.iter())
-        .filter_map(|slots| slots.iter().map(|slot| resolve(slot.as_str())).collect::<Option<Selected>>())
+        .filter_map(|slots| slots.iter().map(|slot| resolve(slot.as_str())).collect::<Option<Vec<Selected>>>())
         .map(|all| {
             let mut one = Selected::new();
-            joined(&mut one, all);
+            joined(&mut one, all.into_iter().flatten().collect());
             one
         })
         .collect();
@@ -370,6 +402,102 @@ pub fn faults(document: &Value) -> Vec<String> {
     faults
 }
 
+/// Each expression of the interface `document`'s estimates (cl-1286) that can't be read against its function's request, in words: a
+/// package with one isn't published, installed or run, as one with a broken rule isn't.
+pub fn estimate_faults(document: &Value) -> Vec<String> {
+    let mut faults = vec![];
+    for entry in api::interface::entrypoints(document).filter(|entry| entry.get("estimate").is_some()) {
+        let function = api::interface::name(entry).unwrap_or_default();
+        let declared = Declared::of(entry);
+        let request = match Struct::deserialize(&entry["request"]) {
+            Ok(request) => request,
+            Err(error) => {
+                faults.push(format!("{function}: its request can't be read, so its estimate can't either: {error}"));
+                continue;
+            }
+        };
+        let unknown = (entry["estimate"].as_object().into_iter().flatten()).filter(|(name, _)| *name != "size" && !OUTPUTS.contains(&name.as_str()));
+        for (name, _) in unknown {
+            faults.push(format!("{function}: its estimate has no `{name}`: it has `size`, {}", OUTPUTS.map(|o| format!("`{o}`")).join(", ")));
+        }
+        faults.extend(declared_faults(&declared, &request).into_iter().map(|fault| format!("{function}: {fault}")));
+    }
+    faults
+}
+
+/// Each expression of `declared` that can't be read against `request`, in words.
+fn declared_faults(declared: &Declared, request: &Struct) -> Vec<String> {
+    let names: Vec<String> = declared.size.iter().map(|(name, _)| name.clone()).collect();
+    let checks = (declared.size.iter().map(|(name, expression)| (format!("size {name}"), expression, None)))
+        .chain(declared.outputs.iter().map(|(name, expression)| (name.clone(), expression, Some(names.as_slice()))));
+    checks
+        .filter_map(|(name, expression, size)| check_number(expression, request, size).err().map(|why| format!("its estimate's {name}, `{expression}`: {why}")))
+        .collect()
+}
+
+/// Checks an estimate's `expression` against what it reads: the request alone (`size` None, a size variable), or the request, the size
+/// variables named and the machine (an output); and that it gives a number. Why not, in words.
+pub fn check_number(expression: &str, request: &Struct, size: Option<&[String]>) -> Result<(), String> {
+    let program = compiled(expression)?;
+    let mode = size.map_or(Mode::Size, Mode::Output);
+    match (Checker { request: &request.fields, mode }).of(program.expr(), &[], 0)? {
+        Kind::Int | Kind::Float | Kind::Any => Ok(()),
+        other => Err(format!("it gives {}, not a number", other.said())),
+    }
+}
+
+/// The functions whose rows an estimate's `expression` reads: `""` for `measured(machine)`, its own; the name of each
+/// `measured(machine, "function")`.
+fn measured_names(expression: &str) -> Vec<String> {
+    fn walk(node: &Expr, found: &mut Vec<String>) {
+        match node {
+            Expr::Call { target, name, args } => {
+                match (name.as_str(), args.get(1)) {
+                    (estimate::MEASURED, Some(Expr::Literal(Literal::String(other)))) => found.push(other.clone()),
+                    (estimate::MEASURED, None) => found.push(String::new()),
+                    _ => {}
+                }
+                if let Some(target) = target {
+                    walk(target, found);
+                }
+                args.iter().for_each(|arg| walk(arg, found));
+            }
+            Expr::Select { operand, .. } | Expr::Unary { operand, .. } => walk(operand, found),
+            Expr::Index { operand, index } => {
+                walk(operand, found);
+                walk(index, found);
+            }
+            Expr::Binary { left, right, .. } => {
+                walk(left, found);
+                walk(right, found);
+            }
+            Expr::Conditional { cond, then_branch, else_branch } => {
+                walk(cond, found);
+                walk(then_branch, found);
+                walk(else_branch, found);
+            }
+            Expr::List(elements) => elements.iter().for_each(|element| walk(element, found)),
+            Expr::Map(entries) => entries.iter().for_each(|(k, v)| {
+                walk(k, found);
+                walk(v, found);
+            }),
+            Expr::Comprehension { range, filter, body, .. } => {
+                walk(range, found);
+                if let Some(filter) = filter {
+                    walk(filter, found);
+                }
+                walk(body, found);
+            }
+            Expr::Literal(_) | Expr::Ident(_) | Expr::Struct => {}
+        }
+    }
+    let mut found = vec![];
+    if let Ok(program) = compiled(expression) {
+        walk(program.expr(), &mut found);
+    }
+    found
+}
+
 /// `sent` as a rule reads it: each field it leaves out at its declared default, at any depth, and a prompt sent as words alone as
 /// its text with no references. A field with no default that isn't sent stays out.
 fn fields(declared: &[Field], sent: &Map<String, Value>) -> Map<String, Value> {
@@ -397,6 +525,8 @@ fn typed(ty: &Type, held: &Value) -> Value {
             prompt.entry("references").or_insert_with(|| Value::Array(vec![]));
             Value::Object(prompt)
         }
+        // A number its schema says is one, as one, so `request.duration / 15.0` reads a whole number sent as a number.
+        (Type::Float, Value::Number(number)) => number.as_f64().map_or(Value::Null, |n| serde_json::json!(n)),
         (Type::Union { .. }, Value::Null) => Value::Null,
         // `T | None`, set: as `T`.
         (Type::Union { .. }, held) if !std::ptr::eq(ty.plain(), ty) => typed(ty.plain(), held),
@@ -408,16 +538,12 @@ fn typed(ty: &Type, held: &Value) -> Value {
 /// doesn't hold, or it gives something other than true or false.
 pub fn holds(rule: &str, request: &Value) -> Result<bool, String> {
     let program = compiled(rule)?;
-    let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut context = cel::Context::default();
-        context.add_variable_from_value(REQUEST, value(request));
-        program.execute(&context)
-    }));
-    match answer {
-        Ok(Ok(cel::Value::Bool(holds))) => Ok(holds),
-        Ok(Ok(other)) => Err(format!("it gives {}, not true or false", named(&other))),
-        Ok(Err(error)) => Err(first_line(&error.to_string())),
-        Err(_) => Err("it can't be evaluated".into()),
+    let mut context = Context::default();
+    context.add_var(REQUEST, value(request));
+    match program.eval(&context) {
+        Ok(ExprValue::Bool(holds)) => Ok(holds),
+        Ok(other) => Err(format!("it gives {}, not true or false", named(&other))),
+        Err(error) => Err(first_line(&error)),
     }
 }
 
@@ -425,22 +551,17 @@ pub fn holds(rule: &str, request: &Value) -> Result<bool, String> {
 /// declares, and it gives true or false. Why not, in words.
 pub fn check(rule: &str, request: &Struct) -> Result<(), String> {
     let program = compiled(rule)?;
-    match (Checker { request: &request.fields }).of(program.expression(), &[], 0)? {
+    match (Checker { request: &request.fields, mode: Mode::Rule }).of(program.expr(), &[], 0)? {
         Kind::Bool | Kind::Any => Ok(()),
         other => Err(format!("it gives {}, not true or false", other.said())),
     }
 }
 
-fn compiled(rule: &str) -> Result<cel::Program, String> {
+fn compiled(rule: &str) -> Result<Program, String> {
     if rule.len() > MAX_RULE {
         return Err(format!("it is longer than {MAX_RULE} characters"));
     }
-    // The parser is a dependency's, reading a package's text: a panic in it is that text's fault, not this process's end.
-    match std::panic::catch_unwind(|| cel::Program::compile(rule)) {
-        Ok(Ok(program)) => Ok(program),
-        Ok(Err(errors)) => Err(format!("it isn't CEL: {}", first_line(&errors.to_string()))),
-        Err(_) => Err("it isn't CEL".into()),
-    }
+    Program::parse(rule).map_err(|error| format!("it isn't CEL: {}", first_line(&error)))
 }
 
 fn first_line(text: &str) -> String {
@@ -448,32 +569,32 @@ fn first_line(text: &str) -> String {
 }
 
 /// A request's JSON as CEL holds it: whole numbers as `int`, so `request.steps == 8` compares as written.
-fn value(json: &Value) -> cel::Value {
+fn value(json: &Value) -> ExprValue {
     match json {
-        Value::Null => cel::Value::Null,
-        Value::Bool(held) => cel::Value::Bool(*held),
+        Value::Null => ExprValue::Null,
+        Value::Bool(held) => ExprValue::Bool(*held),
         Value::Number(number) => match (number.as_i64(), number.as_f64()) {
-            (Some(whole), _) => cel::Value::Int(whole),
-            (None, Some(real)) => cel::Value::Float(real),
-            (None, None) => cel::Value::Null,
+            (Some(whole), _) => ExprValue::Int(whole),
+            (None, Some(real)) => ExprValue::Float(real),
+            (None, None) => ExprValue::Null,
         },
-        Value::String(text) => cel::Value::String(Arc::new(text.clone())),
-        Value::Array(items) => cel::Value::List(Arc::new(items.iter().map(value).collect())),
+        Value::String(text) => ExprValue::String(text.clone()),
+        Value::Array(items) => ExprValue::List(items.iter().map(value).collect()),
         Value::Object(members) => {
-            let held: HashMap<cel::objects::Key, cel::Value> =
-                members.iter().map(|(name, member)| (cel::objects::Key::String(Arc::new(name.clone())), value(member))).collect();
-            cel::Value::Map(cel::objects::Map { map: Arc::new(held) })
+            let held: BTreeMap<MapKey, ExprValue> =
+                members.iter().map(|(name, member)| (MapKey::String(name.clone()), value(member))).collect();
+            ExprValue::Map(held)
         }
     }
 }
 
-fn named(value: &cel::Value) -> &'static str {
+fn named(value: &ExprValue) -> &'static str {
     match value {
-        cel::Value::List(_) => "a list",
-        cel::Value::Map(_) => "a group of fields",
-        cel::Value::Int(_) | cel::Value::UInt(_) | cel::Value::Float(_) => "a number",
-        cel::Value::String(_) => "text",
-        cel::Value::Null => "nothing",
+        ExprValue::List(_) => "a list",
+        ExprValue::Map(_) => "a group of fields",
+        ExprValue::Int(_) | ExprValue::UInt(_) | ExprValue::Float(_) => "a number",
+        ExprValue::String(_) => "text",
+        ExprValue::Null => "nothing",
         _ => "something else",
     }
 }
@@ -494,6 +615,12 @@ enum Kind<'a> {
     Prompt,
     /// It, or nothing.
     Optional(Box<Kind<'a>>),
+    /// An estimate's size variables, by name: each a number.
+    Size(&'a [String]),
+    /// The machine an estimate is of (`estimate::Card`).
+    Machine,
+    /// A benchmark row (`measured`).
+    Row,
     /// The schema doesn't say: its evaluation answers.
     Any,
 }
@@ -512,6 +639,9 @@ impl Kind<'_> {
             Kind::Media(_) => "a file",
             Kind::Prompt => "a prompt",
             Kind::Optional(_) => "a value that may be unset (compare it with `!= null`)",
+            Kind::Size(_) => "the size variables",
+            Kind::Machine => "the machine",
+            Kind::Row => "a benchmark row",
             Kind::Any => "a value",
         }
     }
@@ -562,11 +692,11 @@ fn member<'a>(held: &Kind<'a>, field: &str) -> Result<Kind<'a>, String> {
     let absent = |has: Vec<&str>| format!("it has no field `{field}`; it has {}", has.join(", "));
     match held {
         Kind::Fields(fields) => {
-            let fields: &'a [Field] = *fields;
+            let fields: &'a [Field] = fields;
             among(fields).ok_or_else(|| absent(fields.iter().map(|declared| declared.name.as_str()).collect()))
         }
         Kind::Media(extras) => {
-            let extras: &'a [Field] = *extras;
+            let extras: &'a [Field] = extras;
             match field {
                 "file" | "description" | "metadata" => Ok(Kind::Any),
                 _ => among(extras).ok_or_else(|| {
@@ -579,7 +709,22 @@ fn member<'a>(held: &Kind<'a>, field: &str) -> Result<Kind<'a>, String> {
             "references" => Ok(Kind::List(Box::new(Kind::Any))),
             _ => Err(absent(vec!["text", "references"])),
         },
-        Kind::Optional(inner) => member(&**inner, field),
+        Kind::Optional(inner) => member(inner, field),
+        Kind::Size(names) => match names.iter().any(|name| name == field) {
+            true => Ok(Kind::Float),
+            false => Err(absent(names.iter().map(String::as_str).collect())),
+        },
+        Kind::Machine => match field {
+            "gpu" | "lane" | "cpu" => Ok(Kind::Text),
+            _ if estimate::MACHINE.contains(&field) => Ok(Kind::Float),
+            _ => Err(absent(estimate::MACHINE.to_vec())),
+        },
+        Kind::Row => match field {
+            "gpu" | "lane" => Ok(Kind::Text),
+            "request" => Ok(Kind::Map(Box::new(Kind::Float))),
+            _ if estimate::ROW.contains(&field) => Ok(Kind::Float),
+            _ => Err(absent(estimate::ROW.to_vec())),
+        },
         Kind::Map(item) => Ok((**item).clone()),
         Kind::Any => Ok(Kind::Any),
         other => Err(format!("it is {}, which has no fields", other.said())),
@@ -591,109 +736,156 @@ type Name<'a> = (String, Kind<'a>);
 
 struct Checker<'a> {
     request: &'a [Field],
+    mode: Mode<'a>,
+}
+
+/// What an expression is: a needs rule, an estimate's size variable (the request and `pow`, `sum`), or an estimate's output (those, the
+/// size variables named, `machine` and `measured`).
+#[derive(Clone, Copy)]
+enum Mode<'a> {
+    Rule,
+    Size,
+    Output(&'a [String]),
 }
 
 impl<'a> Checker<'a> {
+    fn truth(held: &Kind<'a>, sign: &str) -> Result<(), String> {
+        match held {
+            Kind::Bool | Kind::Any => Ok(()),
+            other => Err(format!("{sign} takes true or false, and is given {}", other.said())),
+        }
+    }
+
     /// What `node` is, with `names` bound, `nested` list tests deep.
-    fn of(&self, node: &IdedExpr, names: &[Name<'a>], nested: usize) -> Result<Kind<'a>, String> {
-        match &node.expr {
+    fn of(&self, node: &Expr, names: &[Name<'a>], nested: usize) -> Result<Kind<'a>, String> {
+        match node {
             Expr::Literal(literal) => Ok(match literal {
-                LiteralValue::Boolean(_) => Kind::Bool,
-                LiteralValue::Int(_) | LiteralValue::UInt(_) => Kind::Int,
-                LiteralValue::Double(_) => Kind::Float,
-                LiteralValue::String(_) => Kind::Text,
-                LiteralValue::Null => Kind::Null,
-                LiteralValue::Bytes(_) => Kind::Any,
+                Literal::Bool(_) => Kind::Bool,
+                Literal::Int(_) | Literal::UInt(_) => Kind::Int,
+                Literal::Float(_) => Kind::Float,
+                Literal::String(_) => Kind::Text,
+                Literal::Null => Kind::Null,
+                Literal::Bytes(_) => Kind::Any,
             }),
             Expr::Ident(name) => match names.iter().rev().find(|(bound, _)| bound == name) {
                 Some((_, held)) => Ok(held.clone()),
                 None if name == REQUEST => Ok(Kind::Fields(self.request)),
-                None => Err(format!("`{name}` isn't known: a rule reads `{REQUEST}` alone")),
+                None => match (self.mode, name.as_str()) {
+                    (Mode::Output(size), "size") => Ok(Kind::Size(size)),
+                    (Mode::Output(_), "machine") => Ok(Kind::Machine),
+                    (Mode::Output(_), _) => Err(format!("`{name}` isn't known: an estimate reads `{REQUEST}`, `size` and `machine`")),
+                    (Mode::Size, _) => Err(format!("`{name}` isn't known: a size variable reads `{REQUEST}` alone")),
+                    (Mode::Rule, _) => Err(format!("`{name}` isn't known: a rule reads `{REQUEST}` alone")),
+                },
             },
-            Expr::Select(select) => {
-                let held = self.of(&select.operand, names, nested)?;
-                let found = member(&held, &select.field).map_err(|why| format!("`{}`: {why}", spelled(&select.operand)))?;
-                Ok(if select.test { Kind::Bool } else { found })
+            Expr::Select { operand, field, test } => {
+                let held = self.of(operand, names, nested)?;
+                let found = member(&held, field).map_err(|why| format!("`{}`: {why}", spelled(operand)))?;
+                Ok(if *test { Kind::Bool } else { found })
             }
-            Expr::Call(call) => self.call(call, names, nested),
-            Expr::Comprehension(each) => self.each(each, names, nested),
-            Expr::List(list) => {
-                for element in &list.elements {
+            Expr::Index { operand, index } => {
+                let base = self.of(operand, names, nested)?;
+                self.of(index, names, nested)?;
+                match base {
+                    Kind::List(item) | Kind::Map(item) => Ok(*item),
+                    Kind::Any | Kind::Optional(_) => Ok(Kind::Any),
+                    other => Err(format!("`[ ]` reads a list or a map, and is given {}", other.said())),
+                }
+            }
+            Expr::Unary { op, operand } => {
+                let held = self.of(operand, names, nested)?;
+                match op {
+                    UnaryOp::Not => {
+                        Self::truth(&held, "`!`")?;
+                        Ok(Kind::Bool)
+                    }
+                    UnaryOp::Neg => Ok(match held {
+                        Kind::Int => Kind::Int,
+                        Kind::Float => Kind::Float,
+                        _ => Kind::Any,
+                    }),
+                }
+            }
+            Expr::Binary { op, left, right } => {
+                let lhs = self.of(left, names, nested)?;
+                let rhs = self.of(right, names, nested)?;
+                match op {
+                    BinaryOp::And | BinaryOp::Or => {
+                        let sign = if *op == BinaryOp::And { "`&&`" } else { "`||`" };
+                        Self::truth(&lhs, sign)?;
+                        Self::truth(&rhs, sign)?;
+                        Ok(Kind::Bool)
+                    }
+                    BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::In => {
+                        Ok(Kind::Bool)
+                    }
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+                        if (matches!(lhs, Kind::Int) && matches!(rhs, Kind::Float))
+                            || (matches!(lhs, Kind::Float) && matches!(rhs, Kind::Int))
+                        {
+                            return Err("it mixes a whole number with a number: write `double(…)` around the whole one, or `2.0` for `2`".into());
+                        }
+                        Ok(match lhs {
+                            Kind::Int => Kind::Int,
+                            Kind::Float => Kind::Float,
+                            Kind::Text => Kind::Text,
+                            _ => Kind::Any,
+                        })
+                    }
+                }
+            }
+            Expr::Conditional { cond, then_branch, else_branch } => {
+                let cond_kind = self.of(cond, names, nested)?;
+                Self::truth(&cond_kind, "`? :`")?;
+                let then_kind = self.of(then_branch, names, nested)?;
+                let else_kind = self.of(else_branch, names, nested)?;
+                Ok(match (then_kind, else_kind) {
+                    (Kind::Bool, Kind::Bool) => Kind::Bool,
+                    _ => Kind::Any,
+                })
+            }
+            Expr::Call { target, name, args } => self.call(target.as_deref(), name, args, names, nested),
+            Expr::Comprehension { range, kind, iter_var, iter_var2, filter, body } => {
+                self.each(range, *kind, iter_var, iter_var2.as_deref(), filter.as_deref(), body, names, nested)
+            }
+            Expr::List(elements) => {
+                for element in elements {
                     self.of(element, names, nested)?;
                 }
                 Ok(Kind::List(Box::new(Kind::Any)))
             }
-            Expr::Map(map) => {
-                for entry in &map.entries {
-                    if let EntryExpr::MapEntry(entry) = &entry.expr {
-                        self.of(&entry.key, names, nested)?;
-                        self.of(&entry.value, names, nested)?;
-                    }
+            Expr::Map(entries) => {
+                for (key, value) in entries {
+                    self.of(key, names, nested)?;
+                    self.of(value, names, nested)?;
                 }
                 Ok(Kind::Any)
             }
-            Expr::Struct(_) | Expr::Unspecified => Err(format!("it builds a message; {MAY}")),
+            Expr::Struct => Err(format!("it builds a message; {MAY}")),
         }
     }
 
-    fn call(&self, call: &CallExpr, names: &[Name<'a>], nested: usize) -> Result<Kind<'a>, String> {
-        let target = match &call.target {
+    fn call(
+        &self,
+        target: Option<&Expr>,
+        name: &str,
+        raw_args: &[Expr],
+        names: &[Name<'a>],
+        nested: usize,
+    ) -> Result<Kind<'a>, String> {
+        let target = match target {
             Some(target) => Some(self.of(target, names, nested)?),
             None => None,
         };
         let mut args = vec![];
-        for arg in &call.args {
+        for arg in raw_args {
             args.push(self.of(arg, names, nested)?);
         }
-        let truth = |held: &Kind<'a>, sign: &str| match held {
-            Kind::Bool | Kind::Any => Ok(()),
-            other => Err(format!("{sign} takes true or false, and is given {}", other.said())),
-        };
         let counted = |held: &Kind<'a>| matches!(held, Kind::List(_) | Kind::Map(_) | Kind::Text | Kind::Any);
-        match call.func_name.as_str() {
-            operators::LOGICAL_AND | operators::LOGICAL_OR | operators::LOGICAL_NOT | operators::NOT_STRICTLY_FALSE => {
-                let sign = match call.func_name.as_str() {
-                    operators::LOGICAL_AND => "`&&`",
-                    operators::LOGICAL_OR => "`||`",
-                    _ => "`!`",
-                };
-                for arg in &args {
-                    truth(arg, sign)?;
-                }
-                Ok(Kind::Bool)
-            }
-            operators::EQUALS
-            | operators::NOT_EQUALS
-            | operators::LESS
-            | operators::LESS_EQUALS
-            | operators::GREATER
-            | operators::GREATER_EQUALS
-            | operators::IN => Ok(Kind::Bool),
-            operators::CONDITIONAL => {
-                if let Some(first) = args.first() {
-                    truth(first, "`? :`")?;
-                }
-                Ok(match (args.get(1), args.get(2)) {
-                    (Some(Kind::Bool), Some(Kind::Bool)) => Kind::Bool,
-                    _ => Kind::Any,
-                })
-            }
-            operators::INDEX | operators::OPT_INDEX => match args.first() {
-                Some(Kind::List(item) | Kind::Map(item)) => Ok((**item).clone()),
-                Some(Kind::Any | Kind::Optional(_)) | None => Ok(Kind::Any),
-                Some(other) => Err(format!("`[ ]` reads a list or a map, and is given {}", other.said())),
-            },
-            operators::ADD | operators::SUBSTRACT | operators::MULTIPLY | operators::DIVIDE | operators::MODULO | operators::NEGATE => {
-                Ok(match args.first() {
-                    Some(Kind::Int) => Kind::Int,
-                    Some(Kind::Float) => Kind::Float,
-                    Some(Kind::Text) => Kind::Text,
-                    _ => Kind::Any,
-                })
-            }
+        match name {
             "size" => match target.as_ref().or(args.first()) {
                 Some(held) if counted(held) => Ok(Kind::Int),
-                Some(Kind::Optional(inner)) if counted(&**inner) => Ok(Kind::Int),
+                Some(Kind::Optional(inner)) if counted(inner) => Ok(Kind::Int),
                 Some(other) => Err(format!("`size()` counts a list, a map or text, and is given {}", other.said())),
                 None => Err("`size()` counts a list, a map or text".into()),
             },
@@ -702,43 +894,307 @@ impl<'a> Checker<'a> {
             "double" => Ok(Kind::Float),
             "string" => Ok(Kind::Text),
             "min" | "max" => Ok(Kind::Any),
+            estimate::MEASURED if matches!(self.mode, Mode::Output(_)) => {
+                match (args.first(), raw_args.get(1), raw_args.len()) {
+                    (Some(Kind::Machine), _, 1)
+                    | (Some(Kind::Machine), Some(Expr::Literal(Literal::String(_))), 2 | 3) => Ok(Kind::Row),
+                    _ => Err("`measured` takes `machine`, may name another function of its package, and may give a placeholder row: `measured(machine, \"generate\", {\"warm_ms\": 1000.0})`".into()),
+                }
+            }
+            "pow" if !matches!(self.mode, Mode::Rule) => match args.len() {
+                2 => Ok(Kind::Float),
+                _ => Err("`pow(x, y)` takes two numbers".into()),
+            },
+            "sum" if !matches!(self.mode, Mode::Rule) => match args.first() {
+                Some(Kind::List(_) | Kind::Any) => Ok(Kind::Float),
+                _ => Err("`sum(list)` adds a list of numbers".into()),
+            },
+            "words" if !matches!(self.mode, Mode::Rule) => match (args.len(), args.first()) {
+                (1, Some(Kind::Text | Kind::Any | Kind::Optional(_))) => Ok(Kind::Float),
+                _ => Err("`words(text)` counts a text's words".into()),
+            },
+            other if !matches!(self.mode, Mode::Rule) => Err(format!("`{other}` isn't something an estimate may call; it calls `measured`, `pow`, `sum`, `min`, `max`, `words`, and what a rule may")),
             other => Err(format!("`{other}` isn't something a rule may call; {MAY}")),
         }
     }
 
-    /// A list test (`exists`, `all`, `exists_one`, `map`, `filter`), which the parser spells as a loop over its list.
-    fn each(&self, each: &ComprehensionExpr, names: &[Name<'a>], nested: usize) -> Result<Kind<'a>, String> {
+    /// A list test (`exists`, `all`, `exists_one`, `map`, `filter`).
+    #[allow(clippy::too_many_arguments)]
+    fn each(
+        &self,
+        range: &Expr,
+        kind: MacroKind,
+        iter_var: &str,
+        iter_var2: Option<&str>,
+        filter: Option<&Expr>,
+        body: &Expr,
+        names: &[Name<'a>],
+        nested: usize,
+    ) -> Result<Kind<'a>, String> {
         if nested == MAX_NESTED {
             return Err(format!("it tests lists more than {MAX_NESTED} deep"));
         }
-        let item = match self.of(&each.iter_range, names, nested)? {
-            Kind::List(item) => *item,
-            Kind::Map(_) => Kind::Text,
-            Kind::Any | Kind::Optional(_) => Kind::Any,
+        let (first_kind, second_kind) = match self.of(range, names, nested)? {
+            Kind::List(item) => match iter_var2 {
+                Some(_) => (Kind::Int, *item),
+                None => (*item, Kind::Any),
+            },
+            Kind::Map(val) => (Kind::Text, *val),
+            Kind::Any | Kind::Optional(_) => (Kind::Any, Kind::Any),
             other => return Err(format!("`exists`, `all` and the like read a list, and are given {}", other.said())),
         };
         let mut inner = names.to_vec();
-        match &each.iter_var2 {
-            // Two names: the first is each item's place, the second the item.
-            Some(second) => {
-                inner.push((each.iter_var.clone(), Kind::Any));
-                inner.push((second.clone(), item));
-            }
-            None => inner.push((each.iter_var.clone(), item)),
+        inner.push((iter_var.to_owned(), first_kind.clone()));
+        if let Some(second) = iter_var2 {
+            inner.push((second.to_owned(), second_kind));
         }
-        let kept = self.of(&each.accu_init, &inner, nested + 1)?;
-        inner.push((each.accu_var.clone(), kept));
-        self.of(&each.loop_cond, &inner, nested + 1)?;
-        self.of(&each.loop_step, &inner, nested + 1)?;
-        self.of(&each.result, &inner, nested + 1)
+        if let Some(filter) = filter {
+            let fk = self.of(filter, &inner, nested + 1)?;
+            Self::truth(&fk, "`map()`")?;
+        }
+        let body_kind = self.of(body, &inner, nested + 1)?;
+        match kind {
+            MacroKind::All | MacroKind::Exists | MacroKind::ExistsOne => {
+                Self::truth(&body_kind, "`exists`/`all`")?;
+                Ok(Kind::Bool)
+            }
+            MacroKind::Filter => {
+                Self::truth(&body_kind, "`filter()`")?;
+                Ok(Kind::List(Box::new(first_kind)))
+            }
+            MacroKind::Map => Ok(Kind::List(Box::new(body_kind))),
+        }
     }
 }
 
 /// A part of a rule as its author wrote it, where it is a name and its fields: `request.beats`. Else `it`.
-fn spelled(node: &IdedExpr) -> String {
-    match &node.expr {
+fn spelled(node: &Expr) -> String {
+    match node {
         Expr::Ident(name) => name.clone(),
-        Expr::Select(select) if !select.test => format!("{}.{}", spelled(&select.operand), select.field),
+        Expr::Select { operand, field, test: false } => format!("{}.{field}", spelled(operand)),
         _ => "it".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use api::{
+        estimate::{Benchmark, References},
+        machine::JobSize,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn real_packages_needs_rules() {
+        // Anima & SDXL: reference_strength > 0 && references.exists(r, r.type == "image") + control.exists(...)
+        let steered = r#"request.reference_strength > 0 && request.prompt.references.exists(r, r.type == "image")"#;
+        let mapped = r#"request.control.exists(c, c.strength > 0 && c.kind in ["pose", "depth", "canny", "lineart", "sketch"])"#;
+        let req_with_img = json!({
+            "reference_strength": 0.4,
+            "prompt": {"text": "a cat", "references": [{"type": "image"}]},
+            "control": [{"kind": "depth", "strength": 0.8}],
+        });
+        let req_without_img = json!({
+            "reference_strength": 0.4,
+            "prompt": {"text": "a cat", "references": [{"type": "audio"}]},
+            "control": [{"kind": "depth", "strength": 0.0}],
+        });
+        assert_eq!(holds(steered, &req_with_img), Ok(true));
+        assert_eq!(holds(steered, &req_without_img), Ok(false));
+        assert_eq!(holds(mapped, &req_with_img), Ok(true));
+        assert_eq!(holds(mapped, &req_without_img), Ok(false));
+
+        // Fibo-2 / Qwen-Image-2 / Moss-Image: all() & !() & != false
+        let no_pic = r#"request.prompt_upsampling != false && request.prompt.references.all(r, r.type != "image")"#;
+        assert_eq!(
+            holds(no_pic, &json!({"prompt_upsampling": true, "prompt": {"text": "hi", "references": []}})),
+            Ok(true)
+        );
+        assert_eq!(
+            holds(no_pic, &json!({"prompt_upsampling": true, "prompt": {"text": "hi", "references": [{"type": "image"}]}})),
+            Ok(false)
+        );
+        assert_eq!(
+            holds(no_pic, &json!({"prompt_upsampling": false, "prompt": {"text": "hi", "references": []}})),
+            Ok(false)
+        );
+
+        // MiniMax-H3 shot needs rules
+        let wide = "size(request.summary.references) > 0 || size(request.soundscape.references) > 0 || size(request.music.references) > 0";
+        let resumed = "request.pickup != null";
+        let ref2va = format!("{wide} || ({resumed}) || size(request.beats) > 1 || request.beats.exists(b, size(b.description.references) > 0)");
+        let fl2va = format!("!({wide}) && !({resumed}) && request.beats.exists(b, size(b.description.references) == 0)");
+        let single_text_beat = json!({
+            "summary": {"text": "s", "references": []},
+            "soundscape": {"text": "", "references": []},
+            "music": {"text": "", "references": []},
+            "pickup": null,
+            "beats": [{"description": {"text": "a walk", "references": []}}],
+        });
+        assert_eq!(holds(&ref2va, &single_text_beat), Ok(false));
+        assert_eq!(holds(&fl2va, &single_text_beat), Ok(true));
+        let two_beats = json!({
+            "summary": {"text": "s", "references": []},
+            "soundscape": {"text": "", "references": []},
+            "music": {"text": "", "references": []},
+            "pickup": null,
+            "beats": [
+                {"description": {"text": "a", "references": []}},
+                {"description": {"text": "b", "references": []}},
+            ],
+        });
+        assert_eq!(holds(&ref2va, &two_beats), Ok(true));
+    }
+
+    #[test]
+    fn real_h3_and_qwen_image_2_estimates() {
+        // Real MiniMax-H3 shot estimate formulas from packages rc/0.28.0
+        let shot_seconds = "sum(request.beats.map(b, double(b.duration)))";
+        let row_seconds = "measured(machine).request.seconds";
+        let asked_shape = "(0.06 + 0.94 * (max(0.17, pow(min(size.seconds, 15.0) / 15.0, 1.6)) + 0.585 * (double(int((size.seconds + 14.999) / 15.0)) - 1.0)) * size.steps / 8.0)";
+        let row_shape = format!("(0.06 + 0.94 * (max(0.17, pow(min({row_seconds}, 15.0) / 15.0, 1.6)) + 0.585 * (double(int(({row_seconds} + 14.999) / 15.0)) - 1.0)))");
+        let h3_entry = json!({
+            "name": "generate",
+            "request": {
+                "fields": [
+                    {"name": "beats", "type": {"list": {"fields": [{"name": "duration", "type": "float"}]}}, "default": []},
+                    {"name": "turbo", "type": "bool", "default": true},
+                    {"name": "steps", "type": {"union": ["int", "null"]}, "default": null}
+                ]
+            },
+            "estimate": {
+                "size": {
+                    "beats": "double(size(request.beats))",
+                    "seconds": shot_seconds,
+                    "segments": format!("double(int(({shot_seconds} + 14.999) / 15.0))"),
+                    "steps": "request.turbo ? 8.0 : (request.steps != null ? double(request.steps) : 40.0)",
+                },
+                "ms": format!("measured(machine).warm_ms * {asked_shape} / {row_shape}"),
+            }
+        });
+        let doc = json!({"entrypoints": [h3_entry]});
+        assert_eq!(estimate_faults(&doc), Vec::<String>::new());
+
+        let cost = Cost::of(&doc["entrypoints"][0], &json!({"beats": [{"duration": 15}, {"duration": 15}], "turbo": true}));
+        assert!(cost.faults.is_empty());
+        assert!(cost.size_unanswered.is_empty());
+        assert_eq!(cost.size.values.get("beats"), Some(&2.0));
+        assert_eq!(cost.size.values.get("seconds"), Some(&30.0));
+        assert_eq!(cost.size.values.get("segments"), Some(&2.0));
+        assert_eq!(cost.size.values.get("steps"), Some(&8.0));
+
+        let mut refs = References::default();
+        let mut row_size = JobSize::default();
+        row_size.values.insert("seconds".into(), 15.0);
+        row_size.values.insert("steps".into(), 8.0);
+        refs.add("minimax-h3", &[Benchmark {
+            function: "generate".into(),
+            gpu: "NVIDIA GeForce RTX 4090".into(),
+            gpus: 1,
+            lane: "int8-convrot".into(),
+            warm_ms: 335_000,
+            request: row_size,
+            ..Default::default()
+        }]);
+        let card = Card {
+            gpu: "NVIDIA GeForce RTX 4090".into(),
+            gpus: 1,
+            memory_bytes: 25_757_220_864,
+            lane: "int8-convrot".into(),
+            ..Default::default()
+        };
+        let est = cost.on("minimax-h3/generate", &card, &refs);
+        assert!(est.declared);
+        // 30s = 15s (1.0) + 1 extra segment (0.585) => 0.06 + 0.94 * 1.585 = 1.5499 * 335000 = 519216.5 ms
+        let ms = est.ms.expect("H3 estimate ms");
+        assert!((ms - 335_000.0 * (0.06 + 0.94 * 1.585)).abs() < 1e-3, "got {ms}");
+
+        // Real Qwen-Image-2 box estimate: string->double, words(), short-circuit ternary avoiding missing row
+        let qwen_gen = r#"measured(machine, "generate")"#;
+        let qwen_box = "measured(machine)";
+        let qwen_asked = format!("{qwen_gen}.warm_ms * (0.966 * pow(size.megapixels / {qwen_gen}.request.megapixels, 1.19) * size.steps / 40.0 + 0.034)");
+        let qwen_box_pic = format!("{qwen_gen}.warm_ms * (0.966 * pow({qwen_box}.request.megapixels / {qwen_gen}.request.megapixels, 1.19) * {qwen_box}.request.steps / 40.0 + 0.034)");
+        let qwen_rewrite = format!("({qwen_box}.warm_ms - {qwen_box_pic}) * pow(max(size.prompt_words, 1.0) / max({qwen_box}.request.prompt_words, 1.0), 0.29)");
+        let qwen_entry = json!({
+            "name": "image",
+            "request": {
+                "fields": [
+                    {"name": "instructions", "type": {"prompt": ["image"]}, "default": ""},
+                    {"name": "megapixels", "type": "str", "default": "2"},
+                    {"name": "turbo", "type": "bool", "default": true},
+                    {"name": "prompt_upsampling", "type": "bool", "default": true}
+                ]
+            },
+            "estimate": {
+                "size": {
+                    "megapixels": "double(request.megapixels)",
+                    "steps": "request.turbo ? 4.0 : 40.0",
+                    "prompt_upsampling": "request.prompt_upsampling ? 1.0 : 0.0",
+                    "prompt_words": "words(request.instructions.text)"
+                },
+                "ms": format!("{qwen_asked} + (size.prompt_upsampling == 1.0 ? {qwen_rewrite} : 0.0)")
+            }
+        });
+        let qdoc = json!({"entrypoints": [qwen_entry]});
+        assert_eq!(estimate_faults(&qdoc), Vec::<String>::new());
+
+        // With prompt_upsampling=false and NO `image` row (only `generate` row), short-circuit must succeed!
+        let qcost = Cost::of(
+            &qdoc["entrypoints"][0],
+            &json!({"instructions": "A red bicycle against a white wall at night.", "prompt_upsampling": false}),
+        );
+        assert_eq!(qcost.size.values.get("megapixels"), Some(&2.0));
+        assert_eq!(qcost.size.values.get("steps"), Some(&4.0));
+        assert_eq!(qcost.size.values.get("prompt_upsampling"), Some(&0.0));
+        assert_eq!(qcost.size.values.get("prompt_words"), Some(&9.0));
+
+        let mut qrefs = References::default();
+        let mut gen_size = JobSize::default();
+        gen_size.values.insert("megapixels".into(), 2.0);
+        qrefs.add("qwen-image-2", &[Benchmark {
+            function: "generate".into(),
+            gpu: "NVIDIA GeForce RTX 4090".into(),
+            gpus: 1,
+            lane: "int8-convrot".into(),
+            warm_ms: 20_000,
+            request: gen_size,
+            ..Default::default()
+        }]);
+        let qest = qcost.on("qwen-image-2/image", &card, &qrefs);
+        assert!(qest.declared, "short-circuit failed: {:?}", qest.unanswered);
+        let expected = 20_000.0 * (0.966 * 4.0 / 40.0 + 0.034);
+        assert!((qest.ms.unwrap() - expected).abs() < 1e-3);
+    }
+
+    #[test]
+    fn checker_diagnostics() {
+        let req: Struct = serde_json::from_value(json!({
+            "fields": [
+                {"name": "duration", "type": "float", "default": 5.0},
+                {"name": "steps", "type": "int", "default": 8},
+                {"name": "turbo", "type": "bool", "default": true},
+                {"name": "items", "type": {"list": {"list": {"list": "int"}}}}
+            ]
+        }))
+        .unwrap();
+
+        assert!(check("request.turbo", &req).is_ok());
+        assert!(check("request.durtion > 0", &req).unwrap_err().contains("durtion"));
+        assert!(check("request.steps", &req).unwrap_err().contains("not true or false"));
+        assert!(check("request.steps + 1.0 > 0.0", &req).unwrap_err().contains("mixes a whole number"));
+        assert!(check("Msg{a: 1}", &req).unwrap_err().contains("builds a message"));
+        assert!(check("foo(request.turbo)", &req).unwrap_err().contains("isn't something a rule may call"));
+        assert!(check("other.turbo", &req).unwrap_err().contains("`other` isn't known"));
+        // Nesting limit MAX_NESTED = 2: 2 levels ok, 3 levels refused.
+        assert!(check("request.items.exists(a, a.exists(b, size(b) > 0))", &req).is_ok());
+        assert!(
+            check("request.items.exists(a, a.exists(b, b.exists(c, c > 0)))", &req)
+                .unwrap_err()
+                .contains("more than 2 deep")
+        );
+        // Rule length limit
+        let huge = format!("request.turbo{}", " && true".repeat(200));
+        assert!(check(&huge, &req).unwrap_err().contains("longer than"));
     }
 }

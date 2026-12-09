@@ -1,7 +1,7 @@
-//! This process's row in the host's ledger page (`varena_ledger::Table::open_host`): one owner of
+//! This process's row in the host's ledger page (`varena::ledger::Table::open_host`): one owner of
 //! host bytes across every executor of the machine, by the GPU page's protocol. What a process
 //! holds there is its tiers' pinned pages. In no request all of it is idle: a process in a request
-//! that is short asks, idle tiers give pages back, and TensorD ends an idle process when that is
+//! that is short asks, idle tiers give pages back, and Engine ends an idle process when that is
 //! not enough, as v1 ended every idle neighbour. Advisory: with no table a tier decides alone.
 use super::pages::Tier;
 use std::sync::Weak;
@@ -12,7 +12,7 @@ mod imp {
     use platform::contain::host_pressure::{HostMode, Pressure};
     use std::sync::{Arc, Condvar, Mutex, Once};
     use std::time::{Duration, Instant};
-    use varena_ledger::{Donor, Look, Recovery, Row, Table};
+    use varena::ledger::{Donor, Look, Recovery, Row, Table};
 
     /// How long an ask waits on peers that have stopped answering.
     const PEER_WAIT: Duration = Duration::from_secs(2);
@@ -195,6 +195,27 @@ mod imp {
     pub(super) fn peers_running() -> bool {
         host().is_some_and(|host| host.table.peers_running(host.row))
     }
+
+    /// This process's row says what it holds now, not at its donor's last look.
+    pub(super) fn republish() {
+        if let Some(host) = host() {
+            let (held, idle) = Giving(host).holdings();
+            host.table.publish(host.row, held, idle);
+        }
+    }
+
+    /// This process's own tiers give about `bytes` back, spares and the pages worth least first.
+    pub(super) fn give_own(bytes: u64) -> u64 {
+        let Some(host) = host() else { return 0 };
+        let mut given = 0;
+        for tier in host.tiers() {
+            if given >= bytes {
+                break;
+            }
+            given += tier.give(bytes - given);
+        }
+        given
+    }
 }
 
 /// `tier` gives and asks through this process's row; `shared`, on a person's computer.
@@ -213,7 +234,7 @@ pub(super) fn boundary(begin: bool) {
     let _ = begin;
 }
 
-/// A tier of a process in a request is `bytes` short: idle peers give pages back, then TensorD
+/// A tier of a process in a request is `bytes` short: idle peers give pages back, then Engine
 /// ends an idle process. Never waits: the asking thread does, and the tiers look again after. What
 /// idle peers hold that the ask may bring back: 0 out of a request, or once an ask came back final.
 pub(super) fn short(bytes: u64) -> u64 {
@@ -236,6 +257,52 @@ pub(super) fn ask_idle(bytes: u64) -> bool {
         let _ = bytes;
         false
     }
+}
+
+/// What `admit` asks against, for one reading of the number: `varena::ledger::host::admission`, the
+/// number TensorFS's reads keep their page cache within too. A CPU executor's weights draw on the
+/// same room (`varena.host_room`, var-027).
+pub(super) fn room(now: &varena::ledger::host::Budget) -> i64 {
+    varena::ledger::host::admission(now)
+}
+
+/// The machine's one host admission (var-030 W5), for `bytes` more host memory this process will pin
+/// (varena's last resort, the Runtime's pinned wholes, a shared result mapping): what the number leaves
+/// (`varena::ledger::host::budget`: the tightest limit on this process's path, as Engine enforces it)
+/// past every executor's holdings (the kernel's charge, or the host page's sum where that is more) and
+/// the headroom. Short of it, idle executors give pages back, then this process's own tiers, whose
+/// pages the store fills again; still short, what it lacked, before the kernel would end anything.
+/// Unreadable figures admit it: only the pin itself can refuse then.
+pub(super) fn admit(bytes: u64) -> Result<(), varena::HostShort> {
+    use varena::ledger::host::{Budget, budget};
+    let want = i64::try_from(bytes).unwrap_or(i64::MAX);
+    let short = |now: &Budget| u64::try_from(want - room(now)).unwrap_or(0);
+    let mut now = budget();
+    if room(&now) >= want {
+        return Ok(());
+    }
+    ask_idle(short(&now));
+    now = budget();
+    // This process's own pages, until there is room or nothing is left to give. Its row in the host page
+    // is published again after each give: the number takes the larger of the kernel's charge and the
+    // page's rows, and a row the donor thread last published still counts what was just given.
+    #[cfg(target_os = "linux")]
+    while room(&now) < want {
+        let given = imp::give_own(short(&now));
+        imp::republish();
+        now = budget();
+        if given == 0 {
+            break;
+        }
+    }
+    if room(&now) >= want {
+        return Ok(());
+    }
+    Err(varena::HostShort {
+        wanted: bytes,
+        free: u64::try_from(room(&now)).unwrap_or(0),
+        limit: u64::try_from(now.total).unwrap_or(0),
+    })
 }
 
 /// Another process on this machine is in a request: an idle tier pins nothing meanwhile.

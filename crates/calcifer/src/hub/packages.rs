@@ -128,7 +128,7 @@ fn missing(error: Error, package: &str, name: &str, hub: &Origin) -> Refusal {
     if error.kind != Kind::NotFound {
         return Refusal(error);
     }
-    let cause = error.cause.clone().unwrap_or(error.code);
+    let cause = error.cause.clone().unwrap_or_else(|| error.code.clone());
     Refusal(
         Error::not_found("package_not_found", format!("There's no package called {package} on {hub}."))
             .remedy("Check the name.")
@@ -287,6 +287,7 @@ fn release_install(hub: &str, on: On, package: &str, release: &str, agreed: Opti
     SubmitRun { project: None,
         agreed,
         stays: vec![],
+        placed: false,
         on,
         hub: hub.to_owned(),
         kind: RunKind::Warm,
@@ -356,6 +357,7 @@ impl Removal {
             let submit = SubmitRun { project: crate::private_io::current().map(|scope|scope.storage.project_id),
                 agreed: None,
                 stays: vec![],
+                placed: false,
                 on: On::Machine(self.machine.clone()),
                 hub: from.clone(),
                 kind: RunKind::Remove,

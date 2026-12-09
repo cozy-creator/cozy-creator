@@ -1,0 +1,1133 @@
+//! Transparent per-block CUDA Graph capture/replay state machine (`strassen::v1::graph`).
+//!
+//! Tracks the exact lifecycle `Warmup -> Captured -> Replayed` per `(block_id, phase_id)`,
+//! invalidates captured entries automatically when `geometry_hash` changes, and enforces
+//! capture-mode guards (forbidding host transfers and scratch slab growth during capture).
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+use crate::v1::ctx::{ScratchArena, StepCtx};
+use crate::v1::engine::Engine;
+use crate::{Error, Result};
+
+/// Unique capture key for one per-block (or sub-phase) CUDA graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GraphKey {
+    pub block_id: usize,
+    pub phase_id: u16,
+    pub geometry_hash: u64,
+}
+
+impl GraphKey {
+    #[inline]
+    pub const fn new(block_id: usize, phase_id: u16, geometry_hash: u64) -> Self {
+        Self {
+            block_id,
+            phase_id,
+            geometry_hash,
+        }
+    }
+}
+
+/// Deterministic 64-bit FNV-1a hash over integer geometry dimensions (`batch, seq, h, w, ...`).
+pub fn geometry_hash(dims: &[usize]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = OFFSET_BASIS;
+    for &d in dims {
+        for b in (d as u64).to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+    }
+    h
+}
+
+/// Lifecycle state of a tracked `(block_id, phase_id)` slot inside [`StepGraph`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum GraphState {
+    /// Step-0 warmup completed for the active geometry; next call will capture.
+    WarmedUp,
+    /// Graph captured at fixed scratch cursor; subsequent calls replay directly.
+    Captured,
+}
+
+/// Outcome returned by [`StepGraph::run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum GraphRunOutcome {
+    /// Graphs disabled: executed eagerly without capture.
+    Eager,
+    /// First invocation for this `(block_id, phase_id, geometry_hash)`: warmed up eagerly.
+    Warmup,
+    /// Second invocation: captured under strict capture-mode guards.
+    Captured,
+    /// Subsequent invocation: replayed captured graph directly without re-recording.
+    Replayed,
+}
+
+/// Aggregate counters for [`StepGraph`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct GraphStats {
+    pub warmups: u64,
+    pub captures: u64,
+    pub replays: u64,
+    pub eager_runs: u64,
+    pub invalidations: u64,
+}
+
+/// Replayable eager closure recorded inside a [`StepCtx::no_graph`] breakable graph segment.
+pub type EagerThunk = Arc<dyn Fn(&mut StepCtx) -> Result<()> + Send + Sync>;
+
+/// One segment in a captured [`StepGraph`] replay tape (supports breakable CUDA graphs via
+/// [`StepCtx::no_graph`]).
+#[derive(Clone)]
+pub enum GraphSegment {
+    /// Captured CUDA graph segment (`Some(slot_idx)` on live CUDA, `None` on CPU dry-run).
+    Graph(Option<usize>),
+    /// Eager host/NCCL/dynamic thunk executed between graph segments during capture & replay.
+    Eager(EagerThunk),
+}
+
+impl fmt::Debug for GraphSegment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Graph(slot) => f.debug_tuple("Graph").field(slot).finish(),
+            Self::Eager(_) => f.write_str("Eager(<fn>)"),
+        }
+    }
+}
+
+/// Active capture session shared between [`StepGraph::run`] and [`StepCtx::no_graph`].
+pub(crate) struct ActiveCaptureState {
+    pub(crate) block_id: usize,
+    pub(crate) phase_id: u16,
+    pub(crate) next_seg_idx: u16,
+    pub(crate) current_slot: Option<usize>,
+    pub(crate) segment_open: bool,
+    pub(crate) failed: bool,
+    pub(crate) segments: Vec<GraphSegment>,
+    pub(crate) segment_cursors: Vec<usize>,
+    #[cfg(feature = "cuda")]
+    pub(crate) varena_guard: Option<varena::GlobalCaptureGuard>,
+}
+
+impl fmt::Debug for ActiveCaptureState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveCaptureState")
+            .field("block_id", &self.block_id)
+            .field("phase_id", &self.phase_id)
+            .field("next_seg_idx", &self.next_seg_idx)
+            .field("current_slot", &self.current_slot)
+            .field("segment_open", &self.segment_open)
+            .field("failed", &self.failed)
+            .field("segments_len", &self.segments.len())
+            .finish()
+    }
+}
+
+/// RAII guard keeping `ScratchArena` frozen while replaying a `GraphSegment::Eager` thunk so
+/// eager allocations can never grow/reallocate the scratch slab whose CUDA VA is baked into
+/// captured `CUgraphExec` segments.
+struct ReplayFreezeGuard {
+    scratch: ScratchArena,
+    was_frozen: bool,
+}
+
+impl ReplayFreezeGuard {
+    fn enter(scratch: &ScratchArena) -> Self {
+        let was_frozen = scratch.is_frozen();
+        scratch.freeze();
+        Self {
+            scratch: scratch.clone(),
+            was_frozen,
+        }
+    }
+}
+
+impl Drop for ReplayFreezeGuard {
+    fn drop(&mut self) {
+        if !self.was_frozen {
+            self.scratch.unfreeze();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GraphEntry {
+    geometry_hash: u64,
+    scratch_gen: u64,
+    state: GraphState,
+    cursor_start: usize,
+    cursor_end: usize,
+    replays: u64,
+    segments: Vec<GraphSegment>,
+    segment_cursors: Vec<usize>,
+}
+
+/// RAII guard ensuring `capturing`, scratch-arena `frozen`, `active_capture`, and any open CUDA
+/// stream capture + `varena::GlobalCaptureGuard` are ALWAYS unwound cleanly (never calling
+/// `cuStreamEndCapture` on an uncaptured stream when a panic/error happened inside `no_graph`).
+struct CaptureGuard {
+    scratch: ScratchArena,
+    capturing: Arc<AtomicBool>,
+    active_capture: Arc<Mutex<Option<ActiveCaptureState>>>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    engine: Arc<Engine>,
+    finished: bool,
+}
+
+impl CaptureGuard {
+    fn enter(ctx: &StepCtx, block_id: usize, phase_id: u16) -> Result<Self> {
+        let scratch = ctx.scratch().clone();
+        let capturing = ctx.capturing_flag();
+        let active_capture = ctx.active_capture_slot();
+        let engine = Arc::clone(ctx.engine());
+        if capturing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(Error::Schedule(
+                "nested StepGraph capture is forbidden; already capturing on this StepCtx".into(),
+            ));
+        }
+        scratch.freeze();
+
+        #[cfg(feature = "cuda")]
+        let (current_slot, varena_guard) = if engine.is_cuda() {
+            let begin_res = engine.cuda_inner().and_then(|cuda| {
+                let slot = cuda.graph_slot_for((block_id, phase_id, 0))?;
+                let guard = cuda.begin_capture_segment(slot)?;
+                Ok((slot, guard))
+            });
+            match begin_res {
+                Ok((slot, guard)) => (Some(slot), guard),
+                Err(err) => {
+                    capturing.store(false, Ordering::Release);
+                    scratch.unfreeze();
+                    return Err(err);
+                }
+            }
+        } else {
+            (None, None)
+        };
+        #[cfg(not(feature = "cuda"))]
+        let current_slot: Option<usize> = None;
+
+        {
+            let mut slot = active_capture.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(ActiveCaptureState {
+                block_id,
+                phase_id,
+                next_seg_idx: 0,
+                current_slot,
+                segment_open: true,
+                failed: false,
+                segments: Vec::new(),
+                segment_cursors: Vec::new(),
+                #[cfg(feature = "cuda")]
+                varena_guard,
+            });
+        }
+
+        Ok(Self {
+            scratch,
+            capturing,
+            active_capture,
+            engine,
+            finished: false,
+        })
+    }
+
+    fn finish(
+        mut self,
+        cursor_start: usize,
+        cursor_end: usize,
+    ) -> Result<(Vec<GraphSegment>, Vec<usize>)> {
+        let state = {
+            let mut slot = self.active_capture.lock().unwrap_or_else(|e| e.into_inner());
+            slot.take()
+        };
+        let Some(mut st) = state else {
+            self.finished = true;
+            self.capturing.store(false, Ordering::Release);
+            self.scratch.unfreeze();
+            return Err(Error::Schedule(
+                "StepGraph internal error: missing active capture state on finish".into(),
+            ));
+        };
+
+        if st.failed {
+            if st.segment_open {
+                st.segment_open = false;
+                #[cfg(feature = "cuda")]
+                if let Ok(cuda) = self.engine.cuda_inner() {
+                    cuda.abort_capture_segment(st.varena_guard.take());
+                }
+            }
+            self.finished = true;
+            self.capturing.store(false, Ordering::Release);
+            self.scratch.unfreeze();
+            return Err(Error::Schedule(format!(
+                "StepGraph capture for block {} phase {} aborted after a failing no_graph segment",
+                st.block_id, st.phase_id
+            )));
+        }
+
+        if cursor_end != cursor_start {
+            if st.segment_open {
+                st.segment_open = false;
+                #[cfg(feature = "cuda")]
+                if let Ok(cuda) = self.engine.cuda_inner() {
+                    cuda.abort_capture_segment(st.varena_guard.take());
+                }
+            }
+            self.finished = true;
+            self.capturing.store(false, Ordering::Release);
+            self.scratch.unfreeze();
+            return Err(Error::Schedule(format!(
+                "StepGraph capture for block {} phase {} left scratch cursor at {cursor_end} B != start {cursor_start} B (wrap block intermediates in ctx.scope)",
+                st.block_id, st.phase_id
+            )));
+        }
+
+        if st.segment_open {
+            st.segment_open = false;
+            #[cfg(feature = "cuda")]
+            if self.engine.is_cuda() {
+                let cuda = self.engine.cuda_inner()?;
+                let guard = st.varena_guard.take();
+                let Some(slot_idx) = st.current_slot.take() else {
+                    cuda.abort_capture_segment(guard);
+                    self.finished = true;
+                    self.capturing.store(false, Ordering::Release);
+                    self.scratch.unfreeze();
+                    return Err(Error::Schedule(
+                        "StepGraph internal error: missing active CUDA slot on finish".into(),
+                    ));
+                };
+                let res = cuda.end_and_launch_capture_segment(slot_idx, guard);
+                self.finished = true;
+                self.capturing.store(false, Ordering::Release);
+                self.scratch.unfreeze();
+                res?;
+                st.segments.push(GraphSegment::Graph(Some(slot_idx)));
+                st.segment_cursors.push(cursor_end);
+                return Ok((st.segments, st.segment_cursors));
+            }
+            st.current_slot = None;
+            st.segments.push(GraphSegment::Graph(None));
+            st.segment_cursors.push(cursor_end);
+        }
+
+        self.finished = true;
+        self.capturing.store(false, Ordering::Release);
+        self.scratch.unfreeze();
+        Ok((st.segments, st.segment_cursors))
+    }
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let state = {
+                let mut slot = self.active_capture.lock().unwrap_or_else(|e| e.into_inner());
+                slot.take()
+            };
+            if let Some(mut st) = state {
+                // ONLY call `cuStreamEndCapture` if a graph segment is actively open!
+                // If an error or panic occurred inside `ctx.no_graph(...)`, `segment_open` is
+                // already `false` and the stream is NOT capturing.
+                if st.segment_open {
+                    st.segment_open = false;
+                    #[cfg(feature = "cuda")]
+                    if let Ok(cuda) = self.engine.cuda_inner() {
+                        cuda.abort_capture_segment(st.varena_guard.take());
+                    }
+                }
+                #[cfg(feature = "cuda")]
+                drop(st.varena_guard.take());
+            }
+            self.capturing.store(false, Ordering::Release);
+            self.scratch.unfreeze();
+        }
+    }
+}
+
+/// Safe, zero-unsafe per-block capture/replay coordinator.
+#[derive(Debug, Clone)]
+pub struct StepGraph {
+    enabled: bool,
+    entries: HashMap<(usize, u16), GraphEntry>,
+    stats: GraphStats,
+}
+
+impl Default for StepGraph {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl StepGraph {
+    /// Construct a new `StepGraph` (`enabled = false` bypasses capture/replay cleanly).
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            entries: HashMap::new(),
+            stats: GraphStats::default(),
+        }
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Number of currently tracked `(block_id, phase_id)` graph slots.
+    #[inline]
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Current lifecycle state for `(block_id, phase_id)`, if any.
+    pub fn state_of(&self, block_id: usize, phase_id: u16) -> Option<GraphState> {
+        self.entries.get(&(block_id, phase_id)).map(|e| e.state)
+    }
+
+    /// Active geometry hash for `(block_id, phase_id)`, if any.
+    pub fn geometry_of(&self, block_id: usize, phase_id: u16) -> Option<u64> {
+        self.entries
+            .get(&(block_id, phase_id))
+            .map(|e| e.geometry_hash)
+    }
+
+    /// Number of captured replay segments (`Graph` + `Eager`) recorded for `(block_id, phase_id)`.
+    pub fn segment_count(&self, block_id: usize, phase_id: u16) -> Option<usize> {
+        self.entries
+            .get(&(block_id, phase_id))
+            .map(|e| e.segments.len())
+    }
+
+    /// Aggregate warmup / capture / replay / invalidation statistics.
+    #[inline]
+    pub fn stats(&self) -> GraphStats {
+        self.stats
+    }
+
+    /// Invalidate every captured/warmed graph entry (e.g., after LoRA hot-swap or re-bake).
+    pub fn invalidate_all(&mut self) {
+        if !self.entries.is_empty() {
+            self.stats.invalidations += self.entries.len() as u64;
+            self.entries.clear();
+        }
+    }
+
+    /// Invalidate all entries not matching `geometry_hash`.
+    pub fn invalidate_except_geometry(&mut self, geometry_hash: u64) {
+        let before = self.entries.len();
+        self.entries.retain(|_, e| e.geometry_hash == geometry_hash);
+        let removed = before - self.entries.len();
+        self.stats.invalidations += removed as u64;
+    }
+
+    /// Execute one block/phase under the `Warmup -> Captured -> Replayed` state machine.
+    ///
+    /// - When disabled, runs `record(ctx)` eagerly.
+    /// - On first call for `(block_id, phase_id, geometry_hash)`, warms up eagerly (allowing
+    ///   one-time scratch slab sizing).
+    /// - On second call for the same geometry, enables capture mode (`ctx.is_capturing() == true`,
+    ///   frozen scratch slab), rejecting any host transfers or dynamic slab growth.
+    /// - On third and subsequent calls for the same geometry, validates deterministic scratch
+    ///   cursor alignment and replays directly without re-recording `record`.
+    /// - If `geometry_hash` changes, automatically invalidates the stale entry and re-warms.
+    pub fn run(
+        &mut self,
+        ctx: &mut StepCtx,
+        key: GraphKey,
+        record: impl FnOnce(&mut StepCtx) -> Result<()>,
+    ) -> Result<GraphRunOutcome> {
+        ctx.check_cancelled()?;
+        if !self.enabled {
+            record(ctx)?;
+            self.stats.eager_runs += 1;
+            return Ok(GraphRunOutcome::Eager);
+        }
+
+        let slot = (key.block_id, key.phase_id);
+        let current_scratch_gen = ctx.engine().graph_scratch_generation();
+        let invalidated = self.entries.get(&slot).is_some_and(|e| {
+            e.geometry_hash != key.geometry_hash || e.scratch_gen != current_scratch_gen
+        });
+        if invalidated {
+            self.entries.remove(&slot);
+            self.stats.invalidations += 1;
+        }
+
+        match self.entries.get_mut(&slot) {
+            None => {
+                // Step 0: Warmup eagerly (unfrozen scratch may grow once to high-water mark).
+                let cursor_start = ctx.scratch().cursor();
+                record(ctx)?;
+                let cursor_end = ctx.scratch().cursor();
+                let scratch_gen = ctx.engine().graph_scratch_generation();
+                self.entries.insert(
+                    slot,
+                    GraphEntry {
+                        geometry_hash: key.geometry_hash,
+                        scratch_gen,
+                        state: GraphState::WarmedUp,
+                        cursor_start,
+                        cursor_end,
+                        replays: 0,
+                        segments: Vec::new(),
+                        segment_cursors: Vec::new(),
+                    },
+                );
+                self.stats.warmups += 1;
+                Ok(GraphRunOutcome::Warmup)
+            }
+            Some(entry) if entry.state == GraphState::WarmedUp => {
+                // Step 1: Capture under strict capture-mode guards (+ live segmented `CUgraphExec`
+                // + `varena::enter_capture` when backed by a live CUDA `Engine`).
+                // Supports breakable CUDA graphs via `ctx.no_graph(...)`!
+                let cursor_start = ctx.scratch().cursor();
+                let guard = CaptureGuard::enter(ctx, key.block_id, key.phase_id)?;
+                record(ctx)?;
+                let cursor_end = ctx.scratch().cursor();
+                let (segments, segment_cursors) = guard.finish(cursor_start, cursor_end)?;
+                let post_scratch_gen = ctx.engine().graph_scratch_generation();
+                if post_scratch_gen != current_scratch_gen {
+                    // An eager break (e.g. `ctx.no_graph(...)`) reallocated scratch mid-capture,
+                    // so earlier captured segments may have baked now-freed VAs. Stay WarmedUp and
+                    // recapture cleanly on the next step at `post_scratch_gen`.
+                    entry.scratch_gen = post_scratch_gen;
+                    entry.state = GraphState::WarmedUp;
+                    entry.cursor_start = cursor_start;
+                    entry.cursor_end = cursor_end;
+                    entry.segments.clear();
+                    entry.segment_cursors.clear();
+                    self.stats.invalidations += 1;
+                    self.stats.warmups += 1;
+                    return Ok(GraphRunOutcome::Warmup);
+                }
+                entry.scratch_gen = post_scratch_gen;
+                entry.state = GraphState::Captured;
+                entry.cursor_start = cursor_start;
+                entry.cursor_end = cursor_end;
+                entry.segments = segments;
+                entry.segment_cursors = segment_cursors;
+                self.stats.captures += 1;
+                ctx.record_graph_capture();
+                Ok(GraphRunOutcome::Captured)
+            }
+            Some(entry) => {
+                // Step 2+: Replay directly (graph segments + interleaved eager thunks in exact order);
+                // verify deterministic scratch cursor alignment!
+                let cursor_now = ctx.scratch().cursor();
+                if cursor_now != entry.cursor_start {
+                    return Err(Error::Schedule(format!(
+                        "StepGraph replay for block {} phase {} observed scratch cursor {cursor_now} B != captured {} B (non-deterministic bump offset)",
+                        key.block_id, key.phase_id, entry.cursor_start
+                    )));
+                }
+                if entry.cursor_end != entry.cursor_start {
+                    return Err(Error::Schedule(format!(
+                        "StepGraph replay for block {} phase {} cannot replay an un-scoped graph that left scratch cursor at {} B != start {} B",
+                        key.block_id, key.phase_id, entry.cursor_end, entry.cursor_start
+                    )));
+                }
+                for (seg, &seg_cursor) in entry.segments.iter().zip(entry.segment_cursors.iter()) {
+                    match seg {
+                        GraphSegment::Graph(cuda_slot) => {
+                            #[cfg(feature = "cuda")]
+                            if let Some(slot_idx) = *cuda_slot {
+                                let cuda = ctx.engine().cuda_inner()?;
+                                cuda.launch_graph(slot_idx)?;
+                            }
+                            #[cfg(not(feature = "cuda"))]
+                            let _ = cuda_slot;
+                        }
+                        GraphSegment::Eager(thunk) => {
+                            let _freeze_guard = ReplayFreezeGuard::enter(ctx.scratch());
+                            let _replay_scope = ctx.scratch().enter_scope();
+                            let expected_cursor = if seg_cursor > entry.cursor_start {
+                                ctx.scratch().advance_cursor_for_replay(seg_cursor)?;
+                                seg_cursor
+                            } else {
+                                entry.cursor_start
+                            };
+                            ctx.run_replayed_eager_thunk(thunk)?;
+                            let after = ctx.scratch().cursor();
+                            if after != expected_cursor {
+                                return Err(Error::Schedule(format!(
+                                    "StepGraph replay eager segment for block {} phase {} leaked scratch cursor {after} B != {expected_cursor} B",
+                                    key.block_id, key.phase_id
+                                )));
+                            }
+                        }
+                    }
+                }
+                entry.replays += 1;
+                self.stats.replays += 1;
+                ctx.record_graph_replay();
+                Ok(GraphRunOutcome::Replayed)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v1::tensor::DType;
+
+    #[test]
+    fn step_graph_warmup_capture_replay_and_geometry_invalidation() {
+        let mut ctx = StepCtx::new(64 * 1024);
+        let mut graph = StepGraph::new(true);
+        let geom_a = geometry_hash(&[1, 4096, 3072]);
+        let geom_b = geometry_hash(&[1, 1024, 3072]);
+        assert_ne!(geom_a, geom_b);
+
+        let mut record_invocations = 0usize;
+        let key_a = GraphKey::new(0, 0, geom_a);
+
+        // Step 0 -> Warmup (record executes, capturing == false)
+        ctx.begin_step();
+        let o0 = graph
+            .run(&mut ctx, key_a, |c| {
+                assert!(!c.is_capturing());
+                record_invocations += 1;
+                c.scope(|s| {
+                    let _t = s.alloc([64, 64], DType::Bf16)?;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert_eq!(o0, GraphRunOutcome::Warmup);
+        assert_eq!(graph.state_of(0, 0), Some(GraphState::WarmedUp));
+        assert_eq!(record_invocations, 1);
+
+        // Step 1 -> Capture (record executes, capturing == true, scratch frozen)
+        ctx.begin_step();
+        let o1 = graph
+            .run(&mut ctx, key_a, |c| {
+                assert!(c.is_capturing());
+                assert!(c.scratch().is_frozen());
+                record_invocations += 1;
+                c.scope(|s| {
+                    let _t = s.alloc([64, 64], DType::Bf16)?;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert_eq!(o1, GraphRunOutcome::Captured);
+        assert!(!ctx.is_capturing());
+        assert!(!ctx.scratch().is_frozen());
+        assert_eq!(graph.state_of(0, 0), Some(GraphState::Captured));
+        assert_eq!(record_invocations, 2);
+
+        // Step 2 -> Replay (record closure is NOT re-run!)
+        ctx.begin_step();
+        let o2 = graph
+            .run(&mut ctx, key_a, |_| {
+                record_invocations += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(o2, GraphRunOutcome::Replayed);
+        assert_eq!(record_invocations, 2);
+
+        // Geometry change -> automatic invalidation and fresh Warmup!
+        let key_b = GraphKey::new(0, 0, geom_b);
+        ctx.begin_step();
+        let o3 = graph
+            .run(&mut ctx, key_b, |c| {
+                assert!(!c.is_capturing());
+                record_invocations += 1;
+                c.scope(|s| {
+                    let _t = s.alloc([32, 64], DType::Bf16)?;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert_eq!(o3, GraphRunOutcome::Warmup);
+        assert_eq!(graph.geometry_of(0, 0), Some(geom_b));
+        assert_eq!(graph.stats().invalidations, 1);
+        assert_eq!(record_invocations, 3);
+    }
+
+    #[test]
+    fn step_graph_scratch_generation_bump_invalidates_captured_slot() {
+        let mut ctx = StepCtx::new(64 * 1024);
+        let mut graph = StepGraph::new(true);
+        let key = GraphKey::new(3, 0, geometry_hash(&[1, 128, 128]));
+
+        let mut runs = 0usize;
+        // Step 0 -> Warmup
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |_| {
+                    runs += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            GraphRunOutcome::Warmup
+        );
+        // Step 1 -> Capture
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |_| {
+                    runs += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            GraphRunOutcome::Captured
+        );
+        // Step 2 -> Replay
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |_| {
+                    runs += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            GraphRunOutcome::Replayed
+        );
+        assert_eq!(runs, 2);
+        assert_eq!(graph.stats().invalidations, 0);
+
+        // Simulate cuDNN / Conv2d scratch reallocation bumping the engine scratch generation.
+        ctx.engine().bump_graph_scratch_generation_for_test();
+
+        // Next call MUST invalidate the stale captured slot and re-warm eagerly (not replay!).
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |c| {
+                    assert!(!c.is_capturing());
+                    runs += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            GraphRunOutcome::Warmup
+        );
+        assert_eq!(runs, 3);
+        assert_eq!(graph.stats().invalidations, 1);
+        assert_eq!(graph.state_of(3, 0), Some(GraphState::WarmedUp));
+
+        // Subsequent steps re-capture and replay cleanly at the new generation.
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |c| {
+                    assert!(c.is_capturing());
+                    runs += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            GraphRunOutcome::Captured
+        );
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |_| {
+                    runs += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            GraphRunOutcome::Replayed
+        );
+        assert_eq!(runs, 4);
+        assert_eq!(graph.stats().invalidations, 1);
+    }
+
+    #[test]
+    fn step_graph_mid_capture_scratch_generation_bump_defers_capture() {
+        let mut ctx = StepCtx::new(64 * 1024);
+        let mut graph = StepGraph::new(true);
+        let key = GraphKey::new(4, 0, geometry_hash(&[1, 64, 64]));
+
+        // Step 0 -> Warmup
+        ctx.begin_step();
+        assert_eq!(
+            graph.run(&mut ctx, key, |_| Ok(())).unwrap(),
+            GraphRunOutcome::Warmup
+        );
+        assert_eq!(graph.state_of(4, 0), Some(GraphState::WarmedUp));
+
+        // Step 1 -> Capture attempt where a `no_graph` eager break bumps scratch generation
+        // mid-capture: MUST NOT mark Captured (returns Warmup and clears stale segments)!
+        ctx.begin_step();
+        let o1 = graph
+            .run(&mut ctx, key, |c| {
+                c.no_graph(|ec| {
+                    ec.engine().bump_graph_scratch_generation_for_test();
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert_eq!(o1, GraphRunOutcome::Warmup);
+        assert_eq!(graph.state_of(4, 0), Some(GraphState::WarmedUp));
+        assert_eq!(graph.segment_count(4, 0), Some(0));
+        assert_eq!(graph.stats().captures, 0);
+        assert_eq!(graph.stats().invalidations, 1);
+
+        // Step 2 -> Clean capture at the new stable generation -> Step 3 replays cleanly!
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |c| {
+                    assert!(c.is_capturing());
+                    Ok(())
+                })
+                .unwrap(),
+            GraphRunOutcome::Captured
+        );
+        assert_eq!(graph.state_of(4, 0), Some(GraphState::Captured));
+
+        ctx.begin_step();
+        assert_eq!(
+            graph
+                .run(&mut ctx, key, |_| {
+                    panic!("captured graph should replay without re-running closure")
+                })
+                .unwrap(),
+            GraphRunOutcome::Replayed
+        );
+    }
+
+    #[test]
+    fn step_graph_rejects_host_transfers_and_scratch_growth_during_capture() {
+        let mut ctx = StepCtx::new(4096);
+        let mut graph = StepGraph::new(true);
+        let key = GraphKey::new(1, 0, geometry_hash(&[1, 64]));
+
+        // Step 0 warmup succeeds
+        ctx.begin_step();
+        graph.run(&mut ctx, key, |_| Ok(())).unwrap();
+
+        // Step 1 capture rejects host transfer loudly AND cleans up capture flag on error!
+        ctx.begin_step();
+        let err = graph.run(&mut ctx, key, |c| {
+            let _bad = c.from_host_f32(&[1.0, 2.0, 3.0, 4.0], [4])?;
+            Ok(())
+        });
+        assert!(err.is_err());
+        assert!(!ctx.is_capturing(), "capture flag must be cleared on error");
+        assert!(
+            !ctx.scratch().is_frozen(),
+            "scratch freeze must be cleared on error"
+        );
+        assert_eq!(
+            graph.state_of(1, 0),
+            Some(GraphState::WarmedUp),
+            "failed capture must not mark graph Captured"
+        );
+
+        // Capture also rejects scratch slab overflow when frozen!
+        ctx.begin_step();
+        let err_grow = graph.run(&mut ctx, key, |c| {
+            c.scope(|s| {
+                let _too_big = s.alloc([1024, 1024], DType::F32)?;
+                Ok(())
+            })
+        });
+        assert!(err_grow.is_err());
+        assert!(!ctx.is_capturing());
+        assert!(!ctx.scratch().is_frozen());
+
+        // Capture also rejects alloc_persistent and to_host_bytes!
+        let host_t = ctx.from_host_f32(&[1.0, 2.0], [2]).unwrap();
+        ctx.begin_step();
+        let err_dl = graph.run(&mut ctx, key, |c| {
+            let _b = c.to_host_bytes(&host_t)?;
+            Ok(())
+        });
+        assert!(err_dl.is_err());
+
+        ctx.begin_step();
+        let err_p = graph.run(&mut ctx, key, |c| {
+            let _p = c.alloc_persistent([4], DType::Bf16)?;
+            Ok(())
+        });
+        assert!(err_p.is_err());
+
+        // Disabled StepGraph runs eagerly without setting capturing flag
+        let mut eager = StepGraph::new(false);
+        ctx.begin_step();
+        let out = eager
+            .run(&mut ctx, key, |c| {
+                assert!(!c.is_capturing());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(out, GraphRunOutcome::Eager);
+        assert_eq!(eager.stats().eager_runs, 1);
+
+        // Un-scoped capture (cursor_end != cursor_start) fails IMMEDIATELY at capture time
+        // and stays WarmedUp instead of transitioning to Captured!
+        let unscoped_key = GraphKey::new(2, 0, geometry_hash(&[1, 16]));
+        ctx.begin_step();
+        assert_eq!(
+            graph.run(&mut ctx, unscoped_key, |_| Ok(())).unwrap(),
+            GraphRunOutcome::Warmup
+        );
+        ctx.begin_step();
+        let err_unscoped = graph.run(&mut ctx, unscoped_key, |c| {
+            let _leaked = c.alloc([16, 16], DType::Bf16)?;
+            Ok(())
+        });
+        assert!(err_unscoped.is_err());
+        assert_eq!(graph.state_of(2, 0), Some(GraphState::WarmedUp));
+
+        // Nested capture on the same StepCtx is rejected loudly via compare_exchange!
+        let mut inner_graph = StepGraph::new(true);
+        let inner_key = GraphKey::new(9, 0, geometry_hash(&[1, 8]));
+        ctx.begin_step();
+        inner_graph.run(&mut ctx, inner_key, |_| Ok(())).unwrap(); // warm up inner_graph
+        ctx.begin_step();
+        let err_nested = graph.run(&mut ctx, unscoped_key, |c| {
+            inner_graph.run(c, inner_key, |_| Ok(()))?;
+            Ok(())
+        });
+        assert!(err_nested.is_err());
+        assert!(!ctx.is_capturing());
+        assert!(!ctx.scratch().is_frozen());
+    }
+
+    #[test]
+    fn breakable_cuda_graphs_no_graph_segmented_replay_nested_and_rollback() {
+        let mut ctx = StepCtx::new(64 * 1024);
+        let mut graph = StepGraph::new(true);
+        let key = GraphKey::new(7, 0, geometry_hash(&[1, 128, 64]));
+
+        let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let run_block =
+            |c: &mut StepCtx, tr: &Arc<Mutex<Vec<String>>>, expect_frozen: bool| -> Result<()> {
+                let t1 = Arc::clone(tr);
+                let t2 = Arc::clone(tr);
+                c.scope_mut(|s| {
+                    // Segment 0: normal captured scratch allocation
+                    let _pre = s.alloc([16, 16], DType::Bf16)?;
+                    let pre_cursor = s.scratch().cursor();
+                    assert!(pre_cursor > 0);
+
+                    // First eager break (supports host transfer + nested no_graph, while keeping
+                    // ScratchArena frozen during capture & replay so baked graph VAs never move!)
+                    s.no_graph(move |ec| {
+                        assert!(!ec.is_capturing());
+                        assert_eq!(
+                            ec.scratch().is_frozen(),
+                            expect_frozen,
+                            "ScratchArena must stay frozen across no_graph during capture & replay"
+                        );
+                        assert_eq!(ec.no_graph_depth(), 1);
+                        let _host_ok = ec.from_host_f32(&[1.0, 2.0], [2])?;
+                        t1.lock().unwrap().push("eager_1_outer_start".into());
+                        let t1_in = Arc::clone(&t1);
+                        ec.no_graph(move |nested| {
+                            assert!(!nested.is_capturing());
+                            assert_eq!(nested.scratch().is_frozen(), expect_frozen);
+                            assert_eq!(nested.no_graph_depth(), 2);
+                            t1_in.lock().unwrap().push("eager_1_nested".into());
+                            nested.scope(|ns| {
+                                let _tmp = ns.alloc([8, 8], DType::F32)?;
+                                Ok(())
+                            })
+                        })?;
+                        assert_eq!(ec.no_graph_depth(), 1);
+                        assert!(!ec.is_capturing());
+                        t1.lock().unwrap().push("eager_1_outer_end".into());
+                        Ok(())
+                    })?;
+
+                    // Second eager break
+                    s.no_graph(move |ec| {
+                        assert!(!ec.is_capturing());
+                        assert_eq!(ec.scratch().is_frozen(), expect_frozen);
+                        assert_eq!(ec.no_graph_depth(), 1);
+                        t2.lock().unwrap().push("eager_2".into());
+                        Ok(())
+                    })?;
+
+                    // Segment 2: trailing captured allocation (rewinds on scope_mut exit)
+                    let _post = s.alloc([16, 16], DType::Bf16)?;
+                    Ok(())
+                })
+            };
+
+        // Step 0: Warmup (ScratchArena unfrozen so one-time slab sizing works)
+        ctx.begin_step();
+        let o0 = graph
+            .run(&mut ctx, key, |c| run_block(c, &trace, false))
+            .unwrap();
+        assert_eq!(o0, GraphRunOutcome::Warmup);
+        assert_eq!(ctx.scratch().cursor(), 0);
+        assert_eq!(
+            *trace.lock().unwrap(),
+            vec![
+                "eager_1_outer_start",
+                "eager_1_nested",
+                "eager_1_outer_end",
+                "eager_2"
+            ]
+        );
+        trace.lock().unwrap().clear();
+
+        // Step 1: Capture (produces 5 segments: Graph0 -> Eager1 -> Graph1 -> Eager2 -> Graph2,
+        // with ScratchArena frozen throughout!)
+        ctx.begin_step();
+        let o1 = graph
+            .run(&mut ctx, key, |c| {
+                assert!(c.is_capturing());
+                run_block(c, &trace, true)?;
+                assert!(c.is_capturing(), "capture must be active after no_graph returns Ok");
+                assert!(c.scratch().is_frozen());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(o1, GraphRunOutcome::Captured);
+        assert!(!ctx.is_capturing());
+        assert!(!ctx.scratch().is_frozen());
+        assert_eq!(ctx.no_graph_depth(), 0);
+        assert_eq!(ctx.scratch().cursor(), 0);
+        assert_eq!(graph.segment_count(7, 0), Some(5));
+        assert_eq!(
+            *trace.lock().unwrap(),
+            vec![
+                "eager_1_outer_start",
+                "eager_1_nested",
+                "eager_1_outer_end",
+                "eager_2"
+            ]
+        );
+        trace.lock().unwrap().clear();
+
+        // Step 2: Replay (outer closure is NOT called, but Eager1 & Eager2 replay in exact order!)
+        ctx.begin_step();
+        let mut outer_called = false;
+        let o2 = graph
+            .run(&mut ctx, key, |_| {
+                outer_called = true;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(o2, GraphRunOutcome::Replayed);
+        assert!(!outer_called, "outer record closure must not re-run on replay");
+        assert_eq!(ctx.scratch().cursor(), 0);
+        assert_eq!(
+            *trace.lock().unwrap(),
+            vec![
+                "eager_1_outer_start",
+                "eager_1_nested",
+                "eager_1_outer_end",
+                "eager_2"
+            ]
+        );
+
+        // Error rollback inside `no_graph`: guards unwind cleanly and slot stays WarmedUp!
+        let err_key = GraphKey::new(8, 0, geometry_hash(&[1, 32]));
+        ctx.begin_step();
+        assert_eq!(
+            graph.run(&mut ctx, err_key, |_| Ok(())).unwrap(),
+            GraphRunOutcome::Warmup
+        );
+        ctx.begin_step();
+        let err = graph.run(&mut ctx, err_key, |c| {
+            c.no_graph(|_| Err(Error::Schedule("simulated eager break error".into())))
+        });
+        assert!(err.is_err());
+        assert!(!ctx.is_capturing());
+        assert!(!ctx.scratch().is_frozen());
+        assert_eq!(ctx.no_graph_depth(), 0);
+        assert_eq!(ctx.scratch().cursor(), 0);
+        assert_eq!(
+            graph.state_of(8, 0),
+            Some(GraphState::WarmedUp),
+            "failing no_graph must leave slot WarmedUp"
+        );
+
+        // Panic rollback inside `no_graph`: guards unwind cleanly and slot stays WarmedUp!
+        ctx.begin_step();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = graph.run(&mut ctx, err_key, |c| {
+                c.no_graph(|_| panic!("simulated panic inside no_graph"))
+            });
+        }));
+        assert!(panicked.is_err());
+        assert!(!ctx.is_capturing());
+        assert!(!ctx.scratch().is_frozen());
+        assert_eq!(ctx.no_graph_depth(), 0);
+        assert_eq!(ctx.scratch().cursor(), 0);
+        assert_eq!(graph.state_of(8, 0), Some(GraphState::WarmedUp));
+
+        // Scratch slab growth inside `no_graph` MUST be refused loudly during BOTH capture AND
+        // replay (preventing CUDA graph baked-VA UAF)!
+        let cap_before = ctx.scratch().capacity_bytes();
+        let grow_key = GraphKey::new(9, 0, geometry_hash(&[1, 64]));
+        let trigger_overflow = Arc::new(AtomicBool::new(false));
+        let trigger_cap = Arc::clone(&trigger_overflow);
+        let run_growable = move |c: &mut StepCtx| -> Result<()> {
+            let trig = Arc::clone(&trigger_cap);
+            c.no_graph(move |ec| {
+                if trig.load(Ordering::Acquire) {
+                    ec.scope(|s| {
+                        let _too_big = s.alloc([1024, 1024], DType::F32)?;
+                        Ok(())
+                    })
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        // Warmup -> Capture succeeds without overflow
+        ctx.begin_step();
+        assert_eq!(
+            graph.run(&mut ctx, grow_key, &run_growable).unwrap(),
+            GraphRunOutcome::Warmup
+        );
+        // Overflow during capture is rejected loudly!
+        trigger_overflow.store(true, Ordering::Release);
+        ctx.begin_step();
+        assert!(
+            graph.run(&mut ctx, grow_key, &run_growable).is_err(),
+            "scratch growth inside no_graph during capture must fail loudly"
+        );
+        assert_eq!(ctx.scratch().capacity_bytes(), cap_before);
+        assert!(!ctx.scratch().is_frozen());
+        assert_eq!(graph.state_of(9, 0), Some(GraphState::WarmedUp));
+
+        // Now capture cleanly, then trigger overflow on Step 2 REPLAY — must also fail loudly!
+        trigger_overflow.store(false, Ordering::Release);
+        ctx.begin_step();
+        assert_eq!(
+            graph.run(&mut ctx, grow_key, &run_growable).unwrap(),
+            GraphRunOutcome::Captured
+        );
+        trigger_overflow.store(true, Ordering::Release);
+        ctx.begin_step();
+        assert!(
+            graph.run(&mut ctx, grow_key, |_| Ok(())).is_err(),
+            "scratch growth inside Eager replay segment must fail loudly"
+        );
+        assert_eq!(ctx.scratch().capacity_bytes(), cap_before);
+        assert!(!ctx.scratch().is_frozen());
+        assert_eq!(ctx.scratch().cursor(), 0);
+    }
+}

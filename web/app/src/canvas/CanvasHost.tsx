@@ -11,7 +11,7 @@ import { lost } from "../api/outbox"
 import { canvasQuery, machinesQuery, projectQuery, projectViewQuery, toolsQuery } from "../api/queries"
 import { Unopened, useGone, useTo } from "../app/project"
 import { useConnection } from "../app/Connection"
-import { loadMore, loadSelection, loadToolsShut, loadViewport, saveMore, saveSelection, saveToolsShut, saveViewport } from "../app/view"
+import { loadSelection, loadToolsShut, loadViewport, saveSelection, saveToolsShut, saveViewport } from "../app/view"
 import type { Canvas, Opened, ProjectViewPatch } from "../api/calcifer"
 import { type Ask, asked, giveUp } from "../app/making"
 import { say } from "../ui/notes"
@@ -30,7 +30,7 @@ import { Placer } from "./place"
 import { leadsTo } from "./RunFace"
 import { Dots, Sheet } from "./Sheet"
 import { aspectOf, bandOf, bodyBox, HEAD, madeHere, shownOf } from "./shown"
-import { pressBeganOutside } from "../ui/press"
+import { isControl, pressBeganOutside } from "../ui/press"
 import { ToolPanel } from "./ToolPanel"
 import { Viewer } from "./Viewer"
 import { keys, stepZoom, ZOOMS, ZoomControl, type ZoomItem } from "./ZoomControl"
@@ -53,24 +53,9 @@ const [MIN_ZOOM, MAX_ZOOM] = [ZOOMS[0], ZOOMS[ZOOMS.length - 1]]
 const HERE_MS = 260
 /** Entering or leaving Focus: the camera's move and the other boxes' fade with it (cl-1198), at once for a reader who asks for less motion. */
 const focusMs = () => (matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : HERE_MS)
-/** How long the wheel stays still before the canvas takes it again after Focus: a trackpad's glide goes on after the hand has left. */
-const WHEEL_QUIET_MS = 200
 
 /** The same view, to a pixel. */
 const sameView = (a: Viewport, b: Viewport) => Math.abs(a.x - b.x) < 0.5 && Math.abs(a.y - b.y) < 0.5 && Math.abs(a.zoom - b.zoom) < 0.0005
-
-/** `then` once a camera move has ended: when it lands, or by when it should have, as a move stopped on the way never says it ended. */
-function landing(move: Promise<boolean>, then: () => void) {
-  let done = false
-  const land = () => {
-    if (done) return
-    done = true
-    clearTimeout(late)
-    then()
-  }
-  const late = setTimeout(land, HERE_MS + 120)
-  void move.then(land, land)
-}
 
 type Pointing = ReactMouseEvent | MouseEvent | TouchEvent
 const pointOf = (event: Pointing) => ("clientX" in event ? event : event.changedTouches[0])
@@ -115,19 +100,15 @@ function ProjectSync({ id }: { id: string }) {
     return cache.subscribe((event) => { if (event.type === "updated" && event.action.type === "success") take(event.query) })
   }, [queries, store, client, stream, id])
   useEffect(() => {
-    // A tool an asset names that the list didn't hold, asked for by its name, once. Before the list has come, that would be all of them, and a
-    // first read under way can't be asked again. Text is there from the start, so the list has come when there's more.
+    // The project's list holds every tool its boxes name (Calcifer, `GET /v1/tools?project=`): one its boxes name now that it lacks reads the
+    // list once more, for all of them. Before the list has come that would be all of them, and a first read under way can't be asked again.
+    // Text is there from the start, so the list has come when there's more.
     if (tools.size < 2) return
-    for (const { tool, prefixes } of state?.assets ?? []) {
-      // And again with each version it lands: a render can read local code the list couldn't, on a Runtime newer than the one that lists it.
-      const ask = `${tool}@${prefixes?.length ?? 0}`
-      if (!tool || madeHere(tool) || asked.current.has(ask) || tools.has(tool)) continue
-      asked.current.add(ask)
-      // Local code is listed only once something names it, so the list is read again. Anything else can be searched for.
-      if (/^[./~\\]|^\w:[\\/]/.test(tool)) void queries.invalidateQueries({ queryKey: ["tools"] })
-      else client.tools(tool.split("/").slice(0, -1).join(" "), id).then(({ tools }) => store.addTools(tools), () => {})
-    }
-  }, [store, client, id, queries, state, tools])
+    const lacking = [...new Set((state?.assets ?? []).map(({ tool }) => tool).filter((tool): tool is string => Boolean(tool) && !madeHere(tool!) && !tools.has(tool!)))].sort().join(" ")
+    if (!lacking || asked.current.has(lacking)) return
+    asked.current.add(lacking)
+    void queries.invalidateQueries({ queryKey: ["tools"] })
+  }, [queries, state, tools])
   // Gone (its folder deleted, say): said on the canvas (`Unread`) as anything else that stops it being read is, and the page stays where it is
   // (cl-980: sent to `/`, the tabs sent it back, forever). Its tab goes from the list.
   useEffect(() => {
@@ -258,7 +239,7 @@ function Canvas({
   const [store] = useState(() => {
     const kept = projectId ? canvases.get(projectId) : undefined
     if (kept instanceof CanvasStore) return kept
-    const made: CanvasStore = new CanvasStore(client, outbox.scoped(() => made.projectId, projectId), projectId, loadSelection(projectId), loadMore(projectId))
+    const made: CanvasStore = new CanvasStore(client, outbox.scoped(() => made.projectId, projectId), projectId, loadSelection(projectId))
     return made
   })
   const keepView = useCallback((patch: ProjectViewPatch) => {
@@ -330,24 +311,17 @@ function Canvas({
     showMotion()
     setHomingState(on)
   }, [showMotion])
-  /** A camera move asked for: moving from now, until it lands or should have. */
+  /** A camera move asked for: moving from now until it ends, landed or stopped on the way (the Camera says either). */
   const glide = useCallback((move: Promise<boolean>, then?: () => void) => {
     motion.current.glides += 1
     showMotion()
-    landing(move, () => {
+    const ended = () => {
       motion.current.glides -= 1
       showMotion()
       then?.()
-    })
-  }, [showMotion])
-  const wheeled = useRef(0)
-  useEffect(() => {
-    const wheel = () => {
-      wheeled.current = performance.now()
     }
-    window.addEventListener("wheel", wheel, { capture: true, passive: true })
-    return () => window.removeEventListener("wheel", wheel, { capture: true })
-  }, [])
+    void move.then(ended, ended)
+  }, [showMotion])
   const closingAddress = useRef<string | null>(null)
   // Once arrived, Focus fits and moves its own image camera.
   store.fitHere = () => {}
@@ -376,8 +350,8 @@ function Canvas({
       if (!sameView(flow.getViewport(), viewport)) void flow.setViewport(viewport)
       store.focusEntering.set(false)
     }
-    // A move cut short (a wheel, a key, another move) never ends: Focus shows once its time is up all the same. The other boxes fade out
-    // as it moves (Paul, 11-17), each from where it is.
+    // Focus shows as the move ends, landed or cut short on the way (a wheel, a key, another move): the Camera says either. The other boxes
+    // fade out as it moves (Paul, 11-17), each from where it is.
     const ms = focusMs()
     others(ms)
     glide(flow.setViewport(viewport, { duration: ms }), arrived)
@@ -450,15 +424,11 @@ function Canvas({
     }
     setHoming(true)
     if (store.projectId) saveViewport(store.projectId, back)
-    // Exactly where it was, however the way back went: stopped by a key's zoom, or the canvas a moment late.
+    // Exactly where it was, however the way back went: a glide stopped on the way is put there. A trackpad's wheel still going is the
+    // Stage's to hold until it pauses (cl-955).
     const home = () => {
       if (transition.current !== token) return
       if (!sameView(flow.getViewport(), back)) void flow.setViewport(back)
-      const still = performance.now() - wheeled.current
-      if (still < WHEEL_QUIET_MS) {
-        setTimeout(home, WHEEL_QUIET_MS - still)
-        return
-      }
       visit.current = null
       store.restZoom = null
       setHoming(false)
@@ -514,11 +484,8 @@ function Canvas({
       if (flow.getNodes().length || !store.projectId) return fitOnce()
     }
     store.onPlaced = fitOnce
-    store.onMore = (names) => {
-      if (store.projectId && saveMore(store.projectId, names)) keepView({ more: names })
-    }
     store.askMachine = () => navigate(to("machines"))
-    store.showDownload = (machine, download) => navigate(to(leadsTo({ machine, download })))
+    store.showWaited = (machine, on) => navigate(to(leadsTo({ machine, on })))
     store.rent = (pick) => {
       const chosen = pick ? `?${new URLSearchParams({ rent: pick.sku, gpus: String(pick.gpus) })}` : ""
       navigate(`${to("machines")}${chosen}`)
@@ -933,7 +900,7 @@ function Canvas({
     [store, flow, writeHere, navigate, to],
   )
   const nodeDoubleClicked = useCallback((event: MouseEvent, node: ElementNode) => {
-    if (node.type !== "element" || event.shiftKey || event.metaKey || event.ctrlKey || (event.target as Element).closest("button, input, select, textarea, [contenteditable]")) return
+    if (node.type !== "element" || event.shiftKey || event.metaKey || event.ctrlKey || isControl(event.target)) return
     focusNode(node.data.name)
   }, [focusNode])
   // A click on open canvas leaves the box worked on, unless its press began on a box: a selection or a drag let go out here.
@@ -959,9 +926,7 @@ function Canvas({
   const nodeDrag = useCallback((event: Pointing, _: unknown, nodes: ElementNode[]) => dragging(event, nodes), [dragging])
   const nodeDragStop = useCallback((event: Pointing, _: unknown, nodes: ElementNode[]) => dragStop(event, nodes), [dragStop])
 
-  // Far out, a card shows its picture, its name and little else.
   const band = useCameraValue((view) => bandOf(view.zoom))
-  useLayoutEffect(() => store.far.set(band === 2), [store, band])
   // A selected box's ring keeps its width on screen: the zoom in steps of two, so a zoom sets it only as it crosses one.
   const unzoom = useCameraValue((view) => 2 ** -Math.ceil(Math.log2(view.zoom || 1)))
   useLayoutEffect(() => stage.current?.style.setProperty("--unzoom", String(unzoom)), [unzoom])

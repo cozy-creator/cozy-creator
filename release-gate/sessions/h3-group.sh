@@ -48,7 +48,7 @@ quote "$(param seconds 2400)"
 GUARD_ALSO=own guard
 order
 ready
-# The dev home moves it to the RC's builds once it's ready; then this cozy as its TensorD (a newer RC TensorD than the runner's
+# The dev home moves it to the RC's builds once it's ready; then this cozy as its engine (a newer RC Engine than the runner's
 # Calcifer refused its package upload, invalid_range: 44192752542), and a named Runtime if there is one.
 for _ in $(seq 180); do
   cozy machine show "$NAME" --json > "$OUT/show-rc.json" 2> /dev/null
@@ -56,7 +56,7 @@ for _ in $(seq 180); do
   sleep 5
 done
 [ "$(jq -r '.rc.state // empty' "$OUT/show-rc.json")" = current ] || fail "$NAME isn't on the RC's builds in 15 min: $(jq -c .rc "$OUT/show-rc.json")"
-step update machine update "$NAME" --tensord "$(command -v cozy)" ${WHEEL:+--runtime "$WHEEL"} -y || fail "update: $(tail -c 300 "$OUT/update.txt")"
+step update machine update "$NAME" --engine "$(command -v cozy)" ${WHEEL:+--runtime "$WHEEL"} -y || fail "update: $(tail -c 300 "$OUT/update.txt")"
 for _ in $(seq 120); do [ "$(state "$NAME")" = ready ] && break; sleep 5; done
 cozy machine show "$NAME" --json > "$OUT/show-held.json" 2> /dev/null
 say "under test: cozy $(jq -r '.status.version' "$OUT/show-held.json") · Runtime $(jq -r '.status.runtime' "$OUT/show-held.json") · TensorFS $(jq -r '.status.tensorfs' "$OUT/show-held.json") · $G GPUs"
@@ -72,11 +72,11 @@ ask() {
     beats: [{duration: 1, description: {references: [], text: "The beam sweeps once across the water."}}], seed: $s}' > "$OUT/$1.req.json"
 }
 
-# group <degree>: from a restarted machine, H3 over <degree> GPUs; its record in g<degree>.json. The DiT call's execution is the
-# widest call's.
+# group <degree> [cell]: H3 over <degree> GPUs. Restart first unless a cell is named for a
+# transition that must keep the previous executors. The DiT call's execution is the widest.
 group() {
-  local d=$1 c=g$1 n got
-  restart "$c"
+  local d=$1 c=${2:-g$1} n got
+  [ "$#" -ne 1 ] || restart "$c"
   ask "$c"
   step "$c" run "$SOURCE/minimax-h3/generate" --input "$OUT/$c.req.json" --gpus "$d" --on "$NAME" --output "$OUT/$c"
   n=$(runno "$c"); [ -n "$n" ] || n=$(grep -oE '^Run [A-Z0-9]+-[0-9]+ failed' "$OUT/$c.txt" | awk '{print $2}' | tail -1)
@@ -94,7 +94,7 @@ group() {
 # second (cr-326): while s0 holds GPU 0, s1 runs on the second GPU alone (sealed CUDA_VISIBLE_DEVICES=1), where torch's device 0
 # is NVML's 1. Its record must name that GPU, and every GPU row of this session's runs the name, power limit and MIG mode
 # (`settings`) that `nvidia-smi -i <its uuid>` reads. A Runtime that asked NVML by torch's ordinal recorded GPU 0's for s1.
-CARDS=$(dirname "$0")/fixtures/h3-group/second.jq
+CARDS=$(dirname "$0")/../suites/multi-gpu/second.jq
 second() {
   local c n got records=()
   restart second
@@ -117,8 +117,32 @@ second() {
   say "${got:-FAIL second: no record was read}"
   [[ $got == PASS* ]] || RC=1
 }
+
+# The separate one-GPU calls in second leave cached executors behind. Their ranks must
+# leave the lane before a fresh pair can form, without restarting the worker.
+handoff() {
+  local pids
+  pids=$(jq -sc '[.[].calls[]?.measurements.execution.gpus[]?.pid | select(. != null)] | unique' \
+    "$OUT/s0.json" "$OUT/s1.json") || fail "handoff: cannot read prior executor PIDs"
+  [ "$pids" != "[]" ] || fail "handoff: prior runs did not record their GPU executors"
+  group 2 g2-handoff
+  cozy machine logs "$NAME" memory --json -n 0 > "$OUT/handoff-memory.jsonl" ||
+    fail "handoff: memory log read failed"
+  if jq -se --argjson pids "$pids" '
+    any(.[] | .text | try (sub("^[^ ]+ "; "") | fromjson) catch empty;
+        .event == "group_start_retired_idle" and (.pid as $pid | $pids | index($pid) != null))
+  ' "$OUT/handoff-memory.jsonl" > /dev/null; then
+    say "PASS handoff: the new pair retired a recorded single-GPU executor without a restart"
+  else
+    say "FAIL handoff: no prior executor retirement was recorded"
+    RC=1
+  fi
+}
 for d in $DEGREES; do group "$d"; done
-if [ "$G" -ge 2 ]; then second; fi
+if [ "$G" -ge 2 ]; then
+  second
+  handoff
+fi
 cozy machine logs "$NAME" --since 3h -n 0 > "$OUT/machine.log" 2>&1
 { echo "## h3-group on $NAME ($SKU x$G), degrees $DEGREES"; grep -E '^[0-9:]+ (PASS|FAIL)' "$R"; } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 exit "$RC"

@@ -10,23 +10,43 @@
 //! `ledger` module coordinates host metadata only; it performs no CUDA or allocator work.
 #![deny(unsafe_code)]
 
+/// Pure-CPU cross-process GPU and host memory ledger (available without `cuda`).
+pub mod ledger;
+
+#[cfg(feature = "cuda")]
 mod cuda;
+#[cfg(feature = "cuda")]
 mod fence;
+#[cfg(feature = "cuda")]
 pub(crate) mod reclaim;
+#[cfg(feature = "cuda")]
 pub use reclaim::set_host_lock_probe;
+#[cfg(feature = "cuda")]
 mod async_fill;
+#[cfg(feature = "cuda")]
 pub use async_fill::{FillDestination, FillFacts, FillOwners, FillResource, FillRetirement, FillSession, FillState, FillTicket};
+#[cfg(feature = "cuda")]
 pub mod source;
+#[cfg(feature = "cuda")]
 pub use source::Source;
+#[cfg(feature = "cuda")]
 /// Versioned public ABI. All frontends resolve this shared library.
 pub mod abi;
+#[cfg(feature = "cuda")]
 pub mod plan;
+#[cfg(feature = "cuda")]
 mod retirement;
+#[cfg(feature = "cuda")]
 pub mod working;
+#[cfg(feature = "cuda")]
 pub(crate) mod tensor_consumers;
+#[cfg(feature = "cuda")]
 mod consumer_streams;
+#[cfg(feature = "cuda")]
 pub use consumer_streams::StreamUses;
+#[cfg(feature = "cuda")]
 pub use tensor_consumers::Consumers as TensorConsumers;
+#[cfg(feature = "cuda")]
 /// Preserve an unproven private storage Pin in the existing device retirement queue.
 /// This performs no driver call, wait, retry, or reclamation credit.
 #[doc(hidden)]
@@ -37,21 +57,32 @@ pub fn retain_unproven_pin(pin: Pin, failure: Error) {
     }
     retirement::quarantine(retirement::Job::Pin { _pin: pin, failure: failure.clone() }, &failure);
 }
+#[cfg(feature = "cuda")]
 pub mod cache_owner;
+#[cfg(feature = "cuda")]
 pub use cache_owner::CacheOwner;
+#[cfg(feature = "cuda")]
 pub use working::{Cache, CacheStats};
+#[cfg(feature = "cuda")]
 #[cfg(target_os = "linux")]
 mod cooperative;
+#[cfg(feature = "cuda")]
 #[cfg(all(target_os = "linux", feature = "kernel-fork-guard", not(feature = "strict-pid-guard")))]
 pub mod fork_guard;
 
+#[cfg(feature = "cuda")]
 use fence::{Fences, Waits};
+#[cfg(feature = "cuda")]
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+#[cfg(feature = "cuda")]
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+#[cfg(feature = "cuda")]
 use working::State;
 
+#[cfg(feature = "cuda")]
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[cfg(feature = "cuda")]
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
     #[error("CUDA capacity exhausted allocating {requested_bytes} bytes")]
@@ -84,39 +115,44 @@ pub enum Error {
     Source { status: i32, detail: String, bytes: u64 },
 }
 
+#[cfg(feature = "cuda")]
 /// Private admission cause: another process cannot repair a local cap or VA refusal.
 pub(crate) enum AllocationFailure {
     DriverOutOfMemory(usize),
-    /// The pages fit, not beside the driver's reserve: `reclaim::acquire` gives what is idle and
-    /// done for it, an idle peer's before our weights, and short of that takes the reserve.
-    ReserveShort(usize),
+    /// The pages fit, not beside the driver's room: `reclaim::acquire` keeps it from what is idle
+    /// and finished, an idle peer's before our weights, and short of that the demand takes it.
+    RoomShort(usize),
     Other(Error),
 }
 
+#[cfg(feature = "cuda")]
 pub(crate) type AllocationResult<T> = std::result::Result<T, AllocationFailure>;
 
+#[cfg(feature = "cuda")]
 impl AllocationFailure {
     fn physical_bytes(&self) -> Option<usize> {
         match self {
-            Self::DriverOutOfMemory(bytes) | Self::ReserveShort(bytes) => Some(*bytes),
+            Self::DriverOutOfMemory(bytes) | Self::RoomShort(bytes) => Some(*bytes),
             Self::Other(_) => None,
         }
     }
 
     fn is_oom(&self) -> bool {
-        matches!(self, Self::DriverOutOfMemory(_) | Self::ReserveShort(_)
+        matches!(self, Self::DriverOutOfMemory(_) | Self::RoomShort(_)
             | Self::Other(Error::OutOfMemory { .. } | Error::Exhausted { .. }))
     }
 }
 
+#[cfg(feature = "cuda")]
 impl From<Error> for AllocationFailure {
     fn from(error: Error) -> Self { Self::Other(error) }
 }
 
+#[cfg(feature = "cuda")]
 impl From<AllocationFailure> for Error {
     fn from(failure: AllocationFailure) -> Self {
         match failure {
-            AllocationFailure::DriverOutOfMemory(requested_bytes) | AllocationFailure::ReserveShort(requested_bytes) => {
+            AllocationFailure::DriverOutOfMemory(requested_bytes) | AllocationFailure::RoomShort(requested_bytes) => {
                 Self::OutOfMemory { requested_bytes }
             }
             AllocationFailure::Other(error) => error,
@@ -124,6 +160,7 @@ impl From<AllocationFailure> for Error {
     }
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub reserved_bytes: usize,
@@ -146,9 +183,25 @@ pub struct Stats {
     pub driver_physical_ooms: u64,
     /// This device's cuEventSynchronize calls.
     pub event_waits: u64,
+    /// This process's bytes on the card outside its books (its context, kernel modules, local
+    /// memory, libraries' handles), as last measured; 0 where it can't be.
+    pub out_of_books_bytes: usize,
+    /// What every map leaves free for the driver's own allocations still expected here.
+    pub driver_room_bytes: usize,
+    /// That room as the last request began, before what the driver took during it.
+    pub driver_room_begin_bytes: usize,
+    /// What this process held outside its books as the last request began (estimated where unmeasured).
+    pub out_of_books_begin_bytes: usize,
+    /// This process's context's measured cost (free before less after), what a process of a model set
+    /// the card never ran is expected to hold outside its books; 0 where NVML could not read the card.
+    pub context_bytes: usize,
+    /// The most a process running this model set on this card held outside its books, as learned
+    /// when the room was last measured; 0 for a set the card never ran.
+    pub out_of_books_learned_bytes: usize,
     pub poisoned: bool,
 }
 
+#[cfg(feature = "cuda")]
 /// Cumulative successfully released bytes, classified by the entry point that reclaimed them.
 /// Allocator recovery includes local allocation ceilings as well as driver capacity failures;
 /// these counters describe the trigger, not physical transfer traffic or time spent waiting.
@@ -158,12 +211,14 @@ pub struct ReclaimedBytes {
     pub room: u64,
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy)]
 pub(crate) enum ReclaimReason {
     Allocator,
     Room,
 }
 
+#[cfg(feature = "cuda")]
 impl ReclaimedBytes {
     fn add(&mut self, reason: ReclaimReason, bytes: usize) {
         let counter = match reason {
@@ -174,6 +229,7 @@ impl ReclaimedBytes {
     }
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReclaimReport {
     pub requested_bytes: usize,
@@ -181,6 +237,7 @@ pub struct ReclaimReport {
     pub evicted_regions: usize,
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum Contents {
@@ -191,6 +248,7 @@ enum Contents {
     Published,
 }
 
+#[cfg(feature = "cuda")]
 struct Uses {
     pins: AtomicUsize,
     contents: AtomicU8,
@@ -206,6 +264,7 @@ struct Uses {
     unused: AtomicBool,
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Completion {
     Done,
@@ -213,6 +272,7 @@ enum Completion {
     Unjoined,
 }
 
+#[cfg(feature = "cuda")]
 impl Uses {
     fn new() -> Self {
         Self {
@@ -256,6 +316,7 @@ impl Uses {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Region {
     /// One pin fewer; the last one leaves the held bytes.
     fn unpinned(&self) {
@@ -267,6 +328,7 @@ impl Region {
     }
 }
 
+#[cfg(feature = "cuda")]
 /// The count left.
 fn decrement(counter: &AtomicUsize) -> usize {
     counter
@@ -275,15 +337,21 @@ fn decrement(counter: &AtomicUsize) -> usize {
         - 1
 }
 
+#[cfg(feature = "cuda")]
 /// A region rounding wastes more than 1/`PACK_WASTE` of, under `PACK_BELOW`, is packed (cr-317).
 const PACK_WASTE: usize = 16;
+#[cfg(feature = "cuda")]
 const PACK_BELOW: usize = 32 << 20;
+#[cfg(feature = "cuda")]
 /// Each pack's address range, and the alignment of its regions in it.
 const PACK_SPAN: usize = 8 << 30;
+#[cfg(feature = "cuda")]
 const PACK_ALIGN: usize = 256;
+#[cfg(feature = "cuda")]
 /// A packed region's `handle` once its pages are counted: its bytes are its pack's.
 const PACKED: u64 = u64::MAX;
 
+#[cfg(feature = "cuda")]
 /// One set's small regions, back to back in one reserved range, backed page by page.
 struct Pack {
     ptr: u64,
@@ -294,6 +362,7 @@ struct Pack {
     live: usize,
 }
 
+#[cfg(feature = "cuda")]
 /// Every pack of a device, and the one each set fills now.
 #[derive(Default)]
 pub(crate) struct Packs {
@@ -305,6 +374,7 @@ pub(crate) struct Packs {
     spare: Vec<u64>,
 }
 
+#[cfg(feature = "cuda")]
 impl Packs {
     /// Room for `bytes` in `set`'s open pack, else a new one: (pack, offset).
     fn place(&mut self, driver: &cuda::Driver, set: &str, bytes: usize, granularity: usize) -> Result<(u64, usize)> {
@@ -335,9 +405,13 @@ impl Packs {
     }
 
     /// Bytes of pages a fill of this region must still create.
-    fn missing(&self, at: (u64, usize), bytes: usize) -> usize {
+    pub(crate) fn missing(&self, at: (u64, usize), bytes: usize) -> usize {
         let pages = &self.packs[&at.0].pages;
         self.span(at, bytes).filter(|&page| pages[page].0.is_none()).count() * self.granularity
+    }
+
+    pub(crate) fn spare_len(&self) -> usize {
+        self.spare.len()
     }
 
     /// Back the region: create and map its absent pages, then count it on each. On a failure the
@@ -382,13 +456,22 @@ impl Packs {
         Ok(())
     }
 
-    /// Spare handles no fill took go back to the driver.
-    fn release_spare(&mut self, gpu: &Device) -> Result<()> {
-        for handle in self.spare.drain(..) {
+    /// Release spare handles above `keep` back to the driver. Returns bytes released.
+    pub(crate) fn release_spare_to(&mut self, gpu: &Device, keep: usize) -> Result<usize> {
+        let mut released = 0;
+        while self.spare.len() > keep {
+            let handle = self.spare.pop().expect("spare handle");
             gpu.driver().release(handle)?;
             gpu.pages.fetch_sub(self.granularity, Ordering::AcqRel);
             gpu.released.fetch_add(self.granularity as u64, Ordering::AcqRel);
+            released += self.granularity;
         }
+        Ok(released)
+    }
+
+    /// Spare handles no fill took go back to the driver.
+    fn release_spare(&mut self, gpu: &Device) -> Result<()> {
+        self.release_spare_to(gpu, 0)?;
         Ok(())
     }
 
@@ -430,6 +513,7 @@ impl Packs {
     }
 }
 
+#[cfg(feature = "cuda")]
 struct Entry {
     ptr: u64,
     bytes: usize,
@@ -454,6 +538,7 @@ struct Entry {
     retained: bool,
 }
 
+#[cfg(feature = "cuda")]
 impl Entry {
     fn idle(&self) -> bool {
         self.uses.pins() == 0
@@ -462,6 +547,7 @@ impl Entry {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl State {
     /// A use of this region (a clone of a live pin is not one). The core finds loops by itself,
     /// phase declared or not. A region back
@@ -552,10 +638,11 @@ impl State {
         if entry.high {
             return (reclaim::HIGH, entry.last_use);
         }
-        if entry.prefetched {
-            // Of unused fills, what the plan needs last goes first: the nearest is about to be used.
-            let next = order.next_use(id).map_or(0, |(phases, position)| phases << 32 | position);
-            return (reclaim::PREFETCHED, u64::MAX - next);
+        // An unused fill the plan doesn't name is a guess, and goes first. One it names ranks by that use, as
+        // any region the plan needs: ahead of another model's idle weights (`UNPLANNED`), or a full card's
+        // demand evicted this pass's read-ahead and read it again (s14: SDXL beside an idle Klein, 0.9 GB).
+        if entry.prefetched && order.next_use(id).is_none() {
+            return (reclaim::PREFETCHED, entry.last_use);
         }
         let touched = self.phase_boundary.is_some_and(|boundary| entry.last_use > boundary);
         let looping = self.plan_phase.as_ref().is_none_or(PlanPhase::loops);
@@ -593,6 +680,7 @@ impl State {
     }
 }
 
+#[cfg(feature = "cuda")]
 /// Make this GPU usable by this process: its context, and its row in the GPU's ledger.
 /// Idempotent; the first caller's `shared` holds (true: yield idle memory to foreign programs).
 pub fn activate(device: i32, shared: bool) -> Result<()> {
@@ -607,27 +695,45 @@ pub fn activate(device: i32, shared: bool) -> Result<()> {
     working::mark_cooperation_bound(device)
 }
 
+#[cfg(feature = "cuda")]
 /// A request started or ended on `device`, which orders who donates first. The
 /// first one running here is also a phase boundary, for eager callers too: the last call's regions
 /// are no longer in this one's loop, so they go first, by last use (hidream-o1's generate kept its
 /// turbo streaming in the same process, run 39070).
-pub fn request_boundary(device: i32, begin: bool) {
-    if let Ok(device) = gpu(device) {
+/// `work` names the call's code path, its function and the inputs it gave (None for construction);
+/// an ending request says whether it `completed` (`cooperative::request_boundary`).
+pub fn request_boundary(device: i32, begin: bool, work: Option<&str>, completed: bool) {
+    if let Ok(gpu) = gpu(device) {
         if !begin {
-            let _ = device.requests.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+            // The last request out returns the host memory its last resort pinned (`working::host`).
+            if gpu.requests.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) == Ok(1) {
+                let _ = working::release_host(device);
+            }
         } else {
-            device.held_peak.store(0, Ordering::Release);
-            if device.requests.fetch_add(1, Ordering::AcqRel) == 0 && let Ok(mut state) = device.lock() {
-                state.phase_boundary = Some(device.clock.load(Ordering::Relaxed));
+            gpu.held_peak.store(0, Ordering::Release);
+            if gpu.requests.fetch_add(1, Ordering::AcqRel) == 0 && let Ok(mut state) = gpu.lock() {
+                state.phase_boundary = Some(gpu.clock.load(Ordering::Relaxed));
             }
         }
     }
     #[cfg(target_os = "linux")]
-    cooperative::request_boundary(device, begin);
+    cooperative::request_boundary(device, begin, work, completed);
     #[cfg(not(target_os = "linux"))]
-    let _ = (device, begin);
+    let _ = (device, begin, work, completed);
 }
 
+#[cfg(feature = "cuda")]
+/// A library's or the driver's own allocation was refused (its code says out of memory; varena refused
+/// nothing): the card is given the driver's room, at least the context's measured cost (what is kept
+/// for growth nothing measured), from what is idle and finished, with no wait. Whether anything came
+/// free; if so, the caller runs that op once more (var-040).
+pub fn make_driver_room(device: i32) -> Result<bool> {
+    let gpu = gpu(device)?;
+    let want = gpu.driver_room().max(gpu.context_cost.load(Ordering::Acquire));
+    reclaim::evict_for_driver(device, want)
+}
+
+#[cfg(feature = "cuda")]
 /// The active plan phase. One that ran through last time with no region coming back is a single
 /// pass: its used weights are wanted again only in a later phase, a loop's in its next step.
 pub(crate) struct PlanPhase {
@@ -639,6 +745,7 @@ pub(crate) struct PlanPhase {
     looped: Option<bool>,
 }
 
+#[cfg(feature = "cuda")]
 impl PlanPhase {
     /// For eviction: unless it is known to be a single pass.
     fn loops(&self) -> bool {
@@ -651,42 +758,37 @@ impl PlanPhase {
     }
 }
 
-/// What the driver's own charge may grow by between samples under a development cap.
-const CAP_SLACK: usize = 128 << 20;
-
-/// The card's free bytes every map of ours leaves to the driver. It allocates on its own (a kernel's code
-/// at its first launch, local memory, a library's handle), and its refusal fails that launch, not an
-/// allocation of ours, so no reclaim answers it: a cold H3 on a full 5090 failed its first `index_select`
-/// (cr-293). Measured (os-memory-patterns 10-24): 2x the largest out-of-books growth a request showed,
-/// 391 MiB in a cold H3 15 s (README: The driver's reserve), rounded up to 32 MiB.
-pub(crate) const DRIVER_RESERVE: usize = 800 << 20;
-
 thread_local! {
-    /// A map short only of the reserve, with nothing idle and done left to give (`reclaim::acquire`).
-    static RESERVE_WAIVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This thread's demand is short only of the driver's room, with nothing idle and finished left
+    /// to keep it from (`reclaim::acquire`): it takes the room.
+    static TAKES_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// `f` with the driver's reserve open to this thread's maps.
-pub(crate) fn waived<T>(f: impl FnOnce() -> T) -> T {
+#[cfg(feature = "cuda")]
+/// `f` with the driver's room open to this thread's maps.
+pub(crate) fn taking_room<T>(f: impl FnOnce() -> T) -> T {
     struct Restore;
     impl Drop for Restore {
-        fn drop(&mut self) { RESERVE_WAIVED.set(false); }
+        fn drop(&mut self) { TAKES_ROOM.set(false); }
     }
-    RESERVE_WAIVED.set(true);
+    TAKES_ROOM.set(true);
     let _restore = Restore;
     f()
 }
 
 // One process/core-wide namespace for reservation and Plan lifetimes. Never use
 // addresses or these identities in compute fingerprints or reusable measurements.
+#[cfg(feature = "cuda")]
 static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(feature = "cuda")]
 fn next_identity() -> Result<u64> {
     check_process()?;
     NEXT_IDENTITY.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
         .map_err(|_| Error::Invalid("native object identity exhausted"))
 }
 
+#[cfg(feature = "cuda")]
 /// One GPU's memory authority, for the process lifetime: every byte this process holds on the
 /// card is in its one table, and only `reclaim`'s one sequence gives bytes up. Different GPUs
 /// share none of it.
@@ -721,7 +823,26 @@ pub struct Device {
     outside_floor: AtomicUsize,
     pages: AtomicUsize,
     working: AtomicUsize,
-    // The most weight bytes held for use at once this request.
+    /// The card's free bytes every map of ours leaves to the driver, which allocates on its own (a
+    /// kernel's code at its first launch, local memory, a library's handle): its refusal fails that
+    /// launch, not an allocation of ours, so no reclaim answers it (cr-293: a cold H3 on a full 5090
+    /// failed its first `index_select`). What it is still expected to take for this process, measured
+    /// (`cooperative::expect`), a function's first run here included; 0 where nothing is known.
+    /// The room is soft: kept only by evicting what is idle and finished, with no wait, it never fails a demand.
+    /// A request's begin makes it at once (`reclaim::free_for_driver`).
+    /// As measured; what the driver takes after that comes out of it (`driver_room`).
+    driver_room: AtomicUsize,
+    /// `outside` when the room was measured.
+    driver_room_outside: AtomicUsize,
+    /// This process's bytes outside its books, as last measured (`cooperative::expect`).
+    out_of_books: AtomicUsize,
+    /// For the record (`DeviceStats`): the room and what this process held outside its books as the last
+    /// request began, the context's measured cost, and the learned figure the room was measured from.
+    driver_room_begin: AtomicUsize,
+    out_of_books_begin: AtomicUsize,
+    context_cost: AtomicUsize,
+    out_of_books_learned: AtomicUsize,
+    // The most weight bytes held for use at once in this plan phase (`enter_plan_phase` resets it).
     held_peak: AtomicUsize,
     // Requests running here: the first to begin is a phase boundary.
     requests: AtomicUsize,
@@ -745,6 +866,7 @@ pub struct Device {
     ahead: source::Ahead,
 }
 
+#[cfg(feature = "cuda")]
 impl Device {
     fn new(ordinal: i32) -> Self {
         Self {
@@ -770,6 +892,13 @@ impl Device {
             outside_floor: AtomicUsize::new(usize::MAX),
             pages: AtomicUsize::new(0),
             working: AtomicUsize::new(0),
+            driver_room: AtomicUsize::new(0),
+            driver_room_outside: AtomicUsize::new(0),
+            out_of_books: AtomicUsize::new(0),
+            driver_room_begin: AtomicUsize::new(0),
+            out_of_books_begin: AtomicUsize::new(0),
+            context_cost: AtomicUsize::new(0),
+            out_of_books_learned: AtomicUsize::new(0),
             held_peak: AtomicUsize::new(0),
             requests: AtomicUsize::new(0),
             held: AtomicUsize::new(0),
@@ -870,18 +999,19 @@ impl Device {
         self.pages.load(Ordering::Acquire).saturating_add(self.working.load(Ordering::Acquire))
     }
 
-    /// The most our own bytes may reach right now.
+    /// The most our own bytes may reach right now. A cap is a smaller card: what the driver charges
+    /// beyond our books is in it, and so is the room a card leaves the driver for what it still takes
+    /// on its own (`driver_room`). Each map samples the charge. 128 MiB was left for its growth
+    /// between samples before, sized by one run (cr-253).
     fn capacity(&self) -> usize {
         let reserved = self.reservation.get().copied().unwrap_or(0);
         let ceiling = self.ceiling.load(Ordering::Acquire);
         let ceiling = if ceiling == usize::MAX { ceiling } else { ceiling.saturating_sub(reserved) };
         let ceiling = ceiling.min(self.total.load(Ordering::Acquire));
-        let cap = if ceiling == usize::MAX {
-            usize::MAX
-        } else {
-            ceiling.saturating_sub(self.outside.load(Ordering::Acquire).saturating_add(CAP_SLACK))
-        };
-        cap
+        if ceiling == usize::MAX {
+            return usize::MAX;
+        }
+        ceiling.saturating_sub(self.outside.load(Ordering::Acquire).saturating_add(self.room_kept()))
     }
 
     fn headroom(&self) -> usize {
@@ -912,21 +1042,58 @@ impl Device {
         Ok(free)
     }
 
-    /// Of the driver's `free` bytes, what a map of ours may take: all but its reserve.
+    /// Of the driver's `free` bytes, what a map of ours may take: all but the driver's room.
     fn spare(&self, free: usize) -> usize {
-        if RESERVE_WAIVED.get() { free } else { free.saturating_sub(DRIVER_RESERVE) }
+        free.saturating_sub(self.room_kept())
     }
 
-    /// Room for `bytes` of new pages: within our limit, and beside the driver's reserve of what the
-    /// card has free now. More than the card has free is the driver's to refuse; less, but not
-    /// beside the reserve, is `ReserveShort`.
+    /// The driver's room, unless this thread's demand takes it (`taking_room`).
+    fn room_kept(&self) -> usize {
+        if TAKES_ROOM.get() { 0 } else { self.driver_room() }
+    }
+
+    /// What every map leaves free for the driver's own allocations: the room as measured, less what the
+    /// driver took beyond our books since, read at each sample. Measured only at a request's boundaries,
+    /// growth inside a request was counted twice, in `outside` and in the room it had been kept for.
+    pub(crate) fn driver_room(&self) -> usize {
+        let grown = self.outside.load(Ordering::Acquire).saturating_sub(self.driver_room_outside.load(Ordering::Acquire));
+        self.driver_room.load(Ordering::Acquire).saturating_sub(grown)
+    }
+
+    /// The driver is now expected to take `room` more bytes for this process, which holds
+    /// `out_of_books` outside its books (`cooperative::expect`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn expect_driver(&self, room: usize, out_of_books: usize, context: usize, learned: usize) {
+        self.driver_room_outside.store(self.outside.load(Ordering::Acquire), Ordering::Release);
+        self.driver_room.store(room, Ordering::Release);
+        self.out_of_books.store(out_of_books, Ordering::Release);
+        self.context_cost.store(context, Ordering::Release);
+        self.out_of_books_learned.store(learned, Ordering::Release);
+    }
+
+    /// A request began with `room` kept for the driver, this process holding `own` outside its books.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn driver_room_began(&self, room: usize, own: usize) {
+        self.driver_room_begin.store(room, Ordering::Release);
+        self.out_of_books_begin.store(own, Ordering::Release);
+    }
+
+    /// Room for `bytes` of new pages: within our limit, and beside the driver's room of what the card
+    /// (or its cap) has free now. More than the card has free is the driver's to refuse; less, but
+    /// not beside the room, is `RoomShort`.
     fn admit(&self, bytes: usize) -> AllocationResult<()> {
         let free = self.sample()?;
-        if self.over(bytes) != 0 {
+        self.admit_free(bytes, free)
+    }
+
+    fn admit_free(&self, bytes: usize, free: usize) -> AllocationResult<()> {
+        let over = self.over(bytes);
+        // Short only of the driver's room is `RoomShort`, capped or uncapped.
+        if over > self.room_kept() {
             return Err(Error::OutOfMemory { requested_bytes: bytes }.into());
         }
-        if bytes <= free && bytes > self.spare(free) {
-            return Err(AllocationFailure::ReserveShort(bytes));
+        if over != 0 || (bytes <= free && bytes > self.spare(free)) {
+            return Err(AllocationFailure::RoomShort(bytes));
         }
         Ok(())
     }
@@ -1033,6 +1200,45 @@ impl Device {
         }))
     }
 
+    /// Refuses `regions`, with `more` bytes held beside them not in a Region yet, before any of them
+    /// maps, when no reclaim could ever give them room at once: more than the card or its cap less
+    /// this process's live working memory and what other uses pin. Other programs' and idle peers'
+    /// memory may still come back, and a fill ahead gives way to demand, so neither counts against
+    /// them. Filled partway, a binding no card can hold only evicts everything else first and then
+    /// waits on room that never comes (cr-286: an 11.1 GiB decode set at an 8 GiB cap, run 47309).
+    pub fn fits(&self, regions: &[Arc<Region>], more: usize) -> Result<()> {
+        let gate = gate(self.ordinal)?;
+        gate.not_capturing()?;
+        let state = self.lock()?;
+        let _context = self.driver().enter()?;
+        self.sample()?;
+        let mut ids = std::collections::BTreeSet::new();
+        let mut wanted = more;
+        for region in regions {
+            if !std::ptr::eq(region.gpu, self) {
+                return Err(Error::Invalid("a region of another device"));
+            }
+            if ids.insert(region.id) {
+                wanted = wanted.saturating_add(region.rounded);
+            }
+        }
+        let pinned: usize = state.entries.iter()
+            .filter(|(id, entry)| entry.uses.pins() != 0 && !entry.prefetched && !ids.contains(id))
+            .map(|(_, entry)| entry.bytes)
+            .sum();
+        let total = self.total.load(Ordering::Acquire);
+        let ceiling = self.ceiling.load(Ordering::Acquire);
+        let card = match ceiling {
+            usize::MAX => total,
+            ceiling => ceiling.saturating_sub(self.reservation.get().copied().unwrap_or(0)).min(total),
+        };
+        let room = card.saturating_sub(state.working_live()).saturating_sub(pinned);
+        if wanted > room {
+            return Err(Error::Exhausted { requested_bytes: wanted, available_bytes: room });
+        }
+        Ok(())
+    }
+
     /// A new phase begins: what was used before it is no longer in its loop. Metadata only.
     pub fn enter_phase(&self) -> Result<()> {
         gate(self.ordinal)?.not_capturing()?;
@@ -1044,6 +1250,9 @@ impl Device {
     fn enter_plan_phase(&self, name: Option<&str>) -> Result<()> {
         let mut state = self.lock()?;
         let now = self.clock.load(Ordering::Relaxed);
+        // What an earlier phase held is not this one's to budget for (var-037: PAN2's prompt rewriter held
+        // 3.9 GiB of its streamed decode, and at 6 GiB its DiT then ran every site at the finest level).
+        self.held_peak.store(self.held.load(Ordering::Acquire), Ordering::Release);
         if let Some(ended) = state.plan_phase.take() {
             state.passes.insert(ended.name, ended.recurred);
         }
@@ -1073,7 +1282,43 @@ impl Device {
     fn poll_fences(&self, state: &mut State) -> Result<()> {
         let _context = self.driver().enter()?;
         let result = self.fences().poll(self.driver());
-        result.map_err(|error| poison(state, error))
+        result.map_err(|error| poison(state, error))?;
+        self.reap_retired_unmapped(state)
+    }
+
+    /// Reap unmapped entries whose `Region::drop` ran while a CUDA graph capture was active.
+    /// Caller holds the gate with no capture active and an entered CUDA context.
+    pub(crate) fn reap_retired_unmapped(&self, state: &mut State) -> Result<()> {
+        for (id, ptr, bytes, packed) in collect_retired_unmapped(state) {
+            let freed = match packed {
+                Some((pack, _)) => state.packs.retire(self.driver(), pack),
+                None => self.driver().free_address(ptr, bytes),
+            };
+            if let Err(error) = freed {
+                return Err(poison(state, error));
+            }
+            state.entries.remove(&id);
+        }
+        Ok(())
+    }
+
+    fn drain_spare_locked(&self, gate: &Gate, state: &mut State) {
+        if state.poison.is_some() || state.packs.spare.is_empty() || gate.not_capturing().is_err() {
+            return;
+        }
+        if let Ok(_context) = self.driver().enter()
+            && let Err(error) = state.packs.release_spare(self)
+        {
+            poison(state, error);
+        }
+    }
+
+    pub(crate) fn drain_spare(&self) {
+        if let Ok(gate) = gate(self.ordinal)
+            && let Ok(mut state) = self.lock()
+        {
+            self.drain_spare_locked(&gate, &mut state);
+        }
     }
 
     /// Unmap one completed, unpinned region, and release its pages, or move them to `into` when
@@ -1177,6 +1422,12 @@ impl Device {
             context_joins,
             driver_physical_ooms,
             event_waits,
+            out_of_books_bytes: self.out_of_books.load(Ordering::Acquire),
+            driver_room_bytes: self.driver_room(),
+            driver_room_begin_bytes: self.driver_room_begin.load(Ordering::Acquire),
+            out_of_books_begin_bytes: self.out_of_books_begin.load(Ordering::Acquire),
+            context_bytes: self.context_cost.load(Ordering::Acquire),
+            out_of_books_learned_bytes: self.out_of_books_learned.load(Ordering::Acquire),
             poisoned: state.poison.is_some(),
             ..Stats::default()
         };
@@ -1196,10 +1447,14 @@ impl Device {
     }
 }
 
+#[cfg(feature = "cuda")]
 const MAX_DEVICES: usize = 64;
+#[cfg(feature = "cuda")]
 static DEVICES: [OnceLock<Device>; MAX_DEVICES] = [const { OnceLock::new() }; MAX_DEVICES];
+#[cfg(feature = "cuda")]
 static PROCESS: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(feature = "cuda")]
 pub(crate) fn gpu(ordinal: i32) -> Result<&'static Device> {
     check_process()?;
     let slot = usize::try_from(ordinal).ok().and_then(|index| DEVICES.get(index))
@@ -1207,6 +1462,7 @@ pub(crate) fn gpu(ordinal: i32) -> Result<&'static Device> {
     Ok(slot.get_or_init(|| Device::new(ordinal)))
 }
 
+#[cfg(feature = "cuda")]
 /// Observed process-check backend. Reading this never initializes CUDA or arms a guard.
 #[derive(Debug)]
 pub struct ProcessGuardStatus {
@@ -1219,6 +1475,7 @@ pub struct ProcessGuardStatus {
     pub failure_errno: i32,
 }
 
+#[cfg(feature = "cuda")]
 pub fn process_guard_status() -> ProcessGuardStatus {
     #[cfg(all(target_os = "linux", feature = "kernel-fork-guard", not(feature = "strict-pid-guard")))]
     {
@@ -1238,6 +1495,7 @@ pub fn process_guard_status() -> ProcessGuardStatus {
     }
 }
 
+#[cfg(feature = "cuda")]
 fn check_process() -> Result<()> {
     #[cfg(all(target_os = "linux", feature = "kernel-fork-guard", not(feature = "strict-pid-guard")))]
     if let Some(result) = fork_guard::check() {
@@ -1246,6 +1504,7 @@ fn check_process() -> Result<()> {
     check_process_pid()
 }
 
+#[cfg(feature = "cuda")]
 fn check_process_pid() -> Result<()> {
     let pid = std::process::id();
     let owner = match PROCESS.load(Ordering::Relaxed) {
@@ -1260,6 +1519,7 @@ fn check_process_pid() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
 /// Excludes capture entry on this device. Lock order: gate, device table, fences,
 /// region waits. Hold it across short driver calls, never across a GPU wait or a callback.
 pub(crate) struct Gate {
@@ -1267,6 +1527,7 @@ pub(crate) struct Gate {
     _held: MutexGuard<'static, ()>,
 }
 
+#[cfg(feature = "cuda")]
 impl Gate {
     pub(crate) fn not_capturing(&self) -> Result<()> {
         if self.device.captures.load(Ordering::Acquire) != 0 {
@@ -1287,12 +1548,14 @@ impl Gate {
     }
 }
 
+#[cfg(feature = "cuda")]
 pub(crate) fn gate(ordinal: i32) -> Result<Gate> {
     let device = gpu(ordinal)?;
     let held = device.gate.lock().map_err(|_| Error::Poisoned("device gate mutex".into()))?;
     Ok(Gate { device, _held: held })
 }
 
+#[cfg(feature = "cuda")]
 /// Exclude driver work on this device while a capture runs, even before it is open.
 /// Short-lived holders finish first. The bound is a last resort: a holder may be this very
 /// thread, with no signal to tell. A refused capture falls back to eager.
@@ -1332,6 +1595,7 @@ pub fn enter_capture(device: i32) -> Result<GlobalCaptureGuard> {
     entered
 }
 
+#[cfg(feature = "cuda")]
 /// Bound a user callback's host interval. Only actual working alloc/free invalidates a
 /// measurement; CPU-only callbacks add no failure and this guard performs no CUDA work.
 pub fn enter_external_callback(device: i32) -> Result<GlobalCaptureGuard> {
@@ -1339,6 +1603,7 @@ pub fn enter_external_callback(device: i32) -> Result<GlobalCaptureGuard> {
     state.guard(&state.external_callbacks)
 }
 
+#[cfg(feature = "cuda")]
 /// A resident graph launch. Its retained Pins and pool references, not this host guard,
 /// own its device dependencies, so reclaim continues beside it. Only capture entry waits.
 pub fn enter_replay(device: i32) -> Result<GlobalCaptureGuard> {
@@ -1348,10 +1613,12 @@ pub fn enter_replay(device: i32) -> Result<GlobalCaptureGuard> {
     gate.device.guard(&gate.device.replays)
 }
 
+#[cfg(feature = "cuda")]
 pub fn is_capturing(device: i32) -> Result<bool> {
     Ok(gpu(device)?.captures.load(Ordering::Acquire) != 0)
 }
 
+#[cfg(feature = "cuda")]
 /// Capture entry waits for a final owner's destruction, without this thread holding the
 /// gate that destruction may need. Replay and recovery continue beside it.
 fn enter_retirement(device: i32) -> Result<GlobalCaptureGuard> {
@@ -1360,12 +1627,14 @@ fn enter_retirement(device: i32) -> Result<GlobalCaptureGuard> {
     gate.device.guard(&gate.device.retirements)
 }
 
+#[cfg(feature = "cuda")]
 pub struct GlobalCaptureGuard {
     count: &'static AtomicUsize,
     device: &'static Device,
     pid: u32,
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for GlobalCaptureGuard {
     fn drop(&mut self) {
         if self.pid == std::process::id() && decrement(self.count) == 0 {
@@ -1374,6 +1643,7 @@ impl Drop for GlobalCaptureGuard {
     }
 }
 
+#[cfg(feature = "cuda")]
 /// Own the right to submit native producer work outside actual CUDA capture.
 /// The caller retains this lease until every producer has checked completion; uncertain
 /// completion retains the lease along with the actual Fill/source owners. Graph replay
@@ -1382,13 +1652,33 @@ pub fn enter_producer(device: i32) -> Result<ProducerGuard> {
     gate(device)?.hold()
 }
 
+#[cfg(feature = "cuda")]
 pub type ProducerGuard = GlobalCaptureGuard;
 
-fn poison(state: &mut State, error: Error) -> Error {
+#[cfg(feature = "cuda")]
+pub(crate) fn poison(state: &mut State, error: Error) -> Error {
     state.poison = Some(error.to_string());
     error
 }
 
+#[cfg(feature = "cuda")]
+type RetiredUnmapped = (u64, u64, usize, Option<(u64, usize)>);
+
+#[cfg(feature = "cuda")]
+fn collect_retired_unmapped(state: &State) -> Vec<RetiredUnmapped> {
+    state
+        .entries
+        .iter()
+        .filter(|(_, entry)| {
+            entry.handle.is_none()
+                && entry.uses.pins() == 0
+                && entry.uses.state() == Contents::Retired
+        })
+        .map(|(id, entry)| (*id, entry.ptr, entry.bytes, entry.packed))
+        .collect()
+}
+
+#[cfg(feature = "cuda")]
 /// A stable reservation. Dropping Runtime's views leaves this region's physical cache intact.
 pub struct Region {
     gpu: &'static Device,
@@ -1401,11 +1691,13 @@ pub struct Region {
     source: Arc<dyn Source>,
 }
 
+#[cfg(feature = "cuda")]
 /// Final reservation ownership with no remaining public views or handles.
 pub struct RetiredRegion {
     _region: Region,
 }
 
+#[cfg(feature = "cuda")]
 impl Region {
     /// Never-reused process/core-wide reservation identity; independent of its VA.
     pub fn id(&self) -> u64 { self.id }
@@ -1635,6 +1927,7 @@ impl Region {
             }
         };
         if !reclaim::prefetch_room(device, missing, &std::collections::BTreeSet::from([self.id]), free_only)? {
+            arena.drain_spare();
             working::prefetch_declined(device)?;
             return Ok(None);
         }
@@ -1642,16 +1935,32 @@ impl Region {
         let mut state = arena.lock()?;
         let fill = match self.prepare_locked(&gate, &mut state, true) {
             Ok(Some(Preparation::Fill(fill))) => fill,
-            // SAFETY: this temporary pin was never handed to a consumer.
-            Ok(Some(Preparation::Resident(pin))) => { drop(unsafe { pin.into_completed_region() }); return Ok(None) }
-            Ok(None) => return Ok(None),
-            Err(failure) if failure.is_oom() => return Ok(None),
-            Err(failure) => return match Error::from(failure) {
-                Error::Busy | Error::CaptureActive => Ok(None),
-                // Ambiguous device faults retain tracked mappings in the poisoned arena.
-                error => Err(error),
-            },
+            Ok(Some(Preparation::Resident(pin))) => {
+                arena.drain_spare_locked(&gate, &mut state);
+                drop(state);
+                drop(gate);
+                // SAFETY: this temporary pin was never handed to a consumer.
+                drop(unsafe { pin.into_completed_region() });
+                return Ok(None);
+            }
+            Ok(None) => {
+                arena.drain_spare_locked(&gate, &mut state);
+                return Ok(None);
+            }
+            Err(failure) if failure.is_oom() => {
+                arena.drain_spare_locked(&gate, &mut state);
+                return Ok(None);
+            }
+            Err(failure) => {
+                arena.drain_spare_locked(&gate, &mut state);
+                return match Error::from(failure) {
+                    Error::Busy | Error::CaptureActive => Ok(None),
+                    // Ambiguous device faults retain tracked mappings in the poisoned arena.
+                    error => Err(error),
+                };
+            }
         };
+        arena.drain_spare_locked(&gate, &mut state);
         drop(state);
         drop(gate);
         working::prefetch_admitted(device)?;
@@ -1769,16 +2078,19 @@ impl Region {
     }
 }
 
+#[cfg(feature = "cuda")]
 enum Preparation {
     Resident(Pin),
     Fill(Fill),
 }
 
+#[cfg(feature = "cuda")]
 /// Exclusive initialization of a mapped region. Uncommitted contents are never published.
 pub struct Fill {
     pin: Option<Pin>,
 }
 
+#[cfg(feature = "cuda")]
 impl Fill {
     fn region(&self) -> &Region {
         self.pin.as_ref().expect("uncommitted fill").region()
@@ -1848,6 +2160,7 @@ impl Fill {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Fill {
     /// Abort a fill whose writers are all checked complete: the pages hold no contents, and
     /// `Region::release_unready` may release them at once instead of after a context join.
@@ -1884,6 +2197,7 @@ impl Fill {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for Fill {
     fn drop(&mut self) {
         if let Some(pin) = &self.pin
@@ -1895,12 +2209,14 @@ impl Drop for Fill {
     }
 }
 
+#[cfg(feature = "cuda")]
 /// Physical pin + reservation ownership. The deleter of foreign storage must own this value.
 pub struct Pin {
     region: Option<Arc<Region>>,
     submission: Option<Arc<async_fill::Control>>,
 }
 
+#[cfg(feature = "cuda")]
 impl Pin {
     pub fn ptr(&self) -> u64 {
         self.region().ptr
@@ -2001,6 +2317,7 @@ impl Pin {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for Pin {
     fn drop(&mut self) {
         if let Some(region) = &self.region
@@ -2012,6 +2329,7 @@ impl Drop for Pin {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for Region {
     fn drop(&mut self) {
         if self.pid != std::process::id() {
@@ -2025,14 +2343,27 @@ impl Drop for Region {
             return;
         };
         // Reclamation may already have retired this unowned VA while teardown was deferred.
-        let Some(entry) = state.entries.get_mut(&self.id) else {
+        let Some(mapped) = state.entries.get(&self.id).map(|entry| entry.handle.is_some()) else {
             return;
         };
-        // Defer physical teardown to reclamation; destructors cannot block capture.
-        if entry.handle.is_some() || gate.not_capturing().is_err() {
+        // Destructors cannot block capture: under one, teardown is reclamation's.
+        if gate.not_capturing().is_err() {
             return;
         }
         let Ok(_context) = self.gpu.driver().enter() else {
+            return;
+        };
+        if mapped {
+            // Its pages go now once its uses are done (that removes it too); still read, reclamation
+            // takes them first. Left mapped, an edit chain's dropped retained state held 1-6 GiB
+            // nothing owned until a demand ran short (var-035).
+            if self.gpu.poll_fences(&mut state).is_ok() && self.gpu.completion(&state, self.id) == Completion::Done {
+                let mut released = 0;
+                let _ = self.gpu.release_backing_counted(&mut state, self.id, &mut released, None, 0);
+            }
+            return;
+        }
+        let Some(entry) = state.entries.get(&self.id) else {
             return;
         };
         let packed = entry.packed;
@@ -2048,12 +2379,14 @@ impl Drop for Region {
     }
 }
 
+#[cfg(feature = "cuda")]
 /// Host-only cumulative physical-release observation. Wrap is handled conservatively by
 /// request-local checked subtraction; queued owner actions never change this counter.
 pub fn released_bytes(device: i32) -> Result<u64> {
     Ok(gpu(device)?.released.load(Ordering::Acquire))
 }
 
+#[cfg(feature = "cuda")]
 fn reclaim_completed(device: i32, wanted: usize) -> Result<usize> {
     let mut completed = 0;
     reclaim::release(device, wanted, usize::MAX, reclaim::Wait::No, reclaim::Protect::default(),
@@ -2061,6 +2394,50 @@ fn reclaim_completed(device: i32, wanted: usize) -> Result<usize> {
     Ok(completed)
 }
 
+#[cfg(feature = "cuda")]
+/// What the machine's host memory had for an allocation it refused: `wanted` more bytes, `free`
+/// under its `limit`, every executor's holdings counted and idle ones asked to give pages back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostShort {
+    pub wanted: u64,
+    pub free: u64,
+    pub limit: u64,
+}
+
+#[cfg(feature = "cuda")]
+impl std::fmt::Display for HostShort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let gib = |bytes: u64| bytes as f64 / f64::from(1u32 << 30);
+        write!(
+            f,
+            "host memory has {:.1} GiB free under its {:.1} GiB limit for {:.1} GiB more, every executor's holdings \
+             counted and idle ones asked to give pages back",
+            gib(self.free), gib(self.limit), gib(self.wanted)
+        )
+    }
+}
+
+#[cfg(feature = "cuda")]
+/// The machine's one host admission (`set_host_admit`): room for `bytes` more host memory this process
+/// will pin, or what it lacked.
+pub type HostAdmit = fn(u64) -> std::result::Result<(), HostShort>;
+
+#[cfg(feature = "cuda")]
+static HOST_ADMIT: OnceLock<HostAdmit> = OnceLock::new();
+
+#[cfg(feature = "cuda")]
+/// Set once by the frontend that keeps the machine's host ledger (tensorfs-py), before pinned host
+/// memory is asked for. Without it, only the pin itself can refuse.
+pub fn set_host_admit(admit: HostAdmit) {
+    let _ = HOST_ADMIT.set(admit);
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn host_admit(bytes: u64) -> std::result::Result<(), HostShort> {
+    HOST_ADMIT.get().map_or(Ok(()), |admit| admit(bytes))
+}
+
+#[cfg(feature = "cuda")]
 /// Development only, for the fault suite: from the `n`th next cuMemCreate on `device`, `times`
 /// of them fail as a physical out of memory would. `times` 0 clears it.
 pub fn fail_create_after(device: i32, n: u64, times: u64) -> Result<()> {
@@ -2068,6 +2445,7 @@ pub fn fail_create_after(device: i32, n: u64, times: u64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
 /// Development only: use at most this much of the card, as a smaller card would. The core
 /// keeps it true against the driver's own charge, which it samples at every slow path.
 pub fn set_limit(device: i32, limit: Option<usize>) -> Result<ReclaimReport> {
@@ -2083,6 +2461,7 @@ pub fn set_limit(device: i32, limit: Option<usize>) -> Result<ReclaimReport> {
     reclaim_room(device, state)
 }
 
+#[cfg(feature = "cuda")]
 fn reclaim_room(device: i32, state: &Device) -> Result<ReclaimReport> {
     let over = state.over(0);
     let mut report = ReclaimReport {
@@ -2098,17 +2477,160 @@ fn reclaim_room(device: i32, state: &Device) -> Result<ReclaimReport> {
     Ok(report)
 }
 
+#[cfg(feature = "cuda")]
 /// What a development cap sets aside for the driver's own reservation; 0 until one is sampled.
 pub fn driver_reservation(device: i32) -> Result<usize> {
     Ok(gpu(device)?.reservation.get().copied().unwrap_or(0))
 }
 
+#[cfg(feature = "cuda")]
 /// Bytes every completed fill has written on this device: host-to-device traffic.
 pub fn filled_bytes(device: i32) -> Result<u64> {
     Ok(gpu(device)?.lock()?.filled_bytes)
 }
 
+#[cfg(feature = "cuda")]
 /// Physical bytes of resident regions on this device.
 pub fn resident_bytes(device: i32) -> Result<usize> {
     Ok(gpu(device)?.pages.load(Ordering::Acquire))
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+    const GIB: usize = 1 << 30;
+
+    fn test_device(total: usize, ceiling: Option<usize>, owned: usize, outside: usize, room: usize) -> Device {
+        let dev = Device::new(0);
+        dev.total.store(total, Ordering::Release);
+        dev.ceiling.store(ceiling.unwrap_or(usize::MAX), Ordering::Release);
+        dev.pages.store(owned, Ordering::Release);
+        dev.outside.store(outside, Ordering::Release);
+        dev.expect_driver(room, 0, 0, 0);
+        dev
+    }
+
+    #[test]
+    fn admit_uncapped_returns_room_short_when_short_only_of_driver_room() {
+        // 24 GiB uncapped card, 10 GiB owned, 13 GiB outside => 1 GiB free, 512 MiB driver room.
+        let dev = test_device(24 * GIB, None, 10 * GIB, 13 * GIB, 512 * MIB);
+        let free = GIB;
+        assert!(!dev.capped());
+
+        // Fits beside driver room (256 MiB <= 512 MiB): Ok.
+        assert!(dev.admit_free(256 * MIB, free).is_ok());
+
+        // Fits on card (768 MiB <= 1 GiB) but intrudes into driver room (over = 256 MiB <= 512 MiB): RoomShort!
+        assert!(matches!(
+            dev.admit_free(768 * MIB, free),
+            Err(AllocationFailure::RoomShort(bytes)) if bytes == 768 * MIB
+        ));
+
+        // Exactly consumes driver room (1 GiB <= 1 GiB, over = 512 MiB == room_kept): RoomShort!
+        assert!(matches!(
+            dev.admit_free(GIB, free),
+            Err(AllocationFailure::RoomShort(bytes)) if bytes == GIB
+        ));
+
+        // Exceeds free even without driver room (1536 MiB > 1 GiB, over = 1 GiB > 512 MiB): OutOfMemory!
+        assert!(matches!(
+            dev.admit_free(1536 * MIB, free),
+            Err(AllocationFailure::Other(Error::OutOfMemory { requested_bytes })) if requested_bytes == 1536 * MIB
+        ));
+
+        // Inside `taking_room`, room_kept() is 0 so 768 MiB succeeds while 1536 MiB still OOMs.
+        taking_room(|| {
+            assert!(dev.admit_free(768 * MIB, free).is_ok());
+            assert!(matches!(
+                dev.admit_free(1536 * MIB, free),
+                Err(AllocationFailure::Other(Error::OutOfMemory { requested_bytes })) if requested_bytes == 1536 * MIB
+            ));
+        });
+    }
+
+    #[test]
+    fn admit_capped_returns_room_short_and_oom() {
+        // 24 GiB card capped to 12 GiB, 10 GiB owned, 1 GiB outside => 1 GiB cap free, 512 MiB driver room.
+        let dev = test_device(24 * GIB, Some(12 * GIB), 10 * GIB, GIB, 512 * MIB);
+        let free = 13 * GIB;
+        assert!(dev.capped());
+
+        assert!(dev.admit_free(256 * MIB, free).is_ok());
+        assert!(matches!(
+            dev.admit_free(768 * MIB, free),
+            Err(AllocationFailure::RoomShort(bytes)) if bytes == 768 * MIB
+        ));
+        assert!(matches!(
+            dev.admit_free(1536 * MIB, free),
+            Err(AllocationFailure::Other(Error::OutOfMemory { requested_bytes })) if requested_bytes == 1536 * MIB
+        ));
+    }
+
+    fn make_entry(ptr: u64, bytes: usize, handle: Option<u64>, packed: Option<(u64, usize)>, contents: Contents, pins: usize) -> Entry {
+        let uses = Arc::new(Uses::new());
+        uses.set(contents);
+        uses.pins.store(pins, Ordering::Release);
+        Entry {
+            ptr,
+            bytes,
+            handle,
+            packed,
+            uses,
+            region: Weak::new(),
+            next: None,
+            period: 0,
+            prefetched: false,
+            last_use: 0,
+            filled: 0,
+            high: false,
+            retained: false,
+        }
+    }
+
+    #[test]
+    fn collect_retired_unmapped_selects_only_unmapped_unpinned_retired_entries() {
+        let mut state = State::default();
+        // 1: unmapped + retired + unpinned (unpacked) -> MUST be reaped
+        state.entries.insert(1, make_entry(0x1000, 2 * MIB, None, None, Contents::Retired, 0));
+        // 2: unmapped + retired + unpinned (packed) -> MUST be reaped
+        state.entries.insert(2, make_entry(0x2000, 4096, None, Some((99, 0)), Contents::Retired, 0));
+        // 3: mapped + retired + unpinned -> handled by normal eviction, not unmapped reaper
+        state.entries.insert(3, make_entry(0x3000, 2 * MIB, Some(77), None, Contents::Retired, 0));
+        // 4: unmapped + cold -> live region, must NOT be reaped
+        state.entries.insert(4, make_entry(0x4000, 2 * MIB, None, None, Contents::Cold, 0));
+        // 5: unmapped + retired + pinned (defensive) -> must NOT be reaped
+        state.entries.insert(5, make_entry(0x5000, 2 * MIB, None, None, Contents::Retired, 1));
+
+        let mut reaped = collect_retired_unmapped(&state);
+        reaped.sort_by_key(|(id, ..)| *id);
+        assert_eq!(reaped, vec![
+            (1, 0x1000, 2 * MIB, None),
+            (2, 0x2000, 4096, Some((99, 0))),
+        ]);
+    }
+
+    #[test]
+    fn packs_missing_and_spare_len_bookkeeping() {
+        let gran = 2 * MIB;
+        let mut packs = Packs {
+            packs: std::collections::BTreeMap::new(),
+            open: std::collections::HashMap::new(),
+            granularity: gran,
+            spare: vec![101, 102, 103],
+        };
+        packs.packs.insert(
+            7,
+            Pack {
+                ptr: 0x1000_0000,
+                used: 3 * MIB,
+                pages: vec![(Some(10), 1), (None, 0), (None, 0)],
+                live: 2,
+            },
+        );
+        // Region spanning bytes [1 MiB .. 4.5 MiB) touches pages 0, 1, 2; page 0 is backed, pages 1 & 2 missing.
+        assert_eq!(packs.missing((7, MIB), 3 * MIB + 512 * 1024), 2 * gran);
+        assert_eq!(packs.spare_len(), 3);
+    }
 }

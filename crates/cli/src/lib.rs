@@ -63,7 +63,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Create a project in a new or existing directory.
+    /// Create a project, encrypted by default.
     New(project::New),
     /// Open the current project in your browser.
     Open(open::Args),
@@ -125,6 +125,7 @@ pub fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(error) => return usage(error),
     };
+    output::set_json_mode(cli.json);
     let Some(command) = cli.command else {
         return match Cli::command().print_help() {
             Ok(()) => ExitCode::SUCCESS,

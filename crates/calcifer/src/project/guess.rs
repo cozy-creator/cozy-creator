@@ -8,8 +8,8 @@
 //! A box's machine is the one placement would send its render to (`placement::soonest`, by what each machine has of it), of the
 //! machines that serve now: nothing is started, rented or waited for to hold a guess. It stays where it is guessed unless another
 //! would finish it clearly sooner (`plan::clearly_sooner`), and its render stays there by the same rule (`Walk::plan`), so the
-//! machine made ready is the one Render picks (`well_placed`). A machine its render would run on its CPU (`not_simply`) gets nothing
-//! ahead.
+//! machine made ready is the one Render picks (`well_placed`). A box no machine can run (`Offer::unable`) has no guess, as its
+//! render would wait (cl-1279).
 //!
 //! What a guess fetches (`item`) is decided here, with nothing installed and no package code run (`Host::foreseen`, cl-1103; Paul,
 //! 11-17: "calcifer says 'okay, I'm going to send machine-A this request, so I should tell it to download the required files'"): the
@@ -21,7 +21,7 @@ use std::{
     borrow::Cow,
     collections::HashSet,
     sync::{Arc, LazyLock, Mutex, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use api::{calcifer::On, config::Origin, error::Error, machine as v1};
@@ -32,7 +32,8 @@ use super::{Asking, Project, host::{Host, Package, Renderer}, job_and_package};
 use crate::{api::Api, placement, plan, prefetch::Guess, store::now_ms};
 
 /// What's typed settles this long before it's guessed again (cl-1123: a prediction is only as good as how early it starts). A project
-/// just shown is guessed at once.
+/// just shown is guessed at once, and so is an edit that comes this long after the last round began (a tool put on a box, a box
+/// added, a word changed): only one that comes sooner, in the middle of typing, waits it out (cl-1318: every edit waited 300 ms).
 const SETTLE: Duration = Duration::from_millis(300);
 /// What machines said settles this long: a load that moved needs no guess sooner.
 const LOADS: Duration = Duration::from_millis(800);
@@ -88,6 +89,24 @@ fn kept(api: &Api, project: &Project, folder: &str, (name, with, kind, made): (&
     (request_key(with, kind, made, project.draft_seed(name), request.as_ref()) == memo.key).then_some(guess)
 }
 
+/// Each box as it is written (`draft` of its tool and `Doc::authoring_fields`) and when that was last new to a round, by project folder
+/// and box (cl-1278): the box touched last (made, a tool put on it, its words or models edited) is the likeliest rendered next, so its
+/// machine's prepare list has it first (`Lists::send`).
+static TOUCHED: LazyLock<Mutex<std::collections::HashMap<(String, String), (u64, Instant)>>> = LazyLock::new(Mutex::default);
+
+/// When box `name`, its tool `with` and its `fields` as written, was last new to a round: `now`, this round's, if it is. Its words
+/// count: `made` holds only its models and LoRAs, and an edit of words alone tied with every box in 44393630046. A round begun before
+/// the one that last found it new changes nothing (`ROUNDS`).
+fn touched(folder: &str, name: &str, with: &str, fields: &Map<String, Value>, now: Instant) -> Instant {
+    let draft = draft(with, fields);
+    let mut held = lock(&TOUCHED);
+    let at = held.entry((folder.to_owned(), name.to_owned())).or_insert((draft, now));
+    if at.0 != draft && now >= at.1 {
+        *at = (draft, now);
+    }
+    at.1
+}
+
 /// Why each box isn't guessed, by project folder and box ("" for the project), said once until it changes (cl-1123: Paul's picture box
 /// with Qwen on it was never guessed, and nothing said why).
 static UNGUESSED: LazyLock<Mutex<std::collections::HashMap<(String, String), String>>> = LazyLock::new(Mutex::default);
@@ -140,8 +159,9 @@ pub(super) fn closed() {
     CLOSED.send_modify(|n| *n += 1);
 }
 
-/// A box as it's guessed for: its name, tool, kind, fields, and how many pictures and videos they read.
-type Boxed = (String, String, String, Map<String, Value>, u32);
+/// A box as it's guessed for: its name, tool, kind, fields, how many pictures and videos they read, and when its draft was last new
+/// (`touched`).
+type Boxed = (String, String, String, Map<String, Value>, u32, Instant);
 
 /// A page shows `project`: its guesses are kept as it stands, until it closes.
 pub(super) fn keep(api: &Arc<Api>, project: &Arc<Project>) {
@@ -162,7 +182,7 @@ pub(super) fn keep(api: &Arc<Api>, project: &Arc<Project>) {
         // older one finishing after it changes nothing, and none does once the project closes.
         let applied = Arc::new(Mutex::new(0_u64));
         let (ended, mut ending) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let (mut started, mut going) = (0_u64, 0_usize);
+        let (mut started, mut going, mut began) = (0_u64, 0_usize, None::<Instant>);
         loop {
             if stale && going < ROUNDS {
                 // An edit that came while it guessed settles as an edit, whatever else moved (44068453992: one waited 800 ms).
@@ -171,7 +191,8 @@ pub(super) fn keep(api: &Arc<Api>, project: &Arc<Project>) {
                 }
                 match why.as_ref() {
                     "shown" => {}
-                    "edited" => tokio::time::sleep(SETTLE).await,
+                    "edited" if began.is_some_and(|at: Instant| at.elapsed() < SETTLE) => tokio::time::sleep(SETTLE).await,
+                    "edited" => {}
                     _ => tokio::time::sleep(LOADS).await,
                 }
                 let Some(project) = open.upgrade() else { break };
@@ -181,7 +202,7 @@ pub(super) fn keep(api: &Arc<Api>, project: &Arc<Project>) {
                 machines.borrow_and_update();
                 read = super::revision(&project.folder.dir);
                 load = loads();
-                (started, going) = (started + 1, going + 1);
+                (started, going, began) = (started + 1, going + 1, Some(Instant::now()));
                 let (api, folder, why, applied, ended, round) = (api.clone(), folder.clone(), why.clone(), applied.clone(), ended.clone(), started);
                 tokio::spawn(async move {
                     let began = std::time::Instant::now();
@@ -239,6 +260,7 @@ pub(super) fn keep(api: &Arc<Api>, project: &Arc<Project>) {
         *lock(&*applied) = u64::MAX;
         api.machines.lists.guess_closed(&api.machines, &folder);
         lock(&MADE).retain(|(at, _), _| *at != folder);
+        lock(&TOUCHED).retain(|(at, _), _| *at != folder);
         lock(&UNGUESSED).retain(|(at, _), _| *at != folder);
     });
 }
@@ -269,7 +291,7 @@ async fn guesses_in(api: &Arc<Api>, project: &Arc<Project>) -> Vec<Guess> {
         return vec![];
     };
     // What a render of each box would make: each draft with a tool of a package (`not_a_draft`), the first `BOXES`.
-    let mut drafts = 0;
+    let (mut drafts, now) = (0, Instant::now());
     let mut boxes: Vec<Boxed> = vec![];
     for &i in &asking.doc.order {
         let (doc, name) = (&asking.doc, &asking.doc.assets[i].name);
@@ -278,10 +300,13 @@ async fn guesses_in(api: &Arc<Api>, project: &Arc<Project>) -> Vec<Guess> {
             None if drafts == BOXES => unguessed(&folder, name, &format!("a project guesses its first {BOXES} drafts")),
             None => {
                 drafts += 1;
-                boxes.push((name.clone(), doc.target(i), doc.assets[i].kind.clone(), doc.assets[i].made.clone(), doc.media_read(i)));
+                let (with, made) = (doc.target(i), doc.assets[i].made.clone());
+                let touched = touched(&folder, name, &with, &doc.authoring_fields(i), now);
+                boxes.push((name.clone(), with, doc.assets[i].kind.clone(), made, doc.media_read(i), touched));
             }
         }
     }
+    lock(&TOUCHED).retain(|(at, name), _| *at != folder || boxes.iter().any(|(held, ..)| held == name));
     if boxes.is_empty() {
         return vec![];
     }
@@ -367,7 +392,7 @@ async fn guess(api: &Arc<Api>, project: &Arc<Project>, host: &Host, hub: &str, f
 #[allow(clippy::too_many_arguments)]
 async fn staged(api: &Arc<Api>, project: &Arc<Project>, host: &Host, hub: &str, folder: &str, on: Vec<On>, boxed: Boxed, asking: &Asking, stages: &Mutex<crate::stages::Stages>) -> Guessed {
     let began = std::time::Instant::now();
-    let (name, with, kind, made, media) = boxed;
+    let (name, with, kind, made, media, touched) = boxed;
     let first = on.first().cloned();
     let read = job_and_package(host, &project.folder.dir, name.clone(), on, hub, &with, made.clone(), Some((asking, name.as_str())));
     let (mut job, package) = match tokio::time::timeout(READ, read).await {
@@ -381,20 +406,21 @@ async fn staged(api: &Arc<Api>, project: &Arc<Project>, host: &Host, hub: &str, 
     let serves = |offer: &placement::Offer| offer.ready_at_ms.is_none() && matches!(&offer.machine, On::Machine(name) if api.machines.live_frame(name).is_some());
     let Some(offers) = offers.into_iter().next() else { return Guessed::Unknown(Cow::Borrowed("no machine quoted it")) };
     let up: Vec<placement::Offer> = offers.into_iter().filter(serves).collect();
-    let Some(soonest) = placement::soonest(&up, now) else { return Guessed::Unknown(Cow::Borrowed("no machine that serves now runs it")) };
+    let Some(soonest) = placement::soonest(&up, now) else {
+        return match placement::unable(&up) {
+            Some(held) => Guessed::Nothing(Cow::Owned(placement::unable_line(held, "render"))),
+            None => Guessed::Unknown(Cow::Borrowed("no machine that serves now runs it")),
+        };
+    };
     let held = api.machines.lists.guessed_on(folder, &name).map(On::Machine);
     let held = held.and_then(|held| up.iter().find(|offer| offer.fits && offer.machine == held));
     let chosen = match held {
         Some(held) if !plan::clearly_sooner(soonest, held, now) => held,
         _ => soonest,
     };
-    // Where its render would go, and whether it would simply run there, as a render's placement judges both (`super::well_placed`,
-    // `super::not_simply`; cl-1123: a runner with no GPU took 20 GiB for a dragged Qwen box its render would run on its CPU).
+    // Where its render would go, as a render's placement judges it (`super::well_placed`).
     let function = package.maker().ok().flatten().map(|renderer| renderer.function).unwrap_or_default();
     let chosen = &super::well_placed(api, &up, chosen, hub, Some(&package), &function, &made, now);
-    if let Some(why) = super::not_simply(api, chosen, job.gpu) {
-        return Guessed::Nothing(Cow::Owned(format!("{why}, so nothing goes there ahead of it")));
-    }
     let On::Machine(machine) = &chosen.machine else { return Guessed::Nothing(Cow::Owned(format!("it would go to {}, no one machine", chosen.machine))) };
     // An encrypted project's guess goes only where its files and code may go ahead (`Calcifer::sealed_from`): to a computer added by
     // address nothing of it goes, its draft request included, until Paul rules such a computer trusted (cl-1123). Its render isn't held.
@@ -423,7 +449,7 @@ async fn staged(api: &Arc<Api>, project: &Arc<Project>, host: &Host, hub: &str, 
         true => format!("{folder}: {name} guessed on {machine} in {} ms", took.as_millis()),
         false => format!("{folder}: {name} guessed on {machine} in {} ms: {}", took.as_millis(), lock(stages).said()),
     });
-    Guessed::Made(Box::new(Guess { project: Arc::downgrade(project), asset: name, machine: machine.clone(), hub: hub.to_owned(), item, function, placed, draft: draft(&with, &made), files }), key)
+    Guessed::Made(Box::new(Guess { project: Arc::downgrade(project), asset: name, machine: machine.clone(), hub: hub.to_owned(), item, function, placed, draft: draft(&with, &made), touched, files }), key)
 }
 
 /// A box's draft request, hashed: its tool and its fields. One edited is a new guess, which a failed one's doesn't stand in for.
@@ -520,6 +546,8 @@ async fn item(api: &Arc<Api>, host: &Host, project: &Project, hub: &str, (name, 
     };
     lock(&MADE).insert((dir.to_string_lossy().into_owned(), name.to_owned()), made_of);
     let mut spec = super::predicted(&renderer, made, request, seed, source)?;
+    // Its LoRAs at the strengths its render's record gives them (cl-1281: 44394166400's styled differed in `models`, so wasn't adopted).
+    crate::hub::models::recommended(&api.machines.hubs, hub, &mut spec.models).await;
     // Its files as its run lists them (cl-1123), for every project, an encrypted one's too: the item is its render's request to the byte.
     // They go to its machine behind the item, its plan reading none of them (44065133454: a first write held the edit's guess 1.4 s),
     // and behind every run's carry, by a run's link and through a run's check, an encrypted project's only to one of this account's own

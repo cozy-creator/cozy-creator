@@ -51,10 +51,6 @@ pub(super) fn selected_version(value: Option<&Value>) -> Result<Option<u32>, Err
             .map(Some).ok_or_else(|| invalid(SELECTED_VERSION, "selected_version must be a version number above 0.".into())),
     }
 }
-
-pub(super) fn node_media(kind: &str) -> &str {
-    if kind == "video_edit" { "video" } else { kind }
-}
 /// The reserved package Calcifer runs itself.
 const COZY: &str = "cozy";
 const FRAME: &str = "cozy/frame";
@@ -353,7 +349,7 @@ impl Doc {
         // No tool and no images: it's words, in whichever field they stayed. A Text box keeps what a tool wrote on it once it's off (xs-204).
         let words = match node_kind.as_deref() { Some(TEXT) => true, Some(_) => false, None => held.is_none() };
         let text = (tool.is_none() && pin.is_none() && words).then(|| body.get(TEXT).or_else(|| LEADS.iter().find_map(|field| body.get(*field)))).flatten().map(|words| text_of(Some(words)).trim_end().to_owned());
-        let said = tool.as_deref().and_then(kind_made_here).or(node_kind.as_deref().map(node_media)).or(of_file).or(made).or(makes).or(text.as_ref().map(|_| TEXT));
+        let said = tool.as_deref().and_then(kind_made_here).or(node_kind.as_deref()).or(of_file).or(made).or(makes).or(text.as_ref().map(|_| TEXT));
         let kind = said.unwrap_or("image").to_owned();
         let description = text_of(body.get("description")).trim().to_owned();
         for mention in mentions(&description) {

@@ -1,0 +1,1126 @@
+//! Native CUDA kernel registry & exact inventory reused from `cozy-runtime/kernels/csrc/`.
+//!
+//! `strassen-kernels` never ships naive fallback CUDA kernels, never embeds kernel blobs via
+//! `include_bytes!`, and never requires Python, PyTorch, Triton, or `uv`. Instead, it loads
+//! Cozy's top-tier precompiled CUDA kernels as **per-SM C-ABI sidecar shared libraries** via
+//! `libloading` (`libstrassen_kernels_sm86.so`, `libstrassen_kernels_sm89.so`,
+//! `libstrassen_kernels_sm90.so`, `libstrassen_kernels_sm120.so`; ~40–60 MiB per user GPU,
+//! ~150–250 MiB total across all SM targets), exposing thin `extern "C"` wrappers around the
+//! C++ host launchers in `cozy-runtime/kernels/csrc/`. Raw `.fatbin` modules loaded via
+//! `cuModuleLoad` are reserved exclusively for pure device elementwise kernels:
+//!
+//! - `gemm/`: `int8.convrot` (`rotate.cu`, `gemm_sm80.cu`, `gemm_tma.cu`), `fp8.rowwise`
+//!   (`gemm_fp8.cu`), `w4a8.convrot` (`w4a8.cu`), `svdq.nvfp4` (`svdq.cu`), plus fused
+//!   AdaLN/LayerNorm/RMSNorm/SwiGLU/SiTU/GELU prologues (`int8.h`).
+//! - `fa3.cpp`: FlashAttention-3 for Hopper SM90 (`bf16`/`fp16`, head_dim 64/128).
+//! - FlashAttention-2 / cuDNN SDPA: lossless BF16/FP16 attention for Ampere/Ada SM80–SM89
+//!   (including RTX 4090) and lossless fallback across all SM targets.
+//! - `attn4/`: INT4 Q/K + INT8 V quantized attention (`fwd.cu`, `quant.cu`, head_dim 128).
+//! - `sage3/`: Blackwell SM120 FP4 SageAttention3 (`fwd.cu`, `quant.cu`).
+//! - `norm/`: Fused Q/K RMSNorm + Split-Half / Interleaved RoPE (`rms_rope.cu`, `rope_device.cuh`).
+//! - `conv/`: 2D/3D VAE `conv8`, `norm_pad`, `conv8_stats`, `conv8_quant`, `conv8_temporal`.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::QuantLane;
+use crate::{Error, Result};
+
+/// Target footprint for the complete multi-SM precompiled sidecar catalog (~150–250 MiB total).
+pub const TARGET_BUNDLE_FOOTPRINT_MIN_MIB: u64 = 150;
+pub const TARGET_BUNDLE_FOOTPRINT_MAX_MIB: u64 = 250;
+/// Target footprint for a single user GPU's per-SM C-ABI sidecar shared library loaded via
+/// `libloading` (owner decision 2026-12-06: ~40–60 MiB per SM, never baked via `include_bytes!`).
+pub const TARGET_PER_SM_SIDECAR_MIN_MIB: u64 = 40;
+pub const TARGET_PER_SM_SIDECAR_MAX_MIB: u64 = 60;
+
+/// Supported NVIDIA SM target families matching `cozy-runtime/kernels/CMakeLists.txt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SmArch {
+    Sm80,
+    Sm86,
+    Sm89,
+    Sm90,
+    Sm100,
+    Sm103,
+    Sm120,
+    Sm121,
+}
+
+impl SmArch {
+    /// Numeric compute capability (`major * 10 + minor`).
+    pub fn sm_code(self) -> u32 {
+        match self {
+            Self::Sm80 => 80,
+            Self::Sm86 => 86,
+            Self::Sm89 => 89,
+            Self::Sm90 => 90,
+            Self::Sm100 => 100,
+            Self::Sm103 => 103,
+            Self::Sm120 => 120,
+            Self::Sm121 => 121,
+        }
+    }
+
+    /// Parse `sm80`, `sm86`, `sm89`, `sm90`, `sm100`, `sm103`, `sm120`, `sm121`.
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sm80" | "80" | "ampere" => Ok(Self::Sm80),
+            "sm86" | "86" => Ok(Self::Sm86),
+            "sm89" | "89" | "ada" => Ok(Self::Sm89),
+            "sm90" | "90" | "hopper" | "h100" | "h200" => Ok(Self::Sm90),
+            "sm100" | "100" | "b200" => Ok(Self::Sm100),
+            "sm103" | "103" | "b300" => Ok(Self::Sm103),
+            "sm120" | "120" | "blackwell" | "rtx5090" => Ok(Self::Sm120),
+            "sm121" | "121" => Ok(Self::Sm121),
+            other => Err(Error::Config(format!(
+                "unsupported SM arch {other:?}; expected sm80|sm86|sm89|sm90|sm100|sm103|sm120|sm121"
+            ))),
+        }
+    }
+
+    /// Map a numeric CUDA compute capability (`major * 10 + minor`) to [`SmArch`].
+    pub fn from_sm_code(code: u32) -> Option<Self> {
+        match code {
+            80 => Some(Self::Sm80),
+            86 => Some(Self::Sm86),
+            89 => Some(Self::Sm89),
+            90 => Some(Self::Sm90),
+            100 => Some(Self::Sm100),
+            103 => Some(Self::Sm103),
+            120 => Some(Self::Sm120),
+            121 => Some(Self::Sm121),
+            _ => None,
+        }
+    }
+
+    pub fn supports_wgmma(self) -> bool {
+        matches!(self, Self::Sm90)
+    }
+
+    pub fn supports_tcgen05(self) -> bool {
+        matches!(self, Self::Sm100 | Self::Sm103)
+    }
+
+    pub fn supports_blackwell_fp4(self) -> bool {
+        matches!(self, Self::Sm120 | Self::Sm121)
+    }
+
+    /// Whether `--attn-backend auto` should prefer runtime-loaded cuDNN 9 Flash SDPA
+    /// (Hopper `sm_90` WGMMA FA3: 3.4x faster; Blackwell `sm_100`/`sm_103` `tcgen05` UMMA:
+    /// 5.8x–6.0x faster) over Strassen's portable SM80 PTX MMA FA2 kernel (which already beats
+    /// PyTorch/cuDNN on RTX 5090 `sm_120`).
+    pub fn prefers_cudnn_sdpa(self) -> bool {
+        matches!(self, Self::Sm90 | Self::Sm100 | Self::Sm103)
+    }
+
+    /// Whether `--lane auto` should enable SM80 `int8.convrot` (`mma.sync`) linear GEMMs.
+    ///
+    /// Real-silicon findings:
+    /// - On RTX 4090 (`sm_89`) and RTX 5090 (`sm_120`), `int8.convrot` is 2.02x–2.85x faster than BF16.
+    /// - On datacenter Blackwell B200/B300 (`sm_100`/`sm_103`), legacy SM80 `int8.convrot` is 1.73x
+    ///   SLOWER than dense `tcgen05` UMMA BF16 cuBLASLt, so `--lane auto` prefers dense BF16.
+    pub fn prefers_sm80_int8_convrot(self) -> bool {
+        !self.supports_tcgen05()
+    }
+
+    /// Preferred default quantization lane for `--lane auto` on this GPU architecture.
+    pub fn preferred_auto_lane(self, int8_available: bool) -> QuantLane {
+        if self.supports_tcgen05() {
+            QuantLane::Bf16
+        } else if int8_available {
+            QuantLane::Int8ConvRot
+        } else {
+            QuantLane::Bf16
+        }
+    }
+
+    /// Canonical per-SM C-ABI sidecar shared library file name for an explicit target OS
+    /// (`strassen_kernels_sm{code}.dll` on Windows, `libstrassen_kernels_sm{code}.so` on Unix).
+    pub fn sidecar_filename_for_os(self, is_windows: bool) -> String {
+        if is_windows {
+            format!("strassen_kernels_sm{}.dll", self.sm_code())
+        } else {
+            format!("libstrassen_kernels_sm{}.so", self.sm_code())
+        }
+    }
+
+    /// Canonical per-SM C-ABI sidecar shared library file name loaded at runtime via `libloading`
+    /// (`libstrassen_kernels_sm{86,89,90,120}.so` on Unix, `strassen_kernels_sm{...}.dll` on Windows).
+    pub fn sidecar_filename(self) -> String {
+        #[cfg(target_os = "windows")]
+        {
+            self.sidecar_filename_for_os(true)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.sidecar_filename_for_os(false)
+        }
+    }
+
+    /// Optional pure-device elementwise `.fatbin` module file name loaded via `cuModuleLoad`.
+    pub fn elementwise_fatbin_filename(self) -> String {
+        format!("strassen_elementwise_sm{}.fatbin", self.sm_code())
+    }
+}
+
+/// Ordered CUDA Driver dynamic library candidates for an explicit target OS.
+///
+/// - Windows: `["nvcuda.dll"]`
+/// - Linux / Unix: `["libcuda.so.1", "libcuda.so"]`
+pub const fn cuda_driver_library_candidates_for_os(is_windows: bool) -> &'static [&'static str] {
+    if is_windows {
+        &["nvcuda.dll"]
+    } else {
+        &["libcuda.so.1", "libcuda.so"]
+    }
+}
+
+/// Ordered CUDA Driver dynamic library candidates for the current target OS.
+pub const fn cuda_driver_library_candidates() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        cuda_driver_library_candidates_for_os(true)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        cuda_driver_library_candidates_for_os(false)
+    }
+}
+
+/// Ordered cuBLASLt dynamic library candidates for an explicit target OS.
+///
+/// - Windows: `["cublasLt64_13.dll", "cublasLt64_12.dll"]`
+/// - Linux / Unix: `["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"]`
+pub const fn cublaslt_library_candidates_for_os(is_windows: bool) -> &'static [&'static str] {
+    if is_windows {
+        &["cublasLt64_13.dll", "cublasLt64_12.dll"]
+    } else {
+        &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"]
+    }
+}
+
+/// Ordered cuBLASLt dynamic library candidates for the current target OS.
+pub const fn cublaslt_library_candidates() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        cublaslt_library_candidates_for_os(true)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        cublaslt_library_candidates_for_os(false)
+    }
+}
+
+/// Ordered cuDNN 9 dynamic library candidates for an explicit target OS.
+///
+/// - Windows: `["cudnn64_9.dll", "cudnn_graph64_9.dll", "cudnn_ops64_9.dll", "cudnn_cnn64_9.dll"]`
+/// - Linux / Unix: `["libcudnn.so.9", "libcudnn.so", "libcudnn_graph.so.9", "libcudnn_cnn.so.9", "libcudnn_ops.so.9"]`
+pub const fn cudnn_library_candidates_for_os(is_windows: bool) -> &'static [&'static str] {
+    if is_windows {
+        &[
+            "cudnn64_9.dll",
+            "cudnn_graph64_9.dll",
+            "cudnn_ops64_9.dll",
+            "cudnn_cnn64_9.dll",
+        ]
+    } else {
+        &[
+            "libcudnn.so.9",
+            "libcudnn.so",
+            "libcudnn_graph.so.9",
+            "libcudnn_cnn.so.9",
+            "libcudnn_ops.so.9",
+        ]
+    }
+}
+
+/// Ordered cuDNN 9 dynamic library candidates for the current target OS.
+pub const fn cudnn_library_candidates() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        cudnn_library_candidates_for_os(true)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        cudnn_library_candidates_for_os(false)
+    }
+}
+
+/// Build the ordered list of Strassen kernel sidecar search paths for `arch` using explicit
+/// inputs (for deterministic cross-OS testing without mutating process environment variables):
+///
+/// 1. `STRASSEN_SIDECAR_PATH` (`env_override`, file path or directory containing the sidecar)
+/// 2. Executable directory (`<exe_dir>/<sidecar_filename>`)
+/// 3. Adjacent library directory (`<exe_dir>/../lib/cozy/strassen/<sidecar_filename>`)
+/// 4. System library directory on Unix (`/usr/local/lib/cozy/strassen/<sidecar_filename>`)
+/// 5. User runtime cache (`<home>/.cozy/runtime/strassen/<sidecar_filename>`)
+/// 6. Workspace checkout (`crates/strassen/kernels/<sidecar_filename>`)
+pub fn sidecar_search_candidates_with(
+    arch: SmArch,
+    is_windows: bool,
+    env_override: Option<&Path>,
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let filename = arch.sidecar_filename_for_os(is_windows);
+    let mut out = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !path.as_os_str().is_empty() && !out.contains(&path) {
+            out.push(path);
+        }
+    };
+
+    if let Some(override_path) = env_override
+        && !override_path.as_os_str().is_empty()
+    {
+        if override_path.is_dir() {
+            push_unique(override_path.join(&filename));
+        } else {
+            push_unique(override_path.to_path_buf());
+        }
+    }
+
+    if let Some(dir) = exe_dir {
+        push_unique(dir.join(&filename));
+        let prefix = match dir.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => dir.join(".."),
+        };
+        push_unique(
+            prefix
+                .join("lib")
+                .join("cozy")
+                .join("strassen")
+                .join(&filename),
+        );
+    }
+
+    if !is_windows {
+        push_unique(
+            PathBuf::from("/usr/local/lib")
+                .join("cozy")
+                .join("strassen")
+                .join(&filename),
+        );
+    }
+
+    if let Some(home) = home_dir {
+        push_unique(
+            home.join(".cozy")
+                .join("runtime")
+                .join("strassen")
+                .join(&filename),
+        );
+    }
+
+    push_unique(
+        PathBuf::from("crates")
+            .join("strassen")
+            .join("kernels")
+            .join(&filename),
+    );
+
+    out
+}
+
+/// Ordered candidate filesystem paths for locating `arch`'s Strassen kernel sidecar on the
+/// current host (`STRASSEN_SIDECAR_PATH`, exe directory, `<exe_dir>/../lib/cozy/strassen/`,
+/// `/usr/local/lib/cozy/strassen/` on Unix, `~/.cozy/runtime/strassen/`, and
+/// `crates/strassen/kernels/`).
+pub fn sidecar_search_candidates(arch: SmArch) -> Vec<PathBuf> {
+    let env_override = std::env::var_os("STRASSEN_SIDECAR_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let home_dir = std::env::home_dir();
+    #[cfg(target_os = "windows")]
+    let is_windows = true;
+    #[cfg(not(target_os = "windows"))]
+    let is_windows = false;
+
+    sidecar_search_candidates_with(
+        arch,
+        is_windows,
+        env_override.as_deref(),
+        exe_dir.as_deref(),
+        home_dir.as_deref(),
+    )
+}
+
+/// Return the first existing Strassen kernel sidecar file on disk for `arch`.
+pub fn discover_sidecar_path(arch: SmArch) -> Option<PathBuf> {
+    sidecar_search_candidates(arch)
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+/// Functional category of a native CUDA kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelCategory {
+    LinearGemm,
+    Attention,
+    NormRope,
+    ConvVae,
+}
+
+/// Metadata for one precompiled native kernel family reused from `cozy-runtime/kernels/csrc/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KernelDescriptor {
+    pub id: &'static str,
+    pub category: KernelCategory,
+    /// Exact upstream source files under `cozy-runtime/kernels/csrc/` (or runtime NVIDIA shared lib).
+    pub csrc_files: &'static [&'static str],
+    /// Exported C-ABI entrypoint symbol(s) called by `strassen`.
+    pub entrypoints: &'static [&'static str],
+    /// Supported SM compute capabilities.
+    pub supported_arches: &'static [SmArch],
+    /// Quantization lanes served by this kernel.
+    pub lanes: &'static [QuantLane],
+    /// Estimated multi-SM sidecar catalog contribution in MiB across all compiled SM targets.
+    pub estimated_fatbin_mib: u32,
+    /// Estimated single-SM C-ABI sidecar `.so` contribution in MiB for one user GPU.
+    pub estimated_per_sm_mib: u32,
+    pub notes: &'static str,
+}
+
+impl KernelDescriptor {
+    pub fn supports_arch(&self, arch: SmArch) -> bool {
+        self.supported_arches.contains(&arch)
+    }
+
+    pub fn supports_lane(&self, lane: QuantLane) -> bool {
+        self.lanes.contains(&lane)
+    }
+}
+
+const ALL_ARCHES: &[SmArch] = &[
+    SmArch::Sm80,
+    SmArch::Sm86,
+    SmArch::Sm89,
+    SmArch::Sm90,
+    SmArch::Sm100,
+    SmArch::Sm103,
+    SmArch::Sm120,
+    SmArch::Sm121,
+];
+
+const MMA_SYNC_INT8_ARCHES: &[SmArch] = &[
+    SmArch::Sm80,
+    SmArch::Sm86,
+    SmArch::Sm89,
+    SmArch::Sm120,
+    SmArch::Sm121,
+];
+
+const TMA_ARCHES: &[SmArch] = &[
+    SmArch::Sm90,
+    SmArch::Sm100,
+    SmArch::Sm103,
+    SmArch::Sm120,
+    SmArch::Sm121,
+];
+
+const BLACKWELL_FP4_ARCHES: &[SmArch] = &[SmArch::Sm120, SmArch::Sm121];
+const HOPPER_ARCHES: &[SmArch] = &[SmArch::Sm90];
+
+/// Complete inventory of high-efficiency native CUDA kernels reused from
+/// `cozy-runtime/kernels/csrc/` (zero Python/PyTorch/Triton dependencies).
+pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
+    KernelDescriptor {
+        id: "gemm.int8_convrot_mma_sync",
+        category: KernelCategory::LinearGemm,
+        csrc_files: &[
+            "kernels/csrc/gemm/rotate.cu",
+            "kernels/csrc/gemm/gemm_sm80.cu",
+            "kernels/csrc/gemm/int8.h",
+        ],
+        entrypoints: &[
+            "cozy_int8_rotate_quantize",
+            "cozy_int8_mma_sync_gemm",
+            "cozy_int8_gemv",
+        ],
+        supported_arches: MMA_SYNC_INT8_ARCHES,
+        lanes: &[QuantLane::Int8ConvRot],
+        estimated_fatbin_mib: 34,
+        estimated_per_sm_mib: 9,
+        notes: "W8A8 ConvRot-256 Hadamard linear with fused AdaLN/LayerNorm/RMSNorm/SwiGLU/SiTU prologue",
+    },
+    KernelDescriptor {
+        id: "gemm.int8_convrot_tma",
+        category: KernelCategory::LinearGemm,
+        csrc_files: &[
+            "kernels/csrc/gemm/rotate.cu",
+            "kernels/csrc/gemm/gemm_tma.cu",
+            "kernels/csrc/gemm/gemm_tma.cuh",
+            "kernels/csrc/gemm/int8.h",
+        ],
+        entrypoints: &[
+            "cozy_int8_rotate_quantize",
+            "cozy_int8_wgmma_gemm",
+            "cozy_int8_tcgen05_gemm",
+        ],
+        supported_arches: &[SmArch::Sm90, SmArch::Sm100, SmArch::Sm103],
+        lanes: &[QuantLane::Int8ConvRot],
+        estimated_fatbin_mib: 38,
+        estimated_per_sm_mib: 12,
+        notes: "Hopper WGMMA & datacenter Blackwell tcgen05 TMA int8.convrot GEMM with GDC launch overlap",
+    },
+    KernelDescriptor {
+        id: "gemm.fp8_rowwise",
+        category: KernelCategory::LinearGemm,
+        csrc_files: &[
+            "kernels/csrc/gemm/rotate.cu",
+            "kernels/csrc/gemm/gemm_fp8.cu",
+            "kernels/csrc/gemm/int8.h",
+        ],
+        entrypoints: &["cozy_fp8_quantize", "cozy_fp8_gemm"],
+        supported_arches: TMA_ARCHES,
+        lanes: &[QuantLane::Fp8Rowwise, QuantLane::Fp8Tensorwise],
+        estimated_fatbin_mib: 28,
+        estimated_per_sm_mib: 8,
+        notes: "Rowwise E4M3 FP8 GEMM with fused norm/activation prologue (Hopper/Blackwell/RTX 50)",
+    },
+    KernelDescriptor {
+        id: "gemm.svdq_nvfp4",
+        category: KernelCategory::LinearGemm,
+        csrc_files: &["kernels/csrc/gemm/svdq.cu", "kernels/csrc/gemm/svdq.h"],
+        entrypoints: &["cozy_svdq_quantize", "cozy_svdq_gemm"],
+        supported_arches: BLACKWELL_FP4_ARCHES,
+        lanes: &[QuantLane::Nvfp4, QuantLane::SvdqNvfp4],
+        estimated_fatbin_mib: 18,
+        estimated_per_sm_mib: 9,
+        notes: "Blackwell SM120/SM121 block-scaled FP4 MMA + low-rank R=32/64/128 SVDQ residual fusion",
+    },
+    KernelDescriptor {
+        id: "gemm.w4a8_convrot",
+        category: KernelCategory::LinearGemm,
+        csrc_files: &["kernels/csrc/gemm/w4a8.cu", "kernels/csrc/gemm/int8.h"],
+        entrypoints: &["cozy_int8_rotate_quantize", "cozy_w4a8_gemm"],
+        supported_arches: ALL_ARCHES,
+        lanes: &[QuantLane::W4A8ConvRot, QuantLane::Nvfp4],
+        estimated_fatbin_mib: 14,
+        estimated_per_sm_mib: 4,
+        notes: "Group-16 W4A8 ConvRot-256 mma.sync GEMM on all SM80–SM121 GPUs",
+    },
+    KernelDescriptor {
+        id: "gemm.cublaslt_dense",
+        category: KernelCategory::LinearGemm,
+        csrc_files: &["libcublasLt (runtime dynamic load)"],
+        entrypoints: &["cublasLtMatmul"],
+        supported_arches: ALL_ARCHES,
+        lanes: &[
+            QuantLane::Bf16,
+            QuantLane::Fp16,
+            QuantLane::Fp8Rowwise,
+            QuantLane::Fp8Tensorwise,
+        ],
+        estimated_fatbin_mib: 0,
+        estimated_per_sm_mib: 0,
+        notes: "Dense BF16/FP16/FP8 (rowwise & tensorwise) cuBLASLt GEMM for unquantized heads, BF16 lane, and SM89 FP8",
+    },
+    KernelDescriptor {
+        id: "attn.sage3_fp4",
+        category: KernelCategory::Attention,
+        csrc_files: &[
+            "kernels/csrc/sage3/fwd.cu",
+            "kernels/csrc/sage3/quant.cu",
+            "kernels/csrc/sage3/sage3.h",
+        ],
+        entrypoints: &["cozy_sage3_quant", "cozy_sage3_fwd"],
+        supported_arches: BLACKWELL_FP4_ARCHES,
+        lanes: &[
+            QuantLane::Nvfp4,
+            QuantLane::SvdqNvfp4,
+            QuantLane::Int8ConvRot,
+            QuantLane::Fp8Rowwise,
+            QuantLane::Bf16,
+        ],
+        estimated_fatbin_mib: 22,
+        estimated_per_sm_mib: 11,
+        notes: "SageAttention3 FP4 Q/K/V^T + E4M3 block-scale attention for Blackwell RTX 50 / DGX Spark",
+    },
+    KernelDescriptor {
+        id: "attn.fa3_hopper",
+        category: KernelCategory::Attention,
+        csrc_files: &["kernels/csrc/fa3.cpp"],
+        entrypoints: &["cozy_fa3_fwd"],
+        supported_arches: HOPPER_ARCHES,
+        lanes: &[
+            QuantLane::Bf16,
+            QuantLane::Fp16,
+            QuantLane::Fp8Rowwise,
+            QuantLane::Int8ConvRot,
+        ],
+        estimated_fatbin_mib: 20,
+        estimated_per_sm_mib: 12,
+        notes: "FlashAttention-3 WGMMA attention for Hopper SM90 (BF16/FP16, head_dim 64/128)",
+    },
+    KernelDescriptor {
+        id: "attn.fa2_cudnn_sdpa",
+        category: KernelCategory::Attention,
+        csrc_files: &["libcudnn (cuDNN SDPA) / FlashAttention-2 C-ABI wrapper"],
+        entrypoints: &["cozy_fa2_sdpa_fwd"],
+        supported_arches: ALL_ARCHES,
+        lanes: &[
+            QuantLane::Bf16,
+            QuantLane::Fp16,
+            QuantLane::Fp8Rowwise,
+            QuantLane::Fp8Tensorwise,
+            QuantLane::Int8ConvRot,
+        ],
+        estimated_fatbin_mib: 12,
+        estimated_per_sm_mib: 4,
+        notes: "Lossless BF16/FP16 FlashAttention-2 / cuDNN SDPA for SM80–SM89 (RTX 30/40) and lossless fallback on SM90+",
+    },
+    KernelDescriptor {
+        id: "attn.attn4_int4",
+        category: KernelCategory::Attention,
+        csrc_files: &[
+            "kernels/csrc/attn4/fwd.cu",
+            "kernels/csrc/attn4/quant.cu",
+            "kernels/csrc/attn4/attn4.h",
+        ],
+        entrypoints: &["cozy_attn4_quantize_qk", "cozy_attn4_fwd"],
+        supported_arches: ALL_ARCHES,
+        lanes: &[
+            QuantLane::Bf16,
+            QuantLane::Fp16,
+            QuantLane::Fp8Rowwise,
+            QuantLane::Int8ConvRot,
+            QuantLane::Nvfp4,
+            QuantLane::SvdqNvfp4,
+            QuantLane::W4A8ConvRot,
+        ],
+        estimated_fatbin_mib: 16,
+        estimated_per_sm_mib: 6,
+        notes: "INT4 Q/K + INT8 V quantized attention across SM80–SM121 (head_dim 128, Kitchen/Sage compatible)",
+    },
+    KernelDescriptor {
+        id: "norm.rms_rope_fused",
+        category: KernelCategory::NormRope,
+        csrc_files: &[
+            "kernels/csrc/norm/rms_rope.cu",
+            "kernels/csrc/norm/rope_device.cuh",
+            "kernels/csrc/norm/dtype_dispatch.cuh",
+        ],
+        entrypoints: &["launch_rms_rope_kernel"],
+        supported_arches: ALL_ARCHES,
+        lanes: &[
+            QuantLane::Bf16,
+            QuantLane::Fp16,
+            QuantLane::Fp8Rowwise,
+            QuantLane::Int8ConvRot,
+            QuantLane::Nvfp4,
+            QuantLane::SvdqNvfp4,
+            QuantLane::W4A8ConvRot,
+        ],
+        estimated_fatbin_mib: 4,
+        estimated_per_sm_mib: 2,
+        notes: "Fused Q/K RMSNorm + Split-Half/Interleaved 4D RoPE (comfy-kitchen derived, Apache-2.0)",
+    },
+    KernelDescriptor {
+        id: "conv.vae_conv8",
+        category: KernelCategory::ConvVae,
+        csrc_files: &[
+            "kernels/csrc/conv/conv8.cu",
+            "kernels/csrc/conv/conv8.cuh",
+            "kernels/csrc/conv.cpp",
+        ],
+        entrypoints: &[
+            "cozy_conv8",
+            "cozy_conv8_stats",
+            "cozy_conv8_quant",
+            "cozy_conv8_temporal",
+            "cozy_norm_pad",
+        ],
+        supported_arches: ALL_ARCHES,
+        lanes: &[QuantLane::Bf16, QuantLane::Fp16, QuantLane::Int8ConvRot],
+        estimated_fatbin_mib: 10,
+        estimated_per_sm_mib: 5,
+        notes: "2D/3D VAE GroupNorm+SiLU+Pad, Conv2d/3d, and INT8 ConvRot-256 VAE convolutions",
+    },
+];
+
+/// Registry of native CUDA kernels with architecture/lane selection and footprint accounting.
+#[derive(Debug, Clone)]
+pub struct KernelRegistry {
+    descriptors: &'static [KernelDescriptor],
+}
+
+impl KernelRegistry {
+    /// Default registry backed by the exact `cozy-runtime/kernels/csrc/` inventory.
+    pub fn native_inventory() -> Self {
+        Self {
+            descriptors: NATIVE_KERNEL_INVENTORY,
+        }
+    }
+
+    pub fn descriptors(&self) -> &'static [KernelDescriptor] {
+        self.descriptors
+    }
+
+    /// Total estimated multi-SM precompiled sidecar catalog size in MiB (target: 150–250 MiB).
+    pub fn total_estimated_fatbin_mib(&self) -> u64 {
+        self.descriptors
+            .iter()
+            .map(|d| u64::from(d.estimated_fatbin_mib))
+            .sum()
+    }
+
+    /// Estimated single-GPU per-SM C-ABI sidecar `.so` size in MiB loaded via `libloading`
+    /// (target: ~40–60 MiB per user GPU, never baked via `include_bytes!`).
+    pub fn estimated_sidecar_mib(&self, arch: SmArch) -> u64 {
+        self.descriptors
+            .iter()
+            .filter(|d| d.supports_arch(arch))
+            .map(|d| u64::from(d.estimated_per_sm_mib))
+            .sum()
+    }
+
+    /// Select the fastest supported linear GEMM kernel for `(arch, lane)`.
+    ///
+    /// Real-silicon policy: on datacenter Blackwell (`Sm100`/`Sm103`, `tcgen05` UMMA),
+    /// dense BF16 cuBLASLt (`gemm.cublaslt_dense`) is preferred over legacy SM80 `int8.convrot`
+    /// (which measured 1.73x slower on B200), whereas `Sm89`/`Sm120` prefer `int8.convrot` / NVFP4.
+    pub fn select_linear(&self, arch: SmArch, lane: QuantLane) -> Result<&'static KernelDescriptor> {
+        if arch.supports_tcgen05()
+            && lane == QuantLane::Int8ConvRot
+            && let Some(desc) = self
+                .descriptors
+                .iter()
+                .find(|d| d.id == "gemm.cublaslt_dense" && d.supports_arch(arch))
+        {
+            return Ok(desc);
+        }
+        let preferred_ids: &[&str] = match lane {
+            QuantLane::Int8ConvRot => {
+                if arch.supports_wgmma() {
+                    &["gemm.int8_convrot_tma", "gemm.int8_convrot_mma_sync"]
+                } else {
+                    &["gemm.int8_convrot_mma_sync", "gemm.int8_convrot_tma"]
+                }
+            }
+            QuantLane::Fp8Rowwise | QuantLane::Fp8Tensorwise => {
+                &["gemm.fp8_rowwise", "gemm.cublaslt_dense"]
+            }
+            QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 => {
+                if arch.supports_blackwell_fp4() {
+                    &["gemm.svdq_nvfp4", "gemm.w4a8_convrot"]
+                } else {
+                    &["gemm.w4a8_convrot"]
+                }
+            }
+            QuantLane::W4A8ConvRot => &["gemm.w4a8_convrot"],
+            QuantLane::Bf16 | QuantLane::Fp16 => &["gemm.cublaslt_dense"],
+        };
+        for id in preferred_ids {
+            if let Some(desc) = self
+                .descriptors
+                .iter()
+                .find(|d| d.id == *id && d.supports_arch(arch) && d.supports_lane(lane))
+            {
+                return Ok(desc);
+            }
+        }
+        Err(Error::Kernel(format!(
+            "no linear kernel for arch {arch:?} and lane {lane:?}"
+        )))
+    }
+
+    /// Select the fastest supported attention kernel for `(arch, lane)`.
+    pub fn select_attention(
+        &self,
+        arch: SmArch,
+        lane: QuantLane,
+    ) -> Result<&'static KernelDescriptor> {
+        let preferred_ids: &[&str] = if arch.supports_blackwell_fp4() {
+            &["attn.sage3_fp4", "attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
+        } else if arch.supports_wgmma() {
+            &["attn.fa3_hopper", "attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
+        } else if arch.supports_tcgen05() {
+            // Datacenter Blackwell B200/B300: cuDNN 9 tcgen05 UMMA SDPA (~1,450–1,505 TF).
+            &["attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
+        } else if matches!(
+            lane,
+            QuantLane::Bf16 | QuantLane::Fp16 | QuantLane::Fp8Tensorwise
+        ) {
+            // Lossless BF16/FP16 FlashAttention-2 / cuDNN SDPA on Ampere/Ada (SM80/SM86/SM89)
+            // instead of lossy INT4 attention fallback.
+            &["attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
+        } else {
+            &["attn.attn4_int4", "attn.fa2_cudnn_sdpa"]
+        };
+        for id in preferred_ids {
+            if let Some(desc) = self
+                .descriptors
+                .iter()
+                .find(|d| d.id == *id && d.supports_arch(arch) && d.supports_lane(lane))
+            {
+                return Ok(desc);
+            }
+        }
+        Err(Error::Kernel(format!(
+            "no attention kernel for arch {arch:?} and lane {lane:?}"
+        )))
+    }
+
+    /// Look up the fused RMSNorm + RoPE kernel.
+    pub fn norm_rope(&self) -> &'static KernelDescriptor {
+        self.descriptors
+            .iter()
+            .find(|d| d.id == "norm.rms_rope_fused")
+            .expect("norm.rms_rope_fused is always present in native inventory")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_and_per_sm_sidecar_footprints_stay_within_target_envelope() {
+        let reg = KernelRegistry::native_inventory();
+        let total_mib = reg.total_estimated_fatbin_mib();
+        assert!(
+            (TARGET_BUNDLE_FOOTPRINT_MIN_MIB..=TARGET_BUNDLE_FOOTPRINT_MAX_MIB)
+                .contains(&total_mib),
+            "expected multi-SM fatbin catalog in {TARGET_BUNDLE_FOOTPRINT_MIN_MIB}..={TARGET_BUNDLE_FOOTPRINT_MAX_MIB} MiB, got {total_mib} MiB"
+        );
+        for arch in [SmArch::Sm86, SmArch::Sm89, SmArch::Sm90, SmArch::Sm120] {
+            let sidecar_mib = reg.estimated_sidecar_mib(arch);
+            assert!(
+                sidecar_mib <= TARGET_PER_SM_SIDECAR_MAX_MIB,
+                "per-SM sidecar {} ({sidecar_mib} MiB) exceeds {TARGET_PER_SM_SIDECAR_MAX_MIB} MiB cap",
+                arch.sidecar_filename()
+            );
+            assert!(
+                sidecar_mib >= 25,
+                "per-SM sidecar {} unexpectedly small ({sidecar_mib} MiB)",
+                arch.sidecar_filename()
+            );
+        }
+        let expected_sm120 = if cfg!(target_os = "windows") {
+            "strassen_kernels_sm120.dll"
+        } else {
+            "libstrassen_kernels_sm120.so"
+        };
+        let expected_sm89 = if cfg!(target_os = "windows") {
+            "strassen_kernels_sm89.dll"
+        } else {
+            "libstrassen_kernels_sm89.so"
+        };
+        assert_eq!(SmArch::Sm120.sidecar_filename(), expected_sm120);
+        assert_eq!(SmArch::Sm89.sidecar_filename(), expected_sm89);
+        assert_eq!(
+            SmArch::Sm89.elementwise_fatbin_filename(),
+            "strassen_elementwise_sm89.fatbin"
+        );
+    }
+
+    #[test]
+    fn arch_specific_dispatch_picks_top_tier_kernels() {
+        let reg = KernelRegistry::native_inventory();
+        assert_eq!(
+            reg.select_linear(SmArch::Sm120, QuantLane::Nvfp4)
+                .unwrap()
+                .id,
+            "gemm.svdq_nvfp4"
+        );
+        assert_eq!(
+            reg.select_attention(SmArch::Sm120, QuantLane::Nvfp4)
+                .unwrap()
+                .id,
+            "attn.sage3_fp4"
+        );
+        assert_eq!(
+            reg.select_linear(SmArch::Sm90, QuantLane::Int8ConvRot)
+                .unwrap()
+                .id,
+            "gemm.int8_convrot_tma"
+        );
+        assert_eq!(
+            reg.select_attention(SmArch::Sm90, QuantLane::Bf16)
+                .unwrap()
+                .id,
+            "attn.fa3_hopper"
+        );
+        assert_eq!(
+            reg.select_linear(SmArch::Sm89, QuantLane::Int8ConvRot)
+                .unwrap()
+                .id,
+            "gemm.int8_convrot_mma_sync"
+        );
+        assert_eq!(
+            reg.select_attention(SmArch::Sm86, QuantLane::Int8ConvRot)
+                .unwrap()
+                .id,
+            "attn.attn4_int4"
+        );
+    }
+
+    #[test]
+    fn sm89_rtx4090_selects_cublaslt_fp8_tensorwise_and_lossless_bf16_attention() {
+        let reg = KernelRegistry::native_inventory();
+        assert_eq!(
+            reg.select_linear(SmArch::Sm89, QuantLane::Fp8Tensorwise)
+                .unwrap()
+                .id,
+            "gemm.cublaslt_dense"
+        );
+        assert_eq!(
+            reg.select_attention(SmArch::Sm89, QuantLane::Bf16)
+                .unwrap()
+                .id,
+            "attn.fa2_cudnn_sdpa"
+        );
+        assert_eq!(
+            reg.select_attention(SmArch::Sm89, QuantLane::Fp16)
+                .unwrap()
+                .id,
+            "attn.fa2_cudnn_sdpa"
+        );
+    }
+
+    #[test]
+    fn multi_tier_sm_arches_parse_and_resolve_cleanly() {
+        let reg = KernelRegistry::native_inventory();
+        for (raw, expected) in [
+            ("sm86", SmArch::Sm86),
+            ("sm89", SmArch::Sm89),
+            ("sm90", SmArch::Sm90),
+            ("sm100", SmArch::Sm100),
+            ("b200", SmArch::Sm100),
+            ("sm103", SmArch::Sm103),
+            ("b300", SmArch::Sm103),
+            ("sm120", SmArch::Sm120),
+        ] {
+            let parsed = SmArch::parse(raw).unwrap();
+            assert_eq!(parsed, expected);
+            assert!(reg.select_linear(parsed, QuantLane::Bf16).is_ok());
+            assert!(reg.select_linear(parsed, QuantLane::Int8ConvRot).is_ok());
+            assert!(reg.select_attention(parsed, QuantLane::Bf16).is_ok());
+        }
+        assert!(SmArch::Sm100.supports_tcgen05());
+        assert!(SmArch::Sm103.supports_tcgen05());
+    }
+
+    #[test]
+    fn sm100_b200_vs_sm120_rtx5090_lane_and_attention_preferences() {
+        let reg = KernelRegistry::native_inventory();
+
+        // B200 / B300 (tcgen05 UMMA): prefer dense BF16 cuBLASLt over legacy SM80 int8.convrot,
+        // and prefer cuDNN 9 tcgen05 UMMA SDPA.
+        for arch in [SmArch::Sm100, SmArch::Sm103] {
+            assert!(!arch.prefers_sm80_int8_convrot());
+            assert_eq!(arch.preferred_auto_lane(true), QuantLane::Bf16);
+            assert!(arch.prefers_cudnn_sdpa());
+            assert_eq!(
+                reg.select_linear(arch, QuantLane::Int8ConvRot).unwrap().id,
+                "gemm.cublaslt_dense"
+            );
+            assert_eq!(
+                reg.select_linear(arch, QuantLane::Fp8Rowwise).unwrap().id,
+                "gemm.fp8_rowwise"
+            );
+            assert_eq!(
+                reg.select_attention(arch, QuantLane::Bf16).unwrap().id,
+                "attn.fa2_cudnn_sdpa"
+            );
+        }
+
+        // RTX 4090 (sm_89) & RTX 5090 (sm_120): prefer int8.convrot / NVFP4, and keep portable
+        // PTX MMA FA2 (non-cuDNN) in auto mode.
+        for arch in [SmArch::Sm89, SmArch::Sm120] {
+            assert!(arch.prefers_sm80_int8_convrot());
+            assert_eq!(arch.preferred_auto_lane(true), QuantLane::Int8ConvRot);
+            assert!(!arch.prefers_cudnn_sdpa());
+            assert_eq!(
+                reg.select_linear(arch, QuantLane::Int8ConvRot).unwrap().id,
+                "gemm.int8_convrot_mma_sync"
+            );
+        }
+        assert_eq!(
+            reg.select_linear(SmArch::Sm120, QuantLane::Nvfp4)
+                .unwrap()
+                .id,
+            "gemm.svdq_nvfp4"
+        );
+        // Hopper H200 (sm_90): prefers cuDNN 9 WGMMA FA3 SDPA.
+        assert!(SmArch::Sm90.prefers_cudnn_sdpa());
+        assert_eq!(SmArch::from_sm_code(100), Some(SmArch::Sm100));
+        assert_eq!(SmArch::from_sm_code(120), Some(SmArch::Sm120));
+    }
+
+    #[test]
+    fn os_aware_cuda_cublas_cudnn_library_candidates() {
+        assert_eq!(cuda_driver_library_candidates_for_os(true), &["nvcuda.dll"]);
+        assert_eq!(
+            cuda_driver_library_candidates_for_os(false),
+            &["libcuda.so.1", "libcuda.so"]
+        );
+
+        assert_eq!(
+            cublaslt_library_candidates_for_os(true),
+            &["cublasLt64_13.dll", "cublasLt64_12.dll"]
+        );
+        assert_eq!(
+            cublaslt_library_candidates_for_os(false),
+            &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"]
+        );
+
+        assert_eq!(
+            cudnn_library_candidates_for_os(true),
+            &[
+                "cudnn64_9.dll",
+                "cudnn_graph64_9.dll",
+                "cudnn_ops64_9.dll",
+                "cudnn_cnn64_9.dll",
+            ]
+        );
+        assert_eq!(
+            cudnn_library_candidates_for_os(false),
+            &[
+                "libcudnn.so.9",
+                "libcudnn.so",
+                "libcudnn_graph.so.9",
+                "libcudnn_cnn.so.9",
+                "libcudnn_ops.so.9",
+            ]
+        );
+
+        // Verify current-OS wrappers agree with `cfg!(target_os = "windows")`.
+        assert_eq!(
+            cuda_driver_library_candidates(),
+            cuda_driver_library_candidates_for_os(cfg!(target_os = "windows"))
+        );
+        assert_eq!(
+            cublaslt_library_candidates(),
+            cublaslt_library_candidates_for_os(cfg!(target_os = "windows"))
+        );
+        assert_eq!(
+            cudnn_library_candidates(),
+            cudnn_library_candidates_for_os(cfg!(target_os = "windows"))
+        );
+    }
+
+    #[test]
+    fn sidecar_filename_and_search_candidates_cover_windows_and_linux() {
+        assert_eq!(
+            SmArch::Sm89.sidecar_filename_for_os(true),
+            "strassen_kernels_sm89.dll"
+        );
+        assert_eq!(
+            SmArch::Sm89.sidecar_filename_for_os(false),
+            "libstrassen_kernels_sm89.so"
+        );
+        assert_eq!(
+            SmArch::Sm120.sidecar_filename_for_os(true),
+            "strassen_kernels_sm120.dll"
+        );
+        assert_eq!(
+            SmArch::Sm120.sidecar_filename_for_os(false),
+            "libstrassen_kernels_sm120.so"
+        );
+
+        let win_override = Path::new("C:/custom/strassen_kernels_sm89.dll");
+        let win_exe = Path::new("C:/Program Files/Cozy/bin");
+        let win_home = Path::new("C:/Users/alice");
+        let win_paths = sidecar_search_candidates_with(
+            SmArch::Sm89,
+            true,
+            Some(win_override),
+            Some(win_exe),
+            Some(win_home),
+        );
+        assert_eq!(
+            win_paths,
+            vec![
+                win_override.to_path_buf(),
+                win_exe.join("strassen_kernels_sm89.dll"),
+                Path::new("C:/Program Files/Cozy")
+                    .join("lib")
+                    .join("cozy")
+                    .join("strassen")
+                    .join("strassen_kernels_sm89.dll"),
+                win_home
+                    .join(".cozy")
+                    .join("runtime")
+                    .join("strassen")
+                    .join("strassen_kernels_sm89.dll"),
+                PathBuf::from("crates")
+                    .join("strassen")
+                    .join("kernels")
+                    .join("strassen_kernels_sm89.dll"),
+            ]
+        );
+
+        let linux_override = Path::new("/opt/strassen/libstrassen_kernels_sm90.so");
+        let linux_exe = Path::new("/usr/local/bin");
+        let linux_home = Path::new("/home/alice");
+        let linux_paths = sidecar_search_candidates_with(
+            SmArch::Sm90,
+            false,
+            Some(linux_override),
+            Some(linux_exe),
+            Some(linux_home),
+        );
+        // When `exe_dir` is `/usr/local/bin`, `<exe_dir>/../lib/cozy/strassen/` and
+        // `/usr/local/lib/cozy/strassen/` resolve to the same path and are deduplicated.
+        assert_eq!(
+            linux_paths,
+            vec![
+                linux_override.to_path_buf(),
+                linux_exe.join("libstrassen_kernels_sm90.so"),
+                PathBuf::from("/usr/local/lib/cozy/strassen/libstrassen_kernels_sm90.so"),
+                linux_home
+                    .join(".cozy")
+                    .join("runtime")
+                    .join("strassen")
+                    .join("libstrassen_kernels_sm90.so"),
+                PathBuf::from("crates")
+                    .join("strassen")
+                    .join("kernels")
+                    .join("libstrassen_kernels_sm90.so"),
+            ]
+        );
+
+        // Directory override appends the target OS sidecar filename.
+        let dir = tempfile::tempdir().unwrap();
+        let dir_paths =
+            sidecar_search_candidates_with(SmArch::Sm86, true, Some(dir.path()), None, None);
+        assert_eq!(dir_paths[0], dir.path().join("strassen_kernels_sm86.dll"));
+    }
+
+    #[test]
+    fn sidecar_search_fallback_covers_container_lib_paths_without_env_vars() {
+        // Non-/usr/local prefix includes BOTH `<exe_dir>/../lib/cozy/strassen/` and
+        // `/usr/local/lib/cozy/strassen/` right after `<exe_dir>`, with no env override.
+        let opt_exe = Path::new("/opt/cozy/bin");
+        let paths = sidecar_search_candidates_with(SmArch::Sm120, false, None, Some(opt_exe), None);
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/opt/cozy/bin/libstrassen_kernels_sm120.so"),
+                PathBuf::from("/opt/cozy/lib/cozy/strassen/libstrassen_kernels_sm120.so"),
+                PathBuf::from("/usr/local/lib/cozy/strassen/libstrassen_kernels_sm120.so"),
+                PathBuf::from("crates/strassen/kernels/libstrassen_kernels_sm120.so"),
+            ]
+        );
+
+        // Even if `exe_dir` is unknown on Linux, `/usr/local/lib/cozy/strassen/` is searched.
+        let no_exe_paths = sidecar_search_candidates_with(SmArch::Sm89, false, None, None, None);
+        assert_eq!(
+            no_exe_paths,
+            vec![
+                PathBuf::from("/usr/local/lib/cozy/strassen/libstrassen_kernels_sm89.so"),
+                PathBuf::from("crates/strassen/kernels/libstrassen_kernels_sm89.so"),
+            ]
+        );
+    }
+}

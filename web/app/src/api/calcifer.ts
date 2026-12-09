@@ -109,12 +109,6 @@ export type Alternative = { sku: string, gpus: number, label?: string, time: num
 export type Appearance = { theme: string, options?: { [key in string]: string }, };
 
 /**
- * `POST /v1/projects/{id}/approve`: `name` approved at `version`: a short run of digits is its version (1 first),
- * anything else a hash prefix of any file in the project's `files/`.
- */
-export type Approve = { name: string, version: string, };
-
-/**
  * What an approve pinned: the asset's version and files.
  */
 export type Approved = { name: string, noun: string,
@@ -227,7 +221,11 @@ path?: string | null,
 /**
  * The hash of that file, the field that names one of its type, and what is measured of it.
  */
-sha256?: string | null, field?: string | null, width?: number | null, height?: number | null, duration_ms?: number | null,
+sha256?: string | null, field?: string | null, width?: number | null, height?: number | null,
+/**
+ * A video's displayed width divided by its height, including pixel aspect and rotation.
+ */
+display_aspect?: number | null, duration_ms?: number | null,
 /**
  * Part of that file is fully transparent.
  */
@@ -273,6 +271,11 @@ missing?: Array<string>,
  * What its text mentions that its tool can't use, where: never sent, and shown struck through. Known once its package is.
  */
 unused?: Array<Unused>,
+/**
+ * The models its tool's rules chose for it (cl-1281): the page draws a LoRA's triggers among them as it draws those of a LoRA put
+ * on it. None until its package is known.
+ */
+chosen?: Array<Chosen> | null,
 /**
  * An Edit's: its clips as they read now.
  */
@@ -411,9 +414,10 @@ export type BoxEstimate = { name: string, machine: string,
  */
 card: string,
 /**
- * The run itself there, at the GPUs it would take: no queue, install, download or load. 0: unknown.
+ * The run itself there, at the GPUs it would take: no queue, install, download or load. None: unknown, nothing measured timing it
+ * there.
  */
-run_ms: number, basis: Basis,
+run_ms: number | null, basis: Basis,
 /**
  * The tool's recommended GPU (the Hub's pick for its release), when a rented one runs it more than 3× faster and a minute sooner,
  * or it would run here on a CPU.
@@ -421,7 +425,7 @@ run_ms: number, basis: Basis,
 faster?: Faster | null, };
 
 /**
- * Why nothing can run on a machine (`StatusFrame::broken`, cl-977). `code` is the state: `stuck_in_driver`, the TensorD
+ * Why nothing can run on a machine (`StatusFrame::broken`, cl-977). `code` is the state: `stuck_in_driver`, the engine
  * before this one can't exit (it is in `stuck`) and a fresh process can't open its GPUs; Calcifer's own, for a rental that
  * hasn't answered since an update restarted it, `silent_after_update`.
  */
@@ -508,12 +512,6 @@ export type Canvas = {
 seq: number, cards: { [key in string]: Card }, };
 
 /**
- * `PATCH /v1/projects/{id}/canvas`: these rows set, a null one gone. Last move wins, but for a name in `placed`, the client's own working:
- * its row is set only if no other client wrote it after the revision it was worked out from, so it can't clobber a newer one (cl-800).
- */
-export type CanvasPatch = { cards: { [key in string]: Card | null }, placed?: { [key in string]: number }, };
-
-/**
  * What a canvas patch left: the new revision and the `placed` rows it kept.
  */
 export type CanvasPatched = { seq: number,
@@ -544,6 +542,19 @@ complete?: boolean | null, };
  * A weights output's commit: `revision` (`sha256:<tree>`) of `repo_id`, in `lane`.
  */
 export type CheckpointRef = { repo_id: string, revision: string, lane: string, };
+
+/**
+ * A model a box's tool chose for it by its own rule (cl-1281): a slot of its function whose `needs` rule holds for the box's request.
+ */
+export type Chosen = {
+/**
+ * Its key in the box's `models`.
+ */
+slot: string,
+/**
+ * What it holds: the box's `models.<slot>.ref`, else the slot's default.
+ */
+model: string, };
 
 /**
  * A run another client sent a machine, as the machine says it (cl-1193): what it runs, for which computer, and how far it is. Nothing of
@@ -655,17 +666,6 @@ id?: string | null, email: string,
 retry_after_s?: number | null, };
 
 /**
- * `POST /v1/account/codes/{id}`.
- */
-export type CodeAnswer = { code: string, };
-
-/**
- * `POST /v1/account/codes`: the Hub emails a code. `email` names the account to sign in or
- * export a key for; signing out everywhere mails the signed-in key's.
- */
-export type CodeRequest = { hub?: string | null, purpose: Purpose, email?: string | null, };
-
-/**
  * One component of a `MachineUpdate`: `{"version": "0.33.1"}`, or a dev build sent first
  * (`PUT /v1/files`): `{"file": {sha256, name, version?}}`.
  */
@@ -719,16 +719,6 @@ export type DevBuild = { sha256: Digest, name: string, version?: string | null, 
 export type Digest = string;
 
 /**
- * A model's display metadata as set at the Hub: shown in the model browser; a LoRA given without a
- * strength runs at its recommended one.
- */
-export type Displayed = { model: string, triggers?: Array<string>, strength: number | null,
-/**
- * Why the Hub did not take them; the upload stands.
- */
-error?: string | null, };
-
-/**
  * `DELETE /v1/machines/{name}[?force=true]`: `changed` is false when it had ended already. While
  * its runs' outputs have not landed it is refused `outputs_exporting`, unless `force`.
  */
@@ -737,11 +727,6 @@ export type Ended = { machine: Machine, changed: boolean,
  * Outputs of its runs that had not landed when `force` ended it, given up: `run 12 big`.
  */
 abandoned?: Array<string>, };
-
-/**
- * The HTTP body of a refusal.
- */
-export type Envelope = { error: ErrorBody, };
 
 /**
  * A package environment the machine holds for this controller.
@@ -864,12 +849,6 @@ rent?: RentFor | null,
 estimates?: Array<BoxEstimate>, };
 
 /**
- * `POST /v1/projects/{id}/fit`: what a render of `names` on this computer (`local`) would do poorly, and how long each box named
- * takes where a render of it would go now.
- */
-export type FitAsk = { names: Array<string>, };
-
-/**
  * One model a search found, with its newest release, lanes, author and kind.
  */
 export type FoundModel = { model: string, role?: string | null,
@@ -889,6 +868,14 @@ author: ModelAuthor | null,
  * Its owner's recommended LoRA strength, when provided: what it runs at when given without one.
  */
 strength?: number | null,
+/**
+ * What a LoRA's prompt uses, each entry one trigger kept whole.
+ */
+triggers?: Array<string>,
+/**
+ * The pinned upstream source.
+ */
+source?: string | null,
 /**
  * What its header says it is. None: it couldn't be read.
  */
@@ -983,7 +970,7 @@ throttles: Array<string>, };
 export type GpuUse = { at_unix_ms: number, gpus: Array<GpuReading>, };
 
 /**
- * A run waiting for GPUs another run or its machine's own work holds, as its machine says it (TensorD's `GpuAllocation` wait): how
+ * A run waiting for GPUs another run or its machine's own work holds, as its machine says it (the engine's `GpuAllocation` wait): how
  * many, and about how long until they're free, as its machine times it (cl-1187); 0: it can't.
  */
 export type GpuWait = { width: number, left_ms: number, };
@@ -1000,27 +987,6 @@ export type HeldAnswer = { held: Array<HeldObject>, };
 export type HeldFile = { digest: Digest, length: number, media_type: string, };
 
 /**
- * One checkpoint a machine holds, and its repository's bytes there.
- */
-export type HeldModel = { machine: string, model: string, release: string, lane: string,
-/**
- * Its header's precision lane (`int8`, …).
- */
-precision: string, checkpoint: string,
-/**
- * `model`, `lora`, or `unknown`; empty from older machines.
- */
-role?: string,
-/**
- * Whether every object in this checkpoint is cached. None from older machines.
- */
-complete?: boolean | null, bytes: number,
-/**
- * The repository's bytes other held models share.
- */
-shared_bytes: number, };
-
-/**
  * One object asked: the byte ranges of `digest` the machine holds.
  */
 export type HeldObject = { digest: string,
@@ -1028,24 +994,6 @@ export type HeldObject = { digest: string,
  * Byte ranges `[start, end)`; none: nothing held.
  */
 ranges: Array<[number, number]>, };
-
-/**
- * One package a machine holds.
- */
-export type HeldPackage = { machine: string, package: string, release: string,
-/**
- * The cozy-runtime in its environment.
- */
-runtime: string, level: string, hub: string,
-/**
- * `local`, `hub`, another Hub's URL, or a repository's commit (`git+<url>@<commit>`, cl-1127).
- */
-source: string,
-/**
- * What its runs are told of the Runtime pair it holds (one of the machine's it did not take,
- * and why); empty for nothing.
- */
-warning: string, };
 
 /**
  * `POST /v1/objects/held`: which of these objects (`sha256:<hex>`) the machine holds for this
@@ -1354,7 +1302,7 @@ fingerprint?: Digest | null,
  */
 reason?: string | null,
 /**
- * Why nothing can run on it (cl-977): its own word (`stuck_in_driver`: the TensorD before its own can't exit, and its GPUs
+ * Why nothing can run on it (cl-977): its own word (`stuck_in_driver`: the engine before its own can't exit, and its GPUs
  * can't be opened), or this computer's (`silent_after_update`: a rental that hasn't answered since an update restarted it).
  * It takes no work; a rental is released, by itself or by the computer that ordered it.
  */
@@ -1467,37 +1415,9 @@ signed_out: Array<string>,
 rentals: LiveRentals, };
 
 /**
- * `GET /v1/machines/{name}/logs/{log}`: the logs a machine keeps.
- */
-export type MachineLog = "tensord" | "tensorfs" | "memory";
-
-/**
  * How a machine shares its computer (`machine.mode`).
  */
 export type MachineMode = "shared" | "dedicated";
-
-/**
- * `GET /v1/machines/{name}/models`: the models a machine holds. Its store's total counts shared content once.
- */
-export type MachineModels = { machine: string, models: Array<HeldModel>,
-/**
- * It has reported no Status yet, so nothing is known of what it holds.
- */
-silent?: boolean,
-/**
- * The repositories in its store, and their bytes.
- */
-repositories: number, bytes: number,
-/**
- * Everything its store takes on the disk, models or not (cut downloads, objects no model
- * names any more); 0 from a machine that does not measure it.
- */
-stored_bytes: number, };
-
-/**
- * `GET /v1/machines/{name}/packages`: what a machine holds installed.
- */
-export type MachinePackages = { machine: string, packages: Array<HeldPackage>, };
 
 /**
  * Where a machine is in its life, as Calcifer sees it.
@@ -1527,7 +1447,12 @@ update?: string, runtime: string, tensorfs: string,
 /**
  * The PyTorch its packages use; empty from an older machine (`v1::StatusFrame::torch`).
  */
-torch: string, started_at_ms: number,
+torch: string,
+/**
+ * Native executor backend advertised by this machine (`"strassen"` on zero-Python Strassen
+ * pods); empty from older machines or default Python/auto machines.
+ */
+executor_backend?: string, started_at_ms: number,
 /**
  * When a rental releases itself, or this computer's machine exits, if it stays idle; none
  * while it works or is kept up.
@@ -1606,11 +1531,11 @@ kept_alive_ms?: number | null, };
 
 /**
  * `POST /v1/machines/{name}/update` (with an `Idempotency-Key`): the machine's Runtime, TensorFS
- * and TensorD (its `cozy` binary) in one update run and one restart. Each is a release, or a file
+ * and engine (its `cozy` binary) in one update run and one restart. Each is a release, or a file
  * on this computer (a dev build: a wheel, or a `cozy` binary). With none named, each moves to its
  * Hub's target.
  */
-export type MachineUpdate = { runtime?: Component | null, tensorfs?: Component | null, tensord?: Component | null,
+export type MachineUpdate = { runtime?: Component | null, tensorfs?: Component | null, engine?: Component | null,
 /**
  * Development only: the most of each GPU's memory the machine uses, in bytes; 0 lifts it.
  */
@@ -1640,7 +1565,11 @@ field: string,
 /**
  * A box of words' version: its words, as its file holds them (xs-204).
  */
-text?: string | null, width?: number | null, height?: number | null, duration_ms?: number | null,
+text?: string | null, width?: number | null, height?: number | null,
+/**
+ * A video's displayed width divided by its height, including pixel aspect and rotation.
+ */
+display_aspect?: number | null, duration_ms?: number | null,
 /**
  * A video's frames per second, for timecode.
  */
@@ -1806,32 +1735,6 @@ releases: Array<ModelRelease>,
 checkpoints: Array<ModelCheckpoint>, };
 
 /**
- * `cozy/model_download`'s input.
- */
-export type ModelDownload = {
-/**
- * `org/name[@release]`, `org/name@sha256:<checkpoint>`, `hf://…`, `civitai://…`, `https://…`, or
- * a held `.safetensors` or complete `.cozytensors` file's `sha256:<hex>` (`PUT /v1/files`).
- */
-model: string,
-/**
- * A held file's name where its client has it: the object's name, and its alias's when none is given.
- */
-name?: string | null,
-/**
- * `local/<alias>`: the name the machine keeps it under (required for a file).
- */
-alias?: string | null,
-/**
- * A Hub model's lane; absent, the Hub picks what the machine runs best.
- */
-lane?: string | null,
-/**
- * The source's convention, a reviewed TensorFS format (`h3.lora`); usually detected.
- */
-source_format?: string | null, };
-
-/**
  * `PATCH /v1/models/{org}/{name}`: the fields its owner sets, each absent one kept. An empty or `none` family
  * clears the label (its weights' family shows then), no triggers clears them, a null strength clears it. `add_tags`
  * are added and `remove_tags` removed.
@@ -1866,25 +1769,6 @@ kinds: Array<string>,
 provenance: Provenance | null, };
 
 /**
- * `cozy/model_quantize`'s input: a new checkpoint of `model` in `lane`, written from a checkpoint (or a release's original weights) by
- * the recipe the package declares for that lane, as a run of its `quantize` on the machine, which uploads it. The package is
- * `package`, or the request's `code`.
- */
-export type ModelQuantize = {
-/**
- * `org/name@sha256:<checkpoint>`, or `org/name[@release]` (none: the newest).
- */
-model: string,
-/**
- * The lane to write: a recipe the package declares for this model.
- */
-lane: string,
-/**
- * `org/name[@release]`; empty with `code`.
- */
-package?: string, };
-
-/**
  * One release of a model: its version, each lane's checkpoint, and whether it is a mirror.
  */
 export type ModelRelease = { version: string, visibility: ReleaseVisibility, created_at: string,
@@ -1896,15 +1780,6 @@ mirror: boolean,
  * Published by a platform admin where it is no member.
  */
 by_admin: boolean, lanes: Array<ModelLane>, };
-
-/**
- * `POST /v1/models/{org}/{name}/releases`: one checkpoint per lane under an immutable version.
- */
-export type ModelReleaseAsk = { hub?: string | null, version: string,
-/**
- * `sha256:<hex>`.
- */
-checkpoints: Array<string>, };
 
 /**
  * The release a publish made: its version and each lane's checkpoint.
@@ -1944,49 +1819,6 @@ export type ModelUnpublished = { model: string, release: string,
 unpublished: boolean, };
 
 /**
- * `cozy/model_upload`'s input. Its trigger and strength are set at the Hub once it completes (`result.after.display`).
- */
-export type ModelUpload = {
-/**
- * A provider source, `local/<alias>`, a Hub model, a held file's `sha256:<hex>` (`PUT /v1/files`): a `.safetensors` file, or a
- * CozyTensors folder's tree document, its files held too, or `run:N[#output]`: a run's weights output, uploaded from the
- * machine that holds it. A Hub checkpoint uploads only on a `base` or cut to `components`; else it is recorded, and no
- * machine runs.
- */
-source: string,
-/**
- * A held source's name where its client has it.
- */
-name?: string | null,
-/**
- * `SOURCE:COMPONENT,…`: the checkpoint holds only these of the source's components, a source of one taking the one name
- * (a VAE file is `vae`). None: all of them.
- */
-components?: Array<string>,
-/**
- * `org/name`.
- */
-destination: string, lane: string, source_format?: string | null,
-/**
- * It mirrors its author's model (admins): the upstream page; empty, the hf:// or civitai://
- * source itself.
- */
-mirror?: string | null,
-/**
- * The base component a LoRA was trained on, when its file does not declare it.
- */
-trained_on?: string | null, triggers?: Array<string> | null, strength?: number | null,
-/**
- * `MODEL[:COMPONENT,…]`: start from this model, the source's components in place of its own.
- */
-base?: string | null,
-/**
- * Files added to the checkpoint, `<component>/<path>` → a held file's `sha256:<hex>`: each becomes that component's asset
- * (a component of none but these when the checkpoint has no such component).
- */
-add?: { [key in string]: string }, };
-
-/**
  * Bytes moved and, when they took time, their rate and its share of the measured ceiling.
  */
 export type Moved = { bytes: number, gbps: number | null, ceiling_share: number | null, };
@@ -2008,7 +1840,7 @@ name?: string | null, fields?: { [key in string]: JsonValue },
  */
 exact?: boolean,
 /**
- * What the tool makes, or image/video/audio for an empty-tool container. Calcifer persists this as reserved `fields.node_kind`; intrinsic cozy/edit uses video_edit. Absent: infer the tool or text kind.
+ * What the tool makes, or image/video/audio for an empty-tool container. Calcifer persists this as reserved `fields.node_kind`; intrinsic cozy/edit uses video. Absent: infer the tool or text kind.
  */
 kind?: string | null,
 /**
@@ -2041,11 +1873,24 @@ agreed?: Agreed | null,
 /**
  * An OpenSSH public key root logs in with (`cozy machine ssh`).
  */
-ssh_key?: string | null, } | { "kind": "add", name: string, address: string,
+ssh_key?: string | null,
+/**
+ * Optional worker image override (e.g. `"strassen-cu132-linux-x86"`).
+ */
+image?: string | null, } | { "kind": "add", name: string, address: string,
 /**
  * `sha256:<hex>` of the machine's TLS leaf.
  */
 fingerprint: Digest, };
+
+/**
+ * A render waiting because its machines have no GPU and nothing measured says its function runs without one (cl-1279).
+ */
+export type NoGpu = {
+/**
+ * Why, once: `This computer has no GPU, and nothing measured says this runs without one: render it on a new rental.`
+ */
+line: string, };
 
 /**
  * A render waiting because none of its machines has room on its disk for its models (cl-1175).
@@ -2259,28 +2104,9 @@ export type PackageDetail = {
 package: string, latest_release: string | null, releases: Array<PackageRelease>, warnings?: Array<string>, };
 
 /**
- * `cozy/package_install`'s input: the Hub's newest release when none is named. A published package's older releases on its
- * machine go once it is in (`result.after.retired`). With the request's `code`, local code, and `package` is empty.
- */
-export type PackageInstall = {
-/**
- * `org/name`; empty with `code`.
- */
-package?: string, release?: string | null, };
-
-/**
  * One release of a package: when it was published and whether it is yanked.
  */
 export type PackageRelease = { release: string, published: string | null, yanked: boolean, };
-
-/**
- * `cozy/package_remove`'s input: every release of each package off the machine the request's `on` names.
- */
-export type PackageRemove = {
-/**
- * `org/name`, or `local/name`.
- */
-packages: Array<string>, };
 
 /**
  * `GET /v1/packages?q=&limit=`: the Hub's packages the caller can see.
@@ -2290,19 +2116,6 @@ export type PackageSearch = { packages: Array<FoundPackage>, total: number,
  * How many matched beyond those shown.
  */
 older: number, };
-
-/**
- * `cozy/package_remove`'s result: what left the machine, what that freed, and what did not go.
- */
-export type PackagesRemoved = { machine: string, removed: Array<RemovedRelease>, reclaimed_bytes: number,
-/**
- * Files a running executor still uses stay until it ends.
- */
-retained?: boolean,
-/**
- * Each remove run that did not complete, as `package: machine: reason (code)`.
- */
-failed?: Array<string>, };
 
 /**
  * Pick up from here: a take, by mention, and the frame its new part starts at. Never written to its box; the take it makes records it.
@@ -2322,9 +2135,9 @@ beats_from?: number | null, };
  */
 export type Placed = { machine: string,
 /**
- * When it was quoted, and the finish the quote said, on this computer's clock.
+ * When it was quoted, and the finish the quote said, on this computer's clock. None: unknown, nothing measured timing it there.
  */
-quoted_at_ms: number, finish_at_ms: number, basis: Basis,
+quoted_at_ms: number, finish_at_ms?: number | null, basis: Basis,
 /**
  * Its time is the function's warm one there.
  */
@@ -2336,7 +2149,15 @@ prepare_ms: number,
 /**
  * Its weights' bytes it downloads there first.
  */
-fetch_bytes: number, };
+fetch_bytes: number,
+/**
+ * Its request's size as its plan read it (cl-1286): its function's own variables, else the guess.
+ */
+size?: { [key in string]: number },
+/**
+ * Its time there on one GPU by its function's own formula (cl-1286); none: it declares none, or it gave none there.
+ */
+formula_ms?: number | null, };
 
 /**
  * `GET /v1/runs/{id}/play?output=<name[/i]>&expires_s=N`: how a browser plays one run output
@@ -2419,8 +2240,8 @@ eta_basis?: EtaBasis | null,
  */
 preview?: number | null,
 /**
- * The downloads it waits on (cl-1205), by their `Operation::id` in its machine's `status.activity`: its box and row say it
- * waits and link there, and show no bytes of their own.
+ * The downloads and installs it waits on (cl-1205, cl-1218), by their `Operation::id` in its machine's `status.activity`,
+ * installs first: its box and row say it waits and link there, and show no bytes of their own.
  */
 waiting_on?: Array<string>, };
 
@@ -2436,12 +2257,6 @@ key: string,
  * Its folder is gone: where it was (cl-980). Nothing of it reads.
  */
 gone?: string | null, };
-
-/**
- * `PUT /v1/projects/{id}/appearance` (cl-1097): how the page looks with this project open; none: as everywhere. Kept in its
- * `project.db`, no history step and no export, as its machines are.
- */
-export type ProjectAppearance = { appearance: Appearance | null, };
 
 /**
  * A project event's position in one controller process. Generations never compare across
@@ -2468,12 +2283,6 @@ machine?: string | null,
 metadata?: { [key in string]: JsonValue }, };
 
 /**
- * `GET|PUT /v1/projects/{id}/key` (cl-987): the key its runs are named by, `KEY-N`, and the keys it had here, which name them still.
- * `PUT`'s body is one with only `key`.
- */
-export type ProjectKey = { key: string, former?: Array<string>, };
-
-/**
  * `PUT /v1/projects/{id}/machines` (cl-873): the machines the project's runs and renders go to, each to the one of them that finishes
  * it soonest, unless a run names its own; none: any machine. Answered as kept: each by its name, once.
  */
@@ -2491,11 +2300,6 @@ path: string,
  * Where the trash keeps it, when the OS says (not the Windows Recycle Bin).
  */
 trashed?: string | null, };
-
-/**
- * `PUT /v1/projects/{id}/name` (cl-1097): the project called `name`. Its folder is its name, so the folder is renamed beside where it is.
- */
-export type ProjectName = { name: string, };
 
 /**
  * One requested project's refusal, independent of the other projects on the same stream.
@@ -2582,12 +2386,12 @@ appearance?: Appearance | null, covered?: ProjectEventCursor | null, };
 /**
  * The canvas view, saved inside its project's database.
  */
-export type ProjectView = { viewport: ProjectViewport | null, selection: Array<string>, more: Array<string>, };
+export type ProjectView = { viewport: ProjectViewport | null, selection: Array<string>, };
 
 /**
  * Supplied view fields replace the corresponding saved fields.
  */
-export type ProjectViewPatch = { viewport?: ProjectViewport | null, selection?: Array<string> | null, more?: Array<string> | null, };
+export type ProjectViewPatch = { viewport?: ProjectViewport | null, selection?: Array<string> | null, };
 
 /**
  * A canvas position and zoom level.
@@ -2627,18 +2431,17 @@ fingerprint: string,
 source: string, plan: { [key in string]: JsonValue }, };
 
 /**
- * What an emailed code proves.
- */
-export type Purpose = "sign_in" | "export" | "sign_out_everywhere";
-
-/**
  * One thing a project has to do: running, with its run's number once it has one, else queued.
  */
 export type Queued = { name: string, running: boolean, run?: number | null,
 /**
  * None of its machines has room on its disk for its models (cl-1175): it waits, nothing of it downloaded.
  */
-no_room?: NoRoom | null, };
+no_room?: NoRoom | null,
+/**
+ * Its machines have no GPU, and nothing measured says it runs without one (cl-1279): it waits, nothing of it sent or downloaded.
+ */
+no_gpu?: NoGpu | null, };
 
 /**
  * One thing an ask queued, and the names ahead of it.
@@ -2718,7 +2521,7 @@ export type Readied = { id: string, state: string, readiness?: Readiness | null,
  * How ready a machine is for a predicted request (cl-1123): `planning` (its request not planned yet), `installing`, `downloading`,
  * `ready` (its weights here), `loading`
  * (its executor starting and its weights going onto a GPU), `loaded` (they are there: its first step loads nothing), `evicted`
- * (a run took that GPU memory since), `running`, `done`. `done`/`total` count what the stage counts, in bytes; `reason` says why
+ * (a run took that GPU memory since). `done`/`total` count what the stage counts, in bytes; `reason` says why
  * it stops where it is (`refused`: the machine won't make it ready, and why).
  */
 export type Readiness = { stage: string, done: number, total: number, reason: string, };
@@ -2742,15 +2545,6 @@ detail?: string,
 next?: Array<string>, };
 
 /**
- * A Hub checkpoint recorded as a checkpoint of another model when the caller may read its whole closure: nothing uploaded.
- */
-export type RecordedCheckpoint = { checkpoint: string, from: string, lane: string, model: string, display?: Displayed | null,
-/**
- * Commands to run next.
- */
-next?: Array<string>, warnings?: Array<string>, };
-
-/**
  * Why a run binds and runs the release it does.
  */
 export type ReleaseFrom = "asked" | "installed" | "latest" | "local" | "source";
@@ -2759,39 +2553,6 @@ export type ReleaseFrom = "asked" | "installed" | "latest" | "local" | "source";
  * Whether a version is available publicly or only to authorized model owners.
  */
 export type ReleaseVisibility = "public" | "private";
-
-/**
- * Remove all locally cached releases and lanes of one model repository.
- */
-export type RemoveModel = { model: string, };
-
-/**
- * Local removal leaves active readers and content shared with other models intact.
- */
-export type RemovedModel = { model: string, removed: boolean,
-/**
- * Bytes removed from cache object paths, not a measurement of freed filesystem blocks.
- */
-cache_bytes_removed: number,
-/**
- * Candidate bytes kept because they are in use, shared, or could not safely be removed.
- */
-retained_bytes: number, };
-
-/**
- * One release a machine no longer holds.
- */
-export type RemovedRelease = { package: string, release: string,
-/**
- * The Hub it was installed from; empty for local code.
- */
-hub: string, };
-
-/**
- * `POST /v1/projects/{id}/rename`: box `from` called `to`, with its versions, its canvas row and every `<from>` in the
- * project's words. Nothing on disk moves.
- */
-export type Rename = { from: string, to: string, };
 
 /**
  * A rename done: `from`, `to`, and how many versions it kept.
@@ -3156,7 +2917,7 @@ export type RunEvent = { "type": "run.created", sequence_number: number, run: Ru
 
 /**
  * A run's id: the caller's id on the machine (`RunRequest.id`), the same in Calcifer, the CLI
- * and TensorD. Minted as `run-` and 24 hex characters; any 1–256 bytes are accepted, so runs
+ * and Engine. Minted as `run-` and 24 hex characters; any 1–256 bytes are accepted, so runs
  * another client sent keep their ids.
  */
 export type RunId = string;
@@ -3315,7 +3076,11 @@ pickup?: Pickup | null,
  * The ids of the takes it asks for, one each, made by whoever asks (the page, as Render is pressed): a take is known by its id
  * from here to its version. Only for one box named; asked again with an id it already has, it's the same take. None: Calcifer's.
  */
-takes?: Array<string>, };
+takes?: Array<string>,
+/**
+ * With `on` `new[:sku]`, the price its asker agreed to (`POST /v1/projects/{id}/render-quotes`): one rental for all it sends.
+ */
+agreed?: Agreed | null, };
 
 /**
  * A line a render said, once however often it came: of the assets `names` (a warning's are those whose runs gave it), or of the
@@ -3596,6 +3361,10 @@ auto?: boolean, placeholder?: string | null,
  */
 advanced?: boolean,
 /**
+ * A choice whose `options` are presets: any value its tool can use is kept, one not listed said; only one it can't is refused.
+ */
+presets?: boolean,
+/**
  * `When()`: it applies only while a field beside it has a value; else the box dulls it and keeps its value.
  */
 when?: When | null,
@@ -3768,11 +3537,6 @@ to?: { [key in string]: string }, };
 export type Undone = { at_ms: number, by: By, };
 
 /**
- * `POST /v1/projects/{id}/unpin`: `name`'s approval gone, so it stands on its newest version again.
- */
-export type Unpin = { name: string, };
-
-/**
  * What an unpin left: the version it had pinned.
  */
 export type Unpinned = { name: string,
@@ -3845,7 +3609,12 @@ deferred?: Array<string>,
 /**
  * What a lock says when this computer's machine didn't answer it (cl-1064): its clean-up runs when it next answers.
  */
-owed?: string | null, };
+owed?: string | null,
+/**
+ * What a lock says when another program holds this computer's project index open: the project's id stays in the index's
+ * write log until that program closes (xs-220).
+ */
+index?: string | null, };
 
 /**
  * A private vault-operation stream. Progress counts copied bytes and completed files, not an estimated percentage.
@@ -3928,17 +3697,6 @@ read_by?: Array<string>,
  * A version held that file already: it's that one, and nothing changed.
  */
 already?: boolean, };
-
-/**
- * `PATCH /v1/projects/{id}/assets/{name}/versions/{number}`: its main file's metadata, whole; `{}` clears it. Keys Calcifer doesn't
- * know are kept as written.
- */
-export type VersionPatch = { metadata: { [key in string]: JsonValue }, };
-
-/**
- * What `PATCH …/versions/{number}` left: its main file's metadata now.
- */
-export type VersionPatched = { name: string, number: number, metadata: { [key in string]: JsonValue }, };
 
 /**
  * A version's number and the hash prefix a box's `approved` names its file by.
@@ -4035,3 +3793,6 @@ export type Warning = { code: string, message: string, };
  * `When(field, *values)`: a field that applies only while its sibling `field` is truthy, or is one of `values`.
  */
 export type When = { field: string, values?: Array<JsonValue>, };
+
+/** Film and media's own ratios, the more common first: what a shape is said as (`tool::STANDARD_RATIOS`). */
+export const STANDARD_RATIOS: readonly string[] = ["16:9","9:16","1:1","4:3","3:4","4:5","5:4","3:2","2:3","21:9","9:21","2:1","1:2","2.39:1","1.85:1","1.90:1","1.43:1","1.37:1","1.66:1"]

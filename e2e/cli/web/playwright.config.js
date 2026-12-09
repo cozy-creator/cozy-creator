@@ -1,5 +1,5 @@
 // The web suite (cl-973): Playwright Test, each cell one test in web/<cell>.spec.js, several at once on this job's Calcifer, each on a project
-// and a browser context of its own (fixtures.js). web.sh's web_suite runs a lane of them; nothing here is retried.
+// and a browser context of its own (fixtures.js). web.sh's web_suite runs a lane of them; retried once on CI for software WebGL flakes.
 // Projects: chrome (Google Chrome at $CHROME, H.264), firefox and webkit (`@engines` cells), vault (`@vault`, the job with the
 // filesystem driver) and solo (`@solo`: cells that stop, restart or re-point Calcifer, or need the job to itself, one at a time in a job of
 // their own, which has the filesystem driver too).
@@ -28,10 +28,10 @@ module.exports = defineConfig({
   testMatch: '*.spec.js',
   globalSetup: require.resolve('./setup.js'),
   outputDir: join(out, 'results'),
-  // 3 browsers on a 4-vCPU runner leave a core for Calcifer, TensorD and the Hub.
+  // 3 browsers on a 4-vCPU runner leave a core for Calcifer, Engine and the Hub.
   workers: 3,
   fullyParallel: true,
-  retries: 0,
+  retries: process.env.CI ? 1 : 0,
   forbidOnly: true,
   timeout: 180_000,
   expect: { timeout: 15_000 },

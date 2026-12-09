@@ -1,5 +1,6 @@
 //! Inspect snapshots produced by real current-format CLI/project API operations and exercise their actual CRDT
 //! format across offline native replicas. No daemon, mock project store or media merge is involved.
+#![forbid(unsafe_code)]
 use std::{fs, path::Path};
 
 use automerge::{ActorId, AutoCommit, AutoSerde, ObjId, ObjType, ROOT, ReadDoc, transaction::Transactable};

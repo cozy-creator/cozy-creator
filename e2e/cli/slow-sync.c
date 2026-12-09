@@ -1,4 +1,4 @@
-// LD_PRELOAD into TensorD (answers_while_committing, cl-1202): while the file SLOW_SYNC_ON names exists, each fsync or fdatasync of
+// LD_PRELOAD into Engine (answers_while_committing, cl-1202): while the file SLOW_SYNC_ON names exists, each fsync or fdatasync of
 // the machine's journal (executions.sqlite3 and its WAL) waits SLOW_SYNC_MS (default 3000) first, as a commit behind a busy disk's
 // writeback does. Each wait is a line of SLOW_SYNC_LOG.
 #define _GNU_SOURCE

@@ -67,7 +67,7 @@ pub(super) fn view(boxed: &Boxed, lock: &Lock, folder: &Folder) -> View {
     let newest = versions.last().and_then(|version| format::KINDS.iter().copied().find(|kind| version.files.contains_key(*kind)));
     let of_file = pin.as_ref().and_then(|sha256| lock.files.get(sha256)).and_then(folder::File::media);
     let makes = plain.as_ref().and_then(|plain| lock.makes.get(plain)).and_then(|kind| format::KINDS.iter().copied().find(|known| known == kind));
-    let kinded = format::node_kind(held.get(NODE_KIND)).ok().flatten().map(format::node_media);
+    let kinded = format::node_kind(held.get(NODE_KIND)).ok().flatten();
     let words = tool.is_none() && pin.is_none() && versions.is_empty() && kinded.is_none_or(|kind| kind == TEXT);
     let media = plain.as_deref().and_then(format::kind_made_here).or(kinded).or(of_file).or(newest).or(makes)
         .or(words.then_some(TEXT)).unwrap_or("image");

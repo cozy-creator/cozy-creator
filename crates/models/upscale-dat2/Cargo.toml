@@ -1,0 +1,26 @@
+[package]
+name = "upscale-dat2"
+description = "Dual Aggregation Transformer v2 (DAT2) image super-resolution architecture and tiled inference runner on strassen v1"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "upscale_dat2"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar execution (when FP32 DAT2 kernels land).
+cuda = ["strassen/cuda"]
+
+[dependencies]
+serde.workspace = true
+strassen = { path = "../../strassen" }
+strassen-media.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

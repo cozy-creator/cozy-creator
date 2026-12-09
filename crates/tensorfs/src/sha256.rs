@@ -21,6 +21,17 @@ impl Sha256 {
     }
 }
 
+impl std::io::Write for Sha256 {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The SHA-256 of `data`.
 pub fn digest(data: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(data).into()

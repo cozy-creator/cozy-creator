@@ -1,0 +1,4021 @@
+//! Cross-platform `cozy-llama` hidden-state extraction IPC client (`xs-238` Track E).
+//!
+//! Speaks the exact `crates/llm/src/server.rs` `executor-api` 4-byte big-endian length-prefixed
+//! JSON wire protocol (`Hello -> Start -> [Load] -> PrepareRequest("encode_hidden_states") ->
+//! Invoke`) over `platform::ipc::LocalStream` (Unix domain sockets on Linux/macOS, Windows Named
+//! Pipes on Windows).
+//!
+//! Also supports deterministic precomputed `.safetensors` hidden-state overrides (matching
+//! `crates/llm/src/engine.rs::encode_hidden_states_safetensors`) and refuses silent fallback to
+//! fake random embeddings unless explicitly requested in a test/synthetic flag.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use executor_api::{
+    Binding, Command, Frame, Invoke, Json, Load, PrepareRequest, RESULT_DOCUMENT, Start,
+    read_frame, write_frame,
+};
+use platform::ipc::LocalStream;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use strassen::scheduler::f32_to_bf16_bits;
+use strassen::{Error, Result};
+
+/// Default environment variable pointing to a running `cozy-llama` IPC endpoint.
+pub const ENV_COZY_LLAMA_SOCKET: &str = "COZY_LLAMA_SOCKET";
+/// Compatibility alias environment variable for the `cozy-llama` IPC endpoint.
+pub const ENV_COZY_LLM_SOCKET: &str = "COZY_LLM_SOCKET";
+/// Environment variable pointing to a precomputed hidden-states `.safetensors` file.
+pub const ENV_PRECOMPUTED_HIDDEN_STATES: &str = "COZY_PRECOMPUTED_HIDDEN_STATES";
+/// Optional environment variable specifying the TensorFS checkpoint snapshot passed to `cozy-llama`.
+pub const ENV_COZY_LLAMA_MODEL_SNAPSHOT: &str = "COZY_LLAMA_MODEL_SNAPSHOT";
+/// Optional environment variable specifying the TensorFS store root passed to `cozy-llama`.
+pub const ENV_COZY_LLAMA_MODEL_STORE: &str = "COZY_LLAMA_MODEL_STORE";
+/// Optional environment variable specifying the checkpoint component name (e.g. `"text_encoder"`)
+/// passed in `Binding.components` to `cozy-llama`.
+pub const ENV_COZY_LLAMA_MODEL_COMPONENT: &str = "COZY_LLAMA_MODEL_COMPONENT";
+/// Environment variable overriding the native `cozy-llama` / `cozy-llm` companion binary path.
+pub const ENV_COZY_NATIVE_LLM_BIN: &str = "COZY_NATIVE_LLM_BIN";
+
+/// Default maximum wait for an auto-spawned companion `cozy-llama` process to open its IPC socket.
+const DEFAULT_AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum length (bytes) for an auto-spawned Unix domain socket path (`SUN_LEN` is 104 on macOS).
+#[cfg(unix)]
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 90;
+
+#[cfg(windows)]
+const COMPANION_BIN_NAMES: &[&str] = &["cozy-llama.exe", "cozy-llm.exe"];
+#[cfg(not(windows))]
+const COMPANION_BIN_NAMES: &[&str] = &["cozy-llama", "cozy-llm"];
+
+/// Canonical MiniMax-H3 Qwen3-VL target layer (`l_out-49`, i.e., `outputs.hidden_states[50]`,
+/// pre-final-norm `[1, S, 5120]`).
+pub const H3_QWEN3_VL_LAYER_OUT: usize = 49;
+/// Canonical MiniMax-H3 Qwen3-VL hidden dimension.
+pub const H3_QWEN3_VL_HIDDEN_DIM: usize = 5120;
+
+/// Canonical FLUX.2 `[dev]` Mistral-Small-3.2 target layers (`[9, 19, 29]`, concat dim `15360`).
+pub const FLUX2_DEV_LAYERS: [usize; 3] = [9, 19, 29];
+/// Canonical FLUX.2 `[klein]` Qwen3 target layers (`[8, 17, 26]`, concat dim `12288` or `7680`).
+pub const FLUX2_KLEIN_LAYERS: [usize; 3] = [8, 17, 26];
+
+/// Default maximum hidden-state artifact byte limit (`512 MiB`).
+pub const DEFAULT_LLM_MAX_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
+
+static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Configuration for resolving `cozy-llama` text/multimodal hidden-state embeddings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmClientConfig {
+    /// Cross-platform IPC endpoint (Unix domain socket or Windows Named Pipe) for `cozy-llama`.
+    pub endpoint: Option<PathBuf>,
+    /// CUDA device specification forwarded to `cozy-llama` in `Start.devices` and `Load.devices`
+    /// (e.g. `"cuda:0"`), so live `cozy-llama` offloads layers to GPU instead of running CPU-only.
+    pub devices: String,
+    /// Construction name hosted on the `cozy-llama` worker (defaults to `"default"`).
+    pub construction: String,
+    /// Optional model checkpoint binding to send in `Command::Load` after connecting.
+    pub model_snapshot: Option<PathBuf>,
+    /// Optional TensorFS store path accompanying `model_snapshot`.
+    pub model_store: Option<PathBuf>,
+    /// Optional component name inside `model_snapshot` (e.g. `"text_encoder"`) sent in
+    /// `Binding.components` during `Command::Load`.
+    pub model_component: Option<String>,
+    /// Optional precomputed `.safetensors` hidden-state override (deterministic parity / offline
+    /// GPU benchmarks without running `cozy-llama` twice).
+    pub precomputed_safetensors: Option<PathBuf>,
+    /// Explicit opt-in for synthetic deterministic embeddings in CPU smoke/test runs.
+    /// Defaults to `false` so production NEVER silently falls back to fake random embeddings.
+    pub allow_synthetic_fallback: bool,
+    /// When `endpoint` is `None` and no precomputed hidden-state file is configured, lazily spawn
+    /// a companion `cozy-llama` child process owned by [`CozyLlamaClient`] and cleaned up on `Drop`.
+    ///
+    /// Defaults to `false` in [`LlmClientConfig::default`] (preserving strict unit-test missing-
+    /// endpoint refusal) and `true` in [`LlmClientConfig::from_env`] / live `ServerConfig::default`.
+    pub auto_spawn: bool,
+    /// Optional explicit path to the companion `cozy-llama` binary for `auto_spawn`.
+    pub companion_bin: Option<PathBuf>,
+    /// Optional working root directory passed as `--root <DIR>` to an auto-spawned `cozy-llama`.
+    pub companion_root: Option<PathBuf>,
+    /// Maximum allowed hidden-state spool artifact bytes.
+    pub max_output_bytes: u64,
+    /// Optional explicit directory under which temporary IPC spool subdirectories are created.
+    pub spool_root: Option<PathBuf>,
+}
+
+impl Default for LlmClientConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            devices: String::new(),
+            construction: "default".into(),
+            model_snapshot: None,
+            model_store: None,
+            model_component: None,
+            precomputed_safetensors: None,
+            allow_synthetic_fallback: false,
+            auto_spawn: false,
+            companion_bin: None,
+            companion_root: None,
+            max_output_bytes: DEFAULT_LLM_MAX_OUTPUT_BYTES,
+            spool_root: None,
+        }
+    }
+}
+
+impl LlmClientConfig {
+    /// Construct configuration populated from process environment variables (`COZY_LLAMA_SOCKET` /
+    /// `COZY_LLM_SOCKET`, `COZY_PRECOMPUTED_HIDDEN_STATES`, `COZY_LLAMA_MODEL_SNAPSHOT`,
+    /// `COZY_LLAMA_MODEL_STORE`, and `COZY_LLAMA_MODEL_COMPONENT`), with `auto_spawn` enabled for
+    /// live zero-Python runtime pods.
+    pub fn from_env() -> Self {
+        let endpoint = std::env::var_os(ENV_COZY_LLAMA_SOCKET)
+            .or_else(|| std::env::var_os(ENV_COZY_LLM_SOCKET))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let precomputed_safetensors = std::env::var_os(ENV_PRECOMPUTED_HIDDEN_STATES)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let model_snapshot = std::env::var_os(ENV_COZY_LLAMA_MODEL_SNAPSHOT)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let model_store = std::env::var_os(ENV_COZY_LLAMA_MODEL_STORE)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let model_component = std::env::var(ENV_COZY_LLAMA_MODEL_COMPONENT)
+            .ok()
+            .filter(|v| !v.is_empty());
+        Self {
+            endpoint,
+            model_snapshot,
+            model_store,
+            model_component,
+            precomputed_safetensors,
+            auto_spawn: true,
+            ..Self::default()
+        }
+    }
+
+    /// Resolve effective configuration by merging explicit fields with environment defaults.
+    pub fn with_env_defaults(&self) -> Self {
+        let env_cfg = Self::from_env();
+        Self {
+            endpoint: self.endpoint.clone().or(env_cfg.endpoint),
+            devices: self.devices.clone(),
+            construction: self.construction.clone(),
+            model_snapshot: self.model_snapshot.clone().or(env_cfg.model_snapshot),
+            model_store: self.model_store.clone().or(env_cfg.model_store),
+            model_component: self.model_component.clone().or(env_cfg.model_component),
+            precomputed_safetensors: self
+                .precomputed_safetensors
+                .clone()
+                .or(env_cfg.precomputed_safetensors),
+            allow_synthetic_fallback: self.allow_synthetic_fallback,
+            auto_spawn: self.auto_spawn,
+            companion_bin: self.companion_bin.clone().or(env_cfg.companion_bin),
+            companion_root: self.companion_root.clone().or(env_cfg.companion_root),
+            max_output_bytes: self.max_output_bytes,
+            spool_root: self.spool_root.clone(),
+        }
+    }
+}
+
+/// Qwen3-VL presentation mode understood by `crates/llm/src/vision.rs::Qwen3VlPromptMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Qwen3VlMode {
+    T2va,
+    Fl2va,
+    Ref2va,
+    #[serde(rename = "qwen_image_2")]
+    QwenImage2,
+}
+
+impl Qwen3VlMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::T2va => "t2va",
+            Self::Fl2va => "fl2va",
+            Self::Ref2va => "ref2va",
+            Self::QwenImage2 => "qwen_image_2",
+        }
+    }
+}
+
+/// FLUX.2 text-encoder extraction profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Flux2EncoderProfile {
+    /// FLUX.2 `[dev]` Mistral-Small-3.2: layers `[9, 19, 29]` concatenated to `[1, 512, 15360]`.
+    Dev,
+    /// FLUX.2 `[klein]` 9B Qwen3-8B: layers `[8, 17, 26]` concatenated to `[1, 512, 12288]`.
+    Klein9B,
+    /// FLUX.2 `[klein]` 4B Qwen3-4B: layers `[8, 17, 26]` concatenated to `[1, 512, 7680]`.
+    Klein4B,
+}
+
+impl Flux2EncoderProfile {
+    /// Resolve FLUX.2 text-encoder profile from the loaded `Flux2Model::variant_name()`.
+    pub fn from_variant_name(variant: &str) -> Self {
+        match variant {
+            "flux-2-klein-4b" => Self::Klein4B,
+            "flux-2-klein-9b" => Self::Klein9B,
+            _ => Self::Dev,
+        }
+    }
+
+    /// Zero-based `LayerOut` indices requested from `cozy-llama`.
+    pub const fn target_layers(self) -> &'static [usize] {
+        match self {
+            Self::Dev => &FLUX2_DEV_LAYERS,
+            Self::Klein9B | Self::Klein4B => &FLUX2_KLEIN_LAYERS,
+        }
+    }
+
+    /// Expected concatenated hidden dimension (`3 * layer_dim`).
+    pub const fn hidden_dim(self) -> usize {
+        match self {
+            Self::Dev => 15_360,
+            Self::Klein9B => 12_288,
+            Self::Klein4B => 7_680,
+        }
+    }
+
+    /// Target FLUX.2 sequence length (`512`).
+    pub const fn target_seq_len(self) -> usize {
+        flux_2::FLUX2_MAX_TEXT_TOKENS as usize
+    }
+}
+
+/// RGB24 image passed to `cozy-llama` multimodal hidden-state extraction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmRgbImage {
+    pub width: u32,
+    pub height: u32,
+    /// Tightly-packed RGB24 bytes (`width * height * 3`).
+    pub rgb: Vec<u8>,
+    pub id: Option<String>,
+}
+
+impl LlmRgbImage {
+    pub fn new(width: u32, height: u32, rgb: Vec<u8>) -> Result<Self> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| Error::Config("LlmRgbImage dimensions overflow".into()))?;
+        if width == 0 || height == 0 || rgb.len() != expected {
+            return Err(Error::Config(format!(
+                "LlmRgbImage {width}x{height} expected {expected} RGB bytes, got {}",
+                rgb.len()
+            )));
+        }
+        Ok(Self {
+            width,
+            height,
+            rgb,
+            id: None,
+        })
+    }
+
+    fn to_wire_json(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("width".into(), json!(self.width));
+        obj.insert("height".into(), json!(self.height));
+        obj.insert("rgb_base64".into(), json!(encode_base64(&self.rgb)));
+        if let Some(ref id) = self.id {
+            obj.insert("id".into(), json!(id));
+        }
+        Value::Object(obj)
+    }
+}
+
+/// Video clip (ordered RGB24 frames) passed to `cozy-llama` multimodal hidden-state extraction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LlmVideoClip {
+    pub frames: Vec<LlmRgbImage>,
+    pub has_audio: bool,
+    pub source_fps: Option<f64>,
+    pub sample_fps: f64,
+    pub temporal_patch: usize,
+    pub timestamps_sec: Option<Vec<f64>>,
+}
+
+impl LlmVideoClip {
+    fn to_wire_json(&self) -> Value {
+        let frames: Vec<Value> = self.frames.iter().map(LlmRgbImage::to_wire_json).collect();
+        let mut obj = serde_json::Map::new();
+        obj.insert("frames".into(), Value::Array(frames));
+        obj.insert("has_audio".into(), json!(self.has_audio));
+        obj.insert("sample_fps".into(), json!(self.sample_fps));
+        obj.insert("temporal_patch".into(), json!(self.temporal_patch));
+        if let Some(fps) = self.source_fps {
+            obj.insert("source_fps".into(), json!(fps));
+        }
+        if let Some(ref ts) = self.timestamps_sec {
+            obj.insert("timestamps_sec".into(), json!(ts));
+        }
+        Value::Object(obj)
+    }
+}
+
+/// Ordered reference entry matching `crates/llm/src/vision.rs::ReferenceInputPayload`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LlmRefMedia {
+    Audio,
+    Image(LlmRgbImage),
+    Video(LlmVideoClip),
+}
+
+impl LlmRefMedia {
+    fn to_wire_json(&self) -> Value {
+        match self {
+            Self::Audio => json!({ "kind": "audio" }),
+            Self::Image(img) => {
+                let mut val = img.to_wire_json();
+                if let Some(map) = val.as_object_mut() {
+                    map.insert("kind".into(), json!("image"));
+                }
+                val
+            }
+            Self::Video(vid) => {
+                let mut val = vid.to_wire_json();
+                if let Some(map) = val.as_object_mut() {
+                    map.insert("kind".into(), json!("video"));
+                }
+                val
+            }
+        }
+    }
+}
+
+/// Low-level `encode_hidden_states` request matching `crates/llm/src/server.rs::HiddenStateRequest`.
+#[derive(Debug, Clone)]
+pub struct LlmHiddenStateQuery {
+    pub prompt: String,
+    /// Zero-based `LayerOut(idx)` indices (unless `hf_hidden_state_index == true`).
+    pub layers: Vec<usize>,
+    /// When set, requests Gemma-3/4 all-layer extraction (`gemma4_all_layers = N`, producing
+    /// `N + 1` stacked layers including token embedding) for LTX-2.5.
+    pub gemma4_all_layers: Option<usize>,
+    /// Optional hidden-state packing mode (`"gemma_interleaved"` for LTX-2.5).
+    pub packing: Option<String>,
+    pub hf_hidden_state_index: bool,
+    /// When `true`, also append `HiddenStateTarget::FinalNorm` (`result_norm`) after `layers`
+    /// (used by `p-h3-image` Qwen3-VL-4B layers `[12, 18, 24, 30]` + post-final-norm layer `35`).
+    pub include_final_norm: bool,
+    pub concat_layers: bool,
+    pub add_special_tokens: bool,
+    pub parse_special: bool,
+    pub qwen3vl_mode: Option<Qwen3VlMode>,
+    pub references: Vec<LlmRefMedia>,
+    pub pad_multiple: Option<usize>,
+    pub max_length: Option<usize>,
+    pub drop_idx: usize,
+    pub return_image_pad_mask: bool,
+    /// Optional validation of returned hidden dimension.
+    pub expected_hidden_dim: Option<usize>,
+}
+
+impl LlmHiddenStateQuery {
+    /// Build a MiniMax-H3 Qwen3-VL `l_out-49` multimodal hidden-state request.
+    ///
+    /// - Requests `layers = [49]` (`HiddenStateTarget::LayerOut(49)` = `outputs.hidden_states[50]`,
+    ///   pre-final-norm `[1, S, 5120]`).
+    /// - Sets `add_special_tokens = false`, `parse_special = true`, `dtype = "bf16"`,
+    ///   `format = "safetensors"`, and attaches `qwen3vl_mode` + ordered `references`.
+    pub fn minimax_h3_qwen3_vl(
+        prompt: impl Into<String>,
+        mode: Qwen3VlMode,
+        references: Vec<LlmRefMedia>,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        Self {
+            prompt: prompt.into(),
+            layers: vec![H3_QWEN3_VL_LAYER_OUT],
+            gemma4_all_layers: None,
+            packing: None,
+            hf_hidden_state_index: false,
+            include_final_norm: false,
+            concat_layers: true,
+            add_special_tokens: false,
+            parse_special: true,
+            qwen3vl_mode: Some(mode),
+            references,
+            pad_multiple: None,
+            max_length: None,
+            drop_idx: 0,
+            return_image_pad_mask: false,
+            expected_hidden_dim,
+        }
+    }
+
+    /// Build a MiniMax-H3-Image Qwen3-VL layer-50 (`l_out-49`) hidden-state request.
+    ///
+    /// Uses `Ref2va` multimodal framing when reference pictures are attached, otherwise `T2va`.
+    pub fn minimax_h3_image_qwen3_vl(
+        prompt: impl Into<String>,
+        references: Vec<LlmRefMedia>,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        let mode = if references.is_empty() {
+            Qwen3VlMode::T2va
+        } else {
+            Qwen3VlMode::Ref2va
+        };
+        Self::minimax_h3_qwen3_vl(prompt, mode, references, expected_hidden_dim)
+    }
+
+    /// Build a Qwen-Image 2.1 Qwen3-VL hidden-state request (final-norm `[S, 4096]` BF16,
+    /// always using `Qwen3VlMode::QwenImage2` for both T2I and TI2I edits, with dynamic or
+    /// explicit `drop_idx` system-prompt prefix slicing and `image_pad_mask`).
+    pub fn qwen_image_2(
+        prompt: impl Into<String>,
+        references: Vec<LlmRefMedia>,
+        drop_idx: usize,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        Self {
+            prompt: prompt.into(),
+            layers: Vec::new(), // empty -> `HiddenStateTarget::FinalNorm`
+            gemma4_all_layers: None,
+            packing: None,
+            hf_hidden_state_index: false,
+            include_final_norm: false,
+            concat_layers: true,
+            add_special_tokens: false,
+            parse_special: true,
+            qwen3vl_mode: Some(Qwen3VlMode::QwenImage2),
+            references,
+            pad_multiple: None,
+            max_length: Some(4096),
+            drop_idx,
+            return_image_pad_mask: true,
+            expected_hidden_dim,
+        }
+    }
+
+    /// Build an LTX-2.5 Gemma-3 / Gemma-4 49-layer (`embedding + 48 transformer layers`)
+    /// raw interleaved hidden-state request (`[S, 49 * 3840 = 188160]` BF16,
+    /// `packing = "gemma_interleaved"`).
+    pub fn ltx25_gemma(
+        prompt: impl Into<String>,
+        num_transformer_layers: usize,
+        max_length: usize,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        Self {
+            prompt: prompt.into(),
+            layers: Vec::new(),
+            gemma4_all_layers: Some(num_transformer_layers),
+            packing: Some("gemma_interleaved".into()),
+            hf_hidden_state_index: false,
+            include_final_norm: false,
+            concat_layers: true,
+            add_special_tokens: true,
+            parse_special: true,
+            qwen3vl_mode: None,
+            references: Vec::new(),
+            pad_multiple: None,
+            max_length: Some(max_length),
+            drop_idx: 0,
+            return_image_pad_mask: false,
+            expected_hidden_dim,
+        }
+    }
+
+    /// Diffusers' exact FLUX.2 `[dev]` Mistral-Small-3.2 system message
+    /// (`diffusers/pipelines/flux2/system_messages.py::SYSTEM_MESSAGE`).
+    pub const FLUX2_DEV_SYSTEM_MESSAGE: &'static str = "You are an AI that reasons about image descriptions. You give structured responses focusing on object relationships, object attribution and actions without speculation.";
+
+    /// Format a user prompt with Diffusers' Mistral-Small-3.2 chat template for FLUX.2 `[dev]`:
+    /// `[SYSTEM_PROMPT]{SYSTEM_MESSAGE}[/SYSTEM_PROMPT][INST]{cleaned_prompt}[/INST]`
+    /// (stripping literal `[IMG]` tokens, matching `Flux2Pipeline._get_mistral_3_small_prompt_embeds`,
+    /// while leaving already-templated prompts untouched).
+    pub fn format_flux2_dev_prompt(prompt: &str) -> String {
+        if prompt.contains("[SYSTEM_PROMPT]") && prompt.contains("[INST]") {
+            return prompt.to_owned();
+        }
+        let cleaned = prompt.replace("[IMG]", "");
+        format!(
+            "[SYSTEM_PROMPT]{}[/SYSTEM_PROMPT][INST]{cleaned}[/INST]",
+            Self::FLUX2_DEV_SYSTEM_MESSAGE
+        )
+    }
+
+    /// Build a FLUX.2 (`[dev]` Mistral-Small-3.2 or `[klein]` Qwen3) hidden-state request.
+    pub fn flux2(prompt: impl Into<String>, profile: Flux2EncoderProfile) -> Self {
+        let raw_prompt = prompt.into();
+        let formatted_prompt = match profile {
+            Flux2EncoderProfile::Dev => Self::format_flux2_dev_prompt(&raw_prompt),
+            Flux2EncoderProfile::Klein4B | Flux2EncoderProfile::Klein9B => raw_prompt,
+        };
+        Self {
+            prompt: formatted_prompt,
+            layers: profile.target_layers().to_vec(),
+            gemma4_all_layers: None,
+            packing: None,
+            hf_hidden_state_index: false,
+            include_final_norm: false,
+            concat_layers: true,
+            add_special_tokens: true,
+            parse_special: true,
+            qwen3vl_mode: None,
+            references: Vec::new(),
+            pad_multiple: None,
+            max_length: Some(profile.target_seq_len()),
+            drop_idx: 0,
+            return_image_pad_mask: false,
+            expected_hidden_dim: Some(profile.hidden_dim()),
+        }
+    }
+
+    /// Build a `p-h3-image` Qwen3-VL-4B hidden-state request tapping 0-based decoder layers
+    /// `[12, 18, 24, 30]` (`l_out-{12,18,24,30}`, HF hidden states `13, 19, 25, 31`) plus final
+    /// post-RMSNorm layer `35` (`include_final_norm = true` -> `result_norm`, HF hidden state `36`)
+    /// with `hf_hidden_state_index = false`, `concat_layers = true`, and up to
+    /// [`minimax_h3::PH3_IMAGE_MAX_PICTURES`] (8) multimodal reference images.
+    ///
+    /// Mirrors `packages/p-h3-image/p_h3_image/model.py`: whenever `references` is non-empty,
+    /// prepends `"Edit <Picture 1>. "` unless the prompt (ignoring leading whitespace) already
+    /// begins with `"Edit <Picture 1>."` or `"subject_definitions:"`.
+    pub fn p_h3_image_qwen3_vl(
+        prompt: impl Into<String>,
+        references: Vec<LlmRefMedia>,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        let mode = if references.is_empty() {
+            Qwen3VlMode::T2va
+        } else {
+            Qwen3VlMode::Ref2va
+        };
+        let raw_prompt = prompt.into();
+        let formatted_prompt = if !references.is_empty()
+            && !raw_prompt.trim_start().starts_with("Edit <Picture 1>.")
+            && !raw_prompt.trim_start().starts_with("subject_definitions:")
+        {
+            format!("Edit <Picture 1>. {raw_prompt}")
+        } else {
+            raw_prompt
+        };
+        Self {
+            prompt: formatted_prompt,
+            // 0-based decoder outputs l_out-{12,18,24,30}; the 5th layer (decoder layer 35,
+            // HF hidden state 36) is tied to post-final-norm `last_hidden_state` (`result_norm`).
+            layers: minimax_h3::PH3_IMAGE_TEXT_LAYERS[..4].to_vec(),
+            gemma4_all_layers: None,
+            packing: None,
+            hf_hidden_state_index: false,
+            include_final_norm: true,
+            concat_layers: true,
+            add_special_tokens: false,
+            parse_special: true,
+            qwen3vl_mode: Some(mode),
+            references,
+            pad_multiple: None,
+            max_length: None,
+            drop_idx: 0,
+            return_image_pad_mask: false,
+            expected_hidden_dim,
+        }
+    }
+
+    /// Build a `flux-3-klein` Qwen3-VL-4B hidden-state request tapping HF hidden-state layers
+    /// `FLUX3_TEXT_LAYERS` `[4, 8, 12, 16, 20, 24, 28, 32]` (`hf_hidden_state_index = true`,
+    /// `concat_layers = true`, `pad_multiple = Some(80)`, `max_length = Some(4096)`), formatted
+    /// with Qwen3-VL-4B-Instruct's `apply_chat_template([{"role": "user", "content": prompt}],
+    /// add_generation_prompt=True)`:
+    /// `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n` (`parse_special = true`,
+    /// `add_special_tokens = false`).
+    pub fn flux3_klein_qwen3_vl(
+        prompt: impl Into<String>,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        let formatted = format!(
+            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+            prompt.into()
+        );
+        Self {
+            prompt: formatted,
+            layers: flux_3_klein::FLUX3_TEXT_LAYERS.to_vec(),
+            gemma4_all_layers: None,
+            packing: None,
+            hf_hidden_state_index: true,
+            include_final_norm: false,
+            concat_layers: true,
+            add_special_tokens: false,
+            parse_special: true,
+            qwen3vl_mode: None,
+            references: Vec::new(),
+            pad_multiple: Some(flux_3_klein::FLUX3_PAD_MULTIPLE),
+            max_length: Some(flux_3_klein::FLUX3_MAX_TEXT_TOKENS),
+            drop_idx: 0,
+            return_image_pad_mask: false,
+            expected_hidden_dim,
+        }
+    }
+
+    /// Build a `krea-2` Qwen3-VL-4B hidden-state request tapping 0-based decoder layer outputs
+    /// `KREA2_TEXT_LAYER_OUT_INDICES` `[1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34]`
+    /// (`hf_hidden_state_index = false`, `drop_idx = 34`, `max_length = Some(546)`,
+    /// `concat_layers = true`) formatted with `KREA2_PROMPT_PREFIX + prompt + KREA2_PROMPT_SUFFIX`.
+    pub fn krea2_qwen3_vl(
+        prompt: impl Into<String>,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        let formatted = format!(
+            "{}{}{}",
+            krea_2::KREA2_PROMPT_PREFIX,
+            prompt.into(),
+            krea_2::KREA2_PROMPT_SUFFIX
+        );
+        Self {
+            prompt: formatted,
+            layers: krea_2::KREA2_TEXT_LAYER_OUT_INDICES.to_vec(),
+            gemma4_all_layers: None,
+            packing: None,
+            hf_hidden_state_index: false,
+            include_final_norm: false,
+            concat_layers: true,
+            add_special_tokens: false,
+            parse_special: true,
+            qwen3vl_mode: None,
+            references: Vec::new(),
+            pad_multiple: None,
+            max_length: Some(krea_2::KREA2_PREFIX_TOKENS + krea_2::KREA2_MAX_TEXT_TOKENS),
+            drop_idx: krea_2::KREA2_PREFIX_TOKENS,
+            return_image_pad_mask: false,
+            expected_hidden_dim,
+        }
+    }
+
+    /// Build a `moss-image` Qwen3.5-9B `FinalNorm` (`layers = []`) hidden-state request using
+    /// MOSS-Image's chat template `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n`
+    /// (`add_special_tokens = false`, `parse_special = true`, `max_length = Some(4096)`).
+    pub fn moss_image_qwen35(
+        prompt: impl Into<String>,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        let formatted = format!(
+            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n",
+            prompt.into()
+        );
+        Self {
+            prompt: formatted,
+            layers: Vec::new(),
+            gemma4_all_layers: None,
+            packing: None,
+            hf_hidden_state_index: false,
+            include_final_norm: false,
+            concat_layers: true,
+            add_special_tokens: false,
+            parse_special: true,
+            qwen3vl_mode: None,
+            references: Vec::new(),
+            pad_multiple: None,
+            max_length: Some(moss_image::MOSS_MAX_TEXT_TOKENS),
+            drop_idx: 0,
+            return_image_pad_mask: false,
+            expected_hidden_dim,
+        }
+    }
+
+    /// Serialize into the exact `PrepareRequest.payload` JSON object accepted by
+    /// `crates/llm/src/server.rs::HiddenStateRequest::from_payload`.
+    pub fn to_prepare_payload(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("mode".into(), json!("encode_hidden_states"));
+        obj.insert("prompt".into(), json!(self.prompt));
+        obj.insert("layers".into(), json!(self.layers));
+        if let Some(n) = self.gemma4_all_layers {
+            obj.insert("gemma4_all_layers".into(), json!(n));
+        }
+        if let Some(ref packing) = self.packing {
+            obj.insert("packing".into(), json!(packing));
+        }
+        obj.insert("hf_hidden_state_index".into(), json!(self.hf_hidden_state_index));
+        if self.include_final_norm {
+            obj.insert("include_final_norm".into(), json!(true));
+        }
+        obj.insert("dtype".into(), json!("bf16"));
+        obj.insert("format".into(), json!("safetensors"));
+        obj.insert("concat_layers".into(), json!(self.concat_layers));
+        obj.insert("add_special_tokens".into(), json!(self.add_special_tokens));
+        obj.insert("parse_special".into(), json!(self.parse_special));
+        if let Some(mode) = self.qwen3vl_mode {
+            obj.insert("qwen3vl_mode".into(), json!(mode.as_str()));
+        }
+        if !self.references.is_empty() {
+            let refs: Vec<Value> = self.references.iter().map(LlmRefMedia::to_wire_json).collect();
+            obj.insert("references".into(), Value::Array(refs));
+        }
+        if let Some(pm) = self.pad_multiple {
+            obj.insert("pad_multiple".into(), json!(pm));
+        }
+        if let Some(ml) = self.max_length {
+            obj.insert("max_length".into(), json!(ml));
+        }
+        if self.drop_idx > 0 {
+            obj.insert("drop_idx".into(), json!(self.drop_idx));
+        }
+        if self.return_image_pad_mask {
+            obj.insert("return_image_pad_mask".into(), json!(true));
+        }
+        Value::Object(obj)
+    }
+}
+
+/// Decoded hidden-state tensor payload returned by `cozy-llama` or a precomputed `.safetensors` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedHiddenStates {
+    /// Tightly-packed little-endian BF16 bytes of shape `[seq_len, hidden_dim]`.
+    pub hidden_states_bf16: Vec<u8>,
+    /// Sequence length `S` (number of rows).
+    pub seq_len: usize,
+    /// Hidden width `D` (e.g. `5120` for Qwen3-VL, `15360`/`12288`/`7680` for FLUX.2).
+    pub hidden_dim: usize,
+    /// Per-token modality tags (`1 = text`, `0 = vision`). Length equals `seq_len`.
+    pub token_tags: Vec<u8>,
+    /// Optional attention mask (`1 = real`, `0 = right-pad`).
+    pub attention_mask: Option<Vec<u8>>,
+    /// Optional Qwen-Image-2 image-pad mask (`true` for `<|image_pad|>` positions).
+    pub image_pad_mask: Option<Vec<bool>>,
+    /// Captured layer labels reported by `cozy-llama` (e.g. `["l_out-49"]`).
+    pub captured_layers: Vec<String>,
+}
+
+impl ExtractedHiddenStates {
+    /// Right-pad or truncate `[seq_len, hidden_dim]` to `[target_seq_len, hidden_dim]` with zero
+    /// BF16 rows, updating `token_tags` and `attention_mask` consistently (used for FLUX.2 `512`).
+    pub fn fit_seq_len(&self, target_seq_len: usize) -> Result<Self> {
+        if target_seq_len == 0 {
+            return Err(Error::Config("target_seq_len must be > 0".into()));
+        }
+        let row_bytes = self
+            .hidden_dim
+            .checked_mul(2)
+            .ok_or_else(|| Error::Config("hidden_dim byte width overflow".into()))?;
+        let copy_rows = self.seq_len.min(target_seq_len);
+        let mut out_bytes = vec![0u8; target_seq_len * row_bytes];
+        out_bytes[..copy_rows * row_bytes]
+            .copy_from_slice(&self.hidden_states_bf16[..copy_rows * row_bytes]);
+
+        let mut tags = vec![1u8; target_seq_len];
+        tags[..copy_rows].copy_from_slice(&self.token_tags[..copy_rows]);
+
+        let mut attn = vec![0u8; target_seq_len];
+        if let Some(ref src_mask) = self.attention_mask {
+            let n = src_mask.len().min(copy_rows);
+            attn[..n].copy_from_slice(&src_mask[..n]);
+        } else {
+            for m in &mut attn[..copy_rows] {
+                *m = 1;
+            }
+        }
+
+        let image_pad_mask = self.image_pad_mask.as_ref().map(|src| {
+            let mut m = vec![false; target_seq_len];
+            let n = src.len().min(copy_rows);
+            m[..n].copy_from_slice(&src[..n]);
+            m
+        });
+
+        Ok(Self {
+            hidden_states_bf16: out_bytes,
+            seq_len: target_seq_len,
+            hidden_dim: self.hidden_dim,
+            token_tags: tags,
+            attention_mask: Some(attn),
+            image_pad_mask,
+            captured_layers: self.captured_layers.clone(),
+        })
+    }
+}
+
+/// RAII guard owning a lazily auto-spawned companion `cozy-llama` child process and its private
+/// IPC socket directory.
+///
+/// Declared after `stream` in [`CozyLlamaClient`] so dropping the client closes the IPC socket
+/// first (sending clean EOF to `cozy-llama`), allowing graceful exit before escalating to
+/// `kill()` + `wait()` and deleting the private socket directory.
+struct ManagedLlamaProcess {
+    child: Child,
+    socket_dir: PathBuf,
+    #[allow(dead_code)]
+    binary: PathBuf,
+}
+
+impl ManagedLlamaProcess {
+    /// Capture companion exit status (polling briefly if the child is still flushing on crash)
+    /// and the trailing excerpt of `stderr.log` BEFORE `Drop` deletes `socket_dir`.
+    fn crash_diagnostics(&mut self) -> String {
+        let mut exit_status = None;
+        for _ in 0..8 {
+            match self.child.try_wait() {
+                Ok(Some(st)) => {
+                    exit_status = Some(st);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(_) => break,
+            }
+        }
+        let status_note = match exit_status {
+            Some(st) => format!(" (companion exited with {st})"),
+            None => " (companion still running)".to_owned(),
+        };
+        let stderr_excerpt = read_stderr_excerpt(&self.socket_dir.join("stderr.log"));
+        format!("{status_note}{stderr_excerpt}")
+    }
+
+    #[cfg(test)]
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    #[cfg(test)]
+    fn socket_dir(&self) -> &Path {
+        &self.socket_dir
+    }
+}
+
+impl Drop for ManagedLlamaProcess {
+    fn drop(&mut self) {
+        // Give `cozy-llama` a brief window to exit cleanly on socket EOF and release GPU memory.
+        let mut exited = false;
+        for _ in 0..20 {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    exited = true;
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(_) => break,
+            }
+        }
+        if !exited {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        let _ = fs::remove_dir_all(&self.socket_dir);
+    }
+}
+
+/// Persistent `cozy-llama` IPC client over any bidirectional `Read + Write` stream (defaults to
+/// cross-platform `platform::ipc::LocalStream`).
+pub struct CozyLlamaClient<S: Read + Write = LocalStream> {
+    // Field order matters: `stream` MUST drop before `managed_child` so `cozy-llama` receives a
+    // clean EOF before `ManagedLlamaProcess::drop` waits / kills / reaps it.
+    stream: S,
+    managed_child: Option<ManagedLlamaProcess>,
+    devices: String,
+    construction: String,
+    max_output_bytes: u64,
+    spool_root: Option<PathBuf>,
+    started: bool,
+    loaded: bool,
+    loaded_snapshot: Option<PathBuf>,
+    loaded_store: Option<PathBuf>,
+    loaded_component: Option<String>,
+}
+
+impl CozyLlamaClient<LocalStream> {
+    /// Dial a running `cozy-llama` IPC listener (Unix domain socket on Linux/macOS, Windows Named
+    /// Pipe on Windows) — or lazily spawn a managed companion `cozy-llama` child process when
+    /// `config.endpoint` is `None` and `config.auto_spawn` is enabled — and perform the
+    /// `Hello -> Start -> [Load]` handshake.
+    pub fn connect(config: &LlmClientConfig) -> Result<Self> {
+        let (stream, managed_child) = if let Some(endpoint) = config.endpoint.as_deref() {
+            let stream = connect_local_stream(endpoint).map_err(|e| {
+                Error::Config(format!(
+                    "failed to connect to cozy-llama IPC endpoint {}: {e}",
+                    endpoint.display()
+                ))
+            })?;
+            (stream, None)
+        } else if config.auto_spawn {
+            let (stream, managed) = spawn_companion_llama(config)?;
+            (stream, Some(managed))
+        } else {
+            return Err(Error::Config(format!(
+                "cozy-llama IPC endpoint is not configured (set `{ENV_COZY_LLAMA_SOCKET}`, `--llm-socket`, or `precomputed_safetensors`; silent fallback to random embeddings is refused)"
+            )));
+        };
+        let mut client = Self::from_stream_with_devices(
+            stream,
+            config.devices.clone(),
+            config.construction.clone(),
+            config.max_output_bytes,
+            config.spool_root.clone(),
+        );
+        client.managed_child = managed_child;
+        client.handshake(
+            config.model_snapshot.as_deref(),
+            config.model_store.as_deref(),
+            config.model_component.as_deref(),
+        )?;
+        Ok(client)
+    }
+
+    /// Execute one hidden-state query reusing an existing persistent `CozyLlamaClient` connection
+    /// in `cache` (avoiding closing the socket after every request, which would terminate a
+    /// single-session `cozy-llama --listen` worker on EOF). Reconnects once cleanly if the cached
+    /// stream hits EOF/broken pipe.
+    pub fn extract_reusing(
+        cache: &mut Option<Self>,
+        config: &LlmClientConfig,
+        query: &LlmHiddenStateQuery,
+    ) -> Result<ExtractedHiddenStates> {
+        // When `devices` changes on a live cached connection, drop the old socket first so
+        // `Command::Start` is re-sent cleanly with the new CUDA device specification.
+        let device_changed = cache
+            .as_ref()
+            .is_some_and(|c| !config.devices.is_empty() && c.devices != config.devices);
+        if device_changed {
+            *cache = None;
+        }
+
+        let was_cached = cache.is_some();
+        if let Some(client) = cache.as_mut() {
+            let norm_comp = config.model_component.as_deref().filter(|c| !c.is_empty());
+            let binding_changed = config.model_snapshot.is_some()
+                && (client.loaded_snapshot != config.model_snapshot
+                    || client.loaded_store != config.model_store
+                    || client.loaded_component.as_deref() != norm_comp);
+            let needs_load = client.construction != config.construction
+                || (!client.loaded && config.model_snapshot.is_some())
+                || binding_changed;
+            if needs_load {
+                client.construction = config.construction.clone();
+                client.loaded = false;
+                match client.handshake_inner(
+                    config.model_snapshot.as_deref(),
+                    config.model_store.as_deref(),
+                    config.model_component.as_deref(),
+                ) {
+                    Ok(()) => {}
+                    Err(Error::Io(_)) => {
+                        // Drop the dead socket BEFORE redialing so single-session listeners can
+                        // unblock and a failed reconnect never leaves a dead client in `cache`.
+                        *cache = None;
+                        *cache = Some(Self::connect(config)?);
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+        } else {
+            *cache = Some(Self::connect(config)?);
+        }
+        if was_cached {
+            let first_try = cache
+                .as_mut()
+                .expect("client initialized above")
+                .extract_hidden_states_inner(query);
+            match first_try {
+                Ok(hs) => Ok(hs),
+                Err(Error::Io(_)) => {
+                    // Cached connection closed/broken: reconnect once and retry cleanly.
+                    *cache = None;
+                    let mut fresh = Self::connect(config)?;
+                    let hs = fresh.extract_hidden_states(query)?;
+                    *cache = Some(fresh);
+                    Ok(hs)
+                }
+                Err(other) => Err(other),
+            }
+        } else {
+            let res = cache
+                .as_mut()
+                .expect("client initialized above")
+                .extract_hidden_states(query);
+            if res.is_err() {
+                *cache = None;
+            }
+            res
+        }
+    }
+}
+
+impl<S: Read + Write> CozyLlamaClient<S> {
+    /// Wrap an already-connected byte stream (e.g. `LocalStream` or `platform::ipc::pair()`).
+    pub fn from_stream(
+        stream: S,
+        construction: impl Into<String>,
+        max_output_bytes: u64,
+        spool_root: Option<PathBuf>,
+    ) -> Self {
+        Self::from_stream_with_devices(
+            stream,
+            String::new(),
+            construction,
+            max_output_bytes,
+            spool_root,
+        )
+    }
+
+    /// Wrap an already-connected byte stream with explicit `Start.devices`/`Load.devices`.
+    pub fn from_stream_with_devices(
+        stream: S,
+        devices: impl Into<String>,
+        construction: impl Into<String>,
+        max_output_bytes: u64,
+        spool_root: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            stream,
+            managed_child: None,
+            devices: devices.into(),
+            construction: construction.into(),
+            max_output_bytes,
+            spool_root,
+            started: false,
+            loaded: false,
+            loaded_snapshot: None,
+            loaded_store: None,
+            loaded_component: None,
+        }
+    }
+
+    fn enrich_io_error(&mut self, context: &str, err: Error) -> Error {
+        match err {
+            Error::Io(io_err) => {
+                let diag = self
+                    .managed_child
+                    .as_mut()
+                    .map(ManagedLlamaProcess::crash_diagnostics)
+                    .unwrap_or_default();
+                Error::Config(format!(
+                    "cozy-llama IPC error during {context}: {io_err}{diag}"
+                ))
+            }
+            other => other,
+        }
+    }
+
+    /// Perform the `executor-api` `Hello -> Start` (and optional `Load`) handshake.
+    pub fn handshake(
+        &mut self,
+        model_snapshot: Option<&Path>,
+        model_store: Option<&Path>,
+        model_component: Option<&str>,
+    ) -> Result<()> {
+        self.handshake_inner(model_snapshot, model_store, model_component)
+            .map_err(|e| self.enrich_io_error("handshake", e))
+    }
+
+    fn handshake_inner(
+        &mut self,
+        model_snapshot: Option<&Path>,
+        model_store: Option<&Path>,
+        model_component: Option<&str>,
+    ) -> Result<()> {
+        if !self.started {
+            let hello = self.send_and_recv(&Command::Hello)?;
+            if !hello.ok {
+                return Err(Error::Config(format!(
+                    "cozy-llama Hello refused ({}): {}",
+                    hello.code, hello.detail
+                )));
+            }
+
+            let start = self.send_and_recv(&Command::Start(Start {
+                devices: self.devices.clone(),
+                application: "cozy-llm".into(),
+                package_interface: PathBuf::new(),
+                sequence_parallel_degree: 1,
+                import_only: false,
+                call_interfaces: vec![],
+                constructions: vec![],
+                memo: None,
+                gpu_memory_limit: None,
+                shared: false,
+                display_limit: vec![],
+                display_pace: None,
+                dev: false,
+            }))?;
+            if !start.ok {
+                return Err(Error::Config(format!(
+                    "cozy-llama Start refused ({}): {}",
+                    start.code, start.detail
+                )));
+            }
+            self.started = true;
+        }
+
+        if !self.loaded
+            && let Some(snapshot) = model_snapshot
+        {
+            let components = model_component
+                .filter(|c| !c.is_empty())
+                .map(|c| vec![c.to_owned()])
+                .unwrap_or_default();
+            let load = self.send_and_recv(&Command::Load(Box::new(Load {
+                construction: self.construction.clone(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: self.devices.clone(),
+                sequence_parallel_degree: 1,
+                models: vec![Binding {
+                    model_class: "CozyLlama".into(),
+                    snapshot: snapshot.to_string_lossy().into_owned(),
+                    store: model_store
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    components,
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+            })))?;
+            if !load.ok {
+                return Err(Error::Config(format!(
+                    "cozy-llama Load refused ({}): {}",
+                    load.code, load.detail
+                )));
+            }
+            self.loaded = true;
+            self.loaded_snapshot = Some(snapshot.to_path_buf());
+            self.loaded_store = model_store.map(Path::to_path_buf);
+            self.loaded_component = model_component
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned);
+        }
+        Ok(())
+    }
+
+    /// Execute one `encode_hidden_states` round-trip (`PrepareRequest` -> `Invoke`) and decode
+    /// the resulting safetensors artifact + canonical metadata from the spool directory.
+    pub fn extract_hidden_states(
+        &mut self,
+        query: &LlmHiddenStateQuery,
+    ) -> Result<ExtractedHiddenStates> {
+        self.extract_hidden_states_inner(query)
+            .map_err(|e| self.enrich_io_error("extract_hidden_states", e))
+    }
+
+    fn extract_hidden_states_inner(
+        &mut self,
+        query: &LlmHiddenStateQuery,
+    ) -> Result<ExtractedHiddenStates> {
+        if !self.started {
+            self.handshake_inner(None, None, None)?;
+        }
+
+        let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let request_id = format!("h3-llm-{}-{seq}", std::process::id());
+
+        let prep = self.send_and_recv(&Command::PrepareRequest(PrepareRequest {
+            request_id: request_id.clone(),
+            construction: self.construction.clone(),
+            entrypoint: "encode_hidden_states".into(),
+            payload: Json(query.to_prepare_payload()),
+            attention_kernel: String::new(),
+            bits: 0,
+            input_metadata: BTreeMap::new(),
+        }))?;
+        if !prep.ok {
+            return Err(Error::Config(format!(
+                "cozy-llama PrepareRequest refused ({}): {}",
+                prep.code, prep.detail
+            )));
+        }
+
+        let spool_dir = create_temp_spool_dir(self.spool_root.as_deref(), &request_id)?;
+        let spool_path = spool_dir.path().to_path_buf();
+
+        let invoke_reply = self.send_and_recv(&Command::Invoke(Box::new(Invoke {
+            tensorfs: None,
+            max_output_bytes: self.max_output_bytes,
+            request_id: request_id.clone(),
+            construction: self.construction.clone(),
+            entrypoint: "encode_hidden_states".into(),
+            spool: spool_path.clone(),
+            deadline_s: None,
+            attention_kernel: String::new(),
+            attention_capture: String::new(),
+            bits: 0,
+            inputs: BTreeMap::new(),
+            trees: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            unbound: BTreeMap::new(),
+            weights: BTreeMap::new(),
+            destination: String::new(),
+            actor: String::new(),
+            operation: String::new(),
+            family: String::new(),
+            display_limit: vec![],
+            scratch: None,
+            store: None,
+        })))?;
+
+        if !invoke_reply.ok {
+            let msg = invoke_reply
+                .outcome
+                .as_ref()
+                .map(|o| format!("{}: {}", o.code, o.message))
+                .unwrap_or_else(|| format!("{}: {}", invoke_reply.code, invoke_reply.detail));
+            return Err(Error::Config(format!(
+                "cozy-llama Invoke failed for {request_id}: {msg}"
+            )));
+        }
+        if let Some(ref outcome) = invoke_reply.outcome
+            && outcome.terminal != "succeeded"
+        {
+            return Err(Error::Config(format!(
+                "cozy-llama Invoke terminated with {:?} ({}): {}",
+                outcome.terminal, outcome.code, outcome.message
+            )));
+        }
+
+        const MAX_CANONICAL_RESULT_BYTES: u64 = 16 * 1024 * 1024;
+        let canon_bytes =
+            read_file_no_symlink_bounded(&spool_path.join(RESULT_DOCUMENT), MAX_CANONICAL_RESULT_BYTES)
+                .map_err(|e| {
+                    Error::Config(format!(
+                        "cozy-llama did not write valid {RESULT_DOCUMENT} in spool {}: {e}",
+                        spool_path.display()
+                    ))
+                })?;
+        let canon: Value = serde_json::from_slice(&canon_bytes).map_err(|e| {
+            Error::Config(format!(
+                "invalid cozy-llama {RESULT_DOCUMENT} JSON: {e}"
+            ))
+        })?;
+
+        let artifact_filename = canon
+            .get("artifact")
+            .and_then(|a| a.get("filename"))
+            .and_then(Value::as_str)
+            .unwrap_or("tensor-hidden_states.safetensors");
+        // Guard against empty names or path traversal in artifact filename from an untrusted peer.
+        if artifact_filename.is_empty()
+            || artifact_filename.contains(['/', '\\', '\0'])
+            || artifact_filename == "."
+            || artifact_filename == ".."
+        {
+            return Err(Error::Config(format!(
+                "cozy-llama returned invalid artifact filename {artifact_filename:?}"
+            )));
+        }
+
+        let tensor_path = spool_path.join(artifact_filename);
+        let max_tensor_bytes = if self.max_output_bytes > 0 {
+            self.max_output_bytes
+        } else {
+            DEFAULT_LLM_MAX_OUTPUT_BYTES
+        };
+        let raw_safetensors = read_file_no_symlink_bounded(&tensor_path, max_tensor_bytes)
+            .map_err(|e| {
+                Error::Config(format!(
+                    "failed to read cozy-llama hidden-state safetensors {}: {e}",
+                    tensor_path.display()
+                ))
+            })?;
+
+        let mut parsed =
+            parse_hidden_states_safetensors(&raw_safetensors, query.expected_hidden_dim)?;
+
+        // Merge canonical JSON metadata if absent from safetensors header.
+        if parsed.captured_layers.is_empty()
+            && let Some(arr) = canon.get("captured_layers").and_then(Value::as_array)
+        {
+            parsed.captured_layers = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        if parsed.attention_mask.is_none()
+            && let Some(arr) = canon.get("attention_mask").and_then(Value::as_array)
+        {
+            let mask: Vec<u8> = arr
+                .iter()
+                .filter_map(Value::as_u64)
+                .map(|n| u8::from(n != 0))
+                .collect();
+            if mask.len() == parsed.seq_len {
+                parsed.attention_mask = Some(mask);
+            }
+        }
+        if parsed.image_pad_mask.is_none()
+            && let Some(arr) = canon.get("image_pad_mask").and_then(Value::as_array)
+        {
+            let mask: Vec<bool> = arr.iter().filter_map(Value::as_bool).collect();
+            if mask.len() == parsed.seq_len {
+                parsed.image_pad_mask = Some(mask);
+            }
+        }
+
+        Ok(parsed)
+    }
+
+    /// Extract MiniMax-H3 Qwen3-VL `l_out-49` multimodal hidden states + `token_tags`.
+    pub fn extract_minimax_h3_qwen3_vl(
+        &mut self,
+        prompt: &str,
+        mode: Qwen3VlMode,
+        references: Vec<LlmRefMedia>,
+        expected_hidden_dim: Option<usize>,
+    ) -> Result<ExtractedHiddenStates> {
+        let query =
+            LlmHiddenStateQuery::minimax_h3_qwen3_vl(prompt, mode, references, expected_hidden_dim);
+        self.extract_hidden_states(&query)
+    }
+
+    /// Extract FLUX.2 (`[dev]` or `[klein]`) text embeddings padded/truncated to `[512, D]` BF16.
+    pub fn extract_flux2_text_embeds(
+        &mut self,
+        prompt: &str,
+        profile: Flux2EncoderProfile,
+    ) -> Result<ExtractedHiddenStates> {
+        let query = LlmHiddenStateQuery::flux2(prompt, profile);
+        let raw = self.extract_hidden_states(&query)?;
+        raw.fit_seq_len(profile.target_seq_len())
+    }
+
+    fn send_and_recv(&mut self, cmd: &Command) -> Result<Frame> {
+        write_frame(&mut self.stream, cmd)?;
+        loop {
+            let Some(raw) = read_frame(&mut self.stream)? else {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "cozy-llama IPC stream closed before reply frame",
+                )));
+            };
+            let frame: Frame = serde_json::from_slice(&raw)
+                .map_err(|e| Error::Config(format!("failed to decode cozy-llama Frame: {e}")))?;
+            // Skip any intermediate progress frames until the terminal reply frame arrives.
+            if frame.event.is_some() && frame.reply.is_empty() {
+                continue;
+            }
+            return Ok(frame);
+        }
+    }
+}
+
+/// Resolve MiniMax-H3 Qwen3-VL `l_out-49` hidden states using the configured source:
+/// 1. Explicit `precomputed_override` or `config.precomputed_safetensors` `.safetensors` file.
+/// 2. Live `cozy-llama` IPC endpoint (`config.endpoint` / `COZY_LLAMA_SOCKET`), optionally reusing
+///    a persistent [`CozyLlamaClient`] in `client_cache`.
+/// 3. Refuses silently falling back to fake random embeddings unless `config.allow_synthetic_fallback`
+///    is explicitly enabled!
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_minimax_h3_hidden_states_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    mode: Qwen3VlMode,
+    references: Vec<LlmRefMedia>,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::minimax_h3_qwen3_vl(
+            prompt,
+            mode,
+            references,
+            Some(expected_hidden_dim),
+        );
+        return match client_cache {
+            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
+    }
+    if eff.allow_synthetic_fallback {
+        return Ok(synthetic_hidden_states(prompt, 16, expected_hidden_dim, &["l_out-49"]));
+    }
+    Err(Error::Config(format!(
+        "MiniMax-H3 Qwen3-VL hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
+}
+
+/// Convenience wrapper for [`resolve_minimax_h3_hidden_states_cached`] without a persistent cache.
+pub fn resolve_minimax_h3_hidden_states(
+    config: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    mode: Qwen3VlMode,
+    references: Vec<LlmRefMedia>,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    resolve_minimax_h3_hidden_states_cached(
+        config,
+        None,
+        precomputed_override,
+        prompt,
+        mode,
+        references,
+        expected_hidden_dim,
+    )
+}
+
+/// Resolve FLUX.2 text embeddings (`[512, 15360|12288|7680]` BF16) using the configured source:
+/// 1. Explicit `precomputed_override` or `config.precomputed_safetensors`.
+/// 2. Live `cozy-llama` IPC endpoint (`config.endpoint` / `COZY_LLAMA_SOCKET`), optionally reusing
+///    a persistent [`CozyLlamaClient`] in `client_cache`.
+/// 3. Refuses silently falling back to fake random embeddings unless `config.allow_synthetic_fallback`
+///    is explicitly enabled!
+pub fn resolve_flux2_text_embeds_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    profile: Flux2EncoderProfile,
+) -> Result<ExtractedHiddenStates> {
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        let raw = load_precomputed_hidden_states(path, Some(profile.hidden_dim()))?;
+        return raw.fit_seq_len(profile.target_seq_len());
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::flux2(prompt, profile);
+        let raw = match client_cache {
+            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query)?,
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)?
+            }
+        };
+        return raw.fit_seq_len(profile.target_seq_len());
+    }
+    if eff.allow_synthetic_fallback {
+        let layers: Vec<String> = profile
+            .target_layers()
+            .iter()
+            .map(|l| format!("l_out-{l}"))
+            .collect();
+        let layer_refs: Vec<&str> = layers.iter().map(String::as_str).collect();
+        return Ok(synthetic_hidden_states(
+            prompt,
+            profile.target_seq_len(),
+            profile.hidden_dim(),
+            &layer_refs,
+        ));
+    }
+    Err(Error::Config(format!(
+        "FLUX.2 ({profile:?}) text embeddings require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
+}
+
+/// Convenience wrapper for [`resolve_flux2_text_embeds_cached`] without a persistent cache.
+pub fn resolve_flux2_text_embeds(
+    config: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    profile: Flux2EncoderProfile,
+) -> Result<ExtractedHiddenStates> {
+    resolve_flux2_text_embeds_cached(config, None, precomputed_override, prompt, profile)
+}
+
+/// Resolve Qwen-Image 2.1 Qwen3-VL hidden states (`[S, context_in_dim]` BF16) via:
+/// 1. Explicit `precomputed_override` or `config.precomputed_safetensors`.
+/// 2. Live `cozy-llama` IPC endpoint (`config.endpoint` / `COZY_LLAMA_SOCKET`), optionally reusing
+///    a persistent [`CozyLlamaClient`] in `client_cache`.
+/// 3. Refuses silent fallback to synthetic embeddings unless `config.allow_synthetic_fallback` is set.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_qwen_image_2_hidden_states_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    references: Vec<LlmRefMedia>,
+    drop_idx: usize,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::qwen_image_2(
+            prompt,
+            references,
+            drop_idx,
+            Some(expected_hidden_dim),
+        );
+        return match client_cache {
+            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
+    }
+    if eff.allow_synthetic_fallback {
+        return Ok(synthetic_hidden_states(
+            prompt,
+            16,
+            expected_hidden_dim,
+            &["result_norm"],
+        ));
+    }
+    Err(Error::Config(format!(
+        "Qwen-Image 2.1 Qwen3-VL hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
+}
+
+/// Convenience wrapper for [`resolve_qwen_image_2_hidden_states_cached`] without a persistent cache.
+pub fn resolve_qwen_image_2_hidden_states(
+    config: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    references: Vec<LlmRefMedia>,
+    drop_idx: usize,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    resolve_qwen_image_2_hidden_states_cached(
+        config,
+        None,
+        precomputed_override,
+        prompt,
+        references,
+        drop_idx,
+        expected_hidden_dim,
+    )
+}
+
+/// Resolve LTX-2.5 Gemma-3/4 all-layer packed hidden states (`[S, 49 * caption_dim]` BF16) via:
+/// 1. Explicit `precomputed_override` or `config.precomputed_safetensors`.
+/// 2. Live `cozy-llama` IPC endpoint (`config.endpoint` / `COZY_LLAMA_SOCKET`), optionally reusing
+///    a persistent [`CozyLlamaClient`] in `client_cache`.
+/// 3. Refuses silent fallback to synthetic embeddings unless `config.allow_synthetic_fallback` is set.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_ltx25_gemma_hidden_states_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    num_transformer_layers: usize,
+    max_length: usize,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::ltx25_gemma(
+            prompt,
+            num_transformer_layers,
+            max_length,
+            Some(expected_hidden_dim),
+        );
+        return match client_cache {
+            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
+    }
+    if eff.allow_synthetic_fallback {
+        return Ok(synthetic_hidden_states(
+            prompt,
+            16,
+            expected_hidden_dim,
+            &["gemma4_ltx2_normalized"],
+        ));
+    }
+    Err(Error::Config(format!(
+        "LTX-2.5 Gemma hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
+}
+
+/// Convenience wrapper for [`resolve_ltx25_gemma_hidden_states_cached`] without a persistent cache.
+pub fn resolve_ltx25_gemma_hidden_states(
+    config: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    num_transformer_layers: usize,
+    max_length: usize,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    resolve_ltx25_gemma_hidden_states_cached(
+        config,
+        None,
+        precomputed_override,
+        prompt,
+        num_transformer_layers,
+        max_length,
+        expected_hidden_dim,
+    )
+}
+
+/// Resolve MiniMax-H3-Image Qwen3-VL layer-50 (`l_out-49`) hidden states via `cozy-llama` or
+/// precomputed `.safetensors` override (refusing silent fallback!).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_minimax_h3_image_hidden_states_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    references: Vec<LlmRefMedia>,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::minimax_h3_image_qwen3_vl(
+            prompt,
+            references,
+            Some(expected_hidden_dim),
+        );
+        return match client_cache {
+            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
+    }
+    if eff.allow_synthetic_fallback {
+        return Ok(synthetic_hidden_states(
+            prompt,
+            16,
+            expected_hidden_dim,
+            &["l_out-49"],
+        ));
+    }
+    Err(Error::Config(format!(
+        "MiniMax-H3-Image Qwen3-VL hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
+}
+
+/// Convenience wrapper for [`resolve_minimax_h3_image_hidden_states_cached`] without a persistent cache.
+pub fn resolve_minimax_h3_image_hidden_states(
+    config: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    references: Vec<LlmRefMedia>,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    resolve_minimax_h3_image_hidden_states_cached(
+        config,
+        None,
+        precomputed_override,
+        prompt,
+        references,
+        expected_hidden_dim,
+    )
+}
+
+/// Resolve `p-h3-image` Qwen3-VL-4B concatenated layers `[12, 18, 24, 30, 35]` hidden states via
+/// `cozy-llama` or precomputed `.safetensors` override (refusing silent fallback!).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_p_h3_image_hidden_states_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    references: Vec<LlmRefMedia>,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    if references.len() > minimax_h3::PH3_IMAGE_MAX_PICTURES {
+        return Err(Error::Config(format!(
+            "p-h3-image accepts at most {} multimodal references (got {})",
+            minimax_h3::PH3_IMAGE_MAX_PICTURES,
+            references.len()
+        )));
+    }
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::p_h3_image_qwen3_vl(
+            prompt,
+            references,
+            Some(expected_hidden_dim),
+        );
+        return match client_cache {
+            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
+    }
+    if eff.allow_synthetic_fallback {
+        return Ok(synthetic_hidden_states(
+            prompt,
+            16,
+            expected_hidden_dim,
+            &["l_out-12", "l_out-18", "l_out-24", "l_out-30", "result_norm"],
+        ));
+    }
+    Err(Error::Config(format!(
+        "p-h3-image Qwen3-VL-4B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
+}
+
+/// Convenience wrapper for [`resolve_p_h3_image_hidden_states_cached`] without a persistent cache.
+pub fn resolve_p_h3_image_hidden_states(
+    config: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    references: Vec<LlmRefMedia>,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    resolve_p_h3_image_hidden_states_cached(
+        config,
+        None,
+        precomputed_override,
+        prompt,
+        references,
+        expected_hidden_dim,
+    )
+}
+
+/// Resolve `flux-3-klein` Qwen3-VL-4B concatenated layers `[4, 8, 12, 16, 20, 24, 28, 32]` hidden
+/// states via `cozy-llama` or precomputed `.safetensors` override (refusing silent fallback!).
+pub fn resolve_flux3_klein_hidden_states_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::flux3_klein_qwen3_vl(prompt, Some(expected_hidden_dim));
+        return match client_cache {
+            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
+    }
+    if eff.allow_synthetic_fallback {
+        return Ok(synthetic_hidden_states(
+            prompt,
+            flux_3_klein::FLUX3_PAD_MULTIPLE,
+            expected_hidden_dim,
+            &["hf-4", "hf-8", "hf-12", "hf-16", "hf-20", "hf-24", "hf-28", "hf-32"],
+        ));
+    }
+    Err(Error::Config(format!(
+        "FLUX.3 Klein Qwen3-VL-4B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
+}
+
+/// Convenience wrapper for [`resolve_flux3_klein_hidden_states_cached`] without a persistent cache.
+pub fn resolve_flux3_klein_hidden_states(
+    config: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    resolve_flux3_klein_hidden_states_cached(
+        config,
+        None,
+        precomputed_override,
+        prompt,
+        expected_hidden_dim,
+    )
+}
+
+/// Resolve `krea-2` Qwen3-VL-4B 12-layer tapped hidden states via `cozy-llama` or precomputed
+/// `.safetensors` override (refusing silent fallback!).
+pub fn resolve_krea2_hidden_states_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::krea2_qwen3_vl(prompt, Some(expected_hidden_dim));
+        return match client_cache {
+            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
+    }
+    if eff.allow_synthetic_fallback {
+        return Ok(synthetic_hidden_states(
+            prompt,
+            16,
+            expected_hidden_dim,
+            &[
+                "l_out-1", "l_out-4", "l_out-7", "l_out-10", "l_out-13", "l_out-16",
+                "l_out-19", "l_out-22", "l_out-25", "l_out-28", "l_out-31", "l_out-34",
+            ],
+        ));
+    }
+    Err(Error::Config(format!(
+        "Krea 2 Qwen3-VL-4B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
+}
+
+/// Convenience wrapper for [`resolve_krea2_hidden_states_cached`] without a persistent cache.
+pub fn resolve_krea2_hidden_states(
+    config: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    resolve_krea2_hidden_states_cached(
+        config,
+        None,
+        precomputed_override,
+        prompt,
+        expected_hidden_dim,
+    )
+}
+
+/// Resolve `moss-image` Qwen3.5-9B `FinalNorm` hidden states via `cozy-llama` or precomputed
+/// `.safetensors` override (refusing silent fallback!).
+pub fn resolve_moss_image_hidden_states_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        return load_precomputed_hidden_states(path, Some(expected_hidden_dim));
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::moss_image_qwen35(prompt, Some(expected_hidden_dim));
+        return match client_cache {
+            Some(slot) => CozyLlamaClient::extract_reusing(slot, &eff, &query),
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states(&query)
+            }
+        };
+    }
+    if eff.allow_synthetic_fallback {
+        return Ok(synthetic_hidden_states(
+            prompt,
+            16,
+            expected_hidden_dim,
+            &["result_norm"],
+        ));
+    }
+    Err(Error::Config(format!(
+        "MOSS-Image Qwen3.5-9B hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
+}
+
+/// Convenience wrapper for [`resolve_moss_image_hidden_states_cached`] without a persistent cache.
+pub fn resolve_moss_image_hidden_states(
+    config: &LlmClientConfig,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    expected_hidden_dim: usize,
+) -> Result<ExtractedHiddenStates> {
+    resolve_moss_image_hidden_states_cached(
+        config,
+        None,
+        precomputed_override,
+        prompt,
+        expected_hidden_dim,
+    )
+}
+
+/// Load a precomputed hidden-states `.safetensors` file from disk.
+pub fn load_precomputed_hidden_states(
+    path: &Path,
+    expected_hidden_dim: Option<usize>,
+) -> Result<ExtractedHiddenStates> {
+    let bytes = fs::read(path).map_err(|e| {
+        Error::Config(format!(
+            "failed to read precomputed hidden states {}: {e}",
+            path.display()
+        ))
+    })?;
+    parse_hidden_states_safetensors(&bytes, expected_hidden_dim)
+}
+
+/// Parse a `cozy-llama` hidden-state safetensors payload (`hidden_states`, optional `token_tags`,
+/// `attention_mask`, `image_pad_mask`, and `__metadata__`).
+///
+/// Accepts both `BF16` and `F32` `hidden_states` tensors of shape `[S, D]` or `[1, S, D]` and
+/// normalizes them to tightly-packed little-endian BF16 bytes `[S, D]`.
+pub fn parse_hidden_states_safetensors(
+    bytes: &[u8],
+    expected_hidden_dim: Option<usize>,
+) -> Result<ExtractedHiddenStates> {
+    if bytes.len() < 8 {
+        return Err(Error::Config(
+            "hidden-states safetensors file is truncated (< 8 bytes)".into(),
+        ));
+    }
+    let header_len = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")) as usize;
+    let data_start = 8usize
+        .checked_add(header_len)
+        .ok_or_else(|| Error::Config("safetensors header length overflow".into()))?;
+    if header_len == 0 || data_start > bytes.len() {
+        return Err(Error::Config(format!(
+            "invalid safetensors header length {header_len} for {} total bytes",
+            bytes.len()
+        )));
+    }
+
+    let header: Value = serde_json::from_slice(&bytes[8..data_start])
+        .map_err(|e| Error::Config(format!("invalid safetensors JSON header: {e}")))?;
+    let header_obj = header
+        .as_object()
+        .ok_or_else(|| Error::Config("safetensors header must be a JSON object".into()))?;
+    let data = &bytes[data_start..];
+
+    let captured_layers = header_obj
+        .get("__metadata__")
+        .and_then(|m| m.get("captured_layers"))
+        .and_then(Value::as_str)
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let (hs_dtype, hs_shape, hs_slice) = read_safetensors_entry(header_obj, data, "hidden_states")?;
+    let (seq_len, hidden_dim) = match hs_shape.as_slice() {
+        [s, d] => (*s, *d),
+        [1, s, d] => (*s, *d),
+        other => {
+            return Err(Error::Config(format!(
+                "hidden_states tensor shape must be [S, D] or [1, S, D], got {other:?}"
+            )));
+        }
+    };
+    if seq_len == 0 || hidden_dim == 0 {
+        return Err(Error::Config(format!(
+            "hidden_states tensor must be non-empty, got [{seq_len}, {hidden_dim}]"
+        )));
+    }
+    if let Some(exp_d) = expected_hidden_dim
+        && hidden_dim != exp_d
+    {
+        return Err(Error::Config(format!(
+            "hidden_states hidden_dim ({hidden_dim}) != expected ({exp_d})"
+        )));
+    }
+
+    let elems = seq_len
+        .checked_mul(hidden_dim)
+        .ok_or_else(|| Error::Config("hidden_states element count overflow".into()))?;
+    let hidden_states_bf16 = match hs_dtype.as_str() {
+        "BF16" => {
+            let expected = elems * 2;
+            if hs_slice.len() != expected {
+                return Err(Error::Config(format!(
+                    "BF16 hidden_states byte length {} != expected {expected}",
+                    hs_slice.len()
+                )));
+            }
+            hs_slice.to_vec()
+        }
+        "F32" => {
+            let expected = elems * 4;
+            if hs_slice.len() != expected {
+                return Err(Error::Config(format!(
+                    "F32 hidden_states byte length {} != expected {expected}",
+                    hs_slice.len()
+                )));
+            }
+            let mut bf16 = Vec::with_capacity(elems * 2);
+            for &chunk in hs_slice.as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(chunk);
+                bf16.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            }
+            bf16
+        }
+        other => {
+            return Err(Error::Config(format!(
+                "unsupported hidden_states safetensors dtype {other:?} (expected BF16 or F32)"
+            )));
+        }
+    };
+
+    let token_tags = if header_obj.contains_key("token_tags") {
+        let (dtype, shape, slice) = read_safetensors_entry(header_obj, data, "token_tags")?;
+        if dtype != "U8" || shape != [seq_len] || slice.len() != seq_len {
+            return Err(Error::Config(format!(
+                "token_tags must be U8[{seq_len}], got {dtype}{shape:?} ({} B)",
+                slice.len()
+            )));
+        }
+        slice.to_vec()
+    } else {
+        vec![1u8; seq_len]
+    };
+
+    let attention_mask = if header_obj.contains_key("attention_mask") {
+        let (dtype, shape, slice) = read_safetensors_entry(header_obj, data, "attention_mask")?;
+        if dtype != "U8" || shape != [seq_len] || slice.len() != seq_len {
+            return Err(Error::Config(format!(
+                "attention_mask must be U8[{seq_len}], got {dtype}{shape:?}"
+            )));
+        }
+        Some(slice.to_vec())
+    } else {
+        None
+    };
+
+    let image_pad_mask = if header_obj.contains_key("image_pad_mask") {
+        let (dtype, shape, slice) = read_safetensors_entry(header_obj, data, "image_pad_mask")?;
+        if dtype != "U8" || shape != [seq_len] || slice.len() != seq_len {
+            return Err(Error::Config(format!(
+                "image_pad_mask must be U8[{seq_len}], got {dtype}{shape:?}"
+            )));
+        }
+        Some(slice.iter().map(|&b| b != 0).collect())
+    } else {
+        None
+    };
+
+    Ok(ExtractedHiddenStates {
+        hidden_states_bf16,
+        seq_len,
+        hidden_dim,
+        token_tags,
+        attention_mask,
+        image_pad_mask,
+        captured_layers,
+    })
+}
+
+/// Encode [`ExtractedHiddenStates`] into `cozy-llama`'s exact safetensors wire format
+/// (`cozy-llama.hidden_states/1`). Useful for tests and precomputed-embedding caches.
+pub fn encode_hidden_states_safetensors(hs: &ExtractedHiddenStates) -> Result<Vec<u8>> {
+    let expected = hs
+        .seq_len
+        .checked_mul(hs.hidden_dim)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| Error::Config("hidden_states byte length overflow".into()))?;
+    if hs.hidden_states_bf16.len() != expected {
+        return Err(Error::Config(format!(
+            "hidden_states_bf16 len {} != expected {expected}",
+            hs.hidden_states_bf16.len()
+        )));
+    }
+    if hs.token_tags.len() != hs.seq_len {
+        return Err(Error::Config(format!(
+            "token_tags len {} != seq_len {}",
+            hs.token_tags.len(),
+            hs.seq_len
+        )));
+    }
+
+    let mut header = BTreeMap::<String, Value>::new();
+    header.insert(
+        "__metadata__".into(),
+        json!({
+            "format": "cozy-llama.hidden_states/1",
+            "dtype": "bf16",
+            "captured_layers": hs.captured_layers.join(","),
+        }),
+    );
+
+    let mut cursor = 0usize;
+    let hs_end = cursor + hs.hidden_states_bf16.len();
+    header.insert(
+        "hidden_states".into(),
+        json!({
+            "dtype": "BF16",
+            "shape": [hs.seq_len, hs.hidden_dim],
+            "data_offsets": [cursor, hs_end],
+        }),
+    );
+    cursor = hs_end;
+
+    let tags_end = cursor + hs.token_tags.len();
+    header.insert(
+        "token_tags".into(),
+        json!({
+            "dtype": "U8",
+            "shape": [hs.token_tags.len()],
+            "data_offsets": [cursor, tags_end],
+        }),
+    );
+    cursor = tags_end;
+
+    if let Some(ref mask) = hs.attention_mask {
+        let end = cursor + mask.len();
+        header.insert(
+            "attention_mask".into(),
+            json!({
+                "dtype": "U8",
+                "shape": [mask.len()],
+                "data_offsets": [cursor, end],
+            }),
+        );
+        cursor = end;
+    }
+
+    let imask_u8: Option<Vec<u8>> = hs
+        .image_pad_mask
+        .as_ref()
+        .map(|m| m.iter().map(|&b| u8::from(b)).collect());
+    if let Some(ref imask) = imask_u8 {
+        let end = cursor + imask.len();
+        header.insert(
+            "image_pad_mask".into(),
+            json!({
+                "dtype": "U8",
+                "shape": [imask.len()],
+                "data_offsets": [cursor, end],
+            }),
+        );
+        cursor = end;
+    }
+
+    let header_bytes = serde_json::to_vec(&header)?;
+    let mut out = Vec::with_capacity(8 + header_bytes.len() + cursor);
+    out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&hs.hidden_states_bf16);
+    out.extend_from_slice(&hs.token_tags);
+    if let Some(ref mask) = hs.attention_mask {
+        out.extend_from_slice(mask);
+    }
+    if let Some(ref imask) = imask_u8 {
+        out.extend_from_slice(imask);
+    }
+    Ok(out)
+}
+
+fn read_safetensors_entry<'a>(
+    header: &serde_json::Map<String, Value>,
+    data: &'a [u8],
+    name: &str,
+) -> Result<(String, Vec<usize>, &'a [u8])> {
+    let entry = header
+        .get(name)
+        .and_then(Value::as_object)
+        .ok_or_else(|| Error::Config(format!("safetensors missing tensor {name:?}")))?;
+    let dtype = entry
+        .get("dtype")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::Config(format!("safetensors tensor {name:?} missing dtype")))?
+        .to_owned();
+    let shape: Vec<usize> = entry
+        .get("shape")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::Config(format!("safetensors tensor {name:?} missing shape")))?
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| Error::Config(format!("invalid shape dim in {name:?}")))
+        })
+        .collect::<Result<_>>()?;
+    let offsets = entry
+        .get("data_offsets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::Config(format!("safetensors tensor {name:?} missing data_offsets")))?;
+    if offsets.len() != 2 {
+        return Err(Error::Config(format!(
+            "safetensors tensor {name:?} data_offsets must have 2 elements"
+        )));
+    }
+    let start = offsets[0]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| Error::Config(format!("invalid start offset in {name:?}")))?;
+    let end = offsets[1]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| Error::Config(format!("invalid end offset in {name:?}")))?;
+    if start > end || end > data.len() {
+        return Err(Error::Config(format!(
+            "safetensors tensor {name:?} offsets [{start}, {end}) out of bounds ({} B)",
+            data.len()
+        )));
+    }
+    Ok((dtype, shape, &data[start..end]))
+}
+
+/// Deterministic explicit opt-in synthetic hidden states (ONLY called when
+/// `LlmClientConfig::allow_synthetic_fallback == true`).
+pub fn synthetic_hidden_states(
+    prompt: &str,
+    seq_len: usize,
+    hidden_dim: usize,
+    layers: &[&str],
+) -> ExtractedHiddenStates {
+    let mut state = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in prompt.as_bytes() {
+        state ^= u64::from(b);
+        state = state.wrapping_mul(0x0100_0000_01b3);
+    }
+    if state == 0 {
+        state = 0x9e37_79b9_7f4a_7c15;
+    }
+    let total = seq_len * hidden_dim;
+    let mut bytes = Vec::with_capacity(total * 2);
+    for _ in 0..total {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let x = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+        let u = ((x >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+        bytes.extend_from_slice(&f32_to_bf16_bits(u * 0.1).to_le_bytes());
+    }
+    ExtractedHiddenStates {
+        hidden_states_bf16: bytes,
+        seq_len,
+        hidden_dim,
+        token_tags: vec![1u8; seq_len],
+        attention_mask: Some(vec![1u8; seq_len]),
+        image_pad_mask: None,
+        captured_layers: layers.iter().map(|&s| s.to_owned()).collect(),
+    }
+}
+
+/// Standard RFC 4648 base64 encoder (zero extra crate dependencies).
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for c in chunks {
+        let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    match rem {
+        [a] => {
+            let n = u32::from(*a) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Standard RFC 4648 base64 decoder rejecting malformed padding and non-base64 bytes.
+pub fn decode_base64(input: &str) -> std::result::Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if !cleaned.len().is_multiple_of(4) {
+        return Err("base64 length must be a multiple of 4".into());
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let chunks = cleaned.as_chunks::<4>().0;
+    let total_chunks = chunks.len();
+    let mut out = Vec::with_capacity(total_chunks * 3);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let a = val(chunk[0]).ok_or_else(|| "invalid base64 character".to_owned())?;
+        let b = val(chunk[1]).ok_or_else(|| "invalid base64 character".to_owned())?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err("malformed base64 padding".into());
+            }
+        } else {
+            let c = val(chunk[2]).ok_or_else(|| "invalid base64 character".to_owned())?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] == b'=' {
+                if !is_last {
+                    return Err("malformed base64 padding".into());
+                }
+            } else {
+                let d = val(chunk[3]).ok_or_else(|| "invalid base64 character".to_owned())?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn connect_local_stream(endpoint: &Path) -> io::Result<LocalStream> {
+    #[cfg(unix)]
+    {
+        LocalStream::connect(endpoint)
+    }
+    #[cfg(windows)]
+    {
+        LocalStream::connect(endpoint).map_err(io::Error::from)
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn home_directory() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+/// Locate the companion `cozy-llama` (or `cozy-llm` alias) binary using explicit inputs for
+/// deterministic testing.
+///
+/// Search order:
+/// 1. `explicit_bin` (`LlmClientConfig::companion_bin`),
+/// 2. `env_bin` (`COZY_NATIVE_LLM_BIN`),
+/// 3. sibling `cozy-llama` -> sibling `cozy-llm` next to `current_exe()`,
+/// 4. `~/.cozy/bin/cozy-llama` -> `~/.cozy/bin/cozy-llm`.
+pub(crate) fn discover_companion_llama_binary_with(
+    explicit_bin: Option<&Path>,
+    env_bin: Option<&Path>,
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    bin_names: &[&str],
+) -> Result<PathBuf> {
+    if let Some(p) = explicit_bin {
+        if p.as_os_str().is_empty() || !is_executable_file(p) {
+            return Err(Error::Config(format!(
+                "configured companion cozy-llama binary {} does not exist or is not executable; refusing silent fallback to random embeddings",
+                p.display()
+            )));
+        }
+        return Ok(p.to_path_buf());
+    }
+
+    if let Some(p) = env_bin {
+        if p.as_os_str().is_empty() || !is_executable_file(p) {
+            return Err(Error::Config(format!(
+                "{ENV_COZY_NATIVE_LLM_BIN} points to {}, which does not exist or is not executable; refusing silent fallback to random embeddings",
+                p.display()
+            )));
+        }
+        return Ok(p.to_path_buf());
+    }
+
+    let mut searched = Vec::new();
+    if let Some(dir) = exe_dir {
+        for &name in bin_names {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Ok(candidate);
+            }
+            searched.push(candidate);
+        }
+    }
+    if let Some(home) = home_dir {
+        let bin_dir = home.join(".cozy").join("bin");
+        for &name in bin_names {
+            let candidate = bin_dir.join(name);
+            if is_executable_file(&candidate) {
+                return Ok(candidate);
+            }
+            searched.push(candidate);
+        }
+    }
+
+    let searched_list = if searched.is_empty() {
+        "<none>".to_owned()
+    } else {
+        searched
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Err(Error::Config(format!(
+        "failed to locate companion `cozy-llama` binary for auto-spawn (checked `{ENV_COZY_NATIVE_LLM_BIN}` and [{searched_list}]); set `{ENV_COZY_LLAMA_SOCKET}`, `--llm-socket`, or `{ENV_COZY_NATIVE_LLM_BIN}` — refusing silent fallback to random embeddings"
+    )))
+}
+
+fn discover_companion_llama_binary(config: &LlmClientConfig) -> Result<PathBuf> {
+    let env_bin = std::env::var_os(ENV_COZY_NATIVE_LLM_BIN)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let home_dir = home_directory();
+    discover_companion_llama_binary_with(
+        config.companion_bin.as_deref(),
+        env_bin.as_deref(),
+        exe_dir.as_deref(),
+        home_dir.as_deref(),
+        COMPANION_BIN_NAMES,
+    )
+}
+
+/// Allocate an exclusively-owned, user-private (`0o700` on Unix) temporary directory and a short
+/// IPC socket path (`cozy-llama-<pid>-<seq>.sock`, kept `< 90` bytes on Unix for macOS `SUN_LEN`).
+fn create_companion_socket_dir(spool_root: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
+    let pid = std::process::id();
+    let temp_dir = std::env::temp_dir();
+
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Some(root) = spool_root
+        && !root.as_os_str().is_empty()
+    {
+        if let Ok(meta) = fs::symlink_metadata(root)
+            && meta.file_type().is_symlink()
+        {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing symlinked spool_root {}", root.display()),
+            )));
+        }
+        bases.push(root.to_path_buf());
+    }
+    bases.push(temp_dir);
+    #[cfg(unix)]
+    {
+        let slash_tmp = PathBuf::from("/tmp");
+        if !bases.contains(&slash_tmp) {
+            bases.push(slash_tmp);
+        }
+    }
+
+    for _ in 0..32 {
+        let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir_name = format!("cll-{pid}-{seq}");
+        let sock_name = format!("cozy-llama-{pid}-{seq}.sock");
+
+        let selected_base = bases.iter().find(|base| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let candidate = base.join(&dir_name).join(&sock_name);
+                candidate.as_os_str().as_bytes().len() < MAX_UNIX_SOCKET_PATH_BYTES
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = base;
+                true
+            }
+        });
+
+        let Some(base) = selected_base else {
+            return Err(Error::Config(
+                "failed to find a temporary directory producing a Unix socket path < 90 bytes for companion cozy-llama".into(),
+            ));
+        };
+
+        if let Err(err) = fs::create_dir_all(base) {
+            return Err(Error::Io(err));
+        }
+        let socket_dir = base.join(&dir_name);
+        match fs::create_dir(&socket_dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700));
+                }
+                let socket_path = socket_dir.join(&sock_name);
+                return Ok((socket_dir, socket_path));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+
+    Err(Error::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to exclusively allocate temporary companion cozy-llama socket directory after 32 attempts",
+    )))
+}
+
+fn read_stderr_excerpt(stderr_path: &Path) -> String {
+    use std::io::{Seek as _, SeekFrom};
+
+    const MAX_EXCERPT_BYTES: u64 = 4096;
+    let Ok(link_meta) = fs::symlink_metadata(stderr_path) else {
+        return String::new();
+    };
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return String::new();
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0x20000);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0x0100);
+    }
+    let Ok(mut file) = opts.open(stderr_path) else {
+        return String::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    if !meta.is_file() {
+        return String::new();
+    }
+    let truncated = meta.len() > MAX_EXCERPT_BYTES;
+    if truncated
+        && file
+            .seek(SeekFrom::End(-(MAX_EXCERPT_BYTES as i64)))
+            .is_err()
+    {
+        return String::new();
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_EXCERPT_BYTES) as usize);
+    if file.take(MAX_EXCERPT_BYTES).read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else if truncated {
+        format!("; stderr (tail): ...{trimmed}")
+    } else {
+        format!("; stderr: {trimmed}")
+    }
+}
+
+fn spawn_companion_llama(config: &LlmClientConfig) -> Result<(LocalStream, ManagedLlamaProcess)> {
+    let bin = discover_companion_llama_binary(config)?;
+    spawn_companion_llama_with(
+        &bin,
+        config.companion_root.as_deref(),
+        config.spool_root.as_deref(),
+        DEFAULT_AUTO_SPAWN_TIMEOUT,
+    )
+}
+
+fn spawn_companion_llama_with(
+    bin: &Path,
+    root_override: Option<&Path>,
+    spool_root: Option<&Path>,
+    startup_timeout: Duration,
+) -> Result<(LocalStream, ManagedLlamaProcess)> {
+    let (socket_dir, socket_path) = create_companion_socket_dir(spool_root)?;
+    let cleanup_guard = ScopedSpoolDir {
+        path: socket_dir.clone(),
+    };
+
+    let root_dir = root_override
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::var_os("COZY_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| spool_root.map(Path::to_path_buf))
+        .unwrap_or_else(|| socket_dir.clone());
+
+    let stderr_path = socket_dir.join("stderr.log");
+    let stderr_stdio = fs::File::create(&stderr_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
+    tracing::info!(
+        bin = %bin.display(),
+        socket = %socket_path.display(),
+        root = %root_dir.display(),
+        "lazily spawning companion cozy-llama process"
+    );
+
+    let mut cmd = ProcessCommand::new(bin);
+    cmd.arg("--listen")
+        .arg(&socket_path)
+        .arg("--root")
+        .arg(&root_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr_stdio);
+
+    let child = cmd.spawn().map_err(|err| {
+        Error::Config(format!(
+            "failed to spawn companion cozy-llama ({}): {err}",
+            bin.display()
+        ))
+    })?;
+    // Release parent's stderr `File` handle immediately so removing `socket_dir` on Windows
+    // error paths is never blocked by an open handle inside `cmd`.
+    drop(cmd);
+
+    // Transfer ownership of `socket_dir` from `cleanup_guard` into `ManagedLlamaProcess` so any
+    // failure during readiness wait or handshake kills + reaps the child and deletes `socket_dir`.
+    std::mem::forget(cleanup_guard);
+    let mut managed = ManagedLlamaProcess {
+        child,
+        socket_dir,
+        binary: bin.to_path_buf(),
+    };
+
+    let deadline = Instant::now() + startup_timeout;
+    let stream = loop {
+        let last_connect_err = match connect_local_stream(&socket_path) {
+            Ok(stream) => break stream,
+            Err(err) => err,
+        };
+        match managed.child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr_excerpt = read_stderr_excerpt(&stderr_path);
+                drop(managed);
+                return Err(Error::Config(format!(
+                    "companion cozy-llama ({}) exited early with {status} before opening IPC socket {}{}",
+                    bin.display(),
+                    socket_path.display(),
+                    stderr_excerpt,
+                )));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                drop(managed);
+                return Err(Error::Config(format!(
+                    "failed to poll companion cozy-llama ({}): {err}",
+                    bin.display()
+                )));
+            }
+        }
+        if Instant::now() >= deadline {
+            let stderr_excerpt = read_stderr_excerpt(&stderr_path);
+            drop(managed);
+            return Err(Error::Config(format!(
+                "timed out after {}s waiting for companion cozy-llama ({}) to listen on {} (last connect error: {last_connect_err}){}",
+                startup_timeout.as_secs(),
+                bin.display(),
+                socket_path.display(),
+                stderr_excerpt,
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    Ok((stream, managed))
+}
+
+/// Self-cleaning temporary spool directory for one `cozy-llama` `Invoke` exchange.
+struct ScopedSpoolDir {
+    path: PathBuf,
+}
+
+impl ScopedSpoolDir {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScopedSpoolDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Read a regular file atomically refusing symlinks (`O_NOFOLLOW` on Linux/macOS + metadata check)
+/// and enforcing `file_len <= max_bytes` BEFORE allocating any read buffer.
+pub(crate) fn read_file_no_symlink_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to read symlinked spool file {}", path.display()),
+        ));
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // `O_NOFOLLOW` on Linux x86_64 (`0x20000`) atomically refuses symlink targets.
+        opts.custom_flags(0x20000);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // `O_NOFOLLOW` on Linux aarch64 (`0x10000`) atomically refuses symlink targets.
+        opts.custom_flags(0x10000);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // `O_NOFOLLOW` on macOS (`0x0100`) atomically refuses symlink targets.
+        opts.custom_flags(0x0100);
+    }
+
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("spool artifact {} is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "spool artifact {} length ({}) exceeds limit ({max_bytes})",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "spool artifact {} grew past limit ({max_bytes})",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
+fn create_temp_spool_dir(root: Option<&Path>, request_id: &str) -> Result<ScopedSpoolDir> {
+    let base = match root {
+        Some(r) => {
+            if let Ok(meta) = fs::symlink_metadata(r)
+                && meta.file_type().is_symlink()
+            {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing symlinked spool_root {}", r.display()),
+                )));
+            }
+            fs::create_dir_all(r)?;
+            r.to_path_buf()
+        }
+        None => std::env::temp_dir(),
+    };
+
+    let pid = std::process::id();
+    for attempt in 0u64..16 {
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut h = now_nanos ^ (u64::from(pid) << 32) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ attempt;
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        let path = base.join(format!("cozy-runtime-llm-{request_id}-{h:016x}"));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(ScopedSpoolDir { path }),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    Err(Error::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to exclusively allocate temporary cozy-llama spool directory after 16 attempts",
+    )))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use executor_api::{Hello, Outcome, Output, ResultRef};
+    use platform::ipc::LocalListener;
+    use platform::process::{Birth, Exact};
+    use tensorfs::sha256::hex_digest;
+
+    use super::*;
+
+    /// Spawn a mock `cozy-llama` IPC server speaking the exact `crates/llm/src/server.rs`
+    /// `encode_hidden_states` wire protocol over a real cross-platform `LocalListener` socket.
+    pub(crate) fn spawn_mock_cozy_llama_server(
+        listener: LocalListener,
+        hidden_dim: usize,
+        seq_len: usize,
+        token_tags: Vec<u8>,
+        expected_layers: Vec<usize>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let own = Exact::open(&Birth::own().unwrap()).unwrap().unwrap();
+            let Some(mut stream) = listener.accept_unless(&own).unwrap() else {
+                return;
+            };
+            let mut last_payload: Option<Value> = None;
+
+            while let Some(raw) = read_frame(&mut stream).unwrap() {
+                let cmd = Command::decode(&raw).unwrap();
+                let reply = match cmd {
+                    Command::Hello => Frame {
+                        reply: "hello".into(),
+                        ok: true,
+                        hello: Hello {
+                            runtime_version: "cozy-llm/mock".into(),
+                            ..Default::default()
+                        },
+                        ..Frame::default()
+                    },
+                    Command::Start(_) => Frame {
+                        reply: "start".into(),
+                        ok: true,
+                        quiescent: true,
+                        ..Frame::default()
+                    },
+                    Command::Load(_) => Frame {
+                        reply: "load".into(),
+                        ok: true,
+                        quiescent: true,
+                        ..Frame::default()
+                    },
+                    Command::PrepareRequest(prep) => {
+                        assert_eq!(prep.entrypoint, "encode_hidden_states");
+                        assert_eq!(prep.payload.0["mode"], json!("encode_hidden_states"));
+                        let got_layers: Vec<usize> = prep.payload.0["layers"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.as_u64().unwrap() as usize)
+                            .collect();
+                        assert_eq!(got_layers, expected_layers);
+                        last_payload = Some(prep.payload.0);
+                        Frame {
+                            reply: "prepare_request".into(),
+                            ok: true,
+                            request_id: prep.request_id,
+                            ..Frame::default()
+                        }
+                    }
+                    Command::Invoke(inv) => {
+                        let req_payload = last_payload.take().expect("prepare before invoke");
+                        let prompt = req_payload["prompt"].as_str().unwrap_or("");
+                        let mut captured_layers: Vec<String> = expected_layers
+                            .iter()
+                            .map(|l| format!("l_out-{l}"))
+                            .collect();
+                        if req_payload["include_final_norm"].as_bool() == Some(true) {
+                            captured_layers.push("result_norm".to_owned());
+                        }
+                        let mut hs_bytes = Vec::with_capacity(seq_len * hidden_dim * 2);
+                        let seed = prompt.bytes().fold(1u64, |a, b| a.wrapping_mul(31).wrapping_add(u64::from(b)));
+                        for i in 0..(seq_len * hidden_dim) {
+                            let v = (((seed.wrapping_add(i as u64) % 97) as f32) - 48.0) * 0.01;
+                            hs_bytes.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                        }
+                        let hs = ExtractedHiddenStates {
+                            hidden_states_bf16: hs_bytes,
+                            seq_len,
+                            hidden_dim,
+                            token_tags: token_tags.clone(),
+                            attention_mask: Some(vec![1u8; seq_len]),
+                            image_pad_mask: Some(token_tags.iter().map(|&t| t == 0).collect()),
+                            captured_layers: captured_layers.clone(),
+                        };
+                        let st_bytes = encode_hidden_states_safetensors(&hs).unwrap();
+                        fs::create_dir_all(&inv.spool).unwrap();
+                        let filename = "tensor-hidden_states.safetensors";
+                        fs::write(inv.spool.join(filename), &st_bytes).unwrap();
+                        let asset_ref = format!("attempt:{}/tensor/hidden_states.safetensors", inv.request_id);
+                        let doc = json!({
+                            "mode": "encode_hidden_states",
+                            "shape": [seq_len, hidden_dim],
+                            "dtype": "bf16",
+                            "captured_layers": captured_layers,
+                            "token_tags": token_tags,
+                            "attention_mask": vec![1u8; seq_len],
+                            "image_pad_mask": token_tags.iter().map(|&t| t == 0).collect::<Vec<_>>(),
+                            "artifact": {
+                                "asset_ref": asset_ref,
+                                "filename": filename,
+                                "format": "safetensors",
+                                "media_type": "application/x-safetensors",
+                                "digest": format!("sha256:{}", hex_digest(&st_bytes)),
+                                "length": st_bytes.len(),
+                            }
+                        });
+                        let doc_bytes = serde_json::to_vec(&doc).unwrap();
+                        fs::write(inv.spool.join(RESULT_DOCUMENT), &doc_bytes).unwrap();
+                        Frame {
+                            reply: "invoke".into(),
+                            ok: true,
+                            request_id: inv.request_id,
+                            quiescent: true,
+                            outcome: Some(Outcome {
+                                terminal: "succeeded".into(),
+                                origin: String::new(),
+                                code: String::new(),
+                                message: String::new(),
+                                traceback: String::new(),
+                            }),
+                            result_ref: Some(ResultRef {
+                                digest: format!("sha256:{}", hex_digest(&doc_bytes)),
+                                length: doc_bytes.len() as u64,
+                            }),
+                            outputs: vec![Output {
+                                output_id: "hidden_states".into(),
+                                asset_ref,
+                                kind: "tensor".into(),
+                                media_type: "application/x-safetensors".into(),
+                                size_bytes: Some(st_bytes.len() as u64),
+                            }],
+                            ..Frame::default()
+                        }
+                    }
+                    _ => Frame {
+                        reply: "unknown".into(),
+                        ok: true,
+                        ..Frame::default()
+                    },
+                };
+                write_frame(&mut stream, &reply).unwrap();
+            }
+        })
+    }
+
+    #[test]
+    fn llm_client_ipc_round_trip_minimax_h3_qwen3_vl_layer49_and_token_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("cozy-llama.ipc");
+        let listener = LocalListener::bind(&socket).unwrap();
+
+        let tags = vec![1, 1, 0, 0, 0, 1, 1];
+        let server = spawn_mock_cozy_llama_server(
+            listener,
+            H3_QWEN3_VL_HIDDEN_DIM,
+            tags.len(),
+            tags.clone(),
+            vec![H3_QWEN3_VL_LAYER_OUT],
+        );
+
+        let cfg = LlmClientConfig {
+            endpoint: Some(socket),
+            construction: "qwen3-vl".into(),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+        let mut client = CozyLlamaClient::connect(&cfg).unwrap();
+        let img = LlmRgbImage::new(2, 2, vec![128u8; 12]).unwrap();
+        let out = client
+            .extract_minimax_h3_qwen3_vl(
+                "<Picture 1>: <__media__>A coastal lighthouse in rain.",
+                Qwen3VlMode::Ref2va,
+                vec![LlmRefMedia::Image(img)],
+                Some(H3_QWEN3_VL_HIDDEN_DIM),
+            )
+            .unwrap();
+        drop(client);
+        server.join().unwrap();
+
+        assert_eq!(out.seq_len, 7);
+        assert_eq!(out.hidden_dim, 5120);
+        assert_eq!(out.hidden_states_bf16.len(), 7 * 5120 * 2);
+        assert_eq!(out.token_tags, tags);
+        assert_eq!(out.captured_layers, vec!["l_out-49"]);
+        assert_eq!(out.attention_mask, Some(vec![1; 7]));
+        assert_eq!(
+            out.image_pad_mask,
+            Some(vec![false, false, true, true, true, false, false])
+        );
+    }
+
+    #[test]
+    fn llm_client_ipc_round_trip_flux2_dev_and_klein_and_precomputed_override() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. FLUX.2 [dev]: Mistral-Small-3.2 layers [9, 19, 29] -> padded to [512, 15360] BF16.
+        let sock_dev = dir.path().join("llama-dev.ipc");
+        let listener_dev = LocalListener::bind(&sock_dev).unwrap();
+        let server_dev = spawn_mock_cozy_llama_server(
+            listener_dev,
+            Flux2EncoderProfile::Dev.hidden_dim(),
+            12,
+            vec![1; 12],
+            vec![9, 19, 29],
+        );
+        let cfg_dev = LlmClientConfig {
+            endpoint: Some(sock_dev),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+        let hs_dev = resolve_flux2_text_embeds(
+            &cfg_dev,
+            None,
+            "an alpine glacier at dawn",
+            Flux2EncoderProfile::Dev,
+        )
+        .unwrap();
+        server_dev.join().unwrap();
+        assert_eq!(hs_dev.seq_len, 512);
+        assert_eq!(hs_dev.hidden_dim, 15_360);
+        assert_eq!(hs_dev.hidden_states_bf16.len(), 512 * 15_360 * 2);
+        assert_eq!(hs_dev.captured_layers, vec!["l_out-9", "l_out-19", "l_out-29"]);
+        assert_eq!(hs_dev.attention_mask.as_ref().unwrap()[11], 1);
+        assert_eq!(hs_dev.attention_mask.as_ref().unwrap()[12], 0);
+
+        // 2. FLUX.2 [klein-4b]: Qwen3 layers [8, 17, 26] -> [512, 7680] BF16.
+        let sock_k4 = dir.path().join("llama-k4.ipc");
+        let listener_k4 = LocalListener::bind(&sock_k4).unwrap();
+        let server_k4 = spawn_mock_cozy_llama_server(
+            listener_k4,
+            Flux2EncoderProfile::Klein4B.hidden_dim(),
+            8,
+            vec![1; 8],
+            vec![8, 17, 26],
+        );
+        let cfg_k4 = LlmClientConfig {
+            endpoint: Some(sock_k4),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+        let hs_k4 = resolve_flux2_text_embeds(
+            &cfg_k4,
+            None,
+            "ceramic teacup",
+            Flux2EncoderProfile::Klein4B,
+        )
+        .unwrap();
+        server_k4.join().unwrap();
+        assert_eq!(hs_k4.seq_len, 512);
+        assert_eq!(hs_k4.hidden_dim, 7_680);
+
+        // 3. Precomputed `.safetensors` override round-trip (deterministic, zero IPC needed).
+        let st_path = dir.path().join("precomputed_h3.safetensors");
+        let hs_pre = ExtractedHiddenStates {
+            hidden_states_bf16: [0x3c, 0x3f].repeat(4 * 16),
+            seq_len: 4,
+            hidden_dim: 16,
+            token_tags: vec![1, 0, 0, 1],
+            attention_mask: Some(vec![1, 1, 1, 1]),
+            image_pad_mask: None,
+            captured_layers: vec!["l_out-49".into()],
+        };
+        fs::write(&st_path, encode_hidden_states_safetensors(&hs_pre).unwrap()).unwrap();
+        let loaded = resolve_minimax_h3_hidden_states(
+            &LlmClientConfig::default(),
+            Some(&st_path),
+            "ignored",
+            Qwen3VlMode::T2va,
+            vec![],
+            16,
+        )
+        .unwrap();
+        assert_eq!(loaded, hs_pre);
+
+        // 4. Missing endpoint + missing precomputed file MUST refuse silently falling back!
+        let err = resolve_minimax_h3_hidden_states(
+            &LlmClientConfig::default(),
+            None,
+            "no server configured",
+            Qwen3VlMode::T2va,
+            vec![],
+            H3_QWEN3_VL_HIDDEN_DIM,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("refusing silent fallback"));
+    }
+
+    #[test]
+    fn base64_encode_decode_round_trip() {
+        for len in [0usize, 1, 2, 3, 4, 5, 16, 17, 63, 64] {
+            let raw: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let enc = encode_base64(&raw);
+            let dec = decode_base64(&enc).unwrap();
+            assert_eq!(dec, raw);
+        }
+    }
+
+    #[test]
+    fn llm_client_reuses_persistent_socket_forwards_devices_and_refuses_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("persistent-llama.ipc");
+        let listener = LocalListener::bind(&socket).unwrap();
+
+        let captured_start_devices = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let dev_clone = std::sync::Arc::clone(&captured_start_devices);
+        let invoke_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_clone = std::sync::Arc::clone(&invoke_count);
+
+        let srv = std::thread::spawn(move || {
+            let own = Exact::open(&Birth::own().unwrap()).unwrap().unwrap();
+            let Some(mut stream) = listener.accept_unless(&own).unwrap() else {
+                return;
+            };
+            while let Some(raw) = read_frame(&mut stream).unwrap() {
+                let cmd = Command::decode(&raw).unwrap();
+                let reply = match cmd {
+                    Command::Hello => Frame {
+                        reply: "hello".into(),
+                        ok: true,
+                        ..Frame::default()
+                    },
+                    Command::Start(start) => {
+                        *dev_clone.lock().unwrap() = start.devices;
+                        Frame {
+                            reply: "start".into(),
+                            ok: true,
+                            quiescent: true,
+                            ..Frame::default()
+                        }
+                    }
+                    Command::PrepareRequest(prep) => Frame {
+                        reply: "prepare_request".into(),
+                        ok: true,
+                        request_id: prep.request_id,
+                        ..Frame::default()
+                    },
+                    Command::Invoke(inv) => {
+                        count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let hs = ExtractedHiddenStates {
+                            hidden_states_bf16: [0x3c, 0x3f].repeat(4 * 16),
+                            seq_len: 4,
+                            hidden_dim: 16,
+                            token_tags: vec![1, 1, 1, 1],
+                            attention_mask: Some(vec![1; 4]),
+                            image_pad_mask: None,
+                            captured_layers: vec!["l_out-49".into()],
+                        };
+                        let st = encode_hidden_states_safetensors(&hs).unwrap();
+                        fs::write(inv.spool.join("tensor-hidden_states.safetensors"), &st).unwrap();
+                        let doc = json!({
+                            "mode": "encode_hidden_states",
+                            "artifact": { "filename": "tensor-hidden_states.safetensors" }
+                        });
+                        fs::write(inv.spool.join(RESULT_DOCUMENT), serde_json::to_vec(&doc).unwrap())
+                            .unwrap();
+                        Frame {
+                            reply: "invoke".into(),
+                            ok: true,
+                            request_id: inv.request_id,
+                            quiescent: true,
+                            outcome: Some(Outcome {
+                                terminal: "succeeded".into(),
+                                origin: String::new(),
+                                code: String::new(),
+                                message: String::new(),
+                                traceback: String::new(),
+                            }),
+                            ..Frame::default()
+                        }
+                    }
+                    _ => Frame {
+                        reply: "ok".into(),
+                        ok: true,
+                        ..Frame::default()
+                    },
+                };
+                write_frame(&mut stream, &reply).unwrap();
+            }
+        });
+
+        let cfg = LlmClientConfig {
+            endpoint: Some(socket),
+            devices: "cuda:0".into(),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+        let mut cache: Option<CozyLlamaClient> = None;
+        let q1 = LlmHiddenStateQuery::minimax_h3_qwen3_vl("prompt one", Qwen3VlMode::T2va, vec![], Some(16));
+        let q2 = LlmHiddenStateQuery::minimax_h3_qwen3_vl("prompt two", Qwen3VlMode::T2va, vec![], Some(16));
+        assert_eq!(CozyLlamaClient::extract_reusing(&mut cache, &cfg, &q1).unwrap().seq_len, 4);
+        assert_eq!(CozyLlamaClient::extract_reusing(&mut cache, &cfg, &q2).unwrap().seq_len, 4);
+        assert!(cache.is_some());
+        drop(cache);
+        srv.join().unwrap();
+
+        assert_eq!(*captured_start_devices.lock().unwrap(), "cuda:0");
+        assert_eq!(invoke_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Verify `read_file_no_symlink_bounded` rejects oversized files & symlinks.
+        let big = dir.path().join("big.bin");
+        fs::write(&big, vec![0u8; 64]).unwrap();
+        assert!(read_file_no_symlink_bounded(&big, 32).is_err());
+        assert_eq!(read_file_no_symlink_bounded(&big, 64).unwrap().len(), 64);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.path().join("link.bin");
+            symlink(&big, &link).unwrap();
+            assert!(read_file_no_symlink_bounded(&link, 1024).is_err());
+        }
+    }
+
+    #[test]
+    fn llm_client_handshake_sends_binding_component_and_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("component-llama.ipc");
+        let listener = LocalListener::bind(&socket).unwrap();
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
+            String,
+            String,
+            String,
+            String,
+            Vec<String>,
+        )>::new()));
+        let cap_clone = std::sync::Arc::clone(&captured);
+        let captured_start_devices = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let dev_clone = std::sync::Arc::clone(&captured_start_devices);
+
+        let srv = std::thread::spawn(move || {
+            let own = Exact::open(&Birth::own().unwrap()).unwrap().unwrap();
+            let Some(mut stream) = listener.accept_unless(&own).unwrap() else {
+                return;
+            };
+            while let Some(raw) = read_frame(&mut stream).unwrap() {
+                let cmd = Command::decode(&raw).unwrap();
+                let reply = match cmd {
+                    Command::Hello => Frame {
+                        reply: "hello".into(),
+                        ok: true,
+                        ..Frame::default()
+                    },
+                    Command::Start(start) => {
+                        *dev_clone.lock().unwrap() = start.devices;
+                        Frame {
+                            reply: "start".into(),
+                            ok: true,
+                            quiescent: true,
+                            ..Frame::default()
+                        }
+                    }
+                    Command::Load(load) => {
+                        let b = load.models.first().expect("Load must carry Binding");
+                        cap_clone.lock().unwrap().push((
+                            load.construction,
+                            load.devices,
+                            b.snapshot.clone(),
+                            b.store.clone(),
+                            b.components.clone(),
+                        ));
+                        Frame {
+                            reply: "load".into(),
+                            ok: true,
+                            quiescent: true,
+                            ..Frame::default()
+                        }
+                    }
+                    _ => Frame {
+                        reply: "ok".into(),
+                        ok: true,
+                        ..Frame::default()
+                    },
+                };
+                write_frame(&mut stream, &reply).unwrap();
+            }
+        });
+
+        let cfg = LlmClientConfig {
+            endpoint: Some(socket),
+            devices: "cuda:0".into(),
+            construction: "h3-text-abcdef012345".into(),
+            model_snapshot: Some(PathBuf::from("sha256:abcdef0123456789")),
+            model_store: Some(PathBuf::from("/var/lib/tensorfs")),
+            model_component: Some("text_encoder".into()),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+        let client = CozyLlamaClient::connect(&cfg).unwrap();
+        drop(client);
+        srv.join().unwrap();
+
+        assert_eq!(*captured_start_devices.lock().unwrap(), "cuda:0");
+        let loads = captured.lock().unwrap();
+        assert_eq!(loads.len(), 1);
+        assert_eq!(loads[0].0, "h3-text-abcdef012345");
+        assert_eq!(loads[0].1, "cuda:0");
+        assert_eq!(loads[0].2, "sha256:abcdef0123456789");
+        assert_eq!(loads[0].3, "/var/lib/tensorfs");
+        assert_eq!(loads[0].4, vec!["text_encoder".to_owned()]);
+    }
+
+    #[test]
+    fn extract_reusing_handles_construction_switch_binding_change_and_device_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("reusing-switch.ipc");
+        let listener = LocalListener::bind(&socket).unwrap();
+
+        let starts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let loads = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
+            String,
+            String,
+            String,
+            Vec<String>,
+        )>::new()));
+        let starts_srv = std::sync::Arc::clone(&starts);
+        let loads_srv = std::sync::Arc::clone(&loads);
+
+        // Accept 2 sequential connections: connection 1 handles construction switch + binding
+        // change on a fixed construction; connection 2 is dialed when `devices` changes!
+        let srv = std::thread::spawn(move || {
+            let own = Exact::open(&Birth::own().unwrap()).unwrap().unwrap();
+            for _ in 0..2 {
+                let Some(mut stream) = listener.accept_unless(&own).unwrap() else {
+                    return;
+                };
+                while let Some(raw) = read_frame(&mut stream).unwrap() {
+                    let cmd = Command::decode(&raw).unwrap();
+                    let reply = match cmd {
+                        Command::Hello => Frame {
+                            reply: "hello".into(),
+                            ok: true,
+                            ..Frame::default()
+                        },
+                        Command::Start(start) => {
+                            starts_srv.lock().unwrap().push(start.devices);
+                            Frame {
+                                reply: "start".into(),
+                                ok: true,
+                                quiescent: true,
+                                ..Frame::default()
+                            }
+                        }
+                        Command::Load(load) => {
+                            let b = load.models.first().expect("binding");
+                            loads_srv.lock().unwrap().push((
+                                load.construction,
+                                load.devices,
+                                b.snapshot.clone(),
+                                b.components.clone(),
+                            ));
+                            Frame {
+                                reply: "load".into(),
+                                ok: true,
+                                quiescent: true,
+                                ..Frame::default()
+                            }
+                        }
+                        Command::PrepareRequest(prep) => Frame {
+                            reply: "prepare_request".into(),
+                            ok: true,
+                            request_id: prep.request_id,
+                            ..Frame::default()
+                        },
+                        Command::Invoke(inv) => {
+                            let hs = ExtractedHiddenStates {
+                                hidden_states_bf16: [0x3c, 0x3f].repeat(2 * 16),
+                                seq_len: 2,
+                                hidden_dim: 16,
+                                token_tags: vec![1, 1],
+                                attention_mask: Some(vec![1, 1]),
+                                image_pad_mask: None,
+                                captured_layers: vec!["l_out-49".into()],
+                            };
+                            let st = encode_hidden_states_safetensors(&hs).unwrap();
+                            fs::write(inv.spool.join("tensor-hidden_states.safetensors"), &st)
+                                .unwrap();
+                            let doc = json!({
+                                "mode": "encode_hidden_states",
+                                "artifact": { "filename": "tensor-hidden_states.safetensors" }
+                            });
+                            fs::write(
+                                inv.spool.join(RESULT_DOCUMENT),
+                                serde_json::to_vec(&doc).unwrap(),
+                            )
+                            .unwrap();
+                            Frame {
+                                reply: "invoke".into(),
+                                ok: true,
+                                request_id: inv.request_id,
+                                quiescent: true,
+                                outcome: Some(Outcome {
+                                    terminal: "succeeded".into(),
+                                    origin: String::new(),
+                                    code: String::new(),
+                                    message: String::new(),
+                                    traceback: String::new(),
+                                }),
+                                ..Frame::default()
+                            }
+                        }
+                        _ => Frame {
+                            reply: "ok".into(),
+                            ok: true,
+                            ..Frame::default()
+                        },
+                    };
+                    write_frame(&mut stream, &reply).unwrap();
+                }
+            }
+        });
+
+        let mut cache: Option<CozyLlamaClient> = None;
+        let query = LlmHiddenStateQuery::minimax_h3_qwen3_vl("p", Qwen3VlMode::T2va, vec![], Some(16));
+
+        // 1. Initial connect on cuda:0 with construction c-h3.
+        let cfg1 = LlmClientConfig {
+            endpoint: Some(socket.clone()),
+            devices: "cuda:0".into(),
+            construction: "c-h3".into(),
+            model_snapshot: Some(PathBuf::from("sha256:1111")),
+            model_component: Some("text_encoder".into()),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+        assert_eq!(
+            CozyLlamaClient::extract_reusing(&mut cache, &cfg1, &query)
+                .unwrap()
+                .seq_len,
+            2
+        );
+
+        // 2. Switch construction on same connection -> sends Load without re-Start!
+        let cfg2 = LlmClientConfig {
+            construction: "c-flux2".into(),
+            model_snapshot: Some(PathBuf::from("sha256:2222")),
+            ..cfg1.clone()
+        };
+        assert_eq!(
+            CozyLlamaClient::extract_reusing(&mut cache, &cfg2, &query)
+                .unwrap()
+                .seq_len,
+            2
+        );
+
+        // 3. Change snapshot/component with FIXED construction name -> reloads cleanly!
+        let cfg3 = LlmClientConfig {
+            model_snapshot: Some(PathBuf::from("sha256:3333")),
+            model_component: Some("text_encoder_2".into()),
+            ..cfg2.clone()
+        };
+        assert_eq!(
+            CozyLlamaClient::extract_reusing(&mut cache, &cfg3, &query)
+                .unwrap()
+                .seq_len,
+            2
+        );
+
+        // 4. Change `devices` ("cuda:0" -> "cuda:1") -> closes old socket & reconnects with new Start!
+        let cfg4 = LlmClientConfig {
+            devices: "cuda:1".into(),
+            ..cfg3.clone()
+        };
+        assert_eq!(
+            CozyLlamaClient::extract_reusing(&mut cache, &cfg4, &query)
+                .unwrap()
+                .seq_len,
+            2
+        );
+
+        drop(cache);
+        srv.join().unwrap();
+
+        assert_eq!(*starts.lock().unwrap(), vec!["cuda:0", "cuda:1"]);
+        let seen_loads = loads.lock().unwrap();
+        assert_eq!(seen_loads.len(), 4);
+        assert_eq!(seen_loads[0], ("c-h3".into(), "cuda:0".into(), "sha256:1111".into(), vec!["text_encoder".into()]));
+        assert_eq!(seen_loads[1], ("c-flux2".into(), "cuda:0".into(), "sha256:2222".into(), vec!["text_encoder".into()]));
+        assert_eq!(seen_loads[2], ("c-flux2".into(), "cuda:0".into(), "sha256:3333".into(), vec!["text_encoder_2".into()]));
+        assert_eq!(seen_loads[3], ("c-flux2".into(), "cuda:1".into(), "sha256:3333".into(), vec!["text_encoder_2".into()]));
+    }
+
+    fn make_fake_exec(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn companion_llama_binary_discovery_prefers_env_then_cozy_llama_over_cozy_llm_and_refuses_missing()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let exe_dir = dir.path().join("bin");
+        let home_dir = dir.path().join("home");
+        let names = &["cozy-llama", "cozy-llm"];
+
+        // 1. Nothing installed -> loud refusal naming COZY_NATIVE_LLM_BIN and every searched path.
+        let err = discover_companion_llama_binary_with(
+            None,
+            None,
+            Some(&exe_dir),
+            Some(&home_dir),
+            names,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(ENV_COZY_NATIVE_LLM_BIN), "msg={msg}");
+        assert!(msg.contains("cozy-llama"), "msg={msg}");
+        assert!(msg.contains("cozy-llm"), "msg={msg}");
+        assert!(msg.contains("refusing silent fallback"), "msg={msg}");
+
+        // 2. ~/.cozy/bin/cozy-llm found when it is the only binary.
+        let home_llm = home_dir.join(".cozy").join("bin").join("cozy-llm");
+        make_fake_exec(&home_llm, "#!/bin/sh\n");
+        assert_eq!(
+            discover_companion_llama_binary_with(
+                None,
+                None,
+                Some(&exe_dir),
+                Some(&home_dir),
+                names,
+            )
+            .unwrap(),
+            home_llm
+        );
+
+        // 3. ~/.cozy/bin/cozy-llama takes precedence over ~/.cozy/bin/cozy-llm.
+        let home_llama = home_dir.join(".cozy").join("bin").join("cozy-llama");
+        make_fake_exec(&home_llama, "#!/bin/sh\n");
+        assert_eq!(
+            discover_companion_llama_binary_with(
+                None,
+                None,
+                Some(&exe_dir),
+                Some(&home_dir),
+                names,
+            )
+            .unwrap(),
+            home_llama
+        );
+
+        // 4. Sibling cozy-llm next to current_exe() takes precedence over ~/.cozy/bin/cozy-llama.
+        let sib_llm = exe_dir.join("cozy-llm");
+        make_fake_exec(&sib_llm, "#!/bin/sh\n");
+        assert_eq!(
+            discover_companion_llama_binary_with(
+                None,
+                None,
+                Some(&exe_dir),
+                Some(&home_dir),
+                names,
+            )
+            .unwrap(),
+            sib_llm
+        );
+
+        // 5. Sibling cozy-llama takes precedence over sibling cozy-llm.
+        let sib_llama = exe_dir.join("cozy-llama");
+        make_fake_exec(&sib_llama, "#!/bin/sh\n");
+        assert_eq!(
+            discover_companion_llama_binary_with(
+                None,
+                None,
+                Some(&exe_dir),
+                Some(&home_dir),
+                names,
+            )
+            .unwrap(),
+            sib_llama
+        );
+
+        // 6. COZY_NATIVE_LLM_BIN overrides sibling; invalid COZY_NATIVE_LLM_BIN fails loudly!
+        let missing_env = dir.path().join("does-not-exist");
+        let env_err = discover_companion_llama_binary_with(
+            None,
+            Some(&missing_env),
+            Some(&exe_dir),
+            Some(&home_dir),
+            names,
+        )
+        .unwrap_err();
+        assert!(env_err.to_string().contains(ENV_COZY_NATIVE_LLM_BIN));
+
+        let env_bin = dir.path().join("custom-llama");
+        make_fake_exec(&env_bin, "#!/bin/sh\n");
+        assert_eq!(
+            discover_companion_llama_binary_with(
+                None,
+                Some(&env_bin),
+                Some(&exe_dir),
+                Some(&home_dir),
+                names,
+            )
+            .unwrap(),
+            env_bin
+        );
+
+        // 7. Explicit config.companion_bin overrides COZY_NATIVE_LLM_BIN.
+        let explicit_bin = dir.path().join("explicit-llama");
+        make_fake_exec(&explicit_bin, "#!/bin/sh\n");
+        assert_eq!(
+            discover_companion_llama_binary_with(
+                Some(&explicit_bin),
+                Some(&env_bin),
+                Some(&exe_dir),
+                Some(&home_dir),
+                names,
+            )
+            .unwrap(),
+            explicit_bin
+        );
+    }
+
+    #[test]
+    fn companion_socket_dir_keeps_unix_path_short_even_with_long_spool_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let long_spool = dir
+            .path()
+            .join("a_very_long_directory_segment_that_would_overflow_macos_sun_len_limit_1234567890");
+        fs::create_dir_all(&long_spool).unwrap();
+
+        let (socket_dir, socket_path) = create_companion_socket_dir(Some(&long_spool)).unwrap();
+        let _cleanup = ScopedSpoolDir {
+            path: socket_dir.clone(),
+        };
+        assert!(socket_dir.is_dir());
+        assert!(
+            socket_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("cozy-llama-")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(
+                socket_path.as_os_str().as_bytes().len() < MAX_UNIX_SOCKET_PATH_BYTES,
+                "socket path too long ({} B): {}",
+                socket_path.as_os_str().as_bytes().len(),
+                socket_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn auto_spawn_defaults_false_in_default_and_true_in_from_env() {
+        assert!(!LlmClientConfig::default().auto_spawn);
+        assert!(!LlmClientConfig::default().with_env_defaults().auto_spawn);
+        assert!(LlmClientConfig::from_env().auto_spawn);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn companion_auto_spawn_fails_fast_on_early_exit_and_cleans_up_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Early exit fails fast with exit status & stderr and removes its temp socket dir.
+        let fail_script = dir.path().join("mock-fail-llama");
+        make_fake_exec(
+            &fail_script,
+            "#!/bin/sh\necho 'simulated startup error' >&2\nexit 17\n",
+        );
+        let t0 = Instant::now();
+        let err = spawn_companion_llama_with(
+            &fail_script,
+            Some(dir.path()),
+            Some(dir.path()),
+            Duration::from_secs(10),
+        )
+        .err()
+        .expect("early-exiting mock must fail");
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "early exit should fail fast, took {:?}",
+            t0.elapsed()
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("exited early"), "msg={msg}");
+        assert!(msg.contains("simulated startup error"), "msg={msg}");
+
+        // 1b. Verbose stderr (> 4 KiB) still surfaces the trailing error excerpt instead of empty.
+        let verbose_stderr = dir.path().join("verbose-stderr.log");
+        let mut big = "startup-log-line\n".repeat(400);
+        big.push_str("FATAL: tail sentinel error after 6KiB");
+        fs::write(&verbose_stderr, &big).unwrap();
+        let excerpt = read_stderr_excerpt(&verbose_stderr);
+        assert!(
+            excerpt.contains("FATAL: tail sentinel error after 6KiB"),
+            "expected tail excerpt for >4 KiB stderr, got: {excerpt}"
+        );
+        assert!(excerpt.contains("stderr (tail):"));
+
+        // 2. Auto-spawn config with missing explicit companion binary fails loudly without fallback.
+        let missing_cfg = LlmClientConfig {
+            auto_spawn: true,
+            companion_bin: Some(dir.path().join("nonexistent-cozy-llama")),
+            ..LlmClientConfig::default()
+        };
+        let err = CozyLlamaClient::connect(&missing_cfg)
+            .err()
+            .expect("missing companion_bin must fail loudly");
+        assert!(err.to_string().contains("refusing silent fallback"));
+
+        // 3. ManagedLlamaProcess Drop kills + reaps a long-lived child and deletes its socket dir.
+        let sleep_script = dir.path().join("mock-sleep-llama");
+        make_fake_exec(&sleep_script, "#!/bin/sh\nexec sleep 60\n");
+        let sock_dir = dir.path().join("managed-sock-dir");
+        fs::create_dir_all(&sock_dir).unwrap();
+        let child = ProcessCommand::new(&sleep_script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let managed = ManagedLlamaProcess {
+            child,
+            socket_dir: sock_dir.clone(),
+            binary: sleep_script,
+        };
+        let pid = managed.id();
+        assert!(managed.socket_dir().is_dir());
+        drop(managed);
+
+        assert!(
+            !sock_dir.exists(),
+            "ManagedLlamaProcess::drop must delete temporary socket directory"
+        );
+        // Verify child was killed & reaped (no live process with `pid`).
+        #[cfg(target_os = "linux")]
+        {
+            let proc_stat = PathBuf::from(format!("/proc/{pid}/stat"));
+            if let Ok(stat) = fs::read_to_string(&proc_stat) {
+                assert!(
+                    stat.contains(") Z "),
+                    "child pid {pid} should be gone/dead after ManagedLlamaProcess::drop, got: {stat}"
+                );
+            }
+        }
+        let _ = pid;
+    }
+
+    #[test]
+    fn tier2_hidden_state_queries_match_exact_layer_and_prompt_contracts() {
+        // 1. p-h3-image Qwen3-VL-4B: 0-based decoder outputs l_out-{12,18,24,30} + post-final-norm
+        //    layer 35 (`result_norm`), hf_hidden_state_index=false, concat_layers=true, <=8 refs.
+        let ph3 = LlmHiddenStateQuery::p_h3_image_qwen3_vl("lantern", vec![], Some(12_800));
+        assert_eq!(ph3.layers, vec![12, 18, 24, 30]);
+        assert!(!ph3.hf_hidden_state_index);
+        assert!(ph3.include_final_norm);
+        assert!(ph3.concat_layers);
+        assert!(!ph3.add_special_tokens);
+        assert!(ph3.parse_special);
+        assert_eq!(ph3.qwen3vl_mode, Some(Qwen3VlMode::T2va));
+        assert_eq!(ph3.prompt, "lantern");
+        let ph3_wire = ph3.to_prepare_payload();
+        assert_eq!(ph3_wire["layers"], json!([12, 18, 24, 30]));
+        assert_eq!(ph3_wire["hf_hidden_state_index"], json!(false));
+        assert_eq!(ph3_wire["include_final_norm"], json!(true));
+
+        // Edit / upscale `"Edit <Picture 1>. "` prefixing (and non-double-prepending).
+        let one_ref = || vec![LlmRefMedia::Image(LlmRgbImage::new(2, 2, vec![0u8; 12]).unwrap())];
+        let ph3_edit =
+            LlmHiddenStateQuery::p_h3_image_qwen3_vl("make the sky twilight", one_ref(), Some(12_800));
+        assert_eq!(ph3_edit.qwen3vl_mode, Some(Qwen3VlMode::Ref2va));
+        assert_eq!(ph3_edit.prompt, "Edit <Picture 1>. make the sky twilight");
+
+        let ph3_upscale = LlmHiddenStateQuery::p_h3_image_qwen3_vl(
+            minimax_h3::PH3_IMAGE_UPSCALE_PROMPT,
+            one_ref(),
+            Some(12_800),
+        );
+        assert_eq!(
+            ph3_upscale.prompt,
+            format!("Edit <Picture 1>. {}", minimax_h3::PH3_IMAGE_UPSCALE_PROMPT)
+        );
+
+        let ph3_already_prefixed = LlmHiddenStateQuery::p_h3_image_qwen3_vl(
+            "  Edit <Picture 1>. keep the lantern bright",
+            one_ref(),
+            Some(12_800),
+        );
+        assert_eq!(
+            ph3_already_prefixed.prompt,
+            "  Edit <Picture 1>. keep the lantern bright"
+        );
+
+        let ph3_subject_defs = LlmHiddenStateQuery::p_h3_image_qwen3_vl(
+            "subject_definitions: lantern",
+            one_ref(),
+            Some(12_800),
+        );
+        assert_eq!(ph3_subject_defs.prompt, "subject_definitions: lantern");
+
+        // Refuse > 8 references loudly.
+        let too_many_refs: Vec<LlmRefMedia> = (0..9)
+            .map(|_| LlmRefMedia::Image(LlmRgbImage::new(2, 2, vec![0u8; 12]).unwrap()))
+            .collect();
+        assert!(
+            resolve_p_h3_image_hidden_states(
+                &LlmClientConfig::default(),
+                None,
+                "too many",
+                too_many_refs,
+                12_800
+            )
+            .is_err()
+        );
+
+        // 2. flux-3-klein Qwen3-VL-4B: HF layers [4,8,12,16,20,24,28,32], Qwen3-VL chat template,
+        //    pad_multiple=80, max_length=4096, parse_special=true, add_special_tokens=false.
+        let f3 = LlmHiddenStateQuery::flux3_klein_qwen3_vl("emerald teapot", Some(20_480));
+        assert_eq!(f3.layers, vec![4, 8, 12, 16, 20, 24, 28, 32]);
+        assert!(f3.hf_hidden_state_index);
+        assert!(!f3.include_final_norm);
+        assert!(f3.concat_layers);
+        assert!(!f3.add_special_tokens);
+        assert!(f3.parse_special);
+        assert_eq!(f3.pad_multiple, Some(80));
+        assert_eq!(f3.max_length, Some(4096));
+        assert_eq!(
+            f3.prompt,
+            "<|im_start|>user\nemerald teapot<|im_end|>\n<|im_start|>assistant\n"
+        );
+        let f3_empty = LlmHiddenStateQuery::flux3_klein_qwen3_vl("", Some(20_480));
+        assert_eq!(
+            f3_empty.prompt,
+            "<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n"
+        );
+
+        // 3. krea-2 Qwen3-VL-4B: l_out indices [1,4,7,...,34], hf=false, drop_idx=34, max_length=546.
+        let k2 = LlmHiddenStateQuery::krea2_qwen3_vl("alpine lake", Some(30_720));
+        assert_eq!(k2.layers, vec![1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34]);
+        assert!(!k2.hf_hidden_state_index);
+        assert!(k2.concat_layers);
+        assert!(!k2.add_special_tokens);
+        assert!(k2.parse_special);
+        assert_eq!(k2.drop_idx, 34);
+        assert_eq!(k2.max_length, Some(546));
+        assert!(k2.prompt.starts_with(krea_2::KREA2_PROMPT_PREFIX));
+        assert!(k2.prompt.ends_with(krea_2::KREA2_PROMPT_SUFFIX));
+        assert!(k2.prompt.contains("alpine lake"));
+
+        // 4. moss-image Qwen3.5-9B: FinalNorm (layers=[]), chat template, max_length=4096.
+        let moss = LlmHiddenStateQuery::moss_image_qwen35("ceramic vase", Some(4096));
+        assert!(moss.layers.is_empty());
+        assert!(!moss.hf_hidden_state_index);
+        assert!(!moss.add_special_tokens);
+        assert!(moss.parse_special);
+        assert_eq!(moss.max_length, Some(4096));
+        assert_eq!(
+            moss.prompt,
+            "<|im_start|>user\nceramic vase<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+
+        // 5. Zero silent fallback across all 4 resolvers when no endpoint / precomputed file is set.
+        let empty = LlmClientConfig::default();
+        assert!(resolve_p_h3_image_hidden_states(&empty, None, "p", vec![], 12_800).is_err());
+        assert!(resolve_flux3_klein_hidden_states(&empty, None, "p", 20_480).is_err());
+        assert!(resolve_krea2_hidden_states(&empty, None, "p", 30_720).is_err());
+        assert!(resolve_moss_image_hidden_states(&empty, None, "p", 4096).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn companion_eof_captures_stderr_tail_and_exit_status_as_config_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_dir = dir.path().join("companion-crash");
+        fs::create_dir_all(&sock_dir).unwrap();
+        let stderr_path = sock_dir.join("stderr.log");
+        fs::write(&stderr_path, "GGML_ABORT: simulated ssm_conv1d rank mismatch\n").unwrap();
+
+        let child = ProcessCommand::new("/bin/sh")
+            .args(["-c", "exit 134"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let (client_stream, server_stream) = platform::ipc::pair().unwrap();
+        drop(server_stream); // Immediate EOF on read/write.
+
+        let mut client = CozyLlamaClient::from_stream(client_stream, "test", 0, None);
+        client.managed_child = Some(ManagedLlamaProcess {
+            child,
+            socket_dir: sock_dir.clone(),
+            binary: PathBuf::from("/bin/sh"),
+        });
+
+        let err = client
+            .handshake(None, None, None)
+            .expect_err("EOF on dead companion must fail");
+        match err {
+            Error::Config(msg) => {
+                assert!(
+                    msg.contains("134"),
+                    "expected companion exit status in error, got: {msg}"
+                );
+                assert!(
+                    msg.contains("simulated ssm_conv1d rank mismatch"),
+                    "expected stderr.log excerpt in error, got: {msg}"
+                );
+            }
+            other => panic!("expected Error::Config (never raw Error::Io), got: {other:?}"),
+        }
+        drop(client);
+        assert!(
+            !sock_dir.exists(),
+            "ManagedLlamaProcess::drop must still clean up socket_dir after capturing diagnostics"
+        );
+    }
+
+    #[test]
+    fn flux2_dev_query_applies_mistral_system_message_template_and_strips_img_tag() {
+        let dev = LlmHiddenStateQuery::flux2("A [IMG]red apple on wood", Flux2EncoderProfile::Dev);
+        assert_eq!(
+            dev.prompt,
+            format!(
+                "[SYSTEM_PROMPT]{}[/SYSTEM_PROMPT][INST]A red apple on wood[/INST]",
+                LlmHiddenStateQuery::FLUX2_DEV_SYSTEM_MESSAGE
+            )
+        );
+        assert!(dev.add_special_tokens);
+        assert!(dev.parse_special);
+        assert_eq!(dev.layers, vec![9, 19, 29]);
+        assert_eq!(dev.expected_hidden_dim, Some(15_360));
+
+        // Pre-templated prompt is not double-wrapped.
+        let already = LlmHiddenStateQuery::flux2(dev.prompt.clone(), Flux2EncoderProfile::Dev);
+        assert_eq!(already.prompt, dev.prompt);
+
+        // Klein profiles do not receive Mistral's SYSTEM_MESSAGE wrapper.
+        let k9 = LlmHiddenStateQuery::flux2("paper lantern", Flux2EncoderProfile::Klein9B);
+        assert_eq!(k9.prompt, "paper lantern");
+        let k4 = LlmHiddenStateQuery::flux2("paper lantern", Flux2EncoderProfile::Klein4B);
+        assert_eq!(k4.prompt, "paper lantern");
+    }
+
+    #[test]
+    fn ltx25_gemma_uses_raw_interleaved_packing_and_qwen_image_2_always_sets_mode() {
+        let ltx = LlmHiddenStateQuery::ltx25_gemma("ocean waves at dawn", 48, 1024, Some(188_160));
+        assert_eq!(ltx.gemma4_all_layers, Some(48));
+        assert_eq!(ltx.packing.as_deref(), Some("gemma_interleaved"));
+        let ltx_wire = ltx.to_prepare_payload();
+        assert_eq!(ltx_wire["packing"], json!("gemma_interleaved"));
+        assert_eq!(ltx_wire["gemma4_all_layers"], json!(48));
+
+        // Qwen-Image 2.1 T2I (0 references) MUST still set qwen3vl_mode = "qwen_image_2".
+        let q2_t2i = LlmHiddenStateQuery::qwen_image_2("ceramic teapot", vec![], 0, Some(4096));
+        assert_eq!(q2_t2i.qwen3vl_mode, Some(Qwen3VlMode::QwenImage2));
+        let q2_t2i_wire = q2_t2i.to_prepare_payload();
+        assert_eq!(q2_t2i_wire["qwen3vl_mode"], json!("qwen_image_2"));
+        assert_eq!(q2_t2i_wire["return_image_pad_mask"], json!(true));
+        assert!(q2_t2i_wire.get("drop_idx").is_none());
+
+        // Qwen-Image 2.1 Edit (1+ references) ALSO sets qwen3vl_mode = "qwen_image_2".
+        let img = LlmRefMedia::Image(LlmRgbImage::new(2, 2, vec![0u8; 12]).unwrap());
+        let q2_edit =
+            LlmHiddenStateQuery::qwen_image_2("make sky twilight", vec![img], 0, Some(4096));
+        assert_eq!(q2_edit.qwen3vl_mode, Some(Qwen3VlMode::QwenImage2));
+        let q2_edit_wire = q2_edit.to_prepare_payload();
+        assert_eq!(q2_edit_wire["qwen3vl_mode"], json!("qwen_image_2"));
+        assert_eq!(
+            serde_json::to_string(&Qwen3VlMode::QwenImage2).unwrap(),
+            "\"qwen_image_2\""
+        );
+    }
+}

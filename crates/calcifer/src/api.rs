@@ -157,7 +157,9 @@ impl Api {
         let mut stopping = self.stopping.write().await;
         let was_stopping = *stopping;
         *stopping = true;
-        if let Err(error) = tokio::task::block_in_place(|| crate::project::vault::close_all(self)) {
+        // Each vault waits its turn as an explicit lock does: a person waits on `cozy restart`.
+        let until = std::time::Instant::now() + crate::project::vault::LOCK_DRAIN;
+        if let Err(error) = tokio::task::block_in_place(|| crate::project::vault::close_all(self, until)) {
             *stopping = was_stopping || keep_admission_closed;
             return Err(error);
         }
@@ -449,7 +451,10 @@ async fn guard(
     // Nothing under /v1 is a page: whatever it holds (a package's preview, a run's output, a file of a project) runs in no origin of
     // Calcifer's, even opened as a URL; an SVG, which can carry script, runs none at all.
     if api_route {
-        let svg = headers.get(header::CONTENT_TYPE).and_then(|kind| kind.to_str().ok()).is_some_and(|kind| kind.starts_with("image/svg"));
+        let svg = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|kind| kind.to_str().ok())
+            .is_some_and(|kind| kind.trim_start().to_ascii_lowercase().starts_with("image/svg"));
         let mut policy = headers.get(header::CONTENT_SECURITY_POLICY).and_then(|policy| policy.to_str().ok()).unwrap_or_default().to_owned();
         for directive in ["sandbox"].into_iter().chain(svg.then_some("script-src 'none'")) {
             if !policy.split(';').any(|held| held.trim() == directive) {
@@ -499,13 +504,13 @@ async fn admit(State(api): State<Arc<Api>>, ConnectInfo(peer): ConnectInfo<Peer>
     request.extensions_mut().insert(client);
     let process = request.headers().get(PROCESS_HEADER).and_then(|value| value.to_str().ok()).unwrap_or_default();
     api.activity.note(if page { "page" } else { process });
-    // Served until its answer is made (a stream's body is the open page's, not this); `/v1/activity` counts no one.
+    // Served until its answer is made (an SSE stream's body is counted via `held_open`, not `requests`); `/v1/activity` counts no one.
     let _serving = (request.uri().path() != "/v1/activity").then(|| Counted::of(&api.activity.requests));
     // A read is answered while Calcifer stops: a HEAD's refusal would lose its body.
     if matches!(*request.method(), Method::GET | Method::HEAD) || request.uri().path() == "/v1/down" {
         let response = next.run(request).await;
         let stream = response.headers().get(header::CONTENT_TYPE).is_some_and(|kind| kind.as_bytes().starts_with(b"text/event-stream"));
-        return match page && stream {
+        return match stream {
             true => api.activity.held_open(response),
             false => response,
         };
@@ -520,7 +525,11 @@ async fn admit(State(api): State<Arc<Api>>, ConnectInfo(peer): ConnectInfo<Peer>
     request.extensions_mut().insert(lease.clone());
     let response = next.run(request).await;
     drop(lease);
-    response
+    let stream = response.headers().get(header::CONTENT_TYPE).is_some_and(|kind| kind.as_bytes().starts_with(b"text/event-stream"));
+    match stream {
+        true => api.activity.held_open(response),
+        false => response,
+    }
 }
 
 /// The `Idempotency-Key` a durable ask is recorded under; required.
@@ -857,7 +866,8 @@ impl Activity {
         seen.iter().filter(|(client, _)| asker.is_empty() || client.as_str() != asker).map(|(_, at)| *at).max()
     }
 
-    /// `response`, a page's stream, counted among the open pages while its body lives.
+    /// `response`, an open SSE stream (page or CLI), counted while its body lives so another
+    /// cozy version will not auto-restart Calcifer mid-stream.
     fn held_open(&self, response: Response) -> Response {
         let open = Counted::of(&self.pages);
         let (parts, body) = response.into_parts();
@@ -976,9 +986,11 @@ impl Follow {
             }
             if self.inert { return None; }
             // An ended run's stream waits only for its outputs to land (or a store it cannot read).
-            let owed = self.store().and_then(|store| store.outputs_to_export(self.id.as_str()));
-            if self.ended && !owed.is_ok_and(|outputs| !outputs.is_empty()) {
-                return None;
+            if self.ended {
+                let owed = self.store().and_then(|store| store.outputs_to_export(self.id.as_str()));
+                if !owed.is_ok_and(|outputs| !outputs.is_empty()) {
+                    return None;
+                }
             }
             tokio::select! {
                 received = self.tail.recv() => match received {

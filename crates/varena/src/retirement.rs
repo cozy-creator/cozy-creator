@@ -13,6 +13,20 @@ pub(crate) enum Job {
     Pin { _pin: Pin, failure: Error },
     Handle(u64),
     Owner(#[allow(dead_code)] abi::Owned),
+    #[cfg(test)]
+    TestDrop(#[allow(dead_code)] TestDropGuard),
+}
+
+#[cfg(test)]
+pub(crate) struct TestDropGuard(Option<Box<dyn FnOnce() + Send>>);
+
+#[cfg(test)]
+impl Drop for TestDropGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
 }
 
 impl Job {
@@ -23,6 +37,8 @@ impl Job {
             Self::Pin { failure, .. } => Err(failure.clone()),
             Self::Handle(id) => abi::retire_handle(*id),
             Self::Owner(_) => Ok(true),
+            #[cfg(test)]
+            Self::TestDrop(_) => Ok(true),
         }
     }
     fn failed(&mut self, error: &Error) {
@@ -154,9 +170,17 @@ fn run(retirer: Arc<Retirer>, receiver: mpsc::Receiver<Job>) {
             match result {
                 Ok(Ok(false)) => index += 1,
                 Ok(Ok(true)) => {
-                    drop(pending.swap_remove(index));
+                    let job = pending.swap_remove(index);
+                    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(job)));
                     retirer.queued.fetch_sub(1, Ordering::Relaxed);
-                    retirer.retired.fetch_add(1, Ordering::Relaxed);
+                    match dropped {
+                        Ok(()) => {
+                            retirer.retired.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(_) => {
+                            abi::note_failure(&Error::Poisoned("retirement drop panicked".into()));
+                        }
+                    }
                     quiet = 0;
                 }
                 failure => {
@@ -168,6 +192,59 @@ fn run(retirer: Arc<Retirer>, receiver: mpsc::Receiver<Job>) {
                     quarantine(pending.swap_remove(index), &error);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Condvar;
+
+    #[test]
+    fn panicking_drop_does_not_kill_retirer_thread() {
+        prepare().expect("start retirer thread");
+        let before = stats().expect("stats before");
+
+        // Job 1: poll returns Ok(true), then Drop panics.
+        defer(Job::TestDrop(TestDropGuard(Some(Box::new(|| {
+            panic!("simulated panicking owner destructor");
+        })))));
+
+        // Job 2: must still be polled and dropped by the same surviving retirer thread.
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal = Arc::clone(&done);
+        defer(Job::TestDrop(TestDropGuard(Some(Box::new(move || {
+            let (lock, cvar) = &*signal;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        })))));
+
+        let (lock, cvar) = &*done;
+        let guard = lock.lock().unwrap();
+        let (guard, timeout) = cvar
+            .wait_timeout_while(guard, Duration::from_secs(5), |finished| !*finished)
+            .unwrap();
+        assert!(
+            *guard && !timeout.timed_out(),
+            "retirer thread must survive a panicking Drop and complete subsequent jobs"
+        );
+
+        // Wait briefly for stats update after Drop returns.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let after = stats().expect("stats after");
+            if after.queued == 0 && after.retired > before.retired {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected queued == 0 and retired >= {}, got queued={} retired={}",
+                before.retired + 1,
+                after.queued,
+                after.retired,
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }

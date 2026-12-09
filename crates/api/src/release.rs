@@ -1,4 +1,4 @@
-//! Which release a name resolves to: one rule for Calcifer and TensorD, for packages and models (xs-183, cl-952, se-128, cl-1109).
+//! Which release a name resolves to: one rule for Calcifer and Engine, for packages and models (xs-183, cl-952, se-128, cl-1109).
 //! A package or model asked with no release takes its newest final, as pip does (`tensorfs::format::newest_by`), on every machine:
 //! a pre- or dev release (`0.13.0rc2`, `1.1.0-rc.1`) only when it is named exactly, or when there is no final at all.
 //!
@@ -56,7 +56,7 @@ pub fn newest_listed<'a, R: 'a>(releases: impl IntoIterator<Item = &'a R, IntoIt
 /// every build of it keeps a project's call in its project (per-call scratch). A project's run on an older Runtime moves its machine up
 /// first; held by hand, it is refused. A candidate or source build (`0.47.0.dev0+dev.g…`) meets it. Bump it with the Runtime's minor
 /// when a cozy minor is released (the RC's cozy-runtime pyproject, `0.<n>.0.dev0`).
-pub const RUNTIME_MINOR: &str = ">=0.48.0.dev0";
+pub const RUNTIME_MINOR: &str = ">=0.50.0.dev0";
 
 /// `needs` with this cozy's Runtime minor (`RUNTIME_MINOR`) added: what a project's run needs of its Runtime.
 pub fn for_project(needs: Option<VersionSpecifiers>) -> VersionSpecifiers {
@@ -290,7 +290,7 @@ pub fn takes(needs: &VersionSpecifiers, machine: &Machine<'_>) -> Takes {
     }
 }
 
-/// Whether a `tensorfs` requirement admits a TensorFS of `series`'s minor or older: what a TensorD of the cozy that builds
+/// Whether a `tensorfs` requirement admits a TensorFS of `series`'s minor or older: what an engine of the cozy that builds
 /// TensorFS `series` speaks (a newer one speaks an older TensorFS's protocol, never a newer one's). None admits any.
 pub fn admits_series(requirement: Option<&VersionSpecifiers>, series: &str) -> bool {
     let (Some(requirement), Ok(ours)) = (requirement, Version::from_str(series)) else { return true };

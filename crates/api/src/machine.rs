@@ -33,8 +33,8 @@ pub const LOCAL_PRIVATE_MARKER: &str = ".vault-local-execution.json";
 /// The computer a request comes from, as it names itself (its host name): what Status says sent each run (`Queued::client`, cl-1193).
 pub const CLIENT: &str = "cozy-client";
 
-/// A project's machine area in its own storage (`DIR`): TensorD's state for the project's runs.
-/// Its journal, results and objects are the project's. What `rebuildable` names TensorD makes
+/// A project's machine area in its own storage (`DIR`): the engine's state for the project's runs.
+/// Its journal, results and objects are the project's. What `rebuildable` names the engine makes
 /// again on next use, so a storage conversion leaves it out.
 pub mod project_area {
     pub const DIR: &str = ".vault-machine";
@@ -65,7 +65,7 @@ pub mod project_area {
 
     const REBUILT: [&str; 16] = [GENERATIONS, EDITABLE, EXECUTORS, HOME, KERNELS, JIT, TMP, UV_CACHE, UV_TOOLS, PYTHON, CONFIG, DATA, STATE, CACHE, BYTECODE, MATPLOTLIB];
 
-    /// Whether `name`, an entry of the area, is one TensorD recreates when it is gone.
+    /// Whether `name`, an entry of the area, is one the engine recreates when it is gone.
     pub fn rebuildable(name: &str) -> bool {
         REBUILT.contains(&name) || name == TORCH_STAGING || name.strip_prefix(TORCH_BASE).is_some_and(|version| !version.is_empty())
     }
@@ -78,7 +78,6 @@ pub mod project_area {
 
 /// The strict project-owned execution contract. Older partial-private endpoints are not substitutes.
 pub const PROJECT_EXECUTION_PREFIX: &str = "/v1/project-execution";
-pub type ProjectExecutionScope = LocalPrivateStorage;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectExecutionCapabilities {
@@ -310,7 +309,7 @@ pub struct LogLines {
     pub text: String,
 }
 
-/// When a log's line was written, unix ms: its first word, an RFC 3339 instant (TensorD's own log) or Unix seconds (the TensorFS
+/// When a log's line was written, unix ms: its first word, an RFC 3339 instant (the engine's own log) or Unix seconds (the TensorFS
 /// and memory logs). A line that carries none goes with the line before it.
 pub fn log_stamp(line: &str) -> Option<i64> {
     let word = line.split_whitespace().next()?;
@@ -849,7 +848,7 @@ pub struct RunState {
 /// How ready a machine is for a predicted request (cl-1123): `planning` (its request not planned yet), `installing`, `downloading`,
 /// `ready` (its weights here), `loading`
 /// (its executor starting and its weights going onto a GPU), `loaded` (they are there: its first step loads nothing), `evicted`
-/// (a run took that GPU memory since), `running`, `done`. `done`/`total` count what the stage counts, in bytes; `reason` says why
+/// (a run took that GPU memory since). `done`/`total` count what the stage counts, in bytes; `reason` says why
 /// it stops where it is (`refused`: the machine won't make it ready, and why).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -896,8 +895,8 @@ pub struct Progress {
     /// The number of the run's newest preview (`path::PREVIEW`), from 1; 0: none.
     #[serde(skip_serializing_if = "no_preview")]
     pub preview: u64,
-    /// The downloads it waits on (cl-1205), by their `Operation::id` in `StatusFrame::activity`: while it does, `stage` says so and
-    /// its bytes are theirs, never its own.
+    /// The downloads it waits on (cl-1205) and the installs another job builds (cl-1218), by their `Operation::id` in
+    /// `StatusFrame::activity`, installs first: while it does, `stage` says so and its bytes are theirs, never its own.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<String>,
 }
@@ -1068,11 +1067,12 @@ pub struct Upcoming {
     pub jobs: Vec<Predicted>,
 }
 
-/// `PUT /v1/prepare` (cl-967): what the caller expects demand for here with no job yet, its whole set, replacing its last: its
+/// `PUT /v1/prepare` (cl-967): what the caller expects demand for here with no job yet, its whole list, replacing its last: its
 /// guesses (cl-1104: what a render of a box would run, from the moment a tool is on it), and many shots of one function queued
 /// elsewhere with this machine new. Each behind every upcoming job and every run's guesses, and no job: it holds no rental, gives
-/// the install line and the disk to any run, and what only it brought is the first to go. One the set drops stops once what the
-/// set replaced it with is in the download line, so what both read never stops; what landed stays.
+/// the install line and the disk to any run, and what only it brought is the first to go. One the list drops stops once what the
+/// list replaced it with is in the download line, so what both read never stops; what landed stays. The likeliest asked next comes
+/// first (cl-1278): the machine downloads what each item needs in the list's order, and a new list moves the items it holds.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prepare {
@@ -1114,18 +1114,32 @@ pub struct EstimateJob {
     pub size: JobSize,
     /// The user's GPU count; 0: the machine chooses.
     pub gpus: u32,
-    /// It builds a model on a GPU, itself or a call it makes: a machine with none can't run it.
+    /// It builds a model on a GPU, itself or a call it makes: a machine with none takes it only on a time that stands on something.
     pub gpu: bool,
-    /// The caller's time for it on one GPU of this kind, from runs elsewhere; 0: none. Used when
-    /// this machine has measured none of the function.
-    pub prior_ms: u64,
-    /// How many of this machine's own runs `prior_ms` is, which its frame doesn't time (a project's private runs, cl-1047): its quote
+    /// The caller's runs of it at one GPU on this machine, else on others of its kind, newest first: what it is timed by where this
+    /// machine has measured none of the function, scaled to its size as the machine's own are (`estimate::Shape`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prior: Vec<TimedRun>,
+    /// How many of this machine's own runs `prior` is, which its frame doesn't time (a project's private runs, cl-1047): its quote
     /// is then Measured. 0: runs elsewhere.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub prior_runs: u32,
     /// The soonest it can start, ms from now: when what it reads is made.
     #[serde(skip_serializing_if = "is_zero")]
     pub after_ms: u64,
+    /// What it reads is made at a time unknown, after work nothing times: so is its start.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub after_untimed: bool,
+    /// Its time on one GPU of this machine by its function's own formula over its benchmark rows (`needs::Cost::on`, cl-1286), and
+    /// what that stands on: what it is timed by where the machine has no runs of it. None: it declares none, or none gives a time here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formula_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formula_basis: Option<Basis>,
+    /// That formula's time here at each size its runs ran at, here and on the caller's other machines (`prior` too): how they scale to
+    /// its size (`estimate::Shape`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub formula_at: Vec<(JobSize, f64)>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -1156,32 +1170,57 @@ pub struct ModelRef {
     /// fetches. None: all it reads of it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<String>,
+    /// The lane it runs at, as the Hub's placement or its slot names it; empty: the machine's pick, unknown here. Its function's
+    /// benchmark rows are read at this lane (cl-1279).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub lane: String,
+    /// It was chosen over its slot's default (a box's model, `--model`): rows naming no model, the default's, don't time it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub picked: bool,
 }
 
-/// What a job makes, in the units a function's time scales with; each unknown one is absent.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// What a job makes, by the variables a function's time scales with: its function's own (`estimate.size`, cl-1286: `needs::Cost`),
+/// else those `of` guesses from its input (each above 0). A declared one may be 0, a switch off, which no ratio scales by; each unknown
+/// one is absent.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct JobSize {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub megapixels: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frames: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub steps: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tokens: Option<u64>,
-    /// Its media's seconds: every `duration` in its input, summed (a shot's beats).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub seconds: Option<f64>,
+    #[serde(flatten)]
+    pub values: std::collections::BTreeMap<String, f64>,
     /// The pictures and videos it reads, where its caller counted them (a box's mentions and slots): no unit of its time, but which
     /// measured request it is most like (`estimate::References`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refs: Option<u32>,
 }
 
+/// On the wire a whole value is written whole, and `frames`, `steps` and `tokens` always are (rounded): a cozy before named variables
+/// reads those three as integers in a Status frame, and the Hub refuses a row whose request has them otherwise.
+impl Serialize for JobSize {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        for (name, n) in &self.values {
+            let whole = matches!(name.as_str(), "frames" | "steps" | "tokens") || n.fract() == 0.0;
+            match whole && n.abs() < 9.0e15 {
+                true => map.serialize_entry(name, &(n.round() as i64))?,
+                false => map.serialize_entry(name, n)?,
+            }
+        }
+        if let Some(refs) = self.refs {
+            map.serialize_entry("refs", &refs)?;
+        }
+        map.end()
+    }
+}
+
 impl JobSize {
-    /// A run's size as its input says: `megapixels`, else `width` by `height`; `frames`, `steps`,
-    /// `tokens`, and every `duration` summed. The one reading, for callers and the machine's history alike.
+    /// Its variable `name`.
+    pub fn get(&self, name: &str) -> Option<f64> {
+        self.values.get(name).copied()
+    }
+
+    /// The guess, for a function that declares no size: `megapixels`, else `width` by `height`; `frames`, `steps`, `tokens`, and
+    /// `seconds`, every `duration` summed. For callers and the machine's history alike.
     pub fn of(input: &serde_json::Value) -> Self {
         fn durations(value: &serde_json::Value) -> f64 {
             match value {
@@ -1199,26 +1238,19 @@ impl JobSize {
         let number = |key: &str| input.get(key).and_then(serde_json::Value::as_f64).filter(|n| *n > 0.0);
         let count = |key: &str| input.get(key).and_then(serde_json::Value::as_u64).filter(|n| *n > 0);
         let seconds = durations(input);
-        JobSize {
-            megapixels: number("megapixels").or_else(|| Some(number("width")? * number("height")? / 1e6)),
-            frames: count("frames"),
-            steps: count("steps"),
-            tokens: count("tokens"),
-            seconds: (seconds > 0.0).then_some(seconds),
-            refs: None,
-        }
+        let guessed = [
+            ("megapixels", number("megapixels").or_else(|| Some(number("width")? * number("height")? / 1e6))),
+            ("frames", count("frames").map(|n| n as f64)),
+            ("steps", count("steps").map(|n| n as f64)),
+            ("tokens", count("tokens").map(|n| n as f64)),
+            ("seconds", (seconds > 0.0).then_some(seconds)),
+        ];
+        JobSize { values: guessed.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))).collect(), refs: None }
     }
 
-    /// How much longer `self` takes than `other`: the product of each unit both know.
+    /// How much longer `self` takes than `other`: the product of each variable both know above 0 (a switch off scales nothing).
     pub fn ratio(&self, other: &JobSize) -> f64 {
-        let each = [
-            self.megapixels.zip(other.megapixels),
-            self.frames.zip(other.frames).map(|(a, b)| (a as f64, b as f64)),
-            self.steps.zip(other.steps).map(|(a, b)| (a as f64, b as f64)),
-            self.tokens.zip(other.tokens).map(|(a, b)| (a as f64, b as f64)),
-            self.seconds.zip(other.seconds),
-        ];
-        each.into_iter().flatten().filter(|(_, b)| *b > 0.0).map(|(a, b)| a / b).product()
+        (self.values.iter()).filter_map(|(name, a)| Some((*a, other.get(name)?))).filter(|(a, b)| *a > 0.0 && *b > 0.0).map(|(a, b)| a / b).product()
     }
 }
 
@@ -1230,7 +1262,8 @@ pub struct Quote {
     pub key: String,
     /// It can run here at all; one that can't has no times.
     pub fits: bool,
-    /// Why it can't: `gpu_lost`, `machine_disk_full` (its weights, the disk).
+    /// Why it can't: `gpu_lost`, `no_gpu` (none, and nothing measured says it runs without one), `machine_disk_full` (its weights,
+    /// the disk).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Reason>,
     /// With `machine_disk_full`, the bytes its disk lacks for them, after all the store could free (cl-1175).
@@ -1238,8 +1271,10 @@ pub struct Quote {
     pub short_bytes: u64,
     /// The GPUs it would run on; 0: none.
     pub width: u32,
-    pub start_ms: u64,
-    pub finish_ms: u64,
+    /// When it would start and finish, ms from now. None: it can't run here, or unknown: its time, or that of a run it waits for,
+    /// stands on nothing measured.
+    pub start_ms: Option<u64>,
+    pub finish_ms: Option<u64>,
     /// Its code's install and, its weights not here, their download and load onto the GPUs: part of `start_ms`.
     pub prepare_ms: u64,
     /// How many runs and jobs start here before it.
@@ -1268,7 +1303,7 @@ pub enum Basis {
     /// card, scaled to this one by how the two compare across the functions both were measured on, else by the Hub's spec speeds
     /// (`References::time`; Paul 11-15, "a rough guess"). Never counted as measured.
     Scaled,
-    /// Nothing: a minute is assumed.
+    /// Nothing measured relates to it: its time is unknown.
     #[default]
     None,
 }
@@ -1288,9 +1323,9 @@ pub struct StatusFrame {
     pub version: String,
     /// The commit its `cozy` binary was built from.
     pub commit: String,
-    /// Its binary arrived by a dev update (`cozy machine update --tensord <path>`), not a release.
+    /// Its binary arrived by a dev update (`cozy machine update --engine <path>`), not a release.
     pub dev: bool,
-    /// The RFC 7638 thumbprint of this TensorD's workload key, made at its start and held in memory
+    /// The RFC 7638 thumbprint of this engine's workload key, made at its start and held in memory
     /// only: what its runs' capabilities bind (cl-675).
     pub workload_key: String,
     /// This boot's readiness facts (JSON, base64), which a Hub binds to the leaf it pinned at the
@@ -1331,6 +1366,10 @@ pub struct StatusFrame {
     /// The PyTorch its packages use (`2.15.0+cu132`): its image's, else its own base's; empty while a machine with no
     /// image holds none.
     pub torch: String,
+    /// Native executor backend advertised by this machine (`"strassen"` on zero-Python Strassen
+    /// pods); empty from older machines or default Python/auto machines.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub executor_backend: String,
     /// The caller's held package installations.
     pub environments: Vec<Environment>,
     /// The filesystem holding the machine's store.
@@ -1363,8 +1402,8 @@ pub struct StatusFrame {
     pub objects_batch: bool,
     /// Each native kernel's verdict on this machine's cards, as the Runtime keeps it.
     pub kernels: Vec<KernelVerdict>,
-    /// The TensorD service's process (not its stable parent, a pod's PID 1).
-    pub tensord_pid: u32,
+    /// The engine service's process (not its stable parent, a pod's PID 1).
+    pub engine_pid: u32,
     /// While the machine starts: the step it is on, answered before anything else, so a
     /// watcher tells a slow start from none. Absent once it serves.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1399,6 +1438,10 @@ pub struct StatusFrame {
     pub resident: Vec<Resident>,
     /// Weights' arrival, bytes a second, once 1 GiB came; 0 before.
     pub link_bytes_per_s: f64,
+    /// What its downloads read off its datacenter's NFS drive, which they read before their origin (cl-1282), bytes a second, once
+    /// 1 GiB came; 0 before. None: it has no drive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drive_bytes_per_s: Option<f64>,
     /// The most GPUs side by side in service: the widest a root runs at.
     pub serving_gpus: u32,
     /// Its GPUs talk over NVLink.
@@ -1473,6 +1516,9 @@ pub struct Queued {
     pub models: Vec<String>,
     /// Its weights' bytes still to come, its calls' included.
     pub bytes_left: u64,
+    /// Of them, those its machine's NFS drive holds (cl-1282).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub drive_left: u64,
     /// The caller sent it (cl-1193).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
@@ -1514,6 +1560,9 @@ pub struct Read {
     pub checkpoint: String,
     pub bytes: u64,
     pub missing: u64,
+    /// Of `missing`, those its machine's NFS drive holds (cl-1282).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub drive: u64,
     /// Each component, as runs of the function read it (cl-1104): two boxes of one function may read different ones of a checkpoint,
     /// and a quote of each counts its own (`ModelRef::components`). None: its header isn't here.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1527,16 +1576,20 @@ pub struct ReadComponent {
     pub name: String,
     pub bytes: u64,
     pub missing: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub drive: u64,
 }
 
 impl Read {
-    /// Of what it names, the bytes of `components` and of them those missing; None when it doesn't name each of them. None asked: all.
-    pub fn of(&self, components: &[String]) -> Option<(u64, u64)> {
+    /// Of what it names, the bytes of `components`, of them those missing, and of those the ones on its machine's NFS drive; None
+    /// when it doesn't name each of them. None asked: all.
+    pub fn of(&self, components: &[String]) -> Option<(u64, u64, u64)> {
         if components.is_empty() || self.components.is_empty() {
-            return Some((self.bytes, self.missing));
+            return Some((self.bytes, self.missing, self.drive));
         }
         let parts: Vec<&ReadComponent> = self.components.iter().filter(|part| components.contains(&part.name)).collect();
-        (parts.len() == components.len()).then(|| (parts.iter().map(|part| part.bytes).sum(), parts.iter().map(|part| part.missing).sum()))
+        let sum = |of: fn(&ReadComponent) -> u64| parts.iter().map(|part| of(part)).sum();
+        (parts.len() == components.len()).then(|| (sum(|part| part.bytes), sum(|part| part.missing), sum(|part| part.drive)))
     }
 }
 
@@ -1628,13 +1681,13 @@ pub struct Operation {
     pub started_at_unix_ms: i64,
     /// The runs waiting on it, by the caller's ids: a call's root, the run its caller knows. Only the caller's own.
     pub runs: Vec<String>,
-    /// The runs waiting on it the caller can't read (another project's, another client's), counted: a download is the machine's,
-    /// listed to every caller (cl-1205; Paul: models are machine-wide, projects isolate files and runs).
+    /// The runs waiting on it the caller can't read (another project's, another client's), counted: a download or an install is the
+    /// machine's, listed to every caller (cl-1205, cl-1218; Paul: packages and models are machine-wide, projects isolate files and runs).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub unnamed: u32,
 }
 
-/// Why nothing can run on a machine (`StatusFrame::broken`, cl-977). `code` is the state: `stuck_in_driver`, the TensorD
+/// Why nothing can run on a machine (`StatusFrame::broken`, cl-977). `code` is the state: `stuck_in_driver`, the engine
 /// before this one can't exit (it is in `stuck`) and a fresh process can't open its GPUs; Calcifer's own, for a rental that
 /// hasn't answered since an update restarted it, `silent_after_update`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1645,9 +1698,9 @@ pub struct Broken {
     pub message: String,
 }
 
-/// `StuckProcess::command` of the TensorD before a machine's own that can't exit (cl-977): a word of TensorD's, not a process's, so
+/// `StuckProcess::command` of the engine before a machine's own that can't exit (cl-977): a word of the engine's, not a process's, so
 /// it is shown where commands aren't.
-pub const STUCK_TENSORD: &str = "the TensorD before this one";
+pub const STUCK_ENGINE: &str = "the engine before this one";
 
 /// A killed process in uninterruptible sleep (`D`: a driver after an Xid, a hung network
 /// filesystem): it exits once that wait ends.
@@ -1767,6 +1820,9 @@ pub struct Checkpoint {
     /// Its closure's bytes, and of them those held.
     pub bytes: u64,
     pub held_bytes: u64,
+    /// Of those not held, the ones its machine's NFS drive holds (cl-1282).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub drive_bytes: u64,
 }
 
 /// One GPU, as measured at boot: identity, memory, driver and family.
@@ -1788,7 +1844,7 @@ pub struct Gpu {
     /// It drives a display now: a run on it slows the screen (cl-796, cl-897).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub display: bool,
-    /// TensorD's page accounting of its memory manager on it.
+    /// The engine's page accounting of its memory manager on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<GpuMemory>,
     /// Why nothing is placed on it now (cl-935): its memory held by a process stuck in the kernel, or in use at the
@@ -1935,5 +1991,40 @@ impl Disk {
     pub fn short_of(&self, biggest: u64) -> Option<u64> {
         let needs = biggest.max(self.total_bytes / 10);
         (self.total_bytes > 0 && self.room() < needs).then_some(needs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_frame_executor_backend_serde_is_wire_backward_compatible() {
+        // Older machines omit `executor_backend`; it must deserialize cleanly as empty string.
+        let legacy_json = serde_json::json!({
+            "worker_id": "w-legacy",
+            "version": "0.28.0",
+            "phase": "ready"
+        });
+        let legacy: StatusFrame = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.worker_id, "w-legacy");
+        assert!(legacy.executor_backend.is_empty());
+
+        // Empty `executor_backend` is omitted on the wire.
+        let default_wire = serde_json::to_value(&legacy).unwrap();
+        assert!(default_wire.get("executor_backend").is_none());
+
+        // `"strassen"` serializes and round-trips faithfully.
+        let strassen = StatusFrame {
+            worker_id: "w-strassen".into(),
+            version: "0.29.0-dev".into(),
+            phase: "ready".into(),
+            executor_backend: "strassen".into(),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&strassen).unwrap();
+        assert_eq!(wire["executor_backend"], "strassen");
+        let parsed: StatusFrame = serde_json::from_value(wire).unwrap();
+        assert_eq!(parsed.executor_backend, "strassen");
     }
 }

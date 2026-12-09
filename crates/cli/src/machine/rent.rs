@@ -5,7 +5,7 @@ use std::{
 };
 
 use api::{
-    calcifer::{Ended, Machine, MachineKind, MachineState, NewMachine, Quote, RentalSkus, Rented, RunQuote},
+    calcifer::{Agreed, Ended, Machine, MachineKind, MachineState, NewMachine, Quote, RentalSkus, Rented, RunQuote},
     config::Origin,
     error::{Error, Kind},
 };
@@ -30,11 +30,22 @@ pub(crate) struct Rent {
     /// Choose the GPU provider.
     #[arg(long, requires = "sku", value_parser = ["runpod", "vast"])]
     provider: Option<String>,
+    /// Worker container image override (e.g. `strassen-cu132-linux-x86`).
+    #[arg(long, requires = "sku", value_name = "IMAGE")]
+    image: Option<String>,
 }
 
 pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
     let hub = ctx.hub();
     let provider = rent.provider.clone();
+    let image = rent
+        .image
+        .clone()
+        .or_else(|| std::env::var("COZY_RENTAL_IMAGE").ok())
+        .and_then(|value| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
     let Some(sku) = rent.sku else {
         return catalog(ctx, hub).await;
     };
@@ -50,6 +61,7 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
         provider: provider.clone(),
         agreed,
         ssh_key: ssh_key.clone(),
+        image: image.clone(),
     };
     let calcifer = ctx.calcifer().await?;
     // The Hub's price for exactly this order, agreed before it is placed or resumed. Calcifer
@@ -268,6 +280,16 @@ pub(crate) fn agree(ctx: &Context, quoted: &RunQuote) -> Result<bool, Error> {
     Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes"))
 }
 
+/// The price a `new` run's or render's quote was agreed at (`agree`): none for one that rents nothing. Declined, it is refused
+/// `quote_declined`, saying what wasn't sent.
+pub(crate) fn agreed(ctx: &Context, quoted: Option<&RunQuote>, unsent: &str) -> Result<Option<Agreed>, Error> {
+    let Some(quoted) = quoted else { return Ok(None) };
+    if !agree(ctx, quoted)? {
+        return Err(Error::new(Kind::Usage, "quote_declined", format!("nothing was rented and {unsent}")));
+    }
+    Ok(Some(quoted.quote.agreed))
+}
+
 /// What following an order came to: its machine ready, or the follower stopped (and said so)
 /// while the order goes on.
 pub(crate) enum Followed {
@@ -418,7 +440,7 @@ async fn stopped() {
 /// and how to find and end it.
 fn unfollowed(ctx: &Context, machine: &Machine, lost: Option<Error>) -> Followed {
     let name = machine.handle();
-    let why = lost.map(|e| e.message);
+    let why = lost.map(|e| e.into_message());
     if ctx.json {
         output::ndjson(&serde_json::json!({
             "type": "rental.unfollowed",
@@ -499,4 +521,35 @@ async fn catalog(ctx: &Context, hub: &Origin) -> Result<ExitCode, Error> {
         true => output::say(ctx, "No machine is for rent on this Hub right now."),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        rent: Rent,
+    }
+
+    #[test]
+    fn rent_cli_parses_optional_image_flag() {
+        let without = TestCli::try_parse_from(["rent", "rtx-5090"]).unwrap();
+        assert_eq!(without.rent.sku.as_deref(), Some("rtx-5090"));
+        assert_eq!(without.rent.image, None);
+
+        let with_image =
+            TestCli::try_parse_from(["rent", "rtx-5090", "--image", "strassen-cu132-linux-x86"])
+                .unwrap();
+        assert_eq!(with_image.rent.sku.as_deref(), Some("rtx-5090"));
+        assert_eq!(
+            with_image.rent.image.as_deref(),
+            Some("strassen-cu132-linux-x86")
+        );
+
+        // `--image` requires `sku`, matching `--gpus` / `--disk-gb` / `--provider`.
+        assert!(TestCli::try_parse_from(["rent", "--image", "strassen-cu132-linux-x86"]).is_err());
+    }
 }

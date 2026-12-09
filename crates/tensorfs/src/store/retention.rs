@@ -10,16 +10,17 @@
 //! keeps them and `snapshots/<name>/` for [`TTL`]; a use a live hold names is in use now. On a low
 //! disk the least recently used go first. Nothing is pinned, by hand or forever.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{self, ThreadId};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use platform::durable::FileId;
 use serde::{Deserialize, Serialize};
 
 use super::gc::Collected;
@@ -35,15 +36,15 @@ pub(super) const GUESSED: &str = ".guessed";
 /// The most a collection that bytes wait on waits for the fence's readers, who hold it only between reading metadata and
 /// holding what it names.
 const FENCE_WAIT: Duration = Duration::from_secs(30);
-/// The most an admit waits for the holds of processes `on_short` ended to go as they exit.
-const HOLDS_WAIT: Duration = Duration::from_secs(10);
 
-/// Digests kept while a process holds them: never unlocked by hand, so a forked child that
-/// inherited the descriptor keeps holding them until it exits or execs.
+/// Digests kept while a holder is alive (`holds/<pid>-<n>` under an exclusive lock).
+/// Dropping the `Hold` unlinks its hold file cleanly so non-GC stores (`origin`) never leak
+/// dead hold files; a crashed process's stale hold file is reaped by the next exclusive GC.
 #[derive(Debug)]
 pub struct Hold {
     store: Store,
-    file: File,
+    path: PathBuf,
+    file: Option<File>,
     held: Mutex<BTreeSet<String>>,
 }
 
@@ -61,7 +62,13 @@ impl Hold {
                 Err(e) => return Err(fail("create", &path)(e)),
             };
             file.lock().map_err(fail("lock", &path))?;
-            let hold = Hold { store: store.clone(), file, held: Mutex::default() };
+            // Verify the locked file still names `path` (retry if unlinked or replaced before lock).
+            match (FileId::of(&file), FileId::at(&path)) {
+                (Ok(held), Ok(named)) if held == named => {}
+                (Ok(_), Ok(_)) | (_, Err(_)) => continue,
+                (Err(e), _) => return Err(platform("stat", &path)(e)),
+            }
+            let hold = Hold { store: store.clone(), path, file: Some(file), held: Mutex::default() };
             hold.extend(digests)?;
             return Ok(Arc::new(hold));
         }
@@ -83,9 +90,31 @@ impl Hold {
                 held.insert(digest);
             }
         }
-        (&self.file)
-            .write_all(lines.as_bytes())
+        let mut file = self.file.as_ref().expect("hold file open until drop");
+        file.write_all(lines.as_bytes())
             .map_err(fail("write", self.store.root.join("holds")))
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            let id = self.file.as_ref().and_then(|f| FileId::of(f).ok());
+            self.file.take();
+            if id.is_some_and(|held| FileId::at(&self.path).ok() == Some(held)) {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(file) = self.file.take() {
+                if FileId::of(&file).ok().zip(FileId::at(&self.path).ok()).is_some_and(|(a, b)| a == b) {
+                    let _ = fs::remove_file(&self.path);
+                }
+                drop(file);
+            }
+        }
     }
 }
 
@@ -94,26 +123,53 @@ impl Hold {
 #[derive(Debug)]
 pub(crate) struct Fence {
     _file: File,
-    thread: ThreadId,
+    held: Arc<AtomicUsize>,
 }
 
 thread_local! {
-    /// The fences this thread holds: a collection it runs never waits on its own.
-    static HELD: Cell<u32> = const { Cell::new(0) };
+    /// The fences this thread created per canonical store root and still live: a collection it
+    /// runs on a store never waits on its own fence for that store, without disabling GC on
+    /// other stores. Each counter is shared via `Arc<AtomicUsize>` so dropping a `Fence` on
+    /// another thread still decrements cleanly.
+    static HELD: RefCell<HashMap<PathBuf, Arc<AtomicUsize>>> = RefCell::new(HashMap::new());
+}
+
+fn held_counter(root: &Path) -> Arc<AtomicUsize> {
+    HELD.with(|map| {
+        let mut map = map.borrow_mut();
+        if let Some(counter) = map.get(root) {
+            return Arc::clone(counter);
+        }
+        if map.len() >= 16 {
+            map.retain(|_, counter| {
+                Arc::strong_count(counter) > 1 || counter.load(Ordering::Acquire) > 0
+            });
+        }
+        let counter = Arc::new(AtomicUsize::new(0));
+        map.insert(root.to_path_buf(), Arc::clone(&counter));
+        counter
+    })
+}
+
+fn held_count(root: &Path) -> usize {
+    HELD.with(|map| {
+        map.borrow()
+            .get(root)
+            .map_or(0, |counter| counter.load(Ordering::Acquire))
+    })
 }
 
 impl Fence {
-    fn new(file: File) -> Fence {
-        HELD.with(|n| n.set(n.get() + 1));
-        Fence { _file: file, thread: thread::current().id() }
+    fn new(root: &Path, file: File) -> Fence {
+        let held = held_counter(root);
+        held.fetch_add(1, Ordering::AcqRel);
+        Fence { _file: file, held }
     }
 }
 
 impl Drop for Fence {
     fn drop(&mut self) {
-        if self.thread == thread::current().id() {
-            HELD.with(|n| n.set(n.get().saturating_sub(1)));
-        }
+        self.held.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -126,13 +182,13 @@ pub(super) fn fence_file(store: &Store) -> Result<File> {
 pub(crate) fn acquire(store: &Store) -> Result<Fence> {
     let file = fence_file(store)?;
     file.lock_shared().map_err(fail("lock", &store.root))?;
-    Ok(Fence::new(file))
+    Ok(Fence::new(&store.root, file))
 }
 
 pub(crate) fn try_collect(store: &Store) -> Result<Option<Fence>> {
     let file = fence_file(store)?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(Fence::new(file))),
+        Ok(()) => Ok(Some(Fence::new(&store.root, file))),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(fail("lock", &store.root)(e)),
     }
@@ -149,12 +205,12 @@ pub(crate) fn collect_fence(store: &Store) -> Result<Option<Fence>> {
                 if began.elapsed() >= Duration::from_millis(100) {
                     tracing::info!("tensorfs: making room in {} waited {} ms for its readers", store.root.display(), began.elapsed().as_millis());
                 }
-                return Ok(Some(Fence::new(file)));
+                return Ok(Some(Fence::new(&store.root, file)));
             }
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(error)) => return Err(fail("lock", store.root())(error)),
         }
-        if HELD.with(Cell::get) > 0 {
+        if held_count(&store.root) > 0 {
             return Ok(None);
         }
         if began.elapsed() >= FENCE_WAIT {
@@ -170,7 +226,7 @@ pub(crate) fn collect_fence(store: &Store) -> Result<Option<Fence>> {
 pub(super) fn exclusive(store: &Store) -> Result<Fence> {
     let file = fence_file(store)?;
     match file.try_lock() {
-        Ok(()) => Ok(Fence::new(file)),
+        Ok(()) => Ok(Fence::new(&store.root, file)),
         Err(TryLockError::WouldBlock) => Err(fail("modify", store.root())(io::Error::new(
             io::ErrorKind::WouldBlock, "model data is in use; retry after current work finishes",
         ))),
@@ -291,27 +347,17 @@ impl Store {
         Ok(self.holders()?.into_keys().collect())
     }
 
-    /// Every object a header file root keeps (`root_file`): the files a project's client holds for it, a header file a project shows.
-    /// No `local/` ref's or live hold's. A record that no longer reads is skipped (`holders` reaps it).
-    pub fn file_rooted(&self) -> Result<std::collections::HashSet<String>> {
-        let mut rooted = std::collections::HashSet::new();
-        for record in list(&self.root.join("files"))? {
-            let Some(file) = fs::read(&record).ok().and_then(|bytes| serde_json::from_slice::<FileRoot>(&bytes).ok()) else { continue };
-            if let Some(header) = file_header(&file) {
-                header.iter().flat_map(Header::objects).for_each(|object| { rooted.insert(object.sha256.clone()); });
-            }
-        }
-        Ok(rooted)
-    }
-
     /// What the roots keep, with the processes whose live holds keep each: 0 for a header file
-    /// or a `local/` ref, which no process ending lets go. Reaps dead holds and files that let go.
+    /// or a `local/` ref, which no process ending lets go. Reaps dead holds and files that let go;
+    /// callers MUST hold the exclusive GC fence.
     pub(super) fn holders(&self) -> Result<HashMap<String, BTreeSet<u32>>> {
-        self.holders_except(None)
+        self.holders_except(None, true)
     }
 
     /// A targeted removal releases its own local ref, but no other retention source.
-    pub(super) fn holders_except(&self, removed_ref: Option<&str>) -> Result<HashMap<String, BTreeSet<u32>>> {
+    /// `reap` MUST only be `true` under the exclusive GC fence; read-only callers (such as
+    /// `Store::room`) pass `reap = false` so they never unlink live holds racing `Hold::new`.
+    pub(super) fn holders_except(&self, removed_ref: Option<&str>, reap: bool) -> Result<HashMap<String, BTreeSet<u32>>> {
         let mut roots: HashMap<String, BTreeSet<u32>> = HashMap::new();
         let mut root = |digest: String, pid: u32| {
             roots.entry(digest).or_default().insert(pid);
@@ -328,7 +374,25 @@ impl Store {
                 Err(e) => return Err(fail("open", &path)(e)),
             };
             match file.try_lock() {
-                Ok(()) => drop(fs::remove_file(&path)),
+                Ok(()) => {
+                    if reap {
+                        #[cfg(windows)]
+                        {
+                            let id = FileId::of(&file).ok();
+                            drop(file);
+                            if id.is_some_and(|held| FileId::at(&path).ok() == Some(held)) {
+                                let _ = fs::remove_file(&path);
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            if FileId::of(&file).ok().zip(FileId::at(&path).ok()).is_some_and(|(a, b)| a == b) {
+                                let _ = fs::remove_file(&path);
+                            }
+                            drop(file);
+                        }
+                    }
+                }
                 Err(TryLockError::WouldBlock) => lines(&path)?.unwrap_or_default().into_iter().for_each(|d| root(d, pid)),
                 Err(TryLockError::Error(e)) => return Err(fail("lock", &path)(e)),
             }
@@ -345,7 +409,8 @@ impl Store {
                         inside.iter().next().and_then(|n| n.to_str()).into_iter().for_each(|n| root(n.to_owned(), 0));
                     }
                 }
-                None => drop(self.remove_record(&record)?),
+                None if reap => drop(self.remove_record(&record)?),
+                None => {}
             }
         }
         for model in self.refs()?.iter().filter(|r| local(r) && removed_ref.is_none_or(|name| !r.name.eq_ignore_ascii_case(name))) {
@@ -356,8 +421,8 @@ impl Store {
         Ok(roots)
     }
 
-    /// Every recorded use; one a root names is used now.
-    pub(super) fn uses(&self, roots: &BTreeSet<String>) -> Result<Vec<Use>> {
+    /// Every recorded use; one a root names is used now (touched on disk when `touch_rooted` is true).
+    pub(super) fn uses(&self, roots: &BTreeSet<String>, touch_rooted: bool) -> Result<Vec<Use>> {
         let mut uses = Vec::new();
         for path in list(&self.root.join("uses"))? {
             let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| is_digest(n)) else {
@@ -365,7 +430,9 @@ impl Store {
             };
             let Some(digests) = lines(&path)? else { continue };
             let used = if roots.contains(name) {
-                touch(&path)?;
+                if touch_rooted {
+                    touch(&path)?;
+                }
                 SystemTime::now()
             } else {
                 fs::metadata(&path).and_then(|m| m.modified()).map_err(fail("stat", &path))?
@@ -382,7 +449,7 @@ impl Store {
     /// collecting waits for it, judges the disk again and, still short, collects for its own bytes.
     /// Short, in this order (cl-1081): the machine's garbage (`on_short`, which also ends idle executors
     /// whose open models alone keep the room), then what cut fetches kept, then what only a guess brought
-    /// (`collect_guessed`, cl-1104), then derived pages least recently used first (`drop_derived`), then the
+    /// (`collect_guessed`, cl-1104), then derived pages on this disk least recently used first (`crate::derived::give_back`), then the
     /// least recently used models no queued or running call holds (`collect_locked`); only then is the write refused.
     pub fn maintain(&self, incoming: u64) -> Result<bool> {
         if !self.cache {
@@ -406,7 +473,7 @@ impl Store {
                     _ => false,
                 })
             };
-            let mut ended = reclaim()?;
+            let ended = reclaim()?;
             // Bytes coming in wait for the fence; a checkpoint's open (none coming) never does.
             let fence = if incoming > 0 && short()? > 0 { collect_fence(self)? } else { try_collect(self)? };
             let mut held_off = fence.is_none();
@@ -416,26 +483,19 @@ impl Store {
                     tracing::warn!("tensorfs: cache upkeep skipped: {e}");
                 }
             }
-            // Still short, the last lever: idle executors holding what's left end (`on_short`), and what they held goes as
-            // each exits, collected again meanwhile, for as long as `HOLDS_WAIT`.
+            // Still short, the last lever: idle executors holding what's left end (`on_short`). It returns once what they
+            // held has left the store's holds (their processes exited), so one collection after it takes all of it.
             if incoming > 0 && !ended {
-                ended = reclaim()?;
+                reclaim()?;
             }
-            // What let go since that collection (an executor's model another's reclaim let go, tfs-303) is taken once more
-            // before bytes coming in are judged (e2e 44076270523: refused 0.3 MiB short beside 1.2 GB nothing held).
-            let mut again = incoming > 0;
-            let began = Instant::now();
-            while short()? > 0 && (again || (ended && began.elapsed() < HOLDS_WAIT)) {
-                if !again {
-                    thread::sleep(Duration::from_millis(200));
-                }
-                again = false;
+            // What let go since that collection (that reclaim's, or an executor's model another's reclaim let go, tfs-303) is
+            // taken once more before bytes coming in are judged (e2e 44076270523: refused 0.3 MiB short beside 1.2 GB nothing held).
+            if incoming > 0 && short()? > 0 {
                 let fence = collect_fence(self)?;
                 held_off = fence.is_none();
                 if fence.is_some() {
                     if let Err(e) = self.upkeep(false, &stamp, &short) {
                         tracing::warn!("tensorfs: cache upkeep skipped: {e}");
-                        break;
                     }
                 }
             }
@@ -451,21 +511,6 @@ impl Store {
         let fits = short()? == 0;
         drop(collections);
         Ok(fits)
-    }
-
-    /// Room for a derived page of `incoming` bytes: free space, else older derived pages, never a
-    /// model or an executor (`maintain` drops lanes and ends idle executors for bytes a download
-    /// brings; a bake is cheaper to make again than either). False: no room, and nothing is kept.
-    pub(super) fn room_for_derived(&self, incoming: u64) -> Result<bool> {
-        let short = || shortfall(&self.root, incoming);
-        if !self.cache || short()? == 0 {
-            return Ok(true);
-        }
-        let _collections = self.collections.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(_fence) = collect_fence(self)? {
-            self.drop_derived(&short)?;
-        }
-        Ok(short()? == 0)
     }
 
     /// Frees room for `incoming` bytes now, as an admit that finds the disk short would: what cut
@@ -494,7 +539,7 @@ impl Store {
         }
         // A bake is made again from what is on this disk: derived pages go before any model.
         if short()? > 0 {
-            self.drop_derived(&short)?;
+            crate::derived::give_back(&self.root, short()?);
         }
         loop {
             let need = short()?;
@@ -516,29 +561,27 @@ impl Store {
     /// what nothing keeps (unreferenced objects past the grace, cut fetches no fetch holds).
     pub fn room(&self) -> Result<Room> {
         let _fence = acquire(self)?;
-        let holders = self.holders()?;
+        let holders = self.holders_except(None, false)?;
         let roots: BTreeSet<String> = holders.keys().cloned().collect();
-        let uses = self.uses(&roots)?;
+        let uses = self.uses(&roots, false)?;
         let objects = self.objects()?;
         let names = self.names();
         let cutoff = SystemTime::now().checked_sub(self.grace).unwrap_or(SystemTime::UNIX_EPOCH);
         let lanes = super::gc::lanes(&uses);
         let count = super::gc::keepers(&lanes);
         let kept: BTreeSet<&str> = count.keys().copied().collect();
-        // Derived pages go first whatever lane keeps them (`drop_derived`): one no reader has open is spare,
-        // counted once and out of its lane; one a reader has open stays in its lane, freed when its reader ends.
-        let derived: BTreeSet<String> = self.derived_pages()?.into_iter().filter_map(|(_, object)| object).map(|o| o.sha256).collect();
-        let unheld: BTreeSet<&str> = derived.iter()
-            .filter(|sha| objects.contains_key(*sha) && self.blob(sha).ok().and_then(|blob| File::open(blob).ok()).is_some_and(|f| f.try_lock().is_ok()))
-            .map(String::as_str).collect();
+        // Derived pages on this disk go first (`crate::derived::give_back`): all of them are spare.
         let mut spare: u64 = objects.iter()
-            .filter(|(sha, (_, modified))| unheld.contains(sha.as_str())
-                || (*modified < cutoff && !kept.contains(sha.as_str()) && !roots.contains(*sha)))
-            .map(|(_, (length, _))| length).sum();
+            .filter(|(sha, (_, modified))| *modified < cutoff && !kept.contains(sha.as_str()) && !roots.contains(*sha))
+            .map(|(_, (length, _))| length).sum::<u64>() + crate::derived::spare(&self.root);
         for entry in list(&self.root.join("tmp"))? {
             if entry.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("partial-")) {
                 let unheld = File::open(&entry).is_ok_and(|f| f.try_lock().is_ok());
-                spare += unheld.then(|| fs::metadata(&entry).map(|m| platform::durable::allocated(&m)).unwrap_or(0)).unwrap_or(0);
+                spare += if unheld {
+                    fs::metadata(&entry).map(|m| platform::durable::allocated(&m)).unwrap_or(0)
+                } else {
+                    0
+                };
             }
         }
         let lanes = lanes.iter().map(|lane| RoomLane {
@@ -546,7 +589,7 @@ impl Store {
                 .unwrap_or_else(|| format!("cache entry {}", &lane.uses[0].name[..12])),
             used: lane.used,
             holders: holders.iter().filter(|(digest, _)| lane.held_by(digest, &count)).flat_map(|(_, pids)| pids.iter().copied()).collect(),
-            digests: lane.digests.iter().filter(|d| !unheld.contains(**d)).map(|d| d.to_string()).collect(),
+            digests: lane.digests.iter().map(|d| d.to_string()).collect(),
         }).collect();
         let lengths = objects.into_iter().map(|(sha, (length, _))| (sha, length)).collect();
         Ok(Room { lanes, spare, lengths })
@@ -580,7 +623,7 @@ impl Store {
             self.collect_guessed(short()?)?;
         }
         if short()? > 0 {
-            self.drop_derived(short)?;
+            crate::derived::give_back(&self.root, short()?);
         }
         loop {
             let need = short()?;
@@ -646,4 +689,160 @@ pub(super) fn room_on(root: &Path) -> Result<(u64, u64)> {
 fn touch(path: &Path) -> Result<()> {
     let file = OpenOptions::new().append(true).open(path).map_err(fail("open", path))?;
     file.set_modified(SystemTime::now()).map_err(fail("touch", path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fence_dropped_on_another_thread_cleanly_decrements() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let before = held_count(store.root());
+        let fence = acquire(&store).unwrap();
+        assert_eq!(held_count(store.root()), before + 1);
+
+        // Dropping the `Send` Fence on another thread (e.g. a different Tokio worker) must
+        // decrement the originating thread's counter so GC is never permanently disabled.
+        thread::spawn(move || drop(fence)).join().unwrap();
+        assert_eq!(held_count(store.root()), before);
+
+        // Hold a shared fence on another thread briefly, and confirm this thread's
+        // `collect_fence` waits for it instead of bailing out early due to a leaked `HELD`.
+        let other = acquire(&store).unwrap();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            drop(other);
+        });
+        // `other` was created on THIS thread, so send a fence created on a worker thread instead.
+        releaser.join().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store_clone = store.clone();
+        let worker = thread::spawn(move || {
+            let worker_fence = acquire(&store_clone).unwrap();
+            tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(30));
+            drop(worker_fence);
+        });
+        rx.recv().unwrap();
+        let gc = collect_fence(&store).unwrap();
+        assert!(gc.is_some(), "collect_fence must acquire exclusive GC fence once worker releases");
+        drop(gc);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn room_is_read_only_and_never_unlinks_holds_or_file_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let obj = store.put_bytes(b"pinned-payload").unwrap();
+
+        // Simulate a brand-new hold file between `create_new` and `file.lock()` (unlocked on disk).
+        let racing_hold = store.root().join("holds").join("999999-0");
+        fs::write(&racing_hold, format!("{}\n", obj.sha256)).unwrap();
+
+        // Also create a stale file root pointing at a missing path.
+        let missing_header = dir.path().join("vanished.cozytensors");
+        fs::write(&missing_header, b"placeholder").unwrap();
+        store.root_file(&missing_header, &obj).unwrap();
+        fs::remove_file(&missing_header).unwrap();
+        let file_records_before = list(&store.root().join("files")).unwrap();
+        assert_eq!(file_records_before.len(), 1);
+
+        // `Store::room()` MUST be strictly read-only: never unlink holds or file roots.
+        let _room = store.room().unwrap();
+        assert!(racing_hold.exists(), "Store::room() must never unlink hold files");
+        assert_eq!(
+            list(&store.root().join("files")).unwrap().len(),
+            1,
+            "Store::room() must never unlink file root records"
+        );
+
+        // Under exclusive GC (`holders()` with `reap: true`), stale hold & file root ARE reaped.
+        let _gc = exclusive(&store).unwrap();
+        let _ = store.holders().unwrap();
+        assert!(!racing_hold.exists(), "exclusive GC should reap unlocked dead holds");
+        assert!(
+            list(&store.root().join("files")).unwrap().is_empty(),
+            "exclusive GC should reap vanished file roots"
+        );
+    }
+
+    #[test]
+    fn hold_drop_unlinks_file_on_origin_and_concurrent_room_never_drops_live_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap().origin();
+        let obj = store.put_bytes(b"origin-payload").unwrap();
+
+        let hold = store.hold(std::slice::from_ref(&obj)).unwrap();
+        let hold_files = || -> Vec<PathBuf> {
+            list(&store.root().join("holds"))
+                .unwrap()
+                .into_iter()
+                .filter(|p| p.file_name().and_then(|n| n.to_str()) != Some("gc.lock"))
+                .collect()
+        };
+        assert_eq!(hold_files().len(), 1);
+        assert!(store.holders_except(None, false).unwrap().contains_key(&obj.sha256));
+        drop(hold);
+        assert!(hold_files().is_empty(), "Hold::drop must clean up hold file so origin stores never leak");
+
+        // Concurrent `Hold::new` vs `Store::room()` stress test: every live hold stays visible.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_store = store.clone();
+        let reader_stop = Arc::clone(&stop);
+        let reader = thread::spawn(move || {
+            while !reader_stop.load(Ordering::Acquire) {
+                let _ = reader_store.room().unwrap();
+            }
+        });
+        for _ in 0..64 {
+            let live = store.hold(std::slice::from_ref(&obj)).unwrap();
+            let holders = store.holders_except(None, false).unwrap();
+            assert!(
+                holders.contains_key(&obj.sha256),
+                "live Hold must never be unlinked by concurrent Store::room()"
+            );
+            drop(live);
+        }
+        stop.store(true, Ordering::Release);
+        reader.join().unwrap();
+        assert!(hold_files().is_empty());
+    }
+
+    #[test]
+    fn held_fence_is_scoped_per_store_root() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_a = Store::open(dir_a.path()).unwrap();
+        let store_b = Store::open(dir_b.path()).unwrap();
+
+        // Hold a shared fence on Store A on the current thread.
+        let _fence_a = acquire(&store_a).unwrap();
+        assert_eq!(held_count(store_a.root()), 1);
+        assert_eq!(held_count(store_b.root()), 0);
+
+        // Another thread briefly holds a shared fence on Store B.
+        // Holding Store A's fence on this thread must NOT cause `collect_fence(&store_b)`
+        // to bail out early with `Ok(None)`.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store_b_clone = store_b.clone();
+        let worker = thread::spawn(move || {
+            let worker_fence = acquire(&store_b_clone).unwrap();
+            tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(25));
+            drop(worker_fence);
+        });
+        rx.recv().unwrap();
+        let gc_b = collect_fence(&store_b).unwrap();
+        assert!(
+            gc_b.is_some(),
+            "holding a fence on Store A must never disable GC on Store B"
+        );
+        drop(gc_b);
+        worker.join().unwrap();
+    }
 }

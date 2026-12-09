@@ -11,7 +11,7 @@ vault_gate_out=$1 vault_gate_binary=$2 vault_gate_runtime=$3 vault_gate_tensorfs
 [ "$(realpath "$vault_gate_binary")" = "$(realpath "$HOME/.cozy/bin/cozy")" ] \
   || { echo "the fixture binary must be installed in the default home" >&2; exit 2; }
 . "$(dirname "$0")/../lib.sh"
-parse --out "$vault_gate_out" --installed --tensord "$vault_gate_binary" \
+parse --out "$vault_gate_out" --installed --engine "$vault_gate_binary" \
   --runtime "$vault_gate_runtime" --tensorfs "$vault_gate_tensorfs"
 . "$E2E/run.sh"
 . "$E2E/cli/project.sh"

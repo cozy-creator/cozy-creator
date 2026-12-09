@@ -52,6 +52,12 @@ const IN_USE: Duration = Duration::from_secs(600);
 /// Calcifer's streams carry a keepalive this often (axum's default): one silent for two is a Calcifer
 /// that does not answer.
 const KEEPALIVE: Duration = Duration::from_secs(15);
+/// Finite deadline for Calcifer startup before failing cleanly.
+const START_DEADLINE: Duration = Duration::from_secs(60);
+/// Finite deadline for Calcifer shutdown to release its lock.
+const STOP_DEADLINE: Duration = Duration::from_secs(30);
+/// Idle timeout for pooled loopback HTTP/1.1 connections to minimize stale-socket writes.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a request is to the retry rule.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -167,6 +173,7 @@ impl Client {
         ]);
         let http = tensorfs::fetch::http(&[]).expect("the webpki roots alone")
             .no_proxy()
+            .pool_idle_timeout(Some(POOL_IDLE_TIMEOUT))
             .default_headers(said)
             .build()
             .map_err(|e| Error::new(Kind::Internal, "http_client", e.to_string()))?;
@@ -479,12 +486,16 @@ impl Client {
                     format!("{}: {e}", to.display()),
                 )
             };
-            let mut file = std::fs::File::create(to).map_err(unwritable)?;
+            let parent = to
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(unwritable)?;
             let mut written = 0;
             loop {
                 match answer.chunk().await {
                     Ok(Some(chunk)) => {
-                        file.write_all(&chunk).map_err(unwritable)?;
+                        temp.write_all(&chunk).map_err(unwritable)?;
                         written += chunk.len() as u64;
                         moved(written, total);
                     }
@@ -492,7 +503,8 @@ impl Client {
                     Err(e) => return Ok(Err(unreachable(e))),
                 }
             }
-            file.sync_all().map_err(unwritable)?;
+            temp.as_file().sync_all().map_err(unwritable)?;
+            temp.persist(to).map_err(|e| unwritable(e.error))?;
             Ok(Ok(written))
         })
         .await
@@ -513,10 +525,15 @@ impl Client {
             self.remember(None);
             match backoff.again(&cut.message, false, None) {
                 Some((wait, said)) => {
-                    output::warn(&said);
+                    if !self.0.json {
+                        output::warn(&said);
+                    }
                     tokio::time::sleep(wait).await;
                 }
-                None => return Err(Error { message: backoff.spent(&cut.message), ..cut }),
+                None => {
+                    let message = backoff.spent(&cut.message);
+                    return Err(cut.with_message(message));
+                }
             }
         }
     }
@@ -749,6 +766,7 @@ impl Client {
             sse: Sse::default(),
             received: false,
             reconnects: Backoff::transfer(),
+            stream_timeout: 2 * KEEPALIVE,
         }
     }
 
@@ -767,6 +785,7 @@ impl Client {
             landing: false,
             ended: false,
             done: false,
+            stream_timeout: 2 * KEEPALIVE,
         }
     }
 
@@ -824,8 +843,8 @@ impl Client {
             .await
             .map_err(unreachable)?;
         let down: Down = decode(answer).await?;
-        self.wait("Calcifer to stop", || async { !self.holds(holder) })
-            .await;
+        self.wait("Calcifer to stop", STOP_DEADLINE, || async { !self.holds(holder) })
+            .await?;
         Ok(down)
     }
 
@@ -967,6 +986,15 @@ impl Client {
                 // Another Calcifer held the lock: wait for its record, or for it to let go.
                 child = None;
             }
+            if began.elapsed() >= START_DEADLINE {
+                return Err(Error::new(
+                    Kind::Unavailable,
+                    "calcifer_start_timeout",
+                    format!("Calcifer did not start within {}s", START_DEADLINE.as_secs()),
+                )
+                .next("cozy machine logs local calcifer")
+                .next("cozy doctor"));
+            }
             if reported.elapsed() >= REPORT {
                 reported = Instant::now();
                 self.say(&format!(
@@ -1000,7 +1028,7 @@ impl Client {
         ask: Ask,
         build: impl Fn(&reqwest::Client, &str) -> RequestBuilder,
     ) -> Result<Response, Error> {
-        let (mut backoff, mut refreshed) = (Backoff::call(), false);
+        let (mut backoff, mut refreshed, mut stale_retried) = (Backoff::call(), false, false);
         let repeats = ask != Ask::Unkeyed;
         let unsent = |error: Error| match repeats {
             true => error,
@@ -1027,7 +1055,7 @@ impl Client {
                     let stated = answer.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()?.parse().ok());
                     // Not a typed refusal (a HEAD's carries no body): not now.
                     let refusal = match envelope(answer).await {
-                        untyped if untyped.code == UNTYPED => Error::new(Kind::Unavailable, "calcifer_unavailable", untyped.message),
+                        untyped if untyped.code == UNTYPED => Error::new(Kind::Unavailable, "calcifer_unavailable", untyped.into_message()),
                         refusal => refusal,
                     };
                     let restarting = refusal.code == STOPPING;
@@ -1041,6 +1069,13 @@ impl Client {
                 // Nobody took the connection: Calcifer is gone or restarting.
                 Err(e) if e.is_builder() => return Err(unreachable(e)),
                 Err(e) if e.is_connect() => (unreachable(e), None, true),
+                // A pooled HTTP/1.1 keep-alive connection closed by the peer surfaces as BrokenPipe /
+                // ConnectionReset / UnexpectedEof: silently reconnect once on safe repeatable asks
+                // without emitting a noisy warning.
+                Err(e) if repeats && !stale_retried && is_stale_pool_error(&e) => {
+                    stale_retried = true;
+                    continue;
+                }
                 Err(e) if repeats => (unreachable(e), None, false),
                 Err(e) => return Err(unsent(unreachable(e))),
             };
@@ -1049,19 +1084,21 @@ impl Client {
             let why = if restarting { RESTARTING } else { error.message.as_str() };
             match backoff.again(why, false, stated) {
                 Some((wait, said)) => {
-                    output::warn(&said);
+                    if !self.0.json {
+                        output::warn(&said);
+                    }
                     tokio::time::sleep(wait).await;
                 }
                 None => {
                     let message = backoff.spent(why);
-                    return Err(Error { message, ..error });
+                    return Err(error.with_message(message));
                 }
             }
         }
     }
 
-    /// Samples `done` until it holds, saying what it waits for every few seconds.
-    async fn wait<F, Fut>(&self, what: &str, done: F)
+    /// Samples `done` until it holds or `deadline` elapses, saying what it waits for every few seconds.
+    async fn wait<F, Fut>(&self, what: &str, deadline: Duration, done: F) -> Result<(), Error>
     where
         F: Fn() -> Fut,
         Fut: Future<Output = bool>,
@@ -1069,6 +1106,14 @@ impl Client {
         let began = Instant::now();
         let mut reported = began;
         while !done().await {
+            if began.elapsed() >= deadline {
+                return Err(Error::new(
+                    Kind::Unavailable,
+                    "calcifer_stop_timeout",
+                    format!("timed out waiting for {what} after {}s", deadline.as_secs()),
+                )
+                .next("cozy doctor"));
+            }
             if reported.elapsed() >= REPORT {
                 reported = Instant::now();
                 let waited = began.elapsed().as_secs();
@@ -1076,6 +1121,7 @@ impl Client {
             }
             tokio::time::sleep(SAMPLE).await;
         }
+        Ok(())
     }
 
     /// The pid of the Calcifer this client last reached.
@@ -1144,6 +1190,7 @@ pub(crate) struct Events {
     /// The terminal event was read.
     ended: bool,
     done: bool,
+    stream_timeout: Duration,
 }
 
 impl Events {
@@ -1191,15 +1238,15 @@ impl Events {
                 }
                 continue;
             };
-            match self.client.heard(self.client.pid(), Instant::now(), 2 * KEEPALIVE, stream.chunk()).await {
-                Ok(Some(bytes)) => self.sse.push(&bytes),
+            match tokio::time::timeout(self.stream_timeout, stream.chunk()).await {
+                Ok(Ok(Some(bytes))) => self.sse.push(&bytes),
                 // An ended run's stream ends once its outputs settled; its follower checks them.
-                Ok(None) if self.ended => {
+                Ok(Ok(None)) if self.ended => {
                     self.stream = None;
                     self.done = true;
                 }
-                // A close is not a verdict: reconnect from the cursor, after a pause by the retry rule.
-                Ok(None) | Err(_) => {
+                // A close, transport error, or missed keepalives is not a verdict: reconnect from the cursor.
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
                     (self.stream, self.sse) = (None, Sse::default());
                     let moved = std::mem::take(&mut self.received);
                     match self.reconnects.after(moved, None) {
@@ -1317,6 +1364,7 @@ pub(crate) struct LogFollow {
     received: bool,
     /// The pauses before reconnecting: connections in a row that closed carrying no line end it.
     reconnects: Backoff,
+    stream_timeout: Duration,
 }
 
 impl LogFollow {
@@ -1334,9 +1382,9 @@ impl LogFollow {
                 self.stream = Some(self.open().await?);
                 continue;
             };
-            match self.client.heard(self.client.pid(), Instant::now(), 2 * KEEPALIVE, stream.chunk()).await {
-                Ok(Some(bytes)) => self.sse.push(&bytes),
-                Ok(None) | Err(_) => {
+            match tokio::time::timeout(self.stream_timeout, stream.chunk()).await {
+                Ok(Ok(Some(bytes))) => self.sse.push(&bytes),
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
                     (self.stream, self.sse) = (None, Sse::default());
                     let moved = std::mem::take(&mut self.received);
                     match self.reconnects.after(moved, None) {
@@ -1477,6 +1525,27 @@ fn json_body(body: &(impl Serialize + ?Sized)) -> Result<bytes::Bytes, Error> {
 
 fn json(request: RequestBuilder, body: &bytes::Bytes) -> RequestBuilder {
     request.header(header::CONTENT_TYPE, "application/json").body(body.clone())
+}
+
+fn is_stale_pool_error(error: &reqwest::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(current) = source {
+        if let Some(io_err) = current.downcast_ref::<io::Error>()
+            && matches!(
+                io_err.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::UnexpectedEof
+            )
+        {
+            return true;
+        }
+        source = current.source();
+    }
+    let text = error.to_string().to_ascii_lowercase();
+    text.contains("connection closed before message completed")
+        || text.contains("broken pipe")
+        || text.contains("connection reset")
 }
 
 fn unreachable(error: reqwest::Error) -> Error {

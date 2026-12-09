@@ -6,8 +6,8 @@ import { type Row, rowsIn } from "./text"
 
 /** Words with a name, which whatever mentions them reads: in the tool list, and no function of any package. */
 export const TEXT_TOOL: Tool = { id: "text", package: "cozy", package_title: "Cozy", function: "", release: "", name: "text", label: "Text", makes: "text", fields: [] }
-/** The built-in timeline engine is a tool attached to a video node. */
-export const VIDEO_EDIT_TOOL: Tool = { id: "cozy/edit", package: "cozy", package_title: "Cozy", function: "edit", release: "", name: "Video Timeline", label: "Video Timeline", makes: "video", fields: [{ field: "timeline", type: "timeline", label: "Video Timeline" }] }
+/** The Video Timeline, Calcifer's own tool: its list says what it asks for (`tool::edit`). */
+export const EDIT = "cozy/edit"
 
 /** A row's members, from what rows hold: what says the most, and each number, the first adding up. What else a row holds stays, unseen. */
 function membersOf(rows: Row[]): ToolField[] {
@@ -44,6 +44,9 @@ export function fromFields(fields: Record<string, unknown>): ToolField[] {
 const NEGATIVE = /^neg(ative)?(_|$)/i
 const negative = (field: ToolField) => NEGATIVE.test(field.field)
 
+/** A box's timed list: a list of rows with a member that adds up its length (`Total()`), as H3's beats. */
+export const timedList = (field: ToolField) => field.type === "group" && Boolean(field.list) && Boolean(field.members?.some((member) => member.total))
+
 /** A box's main text, where it's written and a LoRA's triggers go: its first prompt, else its first words (SDXL's and Ideogram 4's `str`);
  *  never a negative prompt. */
 export function mainText(fields: ToolField[]): ToolField | undefined {
@@ -70,9 +73,6 @@ export const empty = (value: unknown) => value === undefined || value === null |
 
 /** Unset, or set to just what it would be unset. */
 export const atDefault = (field: ToolField, value: unknown) => empty(value) || JSON.stringify(value) === JSON.stringify(field.default)
-
-/** On the face: prompts, groups, what's required, and a filled slot. Everything else is under More. */
-export const onFace = (field: ToolField, value: unknown) => field.type === "prompt" || field.type === "group" || field.type === "timeline" || Boolean(field.required) || (field.type === "slot" && !empty(value))
 
 /** A row of a list group as it starts: its members' defaults, and as many rows as each of its own lists must have. */
 export function newRow(group: ToolField): Row {

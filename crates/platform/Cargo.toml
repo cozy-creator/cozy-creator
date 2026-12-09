@@ -18,6 +18,7 @@ serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 sigstore-verify = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
@@ -29,18 +30,27 @@ path = "../../e2e/process-tree/main.rs"
 
 [features]
 default = ["seams"]
+# Core OS seams without GPU/NVML/CUDA loading dependencies.
+seams-core = ["dep:getrandom", "dep:hex", "dep:libc", "dep:serde", "dep:sha2", "dep:tracing"]
+# GPU discovery, NVML telemetry, and CUDA driver probing.
+gpu = ["seams-core", "dep:libloading", "dep:nvml-wrapper"]
 # Every seam but `signal`, which varena's shared core links alone. Without it: thiserror, and rustix or windows-sys.
-seams = ["dep:getrandom", "dep:hex", "dep:libc", "dep:libloading", "dep:nvml-wrapper", "dep:serde", "dep:sha2", "dep:tracing"]
+seams = ["seams-core", "gpu"]
 # The cozy binary's allocator, mimalloc, asked to give freed memory back (`heap::give_back`): for the crates that run in that
 # binary only. A library that links platform (varena's dylib, TensorFS) carries no mimalloc.
-allocator = ["seams", "dep:libmimalloc-sys"]
+allocator = ["seams-core", "dep:libmimalloc-sys"]
 # Fetched archives: a cozy release verified (`release`) and members unpacked (`tools::unpack`).
-fetch = ["seams", "dep:flate2", "dep:serde_json", "dep:sigstore-verify", "dep:tar", "dep:zip"]
+fetch = ["seams-core", "dep:flate2", "dep:serde_json", "dep:sigstore-verify", "dep:tar", "dep:zip"]
+# A SQLite store's WAL emptied once rows go (`durable::wal`): Engine's journal and Calcifer's state.db.
+sqlite = ["seams-core", "dep:rusqlite"]
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, optional = true }
 # use-libc-auxv: page size and clock ticks from getauxval, so they need no /proc.
 rustix = { workspace = true, features = ["event", "fs", "net", "param", "process", "thread", "time", "use-libc-auxv"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

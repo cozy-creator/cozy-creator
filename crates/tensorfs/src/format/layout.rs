@@ -77,9 +77,6 @@ pub(crate) fn plan(items: &[Item]) -> Plan {
     Plan { chunks, places }
 }
 
-impl Plan {
-}
-
 /// The deepest numbered prefix of a dotted key: `a.1.b.2.c` → `a.1.b.2`; `""` without one.
 pub(crate) fn block_of(key: &str) -> &str {
     let mut end = 0;

@@ -2,22 +2,30 @@
 //! its last handle closes, the machine's death included. No scope outlives its machine, so a new
 //! machine has none of an earlier one's to sweep.
 #![allow(unsafe_code)]
+use super::MachineFacts;
 use crate::{Error, Result};
 use std::{
     io, mem,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    time::{Duration, Instant},
 };
-use windows_sys::Win32::System::{
-    JobObjects::{
-        AssignProcessToJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-        JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicAccountingInformation,
-        JobObjectBasicProcessIdList, QueryInformationJobObject, TerminateJobObject,
-    },
-    Threading::{
-        INFINITE, OpenProcess, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-        WaitForSingleObject,
+use windows_sys::Win32::{
+    Foundation::ERROR_MORE_DATA,
+    System::{
+        JobObjects::{
+            AssignProcessToJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+            JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicAccountingInformation,
+            JobObjectBasicProcessIdList, QueryInformationJobObject, TerminateJobObject,
+        },
+        Threading::{
+            OpenProcess, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+            WaitForSingleObject,
+        },
     },
 };
+
+/// Bounded wait for terminated job members to exit in [`Scope::end`].
+const END_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub struct Scope(OwnedHandle);
@@ -94,29 +102,77 @@ impl Scope {
             return Ok(0);
         }
         // Opened before the kill, so a member's exit is waited on, never a later process's id.
-        let members: Vec<OwnedHandle> = self.members()?.into_iter().filter_map(open_waitable).collect();
+        // Never skip `TerminateJobObject` if listing members fails.
+        let members: Vec<OwnedHandle> = self
+            .members()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(open_waitable)
+            .collect();
         self.kill()?;
+        let deadline = Instant::now() + END_WAIT;
         for member in members {
+            let remaining_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u32::MAX as u128) as u32;
             // SAFETY: a live process handle with SYNCHRONIZE.
-            unsafe { WaitForSingleObject(member.as_raw_handle(), INFINITE) };
+            unsafe { WaitForSingleObject(member.as_raw_handle(), remaining_ms) };
         }
         Ok(stragglers)
     }
 
     fn members(&self) -> Result<Vec<u32>> {
-        // A list header and room for this many ids; a scope is one executor's tree.
-        #[repr(C)]
-        struct List {
-            head: JOBOBJECT_BASIC_PROCESS_ID_LIST,
-            more: [usize; 255],
+        let header_bytes = mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+        let mut cap: usize = 256;
+        for _ in 0..4 {
+            let byte_len = header_bytes + cap * mem::size_of::<usize>();
+            let word_len = byte_len.div_ceil(mem::size_of::<usize>());
+            let mut buf: Vec<usize> = vec![0usize; word_len];
+            let buf_bytes = (word_len * mem::size_of::<usize>()) as u32;
+            // SAFETY: `buf` is aligned to `usize` (>= `JOBOBJECT_BASIC_PROCESS_ID_LIST` alignment)
+            // and holds at least `buf_bytes` writable bytes.
+            let queried = unsafe {
+                QueryInformationJobObject(
+                    self.0.as_raw_handle(),
+                    JobObjectBasicProcessIdList,
+                    buf.as_mut_ptr().cast(),
+                    buf_bytes,
+                    std::ptr::null_mut(),
+                )
+            };
+            let base = buf.as_ptr().cast::<u8>();
+            let header = base.cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+            if queried == 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) {
+                    // SAFETY: on ERROR_MORE_DATA, Windows writes the header with the needed count.
+                    let assigned =
+                        unsafe { std::ptr::addr_of!((*header).NumberOfAssignedProcesses).read() }
+                            as usize;
+                    cap = assigned.max(cap.saturating_mul(2));
+                    continue;
+                }
+                return Err(Error::os("list a scope's processes")(error));
+            }
+            // SAFETY: `QueryInformationJobObject` succeeded and populated the header inside `buf`.
+            let count =
+                unsafe { std::ptr::addr_of!((*header).NumberOfProcessIdsInList).read() } as usize;
+            let count = count.min(cap);
+            // SAFETY: `header_bytes` is in-bounds of `buf`, aligned to `align_of::<usize>()`, and
+            // derived from `base` (`buf.as_ptr()`) so provenance spans the full buffer rather than
+            // the 1-element `ProcessIdList` field.
+            let list_ptr = unsafe { base.add(header_bytes).cast::<usize>() };
+            let mut pids = Vec::with_capacity(count);
+            for i in 0..count {
+                // SAFETY: `i < count <= cap`, so `list_ptr.add(i)` is in-bounds and `usize`-aligned.
+                pids.push(unsafe { list_ptr.add(i).read() } as u32);
+            }
+            return Ok(pids);
         }
-        let mut list = List { head: JOBOBJECT_BASIC_PROCESS_ID_LIST::default(), more: [0; 255] };
-        self.query(JobObjectBasicProcessIdList, &mut list)
-            .map_err(Error::os("list a scope's processes"))?;
-        let count = list.head.NumberOfProcessIdsInList as usize;
-        // SAFETY: the first id is the header's own; the rest follow it in `more`, as the call wrote them.
-        let ids = unsafe { std::slice::from_raw_parts(list.head.ProcessIdList.as_ptr(), count.min(256)) };
-        Ok(ids.iter().map(|id| *id as u32).collect())
+        Err(Error::os("list a scope's processes")(io::Error::from_raw_os_error(
+            ERROR_MORE_DATA as i32,
+        )))
     }
 
     fn query<T>(&self, class: i32, into: &mut T) -> io::Result<()> {
@@ -168,15 +224,6 @@ pub struct Budget {
 /// Only Linux contains a machine in a cgroup of its own.
 pub fn contain(_: &str) -> std::result::Result<std::path::PathBuf, String> {
     Err("no cgroup v2 on this system".into())
-}
-
-/// What the kernel accounts for a contained machine; never read here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MachineFacts {
-    pub computer: u64,
-    pub outside: u64,
-    pub held: u64,
-    pub own: u64,
 }
 
 pub fn follow(_: impl FnOnce(&MachineFacts) -> (u64, u64)) -> Option<std::io::Result<Budget>> {

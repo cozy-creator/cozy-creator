@@ -2,23 +2,31 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use super::gc::MAX_DOCUMENT;
 use super::{fail, invalid, Result, Store};
 use crate::format::{Header, ObjectRef, Tree};
 
 /// Read only the first CBOR item. Its definite lengths frame the header independently of payload.
 pub(crate) fn header(path: &Path) -> Result<(File, Vec<u8>, Header)> {
-    let mut file = File::open(path).map_err(fail("open", path))?;
+    let file = File::open(path).map_err(fail("open", path))?;
     let size = file.metadata().map_err(fail("stat", path))?.len();
-    fn item(file: &mut File, size: u64, depth: usize) -> std::io::Result<()> {
+    let mut reader = BufReader::new(file);
+    fn item(reader: &mut BufReader<File>, pos: &mut u64, size: u64, depth: usize) -> std::io::Result<()> {
         let bad = |why| std::io::Error::new(std::io::ErrorKind::InvalidData, why);
         if depth > 64 {
             return Err(bad("checkpoint header is nested too deep"));
         }
         let mut first = [0];
-        file.read_exact(&mut first)?;
+        reader.read_exact(&mut first)?;
+        *pos = pos
+            .checked_add(1)
+            .ok_or_else(|| bad("checkpoint header offset overflows"))?;
+        if *pos > MAX_DOCUMENT {
+            return Err(bad("checkpoint header exceeds maximum size"));
+        }
         let (major, info) = (first[0] >> 5, first[0] & 31);
         if depth == 0 && major != 4 {
             return Err(bad("checkpoint header must be a CBOR array"));
@@ -32,7 +40,13 @@ pub(crate) fn header(path: &Path) -> Result<(File, Vec<u8>, Header)> {
             _ => return Err(bad("invalid or indefinite checkpoint header")),
         };
         let mut bytes = [0; 8];
-        file.read_exact(&mut bytes[8 - wide..])?;
+        reader.read_exact(&mut bytes[8 - wide..])?;
+        *pos = pos
+            .checked_add(wide as u64)
+            .ok_or_else(|| bad("checkpoint header offset overflows"))?;
+        if *pos > MAX_DOCUMENT {
+            return Err(bad("checkpoint header exceeds maximum size"));
+        }
         let n = if wide == 0 {
             info as u64
         } else {
@@ -40,32 +54,49 @@ pub(crate) fn header(path: &Path) -> Result<(File, Vec<u8>, Header)> {
         };
         match major {
             2 | 3 => {
-                let end = file
-                    .stream_position()?
+                let end = pos
                     .checked_add(n)
                     .filter(|end| *end <= size)
                     .ok_or_else(|| bad("truncated checkpoint header"))?;
-                file.seek(SeekFrom::Start(end))?;
+                if end > MAX_DOCUMENT {
+                    return Err(bad("checkpoint header exceeds maximum size"));
+                }
+                if let Ok(delta) = i64::try_from(n) {
+                    reader.seek_relative(delta)?;
+                } else {
+                    reader.seek(SeekFrom::Start(end))?;
+                }
+                *pos = end;
             }
             4 | 5 => {
                 let count = n
                     .checked_mul(if major == 5 { 2 } else { 1 })
-                    .filter(|count| *count <= size)
+                    .filter(|count| *count <= size.saturating_sub(*pos))
                     .ok_or_else(|| bad("checkpoint header count exceeds the file"))?;
+                if count > MAX_DOCUMENT.saturating_sub(*pos) {
+                    return Err(bad("checkpoint header exceeds maximum size"));
+                }
                 for _ in 0..count {
-                    item(file, size, depth + 1)?;
+                    item(reader, pos, size, depth + 1)?;
                 }
             }
-            6 => item(file, size, depth + 1)?,
+            6 => item(reader, pos, size, depth + 1)?,
             _ => {}
         }
         Ok(())
     }
-    item(&mut file, size, 0)
+    let mut extent = 0u64;
+    item(&mut reader, &mut extent, size, 0)
         .map_err(|e| invalid(path, format!("cannot read checkpoint header: {e}")))?;
-    let extent = file.stream_position().map_err(fail("seek", path))?;
+    if extent > MAX_DOCUMENT {
+        return Err(invalid(
+            path,
+            format!("checkpoint header exceeds {MAX_DOCUMENT} bytes"),
+        ));
+    }
     let len = usize::try_from(extent)
         .map_err(|_| invalid(path, "checkpoint header exceeds this platform"))?;
+    let mut file = reader.into_inner();
     let mut bytes = vec![0; len];
     file.seek(SeekFrom::Start(0)).map_err(fail("seek", path))?;
     file.read_exact(&mut bytes)
@@ -141,17 +172,39 @@ impl Store {
                 ));
             }
             // Do not use put(expect): it skips reading a source when its object is cached.
-            let mut admission = self.admit(Some(&object))?;
-            let mut left = object.length;
-            while left > 0 {
-                let n = left.min(buffer.len() as u64) as usize;
-                file.read_exact(&mut buffer[..n])
-                    .map_err(fail("read checkpoint object", path))?;
-                std::io::Write::write_all(&mut admission, &buffer[..n])
-                    .map_err(|e| admission.refusal(e))?;
-                left -= n as u64;
+            // When the object is already present in CAS, stream-verify its SHA-256 in RAM
+            // rather than allocating and writing a duplicate multi-GiB temp file on disk.
+            if self.reuse(&object)? {
+                let mut hash = crate::sha256::Sha256::new();
+                let mut left = object.length;
+                while left > 0 {
+                    let n = left.min(buffer.len() as u64) as usize;
+                    file.read_exact(&mut buffer[..n])
+                        .map_err(fail("read checkpoint object", path))?;
+                    hash.update(&buffer[..n]);
+                    left -= n as u64;
+                }
+                let got_sha = crate::sha256::hex(&hash.finish());
+                if got_sha != object.sha256 {
+                    let len = object.length;
+                    return Err(super::Error::Mismatch {
+                        expected: object,
+                        got: format!("{got_sha} ({len} bytes)"),
+                    });
+                }
+            } else {
+                let mut admission = self.admit(Some(&object))?;
+                let mut left = object.length;
+                while left > 0 {
+                    let n = left.min(buffer.len() as u64) as usize;
+                    file.read_exact(&mut buffer[..n])
+                        .map_err(fail("read checkpoint object", path))?;
+                    std::io::Write::write_all(&mut admission, &buffer[..n])
+                        .map_err(|e| admission.refusal(e))?;
+                    left -= n as u64;
+                }
+                admission.finish()?;
             }
-            admission.finish()?;
             cursor = start + object.length;
         }
         // Publish metadata only after all embedded bytes have passed verification.
@@ -212,7 +265,9 @@ pub(crate) mod tests {
         )
     }
 
-    pub(crate) fn complete(path: &Path) -> (Header, Vec<u8>, Vec<u8>, Vec<(u64, ObjectRef)>) {
+    pub(crate) type CompleteFixture = (Header, Vec<u8>, Vec<u8>, Vec<(u64, ObjectRef)>);
+
+    pub(crate) fn complete(path: &Path) -> CompleteFixture {
         let (header, weights, tokenizer) = fixture();
         let bytes = header.to_cbor().unwrap();
         let (objects, _) = layout(&header, bytes.len() as u64).unwrap();
@@ -260,8 +315,10 @@ pub(crate) mod tests {
         assert_eq!(actual, weights);
         // Tiny CPU inference from the admitted tensor, independent of source/provider caches.
         let values: Vec<_> = actual
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
             .collect();
         assert_eq!(
             [
@@ -331,5 +388,51 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string()
             .contains("overflows"));
+    }
+
+    #[test]
+    fn header_rejects_oversized_cbor_without_oom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized.cozytensors");
+        let file = File::create(&path).unwrap();
+        // Sparse file larger than MAX_DOCUMENT (costs no real disk blocks) with a CBOR array
+        // containing a byte string whose definite length exceeds MAX_DOCUMENT.
+        let oversized = (MAX_DOCUMENT + 1) as u32;
+        let mut prefix = vec![0x81, 0x5a]; // 1-element CBOR array, 4-byte-length byte string
+        prefix.extend_from_slice(&oversized.to_be_bytes());
+        file.set_len(MAX_DOCUMENT + 4096).unwrap();
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all(&prefix).unwrap();
+        drop(file);
+
+        let err = header(&path).unwrap_err().to_string();
+        assert!(err.contains("exceeds maximum size"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn warm_cache_admit_file_verifies_in_ram_without_temp_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("warm.cozytensors");
+        let (_, weights, _, _) = complete(&path);
+        let store = Store::open(dir.path().join("store")).unwrap();
+
+        // First admission populates CAS.
+        let tree1 = store.admit_file(&path, "f32").unwrap();
+
+        // Second admission hits `self.reuse(&object)? == true` and verifies all objects in RAM
+        // without creating any `put-*` temp files on disk.
+        let tmp_dir = store.root().join("tmp");
+        let put_files = || -> usize {
+            fs::read_dir(&tmp_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with("put-"))
+                .count()
+        };
+        assert_eq!(put_files(), 0);
+        let tree2 = store.admit_file(&path, "f32").unwrap();
+        assert_eq!(tree1, tree2);
+        assert_eq!(put_files(), 0);
+        assert_eq!(store.read(&ObjectRef::of(&weights)).unwrap(), weights);
     }
 }

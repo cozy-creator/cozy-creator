@@ -94,13 +94,16 @@ impl<'a> From<Cow<'a, [u8]>> for Bytes<'a> {
     }
 }
 impl Bytes<'_> {
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         match &self.0 {
             Data::Host(bytes) => bytes.len(),
             Data::Slot { len, .. } => *len,
         }
     }
-    pub(crate) fn host(&self) -> Result<&[u8]> {
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn host(&self) -> Result<&[u8]> {
         match &self.0 {
             Data::Host(bytes) => Ok(bytes),
             Data::Slot { .. } => Err(Error::Decode(
@@ -111,8 +114,7 @@ impl Bytes<'_> {
     pub(crate) fn slot(index: usize, len: usize) -> Self {
         Self(Data::Slot { index, len })
     }
-    #[cfg(feature = "cuda")]
-    pub(crate) fn binding(&self) -> Option<(usize, usize)> {
+    pub fn binding(&self) -> Option<(usize, usize)> {
         match self.0 {
             Data::Slot { index, len } => Some((index, len)),
             Data::Host(_) => None,
@@ -129,7 +131,7 @@ pub enum RequantPacking {
 }
 
 impl RequantPacking {
-    pub(crate) fn bits(self) -> usize {
+    pub fn bits(self) -> usize {
         match self {
             Self::Nibbles => 4,
             Self::SplitSix => 6,
@@ -138,7 +140,7 @@ impl RequantPacking {
 
     /// The checked schemes use whole four-column blocks. Divide before multiplying so
     /// even a zero-sized tensor's large column metadata does not overflow needlessly.
-    pub(crate) fn row_bytes(self, cols: usize) -> usize {
+    pub fn row_bytes(self, cols: usize) -> usize {
         match self {
             Self::Nibbles => cols / 2,
             Self::SplitSix => (cols / 4) * 3,
@@ -222,7 +224,7 @@ impl<'a> Elems<'a> {
         }
     }
 
-    pub(crate) fn floats(&self) -> Result<Vec<f32>> {
+    pub fn floats(&self) -> Result<Vec<f32>> {
         Ok(elem::floats(&self.dtype, self.bytes.host()?))
     }
 }

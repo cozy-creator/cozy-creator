@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """shared_scratch (cl-984): an ordinary and an unlocked encrypted project run on the machine's executors, one code path, each
 call in its own scratch inside its project. Paul (11-15): "I ONLY WANT file isolation / record isolation (i.e., the record of
-runs); tensord processes running, executors, packages installed, and models downloaded are machine-specific"; once an
+runs); engine processes running, executors, packages installed, and models downloaded are machine-specific"; once an
 encrypted project is locked, nothing of it is on the computer outside it.
 
 Each run writes its marker to a temporary file, its working directory and `~`, and prints it to stdout and stderr. The
@@ -123,7 +123,7 @@ def main() -> None:
     facts["sequential_pids"] = [first["pid"], second["pid"]]
     assert first["pid"] == second["pid"], f"the encrypted project's run had an executor of its own ({second['pid']}, not {first['pid']})"
 
-    # At once: the encrypted project's run sent while a long ordinary one runs. TensorD gives an executor one call at a
+    # At once: the encrypted project's run sent while a long ordinary one runs. Engine gives an executor one call at a
     # time: it runs on another executor or waits for this one (run 43686919083: queued, then pid 13418 again).
     long = subprocess.Popen([str(args.cli), "--json", "run", TARGET, f"marker={a}_2", "seconds:=30", "--on", "local"], cwd=plain,
                             stdout=(args.out / "plain-long.ndjson").open("wb"), stderr=(args.out / "plain-long.stderr").open("wb"))

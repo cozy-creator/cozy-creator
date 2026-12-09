@@ -106,7 +106,10 @@ fn folder(path: &Path, digest: Digest) -> Result<Option<Made>, Refusal> {
     let Ok(members) = api::tree::parse(&document) else { return Ok(None) };
     let mut staged = vec![];
     for (name, member) in members {
-        let (path, digest) = held_file(&format!("sha256:{}", member.sha256)).map_err(|Refusal(e)| Refusal(Error { message: format!("{name} of the folder: {}", e.message), ..e }))?;
+        let (path, digest) = held_file(&format!("sha256:{}", member.sha256)).map_err(|Refusal(e)| {
+            let message = format!("{name} of the folder: {}", e.message);
+            Refusal(e.with_message(message))
+        })?;
         staged.push(StagedInput { path, digest, length: member.length });
     }
     let length = document.len() as u64;
@@ -161,6 +164,7 @@ fn warm(hub: &Origin, on: On, agreed: Option<Agreed>, target: String, made: Made
     SubmitRun { project: None,
         agreed,
         stays: vec![],
+        placed: false,
         on,
         hub: hub.to_string(),
         kind: RunKind::Warm,
@@ -362,6 +366,7 @@ async fn from_run(api: &Arc<Api>, reference: &str, destination: &str, lane: &str
     Ok(SubmitRun { project: None,
         agreed: None,
         stays: vec![],
+        placed: false,
         on: On::Machine(machine),
         hub: run.hub.clone(),
         kind: RunKind::Warm,
@@ -470,10 +475,7 @@ impl Record {
         }
         let client = signed_in(api, hub)?;
         let made = (client.create_model_checkpoint(&to.org, &to.name, &checkpoint, length).await).map_err(|e| refusal(hub, e))?;
-        let display = match (ask.triggers, ask.strength) {
-            (None, None) => None,
-            (triggers, strength) => Some(display(&api.machines, hub, to.to_string(), triggers, strength).await),
-        };
+        let display = display(&api.machines, hub, to.to_string(), ask.triggers, vec![], ask.strength).await;
         Ok(RecordedCheckpoint {
             next: vec![format!("cozy model publish {to} <version> {}", made.id)],
             checkpoint: made.id,

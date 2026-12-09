@@ -3,7 +3,7 @@
 # first-party package. Any FAIL blocks the publish. Runs by hand through the default ~/.cozy, and from
 # .github/workflows/release-gate.yaml on a runner signed in with `cozy login --key`.
 #   gate.sh <SKU> --suite name,... [--gpus N] [--out DIR] [--establish] [--publish] [--runtime F|URL] [--tensorfs F|URL]
-#           [--tensord BIN|URL] [--packages DIR] [--models org/name@version,...] [--only cell,cell] [--before FILE]...
+#           [--engine BIN|URL] [--packages DIR] [--models org/name@version,...] [--only cell,cell] [--before FILE]...
 #           [--cells FILE]... [--first pkg,...] [--cli BIN] [--disk GB] [--on MACHINE] [--stall MIN]
 #           [--cap MIN] [--group NAME] [--corpus RUN] [--hub prod|isolated] [--skip-unchanged] [--preflight]
 # --preflight: the $0 checks alone (the candidates fetch, and the set resolves on the machine it would rent: resolve.py); nothing is
@@ -24,7 +24,7 @@
 # is gate-<SKU>-<suites>.json.
 # A candidate is a release by number (0.43.1: the machine fetches it, as on a pod booted from an older worker image), or a
 # URL https://…#sha256=<hex>: fetched here, held by its digest, and sent as a file
-# (`cozy machine update --runtime/--tensorfs/--tensord <path>`).
+# (`cozy machine update --runtime/--tensorfs/--engine <path>`).
 # One FRESH rental. The candidate goes on with $CLI's `machine update`, never the candidate binary's: a cozy of another
 # version talking to a shared Calcifer restarts it on a route it lacks. The update fails unless the
 # machine then runs it; the set the machine reports is the gate's label. Then each cell runs ONCE (e2e/run.sh)
@@ -72,7 +72,7 @@ while [ $# -gt 0 ]; do
     --models) MODELS=$2;;
     --runtime|--runtime-wheel) RW=$2;;
     --tensorfs|--tensorfs-wheel) TW=$2;;
-    --tensord) TD=$2;;
+    --engine) TD=$2;;
     --seeds) SEEDS=$2;;
     --scenario) SCENARIO=$2;;
     *) echo "unknown argument $1" >&2; exit 2;;
@@ -171,15 +171,24 @@ if [ -f "$TDF" ]; then
   chmod +x "$TDF"; BIN=$("$TDF" --version | awk '{print $2}')
   [ -n "$BIN" ] || { log "$TD is not a cozy binary"; exit 1; }
 elif [ -n "$TDF" ]; then
-  BIN=$TDF  # a release by number: the machine fetches it (cozy machine update --tensord 0.22.1)
+  BIN=$TDF  # a release by number: the machine fetches it (cozy machine update --engine 0.22.1)
 fi
-[ -z "$RWF" ] || CAND+=(--runtime "$RWF"); [ -z "$TWF" ] || CAND+=(--tensorfs "$TWF"); [ -z "$TDF" ] || CAND+=(--tensord "$TDF")
+[ -z "$RWF" ] || CAND+=(--runtime "$RWF"); [ -z "$TWF" ] || CAND+=(--tensorfs "$TWF"); [ -z "$TDF" ] || CAND+=(--engine "$TDF")
 BK=$SKU${SUITES:+-${SUITES//,/-}}  # the baseline's name
 echo "$BK" > "$OUT/baseline-key"  # release-gate.yml's baseline job publishes under it
 gh release download "$TAG" -R "$REPO" -D "$B" -p "gate-$BK.json" -p "ref-$SKU.*" -p "ref-$SKU-clip.mp4" 2>/dev/null
+if [[ ,$SUITES, == *,bench,* ]]; then
+  # Suite bench baselines: fetch bench-*.json from release-gate-baselines into $B, or fall back to
+  # tracker/benchmarks/<sku>/*.jsonl so bench.py compares against a real baseline in CI.
+  gh release download "$TAG" -R "$REPO" -D "$B" -p 'bench-*.json' 2>/dev/null || true
+  if ! compgen -G "$B/bench-*.json" >/dev/null && ! compgen -G "$HERE/baselines/*.json" >/dev/null; then
+    timeout 120 python3 -I "$HERE/ledger.py" query --sku "$SKU" > "$B/ledger-$SKU.jsonl" 2>/dev/null || rm -f "$B/ledger-$SKU.jsonl"
+    [ -s "$B/ledger-$SKU.jsonl" ] || rm -f "$B/ledger-$SKU.jsonl"
+  fi
+fi
 if [ -f "$B/gate-$BK.json" ]; then
   [ -z "$ESTABLISH" ] || { log "$BK already has a baseline; --establish is only for a SKU without one"; exit 1; }
-else  # suite bench's numbers are checked in (baselines/), not a release asset
+else  # suite bench's baseline is fetched above (bench-*.json or ledger-<SKU>.jsonl)
   [ -n "$ESTABLISH" ] || [ "$SUITES" = bench ] || { log "no baseline for $BK on $REPO@$TAG: --establish starts one"; exit 1; }
 fi
 REF=$(ls "$B/ref-$SKU".* 2>/dev/null | grep -v -- -clip | head -1); REF=${REF:-$HERE/ref/seed.jpg}
@@ -199,7 +208,7 @@ M= RID= RP= KEEP= AQ= WARMER=
 # The machine's own logs as they stand. A pod that's gone can't answer, so what was last saved stays.
 save_machine_logs() {
   local log
-  for log in memory tensord; do
+  for log in memory engine; do
     if timeout 60 "$CLI" machine logs "$M" "$log" -n 0 >"machine-$log.log.new" 2>&1; then mv -f "machine-$log.log.new" "machine-$log.log"; else rm -f "machine-$log.log.new"; fi
   done
 }
@@ -232,19 +241,19 @@ again() {
 }
 trap 'end_it; again' EXIT
 trap 'exit 143' TERM INT
-# A `machine update` that names no TensorD also moves the pod to this computer's own cozy when that differs from the pod's (a
-# dev Calcifer's build: calcifer/src/update.rs `placed`), so hand gates from the development laptop ran the RC's TensorD
+# A `machine update` that names no Engine also moves the pod to this computer's own cozy when that differs from the pod's (a
+# dev Calcifer's build: calcifer/src/update.rs `placed`), so hand gates from the development laptop ran the RC's Engine
 # (0.24.0+dev.gebaccba3 on the 0.45.1 gate, xs-182). Every update the gate and its suites make names one: the candidate's,
-# else the one the pod booted with (gate-tensord, written once the pod is up).
+# else the one the pod booted with (gate-engine, written once the pod is up).
 REAL_CLI=$(type -P "$CLI" || echo "$CLI")
 cat > "$OUT/cozy-gate" <<EOF
 #!/bin/bash
 args=("\$@") up= td=
 for ((i = 0; i < \${#args[@]}; i++)); do
   [ "\${args[i]}" = machine ] && [ "\${args[i+1]:-}" = update ] && up=1
-  [[ \${args[i]} != --tensord* ]] || td=1
+  [[ \${args[i]} != --engine* ]] || td=1
 done
-[ -z "\$up" ] || [ -n "\$td" ] || [ ! -s "$OUT/gate-tensord" ] || args+=(--tensord "\$(cat "$OUT/gate-tensord")")
+[ -z "\$up" ] || [ -n "\$td" ] || [ ! -s "$OUT/gate-engine" ] || args+=(--engine "\$(cat "$OUT/gate-engine")")
 exec "$REAL_CLI" "\${args[@]}"
 EOF
 chmod +x "$OUT/cozy-gate"; CLI=$OUT/cozy-gate
@@ -272,7 +281,7 @@ one_beat() {
   [ -z "$seconds" ] || BEAT+=("beats:=$(jq -cn --arg d "$text" --argjson s "$seconds" '[{description: $d, duration: $s}]')")
 }
 # ahead <name> <target> [args...]: the function's weights on $M's disk before its first timed call, its on-demand models'
-# too (cl-790), as a user who has used it has them: TensorD admits a call on its up-front models and fetches on-demand ones
+# too (cl-790), as a user who has used it has them: Engine admits a call on its up-front models and fetches on-demand ones
 # behind it, so a cold upsampler's download was timed as Klein's execution. API warming to `downloaded` ends once they're here, and
 # `off` takes the function out of the warm set, so nothing stays held from eviction. Once per function and the
 # arguments that choose its weights.
@@ -543,14 +552,27 @@ if [ -z "$ON" ]; then
       RID=; rm -f acquisition.jsonl rental
       continue
     fi
+    # An order that ended unfilled under the market (`rental_ended` "…; above it the cheapest costs X", or "…; the cheapest that
+    # fits costs X") bills nothing, and one at the market's price can place: ordered again, as a repriced one. 44499695629: an
+    # order agreed 1.513 USD/h on offers whose provider's balance was short (th-425), ended under 1.536, and the gate failed.
+    ended=
+    if [ "$rc" != 0 ] && grep -qs '"code":"rental_ended"' rent.out rent.err; then
+      grep -ohsE '[^"(]*cheapest (that fits )?costs [0-9.]+ USD per hour' rent.out rent.err | head -1 > acquisition.repriced
+      [ ! -s acquisition.repriced ] || ended=1
+    fi
     [ -s acquisition.repriced ] || break
-    log "order $order, $(jq -r 'select(.quote?) | .quote | "\(.gpus)× \(.sku) at \(.usd_micros_per_hour) micro-USD/h"' rent.out 2>/dev/null | head -1), is under the market: $(grep -oE 'waiting for an offer.*' acquisition.repriced)"
-    cat rent.err >> rent-orders.err
+    log "order $order, $(jq -r 'select(.quote?) | .quote | "\(.gpus)× \(.sku) at \(.usd_micros_per_hour) micro-USD/h"' rent.out 2>/dev/null | head -1), is under the market: $(grep -oE 'waiting for an offer.*|^no .*' acquisition.repriced | head -1)"
+    cat rent.out rent.err >> rent-orders.err
     if [ "$order" = "$REORDERS" ]; then
       echo "$REORDERS orders, each under the market by the time it could place" > acquisition.stuck
       break
     fi
-    "$CLI" machine end "$RID" -y >end.log 2>&1 && ! listed "$RID" "$CLI" || { log "rent failed: $RID won't end: $(tail -c 300 end.log)"; exit 1; }
+    # One that ended is checked gone; one still waiting is ended first.
+    if [ -n "$RID" ] && [ -n "$ended" ]; then
+      ! listed "$RID" "$CLI" || { log "rent failed: $RID ended unfilled, yet is still listed"; exit 1; }
+    elif [ -n "$RID" ]; then
+      "$CLI" machine end "$RID" -y >end.log 2>&1 && ! listed "$RID" "$CLI" || { log "rent failed: $RID won't end: $(tail -c 300 end.log)"; exit 1; }
+    fi
     RID=; rm -f acquisition.repriced acquisition.jsonl rental
   done
   acquired
@@ -639,7 +661,7 @@ hold() {
 }
 hold & KEEP=$!
 "$CLI" machine show "$M" > machine-fresh.txt 2>&1
-# The TensorD every later update names: the candidate's file, else the pod's own. A dev build is named by its file on the RC's
+# The engine every later update names: the candidate's file, else the pod's own. A dev build is named by its file on the RC's
 # release, held to its SHA256SUMS digest: its version alone is refused once the RC moves past it (rc_build_absent).
 td=$TDF
 if [ -z "$td" ]; then
@@ -651,7 +673,7 @@ if [ -z "$td" ]; then
     if [ -n "$tdf" ]; then td=$tdf; else log "the pod's cozy $td: no file of it on rc-${td%%-dev*}, named by version"; fi
   fi
 fi
-echo "$td" > gate-tensord
+echo "$td" > gate-engine
 # reported: $M's cozy, Runtime and TensorFS into $v $rt $tfs once it reports them (a fresh pod does once up); empty
 # when it ends first, or Calcifer answers a typed error.
 reported() {
@@ -665,7 +687,7 @@ reported() {
 for f in "${BEFORE[@]}"; do . "$f"; done
 # A machine already on the candidate cozy (a --before FILE moved it) keeps it: no second upload or restart.
 if [ -n "$BIN" ] && [ "$("$CLI" --json machine show "$M" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"]["version"])' 2>/dev/null)" = "$BIN" ]; then
-  for ((i = 0; i < ${#CAND[@]}; i += 2)); do [ "${CAND[i]}" = --tensord ] && CAND=("${CAND[@]:0:i}" "${CAND[@]:i+2}") && break; done
+  for ((i = 0; i < ${#CAND[@]}; i += 2)); do [ "${CAND[i]}" = --engine ] && CAND=("${CAND[@]:0:i}" "${CAND[@]:i+2}") && break; done
 fi
 # notinstalled <why>: the cells would run the old software, so the gate stops here: logs kept, pod ended, FAIL.
 notinstalled() {
@@ -681,7 +703,7 @@ if [ ${#CAND[@]} -gt 0 ]; then
     [ "$code" != 0 ] && grep -q '"file_not_held"' update.json && [ "$try" -lt 3 ] || break
     log "candidate on $M: file_not_held, sending again in 30 s"; sleep 30
   done
-  log "candidate on $M: exit $code $(jq -c 'select(.machine and .tensord)' update.json 2>/dev/null)"
+  log "candidate on $M: exit $code $(jq -c 'select(.machine and .engine)' update.json 2>/dev/null)"
   [ "$code" = 0 ] || notinstalled "cozy machine update exit $code: $(jq -r 'select(.error) | "\(.error.code): \(.error.message)"' update.json 2>/dev/null) $(tail -c 300 update.log | tr '\n' ' ')"
 fi
 "$CLI" machine show "$M" > machine.txt 2>&1
@@ -692,7 +714,7 @@ expect candidate-installed PASS "$M runs cozy $v, Runtime $rt, TensorFS $tfs"
 # contract refuses fails here by name, whatever its cells do (22 of 25 were refused from 0.43.1 to 0.45.0, unseen: xs-174).
 # Judged by its package lines (`ok   <suite>/<package>:`, `FAIL <suite>/<package>:`), each package's own verdict.
 if [ ${#GATE_PKGS[@]} -gt 0 ]; then
-  "$HERE/interfaces.sh" --runtime "${RWF:-$rt}" ${TWF:+--tensorfs "$TWF"} ${PKGS:+--packages "$PKGS"} "${GATE_PKGS[@]}" > gate-packages.txt 2>&1
+  "$HERE/interfaces.sh" --runtime "${RWF:-$rt}" ${TWF:+--tensorfs "$TWF"} ${PKGS:+--packages "$PKGS"} --out interfaces "${GATE_PKGS[@]}" > gate-packages.txt 2>&1
   gate_refused=$(grep -E '^FAIL [^ :]+/[^ :]+:' gate-packages.txt | cut -c1-160 | paste -sd';')
   gate_read=$(grep -cE '^ok   [^ :]+/[^ :]+:' gate-packages.txt)
   if [ -z "$gate_refused" ] && [ "$gate_read" = "${#GATE_PKGS[@]}" ]; then
@@ -744,6 +766,14 @@ verdict=${PIPESTATUS[0]}
 # The benchmark ledger (ledger.py): a row per package run into ledger.jsonl, each with its cell's verdict (what
 # --skip-unchanged stands on), appended to the tracker's benchmarks/ where this machine can push (CI: the
 # TRACKER_LEDGER_KEY deploy key). A suite that caps VRAM itself leaves its rows' cap unsaid: the records do not carry it.
+# Each --packages package a cell ran, described on the machine's Runtime (interfaces.sh: no GPU, seconds a package), so a row's
+# shape takes the function's own defaults for what its request left out (ledger.py defaults).
+if [ -n "$PKGS" ]; then
+  ran=$(jq -r 'objects | .target // empty' ./*.json 2> /dev/null | sed -n 's#^local/\([^/@]*\)/.*#\1#p' | sort -u)
+  dirs=(); for p in $ran; do [ -f "$PKGS/$p/pyproject.toml" ] && [ ! -f "interfaces/$p.json" ] && dirs+=("$PKGS/$p"); done
+  [ ${#dirs[@]} = 0 ] || "$HERE/interfaces.sh" --runtime "${RWF:-$rt}" ${TWF:+--tensorfs "$TWF"} --packages "$PKGS" --out interfaces "${dirs[@]}" \
+    > interfaces.log 2>&1 || log "ledger: not every package described for its defaults: $(grep -E '^FAIL' interfaces.log | head -3 | paste -sd';')"
+fi
 ledger_cap=off
 for s in ${SUITES//,/ }; do ! grep -qs -- --gpu-memory-limit "$HERE/suites/$s/cells.sh" || ledger_cap=; done
 { python3 -I "$HERE/ledger.py" rows "$OUT" --sku "$SKU" --source "$([ "$SUITES" = bench ] && echo bench || echo gate)" ${PKGS:+--packages "$PKGS"} \

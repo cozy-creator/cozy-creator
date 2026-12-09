@@ -1,0 +1,29 @@
+[package]
+name = "strassen-media"
+description = "Thin pure-Rust media I/O leaf crate: BT.709 H.264/AAC MP4 muxer/reader/packet-copy splicer, PNG/WebP/PPM codecs, Lanczos/bilinear/bicubic/area resize, aspect-grid snapping, feathered inpaint masking, and 2D/3D blend tiling"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "strassen_media"
+path = "src/lib.rs"
+
+[features]
+default = ["ffmpeg"]
+# Subprocess-backed ffmpeg/ffprobe MP4 muxing, reading, packet-copy splicing, and image decoding.
+ffmpeg = ["dep:serde_json"]
+
+[dependencies]
+flate2.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
