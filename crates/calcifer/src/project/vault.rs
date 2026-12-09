@@ -3231,6 +3231,11 @@ fn protect_reply(response: Response, token: Option<Arc<AtomicBool>>) -> Response
 /// Told each time a view's readable token is revoked.
 static REVOKED: LazyLock<tokio::sync::watch::Sender<u64>> = LazyLock::new(|| tokio::sync::watch::channel(0).0);
 
+/// Subscribes to vault lock/revocation notifications so idle SSE streams wake immediately when a vault locks.
+pub(crate) fn subscribe_revoked() -> tokio::sync::watch::Receiver<u64> {
+    REVOKED.subscribe()
+}
+
 fn revoke(token: &AtomicBool) {
     token.store(false, Ordering::Release);
     REVOKED.send_modify(|told| *told = told.wrapping_add(1));

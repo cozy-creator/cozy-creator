@@ -1,10 +1,13 @@
 //! Who may talk to Calcifer on this computer (design/calcifer-access.md, cl-985). There are no sessions: each request is judged
-//! alone. Every one needs a loopback peer and a `Host` naming the listener it reached; an `Origin`, if sent, must be that Host's,
-//! and a WebSocket must send one. `/v1` (media and streams too) and the dev page also need the peer's OS account to be Calcifer's.
-//! `/v1` then needs a browser's word that the request is Calcifer's own page's (`Sec-Fetch-Site: same-origin`) or, from anything that
-//! isn't a browser, the bearer in the 0600 lock record. A URL typed or opened by another program (`none`) opens the page's own files,
-//! never `/v1`: an agent's browser told to go there reads nothing. The page's own files need only the Host: they hold no secret,
-//! and go out with `frame-ancestors 'none'`.
+//! alone. Every one needs a loopback peer and a single valid `Host` naming the listener it reached; an `Origin`, if sent, must be
+//! a single valid header matching that Host, and a WebSocket must send one. `/v1` (media and streams too) and the dev page also need
+//! the peer's OS account to be Calcifer's (`own_user`).
+//!
+//! Security boundary: the kernel peer-UID check (`own_user`) is the OS-level isolation boundary against other local accounts. Within
+//! the same OS account, non-browser processes running as the same UID can already read the `0600` lock record or send arbitrary
+//! headers; `Sec-Fetch-Site: same-origin` defends against browsers' cross-origin pages, extensions, and typed URLs (`none`), which
+//! browsers cannot forge. Duplicate or non-UTF-8 `Host`, `Origin`, and `Sec-Fetch-Site` headers fail closed.
+//! The page's own files need only the Host: they hold no secret, and go out with `frame-ancestors 'none'`.
 use std::{
     net::SocketAddr,
     sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}},
@@ -111,12 +114,32 @@ pub(crate) fn own() -> Option<&'static User> {
     OWN.get_or_init(User::current).as_ref()
 }
 
-fn text<'a>(headers: &'a HeaderMap, name: impl header::AsHeaderName) -> Option<&'a str> {
-    headers.get(name).and_then(|value| value.to_str().ok())
+enum Single<'a> {
+    Absent,
+    Present(&'a str),
+    Invalid,
+}
+
+/// Reads a security-sensitive header strictly: fails closed (`Invalid`) on duplicate values or non-UTF-8 bytes.
+fn single<'a>(headers: &'a HeaderMap, name: impl header::AsHeaderName) -> Single<'a> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Single::Absent;
+    };
+    if values.next().is_some() {
+        return Single::Invalid;
+    }
+    match first.to_str() {
+        Ok(text) => Single::Present(text),
+        Err(_) => Single::Invalid,
+    }
 }
 
 fn websocket(headers: &HeaderMap) -> bool {
-    text(headers, header::UPGRADE).is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+    headers
+        .get_all(header::UPGRADE)
+        .iter()
+        .any(|value| value.to_str().is_ok_and(|value| value.eq_ignore_ascii_case("websocket")))
 }
 
 /// The listener's own names, `127.0.0.1:<port>` (`[::1]:<port>` on IPv6) and, where Calcifer holds both, `localhost:<port>`: the only
@@ -128,24 +151,35 @@ fn own_host(host: &str, local: Option<SocketAddr>) -> bool {
     host == format!("{address}:{port}") || (LOCALHOST.load(Ordering::Relaxed) && host == format!("localhost:{port}"))
 }
 
-/// Every request's checks: a loopback peer, this listener's `Host`, and an `Origin` that is that Host's (required on a WebSocket).
+/// Every request's checks: a loopback peer, a single valid `Host` matching this listener, and (if present) a single valid `Origin`
+/// matching that Host (required on a WebSocket). Duplicate or non-UTF-8 headers fail closed.
 /// A rebinding page is turned away before anything asks who it is.
 pub(crate) fn refusal(peer: &Peer, headers: &HeaderMap) -> Option<Refusal> {
-    let host = text(headers, header::HOST);
-    let origin = text(headers, header::ORIGIN);
     if !peer.addr.ip().is_loopback() {
-        Some(refuse(Kind::Forbidden, "not_loopback", "Calcifer serves the loopback interface only"))
-    } else if !host.is_some_and(|host| own_host(host, peer.local)) {
-        let said = format!("Host {host:?} is not this Calcifer");
-        Some(refuse(Kind::Forbidden, "host_not_allowed", said).remedy("reach it at its own address, as `cozy open` gives it"))
-    } else if let Some(origin) = origin
-        && origin.strip_prefix("http://") != host
-    {
-        Some(refuse(Kind::Forbidden, "origin_not_allowed", format!("Origin {origin:?} may not reach Calcifer")))
-    } else if origin.is_none() && websocket(headers) {
-        Some(refuse(Kind::Forbidden, "origin_not_allowed", "a WebSocket to Calcifer must come from its own page's Origin"))
-    } else {
-        None
+        return Some(refuse(Kind::Forbidden, "not_loopback", "Calcifer serves the loopback interface only"));
+    }
+    let host = match single(headers, header::HOST) {
+        Single::Present(host) if own_host(host, peer.local) => host,
+        Single::Present(host) => {
+            let said = format!("Host {host:?} is not this Calcifer");
+            return Some(refuse(Kind::Forbidden, "host_not_allowed", said).remedy("reach it at its own address, as `cozy open` gives it"));
+        }
+        Single::Absent => {
+            return Some(refuse(Kind::Forbidden, "host_not_allowed", "Host None is not this Calcifer").remedy("reach it at its own address, as `cozy open` gives it"));
+        }
+        Single::Invalid => {
+            return Some(refuse(Kind::Forbidden, "host_not_allowed", "Host header is duplicate or invalid").remedy("reach it at its own address, as `cozy open` gives it"));
+        }
+    };
+    match single(headers, header::ORIGIN) {
+        Single::Invalid => Some(refuse(Kind::Forbidden, "origin_not_allowed", "Origin header is duplicate or invalid")),
+        Single::Present(origin) if origin.strip_prefix("http://") != Some(host) => {
+            Some(refuse(Kind::Forbidden, "origin_not_allowed", format!("Origin {origin:?} may not reach Calcifer")))
+        }
+        Single::Absent if websocket(headers) => {
+            Some(refuse(Kind::Forbidden, "origin_not_allowed", "a WebSocket to Calcifer must come from its own page's Origin"))
+        }
+        Single::Present(_) | Single::Absent => None,
     }
 }
 
@@ -163,15 +197,16 @@ pub(crate) async fn own_user(peer: &Peer) -> Result<(), Refusal> {
 
 /// What a browser says of where its request came from (`Sec-Fetch-Site`): no other site's page can say `same-origin`. Another port
 /// of this computer is `same-site`, and `none` (a URL typed or opened by another program, or an extension) isn't the page: both
-/// refused. With no `Sec-Fetch-Site`, it's no browser: None. The hot reload socket's exact `Origin` (`refusal`) is a browser's word too, for one that
-/// sends no `Sec-Fetch-Site` on an upgrade: a GET of that one path alone.
+/// refused. Duplicate or non-UTF-8 `Sec-Fetch-Site` headers fail closed. With no `Sec-Fetch-Site`, it's no browser: None. The hot
+/// reload socket's exact `Origin` (`refusal`) is a browser's word too, for one that sends no `Sec-Fetch-Site` on an upgrade: a GET
+/// of that one path alone.
 fn browser(method: &Method, path: &str, headers: &HeaderMap) -> Option<Option<Client>> {
     let hot_reload = *method == Method::GET && path == crate::page::HMR_PATH && websocket(headers);
-    let Some(site) = text(headers, "sec-fetch-site") else { return hot_reload.then_some(Some(Client::Page)) };
-    Some(match site {
-        "same-origin" => Some(Client::Page),
-        _ => None,
-    })
+    match single(headers, "sec-fetch-site") {
+        Single::Absent => hot_reload.then_some(Some(Client::Page)),
+        Single::Present("same-origin") => Some(Some(Client::Page)),
+        Single::Present(_) | Single::Invalid => Some(None),
+    }
 }
 
 /// `/v1`'s rule: Calcifer's account, then its own page or this computer's cozy with the bearer.
@@ -186,4 +221,78 @@ pub(crate) async fn admitted(api: &Api, peer: &Peer, method: &Method, path: &str
     };
     let kind = if code == "unauthenticated" { Kind::Credential } else { Kind::Forbidden };
     Err(Refusal(Error::new(kind, code, said).next("cozy open")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn local_peer(port: u16) -> Peer {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321);
+        let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        Peer { addr, local: Some(local), accepted: SystemTime::now(), user: Arc::default() }
+    }
+
+    #[test]
+    fn refusal_rejects_duplicate_and_non_utf8_host_and_origin() {
+        let peer = local_peer(4123);
+
+        // Valid single Host + matching Origin passes.
+        let mut ok = HeaderMap::new();
+        ok.insert(header::HOST, HeaderValue::from_static("127.0.0.1:4123"));
+        ok.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:4123"));
+        assert!(refusal(&peer, &ok).is_none());
+
+        // Non-UTF-8 Origin must fail closed, never fail open.
+        let mut non_utf8_origin = HeaderMap::new();
+        non_utf8_origin.insert(header::HOST, HeaderValue::from_static("127.0.0.1:4123"));
+        non_utf8_origin.insert(header::ORIGIN, HeaderValue::from_bytes(b"http://127.0.0.1:4123/\xff").unwrap());
+        let refused = refusal(&peer, &non_utf8_origin).expect("non-UTF-8 Origin must be refused");
+        assert_eq!(refused.0.code, "origin_not_allowed");
+
+        // Duplicate Origin must fail closed even if the first matches.
+        let mut dup_origin = HeaderMap::new();
+        dup_origin.insert(header::HOST, HeaderValue::from_static("127.0.0.1:4123"));
+        dup_origin.append(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:4123"));
+        dup_origin.append(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        let refused = refusal(&peer, &dup_origin).expect("duplicate Origin must be refused");
+        assert_eq!(refused.0.code, "origin_not_allowed");
+
+        // Duplicate Host must fail closed.
+        let mut dup_host = HeaderMap::new();
+        dup_host.append(header::HOST, HeaderValue::from_static("127.0.0.1:4123"));
+        dup_host.append(header::HOST, HeaderValue::from_static("evil.example"));
+        let refused = refusal(&peer, &dup_host).expect("duplicate Host must be refused");
+        assert_eq!(refused.0.code, "host_not_allowed");
+
+        // Non-UTF-8 Host must fail closed.
+        let mut non_utf8_host = HeaderMap::new();
+        non_utf8_host.insert(header::HOST, HeaderValue::from_bytes(b"127.0.0.1:4123\xff").unwrap());
+        let refused = refusal(&peer, &non_utf8_host).expect("non-UTF-8 Host must be refused");
+        assert_eq!(refused.0.code, "host_not_allowed");
+    }
+
+    #[test]
+    fn browser_rejects_duplicate_and_non_utf8_sec_fetch_site() {
+        let mut ok = HeaderMap::new();
+        ok.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert_eq!(browser(&Method::GET, "/v1/runs", &ok), Some(Some(Client::Page)));
+
+        // Duplicate Sec-Fetch-Site must fail closed (Some(None) -> not_own_page).
+        let mut dup = HeaderMap::new();
+        dup.append("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        dup.append("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert_eq!(browser(&Method::GET, "/v1/runs", &dup), Some(None));
+
+        // Non-UTF-8 Sec-Fetch-Site must fail closed.
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert("sec-fetch-site", HeaderValue::from_bytes(b"same-origin\xff").unwrap());
+        assert_eq!(browser(&Method::GET, "/v1/runs", &non_utf8), Some(None));
+
+        // Absent Sec-Fetch-Site on normal API route is treated as non-browser (requires bearer).
+        let empty = HeaderMap::new();
+        assert_eq!(browser(&Method::GET, "/v1/runs", &empty), None);
+    }
 }

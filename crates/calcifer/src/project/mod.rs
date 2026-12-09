@@ -785,8 +785,10 @@ impl Holding {
         match lock.matching(&hex).as_slice() {
             [] => Ok(None),
             [file] => {
-                let at = folder.path(&file.path);
-                if file.stays() && !at.is_file() {
+                let Some(at) = folder.path(&file.path) else {
+                    return Ok(None);
+                };
+                if file.stays() && !folder.file_exists(&file.path) {
                     let fetched = self.calcifer.bring(&file.sha256, &file.machine).await;
                     fetched.map_err(|why| Error::new(Kind::Unavailable, "file_on_a_machine", format!("{written} is on {}, and Cozy couldn't download it: {}.", file.machine, inner(&why.to_string()))))?;
                 }
@@ -842,7 +844,7 @@ impl Holding {
             digests.push(sha256);
         }
         let mut payload = Value::Object(std::mem::take(&mut bound.payload));
-        binder::cuts_filled(&mut payload, &digests);
+        binder::cuts_filled(&mut payload, &bound.cut_slots, &digests);
         let mut files = vec![];
         for (field, _, sha256) in tools::files_in(&payload, &folder, &lock, &cut) {
             if let Some(file) = given.iter().find(|file| file.digest.to_string() == sha256) {
@@ -851,7 +853,10 @@ impl Holding {
             }
             let path = match cut.get(&sha256) {
                 Some(clip) => clip.clone(),
-                None => self.file(&sha256).await?.unwrap_or_else(|| folder.path(&lock.files[&sha256].path)),
+                None => match self.file(&sha256).await? {
+                    Some(path) => path,
+                    None => folder.path(&lock.files[&sha256].path).ok_or_else(|| Error::new(Kind::Validation, "project_file_path", format!("invalid file path for {sha256}")))?,
+                },
             };
             let sniffed = crate::runs::bind::sniff(&path)?;
             let digest = sha256.parse().map_err(|why: &str| Error::new(Kind::Internal, "digest", why))?;
@@ -915,7 +920,7 @@ pub(crate) fn left_on_local(root: &FsPath) -> Option<Vec<tensorfs::format::Objec
     let physical = vault::resolve_path(root).ok()?;
     let folder = Folder::at(&physical);
     let lock = folder.lock().ok()?;
-    Some(lock.files.values().filter(|file| file.machine == "local" && !folder.path(&file.path).is_file())
+    Some(lock.files.values().filter(|file| file.machine == "local" && !folder.file_exists(&file.path))
         .filter_map(|file| Some(tensorfs::format::ObjectRef { sha256: file.sha256.strip_prefix("sha256:")?.to_owned(), length: file.length }))
         .collect())
 }
@@ -943,7 +948,7 @@ pub(crate) fn kept_in_outputs(root: &FsPath, outputs: &[PathBuf]) -> Option<Vec<
     let folder = Folder::at(&physical);
     let lock = folder.lock().ok()?;
     let mut missing: HashMap<u64, Vec<String>> = HashMap::new();
-    for file in lock.files.values().filter(|file| file.machine.is_empty() && std::fs::symlink_metadata(folder.path(&file.path)).is_err()) {
+    for file in lock.files.values().filter(|file| file.machine.is_empty() && folder.path(&file.path).is_some_and(|at| std::fs::symlink_metadata(at).is_err())) {
         if let Some(hex) = file.sha256.strip_prefix("sha256:") { missing.entry(file.length).or_default().push(hex.to_owned()); }
     }
     let mut dirs: Vec<PathBuf> = if missing.is_empty() { vec![] } else { outputs.iter().filter(|dir| dir.is_dir()).cloned().collect() };
@@ -1014,7 +1019,7 @@ pub(crate) fn keep_left_on_local(root: &FsPath, calcifer: &FsPath) -> Result<Opt
     }
     let mut gone = 0;
     for file in lock.files.values() {
-        let at = folder.path(&file.path);
+        let Some(at) = folder.path(&file.path) else { continue };
         let Some(hex) = file.sha256.strip_prefix("sha256:") else { continue };
         // Here, itself or by a link whose bytes are still there. A link left dangling (into the old landing folder, set aside; cl-1036)
         // is as missing as a file left on `local`: its bytes were held for it. One kept nowhere is copied in when the store has it (a
@@ -2334,7 +2339,7 @@ fn no_function(name: &str, package: &str) -> String {
 /// Whether cutting `asset` again from `inputs` would only make version `old` again: those inputs, nothing left out, and its film here and
 /// as long as its pieces.
 fn cuts_same(folder: &Folder, lock: &Lock, asset: &format::Asset, reads: &[format::ReadNow], inputs: &str, old: &Version) -> bool {
-    let film_stands = old.files.get("video").and_then(|sha256| lock.files.get(sha256)).is_some_and(|film| folder.path(&film.path).is_file());
+    let film_stands = old.files.get("video").and_then(|sha256| lock.files.get(sha256)).is_some_and(|film| folder.file_exists(&film.path));
     old.inputs == inputs && old.without.is_empty() && film_stands && tools::film_off(&asset.inputs, reads, lock, old).is_none()
 }
 
@@ -2379,7 +2384,13 @@ fn cut_row(doc: &Doc, folder: &Folder, lock: &Lock, stand: &[Standing], i: usize
     // frames are measured: a read runs no process.
     let len = |at: &FsPath| std::fs::metadata(at).ok().map(|meta| meta.len());
     let stands = stand[i].files.as_ref().and_then(|files| files.get("video")).and_then(|sha256| lock.files.get(sha256));
-    let measured = stands.filter(|film| film.frames > 0 && len(&path).is_some() && len(&folder.path(&film.path)) == len(&path)).map(|film| film.frames);
+    let measured = stands
+        .filter(|film| {
+            film.frames > 0
+                && len(&path).is_some()
+                && folder.path(&film.path).and_then(|at| len(&at)) == len(&path)
+        })
+        .map(|film| film.frames);
     let frames = measured.or_else(|| folder.film_frames(&path)).or(made.as_ref().map(|made| made.frames));
     let retimed = made.map(|made| made.retimed).unwrap_or_default();
     let standing = stand[i].version().and_then(|number| lock.asset(&asset.name)?.version(number));
@@ -2436,13 +2447,18 @@ const WORDS_MAX: usize = 64 * 1024;
 
 /// The file people mean by `files`, as a version lists it.
 fn main_file(folder: &Folder, lock: &Lock, version: &Version) -> Option<MainFile> {
+    use std::io::Read as _;
     let sha256 = version.main()?;
     let file = lock.files.get(sha256)?;
-    let text = (file.field() == format::TEXT && file.here).then(|| {
-        let words = std::fs::read(folder.path(&file.path)).ok()?;
-        let cut = String::from_utf8_lossy(&words[..words.len().min(WORDS_MAX)]).into_owned();
-        Some(cut)
-    }).flatten();
+    let text = (file.field() == format::TEXT && file.here)
+        .then(|| {
+            let at = folder.path(&file.path)?;
+            let mut opened = folder::open_regular(&at).ok()?;
+            let mut words = Vec::new();
+            opened.by_ref().take(WORDS_MAX as u64).read_to_end(&mut words).ok()?;
+            Some(String::from_utf8_lossy(&words).into_owned())
+        })
+        .flatten();
     let output = version.main_output()?.clone();
     let metadata = version.metadata.get(&output).cloned().unwrap_or_default();
     let (absent, machine) = whereabouts(file);
@@ -2483,7 +2499,7 @@ fn declared(result: Option<&Value>, name: &str, index: u32) -> Result<Map<String
     if index > 0 && at.is_some_and(Value::is_array) {
         at = at.and_then(|value| value.get(index as usize - 1));
     }
-    let Some(said) = at.and_then(|node| node.get("metadata")) else { return Ok(Map::new()) };
+    let Some(said) = at.and_then(|node| node.get("metadata")).filter(|said| !said.is_null()) else { return Ok(Map::new()) };
     let said = said.as_object().ok_or("isn't a map of names to values")?;
     let length = serde_json::to_vec(said).map_or(usize::MAX, |bytes| bytes.len());
     if length > METADATA_MAX {
@@ -2693,68 +2709,107 @@ async fn reclaim(
     let asked: Reclaim = parse(&body?)?;
     let project = api.projects.get(&api, &id)?;
     let id = project.id.clone();
-    let folder = &project.folder;
-    let filter = crate::store::RunFilter {
-        status: None,
-        target: None,
-        machine: None,
-        out_dir: Some(landing(&folder.dir).to_string_lossy().into_owned()),
-        before: None,
-        limit: 100,
-    };
-    let going = (api.calcifer.project_store(&project.id).and_then(|store| store.runs(&filter)).map(|(rows, ..)| rows).unwrap_or_default().iter()).any(|row| row.state != crate::store::State::Settled);
-    if asked.yes && (going || *project.walking.lock().expect("walking lock")) {
-        let said = "The project is still rendering. Free up space once its renders finish.";
-        return Err(Refusal(Error::new(Kind::Conflict, "project_busy", said).next("cozy status")));
-    }
-    let (doc, lock) = (Doc::load(folder).map_err(Refusal)?, folder.lock().map_err(Refusal)?);
-    let (orphans, kept) = (orphans(&doc, folder, &lock), kept_files(&doc, &lock));
-    let lost = folder.history_lost(&lock, &kept);
-    let recorded = lock.recorded();
-    if let (true, Some(why)) = (asked.yes, &lost) {
-        let remedy = format!("Restore {} from a backup, or delete the files you don't want from files/ yourself.", db::DB);
-        return Err(Refusal(Error::new(Kind::Conflict, "project_history_lost", why.clone()).remedy(remedy).next("cozy status")));
-    }
-    if asked.yes {
-        // An orphaned cut's film at the root goes with it.
-        for held in lock.assets.iter().filter(|(key, _)| doc.find(key).is_none()).map(|(_, held)| held) {
-            let cut = held.versions.iter().any(|version| !version.clips.is_empty());
-            if cut {
-                let name = cut_name(&held.name);
-                let _ = std::fs::remove_file(folder.dir.join(&name));
-                let _ = std::fs::remove_file(folder.dir.join(FsPath::new(&name).with_extension("otio")));
-            }
+    let reclaimed = tokio::task::spawn_blocking(move || -> Result<Reclaimed, Refusal> {
+        let folder = &project.folder;
+        let filter = crate::store::RunFilter {
+            status: None,
+            target: None,
+            machine: None,
+            out_dir: Some(landing(&folder.dir).to_string_lossy().into_owned()),
+            before: None,
+            limit: 100,
+        };
+        let (rows, ..) = api
+            .calcifer
+            .project_store(&project.id)
+            .and_then(|store| store.runs(&filter))
+            .map_err(Refusal::from)?;
+        let going = rows.iter().any(|row| row.state != crate::store::State::Settled);
+        let busy = || {
+            let said = "The project is still rendering. Free up space once its renders finish.";
+            Refusal(Error::new(Kind::Conflict, "project_busy", said).next("cozy status"))
+        };
+        if asked.yes && (going || *project.walking.lock().expect("walking lock")) {
+            return Err(busy());
         }
-    }
-    if !asked.yes {
-        let (files, bytes, unrecorded, unheld) = folder.sweep(&kept, &recorded, false).map_err(Refusal)?;
-        let next = (lost.is_none() && (files > unrecorded || !orphans.is_empty())).then(|| "cozy open".to_owned()).into_iter().collect();
-        return Ok(Json(Reclaimed { orphans, files, bytes, unrecorded, deleted: false, next, lost, unheld }));
-    }
-    // What a text names by number stays, on any row.
-    let named = doc.versions_named();
-    let row_named: BTreeMap<String, BTreeSet<u32>> = named.iter().flat_map(|(key, numbers)| lock.rows_of(key).map(move |(row, _)| (row.clone(), numbers.clone()))).collect();
-    // One transaction: the lock and the canvas without what goes, and its answer with its key (cl-885). Its files go inside it, before it
-    // commits, with what's kept as files arrive held off (`collecting`, taken before the transaction as every keeper takes it): a resend
-    // of one that never committed finds them gone, and says so.
-    let _collecting = folder.collecting();
-    let reclaimed = folder.act(|| {
-        folder.update_lock(|lock| {
-            lock.assets.retain(|key, _| doc.find(key).is_some() || row_named.contains_key(key));
-            for (key, held) in &mut lock.assets {
-                match row_named.get(key).filter(|_| doc.find(key).is_none()) {
-                    Some(numbers) => held.keep_only(numbers),
-                    None => held.clear_discarded(row_named.get(key)),
+        if !asked.yes {
+            let _collecting = folder.collecting();
+            let (doc, lock) = (Doc::load(folder).map_err(Refusal)?, folder.lock().map_err(Refusal)?);
+            let (orphans, kept) = (orphans(&doc, folder, &lock), kept_files(&doc, &lock));
+            let lost = folder.history_lost(&lock, &kept);
+            let recorded = lock.recorded();
+            let ((files, bytes, unrecorded, unheld), _) = folder.plan_sweep(&kept, &recorded, false).map_err(Refusal)?;
+            let next = (lost.is_none() && (files > unrecorded || !orphans.is_empty()))
+                .then(|| "cozy open".to_owned())
+                .into_iter()
+                .collect();
+            return Ok(Reclaimed { orphans, files, bytes, unrecorded, deleted: false, next, lost, unheld });
+        }
+        // Hold `collecting` across the entire transaction and post-commit unlinks so concurrent keepers cannot race.
+        let _collecting = folder.collecting();
+        let (reclaimed, films, plan) = folder
+            .act(|| {
+                let (doc, lock) = (Doc::load(folder)?, folder.lock()?);
+                if !lock.walk.asks.is_empty() || !lock.pending.is_empty() {
+                    return Err(busy().0);
+                }
+                let (orphans, kept) = (orphans(&doc, folder, &lock), kept_files(&doc, &lock));
+                let lost = folder.history_lost(&lock, &kept);
+                let recorded = lock.recorded();
+                if let Some(why) = &lost {
+                    let remedy = format!("Restore {} from a backup, or delete the files you don't want from files/ yourself.", db::DB);
+                    return Err(Error::new(Kind::Conflict, "project_history_lost", why.clone()).remedy(remedy).next("cozy status"));
+                }
+                // Orphaned cut films at the root, unlinked strictly after SQLite commits.
+                let films: Vec<String> = lock
+                    .assets
+                    .iter()
+                    .filter(|(key, _)| doc.find(key).is_none())
+                    .map(|(_, held)| held)
+                    .filter(|held| held.versions.iter().any(|version| !version.clips.is_empty()))
+                    .map(|held| cut_name(&held.name))
+                    .collect();
+                // What a text names by number stays, on any row.
+                let named = doc.versions_named();
+                let row_named: BTreeMap<String, BTreeSet<u32>> = named
+                    .iter()
+                    .flat_map(|(key, numbers)| lock.rows_of(key).map(move |(row, _)| (row.clone(), numbers.clone())))
+                    .collect();
+                let ((files, bytes, unrecorded, unheld), plan) = folder.plan_sweep(&kept, &recorded, true)?;
+                folder.update_lock(|lock| {
+                    lock.assets.retain(|key, _| doc.find(key).is_some() || row_named.contains_key(key));
+                    for (key, held) in &mut lock.assets {
+                        match row_named.get(key).filter(|_| doc.find(key).is_none()) {
+                            Some(numbers) => held.keep_only(numbers),
+                            None => held.clear_discarded(row_named.get(key)),
+                        }
+                    }
+                    lock.files.retain(|sha256, _| kept.contains(sha256));
+                    lock.runs.retain(|row| kept.contains(&row.sha256));
+                })?;
+                canvas::prune(folder, &id, |name| doc.find(name).is_some())?;
+                let reclaimed = Reclaimed { orphans, files, bytes, unrecorded, deleted: true, next: vec![], lost, unheld };
+                keyed::answering(StatusCode::OK, &reclaimed);
+                Ok((reclaimed, films, plan))
+            })
+            .map_err(Refusal)?;
+        // SQLite committed cleanly: now execute disk removals while still holding `_collecting`.
+        folder.apply_sweep(&plan);
+        for name in &films {
+            if FsPath::new(name).components().count() != 1 {
+                continue;
+            }
+            for film in [folder.dir.join(name), folder.dir.join(FsPath::new(name).with_extension("otio"))] {
+                if std::fs::symlink_metadata(&film).is_ok_and(|meta| meta.file_type().is_file()) {
+                    let _ = std::fs::remove_file(film);
                 }
             }
-        })?;
-        let (files, bytes, unrecorded, unheld) = folder.swept(&kept, &recorded, true)?;
-        canvas::prune(folder, &id, |name| doc.find(name).is_some())?;
-        let reclaimed = Reclaimed { orphans, files, bytes, unrecorded, deleted: true, next: vec![], lost, unheld };
-        keyed::answering(StatusCode::OK, &reclaimed);
+        }
         Ok(reclaimed)
-    });
-    Ok(Json(reclaimed.map_err(Refusal)?))
+    })
+    .await
+    .map_err(|e| Refusal(Error::new(Kind::Internal, "reclaim_task", e.to_string())))??;
+    Ok(Json(reclaimed))
 }
 
 /// Renames asset `from` to `to`, at once, whatever is going, and nothing else about it changes: the lock's row and all it keeps, its pin and what is pending or owed of
@@ -3559,7 +3614,10 @@ async fn keep_file(folder: &Folder, source: &str) -> Result<folder::Kept, Refusa
         },
     };
     // A picture's size from its header now, so its box is drawn at its shape from the first read (`Folder::keep_shapes`).
-    if kept.field == "image" && kept.file.width == 0 && let Some((width, height)) = tools::shape_of(&folder.path(&kept.file.path)) {
+    if kept.field == "image" && kept.file.width == 0
+        && let Some(path) = folder.path(&kept.file.path)
+        && let Some((width, height)) = tools::shape_of(&path)
+    {
         (kept.file.width, kept.file.height, kept.file.shape_only) = (width, height, true);
     }
     Ok(kept)
@@ -3750,7 +3808,9 @@ async fn import(
         Ok(answer)
     }).map_err(Refusal)?;
     // What the canvas draws of it, made now (cl-982): its page asks for it in a moment.
-    thumbs::landed(landing.0, &landing.1, landing.2, 0.0, false);
+    if let Some(path) = landing.0 {
+        thumbs::landed(path, &landing.1, landing.2, 0.0, false);
+    }
     measure_soon(&api, &project);
     Ok(Json(answer))
 }
@@ -3883,12 +3943,14 @@ async fn file(
 ) -> Result<Response, Refusal> {
     let project = api.projects.get(&api, &id)?;
     let (hex, ext) = file.split_once('.').unwrap_or((&file, ""));
-    let named = hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) && ext.bytes().all(|b| b.is_ascii_alphanumeric());
-    if !named {
+    let named = hex.len() == 64
+        && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric());
+    let Some(path) = named.then(|| project.folder.path(&format!("{}/{file}", folder::FILES))).flatten() else {
         let said = format!("{file} isn't a project file name. Project files are named <sha256>.<ext>.");
         return Err(Refusal(Error::new(Kind::Usage, "file_name", said)));
-    }
-    let mut response = send(&project.folder.path(&format!("{}/{file}", folder::FILES)), &format!("\"{hex}\""), &headers, asked.pieces)?;
+    };
+    let mut response = send(&path, &format!("\"{hex}\""), &headers, asked.pieces)?;
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(crate::files::IMMUTABLE));
     if let Some(name) = asked.download {
         crate::files::save_as(&mut response, &name, ext);
@@ -3918,12 +3980,13 @@ async fn cut(
 }
 
 /// The file at `path` as `headers` ask for it (whole, or one range, in `pieces` or whole), or not found.
+/// Opens with `O_NOFOLLOW` and requires a regular file so symlinks in shared project folders are never served.
 fn send(path: &FsPath, etag: &str, headers: &HeaderMap, pieces: bool) -> Result<Response, Refusal> {
     let missing = |e: std::io::Error| {
         let said = format!("{} is missing: {e}.", path.display());
         Refusal(Error::new(Kind::NotFound, "file_missing", said).next("cozy open"))
     };
-    let file = std::fs::File::open(path).map_err(missing)?;
+    let file = folder::open_regular(path).map_err(missing)?;
     let len = file.metadata().map_err(missing)?.len();
     crate::files::send(file, len, media_type(path), etag, headers, pieces)
         .map_err(|e| Refusal(Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't read {}: {e}.", path.display()))))
@@ -6113,8 +6176,10 @@ impl Walk {
         let mut cut = vec![];
         for range in &bound.cuts {
             let file = lock.files.get(&range.source).ok_or_else(|| format!("{} isn't one of this project's files", folder::prefix_of(&range.source)))?;
-            let path = self.folder().path(&file.path);
-            if !path.is_file() || file.fps <= 0.0 {
+            let Some(path) = self.folder().path(&file.path).filter(|_| self.folder().file_exists(&file.path)) else {
+                return Err(format!("to cut a range of {}, Cozy needs it on this computer and measured. Open the project in the browser to download it", folder::prefix_of(&range.source)));
+            };
+            if file.fps <= 0.0 {
                 return Err(format!("to cut a range of {}, Cozy needs it on this computer and measured. Open the project in the browser to download it", folder::prefix_of(&range.source)));
             }
             let mut notes = vec![];
@@ -6133,14 +6198,14 @@ impl Walk {
             cut.push(sha256);
         }
         let mut payload = Value::Object(std::mem::take(&mut bound.payload));
-        binder::cuts_filled(&mut payload, &cut);
+        binder::cuts_filled(&mut payload, &bound.cut_slots, &cut);
         bound.payload = payload.as_object().cloned().unwrap_or_default();
         Ok(())
     }
 
     /// Where a run going `on` can read `file` from.
     async fn reach(&self, file: &folder::File, on: &[On]) -> Reach {
-        if !file.stays() || self.folder().path(&file.path).is_file() {
+        if !file.stays() || self.folder().file_exists(&file.path) {
             return Reach::Here;
         }
         if let Some(machine) = self.host.holding(&file.sha256, file.length, on).await {
@@ -6739,12 +6804,15 @@ impl Walk {
                 let Some(read) = standing.reads.first() else { return Ok(()) };
                 let file = folder::main_of(&read.files).and_then(|sha256| lock.files.get(sha256));
                 let Some(file) = file else { return Err(cannot(&name, format!("{} has no file", read.name))) };
-                if file.stays() && !self.folder().path(&file.path).is_file() {
+                if file.stays() && !self.folder().file_exists(&file.path) {
                     let brought = self.host.fetch(&file.sha256, &file.machine).await;
                     brought.map_err(|why| cannot(&name, format!("{} can't be had: {why}", read.name)))?;
                 }
                 let at = asset.inputs.get("at").and_then(Value::as_f64);
-                let frame = self.frame(&name, &self.folder().path(&file.path), at).await?;
+                let Some(path) = self.folder().path(&file.path) else {
+                    return Err(cannot(&name, format!("{} has an invalid file path", read.name)));
+                };
+                let frame = self.frame(&name, &path, at).await?;
                 version.files = Files::from([("image".to_owned(), frame)]);
             }
         }
@@ -6860,7 +6928,7 @@ impl Walk {
         let held = now.asset(&asset.name);
         let before = held.and_then(|held| held.versions.last()?.files.get("video").cloned());
         let sha256 = folder.take(&part)?;
-        let path = folder.lock()?.files.get(&sha256).map(|file| folder.path(&file.path));
+        let path = folder.lock()?.files.get(&sha256).and_then(|file| folder.path(&file.path));
         let mut film = folder.dir.join(&name);
         if let Some(path) = path {
             // The version is in `files/`: a film at the root that can't be replaced costs it nothing.
@@ -6911,8 +6979,9 @@ impl Walk {
     async fn film_follows(&self, doc: &Doc, stand: &[Standing], lock: &Lock, i: usize) {
         let Some(files) = stand[i].files.as_ref() else { return };
         let Some(file) = files.get("video").and_then(|sha256| lock.files.get(sha256)) else { return };
-        let (at, from) = (self.folder().dir.join(cut_name(&doc.assets[i].name)), self.folder().path(&file.path));
-        if !from.is_file() {
+        let Some(from) = self.folder().path(&file.path) else { return };
+        let at = self.folder().dir.join(cut_name(&doc.assets[i].name));
+        if !self.folder().file_exists(&file.path) {
             return;
         }
         if self.stays.lock().expect("stays lock").contains(&cut_name(&doc.assets[i].name)) {
@@ -6927,7 +6996,9 @@ impl Walk {
         let timeline = at.with_extension("otio");
         match files.get("timeline").and_then(|sha256| lock.files.get(sha256)) {
             Some(kept) if !same || !timeline.is_file() => {
-                if let Err(e) = tools::publish(&self.folder().path(&kept.path), &timeline) {
+                if let Some(kept_path) = self.folder().path(&kept.path)
+                    && let Err(e) = tools::publish(&kept_path, &timeline)
+                {
                     self.say(Told::Warning { message: format!("Cozy couldn't update {}: {e}.", timeline.display()), name: None });
                 }
             }
@@ -7326,5 +7397,66 @@ fn media_type(path: &FsPath) -> &'static str {
     match extension.as_str() {
         "otio" => "application/json",
         extension => folder::media_of(extension).map_or("application/octet-stream", |(media, _)| media),
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn declared_ignores_null_metadata_without_warning() {
+        let result = serde_json::json!({
+            "image": {
+                "path": "out.png",
+                "metadata": null
+            }
+        });
+        assert_eq!(declared(Some(&result), "image", 0).unwrap(), Map::new());
+    }
+
+    #[test]
+    fn main_file_bounds_text_reads_to_words_max_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(db::DB);
+        db::create(&db_path, &db::Stored::default(), &[], &[]).unwrap();
+        db::set_identity(&mut db::open(&db_path).unwrap(), &db_path, "audit-main-file", "Audit Main File", None).unwrap();
+        let folder = Folder::at(dir.path());
+
+        // Write a text file larger than WORDS_MAX (64 KiB + 4096 bytes).
+        let big = "a".repeat(WORDS_MAX + 4096);
+        let sha256 = folder.keep_words(&big).unwrap();
+        let lock = folder.lock().unwrap();
+        let version = folder::Version {
+            number: 1,
+            files: Files::from([(format::TEXT.to_owned(), sha256)]),
+            ..Default::default()
+        };
+        let main = main_file(&folder, &lock, &version).expect("main_file");
+        assert_eq!(main.text.as_deref().map(str::len), Some(WORDS_MAX));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let secret = dir.path().join("outside.txt");
+            std::fs::write(&secret, b"secret-content").unwrap();
+            let fake_hex = "d".repeat(64);
+            let link_rel = format!("{}/{fake_hex}.txt", folder::FILES);
+            let link_at = dir.path().join(&link_rel);
+            symlink(&secret, &link_at).unwrap();
+            let mut lock = Lock::default();
+            let fake_sha = format!("sha256:{fake_hex}");
+            lock.files.insert(
+                fake_sha.clone(),
+                folder::File { sha256: fake_sha.clone(), path: link_rel, here: true, ..Default::default() },
+            );
+            let version = folder::Version {
+                number: 1,
+                files: Files::from([(format::TEXT.to_owned(), fake_sha)]),
+                ..Default::default()
+            };
+            let main = main_file(&folder, &lock, &version).expect("main_file");
+            assert!(main.text.is_none(), "main_file must not read through a symlink");
+        }
     }
 }

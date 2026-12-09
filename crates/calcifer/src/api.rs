@@ -408,6 +408,11 @@ impl From<QueryRejection> for Refusal {
 
 impl From<BytesRejection> for Refusal {
     fn from(e: BytesRejection) -> Self {
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            let mut err = Error::new(Kind::Validation, "body_too_large", e.body_text());
+            err.status = Some(StatusCode::PAYLOAD_TOO_LARGE.as_u16());
+            return Refusal(err);
+        }
         refuse(Kind::Validation, "body_unreadable", e.body_text())
     }
 }
@@ -703,7 +708,14 @@ async fn list_scoped(api: &Arc<Api>, project: &str, listing: Listing) -> Result<
     })?;
     let mut runs = Vec::with_capacity(rows.len());
     for row in &rows {
-        match api.calcifer.record(row) { Ok(run) => runs.push(run), Err(_) => unreadable.push("run_unavailable".into()) }
+        match api.calcifer.record(row) {
+            Ok(run) => runs.push(run),
+            Err(e) => {
+                let code = Refusal::from(e).0.into_code();
+                warn!(code = %code, "skipping unreadable run in project listing");
+                unreadable.push("run_unavailable".into());
+            }
+        }
     }
     Ok(Json(RunList { runs, older, machine, unreadable, others: vec![] }))
 }
@@ -923,11 +935,14 @@ pub(crate) async fn events(
     let named = crate::project_of(&row);
     let inert = owner.as_ref().is_some_and(|owner| owner.project_id() != row.owner);
     if !inert { pending.extend(api.calcifer.live(&row.id)); }
+    let vault_revoked = crate::project::vault::subscribe_revoked();
+    let vault_token = crate::project::vault::readable_token(&row.out_dir);
     let follow = Follow {
         owner,
         named,
         inert,
-        vault_token: crate::project::vault::readable_token(&row.out_dir),
+        vault_revoked: vault_token.is_some().then_some(vault_revoked),
+        vault_token,
         _following: (row.state != RunState::Settled).then(|| crate::project::vault::following(&row.out_dir)).flatten(),
         id: row.id,
         pending,
@@ -948,6 +963,7 @@ struct Follow {
     named: Option<(String, String)>,
     inert:bool,
     vault_token: Option<Arc<std::sync::atomic::AtomicBool>>,
+    vault_revoked: Option<watch::Receiver<u64>>,
     /// A run still going, followed: its encrypted project stays unlocked meanwhile.
     _following: Option<crate::project::vault::Following>,
     id: RunId,
@@ -1008,6 +1024,18 @@ impl Follow {
                     }
                     Err(broadcast::error::RecvError::Closed) => return None,
                 },
+                _ = async {
+                    match (self.vault_token.as_ref(), self.vault_revoked.as_mut()) {
+                        (Some(token), Some(revoked)) => {
+                            while token.load(std::sync::atomic::Ordering::Acquire) {
+                                if revoked.changed().await.is_err() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        }
+                        _ => std::future::pending::<()>().await,
+                    }
+                } => return None,
                 _ = self.stop.wait_for(|stop| *stop) => return None,
             }
         }

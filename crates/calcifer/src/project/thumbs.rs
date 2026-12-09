@@ -132,8 +132,12 @@ pub(super) async fn thumb(
     let hex = folder::hex_of(&named).to_ascii_lowercase();
     let here = {
         let lock = folder.lock().map_err(Refusal)?;
-        let file = lock.files.get(&format!("sha256:{hex}")).filter(|file| folder.path(&file.path).is_file());
-        file.map(|file| (file.field(), file.lasts_ms() as f64 / 1000.0, folder.path(&file.path), lock.turns(&file.sha256)))
+        lock.files
+            .get(&format!("sha256:{hex}"))
+            .and_then(|file| {
+                let path = folder.path(&file.path).filter(|at| std::fs::symlink_metadata(at).is_ok_and(|meta| meta.file_type().is_file()))?;
+                Some((file.field(), file.lasts_ms() as f64 / 1000.0, path, lock.turns(&file.sha256)))
+            })
     };
     let Some((field, seconds, source, turns)) = here else {
         // A take's file still on its way here, its run ended on its machine (cl-1108): not drawn yet, as one being drawn isn't. It's

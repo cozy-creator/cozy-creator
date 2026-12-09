@@ -136,7 +136,8 @@ pub(crate) fn tell(api: Arc<Api>) {
             // With no one listening there is no one to tell: whoever comes next reads it whole.
             if PROJECTS.said.receiver_count() > 0 {
                 let _took = crate::took::Took::new("look_projects");
-                looking.projects.look(&stirred);
+                let api = looking.clone();
+                let _ = tokio::task::spawn_blocking(move || api.projects.look(&stirred)).await;
             }
         }
     });
@@ -562,6 +563,9 @@ fn gpus_watched(shown: &HashMap<String, Shows>) {
 /// How many projects one stream may hold open: a browser's tabs, each showing one.
 const SHOWN_MOST: usize = 64;
 
+/// Maximum buffered events per SSE watcher before collapsing to `StreamEvent::Resync`.
+const PENDING_MAX: usize = 512;
+
 /// One subscriber: what it owes, and the machine list as it last told it.
 struct Watch {
     /// Its id, and the projects it holds open.
@@ -611,7 +615,7 @@ impl Watch {
                     Some(said) => said.recv().await,
                     None => std::future::pending().await,
                 }} => match received {
-                    Ok(event) => self.pending.push_back(event),
+                    Ok(event) => self.push_pending(event),
                     Err(RecvError::Lagged(_)) => self.fell_behind(),
                     Err(RecvError::Closed) => return None,
                 },
@@ -627,7 +631,7 @@ impl Watch {
                     Some(gpus) => gpus.recv().await,
                     None => std::future::pending().await,
                 }} => match received {
-                    Ok(event) => if self.showing.as_ref().is_some_and(Showing::gpus) { self.pending.push_back(event) },
+                    Ok(event) => if self.showing.as_ref().is_some_and(Showing::gpus) { self.push_pending(event) },
                     Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => self.gpus = None,
                 },
@@ -669,7 +673,7 @@ impl Watch {
         loop {
             let Some(said) = self.said.as_mut() else { return Some(()) };
             match said.try_recv() {
-                Ok(event) => self.pending.push_back(event),
+                Ok(event) => self.push_pending(event),
                 Err(TryRecvError::Empty) => return Some(()),
                 Err(TryRecvError::Lagged(_)) => self.fell_behind(),
                 Err(TryRecvError::Closed) => return None,
@@ -700,6 +704,19 @@ impl Watch {
         }
     }
 
+    /// Enqueues `event`, collapsing `pending` to a single `Resync` if the queue reaches `PENDING_MAX`.
+    fn push_pending(&mut self, event: StreamEvent) {
+        if matches!(event, StreamEvent::Resync) {
+            self.resync();
+            return;
+        }
+        if self.pending.len() >= PENDING_MAX {
+            self.fell_behind();
+            return;
+        }
+        self.pending.push_back(event);
+    }
+
     /// Something was skipped: the client reads again, and so does this, of the machines.
     fn fell_behind(&mut self) {
         self.machines_stale = self.machines_changed.is_some();
@@ -707,9 +724,8 @@ impl Watch {
     }
 
     fn resync(&mut self) {
-        if !self.pending.iter().any(|event| matches!(event, StreamEvent::Resync)) {
-            self.pending.push_back(StreamEvent::Resync);
-        }
+        self.pending.clear();
+        self.pending.push_back(StreamEvent::Resync);
     }
 
     /// `id` as it is now; none when it is gone, or can't be read, which says `resync`.
@@ -754,12 +770,12 @@ impl Watch {
         for (name, machine) in &now {
             if self.shown.get(name) != Some(machine) {
                 let machine = Box::new(machine.clone());
-                self.pending.push_back(StreamEvent::MachineUpdated { machine });
+                self.push_pending(StreamEvent::MachineUpdated { machine });
             }
         }
-        for name in self.shown.keys().filter(|name| !now.contains_key(*name)) {
-            let name = name.clone();
-            self.pending.push_back(StreamEvent::MachineRemoved { name });
+        let removed: Vec<String> = self.shown.keys().filter(|name| !now.contains_key(*name)).cloned().collect();
+        for name in removed {
+            self.push_pending(StreamEvent::MachineRemoved { name });
         }
         self.shown = now;
     }

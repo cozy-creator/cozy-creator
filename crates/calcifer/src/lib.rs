@@ -2305,21 +2305,30 @@ impl Calcifer {
             // instead (cl-1201): only one already sent is waited for.
             if run.state == State::Queued && run.kind != ::api::calcifer::Kind::Update {
                 let mut settled = self.machine_watch(&name);
-                if self.store.updating(&name).unwrap_or_default() {
-                    if self.yield_moves(&name) {
+                match self.store.updating(&name) {
+                    Ok(true) => {
+                        if self.yield_moves(&name) {
+                            continue;
+                        }
+                        if let (Some(machines), Ok(Some(update))) = (self.machines(), self.store.update_going(&name)) {
+                            // Taken once the machine runs it, not while it only queues it behind another (cl-1267).
+                            let taken = update.state == State::Accepted && update.machine_state.as_deref() != Some("queued");
+                            self.keep_for(&machines, &name, id, (update.id, taken), &mut kept_for).await;
+                        }
+                        self.waiting(id, format!("waiting for {name} to finish updating"));
+                        tokio::select! {
+                            _ = settled.changed() => {}
+                            _ = wake.notified() => {}
+                        }
                         continue;
                     }
-                    if let (Some(machines), Ok(Some(update))) = (self.machines(), self.store.update_going(&name)) {
-                        // Taken once the machine runs it, not while it only queues it behind another (cl-1267).
-                        let taken = update.state == State::Accepted && update.machine_state.as_deref() != Some("queued");
-                        self.keep_for(&machines, &name, id, (update.id, taken), &mut kept_for).await;
+                    Ok(false) => {}
+                    Err(e) => {
+                        warn!(machine = %name, "couldn't check whether machine is updating: {e}");
+                        self.waiting(id, format!("waiting to check {name}'s update state"));
+                        pause.wait(wake, None).await;
+                        continue;
                     }
-                    self.waiting(id, format!("waiting for {name} to finish updating"));
-                    tokio::select! {
-                        _ = settled.changed() => {}
-                        _ = wake.notified() => {}
-                    }
-                    continue;
                 }
             }
             // This computer's machine starts when a run needs it; a run it was never sent fails
@@ -2700,25 +2709,22 @@ impl Calcifer {
         let (state, stream) = match run.state {
             State::Settled => return Ok(()),
             State::Queued => {
+                // Race input uploads against cancellation / settlement for every run kind so large uploads cancel promptly.
                 let write = self.write_inputs(link, run, machine, CARRIED_TOTAL);
-                let carried = match run.kind {
-                    // A move to the open RC writes its `cozy` while work may come: one that yields meanwhile stops, leaving the link to
-                    // that work (cl-1201).
-                    ::api::calcifer::Kind::Update => {
-                        tokio::pin!(write);
-                        loop {
-                            tokio::select! {
-                                carried = &mut write => break carried?,
-                                () = wake.notified() => {
-                                    let ended = self.with_run_store(run.id.as_str(), |store| store.run(run.id.as_str()));
-                                    if ended.ok().flatten().is_none_or(|row| row.state == State::Settled) {
-                                        return Ok(());
-                                    }
-                                }
+                tokio::pin!(write);
+                let carried = loop {
+                    tokio::select! {
+                        carried = &mut write => break carried?,
+                        () = wake.notified() => {
+                            let ended = self.with_run_store(run.id.as_str(), |store| store.run(run.id.as_str()));
+                            if ended.ok().flatten().is_none_or(|row| row.state == State::Settled || row.cancel_requested)
+                                || lock(&self.canceling).contains(run.id.as_str())
+                                || (run.kind == ::api::calcifer::Kind::Update && self.yields(run, machine))
+                            {
+                                return Ok(());
                             }
                         }
                     }
-                    _ => write.await?,
                 };
                 let _turn = sending.lock().await;
                 // Looked at again as it goes: work that came while it was written goes first (cl-1201).
@@ -2739,7 +2745,21 @@ impl Calcifer {
                 // It may be there: attach first, and send again only to a machine that never got it.
                 match self.answered(&run.id, machine, link.attach(&sent, run.cursor)).await {
                     Err(LinkError::NoRun | LinkError::NotFound) if run.state == State::Sent => {
-                        let carried = self.write_inputs(link, run, machine, CARRIED_TOTAL).await?;
+                        let write = self.write_inputs(link, run, machine, CARRIED_TOTAL);
+                        tokio::pin!(write);
+                        let carried = loop {
+                            tokio::select! {
+                                carried = &mut write => break carried?,
+                                () = wake.notified() => {
+                                    let ended = self.with_run_store(run.id.as_str(), |store| store.run(run.id.as_str()));
+                                    if ended.ok().flatten().is_none_or(|row| row.state == State::Settled || row.cancel_requested)
+                                        || lock(&self.canceling).contains(run.id.as_str())
+                                    {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        };
                         let _turn = sending.lock().await;
                         match self.deliver(run, machine, link, carried).await? {
                             Some(delivered) => delivered,
@@ -2791,12 +2811,16 @@ impl Calcifer {
         };
         self.clock(run, machine);
         // What the Hub says of other cards comes while it's followed, never ahead of its events; so does its bar (`slow`).
-        let ((), (), followed) = tokio::join!(
-            self.fill_clock(run, machine),
-            self.set_bar(run, machine),
-            self.follow(&run.id, (machine, &sent), stream, link, wake, canceled, state_now)
-        );
-        followed
+        // Cancel `fill_clock` / `set_bar` immediately once `follow` ends so slow Hub calls never stall settlement.
+        let enrich = async {
+            let _ = tokio::join!(self.fill_clock(run, machine), self.set_bar(run, machine));
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            biased;
+            followed = self.follow(&run.id, (machine, &sent), stream, link, wake, canceled, state_now) => followed,
+            () = enrich => unreachable!(),
+        }
     }
 
     /// Sends `run`, and every other run of its batch its machine hasn't accepted (`Store::batched`), under the machine's send lock
@@ -2924,7 +2948,12 @@ impl Calcifer {
         mut state_now: String,
     ) -> Result<(), Stop> {
         use v1::Event as Frame;
+        const BATCH_MAX_FRAMES: usize = 256;
+        const BATCH_MAX_AGE: Duration = Duration::from_millis(100);
+        const HEARD_MAX_OUTPUTS: usize = 64;
+        const HEARD_MAX_BYTES: usize = 4 * 1024 * 1024;
         let (mut batch, mut frames) = (Batch::default(), 0u64);
+        let (mut batch_frames, mut batch_started): (usize, Option<Instant>) = (0, None);
         // Each text output's words as this stream heard them: one attached again hears them whole first (xs-209).
         let mut heard: BTreeMap<(String, u32), String> = BTreeMap::new();
         // Why its machine says a finished run's outcome isn't sent, when it says (cl-806).
@@ -2937,6 +2966,8 @@ impl Calcifer {
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let next = if batch.is_empty() {
+                batch_frames = 0;
+                batch_started = None;
                 tokio::select! {
                     next = stream.next() => next,
                     _ = ticks.tick() => {
@@ -2956,11 +2987,18 @@ impl Calcifer {
                         continue;
                     }
                 }
+            } else if batch_frames >= BATCH_MAX_FRAMES || batch_started.is_some_and(|began| began.elapsed() >= BATCH_MAX_AGE) {
+                self.record_batch(id, &mut batch)?;
+                batch_frames = 0;
+                batch_started = None;
+                continue;
             } else {
                 match ready(&mut stream) {
                     Some(next) => next,
                     None => {
                         self.record_batch(id, &mut batch)?;
+                        batch_frames = 0;
+                        batch_started = None;
                         continue;
                     }
                 }
@@ -2990,6 +3028,10 @@ impl Calcifer {
                 }
             };
             frames += 1;
+            batch_frames += 1;
+            if batch_started.is_none() {
+                batch_started = Some(Instant::now());
+            }
             let durable = frame.sequence;
             match frame.event {
                 Frame::Log(mut line) => {
@@ -3076,9 +3118,21 @@ impl Calcifer {
                 Frame::OutputTextDelta(delta) => {
                     let (output, index) = delta.output();
                     let key = (output.to_owned(), index);
+                    if !heard.contains_key(&key) && heard.len() >= HEARD_MAX_OUTPUTS {
+                        continue;
+                    }
                     let words = heard.entry(key.clone()).or_default();
-                    words.push_str(&delta.delta);
-                    self.words(id, key, words, delta.output_index);
+                    let remaining = HEARD_MAX_BYTES.saturating_sub(words.len());
+                    if remaining > 0 {
+                        let mut take = delta.delta.len().min(remaining);
+                        while take > 0 && !delta.delta.is_char_boundary(take) {
+                            take -= 1;
+                        }
+                        if take > 0 {
+                            words.push_str(&delta.delta[..take]);
+                            self.words(id, key, words, delta.output_index);
+                        }
+                    }
                     continue;
                 }
                 Frame::Progress(p) => {

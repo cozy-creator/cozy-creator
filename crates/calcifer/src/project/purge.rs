@@ -228,83 +228,107 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
     let window = window_ms();
     // Held throughout: a file kept meanwhile isn't deleted.
     let _collecting = folder.collecting();
-    let lock = folder.lock()?;
     let set_aside = |key: &str| key.contains(TOMBSTONE);
     let ended = |held: &super::folder::Asset| held.files().next().is_some() && held.lapsed(now);
-    // A render asked for may still read what's set aside, as it was asked (a pickup from a take deleted since, a mention of a box deleted
-    // since): while renders wait or go, nothing set aside goes, and the walk's end looks again (`opened`), so no purge fails a render.
-    let rendering = !lock.walk.asks.is_empty() || !lock.pending.is_empty();
-    let gone: Vec<String> = match rendering {
-        true => vec![],
-        false => lock.assets.iter().filter(|(key, held)| set_aside(key) && ended(held)).map(|(key, _)| key.clone()).collect(),
-    };
-    // What's due while renders go waits for their end, a try later at the latest: never due now, which would look again at once.
-    let after_renders = |next: Option<i64>| match rendering {
-        true => next.map(|at| at.max(now + AGAIN.as_millis() as i64)),
-        false => next,
-    };
-    // Its history read only for a box emptied, already or now: a start looks at every project. One emptied now is forgotten only once the
-    // history no longer reaches it, so its Undo still says it can't come back.
     let emptied = |held: &super::folder::Asset| held.files().next().is_none() && held.deleted_ms.is_some();
-    let oldest = match !gone.is_empty() || lock.assets.iter().any(|(key, held)| set_aside(key) && emptied(held)) {
-        true => history::oldest_ms(folder).unwrap_or(i64::MAX),
-        false => i64::MAX,
-    };
-    let forgotten = |held: &super::folder::Asset| emptied(held) && held.deleted_ms.is_some_and(|at| at < oldest);
-    let stubs = lock.assets.iter().any(|(key, held)| set_aside(key) && forgotten(held));
-    // Run rows that keep nothing (cl-1093): a file of a take's run landed after its run arrived was listed as a loose row, which kept
-    // it past its take's purge. Such a row of a purged version's run goes with it; and once a project, every loose row of a take's run
-    // goes (one a version still lists stays that version's), as the takes purged before the fix left them with nothing else to.
-    let gone_versions: Vec<&super::folder::Version> = gone.iter().flat_map(|key| lock.assets[key].on_record()).collect();
-    let late = |row: &RunFile| gone_versions.iter().any(|version| row.of(version) && version.files.values().any(|file| *file == row.sha256));
-    // Not while a run is being sent: the walk can't say yet whose a row of it is.
-    let sweep = !folder.late_rows_swept()? && !lock.pending.values().any(|pending| pending.run == 0);
-    let take_rows = |row: &RunFile| sweep && row.run_id.as_ref().is_some_and(|id| folder.take_run(id));
-    let on_its_way = |row: &RunFile| lock.walk.runs.contains_key(&row.run) || lock.pending.values().any(|pending| pending.run == row.run);
-    let stray: BTreeSet<RowKey> = lock.runs.iter().filter(|row| !on_its_way(row) && (late(row) || take_rows(row))).map(row_key).collect();
-    if gone.is_empty() && !stubs && stray.is_empty() {
-        if sweep {
-            folder.late_rows_swept_now()?;
+    let late_swept = folder.late_rows_swept()?;
+
+    // Compute live set and commit lock mutations atomically inside `folder.act()`.
+    // All disk unlinks happen strictly *after* SQLite commits.
+    let (next, sweep, freed, paths, films) = folder.act(|| {
+        let lock = folder.lock()?;
+        // A render asked for may still read what's set aside, as it was asked (a pickup from a take deleted since, a mention of a box deleted
+        // since): while renders wait or go, nothing set aside goes, and the walk's end looks again (`opened`), so no purge fails a render.
+        let rendering = !lock.walk.asks.is_empty() || !lock.pending.is_empty();
+        let gone: Vec<String> = match rendering {
+            true => vec![],
+            false => lock.assets.iter().filter(|(key, held)| set_aside(key) && ended(held)).map(|(key, _)| key.clone()).collect(),
+        };
+        // What's due while renders go waits for their end, a try later at the latest: never due now, which would look again at once.
+        let after_renders = |next: Option<i64>| match rendering {
+            true => next.map(|at| at.max(now + AGAIN.as_millis() as i64)),
+            false => next,
+        };
+        // Its history read only for a box emptied, already or now: a start looks at every project. One emptied now is forgotten only once the
+        // history no longer reaches it, so its Undo still says it can't come back.
+        let oldest = match !gone.is_empty() || lock.assets.iter().any(|(key, held)| set_aside(key) && emptied(held)) {
+            true => history::oldest_ms(folder).unwrap_or(i64::MAX),
+            false => i64::MAX,
+        };
+        let forgotten = |held: &super::folder::Asset| emptied(held) && held.deleted_ms.is_some_and(|at| at < oldest);
+        let stubs = lock.assets.iter().any(|(key, held)| set_aside(key) && forgotten(held));
+        // Run rows that keep nothing (cl-1093): a file of a take's run landed after its run arrived was listed as a loose row, which kept
+        // it past its take's purge. Such a row of a purged version's run goes with it; and once a project, every loose row of a take's run
+        // goes (one a version still lists stays that version's), as the takes purged before the fix left them with nothing else to.
+        let gone_versions: Vec<&super::folder::Version> = gone.iter().flat_map(|key| lock.assets[key].on_record()).collect();
+        let late = |row: &RunFile| gone_versions.iter().any(|version| row.of(version) && version.files.values().any(|file| *file == row.sha256));
+        // Not while a run is being sent: the walk can't say yet whose a row of it is.
+        let sweep = !late_swept && !lock.pending.values().any(|pending| pending.run == 0);
+        let take_rows = |row: &RunFile| sweep && row.run_id.as_ref().is_some_and(|id| folder.take_run(id));
+        let on_its_way = |row: &RunFile| lock.walk.runs.contains_key(&row.run) || lock.pending.values().any(|pending| pending.run == row.run);
+        let stray: BTreeSet<RowKey> = lock.runs.iter().filter(|row| !on_its_way(row) && (late(row) || take_rows(row))).map(row_key).collect();
+        if gone.is_empty() && !stubs && stray.is_empty() {
+            return Ok((after_renders(next_due(&lock, window)), sweep, BTreeSet::new(), vec![], vec![]));
         }
-        return Ok(after_renders(next_due(&lock, window)));
-    }
-    let doc = Doc::load(folder)?;
-    let kept = kept(&doc, &lock, &gone, &stray, now);
-    let strays = lock.runs.iter().filter(|row| stray.contains(&row_key(row))).map(|row| row.sha256.clone());
-    let freed: BTreeSet<String> = gone.iter().flat_map(|key| lock.assets[key].files().cloned()).chain(strays).filter(|sha256| !kept.contains(sha256)).collect();
-    let paths: Vec<PathBuf> = freed.iter().filter_map(|sha256| lock.files.get(sha256)).map(|file| folder.path(&file.path)).collect();
-    let films: Vec<String> = gone.iter().map(|key| &lock.assets[key]).filter(|held| held.versions.iter().any(|version| !version.clips.is_empty())).map(|held| cut_name(&held.name)).collect();
-    folder.update_lock(|lock| {
-        for (key, held) in lock.assets.iter_mut().filter(|(key, _)| set_aside(key)) {
-            if gone.contains(key) {
-                held.versions.clear();
-                held.discarded.clear();
-                held.held = None;
-                held.deleted_ms.get_or_insert(now);
+        let doc = Doc::load(folder)?;
+        let kept = kept(&doc, &lock, &gone, &stray, now);
+        let strays = lock.runs.iter().filter(|row| stray.contains(&row_key(row))).map(|row| row.sha256.clone());
+        let freed: BTreeSet<String> = gone.iter().flat_map(|key| lock.assets[key].files().cloned()).chain(strays).filter(|sha256| !kept.contains(sha256)).collect();
+        let paths: Vec<PathBuf> = freed
+            .iter()
+            .filter_map(|sha256| lock.files.get(sha256))
+            .filter_map(|file| folder.path(&file.path))
+            .collect();
+        let films: Vec<String> = gone
+            .iter()
+            .map(|key| &lock.assets[key])
+            .filter(|held| held.versions.iter().any(|version| !version.clips.is_empty()))
+            .map(|held| cut_name(&held.name))
+            .collect();
+        let next = std::cell::Cell::new(None);
+        folder.update_lock(|lock| {
+            for (key, held) in lock.assets.iter_mut().filter(|(key, _)| set_aside(key)) {
+                if gone.contains(key) {
+                    held.versions.clear();
+                    held.discarded.clear();
+                    held.held = None;
+                    held.deleted_ms.get_or_insert(now);
+                }
             }
-        }
-        lock.assets.retain(|key, held| !(set_aside(key) && forgotten(held)));
-        lock.runs.retain(|row| !stray.contains(&row_key(row)));
-        lock.files.retain(|sha256, _| !freed.contains(sha256));
+            lock.assets.retain(|key, held| !(set_aside(key) && forgotten(held)));
+            lock.runs.retain(|row| !stray.contains(&row_key(row)));
+            lock.files.retain(|sha256, _| !freed.contains(sha256));
+            next.set(after_renders(next_due(lock, window)));
+        })?;
+        Ok((next.get(), sweep, freed, paths, films))
     })?;
     if sweep {
         folder.late_rows_swept_now()?;
     }
+    if freed.is_empty() && paths.is_empty() && films.is_empty() {
+        return Ok(next);
+    }
     // What's made of them first, so once a file is gone, all of it is.
     forget_derived(&folder.dir, &freed, caches);
     for path in &paths {
-        if let Err(error) = std::fs::remove_file(path)
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+            && let Err(error) = std::fs::remove_file(path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
             warn!(kind = %error.kind(), "a deleted box's file stays");
         }
     }
     for name in &films {
+        if Path::new(name).components().count() != 1 {
+            continue;
+        }
         for film in [folder.dir.join(name), folder.dir.join(Path::new(name).with_extension("otio"))] {
-            let _ = std::fs::remove_file(film);
+            if std::fs::symlink_metadata(&film).is_ok_and(|meta| meta.file_type().is_file()) {
+                let _ = std::fs::remove_file(film);
+            }
         }
     }
-    Ok(after_renders(next_due(&folder.lock()?, window)))
+    Ok(next)
 }
 
 /// Every file something still in the project holds: its boxes' versions, discarded too, their pins and a cut's clips, what's on its way,

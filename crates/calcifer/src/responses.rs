@@ -150,9 +150,13 @@ pub(crate) async fn create(State(api): State<Arc<Api>>, body: Result<Bytes, Byte
     };
     let project_id = api.projects.store(&api, &project).await.map_err(Refusal)?.project_id().to_owned();
     let answerer = api.clone();
+    let asked = Arc::new(asked);
     crate::project::vault::project_reply(&api, Some(&project), async move {
         let api = answerer;
-        let (system, pieces) = question(&api, &project_id, &asked)?;
+        let (q_api, q_project, q_asked) = (api.clone(), project_id.clone(), asked.clone());
+        let (system, pieces) = tokio::task::spawn_blocking(move || question(&q_api, &q_project, &q_asked))
+            .await
+            .map_err(|e| Refusal(Error::new(Kind::Internal, "responses_task", e.to_string())))??;
         let ask = request(&api, &project_id, &asked, system, pieces).await?;
         // Subscribed first: whatever its run says after it's recorded is in the tail.
         let tail = api.calcifer.subscribe();
