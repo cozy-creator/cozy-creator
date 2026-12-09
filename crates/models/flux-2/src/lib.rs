@@ -1187,6 +1187,24 @@ impl Flux2Vae {
     /// Load `AutoencoderKLFlux2` encoder, decoder, and `bn.running_{mean,var}` from a TensorFS
     /// [`Checkpoint`]'s `"vae"` component (runs on both CPU and CUDA).
     pub fn from_checkpoint(engine: Arc<Engine>, checkpoint: Arc<Checkpoint>) -> strassen::Result<Self> {
+        Self::from_checkpoint_parts(engine, checkpoint, true, true)
+    }
+
+    /// Load only the `AutoencoderKLFlux2` encoder + `bn.running_{mean,var}` from a TensorFS
+    /// [`Checkpoint`]'s `"vae"` component (skipping decoder weights when only encoding references).
+    pub fn encoder_from_checkpoint(
+        engine: Arc<Engine>,
+        checkpoint: Arc<Checkpoint>,
+    ) -> strassen::Result<Self> {
+        Self::from_checkpoint_parts(engine, checkpoint, true, false)
+    }
+
+    fn from_checkpoint_parts(
+        engine: Arc<Engine>,
+        checkpoint: Arc<Checkpoint>,
+        load_encoder: bool,
+        load_decoder: bool,
+    ) -> strassen::Result<Self> {
         let comp = checkpoint
             .component("vae")
             .map_err(|e| strassen::Error::Weights(format!("checkpoint missing 'vae' component: {e}")))?;
@@ -1211,8 +1229,8 @@ impl Flux2Vae {
             }
         }
 
-        let has_encoder = comp.tensors.iter().any(|t| t.key.starts_with("encoder."));
-        let has_decoder = comp.tensors.iter().any(|t| t.key.starts_with("decoder."));
+        let has_encoder = load_encoder && comp.tensors.iter().any(|t| t.key.starts_with("encoder."));
+        let has_decoder = load_decoder && comp.tensors.iter().any(|t| t.key.starts_with("decoder."));
 
         #[cfg(feature = "cuda")]
         if engine.is_cuda() {

@@ -34,8 +34,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -390,16 +393,62 @@ struct CudnnApi {
         try_dlopen("cudnn_ops64_9.dll");
         try_dlopen("cudnn_cnn64_9.dll");
 #else
+        auto try_dir = [&](const char* dir) {
+            if (dir == nullptr || dir[0] == '\0' || num_libs > 0) {
+                return;
+            }
+            std::string base(dir);
+            while (!base.empty() && base.back() == '/') {
+                base.pop_back();
+            }
+            if (base.empty()) {
+                return;
+            }
+            try_dlopen((base + "/libcudnn.so.9").c_str());
+            if (num_libs > 0) {
+                try_dlopen((base + "/libcudnn_ops.so.9").c_str());
+                try_dlopen((base + "/libcudnn_graph.so.9").c_str());
+                try_dlopen((base + "/libcudnn_cnn.so.9").c_str());
+            }
+        };
+
         try_dlopen("libcudnn.so.9");
+        if (num_libs > 0) {
+            try_dlopen("libcudnn_ops.so.9");
+            try_dlopen("libcudnn_graph.so.9");
+            try_dlopen("libcudnn_cnn.so.9");
+        } else {
+            try_dir(std::getenv("CUDNN_LIB_DIR"));
+            static const char* kFallbackDirs[] = {
+                "/usr/lib/x86_64-linux-gnu",
+                "/usr/lib/aarch64-linux-gnu",
+                "/usr/local/cuda/lib64",
+                "/usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib",
+                "/usr/local/lib/python3.11/dist-packages/nvidia/cudnn/lib",
+                "/usr/local/lib/python3.13/dist-packages/nvidia/cudnn/lib",
+            };
+            for (const char* dir : kFallbackDirs) {
+                try_dir(dir);
+                if (num_libs > 0) {
+                    break;
+                }
+            }
+        }
         if (num_libs == 0) {
             try_dlopen("libcudnn.so");
+            if (num_libs > 0) {
+                try_dlopen("libcudnn_graph.so.9");
+                try_dlopen("libcudnn_cnn.so.9");
+                try_dlopen("libcudnn_ops.so.9");
+            }
         }
-        try_dlopen("libcudnn_graph.so.9");
-        try_dlopen("libcudnn_cnn.so.9");
-        try_dlopen("libcudnn_ops.so.9");
 #endif
 
         if (num_libs == 0) {
+            std::fprintf(
+                stderr,
+                "[strassen_cudnn] WARNING: cuDNN 9 (libcudnn.so.9) not found on LD_LIBRARY_PATH, "
+                "CUDNN_LIB_DIR, or standard Linux/wheel paths; falling back to strip-tiled im2col + cuBLASLt\n");
             return;
         }
 
@@ -409,11 +458,20 @@ struct CudnnApi {
             load_sym("cudnnDestroy", destroy) &&
             load_sym("cudnnSetStream", set_stream);
         if (!core_ok) {
+            std::fprintf(
+                stderr,
+                "[strassen_cudnn] WARNING: loaded cuDNN library is missing core cuDNN 9 symbols; "
+                "falling back to strip-tiled im2col + cuBLASLt\n");
             return;
         }
 
         version = get_version();
         if (version < 90000) {
+            std::fprintf(
+                stderr,
+                "[strassen_cudnn] WARNING: loaded cuDNN version %zu < 90000; "
+                "falling back to strip-tiled im2col + cuBLASLt\n",
+                version);
             return;
         }
 

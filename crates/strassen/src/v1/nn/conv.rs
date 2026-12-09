@@ -492,8 +492,14 @@ impl Conv2d {
             && cfg.padding.0 == cfg.padding.1
             && cfg.dilation == (1, 1)
         {
-            let min_col = n * w_out * c_in * cfg.kernel.0 * cfg.kernel.1 * 2;
-            let min_out = n * w_out * cfg.out_channels * 2;
+            let (min_col, min_out) = crate::cuda_ffi::conv2d_im2col_min_scratch_bytes(
+                n,
+                c_in,
+                cfg.out_channels,
+                cfg.kernel.0,
+                cfg.kernel.1,
+                w_out,
+            )?;
             cuda.with_conv2d_scratch(min_col, min_out, ctx.is_capturing(), |im2col, conv_out| {
                 conv_ops.conv2d_bf16(
                     cuda.cublas(),

@@ -1013,6 +1013,11 @@ impl DeviceBuf {
         // SAFETY: `self.ptr` is owned and valid for `self.bytes` on live `stream`.
         unsafe { self.driver.memset_d8_async(self.ptr, 0, self.bytes, stream.raw()) }
     }
+
+    #[inline]
+    pub(crate) fn driver(&self) -> &Arc<CudaDriver> {
+        &self.driver
+    }
 }
 
 impl Drop for DeviceBuf {
@@ -6526,40 +6531,54 @@ impl StrassenConvVaeOps {
             }
         }
 
-        let k_dim = c_in * k_h * k_w;
-        let col_bytes_per_row = batch
-            .checked_mul(w_out)
-            .and_then(|v| v.checked_mul(k_dim))
-            .and_then(|v| v.checked_mul(2))
-            .ok_or_else(|| Error::Kernel("conv2d im2col row size overflow".into()))?;
-        let out_bytes_per_row = batch
-            .checked_mul(w_out)
-            .and_then(|v| v.checked_mul(c_out))
-            .and_then(|v| v.checked_mul(2))
-            .ok_or_else(|| Error::Kernel("conv2d output row size overflow".into()))?;
+        let plan = plan_conv2d_im2col_fallback(
+            batch,
+            c_in,
+            c_out,
+            k_h,
+            k_w,
+            h_out,
+            w_out,
+            im2col_buf.bytes(),
+            conv_out_buf.bytes(),
+        )?;
+        let driver = im2col_buf.driver();
+        let needs_weight_pad = plan.k_pad != plan.k_dim || plan.n_pad != c_out;
+        let w_in_ptr = if needs_weight_pad {
+            let w_pad_ptr = im2col_buf.ptr();
+            driver.memset_d8_on_stream(w_pad_ptr, 0, plan.w_pad_bytes, stream)?;
+            driver.memcpy_2d_dtod_on_stream(
+                w_pad_ptr,
+                plan.k_pad * 2,
+                0,
+                weight,
+                plan.k_dim * 2,
+                0,
+                plan.k_dim * 2,
+                c_out,
+                stream,
+            )?;
+            w_pad_ptr
+        } else {
+            weight
+        };
 
-        let max_by_col = im2col_buf.bytes() / col_bytes_per_row.max(1);
-        let max_by_out = conv_out_buf.bytes() / out_bytes_per_row.max(1);
-        let strip_cap = max_by_col.min(max_by_out);
-        if strip_cap == 0 {
-            return Err(Error::Kernel(format!(
-                "conv2d scratch too small for (B={batch}, Cin={c_in}, Cout={c_out}, Hout={h_out}, Wout={w_out}, K={k_h}x{k_w}): need col>={col_bytes_per_row} B (have {}), out>={out_bytes_per_row} B (have {})",
-                im2col_buf.bytes(),
-                conv_out_buf.bytes()
-            )));
-        }
+        let raw_col_ptr = im2col_buf.ptr() + plan.raw_col_offset as u64;
+        let pad_col_ptr = im2col_buf.ptr() + plan.pad_col_offset as u64;
+        let matmul_out_ptr = conv_out_buf.ptr();
+        let packed_out_ptr = conv_out_buf.ptr() + plan.packed_out_offset as u64;
 
         let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         let mut h_start = 0usize;
         while h_start < h_out {
-            let strip_h = (h_out - h_start).min(strip_cap);
+            let strip_h = (h_out - h_start).min(plan.strip_cap);
             let m_rows = batch * strip_h * w_out;
 
-            // SAFETY: Strip bounds verified against `im2col_buf.bytes()` above.
+            // SAFETY: Strip bounds verified against `im2col_buf.bytes()` in `plan_conv2d_im2col_fallback`.
             check_cu("strassen_im2col_nchw_strip_bf16", unsafe {
                 (self.cv().im2col_nchw_strip_bf16)(
                     x as *const c_void,
-                    im2col_buf.ptr() as *mut c_void,
+                    raw_col_ptr as *mut c_void,
                     batch as c_int,
                     c_in as c_int,
                     h_in as c_int,
@@ -6576,21 +6595,56 @@ impl StrassenConvVaeOps {
                 )
             })?;
 
+            let col_in_ptr = if plan.k_pad != plan.k_dim {
+                driver.memset_d8_on_stream(pad_col_ptr, 0, m_rows * plan.k_pad * 2, stream)?;
+                driver.memcpy_2d_dtod_on_stream(
+                    pad_col_ptr,
+                    plan.k_pad * 2,
+                    0,
+                    raw_col_ptr,
+                    plan.k_dim * 2,
+                    0,
+                    plan.k_dim * 2,
+                    m_rows,
+                    stream,
+                )?;
+                pad_col_ptr
+            } else {
+                raw_col_ptr
+            };
+
             cublas.linear_bf16(
-                im2col_buf.ptr(),
-                weight,
-                conv_out_buf.ptr(),
+                col_in_ptr,
+                w_in_ptr,
+                matmul_out_ptr,
                 m_rows,
-                c_out,
-                k_dim,
+                plan.n_pad,
+                plan.k_pad,
                 cublas_ws,
                 stream,
             )?;
 
+            let bias_src_ptr = if plan.n_pad != c_out {
+                driver.memcpy_2d_dtod_on_stream(
+                    packed_out_ptr,
+                    c_out * 2,
+                    0,
+                    matmul_out_ptr,
+                    plan.n_pad * 2,
+                    0,
+                    c_out * 2,
+                    m_rows,
+                    stream,
+                )?;
+                packed_out_ptr
+            } else {
+                matmul_out_ptr
+            };
+
             // SAFETY: Strip bounds verified against `conv_out_buf.bytes()` and `out` above.
             check_cu("strassen_bias_nhwc_to_nchw_strip_bf16", unsafe {
                 (self.cv().bias_nhwc_to_nchw_strip_bf16)(
-                    conv_out_buf.ptr() as *const c_void,
+                    bias_src_ptr as *const c_void,
                     b_ptr,
                     out as *mut c_void,
                     batch as c_int,
@@ -7058,5 +7112,281 @@ impl StrassenConvVaeOps {
                 stream.raw(),
             )
         })
+    }
+}
+
+const CONV_SUBBUF_ALIGN: usize = 256;
+
+#[inline]
+fn align_up_conv_subbuf(n: usize) -> Option<usize> {
+    n.checked_add(CONV_SUBBUF_ALIGN - 1)
+        .map(|v| v & !(CONV_SUBBUF_ALIGN - 1))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Conv2dIm2ColPlan {
+    k_dim: usize,
+    k_pad: usize,
+    n_pad: usize,
+    w_pad_bytes: usize,
+    raw_col_offset: usize,
+    pad_col_offset: usize,
+    packed_out_offset: usize,
+    strip_cap: usize,
+}
+
+/// Minimum `(im2col_bytes, conv_out_bytes)` scratch sizes required by
+/// [`StrassenConvVaeOps::conv2d_bf16`] for at least one output row strip, including 8-aligned
+/// zero-padding sub-buffers when `c_in * k_h * k_w` or `c_out` is not a multiple of 8 (e.g.
+/// `encoder.conv_in` with `K = 27` or `decoder.conv_out` with `N = 3`).
+pub(crate) fn conv2d_im2col_min_scratch_bytes(
+    batch: usize,
+    c_in: usize,
+    c_out: usize,
+    k_h: usize,
+    k_w: usize,
+    w_out: usize,
+) -> Result<(usize, usize)> {
+    let k_dim = c_in
+        .checked_mul(k_h)
+        .and_then(|v| v.checked_mul(k_w))
+        .ok_or_else(|| Error::Kernel("conv2d k_dim overflow".into()))?;
+    let k_pad = k_dim.next_multiple_of(8);
+    let n_pad = c_out.next_multiple_of(8);
+    let raw_col_row = batch
+        .checked_mul(w_out)
+        .and_then(|v| v.checked_mul(k_dim))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| Error::Kernel("conv2d im2col row size overflow".into()))?;
+    let pad_col_row = batch
+        .checked_mul(w_out)
+        .and_then(|v| v.checked_mul(k_pad))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| Error::Kernel("conv2d padded im2col row size overflow".into()))?;
+    let packed_out_row = batch
+        .checked_mul(w_out)
+        .and_then(|v| v.checked_mul(c_out))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| Error::Kernel("conv2d output row size overflow".into()))?;
+    let pad_out_row = batch
+        .checked_mul(w_out)
+        .and_then(|v| v.checked_mul(n_pad))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| Error::Kernel("conv2d padded output row size overflow".into()))?;
+
+    let needs_k_pad = k_pad != k_dim;
+    let needs_n_pad = n_pad != c_out;
+    let min_col = if needs_k_pad || needs_n_pad {
+        let w_pad_bytes = n_pad
+            .checked_mul(k_pad)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| Error::Kernel("conv2d padded weight size overflow".into()))?;
+        let w_pad_aligned = align_up_conv_subbuf(w_pad_bytes)
+            .ok_or_else(|| Error::Kernel("conv2d padded weight align overflow".into()))?;
+        if needs_k_pad {
+            w_pad_aligned
+                .checked_add(raw_col_row)
+                .and_then(|v| v.checked_add(pad_col_row))
+                .and_then(|v| v.checked_add(CONV_SUBBUF_ALIGN))
+                .ok_or_else(|| Error::Kernel("conv2d padded im2col scratch overflow".into()))?
+        } else {
+            w_pad_aligned
+                .checked_add(raw_col_row)
+                .ok_or_else(|| Error::Kernel("conv2d im2col scratch overflow".into()))?
+        }
+    } else {
+        raw_col_row
+    };
+    let min_out = if needs_n_pad {
+        pad_out_row
+            .checked_add(packed_out_row)
+            .and_then(|v| v.checked_add(CONV_SUBBUF_ALIGN))
+            .ok_or_else(|| Error::Kernel("conv2d padded output scratch overflow".into()))?
+    } else {
+        packed_out_row
+    };
+    Ok((min_col, min_out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_conv2d_im2col_fallback(
+    batch: usize,
+    c_in: usize,
+    c_out: usize,
+    k_h: usize,
+    k_w: usize,
+    h_out: usize,
+    w_out: usize,
+    im2col_bytes: usize,
+    conv_out_bytes: usize,
+) -> Result<Conv2dIm2ColPlan> {
+    let k_dim = c_in
+        .checked_mul(k_h)
+        .and_then(|v| v.checked_mul(k_w))
+        .ok_or_else(|| Error::Kernel("conv2d k_dim overflow".into()))?;
+    let k_pad = k_dim.next_multiple_of(8);
+    let n_pad = c_out.next_multiple_of(8);
+    let raw_col_row = batch
+        .checked_mul(w_out)
+        .and_then(|v| v.checked_mul(k_dim))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| Error::Kernel("conv2d im2col row size overflow".into()))?;
+    let pad_col_row = batch
+        .checked_mul(w_out)
+        .and_then(|v| v.checked_mul(k_pad))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| Error::Kernel("conv2d padded im2col row size overflow".into()))?;
+    let packed_out_row = batch
+        .checked_mul(w_out)
+        .and_then(|v| v.checked_mul(c_out))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| Error::Kernel("conv2d output row size overflow".into()))?;
+    let pad_out_row = batch
+        .checked_mul(w_out)
+        .and_then(|v| v.checked_mul(n_pad))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| Error::Kernel("conv2d padded output row size overflow".into()))?;
+
+    let needs_k_pad = k_pad != k_dim;
+    let needs_n_pad = n_pad != c_out;
+
+    if !needs_k_pad && !needs_n_pad {
+        let max_by_col = im2col_bytes / raw_col_row.max(1);
+        let max_by_out = conv_out_bytes / packed_out_row.max(1);
+        let strip_cap = max_by_col.min(max_by_out).min(h_out.max(1));
+        if strip_cap == 0 {
+            return Err(Error::Kernel(format!(
+                "conv2d scratch too small for (B={batch}, Cin={c_in}, Cout={c_out}, Hout={h_out}, Wout={w_out}, K={k_h}x{k_w}): need col>={raw_col_row} B (have {im2col_bytes}), out>={packed_out_row} B (have {conv_out_bytes})"
+            )));
+        }
+        return Ok(Conv2dIm2ColPlan {
+            k_dim,
+            k_pad,
+            n_pad,
+            w_pad_bytes: 0,
+            raw_col_offset: 0,
+            pad_col_offset: 0,
+            packed_out_offset: 0,
+            strip_cap,
+        });
+    }
+
+    let w_pad_bytes = n_pad
+        .checked_mul(k_pad)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| Error::Kernel("conv2d padded weight size overflow".into()))?;
+    let w_pad_aligned = align_up_conv_subbuf(w_pad_bytes)
+        .ok_or_else(|| Error::Kernel("conv2d padded weight align overflow".into()))?;
+    let rem_im2col = im2col_bytes.saturating_sub(w_pad_aligned);
+    let max_by_col = if needs_k_pad {
+        rem_im2col.saturating_sub(CONV_SUBBUF_ALIGN) / raw_col_row.saturating_add(pad_col_row).max(1)
+    } else {
+        rem_im2col / raw_col_row.max(1)
+    };
+    let max_by_out = if needs_n_pad {
+        conv_out_bytes.saturating_sub(CONV_SUBBUF_ALIGN)
+            / pad_out_row.saturating_add(packed_out_row).max(1)
+    } else {
+        conv_out_bytes / packed_out_row.max(1)
+    };
+    let strip_cap = max_by_col.min(max_by_out).min(h_out.max(1));
+    if strip_cap == 0 {
+        let (min_col, min_out) =
+            conv2d_im2col_min_scratch_bytes(batch, c_in, c_out, k_h, k_w, w_out)?;
+        return Err(Error::Kernel(format!(
+            "conv2d padded scratch too small for (B={batch}, Cin={c_in}, Cout={c_out}, Hout={h_out}, Wout={w_out}, K={k_h}x{k_w}, Kpad={k_pad}, Npad={n_pad}): need col>={min_col} B (have {im2col_bytes}), out>={min_out} B (have {conv_out_bytes})"
+        )));
+    }
+
+    let raw_col_offset = w_pad_aligned;
+    let pad_col_offset = if needs_k_pad {
+        raw_col_offset
+            .checked_add(
+                align_up_conv_subbuf(strip_cap * raw_col_row)
+                    .ok_or_else(|| Error::Kernel("conv2d pad_col_offset overflow".into()))?,
+            )
+            .ok_or_else(|| Error::Kernel("conv2d pad_col_offset overflow".into()))?
+    } else {
+        raw_col_offset
+    };
+    let packed_out_offset = if needs_n_pad {
+        align_up_conv_subbuf(strip_cap * pad_out_row)
+            .ok_or_else(|| Error::Kernel("conv2d packed_out_offset overflow".into()))?
+    } else {
+        0
+    };
+
+    Ok(Conv2dIm2ColPlan {
+        k_dim,
+        k_pad,
+        n_pad,
+        w_pad_bytes,
+        raw_col_offset,
+        pad_col_offset,
+        packed_out_offset,
+        strip_cap,
+    })
+}
+
+#[cfg(test)]
+mod conv2d_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn conv2d_odd_k_and_odd_n_fallback_plan_is_aligned_and_disjoint() {
+        // encoder.conv_in: B=1, Cin=3, Cout=128, 3x3 -> K=27 -> Kpad=32, Npad=128
+        let (min_col, min_out) =
+            conv2d_im2col_min_scratch_bytes(1, 3, 128, 3, 3, 1024).unwrap();
+        let plan = plan_conv2d_im2col_fallback(
+            1,
+            3,
+            128,
+            3,
+            3,
+            1024,
+            1024,
+            min_col.max(16 * 1024 * 1024),
+            min_out.max(16 * 1024 * 1024),
+        )
+        .unwrap();
+        assert_eq!(plan.k_dim, 27);
+        assert_eq!(plan.k_pad, 32);
+        assert_eq!(plan.n_pad, 128);
+        assert!(plan.strip_cap >= 1);
+        assert_eq!(plan.raw_col_offset % CONV_SUBBUF_ALIGN, 0);
+        assert_eq!(plan.pad_col_offset % CONV_SUBBUF_ALIGN, 0);
+        assert!(plan.w_pad_bytes <= plan.raw_col_offset);
+        assert!(plan.raw_col_offset + plan.strip_cap * 1024 * 27 * 2 <= plan.pad_col_offset);
+        assert!(plan.pad_col_offset + plan.strip_cap * 1024 * 32 * 2 <= 16 * 1024 * 1024);
+
+        // decoder.conv_out: B=1, Cin=128, Cout=3, 3x3 -> K=1152 (8-aligned), N=3 -> Npad=8
+        let (min_col2, min_out2) =
+            conv2d_im2col_min_scratch_bytes(1, 128, 3, 3, 3, 1024).unwrap();
+        let plan2 =
+            plan_conv2d_im2col_fallback(1, 128, 3, 3, 3, 1024, 1024, min_col2, min_out2).unwrap();
+        assert_eq!(plan2.k_dim, 1152);
+        assert_eq!(plan2.k_pad, 1152);
+        assert_eq!(plan2.n_pad, 8);
+        assert_eq!(plan2.strip_cap, 1);
+        assert_eq!(plan2.packed_out_offset % CONV_SUBBUF_ALIGN, 0);
+        assert!(plan2.packed_out_offset + 1024 * 3 * 2 <= min_out2);
+
+        // Regular 8-aligned conv: zero padding overhead.
+        let plan3 = plan_conv2d_im2col_fallback(
+            1,
+            128,
+            128,
+            3,
+            3,
+            64,
+            64,
+            16 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(plan3.w_pad_bytes, 0);
+        assert_eq!(plan3.raw_col_offset, 0);
+        assert_eq!(plan3.pad_col_offset, 0);
+        assert_eq!(plan3.packed_out_offset, 0);
     }
 }

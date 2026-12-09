@@ -1474,6 +1474,20 @@ pub(crate) fn primary_part_offset(tensor: &BoundTensor) -> Result<usize> {
         .map_err(|_| Error::Weights(format!("tensor {:?} offset overflow", tensor.key)))
 }
 
+fn pack_conversion_worker_count(job_count: usize) -> usize {
+    if job_count <= 1 {
+        return 1;
+    }
+    let avail = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(16);
+    let env_cap = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    env_cap.map_or(avail, |n| avail.min(n)).min(job_count).max(1)
+}
+
 #[allow(dead_code)]
 pub(crate) fn pack_checkpoint_region_bytes(
     checkpoint: &tensorfs::store::Checkpoint,
@@ -1481,8 +1495,33 @@ pub(crate) fn pack_checkpoint_region_bytes(
     layout: &BlockRegionLayout,
     dst: &mut [u8],
 ) -> Result<u64> {
+    let max_workers = pack_conversion_worker_count(layout.tensors.len());
+    pack_checkpoint_region_bytes_with_workers(checkpoint, component, layout, dst, max_workers)
+}
+
+#[allow(dead_code)]
+fn pack_checkpoint_region_bytes_with_workers(
+    checkpoint: &tensorfs::store::Checkpoint,
+    component: &str,
+    layout: &BlockRegionLayout,
+    dst: &mut [u8],
+    max_workers: usize,
+) -> Result<u64> {
+    struct ConvertedJob<'a> {
+        off: usize,
+        end: usize,
+        expected_len: u64,
+        key: &'a str,
+        role: &'a str,
+        src_dtype: &'a str,
+    }
+
     let mut disk_bytes_read = 0u64;
+    let mut converted_jobs: Vec<ConvertedJob<'_>> = Vec::new();
     let mut direct_copies: Vec<(usize, usize, Location)> = Vec::new();
+    let mut all_ranges: Vec<(usize, usize)> = Vec::new();
+
+    let comp_header = checkpoint.header().component(component);
 
     for tensor in &layout.tensors {
         let single_role = if tensor.parts.len() == 1 {
@@ -1491,23 +1530,12 @@ pub(crate) fn pack_checkpoint_region_bytes(
             ""
         };
         if matches!(single_role, "decoded_bf16" | "convert_bf16" | "convert_f32") {
-            let raw = checkpoint.read(component, &tensor.key)?;
-            disk_bytes_read = disk_bytes_read.saturating_add(raw.len() as u64);
-            let src_dtype = checkpoint
-                .header()
-                .component(component)
-                .and_then(|c| c.tensors.iter().find(|t| t.key == tensor.key))
-                .map(|t| t.dtype.name())
-                .unwrap_or("BF16");
-            let bytes = convert_packed_tensor_bytes(
-                single_role,
-                src_dtype,
-                raw,
-                tensor.parts[0].length,
-                &tensor.key,
-            )?;
             let off = primary_part_offset(tensor)?;
-            let end = off.checked_add(bytes.len()).ok_or_else(|| {
+            let expected_len = tensor.parts[0].length;
+            let len = usize::try_from(expected_len).map_err(|_| {
+                Error::Weights(format!("tensor {:?} decoded length overflow", tensor.key))
+            })?;
+            let end = off.checked_add(len).ok_or_else(|| {
                 Error::Weights(format!("tensor {:?} decoded offset overflow", tensor.key))
             })?;
             if end > dst.len() {
@@ -1517,7 +1545,19 @@ pub(crate) fn pack_checkpoint_region_bytes(
                     dst.len()
                 )));
             }
-            dst[off..end].copy_from_slice(&bytes);
+            let src_dtype = comp_header
+                .and_then(|c| c.tensors.iter().find(|t| t.key == tensor.key))
+                .map(|t| t.dtype.name())
+                .unwrap_or("BF16");
+            converted_jobs.push(ConvertedJob {
+                off,
+                end,
+                expected_len,
+                key: tensor.key.as_str(),
+                role: single_role,
+                src_dtype,
+            });
+            all_ranges.push((off, end));
         } else {
             for part in &tensor.parts {
                 let off = usize::try_from(part.region_offset).map_err(|_| {
@@ -1543,24 +1583,105 @@ pub(crate) fn pack_checkpoint_region_bytes(
                     length: part.length,
                 };
                 direct_copies.push((off, end, loc));
+                all_ranges.push((off, end));
                 disk_bytes_read = disk_bytes_read.saturating_add(part.length);
             }
         }
     }
 
-    if !direct_copies.is_empty() {
-        direct_copies.sort_unstable_by_key(|&(off, end, _)| (off, end));
+    // Validate mutual non-overlap across BOTH converted-tensor ranges and direct-copy ranges.
+    if all_ranges.len() > 1 {
+        all_ranges.sort_unstable_by_key(|&(off, end)| (off, end));
         let mut prev_end = 0usize;
-        for &(off, end, _) in &direct_copies {
+        for &(off, end) in &all_ranges {
             if off < prev_end {
                 return Err(Error::Weights(format!(
-                    "region {:?} has overlapping direct-copy part ranges: previous end {prev_end} > next offset {off} ([{off}..{end}])",
+                    "region {:?} has overlapping part ranges: previous end {prev_end} > next offset {off} ([{off}..{end}])",
                     layout.name
                 )));
             }
             prev_end = end;
         }
+    }
 
+    if !converted_jobs.is_empty() {
+        let workers = max_workers.min(converted_jobs.len()).max(1);
+        if workers <= 1 {
+            for job in &converted_jobs {
+                let raw = checkpoint.read(component, job.key)?;
+                disk_bytes_read = disk_bytes_read.saturating_add(raw.len() as u64);
+                let bytes = convert_packed_tensor_bytes(
+                    job.role,
+                    job.src_dtype,
+                    raw,
+                    job.expected_len,
+                    job.key,
+                )?;
+                dst[job.off..job.end].copy_from_slice(&bytes);
+            }
+        } else {
+            converted_jobs.sort_unstable_by_key(|j| (j.off, j.end));
+            // Split `dst` into disjoint mutable slices matching each converted job's validated range.
+            let mut cursor = 0usize;
+            let mut rest: &mut [u8] = dst;
+            let mut assigned: Vec<(ConvertedJob<'_>, &mut [u8])> =
+                Vec::with_capacity(converted_jobs.len());
+            for job in converted_jobs {
+                let gap = job.off - cursor;
+                let len = job.end - job.off;
+                let (_, after_gap) = rest.split_at_mut(gap);
+                let (slot, tail) = after_gap.split_at_mut(len);
+                rest = tail;
+                cursor = job.end;
+                assigned.push((job, slot));
+            }
+            // Round-robin distribute jobs across worker buckets to balance large and small tensors.
+            let mut buckets: Vec<Vec<(ConvertedJob<'_>, &mut [u8])>> =
+                (0..workers).map(|_| Vec::new()).collect();
+            for (idx, item) in assigned.into_iter().enumerate() {
+                buckets[idx % workers].push(item);
+            }
+            let converted_bytes: Result<u64> = std::thread::scope(|s| {
+                let handles: Vec<_> = buckets
+                    .into_iter()
+                    .filter(|b| !b.is_empty())
+                    .map(|bucket| {
+                        s.spawn(move || -> Result<u64> {
+                            let mut local_bytes = 0u64;
+                            for (job, slot) in bucket {
+                                let raw = checkpoint.read(component, job.key)?;
+                                local_bytes = local_bytes.saturating_add(raw.len() as u64);
+                                let bytes = convert_packed_tensor_bytes(
+                                    job.role,
+                                    job.src_dtype,
+                                    raw,
+                                    job.expected_len,
+                                    job.key,
+                                )?;
+                                slot.copy_from_slice(&bytes);
+                            }
+                            Ok(local_bytes)
+                        })
+                    })
+                    .collect();
+                let mut total = 0u64;
+                for h in handles {
+                    let b = h.join().map_err(|_| {
+                        Error::Weights(format!(
+                            "worker panicked while converting region {:?} tensors",
+                            layout.name
+                        ))
+                    })??;
+                    total = total.saturating_add(b);
+                }
+                Ok(total)
+            });
+            disk_bytes_read = disk_bytes_read.saturating_add(converted_bytes?);
+        }
+    }
+
+    if !direct_copies.is_empty() {
+        direct_copies.sort_unstable_by_key(|&(off, end, _)| (off, end));
         let mut cursor = 0usize;
         let mut rest: &mut [u8] = dst;
         let mut targets: Vec<(&Location, &mut [u8])> = Vec::with_capacity(direct_copies.len());
@@ -2404,5 +2525,104 @@ mod tests {
             err.to_string().contains("overlapping"),
             "expected overlap error, got: {err}"
         );
+
+        // Converted range overlapping a direct-copy range must also fail loudly.
+        let mut conv_overlap = layout.clone();
+        conv_overlap.tensors[2].parts[0].region_offset = 768; // overlaps [768..960]
+        let mut conv_overlap_dst = vec![0u8; 1280];
+        let err2 = pack_checkpoint_region_bytes(
+            &ck,
+            "transformer",
+            &conv_overlap,
+            &mut conv_overlap_dst,
+        )
+        .unwrap_err();
+        assert!(
+            err2.to_string().contains("overlapping"),
+            "expected converted/direct overlap error, got: {err2}"
+        );
+    }
+
+    #[test]
+    fn pack_checkpoint_region_bytes_parallel_conversion_matches_sequential_bit_for_bit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+
+        let mut chunk = vec![0u8; 6 * 4096];
+        let mut comp_tensors = Vec::new();
+        let mut bound_tensors = Vec::new();
+        for idx in 0..6usize {
+            let vals: Vec<f32> = (0..16)
+                .map(|j| ((idx * 16 + j) as f32) * 0.125 - 3.0)
+                .collect();
+            let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let chunk_off = (idx * 4096) as u64;
+            chunk[chunk_off as usize..chunk_off as usize + raw.len()].copy_from_slice(&raw);
+            let key = format!("layers.{idx}.weight");
+            comp_tensors.push(Tensor {
+                key: key.clone(),
+                dtype: Dtype::F32,
+                shape: vec![16],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: chunk_off,
+                    length: raw.len() as u64,
+                }),
+            });
+            // Place in reverse order to also verify sorting before disjoint slice splitting.
+            let reg_off = ((5 - idx) * 256) as u64;
+            bound_tensors.push(BoundTensor {
+                key,
+                logical_dtype: "BF16".into(),
+                logical_shape: vec![16],
+                lane: QuantLane::Bf16,
+                stored_bytes: 32,
+                logical_bytes: 32,
+                parts: vec![BoundPart {
+                    role: "convert_bf16".into(),
+                    dtype: "BF16".into(),
+                    shape: vec![16],
+                    region_offset: reg_off,
+                    length: 32,
+                    chunk: 0,
+                    chunk_offset: chunk_off,
+                }],
+            });
+        }
+
+        let obj = store.put_bytes(&chunk).unwrap();
+        let comp = Component {
+            name: "unet".into(),
+            class: ClassRef::new("test", "1", "ParallelPack"),
+            config: Config::default(),
+            tensors: comp_tensors,
+            assets: BTreeMap::new(),
+            ..Default::default()
+        };
+        let header = Header::new(vec![obj], None, vec![comp], Metadata::new()).unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint_by_digest(&header_ref.sha256).unwrap();
+
+        let layout = BlockRegionLayout {
+            name: "parallel_conv".into(),
+            kind: BlockGroupKind::StreamedBlock,
+            aligned_bytes: 6 * 256,
+            raw_stored_bytes: 6 * 32,
+            logical_bytes: 6 * 32,
+            dominant_lane: QuantLane::Bf16,
+            tensors: bound_tensors,
+        };
+
+        let mut seq_dst = vec![0u8; 6 * 256];
+        let mut par_dst = vec![0u8; 6 * 256];
+        let seq_bytes =
+            pack_checkpoint_region_bytes_with_workers(&ck, "unet", &layout, &mut seq_dst, 1)
+                .unwrap();
+        let par_bytes =
+            pack_checkpoint_region_bytes_with_workers(&ck, "unet", &layout, &mut par_dst, 4)
+                .unwrap();
+        assert_eq!(seq_bytes, 6 * 64);
+        assert_eq!(par_bytes, seq_bytes);
+        assert_eq!(par_dst, seq_dst);
     }
 }

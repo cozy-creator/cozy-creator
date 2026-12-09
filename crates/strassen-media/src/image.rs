@@ -1315,6 +1315,63 @@ fn crc32_chunk(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
     !crc
 }
 
+/// Pure-Rust decoder for binary PAM (`P7`, `MAXVAL 255`) images with exact depth and length checks.
+pub fn try_decode_pam_p7(bytes: &[u8], expected_depth: usize) -> Option<(u32, u32, Vec<u8>)> {
+    if !bytes.starts_with(b"P7\n") && !bytes.starts_with(b"P7\r\n") {
+        return None;
+    }
+    let mut pos = if bytes.starts_with(b"P7\r\n") { 4 } else { 3 };
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut depth: Option<usize> = None;
+    let mut maxval: Option<u32> = None;
+    let mut saw_endhdr = false;
+
+    while pos < bytes.len() {
+        let line_start = pos;
+        let nl_rel = bytes[pos..].iter().position(|&b| b == b'\n')?;
+        let line_end = pos + nl_rel;
+        pos = line_end + 1;
+        let line = std::str::from_utf8(&bytes[line_start..line_end])
+            .ok()?
+            .trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "ENDHDR" {
+            saw_endhdr = true;
+            break;
+        }
+        let mut parts = line.split_whitespace();
+        let key = parts.next()?;
+        let val = parts.next()?;
+        match key {
+            "WIDTH" => width = Some(val.parse().ok()?),
+            "HEIGHT" => height = Some(val.parse().ok()?),
+            "DEPTH" => depth = Some(val.parse().ok()?),
+            "MAXVAL" => maxval = Some(val.parse().ok()?),
+            _ => {}
+        }
+    }
+
+    if !saw_endhdr {
+        return None;
+    }
+    let w = width.filter(|&v| v > 0)?;
+    let h = height.filter(|&v| v > 0)?;
+    if depth != Some(expected_depth) || maxval != Some(255) {
+        return None;
+    }
+    let expected = (w as usize)
+        .checked_mul(h as usize)?
+        .checked_mul(expected_depth)?;
+    let payload = &bytes[pos..];
+    if payload.len() != expected {
+        return None;
+    }
+    Some((w, h, payload.to_vec()))
+}
+
 // ============================================================================
 // Hardened Local Single-Frame Image Decoding (`feature = "ffmpeg"`)
 // ============================================================================
@@ -1329,8 +1386,11 @@ fn decode_image_via_ffmpeg_pix_fmt(
 
     crate::mux::validate_local_path_no_nul(path)?;
     crate::mux::reject_if_symlink(path)?;
-    let probe = crate::mux::Mp4Reader::probe(path)?;
     let file_arg = crate::mux::ffmpeg_file_arg(path)?;
+    // Decode to PAM (`P7`) instead of rawvideo + `ffprobe` coded dims: `ffmpeg` applies EXIF
+    // orientation autorotation by default, and PAM embeds the exact post-rotation `WIDTH` and
+    // `HEIGHT` right in the stream header so rotated portrait/landscape JPEGs can never suffer
+    // swapped-stride scanline shear.
     let out = Command::new("ffmpeg")
         .args([
             "-v",
@@ -1345,7 +1405,9 @@ fn decode_image_via_ffmpeg_pix_fmt(
             "-frames:v",
             "1",
             "-f",
-            "rawvideo",
+            "image2pipe",
+            "-vcodec",
+            "pam",
             "-pix_fmt",
             pix_fmt,
             "pipe:1",
@@ -1362,20 +1424,13 @@ fn decode_image_via_ffmpeg_pix_fmt(
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    let expected = (probe.width as usize)
-        .checked_mul(probe.height as usize)
-        .and_then(|p| p.checked_mul(channels))
-        .ok_or_else(|| MediaError::Geometry("decoded image size overflow".into()))?;
-    if out.stdout.len() != expected {
-        return Err(MediaError::Runtime(format!(
-            "ffmpeg decoded {} bytes for {}x{} {pix_fmt} (expected {expected}) from {}",
+    try_decode_pam_p7(&out.stdout, channels).ok_or_else(|| {
+        MediaError::Runtime(format!(
+            "ffmpeg returned invalid PAM ({pix_fmt}, {} bytes) for {}",
             out.stdout.len(),
-            probe.width,
-            probe.height,
             path.display()
-        )));
-    }
-    Ok((probe.width, probe.height, out.stdout))
+        ))
+    })
 }
 
 /// Decode a local image file to `(width, height, rgb8)` via hardened `ffmpeg`
@@ -1500,11 +1555,33 @@ mod tests {
         assert_eq!((w, h), (2, 2));
         assert_eq!(dec, rgb);
 
+        let (wa, ha, dec_a) = decode_image_file_rgba(&png_path).unwrap();
+        assert_eq!((wa, ha), (2, 2));
+        assert_eq!(dec_a.len(), 2 * 2 * 4);
+        assert_eq!(&dec_a[0..4], &[10, 20, 30, 255]);
+
         #[cfg(unix)]
         {
             let link = dir.path().join("link.png");
             std::os::unix::fs::symlink(&png_path, &link).unwrap();
             assert!(decode_image_file_rgb(&link).is_err());
         }
+    }
+
+    #[test]
+    fn pam_p7_parser_validates_dims_depth_and_length() {
+        let mut pam_rgb = b"P7\n# comment\nWIDTH 2\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\nTUPLTYPE RGB\nENDHDR\n".to_vec();
+        pam_rgb.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+        let (w, h, px) = try_decode_pam_p7(&pam_rgb, 3).expect("valid RGB PAM");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(px, vec![1, 2, 3, 4, 5, 6]);
+        assert!(try_decode_pam_p7(&pam_rgb, 4).is_none());
+        assert!(try_decode_pam_p7(&pam_rgb[..pam_rgb.len() - 1], 3).is_none());
+
+        let mut pam_rgba = b"P7\nWIDTH 1\nHEIGHT 2\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n".to_vec();
+        pam_rgba.extend_from_slice(&[10, 20, 30, 255, 40, 50, 60, 128]);
+        let (wa, ha, pxa) = try_decode_pam_p7(&pam_rgba, 4).expect("valid RGBA PAM");
+        assert_eq!((wa, ha), (1, 2));
+        assert_eq!(pxa, vec![10, 20, 30, 255, 40, 50, 60, 128]);
     }
 }

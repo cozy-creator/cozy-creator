@@ -489,10 +489,34 @@ impl LlmHiddenStateQuery {
         }
     }
 
+    /// Diffusers' exact FLUX.2 `[dev]` Mistral-Small-3.2 system message
+    /// (`diffusers/pipelines/flux2/system_messages.py::SYSTEM_MESSAGE`).
+    pub const FLUX2_DEV_SYSTEM_MESSAGE: &'static str = "You are an AI that reasons about image descriptions. You give structured responses focusing on object relationships, object attribution and actions without speculation.";
+
+    /// Format a user prompt with Diffusers' Mistral-Small-3.2 chat template for FLUX.2 `[dev]`:
+    /// `[SYSTEM_PROMPT]{SYSTEM_MESSAGE}[/SYSTEM_PROMPT][INST]{cleaned_prompt}[/INST]`
+    /// (stripping literal `[IMG]` tokens, matching `Flux2Pipeline._get_mistral_3_small_prompt_embeds`,
+    /// while leaving already-templated prompts untouched).
+    pub fn format_flux2_dev_prompt(prompt: &str) -> String {
+        if prompt.contains("[SYSTEM_PROMPT]") && prompt.contains("[INST]") {
+            return prompt.to_owned();
+        }
+        let cleaned = prompt.replace("[IMG]", "");
+        format!(
+            "[SYSTEM_PROMPT]{}[/SYSTEM_PROMPT][INST]{cleaned}[/INST]",
+            Self::FLUX2_DEV_SYSTEM_MESSAGE
+        )
+    }
+
     /// Build a FLUX.2 (`[dev]` Mistral-Small-3.2 or `[klein]` Qwen3) hidden-state request.
     pub fn flux2(prompt: impl Into<String>, profile: Flux2EncoderProfile) -> Self {
+        let raw_prompt = prompt.into();
+        let formatted_prompt = match profile {
+            Flux2EncoderProfile::Dev => Self::format_flux2_dev_prompt(&raw_prompt),
+            Flux2EncoderProfile::Klein4B | Flux2EncoderProfile::Klein9B => raw_prompt,
+        };
         Self {
-            prompt: prompt.into(),
+            prompt: formatted_prompt,
             layers: profile.target_layers().to_vec(),
             gemma4_all_layers: None,
             packing: None,
@@ -3937,5 +3961,31 @@ pub(crate) mod tests {
             !sock_dir.exists(),
             "ManagedLlamaProcess::drop must still clean up socket_dir after capturing diagnostics"
         );
+    }
+
+    #[test]
+    fn flux2_dev_query_applies_mistral_system_message_template_and_strips_img_tag() {
+        let dev = LlmHiddenStateQuery::flux2("A [IMG]red apple on wood", Flux2EncoderProfile::Dev);
+        assert_eq!(
+            dev.prompt,
+            format!(
+                "[SYSTEM_PROMPT]{}[/SYSTEM_PROMPT][INST]A red apple on wood[/INST]",
+                LlmHiddenStateQuery::FLUX2_DEV_SYSTEM_MESSAGE
+            )
+        );
+        assert!(dev.add_special_tokens);
+        assert!(dev.parse_special);
+        assert_eq!(dev.layers, vec![9, 19, 29]);
+        assert_eq!(dev.expected_hidden_dim, Some(15_360));
+
+        // Pre-templated prompt is not double-wrapped.
+        let already = LlmHiddenStateQuery::flux2(dev.prompt.clone(), Flux2EncoderProfile::Dev);
+        assert_eq!(already.prompt, dev.prompt);
+
+        // Klein profiles do not receive Mistral's SYSTEM_MESSAGE wrapper.
+        let k9 = LlmHiddenStateQuery::flux2("paper lantern", Flux2EncoderProfile::Klein9B);
+        assert_eq!(k9.prompt, "paper lantern");
+        let k4 = LlmHiddenStateQuery::flux2("paper lantern", Flux2EncoderProfile::Klein4B);
+        assert_eq!(k4.prompt, "paper lantern");
     }
 }
