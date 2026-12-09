@@ -28,6 +28,11 @@ use crate::tensor::TensorView;
 #[cfg(feature = "cuda")]
 use crate::v1::nn::ops::resolve_rows_per_mod;
 
+/// Default GEMM tile/cluster config sentinel (`-1`) passed to Cozy's quantized GEMM launchers
+/// (`linear_int8_best`, `linear_fp8`, `linear_w4a8`) so each per-SM kernel invokes its shape-aware
+/// `choose(M, N, K[, sms])` selector instead of pinning config `0`.
+pub const DEFAULT_AUTO_GEMM_CONFIG: i32 = -1;
+
 /// Optional fused activation/normalization prologue applied immediately before [`Linear`] GEMM.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -350,7 +355,7 @@ impl Linear {
                         &out_view,
                         quant_prologue_opt.as_ref().map(|p| &p.c),
                         s.engine().sm_count(),
-                        0,
+                        DEFAULT_AUTO_GEMM_CONFIG,
                         cuda.cublas_workspace(),
                         cuda.compute_stream(),
                     )?;
@@ -386,7 +391,7 @@ impl Linear {
                         &out_view,
                         quant_prologue_opt.as_ref().map(|p| &p.c),
                         s.engine().sm_count(),
-                        0,
+                        DEFAULT_AUTO_GEMM_CONFIG,
                         cuda.compute_stream(),
                     )?;
                 }
@@ -476,7 +481,7 @@ impl Linear {
                         bias_view.as_ref(),
                         &out_view,
                         quant_prologue_opt.as_ref().map(|p| &p.c),
-                        -1,
+                        DEFAULT_AUTO_GEMM_CONFIG,
                         cuda.compute_stream(),
                     )?;
                 }
@@ -877,4 +882,17 @@ fn derive_svdq_rank(
         "SVDQ weight {:?} missing valid 2D \"down\" ([rank, {k}]) or \"up\" ([{n}, rank]) part metadata",
         weight.key
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DEFAULT_AUTO_GEMM_CONFIG;
+
+    #[test]
+    fn default_auto_gemm_config_enables_per_sm_shape_selection() {
+        assert_eq!(
+            DEFAULT_AUTO_GEMM_CONFIG, -1,
+            "quantized GEMM launchers must pass -1 (auto choose(M, N, K)) rather than hardcoded 0"
+        );
+    }
 }

@@ -187,12 +187,25 @@ pub fn select_linear_backend(
 
 /// Recommend the default automatic weight quantization lane for `arch` when a model runner is
 /// configured with `--lane auto`.
+///
+/// Enables native `int8.convrot` across all hardware INT8 Tensor Core architectures
+/// (`sm_80`/`sm_86`/`sm_89`/`sm_90` WGMMA/`sm_100` `tcgen05`/`sm_120`/`sm_121`) whenever the
+/// loaded sidecar exports Cozy INT8 kernels, keeping `sm_103` (B300, no hardware INT8 Tensor
+/// Cores) and non-INT8 sidecars safely on `Bf16`.
 pub fn recommended_auto_lane(arch: SmArch, has_cozy_int8: bool) -> QuantLane {
     match arch {
-        // Datacenter H100/H200 (SM90) & B200/B300 (SM100) deliver higher throughput on dense BF16.
-        SmArch::Sm90 | SmArch::Sm100 => QuantLane::Bf16,
-        // Consumer/prosumer Ampere/Ada/Blackwell (RTX 3090/4090/5090/PRO 6000) gain ~1.5-2x on int8.convrot.
-        SmArch::Sm86 | SmArch::Sm89 | SmArch::Sm120 if has_cozy_int8 => QuantLane::Int8ConvRot,
+        SmArch::Sm80
+        | SmArch::Sm86
+        | SmArch::Sm89
+        | SmArch::Sm90
+        | SmArch::Sm100
+        | SmArch::Sm120
+        | SmArch::Sm121
+            if has_cozy_int8 =>
+        {
+            QuantLane::Int8ConvRot
+        }
+        // B300 (sm_103) lacks hardware INT8 Tensor Cores; also fall back to BF16 if sidecar lacks INT8.
         _ => QuantLane::Bf16,
     }
 }
@@ -2521,19 +2534,32 @@ mod tests {
 
     #[test]
     fn sm_aware_linear_and_auto_lane_policy_matches_gpu_tiers() {
-        // Datacenter SM90 / SM100 prefer dense BF16 on auto.
-        assert_eq!(recommended_auto_lane(SmArch::Sm90, true), QuantLane::Bf16);
-        assert_eq!(recommended_auto_lane(SmArch::Sm100, true), QuantLane::Bf16);
-        // Consumer/prosumer SM89 / SM120 prefer int8.convrot when sidecar exports cozy_int8.
-        assert_eq!(
-            recommended_auto_lane(SmArch::Sm89, true),
-            QuantLane::Int8ConvRot
-        );
-        assert_eq!(
-            recommended_auto_lane(SmArch::Sm120, true),
-            QuantLane::Int8ConvRot
-        );
-        assert_eq!(recommended_auto_lane(SmArch::Sm120, false), QuantLane::Bf16);
+        // Every SM with hardware INT8 Tensor Cores (SM80..SM89/SM120/SM121 mma.sync, SM90 WGMMA,
+        // SM100 tcgen05) prefers int8.convrot on auto when the sidecar exports cozy_int8, and
+        // falls back safely to BF16 when the sidecar lacks INT8 kernels.
+        for arch in [
+            SmArch::Sm80,
+            SmArch::Sm86,
+            SmArch::Sm89,
+            SmArch::Sm90,
+            SmArch::Sm100,
+            SmArch::Sm120,
+            SmArch::Sm121,
+        ] {
+            assert_eq!(
+                recommended_auto_lane(arch, true),
+                QuantLane::Int8ConvRot,
+                "expected Int8ConvRot on {arch:?} when has_cozy_int8=true"
+            );
+            assert_eq!(
+                recommended_auto_lane(arch, false),
+                QuantLane::Bf16,
+                "expected Bf16 fallback on {arch:?} when has_cozy_int8=false"
+            );
+        }
+        // B300 (sm_103) lacks hardware INT8 Tensor Cores and must stay on dense BF16.
+        assert_eq!(recommended_auto_lane(SmArch::Sm103, true), QuantLane::Bf16);
+        assert_eq!(recommended_auto_lane(SmArch::Sm103, false), QuantLane::Bf16);
 
         assert_eq!(
             select_linear_backend(SmArch::Sm120, QuantLane::Int8ConvRot, true),
