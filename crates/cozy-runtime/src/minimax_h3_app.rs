@@ -706,13 +706,14 @@ impl<W: Write + Send> RunCallbacks for IpcStepCallbacks<'_, W> {
 
 /// Validated, ready-to-apply MiniMax-H3 adapter bundle (`LoraSet` + optional PDD-8 Turbo
 /// collapsed FP32 output heads + optional `AdalnTableLayout` + optional `AdalnPrunedHostTables` +
-/// list of actually applied adapter names).
+/// optional `sha256:<hex>` manifest of the loaded PDD-8 overlay bytes + list of applied names).
 pub struct BuiltH3Adapters {
     pub stack: H3AdapterStack,
     pub lora_set: Option<Arc<LoraSet>>,
     pub pdd8_heads: Option<Arc<PddOutputHeads>>,
     pub adaln_layout: Option<AdalnTableLayout>,
     pub adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
+    pub pdd8_manifest_sha256: Option<String>,
     pub applied_names: Vec<String>,
 }
 
@@ -1119,6 +1120,7 @@ fn build_h3_adapter_stack_for_trunk(
     let mut pdd8_heads: Option<Arc<PddOutputHeads>> = None;
     let mut resolved_adaln_layout: Option<AdalnTableLayout> = None;
     let mut resolved_adaln_tables: Option<Arc<AdalnPrunedHostTables>> = None;
+    let mut pdd8_manifest_sha256: Option<String> = None;
 
     if req.turbo {
         let owned_pdd8_bytes: Vec<u8>;
@@ -1168,6 +1170,7 @@ fn build_h3_adapter_stack_for_trunk(
             applied_names.push(overlay.lora.name.clone());
             pdd8_heads = Some(Arc::new(overlay.heads.clone()));
             resolved_adaln_layout = Some(overlay.adaln_layout.clone());
+            pdd8_manifest_sha256 = Some(format!("sha256:{}", hex_digest(bytes)));
             stack = overlay.compose_with_stack(&stack);
         }
     }
@@ -1213,6 +1216,7 @@ fn build_h3_adapter_stack_for_trunk(
         pdd8_heads,
         adaln_layout: resolved_adaln_layout,
         adaln_tables: resolved_adaln_tables,
+        pdd8_manifest_sha256,
         applied_names,
     })
 }
@@ -1760,6 +1764,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         None => build_h3_adapter_stack(req, pdd8_overlay_bytes, None)?,
     };
     let adapter_names = built_adapters.applied_names;
+    let pdd8_manifest_sha256 = built_adapters.pdd8_manifest_sha256;
     pipeline.set_loras(built_adapters.lora_set);
     pipeline.set_pdd8_heads(built_adapters.pdd8_heads);
     pipeline.set_adaln_tables(built_adapters.adaln_tables);
@@ -1963,12 +1968,15 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
                 )
             );
             let turbo_manifest = if req.turbo {
-                match pdd8_overlay_bytes {
-                    Some(b) => format!("sha256:{}", tensorfs::sha256::hex_digest(b)),
-                    None => format!(
+                if let Some(ref manifest) = pdd8_manifest_sha256 {
+                    manifest.clone()
+                } else if let Some(b) = pdd8_overlay_bytes {
+                    format!("sha256:{}", hex_digest(b))
+                } else {
+                    format!(
                         "sha256:{}",
-                        tensorfs::sha256::hex_digest(minimax_h3::pdd::H3_PDD8_DEFAULT_REF.as_bytes())
-                    ),
+                        hex_digest(minimax_h3::pdd::H3_PDD8_DEFAULT_REF.as_bytes())
+                    )
                 }
             } else {
                 String::new()
@@ -2176,6 +2184,7 @@ struct CachedH3Adapters {
     pdd8_heads: Option<Arc<PddOutputHeads>>,
     adaln_layout: Option<AdalnTableLayout>,
     adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
+    pdd8_manifest_sha256: Option<String>,
     applied_names: Vec<String>,
 }
 
@@ -2187,6 +2196,7 @@ impl CachedH3Adapters {
             pdd8_heads: built.pdd8_heads,
             adaln_layout: built.adaln_layout,
             adaln_tables: built.adaln_tables,
+            pdd8_manifest_sha256: built.pdd8_manifest_sha256,
             applied_names: built.applied_names,
         }
     }
@@ -2198,6 +2208,7 @@ impl CachedH3Adapters {
             pdd8_heads: self.pdd8_heads.clone(),
             adaln_layout: self.adaln_layout.clone(),
             adaln_tables: self.adaln_tables.clone(),
+            pdd8_manifest_sha256: self.pdd8_manifest_sha256.clone(),
             applied_names: self.applied_names.clone(),
         }
     }
@@ -4628,5 +4639,68 @@ mod tests {
         assert!((tables.block_tables[0][0] - 0.25).abs() < 1e-6);
         assert!((tables.block_tables[1][0] - 0.5).abs() < 1e-6);
         assert!((tables.norm_out_table[0] - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pdd8_manifest_sha256_preserved_from_overlay_bytes_and_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let dim = 8usize;
+        let rank = 2usize;
+        let mut data = Vec::new();
+        let mut meta = serde_json::Map::new();
+        let mut push = |name: &str, shape: Vec<usize>, vals: &[f32]| {
+            let start = data.len();
+            for &v in vals {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            let end = data.len();
+            meta.insert(
+                name.to_owned(),
+                json!({ "dtype": "F32", "shape": shape, "data_offsets": [start, end] }),
+            );
+        };
+        push("transformer_blocks.0.attn.to_q.lora_down", vec![rank, dim], &vec![0.1; rank * dim]);
+        push("transformer_blocks.0.attn.to_q.lora_up", vec![dim, rank], &vec![0.2; dim * rank]);
+        push("proj_out.weight", vec![8, 4, dim], &vec![0.5; 8 * 4 * dim]);
+        push("proj_out.bias", vec![8, 4], &[0.5; 8 * 4]);
+        push("audio_proj_out.weight", vec![8, 2, dim], &vec![0.5; 8 * 2 * dim]);
+        push("audio_proj_out.bias", vec![8, 2], &[0.5; 8 * 2]);
+
+        let hdr_bytes = serde_json::to_vec(&Value::Object(meta)).unwrap();
+        let mut st_bytes = Vec::with_capacity(8 + hdr_bytes.len() + data.len());
+        st_bytes.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        st_bytes.extend_from_slice(&hdr_bytes);
+        st_bytes.extend_from_slice(&data);
+        let expected_manifest = format!("sha256:{}", hex_digest(&st_bytes));
+
+        // 1. Built from raw bytes -> exact `sha256:<hex>` manifest recorded.
+        let req_bytes = MinimaxH3Request::from_payload(
+            &json!({ "prompt": "calm ocean", "turbo": true }),
+            "generate_turbo",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let built_bytes = build_h3_adapter_stack(&req_bytes, Some(&st_bytes), None).unwrap();
+        assert_eq!(
+            built_bytes.pdd8_manifest_sha256.as_deref(),
+            Some(expected_manifest.as_str())
+        );
+
+        // 2. Built from `pdd8_overlay_path` -> identical `sha256:<hex>` manifest recorded.
+        let overlay_path = dir.path().join("pdd8_turbo.safetensors");
+        fs::write(&overlay_path, &st_bytes).unwrap();
+        let mut req_file = req_bytes.clone();
+        req_file.pdd8_overlay_path = Some(overlay_path);
+        let built_file = build_h3_adapter_stack(&req_file, None, None).unwrap();
+        assert_eq!(
+            built_file.pdd8_manifest_sha256.as_deref(),
+            Some(expected_manifest.as_str())
+        );
+
+        // 3. Non-turbo request records `None`.
+        let mut req_base = req_bytes;
+        req_base.turbo = false;
+        let built_base = build_h3_adapter_stack(&req_base, Some(&st_bytes), None).unwrap();
+        assert!(built_base.pdd8_manifest_sha256.is_none());
     }
 }

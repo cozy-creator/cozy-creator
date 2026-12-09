@@ -239,6 +239,12 @@ impl LoadedConstruction {
     }
 }
 
+impl Drop for LoadedConstruction {
+    fn drop(&mut self) {
+        self.clear_warm_runner();
+    }
+}
+
 /// Normalized image-generation parameters validated during `PrepareRequest`.
 #[derive(Debug, Clone)]
 pub(crate) struct GenerationParams {
