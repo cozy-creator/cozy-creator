@@ -511,16 +511,32 @@ impl Linear {
                     let out_view = TensorView::new(cuda.resolve_va(out)?, out.dtype(), vec![m, n])?;
                     let w_va = cuda.resolve_va(self.weight.as_tensor())?;
                     let w_view = TensorView::new(w_va, self.weight.dtype, vec![n, k])?;
-                    gpu_ops::linear_bf16(
-                        cuda.cublas(),
-                        cuda.ops(),
-                        &x_view,
-                        &w_view,
-                        bias_view.as_ref(),
-                        &out_view,
-                        cuda.cublas_workspace(),
-                        cuda.compute_stream(),
-                    )?;
+                    if x_for_gemm.dtype() == DType::F32
+                        && self.weight.dtype == DType::F32
+                        && out.dtype() == DType::F32
+                    {
+                        gpu_ops::linear_f32(
+                            cuda.cublas(),
+                            cuda.conv_vae_ops(),
+                            &x_view,
+                            &w_view,
+                            bias_view.as_ref(),
+                            &out_view,
+                            cuda.cublas_workspace(),
+                            cuda.compute_stream(),
+                        )?;
+                    } else {
+                        gpu_ops::linear_bf16(
+                            cuda.cublas(),
+                            cuda.ops(),
+                            &x_view,
+                            &w_view,
+                            bias_view.as_ref(),
+                            &out_view,
+                            cuda.cublas_workspace(),
+                            cuda.compute_stream(),
+                        )?;
+                    }
                 }
                 other => {
                     return Err(Error::Unsupported(format!(

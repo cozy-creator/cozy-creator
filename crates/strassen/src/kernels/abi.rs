@@ -1248,6 +1248,249 @@ pub type FnStrassenFlux2UnpatchifyBnBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+/// Strict-FP32 row-major bias add: `x[r, c] += bias[c]`.
+pub type FnStrassenAddBiasF32 = unsafe extern "C" fn(
+    x: *mut c_void,
+    bias: *const c_void,
+    rows: i64,
+    cols: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Strict-FP32 affine LayerNorm: `out = ((x - mean) / sqrt(var + eps)) * weight + bias`.
+pub type FnStrassenLayerNormAffineF32 = unsafe extern "C" fn(
+    x: *const c_void,
+    weight: *const c_void,
+    bias: *const c_void,
+    out: *mut c_void,
+    rows: i64,
+    dim: c_int,
+    eps: f32,
+    stream: CuStream,
+) -> CuResult;
+
+/// Strict-FP32 strip-tiled NCHW im2col with arbitrary dilation.
+pub type FnStrassenIm2ColNchwStripF32 = unsafe extern "C" fn(
+    x: *const c_void,
+    col: *mut c_void,
+    batch: c_int,
+    c_in: c_int,
+    h_in: c_int,
+    w_in: c_int,
+    k_h: c_int,
+    k_w: c_int,
+    pad_h: c_int,
+    pad_w: c_int,
+    stride_h: c_int,
+    stride_w: c_int,
+    dil_h: c_int,
+    dil_w: c_int,
+    h_out_start: c_int,
+    strip_h: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Strict-FP32 fused bias add + NHWC strip -> NCHW scatter.
+pub type FnStrassenBiasNhwcToNchwStripF32 = unsafe extern "C" fn(
+    src_nhwc: *const c_void,
+    bias: *const c_void,
+    dst_nchw: *mut c_void,
+    batch: c_int,
+    c_out: c_int,
+    h_out: c_int,
+    w_out: c_int,
+    h_out_start: c_int,
+    strip_h: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Direct depthwise 2D convolution (`groups == c_in == c_out`, BF16 or F32).
+pub type FnStrassenDepthwiseConv2d = unsafe extern "C" fn(
+    x: *const c_void,
+    weight: *const c_void,
+    bias: *const c_void,
+    out: *mut c_void,
+    batch: c_int,
+    channels: c_int,
+    h_in: c_int,
+    w_in: c_int,
+    k_h: c_int,
+    k_w: c_int,
+    pad_h: c_int,
+    pad_w: c_int,
+    stride_h: c_int,
+    stride_w: c_int,
+    dil_h: c_int,
+    dil_w: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Strip-tiled modulated deformable im2col (`DCNv2`, BF16 or F32).
+pub type FnStrassenDeformIm2Col = unsafe extern "C" fn(
+    input: *const c_void,
+    offset: *const c_void,
+    mask: *const c_void,
+    col: *mut c_void,
+    batch: c_int,
+    c_in: c_int,
+    h_in: c_int,
+    w_in: c_int,
+    k_h: c_int,
+    k_w: c_int,
+    pad_h: c_int,
+    pad_w: c_int,
+    stride_h: c_int,
+    stride_w: c_int,
+    dil_h: c_int,
+    dil_w: c_int,
+    offset_groups: c_int,
+    h_out: c_int,
+    w_out: c_int,
+    h_out_start: c_int,
+    strip_h: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Fused windowed multi-head self-attention with on-the-fly RPB lookup and cyclic shift mask.
+pub type FnStrassenWindowAttn = unsafe extern "C" fn(
+    qkv: *const c_void,
+    rpb_table: *const f32,
+    out: *mut c_void,
+    b_win: c_int,
+    num_heads: c_int,
+    head_dim: c_int,
+    h_sp: c_int,
+    w_sp: c_int,
+    hp: c_int,
+    wp: c_int,
+    shift_h: c_int,
+    shift_w: c_int,
+    scale: f32,
+    stream: CuStream,
+) -> CuResult;
+
+/// Fused zero-pad + cyclic roll + window partition (and inverse unpartition + unshift + crop).
+pub type FnStrassenWindowPartitionShift = unsafe extern "C" fn(
+    src: *const c_void,
+    dst: *mut c_void,
+    batch: c_int,
+    h: c_int,
+    w: c_int,
+    hp: c_int,
+    wp: c_int,
+    c: c_int,
+    h_sp: c_int,
+    w_sp: c_int,
+    shift_h: c_int,
+    shift_w: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Unary elementwise op (`0=ReLU, 1=GELU_erf, 2=Sigmoid, 3=TwoSigmoid, 4=LeakyReLU(param)`).
+pub type FnStrassenUnary = unsafe extern "C" fn(
+    src: *const c_void,
+    dst: *mut c_void,
+    op: c_int,
+    param: f32,
+    count: i64,
+    stream: CuStream,
+) -> CuResult;
+
+/// Eval-mode BatchNorm2d on NCHW `[B, C, H, W]` with FP32 parameters.
+pub type FnStrassenBatchNormEvalNchw = unsafe extern "C" fn(
+    x: *const c_void,
+    weight: *const f32,
+    bias: *const f32,
+    running_mean: *const f32,
+    running_var: *const f32,
+    out: *mut c_void,
+    batch: c_int,
+    channels: c_int,
+    hw: i64,
+    eps: f32,
+    abs_var: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// PyTorch-exact bilinear interpolation on NCHW `[B, C, H_in, W_in] -> [B, C, out_h, out_w]`.
+pub type FnStrassenBilinearInterpolateNchw = unsafe extern "C" fn(
+    src: *const c_void,
+    dst: *mut c_void,
+    batch: c_int,
+    channels: c_int,
+    in_h: c_int,
+    in_w: c_int,
+    out_h: c_int,
+    out_w: c_int,
+    align_corners: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Broadcast spatial gate multiply: `out[b, c, hw] = x[b, c, hw] * gate[b, 0, hw]`.
+pub type FnStrassenMulSpatialGateNchw = unsafe extern "C" fn(
+    x: *const c_void,
+    gate: *const c_void,
+    out: *mut c_void,
+    batch: c_int,
+    channels: c_int,
+    hw: i64,
+    stream: CuStream,
+) -> CuResult;
+
+/// Global average pool `AdaptiveAvgPool2d((1, 1))` on NCHW `[B, C, HW] -> [B, C, 1, 1]`.
+pub type FnStrassenAdaptiveAvgPool2d1x1 = unsafe extern "C" fn(
+    x: *const c_void,
+    out: *mut c_void,
+    batch: c_int,
+    channels: c_int,
+    hw: i64,
+    stream: CuStream,
+) -> CuResult;
+
+/// Elementwise multiply: `out[i] = a[i] * b[i]`.
+pub type FnStrassenMul = unsafe extern "C" fn(
+    a: *const c_void,
+    b: *const c_void,
+    out: *mut c_void,
+    count: i64,
+    stream: CuStream,
+) -> CuResult;
+
+/// Strict-FP32 row-wise L2 normalization (`eps = 1e-12`).
+pub type FnStrassenL2NormalizeRowsF32 = unsafe extern "C" fn(
+    src: *const c_void,
+    dst: *mut c_void,
+    rows: i64,
+    cols: c_int,
+    eps: f32,
+    stream: CuStream,
+) -> CuResult;
+
+/// Strict-FP32 per-head temperature scaling + row softmax in-place.
+pub type FnStrassenScaleSoftmaxRowsF32 = unsafe extern "C" fn(
+    x: *mut c_void,
+    scales: *const f32,
+    batch: c_int,
+    num_heads: c_int,
+    rows_per_head: c_int,
+    cols: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Strict-FP32 DAT2 AIM dual-gate fusion (`attened_blc * gate_a + conv_nchw * gate_c -> out_blc`).
+pub type FnStrassenAimGateFuseF32 = unsafe extern "C" fn(
+    attened_blc: *const c_void,
+    conv_nchw: *const c_void,
+    c_map: *const c_void,
+    s_map: *const c_void,
+    out_blc: *mut c_void,
+    batch: c_int,
+    channels: c_int,
+    hw: i64,
+    swapped: c_int,
+    stream: CuStream,
+) -> CuResult;
+
 /// Resolved function-pointer table for BF16 Conv2d / GroupNorm / GEGLU / Upsample / VAE
 /// kernels compiled from `crates/strassen/csrc/strassen_conv_vae.cu` (plus shared `strassen_add_bias_bf16`
 /// exported once from `strassen_elementwise.cu`).
@@ -1273,6 +1516,36 @@ pub(crate) struct StrassenConvVaeBundle {
     pub(crate) cfg_blend_bf16: FnStrassenCfgBlendBf16,
     pub(crate) flash_sdpa_hd512_bf16: FnStrassenFlashSdpaHd512Bf16,
     pub(crate) flux2_unpatchify_bn_bf16: FnStrassenFlux2UnpatchifyBnBf16,
+    // Optional vision & strict-FP32 ops (BiRefNet BF16 + DAT2 FP32); graceful degradation on older sidecars.
+    pub(crate) add_bias_f32: Option<FnStrassenAddBiasF32>,
+    pub(crate) layer_norm_affine_f32: Option<FnStrassenLayerNormAffineF32>,
+    pub(crate) im2col_nchw_strip_f32: Option<FnStrassenIm2ColNchwStripF32>,
+    pub(crate) bias_nhwc_to_nchw_strip_f32: Option<FnStrassenBiasNhwcToNchwStripF32>,
+    pub(crate) depthwise_conv2d_bf16: Option<FnStrassenDepthwiseConv2d>,
+    pub(crate) depthwise_conv2d_f32: Option<FnStrassenDepthwiseConv2d>,
+    pub(crate) deform_im2col_bf16: Option<FnStrassenDeformIm2Col>,
+    pub(crate) deform_im2col_f32: Option<FnStrassenDeformIm2Col>,
+    pub(crate) window_attn_bf16: Option<FnStrassenWindowAttn>,
+    pub(crate) window_attn_f32: Option<FnStrassenWindowAttn>,
+    pub(crate) window_partition_shift_bf16: Option<FnStrassenWindowPartitionShift>,
+    pub(crate) window_partition_shift_f32: Option<FnStrassenWindowPartitionShift>,
+    pub(crate) window_unpartition_unshift_bf16: Option<FnStrassenWindowPartitionShift>,
+    pub(crate) window_unpartition_unshift_f32: Option<FnStrassenWindowPartitionShift>,
+    pub(crate) unary_bf16: Option<FnStrassenUnary>,
+    pub(crate) unary_f32: Option<FnStrassenUnary>,
+    pub(crate) batch_norm_eval_nchw_bf16: Option<FnStrassenBatchNormEvalNchw>,
+    pub(crate) batch_norm_eval_nchw_f32: Option<FnStrassenBatchNormEvalNchw>,
+    pub(crate) bilinear_interpolate_nchw_bf16: Option<FnStrassenBilinearInterpolateNchw>,
+    pub(crate) bilinear_interpolate_nchw_f32: Option<FnStrassenBilinearInterpolateNchw>,
+    pub(crate) mul_spatial_gate_nchw_bf16: Option<FnStrassenMulSpatialGateNchw>,
+    pub(crate) mul_spatial_gate_nchw_f32: Option<FnStrassenMulSpatialGateNchw>,
+    pub(crate) adaptive_avg_pool2d_1x1_bf16: Option<FnStrassenAdaptiveAvgPool2d1x1>,
+    pub(crate) adaptive_avg_pool2d_1x1_f32: Option<FnStrassenAdaptiveAvgPool2d1x1>,
+    pub(crate) mul_bf16: Option<FnStrassenMul>,
+    pub(crate) mul_f32: Option<FnStrassenMul>,
+    pub(crate) l2_normalize_rows_f32: Option<FnStrassenL2NormalizeRowsF32>,
+    pub(crate) scale_softmax_rows_f32: Option<FnStrassenScaleSoftmaxRowsF32>,
+    pub(crate) aim_gate_fuse_f32: Option<FnStrassenAimGateFuseF32>,
 }
 
 #[cfg(feature = "cuda")]
@@ -1330,6 +1603,134 @@ impl StrassenConvVaeBundle {
                 flux2_unpatchify_bn_bf16: *lib
                     .get::<FnStrassenFlux2UnpatchifyBnBf16>(b"strassen_flux2_unpatchify_bn_bf16\0")
                     .ok()?,
+                add_bias_f32: lib
+                    .get::<FnStrassenAddBiasF32>(b"strassen_add_bias_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                layer_norm_affine_f32: lib
+                    .get::<FnStrassenLayerNormAffineF32>(b"strassen_layer_norm_affine_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                im2col_nchw_strip_f32: lib
+                    .get::<FnStrassenIm2ColNchwStripF32>(b"strassen_im2col_nchw_strip_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                bias_nhwc_to_nchw_strip_f32: lib
+                    .get::<FnStrassenBiasNhwcToNchwStripF32>(b"strassen_bias_nhwc_to_nchw_strip_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                depthwise_conv2d_bf16: lib
+                    .get::<FnStrassenDepthwiseConv2d>(b"strassen_depthwise_conv2d_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                depthwise_conv2d_f32: lib
+                    .get::<FnStrassenDepthwiseConv2d>(b"strassen_depthwise_conv2d_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                deform_im2col_bf16: lib
+                    .get::<FnStrassenDeformIm2Col>(b"strassen_deform_im2col_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                deform_im2col_f32: lib
+                    .get::<FnStrassenDeformIm2Col>(b"strassen_deform_im2col_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                window_attn_bf16: lib
+                    .get::<FnStrassenWindowAttn>(b"strassen_window_attn_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                window_attn_f32: lib
+                    .get::<FnStrassenWindowAttn>(b"strassen_window_attn_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                window_partition_shift_bf16: lib
+                    .get::<FnStrassenWindowPartitionShift>(b"strassen_window_partition_shift_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                window_partition_shift_f32: lib
+                    .get::<FnStrassenWindowPartitionShift>(b"strassen_window_partition_shift_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                window_unpartition_unshift_bf16: lib
+                    .get::<FnStrassenWindowPartitionShift>(
+                        b"strassen_window_unpartition_unshift_bf16\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                window_unpartition_unshift_f32: lib
+                    .get::<FnStrassenWindowPartitionShift>(
+                        b"strassen_window_unpartition_unshift_f32\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                unary_bf16: lib
+                    .get::<FnStrassenUnary>(b"strassen_unary_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                unary_f32: lib
+                    .get::<FnStrassenUnary>(b"strassen_unary_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                batch_norm_eval_nchw_bf16: lib
+                    .get::<FnStrassenBatchNormEvalNchw>(b"strassen_batch_norm_eval_nchw_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                batch_norm_eval_nchw_f32: lib
+                    .get::<FnStrassenBatchNormEvalNchw>(b"strassen_batch_norm_eval_nchw_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                bilinear_interpolate_nchw_bf16: lib
+                    .get::<FnStrassenBilinearInterpolateNchw>(
+                        b"strassen_bilinear_interpolate_nchw_bf16\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                bilinear_interpolate_nchw_f32: lib
+                    .get::<FnStrassenBilinearInterpolateNchw>(
+                        b"strassen_bilinear_interpolate_nchw_f32\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                mul_spatial_gate_nchw_bf16: lib
+                    .get::<FnStrassenMulSpatialGateNchw>(b"strassen_mul_spatial_gate_nchw_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                mul_spatial_gate_nchw_f32: lib
+                    .get::<FnStrassenMulSpatialGateNchw>(b"strassen_mul_spatial_gate_nchw_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                adaptive_avg_pool2d_1x1_bf16: lib
+                    .get::<FnStrassenAdaptiveAvgPool2d1x1>(
+                        b"strassen_adaptive_avg_pool2d_1x1_bf16\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                adaptive_avg_pool2d_1x1_f32: lib
+                    .get::<FnStrassenAdaptiveAvgPool2d1x1>(
+                        b"strassen_adaptive_avg_pool2d_1x1_f32\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                mul_bf16: lib
+                    .get::<FnStrassenMul>(b"strassen_mul_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                mul_f32: lib
+                    .get::<FnStrassenMul>(b"strassen_mul_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                l2_normalize_rows_f32: lib
+                    .get::<FnStrassenL2NormalizeRowsF32>(b"strassen_l2_normalize_rows_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                scale_softmax_rows_f32: lib
+                    .get::<FnStrassenScaleSoftmaxRowsF32>(b"strassen_scale_softmax_rows_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                aim_gate_fuse_f32: lib
+                    .get::<FnStrassenAimGateFuseF32>(b"strassen_aim_gate_fuse_f32\0")
+                    .ok()
+                    .map(|s| *s),
             })
         }
     }
@@ -2220,6 +2621,24 @@ mod tests {
             size_of::<FnStrassenKaiserSincResample1dF32>(),
             size_of::<usize>()
         );
+        // Shared vision & strict-FP32 CUDA ops (BiRefNet + DAT2)
+        assert_eq!(size_of::<FnStrassenAddBiasF32>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenLayerNormAffineF32>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenIm2ColNchwStripF32>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenBiasNhwcToNchwStripF32>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenDepthwiseConv2d>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenDeformIm2Col>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenWindowAttn>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenWindowPartitionShift>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenUnary>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenBatchNormEvalNchw>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenBilinearInterpolateNchw>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenMulSpatialGateNchw>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenAdaptiveAvgPool2d1x1>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenMul>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenL2NormalizeRowsF32>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenScaleSoftmaxRowsF32>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenAimGateFuseF32>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenClampBf16Inplace>(), size_of::<usize>());
         assert_eq!(
             size_of::<FnStrassenZeroCenterRmsNormBf16>(),
@@ -2455,6 +2874,44 @@ mod tests {
             assert!(
                 cudnn_src.contains(required),
                 "strassen_cudnn.cu missing cross-platform cuDNN token `{required}`"
+            );
+        }
+
+        let conv_vae_src = include_str!("../../csrc/strassen_conv_vae.cu");
+        for sym in [
+            "STRASSEN_EXPORT int strassen_add_bias_f32(",
+            "STRASSEN_EXPORT int strassen_layer_norm_affine_f32(",
+            "STRASSEN_EXPORT int strassen_im2col_nchw_strip_f32(",
+            "STRASSEN_EXPORT int strassen_bias_nhwc_to_nchw_strip_f32(",
+            "STRASSEN_EXPORT int strassen_depthwise_conv2d_bf16(",
+            "STRASSEN_EXPORT int strassen_depthwise_conv2d_f32(",
+            "STRASSEN_EXPORT int strassen_deform_im2col_bf16(",
+            "STRASSEN_EXPORT int strassen_deform_im2col_f32(",
+            "STRASSEN_EXPORT int strassen_window_attn_bf16(",
+            "STRASSEN_EXPORT int strassen_window_attn_f32(",
+            "STRASSEN_EXPORT int strassen_window_partition_shift_bf16(",
+            "STRASSEN_EXPORT int strassen_window_partition_shift_f32(",
+            "STRASSEN_EXPORT int strassen_window_unpartition_unshift_bf16(",
+            "STRASSEN_EXPORT int strassen_window_unpartition_unshift_f32(",
+            "STRASSEN_EXPORT int strassen_unary_bf16(",
+            "STRASSEN_EXPORT int strassen_unary_f32(",
+            "STRASSEN_EXPORT int strassen_batch_norm_eval_nchw_bf16(",
+            "STRASSEN_EXPORT int strassen_batch_norm_eval_nchw_f32(",
+            "STRASSEN_EXPORT int strassen_bilinear_interpolate_nchw_bf16(",
+            "STRASSEN_EXPORT int strassen_bilinear_interpolate_nchw_f32(",
+            "STRASSEN_EXPORT int strassen_mul_spatial_gate_nchw_bf16(",
+            "STRASSEN_EXPORT int strassen_mul_spatial_gate_nchw_f32(",
+            "STRASSEN_EXPORT int strassen_adaptive_avg_pool2d_1x1_bf16(",
+            "STRASSEN_EXPORT int strassen_adaptive_avg_pool2d_1x1_f32(",
+            "STRASSEN_EXPORT int strassen_mul_bf16(",
+            "STRASSEN_EXPORT int strassen_mul_f32(",
+            "STRASSEN_EXPORT int strassen_l2_normalize_rows_f32(",
+            "STRASSEN_EXPORT int strassen_scale_softmax_rows_f32(",
+            "STRASSEN_EXPORT int strassen_aim_gate_fuse_f32(",
+        ] {
+            assert!(
+                conv_vae_src.contains(sym),
+                "strassen_conv_vae.cu missing expected vision/FP32 export `{sym}`"
             );
         }
     }

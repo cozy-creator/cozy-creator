@@ -15,7 +15,7 @@ use crate::config::{BiRefNetConfig, DecoderAttention};
 use crate::deform_conv::AsppDeformable;
 use crate::swin::{
     BATCH_NORM_EPS, BatchNorm2d, add_tensors_f32, apply_relu, apply_sigmoid,
-    bilinear_interpolate_nchw, load_conv2d_bf16, mul_spatial_gate_f32, upload_with_dtype,
+    bilinear_interpolate_nchw, load_conv2d_bf16, mul_spatial_gate_f32,
 };
 
 /// Space-to-depth grid patch split matching `einops.rearrange`:
@@ -47,36 +47,15 @@ pub(crate) fn image2patches_split(
         .checked_mul(grid_h)
         .and_then(|v| v.checked_mul(grid_w))
         .ok_or_else(|| Error::Config("image2patches_split channel overflow".into()))?;
-    let src = ctx.to_host_f32(image)?;
-    let out_len = b
-        .checked_mul(c_out)
-        .and_then(|v| v.checked_mul(ref_h))
-        .and_then(|v| v.checked_mul(ref_w))
-        .ok_or_else(|| Error::Config("image2patches_split output length overflow".into()))?;
-    let mut out = vec![0.0f32; out_len];
-
-    let in_hw = h * w;
-    let out_hw = ref_h * ref_w;
-
-    for bi in 0..b {
-        for ci in 0..c {
-            let src_plane = &src[(bi * c + ci) * in_hw..(bi * c + ci + 1) * in_hw];
-            for gh in 0..grid_h {
-                for gw in 0..grid_w {
-                    let oc = (ci * grid_h + gh) * grid_w + gw;
-                    let dst_plane =
-                        &mut out[(bi * c_out + oc) * out_hw..(bi * c_out + oc + 1) * out_hw];
-                    for dy in 0..ref_h {
-                        let sy = gh * ref_h + dy;
-                        let s_row = &src_plane[sy * w + gw * ref_w..sy * w + (gw + 1) * ref_w];
-                        dst_plane[dy * ref_w..(dy + 1) * ref_w].copy_from_slice(s_row);
-                    }
-                }
-            }
-        }
-    }
-
-    upload_with_dtype(ctx, &out, [b, c_out, ref_h, ref_w], image.dtype())
+    // GPU/CPU-native 6D view + permute + copy_strided:
+    // [B, C, grid_h, ref_h, grid_w, ref_w] -> [B, C, grid_h, grid_w, ref_h, ref_w]
+    ctx.scoped_out([b, c_out, ref_h, ref_w], image.dtype(), |s, dst| {
+        let x_c = nn::contiguous(s, image)?;
+        let reshaped = x_c.view([b, c, grid_h, ref_h, grid_w, ref_w])?;
+        let permuted = reshaped.permute(&[0, 1, 2, 4, 3, 5])?;
+        let mut dst_6d = dst.view([b, c, grid_h, grid_w, ref_h, ref_w])?;
+        nn::copy_into(s, &permuted, &mut dst_6d)
+    })
 }
 
 /// `SimpleConvs` input-image injector (`conv1(3×3) -> conv_out(3×3)`, no activation).
@@ -111,8 +90,13 @@ impl SimpleConvs {
     }
 
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let h = self.conv1.forward(ctx, x)?;
-        self.conv_out.forward(ctx, &h)
+        let [b, _, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
+        let out_ch = self.conv_out.config.out_channels;
+        ctx.scoped_out([b, out_ch, h, w], x.dtype(), |s, dst| {
+            let h1 = self.conv1.forward(s, x)?;
+            let out = self.conv_out.forward(s, &h1)?;
+            nn::copy_into(s, &out, dst)
+        })
     }
 }
 
@@ -211,19 +195,23 @@ impl BasicDecBlk {
     }
 
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let mut h = self.conv_in.forward(ctx, x)?;
-        if let Some(ref bn_in) = self.bn_in {
-            h = bn_in.forward(ctx, &h)?;
-        }
-        h = apply_relu(ctx, &h)?;
-        if let Some(ref att) = self.dec_att {
-            h = att.forward(ctx, &h)?;
-        }
-        h = self.conv_out.forward(ctx, &h)?;
-        if let Some(ref bn_out) = self.bn_out {
-            h = bn_out.forward(ctx, &h)?;
-        }
-        Ok(h)
+        let [b, _, h_in, w_in] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
+        let out_ch = self.conv_out.config.out_channels;
+        ctx.scoped_out([b, out_ch, h_in, w_in], x.dtype(), |s, dst| {
+            let mut h = self.conv_in.forward(s, x)?;
+            if let Some(ref bn_in) = self.bn_in {
+                h = bn_in.forward(s, &h)?;
+            }
+            h = apply_relu(s, &h)?;
+            if let Some(ref att) = self.dec_att {
+                h = att.forward(s, &h)?;
+            }
+            h = self.conv_out.forward(s, &h)?;
+            if let Some(ref bn_out) = self.bn_out {
+                h = bn_out.forward(s, &h)?;
+            }
+            nn::copy_into(s, &h, dst)
+        })
     }
 }
 
@@ -278,14 +266,17 @@ impl GdtGate {
 
     /// Compute `p * sigmoid(attn_conv(ReLU(bn(conv(p)))))`.
     pub fn forward(&self, ctx: &StepCtx, p: &Tensor) -> Result<Tensor> {
-        let mut g = self.conv.forward(ctx, p)?;
-        if let Some(ref bn) = self.bn {
-            g = bn.forward(ctx, &g)?;
-        }
-        g = apply_relu(ctx, &g)?;
-        let attn = self.attn_conv.forward(ctx, &g)?;
-        let gate = apply_sigmoid(ctx, &attn)?;
-        mul_spatial_gate_f32(ctx, p, &gate)
+        ctx.scoped_out(p.dim_vec(), p.dtype(), |s, dst| {
+            let mut g = self.conv.forward(s, p)?;
+            if let Some(ref bn) = self.bn {
+                g = bn.forward(s, &g)?;
+            }
+            g = apply_relu(s, &g)?;
+            let attn = self.attn_conv.forward(s, &g)?;
+            let gate = apply_sigmoid(s, &attn)?;
+            let out = mul_spatial_gate_f32(s, p, &gate)?;
+            nn::copy_into(s, &out, dst)
+        })
     }
 }
 
@@ -406,16 +397,22 @@ impl BiRefNetDecoder {
         let Some(ref ipts) = self.ipt_blocks else {
             return Ok(feat);
         };
+        let b = feat.dim(0)?;
+        let feat_c = feat.dim(1)?;
         let target_h = feat.dim(2)?;
         let target_w = feat.dim(3)?;
-        let patches = if self.dec_ipt_split {
-            image2patches_split(ctx, x_img, target_h, target_w)?
-        } else {
-            x_img.clone()
-        };
-        let patches = bilinear_interpolate_nchw(ctx, &patches, target_h, target_w, true)?;
-        let injected = ipts[ipt_idx].forward(ctx, &patches)?;
-        nn::cat(ctx, &[&feat, &injected], 1)
+        let inj_c = ipts[ipt_idx].conv_out.config.out_channels;
+        ctx.scoped_out([b, feat_c + inj_c, target_h, target_w], feat.dtype(), |s, dst| {
+            let patches = if self.dec_ipt_split {
+                image2patches_split(s, x_img, target_h, target_w)?
+            } else {
+                x_img.clone()
+            };
+            let patches = bilinear_interpolate_nchw(s, &patches, target_h, target_w, true)?;
+            let injected = ipts[ipt_idx].forward(s, &patches)?;
+            let cat = nn::cat(s, &[&feat, &injected], 1)?;
+            nn::copy_into(s, &cat, dst)
+        })
     }
 
     /// Execute the 4-stage decoder pyramid and return raw alpha logits `[B, 1, H, W]`.
@@ -428,37 +425,52 @@ impl BiRefNetDecoder {
         x3: &Tensor,
         x4: Tensor,
     ) -> Result<Tensor> {
-        let x4 = self.inject_input(ctx, x_img, x4, 0)?;
-        let mut p4 = self.decoder_block4.forward(ctx, &x4)?;
-        if let Some(ref gdt) = self.gdt_gates {
-            p4 = gdt[0].forward(ctx, &p4)?;
-        }
-        let up4 = bilinear_interpolate_nchw(ctx, &p4, x3.dim(2)?, x3.dim(3)?, true)?;
-        let lat4 = self.lateral_block4.forward(ctx, x3)?;
-        let p3_in = add_tensors_f32(ctx, &up4, &lat4)?;
+        let b = x_img.dim(0)?;
+        let img_h = x_img.dim(2)?;
+        let img_w = x_img.dim(3)?;
+        ctx.scoped_out([b, 1, img_h, img_w], x4.dtype(), |s, dst| {
+            let p3_in = s.scoped_out(x3.dim_vec(), x4.dtype(), |s2, dst3| {
+                let x4_in = self.inject_input(s2, x_img, x4, 0)?;
+                let mut p4 = self.decoder_block4.forward(s2, &x4_in)?;
+                if let Some(ref gdt) = self.gdt_gates {
+                    p4 = gdt[0].forward(s2, &p4)?;
+                }
+                let up4 = bilinear_interpolate_nchw(s2, &p4, x3.dim(2)?, x3.dim(3)?, true)?;
+                let lat4 = self.lateral_block4.forward(s2, x3)?;
+                let sum = add_tensors_f32(s2, &up4, &lat4)?;
+                nn::copy_into(s2, &sum, dst3)
+            })?;
 
-        let p3_in = self.inject_input(ctx, x_img, p3_in, 1)?;
-        let mut p3 = self.decoder_block3.forward(ctx, &p3_in)?;
-        if let Some(ref gdt) = self.gdt_gates {
-            p3 = gdt[1].forward(ctx, &p3)?;
-        }
-        let up3 = bilinear_interpolate_nchw(ctx, &p3, x2.dim(2)?, x2.dim(3)?, true)?;
-        let lat3 = self.lateral_block3.forward(ctx, x2)?;
-        let p2_in = add_tensors_f32(ctx, &up3, &lat3)?;
+            let p2_in = s.scoped_out(x2.dim_vec(), p3_in.dtype(), |s2, dst2| {
+                let p3_in = self.inject_input(s2, x_img, p3_in, 1)?;
+                let mut p3 = self.decoder_block3.forward(s2, &p3_in)?;
+                if let Some(ref gdt) = self.gdt_gates {
+                    p3 = gdt[1].forward(s2, &p3)?;
+                }
+                let up3 = bilinear_interpolate_nchw(s2, &p3, x2.dim(2)?, x2.dim(3)?, true)?;
+                let lat3 = self.lateral_block3.forward(s2, x2)?;
+                let sum = add_tensors_f32(s2, &up3, &lat3)?;
+                nn::copy_into(s2, &sum, dst2)
+            })?;
 
-        let p2_in = self.inject_input(ctx, x_img, p2_in, 2)?;
-        let mut p2 = self.decoder_block2.forward(ctx, &p2_in)?;
-        if let Some(ref gdt) = self.gdt_gates {
-            p2 = gdt[2].forward(ctx, &p2)?;
-        }
-        let up2 = bilinear_interpolate_nchw(ctx, &p2, x1.dim(2)?, x1.dim(3)?, true)?;
-        let lat2 = self.lateral_block2.forward(ctx, x1)?;
-        let p1_in = add_tensors_f32(ctx, &up2, &lat2)?;
+            let p1_in = s.scoped_out(x1.dim_vec(), p2_in.dtype(), |s2, dst1| {
+                let p2_in = self.inject_input(s2, x_img, p2_in, 2)?;
+                let mut p2 = self.decoder_block2.forward(s2, &p2_in)?;
+                if let Some(ref gdt) = self.gdt_gates {
+                    p2 = gdt[2].forward(s2, &p2)?;
+                }
+                let up2 = bilinear_interpolate_nchw(s2, &p2, x1.dim(2)?, x1.dim(3)?, true)?;
+                let lat2 = self.lateral_block2.forward(s2, x1)?;
+                let sum = add_tensors_f32(s2, &up2, &lat2)?;
+                nn::copy_into(s2, &sum, dst1)
+            })?;
 
-        let p1_in = self.inject_input(ctx, x_img, p1_in, 3)?;
-        let p1 = self.decoder_block1.forward(ctx, &p1_in)?;
-        let p1_up = bilinear_interpolate_nchw(ctx, &p1, x_img.dim(2)?, x_img.dim(3)?, true)?;
-        let p1_final = self.inject_input(ctx, x_img, p1_up, 4)?;
-        self.conv_out1.forward(ctx, &p1_final)
+            let p1_in = self.inject_input(s, x_img, p1_in, 3)?;
+            let p1 = self.decoder_block1.forward(s, &p1_in)?;
+            let p1_up = bilinear_interpolate_nchw(s, &p1, img_h, img_w, true)?;
+            let p1_final = self.inject_input(s, x_img, p1_up, 4)?;
+            let logits = self.conv_out1.forward(s, &p1_final)?;
+            nn::copy_into(s, &logits, dst)
+        })
     }
 }

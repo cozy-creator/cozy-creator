@@ -1035,6 +1035,60 @@ pub mod gpu {
         Ok(())
     }
 
+    /// Execute strict IEEE-754 FP32 linear projection `y[m, n] = x[m, k] @ w[n, k]^T (+ bias[n])`
+    /// using `cuBLASLt` `CUBLAS_COMPUTE_32F` (never TF32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_f32(
+        cublas: &CublasLt,
+        conv_ops: Option<&crate::cuda_ffi::StrassenConvVaeOps>,
+        x: &TensorView,
+        w: &TensorView,
+        bias: Option<&TensorView>,
+        out: &TensorView,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if x.dtype() != DType::F32 || w.dtype() != DType::F32 || out.dtype() != DType::F32 {
+            return Err(Error::Config(format!(
+                "linear_f32 requires F32 tensors (got x={}, w={}, out={})",
+                x.dtype(),
+                w.dtype(),
+                out.dtype()
+            )));
+        }
+        if x.dims().len() != 2 || w.dims().len() != 2 || out.dims().len() != 2 {
+            return Err(Error::Config(format!(
+                "linear_f32 expects 2D tensors (got x={:?}, w={:?}, out={:?})",
+                x.dims(),
+                w.dims(),
+                out.dims()
+            )));
+        }
+        let (m, k) = (x.dims()[0], x.dims()[1]);
+        let (n, wk) = (w.dims()[0], w.dims()[1]);
+        if wk != k || out.dims() != [m, n] {
+            return Err(Error::Config(format!(
+                "linear_f32 shape mismatch: x=[{m},{k}], w=[{n},{wk}], out={:?}",
+                out.dims()
+            )));
+        }
+        cublas.linear_f32(x.ptr(), w.ptr(), out.ptr(), m, n, k, workspace, stream)?;
+        if let Some(b) = bias {
+            if b.dtype() != DType::F32 || b.numel() != n {
+                return Err(Error::Config(format!(
+                    "linear_f32 bias mismatch: expected {n} F32 elements, got {:?} ({})",
+                    b.dims(),
+                    b.dtype()
+                )));
+            }
+            let c_ops = conv_ops.ok_or_else(|| {
+                Error::Kernel("CUDA linear_f32 bias requires strassen_conv_vae bundle".into())
+            })?;
+            c_ops.add_bias_f32(out.ptr(), b.ptr(), m, n, stream)?;
+        }
+        Ok(())
+    }
+
     /// Execute SM-aware BF16 SDPA on contiguous `[batch, seq, heads, head_dim]` tensors.
     #[allow(clippy::too_many_arguments)]
     pub fn sdpa_bf16(

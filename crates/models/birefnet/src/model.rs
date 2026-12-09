@@ -200,19 +200,39 @@ impl BiRefNet {
 
     /// Run full BiRefNet forward pass returning raw mask logits `[B, 1, H, W]` (`DType::Bf16`).
     pub fn forward_logits(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+        if x.ndim() != 4 {
+            return Err(Error::Config(format!(
+                "BiRefNet expects 4D NCHW input, got {:?}",
+                x.shape()
+            )));
+        }
+        let [b, _, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
         self.inner.with_pinned(ctx, |m| {
-            let x_bf16 = nn::to_dtype(ctx, x, DType::Bf16)?;
-            let [x1, x2, x3, x4] = self.forward_enc_inner(m, ctx, &x_bf16)?;
-            let x4 = m.squeeze_module.forward(ctx, x4)?;
-            m.decoder.forward(ctx, &x_bf16, &x1, &x2, &x3, x4)
+            ctx.scoped_out([b, 1, h, w], DType::Bf16, |s, dst| {
+                let x_bf16 = nn::to_dtype(s, x, DType::Bf16)?;
+                let [x1, x2, x3, x4] = self.forward_enc_inner(m, s, &x_bf16)?;
+                let x4 = m.squeeze_module.forward(s, x4)?;
+                let logits = m.decoder.forward(s, &x_bf16, &x1, &x2, &x3, x4)?;
+                nn::copy_into(s, &logits, dst)
+            })
         })
     }
 
     /// Run full BiRefNet forward pass returning `sigmoid(logits)` alpha probabilities `[B, 1, H, W]`
     /// in `[0, 1]` (`DType::F32`, matching `packages/birefnet/birefnet/model.py`).
     pub fn forward_alpha(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let logits = self.forward_logits(ctx, x)?;
-        apply_sigmoid_f32(ctx, &logits)
+        if x.ndim() != 4 {
+            return Err(Error::Config(format!(
+                "BiRefNet expects 4D NCHW input, got {:?}",
+                x.shape()
+            )));
+        }
+        let [b, _, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
+        ctx.scoped_out([b, 1, h, w], DType::F32, |s, dst| {
+            let logits = self.forward_logits(s, x)?;
+            let alpha = apply_sigmoid_f32(s, &logits)?;
+            nn::copy_into(s, &alpha, dst)
+        })
     }
 
     /// Predict an [`AlphaMatte`] resized back to `image`'s original `(width, height)`.
@@ -466,8 +486,10 @@ pub fn remove_background(
     image: &RgbImage,
 ) -> Result<BackgroundRemovalOutput> {
     remove_background_with_fn(image, &model.config, |nchw, s| {
-        let input = ctx.from_host_f32_as_bf16(nchw, [1, 3, s, s])?;
-        let alpha_t = model.forward_alpha(ctx, &input)?;
-        ctx.to_host_f32(&alpha_t)
+        ctx.scope(|sc| {
+            let input = sc.from_host_f32_as_bf16(nchw, [1, 3, s, s])?;
+            let alpha_t = model.forward_alpha(sc, &input)?;
+            sc.to_host_f32(&alpha_t)
+        })
     })
 }

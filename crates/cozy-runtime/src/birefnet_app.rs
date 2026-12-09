@@ -10,7 +10,8 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+#[cfg(any(feature = "cuda", test))]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -18,7 +19,9 @@ use std::time::Instant;
 use birefnet::{BiRefNet, RgbImage, composite_on_rgb};
 use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
 use serde_json::{Value, json};
+use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
+use strassen::models::ModelFamily;
 use strassen::Result;
 use tensorfs::sha256::hex_digest;
 
@@ -28,13 +31,12 @@ use crate::media_io::{
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
 };
+use crate::warm_cache::WarmRunnerKey;
 
 #[cfg(feature = "cuda")]
+use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
+#[cfg(feature = "cuda")]
 use birefnet::BiRefNetConfig;
-#[cfg(feature = "cuda")]
-use std::path::Path;
-#[cfg(feature = "cuda")]
-use strassen::adapter::QuantPolicy;
 #[cfg(feature = "cuda")]
 use strassen::engine::{Engine, EngineConfig};
 #[cfg(feature = "cuda")]
@@ -251,7 +253,40 @@ pub fn execute_birefnet_with_model<W: Write>(
     })
 }
 
-/// Live CUDA GPU execution for `ModelFamily::BiRefNet`.
+/// Build the exact [`WarmRunnerKey`] for `ModelFamily::BiRefNet`.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn build_birefnet_warm_key(
+    device: i32,
+    vram_budget_bytes: u64,
+    primary_sha256: &str,
+    component_name: &str,
+    key_prefix: &str,
+    sidecar_path: &Path,
+    quant_policy: QuantPolicy,
+) -> WarmRunnerKey {
+    WarmRunnerKey::new(
+        ModelFamily::BiRefNet,
+        device,
+        vram_budget_bytes,
+        primary_sha256,
+        "",
+        quant_policy,
+    )
+    .with_companion("component", component_name)
+    .with_flag("key_prefix", key_prefix)
+    .with_flag("sidecar", sidecar_path.display().to_string())
+}
+
+/// Cached resident BiRefNet GPU runner held in `LoadedConstruction.warm_runner` across warm invokes
+/// (`Engine` + resident `BiRefNet` weights + reusable `StepCtx`).
+#[cfg(feature = "cuda")]
+pub(crate) struct WarmBiRefNetRunner {
+    _engine: Arc<Engine>,
+    model: BiRefNet,
+    ctx: StepCtx,
+}
+
+/// Live CUDA GPU execution for `ModelFamily::BiRefNet` with unified [`ConstructionWarmCache`].
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_birefnet_real_gpu_pipeline<W: Write>(
@@ -261,33 +296,62 @@ pub(crate) fn run_birefnet_real_gpu_pipeline<W: Write>(
     component_name: &str,
     key_prefix: &str,
     config: &BiRefNetConfig,
+    warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
     sidecar_path: &Path,
     cancel_flag: &AtomicBool,
     writer: &mut W,
 ) -> Result<BiRefNetOutput> {
-    let engine = Engine::cuda(
-        EngineConfig::new()
-            .with_device(device)
-            .with_sidecar_path(sidecar_path)
-            .with_vmm_streaming(false)
-            .with_vram_budget_bytes(vram_budget_bytes),
-    )?;
-    let base_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        checkpoint,
+    let quant_policy = QuantPolicy::force_bf16();
+    let warm_key = build_birefnet_warm_key(
+        device,
+        vram_budget_bytes,
+        &checkpoint.id().sha256,
         component_name,
-        QuantPolicy::force_bf16(),
-    )?;
-    let loader = if key_prefix.is_empty() {
-        base_loader
-    } else {
-        base_loader.pp(key_prefix.trim_end_matches('.'))
+        key_prefix,
+        sidecar_path,
+        quant_policy.clone(),
+    );
+    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
+    if let Some(ev_dev) = evicted_device {
+        let _ = strassen::alloc::make_driver_room(ev_dev);
+    }
+    let warm = match cached {
+        Some(WarmRunner::BiRefNet(runner)) => *runner,
+        _ => {
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(device)
+                    .with_sidecar_path(sidecar_path)
+                    .with_vmm_streaming(false)
+                    .with_vram_budget_bytes(vram_budget_bytes),
+            )?;
+            let base_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                checkpoint,
+                component_name,
+                quant_policy,
+            )?;
+            let loader = if key_prefix.is_empty() {
+                base_loader
+            } else {
+                base_loader.pp(key_prefix.trim_end_matches('.'))
+            };
+            let model = BiRefNet::from_loader(&loader, config.clone())?;
+            let ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
+            WarmBiRefNetRunner {
+                _engine: engine,
+                model,
+                ctx,
+            }
+        }
     };
-    let model = BiRefNet::from_loader(&loader, config.clone())?;
-    let ctx = StepCtx::with_engine(engine, 64 * 1024 * 1024)?;
-    execute_birefnet_with_model(request_id, req, &model, &ctx, cancel_flag, writer)
+    let res = execute_birefnet_with_model(request_id, req, &warm.model, &warm.ctx, cancel_flag, writer);
+    if res.is_ok() {
+        warm_cache.insert(warm_key, WarmRunner::BiRefNet(Box::new(warm)));
+    }
+    res
 }
 
 /// Explicit opt-in CPU smoke/contract execution for `ServerConfig.cpu_smoke_mode` (never used in
