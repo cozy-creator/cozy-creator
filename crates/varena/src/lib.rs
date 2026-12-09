@@ -378,6 +378,11 @@ pub(crate) struct Packs {
 impl Packs {
     /// Room for `bytes` in `set`'s open pack, else a new one: (pack, offset).
     fn place(&mut self, driver: &cuda::Driver, set: &str, bytes: usize, granularity: usize) -> Result<(u64, usize)> {
+        if granularity == 0 || !PACK_SPAN.is_multiple_of(granularity) {
+            return Err(Error::Unsupported(format!(
+                "allocation granularity {granularity} does not divide pack span {PACK_SPAN}"
+            )));
+        }
         self.granularity = granularity;
         if let Some(&id) = self.open.get(set) {
             let pack = self.packs.get_mut(&id).expect("open pack");
@@ -415,8 +420,34 @@ impl Packs {
     }
 
     /// Back the region: create and map its absent pages, then count it on each. On a failure the
-    /// pages this call created go again, so nothing is left unowned.
+    /// pages this call created go again, so nothing is left unowned; any rollback driver error is
+    /// propagated so the caller poisons the device rather than masking the fault as OOM.
     fn back(&mut self, gpu: &Device, at: (u64, usize), bytes: usize) -> AllocationResult<()> {
+        let driver = gpu.driver();
+        self.back_with(
+            at,
+            bytes,
+            &gpu.pages,
+            &gpu.released,
+            |granularity| gpu.create(granularity),
+            |addr, granularity, handle| driver.map(addr, granularity, handle),
+            |addr, granularity| driver.unmap(addr, granularity),
+            |handle| driver.release(handle),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn back_with(
+        &mut self,
+        at: (u64, usize),
+        bytes: usize,
+        pages_counter: &AtomicUsize,
+        released_counter: &AtomicU64,
+        mut create: impl FnMut(usize) -> AllocationResult<u64>,
+        mut map: impl FnMut(u64, usize, u64) -> Result<()>,
+        mut unmap: impl FnMut(u64, usize) -> Result<()>,
+        mut release: impl FnMut(u64) -> Result<()>,
+    ) -> AllocationResult<()> {
         let (granularity, span) = (self.granularity, self.span(at, bytes));
         let pack = self.packs.get_mut(&at.0).expect("live pack");
         let mut made = Vec::new();
@@ -426,25 +457,29 @@ impl Packs {
             }
             if let Some(handle) = self.spare.pop() {
                 pack.pages[page].0 = Some(handle);
-                gpu.driver().map(pack.ptr + (page * granularity) as u64, granularity, handle)?;
+                map(pack.ptr + (page * granularity) as u64, granularity, handle)?;
                 made.push(page);
                 continue;
             }
-            match gpu.create(granularity) {
+            match create(granularity) {
                 Ok(handle) => {
                     // Custody before map, as a region's fill records it: a failed map poisons.
                     pack.pages[page].0 = Some(handle);
-                    gpu.driver().map(pack.ptr + (page * granularity) as u64, granularity, handle)?;
+                    map(pack.ptr + (page * granularity) as u64, granularity, handle)?;
                     made.push(page);
                 }
                 Err(failure) => {
                     for page in made {
-                        let handle = pack.pages[page].0.take().expect("made page");
-                        let _ = gpu.driver().unmap(pack.ptr + (page * granularity) as u64, granularity);
-                        let _ = gpu.driver().release(handle);
-                        gpu.pages.fetch_sub(granularity, Ordering::AcqRel);
+                        let handle = pack.pages[page].0.expect("made page");
+                        // Propagate unmap/release errors (converting to non-OOM `AllocationFailure::Other`)
+                        // while retaining handle custody so the caller poisons the device.
+                        unmap(pack.ptr + (page * granularity) as u64, granularity)?;
+                        release(handle)?;
+                        pack.pages[page].0 = None;
+                        pages_counter.fetch_sub(granularity, Ordering::AcqRel);
+                        released_counter.fetch_add(granularity as u64, Ordering::AcqRel);
                     }
-                    self.release_spare(gpu)?;
+                    self.release_spare_to_with(0, pages_counter, released_counter, &mut release)?;
                     return Err(failure);
                 }
             }
@@ -452,18 +487,29 @@ impl Packs {
         for page in span {
             pack.pages[page].1 += 1;
         }
-        self.release_spare(gpu)?;
+        self.release_spare_to_with(0, pages_counter, released_counter, &mut release)?;
         Ok(())
     }
 
     /// Release spare handles above `keep` back to the driver. Returns bytes released.
     pub(crate) fn release_spare_to(&mut self, gpu: &Device, keep: usize) -> Result<usize> {
+        let driver = gpu.driver();
+        self.release_spare_to_with(keep, &gpu.pages, &gpu.released, &mut |handle| driver.release(handle))
+    }
+
+    fn release_spare_to_with(
+        &mut self,
+        keep: usize,
+        pages_counter: &AtomicUsize,
+        released_counter: &AtomicU64,
+        release: &mut impl FnMut(u64) -> Result<()>,
+    ) -> Result<usize> {
         let mut released = 0;
         while self.spare.len() > keep {
             let handle = self.spare.pop().expect("spare handle");
-            gpu.driver().release(handle)?;
-            gpu.pages.fetch_sub(self.granularity, Ordering::AcqRel);
-            gpu.released.fetch_add(self.granularity as u64, Ordering::AcqRel);
+            release(handle)?;
+            pages_counter.fetch_sub(self.granularity, Ordering::AcqRel);
+            released_counter.fetch_add(self.granularity as u64, Ordering::AcqRel);
             released += self.granularity;
         }
         Ok(released)
@@ -723,14 +769,36 @@ pub fn request_boundary(device: i32, begin: bool, work: Option<&str>, completed:
 }
 
 #[cfg(feature = "cuda")]
+const FALLBACK_DRIVER_ROOM: usize = 256 << 20;
+
+#[cfg(feature = "cuda")]
+fn driver_room_target(gpu: &Device) -> usize {
+    let want = gpu.driver_room().max(gpu.context_cost.load(Ordering::Acquire));
+    if want == 0 { FALLBACK_DRIVER_ROOM } else { want }
+}
+
+#[cfg(feature = "cuda")]
 /// A library's or the driver's own allocation was refused (its code says out of memory; varena refused
 /// nothing): the card is given the driver's room, at least the context's measured cost (what is kept
-/// for growth nothing measured), from what is idle and finished, with no wait. Whether anything came
-/// free; if so, the caller runs that op once more (var-040).
+/// for growth nothing measured; falling back to 256 MiB when NVML/Windows reports 0), from what is
+/// idle and finished, with no wait. Whether anything came free; if so, the caller runs that op once
+/// more (var-040).
 pub fn make_driver_room(device: i32) -> Result<bool> {
     let gpu = gpu(device)?;
-    let want = gpu.driver_room().max(gpu.context_cost.load(Ordering::Acquire));
-    reclaim::evict_for_driver(device, want)
+    reclaim::evict_for_driver(device, driver_room_target(gpu))
+}
+
+#[cfg(feature = "cuda")]
+/// Reclaim every idle, unpinned VMM byte held on `device` (completed working slabs, retired /
+/// contentless regions, idle graph pools, idle weights, and idle unpinned high-priority weights),
+/// returning physical bytes released.
+///
+/// When `wait_retired` is `true`, stops background lookahead prefetch and waits (outside locks)
+/// for pending GPU fences on idle/retired regions and pending working blocks before unmapping them,
+/// ensuring stage transitions (e.g. UNet -> VAE or warm-runner eviction) return all idle VRAM
+/// regardless of OS or NVML availability.
+pub fn reclaim_idle(device: i32, wait_retired: bool) -> Result<usize> {
+    reclaim::reclaim_idle(device, wait_retired)
 }
 
 #[cfg(feature = "cuda")]
@@ -767,12 +835,12 @@ thread_local! {
 #[cfg(feature = "cuda")]
 /// `f` with the driver's room open to this thread's maps.
 pub(crate) fn taking_room<T>(f: impl FnOnce() -> T) -> T {
-    struct Restore;
+    struct Restore(bool);
     impl Drop for Restore {
-        fn drop(&mut self) { TAKES_ROOM.set(false); }
+        fn drop(&mut self) { TAKES_ROOM.set(self.0); }
     }
-    TAKES_ROOM.set(true);
-    let _restore = Restore;
+    let previous = TAKES_ROOM.replace(true);
+    let _restore = Restore(previous);
     f()
 }
 
@@ -2452,11 +2520,12 @@ pub fn set_limit(device: i32, limit: Option<usize>) -> Result<ReclaimReport> {
     let state = gpu(device)?;
     state.ceiling.store(limit.unwrap_or(usize::MAX), Ordering::Release);
     state.room_shrank();
-    if let Some(driver) = state.driver.get()
-        && !is_capturing(device)?
-    {
-        let _context = driver.enter()?;
-        state.sample()?;
+    if let Some(driver) = state.driver.get() {
+        let gate = gate(device)?;
+        if gate.not_capturing().is_ok() {
+            let _context = driver.enter()?;
+            state.sample()?;
+        }
     }
     reclaim_room(device, state)
 }
@@ -2632,5 +2701,191 @@ mod tests {
         // Region spanning bytes [1 MiB .. 4.5 MiB) touches pages 0, 1, 2; page 0 is backed, pages 1 & 2 missing.
         assert_eq!(packs.missing((7, MIB), 3 * MIB + 512 * 1024), 2 * gran);
         assert_eq!(packs.spare_len(), 3);
+    }
+
+    #[test]
+    fn packs_back_oom_rollback_updates_released_and_pages_accounting() {
+        let gran = 2 * MIB;
+        let mut packs = Packs {
+            packs: std::collections::BTreeMap::new(),
+            open: std::collections::HashMap::new(),
+            granularity: gran,
+            spare: vec![50],
+        };
+        packs.packs.insert(
+            1,
+            Pack {
+                ptr: 0x1000_0000,
+                used: 6 * MIB,
+                pages: vec![(None, 0); 3],
+                live: 1,
+            },
+        );
+        // Simulate 1 spare page already accounted in `pages_counter`.
+        let pages = AtomicUsize::new(gran);
+        let released = AtomicU64::new(0);
+        let mut creates = 0usize;
+        let mut unmapped = Vec::new();
+        let mut freed = Vec::new();
+
+        // Page 0 takes spare (handle 50), page 1 creates handle 51, page 2 fails with OOM.
+        let err = packs
+            .back_with(
+                (1, 0),
+                6 * MIB,
+                &pages,
+                &released,
+                |g| {
+                    creates += 1;
+                    if creates == 1 {
+                        pages.fetch_add(g, Ordering::AcqRel);
+                        Ok(51)
+                    } else {
+                        Err(AllocationFailure::Other(Error::OutOfMemory { requested_bytes: g }))
+                    }
+                },
+                |_, _, _| Ok(()),
+                |addr, g| {
+                    unmapped.push((addr, g));
+                    Ok(())
+                },
+                |handle| {
+                    freed.push(handle);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+
+        assert!(err.is_oom());
+        assert_eq!(unmapped, vec![(0x1000_0000, gran), (0x1000_0000 + gran as u64, gran)]);
+        assert_eq!(freed, vec![50, 51]);
+        assert_eq!(pages.load(Ordering::Acquire), 0);
+        assert_eq!(released.load(Ordering::Acquire), (2 * gran) as u64);
+        assert!(packs.packs[&1].pages.iter().all(|(h, count)| h.is_none() && *count == 0));
+    }
+
+    #[test]
+    fn packs_back_rollback_propagates_unmap_and_release_faults_preserving_custody() {
+        let gran = 2 * MIB;
+
+        // Case 1: unmap fails during rollback -> returns non-OOM driver error, preserves custody & counters.
+        {
+            let mut packs = Packs {
+                packs: std::collections::BTreeMap::new(),
+                open: std::collections::HashMap::new(),
+                granularity: gran,
+                spare: Vec::new(),
+            };
+            packs.packs.insert(
+                1,
+                Pack { ptr: 0x2000_0000, used: 4 * MIB, pages: vec![(None, 0); 2], live: 1 },
+            );
+            let pages = AtomicUsize::new(0);
+            let released = AtomicU64::new(0);
+            let mut creates = 0usize;
+            let mut release_called = false;
+
+            let err = packs
+                .back_with(
+                    (1, 0),
+                    4 * MIB,
+                    &pages,
+                    &released,
+                    |g| {
+                        creates += 1;
+                        if creates == 1 {
+                            pages.fetch_add(g, Ordering::AcqRel);
+                            Ok(77)
+                        } else {
+                            Err(AllocationFailure::Other(Error::OutOfMemory { requested_bytes: g }))
+                        }
+                    },
+                    |_, _, _| Ok(()),
+                    |_, _| Err(Error::DeviceFault { operation: "cuMemUnmap", code: 700 }),
+                    |_| {
+                        release_called = true;
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+
+            assert!(!err.is_oom(), "rollback unmap fault must NOT be masked as OOM");
+            assert!(matches!(err, AllocationFailure::Other(Error::DeviceFault { operation: "cuMemUnmap", code: 700 })));
+            assert!(!release_called);
+            assert_eq!(packs.packs[&1].pages[0].0, Some(77), "handle custody must stay intact on unmap fault");
+            assert_eq!(pages.load(Ordering::Acquire), gran);
+            assert_eq!(released.load(Ordering::Acquire), 0);
+        }
+
+        // Case 2: release fails during rollback -> returns non-OOM driver error, preserves custody & counters.
+        {
+            let mut packs = Packs {
+                packs: std::collections::BTreeMap::new(),
+                open: std::collections::HashMap::new(),
+                granularity: gran,
+                spare: Vec::new(),
+            };
+            packs.packs.insert(
+                1,
+                Pack { ptr: 0x3000_0000, used: 4 * MIB, pages: vec![(None, 0); 2], live: 1 },
+            );
+            let pages = AtomicUsize::new(0);
+            let released = AtomicU64::new(0);
+            let mut creates = 0usize;
+
+            let err = packs
+                .back_with(
+                    (1, 0),
+                    4 * MIB,
+                    &pages,
+                    &released,
+                    |g| {
+                        creates += 1;
+                        if creates == 1 {
+                            pages.fetch_add(g, Ordering::AcqRel);
+                            Ok(88)
+                        } else {
+                            Err(AllocationFailure::Other(Error::OutOfMemory { requested_bytes: g }))
+                        }
+                    },
+                    |_, _, _| Ok(()),
+                    |_, _| Ok(()),
+                    |_| Err(Error::Cuda { operation: "cuMemRelease", code: 1 }),
+                )
+                .unwrap_err();
+
+            assert!(!err.is_oom(), "rollback release fault must NOT be masked as OOM");
+            assert!(matches!(err, AllocationFailure::Other(Error::Cuda { operation: "cuMemRelease", code: 1 })));
+            assert_eq!(packs.packs[&1].pages[0].0, Some(88), "handle custody must stay intact on release fault");
+            assert_eq!(pages.load(Ordering::Acquire), gran);
+            assert_eq!(released.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn taking_room_restores_nested_flag() {
+        assert!(!TAKES_ROOM.get());
+        taking_room(|| {
+            assert!(TAKES_ROOM.get());
+            taking_room(|| {
+                assert!(TAKES_ROOM.get());
+            });
+            assert!(TAKES_ROOM.get(), "inner taking_room must restore outer true state");
+        });
+        assert!(!TAKES_ROOM.get());
+    }
+
+    #[test]
+    fn driver_room_target_falls_back_when_unmeasured_and_reclaim_idle_unopened_returns_zero() {
+        let dev = test_device(24 * GIB, None, 0, 0, 0);
+        assert_eq!(driver_room_target(&dev), FALLBACK_DRIVER_ROOM);
+
+        dev.expect_driver(512 * MIB, 0, 400 * MIB, 0);
+        assert_eq!(driver_room_target(&dev), 512 * MIB);
+
+        // Unopened in-range device (ordinal 0) returns 0 without touching CUDA; out-of-range rejects cleanly.
+        assert_eq!(reclaim_idle(0, true).unwrap(), 0);
+        assert_eq!(reclaim_idle(0, false).unwrap(), 0);
+        assert!(matches!(reclaim_idle(99, true), Err(Error::Invalid(_))));
     }
 }

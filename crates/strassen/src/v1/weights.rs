@@ -508,8 +508,19 @@ impl<M> PinnedModule<M> {
 
     /// Ensure the pinned shared weight region is resident on GPU for `ctx`'s compute stream
     /// (returns an RAII pin guard on CUDA; no-op on CPU).
+    ///
+    /// Rejects calls while `ctx.is_capturing()` is `true`: a temporary pin acquired inside a
+    /// `StepGraph` capture would drop at the end of capture while its VA stays baked into
+    /// `CUgraphExec`, leaving the region unpinned (`pins == 0`, evictable) on future replays.
     #[cfg(feature = "cuda")]
     pub fn acquire_pin(&self, ctx: &StepCtx) -> Result<Option<ActiveRegionPin>> {
+        if ctx.is_capturing() {
+            return Err(Error::Schedule(format!(
+                "PinnedModule '{}' cannot acquire a temporary VMM pin inside an active StepGraph \
+                 capture (pin before entering StepGraph::run so the pin stays live across replays)",
+                self.manifest.name
+            )));
+        }
         if let Some(ref reg) = self.cuda_region {
             let cuda = ctx.engine().cuda_inner()?;
             return Ok(Some(reg.acquire_pin(cuda.compute_stream())?));
@@ -519,7 +530,17 @@ impl<M> PinnedModule<M> {
 
     /// Execute `f(&self)` with the pinned shared weight region guaranteed resident on GPU
     /// (acquires and fences the VMM pin on CUDA; zero-cost direct call on CPU).
+    ///
+    /// Rejects calls while `ctx.is_capturing()` is `true` on both CPU and CUDA so models cannot
+    /// bake temporarily-pinned `PinnedModule` VAs into a captured `StepGraph`.
     pub fn with_pinned<R>(&self, ctx: &StepCtx, f: impl FnOnce(&M) -> Result<R>) -> Result<R> {
+        if ctx.is_capturing() {
+            return Err(Error::Schedule(format!(
+                "PinnedModule '{}' cannot be pinned inside an active StepGraph capture \
+                 (acquire the pin outside StepGraph::run or wrap in ctx.no_graph)",
+                self.manifest.name
+            )));
+        }
         #[cfg(feature = "cuda")]
         let _pin = if ctx.engine().is_cuda() {
             self.acquire_pin(ctx)?
@@ -3171,5 +3192,56 @@ mod tests {
             err.to_string().contains("2048") && err.to_string().contains("1024"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn pinned_module_rejects_temporary_pin_during_step_graph_capture() {
+        use crate::v1::graph::{GraphKey, GraphRunOutcome, StepGraph};
+
+        let loader = WeightLoader::synthetic(QuantLane::Bf16, 42);
+        let pinned = std::sync::Arc::new(
+            loader
+                .pinned_group("shared_head", |g| g.linear("proj", 16, 16))
+                .expect("pinned group"),
+        );
+
+        let mut ctx = StepCtx::new(64 * 1024);
+        let mut graph = StepGraph::new(true);
+        let key = GraphKey::new(0, 0, 12345);
+
+        // Step 0: warmup runs eagerly (not capturing) -> with_pinned succeeds.
+        ctx.begin_step();
+        let out = graph
+            .run(&mut ctx, key, |c| pinned.with_pinned(c, |_| Ok(())))
+            .expect("warmup should allow with_pinned");
+        assert_eq!(out, GraphRunOutcome::Warmup);
+
+        // Step 1: capture runs with `c.is_capturing() == true` -> with_pinned MUST be rejected!
+        ctx.begin_step();
+        let err = graph
+            .run(&mut ctx, key, |c| pinned.with_pinned(c, |_| Ok(())))
+            .expect_err("with_pinned inside StepGraph capture must be rejected");
+        assert!(
+            matches!(err, Error::Schedule(ref msg) if msg.contains("shared_head") && msg.contains("StepGraph capture")),
+            "unexpected error: {err}"
+        );
+
+        // Inside `ctx.no_graph(...)`, `is_capturing()` is false and the thunk runs on every replay,
+        // so `with_pinned` is safe and succeeds through capture + replay!
+        let pinned_for_thunk = std::sync::Arc::clone(&pinned);
+        ctx.begin_step();
+        let cap = graph
+            .run(&mut ctx, key, |c| {
+                let p = std::sync::Arc::clone(&pinned_for_thunk);
+                c.no_graph(move |eager_ctx| p.with_pinned(eager_ctx, |_| Ok(())))
+            })
+            .expect("with_pinned inside ctx.no_graph must succeed during capture");
+        assert_eq!(cap, GraphRunOutcome::Captured);
+
+        ctx.begin_step();
+        let rep = graph
+            .run(&mut ctx, key, |_| unreachable!("replayed"))
+            .expect("replay must succeed");
+        assert_eq!(rep, GraphRunOutcome::Replayed);
     }
 }

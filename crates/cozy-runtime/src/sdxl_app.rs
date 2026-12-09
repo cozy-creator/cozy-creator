@@ -949,7 +949,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
         );
         let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
         if let Some(ev_dev) = evicted_device {
-            let _ = strassen::alloc::make_driver_room(ev_dev);
+            let _ = strassen::alloc::reclaim_idle(ev_dev, true);
         }
         let mut warm = match cached {
             Some(WarmRunner::Sdxl(runner)) => *runner,
@@ -1212,7 +1212,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
 
     // Constrained-VRAM fallback (< 10 GiB): drop each phase before loading the next.
     if let Some(ev_dev) = warm_cache.clear() {
-        let _ = strassen::alloc::make_driver_room(ev_dev);
+        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
     }
     let engine = Engine::cuda(
         EngineConfig::new()
@@ -1251,7 +1251,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
         }
         // Release dual-CLIP weights before loading UNet so VRAM stays bounded.
         drop(prompt_encoder);
-        let _ = strassen::alloc::make_driver_room(device);
+        let _ = strassen::alloc::reclaim_idle(device, true);
         cond
     } else if allow_synthetic_conditioning {
         build_synthetic_sdxl_conditioning(&model_cfg, params)
@@ -1286,7 +1286,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
         let clean_f32 = enc_ctx.to_host_f32(&clean)?;
         validate_and_log_encoded_latent(&clean_f32, params.width, params.height)?;
         drop(vae_enc);
-        let _ = strassen::alloc::make_driver_room(device);
+        let _ = strassen::alloc::reclaim_idle(device, true);
         Some(clean_f32)
     } else {
         None
@@ -1348,7 +1348,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
     drop(state);
     drop(ctx);
     drop(unet);
-    let _ = strassen::alloc::make_driver_room(device);
+    let _ = strassen::alloc::reclaim_idle(device, true);
 
     // Phase 5: Tiled VAE decode (`VaeDecoder::decode_tiled`) + `check_finite_rgb` integrity gate.
     let vae_cfg = VaeConfig::from_component(

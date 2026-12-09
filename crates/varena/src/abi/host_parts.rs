@@ -52,10 +52,17 @@ impl Drop for Borrowed {
 }
 
 impl Borrowed {
-    /// Takes custody of `context` even on failure, so the caller never has two paths.
-    pub(super) unsafe fn new(parts: &[HostPart], drop: DropFn, context: *mut c_void) -> Result<(Arc<Self>, Vec<u64>)> {
-        let mut borrowed = Self { parts: Vec::with_capacity(parts.len()), bytes: 0, drop, context };
+    /// Takes custody of `context` even on failure (including invalid `parts` slices), so the
+    /// caller never has two cleanup paths.
+    pub(super) unsafe fn new(
+        parts: Result<&[HostPart]>,
+        drop: DropFn,
+        context: *mut c_void,
+    ) -> Result<(Arc<Self>, Vec<u64>)> {
+        let mut borrowed = Self { parts: Vec::new(), bytes: 0, drop, context };
+        let parts = parts?;
         let (offsets, bytes) = layout(parts)?;
+        borrowed.parts.reserve(parts.len());
         borrowed.bytes = bytes;
         for (part, offset) in parts.iter().zip(&offsets) {
             if part.bytes != 0 {
@@ -69,17 +76,34 @@ impl Borrowed {
         self.bytes
     }
 
-    /// Copy what lies in `[at, at + len)` to `to`. Gaps stay as they were: nothing reads them.
+    /// Copy what lies in `[at, at + len)` to `to`, zeroing alignment and trailing gaps so reused
+    /// staging buffers never leak stale bytes and the layout matches `snapshot`.
     pub(super) unsafe fn read(&self, at: usize, to: *mut u8, len: usize) {
+        let mut cursor = at;
+        let end_all = at + len;
         let first = self.parts.partition_point(|(offset, _, bytes)| offset + bytes <= at);
         for &(offset, address, bytes) in &self.parts[first..] {
-            if offset >= at + len {
+            if offset >= end_all {
                 break;
             }
-            let (from, end) = (offset.max(at), (offset + bytes).min(at + len));
+            let from = offset.max(at);
+            if from > cursor {
+                // SAFETY: `[cursor - at, from - at)` is a gap strictly within `to[0..len]`.
+                unsafe {
+                    std::ptr::write_bytes(to.add(cursor - at), 0, from - cursor);
+                }
+            }
+            let end = (offset + bytes).min(end_all);
             // SAFETY: the caller's contract keeps the part readable; `to` holds `len` bytes.
             unsafe {
                 std::ptr::copy_nonoverlapping((address + from - offset) as *const u8, to.add(from - at), end - from);
+            }
+            cursor = end;
+        }
+        if cursor < end_all {
+            // SAFETY: trailing gap `[cursor - at, len)` is strictly within `to[0..len]`.
+            unsafe {
+                std::ptr::write_bytes(to.add(cursor - at), 0, end_all - cursor);
             }
         }
     }

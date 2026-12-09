@@ -216,7 +216,7 @@ impl LoadedConstruction {
     fn clear_warm_runner(&self) {
         #[cfg(feature = "cuda")]
         if let Some(device) = self.warm_runner.clear() {
-            let _ = strassen::alloc::make_driver_room(device);
+            let _ = strassen::alloc::reclaim_idle(device, true);
         }
         #[cfg(not(feature = "cuda"))]
         {

@@ -124,6 +124,8 @@ type FnCuDeviceGetAttribute =
 type FnCuDevicePrimaryCtxRetain = unsafe extern "system" fn(*mut CuContext, CuDevice) -> CuResult;
 type FnCuDevicePrimaryCtxRelease = unsafe extern "system" fn(CuDevice) -> CuResult;
 type FnCuCtxSetCurrent = unsafe extern "system" fn(CuContext) -> CuResult;
+type FnCuCtxPushCurrent = unsafe extern "system" fn(CuContext) -> CuResult;
+type FnCuCtxPopCurrent = unsafe extern "system" fn(*mut CuContext) -> CuResult;
 type FnCuMemAlloc = unsafe extern "system" fn(*mut CuDevicePtr, usize) -> CuResult;
 type FnCuMemFree = unsafe extern "system" fn(CuDevicePtr) -> CuResult;
 type FnCuMemHostAlloc = unsafe extern "system" fn(*mut *mut c_void, usize, c_uint) -> CuResult;
@@ -183,6 +185,8 @@ pub struct CudaDriver {
     cu_device_primary_ctx_retain: FnCuDevicePrimaryCtxRetain,
     cu_device_primary_ctx_release: FnCuDevicePrimaryCtxRelease,
     cu_ctx_set_current: FnCuCtxSetCurrent,
+    cu_ctx_push_current: FnCuCtxPushCurrent,
+    cu_ctx_pop_current: FnCuCtxPopCurrent,
     cu_mem_alloc: FnCuMemAlloc,
     cu_mem_free: FnCuMemFree,
     cu_mem_host_alloc: FnCuMemHostAlloc,
@@ -221,6 +225,21 @@ pub struct CudaDriver {
 unsafe impl Send for CudaDriver {}
 // SAFETY: Same process-global CUDA Driver dispatch table guarantee as `Send`.
 unsafe impl Sync for CudaDriver {}
+
+/// RAII guard for a pushed CUDA context (`cuCtxPushCurrent_v2` / `cuCtxPopCurrent_v2`).
+/// Deliberately `!Send` and `!Sync` because CUDA context stacks are thread-local.
+pub struct CtxPushGuard<'a> {
+    driver: &'a CudaDriver,
+    _not_send: std::marker::PhantomData<*mut ()>,
+}
+
+impl Drop for CtxPushGuard<'_> {
+    fn drop(&mut self) {
+        let mut previous: CuContext = std::ptr::null_mut();
+        // SAFETY: Balanced pop on the same thread that pushed the context in `ctx_push_current`.
+        let _ = unsafe { (self.driver.cu_ctx_pop_current)(&mut previous) };
+    }
+}
 
 impl CudaDriver {
     /// Load `nvcuda.dll` (Windows) or `libcuda.so.1` / `libcuda.so` (Linux) and resolve
@@ -271,6 +290,8 @@ impl CudaDriver {
                 FnCuDevicePrimaryCtxRelease
             ),
             cu_ctx_set_current: sym!(b"cuCtxSetCurrent\0", FnCuCtxSetCurrent),
+            cu_ctx_push_current: sym!(b"cuCtxPushCurrent_v2\0", FnCuCtxPushCurrent),
+            cu_ctx_pop_current: sym!(b"cuCtxPopCurrent_v2\0", FnCuCtxPopCurrent),
             cu_mem_alloc: sym!(b"cuMemAlloc_v2\0", FnCuMemAlloc),
             cu_mem_free: sym!(b"cuMemFree_v2\0", FnCuMemFree),
             cu_mem_host_alloc: sym!(b"cuMemHostAlloc\0", FnCuMemHostAlloc),
@@ -398,6 +419,22 @@ impl CudaDriver {
     pub unsafe fn ctx_set_current(&self, ctx: CuContext) -> Result<()> {
         // SAFETY: Caller guarantees `ctx` is valid or null.
         check_cu("cuCtxSetCurrent", unsafe { (self.cu_ctx_set_current)(ctx) })
+    }
+
+    /// Push `ctx` onto the calling thread's CUDA context stack and pop it automatically on drop,
+    /// preserving any prior context bound on the calling thread (essential for multi-GPU workers).
+    ///
+    /// # Safety
+    /// `ctx` must be a valid live `CUcontext` for the lifetime of the returned guard.
+    pub unsafe fn ctx_push_current(&self, ctx: CuContext) -> Result<CtxPushGuard<'_>> {
+        // SAFETY: Caller guarantees `ctx` is a valid live primary/driver context.
+        check_cu("cuCtxPushCurrent_v2", unsafe {
+            (self.cu_ctx_push_current)(ctx)
+        })?;
+        Ok(CtxPushGuard {
+            driver: self,
+            _not_send: std::marker::PhantomData,
+        })
     }
 
     /// Allocate `bytes` of device memory on the current CUDA context (`cuMemAlloc_v2`).
@@ -5900,10 +5937,13 @@ pub mod varena_bridge {
         pub fn from_runtime(runtime: &CudaBlockGraphRuntime) -> Result<Self> {
             let driver = runtime.driver_arc();
             let context = runtime.context();
-            // SAFETY: `context` is the live primary context retained by `runtime`.
-            unsafe { driver.ctx_set_current(context) }?;
-            let copy_stream = driver.stream_create(CU_STREAM_NON_BLOCKING)?;
-            let staging = PinnedHostBuf::alloc(Arc::clone(&driver), PAGEABLE_STAGING_BYTES).ok();
+            let (copy_stream, staging) = {
+                // SAFETY: `context` is the live primary context retained by `runtime`.
+                let _ctx = unsafe { driver.ctx_push_current(context) }?;
+                let copy_stream = driver.stream_create(CU_STREAM_NON_BLOCKING)?;
+                let staging = PinnedHostBuf::alloc(Arc::clone(&driver), PAGEABLE_STAGING_BYTES).ok();
+                (copy_stream, staging)
+            };
             Ok(Self {
                 driver,
                 context,
@@ -5950,7 +5990,7 @@ pub mod varena_bridge {
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: Primary context is live and `self.copy_stream` is owned by `self`.
             unsafe {
-                self.driver.ctx_set_current(self.context)?;
+                let _ctx = self.driver.ctx_push_current(self.context)?;
                 self.driver.stream_synchronize(self.copy_stream)?;
             }
             Ok(())
@@ -5985,32 +6025,39 @@ pub mod varena_bridge {
                 // SAFETY: `fill` has no earlier producer; all writes use `self.copy_stream` before publish.
                 let mut session = unsafe { fill.into_async(owners) };
                 let dest = session.begin()?;
-                {
-                    let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                    // SAFETY: `dest.ptr` maps `dest.bytes`, `buf` is pinned and retained in `owners`
-                    // until `copy_stream` finishes.
-                    unsafe {
-                        self.driver.ctx_set_current(self.context).map_err(|e| {
-                            varena::Error::Source {
-                                status: -1,
-                                detail: e.to_string(),
-                                bytes: copy_len as u64,
-                            }
-                        })?;
-                        self.driver
-                            .memcpy_htod_async(
-                                dest.ptr,
-                                buf.as_ptr().cast(),
-                                copy_len,
-                                self.copy_stream,
-                            )
-                            .map_err(|e| varena::Error::Source {
-                                status: -1,
-                                detail: e.to_string(),
-                                bytes: copy_len as u64,
+                run_with_abort(
+                    || {
+                        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        // SAFETY: `dest.ptr` maps `dest.bytes`, `buf` is pinned and retained in `owners`
+                        // until `copy_stream` finishes; `_ctx` pops on exit.
+                        unsafe {
+                            let _ctx = self.driver.ctx_push_current(self.context).map_err(|e| {
+                                varena::Error::Source {
+                                    status: -1,
+                                    detail: e.to_string(),
+                                    bytes: copy_len as u64,
+                                }
                             })?;
-                    }
-                }
+                            self.driver
+                                .memcpy_htod_async(
+                                    dest.ptr,
+                                    buf.as_ptr().cast(),
+                                    copy_len,
+                                    self.copy_stream,
+                                )
+                                .map_err(|e| varena::Error::Source {
+                                    status: -1,
+                                    detail: e.to_string(),
+                                    bytes: copy_len as u64,
+                                })
+                        }
+                    },
+                    |err| {
+                        // SAFETY: Copy submission failed; no further writes will be enqueued and any
+                        // partial write used only `self.copy_stream` declared in `owners`.
+                        unsafe { session.abort(err).map(|_| ()) }
+                    },
+                )?;
                 self.h2d_bytes_moved
                     .fetch_add(copy_len as u64, Ordering::Relaxed);
                 return match consumer {
@@ -6029,9 +6076,9 @@ pub mod varena_bridge {
 
             {
                 let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                // SAFETY: Primary context bound; `copy_stream` synchronized before `commit_completed`.
+                // SAFETY: Primary context pushed/popped; `copy_stream` synchronized before `commit_completed`.
                 unsafe {
-                    self.driver.ctx_set_current(self.context).map_err(|e| {
+                    let _ctx = self.driver.ctx_push_current(self.context).map_err(|e| {
                         varena::Error::Source {
                             status: -1,
                             detail: e.to_string(),
@@ -6097,55 +6144,64 @@ pub mod varena_bridge {
                 // SAFETY: `fill` has no earlier producer; all writes use `self.copy_stream` before publish.
                 let mut session = unsafe { fill.into_async(owners) };
                 let dest = session.begin()?;
-                let mut moved = 0u64;
-                {
-                    let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                    // SAFETY: All pointers are in-bounds and retained until `copy_stream` completes.
-                    unsafe {
-                        self.driver.ctx_set_current(self.context).map_err(|e| {
-                            varena::Error::Source {
-                                status: -1,
-                                detail: e.to_string(),
-                                bytes: total as u64,
-                            }
-                        })?;
-                        let mut offset = 0usize;
-                        while offset < total {
-                            let n = (total - offset).min(tile.len());
-                            self.driver
-                                .memcpy_htod_async(
-                                    dest.ptr + offset as u64,
-                                    tile.as_ptr().cast(),
-                                    n,
-                                    self.copy_stream,
-                                )
-                                .map_err(|e| varena::Error::Source {
+                let moved = run_with_abort(
+                    || {
+                        let mut moved = 0u64;
+                        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        // SAFETY: All pointers are in-bounds and retained until `copy_stream` completes;
+                        // `_ctx` pops on exit.
+                        unsafe {
+                            let _ctx = self.driver.ctx_push_current(self.context).map_err(|e| {
+                                varena::Error::Source {
                                     status: -1,
                                     detail: e.to_string(),
-                                    bytes: n as u64,
-                                })?;
-                            offset += n;
-                            moved += n as u64;
-                        }
-                        for (off, ov) in overrides {
-                            if *off + ov.len() <= total {
+                                    bytes: total as u64,
+                                }
+                            })?;
+                            let mut offset = 0usize;
+                            while offset < total {
+                                let n = (total - offset).min(tile.len());
                                 self.driver
                                     .memcpy_htod_async(
-                                        dest.ptr + *off as u64,
-                                        ov.as_ptr().cast(),
-                                        ov.len(),
+                                        dest.ptr + offset as u64,
+                                        tile.as_ptr().cast(),
+                                        n,
                                         self.copy_stream,
                                     )
                                     .map_err(|e| varena::Error::Source {
                                         status: -1,
                                         detail: e.to_string(),
-                                        bytes: ov.len() as u64,
+                                        bytes: n as u64,
                                     })?;
-                                moved += ov.len() as u64;
+                                offset += n;
+                                moved += n as u64;
+                            }
+                            for (off, ov) in overrides {
+                                if *off + ov.len() <= total {
+                                    self.driver
+                                        .memcpy_htod_async(
+                                            dest.ptr + *off as u64,
+                                            ov.as_ptr().cast(),
+                                            ov.len(),
+                                            self.copy_stream,
+                                        )
+                                        .map_err(|e| varena::Error::Source {
+                                            status: -1,
+                                            detail: e.to_string(),
+                                            bytes: ov.len() as u64,
+                                        })?;
+                                    moved += ov.len() as u64;
+                                }
                             }
                         }
-                    }
-                }
+                        Ok(moved)
+                    },
+                    |err| {
+                        // SAFETY: Copy submission failed; no further writes will be enqueued and any
+                        // partial write used only `self.copy_stream` declared in `owners`.
+                        unsafe { session.abort(err).map(|_| ()) }
+                    },
+                )?;
                 self.h2d_bytes_moved.fetch_add(moved, Ordering::Relaxed);
                 return match consumer {
                     Some(c_stream) => {
@@ -6164,9 +6220,9 @@ pub mod varena_bridge {
             let mut moved = 0u64;
             {
                 let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                // SAFETY: Primary context bound; single `stream_synchronize` at end of all copies.
+                // SAFETY: Primary context pushed/popped; single `stream_synchronize` at end of all copies.
                 unsafe {
-                    self.driver.ctx_set_current(self.context).map_err(|e| {
+                    let _ctx = self.driver.ctx_push_current(self.context).map_err(|e| {
                         varena::Error::Source {
                             status: -1,
                             detail: e.to_string(),
@@ -6236,10 +6292,11 @@ pub mod varena_bridge {
             }
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut staging_guard = self.staging.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: Primary context bound; staging buffer synchronized before reuse/commit.
+            // SAFETY: Primary context pushed/popped; staging buffer synchronized before reuse/commit.
             unsafe {
-                self.driver
-                    .ctx_set_current(self.context)
+                let _ctx = self
+                    .driver
+                    .ctx_push_current(self.context)
                     .map_err(|e| varena::Error::Source {
                         status: -1,
                         detail: e.to_string(),
@@ -6318,11 +6375,12 @@ pub mod varena_bridge {
             }
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let dst: CuDevicePtr = fill.ptr() + byte_offset as u64;
-            // SAFETY: Primary context is bound on this thread; `fill` maps `[ptr..ptr+len)`;
+            // SAFETY: Primary context pushed/popped on this thread; `fill` maps `[ptr..ptr+len)`;
             // `stream_synchronize` finishes before `data` is dropped.
             unsafe {
-                self.driver
-                    .ctx_set_current(self.context)
+                let _ctx = self
+                    .driver
+                    .ctx_push_current(self.context)
                     .map_err(|e| varena::Error::Source {
                         status: -1,
                         detail: e.to_string(),
@@ -6354,10 +6412,11 @@ pub mod varena_bridge {
                 return Ok(());
             }
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: Primary context is bound on this thread; `fill` owns `[ptr..ptr+len)`.
+            // SAFETY: Primary context pushed/popped on this thread; `fill` owns `[ptr..ptr+len)`.
             unsafe {
-                self.driver
-                    .ctx_set_current(self.context)
+                let _ctx = self
+                    .driver
+                    .ctx_push_current(self.context)
                     .map_err(|e| varena::Error::Source {
                         status: -1,
                         detail: e.to_string(),
@@ -6385,13 +6444,29 @@ pub mod varena_bridge {
     impl Drop for VarenaUploadContext {
         fn drop(&mut self) {
             if !self.copy_stream.is_null() {
-                // SAFETY: Primary context is still retained by `CudaBlockGraphRuntime`.
-                let _ = unsafe { self.driver.ctx_set_current(self.context) };
+                // SAFETY: Primary context is still retained by `CudaBlockGraphRuntime`; push/pop
+                // restores the calling thread's prior context cleanly.
+                let _ctx = unsafe { self.driver.ctx_push_current(self.context) };
                 // SAFETY: `self.copy_stream` is a live stream owned exclusively by `self`.
                 let _ = unsafe { self.driver.stream_synchronize(self.copy_stream) };
                 // SAFETY: `self.copy_stream` is quiescent and destroyed once here.
                 let _ = unsafe { self.driver.stream_destroy(self.copy_stream) };
                 self.copy_stream = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// Execute `submit` for an active async `FillSession`, guaranteeing `abort` runs on any
+    /// submission failure so an unsealed `FillSession` is never dropped while `writing == true`.
+    pub(super) fn run_with_abort<T, E: Clone>(
+        submit: impl FnOnce() -> std::result::Result<T, E>,
+        abort: impl FnOnce(E) -> std::result::Result<(), E>,
+    ) -> std::result::Result<T, E> {
+        match submit() {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                abort(err.clone())?;
+                Err(err)
             }
         }
     }
@@ -8813,5 +8888,39 @@ mod conv2d_fallback_tests {
         assert_eq!(plan3.raw_col_offset, 0);
         assert_eq!(plan3.pad_col_offset, 0);
         assert_eq!(plan3.packed_out_offset, 0);
+    }
+
+    #[test]
+    fn async_fill_run_with_abort_seals_session_on_copy_error() {
+        // Success path: abort must never run.
+        let mut aborted = None;
+        let ok = varena_bridge::run_with_abort::<usize, &'static str>(
+            || Ok(42),
+            |e| {
+                aborted = Some(e);
+                Ok(())
+            },
+        );
+        assert_eq!(ok, Ok(42));
+        assert_eq!(aborted, None);
+
+        // Submission failure: abort receives the exact cause and original error is returned.
+        let mut aborted_err = None;
+        let err = varena_bridge::run_with_abort::<usize, &'static str>(
+            || Err("memcpy_htod_async failed"),
+            |e| {
+                aborted_err = Some(e);
+                Ok(())
+            },
+        );
+        assert_eq!(err, Err("memcpy_htod_async failed"));
+        assert_eq!(aborted_err, Some("memcpy_htod_async failed"));
+
+        // Abort failure itself propagates cleanly instead of being silently swallowed.
+        let err = varena_bridge::run_with_abort::<usize, &'static str>(
+            || Err("memcpy_htod_async failed"),
+            |_| Err("session.abort failed"),
+        );
+        assert_eq!(err, Err("session.abort failed"));
     }
 }

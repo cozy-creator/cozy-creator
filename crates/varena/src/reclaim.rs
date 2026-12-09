@@ -141,10 +141,42 @@ struct Sequence<'a> {
     ahead_stopped: bool,
 }
 
-#[derive(Default)]
+pub(crate) struct EventLease {
+    gpu: &'static Device,
+    pub(crate) events: Vec<usize>,
+}
+
+impl EventLease {
+    pub(crate) fn new(gpu: &'static Device) -> Self {
+        Self { gpu, events: Vec::new() }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    pub(crate) fn as_slice(&self) -> &[usize] {
+        &self.events
+    }
+}
+
+impl Drop for EventLease {
+    fn drop(&mut self) {
+        if !self.events.is_empty() {
+            self.gpu.fences().end_wait(&self.events);
+        }
+    }
+}
+
 struct Pass {
-    events: Vec<usize>,
+    events: EventLease,
     unjoined: bool,
+}
+
+impl Pass {
+    fn new(gpu: &'static Device) -> Self {
+        Self { events: EventLease::new(gpu), unjoined: false }
+    }
 }
 
 impl<'a> Sequence<'a> {
@@ -270,12 +302,14 @@ impl<'a> Sequence<'a> {
             return Ok(true);
         }
         let joining = join && first.unjoined;
-        if (!wait || first.events.is_empty()) && !joining {
+        if (!wait || first.events.events.is_empty()) && !joining {
             return Ok(false);
         }
         let hold = crate::enter_producer(self.device)?;
-        let events = if wait { first.events.as_slice() } else { &[] };
+        let events = if wait { first.events.events.as_slice() } else { &[] };
         wait_outside(self.gpu, events, joining)?;
+        // Release wait leases before re-polling so completed events can return to the idle pool.
+        drop(first);
         drop(hold);
         self.weight_pass(want, &classes)?;
         Ok(true)
@@ -307,7 +341,7 @@ impl<'a> Sequence<'a> {
             }
         }
         if self.released - start >= want {
-            return Ok(Pass::default());
+            return Ok(Pass::new(self.gpu));
         }
         let prefix = state.prefix(&order);
         let mut candidates: Vec<_> = state.entries.iter()
@@ -316,7 +350,7 @@ impl<'a> Sequence<'a> {
             .filter(|(rank, ..)| classes.contains(&rank.0))
             .collect();
         candidates.sort_unstable();
-        let mut pass = Pass::default();
+        let mut pass = Pass::new(self.gpu);
         let mut pending: Vec<(u64, u8, u64, usize)> = Vec::new();
         for ((class, _), id, bytes) in candidates {
             if self.released - start >= want {
@@ -345,7 +379,7 @@ impl<'a> Sequence<'a> {
             if short == 0 {
                 break;
             }
-            self.gpu.fences().events(&state.entries[&id].uses.waits(), &mut pass.events);
+            self.gpu.fences().begin_wait(&state.entries[&id].uses.waits(), &mut pass.events.events);
             short = short.saturating_sub(bytes);
         }
         Ok(pass)
@@ -548,6 +582,42 @@ pub(crate) fn evict_for_driver(device: i32, want: usize) -> Result<bool> {
     keep(device, Protect::default(), false, want)
 }
 
+/// Reclaim all idle, unpinned VMM memory on `device` (completed working slabs, retired /
+/// contentless regions, idle pools, idle weights, and idle unpinned high-priority weights),
+/// returning physical bytes released. When `wait_retired` is `true`, stops lookahead prefetch
+/// and waits (outside all locks) on pending GPU fences for idle/retired regions and pending
+/// working blocks before unmapping them.
+pub(crate) fn reclaim_idle(device: i32, wait_retired: bool) -> Result<usize> {
+    if working::existing(device)?.is_none() {
+        return Ok(0);
+    }
+    let gpu = crate::gpu(device)?;
+    if wait_retired {
+        crate::source::stop_and_wait(gpu);
+    }
+    let wait = if wait_retired { Wait::Local } else { Wait::No };
+    let mut completed = 0usize;
+    release(
+        device,
+        usize::MAX,
+        usize::MAX,
+        wait,
+        Protect::default(),
+        ReclaimReason::Room,
+        &mut completed,
+    )?;
+    if gpu.any_high.load(Ordering::Acquire) {
+        let mut high = Sequence::new(device, usize::MAX, wait, Protect::default(), ReclaimReason::Room)?;
+        let res: Result<()> = (|| {
+            while high.weights(usize::MAX, HIGH..=HIGH, wait_retired, wait_retired)? {}
+            Ok(())
+        })();
+        completed += high.released;
+        res?;
+    }
+    Ok(completed)
+}
+
 fn keep(device: i32, protect: Protect<'_>, ask: bool, want: usize) -> Result<bool> {
     let mut sequence = Sequence::new(device, usize::MAX, Wait::No, protect, ReclaimReason::Allocator)?;
     while sequence.released < want && sequence.step < ORDER.len() {
@@ -681,17 +751,18 @@ fn ahead(device: i32, group: &BTreeSet<u64>, want: usize, into: Option<u64>, evi
 /// Wait for this region's own abandoned users, outside every lock.
 pub(crate) fn settle(region: &crate::Region) -> Result<()> {
     let gpu = region.gpu;
-    let (events, joining, hold) = {
+    let (lease, joining, hold) = {
         let gate = crate::gate(gpu.ordinal)?;
         gate.not_capturing()?;
         let mut state = gpu.lock()?;
         gpu.poll_fences(&mut state)?;
-        let mut events = Vec::new();
-        gpu.fences().events(&region.uses.waits(), &mut events);
+        let mut lease = EventLease::new(gpu);
+        gpu.fences().begin_wait(&region.uses.waits(), &mut lease.events);
         let joining = !gpu.joined(region.uses.unjoined.load(Ordering::Acquire));
-        (events, joining, gate.hold()?)
+        (lease, joining, gate.hold()?)
     };
-    wait_outside(gpu, &events, joining)?;
+    wait_outside(gpu, &lease.events, joining)?;
+    drop(lease);
     drop(hold);
     Ok(())
 }

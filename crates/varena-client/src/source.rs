@@ -206,10 +206,13 @@ unsafe extern "C" fn retire_job<J: SourceJob>(context: *mut c_void) -> i32 {
     finish_job(unsafe { &mut *(context as *mut Job<J>) })
 }
 unsafe extern "C" fn drop_job<J: SourceJob>(context: *mut c_void) {
-    let job = unsafe { Box::from_raw(context as *mut Job<J>) };
-    if job.value.is_some() {
-        std::mem::forget(job);
-    } // A contract violation never runs GPU Drop here.
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `context` is the unique boxed `Job<J>` transferred to the C ABI on prepare.
+        let job = unsafe { Box::from_raw(context as *mut Job<J>) };
+        if job.value.is_some() {
+            std::mem::forget(job);
+        } // A contract violation never runs GPU Drop here.
+    }));
 }
 unsafe extern "C" fn retire_source<S: Source>(context: *mut c_void) -> i32 {
     let source = unsafe { &mut *(context as *mut Provider<S>) };
@@ -268,16 +271,19 @@ unsafe extern "C" fn retire_source<S: Source>(context: *mut c_void) -> i32 {
     }
 }
 unsafe extern "C" fn drop_source<S: Source>(context: *mut c_void) {
-    let source = unsafe { Box::from_raw(context as *mut Provider<S>) };
-    if source.value.is_some()
-        || !source
-            .failed_jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-    {
-        std::mem::forget(source);
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `context` is the unique boxed `Provider<S>` transferred to the C ABI on register.
+        let source = unsafe { Box::from_raw(context as *mut Provider<S>) };
+        if source.value.is_some()
+            || !source
+                .failed_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        {
+            std::mem::forget(source);
+        }
+    }));
 }
 
 impl Gpu {

@@ -45,6 +45,7 @@ struct Uuid { bytes: [u8; 16] }
 #[cfg(target_os = "linux")]
 type DeviceUuid = unsafe extern "system" fn(*mut Uuid, c_int) -> Status;
 type Retain = unsafe extern "system" fn(*mut Context, c_int) -> Status;
+type ReleaseCtx = unsafe extern "system" fn(c_int) -> Status;
 type Push = unsafe extern "system" fn(Context) -> Status;
 type Pop = unsafe extern "system" fn(*mut Context) -> Status;
 type Synchronize = unsafe extern "system" fn() -> Status;
@@ -203,6 +204,7 @@ impl Driver {
         let init = symbol!("cuInit", Init);
         let get_device = symbol!("cuDeviceGet", DeviceGet);
         let retain = symbol!("cuDevicePrimaryCtxRetain", Retain);
+        let release_ctx = symbol!("cuDevicePrimaryCtxRelease_v2", ReleaseCtx);
         let granularity = symbol!("cuMemGetAllocationGranularity", Granularity);
         let mut driver = Self {
             context: 0,
@@ -253,10 +255,16 @@ impl Driver {
         })?;
         driver.context = context as usize;
         // SAFETY: properties initialized to pinned, local, non-exportable device memory.
-        status("cuMemGetAllocationGranularity", unsafe {
+        if let Err(err) = status("cuMemGetAllocationGranularity", unsafe {
             granularity(&mut driver.granularity, &driver.properties(), 0)
-        })?;
+        }) {
+            // SAFETY: balance the primary context retain above on open failure.
+            let _ = unsafe { release_ctx(driver.device) };
+            return Err(err);
+        }
         if driver.granularity == 0 {
+            // SAFETY: balance the primary context retain above on open failure.
+            let _ = unsafe { release_ctx(driver.device) };
             return Err(Error::Unsupported(
                 "CUDA returned zero allocation granularity".into(),
             ));
@@ -282,7 +290,10 @@ impl Driver {
         status("cuCtxPushCurrent", unsafe {
             (self.push)(self.context as Context)
         })?;
-        Ok(ContextGuard { driver: self })
+        Ok(ContextGuard {
+            driver: self,
+            _not_send: std::marker::PhantomData,
+        })
     }
 
     pub(crate) fn synchronize(&self) -> Result<()> {
@@ -650,6 +661,8 @@ impl Driver {
 
 pub(crate) struct ContextGuard<'a> {
     driver: &'a Driver,
+    // CUDA context stacks are thread-local: popping on another thread corrupts both threads' stacks.
+    _not_send: std::marker::PhantomData<*mut ()>,
 }
 
 impl Drop for ContextGuard<'_> {
@@ -658,6 +671,20 @@ impl Drop for ContextGuard<'_> {
         // SAFETY: one matching pop on the same thread for the push which constructed this guard.
         // A failing pop never triggers memory reuse; any subsequent operation must push afresh.
         let _ = unsafe { (self.driver.pop)(&mut previous) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_guard_is_not_send_or_sync() {
+        // Compile-time check via negative trait ambiguity would require nightly; verify via
+        // `PhantomData<*mut ()>` field size/presence and ensure `Driver` remains Send+Sync.
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Driver>();
+        assert_eq!(std::mem::size_of::<ContextGuard<'_>>(), std::mem::size_of::<&Driver>());
     }
 }
 

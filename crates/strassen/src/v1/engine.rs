@@ -632,14 +632,15 @@ impl Engine {
         None
     }
 
-    /// Reclaim idle VMM driver pages on GPU (e.g. between UNet denoising and VAE decoding on
-    /// constrained 6 GiB GPUs). No-op on CPU or when VMM streaming is disabled.
+    /// Reclaim all idle, unpinned VMM pages on GPU (e.g. between UNet denoising and VAE decoding on
+    /// constrained 6 GiB GPUs), draining any pending retired fences first. No-op on CPU or when VMM
+    /// streaming is disabled.
     pub fn reclaim_driver_room(&self) {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(c) = &self.backend
             && c.varena_device.is_some()
         {
-            let _ = varena::make_driver_room(c.device);
+            let _ = varena::reclaim_idle(c.device, true);
         }
     }
 
@@ -1569,7 +1570,8 @@ impl CudaEngineInner {
     }
 
     /// End the currently open capture segment, store its instantiated `CUgraphExec` in `slot`,
-    /// drop `cap_guard`, and immediately launch the segment so the capture step also executes.
+    /// drop `cap_guard`, and immediately launch the segment under `varena::enter_replay` so the
+    /// capture step also executes while respecting `varena`'s capture/replay exclusion contract.
     pub(crate) fn end_and_launch_capture_segment(
         &self,
         slot: usize,
@@ -1581,6 +1583,11 @@ impl CudaEngineInner {
         };
         drop(cap_guard);
         end_res?;
+        let _replay_guard = if self.varena_device.is_some() {
+            Some(varena::enter_replay(self.device).map_err(map_varena_err)?)
+        } else {
+            None
+        };
         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.launch_block_graph(slot)
     }
@@ -1594,8 +1601,14 @@ impl CudaEngineInner {
         drop(cap_guard);
     }
 
-    /// Replay a previously captured `CUgraphExec` slot on the compute stream.
+    /// Replay a previously captured `CUgraphExec` slot on the compute stream under
+    /// `varena::enter_replay` so concurrent graph capture waits for replay to finish.
     pub(crate) fn launch_graph(&self, slot: usize) -> Result<()> {
+        let _replay_guard = if self.varena_device.is_some() {
+            Some(varena::enter_replay(self.device).map_err(map_varena_err)?)
+        } else {
+            None
+        };
         let rt = self.runtime.try_lock().map_err(|_| {
             Error::Schedule("cannot launch CUDA graph while capture holds runtime lock".into())
         })?;

@@ -1127,7 +1127,7 @@ pub(crate) fn run_anima_real_gpu_pipeline<W: Write + Send>(
 
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
-        let _ = strassen::alloc::make_driver_room(ev_dev);
+        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
         Some(WarmRunner::Anima(runner)) => *runner,

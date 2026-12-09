@@ -626,7 +626,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         );
         let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
         if let Some(ev_dev) = evicted_device {
-            let _ = strassen::alloc::make_driver_room(ev_dev);
+            let _ = strassen::alloc::reclaim_idle(ev_dev, true);
         }
         let mut warm = match cached {
             Some(WarmRunner::Flux2(runner)) => *runner,
@@ -743,7 +743,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     // Constrained-VRAM fallback (< 24 GiB): drop any cached runner and serialize VAE encode ->
     // DiT denoise -> drop DiT -> VAE decode so DiT and VAE never overlap in VRAM.
     if let Some(ev_dev) = warm_cache.clear() {
-        let _ = strassen::alloc::make_driver_room(ev_dev);
+        let _ = strassen::alloc::reclaim_idle(ev_dev, true);
     }
 
     let encoded_refs: Option<flux_2::EncodedReferences> = if !extras.references.is_empty() {
@@ -771,7 +771,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         )?;
         drop(flux2_vae);
         drop(vae_enc_engine);
-        let _ = strassen::alloc::make_driver_room(device);
+        let _ = strassen::alloc::reclaim_idle(device, true);
         Some(encoded)
     } else {
         None
@@ -785,7 +785,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         writer,
     )?;
     drop(runner);
-    let _ = strassen::alloc::make_driver_room(device);
+    let _ = strassen::alloc::reclaim_idle(device, true);
     if cancelled || cancel_flag.load(Ordering::Acquire) {
         return Ok((Vec::new(), true, peak_vram_bytes));
     }
