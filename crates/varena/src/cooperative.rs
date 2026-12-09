@@ -443,7 +443,7 @@ impl Donor for Native {
             total
         } else if free < reserve && grew {
             // A shortage that outlasts a give is met in a few ticks, not one gigabyte a tick.
-            ((2 * reserve - free) << self.short.min(total.leading_zeros())).min(total)
+            escalated_shortfall(reserve, free, total, self.short)
         } else {
             0
         };
@@ -454,5 +454,40 @@ impl Donor for Native {
             self.asked = true;
         }
         if want != 0 || gave { Look::Short } else { Look::Sample }
+    }
+}
+
+fn escalated_shortfall(reserve: u64, free: u64, total: u64, short: u32) -> u64 {
+    let base = reserve.saturating_mul(2).saturating_sub(free);
+    let scaled = if short >= 64 || base > (u64::MAX >> short) {
+        u64::MAX
+    } else {
+        base << short
+    };
+    scaled.min(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escalated_shortfall_saturates_without_overflow_for_small_vram() {
+        let total = 512u64 << 20; // < 1 GiB
+        let reserve = (total / 16).max(512 << 20);
+        for short in 0..=80 {
+            let want = escalated_shortfall(reserve, 0, total, short);
+            assert_eq!(want, total);
+        }
+        let normal_total = 24u64 << 30;
+        let normal_reserve = normal_total / 16;
+        assert_eq!(
+            escalated_shortfall(normal_reserve, normal_reserve / 2, normal_total, 0),
+            normal_reserve * 2 - normal_reserve / 2
+        );
+        assert_eq!(
+            escalated_shortfall(normal_reserve, normal_reserve / 2, normal_total, 64),
+            normal_total
+        );
     }
 }

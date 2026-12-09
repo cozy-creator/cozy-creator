@@ -14,7 +14,7 @@ use std::os::fd::{IntoRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::time::{Duration, Instant};
 
 const ROWS: usize = 32;
@@ -125,17 +125,18 @@ impl Drop for MappedPage {
 pub struct Table {
     page: MappedPage,
     fd: RawFd,
+    pid: u32,
     own: AtomicIsize,
 }
 
 impl Drop for Table {
     fn drop(&mut self) {
-        if self.fd >= 0 {
+        if self.fd >= 0 && self.pid == std::process::id() {
             hold_descriptors();
-            for slot in &FDS {
-                let _ = slot.compare_exchange(self.fd, -1, Relaxed, Relaxed);
-            }
-            // SAFETY: owned descriptor opened in `Table::open_named`, closed once here.
+            unregister_descriptor_locked(self.fd);
+            // SAFETY: owned descriptor opened in `Table::open_named` in this process, closed once
+            // here; in a forked child `fork_child` already closed it and `self.pid != process::id()`,
+            // so a reused fd in the child is never closed.
             unsafe { libc::close(self.fd) };
             release_descriptors();
         }
@@ -269,19 +270,25 @@ impl Table {
         // `MappedPage::drop`, and every field is an atomic.
         let page = MappedPage(std::ptr::NonNull::new(mapping.cast::<Page>()).expect("non-null mmap"));
         arm_fork_hooks();
-        hold_descriptors();
-        let locks = open();
-        let registered = locks.map(|file| {
-            let fd = file.into_raw_fd();
-            FDS.iter().find(|slot| slot.load(Relaxed) < 0).inspect(|slot| slot.store(fd, Relaxed));
-            fd
-        });
-        release_descriptors();
-        let fd = registered?;
-        Ok(Self { page, fd, own: AtomicIsize::new(-1) })
+        let fd = loop {
+            let fork_gen = FORK_GEN.load(Acquire);
+            let file = open()?;
+            let raw = file.into_raw_fd();
+            if register_descriptor_if_same_gen(raw, fork_gen) {
+                break raw;
+            }
+            // A concurrent `fork()` ran while `open()` was in flight; close this description so
+            // we never acquire an OFD lock on a description the forked child may have inherited.
+            // SAFETY: `raw` is exclusively owned here and was never registered or shared.
+            unsafe { libc::close(raw) };
+        };
+        Ok(Self { page, fd, pid: std::process::id(), own: AtomicIsize::new(-1) })
     }
 
     fn lock_command(&self, command: i32, kind: i32, byte: usize) -> io::Result<i16> {
+        if self.pid != std::process::id() {
+            return Err(io::Error::other("ledger table inherited across fork"));
+        }
         // SAFETY: zero is valid for flock; OFD locks require l_pid 0.
         let mut lock: libc::flock = unsafe { std::mem::zeroed() };
         lock.l_type = kind as i16;
@@ -677,6 +684,7 @@ fn now_ns() -> u64 {
 }
 
 // Futex words are the low half of a little-endian u64.
+const _: () = assert!(cfg!(target_endian = "little"), "futex wait assumes little-endian u64");
 fn wait(word: &AtomicU64, seen: u64, timeout: Option<Duration>) {
     let time = timeout.map(|timeout| libc::timespec { tv_sec: timeout.as_secs() as i64, tv_nsec: i64::from(timeout.subsec_nanos()) });
     let time = time.as_ref().map_or(std::ptr::null(), |time| time as *const libc::timespec);
@@ -696,8 +704,25 @@ fn wake(word: &AtomicU64) {
 
 // A forked child must not keep a parent's locks alive past its death: it closes the copies,
 // which never unlocks the parent's. `exec` is covered by O_CLOEXEC.
-static FDS: [AtomicI32; 64] = [const { AtomicI32::new(-1) }; 64];
+// Stored as a growable singly-linked list of 64-fd chunks so there is no silent 64-fd cap, while
+// remaining allocation-free and async-signal-safe to traverse in `fork_child`.
+struct FdChunk {
+    fds: [AtomicI32; 64],
+    next: AtomicPtr<FdChunk>,
+}
+
+impl FdChunk {
+    const fn empty() -> Self {
+        Self {
+            fds: [const { AtomicI32::new(-1) }; 64],
+            next: AtomicPtr::new(std::ptr::null_mut()),
+        }
+    }
+}
+
+static FIRST_FDS: FdChunk = FdChunk::empty();
 static OPENING: AtomicBool = AtomicBool::new(false);
+static FORK_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn hold_descriptors() {
     while OPENING.swap(true, Acquire) { std::hint::spin_loop(); }
@@ -705,13 +730,91 @@ fn hold_descriptors() {
 fn release_descriptors() {
     OPENING.store(false, Release);
 }
+
+fn find_free_slot_locked() -> Option<&'static AtomicI32> {
+    let mut current: *const FdChunk = &FIRST_FDS;
+    while !current.is_null() {
+        // SAFETY: `FIRST_FDS` is `'static` and heap chunks are appended once and never freed.
+        let chunk = unsafe { &*current };
+        if let Some(slot) = chunk.fds.iter().find(|slot| slot.load(Relaxed) < 0) {
+            return Some(slot);
+        }
+        current = chunk.next.load(Acquire);
+    }
+    None
+}
+
+fn append_chunk_locked(new_chunk: *mut FdChunk) {
+    let mut current: *const FdChunk = &FIRST_FDS;
+    loop {
+        // SAFETY: `FIRST_FDS` is `'static` and heap chunks are appended once and never freed.
+        let chunk = unsafe { &*current };
+        let next = chunk.next.load(Acquire);
+        if next.is_null() {
+            chunk.next.store(new_chunk, Release);
+            return;
+        }
+        current = next;
+    }
+}
+
+fn register_descriptor_if_same_gen(fd: RawFd, expected_gen: u64) -> bool {
+    hold_descriptors();
+    if FORK_GEN.load(Acquire) != expected_gen {
+        release_descriptors();
+        return false;
+    }
+    if let Some(slot) = find_free_slot_locked() {
+        slot.store(fd, Relaxed);
+        release_descriptors();
+        return true;
+    }
+    release_descriptors();
+    // Allocate a new chunk outside the spinlock so `fork_prepare` never contends on the allocator.
+    let new_chunk = Box::into_raw(Box::new(FdChunk::empty()));
+    hold_descriptors();
+    append_chunk_locked(new_chunk);
+    if FORK_GEN.load(Acquire) != expected_gen {
+        release_descriptors();
+        return false;
+    }
+    // SAFETY: `new_chunk` was just allocated and linked; slot 0 is unused while we hold the lock.
+    unsafe { &*new_chunk }.fds[0].store(fd, Relaxed);
+    release_descriptors();
+    true
+}
+
+fn unregister_descriptor_locked(fd: RawFd) {
+    let mut current: *const FdChunk = &FIRST_FDS;
+    while !current.is_null() {
+        // SAFETY: `FIRST_FDS` is `'static` and heap chunks are appended once and never freed.
+        let chunk = unsafe { &*current };
+        for slot in &chunk.fds {
+            if slot.compare_exchange(fd, -1, Relaxed, Relaxed).is_ok() {
+                return;
+            }
+        }
+        current = chunk.next.load(Acquire);
+    }
+}
+
 extern "C" fn fork_prepare() { hold_descriptors(); }
-extern "C" fn fork_parent() { release_descriptors(); }
+extern "C" fn fork_parent() {
+    FORK_GEN.fetch_add(1, Release);
+    release_descriptors();
+}
 extern "C" fn fork_child() {
-    for slot in &FDS {
-        let fd = slot.swap(-1, Relaxed);
-        // SAFETY: an inherited table descriptor, closed once.
-        if fd >= 0 { unsafe { libc::close(fd) }; }
+    let mut current: *const FdChunk = &FIRST_FDS;
+    while !current.is_null() {
+        // SAFETY: `FIRST_FDS` is `'static` and heap chunks are appended once and never freed;
+        // `fork_prepare` serialized writers before `fork()`.
+        let chunk = unsafe { &*current };
+        for slot in &chunk.fds {
+            let fd = slot.swap(-1, Relaxed);
+            // SAFETY: an inherited table descriptor, closed once in the child.
+            if fd >= 0 { unsafe { libc::close(fd) }; }
+        }
+        current = chunk.next.load(Acquire);
     }
     release_descriptors();
 }
@@ -766,6 +869,7 @@ mod tests {
         Table {
             page,
             fd,
+            pid: std::process::id(),
             own: AtomicIsize::new(-1),
         }
     }
@@ -855,5 +959,69 @@ mod tests {
         assert!(parse_uuid("MIG-01234567-89ab-cdef-0123-456789abcdef").is_some());
         assert!(parse_uuid("CPU-01234567-89ab-cdef-0123-456789abcdef").is_none());
         assert!(parse_uuid("GPU-short").is_none());
+    }
+
+    #[test]
+    fn post_fork_table_skips_close_and_lock_ops_for_foreign_pid() {
+        let mut fds = [-1i32; 2];
+        // SAFETY: valid 2-element fd array for pipe().
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+
+        // Construct a Table whose recorded PID differs from the current process (simulating a
+        // forked child whose `fork_child` closed the inherited fd and another open() reused it).
+        let mut inherited = dummy_table(read_fd);
+        inherited.pid = std::process::id().wrapping_add(1);
+
+        // Lock operations must refuse to touch the unrelated reused fd (and fail closed on held_elsewhere).
+        assert!(!inherited.lock(1));
+        assert!(inherited.held_elsewhere(1));
+
+        // Dropping the inherited Table MUST NOT close `read_fd`.
+        drop(inherited);
+
+        // SAFETY: `read_fd` must still be an open valid descriptor.
+        assert_ne!(unsafe { libc::fcntl(read_fd, libc::F_GETFD) }, -1, "Table::drop closed reused fd after fork");
+        // SAFETY: clean up our test pipe descriptors.
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+    }
+
+    #[test]
+    fn fd_registry_grows_past_64_entries_and_unregisters_cleanly() {
+        let base_fd = 100_000i32;
+        let count = 80usize;
+        let fork_gen = FORK_GEN.load(Acquire);
+        for i in 0..count {
+            assert!(register_descriptor_if_same_gen(base_fd + i as i32, fork_gen));
+        }
+
+        // Verify all 80 fds are present in the chunk chain (proving growth beyond the initial 64-slot chunk).
+        hold_descriptors();
+        let mut found = 0usize;
+        let mut cur: *const FdChunk = &FIRST_FDS;
+        while !cur.is_null() {
+            // SAFETY: static/leaked chunk chain protected by `hold_descriptors`.
+            let chunk = unsafe { &*cur };
+            for slot in &chunk.fds {
+                let v = slot.load(Relaxed);
+                if v >= base_fd && v < base_fd + count as i32 {
+                    found += 1;
+                }
+            }
+            cur = chunk.next.load(Acquire);
+        }
+        assert_eq!(found, count);
+
+        for i in 0..count {
+            unregister_descriptor_locked(base_fd + i as i32);
+        }
+        release_descriptors();
+
+        // Stale fork generation must reject registration so caller closes & retries open().
+        assert!(!register_descriptor_if_same_gen(base_fd + 999, fork_gen.wrapping_add(1)));
     }
 }

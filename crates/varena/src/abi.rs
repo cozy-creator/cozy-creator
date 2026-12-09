@@ -489,7 +489,7 @@ pub unsafe extern "C" fn vr_v1_region_borrow_host_parts(
 ) -> i32 {
     boundary(|| {
         let parts = unsafe { slice(parts, count) };
-        let (borrowed, layout) = unsafe { host_parts::Borrowed::new(parts?, drop, context)? };
+        let (borrowed, layout) = unsafe { host_parts::Borrowed::new(parts, drop, context)? };
         if out.is_null() || !out.is_aligned() || offsets.is_null() || !offsets.is_aligned() {
             return Err(invalid("null or unaligned host parts output"));
         }
@@ -1328,5 +1328,76 @@ mod tests {
             )
         };
         assert_eq!(status, INVALID);
+    }
+
+    #[test]
+    fn borrow_host_parts_drops_context_on_invalid_parts_slice_and_zeros_gaps() {
+        unsafe extern "C" fn mark_dropped(ctx: *mut c_void) {
+            // SAFETY: `ctx` points to a valid `AtomicBool` owned by this test.
+            unsafe { &*(ctx as *const std::sync::atomic::AtomicBool) }
+                .store(true, Ordering::Release);
+        }
+
+        // Null `parts` with `count > 0` fails `slice(parts, count)` — `drop(context)` MUST still run!
+        let dropped = std::sync::atomic::AtomicBool::new(false);
+        let mut out = 123u64;
+        let mut offset = 456u64;
+        // SAFETY: `parts` is null with count=1 (rejected by `slice`), outputs remain unchanged, and
+        // `drop(context)` must still be invoked once.
+        let status = unsafe {
+            vr_v1_region_borrow_host_parts(
+                0,
+                std::ptr::null(),
+                1,
+                &mut offset,
+                mark_dropped,
+                (&raw const dropped as *mut std::sync::atomic::AtomicBool).cast(),
+                &mut out,
+            )
+        };
+        assert_eq!(status, INVALID);
+        assert!(dropped.load(Ordering::Acquire), "drop(context) leaked on slice error");
+        assert_eq!(out, 123, "vr_v1_region_borrow_host_parts must leave out unchanged on failure");
+        assert_eq!(offset, 456, "vr_v1_region_borrow_host_parts must leave offsets unchanged on failure");
+
+        // `Borrowed::read` must zero alignment gaps between 256-byte-aligned parts and trailing gaps.
+        let a = [0xAAu8; 5];
+        let b = [0xBBu8; 3];
+        let parts = [
+            host_parts::HostPart { data: a.as_ptr(), bytes: a.len() },
+            host_parts::HostPart { data: b.as_ptr(), bytes: b.len() },
+        ];
+        let dropped_read = std::sync::atomic::AtomicBool::new(false);
+        // SAFETY: `parts` point to live byte arrays for the lifetime of `borrowed`.
+        let (borrowed, layout) = unsafe {
+            host_parts::Borrowed::new(
+                Ok(&parts),
+                mark_dropped,
+                (&raw const dropped_read as *mut std::sync::atomic::AtomicBool).cast(),
+            )
+        }
+        .expect("valid borrowed parts");
+        assert_eq!(layout, vec![0, 256]);
+        assert_eq!(borrowed.len(), 259);
+
+        // Pre-fill destination with sentinel 0xCC to catch any stale unzeroed gap bytes.
+        let mut dst = vec![0xCCu8; 300];
+        // SAFETY: `dst` has 300 writable bytes.
+        unsafe { borrowed.read(0, dst.as_mut_ptr(), dst.len()) };
+        assert_eq!(&dst[0..5], &[0xAA; 5]);
+        assert!(dst[5..256].iter().all(|&byte| byte == 0), "alignment gap must be zeroed");
+        assert_eq!(&dst[256..259], &[0xBB; 3]);
+        assert!(dst[259..300].iter().all(|&byte| byte == 0), "trailing gap must be zeroed");
+
+        // Sub-window read starting inside the gap must also zero leading & trailing gap bytes.
+        let mut sub = vec![0xDDu8; 20];
+        // SAFETY: `sub` has 20 writable bytes.
+        unsafe { borrowed.read(250, sub.as_mut_ptr(), sub.len()) };
+        assert!(sub[0..6].iter().all(|&byte| byte == 0), "leading gap in sub-window must be zeroed");
+        assert_eq!(&sub[6..9], &[0xBB; 3]);
+        assert!(sub[9..20].iter().all(|&byte| byte == 0), "trailing gap in sub-window must be zeroed");
+
+        drop(borrowed);
+        assert!(dropped_read.load(Ordering::Acquire));
     }
 }

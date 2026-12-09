@@ -374,7 +374,7 @@ pub(super) fn poll(state: &mut State, fences: &crate::fence::Fences) {
 /// Only already-submitted owner releases, never a callback or future preemption.
 pub(super) fn pending_events(
     state: &State,
-    fences: &crate::fence::Fences,
+    fences: &mut crate::fence::Fences,
     page: usize,
     wanted: usize,
     events: &mut Vec<usize>,
@@ -386,7 +386,7 @@ pub(super) fn pending_events(
                 return;
             }
             if let PageLife::Pending(id, sequence) = held_page.life {
-                fences.events(&[(id, sequence)], events);
+                fences.begin_wait(&[(id, sequence)], events);
                 selected += page;
             }
         }

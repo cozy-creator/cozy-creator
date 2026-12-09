@@ -1469,9 +1469,10 @@ impl Device {
 
     // Events whose completion would free `limit` bytes of whole segments and released pages.
     // Each is already submitted: no live allocation, graph reference or owner action is awaited.
-    fn pending_events(&self, state: &State, limit: usize, exclude: Option<PoolId>) -> Vec<usize> {
-        let fences = self.fences();
-        let (mut events, mut bytes) = (Vec::new(), 0usize);
+    fn pending_events(&'static self, state: &State, limit: usize, exclude: Option<PoolId>) -> reclaim::EventLease {
+        let mut fences = self.fences();
+        let mut lease = reclaim::EventLease::new(self);
+        let mut bytes = 0usize;
         for (base, segment) in &state.segments {
             if bytes >= limit {
                 break;
@@ -1488,19 +1489,19 @@ impl Device {
             if !idle && segment.chunks.len() == 1 && !blocks.clone().all(|(_, block)| matches!(block.life, Life::Ready | Life::Pending)) {
                 continue;
             }
-            let before = events.len();
+            let before = lease.events.len();
             for (_, block) in &mut blocks {
-                fences.events(&block.waits, &mut events);
+                fences.begin_wait(&block.waits, &mut lease.events);
             }
             if let Some(pool) = pool {
-                fences.events(&pool.waits, &mut events);
+                fences.begin_wait(&pool.waits, &mut lease.events);
             }
-            if events.len() != before {
+            if lease.events.len() != before {
                 bytes += segment.bytes;
             }
         }
-        cache::pending_events(state, &fences, self.page(), limit.saturating_sub(bytes), &mut events);
-        events
+        cache::pending_events(state, &mut fences, self.page(), limit.saturating_sub(bytes), &mut lease.events);
+        lease
     }
 }
 
@@ -1512,6 +1513,29 @@ pub fn initialize(device: i32) -> Result<()> {
 /// One GPU's driver and working address space, once.
 pub(crate) fn open(ordinal: i32) -> Result<&'static Device> {
     initialize_owner(ordinal)
+}
+
+fn reserve_arena_va(
+    total: usize,
+    page: usize,
+    mut reserve: impl FnMut(usize) -> Result<u64>,
+) -> Result<(u64, usize)> {
+    // Prefer 8x VRAM for minimal VA fragmentation, falling back to 4x -> 2x -> 1x on constrained
+    // VA environments (WDDM, 8x H200 single-process, or restricted virtual address limits).
+    let mut last_err = None;
+    for mult in [8usize, 4, 2, 1] {
+        let Some(raw) = total.checked_mul(mult) else {
+            continue;
+        };
+        let Ok(bytes) = rounded(raw, page) else {
+            continue;
+        };
+        match reserve(bytes) {
+            Ok(base) => return Ok((base, bytes)),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or(Error::Invalid("virtual arena size overflow")))
 }
 
 fn initialize_owner(ordinal: i32) -> Result<&'static Device> {
@@ -1533,13 +1557,7 @@ fn initialize_owner(ordinal: i32) -> Result<&'static Device> {
     let (base, bytes) = {
         let _context = driver.enter()?;
         let (_, total) = driver.memory_info()?;
-        let bytes = rounded(
-            total
-                .checked_mul(8)
-                .ok_or(Error::Invalid("virtual arena size overflow"))?,
-            page,
-        )?;
-        (driver.reserve(bytes)?, bytes)
+        reserve_arena_va(total, page, |bytes| driver.reserve(bytes))?
     };
     device.lock()?.addresses.insert(base, bytes);
     device.page.store(page, Ordering::Release);
@@ -2134,20 +2152,21 @@ pub(crate) fn wait_pending(device: i32, want: usize, keep: Option<PoolId>) -> Re
     let Some(owner) = existing(device)? else {
         return Ok(false);
     };
-    let (events, hold) = {
+    let (lease, hold) = {
         let gate = crate::gate(device)?;
         gate.not_capturing()?;
         let mut state = owner.lock()?;
         let _context = owner.driver().enter()?;
         let polled = owner.poll(&mut state);
         polled.map_err(|error| owner.fail(&mut state, error))?;
-        let events = owner.pending_events(&state, want, keep);
-        if events.is_empty() {
+        let lease = owner.pending_events(&state, want, keep);
+        if lease.is_empty() {
             return Ok(false);
         }
-        (events, gate.hold()?)
+        (lease, gate.hold()?)
     };
-    reclaim::wait_outside(owner, &events, false)?;
+    reclaim::wait_outside(owner, lease.as_slice(), false)?;
+    drop(lease);
     drop(hold);
     Ok(true)
 }
@@ -3115,5 +3134,29 @@ mod tests {
         assert!(err.is_err());
         assert!(!state.pools[&pool].in_use);
         assert!(!state.pools[&pool].prepared);
+    }
+
+    #[test]
+    fn reserve_arena_va_falls_back_from_8x_to_4x_2x_1x() {
+        let page = 2 << 20;
+        let total = 24usize << 30;
+        let mut tried = Vec::new();
+        let (base, bytes) = reserve_arena_va(total, page, |req| {
+            tried.push(req);
+            if req > 2 * total {
+                Err(Error::OutOfMemory { requested_bytes: req })
+            } else {
+                Ok(0x7000_0000_0000)
+            }
+        })
+        .expect("2x fallback must succeed");
+        assert_eq!(base, 0x7000_0000_0000);
+        assert_eq!(bytes, 2 * total);
+        assert_eq!(tried, vec![8 * total, 4 * total, 2 * total]);
+
+        // All tiers failing returns the final driver error cleanly.
+        let err = reserve_arena_va(total, page, |req| Err(Error::OutOfMemory { requested_bytes: req }))
+            .unwrap_err();
+        assert!(matches!(err, Error::OutOfMemory { requested_bytes } if requested_bytes == total));
     }
 }

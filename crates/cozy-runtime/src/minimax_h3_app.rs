@@ -2371,7 +2371,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
     let cached = if let Some(cache) = warm_cache {
         let (hit, evicted_device) = cache.take_matching_or_evict(&warm_key);
         if let Some(ev_dev) = evicted_device {
-            let _ = strassen::alloc::make_driver_room(ev_dev);
+            let _ = strassen::alloc::reclaim_idle(ev_dev, true);
         }
         hit
     } else {
