@@ -406,77 +406,41 @@ impl PH3ImageConfig {
     /// Snap an aspect ratio `(aspect_w, aspect_h)` at `megapixels` onto the 32-px grid, validating
     /// `megapixels ∈ [1.0..=16.0]`, `aspect ∈ [1/4..=4/1]`, and sides in `[256..=8192]`.
     pub fn snap_canvas(&self, aspect_w: f64, aspect_h: f64, megapixels: f64) -> Result<(u32, u32)> {
-        if !aspect_w.is_finite() || !aspect_h.is_finite() || aspect_w <= 0.0 || aspect_h <= 0.0 {
-            return Err(MinimaxH3Error::InvalidRequest(format!(
-                "p-h3-image aspect ratio ({aspect_w}:{aspect_h}) must be positive and finite"
-            )));
-        }
-        if !megapixels.is_finite()
-            || megapixels < self.min_megapixels
-            || megapixels > self.max_megapixels
-        {
-            return Err(MinimaxH3Error::InvalidRequest(format!(
-                "p-h3-image megapixels ({megapixels}) must be in [{}..={}]",
-                self.min_megapixels, self.max_megapixels
-            )));
-        }
-        let ratio = aspect_w / aspect_h;
-        if ratio < self.min_aspect - 1e-9 || ratio > self.max_aspect + 1e-9 {
-            return Err(MinimaxH3Error::InvalidRequest(format!(
-                "p-h3-image aspect ratio ({ratio:.4}) outside [{:.4}..={:.4}] (1:4..=4:1)",
-                self.min_aspect, self.max_aspect
-            )));
-        }
-        let pixels = megapixels * (PH3_IMAGE_MEGAPIXEL as f64);
-        let g = f64::from(self.grid);
-        let w = ((((pixels * ratio).sqrt() / g).round_ties_even() as u32) * self.grid)
-            .clamp(self.min_side, self.max_side);
-        let h = ((((pixels / ratio).sqrt() / g).round_ties_even() as u32) * self.grid)
-            .clamp(self.min_side, self.max_side);
-        Ok((w, h))
+        let spec = strassen_media::aspect::AspectGridSpec {
+            grid: self.grid,
+            min_side: self.min_side,
+            max_side: self.max_side,
+            min_megapixels: self.min_megapixels,
+            max_megapixels: self.max_megapixels,
+            min_aspect: self.min_aspect,
+            max_aspect: self.max_aspect,
+        };
+        spec.snap_canvas(aspect_w, aspect_h, megapixels)
+            .map_err(|e| MinimaxH3Error::InvalidRequest(format!("p-h3-image {e}")))
     }
 }
 
 /// Scale `(width, height)` at its own ratio into `[low_pixels..=high_pixels]`, rounding both sides
 /// to `PH3_IMAGE_GRID = 32` (exact port of `p_h3_image/model.py::size_in_range`).
 pub fn size_in_range(width: u32, height: u32, low_pixels: u64, high_pixels: u64) -> Result<(u32, u32)> {
-    if width == 0 || height == 0 || low_pixels == 0 || low_pixels > high_pixels {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "size_in_range invalid args: ({width}x{height}), [{low_pixels}..={high_pixels}]"
-        )));
-    }
-    let area = (f64::from(width)) * (f64::from(height));
-    let clamped = area.clamp(low_pixels as f64, high_pixels as f64);
-    let scale = (clamped / area).sqrt();
-    let g = f64::from(PH3_IMAGE_GRID);
-    let w = (((f64::from(width) * scale / g).round_ties_even() as u32) * PH3_IMAGE_GRID)
-        .max(PH3_IMAGE_GRID);
-    let h = (((f64::from(height) * scale / g).round_ties_even() as u32) * PH3_IMAGE_GRID)
-        .max(PH3_IMAGE_GRID);
-    Ok((w, h))
+    Ok(strassen_media::aspect::size_in_range(
+        width,
+        height,
+        low_pixels,
+        high_pixels,
+        PH3_IMAGE_GRID,
+    )?)
 }
 
 /// Resize `(width, height)` to approximately `target_pixels` on the 32-px grid, keeping the size
 /// unchanged if already on-grid and within ±20% of `target_pixels` (`p_h3_image/model.py::size_at_area`).
 pub fn size_at_area(width: u32, height: u32, target_pixels: u64) -> Result<(u32, u32)> {
-    if width == 0 || height == 0 || target_pixels == 0 {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "size_at_area invalid args: ({width}x{height}), target={target_pixels}"
-        )));
-    }
-    let area = (f64::from(width)) * (f64::from(height));
-    let tp = target_pixels as f64;
-    if width.is_multiple_of(PH3_IMAGE_GRID)
-        && height.is_multiple_of(PH3_IMAGE_GRID)
-        && (0.8 * tp..=1.2 * tp).contains(&area)
-    {
-        return Ok((width, height));
-    }
-    let ratio = f64::from(width) / f64::from(height);
-    let g = f64::from(PH3_IMAGE_GRID);
-    let w = ((((tp * ratio).sqrt() / g).round_ties_even() as u32) * PH3_IMAGE_GRID).max(PH3_IMAGE_GRID);
-    let h = ((((tp / ratio).sqrt() / g).round_ties_even() as u32) * PH3_IMAGE_GRID).max(PH3_IMAGE_GRID);
-    Ok((w, h))
+    Ok(strassen_media::aspect::size_at_area(
+        width,
+        height,
+        target_pixels,
+        PH3_IMAGE_GRID,
+    )?)
 }
 
 // ============================================================================

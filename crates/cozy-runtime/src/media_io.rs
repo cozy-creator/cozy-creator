@@ -9,8 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use flate2::Compression;
-use flate2::write::ZlibEncoder;
 use serde_json::Value;
 use strassen::model::RunCallbacks;
 use strassen::{Error, Result};
@@ -199,118 +197,19 @@ fn parse_dim(
 }
 
 fn decode_file_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
-    // Fast pure-Rust path for lossless VP8L WebP files.
-    if let Ok(raw) = std::fs::read(path)
-        && raw.len() >= 12
-        && &raw[0..4] == b"RIFF"
-        && &raw[8..12] == b"WEBP"
-        && let Ok((rgba, w, h)) = sdxl::png::decode_webp_lossless_rgba(&raw)
-    {
-        return Ok((w, h, rgba));
-    }
-    let probe = minimax_h3::mux::Mp4Reader::probe(path)
-        .map_err(|e| Error::Config(format!("failed to probe image {:?}: {e}", path)))?;
-    let out = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-i"])
-        .arg(path)
-        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
-        .output()?;
-    if !out.status.success() {
-        return Err(Error::Config(format!(
-            "ffmpeg RGBA decode failed for {:?}: {}",
-            path,
-            String::from_utf8_lossy(&out.stderr)
-        )));
-    }
-    let expected = (probe.width as usize) * (probe.height as usize) * 4;
-    if out.stdout.len() != expected {
-        return Err(Error::Config(format!(
-            "decoded RGBA bytes ({}) != {}x{}x4 ({expected}) for {:?}",
-            out.stdout.len(),
-            probe.width,
-            probe.height,
-            path
-        )));
-    }
-    Ok((probe.width, probe.height, out.stdout))
+    strassen_media::image::decode_image_file_rgba(path)
+        .map_err(|e| Error::Config(format!("failed to decode RGBA image {:?}: {e}", path)))
 }
 
 fn decode_file_rgb(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
-    if let Ok(raw) = std::fs::read(path)
-        && raw.len() >= 12
-        && &raw[0..4] == b"RIFF"
-        && &raw[8..12] == b"WEBP"
-        && let Ok((rgba, w, h)) = sdxl::png::decode_webp_lossless_rgba(&raw)
-    {
-        let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-        for px in rgba.as_chunks::<4>().0 {
-            rgb.extend_from_slice(&px[..3]);
-        }
-        return Ok((w, h, rgb));
-    }
-    let probe = minimax_h3::mux::Mp4Reader::probe(path)
-        .map_err(|e| Error::Config(format!("failed to probe image {:?}: {e}", path)))?;
-    let out = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-i"])
-        .arg(path)
-        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
-        .output()?;
-    if !out.status.success() {
-        return Err(Error::Config(format!(
-            "ffmpeg RGB decode failed for {:?}: {}",
-            path,
-            String::from_utf8_lossy(&out.stderr)
-        )));
-    }
-    let expected = (probe.width as usize) * (probe.height as usize) * 3;
-    if out.stdout.len() != expected {
-        return Err(Error::Config(format!(
-            "decoded RGB bytes ({}) != {}x{}x3 ({expected}) for {:?}",
-            out.stdout.len(),
-            probe.width,
-            probe.height,
-            path
-        )));
-    }
-    Ok((probe.width, probe.height, out.stdout))
+    strassen_media::image::decode_image_file_rgb(path)
+        .map_err(|e| Error::Config(format!("failed to decode RGB image {:?}: {e}", path)))
 }
 
 /// Pure-Rust 8-bit RGBA PNG encoder (`color_type = 6`, zlib IDAT, IEEE-802.3 CRC32).
 pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
-    let row_bytes = (width as usize)
-        .checked_mul(4)
-        .ok_or_else(|| Error::Config("RGBA PNG row byte count overflow".into()))?;
-    let expected = row_bytes
-        .checked_mul(height as usize)
-        .ok_or_else(|| Error::Config("RGBA PNG total byte count overflow".into()))?;
-    if width == 0 || height == 0 || rgba.len() != expected {
-        return Err(Error::Config(format!(
-            "invalid PNG RGBA buffer: {width}x{height} expects {expected} bytes, got {}",
-            rgba.len()
-        )));
-    }
-
-    let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
-    for y in 0..(height as usize) {
-        raw_scanlines.push(0u8);
-        raw_scanlines.extend_from_slice(&rgba[y * row_bytes..(y + 1) * row_bytes]);
-    }
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(&raw_scanlines)?;
-    let compressed = encoder.finish()?;
-
-    let mut out = Vec::with_capacity(64 + compressed.len());
-    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // bit_depth = 8
-    ihdr[9] = 6; // color_type = 6 (RGBA)
-    write_png_chunk(&mut out, b"IHDR", &ihdr);
-    write_png_chunk(&mut out, b"IDAT", &compressed);
-    write_png_chunk(&mut out, b"IEND", &[]);
-    Ok(out)
+    strassen_media::image::encode_png_rgba(rgba, width, height)
+        .map_err(|e| Error::Config(e.to_string()))
 }
 
 /// Encode RGB8 pixels in the requested [`ImageFormat`] (`png` or lossless `webp`).
@@ -321,12 +220,10 @@ pub fn encode_rgb_with_format(
     format: ImageFormat,
 ) -> Result<Vec<u8>> {
     match format {
-        ImageFormat::Png => {
-            sdxl::png::encode_png_rgb(rgb, width, height).map_err(|e| Error::Kernel(e.to_string()))
-        }
-        ImageFormat::Webp => {
-            sdxl::png::encode_webp_rgb(rgb, width, height).map_err(|e| Error::Kernel(e.to_string()))
-        }
+        ImageFormat::Png => strassen_media::image::encode_png_rgb(rgb, width, height)
+            .map_err(|e| Error::Kernel(e.to_string())),
+        ImageFormat::Webp => strassen_media::image::encode_webp_rgb(rgb, width, height)
+            .map_err(|e| Error::Kernel(e.to_string())),
     }
 }
 
@@ -339,27 +236,9 @@ pub fn encode_rgba_with_format(
 ) -> Result<Vec<u8>> {
     match format {
         ImageFormat::Png => encode_png_rgba(rgba, width, height),
-        ImageFormat::Webp => sdxl::png::encode_webp_rgba(rgba, width, height)
+        ImageFormat::Webp => strassen_media::image::encode_webp_rgba(rgba, width, height)
             .map_err(|e| Error::Kernel(e.to_string())),
     }
-}
-
-fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(chunk_type);
-    out.extend_from_slice(data);
-    let mut crc = 0xffff_ffff_u32;
-    for &b in chunk_type.iter().chain(data.iter()) {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xedb8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    out.extend_from_slice(&(!crc).to_be_bytes());
 }
 
 /// Bridge `strassen::model::RunCallbacks` to TensorD `Event::Progress` IPC frames + cooperative

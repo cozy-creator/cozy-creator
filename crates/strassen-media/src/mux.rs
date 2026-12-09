@@ -1,0 +1,2067 @@
+//! Pure-Rust video/audio crossfaders, shot-cut detector, WAV PCM decoder, and (under
+//! `feature = "ffmpeg"`) hardened streaming BT.709 H.264/AAC [`Mp4StreamWriter`],
+//! [`Mp4Reader`], and packet-copy [`splice_mp4_packet_copy`].
+//!
+//! Security hardening across all `ffmpeg` / `ffprobe` paths:
+//! - Explicit `file:<path>` `OsString` arguments paired with `-protocol_whitelist file[,pipe]`
+//!   (blocking leading-`-` option injection and protocol-prefix injection).
+//! - Symlink rejection (`reject_if_symlink`) + atomic `O_NOFOLLOW` + `create_new(true)` file
+//!   creation (`create_new_file_no_follow`).
+//! - Private `0o700` RAII temporary working directories (`TempDirGuard::create_private`) for
+//!   intermediate mux/splice files.
+//! - Output-path aliasing checks and drained `stderr` threads (zero pipe deadlocks).
+
+use std::f64::consts::FRAC_PI_2;
+#[cfg(feature = "ffmpeg")]
+use std::collections::BTreeMap;
+#[cfg(feature = "ffmpeg")]
+use std::ffi::{OsStr, OsString};
+#[cfg(feature = "ffmpeg")]
+use std::fs::{self, DirBuilder, File, OpenOptions};
+#[cfg(feature = "ffmpeg")]
+use std::io::{BufWriter, ErrorKind, Read, Write};
+#[cfg(feature = "ffmpeg")]
+use std::path::{Path, PathBuf};
+#[cfg(feature = "ffmpeg")]
+use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
+#[cfg(feature = "ffmpeg")]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "ffmpeg")]
+use std::thread::{self, JoinHandle};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{MediaError, Result};
+
+/// Default shot-cut picture block-mean MAD threshold (`0.08`).
+pub const SHOT_CUT_MIN_PICTURE_MAD: f64 = 0.08;
+/// Default shot-cut 16-bin RGB histogram total-variation threshold (`0.10`).
+pub const SHOT_CUT_MIN_COLOUR_TV: f64 = 0.10;
+/// Default shot-cut median outlier multiplier (`4.0`).
+pub const SHOT_CUT_OUTLIER_MULT: f64 = 4.0;
+/// Default target long-side resolution for shot-cut block-mean downsampling (`64`).
+pub const SHOT_CUT_TARGET_SIDE: usize = 64;
+/// Default shot-cut flash guard window in frames (`4`).
+pub const SHOT_CUT_FLASH_GUARD_FRAMES: usize = 4;
+
+#[cfg(feature = "ffmpeg")]
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+// ============================================================================
+// Pure-Rust Video & Audio Crossfaders
+// ============================================================================
+
+/// Sample-grid phase convention for equal-power `cos`/`sin` half-pi audio crossfades.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioCrossfadePhase {
+    /// Open-interval grid `theta[i] = ((i + 1) / (N + 1)) * (pi / 2)` (MiniMax-H3 `shot.py`).
+    OpenInterval,
+    /// Midpoint grid `theta[i] = ((i + 0.5) / N) * (pi / 2)` (LTX-2.5 `edits.py`).
+    Midpoint,
+}
+
+/// Linear RGB8 blend of `amount` of `made` over `own` (`own * (1 - amount) + made * amount`).
+///
+/// When `round == true` (MiniMax-H3), rounds to nearest integer; when `round == false` (LTX-2.5),
+/// truncates via `as u8` after clamping to `[0.0, 255.0]`.
+pub fn blend_rgb8_frame(own: &[u8], made: &[u8], amount: f32, round: bool) -> Result<Vec<u8>> {
+    if own.len() != made.len() {
+        return Err(MediaError::Geometry(format!(
+            "blend_rgb8_frame length mismatch: own={} vs made={}",
+            own.len(),
+            made.len()
+        )));
+    }
+    if !amount.is_finite() {
+        return Err(MediaError::Config(format!(
+            "blend_rgb8_frame amount ({amount}) must be finite"
+        )));
+    }
+    let a = amount.clamp(0.0, 1.0);
+    if a >= 1.0 {
+        return Ok(made.to_vec());
+    }
+    if a <= 0.0 {
+        return Ok(own.to_vec());
+    }
+    let inv = 1.0 - a;
+    if round {
+        Ok(own
+            .iter()
+            .zip(made.iter())
+            .map(|(&o, &m)| (inv * f32::from(o) + a * f32::from(m)).round().clamp(0.0, 255.0) as u8)
+            .collect())
+    } else {
+        Ok(own
+            .iter()
+            .zip(made.iter())
+            .map(|(&o, &m)| (f32::from(o) * inv + f32::from(m) * a).clamp(0.0, 255.0) as u8)
+            .collect())
+    }
+}
+
+/// Linear RGB8 video crossfade across `n` overlapping boundary frames:
+/// `w_k = (k + 1) / (n + 1)` for `k in 0..n`.
+pub fn crossfade_video_frames_rgb8(
+    from_frames: &[&[u8]],
+    to_frames: &[&[u8]],
+    width: u32,
+    height: u32,
+    round: bool,
+) -> Result<Vec<Vec<u8>>> {
+    if from_frames.len() != to_frames.len() {
+        return Err(MediaError::Geometry(format!(
+            "video crossfade frame count mismatch: from={} vs to={}",
+            from_frames.len(),
+            to_frames.len()
+        )));
+    }
+    let count = from_frames.len();
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let expected_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("video crossfade frame byte size overflow".into()))?;
+    if expected_bytes == 0 {
+        return Err(MediaError::Geometry(
+            "video crossfade width and height must be positive".into(),
+        ));
+    }
+    let mut blended = Vec::with_capacity(count);
+    for (idx, (&a, &b)) in from_frames.iter().zip(to_frames.iter()).enumerate() {
+        if a.len() != expected_bytes || b.len() != expected_bytes {
+            return Err(MediaError::Geometry(format!(
+                "frame {idx} byte len mismatch (from={}, to={}, expected={expected_bytes})",
+                a.len(),
+                b.len()
+            )));
+        }
+        let w = ((idx + 1) as f32) / ((count + 1) as f32);
+        blended.push(blend_rgb8_frame(a, b, w, round)?);
+    }
+    Ok(blended)
+}
+
+/// Equal-power cosine/sine crossfade across a single audio channel (`cos² + sin² == 1.0`).
+pub fn crossfade_audio_equal_power(
+    out: &[f32],
+    into: &[f32],
+    phase: AudioCrossfadePhase,
+) -> Result<Vec<f32>> {
+    if out.len() != into.len() {
+        return Err(MediaError::Geometry(format!(
+            "audio crossfade length mismatch: out={} vs into={}",
+            out.len(),
+            into.len()
+        )));
+    }
+    let n = out.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mut faded = Vec::with_capacity(n);
+    match phase {
+        AudioCrossfadePhase::OpenInterval => {
+            let denom = (n + 1) as f64;
+            for i in 0..n {
+                let theta = ((i + 1) as f64 / denom) * FRAC_PI_2;
+                let c = theta.cos() as f32;
+                let s = theta.sin() as f32;
+                faded.push(out[i] * c + into[i] * s);
+            }
+        }
+        AudioCrossfadePhase::Midpoint => {
+            let inv_n = 1.0_f64 / (n as f64);
+            for i in 0..n {
+                let turn = ((i as f64) + 0.5) * inv_n * FRAC_PI_2;
+                let v = f64::from(out[i]) * turn.cos() + f64::from(into[i]) * turn.sin();
+                faded.push(v as f32);
+            }
+        }
+    }
+    Ok(faded)
+}
+
+/// Equal-power crossfade across planar multi-channel waveforms (`[channels][samples]`).
+pub fn crossfade_audio_planar(
+    out: &[&[f32]],
+    into: &[&[f32]],
+    phase: AudioCrossfadePhase,
+) -> Result<Vec<Vec<f32>>> {
+    if out.len() != into.len() {
+        return Err(MediaError::Geometry(format!(
+            "planar audio crossfade channel mismatch: out={} vs into={}",
+            out.len(),
+            into.len()
+        )));
+    }
+    out.iter()
+        .zip(into.iter())
+        .map(|(o, i)| crossfade_audio_equal_power(o, i, phase))
+        .collect()
+}
+
+/// Equal-power cosine/sine stereo F32 audio crossfade over `[left, right]`.
+pub fn crossfade_audio_stereo_f32(
+    from: [&[f32]; 2],
+    to: [&[f32]; 2],
+    phase: AudioCrossfadePhase,
+) -> Result<[Vec<f32>; 2]> {
+    let n = from[0].len();
+    if from[1].len() != n || to[0].len() != n || to[1].len() != n {
+        return Err(MediaError::Geometry(format!(
+            "audio crossfade length mismatch: from=[{}, {}], to=[{}, {}]",
+            from[0].len(),
+            from[1].len(),
+            to[0].len(),
+            to[1].len()
+        )));
+    }
+    let left = crossfade_audio_equal_power(from[0], to[0], phase)?;
+    let right = crossfade_audio_equal_power(from[1], to[1], phase)?;
+    Ok([left, right])
+}
+
+/// Splice two stereo F32 buffers `[left, right]` with an equal-power cosine/sine overlap of
+/// `fade_samples`, returning total length `a.len() + b.len() - eff_fade`.
+pub fn splice_audio_crossfade_stereo_f32(
+    a: [&[f32]; 2],
+    b: [&[f32]; 2],
+    fade_samples: usize,
+    phase: AudioCrossfadePhase,
+) -> Result<[Vec<f32>; 2]> {
+    if a[0].len() != a[1].len() || b[0].len() != b[1].len() {
+        return Err(MediaError::Geometry(
+            "stereo left/right channel lengths must match".into(),
+        ));
+    }
+    let eff_fade = fade_samples.min(a[0].len()).min(b[0].len());
+    let a_keep = a[0].len() - eff_fade;
+    let total = a_keep + eff_fade + (b[0].len() - eff_fade);
+    let mut out_l = Vec::with_capacity(total);
+    let mut out_r = Vec::with_capacity(total);
+    out_l.extend_from_slice(&a[0][..a_keep]);
+    out_r.extend_from_slice(&a[1][..a_keep]);
+    if eff_fade > 0 {
+        let [fl, fr] = crossfade_audio_stereo_f32(
+            [&a[0][a_keep..], &a[1][a_keep..]],
+            [&b[0][..eff_fade], &b[1][..eff_fade]],
+            phase,
+        )?;
+        out_l.extend_from_slice(&fl);
+        out_r.extend_from_slice(&fr);
+    }
+    out_l.extend_from_slice(&b[0][eff_fade..]);
+    out_r.extend_from_slice(&b[1][eff_fade..]);
+    Ok([out_l, out_r])
+}
+
+/// Where an audio crossfade is placed at an edit edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioSpliceSide {
+    /// Crossfade in the held context just outside the edit (`[start - fade, start)` / `[end, end + fade)`).
+    Context,
+    /// Crossfade just inside the edit (used at a shot change where no context is held across the cut).
+    Inside,
+    /// No crossfade (used at the take's start or end).
+    None,
+}
+
+/// Splice planar `made` (`[channels][made_samples]`, whose sample `0` aligns with `sound`'s
+/// sample `at`) over `sound[..][start..end]` in place with equal-power crossfades of `fade`
+/// samples at `lead` and `tail` edges.
+#[allow(clippy::too_many_arguments)]
+pub fn splice_audio_waveform(
+    sound: &mut [Vec<f32>],
+    made: &[&[f32]],
+    at: usize,
+    start: usize,
+    end: usize,
+    lead: AudioSpliceSide,
+    tail: AudioSpliceSide,
+    fade: usize,
+    phase: AudioCrossfadePhase,
+) -> Result<()> {
+    if sound.len() != made.len() {
+        return Err(MediaError::Geometry(format!(
+            "splice_audio_waveform channel mismatch: sound={} vs made={}",
+            sound.len(),
+            made.len()
+        )));
+    }
+    if sound.is_empty() {
+        return Ok(());
+    }
+    let sound_len = sound[0].len();
+    let made_len = made[0].len();
+    if sound.iter().any(|ch| ch.len() != sound_len) || made.iter().any(|ch| ch.len() != made_len) {
+        return Err(MediaError::Geometry(
+            "splice_audio_waveform requires uniform channel sample lengths".into(),
+        ));
+    }
+    if end < start {
+        return Err(MediaError::Geometry(format!(
+            "splice_audio_waveform requires end ({end}) >= start ({start})"
+        )));
+    }
+    let stop = sound_len.min(at.saturating_add(made_len));
+
+    let put = |sound: &mut [Vec<f32>],
+               lo_raw: usize,
+               hi_raw: usize,
+               fade_in: Option<bool>|
+     -> Result<()> {
+        let lo = lo_raw.max(at);
+        let hi = hi_raw.min(stop);
+        if hi <= lo {
+            return Ok(());
+        }
+        let m_lo = lo - at;
+        let m_hi = hi - at;
+        for (ch_dst, ch_made) in sound.iter_mut().zip(made.iter()) {
+            let new_slice = &ch_made[m_lo..m_hi];
+            match fade_in {
+                None => ch_dst[lo..hi].copy_from_slice(new_slice),
+                Some(true) => {
+                    let blended = crossfade_audio_equal_power(&ch_dst[lo..hi], new_slice, phase)?;
+                    ch_dst[lo..hi].copy_from_slice(&blended);
+                }
+                Some(false) => {
+                    let blended = crossfade_audio_equal_power(new_slice, &ch_dst[lo..hi], phase)?;
+                    ch_dst[lo..hi].copy_from_slice(&blended);
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let mut a = start;
+    let mut b = end;
+    match lead {
+        AudioSpliceSide::Context => put(sound, start.saturating_sub(fade), start, Some(true))?,
+        AudioSpliceSide::Inside => {
+            put(sound, start, start.saturating_add(fade), Some(true))?;
+            a = start.saturating_add(fade);
+        }
+        AudioSpliceSide::None => {}
+    }
+    match tail {
+        AudioSpliceSide::Context => put(sound, end, end.saturating_add(fade), Some(false))?,
+        AudioSpliceSide::Inside => {
+            put(sound, end.saturating_sub(fade), end, Some(false))?;
+            b = end.saturating_sub(fade);
+        }
+        AudioSpliceSide::None => {}
+    }
+    put(sound, a, b, None)
+}
+
+// ============================================================================
+// Pure-Rust Shot-Change Detector (`detect_shot_cuts`)
+// ============================================================================
+
+/// Configuration for [`detect_shot_cuts_with_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ShotCutConfig {
+    /// Minimum block-mean RGB MAD in `[0, 1]` (default `0.08`).
+    pub min_picture_mad: f64,
+    /// Minimum 16-bin per-channel RGB histogram TV distance in `[0, 1]` (default `0.10`).
+    pub min_colour_tv: f64,
+    /// Multiplier over median consecutive frame delta (default `4.0`).
+    pub outlier_mult: f64,
+    /// Target long-side resolution for block-mean downsampling (default `64`).
+    pub target_side: usize,
+    /// Flash guard lookback/lookahead frames (default `4`).
+    pub flash_guard_frames: usize,
+}
+
+impl Default for ShotCutConfig {
+    fn default() -> Self {
+        Self {
+            min_picture_mad: SHOT_CUT_MIN_PICTURE_MAD,
+            min_colour_tv: SHOT_CUT_MIN_COLOUR_TV,
+            outlier_mult: SHOT_CUT_OUTLIER_MULT,
+            target_side: SHOT_CUT_TARGET_SIDE,
+            flash_guard_frames: SHOT_CUT_FLASH_GUARD_FRAMES,
+        }
+    }
+}
+
+impl ShotCutConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !self.min_picture_mad.is_finite() || self.min_picture_mad < 0.0 {
+            return Err(MediaError::Config(format!(
+                "min_picture_mad ({}) must be finite and >= 0",
+                self.min_picture_mad
+            )));
+        }
+        if !self.min_colour_tv.is_finite() || self.min_colour_tv < 0.0 {
+            return Err(MediaError::Config(format!(
+                "min_colour_tv ({}) must be finite and >= 0",
+                self.min_colour_tv
+            )));
+        }
+        if !self.outlier_mult.is_finite() || self.outlier_mult < 0.0 {
+            return Err(MediaError::Config(format!(
+                "outlier_mult ({}) must be finite and >= 0",
+                self.outlier_mult
+            )));
+        }
+        if self.target_side == 0 {
+            return Err(MediaError::Config("target_side must be >= 1".into()));
+        }
+        Ok(())
+    }
+}
+
+struct FrameMeasure {
+    small_rgb: Vec<f64>,
+    hist_48: [f64; 48],
+}
+
+fn measure_rgb8_frame(
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    target_side: usize,
+) -> Result<FrameMeasure> {
+    let expected = width
+        .checked_mul(height)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("RGB8 frame dimensions overflow".into()))?;
+    if width == 0 || height == 0 || rgb.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "RGB8 frame len {} does not match {width}x{height}x3 ({expected})",
+            rgb.len()
+        )));
+    }
+    let factor = (height.max(width) / target_side)
+        .min(height.min(width))
+        .max(1);
+    let sh = height / factor;
+    let sw = width / factor;
+    let mut small_rgb = vec![0.0_f64; sh * sw * 3];
+    let block_norm = 1.0_f64 / ((factor * factor) as f64 * 255.0);
+
+    for by in 0..sh {
+        for bx in 0..sw {
+            let mut sum = [0u64; 3];
+            for dy in 0..factor {
+                let y = by * factor + dy;
+                let row_off = (y * width + bx * factor) * 3;
+                for dx in 0..factor {
+                    let off = row_off + dx * 3;
+                    sum[0] += u64::from(rgb[off]);
+                    sum[1] += u64::from(rgb[off + 1]);
+                    sum[2] += u64::from(rgb[off + 2]);
+                }
+            }
+            let dst = (by * sw + bx) * 3;
+            small_rgb[dst] = (sum[0] as f64) * block_norm;
+            small_rgb[dst + 1] = (sum[1] as f64) * block_norm;
+            small_rgb[dst + 2] = (sum[2] as f64) * block_norm;
+        }
+    }
+
+    let mut counts = [0u64; 48];
+    for px in rgb.as_chunks::<3>().0 {
+        counts[(px[0] >> 4) as usize] += 1;
+        counts[16 + (px[1] >> 4) as usize] += 1;
+        counts[32 + (px[2] >> 4) as usize] += 1;
+    }
+    let inv_total = 1.0_f64 / ((width * height * 3) as f64);
+    let mut hist_48 = [0.0_f64; 48];
+    for (dst, &c) in hist_48.iter_mut().zip(counts.iter()) {
+        *dst = (c as f64) * inv_total;
+    }
+    Ok(FrameMeasure { small_rgb, hist_48 })
+}
+
+fn median_f64(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        0.5 * (sorted[mid - 1] + sorted[mid])
+    } else {
+        sorted[mid]
+    }
+}
+
+/// Detect shot-cut frame indices (first frame opening a new shot) using default thresholds.
+pub fn detect_shot_cuts(frames: &[&[u8]], width: u32, height: u32) -> Result<Vec<usize>> {
+    detect_shot_cuts_with_config(frames, width, height, ShotCutConfig::default())
+}
+
+/// Detect shot-cut frame indices with explicit [`ShotCutConfig`] thresholds.
+pub fn detect_shot_cuts_with_config(
+    frames: &[&[u8]],
+    width: u32,
+    height: u32,
+    cfg: ShotCutConfig,
+) -> Result<Vec<usize>> {
+    cfg.validate()?;
+    if frames.len() < 3 {
+        return Ok(Vec::new());
+    }
+    let (w, h) = (width as usize, height as usize);
+    let measured: Vec<FrameMeasure> = frames
+        .iter()
+        .map(|f| measure_rgb8_frame(f, w, h, cfg.target_side))
+        .collect::<Result<Vec<_>>>()?;
+
+    let picture = |a: usize, b: usize| -> f64 {
+        let sa = &measured[a].small_rgb;
+        let sb = &measured[b].small_rgb;
+        let sum: f64 = sa.iter().zip(sb.iter()).map(|(&x, &y)| (y - x).abs()).sum();
+        sum / (sa.len() as f64)
+    };
+    let colour = |a: usize, b: usize| -> f64 {
+        let ha = &measured[a].hist_48;
+        let hb = &measured[b].hist_48;
+        0.5 * ha
+            .iter()
+            .zip(hb.iter())
+            .map(|(&x, &y)| (y - x).abs())
+            .sum::<f64>()
+    };
+
+    let last = measured.len() - 1;
+    let moved: Vec<f64> = (0..last).map(|i| picture(i, i + 1)).collect();
+    let colour_diffs: Vec<f64> = (0..last).map(|i| colour(i, i + 1)).collect();
+
+    let least_pic = cfg
+        .min_picture_mad
+        .max(cfg.outlier_mult * median_f64(&moved));
+    let least_col = cfg
+        .min_colour_tv
+        .max(cfg.outlier_mult * median_f64(&colour_diffs));
+
+    let changed =
+        |a: usize, b: usize| -> bool { picture(a, b) >= least_pic && colour(a, b) >= least_col };
+
+    let mut cuts = Vec::new();
+    for i in 0..last {
+        if !changed(i, i + 1) {
+            continue;
+        }
+        let prev_ok = i == 0 || moved[i - 1] < least_pic;
+        let next_ok = i + 1 >= last || moved[i + 1] < least_pic;
+        if !prev_ok || !next_ok {
+            continue;
+        }
+        let left_anchor = i.saturating_sub(cfg.flash_guard_frames);
+        let right_anchor = i
+            .saturating_add(1)
+            .saturating_add(cfg.flash_guard_frames)
+            .min(last);
+        if changed(left_anchor, i + 1) && changed(i, right_anchor) {
+            cuts.push(i + 1);
+        }
+    }
+    Ok(cuts)
+}
+
+/// Closest shot cut within `snap_radius` frames of `edge`, breaking ties toward the earlier cut.
+pub fn nearest_shot_cut(cuts: &[usize], edge: usize, snap_radius: usize) -> Option<usize> {
+    cuts.iter()
+        .copied()
+        .filter(|&cut| cut.abs_diff(edge) <= snap_radius)
+        .min_by_key(|&cut| (cut.abs_diff(edge), cut))
+}
+
+/// Detect shot cuts and return the closest cut within `snap_radius` frames of `target_frame`.
+pub fn find_shot_cut_near(
+    frames: &[&[u8]],
+    width: u32,
+    height: u32,
+    target_frame: usize,
+    snap_radius: usize,
+) -> Result<Option<usize>> {
+    let cuts = detect_shot_cuts(frames, width, height)?;
+    Ok(nearest_shot_cut(&cuts, target_frame, snap_radius))
+}
+
+// ============================================================================
+// Pure-Rust WAV Stereo F32 Decoder (PCM 16-bit & IEEE Float 32-bit)
+// ============================================================================
+
+/// Decode an uncompressed RIFF/WAVE PCM16 (`format=1, 16-bit`) or IEEE float32 (`format=3, 32-bit`)
+/// mono or stereo WAV byte buffer into planar `(left, right)` `f32` channels in `[-1.0, 1.0]`.
+pub fn try_decode_wav_stereo_f32(bytes: &[u8]) -> Option<(Vec<f32>, Vec<f32>)> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut audio_fmt = 0u16;
+    let mut channels = 0u16;
+    let mut bits_per_sample = 0u16;
+    let mut pcm_data: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.checked_add(size)?;
+        if body_end > bytes.len() {
+            return None;
+        }
+        if id == b"fmt " && size >= 16 {
+            audio_fmt = u16::from_le_bytes(bytes[body_start..body_start + 2].try_into().ok()?);
+            channels = u16::from_le_bytes(bytes[body_start + 2..body_start + 4].try_into().ok()?);
+            bits_per_sample =
+                u16::from_le_bytes(bytes[body_start + 14..body_start + 16].try_into().ok()?);
+        } else if id == b"data" {
+            pcm_data = Some(&bytes[body_start..body_end]);
+        }
+        pos = body_end.checked_add(size & 1)?;
+    }
+    let data = pcm_data?;
+    if channels == 0 || channels > 2 {
+        return None;
+    }
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    match (audio_fmt, bits_per_sample) {
+        (1, 16) => {
+            let frame_bytes = (channels as usize) * 2;
+            for frame in data.chunks_exact(frame_bytes) {
+                let l = i16::from_le_bytes([frame[0], frame[1]]) as f32 / 32768.0;
+                let r = if channels == 2 {
+                    i16::from_le_bytes([frame[2], frame[3]]) as f32 / 32768.0
+                } else {
+                    l
+                };
+                left.push(l);
+                right.push(r);
+            }
+            Some((left, right))
+        }
+        (3, 32) => {
+            let frame_bytes = (channels as usize) * 4;
+            for frame in data.chunks_exact(frame_bytes) {
+                let l = f32::from_le_bytes(frame[0..4].try_into().ok()?);
+                let r = if channels == 2 {
+                    f32::from_le_bytes(frame[4..8].try_into().ok()?)
+                } else {
+                    l
+                };
+                left.push(l);
+                right.push(r);
+            }
+            Some((left, right))
+        }
+        _ => None,
+    }
+}
+
+// ============================================================================
+// Hardened Subprocess, Path, Symlink & `0o700` TempDir Helpers (`feature = "ffmpeg"`)
+// ============================================================================
+
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn validate_local_path_no_nul(path: &Path) -> Result<()> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(MediaError::Config(format!(
+            "invalid local path {:?}: empty or contains NUL byte",
+            path
+        )));
+    }
+    Ok(())
+}
+
+/// Reject symlink targets before reading or writing (complementing atomic `O_NOFOLLOW` opens).
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn reject_if_symlink(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(MediaError::Config(format!(
+            "refusing to follow symlink path `{}`",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Atomically create a brand-new regular file with `O_NOFOLLOW` (Linux x86_64/aarch64 & macOS)
+/// and `create_new(true)`, refusing symlinks and pre-existing files.
+#[cfg(feature = "ffmpeg")]
+fn create_new_file_no_follow(path: &Path) -> Result<File> {
+    validate_local_path_no_nul(path)?;
+    reject_if_symlink(path)?;
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // `O_NOFOLLOW` on Linux x86_64 (`0x20000`) atomically refuses symlink targets.
+        opts.custom_flags(0x20000);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // `O_NOFOLLOW` on Linux aarch64 (`0x10000`) atomically refuses symlink targets.
+        opts.custom_flags(0x10000);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // `O_NOFOLLOW` on macOS (`0x0100`) atomically refuses symlink targets.
+        opts.custom_flags(0x0100);
+    }
+
+    Ok(opts.open(path)?)
+}
+
+/// Format a local filesystem path as an explicit `file:<path>` `OsString` argument for
+/// `ffmpeg`/`ffprobe` (paired with `-protocol_whitelist file[,pipe]`).
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn ffmpeg_file_arg(path: &Path) -> Result<OsString> {
+    validate_local_path_no_nul(path)?;
+    let mut arg = OsString::from("file:");
+    arg.push(path.as_os_str());
+    Ok(arg)
+}
+
+#[cfg(feature = "ffmpeg")]
+fn format_concat_entry(path: &Path) -> Result<String> {
+    validate_local_path_no_nul(path)?;
+    let abs = fs::canonicalize(path)?;
+    let s = abs.to_str().ok_or_else(|| {
+        MediaError::Config(format!(
+            "concat path {:?} is not valid UTF-8 for ffmpeg concat demuxer",
+            abs
+        ))
+    })?;
+    if s.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
+        return Err(MediaError::Config(format!(
+            "concat path {:?} contains forbidden newline/CR/NUL character",
+            abs
+        )));
+    }
+    let escaped = s.replace('\'', "'\\''");
+    Ok(format!("file '{escaped}'\n"))
+}
+
+#[cfg(feature = "ffmpeg")]
+fn comparable_path_key(path: &Path) -> Result<PathBuf> {
+    validate_local_path_no_nul(path)?;
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    match path.file_name() {
+        Some(name) => Ok(canon_parent.join(name)),
+        None => Ok(canon_parent),
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl TempDirGuard {
+    /// Atomically create a private (`0o700` on Unix) temporary working directory under `parent`,
+    /// retrying on `AlreadyExists` to defeat predictable-filename symlink pre-creation races.
+    fn create_private(parent: &Path, tag: &str) -> Result<Self> {
+        let pid = std::process::id();
+        for _ in 0..1024 {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = parent.join(format!(".cozy_media_{tag}_{pid}_{id}"));
+            let mut builder = DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { path: dir }),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(MediaError::Runtime(format!(
+            "failed to create unique private temp directory under {}",
+            parent.display()
+        )))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+const MAX_STDERR_TAIL_BYTES: usize = 128 * 1024;
+
+#[cfg(feature = "ffmpeg")]
+fn spawn_stderr_drain(mut stderr: ChildStderr) -> JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut tail = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    tail.extend_from_slice(&buf[..n]);
+                    if tail.len() > MAX_STDERR_TAIL_BYTES {
+                        let excess = tail.len() - MAX_STDERR_TAIL_BYTES;
+                        tail.drain(..excess);
+                    }
+                }
+            }
+        }
+        tail
+    })
+}
+
+/// Return true if `ffmpeg` is invocable on `PATH`.
+#[cfg(feature = "ffmpeg")]
+pub fn ffmpeg_available() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Return true if `ffprobe` is invocable on `PATH`.
+#[cfg(feature = "ffmpeg")]
+pub fn ffprobe_available() -> bool {
+    Command::new("ffprobe")
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(feature = "ffmpeg")]
+fn run_ffmpeg_checked(args: &[&OsStr]) -> Result<()> {
+    let out = Command::new("ffmpeg")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| MediaError::Runtime(format!("failed to invoke ffmpeg: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(MediaError::Runtime(format!(
+            "ffmpeg failed ({}): {}",
+            out.status,
+            stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Streaming BT.709 H.264/AAC MP4 Writer (`Mp4StreamWriter`)
+// ============================================================================
+
+/// Color range signaling for BT.709 H.264 streams.
+#[cfg(feature = "ffmpeg")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoColorRange {
+    /// Full-range (`pc` / `0..255`).
+    #[default]
+    Full,
+    /// Limited TV range (`tv` / `16..235`).
+    Limited,
+}
+
+/// Audio track configuration for [`Mp4StreamWriter`] (`32 kHz` stereo `fltp` AAC by default).
+#[cfg(feature = "ffmpeg")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mp4AudioConfig {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bitrate_kbps: u32,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl Default for Mp4AudioConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate: 32_000,
+            channels: 2,
+            bitrate_kbps: 192,
+        }
+    }
+}
+
+/// Configuration for streaming BT.709 H.264/AAC MP4 output.
+#[cfg(feature = "ffmpeg")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mp4StreamWriterConfig {
+    pub output_path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// Optional explicit H.264 GOP / keyframe interval (`Some(1)` for all-intra + `-bf 0`).
+    pub keyframe_interval: Option<u32>,
+    /// `libx264` CRF quality target (default `18`).
+    pub crf: u8,
+    /// `libx264` speed preset (default `"medium"`).
+    pub preset: String,
+    /// Color range (BT.709 primaries/transfer/matrix, default `Full`).
+    pub color_range: VideoColorRange,
+    /// Optional audio track (`None` produces a silent MP4 with zero audio track).
+    pub audio: Option<Mp4AudioConfig>,
+    /// Optional container metadata tags (written via `-movflags +faststart+use_metadata_tags`).
+    pub metadata: BTreeMap<String, String>,
+    /// Optional explicit `ffmpeg` binary path (defaults to `"ffmpeg"` on `PATH`).
+    pub ffmpeg_bin: Option<PathBuf>,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl Mp4StreamWriterConfig {
+    /// Standard 24 fps BT.709 full-range H.264 + 32 kHz stereo AAC MP4 config.
+    pub fn new(output_path: impl Into<PathBuf>, width: u32, height: u32) -> Self {
+        Self {
+            output_path: output_path.into(),
+            width,
+            height,
+            fps: 24,
+            keyframe_interval: None,
+            crf: 18,
+            preset: "medium".into(),
+            color_range: VideoColorRange::Full,
+            audio: Some(Mp4AudioConfig::default()),
+            metadata: BTreeMap::new(),
+            ffmpeg_bin: None,
+        }
+    }
+
+    /// Silent all-intra (`keyframe_interval = 1`, `-bf 0`) 24 fps BT.709 MP4 config (e.g. `orbit`).
+    pub fn orbit_silent(output_path: impl Into<PathBuf>, width: u32, height: u32) -> Self {
+        Self {
+            keyframe_interval: Some(1),
+            audio: None,
+            ..Self::new(output_path, width, height)
+        }
+    }
+
+    pub fn with_metadata_tag(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.metadata.insert(key.into(), value.into());
+        self
+    }
+
+    pub fn with_keyframe_interval(mut self, gop: u32) -> Self {
+        self.keyframe_interval = Some(gop);
+        self
+    }
+
+    pub fn with_silent(mut self) -> Self {
+        self.audio = None;
+        self
+    }
+
+    pub fn with_preset(mut self, preset: impl Into<String>) -> Self {
+        self.preset = preset.into();
+        self
+    }
+
+    pub fn with_fps(mut self, fps: u32) -> Self {
+        self.fps = fps;
+        self
+    }
+
+    pub fn with_crf(mut self, crf: u8) -> Self {
+        self.crf = crf;
+        self
+    }
+
+    pub fn with_color_range(mut self, color_range: VideoColorRange) -> Self {
+        self.color_range = color_range;
+        self
+    }
+
+    pub fn with_audio(mut self, audio: Option<Mp4AudioConfig>) -> Self {
+        self.audio = audio;
+        self
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.width == 0
+            || self.height == 0
+            || !self.width.is_multiple_of(2)
+            || !self.height.is_multiple_of(2)
+        {
+            return Err(MediaError::Config(format!(
+                "MP4 video dimensions ({}x{}) must be positive even integers for yuv420p H.264",
+                self.width, self.height
+            )));
+        }
+        if self.fps == 0 {
+            return Err(MediaError::Config("MP4 fps must be positive".into()));
+        }
+        if let Some(0) = self.keyframe_interval {
+            return Err(MediaError::Config(
+                "MP4 keyframe_interval must be >= 1".into(),
+            ));
+        }
+        if let Some(ref a) = self.audio
+            && (a.sample_rate == 0 || a.channels == 0)
+        {
+            return Err(MediaError::Config(
+                "MP4 audio sample_rate and channels must be positive".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Summary returned by [`Mp4StreamWriter::finish`].
+#[cfg(feature = "ffmpeg")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mp4WriteSummary {
+    pub output_path: PathBuf,
+    pub frames_written: usize,
+    pub audio_samples_written: usize,
+    pub has_audio: bool,
+}
+
+/// Streaming BT.709 H.264/AAC MP4 writer accepting incremental RGB8 chunks so full-clip decoded
+/// frames never accumulate in RAM.
+#[cfg(feature = "ffmpeg")]
+pub struct Mp4StreamWriter {
+    config: Mp4StreamWriterConfig,
+    ffmpeg_bin: PathBuf,
+    frame_bytes: usize,
+    frames_written: usize,
+    audio_samples_written: usize,
+    video_child: Option<Child>,
+    video_stdin: Option<BufWriter<ChildStdin>>,
+    stderr_thread: Option<JoinHandle<Vec<u8>>>,
+    tmp_work_dir: Option<TempDirGuard>,
+    tmp_video_path: Option<PathBuf>,
+    tmp_audio_path: Option<PathBuf>,
+    audio_spool: Option<BufWriter<File>>,
+    finished: bool,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl Mp4StreamWriter {
+    /// Start a streaming MP4 encode session.
+    pub fn start(config: Mp4StreamWriterConfig) -> Result<Self> {
+        config.validate()?;
+        validate_local_path_no_nul(&config.output_path)?;
+        reject_if_symlink(&config.output_path)?;
+        let ffmpeg_bin = config
+            .ffmpeg_bin
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+        let frame_bytes = (config.width as usize)
+            .checked_mul(config.height as usize)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| MediaError::Geometry("RGB8 frame byte size overflow".into()))?;
+
+        let parent = config
+            .output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+
+        let has_audio = config.audio.is_some();
+        let (video_target, tmp_work_dir, tmp_video_path, tmp_audio_path, audio_spool) = if has_audio
+        {
+            let work_dir = TempDirGuard::create_private(parent, "mux")?;
+            let v_tmp = work_dir.path().join("video.mp4");
+            let a_tmp = work_dir.path().join("audio.f32le");
+            let a_file = BufWriter::new(create_new_file_no_follow(&a_tmp)?);
+            (
+                v_tmp.clone(),
+                Some(work_dir),
+                Some(v_tmp),
+                Some(a_tmp),
+                Some(a_file),
+            )
+        } else {
+            (config.output_path.clone(), None, None, None, None)
+        };
+
+        let target_arg = ffmpeg_file_arg(&video_target)?;
+        let mut cmd = Command::new(&ffmpeg_bin);
+        cmd.args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s:v",
+        ])
+        .arg(format!("{}x{}", config.width, config.height))
+        .args(["-r", &config.fps.to_string(), "-i", "pipe:0", "-an"]);
+
+        // Exact BT.709 color conversion + explicit container/VUI color signaling.
+        let (vf_range, range_flag) = match config.color_range {
+            VideoColorRange::Full => ("full", "pc"),
+            VideoColorRange::Limited => ("limited", "tv"),
+        };
+        cmd.args([
+            "-vf",
+            &format!(
+                "scale=in_range=full:out_range={vf_range}:in_color_matrix=bt709:out_color_matrix=bt709,format=yuv420p"
+            ),
+            "-c:v",
+            "libx264",
+            "-preset",
+            &config.preset,
+            "-crf",
+            &config.crf.to_string(),
+            "-pix_fmt",
+            "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            range_flag,
+        ]);
+
+        if let Some(gop) = config.keyframe_interval {
+            cmd.args(["-g", &gop.to_string(), "-keyint_min", &gop.to_string()]);
+            if gop == 1 {
+                cmd.args(["-bf", "0"]);
+            }
+        }
+
+        if !has_audio {
+            cmd.args(["-movflags", "+faststart+use_metadata_tags"]);
+            for (k, v) in &config.metadata {
+                cmd.args(["-metadata", &format!("{k}={v}")]);
+            }
+        } else {
+            cmd.args(["-movflags", "+faststart"]);
+        }
+
+        cmd.arg(&target_arg)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|e| {
+            MediaError::Runtime(format!(
+                "failed to spawn ffmpeg ({}) for MP4 stream writer: {e}",
+                ffmpeg_bin.display()
+            ))
+        })?;
+        let stderr_thread = child.stderr.take().map(spawn_stderr_drain);
+        let stdin = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stderr_thread {
+                    let _ = h.join();
+                }
+                return Err(MediaError::Runtime("ffmpeg stdin pipe unavailable".into()));
+            }
+        };
+
+        Ok(Self {
+            config,
+            ffmpeg_bin,
+            frame_bytes,
+            frames_written: 0,
+            audio_samples_written: 0,
+            video_child: Some(child),
+            video_stdin: Some(BufWriter::with_capacity(
+                frame_bytes.min(4 * 1024 * 1024),
+                stdin,
+            )),
+            stderr_thread,
+            tmp_work_dir,
+            tmp_video_path,
+            tmp_audio_path,
+            audio_spool,
+            finished: false,
+        })
+    }
+
+    /// Stream an incremental RGB8 frame chunk (`frame_count` frames) directly into `ffmpeg`.
+    pub fn push_rgb8_chunk(&mut self, rgb8: &[u8], frame_count: usize) -> Result<()> {
+        if self.finished {
+            return Err(MediaError::Runtime(
+                "Mp4StreamWriter already finished".into(),
+            ));
+        }
+        let expected = self
+            .frame_bytes
+            .checked_mul(frame_count)
+            .ok_or_else(|| MediaError::Geometry("RGB8 chunk byte size overflow".into()))?;
+        if rgb8.len() != expected {
+            return Err(MediaError::Geometry(format!(
+                "RGB8 chunk byte len {} != {frame_count} frames * {} B = {expected}",
+                rgb8.len(),
+                self.frame_bytes
+            )));
+        }
+        if frame_count == 0 {
+            return Ok(());
+        }
+        let stdin = self
+            .video_stdin
+            .as_mut()
+            .ok_or_else(|| MediaError::Runtime("ffmpeg stdin closed".into()))?;
+        stdin.write_all(rgb8)?;
+        self.frames_written += frame_count;
+        Ok(())
+    }
+
+    /// Append a chunk of planar stereo F32 PCM (`[left, right]` in `[-1.0, 1.0]`) to the audio
+    /// track spool (refused loudly if writer was configured in silent mode or non-stereo channels).
+    pub fn push_audio_stereo_f32(&mut self, left: &[f32], right: &[f32]) -> Result<()> {
+        if self.finished {
+            return Err(MediaError::Runtime(
+                "Mp4StreamWriter already finished".into(),
+            ));
+        }
+        let Some(ref audio_cfg) = self.config.audio else {
+            return Err(MediaError::Config(
+                "cannot push audio to a silent Mp4StreamWriter (audio=None)".into(),
+            ));
+        };
+        if audio_cfg.channels != 2 {
+            return Err(MediaError::Config(format!(
+                "push_audio_stereo_f32 requires audio.channels == 2 (got {})",
+                audio_cfg.channels
+            )));
+        }
+        let Some(ref mut spool) = self.audio_spool else {
+            return Err(MediaError::Runtime(
+                "audio spool closed before finish".into(),
+            ));
+        };
+        if left.len() != right.len() {
+            return Err(MediaError::Geometry(format!(
+                "stereo audio channel lengths differ: left={} right={}",
+                left.len(),
+                right.len()
+            )));
+        }
+        let mut interleaved = Vec::with_capacity(left.len() * 8);
+        for (&l, &r) in left.iter().zip(right.iter()) {
+            interleaved.extend_from_slice(&l.clamp(-1.0, 1.0).to_le_bytes());
+            interleaved.extend_from_slice(&r.clamp(-1.0, 1.0).to_le_bytes());
+        }
+        spool.write_all(&interleaved)?;
+        self.audio_samples_written += left.len();
+        Ok(())
+    }
+
+    /// Finalize the MP4 container, muxing AAC `fltp` audio via `-c:v copy` when audio is
+    /// configured, attaching container metadata, and cleaning up the private temp directory.
+    pub fn finish(mut self) -> Result<Mp4WriteSummary> {
+        self.finished = true;
+        if let Some(mut stdin) = self.video_stdin.take() {
+            if let Err(err) = stdin.flush()
+                && err.kind() != ErrorKind::BrokenPipe
+            {
+                return Err(err.into());
+            }
+            drop(stdin);
+        }
+        if let Some(mut child) = self.video_child.take() {
+            let status = child.wait()?;
+            let stderr_bytes = self
+                .stderr_thread
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            if !status.success() {
+                let stderr = String::from_utf8_lossy(&stderr_bytes);
+                return Err(MediaError::Runtime(format!(
+                    "ffmpeg video encode failed ({status}): {}",
+                    stderr.trim()
+                )));
+            }
+        }
+        if let Some(mut spool) = self.audio_spool.take() {
+            spool.flush()?;
+            drop(spool);
+        }
+
+        if let (Some(audio_cfg), Some(v_tmp), Some(a_tmp)) = (
+            self.config.audio.as_ref(),
+            self.tmp_video_path.as_ref(),
+            self.tmp_audio_path.as_ref(),
+        ) {
+            reject_if_symlink(&self.config.output_path)?;
+            let layout = if audio_cfg.channels == 1 {
+                "mono"
+            } else {
+                "stereo"
+            };
+            let v_arg = ffmpeg_file_arg(v_tmp)?;
+            let a_arg = ffmpeg_file_arg(a_tmp)?;
+            let out_arg = ffmpeg_file_arg(&self.config.output_path)?;
+            let mut mux = Command::new(&self.ffmpeg_bin);
+            mux.args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+            ])
+            .arg(&v_arg)
+            .args([
+                "-f",
+                "f32le",
+                "-ar",
+                &audio_cfg.sample_rate.to_string(),
+                "-ac",
+                &audio_cfg.channels.to_string(),
+                "-i",
+            ])
+            .arg(&a_arg)
+            .args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                &format!("{}k", audio_cfg.bitrate_kbps),
+                "-af",
+                &format!(
+                    "aformat=sample_fmts=fltp:sample_rates={}:channel_layouts={layout}",
+                    audio_cfg.sample_rate
+                ),
+                "-movflags",
+                "+faststart+use_metadata_tags",
+            ]);
+            for (k, v) in &self.config.metadata {
+                mux.args(["-metadata", &format!("{k}={v}")]);
+            }
+            mux.arg(&out_arg)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+
+            let out = mux.output()?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(MediaError::Runtime(format!(
+                    "ffmpeg A/V mux failed ({}): {}",
+                    out.status,
+                    stderr.trim()
+                )));
+            }
+        }
+
+        drop(self.tmp_work_dir.take());
+        Ok(Mp4WriteSummary {
+            output_path: self.config.output_path.clone(),
+            frames_written: self.frames_written,
+            audio_samples_written: self.audio_samples_written,
+            has_audio: self.config.audio.is_some(),
+        })
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+impl Drop for Mp4StreamWriter {
+    fn drop(&mut self) {
+        drop(self.video_stdin.take());
+        if let Some(mut child) = self.video_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(h) = self.stderr_thread.take() {
+            let _ = h.join();
+        }
+        drop(self.audio_spool.take());
+        drop(self.tmp_work_dir.take());
+    }
+}
+
+// ============================================================================
+// Hardened Packet-Copy MP4 Splicer (`splice_mp4_packet_copy`)
+// ============================================================================
+
+/// Splice `replacement_mp4` into `source_mp4` over frame window `[start_frame, end_frame)` at
+/// `fps`, packet-copying outside regions (`[0, start_frame)` and `[end_frame, EOF)`) via
+/// `ffmpeg -c copy` with continuous PTS and hardened path/symlink/`0o700` temp dir guards.
+#[cfg(feature = "ffmpeg")]
+pub fn splice_mp4_packet_copy(
+    source_mp4: &Path,
+    replacement_mp4: &Path,
+    output_mp4: &Path,
+    start_frame: u32,
+    end_frame: u32,
+    fps: u32,
+) -> Result<()> {
+    if fps == 0 {
+        return Err(MediaError::Config(
+            "splice_mp4_packet_copy fps must be positive".into(),
+        ));
+    }
+    if end_frame <= start_frame {
+        return Err(MediaError::Geometry(format!(
+            "splice_mp4_packet_copy requires end_frame ({end_frame}) > start_frame ({start_frame})"
+        )));
+    }
+    validate_local_path_no_nul(source_mp4)?;
+    validate_local_path_no_nul(replacement_mp4)?;
+    validate_local_path_no_nul(output_mp4)?;
+    reject_if_symlink(source_mp4)?;
+    reject_if_symlink(replacement_mp4)?;
+    reject_if_symlink(output_mp4)?;
+
+    let out_key = comparable_path_key(output_mp4)?;
+    if out_key == comparable_path_key(source_mp4)?
+        || out_key == comparable_path_key(replacement_mp4)?
+    {
+        return Err(MediaError::Config(format!(
+            "splice_mp4_packet_copy output_mp4 ({}) must not alias source_mp4 or replacement_mp4",
+            output_mp4.display()
+        )));
+    }
+
+    let src_probe = Mp4Reader::probe(source_mp4)?;
+    let _rep_probe = Mp4Reader::probe(replacement_mp4)?;
+
+    let parent = output_mp4
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let work_dir = TempDirGuard::create_private(parent, "splice")?;
+    let mut parts: Vec<PathBuf> = Vec::new();
+    let src_arg = ffmpeg_file_arg(source_mp4)?;
+
+    if start_frame > 0 {
+        let prefix_path = work_dir.path().join("prefix.mp4");
+        let prefix_arg = ffmpeg_file_arg(&prefix_path)?;
+        let start_ts = OsString::from(format!("{:.9}", f64::from(start_frame) / f64::from(fps)));
+        run_ffmpeg_checked(&[
+            OsStr::new("-y"),
+            OsStr::new("-loglevel"),
+            OsStr::new("error"),
+            OsStr::new("-protocol_whitelist"),
+            OsStr::new("file"),
+            OsStr::new("-i"),
+            src_arg.as_os_str(),
+            OsStr::new("-t"),
+            start_ts.as_os_str(),
+            OsStr::new("-c"),
+            OsStr::new("copy"),
+            OsStr::new("-avoid_negative_ts"),
+            OsStr::new("make_zero"),
+            prefix_arg.as_os_str(),
+        ])?;
+        parts.push(prefix_path);
+    }
+
+    parts.push(fs::canonicalize(replacement_mp4)?);
+
+    let total_frames = src_probe.frame_count.unwrap_or(0) as u32;
+    if total_frames == 0 || end_frame < total_frames {
+        let suffix_path = work_dir.path().join("suffix.mp4");
+        let suffix_arg = ffmpeg_file_arg(&suffix_path)?;
+        let end_ts = OsString::from(format!("{:.9}", f64::from(end_frame) / f64::from(fps)));
+        run_ffmpeg_checked(&[
+            OsStr::new("-y"),
+            OsStr::new("-loglevel"),
+            OsStr::new("error"),
+            OsStr::new("-protocol_whitelist"),
+            OsStr::new("file"),
+            OsStr::new("-ss"),
+            end_ts.as_os_str(),
+            OsStr::new("-i"),
+            src_arg.as_os_str(),
+            OsStr::new("-c"),
+            OsStr::new("copy"),
+            OsStr::new("-avoid_negative_ts"),
+            OsStr::new("make_zero"),
+            suffix_arg.as_os_str(),
+        ])?;
+        if fs::metadata(&suffix_path).is_ok_and(|m| m.len() > 0) {
+            parts.push(suffix_path);
+        }
+    }
+
+    let list_path = work_dir.path().join("concat.txt");
+    {
+        let mut f = create_new_file_no_follow(&list_path)?;
+        for p in &parts {
+            let line = format_concat_entry(p)?;
+            f.write_all(line.as_bytes())?;
+        }
+        f.flush()?;
+    }
+
+    let list_arg = ffmpeg_file_arg(&list_path)?;
+    let out_arg = ffmpeg_file_arg(output_mp4)?;
+    run_ffmpeg_checked(&[
+        OsStr::new("-y"),
+        OsStr::new("-loglevel"),
+        OsStr::new("error"),
+        OsStr::new("-protocol_whitelist"),
+        OsStr::new("file"),
+        OsStr::new("-f"),
+        OsStr::new("concat"),
+        OsStr::new("-safe"),
+        OsStr::new("0"),
+        OsStr::new("-i"),
+        list_arg.as_os_str(),
+        OsStr::new("-c"),
+        OsStr::new("copy"),
+        OsStr::new("-movflags"),
+        OsStr::new("+faststart"),
+        out_arg.as_os_str(),
+    ])?;
+
+    drop(work_dir);
+    Ok(())
+}
+
+// ============================================================================
+// `Mp4Reader` Probe & Frame/Audio Decode Helper
+// ============================================================================
+
+/// Probed MP4 container & stream metadata returned by [`Mp4Reader::probe`].
+#[cfg(feature = "ffmpeg")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Mp4Probe {
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub frame_count: Option<u64>,
+    pub duration_secs: Option<f64>,
+    pub has_audio: bool,
+    pub audio_sample_rate: Option<u32>,
+    pub audio_channels: Option<u16>,
+    pub color_space: Option<String>,
+    pub color_range: Option<String>,
+    pub metadata: BTreeMap<String, String>,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl Mp4Probe {
+    /// Video frame rate in frames per second.
+    #[inline]
+    pub fn fps(&self) -> f64 {
+        if self.fps_den == 0 {
+            0.0
+        } else {
+            f64::from(self.fps_num) / f64::from(self.fps_den)
+        }
+    }
+}
+
+/// Decoded RGB8 video frames returned by [`Mp4Reader::read_video_frames_rgb8`].
+#[cfg(feature = "ffmpeg")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedVideoRgb8 {
+    pub width: u32,
+    pub height: u32,
+    pub frame_count: usize,
+    /// Packed `frame_count * height * width * 3` RGB8 bytes.
+    pub data: Vec<u8>,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl DecodedVideoRgb8 {
+    /// Borrow frame `idx` as a `width * height * 3` RGB8 slice.
+    pub fn frame(&self, idx: usize) -> Option<&[u8]> {
+        if idx >= self.frame_count {
+            return None;
+        }
+        let stride = (self.width as usize) * (self.height as usize) * 3;
+        Some(&self.data[idx * stride..(idx + 1) * stride])
+    }
+}
+
+/// Decoded planar stereo F32 PCM returned by [`Mp4Reader::read_audio_stereo_f32`].
+#[cfg(feature = "ffmpeg")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedAudioStereoF32 {
+    pub sample_rate: u32,
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+}
+
+/// Helper for probing MP4 files and decoding RGB8 video frames / stereo F32 audio.
+#[cfg(feature = "ffmpeg")]
+pub struct Mp4Reader;
+
+#[cfg(feature = "ffmpeg")]
+impl Mp4Reader {
+    /// Probe container & stream metadata via `ffprobe` (hardened: `-protocol_whitelist file`,
+    /// explicit `file:<path>`, symlink rejected).
+    pub fn probe(path: &Path) -> Result<Mp4Probe> {
+        validate_local_path_no_nul(path)?;
+        reject_if_symlink(path)?;
+        let file_arg = ffmpeg_file_arg(path)?;
+        let out = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                "--",
+            ])
+            .arg(&file_arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| MediaError::Runtime(format!("failed to invoke ffprobe: {e}")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(MediaError::Runtime(format!(
+                "ffprobe failed on {} ({}): {}",
+                path.display(),
+                out.status,
+                stderr.trim()
+            )));
+        }
+
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        let streams = json["streams"]
+            .as_array()
+            .ok_or_else(|| MediaError::Runtime("ffprobe output missing streams array".into()))?;
+
+        let video = streams
+            .iter()
+            .find(|s| s["codec_type"].as_str() == Some("video"))
+            .ok_or_else(|| {
+                MediaError::Runtime(format!("{} contains no video stream", path.display()))
+            })?;
+        let audio = streams
+            .iter()
+            .find(|s| s["codec_type"].as_str() == Some("audio"));
+
+        let width = video["width"]
+            .as_u64()
+            .ok_or_else(|| MediaError::Runtime("video stream missing width".into()))?
+            as u32;
+        let height = video["height"]
+            .as_u64()
+            .ok_or_else(|| MediaError::Runtime("video stream missing height".into()))?
+            as u32;
+
+        let rate_str = video["avg_frame_rate"]
+            .as_str()
+            .filter(|&r| r != "0/0")
+            .or_else(|| video["r_frame_rate"].as_str())
+            .unwrap_or("24/1");
+        let (fps_num, fps_den) = parse_rate_pair(rate_str);
+
+        let duration_secs = video["duration"]
+            .as_str()
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| {
+                json["format"]["duration"]
+                    .as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+            });
+
+        let frame_count = video["nb_frames"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| {
+                duration_secs.and_then(|d| {
+                    if fps_den > 0 {
+                        Some((d * f64::from(fps_num) / f64::from(fps_den)).round() as u64)
+                    } else {
+                        None
+                    }
+                })
+            });
+
+        let mut metadata = BTreeMap::new();
+        if let Some(tags) = json["format"]["tags"].as_object() {
+            for (k, v) in tags {
+                if let Some(vs) = v.as_str() {
+                    metadata.insert(k.clone(), vs.to_owned());
+                }
+            }
+        }
+
+        let audio_sample_rate = audio
+            .and_then(|a| a["sample_rate"].as_str())
+            .and_then(|s| s.parse::<u32>().ok());
+        let audio_channels = audio
+            .and_then(|a| a["channels"].as_u64())
+            .map(|c| c as u16);
+
+        Ok(Mp4Probe {
+            width,
+            height,
+            fps_num,
+            fps_den,
+            frame_count,
+            duration_secs,
+            has_audio: audio.is_some(),
+            audio_sample_rate,
+            audio_channels,
+            color_space: video["color_space"].as_str().map(str::to_owned),
+            color_range: video["color_range"].as_str().map(str::to_owned),
+            metadata,
+        })
+    }
+
+    /// Decode RGB8 video frames starting at `start_frame` (up to `max_frames` if `Some`).
+    pub fn read_video_frames_rgb8(
+        path: &Path,
+        start_frame: usize,
+        max_frames: Option<usize>,
+    ) -> Result<DecodedVideoRgb8> {
+        let probe = Self::probe(path)?;
+        if max_frames == Some(0) {
+            return Ok(DecodedVideoRgb8 {
+                width: probe.width,
+                height: probe.height,
+                frame_count: 0,
+                data: Vec::new(),
+            });
+        }
+        let frame_bytes = (probe.width as usize)
+            .checked_mul(probe.height as usize)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| MediaError::Geometry("decoded RGB8 frame size overflow".into()))?;
+        let file_arg = ffmpeg_file_arg(path)?;
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+        ])
+        .arg(&file_arg);
+        if start_frame > 0 {
+            let end_expr = match max_frames {
+                Some(n) => {
+                    let end_incl = start_frame
+                        .checked_add(n)
+                        .and_then(|v| v.checked_sub(1))
+                        .ok_or_else(|| {
+                            MediaError::Geometry(format!(
+                                "start_frame ({start_frame}) + max_frames ({n}) overflow"
+                            ))
+                        })?;
+                    format!("between(n\\,{start_frame}\\,{end_incl})")
+                }
+                None => format!("gte(n\\,{start_frame})"),
+            };
+            cmd.args(["-vf", &format!("select='{end_expr}'"), "-vsync", "0"]);
+        } else if let Some(n) = max_frames {
+            cmd.args(["-frames:v", &n.to_string()]);
+        }
+        cmd.args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let out = cmd
+            .output()
+            .map_err(|e| MediaError::Runtime(format!("failed to invoke ffmpeg decode: {e}")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(MediaError::Runtime(format!(
+                "ffmpeg video decode failed ({}): {}",
+                out.status,
+                stderr.trim()
+            )));
+        }
+        let data = out.stdout;
+        if frame_bytes == 0 || !data.len().is_multiple_of(frame_bytes) {
+            return Err(MediaError::Runtime(format!(
+                "decoded RGB8 byte len {} is not a multiple of frame_bytes {frame_bytes}",
+                data.len()
+            )));
+        }
+        let frame_count = data.len() / frame_bytes;
+        Ok(DecodedVideoRgb8 {
+            width: probe.width,
+            height: probe.height,
+            frame_count,
+            data,
+        })
+    }
+
+    /// Decode the audio track as planar stereo F32 PCM resampled to `sample_rate` Hz
+    /// (returns empty vectors if the file has no audio track).
+    pub fn read_audio_stereo_f32(
+        path: &Path,
+        sample_rate: u32,
+        start_secs: Option<f64>,
+        duration_secs: Option<f64>,
+    ) -> Result<DecodedAudioStereoF32> {
+        if sample_rate == 0 {
+            return Err(MediaError::Config(
+                "read_audio_stereo_f32 sample_rate must be positive".into(),
+            ));
+        }
+        let probe = Self::probe(path)?;
+        if !probe.has_audio {
+            return Ok(DecodedAudioStereoF32 {
+                sample_rate,
+                left: Vec::new(),
+                right: Vec::new(),
+            });
+        }
+        let file_arg = ffmpeg_file_arg(path)?;
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-loglevel", "error", "-protocol_whitelist", "file,pipe"]);
+        if let Some(ss) = start_secs {
+            cmd.args(["-ss", &format!("{ss:.9}")]);
+        }
+        cmd.arg("-i").arg(&file_arg);
+        if let Some(dur) = duration_secs {
+            cmd.args(["-t", &format!("{dur:.9}")]);
+        }
+        cmd.args([
+            "-vn",
+            "-ar",
+            &sample_rate.to_string(),
+            "-ac",
+            "2",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let out = cmd.output().map_err(|e| {
+            MediaError::Runtime(format!("failed to invoke ffmpeg audio decode: {e}"))
+        })?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(MediaError::Runtime(format!(
+                "ffmpeg audio decode failed ({}): {}",
+                out.status,
+                stderr.trim()
+            )));
+        }
+        let raw = out.stdout;
+        let sample_count = raw.len() / 8;
+        let mut left = Vec::with_capacity(sample_count);
+        let mut right = Vec::with_capacity(sample_count);
+        for chunk in raw.as_chunks::<8>().0 {
+            left.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            right.push(f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+        }
+        Ok(DecodedAudioStereoF32 {
+            sample_rate,
+            left,
+            right,
+        })
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+fn parse_rate_pair(raw: &str) -> (u32, u32) {
+    if let Some((a, b)) = raw.split_once('/')
+        && let (Ok(n), Ok(d)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>())
+        && d > 0
+    {
+        return (n, d);
+    }
+    if let Ok(n) = raw.trim().parse::<u32>()
+        && n > 0
+    {
+        return (n, 1);
+    }
+    (24, 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crossfade_phases_rounding_shot_cuts_and_wav_decode() {
+        // 1. Video crossfade rounding vs truncating
+        let black = vec![0u8; 4 * 4 * 3];
+        let white = vec![250u8; 4 * 4 * 3];
+        let from = [black.as_slice(); 4];
+        let to = [white.as_slice(); 4];
+        let mixed = crossfade_video_frames_rgb8(&from, &to, 4, 4, true).unwrap();
+        for (k, &exp) in [50u8, 100, 150, 200].iter().enumerate() {
+            assert!(mixed[k].iter().all(|&p| p == exp));
+        }
+
+        // 2. Both equal-power audio crossfade phases conserve energy cos^2 + sin^2 == 1.
+        let ones = vec![1.0f32; 128];
+        let zeros = vec![0.0f32; 128];
+        for phase in [AudioCrossfadePhase::OpenInterval, AudioCrossfadePhase::Midpoint] {
+            let [l, r] = crossfade_audio_stereo_f32([&ones, &zeros], [&zeros, &ones], phase).unwrap();
+            for i in 0..128 {
+                let e = l[i] * l[i] + r[i] * r[i];
+                assert!((e - 1.0).abs() < 1e-5);
+            }
+        }
+
+        // 3. Shot-cut detection
+        let scene_a = [20u8, 40, 210].repeat(64 * 64);
+        let scene_b = [235u8, 190, 15].repeat(64 * 64);
+        let mut seq: Vec<&[u8]> = Vec::new();
+        for i in 0..24 {
+            seq.push(if i < 12 { &scene_a } else { &scene_b });
+        }
+        assert_eq!(detect_shot_cuts(&seq, 64, 64).unwrap(), vec![12]);
+        assert_eq!(find_shot_cut_near(&seq, 64, 64, 15, 17).unwrap(), Some(12));
+
+        // 4. WAV PCM16 decode
+        let mut wav = Vec::new();
+        let data_bytes: Vec<u8> = [16384i16, -16384i16]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + data_bytes.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&32000u32.to_le_bytes());
+        wav.extend_from_slice(&(32000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data_bytes.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data_bytes);
+        let (wl, wr) = try_decode_wav_stereo_f32(&wav).unwrap();
+        assert_eq!(wl.len(), 1);
+        assert!((wl[0] - 0.5).abs() < 1e-4);
+        assert!((wr[0] + 0.5).abs() < 1e-4);
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn live_ffmpeg_bt709_mux_probe_read_splice_and_security_guards() {
+        if !ffmpeg_available() || !ffprobe_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (w, h) = (64u32, 64u32);
+        let frame_bytes = (w * h * 3) as usize;
+
+        // 1. Streaming BT.709 H.264 + 32 kHz stereo AAC MP4
+        let av_path = dir.path().join("clip.mp4");
+        let mut writer = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::new(&av_path, w, h)
+                .with_preset("ultrafast")
+                .with_metadata_tag("comment", r#"{"ok":true}"#),
+        )
+        .unwrap();
+        let chunk = vec![128u8; 8 * frame_bytes];
+        writer.push_rgb8_chunk(&chunk, 8).unwrap();
+        let audio = vec![0.1f32; 16_000];
+        writer.push_audio_stereo_f32(&audio, &audio).unwrap();
+        let summary = writer.finish().unwrap();
+        assert_eq!(summary.frames_written, 8);
+        assert!(summary.has_audio);
+
+        let probe = Mp4Reader::probe(&av_path).unwrap();
+        assert_eq!((probe.width, probe.height), (w, h));
+        assert_eq!(probe.color_space.as_deref(), Some("bt709"));
+        assert_eq!(probe.color_range.as_deref(), Some("pc"));
+        assert_eq!(
+            probe.metadata.get("comment").map(String::as_str),
+            Some(r#"{"ok":true}"#)
+        );
+
+        let aud_24k = Mp4Reader::read_audio_stereo_f32(&av_path, 24_000, None, None).unwrap();
+        assert_eq!(aud_24k.sample_rate, 24_000);
+        assert!(!aud_24k.left.is_empty());
+
+        // 2. Hardened symlink + NUL + aliasing + concat newline guards
+        assert!(ffmpeg_file_arg(Path::new("bad\0.mp4")).is_err());
+        assert_eq!(
+            ffmpeg_file_arg(Path::new("-dash.mp4")).unwrap(),
+            OsString::from("file:-dash.mp4")
+        );
+        let bad_nl = dir.path().join("evil\nfile 'other.mp4'");
+        if File::create(&bad_nl).is_ok() {
+            assert!(
+                format_concat_entry(&bad_nl).is_err(),
+                "newline in concat path must be refused"
+            );
+        }
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.mp4");
+            std::os::unix::fs::symlink(&av_path, &link).unwrap();
+            assert!(Mp4Reader::probe(&link).is_err());
+            assert!(
+                Mp4StreamWriter::start(Mp4StreamWriterConfig::orbit_silent(&link, w, h)).is_err()
+            );
+        }
+
+        // 3. Silent GOP=1 + packet-copy splice
+        let orbit_path = dir.path().join("orbit.mp4");
+        let mut ow = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::orbit_silent(&orbit_path, w, h).with_preset("ultrafast"),
+        )
+        .unwrap();
+        ow.push_rgb8_chunk(&chunk, 8).unwrap();
+        ow.finish().unwrap();
+
+        let rep_path = dir.path().join("rep.mp4");
+        let mut rw = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::orbit_silent(&rep_path, w, h).with_preset("ultrafast"),
+        )
+        .unwrap();
+        rw.push_rgb8_chunk(&vec![200u8; 4 * frame_bytes], 4).unwrap();
+        rw.finish().unwrap();
+
+        let out_path = dir.path().join("spliced.mp4");
+        splice_mp4_packet_copy(&orbit_path, &rep_path, &out_path, 2, 6, 24).unwrap();
+        assert!(Mp4Reader::probe(&out_path).unwrap().frame_count.unwrap_or(0) >= 6);
+        assert!(splice_mp4_packet_copy(&orbit_path, &rep_path, &orbit_path, 2, 6, 24).is_err());
+    }
+}

@@ -144,7 +144,8 @@ impl MinimaxH3ImageRequest {
             }
             (None, None) => {
                 let (aw, ah) = match aspect_ratio.as_deref() {
-                    Some(ar) => parse_aspect_pair(ar)?,
+                    Some(ar) => strassen_media::aspect::parse_aspect_pair(ar)
+                        .map_err(|e| e.to_string())?,
                     None => (1.0, 1.0),
                 };
                 canonical
@@ -268,26 +269,6 @@ impl MinimaxH3ImageRequest {
         }
         f
     }
-}
-
-fn parse_aspect_pair(raw: &str) -> std::result::Result<(f64, f64), String> {
-    let Some((ws, hs)) = raw.split_once(':') else {
-        return Err(format!("invalid `aspect_ratio` {raw:?}; expected `W:H`"));
-    };
-    let w: f64 = ws
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid `aspect_ratio` width in {raw:?}"))?;
-    let h: f64 = hs
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid `aspect_ratio` height in {raw:?}"))?;
-    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-        return Err(format!(
-            "`aspect_ratio` {raw:?} components must be finite and positive"
-        ));
-    }
-    Ok((w, h))
 }
 
 /// Fetch and validate real `minimax-h3-image` Qwen3-VL layer-50 (`l_out-49`) embeddings via

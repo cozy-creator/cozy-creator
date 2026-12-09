@@ -1,0 +1,104 @@
+//! Thin pure-Rust media I/O leaf crate for Cozy's Rust model runtimes.
+//!
+//! Strictly `#![forbid(unsafe_code)]`, `#![deny(unreachable_pub)]`, zero GPU/ML/async
+//! dependencies (`strassen`, `varena`, `tensorfs`, `tokio`, `cuda` are all excluded):
+//! - [`rational`]: Exact reduced `Rational` (`i64 / i64`, `den > 0`) for zero-drift A/V clocks.
+//! - [`image`]: `RgbImage`/`RgbaImage`, PNG RGB/RGBA, RFC 9649 lossless `VP8L` WebP, PPM `P6`,
+//!   float-domain `PixelIntegrityStats`, NCHW/HWC conversions, and hardened `ffmpeg` decode.
+//! - [`resize`]: Lanczos-3 (flat `AxisWeights`), bilinear, Catmull-Rom bicubic, area/box
+//!   resizers with explicit [`RoundingMode`], plus crop/restore/replicate-pad helpers.
+//! - [`aspect`]: `W:H` aspect parsing, aspect-ratio grid snapping/fitting, short-edge bounding,
+//!   and 1080p/1440p/2160p resolution tier sizing.
+//! - [`mask`]: Separable dilation, box blur, Gaussian blur, feathered inpaint masking, area
+//!   mask downsampling, `padding_mask_crop`, compositors, and `AlphaMatte`.
+//! - [`tiling`]: All three exact 2D/3D tile planners & ramps (centered, open, endpoint),
+//!   causal temporal VAE decode/encode plans, and normalized temporal window blending.
+//! - [`mux`]: Linear RGB8 & equal-power stereo audio crossfaders, shot-cut detector, WAV PCM
+//!   decoder, and (under `feature = "ffmpeg"`) hardened BT.709 H.264/AAC [`Mp4StreamWriter`],
+//!   [`Mp4Reader`], and packet-copy [`splice_mp4_packet_copy`].
+
+#![forbid(unsafe_code)]
+#![deny(unreachable_pub)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+pub mod aspect;
+pub mod image;
+pub mod mask;
+pub mod mux;
+pub mod rational;
+pub mod resize;
+pub mod tiling;
+
+use thiserror::Error;
+
+/// Unified error type for `strassen-media`.
+#[derive(Debug, Error)]
+pub enum MediaError {
+    #[error("media config error: {0}")]
+    Config(String),
+    #[error("media geometry error: {0}")]
+    Geometry(String),
+    #[error("media codec error: {0}")]
+    Codec(String),
+    #[error("media runtime error: {0}")]
+    Runtime(String),
+    #[error("media I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[cfg(feature = "ffmpeg")]
+    #[error("media JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Convenience result alias for `strassen-media`.
+pub type Result<T> = std::result::Result<T, MediaError>;
+
+pub use aspect::{
+    AspectGridSpec, BINARY_MEGAPIXEL, ResolutionTier, bound_short_edge, parse_aspect_pair,
+    picture_size, resolve_standard_aspect_ratio, size_at_area, size_in_range, snap_to_multiple,
+};
+pub use image::{
+    ImageOutputFormat, PixelIntegrityStats, RgbImage, RgbaImage, WEBP_VP8L_MAX_DIMENSION,
+    WebpHeader, check_finite_rgb, decode_webp_lossless_header, decode_webp_lossless_rgba,
+    encode_image_rgb, encode_png_rgb, encode_png_rgba, encode_ppm_rgb, encode_webp_rgb,
+    encode_webp_rgba, f32_chw_to_rgb_u8, nchw_f32_to_rgb8, plane_extrema_u8, rgb8_to_nchw_f32,
+    rgb8_to_nchw_imagenet, rgb8_to_nchw_neg1_1, try_decode_ppm_p6, write_image_rgb,
+};
+#[cfg(feature = "ffmpeg")]
+pub use image::{
+    decode_image_file_rgb, decode_image_file_rgba, decode_image_rgb_via_ffmpeg,
+    decode_image_rgba_via_ffmpeg,
+};
+pub use mask::{
+    AlphaMatte, DEFAULT_INPAINT_BOX_BLUR_PASSES, DEFAULT_INPAINT_FADE_PX, DEFAULT_INPAINT_GROW_PX,
+    InpaintFeatherConfig, MAX_BLUR_SIGMA, MaskBlurKernel, blend_inpaint_latents_f32,
+    box_blur_mask_separable_f32, composite_inpaint_chw_f32, composite_inpaint_rgb_u8,
+    composite_on_rgb, composite_on_white, composite_rgba_cutout, compute_padding_mask_crop,
+    dilate_mask_separable_f32, downsample_mask_area_f32, feather_inpaint_mask_f32,
+    gaussian_blur_mask_separable_f32,
+};
+pub use mux::{
+    AudioCrossfadePhase, AudioSpliceSide, ShotCutConfig, blend_rgb8_frame,
+    crossfade_audio_equal_power, crossfade_audio_planar, crossfade_audio_stereo_f32,
+    crossfade_video_frames_rgb8, detect_shot_cuts, detect_shot_cuts_with_config,
+    find_shot_cut_near, nearest_shot_cut, splice_audio_crossfade_stereo_f32, splice_audio_waveform,
+    try_decode_wav_stereo_f32,
+};
+#[cfg(feature = "ffmpeg")]
+pub use mux::{
+    DecodedAudioStereoF32, DecodedVideoRgb8, Mp4AudioConfig, Mp4Probe, Mp4Reader, Mp4StreamWriter,
+    Mp4StreamWriterConfig, Mp4WriteSummary, VideoColorRange, ffmpeg_available, ffprobe_available,
+    splice_mp4_packet_copy,
+};
+pub use rational::Rational;
+pub use resize::{
+    CropRegion, RoundingMode, bilinear_interpolate_planes_f32, center_crop_rgb_u8, crop_rgb_u8,
+    downsample_rgb8_max_pixels, replicate_pad_nchw_f32, resize_area_chw_f32,
+    resize_bicubic_interleaved_f32, resize_bilinear_rgb8, resize_lanczos3_chw_f32,
+    resize_lanczos3_plane_u8, resize_lanczos3_rgb8, restore_rgb_u8,
+};
+pub use tiling::{
+    CausalTemporalDecodePlan, CausalTemporalEncodePlan, CausalTemporalWindow, TileGridPlan,
+    TilePlan, UniformTileAxisPlan, UniformTileGridPlan, blend_temporal_windows,
+    centered_linear_ramp_weight, compute_tile_ranges, linear_blend_weights, open_linear_ramp_2d,
+    plan_uniform_tiles, plan_uniform_tiles_2d, split_tiles_aligned, temporal_blend_weights,
+};

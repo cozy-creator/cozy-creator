@@ -23,7 +23,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -33,8 +32,9 @@ use minimax_h3::continuation::{
     AVContext, Carry, ContinuationPlan, RenderProvenance, RetakePlan, align_context_rows, carries,
     export_context, unprotect_carried,
 };
-use minimax_h3::mux::{
-    Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available, splice_retake_mp4,
+use minimax_h3::mux::splice_retake_mp4;
+use strassen_media::mux::{
+    Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available, try_decode_wav_stereo_f32,
 };
 use minimax_h3::pdd::{AdalnPrunedHostTables, AdalnTableLayout, Pdd8TurboOverlay, PddOutputHeads};
 use minimax_h3::plates::{
@@ -1853,7 +1853,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
             dec_ctx.from_host_f32(&video_ncthw_f32, [1, v_channels, f_lat, h_lat, w_lat])?
         };
         vdec.decode_video_streaming_rgb8(&mut dec_ctx, &z_tensor, true, |chunk| {
-            mp4_writer.push_rgb8_chunk(&chunk.data, chunk.num_frames)
+            Ok(mp4_writer.push_rgb8_chunk(&chunk.data, chunk.num_frames)?)
         })
         .map_err(|e| Error::Config(format!("H3ViTDecoder streaming decode failed: {e}")))?;
     } else if allow_synthetic_fallbacks {
@@ -2711,15 +2711,8 @@ fn decode_and_resize_image(
 fn decode_image_source(src: &MediaSource) -> Result<(u32, u32, Vec<u8>)> {
     match src {
         MediaSource::InlineRgb { width, height, rgb } => Ok((*width, *height, rgb.clone())),
-        MediaSource::Path(path) => {
-            let raw = fs::read(path).map_err(|e| {
-                Error::Config(format!("failed to read image {}: {e}", path.display()))
-            })?;
-            if let Some(ppm) = try_decode_ppm_p6(&raw) {
-                return Ok(ppm);
-            }
-            decode_image_via_ffmpeg(path)
-        }
+        MediaSource::Path(path) => strassen_media::image::decode_image_file_rgb(path)
+            .map_err(|e| Error::Config(format!("failed to decode image {}: {e}", path.display()))),
         _ => Err(Error::Config(
             "image reference must be an image file path or inline RGB buffer".into(),
         )),
@@ -2784,7 +2777,7 @@ fn decode_video_source(
                 ));
             }
             let audio_stereo = if probe.has_audio {
-                let aud = Mp4Reader::read_audio_stereo_f32(path, None, None)
+                let aud = Mp4Reader::read_audio_stereo_f32(path, H3_AUDIO_SAMPLING_RATE, None, None)
                     .map_err(|e| Error::Config(format!("Mp4Reader audio decode failed: {e}")))?;
                 Some((aud.left, aud.right))
             } else {
@@ -2816,7 +2809,7 @@ fn decode_audio_source(src: &MediaSource) -> Result<(Vec<f32>, Vec<f32>)> {
             if let Some(wav) = try_decode_wav_stereo_f32(&raw) {
                 return Ok(wav);
             }
-            let aud = Mp4Reader::read_audio_stereo_f32(path, None, None)
+            let aud = Mp4Reader::read_audio_stereo_f32(path, H3_AUDIO_SAMPLING_RATE, None, None)
                 .map_err(|e| Error::Config(format!("audio decode {} failed: {e}", path.display())))?;
             Ok((aud.left, aud.right))
         }
@@ -2981,8 +2974,7 @@ fn synthesize_rgb8_frames_from_latents(
 }
 
 fn snap_to_32(v: u32) -> u32 {
-    let rounded = ((f64::from(v) / f64::from(H3_CANVAS_MULTIPLE)).round() as u32).max(1);
-    rounded * H3_CANVAS_MULTIPLE
+    strassen_media::aspect::snap_to_multiple(v, H3_CANVAS_MULTIPLE)
 }
 
 /// Bilinear RGB8 image resize (`src_w x src_h` -> `dst_w x dst_h`).
@@ -2990,176 +2982,15 @@ pub fn resize_rgb8(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -
     if src_w == dst_w && src_h == dst_h {
         return src.to_vec();
     }
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    let mut out = vec![0u8; dw * dh * 3];
-    for y in 0..dh {
-        let sy = ((y as f64 + 0.5) * (sh as f64) / (dh as f64) - 0.5).clamp(0.0, (sh - 1) as f64);
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(sh - 1);
-        let wy = sy - (y0 as f64);
-        for x in 0..dw {
-            let sx =
-                ((x as f64 + 0.5) * (sw as f64) / (dw as f64) - 0.5).clamp(0.0, (sw - 1) as f64);
-            let x0 = sx.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let wx = sx - (x0 as f64);
-            for c in 0..3 {
-                let p00 = f64::from(src[(y0 * sw + x0) * 3 + c]);
-                let p10 = f64::from(src[(y0 * sw + x1) * 3 + c]);
-                let p01 = f64::from(src[(y1 * sw + x0) * 3 + c]);
-                let p11 = f64::from(src[(y1 * sw + x1) * 3 + c]);
-                let top = p00 * (1.0 - wx) + p10 * wx;
-                let bot = p01 * (1.0 - wx) + p11 * wx;
-                out[(y * dw + x) * 3 + c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-    out
-}
-
-fn try_decode_ppm_p6(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    if !bytes.starts_with(b"P6") {
-        return None;
-    }
-    let mut pos = 2usize;
-    let mut tokens = Vec::with_capacity(3);
-    while tokens.len() < 3 && pos < bytes.len() {
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if pos < bytes.len() && bytes[pos] == b'#' {
-            while pos < bytes.len() && bytes[pos] != b'\n' {
-                pos += 1;
-            }
-            continue;
-        }
-        let start = pos;
-        while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if start < pos {
-            tokens.push(std::str::from_utf8(&bytes[start..pos]).ok()?);
-        }
-    }
-    if tokens.len() != 3 || pos >= bytes.len() {
-        return None;
-    }
-    let w: u32 = tokens[0].parse().ok()?;
-    let h: u32 = tokens[1].parse().ok()?;
-    let maxval: u32 = tokens[2].parse().ok()?;
-    if maxval != 255 {
-        return None;
-    }
-    pos += 1; // single whitespace delimiter after maxval
-    let expected = (w as usize) * (h as usize) * 3;
-    if bytes.len() < pos + expected {
-        return None;
-    }
-    Some((w, h, bytes[pos..pos + expected].to_vec()))
-}
-
-fn decode_image_via_ffmpeg(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
-    if !ffmpeg_available() {
-        return Err(Error::Config(format!(
-            "cannot decode image {}: ffmpeg is not installed on PATH",
-            path.display()
-        )));
-    }
-    let probe = Mp4Reader::probe(path)
-        .map_err(|e| Error::Config(format!("image probe {} failed: {e}", path.display())))?;
-    let output = ProcessCommand::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-i"])
-        .arg(path)
-        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()?;
-    if !output.status.success() {
-        return Err(Error::Config(format!(
-            "ffmpeg image decode {} failed: {}",
-            path.display(),
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    let expected = (probe.width as usize) * (probe.height as usize) * 3;
-    if output.stdout.len() != expected {
-        return Err(Error::Config(format!(
-            "ffmpeg decoded {} bytes for {}x{} image (expected {expected})",
-            output.stdout.len(),
-            probe.width,
-            probe.height
-        )));
-    }
-    Ok((probe.width, probe.height, output.stdout))
-}
-
-fn try_decode_wav_stereo_f32(bytes: &[u8]) -> Option<(Vec<f32>, Vec<f32>)> {
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return None;
-    }
-    let mut pos = 12usize;
-    let mut audio_fmt = 0u16;
-    let mut channels = 0u16;
-    let mut bits_per_sample = 0u16;
-    let mut pcm_data: Option<&[u8]> = None;
-    while pos + 8 <= bytes.len() {
-        let id = &bytes[pos..pos + 4];
-        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
-        let body_start = pos + 8;
-        let body_end = body_start.checked_add(size)?;
-        if body_end > bytes.len() {
-            return None;
-        }
-        if id == b"fmt " && size >= 16 {
-            audio_fmt = u16::from_le_bytes(bytes[body_start..body_start + 2].try_into().ok()?);
-            channels = u16::from_le_bytes(bytes[body_start + 2..body_start + 4].try_into().ok()?);
-            bits_per_sample =
-                u16::from_le_bytes(bytes[body_start + 14..body_start + 16].try_into().ok()?);
-        } else if id == b"data" {
-            pcm_data = Some(&bytes[body_start..body_end]);
-        }
-        pos = body_end + (size & 1);
-    }
-    let data = pcm_data?;
-    if channels == 0 || channels > 2 {
-        return None;
-    }
-    let mut left = Vec::new();
-    let mut right = Vec::new();
-    match (audio_fmt, bits_per_sample) {
-        (1, 16) => {
-            let frame_bytes = (channels as usize) * 2;
-            for frame in data.chunks_exact(frame_bytes) {
-                let l = i16::from_le_bytes([frame[0], frame[1]]) as f32 / 32768.0;
-                let r = if channels == 2 {
-                    i16::from_le_bytes([frame[2], frame[3]]) as f32 / 32768.0
-                } else {
-                    l
-                };
-                left.push(l);
-                right.push(r);
-            }
-            Some((left, right))
-        }
-        (3, 32) => {
-            let frame_bytes = (channels as usize) * 4;
-            for frame in data.chunks_exact(frame_bytes) {
-                let l = f32::from_le_bytes(frame[0..4].try_into().ok()?);
-                let r = if channels == 2 {
-                    f32::from_le_bytes(frame[4..8].try_into().ok()?)
-                } else {
-                    l
-                };
-                left.push(l);
-                right.push(r);
-            }
-            Some((left, right))
-        }
-        _ => None,
-    }
+    strassen_media::resize::resize_bilinear_rgb8(
+        src,
+        src_w as usize,
+        src_h as usize,
+        dst_w as usize,
+        dst_h as usize,
+        strassen_media::resize::RoundingMode::HalfAwayFromZero,
+    )
+    .expect("validated bilinear RGB8 resize dimensions")
 }
 
 fn cancelled_h3_output(req: &MinimaxH3Request) -> MinimaxH3Output {
@@ -3301,7 +3132,7 @@ pub fn write_minimax_h3_spool_outputs(
 
 #[cfg(test)]
 mod tests {
-    use minimax_h3::mux::Mp4Reader;
+    use strassen_media::mux::Mp4Reader;
     use platform::ipc::LocalListener;
 
     use super::*;

@@ -229,62 +229,33 @@ impl MinimaxH3ImageConfig {
         Ok(())
     }
 
+    fn aspect_grid_spec(&self) -> strassen_media::aspect::AspectGridSpec {
+        strassen_media::aspect::AspectGridSpec {
+            grid: self.grid,
+            min_side: self.min_side,
+            max_side: self.max_side,
+            min_megapixels: self.min_megapixels,
+            max_megapixels: self.max_megapixels,
+            min_aspect: self.min_aspect,
+            max_aspect: self.max_aspect,
+        }
+    }
+
     /// Snap an aspect ratio `(aspect_w, aspect_h)` at `megapixels` onto the 32-px grid, validating
     /// that `megapixels ∈ [min_megapixels, max_megapixels]`, `aspect ∈ [min_aspect, max_aspect]`,
     /// and resulting sides lie in `[min_side, max_side]`.
     pub fn snap_canvas(&self, aspect_w: f64, aspect_h: f64, megapixels: f64) -> Result<(u32, u32)> {
-        if !aspect_w.is_finite() || !aspect_h.is_finite() || aspect_w <= 0.0 || aspect_h <= 0.0 {
-            return Err(MinimaxH3Error::InvalidRequest(format!(
-                "minimax-h3-image aspect ratio ({aspect_w}:{aspect_h}) must be positive and finite"
-            )));
-        }
-        if !megapixels.is_finite()
-            || megapixels < self.min_megapixels
-            || megapixels > self.max_megapixels
-        {
-            return Err(MinimaxH3Error::InvalidRequest(format!(
-                "minimax-h3-image megapixels ({megapixels}) must be in [{}..={}]",
-                self.min_megapixels, self.max_megapixels
-            )));
-        }
-        let ratio = aspect_w / aspect_h;
-        if ratio < self.min_aspect - 1e-9 || ratio > self.max_aspect + 1e-9 {
-            return Err(MinimaxH3Error::InvalidRequest(format!(
-                "minimax-h3-image aspect ratio ({ratio:.4}) outside [{:.4}..={:.4}] (9:21..=21:9)",
-                self.min_aspect, self.max_aspect
-            )));
-        }
-        let pixels = megapixels * H3_IMAGE_MEGAPIXEL;
-        let g = f64::from(self.grid);
-        let w = ((((pixels * ratio).sqrt() / g).round_ties_even() as u32) * self.grid)
-            .clamp(self.min_side, self.max_side);
-        let h = ((((pixels / ratio).sqrt() / g).round_ties_even() as u32) * self.grid)
-            .clamp(self.min_side, self.max_side);
-        Ok((w, h))
+        self.aspect_grid_spec()
+            .snap_canvas(aspect_w, aspect_h, megapixels)
+            .map_err(|e| MinimaxH3Error::InvalidRequest(format!("minimax-h3-image {e}")))
     }
 
     /// Fit an arbitrary `(aspect_w, aspect_h)` and `megapixels` into the allowed bounds (clamping
     /// aspect into `[9/21..=21/9]` and megapixels into `[4.0..=20.0]`, matching `Sizes.fit`).
     pub fn fit_canvas(&self, aspect_w: f64, aspect_h: f64, megapixels: f64) -> Result<(u32, u32)> {
-        if !aspect_w.is_finite() || !aspect_h.is_finite() || aspect_w <= 0.0 || aspect_h <= 0.0 {
-            return Err(MinimaxH3Error::InvalidRequest(format!(
-                "minimax-h3-image aspect ratio ({aspect_w}:{aspect_h}) must be positive and finite"
-            )));
-        }
-        if !megapixels.is_finite() || megapixels <= 0.0 {
-            return Err(MinimaxH3Error::InvalidRequest(format!(
-                "minimax-h3-image megapixels ({megapixels}) must be positive and finite"
-            )));
-        }
-        let ratio = (aspect_w / aspect_h).clamp(self.min_aspect, self.max_aspect);
-        let mp = megapixels.clamp(self.min_megapixels, self.max_megapixels);
-        let pixels = mp * H3_IMAGE_MEGAPIXEL;
-        let g = f64::from(self.grid);
-        let w = ((((pixels * ratio).sqrt() / g).round_ties_even() as u32) * self.grid)
-            .clamp(self.min_side, self.max_side);
-        let h = ((((pixels / ratio).sqrt() / g).round_ties_even() as u32) * self.grid)
-            .clamp(self.min_side, self.max_side);
-        Ok((w, h))
+        self.aspect_grid_spec()
+            .fit_canvas(aspect_w, aspect_h, megapixels)
+            .map_err(|e| MinimaxH3Error::InvalidRequest(format!("minimax-h3-image {e}")))
     }
 }
 
@@ -292,28 +263,12 @@ impl MinimaxH3ImageConfig {
 /// if `min(width, height) ∈ [edges.0, edges.1]`, keeps `(width, height)` unchanged; otherwise
 /// scales to the nearer bound with both sides snapped to `H3_IMAGE_GRID = 32`.
 pub fn bound_short_edge(width: u32, height: u32, edges: (u32, u32)) -> Result<(u32, u32)> {
-    if width == 0 || height == 0 {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "bound_short_edge requires positive dimensions, got ({width}x{height})"
-        )));
-    }
-    if edges.0 == 0 || edges.0 > edges.1 {
-        return Err(MinimaxH3Error::Config(format!(
-            "bound_short_edge invalid edges {edges:?}"
-        )));
-    }
-    let short = width.min(height);
-    if short >= edges.0 && short <= edges.1 {
-        return Ok((width, height));
-    }
-    let target = if short < edges.0 { edges.0 } else { edges.1 };
-    let scale = f64::from(target) / f64::from(short);
-    let g = f64::from(H3_IMAGE_GRID);
-    let w = (((f64::from(width) * scale / g).round_ties_even() as u32) * H3_IMAGE_GRID)
-        .max(H3_IMAGE_GRID);
-    let h = (((f64::from(height) * scale / g).round_ties_even() as u32) * H3_IMAGE_GRID)
-        .max(H3_IMAGE_GRID);
-    Ok((w, h))
+    Ok(strassen_media::aspect::bound_short_edge(
+        width,
+        height,
+        edges,
+        H3_IMAGE_GRID,
+    )?)
 }
 
 /// Compute a reference picture's raw VAE latent `(latent_height, latent_width)` after bounding its

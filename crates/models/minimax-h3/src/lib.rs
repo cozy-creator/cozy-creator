@@ -203,6 +203,20 @@ pub enum MinimaxH3Error {
     Json(#[from] serde_json::Error),
 }
 
+impl From<strassen_media::MediaError> for MinimaxH3Error {
+    fn from(err: strassen_media::MediaError) -> Self {
+        match err {
+            strassen_media::MediaError::Config(msg) => Self::Config(msg),
+            strassen_media::MediaError::Geometry(msg) => Self::Geometry(msg),
+            strassen_media::MediaError::Codec(msg) | strassen_media::MediaError::Runtime(msg) => {
+                Self::Runtime(msg)
+            }
+            strassen_media::MediaError::Io(e) => Self::Io(e),
+            strassen_media::MediaError::Json(e) => Self::Json(e),
+        }
+    }
+}
+
 /// Crate-wide result alias for `minimax-h3`.
 pub type Result<T> = std::result::Result<T, MinimaxH3Error>;
 

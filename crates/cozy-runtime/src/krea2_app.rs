@@ -417,20 +417,14 @@ fn encode_krea2_conditioning(
             {
                 let lat_h = (height as usize) / vae_scale;
                 let lat_w = (width as usize) / vae_scale;
-                let mut mask_lat = vec![0.0f32; lat_h * lat_w];
-                let scale_area = (vae_scale * vae_scale) as f32;
-                for ly in 0..lat_h {
-                    for lx in 0..lat_w {
-                        let mut sum = 0.0f32;
-                        for dy in 0..vae_scale {
-                            let row = (ly * vae_scale + dy) * (width as usize);
-                            for dx in 0..vae_scale {
-                                sum += mask[row + lx * vae_scale + dx];
-                            }
-                        }
-                        mask_lat[ly * lat_w + lx] = sum / scale_area;
-                    }
-                }
+                let mask_lat = strassen_media::mask::downsample_mask_area_f32(
+                    mask,
+                    width as usize,
+                    height as usize,
+                    lat_w,
+                    lat_h,
+                )
+                .map_err(|e| Error::Config(e.to_string()))?;
                 let mask_nchw = ctx
                     .from_host_f32_as_bf16(&mask_lat, [1, 1, lat_h, lat_w])?
                     .with_layout(Layout::Nchw);

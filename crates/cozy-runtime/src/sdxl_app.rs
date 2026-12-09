@@ -422,27 +422,8 @@ fn load_component_tokenizer(ck: &Checkpoint, comp_name: &str) -> Option<Tokenize
 /// Convert interleaved RGB8 `[H, W, 3]` pixels into `[-1, 1]` NCHW FP32 `[1, 3, H, W]` for
 /// [`sdxl::vae::VaeEncoder::encode_nchw`].
 pub fn rgb8_to_nchw_neg1_1(rgb: &[u8], width: u32, height: u32) -> Result<Vec<f32>> {
-    let w = width as usize;
-    let h = height as usize;
-    let expected = w * h * 3;
-    if rgb.len() != expected {
-        return Err(Error::Config(format!(
-            "rgb8_to_nchw_neg1_1 expected {expected} bytes for {width}x{height}, got {}",
-            rgb.len()
-        )));
-    }
-    let hw = h * w;
-    let mut nchw = vec![0.0f32; 3 * hw];
-    for y in 0..h {
-        for x in 0..w {
-            let src = (y * w + x) * 3;
-            let dst = y * w + x;
-            nchw[dst] = f32::from(rgb[src]) / 127.5 - 1.0;
-            nchw[hw + dst] = f32::from(rgb[src + 1]) / 127.5 - 1.0;
-            nchw[2 * hw + dst] = f32::from(rgb[src + 2]) / 127.5 - 1.0;
-        }
-    }
-    Ok(nchw)
+    strassen_media::image::rgb8_to_nchw_neg1_1(rgb, width, height)
+        .map_err(|e| Error::Config(e.to_string()))
 }
 
 /// Upload a 4D NCHW FP32 host tensor to the VAE's device using BF16 on CUDA (matching Strassen
@@ -910,22 +891,8 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
 fn decode_sdxl_media_rgb(src: &MediaSource) -> Result<(u32, u32, Vec<u8>)> {
     match src {
         MediaSource::InlineRgb { width, height, rgb } => Ok((*width, *height, rgb.clone())),
-        MediaSource::Path(path) => {
-            let probe = minimax_h3::mux::Mp4Reader::probe(path)
-                .map_err(|e| Error::Config(format!("SDXL init_image probe failed: {e}")))?;
-            let out = std::process::Command::new("ffmpeg")
-                .args(["-v", "error", "-nostdin", "-i"])
-                .arg(path)
-                .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
-                .output()?;
-            if !out.status.success() {
-                return Err(Error::Config(format!(
-                    "ffmpeg SDXL init_image decode failed: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                )));
-            }
-            Ok((probe.width, probe.height, out.stdout))
-        }
+        MediaSource::Path(path) => strassen_media::image::decode_image_file_rgb(path)
+            .map_err(|e| Error::Config(format!("SDXL init_image decode failed: {e}"))),
         _ => Err(Error::Config(
             "SDXL `init_image` must be a file path or inline RGB buffer".into(),
         )),

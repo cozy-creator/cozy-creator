@@ -23,8 +23,8 @@ use std::time::Instant;
 
 use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
 #[cfg(feature = "cuda")]
-use minimax_h3::mux::Mp4Reader;
-use minimax_h3::mux::Mp4StreamWriter;
+use strassen_media::mux::Mp4Reader;
+use strassen_media::mux::Mp4StreamWriter;
 #[cfg(feature = "cuda")]
 use minimax_h3::orbit::plan_bridged_loop;
 use minimax_h3::orbit::{
@@ -149,7 +149,8 @@ impl OrbitRequest {
 
         let (default_w, default_h) = match aspect_ratio.as_deref() {
             Some(ar) => {
-                let (aw, ah) = parse_aspect_pair(ar)?;
+                let (aw, ah) =
+                    strassen_media::aspect::parse_aspect_pair(ar).map_err(|e| e.to_string())?;
                 resolve_canvas_size(aw, ah).map_err(|e| e.to_string())?
             }
             None => (H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT),
@@ -241,26 +242,6 @@ impl OrbitRequest {
         f.insert("orbit".into(), orbit_metadata_json()["orbit"].clone());
         f
     }
-}
-
-fn parse_aspect_pair(raw: &str) -> std::result::Result<(f64, f64), String> {
-    let Some((ws, hs)) = raw.split_once(':') else {
-        return Err(format!("invalid `aspect_ratio` {raw:?}; expected `W:H`"));
-    };
-    let w: f64 = ws
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid `aspect_ratio` width in {raw:?}"))?;
-    let h: f64 = hs
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid `aspect_ratio` height in {raw:?}"))?;
-    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-        return Err(format!(
-            "`aspect_ratio` {raw:?} components must be finite and positive"
-        ));
-    }
-    Ok((w, h))
 }
 
 /// Output produced by an `orbit` turntable generation.
