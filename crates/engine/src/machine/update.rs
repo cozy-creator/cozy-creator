@@ -1199,7 +1199,7 @@ impl Updates {
             }
             None => None,
         };
-        // Strassen-only fast path: zero TensorD/pod restart!
+        // Strassen-only fast path: zero Engine/pod restart!
         if !needs_restart {
             let prepared = prepared_strassen.expect("strassen_choice was Some");
             let mut to = from.clone();
@@ -1210,13 +1210,17 @@ impl Updates {
                 self.set(|s| s.enter("installing"))?;
                 self.retire_native()?;
                 let backups = backup_strassen_targets(&prepared.items)?;
-                if let Err(error) = swap_strassen_items(&prepared.items, &backups) {
+                // `swap_strassen_items` rolls back already-swapped files on mid-bundle error.
+                swap_strassen_items(&prepared.items, &backups)?;
+                if let Err(error) = self.set_strassen_sha256(&prepared.sha256) {
                     if let Err(rollback) = restore_strassen_backups(&backups) {
-                        tracing::error!("strassen swap failed ({error}); rollback also failed: {rollback}");
+                        tracing::error!(
+                            "strassen marker write failed ({error}); rollback also failed: {rollback}"
+                        );
                     }
+                    *self.strassen_sha256.lock().unwrap() = None;
                     return Err(error);
                 }
-                self.set_strassen_sha256(&prepared.sha256)?;
                 drop(activation);
                 if let Some(lifecycle) = &self.lifecycle {
                     lifecycle.update_ended();
@@ -1326,9 +1330,13 @@ impl Updates {
             // Admission is still closed. Do not leave a partial SDK/binary pair available to
             // newly accepted work, and do not overwrite a truthful rolled_back outcome.
             match rollback_pending(&self.paths, &format!("software publication failed: {error}")) {
-                Ok(Recovered::Nothing) => {}
+                Ok(Recovered::Nothing) => {
+                    *self.strassen_sha256.lock().unwrap() = None;
+                }
                 Ok(_) => {
+                    *self.strassen_sha256.lock().unwrap() = None;
                     *self.status.lock().unwrap() = Some(latest(&self.paths, pending.status)?);
+                    crate::activity::status_changed();
                 }
                 Err(rollback) => {
                     tracing::error!("update publication: {error}; rollback: {rollback}");
@@ -2227,7 +2235,7 @@ fn refuse_python_update_if_strassen_only(
                 409,
                 format!(
                     "strassen_only_python_update_refused: COZY_STRASSEN_ONLY=1 forbids Python wheel/PyTorch updates ({}); \
-                     only native engine (`cozy`) and machine setting updates are permitted on zero-Python Strassen pods",
+                     only native engine (`cozy`), Strassen runtime (`--strassen`), and machine setting updates are permitted on zero-Python Strassen pods",
                     blocked.join(", ")
                 ),
             ))
@@ -2489,7 +2497,7 @@ mod tests {
         assert_eq!(final_status.state, "succeeded", "error: {}", final_status.error);
         assert_eq!(final_status.to.strassen_sha256, sha);
         assert_eq!(updates.strassen_sha256(), sha);
-        assert_eq!(restarts.load(Ordering::SeqCst), 0, "strassen-only update must NOT restart TensorD");
+        assert_eq!(restarts.load(Ordering::SeqCst), 0, "strassen-only update must NOT restart Engine");
         assert_eq!(retires.load(Ordering::SeqCst), 1, "idle native executors must be retired once");
         assert_eq!(fs::read(bin_dir.join(crate::native_executor::RUNTIME_BIN_NAME)).unwrap(), new_bytes);
         assert_eq!(

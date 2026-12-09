@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fast live development loop for an already-running remote GPU machine (zero pod restart for
 # Strassen runtime changes). Builds native Strassen binaries from this checkout (locally or on the
-# remote pod's fast CPUs with --remote-build) and hot-swaps them through TensorD's authenticated
+# remote pod's fast CPUs with --remote-build) and hot-swaps them through the Engine's authenticated
 # `cozy machine update <machine> --strassen` endpoint so drain, idle native executor retirement,
 # pre-drain ELF/glibc/--version checks, and per-SM CUDA sidecar protection are always respected.
 #
@@ -212,14 +212,20 @@ build_remote() {
 
     say "syncing checkout to $machine:$remote_src via cozy machine ssh"
     # Sync tracked + non-ignored untracked workspace sources (no target/, .git/, node_modules/).
+    # Pass paths as shell-escaped positional args so OpenSSH's remote shell never interpolates them.
+    local sync_cmd
+    sync_cmd=$(printf 'bash -c %q _ %q %q %q' \
+        'set -euo pipefail; mkdir -p "$1" "$2" "$3"; rm -rf "$1/crates" "$3" && mkdir -p "$3"; tar -xf - -C "$1"' \
+        "$remote_src" "$remote_target" "$remote_stage")
     git ls-files -z --cached --others --exclude-standard \
         | tar --null -T - -cf - \
-        | "$cozy_bin" machine ssh "$machine" -- \
-            "set -euo pipefail; mkdir -p '$remote_src' '$remote_target' '$remote_stage'; rm -rf '$remote_src/crates' '$remote_stage' && mkdir -p '$remote_stage'; tar -xf - -C '$remote_src'"
+        | "$cozy_bin" machine ssh "$machine" -- "$sync_cmd"
 
     say "compiling on $machine ($profile, with_llama=$with_llama, with_engine=$with_engine)"
-    "$cozy_bin" machine ssh "$machine" -- bash -s \
-        "$remote_src" "$remote_target" "$remote_stage" "$out_subdir" "$profile_flag" "$with_llama" "$with_engine" <<'REMOTE_BUILD'
+    local build_cmd
+    build_cmd=$(printf 'bash -s -- %q %q %q %q %q %q %q' \
+        "$remote_src" "$remote_target" "$remote_stage" "$out_subdir" "$profile_flag" "$with_llama" "$with_engine")
+    "$cozy_bin" machine ssh "$machine" -- "$build_cmd" <<'REMOTE_BUILD'
 set -euo pipefail
 src="$1"
 target="$2"
@@ -276,8 +282,13 @@ fi
 REMOTE_BUILD
 
     say "fetching compiled artifacts from $machine (never modifying live binaries over SSH)"
-    "$cozy_bin" machine ssh "$machine" -- "tar -C '$remote_stage' -czf - ." \
+    local pack_cmd
+    pack_cmd=$(printf 'bash -s -- %q' "$remote_stage")
+    "$cozy_bin" machine ssh "$machine" -- "$pack_cmd" <<'REMOTE_PACK' \
         | tar -xzf - -C "$staging"
+set -euo pipefail
+tar -C "$1" -czf - .
+REMOTE_PACK
 }
 
 if ((remote_build)); then

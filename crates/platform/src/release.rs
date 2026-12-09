@@ -398,14 +398,36 @@ pub struct ExtractedStrassenEntry {
     pub symlink_target: Option<String>,
 }
 
-const MAX_STRASSEN_MEMBER_BYTES: u64 = 2 << 30;
+/// Maximum cumulative decompressed bytes across all members of a Strassen bundle (2 GiB).
+const MAX_STRASSEN_BYTES: u64 = 2 << 30;
+/// Maximum total entries (including directories) in a Strassen bundle.
+const MAX_STRASSEN_ENTRIES: usize = 128;
+/// Slack added to the gzip decompressor cap for tar headers and 512-byte padding blocks.
+const MAX_STRASSEN_TAR_STREAM_SLACK: u64 = 4 << 20;
 
-/// Extracts a Strassen `.tar.gz` or `.zip` archive into `out_dir`, enforcing the strict allowlist
-/// and explicit sidecar/path-traversal protection (`strassen_sidecar_protected`).
+/// Extracts a Strassen `.tar.gz` or `.zip` archive into `out_dir`, enforcing the strict allowlist,
+/// cumulative decompression limits, acyclic symlink validation, and explicit sidecar/path-traversal
+/// protection (`strassen_sidecar_protected`).
 pub fn extract_strassen_archive(
     archive_path: &Path,
     out_dir: &Path,
     allow_llama_libs: bool,
+) -> Result<Vec<ExtractedStrassenEntry>, Refused> {
+    extract_strassen_archive_with_limits(
+        archive_path,
+        out_dir,
+        allow_llama_libs,
+        MAX_STRASSEN_BYTES,
+        MAX_STRASSEN_ENTRIES,
+    )
+}
+
+fn extract_strassen_archive_with_limits(
+    archive_path: &Path,
+    out_dir: &Path,
+    allow_llama_libs: bool,
+    max_bytes: u64,
+    max_entries: usize,
 ) -> Result<Vec<ExtractedStrassenEntry>, Refused> {
     let io_err = |e: io::Error| refused("invalid_update", format!("reading Strassen archive: {e}"));
     fs::create_dir_all(out_dir).map_err(io_err)?;
@@ -415,9 +437,9 @@ pub fn extract_strassen_archive(
     file.rewind().map_err(io_err)?;
 
     let mut entries = if magic == *b"PK" {
-        extract_strassen_zip(file, out_dir, allow_llama_libs)?
+        extract_strassen_zip(file, out_dir, allow_llama_libs, max_bytes, max_entries)?
     } else if magic == [0x1f, 0x8b] {
-        extract_strassen_targz(file, out_dir, allow_llama_libs)?
+        extract_strassen_targz(file, out_dir, allow_llama_libs, max_bytes, max_entries)?
     } else {
         return Err(refused(
             "invalid_update",
@@ -431,8 +453,63 @@ pub fn extract_strassen_archive(
             "Strassen bundle contains no allowed runtime binaries or libraries".into(),
         ));
     }
+
+    // Validate that every symlink in a verified release resolves acyclicly to a regular file
+    // present in the same archive (no self-loops, cycles, or dangling links).
+    let regular_files: BTreeSet<&str> = entries
+        .iter()
+        .filter(|e| e.symlink_target.is_none())
+        .map(|e| e.name.as_str())
+        .collect();
+    let symlink_map: BTreeMap<&str, &str> = entries
+        .iter()
+        .filter_map(|e| Some((e.name.as_str(), e.symlink_target.as_deref()?)))
+        .collect();
+    for (&name, &target) in &symlink_map {
+        let mut cur = target;
+        let mut visited = BTreeSet::from([name]);
+        loop {
+            if regular_files.contains(cur) {
+                break;
+            }
+            if let Some(&next) = symlink_map.get(cur) {
+                if !visited.insert(cur) {
+                    return Err(refused(
+                        "strassen_sidecar_protected",
+                        format!("symlink cycle involving `{name}` -> `{cur}` in Strassen bundle"),
+                    ));
+                }
+                cur = next;
+            } else {
+                return Err(refused(
+                    "strassen_sidecar_protected",
+                    format!("dangling symlink `{name}` -> `{cur}` in Strassen bundle"),
+                ));
+            }
+        }
+    }
+
     // Regular files first, symlinks second (so symlink targets are placed first), sorted by name.
-    entries.sort_by(|a, b| a.symlink_target.is_some().cmp(&b.symlink_target.is_some()).then_with(|| a.name.cmp(&b.name)));
+    entries.sort_by(|a, b| {
+        a.symlink_target
+            .is_some()
+            .cmp(&b.symlink_target.is_some())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    // Materialize validated symlinks inside `out_dir` so pre-drain executable probes resolve
+    // newly staged SONAME symlinks (e.g. `libllama.so.0` / `libggml.so.0`).
+    for entry in &entries {
+        if let Some(target) = &entry.symlink_target {
+            crate::durable::symlink(Path::new(target), &entry.path).map_err(|e| {
+                refused(
+                    "invalid_update",
+                    format!("materializing symlink `{}` -> `{target}`: {e}", entry.name),
+                )
+            })?;
+        }
+    }
+
     Ok(entries)
 }
 
@@ -483,12 +560,25 @@ fn extract_strassen_targz(
     file: fs::File,
     out_dir: &Path,
     allow_llama_libs: bool,
+    max_bytes: u64,
+    max_entries: usize,
 ) -> Result<Vec<ExtractedStrassenEntry>, Refused> {
     let io_err = |e: io::Error| refused("invalid_update", format!("unpacking Strassen tar.gz: {e}"));
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let limited_stream = flate2::read::GzDecoder::new(file)
+        .take(max_bytes.saturating_add(MAX_STRASSEN_TAR_STREAM_SLACK));
+    let mut archive = tar::Archive::new(limited_stream);
     let mut seen = BTreeSet::new();
     let mut extracted = Vec::new();
+    let mut entry_count: usize = 0;
+    let mut total_written: u64 = 0;
     for entry in archive.entries().map_err(io_err)? {
+        entry_count += 1;
+        if entry_count > max_entries {
+            return Err(refused(
+                "invalid_update",
+                format!("Strassen bundle exceeds maximum entry count ({max_entries})"),
+            ));
+        }
         let entry = entry.map_err(io_err)?;
         let entry_type = entry.header().entry_type();
         let raw_path = String::from_utf8(entry.path_bytes().into_owned()).map_err(|_| {
@@ -507,12 +597,24 @@ fn extract_strassen_targz(
             return Err(refused("invalid_update", format!("duplicate entry `{name}` in Strassen bundle")));
         }
         if entry_type.is_symlink() {
+            if !allow_llama_libs {
+                return Err(refused(
+                    "strassen_sidecar_protected",
+                    format!("refusing symlink `{name}` in unverified Strassen bundle"),
+                ));
+            }
             let link = entry.link_name().map_err(io_err)?.ok_or_else(|| {
                 refused("strassen_sidecar_protected", format!("symlink `{name}` has no target"))
             })?;
             let target_str = link.to_str().ok_or_else(|| {
                 refused("strassen_sidecar_protected", format!("symlink `{name}` has non-UTF-8 target"))
             })?;
+            if target_str == name {
+                return Err(refused(
+                    "strassen_sidecar_protected",
+                    format!("refusing self-referential symlink `{name}` -> `{target_str}` in Strassen bundle"),
+                ));
+            }
             // Symlink targets must be plain sibling basenames in the same allowlist.
             let target_kind = classify_strassen_file(target_str, allow_llama_libs)?;
             if target_kind != kind {
@@ -528,18 +630,26 @@ fn extract_strassen_targz(
                 symlink_target: Some(target_str.to_owned()),
             });
         } else if entry_type.is_file() {
+            let remaining = max_bytes.saturating_sub(total_written);
             let size = entry.header().size().map_err(io_err)?;
-            if size > MAX_STRASSEN_MEMBER_BYTES {
-                return Err(refused("invalid_update", format!("`{name}` exceeds maximum allowed size")));
+            if size > remaining {
+                return Err(refused(
+                    "invalid_update",
+                    format!("`{name}` exceeds cumulative Strassen bundle byte limit ({max_bytes} bytes)"),
+                ));
             }
             let dest = out_dir.join(&name);
             let mut out = fs::File::create(&dest).map_err(io_err)?;
-            let mut limited = entry.take(MAX_STRASSEN_MEMBER_BYTES + 1);
+            let mut limited = entry.take(remaining.saturating_add(1));
             let written = io::copy(&mut limited, &mut out).map_err(io_err)?;
-            if written > MAX_STRASSEN_MEMBER_BYTES {
+            if written > remaining {
                 let _ = fs::remove_file(&dest);
-                return Err(refused("invalid_update", format!("`{name}` exceeds maximum allowed size")));
+                return Err(refused(
+                    "invalid_update",
+                    format!("`{name}` exceeds cumulative Strassen bundle byte limit ({max_bytes} bytes)"),
+                ));
             }
+            total_written = total_written.saturating_add(written);
             out.sync_all().map_err(io_err)?;
             #[cfg(unix)]
             {
@@ -566,15 +676,30 @@ fn extract_strassen_zip(
     file: fs::File,
     out_dir: &Path,
     allow_llama_libs: bool,
+    max_bytes: u64,
+    max_entries: usize,
 ) -> Result<Vec<ExtractedStrassenEntry>, Refused> {
     let zip_err = |e: zip::result::ZipError| refused("invalid_update", format!("unpacking Strassen zip: {e}"));
     let io_err = |e: io::Error| refused("invalid_update", format!("unpacking Strassen zip: {e}"));
     let mut zip = zip::ZipArchive::new(file).map_err(zip_err)?;
+    if zip.len() > max_entries {
+        return Err(refused(
+            "invalid_update",
+            format!("Strassen bundle exceeds maximum entry count ({max_entries})"),
+        ));
+    }
     let mut seen = BTreeSet::new();
     let mut extracted = Vec::new();
+    let mut total_written: u64 = 0;
     for i in 0..zip.len() {
         let entry = zip.by_index(i).map_err(zip_err)?;
         let raw_path = entry.name().map_err(zip_err)?.into_owned();
+        if entry.is_symlink() {
+            return Err(refused(
+                "strassen_sidecar_protected",
+                format!("refusing symlink {raw_path:?} in Strassen zip bundle"),
+            ));
+        }
         if entry.is_dir() {
             let _ = safe_archive_member_basename(&raw_path)?;
             continue;
@@ -586,14 +711,25 @@ fn extract_strassen_zip(
         if !seen.insert(name.clone()) {
             return Err(refused("invalid_update", format!("duplicate entry `{name}` in Strassen bundle")));
         }
+        let remaining = max_bytes.saturating_sub(total_written);
+        if entry.size() > remaining {
+            return Err(refused(
+                "invalid_update",
+                format!("`{name}` exceeds cumulative Strassen bundle byte limit ({max_bytes} bytes)"),
+            ));
+        }
         let dest = out_dir.join(&name);
         let mut out = fs::File::create(&dest).map_err(io_err)?;
-        let mut limited = entry.take(MAX_STRASSEN_MEMBER_BYTES + 1);
+        let mut limited = entry.take(remaining.saturating_add(1));
         let written = io::copy(&mut limited, &mut out).map_err(io_err)?;
-        if written > MAX_STRASSEN_MEMBER_BYTES {
+        if written > remaining {
             let _ = fs::remove_file(&dest);
-            return Err(refused("invalid_update", format!("`{name}` exceeds maximum allowed size")));
+            return Err(refused(
+                "invalid_update",
+                format!("`{name}` exceeds cumulative Strassen bundle byte limit ({max_bytes} bytes)"),
+            ));
         }
+        total_written = total_written.saturating_add(written);
         out.sync_all().map_err(io_err)?;
         #[cfg(unix)]
         {
@@ -647,26 +783,12 @@ pub fn pack_strassen_dir(dir: &Path, out_path: &Path) -> io::Result<Vec<String>>
     let mut builder = tar::Builder::new(encoder);
     let mut names = Vec::with_capacity(candidates.len());
     for (name, path) in candidates {
-        let meta = fs::symlink_metadata(&path)?;
         let mut header = tar::Header::new_gnu();
         header.set_mtime(0);
         header.set_uid(0);
         header.set_gid(0);
         header.set_mode(0o755);
-        if meta.file_type().is_symlink() {
-            let link_target = fs::read_link(&path)?;
-            let target_str = link_target
-                .to_str()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("non-UTF-8 symlink {name}")))?;
-            if classify_strassen_file(target_str, false).is_ok() {
-                header.set_entry_type(tar::EntryType::Symlink);
-                header.set_size(0);
-                builder.append_link(&mut header, &name, target_str)?;
-                names.push(name);
-                continue;
-            }
-            // Symlink pointing outside (e.g. a dev build symlink): follow it as a regular file.
-        }
+        // Pack regular file bytes (following local symlinks) so dev bundles carry zero tar symlinks.
         let mut file = fs::File::open(&path)?;
         let len = file.metadata()?.len();
         header.set_entry_type(tar::EntryType::Regular);
@@ -806,5 +928,231 @@ mod tests {
         }
         let err = extract_strassen_archive(&bad_zip, &dir.path().join("out2"), true).unwrap_err();
         assert_eq!(err.code, "strassen_sidecar_protected");
+    }
+
+    #[test]
+    fn extract_strassen_archive_enforces_symlink_hardlink_and_soname_materialization() {
+        let dir = TempDir::new("symlinks");
+
+        // 1. Self-loop symlink refused.
+        let self_loop = dir.path().join("self-loop.tar.gz");
+        {
+            let f = fs::File::create(&self_loop).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o755);
+            tar.append_link(&mut h, "cozy-llm", "cozy-llm").unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        assert_eq!(
+            extract_strassen_archive(&self_loop, &dir.path().join("out-loop"), true)
+                .unwrap_err()
+                .code,
+            "strassen_sidecar_protected"
+        );
+
+        // 2. Dangling symlink (target missing from archive) refused even in verified releases.
+        let dangling = dir.path().join("dangling.tar.gz");
+        {
+            let f = fs::File::create(&dangling).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o755);
+            tar.append_link(&mut h, "cozy-llm", "cozy-llama").unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        assert_eq!(
+            extract_strassen_archive(&dangling, &dir.path().join("out-dangling"), true)
+                .unwrap_err()
+                .code,
+            "strassen_sidecar_protected"
+        );
+
+        // 3. Valid release SONAME symlink (`libllama.so -> libllama.so.0 -> libllama.so.0.1`)
+        //    is refused for untrusted dev bundles (`allow_llama_libs=false`), accepted and
+        //    materialized inside `out_dir` for verified releases (`allow_llama_libs=true`).
+        let release_tar = dir.path().join("release.tar.gz");
+        {
+            let f = fs::File::create(&release_tar).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_entry_type(tar::EntryType::Regular);
+            h1.set_size(6);
+            h1.set_mode(0o755);
+            tar.append_data(&mut h1, "cozy-llama", &b"binbin"[..]).unwrap();
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_entry_type(tar::EntryType::Symlink);
+            h2.set_size(0);
+            h2.set_mode(0o755);
+            tar.append_link(&mut h2, "cozy-llm", "cozy-llama").unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        assert_eq!(
+            extract_strassen_archive(&release_tar, &dir.path().join("out-dev"), false)
+                .unwrap_err()
+                .code,
+            "strassen_sidecar_protected"
+        );
+        let out_rel = dir.path().join("out-rel");
+        let entries = extract_strassen_archive(&release_tar, &out_rel, true).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(out_rel.join("cozy-llama").is_file());
+        assert!(
+            fs::symlink_metadata(out_rel.join("cozy-llm"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "validated release symlink must be materialized in staging dir"
+        );
+
+        // 4. Hardlink refused with strassen_sidecar_protected.
+        let hardlink = dir.path().join("hardlink.tar.gz");
+        {
+            let f = fs::File::create(&hardlink).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_entry_type(tar::EntryType::Regular);
+            h1.set_size(4);
+            h1.set_mode(0o755);
+            tar.append_data(&mut h1, "cozy-llama", &b"bin1"[..]).unwrap();
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_entry_type(tar::EntryType::Link);
+            h2.set_size(0);
+            h2.set_mode(0o755);
+            tar.append_link(&mut h2, "cozy-llm", "cozy-llama").unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        assert_eq!(
+            extract_strassen_archive(&hardlink, &dir.path().join("out-hardlink"), true)
+                .unwrap_err()
+                .code,
+            "strassen_sidecar_protected"
+        );
+
+        // 5. Zip symlink refused with strassen_sidecar_protected.
+        let zip_sym = dir.path().join("sym.zip");
+        {
+            let f = fs::File::create(&zip_sym).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.add_symlink(
+                "cozy-llm",
+                "cozy-llama",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(
+            extract_strassen_archive(&zip_sym, &dir.path().join("out-zipsym"), true)
+                .unwrap_err()
+                .code,
+            "strassen_sidecar_protected"
+        );
+    }
+
+    #[test]
+    fn extract_strassen_archive_enforces_cumulative_byte_and_entry_limits() {
+        let dir = TempDir::new("limits");
+
+        // Cumulative byte cap across multiple members (each member is 40 bytes, total 80 > cap 64).
+        let tar_bomb = dir.path().join("cumul.tar.gz");
+        {
+            let f = fs::File::create(&tar_bomb).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            for name in ["cozy-runtime", "cozy-llama"] {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_size(40);
+                h.set_mode(0o755);
+                tar.append_data(&mut h, name, &[b'x'; 40][..]).unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let err = extract_strassen_archive_with_limits(
+            &tar_bomb,
+            &dir.path().join("out-tar-bytes"),
+            false,
+            64,
+            16,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_update");
+        assert!(err.message.contains("cumulative"));
+
+        // Entry count cap including directory entries (3 dirs + 1 file = 4 > cap 3).
+        let tar_many = dir.path().join("many.tar.gz");
+        {
+            let f = fs::File::create(&tar_many).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            for d in ["a/", "b/", "c/"] {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Directory);
+                h.set_size(0);
+                h.set_mode(0o755);
+                tar.append_data(&mut h, d, &[][..]).unwrap();
+            }
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_size(4);
+            h.set_mode(0o755);
+            tar.append_data(&mut h, "cozy-runtime", &b"abcd"[..]).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let err = extract_strassen_archive_with_limits(
+            &tar_many,
+            &dir.path().join("out-tar-entries"),
+            false,
+            1024,
+            3,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_update");
+        assert!(err.message.contains("maximum entry count"));
+
+        // Zip cumulative byte cap and entry count cap.
+        let zip_bomb = dir.path().join("cumul.zip");
+        {
+            let f = fs::File::create(&zip_bomb).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            for name in ["cozy-runtime", "cozy-llama"] {
+                zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                io::Write::write_all(&mut zw, &[b'y'; 40]).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        assert_eq!(
+            extract_strassen_archive_with_limits(
+                &zip_bomb,
+                &dir.path().join("out-zip-bytes"),
+                false,
+                64,
+                16,
+            )
+            .unwrap_err()
+            .code,
+            "invalid_update"
+        );
+        assert_eq!(
+            extract_strassen_archive_with_limits(
+                &zip_bomb,
+                &dir.path().join("out-zip-entries"),
+                false,
+                1024,
+                1,
+            )
+            .unwrap_err()
+            .code,
+            "invalid_update"
+        );
     }
 }
