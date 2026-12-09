@@ -2854,3 +2854,191 @@ fn bottom_right_causal_sdpa_and_row_softmax_and_tiled_single_head_sdpa() {
         "tiled_single_head_sdpa_bf16 (tile_q=7) vs direct Attention",
     );
 }
+
+#[test]
+fn vision_ops_birefnet_bf16_and_dat2_f32_numerical_parity() {
+    let ctx = StepCtx::new(8 * 1024 * 1024);
+    ctx.begin_step();
+
+    // 1. Unary activations (F32 & BF16)
+    let x_vals = vec![-2.5f32, -1.0, 0.0, 0.5, 1.0, 2.5];
+    let x_f32 = ctx.from_host_f32(&x_vals, [2, 3]).unwrap();
+    let x_bf16 = ctx.from_host_f32_as_bf16(&x_vals, [2, 3]).unwrap();
+
+    let relu_f32 = ctx.to_host_f32(&nn::unary(&ctx, &x_f32, nn::UnaryOp::Relu).unwrap()).unwrap();
+    assert_close(&relu_f32, &[0.0, 0.0, 0.0, 0.5, 1.0, 2.5], 1e-6, "unary ReLU F32");
+
+    let gelu_f32 = ctx.to_host_f32(&nn::unary(&ctx, &x_f32, nn::UnaryOp::GeluErf).unwrap()).unwrap();
+    assert!((gelu_f32[4] - 0.841_344_7).abs() < 1e-5, "GELU(1.0)={}", gelu_f32[4]);
+    assert!((gelu_f32[1] - (-0.158_655_26)).abs() < 1e-5, "GELU(-1.0)={}", gelu_f32[1]);
+
+    let sig_f32 = ctx.to_host_f32(&nn::unary(&ctx, &x_f32, nn::UnaryOp::Sigmoid).unwrap()).unwrap();
+    let twosig_bf16 = ctx
+        .to_host_f32(&nn::unary(&ctx, &x_bf16, nn::UnaryOp::TwoSigmoid).unwrap())
+        .unwrap();
+    for (s, ts) in sig_f32.iter().zip(twosig_bf16.iter()) {
+        assert!((2.0 * s - ts).abs() < 2e-2, "TwoSigmoid BF16 mismatch: 2*{s} vs {ts}");
+    }
+
+    let lrelu_f32 = ctx
+        .to_host_f32(&nn::unary(&ctx, &x_f32, nn::UnaryOp::LeakyRelu(0.2)).unwrap())
+        .unwrap();
+    assert_close(
+        &lrelu_f32,
+        &[-0.5, -0.2, 0.0, 0.5, 1.0, 2.5],
+        1e-6,
+        "unary LeakyReLU(0.2) F32",
+    );
+
+    // 2. Eval BatchNorm2d (F32 + BF16 + negative running_var refusal)
+    let bn_x_vals: Vec<f32> = (0..2 * 3 * 4 * 4).map(|i| ((i as f32) * 0.19).sin()).collect();
+    let bn_x = ctx.from_host_f32(&bn_x_vals, [2, 3, 4, 4]).unwrap();
+    let gamma = ctx.from_host_f32(&[1.2, 0.8, 1.5], [3]).unwrap();
+    let beta = ctx.from_host_f32(&[-0.1, 0.25, 0.0], [3]).unwrap();
+    let mean = ctx.from_host_f32(&[0.05, -0.2, 0.1], [3]).unwrap();
+    let var = ctx.from_host_f32(&[0.5, 1.25, 0.04], [3]).unwrap();
+    let bn_out = ctx
+        .to_host_f32(
+            &nn::batch_norm_eval_nchw(&ctx, &bn_x, &gamma, &beta, &mean, &var, 1e-5, false).unwrap(),
+        )
+        .unwrap();
+    let gamma_v = [1.2f64, 0.8, 1.5];
+    let beta_v = [-0.1f64, 0.25, 0.0];
+    let mean_v = [0.05f64, -0.2, 0.1];
+    let var_v = [0.5f64, 1.25, 0.04];
+    for bi in 0..2 {
+        for ci in 0..3 {
+            let s = gamma_v[ci] / (var_v[ci] + 1e-5).sqrt();
+            let sh = beta_v[ci] - mean_v[ci] * s;
+            for hw in 0..16 {
+                let idx = (bi * 3 + ci) * 16 + hw;
+                let exp = (f64::from(bn_x_vals[idx]) * s + sh) as f32;
+                assert!((bn_out[idx] - exp).abs() < 1e-5, "BN mismatch at {idx}");
+            }
+        }
+    }
+    let bad_var = ctx.from_host_f32(&[0.5, -0.1, 0.04], [3]).unwrap();
+    assert!(nn::batch_norm_eval_nchw(&ctx, &bn_x, &gamma, &beta, &mean, &bad_var, 1e-5, false).is_err());
+    assert!(nn::batch_norm_eval_nchw(&ctx, &bn_x, &gamma, &beta, &mean, &bad_var, 1e-5, true).is_ok());
+
+    // 3. Bilinear interpolation (align_corners = true & false) + spatial gate + avg pool 1x1 + mul
+    let img_vals = vec![0.0f32, 1.0, 2.0, 3.0];
+    let img = ctx.from_host_f32(&img_vals, [1, 1, 2, 2]).unwrap();
+    let up_ac = ctx
+        .to_host_f32(&nn::interpolate_2d_bilinear(&ctx, &img, 3, 3, true).unwrap())
+        .unwrap();
+    assert_close(
+        &up_ac,
+        &[0.0, 0.5, 1.0, 1.0, 1.5, 2.0, 2.0, 2.5, 3.0],
+        1e-6,
+        "bilinear align_corners=true 2x2->3x3",
+    );
+    let up_noac = ctx
+        .to_host_f32(&nn::interpolate_2d_bilinear(&ctx, &img, 4, 4, false).unwrap())
+        .unwrap();
+    assert!((up_noac[0] - 0.0).abs() < 1e-6 && (up_noac[15] - 3.0).abs() < 1e-6);
+
+    let gate = ctx.from_host_f32(&[0.5; 2 * 4 * 4], [2, 1, 4, 4]).unwrap();
+    let gated = ctx
+        .to_host_f32(&nn::mul_spatial_gate_nchw(&ctx, &bn_x, &gate).unwrap())
+        .unwrap();
+    let exp_gated: Vec<f32> = bn_x_vals.iter().map(|v| v * 0.5).collect();
+    assert_close(&gated, &exp_gated, 1e-6, "mul_spatial_gate_nchw");
+
+    let pooled = ctx
+        .to_host_f32(&nn::adaptive_avg_pool2d_1x1(&ctx, &bn_x).unwrap())
+        .unwrap();
+    assert_eq!(pooled.len(), 6);
+    for bi in 0..2 {
+        for ci in 0..3 {
+            let start = (bi * 3 + ci) * 16;
+            let avg = bn_x_vals[start..start + 16].iter().sum::<f32>() / 16.0;
+            assert!((pooled[bi * 3 + ci] - avg).abs() < 1e-5);
+        }
+    }
+
+    let prod = ctx.to_host_f32(&nn::mul(&ctx, &x_f32, &x_f32).unwrap()).unwrap();
+    let exp_prod: Vec<f32> = x_vals.iter().map(|v| v * v).collect();
+    assert_close(&prod, &exp_prod, 1e-6, "nn::mul");
+
+    // 4. Window partition/shift + unpartition/unshift exact roundtrip (Swin square & DAT2 rectangular)
+    for &(b, h, w, hp, wp, h_sp, w_sp, sh, sw) in &[
+        (2usize, 5, 7, 8, 8, 4, 4, 2, 2), // Swin non-multiple shifted
+        (1, 5, 6, 8, 8, 2, 4, 1, 2),      // DAT2 branch 0 shifted
+        (1, 5, 6, 8, 8, 4, 2, 2, 1),      // DAT2 branch 1 shifted
+    ] {
+        let c = 6usize;
+        let orig: Vec<f32> = (0..b * h * w * c).map(|i| (i as f32) * 0.25 - 3.0).collect();
+        let t_in = ctx.from_host_f32(&orig, [b, h * w, c]).unwrap();
+        let win = nn::window_partition_shift(&ctx, &t_in, h, w, hp, wp, h_sp, w_sp, sh, sw).unwrap();
+        let back =
+            nn::window_unpartition_unshift(&ctx, &win, b, h, w, hp, wp, h_sp, w_sp, sh, sw).unwrap();
+        assert_close(
+            &ctx.to_host_f32(&back).unwrap(),
+            &orig,
+            1e-6,
+            "window partition/unpartition roundtrip",
+        );
+    }
+
+    // 5. Window attention (DAT2 non-power-of-two head_dim=30, rectangular 2x4, shifted, F32)
+    let (b_win, nh, hd, h_sp, w_sp, hp, wp, sh, sw) = (2usize, 3usize, 30usize, 2usize, 4usize, 4usize, 4usize, 1usize, 2usize);
+    let win_n = h_sp * w_sp;
+    let c = nh * hd;
+    let qkv_vals: Vec<f32> = (0..b_win * win_n * 3 * c)
+        .map(|i| ((i as f32) * 0.037).sin() * 0.5)
+        .collect();
+    let rpb_rows = (2 * h_sp - 1) * (2 * w_sp - 1);
+    let rpb_vals: Vec<f32> = (0..rpb_rows * nh)
+        .map(|i| ((i as f32) * 0.13).cos() * 0.2)
+        .collect();
+    let qkv_t = ctx.from_host_f32(&qkv_vals, [b_win, win_n, 3 * c]).unwrap();
+    let rpb_t = ctx.from_host_f32(&rpb_vals, [rpb_rows, nh]).unwrap();
+    let scale = (hd as f32).powf(-0.5);
+    let wa_out = nn::window_attention(&ctx, &qkv_t, Some(&rpb_t), nh, h_sp, w_sp, hp, wp, sh, sw, scale)
+        .unwrap();
+    let wa_vals = ctx.to_host_f32(&wa_out).unwrap();
+    assert_eq!(wa_vals.len(), b_win * win_n * c);
+    assert!(wa_vals.iter().all(|v| v.is_finite()));
+
+    // 6. DAT2 channel-attention & AIM fusion ops (L2 norm + BMM NT + temperature softmax + AIM fuse)
+    let q_ch_vals: Vec<f32> = (0..2 * 4 * 8).map(|i| ((i as f32) * 0.21).sin()).collect();
+    let k_ch_vals: Vec<f32> = (0..2 * 4 * 8).map(|i| ((i as f32) * 0.31).cos()).collect();
+    let q_ch = ctx.from_host_f32(&q_ch_vals, [1, 2, 4, 8]).unwrap();
+    let k_ch = ctx.from_host_f32(&k_ch_vals, [1, 2, 4, 8]).unwrap();
+    let q_n = nn::l2_normalize_rows_f32(&ctx, &q_ch, 1e-12).unwrap();
+    let k_n = nn::l2_normalize_rows_f32(&ctx, &k_ch, 1e-12).unwrap();
+    let q_nv = ctx.to_host_f32(&q_n).unwrap();
+    for r in 0..8 {
+        let norm_sq: f32 = q_nv[r * 8..(r + 1) * 8].iter().map(|v| v * v).sum();
+        assert!((norm_sq - 1.0).abs() < 1e-5, "L2 norm row {r} sq={norm_sq}");
+    }
+    let mut scores = nn::bmm_nt_f32(&ctx, &q_n, &k_n).unwrap();
+    assert_eq!(scores.shape(), &[1, 2, 4, 4]);
+    let temp = ctx.from_host_f32(&[0.75, 1.5], [2, 1, 1]).unwrap();
+    nn::scale_softmax_rows_in_place_f32(&ctx, &mut scores, Some(&temp)).unwrap();
+    let sc_v = ctx.to_host_f32(&scores).unwrap();
+    for r in 0..8 {
+        let s: f32 = sc_v[r * 4..(r + 1) * 4].iter().sum();
+        assert!((s - 1.0).abs() < 1e-5, "channel softmax row {r} sum={s}");
+    }
+
+    let att_blc = ctx.from_host_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [1, 3, 2]).unwrap();
+    let conv_nchw = ctx.from_host_f32(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0], [1, 2, 1, 3]).unwrap();
+    let c_map = ctx.from_host_f32(&[0.0, 0.0], [1, 2, 1, 1]).unwrap(); // sigmoid(0) = 0.5
+    let s_map = ctx.from_host_f32(&[0.0, 0.0, 0.0], [1, 1, 1, 3]).unwrap();
+    let fused_dstb = ctx
+        .to_host_f32(&nn::aim_gate_fuse_f32(&ctx, &att_blc, &conv_nchw, &c_map, &s_map, false).unwrap())
+        .unwrap();
+    let fused_dctb = ctx
+        .to_host_f32(&nn::aim_gate_fuse_f32(&ctx, &att_blc, &conv_nchw, &c_map, &s_map, true).unwrap())
+        .unwrap();
+    // Both gates are 0.5, so fused[pos, c] = 0.5 * att[pos, c] + 0.5 * conv[c, pos]
+    assert_close(
+        &fused_dstb,
+        &[5.5, 21.0, 11.5, 27.0, 17.5, 33.0],
+        1e-5,
+        "aim_gate_fuse_f32 DSTB",
+    );
+    assert_close(&fused_dctb, &fused_dstb, 1e-6, "aim_gate_fuse_f32 DCTB symmetric gates");
+}

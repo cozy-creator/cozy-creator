@@ -10,8 +10,8 @@ use strassen::v1::weights::WeightLoader;
 use strassen::{Error, Result};
 
 use crate::swin::{
-    BATCH_NORM_EPS, BatchNorm2d, adaptive_avg_pool2d_1x1, apply_relu, apply_unary_f32,
-    bilinear_interpolate_nchw, load_conv2d_bf16, sigmoid_f32, upload_with_dtype,
+    BATCH_NORM_EPS, BatchNorm2d, adaptive_avg_pool2d_1x1, apply_relu, bilinear_interpolate_nchw,
+    load_conv2d_bf16, upload_with_dtype,
 };
 
 /// Geometry configuration for [`deform_conv2d`] / [`deform_conv2d_host`].
@@ -361,6 +361,21 @@ pub fn deform_conv2d(
             weight.shape()
         )));
     }
+    if let Some(out) = nn::deform_conv2d_cuda_if_supported(
+        ctx,
+        input,
+        offset,
+        weight,
+        bias,
+        mask,
+        cfg.stride,
+        cfg.padding,
+        cfg.dilation,
+        cfg.groups,
+    )? {
+        return Ok(out);
+    }
+
     let in_shape = [input.dim(0)?, input.dim(1)?, input.dim(2)?, input.dim(3)?];
     let off_shape = [offset.dim(0)?, offset.dim(1)?, offset.dim(2)?, offset.dim(3)?];
     let w_shape = [weight.dim(0)?, weight.dim(1)?, weight.dim(2)?, weight.dim(3)?];
@@ -476,21 +491,28 @@ impl DeformableConv2d {
     /// Forward: `offset = offset_conv(x)`, `modulator = 2.0 * sigmoid(modulator_conv(x))`,
     /// `deform_conv2d(x, offset, regular_conv.weight, regular_conv.bias, mask=modulator)`.
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let offset = self.offset_conv.forward(ctx, x)?;
-        let mod_raw = self.modulator_conv.forward(ctx, x)?;
-        let modulator = apply_unary_f32(ctx, &mod_raw, |v| 2.0 * sigmoid_f32(v))?;
-        let cfg = DeformConv2dConfig::default()
-            .with_stride(self.stride)
-            .with_padding(self.padding);
-        deform_conv2d(
-            ctx,
-            x,
-            &offset,
-            self.regular_conv.weight.as_tensor(),
-            self.regular_conv.bias.as_ref().map(|b| b.as_tensor()),
-            Some(&modulator),
-            cfg,
-        )
+        let [b, _, h_in, w_in] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
+        let cfg_r = self.regular_conv.config;
+        let h_out = (h_in + 2 * self.padding.0).saturating_sub(cfg_r.kernel.0) / self.stride.0 + 1;
+        let w_out = (w_in + 2 * self.padding.1).saturating_sub(cfg_r.kernel.1) / self.stride.1 + 1;
+        ctx.scoped_out([b, cfg_r.out_channels, h_out, w_out], x.dtype(), |s, dst| {
+            let offset = self.offset_conv.forward(s, x)?;
+            let mod_raw = self.modulator_conv.forward(s, x)?;
+            let modulator = nn::unary(s, &mod_raw, nn::UnaryOp::TwoSigmoid)?;
+            let cfg = DeformConv2dConfig::default()
+                .with_stride(self.stride)
+                .with_padding(self.padding);
+            let out = deform_conv2d(
+                s,
+                x,
+                &offset,
+                self.regular_conv.weight.as_tensor(),
+                self.regular_conv.bias.as_ref().map(|b| b.as_tensor()),
+                Some(&modulator),
+                cfg,
+            )?;
+            nn::copy_into(s, &out, dst)
+        })
     }
 }
 
@@ -528,11 +550,22 @@ impl AsppModuleDeformable {
     }
 
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let mut h = self.atrous_conv.forward(ctx, x)?;
-        if let Some(ref bn) = self.bn {
-            h = bn.forward(ctx, &h)?;
-        }
-        apply_relu(ctx, &h)
+        let [b, _, h_in, w_in] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
+        let cfg_r = self.atrous_conv.regular_conv.config;
+        let h_out = (h_in + 2 * self.atrous_conv.padding.0).saturating_sub(cfg_r.kernel.0)
+            / self.atrous_conv.stride.0
+            + 1;
+        let w_out = (w_in + 2 * self.atrous_conv.padding.1).saturating_sub(cfg_r.kernel.1)
+            / self.atrous_conv.stride.1
+            + 1;
+        ctx.scoped_out([b, cfg_r.out_channels, h_out, w_out], x.dtype(), |s, dst| {
+            let mut h = self.atrous_conv.forward(s, x)?;
+            if let Some(ref bn) = self.bn {
+                h = bn.forward(s, &h)?;
+            }
+            let out = apply_relu(s, &h)?;
+            nn::copy_into(s, &out, dst)
+        })
     }
 }
 
@@ -621,31 +654,40 @@ impl AsppDeformable {
     }
 
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let x1 = self.aspp1.forward(ctx, x)?;
-        let target_h = x1.dim(2)?;
-        let target_w = x1.dim(3)?;
+        let [b, _, h_in, w_in] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
+        let out_ch = self.conv1.config.out_channels;
+        ctx.scoped_out([b, out_ch, h_in, w_in], x.dtype(), |s, dst| {
+            let x1 = self.aspp1.forward(s, x)?;
+            let target_h = x1.dim(2)?;
+            let target_w = x1.dim(3)?;
 
-        let mut branches = Vec::with_capacity(2 + self.aspp_deforms.len());
-        branches.push(x1);
-        for branch in &self.aspp_deforms {
-            branches.push(branch.forward(ctx, x)?);
-        }
+            let mut branches = Vec::with_capacity(2 + self.aspp_deforms.len());
+            branches.push(x1);
+            for branch in &self.aspp_deforms {
+                branches.push(branch.forward(s, x)?);
+            }
 
-        let mut x5 = adaptive_avg_pool2d_1x1(ctx, x)?;
-        x5 = self.global_avg_pool_conv.forward(ctx, &x5)?;
-        if let Some(ref bn) = self.global_avg_pool_bn {
-            x5 = bn.forward(ctx, &x5)?;
-        }
-        x5 = apply_relu(ctx, &x5)?;
-        x5 = bilinear_interpolate_nchw(ctx, &x5, target_h, target_w, true)?;
-        branches.push(x5);
+            let mid_ch = self.global_avg_pool_conv.config.out_channels;
+            let x5 = s.scoped_out([b, mid_ch, target_h, target_w], x.dtype(), |s2, dst5| {
+                let mut g = adaptive_avg_pool2d_1x1(s2, x)?;
+                g = self.global_avg_pool_conv.forward(s2, &g)?;
+                if let Some(ref bn) = self.global_avg_pool_bn {
+                    g = bn.forward(s2, &g)?;
+                }
+                g = apply_relu(s2, &g)?;
+                let up = bilinear_interpolate_nchw(s2, &g, target_h, target_w, true)?;
+                nn::copy_into(s2, &up, dst5)
+            })?;
+            branches.push(x5);
 
-        let refs: Vec<&Tensor> = branches.iter().collect();
-        let cat = nn::cat(ctx, &refs, 1)?;
-        let mut out = self.conv1.forward(ctx, &cat)?;
-        if let Some(ref bn1) = self.bn1 {
-            out = bn1.forward(ctx, &out)?;
-        }
-        apply_relu(ctx, &out)
+            let refs: Vec<&Tensor> = branches.iter().collect();
+            let cat = nn::cat(s, &refs, 1)?;
+            let mut out = self.conv1.forward(s, &cat)?;
+            if let Some(ref bn1) = self.bn1 {
+                out = bn1.forward(s, &out)?;
+            }
+            out = apply_relu(s, &out)?;
+            nn::copy_into(s, &out, dst)
+        })
     }
 }

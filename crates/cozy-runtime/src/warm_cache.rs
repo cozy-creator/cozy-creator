@@ -258,6 +258,8 @@ pub(crate) enum WarmRunner {
     MinimaxH3(Box<crate::minimax_h3_app::WarmMinimaxH3Runner>),
     Ltx25(Box<crate::ltx25_app::WarmLtx25Runner>),
     RelayVsr(Box<crate::relayvsr_app::WarmRelayVsrRunner>),
+    BiRefNet(Box<crate::birefnet_app::WarmBiRefNetRunner>),
+    UpscaleDat2(Box<crate::upscale_dat2_app::WarmUpscaleDat2Runner>),
 }
 
 /// Type alias for the warm runner cache slot carried on `LoadedConstruction`.
@@ -491,6 +493,7 @@ mod tests {
         use tensorfs::format::{ClassRef, Component, Config, Header, Metadata};
         use tensorfs::store::Store;
 
+        use crate::birefnet_app::build_birefnet_warm_key;
         use crate::flux2_app::{Flux2LoraSlot, build_flux2_warm_key};
         use crate::flux3_klein_app::build_flux3_klein_warm_key;
         use crate::krea2_app::build_krea2_warm_key;
@@ -504,6 +507,7 @@ mod tests {
         };
         use crate::relayvsr_app::build_relayvsr_warm_key;
         use crate::sdxl_app::build_sdxl_warm_key;
+        use crate::upscale_dat2_app::build_upscale_dat2_warm_key;
 
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
@@ -780,6 +784,22 @@ mod tests {
         assert_ne!(
             build_relayvsr_warm_key(0, 24 << 30, "p", "f1", "flash", QuantPolicy::auto()),
             build_relayvsr_warm_key(0, 24 << 30, "p", "f2", "flash", QuantPolicy::auto()),
+        );
+        assert_ne!(
+            build_birefnet_warm_key(0, 24 << 30, "p1", "model", "", Path::new("/a/lib.so"), QuantPolicy::force_bf16()),
+            build_birefnet_warm_key(0, 24 << 30, "p2", "model", "", Path::new("/a/lib.so"), QuantPolicy::force_bf16()),
+        );
+        assert_ne!(
+            build_birefnet_warm_key(0, 24 << 30, "p1", "model", "", Path::new("/a/lib.so"), QuantPolicy::force_bf16()),
+            build_birefnet_warm_key(0, 24 << 30, "p1", "model", "", Path::new("/b/lib.so"), QuantPolicy::force_bf16()),
+        );
+        assert_ne!(
+            build_upscale_dat2_warm_key(0, 24 << 30, "p1", "upscaler", "", Path::new("/a/lib.so"), QuantPolicy::force_bf16()),
+            build_upscale_dat2_warm_key(0, 24 << 30, "p2", "upscaler", "", Path::new("/a/lib.so"), QuantPolicy::force_bf16()),
+        );
+        assert_ne!(
+            build_upscale_dat2_warm_key(0, 24 << 30, "p1", "upscaler", "net.", Path::new("/a/lib.so"), QuantPolicy::force_bf16()),
+            build_upscale_dat2_warm_key(0, 24 << 30, "p1", "upscaler", "", Path::new("/a/lib.so"), QuantPolicy::force_bf16()),
         );
     }
 }

@@ -26,6 +26,7 @@ use crate::tiling::{
 const LAYER_NORM_EPS: f32 = 1e-5;
 const BATCH_NORM_EPS: f32 = 1e-5;
 const L2_NORM_EPS: f64 = 1e-12;
+#[cfg(test)]
 const SHIFT_MASK_VALUE: f32 = -100.0;
 
 // ============================================================================
@@ -127,6 +128,7 @@ fn load_layer_norm_f32(
 // ============================================================================
 
 /// High-precision Gauss error function `erf(x)` (`< 1e-14` error in `f64`, exact to 0 ULP in `f32`).
+#[cfg(test)]
 pub(crate) fn erf_f64(x: f64) -> f64 {
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
     let ax = x.abs();
@@ -160,6 +162,7 @@ pub(crate) fn erf_f64(x: f64) -> f64 {
 }
 
 /// Exact `GELU(approximate="none")` (`0.5 * x * (1 + erf(x / sqrt(2)))`).
+#[cfg(test)]
 #[inline]
 pub(crate) fn gelu_erf_f32(x: f32) -> f32 {
     let xf = f64::from(x);
@@ -167,116 +170,41 @@ pub(crate) fn gelu_erf_f32(x: f32) -> f32 {
     y as f32
 }
 
-#[inline]
-fn sigmoid_f32(x: f32) -> f32 {
-    (1.0 / (1.0 + (-f64::from(x)).exp())) as f32
-}
-
-#[inline]
-fn leaky_relu_f32(x: f32, slope: f32) -> f32 {
-    if x >= 0.0 { x } else { x * slope }
-}
-
-fn apply_unary_f32(ctx: &StepCtx, x: &Tensor, f: impl Fn(f32) -> f32) -> Result<Tensor> {
-    let vals = ctx.to_host_f32(x)?;
-    let out: Vec<f32> = vals.into_iter().map(f).collect();
-    ctx.from_host_f32(&out, x.dim_vec())
-}
-
 fn apply_relu(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-    apply_unary_f32(ctx, x, |v| v.max(0.0))
+    nn::unary(ctx, x, nn::UnaryOp::Relu)
 }
 
 fn apply_gelu_erf(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-    apply_unary_f32(ctx, x, gelu_erf_f32)
+    nn::unary(ctx, x, nn::UnaryOp::GeluErf)
 }
 
 fn apply_leaky_relu(ctx: &StepCtx, x: &Tensor, slope: f32) -> Result<Tensor> {
-    apply_unary_f32(ctx, x, |v| leaky_relu_f32(v, slope))
+    nn::unary(ctx, x, nn::UnaryOp::LeakyRelu(slope))
 }
 
 fn adaptive_avg_pool2d_1x1(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+    nn::adaptive_avg_pool2d_1x1(ctx, x)
+}
+
+/// GPU/CPU-native `[B, C, H, W]` -> `[B, H*W, C]` via strided permute + `nn::contiguous`.
+fn nchw_to_blc_tensor(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
-    let hw = h * w;
-    let inv_hw = 1.0 / (hw as f64);
-    let vals = ctx.to_host_f32(x)?;
-    let mut out = vec![0.0f32; b * c];
-    for bi in 0..b {
-        for ci in 0..c {
-            let plane = &vals[((bi * c + ci) * hw)..((bi * c + ci + 1) * hw)];
-            let sum: f64 = plane.iter().map(|&v| f64::from(v)).sum();
-            out[bi * c + ci] = (sum * inv_hw) as f32;
-        }
-    }
-    ctx.from_host_f32(&out, [b, c, 1, 1])
-}
-
-/// Rearrange `[B, C, H, W]` -> `[B, H*W, C]`.
-fn nchw_to_blc(vals: &[f32], b: usize, c: usize, h: usize, w: usize) -> Vec<f32> {
     let l = h * w;
-    let mut out = vec![0.0f32; b * l * c];
-    for bi in 0..b {
-        for ci in 0..c {
-            let src = &vals[((bi * c + ci) * l)..((bi * c + ci + 1) * l)];
-            for pos in 0..l {
-                out[(bi * l + pos) * c + ci] = src[pos];
-            }
-        }
-    }
-    out
+    let x_c = nn::contiguous(ctx, x)?;
+    let x_3d = x_c.view([b, c, l])?;
+    nn::contiguous(ctx, &x_3d.permute(&[0, 2, 1])?)
 }
 
-/// Rearrange `[B, H*W, C]` -> `[B, C, H, W]`.
-fn blc_to_nchw(vals: &[f32], b: usize, c: usize, h: usize, w: usize) -> Vec<f32> {
-    let l = h * w;
-    let mut out = vec![0.0f32; b * c * l];
-    for bi in 0..b {
-        for pos in 0..l {
-            let src = &vals[((bi * l + pos) * c)..((bi * l + pos + 1) * c)];
-            for ci in 0..c {
-                out[(bi * c + ci) * l + pos] = src[ci];
-            }
-        }
-    }
-    out
-}
-
-/// Exact `nn.PixelShuffle(r)`: `[B, C * r * r, H, W]` -> `[B, C, H * r, W * r]`.
-fn pixel_shuffle_2d(ctx: &StepCtx, x: &Tensor, r: usize) -> Result<Tensor> {
-    if r == 1 {
-        return Ok(x.clone());
-    }
-    let [b, c_in, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
-    let r2 = r * r;
-    if !c_in.is_multiple_of(r2) {
+/// GPU/CPU-native `[B, H*W, C]` -> `[B, C, H, W]` via strided permute + `nn::contiguous`.
+fn blc_to_nchw_tensor(ctx: &StepCtx, x: &Tensor, h: usize, w: usize) -> Result<Tensor> {
+    let [b, l, c] = [x.dim(0)?, x.dim(1)?, x.dim(2)?];
+    if l != h * w {
         return Err(Error::Config(format!(
-            "PixelShuffle({r}): input channels {c_in} not divisible by {r2}"
+            "blc_to_nchw_tensor: sequence len {l} != H*W ({h}*{w})"
         )));
     }
-    let c_out = c_in / r2;
-    let out_h = h * r;
-    let out_w = w * r;
-    let vals = ctx.to_host_f32(x)?;
-    let mut out = vec![0.0f32; b * c_out * out_h * out_w];
-    for bi in 0..b {
-        for oc in 0..c_out {
-            for ry in 0..r {
-                for rx in 0..r {
-                    let ic = (oc * r + ry) * r + rx;
-                    let src = &vals[((bi * c_in + ic) * h * w)..((bi * c_in + ic + 1) * h * w)];
-                    let dst_base = (bi * c_out + oc) * out_h * out_w;
-                    for y in 0..h {
-                        let dy = y * r + ry;
-                        for x_i in 0..w {
-                            let dx = x_i * r + rx;
-                            out[dst_base + dy * out_w + dx] = src[y * w + x_i];
-                        }
-                    }
-                }
-            }
-        }
-    }
-    ctx.from_host_f32(&out, [b, c_out, out_h, out_w])
+    let x_c = nn::contiguous(ctx, x)?;
+    nn::contiguous(ctx, &x_c.permute(&[0, 2, 1])?)?.view([b, c, h, w])
 }
 
 /// Build canonical DAT `rpe_biases` mother-set `[(2*h_sp - 1) * (2*w_sp - 1), 2]`.
@@ -294,6 +222,7 @@ pub(crate) fn build_rpe_biases(h_sp: usize, w_sp: usize) -> Vec<f32> {
 }
 
 /// Build canonical DAT `relative_position_index` `[h_sp * w_sp, h_sp * w_sp]`.
+#[cfg(test)]
 pub(crate) fn build_relative_position_index(h_sp: usize, w_sp: usize) -> Vec<usize> {
     let n = h_sp * w_sp;
     let stride_h = 2 * w_sp - 1;
@@ -316,6 +245,7 @@ pub(crate) fn build_relative_position_index(h_sp: usize, w_sp: usize) -> Vec<usi
 
 /// Build Swin/DAT shifted-window attention mask `[nW, h_sp * w_sp, h_sp * w_sp]` with `-100.0`
 /// across cyclic boundaries and `0.0` within contiguous regions.
+#[cfg(test)]
 pub(crate) fn calculate_shift_mask(
     h: usize,
     w: usize,
@@ -398,50 +328,23 @@ impl BatchNorm2d {
 
     /// Execute eval-mode BatchNorm2d on `[B, C, H, W]` FP32 tensor.
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
+        let c = x.dim(1)?;
         if c != self.channels {
             return Err(Error::Config(format!(
                 "BatchNorm2d {:?}: input channels {c} != configured {}",
                 self.weight.key, self.channels
             )));
         }
-        let gamma = ctx.to_host_f32(self.weight.as_tensor())?;
-        let beta = ctx.to_host_f32(self.bias.as_tensor())?;
-        let mean = ctx.to_host_f32(self.running_mean.as_tensor())?;
-        let var = ctx.to_host_f32(self.running_var.as_tensor())?;
-
-        // Algebraically fold per-channel eval affine parameters in f64 for FP32 precision.
-        let mut scale = vec![0.0f64; c];
-        let mut shift = vec![0.0f64; c];
-        for ci in 0..c {
-            let rv = var[ci];
-            if !self.is_synthetic && (!rv.is_finite() || rv < 0.0) {
-                return Err(Error::Weights(format!(
-                    "BatchNorm2d {:?} channel {ci} has invalid negative/non-finite running_var {rv}",
-                    self.running_var.key
-                )));
-            }
-            let safe_var = if self.is_synthetic { rv.abs() } else { rv };
-            let s = f64::from(gamma[ci]) / (f64::from(safe_var) + f64::from(self.eps)).sqrt();
-            scale[ci] = s;
-            shift[ci] = f64::from(beta[ci]) - f64::from(mean[ci]) * s;
-        }
-
-        let x_vals = ctx.to_host_f32(x)?;
-        let hw = h * w;
-        let mut out = vec![0.0f32; x_vals.len()];
-        for bi in 0..b {
-            for ci in 0..c {
-                let s = scale[ci];
-                let sh = shift[ci];
-                let start = (bi * c + ci) * hw;
-                let end = start + hw;
-                for i in start..end {
-                    out[i] = (f64::from(x_vals[i]) * s + sh) as f32;
-                }
-            }
-        }
-        ctx.from_host_f32(&out, [b, c, h, w])
+        nn::batch_norm_eval_nchw(
+            ctx,
+            x,
+            self.weight.as_tensor(),
+            self.bias.as_tensor(),
+            self.running_mean.as_tensor(),
+            self.running_var.as_tensor(),
+            self.eps,
+            self.is_synthetic,
+        )
     }
 }
 
@@ -502,6 +405,7 @@ pub struct SpatialAttention {
     pub h_sp: usize,
     pub w_sp: usize,
     pub scale: f32,
+    is_synthetic: bool,
 }
 
 impl SpatialAttention {
@@ -529,133 +433,81 @@ impl SpatialAttention {
             h_sp,
             w_sp,
             scale: (head_dim as f32).powf(-0.5),
+            is_synthetic: wl.synthetic_seed().is_some(),
         })
     }
 
-    /// Execute windowed spatial multi-head attention over `[B, H, W, C_branch]` Q/K/V slices.
+    /// Execute GPU/CPU-native windowed spatial multi-head attention over `[B, H*W, 3*C_branch]`.
     #[allow(clippy::too_many_arguments)]
-    fn forward_windows(
+    fn forward_branch(
         &self,
         ctx: &StepCtx,
-        q: &[f32],
-        k: &[f32],
-        v: &[f32],
-        b: usize,
+        qkv_branch_blc: &Tensor,
         h: usize,
         w: usize,
-        shift_mask: Option<&[f32]>,
-    ) -> Result<Vec<f32>> {
+        ph: usize,
+        pw: usize,
+        shift_h: usize,
+        shift_w: usize,
+    ) -> Result<Tensor> {
+        let b = qkv_branch_blc.dim(0)?;
         let c = self.dim;
-        let nh = self.num_heads;
-        let hd = c / nh;
         let h_sp = self.h_sp;
         let w_sp = self.w_sp;
-        if !h.is_multiple_of(h_sp) || !w.is_multiple_of(w_sp) {
+        if !ph.is_multiple_of(h_sp) || !pw.is_multiple_of(w_sp) {
             return Err(Error::Config(format!(
-                "SpatialAttention: padded spatial size ({h}, {w}) must be divisible by window ({h_sp}, {w_sp})"
+                "SpatialAttention: padded spatial size ({ph}, {pw}) must be divisible by window ({h_sp}, {w_sp})"
             )));
         }
-        let win_n = h_sp * w_sp;
-        let n_wy = h / h_sp;
-        let n_wx = w / w_sp;
-
-        // Precompute DynamicPosBias table gathered via canonical relative_position_index -> [nh, win_n, win_n].
-        let rpe_in = build_rpe_biases(h_sp, w_sp);
-        let num_rpe = (2 * h_sp - 1) * (2 * w_sp - 1);
-        let pos_vals = ctx.scope(|s| {
-            let biases_t = s.from_host_f32(&rpe_in, [num_rpe, 2])?;
-            let pos_t = self.pos.forward(s, &biases_t)?;
-            s.to_host_f32(&pos_t)
-        })?;
-        let rel_idx = build_relative_position_index(h_sp, w_sp);
-        let mut rpb = vec![0.0f32; nh * win_n * win_n];
-        for i in 0..win_n {
-            for j in 0..win_n {
-                let r_i = rel_idx[i * win_n + j];
-                for head in 0..nh {
-                    rpb[(head * win_n + i) * win_n + j] = pos_vals[r_i * nh + head];
-                }
-            }
-        }
-
-        let mut out = vec![0.0f32; b * h * w * c];
-        let mut q_win = vec![0.0f32; win_n * c];
-        let mut k_win = vec![0.0f32; win_n * c];
-        let mut v_win = vec![0.0f32; win_n * c];
-        let mut scores = vec![0.0f64; win_n];
-
-        for bi in 0..b {
-            let b_off = bi * h * w * c;
-            for wy in 0..n_wy {
-                for wx in 0..n_wx {
-                    let w_idx = wy * n_wx + wx;
-                    for ly in 0..h_sp {
-                        let gy = wy * h_sp + ly;
-                        for lx in 0..w_sp {
-                            let gx = wx * w_sp + lx;
-                            let tok = ly * w_sp + lx;
-                            let src_off = b_off + (gy * w + gx) * c;
-                            let dst_off = tok * c;
-                            q_win[dst_off..dst_off + c].copy_from_slice(&q[src_off..src_off + c]);
-                            k_win[dst_off..dst_off + c].copy_from_slice(&k[src_off..src_off + c]);
-                            v_win[dst_off..dst_off + c].copy_from_slice(&v[src_off..src_off + c]);
-                        }
-                    }
-
-                    let win_mask = shift_mask.map(|m| {
-                        let base = w_idx * win_n * win_n;
-                        &m[base..base + win_n * win_n]
-                    });
-
-                    for head in 0..nh {
-                        let h_off = head * hd;
-                        let rpb_head = &rpb[head * win_n * win_n..(head + 1) * win_n * win_n];
-                        for i in 0..win_n {
-                            let qi = &q_win[i * c + h_off..i * c + h_off + hd];
-                            let mut max_s = f64::NEG_INFINITY;
-                            for j in 0..win_n {
-                                let kj = &k_win[j * c + h_off..j * c + h_off + hd];
-                                let mut dot = 0.0f64;
-                                for d in 0..hd {
-                                    dot += f64::from(qi[d]) * f64::from(kj[d]);
-                                }
-                                let mut s_val = dot * f64::from(self.scale)
-                                    + f64::from(rpb_head[i * win_n + j]);
-                                if let Some(wm) = win_mask {
-                                    s_val += f64::from(wm[i * win_n + j]);
-                                }
-                                scores[j] = s_val;
-                                if s_val > max_s {
-                                    max_s = s_val;
-                                }
-                            }
-                            let mut sum_exp = 0.0f64;
-                            for s_val in &mut scores {
-                                *s_val = (*s_val - max_s).exp();
-                                sum_exp += *s_val;
-                            }
-                            let inv_sum = 1.0 / sum_exp;
-
-                            let ly = i / w_sp;
-                            let lx = i % w_sp;
-                            let gy = wy * h_sp + ly;
-                            let gx = wx * w_sp + lx;
-                            let out_slot =
-                                &mut out[b_off + (gy * w + gx) * c + h_off..b_off + (gy * w + gx) * c + h_off + hd];
-                            for d in 0..hd {
-                                let mut acc = 0.0f64;
-                                for j in 0..win_n {
-                                    acc += (scores[j] * inv_sum)
-                                        * f64::from(v_win[j * c + h_off + d]);
-                                }
-                                out_slot[d] = acc as f32;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(out)
+        ctx.scoped_out([b, h * w, c], DType::F32, |s, dst| {
+            let pos_t = if self.is_synthetic {
+                let rpe_in = build_rpe_biases(h_sp, w_sp);
+                let num_rpe = (2 * h_sp - 1) * (2 * w_sp - 1);
+                let biases_t = s.from_host_f32(&rpe_in, [num_rpe, 2])?;
+                self.pos.forward(s, &biases_t)?
+            } else {
+                self.pos.forward(s, self.rpe_biases.as_tensor())?
+            };
+            let qkv_win = nn::window_partition_shift(
+                s,
+                qkv_branch_blc,
+                h,
+                w,
+                ph,
+                pw,
+                h_sp,
+                w_sp,
+                shift_h,
+                shift_w,
+            )?;
+            let attn_win = nn::window_attention(
+                s,
+                &qkv_win,
+                Some(&pos_t),
+                self.num_heads,
+                h_sp,
+                w_sp,
+                ph,
+                pw,
+                shift_h,
+                shift_w,
+                self.scale,
+            )?;
+            let out = nn::window_unpartition_unshift(
+                s,
+                &attn_win,
+                b,
+                h,
+                w,
+                ph,
+                pw,
+                h_sp,
+                w_sp,
+                shift_h,
+                shift_w,
+            )?;
+            nn::copy_into(s, &out, dst)
+        })
     }
 }
 
@@ -782,152 +634,48 @@ impl AdaptiveSpatialAttention {
             )));
         }
 
-        let qkv_t = self.qkv.forward(ctx, x)?;
-        let qkv_vals = ctx.to_host_f32(&qkv_t)?;
-
-        // Extract unpadded V [B, C, H, W] for dwconv branch.
-        let mut v_unpadded = vec![0.0f32; b * c * l];
-        for bi in 0..b {
-            for pos in 0..l {
-                let src = &qkv_vals[((bi * l + pos) * 3 + 2) * c..((bi * l + pos) * 3 + 3) * c];
-                for ci in 0..c {
-                    v_unpadded[(bi * c + ci) * l + pos] = src[ci];
-                }
-            }
-        }
-        let v_tensor = ctx.from_host_f32(&v_unpadded, [b, c, h, w])?;
-
-        // Pad Q/K/V on bottom & right to a multiple of max(split_size).
         let max_sp = self.split_size.0.max(self.split_size.1);
         let pad_b = (max_sp - h % max_sp) % max_sp;
         let pad_r = (max_sp - w % max_sp) % max_sp;
         let ph = h + pad_b;
         let pw = w + pad_r;
-
-        let mut q0 = vec![0.0f32; b * ph * pw * half_c];
-        let mut k0 = vec![0.0f32; b * ph * pw * half_c];
-        let mut v0 = vec![0.0f32; b * ph * pw * half_c];
-        let mut q1 = vec![0.0f32; b * ph * pw * half_c];
-        let mut k1 = vec![0.0f32; b * ph * pw * half_c];
-        let mut v1 = vec![0.0f32; b * ph * pw * half_c];
-
-        for bi in 0..b {
-            for y in 0..h {
-                for x_i in 0..w {
-                    let pos = y * w + x_i;
-                    let src_base = (bi * l + pos) * 3 * c;
-                    let dst_base = ((bi * ph + y) * pw + x_i) * half_c;
-                    q0[dst_base..dst_base + half_c]
-                        .copy_from_slice(&qkv_vals[src_base..src_base + half_c]);
-                    q1[dst_base..dst_base + half_c]
-                        .copy_from_slice(&qkv_vals[src_base + half_c..src_base + c]);
-                    k0[dst_base..dst_base + half_c]
-                        .copy_from_slice(&qkv_vals[src_base + c..src_base + c + half_c]);
-                    k1[dst_base..dst_base + half_c]
-                        .copy_from_slice(&qkv_vals[src_base + c + half_c..src_base + 2 * c]);
-                    v0[dst_base..dst_base + half_c]
-                        .copy_from_slice(&qkv_vals[src_base + 2 * c..src_base + 2 * c + half_c]);
-                    v1[dst_base..dst_base + half_c]
-                        .copy_from_slice(&qkv_vals[src_base + 2 * c + half_c..src_base + 3 * c]);
-                }
-            }
-        }
-
-        let (out0, out1) = if self.is_shifted {
-            let (sh0, sw0) = self.shift_size;
-            let (sh1, sw1) = (sw0, sh0);
-            let q0_r = roll_bhwc(&q0, b, ph, pw, half_c, -(sh0 as isize), -(sw0 as isize));
-            let k0_r = roll_bhwc(&k0, b, ph, pw, half_c, -(sh0 as isize), -(sw0 as isize));
-            let v0_r = roll_bhwc(&v0, b, ph, pw, half_c, -(sh0 as isize), -(sw0 as isize));
-            let q1_r = roll_bhwc(&q1, b, ph, pw, half_c, -(sh1 as isize), -(sw1 as isize));
-            let k1_r = roll_bhwc(&k1, b, ph, pw, half_c, -(sh1 as isize), -(sw1 as isize));
-            let v1_r = roll_bhwc(&v1, b, ph, pw, half_c, -(sh1 as isize), -(sw1 as isize));
-
-            let mask0 = calculate_shift_mask(ph, pw, self.split_size.0, self.split_size.1, sh0, sw0);
-            let mask1 = calculate_shift_mask(ph, pw, self.split_size.1, self.split_size.0, sh1, sw1);
-
-            let y0_s = self.attns[0].forward_windows(ctx, &q0_r, &k0_r, &v0_r, b, ph, pw, Some(&mask0))?;
-            let y1_s = self.attns[1].forward_windows(ctx, &q1_r, &k1_r, &v1_r, b, ph, pw, Some(&mask1))?;
-
-            (
-                roll_bhwc(&y0_s, b, ph, pw, half_c, sh0 as isize, sw0 as isize),
-                roll_bhwc(&y1_s, b, ph, pw, half_c, sh1 as isize, sw1 as isize),
-            )
+        let (sh0, sw0, sh1, sw1) = if self.is_shifted {
+            (self.shift_size.0, self.shift_size.1, self.shift_size.1, self.shift_size.0)
         } else {
-            let y0 = self.attns[0].forward_windows(ctx, &q0, &k0, &v0, b, ph, pw, None)?;
-            let y1 = self.attns[1].forward_windows(ctx, &q1, &k1, &v1, b, ph, pw, None)?;
-            (y0, y1)
+            (0, 0, 0, 0)
         };
 
-        // Crop to [:H, :W] and concatenate along channel axis -> [B, L, C].
-        let mut attened_blc = vec![0.0f32; b * l * c];
-        for bi in 0..b {
-            for y in 0..h {
-                for x_i in 0..w {
-                    let src_off = ((bi * ph + y) * pw + x_i) * half_c;
-                    let dst_off = (bi * l + y * w + x_i) * c;
-                    attened_blc[dst_off..dst_off + half_c]
-                        .copy_from_slice(&out0[src_off..src_off + half_c]);
-                    attened_blc[dst_off + half_c..dst_off + c]
-                        .copy_from_slice(&out1[src_off..src_off + half_c]);
-                }
-            }
-        }
+        ctx.scoped_out([b, l, c], DType::F32, |s, dst| {
+            let qkv_t = self.qkv.forward(s, x)?;
+            let qkv_4d = qkv_t.view([b, l, 3, c])?;
+            let v_tensor =
+                nn::contiguous(s, &qkv_4d.slice(2, 2..3)?.permute(&[0, 3, 1, 2])?)?
+                    .view([b, c, h, w])?;
 
-        // Convolution branch + AIM (DSTB order: C-Map from conv_x, S-Map from attened_x).
-        let conv_x_t = self.aim.forward_dwconv(ctx, &v_tensor)?;
-        let channel_map_t = self.aim.forward_channel_interaction(ctx, &conv_x_t)?;
-        let attened_nchw = blc_to_nchw(&attened_blc, b, c, h, w);
-        let attened_nchw_t = ctx.from_host_f32(&attened_nchw, [b, c, h, w])?;
-        let spatial_map_t = self.aim.forward_spatial_interaction(ctx, &attened_nchw_t)?;
+            let qkv_5d = qkv_t.view([b, l, 3, 2, half_c])?;
+            let out0 = s.scoped_out([b, l, half_c], DType::F32, |s2, dst0| {
+                let qkv0_blc = nn::contiguous(s2, &qkv_5d.slice(3, 0..1)?)?.view([b, l, 3 * half_c])?;
+                let y0 = self.attns[0].forward_branch(s2, &qkv0_blc, h, w, ph, pw, sh0, sw0)?;
+                nn::copy_into(s2, &y0, dst0)
+            })?;
+            let out1 = s.scoped_out([b, l, half_c], DType::F32, |s2, dst1| {
+                let qkv1_blc = nn::contiguous(s2, &qkv_5d.slice(3, 1..2)?)?.view([b, l, 3 * half_c])?;
+                let y1 = self.attns[1].forward_branch(s2, &qkv1_blc, h, w, ph, pw, sh1, sw1)?;
+                nn::copy_into(s2, &y1, dst1)
+            })?;
+            let attened_blc = nn::cat(s, &[&out0, &out1], 2)?;
 
-        let conv_x_vals = ctx.to_host_f32(&conv_x_t)?;
-        let c_map_vals = ctx.to_host_f32(&channel_map_t)?; // [B, C, 1, 1]
-        let s_map_vals = ctx.to_host_f32(&spatial_map_t)?; // [B, 1, H, W]
-
-        let mut merged = vec![0.0f32; b * l * c];
-        for bi in 0..b {
-            for pos in 0..l {
-                let s_gate = sigmoid_f32(s_map_vals[bi * l + pos]);
-                let row_off = (bi * l + pos) * c;
-                for ci in 0..c {
-                    let c_gate = sigmoid_f32(c_map_vals[bi * c + ci]);
-                    let a_val = attened_blc[row_off + ci] * c_gate;
-                    let c_val = conv_x_vals[(bi * c + ci) * l + pos] * s_gate;
-                    merged[row_off + ci] = a_val + c_val;
-                }
-            }
-        }
-        let merged_t = ctx.from_host_f32(&merged, [b, l, c])?;
-        self.proj.forward(ctx, &merged_t)
+            // Convolution branch + AIM (DSTB order: C-Map from conv_x, S-Map from attened_x).
+            let conv_x_t = self.aim.forward_dwconv(s, &v_tensor)?;
+            let channel_map_t = self.aim.forward_channel_interaction(s, &conv_x_t)?;
+            let attened_nchw_t = blc_to_nchw_tensor(s, &attened_blc, h, w)?;
+            let spatial_map_t = self.aim.forward_spatial_interaction(s, &attened_nchw_t)?;
+            let merged_t =
+                nn::aim_gate_fuse_f32(s, &attened_blc, &conv_x_t, &channel_map_t, &spatial_map_t, false)?;
+            let out = self.proj.forward(s, &merged_t)?;
+            nn::copy_into(s, &out, dst)
+        })
     }
-}
-
-/// Cyclic 2D roll over `[B, H, W, C]` along `(H, W)`.
-fn roll_bhwc(
-    src: &[f32],
-    b: usize,
-    h: usize,
-    w: usize,
-    c: usize,
-    shift_h: isize,
-    shift_w: isize,
-) -> Vec<f32> {
-    let mut dst = vec![0.0f32; src.len()];
-    let hi = h as isize;
-    let wi = w as isize;
-    for bi in 0..b {
-        for y in 0..h {
-            let dy = ((y as isize + shift_h).rem_euclid(hi)) as usize;
-            for x in 0..w {
-                let dx = ((x as isize + shift_w).rem_euclid(wi)) as usize;
-                let s_off = ((bi * h + y) * w + x) * c;
-                let d_off = ((bi * h + dy) * w + dx) * c;
-                dst[d_off..d_off + c].copy_from_slice(&src[s_off..s_off + c]);
-            }
-        }
-    }
-    dst
 }
 
 /// Channel attention block (`DCTB` / `Adaptive_Channel_Attention`).
@@ -967,121 +715,38 @@ impl AdaptiveChannelAttention {
             )));
         }
 
-        let qkv_t = self.qkv.forward(ctx, x)?;
-        let qkv_vals = ctx.to_host_f32(&qkv_t)?;
-        let temp_vals = ctx.to_host_f32(self.temperature.as_tensor())?;
+        ctx.scoped_out([b, n, c], DType::F32, |s, dst| {
+            let qkv_t = self.qkv.forward(s, x)?;
+            let qkv_4d = qkv_t.view([b, n, 3, c])?;
+            let q_bnh = nn::contiguous(s, &qkv_4d.slice(2, 0..1)?.permute(&[0, 3, 1, 2])?)?
+                .view([b, nh, hd, n])?;
+            let k_bnh = nn::contiguous(s, &qkv_4d.slice(2, 1..2)?.permute(&[0, 3, 1, 2])?)?
+                .view([b, nh, hd, n])?;
+            let v_nchw = nn::contiguous(s, &qkv_4d.slice(2, 2..3)?.permute(&[0, 3, 1, 2])?)?
+                .view([b, c, h, w])?;
 
-        // Rearrange Q, K, V to [B, num_heads, head_dim, N] (which is identical to [B, C, N] for V!).
-        let mut q = vec![0.0f32; b * c * n];
-        let mut k = vec![0.0f32; b * c * n];
-        let mut v = vec![0.0f32; b * c * n];
-        for bi in 0..b {
-            for pos in 0..n {
-                let base = (bi * n + pos) * 3 * c;
-                for ci in 0..c {
-                    let dst = (bi * c + ci) * n + pos;
-                    q[dst] = qkv_vals[base + ci];
-                    k[dst] = qkv_vals[base + c + ci];
-                    v[dst] = qkv_vals[base + 2 * c + ci];
-                }
-            }
-        }
-        let v_tensor = ctx.from_host_f32(&v, [b, c, h, w])?;
+            let q_norm = nn::l2_normalize_rows_f32(s, &q_bnh, L2_NORM_EPS as f32)?;
+            let k_norm = nn::l2_normalize_rows_f32(s, &k_bnh, L2_NORM_EPS as f32)?;
+            let mut scores = nn::bmm_nt_f32(s, &q_norm, &k_norm)?;
+            nn::scale_softmax_rows_in_place_f32(s, &mut scores, Some(self.temperature.as_tensor()))?;
 
-        // L2-normalize Q and K along N (dim=-1, eps=1e-12 matching torch.nn.functional.normalize).
-        for row in q.chunks_exact_mut(n) {
-            let norm = row
-                .iter()
-                .map(|&val| f64::from(val) * f64::from(val))
-                .sum::<f64>()
-                .sqrt()
-                .max(L2_NORM_EPS);
-            let inv = 1.0 / norm;
-            for val in row.iter_mut() {
-                *val = (f64::from(*val) * inv) as f32;
-            }
-        }
-        for row in k.chunks_exact_mut(n) {
-            let norm = row
-                .iter()
-                .map(|&val| f64::from(val) * f64::from(val))
-                .sum::<f64>()
-                .sqrt()
-                .max(L2_NORM_EPS);
-            let inv = 1.0 / norm;
-            for val in row.iter_mut() {
-                *val = (f64::from(*val) * inv) as f32;
-            }
-        }
+            // V [B, nh, N, hd] @ scores[B, nh, hd, hd]^T -> [B, nh, N, hd] -> [B, N, C]
+            let v_b_nh_n_hd =
+                nn::contiguous(s, &v_nchw.view([b, nh, hd, n])?.permute(&[0, 1, 3, 2])?)?;
+            let att_b_nh_n_hd = nn::bmm_nt_f32(s, &v_b_nh_n_hd, &scores)?;
+            let attened_blc =
+                nn::contiguous(s, &att_b_nh_n_hd.permute(&[0, 2, 1, 3])?)?.view([b, n, c])?;
 
-        // Channel attention [B, num_heads, head_dim, head_dim] @ V -> [B, N, C].
-        let mut attened_blc = vec![0.0f32; b * n * c];
-        let mut attn_row = vec![0.0f64; hd];
-        for bi in 0..b {
-            for (head, &temp_val) in temp_vals.iter().enumerate().take(nh) {
-                let t = f64::from(temp_val);
-                let c_start = head * hd;
-                for d1 in 0..hd {
-                    let q_row = &q[(bi * c + c_start + d1) * n..(bi * c + c_start + d1 + 1) * n];
-                    let mut max_s = f64::NEG_INFINITY;
-                    for d2 in 0..hd {
-                        let k_row = &k[(bi * c + c_start + d2) * n..(bi * c + c_start + d2 + 1) * n];
-                        let mut dot = 0.0f64;
-                        for pos in 0..n {
-                            dot += f64::from(q_row[pos]) * f64::from(k_row[pos]);
-                        }
-                        let s = dot * t;
-                        attn_row[d2] = s;
-                        if s > max_s {
-                            max_s = s;
-                        }
-                    }
-                    let mut sum_exp = 0.0f64;
-                    for s in &mut attn_row {
-                        *s = (*s - max_s).exp();
-                        sum_exp += *s;
-                    }
-                    let inv_sum = 1.0 / sum_exp;
-                    for s in &mut attn_row {
-                        *s *= inv_sum;
-                    }
-                    for pos in 0..n {
-                        let mut acc = 0.0f64;
-                        for d2 in 0..hd {
-                            acc += attn_row[d2] * f64::from(v[(bi * c + c_start + d2) * n + pos]);
-                        }
-                        attened_blc[(bi * n + pos) * c + c_start + d1] = acc as f32;
-                    }
-                }
-            }
-        }
-
-        // Convolution branch + SWAPPED AIM (DCTB order: C-Map from attened_x, S-Map from conv_x).
-        let conv_x_t = self.aim.forward_dwconv(ctx, &v_tensor)?;
-        let attened_nchw = blc_to_nchw(&attened_blc, b, c, h, w);
-        let attened_nchw_t = ctx.from_host_f32(&attened_nchw, [b, c, h, w])?;
-        let channel_map_t = self.aim.forward_channel_interaction(ctx, &attened_nchw_t)?;
-        let spatial_map_t = self.aim.forward_spatial_interaction(ctx, &conv_x_t)?;
-
-        let conv_x_vals = ctx.to_host_f32(&conv_x_t)?;
-        let c_map_vals = ctx.to_host_f32(&channel_map_t)?; // [B, C, 1, 1]
-        let s_map_vals = ctx.to_host_f32(&spatial_map_t)?; // [B, 1, H, W]
-
-        let mut merged = vec![0.0f32; b * n * c];
-        for bi in 0..b {
-            for pos in 0..n {
-                let s_gate = sigmoid_f32(s_map_vals[bi * n + pos]);
-                let row_off = (bi * n + pos) * c;
-                for ci in 0..c {
-                    let c_gate = sigmoid_f32(c_map_vals[bi * c + ci]);
-                    let a_val = attened_blc[row_off + ci] * s_gate;
-                    let c_val = conv_x_vals[(bi * c + ci) * n + pos] * c_gate;
-                    merged[row_off + ci] = a_val + c_val;
-                }
-            }
-        }
-        let merged_t = ctx.from_host_f32(&merged, [b, n, c])?;
-        self.proj.forward(ctx, &merged_t)
+            // Convolution branch + SWAPPED AIM (DCTB order: C-Map from attened_x, S-Map from conv_x).
+            let conv_x_t = self.aim.forward_dwconv(s, &v_nchw)?;
+            let attened_nchw_t = blc_to_nchw_tensor(s, &attened_blc, h, w)?;
+            let channel_map_t = self.aim.forward_channel_interaction(s, &attened_nchw_t)?;
+            let spatial_map_t = self.aim.forward_spatial_interaction(s, &conv_x_t)?;
+            let merged_t =
+                nn::aim_gate_fuse_f32(s, &attened_blc, &conv_x_t, &channel_map_t, &spatial_map_t, true)?;
+            let out = self.proj.forward(s, &merged_t)?;
+            nn::copy_into(s, &out, dst)
+        })
     }
 }
 
@@ -1145,27 +810,17 @@ impl SpatialGate {
                 w
             )));
         }
-        let vals = ctx.to_host_f32(x)?;
-
-        let mut x1 = vec![0.0f32; b * l * half];
-        let mut x2 = vec![0.0f32; b * l * half];
-        for row in 0..(b * l) {
-            let src = &vals[row * full..(row + 1) * full];
-            x1[row * half..(row + 1) * half].copy_from_slice(&src[..half]);
-            x2[row * half..(row + 1) * half].copy_from_slice(&src[half..]);
-        }
-
-        let x2_t = ctx.from_host_f32(&x2, [b, l, half])?;
-        let x2_norm = self.norm.forward(ctx, &x2_t)?;
-        let x2_norm_vals = ctx.to_host_f32(&x2_norm)?;
-        let x2_nchw = blc_to_nchw(&x2_norm_vals, b, half, h, w);
-        let x2_nchw_t = ctx.from_host_f32(&x2_nchw, [b, half, h, w])?;
-        let x2_conv_t = self.conv.forward(ctx, &x2_nchw_t)?;
-        let x2_conv_vals = ctx.to_host_f32(&x2_conv_t)?;
-        let x2_blc = nchw_to_blc(&x2_conv_vals, b, half, h, w);
-
-        let out: Vec<f32> = x1.iter().zip(x2_blc.iter()).map(|(&a, &b)| a * b).collect();
-        ctx.from_host_f32(&out, [b, l, half])
+        ctx.scoped_out([b, l, half], DType::F32, |s, dst| {
+            let x_c = nn::contiguous(s, x)?;
+            let x1 = nn::contiguous(s, &x_c.slice(2, 0..half)?)?;
+            let x2 = nn::contiguous(s, &x_c.slice(2, half..full)?)?;
+            let x2_norm = self.norm.forward(s, &x2)?;
+            let x2_nchw = blc_to_nchw_tensor(s, &x2_norm, h, w)?;
+            let x2_conv = self.conv.forward(s, &x2_nchw)?;
+            let x2_blc = nchw_to_blc_tensor(s, &x2_conv)?;
+            let out = nn::mul(s, &x1, &x2_blc)?;
+            nn::copy_into(s, &out, dst)
+        })
     }
 }
 
@@ -1350,24 +1005,22 @@ impl ResidualGroup {
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor, h: usize, w: usize) -> Result<Tensor> {
         let b = x.dim(0)?;
         let c = self.dim;
-        let mut cur = x.clone();
-        for blk in &self.blocks {
-            ctx.check_cancelled()?;
-            cur = blk.forward(ctx, &cur, h, w)?;
-        }
-        let conv_blc = ctx.scoped_out([b, h * w, c], DType::F32, |s, dst| {
-            let cur_vals = s.to_host_f32(&cur)?;
-            let nchw = blc_to_nchw(&cur_vals, b, c, h, w);
-            let nchw_t = s.from_host_f32(&nchw, [b, c, h, w])?;
-            let out_nchw = self.conv.forward(s, &nchw_t)?;
-            let out_nchw_vals = s.to_host_f32(&out_nchw)?;
-            let blc = nchw_to_blc(&out_nchw_vals, b, c, h, w);
-            let blc_t = s.from_host_f32(&blc, [b, h * w, c])?;
-            nn::copy_into(s, &blc_t, dst)
-        })?;
-        let mut res = x.contiguous(ctx)?;
-        nn::add_in_place(ctx, &mut res, &conv_blc)?;
-        Ok(res)
+        ctx.scoped_out([b, h * w, c], DType::F32, |s, dst| {
+            let mut cur = x.clone();
+            for blk in &self.blocks {
+                s.check_cancelled()?;
+                cur = blk.forward(s, &cur, h, w)?;
+            }
+            let conv_blc = s.scoped_out([b, h * w, c], DType::F32, |s2, dst_conv| {
+                let nchw_t = blc_to_nchw_tensor(s2, &cur, h, w)?;
+                let out_nchw = self.conv.forward(s2, &nchw_t)?;
+                let blc_t = nchw_to_blc_tensor(s2, &out_nchw)?;
+                nn::copy_into(s2, &blc_t, dst_conv)
+            })?;
+            let mut res = x.contiguous(s)?;
+            nn::add_in_place(s, &mut res, &conv_blc)?;
+            nn::copy_into(s, &res, dst)
+        })
     }
 }
 
@@ -1463,20 +1116,47 @@ impl UpsampleHead {
                 stages,
                 conv_last,
             } => {
-                let mut h = conv_before_upsample.forward(ctx, x_nchw)?;
-                h = apply_leaky_relu(ctx, &h, 0.01)?;
-                for (conv, factor) in stages {
-                    h = conv.forward(ctx, &h)?;
-                    h = pixel_shuffle_2d(ctx, &h, *factor)?;
-                }
-                conv_last.forward(ctx, &h)
+                let [b, _, h_in, w_in] = [
+                    x_nchw.dim(0)?,
+                    x_nchw.dim(1)?,
+                    x_nchw.dim(2)?,
+                    x_nchw.dim(3)?,
+                ];
+                let scale: usize = stages.iter().map(|(_, f)| *f).product();
+                let out_c = conv_last.config.out_channels;
+                ctx.scoped_out([b, out_c, h_in * scale, w_in * scale], DType::F32, |s, dst| {
+                    let mut h = conv_before_upsample.forward(s, x_nchw)?;
+                    h = apply_leaky_relu(s, &h, 0.01)?;
+                    for (conv, factor) in stages {
+                        let sh = h.dim(2)? * *factor;
+                        let sw = h.dim(3)? * *factor;
+                        let out_ch = conv.config.out_channels / (*factor * *factor);
+                        h = s.scoped_out([b, out_ch, sh, sw], DType::F32, |s2, dst_st| {
+                            let c_out = conv.forward(s2, &h)?;
+                            let ps = nn::pixel_shuffle_2d(s2, &c_out, *factor)?;
+                            nn::copy_into(s2, &ps, dst_st)
+                        })?;
+                    }
+                    let out = conv_last.forward(s, &h)?;
+                    nn::copy_into(s, &out, dst)
+                })
             }
             Self::PixelShuffleDirect {
                 upsample_conv,
                 scale,
             } => {
-                let h = upsample_conv.forward(ctx, x_nchw)?;
-                pixel_shuffle_2d(ctx, &h, *scale)
+                let [b, _, h_in, w_in] = [
+                    x_nchw.dim(0)?,
+                    x_nchw.dim(1)?,
+                    x_nchw.dim(2)?,
+                    x_nchw.dim(3)?,
+                ];
+                let out_c = upsample_conv.config.out_channels / (*scale * *scale);
+                ctx.scoped_out([b, out_c, h_in * *scale, w_in * *scale], DType::F32, |s, dst| {
+                    let h = upsample_conv.forward(s, x_nchw)?;
+                    let ps = nn::pixel_shuffle_2d(s, &h, *scale)?;
+                    nn::copy_into(s, &ps, dst)
+                })
             }
         }
     }
@@ -1597,14 +1277,41 @@ impl Dat2Model {
     }
 
     fn guard_runtime_ctx(&self, ctx: &StepCtx) -> Result<()> {
-        ctx.check_cancelled()?;
-        if ctx.engine().is_cuda() {
-            return Err(Error::Unsupported(
-                "Dat2Model requires strict FP32 + depthwise Conv2d + windowed spatial/channel attention CUDA kernels that are not yet available in strassen sidecars; run on Engine::cpu until xs-238 FP32 CUDA ops land"
-                    .into(),
-            ));
-        }
-        Ok(())
+        ctx.check_cancelled()
+    }
+
+    /// Execute the core strict-FP32 network body on already mean/range-normalized `[B, C, H, W]`.
+    fn forward_normalized_inner(
+        &self,
+        m: &Dat2Inner,
+        ctx: &StepCtx,
+        x_in: &Tensor,
+    ) -> Result<Tensor> {
+        let [b, c, h, w] = [x_in.dim(0)?, x_in.dim(1)?, x_in.dim(2)?, x_in.dim(3)?];
+        let scale = self.config.scale;
+        ctx.scoped_out([b, c, h * scale, w * scale], DType::F32, |s, dst| {
+            // 1. Shallow feature extraction
+            let feat = m.conv_first.forward(s, x_in)?;
+
+            // 2. Deep feature extraction
+            let mut deep = s.scoped_out(feat.dim_vec(), DType::F32, |s2, dst_deep| {
+                let feat_blc = nchw_to_blc_tensor(s2, &feat)?;
+                let mut body = m.before_rg_norm.forward(s2, &feat_blc)?;
+                for rg in &m.layers {
+                    s2.check_cancelled()?;
+                    body = rg.forward(s2, &body, h, w)?;
+                }
+                body = m.norm.forward(s2, &body)?;
+                let body_nchw = blc_to_nchw_tensor(s2, &body, h, w)?;
+                let after = m.conv_after_body.forward(s2, &body_nchw)?;
+                nn::copy_into(s2, &after, dst_deep)
+            })?;
+            nn::add_in_place(s, &mut deep, &feat)?;
+
+            // 3. Reconstruction head
+            let out_t = m.upsample_head.forward(s, &deep)?;
+            nn::copy_into(s, &out_t, dst)
+        })
     }
 
     /// Single-tile strict-FP32 forward pass on `[B, C, H, W]` -> `[B, C, H * scale, W * scale]`.
@@ -1648,45 +1355,27 @@ impl Dat2Model {
                     }
                 }
             }
-            let x_in = ctx.from_host_f32(&x_norm, [b, c, h, w])?;
-
-            // 1. Shallow feature extraction
-            let feat = m.conv_first.forward(ctx, &x_in)?;
-            let dim = self.config.embed_dim;
-
-            // 2. Deep feature extraction
-            let feat_vals = ctx.to_host_f32(&feat)?;
-            let feat_blc = nchw_to_blc(&feat_vals, b, dim, h, w);
-            let feat_blc_t = ctx.from_host_f32(&feat_blc, [b, hw, dim])?;
-            let mut body = m.before_rg_norm.forward(ctx, &feat_blc_t)?;
-            for rg in &m.layers {
-                ctx.check_cancelled()?;
-                body = rg.forward(ctx, &body, h, w)?;
-            }
-            body = m.norm.forward(ctx, &body)?;
-            let body_vals = ctx.to_host_f32(&body)?;
-            let body_nchw = blc_to_nchw(&body_vals, b, dim, h, w);
-            let body_nchw_t = ctx.from_host_f32(&body_nchw, [b, dim, h, w])?;
-
-            let mut deep = m.conv_after_body.forward(ctx, &body_nchw_t)?;
-            nn::add_in_place(ctx, &mut deep, &feat)?;
-
-            // 3. Reconstruction head
-            let out_t = m.upsample_head.forward(ctx, &deep)?;
-            let [ob, oc, oh, ow] = [out_t.dim(0)?, out_t.dim(1)?, out_t.dim(2)?, out_t.dim(3)?];
+            let scale = self.config.scale;
+            let out_vals = ctx.scope(|s| {
+                let x_in = s.from_host_f32(&x_norm, [b, c, h, w])?;
+                let out_t = self.forward_normalized_inner(m, s, &x_in)?;
+                s.to_host_f32(&out_t)
+            })?;
+            let oh = h * scale;
+            let ow = w * scale;
             let ohw = oh * ow;
             let inv_range = 1.0 / img_range;
-            let mut out_vals = ctx.to_host_f32(&out_t)?;
-            for bi in 0..ob {
-                for ci in 0..oc {
+            let mut denorm = out_vals;
+            for bi in 0..b {
+                for ci in 0..c {
                     let m_c = mean[ci];
-                    let slice = &mut out_vals[(bi * oc + ci) * ohw..(bi * oc + ci + 1) * ohw];
+                    let slice = &mut denorm[(bi * c + ci) * ohw..(bi * c + ci + 1) * ohw];
                     for v in slice.iter_mut() {
                         *v = *v * inv_range + m_c;
                     }
                 }
             }
-            ctx.from_host_f32(&out_vals, [ob, oc, oh, ow])
+            ctx.from_host_f32(&denorm, [b, c, oh, ow])
         })
     }
 
@@ -1739,79 +1428,104 @@ impl Dat2Model {
         let scale = self.config.scale;
         let full_oh = h * scale;
         let full_ow = w * scale;
+        let mean = self.channel_mean();
+        let img_range = self.config.img_range;
+        let inv_range = 1.0 / img_range;
 
-        let blended = if h <= tile && w <= tile {
-            ctx.scope(|s| {
-                let pad_t = s.from_host_f32(&padded, [1, c, h, w])?;
-                let out_t = self.forward(s, &pad_t)?;
-                s.to_host_f32(&out_t)
-            })?
-        } else {
-            let rows = plan_tiles_with(h, tile, overlap, align);
-            let cols = plan_tiles_with(w, tile, overlap, align);
-            let th = rows.tile_size;
-            let tw = cols.tile_size;
-            let mut acc = vec![0.0f64; c * full_oh * full_ow];
-            let mut weight_sum = vec![0.0f64; full_oh * full_ow];
+        let run_tile = |m: &Dat2Inner,
+                        s: &StepCtx,
+                        mut tile_buf: Vec<f32>,
+                        th: usize,
+                        tw: usize|
+         -> Result<Vec<f32>> {
+            let thw = th * tw;
+            for ci in 0..c {
+                let m_c = mean[ci];
+                for v in &mut tile_buf[ci * thw..(ci + 1) * thw] {
+                    *v = (*v - m_c) * img_range;
+                }
+            }
+            let mut out = s.scope(|sc| {
+                let tile_t = sc.from_host_f32(&tile_buf, [1, c, th, tw])?;
+                let made_t = self.forward_normalized_inner(m, sc, &tile_t)?;
+                sc.to_host_f32(&made_t)
+            })?;
+            let tohw = (th * scale) * (tw * scale);
+            for ci in 0..c {
+                let m_c = mean[ci];
+                for v in &mut out[ci * tohw..(ci + 1) * tohw] {
+                    *v = *v * inv_range + m_c;
+                }
+            }
+            Ok(out)
+        };
 
-            for &top in &rows.origins {
-                for &left in &cols.origins {
-                    ctx.check_cancelled()?;
-                    let mut tile_buf = vec![0.0f32; c * th * tw];
-                    for ci in 0..c {
-                        let src_plane = &padded[ci * h * w..(ci + 1) * h * w];
-                        let dst_plane = &mut tile_buf[ci * th * tw..(ci + 1) * th * tw];
-                        for r in 0..th {
-                            let s_off = (top + r) * w + left;
-                            let d_off = r * tw;
-                            dst_plane[d_off..d_off + tw]
-                                .copy_from_slice(&src_plane[s_off..s_off + tw]);
+        let blended = self.inner.with_pinned(ctx, |m| {
+            if h <= tile && w <= tile {
+                run_tile(m, ctx, padded, h, w)
+            } else {
+                let rows = plan_tiles_with(h, tile, overlap, align);
+                let cols = plan_tiles_with(w, tile, overlap, align);
+                let th = rows.tile_size;
+                let tw = cols.tile_size;
+                let mut acc = vec![0.0f64; c * full_oh * full_ow];
+                let mut weight_sum = vec![0.0f64; full_oh * full_ow];
+
+                for &top in &rows.origins {
+                    for &left in &cols.origins {
+                        ctx.check_cancelled()?;
+                        let mut tile_buf = vec![0.0f32; c * th * tw];
+                        for ci in 0..c {
+                            let src_plane = &padded[ci * h * w..(ci + 1) * h * w];
+                            let dst_plane = &mut tile_buf[ci * th * tw..(ci + 1) * th * tw];
+                            for r in 0..th {
+                                let s_off = (top + r) * w + left;
+                                let d_off = r * tw;
+                                dst_plane[d_off..d_off + tw]
+                                    .copy_from_slice(&src_plane[s_off..s_off + tw]);
+                            }
                         }
-                    }
 
-                    let tile_out = ctx.scope(|s| {
-                        let tile_t = s.from_host_f32(&tile_buf, [1, c, th, tw])?;
-                        let made_t = self.forward(s, &tile_t)?;
-                        s.to_host_f32(&made_t)
-                    })?;
+                        let tile_out = run_tile(m, ctx, tile_buf, th, tw)?;
 
-                    let toh = th * scale;
-                    let tow = tw * scale;
-                    let ramp = linear_ramp_with_overlap(
-                        toh,
-                        tow,
-                        top > 0,
-                        left > 0,
-                        top + th < h,
-                        left + tw < w,
-                        scale,
-                        overlap,
-                    );
-                    let oy0 = top * scale;
-                    let ox0 = left * scale;
-                    for r in 0..toh {
-                        for col in 0..tow {
-                            let rw = f64::from(ramp[r * tow + col]);
-                            let g_idx = (oy0 + r) * full_ow + (ox0 + col);
-                            weight_sum[g_idx] += rw;
-                            for ci in 0..c {
-                                let t_val = f64::from(tile_out[(ci * toh + r) * tow + col]);
-                                acc[ci * full_oh * full_ow + g_idx] += t_val * rw;
+                        let toh = th * scale;
+                        let tow = tw * scale;
+                        let ramp = linear_ramp_with_overlap(
+                            toh,
+                            tow,
+                            top > 0,
+                            left > 0,
+                            top + th < h,
+                            left + tw < w,
+                            scale,
+                            overlap,
+                        );
+                        let oy0 = top * scale;
+                        let ox0 = left * scale;
+                        for r in 0..toh {
+                            for col in 0..tow {
+                                let rw = f64::from(ramp[r * tow + col]);
+                                let g_idx = (oy0 + r) * full_ow + (ox0 + col);
+                                weight_sum[g_idx] += rw;
+                                for ci in 0..c {
+                                    let t_val = f64::from(tile_out[(ci * toh + r) * tow + col]);
+                                    acc[ci * full_oh * full_ow + g_idx] += t_val * rw;
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            let mut out = vec![0.0f32; c * full_oh * full_ow];
-            for ci in 0..c {
-                for idx in 0..(full_oh * full_ow) {
-                    out[ci * full_oh * full_ow + idx] =
-                        (acc[ci * full_oh * full_ow + idx] / weight_sum[idx]) as f32;
+                let mut out = vec![0.0f32; c * full_oh * full_ow];
+                for ci in 0..c {
+                    for idx in 0..(full_oh * full_ow) {
+                        out[ci * full_oh * full_ow + idx] =
+                            (acc[ci * full_oh * full_ow + idx] / weight_sum[idx]) as f32;
+                    }
                 }
+                Ok(out)
             }
-            out
-        };
+        })?;
 
         // Crop back to [1, C, orig_h * scale, orig_w * scale].
         let crop_oh = orig_h * scale;

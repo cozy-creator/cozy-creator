@@ -19,7 +19,6 @@ use crate::config::BiRefNetConfig;
 
 pub(crate) const LAYER_NORM_EPS: f32 = 1e-5;
 pub(crate) const BATCH_NORM_EPS: f32 = 1e-5;
-const SHIFT_MASK_VALUE: f32 = -100.0;
 
 // ============================================================================
 // CUDA-Compatible BF16 Weight Construction & Checked Arithmetic Helpers
@@ -79,84 +78,24 @@ pub(crate) fn load_layer_norm_bf16(
 }
 
 // ============================================================================
-// Pure-Rust Exact FP32/FP64 Elementwise, Pooling & Spatial Primitives
+// GPU/CPU-Native Elementwise, Pooling & Spatial Primitives (via `strassen::nn`)
 // ============================================================================
 
-/// High-precision Gauss error function `erf(x)` (`< 1e-14` error in `f64`).
-pub(crate) fn erf_f64(x: f64) -> f64 {
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let ax = x.abs();
-    if ax == 0.0 {
-        return 0.0;
-    }
-    if ax <= 2.5 {
-        let x2 = ax * ax;
-        let mut term = ax;
-        let mut sum = ax;
-        for n in 1..=50 {
-            term *= -x2 / (n as f64);
-            let add = term / ((2 * n + 1) as f64);
-            sum += add;
-            if add.abs() < 1e-17 * sum.abs() {
-                break;
-            }
-        }
-        sign * (2.0 / std::f64::consts::PI.sqrt()) * sum
-    } else {
-        let mut cf = 0.0f64;
-        for k in (1..=48).rev() {
-            cf = (0.5 * (k as f64)) / (ax + cf);
-        }
-        let erfc = (-ax * ax).exp() / std::f64::consts::PI.sqrt() / (ax + cf);
-        sign * (1.0 - erfc)
-    }
-}
-
-/// Exact `GELU(approximate="none")` (`0.5 * x * (1 + erf(x / sqrt(2)))`).
-#[inline]
-pub(crate) fn gelu_erf_f32(x: f32) -> f32 {
-    let xf = f64::from(x);
-    (0.5 * xf * (1.0 + erf_f64(xf * std::f64::consts::FRAC_1_SQRT_2))) as f32
-}
-
-/// Exact `sigmoid(x)` computed in `f64` for overflow safety.
-#[inline]
-pub(crate) fn sigmoid_f32(x: f32) -> f32 {
-    let xf = f64::from(x);
-    if xf >= 0.0 {
-        (1.0 / (1.0 + (-xf).exp())) as f32
-    } else {
-        let ex = xf.exp();
-        (ex / (1.0 + ex)) as f32
-    }
-}
-
-pub(crate) fn apply_unary_f32(
-    ctx: &StepCtx,
-    x: &Tensor,
-    f: impl Fn(f32) -> f32,
-) -> Result<Tensor> {
-    let vals = ctx.to_host_f32(x)?;
-    let out: Vec<f32> = vals.into_iter().map(f).collect();
-    upload_with_dtype(ctx, &out, x.dim_vec(), x.dtype())
-}
-
 pub(crate) fn apply_relu(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-    apply_unary_f32(ctx, x, |v| v.max(0.0))
+    nn::unary(ctx, x, nn::UnaryOp::Relu)
 }
 
 pub(crate) fn apply_gelu_erf(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-    apply_unary_f32(ctx, x, gelu_erf_f32)
+    nn::unary(ctx, x, nn::UnaryOp::GeluErf)
 }
 
 pub(crate) fn apply_sigmoid(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-    apply_unary_f32(ctx, x, sigmoid_f32)
+    nn::unary(ctx, x, nn::UnaryOp::Sigmoid)
 }
 
 pub(crate) fn apply_sigmoid_f32(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-    let vals = ctx.to_host_f32(x)?;
-    let out: Vec<f32> = vals.into_iter().map(sigmoid_f32).collect();
-    ctx.from_host_f32(&out, x.dim_vec())
+    let f32_x = nn::to_dtype(ctx, x, DType::F32)?;
+    nn::unary(ctx, &f32_x, nn::UnaryOp::Sigmoid)
 }
 
 pub(crate) fn add_tensors_f32(ctx: &StepCtx, a: &Tensor, b: &Tensor) -> Result<Tensor> {
@@ -167,14 +106,14 @@ pub(crate) fn add_tensors_f32(ctx: &StepCtx, a: &Tensor, b: &Tensor) -> Result<T
             b.shape()
         )));
     }
-    let av = ctx.to_host_f32(a)?;
-    let bv = ctx.to_host_f32(b)?;
-    let out: Vec<f32> = av
-        .into_iter()
-        .zip(bv)
-        .map(|(x, y)| (f64::from(x) + f64::from(y)) as f32)
-        .collect();
-    upload_with_dtype(ctx, &out, a.dim_vec(), a.dtype())
+    let mut out = nn::contiguous(ctx, a)?;
+    let b_c = if b.dtype() == a.dtype() {
+        nn::contiguous(ctx, b)?
+    } else {
+        nn::to_dtype(ctx, b, a.dtype())?
+    };
+    nn::add_in_place(ctx, &mut out, &b_c)?;
+    Ok(out)
 }
 
 /// Broadcast-multiply `[B, C, H, W]` feature map by `[B, 1, H, W]` spatial gate.
@@ -183,63 +122,12 @@ pub(crate) fn mul_spatial_gate_f32(
     x: &Tensor,
     gate: &Tensor,
 ) -> Result<Tensor> {
-    if x.ndim() != 4 || gate.ndim() != 4 {
-        return Err(Error::Config(format!(
-            "mul_spatial_gate_f32 expects 4D tensors, got {:?} and {:?}",
-            x.shape(),
-            gate.shape()
-        )));
-    }
-    let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
-    let [gb, gc, gh, gw] = [gate.dim(0)?, gate.dim(1)?, gate.dim(2)?, gate.dim(3)?];
-    if gb != b || gc != 1 || gh != h || gw != w {
-        return Err(Error::Config(format!(
-            "mul_spatial_gate_f32 shape mismatch: x=[{b},{c},{h},{w}] gate=[{gb},{gc},{gh},{gw}]"
-        )));
-    }
-    let xv = ctx.to_host_f32(x)?;
-    let gv = ctx.to_host_f32(gate)?;
-    let hw = checked_mul_many(&[h, w], "mul_spatial_gate_f32")?;
-    let mut out = vec![0.0f32; xv.len()];
-    for bi in 0..b {
-        let g_plane = &gv[bi * hw..(bi + 1) * hw];
-        for ci in 0..c {
-            let base = (bi * c + ci) * hw;
-            for i in 0..hw {
-                out[base + i] = xv[base + i] * g_plane[i];
-            }
-        }
-    }
-    upload_with_dtype(ctx, &out, [b, c, h, w], x.dtype())
+    nn::mul_spatial_gate_nchw(ctx, x, gate)
 }
 
 /// Global average pooling `AdaptiveAvgPool2d((1, 1))` on NCHW `[B, C, H, W]` -> `[B, C, 1, 1]`.
 pub(crate) fn adaptive_avg_pool2d_1x1(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-    if x.ndim() != 4 {
-        return Err(Error::Config(format!(
-            "adaptive_avg_pool2d_1x1 expects 4D tensor, got {:?}",
-            x.shape()
-        )));
-    }
-    let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
-    if b == 0 || c == 0 || h == 0 || w == 0 {
-        return Err(Error::Config(format!(
-            "adaptive_avg_pool2d_1x1 requires positive dims, got [{b}, {c}, {h}, {w}]"
-        )));
-    }
-    let hw = checked_mul_many(&[h, w], "adaptive_avg_pool2d_1x1")?;
-    let bc = checked_mul_many(&[b, c], "adaptive_avg_pool2d_1x1")?;
-    let inv_hw = 1.0 / (hw as f64);
-    let vals = ctx.to_host_f32(x)?;
-    let mut out = vec![0.0f32; bc];
-    for bi in 0..b {
-        for ci in 0..c {
-            let plane = &vals[(bi * c + ci) * hw..(bi * c + ci + 1) * hw];
-            let sum: f64 = plane.iter().map(|&v| f64::from(v)).sum();
-            out[bi * c + ci] = (sum * inv_hw) as f32;
-        }
-    }
-    upload_with_dtype(ctx, &out, [b, c, 1, 1], x.dtype())
+    nn::adaptive_avg_pool2d_1x1(ctx, x)
 }
 
 /// Exact PyTorch `F.interpolate(..., mode='bilinear', align_corners=...)` on NCHW `[B, C, H, W]`.
@@ -250,26 +138,7 @@ pub(crate) fn bilinear_interpolate_nchw(
     out_w: usize,
     align_corners: bool,
 ) -> Result<Tensor> {
-    if x.ndim() != 4 {
-        return Err(Error::Config(format!(
-            "bilinear_interpolate_nchw expects 4D tensor, got {:?}",
-            x.shape()
-        )));
-    }
-    let [b, c, in_h, in_w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
-    if b == 0 || c == 0 || in_h == 0 || in_w == 0 || out_h == 0 || out_w == 0 {
-        return Err(Error::Config(format!(
-            "bilinear_interpolate_nchw requires positive sizes, got [{b},{c},{in_h},{in_w}] -> ({out_h},{out_w})"
-        )));
-    }
-    if in_h == out_h && in_w == out_w {
-        return Ok(x.clone());
-    }
-    let planes = checked_mul_many(&[b, c], "bilinear_interpolate_nchw")?;
-    let vals = ctx.to_host_f32(x)?;
-    let out =
-        bilinear_interpolate_planes_f32(&vals, planes, in_h, in_w, out_h, out_w, align_corners)?;
-    upload_with_dtype(ctx, &out, [b, c, out_h, out_w], x.dtype())
+    nn::interpolate_2d_bilinear(ctx, x, out_h, out_w, align_corners)
 }
 
 /// Bilinear resampling over `num_planes` contiguous `[in_h, in_w]` `f32` planes.
@@ -292,36 +161,6 @@ pub(crate) fn bilinear_interpolate_planes_f32(
         align_corners,
     )
     .map_err(|e| Error::Config(e.to_string()))
-}
-
-/// Rearrange `[B, C, H, W]` -> `[B, H*W, C]`.
-fn nchw_to_blc(vals: &[f32], b: usize, c: usize, h: usize, w: usize) -> Vec<f32> {
-    let l = h * w;
-    let mut out = vec![0.0f32; b * l * c];
-    for bi in 0..b {
-        for ci in 0..c {
-            let src = &vals[(bi * c + ci) * l..(bi * c + ci + 1) * l];
-            for pos in 0..l {
-                out[(bi * l + pos) * c + ci] = src[pos];
-            }
-        }
-    }
-    out
-}
-
-/// Rearrange `[B, H*W, C]` -> `[B, C, H, W]`.
-fn blc_to_nchw(vals: &[f32], b: usize, c: usize, h: usize, w: usize) -> Vec<f32> {
-    let l = h * w;
-    let mut out = vec![0.0f32; b * c * l];
-    for bi in 0..b {
-        for pos in 0..l {
-            let src = &vals[(bi * l + pos) * c..(bi * l + pos + 1) * c];
-            for ci in 0..c {
-                out[(bi * c + ci) * l + pos] = src[ci];
-            }
-        }
-    }
-    out
 }
 
 // ============================================================================
@@ -372,49 +211,23 @@ impl BatchNorm2d {
                 x.shape()
             )));
         }
-        let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
+        let c = x.dim(1)?;
         if c != self.channels {
             return Err(Error::Config(format!(
                 "BatchNorm2d {:?}: input channels {c} != configured {}",
                 self.weight.key, self.channels
             )));
         }
-        let gamma = ctx.to_host_f32(self.weight.as_tensor())?;
-        let beta = ctx.to_host_f32(self.bias.as_tensor())?;
-        let mean = ctx.to_host_f32(self.running_mean.as_tensor())?;
-        let var = ctx.to_host_f32(self.running_var.as_tensor())?;
-
-        let mut scale = vec![0.0f64; c];
-        let mut shift = vec![0.0f64; c];
-        for ci in 0..c {
-            let rv = var[ci];
-            if !self.is_synthetic && (!rv.is_finite() || rv < 0.0) {
-                return Err(Error::Weights(format!(
-                    "BatchNorm2d {:?} channel {ci} has invalid running_var {rv}",
-                    self.running_var.key
-                )));
-            }
-            let safe_var = if self.is_synthetic { rv.abs() } else { rv };
-            let s = f64::from(gamma[ci]) / (f64::from(safe_var) + f64::from(self.eps)).sqrt();
-            scale[ci] = s;
-            shift[ci] = f64::from(beta[ci]) - f64::from(mean[ci]) * s;
-        }
-
-        let x_vals = ctx.to_host_f32(x)?;
-        let hw = checked_mul_many(&[h, w], "BatchNorm2d")?;
-        let mut out = vec![0.0f32; x_vals.len()];
-        for bi in 0..b {
-            for ci in 0..c {
-                let s = scale[ci];
-                let sh = shift[ci];
-                let start = (bi * c + ci) * hw;
-                let end = start + hw;
-                for i in start..end {
-                    out[i] = (f64::from(x_vals[i]) * s + sh) as f32;
-                }
-            }
-        }
-        upload_with_dtype(ctx, &out, [b, c, h, w], x.dtype())
+        nn::batch_norm_eval_nchw(
+            ctx,
+            x,
+            self.weight.as_tensor(),
+            self.bias.as_tensor(),
+            self.running_mean.as_tensor(),
+            self.running_var.as_tensor(),
+            self.eps,
+            self.is_synthetic,
+        )
     }
 }
 
@@ -443,55 +256,6 @@ pub(crate) fn build_relative_position_index(window_size: usize) -> Vec<usize> {
         }
     }
     index
-}
-
-/// Build Swin SW-MSA attention mask `[nW, M*M, M*M]` with `-100.0` across cyclic boundaries.
-pub(crate) fn calculate_shift_mask(
-    hp: usize,
-    wp: usize,
-    window_size: usize,
-    shift_size: usize,
-) -> Vec<f32> {
-    let region_1d = |pos: usize, len: usize, win: usize, sh: usize| -> usize {
-        if pos < len - win {
-            0
-        } else if pos < len - sh {
-            1
-        } else {
-            2
-        }
-    };
-    let n_wy = hp / window_size;
-    let n_wx = wp / window_size;
-    let n_w = n_wy * n_wx;
-    let win_n = window_size * window_size;
-    let mut mask = vec![0.0f32; n_w * win_n * win_n];
-
-    let mut labels = vec![0usize; win_n];
-    for wy in 0..n_wy {
-        for wx in 0..n_wx {
-            let w_idx = wy * n_wx + wx;
-            for ly in 0..window_size {
-                let gy = wy * window_size + ly;
-                let hr = region_1d(gy, hp, window_size, shift_size);
-                for lx in 0..window_size {
-                    let gx = wx * window_size + lx;
-                    let wr = region_1d(gx, wp, window_size, shift_size);
-                    labels[ly * window_size + lx] = hr * 3 + wr;
-                }
-            }
-            let win_mask = &mut mask[w_idx * win_n * win_n..(w_idx + 1) * win_n * win_n];
-            for i in 0..win_n {
-                let li = labels[i];
-                for j in 0..win_n {
-                    if li != labels[j] {
-                        win_mask[i * win_n + j] = SHIFT_MASK_VALUE;
-                    }
-                }
-            }
-        }
-    }
-    mask
 }
 
 /// Image to non-overlapping patch embedding (`Conv2d(4x4, stride=4)` + optional `LayerNorm`).
@@ -557,41 +321,45 @@ impl PatchEmbed {
         let pad_r = (self.patch_size - w % self.patch_size) % self.patch_size;
         let pad_b = (self.patch_size - h % self.patch_size) % self.patch_size;
 
-        let x_padded = if pad_r > 0 || pad_b > 0 {
-            let hp = h
-                .checked_add(pad_b)
-                .ok_or_else(|| Error::Config("PatchEmbed padded height overflow".into()))?;
-            let wp = w
-                .checked_add(pad_r)
-                .ok_or_else(|| Error::Config("PatchEmbed padded width overflow".into()))?;
-            let dst_len = checked_mul_many(&[b, c, hp, wp], "PatchEmbed padded buffer")?;
-            let src = ctx.to_host_f32(x)?;
-            let mut dst = vec![0.0f32; dst_len];
-            for bi in 0..b {
-                for ci in 0..c {
-                    let s_base = (bi * c + ci) * h * w;
-                    let d_base = (bi * c + ci) * hp * wp;
-                    for y in 0..h {
-                        dst[d_base + y * wp..d_base + y * wp + w]
-                            .copy_from_slice(&src[s_base + y * w..s_base + (y + 1) * w]);
+        let hp = h
+            .checked_add(pad_b)
+            .ok_or_else(|| Error::Config("PatchEmbed padded height overflow".into()))?;
+        let wp = w
+            .checked_add(pad_r)
+            .ok_or_else(|| Error::Config("PatchEmbed padded width overflow".into()))?;
+        let wh = hp / self.patch_size;
+        let ww = wp / self.patch_size;
+        let wh_ww = checked_mul_many(&[wh, ww], "PatchEmbed tokens")?;
+
+        let tokens = ctx.scoped_out([b, wh_ww, self.embed_dim], x.dtype(), |s, dst| {
+            let x_padded = if pad_r > 0 || pad_b > 0 {
+                let dst_len = checked_mul_many(&[b, c, hp, wp], "PatchEmbed padded buffer")?;
+                let src = s.to_host_f32(x)?;
+                let mut padded = vec![0.0f32; dst_len];
+                for bi in 0..b {
+                    for ci in 0..c {
+                        let s_base = (bi * c + ci) * h * w;
+                        let d_base = (bi * c + ci) * hp * wp;
+                        for y in 0..h {
+                            padded[d_base + y * wp..d_base + y * wp + w]
+                                .copy_from_slice(&src[s_base + y * w..s_base + (y + 1) * w]);
+                        }
                     }
                 }
-            }
-            upload_with_dtype(ctx, &dst, [b, c, hp, wp], x.dtype())?
-        } else {
-            x.clone()
-        };
+                upload_with_dtype(s, &padded, [b, c, hp, wp], x.dtype())?
+            } else {
+                x.clone()
+            };
 
-        let proj_out = self.proj.forward(ctx, &x_padded)?;
-        let wh = proj_out.dim(2)?;
-        let ww = proj_out.dim(3)?;
-        let wh_ww = checked_mul_many(&[wh, ww], "PatchEmbed tokens")?;
-        let proj_vals = ctx.to_host_f32(&proj_out)?;
-        let blc = nchw_to_blc(&proj_vals, b, self.embed_dim, wh, ww);
-        let mut tokens = upload_with_dtype(ctx, &blc, [b, wh_ww, self.embed_dim], proj_out.dtype())?;
-        if let Some(ref norm) = self.norm {
-            tokens = norm.forward(ctx, &tokens)?;
-        }
+            let proj_out = self.proj.forward(s, &x_padded)?;
+            // GPU/CPU strided transpose: [B, C, Wh, Ww] -> [B, Wh*Ww, C]
+            let proj_3d = proj_out.view([b, self.embed_dim, wh_ww])?;
+            let mut tok = nn::contiguous(s, &proj_3d.permute(&[0, 2, 1])?)?;
+            if let Some(ref norm) = self.norm {
+                tok = norm.forward(s, &tok)?;
+            }
+            nn::copy_into(s, &tok, dst)
+        })?;
         Ok((tokens, wh, ww))
     }
 }
@@ -645,8 +413,57 @@ impl WindowAttention {
         })
     }
 
+    /// Execute GPU/CPU-native windowed self-attention with on-the-fly RPB lookup and cyclic shift mask.
+    pub(crate) fn forward_window(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        hp: usize,
+        wp: usize,
+        shift_size: usize,
+    ) -> Result<Tensor> {
+        if self.window_size == 0 {
+            return Err(Error::Config("WindowAttention window_size must be >= 1".into()));
+        }
+        if x.ndim() != 3 {
+            return Err(Error::Config(format!(
+                "WindowAttention expects 3D tensor, got {:?}",
+                x.shape()
+            )));
+        }
+        let [b_win, n, c] = [x.dim(0)?, x.dim(1)?, x.dim(2)?];
+        let win_n = checked_mul_many(&[self.window_size, self.window_size], "WindowAttention win_n")?;
+        if b_win == 0 || n != win_n || c != self.dim {
+            return Err(Error::Config(format!(
+                "WindowAttention expects [B_ > 0, {win_n}, {}], got [{b_win}, {n}, {c}]",
+                self.dim
+            )));
+        }
+        ctx.scoped_out([b_win, win_n, c], x.dtype(), |s, dst| {
+            let qkv_t = self.qkv.forward(s, x)?;
+            let attn_t = nn::window_attention(
+                s,
+                &qkv_t,
+                Some(self.relative_position_bias_table.as_tensor()),
+                self.num_heads,
+                self.window_size,
+                self.window_size,
+                hp,
+                wp,
+                shift_size,
+                shift_size,
+                self.scale,
+            )?;
+            let out = self.proj.forward(s, &attn_t)?;
+            nn::copy_into(s, &out, dst)
+        })
+    }
+
     /// Execute windowed self-attention on `x` of shape `[num_windows * B, M*M, C]`.
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor, mask: Option<(&[f32], usize)>) -> Result<Tensor> {
+        if mask.is_none() {
+            return self.forward_window(ctx, x, self.window_size, self.window_size, 0);
+        }
         if self.window_size == 0 {
             return Err(Error::Config("WindowAttention window_size must be >= 1".into()));
         }
@@ -838,7 +655,18 @@ impl SwinTransformerBlock {
         x: &Tensor,
         h: usize,
         w: usize,
-        shift_mask: &[f32],
+        _shift_mask: &[f32],
+    ) -> Result<Tensor> {
+        self.forward_native(ctx, x, h, w)
+    }
+
+    /// GPU/CPU-native Swin block using fused window partition/attention/unpartition and `scoped_out`.
+    pub(crate) fn forward_native(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        h: usize,
+        w: usize,
     ) -> Result<Tensor> {
         if self.window_size == 0 || h == 0 || w == 0 {
             return Err(Error::Config(format!(
@@ -861,10 +689,6 @@ impl SwinTransformerBlock {
             )));
         }
 
-        let norm1_x = self.norm1.forward(ctx, x)?;
-        let norm1_vals = ctx.to_host_f32(&norm1_x)?;
-
-        // Pad [B, H, W, C] to multiples of window_size.
         let m = self.window_size;
         let pad_r = (m - w % m) % m;
         let pad_b = (m - h % m) % m;
@@ -874,93 +698,27 @@ impl SwinTransformerBlock {
         let wp = w
             .checked_add(pad_r)
             .ok_or_else(|| Error::Config("SwinTransformerBlock Wp overflow".into()))?;
-        let n_wy = hp / m;
-        let n_wx = wp / m;
-        let n_w = checked_mul_many(&[n_wy, n_wx], "SwinTransformerBlock n_w")?;
-        let win_n = checked_mul_many(&[m, m], "SwinTransformerBlock win_n")?;
-
-        let padded_len = checked_mul_many(&[b, hp, wp, c], "SwinTransformerBlock padded")?;
-        let mut padded = vec![0.0f32; padded_len];
-        for bi in 0..b {
-            for y in 0..h {
-                let s_off = (bi * h * w + y * w) * c;
-                let d_off = (bi * hp * wp + y * wp) * c;
-                padded[d_off..d_off + w * c].copy_from_slice(&norm1_vals[s_off..s_off + w * c]);
-            }
-        }
-
-        // Cyclic shift (-shift_size, -shift_size) and partition into windows [B*nW, M*M, C].
         let sh = self.shift_size;
-        let b_nw = checked_mul_many(&[b, n_w], "SwinTransformerBlock b*n_w")?;
-        let windows_len = checked_mul_many(&[b_nw, win_n, c], "SwinTransformerBlock windows")?;
-        let mut windows = vec![0.0f32; windows_len];
-        for bi in 0..b {
-            let b_src = bi * hp * wp * c;
-            for wy in 0..n_wy {
-                for wx in 0..n_wx {
-                    let w_idx = wy * n_wx + wx;
-                    let win_base = (bi * n_w + w_idx) * win_n * c;
-                    for ly in 0..m {
-                        let gy = wy * m + ly;
-                        let sy = (gy + sh) % hp;
-                        for lx in 0..m {
-                            let gx = wx * m + lx;
-                            let sx = (gx + sh) % wp;
-                            let src_off = b_src + (sy * wp + sx) * c;
-                            let dst_off = win_base + (ly * m + lx) * c;
-                            windows[dst_off..dst_off + c]
-                                .copy_from_slice(&padded[src_off..src_off + c]);
-                        }
-                    }
-                }
-            }
-        }
 
-        let win_t = upload_with_dtype(ctx, &windows, [b_nw, win_n, c], x.dtype())?;
-        let mask_opt = if sh > 0 {
-            Some((shift_mask, n_w))
-        } else {
-            None
-        };
-        let attn_win_t = self.attn.forward(ctx, &win_t, mask_opt)?;
-        let attn_win = ctx.to_host_f32(&attn_win_t)?;
-
-        // Reverse window partition, reverse cyclic shift (+shift_size, +shift_size), and unpad to [B, H*W, C].
-        let merged_len = checked_mul_many(&[b, hw, c], "SwinTransformerBlock merged")?;
-        let mut merged = vec![0.0f32; merged_len];
-        for bi in 0..b {
-            let b_dst = bi * hw * c;
-            for wy in 0..n_wy {
-                for wx in 0..n_wx {
-                    let w_idx = wy * n_wx + wx;
-                    let win_base = (bi * n_w + w_idx) * win_n * c;
-                    for ly in 0..m {
-                        let gy = wy * m + ly;
-                        let oy = (gy + sh) % hp;
-                        if oy >= h {
-                            continue;
-                        }
-                        for lx in 0..m {
-                            let gx = wx * m + lx;
-                            let ox = (gx + sh) % wp;
-                            if ox >= w {
-                                continue;
-                            }
-                            let src_off = win_base + (ly * m + lx) * c;
-                            let dst_off = b_dst + (oy * w + ox) * c;
-                            merged[dst_off..dst_off + c]
-                                .copy_from_slice(&attn_win[src_off..src_off + c]);
-                        }
-                    }
-                }
-            }
-        }
-
-        let attn_x = upload_with_dtype(ctx, &merged, [b, l, c], x.dtype())?;
-        let x1 = add_tensors_f32(ctx, x, &attn_x)?;
-        let norm2_x = self.norm2.forward(ctx, &x1)?;
-        let mlp_x = self.mlp.forward(ctx, &norm2_x)?;
-        add_tensors_f32(ctx, &x1, &mlp_x)
+        ctx.scoped_out([b, l, c], x.dtype(), |s, dst| {
+            let attn_x = s.scoped_out([b, l, c], x.dtype(), |s2, dst_attn| {
+                let norm1_x = self.norm1.forward(s2, x)?;
+                let win_t = nn::window_partition_shift(s2, &norm1_x, h, w, hp, wp, m, m, sh, sh)?;
+                let attn_win_t = self.attn.forward_window(s2, &win_t, hp, wp, sh)?;
+                let merged =
+                    nn::window_unpartition_unshift(s2, &attn_win_t, b, h, w, hp, wp, m, m, sh, sh)?;
+                nn::copy_into(s2, &merged, dst_attn)
+            })?;
+            let mut x1 = nn::contiguous(s, x)?;
+            nn::add_in_place(s, &mut x1, &attn_x)?;
+            let mlp_x = s.scoped_out([b, l, c], x.dtype(), |s2, dst_mlp| {
+                let norm2_x = self.norm2.forward(s2, &x1)?;
+                let out = self.mlp.forward(s2, &norm2_x)?;
+                nn::copy_into(s2, &out, dst_mlp)
+            })?;
+            nn::add_in_place(s, &mut x1, &mlp_x)?;
+            nn::copy_into(s, &x1, dst)
+        })
     }
 }
 
@@ -1012,7 +770,6 @@ impl PatchMerging {
                 self.dim
             )));
         }
-        let vals = ctx.to_host_f32(x)?;
         let hp = h
             .checked_add(h % 2)
             .ok_or_else(|| Error::Config("PatchMerging Hp overflow".into()))?;
@@ -1023,43 +780,26 @@ impl PatchMerging {
         let ow = wp / 2;
         let oh_ow = checked_mul_many(&[oh, ow], "PatchMerging oh*ow")?;
         let c4 = checked_mul_many(&[4, c], "PatchMerging 4*c")?;
-        let cat_len = checked_mul_many(&[b, oh_ow, c4], "PatchMerging cat")?;
-        let mut cat = vec![0.0f32; cat_len];
+        let c2 = checked_mul_many(&[2, c], "PatchMerging 2*c")?;
 
-        for bi in 0..b {
-            let src_b = bi * hw * c;
-            let dst_b = bi * oh_ow * c4;
-            for oy in 0..oh {
-                let y0 = 2 * oy;
-                let y1 = y0 + 1;
-                for ox in 0..ow {
-                    let x0 = 2 * ox;
-                    let x1 = x0 + 1;
-                    let dst_off = dst_b + (oy * ow + ox) * c4;
-                    // Exact Swin order: [x0=(2y,2x), x1=(2y+1,2x), x2=(2y,2x+1), x3=(2y+1,2x+1)]
-                    if y0 < h && x0 < w {
-                        let s = src_b + (y0 * w + x0) * c;
-                        cat[dst_off..dst_off + c].copy_from_slice(&vals[s..s + c]);
-                    }
-                    if y1 < h && x0 < w {
-                        let s = src_b + (y1 * w + x0) * c;
-                        cat[dst_off + c..dst_off + 2 * c].copy_from_slice(&vals[s..s + c]);
-                    }
-                    if y0 < h && x1 < w {
-                        let s = src_b + (y0 * w + x1) * c;
-                        cat[dst_off + 2 * c..dst_off + 3 * c].copy_from_slice(&vals[s..s + c]);
-                    }
-                    if y1 < h && x1 < w {
-                        let s = src_b + (y1 * w + x1) * c;
-                        cat[dst_off + 3 * c..dst_off + 4 * c].copy_from_slice(&vals[s..s + c]);
-                    }
-                }
-            }
-        }
-
-        let merged = upload_with_dtype(ctx, &cat, [b, oh_ow, c4], x.dtype())?;
-        let normed = self.norm.forward(ctx, &merged)?;
-        let out = self.reduction.forward(ctx, &normed)?;
+        let out = ctx.scoped_out([b, oh_ow, c2], x.dtype(), |s, dst| {
+            // Exact Swin order: [x0=(2y,2x), x1=(2y+1,2x), x2=(2y,2x+1), x3=(2y+1,2x+1)]
+            let merged = if h.is_multiple_of(2) && w.is_multiple_of(2) {
+                let x_c = nn::contiguous(s, x)?;
+                let x_6d = x_c.view([b, oh, 2, ow, 2, c])?;
+                let permuted = x_6d.permute(&[0, 1, 3, 4, 2, 5])?;
+                nn::contiguous(s, &permuted)?.view([b, oh_ow, c4])?
+            } else {
+                // Zero-pad odd spatial dims and group 2x2 patches on GPU via window_partition_shift.
+                let win = nn::window_partition_shift(s, x, h, w, hp, wp, 2, 2, 0, 0)?;
+                let win_5d = win.view([b, oh_ow, 2, 2, c])?;
+                let permuted = win_5d.permute(&[0, 1, 3, 2, 4])?;
+                nn::contiguous(s, &permuted)?.view([b, oh_ow, c4])?
+            };
+            let normed = self.norm.forward(s, &merged)?;
+            let reduced = self.reduction.forward(s, &normed)?;
+            nn::copy_into(s, &reduced, dst)
+        })?;
         Ok((out, oh, ow))
     }
 }
@@ -1124,7 +864,7 @@ impl BasicLayer {
     pub fn forward(
         &self,
         ctx: &StepCtx,
-        mut x: Tensor,
+        x: Tensor,
         h: usize,
         w: usize,
     ) -> Result<(Tensor, usize, usize, Tensor, usize, usize)> {
@@ -1134,25 +874,19 @@ impl BasicLayer {
                 self.window_size
             )));
         }
-        let hp = checked_mul_many(
-            &[h.div_ceil(self.window_size), self.window_size],
-            "BasicLayer Hp",
-        )?;
-        let wp = checked_mul_many(
-            &[w.div_ceil(self.window_size), self.window_size],
-            "BasicLayer Wp",
-        )?;
-        let shift_mask = calculate_shift_mask(hp, wp, self.window_size, self.shift_size);
-
-        for blk in &self.blocks {
-            x = blk.forward(ctx, &x, h, w, &shift_mask)?;
-        }
+        let stage_out = ctx.scoped_out(x.dim_vec(), x.dtype(), |s, dst| {
+            let mut cur = x;
+            for blk in &self.blocks {
+                cur = blk.forward_native(s, &cur, h, w)?;
+            }
+            nn::copy_into(s, &cur, dst)
+        })?;
 
         if let Some(ref down) = self.downsample {
-            let (x_down, wh, ww) = down.forward(ctx, &x, h, w)?;
-            Ok((x, h, w, x_down, wh, ww))
+            let (x_down, wh, ww) = down.forward(ctx, &stage_out, h, w)?;
+            Ok((stage_out, h, w, x_down, wh, ww))
         } else {
-            Ok((x.clone(), h, w, x, h, w))
+            Ok((stage_out.clone(), h, w, stage_out, h, w))
         }
     }
 }
@@ -1216,11 +950,13 @@ impl SwinTransformer {
 
         for (stage, layer) in self.layers.iter().enumerate() {
             let (x_out, h, w, next_x, next_h, next_w) = layer.forward(ctx, cur, wh, ww)?;
-            let normed = self.norms[stage].forward(ctx, &x_out)?;
-            let normed_vals = ctx.to_host_f32(&normed)?;
             let c = self.num_features[stage];
-            let nchw = blc_to_nchw(&normed_vals, b, c, h, w);
-            outs.push(upload_with_dtype(ctx, &nchw, [b, c, h, w], normed.dtype())?);
+            let nchw = ctx.scoped_out([b, c, h, w], x_out.dtype(), |s, dst| {
+                let normed = self.norms[stage].forward(s, &x_out)?;
+                let cont = nn::contiguous(s, &normed.permute(&[0, 2, 1])?)?.view([b, c, h, w])?;
+                nn::copy_into(s, &cont, dst)
+            })?;
+            outs.push(nchw);
             cur = next_x;
             wh = next_h;
             ww = next_w;

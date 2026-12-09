@@ -2753,3 +2753,1436 @@ pub fn tiled_single_head_sdpa_bf16(
 
     ctx.engine().write_tensor_f32_cpu(out, &out_vals)
 }
+
+// ============================================================================
+// Shared Vision & Strict-FP32 Ops (BiRefNet BF16 + DAT2 FP32)
+// ============================================================================
+
+/// Elementwise unary activation opcode shared across BF16 and strict-FP32 vision models.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UnaryOp {
+    Relu,
+    GeluErf,
+    Sigmoid,
+    TwoSigmoid,
+    LeakyRelu(f32),
+}
+
+fn erf_f64_exact(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    if ax == 0.0 {
+        return 0.0;
+    }
+    if ax <= 2.5 {
+        let x2 = ax * ax;
+        let mut term = ax;
+        let mut sum = ax;
+        for n in 1..=50 {
+            term *= -x2 / (n as f64);
+            let add = term / ((2 * n + 1) as f64);
+            sum += add;
+            if add.abs() < 1e-17 * sum.abs() {
+                break;
+            }
+        }
+        sign * (2.0 / std::f64::consts::PI.sqrt()) * sum
+    } else {
+        let mut cf = 0.0f64;
+        for k in (1..=48).rev() {
+            cf = (0.5 * (k as f64)) / (ax + cf);
+        }
+        let erfc = (-ax * ax).exp() / std::f64::consts::PI.sqrt() / (ax + cf);
+        sign * (1.0 - erfc)
+    }
+}
+
+#[inline]
+fn sigmoid_f64_exact(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let ex = x.exp();
+        ex / (1.0 + ex)
+    }
+}
+
+/// Apply an elementwise unary activation (`ReLU`, `GELU(erf)`, `Sigmoid`, `2*Sigmoid`, `LeakyReLU`).
+///
+/// Works identically on CPU and CUDA for both `DType::Bf16` and `DType::F32`.
+pub fn unary(ctx: &StepCtx, x: &Tensor, op: UnaryOp) -> Result<Tensor> {
+    x.validate_live()?;
+    let x_c = contiguous(ctx, x)?;
+    let out = ctx.alloc(x_c.dim_vec(), x_c.dtype())?.with_layout(x_c.layout());
+    if out.numel() == 0 {
+        return Ok(out);
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let (code, param) = match op {
+            UnaryOp::Relu => (0, 0.0),
+            UnaryOp::GeluErf => (1, 0.0),
+            UnaryOp::Sigmoid => (2, 0.0),
+            UnaryOp::TwoSigmoid => (3, 0.0),
+            UnaryOp::LeakyRelu(slope) => (4, slope),
+        };
+        let cuda = ctx.engine().cuda_inner()?;
+        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+            Error::Kernel("CUDA nn::unary requires strassen_conv_vae bundle".into())
+        })?;
+        let x_va = cuda.resolve_va(&x_c)?;
+        let out_va = cuda.resolve_va(&out)?;
+        conv_ops.unary(x_c.dtype(), x_va, out_va, code, param, out.numel(), cuda.compute_stream())?;
+        return Ok(out);
+    }
+
+    let vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let res: Vec<f32> = match op {
+        UnaryOp::Relu => vals.into_iter().map(|v| v.max(0.0)).collect(),
+        UnaryOp::GeluErf => vals
+            .into_iter()
+            .map(|v| {
+                let xf = f64::from(v);
+                (0.5 * xf * (1.0 + erf_f64_exact(xf * std::f64::consts::FRAC_1_SQRT_2))) as f32
+            })
+            .collect(),
+        UnaryOp::Sigmoid => vals
+            .into_iter()
+            .map(|v| sigmoid_f64_exact(f64::from(v)) as f32)
+            .collect(),
+        UnaryOp::TwoSigmoid => vals
+            .into_iter()
+            .map(|v| (2.0 * sigmoid_f64_exact(f64::from(v))) as f32)
+            .collect(),
+        UnaryOp::LeakyRelu(slope) => vals
+            .into_iter()
+            .map(|v| if v >= 0.0 { v } else { v * slope })
+            .collect(),
+    };
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+/// Elementwise multiplication `out = a * b` on CPU and CUDA (`DType::Bf16` and `DType::F32`).
+pub fn mul(ctx: &StepCtx, a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    a.validate_live()?;
+    b.validate_live()?;
+    if a.shape() != b.shape() {
+        return Err(Error::Config(format!(
+            "nn::mul shape mismatch: a={:?}, b={:?}",
+            a.shape(),
+            b.shape()
+        )));
+    }
+    if a.dtype() != b.dtype() {
+        return Err(Error::Config(format!(
+            "nn::mul dtype mismatch: a={}, b={}",
+            a.dtype(),
+            b.dtype()
+        )));
+    }
+    let a_c = contiguous(ctx, a)?;
+    let b_c = contiguous(ctx, b)?;
+    let out = ctx.alloc(a_c.dim_vec(), a_c.dtype())?.with_layout(a_c.layout());
+    if out.numel() == 0 {
+        return Ok(out);
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+            Error::Kernel("CUDA nn::mul requires strassen_conv_vae bundle".into())
+        })?;
+        let a_va = cuda.resolve_va(&a_c)?;
+        let b_va = cuda.resolve_va(&b_c)?;
+        let out_va = cuda.resolve_va(&out)?;
+        conv_ops.mul_elementwise(a_c.dtype(), a_va, b_va, out_va, out.numel(), cuda.compute_stream())?;
+        return Ok(out);
+    }
+
+    let av = ctx.engine().read_tensor_f32_cpu(&a_c)?;
+    let bv = ctx.engine().read_tensor_f32_cpu(&b_c)?;
+    let res: Vec<f32> = av.iter().zip(bv.iter()).map(|(&x, &y)| x * y).collect();
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+/// Eval-mode `BatchNorm2d` on NCHW `[B, C, H, W]` with FP32 `[C]` weight/bias/mean/var parameters.
+#[allow(clippy::too_many_arguments)]
+pub fn batch_norm_eval_nchw(
+    ctx: &StepCtx,
+    x: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    running_mean: &Tensor,
+    running_var: &Tensor,
+    eps: f32,
+    abs_var: bool,
+) -> Result<Tensor> {
+    x.validate_live()?;
+    weight.validate_live()?;
+    bias.validate_live()?;
+    running_mean.validate_live()?;
+    running_var.validate_live()?;
+    if x.ndim() != 4 {
+        return Err(Error::Config(format!(
+            "nn::batch_norm_eval_nchw expects 4D [B, C, H, W], got {:?}",
+            x.shape()
+        )));
+    }
+    let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
+    for (label, t) in [
+        ("weight", weight),
+        ("bias", bias),
+        ("running_mean", running_mean),
+        ("running_var", running_var),
+    ] {
+        if t.dtype() != DType::F32 || t.numel() != c {
+            return Err(Error::Config(format!(
+                "nn::batch_norm_eval_nchw {label} expects {c} F32 elements, got {:?} ({})",
+                t.shape(),
+                t.dtype()
+            )));
+        }
+    }
+    let hw = h
+        .checked_mul(w)
+        .ok_or_else(|| Error::Config("nn::batch_norm_eval_nchw h*w overflow".into()))?;
+    let x_c = contiguous(ctx, x)?;
+    let w_c = contiguous(ctx, weight)?;
+    let b_c = contiguous(ctx, bias)?;
+    let m_c = contiguous(ctx, running_mean)?;
+    let v_c = contiguous(ctx, running_var)?;
+    let out = ctx.alloc([b, c, h, w], x_c.dtype())?.with_layout(Layout::Nchw);
+    if out.numel() == 0 {
+        return Ok(out);
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+            Error::Kernel("CUDA nn::batch_norm_eval_nchw requires strassen_conv_vae bundle".into())
+        })?;
+        let x_va = cuda.resolve_va(&x_c)?;
+        let w_va = cuda.resolve_va(&w_c)?;
+        let b_va = cuda.resolve_va(&b_c)?;
+        let m_va = cuda.resolve_va(&m_c)?;
+        let v_va = cuda.resolve_va(&v_c)?;
+        let out_va = cuda.resolve_va(&out)?;
+        conv_ops.batch_norm_eval_nchw(
+            x_c.dtype(),
+            x_va,
+            w_va,
+            b_va,
+            m_va,
+            v_va,
+            out_va,
+            b,
+            c,
+            hw,
+            eps,
+            abs_var,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let gamma = ctx.engine().read_tensor_f32_cpu(&w_c)?;
+    let beta = ctx.engine().read_tensor_f32_cpu(&b_c)?;
+    let mean = ctx.engine().read_tensor_f32_cpu(&m_c)?;
+    let var = ctx.engine().read_tensor_f32_cpu(&v_c)?;
+    let mut scale = vec![0.0f64; c];
+    let mut shift = vec![0.0f64; c];
+    for ci in 0..c {
+        let rv = var[ci];
+        if !abs_var && (!rv.is_finite() || rv < 0.0) {
+            return Err(Error::Weights(format!(
+                "batch_norm_eval_nchw channel {ci} has invalid running_var {rv}"
+            )));
+        }
+        let safe_var = if abs_var { rv.abs() } else { rv };
+        let s = f64::from(gamma[ci]) / (f64::from(safe_var) + f64::from(eps)).sqrt();
+        scale[ci] = s;
+        shift[ci] = f64::from(beta[ci]) - f64::from(mean[ci]) * s;
+    }
+    let xv = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let mut res = vec![0.0f32; xv.len()];
+    for bi in 0..b {
+        for ci in 0..c {
+            let s = scale[ci];
+            let sh = shift[ci];
+            let start = (bi * c + ci) * hw;
+            for i in start..start + hw {
+                res[i] = (f64::from(xv[i]) * s + sh) as f32;
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+/// PyTorch-exact 2D bilinear spatial interpolation on NCHW `[B, C, H_in, W_in] -> [B, C, out_h, out_w]`.
+///
+/// Works natively on GPU (`DType::Bf16` and `DType::F32`) and CPU.
+pub fn interpolate_2d_bilinear(
+    ctx: &StepCtx,
+    x: &Tensor,
+    out_h: usize,
+    out_w: usize,
+    align_corners: bool,
+) -> Result<Tensor> {
+    x.validate_live()?;
+    if x.ndim() != 4 {
+        return Err(Error::Config(format!(
+            "nn::interpolate_2d_bilinear expects 4D [B, C, H, W], got {:?}",
+            x.shape()
+        )));
+    }
+    let [b, c, in_h, in_w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
+    if b == 0 || c == 0 || in_h == 0 || in_w == 0 || out_h == 0 || out_w == 0 {
+        return Err(Error::Config(format!(
+            "nn::interpolate_2d_bilinear requires positive sizes, got [{b},{c},{in_h},{in_w}] -> ({out_h},{out_w})"
+        )));
+    }
+    if in_h == out_h && in_w == out_w {
+        return Ok(contiguous(ctx, x)?.with_layout(Layout::Nchw));
+    }
+    let x_c = contiguous(ctx, x)?;
+    let out = ctx.alloc([b, c, out_h, out_w], x_c.dtype())?.with_layout(Layout::Nchw);
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+            Error::Kernel(
+                "CUDA nn::interpolate_2d_bilinear requires strassen_conv_vae bundle".into(),
+            )
+        })?;
+        let x_va = cuda.resolve_va(&x_c)?;
+        let out_va = cuda.resolve_va(&out)?;
+        conv_ops.bilinear_interpolate_nchw(
+            x_c.dtype(),
+            x_va,
+            out_va,
+            b,
+            c,
+            in_h,
+            in_w,
+            out_h,
+            out_w,
+            align_corners,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let xv = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let planes = b * c;
+    let in_hw = in_h * in_w;
+    let out_hw = out_h * out_w;
+    let mut y_coords = Vec::with_capacity(out_h);
+    for oy in 0..out_h {
+        let sy = if align_corners {
+            if out_h == 1 {
+                0.0
+            } else {
+                (oy as f64) * ((in_h - 1) as f64) / ((out_h - 1) as f64)
+            }
+        } else {
+            (((oy as f64) + 0.5) * (in_h as f64) / (out_h as f64) - 0.5)
+                .clamp(0.0, (in_h - 1) as f64)
+        };
+        let y0 = (sy.floor() as usize).min(in_h - 1);
+        let y1 = (y0 + 1).min(in_h - 1);
+        let wy = sy - (y0 as f64);
+        y_coords.push((y0, y1, wy));
+    }
+    let mut x_coords = Vec::with_capacity(out_w);
+    for ox in 0..out_w {
+        let sx = if align_corners {
+            if out_w == 1 {
+                0.0
+            } else {
+                (ox as f64) * ((in_w - 1) as f64) / ((out_w - 1) as f64)
+            }
+        } else {
+            (((ox as f64) + 0.5) * (in_w as f64) / (out_w as f64) - 0.5)
+                .clamp(0.0, (in_w - 1) as f64)
+        };
+        let x0 = (sx.floor() as usize).min(in_w - 1);
+        let x1 = (x0 + 1).min(in_w - 1);
+        let wx = sx - (x0 as f64);
+        x_coords.push((x0, x1, wx));
+    }
+    let mut res = vec![0.0f32; planes * out_hw];
+    for p in 0..planes {
+        let s_base = p * in_hw;
+        let o_base = p * out_hw;
+        for (oy, &(y0, y1, wy)) in y_coords.iter().enumerate() {
+            let r0 = s_base + y0 * in_w;
+            let r1 = s_base + y1 * in_w;
+            let dst_row = o_base + oy * out_w;
+            for (ox, &(x0, x1, wx)) in x_coords.iter().enumerate() {
+                let top = f64::from(xv[r0 + x0]) * (1.0 - wx) + f64::from(xv[r0 + x1]) * wx;
+                let bot = f64::from(xv[r1 + x0]) * (1.0 - wx) + f64::from(xv[r1 + x1]) * wx;
+                res[dst_row + ox] = (top * (1.0 - wy) + bot * wy) as f32;
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+/// Broadcast-multiply NCHW `[B, C, H, W]` feature map by `[B, 1, H, W]` spatial gate.
+pub fn mul_spatial_gate_nchw(ctx: &StepCtx, x: &Tensor, gate: &Tensor) -> Result<Tensor> {
+    x.validate_live()?;
+    gate.validate_live()?;
+    if x.ndim() != 4 || gate.ndim() != 4 {
+        return Err(Error::Config(format!(
+            "nn::mul_spatial_gate_nchw expects 4D tensors, got {:?} and {:?}",
+            x.shape(),
+            gate.shape()
+        )));
+    }
+    let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
+    let [gb, gc, gh, gw] = [gate.dim(0)?, gate.dim(1)?, gate.dim(2)?, gate.dim(3)?];
+    if gb != b || gc != 1 || gh != h || gw != w {
+        return Err(Error::Config(format!(
+            "nn::mul_spatial_gate_nchw shape mismatch: x=[{b},{c},{h},{w}] gate=[{gb},{gc},{gh},{gw}]"
+        )));
+    }
+    if x.dtype() != gate.dtype() {
+        return Err(Error::Config(format!(
+            "nn::mul_spatial_gate_nchw dtype mismatch: x={}, gate={}",
+            x.dtype(),
+            gate.dtype()
+        )));
+    }
+    let hw = h
+        .checked_mul(w)
+        .ok_or_else(|| Error::Config("nn::mul_spatial_gate_nchw h*w overflow".into()))?;
+    let x_c = contiguous(ctx, x)?;
+    let g_c = contiguous(ctx, gate)?;
+    let out = ctx.alloc([b, c, h, w], x_c.dtype())?.with_layout(Layout::Nchw);
+    if out.numel() == 0 {
+        return Ok(out);
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+            Error::Kernel(
+                "CUDA nn::mul_spatial_gate_nchw requires strassen_conv_vae bundle".into(),
+            )
+        })?;
+        let x_va = cuda.resolve_va(&x_c)?;
+        let g_va = cuda.resolve_va(&g_c)?;
+        let out_va = cuda.resolve_va(&out)?;
+        conv_ops.mul_spatial_gate_nchw(
+            x_c.dtype(),
+            x_va,
+            g_va,
+            out_va,
+            b,
+            c,
+            hw,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let xv = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let gv = ctx.engine().read_tensor_f32_cpu(&g_c)?;
+    let mut res = vec![0.0f32; xv.len()];
+    for bi in 0..b {
+        let g_plane = &gv[bi * hw..(bi + 1) * hw];
+        for ci in 0..c {
+            let base = (bi * c + ci) * hw;
+            for i in 0..hw {
+                res[base + i] = xv[base + i] * g_plane[i];
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+/// Global average pooling `AdaptiveAvgPool2d((1, 1))` on NCHW `[B, C, H, W]` -> `[B, C, 1, 1]`.
+pub fn adaptive_avg_pool2d_1x1(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+    x.validate_live()?;
+    if x.ndim() != 4 {
+        return Err(Error::Config(format!(
+            "nn::adaptive_avg_pool2d_1x1 expects 4D [B, C, H, W], got {:?}",
+            x.shape()
+        )));
+    }
+    let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
+    if b == 0 || c == 0 || h == 0 || w == 0 {
+        return Err(Error::Config(format!(
+            "nn::adaptive_avg_pool2d_1x1 requires positive dims, got [{b},{c},{h},{w}]"
+        )));
+    }
+    let hw = h
+        .checked_mul(w)
+        .ok_or_else(|| Error::Config("nn::adaptive_avg_pool2d_1x1 h*w overflow".into()))?;
+    let x_c = contiguous(ctx, x)?;
+    let out = ctx.alloc([b, c, 1, 1], x_c.dtype())?.with_layout(Layout::Nchw);
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+            Error::Kernel(
+                "CUDA nn::adaptive_avg_pool2d_1x1 requires strassen_conv_vae bundle".into(),
+            )
+        })?;
+        let x_va = cuda.resolve_va(&x_c)?;
+        let out_va = cuda.resolve_va(&out)?;
+        conv_ops.adaptive_avg_pool2d_1x1(
+            x_c.dtype(),
+            x_va,
+            out_va,
+            b,
+            c,
+            hw,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let xv = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let inv_hw = 1.0 / (hw as f64);
+    let mut res = vec![0.0f32; b * c];
+    for bi in 0..b {
+        for ci in 0..c {
+            let plane = &xv[(bi * c + ci) * hw..(bi * c + ci + 1) * hw];
+            let sum: f64 = plane.iter().map(|&v| f64::from(v)).sum();
+            res[bi * c + ci] = (sum * inv_hw) as f32;
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+/// Fused zero-pad to `(hp, wp)`, cyclic roll `(-shift_h, -shift_w)`, and window partition:
+/// `[B, H*W, C]` -> `[B * (hp/h_sp) * (wp/w_sp), h_sp * w_sp, C]`.
+#[allow(clippy::too_many_arguments)]
+pub fn window_partition_shift(
+    ctx: &StepCtx,
+    x: &Tensor,
+    h: usize,
+    w: usize,
+    hp: usize,
+    wp: usize,
+    h_sp: usize,
+    w_sp: usize,
+    shift_h: usize,
+    shift_w: usize,
+) -> Result<Tensor> {
+    x.validate_live()?;
+    if x.ndim() != 3 {
+        return Err(Error::Config(format!(
+            "nn::window_partition_shift expects 3D [B, H*W, C], got {:?}",
+            x.shape()
+        )));
+    }
+    let [b, l, c] = [x.dim(0)?, x.dim(1)?, x.dim(2)?];
+    if h == 0 || w == 0 || l != h * w || hp < h || wp < w || h_sp == 0 || w_sp == 0
+        || !hp.is_multiple_of(h_sp) || !wp.is_multiple_of(w_sp)
+    {
+        return Err(Error::Config(format!(
+            "nn::window_partition_shift invalid geometry: x=[{b},{l},{c}], hw=({h},{w}), padded=({hp},{wp}), win=({h_sp},{w_sp})"
+        )));
+    }
+    let n_wy = hp / h_sp;
+    let n_wx = wp / w_sp;
+    let n_w = n_wy * n_wx;
+    let win_n = h_sp * w_sp;
+    let x_c = contiguous(ctx, x)?;
+    let out = ctx.alloc([b * n_w, win_n, c], x_c.dtype())?;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+            Error::Kernel(
+                "CUDA nn::window_partition_shift requires strassen_conv_vae bundle".into(),
+            )
+        })?;
+        let x_va = cuda.resolve_va(&x_c)?;
+        let out_va = cuda.resolve_va(&out)?;
+        conv_ops.window_partition_shift(
+            x_c.dtype(),
+            x_va,
+            out_va,
+            b,
+            h,
+            w,
+            hp,
+            wp,
+            c,
+            h_sp,
+            w_sp,
+            shift_h,
+            shift_w,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let xv = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let mut res = vec![0.0f32; b * n_w * win_n * c];
+    for bi in 0..b {
+        for wy in 0..n_wy {
+            for wx in 0..n_wx {
+                let w_idx = wy * n_wx + wx;
+                let win_base = (bi * n_w + w_idx) * win_n * c;
+                for ly in 0..h_sp {
+                    let sy = (wy * h_sp + ly + shift_h) % hp;
+                    if sy >= h {
+                        continue;
+                    }
+                    for lx in 0..w_sp {
+                        let sx = (wx * w_sp + lx + shift_w) % wp;
+                        if sx >= w {
+                            continue;
+                        }
+                        let src_off = ((bi * h + sy) * w + sx) * c;
+                        let dst_off = win_base + (ly * w_sp + lx) * c;
+                        res[dst_off..dst_off + c].copy_from_slice(&xv[src_off..src_off + c]);
+                    }
+                }
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+/// Fused window unpartition, reverse cyclic roll `(+shift_h, +shift_w)`, and crop to `(h, w)`:
+/// `[B * (hp/h_sp) * (wp/w_sp), h_sp * w_sp, C]` -> `[B, H*W, C]`.
+#[allow(clippy::too_many_arguments)]
+pub fn window_unpartition_unshift(
+    ctx: &StepCtx,
+    x: &Tensor,
+    batch: usize,
+    h: usize,
+    w: usize,
+    hp: usize,
+    wp: usize,
+    h_sp: usize,
+    w_sp: usize,
+    shift_h: usize,
+    shift_w: usize,
+) -> Result<Tensor> {
+    x.validate_live()?;
+    if x.ndim() != 3 {
+        return Err(Error::Config(format!(
+            "nn::window_unpartition_unshift expects 3D [B*nW, win_n, C], got {:?}",
+            x.shape()
+        )));
+    }
+    let [b_nw, win_n, c] = [x.dim(0)?, x.dim(1)?, x.dim(2)?];
+    if batch == 0 || h == 0 || w == 0 || hp < h || wp < w || h_sp == 0 || w_sp == 0
+        || !hp.is_multiple_of(h_sp) || !wp.is_multiple_of(w_sp)
+    {
+        return Err(Error::Config(format!(
+            "nn::window_unpartition_unshift invalid geometry: x=[{b_nw},{win_n},{c}], batch={batch}, hw=({h},{w}), padded=({hp},{wp}), win=({h_sp},{w_sp})"
+        )));
+    }
+    let n_wy = hp / h_sp;
+    let n_wx = wp / w_sp;
+    let n_w = n_wy * n_wx;
+    if b_nw != batch * n_w || win_n != h_sp * w_sp {
+        return Err(Error::Config(format!(
+            "nn::window_unpartition_unshift shape mismatch: got [{b_nw},{win_n},{c}], expected [{},{},{c}]",
+            batch * n_w,
+            h_sp * w_sp
+        )));
+    }
+    let x_c = contiguous(ctx, x)?;
+    let out = ctx.alloc([batch, h * w, c], x_c.dtype())?;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+            Error::Kernel(
+                "CUDA nn::window_unpartition_unshift requires strassen_conv_vae bundle".into(),
+            )
+        })?;
+        let x_va = cuda.resolve_va(&x_c)?;
+        let out_va = cuda.resolve_va(&out)?;
+        conv_ops.window_unpartition_unshift(
+            x_c.dtype(),
+            x_va,
+            out_va,
+            batch,
+            h,
+            w,
+            hp,
+            wp,
+            c,
+            h_sp,
+            w_sp,
+            shift_h,
+            shift_w,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let xv = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let mut res = vec![0.0f32; batch * h * w * c];
+    let sh_mod = shift_h % hp;
+    let sw_mod = shift_w % wp;
+    for bi in 0..batch {
+        for oy in 0..h {
+            let gy = (oy + hp - sh_mod) % hp;
+            let wy = gy / h_sp;
+            let ly = gy % h_sp;
+            for ox in 0..w {
+                let gx = (ox + wp - sw_mod) % wp;
+                let wx = gx / w_sp;
+                let lx = gx % w_sp;
+                let w_idx = wy * n_wx + wx;
+                let tok = ly * w_sp + lx;
+                let src_off = ((bi * n_w + w_idx) * win_n + tok) * c;
+                let dst_off = ((bi * h + oy) * w + ox) * c;
+                res[dst_off..dst_off + c].copy_from_slice(&xv[src_off..src_off + c]);
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+#[inline]
+fn shift_region_1d_cpu(pos: usize, len: usize, sp: usize, sh: usize) -> usize {
+    if pos < len - sp {
+        0
+    } else if pos < len - sh {
+        1
+    } else {
+        2
+    }
+}
+
+/// Fused windowed multi-head self-attention on packed QKV `[b_win, h_sp*w_sp, 3*C]` -> `[b_win, h_sp*w_sp, C]`
+/// with on-the-fly relative position bias lookup (`rpb_table` `[(2*h_sp-1)*(2*w_sp-1), num_heads]` F32)
+/// and cyclic shift attention mask (`-100.0` across shifted window boundaries when `shift_h > 0 || shift_w > 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn window_attention(
+    ctx: &StepCtx,
+    qkv: &Tensor,
+    rpb_table: Option<&Tensor>,
+    num_heads: usize,
+    h_sp: usize,
+    w_sp: usize,
+    hp: usize,
+    wp: usize,
+    shift_h: usize,
+    shift_w: usize,
+    scale: f32,
+) -> Result<Tensor> {
+    qkv.validate_live()?;
+    if qkv.ndim() != 3 {
+        return Err(Error::Config(format!(
+            "nn::window_attention expects 3D [b_win, win_n, 3*C], got {:?}",
+            qkv.shape()
+        )));
+    }
+    let [b_win, win_n, c3] = [qkv.dim(0)?, qkv.dim(1)?, qkv.dim(2)?];
+    if b_win == 0 || h_sp == 0 || w_sp == 0 || win_n != h_sp * w_sp || num_heads == 0
+        || !c3.is_multiple_of(3)
+    {
+        return Err(Error::Config(format!(
+            "nn::window_attention invalid shape [{b_win},{win_n},{c3}] for win=({h_sp},{w_sp}), heads={num_heads}"
+        )));
+    }
+    let c = c3 / 3;
+    if c == 0 || !c.is_multiple_of(num_heads) {
+        return Err(Error::Config(format!(
+            "nn::window_attention channels {c} must be a positive multiple of num_heads {num_heads}"
+        )));
+    }
+    if hp == 0 || wp == 0 || !hp.is_multiple_of(h_sp) || !wp.is_multiple_of(w_sp) {
+        return Err(Error::Config(format!(
+            "nn::window_attention padded ({hp},{wp}) must be positive multiples of ({h_sp},{w_sp})"
+        )));
+    }
+    let head_dim = c / num_heads;
+    let rpb_rows = (2 * h_sp - 1) * (2 * w_sp - 1);
+    if let Some(rpb) = rpb_table {
+        rpb.validate_live()?;
+        if rpb.dtype() != DType::F32 || rpb.numel() != rpb_rows * num_heads {
+            return Err(Error::Config(format!(
+                "nn::window_attention rpb_table expects [{rpb_rows}, {num_heads}] F32, got {:?} ({})",
+                rpb.shape(),
+                rpb.dtype()
+            )));
+        }
+    }
+
+    let qkv_c = contiguous(ctx, qkv)?;
+    let rpb_c = match rpb_table {
+        Some(r) => Some(contiguous(ctx, r)?),
+        None => None,
+    };
+    let out = ctx.alloc([b_win, win_n, c], qkv_c.dtype())?;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+            Error::Kernel("CUDA nn::window_attention requires strassen_conv_vae bundle".into())
+        })?;
+        let qkv_va = cuda.resolve_va(&qkv_c)?;
+        let rpb_va = match &rpb_c {
+            Some(r) => Some(cuda.resolve_va(r)?),
+            None => None,
+        };
+        let out_va = cuda.resolve_va(&out)?;
+        conv_ops.window_attn(
+            qkv_c.dtype(),
+            qkv_va,
+            rpb_va,
+            out_va,
+            b_win,
+            num_heads,
+            head_dim,
+            h_sp,
+            w_sp,
+            hp,
+            wp,
+            shift_h,
+            shift_w,
+            scale,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let qkv_vals = ctx.engine().read_tensor_f32_cpu(&qkv_c)?;
+    let rpb_vals = match &rpb_c {
+        Some(r) => Some(ctx.engine().read_tensor_f32_cpu(r)?),
+        None => None,
+    };
+    let has_shift = shift_h > 0 || shift_w > 0;
+    let n_wy = hp / h_sp;
+    let n_wx = wp / w_sp;
+    let n_w = n_wy * n_wx;
+    let rpb_stride = 2 * w_sp - 1;
+    let eff_scale = if scale > 0.0 {
+        f64::from(scale)
+    } else {
+        1.0 / (head_dim as f64).sqrt()
+    };
+
+    let mut res = vec![0.0f32; b_win * win_n * c];
+    let mut scores = vec![0.0f64; win_n];
+    for bw in 0..b_win {
+        let w_idx = bw % n_w;
+        let wy = w_idx / n_wx;
+        let wx = w_idx % n_wx;
+        for head in 0..num_heads {
+            let h_off = head * head_dim;
+            for i in 0..win_n {
+                let ih = i / w_sp;
+                let iw = i % w_sp;
+                let label_i = if has_shift {
+                    shift_region_1d_cpu(wy * h_sp + ih, hp, h_sp, shift_h) * 3
+                        + shift_region_1d_cpu(wx * w_sp + iw, wp, w_sp, shift_w)
+                } else {
+                    0
+                };
+                let q_base = ((bw * win_n + i) * 3) * c + h_off;
+                let mut max_s = f64::NEG_INFINITY;
+                for (j, score_slot) in scores.iter_mut().enumerate().take(win_n) {
+                    let k_base = ((bw * win_n + j) * 3 + 1) * c + h_off;
+                    let mut dot = 0.0f64;
+                    for d in 0..head_dim {
+                        dot += f64::from(qkv_vals[q_base + d]) * f64::from(qkv_vals[k_base + d]);
+                    }
+                    let mut s = dot * eff_scale;
+                    if let Some(ref rv) = rpb_vals {
+                        let jh = j / w_sp;
+                        let jw = j % w_sp;
+                        let rh = ih + h_sp - 1 - jh;
+                        let rw = iw + w_sp - 1 - jw;
+                        s += f64::from(rv[(rh * rpb_stride + rw) * num_heads + head]);
+                    }
+                    if has_shift {
+                        let jh = j / w_sp;
+                        let jw = j % w_sp;
+                        let label_j = shift_region_1d_cpu(wy * h_sp + jh, hp, h_sp, shift_h) * 3
+                            + shift_region_1d_cpu(wx * w_sp + jw, wp, w_sp, shift_w);
+                        if label_i != label_j {
+                            s += -100.0;
+                        }
+                    }
+                    *score_slot = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut sum_exp = 0.0f64;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    sum_exp += *s;
+                }
+                let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+                let out_base = (bw * win_n + i) * c + h_off;
+                for d in 0..head_dim {
+                    let mut acc = 0.0f64;
+                    for (j, &prob) in scores.iter().enumerate() {
+                        let v_base = ((bw * win_n + j) * 3 + 2) * c + h_off;
+                        acc += (prob * inv_sum) * f64::from(qkv_vals[v_base + d]);
+                    }
+                    res[out_base + d] = acc as f32;
+                }
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+/// Strip-tiled modulated deformable 2D convolution (`DCNv2`, `groups == 1` on CUDA) on NCHW tensors.
+///
+/// On CUDA (`DType::Bf16` or `DType::F32` with `groups == 1`), executes `strassen_deform_im2col_*`
+/// plus `cuBLASLt` GEMM and fused bias/transpose scatter in cached strip-tiled scratch. Returns
+/// `Ok(None)` when `groups > 1` on CUDA so callers can handle grouped CPU fallback if needed.
+#[allow(clippy::too_many_arguments)]
+pub fn deform_conv2d_cuda_if_supported(
+    ctx: &StepCtx,
+    input: &Tensor,
+    offset: &Tensor,
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    mask: Option<&Tensor>,
+    stride: (usize, usize),
+    padding: (usize, usize),
+    dilation: (usize, usize),
+    groups: usize,
+) -> Result<Option<Tensor>> {
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (ctx, input, offset, weight, bias, mask, stride, padding, dilation, groups);
+        Ok(None)
+    }
+    #[cfg(feature = "cuda")]
+    {
+        if !ctx.engine().is_cuda() || groups != 1 {
+            return Ok(None);
+        }
+        input.validate_live()?;
+        offset.validate_live()?;
+        weight.validate_live()?;
+        if input.ndim() != 4 || offset.ndim() != 4 || weight.ndim() != 4 {
+            return Err(Error::Config(format!(
+                "nn::deform_conv2d expects 4D input/offset/weight, got {:?}, {:?}, {:?}",
+                input.shape(),
+                offset.shape(),
+                weight.shape()
+            )));
+        }
+        let dtype = input.dtype();
+        if dtype != DType::Bf16 && dtype != DType::F32 {
+            return Ok(None);
+        }
+        if offset.dtype() != dtype || weight.dtype() != dtype {
+            return Err(Error::Config(format!(
+                "nn::deform_conv2d dtype mismatch: input={dtype}, offset={}, weight={}",
+                offset.dtype(),
+                weight.dtype()
+            )));
+        }
+        let [b, c_in, h_in, w_in] = [input.dim(0)?, input.dim(1)?, input.dim(2)?, input.dim(3)?];
+        let [off_b, off_c, off_h, off_w] =
+            [offset.dim(0)?, offset.dim(1)?, offset.dim(2)?, offset.dim(3)?];
+        let [c_out, w_cin, kh, kw] =
+            [weight.dim(0)?, weight.dim(1)?, weight.dim(2)?, weight.dim(3)?];
+        if b == 0 || c_in == 0 || h_in == 0 || w_in == 0 || c_out == 0 || kh == 0 || kw == 0
+            || stride.0 == 0 || stride.1 == 0 || dilation.0 == 0 || dilation.1 == 0
+            || w_cin != c_in
+        {
+            return Err(Error::Config(format!(
+                "nn::deform_conv2d invalid dims: input=[{b},{c_in},{h_in},{w_in}], weight=[{c_out},{w_cin},{kh},{kw}]"
+            )));
+        }
+        let eff_kh = dilation.0 * (kh - 1) + 1;
+        let eff_kw = dilation.1 * (kw - 1) + 1;
+        let pad_h2 = h_in + 2 * padding.0;
+        let pad_w2 = w_in + 2 * padding.1;
+        if pad_h2 < eff_kh || pad_w2 < eff_kw {
+            return Err(Error::Config("nn::deform_conv2d kernel exceeds padded input".into()));
+        }
+        let h_out = (pad_h2 - eff_kh) / stride.0 + 1;
+        let w_out = (pad_w2 - eff_kw) / stride.1 + 1;
+        let two_k = 2 * kh * kw;
+        if off_b != b || off_h != h_out || off_w != w_out || off_c == 0 || !off_c.is_multiple_of(two_k)
+        {
+            return Err(Error::Config(format!(
+                "nn::deform_conv2d offset shape [{off_b},{off_c},{off_h},{off_w}] incompatible with out=({h_out},{w_out}), k=({kh},{kw})"
+            )));
+        }
+        let offset_groups = off_c / two_k;
+        if !c_in.is_multiple_of(offset_groups) {
+            return Err(Error::Config(format!(
+                "nn::deform_conv2d c_in ({c_in}) not divisible by offset_groups ({offset_groups})"
+            )));
+        }
+        if let Some(bs) = bias
+            && (bs.ndim() != 1 || bs.dim(0)? != c_out || bs.dtype() != dtype)
+        {
+            return Err(Error::Config(format!(
+                "nn::deform_conv2d bias mismatch: got {:?} ({}), expected [{c_out}] ({dtype})",
+                bs.shape(),
+                bs.dtype()
+            )));
+        }
+        if let Some(ms) = mask
+            && (ms.ndim() != 4
+                || ms.shape() != [b, offset_groups * kh * kw, h_out, w_out]
+                || ms.dtype() != dtype)
+        {
+            return Err(Error::Config(format!(
+                "nn::deform_conv2d mask mismatch: got {:?} ({}), expected [{b},{},{h_out},{w_out}] ({dtype})",
+                ms.shape(),
+                ms.dtype(),
+                offset_groups * kh * kw
+            )));
+        }
+
+        let cuda = ctx.engine().cuda_inner()?;
+        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+            Error::Kernel("CUDA nn::deform_conv2d requires strassen_conv_vae bundle".into())
+        })?;
+        let in_c = contiguous(ctx, input)?;
+        let off_c_t = contiguous(ctx, offset)?;
+        let w_c = contiguous(ctx, weight)?;
+        let b_c = match bias {
+            Some(bt) => Some(contiguous(ctx, bt)?),
+            None => None,
+        };
+        let m_c = match mask {
+            Some(mt) => Some(contiguous(ctx, mt)?),
+            None => None,
+        };
+        let out = ctx.alloc([b, c_out, h_out, w_out], dtype)?.with_layout(Layout::Nchw);
+
+        // Resolve all VAs strictly after allocations.
+        let in_va = cuda.resolve_va(&in_c)?;
+        let off_va = cuda.resolve_va(&off_c_t)?;
+        let w_va = cuda.resolve_va(&w_c)?;
+        let b_va = match &b_c {
+            Some(bt) => Some(cuda.resolve_va(bt)?),
+            None => None,
+        };
+        let m_va = match &m_c {
+            Some(mt) => Some(cuda.resolve_va(mt)?),
+            None => None,
+        };
+        let out_va = cuda.resolve_va(&out)?;
+
+        let (min_col, min_out) = match dtype {
+            DType::Bf16 => crate::cuda_ffi::conv2d_im2col_min_scratch_bytes(
+                b, c_in, c_out, kh, kw, w_out,
+            )?,
+            DType::F32 => crate::cuda_ffi::conv2d_f32_im2col_min_scratch_bytes(
+                b, c_in, c_out, kh, kw, w_out,
+            )?,
+            _ => unreachable!(),
+        };
+        cuda.with_conv2d_scratch(min_col, min_out, ctx.is_capturing(), |im2col, conv_out| {
+            conv_ops.deform_conv2d(
+                cuda.cublas(),
+                dtype,
+                in_va,
+                off_va,
+                w_va,
+                b_va,
+                m_va,
+                out_va,
+                b,
+                c_in,
+                h_in,
+                w_in,
+                c_out,
+                kh,
+                kw,
+                padding.0,
+                padding.1,
+                stride.0,
+                stride.1,
+                dilation.0,
+                dilation.1,
+                offset_groups,
+                h_out,
+                w_out,
+                im2col,
+                conv_out,
+                cuda.cublas_workspace(),
+                cuda.compute_stream(),
+            )
+        })?;
+        Ok(Some(out))
+    }
+}
+
+/// Strict-FP32 row-wise L2 normalization along the last dimension (`x / max(||x||_2, eps)`).
+pub fn l2_normalize_rows_f32(ctx: &StepCtx, x: &Tensor, eps: f32) -> Result<Tensor> {
+    x.validate_live()?;
+    if x.ndim() == 0 {
+        return Err(Error::Config(
+            "nn::l2_normalize_rows_f32 requires rank >= 1".into(),
+        ));
+    }
+    if x.dtype() != DType::F32 {
+        return Err(Error::Config(format!(
+            "nn::l2_normalize_rows_f32 requires F32 tensor, got {}",
+            x.dtype()
+        )));
+    }
+    let cols = x.dim(-1)?;
+    let x_c = contiguous(ctx, x)?;
+    let out = ctx.alloc(x_c.dim_vec(), DType::F32)?;
+    if out.numel() == 0 || cols == 0 {
+        return Ok(out);
+    }
+    let rows = out.numel() / cols;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+            Error::Kernel(
+                "CUDA nn::l2_normalize_rows_f32 requires strassen_conv_vae bundle".into(),
+            )
+        })?;
+        let x_va = cuda.resolve_va(&x_c)?;
+        let out_va = cuda.resolve_va(&out)?;
+        conv_ops.l2_normalize_rows_f32(x_va, out_va, rows, cols, eps, cuda.compute_stream())?;
+        return Ok(out);
+    }
+
+    let xv = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let mut res = vec![0.0f32; xv.len()];
+    let eps64 = f64::from(eps);
+    for r in 0..rows {
+        let src = &xv[r * cols..(r + 1) * cols];
+        let dst = &mut res[r * cols..(r + 1) * cols];
+        let norm = src
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
+            .sqrt()
+            .max(eps64);
+        let inv = 1.0 / norm;
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d = (f64::from(s) * inv) as f32;
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+/// In-place strict-FP32 per-head temperature scaling + row-wise softmax over
+/// `[batch, num_heads, rows_per_head, cols]` (`scales` optional `[num_heads]` F32).
+pub fn scale_softmax_rows_in_place_f32(
+    ctx: &StepCtx,
+    x: &mut Tensor,
+    scales: Option<&Tensor>,
+) -> Result<()> {
+    x.validate_live()?;
+    if x.ndim() != 4 || x.dtype() != DType::F32 || !x.is_contiguous() {
+        return Err(Error::Config(format!(
+            "nn::scale_softmax_rows_in_place_f32 expects contiguous 4D F32 tensor, got {:?} ({})",
+            x.shape(),
+            x.dtype()
+        )));
+    }
+    let [batch, num_heads, rows_per_head, cols] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
+    if let Some(s) = scales {
+        s.validate_live()?;
+        if s.dtype() != DType::F32 || s.numel() != num_heads {
+            return Err(Error::Config(format!(
+                "nn::scale_softmax_rows_in_place_f32 scales expects {num_heads} F32 elements, got {:?} ({})",
+                s.shape(),
+                s.dtype()
+            )));
+        }
+    }
+    if x.numel() == 0 {
+        return Ok(());
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+            Error::Kernel(
+                "CUDA nn::scale_softmax_rows_in_place_f32 requires strassen_conv_vae bundle".into(),
+            )
+        })?;
+        let s_c = match scales {
+            Some(s) => Some(contiguous(ctx, s)?),
+            None => None,
+        };
+        let x_va = cuda.resolve_va(x)?;
+        let s_va = match &s_c {
+            Some(s) => Some(cuda.resolve_va(s)?),
+            None => None,
+        };
+        conv_ops.scale_softmax_rows_f32(
+            x_va,
+            s_va,
+            batch,
+            num_heads,
+            rows_per_head,
+            cols,
+            cuda.compute_stream(),
+        )?;
+        return Ok(());
+    }
+
+    let mut vals = ctx.engine().read_tensor_f32_cpu(x)?;
+    let s_vals = match scales {
+        Some(s) => Some(ctx.engine().read_tensor_f32_cpu(&contiguous(ctx, s)?)?),
+        None => None,
+    };
+    let total_rows = batch * num_heads * rows_per_head;
+    for r in 0..total_rows {
+        let head = (r / rows_per_head) % num_heads;
+        let sc = s_vals.as_ref().map_or(1.0f64, |sv| f64::from(sv[head]));
+        let row = &mut vals[r * cols..(r + 1) * cols];
+        let mut max_v = f64::NEG_INFINITY;
+        let mut buf = vec![0.0f64; cols];
+        for (i, &v) in row.iter().enumerate() {
+            let scaled = f64::from(v) * sc;
+            buf[i] = scaled;
+            if scaled > max_v {
+                max_v = scaled;
+            }
+        }
+        let mut sum_e = 0.0f64;
+        for b in &mut buf {
+            *b = (*b - max_v).exp();
+            sum_e += *b;
+        }
+        let inv = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
+        for (dst, &b) in row.iter_mut().zip(buf.iter()) {
+            *dst = (b * inv) as f32;
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(x, &vals)
+}
+
+/// Batched strict-FP32 matrix multiply `out[..., m, n] = a[..., m, k] @ b[..., n, k]^T`.
+pub fn bmm_nt_f32(ctx: &StepCtx, a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    a.validate_live()?;
+    b.validate_live()?;
+    if a.dtype() != DType::F32 || b.dtype() != DType::F32 {
+        return Err(Error::Config(format!(
+            "nn::bmm_nt_f32 requires F32 tensors, got a={}, b={}",
+            a.dtype(),
+            b.dtype()
+        )));
+    }
+    if a.ndim() < 2 || a.ndim() != b.ndim() {
+        return Err(Error::Config(format!(
+            "nn::bmm_nt_f32 expects matching rank >= 2, got a={:?}, b={:?}",
+            a.shape(),
+            b.shape()
+        )));
+    }
+    let rank = a.ndim();
+    if a.shape()[..rank - 2] != b.shape()[..rank - 2] {
+        return Err(Error::Config(format!(
+            "nn::bmm_nt_f32 batch dims mismatch: a={:?}, b={:?}",
+            a.shape(),
+            b.shape()
+        )));
+    }
+    let m = a.dim(-2)?;
+    let k = a.dim(-1)?;
+    let n = b.dim(-2)?;
+    let bk = b.dim(-1)?;
+    if k != bk {
+        return Err(Error::Config(format!(
+            "nn::bmm_nt_f32 inner dim mismatch: a={:?}, b={:?}",
+            a.shape(),
+            b.shape()
+        )));
+    }
+    let mut out_dims = a.shape().to_vec();
+    out_dims[rank - 1] = n;
+    let batches: usize = a.shape()[..rank - 2].iter().product();
+    let a_c = contiguous(ctx, a)?;
+    let b_c = contiguous(ctx, b)?;
+    let out = ctx.alloc(out_dims, DType::F32)?;
+    if out.numel() == 0 {
+        return Ok(out);
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let a_base = cuda.resolve_va(&a_c)?;
+        let b_base = cuda.resolve_va(&b_c)?;
+        let out_base = cuda.resolve_va(&out)?;
+        let a_stride_bytes = (m * k * 4) as u64;
+        let b_stride_bytes = (n * k * 4) as u64;
+        let out_stride_bytes = (m * n * 4) as u64;
+        for bi in 0..batches {
+            let bi64 = bi as u64;
+            cuda.cublas().linear_f32(
+                a_base + bi64 * a_stride_bytes,
+                b_base + bi64 * b_stride_bytes,
+                out_base + bi64 * out_stride_bytes,
+                m,
+                n,
+                k,
+                cuda.cublas_workspace(),
+                cuda.compute_stream(),
+            )?;
+        }
+        return Ok(out);
+    }
+
+    let av = ctx.engine().read_tensor_f32_cpu(&a_c)?;
+    let bv = ctx.engine().read_tensor_f32_cpu(&b_c)?;
+    let mut res = vec![0.0f32; batches * m * n];
+    for bi in 0..batches {
+        let a_b = &av[bi * m * k..(bi + 1) * m * k];
+        let b_b = &bv[bi * n * k..(bi + 1) * n * k];
+        let o_b = &mut res[bi * m * n..(bi + 1) * m * n];
+        for r in 0..m {
+            let a_row = &a_b[r * k..(r + 1) * k];
+            for col in 0..n {
+                let b_row = &b_b[col * k..(col + 1) * k];
+                let mut acc = 0.0f64;
+                for i in 0..k {
+                    acc += f64::from(a_row[i]) * f64::from(b_row[i]);
+                }
+                o_b[r * n + col] = acc as f32;
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}
+
+/// Fused DAT2 AIM dual-gate merge (strict FP32):
+/// - `swapped == false` (DSTB): `attened_blc * sigmoid(c_map) + conv_nchw * sigmoid(s_map)`
+/// - `swapped == true`  (DCTB): `attened_blc * sigmoid(s_map) + conv_nchw * sigmoid(c_map)`
+pub fn aim_gate_fuse_f32(
+    ctx: &StepCtx,
+    attened_blc: &Tensor,
+    conv_nchw: &Tensor,
+    c_map: &Tensor,
+    s_map: &Tensor,
+    swapped: bool,
+) -> Result<Tensor> {
+    attened_blc.validate_live()?;
+    conv_nchw.validate_live()?;
+    c_map.validate_live()?;
+    s_map.validate_live()?;
+    if attened_blc.ndim() != 3 || conv_nchw.ndim() != 4 || c_map.ndim() != 4 || s_map.ndim() != 4 {
+        return Err(Error::Config(format!(
+            "nn::aim_gate_fuse_f32 rank mismatch: att={:?}, conv={:?}, c_map={:?}, s_map={:?}",
+            attened_blc.shape(),
+            conv_nchw.shape(),
+            c_map.shape(),
+            s_map.shape()
+        )));
+    }
+    let [b, l, c] = [attened_blc.dim(0)?, attened_blc.dim(1)?, attened_blc.dim(2)?];
+    let [cb, cc, ch, cw] = [
+        conv_nchw.dim(0)?,
+        conv_nchw.dim(1)?,
+        conv_nchw.dim(2)?,
+        conv_nchw.dim(3)?,
+    ];
+    if cb != b || cc != c || ch * cw != l
+        || c_map.shape() != [b, c, 1, 1]
+        || s_map.shape() != [b, 1, ch, cw]
+    {
+        return Err(Error::Config(format!(
+            "nn::aim_gate_fuse_f32 shape mismatch: att=[{b},{l},{c}], conv=[{cb},{cc},{ch},{cw}], c_map={:?}, s_map={:?}",
+            c_map.shape(),
+            s_map.shape()
+        )));
+    }
+    if attened_blc.dtype() != DType::F32
+        || conv_nchw.dtype() != DType::F32
+        || c_map.dtype() != DType::F32
+        || s_map.dtype() != DType::F32
+    {
+        return Err(Error::Config("nn::aim_gate_fuse_f32 requires F32 tensors".into()));
+    }
+
+    let att_c = contiguous(ctx, attened_blc)?;
+    let conv_c = contiguous(ctx, conv_nchw)?;
+    let cmap_c = contiguous(ctx, c_map)?;
+    let smap_c = contiguous(ctx, s_map)?;
+    let out = ctx.alloc([b, l, c], DType::F32)?;
+    if out.numel() == 0 {
+        return Ok(out);
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+            Error::Kernel("CUDA nn::aim_gate_fuse_f32 requires strassen_conv_vae bundle".into())
+        })?;
+        let att_va = cuda.resolve_va(&att_c)?;
+        let conv_va = cuda.resolve_va(&conv_c)?;
+        let cmap_va = cuda.resolve_va(&cmap_c)?;
+        let smap_va = cuda.resolve_va(&smap_c)?;
+        let out_va = cuda.resolve_va(&out)?;
+        conv_ops.aim_gate_fuse_f32(
+            att_va,
+            conv_va,
+            cmap_va,
+            smap_va,
+            out_va,
+            b,
+            c,
+            l,
+            swapped,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let av = ctx.engine().read_tensor_f32_cpu(&att_c)?;
+    let cv = ctx.engine().read_tensor_f32_cpu(&conv_c)?;
+    let cmv = ctx.engine().read_tensor_f32_cpu(&cmap_c)?;
+    let smv = ctx.engine().read_tensor_f32_cpu(&smap_c)?;
+    let mut res = vec![0.0f32; b * l * c];
+    for bi in 0..b {
+        for pos in 0..l {
+            let s_gate = sigmoid_f64_exact(f64::from(smv[bi * l + pos])) as f32;
+            let row_off = (bi * l + pos) * c;
+            for ci in 0..c {
+                let c_gate = sigmoid_f64_exact(f64::from(cmv[bi * c + ci])) as f32;
+                let a_val = av[row_off + ci];
+                let c_val = cv[(bi * c + ci) * l + pos];
+                res[row_off + ci] = if !swapped {
+                    a_val * c_gate + c_val * s_gate
+                } else {
+                    a_val * s_gate + c_val * c_gate
+                };
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &res)?;
+    Ok(out)
+}

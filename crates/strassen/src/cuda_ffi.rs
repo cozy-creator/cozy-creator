@@ -1912,6 +1912,61 @@ impl CublasLt {
         )
     }
 
+    /// Strict IEEE-754 FP32 row-major linear projection `Y[M, N] = X[M, K] @ W[N, K]^T`
+    /// (`CUDA_R_32F`, `CUBLAS_COMPUTE_32F`, never TF32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_f32(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        self.linear_f32_strided(x, k, w, k, y, n, m, n, k, workspace, stream)
+    }
+
+    /// Strided strict-FP32 row-major linear projection `Y[M, N] = X[M, K] @ W[N, K]^T`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_f32_strided(
+        &self,
+        x: CuDevicePtr,
+        x_stride: usize,
+        w: CuDevicePtr,
+        w_stride: usize,
+        y: CuDevicePtr,
+        y_stride: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        self.linear_row_major(
+            CublasDataType::F32,
+            CublasDataType::F32,
+            CublasDataType::F32,
+            CublasComputeType::F32,
+            CublasDataType::F32,
+            x,
+            x_stride,
+            w,
+            w_stride,
+            y,
+            y_stride,
+            m,
+            n,
+            k,
+            None,
+            None,
+            workspace,
+            stream,
+        )
+    }
+
     /// Row-major tensorwise FP8 (`E4M3`) linear projection `Y_bf16[M, N] = (X_fp8 @ W_fp8^T) * sx * sw`.
     #[allow(clippy::too_many_arguments)]
     pub fn linear_fp8_e4m3(
@@ -7403,6 +7458,1086 @@ impl StrassenConvVaeOps {
             )
         })
     }
+
+    // ------------------------------------------------------------------------
+    // Optional vision & strict-FP32 ops (BiRefNet BF16 + DAT2 FP32)
+    // ------------------------------------------------------------------------
+
+    fn missing_sym(name: &str) -> Error {
+        Error::Kernel(format!(
+            "sidecar missing {name}; rebuild with crates/strassen/scripts/build_sidecar.sh"
+        ))
+    }
+
+    pub fn has_deform_im2col_bf16(&self) -> bool {
+        self.cv().deform_im2col_bf16.is_some()
+    }
+
+    pub fn has_window_attn_bf16(&self) -> bool {
+        self.cv().window_attn_bf16.is_some()
+            && self.cv().window_partition_shift_bf16.is_some()
+            && self.cv().window_unpartition_unshift_bf16.is_some()
+    }
+
+    pub fn has_unary_bf16(&self) -> bool {
+        self.cv().unary_bf16.is_some()
+    }
+
+    pub fn has_batch_norm_eval_bf16(&self) -> bool {
+        self.cv().batch_norm_eval_nchw_bf16.is_some()
+    }
+
+    pub fn has_bilinear_interpolate_bf16(&self) -> bool {
+        self.cv().bilinear_interpolate_nchw_bf16.is_some()
+    }
+
+    pub fn has_mul_spatial_gate_bf16(&self) -> bool {
+        self.cv().mul_spatial_gate_nchw_bf16.is_some()
+    }
+
+    pub fn has_adaptive_avg_pool2d_1x1_bf16(&self) -> bool {
+        self.cv().adaptive_avg_pool2d_1x1_bf16.is_some()
+    }
+
+    pub fn add_bias_f32(
+        &self,
+        x: CuDevicePtr,
+        bias: CuDevicePtr,
+        rows: usize,
+        cols: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let f = self.cv().add_bias_f32.ok_or_else(|| Self::missing_sym("strassen_add_bias_f32"))?;
+        // SAFETY: Caller supplies valid F32 device buffers for `x[rows, cols]` and `bias[cols]`.
+        check_cu("strassen_add_bias_f32", unsafe {
+            f(x as *mut c_void, bias as *const c_void, rows as i64, cols as c_int, stream.raw())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layer_norm_affine_f32(
+        &self,
+        x: CuDevicePtr,
+        weight: Option<CuDevicePtr>,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let f = self
+            .cv()
+            .layer_norm_affine_f32
+            .ok_or_else(|| Self::missing_sym("strassen_layer_norm_affine_f32"))?;
+        let w_ptr = weight.map_or(std::ptr::null(), |p| p as *const c_void);
+        let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid F32 buffers for `[rows, dim]` and optional `[dim]` affine params.
+        check_cu("strassen_layer_norm_affine_f32", unsafe {
+            f(
+                x as *const c_void,
+                w_ptr,
+                b_ptr,
+                out as *mut c_void,
+                rows as i64,
+                dim as c_int,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Strict-FP32 2D convolution on NCHW tensors (`groups == 1`) via strip-tiled im2col +
+    /// `cuBLASLt` `CUBLAS_COMPUTE_32F` (exact IEEE FP32, never TF32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_f32(
+        &self,
+        cublas: &CublasLt,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        batch: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        k_h: usize,
+        k_w: usize,
+        pad_h: usize,
+        pad_w: usize,
+        stride_h: usize,
+        stride_w: usize,
+        dil_h: usize,
+        dil_w: usize,
+        im2col_buf: &DeviceBuf,
+        conv_out_buf: &DeviceBuf,
+        cublas_ws: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let im2col_fn = self
+            .cv()
+            .im2col_nchw_strip_f32
+            .ok_or_else(|| Self::missing_sym("strassen_im2col_nchw_strip_f32"))?;
+        let scatter_fn = self
+            .cv()
+            .bias_nhwc_to_nchw_strip_f32
+            .ok_or_else(|| Self::missing_sym("strassen_bias_nhwc_to_nchw_strip_f32"))?;
+        let eff_kh = dil_h * (k_h - 1) + 1;
+        let eff_kw = dil_w * (k_w - 1) + 1;
+        let h_out = (h_in + 2 * pad_h - eff_kh) / stride_h + 1;
+        let w_out = (w_in + 2 * pad_w - eff_kw) / stride_w + 1;
+        let k_dim = c_in
+            .checked_mul(k_h)
+            .and_then(|v| v.checked_mul(k_w))
+            .ok_or_else(|| Error::Kernel("conv2d_f32 k_dim overflow".into()))?;
+        let (min_col, min_out) =
+            conv2d_f32_im2col_min_scratch_bytes(batch, c_in, c_out, k_h, k_w, w_out)?;
+        let strip_cap = (im2col_buf.bytes() / min_col.max(1))
+            .min(conv_out_buf.bytes() / min_out.max(1))
+            .min(h_out.max(1));
+        if strip_cap == 0 {
+            return Err(Error::Kernel(format!(
+                "conv2d_f32 scratch too small: need col>={min_col} B (have {}), out>={min_out} B (have {})",
+                im2col_buf.bytes(),
+                conv_out_buf.bytes()
+            )));
+        }
+        let col_ptr = im2col_buf.ptr();
+        let out_nhwc_ptr = conv_out_buf.ptr();
+        let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+
+        let mut h_start = 0usize;
+        while h_start < h_out {
+            let strip_h = (h_out - h_start).min(strip_cap);
+            let m_rows = batch * strip_h * w_out;
+            // SAFETY: Strip bounds verified against `im2col_buf.bytes()`.
+            check_cu("strassen_im2col_nchw_strip_f32", unsafe {
+                im2col_fn(
+                    x as *const c_void,
+                    col_ptr as *mut c_void,
+                    batch as c_int,
+                    c_in as c_int,
+                    h_in as c_int,
+                    w_in as c_int,
+                    k_h as c_int,
+                    k_w as c_int,
+                    pad_h as c_int,
+                    pad_w as c_int,
+                    stride_h as c_int,
+                    stride_w as c_int,
+                    dil_h as c_int,
+                    dil_w as c_int,
+                    h_start as c_int,
+                    strip_h as c_int,
+                    stream.raw(),
+                )
+            })?;
+            cublas.linear_f32(
+                col_ptr,
+                weight,
+                out_nhwc_ptr,
+                m_rows,
+                c_out,
+                k_dim,
+                cublas_ws,
+                stream,
+            )?;
+            // SAFETY: Strip bounds verified against `conv_out_buf.bytes()` and `out`.
+            check_cu("strassen_bias_nhwc_to_nchw_strip_f32", unsafe {
+                scatter_fn(
+                    out_nhwc_ptr as *const c_void,
+                    b_ptr,
+                    out as *mut c_void,
+                    batch as c_int,
+                    c_out as c_int,
+                    h_out as c_int,
+                    w_out as c_int,
+                    h_start as c_int,
+                    strip_h as c_int,
+                    stream.raw(),
+                )
+            })?;
+            h_start += strip_h;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn depthwise_conv2d(
+        &self,
+        dtype: crate::tensor::DType,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        batch: usize,
+        channels: usize,
+        h_in: usize,
+        w_in: usize,
+        k_h: usize,
+        k_w: usize,
+        pad_h: usize,
+        pad_w: usize,
+        stride_h: usize,
+        stride_w: usize,
+        dil_h: usize,
+        dil_w: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let (name, f) = match dtype {
+            crate::tensor::DType::Bf16 => (
+                "strassen_depthwise_conv2d_bf16",
+                self.cv()
+                    .depthwise_conv2d_bf16
+                    .ok_or_else(|| Self::missing_sym("strassen_depthwise_conv2d_bf16"))?,
+            ),
+            crate::tensor::DType::F32 => (
+                "strassen_depthwise_conv2d_f32",
+                self.cv()
+                    .depthwise_conv2d_f32
+                    .ok_or_else(|| Self::missing_sym("strassen_depthwise_conv2d_f32"))?,
+            ),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA depthwise Conv2d requires BF16 or F32 (got {other})"
+                )));
+            }
+        };
+        let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid device buffers matching `dtype` and NCHW depthwise shapes.
+        check_cu(name, unsafe {
+            f(
+                x as *const c_void,
+                weight as *const c_void,
+                b_ptr,
+                out as *mut c_void,
+                batch as c_int,
+                channels as c_int,
+                h_in as c_int,
+                w_in as c_int,
+                k_h as c_int,
+                k_w as c_int,
+                pad_h as c_int,
+                pad_w as c_int,
+                stride_h as c_int,
+                stride_w as c_int,
+                dil_h as c_int,
+                dil_w as c_int,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Strip-tiled modulated deformable 2D convolution (`groups == 1`) on CUDA (`DType::Bf16` or `DType::F32`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn deform_conv2d(
+        &self,
+        cublas: &CublasLt,
+        dtype: crate::tensor::DType,
+        input: CuDevicePtr,
+        offset: CuDevicePtr,
+        weight: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        mask: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        batch: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        k_h: usize,
+        k_w: usize,
+        pad_h: usize,
+        pad_w: usize,
+        stride_h: usize,
+        stride_w: usize,
+        dil_h: usize,
+        dil_w: usize,
+        offset_groups: usize,
+        h_out: usize,
+        w_out: usize,
+        im2col_buf: &DeviceBuf,
+        conv_out_buf: &DeviceBuf,
+        cublas_ws: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let mask_ptr = mask.map_or(std::ptr::null(), |p| p as *const c_void);
+        let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        match dtype {
+            crate::tensor::DType::Bf16 => {
+                let deform_fn = self
+                    .cv()
+                    .deform_im2col_bf16
+                    .ok_or_else(|| Self::missing_sym("strassen_deform_im2col_bf16"))?;
+                let plan = plan_conv2d_im2col_fallback(
+                    batch,
+                    c_in,
+                    c_out,
+                    k_h,
+                    k_w,
+                    h_out,
+                    w_out,
+                    im2col_buf.bytes(),
+                    conv_out_buf.bytes(),
+                )?;
+                let driver = im2col_buf.driver();
+                let needs_weight_pad = plan.k_pad != plan.k_dim || plan.n_pad != c_out;
+                let w_in_ptr = if needs_weight_pad {
+                    let w_pad_ptr = im2col_buf.ptr();
+                    driver.memset_d8_on_stream(w_pad_ptr, 0, plan.w_pad_bytes, stream)?;
+                    driver.memcpy_2d_dtod_on_stream(
+                        w_pad_ptr,
+                        plan.k_pad * 2,
+                        0,
+                        weight,
+                        plan.k_dim * 2,
+                        0,
+                        plan.k_dim * 2,
+                        c_out,
+                        stream,
+                    )?;
+                    w_pad_ptr
+                } else {
+                    weight
+                };
+                let raw_col_ptr = im2col_buf.ptr() + plan.raw_col_offset as u64;
+                let pad_col_ptr = im2col_buf.ptr() + plan.pad_col_offset as u64;
+                let matmul_out_ptr = conv_out_buf.ptr();
+                let packed_out_ptr = conv_out_buf.ptr() + plan.packed_out_offset as u64;
+
+                let mut h_start = 0usize;
+                while h_start < h_out {
+                    let strip_h = (h_out - h_start).min(plan.strip_cap);
+                    let m_rows = batch * strip_h * w_out;
+                    // SAFETY: Strip bounds verified against `im2col_buf.bytes()` in `plan_conv2d_im2col_fallback`.
+                    check_cu("strassen_deform_im2col_bf16", unsafe {
+                        deform_fn(
+                            input as *const c_void,
+                            offset as *const c_void,
+                            mask_ptr,
+                            raw_col_ptr as *mut c_void,
+                            batch as c_int,
+                            c_in as c_int,
+                            h_in as c_int,
+                            w_in as c_int,
+                            k_h as c_int,
+                            k_w as c_int,
+                            pad_h as c_int,
+                            pad_w as c_int,
+                            stride_h as c_int,
+                            stride_w as c_int,
+                            dil_h as c_int,
+                            dil_w as c_int,
+                            offset_groups as c_int,
+                            h_out as c_int,
+                            w_out as c_int,
+                            h_start as c_int,
+                            strip_h as c_int,
+                            stream.raw(),
+                        )
+                    })?;
+                    let col_in_ptr = if plan.k_pad != plan.k_dim {
+                        driver.memset_d8_on_stream(pad_col_ptr, 0, m_rows * plan.k_pad * 2, stream)?;
+                        driver.memcpy_2d_dtod_on_stream(
+                            pad_col_ptr,
+                            plan.k_pad * 2,
+                            0,
+                            raw_col_ptr,
+                            plan.k_dim * 2,
+                            0,
+                            plan.k_dim * 2,
+                            m_rows,
+                            stream,
+                        )?;
+                        pad_col_ptr
+                    } else {
+                        raw_col_ptr
+                    };
+                    cublas.linear_bf16(
+                        col_in_ptr,
+                        w_in_ptr,
+                        matmul_out_ptr,
+                        m_rows,
+                        plan.n_pad,
+                        plan.k_pad,
+                        cublas_ws,
+                        stream,
+                    )?;
+                    let bias_src_ptr = if plan.n_pad != c_out {
+                        driver.memcpy_2d_dtod_on_stream(
+                            packed_out_ptr,
+                            c_out * 2,
+                            0,
+                            matmul_out_ptr,
+                            plan.n_pad * 2,
+                            0,
+                            c_out * 2,
+                            m_rows,
+                            stream,
+                        )?;
+                        packed_out_ptr
+                    } else {
+                        matmul_out_ptr
+                    };
+                    // SAFETY: Strip bounds verified against `conv_out_buf.bytes()` and `out`.
+                    check_cu("strassen_bias_nhwc_to_nchw_strip_bf16", unsafe {
+                        (self.cv().bias_nhwc_to_nchw_strip_bf16)(
+                            bias_src_ptr as *const c_void,
+                            b_ptr,
+                            out as *mut c_void,
+                            batch as c_int,
+                            c_out as c_int,
+                            h_out as c_int,
+                            w_out as c_int,
+                            h_start as c_int,
+                            strip_h as c_int,
+                            stream.raw(),
+                        )
+                    })?;
+                    h_start += strip_h;
+                }
+                Ok(())
+            }
+            crate::tensor::DType::F32 => {
+                let deform_fn = self
+                    .cv()
+                    .deform_im2col_f32
+                    .ok_or_else(|| Self::missing_sym("strassen_deform_im2col_f32"))?;
+                let scatter_fn = self
+                    .cv()
+                    .bias_nhwc_to_nchw_strip_f32
+                    .ok_or_else(|| Self::missing_sym("strassen_bias_nhwc_to_nchw_strip_f32"))?;
+                let k_dim = c_in
+                    .checked_mul(k_h)
+                    .and_then(|v| v.checked_mul(k_w))
+                    .ok_or_else(|| Error::Kernel("deform_conv2d_f32 k_dim overflow".into()))?;
+                let (min_col, min_out) =
+                    conv2d_f32_im2col_min_scratch_bytes(batch, c_in, c_out, k_h, k_w, w_out)?;
+                let strip_cap = (im2col_buf.bytes() / min_col.max(1))
+                    .min(conv_out_buf.bytes() / min_out.max(1))
+                    .min(h_out.max(1));
+                if strip_cap == 0 {
+                    return Err(Error::Kernel(format!(
+                        "deform_conv2d_f32 scratch too small: need col>={min_col} B, out>={min_out} B"
+                    )));
+                }
+                let col_ptr = im2col_buf.ptr();
+                let out_nhwc_ptr = conv_out_buf.ptr();
+                let mut h_start = 0usize;
+                while h_start < h_out {
+                    let strip_h = (h_out - h_start).min(strip_cap);
+                    let m_rows = batch * strip_h * w_out;
+                    // SAFETY: Strip bounds verified against `im2col_buf.bytes()`.
+                    check_cu("strassen_deform_im2col_f32", unsafe {
+                        deform_fn(
+                            input as *const c_void,
+                            offset as *const c_void,
+                            mask_ptr,
+                            col_ptr as *mut c_void,
+                            batch as c_int,
+                            c_in as c_int,
+                            h_in as c_int,
+                            w_in as c_int,
+                            k_h as c_int,
+                            k_w as c_int,
+                            pad_h as c_int,
+                            pad_w as c_int,
+                            stride_h as c_int,
+                            stride_w as c_int,
+                            dil_h as c_int,
+                            dil_w as c_int,
+                            offset_groups as c_int,
+                            h_out as c_int,
+                            w_out as c_int,
+                            h_start as c_int,
+                            strip_h as c_int,
+                            stream.raw(),
+                        )
+                    })?;
+                    cublas.linear_f32(
+                        col_ptr,
+                        weight,
+                        out_nhwc_ptr,
+                        m_rows,
+                        c_out,
+                        k_dim,
+                        cublas_ws,
+                        stream,
+                    )?;
+                    // SAFETY: Strip bounds verified against `conv_out_buf.bytes()` and `out`.
+                    check_cu("strassen_bias_nhwc_to_nchw_strip_f32", unsafe {
+                        scatter_fn(
+                            out_nhwc_ptr as *const c_void,
+                            b_ptr,
+                            out as *mut c_void,
+                            batch as c_int,
+                            c_out as c_int,
+                            h_out as c_int,
+                            w_out as c_int,
+                            h_start as c_int,
+                            strip_h as c_int,
+                            stream.raw(),
+                        )
+                    })?;
+                    h_start += strip_h;
+                }
+                Ok(())
+            }
+            other => Err(Error::Unsupported(format!(
+                "CUDA deform_conv2d requires BF16 or F32 (got {other})"
+            ))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn window_attn(
+        &self,
+        dtype: crate::tensor::DType,
+        qkv: CuDevicePtr,
+        rpb_table: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        b_win: usize,
+        num_heads: usize,
+        head_dim: usize,
+        h_sp: usize,
+        w_sp: usize,
+        hp: usize,
+        wp: usize,
+        shift_h: usize,
+        shift_w: usize,
+        scale: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let (name, f) = match dtype {
+            crate::tensor::DType::Bf16 => (
+                "strassen_window_attn_bf16",
+                self.cv()
+                    .window_attn_bf16
+                    .ok_or_else(|| Self::missing_sym("strassen_window_attn_bf16"))?,
+            ),
+            crate::tensor::DType::F32 => (
+                "strassen_window_attn_f32",
+                self.cv()
+                    .window_attn_f32
+                    .ok_or_else(|| Self::missing_sym("strassen_window_attn_f32"))?,
+            ),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA window_attn requires BF16 or F32 (got {other})"
+                )));
+            }
+        };
+        let rpb_ptr = rpb_table.map_or(std::ptr::null(), |p| p as *const f32);
+        // SAFETY: Caller supplies valid QKV/out buffers matching `dtype` and optional F32 RPB table.
+        check_cu(name, unsafe {
+            f(
+                qkv as *const c_void,
+                rpb_ptr,
+                out as *mut c_void,
+                b_win as c_int,
+                num_heads as c_int,
+                head_dim as c_int,
+                h_sp as c_int,
+                w_sp as c_int,
+                hp as c_int,
+                wp as c_int,
+                shift_h as c_int,
+                shift_w as c_int,
+                scale,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn window_partition_shift(
+        &self,
+        dtype: crate::tensor::DType,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        batch: usize,
+        h: usize,
+        w: usize,
+        hp: usize,
+        wp: usize,
+        c: usize,
+        h_sp: usize,
+        w_sp: usize,
+        shift_h: usize,
+        shift_w: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let (name, f) = match dtype {
+            crate::tensor::DType::Bf16 => (
+                "strassen_window_partition_shift_bf16",
+                self.cv()
+                    .window_partition_shift_bf16
+                    .ok_or_else(|| Self::missing_sym("strassen_window_partition_shift_bf16"))?,
+            ),
+            crate::tensor::DType::F32 => (
+                "strassen_window_partition_shift_f32",
+                self.cv()
+                    .window_partition_shift_f32
+                    .ok_or_else(|| Self::missing_sym("strassen_window_partition_shift_f32"))?,
+            ),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA window_partition_shift requires BF16 or F32 (got {other})"
+                )));
+            }
+        };
+        // SAFETY: Caller supplies valid non-aliasing device buffers matching `dtype` and window dims.
+        check_cu(name, unsafe {
+            f(
+                src as *const c_void,
+                dst as *mut c_void,
+                batch as c_int,
+                h as c_int,
+                w as c_int,
+                hp as c_int,
+                wp as c_int,
+                c as c_int,
+                h_sp as c_int,
+                w_sp as c_int,
+                shift_h as c_int,
+                shift_w as c_int,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn window_unpartition_unshift(
+        &self,
+        dtype: crate::tensor::DType,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        batch: usize,
+        h: usize,
+        w: usize,
+        hp: usize,
+        wp: usize,
+        c: usize,
+        h_sp: usize,
+        w_sp: usize,
+        shift_h: usize,
+        shift_w: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let (name, f) = match dtype {
+            crate::tensor::DType::Bf16 => (
+                "strassen_window_unpartition_unshift_bf16",
+                self.cv()
+                    .window_unpartition_unshift_bf16
+                    .ok_or_else(|| Self::missing_sym("strassen_window_unpartition_unshift_bf16"))?,
+            ),
+            crate::tensor::DType::F32 => (
+                "strassen_window_unpartition_unshift_f32",
+                self.cv()
+                    .window_unpartition_unshift_f32
+                    .ok_or_else(|| Self::missing_sym("strassen_window_unpartition_unshift_f32"))?,
+            ),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA window_unpartition_unshift requires BF16 or F32 (got {other})"
+                )));
+            }
+        };
+        // SAFETY: Caller supplies valid non-aliasing device buffers matching `dtype` and window dims.
+        check_cu(name, unsafe {
+            f(
+                src as *const c_void,
+                dst as *mut c_void,
+                batch as c_int,
+                h as c_int,
+                w as c_int,
+                hp as c_int,
+                wp as c_int,
+                c as c_int,
+                h_sp as c_int,
+                w_sp as c_int,
+                shift_h as c_int,
+                shift_w as c_int,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn unary(
+        &self,
+        dtype: crate::tensor::DType,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        op: i32,
+        param: f32,
+        count: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let (name, f) = match dtype {
+            crate::tensor::DType::Bf16 => (
+                "strassen_unary_bf16",
+                self.cv()
+                    .unary_bf16
+                    .ok_or_else(|| Self::missing_sym("strassen_unary_bf16"))?,
+            ),
+            crate::tensor::DType::F32 => (
+                "strassen_unary_f32",
+                self.cv()
+                    .unary_f32
+                    .ok_or_else(|| Self::missing_sym("strassen_unary_f32"))?,
+            ),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA unary requires BF16 or F32 (got {other})"
+                )));
+            }
+        };
+        // SAFETY: Caller supplies valid buffers of `count` elements matching `dtype`.
+        check_cu(name, unsafe {
+            f(src as *const c_void, dst as *mut c_void, op as c_int, param, count as i64, stream.raw())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_norm_eval_nchw(
+        &self,
+        dtype: crate::tensor::DType,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        bias: CuDevicePtr,
+        running_mean: CuDevicePtr,
+        running_var: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: usize,
+        channels: usize,
+        hw: usize,
+        eps: f32,
+        abs_var: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let (name, f) = match dtype {
+            crate::tensor::DType::Bf16 => (
+                "strassen_batch_norm_eval_nchw_bf16",
+                self.cv()
+                    .batch_norm_eval_nchw_bf16
+                    .ok_or_else(|| Self::missing_sym("strassen_batch_norm_eval_nchw_bf16"))?,
+            ),
+            crate::tensor::DType::F32 => (
+                "strassen_batch_norm_eval_nchw_f32",
+                self.cv()
+                    .batch_norm_eval_nchw_f32
+                    .ok_or_else(|| Self::missing_sym("strassen_batch_norm_eval_nchw_f32"))?,
+            ),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA batch_norm_eval_nchw requires BF16 or F32 (got {other})"
+                )));
+            }
+        };
+        // SAFETY: Caller supplies valid NCHW activation buffers and F32 BN param buffers of length `channels`.
+        check_cu(name, unsafe {
+            f(
+                x as *const c_void,
+                weight as *const f32,
+                bias as *const f32,
+                running_mean as *const f32,
+                running_var as *const f32,
+                out as *mut c_void,
+                batch as c_int,
+                channels as c_int,
+                hw as i64,
+                eps,
+                c_int::from(abs_var),
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bilinear_interpolate_nchw(
+        &self,
+        dtype: crate::tensor::DType,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        batch: usize,
+        channels: usize,
+        in_h: usize,
+        in_w: usize,
+        out_h: usize,
+        out_w: usize,
+        align_corners: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let (name, f) = match dtype {
+            crate::tensor::DType::Bf16 => (
+                "strassen_bilinear_interpolate_nchw_bf16",
+                self.cv()
+                    .bilinear_interpolate_nchw_bf16
+                    .ok_or_else(|| Self::missing_sym("strassen_bilinear_interpolate_nchw_bf16"))?,
+            ),
+            crate::tensor::DType::F32 => (
+                "strassen_bilinear_interpolate_nchw_f32",
+                self.cv()
+                    .bilinear_interpolate_nchw_f32
+                    .ok_or_else(|| Self::missing_sym("strassen_bilinear_interpolate_nchw_f32"))?,
+            ),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA bilinear_interpolate_nchw requires BF16 or F32 (got {other})"
+                )));
+            }
+        };
+        // SAFETY: Caller supplies valid NCHW src/dst device buffers matching `dtype`.
+        check_cu(name, unsafe {
+            f(
+                src as *const c_void,
+                dst as *mut c_void,
+                batch as c_int,
+                channels as c_int,
+                in_h as c_int,
+                in_w as c_int,
+                out_h as c_int,
+                out_w as c_int,
+                c_int::from(align_corners),
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mul_spatial_gate_nchw(
+        &self,
+        dtype: crate::tensor::DType,
+        x: CuDevicePtr,
+        gate: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: usize,
+        channels: usize,
+        hw: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let (name, f) = match dtype {
+            crate::tensor::DType::Bf16 => (
+                "strassen_mul_spatial_gate_nchw_bf16",
+                self.cv()
+                    .mul_spatial_gate_nchw_bf16
+                    .ok_or_else(|| Self::missing_sym("strassen_mul_spatial_gate_nchw_bf16"))?,
+            ),
+            crate::tensor::DType::F32 => (
+                "strassen_mul_spatial_gate_nchw_f32",
+                self.cv()
+                    .mul_spatial_gate_nchw_f32
+                    .ok_or_else(|| Self::missing_sym("strassen_mul_spatial_gate_nchw_f32"))?,
+            ),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA mul_spatial_gate_nchw requires BF16 or F32 (got {other})"
+                )));
+            }
+        };
+        // SAFETY: Caller supplies valid `[batch, channels, hw]` and `[batch, 1, hw]` buffers.
+        check_cu(name, unsafe {
+            f(
+                x as *const c_void,
+                gate as *const c_void,
+                out as *mut c_void,
+                batch as c_int,
+                channels as c_int,
+                hw as i64,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn adaptive_avg_pool2d_1x1(
+        &self,
+        dtype: crate::tensor::DType,
+        x: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: usize,
+        channels: usize,
+        hw: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let (name, f) = match dtype {
+            crate::tensor::DType::Bf16 => (
+                "strassen_adaptive_avg_pool2d_1x1_bf16",
+                self.cv()
+                    .adaptive_avg_pool2d_1x1_bf16
+                    .ok_or_else(|| Self::missing_sym("strassen_adaptive_avg_pool2d_1x1_bf16"))?,
+            ),
+            crate::tensor::DType::F32 => (
+                "strassen_adaptive_avg_pool2d_1x1_f32",
+                self.cv()
+                    .adaptive_avg_pool2d_1x1_f32
+                    .ok_or_else(|| Self::missing_sym("strassen_adaptive_avg_pool2d_1x1_f32"))?,
+            ),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA adaptive_avg_pool2d_1x1 requires BF16 or F32 (got {other})"
+                )));
+            }
+        };
+        // SAFETY: Caller supplies valid `[batch, channels, hw]` and `[batch, channels, 1, 1]` buffers.
+        check_cu(name, unsafe {
+            f(
+                x as *const c_void,
+                out as *mut c_void,
+                batch as c_int,
+                channels as c_int,
+                hw as i64,
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn mul_elementwise(
+        &self,
+        dtype: crate::tensor::DType,
+        a: CuDevicePtr,
+        b: CuDevicePtr,
+        out: CuDevicePtr,
+        count: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let (name, f) = match dtype {
+            crate::tensor::DType::Bf16 => (
+                "strassen_mul_bf16",
+                self.cv()
+                    .mul_bf16
+                    .ok_or_else(|| Self::missing_sym("strassen_mul_bf16"))?,
+            ),
+            crate::tensor::DType::F32 => (
+                "strassen_mul_f32",
+                self.cv()
+                    .mul_f32
+                    .ok_or_else(|| Self::missing_sym("strassen_mul_f32"))?,
+            ),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA mul requires BF16 or F32 (got {other})"
+                )));
+            }
+        };
+        // SAFETY: Caller supplies valid buffers of `count` elements matching `dtype`.
+        check_cu(name, unsafe {
+            f(a as *const c_void, b as *const c_void, out as *mut c_void, count as i64, stream.raw())
+        })
+    }
+
+    pub fn l2_normalize_rows_f32(
+        &self,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        rows: usize,
+        cols: usize,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let f = self
+            .cv()
+            .l2_normalize_rows_f32
+            .ok_or_else(|| Self::missing_sym("strassen_l2_normalize_rows_f32"))?;
+        // SAFETY: Caller supplies valid F32 device buffers of `[rows, cols]`.
+        check_cu("strassen_l2_normalize_rows_f32", unsafe {
+            f(src as *const c_void, dst as *mut c_void, rows as i64, cols as c_int, eps, stream.raw())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn scale_softmax_rows_f32(
+        &self,
+        x: CuDevicePtr,
+        scales: Option<CuDevicePtr>,
+        batch: usize,
+        num_heads: usize,
+        rows_per_head: usize,
+        cols: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let f = self
+            .cv()
+            .scale_softmax_rows_f32
+            .ok_or_else(|| Self::missing_sym("strassen_scale_softmax_rows_f32"))?;
+        let s_ptr = scales.map_or(std::ptr::null(), |p| p as *const f32);
+        // SAFETY: Caller supplies valid F32 `[batch, num_heads, rows_per_head, cols]` and optional `[num_heads]` scales.
+        check_cu("strassen_scale_softmax_rows_f32", unsafe {
+            f(
+                x as *mut c_void,
+                s_ptr,
+                batch as c_int,
+                num_heads as c_int,
+                rows_per_head as c_int,
+                cols as c_int,
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn aim_gate_fuse_f32(
+        &self,
+        attened_blc: CuDevicePtr,
+        conv_nchw: CuDevicePtr,
+        c_map: CuDevicePtr,
+        s_map: CuDevicePtr,
+        out_blc: CuDevicePtr,
+        batch: usize,
+        channels: usize,
+        hw: usize,
+        swapped: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let f = self
+            .cv()
+            .aim_gate_fuse_f32
+            .ok_or_else(|| Self::missing_sym("strassen_aim_gate_fuse_f32"))?;
+        // SAFETY: Caller supplies valid F32 device buffers sized for DAT2 AIM fusion.
+        check_cu("strassen_aim_gate_fuse_f32", unsafe {
+            f(
+                attened_blc as *const c_void,
+                conv_nchw as *const c_void,
+                c_map as *const c_void,
+                s_map as *const c_void,
+                out_blc as *mut c_void,
+                batch as c_int,
+                channels as c_int,
+                hw as i64,
+                c_int::from(swapped),
+                stream.raw(),
+            )
+        })
+    }
+}
+
+/// Minimum `(im2col_bytes, conv_out_bytes)` scratch sizes required by
+/// [`StrassenConvVaeOps::conv2d_f32`] / `deform_conv2d(F32)` for at least one output row strip.
+pub(crate) fn conv2d_f32_im2col_min_scratch_bytes(
+    batch: usize,
+    c_in: usize,
+    c_out: usize,
+    k_h: usize,
+    k_w: usize,
+    w_out: usize,
+) -> Result<(usize, usize)> {
+    let k_dim = c_in
+        .checked_mul(k_h)
+        .and_then(|v| v.checked_mul(k_w))
+        .ok_or_else(|| Error::Kernel("conv2d_f32 k_dim overflow".into()))?;
+    let min_col = batch
+        .checked_mul(w_out)
+        .and_then(|v| v.checked_mul(k_dim))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| Error::Kernel("conv2d_f32 im2col row size overflow".into()))?;
+    let min_out = batch
+        .checked_mul(w_out)
+        .and_then(|v| v.checked_mul(c_out))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| Error::Kernel("conv2d_f32 output row size overflow".into()))?;
+    Ok((min_col, min_out))
 }
 
 const CONV_SUBBUF_ALIGN: usize = 256;

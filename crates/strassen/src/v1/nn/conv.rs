@@ -389,16 +389,17 @@ impl Conv2d {
         w_out: usize,
     ) -> Result<Tensor> {
         let cfg = self.config;
-        if x.dtype() != DType::Bf16 {
+        let dtype = x.dtype();
+        if dtype != DType::Bf16 && dtype != DType::F32 {
             return Err(Error::Unsupported(format!(
-                "CUDA Conv2d currently requires BF16 (got {})",
-                x.dtype()
+                "CUDA Conv2d requires BF16 or F32 (got {dtype})"
             )));
         }
-        if cfg.groups != 1 {
+        let is_depthwise = cfg.groups > 1 && cfg.groups == c_in && cfg.groups == cfg.out_channels;
+        if cfg.groups != 1 && !is_depthwise {
             return Err(Error::Unsupported(format!(
-                "CUDA Conv2d currently supports groups=1 (got groups={})",
-                cfg.groups
+                "CUDA Conv2d supports groups=1 or depthwise groups==c_in==c_out (got groups={}, c_in={c_in}, c_out={})",
+                cfg.groups, cfg.out_channels
             )));
         }
         let cuda = ctx.engine().cuda_inner()?;
@@ -409,6 +410,102 @@ impl Conv2d {
             Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
             None => None,
         };
+
+        if is_depthwise {
+            if is_nhwc {
+                return Err(Error::Unsupported(
+                    "CUDA depthwise Conv2d currently requires NCHW layout".into(),
+                ));
+            }
+            if self.weight.dtype != dtype || out.dtype() != dtype {
+                return Err(Error::Config(format!(
+                    "CUDA depthwise Conv2d dtype mismatch: x={dtype}, w={}, out={}",
+                    self.weight.dtype,
+                    out.dtype()
+                )));
+            }
+            let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                Error::Kernel(
+                    "CUDA depthwise Conv2d requires strassen_conv_vae bundle".into(),
+                )
+            })?;
+            conv_ops.depthwise_conv2d(
+                dtype,
+                x_va,
+                w_va,
+                bias_va,
+                out_va,
+                n,
+                c_in,
+                h_in,
+                w_in,
+                cfg.kernel.0,
+                cfg.kernel.1,
+                cfg.padding.0,
+                cfg.padding.1,
+                cfg.stride.0,
+                cfg.stride.1,
+                cfg.dilation.0,
+                cfg.dilation.1,
+                cuda.compute_stream(),
+            )?;
+            return Ok(out.clone());
+        }
+
+        if dtype == DType::F32 {
+            if is_nhwc {
+                return Err(Error::Unsupported(
+                    "CUDA strict-FP32 Conv2d currently requires NCHW layout".into(),
+                ));
+            }
+            if self.weight.dtype != DType::F32 || out.dtype() != DType::F32 {
+                return Err(Error::Config(format!(
+                    "CUDA FP32 Conv2d dtype mismatch: x=F32, w={}, out={}",
+                    self.weight.dtype,
+                    out.dtype()
+                )));
+            }
+            let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                Error::Kernel(
+                    "CUDA strict-FP32 Conv2d requires strassen_conv_vae bundle".into(),
+                )
+            })?;
+            let (min_col, min_out) = crate::cuda_ffi::conv2d_f32_im2col_min_scratch_bytes(
+                n,
+                c_in,
+                cfg.out_channels,
+                cfg.kernel.0,
+                cfg.kernel.1,
+                w_out,
+            )?;
+            cuda.with_conv2d_scratch(min_col, min_out, ctx.is_capturing(), |im2col, conv_out| {
+                conv_ops.conv2d_f32(
+                    cuda.cublas(),
+                    x_va,
+                    w_va,
+                    bias_va,
+                    out_va,
+                    n,
+                    c_in,
+                    h_in,
+                    w_in,
+                    cfg.out_channels,
+                    cfg.kernel.0,
+                    cfg.kernel.1,
+                    cfg.padding.0,
+                    cfg.padding.1,
+                    cfg.stride.0,
+                    cfg.stride.1,
+                    cfg.dilation.0,
+                    cfg.dilation.1,
+                    im2col,
+                    conv_out,
+                    cuda.cublas_workspace(),
+                    cuda.compute_stream(),
+                )
+            })?;
+            return Ok(out.clone());
+        }
 
         if is_nhwc {
             let x_view = TensorView::new(x_va, DType::Bf16, vec![n, h_in, w_in, c_in])?;

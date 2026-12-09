@@ -704,9 +704,59 @@ impl LayerNorm {
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
+            if x_c.dtype() == DType::F32 {
+                if shift.is_some() || scale.is_some() {
+                    return Err(Error::Unsupported(
+                        "CUDA LayerNorm with AdaLN shift/scale currently requires BF16".into(),
+                    ));
+                }
+                let cuda = ctx.engine().cuda_inner()?;
+                let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                    Error::Kernel(
+                        "CUDA sidecar missing strassen_conv_vae bundle for FP32 LayerNorm".into(),
+                    )
+                })?;
+                let x_va = cuda.resolve_va(&x_c)?;
+                let out_va = cuda.resolve_va(&out)?;
+                let w_va = match &self.weight {
+                    Some(w) => {
+                        if w.dtype != DType::F32 {
+                            return Err(Error::Config(format!(
+                                "CUDA FP32 LayerNorm weight dtype mismatch: expected F32, got {}",
+                                w.dtype
+                            )));
+                        }
+                        Some(cuda.resolve_va(w.as_tensor())?)
+                    }
+                    None => None,
+                };
+                let b_va = match &self.bias {
+                    Some(b) => {
+                        if b.dtype != DType::F32 {
+                            return Err(Error::Config(format!(
+                                "CUDA FP32 LayerNorm bias dtype mismatch: expected F32, got {}",
+                                b.dtype
+                            )));
+                        }
+                        Some(cuda.resolve_va(b.as_tensor())?)
+                    }
+                    None => None,
+                };
+                conv_ops.layer_norm_affine_f32(
+                    x_va,
+                    w_va,
+                    b_va,
+                    out_va,
+                    rows,
+                    cols,
+                    self.eps,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(out);
+            }
             if x_c.dtype() != DType::Bf16 {
                 return Err(Error::Unsupported(format!(
-                    "CUDA LayerNorm currently requires BF16 (got {})",
+                    "CUDA LayerNorm currently requires BF16 or F32 (got {})",
                     x_c.dtype()
                 )));
             }
