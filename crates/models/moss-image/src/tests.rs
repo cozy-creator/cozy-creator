@@ -1381,3 +1381,312 @@ fn fused_denoise_step_cfg_uses_single_step_graph_and_matches_two_pass_cfg() {
     assert_eq!(stats.replays, n);
     assert_eq!(stats.invalidations, 0);
 }
+
+#[test]
+fn batched_b2_cfg_parity_equal_and_unequal_lengths_preserving_block22_uncond_skip() {
+    let engine = Engine::cpu(SmArch::Sm90);
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).expect("ctx");
+
+    // 1. Equal-length (full B=2 batched SDPA + GEMMs) AND unequal-length (batched GEMMs + split SDPA),
+    //    both with and without `ref_kv`, matching sequential two-pass `forward_velocity` within <1e-4!
+    for &(cond_txt, uncond_txt, with_ref) in &[(4usize, 4usize, false), (4, 4, true), (5, 3, true)] {
+        let cfg = tiny_config(vec![1]);
+        let loader_b = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 303);
+        let mut model_batched = MOSSImageTransformer::load(cfg.clone(), &loader_b).unwrap();
+        let loader_s = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 303);
+        let mut model_seq = MOSSImageTransformer::load(cfg.clone(), &loader_s).unwrap();
+
+        let (rows, cols) = (2usize, 2usize);
+        let img_tokens = rows * cols;
+        let rope_c =
+            build_moss_rope_table(&ctx, &cfg, &moss_joint_positions(rows, cols, cond_txt)).unwrap();
+        let rope_u =
+            build_moss_rope_table(&ctx, &cfg, &moss_joint_positions(rows, cols, uncond_txt))
+                .unwrap();
+
+        let mut st_batched = MossStepState::allocate(
+            &ctx,
+            &cfg,
+            img_tokens,
+            cond_txt,
+            rope_c.clone(),
+            Some(uncond_txt),
+            Some(rope_u.clone()),
+        )
+        .unwrap();
+        let mut st_seq = MossStepState::allocate(
+            &ctx,
+            &cfg,
+            img_tokens,
+            cond_txt,
+            rope_c,
+            Some(uncond_txt),
+            Some(rope_u),
+        )
+        .unwrap();
+
+        let lat_bytes = deterministic_bf16_vec(51, img_tokens * cfg.latent_channels, 0.35);
+        let pos_bytes = deterministic_bf16_vec(52, cond_txt * cfg.text_dim, 0.25);
+        let neg_bytes = deterministic_bf16_vec(53, uncond_txt * cfg.text_dim, 0.25);
+        ctx.upload_bf16_into(&mut st_batched.latent_x, &lat_bytes)
+            .unwrap();
+        ctx.upload_bf16_into(&mut st_seq.latent_x, &lat_bytes)
+            .unwrap();
+
+        ctx.begin_step();
+        let pos_t = ctx.from_host_bf16(&pos_bytes, [cond_txt, cfg.text_dim]).unwrap();
+        let neg_t = ctx
+            .from_host_bf16(&neg_bytes, [uncond_txt, cfg.text_dim])
+            .unwrap();
+        model_batched
+            .encode_text_into(&ctx, &pos_t, &mut st_batched.text_hidden_cond)
+            .unwrap();
+        model_batched
+            .encode_text_into(
+                &ctx,
+                &neg_t,
+                st_batched.text_hidden_uncond.as_mut().unwrap(),
+            )
+            .unwrap();
+        model_seq
+            .encode_text_into(&ctx, &pos_t, &mut st_seq.text_hidden_cond)
+            .unwrap();
+        model_seq
+            .encode_text_into(&ctx, &neg_t, st_seq.text_hidden_uncond.as_mut().unwrap())
+            .unwrap();
+
+        let ref_kv = if with_ref {
+            let ref_grids = [(1usize, 2usize)];
+            let ref_tokens = 2usize;
+            let mut ref_lat = ctx
+                .alloc_persistent([ref_tokens, cfg.latent_channels], DType::Bf16)
+                .unwrap();
+            ctx.upload_bf16_into(
+                &mut ref_lat,
+                &deterministic_bf16_vec(54, ref_tokens * cfg.latent_channels, 0.2),
+            )
+            .unwrap();
+            let ref_rope =
+                build_moss_rope_table(&ctx, &cfg, &moss_reference_positions(&ref_grids)).unwrap();
+            Some(
+                model_batched
+                    .precompute_ref_kv(&mut ctx, &ref_lat, &ref_rope, None)
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+
+        let guidance = 3.5_f32;
+        let timestep = 650.0_f32;
+        let dt = -0.25_f32;
+        model_batched
+            .denoise_step_cfg(
+                &mut ctx,
+                &mut st_batched,
+                None,
+                timestep,
+                guidance,
+                dt,
+                ref_kv.as_ref(),
+                0,
+                4,
+            )
+            .unwrap();
+
+        model_seq
+            .forward_velocity(
+                &mut ctx,
+                &mut st_seq,
+                None,
+                timestep,
+                false,
+                ref_kv.as_ref(),
+                0,
+                4,
+            )
+            .unwrap();
+        model_seq
+            .forward_velocity(
+                &mut ctx,
+                &mut st_seq,
+                None,
+                timestep,
+                true,
+                ref_kv.as_ref(),
+                0,
+                4,
+            )
+            .unwrap();
+        ctx.scope(|s| {
+            let u = st_seq.pred_uncond.as_ref().unwrap();
+            let g = nn::cfg_blend(s, u, &st_seq.pred_out, guidance)?;
+            nn::copy_into(s, &g, &mut st_seq.pred_out)?;
+            nn::euler_step_in_place(s, &mut st_seq.latent_x, &st_seq.pred_out, dt)
+        })
+        .unwrap();
+
+        let lat_b = bf16_bytes_to_f32(&ctx.to_host_bytes(&st_batched.latent_x).unwrap());
+        let lat_s = bf16_bytes_to_f32(&ctx.to_host_bytes(&st_seq.latent_x).unwrap());
+        let diff = max_abs_diff(&lat_b, &lat_s);
+        assert!(
+            diff < 1e-4,
+            "B=2 batched CFG diverged from sequential cond/uncond (cond={cond_txt}, uncond={uncond_txt}, ref={with_ref}): max_abs_diff={diff}"
+        );
+    }
+
+    // 2. Explicit canonical block 22 (`UNCOND_SKIP = [22]`) invariant under B=2 batched CFG:
+    //    mutating ONLY `layers.22.proj.o.weight` MUST change `pred_out` (guided) while leaving
+    //    `pred_uncond` BIT-FOR-BIT IDENTICAL!
+    let mut cfg23 = tiny_config(vec![22]);
+    cfg23.num_layers = 23;
+    cfg23.dim = 16;
+    cfg23.num_heads = 2;
+    cfg23.head_dim = 8;
+    cfg23.ffn_dim = 16;
+    cfg23.text_embedder_layers = 1;
+    cfg23.text_dim = 16;
+    cfg23.freq_dim = 8;
+    cfg23.latent_channels = 8;
+    let manifest23 = MossImageModel::new(cfg23.clone()).unwrap().weight_manifest();
+    let mut base_w = BTreeMap::new();
+    for (idx, w) in manifest23.weights.iter().enumerate() {
+        let elems: usize = w.shape.as_slice().iter().product();
+        let bytes = if w.key.contains("norm") {
+            f32_to_bf16_bytes(&vec![1.0_f32; elems])
+        } else {
+            deterministic_bf16_vec(2000 + idx as u64, elems, 0.12)
+        };
+        base_w.insert(w.key.clone(), bytes);
+    }
+    let mut mut_w = base_w.clone();
+    mut_w.insert(
+        "layers.22.proj.o.weight".to_owned(),
+        deterministic_bf16_vec(777_777, cfg23.dim * cfg23.dim, 0.6),
+    );
+
+    let run_cfg23 = |weights: BTreeMap<String, Vec<u8>>, ctx: &mut StepCtx| -> (Vec<u8>, Vec<u8>) {
+        let loader =
+            WeightLoader::from_host_bytes_map_on_engine(Arc::clone(ctx.engine()), weights, 0);
+        let mut m = MOSSImageTransformer::load(cfg23.clone(), &loader).unwrap();
+        let pos = moss_joint_positions(1, 2, 2);
+        let rope = build_moss_rope_table(ctx, &cfg23, &pos).unwrap();
+        let mut st =
+            MossStepState::allocate(ctx, &cfg23, 2, 2, rope.clone(), Some(2), Some(rope)).unwrap();
+        ctx.upload_bf16_into(&mut st.latent_x, &deterministic_bf16_vec(1, 2 * 8, 0.3))
+            .unwrap();
+        ctx.begin_step();
+        let tc = ctx
+            .from_host_bf16(&deterministic_bf16_vec(2, 2 * 16, 0.2), [2, 16])
+            .unwrap();
+        let tu = ctx
+            .from_host_bf16(&deterministic_bf16_vec(3, 2 * 16, 0.2), [2, 16])
+            .unwrap();
+        m.encode_text_into(ctx, &tc, &mut st.text_hidden_cond)
+            .unwrap();
+        m.encode_text_into(ctx, &tu, st.text_hidden_uncond.as_mut().unwrap())
+            .unwrap();
+        m.denoise_step_cfg(ctx, &mut st, None, 500.0, 3.0, -0.2, None, 0, 2)
+            .unwrap();
+        (
+            ctx.to_host_bytes(&st.pred_out).unwrap(),
+            ctx.to_host_bytes(st.pred_uncond.as_ref().unwrap()).unwrap(),
+        )
+    };
+
+    let (guided_a, uncond_a) = run_cfg23(base_w, &mut ctx);
+    let (guided_b, uncond_b) = run_cfg23(mut_w, &mut ctx);
+    assert_eq!(
+        uncond_a, uncond_b,
+        "B=2 batched CFG MUST skip block 22 for uncond (pred_uncond must be bit-identical when layers.22 mutates)"
+    );
+    assert_ne!(
+        guided_a, guided_b,
+        "mutating block 22 MUST affect cond/guided velocity"
+    );
+}
+
+#[test]
+fn moss_pipeline_warm_step_graph_cache_hit_and_geometry_invalidation() {
+    let cfg = tiny_config(vec![1]);
+    let engine = Engine::cpu(SmArch::Sm90);
+    let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 88);
+    let transformer = MOSSImageTransformer::load(cfg.clone(), &loader).unwrap();
+    let mut pipe = MossImagePipeline::new(Arc::clone(&engine), transformer, true);
+
+    assert!(!pipe.has_cached_graph());
+    assert_eq!(pipe.graph_cache_hits(), 0);
+    assert_eq!(pipe.graph_cache_misses(), 0);
+
+    let make_req = |w: u32, h: u32, pos_len: usize, neg_len: Option<usize>, seed: u64| {
+        let pos_emb = Tensor::from_host_bf16(
+            &deterministic_bf16_vec(seed ^ 1, pos_len * cfg.text_dim, 0.2),
+            [pos_len, cfg.text_dim],
+        )
+        .unwrap();
+        let mut req = GenerateRequest::text_to_image(w, h, 2)
+            .with_seed(seed)
+            .with_prompt_embeds(pos_emb);
+        if let Some(nl) = neg_len {
+            req.guidance = 3.0;
+            req.neg_prompt_embeds = Some(
+                Tensor::from_host_bf16(
+                    &deterministic_bf16_vec(seed ^ 2, nl * cfg.text_dim, 0.2),
+                    [nl, cfg.text_dim],
+                )
+                .unwrap(),
+            );
+        } else {
+            req.guidance = 1.0;
+        }
+        req
+    };
+
+    let mut cb = NoopCallbacks::new();
+
+    // 1. Cold CFG request (32x32, pos=4, neg=4) -> miss #1.
+    let req1 = make_req(32, 32, 4, Some(4), 10);
+    let out1 = pipe.generate(&req1, &mut cb).unwrap();
+    assert!(pipe.has_cached_graph());
+    assert_eq!(pipe.graph_cache_hits(), 0);
+    assert_eq!(pipe.graph_cache_misses(), 1);
+
+    // 2. Warm CFG request with matching geometry (different seed/prompt!) -> hit #1!
+    let req2 = make_req(32, 32, 4, Some(4), 20);
+    let out2 = pipe.generate(&req2, &mut cb).unwrap();
+    assert_eq!(pipe.graph_cache_hits(), 1);
+    assert_eq!(pipe.graph_cache_misses(), 1);
+    let lat1 = out1.latents.as_ref().unwrap().to_host_f32(&StepCtx::new(1024)).unwrap();
+    let lat2 = out2.latents.as_ref().unwrap().to_host_f32(&StepCtx::new(1024)).unwrap();
+    assert!(max_abs_diff(&lat1, &lat2) > 1e-4, "distinct warm seeds must produce distinct outputs");
+
+    // 3. Re-running `req1` on warm cache must match cold `out1` bit-for-bit!
+    let out1_repeat = pipe.generate(&req1, &mut cb).unwrap();
+    assert_eq!(pipe.graph_cache_hits(), 2);
+    assert_eq!(pipe.graph_cache_misses(), 1);
+    let lat1_rep = out1_repeat
+        .latents
+        .as_ref()
+        .unwrap()
+        .to_host_f32(&StepCtx::new(1024))
+        .unwrap();
+    assert_eq!(lat1, lat1_rep);
+
+    // 4. Changing prompt length (4 -> 6) MUST invalidate & rebuild (miss #2).
+    let req3 = make_req(32, 32, 6, Some(4), 30);
+    let _ = pipe.generate(&req3, &mut cb).unwrap();
+    assert_eq!(pipe.graph_cache_hits(), 2);
+    assert_eq!(pipe.graph_cache_misses(), 2);
+
+    // 5. Changing resolution (32x32 -> 48x32) MUST invalidate & rebuild (miss #3).
+    let req4 = make_req(48, 32, 6, Some(4), 40);
+    let _ = pipe.generate(&req4, &mut cb).unwrap();
+    assert_eq!(pipe.graph_cache_hits(), 2);
+    assert_eq!(pipe.graph_cache_misses(), 3);
+
+    // 6. Disabling CFG (Some(4) -> None) MUST invalidate & rebuild (miss #4).
+    let req5 = make_req(48, 32, 6, None, 50);
+    let _ = pipe.generate(&req5, &mut cb).unwrap();
+    assert_eq!(pipe.graph_cache_hits(), 2);
+    assert_eq!(pipe.graph_cache_misses(), 4);
+}

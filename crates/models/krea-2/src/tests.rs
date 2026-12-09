@@ -1595,3 +1595,158 @@ fn krea2_generate_post_denoise_vae_row_strip_matches_untiled_qwen_rgb() {
     assert_eq!((img_b.width, img_b.height), (w, h));
     assert_eq!(img_a.data, img_b.data, "row-strip decode must match untiled decode bit-for-bit on QwenImageRgb");
 }
+
+#[test]
+fn warm_step_graph_cache_hit_and_geometry_change_invalidation() {
+    let engine = tiny_cpu_engine();
+    let tf = build_tiny_model(&engine, 808);
+    let cfg = tf.config.clone();
+    let mut pipe = Krea2Pipeline::new(tf, None);
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).expect("ctx");
+    let stride = pipe.pixel_stride();
+    let w = stride * 2;
+    let h = stride * 2;
+    let params = Krea2GenerateParams::turbo(w, h).with_steps(2);
+
+    let (lat_a, txt_a) = make_tiny_inputs(&ctx, &cfg, 1, 4, 2, 2, 0.1);
+    let (lat_b, txt_b) = make_tiny_inputs(&ctx, &cfg, 1, 4, 2, 2, 2.5);
+    let (lat_a_p, txt_a_p) = (
+        strassen_components::rope::persist_tensor(&ctx, &lat_a).unwrap(),
+        strassen_components::rope::persist_tensor(&ctx, &txt_a).unwrap(),
+    );
+    let (lat_b_p, txt_b_p) = (
+        strassen_components::rope::persist_tensor(&ctx, &lat_b).unwrap(),
+        strassen_components::rope::persist_tensor(&ctx, &txt_b).unwrap(),
+    );
+
+    assert!(!pipe.has_cached_graph());
+    assert_eq!(pipe.graph_cache_hits(), 0);
+    assert_eq!(pipe.graph_cache_misses(), 0);
+
+    // 1. Cold call populates warm cache (miss #1).
+    let out_a = pipe
+        .denoise(
+            &mut ctx,
+            &lat_a_p,
+            &txt_a_p,
+            None,
+            &params,
+            &Krea2ForwardConditioning::base(),
+            |_, _, _| {},
+        )
+        .expect("cold denoise");
+    assert!(pipe.has_cached_graph());
+    assert_eq!(pipe.graph_cache_hits(), 0);
+    assert_eq!(pipe.graph_cache_misses(), 1);
+    let vals_a = out_a.latents.to_host_f32(&ctx).unwrap();
+
+    // 2. Warm call with matching geometry (same ctx, same resolution, same text_len, different inputs)
+    //    MUST hit warm cache and produce distinct output without aliasing `out_a.latents`!
+    let out_b = pipe
+        .denoise(
+            &mut ctx,
+            &lat_b_p,
+            &txt_b_p,
+            None,
+            &params,
+            &Krea2ForwardConditioning::base(),
+            |_, _, _| {},
+        )
+        .expect("warm denoise");
+    assert_eq!(pipe.graph_cache_hits(), 1);
+    assert_eq!(pipe.graph_cache_misses(), 1);
+    let vals_b = out_b.latents.to_host_f32(&ctx).unwrap();
+    let vals_a_after = out_a.latents.to_host_f32(&ctx).unwrap();
+    assert_eq!(vals_a, vals_a_after, "warm cache reuse must never overwrite prior output tensor");
+    let diff_ab = vals_a
+        .iter()
+        .zip(vals_b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(diff_ab > 1e-4, "distinct warm inputs must produce distinct outputs");
+
+    // 3. Re-running `lat_a_p, txt_a_p` on the warm cache must match cold `vals_a` bit-for-bit!
+    let out_a2 = pipe
+        .denoise(
+            &mut ctx,
+            &lat_a_p,
+            &txt_a_p,
+            None,
+            &params,
+            &Krea2ForwardConditioning::base(),
+            |_, _, _| {},
+        )
+        .expect("warm repeat denoise");
+    assert_eq!(pipe.graph_cache_hits(), 2);
+    assert_eq!(pipe.graph_cache_misses(), 1);
+    assert_eq!(out_a2.latents.to_host_f32(&ctx).unwrap(), vals_a);
+
+    // 4. Changing text_len (4 -> 6) MUST invalidate and rebuild (miss #2).
+    let (_, txt_6) = make_tiny_inputs(&ctx, &cfg, 1, 6, 2, 2, 0.4);
+    let txt_6_p = strassen_components::rope::persist_tensor(&ctx, &txt_6).unwrap();
+    let _ = pipe
+        .denoise(
+            &mut ctx,
+            &lat_a_p,
+            &txt_6_p,
+            None,
+            &params,
+            &Krea2ForwardConditioning::base(),
+            |_, _, _| {},
+        )
+        .expect("changed text_len denoise");
+    assert_eq!(pipe.graph_cache_hits(), 2);
+    assert_eq!(pipe.graph_cache_misses(), 2);
+
+    // 5. Enabling CFG (guidance 0.0 -> 2.0) MUST invalidate and rebuild (miss #3).
+    let params_cfg = Krea2GenerateParams::raw(w, h).with_steps(2).with_guidance(2.0);
+    let _ = pipe
+        .denoise(
+            &mut ctx,
+            &lat_a_p,
+            &txt_6_p,
+            Some(&txt_a_p),
+            &params_cfg,
+            &Krea2ForwardConditioning::base(),
+            |_, _, _| {},
+        )
+        .expect("cfg denoise");
+    assert_eq!(pipe.graph_cache_hits(), 2);
+    assert_eq!(pipe.graph_cache_misses(), 3);
+
+    // 6. Changing resolution (2x2 -> 2x3) MUST invalidate and rebuild (miss #4).
+    let (lat_2x3, _) = make_tiny_inputs(&ctx, &cfg, 1, 6, 2, 3, 0.2);
+    let lat_2x3_p = strassen_components::rope::persist_tensor(&ctx, &lat_2x3).unwrap();
+    let params_2x3 = Krea2GenerateParams::raw(stride * 3, stride * 2)
+        .with_steps(2)
+        .with_guidance(2.0);
+    let _ = pipe
+        .denoise(
+            &mut ctx,
+            &lat_2x3_p,
+            &txt_6_p,
+            Some(&txt_a_p),
+            &params_2x3,
+            &Krea2ForwardConditioning::base(),
+            |_, _, _| {},
+        )
+        .expect("resized denoise");
+    assert_eq!(pipe.graph_cache_hits(), 2);
+    assert_eq!(pipe.graph_cache_misses(), 4);
+
+    // 7. Using a different StepCtx (different arena_id) MUST invalidate (miss #5).
+    let mut ctx2 = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).expect("ctx2");
+    let _ = pipe
+        .denoise(
+            &mut ctx2,
+            &lat_2x3_p,
+            &txt_6_p,
+            Some(&txt_a_p),
+            &params_2x3,
+            &Krea2ForwardConditioning::base(),
+            |_, _, _| {},
+        )
+        .expect("different ctx denoise");
+    assert_eq!(pipe.graph_cache_hits(), 2);
+    assert_eq!(pipe.graph_cache_misses(), 5);
+}

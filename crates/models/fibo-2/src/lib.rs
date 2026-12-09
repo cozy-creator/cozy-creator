@@ -56,5 +56,5 @@ pub use model::{
 };
 pub use pipeline::{
     Fibo2ContextLatent, Fibo2DenoiseConditioning, Fibo2DenoiseOutput, Fibo2GenerateOutput,
-    Fibo2GenerateParams, Fibo2Pipeline, Fibo2TextBundles,
+    Fibo2GenerateParams, Fibo2Pipeline, Fibo2TextBundles, fibo2_gpu_cfg_euler_step_f32,
 };
