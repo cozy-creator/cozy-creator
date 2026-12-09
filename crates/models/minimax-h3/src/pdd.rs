@@ -23,14 +23,16 @@
 //!     cleanly with stacked plate / `orb360` / user LoRAs!
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strassen::adapter::{LoraAdapter, LoraDelta, LoraFormat, LoraLayerDelta, LoraSet};
 use strassen::ctx::StepCtx;
-use strassen::nn::{AdalnTable, contiguous};
-use strassen::v1::tensor::{DType, Tensor};
-use strassen::v1::weights::{WeightLoader, WeightTensor};
+use strassen::engine::Engine;
+use strassen::nn::{AdalnTable, Linear, contiguous, to_dtype};
+use strassen::v1::tensor::{DType, DimVec, Tensor};
+use strassen::v1::weights::{PinnedModule, WeightLoader, WeightTensor};
 
 use crate::plates::{
     H3AdapterKind, H3AdapterStack, H3LoadedAdapter, ParsedSafetensors,
@@ -890,9 +892,67 @@ impl Pdd8Schedule {
     }
 }
 
+/// Engine-bound strict-FP32 per-step PDD output head bank (`[evaluations, out_features, in_features]`).
+///
+/// Weights and biases are uploaded once into a pinned `strassen::v1` module (`DType::F32`,
+/// `quantizable: false`) so [`Self::forward_tensor`] executes strict IEEE-754 FP32 `cuBLASLt`
+/// (`CUBLAS_COMPUTE_32F` + `add_bias_f32`) on CUDA and FP64-accumulated FP32 on CPU with zero
+/// host round-trips.
+#[derive(Debug)]
+pub struct BoundPddOutputHeadBank {
+    pub name: String,
+    pub evaluations: usize,
+    pub out_features: usize,
+    pub in_features: usize,
+    heads: PinnedModule<Vec<Linear>>,
+}
+
+impl BoundPddOutputHeadBank {
+    /// Execute strict IEEE-754 FP32 head `step_idx` over `[..., in_features]`, returning
+    /// `[..., out_features]` in `DType::F32` on-device (GPU on CUDA, CPU on mock/CPU engines).
+    pub fn forward_tensor(
+        &self,
+        ctx: &StepCtx,
+        step_idx: usize,
+        x: &Tensor,
+    ) -> Result<Tensor> {
+        if step_idx >= self.evaluations {
+            return Err(MinimaxH3Error::Schedule(format!(
+                "BoundPddOutputHeadBank {:?}: step_idx {step_idx} out of bounds for {} evaluations",
+                self.name, self.evaluations
+            )));
+        }
+        x.validate_live()?;
+        if x.ndim() == 0 {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "BoundPddOutputHeadBank {:?} requires rank >= 1 tensor",
+                self.name
+            )));
+        }
+        let last = x.dim(-1)?;
+        if last != self.in_features {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "BoundPddOutputHeadBank {:?}: tensor last dim {last} != in_features {}",
+                self.name, self.in_features
+            )));
+        }
+        let mut out_shape = x.dim_vec();
+        out_shape.as_mut_slice()[x.ndim() - 1] = self.out_features;
+        self.heads
+            .with_pinned(ctx, |heads| {
+                let head = &heads[step_idx];
+                ctx.scoped_out(out_shape, DType::F32, |s, out| {
+                    let x_f32 = to_dtype(s, x, DType::F32)?;
+                    head.forward_into(s, &x_f32, out)
+                })
+            })
+            .map_err(MinimaxH3Error::from)
+    }
+}
+
 /// One collapsed FP32 output head bank (`proj_out` or `audio_proj_out`):
 /// `weight` `[evaluations, out_features, in_features]` + `bias` `[evaluations, out_features]`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct PddOutputHeadBank {
     pub name: String,
     pub evaluations: usize,
@@ -902,6 +962,34 @@ pub struct PddOutputHeadBank {
     pub weight: Vec<f32>,
     /// Strict FP32 row-major `[evaluations, out_features]`.
     pub bias: Vec<f32>,
+    /// Lazily uploaded strict-FP32 GPU binding keyed by owning `Engine` (avoiding per-step host
+    /// round-trips on CUDA without duplicating weights across steps).
+    gpu_bound: Mutex<Option<(Weak<Engine>, Arc<BoundPddOutputHeadBank>)>>,
+}
+
+impl Clone for PddOutputHeadBank {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            evaluations: self.evaluations,
+            out_features: self.out_features,
+            in_features: self.in_features,
+            weight: self.weight.clone(),
+            bias: self.bias.clone(),
+            gpu_bound: Mutex::new(None),
+        }
+    }
+}
+
+impl PartialEq for PddOutputHeadBank {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.evaluations == other.evaluations
+            && self.out_features == other.out_features
+            && self.in_features == other.in_features
+            && self.weight == other.weight
+            && self.bias == other.bias
+    }
 }
 
 impl PddOutputHeadBank {
@@ -948,6 +1036,7 @@ impl PddOutputHeadBank {
             in_features,
             weight,
             bias,
+            gpu_bound: Mutex::new(None),
         })
     }
 
@@ -1113,12 +1202,86 @@ impl PddOutputHeadBank {
         Ok(output)
     }
 
-    /// Execute strict FP32 chunked output head projection on a `strassen::v1::tensor::Tensor`
+    /// Pre-upload all `evaluations` strict-FP32 `(weight, bias)` heads onto `engine` as a pinned
+    /// `strassen::v1` module (`DType::F32`, `quantizable: false`) so per-step projections run
+    /// directly via `cuBLASLt` `CUBLAS_COMPUTE_32F` on CUDA (or FP64-accumulated FP32 on CPU)
+    /// without downloading activations to host.
+    pub fn bind_on_engine(&self, engine: Arc<Engine>) -> Result<BoundPddOutputHeadBank> {
+        let encode_f32 = |vals: &[f32]| -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            bytes
+        };
+        let w_shape = DimVec::from_slice(&[self.out_features, self.in_features])?;
+        let b_shape = DimVec::from_slice(&[self.out_features])?;
+        let mut map = BTreeMap::new();
+        for step in 0..self.evaluations {
+            let (w_slice, b_slice) = self.head_params(step)?;
+            map.insert(
+                format!("{}.{step}.weight", self.name),
+                (encode_f32(w_slice), w_shape, DType::F32),
+            );
+            map.insert(
+                format!("{}.{step}.bias", self.name),
+                (encode_f32(b_slice), b_shape, DType::F32),
+            );
+        }
+        let loader = WeightLoader::from_host_bytes_on_engine(engine, map)?;
+        let heads = loader.pinned_group(&format!("pdd_head_bank_{}", self.name), |g| {
+            let mut linears = Vec::with_capacity(self.evaluations);
+            for step in 0..self.evaluations {
+                let p = g.pp(format!("{}.{step}", self.name));
+                let weight =
+                    p.tensor_dtype("weight", [self.out_features, self.in_features], DType::F32)?;
+                let bias = p.tensor_dtype("bias", [self.out_features], DType::F32)?;
+                linears.push(Linear {
+                    weight,
+                    bias: Some(bias),
+                    in_features: self.in_features,
+                    out_features: self.out_features,
+                    quantizable: false,
+                    // Disjoint internal name so active runtime LoRAs on `proj_out` never mutate
+                    // distilled PDD heads.
+                    lora_target: format!("__pdd_head_bank_{}_{step}", self.name),
+                });
+            }
+            Ok(linears)
+        })?;
+        Ok(BoundPddOutputHeadBank {
+            name: self.name.clone(),
+            evaluations: self.evaluations,
+            out_features: self.out_features,
+            in_features: self.in_features,
+            heads,
+        })
+    }
+
+    /// Return the cached [`BoundPddOutputHeadBank`] for `engine`, uploading once if not yet bound.
+    pub fn preupload_on_engine(&self, engine: Arc<Engine>) -> Result<Arc<BoundPddOutputHeadBank>> {
+        {
+            let guard = self.gpu_bound.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ref weak, ref bound)) = *guard
+                && weak.upgrade().is_some_and(|e| Arc::ptr_eq(&e, &engine))
+            {
+                return Ok(Arc::clone(bound));
+            }
+        }
+        let bound = Arc::new(self.bind_on_engine(Arc::clone(&engine))?);
+        let mut guard = self.gpu_bound.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((Arc::downgrade(&engine), Arc::clone(&bound)));
+        Ok(bound)
+    }
+
+    /// Execute strict FP32 output head projection on a `strassen::v1::tensor::Tensor`
     /// (`[..., in_features]` -> `[..., out_features]` in `DType::F32`).
     ///
-    /// Note: executes via host FP32 round-trip (`to_host_f32` + `from_host_f32`) to preserve exact
-    /// 1024-row padded FP32 reduction semantics; this method is therefore not valid inside an active
-    /// CUDA graph capture region (call outside `StepGraph` capture or inside `StepCtx::no_graph`).
+    /// - On CUDA (`ctx.engine().is_cuda()`): lazily pre-uploads the head bank once onto the GPU
+    ///   (via [`Self::preupload_on_engine`]) and executes strict IEEE-754 FP32 `cuBLASLt`
+    ///   (`CUBLAS_COMPUTE_32F` + `add_bias_f32`) directly on-device with zero host round-trips.
+    /// - On CPU (mock/unit tests without CUDA): falls back to the exact 1024-row chunked FP32 host
+    ///   reference (`forward_f32_chunked`).
     pub fn forward_tensor(
         &self,
         ctx: &StepCtx,
@@ -1138,6 +1301,29 @@ impl PddOutputHeadBank {
                 "PddOutputHeadBank {:?}: tensor last dim {last} != in_features {}",
                 self.name, self.in_features
             )));
+        }
+        if ctx.engine().is_cuda() {
+            let cached = {
+                let guard = self.gpu_bound.lock().unwrap_or_else(|e| e.into_inner());
+                guard.as_ref().and_then(|(weak, bound)| {
+                    weak.upgrade()
+                        .filter(|e| Arc::ptr_eq(e, ctx.engine()))
+                        .map(|_| Arc::clone(bound))
+                })
+            };
+            let bound = match cached {
+                Some(b) => b,
+                None => {
+                    if ctx.is_capturing() {
+                        return Err(MinimaxH3Error::Schedule(format!(
+                            "PddOutputHeadBank {:?} must be pre-uploaded via preupload_on_engine() before CUDA graph capture",
+                            self.name
+                        )));
+                    }
+                    self.preupload_on_engine(Arc::clone(ctx.engine()))?
+                }
+            };
+            return bound.forward_tensor(ctx, step_idx, x);
         }
         let x_c = contiguous(ctx, x)?;
         let rows = x_c.numel() / last;
@@ -2148,5 +2334,80 @@ mod tests {
         );
         assert_eq!(fl2va.heads.video.bias[0], 1.0);
         assert_eq!(ref2va.heads.video.bias[0], -2.0);
+    }
+
+    #[test]
+    fn pdd_output_head_bank_bound_engine_matches_cpu_reference() {
+        let (steps, out_f, in_f, rows) = (6usize, 24usize, 64usize, 17usize);
+        let weight: Vec<f32> = (0..steps * out_f * in_f)
+            .map(|i| (((i * 19 + 7) % 101) as f32 - 50.0) * 0.015)
+            .collect();
+        let bias: Vec<f32> = (0..steps * out_f)
+            .map(|i| (((i * 13 + 3) % 47) as f32 - 23.0) * 0.03)
+            .collect();
+        let bank = PddOutputHeadBank::new("pdd_proj_out", steps, out_f, in_f, weight, bias)
+            .unwrap();
+
+        let engine_a = Engine::cpu(SmArch::Sm90);
+        let bound_a1 = bank.preupload_on_engine(Arc::clone(&engine_a)).unwrap();
+        let bound_a2 = bank.preupload_on_engine(Arc::clone(&engine_a)).unwrap();
+        assert!(
+            Arc::ptr_eq(&bound_a1, &bound_a2),
+            "preupload_on_engine must reuse cached binding on the same Engine"
+        );
+        let engine_b = Engine::cpu(SmArch::Sm120);
+        let bound_b = bank.preupload_on_engine(Arc::clone(&engine_b)).unwrap();
+        assert!(
+            !Arc::ptr_eq(&bound_a1, &bound_b),
+            "preupload_on_engine must rebind when Engine changes"
+        );
+
+        let ctx = StepCtx::with_engine(Arc::clone(&engine_a), 4 << 20).unwrap();
+        let x_host: Vec<f32> = (0..rows * in_f)
+            .map(|i| (((i * 31 + 11) % 89) as f32 - 44.0) * 0.02)
+            .collect();
+        let x_2d = ctx.from_host_f32(&x_host, [rows, in_f]).unwrap();
+        let x_3d = ctx.from_host_f32(&x_host, [1, rows, in_f]).unwrap();
+
+        for step in 0..steps {
+            let cpu_ref = bank
+                .forward_f32_chunked(step, &x_host, rows, H3_PDD8_HEAD_ROW_CHUNK)
+                .unwrap();
+            let y_2d = bound_a1.forward_tensor(&ctx, step, &x_2d).unwrap();
+            assert_eq!(y_2d.shape(), &[rows, out_f]);
+            assert_eq!(y_2d.dtype(), DType::F32);
+            let y_2d_host = ctx.to_host_f32(&y_2d).unwrap();
+            let max_diff = cpu_ref
+                .iter()
+                .zip(y_2d_host.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "step {step}: BoundPddOutputHeadBank vs CPU ref max_diff={max_diff} >= 1e-5"
+            );
+
+            let y_3d = bound_a1.forward_tensor(&ctx, step, &x_3d).unwrap();
+            assert_eq!(y_3d.shape(), &[1, rows, out_f]);
+            assert_eq!(y_3d.dtype(), DType::F32);
+            assert_eq!(ctx.to_host_f32(&y_3d).unwrap(), y_2d_host);
+        }
+        assert!(bound_a1.forward_tensor(&ctx, steps, &x_2d).is_err());
+
+        // BF16 input is transparently upcast to strict FP32 before projection.
+        let x_bf16 = ctx.from_host_f32_as_bf16(&x_host, [rows, in_f]).unwrap();
+        let y_from_bf16 = bound_a1.forward_tensor(&ctx, 0, &x_bf16).unwrap();
+        assert_eq!(y_from_bf16.dtype(), DType::F32);
+        let x_bf16_rt = ctx.to_host_f32(&x_bf16).unwrap();
+        let ref_bf16 = bank
+            .forward_f32_chunked(0, &x_bf16_rt, rows, H3_PDD8_HEAD_ROW_CHUNK)
+            .unwrap();
+        let y_from_bf16_host = ctx.to_host_f32(&y_from_bf16).unwrap();
+        let max_diff_bf16 = ref_bf16
+            .iter()
+            .zip(y_from_bf16_host.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff_bf16 < 1e-5, "BF16->F32 max_diff={max_diff_bf16}");
     }
 }
