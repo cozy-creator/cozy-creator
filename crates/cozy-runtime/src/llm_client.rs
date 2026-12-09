@@ -18,13 +18,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use executor_api::{
-    Binding, Command, Frame, Invoke, Json, Load, PrepareRequest, RESULT_DOCUMENT, Start,
+    Binding, Command, Frame, Invoke, Json, Load, PrepareRequest, RESULT_DOCUMENT, Release, Start,
     read_frame, write_frame,
 };
 use platform::ipc::LocalStream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::{Error, Result};
 
 /// Default environment variable pointing to a running `cozy-llama` IPC endpoint.
@@ -378,6 +378,12 @@ pub struct LlmHiddenStateQuery {
     pub max_length: Option<usize>,
     pub drop_idx: usize,
     pub return_image_pad_mask: bool,
+    /// Optional explicit output dtype (`"bf16"` when `None`, `"f32"` for Fibo 2.0 unit-RMSNorm).
+    pub dtype: Option<String>,
+    /// Optional early-exit decoder layer count (`max_layer`, e.g. `35` for Fibo 2.0).
+    pub max_layer: Option<usize>,
+    /// Optional inline RGB images aligned 1:1 with `<__media__>` markers (used by Fibo 2.0).
+    pub images: Vec<LlmRgbImage>,
     /// Optional validation of returned hidden dimension.
     pub expected_hidden_dim: Option<usize>,
 }
@@ -411,6 +417,9 @@ impl LlmHiddenStateQuery {
             max_length: None,
             drop_idx: 0,
             return_image_pad_mask: false,
+            dtype: None,
+            max_layer: None,
+            images: Vec::new(),
             expected_hidden_dim,
         }
     }
@@ -456,6 +465,9 @@ impl LlmHiddenStateQuery {
             max_length: Some(4096),
             drop_idx,
             return_image_pad_mask: true,
+            dtype: None,
+            max_layer: None,
+            images: Vec::new(),
             expected_hidden_dim,
         }
     }
@@ -485,6 +497,9 @@ impl LlmHiddenStateQuery {
             max_length: Some(max_length),
             drop_idx: 0,
             return_image_pad_mask: false,
+            dtype: None,
+            max_layer: None,
+            images: Vec::new(),
             expected_hidden_dim,
         }
     }
@@ -531,6 +546,9 @@ impl LlmHiddenStateQuery {
             max_length: Some(profile.target_seq_len()),
             drop_idx: 0,
             return_image_pad_mask: false,
+            dtype: None,
+            max_layer: None,
+            images: Vec::new(),
             expected_hidden_dim: Some(profile.hidden_dim()),
         }
     }
@@ -581,6 +599,9 @@ impl LlmHiddenStateQuery {
             max_length: None,
             drop_idx: 0,
             return_image_pad_mask: false,
+            dtype: None,
+            max_layer: None,
+            images: Vec::new(),
             expected_hidden_dim,
         }
     }
@@ -616,6 +637,9 @@ impl LlmHiddenStateQuery {
             max_length: Some(flux_3_klein::FLUX3_MAX_TEXT_TOKENS),
             drop_idx: 0,
             return_image_pad_mask: false,
+            dtype: None,
+            max_layer: None,
+            images: Vec::new(),
             expected_hidden_dim,
         }
     }
@@ -650,6 +674,9 @@ impl LlmHiddenStateQuery {
             max_length: Some(krea_2::KREA2_PREFIX_TOKENS + krea_2::KREA2_MAX_TEXT_TOKENS),
             drop_idx: krea_2::KREA2_PREFIX_TOKENS,
             return_image_pad_mask: false,
+            dtype: None,
+            max_layer: None,
+            images: Vec::new(),
             expected_hidden_dim,
         }
     }
@@ -681,6 +708,42 @@ impl LlmHiddenStateQuery {
             max_length: Some(moss_image::MOSS_MAX_TEXT_TOKENS),
             drop_idx: 0,
             return_image_pad_mask: false,
+            dtype: None,
+            max_layer: None,
+            images: Vec::new(),
+            expected_hidden_dim,
+        }
+    }
+
+    /// Build a Bria Fibo 2.0 Qwen3-VL-4B hidden-state request tapping the 15 unique 0-based
+    /// decoder layer outputs `[4,6,8,10,12,15,17,19,21,23,26,28,30,32,34]` (`max_layer = 35`,
+    /// `dtype = "f32"` for exact float32 per-layer unit-RMSNorm before BF16 bundle assembly,
+    /// inline `<__media__>` RGB bitmaps).
+    pub fn fibo2(
+        prompt: impl Into<String>,
+        images: Vec<LlmRgbImage>,
+        expected_hidden_dim: Option<usize>,
+    ) -> Self {
+        let formatted = fibo_2::wrap_qwen3_vl_chat_turn(&prompt.into());
+        Self {
+            prompt: formatted,
+            layers: fibo_2::FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES.to_vec(),
+            gemma4_all_layers: None,
+            packing: None,
+            hf_hidden_state_index: false,
+            include_final_norm: false,
+            concat_layers: true,
+            add_special_tokens: false,
+            parse_special: true,
+            qwen3vl_mode: None,
+            references: Vec::new(),
+            pad_multiple: None,
+            max_length: Some(fibo_2::FIBO2_MAX_TEXT_TOKENS),
+            drop_idx: 0,
+            return_image_pad_mask: false,
+            dtype: Some("f32".to_owned()),
+            max_layer: Some(fibo_2::FIBO2_TEXT_MAX_LAYER),
+            images,
             expected_hidden_dim,
         }
     }
@@ -702,7 +765,13 @@ impl LlmHiddenStateQuery {
         if self.include_final_norm {
             obj.insert("include_final_norm".into(), json!(true));
         }
-        obj.insert("dtype".into(), json!("bf16"));
+        obj.insert(
+            "dtype".into(),
+            json!(self.dtype.as_deref().unwrap_or("bf16")),
+        );
+        if let Some(ml) = self.max_layer {
+            obj.insert("max_layer".into(), json!(ml));
+        }
         obj.insert("format".into(), json!("safetensors"));
         obj.insert("concat_layers".into(), json!(self.concat_layers));
         obj.insert("add_special_tokens".into(), json!(self.add_special_tokens));
@@ -713,6 +782,10 @@ impl LlmHiddenStateQuery {
         if !self.references.is_empty() {
             let refs: Vec<Value> = self.references.iter().map(LlmRefMedia::to_wire_json).collect();
             obj.insert("references".into(), Value::Array(refs));
+        }
+        if !self.images.is_empty() {
+            let imgs: Vec<Value> = self.images.iter().map(LlmRgbImage::to_wire_json).collect();
+            obj.insert("images".into(), Value::Array(imgs));
         }
         if let Some(pm) = self.pad_multiple {
             obj.insert("pad_multiple".into(), json!(pm));
@@ -728,6 +801,79 @@ impl LlmHiddenStateQuery {
         }
         Value::Object(obj)
     }
+}
+
+/// Low-level `generate` request matching `crates/llm/src/server.rs::GenerationRequest`
+/// (used by optional Bria `fibo-vlm` & `fibo-edit-vlm` caption upsamplers).
+#[derive(Debug, Clone)]
+pub struct LlmGenerateQuery {
+    pub prompt: String,
+    pub max_tokens: u32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: Option<i32>,
+    pub seed: u32,
+    pub stop: Vec<String>,
+    pub images: Vec<LlmRgbImage>,
+}
+
+impl LlmGenerateQuery {
+    /// Build a `fibo-vlm` / `fibo-edit-vlm` prompt-to-JSON generation query.
+    pub fn fibo2_upsampler(
+        prompt: &str,
+        edit_image: Option<LlmRgbImage>,
+        seed: u64,
+    ) -> Self {
+        let is_edit = edit_image.is_some();
+        Self {
+            prompt: fibo_2::format_upsampler_prompt(prompt, is_edit),
+            max_tokens: fibo_2::FIBO2_UPSAMPLER_MAX_TOKENS,
+            temperature: if is_edit {
+                fibo_2::FIBO2_EDIT_UPSAMPLER_TEMPERATURE
+            } else {
+                fibo_2::FIBO2_UPSAMPLER_TEMPERATURE
+            },
+            top_p: fibo_2::FIBO2_UPSAMPLER_TOP_P,
+            top_k: Some(fibo_2::FIBO2_UPSAMPLER_TOP_K),
+            seed: (seed & 0xFFFF_FFFF) as u32,
+            stop: fibo_2::FIBO2_UPSAMPLER_STOP_TOKENS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            images: edit_image.into_iter().collect(),
+        }
+    }
+
+    pub fn to_prepare_payload(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("mode".into(), json!("generate"));
+        obj.insert("prompt".into(), json!(self.prompt));
+        obj.insert("max_tokens".into(), json!(self.max_tokens));
+        obj.insert("temperature".into(), json!(self.temperature));
+        obj.insert("top_p".into(), json!(self.top_p));
+        if let Some(k) = self.top_k {
+            obj.insert("top_k".into(), json!(k));
+        }
+        obj.insert("seed".into(), json!(self.seed));
+        if !self.stop.is_empty() {
+            obj.insert("stop".into(), json!(self.stop));
+        }
+        if !self.images.is_empty() {
+            let imgs: Vec<Value> = self.images.iter().map(LlmRgbImage::to_wire_json).collect();
+            obj.insert("images".into(), Value::Array(imgs));
+        }
+        Value::Object(obj)
+    }
+}
+
+/// Decoded float32 hidden states returned by `cozy-llama` (`dtype = "f32"`), preserving full
+/// FP32 precision for Fibo 2.0's per-layer unit-RMSNorm before BF16 bundle assembly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtractedHiddenStatesF32 {
+    pub data_f32: Vec<f32>,
+    pub seq_len: usize,
+    pub hidden_dim: usize,
+    pub captured_layers: Vec<String>,
 }
 
 /// Decoded hidden-state tensor payload returned by `cozy-llama` or a precomputed `.safetensors` file.
@@ -998,6 +1144,116 @@ impl CozyLlamaClient<LocalStream> {
             }
             res
         }
+    }
+    /// Ensure `cache` holds a live `CozyLlamaClient` matching `config` (reconnecting or reloading
+    /// on device/snapshot/component/construction changes) and invoke `op`.
+    fn with_reused_client<T>(
+        cache: &mut Option<Self>,
+        config: &LlmClientConfig,
+        mut op: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let device_changed = cache
+            .as_ref()
+            .is_some_and(|c| !config.devices.is_empty() && c.devices != config.devices);
+        if device_changed {
+            *cache = None;
+        }
+
+        let was_cached = cache.is_some();
+        if let Some(client) = cache.as_mut() {
+            let norm_comp = config.model_component.as_deref().filter(|c| !c.is_empty());
+            let binding_changed = config.model_snapshot.is_some()
+                && (client.loaded_snapshot != config.model_snapshot
+                    || client.loaded_store != config.model_store
+                    || client.loaded_component.as_deref() != norm_comp);
+            let needs_load = client.construction != config.construction
+                || (!client.loaded && config.model_snapshot.is_some())
+                || binding_changed;
+            if needs_load {
+                // Release the previous loaded construction (e.g. 4B VLM upsampler <-> text_encoder)
+                // BEFORE loading the replacement so `cozy-llama` drops the old 8-16 GiB model from
+                // VRAM cleanly (`Command::Release` is fire-and-forget and produces no reply frame).
+                let old_construction = client.construction.clone();
+                let release_res = if client.loaded && !old_construction.is_empty() {
+                    write_frame(
+                        &mut client.stream,
+                        &Command::Release(Release {
+                            constructions: vec![old_construction],
+                        }),
+                    )
+                    .map_err(Error::Io)
+                } else {
+                    Ok(())
+                };
+                client.construction = config.construction.clone();
+                client.loaded = false;
+                match release_res.and_then(|()| {
+                    client.handshake_inner(
+                        config.model_snapshot.as_deref(),
+                        config.model_store.as_deref(),
+                        config.model_component.as_deref(),
+                    )
+                }) {
+                    Ok(()) => {}
+                    Err(Error::Io(_)) => {
+                        *cache = None;
+                        *cache = Some(Self::connect(config)?);
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+        } else {
+            *cache = Some(Self::connect(config)?);
+        }
+
+        if was_cached {
+            let first_try = op(cache.as_mut().expect("client initialized above"));
+            match first_try {
+                Ok(val) => Ok(val),
+                Err(Error::Io(_)) => {
+                    *cache = None;
+                    let mut fresh = Self::connect(config)?;
+                    let val = op(&mut fresh)?;
+                    *cache = Some(fresh);
+                    Ok(val)
+                }
+                Err(other) => Err(other),
+            }
+        } else {
+            let res = op(cache.as_mut().expect("client initialized above"));
+            if res.is_err() {
+                *cache = None;
+            }
+            res
+        }
+    }
+
+    /// Execute one F32 hidden-state query reusing an existing persistent `CozyLlamaClient`
+    /// connection in `cache` (used by Fibo 2.0's 15-layer F32 unit-RMSNorm extraction).
+    pub fn extract_f32_reusing(
+        cache: &mut Option<Self>,
+        config: &LlmClientConfig,
+        query: &LlmHiddenStateQuery,
+    ) -> Result<ExtractedHiddenStatesF32> {
+        Self::with_reused_client(cache, config, |c| c.extract_hidden_states_f32_inner(query))
+            .map_err(|e| match cache.as_mut() {
+                Some(c) => c.enrich_io_error("extract_hidden_states_f32", e),
+                None => e,
+            })
+    }
+
+    /// Execute one `generate` caption query (e.g. `briaai/fibo-vlm` / `briaai/fibo-edit-vlm`)
+    /// reusing an existing persistent `CozyLlamaClient` connection in `cache`.
+    pub fn generate_caption_reusing(
+        cache: &mut Option<Self>,
+        config: &LlmClientConfig,
+        query: &LlmGenerateQuery,
+    ) -> Result<String> {
+        Self::with_reused_client(cache, config, |c| c.generate_caption_inner(query))
+            .map_err(|e| match cache.as_mut() {
+                Some(c) => c.enrich_io_error("generate_caption", e),
+                None => e,
+            })
     }
 }
 
@@ -1311,6 +1567,256 @@ impl<S: Read + Write> CozyLlamaClient<S> {
         }
 
         Ok(parsed)
+    }
+
+    /// Execute one `encode_hidden_states` round-trip and decode raw F32 hidden states
+    /// (preserving full float32 precision for Fibo 2.0's per-layer unit-RMSNorm).
+    pub fn extract_hidden_states_f32(
+        &mut self,
+        query: &LlmHiddenStateQuery,
+    ) -> Result<ExtractedHiddenStatesF32> {
+        self.extract_hidden_states_f32_inner(query)
+            .map_err(|e| self.enrich_io_error("extract_hidden_states_f32", e))
+    }
+
+    fn extract_hidden_states_f32_inner(
+        &mut self,
+        query: &LlmHiddenStateQuery,
+    ) -> Result<ExtractedHiddenStatesF32> {
+        let (canon, raw_safetensors) = self.invoke_hidden_states_raw(query)?;
+        let mut parsed =
+            parse_hidden_states_safetensors_f32(&raw_safetensors, query.expected_hidden_dim)?;
+        if parsed.captured_layers.is_empty()
+            && let Some(arr) = canon.get("captured_layers").and_then(Value::as_array)
+        {
+            parsed.captured_layers = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        Ok(parsed)
+    }
+
+    fn invoke_hidden_states_raw(
+        &mut self,
+        query: &LlmHiddenStateQuery,
+    ) -> Result<(Value, Vec<u8>)> {
+        if !self.started {
+            self.handshake_inner(None, None, None)?;
+        }
+
+        let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let request_id = format!("fibo2-llm-{}-{seq}", std::process::id());
+
+        let prep = self.send_and_recv(&Command::PrepareRequest(PrepareRequest {
+            request_id: request_id.clone(),
+            construction: self.construction.clone(),
+            entrypoint: "encode_hidden_states".into(),
+            payload: Json(query.to_prepare_payload()),
+            attention_kernel: String::new(),
+            bits: 0,
+            input_metadata: BTreeMap::new(),
+        }))?;
+        if !prep.ok {
+            return Err(Error::Config(format!(
+                "cozy-llama PrepareRequest refused ({}): {}",
+                prep.code, prep.detail
+            )));
+        }
+
+        let spool_dir = create_temp_spool_dir(self.spool_root.as_deref(), &request_id)?;
+        let spool_path = spool_dir.path().to_path_buf();
+
+        let invoke_reply = self.send_and_recv(&Command::Invoke(Box::new(Invoke {
+            tensorfs: None,
+            max_output_bytes: self.max_output_bytes,
+            request_id: request_id.clone(),
+            construction: self.construction.clone(),
+            entrypoint: "encode_hidden_states".into(),
+            spool: spool_path.clone(),
+            deadline_s: None,
+            attention_kernel: String::new(),
+            attention_capture: String::new(),
+            bits: 0,
+            inputs: BTreeMap::new(),
+            trees: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            unbound: BTreeMap::new(),
+            weights: BTreeMap::new(),
+            destination: String::new(),
+            actor: String::new(),
+            operation: String::new(),
+            family: String::new(),
+            display_limit: vec![],
+            scratch: None,
+            store: None,
+        })))?;
+
+        if !invoke_reply.ok {
+            let msg = invoke_reply
+                .outcome
+                .as_ref()
+                .map(|o| format!("{}: {}", o.code, o.message))
+                .unwrap_or_else(|| format!("{}: {}", invoke_reply.code, invoke_reply.detail));
+            return Err(Error::Config(format!(
+                "cozy-llama Invoke failed for {request_id}: {msg}"
+            )));
+        }
+        if let Some(ref outcome) = invoke_reply.outcome
+            && outcome.terminal != "succeeded"
+        {
+            return Err(Error::Config(format!(
+                "cozy-llama Invoke terminated with {:?} ({}): {}",
+                outcome.terminal, outcome.code, outcome.message
+            )));
+        }
+
+        const MAX_CANONICAL_RESULT_BYTES: u64 = 16 * 1024 * 1024;
+        let canon_bytes =
+            read_file_no_symlink_bounded(&spool_path.join(RESULT_DOCUMENT), MAX_CANONICAL_RESULT_BYTES)
+                .map_err(|e| {
+                    Error::Config(format!(
+                        "cozy-llama did not write valid {RESULT_DOCUMENT} in spool {}: {e}",
+                        spool_path.display()
+                    ))
+                })?;
+        let canon: Value = serde_json::from_slice(&canon_bytes).map_err(|e| {
+            Error::Config(format!(
+                "invalid cozy-llama {RESULT_DOCUMENT} JSON: {e}"
+            ))
+        })?;
+
+        let artifact_filename = canon
+            .get("artifact")
+            .and_then(|a| a.get("filename"))
+            .and_then(Value::as_str)
+            .unwrap_or("tensor-hidden_states.safetensors");
+        if artifact_filename.is_empty()
+            || artifact_filename.contains(['/', '\\', '\0'])
+            || artifact_filename == "."
+            || artifact_filename == ".."
+        {
+            return Err(Error::Config(format!(
+                "cozy-llama returned invalid artifact filename {artifact_filename:?}"
+            )));
+        }
+
+        let tensor_path = spool_path.join(artifact_filename);
+        let max_tensor_bytes = if self.max_output_bytes > 0 {
+            self.max_output_bytes
+        } else {
+            DEFAULT_LLM_MAX_OUTPUT_BYTES
+        };
+        let raw_safetensors = read_file_no_symlink_bounded(&tensor_path, max_tensor_bytes)
+            .map_err(|e| {
+                Error::Config(format!(
+                    "failed to read cozy-llama hidden-state safetensors {}: {e}",
+                    tensor_path.display()
+                ))
+            })?;
+        Ok((canon, raw_safetensors))
+    }
+
+    /// Call `cozy-llama`'s `generate` endpoint (used by `briaai/fibo-vlm` and
+    /// `briaai/fibo-edit-vlm` prompt-to-JSON upsamplers) and return the generated caption text.
+    pub fn generate_caption(&mut self, query: &LlmGenerateQuery) -> Result<String> {
+        self.generate_caption_inner(query)
+            .map_err(|e| self.enrich_io_error("generate_caption", e))
+    }
+
+    fn generate_caption_inner(&mut self, query: &LlmGenerateQuery) -> Result<String> {
+        if !self.started {
+            self.handshake_inner(None, None, None)?;
+        }
+
+        let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let request_id = format!("fibo2-vlm-{}-{seq}", std::process::id());
+
+        let prep = self.send_and_recv(&Command::PrepareRequest(PrepareRequest {
+            request_id: request_id.clone(),
+            construction: self.construction.clone(),
+            entrypoint: "generate".into(),
+            payload: Json(query.to_prepare_payload()),
+            attention_kernel: String::new(),
+            bits: 0,
+            input_metadata: BTreeMap::new(),
+        }))?;
+        if !prep.ok {
+            return Err(Error::Config(format!(
+                "cozy-llama generate PrepareRequest refused ({}): {}",
+                prep.code, prep.detail
+            )));
+        }
+
+        let spool_dir = create_temp_spool_dir(self.spool_root.as_deref(), &request_id)?;
+        let spool_path = spool_dir.path().to_path_buf();
+
+        let invoke_reply = self.send_and_recv(&Command::Invoke(Box::new(Invoke {
+            tensorfs: None,
+            max_output_bytes: self.max_output_bytes,
+            request_id: request_id.clone(),
+            construction: self.construction.clone(),
+            entrypoint: "generate".into(),
+            spool: spool_path.clone(),
+            deadline_s: None,
+            attention_kernel: String::new(),
+            attention_capture: String::new(),
+            bits: 0,
+            inputs: BTreeMap::new(),
+            trees: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            unbound: BTreeMap::new(),
+            weights: BTreeMap::new(),
+            destination: String::new(),
+            actor: String::new(),
+            operation: String::new(),
+            family: String::new(),
+            display_limit: vec![],
+            scratch: None,
+            store: None,
+        })))?;
+
+        if !invoke_reply.ok {
+            let msg = invoke_reply
+                .outcome
+                .as_ref()
+                .map(|o| format!("{}: {}", o.code, o.message))
+                .unwrap_or_else(|| format!("{}: {}", invoke_reply.code, invoke_reply.detail));
+            return Err(Error::Config(format!(
+                "cozy-llama generate Invoke failed for {request_id}: {msg}"
+            )));
+        }
+        if let Some(ref outcome) = invoke_reply.outcome
+            && outcome.terminal != "succeeded"
+        {
+            return Err(Error::Config(format!(
+                "cozy-llama generate Invoke terminated with {:?} ({}): {}",
+                outcome.terminal, outcome.code, outcome.message
+            )));
+        }
+
+        const MAX_CANONICAL_RESULT_BYTES: u64 = 16 * 1024 * 1024;
+        let canon_bytes =
+            read_file_no_symlink_bounded(&spool_path.join(RESULT_DOCUMENT), MAX_CANONICAL_RESULT_BYTES)
+                .map_err(|e| {
+                    Error::Config(format!(
+                        "cozy-llama generate did not write valid {RESULT_DOCUMENT} in spool {}: {e}",
+                        spool_path.display()
+                    ))
+                })?;
+        let canon: Value = serde_json::from_slice(&canon_bytes).map_err(|e| {
+            Error::Config(format!(
+                "invalid cozy-llama generate {RESULT_DOCUMENT} JSON: {e}"
+            ))
+        })?;
+        canon
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                Error::Config("cozy-llama generate result missing string `text` field".into())
+            })
     }
 
     /// Extract MiniMax-H3 Qwen3-VL `l_out-49` multimodal hidden states + `token_tags`.
@@ -1896,6 +2402,279 @@ pub fn resolve_moss_image_hidden_states(
         prompt,
         expected_hidden_dim,
     )
+}
+
+/// Assemble Fibo 2.0's 6 text conditioning bundles (`[6, S, 3 * layer_dim]` BF16) from the 15
+/// unique tapped Qwen3-VL-4B decoder layers (`FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES`) in F32:
+///
+/// 1. For each token and each of the 15 unique layers (`layer_dim` floats), apply float32
+///    unit-RMSNorm (`x * rsqrt(mean(x^2) + 1e-6)`) and cast to BF16.
+/// 2. Concatenate 3 normalized layers per bundle according to `FIBO2_TEXT_BUNDLES_LAYER_OUT`:
+///    `[[8,19,30], [4,15,26], [6,17,28], [8,19,30], [10,21,32], [12,23,34]]`.
+pub fn assemble_fibo2_bundles_from_15_layers_f32(
+    raw: &ExtractedHiddenStatesF32,
+    layer_dim: usize,
+) -> Result<fibo_2::Fibo2TextBundles> {
+    const NUM_UNIQUE: usize = fibo_2::FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES.len();
+    let expected_dim = NUM_UNIQUE
+        .checked_mul(layer_dim)
+        .ok_or_else(|| Error::Config("fibo2 layer_dim overflow".into()))?;
+    if raw.hidden_dim != expected_dim {
+        return Err(Error::Config(format!(
+            "Fibo 2.0 15-layer hidden_dim ({}) != expected {expected_dim} (15 * {layer_dim})",
+            raw.hidden_dim
+        )));
+    }
+    let seq_len = raw.seq_len;
+    if raw.data_f32.len() != seq_len * expected_dim {
+        return Err(Error::Config(format!(
+            "Fibo 2.0 F32 element count ({}) != expected {}",
+            raw.data_f32.len(),
+            seq_len * expected_dim
+        )));
+    }
+
+    // 1. Per-layer float32 unit-RMSNorm (`eps = 1e-6`) -> BF16 `[15][seq_len * layer_dim * 2]`.
+    let layer_bytes = seq_len * layer_dim * 2;
+    let mut norm_layers: Vec<Vec<u8>> = (0..NUM_UNIQUE)
+        .map(|_| Vec::with_capacity(layer_bytes))
+        .collect();
+    let inv_d = 1.0_f32 / (layer_dim as f32);
+    for s in 0..seq_len {
+        let row_base = s * expected_dim;
+        for (u, dst) in norm_layers.iter_mut().enumerate() {
+            let src = &raw.data_f32[row_base + u * layer_dim..row_base + (u + 1) * layer_dim];
+            let mean_sq: f32 = src.iter().map(|&v| v * v).sum::<f32>() * inv_d;
+            let inv_rms = 1.0_f32 / (mean_sq + 1e-6_f32).sqrt();
+            for &v in src {
+                dst.extend_from_slice(&f32_to_bf16_bits(v * inv_rms).to_le_bytes());
+            }
+        }
+    }
+
+    // Map each bundle's 3 `l_out` indices into indices `0..15` within `FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES`.
+    let unique = &fibo_2::FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES;
+    let cap_feat_dim = layer_dim * 3;
+    let row_layer_bytes = layer_dim * 2;
+    let bundles_bf16: [Vec<u8>; 6] = std::array::from_fn(|b_idx| {
+        let tri = fibo_2::FIBO2_TEXT_BUNDLES_LAYER_OUT[b_idx];
+        let u_idx = [
+            unique.iter().position(|&x| x == tri[0]).expect("valid l_out"),
+            unique.iter().position(|&x| x == tri[1]).expect("valid l_out"),
+            unique.iter().position(|&x| x == tri[2]).expect("valid l_out"),
+        ];
+        let mut out = Vec::with_capacity(seq_len * cap_feat_dim * 2);
+        for s in 0..seq_len {
+            let off = s * row_layer_bytes;
+            for &ui in &u_idx {
+                out.extend_from_slice(&norm_layers[ui][off..off + row_layer_bytes]);
+            }
+        }
+        out
+    });
+
+    Ok(fibo_2::Fibo2TextBundles {
+        bundles_bf16,
+        seq_len,
+        cap_feat_dim,
+    })
+}
+
+/// Parse raw float32 hidden states from `cozy-llama`'s safetensors payload (`F32` exact or `BF16`
+/// upcasted for precomputed fixtures).
+pub fn parse_hidden_states_safetensors_f32(
+    bytes: &[u8],
+    expected_hidden_dim: Option<usize>,
+) -> Result<ExtractedHiddenStatesF32> {
+    if bytes.len() < 8 {
+        return Err(Error::Config(
+            "hidden-states safetensors file is truncated (< 8 bytes)".into(),
+        ));
+    }
+    let header_len = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")) as usize;
+    let data_start = 8usize
+        .checked_add(header_len)
+        .ok_or_else(|| Error::Config("safetensors header length overflow".into()))?;
+    if header_len == 0 || data_start > bytes.len() {
+        return Err(Error::Config(format!(
+            "invalid safetensors header length {header_len} for {} total bytes",
+            bytes.len()
+        )));
+    }
+    let header: Value = serde_json::from_slice(&bytes[8..data_start])
+        .map_err(|e| Error::Config(format!("invalid safetensors JSON header: {e}")))?;
+    let header_obj = header
+        .as_object()
+        .ok_or_else(|| Error::Config("safetensors header must be a JSON object".into()))?;
+    let data = &bytes[data_start..];
+
+    let captured_layers = header_obj
+        .get("__metadata__")
+        .and_then(|m| m.get("captured_layers"))
+        .and_then(Value::as_str)
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let (hs_dtype, hs_shape, hs_slice) = read_safetensors_entry(header_obj, data, "hidden_states")?;
+    let (seq_len, hidden_dim) = match hs_shape.as_slice() {
+        [s, d] => (*s, *d),
+        [1, s, d] => (*s, *d),
+        other => {
+            return Err(Error::Config(format!(
+                "hidden_states tensor shape must be [S, D] or [1, S, D], got {other:?}"
+            )));
+        }
+    };
+    if seq_len == 0 || hidden_dim == 0 {
+        return Err(Error::Config(format!(
+            "hidden_states tensor must be non-empty, got [{seq_len}, {hidden_dim}]"
+        )));
+    }
+    if let Some(exp_d) = expected_hidden_dim
+        && hidden_dim != exp_d
+    {
+        return Err(Error::Config(format!(
+            "hidden_states hidden_dim ({hidden_dim}) != expected ({exp_d})"
+        )));
+    }
+    let elems = seq_len
+        .checked_mul(hidden_dim)
+        .ok_or_else(|| Error::Config("hidden_states element count overflow".into()))?;
+    let data_f32 = match hs_dtype.as_str() {
+        "F32" => {
+            let expected = elems * 4;
+            if hs_slice.len() != expected {
+                return Err(Error::Config(format!(
+                    "F32 hidden_states byte length {} != expected {expected}",
+                    hs_slice.len()
+                )));
+            }
+            hs_slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&chunk| f32::from_le_bytes(chunk))
+                .collect()
+        }
+        "BF16" => {
+            let expected = elems * 2;
+            if hs_slice.len() != expected {
+                return Err(Error::Config(format!(
+                    "BF16 hidden_states byte length {} != expected {expected}",
+                    hs_slice.len()
+                )));
+            }
+            hs_slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&chunk| bf16_bits_to_f32(u16::from_le_bytes(chunk)))
+                .collect()
+        }
+        other => {
+            return Err(Error::Config(format!(
+                "unsupported hidden_states safetensors dtype {other:?} (expected F32 or BF16)"
+            )));
+        }
+    };
+
+    Ok(ExtractedHiddenStatesF32 {
+        data_f32,
+        seq_len,
+        hidden_dim,
+        captured_layers,
+    })
+}
+
+/// Resolve Fibo 2.0's 6 normalized `[6, S, 3 * layer_dim]` BF16 text bundles via `cozy-llama`
+/// (`LlmHiddenStateQuery::fibo2`, 15 unique layers in F32 + unit-RMSNorm) or precomputed
+/// `.safetensors` override (refusing silent fallback!).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_fibo2_bundles_cached(
+    config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    images: Vec<LlmRgbImage>,
+    layer_dim: usize,
+) -> Result<fibo_2::Fibo2TextBundles> {
+    let expected_15_dim = fibo_2::FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES.len() * layer_dim;
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        let bytes = fs::read(path).map_err(|e| {
+            Error::Config(format!(
+                "failed to read precomputed Fibo 2.0 hidden states {}: {e}",
+                path.display()
+            ))
+        })?;
+        let raw = parse_hidden_states_safetensors_f32(&bytes, Some(expected_15_dim))?;
+        return assemble_fibo2_bundles_from_15_layers_f32(&raw, layer_dim);
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        let query = LlmHiddenStateQuery::fibo2(prompt, images, Some(expected_15_dim));
+        let raw = match client_cache {
+            Some(slot) => CozyLlamaClient::extract_f32_reusing(slot, &eff, &query)?,
+            None => {
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                client.extract_hidden_states_f32(&query)?
+            }
+        };
+        return assemble_fibo2_bundles_from_15_layers_f32(&raw, layer_dim);
+    }
+    if eff.allow_synthetic_fallback {
+        let seq_len = 16usize;
+        let mut data_f32 = Vec::with_capacity(seq_len * expected_15_dim);
+        let seed_bias = (prompt.len() as f32) * 0.01;
+        for i in 0..(seq_len * expected_15_dim) {
+            data_f32.push((((i as f32) * 0.017 + seed_bias).sin()) * 0.5);
+        }
+        let raw = ExtractedHiddenStatesF32 {
+            data_f32,
+            seq_len,
+            hidden_dim: expected_15_dim,
+            captured_layers: fibo_2::FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES
+                .iter()
+                .map(|l| format!("l_out-{l}"))
+                .collect(),
+        };
+        return assemble_fibo2_bundles_from_15_layers_f32(&raw, layer_dim);
+    }
+    Err(Error::Config(format!(
+        "Fibo 2.0 Qwen3-VL-4B 15-layer hidden states require a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`) or a precomputed `.safetensors` file (`{ENV_PRECOMPUTED_HIDDEN_STATES}`); refusing silent fallback to random embeddings"
+    )))
+}
+
+/// Optionally invoke `briaai/fibo-vlm` or `briaai/fibo-edit-vlm` via `cozy-llama`'s `generate`
+/// endpoint and clean the returned structured JSON caption via `fibo_2::clean_upsampler_caption`.
+pub fn resolve_fibo2_upsampler_caption(
+    config: &LlmClientConfig,
+    client_cache: Option<&mut Option<CozyLlamaClient>>,
+    prompt: &str,
+    edit_image: Option<LlmRgbImage>,
+    seed: u64,
+) -> Result<String> {
+    let is_edit = edit_image.is_some();
+    let eff = config.with_env_defaults();
+    if eff.endpoint.is_none() && !eff.auto_spawn {
+        return Err(Error::Config(format!(
+            "Fibo 2.0 prompt upsampler requires a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`)"
+        )));
+    }
+    let query = LlmGenerateQuery::fibo2_upsampler(prompt, edit_image, seed);
+    let raw_text = match client_cache {
+        Some(slot) => CozyLlamaClient::generate_caption_reusing(slot, &eff, &query)?,
+        None => {
+            let mut client = CozyLlamaClient::connect(&eff)?;
+            client.generate_caption(&query)?
+        }
+    };
+    fibo_2::clean_upsampler_caption_with_fallback(&raw_text, is_edit, Some(prompt))
 }
 
 /// Load a precomputed hidden-states `.safetensors` file from disk.

@@ -1,0 +1,31 @@
+[package]
+name = "fibo-2"
+description = "Bria Fibo 2.0 (Dev & Edit Turbo) single-stream DiT (783-tensor BriaFibo2Transformer2DModel, 2L Perceiver Resampler, 2L noise refiner, 44 blocks with 5 sparse cross-attn injection layers, 3D interleaved RoPE, shared AutoencoderKLFlux2) on strassen v1"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "fibo_2"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + varena VMM GPU execution.
+cuda = ["strassen/cuda", "strassen-components/cuda", "flux-2/cuda", "sdxl/cuda"]
+
+[dependencies]
+flux-2 = { path = "../flux-2" }
+sdxl = { path = "../sdxl" }
+serde.workspace = true
+serde_json.workspace = true
+strassen = { path = "../../strassen" }
+strassen-components.workspace = true
+strassen-media.workspace = true
+tensorfs = { workspace = true, default-features = false }
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -15,6 +15,7 @@ members = [
     "crates/llm",
     "crates/machine-daemon",
     "crates/models/birefnet",
+    "crates/models/fibo-2",
     "crates/models/flux-2",
     "crates/models/flux-3-klein",
     "crates/models/krea-2",

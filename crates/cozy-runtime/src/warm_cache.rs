@@ -254,6 +254,7 @@ pub(crate) enum WarmRunner {
     Flux3Klein(Box<crate::flux3_klein_app::WarmFlux3KleinRunner>),
     Krea2(Box<crate::krea2_app::WarmKrea2Runner>),
     MossImage(Box<crate::moss_image_app::WarmMossImageRunner>),
+    Fibo2(Box<crate::fibo2_app::WarmFibo2Runner>),
     MinimaxH3Image(Box<crate::minimax_h3_image_app::WarmMinimaxH3ImageRunner>),
     MinimaxH3(Box<crate::minimax_h3_app::WarmMinimaxH3Runner>),
     Ltx25(Box<crate::ltx25_app::WarmLtx25Runner>),
@@ -772,6 +773,28 @@ mod tests {
         assert_ne!(
             build_moss_image_warm_key(0, 24 << 30, "p1", "v", QuantPolicy::auto()),
             build_moss_image_warm_key(0, 24 << 30, "p2", "v", QuantPolicy::auto()),
+        );
+        assert_ne!(
+            crate::fibo2_app::build_fibo2_warm_key(0, 24 << 30, "dev-sha", "v", &[], QuantPolicy::auto()),
+            crate::fibo2_app::build_fibo2_warm_key(0, 24 << 30, "turbo-sha", "v", &[], QuantPolicy::auto()),
+        );
+        assert_ne!(
+            crate::fibo2_app::build_fibo2_warm_key(
+                0,
+                24 << 30,
+                "dev-sha",
+                "v",
+                &[("style".to_owned(), "lora-1".to_owned())],
+                QuantPolicy::auto(),
+            ),
+            crate::fibo2_app::build_fibo2_warm_key(
+                0,
+                24 << 30,
+                "dev-sha",
+                "v",
+                &[("style".to_owned(), "lora-2".to_owned())],
+                QuantPolicy::auto(),
+            ),
         );
         assert_ne!(
             build_sdxl_warm_key(0, 16 << 30, "p", "v", Some("te1-a"), Some("te2"), false, QuantPolicy::auto()),

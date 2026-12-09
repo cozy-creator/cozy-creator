@@ -771,6 +771,7 @@ dependencies = [
  "birefnet",
  "clap",
  "executor-api",
+ "fibo-2",
  "flux-2",
  "flux-3-klein",
  "krea-2",
@@ -1438,6 +1439,21 @@ name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
+
+[[package]]
+name = "fibo-2"
+version = "0.29.0-dev"
+dependencies = [
+ "flux-2",
+ "sdxl",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-components",
+ "strassen-media",
+ "tensorfs",
+ "tracing",
+]
 
 [[package]]
 name = "filetime"

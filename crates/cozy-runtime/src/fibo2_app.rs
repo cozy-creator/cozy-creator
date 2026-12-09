@@ -1,0 +1,1251 @@
+//! Real prompt-conditioned Bria Fibo 2.0 (`ModelFamily::Fibo2`, Dev & Edit Turbo) handler.
+//!
+//! Wires `cozy-runtime`'s `ModelFamily::Fibo2` execution (`generate`, `generate_turbo`, `image`
+//! canvas box) to:
+//! - Live `cozy-llama` IPC Qwen3-VL-4B 15-layer F32 extraction (`l_out-{4,6,8,10,12,15,17,19,
+//!   21,23,26,28,30,32,34}`, `max_layer = 35`) with exact float32 per-layer unit-RMSNorm
+//!   (`eps = 1e-6`) -> 6 BF16 bundles `[6, S, 7680]` via [`crate::llm_client`], or precomputed
+//!   `.safetensors` override (refusing silent fallback!).
+//! - Optional lazy `briaai/fibo-vlm` & `briaai/fibo-edit-vlm` structured-JSON prompt upsampling
+//!   via `cozy-llama` `generate` mode + [`fibo_2::clean_upsampler_caption`].
+//! - Multi-slot `model` (Edit Turbo) / `full` (Dev) selection for the `image` canvas box,
+//!   `text_encoder`, lazy `upsampler`/`edit_upsampler`, and caller PEFT `loras` (`LoraSet`).
+//! - [`fibo_2::Fibo2Pipeline`] (783-tensor `BriaFibo2Transformer2DModel`, 2-pass CFG, T2I
+//!   text-image noise gate `t <= 0.9`, multi-ref editing, pure-Rust 20px `text_render` glyph
+//!   strips) + shared `AutoencoderKLFlux2` (`Flux2Vae`) + PNG / lossless WebP output encoding.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+#[cfg(feature = "cuda")]
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use fibo_2::{
+    BriaFibo2ImageProcessor, FIBO2_DEFAULT_NEGATIVE_PROMPT, FIBO2_DEV_DEFAULT_GUIDANCE,
+    FIBO2_DEV_DEFAULT_STEPS, FIBO2_MAX_EDIT_PICTURES, FIBO2_MTMD_MEDIA_MARKER, FIBO2_PIXEL_STRIDE,
+    FIBO2_T2I_NEGATIVE_PROMPT, FIBO2_TEXT_IMAGES_MAX_NOISE_LEVEL, FIBO2_TEXT_LAYER_DIM,
+    FIBO2_TURBO_DEFAULT_GUIDANCE, FIBO2_TURBO_DEFAULT_STEPS, FIBO2_UPSAMPLER_IMAGE_SIZE,
+    Fibo2DenoiseConditioning, Fibo2GenerateParams, Fibo2Pipeline, Fibo2TextBundles,
+    draw_text_image, extract_text_render_strings, format_prompt_references, prepare_edit_prompt,
+    prepare_t2i_prompt,
+};
+use serde_json::Value;
+use strassen::adapter::QuantPolicy;
+use strassen::models::ModelFamily;
+#[cfg(feature = "cuda")]
+use strassen::v1::adapter::{LoraSet, parse_lora_key};
+use strassen::{Error, Result};
+use strassen_media::image::RgbImage;
+#[cfg(feature = "cuda")]
+use tensorfs::store::Checkpoint;
+
+use crate::llm_client::{
+    CozyLlamaClient, LlmClientConfig, LlmRgbImage, resolve_fibo2_bundles_cached,
+    resolve_fibo2_upsampler_caption,
+};
+use crate::media_io::{ImageFormat, ImageInputSource, encode_rgb_with_format};
+use crate::sdxl_app::deterministic_gaussian_f32;
+use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
+#[cfg(feature = "cuda")]
+use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
+
+#[cfg(feature = "cuda")]
+use fibo_2::{BriaFibo2Transformer2DModel, Fibo2Config, Flux2Vae};
+#[cfg(feature = "cuda")]
+use strassen::engine::{Engine, EngineConfig};
+#[cfg(feature = "cuda")]
+use strassen::v1::weights::WeightLoader;
+
+/// Fibo 2.0 request extensions parsed alongside [`GenerationParams`] for `generate`,
+/// `generate_turbo`, and the `image` canvas box.
+#[derive(Debug, Clone)]
+pub struct Fibo2RequestExtras {
+    /// Ordered edit reference images (up to 4, matching `packages/fibo-2`).
+    pub images: Vec<ImageInputSource>,
+    /// Optional ordered reference keys from a structured `Prompt[Image]` payload (for `<key>` ->
+    /// `<image_N>` / `key.replace('.', " ")` rewriting).
+    pub reference_keys: Vec<String>,
+    /// Optional binary inpaint/edit mask (only valid with exactly 1 edit image).
+    pub mask: Option<ImageInputSource>,
+    /// Whether to run optional `fibo-vlm` / `fibo-edit-vlm` prompt-to-JSON upsampling when bound.
+    pub prompt_upsampling: bool,
+    /// Whether to render 20px `text_render` glyph strips for Qwen3-VL.
+    pub render_text_images: bool,
+    /// Whether this invocation targets the `image` canvas box (`model` = Turbo, `full` = Dev).
+    pub is_canvas_box: bool,
+    pub output_format: ImageFormat,
+    pub hidden_states_path: Option<PathBuf>,
+    pub negative_hidden_states_path: Option<PathBuf>,
+}
+
+impl Default for Fibo2RequestExtras {
+    fn default() -> Self {
+        Self {
+            images: Vec::new(),
+            reference_keys: Vec::new(),
+            mask: None,
+            prompt_upsampling: true,
+            render_text_images: true,
+            is_canvas_box: false,
+            output_format: ImageFormat::Png,
+            hidden_states_path: None,
+            negative_hidden_states_path: None,
+        }
+    }
+}
+
+impl Fibo2RequestExtras {
+    /// Parse Fibo 2.0 extensions from a `PrepareRequest` / `Invoke` payload.
+    pub fn from_payload(
+        payload: &Value,
+        entrypoint: &str,
+        inputs_map: &BTreeMap<String, PathBuf>,
+    ) -> std::result::Result<Self, String> {
+        let ep_lower = entrypoint.to_ascii_lowercase();
+        let is_canvas_box = ep_lower == "image";
+        let Some(obj) = payload.as_object() else {
+            return Ok(Self {
+                is_canvas_box,
+                ..Self::default()
+            });
+        };
+
+        let mut images = Vec::new();
+        let mut reference_keys = Vec::new();
+
+        // 1. Structured `Prompt[Image]` object on `prompt` or `instructions`:
+        //    supports BOTH array form (`[{"key": "fox", "type": "image", "file": ...}, ...]`,
+        //    matching `e2e/cpu/tiny/fibo_2.py`) and object form (`{"key": <ImageInput>, ...}`).
+        //    When `"file"` is omitted during `PrepareRequest`, binds a placeholder path
+        //    `"{field_prefix}.references.{i}.file"` (or `.{key}.file`) that `resolve_inputs`
+        //    resolves from `Invoke.inputs` at invoke time.
+        let (field_prefix, prompt_val) = if let Some(v) = obj.get("prompt") {
+            ("prompt", Some(v))
+        } else if let Some(v) = obj.get("instructions") {
+            ("instructions", Some(v))
+        } else {
+            ("prompt", None)
+        };
+        let has_image_locator = |m: &serde_json::Map<String, Value>| -> bool {
+            ["path", "asset_ref", "rgb_base64", "rgba_base64", "base64", "image_base64", "data_uri", "url"]
+                .iter()
+                .any(|k| m.get(*k).is_some_and(|v| !v.is_null()))
+        };
+        if let Some(p_obj) = prompt_val.and_then(Value::as_object)
+            && let Some(refs_val) = p_obj.get("references").filter(|v| !v.is_null())
+        {
+            match refs_val {
+                Value::Array(arr) => {
+                    for (i, item) in arr.iter().enumerate() {
+                        let Some(item_obj) = item.as_object() else {
+                            continue;
+                        };
+                        if let Some(ty) = item_obj.get("type").and_then(Value::as_str)
+                            && ty != "image"
+                        {
+                            continue;
+                        }
+                        let key = item_obj
+                            .get("key")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("image_{}", i + 1));
+                        let placeholder_key = format!("{field_prefix}.references.{i}.file");
+                        let source = if let Some(file_val) =
+                            item_obj.get("file").filter(|v| !v.is_null())
+                        {
+                            ImageInputSource::from_json(file_val, inputs_map, &placeholder_key)?
+                        } else if has_image_locator(item_obj) {
+                            ImageInputSource::from_json(item, inputs_map, &placeholder_key)?
+                        } else if let Some(mapped) = inputs_map.get(&placeholder_key) {
+                            ImageInputSource::Path(mapped.clone())
+                        } else {
+                            ImageInputSource::Path(PathBuf::from(placeholder_key))
+                        };
+                        images.push(source);
+                        reference_keys.push(key);
+                    }
+                }
+                Value::Object(refs_obj) => {
+                    for (key, item) in refs_obj {
+                        if item.is_null() {
+                            continue;
+                        }
+                        if let Some(ty) = item.get("type").and_then(Value::as_str)
+                            && ty != "image"
+                        {
+                            continue;
+                        }
+                        let placeholder_key = format!("{field_prefix}.references.{key}.file");
+                        let source = if let Some(file_val) =
+                            item.get("file").filter(|v| !v.is_null())
+                        {
+                            ImageInputSource::from_json(file_val, inputs_map, &placeholder_key)?
+                        } else if item
+                            .as_object()
+                            .is_some_and(has_image_locator)
+                            || item.is_string()
+                        {
+                            ImageInputSource::from_json(item, inputs_map, &placeholder_key)?
+                        } else if let Some(mapped) = inputs_map.get(&placeholder_key) {
+                            ImageInputSource::Path(mapped.clone())
+                        } else {
+                            ImageInputSource::Path(PathBuf::from(placeholder_key))
+                        };
+                        images.push(source);
+                        reference_keys.push(key.clone());
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "`{field_prefix}.references` must be a JSON array or object"
+                    ));
+                }
+            }
+        }
+
+        // 2. Explicit `images` / `references` / `pictures` / single `image` arrays/fields.
+        if images.is_empty() {
+            if let Some(arr_val) = obj
+                .get("images")
+                .or_else(|| obj.get("references"))
+                .or_else(|| obj.get("pictures"))
+                .filter(|v| !v.is_null())
+            {
+                let arr = arr_val
+                    .as_array()
+                    .ok_or_else(|| "`images` must be a JSON array".to_owned())?;
+                for (i, item) in arr.iter().enumerate() {
+                    images.push(ImageInputSource::from_json(
+                        item,
+                        inputs_map,
+                        &format!("images[{i}]"),
+                    )?);
+                }
+            } else if let Some(single) = obj.get("image").filter(|v| !v.is_null()) {
+                images.push(ImageInputSource::from_json(single, inputs_map, "image")?);
+            }
+        }
+
+        // Truncate excess pictures beyond `FIBO2_MAX_EDIT_PICTURES` (4) matching `packages/fibo-2`.
+        if images.len() > FIBO2_MAX_EDIT_PICTURES {
+            tracing::warn!(
+                "Fibo 2.0 edits at most {FIBO2_MAX_EDIT_PICTURES} pictures (got {}); keeping first {FIBO2_MAX_EDIT_PICTURES}",
+                images.len()
+            );
+            images.truncate(FIBO2_MAX_EDIT_PICTURES);
+            if reference_keys.len() > FIBO2_MAX_EDIT_PICTURES {
+                reference_keys.truncate(FIBO2_MAX_EDIT_PICTURES);
+            }
+        }
+
+        let mask = obj
+            .get("mask")
+            .or_else(|| obj.get("mask_image"))
+            .filter(|v| !v.is_null())
+            .map(|v| ImageInputSource::from_json(v, inputs_map, "mask"))
+            .transpose()?;
+        if mask.is_some() && images.len() != 1 {
+            return Err("Fibo 2.0 `mask` requires exactly one edit image".into());
+        }
+
+        let prompt_upsampling = obj
+            .get("prompt_upsampling")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let render_text_images = obj
+            .get("render_text_images")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let output_format = match obj.get("output_format").and_then(Value::as_str) {
+            Some(s) => ImageFormat::parse(s)?,
+            None => ImageFormat::Png,
+        };
+        let hidden_states_path = obj
+            .get("hidden_states_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let negative_hidden_states_path = obj
+            .get("negative_hidden_states_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        Ok(Self {
+            images,
+            reference_keys,
+            mask,
+            prompt_upsampling,
+            render_text_images,
+            is_canvas_box,
+            output_format,
+            hidden_states_path,
+            negative_hidden_states_path,
+        })
+    }
+
+    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+        for img in &mut self.images {
+            img.resolve_inputs(inputs_map);
+        }
+        if let Some(ref mut m) = self.mask {
+            m.resolve_inputs(inputs_map);
+        }
+    }
+
+    pub fn default_steps(variant: &str, turbo: bool) -> usize {
+        if turbo || variant.contains("turbo") {
+            FIBO2_TURBO_DEFAULT_STEPS
+        } else {
+            FIBO2_DEV_DEFAULT_STEPS
+        }
+    }
+
+    pub fn default_guidance(variant: &str, turbo: bool) -> f32 {
+        if turbo || variant.contains("turbo") {
+            FIBO2_TURBO_DEFAULT_GUIDANCE
+        } else {
+            FIBO2_DEV_DEFAULT_GUIDANCE
+        }
+    }
+}
+
+/// Optional lazy VLM upsampler slot binding `(snapshot, store, component)`.
+pub(crate) type UpsamplerSlotBinding = (PathBuf, Option<PathBuf>, String);
+
+/// Bound TensorFS PEFT LoRA slot resolved from `Load.models` for a Fibo 2.0 invocation.
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone)]
+pub(crate) struct Fibo2LoraSlot {
+    pub(crate) slot_name: String,
+    pub(crate) checkpoint: Arc<Checkpoint>,
+    pub(crate) sha256: String,
+}
+
+/// Extract active caller PEFT LoRA checkpoints targeting Fibo 2.0's `"transformer"` component.
+#[cfg(feature = "cuda")]
+pub(crate) fn extract_fibo2_lora_slots<'a>(
+    active_dit_checkpoint: &Arc<Checkpoint>,
+    slots: impl IntoIterator<Item = (&'a str, &'a Arc<Checkpoint>)>,
+) -> Vec<Fibo2LoraSlot> {
+    let primary_sha = &active_dit_checkpoint.id().sha256;
+    let mut out = Vec::new();
+    for (slot_name, ck) in slots {
+        if Arc::ptr_eq(ck, active_dit_checkpoint) || &ck.id().sha256 == primary_sha {
+            continue;
+        }
+        let Some(tf) = ck.header().component("transformer") else {
+            continue;
+        };
+        if !tf.tensors.iter().any(|t| parse_lora_key(&t.key).is_some()) {
+            continue;
+        }
+        out.push(Fibo2LoraSlot {
+            slot_name: slot_name.to_owned(),
+            checkpoint: Arc::clone(ck),
+            sha256: ck.id().sha256.clone(),
+        });
+    }
+    out.sort_by(|a, b| {
+        a.slot_name
+            .cmp(&b.slot_name)
+            .then_with(|| a.sha256.cmp(&b.sha256))
+    });
+    out
+}
+
+/// Load bound TensorFS PEFT Fibo 2.0 LoRA slots into a runtime [`LoraSet`].
+#[cfg(feature = "cuda")]
+pub(crate) fn load_fibo2_lora_set(loras: &[Fibo2LoraSlot]) -> Result<Option<Arc<LoraSet>>> {
+    if loras.is_empty() {
+        return Ok(None);
+    }
+    let mut set = LoraSet::empty();
+    for slot in loras {
+        let mut adapter =
+            flux_2::load_flux2_turbo_lora_from_checkpoint(&slot.checkpoint, 1.0).map_err(|e| {
+                Error::Weights(format!(
+                    "failed to load Fibo 2.0 LoRA slot {:?} ({}): {e}",
+                    slot.slot_name, slot.sha256
+                ))
+            })?;
+        adapter.name = format!("{}:{}", slot.slot_name, slot.sha256);
+        set.push(adapter);
+    }
+    Ok(Some(Arc::new(set)))
+}
+
+fn to_llm_rgb(img: &RgbImage) -> Result<LlmRgbImage> {
+    LlmRgbImage::new(img.width as u32, img.height as u32, img.data.clone())
+}
+
+fn upsampler_llm_config(
+    base: &LlmClientConfig,
+    binding: &UpsamplerSlotBinding,
+    tag: &str,
+) -> LlmClientConfig {
+    let mut cfg = base.clone();
+    cfg.model_snapshot = Some(binding.0.clone());
+    cfg.model_store = binding.1.clone();
+    cfg.model_component = Some(binding.2.clone());
+    cfg.construction = format!("fibo2-{tag}");
+    cfg
+}
+
+/// Resolve the prompt caption Fibo 2.0 encodes (exact port of `packages/fibo-2/fibo_2/__init__.py::_caption`),
+/// invoking optional bound `upsampler` / `edit_upsampler` VLMs via `cozy-llama` `generate` mode.
+#[allow(clippy::too_many_arguments)]
+fn resolve_caption(
+    raw_prompt: &str,
+    edit_images: &[RgbImage],
+    extras: &Fibo2RequestExtras,
+    seed: u64,
+    llm_cfg: &LlmClientConfig,
+    upsampler_binding: Option<&UpsamplerSlotBinding>,
+    edit_upsampler_binding: Option<&UpsamplerSlotBinding>,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+) -> Result<String> {
+    let (rewritten, _, warning) = format_prompt_references(raw_prompt, &extras.reference_keys);
+    if let Some(w) = warning {
+        tracing::warn!("{w}");
+    }
+
+    // Already a JSON object? Validate edit_instruction when editing.
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&rewritten) {
+        if !edit_images.is_empty() && !map.contains_key("edit_instruction") {
+            return Err(Error::Config(
+                r#"an edit's JSON prompt needs an "edit_instruction": add one saying what to change, or send plain text"#
+                    .into(),
+            ));
+        }
+        return Ok(rewritten);
+    }
+
+    if !extras.prompt_upsampling || edit_images.len() > 1 {
+        return Ok(rewritten);
+    }
+
+    if edit_images.is_empty() {
+        let Some(binding) = upsampler_binding else {
+            return Ok(rewritten);
+        };
+        let cfg = upsampler_llm_config(llm_cfg, binding, "upsampler");
+        match resolve_fibo2_upsampler_caption(&cfg, llm_cache, &rewritten, None, seed)
+        {
+            Ok(cleaned) => Ok(cleaned),
+            Err(err) => {
+                tracing::warn!("fibo-2 prompt upsampler failed ({err}); sending prompt as typed");
+                Ok(rewritten)
+            }
+        }
+    } else {
+        let Some(binding) = edit_upsampler_binding else {
+            return Ok(rewritten);
+        };
+        let thumb =
+            BriaFibo2ImageProcessor::thumbnail_max_side(&edit_images[0], FIBO2_UPSAMPLER_IMAGE_SIZE)?;
+        let llm_img = to_llm_rgb(&thumb)?;
+        let cfg = upsampler_llm_config(llm_cfg, binding, "edit-upsampler");
+        match resolve_fibo2_upsampler_caption(
+            &cfg,
+            llm_cache,
+            &rewritten,
+            Some(llm_img),
+            seed,
+        ) {
+            Ok(cleaned) => Ok(cleaned),
+            Err(err) => {
+                tracing::warn!(
+                    "fibo-2 edit prompt upsampler failed ({err}); sending prompt as typed"
+                );
+                Ok(rewritten)
+            }
+        }
+    }
+}
+
+/// Shared Fibo 2.0 execution helper for both live CUDA GPU pipelines and CPU unit tests.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
+    request_id: &str,
+    pipeline: &mut Fibo2Pipeline,
+    params: &GenerationParams,
+    extras: &Fibo2RequestExtras,
+    llm_cfg: &LlmClientConfig,
+    upsampler_binding: Option<&UpsamplerSlotBinding>,
+    edit_upsampler_binding: Option<&UpsamplerSlotBinding>,
+    mut llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<(Vec<GeneratedImage>, bool, u64)> {
+    let t_start = Instant::now();
+    let layer_dim = pipeline.transformer().config.cap_feat_dim / 3;
+    if layer_dim == 0 || !pipeline.transformer().config.cap_feat_dim.is_multiple_of(3) {
+        return Err(Error::Config(format!(
+            "Fibo 2.0 cap_feat_dim ({}) must be a positive multiple of 3",
+            pipeline.transformer().config.cap_feat_dim
+        )));
+    }
+
+    // 1. Decode input edit images & optional binary mask.
+    let mut edit_images = Vec::with_capacity(extras.images.len());
+    for src in &extras.images {
+        let (w, h, rgb) = src.decode_rgb()?;
+        edit_images.push(
+            RgbImage::new(w as usize, h as usize, rgb)
+                .map_err(|e| Error::Config(format!("edit image: {e}")))?,
+        );
+    }
+    let mask_image = match extras.mask {
+        Some(ref m) => {
+            let (w, h, rgb) = m.decode_rgb()?;
+            Some(
+                RgbImage::new(w as usize, h as usize, rgb)
+                    .map_err(|e| Error::Config(format!("mask image: {e}")))?,
+            )
+        }
+        None => None,
+    };
+
+    // 2. Resolve optional VLM caption upsampling (per first seed).
+    let caption = resolve_caption(
+        &params.prompt,
+        &edit_images,
+        extras,
+        params.seed,
+        llm_cfg,
+        upsampler_binding,
+        edit_upsampler_binding,
+        llm_cache.as_deref_mut(),
+    )?;
+
+    // 3. Preprocess edit images into VAE crops + 768px Qwen3-VL copies.
+    let processor = BriaFibo2ImageProcessor::default();
+    let (vae_crops, te_edit_images) = processor.preprocess(
+        &edit_images,
+        Some(params.width),
+        Some(params.height),
+        mask_image.as_ref(),
+    )?;
+
+    // 4. Render 20px `text_render` glyph strips when enabled.
+    let text_render_strips: Vec<RgbImage> = if extras.render_text_images {
+        extract_text_render_strings(&caption)
+            .iter()
+            .map(|s| draw_text_image(s))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let has_text_images = !text_render_strips.is_empty();
+
+    // 5. Encode prompt (with edit + text images), optional T2I base prompt (without text images),
+    //    and optional negative prompt (when guidance > 1.0) through `cozy-llama`.
+    let (formatted_prompt, mut prompt_llm_images) = if !te_edit_images.is_empty() {
+        let p = prepare_edit_prompt(
+            &caption,
+            te_edit_images.len(),
+            has_text_images,
+            FIBO2_MTMD_MEDIA_MARKER,
+        );
+        let imgs = te_edit_images
+            .iter()
+            .map(to_llm_rgb)
+            .collect::<Result<Vec<_>>>()?;
+        (p, imgs)
+    } else {
+        let p = prepare_t2i_prompt(
+            &caption,
+            has_text_images.then_some(FIBO2_MTMD_MEDIA_MARKER),
+        );
+        (p, Vec::new())
+    };
+    for strip in &text_render_strips {
+        prompt_llm_images.push(to_llm_rgb(strip)?);
+    }
+
+    let prompt_bundles: Fibo2TextBundles = resolve_fibo2_bundles_cached(
+        llm_cfg,
+        llm_cache.as_deref_mut(),
+        extras.hidden_states_path.as_deref(),
+        &formatted_prompt,
+        prompt_llm_images,
+        layer_dim,
+    )?;
+
+    let base_bundles = if has_text_images && te_edit_images.is_empty() {
+        let base_prompt = prepare_t2i_prompt(&caption, Some(""));
+        Some(resolve_fibo2_bundles_cached(
+            llm_cfg,
+            llm_cache.as_deref_mut(),
+            None,
+            &base_prompt,
+            Vec::new(),
+            layer_dim,
+        )?)
+    } else {
+        None
+    };
+
+    let do_cfg = params.guidance_scale > 1.0;
+    let negative_bundles = if do_cfg {
+        let neg_raw = if !params.negative_prompt.is_empty() {
+            params.negative_prompt.as_str()
+        } else if te_edit_images.is_empty() {
+            FIBO2_T2I_NEGATIVE_PROMPT
+        } else {
+            FIBO2_DEFAULT_NEGATIVE_PROMPT
+        };
+        let neg_fmt = prepare_t2i_prompt(neg_raw, None);
+        Some(resolve_fibo2_bundles_cached(
+            llm_cfg,
+            llm_cache,
+            extras.negative_hidden_states_path.as_deref(),
+            &neg_fmt,
+            Vec::new(),
+            layer_dim,
+        )?)
+    } else {
+        None
+    };
+
+    // 6. Encode edit reference crops through shared `Flux2Vae`.
+    let context_latents = if vae_crops.is_empty() {
+        Vec::new()
+    } else {
+        pipeline.encode_reference_crops(&vae_crops)?
+    };
+
+    let cond = Fibo2DenoiseConditioning {
+        prompt: prompt_bundles,
+        base: base_bundles,
+        negative: negative_bundles,
+        context_latents,
+    };
+
+    let rows = (params.height / FIBO2_PIXEL_STRIDE) as usize;
+    let cols = (params.width / FIBO2_PIXEL_STRIDE) as usize;
+    let patch_c = pipeline.transformer().config.patch_channels();
+    let num_images = params.num_images.max(1);
+    let mut images = Vec::with_capacity(num_images as usize);
+
+    for img_idx in 0..num_images {
+        let img_seed = params.seed.wrapping_add(u64::from(img_idx));
+        let init_noise = deterministic_gaussian_f32(img_seed, rows * cols * patch_c);
+        let gen_params = Fibo2GenerateParams {
+            width: params.width,
+            height: params.height,
+            steps: params.steps,
+            guidance_scale: params.guidance_scale,
+            seed: img_seed,
+            text_images_max_noise_level: FIBO2_TEXT_IMAGES_MAX_NOISE_LEVEL,
+        };
+        let mut last_step = Instant::now();
+        let out = pipeline.generate_png(
+            &gen_params,
+            &cond,
+            init_noise,
+            |step, total| {
+                let step_ms = last_step.elapsed().as_secs_f64() * 1000.0;
+                last_step = Instant::now();
+                let _ = send_progress_frame(
+                    writer,
+                    request_id,
+                    "denoising",
+                    step as u64,
+                    total as u64,
+                    step_ms,
+                    1,
+                );
+            },
+            || cancel_flag.load(Ordering::Relaxed),
+        )?;
+        if out.cancelled {
+            return Ok((images, true, 0));
+        }
+
+        let encoded = match extras.output_format {
+            ImageFormat::Png => out.png_bytes,
+            other => encode_rgb_with_format(
+                &out.image.rgb8,
+                out.image.width,
+                out.image.height,
+                other,
+            )?,
+        };
+        images.push(GeneratedImage {
+            png_bytes: encoded,
+            width: out.image.width,
+            height: out.image.height,
+            seed: img_seed,
+        });
+    }
+
+    tracing::info!(
+        request_id,
+        width = params.width,
+        height = params.height,
+        steps = params.steps,
+        guidance = params.guidance_scale,
+        refs = edit_images.len(),
+        elapsed_ms = t_start.elapsed().as_millis() as u64,
+        "fibo-2 generation complete"
+    );
+
+    let peak_vram_bytes = 0u64;
+    let _ = FIBO2_TEXT_LAYER_DIM;
+    Ok((images, false, peak_vram_bytes))
+}
+
+/// Build the exact [`WarmRunnerKey`] for Bria Fibo 2.0 (`Fibo2Pipeline` + `Flux2Vae` + active
+/// caller PEFT LoRA slots + active DiT checkpoint, distinguishing Dev `full` vs Edit Turbo `model`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn build_fibo2_warm_key(
+    device: i32,
+    vram_budget_bytes: u64,
+    primary_sha256: &str,
+    vae_sha256: &str,
+    lora_digests: &[(String, String)],
+    quant_policy: QuantPolicy,
+) -> WarmRunnerKey {
+    let adapters = lora_digests
+        .iter()
+        .map(|(name, sha)| WarmAdapterKey::new(name.clone(), sha.clone(), "lora", 1.0));
+    WarmRunnerKey::new(
+        ModelFamily::Fibo2,
+        device,
+        vram_budget_bytes,
+        primary_sha256,
+        vae_sha256,
+        quant_policy,
+    )
+    .with_adapters(adapters)
+}
+
+/// Resident GPU runner for `ModelFamily::Fibo2` cached across warm invokes on `LoadedConstruction`.
+#[cfg(feature = "cuda")]
+pub(crate) struct WarmFibo2Runner {
+    engine: Arc<Engine>,
+    pipeline: Fibo2Pipeline,
+}
+
+/// Live CUDA GPU execution for `ModelFamily::Fibo2` backed by unified [`ConstructionWarmCache`].
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
+    request_id: &str,
+    dit_checkpoint: Arc<Checkpoint>,
+    vae_checkpoint: Option<Arc<Checkpoint>>,
+    lora_slots: &[Fibo2LoraSlot],
+    warm_cache: &ConstructionWarmCache,
+    device: i32,
+    vram_budget_bytes: u64,
+    sidecar_path: &Path,
+    params: &GenerationParams,
+    extras: &Fibo2RequestExtras,
+    llm_cfg: &LlmClientConfig,
+    upsampler_binding: Option<&UpsamplerSlotBinding>,
+    edit_upsampler_binding: Option<&UpsamplerSlotBinding>,
+    llm_cache: Option<&mut Option<CozyLlamaClient>>,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<(Vec<GeneratedImage>, bool, u64)> {
+    let vae_source = vae_checkpoint
+        .or_else(|| {
+            dit_checkpoint
+                .header()
+                .component("vae")
+                .is_some()
+                .then(|| Arc::clone(&dit_checkpoint))
+        })
+        .ok_or_else(|| {
+            Error::Config(
+                "Fibo 2.0 checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models"
+                    .into(),
+            )
+        })?;
+
+    let quant_policy = QuantPolicy::auto();
+    let lora_digests: Vec<(String, String)> = lora_slots
+        .iter()
+        .map(|s| (s.slot_name.clone(), s.sha256.clone()))
+        .collect();
+    let warm_key = build_fibo2_warm_key(
+        device,
+        vram_budget_bytes,
+        &dit_checkpoint.id().sha256,
+        &vae_source.id().sha256,
+        &lora_digests,
+        quant_policy.clone(),
+    );
+
+    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
+    if let Some(ev_dev) = evicted_device {
+        let _ = strassen::alloc::make_driver_room(ev_dev);
+    }
+    let mut warm = match cached {
+        Some(WarmRunner::Fibo2(runner)) => *runner,
+        _ => {
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(device)
+                    .with_sidecar_path(sidecar_path)
+                    .with_vmm_streaming(true)
+                    .with_vram_budget_bytes(vram_budget_bytes),
+            )?;
+
+            let dit_comp = dit_checkpoint
+                .component("transformer")
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let dit_cfg = Fibo2Config::from_component(dit_comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            let dit_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&dit_checkpoint),
+                "transformer",
+                quant_policy,
+            )?
+            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+            let transformer = BriaFibo2Transformer2DModel::load(&dit_cfg, &dit_loader)?;
+            let vae = Flux2Vae::from_checkpoint(Arc::clone(&engine), vae_source)?;
+
+            let mut pipeline = Fibo2Pipeline::new(Arc::clone(&engine), transformer).with_vae(vae);
+            if let Some(lora_set) = load_fibo2_lora_set(lora_slots)? {
+                pipeline = pipeline.with_loras(lora_set);
+            }
+            WarmFibo2Runner { engine, pipeline }
+        }
+    };
+
+    let res = execute_fibo2_with_pipeline(
+        request_id,
+        &mut warm.pipeline,
+        params,
+        extras,
+        llm_cfg,
+        upsampler_binding,
+        edit_upsampler_binding,
+        llm_cache,
+        cancel_flag,
+        writer,
+    );
+    let peak_vram_bytes = warm.engine.mem_info().map_or(0, |(used, _)| used);
+    if res.is_ok() {
+        warm_cache.insert(warm_key, WarmRunner::Fibo2(Box::new(warm)));
+    }
+    res.map(|(images, cancelled, _)| (images, cancelled, peak_vram_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::path::Path;
+
+    use executor_api::{Command, RESULT_DOCUMENT, read_frame, write_frame};
+    use fibo_2::{
+        BriaFibo2Transformer2DModel, FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES, Fibo2Config,
+        Fibo2Variant, Flux2Vae,
+    };
+    use platform::ipc::LocalListener;
+    use sdxl::vae::{VaeConfig, VaeDecoder, VaeEncoder};
+    use serde_json::json;
+    use strassen::engine::Engine;
+    use strassen::kernels::{QuantLane, SmArch};
+    use strassen::scheduler::bf16_bits_to_f32;
+    use strassen::v1::weights::WeightLoader;
+
+    use super::*;
+    use crate::llm_client::{
+        ExtractedHiddenStatesF32, LlmHiddenStateQuery, assemble_fibo2_bundles_from_15_layers_f32,
+    };
+
+    fn encode_f32_safetensors(seq_len: usize, hidden_dim: usize, vals: &[f32]) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let hdr = json!({
+            "__metadata__": {"captured_layers": "l_out-4,l_out-34"},
+            "hidden_states": {
+                "dtype": "F32",
+                "shape": [seq_len, hidden_dim],
+                "data_offsets": [0, raw.len()],
+            }
+        });
+        let mut hdr_bytes = serde_json::to_vec(&hdr).unwrap();
+        while !hdr_bytes.len().is_multiple_of(8) {
+            hdr_bytes.push(b' ');
+        }
+        let mut out = Vec::with_capacity(8 + hdr_bytes.len() + raw.len());
+        out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&hdr_bytes);
+        out.extend_from_slice(&raw);
+        out
+    }
+
+    fn spawn_mock_fibo2_cozy_llama(
+        listener: LocalListener,
+        layer_dim: usize,
+        seq_len: usize,
+        vlm_caption_json: String,
+        released: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let own = platform::process::Birth::own()
+                .and_then(|b| platform::process::Exact::open(&b))
+                .expect("open own process handle")
+                .expect("own process handle");
+            let Ok(Some(mut stream)) = listener.accept_unless(&own) else {
+                return;
+            };
+            let mut prepared: BTreeMap<String, String> = BTreeMap::new();
+            while let Ok(Some(raw)) = read_frame(&mut stream) {
+                let Ok(cmd) = Command::decode(&raw) else {
+                    break;
+                };
+                match cmd {
+                    Command::Hello => {
+                        let _ = write_frame(
+                            &mut stream,
+                            &json!({"reply": "hello", "ok": true, "runtime_version": "mock"}),
+                        );
+                    }
+                    Command::Start(_) => {
+                        let _ = write_frame(&mut stream, &json!({"reply": "start", "ok": true}));
+                    }
+                    Command::Load(_) => {
+                        let _ = write_frame(&mut stream, &json!({"reply": "load", "ok": true}));
+                    }
+                    Command::Release(rel) => {
+                        // Fire-and-forget: real `cozy-llama` returns `Ok(None)` with no reply frame.
+                        released
+                            .lock()
+                            .unwrap()
+                            .extend(rel.constructions);
+                    }
+                    Command::PrepareRequest(req) => {
+                        let mode = req
+                            .payload
+                            .0
+                            .get("mode")
+                            .and_then(Value::as_str)
+                            .unwrap_or("encode_hidden_states")
+                            .to_owned();
+                        prepared.insert(req.request_id.clone(), mode);
+                        let _ = write_frame(
+                            &mut stream,
+                            &json!({"reply": "prepare_request", "ok": true, "request_id": req.request_id}),
+                        );
+                    }
+                    Command::Invoke(inv) => {
+                        let mode = prepared
+                            .remove(&inv.request_id)
+                            .unwrap_or_else(|| inv.entrypoint.clone());
+                        if mode == "generate" {
+                            let doc = json!({
+                                "text": vlm_caption_json,
+                                "finish_reason": "stop",
+                            });
+                            std::fs::write(
+                                inv.spool.join(RESULT_DOCUMENT),
+                                serde_json::to_vec(&doc).unwrap(),
+                            )
+                            .unwrap();
+                        } else {
+                            let dim = FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES.len() * layer_dim;
+                            let vals: Vec<f32> = (0..(seq_len * dim))
+                                .map(|i| ((i as f32) * 0.11).sin() * 2.0 + 0.5)
+                                .collect();
+                            let st = encode_f32_safetensors(seq_len, dim, &vals);
+                            let fname = "tensor-hidden_states.safetensors";
+                            std::fs::write(inv.spool.join(fname), &st).unwrap();
+                            let doc = json!({
+                                "artifact": {"filename": fname},
+                                "captured_layers": FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES
+                                    .iter()
+                                    .map(|l| format!("l_out-{l}"))
+                                    .collect::<Vec<_>>(),
+                            });
+                            std::fs::write(
+                                inv.spool.join(RESULT_DOCUMENT),
+                                serde_json::to_vec(&doc).unwrap(),
+                            )
+                            .unwrap();
+                        }
+                        let _ = write_frame(
+                            &mut stream,
+                            &json!({
+                                "reply": "invoke",
+                                "ok": true,
+                                "request_id": inv.request_id,
+                                "outcome": {"terminal": "succeeded"},
+                            }),
+                        );
+                    }
+                    _ => {
+                        let _ = write_frame(&mut stream, &json!({"reply": "ok", "ok": true}));
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn fibo2_15_layer_f32_rmsnorm_bundle_assembly_and_query_schema() {
+        let q = LlmHiddenStateQuery::fibo2("hello", Vec::new(), Some(15 * 2560));
+        let p = q.to_prepare_payload();
+        assert_eq!(p["dtype"], "f32");
+        assert_eq!(p["max_layer"], 35);
+        assert_eq!(p["layers"].as_array().unwrap().len(), 15);
+        assert_eq!(p["layers"][0], 4);
+        assert_eq!(p["layers"][14], 34);
+        assert!(p["prompt"].as_str().unwrap().starts_with("<|im_start|>user\n"));
+
+        // Verify per-layer F32 unit-RMSNorm and 6-bundle mapping (bundle 0 == bundle 3 = [8,19,30]).
+        let layer_dim = 8usize;
+        let seq_len = 2usize;
+        let mut data = Vec::with_capacity(seq_len * 15 * layer_dim);
+        for s in 0..seq_len {
+            for u in 0..15 {
+                let scale = (u as f32) + 1.0 + (s as f32) * 0.5;
+                for c in 0..layer_dim {
+                    data.push(((c as f32) + 1.0) * scale);
+                }
+            }
+        }
+        let raw = ExtractedHiddenStatesF32 {
+            data_f32: data,
+            seq_len,
+            hidden_dim: 15 * layer_dim,
+            captured_layers: Vec::new(),
+        };
+        let bundles = assemble_fibo2_bundles_from_15_layers_f32(&raw, layer_dim).unwrap();
+        assert_eq!(bundles.seq_len, seq_len);
+        assert_eq!(bundles.cap_feat_dim, 3 * layer_dim);
+        // Bundle 0 ([8, 19, 30]) and Bundle 3 ([8, 19, 30]) must be bit-identical!
+        assert_eq!(bundles.bundles_bf16[0], bundles.bundles_bf16[3]);
+        // Every normalized layer slice must have RMS ≈ 1.0!
+        let b0 = &bundles.bundles_bf16[0];
+        let first_slice: Vec<f32> = b0[..layer_dim * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b)))
+            .collect();
+        let rms = (first_slice.iter().map(|v| v * v).sum::<f32>() / layer_dim as f32).sqrt();
+        assert!((rms - 1.0).abs() < 0.02, "unit RMSNorm expected ~1.0, got {rms}");
+    }
+
+    #[test]
+    fn fibo2_request_parsing_vlm_upsampling_and_end_to_end_cpu_pipeline() {
+        // 1. Parse canvas box `image` payload with structured `Prompt[Image]` references
+        let extras = Fibo2RequestExtras::from_payload(
+            &json!({
+                "instructions": {
+                    "text": "Put <cat.1> on <sofa.2>",
+                    "references": {
+                        "cat.1": {"type": "image", "data_uri": "data:image/png;base64,AA=="},
+                        "sofa.2": {"type": "image", "data_uri": "data:image/png;base64,AA=="}
+                    }
+                },
+                "turbo": false,
+                "prompt_upsampling": true,
+                "output_format": "png"
+            }),
+            "image",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(extras.is_canvas_box);
+        assert_eq!(extras.images.len(), 2);
+        assert_eq!(extras.reference_keys, vec!["cat.1", "sofa.2"]);
+
+        // 1b. Parse array-form `Prompt[Image]` references matching `e2e/cpu/tiny/fibo_2.py`
+        //     where `"file"` is omitted at PrepareRequest and bound in `Invoke.inputs`.
+        let mut array_extras = Fibo2RequestExtras::from_payload(
+            &json!({
+                "prompt": {
+                    "text": "<fox> on <snow>",
+                    "references": [
+                        {"key": "fox", "type": "image"},
+                        {"key": "note", "type": "text"},
+                        {"key": "snow", "type": "image"}
+                    ]
+                },
+                "megapixels": 0.25,
+                "prompt_upsampling": false
+            }),
+            "generate_turbo",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(array_extras.reference_keys, vec!["fox", "snow"]);
+        assert_eq!(array_extras.images.len(), 2);
+        let mut invoke_inputs = BTreeMap::new();
+        invoke_inputs.insert(
+            "prompt.references.0.file".to_owned(),
+            PathBuf::from("/tmp/fox.png"),
+        );
+        invoke_inputs.insert(
+            "prompt.references.2.file".to_owned(),
+            PathBuf::from("/tmp/snow.png"),
+        );
+        array_extras.resolve_inputs(&invoke_inputs);
+        assert!(matches!(
+            &array_extras.images[0],
+            ImageInputSource::Path(p) if p == Path::new("/tmp/fox.png")
+        ));
+        assert!(matches!(
+            &array_extras.images[1],
+            ImageInputSource::Path(p) if p == Path::new("/tmp/snow.png")
+        ));
+
+        // 1c. Array-form `instructions.references` on the `"image"` canvas box uses `instructions.*` prefix
+        let mut box_array = Fibo2RequestExtras::from_payload(
+            &json!({
+                "instructions": {
+                    "text": "give <fox> a hat",
+                    "references": [{"key": "fox", "type": "image"}]
+                },
+                "turbo": true
+            }),
+            "image",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(box_array.is_canvas_box);
+        assert_eq!(box_array.reference_keys, vec!["fox"]);
+        let mut box_inputs = BTreeMap::new();
+        box_inputs.insert(
+            "instructions.references.0.file".to_owned(),
+            PathBuf::from("/tmp/box_fox.png"),
+        );
+        box_array.resolve_inputs(&box_inputs);
+        assert!(matches!(
+            &box_array.images[0],
+            ImageInputSource::Path(p) if p == Path::new("/tmp/box_fox.png")
+        ));
+
+        // 2. End-to-end live mock `cozy-llama` (both VLM `generate` + 15-layer F32
+        //    `encode_hidden_states` with `text_render` glyph strip!) + tiny CPU Fibo2Pipeline + Flux2Vae!
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("fibo2-llm.ipc");
+        let listener = LocalListener::bind(&sock).unwrap();
+        let released = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let vlm_json = json!({
+            "short_description": "A red neon sign reading OPEN",
+            "text_render": [{"text": "OPEN"}],
+            "pickascore": 0.90,
+            "aesthetic_score": 7.7
+        })
+        .to_string();
+        let srv = spawn_mock_fibo2_cozy_llama(listener, 8, 6, vlm_json, Arc::clone(&released));
+
+        let llm_cfg = LlmClientConfig {
+            endpoint: Some(sock),
+            spool_root: Some(dir.path().to_path_buf()),
+            ..LlmClientConfig::default()
+        };
+        let upsampler_slot = (
+            PathBuf::from("sha256:upsampler"),
+            None,
+            "model".to_owned(),
+        );
+
+        let engine = Engine::cpu(SmArch::Sm89);
+        let dit_cfg = Fibo2Config {
+            variant: Fibo2Variant::Custom,
+            in_channels: 4,
+            patch_size: 2,
+            dim: 32,
+            n_layers: 6,
+            n_refiner_layers: 2,
+            n_heads: 2,
+            norm_eps: 1e-5,
+            cap_feat_dim: 24, // 3 * 8
+            ffn_hidden_dim: 64,
+            adaln_embed_dim: 16,
+            timestep_mid_dim: 32,
+            injection_layer_ids: vec![1, 2, 3, 4, 5],
+            perceiver_num_layers: 2,
+            min_num_gist_tokens: 4,
+            max_num_gist_tokens: 8,
+            gist_step: 2,
+            gist_min_text_len: 4,
+            gist_max_text_len: 16,
+            rope_theta: 256.0,
+            t_scale: 1000.0,
+            axes_dims: [4, 6, 6],
+            axes_lens: [64, 32, 32],
+        };
+        let dit_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 11);
+        let transformer = BriaFibo2Transformer2DModel::load(&dit_cfg, &dit_loader).unwrap();
+
+        let vae_cfg = VaeConfig {
+            latent_channels: 4,
+            block_out_channels: vec![8, 8, 8, 8],
+            layers_per_block: 1,
+            norm_num_groups: 4,
+            has_batch_norm: false,
+            ..VaeConfig::flux2()
+        };
+        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 22);
+        let vae_dec = VaeDecoder::load(vae_cfg.clone(), &vae_loader).unwrap();
+        let vae_enc = VaeEncoder::load(vae_cfg.clone(), &vae_loader).unwrap();
+        let vae = Flux2Vae::new(vae_cfg, Some(vae_enc), Some(vae_dec), None, None).unwrap();
+
+        let mut pipe = Fibo2Pipeline::new(Arc::clone(&engine), transformer).with_vae(vae);
+        let params = GenerationParams {
+            prompt: "a neon sign saying OPEN".into(),
+            negative_prompt: String::new(),
+            width: 32,
+            height: 32,
+            steps: 2,
+            guidance_scale: 5.0,
+            seed: 42,
+            num_images: 1,
+            turbo: false,
+            aspect_ratio: None,
+        };
+        let t2i_extras = Fibo2RequestExtras::default();
+        let mut cache: Option<CozyLlamaClient> = None;
+        let mut progress_sink = Cursor::new(Vec::<u8>::new());
+        let (images, cancelled, _) = execute_fibo2_with_pipeline(
+            "req-fibo2-test",
+            &mut pipe,
+            &params,
+            &t2i_extras,
+            &llm_cfg,
+            Some(&upsampler_slot),
+            None,
+            Some(&mut cache),
+            Arc::new(AtomicBool::new(false)),
+            &mut progress_sink,
+        )
+        .expect("end-to-end fibo2 pipeline");
+        drop(cache);
+        let _ = srv.join();
+
+        // Switching from `fibo2-upsampler` to `default` (text_encoder) MUST have released the
+        // old upsampler construction so `cozy-llama` drops its VRAM cleanly!
+        assert!(
+            released
+                .lock()
+                .unwrap()
+                .contains(&"fibo2-upsampler".to_owned()),
+            "expected Command::Release for fibo2-upsampler before loading text_encoder, got {:?}",
+            released.lock().unwrap()
+        );
+
+        assert!(!cancelled);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].width, 32);
+        assert_eq!(images[0].height, 32);
+        assert!(images[0].png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+}

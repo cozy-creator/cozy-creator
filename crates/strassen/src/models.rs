@@ -25,6 +25,8 @@ pub enum ModelFamily {
     Sdxl,
     Krea2,
     MossImage,
+    #[serde(rename = "fibo-2")]
+    Fibo2,
     RelayVsr,
     BiRefNet,
     UpscaleDat2,
