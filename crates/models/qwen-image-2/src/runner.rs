@@ -16,7 +16,7 @@ use strassen::models::ModelFamily;
 use strassen::nn::{
     AttnSpec, Attention, GateMode, KvCacheOp, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable,
     cat, copy_into, euler_step_in_place, gate_residual_in_place_with_mode, gelu_tanh, silu,
-    swiglu_split, to_dtype,
+    to_dtype,
 };
 use strassen::ops::{AttnBackend, BenchWeightLane};
 use strassen::scheduler::f32_to_bf16_bits;
@@ -311,17 +311,19 @@ impl QwenImage2Block {
             let n_t = ln.forward_adaln_opt(s, h_target, None, &m.scale1_t)?;
             let n_all = cat(s, &[&n_p, &n_t], 0)?;
 
+            let prep_qkv =
+                Linear::prepare_int8_input(s, &n_all, &[&self.to_q, &self.to_k, &self.to_v])?;
             let mut q = self
                 .to_q
-                .forward(s, &n_all)?
+                .forward_prepared(s, &prep_qkv)?
                 .view([1, s_total, self.attn.heads, self.attn.head_dim])?;
             let mut k = self
                 .to_k
-                .forward(s, &n_all)?
+                .forward_prepared(s, &prep_qkv)?
                 .view([1, s_total, self.attn.heads, self.attn.head_dim])?;
             let v = self
                 .to_v
-                .forward(s, &n_all)?
+                .forward_prepared(s, &prep_qkv)?
                 .view([1, s_total, self.attn.heads, self.attn.head_dim])?;
             rope_full.apply_qk_in_place(s, &mut q, &mut k, Some(&self.norm_q), Some(&self.norm_k))?;
 
@@ -378,10 +380,11 @@ impl QwenImage2Block {
             let m_p = ln.forward_adaln_opt(s, h_prefix, None, &m.scale2_p)?;
             let m_t = ln.forward_adaln_opt(s, h_target, None, &m.scale2_t)?;
             let m_all = cat(s, &[&m_p, &m_t], 0)?;
-            let gate = self.gate_layer.forward(s, &m_all)?;
-            let up = self.mlp_proj.forward(s, &m_all)?;
-            let act = swiglu_split(s, &gate, &up)?;
-            let mlp = self.mlp_out.forward(s, &act)?;
+            let prep_mlp =
+                Linear::prepare_int8_input(s, &m_all, &[&self.gate_layer, &self.mlp_proj])?;
+            let gate = self.gate_layer.forward_prepared(s, &prep_mlp)?;
+            let up = self.mlp_proj.forward_prepared(s, &prep_mlp)?;
+            let mlp = self.mlp_out.forward_swiglu_split(s, &gate, &up)?;
 
             gate_residual_in_place_with_mode(
                 s,
@@ -426,17 +429,19 @@ impl QwenImage2Block {
             let n_t = ln.forward_adaln_opt(s, h_target, None, &m.scale1_t)?;
             let n_all = cat(s, &[&n_p, &n_t], 0)?;
 
+            let prep_qkv =
+                Linear::prepare_int8_input(s, &n_all, &[&self.to_q, &self.to_k, &self.to_v])?;
             let mut q = self
                 .to_q
-                .forward(s, &n_all)?
+                .forward_prepared(s, &prep_qkv)?
                 .view([1, s_total, self.attn.heads, self.attn.head_dim])?;
             let mut k = self
                 .to_k
-                .forward(s, &n_all)?
+                .forward_prepared(s, &prep_qkv)?
                 .view([1, s_total, self.attn.heads, self.attn.head_dim])?;
             let v = self
                 .to_v
-                .forward(s, &n_all)?
+                .forward_prepared(s, &prep_qkv)?
                 .view([1, s_total, self.attn.heads, self.attn.head_dim])?;
             rope_full.apply_qk_in_place(s, &mut q, &mut k, Some(&self.norm_q), Some(&self.norm_k))?;
 
@@ -491,10 +496,11 @@ impl QwenImage2Block {
             let m_p = ln.forward_adaln_opt(s, h_prefix, None, &m.scale2_p)?;
             let m_t = ln.forward_adaln_opt(s, h_target, None, &m.scale2_t)?;
             let m_all = cat(s, &[&m_p, &m_t], 0)?;
-            let gate = self.gate_layer.forward(s, &m_all)?;
-            let up = self.mlp_proj.forward(s, &m_all)?;
-            let act = swiglu_split(s, &gate, &up)?;
-            let mlp = self.mlp_out.forward(s, &act)?;
+            let prep_mlp =
+                Linear::prepare_int8_input(s, &m_all, &[&self.gate_layer, &self.mlp_proj])?;
+            let gate = self.gate_layer.forward_prepared(s, &prep_mlp)?;
+            let up = self.mlp_proj.forward_prepared(s, &prep_mlp)?;
+            let mlp = self.mlp_out.forward_swiglu_split(s, &gate, &up)?;
 
             gate_residual_in_place_with_mode(
                 s,
@@ -532,17 +538,19 @@ impl QwenImage2Block {
 
         ctx.scope(|s| {
             let n = ln.forward_adaln_opt(s, h_target, None, &m.scale1_t)?;
+            let prep_qkv =
+                Linear::prepare_int8_input(s, &n, &[&self.to_q, &self.to_k, &self.to_v])?;
             let mut q = self
                 .to_q
-                .forward(s, &n)?
+                .forward_prepared(s, &prep_qkv)?
                 .view([1, t_len, self.attn.heads, self.attn.head_dim])?;
             let mut k = self
                 .to_k
-                .forward(s, &n)?
+                .forward_prepared(s, &prep_qkv)?
                 .view([1, t_len, self.attn.heads, self.attn.head_dim])?;
             let v = self
                 .to_v
-                .forward(s, &n)?
+                .forward_prepared(s, &prep_qkv)?
                 .view([1, t_len, self.attn.heads, self.attn.head_dim])?;
             rope_target.apply_qk_in_place(
                 s,
@@ -570,10 +578,11 @@ impl QwenImage2Block {
             gate_residual_in_place_with_mode(s, h_target, &proj, Some(&m.gate1_t), GateMode::Tanh)?;
 
             let n2 = ln.forward_adaln_opt(s, h_target, None, &m.scale2_t)?;
-            let gate = self.gate_layer.forward(s, &n2)?;
-            let up = self.mlp_proj.forward(s, &n2)?;
-            let act = swiglu_split(s, &gate, &up)?;
-            let mlp = self.mlp_out.forward(s, &act)?;
+            let prep_mlp =
+                Linear::prepare_int8_input(s, &n2, &[&self.gate_layer, &self.mlp_proj])?;
+            let gate = self.gate_layer.forward_prepared(s, &prep_mlp)?;
+            let up = self.mlp_proj.forward_prepared(s, &prep_mlp)?;
+            let mlp = self.mlp_out.forward_swiglu_split(s, &gate, &up)?;
             gate_residual_in_place_with_mode(s, h_target, &mlp, Some(&m.gate2_t), GateMode::Tanh)
         })
     }

@@ -344,20 +344,6 @@ pub fn build_krea2_rope(
     )
 }
 
-/// Expand `[B, S, H_kv, D]` K/V heads to `[B, S, H, D]` via GPU-native `unsqueeze + cat + view`
-/// (`repeat_interleave(H / H_kv, dim=2)`), used on CUDA where sidecar SDPA expects `H_kv == H`.
-fn expand_gqa_kv(ctx: &StepCtx, x: &Tensor, num_heads: usize) -> Result<Tensor> {
-    let (b, seq, kv_heads, head_dim) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
-    if kv_heads == num_heads {
-        return Ok(x.clone());
-    }
-    let groups = num_heads / kv_heads;
-    let x_u = x.unsqueeze(3)?;
-    let refs: Vec<&Tensor> = vec![&x_u; groups];
-    let repeated = nn::cat(ctx, &refs, 3)?;
-    repeated.view([b, seq, num_heads, head_dim])
-}
-
 /// Krea 2 gated multi-head / grouped-query self-attention with zero-centered QK-RMSNorm
 /// and elementwise `sigmoid(to_gate(x))` output gate.
 #[derive(Debug, Clone)]
@@ -430,10 +416,15 @@ impl Krea2Attention {
             )));
         }
         ctx.scoped_out([b, seq, self.dim], x.dtype(), |s, out| {
-            let q_lin = self.to_q.forward(s, x)?;
-            let k_lin = self.to_k.forward(s, x)?;
-            let v_lin = self.to_v.forward(s, x)?;
-            let gate = self.to_gate.forward(s, x)?;
+            let prep = Linear::prepare_int8_input(
+                s,
+                x,
+                &[&self.to_q, &self.to_k, &self.to_v, &self.to_gate],
+            )?;
+            let q_lin = self.to_q.forward_prepared(s, &prep)?;
+            let k_lin = self.to_k.forward_prepared(s, &prep)?;
+            let v_lin = self.to_v.forward_prepared(s, &prep)?;
+            let gate = self.to_gate.forward_prepared(s, &prep)?;
 
             let q_4d = q_lin.view([b, seq, self.num_heads, self.head_dim])?;
             let k_4d = k_lin.view([b, seq, self.num_kv_heads, self.head_dim])?;
@@ -456,14 +447,8 @@ impl Krea2Attention {
                 spec = spec.with_row_bias(bias);
             }
 
-            let attn_4d = if s.engine().is_cuda() && self.num_kv_heads != self.num_heads {
-                let k_exp = expand_gqa_kv(s, &k, self.num_heads)?;
-                let v_exp = expand_gqa_kv(s, &v_4d, self.num_heads)?;
-                Attention::new(self.num_heads, self.head_dim)
-                    .forward(s, &q, &k_exp, &v_exp, spec)?
-            } else {
-                self.attn.forward(s, &q, &k, &v_4d, spec)?
-            };
+            // Native cuDNN 9 GQA on CUDA (zero KV expansion) with transparent fallback in Attention.
+            let attn_4d = self.attn.forward(s, &q, &k, &v_4d, spec)?;
 
             let attn_flat = attn_4d.view([b, seq, self.dim])?;
             let gated = nn::sigmoid_mul(s, &attn_flat, &gate)?;
@@ -514,10 +499,10 @@ impl Krea2SwiGLU {
             )));
         }
         ctx.scoped_out([b, seq, self.dim], x.dtype(), |s, out| {
-            let g = self.gate.forward(s, x)?;
-            let u = self.up.forward(s, x)?;
-            let act = nn::swiglu_split(s, &g, &u)?;
-            self.down.forward_into(s, &act, out)
+            let prep = Linear::prepare_int8_input(s, x, &[&self.gate, &self.up])?;
+            let g = self.gate.forward_prepared(s, &prep)?;
+            let u = self.up.forward_prepared(s, &prep)?;
+            self.down.forward_swiglu_split_into(s, &g, &u, out)
         })
     }
 }

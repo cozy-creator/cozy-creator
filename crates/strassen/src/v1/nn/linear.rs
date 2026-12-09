@@ -8,9 +8,10 @@
 
 #![forbid(unsafe_code)]
 
+use crate::kernels::QuantLane;
 use crate::v1::ctx::StepCtx;
 use crate::v1::nn::norm::{LayerNorm, RMSNorm};
-use crate::v1::nn::ops::{contiguous, gelu_tanh, silu, situ, swiglu};
+use crate::v1::nn::ops::{contiguous, gelu_tanh, silu, situ, swiglu, swiglu_split};
 #[cfg(feature = "cuda")]
 use crate::v1::tensor::DType;
 use crate::v1::tensor::Tensor;
@@ -20,9 +21,9 @@ use crate::{Error, Result};
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::CozyInt8Prologue;
 #[cfg(feature = "cuda")]
-use crate::kernels::QuantLane;
-#[cfg(feature = "cuda")]
 use crate::ops::gpu as gpu_ops;
+#[cfg(feature = "cuda")]
+use crate::ops::{Int8GemmBackend, QuantKernelCapabilities, select_int8_gemm_backend};
 #[cfg(feature = "cuda")]
 use crate::tensor::TensorView;
 #[cfg(feature = "cuda")]
@@ -52,12 +53,184 @@ pub enum LinearPrologue<'a> {
     SwiGlu {
         gate_first: bool,
     },
+    /// Split SwiGLU (`silu(gate) * up`) where the primary `x` input is `gate` (`[..., K]`) and
+    /// `up` is a separate `[..., K]` tensor of identical shape and dtype, fusing directly into
+    /// `CozyInt8Prologue::ACT_SWIGLU` (`up != null`) on quantized lanes without materializing an
+    /// intermediate `[..., K]` BF16 buffer.
+    SwiGluSplit {
+        up: &'a Tensor,
+    },
     /// Gated SiTU (`(4 * tanh(g/4) * sig(g)) * (25 * tanh(u/25))`) over packed `[..., 2 * K]`
     /// laid out as `[up | gate]` (`up = x[..., :K]`, `gate = x[..., K:]`), matching
     /// `CozyInt8Prologue::ACT_SITU`.
     SiTU,
     GeluTanh,
     Silu,
+}
+
+/// Reusable pre-quantized ConvRot-256 INT8 activation (`q_act [M, K] I8`, `act_scales [M] F32`)
+/// shared across multiple sibling `Int8ConvRot` / `W4A8ConvRot` [`Linear`] projections that read
+/// the exact same input activation `x` (e.g. `to_q`/`to_k`/`to_v` or `gate_proj`/`up_proj`),
+/// running Hadamard-256 rotation + INT8 quantization **once** instead of 2–4×.
+///
+/// On CPU, BF16, FP8, NVFP4, SVDQ, `Sm103`, or low-batch `M <= 4` GEMV shapes, this transparently
+/// holds `x` without allocating INT8 scratch so sibling [`Linear::forward_prepared`] calls incur
+/// zero overhead.
+#[derive(Debug, Clone)]
+pub struct PreparedInt8Input {
+    x: Tensor,
+    k: usize,
+    #[cfg(feature = "cuda")]
+    q_act: Option<Tensor>,
+    #[cfg(feature = "cuda")]
+    act_scales: Option<Tensor>,
+}
+
+impl PreparedInt8Input {
+    /// Pre-quantize `x` via ConvRot-256 FWHT + INT8 scaling once when executing on CUDA with a
+    /// supported INT8 GEMM shape (`M > 4` / non-GEMV, `K % 256 == 0`, `K <= 32768`, BF16/FP16).
+    /// On CPU or unsupported shapes/lanes, wraps `x` cleanly without INT8 scratch allocation.
+    pub fn prepare(ctx: &StepCtx, x: &Tensor) -> Result<Self> {
+        x.validate_live()?;
+        if x.ndim() == 0 {
+            return Err(Error::Config(
+                "PreparedInt8Input requires rank >= 1 input tensor".into(),
+            ));
+        }
+        let k = x.dim(-1)?;
+        let m = x.numel() / k;
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            let cuda = ctx.engine().cuda_inner()?;
+            let arch = ctx.engine().arch();
+            let caps = QuantKernelCapabilities::from_ops(cuda.ops());
+            let is_half_or_bf16 = matches!(x.dtype(), DType::Bf16 | DType::Fp16);
+            let use_prequant = is_half_or_bf16
+                && matches!(
+                    select_int8_gemm_backend(arch, m, k, false, true, caps),
+                    Some(
+                        Int8GemmBackend::TmaWgmma
+                            | Int8GemmBackend::TmaTcgen05
+                            | Int8GemmBackend::MmaSyncSm80
+                    )
+                );
+            if use_prequant {
+                let x_c = contiguous(ctx, x)?;
+                let q_act = ctx.alloc([m, k], DType::I8)?;
+                let act_scales = ctx.alloc([m], DType::F32)?;
+                let x_view = TensorView::new(cuda.resolve_va(&x_c)?, x_c.dtype(), vec![m, k])?;
+                let q_view = TensorView::new(cuda.resolve_va(&q_act)?, DType::I8, vec![m, k])?;
+                let as_view = TensorView::new(cuda.resolve_va(&act_scales)?, DType::F32, vec![m])?;
+                gpu_ops::quantize_int8_convrot(
+                    cuda.ops(),
+                    arch,
+                    &x_view,
+                    &q_view,
+                    &as_view,
+                    None,
+                    cuda.compute_stream(),
+                )?;
+                return Ok(Self {
+                    x: x_c,
+                    k,
+                    q_act: Some(q_act),
+                    act_scales: Some(act_scales),
+                });
+            }
+            return Ok(Self {
+                x: x.clone(),
+                k,
+                q_act: None,
+                act_scales: None,
+            });
+        }
+
+        let _ = (ctx, m);
+        Ok(Self {
+            x: x.clone(),
+            k,
+            #[cfg(feature = "cuda")]
+            q_act: None,
+            #[cfg(feature = "cuda")]
+            act_scales: None,
+        })
+    }
+
+    /// Pre-quantize `x` once if and only if at least two sibling `linears` will execute on a
+    /// ConvRot-256 INT8 activation lane (`Int8ConvRot` or `W4A8ConvRot`) on CUDA. When fewer than
+    /// two siblings use ConvRot-256 (e.g. BF16, FP8, NVFP4, `Sm103`, or CPU), avoids all scratch
+    /// allocation and quantization work.
+    pub fn for_linears(ctx: &StepCtx, x: &Tensor, linears: &[&Linear]) -> Result<Self> {
+        x.validate_live()?;
+        if x.ndim() == 0 {
+            return Err(Error::Config(
+                "PreparedInt8Input::for_linears requires rank >= 1 input tensor".into(),
+            ));
+        }
+        let k = x.dim(-1)?;
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            let arch = ctx.engine().arch();
+            let policy = ctx.quant_policy();
+            let convrot_siblings = linears
+                .iter()
+                .filter(|lin| {
+                    lin.quantizable
+                        && lin.in_features == k
+                        && matches!(
+                            policy.resolve_lane(lin.weight_key(), lin.weight.lane, arch),
+                            QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot
+                        )
+                })
+                .count();
+            if convrot_siblings >= 2 {
+                return Self::prepare(ctx, x);
+            }
+            return Ok(Self {
+                x: x.clone(),
+                k,
+                q_act: None,
+                act_scales: None,
+            });
+        }
+
+        let _ = (ctx, linears);
+        Ok(Self {
+            x: x.clone(),
+            k,
+            #[cfg(feature = "cuda")]
+            q_act: None,
+            #[cfg(feature = "cuda")]
+            act_scales: None,
+        })
+    }
+
+    /// Underlying activation tensor `[..., K]`.
+    #[inline]
+    pub fn tensor(&self) -> &Tensor {
+        &self.x
+    }
+
+    /// Input feature width `K`.
+    #[inline]
+    pub fn in_features(&self) -> usize {
+        self.k
+    }
+
+    /// Whether ConvRot-256 INT8 `(q_act, act_scales)` buffers were materialized for reuse.
+    #[inline]
+    pub fn is_prequantized(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.q_act.is_some() && self.act_scales.is_some()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
 }
 
 /// Unified linear projection `[..., in_features] -> [..., out_features]` supporting dense BF16/FP16,
@@ -93,6 +266,133 @@ impl Linear {
     /// Execute `[..., in_features] -> [..., out_features]` directly into caller-provided `out`.
     pub fn forward_into(&self, ctx: &StepCtx, x: &Tensor, out: &mut Tensor) -> Result<()> {
         self.forward_with_prologue_into(ctx, x, LinearPrologue::None, out)
+    }
+
+    /// Prepare a shared ConvRot-256 INT8 activation once for multiple sibling [`Linear`] layers
+    /// reading the same input `x` (e.g. `to_q`/`to_k`/`to_v` or `gate`/`up`).
+    pub fn prepare_int8_input(
+        ctx: &StepCtx,
+        x: &Tensor,
+        siblings: &[&Linear],
+    ) -> Result<PreparedInt8Input> {
+        PreparedInt8Input::for_linears(ctx, x, siblings)
+    }
+
+    /// Execute `[..., in_features] -> [..., out_features]` reusing a [`PreparedInt8Input`]
+    /// (skipping redundant ConvRot-256 FWHT + INT8 quantization on `Int8ConvRot`/`W4A8ConvRot`).
+    pub fn forward_prepared(
+        &self,
+        ctx: &StepCtx,
+        prepared: &PreparedInt8Input,
+    ) -> Result<Tensor> {
+        prepared.x.validate_live()?;
+        let out_shape = self.validated_out_shape(&prepared.x, &LinearPrologue::None)?;
+        ctx.scoped_out(out_shape, prepared.x.dtype(), |s, out| {
+            self.forward_prepared_into(s, prepared, out)
+        })
+    }
+
+    /// Execute `[..., in_features] -> [..., out_features]` into caller-provided `out`, reusing a
+    /// [`PreparedInt8Input`] when available.
+    pub fn forward_prepared_into(
+        &self,
+        ctx: &StepCtx,
+        prepared: &PreparedInt8Input,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        prepared.x.validate_live()?;
+        out.validate_live()?;
+        let expected_out = self.validated_out_shape(&prepared.x, &LinearPrologue::None)?;
+        if out.shape() != expected_out.as_slice() {
+            return Err(Error::Config(format!(
+                "Linear {:?} forward_prepared_into output shape mismatch: expected {:?}, got {:?}",
+                self.name(),
+                expected_out.as_slice(),
+                out.shape()
+            )));
+        }
+        if out.dtype() != prepared.x.dtype() {
+            return Err(Error::Config(format!(
+                "Linear {:?} dtype mismatch: x={}, out={}",
+                self.name(),
+                prepared.x.dtype(),
+                out.dtype()
+            )));
+        }
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda()
+            && let (Some(q_act), Some(act_scales)) = (&prepared.q_act, &prepared.act_scales)
+        {
+            let arch = ctx.engine().arch();
+            let effective_lane = if self.quantizable {
+                ctx.quant_policy()
+                    .resolve_lane(self.weight_key(), self.weight.lane, arch)
+            } else {
+                QuantLane::Bf16
+            };
+            if matches!(
+                effective_lane,
+                QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot
+            ) {
+                return self.forward_prepared_cuda_into(
+                    ctx,
+                    &prepared.x,
+                    q_act,
+                    act_scales,
+                    effective_lane,
+                    out,
+                );
+            }
+        }
+
+        self.forward_into(ctx, &prepared.x, out)
+    }
+
+    /// Execute fused packed SwiGLU (`silu(gate) * up`) prologue + linear projection over `[..., 2 * K]`.
+    /// When `gate_first == false` (`[up | gate]`), fuses directly into `CozyInt8Prologue::ACT_SWIGLU`
+    /// on quantized lanes.
+    pub fn forward_with_swiglu_prologue(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        gate_first: bool,
+    ) -> Result<Tensor> {
+        self.forward_with_prologue(ctx, x, LinearPrologue::SwiGlu { gate_first })
+    }
+
+    /// Execute fused packed SwiGLU prologue + linear projection directly into `out`.
+    pub fn forward_with_swiglu_prologue_into(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        gate_first: bool,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        self.forward_with_prologue_into(ctx, x, LinearPrologue::SwiGlu { gate_first }, out)
+    }
+
+    /// Execute fused split SwiGLU (`silu(gate) * up`) + linear projection over separate `[..., K]`
+    /// `gate` and `up` tensors, fusing directly into `CozyInt8Prologue::ACT_SWIGLU` (`up != null`)
+    /// on quantized lanes without materializing an intermediate `[..., K]` BF16 buffer.
+    pub fn forward_swiglu_split(
+        &self,
+        ctx: &StepCtx,
+        gate: &Tensor,
+        up: &Tensor,
+    ) -> Result<Tensor> {
+        self.forward_with_prologue(ctx, gate, LinearPrologue::SwiGluSplit { up })
+    }
+
+    /// Execute fused split SwiGLU (`silu(gate) * up`) + linear projection directly into `out`.
+    pub fn forward_swiglu_split_into(
+        &self,
+        ctx: &StepCtx,
+        gate: &Tensor,
+        up: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        self.forward_with_prologue_into(ctx, gate, LinearPrologue::SwiGluSplit { up }, out)
     }
 
     /// Execute fused prologue + linear projection into a newly allocated scratch tensor.
@@ -164,6 +464,20 @@ impl Linear {
                         self.name()
                     ))
                 })?
+            }
+            LinearPrologue::SwiGluSplit { up } => {
+                up.validate_live()?;
+                if up.shape() != x.shape() || up.dtype() != x.dtype() {
+                    return Err(Error::Config(format!(
+                        "Linear {:?} SwiGluSplit gate/up mismatch: gate={:?} ({}), up={:?} ({})",
+                        self.name(),
+                        x.shape(),
+                        x.dtype(),
+                        up.shape(),
+                        up.dtype()
+                    )));
+                }
+                self.in_features
             }
             _ => self.in_features,
         };
@@ -297,21 +611,10 @@ impl Linear {
         };
 
         ctx.scope(|s| {
-            // Check whether prologue can be fused directly inside `CozyInt8Prologue` (INT8/FP8)
+            // Check whether prologue can be fused directly inside `CozyInt8Prologue` (INT8/FP8/W4A8)
             // or must be materialized first as a BF16 scratch activation.
-            // Note: `CozyInt8Prologue::ACT_SITU` is MOSS-Image's gated 2*K SiTU (`LinearPrologue::SiTU`),
-            // NOT plain SiLU, so `LinearPrologue::Silu` always materializes cleanly via `nn::silu`.
-            let can_fuse_quant_prologue = matches!(
-                effective_lane,
-                QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise | QuantLane::W4A8ConvRot
-            ) && matches!(
-                &prologue,
-                LinearPrologue::None
-                    | LinearPrologue::AdaLnLayerNorm { .. }
-                    | LinearPrologue::AdaLnRmsNorm { weight: None, .. }
-                    | LinearPrologue::GeluTanh
-                    | LinearPrologue::SiTU
-            );
+            let can_fuse_quant_prologue =
+                can_fuse_quant_prologue_for_lane(effective_lane, &prologue);
 
             let x_for_gemm: Tensor = if can_fuse_quant_prologue {
                 contiguous(s, x)?
@@ -554,99 +857,266 @@ impl Linear {
             // Runtime LoRA deltas on CUDA (for instant hot-swapped LoRAs without re-baking).
             let deltas = s.loras().deltas_for(self.name());
             if !deltas.is_empty() {
-                if out.dtype() != DType::Bf16 {
-                    return Err(Error::Unsupported(format!(
-                        "CUDA runtime LoRA deltas currently require BF16 outputs (got {})",
-                        out.dtype()
-                    )));
-                }
                 let x_lora = if has_fused_quant_prologue {
                     // When prologue was fused inside quantized GEMM, materialize post-prologue input for LoRA branch.
                     apply_prologue_tensor(s, x, prologue)?
                 } else {
                     x_for_gemm
                 };
-                for delta in deltas {
-                    if delta.dora_magnitude.is_some() {
-                        return Err(Error::Unsupported(format!(
-                            "CUDA runtime DoRA on {:?} requires eager weight baking via LoraSet::bake_bf16_weight",
-                            self.name()
-                        )));
-                    }
-                    if delta.in_features != k || delta.out_features != n {
-                        return Err(Error::Weights(format!(
-                            "CUDA runtime LoRA {:?} shape [{}, {}] does not match Linear {:?} [{n}, {k}]",
-                            delta.adapter_name,
-                            delta.out_features,
-                            delta.in_features,
-                            self.name()
-                        )));
-                    }
-                    let cache_key = format!("{}::{}", delta.adapter_name, delta.target_module);
-                    let (a_buf, b_buf) = cuda.get_or_upload_lora_bf16(
-                        &cache_key,
-                        delta.down,
-                        delta.up,
-                        s.is_capturing(),
-                    )?;
-                    let r = delta.rank;
-                    let tmp_h = s.alloc([m, r], DType::Bf16)?;
-                    let tmp_out = s.alloc([m, n], DType::Bf16)?;
-                    // Resolve `xl_va` and `out_va` strictly AFTER `tmp_h`/`tmp_out` allocations!
-                    let xl_va = cuda.resolve_va(&x_lora)?;
-                    let out_va = cuda.resolve_va(out)?;
-                    let th_va = cuda.resolve_va(&tmp_h)?;
-                    let to_va = cuda.resolve_va(&tmp_out)?;
-                    cuda.cublas().linear_bf16(
-                        xl_va,
-                        a_buf.ptr(),
-                        th_va,
-                        m,
-                        r,
-                        k,
-                        cuda.cublas_workspace(),
-                        cuda.compute_stream(),
-                    )?;
-                    if (delta.effective_scale - 1.0).abs() > f32::EPSILON {
-                        let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
-                            Error::Kernel(
-                                "CUDA runtime LoRA scaling requires strassen_conv_vae bundle".into(),
-                            )
-                        })?;
-                        conv_ops.scale_bf16(
-                            th_va,
-                            th_va,
-                            delta.effective_scale,
-                            m * r,
-                            cuda.compute_stream(),
-                        )?;
-                    }
-                    cuda.cublas().linear_bf16(
-                        th_va,
-                        b_buf.ptr(),
-                        to_va,
-                        m,
-                        n,
-                        r,
-                        cuda.cublas_workspace(),
-                        cuda.compute_stream(),
-                    )?;
-                    cuda.ops().fused_gate_residual_bf16(
-                        out_va,
-                        out_va,
-                        to_va,
-                        None,
-                        m as i64,
-                        n as i32,
-                        m.max(1) as i64,
-                        cuda.compute_stream(),
-                    )?;
-                }
+                self.apply_runtime_loras_cuda(s, cuda, &x_lora, out, m, n, k)?;
             }
 
             Ok(())
         })
     }
+
+    #[cfg(feature = "cuda")]
+    fn forward_prepared_cuda_into(
+        &self,
+        ctx: &StepCtx,
+        x_raw: &Tensor,
+        q_act: &Tensor,
+        act_scales: &Tensor,
+        effective_lane: QuantLane,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        if !out.is_contiguous() {
+            return Err(Error::Config(format!(
+                "CUDA Linear {:?} requires contiguous output tensor",
+                self.name()
+            )));
+        }
+        q_act.validate_live()?;
+        act_scales.validate_live()?;
+        let cuda = ctx.engine().cuda_inner()?;
+        let arch = ctx.engine().arch();
+        let k = self.in_features;
+        let n = self.out_features;
+        let m = out.numel() / n;
+        let bias_view = match &self.bias {
+            Some(b) => Some(TensorView::new(
+                cuda.resolve_va(b.as_tensor())?,
+                b.dtype,
+                vec![n],
+            )?),
+            None => None,
+        };
+
+        ctx.scope(|s| {
+            let out_view = TensorView::new(cuda.resolve_va(out)?, out.dtype(), vec![m, n])?;
+            let q_view = TensorView::new(cuda.resolve_va(q_act)?, DType::I8, vec![m, k])?;
+            let as_view = TensorView::new(cuda.resolve_va(act_scales)?, DType::F32, vec![m])?;
+            let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+            let ws_va = cuda.resolve_weight_part_va(&self.weight, "scale")?;
+            let ws_view = TensorView::new(ws_va, DType::F32, vec![n])?;
+
+            match effective_lane {
+                QuantLane::Int8ConvRot => {
+                    let w_view = TensorView::new(w_va, DType::I8, vec![n, k])?;
+                    gpu_ops::linear_int8_prepared(
+                        cuda.ops(),
+                        arch,
+                        &q_view,
+                        &as_view,
+                        &w_view,
+                        &ws_view,
+                        bias_view.as_ref(),
+                        &out_view,
+                        s.engine().sm_count(),
+                        DEFAULT_AUTO_GEMM_CONFIG,
+                        cuda.cublas_workspace(),
+                        cuda.compute_stream(),
+                    )?;
+                }
+                QuantLane::W4A8ConvRot => {
+                    if !k.is_multiple_of(256) || n < 8 || !n.is_multiple_of(8) {
+                        return Err(Error::Config(format!(
+                            "Linear {:?} W4A8ConvRot invalid shape [{n}, {k}] (requires k%256==0, n>=8, n%8==0)",
+                            self.name()
+                        )));
+                    }
+                    if !out_view.ptr().is_multiple_of(16) {
+                        return Err(Error::Config(format!(
+                            "Linear {:?} W4A8ConvRot requires 16-byte aligned output pointer",
+                            self.name()
+                        )));
+                    }
+                    let gs_va = cuda.resolve_weight_part_va(&self.weight, "group_scale")?;
+                    let cb_va = cuda.resolve_weight_part_va(&self.weight, "codebook").ok();
+                    let out_half = match out.dtype() {
+                        DType::Bf16 => false,
+                        DType::Fp16 => true,
+                        other => {
+                            return Err(Error::Config(format!(
+                                "Linear {:?} W4A8ConvRot requires BF16/FP16 output, got {other}",
+                                self.name()
+                            )));
+                        }
+                    };
+                    cuda.ops().w4a8_gemm(
+                        q_view.ptr(),
+                        w_va,
+                        gs_va,
+                        cb_va,
+                        as_view.ptr(),
+                        ws_va,
+                        bias_view.as_ref().map(TensorView::ptr),
+                        out_view.ptr(),
+                        out_half,
+                        i32::try_from(m)
+                            .map_err(|_| Error::Config(format!("m={m} exceeds i32::MAX")))?,
+                        i32::try_from(n)
+                            .map_err(|_| Error::Config(format!("n={n} exceeds i32::MAX")))?,
+                        i32::try_from(k)
+                            .map_err(|_| Error::Config(format!("k={k} exceeds i32::MAX")))?,
+                        DEFAULT_AUTO_GEMM_CONFIG,
+                        cuda.compute_stream(),
+                    )?;
+                }
+                other => {
+                    return Err(Error::Unsupported(format!(
+                        "Linear {:?} forward_prepared_cuda_into does not support lane {other:?}",
+                        self.name()
+                    )));
+                }
+            }
+
+            if !s.loras().deltas_for(self.name()).is_empty() {
+                let x_lora = contiguous(s, x_raw)?;
+                self.apply_runtime_loras_cuda(s, cuda, &x_lora, out, m, n, k)?;
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_runtime_loras_cuda(
+        &self,
+        s: &StepCtx,
+        cuda: &crate::v1::engine::CudaEngineInner,
+        x_lora: &Tensor,
+        out: &mut Tensor,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let deltas = s.loras().deltas_for(self.name());
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        if out.dtype() != DType::Bf16 {
+            return Err(Error::Unsupported(format!(
+                "CUDA runtime LoRA deltas currently require BF16 outputs (got {})",
+                out.dtype()
+            )));
+        }
+        for delta in deltas {
+            if delta.dora_magnitude.is_some() {
+                return Err(Error::Unsupported(format!(
+                    "CUDA runtime DoRA on {:?} requires eager weight baking via LoraSet::bake_bf16_weight",
+                    self.name()
+                )));
+            }
+            if delta.in_features != k || delta.out_features != n {
+                return Err(Error::Weights(format!(
+                    "CUDA runtime LoRA {:?} shape [{}, {}] does not match Linear {:?} [{n}, {k}]",
+                    delta.adapter_name,
+                    delta.out_features,
+                    delta.in_features,
+                    self.name()
+                )));
+            }
+            let cache_key = format!("{}::{}", delta.adapter_name, delta.target_module);
+            let (a_buf, b_buf) = cuda.get_or_upload_lora_bf16(
+                &cache_key,
+                delta.down,
+                delta.up,
+                s.is_capturing(),
+            )?;
+            let r = delta.rank;
+            let tmp_h = s.alloc([m, r], DType::Bf16)?;
+            let tmp_out = s.alloc([m, n], DType::Bf16)?;
+            // Resolve `xl_va` and `out_va` strictly AFTER `tmp_h`/`tmp_out` allocations!
+            let xl_va = cuda.resolve_va(x_lora)?;
+            let out_va = cuda.resolve_va(out)?;
+            let th_va = cuda.resolve_va(&tmp_h)?;
+            let to_va = cuda.resolve_va(&tmp_out)?;
+            cuda.cublas().linear_bf16(
+                xl_va,
+                a_buf.ptr(),
+                th_va,
+                m,
+                r,
+                k,
+                cuda.cublas_workspace(),
+                cuda.compute_stream(),
+            )?;
+            if (delta.effective_scale - 1.0).abs() > f32::EPSILON {
+                let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                    Error::Kernel(
+                        "CUDA runtime LoRA scaling requires strassen_conv_vae bundle".into(),
+                    )
+                })?;
+                conv_ops.scale_bf16(
+                    th_va,
+                    th_va,
+                    delta.effective_scale,
+                    m * r,
+                    cuda.compute_stream(),
+                )?;
+            }
+            cuda.cublas().linear_bf16(
+                th_va,
+                b_buf.ptr(),
+                to_va,
+                m,
+                n,
+                r,
+                cuda.cublas_workspace(),
+                cuda.compute_stream(),
+            )?;
+            cuda.ops().fused_gate_residual_bf16(
+                out_va,
+                out_va,
+                to_va,
+                None,
+                m as i64,
+                n as i32,
+                m.max(1) as i64,
+                cuda.compute_stream(),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether `prologue` can be fused directly into `CozyInt8Prologue` (`rotate_quantize` /
+/// `fp8_quantize`) for `lane`.
+///
+/// Important layout invariants matching `cozy-runtime/kernels/csrc/gemm/rotate.cu`:
+/// - `CozyInt8Prologue::ACT_SITU` expects packed `[up | gate]` (`LinearPrologue::SiTU`), NOT plain SiLU.
+/// - `CozyInt8Prologue::ACT_SWIGLU` with `up == null` expects packed `[up | gate]` (`gate_first == false`).
+/// - `CozyInt8Prologue::ACT_SWIGLU` with `up != null` takes `x = gate` and `prologue.up = up` (`SwiGluSplit`).
+#[inline]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn can_fuse_quant_prologue_for_lane(
+    lane: QuantLane,
+    prologue: &LinearPrologue<'_>,
+) -> bool {
+    matches!(
+        lane,
+        QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise | QuantLane::W4A8ConvRot
+    ) && matches!(
+        prologue,
+        LinearPrologue::None
+            | LinearPrologue::AdaLnLayerNorm { .. }
+            | LinearPrologue::AdaLnRmsNorm { weight: None, .. }
+            | LinearPrologue::GeluTanh
+            | LinearPrologue::SiTU
+            | LinearPrologue::SwiGlu { gate_first: false }
+            | LinearPrologue::SwiGluSplit { .. }
+    )
 }
 
 /// Materialize `prologue(x)` into a contiguous scratch tensor (zero-copy when `None` + contiguous).
@@ -678,6 +1148,7 @@ fn apply_prologue_tensor(
             Ok(normed)
         }
         LinearPrologue::SwiGlu { gate_first } => swiglu(ctx, x, gate_first),
+        LinearPrologue::SwiGluSplit { up } => swiglu_split(ctx, x, up),
         LinearPrologue::SiTU => situ(ctx, x, false),
         LinearPrologue::GeluTanh => gelu_tanh(ctx, x),
         LinearPrologue::Silu => silu(ctx, x),
@@ -853,6 +1324,25 @@ fn build_cozy_int8_prologue(
             },
             _keep_alive: [None, None],
         })),
+        LinearPrologue::SwiGlu { gate_first: false } => Ok(Some(PreparedPrologue {
+            c: CozyInt8Prologue {
+                activation: CozyInt8Prologue::ACT_SWIGLU,
+                ..CozyInt8Prologue::default()
+            },
+            _keep_alive: [None, None],
+        })),
+        LinearPrologue::SwiGluSplit { up } => {
+            let up_c = contiguous(ctx, up)?;
+            let up_va = cuda.resolve_va(&up_c)?;
+            Ok(Some(PreparedPrologue {
+                c: CozyInt8Prologue {
+                    activation: CozyInt8Prologue::ACT_SWIGLU,
+                    up: up_va as *const std::ffi::c_void,
+                    ..CozyInt8Prologue::default()
+                },
+                _keep_alive: [Some(up_c), None],
+            }))
+        }
         _ => Ok(None),
     }
 }
@@ -886,7 +1376,18 @@ fn derive_svdq_rank(
 
 #[cfg(test)]
 mod tests {
-    use super::DEFAULT_AUTO_GEMM_CONFIG;
+    use std::sync::Arc;
+
+    use super::{
+        DEFAULT_AUTO_GEMM_CONFIG, Linear, LinearPrologue, PreparedInt8Input,
+        can_fuse_quant_prologue_for_lane,
+    };
+    use crate::kernels::QuantLane;
+    use crate::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+    use crate::v1::ctx::StepCtx;
+    use crate::v1::nn::ops::{swiglu, swiglu_split};
+    use crate::v1::tensor::DType;
+    use crate::v1::weights::WeightLoader;
 
     #[test]
     fn default_auto_gemm_config_enables_per_sm_shape_selection() {
@@ -894,5 +1395,188 @@ mod tests {
             DEFAULT_AUTO_GEMM_CONFIG, -1,
             "quantized GEMM launchers must pass -1 (auto choose(M, N, K)) rather than hardcoded 0"
         );
+    }
+
+    #[test]
+    fn quant_prologue_fusion_policy_matches_rotate_cu_contract() {
+        let ctx = StepCtx::new(256 * 1024);
+        ctx.begin_step();
+        let up = ctx.alloc([4, 8], DType::Bf16).unwrap();
+
+        for lane in [
+            QuantLane::Int8ConvRot,
+            QuantLane::Fp8Rowwise,
+            QuantLane::W4A8ConvRot,
+        ] {
+            assert!(can_fuse_quant_prologue_for_lane(
+                lane,
+                &LinearPrologue::SwiGlu { gate_first: false }
+            ));
+            assert!(can_fuse_quant_prologue_for_lane(
+                lane,
+                &LinearPrologue::SwiGluSplit { up: &up }
+            ));
+            assert!(can_fuse_quant_prologue_for_lane(lane, &LinearPrologue::SiTU));
+            assert!(can_fuse_quant_prologue_for_lane(
+                lane,
+                &LinearPrologue::GeluTanh
+            ));
+            // Packed [gate | up] must NOT fuse into rotate.cu's [up | gate] halves kernel.
+            assert!(!can_fuse_quant_prologue_for_lane(
+                lane,
+                &LinearPrologue::SwiGlu { gate_first: true }
+            ));
+            assert!(!can_fuse_quant_prologue_for_lane(lane, &LinearPrologue::Silu));
+        }
+
+        // Dense BF16 / NVFP4 / SVDQ never fuse CozyInt8Prologue.
+        for lane in [QuantLane::Bf16, QuantLane::Nvfp4, QuantLane::SvdqNvfp4] {
+            assert!(!can_fuse_quant_prologue_for_lane(
+                lane,
+                &LinearPrologue::SwiGlu { gate_first: false }
+            ));
+            assert!(!can_fuse_quant_prologue_for_lane(
+                lane,
+                &LinearPrologue::SwiGluSplit { up: &up }
+            ));
+        }
+    }
+
+    #[test]
+    fn swiglu_packed_and_split_prologues_match_eager_cpu_and_lora() {
+        let loader = WeightLoader::synthetic(QuantLane::Bf16, 42);
+        let w_down = loader.linear_bias("mlp.down", 8, 6).unwrap();
+
+        let delta = LoraLayerDelta::new(
+            "mlp.down",
+            8,
+            6,
+            2,
+            2.0,
+            vec![0.05f32; 2 * 8],
+            vec![-0.03f32; 6 * 2],
+            None,
+            LoraFormat::StandardLora,
+        )
+        .unwrap();
+        let adapter =
+            LoraAdapter::from_layers("test_swiglu", LoraFormat::StandardLora, 1.0, vec![delta]);
+        let loras = Arc::new(LoraSet::empty().with_adapter(adapter));
+        let ctx = StepCtx::new(1024 * 1024).with_loras(loras);
+        ctx.begin_step();
+
+        let gate_f32: Vec<f32> = (0..32)
+            .map(|i| (((i * 11 + 5) % 23) as f32 - 11.0) * 0.1)
+            .collect();
+        let up_f32: Vec<f32> = (0..32)
+            .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.1)
+            .collect();
+        let mut packed_up_gate = Vec::with_capacity(64);
+        let mut packed_gate_up = Vec::with_capacity(64);
+        for row in 0..4 {
+            packed_up_gate.extend_from_slice(&up_f32[row * 8..(row + 1) * 8]);
+            packed_up_gate.extend_from_slice(&gate_f32[row * 8..(row + 1) * 8]);
+            packed_gate_up.extend_from_slice(&gate_f32[row * 8..(row + 1) * 8]);
+            packed_gate_up.extend_from_slice(&up_f32[row * 8..(row + 1) * 8]);
+        }
+
+        let gate = ctx.from_host_f32(&gate_f32, [4, 8]).unwrap();
+        let up = ctx.from_host_f32(&up_f32, [4, 8]).unwrap();
+        let x_up_gate = ctx.from_host_f32(&packed_up_gate, [4, 16]).unwrap();
+        let x_gate_up = ctx.from_host_f32(&packed_gate_up, [4, 16]).unwrap();
+
+        let eager_split = w_down
+            .forward(&ctx, &swiglu_split(&ctx, &gate, &up).unwrap())
+            .unwrap();
+        let fused_split = w_down.forward_swiglu_split(&ctx, &gate, &up).unwrap();
+        let mut fused_split_into = ctx.alloc([4, 6], DType::F32).unwrap();
+        w_down
+            .forward_swiglu_split_into(&ctx, &gate, &up, &mut fused_split_into)
+            .unwrap();
+
+        let eager_packed_false = w_down
+            .forward(&ctx, &swiglu(&ctx, &x_up_gate, false).unwrap())
+            .unwrap();
+        let fused_packed_false = w_down
+            .forward_with_swiglu_prologue(&ctx, &x_up_gate, false)
+            .unwrap();
+        let fused_packed_true = w_down
+            .forward_with_swiglu_prologue(&ctx, &x_gate_up, true)
+            .unwrap();
+
+        let ref_vals = ctx.to_host_f32(&eager_split).unwrap();
+        for (name, cand) in [
+            ("forward_swiglu_split", &fused_split),
+            ("forward_swiglu_split_into", &fused_split_into),
+            ("eager_packed_false", &eager_packed_false),
+            ("forward_with_swiglu_prologue(false)", &fused_packed_false),
+            ("forward_with_swiglu_prologue(true)", &fused_packed_true),
+        ] {
+            let got = ctx.to_host_f32(cand).unwrap();
+            let max_diff = ref_vals
+                .iter()
+                .zip(got.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-4, "{name} max_diff={max_diff}");
+        }
+
+        // Shape/dtype error guards for SwiGluSplit
+        let bad_up = ctx.alloc([4, 4], DType::F32).unwrap();
+        assert!(w_down.forward_swiglu_split(&ctx, &gate, &bad_up).is_err());
+        let bad_dtype = ctx.alloc([4, 8], DType::Bf16).unwrap();
+        assert!(w_down.forward_swiglu_split(&ctx, &gate, &bad_dtype).is_err());
+    }
+
+    #[test]
+    fn prepared_int8_input_matches_separate_sibling_linears_on_cpu() {
+        let loader = WeightLoader::synthetic(QuantLane::Bf16, 99);
+        let to_q = loader.linear_bias("attn.to_q", 16, 16).unwrap();
+        let to_k = loader.linear("attn.to_k", 16, 8).unwrap();
+        let to_v = loader.linear_bias("attn.to_v", 16, 8).unwrap();
+
+        let ctx = StepCtx::new(1024 * 1024);
+        ctx.begin_step();
+        let x_f32: Vec<f32> = (0..(2 * 5 * 16))
+            .map(|i| (((i * 13 + 7) % 29) as f32 - 14.0) * 0.06)
+            .collect();
+        let x = ctx.from_host_f32(&x_f32, [2, 5, 16]).unwrap();
+
+        let prep = Linear::prepare_int8_input(&ctx, &x, &[&to_q, &to_k, &to_v]).unwrap();
+        assert_eq!(prep.in_features(), 16);
+        assert!(!prep.is_prequantized());
+
+        let prep_direct = PreparedInt8Input::prepare(&ctx, &x).unwrap();
+        assert_eq!(prep_direct.in_features(), 16);
+
+        let q_ref = to_q.forward(&ctx, &x).unwrap();
+        let k_ref = to_k.forward(&ctx, &x).unwrap();
+        let v_ref = to_v.forward(&ctx, &x).unwrap();
+
+        let q_prep = to_q.forward_prepared(&ctx, &prep).unwrap();
+        let mut k_prep = ctx.alloc([2, 5, 8], DType::F32).unwrap();
+        to_k.forward_prepared_into(&ctx, &prep, &mut k_prep).unwrap();
+        let v_prep = to_v.forward_prepared(&ctx, &prep_direct).unwrap();
+
+        for (name, r, g) in [
+            ("to_q", &q_ref, &q_prep),
+            ("to_k", &k_ref, &k_prep),
+            ("to_v", &v_ref, &v_prep),
+        ] {
+            let rv = ctx.to_host_f32(r).unwrap();
+            let gv = ctx.to_host_f32(g).unwrap();
+            let max_diff = rv
+                .iter()
+                .zip(gv.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-4, "prepared {name} max_diff={max_diff}");
+        }
+
+        // Shape & dtype mismatch guards on forward_prepared_into
+        let mut bad_out = ctx.alloc([2, 5, 16], DType::F32).unwrap();
+        assert!(to_k.forward_prepared_into(&ctx, &prep, &mut bad_out).is_err());
+        let mut bad_dtype_out = ctx.alloc([2, 5, 8], DType::Bf16).unwrap();
+        assert!(to_k.forward_prepared_into(&ctx, &prep, &mut bad_dtype_out).is_err());
     }
 }
