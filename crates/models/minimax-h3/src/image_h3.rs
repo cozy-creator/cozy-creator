@@ -1699,6 +1699,38 @@ fn h3_image_gate_residual_range(
     Ok(())
 }
 
+/// RAII guard draining the CUDA compute stream before `StepGraph` and persistent buffers tear down,
+/// even on early `?` error returns or panics.
+struct ComputeSyncGuard {
+    engine: Arc<Engine>,
+    synced: bool,
+}
+
+impl ComputeSyncGuard {
+    fn new(engine: Arc<Engine>) -> Self {
+        Self {
+            engine,
+            synced: false,
+        }
+    }
+
+    fn sync_now(&mut self) -> strassen::Result<()> {
+        if self.engine.is_cuda() && !self.synced {
+            self.synced = true;
+            self.engine.sync_compute()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ComputeSyncGuard {
+    fn drop(&mut self) {
+        if self.engine.is_cuda() && !self.synced {
+            let _ = self.engine.sync_compute();
+        }
+    }
+}
+
 /// End-to-end 6-step PDD image DiT pipeline for `minimax-h3-image` (`MiniMaxH3ImageTransformer2DModel`).
 #[derive(Debug)]
 pub struct MinimaxH3ImagePipeline {
@@ -1927,7 +1959,10 @@ impl MinimaxH3ImagePipeline {
 
         // Scoped per-call StepGraph: bound strictly to this call's persistent buffers (preventing
         // cross-call stale-VA UAF on CUDA) and disabled on CPU (preventing silent block skips).
+        // Declared immediately before `compute_sync_guard` so LIFO drop drains the CUDA compute
+        // stream BEFORE `step_graph` and persistent buffers drop even on early `?` error returns.
         let mut step_graph = StepGraph::new(self.graphs_enabled && ctx.engine().is_cuda());
+        let mut compute_sync_guard = ComputeSyncGuard::new(Arc::clone(ctx.engine()));
         let arena_id = ctx.scratch().arena_id() as usize;
 
         let mut step_ms = Vec::with_capacity(H3_IMAGE_STEPS);
@@ -2164,9 +2199,7 @@ impl MinimaxH3ImagePipeline {
         self.last_graph_stats = step_graph.stats();
         // Drain the CUDA compute stream BEFORE `step_graph` and persistent buffers drop so no
         // in-flight `cuGraphLaunch` can race with buffer teardown or graph slot reuse.
-        if ctx.engine().is_cuda() {
-            ctx.engine().sync_compute()?;
-        }
+        compute_sync_guard.sync_now()?;
 
         let target_x = ctx.to_host_f32(&target_x_gpu)?;
         Ok((target_x, step_ms))
