@@ -138,6 +138,7 @@ pub(crate) struct CpuEngineInner {
     scratch_slabs: Mutex<HashMap<u64, Vec<u8>>>,
     weight_bufs: Mutex<CpuWeightMap>,
     weight_seeds: Mutex<CpuWeightSeedMap>,
+    scratch_generation: AtomicU64,
 }
 
 #[cfg(feature = "cuda")]
@@ -157,6 +158,7 @@ pub(crate) struct CudaEngineInner {
     lora_cache: Mutex<LoraBufCache>,
     conv_im2col_buf: Mutex<Option<DeviceBuf>>,
     conv_out_buf: Mutex<Option<DeviceBuf>>,
+    conv_scratch_generation: AtomicU64,
     cublas_workspace: DeviceBuf,
     scratch_slabs: Mutex<HashMap<u64, DeviceBuf>>,
     weight_regions: Mutex<HashMap<String, Arc<BoundBlockRegion>>>,
@@ -326,6 +328,7 @@ impl Engine {
                 lora_cache: Mutex::new(HashMap::new()),
                 conv_im2col_buf: Mutex::new(None),
                 conv_out_buf: Mutex::new(None),
+                conv_scratch_generation: AtomicU64::new(0),
                 cublas_workspace,
                 scratch_slabs: Mutex::new(HashMap::new()),
                 weight_regions: Mutex::new(HashMap::new()),
@@ -418,6 +421,116 @@ impl Engine {
             return c.cublas.cached_plan_count();
         }
         0
+    }
+
+    /// Monotonic scratch-buffer reallocation generation combining Engine-owned Conv2d scratch and
+    /// cuDNN persistent workspace / NHWC scratch.
+    ///
+    /// Any increment invalidates captured [`crate::v1::graph::StepGraph`] slots whose
+    /// `CUgraphExec` may have baked now-freed scratch device virtual addresses.
+    pub fn graph_scratch_generation(&self) -> u64 {
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => cpu.scratch_generation.load(Ordering::Acquire),
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => {
+                let conv_gen = cuda.conv_scratch_generation.load(Ordering::Acquire);
+                let cudnn_gen = cuda
+                    .ops
+                    .cudnn_scratch_generation(self.device_ordinal)
+                    .unwrap_or(0);
+                conv_gen.wrapping_add(cudnn_gen)
+            }
+        }
+    }
+
+    /// Whether the active CUDA sidecar exports `strassen_cudnn_scratch_generation`.
+    pub fn has_cudnn_scratch_generation(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            return cuda
+                .ops
+                .cudnn_scratch_generation(self.device_ordinal)
+                .is_some();
+        }
+        false
+    }
+
+    /// Whether runtime-loaded cuDNN 9 bottom-right causal Flash SDPA is available on this engine.
+    pub fn has_cudnn_sdpa_causal(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            return cuda.ops.cudnn_sdpa_causal_available();
+        }
+        false
+    }
+
+    /// Whether the active CUDA sidecar exports `strassen_row_softmax_bf16`.
+    pub fn has_row_softmax_bf16(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            return cuda.ops.has_row_softmax_bf16();
+        }
+        false
+    }
+
+    /// Pre-warm cuDNN 9 NHWC Graph Conv2d plan and persistent NHWC scratch for an NCHW BF16
+    /// convolution shape outside CUDA Graph capture (no-op on CPU or if cuDNN Conv2d is unavailable).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_cudnn_conv2d(
+        &self,
+        n: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        kh: usize,
+        kw: usize,
+        stride_h: usize,
+        stride_w: usize,
+        pad_h: usize,
+        pad_w: usize,
+    ) -> bool {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend
+            && cuda.ops.cudnn_conv2d_available()
+        {
+            return cuda
+                .ops
+                .cudnn_conv2d_prepare(
+                    n as i32,
+                    c_in as i32,
+                    h_in as i32,
+                    w_in as i32,
+                    c_out as i32,
+                    kh as i32,
+                    kw as i32,
+                    stride_h as i32,
+                    stride_w as i32,
+                    pad_h as i32,
+                    pad_w as i32,
+                    1,
+                    1,
+                )
+                .is_ok();
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = (
+            n, c_in, h_in, w_in, c_out, kh, kw, stride_h, stride_w, pad_h, pad_w,
+        );
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bump_graph_scratch_generation_for_test(&self) {
+        match &self.backend {
+            EngineBackend::Cpu(cpu) => {
+                cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
+            }
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => {
+                cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
+            }
+        }
     }
 
     /// Snapshot live VMM residency & DMA telemetry (`None` when VMM streaming is disabled or on CPU).
@@ -518,14 +631,24 @@ impl Engine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
-                *cuda
+                if cuda
                     .conv_im2col_buf
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                *cuda
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .is_some()
+                {
+                    cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
+                }
+                if cuda
                     .conv_out_buf
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .is_some()
+                {
+                    cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
+                }
                 cuda.weight_regions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1294,6 +1417,7 @@ impl CudaEngineInner {
             }
             if im2col.is_some() {
                 self.sync_compute_stream()?;
+                self.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
             }
             let cap = min_im2col_bytes.max(16 * 1024 * 1024);
             *im2col = Some(DeviceBuf::alloc(Arc::clone(&self.driver), cap)?);
@@ -1307,6 +1431,7 @@ impl CudaEngineInner {
             }
             if out_b.is_some() {
                 self.sync_compute_stream()?;
+                self.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
             }
             let cap = min_out_bytes.max(16 * 1024 * 1024);
             *out_b = Some(DeviceBuf::alloc(Arc::clone(&self.driver), cap)?);
@@ -1695,6 +1820,7 @@ impl ProcessGroup {
             }
             let plan = UlyssesPlan::new(self.world_size, global_seq_len, num_heads, head_dim)?;
             let ws = UlyssesRankWorkspace::new(&rt, plan, self.rank, 2)?;
+            ws.prepare_cudnn_sdpa_bf16(cuda.ops());
             e.insert(ws);
         }
         let ws = ws_map.get(&key).expect("workspace just inserted");

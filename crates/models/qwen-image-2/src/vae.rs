@@ -1394,11 +1394,16 @@ impl QwenImage21ResidualBlock {
 /// `cudaErrorInvalidValue`.
 const CUDA_FLASH_SDPA_MAX_HEAD_DIM: usize = 512;
 
-/// Exact FP32 online-softmax single-head SDPA for `[N, S, 1, D]` when `D > 512` on CUDA.
+/// Default query tile size (`Bq`) for GPU tiled cuBLASLt + row-softmax single-head SDPA.
+const LARGE_DIM_SDPA_TILE_Q: usize = 2048;
+
+/// Single-head SDPA for `[N, S, 1, D]` when `D > 512` (`768` encoder / `1152` decoder).
 ///
-/// Runs only once per image at latent resolution (`H/16 × W/16`, e.g. `64×64` at 1MP or `128×128`
-/// at 4MP), writes directly into caller scratch `out` (`[N, S, 1, D]`), and avoids allocating
-/// an `O(S^2)` score matrix via tiled online softmax over keys.
+/// - On CUDA BF16 when the sidecar exports `strassen_row_softmax_bf16`, executes 100% GPU-resident
+///   tiled cuBLASLt GEMM + FP32 row-softmax (`Bq = 2048`): `S = (Q_chunk @ K^T) / sqrt(D)` ->
+///   `row_softmax` -> `O = P_chunk @ V` with zero host D2H transfers.
+/// - On CPU (or older sidecars without `strassen_row_softmax_bf16`), executes exact FP32 online
+///   softmax without allocating an `O(S^2)` score matrix.
 fn single_head_sdpa_large_dim(
     ctx: &StepCtx,
     q: &Tensor,
@@ -1406,6 +1411,14 @@ fn single_head_sdpa_large_dim(
     v: &Tensor,
     out: &mut Tensor,
 ) -> strassen::Result<()> {
+    if ctx.engine().is_cuda()
+        && ctx.engine().has_row_softmax_bf16()
+        && q.dtype() == DType::Bf16
+        && out.dtype() == DType::Bf16
+    {
+        return nn::tiled_single_head_sdpa_bf16(ctx, q, k, v, out, LARGE_DIM_SDPA_TILE_Q);
+    }
+
     let (n, seq, d) = (q.dim(0)?, q.dim(1)?, q.dim(3)?);
     let q_f32 = ctx.to_host_f32(q)?;
     let k_f32 = ctx.to_host_f32(k)?;
@@ -3462,6 +3475,39 @@ mod tests {
         assert!(
             tiled_hw < untiled_hw,
             "row-strip tiled scratch high-water ({tiled_hw} B) must be strictly lower than untiled ({untiled_hw} B)"
+        );
+    }
+
+    #[test]
+    fn tiled_single_head_sdpa_large_dim_matches_direct_attention_on_cpu() {
+        let ctx = StepCtx::new(8 * 1024 * 1024);
+        let (n, seq, d) = (2usize, 23usize, 64usize);
+        let q_v: Vec<f32> = (0..n * seq * d).map(|i| ((i as f32) * 0.09).sin()).collect();
+        let k_v: Vec<f32> = (0..n * seq * d).map(|i| ((i as f32) * 0.13).cos()).collect();
+        let v_v: Vec<f32> = (0..n * seq * d).map(|i| ((i as f32) * 0.17).sin()).collect();
+
+        let q = ctx.from_host_f32(&q_v, [n, seq, 1, d]).unwrap();
+        let k = ctx.from_host_f32(&k_v, [n, seq, 1, d]).unwrap();
+        let v = ctx.from_host_f32(&v_v, [n, seq, 1, d]).unwrap();
+
+        let mut direct_out = ctx.alloc([n, seq, 1, d], DType::F32).unwrap();
+        single_head_sdpa_large_dim(&ctx, &q, &k, &v, &mut direct_out).unwrap();
+        let direct_f32 = ctx.to_host_f32(&direct_out).unwrap();
+
+        // Non-divisible tile_q = 7 exercises multiple chunks + remainder tail across N=2 batches.
+        let mut tiled_out = ctx.alloc([n, seq, 1, d], DType::F32).unwrap();
+        nn::tiled_single_head_sdpa_bf16(&ctx, &q, &k, &v, &mut tiled_out, 7).unwrap();
+        let tiled_f32 = ctx.to_host_f32(&tiled_out).unwrap();
+
+        assert_eq!(direct_f32.len(), tiled_f32.len());
+        let max_diff = direct_f32
+            .iter()
+            .zip(tiled_f32.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-5,
+            "tiled single-head SDPA diverged from direct online-softmax attention (max_diff={max_diff})"
         );
     }
 }

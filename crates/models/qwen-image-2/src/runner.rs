@@ -177,25 +177,8 @@ impl QwenImage2Block {
         key_valid: Option<&[bool]>,
     ) -> strassen::Result<Tensor> {
         let p_len = prefix_segments.last().map_or(0, |seg| seg.end);
-        let needs_host_bytes = key_valid.is_some()
-            || prefix_segments
-                .iter()
-                .any(|seg| seg.is_text && (seg.start > 0 || s.engine().is_cuda()));
-
-        // Materialize prefix Q/K/V on host at most ONCE per block if any segment requires host
-        // causal/masked SDPA (text segment with offset/CUDA or padded-prompt `key_valid`).
-        let host_qkv = if needs_host_bytes {
-            let q_p = q.narrow(1, 0, p_len)?;
-            let k_p = k.narrow(1, 0, p_len)?;
-            let v_p = v.narrow(1, 0, p_len)?;
-            Some((
-                q_p.contiguous(s)?.to_host_bytes(s)?,
-                k_p.contiguous(s)?.to_host_bytes(s)?,
-                v_p.contiguous(s)?.to_host_bytes(s)?,
-            ))
-        } else {
-            None
-        };
+        let native_causal_avail = !s.engine().is_cuda() || s.engine().has_cudnn_sdpa_causal();
+        let mut host_qkv: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
 
         let mut seg_outs = Vec::with_capacity(prefix_segments.len());
         for &seg in prefix_segments {
@@ -218,12 +201,13 @@ impl QwenImage2Block {
                         .with_step(step_idx)
                         .with_total_steps(total_steps),
                 )?
-            } else if key_valid.is_none() && seg.is_text && seg.start == 0 && !s.engine().is_cuda() {
-                // Leading text segment on CPU: native causal SDPA.
-                let q_seg = q.narrow(1, 0, seg.end)?;
+            } else if key_valid.is_none() && seg.is_text && native_causal_avail {
+                // Bottom-right causal text segment over `0..seg.end` (handles both `seg.start == 0`
+                // and offset `seg.start > 0` natively on cuDNN 9 GPU & CPU without host D2H!).
+                let q_seg = q.narrow(1, seg.start, seg_len)?;
                 let k_seg = k.narrow(1, 0, seg.end)?;
                 let v_seg = v.narrow(1, 0, seg.end)?;
-                self.attn.forward(
+                match self.attn.forward(
                     s,
                     &q_seg,
                     &k_seg,
@@ -233,10 +217,49 @@ impl QwenImage2Block {
                         .with_step(step_idx)
                         .with_total_steps(total_steps)
                         .with_causal(true),
-                )?
+                ) {
+                    Ok(t) => t,
+                    Err(strassen::Error::Unsupported(_)) => {
+                        if host_qkv.is_none() {
+                            let q_p = q.narrow(1, 0, p_len)?;
+                            let k_p = k.narrow(1, 0, p_len)?;
+                            let v_p = v.narrow(1, 0, p_len)?;
+                            host_qkv = Some((
+                                q_p.contiguous(s)?.to_host_bytes(s)?,
+                                k_p.contiguous(s)?.to_host_bytes(s)?,
+                                v_p.contiguous(s)?.to_host_bytes(s)?,
+                            ));
+                        }
+                        let (q_b, k_b, v_b) = host_qkv.as_ref().expect("host_qkv initialized");
+                        let out_b = block_causal_sdpa_segment_bf16(
+                            q_b,
+                            k_b,
+                            v_b,
+                            seg.start,
+                            seg.end,
+                            seg.end,
+                            self.attn.heads,
+                            self.attn.head_dim,
+                            seg.is_text,
+                            key_valid,
+                        );
+                        s.from_host_bf16(&out_b, [1, seg_len, self.attn.heads, self.attn.head_dim])?
+                    }
+                    Err(err) => return Err(err),
+                }
             } else {
-                // Offset causal text segment, CUDA causal text segment, or padded-prompt `key_valid`.
-                let (q_b, k_b, v_b) = host_qkv.as_ref().expect("host_qkv precomputed");
+                // Older CUDA sidecar without causal cuDNN SDPA, or padded-prompt `key_valid`.
+                if host_qkv.is_none() {
+                    let q_p = q.narrow(1, 0, p_len)?;
+                    let k_p = k.narrow(1, 0, p_len)?;
+                    let v_p = v.narrow(1, 0, p_len)?;
+                    host_qkv = Some((
+                        q_p.contiguous(s)?.to_host_bytes(s)?,
+                        k_p.contiguous(s)?.to_host_bytes(s)?,
+                        v_p.contiguous(s)?.to_host_bytes(s)?,
+                    ));
+                }
+                let (q_b, k_b, v_b) = host_qkv.as_ref().expect("host_qkv initialized");
                 let out_b = block_causal_sdpa_segment_bf16(
                     q_b,
                     k_b,

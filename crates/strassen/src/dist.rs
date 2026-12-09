@@ -698,10 +698,13 @@ impl ParityStats {
 #[cfg(feature = "cuda")]
 pub mod gpu {
     use std::path::Path;
+    use std::sync::OnceLock;
 
     use super::UlyssesPlan;
     use crate::cuda_ffi::{CuDevicePtr, CudaBlockGraphRuntime, DeviceBuf, StrassenKernelOps};
+    use crate::kernels::SmArch;
     use crate::nccl_ffi::{NcclDataType, NcclRankComm, NcclWorld};
+    use crate::ops::{SdpaBackend, select_sdpa_backend};
     use crate::{Error, Result};
 
     /// Preallocated per-GPU staging and head-sharded buffers for zero-allocation Ulysses
@@ -710,6 +713,8 @@ pub mod gpu {
         plan: UlyssesPlan,
         rank: usize,
         elem_bytes: usize,
+        arch: Option<SmArch>,
+        cudnn_avail: OnceLock<bool>,
         send_slab_offsets: Vec<usize>,
         recv_slab_offsets: Vec<usize>,
         /// Contiguous packed send staging buffer for `(Q, K, V)` forward All-to-All:
@@ -760,11 +765,14 @@ pub mod gpu {
             let k_heads = runtime.alloc_buf(head_bytes)?;
             let v_heads = runtime.alloc_buf(head_bytes)?;
             let o_heads = runtime.alloc_buf(head_bytes)?;
+            let arch = runtime.sm_code().ok().and_then(SmArch::from_sm_code);
 
             Ok(Self {
                 plan,
                 rank,
                 elem_bytes,
+                arch,
+                cudnn_avail: OnceLock::new(),
                 send_slab_offsets,
                 recv_slab_offsets,
                 send_qkv_buf,
@@ -1087,8 +1095,77 @@ pub mod gpu {
             Ok(())
         }
 
-        /// Run local BF16 Flash SDPA (`strassen_flash_sdpa_bf16`) on this rank's owned heads
-        /// `[1, S, H_r, D]`. No-op if `head_count(rank) == 0` (e.g. `world_size > num_heads`).
+        #[inline]
+        fn use_cudnn_sdpa(&self, kernels: &StrassenKernelOps) -> bool {
+            let cudnn_avail = *self
+                .cudnn_avail
+                .get_or_init(|| kernels.cudnn_sdpa_available());
+            self.arch.is_some_and(|arch| {
+                select_sdpa_backend(arch, self.plan.head_dim(), cudnn_avail)
+                    == SdpaBackend::Cudnn9Flash
+            })
+        }
+
+        /// Pre-build and cache the cuDNN 9 SDPA execution plan for this rank's local head shard
+        /// outside CUDA Graph capture when cuDNN 9 is preferred for `(arch, head_dim)`.
+        pub fn prepare_cudnn_sdpa_bf16(&self, kernels: &StrassenKernelOps) {
+            let h_local = if self.plan.world_size() == 1 {
+                self.plan.num_heads()
+            } else {
+                self.plan.head_count(self.rank)
+            };
+            if h_local == 0 || !self.use_cudnn_sdpa(kernels) {
+                return;
+            }
+            let head_dim = self.plan.head_dim();
+            if let (Ok(seq), Ok(heads), Ok(hd)) = (
+                i32::try_from(self.plan.seq_len()),
+                i32::try_from(h_local),
+                i32::try_from(head_dim),
+            ) {
+                let stride = (h_local * head_dim) as i64;
+                let _ = kernels.cudnn_sdpa_prepare(
+                    1, heads, seq, seq, hd, stride, stride, stride, stride,
+                );
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn dispatch_sdpa_bf16(
+            &self,
+            runtime: &CudaBlockGraphRuntime,
+            kernels: &StrassenKernelOps,
+            q: CuDevicePtr,
+            k: CuDevicePtr,
+            v: CuDevicePtr,
+            out: CuDevicePtr,
+            heads_usize: usize,
+            scale: f32,
+        ) -> Result<()> {
+            let seq = i32::try_from(self.plan.seq_len())
+                .map_err(|_| Error::Config("seq_len overflows i32".to_owned()))?;
+            let heads = i32::try_from(heads_usize)
+                .map_err(|_| Error::Config("head_count overflows i32".to_owned()))?;
+            let head_dim_usize = self.plan.head_dim();
+            let head_dim = i32::try_from(head_dim_usize)
+                .map_err(|_| Error::Config("head_dim overflows i32".to_owned()))?;
+            let stride = (heads_usize * head_dim_usize) as i64;
+            let stream = runtime.compute_stream_handle();
+            if self.use_cudnn_sdpa(kernels) {
+                return kernels.cudnn_sdpa_bf16(
+                    q, k, v, out, 1, heads, seq, seq, head_dim, stride, stride, stride, stride,
+                    scale, stream,
+                );
+            }
+            kernels.flash_sdpa_bf16(
+                q, k, v, out, 1, heads, seq, seq, head_dim, stride, stride, stride, stride, scale,
+                stream,
+            )
+        }
+
+        /// Run local BF16 Flash SDPA (preferring cuDNN 9 on Hopper/Blackwell when available, with
+        /// safe fallback to `strassen_flash_sdpa_bf16`) on this rank's owned heads `[1, S, H_r, D]`.
+        /// No-op if `head_count(rank) == 0` (e.g. `world_size > num_heads`).
         pub fn flash_sdpa_local_bf16(
             &self,
             runtime: &CudaBlockGraphRuntime,
@@ -1099,34 +1176,20 @@ pub mod gpu {
             if h_r == 0 {
                 return Ok(());
             }
-            let seq = i32::try_from(self.plan.seq_len())
-                .map_err(|_| Error::Config("seq_len overflows i32".to_owned()))?;
-            let heads = i32::try_from(h_r)
-                .map_err(|_| Error::Config("head_count overflows i32".to_owned()))?;
-            let head_dim = i32::try_from(self.plan.head_dim())
-                .map_err(|_| Error::Config("head_dim overflows i32".to_owned()))?;
-            let stride = (h_r * self.plan.head_dim()) as i64;
-            kernels.flash_sdpa_bf16(
+            self.dispatch_sdpa_bf16(
+                runtime,
+                kernels,
                 self.q_heads.ptr(),
                 self.k_heads.ptr(),
                 self.v_heads.ptr(),
                 self.o_heads.ptr(),
-                1,
-                heads,
-                seq,
-                seq,
-                head_dim,
-                stride,
-                stride,
-                stride,
-                stride,
+                h_r,
                 scale,
-                runtime.compute_stream_handle(),
             )
         }
 
         /// Full Ulysses BF16 Flash Attention step on this rank:
-        /// `all_to_all_qkv_seq_to_heads` -> `strassen_flash_sdpa_bf16` -> `all_to_all_heads_to_seq`.
+        /// `all_to_all_qkv_seq_to_heads` -> local cuDNN 9 / Flash SDPA -> `all_to_all_heads_to_seq`.
         #[allow(clippy::too_many_arguments)]
         pub fn ulysses_flash_sdpa_bf16(
             &self,
@@ -1140,30 +1203,16 @@ pub mod gpu {
             scale: f32,
         ) -> Result<()> {
             if self.plan.world_size() == 1 {
-                // Direct zero-copy Flash SDPA on 1 GPU without copying through staging buffers.
-                let seq = i32::try_from(self.plan.seq_len())
-                    .map_err(|_| Error::Config("seq_len overflows i32".to_owned()))?;
-                let heads = i32::try_from(self.plan.num_heads())
-                    .map_err(|_| Error::Config("num_heads overflows i32".to_owned()))?;
-                let head_dim = i32::try_from(self.plan.head_dim())
-                    .map_err(|_| Error::Config("head_dim overflows i32".to_owned()))?;
-                let stride = (self.plan.num_heads() * self.plan.head_dim()) as i64;
-                return kernels.flash_sdpa_bf16(
+                // Direct zero-copy SDPA on 1 GPU without copying through staging buffers.
+                return self.dispatch_sdpa_bf16(
+                    runtime,
+                    kernels,
                     q_seq,
                     k_seq,
                     v_seq,
                     o_seq,
-                    1,
-                    heads,
-                    seq,
-                    seq,
-                    head_dim,
-                    stride,
-                    stride,
-                    stride,
-                    stride,
+                    self.plan.num_heads(),
                     scale,
-                    runtime.compute_stream_handle(),
                 );
             }
             self.all_to_all_qkv_seq_to_heads(runtime, comm, q_seq, k_seq, v_seq)?;
@@ -1228,6 +1277,7 @@ pub mod gpu {
                         None => None,
                     };
                     let ws = UlyssesRankWorkspace::new(&runtime, plan_ref.clone(), rank, 2)?;
+                    ws.prepare_cudnn_sdpa_bf16(kernels_ref);
                     let q_buf = runtime.alloc_buf(len)?;
                     let k_buf = runtime.alloc_buf(len)?;
                     let v_buf = runtime.alloc_buf(len)?;

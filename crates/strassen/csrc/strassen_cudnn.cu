@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -58,7 +59,9 @@ constexpr int kCudnnStatusSuccess = 0;
 
 // cudnnDataType_t
 constexpr int kCudnnDataFloat = 0;
+constexpr int kCudnnDataInt32 = 4;
 constexpr int kCudnnDataBfloat16 = 9;
+constexpr int kCudnnDataBoolean = 11;
 
 // cudnnTensorFormat_t
 constexpr int kCudnnTensorNchw = 0;
@@ -81,6 +84,9 @@ constexpr int kCudnnPointwiseDiv = 6;
 constexpr int kCudnnPointwiseSub = 9;
 constexpr int kCudnnPointwiseExp = 13;
 constexpr int kCudnnPointwiseLog = 15;
+constexpr int kCudnnPointwiseCmpGe = 303;
+constexpr int kCudnnPointwiseGenIndex = 501;
+constexpr int kCudnnPointwiseBinarySelect = 601;
 
 // cudnnReduceTensorOp_t
 constexpr int kCudnnReduceTensorAdd = 0;
@@ -123,6 +129,7 @@ constexpr int kCudnnTypeReductionOp = 18;
 // cudnnBackendAttributeName_t
 constexpr int kCudnnAttrPointwiseMode = 0;
 constexpr int kCudnnAttrPointwiseMathPrec = 1;
+constexpr int kCudnnAttrPointwiseAxis = 9;
 constexpr int kCudnnAttrConvCompType = 100;
 constexpr int kCudnnAttrConvMode = 101;
 constexpr int kCudnnAttrConvDilations = 102;
@@ -146,6 +153,7 @@ constexpr int kCudnnAttrOpPointwisePwDesc = 750;
 constexpr int kCudnnAttrOpPointwiseXDesc = 751;
 constexpr int kCudnnAttrOpPointwiseBDesc = 752;
 constexpr int kCudnnAttrOpPointwiseYDesc = 753;
+constexpr int kCudnnAttrOpPointwiseTDesc = 758;
 constexpr int kCudnnAttrOpGraphHandle = 800;
 constexpr int kCudnnAttrOpGraphOps = 801;
 constexpr int kCudnnAttrTensorByteAlignment = 900;
@@ -175,6 +183,9 @@ constexpr int64_t kUidK = 2;
 constexpr int64_t kUidV = 3;
 constexpr int64_t kUidScale = 4;
 constexpr int64_t kUidO = 5;
+constexpr int64_t kUidNegInf = 6;
+constexpr int64_t kUidSeqK = 7;
+constexpr int64_t kUidSeqQ = 8;
 constexpr int64_t kUidBmm1Out = 100;
 constexpr int64_t kUidScaledOut = 101;
 constexpr int64_t kUidMaxOut = 102;
@@ -184,6 +195,12 @@ constexpr int64_t kUidSumOut = 105;
 constexpr int64_t kUidLogOut = 106;
 constexpr int64_t kUidStatsOut = 107;
 constexpr int64_t kUidProbOut = 108;
+constexpr int64_t kUidRowIdx = 109;
+constexpr int64_t kUidColIdx = 110;
+constexpr int64_t kUidRowPlusSk = 111;
+constexpr int64_t kUidRowShifted = 112;
+constexpr int64_t kUidCausalMask = 113;
+constexpr int64_t kUidMaskedOut = 114;
 
 // Tensor UIDs for NHWC Conv2d variant pack
 constexpr int64_t kUidConvX = 201;
@@ -510,12 +527,14 @@ struct SdpaPlanKey {
     int64_t k_stride;
     int64_t v_stride;
     int64_t o_stride;
+    bool causal;
 
     bool operator==(const SdpaPlanKey& o) const {
         return device == o.device && batch == o.batch && heads == o.heads &&
                seq_q == o.seq_q && seq_k == o.seq_k && head_dim == o.head_dim &&
                q_stride == o.q_stride && k_stride == o.k_stride &&
-               v_stride == o.v_stride && o_stride == o.o_stride;
+               v_stride == o.v_stride && o_stride == o.o_stride &&
+               causal == o.causal;
     }
 };
 
@@ -536,6 +555,7 @@ struct SdpaPlanKeyHash {
         mix(static_cast<uint64_t>(k.k_stride));
         mix(static_cast<uint64_t>(k.v_stride));
         mix(static_cast<uint64_t>(k.o_stride));
+        mix(k.causal ? 1ULL : 0ULL);
         return static_cast<size_t>(h);
     }
 };
@@ -614,6 +634,7 @@ struct DeviceCudnnState {
     size_t workspace_cap = 0;
     void* conv_nhwc_scratch = nullptr;
     size_t conv_nhwc_scratch_cap = 0;
+    uint64_t scratch_generation = 0;
     bool conv_warmed = false;
     bool failed = false;
 };
@@ -753,11 +774,14 @@ cudnnBackendDescriptor_t make_matmul_op(
     return op;
 }
 
-cudnnBackendDescriptor_t make_pointwise_op(
+cudnnBackendDescriptor_t make_pointwise_op_ex(
     DescScope& scope,
     int mode,
+    int math_prec,
+    int64_t axis,
     cudnnBackendDescriptor_t x,
     cudnnBackendDescriptor_t b_opt,
+    cudnnBackendDescriptor_t t_opt,
     cudnnBackendDescriptor_t y) {
     const auto& api = scope.api;
     cudnnBackendDescriptor_t pw = scope.create(kCudnnBackendPointwiseDesc);
@@ -765,10 +789,16 @@ cudnnBackendDescriptor_t make_pointwise_op(
     if (pw == nullptr || op == nullptr) {
         return nullptr;
     }
-    const int prec = kCudnnDataFloat;
     if (api.backend_set_attr(pw, kCudnnAttrPointwiseMode, kCudnnTypePointwiseMode, 1, &mode) != kCudnnStatusSuccess ||
-        api.backend_set_attr(pw, kCudnnAttrPointwiseMathPrec, kCudnnTypeDataType, 1, &prec) != kCudnnStatusSuccess ||
-        api.backend_finalize(pw) != kCudnnStatusSuccess) {
+        api.backend_set_attr(pw, kCudnnAttrPointwiseMathPrec, kCudnnTypeDataType, 1, &math_prec) != kCudnnStatusSuccess) {
+        return nullptr;
+    }
+    if (mode == kCudnnPointwiseGenIndex) {
+        if (api.backend_set_attr(pw, kCudnnAttrPointwiseAxis, kCudnnTypeInt64, 1, &axis) != kCudnnStatusSuccess) {
+            return nullptr;
+        }
+    }
+    if (api.backend_finalize(pw) != kCudnnStatusSuccess) {
         return nullptr;
     }
     if (api.backend_set_attr(op, kCudnnAttrOpPointwisePwDesc, kCudnnTypeBackendDescriptor, 1, &pw) != kCudnnStatusSuccess ||
@@ -781,10 +811,24 @@ cudnnBackendDescriptor_t make_pointwise_op(
             return nullptr;
         }
     }
+    if (t_opt != nullptr) {
+        if (api.backend_set_attr(op, kCudnnAttrOpPointwiseTDesc, kCudnnTypeBackendDescriptor, 1, &t_opt) != kCudnnStatusSuccess) {
+            return nullptr;
+        }
+    }
     if (api.backend_finalize(op) != kCudnnStatusSuccess) {
         return nullptr;
     }
     return op;
+}
+
+cudnnBackendDescriptor_t make_pointwise_op(
+    DescScope& scope,
+    int mode,
+    cudnnBackendDescriptor_t x,
+    cudnnBackendDescriptor_t b_opt,
+    cudnnBackendDescriptor_t y) {
+    return make_pointwise_op_ex(scope, mode, kCudnnDataFloat, -1, x, b_opt, nullptr, y);
 }
 
 cudnnBackendDescriptor_t make_reduction_op(
@@ -813,13 +857,51 @@ cudnnBackendDescriptor_t make_reduction_op(
     return op;
 }
 
+// RAII helper declared BEFORE `std::lock_guard<std::mutex> lock(g.mu);` so C++ reverse-order
+// destruction guarantees `g.mu` is unlocked BEFORE `cudaDeviceSynchronize()` + `cudaFree(...)`
+// runs (preventing multi-GPU NCCL / peer-stream deadlocks while still eliminating UAFs).
+struct DeferredDeviceFrees {
+    int device = -1;
+    std::vector<void*> ptrs;
+
+    void push(int dev, void* ptr) {
+        if (ptr != nullptr) {
+            if (device < 0) {
+                device = dev;
+            }
+            ptrs.push_back(ptr);
+        }
+    }
+
+    ~DeferredDeviceFrees() {
+        if (ptrs.empty()) {
+            return;
+        }
+        int prev_dev = -1;
+        bool switched = false;
+        if (device >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device) {
+            if (cudaSetDevice(device) == cudaSuccess) {
+                switched = true;
+            }
+        }
+        (void)cudaDeviceSynchronize();
+        for (void* p : ptrs) {
+            (void)cudaFree(p);
+        }
+        if (switched) {
+            (void)cudaSetDevice(prev_dev);
+        }
+    }
+};
+
 // Build and finalize a cuDNN 9 Composite SDPA execution plan matching NVIDIA `cudnn-frontend`'s
 // canonical 10-op graph (BMM1 -> MUL(scale) -> MAX -> SUB -> EXP -> SUM -> LOG -> ADD(stats) ->
 // DIV(bf16) -> BMM2), which cuDNN 9 fuses into WGMMA FA3 on sm_90 and tcgen05 UMMA on sm_100/103.
 CachedSdpaPlan build_sdpa_plan_locked(
     GlobalState& g,
     DeviceCudnnState& ds,
-    const SdpaPlanKey& key) {
+    const SdpaPlanKey& key,
+    DeferredDeviceFrees& deferred_frees) {
     CachedSdpaPlan result;
     const auto& api = g.api;
     DescScope scope(api);
@@ -829,6 +911,11 @@ CachedSdpaPlan build_sdpa_plan_locked(
     const int64_t sq = key.seq_q;
     const int64_t sk = key.seq_k;
     const int64_t d = key.head_dim;
+
+    // Bottom-right causal mask is undefined when seq_q > seq_k.
+    if (key.causal && sq > sk) {
+        return result;
+    }
 
     // Input/output tensors in Strassen's `[B, S, H, D]` strided layout.
     const int64_t q_dims[4] = {b, h, sq, d};
@@ -871,18 +958,68 @@ CachedSdpaPlan build_sdpa_plan_locked(
         return result;
     }
 
-    cudnnBackendDescriptor_t ops[10] = {
-        make_matmul_op(scope, t_q, t_kt, t_bmm1),
-        make_pointwise_op(scope, kCudnnPointwiseMul, t_bmm1, t_scale, t_scaled),
-        make_reduction_op(scope, kCudnnReduceTensorMax, t_scaled, t_max),
-        make_pointwise_op(scope, kCudnnPointwiseSub, t_scaled, t_max, t_sub),
-        make_pointwise_op(scope, kCudnnPointwiseExp, t_sub, nullptr, t_exp),
-        make_reduction_op(scope, kCudnnReduceTensorAdd, t_exp, t_sum),
-        make_pointwise_op(scope, kCudnnPointwiseLog, t_sum, nullptr, t_log),
-        make_pointwise_op(scope, kCudnnPointwiseAdd, t_max, t_log, t_stats),
-        make_pointwise_op(scope, kCudnnPointwiseDiv, t_exp, t_sum, t_prob),
-        make_matmul_op(scope, t_prob, t_v, t_o),
-    };
+    std::vector<cudnnBackendDescriptor_t> ops;
+    ops.reserve(16);
+    ops.push_back(make_matmul_op(scope, t_q, t_kt, t_bmm1));
+    ops.push_back(make_pointwise_op(scope, kCudnnPointwiseMul, t_bmm1, t_scale, t_scaled));
+
+    cudnnBackendDescriptor_t t_softmax_in = t_scaled;
+    if (key.causal) {
+        // Matches NVIDIA cudnn-frontend CompositeDiagonalBandMaskNode (bottom-right causal mask:
+        // row + (seq_k - seq_q) >= col, simplifying to row >= col when seq_q == seq_k).
+        auto t_neg_inf = make_tensor_desc(
+            scope, kUidNegInf, kCudnnDataFloat, scalar_dims, scalar_strides, 4, false, true);
+        auto t_row_idx = make_tensor_desc(
+            scope, kUidRowIdx, kCudnnDataInt32, s_dims, s_strides, 16, true, false);
+        auto t_col_idx = make_tensor_desc(
+            scope, kUidColIdx, kCudnnDataInt32, s_dims, s_strides, 16, true, false);
+        auto t_mask = make_tensor_desc(
+            scope, kUidCausalMask, kCudnnDataBoolean, s_dims, s_strides, 16, true, false);
+        auto t_masked = make_tensor_desc(
+            scope, kUidMaskedOut, kCudnnDataFloat, s_dims, s_strides, 16, true, false);
+        if (!t_neg_inf || !t_row_idx || !t_col_idx || !t_mask || !t_masked) {
+            return result;
+        }
+        ops.push_back(make_pointwise_op_ex(
+            scope, kCudnnPointwiseGenIndex, kCudnnDataInt32, 2, t_scaled, nullptr, nullptr, t_row_idx));
+        ops.push_back(make_pointwise_op_ex(
+            scope, kCudnnPointwiseGenIndex, kCudnnDataInt32, 3, t_scaled, nullptr, nullptr, t_col_idx));
+
+        cudnnBackendDescriptor_t t_row_cmp = t_row_idx;
+        if (sq < sk) {
+            auto t_seq_k = make_tensor_desc(
+                scope, kUidSeqK, kCudnnDataInt32, scalar_dims, scalar_strides, 4, false, true);
+            auto t_seq_q = make_tensor_desc(
+                scope, kUidSeqQ, kCudnnDataInt32, scalar_dims, scalar_strides, 4, false, true);
+            auto t_row_plus_sk = make_tensor_desc(
+                scope, kUidRowPlusSk, kCudnnDataInt32, s_dims, s_strides, 16, true, false);
+            auto t_row_shifted = make_tensor_desc(
+                scope, kUidRowShifted, kCudnnDataInt32, s_dims, s_strides, 16, true, false);
+            if (!t_seq_k || !t_seq_q || !t_row_plus_sk || !t_row_shifted) {
+                return result;
+            }
+            ops.push_back(make_pointwise_op_ex(
+                scope, kCudnnPointwiseAdd, kCudnnDataInt32, -1, t_row_idx, t_seq_k, nullptr, t_row_plus_sk));
+            ops.push_back(make_pointwise_op_ex(
+                scope, kCudnnPointwiseSub, kCudnnDataInt32, -1, t_row_plus_sk, t_seq_q, nullptr, t_row_shifted));
+            t_row_cmp = t_row_shifted;
+        }
+        ops.push_back(make_pointwise_op_ex(
+            scope, kCudnnPointwiseCmpGe, kCudnnDataBoolean, -1, t_row_cmp, t_col_idx, nullptr, t_mask));
+        ops.push_back(make_pointwise_op_ex(
+            scope, kCudnnPointwiseBinarySelect, kCudnnDataFloat, -1, t_scaled, t_neg_inf, t_mask, t_masked));
+        t_softmax_in = t_masked;
+    }
+
+    ops.push_back(make_reduction_op(scope, kCudnnReduceTensorMax, t_softmax_in, t_max));
+    ops.push_back(make_pointwise_op(scope, kCudnnPointwiseSub, t_softmax_in, t_max, t_sub));
+    ops.push_back(make_pointwise_op(scope, kCudnnPointwiseExp, t_sub, nullptr, t_exp));
+    ops.push_back(make_reduction_op(scope, kCudnnReduceTensorAdd, t_exp, t_sum));
+    ops.push_back(make_pointwise_op(scope, kCudnnPointwiseLog, t_sum, nullptr, t_log));
+    ops.push_back(make_pointwise_op(scope, kCudnnPointwiseAdd, t_max, t_log, t_stats));
+    ops.push_back(make_pointwise_op(scope, kCudnnPointwiseDiv, t_exp, t_sum, t_prob));
+    ops.push_back(make_matmul_op(scope, t_prob, t_v, t_o));
+
     for (auto* op : ops) {
         if (op == nullptr) {
             return result;
@@ -892,7 +1029,7 @@ CachedSdpaPlan build_sdpa_plan_locked(
     auto op_graph = scope.create(kCudnnBackendOpGraphDesc);
     if (op_graph == nullptr ||
         api.backend_set_attr(op_graph, kCudnnAttrOpGraphHandle, kCudnnTypeHandle, 1, &ds.handle) != kCudnnStatusSuccess ||
-        api.backend_set_attr(op_graph, kCudnnAttrOpGraphOps, kCudnnTypeBackendDescriptor, 10, ops) != kCudnnStatusSuccess ||
+        api.backend_set_attr(op_graph, kCudnnAttrOpGraphOps, kCudnnTypeBackendDescriptor, static_cast<int64_t>(ops.size()), ops.data()) != kCudnnStatusSuccess ||
         api.backend_finalize(op_graph) != kCudnnStatusSuccess) {
         return result;
     }
@@ -962,7 +1099,8 @@ CachedSdpaPlan build_sdpa_plan_locked(
                         continue;
                     }
                     if (ds.workspace != nullptr) {
-                        cudaFree(ds.workspace);
+                        deferred_frees.push(key.device, ds.workspace);
+                        ds.scratch_generation += 1;
                     }
                     ds.workspace = new_ws;
                     ds.workspace_cap = static_cast<size_t>(ws_bytes);
@@ -985,7 +1123,8 @@ CachedSdpaPlan build_sdpa_plan_locked(
 CachedConvPlan build_conv2d_nhwc_plan_locked(
     GlobalState& g,
     DeviceCudnnState& ds,
-    const ConvPlanKey& key) {
+    const ConvPlanKey& key,
+    DeferredDeviceFrees& deferred_frees) {
     CachedConvPlan result;
     const auto& api = g.api;
     DescScope scope(api);
@@ -1132,7 +1271,8 @@ CachedConvPlan build_conv2d_nhwc_plan_locked(
                         continue;
                     }
                     if (ds.workspace != nullptr) {
-                        cudaFree(ds.workspace);
+                        deferred_frees.push(key.device, ds.workspace);
+                        ds.scratch_generation += 1;
                     }
                     ds.workspace = new_ws;
                     ds.workspace_cap = static_cast<size_t>(ws_bytes);
@@ -1150,9 +1290,11 @@ CachedConvPlan build_conv2d_nhwc_plan_locked(
 }
 
 bool ensure_conv_nhwc_scratch_locked(
+    int dev,
     DeviceCudnnState& ds,
     size_t needed_bytes,
-    bool allow_alloc) {
+    bool allow_alloc,
+    DeferredDeviceFrees& deferred_frees) {
     if (needed_bytes <= ds.conv_nhwc_scratch_cap) {
         return true;
     }
@@ -1164,7 +1306,8 @@ bool ensure_conv_nhwc_scratch_locked(
         return false;
     }
     if (ds.conv_nhwc_scratch != nullptr) {
-        cudaFree(ds.conv_nhwc_scratch);
+        deferred_frees.push(dev, ds.conv_nhwc_scratch);
+        ds.scratch_generation += 1;
     }
     ds.conv_nhwc_scratch = new_buf;
     ds.conv_nhwc_scratch_cap = needed_bytes;
@@ -1181,7 +1324,8 @@ int execute_conv2d_nhwc_graph_locked(
     void* caller_ws,
     size_t caller_ws_bytes,
     bool capturing,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    DeferredDeviceFrees& deferred_frees) {
     if (!g.api.graph_ready) {
         return static_cast<int>(cudaErrorNotSupported);
     }
@@ -1190,7 +1334,7 @@ int execute_conv2d_nhwc_graph_locked(
         if (capturing) {
             return static_cast<int>(cudaErrorNotSupported);
         }
-        auto built = build_conv2d_nhwc_plan_locked(g, ds, key);
+        auto built = build_conv2d_nhwc_plan_locked(g, ds, key, deferred_frees);
         it = g.conv_plans.emplace(key, built).first;
     }
     if (!it->second.supported || it->second.plan == nullptr) {
@@ -1368,9 +1512,208 @@ int execute_conv2d_classic_locked(
     return static_cast<int>(cudaErrorNotSupported);
 }
 
+int prepare_sdpa_impl(
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int64_t v_seq_stride,
+    int64_t o_seq_stride,
+    bool causal) {
+    if (batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (causal && seq_q > seq_k) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    auto& g = state();
+    DeferredDeviceFrees deferred_frees;
+    std::lock_guard<std::mutex> lock(g.mu);
+    g.api.ensure_loaded();
+    if (!g.api.graph_ready) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    const int dev = current_cuda_device();
+    auto* ds = ensure_device_handle_locked(g, dev, true);
+    if (ds == nullptr) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    const int64_t default_stride = static_cast<int64_t>(heads) * head_dim;
+    const SdpaPlanKey key{
+        dev,
+        batch,
+        heads,
+        seq_q,
+        seq_k,
+        head_dim,
+        q_seq_stride > 0 ? q_seq_stride : default_stride,
+        k_seq_stride > 0 ? k_seq_stride : default_stride,
+        v_seq_stride > 0 ? v_seq_stride : default_stride,
+        o_seq_stride > 0 ? o_seq_stride : default_stride,
+        causal,
+    };
+    auto it = g.sdpa_plans.find(key);
+    if (it == g.sdpa_plans.end()) {
+        auto built = build_sdpa_plan_locked(g, *ds, key, deferred_frees);
+        it = g.sdpa_plans.emplace(key, built).first;
+    }
+    return it->second.supported ? static_cast<int>(cudaSuccess)
+                                : static_cast<int>(cudaErrorNotSupported);
+}
+
+int execute_sdpa_bf16_impl(
+    const void* q,
+    const void* k,
+    const void* v,
+    void* out,
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int64_t v_seq_stride,
+    int64_t o_seq_stride,
+    float scale,
+    bool causal,
+    cudaStream_t stream) {
+    if (batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (causal && seq_q > seq_k) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    const uintptr_t ptr_align =
+        reinterpret_cast<uintptr_t>(q) |
+        reinterpret_cast<uintptr_t>(k) |
+        reinterpret_cast<uintptr_t>(v) |
+        reinterpret_cast<uintptr_t>(out);
+    if ((ptr_align & 15u) != 0u) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    const int64_t default_stride = static_cast<int64_t>(heads) * head_dim;
+    const int64_t eff_q = q_seq_stride > 0 ? q_seq_stride : default_stride;
+    const int64_t eff_k = k_seq_stride > 0 ? k_seq_stride : default_stride;
+    const int64_t eff_v = v_seq_stride > 0 ? v_seq_stride : default_stride;
+    const int64_t eff_o = o_seq_stride > 0 ? o_seq_stride : default_stride;
+    if ((eff_q & 7) != 0 || (eff_k & 7) != 0 || (eff_v & 7) != 0 || (eff_o & 7) != 0) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    float eff_scale = scale > 0.0f ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+
+    const bool capturing = stream_is_capturing(stream);
+    auto& g = state();
+    DeferredDeviceFrees deferred_frees;
+    std::lock_guard<std::mutex> lock(g.mu);
+    g.api.ensure_loaded();
+    if (!g.api.graph_ready) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    const int dev = current_cuda_device();
+    auto* ds = ensure_device_handle_locked(g, dev, !capturing);
+    if (ds == nullptr) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    const SdpaPlanKey key{
+        dev, batch, heads, seq_q, seq_k, head_dim, eff_q, eff_k, eff_v, eff_o, causal,
+    };
+    auto it = g.sdpa_plans.find(key);
+    if (it == g.sdpa_plans.end()) {
+        if (capturing) {
+            // Never finalize new cuDNN plans or allocate workspace during CUDA Graph capture.
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        auto built = build_sdpa_plan_locked(g, *ds, key, deferred_frees);
+        it = g.sdpa_plans.emplace(key, built).first;
+    }
+    if (!it->second.supported || it->second.plan == nullptr) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    if (it->second.workspace_bytes > 0 &&
+        static_cast<size_t>(it->second.workspace_bytes) > ds->workspace_cap) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+
+    const auto& api = g.api;
+    if (api.set_stream(ds->handle, stream) != kCudnnStatusSuccess) {
+        return static_cast<int>(cudaErrorUnknown);
+    }
+
+    cudnnBackendDescriptor_t vpack = nullptr;
+    if (api.backend_create_desc(kCudnnBackendVariantPackDesc, &vpack) != kCudnnStatusSuccess ||
+        vpack == nullptr) {
+        return static_cast<int>(cudaErrorUnknown);
+    }
+
+    float neg_inf = (api.version < 91000)
+        ? std::numeric_limits<float>::lowest()
+        : -std::numeric_limits<float>::infinity();
+    int32_t seq_k_i32 = static_cast<int32_t>(seq_k);
+    int32_t seq_q_i32 = static_cast<int32_t>(seq_q);
+
+    int64_t uids[8] = {kUidQ, kUidK, kUidV, kUidScale, kUidO, 0, 0, 0};
+    void* ptrs[8] = {
+        const_cast<void*>(q),
+        const_cast<void*>(k),
+        const_cast<void*>(v),
+        &eff_scale,
+        out,
+        nullptr,
+        nullptr,
+        nullptr,
+    };
+    int64_t num_ptrs = 5;
+    if (causal) {
+        uids[num_ptrs] = kUidNegInf;
+        ptrs[num_ptrs] = &neg_inf;
+        ++num_ptrs;
+        if (seq_q < seq_k) {
+            uids[num_ptrs] = kUidSeqK;
+            ptrs[num_ptrs] = &seq_k_i32;
+            ++num_ptrs;
+            uids[num_ptrs] = kUidSeqQ;
+            ptrs[num_ptrs] = &seq_q_i32;
+            ++num_ptrs;
+        }
+    }
+    void* ws_ptr = it->second.workspace_bytes > 0 ? ds->workspace : nullptr;
+
+    int rc = static_cast<int>(cudaErrorUnknown);
+    if (api.backend_set_attr(
+            vpack, kCudnnAttrVariantPackUniqueIds, kCudnnTypeInt64, num_ptrs, uids) ==
+            kCudnnStatusSuccess &&
+        api.backend_set_attr(
+            vpack, kCudnnAttrVariantPackDataPtrs, kCudnnTypeVoidPtr, num_ptrs, ptrs) ==
+            kCudnnStatusSuccess &&
+        api.backend_set_attr(
+            vpack, kCudnnAttrVariantPackWorkspace, kCudnnTypeVoidPtr, 1, &ws_ptr) ==
+            kCudnnStatusSuccess &&
+        api.backend_finalize(vpack) == kCudnnStatusSuccess &&
+        api.backend_execute(ds->handle, it->second.plan, vpack) == kCudnnStatusSuccess) {
+        rc = static_cast<int>(cudaSuccess);
+    }
+    api.backend_destroy_desc(vpack);
+    return rc;
+}
+
 }  // namespace strassen_cudnn
 
 extern "C" {
+
+STRASSEN_EXPORT uint64_t strassen_cudnn_scratch_generation(int device) {
+    auto& g = strassen_cudnn::state();
+    std::lock_guard<std::mutex> lock(g.mu);
+    const int dev = device >= 0 ? device : strassen_cudnn::current_cuda_device();
+    auto it = g.devices.find(dev);
+    if (it == g.devices.end()) {
+        return 0;
+    }
+    return it->second.scratch_generation;
+}
 
 STRASSEN_EXPORT int strassen_cudnn_sdpa_available() {
     auto& g = strassen_cudnn::state();
@@ -1393,40 +1736,24 @@ STRASSEN_EXPORT int strassen_cudnn_sdpa_prepare(
     int64_t k_seq_stride,
     int64_t v_seq_stride,
     int64_t o_seq_stride) {
-    if (batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    auto& g = strassen_cudnn::state();
-    std::lock_guard<std::mutex> lock(g.mu);
-    g.api.ensure_loaded();
-    if (!g.api.graph_ready) {
-        return static_cast<int>(cudaErrorNotSupported);
-    }
-    const int dev = strassen_cudnn::current_cuda_device();
-    auto* ds = strassen_cudnn::ensure_device_handle_locked(g, dev, true);
-    if (ds == nullptr) {
-        return static_cast<int>(cudaErrorNotSupported);
-    }
-    const int64_t default_stride = static_cast<int64_t>(heads) * head_dim;
-    const strassen_cudnn::SdpaPlanKey key{
-        dev,
-        batch,
-        heads,
-        seq_q,
-        seq_k,
-        head_dim,
-        q_seq_stride > 0 ? q_seq_stride : default_stride,
-        k_seq_stride > 0 ? k_seq_stride : default_stride,
-        v_seq_stride > 0 ? v_seq_stride : default_stride,
-        o_seq_stride > 0 ? o_seq_stride : default_stride,
-    };
-    auto it = g.sdpa_plans.find(key);
-    if (it == g.sdpa_plans.end()) {
-        auto built = strassen_cudnn::build_sdpa_plan_locked(g, *ds, key);
-        it = g.sdpa_plans.emplace(key, built).first;
-    }
-    return it->second.supported ? static_cast<int>(cudaSuccess)
-                                : static_cast<int>(cudaErrorNotSupported);
+    return strassen_cudnn::prepare_sdpa_impl(
+        batch, heads, seq_q, seq_k, head_dim,
+        q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride, false);
+}
+
+STRASSEN_EXPORT int strassen_cudnn_sdpa_causal_prepare(
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int64_t v_seq_stride,
+    int64_t o_seq_stride) {
+    return strassen_cudnn::prepare_sdpa_impl(
+        batch, heads, seq_q, seq_k, head_dim,
+        q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride, true);
 }
 
 STRASSEN_EXPORT int strassen_cudnn_sdpa_bf16(
@@ -1445,103 +1772,30 @@ STRASSEN_EXPORT int strassen_cudnn_sdpa_bf16(
     int64_t o_seq_stride,
     float scale,
     cudaStream_t stream) {
-    if (batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    const uintptr_t ptr_align =
-        reinterpret_cast<uintptr_t>(q) |
-        reinterpret_cast<uintptr_t>(k) |
-        reinterpret_cast<uintptr_t>(v) |
-        reinterpret_cast<uintptr_t>(out);
-    if ((ptr_align & 15u) != 0u) {
-        return static_cast<int>(cudaErrorNotSupported);
-    }
-    const int64_t default_stride = static_cast<int64_t>(heads) * head_dim;
-    const int64_t eff_q = q_seq_stride > 0 ? q_seq_stride : default_stride;
-    const int64_t eff_k = k_seq_stride > 0 ? k_seq_stride : default_stride;
-    const int64_t eff_v = v_seq_stride > 0 ? v_seq_stride : default_stride;
-    const int64_t eff_o = o_seq_stride > 0 ? o_seq_stride : default_stride;
-    if ((eff_q & 7) != 0 || (eff_k & 7) != 0 || (eff_v & 7) != 0 || (eff_o & 7) != 0) {
-        return static_cast<int>(cudaErrorNotSupported);
-    }
-    float eff_scale = scale > 0.0f ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    return strassen_cudnn::execute_sdpa_bf16_impl(
+        q, k, v, out, batch, heads, seq_q, seq_k, head_dim,
+        q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride, scale, false, stream);
+}
 
-    const bool capturing = strassen_cudnn::stream_is_capturing(stream);
-    auto& g = strassen_cudnn::state();
-    std::lock_guard<std::mutex> lock(g.mu);
-    g.api.ensure_loaded();
-    if (!g.api.graph_ready) {
-        return static_cast<int>(cudaErrorNotSupported);
-    }
-    const int dev = strassen_cudnn::current_cuda_device();
-    auto* ds = strassen_cudnn::ensure_device_handle_locked(g, dev, !capturing);
-    if (ds == nullptr) {
-        return static_cast<int>(cudaErrorNotSupported);
-    }
-    const strassen_cudnn::SdpaPlanKey key{
-        dev, batch, heads, seq_q, seq_k, head_dim, eff_q, eff_k, eff_v, eff_o,
-    };
-    auto it = g.sdpa_plans.find(key);
-    if (it == g.sdpa_plans.end()) {
-        if (capturing) {
-            // Never finalize new cuDNN plans or allocate workspace during CUDA Graph capture.
-            return static_cast<int>(cudaErrorNotSupported);
-        }
-        auto built = strassen_cudnn::build_sdpa_plan_locked(g, *ds, key);
-        it = g.sdpa_plans.emplace(key, built).first;
-    }
-    if (!it->second.supported || it->second.plan == nullptr) {
-        return static_cast<int>(cudaErrorNotSupported);
-    }
-    if (it->second.workspace_bytes > 0 &&
-        static_cast<size_t>(it->second.workspace_bytes) > ds->workspace_cap) {
-        return static_cast<int>(cudaErrorNotSupported);
-    }
-
-    const auto& api = g.api;
-    if (api.set_stream(ds->handle, stream) != strassen_cudnn::kCudnnStatusSuccess) {
-        return static_cast<int>(cudaErrorUnknown);
-    }
-
-    strassen_cudnn::cudnnBackendDescriptor_t vpack = nullptr;
-    if (api.backend_create_desc(strassen_cudnn::kCudnnBackendVariantPackDesc, &vpack) !=
-            strassen_cudnn::kCudnnStatusSuccess ||
-        vpack == nullptr) {
-        return static_cast<int>(cudaErrorUnknown);
-    }
-
-    const int64_t uids[5] = {
-        strassen_cudnn::kUidQ,
-        strassen_cudnn::kUidK,
-        strassen_cudnn::kUidV,
-        strassen_cudnn::kUidScale,
-        strassen_cudnn::kUidO,
-    };
-    void* ptrs[5] = {
-        const_cast<void*>(q),
-        const_cast<void*>(k),
-        const_cast<void*>(v),
-        &eff_scale,
-        out,
-    };
-    void* ws_ptr = it->second.workspace_bytes > 0 ? ds->workspace : nullptr;
-
-    int rc = static_cast<int>(cudaErrorUnknown);
-    if (api.backend_set_attr(
-            vpack, strassen_cudnn::kCudnnAttrVariantPackUniqueIds, strassen_cudnn::kCudnnTypeInt64, 5, uids) ==
-            strassen_cudnn::kCudnnStatusSuccess &&
-        api.backend_set_attr(
-            vpack, strassen_cudnn::kCudnnAttrVariantPackDataPtrs, strassen_cudnn::kCudnnTypeVoidPtr, 5, ptrs) ==
-            strassen_cudnn::kCudnnStatusSuccess &&
-        api.backend_set_attr(
-            vpack, strassen_cudnn::kCudnnAttrVariantPackWorkspace, strassen_cudnn::kCudnnTypeVoidPtr, 1, &ws_ptr) ==
-            strassen_cudnn::kCudnnStatusSuccess &&
-        api.backend_finalize(vpack) == strassen_cudnn::kCudnnStatusSuccess &&
-        api.backend_execute(ds->handle, it->second.plan, vpack) == strassen_cudnn::kCudnnStatusSuccess) {
-        rc = static_cast<int>(cudaSuccess);
-    }
-    api.backend_destroy_desc(vpack);
-    return rc;
+STRASSEN_EXPORT int strassen_cudnn_sdpa_causal_bf16(
+    const void* q,
+    const void* k,
+    const void* v,
+    void* out,
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int64_t v_seq_stride,
+    int64_t o_seq_stride,
+    float scale,
+    cudaStream_t stream) {
+    return strassen_cudnn::execute_sdpa_bf16_impl(
+        q, k, v, out, batch, heads, seq_q, seq_k, head_dim,
+        q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride, scale, true, stream);
 }
 
 STRASSEN_EXPORT int strassen_cudnn_conv2d_available() {
@@ -1582,6 +1836,7 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_nhwc_prepare(
     }
 
     auto& g = strassen_cudnn::state();
+    strassen_cudnn::DeferredDeviceFrees deferred_frees;
     std::lock_guard<std::mutex> lock(g.mu);
     g.api.ensure_loaded();
     if (!g.api.graph_ready) {
@@ -1601,7 +1856,7 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_nhwc_prepare(
     };
     auto it = g.conv_plans.find(key);
     if (it == g.conv_plans.end()) {
-        auto built = strassen_cudnn::build_conv2d_nhwc_plan_locked(g, *ds, key);
+        auto built = strassen_cudnn::build_conv2d_nhwc_plan_locked(g, *ds, key, deferred_frees);
         it = g.conv_plans.emplace(key, built).first;
     }
     return it->second.supported ? static_cast<int>(cudaSuccess)
@@ -1641,6 +1896,7 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_prepare(
     const size_t scratch_needed = x_bytes + w_bytes + y_bytes;
 
     auto& g = strassen_cudnn::state();
+    strassen_cudnn::DeferredDeviceFrees deferred_frees;
     std::lock_guard<std::mutex> lock(g.mu);
     const int dev = strassen_cudnn::current_cuda_device();
     auto* ds = strassen_cudnn::ensure_device_handle_locked(g, dev, true);
@@ -1648,7 +1904,8 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_prepare(
         return static_cast<int>(cudaErrorNotSupported);
     }
     if (scratch_needed <= strassen_cudnn::kMaxAutoConvScratchBytes) {
-        return strassen_cudnn::ensure_conv_nhwc_scratch_locked(*ds, scratch_needed, true)
+        return strassen_cudnn::ensure_conv_nhwc_scratch_locked(
+                   dev, *ds, scratch_needed, true, deferred_frees)
                    ? static_cast<int>(cudaSuccess)
                    : static_cast<int>(cudaErrorNotSupported);
     }
@@ -1691,6 +1948,7 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_nhwc_bf16(
 
     const bool capturing = strassen_cudnn::stream_is_capturing(stream);
     auto& g = strassen_cudnn::state();
+    strassen_cudnn::DeferredDeviceFrees deferred_frees;
     std::lock_guard<std::mutex> lock(g.mu);
     g.api.ensure_loaded();
     const int dev = strassen_cudnn::current_cuda_device();
@@ -1708,7 +1966,8 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_nhwc_bf16(
             strassen_cudnn::align_for_nhwc(c_out, reinterpret_cast<uintptr_t>(y_nhwc)),
         };
         const int rc = strassen_cudnn::execute_conv2d_nhwc_graph_locked(
-            g, *ds, key, x_nhwc, w_nhwc, y_nhwc, workspace, workspace_bytes, capturing, stream);
+            g, *ds, key, x_nhwc, w_nhwc, y_nhwc, workspace, workspace_bytes, capturing, stream,
+            deferred_frees);
         if (rc == static_cast<int>(cudaSuccess)) {
             return rc;
         }
@@ -1756,6 +2015,7 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_bf16(
 
     const bool capturing = strassen_cudnn::stream_is_capturing(stream);
     auto& g = strassen_cudnn::state();
+    strassen_cudnn::DeferredDeviceFrees deferred_frees;
     std::lock_guard<std::mutex> lock(g.mu);
     g.api.ensure_loaded();
     const int dev = strassen_cudnn::current_cuda_device();
@@ -1786,13 +2046,14 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_bf16(
         // wastes zero VRAM or GPU work.
         auto it = g.conv_plans.find(key);
         if (it == g.conv_plans.end() && !capturing) {
-            auto built = strassen_cudnn::build_conv2d_nhwc_plan_locked(g, *ds, key);
+            auto built = strassen_cudnn::build_conv2d_nhwc_plan_locked(g, *ds, key, deferred_frees);
             it = g.conv_plans.emplace(key, built).first;
         }
         if (it != g.conv_plans.end() && it->second.supported && it->second.plan != nullptr) {
             void* scratch_base = nullptr;
             bool transient_scratch = false;
-            if (strassen_cudnn::ensure_conv_nhwc_scratch_locked(*ds, scratch_needed, !capturing)) {
+            if (strassen_cudnn::ensure_conv_nhwc_scratch_locked(
+                    dev, *ds, scratch_needed, !capturing, deferred_frees)) {
                 scratch_base = ds->conv_nhwc_scratch;
             } else if (!capturing && scratch_needed <= strassen_cudnn::kMaxTransientConvScratchBytes) {
                 size_t free_bytes = 0;
@@ -1825,7 +2086,7 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_bf16(
                 if (tx_err == cudaSuccess && tw_err == cudaSuccess) {
                     const int conv_rc = strassen_cudnn::execute_conv2d_nhwc_graph_locked(
                         g, *ds, key, x_nhwc, w_nhwc, y_nhwc,
-                        workspace, workspace_bytes, capturing, stream);
+                        workspace, workspace_bytes, capturing, stream, deferred_frees);
                     if (conv_rc == static_cast<int>(cudaSuccess)) {
                         const cudaError_t ty_err = strassen_cudnn::launch_batched_transpose_bf16(
                             y_nhwc, y, n, static_cast<int64_t>(h_out) * w_out, c_out, stream);

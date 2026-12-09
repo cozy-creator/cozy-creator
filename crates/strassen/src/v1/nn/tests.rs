@@ -2784,3 +2784,73 @@ fn xs238_t2_quant_policy_and_loader_w4a8_nvfp4() {
         QuantLane::Nvfp4
     );
 }
+
+#[test]
+fn bottom_right_causal_sdpa_and_row_softmax_and_tiled_single_head_sdpa() {
+    let ctx = StepCtx::new(4 * 1024 * 1024);
+
+    // 1. Bottom-right causal SDPA with `s_q < s_k` (prefix segment offset `start = s_k - s_q`)
+    //    must match slicing rows `[start..s_k]` from full `[s_k, s_k]` causal self-attention!
+    let (s_k, start, h, d) = (10usize, 6usize, 2usize, 8usize);
+    let s_q = s_k - start;
+    let q_full_vals: Vec<f32> = (0..s_k * h * d).map(|i| ((i as f32) * 0.13).sin()).collect();
+    let k_full_vals: Vec<f32> = (0..s_k * h * d).map(|i| ((i as f32) * 0.19).cos()).collect();
+    let v_full_vals: Vec<f32> = (0..s_k * h * d).map(|i| ((i as f32) * 0.29).sin()).collect();
+
+    let q_full = ctx.from_host_f32(&q_full_vals, [1, s_k, h, d]).unwrap();
+    let k_full = ctx.from_host_f32(&k_full_vals, [1, s_k, h, d]).unwrap();
+    let v_full = ctx.from_host_f32(&v_full_vals, [1, s_k, h, d]).unwrap();
+    let attn = nn::Attention::new(h, d);
+    let full_causal = attn
+        .forward(&ctx, &q_full, &k_full, &v_full, nn::AttnSpec::new().with_causal(true))
+        .unwrap();
+    let full_tail = full_causal
+        .narrow(1, start, s_q)
+        .unwrap()
+        .contiguous(&ctx)
+        .unwrap();
+
+    let q_seg = q_full.narrow(1, start, s_q).unwrap().contiguous(&ctx).unwrap();
+    let seg_causal = attn
+        .forward(&ctx, &q_seg, &k_full, &v_full, nn::AttnSpec::new().with_causal(true))
+        .unwrap();
+    assert_close(
+        &ctx.to_host_f32(&seg_causal).unwrap(),
+        &ctx.to_host_f32(&full_tail).unwrap(),
+        1e-5,
+        "bottom-right causal SDPA (s_q < s_k) vs full causal slice",
+    );
+
+    // 2. `nn::row_softmax_in_place` matches exact FP32 softmax per row.
+    let mut logits = ctx
+        .from_host_f32(&[1.0, 2.0, 3.0, -5.0, 0.0, 5.0], [2, 3])
+        .unwrap();
+    nn::row_softmax_in_place(&ctx, &mut logits).unwrap();
+    let probs = ctx.to_host_f32(&logits).unwrap();
+    for r in 0..2 {
+        let sum: f32 = probs[r * 3..(r + 1) * 3].iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6, "row {r} softmax sum={sum}");
+    }
+    assert!(probs[2] > probs[1] && probs[1] > probs[0]);
+    assert!(probs[5] > probs[4] && probs[4] > probs[3]);
+
+    // 3. `nn::tiled_single_head_sdpa_bf16` with non-divisible `tile_q` matches `nn::Attention`.
+    let (b, seq, dim) = (2usize, 19usize, 24usize);
+    let q_sh_v: Vec<f32> = (0..b * seq * dim).map(|i| ((i as f32) * 0.07).sin()).collect();
+    let k_sh_v: Vec<f32> = (0..b * seq * dim).map(|i| ((i as f32) * 0.11).cos()).collect();
+    let v_sh_v: Vec<f32> = (0..b * seq * dim).map(|i| ((i as f32) * 0.17).sin()).collect();
+    let q_sh = ctx.from_host_f32(&q_sh_v, [b, seq, 1, dim]).unwrap();
+    let k_sh = ctx.from_host_f32(&k_sh_v, [b, seq, 1, dim]).unwrap();
+    let v_sh = ctx.from_host_f32(&v_sh_v, [b, seq, 1, dim]).unwrap();
+    let direct = nn::Attention::new(1, dim)
+        .forward(&ctx, &q_sh, &k_sh, &v_sh, nn::AttnSpec::new())
+        .unwrap();
+    let mut tiled = ctx.alloc([b, seq, 1, dim], DType::F32).unwrap();
+    nn::tiled_single_head_sdpa_bf16(&ctx, &q_sh, &k_sh, &v_sh, &mut tiled, 7).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&tiled).unwrap(),
+        &ctx.to_host_f32(&direct).unwrap(),
+        1e-5,
+        "tiled_single_head_sdpa_bf16 (tile_q=7) vs direct Attention",
+    );
+}

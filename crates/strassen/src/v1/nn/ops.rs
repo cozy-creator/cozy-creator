@@ -2493,3 +2493,263 @@ pub fn interpolate_2d_bicubic(
     })
     .map(|t| t.with_layout(Layout::Nchw))
 }
+
+/// In-place row-wise softmax over the last dimension of a contiguous tensor `[..., cols]`.
+///
+/// On CUDA (`DType::Bf16`), dispatches `strassen_row_softmax_bf16` (exact FP32 max-subtract +
+/// `expf` + sum reduction per row). On CPU, computes exact FP32 row-wise softmax.
+pub fn row_softmax_in_place(ctx: &StepCtx, x: &mut Tensor) -> Result<()> {
+    x.validate_live()?;
+    if x.ndim() == 0 {
+        return Err(Error::Config(
+            "nn::row_softmax_in_place requires rank >= 1".into(),
+        ));
+    }
+    if !x.is_contiguous() {
+        return Err(Error::Config(
+            "nn::row_softmax_in_place requires a contiguous tensor".into(),
+        ));
+    }
+    let cols = x.dim(-1)?;
+    if cols == 0 || x.numel() == 0 {
+        return Ok(());
+    }
+    let rows = x.numel() / cols;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        if x.dtype() != DType::Bf16 {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::row_softmax_in_place currently requires BF16 (got {})",
+                x.dtype()
+            )));
+        }
+        let cols_i32 = i32::try_from(cols)
+            .map_err(|_| Error::Config(format!("row_softmax cols {cols} overflows i32")))?;
+        let cuda = ctx.engine().cuda_inner()?;
+        let x_va = cuda.resolve_va(x)?;
+        return cuda
+            .ops()
+            .row_softmax_bf16(x_va, rows as i64, cols_i32, cuda.compute_stream());
+    }
+
+    let mut vals = ctx.engine().read_tensor_f32_cpu(x)?;
+    for r in 0..rows {
+        let row = &mut vals[r * cols..(r + 1) * cols];
+        let mut max_v = f32::NEG_INFINITY;
+        for &v in row.iter() {
+            if v > max_v {
+                max_v = v;
+            }
+        }
+        if !max_v.is_finite() {
+            row.fill(0.0);
+            continue;
+        }
+        let mut sum = 0.0_f32;
+        for v in row.iter_mut() {
+            let e = (*v - max_v).exp();
+            *v = e;
+            sum += e;
+        }
+        let inv_sum = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+        for v in row.iter_mut() {
+            *v *= inv_sum;
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(x, &vals)
+}
+
+/// Tiled single-head BF16/F32 SDPA for `[N, S, 1, D]` tensors with arbitrary `D` (including
+/// `D > 512`, such as Qwen-Image-2 VAE mid-block attention at `D = 768` and `D = 1152`).
+///
+/// Processes queries in chunks of `tile_q` rows (`2048` when `tile_q == 0`), executing:
+/// 1. `S_chunk = (Q_chunk @ K^T) * (1 / sqrt(D))` via `cuBLASLt`
+/// 2. `P_chunk = row_softmax(S_chunk)` via `strassen_row_softmax_bf16`
+/// 3. `O_chunk = P_chunk @ V` via `cuBLASLt`
+///
+/// Writes directly into `out` (`[N, S, 1, D]`) without materializing the full `[S, S]` score
+/// matrix or round-tripping activations to host memory on CUDA.
+pub fn tiled_single_head_sdpa_bf16(
+    ctx: &StepCtx,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    out: &mut Tensor,
+    tile_q: usize,
+) -> Result<()> {
+    q.validate_live()?;
+    k.validate_live()?;
+    v.validate_live()?;
+    out.validate_live()?;
+    if q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 || out.ndim() != 4 {
+        return Err(Error::Config(format!(
+            "tiled_single_head_sdpa_bf16 expects 4D [N, S, 1, D] tensors, got q={:?}, k={:?}, v={:?}, out={:?}",
+            q.shape(),
+            k.shape(),
+            v.shape(),
+            out.shape()
+        )));
+    }
+    if q.shape() != k.shape() || q.shape() != v.shape() || q.shape() != out.shape() {
+        return Err(Error::Config(format!(
+            "tiled_single_head_sdpa_bf16 shape mismatch: q={:?}, k={:?}, v={:?}, out={:?}",
+            q.shape(),
+            k.shape(),
+            v.shape(),
+            out.shape()
+        )));
+    }
+    if q.dtype() != k.dtype() || q.dtype() != v.dtype() || q.dtype() != out.dtype() {
+        return Err(Error::Config(format!(
+            "tiled_single_head_sdpa_bf16 dtype mismatch: q={}, k={}, v={}, out={}",
+            q.dtype(),
+            k.dtype(),
+            v.dtype(),
+            out.dtype()
+        )));
+    }
+    let (n, seq, heads, d) = (q.dim(0)?, q.dim(1)?, q.dim(2)?, q.dim(3)?);
+    if heads != 1 {
+        return Err(Error::Config(format!(
+            "tiled_single_head_sdpa_bf16 requires single-head [N, S, 1, D], got heads={heads}"
+        )));
+    }
+    if n == 0 || seq == 0 || d == 0 {
+        return Ok(());
+    }
+    let bq = if tile_q == 0 { 2048 } else { tile_q }.min(seq);
+    let scale = 1.0_f32 / (d as f32).sqrt();
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        if q.dtype() != DType::Bf16 {
+            return Err(Error::Unsupported(format!(
+                "CUDA tiled_single_head_sdpa_bf16 requires BF16 (got {})",
+                q.dtype()
+            )));
+        }
+        let seq_i32 = i32::try_from(seq)
+            .map_err(|_| Error::Config(format!("tiled_single_head_sdpa seq {seq} overflows i32")))?;
+        return ctx.scope(|s| {
+            // Allocate all contiguous inputs/outputs and reusable `[bq, seq]` score tile BEFORE
+            // resolving any CUDA VAs so scratch slab growth cannot invalidate resolved pointers.
+            let q_c = contiguous(s, q)?;
+            let k_c = contiguous(s, k)?;
+            let v_c = contiguous(s, v)?;
+            let (out_target, needs_copy_back) = if out.is_contiguous() {
+                (out.clone(), false)
+            } else {
+                (s.alloc([n, seq, 1, d], DType::Bf16)?, true)
+            };
+            let scores = s.alloc([bq, seq], DType::Bf16)?;
+
+            let cuda = s.engine().cuda_inner()?;
+            let q_va = cuda.resolve_va(&q_c)?;
+            let k_va = cuda.resolve_va(&k_c)?;
+            let v_va = cuda.resolve_va(&v_c)?;
+            let o_va = cuda.resolve_va(&out_target)?;
+            let scores_va = cuda.resolve_va(&scores)?;
+            let ws = cuda.cublas_workspace();
+            let stream = cuda.compute_stream();
+            let batch_bytes = (seq * d * 2) as u64;
+
+            for bi in 0..n {
+                let batch_off = (bi as u64) * batch_bytes;
+                let q_b = q_va + batch_off;
+                let k_b = k_va + batch_off;
+                let v_b = v_va + batch_off;
+                let o_b = o_va + batch_off;
+
+                let mut q_start = 0usize;
+                while q_start < seq {
+                    let chunk = (seq - q_start).min(bq);
+                    let chunk_off = (q_start * d * 2) as u64;
+                    let q_chunk = q_b + chunk_off;
+                    let o_chunk = o_b + chunk_off;
+
+                    cuda.cublas().linear_bf16_scaled(
+                        q_chunk, k_b, scores_va, chunk, seq, d, scale, ws, stream,
+                    )?;
+                    cuda.ops()
+                        .row_softmax_bf16(scores_va, chunk as i64, seq_i32, stream)?;
+                    cuda.cublas()
+                        .matmul_nn_bf16(scores_va, v_b, o_chunk, chunk, d, seq, ws, stream)?;
+
+                    q_start += chunk;
+                }
+            }
+
+            if needs_copy_back {
+                copy_into(s, &out_target, out)?;
+            }
+            Ok(())
+        });
+    }
+
+    // Exact FP32 tiled reference on CPU mirroring the GPU `[bq, seq]` chunk schedule.
+    let q_vals = ctx.engine().read_tensor_f32_cpu(q)?;
+    let k_vals = ctx.engine().read_tensor_f32_cpu(k)?;
+    let v_vals = ctx.engine().read_tensor_f32_cpu(v)?;
+    let mut out_vals = vec![0.0_f32; n * seq * d];
+    let mut scores = vec![0.0_f32; bq * seq];
+
+    for bi in 0..n {
+        let batch_base = bi * seq * d;
+        let mut q_start = 0usize;
+        while q_start < seq {
+            let chunk = (seq - q_start).min(bq);
+            // 1. S_chunk = (Q_chunk @ K^T) * scale
+            for r in 0..chunk {
+                let q_row = &q_vals[batch_base + (q_start + r) * d..batch_base + (q_start + r + 1) * d];
+                let s_row = &mut scores[r * seq..(r + 1) * seq];
+                for ki in 0..seq {
+                    let k_row = &k_vals[batch_base + ki * d..batch_base + (ki + 1) * d];
+                    let mut dot = 0.0_f32;
+                    for di in 0..d {
+                        dot += q_row[di] * k_row[di];
+                    }
+                    s_row[ki] = dot * scale;
+                }
+            }
+            // 2. Row softmax in-place over `scores[0..chunk, 0..seq]`
+            for r in 0..chunk {
+                let s_row = &mut scores[r * seq..(r + 1) * seq];
+                let mut max_v = f32::NEG_INFINITY;
+                for &v in s_row.iter() {
+                    if v > max_v {
+                        max_v = v;
+                    }
+                }
+                if !max_v.is_finite() {
+                    s_row.fill(0.0);
+                    continue;
+                }
+                let mut sum = 0.0_f32;
+                for v in s_row.iter_mut() {
+                    let e = (*v - max_v).exp();
+                    *v = e;
+                    sum += e;
+                }
+                let inv_sum = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                for v in s_row.iter_mut() {
+                    *v *= inv_sum;
+                }
+            }
+            // 3. O_chunk = P_chunk @ V
+            for r in 0..chunk {
+                let p_row = &scores[r * seq..(r + 1) * seq];
+                let o_row = &mut out_vals[batch_base + (q_start + r) * d..batch_base + (q_start + r + 1) * d];
+                for (ki, &p) in p_row.iter().enumerate() {
+                    let v_row = &v_vals[batch_base + ki * d..batch_base + (ki + 1) * d];
+                    for di in 0..d {
+                        o_row[di] += p * v_row[di];
+                    }
+                }
+            }
+            q_start += chunk;
+        }
+    }
+
+    ctx.engine().write_tensor_f32_cpu(out, &out_vals)
+}
