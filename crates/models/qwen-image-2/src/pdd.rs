@@ -27,7 +27,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strassen::adapter::{
-    LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, canonicalize_module_key, f16_bits_to_f32,
+    LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole, canonicalize_module_key,
+    f16_bits_to_f32, parse_lora_key,
 };
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -35,6 +36,8 @@ use strassen::nn::{Linear, add_in_place, scale_in_place, to_dtype};
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::v1::tensor::{DType, Tensor};
 use strassen::v1::weights::{PinnedModule, WeightLoader};
+use tensorfs::format::Dtype as TensorFsDtype;
+use tensorfs::store::Checkpoint;
 
 use crate::{
     PddPlan, QWEN2_FUN_ACC_SIGMAS, QwenImage2Config, QwenImage2Error, Result, read_pdd_plan,
@@ -427,6 +430,56 @@ impl FunAccPddOverlay {
         Self::new(QWEN2_FUN_ACC_DEFAULT_REF, plan, lora, heads)
     }
 
+    /// Load a Fun Acc 4-step PDD overlay directly from a TensorFS [`Checkpoint`]
+    /// (e.g. `alibaba-pai/qwen-image-2.1-fun-acc@0.1.1`):
+    /// - Reads asset `"transformer/pdd_config.json"` (asset `"pdd_config.json"` on component
+    ///   `"transformer"`, with fallback to `"transformer/pdd_config.json"`) via [`read_pdd_plan`].
+    /// - Reads component `"transformer"` config JSON for `r` and `lora_alpha`.
+    /// - Reads `"proj_out.heads"` (or `"transformer.proj_out.heads"`) into [`PddOutputHeads`].
+    /// - Reads all `lora_A.weight` / `lora_B.weight` pairs (excluding `proj_out`) into a
+    ///   [`LoraAdapter`] and validates via [`FunAccPddOverlay::new`].
+    pub fn from_checkpoint(ck: &Checkpoint, strength: f32) -> Result<Self> {
+        let mut plan = read_pdd_plan_from_checkpoint(ck)?;
+        let comp = ck.component("transformer").map_err(|e| {
+            QwenImage2Error::Pdd(format!(
+                "Fun Acc PDD checkpoint missing required `transformer` component: {e}"
+            ))
+        })?;
+        let heads_tensor = comp
+            .tensors
+            .iter()
+            .find(|t| t.key == "proj_out.heads" || t.key == QWEN2_PDD_HEADS_KEY)
+            .ok_or_else(|| {
+                QwenImage2Error::Pdd(format!(
+                    "Fun Acc PDD checkpoint `transformer` component missing required PDD heads tensor ({QWEN2_PDD_HEADS_KEY:?} or \"proj_out.heads\")"
+                ))
+            })?;
+        let raw_heads = ck.read("transformer", &heads_tensor.key).map_err(|e| {
+            QwenImage2Error::Pdd(format!("read PDD heads {:?}: {e}", heads_tensor.key))
+        })?;
+        let (heads_shape, heads_vals) = decode_checkpoint_tensor_f32(
+            &heads_tensor.key,
+            &heads_tensor.dtype,
+            &heads_tensor.shape,
+            &raw_heads,
+        )?;
+        if heads_shape.len() != 3 {
+            return Err(QwenImage2Error::Pdd(format!(
+                "{:?}: expected 3D [steps, out_channels, hidden_dim], got shape {heads_shape:?}",
+                heads_tensor.key
+            )));
+        }
+        let heads = PddOutputHeads::from_f32(
+            heads_shape[0],
+            heads_shape[1],
+            heads_shape[2],
+            heads_vals,
+        )?;
+        plan.heads_shape = [heads.steps, heads.out_channels, heads.hidden_dim];
+        let lora = load_qwen2_lora_from_checkpoint_inner(ck, "fun_acc_pdd", strength, true)?;
+        Self::new(QWEN2_FUN_ACC_DEFAULT_REF, plan, lora, heads)
+    }
+
     /// Validate that `self.lora` covers every single site of `cfg` (`231` sites for `base_21()`)
     /// with matching `[in_features, out_features]` and expected `rank`, and that `self.heads`
     /// matches `[plan.steps, packed_out_channels, hidden_dim]`.
@@ -740,6 +793,16 @@ impl Qwen2AdapterStack {
         self
     }
 
+    /// Attach or replace the Fun Acc PDD Turbo overlay in place.
+    pub fn set_fun_acc(&mut self, overlay: FunAccPddOverlay) {
+        self.turbo_lora = Some(overlay);
+    }
+
+    /// Append a standard/caller LoRA adapter in place.
+    pub fn push_caller_lora(&mut self, adapter: LoraAdapter) {
+        self.caller_loras.push(adapter);
+    }
+
     pub fn with_restore(mut self, restore: RestoreLoraOverlay) -> Self {
         self.restore_lora = Some(restore);
         self
@@ -794,6 +857,267 @@ impl Qwen2AdapterStack {
     pub fn is_empty(&self) -> bool {
         self.turbo_lora.is_none() && self.restore_lora.is_none() && self.caller_loras.is_empty()
     }
+}
+
+/// Load a Qwen-Image 2.1 LoRA adapter from a TensorFS [`Checkpoint`]'s `"transformer"` component
+/// (`lora_A.weight` / `lora_B.weight` pairs + component config `r` / `lora_alpha`).
+pub fn load_qwen2_lora_from_checkpoint(
+    ck: &Checkpoint,
+    name: impl Into<String>,
+    strength: f32,
+) -> Result<LoraAdapter> {
+    load_qwen2_lora_from_checkpoint_inner(ck, name, strength, false)
+}
+
+fn read_pdd_plan_from_checkpoint(ck: &Checkpoint) -> Result<PddPlan> {
+    if let Ok(raw) = ck.asset("transformer", "pdd_config.json") {
+        return read_pdd_plan(&raw);
+    }
+    if let Ok(raw) = ck.asset("transformer", "transformer/pdd_config.json") {
+        return read_pdd_plan(&raw);
+    }
+    for comp in ck.components() {
+        for candidate in ["pdd_config.json", "transformer/pdd_config.json"] {
+            if comp.assets.contains_key(candidate) {
+                let raw = ck.asset(&comp.name, candidate).map_err(|e| {
+                    QwenImage2Error::Pdd(format!(
+                        "read asset `{}/{candidate}`: {e}",
+                        comp.name
+                    ))
+                })?;
+                return read_pdd_plan(&raw);
+            }
+        }
+    }
+    Err(QwenImage2Error::Pdd(
+        "Fun Acc PDD checkpoint missing required asset `transformer/pdd_config.json`".into(),
+    ))
+}
+
+fn load_qwen2_lora_from_checkpoint_inner(
+    ck: &Checkpoint,
+    name: impl Into<String>,
+    strength: f32,
+    exclude_proj_out: bool,
+) -> Result<LoraAdapter> {
+    let name = name.into();
+    if !strength.is_finite() {
+        return Err(QwenImage2Error::Pdd(format!(
+            "Qwen-Image 2.1 LoRA {name:?}: non-finite strength {strength}"
+        )));
+    }
+    let comp = ck.component("transformer").map_err(|e| {
+        QwenImage2Error::Pdd(format!(
+            "Qwen-Image 2.1 LoRA {name:?} missing required `transformer` component: {e}"
+        ))
+    })?;
+    let raw_cfg: Value = serde_json::from_slice(&tensorfs::format::config_json(&comp.config))
+        .unwrap_or_else(|_| Value::Object(Default::default()));
+    let cfg_section = raw_cfg
+        .get("transformer")
+        .filter(|v| v.is_object())
+        .unwrap_or(&raw_cfg);
+    let config_r = match cfg_section.get("r").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let r = v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    QwenImage2Error::Config(format!(
+                        "Qwen-Image 2.1 LoRA {name:?}: invalid config `r`: {v}"
+                    ))
+                })?;
+            Some(r)
+        }
+    };
+    let config_alpha = match cfg_section.get("lora_alpha").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let a = v
+                .as_f64()
+                .map(|x| x as f32)
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| {
+                    QwenImage2Error::Config(format!(
+                        "Qwen-Image 2.1 LoRA {name:?}: invalid config `lora_alpha`: {v}"
+                    ))
+                })?;
+            Some(a)
+        }
+    };
+
+    struct Partial {
+        down: Option<(Vec<usize>, Vec<f32>)>,
+        up: Option<(Vec<usize>, Vec<f32>)>,
+        alpha: Option<f32>,
+        dora_magnitude: Option<Vec<f32>>,
+        format: LoraFormat,
+    }
+
+    let mut partials: BTreeMap<String, Partial> = BTreeMap::new();
+    let mut adapter_format = LoraFormat::StandardLora;
+
+    for t in &comp.tensors {
+        if t.key == "proj_out.heads" || t.key == QWEN2_PDD_HEADS_KEY {
+            continue;
+        }
+        let Some(parsed) = parse_lora_key(&t.key) else {
+            continue;
+        };
+        if exclude_proj_out && parsed.target_module == "proj_out" {
+            continue;
+        }
+        let raw = ck.read("transformer", &t.key).map_err(|e| {
+            QwenImage2Error::Pdd(format!("read LoRA tensor {:?}: {e}", t.key))
+        })?;
+        let (shape, vals) = decode_checkpoint_tensor_f32(&t.key, &t.dtype, &t.shape, &raw)?;
+        adapter_format = parsed.format;
+        let entry = partials.entry(parsed.target_module).or_insert(Partial {
+            down: None,
+            up: None,
+            alpha: None,
+            dora_magnitude: None,
+            format: parsed.format,
+        });
+        match parsed.role {
+            LoraTensorRole::Down => entry.down = Some((shape, vals)),
+            LoraTensorRole::Up => entry.up = Some((shape, vals)),
+            LoraTensorRole::Alpha if vals.len() == 1 => entry.alpha = Some(vals[0]),
+            LoraTensorRole::DoraMagnitude => {
+                entry.dora_magnitude = Some(vals);
+                entry.format = LoraFormat::Dora;
+                adapter_format = LoraFormat::Dora;
+            }
+            _ => {}
+        }
+    }
+
+    if partials.is_empty() {
+        return Err(QwenImage2Error::Pdd(format!(
+            "Qwen-Image 2.1 LoRA {name:?}: `transformer` component has no LoRA factor pairs"
+        )));
+    }
+
+    let mut layers = Vec::with_capacity(partials.len());
+    for (target, p) in partials {
+        let (down_shape, down) = p.down.ok_or_else(|| {
+            QwenImage2Error::Pdd(format!(
+                "Qwen-Image 2.1 LoRA {name:?} site {target:?} is missing lora_A factor"
+            ))
+        })?;
+        let (up_shape, up) = p.up.ok_or_else(|| {
+            QwenImage2Error::Pdd(format!(
+                "Qwen-Image 2.1 LoRA {name:?} site {target:?} is missing lora_B factor"
+            ))
+        })?;
+        if down_shape.len() != 2 || up_shape.len() != 2 || down_shape[0] != up_shape[1] {
+            return Err(QwenImage2Error::Pdd(format!(
+                "Qwen-Image 2.1 LoRA {name:?} site {target:?} has invalid factor shapes down={down_shape:?} up={up_shape:?}"
+            )));
+        }
+        let (rank, in_features) = (down_shape[0], down_shape[1]);
+        let out_features = up_shape[0];
+        if let Some(expected_r) = config_r
+            && rank != expected_r
+        {
+            return Err(QwenImage2Error::Pdd(format!(
+                "Qwen-Image 2.1 LoRA {name:?} site {target:?} rank {rank} disagrees with config r={expected_r}"
+            )));
+        }
+        let alpha = p.alpha.or(config_alpha).unwrap_or(rank as f32);
+        layers.push(LoraLayerDelta::new(
+            target,
+            in_features,
+            out_features,
+            rank,
+            alpha,
+            down,
+            up,
+            p.dora_magnitude,
+            p.format,
+        )?);
+    }
+
+    Ok(LoraAdapter::from_layers(
+        name,
+        adapter_format,
+        strength,
+        layers,
+    ))
+}
+
+fn decode_checkpoint_tensor_f32(
+    key: &str,
+    dtype: &TensorFsDtype,
+    shape: &[u64],
+    raw: &[u8],
+) -> Result<(Vec<usize>, Vec<f32>)> {
+    let usize_shape: Vec<usize> = shape
+        .iter()
+        .map(|&d| {
+            usize::try_from(d)
+                .map_err(|_| QwenImage2Error::Pdd(format!("tensor {key:?} shape dim overflow")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let vals: Vec<f32> = match dtype {
+        TensorFsDtype::F32 => {
+            if !raw.len().is_multiple_of(4) {
+                return Err(QwenImage2Error::Pdd(format!(
+                    "tensor {key:?} F32 length {} not divisible by 4",
+                    raw.len()
+                )));
+            }
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
+                .collect()
+        }
+        TensorFsDtype::BF16 => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(QwenImage2Error::Pdd(format!(
+                    "tensor {key:?} BF16 length {} not divisible by 2",
+                    raw.len()
+                )));
+            }
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b)))
+                .collect()
+        }
+        TensorFsDtype::F16 => {
+            if !raw.len().is_multiple_of(2) {
+                return Err(QwenImage2Error::Pdd(format!(
+                    "tensor {key:?} F16 length {} not divisible by 2",
+                    raw.len()
+                )));
+            }
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| f16_bits_to_f32(u16::from_le_bytes(b)))
+                .collect()
+        }
+        other => {
+            return Err(QwenImage2Error::Pdd(format!(
+                "tensor {key:?}: unsupported dtype {other:?} (expected F32, BF16, or F16)"
+            )));
+        }
+    };
+    let expected: usize = usize_shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| QwenImage2Error::Pdd(format!("tensor {key:?} shape overflow")))?;
+    if vals.len() != expected {
+        return Err(QwenImage2Error::Pdd(format!(
+            "tensor {key:?}: decoded {} elements != shape {usize_shape:?} ({expected})",
+            vals.len()
+        )));
+    }
+    Ok((usize_shape, vals))
 }
 
 // ============================================================================
@@ -1183,5 +1507,207 @@ mod tests {
         assert!((q0_deltas[1].effective_scale - 2.0).abs() < 1e-6);
         assert!((q0_deltas[2].effective_scale - 0.5).abs() < 1e-6);
         assert!(lora_set.deltas_for("proj_out").is_empty());
+    }
+
+    struct ScopedTempDir(std::path::PathBuf);
+    impl ScopedTempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "qwen2-pdd-test-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for ScopedTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn fun_acc_pdd_overlay_from_checkpoint_loads_plan_heads_config_alpha_and_excludes_proj_out() {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype as TfDtype, Header, Location, Metadata,
+            Tensor as TfTensor,
+        };
+        use tensorfs::store::Store;
+
+        let dir = ScopedTempDir::new("fun-acc");
+        let store = Store::open(&dir.0).unwrap();
+
+        let steps = 4usize;
+        let out_c = 8usize;
+        let d = 32usize;
+        let r = 4usize;
+
+        let heads_vals: Vec<f32> = (0..steps * out_c * d)
+            .map(|i| bf16_bits_to_f32(f32_to_bf16_bits(((i % 13) as f32 - 6.0) * 0.05)))
+            .collect();
+        let a_q_vals: Vec<f32> = vec![0.25_f32; r * d];
+        let b_q_vals: Vec<f32> = vec![-0.5_f32; d * r];
+        let a_proj_vals: Vec<f32> = vec![0.125_f32; r * d];
+        let b_proj_vals: Vec<f32> = vec![0.125_f32; out_c * r];
+
+        let mut chunk = Vec::new();
+        let mut push_bf16 = |vals: &[f32]| -> (u64, u64) {
+            let rem = chunk.len() % 4096;
+            if rem != 0 {
+                chunk.resize(chunk.len() + (4096 - rem), 0);
+            }
+            let off = chunk.len() as u64;
+            let raw = bf16_bytes(vals);
+            chunk.extend_from_slice(&raw);
+            (off, raw.len() as u64)
+        };
+        let (h_off, h_len) = push_bf16(&heads_vals);
+        let (aq_off, aq_len) = push_bf16(&a_q_vals);
+        let (bq_off, bq_len) = push_bf16(&b_q_vals);
+        let (ap_off, ap_len) = push_bf16(&a_proj_vals);
+        let (bp_off, bp_len) = push_bf16(&b_proj_vals);
+
+        let chunk_obj = store.put_bytes(&chunk).unwrap();
+        let pdd_cfg_json = serde_json::json!({
+            "pdd_num_steps": 4,
+            "pdd_block_size": 1,
+            "pdd_sigmas": [1.0, 0.9, 0.7, 0.4, 0.0],
+        });
+        let pdd_asset_obj = store
+            .put_bytes(&serde_json::to_vec(&pdd_cfg_json).unwrap())
+            .unwrap();
+
+        let mut comp_cfg = Config::new();
+        comp_cfg.insert("r".into(), serde_json::json!(r));
+        comp_cfg.insert("lora_alpha".into(), serde_json::json!(8.0));
+
+        let mut assets = BTreeMap::new();
+        assets.insert("pdd_config.json".into(), pdd_asset_obj);
+
+        let comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("qwenimage21.lora", "1", "FunAccPdd"),
+            config: comp_cfg.clone(),
+            tensors: vec![
+                TfTensor {
+                    key: "proj_out.heads".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![steps as u64, out_c as u64, d as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: h_off,
+                        length: h_len,
+                    }),
+                },
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_q.lora_A.weight".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![r as u64, d as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: aq_off,
+                        length: aq_len,
+                    }),
+                },
+                TfTensor {
+                    key: "transformer_blocks.0.attn.to_q.lora_B.weight".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![d as u64, r as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: bq_off,
+                        length: bq_len,
+                    }),
+                },
+                // Must be excluded from FunAccPddOverlay's LoRA adapter (replaced by proj_out.heads).
+                TfTensor {
+                    key: "proj_out.lora_A.weight".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![r as u64, d as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: ap_off,
+                        length: ap_len,
+                    }),
+                },
+                TfTensor {
+                    key: "proj_out.lora_B.weight".into(),
+                    dtype: TfDtype::BF16,
+                    shape: vec![out_c as u64, r as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: bp_off,
+                        length: bp_len,
+                    }),
+                },
+            ],
+            assets,
+            ..Default::default()
+        };
+        let hdr = Header::new(vec![chunk_obj.clone()], None, vec![comp], Metadata::new()).unwrap();
+        let hdr_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint_by_digest(&hdr_ref.sha256).unwrap();
+
+        let overlay = FunAccPddOverlay::from_checkpoint(&ck, 1.0).expect("load FunAccPddOverlay");
+        assert_eq!(overlay.plan.steps, 4);
+        assert_eq!(overlay.plan.sigmas, vec![1.0, 0.9, 0.7, 0.4, 0.0]);
+        assert_eq!(overlay.heads.steps, 4);
+        assert_eq!(overlay.heads.out_channels, out_c);
+        assert_eq!(overlay.heads.hidden_dim, d);
+        assert_eq!(
+            overlay.heads.head_slice(0).unwrap(),
+            &heads_vals[..out_c * d]
+        );
+        assert_eq!(overlay.lora.len(), 1);
+        let q0 = overlay.lora.get("transformer_blocks.0.attn.to_q").unwrap();
+        assert_eq!(q0.rank, r);
+        assert_eq!(q0.alpha, 8.0);
+        assert!(overlay.lora.get("proj_out").is_none());
+
+        // Verify `set_fun_acc` attaches the overlay onto `Qwen2AdapterStack`.
+        let mut stack = Qwen2AdapterStack::empty();
+        stack.set_fun_acc(overlay);
+        assert_eq!(
+            stack.pdd_plan().unwrap().sigmas,
+            vec![1.0, 0.9, 0.7, 0.4, 0.0]
+        );
+        assert!(stack.pdd_heads().is_some());
+
+        // Standard LoRA loader reads all pairs (including `proj_out`) with config alpha.
+        let std_lora = load_qwen2_lora_from_checkpoint(&ck, "std", 0.75).unwrap();
+        assert_eq!(std_lora.len(), 2);
+        assert_eq!(std_lora.strength, 0.75);
+        assert_eq!(
+            std_lora.get("transformer_blocks.0.attn.to_q").unwrap().alpha,
+            8.0
+        );
+
+        // Missing `pdd_config.json` fails loudly.
+        let missing_cfg_comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("qwenimage21.lora", "1", "FunAccPdd"),
+            config: comp_cfg,
+            tensors: vec![TfTensor {
+                key: "proj_out.heads".into(),
+                dtype: TfDtype::BF16,
+                shape: vec![steps as u64, out_c as u64, d as u64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: h_off,
+                    length: h_len,
+                }),
+            }],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        };
+        let bad_hdr =
+            Header::new(vec![chunk_obj], None, vec![missing_cfg_comp], Metadata::new()).unwrap();
+        let bad_ref = store.put_bytes(&bad_hdr.to_cbor().unwrap()).unwrap();
+        let bad_ck = store.checkpoint_by_digest(&bad_ref.sha256).unwrap();
+        let err = FunAccPddOverlay::from_checkpoint(&bad_ck, 1.0).unwrap_err();
+        assert!(err.to_string().contains("pdd_config.json"), "{err}");
     }
 }

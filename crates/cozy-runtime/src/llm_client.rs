@@ -193,6 +193,8 @@ pub enum Qwen3VlMode {
     T2va,
     Fl2va,
     Ref2va,
+    #[serde(rename = "qwen_image_2")]
+    QwenImage2,
 }
 
 impl Qwen3VlMode {
@@ -201,6 +203,7 @@ impl Qwen3VlMode {
             Self::T2va => "t2va",
             Self::Fl2va => "fl2va",
             Self::Ref2va => "ref2va",
+            Self::QwenImage2 => "qwen_image_2",
         }
     }
 }
@@ -360,7 +363,7 @@ pub struct LlmHiddenStateQuery {
     /// When set, requests Gemma-3/4 all-layer extraction (`gemma4_all_layers = N`, producing
     /// `N + 1` stacked layers including token embedding) for LTX-2.5.
     pub gemma4_all_layers: Option<usize>,
-    /// Optional hidden-state packing mode (`"gemma_ltx2_normalized"` for LTX-2.5).
+    /// Optional hidden-state packing mode (`"gemma_interleaved"` for LTX-2.5).
     pub packing: Option<String>,
     pub hf_hidden_state_index: bool,
     /// When `true`, also append `HiddenStateTarget::FinalNorm` (`result_norm`) after `layers`
@@ -429,18 +432,14 @@ impl LlmHiddenStateQuery {
     }
 
     /// Build a Qwen-Image 2.1 Qwen3-VL hidden-state request (final-norm `[S, 4096]` BF16,
-    /// with optional `drop_idx` system-prompt prefix slicing and `image_pad_mask` for I2I edits).
+    /// always using `Qwen3VlMode::QwenImage2` for both T2I and TI2I edits, with dynamic or
+    /// explicit `drop_idx` system-prompt prefix slicing and `image_pad_mask`).
     pub fn qwen_image_2(
         prompt: impl Into<String>,
         references: Vec<LlmRefMedia>,
         drop_idx: usize,
         expected_hidden_dim: Option<usize>,
     ) -> Self {
-        let mode = if references.is_empty() {
-            None
-        } else {
-            Some(Qwen3VlMode::Ref2va)
-        };
         Self {
             prompt: prompt.into(),
             layers: Vec::new(), // empty -> `HiddenStateTarget::FinalNorm`
@@ -451,7 +450,7 @@ impl LlmHiddenStateQuery {
             concat_layers: true,
             add_special_tokens: false,
             parse_special: true,
-            qwen3vl_mode: mode,
+            qwen3vl_mode: Some(Qwen3VlMode::QwenImage2),
             references,
             pad_multiple: None,
             max_length: Some(4096),
@@ -462,7 +461,8 @@ impl LlmHiddenStateQuery {
     }
 
     /// Build an LTX-2.5 Gemma-3 / Gemma-4 49-layer (`embedding + 48 transformer layers`)
-    /// mean/range-normalized hidden-state request (`[S, 49 * 3840 = 188160]` BF16).
+    /// raw interleaved hidden-state request (`[S, 49 * 3840 = 188160]` BF16,
+    /// `packing = "gemma_interleaved"`).
     pub fn ltx25_gemma(
         prompt: impl Into<String>,
         num_transformer_layers: usize,
@@ -473,7 +473,7 @@ impl LlmHiddenStateQuery {
             prompt: prompt.into(),
             layers: Vec::new(),
             gemma4_all_layers: Some(num_transformer_layers),
-            packing: Some("gemma_ltx2_normalized".into()),
+            packing: Some("gemma_interleaved".into()),
             hf_hidden_state_index: false,
             include_final_norm: false,
             concat_layers: true,
@@ -3987,5 +3987,35 @@ pub(crate) mod tests {
         assert_eq!(k9.prompt, "paper lantern");
         let k4 = LlmHiddenStateQuery::flux2("paper lantern", Flux2EncoderProfile::Klein4B);
         assert_eq!(k4.prompt, "paper lantern");
+    }
+
+    #[test]
+    fn ltx25_gemma_uses_raw_interleaved_packing_and_qwen_image_2_always_sets_mode() {
+        let ltx = LlmHiddenStateQuery::ltx25_gemma("ocean waves at dawn", 48, 1024, Some(188_160));
+        assert_eq!(ltx.gemma4_all_layers, Some(48));
+        assert_eq!(ltx.packing.as_deref(), Some("gemma_interleaved"));
+        let ltx_wire = ltx.to_prepare_payload();
+        assert_eq!(ltx_wire["packing"], json!("gemma_interleaved"));
+        assert_eq!(ltx_wire["gemma4_all_layers"], json!(48));
+
+        // Qwen-Image 2.1 T2I (0 references) MUST still set qwen3vl_mode = "qwen_image_2".
+        let q2_t2i = LlmHiddenStateQuery::qwen_image_2("ceramic teapot", vec![], 0, Some(4096));
+        assert_eq!(q2_t2i.qwen3vl_mode, Some(Qwen3VlMode::QwenImage2));
+        let q2_t2i_wire = q2_t2i.to_prepare_payload();
+        assert_eq!(q2_t2i_wire["qwen3vl_mode"], json!("qwen_image_2"));
+        assert_eq!(q2_t2i_wire["return_image_pad_mask"], json!(true));
+        assert!(q2_t2i_wire.get("drop_idx").is_none());
+
+        // Qwen-Image 2.1 Edit (1+ references) ALSO sets qwen3vl_mode = "qwen_image_2".
+        let img = LlmRefMedia::Image(LlmRgbImage::new(2, 2, vec![0u8; 12]).unwrap());
+        let q2_edit =
+            LlmHiddenStateQuery::qwen_image_2("make sky twilight", vec![img], 0, Some(4096));
+        assert_eq!(q2_edit.qwen3vl_mode, Some(Qwen3VlMode::QwenImage2));
+        let q2_edit_wire = q2_edit.to_prepare_payload();
+        assert_eq!(q2_edit_wire["qwen3vl_mode"], json!("qwen_image_2"));
+        assert_eq!(
+            serde_json::to_string(&Qwen3VlMode::QwenImage2).unwrap(),
+            "\"qwen_image_2\""
+        );
     }
 }

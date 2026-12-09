@@ -3509,11 +3509,19 @@ fn run_gpu_pipeline<W: Write + Send>(
             })
         }
         ModelFamily::QwenImage2 => {
+            let adapter_slots = crate::qwen_image_2_app::extract_qwen_image_2_adapter_slots(
+                &loaded.primary_checkpoint,
+                loaded
+                    .slots
+                    .iter()
+                    .map(|(k, s)| (k.as_str(), &s.checkpoint)),
+            );
             let (images, cancelled, peak_vram_bytes) =
                 crate::qwen_image_2_app::run_qwen_image_2_real_gpu_pipeline(
                     &invoke.request_id,
                     Arc::clone(&loaded.primary_checkpoint),
                     loaded.vae_checkpoint.clone(),
+                    &adapter_slots,
                     device_ordinal,
                     vram_budget_bytes,
                     &sidecar_path,

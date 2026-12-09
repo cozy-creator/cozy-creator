@@ -27,8 +27,8 @@ pub use pdd::{
     BoundPddOutputHeads, FunAccPddOverlay, PddOutputHeads, PeftLoraConfig, QWEN2_FUN_ACC_DEFAULT_REF,
     QWEN2_FUN_ACC_LORA_RANK, QWEN2_FUN_ACC_SITE_COUNT, QWEN2_PDD_HEADS_KEY,
     QWEN2_PDD_PROJ_OUT_SHAPE, QWEN2_RESTORE_LORA_DEFAULT_REF, Qwen2AdapterStack, Qwen2LoraSiteSpec,
-    RestoreLoraOverlay, build_synthetic_qwen2_lora, pdd_euler_step_f32_in_place,
-    qwen2_lora_site_map, qwen2_lora_sites,
+    RestoreLoraOverlay, build_synthetic_qwen2_lora, load_qwen2_lora_from_checkpoint,
+    pdd_euler_step_f32_in_place, qwen2_lora_site_map, qwen2_lora_sites,
 };
 pub use vae::{
     DecodedImage, PixelFormat, QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS, QWEN_IMAGE_RGB_LATENTS_MEAN,
